@@ -41,7 +41,20 @@ pub fn encode_timeline_json(tl: &Timeline) -> String {
         tl.meta.mem_len, tl.meta.seed, tl.meta.native_interleavings_missing
     );
     write_coverage(&mut out, &tl.meta.coverage);
-    out.push_str(",\"events\":[");
+    out.push_str(",\"initial_pages\":[");
+    let mut wrote_page = false;
+    for pidx in 0..tl.initial_mem.page_count() {
+        if !tl.initial_mem.is_zero_page(pidx) {
+            if let Some(page) = tl.initial_mem.page(pidx) {
+                if wrote_page {
+                    out.push(',');
+                }
+                wrote_page = true;
+                let _ = write!(out, "{{\"idx\":{pidx},\"hex\":\"{}\"}}", hex_bytes(page.as_ref()));
+            }
+        }
+    }
+    out.push_str("],\"events\":[");
     for (i, ev) in tl.events.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -83,16 +96,36 @@ pub fn decode_timeline_json(raw: &str) -> Result<Timeline, TimelineError> {
     let eng_str = req_str(&root, "engine")?;
     let engine = ExecutionEngine::parse(eng_str)
         .ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", format!("unknown engine `{eng_str}`")))?;
-    let mem_len_u64 = root.get("mem_len").and_then(JsonValue::as_u64).unwrap_or(0);
+    let mem_len_u64 = opt_u64(&root, "mem_len")?.unwrap_or(0);
     if mem_len_u64 > MAX_DECODE_MEM_BYTES as u64 {
         return Err(TimelineError::new("E_TIMELINE_LIMIT", "mem_len exceeds limit"));
     }
     let mem_len = mem_len_u64 as usize;
-    let seed = root.get("seed").and_then(JsonValue::as_u64).unwrap_or(0);
-    let native_missing = root
-        .get("native_interleavings_missing")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
+    let mut initial_mem = PagedMemory::new(mem_len);
+    if let Some(pages_val) = root.get("initial_pages") {
+        if !matches!(pages_val, JsonValue::Null) {
+            let pages = pages_val
+                .as_array()
+                .ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", "`initial_pages` must be an array"))?;
+            let max_pages = initial_mem.page_count();
+            for p in pages {
+                let pidx = req_u64(p, "idx")? as usize;
+                if pidx >= max_pages {
+                    return Err(TimelineError::new("E_TIMELINE_JSON", "initial_pages idx out of bounds"));
+                }
+                let raw_hex = req_str(p, "hex")?;
+                if raw_hex.len() != crate::checkpoint::PAGE_SIZE * 2 {
+                    return Err(TimelineError::new("E_TIMELINE_JSON", "initial_pages entry must be exactly PAGE_SIZE bytes"));
+                }
+                let bytes = unhex(raw_hex)?;
+                let mut arr = [0u8; crate::checkpoint::PAGE_SIZE];
+                arr.copy_from_slice(&bytes);
+                initial_mem.set_page(pidx, std::sync::Arc::new(arr));
+            }
+        }
+    }
+    let seed = opt_u64(&root, "seed")?.unwrap_or(0);
+    let native_missing = opt_bool(&root, "native_interleavings_missing")?.unwrap_or(false);
     let coverage = read_coverage(
         root.get("coverage")
             .ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", "missing `coverage`"))?,
@@ -126,11 +159,7 @@ pub fn decode_timeline_json(raw: &str) -> Result<Timeline, TimelineError> {
         let kind_s = req_str(j, "kind")?;
         let kind = FlowKind::parse(kind_s)
             .ok_or_else(|| TimelineError::new("E_TIMELINE_FLOW", format!("unknown flow kind `{kind_s}`")))?;
-        let note = j
-            .get("note")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let note = opt_str(j, "note")?.unwrap_or("").to_owned();
         flows.push(ValueFlowEdge {
             from_event,
             to_event,
@@ -150,7 +179,7 @@ pub fn decode_timeline_json(raw: &str) -> Result<Timeline, TimelineError> {
     };
     Ok(Timeline::from_parts_with_mem(
         meta,
-        PagedMemory::new(mem_len),
+        initial_mem,
         events,
         flows,
         1024,
@@ -229,8 +258,8 @@ fn write_loc(out: &mut String, loc: &SourceLoc) {
 fn read_loc(v: &JsonValue) -> Result<SourceLoc, TimelineError> {
     Ok(SourceLoc::new(
         req_str(v, "file")?,
-        req_u64(v, "line")? as u32,
-        req_u64(v, "col")? as u32,
+        req_u32(v, "line")?,
+        req_u32(v, "col")?,
         req_str(v, "func")?,
     ))
 }
@@ -429,8 +458,16 @@ fn write_kind(out: &mut String, kind: &EventKind) {
 }
 
 fn read_event(v: &JsonValue, fallback_idx: usize) -> Result<TimelineEvent, TimelineError> {
+    if let Some(idx) = opt_u64(v, "idx")? {
+        if idx as usize != fallback_idx {
+            return Err(TimelineError::new(
+                "E_TIMELINE_JSON",
+                format!("event idx mismatch: expected {fallback_idx}, got {idx}"),
+            ));
+        }
+    }
     let step = req_u64(v, "step")?;
-    let task_id = req_u64(v, "task")? as u32;
+    let task_id = req_u32(v, "task")?;
     let eng_s = req_str(v, "engine")?;
     let engine = ExecutionEngine::parse(eng_s)
         .ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", format!("unknown engine `{eng_s}`")))?;
@@ -438,11 +475,16 @@ fn read_event(v: &JsonValue, fallback_idx: usize) -> Result<TimelineEvent, Timel
         v.get("loc")
             .ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", "event missing `loc`"))?,
     )?;
-    let call_stack = match v.get("stack").and_then(JsonValue::as_array) {
-        Some(arr) => arr.iter().map(read_loc).collect::<Result<Vec<_>, _>>()?,
-        None => Vec::new(),
+    let call_stack = match v.get("stack") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(sv) => sv
+            .as_array()
+            .ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", "`stack` must be an array"))?
+            .iter()
+            .map(read_loc)
+            .collect::<Result<Vec<_>, _>>()?,
     };
-    let is_secret = v.get("secret").and_then(JsonValue::as_bool).unwrap_or(false);
+    let is_secret = opt_bool(v, "secret")?.unwrap_or(false);
     let kind = read_kind(
         v.get("kind")
             .ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", "event missing `kind`"))?,
@@ -462,27 +504,31 @@ fn read_event(v: &JsonValue, fallback_idx: usize) -> Result<TimelineEvent, Timel
 fn read_kind(v: &JsonValue) -> Result<EventKind, TimelineError> {
     match req_str(v, "type")? {
         "write" => {
-            let addr = v.get("addr").and_then(JsonValue::as_u64).map(|a| a as usize);
-            let field_path = v.get("field").and_then(JsonValue::as_str).map(str::to_owned);
-            let frame = v.get("frame").and_then(JsonValue::as_u64).unwrap_or(0);
-            let owner = v.get("owner").and_then(JsonValue::as_u64).unwrap_or(0);
-            let slot = v.get("slot").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
-            let prev_bytes = unhex(v.get("prev_hex").and_then(JsonValue::as_str).unwrap_or(""))?;
-            let new_bytes = unhex(v.get("new_hex").and_then(JsonValue::as_str).unwrap_or(""))?;
-            let before = match v.get("before").and_then(JsonValue::as_str) {
+            let addr = opt_u64(v, "addr")?.map(|a| a as usize);
+            let field_path = opt_str(v, "field")?.map(str::to_owned);
+            let frame = opt_u64(v, "frame")?.unwrap_or(0);
+            let owner = opt_u64(v, "owner")?.unwrap_or(0);
+            let slot = opt_u32(v, "slot")?.unwrap_or(0);
+            let prev_bytes = unhex(opt_str(v, "prev_hex")?.unwrap_or(""))?;
+            let new_bytes = unhex(opt_str(v, "new_hex")?.unwrap_or(""))?;
+            let before = match opt_str(v, "before")? {
                 Some(s) => Some(Scalar::decode(s).ok_or_else(|| {
                     TimelineError::new("E_TIMELINE_JSON", format!("invalid scalar `{s}`"))
                 })?),
                 None => None,
             };
-            let after = match v.get("after").and_then(JsonValue::as_str) {
+            let after = match opt_str(v, "after")? {
                 Some(s) => Some(Scalar::decode(s).ok_or_else(|| {
                     TimelineError::new("E_TIMELINE_JSON", format!("invalid scalar `{s}`"))
                 })?),
                 None => None,
             };
             let db = match v.get("db") {
-                Some(d) if !matches!(d, JsonValue::Null) => {
+                None | Some(JsonValue::Null) => None,
+                Some(d) => {
+                    if !matches!(d, JsonValue::Object(_)) {
+                        return Err(TimelineError::new("E_TIMELINE_JSON", "`db` must be an object or null"));
+                    }
                     let op_s = req_str(d, "op")?;
                     let op = DbRowOp::parse(op_s).ok_or_else(|| {
                         TimelineError::new("E_TIMELINE_JSON", format!("unknown db op `{op_s}`"))
@@ -494,26 +540,30 @@ fn read_kind(v: &JsonValue) -> Result<EventKind, TimelineError> {
                     Some(DbRowMeta {
                         table: req_str(d, "table")?.to_owned(),
                         row_key: req_str(d, "row_key")?.to_owned(),
-                        column: d.get("column").and_then(JsonValue::as_str).map(str::to_owned),
+                        column: opt_str(d, "column")?.map(str::to_owned),
                         tx_id: req_u64(d, "tx_id")?,
-                        connection: d.get("connection").and_then(JsonValue::as_u64).unwrap_or(0),
+                        connection: opt_u64(d, "connection")?.unwrap_or(0),
                         op,
                         outcome,
                     })
                 }
-                _ => None,
             };
             let kernel = match v.get("kernel") {
-                Some(k) if !matches!(k, JsonValue::Null) => Some(KernelMeta {
-                    kernel: req_str(k, "kernel")?.to_owned(),
-                    dispatch_id: req_u64(k, "dispatch_id")?,
-                    workgroup: read_vec3(k.get("workgroup"))?,
-                    invocation: read_vec3(k.get("invocation"))?,
-                    buffer: req_str(k, "buffer")?.to_owned(),
-                    offset: req_u64(k, "offset")?,
-                    space: k.get("space").and_then(JsonValue::as_str).unwrap_or("").to_owned(),
-                }),
-                _ => None,
+                None | Some(JsonValue::Null) => None,
+                Some(k) => {
+                    if !matches!(k, JsonValue::Object(_)) {
+                        return Err(TimelineError::new("E_TIMELINE_JSON", "`kernel` must be an object or null"));
+                    }
+                    Some(KernelMeta {
+                        kernel: req_str(k, "kernel")?.to_owned(),
+                        dispatch_id: req_u64(k, "dispatch_id")?,
+                        workgroup: read_vec3(k.get("workgroup"))?,
+                        invocation: read_vec3(k.get("invocation"))?,
+                        buffer: req_str(k, "buffer")?.to_owned(),
+                        offset: req_u64(k, "offset")?,
+                        space: opt_str(k, "space")?.unwrap_or("").to_owned(),
+                    })
+                }
             };
             Ok(EventKind::Write(Box::new(WriteMeta {
                 addr,
@@ -530,19 +580,19 @@ fn read_kind(v: &JsonValue) -> Result<EventKind, TimelineError> {
             })))
         }
         "task_switch" => Ok(EventKind::TaskSwitch {
-            from_task: v.get("from").and_then(JsonValue::as_u64).map(|n| n as u32),
-            to_task: req_u64(v, "to")? as u32,
+            from_task: opt_u32(v, "from")?,
+            to_task: req_u32(v, "to")?,
         }),
         "task_spawn" => Ok(EventKind::TaskSpawn {
-            parent_task: req_u64(v, "parent")? as u32,
-            child_task: req_u64(v, "child")? as u32,
+            parent_task: req_u32(v, "parent")?,
+            child_task: req_u32(v, "child")?,
         }),
         "channel" => Ok(EventKind::ChannelTransfer {
             channel: req_str(v, "channel")?.to_owned(),
-            from_task: req_u64(v, "from")? as u32,
-            to_task: v.get("to").and_then(JsonValue::as_u64).map(|n| n as u32),
-            is_send: v.get("is_send").and_then(JsonValue::as_bool).unwrap_or(true),
-            value_summary: v.get("value").and_then(JsonValue::as_str).unwrap_or("").to_owned(),
+            from_task: req_u32(v, "from")?,
+            to_task: opt_u32(v, "to")?,
+            is_send: opt_bool(v, "is_send")?.unwrap_or(true),
+            value_summary: opt_str(v, "value")?.unwrap_or("").to_owned(),
         }),
         "db_tx" => {
             let out_s = req_str(v, "outcome")?;
@@ -551,9 +601,9 @@ fn read_kind(v: &JsonValue) -> Result<EventKind, TimelineError> {
             })?;
             Ok(EventKind::DbTxBoundary {
                 tx_id: req_u64(v, "tx_id")?,
-                connection: v.get("connection").and_then(JsonValue::as_u64).unwrap_or(0),
+                connection: opt_u64(v, "connection")?.unwrap_or(0),
                 outcome,
-                detail: v.get("detail").and_then(JsonValue::as_str).unwrap_or("").to_owned(),
+                detail: opt_str(v, "detail")?.unwrap_or("").to_owned(),
             })
         }
         "kernel_barrier" => Ok(EventKind::KernelBarrier {
@@ -565,9 +615,9 @@ fn read_kind(v: &JsonValue) -> Result<EventKind, TimelineError> {
         "cap" => Ok(EventKind::Cap {
             capability: req_str(v, "capability")?.to_owned(),
             method: req_str(v, "method")?.to_owned(),
-            args: v.get("args").and_then(JsonValue::as_str).unwrap_or("").to_owned(),
-            outcome: v.get("outcome").and_then(JsonValue::as_str).unwrap_or("").to_owned(),
-            is_secret: v.get("is_secret").and_then(JsonValue::as_bool).unwrap_or(false),
+            args: opt_str(v, "args")?.unwrap_or("").to_owned(),
+            outcome: opt_str(v, "outcome")?.unwrap_or("").to_owned(),
+            is_secret: opt_bool(v, "is_secret")?.unwrap_or(false),
         }),
         "trap" => {
             let tk = match req_str(v, "trap_kind")? {
@@ -576,7 +626,13 @@ fn read_kind(v: &JsonValue) -> Result<EventKind, TimelineError> {
                 "overflow" => TrapKind::Overflow,
                 "div_zero" => TrapKind::DivZero,
                 "race" => TrapKind::Race,
-                _ => TrapKind::Panic,
+                "panic" => TrapKind::Panic,
+                other => {
+                    return Err(TimelineError::new(
+                        "E_TIMELINE_JSON",
+                        format!("unknown trap_kind `{other}`"),
+                    ));
+                }
             };
             Ok(EventKind::Trap {
                 kind: tk,
@@ -585,7 +641,7 @@ fn read_kind(v: &JsonValue) -> Result<EventKind, TimelineError> {
         }
         "note" => Ok(EventKind::Note {
             label: req_str(v, "label")?.to_owned(),
-            detail: v.get("detail").and_then(JsonValue::as_str).unwrap_or("").to_owned(),
+            detail: opt_str(v, "detail")?.unwrap_or("").to_owned(),
         }),
         other => Err(TimelineError::new(
             "E_TIMELINE_JSON",
@@ -599,11 +655,15 @@ fn read_vec3(v: Option<&JsonValue>) -> Result<[u32; 3], TimelineError> {
         .and_then(JsonValue::as_array)
         .filter(|a| a.len() == 3)
         .ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", "expected 3-element coordinate array"))?;
-    Ok([
-        arr[0].as_u64().ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", "bad coord"))? as u32,
-        arr[1].as_u64().ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", "bad coord"))? as u32,
-        arr[2].as_u64().ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", "bad coord"))? as u32,
-    ])
+    let mut out = [0u32; 3];
+    for (i, item) in arr.iter().enumerate() {
+        let raw = item
+            .as_u64()
+            .ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", "bad coord"))?;
+        out[i] = u32::try_from(raw)
+            .map_err(|_| TimelineError::new("E_TIMELINE_JSON", "coord overflows u32"))?;
+    }
+    Ok(out)
 }
 
 fn unhex(s: &str) -> Result<Vec<u8>, TimelineError> {
@@ -641,4 +701,44 @@ fn req_u64(v: &JsonValue, key: &str) -> Result<u64, TimelineError> {
     v.get(key)
         .and_then(JsonValue::as_u64)
         .ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", format!("missing integer field `{key}`")))
+}
+
+fn req_u32(v: &JsonValue, key: &str) -> Result<u32, TimelineError> {
+    u32::try_from(req_u64(v, key)?)
+        .map_err(|_| TimelineError::new("E_TIMELINE_JSON", format!("field `{key}` overflows u32")))
+}
+
+fn opt_str<'a>(v: &'a JsonValue, key: &str) -> Result<Option<&'a str>, TimelineError> {
+    match v.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Str(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(TimelineError::new("E_TIMELINE_JSON", format!("field `{key}` must be a string or null"))),
+    }
+}
+
+fn opt_u64(v: &JsonValue, key: &str) -> Result<Option<u64>, TimelineError> {
+    match v.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(x) => x
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| TimelineError::new("E_TIMELINE_JSON", format!("field `{key}` must be an integer or null"))),
+    }
+}
+
+fn opt_u32(v: &JsonValue, key: &str) -> Result<Option<u32>, TimelineError> {
+    match opt_u64(v, key)? {
+        None => Ok(None),
+        Some(n) => u32::try_from(n)
+            .map(Some)
+            .map_err(|_| TimelineError::new("E_TIMELINE_JSON", format!("field `{key}` overflows u32"))),
+    }
+}
+
+fn opt_bool(v: &JsonValue, key: &str) -> Result<Option<bool>, TimelineError> {
+    match v.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(TimelineError::new("E_TIMELINE_JSON", format!("field `{key}` must be a bool or null"))),
+    }
 }

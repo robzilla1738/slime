@@ -429,7 +429,10 @@ impl TimelineIndex {
                 continue;
             }
             if matches!(target, TimelineTarget::Event { .. })
-                || self.accept_write(ev, to_idx, include_rolled_back).is_some()
+                || matches!(
+                    self.accept_write(ev, to_idx, include_rolled_back),
+                    Some(None)
+                )
             {
                 out.push(idx);
             }

@@ -491,4 +491,125 @@ fn w02_cli_query_agent_json_and_human_parity_across_formats() {
             .map(<[JsonValue]>::len),
         Some(1)
     );
+
+    // 5. CLI history distinguishes committed vs rolled-back DB tx outcomes
+    let db_hist_json = run_cli(&["query", r2_s, "history", "--target", target, "--json"]);
+    let db_hist_human = run_cli(&["query", r2_s, "history", "--target", target]);
+    let db_hist = parse_json(&db_hist_json).expect("db hist json");
+    let outcomes: Vec<&str> = db_hist
+        .get("items")
+        .and_then(JsonValue::as_array)
+        .expect("items")
+        .iter()
+        .filter_map(|it| it.get("db_tx_outcome").and_then(JsonValue::as_str))
+        .collect();
+    assert!(outcomes.contains(&"committed") && outcomes.contains(&"rolled_back"));
+    assert!(db_hist_human.contains("db_tx_outcome=committed"));
+    assert!(db_hist_human.contains("db_tx_outcome=rolled_back"));
+
+    // 6. SLMTIM01 with leading whitespace loads cleanly via CLI
+    let ws_tim_path = dir.0.join("ws_tim.slimerun");
+    fs::write(&ws_tim_path, format!("  \n\t{}", fs::read_to_string(&tim_path).expect("read")))
+        .expect("write");
+    let ws_json = run_cli(&["query", ws_tim_path.to_str().expect("utf8"), "jump", "--at", "0", "--json"]);
+    assert_eq!(
+        parse_json(&ws_json)
+            .expect("json")
+            .get("event")
+            .and_then(|e| e.get("step"))
+            .and_then(JsonValue::as_u64),
+        Some(9)
+    );
+
+    // 7. SLMRUN02 StagedWrite `"writes"` payload resolves via CLI
+    let mut sw_arch = RequestArchive::new(RequestHeader::default());
+    let hsw = LogicalHandle { generation: 1, slot: 3 };
+    sw_arch.events.push(RequestEvent {
+        seq: 1,
+        kind: RunEventKind::TxCommitIntent,
+        task_id: 1,
+        request_id: "rsw".to_owned(),
+        handle: Some(hsw),
+        monotonic_ns: Some(1),
+        span: None,
+        callers: vec!["staged_handler".to_owned()],
+        payload: mini_json::parse(r#"{"writes":[{"table":"ledger","op":"insert","pk":"42","version":1,"cols":{"amount":{"t":"i64","v":500}}}]}"#).expect("json"),
+    });
+    sw_arch.events.push(RequestEvent {
+        seq: 2,
+        kind: RunEventKind::TxOutcome,
+        task_id: 1,
+        request_id: "rsw".to_owned(),
+        handle: Some(hsw),
+        monotonic_ns: Some(2),
+        span: None,
+        callers: vec!["staged_handler".to_owned()],
+        payload: mini_json::parse(r#"{"outcome":"committed"}"#).expect("json"),
+    });
+    let sw_path = dir.0.join("staged.slimerun");
+    fs::write(&sw_path, sw_arch.encode().expect("encode sw")).expect("write");
+    let sw_json = run_cli(&["query", sw_path.to_str().expect("utf8"), "cause", "--target", "db:ledger#42.amount", "--json"]);
+    let sw_parsed = parse_json(&sw_json).expect("sw json");
+    assert_eq!(sw_parsed.get("verdict").and_then(JsonValue::as_str), Some("found"));
+    assert_eq!(
+        sw_parsed
+            .get("direct_write")
+            .and_then(|d| d.get("db_tx_outcome"))
+            .and_then(JsonValue::as_str),
+        Some("committed")
+    );
+}
+
+#[test]
+fn w02_round2_gpu_debugger_separates_storage_and_workgroup_spaces() {
+    let mut gm = GpuModule::new("w02_gpu_spaces");
+    let s_id = gm.add_global(GpuGlobalVar {
+        name: "shared_name".to_owned(),
+        group: 0,
+        binding: 0,
+        space: GpuAddressSpace::StorageReadWrite,
+        ty: GpuType::runtime_array(GpuType::Scalar(GpuScalar::U32)),
+        source_table: None,
+        source_column: None,
+    });
+    let w_id = gm.add_global(GpuGlobalVar {
+        name: "shared_name".to_owned(),
+        group: 0,
+        binding: 0,
+        space: GpuAddressSpace::WorkGroup,
+        ty: GpuType::Array {
+            elem: Box::new(GpuType::Scalar(GpuScalar::U32)),
+            len: 1,
+        },
+        source_table: None,
+        source_column: None,
+    });
+    gm.add_function(GpuFunction {
+        name: "both_spaces".to_owned(),
+        params: Vec::new(),
+        ret: GpuReturn { ty: GpuType::Unit, binding: None },
+        stage: Some(GpuStage::Compute),
+        workgroup_size: Some([1, 1, 1]),
+        body: vec![
+            GpuStmt::Assign {
+                target: GpuPlace::global(s_id).index(GpuExpr::Literal(GpuLiteral::U32(0))),
+                value: GpuExpr::Literal(GpuLiteral::U32(11)),
+            },
+            GpuStmt::Barrier { barrier: GpuBarrier::Storage, span: None },
+            GpuStmt::Assign {
+                target: GpuPlace::global(w_id).index(GpuExpr::Literal(GpuLiteral::U32(0))),
+                value: GpuExpr::Literal(GpuLiteral::U32(22)),
+            },
+        ],
+    });
+    let mut globals = std::collections::BTreeMap::new();
+    globals.insert(0u32, OracleValue::Array(vec![OracleValue::U32(0)]));
+    let mut dbg = GpuKernelDebugger::new(&gm, "both_spaces", [0, 0, 0], [1, 1, 1], globals, 10_000)
+        .expect("gpu dbg");
+    let tl = record_gpu_debugger(&mut dbg, 9).expect("record gpu");
+    // Steps across writes and barriers must be strictly monotonic, and storage vs workgroup must not chain.
+    for pair in tl.events.windows(2) {
+        assert!(pair[0].step < pair[1].step, "non-monotonic steps: {} vs {}", pair[0].step, pair[1].step);
+    }
+    assert!(tl.flows.is_empty(), "storage:shared_name[0] and workgroup:shared_name[0] must not link");
 }

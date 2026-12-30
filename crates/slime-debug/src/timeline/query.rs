@@ -139,8 +139,10 @@ pub struct CauseHop {
     pub after: Option<String>,
     /// Optional edge note.
     pub note: String,
-    /// Database tx/row metadata summary when applicable.
+    /// Database transaction ID when applicable.
     pub db_tx_id: Option<u64>,
+    /// Database transaction outcome (`committed`, `rolled_back`, `uncertain`, `pending`).
+    pub db_tx_outcome: Option<String>,
     /// GPU kernel dispatch ID when applicable.
     pub kernel_dispatch: Option<u64>,
     /// Call stack snapshot (innermost first).
@@ -166,6 +168,8 @@ pub struct CauseReport {
     pub origin_write: Option<CauseHop>,
     /// Ordered hops from `direct_write` backwards to `origin_write`.
     pub chain: Vec<CauseHop>,
+    /// True when `max_depth` cut off backward traversal before reaching all causal roots.
+    pub origin_truncated: bool,
     /// Number of manual `step_back` operations from `at_event` to `direct_write`.
     pub manual_step_back_distance: Option<usize>,
     /// Number of manual `step_back` operations from `at_event` to `origin_write`.
@@ -215,6 +219,13 @@ pub enum TimelineAnswer {
         /// Coverage status.
         coverage: CoverageStatus,
     },
+    /// Explicit query error (e.g. out-of-range event index).
+    Error {
+        /// Stable error code.
+        code: &'static str,
+        /// Human-readable error detail.
+        detail: String,
+    },
 }
 
 /// Execute `query` over `timeline`, returning identical structured data for human
@@ -223,9 +234,17 @@ pub fn execute_timeline_query(tl: &Timeline, query: &TimelineQuery) -> TimelineA
     let last_idx = tl.events.len().checked_sub(1);
     match query {
         TimelineQuery::JumpToEvent { event_idx } => {
-            let hop = tl.events.get(*event_idx).map(|ev| Box::new(make_hop(ev, "event", "")));
+            let Some(ev) = tl.events.get(*event_idx) else {
+                return TimelineAnswer::Error {
+                    code: "E_EVENT_OOB",
+                    detail: format!(
+                        "event index {event_idx} out of range (len={})",
+                        tl.events.len()
+                    ),
+                };
+            };
             TimelineAnswer::Position {
-                hop,
+                hop: Some(Box::new(make_hop(tl, ev, *event_idx, "event", ""))),
                 total_events: tl.events.len(),
                 coverage: tl.meta.coverage.clone(),
             }
@@ -234,8 +253,8 @@ pub fn execute_timeline_query(tl: &Timeline, query: &TimelineQuery) -> TimelineA
             let hop = tl
                 .index
                 .event_idx_for_step(*step)
-                .and_then(|i| tl.events.get(i))
-                .map(|ev| Box::new(make_hop(ev, "event", "")));
+                .and_then(|i| tl.events.get(i).map(|ev| (i, ev)))
+                .map(|(i, ev)| Box::new(make_hop(tl, ev, i, "event", "")));
             TimelineAnswer::Position {
                 hop,
                 total_events: tl.events.len(),
@@ -243,14 +262,19 @@ pub fn execute_timeline_query(tl: &Timeline, query: &TimelineQuery) -> TimelineA
             }
         }
         TimelineQuery::StepBack { from_event, steps } => {
-            let target = if *from_event >= tl.events.len() {
-                None
-            } else {
-                from_event.checked_sub(*steps)
-            };
+            if *from_event >= tl.events.len() {
+                return TimelineAnswer::Error {
+                    code: "E_EVENT_OOB",
+                    detail: format!(
+                        "from_event {from_event} out of range (len={})",
+                        tl.events.len()
+                    ),
+                };
+            }
+            let target = from_event.checked_sub(*steps);
             let hop = target
-                .and_then(|i| tl.events.get(i))
-                .map(|ev| Box::new(make_hop(ev, "event", "")));
+                .and_then(|i| tl.events.get(i).map(|ev| (i, ev)))
+                .map(|(i, ev)| Box::new(make_hop(tl, ev, i, "event", "")));
             TimelineAnswer::Position {
                 hop,
                 total_events: tl.events.len(),
@@ -292,7 +316,7 @@ pub fn execute_timeline_query(tl: &Timeline, query: &TimelineQuery) -> TimelineA
                 tl.index
                     .history(&tl.events, target, from_idx, to_idx, *include_rolled_back)
                     .into_iter()
-                    .map(|i| make_hop(&tl.events[i], tl.events[i].kind_label(), ""))
+                    .map(|i| make_hop(tl, &tl.events[i], to_idx, tl.events[i].kind_label(), ""))
                     .collect()
             };
             TimelineAnswer::History {
@@ -316,11 +340,12 @@ pub fn execute_timeline_query(tl: &Timeline, query: &TimelineQuery) -> TimelineA
                 })
                 .collect();
             let total_matching = matched.len();
+            let at_end = last_idx.unwrap_or(0);
             let items = matched
                 .into_iter()
                 .skip(*offset)
                 .take(*limit)
-                .map(|ev| make_hop(ev, ev.kind_label(), ""))
+                .map(|ev| make_hop(tl, ev, at_end, ev.kind_label(), ""))
                 .collect();
             TimelineAnswer::Events {
                 items,
@@ -331,12 +356,16 @@ pub fn execute_timeline_query(tl: &Timeline, query: &TimelineQuery) -> TimelineA
         TimelineQuery::TasksAt { at_event } => {
             let bound = at_event.or(last_idx);
             let items = match bound {
-                Some(idx) if !tl.events.is_empty() => tl
-                    .index
-                    .active_tasks_at(idx.min(tl.events.len() - 1))
-                    .into_iter()
-                    .map(|(tid, eidx)| (tid, make_hop(&tl.events[eidx], tl.events[eidx].kind_label(), "")))
-                    .collect(),
+                Some(idx) if !tl.events.is_empty() => {
+                    let clamped = idx.min(tl.events.len() - 1);
+                    tl.index
+                        .active_tasks_at(clamped)
+                        .into_iter()
+                        .map(|(tid, eidx)| {
+                            (tid, make_hop(tl, &tl.events[eidx], clamped, tl.events[eidx].kind_label(), ""))
+                        })
+                        .collect()
+                }
                 _ => Vec::new(),
             };
             TimelineAnswer::Tasks {
@@ -368,6 +397,7 @@ fn run_cause(
             direct_write: None,
             origin_write: None,
             chain: Vec::new(),
+            origin_truncated: false,
             manual_step_back_distance: None,
             to_origin_distance: None,
             elapsed_us: t0.elapsed().as_micros() as u64,
@@ -375,8 +405,12 @@ fn run_cause(
     }
 
     let Some(at_idx) = bound else {
+        let verdict = match tl.meta.coverage.inconclusive_if_not_found() {
+            Some((reason, detail)) => CauseVerdict::Inconclusive { reason, detail },
+            None => CauseVerdict::NotFound,
+        };
         return CauseReport {
-            verdict: CauseVerdict::NotFound,
+            verdict,
             questions_asked: 1,
             query_target: label,
             at_event: None,
@@ -384,6 +418,7 @@ fn run_cause(
             direct_write: None,
             origin_write: None,
             chain: Vec::new(),
+            origin_truncated: false,
             manual_step_back_distance: None,
             to_origin_distance: None,
             elapsed_us: t0.elapsed().as_micros() as u64,
@@ -407,6 +442,7 @@ fn run_cause(
             direct_write: None,
             origin_write: None,
             chain: Vec::new(),
+            origin_truncated: false,
             manual_step_back_distance: None,
             to_origin_distance: None,
             elapsed_us: t0.elapsed().as_micros() as u64,
@@ -414,8 +450,12 @@ fn run_cause(
     }
 
     let Some(start_idx) = hit_opt else {
+        let verdict = match tl.meta.coverage.inconclusive_if_not_found() {
+            Some((reason, detail)) => CauseVerdict::Inconclusive { reason, detail },
+            None => CauseVerdict::NotFound,
+        };
         return CauseReport {
-            verdict: CauseVerdict::NotFound,
+            verdict,
             questions_asked: 1,
             query_target: label,
             at_event: Some(at_idx),
@@ -423,14 +463,17 @@ fn run_cause(
             direct_write: None,
             origin_write: None,
             chain: Vec::new(),
+            origin_truncated: false,
             manual_step_back_distance: None,
             to_origin_distance: None,
             elapsed_us: t0.elapsed().as_micros() as u64,
         };
     };
 
-    let direct_hop = make_hop(&tl.events[start_idx], "direct_write", "");
+    let direct_hop = make_hop(tl, &tl.events[start_idx], at_idx, "direct_write", "");
     let mut chain = vec![direct_hop.clone()];
+    let mut root_indices: Vec<usize> = Vec::new();
+    let mut origin_truncated = false;
 
     if max_depth > 0 {
         let mut visited = BTreeSet::new();
@@ -438,23 +481,57 @@ fn run_cause(
         visited.insert(start_idx);
         queue.push_back((start_idx, 0usize));
         while let Some((cur, depth)) = queue.pop_front() {
-            if depth >= max_depth {
+            let incoming = tl.index.incoming(cur);
+            if incoming.is_empty() {
+                root_indices.push(cur);
                 continue;
             }
-            for &(prev_idx, fkind, flow_i) in tl.index.incoming(cur) {
+            if depth >= max_depth {
+                origin_truncated = true;
+                continue;
+            }
+            let mut expanded = false;
+            for &(prev_idx, fkind, flow_i) in incoming {
                 if !visited.insert(prev_idx) {
                     continue;
                 }
+                expanded = true;
                 let note = tl.flows.get(flow_i).map_or("", |f| f.note.as_str());
-                chain.push(make_hop(&tl.events[prev_idx], fkind.as_str(), note));
+                chain.push(make_hop(tl, &tl.events[prev_idx], at_idx, fkind.as_str(), note));
                 queue.push_back((prev_idx, depth + 1));
             }
+            if !expanded {
+                root_indices.push(cur);
+            }
         }
+    } else if !tl.index.incoming(start_idx).is_empty() {
+        origin_truncated = true;
+    } else {
+        root_indices.push(start_idx);
     }
 
-    let origin_hop = chain.last().cloned().unwrap_or_else(|| direct_hop.clone());
+    // Choose the earliest causal root by `(step, event_idx)`, preferring write events
+    // over non-write markers when roots exist; withhold origin when truncated by `max_depth`.
+    let origin_hop = if origin_truncated {
+        None
+    } else {
+        let chosen = root_indices
+            .iter()
+            .copied()
+            .filter(|&i| matches!(&tl.events[i].kind, EventKind::Write(_)))
+            .min_by_key(|&i| (tl.events[i].step, i))
+            .or_else(|| root_indices.iter().copied().min_by_key(|&i| (tl.events[i].step, i)))
+            .unwrap_or(start_idx);
+        chain
+            .iter()
+            .find(|h| h.event_idx == chosen)
+            .cloned()
+            .or_else(|| Some(direct_hop.clone()))
+    };
     let manual_dist = at_idx.saturating_sub(direct_hop.event_idx);
-    let origin_dist = at_idx.saturating_sub(origin_hop.event_idx);
+    let origin_dist = origin_hop
+        .as_ref()
+        .map(|o| at_idx.saturating_sub(o.event_idx));
 
     CauseReport {
         verdict: CauseVerdict::Found,
@@ -463,16 +540,23 @@ fn run_cause(
         at_event: Some(at_idx),
         coverage: tl.meta.coverage.clone(),
         direct_write: Some(direct_hop),
-        origin_write: Some(origin_hop),
+        origin_write: origin_hop,
         chain,
+        origin_truncated,
         manual_step_back_distance: Some(manual_dist),
-        to_origin_distance: Some(origin_dist),
+        to_origin_distance: origin_dist,
         elapsed_us: t0.elapsed().as_micros() as u64,
     }
 }
 
-fn make_hop(ev: &TimelineEvent, hop_kind: &str, note: &str) -> CauseHop {
-    let (before, after, db_tx_id, kernel_dispatch) = match &ev.kind {
+fn make_hop(
+    tl: &Timeline,
+    ev: &TimelineEvent,
+    at_idx: usize,
+    hop_kind: &str,
+    note: &str,
+) -> CauseHop {
+    let (before, after, db_tx_id, db_tx_outcome, kernel_dispatch) = match &ev.kind {
         EventKind::Write(w) => {
             let bef = w.before.map(|s| s.encode()).or_else(|| {
                 (!w.prev_bytes.is_empty()).then(|| format!("0x{}", hex_bytes(&w.prev_bytes)))
@@ -480,30 +564,42 @@ fn make_hop(ev: &TimelineEvent, hop_kind: &str, note: &str) -> CauseHop {
             let aft = w.after.map(|s| s.encode()).or_else(|| {
                 (!w.new_bytes.is_empty()).then(|| format!("0x{}", hex_bytes(&w.new_bytes)))
             });
-            (
-                bef,
-                aft,
-                w.db.as_ref().map(|d| d.tx_id),
-                w.kernel.as_ref().map(|k| k.dispatch_id),
-            )
+            let (tx_id, tx_out) = match &w.db {
+                Some(d) => {
+                    let eff = if d.op == super::DbRowOp::Snapshot {
+                        super::DbTxOutcome::Committed
+                    } else {
+                        tl.index.effective_tx_outcome(d.tx_id, d.outcome, at_idx)
+                    };
+                    (Some(d.tx_id), Some(eff.as_str().to_owned()))
+                }
+                None => (None, None),
+            };
+            (bef, aft, tx_id, tx_out, w.kernel.as_ref().map(|k| k.dispatch_id))
         }
-        EventKind::DbTxBoundary { tx_id, outcome, .. } => {
-            (None, Some(outcome.as_str().to_owned()), Some(*tx_id), None)
-        }
+        EventKind::DbTxBoundary { tx_id, outcome, .. } => (
+            None,
+            Some(outcome.as_str().to_owned()),
+            Some(*tx_id),
+            Some(outcome.as_str().to_owned()),
+            None,
+        ),
         EventKind::KernelBarrier {
             dispatch_id,
             barrier,
             ..
-        } => (None, Some(barrier.clone()), None, Some(*dispatch_id)),
+        } => (None, Some(barrier.clone()), None, None, Some(*dispatch_id)),
         EventKind::ChannelTransfer { value_summary, .. } => {
-            (None, Some(value_summary.clone()), None, None)
+            (None, Some(value_summary.clone()), None, None, None)
         }
-        EventKind::Cap { outcome, .. } => (None, Some(outcome.clone()), None, None),
-        EventKind::Trap { message, .. } => (None, Some(message.clone()), None, None),
-        EventKind::Note { detail, .. } => (None, Some(detail.clone()), None, None),
-        EventKind::TaskSwitch { to_task, .. } => (None, Some(format!("task:{to_task}")), None, None),
+        EventKind::Cap { outcome, .. } => (None, Some(outcome.clone()), None, None, None),
+        EventKind::Trap { message, .. } => (None, Some(message.clone()), None, None, None),
+        EventKind::Note { detail, .. } => (None, Some(detail.clone()), None, None, None),
+        EventKind::TaskSwitch { to_task, .. } => {
+            (None, Some(format!("task:{to_task}")), None, None, None)
+        }
         EventKind::TaskSpawn { child_task, .. } => {
-            (None, Some(format!("child:{child_task}")), None, None)
+            (None, Some(format!("child:{child_task}")), None, None, None)
         }
     };
     let call_stack = ev
@@ -527,6 +623,7 @@ fn make_hop(ev: &TimelineEvent, hop_kind: &str, note: &str) -> CauseHop {
         after,
         note: note.to_owned(),
         db_tx_id,
+        db_tx_outcome,
         kernel_dispatch,
         call_stack,
     }
@@ -561,7 +658,11 @@ impl TimelineAnswer {
                 write_opt_usize(&mut out, r.manual_step_back_distance);
                 out.push_str(",\"to_origin_distance\":");
                 write_opt_usize(&mut out, r.to_origin_distance);
-                let _ = write!(out, ",\"elapsed_us\":{}", r.elapsed_us);
+                let _ = write!(
+                    out,
+                    ",\"origin_truncated\":{},\"elapsed_us\":{}",
+                    r.origin_truncated, r.elapsed_us
+                );
                 if let CauseVerdict::Inconclusive { reason, detail } = &r.verdict {
                     out.push_str(",\"inconclusive_code\":");
                     push_json_str(&mut out, reason.code());
@@ -635,6 +736,13 @@ impl TimelineAnswer {
                 }
                 out.push_str("]}");
             }
+            Self::Error { code, detail } => {
+                out.push_str("{\"kind\":\"error\",\"code\":");
+                push_json_str(&mut out, code);
+                out.push_str(",\"detail\":");
+                push_json_str(&mut out, detail);
+                out.push('}');
+            }
         }
         out
     }
@@ -643,6 +751,9 @@ impl TimelineAnswer {
     pub fn render_human(&self) -> String {
         let mut out = String::new();
         match self {
+            Self::Error { code, detail } => {
+                let _ = writeln!(out, "error ({code}): {detail}");
+            }
             Self::Position {
                 hop,
                 total_events,
@@ -691,9 +802,18 @@ impl TimelineAnswer {
                 }
                 CauseVerdict::Found => {
                     if let Some(d) = &r.direct_write {
+                        let tx_s = format_hop_tags(d);
+                        let origin_s = r
+                            .to_origin_distance
+                            .map_or_else(String::new, |dist| format!(" to_origin={dist}"));
+                        let trunc_s = if r.origin_truncated {
+                            " origin_truncated=true"
+                        } else {
+                            ""
+                        };
                         let _ = writeln!(
                             out,
-                            "cause for {} @ event #{} (step #{}, {}, task {}, func={}, {}:{}:{}) {} -> {} [questions={}, manual_step_back={}, elapsed={}us]",
+                            "cause for {} @ event #{} (step #{}, {}, task {}, func={}, {}:{}:{}{tx_s}) {} -> {} [questions={}, manual_step_back={}{origin_s}{trunc_s}, elapsed={}us]",
                             r.query_target,
                             d.event_idx,
                             d.step,
@@ -709,11 +829,29 @@ impl TimelineAnswer {
                             r.manual_step_back_distance.unwrap_or(0),
                             r.elapsed_us
                         );
+                        if !d.call_stack.is_empty() {
+                            let _ = writeln!(out, "  stack: {}", d.call_stack.join(" -> "));
+                        }
                     }
-                    for h in r.chain.iter().skip(1) {
+                    if let Some(o) = &r.origin_write {
                         let _ = writeln!(
                             out,
-                            "  <- [{}] event #{} (step #{}, {}, task {}, func={}, {}:{}:{}) {} {}",
+                            "  origin: event #{} (step #{}, {}, task {}, func={}, {}:{}:{})",
+                            o.event_idx,
+                            o.step,
+                            o.engine.as_str(),
+                            o.task_id,
+                            o.func,
+                            o.file,
+                            o.line,
+                            o.col
+                        );
+                    }
+                    for h in r.chain.iter().skip(1) {
+                        let tx_s = format_hop_tags(h);
+                        let _ = writeln!(
+                            out,
+                            "  <- [{}] event #{} (step #{}, {}, task {}, func={}, {}:{}:{}{tx_s}) {} {} -> {} {}",
                             h.hop_kind,
                             h.event_idx,
                             h.step,
@@ -724,6 +862,8 @@ impl TimelineAnswer {
                             h.line,
                             h.col,
                             h.target,
+                            h.before.as_deref().unwrap_or("<none>"),
+                            h.after.as_deref().unwrap_or("<none>"),
                             h.note
                         );
                     }
@@ -736,9 +876,10 @@ impl TimelineAnswer {
             } => {
                 let _ = writeln!(out, "history for {query_target} ({} entries, {}):", items.len(), coverage.as_str());
                 for h in items {
+                    let tx_s = format_hop_tags(h);
                     let _ = writeln!(
                         out,
-                        "  #{} step={} t{} [{}] {} {} -> {} @ {}:{}:{}",
+                        "  #{} step={} t{} [{}]{tx_s} {} {} -> {} @ {}:{}:{}",
                         h.event_idx,
                         h.step,
                         h.task_id,
@@ -824,6 +965,20 @@ fn write_opt_str(out: &mut String, val: Option<&str>) {
     }
 }
 
+fn format_hop_tags(h: &CauseHop) -> String {
+    let mut s = String::new();
+    if let Some(tx) = h.db_tx_id {
+        let _ = write!(s, " db_tx={tx}");
+    }
+    if let Some(out) = &h.db_tx_outcome {
+        let _ = write!(s, " db_tx_outcome={out}");
+    }
+    if let Some(k) = h.kernel_dispatch {
+        let _ = write!(s, " kernel_dispatch={k}");
+    }
+    s
+}
+
 fn write_opt_hop(out: &mut String, hop: Option<&CauseHop>) {
     match hop {
         Some(h) => write_hop(out, h),
@@ -854,6 +1009,8 @@ fn write_hop(out: &mut String, h: &CauseHop) {
     push_json_str(out, &h.note);
     out.push_str(",\"db_tx_id\":");
     write_opt_u64(out, h.db_tx_id);
+    out.push_str(",\"db_tx_outcome\":");
+    write_opt_str(out, h.db_tx_outcome.as_deref());
     out.push_str(",\"kernel_dispatch\":");
     write_opt_u64(out, h.kernel_dispatch);
     out.push_str(",\"call_stack\":[");

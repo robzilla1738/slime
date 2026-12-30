@@ -9,7 +9,7 @@ use slime_replay::identity::{
     CausalEdgeKind, DataClass, ExecutionEngine, IdentityTrace, ResourceFamily,
 };
 use slime_replay::mini_json::Json;
-use slime_replay::request_run::{DbCell, RequestArchive, TablePrestate};
+use slime_replay::request_run::{DbCell, RequestArchive, StagedWrite, TablePrestate};
 use slime_replay::slimerun::RunEventKind;
 use slime_replay::task_orders::offline::{Completeness, OfflineDecisionBundle, ScheduleModel};
 use slime_replay::vm_trace::{Observation, Scalar, VmTrace};
@@ -371,6 +371,7 @@ pub fn from_request_archive(
             }
             RunEventKind::TxPrestate | RunEventKind::TxCommitIntent => {
                 let is_pre = ev.kind == RunEventKind::TxPrestate;
+                let mut row_entries: Vec<(String, u64, DeltaRow)> = Vec::new();
                 let tables = ev
                     .payload
                     .get("tables")
@@ -412,69 +413,127 @@ pub fn from_request_archive(
                         } else {
                             Vec::new()
                         };
-                    for DeltaRow { row_key, op, col, bytes: new_bytes } in row_items {
-                        let idx = events.len();
-                        let field_path = match &col {
-                            Some(c) => format!("db:{table_name}#{row_key}.{c}"),
-                            None => format!("db:{table_name}#{row_key}"),
-                        };
-                        if let Some(&req_idx) = req_start_event.get(&ev.request_id) {
-                            flows.push(ValueFlowEdge {
-                                from_event: req_idx,
-                                to_event: idx,
-                                kind: FlowKind::DbRowWrite,
-                                note: format!("request {} -> {field_path}", ev.request_id),
-                            });
-                        }
-                        if let Some(prev_tx_ev) = tx_events.get(&tx_id).and_then(|v| v.last()).copied() {
-                            if !is_pre {
-                                flows.push(ValueFlowEdge {
-                                    from_event: prev_tx_ev,
-                                    to_event: idx,
-                                    kind: FlowKind::DbRowWrite,
-                                    note: format!("tx {tx_id} staged {field_path}"),
-                                });
+                    for item in row_items {
+                        row_entries.push((table_name.to_owned(), conn, item));
+                    }
+                }
+                if let Some(writes) = ev.payload.get("writes").and_then(Json::as_arr) {
+                    for wj in writes {
+                        let sw = StagedWrite::from_json(wj)
+                            .map_err(|e| TimelineError::new("E_SLMRUN02", e))?;
+                        let op = parse_db_row_op(&sw.op);
+                        if op == DbRowOp::Remove || sw.cols.is_empty() {
+                            row_entries.push((
+                                sw.table,
+                                0,
+                                DeltaRow {
+                                    row_key: sw.pk,
+                                    op,
+                                    col: None,
+                                    bytes: Vec::new(),
+                                },
+                            ));
+                        } else {
+                            for (col, val) in sw.cols {
+                                row_entries.push((
+                                    sw.table.clone(),
+                                    0,
+                                    DeltaRow {
+                                        row_key: sw.pk.clone(),
+                                        op,
+                                        col: Some(col),
+                                        bytes: val.display_compact().into_bytes(),
+                                    },
+                                ));
                             }
                         }
-                        tx_events.entry(tx_id).or_default().push(idx);
-                        events.push(TimelineEvent {
-                            event_idx: idx,
-                            step: ev.seq,
-                            task_id: ev.task_id,
-                            engine,
-                            loc: loc.clone(),
-                            call_stack: call_stack.clone(),
-                            kind: EventKind::Write(Box::new(WriteMeta {
-                                addr: None,
-                                field_path: Some(field_path),
-                                frame: 0,
-                                owner: 0,
-                                slot: 0,
-                                prev_bytes: Vec::new(),
-                                new_bytes,
-                                before: None,
-                                after: None,
-                                db: Some(DbRowMeta {
-                                    table: table_name.to_owned(),
-                                    row_key,
-                                    column: col,
-                                    tx_id,
-                                    connection: conn,
-                                    op,
-                                    outcome: if is_pre {
-                                        DbTxOutcome::Committed
-                                    } else {
-                                        DbTxOutcome::Pending
-                                    },
-                                }),
-                                kernel: None,
-                            })),
-                            is_secret: false,
+                    }
+                }
+                let effective_tx_id = if ev.handle.is_none() && !is_pre {
+                    u64::MAX.saturating_sub(ev.seq)
+                } else {
+                    tx_id
+                };
+                for (table_name, conn, DeltaRow { row_key, op, col, bytes: new_bytes }) in row_entries {
+                    let idx = events.len();
+                    let field_path = match &col {
+                        Some(c) => format!("db:{table_name}#{row_key}.{c}"),
+                        None => format!("db:{table_name}#{row_key}"),
+                    };
+                    if let Some(&req_idx) = req_start_event.get(&ev.request_id) {
+                        flows.push(ValueFlowEdge {
+                            from_event: req_idx,
+                            to_event: idx,
+                            kind: FlowKind::DbRowWrite,
+                            note: format!("request {} -> {field_path}", ev.request_id),
                         });
                     }
+                    if let Some(prev_tx_ev) =
+                        tx_events.get(&effective_tx_id).and_then(|v| v.last()).copied()
+                    {
+                        if !is_pre {
+                            flows.push(ValueFlowEdge {
+                                from_event: prev_tx_ev,
+                                to_event: idx,
+                                kind: FlowKind::DbRowWrite,
+                                note: format!("tx {effective_tx_id} staged {field_path}"),
+                            });
+                        }
+                    }
+                    tx_events.entry(effective_tx_id).or_default().push(idx);
+                    events.push(TimelineEvent {
+                        event_idx: idx,
+                        step: ev.seq,
+                        task_id: ev.task_id,
+                        engine,
+                        loc: loc.clone(),
+                        call_stack: call_stack.clone(),
+                        kind: EventKind::Write(Box::new(WriteMeta {
+                            addr: None,
+                            field_path: Some(field_path),
+                            frame: 0,
+                            owner: 0,
+                            slot: 0,
+                            prev_bytes: Vec::new(),
+                            new_bytes,
+                            before: None,
+                            after: None,
+                            db: Some(DbRowMeta {
+                                table: table_name,
+                                row_key,
+                                column: col,
+                                tx_id: effective_tx_id,
+                                connection: conn,
+                                op,
+                                outcome: if is_pre {
+                                    DbTxOutcome::Committed
+                                } else {
+                                    DbTxOutcome::Pending
+                                },
+                            }),
+                            kernel: None,
+                        })),
+                        is_secret: false,
+                    });
                 }
             }
             RunEventKind::TxOutcome => {
+                if ev.handle.is_none() {
+                    events.push(TimelineEvent {
+                        event_idx: events.len(),
+                        step: ev.seq,
+                        task_id: ev.task_id,
+                        engine,
+                        loc,
+                        call_stack,
+                        kind: EventKind::Note {
+                            label: "tx_outcome_unhandled".to_owned(),
+                            detail: ev.payload.to_compact(),
+                        },
+                        is_secret: false,
+                    });
+                    continue;
+                }
                 let raw_out = ev
                     .payload
                     .get("outcome")
@@ -623,13 +682,21 @@ pub fn from_request_archive(
         CoverageStatus::Redacted {
             fields: archive.header.redacted_fields.clone(),
         }
-    } else if !archive.header.complete || archive.header.dropped_events > 0 || has_gap {
+    } else if !archive.header.complete
+        || archive.header.dropped_events > 0
+        || archive.header.dropped_bytes > 0
+        || archive.header.excluded_requests > 0
+        || has_gap
+    {
         CoverageStatus::Partial {
-            reason: archive
-                .header
-                .incomplete_reason
-                .clone()
-                .unwrap_or_else(|| "incomplete SLMRUN02 archive".to_owned()),
+            reason: archive.header.incomplete_reason.clone().unwrap_or_else(|| {
+                format!(
+                    "dropped_events={} dropped_bytes={} excluded_requests={} has_gap={has_gap}",
+                    archive.header.dropped_events,
+                    archive.header.dropped_bytes,
+                    archive.header.excluded_requests
+                )
+            }),
         }
     } else {
         CoverageStatus::Complete
@@ -657,6 +724,15 @@ struct DeltaRow {
     bytes: Vec<u8>,
 }
 
+fn parse_db_row_op(s: &str) -> DbRowOp {
+    match s {
+        "remove" | "delete" => DbRowOp::Remove,
+        "update" | "upsert" => DbRowOp::Update,
+        "snapshot" => DbRowOp::Snapshot,
+        _ => DbRowOp::Put,
+    }
+}
+
 fn extract_delta_rows(delta: &[Json]) -> Result<Vec<DeltaRow>, TimelineError> {
     let mut out = Vec::new();
     for row in delta {
@@ -665,12 +741,10 @@ fn extract_delta_rows(delta: &[Json]) -> Result<Vec<DeltaRow>, TimelineError> {
             .or_else(|| row.get("rowid"))
             .map(|v| v.as_str().map_or_else(|| v.to_compact(), str::to_owned))
             .unwrap_or_else(|| "0".to_owned());
-        let op = match row.get("op").and_then(Json::as_str) {
-            Some("remove") => DbRowOp::Remove,
-            Some("put") => DbRowOp::Put,
-            Some("update") => DbRowOp::Update,
-            _ => DbRowOp::Put,
-        };
+        let op = row
+            .get("op")
+            .and_then(Json::as_str)
+            .map_or(DbRowOp::Put, parse_db_row_op);
         if op == DbRowOp::Remove {
             out.push(DeltaRow {
                 row_key,
@@ -721,7 +795,8 @@ pub fn from_offline_bundle(bundle: &OfflineDecisionBundle) -> Result<Timeline, T
         Completeness::NativeInterleavingsUnobserved { .. }
     );
 
-    for (i, eff) in bundle.effects.iter().enumerate() {
+    for eff in &bundle.effects {
+        let i = events.len();
         seq_to_idx.insert(eff.seq, i);
         let outcome_str = match &eff.outcome {
             Ok(v) => format!("{v:?}"),
@@ -729,7 +804,15 @@ pub fn from_offline_bundle(bundle: &OfflineDecisionBundle) -> Result<Timeline, T
         };
         let loc = SourceLoc::new("<slmoff01>", eff.seq as u32, 1, format!("{}.{}", eff.cap, eff.method));
         let kind = if eff.is_write {
-            let db = eff.resource_key.as_deref().and_then(parse_db_resource_key);
+            let db = eff.resource_key.as_deref().and_then(|key| {
+                let mut meta = parse_db_resource_key(key, eff.seq)?;
+                meta.outcome = if eff.outcome.is_ok() {
+                    DbTxOutcome::Committed
+                } else {
+                    DbTxOutcome::RolledBack
+                };
+                Some(meta)
+            });
             EventKind::Write(Box::new(WriteMeta {
                 addr: None,
                 field_path: eff
@@ -765,21 +848,57 @@ pub fn from_offline_bundle(bundle: &OfflineDecisionBundle) -> Result<Timeline, T
             kind,
             is_secret: false,
         });
+        if bundle.failing_seq == Some(eff.seq) || eff.outcome.is_err() {
+            let trap_idx = events.len();
+            let trap_kind = match &eff.outcome {
+                Err(slime_mir::TrapCode::OutOfBounds) => TrapKind::Bounds,
+                Err(slime_mir::TrapCode::IntegerOverflow) => TrapKind::Overflow,
+                Err(slime_mir::TrapCode::DivideByZero) => TrapKind::DivZero,
+                Err(slime_mir::TrapCode::AssertFailed) => TrapKind::Assertion,
+                _ => TrapKind::Panic,
+            };
+            let msg = bundle
+                .expected_failure
+                .clone()
+                .unwrap_or_else(|| format!("{}.{} failed at seq {}", eff.cap, eff.method, eff.seq));
+            flows.push(ValueFlowEdge {
+                from_event: i,
+                to_event: trap_idx,
+                kind: FlowKind::TrapOrigin,
+                note: msg.clone(),
+            });
+            events.push(TimelineEvent {
+                event_idx: trap_idx,
+                step: eff.seq,
+                task_id: eff.task_id,
+                engine: ExecutionEngine::Vm,
+                call_stack: Vec::new(),
+                loc: SourceLoc::new("<slmoff01>", eff.seq as u32, 1, format!("{}.{}", eff.cap, eff.method)),
+                kind: EventKind::Trap {
+                    kind: trap_kind,
+                    message: msg,
+                },
+                is_secret: false,
+            });
+        }
     }
 
-    for (i, eff) in bundle.effects.iter().enumerate() {
+    for eff in &bundle.effects {
+        let Some(&to_idx) = seq_to_idx.get(&eff.seq) else {
+            continue;
+        };
         for &dep in &eff.causal_deps {
             if let Some(&from_idx) = seq_to_idx.get(&dep) {
-                let fkind = if events[from_idx].task_id != events[i].task_id {
+                let fkind = if events[from_idx].task_id != events[to_idx].task_id {
                     FlowKind::ChannelHandoff
-                } else if matches!(&events[i].kind, EventKind::Write(w) if w.db.is_some()) {
+                } else if matches!(&events[to_idx].kind, EventKind::Write(w) if w.db.is_some()) {
                     FlowKind::DbRowWrite
                 } else {
                     FlowKind::CapEffect
                 };
                 flows.push(ValueFlowEdge {
                     from_event: from_idx,
-                    to_event: i,
+                    to_event: to_idx,
                     kind: fkind,
                     note: format!("dep seq {dep} -> {}", eff.seq),
                 });
@@ -818,7 +937,7 @@ pub fn from_offline_bundle(bundle: &OfflineDecisionBundle) -> Result<Timeline, T
     ))
 }
 
-fn parse_db_resource_key(key: &str) -> Option<DbRowMeta> {
+fn parse_db_resource_key(key: &str, tx_id: u64) -> Option<DbRowMeta> {
     let rest = key.strip_prefix("db:")?;
     let (table, tail) = rest.split_once('#')?;
     let (row_key, col) = match tail.split_once('.') {
@@ -829,24 +948,50 @@ fn parse_db_resource_key(key: &str) -> Option<DbRowMeta> {
         table: table.to_owned(),
         row_key,
         column: col,
-        tx_id: 1,
+        tx_id,
         connection: 0,
         op: DbRowOp::Put,
-        outcome: DbTxOutcome::Committed,
+        outcome: DbTxOutcome::Pending,
     })
 }
 
 /// Adapt a `T01` [`IdentityTrace`] (`SLMEID01`), keeping its engine, causal DAG,
-/// and strict coverage manifest honesty.
+/// distinct child task identities, non-write event kinds, and strict coverage honesty.
 pub fn from_identity_trace(trace: &IdentityTrace) -> Result<Timeline, TimelineError> {
+    use slime_replay::identity::OperationKind;
+
     trace
         .validate()
         .map_err(|e| TimelineError::new("E_SLMEID01", e.to_string()))?;
     let mut key_to_idx = HashMap::<String, usize>::with_capacity(trace.events.len());
+    let mut task_map = HashMap::<String, u32>::new();
+    let mut used_tids = std::collections::BTreeSet::<u32>::new();
+    let mut next_child_tid: u32 = 1;
     let mut events = Vec::with_capacity(trace.events.len());
+
+    // Reserve root task IDs first so child tasks never collide with a root task.
+    for ev in &trace.events {
+        if ev.id.task.spawn_path.is_empty() {
+            let root = ev.id.task.root_id as u32;
+            task_map.entry(ev.id.task.canonical_id()).or_insert_with(|| {
+                used_tids.insert(root);
+                root
+            });
+        }
+    }
 
     for (i, ev) in trace.events.iter().enumerate() {
         key_to_idx.insert(ev.logical_key(), i);
+        let task_key = ev.id.task.canonical_id();
+        let task_id = *task_map.entry(task_key).or_insert_with(|| {
+            while used_tids.contains(&next_child_tid) {
+                next_child_tid = next_child_tid.saturating_add(1);
+            }
+            let assigned = next_child_tid;
+            used_tids.insert(assigned);
+            next_child_tid = next_child_tid.saturating_add(1);
+            assigned
+        });
         let loc = SourceLoc::new(
             &ev.span.file_label,
             ev.span.line,
@@ -857,50 +1002,133 @@ pub fn from_identity_trace(trace: &IdentityTrace) -> Result<Timeline, TimelineEr
             ev.data_class,
             DataClass::Omitted(slime_replay::identity::OmissionReason::Redacted)
         );
-        let db = ev.resource.as_ref().and_then(|r| {
-            if matches!(r.family, ResourceFamily::DbConn | ResourceFamily::DbStmt | ResourceFamily::DbTx) {
-                parse_db_resource_key(&r.logical_name)
-            } else {
-                None
+        let res_tx_id = ev.resource.as_ref().map_or(0, |r| r.handle.pack());
+        let kind = match ev.id.op.kind {
+            OperationKind::LocalStore => {
+                let db = ev.resource.as_ref().and_then(|r| {
+                    if matches!(
+                        r.family,
+                        ResourceFamily::DbConn | ResourceFamily::DbStmt | ResourceFamily::DbTx
+                    ) {
+                        parse_db_resource_key(&r.logical_name, res_tx_id)
+                    } else {
+                        None
+                    }
+                });
+                let kernel = ev.resource.as_ref().and_then(|r| {
+                    if r.family == ResourceFamily::DeviceBuffer {
+                        Some(KernelMeta {
+                            kernel: ev.id.op.func.clone(),
+                            dispatch_id: 1,
+                            workgroup: [0, 0, 0],
+                            invocation: [0, 0, 0],
+                            buffer: r.logical_name.clone(),
+                            offset: 0,
+                            space: "storage".to_owned(),
+                        })
+                    } else {
+                        None
+                    }
+                });
+                EventKind::Write(Box::new(WriteMeta {
+                    addr: None,
+                    field_path: Some(ev.id.op.target.clone()),
+                    frame: 0,
+                    owner: 0,
+                    slot: 0,
+                    prev_bytes: Vec::new(),
+                    new_bytes: ev
+                        .value_encoding
+                        .as_deref()
+                        .unwrap_or("")
+                        .as_bytes()
+                        .to_vec(),
+                    before: None,
+                    after: ev.value_encoding.as_deref().and_then(Scalar::decode),
+                    db,
+                    kernel,
+                }))
             }
-        });
-        let kernel = ev.resource.as_ref().and_then(|r| {
-            if r.family == ResourceFamily::DeviceBuffer {
-                Some(KernelMeta {
-                    kernel: ev.id.op.func.clone(),
-                    dispatch_id: 1,
-                    workgroup: [0, 0, 0],
-                    invocation: [0, 0, 0],
-                    buffer: r.logical_name.clone(),
-                    offset: 0,
-                    space: "storage".to_owned(),
-                })
-            } else {
-                None
+            OperationKind::RunEvent(RunEventKind::TxPrestate | RunEventKind::TxCommitIntent) => {
+                let is_pre = matches!(
+                    ev.id.op.kind,
+                    OperationKind::RunEvent(RunEventKind::TxPrestate)
+                );
+                let db = ev
+                    .resource
+                    .as_ref()
+                    .and_then(|r| parse_db_resource_key(&r.logical_name, res_tx_id))
+                    .map(|mut m| {
+                        m.op = if is_pre { DbRowOp::Snapshot } else { DbRowOp::Put };
+                        m.outcome = if is_pre {
+                            DbTxOutcome::Committed
+                        } else {
+                            DbTxOutcome::Pending
+                        };
+                        m
+                    });
+                EventKind::Write(Box::new(WriteMeta {
+                    addr: None,
+                    field_path: Some(ev.id.op.target.clone()),
+                    frame: 0,
+                    owner: 0,
+                    slot: 0,
+                    prev_bytes: Vec::new(),
+                    new_bytes: ev
+                        .value_encoding
+                        .as_deref()
+                        .unwrap_or("")
+                        .as_bytes()
+                        .to_vec(),
+                    before: None,
+                    after: ev.value_encoding.as_deref().and_then(Scalar::decode),
+                    db,
+                    kernel: None,
+                }))
             }
-        });
-        let kind = EventKind::Write(Box::new(WriteMeta {
-            addr: None,
-            field_path: Some(ev.id.op.target.clone()),
-            frame: 0,
-            owner: 0,
-            slot: 0,
-            prev_bytes: Vec::new(),
-            new_bytes: ev
-                .value_encoding
-                .as_deref()
-                .unwrap_or("")
-                .as_bytes()
-                .to_vec(),
-            before: None,
-            after: ev
-                .value_encoding
-                .as_deref()
-                .and_then(Scalar::decode),
-            db,
-            kernel,
-        }));
-        let task_id = ev.id.task.root_id as u32;
+            OperationKind::RunEvent(RunEventKind::TxOutcome) => {
+                let outcome = match ev.value_encoding.as_deref() {
+                    Some("committed") => DbTxOutcome::Committed,
+                    Some("rolled_back") => DbTxOutcome::RolledBack,
+                    _ => DbTxOutcome::Uncertain,
+                };
+                EventKind::DbTxBoundary {
+                    tx_id: res_tx_id,
+                    connection: 0,
+                    outcome,
+                    detail: ev.value_encoding.clone().unwrap_or_default(),
+                }
+            }
+            OperationKind::RunEvent(RunEventKind::ChanSend | RunEventKind::ChanRecv) => {
+                let is_send = matches!(
+                    ev.id.op.kind,
+                    OperationKind::RunEvent(RunEventKind::ChanSend)
+                );
+                EventKind::ChannelTransfer {
+                    channel: ev.id.op.target.clone(),
+                    from_task: task_id,
+                    to_task: None,
+                    is_send,
+                    value_summary: ev.value_encoding.clone().unwrap_or_default(),
+                }
+            }
+            OperationKind::RunEvent(RunEventKind::CapCall | RunEventKind::FsMetaRef | RunEventKind::Cancel) => {
+                EventKind::Cap {
+                    capability: ev
+                        .resource
+                        .as_ref()
+                        .map_or_else(|| "cap".to_owned(), |r| r.family.as_str().to_owned()),
+                    method: ev.id.op.target.clone(),
+                    args: String::new(),
+                    outcome: ev.value_encoding.clone().unwrap_or_default(),
+                    is_secret,
+                }
+            }
+            OperationKind::RunEvent(other) => EventKind::Note {
+                label: other.as_str().to_owned(),
+                detail: ev.id.op.target.clone(),
+            },
+        };
         events.push(TimelineEvent {
             event_idx: i,
             step: ev.id.logical_seq,
@@ -985,25 +1213,25 @@ pub fn record_gpu_debugger(
     let mut prev_wg = dbg.workgroup_storage();
     let mut events = Vec::new();
     let mut flows = Vec::new();
-    let mut last_write_for_buf = HashMap::<(String, u64), usize>::new();
-    let mut step = 0u64;
+    let mut last_write_for_buf = HashMap::<(String, String, u64), usize>::new();
+    let mut next_step = 0u64;
 
     loop {
         let inv_views = dbg.invocations();
         let outcome = dbg.step_one().map_err(|e| format!("{e:?}"))?;
-        step += 1;
         match outcome {
             KernelStepOutcome::Barrier { inv_id, barrier } => {
+                next_step += 1;
                 let wg = inv_views
                     .iter()
                     .find(|v| v.inv_id == inv_id)
                     .map_or([0, 0, 0], |v| v.workgroup);
                 events.push(TimelineEvent {
                     event_idx: events.len(),
-                    step,
+                    step: next_step,
                     task_id: inv_id,
                     engine: ExecutionEngine::Gpu,
-                    loc: SourceLoc::new("<gpu>", step as u32, 1, &kernel),
+                    loc: SourceLoc::new("<gpu>", next_step as u32, 1, &kernel),
                     call_stack: Vec::new(),
                     kind: EventKind::KernelBarrier {
                         kernel: kernel.clone(),
@@ -1016,7 +1244,6 @@ pub fn record_gpu_debugger(
             }
             KernelStepOutcome::Stepped {
                 inv_id,
-                stmt_index,
                 stmt_desc,
                 ..
             } => {
@@ -1031,7 +1258,7 @@ pub fn record_gpu_debugger(
                     wg,
                     local_id,
                     inv_id,
-                    stmt_index,
+                    &mut next_step,
                     &stmt_desc,
                     "storage",
                     &prev_globals,
@@ -1049,7 +1276,7 @@ pub fn record_gpu_debugger(
                     wg,
                     local_id,
                     inv_id,
-                    stmt_index,
+                    &mut next_step,
                     &stmt_desc,
                     "workgroup",
                     &prev_wg,
@@ -1086,14 +1313,14 @@ fn diff_gpu_map(
     workgroup: [u32; 3],
     invocation: [u32; 3],
     inv_id: u32,
-    stmt_index: u64,
+    next_step: &mut u64,
     stmt_desc: &str,
     space: &str,
     prev: &BTreeMap<String, OracleValue>,
     curr: &BTreeMap<String, OracleValue>,
     events: &mut Vec<TimelineEvent>,
     flows: &mut Vec<ValueFlowEdge>,
-    last_write_for_buf: &mut HashMap<(String, u64), usize>,
+    last_write_for_buf: &mut HashMap<(String, String, u64), usize>,
 ) {
     for (buf, new_val) in curr {
         let old_val = prev.get(buf);
@@ -1106,13 +1333,14 @@ fn diff_gpu_map(
             {
                 for (off, (ov, nv)) in old_arr.iter().zip(new_arr.iter()).enumerate() {
                     if ov != nv {
+                        *next_step += 1;
                         push_gpu_write(
                             kernel,
                             dispatch_id,
                             workgroup,
                             invocation,
                             inv_id,
-                            stmt_index,
+                            *next_step,
                             stmt_desc,
                             space,
                             buf,
@@ -1126,14 +1354,37 @@ fn diff_gpu_map(
                     }
                 }
             }
+            (None, OracleValue::Array(new_arr)) => {
+                for (off, nv) in new_arr.iter().enumerate() {
+                    *next_step += 1;
+                    push_gpu_write(
+                        kernel,
+                        dispatch_id,
+                        workgroup,
+                        invocation,
+                        inv_id,
+                        *next_step,
+                        stmt_desc,
+                        space,
+                        buf,
+                        off as u64,
+                        Vec::new(),
+                        oracle_bytes(nv),
+                        events,
+                        flows,
+                        last_write_for_buf,
+                    );
+                }
+            }
             _ => {
+                *next_step += 1;
                 push_gpu_write(
                     kernel,
                     dispatch_id,
                     workgroup,
                     invocation,
                     inv_id,
-                    stmt_index,
+                    *next_step,
                     stmt_desc,
                     space,
                     buf,
@@ -1156,7 +1407,7 @@ fn push_gpu_write(
     workgroup: [u32; 3],
     invocation: [u32; 3],
     inv_id: u32,
-    stmt_index: u64,
+    step: u64,
     stmt_desc: &str,
     space: &str,
     buffer: &str,
@@ -1165,23 +1416,23 @@ fn push_gpu_write(
     new_bytes: Vec<u8>,
     events: &mut Vec<TimelineEvent>,
     flows: &mut Vec<ValueFlowEdge>,
-    last_write_for_buf: &mut HashMap<(String, u64), usize>,
+    last_write_for_buf: &mut HashMap<(String, String, u64), usize>,
 ) {
     let idx = events.len();
-    let key = (buffer.to_owned(), offset);
+    let key = (space.to_owned(), buffer.to_owned(), offset);
     if let Some(&prev_idx) = last_write_for_buf.get(&key) {
         flows.push(ValueFlowEdge {
             from_event: prev_idx,
             to_event: idx,
             kind: FlowKind::KernelWrite,
-            note: format!("{buffer}[{offset}] overwritten by inv {inv_id}"),
+            note: format!("{space}:{buffer}[{offset}] overwritten by inv {inv_id}"),
         });
     }
     last_write_for_buf.insert(key, idx);
-    let loc = SourceLoc::new("<gpu>", stmt_index as u32, inv_id + 1, kernel);
+    let loc = SourceLoc::new("<gpu>", step as u32, inv_id + 1, kernel);
     events.push(TimelineEvent {
         event_idx: idx,
-        step: stmt_index,
+        step,
         task_id: inv_id,
         engine: ExecutionEngine::Gpu,
         call_stack: vec![loc.clone()],
@@ -1239,6 +1490,13 @@ pub fn from_wasm_trace_json(raw_json: &str) -> Result<Timeline, TimelineError> {
     let mut flows = Vec::new();
     let mut last_by_target = HashMap::<(u64, u32, String), usize>::new();
 
+    let ok_flag = root.get("ok").and_then(JsonValue::as_bool).unwrap_or(true);
+    let has_diags = root
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|d| !d.is_empty());
+    let mut last_event_by_task = HashMap::<u32, usize>::new();
+
     for (i, item) in raw_events.iter().enumerate() {
         let step = item.get("step").and_then(JsonValue::as_u64).unwrap_or((i as u64) + 1);
         let task_id = item.get("task_id").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
@@ -1262,6 +1520,7 @@ pub fn from_wasm_trace_json(raw_json: &str) -> Result<Timeline, TimelineError> {
             });
         }
         last_by_target.insert(key, i);
+        last_event_by_task.insert(task_id, i);
         events.push(TimelineEvent {
             event_idx: i,
             step,
@@ -1286,15 +1545,43 @@ pub fn from_wasm_trace_json(raw_json: &str) -> Result<Timeline, TimelineError> {
         });
     }
 
+    if let Some(caps) = root.get("caps").and_then(JsonValue::as_array) {
+        for c in caps {
+            let cap = c.get("cap").and_then(JsonValue::as_str).unwrap_or("cap");
+            let method = c.get("method").and_then(JsonValue::as_str).unwrap_or("call");
+            let idx = events.len();
+            events.push(TimelineEvent {
+                event_idx: idx,
+                step: (idx as u64) + 1,
+                task_id: 0,
+                engine: ExecutionEngine::Wasm,
+                loc: SourceLoc::new("<cap>", 0, 0, cap),
+                call_stack: Vec::new(),
+                kind: EventKind::Cap {
+                    capability: cap.to_owned(),
+                    method: method.to_owned(),
+                    args: String::new(),
+                    outcome: "recorded".to_owned(),
+                    is_secret: false,
+                },
+                is_secret: false,
+            });
+        }
+    }
+
+    let trap_present = root
+        .get("trap")
+        .is_some_and(|v| !matches!(v, JsonValue::Null));
     if let Some(trap) = root.get("trap").filter(|v| !matches!(v, JsonValue::Null)) {
         let code = trap.get("code").and_then(JsonValue::as_str).unwrap_or("panic");
         let message = trap.get("message").and_then(JsonValue::as_str).unwrap_or("trap");
         let line = trap.get("line").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
         let col = trap.get("col").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
+        let trap_task = trap.get("task_id").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
         let idx = events.len();
-        if idx > 0 {
+        if let Some(&prev_idx) = last_event_by_task.get(&trap_task) {
             flows.push(ValueFlowEdge {
-                from_event: idx - 1,
+                from_event: prev_idx,
                 to_event: idx,
                 kind: FlowKind::TrapOrigin,
                 note: message.to_owned(),
@@ -1311,7 +1598,7 @@ pub fn from_wasm_trace_json(raw_json: &str) -> Result<Timeline, TimelineError> {
         events.push(TimelineEvent {
             event_idx: idx,
             step: (idx as u64) + 1,
-            task_id: 0,
+            task_id: trap_task,
             engine: ExecutionEngine::Wasm,
             call_stack: vec![loc.clone()],
             loc,
@@ -1326,6 +1613,14 @@ pub fn from_wasm_trace_json(raw_json: &str) -> Result<Timeline, TimelineError> {
     let coverage = if truncated {
         CoverageStatus::Truncated {
             reason: "wasm trace truncated".to_owned(),
+        }
+    } else if !ok_flag && events.is_empty() && !trap_present && has_diags {
+        CoverageStatus::Unavailable {
+            reason: "wasm compile error: no execution trace produced".to_owned(),
+        }
+    } else if !ok_flag && events.is_empty() && !trap_present {
+        CoverageStatus::Unavailable {
+            reason: "wasm run failed without recorded events or trap".to_owned(),
         }
     } else {
         CoverageStatus::Complete

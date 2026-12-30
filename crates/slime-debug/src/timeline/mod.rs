@@ -98,6 +98,10 @@ impl CoverageStatus {
     }
 
     /// Return the inconclusive reason if this status prevents a conclusive write verdict.
+    ///
+    /// `Truncated`, `Redacted`, and `Unavailable` are always inconclusive; `Partial`
+    /// allows returning an explicitly found write (with `coverage: partial`) while
+    /// refusing to assert `NotFound`.
     pub fn inconclusive_reason(&self) -> Option<(InconclusiveReason, String)> {
         match self {
             Self::Complete | Self::Partial { .. } => None,
@@ -109,6 +113,17 @@ impl CoverageStatus {
             Self::Unavailable { reason } => {
                 Some((InconclusiveReason::MissingObservation, reason.clone()))
             }
+        }
+    }
+
+    /// Return an inconclusive reason if `NotFound` would be dishonest under this coverage.
+    pub fn inconclusive_if_not_found(&self) -> Option<(InconclusiveReason, String)> {
+        match self {
+            Self::Complete => None,
+            Self::Partial { reason } => {
+                Some((InconclusiveReason::MissingObservation, reason.clone()))
+            }
+            other => other.inconclusive_reason(),
         }
     }
 
@@ -634,7 +649,42 @@ impl TimelineTarget {
                 return Ok(Self::Bytes { addr, len });
             }
         }
-        Ok(Self::field(s))
+        // Parse optional trailing `@t<task>`, `@f<frame>`, `@o<owner>` field scopes.
+        let mut base = s;
+        let mut frame = None;
+        let mut owner = None;
+        let mut task_id = None;
+        while let Some((prefix, tag)) = base.rsplit_once('@') {
+            if prefix.is_empty() {
+                break;
+            }
+            if let Some(num) = tag.strip_prefix('o') {
+                if let Ok(v) = num.parse::<u64>() {
+                    owner = Some(v);
+                    base = prefix;
+                    continue;
+                }
+            } else if let Some(num) = tag.strip_prefix('f') {
+                if let Ok(v) = num.parse::<u64>() {
+                    frame = Some(v);
+                    base = prefix;
+                    continue;
+                }
+            } else if let Some(num) = tag.strip_prefix('t') {
+                if let Ok(v) = num.parse::<u32>() {
+                    task_id = Some(v);
+                    base = prefix;
+                    continue;
+                }
+            }
+            break;
+        }
+        Ok(Self::Field {
+            path: base.to_owned(),
+            frame,
+            owner,
+            task_id,
+        })
     }
 
     /// Canonical label used in JSON and human output.
@@ -683,6 +733,92 @@ impl TimelineTarget {
             Self::Any => "*".to_owned(),
         }
     }
+}
+
+fn build_mem_checkpoints(
+    initial_mem: &PagedMemory,
+    events: &mut [TimelineEvent],
+    ckpt_stride: usize,
+    keyframe_every: usize,
+) -> Vec<MemCheckpoint> {
+    let stride = ckpt_stride.max(1);
+    let kf = keyframe_every.max(1);
+    if initial_mem.is_empty() {
+        for (i, ev) in events.iter_mut().enumerate() {
+            ev.event_idx = i;
+        }
+        return Vec::new();
+    }
+    let mut mem = initial_mem.clone();
+    let mut dirty = BTreeMap::<usize, bool>::new();
+    let mut since_ckpt = 0usize;
+    let mut checkpoints = Vec::new();
+    for (i, ev) in events.iter_mut().enumerate() {
+        ev.event_idx = i;
+        if let EventKind::Write(w) = &mut ev.kind {
+            if let Some(addr) = w.addr {
+                if w.prev_bytes.is_empty() && !w.new_bytes.is_empty() {
+                    w.prev_bytes = mem.read_bytes(addr, w.new_bytes.len());
+                }
+                for p in mem.write_bytes(addr, &w.new_bytes) {
+                    dirty.insert(p, true);
+                }
+                since_ckpt += 1;
+            }
+        }
+        if since_ckpt >= stride {
+            let is_kf = checkpoints.len() % kf == 0;
+            let dirty_pages = dirty
+                .keys()
+                .filter_map(|&p| mem.page(p).map(|arc| (p, Arc::clone(arc))))
+                .collect();
+            dirty.clear();
+            since_ckpt = 0;
+            checkpoints.push(MemCheckpoint {
+                event_idx: i,
+                full_pages: if is_kf { Some(mem.clone()) } else { None },
+                dirty_pages,
+            });
+        }
+    }
+    checkpoints
+}
+
+/// Scrub secret byte sequences across a `PagedMemory`, including matches that
+/// span a 4 KiB page boundary.
+fn scrub_paged_memory_spanning(mem: &mut PagedMemory, secrets: &[String]) -> usize {
+    if mem.is_empty() {
+        return 0;
+    }
+    let total = mem.len();
+    let mut hits = 0usize;
+    for sec in secrets {
+        let sb = sec.as_bytes();
+        if sb.is_empty() || sb.len() > total {
+            continue;
+        }
+        let max_len = sb.len();
+        for pidx in 0..mem.page_count() {
+            let p_start = pidx * PAGE_SIZE;
+            if mem.is_zero_page(pidx) && (pidx + 1 >= mem.page_count() || mem.is_zero_page(pidx + 1)) {
+                continue;
+            }
+            let win_end = (p_start + PAGE_SIZE + max_len - 1).min(total);
+            let win = mem.read_bytes(p_start, win_end - p_start);
+            let mut i = 0usize;
+            while i + sb.len() <= win.len() {
+                if &win[i..i + sb.len()] == sb {
+                    let stars = vec![b'*'; sb.len()];
+                    let _ = mem.write_bytes(p_start + i, &stars);
+                    hits += 1;
+                    i += sb.len();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    hits
 }
 
 fn parse_usize_auto(raw: &str) -> Result<usize, std::num::ParseIntError> {
@@ -774,48 +910,7 @@ impl Timeline {
         keyframe_every: usize,
     ) -> Self {
         meta.mem_len = initial_mem.len();
-        let stride = ckpt_stride.max(1);
-        let kf = keyframe_every.max(1);
-        let has_mem = !initial_mem.is_empty();
-        let mut checkpoints = Vec::new();
-
-        if has_mem {
-            let mut mem = initial_mem.clone();
-            let mut dirty = BTreeMap::<usize, bool>::new();
-            let mut since_ckpt = 0usize;
-            for (i, ev) in events.iter_mut().enumerate() {
-                ev.event_idx = i;
-                if let EventKind::Write(w) = &mut ev.kind {
-                    if let Some(addr) = w.addr {
-                        if w.prev_bytes.is_empty() && !w.new_bytes.is_empty() {
-                            w.prev_bytes = mem.read_bytes(addr, w.new_bytes.len());
-                        }
-                        for p in mem.write_bytes(addr, &w.new_bytes) {
-                            dirty.insert(p, true);
-                        }
-                        since_ckpt += 1;
-                    }
-                }
-                if since_ckpt >= stride {
-                    let is_kf = checkpoints.len() % kf == 0;
-                    let dirty_pages = dirty
-                        .keys()
-                        .filter_map(|&p| mem.page(p).map(|arc| (p, Arc::clone(arc))))
-                        .collect();
-                    dirty.clear();
-                    since_ckpt = 0;
-                    checkpoints.push(MemCheckpoint {
-                        event_idx: i,
-                        full_pages: if is_kf { Some(mem.clone()) } else { None },
-                        dirty_pages,
-                    });
-                }
-            }
-        } else {
-            for (i, ev) in events.iter_mut().enumerate() {
-                ev.event_idx = i;
-            }
-        }
+        let checkpoints = build_mem_checkpoints(&initial_mem, &mut events, ckpt_stride, keyframe_every);
 
         let valid_flows: Vec<ValueFlowEdge> = flows
             .into_iter()
@@ -832,11 +927,14 @@ impl Timeline {
         }
     }
 
-    /// Rebuild the inverted index after external mutations to `events` or `flows`.
+    /// Rebuild the inverted index and CoW checkpoints after external mutations to
+    /// `events`, `flows`, or `initial_mem`.
     pub fn rebuild_index(&mut self) {
         for (i, ev) in self.events.iter_mut().enumerate() {
             ev.event_idx = i;
         }
+        self.meta.mem_len = self.initial_mem.len();
+        self.checkpoints = build_mem_checkpoints(&self.initial_mem, &mut self.events, 1024, 32);
         self.index = TimelineIndex::build(&self.events, &self.flows);
     }
 
@@ -850,11 +948,10 @@ impl Timeline {
         execute_timeline_query(self, query)
     }
 
-    /// Scrub all registered `meta.secrets` substrings from events, flows, and CoW memory.
+    /// Scrub `ev.is_secret` payloads and all registered `meta.secrets` substrings
+    /// across event fields, metadata, flows, `initial_mem` (including page boundaries),
+    /// and rebuilt CoW checkpoints.
     pub fn scrub_secrets(&mut self) -> usize {
-        if self.meta.secrets.is_empty() {
-            return 0;
-        }
         let secrets = self.meta.secrets.clone();
         let mut scrubbed = 0usize;
         let scrub_text = |s: &mut String, count: &mut usize| {
@@ -885,7 +982,9 @@ impl Timeline {
         };
 
         for ev in &mut self.events {
-            if ev.is_secret {
+            let cap_secret = matches!(&ev.kind, EventKind::Cap { is_secret: true, .. });
+            if ev.is_secret || cap_secret {
+                ev.is_secret = true;
                 match &mut ev.kind {
                     EventKind::Write(w) => {
                         w.prev_bytes.fill(b'*');
@@ -914,65 +1013,96 @@ impl Timeline {
                     _ => {}
                 }
             }
-            match &mut ev.kind {
-                EventKind::Write(w) => {
-                    scrub_bytes(&mut w.prev_bytes, &mut scrubbed);
-                    scrub_bytes(&mut w.new_bytes, &mut scrubbed);
+            if !secrets.is_empty() {
+                scrub_text(&mut ev.loc.file, &mut scrubbed);
+                scrub_text(&mut ev.loc.func, &mut scrubbed);
+                for frame in &mut ev.call_stack {
+                    scrub_text(&mut frame.file, &mut scrubbed);
+                    scrub_text(&mut frame.func, &mut scrubbed);
                 }
-                EventKind::Cap { args, outcome, .. } => {
-                    scrub_text(args, &mut scrubbed);
-                    scrub_text(outcome, &mut scrubbed);
-                }
-                EventKind::ChannelTransfer { value_summary, .. } => {
-                    scrub_text(value_summary, &mut scrubbed);
-                }
-                EventKind::Trap { message, .. } => {
-                    scrub_text(message, &mut scrubbed);
-                }
-                EventKind::DbTxBoundary { detail, .. } | EventKind::Note { detail, .. } => {
-                    scrub_text(detail, &mut scrubbed);
-                }
-                _ => {}
-            }
-        }
-        for fl in &mut self.flows {
-            scrub_text(&mut fl.note, &mut scrubbed);
-        }
-        self.initial_mem.scrub_substrings(&secrets);
-        for cp in &mut self.checkpoints {
-            if let Some(fp) = cp.full_pages.as_mut() {
-                fp.scrub_substrings(&secrets);
-            }
-            for (_, page) in &mut cp.dirty_pages {
-                let hit = secrets.iter().any(|sec| {
-                    let sb = sec.as_bytes();
-                    !sb.is_empty() && page.windows(sb.len()).any(|w| w == sb)
-                });
-                if hit {
-                    let buf = Arc::make_mut(page);
-                    for sec in &secrets {
-                        let sb = sec.as_bytes();
-                        if sb.is_empty() || sb.len() > buf.len() {
-                            continue;
+                match &mut ev.kind {
+                    EventKind::Write(w) => {
+                        if let Some(fp) = &mut w.field_path {
+                            scrub_text(fp, &mut scrubbed);
                         }
-                        let mut i = 0usize;
-                        while i + sb.len() <= buf.len() {
-                            if &buf[i..i + sb.len()] == sb {
-                                buf[i..i + sb.len()].fill(b'*');
-                                scrubbed += 1;
-                                i += sb.len();
-                            } else {
-                                i += 1;
+                        scrub_bytes(&mut w.prev_bytes, &mut scrubbed);
+                        scrub_bytes(&mut w.new_bytes, &mut scrubbed);
+                        if let Some(db) = &mut w.db {
+                            scrub_text(&mut db.table, &mut scrubbed);
+                            scrub_text(&mut db.row_key, &mut scrubbed);
+                            if let Some(col) = &mut db.column {
+                                scrub_text(col, &mut scrubbed);
                             }
+                        }
+                        if let Some(k) = &mut w.kernel {
+                            scrub_text(&mut k.kernel, &mut scrubbed);
+                            scrub_text(&mut k.buffer, &mut scrubbed);
+                            scrub_text(&mut k.space, &mut scrubbed);
+                        }
+                    }
+                    EventKind::Cap {
+                        capability,
+                        method,
+                        args,
+                        outcome,
+                        ..
+                    } => {
+                        scrub_text(capability, &mut scrubbed);
+                        scrub_text(method, &mut scrubbed);
+                        scrub_text(args, &mut scrubbed);
+                        scrub_text(outcome, &mut scrubbed);
+                    }
+                    EventKind::ChannelTransfer {
+                        channel,
+                        value_summary,
+                        ..
+                    } => {
+                        scrub_text(channel, &mut scrubbed);
+                        scrub_text(value_summary, &mut scrubbed);
+                    }
+                    EventKind::Trap { message, .. } => {
+                        scrub_text(message, &mut scrubbed);
+                    }
+                    EventKind::DbTxBoundary { detail, .. }
+                    | EventKind::Note { detail, .. } => {
+                        scrub_text(detail, &mut scrubbed);
+                    }
+                    EventKind::KernelBarrier {
+                        kernel, barrier, ..
+                    } => {
+                        scrub_text(kernel, &mut scrubbed);
+                        scrub_text(barrier, &mut scrubbed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !secrets.is_empty() {
+            for fl in &mut self.flows {
+                scrub_text(&mut fl.note, &mut scrubbed);
+            }
+            let mem_hits = scrub_paged_memory_spanning(&mut self.initial_mem, &secrets);
+            if mem_hits > 0 {
+                scrubbed += mem_hits;
+            }
+        }
+        if scrubbed > 0 {
+            if !self.initial_mem.is_empty() {
+                self.checkpoints =
+                    build_mem_checkpoints(&self.initial_mem, &mut self.events, 1024, 32);
+                if !secrets.is_empty() {
+                    for cp in &mut self.checkpoints {
+                        if let Some(fp) = cp.full_pages.as_mut() {
+                            let _ = scrub_paged_memory_spanning(fp, &secrets);
                         }
                     }
                 }
             }
-        }
-        if scrubbed > 0 && !matches!(self.meta.coverage, CoverageStatus::Redacted { .. }) {
-            self.meta.coverage = CoverageStatus::Redacted {
-                fields: vec!["scrubbed_secrets".to_owned()],
-            };
+            if !matches!(self.meta.coverage, CoverageStatus::Redacted { .. }) {
+                self.meta.coverage = CoverageStatus::Redacted {
+                    fields: vec!["scrubbed_secrets".to_owned()],
+                };
+            }
         }
         scrubbed
     }

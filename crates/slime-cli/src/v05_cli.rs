@@ -1592,12 +1592,20 @@ fn try_load_unified_timeline(path: &str) -> Result<Option<slime_debug::timeline:
             .map(Some)
             .map_err(|e| e.to_string());
     }
-    if bytes.first().is_some_and(|b| *b == b'{') {
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            if text.contains(TIMELINE_FORMAT_TAG) {
-                return decode_timeline_json(text)
-                    .map(Some)
-                    .map_err(|e| e.to_string());
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |i| &bytes[i..]);
+    if trimmed.first() == Some(&b'{') {
+        if let Ok(text) = std::str::from_utf8(trimmed) {
+            if let Ok(parsed) = slime_debug::json::parse_json(text) {
+                if parsed.get("format").and_then(slime_debug::json::JsonValue::as_str)
+                    == Some(TIMELINE_FORMAT_TAG)
+                {
+                    return decode_timeline_json(text)
+                        .map(Some)
+                        .map_err(|e| e.to_string());
+                }
             }
         }
     }
