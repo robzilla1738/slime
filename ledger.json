@@ -625,26 +625,6 @@
   }
  },
  "active": {
-  "B05": {
-   "agent": "b05-builder",
-   "branch": "v0.1.0/work/B05-make-binary-ownership-visible",
-   "commit": "0877dc880d96b37511fa601c97a0d967585b598d",
-   "evidence": "docs/v0.1.0/evidence/orders/B05/README.md",
-   "returned": "B05 R2 (0877dc88) verified 7/8 blind + macOS Mach-O/symlink/dSYM/py probes PASS, 2 tiny bugs remain in inspect.rs inspect_html_bundle: (1) minified JS without spaces around '=' (const SLIME_WGSL=\"...\") drops shader/asset to 0; (2) invalid UTF-8 HTML fails reconciliation (122 != 94) via from_utf8_lossy expansion because excess is only subtracted from asset_bytes.",
-   "since": "2026-12-30T20:11:26Z",
-   "submitted": "2026-12-30T20:59:21Z",
-   "until": "2026-12-31T09:07:49Z",
-   "writes": [
-    "crates/slime-cli/src/commands/size/mod.rs",
-    "crates/slime-cli/src/main.rs",
-    "crates/slime-cli/src/size_attribution",
-    "crates/slime-cli/tests/b05_size_attribution.rs",
-    "crates/slime-cli/tests/golden/commands/size/help.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "docs/v0.1.0/evidence/orders/B05",
-    "tools/size_attribution.py"
-   ]
-  },
   "V02": {
    "agent": "v02-builder",
    "branch": "v0.1.0/work/V02-beat-c-where-the-compiler-knows-more",
@@ -941,6 +921,25 @@
   }
  },
  "review": {
+  "B05": {
+   "agent": "b05-builder",
+   "branch": "v0.1.0/work/B05-make-binary-ownership-visible",
+   "commit": "35da84a26f189e3f955ce5cc0c6538739baa0fed",
+   "evidence": "docs/v0.1.0/evidence/orders/B05/README.md",
+   "returned": "B05 R2 (0877dc88) verified 7/8 blind + macOS Mach-O/symlink/dSYM/py probes PASS, 2 tiny bugs remain in inspect.rs inspect_html_bundle: (1) minified JS without spaces around '=' (const SLIME_WGSL=\"...\") drops shader/asset to 0; (2) invalid UTF-8 HTML fails reconciliation (122 != 94) via from_utf8_lossy expansion because excess is only subtracted from asset_bytes.",
+   "since": "2026-12-30T20:11:26Z",
+   "submitted": "2026-12-30T21:08:48Z",
+   "writes": [
+    "crates/slime-cli/src/commands/size/mod.rs",
+    "crates/slime-cli/src/main.rs",
+    "crates/slime-cli/src/size_attribution",
+    "crates/slime-cli/tests/b05_size_attribution.rs",
+    "crates/slime-cli/tests/golden/commands/size/help.txt",
+    "crates/slime-cli/tests/golden/help.txt",
+    "docs/v0.1.0/evidence/orders/B05",
+    "tools/size_attribution.py"
+   ]
+  },
   "X07": {
    "agent": "x07-builder",
    "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
