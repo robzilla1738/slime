@@ -622,19 +622,6 @@
     "docs/v0.1.0/evidence/orders/W02"
    ]
   },
-  "W05": {
-   "agent": "w05-builder",
-   "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
-   "since": "2026-12-30T17:49:04Z",
-   "until": "2026-12-31T05:49:04Z",
-   "writes": [
-    "crates/slime-replay/src/sim.rs",
-    "crates/slime-replay/src/world",
-    "crates/slime-replay/tests/w05_world_sim.rs",
-    "docs/v0.1.0/evidence/orders/W05",
-    "std/sim.slime"
-   ]
-  },
   "X07": {
    "agent": "x07-builder",
    "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
@@ -936,6 +923,21 @@
     "runtime/slime-rt-store/parts/slime_store/06_v1_recording_commit_faults.inc",
     "runtime/slime-rt-store/slime_cap_db.c",
     "runtime/slime-rt-store/slime_store.c"
+   ]
+  },
+  "W05": {
+   "agent": "w05-builder",
+   "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
+   "commit": "be6905e4cbd3ca828239f161cc2106475bd82e3b",
+   "evidence": "docs/v0.1.0/evidence/orders/W05/README.md",
+   "since": "2026-12-30T17:49:04Z",
+   "submitted": "2026-12-30T18:13:43Z",
+   "writes": [
+    "crates/slime-replay/src/sim.rs",
+    "crates/slime-replay/src/world",
+    "crates/slime-replay/tests/w05_world_sim.rs",
+    "docs/v0.1.0/evidence/orders/W05",
+    "std/sim.slime"
    ]
   },
   "Y04": {
