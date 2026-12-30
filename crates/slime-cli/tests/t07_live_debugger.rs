@@ -20,7 +20,7 @@ fn field<'a>(v: &'a JsonValue, key: &str) -> &'a JsonValue {
         .unwrap_or_else(|| panic!("missing JSON key `{key}` in {}", v.stringify()))
 }
 
-fn at<'a>(v: &'a JsonValue, idx: usize) -> &'a JsonValue {
+fn at(v: &JsonValue, idx: usize) -> &JsonValue {
     v.as_array()
         .and_then(|a| a.get(idx))
         .unwrap_or_else(|| panic!("missing JSON index {idx} in {}", v.stringify()))
@@ -117,26 +117,26 @@ fn main() -> i64 {
         &mut sess,
         r#"{"seq":4,"type":"request","command":"stackTrace","arguments":{"threadId":0}}"#,
     );
-    let fid = field(at(field(field(&st[0], "body"), "stackFrames"), 0), "id").as_u64().unwrap();
+    let fid = field(at(field(field(&st[0], "body"), "stackFrames"), 0), "id").as_u64().expect("frame id");
     let sc = send_req(
         &mut sess,
         &format!(r#"{{"seq":5,"type":"request","command":"scopes","arguments":{{"frameId":{fid}}}}}"#),
     );
     let locals_ref = field(field(&sc[0], "body"), "scopes")
         .as_array()
-        .unwrap()
+        .expect("scopes array")
         .iter()
         .find(|s| s.get("name").and_then(JsonValue::as_str) == Some("Locals"))
         .and_then(|s| s.get("variablesReference"))
         .and_then(JsonValue::as_u64)
-        .unwrap();
+        .expect("locals variablesReference");
     let vars = send_req(
         &mut sess,
         &format!(r#"{{"seq":6,"type":"request","command":"variables","arguments":{{"variablesReference":{locals_ref}}}}}"#),
     );
-    let vlist = field(field(&vars[0], "body"), "variables").as_array().unwrap();
+    let vlist = field(field(&vars[0], "body"), "variables").as_array().expect("variables array");
     let p_var = vlist.iter().find(|v| v.get("name").and_then(JsonValue::as_str) == Some("p")).expect("live Pair p");
-    assert!(field(p_var, "value").as_str().unwrap().contains("Pair { a: 12i64, b: 30i64 }"));
+    assert!(field(p_var, "value").as_str().expect("p value str").contains("Pair { a: 12i64, b: 30i64 }"));
     let m_var = vlist.iter().find(|v| v.get("name").and_then(JsonValue::as_str) == Some("m")).expect("live Mode m");
     assert_eq!(field(m_var, "value").as_str(), Some("Mode::Checked(7i64)"));
 
@@ -186,15 +186,15 @@ fn main() -> u64 {
         }
         let wc = send_req(&mut sess, &format!(r#"{{"seq":{},"type":"request","command":"slime/taskWaitChain"}}"#, step + 5000));
         let body = field(&wc[0], "body");
-        let tasks = field(body, "tasks").as_array().unwrap();
+        let tasks = field(body, "tasks").as_array().expect("tasks array");
         if let Some(child) = tasks.iter().find(|t| {
             t.get("parent").and_then(JsonValue::as_u64).is_some()
                 && t.get("wait_kind").and_then(JsonValue::as_str) == Some("chan_recv")
         }) {
             saw_child_waiting = true;
-            let cid = field(child, "task_id").as_u64().unwrap();
+            let cid = field(child, "task_id").as_u64().expect("child task_id");
             let th = send_req(&mut sess, r#"{"seq":9999,"type":"request","command":"threads"}"#);
-            assert!(field(field(&th[0], "body"), "threads").as_array().unwrap().len() >= 2);
+            assert!(field(field(&th[0], "body"), "threads").as_array().expect("threads array").len() >= 2);
             let st = send_req(&mut sess, &format!(r#"{{"seq":9998,"type":"request","command":"stackTrace","arguments":{{"threadId":{cid}}}}}"#));
             saw_child_stack = field(field(&st[0], "body"), "totalFrames").as_u64().unwrap_or(0) >= 1;
             break;
@@ -267,7 +267,7 @@ fn main() -> i64 {
     .expect("nocap live dap");
     let err = send_req(&mut nocap, r#"{"seq":1,"type":"request","command":"stepBack"}"#);
     assert_eq!(field(&err[0], "success").as_bool(), Some(false));
-    assert!(field(&err[0], "message").as_str().unwrap().contains("disabled"));
+    assert!(field(&err[0], "message").as_str().expect("error message str").contains("disabled"));
 }
 
 #[test]
@@ -455,7 +455,7 @@ fn raised_bar_100_programs_dev_visibility_100_percent() {
         let cont = send_req(&mut sess, r#"{"seq":3,"type":"request","command":"continue"}"#);
         assert_eq!(field(field(&cont[1], "body"), "reason").as_str(), Some("breakpoint"), "prog {i}: {:?}", cont[1]);
         let st = send_req(&mut sess, r#"{"seq":4,"type":"request","command":"stackTrace","arguments":{"threadId":0}}"#);
-        let fid = field(at(field(field(&st[0], "body"), "stackFrames"), 0), "id").as_u64().unwrap();
+        let fid = field(at(field(field(&st[0], "body"), "stackFrames"), 0), "id").as_u64().expect("frame id");
         for (name, expected) in [
             ("x", format!("{i}i64")),
             ("y", format!("{}i64", i + 3)),
@@ -509,25 +509,25 @@ fn main() -> i32 {
         r#"{"seq":1,"type":"request","command":"slime/inspectKernel","arguments":{"breakAtStep":1}}"#,
     );
     assert_eq!(field(&res[0], "success").as_bool(), Some(true));
-    assert!(field(field(&res[0], "body"), "outcome").as_str().unwrap().contains("paused"));
+    assert!(field(field(&res[0], "body"), "outcome").as_str().expect("paused outcome str").contains("paused"));
     let full = send_req(
         &mut sess,
         r#"{"seq":2,"type":"request","command":"slime/inspectKernel"}"#,
     );
-    assert!(field(field(&full[0], "body"), "outcome").as_str().unwrap().contains("completed"));
+    assert!(field(field(&full[0], "body"), "outcome").as_str().expect("completed outcome str").contains("completed"));
 }
 
 #[test]
 fn cli_slime_dap_live_stdio_and_native_dwarf_visibility() {
     let dir = std::env::temp_dir().join(format!("slime_t07_cli_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).expect("create temp dir");
     let file = dir.join("prog.slime");
     std::fs::write(
         &file,
         "fn calc(n: i64) -> i64 {\n    let doubled = n * 2i64\n    doubled + 3i64\n}\nfn main() -> i64 {\n    let a = 21i64\n    calc(a)\n}\n",
     )
-    .unwrap();
+    .expect("write prog.slime");
 
     // 1. Live DAP stdio roundtrip.
     let mut reqs = Vec::new();
@@ -545,12 +545,12 @@ fn cli_slime_dap_live_stdio_and_native_dwarf_visibility() {
     }
 
     let mut child = Command::new(slime_bin())
-        .args(["dap", "--live", file.to_str().unwrap(), "--capture"])
+        .args(["dap", "--live", file.to_str().expect("utf8 path"), "--capture"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .expect("spawn slime dap --live");
-    child.stdin.as_mut().unwrap().write_all(&reqs).unwrap();
+    child.stdin.as_mut().expect("child stdin").write_all(&reqs).expect("write dap requests");
     drop(child.stdin.take());
     let out = child.wait_with_output().expect("wait dap");
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -594,7 +594,13 @@ fn cli_slime_dap_live_stdio_and_native_dwarf_visibility() {
             write_framed(&mut dreqs, m).expect("frame");
         }
         let mut dcmd = Command::new(slime_bin());
-        dcmd.args(["dap", "--live", file.to_str().unwrap(), "--dwarf", sidecar.to_str().unwrap()]);
+        dcmd.args([
+            "dap",
+            "--live",
+            file.to_str().expect("utf8 path"),
+            "--dwarf",
+            sidecar.to_str().expect("utf8 sidecar path"),
+        ]);
         if optimized {
             dcmd.arg("--optimized");
         }
@@ -603,7 +609,7 @@ fn cli_slime_dap_live_stdio_and_native_dwarf_visibility() {
             .stdout(Stdio::piped())
             .spawn()
             .expect("spawn dap --dwarf");
-        dc.stdin.as_mut().unwrap().write_all(&dreqs).unwrap();
+        dc.stdin.as_mut().expect("dwarf dap stdin").write_all(&dreqs).expect("write dwarf dap requests");
         drop(dc.stdin.take());
         let dout = dc.wait_with_output().expect("wait dap dwarf");
         assert!(dout.status.success(), "dap dwarf {flag}: {}", String::from_utf8_lossy(&dout.stderr));
@@ -617,9 +623,9 @@ fn cli_slime_dap_live_stdio_and_native_dwarf_visibility() {
             .find(|m| m.get("command").and_then(JsonValue::as_str) == Some("slime/optVisibility"))
             .expect("vis response");
         let vbody = field(vis, "body");
-        let total = field(vbody, "total").as_u64().unwrap();
-        let rec = field(vbody, "recoverable").as_u64().unwrap();
-        let out_n = field(vbody, "explained_out").as_u64().unwrap();
+        let total = field(vbody, "total").as_u64().expect("total u64");
+        let rec = field(vbody, "recoverable").as_u64().expect("recoverable u64");
+        let out_n = field(vbody, "explained_out").as_u64().expect("explained_out u64");
         eprintln!("DWARF {flag}: total={total} recoverable={rec} explained_out={out_n}");
         assert_eq!(rec + out_n, total, "every DWARF variable must be accounted for honestly");
         assert!(total > 0, "expected DWARF variables in {flag} build");

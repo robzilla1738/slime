@@ -182,19 +182,19 @@ fn replay_dap_depth_stepping_separate_watchpoints_and_exception_info() {
     s.build_checkpoints(2, 2);
 
     let mut dap = DapSession::new(&s);
-    let _ = dap.handle_raw(r#"{"seq":1,"type":"request","command":"initialize"}"#).unwrap();
-    let _ = dap.handle_raw(r#"{"seq":2,"type":"request","command":"setDataBreakpoints","arguments":{"breakpoints":[{"dataId":"0:4"}]}}"#).unwrap();
+    let _ = dap.handle_raw(r#"{"seq":1,"type":"request","command":"initialize"}"#).expect("initialize");
+    let _ = dap.handle_raw(r#"{"seq":2,"type":"request","command":"setDataBreakpoints","arguments":{"breakpoints":[{"dataId":"0:4"}]}}"#).expect("setDataBreakpoints");
     // Step into op 1 (outer depth=1).
-    let _ = dap.handle_raw(r#"{"seq":3,"type":"request","command":"stepIn"}"#).unwrap();
+    let _ = dap.handle_raw(r#"{"seq":3,"type":"request","command":"stepIn"}"#).expect("stepIn");
     assert_eq!(dap.cursor().step(), 1);
     // `next` must skip over inner (depth=2) and stop back in outer at step 3!
-    let next_out = dap.handle_raw(r#"{"seq":4,"type":"request","command":"next"}"#).unwrap();
-    let stopped = parse_json(&next_out[1]).unwrap();
+    let next_out = dap.handle_raw(r#"{"seq":4,"type":"request","command":"next"}"#).expect("next");
+    let stopped = parse_json(&next_out[1]).expect("parse stopped json");
     assert_eq!(stopped.get("body").and_then(|b| b.get("step")).and_then(JsonValue::as_u64), Some(3));
 
     // Watchpoints must live in a separate scope from Locals.
-    let st = dap.handle_raw(r#"{"seq":5,"type":"request","command":"stackTrace","arguments":{"threadId":1}}"#).unwrap();
-    let st_json = parse_json(&st[0]).unwrap();
+    let st = dap.handle_raw(r#"{"seq":5,"type":"request","command":"stackTrace","arguments":{"threadId":1}}"#).expect("stackTrace");
+    let st_json = parse_json(&st[0]).expect("parse stackTrace json");
     let fid = st_json
         .get("body")
         .and_then(|b| b.get("stackFrames"))
@@ -202,27 +202,27 @@ fn replay_dap_depth_stepping_separate_watchpoints_and_exception_info() {
         .and_then(|a| a.first())
         .and_then(|f| f.get("id"))
         .and_then(JsonValue::as_u64)
-        .unwrap();
-    let sc = dap.handle_raw(&format!(r#"{{"seq":6,"type":"request","command":"scopes","arguments":{{"frameId":{fid}}}}}"#)).unwrap();
-    let sc_json = parse_json(&sc[0]).unwrap();
+        .expect("frame id");
+    let sc = dap.handle_raw(&format!(r#"{{"seq":6,"type":"request","command":"scopes","arguments":{{"frameId":{fid}}}}}"#)).expect("scopes");
+    let sc_json = parse_json(&sc[0]).expect("parse scopes json");
     let scopes = sc_json
         .get("body")
         .and_then(|b| b.get("scopes"))
         .and_then(JsonValue::as_array)
-        .unwrap();
+        .expect("scopes array");
     assert_eq!(scopes.len(), 2);
     assert_eq!(scopes[0].get("name").and_then(JsonValue::as_str), Some("Locals"));
     assert_eq!(scopes[1].get("name").and_then(JsonValue::as_str), Some("Watchpoints"));
-    let locals_ref = scopes[0].get("variablesReference").and_then(JsonValue::as_u64).unwrap();
-    let lv = dap.handle_raw(&format!(r#"{{"seq":7,"type":"request","command":"variables","arguments":{{"variablesReference":{locals_ref}}}}}"#)).unwrap();
+    let locals_ref = scopes[0].get("variablesReference").and_then(JsonValue::as_u64).expect("locals variablesReference");
+    let lv = dap.handle_raw(&format!(r#"{{"seq":7,"type":"request","command":"variables","arguments":{{"variablesReference":{locals_ref}}}}}"#)).expect("variables");
     assert!(!lv[0].contains("\"name\":\"watch\""));
 
     // Continue to trap and check exceptionInfo + exit on further continue.
-    let _ = dap.handle_raw(r#"{"seq":8,"type":"request","command":"continue"}"#).unwrap();
-    let exc = dap.handle_raw(r#"{"seq":9,"type":"request","command":"exceptionInfo"}"#).unwrap();
+    let _ = dap.handle_raw(r#"{"seq":8,"type":"request","command":"continue"}"#).expect("continue to trap");
+    let exc = dap.handle_raw(r#"{"seq":9,"type":"request","command":"exceptionInfo"}"#).expect("exceptionInfo");
     assert!(exc[0].contains("overflow"));
     assert!(exc[0].contains("i32 overflow"));
-    let eof = dap.handle_raw(r#"{"seq":10,"type":"request","command":"continue"}"#).unwrap();
+    let eof = dap.handle_raw(r#"{"seq":10,"type":"request","command":"continue"}"#).expect("continue to exit");
     assert!(eof[1].contains("\"reason\":\"exit\""));
 }
 
@@ -245,7 +245,8 @@ define i32 @calc(i32 %a) !dbg !10 {
     assert_eq!(rep.entries.len(), 3);
     assert_eq!(rep.recoverable_count(), 2);
     assert_eq!(rep.explained_optimized_out_count(), 1);
-    let dead = rep.entries.iter().find(|e| e.var_name == "dead_tmp").unwrap();
+    let dead = rep.entries.iter().find(|e| e.var_name == "dead_tmp").expect("dead_tmp entry");
+    assert_eq!(dead.func_name, "calc");
     assert_eq!(dead.visibility.kind_str(), "optimized_out");
     assert!(dead.visibility.describe().contains("optimized out"));
 
@@ -507,19 +508,19 @@ fn live_dap_exposes_device_tracker_stats_and_gpu_kernel_inspection() {
 
     let dev = session
         .handle_raw(r#"{"seq":1,"type":"request","command":"slime/deviceView"}"#)
-        .unwrap();
-    let dj = parse_json(&dev[0]).unwrap();
-    let dbody = dj.get("body").unwrap();
+        .expect("deviceView");
+    let dj = parse_json(&dev[0]).expect("parse deviceView json");
+    let dbody = dj.get("body").expect("deviceView body");
     assert_eq!(dbody.get("live_buffers").and_then(JsonValue::as_u64), Some(1));
     assert_eq!(dbody.get("active_bytes").and_then(JsonValue::as_u64), Some(256));
     assert_eq!(dbody.get("device_lost").and_then(JsonValue::as_bool), Some(false));
 
     let hv = session
         .handle_raw(r#"{"seq":2,"type":"request","command":"slime/heapView"}"#)
-        .unwrap();
+        .expect("heapView");
     assert!(hv[0].contains("\"reserved_bytes\""));
     let tv = session
         .handle_raw(r#"{"seq":3,"type":"request","command":"slime/taskWaitChain"}"#)
-        .unwrap();
+        .expect("taskWaitChain");
     assert!(tv[0].contains("\"cycles\":[]"));
 }
