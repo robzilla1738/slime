@@ -224,6 +224,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/L04/README.md",
    "reviewer": "l04-reviewer"
   },
+  "L05": {
+   "at": "2026-12-30T09:24:24Z",
+   "author": "l05-builder",
+   "commit": "27485e45b2c7b8d8a1c83612ab609828fb0b2f4c",
+   "evidence": "docs/v0.1.0/evidence/orders/L05/README.md",
+   "reviewer": "l05-reviewer"
+  },
   "L07": {
    "at": "2026-12-30T09:06:22Z",
    "author": "l07-builder",
@@ -605,28 +612,5 @@
    "reviewer": "cedar"
   }
  },
- "review": {
-  "L05": {
-   "agent": "l05-builder",
-   "branch": "v0.1.0/work/L05-unify-errors-and-linear-cleanup",
-   "commit": "8f122d7b450a0570f35388f058f7b999b0cf4a5e",
-   "evidence": "docs/v0.1.0/evidence/orders/L05/README.md",
-   "returned": "4 confirmed checker defects caught by blind review + diff audit on e74d53d7: (1) false E_LINEAR_UNCONSUMED on errdefer with if-expression tail returning Err vs Ok (linear.rs:325-336), (2) resolve_from_impl skips return-type check when from_fn.ret is None / implicit unit, leaking MIR E_TYPE_MISMATCH (t10.rs:2009-2014), (3) linear.rs misses ValState::MaybeLive double-consume inside defer and outer consume after inner-block defer, passing slime-check with 0 errors and leaking MIR E_USE_AFTER_MOVE with broken tx.close().clone() help (linear.rs:1051), (4) exhaust::row_discards_linear silently returns None at depth > 32, passing slime-check with 0 errors and leaking internal MIR Struct(StructId(1)) error (exhaust.rs:374).",
-   "since": "2026-12-30T08:21:35Z",
-   "submitted": "2026-12-30T09:21:31Z",
-   "writes": [
-    "apps/order_service/slime_native/src/main.slime",
-    "crates/slime-check/src/checker/expr.rs",
-    "crates/slime-check/src/checker/items.rs",
-    "crates/slime-check/src/exhaust.rs",
-    "crates/slime-check/src/linear.rs",
-    "crates/slime-check/src/linear_state.rs",
-    "crates/slime-check/src/t10.rs",
-    "crates/slime-hir/src/forms/item/lower.rs",
-    "crates/slime-hir/src/lower.rs",
-    "crates/slime-lower/src/core/expr_ops.rs",
-    "std/result.slime"
-   ]
-  }
- }
+ "review": {}
 }
