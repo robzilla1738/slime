@@ -15,8 +15,9 @@ pub mod sync;
 pub mod transfer;
 
 pub use frame::{
-    CancelEntry, CancelEvent, CancelFn, EventHook, FrameRef, RuntimeEvent, TaskError, TaskFrame,
-    TaskId, TaskPoll, TaskTrap,
+    CancelEntry, CancelEvent, CancelFn, EventHook, FrameRef, ParkedWaitKind, RuntimeEvent,
+    TaskError, TaskFrame, TaskId, TaskPoll, TaskTrap, PARKED_FRAME_BUDGET_BYTES,
+    PARKED_FRAME_HEADER_BYTES,
 };
 pub use par_for::{par_for, par_for_reduce};
 pub use scheduler::{ScheduleMode, TaskCtx, TaskPool, TaskScope};

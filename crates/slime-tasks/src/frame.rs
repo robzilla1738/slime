@@ -30,6 +30,41 @@ impl FrameRef {
     }
 }
 
+/// Target memory ceiling per parked task (bytes), leaving room for 1M tasks in 1 GB.
+pub const PARKED_FRAME_BUDGET_BYTES: usize = 1024;
+
+/// Fixed header budget (bytes) shared across the task runtime contract.
+pub const PARKED_FRAME_HEADER_BYTES: usize = 64;
+
+/// Canonical wait reason tag encoded in a compact parked-task header.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParkedWaitKind {
+    /// Task is runnable or idle (not waiting on any resource).
+    None = 0,
+    /// Parked receiving from a channel.
+    ChanRecv = 1,
+    /// Parked sending into a channel.
+    ChanSend = 2,
+    /// Parked acquiring a fair FIFO ticket lock.
+    Lock = 3,
+    /// Parked waiting for a monotonic virtual or host timer deadline.
+    Timer = 4,
+    /// Parked waiting for a non-blocking socket operation.
+    Socket = 5,
+    /// Parked inside `Net.wait` across listener, streams, channel, and deadline.
+    NetWait = 6,
+    /// Parked waiting for a structured `tasks(max: N)` admission slot.
+    Slot = 7,
+    /// Parked joining a structured task scope.
+    Join = 8,
+}
+
+impl ParkedWaitKind {
+    /// Total number of wait-kind discriminants (`0..=8`).
+    pub const COUNT: usize = 9;
+}
+
 /// Callback invoked when a suspended task holding a `@linear` resource is cancelled.
 pub type CancelFn = Box<dyn FnOnce(&mut TaskFrame) + Send>;
 
@@ -286,6 +321,11 @@ impl TaskFrame {
                 + c.call_sites.iter().map(String::capacity).sum::<usize>()
         });
         self.bytes.len() + cold_bytes
+    }
+
+    /// Total bytes retained by this parked frame descriptor (`size_of::<Self>()` + heap).
+    pub fn approx_total_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.approx_heap_bytes()
     }
 
     /// Attach a call-site chain label used in deadlock cycle reports.

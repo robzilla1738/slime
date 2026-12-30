@@ -42,7 +42,19 @@ impl Checker<'_> {
                         }
                         &selected
                     } else { view };
-                    if self.is_shared_binding(*lid) || matches!(self.local_types.get(lid), Some(Ty::Named(..) | Ty::Array(..))) {
+                    if self.is_shared_binding(*lid)
+                        || matches!(
+                            self.local_types.get(lid),
+                            Some(
+                                Ty::Named(..)
+                                    | Ty::Array(..)
+                                    | Ty::Tuple(..)
+                                    | Ty::Option(..)
+                                    | Ty::Result(..)
+                                    | Ty::DynTrait(..)
+                            )
+                        )
+                    {
                         if let Some(owner) = vinfo.sources.iter()
                             .find(|p| !self.in_scope_locals.contains(&p.root))
                             .and_then(|p| self.hir.local(p.root))

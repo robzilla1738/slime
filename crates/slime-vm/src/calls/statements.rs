@@ -11,7 +11,7 @@ impl<'m> Vm<'m> {
     pub(crate) fn exec_capability_call_stmt(
         &mut self,
         frame_idx: usize, stmt: &Statement, caps: &mut dyn CapabilityProvider, tracer: &mut Option<&mut dyn WriteTraceHook>,
-    ) -> Result<(), VmError> {
+    ) -> Result<Option<crate::conc::parked::ParkRequest>, VmError> {
         match stmt {
             Statement::CapabilityCall {
                 cap,
@@ -65,7 +65,52 @@ impl<'m> Vm<'m> {
                     }
                     (method.as_str(), norm_args)
                 };
-                let res = caps.call_in_task(self.task_id, cap, call_method, &call_args);
+                let is_parkable_net = self.scheduler.is_some()
+                    && cap == "Net"
+                    && matches!(
+                        call_method,
+                        "tcplistener_accept"
+                            | "tcpstream_read_into"
+                            | "tcpstream_write"
+                            | "tcpstream_poll_ready"
+                            | "tcp_connect"
+                    );
+                let deadline_ns = if is_parkable_net {
+                    let dl_idx = match call_method {
+                        "tcp_connect" | "tcplistener_accept" => 1,
+                        _ => 2,
+                    };
+                    match call_args.get(dl_idx) {
+                        Some(Value::U64(dl)) if *dl != 0 => Some(*dl),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let res = if let Some(dl) = deadline_ns {
+                    match caps.try_call_net_in_task(self.task_id, call_method, &call_args) {
+                        Some(Ok(None)) => {
+                            return Ok(Some(crate::conc::parked::ParkRequest::Socket {
+                                cap: cap.clone(),
+                                method: method.clone(),
+                                call_method: call_method.to_owned(),
+                                call_args,
+                                slice_target,
+                                deadline_ns: dl,
+                                dst: dst.clone(),
+                                span: *span,
+                            }));
+                        }
+                        Some(Ok(Some(v))) => Ok(v),
+                        Some(Err(code)) => Err(code),
+                        None => caps.call_in_task(self.task_id, cap, call_method, &call_args),
+                    }
+                } else {
+                    caps.call_in_task(self.task_id, cap, call_method, &call_args)
+                };
+                if cap == "Net" && res.is_ok() {
+                    self.notify_net_activity();
+                }
                 if let Some(hook) = tracer.as_deref_mut() {
                     hook.on_capability_in_task(self.task_id, cap, method, &call_args, res.as_ref().map_err(|code| *code));
                 }
@@ -126,6 +171,6 @@ impl<'m> Vm<'m> {
 
             _ => unreachable!("statement routed to wrong operation group"),
         }
-        Ok(())
+        Ok(None)
     }
 }

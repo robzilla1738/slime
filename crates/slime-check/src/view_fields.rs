@@ -184,7 +184,7 @@ impl Checker<'_> {
             return;
         }
         if let Ty::Named(id, args) = ty {
-            if let Some(def) = self.hir.structs.get(id).filter(|s| s.is_view) {
+            if let Some(def) = self.hir.structs.get(id) {
                 if stack.contains(id) {
                     return;
                 }

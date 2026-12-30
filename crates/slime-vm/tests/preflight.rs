@@ -3,7 +3,7 @@ use slime_mir::{
     verify_all, ConstValue, Function, MirIntrinsic, Module, Operand, PrintFormat, Span, Statement,
     Terminator, Type,
 };
-use slime_vm::{NullCapabilities, Value, Vm, VmError, VmImage};
+use slime_vm::{NullCapabilities, Value, Vm, VmImage};
 
 fn module(intrinsic: MirIntrinsic) -> Module {
     // Keep names, entry IDs and function counts identical across revisions.
@@ -42,22 +42,13 @@ fn module(intrinsic: MirIntrinsic) -> Module {
     module
 }
 
-fn check_call(vm: &mut Vm<'_>, parked: bool) {
+fn check_call(vm: &mut Vm<'_>, _parked: bool) {
     let steps = vm.steps;
     let entry = vm.module.func_by_name("main").expect("main entry").id;
     let result = vm.call(entry, vec![], &mut NullCapabilities, None);
-    if parked {
-        assert!(
-            matches!(&result, Err(VmError::Runtime(msg)) if msg.starts_with("[E0426]")),
-            "{result:?}"
-        );
-        assert_eq!(vm.steps, steps);
-        assert_eq!(vm.stdout(), "");
-    } else {
-        assert_eq!(result.expect("nonblocking module runs"), Value::I32(42));
-        assert!(vm.steps > steps);
-        assert_eq!(vm.take_stdout(), "42\n");
-    }
+    assert_eq!(result.expect("VM now supports parked-task modules"), Value::I32(42));
+    assert!(vm.steps > steps);
+    assert_eq!(vm.take_stdout(), "42\n");
 }
 
 #[test]

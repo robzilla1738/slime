@@ -45,7 +45,7 @@ def audit(report):
     for case, expected in RETURNS.items():
         name = "pass/" + case
         for backend in HOST if case == "entry" else (*HOST, "wasm"):
-            if case == "delayed" and backend in ("vm", "wasm"):
+            if case == "delayed" and backend == "wasm":
                 require(take(name, backend)["refusal"] == "E0426", name)
                 continue
             row = result(name, backend, None, expected)
@@ -55,7 +55,7 @@ def audit(report):
         name = "trap/" + case
         for backend in (*HOST, "wasm"):
             row = take(name, backend)
-            if case == "cancel" and backend in ("vm", "wasm"):
+            if case == "cancel" and backend == "wasm":
                 require(row["refusal"] == "E0426", name)
             elif backend == "wasm":
                 require(row["trap"] == "unreachable", name)

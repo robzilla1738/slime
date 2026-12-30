@@ -237,7 +237,7 @@ for (const key of [...Object.keys(values), ...Object.keys(traps)]) {
   const fn = key === "entry" ? "main" : "probe";
   const parks = key === "delayed" || key === "cancel";
   for (const backend of ["vm", "jit", "native"]) {
-    const refused = parks && backend === "vm";
+    const refused = false;
     const args = [
       "run",
       file,

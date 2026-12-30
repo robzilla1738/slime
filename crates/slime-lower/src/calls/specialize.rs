@@ -192,17 +192,58 @@ impl<'a> MirLowerCtx<'a> {
             fixed_clock::add_clock_param(&mut bc, span);
         }
         fixed_clock::reserve_callback_slot(&self.module, &mut bc.func);
-        // Generic `std/` combinators (e.g. `Result<T, E>.map`, `Option<T>.ok_or`) may be
-        // instantiated with borrowed views like `str`; propagate shared-borrow loan bits
-        // from concrete view-carrying parameters when HIR had unsubstituted type params.
-        if hfn.builtin_owner.is_some()
+        // Generic functions and `std/` combinators (e.g. `fn id<T>(x: T) -> T`,
+        // `Result<T, E>.map`, `Option<T>.ok_or`) may be instantiated with borrowed views
+        // like `str`; propagate return-loan bits from concrete view-carrying parameters
+        // when HIR had unsubstituted type params.
+        if (hfn.builtin_owner.is_some() || !hfn.generics.is_empty())
             && bc.func.return_loan_shared_mask == 0
             && bc.func.return_loan_mut_mask == 0
             && slime_mir::verify::contains_borrow(&self.module, &bc.func.ret_ty)
         {
+            fn mir_contains_mut_borrow(module: &slime_mir::Module, ty: &Type) -> bool {
+                let mut seen = std::collections::HashSet::new();
+                let mut pending = vec![ty];
+                while let Some(next) = pending.pop() {
+                    match next {
+                        Type::Ref { mutable: true, .. }
+                        | Type::Slice { mutable: true, .. }
+                        | Type::ColumnsView { mutable: true, .. } => return true,
+                        Type::Ref { inner, .. } => pending.push(inner),
+                        Type::Slice { elem, .. } | Type::Array(elem, _) => pending.push(elem),
+                        Type::Tuple(fields) => pending.extend(fields),
+                        Type::Enum(id) if seen.insert((0u8, id.index())) => {
+                            if let Some(def) = module.enums.get(id.index()) {
+                                pending.extend(def.variants.iter().flat_map(|v| &v.payload));
+                            }
+                        }
+                        Type::Struct(id)
+                            if !module.owned_structs.contains(id)
+                                && seen.insert((1u8, id.index())) =>
+                        {
+                            if let Some(def) = module.structs.get(id.index()) {
+                                pending.extend(def.fields.iter().map(|f| &f.ty));
+                            }
+                        }
+                        Type::Table(id) | Type::Columns(id) if seen.insert((2u8, id.index())) => {
+                            if let Some(def) = module.table_types.get(id.index()) {
+                                pending.push(&def.elem_ty);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            }
+            let ret_has_mut = mir_contains_mut_borrow(&self.module, &bc.func.ret_ty);
             for i in 0..bc.func.param_count.min(64) {
-                if slime_mir::verify::contains_borrow(&self.module, &bc.func.locals[i].ty) {
-                    bc.func.return_loan_shared_mask |= 1u64 << i;
+                let pty = &bc.func.locals[i].ty;
+                if slime_mir::verify::contains_borrow(&self.module, pty) {
+                    if ret_has_mut && mir_contains_mut_borrow(&self.module, pty) {
+                        bc.func.return_loan_mut_mask |= 1u64 << i;
+                    } else {
+                        bc.func.return_loan_shared_mask |= 1u64 << i;
+                    }
                 }
             }
         }

@@ -166,10 +166,27 @@ pub(crate) fn collect_storage_place_paths(
                 }
                 Some(Resolution::Def(did)) => {
                     if let Some(sig) = ctx.fn_sigs.get(did) {
-                        for (arg_index, param_index) in
-                            call_arg_param_indices(sig, false, args)
-                        {
-                            if sig.return_loans.borrows_param(param_index) {
+                        let slots = call_arg_param_indices(sig, false, args);
+                        let gen = if sig.return_loans.is_empty() {
+                            let arg_exprs: Vec<_> = slots
+                                .iter()
+                                .map(|&(ai, pi)| (pi, &args[ai].value))
+                                .collect();
+                            generic_ret_borrowed_params(
+                                ctx.hir,
+                                sig,
+                                ctx.expr_types.get(&base.id),
+                                None,
+                                &arg_exprs,
+                                ctx.expr_types,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        for (arg_index, param_index) in slots {
+                            if sig.return_loans.borrows_param(param_index)
+                                || gen.contains(&param_index)
+                            {
                                 collect_storage_place_paths(
                                     ctx,
                                     &args[arg_index].value,
@@ -228,12 +245,32 @@ pub(crate) fn collect_storage_place_paths(
                     ctx.call_trait_ids,
                 )
                 .and_then(|mid| ctx.fn_sigs.get(&mid));
-                if let Some(sig) = sig.filter(|sig| !sig.return_loans.is_empty()) {
-                    if sig.return_loans.borrows_param(0) {
+                let slots = sig
+                    .map(|sig| call_arg_param_indices(sig, true, args))
+                    .unwrap_or_default();
+                let gen = sig
+                    .filter(|sig| sig.return_loans.is_empty())
+                    .map(|sig| {
+                        let mut arg_exprs = vec![(0, receiver.as_ref())];
+                        arg_exprs.extend(slots.iter().map(|&(ai, pi)| (pi, &args[ai].value)));
+                        generic_ret_borrowed_params(
+                            ctx.hir,
+                            sig,
+                            ctx.expr_types.get(&base.id),
+                            None,
+                            &arg_exprs,
+                            ctx.expr_types,
+                        )
+                    })
+                    .unwrap_or_default();
+                if let Some(sig) = sig.filter(|sig| !sig.return_loans.is_empty() || !gen.is_empty()) {
+                    if sig.return_loans.borrows_param(0) || gen.contains(&0) {
                         collect_storage_place_paths(ctx, receiver, &[], &mut places);
                     }
-                    for (arg_index, param_index) in call_arg_param_indices(sig, true, args) {
-                        if sig.return_loans.borrows_param(param_index) {
+                    for (arg_index, param_index) in slots {
+                        if sig.return_loans.borrows_param(param_index)
+                            || gen.contains(&param_index)
+                        {
                             collect_storage_place_paths(
                                 ctx,
                                 &args[arg_index].value,
@@ -326,6 +363,7 @@ pub(crate) enum StorageValueRef {
 #[derive(Clone, Debug)]
 pub(crate) struct StorageEffect {
     pub target: StorageValueRef,
+    pub target_known_store: bool,
     pub sources: Vec<StorageValueRef>,
 }
 
@@ -343,24 +381,29 @@ pub(crate) fn signature_storage_effects(
         .into_iter()
         .map(|(ai, pidx)| (ai, pidx, sig.params[pidx].1))
         .collect();
-    let mut targets: Vec<StorageValueRef> = Vec::new();
+    let mut targets: Vec<(StorageValueRef, bool)> = Vec::new();
     if skip_self && !sig.params.is_empty() && sig.params[0].1 == ParamMode::Mut {
         if let Some(base) = receiver {
-            if expr_types
-                .get(&base.id)
-                .is_some_and(|ty| type_stores_view_loans(hir, ty))
+            let sig_stores = type_stores_view_loans(hir, &sig.params[0].2);
+            if sig_stores
+                || expr_types
+                    .get(&base.id)
+                    .is_some_and(|ty| type_stores_view_loans(hir, ty))
             {
-                targets.push(StorageValueRef::Receiver);
+                targets.push((StorageValueRef::Receiver, sig_stores));
             }
         }
     }
-    for &(ai, _, mode) in &bound {
-        if mode == ParamMode::Mut
-            && expr_types
-                .get(&args[ai].value.id)
-                .is_some_and(|ty| type_stores_view_loans(hir, ty))
-        {
-            targets.push(StorageValueRef::Arg(ai));
+    for &(ai, pidx, mode) in &bound {
+        if mode == ParamMode::Mut {
+            let sig_stores = type_stores_view_loans(hir, &sig.params[pidx].2);
+            if sig_stores
+                || expr_types
+                    .get(&args[ai].value.id)
+                    .is_some_and(|ty| type_stores_view_loans(hir, ty))
+            {
+                targets.push((StorageValueRef::Arg(ai), sig_stores));
+            }
         }
     }
     if targets.is_empty() {
@@ -386,14 +429,18 @@ pub(crate) fn signature_storage_effects(
         }
     }
     let mut effects = Vec::new();
-    for target in targets {
+    for (target, target_known_store) in targets {
         let sources: Vec<_> = sources
             .iter()
             .filter(|source| **source != target)
             .cloned()
             .collect();
         if !sources.is_empty() {
-            effects.push(StorageEffect { target, sources });
+            effects.push(StorageEffect {
+                target,
+                target_known_store,
+                sources,
+            });
         }
     }
     effects

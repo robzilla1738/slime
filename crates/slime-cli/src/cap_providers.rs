@@ -922,6 +922,89 @@ impl CapabilityProvider for HostCapabilities {
         }
         Some(plan)
     }
+
+    fn clock_now_ns(&mut self) -> Option<u64> {
+        match self {
+            Self::RealOs { providers, .. } => Some(providers.clock.now_ns()),
+            Self::Memory(m) => Some(m.clock.now_ns()),
+            Self::Recorded(_) | Self::TestSandbox { .. } => None,
+        }
+    }
+
+    fn is_virtual_clock(&self) -> bool {
+        matches!(self, Self::Memory(_))
+    }
+
+    fn advance_virtual_clock_to(&mut self, target_ns: u64) -> bool {
+        let Self::Memory(m) = self else {
+            return false;
+        };
+        let cur = m.clock.now_ns();
+        if target_ns > cur {
+            m.clock.advance_ns(target_ns - cur);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn try_call_net_in_task(
+        &mut self,
+        _task_id: u32,
+        method: &str,
+        args: &[Value],
+    ) -> Option<Result<Option<Value>, TrapCode>> {
+        let dl_idx = match method {
+            "tcp_connect" | "tcplistener_accept" => 1,
+            "tcpstream_read_into" | "tcpstream_write" | "tcpstream_poll_ready" => 2,
+            _ => return None,
+        };
+        let mut poll_args = args.to_vec();
+        if let Some(slot) = poll_args.get_mut(dl_idx) {
+            *slot = Value::U64(0);
+        }
+        let is_poll_ready = method == "tcpstream_poll_ready";
+        let res = match self {
+            Self::RealOs { providers, .. } if providers.net_tls.is_none() => {
+                call_net_handle(&mut providers.net, &mut providers.clock, false, method, &poll_args)
+            }
+            Self::Memory(m) => call_net_mem(&mut m.net, &mut m.clock, method, &poll_args),
+            _ => return None,
+        };
+        match res {
+            Ok(Value::Enum { variant: 1, ref payload, .. })
+                if matches!(
+                    payload.first(),
+                    Some(Value::U32(c))
+                        if *c == IoErrorKind::WouldBlock as u32
+                            || (is_poll_ready && *c == IoErrorKind::TimedOut as u32)
+                ) =>
+            {
+                Some(Ok(None))
+            }
+            Ok(val) => {
+                let r = Ok(val);
+                self.record("Net", method, &r);
+                Some(r.map(Some))
+            }
+            Err(code) => {
+                let r: Result<Value, TrapCode> = Err(code);
+                self.record("Net", method, &r);
+                Some(Err(code))
+            }
+        }
+    }
+
+    fn wait_external_event(&mut self, timeout_ns: Option<u64>) -> bool {
+        let Self::RealOs { .. } = self else {
+            return false;
+        };
+        let sleep_ns = timeout_ns.unwrap_or(500_000).min(1_000_000);
+        if sleep_ns > 0 {
+            std::thread::sleep(std::time::Duration::from_nanos(sleep_ns));
+        }
+        true
+    }
 }
 
 fn res_ok(v: Value) -> Value {

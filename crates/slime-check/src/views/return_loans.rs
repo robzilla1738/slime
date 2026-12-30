@@ -113,8 +113,36 @@ pub(crate) fn contains_return_view_inner(
                     }
                     if visiting.insert(*id) {
                         let any = s.fields.iter().any(|f| {
-                            let fty = resolve_hir_type(h, &f.ty);
+                            let mut fty = resolve_hir_type(h, &f.ty);
+                            if !fields.is_empty() {
+                                fty = subst_ty(&fty, fields);
+                            }
                             contains_return_view_inner(Some(h), &fty, visiting)
+                        });
+                        visiting.remove(id);
+                        if any {
+                            return true;
+                        }
+                    }
+                }
+                if let Some(e) = h.enums.get(id) {
+                    if visiting.insert(*id) {
+                        let any = e.variants.iter().any(|v| match &v.kind {
+                            slime_hir::HirVariantKind::Unit => false,
+                            slime_hir::HirVariantKind::Tuple(tys) => tys.iter().any(|t| {
+                                let mut fty = resolve_hir_type(h, t);
+                                if !fields.is_empty() {
+                                    fty = subst_ty(&fty, fields);
+                                }
+                                contains_return_view_inner(Some(h), &fty, visiting)
+                            }),
+                            slime_hir::HirVariantKind::Struct(fs) => fs.iter().any(|f| {
+                                let mut fty = resolve_hir_type(h, &f.ty);
+                                if !fields.is_empty() {
+                                    fty = subst_ty(&fty, fields);
+                                }
+                                contains_return_view_inner(Some(h), &fty, visiting)
+                            }),
                         });
                         visiting.remove(id);
                         if any {
@@ -169,8 +197,36 @@ pub(crate) fn contains_mut_view_inner(
                 if let Some(s) = h.structs.get(id) {
                     if visiting.insert(*id) {
                         let any = s.fields.iter().any(|f| {
-                            let fty = resolve_hir_type(h, &f.ty);
+                            let mut fty = resolve_hir_type(h, &f.ty);
+                            if !fields.is_empty() {
+                                fty = subst_ty(&fty, fields);
+                            }
                             contains_mut_view_inner(Some(h), &fty, visiting)
+                        });
+                        visiting.remove(id);
+                        if any {
+                            return true;
+                        }
+                    }
+                }
+                if let Some(e) = h.enums.get(id) {
+                    if visiting.insert(*id) {
+                        let any = e.variants.iter().any(|v| match &v.kind {
+                            slime_hir::HirVariantKind::Unit => false,
+                            slime_hir::HirVariantKind::Tuple(tys) => tys.iter().any(|t| {
+                                let mut fty = resolve_hir_type(h, t);
+                                if !fields.is_empty() {
+                                    fty = subst_ty(&fty, fields);
+                                }
+                                contains_mut_view_inner(Some(h), &fty, visiting)
+                            }),
+                            slime_hir::HirVariantKind::Struct(fs) => fs.iter().any(|f| {
+                                let mut fty = resolve_hir_type(h, &f.ty);
+                                if !fields.is_empty() {
+                                    fty = subst_ty(&fty, fields);
+                                }
+                                contains_mut_view_inner(Some(h), &fty, visiting)
+                            }),
                         });
                         visiting.remove(id);
                         if any {
@@ -205,8 +261,17 @@ pub(crate) fn contains_mut_view_inner(
 /// True when values of `ty` have storage slots that can keep borrowed views.
 /// Strings store bytes, not descriptors, so `String` and owned values do not.
 pub(crate) fn type_stores_view_loans(hir: &slime_hir::HirModule, ty: &Ty) -> bool {
+    let mut visiting = HashSet::new();
+    type_stores_view_loans_inner(hir, ty, &mut visiting)
+}
+
+fn type_stores_view_loans_inner(
+    hir: &slime_hir::HirModule,
+    ty: &Ty,
+    visiting: &mut HashSet<DefId>,
+) -> bool {
     match ty {
-        Ty::View(inner) | Ty::MutView(inner) => type_stores_view_loans(hir, inner),
+        Ty::View(inner) | Ty::MutView(inner) => type_stores_view_loans_inner(hir, inner, visiting),
         Ty::VecList(elem) | Ty::Set(elem) | Ty::Table(elem) | Ty::Columns(elem) => {
             contains_return_view_in(hir, elem)
         }
@@ -220,18 +285,172 @@ pub(crate) fn type_stores_view_loans(hir: &slime_hir::HirModule, ty: &Ty) -> boo
             contains_return_view_in(hir, inner)
         }
         Ty::Result(a, b) => contains_return_view_in(hir, a) || contains_return_view_in(hir, b),
-        Ty::Named(id, args) => hir.structs.get(id).is_some_and(|s| {
-            s.is_view
-                && s.fields.iter().any(|f| {
+        Ty::Named(id, args) => {
+            if !visiting.insert(*id) {
+                return false;
+            }
+            let stores = hir.structs.get(id).is_some_and(|s| {
+                s.fields.iter().any(|f| {
                     let mut fty = resolve_hir_type(hir, &f.ty);
                     if !args.is_empty() {
                         fty = subst_ty(&fty, args);
                     }
                     contains_return_view_in(hir, &fty)
                 })
-        }),
+            }) || hir.enums.get(id).is_some_and(|e| {
+                e.variants.iter().any(|v| match &v.kind {
+                    slime_hir::HirVariantKind::Unit => false,
+                    slime_hir::HirVariantKind::Tuple(tys) => tys.iter().any(|t| {
+                        let mut fty = resolve_hir_type(hir, t);
+                        if !args.is_empty() {
+                            fty = subst_ty(&fty, args);
+                        }
+                        contains_return_view_in(hir, &fty)
+                    }),
+                    slime_hir::HirVariantKind::Struct(fs) => fs.iter().any(|f| {
+                        let mut fty = resolve_hir_type(hir, &f.ty);
+                        if !args.is_empty() {
+                            fty = subst_ty(&fty, args);
+                        }
+                        contains_return_view_in(hir, &fty)
+                    }),
+                })
+            });
+            visiting.remove(id);
+            stores
+        }
         _ => false,
     }
+}
+
+fn collect_type_params(ty: &Ty, out: &mut HashSet<u32>) {
+    match ty {
+        Ty::TypeParam(idx, _) => {
+            out.insert(*idx);
+        }
+        Ty::Tuple(ts) | Ty::Named(_, ts) => {
+            for t in ts {
+                collect_type_params(t, out);
+            }
+        }
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret, .. } => {
+            for (_, p) in params {
+                collect_type_params(p, out);
+            }
+            collect_type_params(ret, out);
+        }
+        Ty::Array(t, _)
+        | Ty::Slice(t)
+        | Ty::View(t)
+        | Ty::MutView(t)
+        | Ty::TypeRef(t)
+        | Ty::Option(t)
+        | Ty::VecList(t)
+        | Ty::Table(t)
+        | Ty::Columns(t)
+        | Ty::Set(t)
+        | Ty::Owned(t)
+        | Ty::Shared(t)
+        | Ty::Box(t)
+        | Ty::Iter(t)
+        | Ty::Ptr(t)
+        | Ty::MutPtr(t)
+        | Ty::Secret(t)
+        | Ty::Chan(t)
+        | Ty::Lock(t)
+        | Ty::RecvState(t)
+        | Ty::SendOwnedResult(t)
+        | Ty::RecvWaitResult(t)
+        | Ty::SendWaitResult(t)
+        | Ty::WaitEvent(t) => collect_type_params(t, out),
+        Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => {
+            collect_type_params(a, out);
+            collect_type_params(b, out);
+        }
+        _ => {}
+    }
+}
+
+fn ty_has_infer(ty: &Ty) -> bool {
+    match ty {
+        Ty::Infer(_) => true,
+        Ty::Tuple(ts) | Ty::Named(_, ts) => ts.iter().any(ty_has_infer),
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret, .. } => {
+            params.iter().any(|(_, p)| ty_has_infer(p)) || ty_has_infer(ret)
+        }
+        Ty::Array(t, _)
+        | Ty::Slice(t)
+        | Ty::View(t)
+        | Ty::MutView(t)
+        | Ty::TypeRef(t)
+        | Ty::Option(t)
+        | Ty::VecList(t)
+        | Ty::Table(t)
+        | Ty::Columns(t)
+        | Ty::Set(t)
+        | Ty::Owned(t)
+        | Ty::Shared(t)
+        | Ty::Box(t)
+        | Ty::Iter(t)
+        | Ty::Ptr(t)
+        | Ty::MutPtr(t)
+        | Ty::Secret(t)
+        | Ty::Chan(t)
+        | Ty::Lock(t)
+        | Ty::RecvState(t)
+        | Ty::SendOwnedResult(t)
+        | Ty::RecvWaitResult(t)
+        | Ty::SendWaitResult(t)
+        | Ty::WaitEvent(t) => ty_has_infer(t),
+        Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => ty_has_infer(a) || ty_has_infer(b),
+        _ => false,
+    }
+}
+
+pub(crate) fn generic_ret_borrowed_params(
+    hir: &slime_hir::HirModule,
+    sig: &FnSigInfo,
+    ret_ty: Option<&Ty>,
+    expected_ty: Option<&Ty>,
+    arg_exprs: &[(usize, &HirExpr)],
+    expr_types: &crate::checker::HirIdMap<Ty>,
+) -> Vec<usize> {
+    if !sig.return_loans.is_empty() {
+        return Vec::new();
+    }
+    let mut ret_params = HashSet::new();
+    collect_type_params(&sig.ret, &mut ret_params);
+    if ret_params.is_empty() {
+        return Vec::new();
+    }
+    let matching: Vec<usize> = sig
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, _, pty, _, _))| {
+            let mut p_params = HashSet::new();
+            collect_type_params(pty, &mut p_params);
+            (!p_params.is_disjoint(&ret_params)).then_some(i)
+        })
+        .collect();
+    if matching.is_empty() {
+        return Vec::new();
+    }
+    let effective_ret = ret_ty.filter(|t| !ty_has_infer(t)).or(expected_ty);
+    if effective_ret.is_some_and(|t| contains_return_view_in(hir, t)) {
+        return matching;
+    }
+    if effective_ret.map_or(true, ty_has_infer)
+        && arg_exprs.iter().any(|(pidx, expr)| {
+            matching.contains(pidx)
+                && expr_types
+                    .get(&expr.id)
+                    .is_some_and(|t| contains_return_view_in(hir, t))
+        })
+    {
+        return matching;
+    }
+    Vec::new()
 }
 
 /// The place expression without following call receivers.
@@ -267,23 +486,87 @@ pub(crate) fn type_is_view_alias(ty: &Ty) -> bool {
 }
 
 
-pub(crate) fn all_views_are_mut(ty: &Ty) -> bool {
+pub(crate) fn all_views_are_mut_in(hir: &slime_hir::HirModule, ty: &Ty) -> bool {
+    let mut visiting = HashSet::new();
+    all_views_are_mut_inner(Some(hir), ty, &mut visiting)
+}
+
+fn all_views_are_mut_inner(
+    hir: Option<&slime_hir::HirModule>,
+    ty: &Ty,
+    visiting: &mut HashSet<DefId>,
+) -> bool {
+    let has_view = |t: &Ty| match hir {
+        Some(h) => contains_return_view_in(h, t),
+        None => contains_return_view(t),
+    };
     match ty {
         Ty::MutView(_) | Ty::MapEntry(..) => true,
-        Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::ColumnsView { .. } => false,
-        Ty::Tuple(fields) | Ty::Named(_, fields) => fields
+        Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::ColumnsView { .. } | Ty::DynTrait(_) => false,
+        Ty::Tuple(fields) => fields
             .iter()
-            .filter(|t| contains_return_view(t))
-            .all(all_views_are_mut),
+            .filter(|t| has_view(t))
+            .all(|t| all_views_are_mut_inner(hir, t, visiting)),
+        Ty::Named(id, fields) => {
+            if let Some(h) = hir {
+                if let Some(s) = h.structs.get(id) {
+                    if visiting.insert(*id) {
+                        let ok = s.fields.iter().all(|f| {
+                            let mut fty = resolve_hir_type(h, &f.ty);
+                            if !fields.is_empty() {
+                                fty = subst_ty(&fty, fields);
+                            }
+                            !contains_return_view_in(h, &fty)
+                                || all_views_are_mut_inner(Some(h), &fty, visiting)
+                        });
+                        visiting.remove(id);
+                        if !ok {
+                            return false;
+                        }
+                    }
+                }
+                if let Some(e) = h.enums.get(id) {
+                    if visiting.insert(*id) {
+                        let ok = e.variants.iter().all(|v| match &v.kind {
+                            slime_hir::HirVariantKind::Unit => true,
+                            slime_hir::HirVariantKind::Tuple(tys) => tys.iter().all(|t| {
+                                let mut fty = resolve_hir_type(h, t);
+                                if !fields.is_empty() {
+                                    fty = subst_ty(&fty, fields);
+                                }
+                                !contains_return_view_in(h, &fty)
+                                    || all_views_are_mut_inner(Some(h), &fty, visiting)
+                            }),
+                            slime_hir::HirVariantKind::Struct(fs) => fs.iter().all(|f| {
+                                let mut fty = resolve_hir_type(h, &f.ty);
+                                if !fields.is_empty() {
+                                    fty = subst_ty(&fty, fields);
+                                }
+                                !contains_return_view_in(h, &fty)
+                                    || all_views_are_mut_inner(Some(h), &fty, visiting)
+                            }),
+                        });
+                        visiting.remove(id);
+                        if !ok {
+                            return false;
+                        }
+                    }
+                }
+            }
+            fields
+                .iter()
+                .filter(|t| has_view(t))
+                .all(|t| all_views_are_mut_inner(hir, t, visiting))
+        }
         Ty::Option(t)
         | Ty::Array(t, _)
         | Ty::VecList(t)
         | Ty::Table(t)
         | Ty::Columns(t)
-        | Ty::Set(t) => !contains_return_view(t) || all_views_are_mut(t),
+        | Ty::Set(t) => !has_view(t) || all_views_are_mut_inner(hir, t, visiting),
         Ty::Result(a, b) | Ty::Map(a, b) => {
-            (!contains_return_view(a) || all_views_are_mut(a))
-                && (!contains_return_view(b) || all_views_are_mut(b))
+            (!has_view(a) || all_views_are_mut_inner(hir, a, visiting))
+                && (!has_view(b) || all_views_are_mut_inner(hir, b, visiting))
         }
         _ => true,
     }
@@ -350,6 +633,249 @@ pub(crate) fn set_loan_bit(info: &mut ReturnLoanInfo, idx: usize, mutable: bool)
     }
 }
 
+fn bind_pat_deps(pat: &HirPattern, deps: &HashSet<LocalId>, env: &mut HashMap<LocalId, HashSet<LocalId>>) {
+    match &pat.kind {
+        HirPatternKind::Binding { local, subpattern, .. } => {
+            env.insert(*local, deps.clone());
+            if let Some(sub) = subpattern {
+                bind_pat_deps(sub, deps, env);
+            }
+        }
+        HirPatternKind::Tuple(elems) | HirPatternKind::TupleStruct { fields: elems, .. } => {
+            for e in elems {
+                bind_pat_deps(e, deps, env);
+            }
+        }
+        HirPatternKind::EnumShorthand { payload, .. } => match payload {
+            slime_hir::HirEnumPatPayload::Unit => {}
+            slime_hir::HirEnumPatPayload::Tuple(ps) => {
+                for p in ps {
+                    bind_pat_deps(p, deps, env);
+                }
+            }
+            slime_hir::HirEnumPatPayload::Struct { fields, .. } => {
+                for f in fields {
+                    if let Some(lid) = f.shorthand_local {
+                        env.insert(lid, deps.clone());
+                    }
+                    if let Some(p) = &f.pattern {
+                        bind_pat_deps(p, deps, env);
+                    }
+                }
+            }
+        },
+        HirPatternKind::Struct { fields, .. } => {
+            for f in fields {
+                if let Some(lid) = f.shorthand_local {
+                    env.insert(lid, deps.clone());
+                }
+                if let Some(p) = &f.pattern {
+                    bind_pat_deps(p, deps, env);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn suggest_from_body_params(hir: &slime_hir::HirModule, f: &HirFn) -> HashSet<LocalId> {
+    let mut returned = HashSet::new();
+    let Some(body) = &f.body else {
+        return returned;
+    };
+    let mut env: HashMap<LocalId, HashSet<LocalId>> = f
+        .params
+        .iter()
+        .map(|p| (p.local, HashSet::from([p.local])))
+        .collect();
+    let mut visiting = HashSet::from([f.def_id]);
+    let tail = block_param_deps(hir, body, &mut env, &mut visiting, &mut returned);
+    returned.extend(tail);
+    returned
+}
+
+fn block_param_deps(
+    hir: &slime_hir::HirModule,
+    block: &HirBlock,
+    env: &mut HashMap<LocalId, HashSet<LocalId>>,
+    visiting: &mut HashSet<DefId>,
+    returned: &mut HashSet<LocalId>,
+) -> HashSet<LocalId> {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            HirStmtKind::Let {
+                pattern,
+                init,
+                else_branch,
+                ..
+            } => {
+                let deps = expr_param_deps(hir, init, env, visiting, returned);
+                bind_pat_deps(pattern, &deps, env);
+                if let Some(eb) = else_branch {
+                    block_param_deps(hir, eb, env, visiting, returned);
+                }
+            }
+            HirStmtKind::Assign { target, value, .. } => {
+                let deps = expr_param_deps(hir, value, env, visiting, returned);
+                if let Some(place) = place_path_from_expr(target) {
+                    env.entry(place.root).or_default().extend(deps);
+                }
+            }
+            HirStmtKind::Expr { expr: e, .. } => {
+                expr_param_deps(hir, e, env, visiting, returned);
+            }
+            _ => {}
+        }
+    }
+    block
+        .tail
+        .as_deref()
+        .map(|t| expr_param_deps(hir, t, env, visiting, returned))
+        .unwrap_or_default()
+}
+
+fn expr_param_deps(
+    hir: &slime_hir::HirModule,
+    expr: &HirExpr,
+    env: &mut HashMap<LocalId, HashSet<LocalId>>,
+    visiting: &mut HashSet<DefId>,
+    returned: &mut HashSet<LocalId>,
+) -> HashSet<LocalId> {
+    match &expr.kind {
+        HirExprKind::Path {
+            res: Resolution::Local(lid),
+            ..
+        } => env.get(lid).cloned().unwrap_or_default(),
+        HirExprKind::Field { base, .. }
+        | HirExprKind::Index { base, .. }
+        | HirExprKind::Try(base)
+        | HirExprKind::TypeApply { expr: base, .. } => {
+            expr_param_deps(hir, base, env, visiting, returned)
+        }
+        HirExprKind::Block(b) | HirExprKind::Provide { body: b, .. } => {
+            block_param_deps(hir, b, env, visiting, returned)
+        }
+        HirExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_param_deps(hir, cond, env, visiting, returned);
+            let mut out = block_param_deps(hir, then_branch, env, visiting, returned);
+            if let Some(eb) = else_branch {
+                out.extend(expr_param_deps(hir, eb, env, visiting, returned));
+            }
+            out
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            let sc_deps = expr_param_deps(hir, scrutinee, env, visiting, returned);
+            let mut out = HashSet::new();
+            for arm in arms {
+                let mut arm_env = env.clone();
+                bind_pat_deps(&arm.pattern, &sc_deps, &mut arm_env);
+                if let Some(g) = &arm.guard {
+                    expr_param_deps(hir, g, &mut arm_env, visiting, returned);
+                }
+                out.extend(expr_param_deps(hir, &arm.body, &mut arm_env, visiting, returned));
+            }
+            out
+        }
+        HirExprKind::Loop(b) | HirExprKind::While { body: b, .. } | HirExprKind::For { body: b, .. } => {
+            let mut out = HashSet::new();
+            let mut breaks = Vec::new();
+            for_each_loop_break_block(b, &mut |v| breaks.push(v));
+            block_param_deps(hir, b, env, visiting, returned);
+            for v in breaks {
+                out.extend(expr_param_deps(hir, v, env, visiting, returned));
+            }
+            out
+        }
+        HirExprKind::Break(Some(v)) => expr_param_deps(hir, v, env, visiting, returned),
+        HirExprKind::Return(Some(v)) => {
+            let deps = expr_param_deps(hir, v, env, visiting, returned);
+            returned.extend(deps);
+            HashSet::new()
+        }
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            let mut out = HashSet::new();
+            for e in es {
+                out.extend(expr_param_deps(hir, e, env, visiting, returned));
+            }
+            out
+        }
+        HirExprKind::ArrayRepeat { value, .. } => expr_param_deps(hir, value, env, visiting, returned),
+        HirExprKind::MapLit(entries) => {
+            let mut out = HashSet::new();
+            for (k, v) in entries {
+                out.extend(expr_param_deps(hir, k, env, visiting, returned));
+                out.extend(expr_param_deps(hir, v, env, visiting, returned));
+            }
+            out
+        }
+        HirExprKind::StructLit { fields, rest, .. } => {
+            let mut out = HashSet::new();
+            for (_, v, _) in fields {
+                out.extend(expr_param_deps(hir, v, env, visiting, returned));
+            }
+            if let Some(r) = rest {
+                out.extend(expr_param_deps(hir, r, env, visiting, returned));
+            }
+            out
+        }
+        HirExprKind::EnumShorthand { args: Some(args), .. } => {
+            let mut out = HashSet::new();
+            for a in args {
+                out.extend(expr_param_deps(hir, &a.value, env, visiting, returned));
+            }
+            out
+        }
+        HirExprKind::Call { callee, args, .. } => {
+            let mut out = HashSet::new();
+            if let Some(Resolution::Def(did)) = callee_resolution(callee) {
+                if let Some(callee_fn) = hir.fns.get(did) {
+                    if visiting.insert(*did) {
+                        let cret = callee_fn
+                            .ret
+                            .as_ref()
+                            .map(|t| resolve_hir_type(hir, t))
+                            .unwrap_or(Ty::Unit);
+                        let loans = resolve_return_loans(hir, callee_fn, &cret, &mut Vec::new(), false);
+                        let mut pos = 0usize;
+                        for arg in args {
+                            let slot = if let Some(label) = &arg.label {
+                                callee_fn.params.iter().position(|p| &p.name == label)
+                            } else {
+                                let p = pos;
+                                pos += 1;
+                                Some(p)
+                            };
+                            let borrow = slot.is_some_and(|i| loans.borrows_param(i))
+                                || loans.is_empty();
+                            if borrow {
+                                out.extend(expr_param_deps(hir, &arg.value, env, visiting, returned));
+                            }
+                        }
+                        visiting.remove(did);
+                        return out;
+                    }
+                }
+            }
+            for a in args {
+                out.extend(expr_param_deps(hir, &a.value, env, visiting, returned));
+            }
+            out
+        }
+        HirExprKind::MethodCall { base, args, .. } => {
+            let mut out = expr_param_deps(hir, base, env, visiting, returned);
+            for a in args {
+                out.extend(expr_param_deps(hir, &a.value, env, visiting, returned));
+            }
+            out
+        }
+        _ => HashSet::new(),
+    }
+}
+
 /// Resolves and validates return-loan bitmasks for `f`.
 pub(crate) fn resolve_return_loans(
     hir: &slime_hir::HirModule,
@@ -359,8 +885,8 @@ pub(crate) fn resolve_return_loans(
     emit_errors: bool,
 ) -> ReturnLoanInfo {
     let has_view = contains_return_view_in(hir, ret_ty);
-    let has_mut = contains_mut_view(ret_ty);
-    let only_mut = has_mut && all_views_are_mut(ret_ty);
+    let has_mut = contains_mut_view_in(hir, ret_ty);
+    let only_mut = has_mut && all_views_are_mut_in(hir, ret_ty);
     let mut info = ReturnLoanInfo::default();
 
     let push = |diags: &mut Vec<Diagnostic>, d: Diagnostic| {
@@ -575,9 +1101,29 @@ pub(crate) fn resolve_return_loans(
             info
         }
         many => {
-            let names: Vec<&str> = many.iter().map(|(_, p, _)| p.name.as_str()).collect();
-            let list = names.join(", ");
-            let suggestion = format!("-> {} from {list}", ret_ty.display(hir));
+            let inferred = if emit_errors {
+                suggest_from_body_params(hir, f)
+            } else {
+                HashSet::new()
+            };
+            let suggested: Vec<&str> = {
+                let exact: Vec<&str> = many
+                    .iter()
+                    .filter(|(_, p, _)| inferred.contains(&p.local))
+                    .map(|(_, p, _)| p.name.as_str())
+                    .collect();
+                if exact.is_empty() {
+                    many.iter().map(|(_, p, _)| p.name.as_str()).collect()
+                } else {
+                    exact
+                }
+            };
+            let list = many
+                .iter()
+                .map(|(_, p, _)| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suggestion = format!("-> {} from {}", ret_ty.display(hir), suggested.join(", "));
             push(
                 diags,
                 Diagnostic::error(format!(
@@ -650,7 +1196,7 @@ pub(crate) fn check_return_view_expr(
     if let (Ty::Tuple(ts), HirExprKind::Tuple(es)) = (ret_ty, &expr.kind) {
         let mut mut_slots: Vec<(LocalId, Vec<String>, Span)> = Vec::new();
         for (t, e) in ts.iter().zip(es.iter()) {
-            if !contains_mut_view(t) {
+            if !contains_mut_view_in(hir, t) {
                 continue;
             }
             let slot_targets: Vec<(LocalId, Vec<String>, Span)> =
@@ -698,8 +1244,8 @@ pub(crate) fn check_return_view_expr(
         }
     }
 
-    let expects_mut = contains_mut_view(ret_ty);
-    let only_mut = expects_mut && all_views_are_mut(ret_ty);
+    let expects_mut = contains_mut_view_in(hir, ret_ty);
+    let only_mut = expects_mut && all_views_are_mut_in(hir, ret_ty);
     let mut reported_owners = HashSet::new();
 
     // Check slot-by-slot mutability when returning tuples or Option/Result directly.
@@ -835,6 +1381,73 @@ pub(crate) fn check_mut_return_slots(
         {
             if let Some(arg) = args.first() {
                 check_mut_return_slots(hir, &arg.value, ok, params, param_index_by_local, local_types, expr_types, diags);
+            }
+        }
+        (Ty::Named(eid, type_args), HirExprKind::EnumShorthand { name: variant, args: Some(args), .. }) => {
+            if let Some(var) = hir
+                .enums
+                .get(eid)
+                .and_then(|e| e.variants.iter().find(|v| &v.name == variant))
+            {
+                match &var.kind {
+                    slime_hir::HirVariantKind::Tuple(tys) => {
+                        for (ft, arg) in tys.iter().zip(args.iter()) {
+                            let mut slot_ty = resolve_hir_type(hir, ft);
+                            if !type_args.is_empty() {
+                                slot_ty = subst_ty(&slot_ty, type_args);
+                            }
+                            check_mut_return_slots(hir, &arg.value, &slot_ty, params, param_index_by_local, local_types, expr_types, diags);
+                        }
+                    }
+                    slime_hir::HirVariantKind::Struct(fields) => {
+                        for arg in args {
+                            if let Some(name) = &arg.label {
+                                if let Some(field) = fields.iter().find(|f| &f.name == name) {
+                                    let mut slot_ty = resolve_hir_type(hir, &field.ty);
+                                    if !type_args.is_empty() {
+                                        slot_ty = subst_ty(&slot_ty, type_args);
+                                    }
+                                    check_mut_return_slots(hir, &arg.value, &slot_ty, params, param_index_by_local, local_types, expr_types, diags);
+                                }
+                            }
+                        }
+                    }
+                    slime_hir::HirVariantKind::Unit => {}
+                }
+            }
+        }
+        (Ty::Named(eid, type_args), HirExprKind::Call { callee, args, .. })
+            if matches!(callee_resolution(callee), Some(Resolution::Variant(ve, _)) if ve == eid) =>
+        {
+            if let Some(Resolution::Variant(_, vid)) = callee_resolution(callee) {
+                if let Some(var) = hir
+                    .enums
+                    .get(eid)
+                    .and_then(|e| e.variants.get(*vid))
+                {
+                    if let slime_hir::HirVariantKind::Tuple(tys) = &var.kind {
+                        for (ft, arg) in tys.iter().zip(args.iter()) {
+                            let mut slot_ty = resolve_hir_type(hir, ft);
+                            if !type_args.is_empty() {
+                                slot_ty = subst_ty(&slot_ty, type_args);
+                            }
+                            check_mut_return_slots(hir, &arg.value, &slot_ty, params, param_index_by_local, local_types, expr_types, diags);
+                        }
+                    }
+                }
+            }
+        }
+        (Ty::Named(sid, type_args), HirExprKind::StructLit { fields, .. }) => {
+            if let Some(st) = hir.structs.get(sid) {
+                for (fname, fexpr, _) in fields {
+                    if let Some(field) = st.fields.iter().find(|f| &f.name == fname) {
+                        let mut slot_ty = resolve_hir_type(hir, &field.ty);
+                        if !type_args.is_empty() {
+                            slot_ty = subst_ty(&slot_ty, type_args);
+                        }
+                        check_mut_return_slots(hir, fexpr, &slot_ty, params, param_index_by_local, local_types, expr_types, diags);
+                    }
+                }
             }
         }
         (Ty::MutView(_), _) => {

@@ -11,7 +11,6 @@ import re
 RUNS = ("build", "vm", "jit", "native", "web-build", "wasm",
         "parked-build", "parked-vm", "parked-jit", "parked-native", "parked-web-build")
 REFUSALS = {
-    "parked-vm": (b"vm", b"the single-threaded VM"),
     "parked-web-build": (b"codegen", b"freestanding wasm32"),
 }
 WASM = "web-channels/web_channels.wasm"
@@ -141,8 +140,7 @@ def negative_controls(report, files, compiler, smoke):
             continue
         altered = deepcopy(report)
         if name in REFUSALS:
-            other = "parked-vm" if name == "parked-web-build" else "parked-web-build"
-            wrong = files[other + ".stderr"]
+            wrong = b"error: codegen error: [E0426] wrong target\n"
             altered["runs"][name]["stderr_sha256"] = digest(wrong)
             reject(f"{name} refusal", altered, {**files, name + ".stderr": wrong})
         else:
@@ -168,7 +166,7 @@ if __name__ == "__main__":
     data = json.loads((args.out / "report.json").read_bytes(), object_pairs_hook=unique)
     compiler_hash = digest(args.slime.read_bytes())
     check(data, artifacts, compiler_hash, args.smoke)
-    print(f"Verified {6 * len(data['cases'])} channel observations and parked VM and Wasm refusals")
+    print(f"Verified {7 * len(data['cases'])} channel observations and parked Wasm refusal")
     if args.self_test:
         negative_controls(data, artifacts, compiler_hash, args.smoke)
         print("Channel evidence tamper controls passed")
