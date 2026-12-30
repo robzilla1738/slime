@@ -54,6 +54,26 @@ pub struct UpgradeReport {
     pub changes: Vec<ContractChange>,
     /// Results for supplied downstream packages.
     pub consumers: Vec<ConsumerImpact>,
+    /// Total Slime source bytes before the upgrade.
+    pub source_bytes_before: usize,
+    /// Total Slime source bytes after the upgrade.
+    pub source_bytes_after: usize,
+    /// Total native input bytes before the upgrade.
+    pub native_bytes_before: usize,
+    /// Total native input bytes after the upgrade.
+    pub native_bytes_after: usize,
+    /// Previous declared `[package] license`, if any.
+    pub license_before: Option<String>,
+    /// Candidate declared `[package] license`, if any.
+    pub license_after: Option<String>,
+    /// Previous transitive `host_tools`.
+    pub host_tools_before: Vec<String>,
+    /// Candidate transitive `host_tools`.
+    pub host_tools_after: Vec<String>,
+    /// Previous transitive native `links`.
+    pub links_before: Vec<String>,
+    /// Candidate transitive native `links`.
+    pub links_after: Vec<String>,
 }
 
 impl UpgradeReport {
@@ -123,12 +143,24 @@ pub fn compare_upgrade_with_repin(
             baseline.name, candidate.name
         ));
     }
+    let old_size = package_size_bytes(old)?;
+    let new_size = package_size_bytes(new)?;
     let mut report = UpgradeReport {
         name: baseline.name,
         from: baseline.version.to_string(),
         to: candidate.version.to_string(),
         changes: Vec::new(),
         consumers: Vec::new(),
+        source_bytes_before: old_size.0,
+        source_bytes_after: new_size.0,
+        native_bytes_before: old_size.1,
+        native_bytes_after: new_size.1,
+        license_before: baseline.license.clone(),
+        license_after: candidate.license.clone(),
+        host_tools_before: baseline.host_tools.clone(),
+        host_tools_after: candidate.host_tools.clone(),
+        links_before: baseline.links.clone(),
+        links_after: candidate.links.clone(),
     };
     let mut digests = BTreeMap::new();
     for target in [TargetKind::Native, TargetKind::Web] {
@@ -178,7 +210,7 @@ pub fn compare_upgrade_with_repin(
                     "trait method" => key.0.split_once('.').is_some_and(|(owner, _)| {
                         previous.contains_key(&(owner.to_owned(), "trait"))
                     }),
-                    "capabilities" => {
+                    "capabilities" | "host_tools" | "links" => {
                         fn split_caps(opt: Option<&String>) -> BTreeSet<&str> {
                             opt.into_iter()
                                 .flat_map(|s| s.split(", ").filter(|c| !c.is_empty()))
@@ -189,6 +221,7 @@ pub fn compare_upgrade_with_repin(
                         new_caps.iter().any(|c| !old_caps.contains(c))
                     }
                     "trusted" => before.is_none() && after.is_some_and(|v| v == "true"),
+                    "license" | "native inputs" => true,
                     _ => before.is_some(),
                 };
                 report.changes.push(ContractChange {
@@ -276,8 +309,55 @@ fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
     if !caps.is_empty() {
         out.insert((root.name.clone(), "capabilities"), caps.join(", "));
     }
-    if !pkg.graph.trusted_closure(&root.name).is_empty() {
+    if !pkg.graph.trusted_closure(&root.name).is_empty() || !root.native_inputs.is_empty() {
         out.insert((root.name.clone(), "trusted"), "true".to_owned());
+    }
+    if let Some(license) = root.manifest.package.as_ref().and_then(|m| m.license.as_ref()) {
+        out.insert((root.name.clone(), "license"), license.clone());
+    }
+    let host_tools: Vec<String> = pkg
+        .graph
+        .transitive_host_tools(&root.name)
+        .into_iter()
+        .collect();
+    if !host_tools.is_empty() {
+        out.insert((root.name.clone(), "host_tools"), host_tools.join(", "));
+    }
+    let links: Vec<String> = pkg
+        .graph
+        .transitive_links(&root.name)
+        .into_iter()
+        .collect();
+    if !links.is_empty() {
+        out.insert((root.name.clone(), "links"), links.join(", "));
+    }
+    let mut transitive_native = BTreeMap::new();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root.name.clone()];
+    while let Some(name) = stack.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if let Some(p) = pkg.graph.packages.get(&name) {
+            for (rel, digest) in &p.native_inputs {
+                let key = if name == root.name {
+                    rel.clone()
+                } else {
+                    format!("{name}:{rel}")
+                };
+                transitive_native.insert(key, digest.clone());
+            }
+            for dep in p.deps.values() {
+                stack.push(dep.clone());
+            }
+        }
+    }
+    if let Some(native_digest) = crate::hash::native_inputs_digest(&transitive_native) {
+        let files: Vec<&str> = transitive_native.keys().map(String::as_str).collect();
+        out.insert(
+            (root.name.clone(), "native inputs"),
+            format!("{native_digest} ({})", files.join(", ")),
+        );
     }
     for f in &iface.functions {
         let args = f
@@ -432,4 +512,23 @@ fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
         );
     }
     Ok(out)
+}
+
+fn package_size_bytes(root: &Path) -> Result<(usize, usize), String> {
+    let mut slime_files = Vec::new();
+    crate::hash::collect_slime_files(root, root, &mut slime_files)?;
+    let mut source_bytes = 0usize;
+    for rel in slime_files {
+        source_bytes += std::fs::metadata(root.join(rel))
+            .map_err(|e| format!("failed to stat source file: {e}"))?
+            .len() as usize;
+    }
+    let scan = crate::hash::scan_package_safety(root)?;
+    let mut native_bytes = 0usize;
+    for rel in scan.native_inputs.keys() {
+        native_bytes += std::fs::metadata(root.join(rel))
+            .map_err(|e| format!("failed to stat native input: {e}"))?
+            .len() as usize;
+    }
+    Ok((source_bytes, native_bytes))
 }

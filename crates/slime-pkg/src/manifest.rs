@@ -53,6 +53,10 @@ pub struct PackageMeta {
     pub links: Vec<String>,
     /// Raw `[package] slime = "..."` language/compiler requirement, if declared.
     pub slime_requirement: Option<String>,
+    /// Optional SPDX/printable license expression declared in `[package]`.
+    pub license: Option<String>,
+    /// Optional host tools declared under `[package] host_tools = [...]`.
+    pub host_tools: Vec<String>,
 }
 
 /// Activation rules for one named package feature.
@@ -109,6 +113,11 @@ pub struct DepSpec {
     pub capabilities: Vec<String>,
     /// Explicitly permits this dependency (or its transitive closure) to declare `trusted = true`.
     pub allow_trusted: bool,
+    /// Optional allowlist of native link libraries permitted from this dependency.
+    /// When `None`, `allow_trusted = true` covers foreign links (and `slime.lock` pins changes).
+    pub allow_links: Option<Vec<String>>,
+    /// Explicitly granted host tools permitted for this dependency (empty by default).
+    pub allow_host_tools: Vec<String>,
     /// Features requested on this dependency.
     pub features: Vec<String>,
     /// Whether this dependency is only active when a feature enables it.
@@ -223,6 +232,7 @@ impl Manifest {
         let root = parse_toml(text)?;
         let mut m = Self::default();
         let mut warnings = Vec::new();
+        reject_forbidden_install_keys_recursive(&TomlValue::Table(root.clone()), "slime.toml")?;
         warn_unknown_keys(
             &root,
             &[
@@ -259,7 +269,8 @@ impl Manifest {
             warn_unknown_keys(
                 pkg,
                 &[
-                    "name", "version", "edition", "slime", "targets", "trusted", "links", "entry",
+                    "name", "version", "edition", "slime", "targets", "trusted", "links",
+                    "license", "host_tools", "entry",
                 ],
                 "[package]",
                 &mut warnings,
@@ -357,6 +368,37 @@ impl Manifest {
                     links = parse_link_libs(entries, &name)?;
                 }
             }
+            let license = match pkg.get("license") {
+                None => None,
+                Some(value) => {
+                    let raw = value
+                        .as_str()
+                        .ok_or_else(|| format!("package `{name}` `license` must be a string"))?;
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > 128
+                        || !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                    {
+                        return Err(format!(
+                            "package `{name}` has invalid `license` `{raw}` (expected non-empty printable ASCII up to 128 bytes)"
+                        ));
+                    }
+                    Some(trimmed.to_owned())
+                }
+            };
+            let host_tools = match pkg.get("host_tools") {
+                None => Vec::new(),
+                Some(value) => {
+                    let entries = value.as_array().ok_or_else(|| {
+                        format!("package `{name}` `host_tools` must be an array of tool names")
+                    })?;
+                    let mut tools =
+                        parse_safe_names(entries, &name, "host_tools", "invalid host tool name")?;
+                    tools.sort();
+                    tools.dedup();
+                    tools
+                }
+            };
             m.package = Some(PackageMeta {
                 targets,
                 name,
@@ -365,6 +407,8 @@ impl Manifest {
                 trusted,
                 links,
                 slime_requirement,
+                license,
+                host_tools,
             });
         }
 
@@ -604,6 +648,64 @@ impl Manifest {
     }
 }
 
+fn reject_forbidden_install_keys_recursive(
+    value: &TomlValue,
+    section: &str,
+) -> Result<(), String> {
+    const FORBIDDEN: &[&str] = &[
+        "build",
+        "build_script",
+        "build-script",
+        "prebuild",
+        "postbuild",
+        "pre_build",
+        "post_build",
+        "install",
+        "install_actions",
+        "install-actions",
+        "install_action",
+        "install-action",
+        "preinstall",
+        "pre_install",
+        "pre-install",
+        "postinstall",
+        "post_install",
+        "post-install",
+        "prepare",
+        "prepublish",
+        "prepublishonly",
+        "scripts",
+        "hook",
+        "hooks",
+        "exec",
+        "cmd",
+    ];
+    match value {
+        TomlValue::Table(table) => {
+            for (key, child) in table {
+                if FORBIDDEN.contains(&key.to_ascii_lowercase().as_str()) {
+                    return Err(format!(
+                        "undeclared install action / build script key `{key}` is forbidden in {section} (Slime installs are strictly passive)"
+                    ));
+                }
+                let child_section = if section == "slime.toml" {
+                    format!("[{key}]")
+                } else {
+                    format!("{section}.{key}")
+                };
+                reject_forbidden_install_keys_recursive(child, &child_section)?;
+            }
+        }
+        TomlValue::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                reject_forbidden_install_keys_recursive(item, &format!("{section}[{idx}]"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn warn_unknown_keys(
     table: &BTreeMap<String, TomlValue>,
     allowed: &[&str],
@@ -655,6 +757,8 @@ fn parse_dep_table(
                 version: None,
                 capabilities: Vec::new(),
                 allow_trusted: false,
+                allow_links: None,
+                allow_host_tools: Vec::new(),
                 features: Vec::new(),
                 optional: false,
                 default_features: true,
@@ -671,6 +775,8 @@ fn parse_dep_table(
                         "version",
                         "capabilities",
                         "allow_trusted",
+                        "allow_links",
+                        "allow_host_tools",
                         "features",
                         "optional",
                         "default_features",
@@ -810,6 +916,33 @@ fn parse_dep_table(
                         format!("dependency `{name}` `allow_trusted` must be a boolean")
                     })?,
                 };
+                let allow_links = match sub.get("allow_links") {
+                    None => None,
+                    Some(TomlValue::Array(arr)) => {
+                        let mut libs = parse_link_libs(arr, name)?;
+                        libs.sort();
+                        libs.dedup();
+                        Some(libs)
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "dependency `{name}` `allow_links` must be an array of library names"
+                        ));
+                    }
+                };
+                let mut allow_host_tools = match sub.get("allow_host_tools") {
+                    None => Vec::new(),
+                    Some(TomlValue::Array(arr)) => {
+                        parse_safe_names(arr, name, "allow_host_tools", "invalid host tool name")?
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "dependency `{name}` `allow_host_tools` must be an array of tool names"
+                        ));
+                    }
+                };
+                allow_host_tools.sort();
+                allow_host_tools.dedup();
                 let optional = match sub.get("optional") {
                     None => false,
                     Some(value) => value.as_bool().ok_or_else(|| {
@@ -854,6 +987,8 @@ fn parse_dep_table(
                     version,
                     capabilities,
                     allow_trusted,
+                    allow_links,
+                    allow_host_tools,
                     features,
                     optional,
                     default_features,
@@ -914,19 +1049,28 @@ pub fn is_valid_link_lib(name: &str) -> bool {
 }
 
 fn parse_link_libs(entries: &[TomlValue], pkg_name: &str) -> Result<Vec<String>, String> {
-    let mut links = Vec::with_capacity(entries.len());
+    parse_safe_names(entries, pkg_name, "links", "invalid link library name")
+}
+
+fn parse_safe_names(
+    entries: &[TomlValue],
+    pkg_name: &str,
+    field: &str,
+    invalid_label: &str,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
-        let lib = entry
+        let name = entry
             .as_str()
-            .ok_or_else(|| format!("package `{pkg_name}` `links` entries must be strings"))?;
-        if !is_valid_link_lib(lib) {
+            .ok_or_else(|| format!("package `{pkg_name}` `{field}` entries must be strings"))?;
+        if !is_valid_link_lib(name) {
             return Err(format!(
-                "package `{pkg_name}` has invalid link library name `{lib}` (expected `[A-Za-z0-9_.-]+`, no leading `-`/`.` or `..`)"
+                "package `{pkg_name}` has {invalid_label} `{name}` (expected `[A-Za-z0-9_.-]+`, no leading `-`/`.` or `..`)"
             ));
         }
-        if !links.iter().any(|existing: &String| existing == lib) {
-            links.push(lib.to_owned());
+        if !out.iter().any(|existing: &String| existing == name) {
+            out.push(name.to_owned());
         }
     }
-    Ok(links)
+    Ok(out)
 }

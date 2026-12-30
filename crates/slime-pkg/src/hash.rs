@@ -52,7 +52,176 @@ pub fn hash_package_dir(pkg_root: &Path) -> Result<String, String> {
     } else {
         None
     };
-    hash_sources(pkg_root, bytes.as_deref(), false, None).map(|(digest, _)| digest)
+    hash_sources(pkg_root, bytes.as_deref(), false, None).map(|(digest, _, _)| digest)
+}
+
+/// Extra passive-install & foreign-input facts collected during package traversal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackageSafetyScan {
+    /// Sorted relative native input paths mapped to their lowercase hex SHA-256 digests.
+    pub native_inputs: BTreeMap<String, String>,
+    /// Sorted undeclared build scripts or install hooks found inside the package tree.
+    pub install_actions: Vec<String>,
+    /// Sorted symlink paths found inside the package tree.
+    pub symlinks: Vec<String>,
+}
+
+const NATIVE_EXTS: &[&str] = &[
+    "c", "cc", "cpp", "cxx", "h", "hpp", "hxx", "s", "asm", "o", "obj", "a", "lib", "so",
+    "dylib", "dll", "wasm", "wat", "bc", "ll", "rlib",
+];
+
+const INSTALL_ACTION_FILES: &[&str] = &[
+    "build.rs",
+    "build.slime",
+    "build.sh",
+    "build.bash",
+    "build.py",
+    "build.js",
+    "build.mjs",
+    "build.cjs",
+    "build.ts",
+    "build.ps1",
+    "build.bat",
+    "build.cmd",
+    "makefile",
+    "gnumakefile",
+    "cmakelists.txt",
+    "configure",
+    "install.sh",
+    "install.py",
+    "install.js",
+    "preinstall",
+    "preinstall.sh",
+    "preinstall.py",
+    "preinstall.js",
+    "postinstall",
+    "postinstall.sh",
+    "postinstall.py",
+    "postinstall.js",
+    "prepare.sh",
+    "setup.py",
+    "setup.cfg",
+    "pyproject.toml",
+    "binding.gyp",
+    "meson.build",
+    "build.ninja",
+    "rakefile",
+    "justfile",
+    "pre-install.sh",
+    "post-install.sh",
+    ".slime_hook",
+    "hook.sh",
+];
+
+fn is_native_input(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| NATIVE_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    for marker in [".so.", ".dylib."] {
+        if let Some((_, suffix)) = lower.split_once(marker) {
+            if !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && !suffix.starts_with('.')
+                && !suffix.ends_with('.')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_install_action_name(name: &str) -> bool {
+    INSTALL_ACTION_FILES.contains(&name.to_ascii_lowercase().as_str())
+}
+
+fn package_json_has_install_hook(path: &Path) -> bool {
+    const HOOK_SCRIPTS: &[&str] = &[
+        "preinstall",
+        "pre_install",
+        "pre-install",
+        "install",
+        "postinstall",
+        "post_install",
+        "post-install",
+        "prepare",
+        "prepublish",
+        "prepublishonly",
+        "prepack",
+        "postpack",
+    ];
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(crate::registry::JsonValue::Object(root)) = crate::registry::parse_json_value(&text)
+    else {
+        // Fail closed on unparseable package.json so obfuscated scripts cannot slip past.
+        return true;
+    };
+    for (k, v) in root {
+        if k.eq_ignore_ascii_case("scripts") {
+            if let crate::registry::JsonValue::Object(scripts) = v {
+                if scripts
+                    .keys()
+                    .any(|name| HOOK_SCRIPTS.contains(&name.to_ascii_lowercase().as_str()))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Deterministic SHA-256 digest over a sorted map of relative native input paths to file digests.
+pub fn native_inputs_digest(inputs: &BTreeMap<String, String>) -> Option<String> {
+    if inputs.is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    for (rel, digest) in inputs {
+        hash.update(rel.as_bytes());
+        hash.update([0]);
+        hash.update(digest.as_bytes());
+        hash.update(*b"\n");
+    }
+    Some(digest_hex(hash.finalize().into()))
+}
+
+/// Scans `root` for native input files, build/install actions, and symlinks in one traversal.
+pub fn scan_package_safety(root: &Path) -> Result<PackageSafetyScan, String> {
+    let mut scan = PackageSafetyScan::default();
+    let mut slime_ignored = Vec::new();
+    walk_sources_inner(root, root, &mut slime_ignored, Some(&mut scan), &mut |_| {}, &mut |_| None)?;
+    scan.install_actions.sort();
+    scan.install_actions.dedup();
+    scan.symlinks.sort();
+    scan.symlinks.dedup();
+    Ok(scan)
+}
+
+/// Collects sorted relative native input files and their SHA-256 digests under `root`.
+pub fn collect_native_inputs(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    scan_package_safety(root).map(|scan| scan.native_inputs)
+}
+
+/// Finds build scripts and undeclared install action files inside `root`.
+pub fn find_install_actions(root: &Path) -> Result<Vec<String>, String> {
+    scan_package_safety(root).map(|scan| scan.install_actions)
+}
+
+/// Finds symlinks inside `root` (excluding `target`, `.git`, and `.slime`).
+pub fn find_symlinks(root: &Path) -> Result<Vec<String>, String> {
+    scan_package_safety(root).map(|scan| scan.symlinks)
 }
 
 pub(crate) fn hash_sources(
@@ -60,8 +229,9 @@ pub(crate) fn hash_sources(
     manifest: Option<&[u8]>,
     snapshot: bool,
     overlay: Option<(&Path, &str)>,
-) -> Result<(String, BTreeMap<PathBuf, String>), String> {
-    stream_package(root, manifest, snapshot, |path| {
+) -> Result<(String, BTreeMap<PathBuf, String>, PackageSafetyScan), String> {
+    let mut scan = PackageSafetyScan::default();
+    let (digest, sources) = stream_package_with_scan(root, manifest, snapshot, Some(&mut scan), |path| {
         // Enumerate the same files as a disk build. Only the active buffer
         // supplies its bytes, to both the digest and the parser.
         if let Some((_, text)) = overlay.filter(|(active, _)| *active == path) {
@@ -69,7 +239,12 @@ pub(crate) fn hash_sources(
         }
         fs::read(path).map(std::borrow::Cow::Owned)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))
-    })
+    })?;
+    scan.install_actions.sort();
+    scan.install_actions.dedup();
+    scan.symlinks.sort();
+    scan.symlinks.dedup();
+    Ok((digest, sources, scan))
 }
 
 /// Hash the on-disk package membership using bytes from a caller's source
@@ -79,17 +254,18 @@ pub fn hash_package_sources<'a>(
     manifest: Option<&[u8]>,
     read: impl FnMut(&Path) -> Result<std::borrow::Cow<'a, [u8]>, String>,
 ) -> Result<String, String> {
-    stream_package(root, manifest, false, read).map(|(digest, _)| digest)
+    stream_package_with_scan(root, manifest, false, None, read).map(|(digest, _)| digest)
 }
 
-fn stream_package<'a>(
+fn stream_package_with_scan<'a>(
     root: &Path,
     manifest: Option<&[u8]>,
     snapshot: bool,
+    scan: Option<&mut PackageSafetyScan>,
     mut read: impl FnMut(&Path) -> Result<std::borrow::Cow<'a, [u8]>, String>,
 ) -> Result<(String, BTreeMap<PathBuf, String>), String> {
     let mut files = Vec::new();
-    collect_slime_files(root, root, &mut files)?;
+    walk_sources_inner(root, root, &mut files, scan, &mut |_| {}, &mut |_| None)?;
     files.sort();
 
     // Preserve the canonical lockfile byte stream without constructing a
@@ -144,12 +320,34 @@ pub(crate) fn walk_sources(
     visited: &mut impl FnMut(&Path),
     list: &mut impl FnMut(&Path) -> Option<Vec<(std::ffi::OsString, SourceKind)>>,
 ) -> Result<(), String> {
+    walk_sources_inner(root, dir, out, None, visited, list)
+}
+
+fn walk_sources_inner(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<String>,
+    mut scan: Option<&mut PackageSafetyScan>,
+    visited: &mut impl FnMut(&Path),
+    list: &mut impl FnMut(&Path) -> Option<Vec<(std::ffi::OsString, SourceKind)>>,
+) -> Result<(), String> {
+    let rel_of = |path: &Path| -> Result<String, String> {
+        Ok(path
+            .strip_prefix(root)
+            .map_err(|e| format!("strip prefix failed: {e}"))?
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 source path: {}", path.display()))?
+            .replace('\\', "/"))
+    };
     let entries = list(dir);
-    let mut accept = |file: std::ffi::OsString, kind: SourceKind| -> Result<(), String> {
+    let mut accept = |file: std::ffi::OsString,
+                      kind: SourceKind,
+                      scan: Option<&mut PackageSafetyScan>|
+     -> Result<(), String> {
         let name = file.to_string_lossy();
         let path = dir.join(&file);
         if matches!(kind, SourceKind::Directory) {
-            walk_sources(root, &path, out, visited, list)?;
+            walk_sources_inner(root, &path, out, scan, visited, list)?;
             visited(&path);
         } else if path.extension().and_then(|e| e.to_str()) == Some("slime") {
             if !matches!(kind, SourceKind::File) {
@@ -158,19 +356,43 @@ pub(crate) fn walk_sources(
             if cfg!(unix) && name.contains('\\') {
                 return Err(format!("non-portable source name `{name}`"));
             }
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|e| format!("strip prefix failed: {e}"))?
-                .to_str().ok_or_else(|| format!("non-UTF-8 source path: {}", path.display()))?
-                .replace('\\', "/");
+            let rel = rel_of(&path)?;
+            if let Some(s) = scan {
+                if is_install_action_name(&name) {
+                    s.install_actions.push(rel.clone());
+                }
+            }
             out.push(rel);
+        } else if let Some(s) = scan {
+            if !matches!(kind, SourceKind::File) {
+                s.symlinks.push(rel_of(&path)?);
+            } else {
+                if is_install_action_name(&name)
+                    || (name.eq_ignore_ascii_case("package.json")
+                        && package_json_has_install_hook(&path))
+                {
+                    s.install_actions.push(rel_of(&path)?);
+                }
+                if is_native_input(&path) {
+                    let rel = rel_of(&path)?;
+                    let file = fs::File::open(&path)
+                        .map_err(|e| format!("failed to read native input {}: {e}", path.display()))?;
+                    let (_, digest) = sha256_reader(file)
+                        .map_err(|e| format!("failed to hash native input {}: {e}", path.display()))?;
+                    s.native_inputs.insert(rel, digest);
+                }
+            }
         }
         Ok(())
     };
     if let Some(entries) = entries {
         for (file, kind) in entries {
             if !ignored(&file) {
-                accept(file, kind)?;
+                accept(file, kind, scan.as_deref_mut())?;
+            } else if let Some(s) = scan.as_deref_mut() {
+                if file == ".slime_hook" {
+                    s.install_actions.push(rel_of(&dir.join(&file))?);
+                }
             }
         }
     } else {
@@ -180,6 +402,17 @@ pub(crate) fn walk_sources(
             let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", dir.display()))?;
             let file = entry.file_name();
             if ignored(&file) {
+                if let Some(s) = scan.as_deref_mut() {
+                    if file == ".slime_hook" {
+                        s.install_actions.push(rel_of(&dir.join(&file))?);
+                    } else if file != "target" && file != ".git" && file != ".slime" {
+                        if let Ok(ft) = entry.file_type() {
+                            if ft.is_symlink() {
+                                s.symlinks.push(rel_of(&dir.join(&file))?);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let kind = entry.file_type().map_err(|e| format!("cannot inspect {file:?}: {e}"))?;
@@ -190,7 +423,7 @@ pub(crate) fn walk_sources(
             } else {
                 SourceKind::Other
             };
-            accept(file, kind)?;
+            accept(file, kind, scan.as_deref_mut())?;
         }
     }
     Ok(())
