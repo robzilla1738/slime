@@ -1137,9 +1137,7 @@ impl<'a> MirLowerCtx<'a> {
                 Operand::Copy(outer_place)
             } else {
                 let v = self.read_place_op(&bc.func, outer_place);
-                if t10_owned_contains(&self.module, &cty) {
-                    bc.moved_owned.insert(outer_ml);
-                }
+                bc.moved_owned.insert(outer_ml);
                 v
             };
             let frozen = bc.value(cty.clone(), Rvalue::Use(op), span);
@@ -1153,24 +1151,30 @@ impl<'a> MirLowerCtx<'a> {
             cap_entries.push((*hl, cty));
         }
 
+        let env_is_empty = env_ops.is_empty();
         let env_sid = self.module.add_struct(StructDef {
             id: StructId(0),
             name: format!("__Env_{}", self.synth_counter),
             fields: env_fields,
-            is_copy: env_ops.iter().all(|_| false),
+            is_copy: env_is_empty,
             is_world: false,
             span,
         });
         let env_ty = Type::Struct(env_sid);
-        let env_local = bc.new_temp(env_ty.clone(), span);
-        bc.emit(Statement::Assign {
-            place: Place::local(env_local),
-            rvalue: Rvalue::Aggregate {
-                kind: AggregateKind::Struct(env_sid),
-                operands: env_ops,
-            },
-            span,
-        });
+        let env_local = if env_is_empty {
+            None
+        } else {
+            let l = bc.new_temp(env_ty.clone(), span);
+            bc.emit(Statement::Assign {
+                place: Place::local(l),
+                rvalue: Rvalue::Aggregate {
+                    kind: AggregateKind::Struct(env_sid),
+                    operands: env_ops,
+                },
+                span,
+            });
+            Some(l)
+        };
 
         let env_is_mut = kind == ClosureKind::FnMut || !mut_free_hls.is_empty();
         let wrap_name = format!("__closure_call_{}", self.synth_counter);
@@ -1238,6 +1242,7 @@ impl<'a> MirLowerCtx<'a> {
                 span,
             });
         }
+        wbc.func.needs = self.helper_needs(&wbc.func);
         let wrap_fid = self.module.add_function(wbc.func);
 
         let mut methods: Vec<FuncId> = Vec::with_capacity(slot as usize + 1);
@@ -1245,24 +1250,43 @@ impl<'a> MirLowerCtx<'a> {
             methods.push(self.ensure_slot_trap_fn(s));
         }
         methods.push(wrap_fid);
-        let drop_fn = self.ensure_t10_drop_fn(&env_ty);
+        let drop_fn = if env_is_empty {
+            None
+        } else {
+            self.ensure_t10_drop_fn(&env_ty)
+        };
         let vt_id = self.module.add_vtable(VtableDef {
             id: VtableId(0),
             concrete_ty: env_ty.clone(),
             drop_fn,
             methods,
         });
-        let make_fid = self.ensure_fat_make_stub(fat_sid, vt_id, &env_ty, true);
         let dst = bc.new_temp(Type::Struct(fat_sid), span);
-        let next_bb = bc.func.add_block();
-        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
-            callee: Operand::FuncRef(make_fid),
-            args: vec![Operand::Move(Place::local(env_local))],
-            dst: Some(Place::local(dst)),
-            next: next_bb,
-            span,
-        });
-        bc.cur_block = next_bb;
+        if let Some(env_local) = env_local {
+            let make_fid = self.ensure_fat_make_stub(fat_sid, vt_id, &env_ty, true);
+            let next_bb = bc.func.add_block();
+            bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                callee: Operand::FuncRef(make_fid),
+                args: vec![Operand::Move(Place::local(env_local))],
+                dst: Some(Place::local(dst)),
+                next: next_bb,
+                span,
+            });
+            bc.cur_block = next_bb;
+        } else {
+            // Non-capturing closure: sentinel data pointer `0` skips heap allocation and free.
+            bc.emit(Statement::Assign {
+                place: Place::local(dst),
+                rvalue: Rvalue::Aggregate {
+                    kind: AggregateKind::Struct(fat_sid),
+                    operands: vec![
+                        Operand::Const(ConstValue::U64(0)),
+                        Operand::Const(ConstValue::U64(u64::from(vt_id.0))),
+                    ],
+                },
+                span,
+            });
+        }
         self.read_place_op(&bc.func, Place::local(dst))
     }
 
@@ -1280,7 +1304,7 @@ impl<'a> MirLowerCtx<'a> {
             mark_moved_expr(bc, callee);
             Err(v)
         } else {
-            Ok(self.materialize_place(bc, callee, false, span))
+            Ok(self.materialize_place(bc, callee, sig.kind == ClosureKind::FnMut, span))
         };
         self.emit_closure_call(bc, sig, recv_src, args, span)
     }

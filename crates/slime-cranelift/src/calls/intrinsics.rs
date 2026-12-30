@@ -338,6 +338,11 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
                     let _ = self.call_helper(Helper::ShadowRegisterSlot, &[self.ctx_ptr, dret_ptr, c_sz, al8, m_uninit])?;
                 }
                 let done_b = self.fb.create_block();
+                let non_null_b = self.fb.create_block();
+                let is_null = self.fb.ins().icmp_imm_s(IntCC::Equal, data_id, 0);
+                self.fb.ins().brif(is_null, done_b, &[], non_null_b, &[]);
+                self.fb.switch_to_block(non_null_b);
+                self.fb.seal_block(non_null_b);
                 for vt in &self.mir_module.vtables {
                     let Some(df) = vt.drop_fn else { continue };
                     let match_b = self.fb.create_block();
