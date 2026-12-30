@@ -1,0 +1,150 @@
+//! OpenAPI 3.1.0 JSON schema emitter generated directly from Slime route specs.
+
+use super.escape.escape_js_string
+
+pub struct FieldSpec {
+    pub name: String,
+    pub json_type: String,
+    pub required: bool,
+    pub minimum: i64,
+    pub has_min: bool,
+    pub description: String,
+}
+
+pub struct RouteSpec {
+    pub method: String,
+    pub path: String,
+    pub operation_id: String,
+    pub summary: String,
+    pub request_fields: Vec<FieldSpec>,
+    pub request_content_type: String,
+    pub response_status: u32,
+    pub response_fields: Vec<FieldSpec>,
+    pub requires_csrf: bool,
+    pub streaming: bool,
+    pub websocket: bool,
+}
+
+pub struct ApiSpec {
+    pub title: String,
+    pub version: String,
+    pub routes: Vec<RouteSpec>,
+}
+
+fn push_quoted(mut out: String, raw: str) {
+    out.push_str("\"")
+    let esc = escape_js_string(raw)
+    out.push_str(esc.as_str())
+    out.push_str("\"")
+}
+
+fn push_i64_dec(mut out: String, val: i64) {
+    if val < 0i64 {
+        out.push_str("-")
+        let mag = (0i64 - (val + 1i64)).to_u64() + 1u64
+        out.push_u64_dec(mag)
+        return
+    }
+    out.push_u64_dec(val.to_u64())
+}
+
+fn push_object_schema(mut out: String, fields: [FieldSpec]) {
+    out.push_str("{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{")
+    let mut i = 0usize
+    while i < fields.len() {
+        if i > 0usize { out.push_str(",") }
+        push_quoted(mut out, fields[i].name.as_str())
+        out.push_str(":{\"type\":")
+        push_quoted(mut out, fields[i].json_type.as_str())
+        if fields[i].has_min {
+            out.push_str(",\"minimum\":")
+            push_i64_dec(mut out, fields[i].minimum)
+        }
+        if fields[i].description.len() > 0usize {
+            out.push_str(",\"description\":")
+            push_quoted(mut out, fields[i].description.as_str())
+        }
+        out.push_str("}")
+        i = i + 1usize
+    }
+    out.push_str("},\"required\":[")
+    let mut first_req = true
+    let mut r = 0usize
+    while r < fields.len() {
+        if fields[r].required {
+            if !first_req { out.push_str(",") }
+            first_req = false
+            push_quoted(mut out, fields[r].name.as_str())
+        }
+        r = r + 1usize
+    }
+    out.push_str("]}")
+}
+
+fn to_lower_str(raw: str) -> String {
+    let b = raw.as_bytes()
+    let mut out = String.with_capacity(b.len())
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        let _ = out.push_scalar(lc.to_u32())
+        i = i + 1usize
+    }
+    out
+}
+
+/// Emits a deterministic OpenAPI 3.1.0 document from `ApiSpec`.
+pub fn openapi_json(spec: ApiSpec) -> String {
+    let mut out = String.from("{\"openapi\":\"3.1.0\",\"info\":{\"title\":")
+    push_quoted(mut out, spec.title.as_str())
+    out.push_str(",\"version\":")
+    push_quoted(mut out, spec.version.as_str())
+    out.push_str("},\"paths\":{")
+    let mut i = 0usize
+    while i < spec.routes.len() {
+        if i > 0usize { out.push_str(",") }
+        push_quoted(mut out, spec.routes[i].path.as_str())
+        out.push_str(":{")
+        let lm = to_lower_str(spec.routes[i].method.as_str())
+        push_quoted(mut out, lm.as_str())
+        out.push_str(":{\"operationId\":")
+        push_quoted(mut out, spec.routes[i].operation_id.as_str())
+        out.push_str(",\"summary\":")
+        push_quoted(mut out, spec.routes[i].summary.as_str())
+        if spec.routes[i].requires_csrf {
+            out.push_str(",\"x-slime-csrf\":true")
+        }
+        if spec.routes[i].streaming {
+            out.push_str(",\"x-slime-streaming\":true")
+        }
+        if spec.routes[i].websocket {
+            out.push_str(",\"x-slime-websocket\":true")
+        }
+        if spec.routes[i].request_fields.len() > 0usize {
+            let ct = if spec.routes[i].request_content_type.len() > 0usize {
+                spec.routes[i].request_content_type.as_str()
+            } else {
+                "application/json"
+            }
+            out.push_str(",\"requestBody\":{\"required\":true,\"content\":{")
+            push_quoted(mut out, ct)
+            out.push_str(":{\"schema\":")
+            push_object_schema(mut out, spec.routes[i].request_fields.as_slice())
+            out.push_str("}}}")
+        }
+        out.push_str(",\"responses\":{\"")
+        out.push_u64_dec(spec.routes[i].response_status.to_u64())
+        out.push_str("\":{\"description\":")
+        push_quoted(mut out, spec.routes[i].summary.as_str())
+        if spec.routes[i].response_fields.len() > 0usize {
+            out.push_str(",\"content\":{\"application/json\":{\"schema\":")
+            push_object_schema(mut out, spec.routes[i].response_fields.as_slice())
+            out.push_str("}}")
+        }
+        out.push_str("}}}}")
+        i = i + 1usize
+    }
+    out.push_str("}}")
+    out
+}
