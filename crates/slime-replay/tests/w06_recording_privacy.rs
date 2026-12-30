@@ -1607,6 +1607,7 @@ fn round2_regressions_snapshot_scan_capture_and_envelope_purge() {
     let p_active = tmp.join("active.slmenc");
     let p_corrupt = tmp.join("corrupt.slmenc");
     let p_target = outside.join("outside_target.slmenc");
+    #[cfg(unix)]
     let p_link = tmp.join("link.slmenc");
     std::fs::write(&p_expired, &expired).expect("write expired");
     std::fs::write(&p_active, &active).expect("write active");

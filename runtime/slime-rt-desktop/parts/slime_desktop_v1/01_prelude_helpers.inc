@@ -14,8 +14,12 @@
  *   - `-DSLIME_HAS_SDL3_TTF`: adds HarfBuzz/FreeType shaped text with RTL,
  *     CJK, French, and color emoji fallback, crisp at 100%/150%/200% scale.
  */
-#if !defined(_POSIX_C_SOURCE) && !defined(_WIN32)
-#define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#if !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
+#elif !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
 #endif
 
 #include "slime_desktop_v1.h"
