@@ -18,10 +18,13 @@ const CR_FLAGS: &[&str] = &[
 pub fn prepare_cr(dir: &Path, ir: &str) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
     let need_f32 = ir.contains("float @__slime_cr_");
     let need_f64 = ir.contains("double @__slime_cr_");
-    let need_fmod = ir.contains("__slime_cr_fmod");
-    let need_cr_f32 = ir.lines().any(|l| l.contains("float @__slime_cr_") && !l.contains("@__slime_cr_fmodf("));
-    let need_cr_f64 = ir.lines().any(|l| l.contains("double @__slime_cr_") && !l.contains("@__slime_cr_fmod("));
-    if !need_f32 && !need_f64 {
+    let need_half = ir.contains("__slime_cr_f16_") || ir.contains("__slime_cr_bf16_")
+        || ir.contains("__slime_cr_f32_to_f16") || ir.contains("__slime_cr_f64_to_f16")
+        || ir.contains("__slime_cr_f32_to_bf16") || ir.contains("__slime_cr_f64_to_bf16");
+    let need_fmod = ir.contains("__slime_cr_fmod") || need_half;
+    let need_cr_f32 = ir.lines().any(|l| l.contains("float @__slime_cr_") && !l.contains("@__slime_cr_fmodf(") && !l.contains("_f16_") && !l.contains("_bf16_"));
+    let need_cr_f64 = ir.lines().any(|l| l.contains("double @__slime_cr_") && !l.contains("@__slime_cr_fmod(") && !l.contains("_f16_") && !l.contains("_bf16_"));
+    if !need_f32 && !need_f64 && !need_half {
         return Ok((Vec::new(), Vec::new()));
     }
     let mut sources = Vec::new();
@@ -34,6 +37,9 @@ pub fn prepare_cr(dir: &Path, ir: &str) -> io::Result<(Vec<PathBuf>, Vec<String>
     stage_cr!("slime_math.h");
     if need_fmod {
         stage_cr!("slime_math_fmod.c");
+    }
+    if need_half {
+        stage_cr!("slime_math_half.c");
     }
     if need_cr_f32 || need_cr_f64 {
         stage_cr!("slime_math_bf.h", "slime_math_tables.h", "slime_math_bf.c");

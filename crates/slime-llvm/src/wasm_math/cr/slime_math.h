@@ -68,3 +68,30 @@ double __slime_cr_atan2(double y, double x);
 double __slime_cr_asin(double x);
 double __slime_cr_acos(double x);
 double __slime_cr_fmod(double x, double y);
+
+/* f16 and bf16 functions */
+float __slime_cr_f16_to_f32(uint16_t bits);
+double __slime_cr_f16_to_f64(uint16_t bits);
+uint16_t __slime_cr_f32_to_f16(float x);
+uint16_t __slime_cr_f64_to_f16(double x);
+uint16_t __slime_cr_f16_add(uint16_t a, uint16_t b);
+uint16_t __slime_cr_f16_sub(uint16_t a, uint16_t b);
+uint16_t __slime_cr_f16_mul(uint16_t a, uint16_t b);
+uint16_t __slime_cr_f16_div(uint16_t a, uint16_t b);
+uint16_t __slime_cr_f16_rem(uint16_t a, uint16_t b);
+uint16_t __slime_cr_f16_sqrt(uint16_t a);
+uint16_t __slime_cr_f16_min(uint16_t a, uint16_t b);
+uint16_t __slime_cr_f16_max(uint16_t a, uint16_t b);
+
+float __slime_cr_bf16_to_f32(uint16_t bits);
+double __slime_cr_bf16_to_f64(uint16_t bits);
+uint16_t __slime_cr_f32_to_bf16(float x);
+uint16_t __slime_cr_f64_to_bf16(double x);
+uint16_t __slime_cr_bf16_add(uint16_t a, uint16_t b);
+uint16_t __slime_cr_bf16_sub(uint16_t a, uint16_t b);
+uint16_t __slime_cr_bf16_mul(uint16_t a, uint16_t b);
+uint16_t __slime_cr_bf16_div(uint16_t a, uint16_t b);
+uint16_t __slime_cr_bf16_rem(uint16_t a, uint16_t b);
+uint16_t __slime_cr_bf16_sqrt(uint16_t a);
+uint16_t __slime_cr_bf16_min(uint16_t a, uint16_t b);
+uint16_t __slime_cr_bf16_max(uint16_t a, uint16_t b);
