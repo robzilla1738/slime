@@ -34,6 +34,7 @@ pub(crate) enum IoMode {
     Os,
     Memory,
     Recorded,
+    Failing,
 }
 
 /// Explicit narrow runtime grants (all denied when omitted).
@@ -635,7 +636,6 @@ pub(crate) enum HostCapabilities {
     /// Offline recorded transcript replay (zero live I/O).
     Recorded(Box<RecordedCaps>),
     /// Deterministic failing provider returning clean errors with zero OS I/O.
-    #[cfg(test)]
     Failing {
         trace: Vec<RecordedCapCall>,
     },
@@ -769,6 +769,7 @@ impl HostCapabilities {
                     trace: Vec::new(),
                 })))
             }
+            IoMode::Failing => Ok(Self::failing()),
         }
     }
 
@@ -813,7 +814,6 @@ impl HostCapabilities {
     }
 
     /// Constructs a deterministic failing provider returning clean errors with zero OS I/O.
-    #[cfg(test)]
     pub(crate) fn failing() -> Self {
         Self::Failing { trace: Vec::new() }
     }
@@ -845,9 +845,7 @@ impl HostCapabilities {
     /// Returns recorded capability calls emitted so far.
     pub(crate) fn recorded_calls(&self) -> &[RecordedCapCall] {
         match self {
-            Self::RealOs { trace, .. } | Self::TestSandbox { trace, .. } => trace,
-            #[cfg(test)]
-            Self::Failing { trace } => trace,
+            Self::RealOs { trace, .. } | Self::TestSandbox { trace, .. } | Self::Failing { trace } => trace,
             Self::Memory(m) => &m.trace,
             Self::Recorded(r) => &r.trace,
         }
@@ -877,7 +875,6 @@ impl HostCapabilities {
             Self::TestSandbox { trace, .. } => {
                 trace.push(RecordedCapCall { cap: cap.to_owned(), method: method.to_owned(), ok: res.is_ok() });
             }
-            #[cfg(test)]
             Self::Failing { trace } => {
                 trace.push(RecordedCapCall { cap: cap.to_owned(), method: method.to_owned(), ok: res.is_ok() });
             }
@@ -888,7 +885,6 @@ impl HostCapabilities {
 impl CapabilityProvider for HostCapabilities {
     fn call(&mut self, cap: &str, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
         let res = match self {
-            #[cfg(test)]
             Self::Failing { .. } => match cap {
                 "Fs" | "Net" | "Http" | "Tls" | "Desktop" => {
                     Ok(res_err(IoErrorKind::PermissionDenied))
@@ -1092,9 +1088,7 @@ impl CapabilityProvider for HostCapabilities {
         match self {
             Self::RealOs { providers, .. } => Some(providers.clock.now_ns()),
             Self::Memory(m) => Some(m.clock.now_ns()),
-            Self::Recorded(_) | Self::TestSandbox { .. } => None,
-            #[cfg(test)]
-            Self::Failing { .. } => None,
+            Self::Recorded(_) | Self::TestSandbox { .. } | Self::Failing { .. } => None,
         }
     }
 

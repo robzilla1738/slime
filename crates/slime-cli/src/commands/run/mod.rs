@@ -687,7 +687,8 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                     "os" => crate::cap_providers::IoMode::Os,
                     "memory" => crate::cap_providers::IoMode::Memory,
                     "recorded" => crate::cap_providers::IoMode::Recorded,
-                    _ => return Err(format!("invalid `--io-mode` `{m}` (expected os|memory|recorded)")),
+                    "failing" => crate::cap_providers::IoMode::Failing,
+                    _ => return Err(format!("invalid `--io-mode` `{m}` (expected os|memory|recorded|failing)")),
                 };
             }
             "--grant-fs" => {
@@ -728,7 +729,11 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     if io_cfg.replay_io.is_some() && io_cfg.mode != crate::cap_providers::IoMode::Recorded {
         return Err("--replay-io requires --io-mode recorded".into());
     }
-    if io_cfg.mode == crate::cap_providers::IoMode::Recorded && io_cfg.record_io.is_some() {
+    if matches!(
+        io_cfg.mode,
+        crate::cap_providers::IoMode::Recorded | crate::cap_providers::IoMode::Failing
+    ) && io_cfg.record_io.is_some()
+    {
         return Err("--record-io requires --io-mode os or memory".into());
     }
     if io_cfg.mode != crate::cap_providers::IoMode::Recorded && !io_cfg.net_grant.is_empty() {

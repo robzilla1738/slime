@@ -99,6 +99,16 @@ pub fn run_net(port: u32) -> i32 uses { Net, Clock } {
     parse_kv_sum(all.as_slice())
 }
 
+pub fn run_listen() -> i32 uses { Net } {
+    match Net.tcp_listen(SockAddr.loopback(0u32)) {
+        Ok(l) => {
+            let _ = l.close()
+            0
+        }
+        Err(_) => 99,
+    }
+}
+
 pub fn main() -> i32 {
     run_memory()
 }
@@ -275,6 +285,51 @@ fn one_slime_parser_runs_across_memory_file_network_and_replay() {
         String::from_utf8_lossy(&denied_out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&denied_out.stdout).trim(), "99");
+
+    // 6b. Explicit `--io-mode failing` returns clean Err -> 99 for Result-returning Fs/Net ops,
+    //     and traps loudly with MissingCapability for non-Result Clock.now_ns.
+    for func in ["run_file", "run_listen"] {
+        let failing_out = Command::new(slime_bin())
+            .args([
+                "run",
+                prog.to_str().expect("utf8"),
+                "--fn",
+                func,
+                "--backend",
+                "vm",
+                "--io-mode",
+                "failing",
+            ])
+            .output()
+            .expect("run failing");
+        assert!(
+            failing_out.status.success(),
+            "failing {func} failed: {}{}",
+            String::from_utf8_lossy(&failing_out.stdout),
+            String::from_utf8_lossy(&failing_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&failing_out.stdout).trim(), "99");
+    }
+    let failing_net_out = Command::new(slime_bin())
+        .args([
+            "run",
+            prog.to_str().expect("utf8"),
+            "--fn",
+            "run_net",
+            "--arg",
+            "u32:0",
+            "--backend",
+            "vm",
+            "--io-mode",
+            "failing",
+        ])
+        .output()
+        .expect("run failing net");
+    let failing_net_stderr = String::from_utf8_lossy(&failing_net_out.stderr);
+    assert!(
+        !failing_net_out.status.success() && failing_net_stderr.contains("MissingCapability"),
+        "failing run_net must trap loudly on Clock.now_ns: {failing_net_stderr}"
+    );
 
     // 7. Corrupt replay transcript (invalid hex payload) must fail loudly.
     let good_file_trace = fs::read_to_string(&file_trace).expect("read file trace");
