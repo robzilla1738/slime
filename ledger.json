@@ -203,6 +203,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/L02/README.md",
    "reviewer": "l02-reviewer"
   },
+  "L04": {
+   "at": "2026-12-30T08:20:05Z",
+   "author": "l04-builder",
+   "commit": "ee3fffafcf7b79e35bea9ddd997e3460d4535c27",
+   "evidence": "docs/v0.1.0/evidence/orders/L04/README.md",
+   "reviewer": "l04-reviewer"
+  },
   "P01": {
    "at": "2026-12-30T05:21:16Z",
    "author": "pine",
@@ -504,64 +511,6 @@
    "writes": [
     "docs/v0.1.0/evidence/orders/C02/README.md",
     "formal/ownership"
-   ]
-  },
-  "L04": {
-   "agent": "l04-builder",
-   "branch": "v0.1.0/work/L04-finish-generic-interfaces-and-type-infer",
-   "commit": "9f7d1abbdce286e3f47536657e6e05d24baa4340",
-   "evidence": "docs/v0.1.0/evidence/orders/L04/README.md",
-   "returned": "Blind adversarial review of ef661271 (PR #74) found 12 concrete defects (plus disclosed opaque return leak): (1) expr_ops.rs:797-812 ignores active trait bound for T.N assoc const (returns 1111 instead of 1122); (2) t10.rs:766-769 build_trait_method_wrapper uses Operand::Copy on &mut self -> E_COPY_NON_COPY on erased Iterator/Storage mut self; (3) calls/trait_method.rs:135-146 uses Operand::Copy via bc.value for &mut self default method call -> E_COPY_NON_COPY; (4) coherence.rs:472 skips Send/Sync builtin_supertraits when imp.generics is non-empty, and t10.rs:474 can_coerce_t10 omits check_trait_object_transfer; (5) t10.rs:1048,1073 ignores active_type_param_bounds on Box.new(x) so valid fn f<T: SendWork>(take x: T) -> Box<dyn SendWork> fails E0311+E0425; (6) coherence.rs:530-556,584-651 skips impl method param/ret types, uses effects, unknown assoc types/consts, and assoc const type mismatch; (7) coherence.rs:660-684 skips object safety through type alias dyn Alias; (8) slime-check/src/generics/mod.rs:5-10 ignores array_const_exprs for type args so Ring<f32, N+1> unifies with Ring<f32, N+2>; (9) const_norm.rs:280 checks usize::try_from instead of u32::try_from so (100000*N)*100000 passes on 64-bit; (10) access.rs:520-531 emits no E0306 for missing T.NOPE assoc const; (11) gpu/entry.rs:363-393 fails E0529 on default trait method inside nested generic GPU helper; (12) slime-check/src/generics/mod.rs:239 formats Debug Ty instead of display() in forall errors; (13) disclosed opaque -> impl Trait concrete-type leak (let x: One = make(1)).",
-   "since": "2026-12-30T07:05:35Z",
-   "submitted": "2026-12-30T08:15:06Z",
-   "writes": [
-    "crates/slime-check/src/calls/methods.rs",
-    "crates/slime-check/src/calls/mod.rs",
-    "crates/slime-check/src/checker.rs",
-    "crates/slime-check/src/checker/access.rs",
-    "crates/slime-check/src/checker/expr.rs",
-    "crates/slime-check/src/checker/incremental.rs",
-    "crates/slime-check/src/checker/items.rs",
-    "crates/slime-check/src/generics/mod.rs",
-    "crates/slime-check/src/layout/contracts.rs",
-    "crates/slime-check/src/t10.rs",
-    "crates/slime-check/src/traits/coherence.rs",
-    "crates/slime-check/src/traits/mod.rs",
-    "crates/slime-check/src/ty.rs",
-    "crates/slime-db/src/db.rs",
-    "crates/slime-db/src/patch.rs",
-    "crates/slime-hir/src/attrs.rs",
-    "crates/slime-hir/src/const_norm.rs",
-    "crates/slime-hir/src/forms/item/functions.rs",
-    "crates/slime-hir/src/forms/item/lower.rs",
-    "crates/slime-hir/src/forms/item/mod.rs",
-    "crates/slime-hir/src/forms/type/mod.rs",
-    "crates/slime-hir/src/forms/type/paths.rs",
-    "crates/slime-hir/src/hir/items.rs",
-    "crates/slime-hir/src/hir/module.rs",
-    "crates/slime-hir/src/lib.rs",
-    "crates/slime-hir/src/relocate.rs",
-    "crates/slime-lower/src/calls/direct.rs",
-    "crates/slime-lower/src/calls/method.rs",
-    "crates/slime-lower/src/calls/mod.rs",
-    "crates/slime-lower/src/calls/trait_method.rs",
-    "crates/slime-lower/src/core/expr.rs",
-    "crates/slime-lower/src/core/expr_ops.rs",
-    "crates/slime-lower/src/core/types.rs",
-    "crates/slime-lower/src/generic_sharing.rs",
-    "crates/slime-lower/src/generic_structs.rs",
-    "crates/slime-lower/src/gpu/entry.rs",
-    "crates/slime-lower/src/gpu/mod.rs",
-    "crates/slime-lower/src/lib.rs",
-    "crates/slime-lower/src/mir_lower.rs",
-    "crates/slime-lower/src/t10.rs",
-    "crates/slime-lower/tests/b01_review_specialize_adversarial.rs",
-    "crates/slime-lower/tests/b01_specialize_dedup.rs",
-    "crates/slime-lower/tests/expressive_v04.rs",
-    "crates/slime-syntax/src/format/ty.rs",
-    "crates/slime-syntax/src/forms/item/functions.rs",
-    "crates/slime-syntax/src/forms/type/mod.rs",
-    "crates/slime-syntax/src/forms/type/paths.rs"
    ]
   }
  }
