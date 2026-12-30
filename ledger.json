@@ -580,34 +580,6 @@
     "std/process"
    ]
   },
-  "M01": {
-   "agent": "m01-builder",
-   "branch": "v0.1.0/work/M01-the-same-answer-on-every-gpu",
-   "commit": "ca6bfbf109371c089700e7ff931b314aa1971ff5",
-   "evidence": "docs/v0.1.0/evidence/orders/M01/README.md",
-   "returned": "Round 1 blind adversarial review at ca6bfbf1 found 6 reproducible defects: (1) real 1-ULP IEEE-754 double-rounding in slime_exact_atan2 on Apple M5 Max Metal 4 causing CPU/GPU divergence vs slime_math::atan2f (atan2(0x00000003,2.0)->0x00000002 want 0x00000001; atan2(0x807fffff,2.0)->0x80400000 want 0x803fffff); (2) 4 @within(ulps) soundness bypasses in type_check.rs (2-pass Loop/For misses 3-var shift chain; Atomic, SubgroupShuffle/SubgroupCollective, MatrixUnitMulAdd unchecked; TextureStore checks fn_mode instead of target global); (3) CompileOptions::with_within_ulps(1) silently overrides explicit Exact annotations in naga_emit.rs and emits unbounded raw sin(); (4) from_startup_and_proofs ignores math_mode=='safe' doc contract and accepts tested_inputs=1, device_fingerprint/compute_digest collide across pipe chars, and build_startup_probes() scores 0/192 normal-scope diffs on Apple M5 Max broken metal::fma(safe); (5) SLMRUN01 GPUM trailer decode accepts contradictory exact+max_ulps=42, within_4_ulps+max_ulps=0, unknown mode, exact_chip_native without proof_sha256, and portable=true with within_4_ulps; (6) exact Normalize still emits raw metal::length/precise::sqrt and parse_within_attr accepts '+4'.",
-   "since": "2026-12-30T14:10:20Z",
-   "submitted": "2026-12-30T14:50:21Z",
-   "until": "2026-12-31T03:00:31Z",
-   "writes": [
-    "crates/slime-diagnostics/src/explain.rs",
-    "crates/slime-gpu/examples/emit_m01_suite.rs",
-    "crates/slime-gpu/src/error.rs",
-    "crates/slime-gpu/src/exact",
-    "crates/slime-gpu/src/ir.rs",
-    "crates/slime-gpu/src/lib.rs",
-    "crates/slime-gpu/src/naga_emit.rs",
-    "crates/slime-gpu/src/ptx.rs",
-    "crates/slime-gpu/src/validate.rs",
-    "crates/slime-gpu/tests/t22_gpu_core.rs",
-    "crates/slime-lower/src/gpu/mod.rs",
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/slimerun.rs",
-    "crates/slime-vm/src/gpu/eval.rs",
-    "docs/v0.1.0/evidence/orders/M01",
-    "runtime/gpu-tests"
-   ]
-  },
   "P07": {
    "agent": "p07-builder",
    "branch": "v0.1.0/work/P07-make-slime-a-library-for-other-ecosystem",
@@ -880,6 +852,33 @@
     "runtime/contracts/check_contracts.py",
     "runtime/slime-rt-clap/slime_clap_shim.c",
     "runtime/slime-rt-web/slime_worklet.mjs"
+   ]
+  },
+  "M01": {
+   "agent": "m01-builder",
+   "branch": "v0.1.0/work/M01-the-same-answer-on-every-gpu",
+   "commit": "44162fa05005d41e75cba02b7d65f6bad9a00076",
+   "evidence": "docs/v0.1.0/evidence/orders/M01/README.md",
+   "returned": "Round 1 blind adversarial review at ca6bfbf1 found 6 reproducible defects: (1) real 1-ULP IEEE-754 double-rounding in slime_exact_atan2 on Apple M5 Max Metal 4 causing CPU/GPU divergence vs slime_math::atan2f (atan2(0x00000003,2.0)->0x00000002 want 0x00000001; atan2(0x807fffff,2.0)->0x80400000 want 0x803fffff); (2) 4 @within(ulps) soundness bypasses in type_check.rs (2-pass Loop/For misses 3-var shift chain; Atomic, SubgroupShuffle/SubgroupCollective, MatrixUnitMulAdd unchecked; TextureStore checks fn_mode instead of target global); (3) CompileOptions::with_within_ulps(1) silently overrides explicit Exact annotations in naga_emit.rs and emits unbounded raw sin(); (4) from_startup_and_proofs ignores math_mode=='safe' doc contract and accepts tested_inputs=1, device_fingerprint/compute_digest collide across pipe chars, and build_startup_probes() scores 0/192 normal-scope diffs on Apple M5 Max broken metal::fma(safe); (5) SLMRUN01 GPUM trailer decode accepts contradictory exact+max_ulps=42, within_4_ulps+max_ulps=0, unknown mode, exact_chip_native without proof_sha256, and portable=true with within_4_ulps; (6) exact Normalize still emits raw metal::length/precise::sqrt and parse_within_attr accepts '+4'.",
+   "since": "2026-12-30T14:10:20Z",
+   "submitted": "2026-12-30T15:12:21Z",
+   "writes": [
+    "crates/slime-diagnostics/src/explain.rs",
+    "crates/slime-gpu/examples/emit_m01_suite.rs",
+    "crates/slime-gpu/src/error.rs",
+    "crates/slime-gpu/src/exact",
+    "crates/slime-gpu/src/ir.rs",
+    "crates/slime-gpu/src/lib.rs",
+    "crates/slime-gpu/src/naga_emit.rs",
+    "crates/slime-gpu/src/ptx.rs",
+    "crates/slime-gpu/src/validate.rs",
+    "crates/slime-gpu/tests/t22_gpu_core.rs",
+    "crates/slime-lower/src/gpu/mod.rs",
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/slimerun.rs",
+    "crates/slime-vm/src/gpu/eval.rs",
+    "docs/v0.1.0/evidence/orders/M01",
+    "runtime/gpu-tests"
    ]
   },
   "S05": {
