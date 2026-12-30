@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <psapi.h>
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "psapi.lib")
 #else
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
@@ -95,7 +96,7 @@ static void mem_snapshot_bytes(size_t *out_rss, size_t *out_vsize) {
     *out_vsize = 0;
     PROCESS_MEMORY_COUNTERS_EX pmc;
     memset(&pmc, 0, sizeof(pmc));
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc, (DWORD)sizeof(pmc))) {
+    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc, (DWORD)sizeof(pmc))) {
         *out_rss = (size_t)pmc.WorkingSetSize;
         *out_vsize = (size_t)pmc.PrivateUsage;
     }
@@ -728,9 +729,9 @@ static slime_task_poll_t bench_fiber(slime_task_frame_t *frame, void *arg) {
     (void)frame;
     bench_pair_t *p = (bench_pair_t *)arg;
     uint8_t b = 1;
-    uint64_t far = slime_monotonic_now_ns() + 10000000000ULL;
+    uint64_t dl_far = slime_monotonic_now_ns() + 10000000000ULL;
     for (int i = 0; i < p->iters; i++) {
-        assert(slime_task_wait_fd(p->rfd, POLLIN, far, NULL) == 0);
+        assert(slime_task_wait_fd(p->rfd, POLLIN, dl_far, NULL) == 0);
         assert(s03_read(p->rfd, &b, 1) == 1);
         assert(s03_write(p->wfd, &b, 1) == 1);
     }

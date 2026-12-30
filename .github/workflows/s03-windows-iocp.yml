@@ -55,7 +55,7 @@ jobs:
           cl /nologo /O2 /std:c11 /W3 /Iruntime\slime-rt-io /c runtime\slime-rt-io\slime_io.c /Fo"$out\slime_io.obj"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          cl /nologo /O2 /std:c11 /experimental:c11atomics /W3 /Iruntime\slime-rt-tasks /Iruntime\slime-rt-io /DSLIME_HAS_TASKS runtime\slime-rt-io\tests\s03_coop_waits.c "$out\slime_tasks.obj" "$out\slime_net_v1.obj" ws2_32.lib /Fe"$out\s03_coop_waits.exe"
+          cl /nologo /O2 /std:c11 /experimental:c11atomics /W3 /Iruntime\slime-rt-tasks /Iruntime\slime-rt-io /DSLIME_HAS_TASKS runtime\slime-rt-io\tests\s03_coop_waits.c "$out\slime_tasks.obj" "$out\slime_net_v1.obj" ws2_32.lib psapi.lib /Fe"$out\s03_coop_waits.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           & "$out\s03_coop_waits.exe" --bench

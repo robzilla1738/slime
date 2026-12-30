@@ -7882,6 +7882,24 @@ int slime_task_run_blocking(
             }
             st_mutex_unlock(&pool->io_mu);
         }
+#elif defined(_WIN32)
+        st_win_timer_t win_timer;
+        memset(&win_timer, 0, sizeof(win_timer));
+        win_timer.deadline_ns = deadline_ns;
+        win_timer.idx = SIZE_MAX;
+        win_timer.tid = fib->tid;
+        atomic_init(&win_timer.fired, 0);
+        bool win_timer_armed = false;
+        if (deadline_ns != UINT64_MAX) {
+            st_mutex_lock(&pool->io_mu);
+            if (win_timer_reserve_locked(pool, deadline_ns) && ensure_win_io_poller_locked(pool)) {
+                bool earlier = !pool->io_timers_len || deadline_ns < pool->io_timers[0]->deadline_ns;
+                win_timer_add_locked(pool, &win_timer);
+                win_timer_armed = true;
+                if (earlier) win_io_interrupt_locked(pool);
+            }
+            st_mutex_unlock(&pool->io_mu);
+        }
 #endif
         while (!atomic_load_explicit(&job->done, memory_order_acquire)) {
             bool expired = deadline_ns != UINT64_MAX && slime_monotonic_now_ns() >= deadline_ns;
@@ -7893,6 +7911,12 @@ int slime_task_run_blocking(
                     if (timer.timer != SIZE_MAX) io_finish_locked(pool, NULL, &timer, -2, 0);
                     st_mutex_unlock(&pool->io_mu);
                 }
+#elif defined(_WIN32)
+                if (win_timer_armed) {
+                    st_mutex_lock(&pool->io_mu);
+                    win_timer_remove_locked(pool, &win_timer);
+                    st_mutex_unlock(&pool->io_mu);
+                }
 #endif
                 st_mutex_lock(&pool->blk_mu);
                 bool unlinked = st_blocking_unlink_locked(pool, job);
@@ -7902,7 +7926,7 @@ int slime_task_run_blocking(
                 return -2;
             }
             SLIME_REC_TLS_FLUSH();
-#if defined(ST_SANITIZER_TSAN) || defined(ST_SANITIZER_ASAN)
+#if defined(_WIN32) || defined(ST_SANITIZER_TSAN) || defined(ST_SANITIZER_ASAN)
             st_fiber_yield(fib);
 #else
             st_fiber_swap(&fib->ctx, &fib->worker_ctx);
@@ -7912,6 +7936,12 @@ int slime_task_run_blocking(
         if (timer_armed) {
             st_mutex_lock(&pool->io_mu);
             if (timer.timer != SIZE_MAX) io_finish_locked(pool, NULL, &timer, 0, 0);
+            st_mutex_unlock(&pool->io_mu);
+        }
+#elif defined(_WIN32)
+        if (win_timer_armed) {
+            st_mutex_lock(&pool->io_mu);
+            win_timer_remove_locked(pool, &win_timer);
             st_mutex_unlock(&pool->io_mu);
         }
 #endif
