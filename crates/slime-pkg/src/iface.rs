@@ -129,14 +129,18 @@ impl PackageInterface {
 
     /// Project every package from the same checked graph. A type declared by another
     /// package keeps its canonical qualifier even when it was imported under an alias.
-    pub(crate) fn from_graph(graph: &PackageGraph, hir: &HirModule) -> BTreeMap<String, Self> {
+    pub(crate) fn from_graph(
+        graph: &PackageGraph,
+        hir: &HirModule,
+        check: &slime_check::CheckResult,
+    ) -> BTreeMap<String, Self> {
         let mut names = BTreeMap::new();
         for pkg in graph.packages.values() {
             for item in pkg.public_items.iter().chain(&pkg.private_items) {
                 names.insert(graph.symbol(&pkg.name, item), (&pkg.name, item));
             }
         }
-        let contracts = slime_check::infer_hir_contracts(hir);
+        let contracts = slime_check::infer_hir_contracts_with_check(hir, check);
         let mut interfaces = BTreeMap::new();
         for pkg in graph.packages.values() {
             let display = |symbol: &str| match names.get(symbol) {
@@ -150,17 +154,9 @@ impl PackageInterface {
             for (path, symbol) in &pkg.public_symbols {
                 public.entry(symbol.clone()).or_default().push(path.clone());
             }
-            // Target availability reflects the package's declared target table,
-            // while the legacy interface field keeps the selected build target.
-            let mut target_labels: Vec<String> = pkg
-                .manifest
-                .package
-                .as_ref()
-                .map(|meta| meta.targets.iter().map(|t| t.as_str().to_owned()).collect())
-                .unwrap_or_default();
-            if target_labels.is_empty() {
-                target_labels.push(graph.target.as_str().to_owned());
-            }
+            // Target availability reflects this compiled artifact's target,
+            // matching the MIR verifier's independently derived target facts.
+            let target_labels = vec![graph.target.as_str().to_owned()];
             let interface = Self::project(
                 &pkg.name,
                 &pkg.version,

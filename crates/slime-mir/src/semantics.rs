@@ -578,6 +578,17 @@ pub struct TransferObligation {
     pub detail: String,
 }
 
+/// Source-level transfer status of a named nominal type retained for specialization.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TypeTransferFact {
+    /// Source type name.
+    pub name: String,
+    /// Requirement evaluated for that type.
+    pub requirement: TransferRequirement,
+    /// Discharge status in the source module.
+    pub status: TransferStatus,
+}
+
 /// Visibility class of a contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ContractVisibility {
@@ -628,6 +639,8 @@ pub struct FunctionContract {
     pub target_availability: Vec<Fact<TargetFact>>,
     /// `Send`/`Sync` obligations carried across boundaries.
     pub transfer_obligations: Vec<Fact<TransferObligation>>,
+    /// Source nominal type transfer summaries retained for specialization.
+    pub type_transfer: Vec<Fact<TypeTransferFact>>,
 }
 
 impl FunctionContract {
@@ -652,6 +665,7 @@ impl FunctionContract {
             trap_behavior: Vec::new(),
             target_availability: Vec::new(),
             transfer_obligations: Vec::new(),
+            type_transfer: Vec::new(),
         }
     }
 
@@ -686,6 +700,7 @@ impl FunctionContract {
         normalize(&mut self.trap_behavior);
         normalize(&mut self.target_availability);
         normalize(&mut self.transfer_obligations);
+        normalize(&mut self.type_transfer);
     }
 
     /// Canonical JSON serialization of this contract summary.
@@ -790,6 +805,25 @@ impl FunctionContract {
             json_escape_into(&mut out, fact.origin.as_str());
             out.push('}');
         }
+        out.push_str("],\"type_transfer\":[");
+        for (i, fact) in self.type_transfer.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"value\":{\"name\":");
+            json_escape_into(&mut out, &fact.value.name);
+            out.push_str(",\"requirement\":");
+            json_escape_into(&mut out, fact.value.requirement.as_str());
+            out.push_str(",\"status\":");
+            json_escape_into(&mut out, fact.value.status.as_str());
+            out.push_str("},\"span\":");
+            push_span_json(&mut out, fact.span);
+            out.push_str(",\"certainty\":");
+            json_escape_into(&mut out, fact.certainty.as_str());
+            out.push_str(",\"origin\":");
+            json_escape_into(&mut out, fact.origin.as_str());
+            out.push('}');
+        }
         out.push_str("]}");
         out
     }
@@ -839,6 +873,9 @@ impl FunctionContract {
             for fact in &mut copy.transfer_obligations {
                 fact.span = Span::synthetic();
             }
+            for fact in &mut copy.type_transfer {
+                fact.span = Span::synthetic();
+            }
             copy.canonicalize();
             copy
         };
@@ -875,9 +912,8 @@ impl FunctionContract {
                     .strip_prefix("param:")
                     .or_else(|| subject.strip_prefix("type_param:"))
                     .unwrap_or(&detail);
-                match concrete_send_sync(concrete, fact.value.requirement) {
-                    Some(true) => TransferStatus::Satisfied,
-                    Some(false) => TransferStatus::Violated,
+                match out.type_status(concrete, fact.value.requirement) {
+                    Some(status) => status,
                     None => TransferStatus::Unknown,
                 }
             } else {
@@ -888,8 +924,77 @@ impl FunctionContract {
             fact.value.status = status;
             fact.origin = FactOrigin::Specialization;
         }
+        for fact in &mut out.type_transfer {
+            fact.origin = FactOrigin::Specialization;
+        }
         out.canonicalize();
         out
+    }
+
+    /// Resolve a substituted source type spelling against retained nominal
+    /// transfer facts and recursively parsed built-in type forms.
+    fn type_status(&self, text: &str, requirement: TransferRequirement) -> Option<TransferStatus> {
+        let t = text.trim();
+        if t.is_empty() {
+            return None;
+        }
+        if let Some(fact) = self
+            .type_transfer
+            .iter()
+            .find(|fact| fact.value.name == t && fact.value.requirement == requirement)
+        {
+            return Some(fact.value.status);
+        }
+        if matches!(t, "()" | "bool" | "char" | "i8" | "i16" | "i32" | "i64" | "isize"
+            | "u8" | "u16" | "u32" | "u64" | "usize" | "f32" | "f64" | "String"
+            | "StrSpan" | "ByteSpan" | "StrSpan64") {
+            return Some(TransferStatus::Satisfied);
+        }
+        if t == "str"
+            || t.starts_with("view ")
+            || t.starts_with("mut ")
+            || t.starts_with("dyn ")
+            || t.starts_with("fn(")
+            || t.starts_with("&")
+            || t.contains("Ptr<")
+            || t.contains("FnMut")
+            || t.contains("FnOnce")
+            || t.starts_with("Box<dyn")
+        {
+            return Some(TransferStatus::Violated);
+        }
+        for container in [
+            "Option", "Result", "Vec", "Table", "Columns", "Set", "Owned", "Shared", "Box",
+            "Secret", "Chan", "Lock", "Id", "Iter",
+        ] {
+            if let Some(inner) = strip_type_call(t, container) {
+                let mut worst = TransferStatus::Satisfied;
+                for part in split_top_level(inner) {
+                    let status = self.type_status(part, requirement)?;
+                    worst = combine_status(worst, status);
+                }
+                return Some(worst);
+            }
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            let inside = &t[1..t.len() - 1];
+            if let Some((elem, _)) = split_once_top_level(inside, ';') {
+                return self.type_status(elem, requirement);
+            }
+            return Some(TransferStatus::Violated);
+        }
+        if t.starts_with('(') && t.ends_with(')') {
+            let mut worst = TransferStatus::Satisfied;
+            for part in split_top_level(&t[1..t.len() - 1]) {
+                if part.trim().is_empty() {
+                    continue;
+                }
+                let status = self.type_status(part, requirement)?;
+                worst = combine_status(worst, status);
+            }
+            return Some(worst);
+        }
+        None
     }
 
     /// Remove an erasing wrapper such as `Secret<...>` from fact details while
@@ -951,30 +1056,53 @@ fn erase_type_wrapper(text: &str, wrapper: &str) -> String {
     out
 }
 
-fn concrete_send_sync(detail: &str, requirement: TransferRequirement) -> Option<bool> {
-    let trimmed = detail.trim();
-    if trimmed.is_empty() {
-        return None;
+fn combine_status(a: TransferStatus, b: TransferStatus) -> TransferStatus {
+    if a == TransferStatus::Violated || b == TransferStatus::Violated {
+        TransferStatus::Violated
+    } else if a == TransferStatus::Unknown || b == TransferStatus::Unknown {
+        TransferStatus::Unknown
+    } else if a == TransferStatus::Required || b == TransferStatus::Required {
+        TransferStatus::Required
+    } else {
+        TransferStatus::Satisfied
     }
-    if trimmed.contains("Box<dyn")
-        || trimmed.contains("dyn ")
-        || trimmed.starts_with("str")
-        || trimmed.starts_with('&')
-        || trimmed.contains("Ptr<")
-        || trimmed.contains("MutPtr<")
-        || trimmed.contains("FnMut")
-        || trimmed.contains("FnOnce")
-        || trimmed.contains("mut [")
-        || trimmed.contains("view ")
-    {
-        return Some(false);
+}
+
+fn strip_type_call<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(name)?;
+    let rest = rest.strip_prefix('<')?;
+    let rest = rest.strip_suffix('>')?;
+    Some(rest)
+}
+
+fn split_top_level(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(text[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
     }
-    if trimmed
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '<' | '>' | ',' | ' ' | '(' | ')'))
-    {
-        let _ = requirement;
-        return Some(true);
+    parts.push(text[start..].trim());
+    parts
+}
+
+fn split_once_top_level(text: &str, sep: char) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            c if c == sep && depth == 0 => return Some((&text[..idx], &text[idx + 1..])),
+            _ => {}
+        }
     }
     None
 }

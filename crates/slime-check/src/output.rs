@@ -4,7 +4,7 @@
 use super::*;
 use slime_mir::semantics::{
     AllocationFact, Certainty, ContractVisibility, DisjointFact, Fact, FactOrigin, FunctionContract,
-    SuspensionFact, TransferObligation, TransferRequirement, TransferStatus,
+    SuspensionFact, TransferObligation, TransferRequirement, TransferStatus, TypeTransferFact,
 };
 
 fn contract_span(span: slime_diagnostics::Span) -> slime_mir::Span {
@@ -40,6 +40,15 @@ fn push_fact<T: PartialEq>(
 /// Infer a semantic contract for every function in `hir`, propagating private
 /// facts through direct call cycles to a fixed point.
 pub fn infer_hir_contracts(hir: &HirModule) -> std::collections::BTreeMap<DefId, FunctionContract> {
+    let check = super::check_module(hir);
+    infer_hir_contracts_with_check(hir, &check)
+}
+
+/// Infer contracts using an already completed check result for expression types.
+pub fn infer_hir_contracts_with_check(
+    hir: &HirModule,
+    check: &CheckResult,
+) -> std::collections::BTreeMap<DefId, FunctionContract> {
     let caps = super::t11::infer_private_uses(hir);
     let mut contracts = std::collections::BTreeMap::new();
     let mut calls = std::collections::BTreeMap::new();
@@ -49,7 +58,7 @@ pub fn infer_hir_contracts(hir: &HirModule) -> std::collections::BTreeMap<DefId,
         } else {
             ContractVisibility::Private
         };
-        let mut scan = HirContractScan::new(hir, f, visibility);
+        let mut scan = HirContractScan::new(hir, f, visibility, check);
         if let Some(body) = &f.body {
             scan.block(body);
         } else {
@@ -240,9 +249,202 @@ pub fn infer_hir_contract(hir: &HirModule, def_id: DefId) -> Option<FunctionCont
     infer_hir_contracts(hir).remove(&def_id)
 }
 
+/// Compute source-level Send/Sync obligations for a function signature.
+/// Lowering carries the same facts into MIR so they survive type erasure and
+/// specialization instead of being lost with erased pointer/handle types.
+pub fn transfer_obligations_for_hir_fn(
+    hir: &HirModule,
+    f: &HirFn,
+    type_args: &[Ty],
+) -> Vec<Fact<TransferObligation>> {
+    let mut facts = Vec::new();
+    let mut required_seen: std::collections::BTreeMap<
+        (String, TransferRequirement),
+        slime_diagnostics::Span,
+    > = std::collections::BTreeMap::new();
+    let mut subjects: Vec<(String, Option<&HirType>, slime_diagnostics::Span)> = f
+        .params
+        .iter()
+        .map(|p| (format!("param:{}", p.name), p.ty.as_ref(), p.span))
+        .collect();
+    subjects.push(("return".to_owned(), f.ret.as_ref(), f.span));
+    for (subject, ty, span) in subjects {
+        let Some(hir_ty) = ty else {
+            continue;
+        };
+        let mut ty = resolve_hir_type(hir, hir_ty);
+        if !type_args.is_empty() {
+            ty = subst_ty(&ty, type_args);
+        }
+        let display = ty.display(hir);
+        for requirement in [TransferRequirement::Send, TransferRequirement::Sync] {
+            let mut required = Vec::new();
+            let error = super::t12::transfer_error(
+                hir,
+                &ty,
+                super::t12::Boundary::Transfer,
+                &mut HashSet::new(),
+                &mut |index, _| {
+                    if !required.contains(&index) {
+                        required.push(index);
+                    }
+                },
+            );
+            if let Some(why) = error {
+                push_fact(
+                    &mut facts,
+                    TransferObligation {
+                        subject: subject.clone(),
+                        requirement,
+                        status: TransferStatus::Violated,
+                        detail: format!("{display}: {why}"),
+                    },
+                    span,
+                    Certainty::Proven,
+                    FactOrigin::Body,
+                );
+            } else if required.is_empty() {
+                push_fact(
+                    &mut facts,
+                    TransferObligation {
+                        subject: subject.clone(),
+                        requirement,
+                        status: TransferStatus::Satisfied,
+                        detail: display.clone(),
+                    },
+                    span,
+                    Certainty::Proven,
+                    FactOrigin::Body,
+                );
+            } else {
+                for index in required {
+                    let generic = f.generics.iter().find(|generic| generic.index == index);
+                    let name = generic
+                        .map_or_else(|| format!("T{index}"), |generic| generic.name.clone());
+                    let generic_span = generic.map_or(span, |generic| generic.span);
+                    let key = (name, requirement);
+                    required_seen
+                        .entry(key)
+                        .and_modify(|existing| {
+                            if generic_span < *existing {
+                                *existing = generic_span;
+                            }
+                        })
+                        .or_insert(generic_span);
+                }
+            }
+        }
+    }
+    for ((name, requirement), span) in required_seen {
+        push_fact(
+            &mut facts,
+            TransferObligation {
+                subject: format!("type_param:{name}"),
+                requirement,
+                status: TransferStatus::Required,
+                detail: name,
+            },
+            span,
+            Certainty::Inferred,
+            FactOrigin::Body,
+        );
+    }
+    facts.sort();
+    facts.dedup();
+    facts
+}
+
+fn infer_type_transfer(hir: &HirModule) -> Vec<Fact<TypeTransferFact>> {
+    let mut facts = Vec::new();
+    for (&did, s) in &hir.structs {
+        let args: Vec<Ty> = s
+            .generics
+            .iter()
+            .map(|generic| Ty::TypeParam(generic.index, generic.name.clone()))
+            .collect();
+        let ty = Ty::Named(did, args);
+        for requirement in [TransferRequirement::Send, TransferRequirement::Sync] {
+            let mut required = Vec::new();
+            let error = super::t12::transfer_error(
+                hir,
+                &ty,
+                super::t12::Boundary::Transfer,
+                &mut HashSet::new(),
+                &mut |index, _| {
+                    if !required.contains(&index) {
+                        required.push(index);
+                    }
+                },
+            );
+            let status = if error.is_some() {
+                TransferStatus::Violated
+            } else if required.is_empty() {
+                TransferStatus::Satisfied
+            } else {
+                TransferStatus::Required
+            };
+            push_fact(
+                &mut facts,
+                TypeTransferFact {
+                    name: s.name.clone(),
+                    requirement,
+                    status,
+                },
+                s.span,
+                Certainty::Proven,
+                FactOrigin::Declared,
+            );
+        }
+    }
+    for (&did, e) in &hir.enums {
+        let args: Vec<Ty> = e
+            .generics
+            .iter()
+            .map(|generic| Ty::TypeParam(generic.index, generic.name.clone()))
+            .collect();
+        let ty = Ty::Named(did, args);
+        for requirement in [TransferRequirement::Send, TransferRequirement::Sync] {
+            let mut required = Vec::new();
+            let error = super::t12::transfer_error(
+                hir,
+                &ty,
+                super::t12::Boundary::Transfer,
+                &mut HashSet::new(),
+                &mut |index, _| {
+                    if !required.contains(&index) {
+                        required.push(index);
+                    }
+                },
+            );
+            let status = if error.is_some() {
+                TransferStatus::Violated
+            } else if required.is_empty() {
+                TransferStatus::Satisfied
+            } else {
+                TransferStatus::Required
+            };
+            push_fact(
+                &mut facts,
+                TypeTransferFact {
+                    name: e.name.clone(),
+                    requirement,
+                    status,
+                },
+                e.span,
+                Certainty::Proven,
+                FactOrigin::Declared,
+            );
+        }
+    }
+    facts.sort();
+    facts.dedup();
+    facts
+}
+
 struct HirContractScan<'a> {
     hir: &'a HirModule,
     func: &'a HirFn,
+    check: &'a CheckResult,
     contract: FunctionContract,
     calls: Vec<(DefId, slime_diagnostics::Span)>,
     unknown_call: Option<slime_diagnostics::Span>,
@@ -265,6 +467,7 @@ impl<'a> HirContractScan<'a> {
         hir: &'a HirModule,
         func: &'a HirFn,
         visibility: ContractVisibility,
+        check: &'a CheckResult,
     ) -> Self {
         let mut param_names = HashMap::new();
         for param in &func.params {
@@ -273,6 +476,7 @@ impl<'a> HirContractScan<'a> {
         let mut scan = Self {
             hir,
             func,
+            check,
             contract: FunctionContract::new(func.name.clone(), visibility, contract_span(func.span)),
             calls: Vec::new(),
             unknown_call: None,
@@ -393,115 +597,10 @@ impl<'a> HirContractScan<'a> {
                 FactOrigin::Body,
             );
         }
-        if self.has_transfer_boundary {
-            self.add_transfer_obligations();
-        }
+        self.contract.transfer_obligations =
+            transfer_obligations_for_hir_fn(self.hir, self.func, &[]);
+        self.contract.type_transfer = infer_type_transfer(self.hir);
         self.contract.canonicalize();
-    }
-
-    fn add_transfer_obligations(&mut self) {
-        for generic in &self.func.generics {
-            if generic.is_const {
-                continue;
-            }
-            for requirement in [TransferRequirement::Send, TransferRequirement::Sync] {
-                push_fact(
-                    &mut self.contract.transfer_obligations,
-                    TransferObligation {
-                        subject: format!("type_param:{}", generic.name),
-                        requirement,
-                        status: TransferStatus::Required,
-                        detail: generic.name.clone(),
-                    },
-                    generic.span,
-                    Certainty::Inferred,
-                    FactOrigin::PrivateInference,
-                );
-            }
-        }
-        let mut subjects: Vec<(String, Option<&HirType>, slime_diagnostics::Span)> = self
-            .func
-            .params
-            .iter()
-            .map(|p| (format!("param:{}", p.name), p.ty.as_ref(), p.span))
-            .collect();
-        subjects.push((
-            "return".to_owned(),
-            self.func.ret.as_ref(),
-            self.func.span,
-        ));
-        for (subject, ty, span) in subjects {
-            let Some(hir_ty) = ty else {
-                continue;
-            };
-            let ty = resolve_hir_type(self.hir, hir_ty);
-            let display = ty.display(self.hir);
-            for (requirement, boundary) in [
-                (TransferRequirement::Send, super::t12::Boundary::Transfer),
-                (TransferRequirement::Sync, super::t12::Boundary::Scoped),
-            ] {
-                let mut required = Vec::new();
-                let error = super::t12::transfer_error(
-                    self.hir,
-                    &ty,
-                    boundary,
-                    &mut HashSet::new(),
-                    &mut |index, _| {
-                        if !required.contains(&index) {
-                            required.push(index);
-                        }
-                    },
-                );
-                if let Some(why) = error {
-                    push_fact(
-                        &mut self.contract.transfer_obligations,
-                        TransferObligation {
-                            subject: subject.clone(),
-                            requirement,
-                            status: TransferStatus::Violated,
-                            detail: format!("{display}: {why}"),
-                        },
-                        span,
-                        Certainty::Proven,
-                        FactOrigin::Body,
-                    );
-                } else if required.is_empty() {
-                    push_fact(
-                        &mut self.contract.transfer_obligations,
-                        TransferObligation {
-                            subject: subject.clone(),
-                            requirement,
-                            status: TransferStatus::Satisfied,
-                            detail: display.clone(),
-                        },
-                        span,
-                        Certainty::Proven,
-                        FactOrigin::Body,
-                    );
-                } else {
-                    for index in required {
-                        let name = self
-                            .func
-                            .generics
-                            .iter()
-                            .find(|generic| generic.index == index)
-                            .map_or_else(|| format!("T{index}"), |generic| generic.name.clone());
-                        push_fact(
-                            &mut self.contract.transfer_obligations,
-                            TransferObligation {
-                                subject: format!("type_param:{name}"),
-                                requirement,
-                                status: TransferStatus::Required,
-                                detail: name,
-                            },
-                            span,
-                            Certainty::Inferred,
-                            FactOrigin::Body,
-                        );
-                    }
-                }
-            }
-        }
     }
 
     fn note_path(
@@ -511,6 +610,9 @@ impl<'a> HirContractScan<'a> {
         span: slime_diagnostics::Span,
     ) -> Option<String> {
         let path = self.place_path(expr)?;
+        if !path.starts_with("param:") {
+            return Some(path);
+        }
         let root = path.split('.').next().unwrap_or(&path).to_owned();
         if let Some(rest) = path.strip_prefix(&format!("{root}.")) {
             if !rest.contains('.') && !rest.contains('[') {
@@ -533,22 +635,13 @@ impl<'a> HirContractScan<'a> {
                 Certainty::Proven,
                 FactOrigin::Body,
             ),
-            AccessMode::Write => {
-                push_fact(
-                    &mut self.contract.reads,
-                    path.clone(),
-                    span,
-                    Certainty::Proven,
-                    FactOrigin::Body,
-                );
-                push_fact(
-                    &mut self.contract.writes,
-                    path.clone(),
-                    span,
-                    Certainty::Proven,
-                    FactOrigin::Body,
-                );
-            }
+            AccessMode::Write => push_fact(
+                &mut self.contract.writes,
+                path.clone(),
+                span,
+                Certainty::Proven,
+                FactOrigin::Body,
+            ),
             AccessMode::Consume => {
                 push_fact(
                     &mut self.contract.reads,
@@ -653,8 +746,11 @@ impl<'a> HirContractScan<'a> {
                         self.block(else_branch);
                     }
                 }
-                HirStmtKind::Assign { target, value, .. } => {
+                HirStmtKind::Assign { target, op, value } => {
                     self.expr(target, AccessMode::Write);
+                    if !matches!(op, AssignOp::Assign) {
+                        self.expr(target, AccessMode::Read);
+                    }
                     self.expr(value, AccessMode::Read);
                 }
                 HirStmtKind::Expr { expr, .. } => self.expr(expr, AccessMode::Read),
@@ -856,21 +952,53 @@ impl<'a> HirContractScan<'a> {
                     self.expr(rest, AccessMode::Read);
                 }
             }
-            HirExprKind::Unary { expr, .. } | HirExprKind::Try(expr) => {
-                self.expr(expr, AccessMode::Read);
+            HirExprKind::Unary { op, expr: inner } => {
+                self.expr(inner, AccessMode::Read);
+                if matches!(op, UnaryOp::Neg)
+                    && matches!(self.check.expr_types.get(&expr.id), Some(Ty::Int(_)))
+                {
+                    push_fact(
+                        &mut self.contract.trap_behavior,
+                        "IntegerOverflow".to_owned(),
+                        expr.span,
+                        Certainty::Proven,
+                        FactOrigin::Body,
+                    );
+                }
             }
+            HirExprKind::Try(inner) => self.expr(inner, AccessMode::Read),
             HirExprKind::Binary { op, lhs, rhs } => {
                 self.expr(lhs, AccessMode::Read);
                 self.expr(rhs, AccessMode::Read);
-                if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
-                    // Division and remainder always guard the zero divisor.
-                    push_fact(
-                        &mut self.contract.trap_behavior,
-                        "DivideByZero".to_owned(),
-                        expr.span,
-                        Certainty::Inferred,
-                        FactOrigin::Body,
-                    );
+                let integer = matches!(self.check.expr_types.get(&expr.id), Some(Ty::Int(_)));
+                if integer {
+                    if matches!(
+                        op,
+                        BinaryOp::Add
+                            | BinaryOp::Sub
+                            | BinaryOp::Mul
+                            | BinaryOp::Div
+                            | BinaryOp::Rem
+                            | BinaryOp::Shl
+                            | BinaryOp::Shr
+                    ) {
+                        push_fact(
+                            &mut self.contract.trap_behavior,
+                            "IntegerOverflow".to_owned(),
+                            expr.span,
+                            Certainty::Proven,
+                            FactOrigin::Body,
+                        );
+                    }
+                    if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
+                        push_fact(
+                            &mut self.contract.trap_behavior,
+                            "DivideByZero".to_owned(),
+                            expr.span,
+                            Certainty::Proven,
+                            FactOrigin::Body,
+                        );
+                    }
                 }
             }
             HirExprKind::Range { start, end, .. } => {
@@ -921,6 +1049,10 @@ impl<'a> HirContractScan<'a> {
                     "push" | "push_str" | "insert" | "reserve" | "pop" | "remove"
                         | "clear" | "set" | "sort" | "sort_by" | "swap" | "extend" | "retain"
                 );
+                let receiver_int = matches!(
+                    self.check.expr_types.get(&base.id),
+                    Some(Ty::Int(_))
+                );
                 self.expr(
                     base,
                     if mutates {
@@ -929,6 +1061,27 @@ impl<'a> HirContractScan<'a> {
                         AccessMode::Read
                     },
                 );
+                if receiver_int
+                    && matches!(
+                        method.as_str(),
+                        "checked_mul" | "checked_div" | "checked_rem"
+                    )
+                {
+                    push_fact(
+                        &mut self.contract.trap_behavior,
+                        "IntegerOverflow".to_owned(),
+                        *method_span,
+                        Certainty::Proven,
+                        FactOrigin::Body,
+                    );
+                    push_fact(
+                        &mut self.contract.trap_behavior,
+                        "DivideByZero".to_owned(),
+                        *method_span,
+                        Certainty::Proven,
+                        FactOrigin::Body,
+                    );
+                }
                 self.method_effect(method, *method_span, capability_call);
                 for arg in args {
                     self.expr(&arg.value, Self::call_arg_mode(arg.mode));
@@ -950,7 +1103,7 @@ impl<'a> HirContractScan<'a> {
                     &mut self.contract.trap_behavior,
                     "OutOfBounds".to_owned(),
                     expr.span,
-                    Certainty::Inferred,
+                    Certainty::Proven,
                     FactOrigin::Body,
                 );
             }
@@ -1000,7 +1153,19 @@ impl<'a> HirContractScan<'a> {
             HirExprKind::Continue => {}
             HirExprKind::Return(value) => {
                 if let Some(value) = value {
-                    self.expr(value, AccessMode::Consume);
+                    let non_copy = self
+                        .check
+                        .expr_types
+                        .get(&value.id)
+                        .is_some_and(|ty| !ty.is_copy(self.hir));
+                    self.expr(
+                        value,
+                        if non_copy {
+                            AccessMode::Consume
+                        } else {
+                            AccessMode::Read
+                        },
+                    );
                 }
             }
             HirExprKind::Assert { cond, message } => {

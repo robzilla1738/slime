@@ -445,7 +445,7 @@ fn compile_graph_inner(
     }
 
     let CheckedGraph { mut hir, check, dependency_files, text } = check_graph(&graph, linked, calls)?;
-    let interfaces = PackageInterface::from_graph(&graph, &hir);
+    let interfaces = PackageInterface::from_graph(&graph, &hir, &check);
 
     // Public names in dependencies participate in source imports and their
     // package interfaces. Only the root defines this artifact's ABI.
@@ -461,6 +461,7 @@ fn compile_graph_inner(
     };
     let mut mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)
         .map_err(present)?;
+    mir.target = Some(graph.target.as_str().to_owned());
     slime_lower::verify_mir(&mut mir).map_err(present)?;
     let has_gpu = hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu);
     let gpu = if has_gpu {

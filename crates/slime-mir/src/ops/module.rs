@@ -62,6 +62,8 @@ pub struct ForallParam {
 #[derive(Clone, Debug)]
 pub struct Module {
     pub name: String,
+    /// Target label selected for this compiled artifact (`native` or `web`).
+    pub target: Option<String>,
     /// Secret<T> erases to its payload. Value recorders must therefore redact
     /// the whole module until per-value provenance survives lowering.
     pub contains_secrets: bool,
@@ -136,6 +138,7 @@ impl Module {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            target: None,
             contains_secrets: false,
             embedded_assets: Default::default(),
             structs: Vec::new(),
