@@ -977,31 +977,54 @@ function _read_{m}(mem, ptr, handles) {{
                     let el = layout_of(elem)?;
                     let _ = writeln!(out, "        const _len{pi} = {}.length;", p.name);
                     let _ = writeln!(out, "        let _ptr{pi} = 0;");
+                    if typed_array_ctor(elem).is_some() {
+                        let _ = writeln!(out, "        let _copied{pi} = false;");
+                    }
                     let _ = writeln!(out, "        if (_len{pi} > 0) {{");
-                    let _ = writeln!(out, "          const _bytes{pi} = _len{pi} * {};", el.size);
-                    let _ = writeln!(
-                        out,
-                        "          _ptr{pi} = mem.slabAlloc(_bytes{pi}, {});",
-                        el.align.max(1)
-                    );
-                    let _ = writeln!(
-                        out,
-                        "          _scratch.push([_ptr{pi}, _bytes{pi}, {}]);",
-                        el.align.max(1)
-                    );
                     if let Some(ta) = typed_array_ctor(elem) {
-                        let _ = writeln!(out, "          if ({} instanceof {ta}) {{", p.name);
                         let _ = writeln!(
                             out,
-                            "            new Uint8Array(mem.buffer, _ptr{pi}, _bytes{pi}).set(new Uint8Array({}.buffer, {}.byteOffset, _bytes{pi}));",
+                            "          if ({} instanceof {ta} && {}.buffer === mem.buffer && ({}.byteOffset % {}) === 0) {{",
+                            p.name, p.name, p.name, el.align.max(1)
+                        );
+                        let _ = writeln!(out, "            _ptr{pi} = {}.byteOffset;", p.name);
+                        let _ = writeln!(out, "          }} else {{");
+                        let _ = writeln!(out, "            const _bytes{pi} = _len{pi} * {};", el.size);
+                        let _ = writeln!(
+                            out,
+                            "            _ptr{pi} = mem.slabAlloc(_bytes{pi}, {});",
+                            el.align.max(1)
+                        );
+                        let _ = writeln!(
+                            out,
+                            "            _scratch.push([_ptr{pi}, _bytes{pi}, {}]);",
+                            el.align.max(1)
+                        );
+                        let _ = writeln!(out, "            _copied{pi} = true;");
+                        let _ = writeln!(out, "            if ({} instanceof {ta}) {{", p.name);
+                        let _ = writeln!(
+                            out,
+                            "              new Uint8Array(mem.buffer, _ptr{pi}, _bytes{pi}).set(new Uint8Array({}.buffer, {}.byteOffset, _bytes{pi}));",
                             p.name, p.name
                         );
-                        let _ = writeln!(out, "          }} else {{");
-                        let _ = writeln!(out, "            const dv = mem.view;");
+                        let _ = writeln!(out, "            }} else {{");
+                        let _ = writeln!(out, "              const dv = mem.view;");
                         let wexpr = emit_write_expr(module, elem, &format!("_ptr{pi} + _i * {}", el.size), &format!("{}[_i]", p.name), options.target)?;
-                        let _ = writeln!(out, "            for (let _i = 0; _i < _len{pi}; _i++) {{ {wexpr}; }}");
+                        let _ = writeln!(out, "              for (let _i = 0; _i < _len{pi}; _i++) {{ {wexpr}; }}");
+                        let _ = writeln!(out, "            }}");
                         let _ = writeln!(out, "          }}");
                     } else {
+                        let _ = writeln!(out, "          const _bytes{pi} = _len{pi} * {};", el.size);
+                        let _ = writeln!(
+                            out,
+                            "          _ptr{pi} = mem.slabAlloc(_bytes{pi}, {});",
+                            el.align.max(1)
+                        );
+                        let _ = writeln!(
+                            out,
+                            "          _scratch.push([_ptr{pi}, _bytes{pi}, {}]);",
+                            el.align.max(1)
+                        );
                         let _ = writeln!(out, "          const dv = mem.view;");
                         let wexpr = emit_write_expr(module, elem, &format!("_ptr{pi} + _i * {}", el.size), &format!("{}[_i]", p.name), options.target)?;
                         let _ = writeln!(out, "          for (let _i = 0; _i < _len{pi}; _i++) {{ {wexpr}; }}");
@@ -1020,8 +1043,8 @@ function _read_{m}(mem, ptr, handles) {{
 
                     if *mutable {
                         let mut wb = String::new();
-                        let _ = writeln!(wb, "        if (_len{pi} > 0) {{");
                         if let Some(ta) = typed_array_ctor(elem) {
+                            let _ = writeln!(wb, "        if (_copied{pi} && _len{pi} > 0) {{");
                             let _ = writeln!(wb, "          if ({} instanceof {ta}) {{", p.name);
                             let _ = writeln!(
                                 wb,
@@ -1034,6 +1057,7 @@ function _read_{m}(mem, ptr, handles) {{
                             let _ = writeln!(wb, "            for (let _i = 0; _i < _len{pi}; _i++) {{ {}[_i] = {rexpr}; }}", p.name);
                             let _ = writeln!(wb, "          }}");
                         } else {
+                            let _ = writeln!(wb, "        if (_len{pi} > 0) {{");
                             let _ = writeln!(wb, "          const dv = mem.view;");
                             let rexpr = emit_read_expr(module, elem, &format!("_ptr{pi} + _i * {}", el.size), options.target)?;
                             let _ = writeln!(wb, "          for (let _i = 0; _i < _len{pi}; _i++) {{ {}[_i] = {rexpr}; }}", p.name);
@@ -1179,6 +1203,7 @@ fn unmarshal_scalar_ret(call: &str, ty: &AbiType, module: &ExportModule) -> Stri
         AbiType::U8 | AbiType::U16 | AbiType::U32 | AbiType::Usize => {
             format!("return ({call}) >>> 0;")
         }
+        AbiType::U64 => format!("return BigInt.asUintN(64, {call});"),
         AbiType::Handle(id) => {
             let hname = &module.handles[id.0].name;
             format!("return handles.{hname}(({call}) >>> 0);")
