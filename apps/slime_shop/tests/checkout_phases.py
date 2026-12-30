@@ -87,6 +87,7 @@ def main():
     print("Retained files", out, flush=True)
     source = out / "main.slime"
     source.write_text(instrument(args.source.read_text()))
+    (out / "slime.toml").write_text('[package]\nname = "main"\nedition = "0.4"\n')
     subprocess.run([args.slime.resolve(), "build", source, "--backend", "native", "--release",
                     "-o", out], check=True, stdout=subprocess.DEVNULL)
     spec = ServerSpec.from_command(

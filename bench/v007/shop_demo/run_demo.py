@@ -132,6 +132,7 @@ def _build_native_variant(slime: Path, src_text: str, out_dir: Path, name: str, 
     out_dir.mkdir(parents=True, exist_ok=True)
     src = out_dir / f"{name}.slime"
     src.write_text(src_text)
+    (out_dir / "slime.toml").write_text(f'[package]\nname = "{name}"\nedition = "0.4"\n')
     cmd = ["build", str(src), "--backend", "native", "--release", "-o", str(out_dir)]
     if record:
         cmd.append("--record-runtime")
