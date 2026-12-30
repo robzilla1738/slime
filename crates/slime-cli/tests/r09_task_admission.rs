@@ -640,3 +640,60 @@ fn synchronous_spinning_waiters_beyond_pool_workers_make_progress() {
         assert_eq!(result.stdout.lines().next(), Some(count.to_string().as_str()));
     }
 }
+
+#[test]
+fn nested_synchronous_spinning_waiters_beyond_pool_workers_make_progress() {
+    let count = 17u64;
+    let waiters = (0..count)
+        .map(|_| {
+            "                spawn {\n\
+             \x20                   let _ = started.fetch_add(1u64)\n\
+             \x20                   while !ready.load() {}\n\
+             \x20                   let _ = finished.fetch_add(1u64)\n\
+             \x20               }"
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for fail in [false, true] {
+        let action = if fail { "assert false" } else { "ready.store(true)" };
+        let source = format!(
+            "pub fn main() {{\n\
+             \x20   let outer = AtomicU64.new(0u64)\n\
+             \x20   tasks {{\n\
+             \x20       spawn {{\n\
+             \x20           let started = AtomicU64.new(0u64)\n\
+             \x20           let finished = AtomicU64.new(0u64)\n\
+             \x20           let ready = AtomicBool.new(false)\n\
+             \x20           tasks {{\n\
+             {waiters}\n\
+             \x20               spawn {{\n\
+             \x20                   while started.load() != {count}u64 {{}}\n\
+             \x20                   {action}\n\
+             \x20               }}\n\
+             \x20           }}\n\
+             \x20           let _ = outer.fetch_add(finished.load())\n\
+             \x20       }}\n\
+             \x20   }}\n\
+             \x20   println(outer.load())\n\
+             }}\n"
+        );
+        let path = temp_case(&format!("nested-task-progress-{fail}"), &source);
+        let result = run_case(&path, "jit", Duration::from_secs(10));
+        assert!(
+            !result.timed_out,
+            "nested fail={fail} waiters exceeded the JIT worker pool and hung: stdout={:?} stderr={:?}",
+            result.stdout, result.stderr
+        );
+        if fail {
+            assert_ne!(result.code, Some(0), "nested fail=true should trap");
+            assert!(
+                result.stderr.contains("Panic"),
+                "nested fail=true lost trap: {:?}",
+                result.stderr
+            );
+        } else {
+            assert_eq!(result.code, Some(0), "nested fail=false: {:?}", result.stderr);
+            assert_eq!(result.stdout.lines().next(), Some(count.to_string().as_str()));
+        }
+    }
+}
