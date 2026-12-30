@@ -292,9 +292,10 @@ fn baseline_gap_default_f32_transcendentals_are_exact_by_default() {
         ("default_sin", GpuMathFn::Sin, 1, "slime_exact_sin("),
         ("default_cos", GpuMathFn::Cos, 1, "slime_exact_cos("),
         ("default_exp", GpuMathFn::Exp, 1, "slime_exact_exp("),
-        ("default_exp2", GpuMathFn::Exp2, 1, "slime_exact_exp2("),
+        // Naga 24's namer appends `_` to identifiers ending in digits.
+        ("default_exp2", GpuMathFn::Exp2, 1, "slime_exact_exp2_("),
         ("default_log", GpuMathFn::Log, 1, "slime_exact_log("),
-        ("default_log2", GpuMathFn::Log2, 1, "slime_exact_log2("),
+        ("default_log2", GpuMathFn::Log2, 1, "slime_exact_log2_("),
     ] {
         let bundle = compile_gpu_module(
             &build_f32_math_module(name, func, arity),

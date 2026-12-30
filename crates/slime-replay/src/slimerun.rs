@@ -329,6 +329,30 @@ pub struct SlimerunArchive {
     pub payloads: Vec<Vec<u8>>,
     /// Optional embedded `SLMTAPE1` binary bytes for lossless `.tape` <-> `.slimerun` round-trips.
     pub embedded_tape: Option<Vec<u8>>,
+    /// Recorded GPU numeric precision modes executed during this run (M01).
+    pub gpu_math_modes: Vec<GpuMathModeRecord>,
+}
+
+/// Optional trailing tag marking recorded GPU exactness/tolerance metadata inside `SLMRUN01`.
+pub const SLMRUN_GPU_MODE_TAG: &[u8; 4] = b"GPUM";
+
+/// GPU numeric precision mode recorded in `.slimerun` so replays know what mode actually ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuMathModeRecord {
+    /// Entry-point or kernel name.
+    pub kernel_name: String,
+    /// Execution backend (`"metal"`, `"vulkan"`, `"d3d12"`, `"webgpu"`, `"ptx"`, `"cpu_oracle"`).
+    pub backend: String,
+    /// Mode label: `"exact"`, `"exact_chip_native"`, `"exact_chip_native_guarded"`, or `"within_<k>_ulps"`.
+    pub mode: String,
+    /// Declared max ULP tolerance (`0` for exact mode).
+    pub max_ulps: u32,
+    /// FIPS 180-4 SHA-256 device identity fingerprint.
+    pub device_fingerprint: String,
+    /// FIPS 180-4 SHA-256 digest of the emitted shader bundle.
+    pub shader_sha256: String,
+    /// Optional SHA-256 digest of the chip proof certificate authorizing native ops.
+    pub proof_sha256: Option<String>,
 }
 
 impl SlimerunArchive {
@@ -340,6 +364,7 @@ impl SlimerunArchive {
             snapshots: Vec::new(),
             payloads: Vec::new(),
             embedded_tape: None,
+            gpu_math_modes: Vec::new(),
         }
     }
 
@@ -632,6 +657,26 @@ pub fn encode_slimerun_bin(archive: &SlimerunArchive) -> Result<Vec<u8>, ReplayE
         None => body.push(0),
     }
 
+    if !archive.gpu_math_modes.is_empty() {
+        body.extend_from_slice(SLMRUN_GPU_MODE_TAG);
+        body.extend_from_slice(&len_u32(archive.gpu_math_modes.len(), "gpu_math_modes")?.to_le_bytes());
+        for rec in &archive.gpu_math_modes {
+            write_bytes(rec.kernel_name.as_bytes(), &mut body)?;
+            write_bytes(rec.backend.as_bytes(), &mut body)?;
+            write_bytes(rec.mode.as_bytes(), &mut body)?;
+            body.extend_from_slice(&rec.max_ulps.to_le_bytes());
+            write_bytes(rec.device_fingerprint.as_bytes(), &mut body)?;
+            write_bytes(rec.shader_sha256.as_bytes(), &mut body)?;
+            match &rec.proof_sha256 {
+                Some(p) => {
+                    body.push(1);
+                    write_bytes(p.as_bytes(), &mut body)?;
+                }
+                None => body.push(0),
+            }
+        }
+    }
+
     let total = 8 + body.len() + 8;
     if total > MAX_TAPE_BYTES {
         return Err(ReplayError::InvalidTape {
@@ -775,6 +820,71 @@ pub fn decode_slimerun_bin(bytes: &[u8]) -> Result<SlimerunArchive, ReplayError>
         None
     };
 
+    let mut gpu_math_modes = Vec::new();
+    if c.pos < c.data.len() {
+        let tag = c.take(4)?;
+        if tag != SLMRUN_GPU_MODE_TAG {
+            return Err(ReplayError::InvalidTape {
+                reason: "trailing bytes in SLMRUN01 archive".to_owned(),
+            });
+        }
+        let count = c.u32()? as usize;
+        let rem = c.data.len().saturating_sub(c.pos);
+        if count > rem / 25 {
+            return Err(ReplayError::InvalidTape {
+                reason: format!("gpu_math_modes count {count} exceeds remaining bytes ({rem})"),
+            });
+        }
+        gpu_math_modes.reserve(count.min(256));
+        for _ in 0..count {
+            let kernel_name = String::from_utf8(c.bytes(MAX_STRING_LEN)?).map_err(|_| {
+                ReplayError::InvalidTape {
+                    reason: "invalid UTF-8 in gpu_math_modes.kernel_name".to_owned(),
+                }
+            })?;
+            let backend = String::from_utf8(c.bytes(MAX_STRING_LEN)?).map_err(|_| {
+                ReplayError::InvalidTape {
+                    reason: "invalid UTF-8 in gpu_math_modes.backend".to_owned(),
+                }
+            })?;
+            let mode = String::from_utf8(c.bytes(MAX_STRING_LEN)?).map_err(|_| {
+                ReplayError::InvalidTape {
+                    reason: "invalid UTF-8 in gpu_math_modes.mode".to_owned(),
+                }
+            })?;
+            let max_ulps = c.u32()?;
+            let device_fingerprint =
+                String::from_utf8(c.bytes(MAX_STRING_LEN)?).map_err(|_| {
+                    ReplayError::InvalidTape {
+                        reason: "invalid UTF-8 in gpu_math_modes.device_fingerprint".to_owned(),
+                    }
+                })?;
+            let shader_sha256 = String::from_utf8(c.bytes(MAX_STRING_LEN)?).map_err(|_| {
+                ReplayError::InvalidTape {
+                    reason: "invalid UTF-8 in gpu_math_modes.shader_sha256".to_owned(),
+                }
+            })?;
+            let proof_sha256 = if c.u8()? != 0 {
+                Some(String::from_utf8(c.bytes(MAX_STRING_LEN)?).map_err(|_| {
+                    ReplayError::InvalidTape {
+                        reason: "invalid UTF-8 in gpu_math_modes.proof_sha256".to_owned(),
+                    }
+                })?)
+            } else {
+                None
+            };
+            gpu_math_modes.push(GpuMathModeRecord {
+                kernel_name,
+                backend,
+                mode,
+                max_ulps,
+                device_fingerprint,
+                shader_sha256,
+                proof_sha256,
+            });
+        }
+    }
+
     if c.pos != c.data.len() {
         return Err(ReplayError::InvalidTape {
             reason: "trailing bytes in SLMRUN01 archive".to_owned(),
@@ -798,6 +908,7 @@ pub fn decode_slimerun_bin(bytes: &[u8]) -> Result<SlimerunArchive, ReplayError>
         snapshots,
         payloads,
         embedded_tape,
+        gpu_math_modes,
     })
 }
 
@@ -846,6 +957,29 @@ pub fn encode_slimerun_json(archive: &SlimerunArchive) -> String {
         );
     }
     if !archive.events.is_empty() {
+        out.push_str("\n  ");
+    }
+    out.push_str("],\n  \"gpu_math_modes\": [");
+    for (i, gm) in archive.gpu_math_modes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let proof_json = match &gm.proof_sha256 {
+            Some(p) => format!("\"{}\"", json_esc(p)),
+            None => "null".to_owned(),
+        };
+        let _ = write!(
+            out,
+            "\n    {{\"kernel\": \"{}\", \"backend\": \"{}\", \"mode\": \"{}\", \"max_ulps\": {}, \"device_fingerprint\": \"{}\", \"shader_sha256\": \"{}\", \"proof_sha256\": {proof_json}}}",
+            json_esc(&gm.kernel_name),
+            json_esc(&gm.backend),
+            json_esc(&gm.mode),
+            gm.max_ulps,
+            json_esc(&gm.device_fingerprint),
+            json_esc(&gm.shader_sha256),
+        );
+    }
+    if !archive.gpu_math_modes.is_empty() {
         out.push_str("\n  ");
     }
     out.push_str("]\n}\n");

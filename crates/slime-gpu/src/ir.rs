@@ -1170,6 +1170,8 @@ pub struct GpuModule {
     pub binding_overrides: std::collections::BTreeMap<u32, (u32, u32)>,
     /// Explicit modern GPU features required by this module (unioned with inferred IR features).
     pub required_features: crate::capabilities::GpuFeatureFlags,
+    /// Optional `@within(ulps)` precision/tolerance contracts checked by `validate_precision_flow`.
+    pub precision: crate::exact::PrecisionAnnotations,
 }
 
 impl GpuModule {
