@@ -460,6 +460,11 @@ static slime_io_err_t os_reactor_watch_fd(void *ctx, uint64_t handle, uint32_t e
 #endif
 }
 
+#if defined(SLIME_USE_EPOLL)
+static uint64_t os_clock_now_ns(void *ctx);
+static size_t os_clock_timer_poll(void *ctx, uint64_t *out_ids, size_t max_ids);
+#endif
+
 static slime_io_err_t os_reactor_poll(void *ctx, uint64_t timeout_ms, slime_reactor_event_t *out_events, size_t max_events, size_t *out_count) {
     os_ctx_t *o = (os_ctx_t *)ctx;
     *out_count = 0;
@@ -486,16 +491,33 @@ static slime_io_err_t os_reactor_poll(void *ctx, uint64_t timeout_ms, slime_reac
     struct epoll_event evs[32];
     int cap = (max_events < 32) ? (int)max_events : 32;
     int wait_ms = (timeout_ms > (uint64_t)INT_MAX) ? INT_MAX : (int)timeout_ms;
+    uint64_t now = os_clock_now_ns(o);
+    for (size_t i = 0; i < o->timer_count; i++) {
+        uint64_t rem = (o->timers[i].deadline_ns > now)
+            ? (o->timers[i].deadline_ns - now + 999999ULL) / 1000000ULL : 0;
+        if (rem < (uint64_t)wait_ms) wait_ms = (int)rem;
+    }
     int n = epoll_wait(o->reactor_fd, evs, cap, wait_ms);
     if (n < 0) return (errno == EINTR) ? SLIME_IO_OK : map_errno(errno);
-    for (int i = 0; i < n; i++) {
+    size_t out = 0;
+    for (int i = 0; i < n && out < (size_t)cap; i++) {
         uint32_t mask = 0;
         if (evs[i].events & EPOLLIN) mask |= SLIME_EV_READ;
         if (evs[i].events & EPOLLOUT) mask |= SLIME_EV_WRITE;
-        out_events[i].user_tag = evs[i].data.u64;
-        out_events[i].events = mask;
+        out_events[out].user_tag = evs[i].data.u64;
+        out_events[out].events = mask;
+        out++;
     }
-    *out_count = (size_t)n;
+    if (out < (size_t)cap && o->timer_count > 0) {
+        uint64_t tids[32];
+        size_t tn = os_clock_timer_poll(o, tids, (size_t)cap - out);
+        for (size_t i = 0; i < tn; i++) {
+            out_events[out].user_tag = tids[i];
+            out_events[out].events = SLIME_EV_TIMER;
+            out++;
+        }
+    }
+    *out_count = out;
     return SLIME_IO_OK;
 #else
     (void)o; (void)timeout_ms; (void)out_events;

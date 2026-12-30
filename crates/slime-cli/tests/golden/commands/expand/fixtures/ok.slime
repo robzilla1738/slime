@@ -1,0 +1,22 @@
+@derive_fn
+fn derive_tag(info: TypeInfo) -> Items {
+    let mut out = items_new()
+    let mut body = Vec.new()
+    let v = hyg("v")
+    body.push("let {v} = 1i32")
+    body.push("{v}")
+    let mut ps = Vec.new()
+    ps.push(param("self", ""))
+    out.items.push(item_method(info.name.as_str(), "tag", false, ps, "i32", body, ""))
+    out
+}
+
+@derive(derive_tag)
+@copy
+struct Item {
+    id: i32,
+}
+
+pub fn main() -> i32 {
+    Item { id: 7i32 }.tag()
+}

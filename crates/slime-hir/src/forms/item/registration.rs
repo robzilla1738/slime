@@ -214,6 +214,7 @@ impl<'a> LowerCtx<'a> {
             }
             None => {
                 self.symbols.insert(name.to_owned(), def_id);
+                self.std_bindings.push((name.to_owned(), span));
             }
         }
     }
