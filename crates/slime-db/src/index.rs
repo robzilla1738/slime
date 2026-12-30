@@ -760,6 +760,9 @@ impl FileIndex {
         let Some(occ) = self.occurrence_at(offset) else {
             return Vec::new();
         };
+        if occ.target_local.is_none() && occ.key.is_empty() {
+            return Vec::new();
+        }
         self.occurrences
             .iter()
             .filter(|o| match occ.target_local {

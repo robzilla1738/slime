@@ -682,7 +682,8 @@ fn code_action_returns_machine_applicable_quickfixes() {
         (
             "file:///num_cast.slime",
             "fn f(a: i32, b: i64) -> i32 { a + b }\n",
-            "(a + b).to_i32()",
+            // Compile-verification rejects `(a + b).to_i32()`; convert the mismatched operand.
+            "a + b.to_i32()",
             true,
         ),
         (

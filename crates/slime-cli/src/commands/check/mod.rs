@@ -17,6 +17,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--watch"##], value: None, help: r##"Follow edits and publish diagnostics"## },
         OptionSpec { flags: &[r##"--stdin"##], value: None, help: r##"Check on explicit stdin requests"## },
         OptionSpec { flags: &[r##"--json"##], value: None, help: r##"Emit RFC 8259 JSON diagnostics"## },
+        OptionSpec { flags: &[r##"--grouped"##], value: None, help: r##"Group JSON diagnostics by shared cause"## },
     ],
     json: JsonSpec::Flag { flag: "--json", schema: "[] | diagnostics array | {ok,package,packages,diagnostics}" },
     agent: Some(AgentToolSpec {
@@ -111,7 +112,21 @@ pub(crate) fn lockfile_update_note(lock_path: &Path, next: &slime_pkg::Lockfile)
     }
 }
 
-pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<i32, String> {
+fn pkg_snapshot_digest(pkg_dir: &Path) -> Option<String> {
+    let mut db = SlimeDb::new();
+    let _ = db.load_workspace(pkg_dir, TargetKind::Native).ok()?;
+    let ws = db.workspace()?;
+    let canon_dir = pkg_dir.canonicalize().unwrap_or_else(|_| pkg_dir.to_path_buf());
+    let (_, pkg) = ws
+        .packages
+        .iter()
+        .find(|(_, p)| p.root == canon_dir)
+        .or_else(|| ws.packages.iter().next())?;
+    let fid = db.file_id(&pkg.entry_file.to_string_lossy())?;
+    db.snapshot_digest(fid)
+}
+
+fn cmd_check_with_mode(file: &str, locked: bool, offline: bool, json: bool, grouped: bool) -> Result<i32, String> {
     if let Some(pkg_dir) = resolve_package_dir(file) {
         let opts = CompilePkgOptions {
             target: TargetKind::Native,
@@ -130,7 +145,15 @@ pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<
                     }
                 }
                 let report = check.render(&sources, json);
-                if json {
+                if json && grouped {
+                    let digest = pkg_snapshot_digest(&pkg_dir);
+                    let next = if check.diagnostics.iter().any(Diagnostic::is_error) {
+                        format!("slime fix {file} --plan --json")
+                    } else {
+                        "ok".to_owned()
+                    };
+                    println!("{}", slime_diagnostics::render_diagnostics_grouped_json(&check.diagnostics, &sources, digest.as_deref(), Some(&next)));
+                } else if json {
                     println!("{report}");
                 } else {
                     eprint!("{report}");
@@ -143,7 +166,11 @@ pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<
                 Ok(0)
             }
             Err(diags) => {
-                if json {
+                if json && grouped {
+                    let digest = pkg_snapshot_digest(&pkg_dir);
+                    let next = format!("slime fix {file} --plan --json");
+                    println!("{}", slime_diagnostics::render_diagnostics_grouped_json(&diags, &sources, digest.as_deref(), Some(&next)));
+                } else if json {
                     println!("{}", render_mapped_diags(&sources, &diags, true));
                 } else {
                     eprint!("{}", render_mapped_diags(&sources, &diags, false));
@@ -153,9 +180,35 @@ pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<
         };
     }
     let source = read_source(file)?;
-    let diags = SlimeDb::check_once(
-        file, &source, TargetKind::Native, Manifest::source_edition(Path::new(file))?,
-    );
+    let edition = Manifest::source_edition(Path::new(file))?;
+    if json && grouped {
+        let mut db = SlimeDb::new();
+        let rep = db.set_file_with_edition(file, &source, TargetKind::Native, edition);
+        let diags = db.diagnostics(rep.file);
+        let has_errors = diags
+            .iter()
+            .any(|d| d.severity == slime_diagnostics::Severity::Error);
+        let digest = db.snapshot_digest(rep.file);
+        let next = if has_errors {
+            format!("slime fix {file} --plan --json")
+        } else {
+            "ok".to_owned()
+        };
+        let mut sources = SourceMap::new();
+        let _ = sources.add_file_with_id(rep.file, file, &source);
+        slime_hir::register_std_sources(&mut sources);
+        println!(
+            "{}",
+            slime_diagnostics::render_diagnostics_grouped_json(
+                &diags,
+                &sources,
+                digest.as_deref(),
+                Some(&next)
+            )
+        );
+        return Ok(if has_errors { 1 } else { 0 });
+    }
+    let diags = SlimeDb::check_once(file, &source, TargetKind::Native, edition);
     let has_errors = diags
         .iter()
         .any(|d| d.severity == slime_diagnostics::Severity::Error);
@@ -182,7 +235,7 @@ pub(crate) fn file_diagnostics(file: &str, source: &str, edition: slime_pkg::Edi
     (diags, db, report.file)
 }
 
-struct CheckArgs { watch: bool, stdin: bool, file: String, locked: bool, offline: bool, json: bool }
+struct CheckArgs { watch: bool, stdin: bool, file: String, locked: bool, offline: bool, json: bool, grouped: bool }
 
 fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
     let mut file = None;
@@ -191,6 +244,7 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
     let mut watch = false;
     let mut stdin = false;
     let mut json = false;
+    let mut grouped = false;
     for a in args {
         match a.as_str() {
             "--locked" => locked = true,
@@ -198,6 +252,7 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
             "--watch" => watch = true,
             "--stdin" => stdin = true,
             "--json" => json = true,
+            "--grouped" => grouped = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime check`")),
             pos => {
                 if file.is_some() {
@@ -212,7 +267,7 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
     }
     Ok(CheckArgs {
         file: file.ok_or_else(|| "missing <file|pkg> for `slime check`".to_owned())?,
-        watch, stdin, locked, offline, json,
+        watch, stdin, locked, offline, json, grouped,
     })
 }
 
@@ -222,7 +277,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
         crate::test_watch::check(&parsed.file, parsed.locked, parsed.offline, parsed.json, parsed.stdin)
             .map_err(CliError::runtime)
     } else {
-        cmd_check(&parsed.file, parsed.locked, parsed.offline, parsed.json)
+        cmd_check_with_mode(&parsed.file, parsed.locked, parsed.offline, parsed.json, parsed.grouped)
             .map_err(CliError::runtime)
     }
 }
