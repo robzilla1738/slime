@@ -80,10 +80,13 @@ impl<'a> MirLowerCtx<'a> {
         let mut bound = Vec::from_iter(idx_binder.into_iter().chain(item_binder));
         let mut free_hls = Vec::new();
         crate::mir_lower::collect_free_locals_block(body, &mut bound, &mut free_hls);
-        let captured = dedup_outer_locals(bc, free_hls);
+        let mut captured = dedup_outer_locals(bc, free_hls);
         let src_ty = bc.func.locals[storage.index()].ty.clone();
-        let src_cap = EnvCap { hl: None, ty: src_ty, op: Operand::copy_local(storage) };
-        let Some(env) = self.pack_locals_env(bc, &captured, vec![src_cap], true, span) else {
+        let mut extra_caps = vec![EnvCap { hl: None, ty: src_ty, op: Operand::copy_local(storage) }];
+        if elem_ty == Type::Unit {
+            self.extract_disjoint_write_caps(bc, body, &mut captured, &mut extra_caps, span);
+        }
+        let Some(env) = self.pack_locals_env(bc, &captured, extra_caps, true, span) else {
             return Operand::Const(zero);
         };
         self.emit_par_for_reduce(
@@ -149,7 +152,11 @@ impl<'a> MirLowerCtx<'a> {
         let mut bound = Vec::from_iter(idx_binder.into_iter().chain(item_binder));
         let mut free_hls = Vec::new();
         crate::mir_lower::collect_free_locals_block(body, &mut bound, &mut free_hls);
-        let captured = dedup_outer_locals(bc, free_hls);
+        let mut captured = dedup_outer_locals(bc, free_hls);
+        let mut write_caps = Vec::new();
+        if elem_ty == Type::Unit {
+            self.extract_disjoint_write_caps(bc, body, &mut captured, &mut write_caps, span);
+        }
         let binder_ty = self
             .check
             .expr_types
@@ -158,25 +165,25 @@ impl<'a> MirLowerCtx<'a> {
             .map(|t| self.lower_checked_ty(&slime_check::ty::subst_ty(t, &self.type_args)))
             .unwrap_or(Type::U64);
 
-        let (single_u64, env, ctx_op, lo_source) = match (lo_const, captured.as_slice()) {
-            (Some(lo), []) => (None, None, Operand::Const(ConstValue::U64(0)), LoSource::Const(lo)),
-            (Some(lo), [only]) if bc.func.locals[bc.locals[only].index()].ty == Type::U64 => {
+        let (single_u64, env, ctx_op, lo_source) = match (lo_const, captured.as_slice(), write_caps.is_empty()) {
+            (Some(lo), [], true) => (None, None, Operand::Const(ConstValue::U64(0)), LoSource::Const(lo)),
+            (Some(lo), [only], true) if bc.func.locals[bc.locals[only].index()].ty == Type::U64 => {
                 (Some(*only), None, Operand::copy_local(bc.locals[only]), LoSource::Const(lo))
             }
-            (None, []) => {
+            (None, [], true) => {
                 let lo_ml = bc.value_local(lo_u64, Type::U64, span);
                 (None, None, Operand::copy_local(lo_ml), LoSource::Ctx)
             }
-            (Some(lo), _) => {
-                let Some(env) = self.pack_locals_env(bc, &captured, Vec::new(), true, span) else {
+            (Some(lo), _, _) => {
+                let Some(env) = self.pack_locals_env(bc, &captured, write_caps, true, span) else {
                     return Operand::Const(zero);
                 };
                 let op = env.ctx_u64.clone();
                 (None, Some(env), op, LoSource::Const(lo))
             }
-            (None, _) => {
-                let extra = vec![EnvCap { hl: None, ty: Type::U64, op: lo_u64 }];
-                let Some(env) = self.pack_locals_env(bc, &captured, extra, true, span) else {
+            (None, _, _) => {
+                write_caps.push(EnvCap { hl: None, ty: Type::U64, op: lo_u64 });
+                let Some(env) = self.pack_locals_env(bc, &captured, write_caps, true, span) else {
                     return Operand::Const(zero);
                 };
                 let op = env.ctx_u64.clone();
@@ -198,6 +205,72 @@ impl<'a> MirLowerCtx<'a> {
             },
             span,
         )
+    }
+
+    fn extract_disjoint_write_caps(
+        &mut self,
+        bc: &mut BodyCtx,
+        body: &HirBlock,
+        captured: &mut Vec<HirLocal>,
+        out_caps: &mut Vec<EnvCap>,
+        span: MirSpan,
+    ) {
+        let mut write_hls = Vec::new();
+        collect_disjoint_write_targets_block(body, &mut write_hls);
+        for hl in write_hls {
+            if !captured.contains(&hl) {
+                continue;
+            }
+            let ml = bc.locals[&hl];
+            let mut place = Place::local(ml);
+            if bc.is_ref_param.get(&ml).copied().unwrap_or(false) {
+                place = place.deref();
+            }
+            let pty = self.place_ty(&bc.func, &place);
+            let slice_cap = match pty {
+                Type::Table(_) => {
+                    let view = self.buffer_view(bc, place, true, span);
+                    let sty = bc.func.locals[view.index()].ty.clone();
+                    Some((sty, Operand::Move(Place::local(view))))
+                }
+                Type::Slice { mutable: true, .. } => {
+                    let len32 = bc.value(Type::U32, Rvalue::Len(place.clone()), span);
+                    let len64 = crate::mir_lower::emit_cast(bc, slime_mir::CastKind::U32ToU64, len32, Type::U64, span);
+                    let dst = bc.new_temp(pty.clone(), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(dst),
+                        rvalue: Rvalue::Subslice {
+                            place,
+                            start: Operand::Const(ConstValue::U64(0)),
+                            end: len64,
+                            mutable: true,
+                        },
+                        span,
+                    });
+                    Some((pty, Operand::Move(Place::local(dst))))
+                }
+                Type::Array(elem, len) => {
+                    let sty = Type::Slice { mutable: true, elem };
+                    let dst = bc.new_temp(sty.clone(), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(dst),
+                        rvalue: Rvalue::Subslice {
+                            place,
+                            start: Operand::Const(ConstValue::U64(0)),
+                            end: Operand::Const(ConstValue::U64(len as u64)),
+                            mutable: true,
+                        },
+                        span,
+                    });
+                    Some((sty, Operand::Move(Place::local(dst))))
+                }
+                _ => None,
+            };
+            if let Some((ty, op)) = slice_cap {
+                captured.retain(|&c| c != hl);
+                out_caps.push(EnvCap { hl: Some(hl), ty, op });
+            }
+        }
     }
 
     pub(crate) fn parallel_row(
@@ -453,5 +526,115 @@ impl<'a> MirLowerCtx<'a> {
             self.drop_env(bc, &e, span);
         }
         if effects_only { Operand::Const(ConstValue::Unit) } else { out }
+    }
+}
+
+fn collect_disjoint_write_targets_block(block: &HirBlock, out: &mut Vec<HirLocal>) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            HirStmtKind::Assign { target, value, .. } => {
+                if let HirExprKind::Index { base, .. } = &target.kind {
+                    if let HirExprKind::Path { res: Resolution::Local(lid), .. } = &base.kind {
+                        if !out.contains(lid) {
+                            out.push(*lid);
+                        }
+                    }
+                }
+                collect_disjoint_write_targets_expr(value, out);
+            }
+            HirStmtKind::Let { init, else_branch, .. } => {
+                collect_disjoint_write_targets_expr(init, out);
+                if let Some(eb) = else_branch {
+                    collect_disjoint_write_targets_block(eb, out);
+                }
+            }
+            HirStmtKind::Expr { expr, .. }
+            | HirStmtKind::Defer { body: expr }
+            | HirStmtKind::ErrDefer { body: expr } => collect_disjoint_write_targets_expr(expr, out),
+            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_disjoint_write_targets_expr(tail, out);
+    }
+}
+
+fn collect_disjoint_write_targets_expr(expr: &HirExpr, out: &mut Vec<HirLocal>) {
+    match &expr.kind {
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
+            collect_disjoint_write_targets_block(b, out);
+        }
+        HirExprKind::If { cond, then_branch, else_branch } => {
+            collect_disjoint_write_targets_expr(cond, out);
+            collect_disjoint_write_targets_block(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_disjoint_write_targets_expr(eb, out);
+            }
+        }
+        HirExprKind::While { cond, body, .. } => {
+            collect_disjoint_write_targets_expr(cond, out);
+            collect_disjoint_write_targets_block(body, out);
+        }
+        HirExprKind::For { iter, body, .. } => {
+            collect_disjoint_write_targets_expr(iter, out);
+            collect_disjoint_write_targets_block(body, out);
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_disjoint_write_targets_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_disjoint_write_targets_expr(g, out);
+                }
+                collect_disjoint_write_targets_expr(&arm.body, out);
+            }
+        }
+        HirExprKind::Provide { providers, body } => {
+            for p in providers {
+                collect_disjoint_write_targets_expr(p, out);
+            }
+            collect_disjoint_write_targets_block(body, out);
+        }
+        HirExprKind::ComptimeFor { body, .. } => collect_disjoint_write_targets_block(body, out),
+        HirExprKind::Closure { body, .. }
+        | HirExprKind::Unary { expr: body, .. }
+        | HirExprKind::Try(body)
+        | HirExprKind::Field { base: body, .. }
+        | HirExprKind::FieldProject { base: body, .. }
+        | HirExprKind::TypeApply { expr: body, .. }
+        | HirExprKind::Yield(body)
+        | HirExprKind::Return(Some(body))
+        | HirExprKind::Break { value: Some(body), .. } => collect_disjoint_write_targets_expr(body, out),
+        HirExprKind::Binary { lhs, rhs, .. }
+        | HirExprKind::Index { base: lhs, index: rhs }
+        | HirExprKind::ArrayRepeat { value: lhs, count: rhs, .. } => {
+            collect_disjoint_write_targets_expr(lhs, out);
+            collect_disjoint_write_targets_expr(rhs, out);
+        }
+        HirExprKind::Call { callee, args, .. } => {
+            collect_disjoint_write_targets_expr(callee, out);
+            for a in args {
+                collect_disjoint_write_targets_expr(&a.value, out);
+            }
+        }
+        HirExprKind::MethodCall { base, args, .. } => {
+            collect_disjoint_write_targets_expr(base, out);
+            for a in args {
+                collect_disjoint_write_targets_expr(&a.value, out);
+            }
+        }
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            for e in es {
+                collect_disjoint_write_targets_expr(e, out);
+            }
+        }
+        HirExprKind::StructLit { fields, rest, .. } => {
+            for (_, e, _) in fields {
+                collect_disjoint_write_targets_expr(e, out);
+            }
+            if let Some(r) = rest {
+                collect_disjoint_write_targets_expr(r, out);
+            }
+        }
+        _ => {}
     }
 }

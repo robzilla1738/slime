@@ -1,0 +1,431 @@
+//! S07 comprehensive structured task composition tests (`crates/slime-tasks`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use slime_tasks::*;
+
+#[test]
+fn cancellation_tree_propagates_and_unwinds_lifo() {
+    let pool = TaskPool::new(ScheduleMode::WorkStealing { threads: 4 }, None);
+    let root = pool.scope();
+    let child = root.child_scope();
+    let grandchild = child.child_scope();
+    let great = grandchild.child_scope();
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let parked = Arc::new(AtomicUsize::new(0));
+    let scopes = [&root, &child, &grandchild, &great];
+    for (depth, sc) in scopes.iter().enumerate() {
+        let log_c = Arc::clone(&log);
+        let parked_c = Arc::clone(&parked);
+        sc.spawn(
+            0,
+            move |frame| {
+                let l1 = Arc::clone(&log_c);
+                frame.register_on_cancel(1, "first", Box::new(move |_| l1.lock().unwrap().push((depth, 1))));
+                let l2 = Arc::clone(&log_c);
+                frame.register_on_cancel(2, "second", Box::new(move |_| l2.lock().unwrap().push((depth, 2))));
+            },
+            Box::new(move |frame| {
+                if frame.cancelled {
+                    return TaskPoll::Cancelled;
+                }
+                parked_c.fetch_add(1, Ordering::AcqRel);
+                TaskPoll::Pending
+            }),
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while parked.load(Ordering::Acquire) < 4 && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(parked.load(Ordering::Acquire), 4);
+
+    // Inspect tree before cancel.
+    assert_eq!(root.snapshot().child_scopes, vec![child.id()]);
+    assert_eq!(child.snapshot().parent_id, Some(root.id()));
+    assert_eq!(pool.inspect_scopes().len(), 4);
+    assert_eq!(pool.inspect_tasks().len(), 4);
+
+    root.cancel_all();
+    assert!(root.is_cancelled());
+    assert!(child.is_cancelled());
+    assert!(grandchild.is_cancelled());
+    assert!(great.is_cancelled());
+
+    // A child scope created after ancestor cancel starts cancelled immediately.
+    let late = great.child_scope();
+    assert!(late.is_cancelled());
+    drop(late);
+
+    drop(great);
+    drop(grandchild);
+    drop(child);
+    drop(root);
+
+    let entries = log.lock().unwrap().clone();
+    assert_eq!(entries.len(), 8);
+    // Every depth unwinds slot 2 before slot 1 (LIFO).
+    for depth in 0..4 {
+        let pos2 = entries.iter().position(|&x| x == (depth, 2)).unwrap();
+        let pos1 = entries.iter().position(|&x| x == (depth, 1)).unwrap();
+        assert!(pos2 < pos1, "depth {depth} did not unwind LIFO: {entries:?}");
+    }
+    assert_eq!(pool.stats().live, 0);
+    assert_eq!(pool.stats().parked, 0);
+    assert!(pool.inspect_scopes().is_empty());
+}
+
+#[test]
+fn deep_cancellation_tree_iterative_no_overflow() {
+    let pool = TaskPool::new(ScheduleMode::Deterministic, None);
+    let mut chain = vec![pool.scope()];
+    for _ in 0..200 {
+        let next = chain.last().unwrap().child_scope();
+        chain.push(next);
+    }
+    let deepest = chain.last().unwrap();
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let c = Arc::clone(&cleaned);
+    deepest.spawn(
+        0,
+        move |frame| {
+            frame.register_on_cancel(1, "deep", Box::new(move |_| c.store(true, Ordering::Release)));
+        },
+        Box::new(|frame| if frame.cancelled { TaskPoll::Cancelled } else { TaskPoll::Pending }),
+    );
+    chain[0].cancel_all();
+    assert!(chain.last().unwrap().is_cancelled());
+    while let Some(mut s) = chain.pop() {
+        s.join_all().expect("cancelled join ok");
+    }
+    assert!(cleaned.load(Ordering::Acquire));
+    assert_eq!(pool.stats().live, 0);
+}
+
+#[test]
+fn scoped_results_collect_values_and_propagate_cancel_and_trap() {
+    let pool = TaskPool::new(ScheduleMode::WorkStealing { threads: 4 }, None);
+    let mut scope = pool.scope();
+    let handles: Vec<ScopedHandle<u64>> = (0..16u64)
+        .map(|i| spawn_result(&scope, move |_| Ok(i * i + 1)))
+        .collect();
+    let results = join_results(&mut scope, handles).expect("join ok");
+    let values: Vec<u64> = results.into_iter().map(|r| r.expect("item ok")).collect();
+    let expected: Vec<u64> = (0..16u64).map(|i| i * i + 1).collect();
+    assert_eq!(values, expected);
+    drop(scope);
+
+    // Trap cancels sibling and reports Trapped.
+    let mut s2 = pool.scope();
+    let h_good = spawn_result(&s2, |_| Err::<u64, _>(TaskError::Cancelled));
+    let h_bad = spawn_result(&s2, |_| {
+        Err::<u64, _>(TaskError::InvalidConfig("boom"))
+    });
+    let err = join_results(&mut s2, vec![h_good, h_bad]).expect_err("must propagate trap");
+    assert!(matches!(err, TaskError::Trapped(_)), "got {err:?}");
+    assert_eq!(pool.stats().live, 0);
+}
+
+#[test]
+fn race_cancels_losers_runs_cleanup_and_handles_deadlines() {
+    let pool = TaskPool::new(ScheduleMode::WorkStealing { threads: 4 }, None);
+    let loser_cleaned = Arc::new(AtomicUsize::new(0));
+    let mut branches = Vec::new();
+    for i in 0..4usize {
+        let cleaned = Arc::clone(&loser_cleaned);
+        if i == 2 {
+            branches.push(RaceBranch::new(move |_| RacePoll::Ready(42u64)));
+        } else {
+            branches.push(RaceBranch::with_setup(
+                0,
+                move |frame| {
+                    frame.register_on_cancel(
+                        1,
+                        "loser",
+                        Box::new(move |_| {
+                            cleaned.fetch_add(1, Ordering::AcqRel);
+                        }),
+                    );
+                },
+                |frame| {
+                    if frame.cancelled {
+                        RacePoll::Cancelled
+                    } else {
+                        RacePoll::Pending
+                    }
+                },
+            ));
+        }
+    }
+    let (idx, val) = race_tasks(&pool, Some(monotonic_now_ns() + 2_000_000_000), branches)
+        .expect("race winner");
+    assert_eq!((idx, val), (2, 42));
+    assert_eq!(loser_cleaned.load(Ordering::Acquire), 3);
+    assert_eq!(pool.stats().live, 0);
+
+    // Deadline expiry cancels every branch and returns TimedOut.
+    let timeout_cleaned = Arc::new(AtomicUsize::new(0));
+    let tc1 = Arc::clone(&timeout_cleaned);
+    let tc2 = Arc::clone(&timeout_cleaned);
+    let err = race_tasks::<u64>(
+        &pool,
+        Some(monotonic_now_ns() + 25_000_000),
+        vec![
+            RaceBranch::with_setup(
+                0,
+                move |f| f.register_on_cancel(1, "t1", Box::new(move |_| { tc1.fetch_add(1, Ordering::AcqRel); })),
+                |f| if f.cancelled { RacePoll::Cancelled } else { RacePoll::Pending },
+            ),
+            RaceBranch::with_setup(
+                0,
+                move |f| f.register_on_cancel(1, "t2", Box::new(move |_| { tc2.fetch_add(1, Ordering::AcqRel); })),
+                |f| if f.cancelled { RacePoll::Cancelled } else { RacePoll::Pending },
+            ),
+        ],
+    )
+    .expect_err("must time out");
+    assert_eq!(err, TaskError::TimedOut);
+    assert_eq!(timeout_cleaned.load(Ordering::Acquire), 2);
+    assert_eq!(pool.stats().live, 0);
+
+    // Virtual deadline in Deterministic mode.
+    let dpool = TaskPool::new(ScheduleMode::Deterministic, None);
+    let dscope = dpool.scope();
+    let dclean = Arc::new(AtomicBool::new(false));
+    let dc = Arc::clone(&dclean);
+    let res = run_with_deadline(&dscope, 100, |child| {
+        child.spawn(
+            0,
+            move |f| f.register_on_cancel(1, "vt", Box::new(move |_| dc.store(true, Ordering::Release))),
+            Box::new(|f| if f.cancelled { TaskPoll::Cancelled } else { TaskPoll::Pending }),
+        );
+        dpool.fire_expired_timers(100);
+        Ok(())
+    });
+    assert_eq!(res, Err(TaskError::TimedOut));
+    assert!(dclean.load(Ordering::Acquire));
+}
+
+#[test]
+fn select_handles_ready_wait_rendezvous_close_cancel_and_timeout() {
+    let pool = TaskPool::new(ScheduleMode::WorkStealing { threads: 2 }, None);
+    let c0: Arc<Chan<u64>> = Chan::new(2, "c0").unwrap();
+    let c1: Arc<Chan<u64>> = Chan::new(2, "c1").unwrap();
+
+    // Deterministic tie-break: lowest index wins when both ready.
+    assert!(matches!(c0.try_send_owned(10), SendOwnedResult::Ok));
+    assert!(matches!(c1.try_send_owned(20), SendOwnedResult::Ok));
+    assert_eq!(select_recv(&[Arc::clone(&c0), Arc::clone(&c1)], None, None), SelectOutcome::Ready(0, 10));
+    assert_eq!(select_recv(&[Arc::clone(&c0), Arc::clone(&c1)], None, None), SelectOutcome::Ready(1, 20));
+
+    // Closed channel is skipped while sibling stays open.
+    c0.close(None);
+    let c1_send = Arc::clone(&c1);
+    let h = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        let _ = c1_send.try_send_owned(99);
+    });
+    assert_eq!(select_recv(&[Arc::clone(&c0), Arc::clone(&c1)], Some(monotonic_now_ns() + 2_000_000_000), None), SelectOutcome::Ready(1, 99));
+    h.join().unwrap();
+
+    // All closed returns AllClosed.
+    c1.close(None);
+    assert_eq!(select_recv(&[Arc::clone(&c0), Arc::clone(&c1)], None, None), SelectOutcome::AllClosed);
+
+    // Timeout and cancel token.
+    let c2: Arc<Chan<u64>> = Chan::new(1, "c2").unwrap();
+    assert_eq!(
+        select_recv(&[Arc::clone(&c2)], Some(monotonic_now_ns() + 20_000_000), None),
+        SelectOutcome::TimedOut
+    );
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_t = Arc::clone(&cancel);
+    let ch_wake = Arc::clone(&c2);
+    let ht = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        cancel_t.store(true, Ordering::Release);
+        ch_wake.close(None);
+    });
+    let out = select_recv(&[Arc::clone(&c2)], Some(monotonic_now_ns() + 2_000_000_000), Some(&cancel));
+    ht.join().unwrap();
+    assert!(matches!(out, SelectOutcome::Cancelled | SelectOutcome::AllClosed));
+
+    // Rendezvous sender arriving mid-wait wakes select_recv immediately.
+    let rdv: Arc<Chan<u64>> =
+        Chan::rendezvous_with_runtime("rdv", pool.wake_callback(), Some(pool.ctx().wait_graph()), None, None);
+    let rdv_s = Arc::clone(&rdv);
+    let mut sscope = pool.scope();
+    sscope.spawn(
+        0,
+        |_| {},
+        Box::new(move |f| match f.state_tag {
+            0 => {
+                match rdv_s.poll_send_wait(f.id, 777, None, 0, f.cancelled) {
+                    SendWaitState::Ok => TaskPoll::Completed,
+                    SendWaitState::Pending => {
+                        f.state_tag = 1;
+                        TaskPoll::Pending
+                    }
+                    _ => TaskPoll::Cancelled,
+                }
+            }
+            _ => TaskPoll::Completed,
+        }),
+    );
+    let got = select_recv(&[Arc::clone(&rdv)], Some(monotonic_now_ns() + 2_000_000_000), None);
+    sscope.join_all().expect("rdv sender done");
+    assert_eq!(got, SelectOutcome::Ready(0, 777));
+
+    // Heterogeneous SelectSet across Chan<u64> and Chan<String>.
+    let ci: Arc<Chan<u64>> = Chan::new(1, "ci").unwrap();
+    let cs: Arc<Chan<String>> = Chan::new(1, "cs").unwrap();
+    let _ = cs.try_send_owned("hello".into());
+    let mut got_i = None;
+    let mut got_s = None;
+    let sr = SelectSet::new()
+        .on_recv(&ci, |v| got_i = Some(v))
+        .on_recv(&cs, |s| got_s = Some(s))
+        .wait(Some(monotonic_now_ns() + 1_000_000_000), None);
+    assert_eq!(sr, SelectResult::Ready(1));
+    assert_eq!(got_i, None);
+    assert_eq!(got_s.as_deref(), Some("hello"));
+}
+
+#[test]
+fn bounded_crawler_streaming_build_graph_and_actor() {
+    let pool = TaskPool::new(ScheduleMode::WorkStealing { threads: 4 }, None);
+
+    // 1. Bounded crawler against local cyclic graph fixture.
+    let graph: BTreeMap<usize, Vec<usize>> = BTreeMap::from([
+        (0, vec![1, 2]),
+        (1, vec![2, 3]),
+        (2, vec![0, 4]),
+        (3, vec![4, 5]),
+        (4, vec![5, 1]),
+        (5, vec![]),
+    ]);
+    let visited = Arc::new(Mutex::new(BTreeSet::from([0usize])));
+    let mut frontier = vec![0usize];
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let scope = pool.scope();
+    while !frontier.is_empty() {
+        let g = graph.clone();
+        let a = Arc::clone(&active);
+        let p = Arc::clone(&peak);
+        let batches = par_map_scoped(&scope, 2, Some(monotonic_now_ns() + 2_000_000_000), frontier, move |_, node, _| {
+            let cur = a.fetch_add(1, Ordering::AcqRel) + 1;
+            p.fetch_max(cur, Ordering::AcqRel);
+            let out = g.get(&node).cloned().unwrap_or_default();
+            a.fetch_sub(1, Ordering::AcqRel);
+            Ok(out)
+        })
+        .expect("crawler wave ok");
+        let mut next = Vec::new();
+        let mut vis = visited.lock().unwrap();
+        for edges in batches {
+            for target in edges {
+                if vis.insert(target) {
+                    next.push(target);
+                }
+            }
+        }
+        frontier = next;
+    }
+    assert_eq!(visited.lock().unwrap().len(), 6);
+    assert!(peak.load(Ordering::Acquire) <= 2, "exceeded max_in_flight=2");
+    drop(scope);
+
+    // 2. Streaming build graph pipeline: source -> compile -> link -> artifact sink.
+    let mut pscope = pool.scope();
+    let ch_src = Chan::with_runtime(2, "src", pool.wake_callback(), Some(pool.ctx().wait_graph()), None).unwrap();
+    let ch_obj = Chan::with_runtime(2, "obj", pool.wake_callback(), Some(pool.ctx().wait_graph()), None).unwrap();
+    let ch_bin = Chan::with_runtime(2, "bin", pool.wake_callback(), Some(pool.ctx().wait_graph()), None).unwrap();
+    let mut idx = 0u64;
+    spawn_producer(&pscope, Arc::clone(&ch_src), move |_| {
+        if idx < 100 {
+            idx += 1;
+            Some(idx)
+        } else {
+            None
+        }
+    });
+    pipe_stage(&pscope, Arc::clone(&ch_src), Arc::clone(&ch_obj), |unit| Ok(unit * 3));
+    pipe_stage(&pscope, Arc::clone(&ch_obj), Arc::clone(&ch_bin), |obj| Ok(obj + 7));
+    let mut collected = Vec::new();
+    loop {
+        match select_recv(&[Arc::clone(&ch_bin)], Some(monotonic_now_ns() + 2_000_000_000), None) {
+            SelectOutcome::Ready(0, v) => collected.push(v),
+            SelectOutcome::AllClosed => break,
+            other => panic!("unexpected build graph outcome: {other:?}"),
+        }
+    }
+    pscope.join_all().expect("build graph clean shutdown");
+    let expected: Vec<u64> = (1..=100u64).map(|u| u * 3 + 7).collect();
+    assert_eq!(collected, expected);
+    drop(pscope);
+
+    // 3. Structured actor with bounded mailbox backpressure, FIFO order, and once-only on_stop.
+    let mut ascope = pool.scope();
+    let stopped = Arc::new(Mutex::new(None));
+    let stopped_c = Arc::clone(&stopped);
+    let actor = spawn_actor(
+        &ascope,
+        2,
+        Vec::<u64>::new(),
+        |state, msg| {
+            state.push(msg);
+            Ok(())
+        },
+        move |final_state| {
+            *stopped_c.lock().unwrap() = Some(final_state);
+        },
+    )
+    .expect("spawn actor");
+    for i in 1..=20u64 {
+        let mut msg = i;
+        loop {
+            match actor.try_send(msg) {
+                SendOwnedResult::Ok => break,
+                SendOwnedResult::Full(back) => {
+                    msg = back;
+                    std::thread::yield_now();
+                }
+                SendOwnedResult::Closed(_) => panic!("actor closed early"),
+            }
+        }
+    }
+    actor.close();
+    ascope.join_all().expect("actor clean drain");
+    assert_eq!(stopped.lock().unwrap().clone(), Some((1..=20u64).collect()));
+    assert_eq!(pool.stats().live, 0);
+}
+
+#[test]
+fn par_for_disjoint_and_par_map_match_serial() {
+    let mut data: Vec<u64> = (0..4099u64).collect();
+    let mut serial = data.clone();
+    for (i, v) in serial.iter_mut().enumerate() {
+        *v = (*v).wrapping_mul(2654435761) ^ (i as u64);
+    }
+    for threads in [1usize, 2, 4, 8] {
+        let mut got = data.clone();
+        par_for_disjoint(threads, &mut got, 128, |start, chunk| {
+            for (off, v) in chunk.iter_mut().enumerate() {
+                *v = (*v).wrapping_mul(2654435761) ^ ((start + off) as u64);
+            }
+        });
+        assert_eq!(got, serial, "par_for_disjoint mismatch on threads={threads}");
+
+        let mapped = par_map(threads, &data, 128, |i, &x| x.wrapping_mul(2654435761) ^ (i as u64));
+        assert_eq!(mapped, serial, "par_map mismatch on threads={threads}");
+    }
+    data.clear();
+    par_for_disjoint(4, &mut data, 0, |_, _| panic!("must not run"));
+    assert!(par_map(4, &data, 0, |_, &x| x).is_empty());
+}

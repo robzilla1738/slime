@@ -70,7 +70,9 @@ pub fn verify_module_reusing(
                     ));
                 }
             } else if is_view_struct {
-                if contains_mut_borrow(module, &f.ty) {
+                let allowed_par_slice = matches!(&f.ty, Type::Slice { mutable: true, elem } if !contains_borrow(module, elem))
+                    && is_par_disjoint_env(module, s.id);
+                if contains_mut_borrow(module, &f.ty) && !allowed_par_slice {
                     diags.push(MirDiagnostic::error(
                         "E_BORROW_ESCAPE",
                         format!(
@@ -454,6 +456,142 @@ fn contains_mut_borrow(module: &Module, ty: &Type) -> bool {
         }
     }
     false
+}
+
+fn is_par_disjoint_env(module: &Module, sid: StructId) -> bool {
+    use crate::ir::MirIntrinsic;
+    let ty_mentions = |ty: &Type| {
+        let mut seen = HashSet::new();
+        fn walk(module: &Module, ty: &Type, target: StructId, seen: &mut HashSet<StructId>) -> bool {
+            match ty {
+                Type::Struct(id) if *id == target => true,
+                Type::Struct(id) => {
+                    if !seen.insert(*id) {
+                        return false;
+                    }
+                    module.structs.get(id.index()).is_some_and(|s| {
+                        s.fields.iter().any(|f| walk(module, &f.ty, target, seen))
+                    })
+                }
+                Type::Enum(id) => module.enums.get(id.index()).is_some_and(|e| {
+                    e.variants.iter().any(|v| v.payload.iter().any(|t| walk(module, t, target, seen)))
+                }),
+                Type::Tuple(ts) => ts.iter().any(|t| walk(module, t, target, seen)),
+                Type::Array(inner, _) | Type::Slice { elem: inner, .. } | Type::Ref { inner, .. } => {
+                    walk(module, inner, target, seen)
+                }
+                _ => false,
+            }
+        }
+        walk(module, ty, sid, &mut seen)
+    };
+
+    // Never stored inside any user struct, enum, or table.
+    if module.structs.iter().any(|s| s.id != sid && s.fields.iter().any(|f| ty_mentions(&f.ty))) {
+        return false;
+    }
+    if module.enums.iter().any(|e| e.variants.iter().any(|v| v.payload.iter().any(ty_mentions))) {
+        return false;
+    }
+    if module.table_types.iter().any(|t| ty_mentions(&t.elem_ty)) {
+        return false;
+    }
+
+    let map_leaves: HashSet<FuncId> = module
+        .functions
+        .iter()
+        .filter_map(|f| match f.intrinsic {
+            Some(MirIntrinsic::ParForReduce { map_leaf, .. }) => Some(map_leaf),
+            _ => None,
+        })
+        .collect();
+    if map_leaves.is_empty() {
+        return false;
+    }
+
+    let mut get_fids = HashSet::new();
+    let mut new_count = 0usize;
+    for f in &module.functions {
+        match &f.intrinsic {
+            Some(MirIntrinsic::SharedNew { inner_ty: Type::Struct(id), .. }) if *id == sid => {
+                new_count += 1;
+            }
+            Some(MirIntrinsic::SharedGet { inner_ty: Type::Struct(id), .. }) if *id == sid => {
+                get_fids.insert(f.id);
+            }
+            Some(MirIntrinsic::SharedDrop { inner_ty: Type::Struct(id), drop_fn: None, .. })
+                if *id == sid => {}
+            _ => {
+                if ty_mentions(&f.ret_ty)
+                    || f.locals.iter().take(f.param_count).any(|l| ty_mentions(&l.ty))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    if new_count == 0 || get_fids.is_empty() {
+        return false;
+    }
+
+    // Neither `SharedGet` nor `map_leaf` may be exported as an entry point or referenced
+    // anywhere outside `ParForReduce` leaf workers (preventing indirect-call smuggling).
+    if module
+        .entry_points
+        .iter()
+        .any(|ep| get_fids.contains(ep) || map_leaves.contains(ep))
+    {
+        return false;
+    }
+    let op_escapes = |op: &Operand| match op {
+        Operand::FuncRef(fid) => get_fids.contains(fid) || map_leaves.contains(fid),
+        _ => false,
+    };
+    let rv_escapes = |rv: &Rvalue| match rv {
+        Rvalue::Use(op) | Rvalue::UnaryOp { operand: op, .. } | Rvalue::Cast { operand: op, .. } => op_escapes(op),
+        Rvalue::BinaryOp { lhs, rhs, .. } => op_escapes(lhs) || op_escapes(rhs),
+        Rvalue::Aggregate { operands, .. } => operands.iter().any(op_escapes),
+        Rvalue::TableInsert { value, .. }
+        | Rvalue::TableTryInsert { value, .. }
+        | Rvalue::ColumnsTryPush { value, .. } => op_escapes(value),
+        _ => false,
+    };
+    for f in &module.functions {
+        if map_leaves.contains(&f.id) {
+            continue;
+        }
+        for bb in &f.blocks {
+            for stmt in &bb.stmts {
+                let bad = match stmt {
+                    Statement::Assign { rvalue, .. } => rv_escapes(rvalue),
+                    Statement::WriteGlobal { value, .. }
+                    | Statement::TableSet { value, .. }
+                    | Statement::TableSetAt { value, .. }
+                    | Statement::ColumnsPush { value, .. }
+                    | Statement::ColumnsSetAt { value, .. } => op_escapes(value),
+                    Statement::TableRetainMut { extra_args, .. }
+                    | Statement::TablePairMut { extra_args, .. }
+                    | Statement::TableForEachPairMut { extra_args, .. }
+                    | Statement::ColumnsRetainMut { extra_args, .. }
+                    | Statement::ColumnsWithAt { extra_args, .. } => extra_args.iter().any(op_escapes),
+                    Statement::CapabilityCall { args, .. } => args.iter().any(op_escapes),
+                    _ => false,
+                };
+                if bad {
+                    return false;
+                }
+            }
+            let bad_term = match &bb.terminator {
+                Terminator::Call { callee, args, .. } => op_escapes(callee) || args.iter().any(op_escapes),
+                Terminator::Return { value, .. } => op_escapes(value),
+                _ => false,
+            };
+            if bad_term {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn is_synth_option_or_result_enum(e: &crate::types::EnumDef) -> bool {
