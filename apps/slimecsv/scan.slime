@@ -21,6 +21,9 @@ struct State {
     table: Table,
     writer: Writer,
     status: i32,
+    err_pos: usize,
+    base_offset: u64,
+    row_num: u64,
 }
 
 // The argument is NUL-terminated. CSV fields have already lost their
@@ -195,7 +198,11 @@ fn consume(data: [u8], eof: bool, mut s: State, mut out: [u8]) -> usize {
     while base < data.len() || (eof && base == data.len() && row < base) {
         let mut lines = 0u64
         let mut bits = 0u64
-        if !delimiters(data, base, eof, mut quoted, mut lines, mut bits) { s.status = 4; return row }
+        if !delimiters(data, base, eof, mut quoted, mut lines, mut bits) {
+            s.status = 4
+            s.err_pos = base
+            return row
+        }
         while bits != 0u64 {
             // Split the block at its first record boundary. If it has none,
             // take all the remaining commas and carry the partial row.
@@ -230,15 +237,16 @@ fn consume(data: [u8], eof: bool, mut s: State, mut out: [u8]) -> usize {
                 if (s.query.key != 0usize && s.key == 0usize) || (s.query.value != 0usize && s.value == 0usize) {
                     s.status = 3
                 }
-                if s.status != 0 { return row }
+                if s.status != 0 { s.err_pos = row; return row }
                 s.width = width
                 if s.query.predicate != 0usize { emit_row(mut s.writer, mut out, data[row..end]) }
             } else {
-                if width != s.width { s.status = 4; return row }
+                s.row_num += 1u64
+                if width != s.width { s.status = 4; s.err_pos = row; return row }
                 if s.key == 0usize && s.value == 0usize { s.count += 1i64 }
                 else {
                     accept(mut s, data, row, end, key, value, mut out)
-                    if s.status != 0 { return row }
+                    if s.status != 0 { s.err_pos = row; return row }
                 }
             }
             row = field
@@ -246,7 +254,7 @@ fn consume(data: [u8], eof: bool, mut s: State, mut out: [u8]) -> usize {
         }
         base += 64usize
     }
-    if eof && quoted { s.status = 4 }
+    if eof && quoted { s.status = 4; s.err_pos = row }
     if row > data.len() { return data.len() }
     row
 }

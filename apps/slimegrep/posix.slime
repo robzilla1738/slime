@@ -1,0 +1,60 @@
+// Extra POSIX signal, errno, and pipe helpers kept outside native.slime so
+// editor_identity tests against native.slime stay byte-exact.
+extern "c" fn signal(signum: i32, handler: usize) -> usize
+extern "c" fn kill(pid: i32, sig: i32) -> i32
+
+const SIGPIPE: i32 = 13
+const SIGTERM: i32 = 15
+const SIG_IGN: usize = 1usize
+const ERR_EINTR: i32 = 4
+const ERR_EPIPE: i32 = 32
+const STATUS_EPIPE: i32 = 3
+
+fn ignore_sigpipe() {
+    let _prev = signal(SIGPIPE, SIG_IGN)
+}
+
+fn last_errno() -> i32 {
+    let addr = error_address()
+    slime_peek8(addr).to_i32() |
+        (slime_peek8(addr + 1usize).to_i32() << 8u32) |
+        (slime_peek8(addr + 2usize).to_i32() << 16u32) |
+        (slime_peek8(addr + 3usize).to_i32() << 24u32)
+}
+
+fn read_retry(fd: i32, addr: usize, size: usize) -> i64 {
+    loop {
+        let n = read(fd, addr, size)
+        if n < 0i64 && last_errno() == ERR_EINTR { continue }
+        return n
+    }
+}
+
+// Returns 0 on success, STATUS_EPIPE on broken pipe, 2 on other write error.
+fn send_checked(fd: i32, data: [u8]) -> i32 {
+    let mut pos = 0usize
+    while pos < data.len() {
+        let n = write(fd, slime_slice_address(data) + pos, data.len() - pos)
+        if n < 0i64 {
+            let err = last_errno()
+            if err == ERR_EINTR { continue }
+            if err == ERR_EPIPE { return STATUS_EPIPE }
+            return 2
+        }
+        if n == 0i64 { return 2 }
+        pos += n.to_usize()
+    }
+    0
+}
+
+fn fail_msg(message: str, path: [u8]) -> i32 {
+    let _a = send_checked(2, message.as_bytes())
+    let _b = send_checked(2, path)
+    let _c = send_checked(2, [10u8])
+    2
+}
+
+fn err_line(message: str) -> i32 {
+    let _a = send_checked(2, message.as_bytes())
+    2
+}

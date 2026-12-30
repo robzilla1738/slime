@@ -4,39 +4,53 @@ Filter JSON arrays and streams of JSON records with a small, native command-line
 
 ## Build and try it
 
-Use the compiler in this checkout. Tested on Apple silicon macOS and x86-64 Linux. The compiler includes the native byte comparisons used by the scanner.
+Use the compiler in this checkout. Tested on Apple silicon macOS and x86-64 Linux.
 
-```fish
+```sh
 cargo build --release --locked -p slime-cli
 bash apps/slimejq/build.sh
-set sj target/slimejq/bin/slimejq
-echo '[{"name":"oak","price":3},{"name":"elm","price":9}]' | $sj -r '.[] | select(.price >= 5) | .name'
-printf '%s\n' '{"id":4,"level":"warn"}' '{"id":5,"level":"info"}' | $sj -c 'select(.level == "warn") | {event: .id, level}'
+sj=target/slimejq/bin/slimejq
+echo '[{"name":"oak","price":3},{"name":"elm","price":9}]' | "$sj" -r '.[] | select(.price >= 5) | .name'
+printf '%s\n' '{"id":4,"level":"warn"}' '{"id":5,"level":"info"}' | "$sj" -c 'select(.level == "warn") | {event: .id, level}'
 python3 -B apps/slimejq/test.py
 ```
 
-The examples print `elm` and `{"event":4,"level":"warn"}`. Tests use jq as an independent reference. The program runs without jq. By default the build tunes the binary for this computer. Set `CPU=x86-64-v3` on a compatible Linux host to match the benchmark.
+Set `CPU=x86-64-v3` on a compatible Linux host to match the benchmark.
 
 ## Filter language
 
-`slimejq [-cr] [--] FILTER [FILE|-]` reads one file or standard input. It prints each result with two-space indentation by default. Use `-c` for compact output or `-r` to print string results without quotes. These flags can be combined.
+`slimejq [-cren] [--] FILTER [FILE|- ...]` reads zero or more files (defaulting to stdin; `-` reads stdin) and prints each result with two-space indentation by default.
 
-The supported pipeline has three optional steps in order. Supply at least one, with a pipe between steps.
+- `-c` emits compact single-line JSON.
+- `-r` prints top-level string results without quotes (raw bytes, including decoded `\u0000`).
+- `-e` sets exit status from the last output (`1` if `false` or `null`, `4` if no outputs were produced, `0` otherwise); input/filter errors take precedence.
+- `-n` evaluates the filter against a single `null` value without reading input (rejects file operands with exit `2`).
+- `--help` prints usage and exits `0`. `--version` prints `slimejq 0.1.0` and exits `0`.
+- Flags may be combined (e.g., `-cr`, `-cer`).
+
+The supported pipeline has three optional steps in order (supply at least one, separated by `|`):
 
 | Step | Example | Effect |
-|---|---|---|
-| Iterate | `.[]` | Read one array element or object value at a time |
-| Filter | `select(.total > 0)` | Compare a top-level field with a JSON scalar using `==`, `!=`, `<`, `<=`, `>` or `>=` |
-| Project | `.`, `.name`, `{name, cost: .total}` | Return the input, one field or an object with up to 16 distinct output labels |
+| --- | --- | --- |
+| Iterate | `.[]` | Stream one array element or object value at a time |
+| Filter | `select(.total > 0)` | Compare a top-level field with a JSON scalar using `==`, `!=`, `<`, `<=`, `>`, or `>=` |
+| Project | `.`, `.name`, `{name, cost: .total}` | Return the input, one field, or an object with up to 16 distinct output labels (no trailing comma) |
 
-Field names in filters are ASCII identifiers. Missing fields read as null. Escaped input keys and string values are decoded. Field lookup takes the last occurrence of a repeated key. Whole values preserve duplicate members and number spelling, so formatting may differ from jq. Decimal comparisons use the input digits directly. Query strings must fit in 8,191 bytes. Nested paths, arithmetic, arbitrary jq programs, additional jq flags and multiple file operands are outside this subset.
+Field names in filters are ASCII identifiers. Missing fields read as `null`. Escaped input keys and string values are decoded. Field lookup takes the last occurrence of a repeated key. Whole values preserve duplicate members and number spelling, so formatting may differ from `jq`. Decimal comparisons use the input digits directly. Query strings must fit in 8,191 bytes (longer filters exit `3` with a diagnostic). Nested paths, arithmetic, arbitrary `jq` programs, and additional `jq` flags are outside this subset.
 
-The reader uses a 256 KiB buffer and keeps partial values between reads. It grows up to 64 MiB for an individual buffered value, including its delimiter and any trailing whitespace needed to finish parsing. Use `.[]` on larger arrays so each element can be processed independently. Nested values are limited to 128 recursive levels. A stream can produce results before a later record fails. The CLI returns 0 on success, 2 on usage or I/O errors, 3 on filter errors, 4 on malformed or oversized input and 5 on an incompatible input type.
+### Streaming, pipes, diagnostics, and exits
+
+- The reader uses a 256 KiB buffer (and a 64 KiB output buffer) and keeps partial values between reads. It grows up to 64 MiB only for an individual buffered value. Use `.[]` on larger arrays so elements stream in constant memory.
+- Nested values are limited to 128 recursive levels. A stream can emit earlier committed results before a later record fails.
+- `SIGPIPE` is ignored; broken stdout (`EPIPE`) exits `0` with no stderr. `EINTR` is retried on `read`/`write`. Slow downstream pipes apply kernel backpressure while userspace buffers stay bounded.
+- Parse and type diagnostics report exact global byte offset and 1-based line/column (computed with `std.json.json_locate_offset` on the failing window).
+- Exit codes: `0` success (or broken pipe), `1` falsy last output (`-e`), `2` usage or I/O error, `3` filter error, `4` malformed/oversized JSON (or empty output with `-e`), `5` incompatible input type.
 
 ## Implementation
 
-- [query.slime](query.slime) parses the filter once and assigns a slot to each unique key.
-- [json.slime](json.slime) validates values, including fields the query skips. It stores requested fields as spans into the read buffer. For repeated object layouts it checks the exact bytes of each cached short key including its closing quote. A miss falls back to ordinary key lookup.
-- [numbers.slime](numbers.slime) scans small unsigned integers a word at a time. Signed numbers, fractions and exponents use the full decimal parser.
-- [render.slime](render.slime) emits results through a 64 KiB buffer. [main.slime](main.slime) handles CLI options, input windows and iteration.
-- [native.slime](native.slime) declares the trusted OS and memory boundary. Raw addresses must stay within the lifetime and bounds of their buffers. The compiler provides checked unaligned loads and 32-byte equality and less-than masks. The app uses POSIX file calls and memory copying. No other language implements the JSON processing.
+- Uses ordinary Slime standard library modules `std.utf8.{validate_utf8_slice, unescape_json_bytes}` for UTF-8 and JSON escape decoding and `std.json.{json_locate_offset}` for error locations.
+- [query.slime](query.slime) compiles the filter once (rejecting trailing commas such as `{a,}`).
+- [json.slime](json.slime) validates every value (including skipped fields) and caches short key layouts safely.
+- [numbers.slime](numbers.slime) scans small unsigned integers a word at a time and compares arbitrary decimals directly from digits.
+- [render.slime](render.slime) writes through a 64 KiB buffer and tracks `-e` falsy state. [main.slime](main.slime) handles CLI flags, multiple files, streaming windows, and error reporting.
+- [native.slime](native.slime), [linux.slime](linux.slime), and [darwin.slime](darwin.slime) declare the minimal POSIX I/O, `signal`, `errno`, and checked SIMD intrinsic boundary.

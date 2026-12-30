@@ -1,39 +1,10 @@
-fn pump(fd: i32, mut buf: [u8], initial: usize, mut s: State, mut out: [u8]) -> bool {
-    let mut held = initial
-    let base = slime_mut_address(mut buf)
-    while held < buf.len() {
-        let n = read(fd, base + held, buf.len() - held)
-        if n < 0i64 { s.status = 2; return true }
-        let size = held + n.to_usize()
-        let used = consume(buf[0usize..size], n == 0i64, mut s, mut out)
-        if n == 0i64 || s.status != 0 { return true }
-        held = size - used
-        if held > 0usize && used > 0usize { let _slide = memmove(base, base + used, held) }
-    }
-    false
-}
-
-fn process(fd: i32, query: Query) -> i32 {
-    let mut buf = [0u8; 262144]
-    let mut out = [0u8; 65536]
-    let table = Table { slots: Vec.<usize>.new(), groups: Vec.<Group>.new(), keys: Vec.<u8>.new() }
-    let mut s = State { query, width: 0usize, key: 0usize, value: 0usize, count: 0i64,
-        total: 0i64, table, writer: Writer { used: 0usize }, status: 0 }
-    if !pump(fd, mut buf, 0usize, mut s, mut out) {
-        let mut large = Vec.<u8>.new()
-        for i in 0usize..buf.len() { large.push(buf[i]) }
-        loop {
-            let held = large.len()
-            if held >= 67108864usize { return error("slimecsv: record exceeds 64 MiB buffer\n", 4) }
-            for i in 0usize..held { large.push(0u8) }
-            if pump(fd, mut large, held, mut s, mut out) { break }
-        }
-    }
+fn report_status(mut s: State, query: Query, data: [u8], size: usize, mut out: [u8]) -> i32 {
+    if query.predicate != 0usize { flush(mut s.writer, out) }
     if s.status == 2 { return error("slimecsv: input read failed\n", 2) }
-    if s.status == 3 { return error("slimecsv: missing or ambiguous column\n", 3) }
-    if s.status == 4 { return error("slimecsv: invalid quoting, line ending or field count\n", 4) }
-    if s.status == 5 { return error("slimecsv: expected a signed 64-bit integer\n", 5) }
-    if s.status == 6 { return error("slimecsv: sum overflows a signed 64-bit integer\n", 5) }
+    if s.status == 3 { return error_located("slimecsv: missing or ambiguous column", data[0usize..size], s.err_pos, s.base_offset, s.row_num, 3) }
+    if s.status == 4 { return error_located("slimecsv: invalid quoting, line ending or field count", data[0usize..size], s.err_pos, s.base_offset, s.row_num, 4) }
+    if s.status == 5 { return error_located("slimecsv: expected a signed 64-bit integer", data[0usize..size], s.err_pos, s.base_offset, s.row_num, 5) }
+    if s.status == 6 { return error_located("slimecsv: sum overflows a signed 64-bit integer", data[0usize..size], s.err_pos, s.base_offset, s.row_num, 5) }
     if s.width == 0usize { return error("slimecsv: missing header\n", 4) }
     if query.predicate == 0usize {
         if s.key != 0usize { emit_groups(s.table, s.value != 0usize, mut s.writer, mut out) }
@@ -47,34 +18,96 @@ fn process(fd: i32, query: Query) -> i32 {
     0
 }
 
+fn pump(fd: i32, mut buf: [u8], initial: usize, mut s: State, query: Query, mut out: [u8]) -> i32 {
+    let mut held = initial
+    let base = slime_mut_address(mut buf)
+    while held < buf.len() {
+        let n = read_retry(fd, base + held, buf.len() - held)
+        if n < 0i64 {
+            s.status = 2
+            return report_status(mut s, query, buf, held, mut out)
+        }
+        let size = held + n.to_usize()
+        let used = consume(buf[0usize..size], n == 0i64, mut s, mut out)
+        if n == 0i64 || s.status != 0 {
+            return report_status(mut s, query, buf, size, mut out)
+        }
+        s.base_offset += used.to_u64()
+        held = size - used
+        if held > 0usize && used > 0usize { let _slide = memmove(base, base + used, held) }
+    }
+    -1
+}
+
+fn process(fd: i32, query: Query) -> i32 {
+    let mut buf = [0u8; 262144]
+    let mut out = [0u8; 65536]
+    let table = Table { slots: Vec.<usize>.new(), groups: Vec.<Group>.new(), keys: Vec.<u8>.new() }
+    let mut s = State {
+        query, width: 0usize, key: 0usize, value: 0usize, count: 0i64,
+        total: 0i64, table, writer: Writer { used: 0usize }, status: 0,
+        err_pos: 0usize, base_offset: 0u64, row_num: 0u64,
+    }
+    let code = pump(fd, mut buf, 0usize, mut s, query, mut out)
+    if code >= 0 { return code }
+    let mut large = Vec.<u8>.new()
+    for i in 0usize..buf.len() { large.push(buf[i]) }
+    loop {
+        let held = large.len()
+        if held >= 67108864usize {
+            if query.predicate != 0usize { flush(mut s.writer, out) }
+            return error("slimecsv: record exceeds 64 MiB buffer\n", 4)
+        }
+        for i in 0usize..held { large.push(0u8) }
+        let rc = pump(fd, mut large, held, mut s, query, mut out)
+        if rc >= 0 { return rc }
+    }
+}
+
 fn usage() -> i32 {
-    error("usage: slimecsv count | filter COLUMN TEXT | sum COLUMN | group KEY | group-sum KEY COLUMN  [FILE|-]\n", 2)
+    error("usage: slimecsv count | filter COLUMN TEXT | sum COLUMN | group KEY | group-sum KEY COLUMN  [--] [FILE|-]\n", 2)
+}
+
+fn print_help() -> i32 {
+    send(1, "slimecsv reads a CSV with a header from FILE or standard input.\n  slimecsv count [--] [FILE|-]\n  slimecsv filter COLUMN TEXT [--] [FILE|-]\n  slimecsv sum COLUMN [--] [FILE|-]\n  slimecsv group KEY [--] [FILE|-]\n  slimecsv group-sum KEY COLUMN [--] [FILE|-]\n  slimecsv --version\nFilters compare exact text. Sums use signed 64-bit integers.\nExit codes: 0 ok (or broken pipe), 2 usage/IO, 3 column, 4 CSV/limit, 5 numeric.\n".as_bytes())
+    0
 }
 
 fn main(argc: i32, argv: usize) -> i32 {
+    ignore_sigpipe()
     if argc < 2 { return usage() }
     let cmd = argument(argv, 1)
-    if matches("--help".as_bytes(), cmd) {
-        send(1, "slimecsv reads a CSV with a header from FILE or standard input.\n  slimecsv count [FILE]\n  slimecsv filter COLUMN TEXT [FILE]\n  slimecsv sum COLUMN [FILE]\n  slimecsv group KEY [FILE]\n  slimecsv group-sum KEY COLUMN [FILE]\nFilters compare exact text. Sums use signed 64-bit integers.\n".as_bytes())
+    if matches("--help".as_bytes(), cmd) { return print_help() }
+    if matches("--version".as_bytes(), cmd) {
+        send(1, "slimecsv 0.1.0\n".as_bytes())
         return 0
     }
+    let is_filter = matches("filter".as_bytes(), cmd)
+    let is_group_sum = matches("group-sum".as_bytes(), cmd)
+    let is_sum = matches("sum".as_bytes(), cmd)
+    let is_group = matches("group".as_bytes(), cmd)
+    let is_count = matches("count".as_bytes(), cmd)
+    if !is_filter && !is_group_sum && !is_sum && !is_group && !is_count { return usage() }
+    if argc >= 3 && matches("--help".as_bytes(), argument(argv, 2)) { return print_help() }
     let mut query = Query { key: 0usize, value: 0usize, predicate: 0usize }
     let mut i = 2
-    if argc >= 4 && matches("filter".as_bytes(), cmd) {
+    if argc >= 4 && is_filter {
         query.key = argument(argv, 2)
         query.predicate = argument(argv, 3)
         i = 4
-    } else if argc >= 4 && matches("group-sum".as_bytes(), cmd) {
+    } else if argc >= 4 && is_group_sum {
         query.key = argument(argv, 2)
         query.value = argument(argv, 3)
         i = 4
-    } else if argc >= 3 && matches("sum".as_bytes(), cmd) {
+    } else if argc >= 3 && is_sum {
         query.value = argument(argv, 2)
         i = 3
-    } else if argc >= 3 && matches("group".as_bytes(), cmd) {
+    } else if argc >= 3 && is_group {
         query.key = argument(argv, 2)
         i = 3
-    } else if !matches("count".as_bytes(), cmd) { return usage() }
+    } else if !is_count { return usage() }
+    if i < argc && matches("--help".as_bytes(), argument(argv, i)) { return print_help() }
+    if i < argc && matches("--".as_bytes(), argument(argv, i)) { i += 1 }
     if argc > i + 1 { return usage() }
     let mut fd = 0
     if argc > i {

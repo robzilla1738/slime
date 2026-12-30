@@ -2,8 +2,15 @@ struct Stream {
     close_byte: u8,
     allow_empty: bool,
     status: i32,
+    err_pos: usize,
+    base_offset: u64,
     writer: Writer,
     row: Row,
+}
+
+fn looks_json_start(b: u8) -> bool {
+    b == 123u8 || b == 91u8 || b == 34u8 || b == 110u8 || b == 116u8 ||
+        b == 102u8 || b == 45u8 || num_digit(b)
 }
 
 // Commit each result only when its delimiter is known. A split token is
@@ -13,11 +20,35 @@ fn consume(data: [u8], eof: bool, q: [u8], plan: Plan, index: Lookup, mut stream
     loop {
         pos = skip_space(data, pos)
         if pos == data.len() {
-            if eof && stream.close_byte != 0u8 { stream.status = 4 }
+            if eof && stream.close_byte != 0u8 {
+                stream.status = 4
+                stream.err_pos = pos
+            }
             return pos
         }
         if plan.iterate && stream.close_byte == 0u8 {
             if data[pos] != 91u8 && data[pos] != 123u8 {
+                if !looks_json_start(data[pos]) {
+                    stream.err_pos = pos
+                    stream.status = 4
+                    return pos
+                }
+                let bad_end = value_end(data, pos, 0usize)
+                if bad_end == 0usize {
+                    if !eof { break }
+                    stream.err_pos = pos
+                    stream.status = 4
+                    return pos
+                }
+                if bad_end == data.len() && !eof && data[pos] != 34u8 {
+                    break
+                }
+                if bad_end < data.len() && !whitespace(data[bad_end]) && data[pos] != 34u8 {
+                    stream.err_pos = bad_end
+                    stream.status = 4
+                    return pos
+                }
+                stream.err_pos = pos
                 stream.status = 5
                 return pos
             }
@@ -34,12 +65,12 @@ fn consume(data: [u8], eof: bool, q: [u8], plan: Plan, index: Lookup, mut stream
         }
         let mut start = pos
         if stream.close_byte == 125u8 {
-            if data[pos] != 34u8 { stream.status = 4; return pos }
+            if data[pos] != 34u8 { stream.status = 4; stream.err_pos = pos; return pos }
             let name_end = string_end(data, pos)
             if name_end == 0usize { break }
             let colon = skip_space(data, name_end)
             if colon == data.len() { break }
-            if data[colon] != 58u8 { stream.status = 4; return pos }
+            if data[colon] != 58u8 { stream.status = 4; stream.err_pos = colon; return pos }
             start = skip_space(data, colon + 1usize)
             if start == data.len() { break }
         }
@@ -50,17 +81,19 @@ fn consume(data: [u8], eof: bool, q: [u8], plan: Plan, index: Lookup, mut stream
             let delim = skip_space(data, end)
             if delim == data.len() { break }
             if data[delim] == stream.close_byte { stream.close_byte = 0u8 }
-            else if data[delim] != 44u8 { stream.status = 4; return pos }
+            else if data[delim] != 44u8 { stream.status = 4; stream.err_pos = delim; return pos }
             stream.allow_empty = false
             next = delim + 1usize
         } else if end == data.len() {
             if !eof && (num_digit(data[start]) || data[start] == 45u8) { break }
         } else if !whitespace(data[end]) && data[start] != 123u8 && data[start] != 91u8 && data[start] != 34u8 {
             stream.status = 4
+            stream.err_pos = end
             return pos
         }
         if plan.count > 0usize && data[start] != 123u8 && data[start] != 110u8 {
             stream.status = 5
+            stream.err_pos = start
             return pos
         }
         if selected(data, q, plan, stream.row) {
@@ -68,59 +101,95 @@ fn consume(data: [u8], eof: bool, q: [u8], plan: Plan, index: Lookup, mut stream
         }
         pos = next
     }
-    if eof { stream.status = 4 }
+    if eof {
+        stream.status = 4
+        stream.err_pos = pos
+    }
     pos
 }
 
+fn report_stream_status(stream: Stream, buf: [u8], size: usize) -> i32 {
+    match stream.status {
+        0 => 0,
+        2 => error("slimejq: read failed\n", 2),
+        4 => error_located("slimejq: invalid or incomplete JSON", buf[0usize..size], stream.err_pos, stream.base_offset, 4),
+        _ => error_located("slimejq: input type is incompatible with this filter", buf[0usize..size], stream.err_pos, stream.base_offset, 5),
+    }
+}
+
 fn pump(fd: i32, mut buf: [u8], initial: usize, q: [u8], plan: Plan, index: Lookup,
-        mut stream: Stream, mut out: [u8]) -> bool {
+        mut stream: Stream, mut out: [u8]) -> i32 {
     let mut held = initial
     let base = slime_mut_address(mut buf)
     while held < buf.len() {
-        let n = read(fd, base + held, buf.len() - held)
-        if n < 0i64 { stream.status = 2; return true }
+        let n = read_retry(fd, base + held, buf.len() - held)
+        if n < 0i64 { stream.status = 2; return report_stream_status(stream, buf, held) }
         let size = held + n.to_usize()
         let used = consume(buf[0usize..size], n == 0i64, q, plan, index, mut stream, mut out)
-        if n == 0i64 || stream.status != 0 { return true }
+        if n == 0i64 || stream.status != 0 { return report_stream_status(stream, buf, size) }
+        stream.base_offset += used.to_u64()
         held = size - used
         if held > 0usize && used > 0usize { let _slide = memmove(base, base + used, held) }
     }
-    false
+    -1
 }
 
-fn process(fd: i32, q: [u8], plan: Plan, writer: Writer) -> i32 {
+fn process(fd: i32, q: [u8], plan: Plan, index: Lookup, mut writer: Writer, mut out: [u8]) -> i32 {
     let mut buf = [0u8; 262144]
-    let mut out = [0u8; 65536]
     let zero = Span { start: 0usize, end: 0usize }
     let blank = KeyHint { token: 0u64, mask: 0u64, size: 0usize, slot: 17usize }
-    let mut stream = Stream { close_byte: 0u8, allow_empty: false, status: 0, writer: writer, row: Row { values: [zero; 17], hints: [blank; 32] } }
-    let index = make_lookup(q, plan)
-    if !pump(fd, mut buf, 0usize, q, plan, index, mut stream, mut out) {
+    let mut stream = Stream {
+        close_byte: 0u8, allow_empty: false, status: 0, err_pos: 0usize,
+        base_offset: 0u64, writer: writer, row: Row { values: [zero; 17], hints: [blank; 32] },
+    }
+    let mut code = pump(fd, mut buf, 0usize, q, plan, index, mut stream, mut out)
+    if code < 0 {
         // Grow only if a single value spans the entire buffer.
         let mut large = Vec.<u8>.new()
         for i in 0usize..buf.len() { large.push(buf[i]) }
         loop {
             let held = large.len()
-            if held >= 67108864usize { return error("slimejq: invalid or oversized JSON value (64 MiB limit)\n", 4) }
+            if held >= 67108864usize {
+                writer = stream.writer
+                flush_best_effort(mut writer, out)
+                return error("slimejq: invalid or oversized JSON value (64 MiB limit)\n", 4)
+            }
             for i in 0usize..held { large.push(0u8) }
-            if pump(fd, mut large, held, q, plan, index, mut stream, mut out) { break }
+            code = pump(fd, mut large, held, q, plan, index, mut stream, mut out)
+            if code >= 0 { break }
         }
     }
-    flush(mut stream.writer, out)
-    match stream.status {
-        0 => 0,
-        2 => error("slimejq: read failed\n", 2),
-        4 => error("slimejq: invalid or incomplete JSON\n", 4),
-        _ => error("slimejq: input type is incompatible with this filter\n", 5),
+    writer = stream.writer
+    if code == 0 { flush(mut writer, out) }
+    else { flush_best_effort(mut writer, out) }
+    code
+}
+
+fn process_null(q: [u8], plan: Plan, index: Lookup, mut writer: Writer, mut out: [u8]) -> i32 {
+    let zero = Span { start: 0usize, end: 0usize }
+    let blank = KeyHint { token: 0u64, mask: 0u64, size: 0usize, slot: 17usize }
+    let mut stream = Stream {
+        close_byte: 0u8, allow_empty: false, status: 0, err_pos: 0usize,
+        base_offset: 0u64, writer: writer, row: Row { values: [zero; 17], hints: [blank; 32] },
     }
+    let data = "null".as_bytes()
+    let _used = consume(data, true, q, plan, index, mut stream, mut out)
+    writer = stream.writer
+    let code = report_stream_status(stream, data, data.len())
+    if code == 0 { flush(mut writer, out) }
+    else { flush_best_effort(mut writer, out) }
+    code
 }
 
 fn usage() -> i32 {
-    error("usage: slimejq [-cr] [--] FILTER [FILE|-]\n", 2)
+    error("usage: slimejq [-cren] [--] FILTER [FILE|- ...]\n", 2)
 }
 
 fn main(argc: i32, argv: usize) -> i32 {
-    let mut writer = Writer { used: 0usize, raw: false, pretty: true }
+    ignore_sigpipe()
+    let mut writer = Writer { used: 0usize, raw: false, pretty: true, emitted: 0usize, last_falsy: false }
+    let mut exit_status = false
+    let mut null_input = false
     let mut query = [0u8; 8192]
     let mut i = 1
     let mut n = 0usize
@@ -133,34 +202,63 @@ fn main(argc: i32, argv: usize) -> i32 {
             query[n] = slime_peek8(addr + n)
             n += 1usize
         }
-        if n == query.len() { return usage() }
+        if n == query.len() {
+            if !flags || (n > 0usize && query[0] != 45u8) {
+                return error("slimejq: filter exceeds 8191 bytes\n", 3)
+            }
+            return usage()
+        }
         i += 1
         if !flags || n < 2usize || query[0] != 45u8 { break }
         if n == 2usize && query[1] == 45u8 { flags = false; continue }
         let mut help_pos = 0usize
         if q_take(query[0usize..n], mut help_pos, "--help") && help_pos == n {
-            send(1, "usage: slimejq [-cr] [--] FILTER [FILE|-]\n  -c  compact JSON\n  -r  write string results without quotes\nFilters: .   .name   .[]   select(.key >= 42)   {id, alias: .name}\nExample: slimejq -r '.[] | select(.total > 0) | .name' orders.json\n".as_bytes())
+            send(1, "usage: slimejq [-cren] [--] FILTER [FILE|- ...]\n  -c  compact JSON\n  -r  write string results without quotes\n  -e  set exit status based on last output (1 for false/null, 4 for empty)\n  -n  use null as the single input value\n  --version  print version\nFilters: .   .name   .[]   select(.key >= 42)   {{id, alias: .name}}\nExit codes: 0 ok (or broken pipe), 1 falsy (-e), 2 usage/IO, 3 filter, 4 JSON/empty(-e), 5 type.\n".as_bytes())
+            return 0
+        }
+        let mut ver_pos = 0usize
+        if q_take(query[0usize..n], mut ver_pos, "--version") && ver_pos == n {
+            send(1, "slimejq 0.1.0\n".as_bytes())
             return 0
         }
         for j in 1usize..n {
             if query[j] == 114u8 { writer.raw = true }
             else if query[j] == 99u8 { writer.pretty = false }
+            else if query[j] == 101u8 { exit_status = true }
+            else if query[j] == 110u8 { null_input = true }
             else { return usage() }
         }
     }
-    if i + 1 < argc { return usage() }
     let q = query[0usize..n]
     let mut plan = empty_plan()
     if !compile_query(q, mut plan) { return error("slimejq: invalid or unsupported filter\n", 3) }
-    let mut fd = 0
-    if i < argc {
-        let path = argument(argv, i)
-        if slime_peek8(path) != 45u8 || slime_peek8(path + 1usize) != 0u8 {
-            fd = open(path, 0)
-            if fd < 0 { return error("slimejq: cannot open input file\n", 2) }
+    let index = make_lookup(q, plan)
+    let mut out = [0u8; 65536]
+    let mut status = 0
+    if null_input {
+        if i < argc { return error("slimejq: -n does not accept input files\n", 2) }
+        status = process_null(q, plan, index, mut writer, mut out)
+    } else if i >= argc {
+        status = process(0, q, plan, index, mut writer, mut out)
+    } else {
+        while i < argc {
+            let path = argument(argv, i)
+            i += 1
+            let is_stdin = slime_peek8(path) == 45u8 && slime_peek8(path + 1usize) == 0u8
+            let fd = if is_stdin { 0 } else { open(path, 0) }
+            if fd < 0 {
+                status = error("slimejq: cannot open input file\n", 2)
+                continue
+            }
+            let rc = process(fd, q, plan, index, mut writer, mut out)
+            if !is_stdin { let _done = close(fd) }
+            if rc != 0 && status == 0 { status = rc }
         }
     }
-    let status = process(fd, q, plan, writer)
-    if fd != 0 { let _done = close(fd) }
-    status
+    if status != 0 { return status }
+    if exit_status {
+        if writer.emitted == 0usize { return 4 }
+        if writer.last_falsy { return 1 }
+    }
+    0
 }

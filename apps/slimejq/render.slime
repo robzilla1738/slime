@@ -3,10 +3,17 @@ struct Writer {
     used: usize,
     raw: bool,
     pretty: bool,
+    emitted: usize,
+    last_falsy: bool,
 }
 
 fn flush(mut writer: Writer, out: [u8]) {
     send(1, out[0usize..writer.used])
+    writer.used = 0usize
+}
+
+fn flush_best_effort(mut writer: Writer, out: [u8]) {
+    send_best_effort(1, out[0usize..writer.used])
     writer.used = 0usize
 }
 
@@ -109,12 +116,18 @@ fn emit_value(mut w: Writer, mut out: [u8], data: [u8], depth: usize) {
 }
 
 fn render(mut w: Writer, mut out: [u8], data: [u8], root: Span, q: [u8], plan: Plan, row: Row) {
+    w.emitted += 1usize
     if plan.output == 0usize {
-        emit_value(mut w, mut out, data[root.start..root.end], 0usize)
+        let val = data[root.start..root.end]
+        w.last_falsy = val.len() == 0usize || val[0] == 110u8 || val[0] == 102u8
+        emit_value(mut w, mut out, val, 0usize)
     } else if plan.output == 1usize {
         let v = row.values[plan.fields[0]]
-        emit_value(mut w, mut out, data[v.start..v.end], 0usize)
+        let val = data[v.start..v.end]
+        w.last_falsy = val.len() == 0usize || val[0] == 110u8 || val[0] == 102u8
+        emit_value(mut w, mut out, val, 0usize)
     } else {
+        w.last_falsy = false
         put(mut w, mut out, 123u8)
         for i in 0usize..plan.width {
             if i != 0usize { put(mut w, mut out, 44u8) }

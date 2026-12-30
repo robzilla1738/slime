@@ -1,5 +1,6 @@
 @!trusted
 use std.utf8.{validate_utf8_slice, unescape_json_bytes}
+use std.json.{json_locate_offset}
 
 extern "c" fn slime_slice_address(data: [u8]) -> usize
 extern "c" fn slime_mut_address(mut data: [u8]) -> usize
@@ -13,22 +14,101 @@ extern "c" fn close(fd: i32) -> i32
 extern "c" fn read(fd: i32, address: usize, size: usize) -> i64
 extern "c" fn write(fd: i32, address: usize, size: usize) -> i64
 extern "c" fn memmove(dst: usize, src: usize, size: usize) -> usize
+extern "c" fn signal(signum: i32, handler: usize) -> usize
 extern "c" fn _exit(code: i32)
+
+const SIGPIPE: i32 = 13
+const SIG_IGN: usize = 1usize
+const ERR_EINTR: i32 = 4
+const ERR_EPIPE: i32 = 32
+
+fn ignore_sigpipe() {
+    let _prev = signal(SIGPIPE, SIG_IGN)
+}
+
+fn last_errno() -> i32 {
+    let addr = error_address()
+    slime_peek8(addr).to_i32() |
+        (slime_peek8(addr + 1usize).to_i32() << 8u32) |
+        (slime_peek8(addr + 2usize).to_i32() << 16u32) |
+        (slime_peek8(addr + 3usize).to_i32() << 24u32)
+}
 
 fn argument(argv: usize, index: i32) -> usize {
     slime_peek64(argv + index.to_usize() * 8usize).to_usize()
+}
+
+fn read_retry(fd: i32, addr: usize, size: usize) -> i64 {
+    loop {
+        let n = read(fd, addr, size)
+        if n < 0i64 && last_errno() == ERR_EINTR { continue }
+        return n
+    }
 }
 
 fn send(fd: i32, data: [u8]) {
     let mut pos = 0usize
     while pos < data.len() {
         let n = write(fd, slime_slice_address(data) + pos, data.len() - pos)
-        if n <= 0i64 { _exit(2) }
+        if n < 0i64 {
+            let err = last_errno()
+            if err == ERR_EINTR { continue }
+            if err == ERR_EPIPE {
+                if fd == 1 { _exit(0) }
+                return
+            }
+            if fd == 1 { _exit(2) }
+            return
+        }
+        if n == 0i64 {
+            if fd == 1 { _exit(2) }
+            return
+        }
         pos += n.to_usize()
     }
 }
 
+fn send_best_effort(fd: i32, data: [u8]) {
+    let mut pos = 0usize
+    while pos < data.len() {
+        let n = write(fd, slime_slice_address(data) + pos, data.len() - pos)
+        if n < 0i64 {
+            if last_errno() == ERR_EINTR { continue }
+            return
+        }
+        if n == 0i64 { return }
+        pos += n.to_usize()
+    }
+}
+
+fn send_u64(fd: i32, value: u64) {
+    let mut digits = [0u8; 20]
+    let mut i = 20usize
+    let mut n = value
+    loop {
+        i -= 1usize
+        digits[i] = (48u64 + n % 10u64).to_u8()
+        n /= 10u64
+        if n == 0u64 { break }
+    }
+    send(fd, digits[i..20usize])
+}
+
 fn error(message: str, code: i32) -> i32 {
     send(2, message.as_bytes())
+    code
+}
+
+fn error_located(prefix: str, data: [u8], pos: usize, base_offset: u64, code: i32) -> i32 {
+    let loc = json_locate_offset(data, pos)
+    send(2, prefix.as_bytes())
+    send(2, " at byte ".as_bytes())
+    send_u64(2, base_offset + loc.byte_offset.to_u64())
+    if base_offset == 0u64 { send(2, " (line ".as_bytes()) }
+    else { send(2, " (window line ".as_bytes()) }
+    send_u64(2, loc.line.to_u64())
+    send(2, ", column ".as_bytes())
+    send_u64(2, loc.column.to_u64())
+    send(2, ")\n".as_bytes())
     code
 }

@@ -24,6 +24,7 @@ struct Regex {
     paired: bool,
     initial: u8,
     singleton: bool,
+    icase: bool,
 }
 
 fn rx_empty() -> RxExpr {
@@ -35,7 +36,7 @@ fn empty_regex() -> Regex {
         accepted: [0u64; 256], follow: [0u64; 64], count: 0usize, pos: 0usize,
         expr: rx_empty(), anchor_start: false, anchor_end: false,
         linear: 0u64, gap: 0u64, before_probe: 0usize, probe: 0u8, second: 0u8, alternative: 0u8, paired: false,
-        initial: 0u8, singleton: false,
+        initial: 0u8, singleton: false, icase: false,
     }
 }
 
@@ -90,7 +91,13 @@ fn rx_class(p: [u8], mut re: Regex, bit: u64) -> bool {
             hi = match rx_class_byte(p, mut re) { .Some(x) => x, .None => { return false }, }
             if hi < lo { return false }
         }
-        for b in lo.to_usize()..(hi.to_usize() + 1usize) { re.accepted[b] |= bit }
+        for b in lo.to_usize()..(hi.to_usize() + 1usize) {
+            re.accepted[b] |= bit
+            if re.icase {
+                if b >= 65usize && b <= 90usize { re.accepted[b + 32usize] |= bit }
+                else if b >= 97usize && b <= 122usize { re.accepted[b - 32usize] |= bit }
+            }
+        }
     }
     if re.pos == p.len() || re.pos == start { return false }
     re.pos += 1usize
@@ -138,6 +145,10 @@ fn rx_atom(p: [u8], mut re: Regex, depth: usize) -> Option<RxExpr> {
         }
     } else {
         re.accepted[c.to_usize()] |= bit
+        if re.icase {
+            if c >= 65u8 && c <= 90u8 { re.accepted[(c + 32u8).to_usize()] |= bit }
+            else if c >= 97u8 && c <= 122u8 { re.accepted[(c - 32u8).to_usize()] |= bit }
+        }
     }
     Some(RxExpr { first: bit, last: bit, nullable: false })
 }

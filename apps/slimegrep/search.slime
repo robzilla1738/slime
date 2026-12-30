@@ -41,6 +41,76 @@ fn equal_at(text: [u8], pos: usize, pattern: [u8]) -> bool {
     true
 }
 
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn ascii_alt_case(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 }
+    else if b >= 97u8 && b <= 122u8 { b - 32u8 }
+    else { b }
+}
+
+fn equal_at_icase(text: [u8], pos: usize, pattern: [u8]) -> bool {
+    for j in 0usize..pattern.len() {
+        if ascii_lower(text[pos + j]) != ascii_lower(pattern[j]) { return false }
+    }
+    true
+}
+
+fn literal_icase(text: [u8], start: usize, pattern: [u8], numbered: bool, mut lines: usize) -> usize {
+    if pattern.len() == 0usize { return start }
+    let first_a = pattern[0]
+    let first_b = ascii_alt_case(first_a)
+    let last = pattern.len() - 1usize
+    if last >= text.len() - start {
+        if numbered { lines += newlines(text, start, text.len()) }
+        return text.len()
+    }
+    let last_a = pattern[last]
+    let last_b = ascii_alt_case(last_a)
+    let limit = text.len() - last
+    let mut skipped = 0usize
+    let mut i = start
+    while i + 32usize <= limit {
+        let m0 = if first_a == first_b {
+            slime_eq_mask32(text, i, first_a)
+        } else {
+            slime_eq_mask32(text, i, first_a) | slime_eq_mask32(text, i, first_b)
+        }
+        let m1 = if last == 0usize {
+            m0
+        } else if last_a == last_b {
+            slime_eq_mask32(text, i + last, last_a)
+        } else {
+            slime_eq_mask32(text, i + last, last_a) | slime_eq_mask32(text, i + last, last_b)
+        }
+        let mut hits = m0 & m1
+        while hits != 0u32 {
+            let pos = i + hits.trailing_zeros().to_usize()
+            if equal_at_icase(text, pos, pattern) {
+                if numbered { lines += skipped + newlines(text, i, pos) }
+                return pos
+            }
+            hits &= hits - 1u32
+        }
+        if numbered { skipped += slime_eq_mask32(text, i, 10u8).count_ones().to_usize() }
+        i += 32usize
+    }
+    lines += skipped
+    let tail = i
+    while i < limit {
+        let c = text[i]
+        if (c == first_a || c == first_b) && equal_at_icase(text, i, pattern) {
+            if numbered { lines += newlines(text, tail, i) }
+            return i
+        }
+        i += 1usize
+    }
+    if numbered { lines += newlines(text, tail, text.len()) }
+    text.len()
+}
+
 // Intersect two independent byte comparisons for 32 possible starts.
 fn literal(text: [u8], start: usize, pattern: [u8], numbered: bool, mut lines: usize) -> usize {
     if pattern.len() == 0usize { return start }
@@ -85,7 +155,7 @@ fn literal(text: [u8], start: usize, pattern: [u8], numbered: bool, mut lines: u
 }
 
 fn is_regex(pattern: [u8]) -> bool {
-    let special = ".^$*+?()[]{}|\\".as_bytes()
+    let special = ".^$*+?()[]{{}}|\\".as_bytes()
     for i in 0usize..pattern.len() {
         if find_byte(special, 0usize, pattern[i]) != special.len() { return true }
     }
