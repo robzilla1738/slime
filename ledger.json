@@ -944,6 +944,16 @@
    "reviewer": "t07-reviewer",
    "second": "t07-second-reviewer"
   },
+  "V02": {
+   "at": "2026-12-30T22:48:03Z",
+   "author": "v02-builder",
+   "commit": "30925b19225df59b8ccd7cbd6ae987dfc31be84f",
+   "evidence": "docs/v0.1.0/evidence/orders/V02/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: A33 60-kernel bar not met on macOS ARM64 Apple M5 Max v4 (53 measured, 7 sub-1us closed-form folds k11/k12/k13/k14/k18/k19/k31 reported n/a (<1us)): behind_ovf>2%=9 (bar 0: k03,k24,k26,k28,k29,k33,k38,k46,k58), ahead_ovf>=10%=6 (bar >=20: k10,k34,k43,k49,k54,k57), behind_rel>5%=6 (bar 0: k03,k26,k28,k29,k33,k38); B03 cross_pkg_inline Proved, bounds_hoist (check_masked, sum_step) conservatively rolled back on TrapOrder mismatch, private_layout MIR-verified only (fallback_count); Linux x86-64 v4/R3 60-kernel rerun pending CI (b03_llvm_slices 2/2 on Linux x86-64 v2, pre-existing AArch64 retain_filter nsw/nuw drift 23->41 on macOS); R18 on 8f6b45f2 showed extra order_service check_ms (+6.0% vs +3.8% on a843bad3) and release_build_ms (+13.0% vs +8.9% on a843bad3), R3 607a8079 R18 pending",
+   "reviewer": "v02-reviewer",
+   "second": "v02-second-reviewer"
+  },
   "V03": {
    "at": "2026-12-30T15:35:56Z",
    "author": "v03-builder",
@@ -997,28 +1007,5 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {
-  "V02": {
-   "agent": "v02-builder",
-   "branch": "v0.1.0/work/V02-beat-c-where-the-compiler-knows-more",
-   "commit": "607a8079dbe4f0ffd7eb346245c6b1765854b454",
-   "evidence": "docs/v0.1.0/evidence/orders/V02/README.md",
-   "returned": "Ledger bump for R3 commit 607a8079dbe4f0ffd7eb346245c6b1765854b454 (#1494 post-shake extra_exports fix); V02 R3 passed all blind adversarial + proved suites and clippy -D warnings (Slot #25) \u2014 please claim and re-submit 607a8079 for merge + accept.",
-   "since": "2026-12-30T20:40:17Z",
-   "submitted": "2026-12-30T22:46:59Z",
-   "writes": [
-    "bench/v02_kernels",
-    "crates/slime-llvm/src/calls/abi.rs",
-    "crates/slime-llvm/src/calls/function.rs",
-    "crates/slime-llvm/src/facts",
-    "crates/slime-llvm/src/ops/module.rs",
-    "crates/slime-llvm/src/ops/place.rs",
-    "crates/slime-llvm/src/ops/table_gen.rs",
-    "crates/slime-llvm/tests/v02_proved_facts.rs",
-    "crates/slime-mir/src/passes",
-    "crates/slime-mir/tests/v02_proved_passes.rs",
-    "docs/v0.1.0/evidence/orders/V02"
-   ]
-  }
- }
+ "review": {}
 }
