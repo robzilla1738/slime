@@ -57,4 +57,3 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
         crate::v05_cli::cmd_open(&a.path, a.json).map_err(CliError::runtime)
     }
 }
-

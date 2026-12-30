@@ -74,4 +74,3 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
         params_fn: a.params_fn.as_deref(), json: a.json,
     }).map_err(CliError::runtime)
 }
-

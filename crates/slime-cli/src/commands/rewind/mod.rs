@@ -78,4 +78,3 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
         .map(|(code, text)| { println!("{text}"); code })
         .map_err(CliError::runtime)
 }
-

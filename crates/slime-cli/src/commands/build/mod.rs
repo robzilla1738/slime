@@ -1748,4 +1748,3 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
         gzip_budget_bytes: a.gzip_budget_bytes, budget_kb: a.budget_kb, gzip_budget_kb: a.gzip_budget_kb, json: a.json,
     }).map_err(CliError::runtime)
 }
-

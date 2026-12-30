@@ -746,3 +746,64 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
     ).map_err(CliError::runtime)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn run_help_lists_and_demonstrates_every_parsed_option() {
+        let help = crate::cli::usage_for("run").expect("run help");
+        // Discover literal flags directly from parse_run, including aliases. A
+        // second hand-maintained list could miss a new flag in both places.
+        let parser = include_str!("mod.rs")
+            .split_once("fn parse_run(")
+            .expect("run parser")
+            .1
+            .split_once("\n}")
+            .expect("end of run parser")
+            .0;
+        let flags: BTreeSet<_> = parser
+            .split('"')
+            .filter(|s| s.starts_with("--") && !s.contains(char::is_whitespace))
+            .collect();
+        assert!(!flags.is_empty());
+        let (usage, examples) = help.split_once("    Examples\n").expect("run examples");
+        let listed: BTreeSet<_> = usage
+            .split_ascii_whitespace()
+            .map(|word| word.trim_matches(['[', ']']))
+            .filter(|word| word.starts_with("--"))
+            .collect();
+        let mut shown = BTreeSet::new();
+        for example in examples
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("slime run "))
+        {
+            let args: Vec<_> = example.split_ascii_whitespace().map(String::from).collect();
+            parse_run(&args).unwrap_or_else(|e| panic!("invalid example {example}: {e}"));
+            shown.extend(example.split_ascii_whitespace().filter(|word| word.starts_with("--")));
+        }
+        assert_eq!(flags, listed, "run usage and parser disagree");
+        assert_eq!(flags, shown, "run examples and parser disagree");
+    }
+
+    #[test]
+    fn grant_fs_resets_read_only_for_subsequent_grant() {
+        let parse = |raw: &[&str]| {
+            let args: Vec<String> = raw.iter().map(|s| (*s).to_owned()).collect();
+            parse_run(&args).expect("parse_run").io_cfg.fs_root
+        };
+        assert_eq!(
+            parse(&["app.slime", "--grant-fs", "./a", "--grant-fs-ro", "--grant-fs", "./b"]),
+            Some((std::path::PathBuf::from("./b"), false))
+        );
+        assert_eq!(
+            parse(&["app.slime", "--grant-fs", "./a", "--grant-fs-ro"]),
+            Some((std::path::PathBuf::from("./a"), true))
+        );
+        assert_eq!(
+            parse(&["app.slime", "--grant-fs", "./a", "--grant-fs", "./b", "--grant-fs-ro"]),
+            Some((std::path::PathBuf::from("./b"), true))
+        );
+    }
+}

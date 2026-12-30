@@ -117,4 +117,3 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
             crate::v05_cli::cmd_add_c(&lib_name, &client_path, pkg_name.as_deref(), json).map_err(CliError::runtime),
     }
 }
-

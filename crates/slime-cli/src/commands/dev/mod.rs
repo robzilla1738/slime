@@ -296,4 +296,3 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
     let a = parse_dev(args).map_err(CliError::usage)?;
     cmd_dev(&a.file, a.func.as_deref(), a.once, a.max_reloads, a.allow_reset, a.json).map_err(CliError::runtime)
 }
-

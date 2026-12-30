@@ -213,4 +213,3 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
             cmd_size(&binary, ledger, diff.as_deref(), budget_bytes, gzip_budget_bytes, budget_kb, gzip_budget_kb, json).map_err(CliError::runtime),
     }
 }
-

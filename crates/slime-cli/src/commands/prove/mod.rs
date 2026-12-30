@@ -120,4 +120,3 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
             .map_err(CliError::runtime)
     }
 }
-
