@@ -3,47 +3,53 @@
   "summary": {
     "rustdoc_ok": 50,
     "bind_ok": 50,
-    "wrapped_complete": 1,
-    "wrapped_with_diagnostics": 43,
-    "diagnostics_only": 6,
+    "wrapped_complete": 0,
+    "wrapped_with_diagnostics": 47,
+    "diagnostics_only": 3,
     "bind_err": 0,
     "rustdoc_blocked": 0,
     "slime_check_ok": 50,
     "shim_check_ok": 50
   },
   "representative_full_builds": {
+    "syn": true,
+    "serde": true,
     "serde_json": true,
     "rand": true,
-    "syn": true
+    "futures": true,
+    "clap": true
   },
   "crates": [
     {
       "crate": "syn",
       "version": "3.0.9",
       "stage": "bound",
-      "json_bytes": 8249941,
+      "json_bytes": 8250207,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 252,
-      "skipped_count": 124,
+      "total_wrapped": 255,
+      "skipped_count": 125,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
         "R_BIND_CLOSURE_PARAM": 3,
         "R_BIND_DECL_MACRO": 9,
-        "R_BIND_EXTERN_TYPE": 75,
+        "R_BIND_EXTERN_TYPE": 76,
         "R_BIND_GENERIC_FN": 18,
         "R_BIND_GENERIC_TYPE": 4,
         "R_BIND_LIFETIME_RETURN": 12,
         "R_BIND_OPAQUE_IMPL_TRAIT": 2,
         "R_BIND_TRAIT_FEATURE": 1
-      }
+      },
+      "deps_loaded": [
+        "proc_macro2"
+      ]
     },
     {
       "crate": "quote",
       "version": "1.0.47",
       "stage": "bound",
-      "json_bytes": 209527,
+      "json_bytes": 209707,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
       "total_wrapped": 3,
@@ -58,15 +64,15 @@
       "crate": "proc-macro2",
       "version": "1.0.113",
       "stage": "bound",
-      "json_bytes": 519205,
+      "json_bytes": 519291,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 74,
-      "skipped_count": 7,
+      "total_wrapped": 73,
+      "skipped_count": 8,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
-        "R_BIND_EXTERN_TYPE": 2,
+        "R_BIND_EXTERN_TYPE": 3,
         "R_BIND_GENERIC_FN": 1,
         "R_BIND_I128": 4
       }
@@ -75,22 +81,28 @@
       "crate": "serde",
       "version": "1.0.230",
       "stage": "bound",
-      "json_bytes": 115041,
+      "json_bytes": 115127,
       "default_features": true,
-      "status": "diagnostics_only",
-      "total_wrapped": 0,
-      "skipped_count": 1,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 24,
+      "skipped_count": 33,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
-        "R_BIND_NO_PUBLIC_ITEMS": 1
-      }
+        "R_BIND_DECL_MACRO": 1,
+        "R_BIND_EXTERN_TYPE": 2,
+        "R_BIND_GENERIC_TYPE": 23,
+        "R_BIND_LIFETIME_RETURN": 7
+      },
+      "deps_loaded": [
+        "serde_core"
+      ]
     },
     {
       "crate": "serde_derive",
       "version": "1.0.230",
       "stage": "bound",
-      "json_bytes": 105867,
+      "json_bytes": 106219,
       "default_features": true,
       "status": "diagnostics_only",
       "total_wrapped": 0,
@@ -106,7 +118,7 @@
       "crate": "serde_json",
       "version": "1.0.157",
       "stage": "bound",
-      "json_bytes": 1593640,
+      "json_bytes": 1593984,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
       "total_wrapped": 25,
@@ -126,21 +138,24 @@
       "crate": "rand",
       "version": "0.9.5",
       "stage": "bound",
-      "json_bytes": 1631115,
+      "json_bytes": 1631757,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 44,
-      "skipped_count": 20,
+      "total_wrapped": 57,
+      "skipped_count": 30,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
         "R_BIND_CONST_GENERIC": 1,
-        "R_BIND_EXTERN_TYPE": 2,
-        "R_BIND_GENERIC_FN": 6,
-        "R_BIND_GENERIC_TYPE": 7,
-        "R_BIND_LIFETIME_RETURN": 3,
+        "R_BIND_EXTERN_TYPE": 3,
+        "R_BIND_GENERIC_FN": 10,
+        "R_BIND_GENERIC_TYPE": 10,
+        "R_BIND_LIFETIME_RETURN": 5,
         "R_BIND_TRAIT_FEATURE": 1
-      }
+      },
+      "deps_loaded": [
+        "rand_core"
+      ]
     },
     {
       "crate": "rand_core",
@@ -218,21 +233,26 @@
       "crate": "tracing",
       "version": "0.1.45",
       "stage": "bound",
-      "json_bytes": 478746,
+      "json_bytes": 479004,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 13,
-      "skipped_count": 36,
+      "total_wrapped": 62,
+      "skipped_count": 61,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
         "R_BIND_DECL_MACRO": 16,
-        "R_BIND_EXTERN_TYPE": 7,
-        "R_BIND_GENERIC_FN": 8,
-        "R_BIND_GENERIC_TYPE": 2,
-        "R_BIND_LIFETIME_RETURN": 1,
-        "R_BIND_OPAQUE_IMPL_TRAIT": 2
-      }
+        "R_BIND_EXTERN_TYPE": 16,
+        "R_BIND_GENERIC_FN": 16,
+        "R_BIND_GENERIC_TYPE": 4,
+        "R_BIND_LIFETIME_RETURN": 6,
+        "R_BIND_OPAQUE_IMPL_TRAIT": 2,
+        "R_BIND_PROC_MACRO": 1
+      },
+      "deps_loaded": [
+        "tracing_attributes",
+        "tracing_core"
+      ]
     },
     {
       "crate": "anyhow",
@@ -257,16 +277,20 @@
       "crate": "thiserror",
       "version": "2.0.27",
       "stage": "bound",
-      "json_bytes": 124442,
+      "json_bytes": 124528,
       "default_features": true,
       "status": "diagnostics_only",
       "total_wrapped": 0,
-      "skipped_count": 1,
+      "skipped_count": 2,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
-        "R_BIND_NO_PUBLIC_ITEMS": 1
-      }
+        "R_BIND_NO_PUBLIC_ITEMS": 1,
+        "R_BIND_PROC_MACRO": 1
+      },
+      "deps_loaded": [
+        "thiserror_impl"
+      ]
     },
     {
       "crate": "bytes",
@@ -295,11 +319,12 @@
       "default_features": true,
       "status": "wrapped_with_diagnostics",
       "total_wrapped": 5,
-      "skipped_count": 2,
+      "skipped_count": 6,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
         "R_BIND_DECL_MACRO": 1,
+        "R_BIND_EXTERN_TYPE": 4,
         "R_BIND_LIFETIME_RETURN": 1
       }
     },
@@ -307,16 +332,30 @@
       "crate": "futures",
       "version": "0.3.34",
       "stage": "bound",
-      "json_bytes": 163012,
+      "json_bytes": 164022,
       "default_features": true,
-      "status": "diagnostics_only",
-      "total_wrapped": 0,
-      "skipped_count": 1,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 59,
+      "skipped_count": 295,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
-        "R_BIND_NO_PUBLIC_ITEMS": 1
-      }
+        "R_BIND_DECL_MACRO": 9,
+        "R_BIND_EXTERN_TYPE": 19,
+        "R_BIND_GENERIC_FN": 52,
+        "R_BIND_GENERIC_TYPE": 170,
+        "R_BIND_LIFETIME_RETURN": 44,
+        "R_BIND_UNSAFE_ITEM": 1
+      },
+      "deps_loaded": [
+        "futures_channel",
+        "futures_core",
+        "futures_executor",
+        "futures_io",
+        "futures_sink",
+        "futures_task",
+        "futures_util"
+      ]
     },
     {
       "crate": "futures-core",
@@ -326,49 +365,58 @@
       "default_features": true,
       "status": "wrapped_with_diagnostics",
       "total_wrapped": 5,
-      "skipped_count": 1,
+      "skipped_count": 8,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
-        "R_BIND_DECL_MACRO": 1
+        "R_BIND_DECL_MACRO": 1,
+        "R_BIND_EXTERN_TYPE": 7
       }
     },
     {
       "crate": "futures-util",
       "version": "0.3.34",
       "stage": "bound",
-      "json_bytes": 5777950,
+      "json_bytes": 5778380,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 14,
-      "skipped_count": 197,
+      "total_wrapped": 25,
+      "skipped_count": 215,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
-        "R_BIND_DECL_MACRO": 8,
-        "R_BIND_EXTERN_TYPE": 1,
-        "R_BIND_GENERIC_FN": 39,
+        "R_BIND_DECL_MACRO": 9,
+        "R_BIND_EXTERN_TYPE": 12,
+        "R_BIND_GENERIC_FN": 41,
         "R_BIND_GENERIC_TYPE": 133,
-        "R_BIND_LIFETIME_RETURN": 16
-      }
+        "R_BIND_LIFETIME_RETURN": 19,
+        "R_BIND_UNSAFE_ITEM": 1
+      },
+      "deps_loaded": [
+        "futures_core",
+        "futures_task"
+      ]
     },
     {
       "crate": "itertools",
       "version": "0.14.0",
       "stage": "bound",
-      "json_bytes": 4965925,
+      "json_bytes": 4966011,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
       "total_wrapped": 6,
-      "skipped_count": 72,
+      "skipped_count": 73,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
         "R_BIND_DECL_MACRO": 3,
         "R_BIND_GENERIC_FN": 13,
-        "R_BIND_GENERIC_TYPE": 47,
+        "R_BIND_GENERIC_TYPE": 48,
         "R_BIND_LIFETIME_RETURN": 9
-      }
+      },
+      "deps_loaded": [
+        "either"
+      ]
     },
     {
       "crate": "once_cell",
@@ -409,7 +457,7 @@
       "crate": "regex",
       "version": "1.13.2",
       "stage": "bound",
-      "json_bytes": 1709624,
+      "json_bytes": 1709992,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
       "total_wrapped": 117,
@@ -444,7 +492,7 @@
       "crate": "aho-corasick",
       "version": "1.1.5",
       "stage": "bound",
-      "json_bytes": 1390261,
+      "json_bytes": 1390347,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
       "total_wrapped": 127,
@@ -480,10 +528,10 @@
       "crate": "indexmap",
       "version": "2.15.0",
       "stage": "bound",
-      "json_bytes": 2081695,
+      "json_bytes": 2081867,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 6,
+      "total_wrapped": 7,
       "skipped_count": 38,
       "slime_check_ok": true,
       "shim_check_ok": true,
@@ -491,16 +539,19 @@
         "R_BIND_DECL_MACRO": 4,
         "R_BIND_GENERIC_TYPE": 8,
         "R_BIND_LIFETIME_RETURN": 26
-      }
+      },
+      "deps_loaded": [
+        "equivalent"
+      ]
     },
     {
       "crate": "hashbrown",
       "version": "0.17.2",
       "stage": "bound",
-      "json_bytes": 2329462,
+      "json_bytes": 2329720,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 2,
+      "total_wrapped": 3,
       "skipped_count": 51,
       "slime_check_ok": true,
       "shim_check_ok": true,
@@ -509,13 +560,16 @@
         "R_BIND_EXTERN_TYPE": 1,
         "R_BIND_GENERIC_TYPE": 8,
         "R_BIND_LIFETIME_RETURN": 41
-      }
+      },
+      "deps_loaded": [
+        "equivalent"
+      ]
     },
     {
       "crate": "ahash",
       "version": "0.8.17",
       "stage": "bound",
-      "json_bytes": 363930,
+      "json_bytes": 364368,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
       "total_wrapped": 9,
@@ -550,16 +604,22 @@
       "crate": "parking_lot",
       "version": "0.12.5",
       "stage": "bound",
-      "json_bytes": 356949,
+      "json_bytes": 357497,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 16,
-      "skipped_count": 12,
+      "total_wrapped": 18,
+      "skipped_count": 39,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
-        "R_BIND_GENERIC_FN": 12
-      }
+        "R_BIND_GENERIC_FN": 12,
+        "R_BIND_GENERIC_TYPE": 4,
+        "R_BIND_LIFETIME_RETURN": 9,
+        "R_BIND_UNSAFE_ITEM": 14
+      },
+      "deps_loaded": [
+        "lock_api"
+      ]
     },
     {
       "crate": "crossbeam-utils",
@@ -585,19 +645,24 @@
       "crate": "rayon",
       "version": "1.12.0",
       "stage": "bound",
-      "json_bytes": 4852671,
+      "json_bytes": 4853125,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 20,
-      "skipped_count": 128,
+      "total_wrapped": 40,
+      "skipped_count": 154,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
         "R_BIND_CONST_GENERIC": 2,
-        "R_BIND_GENERIC_FN": 12,
-        "R_BIND_GENERIC_TYPE": 64,
-        "R_BIND_LIFETIME_RETURN": 50
-      }
+        "R_BIND_EXTERN_TYPE": 1,
+        "R_BIND_GENERIC_FN": 32,
+        "R_BIND_GENERIC_TYPE": 66,
+        "R_BIND_LIFETIME_RETURN": 53
+      },
+      "deps_loaded": [
+        "either",
+        "rayon_core"
+      ]
     },
     {
       "crate": "libc",
@@ -607,11 +672,11 @@
       "default_features": true,
       "status": "wrapped_with_diagnostics",
       "total_wrapped": 202,
-      "skipped_count": 781,
+      "skipped_count": 795,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
-        "R_BIND_EXTERN_TYPE": 14,
+        "R_BIND_EXTERN_TYPE": 28,
         "R_BIND_GENERIC_FN": 3,
         "R_BIND_UNSAFE_ITEM": 764
       }
@@ -641,7 +706,7 @@
       "crate": "chrono",
       "version": "0.4.45",
       "stage": "bound",
-      "json_bytes": 2184152,
+      "json_bytes": 2184418,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
       "total_wrapped": 215,
@@ -660,43 +725,50 @@
       "crate": "time",
       "version": "0.3.55",
       "stage": "bound",
-      "json_bytes": 1522791,
+      "json_bytes": 1523135,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 329,
-      "skipped_count": 57,
+      "total_wrapped": 332,
+      "skipped_count": 66,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
+        "R_BIND_CONST_GENERIC": 9,
         "R_BIND_EXTERN_TYPE": 44,
         "R_BIND_GENERIC_TYPE": 1,
         "R_BIND_I128": 12
-      }
+      },
+      "deps_loaded": [
+        "time_core"
+      ]
     },
     {
       "crate": "url",
       "version": "2.5.9",
       "stage": "bound",
-      "json_bytes": 497597,
+      "json_bytes": 500119,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 35,
-      "skipped_count": 17,
+      "total_wrapped": 36,
+      "skipped_count": 23,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
         "R_BIND_CLOSURE_PARAM": 1,
-        "R_BIND_EXTERN_TYPE": 9,
+        "R_BIND_EXTERN_TYPE": 11,
         "R_BIND_GENERIC_FN": 3,
         "R_BIND_GENERIC_TYPE": 1,
-        "R_BIND_LIFETIME_RETURN": 3
-      }
+        "R_BIND_LIFETIME_RETURN": 7
+      },
+      "deps_loaded": [
+        "form_urlencoded"
+      ]
     },
     {
       "crate": "http",
       "version": "1.6.0",
       "stage": "bound",
-      "json_bytes": 1953939,
+      "json_bytes": 1954111,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
       "total_wrapped": 94,
@@ -716,51 +788,78 @@
       "crate": "hyper",
       "version": "1.13.1",
       "stage": "bound",
-      "json_bytes": 398722,
+      "json_bytes": 399262,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 20,
-      "skipped_count": 6,
+      "total_wrapped": 86,
+      "skipped_count": 40,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
-        "R_BIND_GENERIC_FN": 3,
-        "R_BIND_GENERIC_TYPE": 1,
-        "R_BIND_LIFETIME_RETURN": 2
-      }
+        "R_BIND_EXTERN_TYPE": 11,
+        "R_BIND_GENERIC_FN": 6,
+        "R_BIND_GENERIC_TYPE": 6,
+        "R_BIND_LIFETIME_RETURN": 15,
+        "R_BIND_OPAQUE_IMPL_TRAIT": 1,
+        "R_BIND_UNSAFE_ITEM": 1
+      },
+      "deps_loaded": [
+        "bytes",
+        "http",
+        "http_body"
+      ]
     },
     {
       "crate": "reqwest",
       "version": "0.13.5",
       "stage": "bound",
-      "json_bytes": 878305,
+      "json_bytes": 883763,
       "default_features": false,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 71,
-      "skipped_count": 78,
+      "total_wrapped": 149,
+      "skipped_count": 98,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
-        "R_BIND_EXTERN_TYPE": 46,
-        "R_BIND_GENERIC_FN": 28,
-        "R_BIND_LIFETIME_RETURN": 1,
-        "R_BIND_OPAQUE_IMPL_TRAIT": 3
-      }
+        "R_BIND_CLOSURE_PARAM": 1,
+        "R_BIND_EXTERN_TYPE": 45,
+        "R_BIND_GENERIC_FN": 32,
+        "R_BIND_GENERIC_TYPE": 2,
+        "R_BIND_LIFETIME_RETURN": 14,
+        "R_BIND_OPAQUE_IMPL_TRAIT": 3,
+        "R_BIND_UNSAFE_ITEM": 1
+      },
+      "deps_loaded": [
+        "form_urlencoded",
+        "http",
+        "url"
+      ]
     },
     {
       "crate": "clap",
       "version": "4.6.7",
       "stage": "bound",
-      "json_bytes": 100819,
+      "json_bytes": 101751,
       "default_features": true,
-      "status": "diagnostics_only",
-      "total_wrapped": 0,
-      "skipped_count": 1,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 283,
+      "skipped_count": 203,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
-        "R_BIND_NO_PUBLIC_ITEMS": 1
-      }
+        "R_BIND_CLOSURE_PARAM": 1,
+        "R_BIND_DECL_MACRO": 3,
+        "R_BIND_DYN_TRAIT": 2,
+        "R_BIND_EXTERN_TYPE": 18,
+        "R_BIND_GENERIC_FN": 21,
+        "R_BIND_GENERIC_TYPE": 8,
+        "R_BIND_LIFETIME_RETURN": 4,
+        "R_BIND_OPAQUE_IMPL_TRAIT": 146
+      },
+      "deps_loaded": [
+        "anstyle",
+        "clap_builder"
+      ]
     },
     {
       "crate": "base64",
@@ -799,31 +898,53 @@
       "crate": "sha2",
       "version": "0.11.3",
       "stage": "bound",
-      "json_bytes": 537601,
+      "json_bytes": 538423,
       "default_features": true,
-      "status": "wrapped_complete",
-      "total_wrapped": 10,
-      "skipped_count": 0,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 68,
+      "skipped_count": 573,
       "slime_check_ok": true,
       "shim_check_ok": true,
-      "missing_capabilities": {}
+      "missing_capabilities": {
+        "R_BIND_CONST_GENERIC": 2,
+        "R_BIND_DECL_MACRO": 3,
+        "R_BIND_EXTERN_TYPE": 559,
+        "R_BIND_GENERIC_TYPE": 5,
+        "R_BIND_LIFETIME_RETURN": 1,
+        "R_BIND_TRAIT_FEATURE": 2,
+        "R_BIND_UNSAFE_ITEM": 1
+      },
+      "deps_loaded": [
+        "block_buffer",
+        "const_oid",
+        "crypto_common",
+        "digest",
+        "hybrid_array"
+      ]
     },
     {
       "crate": "digest",
       "version": "0.11.3",
       "stage": "bound",
-      "json_bytes": 346009,
+      "json_bytes": 346369,
       "default_features": true,
       "status": "wrapped_with_diagnostics",
-      "total_wrapped": 24,
-      "skipped_count": 6,
+      "total_wrapped": 56,
+      "skipped_count": 567,
       "slime_check_ok": true,
       "shim_check_ok": true,
       "missing_capabilities": {
         "R_BIND_DECL_MACRO": 3,
-        "R_BIND_GENERIC_TYPE": 2,
-        "R_BIND_TRAIT_FEATURE": 1
-      }
+        "R_BIND_EXTERN_TYPE": 557,
+        "R_BIND_GENERIC_TYPE": 5,
+        "R_BIND_TRAIT_FEATURE": 1,
+        "R_BIND_UNSAFE_ITEM": 1
+      },
+      "deps_loaded": [
+        "block_buffer",
+        "crypto_common",
+        "hybrid_array"
+      ]
     },
     {
       "crate": "num-traits",
