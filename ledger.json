@@ -289,6 +289,12 @@
   }
  },
  "active": {
+  "B01": {
+   "agent": "aspen",
+   "branch": "v0.1.0/work/B01-keep-unused-features-out-of-the-artifact",
+   "since": "2026-12-30T05:42:50Z",
+   "until": "2026-12-30T17:42:50Z"
+  },
   "L01": {
    "agent": "wren",
    "branch": "v0.1.0/work/L01-publish-one-semantic-contract-per-functi",
