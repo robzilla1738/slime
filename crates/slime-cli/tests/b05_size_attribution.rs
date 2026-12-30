@@ -616,6 +616,27 @@ fn round2_regressions_overflow_manifest_recursive_bundle_minified_html_and_loade
     assert!(get_u64(ind_tot, "shader") >= 11, "indented html lost shader bytes");
     assert!(get_u64(ind_tot, "asset") >= 7, "indented html lost manifest asset bytes");
 
+    // 4b. Space-free minified JS (`const SLIME_WGSL="..."`) and invalid UTF-8 bytes inside HTML.
+    let nospace_html = format!(
+        "<!doctype html><style>@font-face{{src:url(data:font/woff2;base64,AAAA)}}</style><script>const SLIME_WGSL=\"@compute fn m(){{}}\";const SLIME_MANIFEST={{\"v\":1}};const w=\"data:application/wasm;base64,{b64}\";</script>"
+    );
+    let nospace_path = dir.join("nospace.html");
+    fs::write(&nospace_path, nospace_html.as_bytes()).expect("write nospace html");
+    let ns_rep = run_attr_json(&nospace_path, &[]);
+    let ns_tot = get_obj(&ns_rep, "class_totals");
+    assert!(get_u64(ns_tot, "shader") >= 19, "space-free minified html lost shader bytes");
+    assert!(get_u64(ns_tot, "font") >= 20, "space-free minified html lost font bytes");
+    assert!(get_u64(ns_tot, "asset") >= 7, "space-free minified html lost manifest asset bytes");
+
+    let mut invalid_utf8 = b"<!doctype html><script>const SLIME_WGSL=\"".to_vec();
+    invalid_utf8.extend(std::iter::repeat_n(0xffu8, 40));
+    invalid_utf8.extend_from_slice(b"\";</script>");
+    let bad_utf8_path = dir.join("invalid_utf8.html");
+    fs::write(&bad_utf8_path, &invalid_utf8).expect("write invalid utf8 html");
+    let bad_utf8_rep = run_attr_json(&bad_utf8_path, &[]);
+    assert_eq!(get_u64(&bad_utf8_rep, "primary_raw_bytes"), invalid_utf8.len() as u64);
+    assert_eq!(get_u64(get_obj(&bad_utf8_rep, "class_totals"), "shader"), 42);
+
     // 5. Python diff --fail-on-unaccounted must fail on a stripped native ELF with unassigned bytes.
     if cfg!(target_os = "linux") {
         let hello_src = dir.join("hello.slime");

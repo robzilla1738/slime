@@ -1029,7 +1029,7 @@ fn build_tradeoffs(
     }
     notes.push(TradeoffNote {
         topic: "sharing_and_merging",
-        detail: "Identical phantom generic specializations are deduplicated during lowering; LLVM/LLD ICF and shared __slime_trap paths reduce per-call overhead.".to_owned(),
+        detail: "Identical phantom generic specializations are deduplicated during lowering; shared __slime_trap paths reduce per-call overhead (cross-function ICF merging in LLVM/LLD is not yet enabled).".to_owned(),
     });
     if is_component {
         notes.push(TradeoffNote {

@@ -316,54 +316,37 @@ pub(crate) struct HtmlBundleParts {
 }
 
 /// Partitions a self-contained HTML bundle into exact non-overlapping byte counts.
-/// Works identically on pretty-printed, indented, and single-line minified HTML.
+/// Scans raw bytes directly so invalid UTF-8 never expands byte offsets and works
+/// identically on pretty-printed, indented, and space-free minified HTML.
 pub(crate) fn inspect_html_bundle(html: &[u8]) -> HtmlBundleParts {
-    let text = String::from_utf8_lossy(html);
     let mut parts = HtmlBundleParts::default();
     let mut spans: Vec<(usize, usize, HtmlSpanKind)> = Vec::new();
     let mut wasm_candidate: Option<(usize, usize, Vec<u8>)> = None;
 
-    for marker in ["const SLIME_WGSL = "] {
-        let mut cursor = 0usize;
-        while let Some(rel) = text[cursor..].find(marker) {
-            let val_start = cursor + rel + marker.len();
-            let val_end = scan_js_value_end(&text, val_start);
-            if val_end > val_start {
-                spans.push((val_start, val_end, HtmlSpanKind::Shader));
-            }
-            cursor = val_end.max(val_start + 1);
-        }
-    }
-    for marker in ["const SLIME_MANIFEST = ", "const SLIME_DESCRIPTOR = "] {
-        let mut cursor = 0usize;
-        while let Some(rel) = text[cursor..].find(marker) {
-            let val_start = cursor + rel + marker.len();
-            let val_end = scan_js_value_end(&text, val_start);
-            if val_end > val_start {
-                spans.push((val_start, val_end, HtmlSpanKind::Asset));
-            }
-            cursor = val_end.max(val_start + 1);
-        }
-    }
+    collect_js_const_spans(html, b"const SLIME_WGSL", HtmlSpanKind::Shader, &mut spans);
+    collect_js_const_spans(html, b"const SLIME_MANIFEST", HtmlSpanKind::Asset, &mut spans);
+    collect_js_const_spans(html, b"const SLIME_DESCRIPTOR", HtmlSpanKind::Asset, &mut spans);
+
     for marker in [
-        "data:font/",
-        "data:application/font-woff",
-        "data:application/x-font-ttf",
+        b"data:font/" as &[u8],
+        b"data:application/font-woff",
+        b"data:application/x-font-ttf",
     ] {
         let mut cursor = 0usize;
-        while let Some(rel) = text[cursor..].find(marker) {
+        while let Some(rel) = find_bytes(&html[cursor..], marker) {
             let start = cursor + rel;
             let end = start
-                + text[start..]
-                    .find([')', '"', '\'', ' ', '\t', '\r', '\n'])
-                    .unwrap_or(text.len() - start);
+                + html[start..]
+                    .iter()
+                    .position(|&b| matches!(b, b')' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'))
+                    .unwrap_or(html.len() - start);
             if end > start {
                 spans.push((start, end, HtmlSpanKind::Font));
             }
             cursor = end.max(start + 1);
         }
     }
-    if let Some((start, end, decoded)) = find_embedded_wasm_span(&text) {
+    if let Some((start, end, decoded)) = find_embedded_wasm_span(html) {
         wasm_candidate = Some((start, end, decoded));
         spans.push((start, end, HtmlSpanKind::Wasm));
     }
@@ -372,7 +355,7 @@ pub(crate) fn inspect_html_bundle(html: &[u8]) -> HtmlBundleParts {
     let mut covered_end = 0usize;
     let mut used = 0u64;
     for (start, end, kind) in spans {
-        if start < covered_end || end <= start {
+        if start < covered_end || end <= start || end > html.len() {
             continue;
         }
         let len = (end - start) as u64;
@@ -395,15 +378,7 @@ pub(crate) fn inspect_html_bundle(html: &[u8]) -> HtmlBundleParts {
         }
     }
 
-    // Reconcile against exact raw byte length (handles non-UTF-8 sequences safely too).
-    let raw_len = html.len() as u64;
-    if used <= raw_len {
-        parts.host_glue_bytes = raw_len - used;
-    } else {
-        let excess = used - raw_len;
-        parts.asset_bytes = parts.asset_bytes.saturating_sub(excess);
-        parts.host_glue_bytes = 0;
-    }
+    parts.host_glue_bytes = (html.len() as u64).saturating_sub(used);
     parts
 }
 
@@ -415,8 +390,45 @@ enum HtmlSpanKind {
     Asset = 3,
 }
 
-fn scan_js_value_end(text: &str, start: usize) -> usize {
-    let bytes = text.as_bytes();
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn collect_js_const_spans(
+    html: &[u8],
+    decl: &[u8],
+    kind: HtmlSpanKind,
+    out: &mut Vec<(usize, usize, HtmlSpanKind)>,
+) {
+    let mut cursor = 0usize;
+    while let Some(rel) = find_bytes(&html[cursor..], decl) {
+        let after_decl = cursor + rel + decl.len();
+        let mut i = after_decl;
+        while i < html.len() && html[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if html.get(i) != Some(&b'=') || html.get(i + 1) == Some(&b'=') {
+            cursor = after_decl;
+            continue;
+        }
+        i += 1;
+        while i < html.len() && html[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val_end = scan_js_value_end(html, i);
+        if val_end > i {
+            out.push((i, val_end, kind));
+            cursor = val_end;
+        } else {
+            cursor = i.max(after_decl);
+        }
+    }
+}
+
+fn scan_js_value_end(bytes: &[u8], start: usize) -> usize {
     let Some(&first) = bytes.get(start) else {
         return start;
     };
@@ -425,7 +437,7 @@ fn scan_js_value_end(text: &str, start: usize) -> usize {
         let mut i = start + 1;
         while i < bytes.len() {
             match bytes[i] {
-                b'\\' => i += 2,
+                b'\\' => i = (i + 2).min(bytes.len()),
                 b if b == quote => return i + 1,
                 _ => i += 1,
             }
@@ -440,7 +452,7 @@ fn scan_js_value_end(text: &str, start: usize) -> usize {
             let b = bytes[i];
             if let Some(q) = in_str {
                 if b == b'\\' {
-                    i += 2;
+                    i = (i + 2).min(bytes.len());
                     continue;
                 }
                 if b == q {
@@ -461,30 +473,33 @@ fn scan_js_value_end(text: &str, start: usize) -> usize {
         return bytes.len();
     }
     start
-        + text[start..]
-            .find([';', '\r', '\n', '<'])
-            .unwrap_or(text.len() - start)
+        + bytes[start..]
+            .iter()
+            .position(|&b| matches!(b, b';' | b'\r' | b'\n' | b'<'))
+            .unwrap_or(bytes.len() - start)
 }
 
-fn find_embedded_wasm_span(text: &str) -> Option<(usize, usize, Vec<u8>)> {
+fn find_embedded_wasm_span(html: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     // Handles both `data:application/wasm;base64,...` and raw `AGFzbQ...` base64 literals.
-    for prefix in ["data:application/wasm;base64,", "AGFzbQ"] {
+    for prefix in [b"data:application/wasm;base64," as &[u8], b"AGFzbQ"] {
         let mut cursor = 0usize;
-        while let Some(rel) = text[cursor..].find(prefix) {
-            let start = if prefix.starts_with("data:") {
+        while let Some(rel) = find_bytes(&html[cursor..], prefix) {
+            let start = if prefix.starts_with(b"data:") {
                 cursor + rel + prefix.len()
             } else {
                 cursor + rel
             };
-            let len = text.as_bytes()[start..]
+            let len = html[start..]
                 .iter()
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(**b, b'+' | b'/' | b'='))
                 .count();
             if len >= 12 {
                 let end = start + len;
-                if let Ok(decoded) = decode_base64(&text[start..end]) {
-                    if decoded.len() >= 8 && &decoded[..4] == b"\0asm" {
-                        return Some((start, end, decoded));
+                if let Ok(b64) = std::str::from_utf8(&html[start..end]) {
+                    if let Ok(decoded) = decode_base64(b64) {
+                        if decoded.len() >= 8 && &decoded[..4] == b"\0asm" {
+                            return Some((start, end, decoded));
+                        }
                     }
                 }
             }
