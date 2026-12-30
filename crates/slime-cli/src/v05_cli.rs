@@ -163,12 +163,64 @@ pub(crate) fn cmd_verify(
 pub(crate) fn cmd_audit_trusted(target: Option<&str>, json: bool) -> Result<i32, String> {
     let path = target.unwrap_or(".");
     let report = audit_trusted_target(path)?;
+    if let Some(warning) = &report.analysis_warning {
+        eprintln!("warning: slime audit --trusted fell back to AST scan: {warning}");
+    }
     if json {
         print!("{}", slime_mir::trusted::format_trusted_json(&report));
     } else {
         print!("{}", slime_mir::trusted::format_trusted_human(&report));
     }
     Ok(0)
+}
+
+fn find_repo_root_for_audit(target: &Path) -> Option<PathBuf> {
+    let mut seeds = Vec::new();
+    if let Ok(abs) = fs::canonicalize(target) {
+        seeds.push(abs);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        seeds.push(cwd);
+    }
+    for seed in seeds {
+        for anc in seed.ancestors() {
+            if anc.join("runtime/slime-rt-c/slime_rt.c").is_file()
+                && anc.join(slime_mir::trusted::TRUSTED_INVENTORY_PATH).is_file()
+            {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+fn add_capability_fallback_symbols(
+    caps: &BTreeSet<String>,
+    origin: &str,
+    inventory: &[slime_mir::trusted::TrustedPrimitive],
+    sym_reasons: &mut std::collections::BTreeMap<String, BTreeSet<String>>,
+    unregistered: &mut BTreeSet<String>,
+) {
+    for cap in caps {
+        if let Some(prefix) = slime_mir::trusted::audit::capability_symbol_prefix(cap) {
+            let reason = format!("{origin} -> uses {{ {cap} }} (compile failed: AST fallback)");
+            let mut matched = false;
+            for entry in inventory {
+                if entry.symbol.starts_with(prefix) {
+                    sym_reasons
+                        .entry(entry.symbol.clone())
+                        .or_default()
+                        .insert(reason.clone());
+                    matched = true;
+                }
+            }
+            if !matched {
+                unregistered.insert(format!("capability:{cap} ({reason})"));
+            }
+        } else {
+            unregistered.insert(format!("capability:{cap} ({origin} -> uses {{ {cap} }})"));
+        }
+    }
 }
 
 fn load_trusted_inventory() -> Result<Vec<slime_mir::trusted::TrustedPrimitive>, String> {
@@ -183,6 +235,14 @@ fn load_trusted_inventory() -> Result<Vec<slime_mir::trusted::TrustedPrimitive>,
 
 fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditReport, String> {
     let inventory = load_trusted_inventory()?;
+    let attach_counts = |report: slime_mir::trusted::TrustedAuditReport| {
+        if let Some(root) = find_repo_root_for_audit(Path::new(path)) {
+            report.with_line_counts(slime_mir::trusted::count_runtime_c_lines(&root))
+        } else {
+            report
+        }
+    };
+
     if let Some(pkg_dir) = resolve_package_dir(path) {
         let mut sources = SourceMap::new();
         match compile_package_with_sources(
@@ -197,11 +257,18 @@ fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditRe
             &mut sources,
         ) {
             Ok(pkg) => {
-                return slime_mir::trusted::audit_mir_module(path, &pkg.mir, &inventory);
+                return Ok(attach_counts(slime_mir::trusted::audit_mir_module(
+                    path, &pkg.mir, &inventory,
+                )?));
             }
-            Err(_) => {
+            Err(diags) => {
+                let err_summary = diags
+                    .first()
+                    .map(|d| d.message.clone())
+                    .unwrap_or_else(|| "package failed to compile".to_owned());
                 let (report, _) = audit_target_with_links(path)?;
                 let mut sym_reasons = std::collections::BTreeMap::new();
+                let mut unregistered = BTreeSet::new();
                 for pkg in &report.trusted_packages {
                     for sym in &pkg.symbols {
                         sym_reasons
@@ -209,40 +276,65 @@ fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditRe
                             .or_insert_with(BTreeSet::new)
                             .insert(format!("pkg:{} -> extern \"c\" {}", pkg.name, sym.name));
                     }
+                    let caps: BTreeSet<String> = pkg.capabilities.iter().cloned().collect();
+                    add_capability_fallback_symbols(
+                        &caps,
+                        &format!("pkg:{}", pkg.name),
+                        &inventory,
+                        &mut sym_reasons,
+                        &mut unregistered,
+                    );
                 }
-                return slime_mir::trusted::audit_from_symbols(
-                    path,
-                    "ast_fallback",
-                    &inventory,
-                    sym_reasons,
-                    BTreeSet::new(),
-                );
+                return Ok(attach_counts(
+                    slime_mir::trusted::audit_from_symbols(
+                        path,
+                        "ast_fallback",
+                        &inventory,
+                        sym_reasons,
+                        unregistered,
+                    )?
+                    .with_warning(err_summary),
+                ));
             }
         }
     }
 
     let src = read_source(path)?;
     match compile_verified_mir(path, &src) {
-        Ok(mir) => slime_mir::trusted::audit_mir_module(path, &mir, &inventory),
-        Err(_) => {
+        Ok(mir) => Ok(attach_counts(slime_mir::trusted::audit_mir_module(
+            path, &mir, &inventory,
+        )?)),
+        Err(err) => {
+            let err_summary = err.lines().next().unwrap_or("source failed to compile").to_owned();
             let mut syms = Vec::new();
             let mut caps = BTreeSet::new();
             let edition = slime_pkg::Manifest::source_edition(Path::new(path))?;
             scan_source_audit(&src, edition, &mut syms, &mut caps);
             let mut sym_reasons = std::collections::BTreeMap::new();
+            let mut unregistered = BTreeSet::new();
             for sym in syms {
                 sym_reasons
                     .entry(sym.name.clone())
                     .or_insert_with(BTreeSet::new)
                     .insert(format!("file:{path} -> extern \"c\" {}", sym.name));
             }
-            slime_mir::trusted::audit_from_symbols(
-                path,
-                "ast_fallback",
+            add_capability_fallback_symbols(
+                &caps,
+                &format!("file:{path}"),
                 &inventory,
-                sym_reasons,
-                BTreeSet::new(),
-            )
+                &mut sym_reasons,
+                &mut unregistered,
+            );
+            Ok(attach_counts(
+                slime_mir::trusted::audit_from_symbols(
+                    path,
+                    "ast_fallback",
+                    &inventory,
+                    sym_reasons,
+                    unregistered,
+                )?
+                .with_warning(err_summary),
+            ))
         }
     }
 }

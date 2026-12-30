@@ -141,8 +141,10 @@ pub fn order_valid_cas(success: u32, failure: u32) -> bool {
 // 0=IDLE, 1=CPU_OWNED, 2=DEVICE_SUBMITTED, 3=DEVICE_COMPLETE,
 // 4=DEVICE_CANCELLED, 5=RECLAIMED.
 // Events: 0=prepare, 1=submit, 2=complete, 3=cancel, 4=reclaim.
+// Matches slime_prim_dma_prepare: accepts IDLE(0), CPU_OWNED(1), COMPLETE(3), CANCELLED(4), RECLAIMED(5)
+// (rejects DEVICE_SUBMITTED(2) and internal transitional states).
 pub fn dma_next_state(current: u32, event: u32) -> Option<u32> {
-    if event == 0u32 && (current == 0u32 || current == 5u32) {
+    if event == 0u32 && (current == 0u32 || current == 1u32 || current == 3u32 || current == 4u32 || current == 5u32) {
         return Some(1u32)
     }
     if event == 1u32 && current == 1u32 {
@@ -258,6 +260,10 @@ test "ranges bitfields orders dma and traps" {
     assert(order_valid_cas(3u32, 1u32))
     assert(!order_valid_cas(2u32, 1u32))
     assert(dma_next_state(0u32, 0u32) == Some(1u32))
+    assert(dma_next_state(1u32, 0u32) == Some(1u32))
+    assert(dma_next_state(3u32, 0u32) == Some(1u32))
+    assert(dma_next_state(4u32, 0u32) == Some(1u32))
+    assert(dma_next_state(5u32, 0u32) == Some(1u32))
     assert(dma_next_state(2u32, 0u32) == None)
     assert(dma_next_state(4u32, 4u32) == Some(5u32))
     assert(trap_name(4) == "GENERATION")

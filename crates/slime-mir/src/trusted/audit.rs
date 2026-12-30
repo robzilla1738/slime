@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 use crate::ir::{
-    BinOp, MirIntrinsic, Module, Operand, Rvalue, Statement, Terminator,
+    BinOp, MirIntrinsic, Module, Rvalue, Statement, Terminator,
 };
 use crate::types::FuncId;
 
 use super::{
-    TrustedPrimitive, TRUSTED_C_CORE_BUDGET_LINES,
+    RuntimeLineCounts, TrustedPrimitive, TRUSTED_C_CORE_BUDGET_LINES,
     TRUSTED_C_CORE_RATCHET_LINES, TRUSTED_C_FULL_RUNTIME_RATCHET_LINES,
 };
 
@@ -34,6 +34,8 @@ pub struct TrustedAuditEntry {
 pub struct TrustedAuditReport {
     pub program: String,
     pub analysis_mode: String,
+    pub analysis_warning: Option<String>,
+    pub line_counts_source: String,
     pub core_c_budget_lines: usize,
     pub core_c_lines: usize,
     pub full_runtime_c_lines: usize,
@@ -41,6 +43,38 @@ pub struct TrustedAuditReport {
     pub dependency_count: usize,
     pub trusted_primitives: Vec<TrustedAuditEntry>,
     pub unregistered_externs: Vec<String>,
+}
+
+impl TrustedAuditReport {
+    pub fn with_line_counts(mut self, counts: RuntimeLineCounts) -> Self {
+        self.line_counts_source = "measured".to_owned();
+        self.core_c_budget_lines = counts.core_budget_lines;
+        self.core_c_lines = counts.core_hand_lines;
+        self.full_runtime_c_lines = counts.full_runtime_hand_lines;
+        self
+    }
+
+    pub fn with_warning(mut self, warning: String) -> Self {
+        self.analysis_warning = Some(warning);
+        self
+    }
+}
+
+/// Returns the capability symbol prefix used when falling back to AST `uses` scanning.
+pub fn capability_symbol_prefix(cap: &str) -> Option<&'static str> {
+    let base = cap.rsplit('.').next().unwrap_or(cap);
+    match base {
+        "Clock" => Some("slime_cap_clock_"),
+        "Fs" => Some("slime_cap_fs_"),
+        "Net" => Some("slime_cap_net_"),
+        "Db" => Some("slime_cap_db_"),
+        "Stdio" | "Process" => Some("slime_cap_process_"),
+        "Http" => Some("slime_cap_http_"),
+        "Ws" => Some("slime_cap_ws_"),
+        "Tls" => Some("slime_cap_tls_"),
+        "Desktop" => Some("slime_cap_desktop_"),
+        _ => None,
+    }
 }
 
 /// Builds a [`TrustedAuditReport`] from reachable symbol -> reasons maps.
@@ -87,6 +121,8 @@ pub fn audit_from_symbols(
     Ok(TrustedAuditReport {
         program: program.to_owned(),
         analysis_mode: analysis_mode.to_owned(),
+        analysis_warning: None,
+        line_counts_source: "ratchet_ceiling".to_owned(),
         core_c_budget_lines: TRUSTED_C_CORE_BUDGET_LINES,
         core_c_lines: TRUSTED_C_CORE_RATCHET_LINES,
         full_runtime_c_lines: TRUSTED_C_FULL_RUNTIME_RATCHET_LINES,
@@ -290,6 +326,7 @@ fn record_intrinsic(
             add("slime_par_for_reduce", format!("fn:{fn_name} -> ParForReduce"));
         }
         MirIntrinsic::NetWait { .. } => {
+            add("slime_cap_net_wait", format!("fn:{fn_name} -> NetWait"));
             add("slime_task_pool_wait_fds", format!("fn:{fn_name} -> NetWait"));
         }
         _ => {}
@@ -305,8 +342,19 @@ fn reachable_functions(module: &Module) -> BTreeSet<FuncId> {
         }
     };
 
-    if !module.entry_points.is_empty() {
-        for &entry in &module.entry_points {
+    let non_test_entries: Vec<FuncId> = module
+        .entry_points
+        .iter()
+        .copied()
+        .filter(|fid| {
+            module
+                .functions
+                .get(fid.index())
+                .is_some_and(|f| !crate::release::is_test_or_dev_fn(f))
+        })
+        .collect();
+    if !non_test_entries.is_empty() {
+        for entry in non_test_entries {
             push(entry, &mut visited, &mut queue);
         }
     } else {
@@ -321,60 +369,15 @@ fn reachable_functions(module: &Module) -> BTreeSet<FuncId> {
         let Some(func) = module.functions.get(fid.index()) else {
             continue;
         };
-        if let Some(intr) = func.intrinsic.as_ref() {
-            match intr {
-                MirIntrinsic::SharedDrop { drop_fn: Some(d), .. } => push(*d, &mut visited, &mut queue),
-                MirIntrinsic::LockWith { callback, .. } => push(*callback, &mut visited, &mut queue),
-                MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
-                    for c in tasks.iter().chain(on_cancel.iter()) {
-                        push(*c, &mut visited, &mut queue);
-                    }
+        func.visit_func_ids(|target| push(target, &mut visited, &mut queue));
+        if let Some(MirIntrinsic::FatPtrMake { vtable, .. }) = func.intrinsic.as_ref() {
+            if let Some(vt) = module.vtables.get(vtable.index()) {
+                for m in &vt.methods {
+                    push(*m, &mut visited, &mut queue);
                 }
-                MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
-                    push(*task_fn, &mut visited, &mut queue);
-                    if let Some(c) = on_cancel {
-                        push(*c, &mut visited, &mut queue);
-                    }
-                    if let Some(d) = discard {
-                        push(*d, &mut visited, &mut queue);
-                    }
+                if let Some(d) = vt.drop_fn {
+                    push(d, &mut visited, &mut queue);
                 }
-                MirIntrinsic::ParForReduce { map_leaf, merge, .. } => {
-                    push(*map_leaf, &mut visited, &mut queue);
-                    push(*merge, &mut visited, &mut queue);
-                }
-                MirIntrinsic::FatPtrMake { vtable, .. } => {
-                    if let Some(vt) = module.vtables.get(vtable.index()) {
-                        for m in &vt.methods {
-                            push(*m, &mut visited, &mut queue);
-                        }
-                        if let Some(d) = vt.drop_fn {
-                            push(d, &mut visited, &mut queue);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        for bb in &func.blocks {
-            for stmt in &bb.stmts {
-                match stmt {
-                    Statement::Assign {
-                        rvalue: Rvalue::Use(Operand::FuncRef(target)),
-                        ..
-                    } => push(*target, &mut visited, &mut queue),
-                    Statement::TableRetainMut { callback, .. }
-                    | Statement::TablePairMut { callback, .. }
-                    | Statement::TableForEachPairMut { callback, .. }
-                    | Statement::ColumnsRetainMut { callback, .. }
-                    | Statement::ColumnsWithAt { callback, .. } => {
-                        push(*callback, &mut visited, &mut queue);
-                    }
-                    _ => {}
-                }
-            }
-            if let Terminator::Call { callee: Operand::FuncRef(target), .. } = bb.terminator {
-                push(target, &mut visited, &mut queue);
             }
         }
     }
@@ -416,6 +419,8 @@ fn cap_symbol(cap: &str, method: &str) -> Option<&'static str> {
         ("Net", "tcpstream_poll_ready") => "slime_cap_net_tcpstream_poll_ready",
         ("Net", "tcpstream_shutdown_write") => "slime_cap_net_tcpstream_shutdown_write",
         ("Net", "tcpstream_close") => "slime_cap_net_tcpstream_close",
+        ("Net", "internal_stream_fd") => "slime_cap_net_internal_stream_fd",
+        ("Net", "wait") => "slime_cap_net_wait",
         ("Db", "open") => "slime_cap_db_open",
         ("Db", "canon_json") => "slime_cap_db_canon_json",
         ("Db", "dbconn_prepare") => "slime_cap_db_dbconn_prepare",
@@ -540,6 +545,20 @@ fn cap_helper_symbols(sym: &str) -> &'static [&'static str] {
         "slime_cap_fs_read_bytes" => &["slime_cap_fs_free_buf"],
         "slime_cap_fs_read_dir" => &["slime_cap_fs_free_names"],
         "slime_cap_db_canon_json" => &["slime_cap_db_free_buf"],
+        "slime_cap_process_arg_count"
+        | "slime_cap_process_arg"
+        | "slime_cap_process_env" => &["slime_cap_process_init"],
+        "slime_cap_process_current_dir" => &["slime_cap_process_init", "slime_cap_process_free_buf"],
+        "slime_cap_process_read_bytes"
+        | "slime_cap_process_stdin_readline" => &["slime_cap_process_free_buf"],
+        "slime_cap_http_encode_response" => &["slime_cap_http_free_buf"],
+        "slime_cap_ws_accept_key"
+        | "slime_cap_ws_server_upgrade"
+        | "slime_cap_ws_encode_frame"
+        | "slime_cap_ws_wssession_close_frame" => &["slime_cap_ws_free_buf"],
+        "slime_cap_desktop_event_text"
+        | "slime_cap_desktop_clipboard_get"
+        | "slime_cap_desktop_file_read" => &["slime_cap_desktop_free_buf"],
         _ => &[],
     }
 }
@@ -551,11 +570,15 @@ pub fn format_trusted_human(report: &TrustedAuditReport) -> String {
         "Slime Trusted Primitive Audit ({}, mode={})",
         report.program, report.analysis_mode
     );
+    if let Some(warn) = &report.analysis_warning {
+        let _ = writeln!(out, "Warning: {warn}");
+    }
     let _ = writeln!(
         out,
-        "Dependencies: {} | services: [{}] | core C: {} / {} lines | full runtime C: {} lines",
+        "Dependencies: {} | services: [{}] | core C ({}): {} / {} lines | full runtime C: {} lines",
         report.dependency_count,
         report.services_used.join(", "),
+        report.line_counts_source,
         report.core_c_lines,
         report.core_c_budget_lines,
         report.full_runtime_c_lines
@@ -588,6 +611,15 @@ pub fn format_trusted_json(report: &TrustedAuditReport) -> String {
     let _ = writeln!(out, "  \"schema_version\": 1,");
     let _ = writeln!(out, "  \"program\": \"{}\",", json_escape(&report.program));
     let _ = writeln!(out, "  \"analysis_mode\": \"{}\",", json_escape(&report.analysis_mode));
+    match &report.analysis_warning {
+        Some(w) => {
+            let _ = writeln!(out, "  \"analysis_warning\": \"{}\",", json_escape(w));
+        }
+        None => {
+            let _ = writeln!(out, "  \"analysis_warning\": null,");
+        }
+    }
+    let _ = writeln!(out, "  \"line_counts_source\": \"{}\",", json_escape(&report.line_counts_source));
     let _ = writeln!(out, "  \"core_c_budget_lines\": {},", report.core_c_budget_lines);
     let _ = writeln!(out, "  \"core_c_lines\": {},", report.core_c_lines);
     let _ = writeln!(out, "  \"full_runtime_c_lines\": {},", report.full_runtime_c_lines);

@@ -418,41 +418,34 @@ SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_copy_disjoint(void *dst, const
 
 SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_dma_cancel(SlimeDmaDesc *desc, const SlimeProvTable *tbl, uint64_t expected_seq) {
     if (!desc) { return SLIME_PRIM_ERR_NULL_PTR; }
-    if (!tbl) { return SLIME_PRIM_ERR_NULL_PTR; }
     return slime_prim_dma_cancel(desc, tbl, expected_seq);
 }
 
 SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_dma_complete(SlimeDmaDesc *desc, const SlimeProvTable *tbl, uint64_t expected_seq, size_t bytes_transferred) {
     if (!desc) { return SLIME_PRIM_ERR_NULL_PTR; }
-    if (!tbl) { return SLIME_PRIM_ERR_NULL_PTR; }
     return slime_prim_dma_complete(desc, tbl, expected_seq, bytes_transferred);
 }
 
 SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_dma_cpu_access(const SlimeDmaDesc *desc, const SlimeProvTable *tbl) {
     if (!desc) { return SLIME_PRIM_ERR_NULL_PTR; }
-    if (!tbl) { return SLIME_PRIM_ERR_NULL_PTR; }
     return slime_prim_dma_cpu_access(desc, tbl);
 }
 
 SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_dma_prepare(SlimeDmaDesc *desc, const SlimeProvTable *tbl, SlimeProvToken prov, void *buf, size_t len, size_t align, SlimeAllocId alloc_id, SlimeDmaDir direction, uint64_t seq) {
     if (!desc) { return SLIME_PRIM_ERR_NULL_PTR; }
-    if (!tbl) { return SLIME_PRIM_ERR_NULL_PTR; }
-    if (!buf) { return SLIME_PRIM_ERR_NULL_PTR; }
     if (len > 0u && !buf) { return SLIME_PRIM_ERR_NULL_PTR; }
     if (len > 0u && slime_wrap_addr_overflows((uintptr_t)buf, len)) { return SLIME_PRIM_ERR_OVERFLOW; }
-    if (align != 0u && !slime_wrap_is_pow2(align)) { return SLIME_PRIM_ERR_INVALID_ALIGN; }
+    if (!slime_wrap_is_pow2(align)) { return SLIME_PRIM_ERR_INVALID_ALIGN; }
     return slime_prim_dma_prepare(desc, tbl, prov, buf, len, align, alloc_id, direction, seq);
 }
 
 SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_dma_reclaim(SlimeDmaDesc *desc, SlimeProvTable *tbl, SlimePin *pin_opt) {
     if (!desc) { return SLIME_PRIM_ERR_NULL_PTR; }
-    if (!tbl) { return SLIME_PRIM_ERR_NULL_PTR; }
     return slime_prim_dma_reclaim(desc, tbl, pin_opt);
 }
 
 SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_dma_submit(SlimeDmaDesc *desc, SlimeProvTable *tbl, const SlimePin *pin_opt) {
     if (!desc) { return SLIME_PRIM_ERR_NULL_PTR; }
-    if (!tbl) { return SLIME_PRIM_ERR_NULL_PTR; }
     return slime_prim_dma_submit(desc, tbl, pin_opt);
 }
 
@@ -464,10 +457,9 @@ SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_init_assume_read(const SlimeIn
 
 SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_init_begin(SlimeInitSlot *slot, void *ptr, size_t size, size_t align, uint32_t type_tag) {
     if (!slot) { return SLIME_PRIM_ERR_NULL_PTR; }
-    if (!ptr) { return SLIME_PRIM_ERR_NULL_PTR; }
     if (size > 0u && !ptr) { return SLIME_PRIM_ERR_NULL_PTR; }
     if (size > 0u && slime_wrap_addr_overflows((uintptr_t)ptr, size)) { return SLIME_PRIM_ERR_OVERFLOW; }
-    if (align != 0u && !slime_wrap_is_pow2(align)) { return SLIME_PRIM_ERR_INVALID_ALIGN; }
+    if (!slime_wrap_is_pow2(align)) { return SLIME_PRIM_ERR_INVALID_ALIGN; }
     return slime_prim_init_begin(slot, ptr, size, align, type_tag);
 }
 
@@ -483,7 +475,6 @@ SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_init_fail(SlimeInitSlot *slot)
 
 SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_init_write(SlimeInitSlot *slot, const void *src, size_t len, uint32_t type_tag) {
     if (!slot) { return SLIME_PRIM_ERR_NULL_PTR; }
-    if (!src) { return SLIME_PRIM_ERR_NULL_PTR; }
     if (len > 0u && !src) { return SLIME_PRIM_ERR_NULL_PTR; }
     if (len > 0u && slime_wrap_addr_overflows((uintptr_t)src, len)) { return SLIME_PRIM_ERR_OVERFLOW; }
     return slime_prim_init_write(slot, src, len, type_tag);
@@ -571,7 +562,6 @@ SLIME_WRAP_INLINE int slime_wrap_prim_order_valid_store(SlimeMemOrder order) {
 
 SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_prov_check(const SlimeProvTable *tbl, SlimeProvToken token, const void *ptr, size_t len, size_t align, SlimeAllocId alloc_id, int require_unpinned) {
     if (!tbl) { return SLIME_PRIM_ERR_NULL_PTR; }
-    if (!ptr) { return SLIME_PRIM_ERR_NULL_PTR; }
     if (len > 0u && !ptr) { return SLIME_PRIM_ERR_NULL_PTR; }
     if (len > 0u && slime_wrap_addr_overflows((uintptr_t)ptr, len)) { return SLIME_PRIM_ERR_OVERFLOW; }
     if (!slime_wrap_is_pow2(align)) { return SLIME_PRIM_ERR_INVALID_ALIGN; }
@@ -585,7 +575,6 @@ SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_prov_pin(SlimeProvTable *tbl, 
 
 SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_prov_register(SlimeProvTable *tbl, void *base, size_t len, size_t align, SlimeAllocId alloc_id, SlimeProvToken *out_token) {
     if (!tbl) { return SLIME_PRIM_ERR_NULL_PTR; }
-    if (!base) { return SLIME_PRIM_ERR_NULL_PTR; }
     if (!out_token) { return SLIME_PRIM_ERR_NULL_PTR; }
     if (len > 0u && !base) { return SLIME_PRIM_ERR_NULL_PTR; }
     if (len > 0u && slime_wrap_addr_overflows((uintptr_t)base, len)) { return SLIME_PRIM_ERR_OVERFLOW; }
@@ -607,6 +596,8 @@ SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_prov_sub(SlimeProvTable *tbl, 
 
 SLIME_WRAP_INLINE SlimePrimStatus slime_wrap_prim_prov_table_init(SlimeProvTable *tbl, SlimeProvEntry *backing, size_t cap) {
     if (!tbl) { return SLIME_PRIM_ERR_NULL_PTR; }
+    if (cap > 0u && !backing) { return SLIME_PRIM_ERR_NULL_PTR; }
+    if (cap > (size_t)UINT32_MAX) { return SLIME_PRIM_ERR_OVERFLOW; }
     return slime_prim_prov_table_init(tbl, backing, cap);
 }
 

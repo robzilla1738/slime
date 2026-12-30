@@ -17,12 +17,12 @@ pub const TRUSTED_C_CORE_BUDGET_LINES: usize = 8_000;
 
 /// Ratcheted ceiling for hand-written unique non-test C in `runtime/slime-rt-c/`.
 /// Updated downward whenever pure logic leaves C; never raised without review.
-pub const TRUSTED_C_CORE_RATCHET_LINES: usize = 4_201;
+pub const TRUSTED_C_CORE_RATCHET_LINES: usize = 4_126;
 
-/// Ratcheted ceiling for hand-written unique non-test C across all 11 runtime
-/// services under `runtime/` (excluding generated contracts/wrappers,
-/// `win32-compat`, and vendored `include/clap/`).
-pub const TRUSTED_C_FULL_RUNTIME_RATCHET_LINES: usize = 38_747;
+/// Ratcheted ceiling for hand-written unique non-test C/C++/header/ObjC lines
+/// across all runtime services under `runtime/` (excluding generated
+/// contracts/wrappers, `win32-compat`, and vendored `include/clap/`).
+pub const TRUSTED_C_FULL_RUNTIME_RATCHET_LINES: usize = 38_820;
 
 /// Canonical inventory filename inside `crates/slime-mir/src/trusted/`.
 pub const TRUSTED_INVENTORY_PATH: &str = "crates/slime-mir/src/trusted/inventory.tsv";
@@ -201,7 +201,7 @@ fn count_service_c_lines(dir: &Path, skip_generated_wrappers: bool) -> usize {
             }
             if !matches!(
                 path.extension().and_then(|e| e.to_str()),
-                Some("c" | "h" | "m")
+                Some("c" | "h" | "m" | "mm" | "cpp" | "cc" | "cxx" | "hpp")
             ) {
                 continue;
             }

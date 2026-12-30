@@ -32,8 +32,36 @@ INVENTORY_HEADER = (
     "id\tservice\ttier\tsymbol\townership\terrors\tthreads\twrapper_checks\tproof_or_test\twitness"
 )
 CORE_BUDGET_LINES = 8_000
-CORE_RATCHET_LINES = 4_201
-FULL_RUNTIME_RATCHET_LINES = 38_747
+CORE_RATCHET_LINES = 4_126
+FULL_RUNTIME_RATCHET_LINES = 38_820
+RUNTIME_SOURCE_EXTS = (".c", ".h", ".m", ".mm", ".cpp", ".cc", ".cxx", ".hpp")
+KEYWORD_WITNESSES = {
+    "return", "unsafe", "fn", "if", "else", "static", "void", "int",
+    "const", "let", "pub", "struct", "enum", "true", "false", "null", "NULL",
+}
+INTEROP_HARNESS_FILES = {"runtime/slime-rt-tls/tls_interop_server.c"}
+
+
+def _is_valid_proof_file(proof_rel: str, tier: str) -> bool:
+    if tier == "host_capability" and (
+        proof_rel == "runtime/contracts/check_contracts.py" or proof_rel in INTEROP_HARNESS_FILES
+    ):
+        return True
+    name = pathlib.Path(proof_rel).name
+    return (
+        "/tests/" in proof_rel
+        or name == "tests.rs"
+        or name.startswith("test_")
+        or name.endswith(("_test.rs", "_tests.rs", "_test.c", "_smoke.mjs"))
+    )
+
+
+def _parse_prim_inline_symbols(prim_text: str) -> list[str]:
+    clean = re.sub(r"/\*.*?\*/", "", prim_text, flags=re.S)
+    return sorted({
+        m.group(1)
+        for m in re.finditer(r"(?m)^SLIME_PRIM_INLINE\s+[^;{]*?\b(slime_prim_[A-Za-z0-9_]+)\s*\(", clean)
+    })
 
 
 def _count_service_c_lines(directory: pathlib.Path, *, skip_generated: bool) -> int:
@@ -41,7 +69,7 @@ def _count_service_c_lines(directory: pathlib.Path, *, skip_generated: bool) -> 
     if not directory.is_dir():
         return 0
     for path in directory.rglob("*"):
-        if not path.is_file() or path.suffix not in (".c", ".h", ".m"):
+        if not path.is_file() or path.suffix not in RUNTIME_SOURCE_EXTS:
             continue
         rel = path.relative_to(directory).parts
         if any(seg in ("parts", "tests", "contracts", "tools", "clap") for seg in rel):
@@ -109,15 +137,22 @@ def _inventory_errors(
             continue
         rows[row["id"]] = row
         proof_rel = row["proof_or_test"]
+        witness = row["witness"]
+        if witness in KEYWORD_WITNESSES:
+            errors.append(f"inventory {row['id']}: keyword witness {witness!r} rejected")
+        if not _is_valid_proof_file(proof_rel, row["tier"]):
+            errors.append(
+                f"inventory {row['id']}: non-test proof_or_test rejected for tier {row['tier']}: {proof_rel}"
+            )
         proof_path = root / proof_rel
         if not proof_path.is_file():
             errors.append(f"inventory {row['id']}: proof_or_test missing: {proof_rel}")
         else:
             if proof_rel not in file_cache:
                 file_cache[proof_rel] = proof_path.read_text(encoding="utf-8", errors="ignore")
-            if row["witness"] not in file_cache[proof_rel]:
+            if not re.search(r"\b" + re.escape(witness) + r"\b", file_cache[proof_rel]):
                 errors.append(
-                    f"inventory {row['id']}: witness {row['witness']!r} not found in {proof_rel}"
+                    f"inventory {row['id']}: witness {witness!r} not found as whole word in {proof_rel}"
                 )
 
     expected_contracts = [
@@ -133,6 +168,10 @@ def _inventory_errors(
         rid = f"slime-rt-c:{p['symbol']}"
         if rid not in rows:
             errors.append(f"inventory missing slime_primitives.h entry: {rid}")
+    for sym in _parse_prim_inline_symbols(prim_text):
+        rid = f"slime-rt-c:{sym}"
+        if rid not in rows:
+            errors.append(f"inventory missing SLIME_PRIM_INLINE helper: {rid}")
 
     for m in re.finditer(r'@slime-obligation\(id="([^"]+)"', prim_text):
         rid = f"obligation:{m.group(1)}"

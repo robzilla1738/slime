@@ -816,6 +816,18 @@ static int dma_cas_state(SlimeDmaDesc *desc, uint8_t *expected, uint8_t desired)
 
 /* ----- DMA handoff state machine ----- */
 
+/* Internal transitional state held while validating and updating descriptor fields. */
+#define SLIME_DMA_TRANSITION 6u
+
+static int dma_state_is_busy(uint8_t state) {
+    return state == SLIME_DMA_DEVICE_SUBMITTED || state == SLIME_DMA_TRANSITION;
+}
+
+static SlimePrimStatus dma_restore(SlimeDmaDesc *desc, uint8_t state, SlimePrimStatus st) {
+    dma_store_state(desc, state);
+    return st;
+}
+
 SlimePrimStatus slime_prim_dma_prepare(
     SlimeDmaDesc *desc,
     const SlimeProvTable *tbl,
@@ -827,36 +839,22 @@ SlimePrimStatus slime_prim_dma_prepare(
     SlimeDmaDir direction,
     uint64_t seq
 ) {
-    if (!desc || (len > 0 && !buf)) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
+    if (!desc || (len > 0 && !buf)) return SLIME_PRIM_ERR_NULL_PTR;
     uint8_t cur_state = dma_load_state(desc);
-    if (cur_state == SLIME_DMA_DEVICE_SUBMITTED) {
-        return SLIME_PRIM_ERR_DMA_BUSY;
-    }
-    if (desc->prov_pinned || desc->has_external_pin) {
-        return SLIME_PRIM_ERR_PINNED;
-    }
-    if (alloc_id.value == 0 || seq == 0) {
-        return SLIME_PRIM_ERR_INVALID_ARG;
-    }
+    if (dma_state_is_busy(cur_state)) return SLIME_PRIM_ERR_DMA_BUSY;
+    uint8_t expected = cur_state;
+    if (!dma_cas_state(desc, &expected, (uint8_t)SLIME_DMA_TRANSITION)) return SLIME_PRIM_ERR_DMA_BUSY;
+    if (desc->prov_pinned || desc->has_external_pin) return dma_restore(desc, cur_state, SLIME_PRIM_ERR_PINNED);
+    if (alloc_id.value == 0 || seq == 0) return dma_restore(desc, cur_state, SLIME_PRIM_ERR_INVALID_ARG);
     if (direction != SLIME_DMA_TO_DEVICE && direction != SLIME_DMA_FROM_DEVICE && direction != SLIME_DMA_BIDIR) {
-        return SLIME_PRIM_ERR_INVALID_ARG;
+        return dma_restore(desc, cur_state, SLIME_PRIM_ERR_INVALID_ARG);
     }
-    if (!slime_prim_align_is_pow2(align)) {
-        return SLIME_PRIM_ERR_INVALID_ALIGN;
-    }
-    if (buf && (((uintptr_t)buf & (align - 1)) != 0)) {
-        return SLIME_PRIM_ERR_INVALID_ALIGN;
-    }
-    if (slime_prim_range_overflows((uintptr_t)buf, len)) {
-        return SLIME_PRIM_ERR_OVERFLOW;
-    }
+    if (!slime_prim_align_is_pow2(align)) return dma_restore(desc, cur_state, SLIME_PRIM_ERR_INVALID_ALIGN);
+    if (buf && (((uintptr_t)buf & (align - 1)) != 0)) return dma_restore(desc, cur_state, SLIME_PRIM_ERR_INVALID_ALIGN);
+    if (slime_prim_range_overflows((uintptr_t)buf, len)) return dma_restore(desc, cur_state, SLIME_PRIM_ERR_OVERFLOW);
     if (tbl) {
         SlimePrimStatus st = slime_prim_prov_check(tbl, prov, buf, len, align, alloc_id, 0);
-        if (st != SLIME_PRIM_OK) {
-            return st;
-        }
+        if (st != SLIME_PRIM_OK) return dma_restore(desc, cur_state, st);
     }
     desc->prov = prov;
     desc->alloc_id = alloc_id;
@@ -875,69 +873,63 @@ SlimePrimStatus slime_prim_dma_prepare(
 }
 
 SlimePrimStatus slime_prim_dma_cpu_access(const SlimeDmaDesc *desc, const SlimeProvTable *tbl) {
-    if (!desc) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
+    if (!desc) return SLIME_PRIM_ERR_NULL_PTR;
     uint8_t st_val = dma_load_state(desc);
-    if (st_val == SLIME_DMA_DEVICE_SUBMITTED) {
-        return SLIME_PRIM_ERR_DMA_BUSY;
-    }
-    if (st_val == SLIME_DMA_DEVICE_CANCELLED) {
-        return SLIME_PRIM_ERR_CANCELLED;
-    }
-    if (st_val != SLIME_DMA_CPU_OWNED && st_val != SLIME_DMA_DEVICE_COMPLETE) {
-        return SLIME_PRIM_ERR_DMA_STATE;
-    }
-    if (tbl) {
-        return slime_prim_prov_check(tbl, desc->prov, desc->buf, desc->len, desc->align, desc->alloc_id, 0);
-    }
-    return SLIME_PRIM_OK;
+    if (dma_state_is_busy(st_val)) return SLIME_PRIM_ERR_DMA_BUSY;
+    if (st_val == SLIME_DMA_DEVICE_CANCELLED) return SLIME_PRIM_ERR_CANCELLED;
+    if (st_val != SLIME_DMA_CPU_OWNED && st_val != SLIME_DMA_DEVICE_COMPLETE) return SLIME_PRIM_ERR_DMA_STATE;
+    return tbl ? slime_prim_prov_check(tbl, desc->prov, desc->buf, desc->len, desc->align, desc->alloc_id, 0) : SLIME_PRIM_OK;
 }
 
 SlimePrimStatus slime_prim_dma_submit(SlimeDmaDesc *desc, SlimeProvTable *tbl, const SlimePin *pin_opt) {
-    if (!desc) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
+    if (!desc) return SLIME_PRIM_ERR_NULL_PTR;
     uint8_t cur = dma_load_state(desc);
-    if (cur == SLIME_DMA_DEVICE_SUBMITTED) {
-        return SLIME_PRIM_ERR_DMA_BUSY;
+    if (dma_state_is_busy(cur)) return SLIME_PRIM_ERR_DMA_BUSY;
+    if (cur != SLIME_DMA_CPU_OWNED) return SLIME_PRIM_ERR_DMA_STATE;
+    uint8_t expected = (uint8_t)SLIME_DMA_CPU_OWNED;
+    if (!dma_cas_state(desc, &expected, (uint8_t)SLIME_DMA_TRANSITION)) {
+        return dma_state_is_busy(expected) ? SLIME_PRIM_ERR_DMA_BUSY : SLIME_PRIM_ERR_DMA_STATE;
     }
-    if (cur != SLIME_DMA_CPU_OWNED) {
-        return SLIME_PRIM_ERR_DMA_STATE;
-    }
-    if (pin_opt) {
-        if (!pin_opt->active || pin_opt->ptr != desc->buf || pin_opt->len < desc->len) {
-            return SLIME_PRIM_ERR_INVALID_ARG;
-        }
+    if (pin_opt && (!pin_opt->active || pin_opt->ptr != desc->buf || pin_opt->len < desc->len)) {
+        return dma_restore(desc, (uint8_t)SLIME_DMA_CPU_OWNED, SLIME_PRIM_ERR_INVALID_ARG);
     }
     if (tbl) {
         SlimePrimStatus st = slime_prim_prov_check(tbl, desc->prov, desc->buf, desc->len, desc->align, desc->alloc_id, 0);
-        if (st != SLIME_PRIM_OK) {
-            return st;
-        }
+        if (st != SLIME_PRIM_OK) return dma_restore(desc, (uint8_t)SLIME_DMA_CPU_OWNED, st);
         st = slime_prim_prov_pin(tbl, desc->prov);
-        if (st != SLIME_PRIM_OK) {
-            return st;
-        }
+        if (st != SLIME_PRIM_OK) return dma_restore(desc, (uint8_t)SLIME_DMA_CPU_OWNED, st);
         desc->prov_pinned = 1;
     }
-    if (pin_opt) {
-        desc->submitted_pin_addr = (uintptr_t)pin_opt;
-        desc->has_external_pin = 1;
-    } else {
-        desc->submitted_pin_addr = 0;
-        desc->has_external_pin = 0;
+    desc->submitted_pin_addr = pin_opt ? (uintptr_t)pin_opt : 0;
+    desc->has_external_pin = pin_opt ? 1 : 0;
+    dma_store_state(desc, (uint8_t)SLIME_DMA_DEVICE_SUBMITTED);
+    return SLIME_PRIM_OK;
+}
+
+static SlimePrimStatus dma_transition_from_submitted(
+    SlimeDmaDesc *desc,
+    const SlimeProvTable *tbl,
+    uint64_t expected_seq,
+    size_t bytes_transferred,
+    SlimeDmaState target_state
+) {
+    if (!desc) return SLIME_PRIM_ERR_NULL_PTR;
+    uint8_t expected = (uint8_t)SLIME_DMA_DEVICE_SUBMITTED;
+    if (!dma_cas_state(desc, &expected, (uint8_t)SLIME_DMA_TRANSITION)) {
+        return (expected == SLIME_DMA_TRANSITION) ? SLIME_PRIM_ERR_DMA_BUSY : SLIME_PRIM_ERR_DMA_STATE;
     }
-    uint8_t expected = (uint8_t)SLIME_DMA_CPU_OWNED;
-    if (!dma_cas_state(desc, &expected, (uint8_t)SLIME_DMA_DEVICE_SUBMITTED)) {
-        desc->submitted_pin_addr = 0;
-        desc->has_external_pin = 0;
-        if (desc->prov_pinned && tbl) {
-            (void)slime_prim_prov_unpin(tbl, desc->prov);
-            desc->prov_pinned = 0;
-        }
-        return (expected == SLIME_DMA_DEVICE_SUBMITTED) ? SLIME_PRIM_ERR_DMA_BUSY : SLIME_PRIM_ERR_DMA_STATE;
+    if (expected_seq != desc->seq) return dma_restore(desc, (uint8_t)SLIME_DMA_DEVICE_SUBMITTED, SLIME_PRIM_ERR_DMA_STALE_SEQ);
+    if (bytes_transferred > desc->len) return dma_restore(desc, (uint8_t)SLIME_DMA_DEVICE_SUBMITTED, SLIME_PRIM_ERR_OOB);
+    if (tbl) {
+        SlimePrimStatus st = slime_prim_prov_check(tbl, desc->prov, desc->buf, desc->len, desc->align, desc->alloc_id, 0);
+        if (st != SLIME_PRIM_OK) return dma_restore(desc, (uint8_t)SLIME_DMA_DEVICE_SUBMITTED, st);
     }
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&desc->bytes_transferred, bytes_transferred, __ATOMIC_RELEASE);
+#else
+    desc->bytes_transferred = bytes_transferred;
+#endif
+    dma_store_state(desc, (uint8_t)target_state);
     return SLIME_PRIM_OK;
 }
 
@@ -947,35 +939,7 @@ SlimePrimStatus slime_prim_dma_complete(
     uint64_t expected_seq,
     size_t bytes_transferred
 ) {
-    if (!desc) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    uint8_t cur = dma_load_state(desc);
-    if (cur != SLIME_DMA_DEVICE_SUBMITTED) {
-        return (expected_seq != desc->seq) ? SLIME_PRIM_ERR_DMA_STALE_SEQ : SLIME_PRIM_ERR_DMA_STATE;
-    }
-    if (expected_seq != desc->seq) {
-        return SLIME_PRIM_ERR_DMA_STALE_SEQ;
-    }
-    if (bytes_transferred > desc->len) {
-        return SLIME_PRIM_ERR_OOB;
-    }
-    if (tbl) {
-        SlimePrimStatus st = slime_prim_prov_check(tbl, desc->prov, desc->buf, desc->len, desc->align, desc->alloc_id, 0);
-        if (st != SLIME_PRIM_OK) {
-            return st;
-        }
-    }
-#if defined(__GNUC__) || defined(__clang__)
-    __atomic_store_n(&desc->bytes_transferred, bytes_transferred, __ATOMIC_RELEASE);
-#else
-    desc->bytes_transferred = bytes_transferred;
-#endif
-    uint8_t expected = (uint8_t)SLIME_DMA_DEVICE_SUBMITTED;
-    if (!dma_cas_state(desc, &expected, (uint8_t)SLIME_DMA_DEVICE_COMPLETE)) {
-        return SLIME_PRIM_ERR_DMA_STATE;
-    }
-    return SLIME_PRIM_OK;
+    return dma_transition_from_submitted(desc, tbl, expected_seq, bytes_transferred, SLIME_DMA_DEVICE_COMPLETE);
 }
 
 SlimePrimStatus slime_prim_dma_cancel(
@@ -983,78 +947,39 @@ SlimePrimStatus slime_prim_dma_cancel(
     const SlimeProvTable *tbl,
     uint64_t expected_seq
 ) {
-    if (!desc) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    uint8_t cur = dma_load_state(desc);
-    if (cur != SLIME_DMA_DEVICE_SUBMITTED) {
-        return (expected_seq != desc->seq) ? SLIME_PRIM_ERR_DMA_STALE_SEQ : SLIME_PRIM_ERR_DMA_STATE;
-    }
-    if (expected_seq != desc->seq) {
-        return SLIME_PRIM_ERR_DMA_STALE_SEQ;
-    }
-    if (tbl) {
-        SlimePrimStatus st = slime_prim_prov_check(tbl, desc->prov, desc->buf, desc->len, desc->align, desc->alloc_id, 0);
-        if (st != SLIME_PRIM_OK) {
-            return st;
-        }
-    }
-#if defined(__GNUC__) || defined(__clang__)
-    __atomic_store_n(&desc->bytes_transferred, (size_t)0, __ATOMIC_RELEASE);
-#else
-    desc->bytes_transferred = 0;
-#endif
-    uint8_t expected = (uint8_t)SLIME_DMA_DEVICE_SUBMITTED;
-    if (!dma_cas_state(desc, &expected, (uint8_t)SLIME_DMA_DEVICE_CANCELLED)) {
-        return SLIME_PRIM_ERR_DMA_STATE;
-    }
-    return SLIME_PRIM_OK;
+    return dma_transition_from_submitted(desc, tbl, expected_seq, 0, SLIME_DMA_DEVICE_CANCELLED);
 }
 
 SlimePrimStatus slime_prim_dma_reclaim(SlimeDmaDesc *desc, SlimeProvTable *tbl, SlimePin *pin_opt) {
-    if (!desc) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
+    if (!desc) return SLIME_PRIM_ERR_NULL_PTR;
     uint8_t cur = dma_load_state(desc);
-    if (cur == SLIME_DMA_DEVICE_SUBMITTED) {
-        return SLIME_PRIM_ERR_DMA_BUSY;
-    }
-    if (cur != SLIME_DMA_CPU_OWNED
-        && cur != SLIME_DMA_DEVICE_COMPLETE
-        && cur != SLIME_DMA_DEVICE_CANCELLED) {
+    if (dma_state_is_busy(cur)) return SLIME_PRIM_ERR_DMA_BUSY;
+    if (cur != SLIME_DMA_CPU_OWNED && cur != SLIME_DMA_DEVICE_COMPLETE && cur != SLIME_DMA_DEVICE_CANCELLED) {
         return SLIME_PRIM_ERR_DMA_STATE;
     }
+    uint8_t expected = cur;
+    if (!dma_cas_state(desc, &expected, (uint8_t)SLIME_DMA_TRANSITION)) {
+        return dma_state_is_busy(expected) ? SLIME_PRIM_ERR_DMA_BUSY : SLIME_PRIM_ERR_DMA_STATE;
+    }
     if (desc->has_external_pin) {
-        if (!pin_opt) {
-            return SLIME_PRIM_ERR_PINNED;
-        }
-        if ((uintptr_t)pin_opt != desc->submitted_pin_addr) {
-            return SLIME_PRIM_ERR_INVALID_ARG;
-        }
+        if (!pin_opt) return dma_restore(desc, cur, SLIME_PRIM_ERR_PINNED);
+        if ((uintptr_t)pin_opt != desc->submitted_pin_addr) return dma_restore(desc, cur, SLIME_PRIM_ERR_INVALID_ARG);
     } else if (pin_opt) {
-        return SLIME_PRIM_ERR_INVALID_ARG;
+        return dma_restore(desc, cur, SLIME_PRIM_ERR_INVALID_ARG);
     }
     if (desc->prov_pinned) {
-        if (!tbl) {
-            return SLIME_PRIM_ERR_INVALID_ARG;
-        }
+        if (!tbl) return dma_restore(desc, cur, SLIME_PRIM_ERR_INVALID_ARG);
         SlimePrimStatus st = slime_prim_prov_unpin(tbl, desc->prov);
-        if (st != SLIME_PRIM_OK) {
-            return st;
-        }
+        if (st != SLIME_PRIM_OK) return dma_restore(desc, cur, st);
         desc->prov_pinned = 0;
     }
     if (desc->has_external_pin && pin_opt && pin_opt->active) {
         if (pin_opt->ptr != desc->buf || !pin_opt->owner_pins || *pin_opt->owner_pins == 0) {
-            return SLIME_PRIM_ERR_INVALID_ARG;
+            return dma_restore(desc, cur, SLIME_PRIM_ERR_INVALID_ARG);
         }
-        if (pin_opt->slot_pins && *pin_opt->slot_pins == 0) {
-            return SLIME_PRIM_ERR_INVALID_ARG;
-        }
+        if (pin_opt->slot_pins && *pin_opt->slot_pins == 0) return dma_restore(desc, cur, SLIME_PRIM_ERR_INVALID_ARG);
         *pin_opt->owner_pins -= 1;
-        if (pin_opt->slot_pins) {
-            *pin_opt->slot_pins -= 1;
-        }
+        if (pin_opt->slot_pins) *pin_opt->slot_pins -= 1;
         pin_opt->active = 0;
     }
     desc->has_external_pin = 0;
