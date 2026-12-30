@@ -28,7 +28,11 @@ WORKFLOW = ".github/workflows/ci.yml"
 POLICY = "slime-ci.toml"
 # Job IDs alone cannot bind their implementation to the GROUPS map.
 # Linux includes WebGL2 readback in Chrome and the GTK viewer in an AT-SPI session.
-REVIEWED_WORKFLOW = "7ede0a7e2080b77633ea12664bcf6a5bbb89a0d285c49198bf139436c3704de8"
+# The v0.1.0 release, packaging and CI self-check jobs are reviewed workflow
+# jobs outside the four shadow runner providers; REVIEWED_WORKFLOW pins the
+# exact workflow bytes for all of them.
+NON_SHADOW_JOBS = {"cross-targets", "desktop-package", "windows-installer-verify", "ci-self-check", "promotion"}
+REVIEWED_WORKFLOW = "0db855475d4f69d881931ccd4254986db6615e73ac069ad8b43137098d23c267"
 SHARED = {POLICY, "Cargo.toml", "slime.toml", "build.rs", "rust-toolchain",
           "rust-toolchain.toml", "package.json", "package-lock.json", "pnpm-lock.yaml", ".gitmodules"}
 
@@ -240,7 +244,7 @@ def observe(pair, row, weights, planner, cutoff, force, source):
     require(pair["policy_sha256"] == row["policy_sha256"] == digest(policy)
             and pair["workflow_sha256"] == row["workflow_sha256"] == digest(workflow), "stale policy or workflow")
     providers = re.findall(r"^  ([\w-]+):\s*$", workflow.decode().split("\njobs:\n", 1)[-1], re.M)
-    require(sorted(providers) == sorted(GROUPS) and digest(workflow) == REVIEWED_WORKFLOW,
+    require(sorted(providers) == sorted(set(GROUPS) | NON_SHADOW_JOBS) and digest(workflow) == REVIEWED_WORKFLOW,
             "unreviewed provider inventory or workflow")
     selected, graph = prediction(plan, paths, manifest_data(policy), read_file)
     keep = {name for name, checks in GROUPS.items() if selected & checks}
