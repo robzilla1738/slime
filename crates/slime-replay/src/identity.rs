@@ -53,7 +53,7 @@ impl InconclusiveReason {
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Corrupt => "corrupt",
             Self::Truncated => "truncated",
@@ -108,7 +108,7 @@ pub enum ExecutionEngine {
 }
 
 impl ExecutionEngine {
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Vm => "vm",
             Self::Jit => "jit",
@@ -148,7 +148,7 @@ pub enum OmissionReason {
 }
 
 impl OmissionReason {
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Redacted => "redacted",
             Self::RingOverflow => "ring_overflow",
@@ -191,7 +191,7 @@ pub enum DataClass {
 }
 
 impl DataClass {
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::ObservedExternal => "observed_external",
             Self::Computed => "computed",
@@ -268,7 +268,7 @@ impl Precision {
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::BitExact => "bit_exact",
             Self::LogicalOrderOnly => "logical_order_only",
@@ -343,7 +343,7 @@ pub enum ResourceFamily {
 }
 
 impl ResourceFamily {
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::NetConn => "NetConn",
             Self::DbConn => "DbConn",
@@ -391,12 +391,7 @@ impl ResourceIdentity {
         logical_name: impl Into<String>,
     ) -> Result<Self, IdentityError> {
         let name = logical_name.into();
-        if name.starts_with("ptr:") || name.starts_with("fd:") || name.starts_with("addr:") {
-            return Err(IdentityError::new(
-                InconclusiveReason::Corrupt,
-                format!("resource logical_name `{name}` must not encode raw ptr/fd/addr"),
-            ));
-        }
+        validate_resource_name(&name)?;
         Ok(Self {
             version: EXEC_IDENTITY_VERSION,
             family,
@@ -430,16 +425,7 @@ impl ResourceIdentity {
 
     fn validate(&self) -> Result<(), IdentityError> {
         check_version(self.version, "resource")?;
-        if self.logical_name.starts_with("ptr:")
-            || self.logical_name.starts_with("fd:")
-            || self.logical_name.starts_with("addr:")
-        {
-            return Err(IdentityError::new(
-                InconclusiveReason::Corrupt,
-                format!("forbidden raw handle prefix in `{}`", self.logical_name),
-            ));
-        }
-        Ok(())
+        validate_resource_name(&self.logical_name)
     }
 
     fn to_json(&self) -> Json {
@@ -668,6 +654,15 @@ impl SpanIdentity {
                 format!("span file_label `{}` must be a normalized basename", self.file_label),
             ));
         }
+        if self.end_line < self.line || (self.end_line == self.line && self.end_col < self.col) {
+            return Err(IdentityError::new(
+                InconclusiveReason::Corrupt,
+                format!(
+                    "inverted span range {}:{}..{}:{}",
+                    self.line, self.col, self.end_line, self.end_col
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -724,11 +719,71 @@ impl SpanIdentity {
     }
 }
 
+/// Kind of logical operation (keeps `RunEventKind` aligned verbatim with `contracts/v007_ops.toml`
+/// while distinguishing non-atomic local stores from `AtomicStore`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OperationKind {
+    RunEvent(RunEventKind),
+    LocalStore,
+}
+
+impl From<RunEventKind> for OperationKind {
+    fn from(k: RunEventKind) -> Self {
+        Self::RunEvent(k)
+    }
+}
+
+impl OperationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RunEvent(k) => k.as_str(),
+            Self::LocalStore => "local_store",
+        }
+    }
+
+    fn from_str_tag(s: &str) -> Option<Self> {
+        if s == "local_store" {
+            return Some(Self::LocalStore);
+        }
+        [
+            RunEventKind::CapCall,
+            RunEventKind::FsMetaRef,
+            RunEventKind::Cancel,
+            RunEventKind::RequestStart,
+            RunEventKind::TxPrestate,
+            RunEventKind::TxCommitIntent,
+            RunEventKind::TxOutcome,
+            RunEventKind::ResponseSent,
+            RunEventKind::ClientDisconnect,
+            RunEventKind::RecordGap,
+            RunEventKind::HandleOpen,
+            RunEventKind::HandleClose,
+            RunEventKind::ChanSend,
+            RunEventKind::ChanRecv,
+            RunEventKind::LockAcquire,
+            RunEventKind::LockRelease,
+            RunEventKind::AtomicLoad,
+            RunEventKind::AtomicStore,
+            RunEventKind::ChanClose,
+            RunEventKind::ChanTrySend,
+            RunEventKind::ChanWait,
+            RunEventKind::ChanWake,
+            RunEventKind::ChanTimeout,
+            RunEventKind::ChanCancel,
+            RunEventKind::TaskPark,
+            RunEventKind::TaskResume,
+        ]
+        .into_iter()
+        .find(|k| k.as_str() == s)
+        .map(Self::RunEvent)
+    }
+}
+
 /// Versioned logical operation identity across VM, JIT, and optimized native builds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OperationIdentity {
     pub version: u16,
-    pub kind: RunEventKind,
+    pub kind: OperationKind,
     pub target: String,
     pub func: String,
     pub occurrence: u32,
@@ -739,7 +794,7 @@ pub struct OperationIdentity {
 
 impl OperationIdentity {
     pub fn new(
-        kind: RunEventKind,
+        kind: impl Into<OperationKind>,
         target: impl Into<String>,
         func: impl Into<String>,
         occurrence: u32,
@@ -747,7 +802,7 @@ impl OperationIdentity {
     ) -> Self {
         Self {
             version: EXEC_IDENTITY_VERSION,
-            kind,
+            kind: kind.into(),
             target: target.into(),
             func: func.into(),
             occurrence,
@@ -772,7 +827,7 @@ impl OperationIdentity {
     fn to_json(&self) -> Json {
         Json::obj([
             ("version", Json::Uint(u64::from(self.version))),
-            ("kind", Json::Uint(u64::from(self.kind as u16))),
+            ("kind", Json::s(self.kind.as_str())),
             ("target", Json::s(&self.target)),
             ("func", Json::s(&self.func)),
             ("occurrence", Json::Uint(u64::from(self.occurrence))),
@@ -788,13 +843,11 @@ impl OperationIdentity {
             "operation",
         )?;
         let version = req_version(obj, "operation")?;
-        let raw_kind = u16::try_from(req_u64(obj, "kind", "operation")?).map_err(|_| {
-            IdentityError::new(InconclusiveReason::Corrupt, "operation kind overflow")
-        })?;
-        let kind = RunEventKind::from_u16(raw_kind).ok_or_else(|| {
+        let raw_kind = req_str(obj, "kind", "operation")?;
+        let kind = OperationKind::from_str_tag(raw_kind).ok_or_else(|| {
             IdentityError::new(
                 InconclusiveReason::Corrupt,
-                format!("unknown RunEventKind {raw_kind}"),
+                format!("unknown OperationKind `{raw_kind}`"),
             )
         })?;
         let op = Self {
@@ -831,20 +884,21 @@ impl EventIdentity {
         }
     }
 
-    /// Stable cross-engine key (excludes `run_id` so VM, JIT, and native runs link directly).
+    /// Stable cross-engine key (excludes `run_id` and raw `logical_seq` so
+    /// optimization elision and unrelated edits cannot shift logical identity).
     pub fn logical_key(&self) -> String {
         let mut h = Hasher::new("slime.event.v1");
         h.field_u16(self.version);
         h.field_str(&self.task.canonical_id());
         h.field_str(&self.op.digest());
-        h.field_u64(self.logical_seq);
         h.finish_hex()
     }
 
-    /// Unique identifier scoped to one concrete run.
+    /// Unique identifier scoped to one concrete run event instance.
     pub fn instance_id(&self) -> String {
         let mut h = Hasher::new("slime.event.instance.v1");
         h.field_str(&self.run_id);
+        h.field_u64(self.logical_seq);
         h.field_str(&self.logical_key());
         h.finish_hex()
     }
@@ -915,13 +969,30 @@ impl IdentityEvent {
             res.validate()?;
         }
         self.precision.validate()?;
-        if matches!(self.data_class, DataClass::Omitted(_))
-            && (self.payload_digest.is_some() || self.value_encoding.is_some())
-        {
-            return Err(IdentityError::new(
-                InconclusiveReason::Corrupt,
-                "omitted event must not carry payload_digest or value_encoding",
-            ));
+        match self.data_class {
+            DataClass::Omitted(_) => {
+                if self.payload_digest.is_some() || self.value_encoding.is_some() {
+                    return Err(IdentityError::new(
+                        InconclusiveReason::Corrupt,
+                        "omitted event must not carry payload_digest or value_encoding",
+                    ));
+                }
+                if self.precision != Precision::Unavailable {
+                    return Err(IdentityError::new(
+                        InconclusiveReason::Corrupt,
+                        "omitted event must carry unavailable precision",
+                    ));
+                }
+            }
+            DataClass::SampledMetric => {
+                if !matches!(self.precision, Precision::Sampled { .. }) {
+                    return Err(IdentityError::new(
+                        InconclusiveReason::Corrupt,
+                        "sampled_metric event must carry sampled precision",
+                    ));
+                }
+            }
+            DataClass::ObservedExternal | DataClass::Computed => {}
         }
         Ok(())
     }
@@ -997,7 +1068,7 @@ pub enum CausalEdgeKind {
 }
 
 impl CausalEdgeKind {
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::ProgramOrder => "program_order",
             Self::SpawnChild => "spawn_child",
@@ -1101,6 +1172,9 @@ impl CoverageManifest {
             && !self.truncated
             && self.dropped_events == 0
             && self.omitted_families.is_empty()
+            && self.sampled_families.is_empty()
+            && self.redacted_fields.is_empty()
+            && self.fidelity == ReplayFidelity::Exact
     }
 
     fn to_json(&self) -> Json {
@@ -1310,9 +1384,22 @@ impl IdentityTrace {
                 ),
             ));
         }
+        check_sorted_unique_strings(&self.manifest.redacted_fields, "manifest.redacted_fields")?;
         let mut keys = BTreeSet::new();
         for ev in &self.events {
             ev.validate()?;
+            if self.manifest.complete {
+                let fam = ev.family();
+                if !self.manifest.covered_families.contains(fam)
+                    || self.manifest.omitted_families.contains_key(fam)
+                    || self.manifest.sampled_families.contains(fam)
+                {
+                    return Err(IdentityError::new(
+                        InconclusiveReason::Corrupt,
+                        format!("complete manifest does not cleanly cover event family `{fam}`"),
+                    ));
+                }
+            }
             let key = ev.logical_key();
             if !keys.insert(key.clone()) {
                 return Err(IdentityError::new(
@@ -1340,6 +1427,15 @@ impl IdentityTrace {
                 ),
             ));
         }
+        if archive.header.portable && archive.header.fidelity != ReplayFidelity::Exact {
+            return Err(IdentityError::new(
+                InconclusiveReason::Corrupt,
+                format!(
+                    "SLMRUN01 marks portable=true with non-exact fidelity `{}`",
+                    archive.header.fidelity.as_str()
+                ),
+            ));
+        }
         let precision = match archive.header.fidelity {
             ReplayFidelity::Exact => Precision::BitExact,
             ReplayFidelity::LocalFastMath => Precision::LocalFastMath,
@@ -1347,15 +1443,20 @@ impl IdentityTrace {
         };
         let mut covered = BTreeSet::new();
         let mut omitted = BTreeMap::new();
-        let mut op_counts: BTreeMap<(String, String, u32), u32> = BTreeMap::new();
+        let mut op_counts: BTreeMap<(String, String, &'static str, u32), u32> = BTreeMap::new();
         let mut last_send_by_target: BTreeMap<u32, VecDeque<String>> = BTreeMap::new();
         let mut last_lock_release: BTreeMap<u32, String> = BTreeMap::new();
         let mut last_task_event: BTreeMap<u32, String> = BTreeMap::new();
+        let mut seen_seqs = BTreeSet::new();
         let mut events = Vec::with_capacity(archive.events.len());
         let mut edges = Vec::new();
         let mut has_gap = false;
 
         for ev in &archive.events {
+            if ev.seq == 0 || !seen_seqs.insert(ev.seq) {
+                has_gap = true;
+                omitted.insert("seq_integrity".to_owned(), OmissionReason::Corrupt);
+            }
             let fam = ev.kind.as_str().to_owned();
             if ev.kind == RunEventKind::RecordGap {
                 has_gap = true;
@@ -1365,7 +1466,9 @@ impl IdentityTrace {
             }
             let target = ev.target_id.to_string();
             let occ = {
-                let c = op_counts.entry((fam.clone(), target.clone(), ev.task_id)).or_insert(0);
+                let c = op_counts
+                    .entry((fam.clone(), target.clone(), "<runtime>", ev.task_id))
+                    .or_insert(0);
                 let cur = *c;
                 *c += 1;
                 cur
@@ -1383,7 +1486,7 @@ impl IdentityTrace {
                     h.field_u64(ev.arg_hash);
                     h.field_u64(ev.value);
                     (
-                        DataClass::ObservedExternal,
+                        classify_run_event(ev.kind),
                         precision,
                         Some(h.finish_hex()),
                         Some(format!("u64:{}:{}", ev.arg_hash, ev.value)),
@@ -1437,6 +1540,12 @@ impl IdentityTrace {
                 value_encoding,
             });
         }
+        if let Some(&max_seq) = seen_seqs.last() {
+            if max_seq != seen_seqs.len() as u64 {
+                has_gap = true;
+                omitted.insert("seq_gap".to_owned(), OmissionReason::Truncated);
+            }
+        }
 
         Ok(Self {
             version: EXEC_IDENTITY_VERSION,
@@ -1453,7 +1562,7 @@ impl IdentityTrace {
                 truncated: has_gap,
                 redacted_fields: Vec::new(),
                 event_count: events.len() as u64,
-                complete: !has_gap && archive.header.fidelity != ReplayFidelity::BoundaryTainted,
+                complete: !has_gap && archive.header.fidelity == ReplayFidelity::Exact,
             },
             events,
             causal_edges: edges,
@@ -1479,9 +1588,9 @@ impl IdentityTrace {
         let rec = archive.reconcile();
         let mut covered = BTreeSet::new();
         let mut omitted = BTreeMap::new();
-        let mut op_counts: BTreeMap<(String, String, u32), u32> = BTreeMap::new();
+        let mut op_counts: BTreeMap<(String, String, String, u32), u32> = BTreeMap::new();
         let mut req_start_key: BTreeMap<String, String> = BTreeMap::new();
-        let mut tx_intent_key: BTreeMap<LogicalHandle, String> = BTreeMap::new();
+        let mut tx_intent_key: BTreeMap<(String, LogicalHandle), String> = BTreeMap::new();
         let mut last_tx_outcome_key: BTreeMap<String, String> = BTreeMap::new();
         let mut events = Vec::with_capacity(archive.events.len());
         let mut edges = Vec::new();
@@ -1510,7 +1619,9 @@ impl IdentityTrace {
                 .as_ref()
                 .map_or("<request>", |s| s.func.as_str());
             let occ = {
-                let c = op_counts.entry((fam.clone(), target.clone(), ev.task_id)).or_insert(0);
+                let c = op_counts
+                    .entry((fam.clone(), target.clone(), func.to_owned(), ev.task_id))
+                    .or_insert(0);
                 let cur = *c;
                 *c += 1;
                 cur
@@ -1542,6 +1653,9 @@ impl IdentityTrace {
             let (data_class, precision, payload_digest, value_encoding) =
                 if ev.kind == RunEventKind::RecordGap {
                     (DataClass::Omitted(OmissionReason::Truncated), Precision::Unavailable, None, None)
+                } else if json_contains_redacted(&ev.payload) {
+                    omitted.insert(fam.clone(), OmissionReason::Redacted);
+                    (DataClass::Omitted(OmissionReason::Redacted), Precision::Unavailable, None, None)
                 } else {
                     let compact = ev.payload.to_compact();
                     let p = if ev.monotonic_ns.is_some() {
@@ -1550,7 +1664,7 @@ impl IdentityTrace {
                         Precision::LogicalOrderOnly
                     };
                     (
-                        DataClass::ObservedExternal,
+                        classify_run_event(ev.kind),
                         p,
                         Some(sha256_hex(compact.as_bytes())),
                         Some(compact),
@@ -1571,12 +1685,12 @@ impl IdentityTrace {
                         });
                     }
                     if let Some(h) = ev.handle {
-                        tx_intent_key.insert(h, key.clone());
+                        tx_intent_key.insert((ev.request_id.clone(), h), key.clone());
                     }
                 }
                 RunEventKind::TxOutcome => {
                     if let Some(h) = ev.handle {
-                        if let Some(intent) = tx_intent_key.remove(&h) {
+                        if let Some(intent) = tx_intent_key.remove(&(ev.request_id.clone(), h)) {
                             edges.push(CausalEdge {
                                 from: intent,
                                 to: key.clone(),
@@ -1618,10 +1732,19 @@ impl IdentityTrace {
         if !archive.header.redacted_fields.is_empty() {
             omitted.insert("redacted_fields".to_owned(), OmissionReason::Redacted);
         }
+        let mut redacted_fields = archive.header.redacted_fields.clone();
+        redacted_fields.sort();
+        redacted_fields.dedup();
         let fidelity = match archive.header.fidelity.as_str() {
             "exact" => ReplayFidelity::Exact,
             "local_fast_math" => ReplayFidelity::LocalFastMath,
-            _ => ReplayFidelity::BoundaryTainted,
+            "boundary_tainted" => ReplayFidelity::BoundaryTainted,
+            other => {
+                return Err(IdentityError::new(
+                    InconclusiveReason::Corrupt,
+                    format!("unknown SLMRUN02 fidelity `{other}`"),
+                ));
+            }
         };
         Ok(Self {
             version: EXEC_IDENTITY_VERSION,
@@ -1636,9 +1759,9 @@ impl IdentityTrace {
                 sampled_families: BTreeSet::new(),
                 dropped_events: archive.header.dropped_events,
                 truncated: archive.truncated_tail,
-                redacted_fields: archive.header.redacted_fields.clone(),
+                redacted_fields,
                 event_count: events.len() as u64,
-                complete: rec.complete,
+                complete: rec.complete && fidelity == ReplayFidelity::Exact,
             },
             events,
             causal_edges: edges,
@@ -1659,7 +1782,7 @@ impl IdentityTrace {
     ) -> Self {
         let mut covered = BTreeSet::new();
         let mut omitted = BTreeMap::new();
-        let mut op_counts: BTreeMap<(String, String, u32), u32> = BTreeMap::new();
+        let mut op_counts: BTreeMap<(String, String, String, u32), u32> = BTreeMap::new();
         let mut last_store_by_target: BTreeMap<String, String> = BTreeMap::new();
         let mut last_task_event: BTreeMap<u32, String> = BTreeMap::new();
         let mut events = Vec::with_capacity(observations.len());
@@ -1683,7 +1806,7 @@ impl IdentityTrace {
                         let enc = after.encode();
                         (
                             *task_id,
-                            RunEventKind::AtomicStore,
+                            OperationKind::LocalStore,
                             fn_name.to_owned(),
                             object.name.clone(),
                             DataClass::Computed,
@@ -1717,7 +1840,7 @@ impl IdentityTrace {
                         };
                         (
                             *task_id,
-                            RunEventKind::CapCall,
+                            OperationKind::RunEvent(RunEventKind::CapCall),
                             "<capability>".to_owned(),
                             tgt,
                             dc,
@@ -1736,7 +1859,9 @@ impl IdentityTrace {
                 covered.insert(fam.clone());
             }
             let occ = {
-                let c = op_counts.entry((fam, target.clone(), task_id)).or_insert(0);
+                let c = op_counts
+                    .entry((fam, target.clone(), func.clone(), task_id))
+                    .or_insert(0);
                 let cur = *c;
                 *c += 1;
                 cur
@@ -1756,7 +1881,7 @@ impl IdentityTrace {
                     resource: None,
                 });
             }
-            if matches!(kind, RunEventKind::AtomicStore) {
+            if matches!(kind, OperationKind::LocalStore) {
                 if let Some(prev) = last_store_by_target.insert(target, key.clone()) {
                     edges.push(CausalEdge {
                         from: prev,
@@ -1921,12 +2046,7 @@ pub fn link_execution_traces(
                 actual: "<missing>".to_owned(),
             };
         };
-        if b_ev.precision != c_ev.precision
-            && (matches!(b_ev.precision, Precision::BitExact)
-                || matches!(c_ev.precision, Precision::BitExact)
-                || matches!(b_ev.precision, Precision::LocalFastMath)
-                || matches!(c_ev.precision, Precision::LocalFastMath))
-        {
+        if b_ev.precision != c_ev.precision {
             return ObservationVerdict::inconclusive(
                 InconclusiveReason::FidelityDowngrade,
                 format!(
@@ -1990,18 +2110,18 @@ pub fn link_execution_traces(
         }
     }
 
-    // Verify causal edges connecting opt-invariant events agree across both traces.
-    let base_edges: BTreeSet<(&str, &str, CausalEdgeKind)> = baseline
+    // Verify causal edges (including resource identity) connecting opt-invariant events agree.
+    let base_edges: BTreeSet<(&str, &str, CausalEdgeKind, Option<&ResourceIdentity>)> = baseline
         .causal_edges
         .iter()
         .filter(|e| base_map.contains_key(&e.from) && base_map.contains_key(&e.to))
-        .map(|e| (e.from.as_str(), e.to.as_str(), e.kind))
+        .map(|e| (e.from.as_str(), e.to.as_str(), e.kind, e.resource.as_ref()))
         .collect();
-    let cand_edges: BTreeSet<(&str, &str, CausalEdgeKind)> = candidate
+    let cand_edges: BTreeSet<(&str, &str, CausalEdgeKind, Option<&ResourceIdentity>)> = candidate
         .causal_edges
         .iter()
         .filter(|e| cand_map.contains_key(&e.from) && cand_map.contains_key(&e.to))
-        .map(|e| (e.from.as_str(), e.to.as_str(), e.kind))
+        .map(|e| (e.from.as_str(), e.to.as_str(), e.kind, e.resource.as_ref()))
         .collect();
     if base_edges != cand_edges {
         return ObservationVerdict::Mismatch {
@@ -2043,18 +2163,7 @@ pub fn resolve_blame(
         return Ok(None);
     }
     for ev in &matches {
-        if matches!(ev.data_class, DataClass::Omitted(_)) {
-            return Err(IdentityError::new(
-                InconclusiveReason::OmittedData,
-                format!("target `{target}` has omitted observation"),
-            ));
-        }
-        if matches!(ev.data_class, DataClass::SampledMetric) {
-            return Err(IdentityError::new(
-                InconclusiveReason::SampledOnly,
-                format!("cannot assign exact blame from sampled metric on `{target}`"),
-            ));
-        }
+        check_blame_event(ev, &format!("target `{target}`"))?;
     }
     let max_seq = matches.iter().map(|ev| ev.id.logical_seq).max().unwrap_or(0);
     let winners: Vec<&IdentityEvent> = matches
@@ -2069,6 +2178,11 @@ pub fn resolve_blame(
     }
     let culprit = winners[0];
     let root_key = culprit.logical_key();
+    let by_key: BTreeMap<String, &IdentityEvent> = trace
+        .events
+        .iter()
+        .map(|ev| (ev.logical_key(), ev))
+        .collect();
     let mut incoming: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for edge in &trace.causal_edges {
         incoming.entry(edge.to.as_str()).or_default().push(edge.from.as_str());
@@ -2079,6 +2193,9 @@ pub fn resolve_blame(
     queue.push_back(root_key.as_str());
     visited.insert(root_key.as_str());
     while let Some(node) = queue.pop_front() {
+        if let Some(ev) = by_key.get(node) {
+            check_blame_event(ev, &format!("causal ancestor `{node}` of `{target}`"))?;
+        }
         chain.push(node.to_owned());
         if let Some(preds) = incoming.get(node) {
             let mut sorted = preds.clone();
@@ -2168,6 +2285,13 @@ pub fn decode_identity_trace_json(src: &str) -> Result<IdentityTrace, IdentityEr
         causal_edges,
     };
     trace.validate()?;
+    let canonical = encode_identity_trace_json(&trace)?;
+    if src != canonical {
+        return Err(IdentityError::new(
+            InconclusiveReason::Corrupt,
+            "SLMEID01 JSON is not in canonical compact sorted-key form",
+        ));
+    }
     Ok(trace)
 }
 
@@ -2270,11 +2394,117 @@ pub fn scalar_value_encoding(scalar: Scalar) -> String {
 fn incomplete_reason(m: &CoverageManifest) -> InconclusiveReason {
     if m.truncated || m.dropped_events > 0 {
         InconclusiveReason::Truncated
-    } else if !m.omitted_families.is_empty() {
+    } else if !m.omitted_families.is_empty() || !m.redacted_fields.is_empty() {
         InconclusiveReason::OmittedData
+    } else if !m.sampled_families.is_empty() {
+        InconclusiveReason::SampledOnly
+    } else if m.fidelity != ReplayFidelity::Exact {
+        InconclusiveReason::FidelityDowngrade
     } else {
         InconclusiveReason::MissingObservation
     }
+}
+
+fn validate_resource_name(name: &str) -> Result<(), IdentityError> {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("ptr:") || lower.starts_with("fd:") || lower.starts_with("addr:") {
+        return Err(IdentityError::new(
+            InconclusiveReason::Corrupt,
+            format!("resource logical_name `{name}` must not encode raw ptr/fd/addr"),
+        ));
+    }
+    let bytes = name.as_bytes();
+    let is_win_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\');
+    if name.starts_with('/') || name.starts_with('\\') || is_win_abs {
+        return Err(IdentityError::new(
+            InconclusiveReason::Corrupt,
+            format!("resource logical_name `{name}` must not encode an absolute path"),
+        ));
+    }
+    Ok(())
+}
+
+fn classify_run_event(kind: RunEventKind) -> DataClass {
+    match kind {
+        RunEventKind::CapCall
+        | RunEventKind::FsMetaRef
+        | RunEventKind::RequestStart
+        | RunEventKind::TxPrestate
+        | RunEventKind::TxOutcome
+        | RunEventKind::ResponseSent
+        | RunEventKind::ClientDisconnect
+        | RunEventKind::HandleOpen
+        | RunEventKind::HandleClose => DataClass::ObservedExternal,
+        RunEventKind::RecordGap => DataClass::Omitted(OmissionReason::Truncated),
+        RunEventKind::Cancel
+        | RunEventKind::TxCommitIntent
+        | RunEventKind::ChanSend
+        | RunEventKind::ChanRecv
+        | RunEventKind::LockAcquire
+        | RunEventKind::LockRelease
+        | RunEventKind::AtomicLoad
+        | RunEventKind::AtomicStore
+        | RunEventKind::ChanClose
+        | RunEventKind::ChanTrySend
+        | RunEventKind::ChanWait
+        | RunEventKind::ChanWake
+        | RunEventKind::ChanTimeout
+        | RunEventKind::ChanCancel
+        | RunEventKind::TaskPark
+        | RunEventKind::TaskResume => DataClass::Computed,
+    }
+}
+
+fn json_contains_redacted(val: &Json) -> bool {
+    match val {
+        Json::Str(s) => s == crate::policy::REDACTED_MARKER,
+        Json::Arr(items) => items.iter().any(json_contains_redacted),
+        Json::Obj(map) => map.values().any(json_contains_redacted),
+        _ => false,
+    }
+}
+
+fn check_blame_event(ev: &IdentityEvent, ctx: &str) -> Result<(), IdentityError> {
+    if matches!(ev.data_class, DataClass::Omitted(_)) {
+        return Err(IdentityError::new(
+            InconclusiveReason::OmittedData,
+            format!("{ctx} has omitted observation"),
+        ));
+    }
+    if matches!(ev.data_class, DataClass::SampledMetric) {
+        return Err(IdentityError::new(
+            InconclusiveReason::SampledOnly,
+            format!("cannot assign exact blame from sampled metric on {ctx}"),
+        ));
+    }
+    if matches!(ev.precision, Precision::Unavailable) {
+        return Err(IdentityError::new(
+            InconclusiveReason::MissingObservation,
+            format!("{ctx} has unavailable precision"),
+        ));
+    }
+    if matches!(ev.precision, Precision::Sampled { .. }) {
+        return Err(IdentityError::new(
+            InconclusiveReason::SampledOnly,
+            format!("{ctx} has sampled precision"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_sorted_unique_strings(items: &[String], ctx: &str) -> Result<(), IdentityError> {
+    for pair in items.windows(2) {
+        if pair[1] <= pair[0] {
+            return Err(IdentityError::new(
+                InconclusiveReason::Corrupt,
+                format!("{ctx} is not strictly sorted unique"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn resource_for_slimerun(kind: RunEventKind, target_id: u32) -> Option<ResourceIdentity> {
@@ -2291,14 +2521,27 @@ fn resource_for_slimerun(kind: RunEventKind, target_id: u32) -> Option<ResourceI
         RunEventKind::AtomicLoad | RunEventKind::AtomicStore => ResourceFamily::Atomic,
         _ => return None,
     };
-    let handle = LogicalHandle::new(1, target_id.saturating_add(1))?;
+    // Bijective mapping across 0..=u32::MAX (no collision at u32::MAX - 1 vs u32::MAX).
+    let (generation, slot) = if target_id == u32::MAX {
+        (2, 1)
+    } else {
+        (1, target_id + 1)
+    };
+    let handle = LogicalHandle::new(generation, slot)?;
     ResourceIdentity::new(family, handle, "").ok()
 }
 
 fn validate_causal_graph(keys: &BTreeSet<String>, edges: &[CausalEdge]) -> Result<(), IdentityError> {
     let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut indeg: BTreeMap<&str, usize> = keys.iter().map(|k| (k.as_str(), 0)).collect();
+    let mut seen = BTreeSet::new();
     for edge in edges {
+        if !seen.insert(edge) {
+            return Err(IdentityError::new(
+                InconclusiveReason::BrokenCausalEdge,
+                format!("duplicate causal edge `{}` -> `{}` ({})", edge.from, edge.to, edge.kind.as_str()),
+            ));
+        }
         if edge.from == edge.to {
             return Err(IdentityError::new(
                 InconclusiveReason::BrokenCausalEdge,

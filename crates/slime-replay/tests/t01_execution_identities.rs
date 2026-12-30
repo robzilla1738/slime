@@ -244,11 +244,11 @@ use slime_replay::vm_trace::{Observation, Scalar};
 use slime_replay::request_run::MAX_SLMRUN02_BYTES;
 use slime_replay::{
     decode_identity_trace_bin, decode_identity_trace_json, encode_identity_trace_bin,
-    encode_identity_trace_json, link_execution_traces, resolve_blame, CausalEdge, CausalEdgeKind,
-    CoverageManifest, DataClass, EventIdentity, ExecutionEngine, IdentityEvent, IdentityTrace,
-    InconclusiveReason, ObservationVerdict, OmissionReason, OperationIdentity, Precision,
-    ReplayFidelity, ResourceFamily, ResourceIdentity, RunEvent, SpanIdentity, TaskIdentity,
-    EXEC_IDENTITY_VERSION, MAX_TAPE_BYTES,
+    encode_identity_trace_json, link_execution_traces, resolve_blame, struct_schema_hash_in_module,
+    CausalEdge, CausalEdgeKind, CoverageManifest, DataClass, EventIdentity, ExecutionEngine,
+    IdentityEvent, IdentityTrace, InconclusiveReason, ObservationVerdict, OmissionReason,
+    OperationIdentity, OperationKind, Precision, ReplayFidelity, ResourceFamily,
+    ResourceIdentity, RunEvent, SpanIdentity, TaskIdentity, EXEC_IDENTITY_VERSION, MAX_TAPE_BYTES,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -404,6 +404,12 @@ fn slmeid01_roundtrip_and_strict_rejection_of_corrupt_truncated_incompatible_inp
     assert_ne!(extra, json);
     assert_eq!(decode_identity_trace_json(&extra).expect_err("extra").reason, InconclusiveReason::Corrupt);
 
+    // Non-canonical JSON (extra whitespace) -> Corrupt.
+    assert_eq!(
+        decode_identity_trace_json(&format!(" {json}")).expect_err("ws").reason,
+        InconclusiveReason::Corrupt
+    );
+
     // Duplicate JSON key -> Corrupt.
     let dup = json.replacen("\"format\":\"SLMEID01\",", "\"format\":\"SLMEID01\",\"format\":\"SLMEID01\",", 1);
     assert_ne!(dup, json);
@@ -499,7 +505,9 @@ fn link_execution_traces_handles_optimization_elision_provenance_and_inconclusiv
 
     // Sampled metric instead of exact observation -> Inconclusive(SampledOnly).
     let mut sampled = nat_trace.clone();
+    sampled.manifest.covered_families.remove("cap_call");
     sampled.manifest.sampled_families.insert("cap_call".to_owned());
+    sampled.manifest.complete = false;
     match link_execution_traces(&vm_trace, &sampled, &["cap_call"]) {
         ObservationVerdict::Inconclusive { reason: InconclusiveReason::SampledOnly, .. } => {}
         other => panic!("expected SampledOnly, got {other:?}"),
@@ -507,7 +515,9 @@ fn link_execution_traces_handles_optimization_elision_provenance_and_inconclusiv
 
     // Omitted family -> Inconclusive(OmittedData).
     let mut omitted = nat_trace.clone();
+    omitted.manifest.covered_families.remove("atomic_store");
     omitted.manifest.omitted_families.insert("atomic_store".to_owned(), OmissionReason::OptimizedOut);
+    omitted.manifest.complete = false;
     match link_execution_traces(&vm_trace, &omitted, &["atomic_store"]) {
         ObservationVerdict::Inconclusive { reason: InconclusiveReason::OmittedData, .. } => {}
         other => panic!("expected OmittedData, got {other:?}"),
@@ -637,4 +647,174 @@ fn rename_unrelated_local_preserves_blame_and_adapters_preserve_omissions() {
     let vt = IdentityTrace::from_vm_observations(&vm_obs, &empty_mod, |_| "test.slime".to_owned(), "dev", "vm-1", false, false);
     assert!(matches!(vt.events[0].data_class, DataClass::Omitted(OmissionReason::Uninstrumented)));
     assert_eq!(vt.events[1].data_class, DataClass::ObservedExternal);
+}
+
+#[test]
+fn round2_review_regressions_seq_independence_completeness_precision_and_schema() {
+    use slime_replay::{validate_schema_transition, RequestEvent};
+
+    let t0 = TaskIdentity::root(0);
+
+    // 1. Natural seq renumbering after eliding opt_invariant=false temp MUST still Match!
+    let vm_tmp = sample_event("vm", t0.clone(), RunEventKind::AtomicLoad, "_tmp", "f", 0, false, 1, "a.slime", 1, 1, DataClass::Computed, Precision::BitExact, Some("i32:1"));
+    let vm_out = sample_event("vm", t0.clone(), RunEventKind::CapCall, "Console.write", "f", 0, true, 2, "a.slime", 2, 1, DataClass::ObservedExternal, Precision::BitExact, Some("ok"));
+    let o2_out = sample_event("o2", t0.clone(), RunEventKind::CapCall, "Console.write", "f", 0, true, 1, "a.slime", 2, 1, DataClass::ObservedExternal, Precision::BitExact, Some("ok"));
+    let vm_t = IdentityTrace { version: EXEC_IDENTITY_VERSION, manifest: complete_manifest(ExecutionEngine::Vm, "dev", &[vm_tmp.clone(), vm_out.clone()]), events: vec![vm_tmp, vm_out], causal_edges: vec![] };
+    let o2_t = IdentityTrace { version: EXEC_IDENTITY_VERSION, manifest: complete_manifest(ExecutionEngine::Native, "O2", std::slice::from_ref(&o2_out)), events: vec![o2_out.clone()], causal_edges: vec![] };
+    assert!(matches!(link_execution_traces(&vm_t, &o2_t, &["cap_call"]), ObservationVerdict::Match { .. }));
+
+    // 2. Redacted fields, sampled families, and BoundaryTainted break is_truly_complete / blame / link.
+    let mut red = o2_t.clone();
+    red.manifest.redacted_fields.push("authorization".to_owned());
+    assert!(!red.manifest.is_truly_complete());
+    assert_eq!(resolve_blame(&red, "Console.write").expect_err("redacted blame").reason, InconclusiveReason::OmittedData);
+    assert!(matches!(link_execution_traces(&o2_t, &red, &["cap_call"]), ObservationVerdict::Inconclusive { reason: InconclusiveReason::OmittedData, .. }));
+
+    let mut taint = o2_t.clone();
+    taint.manifest.fidelity = ReplayFidelity::BoundaryTainted;
+    assert!(!taint.manifest.is_truly_complete());
+    assert!(matches!(link_execution_traces(&o2_t, &taint, &["cap_call"]), ObservationVerdict::Inconclusive { reason: InconclusiveReason::FidelityDowngrade, .. }));
+
+    // 3. MonotonicClock resolution mismatch MUST return Inconclusive(FidelityDowngrade).
+    let c1 = sample_event("a", t0.clone(), RunEventKind::CapCall, "Clock.now", "f", 0, true, 1, "a.slime", 1, 1, DataClass::ObservedExternal, Precision::MonotonicClock { resolution_ns: 1 }, Some("1"));
+    let c2 = sample_event("b", t0.clone(), RunEventKind::CapCall, "Clock.now", "f", 0, true, 1, "a.slime", 1, 1, DataClass::ObservedExternal, Precision::MonotonicClock { resolution_ns: 1_000_000_000 }, Some("1"));
+    let t_c1 = IdentityTrace { version: EXEC_IDENTITY_VERSION, manifest: complete_manifest(ExecutionEngine::Vm, "dev", std::slice::from_ref(&c1)), events: vec![c1], causal_edges: vec![] };
+    let t_c2 = IdentityTrace { version: EXEC_IDENTITY_VERSION, manifest: complete_manifest(ExecutionEngine::Native, "O2", std::slice::from_ref(&c2)), events: vec![c2], causal_edges: vec![] };
+    assert!(matches!(link_execution_traces(&t_c1, &t_c2, &["cap_call"]), ObservationVerdict::Inconclusive { reason: InconclusiveReason::FidelityDowngrade, .. }));
+
+    // 4. Causal edge resource mismatch MUST return Mismatch.
+    let r1 = ResourceIdentity::new(ResourceFamily::Channel, LogicalHandle::new(1, 1).expect("h"), "a").expect("r1");
+    let r2 = ResourceIdentity::new(ResourceFamily::Channel, LogicalHandle::new(1, 2).expect("h"), "b").expect("r2");
+    let e1 = sample_event("r", t0.clone(), RunEventKind::ChanSend, "q", "f", 0, true, 1, "a.slime", 1, 1, DataClass::Computed, Precision::BitExact, Some("1"));
+    let e2 = sample_event("r", t0.clone(), RunEventKind::ChanRecv, "q", "f", 0, true, 2, "a.slime", 2, 1, DataClass::Computed, Precision::BitExact, Some("1"));
+    let te1 = IdentityTrace { version: EXEC_IDENTITY_VERSION, manifest: complete_manifest(ExecutionEngine::Vm, "dev", &[e1.clone(), e2.clone()]), events: vec![e1.clone(), e2.clone()], causal_edges: vec![CausalEdge { from: e1.logical_key(), to: e2.logical_key(), kind: CausalEdgeKind::ChannelSendRecv, resource: Some(r1) }] };
+    let te2 = IdentityTrace { version: EXEC_IDENTITY_VERSION, manifest: complete_manifest(ExecutionEngine::Native, "O2", &[e1.clone(), e2.clone()]), events: vec![e1.clone(), e2.clone()], causal_edges: vec![CausalEdge { from: e1.logical_key(), to: e2.logical_key(), kind: CausalEdgeKind::ChannelSendRecv, resource: Some(r2) }] };
+    assert!(matches!(link_execution_traces(&te1, &te2, &["chan_send", "chan_recv"]), ObservationVerdict::Mismatch { .. }));
+
+    // 5. Omitted causal ancestor blocks resolve_blame!
+    let mut anc_om = sample_event("r", t0.clone(), RunEventKind::CapCall, "Net.read", "f", 0, true, 1, "a.slime", 1, 1, DataClass::Omitted(OmissionReason::Redacted), Precision::Unavailable, None);
+    anc_om.payload_digest = None;
+    anc_om.value_encoding = None;
+    let dep = sample_event("r", t0.clone(), RunEventKind::CapCall, "Db.write", "f", 0, true, 2, "a.slime", 2, 1, DataClass::ObservedExternal, Precision::BitExact, Some("ok"));
+    let tr_anc = IdentityTrace { version: EXEC_IDENTITY_VERSION, manifest: complete_manifest(ExecutionEngine::Vm, "dev", &[anc_om.clone(), dep.clone()]), events: vec![anc_om.clone(), dep.clone()], causal_edges: vec![CausalEdge { from: anc_om.logical_key(), to: dep.logical_key(), kind: CausalEdgeKind::ProgramOrder, resource: None }] };
+    assert_eq!(resolve_blame(&tr_anc, "Db.write").expect_err("omitted ancestor").reason, InconclusiveReason::OmittedData);
+
+    // 6. Validation invariants: (SampledMetric, BitExact), (Omitted, BitExact), duplicate edge, inverted span, uppercase FD:/PTR:/ADDR:, abs path, unsorted redacted_fields, uncovered family.
+    let mut bad_samp = o2_out.clone();
+    bad_samp.data_class = DataClass::SampledMetric;
+    bad_samp.precision = Precision::BitExact;
+    let tr_bad_samp = IdentityTrace { version: EXEC_IDENTITY_VERSION, manifest: complete_manifest(ExecutionEngine::Vm, "dev", &[bad_samp.clone()]), events: vec![bad_samp], causal_edges: vec![] };
+    assert_eq!(tr_bad_samp.validate().expect_err("sampled+exact").reason, InconclusiveReason::Corrupt);
+
+    let mut dup_edge = te1.clone();
+    dup_edge.causal_edges.push(dup_edge.causal_edges[0].clone());
+    assert_eq!(dup_edge.validate().expect_err("dup edge").reason, InconclusiveReason::BrokenCausalEdge);
+
+    let mut inv_span = o2_t.clone();
+    inv_span.events[0].span.end_line = 0;
+    assert_eq!(inv_span.validate().expect_err("inverted span").reason, InconclusiveReason::Corrupt);
+
+    let mut uncov = o2_t.clone();
+    uncov.manifest.covered_families.clear();
+    assert_eq!(uncov.validate().expect_err("uncovered").reason, InconclusiveReason::Corrupt);
+
+    let mut unsort_red = o2_t.clone();
+    unsort_red.manifest.redacted_fields = vec!["z".to_owned(), "a".to_owned()];
+    assert_eq!(unsort_red.validate().expect_err("unsorted redacted").reason, InconclusiveReason::Corrupt);
+
+    for bad_res in ["FD:3", "PTR:0x1", "ADDR:9", "/etc/passwd", "C:\\Windows\\x"] {
+        assert!(ResourceIdentity::new(ResourceFamily::File, LogicalHandle::new(1, 1).expect("h"), bad_res).is_err(), "accepted {bad_res}");
+    }
+
+    // 7. SLMRUN02 seq gap, handle overflow/packed mismatch, malformed span, unknown fidelity.
+    let mut gap_arch = RequestArchive::new(RequestHeader::default());
+    gap_arch.events = vec![
+        ev(1, RunEventKind::RequestStart, "A", None, Json::Null),
+        ev(3, RunEventKind::ResponseSent, "A", None, Json::Null),
+    ];
+    assert!(!gap_arch.reconcile().complete);
+
+    let bad_hdr_json = Json::obj([
+        ("format_version", Json::Uint(u64::from(SLMRUN02_VERSION))),
+        ("schema_version", Json::Uint(1)),
+        ("complete", Json::Bool(true)),
+        ("fidelity", Json::s("banana")),
+    ]);
+    assert!(RequestHeader::from_json(&bad_hdr_json).is_err());
+
+    let bad_packed = Json::obj([
+        ("handle", Json::obj([("gen", Json::Uint(1)), ("slot", Json::Uint(2)), ("packed", Json::Uint(999))])),
+        ("payload", Json::Null),
+    ]);
+    assert!(RequestEvent::from_json(1, RunEventKind::HandleOpen as u16, &bad_packed).is_err());
+
+    let overflow_gen = Json::obj([
+        ("handle", Json::obj([("gen", Json::Uint(u64::from(u32::MAX) + 2)), ("slot", Json::Uint(1))])),
+        ("payload", Json::Null),
+    ]);
+    assert!(RequestEvent::from_json(1, RunEventKind::HandleOpen as u16, &overflow_gen).is_err());
+
+    let bad_span = Json::obj([("span", Json::s("not-an-object")), ("payload", Json::Null)]);
+    assert!(RequestEvent::from_json(1, RunEventKind::RequestStart as u16, &bad_span).is_err());
+
+    // 8. SLMRUN01 u32::MAX-1 vs u32::MAX distinct resources, BoundaryTainted+portable rejected,
+    //    computed classification for sync ops, and seq gap detection.
+    let mut max_arch = SlimerunArchive::new(SlimerunHeader::default());
+    max_arch.events.push(RunEvent { task_id: 0, kind: RunEventKind::ChanSend, target_id: u32::MAX - 1, seq: 1, arg_hash: 0, value: 1 });
+    max_arch.events.push(RunEvent { task_id: 0, kind: RunEventKind::ChanSend, target_id: u32::MAX, seq: 3, arg_hash: 0, value: 2 });
+    let max_t = IdentityTrace::from_slimerun(&max_arch, ExecutionEngine::Native, "O2", "m").expect("adapt");
+    assert_ne!(max_t.events[0].resource, max_t.events[1].resource);
+    assert_eq!(max_t.events[0].data_class, DataClass::Computed);
+    assert!(!max_t.manifest.is_truly_complete(), "seq gap 1->3 must mark SLMRUN01 incomplete");
+
+    let mut bt = SlimerunArchive::new(SlimerunHeader::default());
+    bt.header.fidelity = ReplayFidelity::BoundaryTainted;
+    bt.header.portable = true;
+    let raw_bt = encode_slimerun_bin(&bt).expect("encode");
+    assert!(decode_slimerun_bin(&raw_bt).is_err(), "BoundaryTainted+portable must fail decode");
+
+    // 9. from_request_archive never links TxCommitIntent(A, h) -> TxOutcome(B, h) across request_ids.
+    let mut cross = RequestArchive::new(RequestHeader::default());
+    cross.events = vec![
+        ev(1, RunEventKind::RequestStart, "A", LogicalHandle::new(1, 2), Json::Null),
+        ev(2, RunEventKind::TxCommitIntent, "A", LogicalHandle::new(1, 3), Json::Null),
+        ev(3, RunEventKind::TxOutcome, "B", LogicalHandle::new(1, 3), Json::obj([("outcome", Json::s("committed"))])),
+    ];
+    let cross_t = IdentityTrace::from_request_archive(&cross, ExecutionEngine::Native, "O2", "c").expect("adapt");
+    assert!(!cross_t.causal_edges.iter().any(|e| e.kind == CausalEdgeKind::TxIntentToOutcome));
+
+    // 10. from_request_archive flags <REDACTED> payloads.
+    let mut red_arch = RequestArchive::new(RequestHeader::default());
+    red_arch.events = vec![ev(1, RunEventKind::RequestStart, "A", None, Json::obj([("token", Json::s("<REDACTED>"))]))];
+    let red_t = IdentityTrace::from_request_archive(&red_arch, ExecutionEngine::Native, "O2", "r").expect("adapt");
+    assert!(matches!(red_t.events[0].data_class, DataClass::Omitted(OmissionReason::Redacted)));
+    assert!(!red_t.manifest.is_truly_complete());
+
+    // 11. Stray unclosed DbTx HandleOpen outside RequestStart rejected by check_atomicity.
+    let mut stray_open = RequestArchive::new(RequestHeader::default());
+    stray_open.events = vec![
+        ev(1, RunEventKind::HandleOpen, "A", LogicalHandle::new(1, 3), Json::obj([("handle_kind", Json::s("DbTx"))])),
+        ev(2, RunEventKind::RequestStart, "A", LogicalHandle::new(1, 2), Json::Null),
+        ev(3, RunEventKind::ResponseSent, "A", LogicalHandle::new(1, 2), Json::Null),
+    ];
+    assert!(check_atomicity(&stray_open, &BTreeSet::new()).is_err());
+
+    // 12. schema.rs rejects duplicate rename targets, duplicate fields, and hashes nested structs.
+    let mk_field = |n: &str, ty: Type| FieldDef { name: n.to_owned(), ty, span: Span::new(0, 0, 1), default_value: None };
+    let old_s = StructDef { id: StructId(0), name: "S".into(), fields: vec![mk_field("a", Type::I32), mk_field("b", Type::I32)], is_copy: false, is_world: false, span: Span::new(0, 0, 1) };
+    let new_s = StructDef { id: StructId(0), name: "S".into(), fields: vec![mk_field("x", Type::I32)], is_copy: false, is_world: false, span: Span::new(0, 0, 1) };
+    assert!(validate_schema_transition(&old_s, &new_s, &[("a".into(), "x".into()), ("b".into(), "x".into())]).is_err());
+    let dup_s = StructDef { id: StructId(0), name: "S".into(), fields: vec![mk_field("a", Type::I32), mk_field("a", Type::I32)], is_copy: false, is_world: false, span: Span::new(0, 0, 1) };
+    assert!(validate_schema_transition(&dup_s, &new_s, &[]).is_err());
+
+    let inner_a = StructDef { id: StructId(1), name: "Inner".into(), fields: vec![mk_field("v", Type::I32)], is_copy: false, is_world: false, span: Span::new(0, 0, 1) };
+    let inner_b = StructDef { id: StructId(1), name: "Inner".into(), fields: vec![mk_field("v", Type::I64)], is_copy: false, is_world: false, span: Span::new(0, 0, 1) };
+    let outer = StructDef { id: StructId(0), name: "Outer".into(), fields: vec![mk_field("inner", Type::Struct(StructId(1)))], is_copy: false, is_world: false, span: Span::new(0, 0, 1) };
+    assert_ne!(
+        struct_schema_hash_in_module(&outer, &[outer.clone(), inner_a]),
+        struct_schema_hash_in_module(&outer.clone(), &[outer, inner_b])
+    );
+
+    // 13. Ensure OperationKind::LocalStore is distinct from RunEventKind::AtomicStore.
+    assert_ne!(OperationKind::LocalStore.as_str(), OperationKind::RunEvent(RunEventKind::AtomicStore).as_str());
 }

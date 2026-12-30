@@ -697,6 +697,11 @@ pub fn decode_slimerun_bin(bytes: &[u8]) -> Result<SlimerunArchive, ReplayError>
             });
         }
     };
+    if portable && fidelity == ReplayFidelity::BoundaryTainted {
+        return Err(ReplayError::InvalidTape {
+            reason: "boundary_tainted SLMRUN01 archive cannot claim portable=true".to_owned(),
+        });
+    }
     let ring_tasks = c.u32()?;
     let ring_bytes_per_task = c.u32()?;
 

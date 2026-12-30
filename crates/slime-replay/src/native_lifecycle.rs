@@ -141,18 +141,19 @@ pub fn check_atomicity(
             RunEventKind::HandleOpen
                 if event.payload.get("handle_kind").and_then(Json::as_str) == Some("DbTx") =>
             {
-                if let Some(current) = active {
-                    if current != rid {
-                        return Err(format!("transaction outside request {current}"));
-                    }
-                    let handle = event.handle.ok_or("missing transaction handle")?;
-                    let last = tx_generations.entry(handle.slot).or_insert(0);
-                    if *last >= handle.generation || transactions.contains_key(&handle) {
-                        return Err(format!("reused transaction handle {}", handle.label()));
-                    }
-                    *last = handle.generation;
-                    transactions.insert(handle, (rid, false));
+                let Some(current) = active else {
+                    return Err(format!("transaction open outside active request for {rid}"));
+                };
+                if current != rid {
+                    return Err(format!("transaction outside request {current}"));
                 }
+                let handle = event.handle.ok_or("missing transaction handle")?;
+                let last = tx_generations.entry(handle.slot).or_insert(0);
+                if *last >= handle.generation || transactions.contains_key(&handle) {
+                    return Err(format!("reused transaction handle {}", handle.label()));
+                }
+                *last = handle.generation;
+                transactions.insert(handle, (rid, false));
             }
             RunEventKind::TxCommitIntent | RunEventKind::TxOutcome => {
                 if active.is_none() {

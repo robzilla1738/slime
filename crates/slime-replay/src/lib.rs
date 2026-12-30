@@ -33,7 +33,7 @@ pub use identity::{
     encode_identity_trace_json, link_execution_traces, resolve_blame, BlameAttribution,
     CausalEdge, CausalEdgeKind, CoverageManifest, DataClass, EventIdentity, ExecutionEngine,
     IdentityError, IdentityEvent, IdentityTrace, InconclusiveReason, LinkedEventPair,
-    ObservationVerdict, OmissionReason, OperationIdentity, Precision, ResourceFamily,
+    ObservationVerdict, OmissionReason, OperationIdentity, OperationKind, Precision, ResourceFamily,
     ResourceIdentity, SpanIdentity, TaskIdentity, EXEC_IDENTITY_MAGIC, EXEC_IDENTITY_VERSION,
     MAX_IDENTITY_BYTES, MAX_IDENTITY_EVENTS,
 };
@@ -72,7 +72,10 @@ pub use slimerun::{
     SYNC_BATCH_EVENTS, SYNC_WORD_TAG,
 };
 pub use smt::{export_quorum_intersection_bmc, SmtExpr, SmtProblem, SmtSort};
-pub use schema::{apply_schema_plan, struct_schema_hash, validate_schema_transition, FieldAction, SchemaPlan};
+pub use schema::{
+    apply_schema_plan, struct_schema_hash, struct_schema_hash_in_module,
+    validate_schema_transition, FieldAction, SchemaPlan,
+};
 pub use tape::{
     AssertOp, DeterminismProfile, Tape, TapeAssertion, TapeHeader, MAX_STRING_LEN, MAX_TAPE_BYTES,
     MAX_TAPE_EVENTS, TAPE_FORMAT_VERSION,
