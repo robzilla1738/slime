@@ -592,6 +592,37 @@
     "crates/slime-pkg/src/compile.rs"
    ]
   },
+  "L13": {
+   "agent": "l13-builder",
+   "branch": "v0.1.0/work/L13-support-trusted-systems-primitives",
+   "since": "2026-12-30T11:45:31Z",
+   "until": "2026-12-30T23:45:31Z",
+   "writes": [
+    "crates/slime-cli/src/commands/audit/mod.rs",
+    "crates/slime-cli/src/commands/verify",
+    "crates/slime-cli/src/v05_cli.rs",
+    "crates/slime-cli/tests/golden/commands/audit/json.txt",
+    "crates/slime-cli/tests/golden/commands/verify",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-cli/tests/l13_trusted_primitives.rs",
+    "crates/slime-interop/src/audit.rs",
+    "crates/slime-interop/src/lib.rs",
+    "crates/slime-mir/src/passes/verify/mod.rs",
+    "crates/slime-mir/src/passes/verify/trust.rs",
+    "crates/slime-mir/tests/l13_verify_trust.rs",
+    "crates/slime-pkg/src/lib.rs",
+    "crates/slime-pkg/src/manifest.rs",
+    "crates/slime-pkg/src/trusted_policy.rs",
+    "crates/slime-pkg/tests/l13_workspace_policy.rs",
+    "docs/spec/02-memory-and-tables.md",
+    "docs/v0.1.0/evidence/orders/L13",
+    "runtime/slime-rt-c/bench_l13_systems.c",
+    "runtime/slime-rt-c/slime_primitives.c",
+    "runtime/slime-rt-c/slime_primitives.h",
+    "runtime/slime-rt-c/test_l13_primitives.c",
+    "runtime/slime-rt-c/test_l13_systems.c"
+   ]
+  },
   "S03": {
    "agent": "s03-builder",
    "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
