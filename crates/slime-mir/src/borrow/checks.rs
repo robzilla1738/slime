@@ -209,6 +209,255 @@ pub(crate) fn check_linear_unconsumed(
     );
 }
 
+fn compose_borrow_range(parent: Option<BorrowRange>, sub: BorrowRange) -> Option<BorrowRange> {
+    let Some(p) = parent else {
+        return Some(sub);
+    };
+    let Some(BoundVal::Const(base)) = p.start else {
+        return Some(p);
+    };
+    let start = match sub.start {
+        Some(BoundVal::Const(s)) => base.checked_add(s).map(BoundVal::Const),
+        _ => Some(BoundVal::Const(base)),
+    };
+    let end = match sub.end {
+        Some(BoundVal::Const(e)) => base.checked_add(e).map(BoundVal::Const),
+        _ => p.end,
+    };
+    Some(BorrowRange { start, end })
+}
+
+fn append_container_loans(
+    module: &Module,
+    func: &Function,
+    state: &mut FlowState,
+    container: &Place,
+    value: &Operand,
+) {
+    let (Operand::Copy(src) | Operand::Move(src)) = value else {
+        return;
+    };
+    if !place_type(module, func, src)
+        .is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()))
+    {
+        return;
+    }
+    let path = loan_path(container, state.indices);
+    let incoming: Vec<_> = state
+        .projected_loans(src)
+        .map(|(loan, _)| ActiveBorrow {
+            borrower: container.local,
+            borrower_path: path.clone(),
+            ..loan.clone()
+        })
+        .collect();
+    if incoming.is_empty() {
+        return;
+    }
+    state.record_sources(&incoming);
+    let loans = Rc::make_mut(&mut state.borrows).entry(container.local).or_default();
+    for loan in incoming {
+        if !loans.iter().any(|existing| existing.same_obligation(&loan)) {
+            loans.push(loan);
+        }
+    }
+}
+
+fn record_or_escape_deref_loans(
+    func: &Function,
+    place: &Place,
+    incoming: Vec<ActiveBorrow>,
+    state: &mut FlowState,
+    span: Span,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    if incoming.is_empty() {
+        return;
+    }
+    let slot_targets: Vec<Place> = state
+        .borrows_for(place.local)
+        .iter()
+        .map(|b| b.target.clone())
+        .collect();
+    if slot_targets.is_empty() {
+        for loan in &incoming {
+            if loan.target.local.index() >= func.param_count {
+                let target_name = display_local_label(func, loan.target.local);
+                let slot_name = display_local_label(func, place.local);
+                diags.push(
+                    MirDiagnostic::error(
+                        "E_BORROW_ESCAPE",
+                        format!("cannot store borrow of local {target_name} through {slot_name}"),
+                        span,
+                    )
+                    .with_func(&func.name)
+                    .with_secondary(loan.span, "borrow created here"),
+                );
+            }
+        }
+        return;
+    }
+    for slot_target in slot_targets {
+        if slot_target.local.index() < func.param_count {
+            for loan in &incoming {
+                if loan.target.local.index() >= func.param_count {
+                    let target_name = display_local_label(func, loan.target.local);
+                    let slot_name = display_local_label(func, place.local);
+                    diags.push(
+                        MirDiagnostic::error(
+                            "E_BORROW_ESCAPE",
+                            format!("cannot store borrow of local {target_name} through {slot_name}"),
+                            span,
+                        )
+                        .with_func(&func.name)
+                        .with_secondary(loan.span, "borrow created here"),
+                    );
+                }
+            }
+        } else {
+            let slot_path = loan_path(&slot_target, state.indices);
+            let propagated: Vec<_> = incoming
+                .iter()
+                .map(|loan| ActiveBorrow {
+                    borrower: slot_target.local,
+                    borrower_path: slot_path.clone(),
+                    ..loan.clone()
+                })
+                .collect();
+            state.record_sources(&propagated);
+            let loans = Rc::make_mut(&mut state.borrows).entry(slot_target.local).or_default();
+            for loan in propagated {
+                if !loans.iter().any(|existing| existing.same_obligation(&loan)) {
+                    loans.push(loan);
+                }
+            }
+        }
+    }
+}
+
+fn stmt_reads_conflict(stmt: &Statement, dst: &Place, state: &FlowState) -> bool {
+    let op_hits = |op: &Operand| match op {
+        Operand::Copy(pl) | Operand::Move(pl) => state.conflicts(pl, dst),
+        Operand::Const(_) | Operand::FuncRef(_) => false,
+    };
+    match stmt {
+        Statement::TableRemove { table, handle, .. }
+        | Statement::TableSwapRemove { table, handle, .. } => {
+            state.conflicts(table, dst) || op_hits(handle)
+        }
+        Statement::ColumnsPop { columns, .. } => state.conflicts(columns, dst),
+        Statement::ColumnsRemove { columns, index, .. }
+        | Statement::ColumnsSwapRemove { columns, index, .. } => {
+            state.conflicts(columns, dst) || op_hits(index)
+        }
+        Statement::ColumnsWithAt { columns, index, extra_args, .. } => {
+            state.conflicts(columns, dst) || op_hits(index) || extra_args.iter().any(op_hits)
+        }
+        Statement::CapabilityCall { args, .. } => args.iter().any(op_hits),
+        _ => {
+            let mut hit = false;
+            visit_stmt_uses_and_def(stmt, |pl| hit |= state.conflicts(pl, dst));
+            hit
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_stmt_dst(
+    module: &Module,
+    func: &Function,
+    b: usize,
+    si: usize,
+    stmt: &Statement,
+    dst: &Place,
+    container: Option<&Place>,
+    state: &mut FlowState,
+    span: Span,
+    diags: &mut Vec<MirDiagnostic>,
+    plan: Option<&mut DropPlan>,
+) {
+    let overlaps_self = stmt_reads_conflict(stmt, dst, state);
+    let collect_container_loans = |state: &FlowState| -> Vec<ActiveBorrow> {
+        let Some(src) = container else {
+            return Vec::new();
+        };
+        if !place_type(module, func, dst)
+            .is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()))
+        {
+            return Vec::new();
+        }
+        let mut out: Vec<ActiveBorrow> = Vec::new();
+        for (loan, _) in state.projected_loans(src) {
+            let next = ActiveBorrow {
+                borrower: dst.local,
+                borrower_path: Vec::new(),
+                ..loan.clone()
+            };
+            if !out.iter().any(|existing| existing.same_obligation(&next)) {
+                out.push(next);
+            }
+        }
+        out
+    };
+    let incoming = collect_container_loans(state);
+    state.record_sources(&incoming);
+    if dst.is_plain_local() {
+        let l_idx = dst.local.index();
+        if module.has_linear_types() && state.moves.owns_storage(l_idx) {
+            check_linear_unconsumed(
+                module,
+                func,
+                dst.local,
+                state.moves.get(l_idx),
+                span,
+                "overwritten by statement",
+                diags,
+            );
+        }
+        let ty = &func.locals[l_idx].ty;
+        let is_heap = state.heap_allocs.contains(&dst.local);
+        if (module.type_needs_drop(ty) || is_heap) && state.moves.owns_storage(l_idx) {
+            if let Some(p) = plan {
+                let places = if is_heap {
+                    vec![dst.clone()]
+                } else {
+                    drop_places_for_state(module, ty, dst.clone(), state.moves.get(l_idx))
+                };
+                if !places.is_empty() {
+                    let stage = overlaps_self.then(|| ty.clone());
+                    p.before_stmt.insert((b, si), (places, stage));
+                }
+            }
+        }
+        state.remove_borrow(dst.local);
+        invalidate_bound_local(state, dst.local);
+        check_write_exclusivity(module, func, dst, state, span, diags);
+        state.moves.set_init(l_idx);
+        state.remove_heap_alloc(dst.local);
+        state.set_borrows(dst.local, incoming);
+    } else {
+        check_write_exclusivity(module, func, dst, state, span, diags);
+        if state.moves.owns_storage(dst.local.index()) {
+            if let Some(p) = plan {
+                if let Ok((ty, _)) = place_type(module, func, dst) {
+                    if module.type_needs_drop(&ty) {
+                        let stage = overlaps_self.then_some(ty);
+                        p.before_stmt.insert((b, si), (vec![dst.clone()], stage));
+                    }
+                }
+            }
+        }
+        if dst.projections.contains(&Projection::Deref) {
+            record_or_escape_deref_loans(func, dst, incoming, state, span, diags);
+        } else {
+            state.write_loans(dst.local, &loan_path(dst, state.indices), incoming);
+        }
+        if let Some(written) = static_proj_path(&dst.projections) {
+            state.moves.restore_partial_move(dst.local.index(), &written);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_stmt(
     module: &Module,
@@ -231,8 +480,11 @@ pub(crate) fn check_stmt(
             rvalue,
             span,
         } => {
-            let destination = (!place.projections.contains(&Projection::Deref))
-                .then(|| loan_path(place, state.indices));
+            let is_deref_dst = place.projections.contains(&Projection::Deref);
+            let destination = (!is_deref_dst).then(|| loan_path(place, state.indices));
+            let track_loans = destination.is_some()
+                || place_type(module, func, place)
+                    .is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()));
             // Check RHS reads/moves/borrows first.
             let mut new_borrows: Vec<ActiveBorrow> = Vec::new();
             let mut is_alloc = false;
@@ -261,7 +513,7 @@ pub(crate) fn check_stmt(
                 | Rvalue::Borrow { mutable, place: target } => {
                     check_place_initialized(func, target, state, *span, diags);
                     check_borrow_exclusivity(func, target, *mutable, None, None, state, *span, diags);
-                    if destination.is_some() {
+                    if track_loans {
                         let is_view = matches!(rvalue, Rvalue::BufferView { .. });
                         new_borrows.push(ActiveBorrow {
                             borrower: place.local,
@@ -289,9 +541,23 @@ pub(crate) fn check_stmt(
                         start: operand_bound(start, state.indices, state.single_def),
                         end: operand_bound(end, state.indices, state.single_def),
                     };
+                    let inherited: Vec<_> = state.projected_loans(source).map(|(loan, _)| loan.clone()).collect();
                     check_borrow_exclusivity(func, source, *mutable, Some(range), None, state, *span, diags);
-                    if destination.is_some() {
-                        let inherited: Vec<_> = state.projected_loans(source).map(|(loan, _)| loan).collect();
+                    for loan in &inherited {
+                        let sub_range = compose_borrow_range(loan.range, range);
+                        check_borrow_exclusivity_excluding(
+                            func,
+                            &loan.target,
+                            *mutable,
+                            sub_range,
+                            loan.col_fields.as_deref(),
+                            state,
+                            *span,
+                            diags,
+                            Some((source.local, &loan.borrower_path)),
+                        );
+                    }
+                    if track_loans {
                         // A shared slice is a copyable (pointer, length) header. A
                         // subrange keeps its original storage loans below. For
                         // external or static storage there may be no local loan
@@ -300,7 +566,7 @@ pub(crate) fn check_stmt(
                             place_type(module, func, source),
                             Ok((Type::Slice { mutable: false, .. }, _))
                         );
-                        if inherited.is_empty() && !shared_header {
+                        if !shared_header && source.local != place.local {
                             new_borrows.push(ActiveBorrow {
                                 borrower: place.local,
                                 borrower_path: Vec::new(),
@@ -311,23 +577,21 @@ pub(crate) fn check_stmt(
                                 col_fields: None,
                                 span: *span,
                             });
-                        } else {
-                            for loan in inherited {
-                                let sub_range = if loan.range.is_some() {
-                                    loan.range
-                                } else {
-                                    Some(range)
-                                };
-                                new_borrows.push(ActiveBorrow {
-                                    borrower: place.local,
-                                    borrower_path: Vec::new(),
-                                    target: loan.target.clone(),
-                                    mutable: *mutable,
-                                    is_view: true,
-                                    range: sub_range,
-                                    col_fields: loan.col_fields.clone(),
-                                    span: *span,
-                                });
+                        }
+                        for loan in inherited {
+                            let sub_range = compose_borrow_range(loan.range, range);
+                            let next = ActiveBorrow {
+                                borrower: place.local,
+                                borrower_path: Vec::new(),
+                                target: loan.target,
+                                mutable: *mutable,
+                                is_view: true,
+                                range: sub_range,
+                                col_fields: loan.col_fields,
+                                span: *span,
+                            };
+                            if !new_borrows.iter().any(|existing| existing.same_obligation(&next)) {
+                                new_borrows.push(next);
                             }
                         }
                     }
@@ -348,11 +612,30 @@ pub(crate) fn check_stmt(
                 Rvalue::TableNew { capacity, .. } => {
                     check_operand(module, func, capacity, state, *span, diags);
                 }
-                Rvalue::TableContains { table, handle }
-                | Rvalue::TableGet { table, handle } => {
+                Rvalue::TableContains { table, handle } => {
                     check_place_initialized(func, table, state, *span, diags);
                     check_read_exclusivity(func, table, false, state, *span, diags);
                     check_operand(module, func, handle, state, *span, diags);
+                }
+                Rvalue::TableGet { table, handle } => {
+                    check_place_initialized(func, table, state, *span, diags);
+                    check_read_exclusivity(func, table, false, state, *span, diags);
+                    check_operand(module, func, handle, state, *span, diags);
+                    if destination.is_some()
+                        && place_type(module, func, place)
+                            .is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()))
+                    {
+                        for (loan, _) in state.projected_loans(table) {
+                            let next = ActiveBorrow {
+                                borrower: place.local,
+                                borrower_path: Vec::new(),
+                                ..loan.clone()
+                            };
+                            if !new_borrows.iter().any(|existing| existing.same_obligation(&next)) {
+                                new_borrows.push(next);
+                            }
+                        }
+                    }
                 }
                 Rvalue::TableGetMut { table, handle } => {
                     check_place_initialized(func, table, state, *span, diags);
@@ -375,23 +658,44 @@ pub(crate) fn check_stmt(
                 Rvalue::TableInsert { table, value }
                 | Rvalue::TableTryInsert { table, value, .. } => {
                     check_place_initialized(func, table, state, *span, diags);
-                    check_write_exclusivity(func, table, state, *span, diags);
+                    check_write_exclusivity(module, func, table, state, *span, diags);
                     check_operand(module, func, value, state, *span, diags);
+                    append_container_loans(module, func, state, table, value);
+                }
+                Rvalue::TableHandleAt { table, dense_index } => {
+                    check_place_initialized(func, table, state, *span, diags);
+                    check_read_exclusivity(func, table, false, state, *span, diags);
+                    check_operand(module, func, dense_index, state, *span, diags);
                 }
                 Rvalue::TableGetAt { table, dense_index }
-                | Rvalue::TableHandleAt { table, dense_index }
                 | Rvalue::ColumnsGetAt { columns: table, index: dense_index } => {
                     check_place_initialized(func, table, state, *span, diags);
                     check_read_exclusivity(func, table, false, state, *span, diags);
                     check_operand(module, func, dense_index, state, *span, diags);
+                    if destination.is_some()
+                        && place_type(module, func, place)
+                            .is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()))
+                    {
+                        for (loan, _) in state.projected_loans(table) {
+                            let next = ActiveBorrow {
+                                borrower: place.local,
+                                borrower_path: Vec::new(),
+                                ..loan.clone()
+                            };
+                            if !new_borrows.iter().any(|existing| existing.same_obligation(&next)) {
+                                new_borrows.push(next);
+                            }
+                        }
+                    }
                 }
                 Rvalue::ColumnsNew { capacity, .. } => {
                     check_operand(module, func, capacity, state, *span, diags);
                 }
                 Rvalue::ColumnsTryPush { columns, value, .. } => {
                     check_place_initialized(func, columns, state, *span, diags);
-                    check_write_exclusivity(func, columns, state, *span, diags);
+                    check_write_exclusivity(module, func, columns, state, *span, diags);
                     check_operand(module, func, value, state, *span, diags);
+                    append_container_loans(module, func, state, columns, value);
                 }
                 Rvalue::ColumnsProject { columns, fields, mutable } => {
                     check_place_initialized(func, columns, state, *span, diags);
@@ -443,7 +747,25 @@ pub(crate) fn check_stmt(
                 }
                 Rvalue::TableIntoColumns { table: src }
                 | Rvalue::ColumnsIntoTable { columns: src, .. } => {
+                    let loans: Vec<_> = if destination.is_some()
+                        && place_type(module, func, place)
+                            .is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()))
+                    {
+                        state.projected_loans(src).map(|(l, _)| l.clone()).collect()
+                    } else {
+                        Vec::new()
+                    };
                     check_operand(module, func, &Operand::Move(src.clone()), state, *span, diags);
+                    for loan in loans {
+                        let next = ActiveBorrow {
+                            borrower: place.local,
+                            borrower_path: Vec::new(),
+                            ..loan
+                        };
+                        if !new_borrows.iter().any(|existing| existing.same_obligation(&next)) {
+                            new_borrows.push(next);
+                        }
+                    }
                 }
                 Rvalue::Alloc { count, .. } => {
                     check_operand(module, func, count, state, *span, diags);
@@ -454,7 +776,7 @@ pub(crate) fn check_stmt(
             // Keep the owner live through copies, aggregates, and narrower windows of a
             // borrowed buffer, preserving per-field paths so disjoint tuple/enum halves stay distinct.
             // Values whose types contain no reference or slice carry no borrow.
-            if destination.is_some()
+            if track_loans
                 && !state.borrows.is_empty()
                 && matches!(rvalue, Rvalue::Use(_) | Rvalue::Aggregate { .. })
                 && place_type(module, func, place)
@@ -522,17 +844,24 @@ pub(crate) fn check_stmt(
                         diags,
                     );
                 }
-                // Overwriting a previously initialized owning local drops the old value deterministically.
-                let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
-                    || state.heap_allocs.contains(&place.local);
-                if needs_drop && state.moves.owns_storage(l_idx) {
+                // Overwriting a previously initialized owning local drops its live fields deterministically.
+                let ty = &func.locals[l_idx].ty;
+                let is_heap = state.heap_allocs.contains(&place.local);
+                if (module.type_needs_drop(ty) || is_heap) && state.moves.owns_storage(l_idx) {
                     if let Some(p) = plan {
-                        let mut reads_self = false;
-                        visit_stmt_uses_and_def(stmt, |pl| {
-                            reads_self |= place_mentions_local(pl, place.local);
-                        });
-                        let stage = reads_self.then(|| func.locals[l_idx].ty.clone());
-                        p.before_stmt.insert((b, si), (place.clone(), stage));
+                        let places = if is_heap {
+                            vec![place.clone()]
+                        } else {
+                            drop_places_for_state(module, ty, place.clone(), state.moves.get(l_idx))
+                        };
+                        if !places.is_empty() {
+                            let mut reads_self = false;
+                            visit_stmt_uses_and_def(stmt, |pl| {
+                                reads_self |= place_mentions_local(pl, place.local);
+                            });
+                            let stage = reads_self.then(|| ty.clone());
+                            p.before_stmt.insert((b, si), (places, stage));
+                        }
                     }
                 }
                 // Ending previous borrow held by `place.local`.
@@ -540,7 +869,7 @@ pub(crate) fn check_stmt(
                 // Reassigning a bound local widens any live borrow range that referenced its old value.
                 invalidate_bound_local(state, place.local);
                 // Reject writing to a plain local that is currently borrowed by another live ref.
-                check_write_exclusivity(func, place, state, *span, diags);
+                check_write_exclusivity(module, func, place, state, *span, diags);
                 state.moves.set_init(l_idx);
                 if is_alloc {
                     state.set_heap_alloc(place.local);
@@ -552,7 +881,7 @@ pub(crate) fn check_stmt(
                 // Writing through a field/index/deref projection.
                 // Note: writing through `*r = ...` where `r` is a mutable Ref borrows `r` itself,
                 // not conflicting with `r`'s own target borrow!
-                check_write_exclusivity(func, place, state, *span, diags);
+                check_write_exclusivity(module, func, place, state, *span, diags);
                 // Overwriting an owned field must also destroy its old contents.
                 // An earlier move cleared the slot, so cleanup is safe on either
                 // side of a join where only one predecessor moved the field.
@@ -568,7 +897,7 @@ pub(crate) fn check_stmt(
                                     Rvalue::Use(Operand::Move(src)) if src.is_plain_local() && src.local != place.local => None,
                                     _ => Some(ty),
                                 };
-                                p.before_stmt.insert((b, si), (place.clone(), stage));
+                                p.before_stmt.insert((b, si), (vec![place.clone()], stage));
                             }
                         }
                     }
@@ -599,6 +928,8 @@ pub(crate) fn check_stmt(
                 }
                 if let Some(written) = destination {
                     state.write_loans(place.local, &written, new_borrows);
+                } else {
+                    record_or_escape_deref_loans(func, place, new_borrows, state, *span, diags);
                 }
                 if let Some(written) = static_proj_path(&place.projections) {
                     state.moves.restore_partial_move(place.local.index(), &written);
@@ -614,7 +945,7 @@ pub(crate) fn check_stmt(
             span,
         } => {
             check_place_initialized(func, table, state, *span, diags);
-            check_write_exclusivity(func, table, state, *span, diags);
+            check_write_exclusivity(module, func, table, state, *span, diags);
             check_operand(module, func, additional, state, *span, diags);
         }
         Statement::TableSet {
@@ -624,9 +955,10 @@ pub(crate) fn check_stmt(
             span,
         } => {
             check_place_initialized(func, table, state, *span, diags);
-            check_write_exclusivity(func, table, state, *span, diags);
+            check_write_exclusivity(module, func, table, state, *span, diags);
             check_operand(module, func, handle, state, *span, diags);
             check_operand(module, func, value, state, *span, diags);
+            append_container_loans(module, func, state, table, value);
         }
         Statement::TableSetAt {
             table,
@@ -635,9 +967,10 @@ pub(crate) fn check_stmt(
             span,
         } => {
             check_place_initialized(func, table, state, *span, diags);
-            check_write_exclusivity(func, table, state, *span, diags);
+            check_write_exclusivity(module, func, table, state, *span, diags);
             check_operand(module, func, dense_index, state, *span, diags);
             check_operand(module, func, value, state, *span, diags);
+            append_container_loans(module, func, state, table, value);
         }
         Statement::TableRemove {
             table,
@@ -652,13 +985,10 @@ pub(crate) fn check_stmt(
             span,
         } => {
             check_place_initialized(func, table, state, *span, diags);
-            check_write_exclusivity(func, table, state, *span, diags);
+            check_write_exclusivity(module, func, table, state, *span, diags);
             check_operand(module, func, handle, state, *span, diags);
             if let Some(d) = dst {
-                if d.is_plain_local() {
-                    invalidate_bound_local(state, d.local);
-                    state.moves.set_init(d.local.index());
-                }
+                finish_stmt_dst(module, func, b, si, stmt, d, Some(table), state, *span, diags, plan);
             }
         }
         Statement::TableRetainMut {
@@ -680,13 +1010,13 @@ pub(crate) fn check_stmt(
             ..
         } => {
             check_place_initialized(func, table, state, *span, diags);
-            check_write_exclusivity(func, table, state, *span, diags);
+            check_write_exclusivity(module, func, table, state, *span, diags);
             for ea in extra_args {
                 check_operand(module, func, ea, state, *span, diags);
                 let mut ps = Vec::new();
                 operand_places(ea, &mut ps);
                 for p in ps {
-                    let loans = state.borrows_for(p.local);
+                    let loans: Vec<_> = state.projected_loans(&p).map(|(brw, _)| brw).collect();
                     if !loans.is_empty() {
                         for brw in loans {
                             if state.conflicts(&brw.target, table) {
@@ -712,44 +1042,40 @@ pub(crate) fn check_stmt(
         }
         Statement::ColumnsReserve { columns, additional, span } => {
             check_place_initialized(func, columns, state, *span, diags);
-            check_write_exclusivity(func, columns, state, *span, diags);
+            check_write_exclusivity(module, func, columns, state, *span, diags);
             check_operand(module, func, additional, state, *span, diags);
         }
         Statement::ColumnsClear { columns, span } => {
             check_place_initialized(func, columns, state, *span, diags);
-            check_write_exclusivity(func, columns, state, *span, diags);
+            check_write_exclusivity(module, func, columns, state, *span, diags);
         }
         Statement::ColumnsPush { columns, value, span } => {
             check_place_initialized(func, columns, state, *span, diags);
-            check_write_exclusivity(func, columns, state, *span, diags);
+            check_write_exclusivity(module, func, columns, state, *span, diags);
             check_operand(module, func, value, state, *span, diags);
+            append_container_loans(module, func, state, columns, value);
         }
         Statement::ColumnsSetAt { columns, index, value, span } => {
             check_place_initialized(func, columns, state, *span, diags);
-            check_write_exclusivity(func, columns, state, *span, diags);
+            check_write_exclusivity(module, func, columns, state, *span, diags);
             check_operand(module, func, index, state, *span, diags);
             check_operand(module, func, value, state, *span, diags);
+            append_container_loans(module, func, state, columns, value);
         }
         Statement::ColumnsPop { columns, dst, span } => {
             check_place_initialized(func, columns, state, *span, diags);
-            check_write_exclusivity(func, columns, state, *span, diags);
+            check_write_exclusivity(module, func, columns, state, *span, diags);
             if let Some(d) = dst {
-                if d.is_plain_local() {
-                    invalidate_bound_local(state, d.local);
-                    state.moves.set_init(d.local.index());
-                }
+                finish_stmt_dst(module, func, b, si, stmt, d, Some(columns), state, *span, diags, plan);
             }
         }
         Statement::ColumnsRemove { columns, index, dst, span }
         | Statement::ColumnsSwapRemove { columns, index, dst, span } => {
             check_place_initialized(func, columns, state, *span, diags);
-            check_write_exclusivity(func, columns, state, *span, diags);
+            check_write_exclusivity(module, func, columns, state, *span, diags);
             check_operand(module, func, index, state, *span, diags);
             if let Some(d) = dst {
-                if d.is_plain_local() {
-                    invalidate_bound_local(state, d.local);
-                    state.moves.set_init(d.local.index());
-                }
+                finish_stmt_dst(module, func, b, si, stmt, d, Some(columns), state, *span, diags, plan);
             }
         }
         Statement::ColumnsWithAt {
@@ -763,7 +1089,7 @@ pub(crate) fn check_stmt(
         } => {
             check_place_initialized(func, columns, state, *span, diags);
             if *mutable {
-                check_write_exclusivity(func, columns, state, *span, diags);
+                check_write_exclusivity(module, func, columns, state, *span, diags);
             }
             check_operand(module, func, index, state, *span, diags);
             for ea in extra_args {
@@ -772,7 +1098,7 @@ pub(crate) fn check_stmt(
                     let mut ps = Vec::new();
                     operand_places(ea, &mut ps);
                     for p in ps {
-                        let loans = state.borrows_for(p.local);
+                        let loans: Vec<_> = state.projected_loans(&p).map(|(brw, _)| brw).collect();
                         if !loans.is_empty() {
                             for brw in loans {
                                 if state.conflicts(&brw.target, columns) {
@@ -797,17 +1123,14 @@ pub(crate) fn check_stmt(
                 }
             }
             if let Some(d) = dst {
-                if d.is_plain_local() {
-                    invalidate_bound_local(state, d.local);
-                    state.moves.set_init(d.local.index());
-                }
+                finish_stmt_dst(module, func, b, si, stmt, d, None, state, *span, diags, plan);
             }
         }
         Statement::Swap { a, b, span } => {
             check_place_initialized(func, a, state, *span, diags);
             check_place_initialized(func, b, state, *span, diags);
-            check_write_exclusivity(func, a, state, *span, diags);
-            check_write_exclusivity(func, b, state, *span, diags);
+            check_write_exclusivity(module, func, a, state, *span, diags);
+            check_write_exclusivity(module, func, b, state, *span, diags);
             if (a.projections.contains(&Projection::Deref) || b.projections.contains(&Projection::Deref))
                 && place_type(module, func, a).is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()))
             {
@@ -840,7 +1163,7 @@ pub(crate) fn check_stmt(
             ..
         } => {
             check_place_initialized(func, table, state, *span, diags);
-            check_write_exclusivity(func, table, state, *span, diags);
+            check_write_exclusivity(module, func, table, state, *span, diags);
             check_operand(module, func, handle_a, state, *span, diags);
             check_operand(module, func, handle_b, state, *span, diags);
             for ea in extra_args {
@@ -848,7 +1171,7 @@ pub(crate) fn check_stmt(
                 let mut ps = Vec::new();
                 operand_places(ea, &mut ps);
                 for p in ps {
-                    let loans = state.borrows_for(p.local);
+                    let loans: Vec<_> = state.projected_loans(&p).map(|(brw, _)| brw).collect();
                     if !loans.is_empty() {
                         for brw in loans {
                             if state.conflicts(&brw.target, table) {
@@ -880,10 +1203,7 @@ pub(crate) fn check_stmt(
             }
             check_call_arg_aliasing(func, args, state, *span, diags);
             if let Some(d) = dst {
-                if d.is_plain_local() {
-                    invalidate_bound_local(state, d.local);
-                    state.moves.set_init(d.local.index());
-                }
+                finish_stmt_dst(module, func, b, si, stmt, d, None, state, *span, diags, plan);
             }
         }
         Statement::Print { value, span, .. } => {
@@ -904,11 +1224,13 @@ pub(crate) fn check_stmt(
                         diags,
                     );
                 }
-                check_write_exclusivity(func, place, state, *span, diags);
+                check_write_exclusivity(module, func, place, state, *span, diags);
                 invalidate_bound_local(state, place.local);
                 state.moves.set_moved(place.local.index());
                 state.remove_borrow(place.local);
                 state.remove_heap_alloc(place.local);
+            } else {
+                check_write_exclusivity(module, func, place, state, *span, diags);
             }
         }
         Statement::StorageLive { local, .. } => {
@@ -930,11 +1252,18 @@ pub(crate) fn check_stmt(
                     diags,
                 );
             }
-            let needs_drop =
-                module.type_needs_drop(&func.locals[l_idx].ty) || state.heap_allocs.contains(local);
-            if needs_drop && state.moves.owns_storage(l_idx) {
+            let ty = &func.locals[l_idx].ty;
+            let is_heap = state.heap_allocs.contains(local);
+            if (module.type_needs_drop(ty) || is_heap) && state.moves.owns_storage(l_idx) {
                 if let Some(p) = plan {
-                    p.before_stmt.insert((b, si), (Place::local(*local), None));
+                    let places = if is_heap {
+                        vec![Place::local(*local)]
+                    } else {
+                        drop_places_for_state(module, ty, Place::local(*local), state.moves.get(l_idx))
+                    };
+                    if !places.is_empty() {
+                        p.before_stmt.insert((b, si), (places, None));
+                    }
                 }
             }
             invalidate_bound_local(state, *local);
