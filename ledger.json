@@ -511,6 +511,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/T01/README.md",
    "reviewer": "t01-reviewer"
   },
+  "T03": {
+   "at": "2026-12-30T17:46:40Z",
+   "author": "t03-builder",
+   "commit": "ffa425a328c66e5f7bb132e94afc45d69839351c",
+   "evidence": "docs/v0.1.0/evidence/orders/T03/README.md",
+   "reviewer": "t03-reviewer"
+  },
   "T06": {
    "at": "2026-12-30T09:19:09Z",
    "author": "t06-builder",
@@ -904,25 +911,6 @@
   }
  },
  "review": {
-  "T03": {
-   "agent": "t03-builder",
-   "branch": "v0.1.0/work/T03-replay-the-failing-decision-offline",
-   "commit": "845103bedb6e6aa2c5ae365919db9e8f0dd62407",
-   "evidence": "docs/v0.1.0/evidence/orders/T03/README.md",
-   "returned": "PR #139 (f911c0cc): 8 live-reproduced defects in independent blind adversarial review (is_forbidden_internal_cap bypasses, Truncated/Redacted exhaustive=true, non-portable arg denied with zero divergence, unrelated trap marked reproduced_failing_seq=true, args_sha256 silent truncation collision, RecordingHost stale next_annotation leak, explore_offline_vm_orders shared global step budget, CLI --tick cp.world_bytes arg prepend arity crash vs replay_bundle_on_vm).",
-   "since": "2026-12-30T17:02:57Z",
-   "submitted": "2026-12-30T17:36:16Z",
-   "writes": [
-    "crates/slime-cli/src/replay.rs",
-    "crates/slime-cli/tests/t03_offline_replay_cli.rs",
-    "crates/slime-replay/src/sim.rs",
-    "crates/slime-replay/src/task_orders.rs",
-    "crates/slime-replay/src/task_orders/offline.rs",
-    "crates/slime-replay/src/task_orders/por.rs",
-    "crates/slime-replay/tests/t03_offline_replay.rs",
-    "docs/v0.1.0/evidence/orders/T03"
-   ]
-  },
   "Y04": {
    "agent": "y04-builder",
    "branch": "v0.1.0/work/Y04-support-production-data-applications",
