@@ -1517,6 +1517,7 @@ impl<'m> crate::vm::Vm<'m> {
         vm.drop_count = snap.drop_count;
         vm.max_memory_bytes = snap.max_memory_bytes;
         vm.reserved_bytes = snap.reserved_bytes;
+        vm.memory_budget.restore(snap.max_memory_bytes, snap.reserved_bytes);
         vm.frames = snap
             .frames
             .into_iter()

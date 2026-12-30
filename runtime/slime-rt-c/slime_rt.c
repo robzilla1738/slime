@@ -27,10 +27,50 @@ static uint64_t g_live_bytes = 0;
 #define SLIME_MAX_FRAMES 512u
 #define SLIME_TRAP_SITE_NONE 0xffffffffu
 
-static uint32_t g_frame_depth = 0;
-static uint32_t g_frame_funcs[SLIME_MAX_FRAMES];
-static uint32_t g_frame_sites[SLIME_MAX_FRAMES];
-static uint32_t g_last_site_id = SLIME_TRAP_SITE_NONE;
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(SLIME_FREESTANDING)
+#define SLIME_TLS _Thread_local
+#else
+#define SLIME_TLS
+#endif
+static SLIME_TLS uint32_t g_frame_depth = 0;
+static SLIME_TLS uint32_t g_frame_funcs[SLIME_MAX_FRAMES];
+static SLIME_TLS uint32_t g_frame_sites[SLIME_MAX_FRAMES];
+static SLIME_TLS uint32_t g_last_site_id = SLIME_TRAP_SITE_NONE;
+
+#ifndef SLIME_FREESTANDING
+typedef struct SlimeFrameSave {
+    uint32_t depth;
+    uint32_t last_site_id;
+    uint32_t funcs[SLIME_MAX_FRAMES];
+    uint32_t sites[SLIME_MAX_FRAMES];
+} SlimeFrameSave;
+
+void slime_rt_swap_frame_tls(void **save_to, void **load_from) {
+    if (!save_to && load_from && *load_from) { free(*load_from); *load_from = 0; return; }
+    if (save_to) {
+        if (g_frame_depth == 0 && g_last_site_id == SLIME_TRAP_SITE_NONE) {
+            if (*save_to) { free(*save_to); *save_to = 0; }
+        } else {
+            SlimeFrameSave *s = (SlimeFrameSave *)*save_to;
+            if (!s) s = (SlimeFrameSave *)malloc(sizeof(*s));
+            if (s) {
+                uint32_t n = g_frame_depth < SLIME_MAX_FRAMES ? g_frame_depth : SLIME_MAX_FRAMES;
+                s->depth = g_frame_depth; s->last_site_id = g_last_site_id;
+                if (n > 0) { memcpy(s->funcs, g_frame_funcs, n * sizeof(uint32_t)); memcpy(s->sites, g_frame_sites, n * sizeof(uint32_t)); }
+                *save_to = s;
+            }
+        }
+    }
+    if (load_from && *load_from) {
+        SlimeFrameSave *s = (SlimeFrameSave *)*load_from;
+        uint32_t n = s->depth < SLIME_MAX_FRAMES ? s->depth : SLIME_MAX_FRAMES;
+        g_frame_depth = s->depth; g_last_site_id = s->last_site_id;
+        if (n > 0) { memcpy(g_frame_funcs, s->funcs, n * sizeof(uint32_t)); memcpy(g_frame_sites, s->sites, n * sizeof(uint32_t)); }
+    } else {
+        g_frame_depth = 0; g_last_site_id = SLIME_TRAP_SITE_NONE;
+    }
+}
+#endif
 
 #ifndef SLIME_FREESTANDING
 static char *g_trap_json = 0;
@@ -308,27 +348,12 @@ static const char *default_operand_kind(int32_t code) {
 #define SLIME_FLOAT_TEXT_CAP (DBL_MAX_10_EXP + 10)
 
 static void format_float_operand(double v, char *buf, size_t cap) {
-    if (v != v) {
-        snprintf(buf, cap, "NaN");
-        return;
-    }
-    if (v > 1e308 && v == v * 2.0) {
-        snprintf(buf, cap, "inf");
-        return;
-    }
-    if (v < -1e308 && v == v * 2.0) {
-        snprintf(buf, cap, "-inf");
-        return;
-    }
-    if (v == 0.0) {
-        snprintf(buf, cap, "0");
-        return;
-    }
+    if (v != v) { snprintf(buf, cap, "NaN"); return; }
+    if (v > 1e308 && v == v * 2.0) { snprintf(buf, cap, "inf"); return; }
+    if (v < -1e308 && v == v * 2.0) { snprintf(buf, cap, "-inf"); return; }
+    if (v == 0.0) { snprintf(buf, cap, "0"); return; }
     double av = v < 0.0 ? -v : v;
-    if (av < 1e15 && (double)(int64_t)v == v) {
-        snprintf(buf, cap, "%lld", (long long)(int64_t)v);
-        return;
-    }
+    if (av < 1e15 && (double)(int64_t)v == v) { snprintf(buf, cap, "%lld", (long long)(int64_t)v); return; }
     snprintf(buf, cap, "%.6f", v);
     size_t n = strlen(buf);
     while (n > 0 && buf[n - 1] == '0') buf[--n] = '\0';
