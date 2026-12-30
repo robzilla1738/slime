@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use slime_replay::request_run::RequestArchive;
+use slime_replay::mini_json::Json;
+use slime_replay::request_run::{RequestArchive, RequestEvent};
+use slime_replay::{CompactRingWriter, LogicalHandle, RunEventKind, RING_DATA_OFFSET};
 
 struct TempDir(PathBuf);
 impl TempDir {
@@ -195,4 +197,54 @@ fn native_shop_emits_delta_snapshots_redacts_secrets_and_reports_saturation() {
     let rep2 = arch2.reconcile();
     assert!(!rep2.complete);
     assert!(String::from_utf8_lossy(&out2.stderr).contains("recording incomplete"));
+}
+
+#[test]
+fn cli_rewind_recovers_torn_wrapped_slmrng01_ring() {
+    let dir = TempDir::new("ring_rewind");
+    let mut ring = CompactRingWriter::new(4096, 1_000_000, true).expect("ring");
+    let mut seq = 1u64;
+    let mut first_batch = 0usize;
+    for b in 0..8usize {
+        let mut batch = Vec::new();
+        for _ in 0..12 {
+            batch.push(RequestEvent {
+                seq,
+                kind: RunEventKind::CapCall,
+                task_id: 0,
+                request_id: format!("req_{b}"),
+                handle: LogicalHandle::new(1, 1),
+                monotonic_ns: Some(1_000_000 + seq * 1000),
+                span: None,
+                callers: Vec::new(),
+                payload: Json::obj([("detail", Json::s("stmt_exec"))]),
+            });
+            seq += 1;
+        }
+        let n = ring.append_batch(&batch).expect("append");
+        if b == 0 {
+            first_batch = n;
+        }
+    }
+    ring.mark_crash_dump();
+    let mut torn = ring.as_bytes().to_vec();
+    if RING_DATA_OFFSET + first_batch + 20 < torn.len() {
+        torn[RING_DATA_OFFSET + first_batch + 20] ^= 0xaa;
+    }
+    let ring_path = dir.path().join("crash.slimering");
+    fs::write(&ring_path, &torn).expect("write ring");
+
+    let out = Command::new(slime_bin())
+        .args(["rewind", ring_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run slime rewind");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed = slime_replay::mini_json::parse(&stdout)
+        .unwrap_or_else(|e| panic!("bad json ({e}): stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(parsed.get("verdict").and_then(Json::as_str), Some("incomplete"));
+    assert_eq!(parsed.get("error_code").and_then(Json::as_str), Some("E_INCONCLUSIVE_TRUNCATED"));
+    let scope = parsed.get("confidence_scope").expect("confidence_scope");
+    assert_eq!(scope.get("format").and_then(Json::as_str), Some("SLMRNG01"));
+    assert_eq!(scope.get("crash_dump").and_then(Json::as_bool), Some(true));
+    assert!(scope.get("corrupt_tail_bytes").and_then(Json::as_u64).unwrap_or(0) > 0);
 }

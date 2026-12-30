@@ -5,9 +5,10 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::mini_json::Json;
+use crate::policy::CaptureTier;
 use crate::request_run::{
-    compress_bytes, decompress_bytes, fnv1a64, RequestEvent, SpanRef, UncoveredRange,
-    MAX_SLMRUN02_BYTES,
+    compress_bytes, decompress_bytes, fnv1a64, RequestArchive, RequestEvent, RequestHeader,
+    SpanRef, UncoveredRange, MAX_SLMRUN02_BYTES,
 };
 use crate::slimerun::{LogicalHandle, RunEventKind};
 
@@ -313,6 +314,37 @@ pub struct RecoveredRing {
     pub corrupt_tail_bytes: u64,
     pub complete: bool,
     pub recovered_header_slot: u8,
+}
+
+impl RecoveredRing {
+    pub fn to_request_archive(&self) -> RequestArchive {
+        let incomplete_reason = if self.corrupt_tail_bytes > 0 {
+            Some("ring_corrupt_tail".to_owned())
+        } else if self.uncovered_head.is_some() {
+            Some("ring_wrap".to_owned())
+        } else if !self.complete {
+            Some("ring_incomplete".to_owned())
+        } else {
+            None
+        };
+        let header = RequestHeader {
+            build_options: "ring".to_owned(),
+            complete: self.complete,
+            incomplete_reason,
+            dropped_events: self.header.dropped_events,
+            dropped_bytes: self.header.dropped_bytes,
+            uncovered_head: self.uncovered_head.clone(),
+            capture_tier: if (self.header.flags & RING_FLAG_WRAPPED) != 0 {
+                CaptureTier::FlightHistory
+            } else {
+                CaptureTier::Complete
+            },
+            ..RequestHeader::default()
+        };
+        let mut archive = RequestArchive::new(header);
+        archive.events = self.events.clone();
+        archive
+    }
 }
 
 /// Recovers every intact checksummed record from a `SLMRNG01` ring image (e.g., mmap file
