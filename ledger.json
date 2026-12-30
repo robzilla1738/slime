@@ -625,6 +625,26 @@
     "runtime/slime-rt-web/slime_worklet.mjs"
    ]
   },
+  "P05": {
+   "agent": "p05-builder",
+   "branch": "v0.1.0/work/P05-replace-one-rust-module-with-slime",
+   "commit": "7a5dc7264e1f7a38b9787ea1d34574a6c1a86bb7",
+   "evidence": "docs/v0.1.0/evidence/orders/P05/README.md",
+   "returned": "Administrative SHA refresh: ledger held 7a5dc726 while PR #106 merged cleanly at ecedcf18 from 80694d1a (post-PR-#113 packages/stream_parser/slime.lock sync); please submit 80694d1a so accept passes check_merge cleanly.",
+   "since": "2026-12-30T13:27:44Z",
+   "submitted": "2026-12-30T14:35:50Z",
+   "until": "2026-12-31T02:54:36Z",
+   "writes": [
+    "crates/slime-cli/src/cartridge.rs",
+    "crates/slime-cli/src/native_output/rust_wrapper.rs",
+    "crates/slime-cli/tests/rust_reuse.rs",
+    "crates/slime-interop/src/lib.rs",
+    "crates/slime-interop/src/rust_bind.rs",
+    "crates/slime-interop/src/rust_emit.rs",
+    "docs/v0.1.0/evidence/orders/P05",
+    "packages/stream_parser"
+   ]
+  },
   "P07": {
    "agent": "p07-builder",
    "branch": "v0.1.0/work/P07-make-slime-a-library-for-other-ecosystem",
@@ -888,25 +908,6 @@
     "crates/slime-vm/src/gpu/eval.rs",
     "docs/v0.1.0/evidence/orders/M01",
     "runtime/gpu-tests"
-   ]
-  },
-  "P05": {
-   "agent": "p05-builder",
-   "branch": "v0.1.0/work/P05-replace-one-rust-module-with-slime",
-   "commit": "7a5dc7264e1f7a38b9787ea1d34574a6c1a86bb7",
-   "evidence": "docs/v0.1.0/evidence/orders/P05/README.md",
-   "returned": "Round 2 verified all 14 Round 1 defects fixed (18/18 p05_review_rust_emit_adversarial, 2/2 p05_review_rust_bridge_e2e, clippy 0 warnings, docs 95/95), but coordinator ruling (#646) returns P05 for Round 3: (1) Hit the P05 raised bar (>=45/50 top Rust crates) by running 'cargo +nightly rustdoc -- -Z unstable-options --output-format json' with proper Cargo dep/feature/OUT_DIR resolution across all 50 cached crates (instead of standalone rustdoc that left 27/50 blocked), running rust_bind on all resolved JSONs, fixing any real rust_bind bugs uncovered, verifying generated slime_lib (slime check) + shim compile across representative previously-blocked crates (e.g. serde_json, rand, syn), and recording exact R_BIND_* diagnostics for every skipped item; (2) Tighten OwnedBuffer::from_raw (mark unsafe or make raw fields private / emit OwnedBuffer directly from generated wrappers) in rust_emit.rs. Keep disjoint from S04 (PR #110) and P07.",
-   "since": "2026-12-30T13:27:44Z",
-   "submitted": "2026-12-30T14:35:50Z",
-   "writes": [
-    "crates/slime-cli/src/cartridge.rs",
-    "crates/slime-cli/src/native_output/rust_wrapper.rs",
-    "crates/slime-cli/tests/rust_reuse.rs",
-    "crates/slime-interop/src/lib.rs",
-    "crates/slime-interop/src/rust_bind.rs",
-    "crates/slime-interop/src/rust_emit.rs",
-    "docs/v0.1.0/evidence/orders/P05",
-    "packages/stream_parser"
    ]
   }
  }
