@@ -39,6 +39,7 @@ pub(crate) struct HostColumns {
     col_tys: Vec<Type>,
     /// Optional contiguous ABI mirrors materialized for `ColumnsProject` views.
     col_bufs: Vec<Option<ColBuf>>,
+    pub(crate) charged_bytes: u64,
 }
 
 impl HostColumns {
@@ -54,6 +55,7 @@ impl HostColumns {
             elem_ty,
             col_tys,
             col_bufs,
+            charged_bytes: 0,
         }
     }
 
@@ -275,18 +277,41 @@ pub(crate) extern "C" fn rt_columns_new(
         let Ok((sid, col_specs, elem_ty)) = cols_elem_spec(&host.module, elem_type_id) else {
             return err_code(TrapCode::Panic);
         };
-        let instance = ColumnsInstance::new(sid, col_specs, cap);
-        let id = host.next_columns_handle;
-        host.next_columns_handle += 1;
-        if cap > 0 {
-            host.alloc_count += 1;
-        }
-        let entry = HostColumns::new(&host.module, instance, elem_ty);
         if let Err(st) = host.shadow_check_write(out_ptr, 8) {
             return st;
         }
+        let charged = if cap > 0 && host.memory_budget.is_active() {
+            let row = col_specs
+                .iter()
+                .map(|(_, ty)| type_size_abi(&host.module, ty).unwrap_or(8) as u64)
+                .fold(0u64, u64::saturating_add);
+            let Ok(bytes) = crate::limits::checked_alloc_bytes(cap as u64, row) else {
+                return err_code(TrapCode::OutOfMemory);
+            };
+            if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, bytes) {
+                return err_code(code);
+            }
+            bytes
+        } else {
+            0
+        };
+        let instance = match ColumnsInstance::try_new(sid, col_specs, cap) {
+            Ok(inst) => inst,
+            Err(code) => {
+                host.memory_budget.release(charged);
+                return err_code(code);
+            }
+        };
+        let id = host.next_columns_handle;
+        let mut entry = HostColumns::new(&host.module, instance, elem_ty);
+        entry.charged_bytes = charged;
         if !write_raw_u64(out_ptr, id) {
+            host.memory_budget.release(charged);
             return err_code(TrapCode::Panic);
+        }
+        host.next_columns_handle += 1;
+        if cap > 0 {
+            host.alloc_count += 1;
         }
         host.columns.insert(id, entry);
         if let Some(trace) = &mut host.collection_trace {
@@ -347,10 +372,36 @@ pub(crate) extern "C" fn rt_columns_reserve(
             return err_code(TrapCode::StaleHandle);
         };
         let mut can_st = 0;
+        let mut charged = 0u64;
         let res = cols.flush_dirty(&module, &host.tables, &host.buffers, &host.columns).and_then(|()| {
+            if host.memory_budget.is_active() && additional > 0 {
+                let needed = cols.instance.len().checked_add(additional).ok_or(TrapCode::IntegerOverflow)?;
+                if needed > cols.instance.capacity {
+                    let new_cap = cols
+                        .instance
+                        .capacity
+                        .checked_mul(2)
+                        .map_or(needed, |t| t.max(needed));
+                    let grow = (new_cap - cols.instance.capacity) as u64;
+                    let row = cols
+                        .col_tys
+                        .iter()
+                        .map(|ty| type_size_abi(&module, ty).unwrap_or(8) as u64)
+                        .fold(0u64, u64::saturating_add);
+                    let bytes = crate::limits::checked_alloc_bytes(grow, row).map_err(|_| TrapCode::OutOfMemory)?;
+                    crate::limits::charge_host_memory(&mut host.memory_budget, bytes)?;
+                    charged = bytes;
+                }
+            }
             can_st = cols.invalidate_bufs(&mut host.shadow, &module, RetireReason::Realloc);
             cols.instance.reserve(additional)
         });
+        let did_alloc = matches!(res, Ok(true));
+        if did_alloc {
+            cols.charged_bytes = cols.charged_bytes.saturating_add(charged);
+        } else {
+            host.memory_budget.release(charged);
+        }
         host.columns.insert(handle, cols);
         if can_st != 0 {
             return can_st;
@@ -400,6 +451,7 @@ pub(crate) extern "C" fn rt_columns_push(
         };
         let elem_ty = cols.elem_ty.clone();
         let mut can_st = 0;
+        let mut charged = 0u64;
         let res = cols.flush_dirty(&module, &host.tables, &host.buffers, &host.columns).and_then(|()| {
             let val = if val_len == 0 {
                 Value::Unit
@@ -415,9 +467,35 @@ pub(crate) extern "C" fn rt_columns_push(
                 })
                 .ok_or(TrapCode::Panic)??
             };
+            if host.memory_budget.is_active()
+                && cols.instance.len() >= cols.instance.capacity
+                && !cols.col_tys.is_empty()
+            {
+                let cap = cols.instance.capacity;
+                let new_cap = if cap == 0 {
+                    4
+                } else {
+                    cap.checked_mul(2).ok_or(TrapCode::OutOfMemory)?
+                };
+                let grow = (new_cap - cap) as u64;
+                let row = cols
+                    .col_tys
+                    .iter()
+                    .map(|ty| type_size_abi(&module, ty).unwrap_or(8) as u64)
+                    .fold(0u64, u64::saturating_add);
+                let bytes = crate::limits::checked_alloc_bytes(grow, row).map_err(|_| TrapCode::OutOfMemory)?;
+                crate::limits::charge_host_memory(&mut host.memory_budget, bytes)?;
+                charged = bytes;
+            }
             can_st = cols.invalidate_bufs(&mut host.shadow, &module, RetireReason::Realloc);
             cols.instance.push(val)
         });
+        let did_alloc = matches!(res, Ok(true));
+        if did_alloc {
+            cols.charged_bytes = cols.charged_bytes.saturating_add(charged);
+        } else {
+            host.memory_budget.release(charged);
+        }
         host.columns.insert(handle, cols);
         if can_st != 0 {
             return can_st;
@@ -1183,15 +1261,18 @@ pub(crate) extern "C" fn rt_table_into_columns(
         let Some(tbl) = host.tables.remove(&tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
-        let entry = HostColumns::new(&host.module, tbl.instance.into_columns(), tbl.elem_ty);
+        let mut entry = HostColumns::new(&host.module, tbl.instance.into_columns(), tbl.elem_ty);
+        entry.charged_bytes = tbl.charged_bytes;
         let id = host.next_columns_handle;
-        host.next_columns_handle += 1;
         if let Err(st) = host.shadow_check_write(out_ptr, 8) {
+            host.memory_budget.release(entry.charged_bytes);
             return st;
         }
         if !write_raw_u64(out_ptr, id) {
+            host.memory_budget.release(entry.charged_bytes);
             return err_code(TrapCode::Panic);
         }
+        host.next_columns_handle += 1;
         host.columns.insert(id, entry);
         if let Some(trace) = &mut host.collection_trace {
             trace.convert(CollectionHandle::Table(tbl_handle), CollectionHandle::Columns(id));
@@ -1221,6 +1302,7 @@ pub(crate) extern "C" fn rt_columns_into_table(
         }
         let can_st = cols.invalidate_bufs(&mut host.shadow, &module, RetireReason::Freed);
         if can_st != 0 {
+            host.memory_budget.release(cols.charged_bytes);
             return can_st;
         }
         let mut tbl = cols.instance.into_table(table_id);
@@ -1233,9 +1315,14 @@ pub(crate) extern "C" fn rt_columns_into_table(
             host.alloc_count += 1;
         }
         if !write_raw_u64(out_ptr, id) {
+            host.memory_budget.release(cols.charged_bytes);
             return err_code(TrapCode::Panic);
         }
-        host.tables.insert(id, HostTable { instance: tbl, elem_ty: cols.elem_ty });
+        host.tables.insert(id, HostTable {
+            instance: tbl,
+            elem_ty: cols.elem_ty,
+            charged_bytes: cols.charged_bytes,
+        });
         if let Some(trace) = &mut host.collection_trace {
             trace.convert(CollectionHandle::Columns(cols_handle), CollectionHandle::Table(id));
         }

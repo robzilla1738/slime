@@ -19,14 +19,14 @@ impl<'m> Vm<'m> {
             } => {
                 let add = self.eval_operand(frame_idx, additional, *span)?;
                 let n = as_u32(&add, *span)?;
-                if self.max_memory_bytes != u64::MAX {
+                if self.memory_budget.is_active() {
                     let grow_bytes = self.with_table(frame_idx, table, *span, |t| {
                         let needed = t.len().checked_add(n).ok_or(TrapCode::IntegerOverflow)?;
                         if needed > t.capacity {
                             let grow = (needed - t.capacity) as u64;
                             let row = Self::vm_cols_row_bytes(&t.columns)
                                 .saturating_add(std::mem::size_of::<u32>() as u64);
-                            Ok(grow.saturating_mul(row))
+                            grow.checked_mul(row).ok_or(TrapCode::OutOfMemory)
                         } else {
                             Ok(0)
                         }
@@ -141,7 +141,7 @@ impl<'m> Vm<'m> {
 
             Statement::ColumnsReserve { columns, additional, span } => {
                 let n = as_u32(&self.eval_operand(frame_idx, additional, *span)?, *span)?;
-                if self.max_memory_bytes != u64::MAX {
+                if self.memory_budget.is_active() {
                     let grow_bytes = self.with_columns(frame_idx, columns, *span, |c| {
                         let needed = c.len().checked_add(n).ok_or(TrapCode::IntegerOverflow)?;
                         if needed > c.capacity {
@@ -150,7 +150,8 @@ impl<'m> Vm<'m> {
                                 .checked_mul(2)
                                 .map_or(needed, |twice| twice.max(needed));
                             let grow = (target - c.capacity) as u64;
-                            Ok(grow.saturating_mul(Self::vm_cols_row_bytes(&c.columns)))
+                            grow.checked_mul(Self::vm_cols_row_bytes(&c.columns))
+                                .ok_or(TrapCode::OutOfMemory)
                         } else {
                             Ok(0)
                         }
@@ -174,12 +175,13 @@ impl<'m> Vm<'m> {
 
             Statement::ColumnsPush { columns, value, span } => {
                 let val = self.eval_operand(frame_idx, value, *span)?;
-                if self.max_memory_bytes != u64::MAX {
+                if self.memory_budget.is_active() {
                     let grow_bytes = self.with_columns(frame_idx, columns, *span, |c| {
                         if c.len() >= c.capacity {
                             let next_cap = c.capacity.saturating_mul(2).max(1);
                             let grow = next_cap.saturating_sub(c.capacity) as u64;
-                            Ok(grow.saturating_mul(Self::vm_cols_row_bytes(&c.columns)))
+                            grow.checked_mul(Self::vm_cols_row_bytes(&c.columns))
+                                .ok_or(TrapCode::OutOfMemory)
                         } else {
                             Ok(0)
                         }

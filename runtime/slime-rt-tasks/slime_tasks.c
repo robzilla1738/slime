@@ -310,6 +310,7 @@ struct slime_task_pool_t {
     _Atomic size_t fiber_cache_count;
     _Atomic size_t fiber_cache_cap;
     size_t fiber_stack_bytes;
+    bool fiber_stack_explicit;
 
     st_task_entry_t *inline_slots[ST_INLINE_SLOTS];
     st_task_entry_t **slots; /* bucket heads for live tasks, guarded by mu */
@@ -410,6 +411,7 @@ struct st_fiber_t {
     slime_task_frame_t *frame;
     slime_task_step_fn step;
     void *task_ctx;
+    void *rt_frames;
     slime_task_poll_t result;
     const char *internal_wait;
     bool done;
@@ -419,6 +421,12 @@ struct st_fiber_t {
 };
 
 static _Thread_local st_fiber_t *st_cur_fiber = NULL;
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+__attribute__((weak)) void slime_rt_swap_frame_tls(void **save_to, void **load_from) { (void)save_to; (void)load_from; }
+#else
+static void slime_rt_swap_frame_tls(void **save_to, void **load_from) { (void)save_to; (void)load_from; }
+#endif
 
 static st_fiber_t *st_get_cur_fiber(void) { return st_cur_fiber; }
 
@@ -477,6 +485,7 @@ static __attribute__((noinline)) void st_fiber_free(st_fiber_t *f) {
 static void st_fiber_free(st_fiber_t *f) {
 #endif
     if (!f) return;
+    slime_rt_swap_frame_tls(NULL, &f->rt_frames);
     if (f->pool) {
         atomic_fetch_sub_explicit(&f->pool->reserved_stack_bytes, f->stack_bytes, memory_order_relaxed);
     }
@@ -486,6 +495,7 @@ static void st_fiber_free(st_fiber_t *f) {
 
 static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f) {
     if (!f) return;
+    slime_rt_swap_frame_tls(NULL, &f->rt_frames);
     st_queue_t *worker = &pool->queues[widx];
     size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
     if (cache_cap == 0u) {
@@ -577,7 +587,10 @@ struct st_fiber_t {
     void *map_base;
     size_t map_size;
     size_t guard_bytes;
+    size_t stack_initial;
+    size_t stack_committed;
     uintptr_t stack_top;
+    void *rt_frames;
     slime_task_id_t tid;
     slime_task_pool_t *pool;
     slime_task_frame_t *frame;
@@ -595,6 +608,18 @@ struct st_fiber_t {
 
 static _Thread_local st_fiber_t *st_cur_fiber = NULL;
 
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+__attribute__((weak)) void slime_rt_swap_frame_tls(void **save_to, void **load_from) { (void)save_to; (void)load_from; }
+#else
+static void slime_rt_swap_frame_tls(void **save_to, void **load_from) { (void)save_to; (void)load_from; }
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define ST_FIBER_NOINLINE __attribute__((noinline))
+#else
+#define ST_FIBER_NOINLINE
+#endif
+
 #if !defined(ST_SANITIZER_ASAN) && !defined(ST_SANITIZER_TSAN)
 #include <signal.h>
 static pthread_once_t st_guard_once = PTHREAD_ONCE_INIT;
@@ -603,30 +628,19 @@ static struct sigaction st_prev_sigsegv;
 static struct sigaction st_prev_sigbus;
 static _Atomic uint8_t st_guard_installed = 0;
 
-#if defined(__GNUC__) || defined(__clang__)
-static __attribute__((noinline)) char *st_append_str(char *dst, const char *end, const char *s) {
-#else
-static char *st_append_str(char *dst, const char *end, const char *s) {
-#endif
+static ST_FIBER_NOINLINE char *st_append_str(char *dst, const char *end, const char *s) {
     if (!s) return dst;
     while (*s && dst < end) *dst++ = *s++;
     return dst;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-static __attribute__((noinline)) char *st_append_u64(char *dst, const char *end, uint64_t v) {
-#else
-static char *st_append_u64(char *dst, const char *end, uint64_t v) {
-#endif
+static ST_FIBER_NOINLINE char *st_append_u64(char *dst, const char *end, uint64_t v) {
     char tmp[24];
     size_t n = 0;
-    if (v == 0) {
-        tmp[n++] = '0';
-    } else {
-        while (v > 0 && n < sizeof(tmp)) {
-            tmp[n++] = (char)('0' + (v % 10u));
-            v /= 10u;
-        }
+    if (v == 0) tmp[n++] = '0';
+    while (v > 0 && n < sizeof(tmp)) {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
     }
     while (n > 0 && dst < end) *dst++ = tmp[--n];
     return dst;
@@ -650,19 +664,31 @@ static void st_guard_sigaction(int sig, siginfo_t *info, void *uc) {
     if (f && f->map_base && f->guard_bytes > 0 && info) {
         uintptr_t addr = (uintptr_t)info->si_addr;
         uintptr_t base = (uintptr_t)f->map_base;
+        size_t stack_max = f->map_size > f->guard_bytes ? (f->map_size - f->guard_bytes) : 0;
+        if (addr >= base + f->guard_bytes && addr < base + f->map_size - f->stack_committed) {
+            size_t next = f->stack_committed;
+            while (next < stack_max && addr < base + f->map_size - next) {
+                next = (next > stack_max / 2u) ? stack_max : (next * 2u);
+            }
+            uintptr_t new_lo = base + f->map_size - next;
+            if (next > f->stack_committed
+                && mprotect((void *)new_lo, next - f->stack_committed, PROT_READ | PROT_WRITE) == 0) {
+                f->stack_committed = next;
+                return;
+            }
+        }
         if (addr >= base && addr < base + f->guard_bytes) {
             char msg[320];
             char *p = msg;
             char *end = msg + sizeof(msg) - 1;
             const char *site = (f->frame && f->frame->call_site && f->frame->call_site[0])
                 ? f->frame->call_site : "<unknown>";
-            size_t stack_sz = f->map_size > f->guard_bytes ? (f->map_size - f->guard_bytes) : 0;
             p = st_append_str(p, end, "slime task stack overflow: task=");
             p = st_append_u64(p, end, f->tid);
             p = st_append_str(p, end, " call_site=");
             p = st_append_str(p, end, site);
             p = st_append_str(p, end, " stack_bytes=");
-            p = st_append_u64(p, end, (uint64_t)stack_sz);
+            p = st_append_u64(p, end, (uint64_t)stack_max);
             p = st_append_str(p, end, " guard_bytes=");
             p = st_append_u64(p, end, (uint64_t)f->guard_bytes);
             if (p < end) *p++ = '\n';
@@ -881,6 +907,7 @@ static void st_fiber_free(st_fiber_t *f);
 static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
     st_queue_t *worker = &pool->queues[widx];
     size_t want_stack = pool->fiber_stack_bytes ? pool->fiber_stack_bytes : (256u * 1024u);
+    size_t want_max = (!pool->fiber_stack_explicit && want_stack == 256u * 1024u) ? (8u * 1024u * 1024u) : want_stack;
     size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
     st_fiber_t *f = atomic_exchange_explicit(&worker->spare_fiber, NULL, memory_order_acquire);
     if (f) {
@@ -893,20 +920,24 @@ static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
         }
         st_mutex_unlock(&worker->mu);
     }
-    if (f && f->map_size - f->guard_bytes != want_stack) {
+    if (f && f->map_size - f->guard_bytes != want_max) {
         st_fiber_free(f);
         f = NULL;
     }
     if (!f) {
         long ps = sysconf(_SC_PAGESIZE);
         size_t guard = (ps > 0) ? (size_t)ps : 4096u;
-        size_t stack_sz = want_stack;
-        size_t total = guard + stack_sz;
-        void *base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (base == MAP_FAILED) {
-            return NULL;
-        }
-        if (mprotect(base, guard, PROT_NONE) != 0) {
+        size_t total = guard + want_max;
+#if defined(ST_SANITIZER_ASAN) || defined(ST_SANITIZER_TSAN)
+        int init_prot = PROT_READ | PROT_WRITE, mp_prot = PROT_NONE;
+        size_t mp_off = 0, mp_len = guard, init_commit = want_max;
+#else
+        int init_prot = PROT_NONE, mp_prot = PROT_READ | PROT_WRITE;
+        size_t mp_off = total - want_stack, mp_len = want_stack, init_commit = want_stack;
+#endif
+        void *base = mmap(NULL, total, init_prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) return NULL;
+        if (mprotect((void *)((uintptr_t)base + mp_off), mp_len, mp_prot) != 0) {
             munmap(base, total);
             return NULL;
         }
@@ -918,6 +949,8 @@ static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
         f->map_base = base;
         f->map_size = total;
         f->guard_bytes = guard;
+        f->stack_initial = want_stack;
+        f->stack_committed = init_commit;
         f->pool = pool;
         f->stack_top = ((uintptr_t)base + total) & ~(uintptr_t)15u;
         atomic_fetch_add_explicit(&pool->reserved_stack_bytes, total, memory_order_relaxed);
@@ -951,14 +984,9 @@ static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
     return f;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-static __attribute__((noinline)) void st_fiber_free(st_fiber_t *f) {
-#else
-static void st_fiber_free(st_fiber_t *f) {
-#endif
-    if (!f) {
-        return;
-    }
+static ST_FIBER_NOINLINE void st_fiber_free(st_fiber_t *f) {
+    if (!f) return;
+    slime_rt_swap_frame_tls(NULL, &f->rt_frames);
 #if defined(ST_SANITIZER_TSAN)
     if (f->tsan_fiber) {
         __tsan_destroy_fiber(f->tsan_fiber);
@@ -976,6 +1004,17 @@ static void st_fiber_free(st_fiber_t *f) {
 
 static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f) {
     if (!f) return;
+    slime_rt_swap_frame_tls(NULL, &f->rt_frames);
+#if !defined(ST_SANITIZER_ASAN) && !defined(ST_SANITIZER_TSAN)
+    if (f->map_base && f->guard_bytes > 0u && f->stack_committed > f->stack_initial) {
+        size_t shrink = f->stack_committed - f->stack_initial;
+        void *lo = (void *)((uintptr_t)f->map_base + f->map_size - f->stack_committed);
+        if (mprotect(lo, shrink, PROT_NONE) == 0) {
+            (void)madvise(lo, shrink, MADV_DONTNEED);
+            f->stack_committed = f->stack_initial;
+        }
+    }
+#endif
     st_queue_t *worker = &pool->queues[widx];
     size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
     if (cache_cap == 0u) {
@@ -1821,15 +1860,19 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
                 st_ensure_guard_altstack();
 #endif
                 st_fiber_t *prev = st_cur_fiber;
+                void *worker_frames = NULL;
                 st_cur_fiber = f;
+                slime_rt_swap_frame_tls(&worker_frames, &f->rt_frames);
 #if defined(_WIN32)
                 bool converted = !IsThreadAFiber();
                 if (converted && !ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH)) {
+                    slime_rt_swap_frame_tls(&f->rt_frames, &worker_frames);
                     st_cur_fiber = prev;
                     poll = SLIME_POLL_TRAPPED;
                 } else {
                     f->worker_fiber = GetCurrentFiber();
                     SwitchToFiber(f->handle);
+                    slime_rt_swap_frame_tls(&f->rt_frames, &worker_frames);
                     st_cur_fiber = prev;
                     if (converted) ConvertFiberToThread();
                     if (f->done) {
@@ -1856,6 +1899,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
 #else
                 st_fiber_swap(&f->worker_ctx, &f->ctx);
 #endif
+                slime_rt_swap_frame_tls(&f->rt_frames, &worker_frames);
                 st_cur_fiber = prev;
                 if (f->done) {
                     poll = f->result;
@@ -2156,6 +2200,7 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
     atomic_init(&pool->active_cpu_atomic, 0);
     atomic_init(&pool->blk_engaged, 0);
     pool->fiber_stack_bytes = 256u * 1024u;
+    pool->fiber_stack_explicit = false;
     pool->hook = hook;
     pool->hook_ctx = hook_ctx;
     st_mutex_init(&pool->mu);
@@ -2511,7 +2556,10 @@ bool slime_task_pool_set_stack_size(slime_task_pool_t *pool, size_t stack_bytes)
 #endif
     st_mutex_lock(&pool->mu);
     bool ok = (pool->slots_len == 0u);
-    if (ok) pool->fiber_stack_bytes = aligned;
+    if (ok) {
+        pool->fiber_stack_bytes = aligned;
+        pool->fiber_stack_explicit = true;
+    }
     st_mutex_unlock(&pool->mu);
     return ok;
 #else

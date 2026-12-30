@@ -42,6 +42,7 @@ pub(crate) struct PendingRowBorrow {
 pub(crate) struct HostTable {
     pub(crate) instance: TableInstance,
     pub(crate) elem_ty: Type,
+    pub(crate) charged_bytes: u64,
 }
 
 /// Host-side execution state shared across calls in a [`crate::LiveSession`].
@@ -69,6 +70,7 @@ pub struct JitHostState {
     /// Live explicit heap allocations (`Rvalue::Alloc`), 8-byte aligned.
     pub(crate) heap_cells: HashMap<u64, (AlignedBuf, u64, u64)>,
     pub(crate) heap_by_ptr: HashMap<usize, u64>,
+    pub(crate) heap_charged: HashMap<u64, u64>,
     pub(crate) next_heap_id: u64,
     /// Active materialized row borrows produced by `Rvalue::TableGetMut`.
     pub(crate) pending_row_borrows: Vec<PendingRowBorrow>,
@@ -106,6 +108,8 @@ pub struct JitHostState {
     pub(crate) pending_trap_ops: Option<(TrapOperandKind, u64, u64, Option<String>)>,
     /// Structured metadata for the most recent trap raised on this session.
     pub(crate) last_trap: Option<crate::session::JitTrapDetail>,
+    /// Instance-owned nested scope memory budget and N-th-allocation fault hook (`C03`).
+    pub(crate) memory_budget: crate::limits::MemoryBudget,
 }
 
 impl JitHostState {
@@ -137,6 +141,7 @@ impl JitHostState {
             collection_trace: None,
             heap_cells: HashMap::new(),
             heap_by_ptr: HashMap::new(),
+            heap_charged: HashMap::new(),
             next_heap_id: 1,
             pending_row_borrows: Vec::new(),
             fat_cells: HashMap::new(),
@@ -157,6 +162,7 @@ impl JitHostState {
             frame_stack: Vec::new(),
             pending_trap_ops: None,
             last_trap: None,
+            memory_budget: crate::limits::MemoryBudget::unlimited(),
         })
     }
 
@@ -336,6 +342,7 @@ impl JitHostState {
             HostTable {
                 instance: tbl.clone(),
                 elem_ty,
+                charged_bytes: 0,
             },
         );
         Ok(id)
@@ -402,6 +409,7 @@ impl JitHostState {
         loop {
             let released = if parents.last().is_some_and(|p| p.0 == pending.len()) {
                 let (_, id, buf) = parents.pop().expect("parent ready");
+                self.memory_budget.release(buf.charged_bytes);
                 self.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
                 self.drop_pending_for(id, None);
                 CollectionHandle::Table(id)
@@ -424,14 +432,18 @@ impl JitHostState {
                                 parents.push((start, id, buf));
                                 continue;
                             }
+                            self.memory_budget.release(buf.charged_bytes);
                             self.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
-                        } else if self.tables.remove(&id).is_none() {
+                        } else if let Some(tbl) = self.tables.remove(&id) {
+                            self.memory_budget.release(tbl.charged_bytes);
+                        } else {
                             continue;
                         }
                         self.drop_pending_for(id, None);
                     }
                     CollectionHandle::Columns(id) => {
                         let Some(mut cols) = self.columns.remove(&id) else { continue };
+                        self.memory_budget.release(cols.charged_bytes);
                         let status = cols.invalidate_bufs(&mut self.shadow, &self.module, RetireReason::Freed);
                         if first_error == 0 {
                             first_error = status;
@@ -670,6 +682,7 @@ impl JitHostState {
                 HostTable {
                     instance: tbl,
                     elem_ty,
+                    charged_bytes: 0,
                 },
             );
         }
