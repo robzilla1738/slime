@@ -41,6 +41,8 @@ mod derive;
 mod owned;
 #[path = "comptime.rs"]
 mod comptime;
+#[path = "comptime_block.rs"]
+mod comptime_block;
 #[path = "text/fmt/mod.rs"]
 mod fmt;
 #[path = "text/mod.rs"]
@@ -1205,11 +1207,14 @@ pub(crate) struct MirLowerCtx<'a> {
     profile: BuildProfile,
     comptime_bindings: HashMap<slime_hir::LocalId, comptime::ComptimeValue>,
     comptime_fuel_used: usize,
+    comptime_depth: usize,
+    comptime_trace: Vec<String>,
     t10: t10::T10State,
     t12: conc::T12State,
     math_stubs: HashMap<(BuiltinSym, bool, bool), FuncId>,
     extern_call_stubs: HashMap<(slime_mir::ExternFnId, Vec<slime_mir::ExternArgMode>), FuncId>,
     embed_root: Option<std::path::PathBuf>,
+    embed_sites: HashMap<MirSpan, (String, SrcSpan)>,
     in_std_fn: bool,
 }
 
