@@ -48,10 +48,11 @@ impl SignalKind {
 }
 
 /// Monotonic bounded-shutdown lifecycle phase.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum ShutdownPhase {
     /// Normal active service execution.
+    #[default]
     Running = 0,
     /// Admission stopped; draining already-accepted work.
     Draining = 1,
@@ -177,6 +178,20 @@ pub struct ShutdownReport {
     pub flush_recording_ok: bool,
 }
 
+/// Callbacks invoked during [`ProcessLifecycle::run_shutdown`].
+pub struct ShutdownHooks<S, P, C, FS, FR> {
+    /// Stops accepting new requests or connections.
+    pub stop_accept: S,
+    /// Returns `(remaining_tasks, completed_tasks)`.
+    pub poll_tasks: P,
+    /// Cancels remaining tasks and returns the count cancelled.
+    pub cancel_tasks: C,
+    /// Flushes durable storage; returns `true` on success.
+    pub flush_storage: FS,
+    /// Flushes recordings; returns `true` on success.
+    pub flush_recording: FR,
+}
+
 #[derive(Debug, Default)]
 struct LifecycleInner {
     hup_closes_console: bool,
@@ -191,12 +206,6 @@ struct LifecycleInner {
     final_timed_out: bool,
     completed_tasks: u64,
     cancelled_tasks: u64,
-}
-
-impl Default for ShutdownPhase {
-    fn default() -> Self {
-        Self::Running
-    }
 }
 
 /// Thread-safe deterministic lifecycle controller for VM, JIT, and host tests.
@@ -345,11 +354,7 @@ impl ProcessLifecycle {
         &self,
         limit: Duration,
         graceful_zero: bool,
-        mut stop_accept: S,
-        mut poll_tasks: P,
-        mut cancel_tasks: C,
-        mut flush_storage: FS,
-        mut flush_recording: FR,
+        mut hooks: ShutdownHooks<S, P, C, FS, FR>,
     ) -> ShutdownReport
     where
         S: FnMut(),
@@ -365,14 +370,14 @@ impl ProcessLifecycle {
         } else {
             ShutdownPhase::Draining
         });
-        stop_accept();
+        (hooks.stop_accept)();
 
         let mut completed;
         let mut cancelled = 0u64;
         let mut timed_out = false;
 
         loop {
-            let (remaining, done) = poll_tasks();
+            let (remaining, done) = (hooks.poll_tasks)();
             completed = done;
             if remaining == 0 {
                 break;
@@ -388,8 +393,8 @@ impl ProcessLifecycle {
                 } else {
                     ShutdownPhase::Cancelling
                 });
-                cancelled = cancel_tasks();
-                let (_, done_after) = poll_tasks();
+                cancelled = (hooks.cancel_tasks)();
+                let (_, done_after) = (hooks.poll_tasks)();
                 completed = done_after;
                 break;
             }
@@ -398,7 +403,7 @@ impl ProcessLifecycle {
         }
 
         self.set_phase(ShutdownPhase::Flushing);
-        let flush_storage_ok = flush_storage();
+        let flush_storage_ok = (hooks.flush_storage)();
         let elapsed = start.elapsed();
 
         let (first_sig, sig_count, reload_count, escalated) = {
@@ -413,7 +418,7 @@ impl ProcessLifecycle {
         let reason = exit_reason_from(first_sig, escalated, timed_out);
         let exit_code = reason.exit_code(graceful_zero);
         self.mark_stopped(reason, exit_code, timed_out, completed, cancelled);
-        let flush_recording_ok = flush_recording();
+        let flush_recording_ok = (hooks.flush_recording)();
 
         ShutdownReport {
             reason,
@@ -508,19 +513,21 @@ mod tests {
         let rep = lc.run_shutdown(
             Duration::from_millis(20),
             true,
-            || stopped = true,
-            || (1, 3),
-            || {
-                cancelled = 1;
-                1
-            },
-            || {
-                flushed_db = true;
-                true
-            },
-            || {
-                flushed_rec = true;
-                true
+            ShutdownHooks {
+                stop_accept: || stopped = true,
+                poll_tasks: || (1, 3),
+                cancel_tasks: || {
+                    cancelled = 1;
+                    1
+                },
+                flush_storage: || {
+                    flushed_db = true;
+                    true
+                },
+                flush_recording: || {
+                    flushed_rec = true;
+                    true
+                },
             },
         );
         assert!(stopped && flushed_db && flushed_rec);

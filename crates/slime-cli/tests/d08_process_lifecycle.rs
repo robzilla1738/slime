@@ -36,7 +36,7 @@ fn std_process_passes_vm_and_jit() {
     let pkg = root.join("std/process");
     for backend in ["vm", "jit"] {
         let out = Command::new(slime_bin())
-            .args(["test", pkg.to_str().unwrap(), "--backend", backend])
+            .args(["test", pkg.to_str().expect("pkg path"), "--backend", backend])
             .output()
             .expect("run slime test");
         assert!(
@@ -83,12 +83,12 @@ pub fn main() -> i32 uses { Process, Console } {
     let build = Command::new(slime_bin())
         .args([
             "build",
-            src.to_str().unwrap(),
+            src.to_str().expect("src path"),
             "--target",
             "native",
             "--release",
             "-o",
-            out_dir.to_str().unwrap(),
+            out_dir.to_str().expect("out_dir path"),
         ])
         .output()
         .expect("build sig_app");
@@ -173,12 +173,12 @@ pub fn main() -> i32 uses { Process } {
     let build = Command::new(slime_bin())
         .args([
             "build",
-            src.to_str().unwrap(),
+            src.to_str().expect("src path"),
             "--target",
             "native",
             "--release",
             "-o",
-            out_dir.to_str().unwrap(),
+            out_dir.to_str().expect("out_dir path"),
         ])
         .output()
         .expect("build child_app");
