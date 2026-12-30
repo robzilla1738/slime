@@ -457,6 +457,7 @@ fn live_dap_exposes_device_tracker_stats_and_gpu_kernel_inspection() {
         call_cleanup: Default::default(),
         trap_cleanup: Default::default(),
         narrow_views: Default::default(),
+        narrow_local_shapes: Default::default(),
         locals: vec![LocalDecl {
             id: LocalId(0),
             is_temporary: false,

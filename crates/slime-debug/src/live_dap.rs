@@ -1500,7 +1500,7 @@ impl LiveDapSession {
                 out.push_str("{\"name\":");
                 push_json_str(&mut out, lname);
                 out.push_str(",\"value\":");
-                push_json_str(&mut out, &format_oracle_value(gmod, lval));
+                push_json_str(&mut out, &format_oracle_value(&target.module, lval));
                 out.push('}');
             }
             out.push_str("]}");
@@ -1512,7 +1512,7 @@ impl LiveDapSession {
             }
             push_json_str(&mut out, gname);
             out.push(':');
-            push_json_str(&mut out, &format_oracle_value(gmod, gval));
+            push_json_str(&mut out, &format_oracle_value(&target.module, gval));
         }
         out.push_str("}}");
         Ok(out)
