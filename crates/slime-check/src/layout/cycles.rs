@@ -1,6 +1,6 @@
 //! Prove finite value layouts and finite nominal specializations separately.
 //! A handle breaks an inline cycle but still needs a concrete pointee type.
-use super::{resolve_hir_type, DefId, Diagnostic, DiagnosticBag, HirModule, HirVariantKind, Ty};
+use super::*;
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 
@@ -110,7 +110,7 @@ fn path<'a, K: Copy + Ord + Hash>(graph: &Graph<'a, K>, from: K, to: K) -> Optio
     None
 }
 
-pub(super) fn check(hir: &HirModule, diagnostics: &mut DiagnosticBag) {
+pub(crate) fn check(hir: &HirModule, diagnostics: &mut DiagnosticBag) {
     let mut fields = Vec::new();
     for record in hir.structs.values() {
         for field in &record.fields {
