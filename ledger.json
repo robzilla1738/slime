@@ -651,25 +651,6 @@
     "runtime/slime-rt-store/slime_cap_db.c",
     "runtime/slime-rt-store/slime_store.c"
    ]
-  },
-  "W04": {
-   "agent": "w04-builder",
-   "branch": "v0.1.0/work/W04-snapshot-a-running-program",
-   "commit": "8999b09a14cff2bf60432193099b46695a8c7484",
-   "evidence": "docs/v0.1.0/evidence/orders/W04/README.md",
-   "returned": "Round 1 blind adversarial review of PR #127 (8999b09a) found 10 reproducible defects across crates/slime-replay/src/snapshot/{state,codec,heap,vm_bridge}.rs and crates/slime-vm/src/{snapshot.rs,conc/parked.rs} (14/14 targeted blind tests failed on Linux x86-64; C checkpoint ring, author tests, check_contracts.py, and check_docs_codeblocks.sh all passed): (1) HIGH rebind_effects double-rebase corrupts/cross-wires handles on swap (H1->H2,H2->H1 swaps effects twice back to H1,H2 while relocs swap once) and fails upward shift (H1->H2,H2->H3 -> duplicate 1:3) at state.rs:1553-1562,1124-1128; (2) HIGH IdRemap::validate_bijective/rebase allows remap onto surviving unmapped IDs and silently clobbers live BTreeMap entries (heap_cells, temp_cells, chans, locks, scheduler.tasks) at state.rs:1338-1365,1137-1258; (3) HIGH rebase omits fat_cell_vtables key remapping (and owned dyn fat-pointer U64 data_id) at state.rs:1145-1169; (4) HIGH rebase overwrites TableInstance::arena_id=nt even when arena_id!=table_id, detaching live HandleValue::table_id from table.arena_id (state.rs:1111-1114,1415-1418, vm/snapshot.rs:675-678); (5) HIGH scrub_snapshot_secrets leaves heap.content_sha256 stale so CowPageHeap::from_full_snapshot fails with ChecksumMismatch (state.rs:1568-1590); (6) HIGH unbounded zero-page allocation DoS in GpuBufferSnapshot::materialize (heap.rs:264-282) and apply_delta_snapshot (codec.rs:688-696) allocating 512 MiB+ from <1 KiB valid SLMSNP01 archives; (7) HIGH malformed saved_frames.bytes inside valid-checksum SLMSNP01 passes decode and panics rebase_compact_frame_snapshot/CompactFrameBuf::decode (parked.rs:416-486, vm/snapshot.rs:716-723); (8) HIGH apply_delta_snapshot skips delta.heap.base_snapshot_id & delta GPU base_snapshot_id checks and validate() skips heap.base_snapshot_id!=0 on full snapshots (state.rs:809-839, codec.rs:654-734); (9) MEDIUM RelocTarget::TaskFrame truncates u64 task_id as u32 in validate()/rebase() and TableHandle skips dangling check when tables is empty (state.rs:874,900,1083); (10) MEDIUM Vm::restore_exec_snapshot accepts OOB pending_start.func_id, inconsistent base_depth/saved_frames, and short frame.locals (panicking in places.rs:154 on resume), plus minor notes: vm_bridge.rs:255-256,1161-1162 silently widens 32-bit-overflowing scope limit to None, HttpRequest lacks empty/NUL check, and validate() skips wait/lock_guards/chan/lock checks when scheduler is None.",
-   "since": "2026-12-30T15:48:17Z",
-   "submitted": "2026-12-30T16:16:46Z",
-   "until": "2026-12-31T04:25:59Z",
-   "writes": [
-    "crates/slime-replay/src/identity.rs",
-    "crates/slime-replay/src/snapshot",
-    "crates/slime-vm/src/conc/parked.rs",
-    "crates/slime-vm/src/conc/scheduler.rs",
-    "crates/slime-vm/src/lib.rs",
-    "crates/slime-vm/src/snapshot.rs",
-    "runtime/slime-rt-checkpoint"
-   ]
   }
  },
  "held": {},
@@ -920,6 +901,24 @@
    "writes": [
     "docs/v0.1.0/evidence/orders/D09/README.md",
     "packages/media"
+   ]
+  },
+  "W04": {
+   "agent": "w04-builder",
+   "branch": "v0.1.0/work/W04-snapshot-a-running-program",
+   "commit": "9bb4a082caf55f588a7ed351a1ad88f9fcd3d673",
+   "evidence": "docs/v0.1.0/evidence/orders/W04/README.md",
+   "returned": "Round 1 blind adversarial review of PR #127 (8999b09a) found 10 reproducible defects across crates/slime-replay/src/snapshot/{state,codec,heap,vm_bridge}.rs and crates/slime-vm/src/{snapshot.rs,conc/parked.rs} (14/14 targeted blind tests failed on Linux x86-64; C checkpoint ring, author tests, check_contracts.py, and check_docs_codeblocks.sh all passed): (1) HIGH rebind_effects double-rebase corrupts/cross-wires handles on swap (H1->H2,H2->H1 swaps effects twice back to H1,H2 while relocs swap once) and fails upward shift (H1->H2,H2->H3 -> duplicate 1:3) at state.rs:1553-1562,1124-1128; (2) HIGH IdRemap::validate_bijective/rebase allows remap onto surviving unmapped IDs and silently clobbers live BTreeMap entries (heap_cells, temp_cells, chans, locks, scheduler.tasks) at state.rs:1338-1365,1137-1258; (3) HIGH rebase omits fat_cell_vtables key remapping (and owned dyn fat-pointer U64 data_id) at state.rs:1145-1169; (4) HIGH rebase overwrites TableInstance::arena_id=nt even when arena_id!=table_id, detaching live HandleValue::table_id from table.arena_id (state.rs:1111-1114,1415-1418, vm/snapshot.rs:675-678); (5) HIGH scrub_snapshot_secrets leaves heap.content_sha256 stale so CowPageHeap::from_full_snapshot fails with ChecksumMismatch (state.rs:1568-1590); (6) HIGH unbounded zero-page allocation DoS in GpuBufferSnapshot::materialize (heap.rs:264-282) and apply_delta_snapshot (codec.rs:688-696) allocating 512 MiB+ from <1 KiB valid SLMSNP01 archives; (7) HIGH malformed saved_frames.bytes inside valid-checksum SLMSNP01 passes decode and panics rebase_compact_frame_snapshot/CompactFrameBuf::decode (parked.rs:416-486, vm/snapshot.rs:716-723); (8) HIGH apply_delta_snapshot skips delta.heap.base_snapshot_id & delta GPU base_snapshot_id checks and validate() skips heap.base_snapshot_id!=0 on full snapshots (state.rs:809-839, codec.rs:654-734); (9) MEDIUM RelocTarget::TaskFrame truncates u64 task_id as u32 in validate()/rebase() and TableHandle skips dangling check when tables is empty (state.rs:874,900,1083); (10) MEDIUM Vm::restore_exec_snapshot accepts OOB pending_start.func_id, inconsistent base_depth/saved_frames, and short frame.locals (panicking in places.rs:154 on resume), plus minor notes: vm_bridge.rs:255-256,1161-1162 silently widens 32-bit-overflowing scope limit to None, HttpRequest lacks empty/NUL check, and validate() skips wait/lock_guards/chan/lock checks when scheduler is None.",
+   "since": "2026-12-30T15:48:17Z",
+   "submitted": "2026-12-30T16:35:09Z",
+   "writes": [
+    "crates/slime-replay/src/identity.rs",
+    "crates/slime-replay/src/snapshot",
+    "crates/slime-vm/src/conc/parked.rs",
+    "crates/slime-vm/src/conc/scheduler.rs",
+    "crates/slime-vm/src/lib.rs",
+    "crates/slime-vm/src/snapshot.rs",
+    "runtime/slime-rt-checkpoint"
    ]
   },
   "Y02": {
