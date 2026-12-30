@@ -9,7 +9,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "slime_desktop_v1.h"
+#include "../slime_desktop_v1.h"
 
 #include <dirent.h>
 #include <errno.h>
