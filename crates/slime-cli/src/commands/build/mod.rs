@@ -1282,7 +1282,8 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                                 build_native_harness(
                                     "__slime_user_main", &ptys, &main_fn.ret_ty, &[], has_print, false,
                                     main_fn.needs.contains("Stdio")
-                                        && emitted.llvm_ir.contains("@slime_cap_process_write_bytes("),
+                                        && slime_llvm::driver::ir_referenced_symbols(&emitted.llvm_ir)
+                                            .contains("slime_cap_process_write_bytes"),
                                 )?,
                             )
                         }
@@ -1320,7 +1321,8 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     && !req.debug
                     && !req.record
                     && !req.no_strip
-                    && !ir_for_link.contains("@slime_cap_db_barrier(")
+                    && !slime_llvm::driver::ir_referenced_symbols(&ir_for_link)
+                        .contains("slime_cap_db_barrier")
                 {
                     slime_llvm::driver::strip_native_binary(&bin_out, &opts.native_triple)
                         .map_err(|e| e.to_string())?;
