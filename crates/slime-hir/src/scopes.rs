@@ -22,6 +22,21 @@ impl ModuleScopes {
             .push((span, bindings));
     }
 
+    /// Record an imported stdlib binding in the innermost scope containing `span`
+    /// without shadowing definitions already present in that scope.
+    pub(crate) fn insert_into_enclosing(&mut self, span: Span, name: &str) {
+        let Some(scopes) = self.files.get_mut(&span.file) else {
+            return;
+        };
+        if let Some((_, names)) = scopes
+            .iter_mut()
+            .filter(|(scope, _)| scope.start <= span.start && scope.end >= span.end)
+            .min_by_key(|(scope, _)| scope.end - scope.start)
+        {
+            names.entry(name.to_owned()).or_insert_with(|| name.to_owned());
+        }
+    }
+
     /// Mark a registered file as belonging to the embedded standard library.
     pub fn mark_std_file(&mut self, file: FileId) {
         self.std_files.insert(file);
