@@ -39,7 +39,7 @@ pub fn emit_ptx(module: &GpuModule, sm_target: &str) -> Result<String, GpuError>
         emitted_entries += 1;
         let wg = func.workgroup_size.unwrap_or([1, 1, 1]);
         let _ = writeln!(out, "// workgroup_size({}, {}, {})", wg[0], wg[1], wg[2]);
-        let _ = write!(out, ".visible .entry {}(\n", sanitize_ptx_ident(&func.name));
+        let _ = writeln!(out, ".visible .entry {}(", sanitize_ptx_ident(&func.name));
         let mut params = Vec::new();
         for (gi, g) in module.globals.iter().enumerate() {
             if g.space == GpuAddressSpace::WorkGroup {

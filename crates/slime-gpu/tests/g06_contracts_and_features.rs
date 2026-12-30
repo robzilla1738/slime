@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 //! Backend-independent G06 contract tests:
 //! - Feature negotiation, portable fallbacks, and explicit `E_GPU_UNSUPPORTED`
 //! - Reflection validation, SHA-256 hash determinism, and tamper rejection

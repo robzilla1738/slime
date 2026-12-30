@@ -8,6 +8,7 @@
 //! every negative/fault/recovery contract without any silent CPU fallback.
 
 #![cfg(target_os = "macos")]
+#![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeSet;
 use std::fs;

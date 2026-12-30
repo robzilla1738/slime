@@ -50,10 +50,6 @@ enum Prov {
 }
 
 impl Prov {
-    fn is_workgroup_self(&self) -> bool {
-        matches!(self, Self::LocalAffine { mul: 1, add: 0, .. })
-    }
-
     fn wg_key(&self) -> WgKey {
         match self {
             Self::Const(v) => WgKey::Const(*v),
@@ -963,13 +959,7 @@ fn combine_binary(op: GpuBinaryOp, lhs: &GpuExpr, rhs: &GpuExpr, lp: Prov, rp: P
             (Prov::Uniform, Prov::Const(_)) | (Prov::Uniform, Prov::Uniform) => Prov::Uniform,
             _ => Prov::Other,
         },
-        _ => {
-            if lp.is_workgroup_self() || rp.is_workgroup_self() {
-                Prov::Other
-            } else {
-                Prov::Other
-            }
-        }
+        _ => Prov::Other,
     }
 }
 
