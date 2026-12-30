@@ -122,6 +122,7 @@ impl Top for One { fn top(self) -> i32 { self.v + 3i32 } }
 impl ReadVal for One { fn get(self) -> i32 { self.v + 5i32 } }
 
 fn run_chain<T: Chain>(x: T) -> i32 { x.c() }
+fn read_max<T: Limits>(x: T) -> i32 { T.MAX + x.cur() }
 fn run_top<T: Top>(x: T) -> i32 { x.base() + x.left() + x.right() + x.top() }
 fn make_val(v: i32) -> impl ReadVal { One { v: v } }
 fn use_val(x: impl ReadVal) -> i32 { x.get() }
@@ -130,13 +131,13 @@ fn use_val(x: impl ReadVal) -> i32 { x.get() }
 pub fn main() -> i32 {
     let o = One { v: 3i32 }
     // run_chain(3) = (3 + 10) * 2 = 26
-    // Limits.MAX = 64, TagConst.ID = 17
+    // Limits.MAX = 64, TagConst.ID = 17, read_max(3) = 67
     // run_top(3) = 3 + 4 + 5 + 6 = 18
     // use_val(make_val(4)) = 9
-    run_chain(o) + One.MAX + One.ID + run_top(o) + use_val(make_val(4i32))
+    run_chain(o) + One.MAX + One.ID + read_max(o) + run_top(o) + use_val(make_val(4i32))
 }
 "#;
-    assert_all_cpu_backends_i32("defaults_consts_impl_trait", src, 26 + 64 + 17 + 18 + 9);
+    assert_all_cpu_backends_i32("defaults_consts_impl_trait", src, 26 + 64 + 17 + 67 + 18 + 9);
 }
 
 #[test]

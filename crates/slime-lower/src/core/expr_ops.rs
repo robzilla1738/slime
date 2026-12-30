@@ -783,12 +783,20 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 _ => {}
             }
-            if let Ty::Named(did, _) = t.as_ref() {
-                if !self.hir.enums.contains_key(did) && !self.hir.traits.is_empty() {
+            let mut concrete_t = slime_check::ty::subst_ty(t.as_ref(), &self.type_args);
+            if let (Ty::Named(did, _), Some((ovr_tid, ref ovr_ty))) =
+                (&concrete_t, &self.t10.trait_self_override)
+            {
+                if did == ovr_tid {
+                    concrete_t = ovr_ty.clone();
+                }
+            }
+            if let Ty::Named(did, _) = concrete_t {
+                if !self.hir.enums.contains_key(&did) && !self.hir.traits.is_empty() {
                     let mut ac_found = None;
                     for imp in &self.hir.impls {
                         let Some(tid) = imp.trait_id else { continue };
-                        if imp.target_def != Some(*did) {
+                        if imp.target_def != Some(did) {
                             continue;
                         }
                         if let Some(ac) = imp.assoc_consts.iter().find(|c| c.name == field) {
