@@ -84,7 +84,6 @@ impl Default for WorldSearchConfig {
 struct CorpusItem {
     seed: u64,
     features: Vec<FeatureKey>,
-    score: f64,
 }
 
 /// Outcome returned by [`search_world`].
@@ -155,15 +154,16 @@ pub fn search_world(
         total_wall_time_ns = total_wall_time_ns.saturating_add(metrics.wall_elapsed_ns);
         unique_mir_edges = unique_mir_edges.max(metrics.unique_mir_edges);
 
-        let (novel, score) = tracker.observe(&features);
-        if novel > 0 || score >= 1.5 {
-            corpus.push(CorpusItem {
-                seed,
-                features,
-                score,
-            });
+        let (novel, _score) = tracker.observe(&features);
+        let has_rare = features.iter().any(|k| tracker.hit_count(*k) <= 2);
+        if novel > 0 || has_rare {
+            corpus.push(CorpusItem { seed, features });
             if corpus.len() > cfg.max_corpus_size {
-                corpus.sort_by(|a, b| b.score.total_cmp(&a.score));
+                corpus.sort_by(|a, b| {
+                    tracker
+                        .rarity_score(&b.features)
+                        .total_cmp(&tracker.rarity_score(&a.features))
+                });
                 corpus.truncate(cfg.max_corpus_size);
             }
         }

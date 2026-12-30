@@ -338,71 +338,73 @@ impl SimNetwork {
                 && (rng.next_u64() % 1000) < u64::from(link.cfg.duplicate_permille)
         };
         let frag = link.cfg.partial_fragment_bytes;
+        let frags_per_copy = if frag > 0 && body.len() > frag {
+            body.len().div_ceil(frag)
+        } else {
+            1
+        };
+        let copies = 1 + usize::from(do_dup);
+        let needed_slots = frags_per_copy.saturating_mul(copies);
+        // Never emit a silently truncated prefix near MAX_IN_FLIGHT_PACKETS.
+        if self.in_flight.saturating_add(needed_slots) > MAX_IN_FLIGHT_PACKETS {
+            out.dropped = 1;
+            return Ok(out);
+        }
+
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
 
-        if frag > 0 && body.len() > frag {
-            let mut offset = 0usize;
-            let mut part = 0u64;
-            while offset < body.len() && self.in_flight < MAX_IN_FLIGHT_PACKETS {
-                let end = (offset + frag).min(body.len());
-                let at = deliver_at.saturating_add(part.saturating_mul(250_000));
+        let mut push_copy = |base_at: u64, is_dup: bool, buf: &[u8]| {
+            if frag > 0 && buf.len() > frag {
+                let mut offset = 0usize;
+                let mut part = 0u64;
+                while offset < buf.len() {
+                    let end = (offset + frag).min(buf.len());
+                    let at = base_at.saturating_add(part.saturating_mul(250_000));
+                    self.in_flight += 1;
+                    out.scheduled.push((
+                        at,
+                        NetEvent::Packet(NetPacket {
+                            seq,
+                            from,
+                            to,
+                            port,
+                            sent_at_ns: now_ns,
+                            deliver_at_ns: at,
+                            payload: buf[offset..end].to_vec(),
+                            corrupted,
+                            duplicated: is_dup,
+                        }),
+                    ));
+                    offset = end;
+                    part += 1;
+                }
+                self.fragment_cursor.insert((from, to, port), seq);
+            } else {
                 self.in_flight += 1;
                 out.scheduled.push((
-                    at,
+                    base_at,
                     NetEvent::Packet(NetPacket {
                         seq,
                         from,
                         to,
                         port,
                         sent_at_ns: now_ns,
-                        deliver_at_ns: at,
-                        payload: body[offset..end].to_vec(),
+                        deliver_at_ns: base_at,
+                        payload: buf.to_vec(),
                         corrupted,
-                        duplicated: false,
+                        duplicated: is_dup,
                     }),
                 ));
-                offset = end;
-                part += 1;
             }
-            self.fragment_cursor.insert((from, to, port), seq);
-        } else {
-            self.in_flight += 1;
-            out.scheduled.push((
-                deliver_at,
-                NetEvent::Packet(NetPacket {
-                    seq,
-                    from,
-                    to,
-                    port,
-                    sent_at_ns: now_ns,
-                    deliver_at_ns: deliver_at,
-                    payload: body.clone(),
-                    corrupted,
-                    duplicated: false,
-                }),
-            ));
-        }
+        };
 
-        if do_dup && self.in_flight < MAX_IN_FLIGHT_PACKETS {
+        push_copy(deliver_at, false, &body);
+        if do_dup {
             let dup_extra = 1_000_000 + rng.gen_range_u64(15_000_000);
             let dup_at = deliver_at.saturating_add(dup_extra);
-            self.in_flight += 1;
             out.duplicated = 1;
-            out.scheduled.push((
-                dup_at,
-                NetEvent::Packet(NetPacket {
-                    seq,
-                    from,
-                    to,
-                    port,
-                    sent_at_ns: now_ns,
-                    deliver_at_ns: dup_at,
-                    payload: body,
-                    corrupted: false,
-                    duplicated: true,
-                }),
-            ));
+            push_copy(dup_at, true, &body);
         }
 
         Ok(out)

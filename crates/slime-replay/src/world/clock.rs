@@ -8,8 +8,9 @@ pub const MAX_DRIFT_PPM: i64 = 50_000;
 pub struct NodeClock {
     /// Base monotonic offset added to global virtual time when reading this node's clock.
     pub mono_offset_ns: u64,
-    /// Signed offset applied on top of monotonic time to yield wall clock nanoseconds.
-    pub wall_offset_ns: i64,
+    /// Signed offset (in `i128` to avoid wrapping `u64` offsets above `i64::MAX`)
+    /// applied on top of monotonic time to yield wall clock nanoseconds.
+    pub wall_offset_ns: i128,
     /// Clock rate error in parts-per-million (`+10_000` = +1% fast, `-10_000` = -1% slow).
     pub drift_ppm: i64,
     /// Anchor virtual timestamp where `drift_ppm` / `wall_offset_ns` were last updated.
@@ -24,7 +25,7 @@ impl NodeClock {
     pub fn new(mono_offset_ns: u64, start_wall_ns: i64, drift_ppm: i64) -> Self {
         Self {
             mono_offset_ns,
-            wall_offset_ns: start_wall_ns.saturating_sub(mono_offset_ns as i64),
+            wall_offset_ns: i128::from(start_wall_ns).saturating_sub(i128::from(mono_offset_ns)),
             drift_ppm: drift_ppm.clamp(-MAX_DRIFT_PPM, MAX_DRIFT_PPM),
             anchor_real_ns: 0,
             anchor_mono_ns: mono_offset_ns,
@@ -43,13 +44,13 @@ impl NodeClock {
     /// Wall clock reading in nanoseconds (may jump forward or backward on NTP skew).
     pub fn wall_ns(&self, virtual_now_ns: u64) -> i64 {
         let mono = i128::from(self.mono_ns(virtual_now_ns));
-        let wall = mono.saturating_add(i128::from(self.wall_offset_ns));
+        let wall = mono.saturating_add(self.wall_offset_ns);
         wall.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 
     /// Applies an instantaneous forward or backward wall-clock jump (NTP skew).
     pub fn jump_wall_ns(&mut self, delta_ns: i64) {
-        self.wall_offset_ns = self.wall_offset_ns.saturating_add(delta_ns);
+        self.wall_offset_ns = self.wall_offset_ns.saturating_add(i128::from(delta_ns));
     }
 
     /// Changes clock drift rate continuously without causing monotonic rollback.

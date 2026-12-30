@@ -224,6 +224,19 @@ impl WorldConfig {
                 "default_link min_latency_ns exceeds max_latency_ns".to_owned(),
             ));
         }
+        for (label, p) in [
+            ("drop_permille", self.default_link.drop_permille),
+            ("duplicate_permille", self.default_link.duplicate_permille),
+            ("corrupt_permille", self.default_link.corrupt_permille),
+            ("reorder_permille", self.default_link.reorder_permille),
+            ("reset_permille", self.default_link.reset_permille),
+        ] {
+            if p > 1000 {
+                return Err(WorldError::InvalidConfig(format!(
+                    "default_link {label} {p} exceeds 1000"
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -387,6 +400,7 @@ pub struct WorldSnapshot {
     pub metrics: WorldMetrics,
     pub digest: WorldDigest,
     pub fault_history: Vec<WorldFault>,
+    pub edge_coverage: EdgeCoverage,
     pub active_fault_mask: u32,
 }
 
@@ -516,13 +530,18 @@ impl<'svc> World<'svc> {
         self.queue.len()
     }
 
-    pub fn schedule(&mut self, at_ns: u64, payload: EventPayload) {
+    pub fn schedule(&mut self, at_ns: u64, payload: EventPayload) -> bool {
         if self.queue.len() >= MAX_EVENTS {
-            return;
+            if matches!(payload, EventPayload::Net { .. }) {
+                self.network.note_delivered();
+                self.metrics.packets_dropped = self.metrics.packets_dropped.saturating_add(1);
+            }
+            return false;
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         self.queue.push(ScheduledEvent { at_ns, seq, payload });
+        true
     }
 
     pub fn schedule_client_request(&mut self, at_ns: u64, node: NodeId, req_id: u64, payload: Vec<u8>) {
@@ -567,6 +586,7 @@ impl<'svc> World<'svc> {
             metrics: self.metrics.clone(),
             digest: self.digest,
             fault_history: self.fault_history.clone(),
+            edge_coverage: self.edge_coverage.clone(),
             active_fault_mask: self.active_fault_mask,
         })
     }
@@ -595,6 +615,7 @@ impl<'svc> World<'svc> {
         self.metrics = snap.metrics.clone();
         self.digest = snap.digest;
         self.fault_history = snap.fault_history.clone();
+        self.edge_coverage = snap.edge_coverage.clone();
         self.active_fault_mask = snap.active_fault_mask;
         Ok(())
     }
@@ -821,7 +842,10 @@ impl<'svc> World<'svc> {
                 }
             }
             WorldFaultKind::WakeupReorder { window_ns } => {
-                let limit = self.virtual_now_ns.saturating_add(window_ns);
+                let limit = self
+                    .virtual_now_ns
+                    .saturating_add(window_ns)
+                    .min(self.config.max_virtual_ns);
                 let mut batch = Vec::new();
                 while let Some(top) = self.queue.peek() {
                     if top.at_ns <= limit && batch.len() < 32 {
@@ -833,12 +857,16 @@ impl<'svc> World<'svc> {
                     }
                 }
                 if batch.len() >= 2 {
-                    let mut seqs: Vec<u64> = batch.iter().map(|e| e.seq).collect();
-                    for i in (1..seqs.len()).rev() {
+                    // Shuffle (at_ns, seq) slots across the batch so distinct-timestamp
+                    // events within the reorder window actually change execution order.
+                    let mut slots: Vec<(u64, u64)> =
+                        batch.iter().map(|e| (e.at_ns, e.seq)).collect();
+                    for i in (1..slots.len()).rev() {
                         let j = self.fault_rng.gen_range_usize(i + 1);
-                        seqs.swap(i, j);
+                        slots.swap(i, j);
                     }
-                    for (ev, new_seq) in batch.iter_mut().zip(seqs) {
+                    for (ev, (new_at, new_seq)) in batch.iter_mut().zip(slots) {
+                        ev.at_ns = new_at;
                         ev.seq = new_seq;
                     }
                 }
@@ -879,7 +907,7 @@ impl<'svc> World<'svc> {
             a
         };
         Some(match family {
-            0 => match self.fault_rng.next_u64() % 9 {
+            0 => match self.fault_rng.next_u64() % 10 {
                 0 => WorldFaultKind::NetDropBurst { from: a, to: b, count: 1 + (self.fault_rng.next_u32() % 3) },
                 1 => WorldFaultKind::NetDelay { from: a, to: b, extra_delay_ns: 20_000_000 + self.fault_rng.gen_range_u64(250_000_000) },
                 2 => WorldFaultKind::NetDuplicateBurst { from: a, to: b, count: 1 + (self.fault_rng.next_u32() % 3) },
@@ -891,9 +919,16 @@ impl<'svc> World<'svc> {
                     if at <= self.config.max_virtual_ns {
                         self.schedule(at, EventPayload::Fault(WorldFaultKind::NetHeal { from: a, to: b }));
                     }
-                    WorldFaultKind::NetPartitionAsym { from: a, to: b }
+                    WorldFaultKind::NetFlap { from: a, to: b, transitions: 2 + (self.fault_rng.next_u32() % 4) }
                 }
                 7 => {
+                    let at = self.virtual_now_ns.saturating_add(500_000_000 + self.fault_rng.gen_range_u64(1_000_000_000));
+                    if at <= self.config.max_virtual_ns {
+                        self.schedule(at, EventPayload::Fault(WorldFaultKind::NetHeal { from: a, to: b }));
+                    }
+                    WorldFaultKind::NetPartitionAsym { from: a, to: b }
+                }
+                8 => {
                     let at = self.virtual_now_ns.saturating_add(500_000_000 + self.fault_rng.gen_range_u64(1_000_000_000));
                     if at <= self.config.max_virtual_ns {
                         self.schedule(at, EventPayload::Fault(WorldFaultKind::NetHealAll));
@@ -1144,11 +1179,14 @@ impl CapabilityProvider for WorldCapProvider<'_, '_> {
             ("Clock", "wall_ns") => Ok(Value::I64(self.ctx.wall_ns())),
             ("Random", "next_u64") => Ok(Value::U64(self.ctx.rng.next_u64())),
             ("Net", "send") => {
-                let to = match args.first() {
-                    Some(Value::U32(n)) => *n,
-                    Some(Value::U64(n)) => *n as u32,
-                    Some(Value::I64(n)) => (*n).max(0) as u32,
+                let to_opt = match args.first() {
+                    Some(Value::U32(n)) => Some(*n),
+                    Some(Value::U64(n)) => u32::try_from(*n).ok(),
+                    Some(Value::I64(n)) => u32::try_from(*n).ok(),
                     _ => return Err(slime_mir::TrapCode::Panic),
+                };
+                let Some(to) = to_opt.filter(|&id| (id as usize) < self.ctx.node_count) else {
+                    return Ok(Value::Bool(false));
                 };
                 let val = match args.get(1) {
                     Some(Value::U64(v)) => *v,
@@ -1238,7 +1276,8 @@ impl<'m> VmServiceAdapter<'m> {
     ) -> Self {
         let mut vm = Vm::new(module);
         vm.set_edge_tracing(true);
-        let program_sha256 = sha256(module.name.as_bytes());
+        // Hash full structural MIR representation so distinct modules with the same name never collide.
+        let program_sha256 = sha256(format!("{module:?}").as_bytes());
         Self {
             module,
             vm,
@@ -1347,32 +1386,83 @@ impl SimService for VmServiceAdapter<'_> {
         let snap = snapshot_vm(&self.vm, header, false, 0, Vec::new())
             .map_err(|e| WorldError::Snapshot(e.to_string()))?;
         let vm_bytes = encode_snapshot_bin(&snap).map_err(|e| WorldError::Snapshot(e.to_string()))?;
-        let mut out = Vec::with_capacity(12 + vm_bytes.len());
+        let trap_bytes = self.last_trap.as_deref().map(str::as_bytes);
+        let trap_flag = u8::from(trap_bytes.is_some());
+        let trap_len = trap_bytes.map_or(0usize, |b| b.len());
+        let mut out = Vec::with_capacity(17 + trap_len + vm_bytes.len());
         out.extend_from_slice(&self.last_val.to_le_bytes());
+        out.push(trap_flag);
+        out.extend_from_slice(&(trap_len as u32).to_le_bytes());
+        if let Some(tb) = trap_bytes {
+            out.extend_from_slice(tb);
+        }
         out.extend_from_slice(&(vm_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&vm_bytes);
         Ok(out)
     }
 
     fn restore_state(&mut self, bytes: &[u8]) -> Result<(), WorldError> {
-        if bytes.len() < 12 {
+        if bytes.len() < 17 {
             return Err(WorldError::Snapshot("truncated VmServiceAdapter snapshot".to_owned()));
         }
         let mut b8 = [0u8; 8];
         b8.copy_from_slice(&bytes[0..8]);
         let last_val = u64::from_le_bytes(b8);
+        let trap_flag = bytes[8];
+        if trap_flag > 1 {
+            return Err(WorldError::Snapshot("invalid VmServiceAdapter trap flag".to_owned()));
+        }
         let mut b4 = [0u8; 4];
-        b4.copy_from_slice(&bytes[8..12]);
+        b4.copy_from_slice(&bytes[9..13]);
+        let trap_len = u32::from_le_bytes(b4) as usize;
+        let trap_end = 13usize
+            .checked_add(trap_len)
+            .ok_or_else(|| WorldError::Snapshot("trap len overflow".to_owned()))?;
+        let last_trap = if trap_flag == 1 {
+            let tb = bytes
+                .get(13..trap_end)
+                .ok_or_else(|| WorldError::Snapshot("truncated VmServiceAdapter trap".to_owned()))?;
+            Some(
+                std::str::from_utf8(tb)
+                    .map_err(|_| WorldError::Snapshot("invalid UTF-8 trap message".to_owned()))?
+                    .to_owned(),
+            )
+        } else {
+            if trap_len != 0 {
+                return Err(WorldError::Snapshot("unexpected trap bytes when flag=0".to_owned()));
+            }
+            None
+        };
+        let len_end = trap_end
+            .checked_add(4)
+            .ok_or_else(|| WorldError::Snapshot("vm len offset overflow".to_owned()))?;
+        let len_slice = bytes
+            .get(trap_end..len_end)
+            .ok_or_else(|| WorldError::Snapshot("truncated VmServiceAdapter vm len".to_owned()))?;
+        b4.copy_from_slice(len_slice);
         let len = u32::from_le_bytes(b4) as usize;
-        let vm_bytes = bytes
-            .get(12..12 + len)
-            .ok_or_else(|| WorldError::Snapshot("invalid VmServiceAdapter payload len".to_owned()))?;
+        let vm_end = len_end
+            .checked_add(len)
+            .ok_or_else(|| WorldError::Snapshot("vm payload len overflow".to_owned()))?;
+        if vm_end != bytes.len() {
+            return Err(WorldError::Snapshot(format!(
+                "VmServiceAdapter snapshot length mismatch: expected {vm_end}, got {}",
+                bytes.len()
+            )));
+        }
+        let vm_bytes = &bytes[len_end..vm_end];
         let snap = decode_snapshot_bin(vm_bytes).map_err(|e| WorldError::Snapshot(e.to_string()))?;
+        if snap.header.program_sha256 != self.program_sha256 {
+            return Err(WorldError::Snapshot(
+                "VmServiceAdapter program_sha256 mismatch".to_owned(),
+            ));
+        }
         let (mut vm, _, _) =
             restore_vm(self.module, &snap).map_err(|e| WorldError::Snapshot(e.to_string()))?;
         vm.set_edge_tracing(true);
         self.vm = vm;
         self.last_val = last_val;
+        self.last_trap = last_trap;
         Ok(())
     }
 }
@@ -1381,7 +1471,7 @@ impl SimService for VmServiceAdapter<'_> {
 // Lossless `.slimerun` Codec & Fault-Schedule Delta Shrinking (`W05WLD01`)
 // ---------------------------------------------------------------------------
 
-fn encode_world_faults(faults: &[WorldFault]) -> Vec<u8> {
+fn encode_world_faults(faults: &[WorldFault]) -> Result<Vec<u8>, WorldError> {
     let mut out = Vec::with_capacity(12 + faults.len() * 24);
     out.extend_from_slice(WORLD_FAULTS_MAGIC);
     out.extend_from_slice(&(faults.len() as u32).to_le_bytes());
@@ -1413,6 +1503,11 @@ fn encode_world_faults(faults: &[WorldFault]) -> Vec<u8> {
                 out.extend_from_slice(&count.to_le_bytes());
             }
             WorldFaultKind::NetReorder { from, to, permille } => {
+                if *permille > 1000 {
+                    return Err(WorldError::InvalidCodec(format!(
+                        "W05WLD01 NetReorder permille {permille} exceeds 1000"
+                    )));
+                }
                 out.push(4);
                 out.extend_from_slice(&from.to_le_bytes());
                 out.extend_from_slice(&to.to_le_bytes());
@@ -1462,9 +1557,15 @@ fn encode_world_faults(faults: &[WorldFault]) -> Vec<u8> {
                 out.push(u8::from(*enabled));
             }
             WorldFaultKind::DiskBitRot { node, path } => {
+                let pb = path.as_bytes();
+                if pb.len() > 256 {
+                    return Err(WorldError::InvalidCodec(format!(
+                        "W05WLD01 DiskBitRot path length {} exceeds 256",
+                        pb.len()
+                    )));
+                }
                 out.push(14);
                 out.extend_from_slice(&node.to_le_bytes());
-                let pb = path.as_bytes();
                 out.extend_from_slice(&(pb.len() as u32).to_le_bytes());
                 out.extend_from_slice(pb);
             }
@@ -1511,7 +1612,7 @@ fn encode_world_faults(faults: &[WorldFault]) -> Vec<u8> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Decodes a validated `W05WLD01` fault script from a `.slimerun` archive.
@@ -1607,7 +1708,12 @@ pub fn decode_world_faults_from_slimerun(
                 let from = check_node(take_u32(&mut pos)?)?;
                 let to = check_node(take_u32(&mut pos)?)?;
                 let b = take(&mut pos, 2)?;
-                let permille = u16::from_le_bytes([b[0], b[1]]).min(1000);
+                let permille = u16::from_le_bytes([b[0], b[1]]);
+                if permille > 1000 {
+                    return Err(WorldError::InvalidCodec(format!(
+                        "W05WLD01 NetReorder permille {permille} exceeds 1000"
+                    )));
+                }
                 WorldFaultKind::NetReorder { from, to, permille }
             }
             5 => WorldFaultKind::NetResetBurst {
@@ -1703,8 +1809,9 @@ pub fn decode_world_faults_from_slimerun(
     Ok(out)
 }
 
-/// Delta-minimizes a failing fault script while preserving failure, and saves the
-/// minimal script losslessly inside a valid [`SlimerunArchive`].
+/// Delta-minimizes a failing fault script while preserving the exact initial failure
+/// invariant (allowing minimization all the way to 0 faults), and saves the minimal
+/// script losslessly inside a valid [`SlimerunArchive`].
 pub fn shrink_world_faults_to_slimerun(
     seed: u64,
     node_count: usize,
@@ -1713,28 +1820,34 @@ pub fn shrink_world_faults_to_slimerun(
 ) -> Option<(Vec<WorldFault>, WorldFailure, SlimerunArchive)> {
     let mut best = failing_faults.to_vec();
     let mut best_fail = run_fn(&best)?;
+    let target_invariant = best_fail.invariant.clone();
 
-    let mut chunk = (best.len() / 2).max(1);
-    while chunk >= 1 {
-        let mut i = 0usize;
-        while i < best.len() && best.len() > 1 {
-            let end = (i + chunk).min(best.len());
-            let mut trial = Vec::with_capacity(best.len() - (end - i));
-            trial.extend_from_slice(&best[..i]);
-            trial.extend_from_slice(&best[end..]);
-            if let Some(f) = run_fn(&trial) {
-                best = trial;
-                best_fail = f;
-            } else {
+    if !best.is_empty() {
+        let mut chunk = (best.len() / 2).max(1);
+        while chunk >= 1 {
+            let mut i = 0usize;
+            while i < best.len() {
+                let end = (i + chunk).min(best.len());
+                let mut trial = Vec::with_capacity(best.len() - (end - i));
+                trial.extend_from_slice(&best[..i]);
+                trial.extend_from_slice(&best[end..]);
+                if let Some(f) = run_fn(&trial) {
+                    if f.invariant == target_invariant {
+                        best = trial;
+                        best_fail = f;
+                        continue;
+                    }
+                }
                 i += chunk;
             }
+            if chunk == 1 {
+                break;
+            }
+            chunk /= 2;
         }
-        if chunk == 1 {
-            break;
-        }
-        chunk /= 2;
     }
 
+    let encoded = encode_world_faults(&best).ok()?;
     let mut archive = SlimerunArchive::new(SlimerunHeader {
         version: SLMRUN_VERSION,
         build_sha256: [0u8; 32],
@@ -1746,7 +1859,7 @@ pub fn shrink_world_faults_to_slimerun(
         ring_bytes_per_task: 64 * 1024,
         portable: true,
     });
-    let _ = archive.push_payload_scrubbed(encode_world_faults(&best), &[]);
+    let _ = archive.push_payload_scrubbed(encoded, &[]);
     for (idx, f) in best.iter().enumerate() {
         archive.events.push(RunEvent {
             task_id: 0,

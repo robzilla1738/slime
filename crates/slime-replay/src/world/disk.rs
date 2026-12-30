@@ -1,8 +1,8 @@
-//! Crash-consistent simulated disk with explicit volatile page cache vs durable storage,
-//! directory-entry `sync_dir` tracking, torn/reordered unflushed writes, `ENOSPC`, `EIO`,
-//! silent bit rot, and `fsync` stalls.
+//! Crash-consistent simulated POSIX-like disk modeled with explicit inodes,
+//! volatile page cache vs `fsync`ed durable data, and separate live vs
+//! `sync_dir`-committed directory mappings.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::prop::SeededRng;
 
@@ -28,7 +28,7 @@ pub struct DiskFaultState {
     pub eio_write: bool,
     /// When `true`, next `crash()` may persist a torn prefix or reordered unflushed writes.
     pub torn_write_on_crash: bool,
-    /// When `true`, next read (or `corrupt_durable_bit_rot`) flips one bit silently.
+    /// When `true`, next read (or `inject_bit_rot`) flips one bit silently.
     pub bit_rot_armed: bool,
     /// Simulated stall latency added on `fsync` / `sync_dir` calls.
     pub fsync_stall_ns: u64,
@@ -73,22 +73,22 @@ impl DiskFile {
     }
 
     fn is_dirty(&self) -> bool {
-        self.pending_truncate.is_some() || !self.unflushed.is_empty() || self.page_cache != self.durable
+        self.pending_truncate.is_some()
+            || !self.unflushed.is_empty()
+            || self.page_cache != self.durable
     }
 }
 
 /// Per-node simulated POSIX-like disk enforcing explicit `fsync` + `sync_dir` durability.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SimDisk {
+    next_inode: u64,
+    /// Inode table storing volatile page cache and durable `fsync`ed bytes.
+    inodes: BTreeMap<u64, DiskFile>,
     /// Live directory entries visible to the running OS/service.
-    live: BTreeMap<String, DiskFile>,
-    /// Durable directory snapshot committed by `sync_dir()`.
-    /// Maps path -> exact `durable` bytes snapshot when last `sync_dir()` ran.
-    durable_dir: BTreeSet<String>,
-    /// Pending unsynced renames: `(dst_path -> (old_dst_durable_opt, src_path))`.
-    unsynced_renames: Vec<(String, Option<Vec<u8>>, String)>,
-    /// Files removed since the last `sync_dir()` (restore on crash!).
-    unsynced_removes: Vec<(String, Vec<u8>)>,
+    live_dir: BTreeMap<String, u64>,
+    /// Durable directory entries committed by `sync_dir()`.
+    durable_dir: BTreeMap<String, u64>,
     /// Active fault injection state.
     pub faults: DiskFaultState,
     /// Cumulative telemetry.
@@ -114,32 +114,53 @@ impl SimDisk {
         }
     }
 
+    fn alloc_inode(&mut self) -> u64 {
+        let id = self.next_inode;
+        self.next_inode = self.next_inode.wrapping_add(1);
+        self.inodes.insert(id, DiskFile::empty());
+        id
+    }
+
+    fn gc_unreferenced_inodes(&mut self) {
+        let live = &self.live_dir;
+        let dur = &self.durable_dir;
+        self.inodes
+            .retain(|id, _| live.values().any(|v| v == id) || dur.values().any(|v| v == id));
+    }
+
     pub fn exists(&self, path: &str) -> bool {
-        self.live.contains_key(path)
+        self.live_dir.contains_key(path)
     }
 
     pub fn list_files(&self) -> Vec<String> {
-        self.live.keys().cloned().collect()
+        self.live_dir.keys().cloned().collect()
     }
 
     pub fn total_live_bytes(&self) -> usize {
-        self.live.values().map(|f| f.page_cache.len()).sum()
+        self.live_dir
+            .values()
+            .filter_map(|id| self.inodes.get(id))
+            .map(|f| f.page_cache.len())
+            .sum()
     }
 
     pub fn total_durable_bytes(&self) -> usize {
-        self.live.values().map(|f| f.durable.len()).sum()
+        self.durable_dir
+            .values()
+            .filter_map(|id| self.inodes.get(id))
+            .map(|f| f.durable.len())
+            .sum()
     }
 
     pub fn file_len(&self, path: &str) -> Option<usize> {
-        self.live.get(path).map(|f| f.page_cache.len())
+        let id = self.live_dir.get(path)?;
+        self.inodes.get(id).map(|f| f.page_cache.len())
     }
 
     /// Reads the raw durable bytes bypassing page cache and fault flags (for oracle checks).
     pub fn oracle_durable_bytes(&self, path: &str) -> Option<&[u8]> {
-        if !self.durable_dir.contains(path) {
-            return None;
-        }
-        self.live.get(path).map(|f| f.durable.as_slice())
+        let id = self.durable_dir.get(path)?;
+        self.inodes.get(id).map(|f| f.durable.as_slice())
     }
 
     /// Reads live bytes from `path` (subject to `eio_read` and `bit_rot_armed`).
@@ -149,9 +170,13 @@ impl SimDisk {
             self.error_ops = self.error_ops.saturating_add(1);
             return Err(DiskError::IoError(format!("EIO reading {path}")));
         }
+        let id = *self
+            .live_dir
+            .get(path)
+            .ok_or_else(|| DiskError::NotFound(path.to_owned()))?;
         let file = self
-            .live
-            .get_mut(path)
+            .inodes
+            .get_mut(&id)
             .ok_or_else(|| DiskError::NotFound(path.to_owned()))?;
         let mut out = file.page_cache.clone();
         if self.faults.bit_rot_armed && !out.is_empty() {
@@ -169,7 +194,10 @@ impl SimDisk {
 
     /// Silently flips one bit in the durable bytes of `path` (if non-empty).
     pub fn inject_bit_rot(&mut self, path: &str, rng: &mut SeededRng) -> bool {
-        let Some(file) = self.live.get_mut(path) else {
+        let Some(&id) = self.live_dir.get(path) else {
+            return false;
+        };
+        let Some(file) = self.inodes.get_mut(&id) else {
             return false;
         };
         if file.durable.is_empty() {
@@ -187,7 +215,7 @@ impl SimDisk {
 
     /// Appends `data` to `path` (volatile until `fsync`). Returns byte offset written.
     pub fn append(&mut self, path: &str, data: &[u8]) -> Result<usize, DiskError> {
-        let offset = self.live.get(path).map_or(0, |f| f.page_cache.len());
+        let offset = self.file_len(path).unwrap_or(0);
         self.write_at(path, offset, data)?;
         Ok(offset)
     }
@@ -208,7 +236,7 @@ impl SimDisk {
                 "{path} exceeds {MAX_DISK_FILE_BYTES} B cap"
             )));
         }
-        let existing_len = self.live.get(path).map_or(0, |f| f.page_cache.len());
+        let existing_len = self.file_len(path).unwrap_or(0);
         let growth = end.saturating_sub(existing_len);
         let quota_hit = self
             .quota_bytes
@@ -217,14 +245,21 @@ impl SimDisk {
             self.error_ops = self.error_ops.saturating_add(1);
             return Err(DiskError::NoSpace(format!("ENOSPC writing {path}")));
         }
-        if !self.live.contains_key(path) && self.live.len() >= MAX_DISK_FILES {
-            self.error_ops = self.error_ops.saturating_add(1);
-            return Err(DiskError::LimitExceeded("too many files on SimDisk".to_owned()));
-        }
+        let id = if let Some(&id) = self.live_dir.get(path) {
+            id
+        } else {
+            if self.live_dir.len() >= MAX_DISK_FILES {
+                self.error_ops = self.error_ops.saturating_add(1);
+                return Err(DiskError::LimitExceeded("too many files on SimDisk".to_owned()));
+            }
+            let id = self.alloc_inode();
+            self.live_dir.insert(path.to_owned(), id);
+            id
+        };
         let entry = self
-            .live
-            .entry(path.to_owned())
-            .or_insert_with(DiskFile::empty);
+            .inodes
+            .get_mut(&id)
+            .ok_or_else(|| DiskError::NotFound(path.to_owned()))?;
         if end > entry.page_cache.len() {
             entry.page_cache.resize(end, 0);
         }
@@ -249,7 +284,7 @@ impl SimDisk {
                 "{path} exceeds {MAX_DISK_FILE_BYTES} B cap"
             )));
         }
-        let existing_len = self.live.get(path).map_or(0, |f| f.page_cache.len());
+        let existing_len = self.file_len(path).unwrap_or(0);
         let growth = data.len().saturating_sub(existing_len);
         let quota_hit = self
             .quota_bytes
@@ -258,14 +293,21 @@ impl SimDisk {
             self.error_ops = self.error_ops.saturating_add(1);
             return Err(DiskError::NoSpace(format!("ENOSPC writing {path}")));
         }
-        if !self.live.contains_key(path) && self.live.len() >= MAX_DISK_FILES {
-            self.error_ops = self.error_ops.saturating_add(1);
-            return Err(DiskError::LimitExceeded("too many files on SimDisk".to_owned()));
-        }
+        let id = if let Some(&id) = self.live_dir.get(path) {
+            id
+        } else {
+            if self.live_dir.len() >= MAX_DISK_FILES {
+                self.error_ops = self.error_ops.saturating_add(1);
+                return Err(DiskError::LimitExceeded("too many files on SimDisk".to_owned()));
+            }
+            let id = self.alloc_inode();
+            self.live_dir.insert(path.to_owned(), id);
+            id
+        };
         let entry = self
-            .live
-            .entry(path.to_owned())
-            .or_insert_with(DiskFile::empty);
+            .inodes
+            .get_mut(&id)
+            .ok_or_else(|| DiskError::NotFound(path.to_owned()))?;
         entry.page_cache = data.to_vec();
         entry.pending_truncate = Some(data.len());
         entry.unflushed.clear();
@@ -284,9 +326,13 @@ impl SimDisk {
             self.error_ops = self.error_ops.saturating_add(1);
             return Err(DiskError::IoError(format!("EIO truncating {path}")));
         }
+        let id = *self
+            .live_dir
+            .get(path)
+            .ok_or_else(|| DiskError::NotFound(path.to_owned()))?;
         let entry = self
-            .live
-            .get_mut(path)
+            .inodes
+            .get_mut(&id)
             .ok_or_else(|| DiskError::NotFound(path.to_owned()))?;
         entry.page_cache.truncate(new_len);
         entry.pending_truncate = Some(new_len);
@@ -301,9 +347,13 @@ impl SimDisk {
             self.error_ops = self.error_ops.saturating_add(1);
             return Err(DiskError::IoError(format!("EIO fsyncing {path}")));
         }
+        let id = *self
+            .live_dir
+            .get(path)
+            .ok_or_else(|| DiskError::NotFound(path.to_owned()))?;
         let entry = self
-            .live
-            .get_mut(path)
+            .inodes
+            .get_mut(&id)
             .ok_or_else(|| DiskError::NotFound(path.to_owned()))?;
         entry.durable = entry.page_cache.clone();
         entry.unflushed.clear();
@@ -317,18 +367,12 @@ impl SimDisk {
             self.error_ops = self.error_ops.saturating_add(1);
             return Err(DiskError::IoError(format!("EIO renaming {src} -> {dst}")));
         }
-        let src_file = self
-            .live
+        let id = self
+            .live_dir
             .remove(src)
             .ok_or_else(|| DiskError::NotFound(src.to_owned()))?;
-        let old_dst_durable = self
-            .live
-            .remove(dst)
-            .filter(|_| self.durable_dir.contains(dst))
-            .map(|f| f.durable);
-        self.unsynced_renames
-            .push((dst.to_owned(), old_dst_durable, src.to_owned()));
-        self.live.insert(dst.to_owned(), src_file);
+        self.live_dir.insert(dst.to_owned(), id);
+        self.gc_unreferenced_inodes();
         Ok(())
     }
 
@@ -338,13 +382,10 @@ impl SimDisk {
             self.error_ops = self.error_ops.saturating_add(1);
             return Err(DiskError::IoError(format!("EIO removing {path}")));
         }
-        let old = self
-            .live
-            .remove(path)
-            .ok_or_else(|| DiskError::NotFound(path.to_owned()))?;
-        if self.durable_dir.contains(path) {
-            self.unsynced_removes.push((path.to_owned(), old.durable));
+        if self.live_dir.remove(path).is_none() {
+            return Err(DiskError::NotFound(path.to_owned()));
         }
+        self.gc_unreferenced_inodes();
         Ok(())
     }
 
@@ -355,9 +396,8 @@ impl SimDisk {
             self.error_ops = self.error_ops.saturating_add(1);
             return Err(DiskError::IoError("EIO sync_dir".to_owned()));
         }
-        self.durable_dir = self.live.keys().cloned().collect();
-        self.unsynced_renames.clear();
-        self.unsynced_removes.clear();
+        self.durable_dir = self.live_dir.clone();
+        self.gc_unreferenced_inodes();
         Ok(self.faults.fsync_stall_ns)
     }
 
@@ -383,70 +423,37 @@ impl SimDisk {
     }
 
     /// Simulates immediate power loss (`SIGKILL` / power cut):
-    /// - Reverts unsynced creates, renames, and removes.
+    /// - Reverts the entire directory mapping back to `durable_dir` (POSIX semantics).
     /// - Drops unflushed writes OR persists torn prefixes / reordered chunks when armed.
     pub fn crash(&mut self, rng: &mut SeededRng) -> CrashSummary {
         let mut summary = CrashSummary::default();
 
-        // Roll back unsynced renames in reverse order.
-        let renames = std::mem::take(&mut self.unsynced_renames);
-        for (dst, old_dst_durable, src) in renames.into_iter().rev() {
-            if let Some(moved) = self.live.remove(&dst) {
-                if self.durable_dir.contains(&src) {
-                    self.live.insert(src, moved);
-                }
+        for path in self.live_dir.keys() {
+            if !self.durable_dir.contains_key(path) {
+                summary.unsynced_creates_lost += 1;
             }
-            if let Some(bytes) = old_dst_durable {
-                self.live.insert(
-                    dst,
-                    DiskFile {
-                        durable: bytes.clone(),
-                        page_cache: bytes,
-                        unflushed: Vec::new(),
-                        pending_truncate: None,
-                    },
-                );
+        }
+        for (path, &dur_id) in &self.durable_dir {
+            match self.live_dir.get(path) {
+                None => summary.unsynced_removes_restored += 1,
+                Some(&live_id) if live_id != dur_id => summary.unsynced_renames_reverted += 1,
+                Some(_) => {}
             }
-            summary.unsynced_renames_reverted += 1;
         }
 
-        // Restore files deleted without sync_dir.
-        let removes = std::mem::take(&mut self.unsynced_removes);
-        for (path, bytes) in removes {
-            self.live.insert(
-                path,
-                DiskFile {
-                    durable: bytes.clone(),
-                    page_cache: bytes,
-                    unflushed: Vec::new(),
-                    pending_truncate: None,
-                },
-            );
-            summary.unsynced_removes_restored += 1;
-        }
+        // Atomically restore the directory mapping to the last sync_dir() snapshot.
+        self.live_dir = self.durable_dir.clone();
+        self.gc_unreferenced_inodes();
 
-        // Drop files created without sync_dir.
-        let unsynced_creates: Vec<String> = self
-            .live
-            .keys()
-            .filter(|k| !self.durable_dir.contains(*k))
-            .cloned()
-            .collect();
-        for k in unsynced_creates {
-            self.live.remove(&k);
-            summary.unsynced_creates_lost += 1;
-        }
-
-        // Apply unflushed loss or torn/reordered partial persistence on remaining files.
+        // Apply unflushed loss or torn/reordered partial persistence on surviving inodes.
         let torn_enabled = self.faults.torn_write_on_crash;
-        for file in self.live.values_mut() {
+        for file in self.inodes.values_mut() {
             if !file.is_dirty() {
                 continue;
             }
             let unflushed = std::mem::take(&mut file.unflushed);
             file.pending_truncate = None;
             if torn_enabled && !unflushed.is_empty() {
-                // Choose either a torn prefix of the first chunk or a reordered later chunk.
                 let mode = rng.next_u64() % 2;
                 if mode == 0 || unflushed.len() == 1 {
                     let ch = &unflushed[0];
@@ -461,13 +468,11 @@ impl SimDisk {
                             file.durable.resize(end, 0);
                         }
                         file.durable[ch.offset..end].copy_from_slice(&ch.bytes[..keep]);
-                        // Flip one tail byte on multi-byte tear to model incomplete sector flush.
                         file.durable[end - 1] ^= 0x5a;
                         self.torn_events = self.torn_events.saturating_add(1);
                         summary.files_torn += 1;
                     }
                 } else {
-                    // Reorder: apply last chunk while dropping earlier unflushed chunks.
                     let ch = &unflushed[unflushed.len() - 1];
                     let end = ch.offset.saturating_add(ch.bytes.len());
                     if end > file.durable.len() {
