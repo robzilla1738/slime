@@ -653,46 +653,89 @@ const SLIME_FX53_LN2: vec2<u32> = vec2<u32>(0xfefa39efu, 0x00162e42u);
 const SLIME_FX53_PI: vec2<u32> = vec2<u32>(0x5110b461u, 0x006487edu);
 const SLIME_FX53_PI2: vec2<u32> = vec2<u32>(0xa8885a31u, 0x003243f6u);
 const SLIME_FX_PI2_U96: vec3<u32> = vec3<u32>(0x313198a3u, 0x885a308du, 0x3243f6a8u);
-const SLIME_FX_LN2_16_U96: vec3<u32> = vec3<u32>(0x5793c767u, 0xefa39ef3u, 0x0162e42fu);
+const SLIME_FX_LN2_64_U96: vec3<u32> = vec3<u32>(0xd5e4f1dau, 0xfbe8e7bcu, 0x0058b90bu);
 const SLIME_FX_TWO_OVER_PI_F: f32 = 0x1.45f306p-1f;
-const SLIME_FX_16_OVER_LN2_F: f32 = 0x1.715476p+4f;
+const SLIME_FX_64_OVER_LN2_F: f32 = 92.33248262;
 // exp(u) = 1 + u + u^2*(1/2 + u*(1/6 + ... + u/9!))
 const SLIME_FX_EXP_C2: vec2<u32> = vec2<u32>(0x00000000u, 0x10000000u);
 const SLIME_FX_EXP_C3: vec2<u32> = vec2<u32>(0x55555555u, 0x05555555u);
 const SLIME_FX_EXP_C4: vec2<u32> = vec2<u32>(0x55555555u, 0x01555555u);
 const SLIME_FX_EXP_C5: vec2<u32> = vec2<u32>(0x44444444u, 0x00444444u);
 const SLIME_FX_EXP_C6: vec2<u32> = vec2<u32>(0x0b60b60bu, 0x000b60b6u);
-const SLIME_FX_EXP_C7: vec2<u32> = vec2<u32>(0x01a01a02u, 0x0001a01au);
-const SLIME_FX_EXP_C8: vec2<u32> = vec2<u32>(0x40340340u, 0x00003403u);
-const SLIME_FX_EXP_C9: vec2<u32> = vec2<u32>(0x78e955b2u, 0x000005c7u);
 const SLIME_FX_SIN_C3: vec2<u32> = vec2<u32>(0xaaaaaaabu, 0xfaaaaaaau);
 const SLIME_FX_SIN_C5: vec2<u32> = vec2<u32>(0x44444444u, 0x00444444u);
-const SLIME_FX_SIN_C7: vec2<u32> = vec2<u32>(0xfe5fe5feu, 0xfffe5fe5u);
 const SLIME_FX_COS_C2: vec2<u32> = vec2<u32>(0x00000000u, 0xf0000000u);
 const SLIME_FX_COS_C4: vec2<u32> = vec2<u32>(0x55555555u, 0x01555555u);
 const SLIME_FX_COS_C6: vec2<u32> = vec2<u32>(0xf49f49f5u, 0xfff49f49u);
-const SLIME_FX_COS_C8: vec2<u32> = vec2<u32>(0x40340340u, 0x00003403u);
-const SLIME_FX_PI32: vec2<u32> = vec2<u32>(0x8885a309u, 0x03243f6au);
-const SLIME_FX_SIN_TBL: array<vec2<u32>, 9> = array<vec2<u32>, 9>(
+const SLIME_FX_PI128: vec2<u32> = vec2<u32>(0xa22168c2u, 0x00c90fdau);
+const SLIME_FX_SIN_TBL: array<vec2<u32>, 33> = array<vec2<u32>, 33>(
     vec2<u32>(0x00000000u, 0x00000000u),
+    vec2<u32>(0xbd1b33f0u, 0x00c90aafu),
+    vec2<u32>(0x10dd813eu, 0x0191f65fu),
+    vec2<u32>(0x59c33ebau, 0x025aa412u),
     vec2<u32>(0x8536857cu, 0x0322f4d7u),
+    vec2<u32>(0xd52e61c7u, 0x03eac9cau),
+    vec2<u32>(0xa3984e89u, 0x04b2041bu),
+    vec2<u32>(0x22cff195u, 0x05788511u),
     vec2<u32>(0x1a6982aeu, 0x063e2e0fu),
+    vec2<u32>(0x9f93d8bfu, 0x0702e09au),
+    vec2<u32>(0xc857c6acu, 0x07c67e5eu),
+    vec2<u32>(0x58fb3bb0u, 0x0888e931u),
     vec2<u32>(0x6acf82d4u, 0x094a0317u),
+    vec2<u32>(0x0bb300a2u, 0x0a09ae4au),
+    vec2<u32>(0xd58fee7fu, 0x0ac7cd3au),
+    vec2<u32>(0x7d22cf57u, 0x0b844298u),
     vec2<u32>(0x5754b169u, 0x0c3ef153u),
+    vec2<u32>(0xd476c517u, 0x0cf7bca1u),
+    vec2<u32>(0xf0ae6016u, 0x0dae8804u),
+    vec2<u32>(0x98e22f0bu, 0x0e63374cu),
     vec2<u32>(0x037b1d8fu, 0x0f15ae9cu),
+    vec2<u32>(0xfc4d5cfeu, 0x0fc5d26du),
+    vec2<u32>(0x22ffed97u, 0x10738799u),
+    vec2<u32>(0x1b4b2284u, 0x111eb354u),
     vec2<u32>(0xae68c86du, 0x11c73b39u),
+    vec2<u32>(0xdd12dea9u, 0x126d054cu),
+    vec2<u32>(0xe17034e1u, 0x130ff7fcu),
+    vec2<u32>(0x2050b93cu, 0x13affa29u),
     vec2<u32>(0x091dd618u, 0x144cf325u),
+    vec2<u32>(0xe3e5e914u, 0x14e6cabbu),
+    vec2<u32>(0x8cec9fa3u, 0x157d6934u),
+    vec2<u32>(0x1d2cdedbu, 0x1610b755u),
     vec2<u32>(0x7f3bcc91u, 0x16a09e66u),
 );
-const SLIME_FX_COS_TBL: array<vec2<u32>, 9> = array<vec2<u32>, 9>(
+const SLIME_FX_COS_TBL: array<vec2<u32>, 33> = array<vec2<u32>, 33>(
     vec2<u32>(0x00000000u, 0x20000000u),
+    vec2<u32>(0x84cd0cbbu, 0x1ffd8860u),
+    vec2<u32>(0x796d7de4u, 0x1ff621e3u),
+    vec2<u32>(0x01883a15u, 0x1fe9cdadu),
     vec2<u32>(0xd125259eu, 0x1fd88da3u),
+    vec2<u32>(0xe19fd348u, 0x1fc26470u),
+    vec2<u32>(0x08a516a1u, 0x1fa7557fu),
+    vec2<u32>(0x714ba935u, 0x1f8764fau),
     vec2<u32>(0xf75cb02bu, 0x1f6297cfu),
+    vec2<u32>(0x64e588c5u, 0x1f38f3acu),
+    vec2<u32>(0x9230d72au, 0x1f0a7efbu),
+    vec2<u32>(0x6849633du, 0x1ed740e7u),
     vec2<u32>(0xc62dda5eu, 0x1e9f4156u),
+    vec2<u32>(0x48e111efu, 0x1e6288ecu),
+    vec2<u32>(0xf686e4c0u, 0x1e212104u),
+    vec2<u32>(0xccc23c61u, 0x1ddb13b6u),
     vec2<u32>(0x328d4629u, 0x1d906bcfu),
+    vec2<u32>(0x4dc939acu, 0x1d4134d1u),
+    vec2<u32>(0x3cc772f1u, 0x1ced7af4u),
+    vec2<u32>(0x3411f4f7u, 0x1c954b21u),
     vec2<u32>(0x80bdb0d2u, 0x1c38b2f1u),
+    vec2<u32>(0x6f95299fu, 0x1bd7c0acu),
+    vec2<u32>(0x196e3d91u, 0x1b728345u),
+    vec2<u32>(0x1501ff9bu, 0x1b090a58u),
     vec2<u32>(0x0ea1a303u, 0x1a9b6629u),
+    vec2<u32>(0x462781deu, 0x1a29a7a0u),
+    vec2<u32>(0xf38740b4u, 0x19b3e047u),
+    vec2<u32>(0x9263fb4fu, 0x193a2249u),
     vec2<u32>(0x151740b5u, 0x18bc806bu),
+    vec2<u32>(0xff976dd2u, 0x183b0e0bu),
+    vec2<u32>(0x6aafaedeu, 0x17b5df22u),
+    vec2<u32>(0xefff9643u, 0x172d0837u),
     vec2<u32>(0x7f3bcc91u, 0x16a09e66u),
 );
 const SLIME_FX_INV_3: vec2<u32> = vec2<u32>(0xaaaaaaabu, 0x0aaaaaaau);
@@ -701,59 +744,203 @@ const SLIME_FX_INV_7: vec2<u32> = vec2<u32>(0x92492492u, 0x04924924u);
 const SLIME_FX_INV_9: vec2<u32> = vec2<u32>(0x8e38e38eu, 0x038e38e3u);
 const SLIME_FX_INV_11: vec2<u32> = vec2<u32>(0x8ba2e8bau, 0x02e8ba2eu);
 const SLIME_FX_INV_13: vec2<u32> = vec2<u32>(0x76276276u, 0x02762762u);
-const SLIME_FX_EXP2_TBL: array<vec2<u32>, 16> = array<vec2<u32>, 16>(
+const SLIME_FX_EXP2_TBL: array<vec2<u32>, 64> = array<vec2<u32>, 64>(
     vec2<u32>(0x00000000u, 0x20000000u),
+    vec2<u32>(0xef00c1ddu, 0x2059347cu),
+    vec2<u32>(0x2b0ae876u, 0x20b361a6u),
+    vec2<u32>(0xeb379012u, 0x210e8a30u),
     vec2<u32>(0xf3121ec5u, 0x216ab0d9u),
+    vec2<u32>(0xa7a34404u, 0x21c7d865u),
+    vec2<u32>(0x24b6a14au, 0x222603a0u),
+    vec2<u32>(0x525bbf67u, 0x2285355du),
     vec2<u32>(0xfaa2f5bau, 0x22e57078u),
+    vec2<u32>(0xdf96ea79u, 0x2346b7d6u),
+    vec2<u32>(0xd17354f0u, 0x23a90e62u),
+    vec2<u32>(0xc519ac77u, 0x240c7710u),
     vec2<u32>(0xeac470ceu, 0x2470f4dcu),
+    vec2<u32>(0xc4f9ba4bu, 0x24d68acbu),
+    vec2<u32>(0x3fbdc258u, 0x253d3beau),
+    vec2<u32>(0xc8061680u, 0x25a50b4du),
     vec2<u32>(0x636e2a5cu, 0x260dfc14u),
+    vec2<u32>(0xc82dfe99u, 0x26781164u),
+    vec2<u32>(0x7553954eu, 0x26e34e6eu),
+    vec2<u32>(0xcb3fedd4u, 0x274fb669u),
     vec2<u32>(0x2468446bu, 0x27bd4c98u),
+    vec2<u32>(0xee5c53f1u, 0x282c1443u),
+    vec2<u32>(0xc3125a06u, 0x289c10c0u),
+    vec2<u32>(0x8279a028u, 0x290d456bu),
     vec2<u32>(0x6c544e3bu, 0x297fb5aau),
+    vec2<u32>(0x3a594d5au, 0x29f364edu),
+    vec2<u32>(0x3a9f03beu, 0x2a6856adu),
+    vec2<u32>(0x6a4fb4ceu, 0x2ade8e6du),
     vec2<u32>(0x90a852b2u, 0x2b560fbau),
+    vec2<u32>(0x5a4290ddu, 0x2bcede2bu),
+    vec2<u32>(0x74ab0964u, 0x2c48fd60u),
+    vec2<u32>(0xaa444922u, 0x2cc47104u),
     vec2<u32>(0xfe779921u, 0x2d413cccu),
+    vec2<u32>(0xca345de4u, 0x2dbf6478u),
+    vec2<u32>(0xd8bee7bau, 0x2e3eebd1u),
+    vec2<u32>(0x84cf917fu, 0x2ebfd6acu),
     vec2<u32>(0xd6030db0u, 0x2f4228e7u),
+    vec2<u32>(0x9e9cc421u, 0x2fc5e66du),
+    vec2<u32>(0x999c2516u, 0x304b1332u),
+    vec2<u32>(0x8925d902u, 0x30d1b336u),
     vec2<u32>(0x5541b6b7u, 0x3159ca84u),
+    vec2<u32>(0x2aee6c57u, 0x31e35d32u),
+    vec2<u32>(0x9b8bc9e9u, 0x326e6f61u),
+    vec2<u32>(0xbc9c9f17u, 0x32fb053fu),
     vec2<u32>(0x47e12039u, 0x33892305u),
+    vec2<u32>(0xbbcac965u, 0x3418ccf6u),
+    vec2<u32>(0x7c4ab917u, 0x34aa0764u),
+    vec2<u32>(0xf3fb7e88u, 0x353cd6aau),
     vec2<u32>(0xb5a75abdu, 0x35d13f32u),
+    vec2<u32>(0x9e2bf5edu, 0x36674570u),
+    vec2<u32>(0xf6bc8dd5u, 0x36feede5u),
+    vec2<u32>(0x9783a449u, 0x37983d20u),
     vec2<u32>(0x0aa53844u, 0x383337bbu),
+    vec2<u32>(0xafa29694u, 0x38cfe25cu),
+    vec2<u32>(0xdf20d22au, 0x396e41b9u),
+    vec2<u32>(0x0f12f71au, 0x3a0e5a94u),
     vec2<u32>(0xf7490e4cu, 0x3ab031b9u),
+    vec2<u32>(0xb6650ae1u, 0x3b53cc07u),
+    vec2<u32>(0xf736bd73u, 0x3bf92e66u),
+    vec2<u32>(0x167fec4eu, 0x3ca05dcfu),
     vec2<u32>(0x4921b30bu, 0x3d495f45u),
+    vec2<u32>(0xc2b44eeeu, 0x3df437dcu),
+    vec2<u32>(0xdc8a80cfu, 0x3ea0ecb6u),
+    vec2<u32>(0x3d21b05du, 0x3f4f8303u),
 );
-const SLIME_FX53_LN_TBL: array<vec2<u32>, 16> = array<vec2<u32>, 16>(
+const SLIME_FX53_LN_TBL: array<vec2<u32>, 64> = array<vec2<u32>, 64>(
     vec2<u32>(0x00000000u, 0x00000000u),
+    vec2<u32>(0xa2c3f010u, 0x00007f02u),
+    vec2<u32>(0xd873c198u, 0x0000fc14u),
+    vec2<u32>(0x8f632dd0u, 0x00017745u),
     vec2<u32>(0x0c01162au, 0x0001f0a3u),
+    vec2<u32>(0xf2c37a3au, 0x0002683au),
+    vec2<u32>(0x515cad69u, 0x0002de1au),
+    vec2<u32>(0xa7495aacu, 0x0003524du),
     vec2<u32>(0xedc55e5du, 0x0003c4e0u),
+    vec2<u32>(0x9f342396u, 0x000435dfu),
+    vec2<u32>(0xbe07fd49u, 0x0004a554u),
+    vec2<u32>(0xdb32df48u, 0x0005134au),
     vec2<u32>(0x1c29e4f5u, 0x00057fccu),
+    vec2<u32>(0x40843642u, 0x0005eae2u),
+    vec2<u32>(0xa73d15adu, 0x00065496u),
+    vec2<u32>(0x53a02ffdu, 0x0006bcf2u),
     vec2<u32>(0xf1e6a688u, 0x000723fdu),
+    vec2<u32>(0xdb8abcb9u, 0x000789c1u),
+    vec2<u32>(0x1b578f8bu, 0x0007ee46u),
+    vec2<u32>(0x7139c872u, 0x00085192u),
     vec2<u32>(0x55d5d307u, 0x0008b3aeu),
+    vec2<u32>(0xfde7bcb3u, 0x000914a0u),
+    vec2<u32>(0x5d708e98u, 0x00097471u),
+    vec2<u32>(0x2ab4a2f5u, 0x0009d326u),
     vec2<u32>(0xe10e2f61u, 0x000a30c5u),
+    vec2<u32>(0xc396fc17u, 0x000a8d56u),
+    vec2<u32>(0xdfac04e5u, 0x000ae8deu),
+    vec2<u32>(0x0f4d8a57u, 0x000b4364u),
     vec2<u32>(0xfb5de803u, 0x000b9cebu),
+    vec2<u32>(0x1dc157e2u, 0x000bf57cu),
+    vec2<u32>(0xc360a12du, 0x000c4d19u),
+    vec2<u32>(0x0e108b7du, 0x000ca3cau),
     vec2<u32>(0xf65fcc26u, 0x000cf991u),
+    vec2<u32>(0x4d4d0425u, 0x000d4e76u),
+    vec2<u32>(0xbde647b1u, 0x000da27bu),
+    vec2<u32>(0xced38dbeu, 0x000df5a6u),
     vec2<u32>(0xe3cd4d11u, 0x000e47fbu),
+    vec2<u32>(0x3f0075ebu, 0x000e997fu),
+    vec2<u32>(0x0260e250u, 0x000eea35u),
+    vec2<u32>(0x30eb43c4u, 0x000f3a21u),
     vec2<u32>(0xafd78376u, 0x000f8947u),
+    vec2<u32>(0x47bc798fu, 0x000fd7acu),
+    vec2<u32>(0xa5a5d0ffu, 0x00102552u),
+    vec2<u32>(0x5c1cdf40u, 0x0010723eu),
     vec2<u32>(0xe4252a83u, 0x0010be72u),
+    vec2<u32>(0x9e2d4c97u, 0x001109f3u),
+    vec2<u32>(0xd2f4d5eau, 0x001154c3u),
+    vec2<u32>(0xb467c96fu, 0x00119ee6u),
     vec2<u32>(0x5e7040d0u, 0x0011e85fu),
+    vec2<u32>(0xd7bebf43u, 0x00123130u),
+    vec2<u32>(0x1289b11bu, 0x0012795eu),
+    vec2<u32>(0xed448e8cu, 0x0012c0e9u),
     vec2<u32>(0x334f10beu, 0x001307d7u),
+    vec2<u32>(0x9d9ce1d3u, 0x00134e28u),
+    vec2<u32>(0xd3562a1au, 0x001393e0u),
+    vec2<u32>(0x6a7156fbu, 0x0013d902u),
     vec2<u32>(0xe84672aeu, 0x00141d8fu),
+    vec2<u32>(0xc21c5ec2u, 0x0014618bu),
+    vec2<u32>(0x5db03ebbu, 0x0014a4f8u),
+    vec2<u32>(0x11b75bb1u, 0x0014e7d8u),
     vec2<u32>(0x265bc5abu, 0x00152a2du),
+    vec2<u32>(0xd5b3f399u, 0x00156bf9u),
+    vec2<u32>(0x4c359f2du, 0x0015ad40u),
+    vec2<u32>(0xa9241675u, 0x0015ee02u),
 );
-const SLIME_FX53_LOG2_TBL: array<vec2<u32>, 16> = array<vec2<u32>, 16>(
+const SLIME_FX53_LOG2_TBL: array<vec2<u32>, 64> = array<vec2<u32>, 64>(
     vec2<u32>(0x00000000u, 0x00000000u),
+    vec2<u32>(0xb42e1691u, 0x0000b73cu),
+    vec2<u32>(0x3758efd8u, 0x00016badu),
+    vec2<u32>(0x13f453f3u, 0x00021d67u),
     vec2<u32>(0xdf592263u, 0x0002cc7eu),
+    vec2<u32>(0x4815b577u, 0x00037908u),
+    vec2<u32>(0x23369e79u, 0x00042316u),
+    vec2<u32>(0x789e2b87u, 0x0004cabau),
     vec2<u32>(0x8e7ef5a2u, 0x00057006u),
+    vec2<u32>(0xf40bc0edu, 0x0006130au),
+    vec2<u32>(0x8b6d3b25u, 0x0006b3d7u),
+    vec2<u32>(0x930c965cu, 0x0007527bu),
     vec2<u32>(0xae409a03u, 0x0007ef05u),
+    vec2<u32>(0xed6985bbu, 0x00088983u),
+    vec2<u32>(0xd587039du, 0x00092203u),
+    vec2<u32>(0x675266f6u, 0x0009b892u),
     vec2<u32>(0x25e68dc5u, 0x000a4d3cu),
+    vec2<u32>(0x1cfdeb44u, 0x000ae00du),
+    vec2<u32>(0xe6ce866fu, 0x000b7110u),
+    vec2<u32>(0xb18b0e2au, 0x000c0052u),
     vec2<u32>(0x448f8b84u, 0x000c8dddu),
+    vec2<u32>(0x053fb028u, 0x000d19bbu),
+    vec2<u32>(0xfb9c4150u, 0x000da3f5u),
+    vec2<u32>(0xd694adabu, 0x000e2c97u),
     vec2<u32>(0xf0197507u, 0x000eb3a9u),
+    vec2<u32>(0x50f3aa69u, 0x000f3935u),
+    vec2<u32>(0xb4658367u, 0x000fbd42u),
+    vec2<u32>(0x8b97997fu, 0x00103fdau),
     vec2<u32>(0x00d63aa6u, 0x0010c105u),
+    vec2<u32>(0xfaa1e544u, 0x001140c9u),
+    vec2<u32>(0x1e95d00eu, 0x0011bf31u),
+    vec2<u32>(0xd42727c8u, 0x00123c41u),
     vec2<u32>(0x473f7ad1u, 0x0012b803u),
+    vec2<u32>(0x6ab49ca7u, 0x0013327cu),
+    vec2<u32>(0xfaa02167u, 0x0013abb3u),
+    vec2<u32>(0x7e986aa9u, 0x001423b0u),
     vec2<u32>(0x4bcd1b8bu, 0x00149a78u),
+    vec2<u32>(0x8708a8f9u, 0x00151011u),
+    vec2<u32>(0x26989d34u, 0x00158482u),
+    vec2<u32>(0xf41e09afu, 0x0015f7cfu),
     vec2<u32>(0x8e4788ccu, 0x00166a00u),
+    vec2<u32>(0x6a76194au, 0x0016db19u),
+    vec2<u32>(0xd64e0754u, 0x00174b1fu),
+    vec2<u32>(0xf93502e4u, 0x0017ba18u),
     vec2<u32>(0xd5be7073u, 0x00182809u),
+    vec2<u32>(0x4b06ef8bu, 0x001894f7u),
+    vec2<u32>(0x160002cdu, 0x001900e6u),
+    vec2<u32>(0xd2acb5f6u, 0x00196bdau),
     vec2<u32>(0xfd5010b3u, 0x0019d5d9u),
+    vec2<u32>(0xf38e181fu, 0x001a3ee7u),
+    vec2<u32>(0xf58014d3u, 0x001aa708u),
+    vec2<u32>(0x26bcc86cu, 0x001b0e41u),
     vec2<u32>(0x8f5532dau, 0x001b7494u),
+    vec2<u32>(0x1cc67e6eu, 0x001bda07u),
+    vec2<u32>(0xa2e1a055u, 0x001c3e9cu),
+    vec2<u32>(0xdca93316u, 0x001ca258u),
     vec2<u32>(0x6d260896u, 0x001d053fu),
+    vec2<u32>(0xe032ea0fu, 0x001d6753u),
+    vec2<u32>(0xab3ff56cu, 0x001dc899u),
+    vec2<u32>(0x2e0e0140u, 0x001e2914u),
     vec2<u32>(0xb3626a73u, 0x001e88c6u),
+    vec2<u32>(0x71b3a950u, 0x001ee7b4u),
+    vec2<u32>(0x8bcf0655u, 0x001f45e0u),
+    vec2<u32>(0x1177c233u, 0x001fa34eu),
 );
 const SLIME_FX_ATAN_TBL: array<vec2<u32>, 9> = array<vec2<u32>, 9>(
     vec2<u32>(0x00000000u, 0x00000000u),
@@ -800,16 +987,13 @@ fn slime_fx_shl(a: vec2<u32>, n: u32) -> vec2<u32> {
     return vec2<u32>(a.x << n, (a.y << n) | (a.x >> (32u - n)));
 }
 
-// Unsigned Q2.61 * Q2.61 -> Q2.61 (truncated, error < 2^-61).
+// Unsigned Q2.61 * Q2.61 -> Q2.61 (truncated, skipping p00: error <= 8 * 2^-61 = 2^-58).
 fn slime_fx_mul_pos(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
-    let p00 = slime_u32_mul_wide(a.x, b.x);
     let p01 = slime_u32_mul_wide(a.x, b.y);
     let p10 = slime_u32_mul_wide(a.y, b.x);
     let p11 = slime_u32_mul_wide(a.y, b.y);
-    let t1 = p00.y + p01.x;
-    let c1a = select(0u, 1u, t1 < p00.y);
-    let w1 = t1 + p10.x;
-    let c1 = c1a + select(0u, 1u, w1 < t1);
+    let w1 = p01.x + p10.x;
+    let c1 = select(0u, 1u, w1 < p01.x);
     let h0 = p01.y + p10.y;
     let c2a = select(0u, 1u, h0 < p01.y);
     let h1 = h0 + p11.x;
@@ -1022,24 +1206,22 @@ fn slime_fx_sqrt_checked(a: vec2<u32>) -> vec3<u32> {
     return vec3<u32>(0u, 0u, 0u);
 }
 
-// 2^(idx/16) * exp(u) in Q2.61 for |u| <= 0.032; total error < 2^-56 (0x20u).
+// 2^(idx/64) * exp(u) in Q2.61 for |u| <= ln(2)/128 = 0.00542; u^7/7! < 0.1 ULP.
 fn slime_fx_exp_poly_u(u: vec2<u32>, idx: u32) -> vec2<u32> {
-    var p = slime_fx_add(SLIME_FX_EXP_C8, slime_fx_mul(u, SLIME_FX_EXP_C9));
-    p = slime_fx_add(SLIME_FX_EXP_C7, slime_fx_mul(u, p));
-    p = slime_fx_add(SLIME_FX_EXP_C6, slime_fx_mul(u, p));
-    p = slime_fx_add(SLIME_FX_EXP_C5, slime_fx_mul(u, p));
+    var p = slime_fx_add(SLIME_FX_EXP_C5, slime_fx_mul(u, SLIME_FX_EXP_C6));
     p = slime_fx_add(SLIME_FX_EXP_C4, slime_fx_mul(u, p));
     p = slime_fx_add(SLIME_FX_EXP_C3, slime_fx_mul(u, p));
     p = slime_fx_add(SLIME_FX_EXP_C2, slime_fx_mul(u, p));
-    let u2 = slime_fx_mul_pos(select(u, slime_fx_neg(u), (u.y & 0x80000000u) != 0u), select(u, slime_fx_neg(u), (u.y & 0x80000000u) != 0u));
+    let um = select(u, slime_fx_neg(u), (u.y & 0x80000000u) != 0u);
+    let u2 = slime_fx_mul_pos(um, um);
     let poly = slime_fx_add(slime_fx_add(SLIME_FX_ONE, u), slime_fx_mul_pos(u2, p));
     return slime_fx_mul_pos(SLIME_FX_EXP2_TBL[idx], poly);
 }
 
-// Compute ln(m) in Q2.61 for m in [1, 2), |m - c| <= 1/32. Returns (lnm.x, lnm.y, ok).
+// Compute ln(m) in Q2.61 for m in [1, 2), |m - c| <= 1/128. Returns (lnm.x, lnm.y, ok).
 fn slime_fx_ln_m(m_in: f32, idx: u32) -> vec3<u32> {
     let m_fx = slime_fx_from_f32(m_in, 61);
-    let c_fx = vec2<u32>(0u, 0x20000000u + (idx << 25u));
+    let c_fx = vec2<u32>(0u, 0x20000000u + (idx << 23u));
     let num = slime_fx_sub(m_fx, c_fx);
     if ((num.x | num.y) == 0u) { return vec3<u32>(0u, 0u, 1u); }
     let den = slime_fx_add(m_fx, c_fx);
@@ -1048,11 +1230,7 @@ fn slime_fx_ln_m(m_in: f32, idx: u32) -> vec3<u32> {
     let tv = vec2<u32>(t.x, t.y);
     let tm = select(tv, slime_fx_neg(tv), (tv.y & 0x80000000u) != 0u);
     let t2 = slime_fx_mul_pos(tm, tm);
-    var p = slime_fx_add(SLIME_FX_INV_11, slime_fx_mul_pos(t2, SLIME_FX_INV_13));
-    p = slime_fx_add(SLIME_FX_INV_9, slime_fx_mul_pos(t2, p));
-    p = slime_fx_add(SLIME_FX_INV_7, slime_fx_mul_pos(t2, p));
-    p = slime_fx_add(SLIME_FX_INV_5, slime_fx_mul_pos(t2, p));
-    p = slime_fx_add(SLIME_FX_INV_3, slime_fx_mul_pos(t2, p));
+    let p = slime_fx_add(SLIME_FX_INV_3, slime_fx_mul_pos(t2, SLIME_FX_INV_5));
     let series = slime_fx_add(SLIME_FX_ONE, slime_fx_mul_pos(t2, p));
     let lnm = slime_fx_shl(slime_fx_mul(tv, series), 1u);
     return vec3<u32>(lnm.x, lnm.y, 1u);
@@ -1067,8 +1245,8 @@ fn slime_fx_log2_val(x: f32) -> vec3<u32> {
     }
     var e = i32(ea >> 23u) - 127;
     var m = bitcast<f32>((bx & 0x007fffffu) | 0x3f800000u);
-    var idx = ((bx & 0x007fffffu) + 0x00040000u) >> 19u;
-    if (idx == 16u) {
+    var idx = ((bx & 0x007fffffu) + 0x00010000u) >> 17u;
+    if (idx == 64u) {
         m = bitcast<f32>(bitcast<u32>(m) - 0x00800000u);
         e += 1;
         idx = 0u;
@@ -1083,21 +1261,19 @@ fn slime_fx_log2_val(x: f32) -> vec3<u32> {
     return vec3<u32>(lv.x, lv.y, 1u);
 }
 
-// Compute (sin(|r|), cos(|r|)) simultaneously in Q2.61 using 9-entry pi/32 table (|u| <= pi/64).
-// Zero warp divergence between sin/cos quadrants; error < 2^-55.
+// Compute (sin(|r|), cos(|r|)) simultaneously in Q2.61 using 33-entry pi/128 table (|u| <= pi/256).
+// Zero warp divergence between sin/cos quadrants; error < 2^-53 (0x100u).
 fn slime_fx_sincos_mag(r: vec2<u32>) -> vec4<u32> {
-    let idx = min(u32(round(f32(r.y) * 1.8972748e-8)), 8u);
-    let c = slime_fx_mul_u32(SLIME_FX_PI32, idx);
+    let idx = min(u32(round(f32(r.y) * 7.5890991e-8)), 32u);
+    let c = slime_fx_mul_u32(SLIME_FX_PI128, idx);
     let u = slime_fx_sub(r, c);
     let um = select(u, slime_fx_neg(u), (u.y & 0x80000000u) != 0u);
     let u2 = slime_fx_mul_pos(um, um);
-    // sin(u) = u * (1 + u^2*(C3 + u^2*(C5 + u^2*C7)))
-    var ps = slime_fx_add(SLIME_FX_SIN_C5, slime_fx_mul(u2, SLIME_FX_SIN_C7));
-    ps = slime_fx_add(SLIME_FX_SIN_C3, slime_fx_mul(u2, ps));
+    // sin(u) = u * (1 + u^2*(C3 + u^2*C5)), err < 20 ULP in Q2.61.
+    let ps = slime_fx_add(SLIME_FX_SIN_C3, slime_fx_mul(u2, SLIME_FX_SIN_C5));
     let su = slime_fx_mul(u, slime_fx_add(SLIME_FX_ONE, slime_fx_mul(u2, ps)));
-    // cos(u) = 1 + u^2*(C2 + u^2*(C4 + u^2*(C6 + u^2*C8)))
-    var pc = slime_fx_add(SLIME_FX_COS_C6, slime_fx_mul(u2, SLIME_FX_COS_C8));
-    pc = slime_fx_add(SLIME_FX_COS_C4, slime_fx_mul(u2, pc));
+    // cos(u) = 1 + u^2*(C2 + u^2*(C4 + u^2*C6)), err < 1 ULP in Q2.61.
+    var pc = slime_fx_add(SLIME_FX_COS_C4, slime_fx_mul(u2, SLIME_FX_COS_C6));
     pc = slime_fx_add(SLIME_FX_COS_C2, slime_fx_mul(u2, pc));
     let cu = slime_fx_add(SLIME_FX_ONE, slime_fx_mul(u2, pc));
     let si = SLIME_FX_SIN_TBL[idx];
@@ -1177,14 +1353,14 @@ fn slime_exact_exp(x: f32) -> f32 {
         if (mag < 0x3d000000u) {
             u = slime_fx_from_f32(x, 61);
         } else {
-            let j = i32(round(x * SLIME_FX_16_OVER_LN2_F));
-            idx = u32(j & 15);
-            k = (j - i32(idx)) / 16;
-            let cw = slime_fx_cw_sub(bx, j, SLIME_FX_LN2_16_U96);
+            let j = i32(round(x * SLIME_FX_64_OVER_LN2_F));
+            idx = u32(j & 63);
+            k = (j - i32(idx)) / 64;
+            let cw = slime_fx_cw_sub(bx, j, SLIME_FX_LN2_64_U96);
             ok = cw.z != 0u;
             u = vec2<u32>(cw.x, cw.y);
             let umag = select(u, slime_fx_neg(u), (u.y & 0x80000000u) != 0u);
-            ok = ok && (umag.y <= 0x010624ddu);
+            ok = ok && (umag.y <= 0x002d0000u);
         }
         if (ok) {
             let y = slime_fx_exp_poly_u(u, idx);
@@ -1213,15 +1389,15 @@ fn slime_exact_exp2(x: f32) -> f32 {
     let mag = bx & 0x7fffffffu;
     if (mag < 0x33000000u) { return 1.0; }
     if (x > -150.0 && x < 128.0) {
-        // Exact pure-u32 split x * 16 = j + r*16 (|r| <= 1/32).
-        let j = i32(round(x * 16.0));
-        let idx = u32(j & 15);
-        let k = (j - i32(idx)) / 16;
+        // Exact pure-u32 split x * 64 = j + r*64 (|r| <= 1/128).
+        let j = i32(round(x * 64.0));
+        let idx = u32(j & 63);
+        let k = (j - i32(idx)) / 64;
         let x_q53 = slime_fx_from_f32(x, 53);
-        let j_q53 = vec2<u32>(0u, u32(j) << 17u);
+        let j_q53 = vec2<u32>(0u, u32(j) << 15u);
         let r_q53 = slime_fx_sub(x_q53, j_q53);
         let rm_q53 = select(r_q53, slime_fx_neg(r_q53), (r_q53.y & 0x80000000u) != 0u);
-        if (rm_q53.y <= 0x00010000u) {
+        if (rm_q53.y <= 0x00004000u) {
             let r_q61 = slime_fx_shl(r_q53, 8u);
             let u = slime_fx_mul(r_q61, SLIME_FX_LN2);
             let y = slime_fx_exp_poly_u(u, idx);
@@ -1247,8 +1423,8 @@ fn slime_exact_log(x: f32) -> f32 {
     if (ea != 0u) {
         var e = i32(ea >> 23u) - 127;
         var m = bitcast<f32>((bx & 0x007fffffu) | 0x3f800000u);
-        var idx = ((bx & 0x007fffffu) + 0x00040000u) >> 19u;
-        if (idx == 16u) {
+        var idx = ((bx & 0x007fffffu) + 0x00010000u) >> 17u;
+        if (idx == 64u) {
             m = bitcast<f32>(bitcast<u32>(m) - 0x00800000u);
             e += 1;
             idx = 0u;
@@ -1817,15 +1993,15 @@ fn slime_exact_pow(x: f32, y: f32) -> f32 {
                     return bitcast<f32>(out_sign);
                 }
                 let p = select(pm, slime_fx_neg(pm), p_neg);
-                // j = round(p * 16) in Q10.53 (add 2^48 then arithmetic shift right by 49).
-                let p_bias = slime_fx_add(p, vec2<u32>(0u, 0x00010000u));
-                let j = i32(p_bias.y >> 17u) | select(0, bitcast<i32>(0xffff8000u), (p_bias.y & 0x80000000u) != 0u);
-                let idx = u32(j & 15);
-                let k = (j - i32(idx)) / 16;
-                let j_q53 = vec2<u32>(0u, u32(j) << 17u);
+                // j = round(p * 64) in Q10.53 (add 2^46 then arithmetic shift right by 47).
+                let p_bias = slime_fx_add(p, vec2<u32>(0u, 0x00004000u));
+                let j = i32(p_bias.y >> 15u) | select(0, bitcast<i32>(0xfffe0000u), (p_bias.y & 0x80000000u) != 0u);
+                let idx = u32(j & 63);
+                let k = (j - i32(idx)) / 64;
+                let j_q53 = vec2<u32>(0u, u32(j) << 15u);
                 let r_q53 = slime_fx_sub(p, j_q53);
                 let rm_q53 = select(r_q53, slime_fx_neg(r_q53), (r_q53.y & 0x80000000u) != 0u);
-                if (rm_q53.y <= 0x00010000u && ey <= 18) {
+                if (rm_q53.y <= 0x00004000u && ey <= 18) {
                     let u = slime_fx_mul(slime_fx_shl(r_q53, 8u), SLIME_FX_LN2);
                     let val = slime_fx_exp_poly_u(u, idx);
                     let err_scale = u32(max(ey, 0));

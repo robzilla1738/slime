@@ -2272,7 +2272,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     }
                 }
             };
-            if band.max_exp <= 126 && band.min_nz.is_none_or(|e| e >= -125) {
+            if band.max_exp <= 126 && band.min_nz.map_or(true, |e| e >= -125) {
                 Some(band)
             } else {
                 None
