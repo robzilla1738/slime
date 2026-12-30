@@ -113,9 +113,14 @@ fn compute_type_layout_inner(
             GpuErrorKind::Layout,
             "textures and samplers have no buffer layout",
         )),
-        GpuType::Scalar(_) => Ok(TypeLayout {
-            size: Some(4),
-            align: 4,
+        GpuType::Atomic(s) => Ok(TypeLayout {
+            size: Some(s.byte_size()),
+            align: s.byte_size().max(4),
+            stride: None,
+        }),
+        GpuType::Scalar(s) => Ok(TypeLayout {
+            size: Some(s.byte_size()),
+            align: s.byte_size().max(2),
             stride: None,
         }),
         GpuType::Vector { size, .. } => {
@@ -591,7 +596,14 @@ fn collect_live_ranges(
             }
             visiting.remove(sid);
         }
-        GpuType::RuntimeArray { .. } | GpuType::Unit | GpuType::Texture(_) | GpuType::Sampler { .. } => {
+        GpuType::Atomic(s) => {
+            let sz = s.byte_size();
+            ranges.push(start..start + sz);
+        }
+        GpuType::RuntimeArray { .. }
+        | GpuType::Unit
+        | GpuType::Texture(_)
+        | GpuType::Sampler { .. } => {
             return Err(GpuError::new(
                 GpuErrorKind::Layout,
                 format!("unsupported element layout for {ty:?}"),
@@ -1004,6 +1016,49 @@ fn collect_globals_stmts(stmts: &[GpuStmt], out: &mut HashSet<GpuGlobalId>) {
                 collect_globals_stmts(body, out);
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => collect_globals_expr(expr, out),
+            GpuStmt::Atomic { target, value, compare, .. } => {
+                if let GpuPlaceRoot::Global(gid) = target.root {
+                    out.insert(gid);
+                }
+                for p in &target.projections {
+                    if let crate::ir::GpuPlaceProj::Index(idx) = p {
+                        collect_globals_expr(idx, out);
+                    }
+                }
+                collect_globals_expr(value, out);
+                if let Some(c) = compare {
+                    collect_globals_expr(c, out);
+                }
+            }
+            GpuStmt::TextureStore { texture, coord, value } => {
+                collect_globals_expr(texture, out);
+                collect_globals_expr(coord, out);
+                collect_globals_expr(value, out);
+            }
+            GpuStmt::SubgroupBallot { predicate, .. } => {
+                if let Some(p) = predicate {
+                    collect_globals_expr(p, out);
+                }
+            }
+            GpuStmt::SubgroupCollective { value, .. } => collect_globals_expr(value, out),
+            GpuStmt::SubgroupShuffle { value, lane_or_mask, .. } => {
+                collect_globals_expr(value, out);
+                if let Some(l) = lane_or_mask {
+                    collect_globals_expr(l, out);
+                }
+            }
+            GpuStmt::MatrixUnitMulAdd { dst, a, b, c, .. } => {
+                for place in [dst, a, b, c] {
+                    if let GpuPlaceRoot::Global(gid) = place.root {
+                        out.insert(gid);
+                    }
+                    for p in &place.projections {
+                        if let crate::ir::GpuPlaceProj::Index(idx) = p {
+                            collect_globals_expr(idx, out);
+                        }
+                    }
+                }
+            }
             GpuStmt::Return(None)
             | GpuStmt::Break
             | GpuStmt::Continue
@@ -1120,6 +1175,43 @@ fn collect_callees_stmts(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
                 collect_callees_stmts(body, out);
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => collect_callees_expr(expr, out),
+            GpuStmt::Atomic { target, value, compare, .. } => {
+                for p in &target.projections {
+                    if let crate::ir::GpuPlaceProj::Index(idx) = p {
+                        collect_callees_expr(idx, out);
+                    }
+                }
+                collect_callees_expr(value, out);
+                if let Some(c) = compare {
+                    collect_callees_expr(c, out);
+                }
+            }
+            GpuStmt::TextureStore { texture, coord, value } => {
+                collect_callees_expr(texture, out);
+                collect_callees_expr(coord, out);
+                collect_callees_expr(value, out);
+            }
+            GpuStmt::SubgroupBallot { predicate, .. } => {
+                if let Some(p) = predicate {
+                    collect_callees_expr(p, out);
+                }
+            }
+            GpuStmt::SubgroupCollective { value, .. } => collect_callees_expr(value, out),
+            GpuStmt::SubgroupShuffle { value, lane_or_mask, .. } => {
+                collect_callees_expr(value, out);
+                if let Some(l) = lane_or_mask {
+                    collect_callees_expr(l, out);
+                }
+            }
+            GpuStmt::MatrixUnitMulAdd { dst, a, b, c, .. } => {
+                for place in [dst, a, b, c] {
+                    for p in &place.projections {
+                        if let crate::ir::GpuPlaceProj::Index(idx) = p {
+                            collect_callees_expr(idx, out);
+                        }
+                    }
+                }
+            }
             GpuStmt::Return(None)
             | GpuStmt::Break
             | GpuStmt::Continue
@@ -1225,6 +1317,7 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
                     GpuType::Texture(GpuTextureKind::Float2d) => "texture2d<float>",
                     GpuType::Texture(GpuTextureKind::FloatCube) => "texturecube<float>",
                     GpuType::Texture(GpuTextureKind::Depth2d) => "depth_texture2d",
+                    GpuType::Texture(GpuTextureKind::Storage2d { .. }) => "texture_storage_2d",
                     GpuType::Sampler { comparison: false } => "sampler",
                     GpuType::Sampler { comparison: true } => "comparison_sampler",
                     _ => return Err(GpuError::with_context(GpuErrorKind::Layout, &g.name, "invalid resource handle type")),

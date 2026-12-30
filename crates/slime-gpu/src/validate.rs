@@ -56,14 +56,26 @@ impl Default for BackendLimits {
     }
 }
 
-/// Validate a [`GpuModule`] against Slime's `@gpu` subset and WebGPU baseline limits.
-pub fn validate_gpu_module(module: &GpuModule, limits: &BackendLimits) -> Result<(), GpuError> {
+/// Validate structural, type, binding, limit, and uniformity rules without running
+/// the static compute data-race prover (intended for dynamic race-checking oracles).
+pub fn validate_gpu_module_structural(
+    module: &GpuModule,
+    limits: &BackendLimits,
+) -> Result<(), GpuError> {
     validate_structs(module)?;
     validate_globals(module, limits)?;
     validate_functions(module, limits)?;
     validate_no_recursion(module)?;
     crate::uniformity::validate_barrier_uniformity(module)?;
     crate::uniformity::validate_derivative_uniformity(module)?;
+    Ok(())
+}
+
+/// Validate a [`GpuModule`] against Slime's `@gpu` subset, WebGPU baseline limits,
+/// barrier/derivative uniformity, and static compute data-race freedom (`E_GPU_DATA_RACE`).
+pub fn validate_gpu_module(module: &GpuModule, limits: &BackendLimits) -> Result<(), GpuError> {
+    validate_gpu_module_structural(module, limits)?;
+    crate::race_check::validate_compute_races(module)?;
     Ok(())
 }
 
@@ -793,6 +805,84 @@ fn validate_stmts(
                     ));
                 }
             }
+            GpuStmt::Atomic { target, value, compare, .. } => {
+                if let crate::ir::GpuPlaceRoot::Global(gid) = target.root {
+                    let g = module.globals.get(gid.0 as usize).ok_or_else(|| {
+                        GpuError::with_context(GpuErrorKind::Validation, &func.name, format!("unknown global id {}", gid.0))
+                    })?;
+                    if !matches!(g.space, GpuAddressSpace::StorageReadWrite | GpuAddressSpace::WorkGroup) {
+                        return Err(GpuError::with_context(
+                            GpuErrorKind::Validation,
+                            &func.name,
+                            format!("atomic op requires writable storage or workgroup global, got `{}` ({:?})", g.name, g.space),
+                        ));
+                    }
+                    let elem = match &g.ty {
+                        GpuType::RuntimeArray { elem } | GpuType::Array { elem, .. } => elem.as_ref(),
+                        other => other,
+                    };
+                    if !matches!(elem, GpuType::Atomic(_)) {
+                        return Err(GpuError::with_context(
+                            GpuErrorKind::Validation,
+                            &func.name,
+                            format!("atomic op on `{}` requires `GpuType::Atomic(_)` element type", g.name),
+                        ));
+                    }
+                }
+                for proj in &target.projections {
+                    if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                        validate_expr(module, fid, func, idx, stage_mask)?;
+                    }
+                }
+                validate_expr(module, fid, func, value, stage_mask)?;
+                if let Some(c) = compare {
+                    validate_expr(module, fid, func, c, stage_mask)?;
+                }
+            }
+            GpuStmt::TextureStore { texture, coord, value } => {
+                if !matches!(
+                    resource_handle_type(module, func, texture)?,
+                    GpuType::Texture(GpuTextureKind::Storage2d { write: true, .. })
+                ) {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &func.name,
+                        "texture_store requires a writable storage texture handle",
+                    ));
+                }
+                validate_expr(module, fid, func, coord, stage_mask)?;
+                validate_expr(module, fid, func, value, stage_mask)?;
+            }
+            GpuStmt::SubgroupBallot { predicate, .. } => {
+                if let Some(p) = predicate {
+                    validate_expr(module, fid, func, p, stage_mask)?;
+                }
+            }
+            GpuStmt::SubgroupCollective { value, .. } => {
+                validate_expr(module, fid, func, value, stage_mask)?;
+            }
+            GpuStmt::SubgroupShuffle { value, lane_or_mask, .. } => {
+                validate_expr(module, fid, func, value, stage_mask)?;
+                if let Some(l) = lane_or_mask {
+                    validate_expr(module, fid, func, l, stage_mask)?;
+                }
+            }
+            GpuStmt::MatrixUnitMulAdd { dst, a, b, c, m, n, k } => {
+                if *m == 0 || *n == 0 || *k == 0 || *m > 32 || *n > 32 || *k > 32 {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &func.name,
+                        "matrix unit tile dimensions must be in 1..=32",
+                    ));
+                }
+                for place in [dst, a, b, c] {
+                    for proj in &place.projections {
+                        if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                            validate_expr(module, fid, func, idx, stage_mask)?;
+                        }
+                    }
+                }
+            }
             GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
         }
     }
@@ -1012,6 +1102,52 @@ fn collect_direct_global_stmts(
                 }
                 collect_direct_global_stmts(module, body, visited, reads, writes);
             }
+            GpuStmt::Atomic { target, value, compare, .. } => {
+                if let crate::ir::GpuPlaceRoot::Global(gid) = target.root {
+                    reads.insert(gid);
+                    writes.insert(gid);
+                }
+                for proj in &target.projections {
+                    if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                        collect_direct_global_expr(module, idx, visited, reads, writes);
+                    }
+                }
+                collect_direct_global_expr(module, value, visited, reads, writes);
+                if let Some(c) = compare {
+                    collect_direct_global_expr(module, c, visited, reads, writes);
+                }
+            }
+            GpuStmt::TextureStore { texture, coord, value } => {
+                collect_direct_global_expr(module, texture, visited, reads, writes);
+                collect_direct_global_expr(module, coord, visited, reads, writes);
+                collect_direct_global_expr(module, value, visited, reads, writes);
+            }
+            GpuStmt::SubgroupBallot { predicate, .. } => {
+                if let Some(p) = predicate {
+                    collect_direct_global_expr(module, p, visited, reads, writes);
+                }
+            }
+            GpuStmt::SubgroupCollective { value, .. } => {
+                collect_direct_global_expr(module, value, visited, reads, writes);
+            }
+            GpuStmt::SubgroupShuffle { value, lane_or_mask, .. } => {
+                collect_direct_global_expr(module, value, visited, reads, writes);
+                if let Some(l) = lane_or_mask {
+                    collect_direct_global_expr(module, l, visited, reads, writes);
+                }
+            }
+            GpuStmt::MatrixUnitMulAdd { dst, a, b, c, .. } => {
+                for (is_dst, place) in [(true, dst), (false, a), (false, b), (false, c)] {
+                    if let crate::ir::GpuPlaceRoot::Global(gid) = place.root {
+                        if is_dst { writes.insert(gid); } else { reads.insert(gid); }
+                    }
+                    for proj in &place.projections {
+                        if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                            collect_direct_global_expr(module, idx, visited, reads, writes);
+                        }
+                    }
+                }
+            }
             GpuStmt::Return(None)
             | GpuStmt::Break
             | GpuStmt::Continue
@@ -1217,9 +1353,16 @@ fn validate_expr(
             for a in args { validate_expr(module, fid, func, a, stage_mask)?; }
         }
         GpuExpr::Load { texture, coord, level } => {
-            if !matches!(resource_handle_type(module, func, texture)?, GpuType::Texture(GpuTextureKind::Float2d | GpuTextureKind::Depth2d)) {
+            if !matches!(
+                resource_handle_type(module, func, texture)?,
+                GpuType::Texture(
+                    GpuTextureKind::Float2d
+                        | GpuTextureKind::Depth2d
+                        | GpuTextureKind::Storage2d { read: true, .. }
+                )
+            ) {
                 return Err(GpuError::with_context(GpuErrorKind::Validation, &func.name,
-                    "texture load requires a 2D texture handle"));
+                    "texture load requires a readable 2D texture handle"));
             }
             validate_expr(module, fid, func, coord, stage_mask)?;
             validate_expr(module, fid, func, level, stage_mask)?;
@@ -1403,6 +1546,43 @@ fn direct_callees_stmts(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
                 direct_callees_stmts(body, out);
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => direct_callees_expr(expr, out),
+            GpuStmt::Atomic { target, value, compare, .. } => {
+                for proj in &target.projections {
+                    if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                        direct_callees_expr(idx, out);
+                    }
+                }
+                direct_callees_expr(value, out);
+                if let Some(c) = compare {
+                    direct_callees_expr(c, out);
+                }
+            }
+            GpuStmt::TextureStore { texture, coord, value } => {
+                direct_callees_expr(texture, out);
+                direct_callees_expr(coord, out);
+                direct_callees_expr(value, out);
+            }
+            GpuStmt::SubgroupBallot { predicate, .. } => {
+                if let Some(p) = predicate {
+                    direct_callees_expr(p, out);
+                }
+            }
+            GpuStmt::SubgroupCollective { value, .. } => direct_callees_expr(value, out),
+            GpuStmt::SubgroupShuffle { value, lane_or_mask, .. } => {
+                direct_callees_expr(value, out);
+                if let Some(l) = lane_or_mask {
+                    direct_callees_expr(l, out);
+                }
+            }
+            GpuStmt::MatrixUnitMulAdd { dst, a, b, c, .. } => {
+                for place in [dst, a, b, c] {
+                    for proj in &place.projections {
+                        if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                            direct_callees_expr(idx, out);
+                        }
+                    }
+                }
+            }
             GpuStmt::Return(None)
             | GpuStmt::Break
             | GpuStmt::Continue

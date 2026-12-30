@@ -114,7 +114,7 @@ pub fn run_compute_with_limit(
     globals: &mut BTreeMap<u32, OracleValue>,
     step_limit: u64,
 ) -> Result<OracleStats, OracleError> {
-    validate_gpu_module(module, &BackendLimits::default()).map_err(OracleError::Validation)?;
+    validate_gpu_module_structural(module, &BackendLimits::default()).map_err(OracleError::Validation)?;
     let entry_idx = module
         .functions
         .iter()
@@ -242,6 +242,9 @@ pub fn run_compute_with_limit(
                         GpuBarrier::All => {
                             epoch.check_races(module, entry_name, wg, None)?;
                             epoch.clear_space(module, None);
+                        }
+                        GpuBarrier::Subgroup => {
+                            // Subgroup barriers synchronize within a subgroup without clearing workgroup epochs.
                         }
                     }
                 }
@@ -599,6 +602,114 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                         }
                         GpuStmt::Expr(e) => {
                             let _ = self.eval(e, &mut fiber.params, &mut fiber.locals)?;
+                        }
+                        GpuStmt::Atomic {
+                            target,
+                            op,
+                            value,
+                            compare,
+                            result_local,
+                        } => {
+                            let new_val = self.eval(value, &mut fiber.params, &mut fiber.locals)?;
+                            let cmp_val = match compare {
+                                Some(c) => Some(self.eval(c, &mut fiber.params, &mut fiber.locals)?),
+                                None => None,
+                            };
+                            let idx_opt = match target.projections.first() {
+                                Some(GpuPlaceProj::Index(e)) => {
+                                    let iv = self.eval(e, &mut fiber.params, &mut fiber.locals)?;
+                                    Some(match iv {
+                                        OracleValue::U32(v) => v as usize,
+                                        OracleValue::I32(v) if v >= 0 => v as usize,
+                                        _ => {
+                                            return Err(OracleError::Execution(
+                                                "atomic index must be a non-negative integer".into(),
+                                            ));
+                                        }
+                                    })
+                                }
+                                _ => None,
+                            };
+                            let cur = match target.root {
+                                GpuPlaceRoot::Global(gid) => {
+                                    let space = self.module.globals.get(gid.0 as usize).map(|g| g.space);
+                                    if space == Some(GpuAddressSpace::WorkGroup) {
+                                        self.wg_storage.get(&gid.0)
+                                    } else {
+                                        self.globals.get(&gid.0)
+                                    }
+                                    .cloned()
+                                    .unwrap_or(OracleValue::U32(0))
+                                }
+                                _ => OracleValue::U32(0),
+                            };
+                            let old = match &cur {
+                                OracleValue::Array(items) => match idx_opt {
+                                    Some(i) => items.get(i).cloned().unwrap_or(OracleValue::U32(0)),
+                                    None => OracleValue::U32(0),
+                                },
+                                other => other.clone(),
+                            };
+                            let old_u = match old { OracleValue::U32(v) => v, OracleValue::I32(v) => v as u32, _ => 0 };
+                            let arg_u = match new_val { OracleValue::U32(v) => v, OracleValue::I32(v) => v as u32, _ => 0 };
+                            let next_u = match op {
+                                slime_gpu::GpuAtomicOp::Load => old_u,
+                                slime_gpu::GpuAtomicOp::Store | slime_gpu::GpuAtomicOp::Exchange => arg_u,
+                                slime_gpu::GpuAtomicOp::Add => old_u.wrapping_add(arg_u),
+                                slime_gpu::GpuAtomicOp::Sub => old_u.wrapping_sub(arg_u),
+                                slime_gpu::GpuAtomicOp::And => old_u & arg_u,
+                                slime_gpu::GpuAtomicOp::Or => old_u | arg_u,
+                                slime_gpu::GpuAtomicOp::Xor => old_u ^ arg_u,
+                                slime_gpu::GpuAtomicOp::Min => old_u.min(arg_u),
+                                slime_gpu::GpuAtomicOp::Max => old_u.max(arg_u),
+                                slime_gpu::GpuAtomicOp::CompareExchange => {
+                                    let exp = match cmp_val { Some(OracleValue::U32(v)) => v, Some(OracleValue::I32(v)) => v as u32, _ => 0 };
+                                    if old_u == exp { arg_u } else { old_u }
+                                }
+                            };
+                            let updated = match old {
+                                OracleValue::I32(_) => OracleValue::I32(next_u as i32),
+                                _ => OracleValue::U32(next_u),
+                            };
+                            if *op != slime_gpu::GpuAtomicOp::Load {
+                                if let GpuPlaceRoot::Global(gid) = target.root {
+                                    let space = self.module.globals.get(gid.0 as usize).map(|g| g.space);
+                                    let slot = if space == Some(GpuAddressSpace::WorkGroup) {
+                                        self.wg_storage.get_mut(&gid.0)
+                                    } else {
+                                        self.globals.get_mut(&gid.0)
+                                    };
+                                    if let Some(root) = slot {
+                                        if let (OracleValue::Array(items), Some(i)) = (&mut *root, idx_opt) {
+                                            if let Some(elem) = items.get_mut(i) {
+                                                *elem = updated;
+                                            }
+                                        } else if idx_opt.is_none() {
+                                            *root = updated;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(id) = result_local {
+                                fiber.locals.insert(*id, old);
+                            }
+                        }
+                        GpuStmt::TextureStore { .. } => {
+                            return Err(OracleError::Unsupported(
+                                "storage texture writes require a GPU backend runtime".into(),
+                            ));
+                        }
+                        GpuStmt::SubgroupBallot { .. }
+                        | GpuStmt::SubgroupCollective { .. }
+                        | GpuStmt::SubgroupShuffle { .. } => {
+                            return Err(OracleError::Unsupported(
+                                "subgroup operations require a subgroup-capable GPU backend or portable fallback".into(),
+                            ));
+                        }
+                        GpuStmt::MatrixUnitMulAdd { .. } => {
+                            return Err(OracleError::Unsupported(
+                                "matrix unit multiply-add requires a matrix-unit GPU backend or tiled fallback".into(),
+                            ));
                         }
                     }
                 }
