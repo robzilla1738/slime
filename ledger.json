@@ -472,6 +472,24 @@
     "docs/v0.1.0/evidence/orders/D07"
    ]
   },
+  "G02": {
+   "agent": "g02-builder",
+   "branch": "v0.1.0/work/G02-turn-ownership-into-layout-intelligence",
+   "since": "2026-12-30T11:59:01Z",
+   "until": "2026-12-30T23:59:01Z",
+   "writes": [
+    "crates/slime-llvm/src/ops/module.rs",
+    "crates/slime-llvm/src/runtime/columns.rs",
+    "crates/slime-llvm/src/runtime/table_retain.rs",
+    "crates/slime-lower/src/compute_graph.rs",
+    "crates/slime-mir/src/graph/mod.rs",
+    "crates/slime-mir/src/graph/validate.rs",
+    "crates/slime-mir/src/layout.rs",
+    "crates/slime-mir/src/layout_facts.rs",
+    "crates/slime-mir/src/lib.rs",
+    "docs/v0.1.0/evidence/orders/G02"
+   ]
+  },
   "G04": {
    "agent": "g04-builder",
    "branch": "v0.1.0/work/G04-give-wasm-a-complete-execution-path",
