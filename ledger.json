@@ -280,6 +280,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/L09/README.md",
    "reviewer": "l09-reviewer"
   },
+  "L10": {
+   "at": "2026-12-30T12:54:42Z",
+   "author": "l10-builder",
+   "commit": "d6a732feec3b6350dcb020aaf700aa536b2e006e",
+   "evidence": "docs/v0.1.0/evidence/orders/L10/README.md",
+   "reviewer": "l10-reviewer"
+  },
   "L11": {
    "at": "2026-12-30T11:41:56Z",
    "author": "l11-builder",
@@ -744,42 +751,6 @@
     "crates/slime-replay/src/weakmem",
     "docs/v0.1.0/evidence/orders/D10",
     "std/atomic"
-   ]
-  },
-  "L10": {
-   "agent": "l10-builder",
-   "branch": "v0.1.0/work/L10-standardize-streaming-and-data-exchange",
-   "commit": "2a77e6c299ee9c036d99714f456f9288f84fbd93",
-   "evidence": "docs/v0.1.0/evidence/orders/L10/README.md",
-   "returned": "Round 1 blind adversarial review at 7474cd28 (PR #95): 6 OutOfBounds UTF-8 slicing traps in toml/yaml/xml, zip IntegerOverflow trap + LFH/CD/EOCD/trailing-DEFLATE/drive-path defects, tar ustar prefix ignored + .. bypass + single-zero-block EOF + drive-path, msgpack/protobuf u8/i8/u16/i16 decode asymmetry + msgpack unknown-container/trailing/max_items gaps, toml [[array]]/dup-table/inline-table/dot-key/control-char/max_entries/1__0 bugs, xml XML 1.0 strictness gaps, ndjson bare-number event drop & dup-key offset, utf8 Replace overlapping grapheme span, csv CsvSliceCursor missing max_field_bytes & closing-delim record limit, serde custom max_depth > 64 ignored, parquet missing STOP/OOB trap/unbounded skip steps/32-bit cast, arrow msg_header_type unchecked, wire sticky error/bool/overlong varint, ChanByteStream send-after-close reports WouldBlock, and pyarrow two-way interop doc claim inaccuracy.",
-   "since": "2026-12-30T11:47:45Z",
-   "submitted": "2026-12-30T12:48:08Z",
-   "writes": [
-    "crates/slime-cli/tests/l10_proof_first.rs",
-    "crates/slime-cli/tests/l10_streaming_codecs.rs",
-    "crates/slime-stdlib/src/lib.rs",
-    "crates/slime-stdlib/tests/source_no_tests.rs",
-    "crates/slime-stdlib/tests/stdlib_check.rs",
-    "docs/spec/07-streaming-and-codecs.md",
-    "docs/v0.1.0/evidence/orders/L10",
-    "packages/stream_parser/slime.lock",
-    "std/arrow.slime",
-    "std/compress.slime",
-    "std/csv.slime",
-    "std/io_stream.slime",
-    "std/json.slime",
-    "std/msgpack.slime",
-    "std/parquet.slime",
-    "std/protobuf.slime",
-    "std/serde.slime",
-    "std/stream.slime",
-    "std/tar.slime",
-    "std/toml.slime",
-    "std/utf8.slime",
-    "std/wire.slime",
-    "std/xml.slime",
-    "std/yaml.slime",
-    "std/zip.slime"
    ]
   }
  }
