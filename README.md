@@ -1,36 +1,26 @@
 # Slime
 
+**[slimelang.org](https://slimelang.org)** · [Playground](https://slimelang.org/playground.html) · [Build it](#try-slime-from-source) · [Language reference](docs/spec/00-overview.md)
+
+Slime is a new programming language for small native and web programs: games, simulations, audio, tools and libraries. It compiles to machine code, WebAssembly and GPU shaders. There is no garbage collector, and you don't write lifetime annotations.
+
 > [!WARNING]
-> **Very early preview · 0.0.8 candidate (`dff72063`)**
->
-> Slime can generate incorrect code. Expect breaking changes to syntax, libraries, packages and the native ABI. Use trusted code and keep production workloads and important data on established tools.
+> **Slime is experimental.** The compiler can generate incorrect code, and the syntax, libraries and package format still change. Try it with code you trust, and keep it away from production and important data.
 
-Slime is a systems programming language for small native and WebAssembly programs. Write a simulation once, test it on the CPU and run it on the GPU. Ownership and scoped views manage memory without a garbage collector.
+## See it run
 
-**[Open the playground](https://robzilla1738.github.io/slime/playground.html)** · **[Download five 0.0.6 offline demos](https://github.com/robzilla1738/slime/releases/download/v0.0.6/Slime-offline-demos.zip)** · [Build 0.0.8](#try-slime-from-source) · [Language reference](docs/spec/00-overview.md)
+Each picture opens a program written in Slime. Nothing to install.
 
-**0.0.8 status (`dff72063`)** · [0.0.8 report & gate matrix](docs/v0.0.8-report.md#final-008-status-at-dff72063) · [Run Dispatch](apps/dispatch/) to search 100,003 pickup points, race for the last slot and retry a lost reply. [Replay a real reservation error](apps/dispatch/replay/) that returned the right receipt and wrote the wrong value. Compare the [current evidence](docs/v0.0.8-report.md) with the [release criteria](docs/v0.0.8-roadmap.md#release-decision).
-
-With a locally built or extracted 0.0.8 CLI on your path, create a writable example. The [prerequisites](apps/dispatch/README.md) include Node, SQLite and the native build toolchain. GPU support is optional.
-
-```sh
-slime new routing --template dispatch
-cd routing
-bash apps/dispatch/start.sh
-```
-
-Open [the local map](http://127.0.0.1:8790) and reserve point 7. The next search selects point 11. Cancel to restore the original result.
-
-| [Apex Vela](apps/apex_vela/) | [Studio](apps/slime_studio/) | [Undertow](apps/fluid/) |
+| [Apex Vela](https://slimelang.org/demos/apex_vela.html) | [Studio](https://slimelang.org/demos/studio.html) | [Undertow](https://slimelang.org/demos/undertow.html) |
 |:---:|:---:|:---:|
-| [![Apex Vela racing game](site/art/apex.webp)](apps/apex_vela/) | [![Studio synthesizer and graphics editor](site/art/studio.webp)](apps/slime_studio/) | [![Undertow fluid simulation](site/art/undertow.webp)](apps/fluid/) |
-| Race three laps with stereo sound | Play the synth and change its waveform | Record a stroke and replay it on CPU or GPU |
+| [![Apex Vela racing game](site/art/apex.webp)](https://slimelang.org/demos/apex_vela.html) | [![Studio synthesizer and graphics editor](site/art/studio.webp)](https://slimelang.org/demos/studio.html) | [![Undertow fluid simulation](site/art/undertow.webp)](https://slimelang.org/demos/undertow.html) |
+| Race three laps. Needs WebGPU. [Source](apps/apex_vela/) | Play a synth and change its sound. [Source](apps/slime_studio/) | Stir a fluid, then replay the stroke. [Source](apps/fluid/) |
 
-The **340 KiB ZIP** contains five self-contained HTML files, instructions and checksums. Extract it and open a file in Chrome. Start with **Orbit** to switch 100,003 particles between CPU and GPU, then pause and choose **Compare**. Apex Vela and Orbit’s GPU path need WebGPU. Atlas needs WebGL 2.
+[Lens](https://slimelang.org/demos/lens/) filters a log file without uploading it ([source](apps/lens/)). In the [Playground](https://slimelang.org/playground.html) you can write Slime and run it in the browser.
 
-## One particle update on CPU and GPU
+## One function for the CPU and the GPU
 
-The [complete example](examples/07_cpu_gpu.slime) advances a particle under gravity. The test calls an ordinary function. For GPU execution, Slime generates a compute entry point that calls the same function for each particle and checks the final workgroup’s bounds.
+Mark a function `@cpu_gpu` and Slime can compile it for both. This one moves a particle under gravity, and the test runs it on the CPU like any other function.
 
 ```slime
 @copy
@@ -53,18 +43,61 @@ test "particle step" {
 }
 ```
 
-For browser games, [export WebGL2 vertex and fragment shaders](docs/v0.0.8-webgl2.md) with `--emit-shaders --emit-glsl-es`. Each entry has its own file and a manifest that maps uniform names to Slime bindings. [WebAssembly host conventions](docs/v0.3-wasm-memory.md) cover slices and trap codes.
+A web build of the [full example](examples/07_cpu_gpu.slime) writes a WebAssembly module, a compute shader and the JavaScript that connects them. Your page picks which one runs. GPU arithmetic can round differently from the CPU, so test on the devices you care about. [CPU and GPU guide](docs/spec/03-gpu-and-shaders.md)
 
-## Install
+## Packages ask for permission
 
-For 0.0.8, [build the development branch](#try-slime-from-source) and check the version with `slime --version`. The [development report](docs/v0.0.8-report.md) tracks outstanding release checks. The [archived 0.0.6 installation guide](docs/v0.0.6-release.md) applies to the older binaries and offline demos.
+Say your app uses `tidy_text`, a package that lines up columns, and an update starts reading files. The next check stops:
+
+```text
+error[E0221]: capability escalation in dependency `tidy_text` (`tidy_text`): requires [Fs], not granted by `app`
+```
+
+If you agree, grant file access to that one package in your `slime.toml`, and add `uses { Fs }` to your public functions that call it.
+
+```toml
+[dependencies]
+tidy_text = { path = "../tidy_text", capabilities = ["Fs"] }
+```
+
+File access is also off when the program starts. Until you pass a folder, such as `--grant-fs ./data --grant-fs-ro`, every file operation returns `PermissionDenied`. Databases and the network have their own switches, and 0.0.8 only opens network connections on your own machine.
+
+**The limit:** Slime can't see inside C code. A package that calls C has to say `trusted = true`, and you have to accept it with `allow_trusted = true`. After that, the C code can do anything your program can. [Permissions reference](docs/spec/04-capabilities-and-worlds.md)
+
+## Save a crash, then check the fix
+
+This function crashes when someone orders more than you have. Save it as `shop.slime`.
+
+```slime
+pub fn remaining(stock: u32, qty: u32) -> u32 {
+    stock - qty
+}
+```
+
+Run it with 2 in stock and an order for 5. Slime stops on the overflow and saves the run.
+
+```console
+$ slime run shop.slime --fn remaining --arg u32:2 --arg u32:5 --save-run crash.slimerun
+error: vm trap IntegerOverflow (1): 2 - 5 overflowed u32 (saved .slimerun: crash.slimerun)
+```
+
+Copy the file to `fixed.slime`, add `if qty > stock { return stock }` as the first line of the function, and replay the same crash against it.
+
+```console
+$ slime prove crash.slimerun --original shop.slime --source fixed.slime --expect u32:2
+FIXED FOR CASE: remaining returned the expected U32(2)
+```
+
+A fix that doesn't work prints `STILL BROKEN`. `slime keep` turns the saved run into a regular test.
+
+**The limits:** this checks one recorded case, so write tests for the others. You have to turn on saving before the crash happens. If the program read files or used the network, `prove` usually answers `INCONCLUSIVE`. Recordings contain your program's data, so look before you share one. [Replay guide](docs/workflows.md#rewind-and-slime-prove)
 
 ## Try Slime from source
 
-Use Rust 1.98 or newer with Cargo and a native linker. On macOS, Apple Clang (for example Xcode Clang 21) builds native executables and compiles Metal shaders. Our [build setup](tools/dist/README.md#prerequisites) uses Rust 1.100.1, LLVM 23 with Clang and LLD (used for WebAssembly `wasm-ld`, parallel `--codegen-units` via `llvm-split`, and deterministic cross-OS release builds), Node 24.2+ and Python 3.12.
+`main` holds Slime 0.0.8, which has no download yet. You need Git, [Rust](https://rustup.rs) 1.98 or newer and a C compiler such as Clang. The supported systems are Apple silicon Macs and x86-64 Linux.
 
 ```sh
-git clone --branch codex/v0.0.8 https://github.com/robzilla1738/slime.git
+git clone https://github.com/robzilla1738/slime.git
 cd slime
 cargo build --locked --release -p slime-cli
 target/release/slime --version
@@ -72,62 +105,80 @@ target/release/slime test examples/01_hello_math.slime
 target/release/slime test examples/07_cpu_gpu.slime
 ```
 
-Expect `slime 0.0.8`, three passing math tests and one passing particle test. These tests run on the CPU. To generate the web artifacts, put Clang and `wasm-ld` (LLD 23) on your PATH and run the following command.
+You should see `slime 0.0.8`, then three passing tests and one passing test. Now put `slime` on your path and start a project:
+
+```sh
+export PATH="$PWD/target/release:$PATH"
+cd ..
+slime new hello
+slime run hello
+slime build hello --release --out out
+./out/hello
+```
+
+Both the run and the finished program print `42`. The code is in `hello/main.slime`.
+
+<details>
+<summary><b>Build for the web and the GPU</b></summary>
+
+Install LLVM 23 with Clang and `wasm-ld` ([setup notes](tools/dist/README.md#prerequisites)), then run this from the `slime` folder:
 
 ```sh
 target/release/slime build examples/07_cpu_gpu.slime --lib --target web --release --emit-compute --out target/particles
 ```
 
-The build puts a Wasm module and separate [shader and JavaScript bindings](docs/spec/03-gpu-and-shaders.md) in `target/particles/`.
+`target/particles/` now has the WebAssembly module, the shader and the JavaScript bindings.
 
-## File, TCP and database access
+</details>
 
-Slime 0.0.8 includes built-in file, loopback TCP, SQLite and process operations (including `Process.current_dir()`). Declare effects in your code with `uses { Fs }`, `uses { Net }`, `uses { Db }` or `uses { Process }`. Choose the resources each program can access at launch. For example, `slime run read.slime --grant-fs ./data --grant-fs-ro` gives a reader access to one directory (subsequent `--grant-fs` flags reset read-only mode, and unrecognized non-zero `SLIME_GRANT_FS_RO` values fail closed to read-only). Without a grant, OS access to these resources is denied.
+<details>
+<summary><b>Build the demos</b></summary>
 
-Native `--release` executables are stripped by default (pass `--no-strip` to retain symbols). Packages may declare `[package] slime = ">=0.0.8"` for minimum compiler version checks, and `slime check` warns on unknown `slime.toml` keys and stale `slime.lock` files. See the [large-project guide](docs/v0.0.8-slime3d.md) for `--codegen-units auto` fallback when `llvm-split` is absent and `--jit-verify` phase timing.
+With LLVM 23 and Node 24 installed, run `node tools/build_showcase.mjs`. It writes five pages to `target/showcase/` that work offline: Apex Vela, Studio, Undertow, [Orbit](apps/orbit/) and [Atlas](apps/atlas/).
 
-[Write a file with the CLI and a native executable](docs/v0.0.7-tutorial.md#write-a-file-with-slime-008) · [Runtime grants](docs/spec/04-capabilities-and-worlds.md#runtime-grants) · [API reference](docs/v0.0.7-api-reference.md)
+Two more need a local server, which the same command prepares:
 
-## Catch a double charge
+- `node apps/relay/server.mjs` starts [Relay](apps/relay/), a two-player game. Open it in two windows.
+- `node apps/slime_editor/server.mjs packages/rate_limiter` opens a package in the [Slime editor](apps/slime_editor/).
 
-A customer buys three items. The payment commits, the reply gets lost, and the customer retries after another purchase. The broken checkout replies successfully but charges the customer twice.
+For a program with a map, a server and a database, follow [Dispatch](apps/dispatch/).
 
-```sh
-python3 -B bench/v06/diff/run.py target/release/slime
-```
+</details>
 
-Slime finds the first extra charge in 196 requests, reduces the case to three purchases and checks a generated regression test against both revisions. The ledger jumps from 7,500 to 12,000 cents. [Follow the Shop and Studio walkthrough](docs/behavior-diff.md) to see which observations the test covers.
+Older builds: [0.0.6](docs/v0.0.6-release.md) has downloads for Mac and Linux, and a [ZIP of offline demos](https://github.com/robzilla1738/slime/releases/download/v0.0.6/Slime-offline-demos.zip). It is newer than the release named 0.4.0, because the version numbers were reset.
 
-## Tools for developers and agents
+## What comes with it
 
-| Task | Try it from the checkout |
+One `slime` command does all of this.
+
+| To do this | Run |
 |---|---|
-| Inspect the context around a source line | `target/release/slime context examples/07_cpu_gpu.slime:15 --json` |
-| Watch a package for edits | `target/release/slime check packages/rate_limiter --watch --json` |
-| Run all tests and inspect their dependencies | `target/release/slime test packages/rate_limiter --plan --json` |
-| Compare with a fresh run | `target/release/slime test packages/rate_limiter --fresh --all` |
+| Check code as you edit | `slime check packages/rate_limiter --watch` |
+| Run a package's tests | `slime test packages/rate_limiter` |
+| Format a file | `slime fmt FILE` |
+| Explain an error code | `slime explain E0315` |
+| Show the code around a line | `slime context examples/07_cpu_gpu.slime:15` |
+| See what takes up space in a build | `slime size FILE` |
+| Compare two versions of a program | [behavior diff](docs/behavior-diff.md) |
 
-Test reuse is opt-in. [CI plans](docs/ci-planning.md) are advisory. The [agent guide](skills/slime/SKILL.md) covers MCP, and the [workflow examples](docs/workflows.md) cover batched edits, deterministic failures and native, Rust and web library builds.
+There is a [VS Code extension](editors/vscode-slime/), and coding agents can use `slime guide` and `slime mcp`.
 
-## Build the seven demos
+<!-- benchmarks link -->
 
-Run `node tools/build_showcase.mjs` after building the release CLI. The [showcase measurements](bench/v06/showcase/) explain what counts toward each size budget and how to repeat the checks.
+## Find your way around
 
-- **Five offline demos** appear in `target/showcase/` alongside the ZIP. Explore [Orbit](apps/orbit/) and [Atlas](apps/atlas/) or the three projects pictured above.
-- **[Relay](apps/relay/)** uses a local service. Run `node apps/relay/server.mjs` and open a match in two windows.
-- **[Editor](apps/slime_editor/)** checks a trusted project through the language server. Run `node apps/slime_editor/server.mjs packages/rate_limiter`.
+| Read | For |
+|---|---|
+| [Language reference](docs/spec/00-overview.md) | Types, memory, GPU code, permissions, packages |
+| [Ten-minute tutorial](docs/v0.0.7-tutorial.md) | Write a file, build a small service, break it, and check the fix against a recording |
+| [Workflows](docs/workflows.md) | Testing, replay, and libraries for C, Rust and the web |
+| [Error codes](docs/errors.md) | What a compiler error means |
+| [Examples](examples/), [packages](packages/), [apps](apps/) | Code to read and change |
+| [0.0.8 report](docs/v0.0.8-report.md) | What was tested, and what is still open |
+| [Contributor handoff](HANDOFF.md) | Working on the compiler |
 
-## Where the preview stands
-
-**0.0.8 preview candidate is frozen at `dff72063` (pending final hosted `qualify-linux` Step 13 controls and release sign-off).** See the [0.0.8 report](docs/v0.0.8-report.md#final-008-status-at-dff72063), [historical Linux measurements](docs/v0.0.8-linux-development.md) and [release checklist](docs/v0.0.8-roadmap.md#release-decision). Replay checks the recorded case and the supplied expectations. [How replay checks cleanup](docs/workflows.md#rewind-and-slime-prove). Review recordings for sensitive data before sharing them.
-
-- [0.0.8 engineering handoff](docs/v0.0.8-handoff.md) · [0.0.8 semantics](docs/v0.0.8-semantics.md)
-- [Compiler architecture and contributor handoff](HANDOFF.md), [distribution](tools/dist/README.md) and [historical benchmarks and design influences](https://github.com/robzilla1738/slime/blob/00f71b1fbb836e10e5a1606d7d5edb51bec4d4f9/README.md#historical-v05-benchmarks)
-
-## Build the website
-
-Slime generates the [homepage](site/home.slime) and [examples](site/examples.slime). Install the Rust WebAssembly target with `rustup target add wasm32-unknown-unknown`, then run `bash tools/build_site.sh`. Serve it with `python3 -m http.server 4173 --bind 127.0.0.1 --directory dist/site` and open [localhost:4173](http://127.0.0.1:4173/).
+Files named after older versions in `docs/` are records of that version.
 
 ## License
 
-Dual-licensed under [MIT OR Apache-2.0](LICENSE).
+`MIT OR Apache-2.0`, as declared in [Cargo.toml](Cargo.toml). The MIT text is in [LICENSE](LICENSE).
