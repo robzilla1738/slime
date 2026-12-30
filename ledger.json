@@ -926,6 +926,14 @@
    "reviewer": "w01-reviewer",
    "second": "w01-second-reviewer"
   },
+  "X07": {
+   "at": "2026-12-30T21:28:25Z",
+   "author": "x07-builder",
+   "commit": "9ca44dc88732ee92f0d00d4e6673e3b24ae87098",
+   "evidence": "docs/v0.1.0/evidence/orders/X07/README.md",
+   "open": "hardware: an audio interface and a real audio host program",
+   "reviewer": "x07-reviewer"
+  },
   "Y01": {
    "at": "2026-12-30T10:00:23Z",
    "author": "y01-builder",
@@ -953,33 +961,5 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {
-  "X07": {
-   "agent": "x07-builder",
-   "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
-   "commit": "d98ef6673693490f7a559f1239cec4d3ff2ce1bc",
-   "evidence": "docs/v0.1.0/evidence/orders/X07/README.md",
-   "returned": "include authorized 46_332->46_350 ratchet lines on PR branch",
-   "since": "2026-12-30T18:13:23Z",
-   "submitted": "2026-12-30T21:28:06Z",
-   "writes": [
-    "apps/slime_audio_fx",
-    "apps/slime_audio_synth",
-    "crates/slime-cli/tests/x07_audio_hosts_e2e.rs",
-    "crates/slime-interop/src/audio_abi.rs",
-    "crates/slime-interop/src/clap_emit.rs",
-    "crates/slime-interop/src/worklet_emit.rs",
-    "crates/slime-mir/src/trusted/mod.rs",
-    "docs/v0.1.0/evidence/orders/X07",
-    "packages/audio_graph",
-    "runtime/contracts/check_contracts.py",
-    "runtime/slime-rt-clap/slime_clap_hotswap.h",
-    "runtime/slime-rt-clap/slime_clap_shim.c",
-    "runtime/slime-rt-web/slime_worklet.mjs",
-    "tools/audio/x07_clap_host.c",
-    "tools/audio/x07_standalone_host.c",
-    "tools/audio/x07_worklet_verify.mjs"
-   ]
-  }
- }
+ "review": {}
 }
