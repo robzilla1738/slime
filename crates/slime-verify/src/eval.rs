@@ -1494,8 +1494,8 @@ fn small_domain(
         Ty::Int { signed, bits } => {
             let min = ty.int_min().unwrap_or(0);
             let max = ty.int_max().unwrap_or(0);
-            let full_size = (max as i128) - (min as i128) + 1;
-            if full_size <= cap as i128 {
+            let full_size = max.checked_sub(min).and_then(|d| d.checked_add(1));
+            if matches!(full_size, Some(n) if n <= cap as i128) {
                 let vals = (min..=max)
                     .filter_map(|v| Value::int(*signed, *bits, v, is_size))
                     .collect();
@@ -1522,7 +1522,7 @@ fn small_domain(
         Ty::Slice(elem) => {
             let (elems, _) = small_domain(prog, elem, false, bound.min(2), 4);
             let alphabet: Vec<Value> = if matches!(**elem, Ty::Int { signed: false, bits: 8 }) {
-                [b'0', b'9', b'a'].into_iter()
+                b"09a".iter().copied()
                     .filter_map(|c| Value::int(false, 8, c as i128, false))
                     .collect()
             } else {

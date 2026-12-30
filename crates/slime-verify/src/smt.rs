@@ -295,6 +295,8 @@ fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
     }
 }
 
+type IsolatedFailure = (FailureKind, String, Vec<(String, Value)>);
+
 fn isolate_first_failure(
     z3_path: &str,
     encoded: &EncodedQuery,
@@ -302,9 +304,9 @@ fn isolate_first_failure(
     is_pre: bool,
     timeout_ms: u64,
     fallback_model: &str,
-) -> Option<(FailureKind, String, Vec<(String, Value)>)> {
+) -> Option<IsolatedFailure> {
     let mut picked = None;
-    let mut symbolic_fallback: Option<(FailureKind, String, Vec<(String, Value)>)> = None;
+    let mut symbolic_fallback: Option<IsolatedFailure> = None;
     for vc in vcs {
         let single = encoded.render_check(std::slice::from_ref(vc), is_pre, false);
         if let Z3Run::Sat(model) = run_z3(z3_path, &single, timeout_ms.min(2_500)) {

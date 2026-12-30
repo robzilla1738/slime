@@ -79,7 +79,6 @@ pub fn run_ladder(
 ) -> VerificationReport {
     let total_start = Instant::now();
     let mut steps = Vec::new();
-    let reached;
 
     // ------------------------------------------------------------------
     // Rung 1: Example
@@ -261,7 +260,7 @@ pub fn run_ladder(
         };
     }
 
-    reached = LadderStep::Solver;
+    let reached = LadderStep::Solver;
     let t4 = Instant::now();
     match verify_with_smt(program, &cfg.smt) {
         SmtOutcome::Proved {
