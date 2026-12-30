@@ -2212,6 +2212,21 @@ fn inconclusive_report(
     }
 }
 
+fn is_seq_contiguous(events: &[RequestEvent]) -> bool {
+    events
+        .iter()
+        .enumerate()
+        .all(|(i, ev)| ev.seq == (i + 1) as u64)
+}
+
+fn renumber_if_pruned(events: &mut [RequestEvent], orig_contiguous: bool, orig_len: usize) {
+    if orig_contiguous && events.len() < orig_len {
+        for (i, ev) in events.iter_mut().enumerate() {
+            ev.seq = (i + 1) as u64;
+        }
+    }
+}
+
 /// Minimize event history while strictly preserving causal dependencies (`TxPrestate`,
 /// `RequestStart`, `HandleOpen` for referenced handles, `TxCommitIntent`/`TxOutcome` pairs)
 /// and preserving the exact failure signature produced by `predicate`.
@@ -2219,6 +2234,8 @@ pub fn minimize_request_archive(
     archive: &RequestArchive,
     mut predicate: impl FnMut(&RequestArchive) -> Option<String>,
 ) -> RequestArchive {
+    let orig_contiguous = is_seq_contiguous(&archive.events);
+    let orig_len = archive.events.len();
     let Some(target_sig) = predicate(archive) else {
         return archive.clone();
     };
@@ -2258,6 +2275,7 @@ pub fn minimize_request_archive(
                     || (ev.kind == RunEventKind::HandleOpen
                         && ev.handle.is_some_and(|h| needed_handles.contains(&h)))
             });
+            renumber_if_pruned(&mut trial.events, orig_contiguous, orig_len);
             if predicate(&trial).as_deref() == Some(target_sig.as_str()) {
                 kept_reqs.drain(i..end);
                 removed = true;
@@ -2278,6 +2296,7 @@ pub fn minimize_request_archive(
             || ev.request_id.is_empty()
             || final_reqs.contains(ev.request_id.as_str())
     });
+    renumber_if_pruned(&mut out.events, orig_contiguous, orig_len);
     out
 }
 
@@ -2557,12 +2576,15 @@ pub fn preserve_contract_causal_requests(
     if kept_reqs.is_empty() {
         return archive.clone();
     }
+    let orig_contiguous = is_seq_contiguous(&archive.events);
+    let orig_len = archive.events.len();
     let mut out = archive.clone();
     out.events.retain(|ev| {
         ev.kind == RunEventKind::TxPrestate
             || ev.request_id.is_empty()
             || kept_reqs.contains(&ev.request_id)
     });
+    renumber_if_pruned(&mut out.events, orig_contiguous, orig_len);
     out
 }
 
