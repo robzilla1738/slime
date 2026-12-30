@@ -593,6 +593,19 @@
     "tools/gpu"
    ]
   },
+  "S06": {
+   "agent": "s06-builder",
+   "branch": "v0.1.0/work/S06-keep-durable-work-observable",
+   "since": "2026-12-30T13:19:15Z",
+   "until": "2026-12-31T01:19:15Z",
+   "writes": [
+    "apps/order_service/slime_native",
+    "apps/slime_shop",
+    "crates/slime-store",
+    "docs/v0.1.0/evidence/orders/S06",
+    "runtime/slime-rt-store"
+   ]
+  },
   "V05": {
    "agent": "v05-builder",
    "branch": "v0.1.0/work/V05-answer-every-edit-in-ten-milliseconds",
