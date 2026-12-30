@@ -1,9 +1,11 @@
 # H13 · Split the command line tool
 
 Author `birch`. Base `v0.1.0/integration`. Work started at accepted R19
-`4cc90f0be8d6851fd5decbd9e62a69d388bea7fd`; after reviewer return, the newest
-accepted R19 `277f87ad33db70de63874a77c860d5663b1f65c0` was merged into the
-work branch. Work branch `v0.1.0/work/H13-split-the-command-line-tool`.
+`4cc90f0be8d6851fd5decbd9e62a69d388bea7fd`; after reviewer return, accepted
+R19 `277f87ad33db70de63874a77c860d5663b1f65c0` was merged; after the ledger
+reopen, newest accepted R19 `3d0dca12b504af23994f5f674a8b4f2900856fd9` was
+merged in `36a16dba`. Work branch
+`v0.1.0/work/H13-split-the-command-line-tool`.
 
 Code commits: `20b85eef` (declarative command folders, generated registry,
 help/agent-tool rendering, goldens), `e366d872` (merge of accepted R19
@@ -11,8 +13,9 @@ help/agent-tool rendering, goldens), `e366d872` (merge of accepted R19
 the split), `87e58b95` (test-only registry/folder coverage assertion),
 `bd593ea4` (merge of accepted R19 `277f87ad`), `7dee3fe3` (review fixes:
 ported the two missing `args.rs` tests and removed trailing blank lines at
-EOF flagged by `git diff --check`). This evidence file is the last commit on
-top of `7dee3fe3`.
+EOF flagged by `git diff --check`), `dba03fcc` (record the restored test
+count), `36a16dba` (merge of accepted R19 `3d0dca12`). This evidence file is
+the last commit on top of `36a16dba`.
 
 Machine: macOS 27.3.1 (26C91), Darwin arm64 (Apple silicon), 18 logical CPU
 cores. Tool versions: rustc 1.100.1, cargo 1.100.1, Homebrew clang/LLVM
@@ -215,6 +218,25 @@ Clippy passed, and `git diff --check` exited 0. The review-fix commit changes
 only tests and trailing whitespace, so the earlier size/speed measurements
 from the same CLI source remain applicable.
 
+## Base refresh after R19 qualification reopen
+
+After the ledger reopen, `3d0dca12b504af23994f5f674a8b4f2900856fd9` was merged
+normally into the H13 branch (`36a16dba`), with no conflicts and no changes to
+`crates/slime-cli` from the base merge. Focused verification was rerun on the
+merged branch:
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p slime-cli --test cli_command_goldens
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p slime-cli --bin slime cli::tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p slime-cli --bin slime commands::run::tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --locked --workspace --all-targets -- -D warnings
+git diff --check 3d0dca12b504af23994f5f674a8b4f2900856fd9...HEAD
+```
+
+Results: `cli_command_goldens` 2/2 passed, `cli::tests` 3/3 passed,
+`commands::run::tests` 2/2 passed, workspace strict Clippy passed, and
+`git diff --check` exited 0.
+
 ## Scorecard rows
 
 - **A01 (Correctness):** 37/37 command help and output goldens match the
@@ -242,8 +264,9 @@ from the same CLI source remain applicable.
   separator normalization but was executed locally on macOS only; hosted
   Linux/Windows CI must confirm it.
 - The pre-existing `bench/v008/ci/test_audit.py` failure (`unreviewed provider
-  inventory or workflow`, 4 errors) reproduces unchanged on the accepted base
-  `4cc90f0b` and is not caused by H13.
+  inventory or workflow`, 4 errors) reproduced unchanged on the older base
+  `4cc90f0b`; after absorbing accepted R19 `3d0dca12` it passes 8/8, so it is
+  not an open risk from H13 either.
 - `bash tools/ci.sh` was not run as one aggregate command locally; its main
   relevant components were run separately above (workspace tests, strict
   Clippy, docs codeblock check, editor validation). The aggregate gate and
