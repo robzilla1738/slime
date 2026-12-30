@@ -152,6 +152,8 @@ fn boot(mode: i32) -> Result<i32, AppError> {
     Ok(port + fd + row)
 }
 
+pub fn main() -> i32 { 0 }
+
 pub fn run(mode: i32) -> i32 {
     match boot(mode) {
         Ok(v) => v,

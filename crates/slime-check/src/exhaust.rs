@@ -167,6 +167,44 @@ pub(crate) fn is_irrefutable(
     matrix.cases(ty, &rows).iter().all(|case| matrix.covered(case, &rows, &[]))
 }
 
+#[derive(Clone, Copy)]
+enum ArmCell<'p> {
+    Discard,
+    Capture,
+    Pat(&'p HirPattern),
+}
+
+/// Returns a human-readable type name if `arm_pat` discards any `@linear` value
+/// not already covered by `prior_unguarded` match arms.
+pub(crate) fn arm_discards_linear(
+    hir: &HirModule,
+    ty: &Ty,
+    arm_pat: &HirPattern,
+    prior_unguarded: &[&HirPattern],
+    width: PointerWidth,
+    lower: &dyn Fn(&HirType) -> Ty,
+) -> Option<String> {
+    let matrix = Matrix { hir, lower, width };
+    let arm_row = vec![ArmCell::Pat(arm_pat)];
+    let tys = vec![ty.clone()];
+    let prior_rows: Vec<Row<'_>> = prior_unguarded.iter().map(|p| vec![Some(*p)]).collect();
+    matrix.row_discards_linear(arm_row, tys, prior_rows, 0)
+}
+
+/// Returns a human-readable type name if the `else` complement of `let pat = ... else { ... }`
+/// silently discards an uncovered `@linear` variant of `ty`.
+pub(crate) fn complement_discards_linear(
+    hir: &HirModule,
+    ty: &Ty,
+    pattern: &HirPattern,
+    width: PointerWidth,
+    lower: &dyn Fn(&HirType) -> Ty,
+) -> Option<String> {
+    let matrix = Matrix { hir, lower, width };
+    let prior_rows = vec![vec![Some(pattern)]];
+    matrix.row_discards_linear(vec![ArmCell::Discard], vec![ty.clone()], prior_rows, 0)
+}
+
 /// Guards can reject a matching input, so they never contribute coverage.
 pub(crate) fn check_match_exhaustiveness(
     hir: &HirModule,
@@ -441,6 +479,243 @@ impl<'a> Matrix<'a, '_> {
         (args.len() == case.fields.len()).then_some(args)
     }
 
+    fn row_discards_linear(
+        &self,
+        arm_row: Vec<ArmCell<'_>>,
+        tys: Vec<Ty>,
+        prior_rows: Vec<Row<'_>>,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 32 {
+            return None;
+        }
+        // Expand `Or` and `@` subpatterns in arm columns first.
+        for (i, cell) in arm_row.iter().enumerate() {
+            if let ArmCell::Pat(p) = cell {
+                match &p.kind {
+                    Pat::Wildcard | Pat::Error => {
+                        let mut next = arm_row;
+                        next[i] = ArmCell::Discard;
+                        return self.row_discards_linear(next, tys, prior_rows, depth);
+                    }
+                    Pat::Binding { subpattern: None, .. } => {
+                        let mut next = arm_row;
+                        next[i] = ArmCell::Capture;
+                        return self.row_discards_linear(next, tys, prior_rows, depth);
+                    }
+                    Pat::Binding { subpattern: Some(sub), .. } => {
+                        let mut next = arm_row;
+                        next[i] = ArmCell::Pat(sub);
+                        return self.row_discards_linear(next, tys, prior_rows, depth);
+                    }
+                    Pat::Or(alts) => {
+                        for alt in alts {
+                            let mut next = arm_row.clone();
+                            next[i] = ArmCell::Pat(alt);
+                            if let Some(hit) = self.row_discards_linear(
+                                next,
+                                tys.clone(),
+                                prior_rows.clone(),
+                                depth + 1,
+                            ) {
+                                return Some(hit);
+                            }
+                        }
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Specialize any remaining constructor/literal/range column in `arm_row`.
+        if let Some(i) = arm_row.iter().position(|c| matches!(c, ArmCell::Pat(_))) {
+            let ArmCell::Pat(pat) = arm_row[i] else {
+                unreachable!()
+            };
+            let single_row = [vec![Some(pat)]];
+            let cases = self.cases(&tys[i], &single_row);
+            for case in cases {
+                let Some(arm_sub) = self.specialize_arm_case(&case, pat) else {
+                    continue;
+                };
+                let mut next_prior = Vec::new();
+                let mut expanded_prior = Vec::new();
+                for row in &prior_rows {
+                    expand_col(row, i, &mut expanded_prior);
+                }
+                for row in expanded_prior {
+                    if let Some(mut psub) = self.specialize(&case, row[i]) {
+                        let mut new_row = Vec::with_capacity(row.len() - 1 + psub.len());
+                        new_row.extend_from_slice(&row[..i]);
+                        new_row.append(&mut psub);
+                        new_row.extend_from_slice(&row[i + 1..]);
+                        next_prior.push(new_row);
+                    }
+                }
+                let mut next_arm = Vec::with_capacity(arm_row.len() - 1 + arm_sub.len());
+                next_arm.extend_from_slice(&arm_row[..i]);
+                next_arm.extend(arm_sub);
+                next_arm.extend_from_slice(&arm_row[i + 1..]);
+
+                let mut next_tys = Vec::with_capacity(tys.len() - 1 + case.fields.len());
+                next_tys.extend_from_slice(&tys[..i]);
+                next_tys.extend(case.fields.iter().map(|(_, t)| t.clone()));
+                next_tys.extend_from_slice(&tys[i + 1..]);
+
+                if let Some(hit) = self.row_discards_linear(next_arm, next_tys, next_prior, depth + 1)
+                {
+                    return Some(hit);
+                }
+            }
+            return None;
+        }
+        // Only `Discard` / `Capture` columns remain.
+        let discard_mask: Vec<bool> = arm_row
+            .iter()
+            .map(|c| matches!(c, ArmCell::Discard))
+            .collect();
+        self.uncovered_linear(&tys, &discard_mask, prior_rows, None, depth)
+    }
+
+    fn specialize_arm_case<'p>(&self, case: &Case<'_>, pat: &'p HirPattern) -> Option<Vec<ArmCell<'p>>> {
+        if let Tag::Int(n) = case.tag {
+            let (start, end) = self.interval(pat)?;
+            return (start <= n && n < end).then(Vec::new);
+        }
+        let args = match &pat.kind {
+            Pat::Literal { lit: Literal::Bool(b), .. } if case.tag == Tag::Bool(*b) => vec![],
+            Pat::Path(Resolution::Def(did), _) if matches!(case.tag, Tag::Bool(_)) => {
+                let value = self.hir.consts.get(did)?.value.as_ref()?;
+                let HirExprKind::Literal(Literal::Bool(b)) = value.kind else {
+                    return None;
+                };
+                if case.tag != Tag::Bool(b) {
+                    return None;
+                }
+                vec![]
+            }
+            Pat::Path(..) if case.matches_constructor(&pat.kind) => vec![],
+            Pat::Tuple(fields) if case.tag == Tag::Tuple => {
+                fields.iter().map(ArmCell::Pat).collect()
+            }
+            Pat::Slice(fields) if case.tag == Tag::Array => {
+                fields.iter().map(ArmCell::Pat).collect()
+            }
+            Pat::TupleStruct { fields, .. } if case.matches_constructor(&pat.kind) => {
+                fields.iter().map(ArmCell::Pat).collect()
+            }
+            Pat::Struct { fields, .. } if case.matches_constructor(&pat.kind) => {
+                self.arm_named_fields(case, fields)
+            }
+            Pat::EnumShorthand { payload, .. } if case.matches_constructor(&pat.kind) => {
+                match payload {
+                    Payload::Unit => vec![],
+                    Payload::Tuple(fields) => fields.iter().map(ArmCell::Pat).collect(),
+                    Payload::Struct { fields, .. } => self.arm_named_fields(case, fields),
+                }
+            }
+            _ => return None,
+        };
+        (args.len() == case.fields.len()).then_some(args)
+    }
+
+    fn arm_named_fields<'p>(
+        &self,
+        case: &Case<'_>,
+        fields: &'p [HirStructPatField],
+    ) -> Vec<ArmCell<'p>> {
+        case.fields
+            .iter()
+            .map(|(name, _)| match fields.iter().find(|f| Some(f.name.as_str()) == *name) {
+                Some(f) if f.shorthand_local.is_some() => ArmCell::Capture,
+                Some(f) => f.pattern.as_ref().map_or(ArmCell::Discard, ArmCell::Pat),
+                None => ArmCell::Discard,
+            })
+            .collect()
+    }
+
+    fn is_direct_linear(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::BuiltinHandle(_) | Ty::WaitEvent(_) => true,
+            Ty::Named(id, _) => self.hir.def(*id).is_some_and(|d| d.attrs.is_linear),
+            _ => false,
+        }
+    }
+
+    fn uncovered_linear(
+        &self,
+        tys: &[Ty],
+        discard_mask: &[bool],
+        prior_rows: Vec<Row<'_>>,
+        forced: Option<String>,
+        depth: usize,
+    ) -> Option<String> {
+        let candidate = forced.clone().or_else(|| {
+            tys.iter()
+                .zip(discard_mask)
+                .find(|(t, d)| **d && t.is_linear(self.hir))
+                .map(|(t, _)| t.display(self.hir))
+        });
+        let candidate = candidate?;
+        if prior_rows.is_empty() {
+            return Some(candidate);
+        }
+        if depth > 32 {
+            return Some(candidate);
+        }
+        if prior_rows.iter().any(|r| r.iter().all(Option::is_none)) {
+            return None;
+        }
+        let c = (0..tys.len()).find(|&col| prior_rows.iter().any(|r| r[col].is_some()))?;
+        let mut expanded_prior = Vec::new();
+        for row in &prior_rows {
+            expand_col(row, c, &mut expanded_prior);
+        }
+        if expanded_prior.iter().any(|r| r.iter().all(Option::is_none)) {
+            return None;
+        }
+        let next_forced = if forced.is_some() {
+            forced
+        } else if discard_mask[c] && self.is_direct_linear(&tys[c]) {
+            Some(tys[c].display(self.hir))
+        } else {
+            None
+        };
+        let col_rows: Vec<Row<'_>> = expanded_prior.iter().map(|r| vec![r[c]]).collect();
+        for case in self.cases(&tys[c], &col_rows) {
+            let mut next_prior = Vec::new();
+            for row in &expanded_prior {
+                if let Some(mut psub) = self.specialize(&case, row[c]) {
+                    let mut new_row = Vec::with_capacity(row.len() - 1 + psub.len());
+                    new_row.extend_from_slice(&row[..c]);
+                    new_row.append(&mut psub);
+                    new_row.extend_from_slice(&row[c + 1..]);
+                    next_prior.push(new_row);
+                }
+            }
+            let mut next_tys = Vec::with_capacity(tys.len() - 1 + case.fields.len());
+            next_tys.extend_from_slice(&tys[..c]);
+            next_tys.extend(case.fields.iter().map(|(_, t)| t.clone()));
+            next_tys.extend_from_slice(&tys[c + 1..]);
+
+            let mut next_discard = Vec::with_capacity(discard_mask.len() - 1 + case.fields.len());
+            next_discard.extend_from_slice(&discard_mask[..c]);
+            next_discard.extend(std::iter::repeat(discard_mask[c]).take(case.fields.len()));
+            next_discard.extend_from_slice(&discard_mask[c + 1..]);
+
+            if let Some(hit) = self.uncovered_linear(
+                &next_tys,
+                &next_discard,
+                next_prior,
+                next_forced.clone(),
+                depth + 1,
+            ) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
     fn covered(&self, case: &Case<'_>, rows: &[Row<'_>], tail: &[Ty]) -> bool {
         let mut next = Vec::new();
         for row in rows {
@@ -480,6 +755,28 @@ impl<'a> Matrix<'a, '_> {
         self.cases(&remaining[0], &next)
             .iter()
             .all(|c| self.covered(c, &next, &remaining[1..]))
+    }
+}
+
+fn expand_col<'p>(row: &Row<'p>, col: usize, out: &mut Vec<Row<'p>>) {
+    match row[col].map(|p| &p.kind) {
+        Some(Pat::Or(alts)) => {
+            for alt in alts {
+                let mut next = row.clone();
+                next[col] = Some(alt);
+                expand_col(&next, col, out);
+            }
+        }
+        Some(Pat::Binding { subpattern, .. }) => {
+            let mut next = row.clone();
+            next[col] = subpattern.as_deref();
+            expand_col(&next, col, out);
+        }
+        _ => {
+            let mut next = row.clone();
+            next[col] = row[col].filter(|p| !matches!(p.kind, Pat::Wildcard | Pat::Error));
+            out.push(next);
+        }
     }
 }
 

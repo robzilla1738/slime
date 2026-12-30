@@ -237,6 +237,24 @@ fn l05_defer_and_errdefer_on_early_exits_and_partial_init() {
     for (name, body) in fail_cases {
         assert_err_code(name, &format!("{PRELUDE}\n{body}\n"), "E_LINEAR_UNCONSUMED");
     }
+
+    // Moving a `@linear` local in the body after `defer`/`errdefer` already owns cleanup must fail `E0407`.
+    for (name, body) in [
+        (
+            "defer_double_consume_normal_exit",
+            "fn f() -> i64 { let tx = make_tx(1); defer { let _ = tx.rollback() }; tx.commit_or_zero() }",
+        ),
+        (
+            "errdefer_double_consume_err_exit",
+            "fn f(flag: bool) -> Result<i64, i32> { let tx = make_tx(1); errdefer { let _ = tx.rollback() }; if flag { let _ = tx.commit_or_zero(); return Err(1) }; Ok(tx.commit_or_zero()) }",
+        ),
+        (
+            "defer_double_consume_early_return",
+            "fn f(flag: bool) -> i64 { let tx = make_tx(1); defer { let _ = tx.rollback() }; if flag { return tx.commit_or_zero() }; 0 }",
+        ),
+    ] {
+        assert_err_code(name, &format!("{PRELUDE}\n{body}\n"), "E0407");
+    }
 }
 
 #[test]

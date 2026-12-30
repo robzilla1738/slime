@@ -136,7 +136,7 @@ fn run_branches(mode: i32, mut log: Vec<i32>) -> Result<i32, E> {
         let _ = close_resource(mut log, 1, mode == 4)
     }
     errdefer {
-        let _ = close_resource(mut log, 2, mode == 5)
+        let _ = close_resource(mut log, 2, mode == 5 || mode == 6)
     }
     if mode == 1 {
         return Ok(10 + b1.len().to_i32())
@@ -145,7 +145,7 @@ fn run_branches(mode: i32, mut log: Vec<i32>) -> Result<i32, E> {
     defer {
         let _ = close_resource(mut log, 3, mode == 4)
     }
-    if mode == 2 {
+    if mode == 2 || mode == 6 {
         return Err(E.Fail)
     }
     let _ = step(mode == 3)?
@@ -175,6 +175,7 @@ pub fn check_mode(mode: i32) -> i32 {
     // mode 3: `?` error -> defer 3, errdefer 2, defer 1 -> -1000 + 321 = -679
     // mode 4: failing defer cleanup still runs remaining cleanups (3, 1) -> 20031
     // mode 5: failing errdefer cleanup does not run on fallthrough -> 20031
+    // mode 6: failing errdefer cleanup on Err exit still runs outer defer (3, 2, 1) -> -679
     for (mode, expected) in [
         (0, 20031),
         (1, 10001),
@@ -182,6 +183,7 @@ pub fn check_mode(mode: i32) -> i32 {
         (3, -679),
         (4, 20031),
         (5, 20031),
+        (6, -679),
     ] {
         let before = (
             vm.alloc_count,
@@ -204,4 +206,111 @@ pub fn check_mode(mode: i32) -> i32 {
         assert_eq!(va, vd, "mode {mode} vm alloc/drop mismatch: {va} vs {vd}");
         assert_eq!(ja, jd, "mode {mode} jit alloc/drop mismatch: {ja} vs {jd}");
     }
+}
+
+#[test]
+fn borrow_mode_from_drops_source_error_once_without_leak_or_double_drop() {
+    let src = r#"
+trait From<T> { fn from(val: T) -> Self }
+
+struct SrcErr {
+    msg: String,
+    code: i32,
+}
+
+struct DstErr {
+    len: i32,
+    code: i32,
+}
+
+impl From<SrcErr> for DstErr {
+    fn from(val: SrcErr) -> DstErr {
+        DstErr { len: val.msg.len().to_i32(), code: val.code }
+    }
+}
+
+fn fail_src(fail: bool) -> Result<i32, SrcErr> {
+    if fail { Err(SrcErr { msg: String.from("hello"), code: 9 }) } else { Ok(7) }
+}
+
+fn propagate(fail: bool) -> Result<i32, DstErr> {
+    let v = fail_src(fail)?
+    Ok(v)
+}
+
+pub fn run(fail: bool) -> i32 {
+    match propagate(fail) {
+        Ok(v) => v,
+        Err(e) => e.code * 10 + e.len,
+    }
+}
+"#;
+    let m = prepare("l05_borrow_from", src);
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("JIT");
+    for (fail, expected) in [(false, 7), (true, 95)] {
+        let before = (
+            vm.alloc_count,
+            vm.drop_count,
+            jit.alloc_count(),
+            jit.drop_count(),
+        );
+        assert_eq!(
+            vm.call_by_name("run", vec![Value::Bool(fail)]).expect("vm"),
+            Value::I32(expected),
+            "vm fail={fail}"
+        );
+        assert_eq!(
+            jit.call_by_name("run", vec![Value::Bool(fail)]).expect("jit"),
+            Value::I32(expected),
+            "jit fail={fail}"
+        );
+        let (va, vd, ja, jd) = (
+            vm.alloc_count - before.0,
+            vm.drop_count - before.1,
+            jit.alloc_count() - before.2,
+            jit.drop_count() - before.3,
+        );
+        if !fail {
+            assert_eq!((va, vd, ja, jd), (0, 0, 0, 0), "ok path must not allocate");
+        } else {
+            assert_eq!(va, vd, "vm leak/double-drop: {va} vs {vd}");
+            assert_eq!(ja, jd, "jit leak/double-drop: {ja} vs {jd}");
+        }
+    }
+}
+
+#[test]
+fn defer_runs_on_break_and_continue_in_lifo_order() {
+    let src = r#"
+pub fn run() -> i32 {
+    let mut log: Vec<i32> = Vec.new()
+    let mut i = 0
+    while i < 3 {
+        i = i + 1
+        defer { log.push(i * 10) }
+        if i == 1 {
+            defer { log.push(1) }
+            continue
+        }
+        if i == 2 {
+            defer { log.push(2) }
+            break
+        }
+    }
+    let mut out = 0
+    for x in log {
+        out = out * 100 + x
+    }
+    out
+}
+"#;
+    let m = prepare("l05_loop_defer", src);
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("JIT");
+    // iter 1: continue runs inner defer (1), then outer defer (10)
+    // iter 2: break runs inner defer (2), then outer defer (20)
+    let expected = 1_10_02_20;
+    assert_eq!(vm.call_by_name("run", vec![]).expect("vm"), Value::I32(expected));
+    assert_eq!(jit.call_by_name("run", vec![]).expect("jit"), Value::I32(expected));
 }

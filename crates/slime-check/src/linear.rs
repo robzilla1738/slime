@@ -11,8 +11,8 @@ use crate::HirIdMap;
 use slime_diagnostics::{Diagnostic, DiagnosticBag, Span};
 use slime_hir::{
     DefId, HirBlock, HirEnumPatPayload, HirExpr, HirExprKind, HirFn, HirId,
-    HirModule, HirPattern, HirPatternKind, HirStmt, HirStmtKind, HirTest, HirType, HirVariantKind,
-    LocalId, Resolution,
+    HirModule, HirPattern, HirPatternKind, HirStmt, HirStmtKind, HirTest, HirType, LocalId,
+    Resolution,
 };
 use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, ParamMode};
 
@@ -20,34 +20,46 @@ use crate::checker::{resolve_hir_type, FnSigInfo};
 use super::linear_state::*;
 use crate::ty::{subst_ty, Ty, TypeCtx};
 
-struct LinearChecker<'a> {
+struct LinearChecker<'a, 'b> {
     hir: &'a HirModule,
     local_types: &'a HashMap<LocalId, Ty>,
     expr_types: &'a HirIdMap<Ty>,
     fn_sigs: &'a HashMap<DefId, FnSigInfo>,
     call_type_args: &'a HirIdMap<Vec<Ty>>,
     tctx: &'a TypeCtx,
+    pointer_width: slime_hir::PointerWidth,
     diagnostics: &'a mut DiagnosticBag,
     loops: Vec<LoopFrame>,
+    cleanup_scopes: Vec<CleanupScope<'b>>,
+    pending_linear_temps: Vec<Span>,
+    in_cleanup: bool,
+    ret_is_fallible: bool,
     reported: HashSet<(LocalId, Span)>,
     reported_msgs: HashSet<(Span, String)>,
     closure_outer_locals: Option<HashSet<LocalId>>,
     borrowed_linear_params: HashSet<LocalId>,
 }
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn check_fn(
+    pub(crate) fn check_fn(
     hir: &HirModule,
     local_types: &HashMap<LocalId, Ty>,
     expr_types: &HirIdMap<Ty>,
     fn_sigs: &HashMap<DefId, FnSigInfo>,
     call_type_args: &HirIdMap<Vec<Ty>>,
     tctx: &TypeCtx,
+    pointer_width: slime_hir::PointerWidth,
     f: &HirFn,
     diagnostics: &mut DiagnosticBag,
 ) {
     let Some(ref body) = f.body else {
         return;
     };
+    let ret_is_fallible = f.ret.as_ref().is_some_and(|r| {
+        matches!(
+            tctx.zonk(&resolve_hir_type(hir, r), true),
+            Ty::Result(..) | Ty::Option(_)
+        )
+    });
     let mut lc = LinearChecker {
         hir,
         local_types,
@@ -55,8 +67,13 @@ pub(crate) fn check_fn(
         fn_sigs,
         call_type_args,
         tctx,
+        pointer_width,
         diagnostics,
         loops: Vec::new(),
+        cleanup_scopes: Vec::new(),
+        pending_linear_temps: Vec::new(),
+        in_cleanup: false,
+        ret_is_fallible,
         reported: HashSet::new(),
         reported_msgs: HashSet::new(),
         closure_outer_locals: None,
@@ -86,6 +103,7 @@ pub(crate) fn check_test(
     fn_sigs: &HashMap<DefId, FnSigInfo>,
     call_type_args: &HirIdMap<Vec<Ty>>,
     tctx: &TypeCtx,
+    pointer_width: slime_hir::PointerWidth,
     t: &HirTest,
     diagnostics: &mut DiagnosticBag,
 ) {
@@ -96,8 +114,13 @@ pub(crate) fn check_test(
         fn_sigs,
         call_type_args,
         tctx,
+        pointer_width,
         diagnostics,
         loops: Vec::new(),
+        cleanup_scopes: Vec::new(),
+        pending_linear_temps: Vec::new(),
+        in_cleanup: false,
+        ret_is_fallible: true,
         reported: HashSet::new(),
         reported_msgs: HashSet::new(),
         closure_outer_locals: None,
@@ -110,7 +133,7 @@ pub(crate) fn check_test(
     }
 }
 
-impl<'a> LinearChecker<'a> {
+impl<'a, 'b> LinearChecker<'a, 'b> {
     fn zonk_ty(&self, ty: &Ty) -> Ty {
         self.tctx.zonk(ty, true)
     }
@@ -149,7 +172,7 @@ impl<'a> LinearChecker<'a> {
         );
     }
 
-    fn check_discard(&mut self, expr: &HirExpr, flow: &mut Flow, msg: &str) {
+    fn check_discard(&mut self, expr: &'b HirExpr, flow: &mut Flow, msg: &str) {
         if self.check_expr(expr, flow, UseMode::Discard) {
             self.err_unconsumed(
                 msg,
@@ -214,9 +237,62 @@ impl<'a> LinearChecker<'a> {
         }
     }
 
-    fn check_block(&mut self, block: &HirBlock, flow: &mut Flow, mode: UseMode) -> bool {
+    fn check_cleanup_body(&mut self, body: &'b HirExpr, flow: &mut Flow) {
+        let prev_scopes = std::mem::take(&mut self.cleanup_scopes);
+        let prev_temps = std::mem::take(&mut self.pending_linear_temps);
+        let prev_in_cleanup = std::mem::replace(&mut self.in_cleanup, true);
+        if self.check_expr(body, flow, UseMode::Discard) {
+            self.err_unconsumed(
+                "`defer`/`errdefer` body discards a `@linear` value",
+                body.span,
+                "bind the `@linear` value and consume it inside the cleanup body",
+            );
+        }
+        self.in_cleanup = prev_in_cleanup;
+        self.pending_linear_temps = prev_temps;
+        self.cleanup_scopes = prev_scopes;
+    }
+
+    fn run_cleanups(
+        &mut self,
+        flow: &mut Flow,
+        include_err: bool,
+        min_loop_depth: Option<usize>,
+    ) {
+        let mut bodies = Vec::new();
+        for scope in self.cleanup_scopes.iter_mut().rev() {
+            if min_loop_depth.is_some_and(|d| scope.loop_depth < d) {
+                break;
+            }
+            for item in scope.items.iter_mut().rev() {
+                if include_err || !item.is_err {
+                    item.ran = true;
+                    bodies.push(item.body);
+                }
+            }
+        }
+        for body in bodies {
+            self.check_cleanup_body(body, flow);
+        }
+    }
+
+    fn check_pending_temps(&mut self, reason: &str) {
+        let pending = self.pending_linear_temps.clone();
+        for tmp_span in pending {
+            self.err_unconsumed(
+                format!("partially initialized `@linear` value is leaked when {reason}"),
+                tmp_span,
+                "evaluate fallible `?` or returning expressions before constructing or passing `@linear` values",
+            );
+        }
+    }
+
+    fn check_block(&mut self, block: &'b HirBlock, flow: &mut Flow, mode: UseMode) -> bool {
         let mut scope_locals = Vec::new();
-        let mut defer_bodies = Vec::new();
+        self.cleanup_scopes.push(CleanupScope {
+            loop_depth: self.loops.len(),
+            items: Vec::new(),
+        });
         for stmt in &block.stmts {
             if !flow.reachable {
                 break;
@@ -224,12 +300,15 @@ impl<'a> LinearChecker<'a> {
             match &stmt.kind {
                 HirStmtKind::Let { pattern, .. } => collect_pat_locals(pattern, &mut scope_locals),
                 HirStmtKind::Defer { body } => {
-                    defer_bodies.push(body);
+                    if let Some(scope) = self.cleanup_scopes.last_mut() {
+                        scope.items.push(CleanupItem { is_err: false, body, ran: false });
+                    }
                     continue;
                 }
                 HirStmtKind::ErrDefer { body } => {
-                    let mut err_flow = flow.clone();
-                    let _ = self.check_expr(body, &mut err_flow, UseMode::Discard);
+                    if let Some(scope) = self.cleanup_scopes.last_mut() {
+                        scope.items.push(CleanupItem { is_err: true, body, ran: false });
+                    }
                     continue;
                 }
                 _ => {}
@@ -245,9 +324,15 @@ impl<'a> LinearChecker<'a> {
         } else {
             false
         };
+        let scope = self.cleanup_scopes.pop().expect("cleanup scope");
         if flow.reachable {
-            for body in defer_bodies.into_iter().rev() {
-                let _ = self.check_expr(body, flow, UseMode::Discard);
+            for item in scope.items.into_iter().rev() {
+                if !item.is_err {
+                    self.check_cleanup_body(item.body, flow);
+                } else if !item.ran {
+                    let mut err_flow = flow.clone();
+                    self.check_cleanup_body(item.body, &mut err_flow);
+                }
             }
             for lid in scope_locals {
                 match flow.state(lid) {
@@ -258,11 +343,20 @@ impl<'a> LinearChecker<'a> {
                     ValState::Consumed => {}
                 }
             }
+        } else {
+            // Still catch `@linear` values created and leaked inside unreachable-exit errdefers
+            // registered before the exit if nothing executed them.
+            for item in scope.items.into_iter().rev() {
+                if item.is_err && !item.ran {
+                    let mut err_flow = Flow::new();
+                    self.check_cleanup_body(item.body, &mut err_flow);
+                }
+            }
         }
         produced
     }
 
-    fn check_stmt(&mut self, stmt: &HirStmt, flow: &mut Flow) {
+    fn check_stmt(&mut self, stmt: &'b HirStmt, flow: &mut Flow) {
         match &stmt.kind {
             HirStmtKind::Let {
                 pattern,
@@ -277,6 +371,19 @@ impl<'a> LinearChecker<'a> {
                     .map(|t| self.lower_ty(t))
                     .unwrap_or_else(|| self.expr_ty(init.id));
                 if let Some(fallback) = else_branch {
+                    if let Some(rem_ty) = crate::exhaust::complement_discards_linear(
+                        self.hir,
+                        &final_ty,
+                        pattern,
+                        self.pointer_width,
+                        &|t| self.lower_ty(t),
+                    ) {
+                        self.err_unconsumed(
+                            format!("`let ... else` discards uncovered `@linear` value of type `{rem_ty}`"),
+                            fallback.span,
+                            "match the remaining variants explicitly and consume them",
+                        );
+                    }
                     let mut fb_flow = flow.clone();
                     let _ = self.check_block(fallback, &mut fb_flow, UseMode::Discard);
                     if fb_flow.reachable {
@@ -408,7 +515,7 @@ impl<'a> LinearChecker<'a> {
             HirPatternKind::EnumShorthand { name, payload } => match payload {
                 HirEnumPatPayload::Unit => {}
                 HirEnumPatPayload::Tuple(elems) => {
-                    if let Some(pts) = self.variant_tuple_types(&resolved, name) {
+                    if let Some(pts) = variant_tuple_types(self.hir, self.tctx, &resolved, name) {
                         for (p, t) in elems.iter().zip(&pts) {
                             self.bind_pattern(p, t, flow, allow_borrow_discard);
                         }
@@ -428,7 +535,7 @@ impl<'a> LinearChecker<'a> {
                 }
             },
             HirPatternKind::TupleStruct { res, fields, .. } => {
-                if let Some(pts) = self.tuple_struct_or_variant_types(&resolved, res) {
+                if let Some(pts) = tuple_struct_or_variant_types(self.hir, self.tctx, &resolved, res) {
                     for (p, t) in fields.iter().zip(&pts) {
                         self.bind_pattern(p, t, flow, allow_borrow_discard);
                     }
@@ -466,7 +573,7 @@ impl<'a> LinearChecker<'a> {
         flow: &mut Flow,
         allow_borrow_discard: bool,
     ) {
-        let Some(field_types) = self.named_fields_for_pat(res, shorthand_name, ty) else {
+        let Some(field_types) = named_fields_for_pat(self.hir, self.tctx, res, shorthand_name, ty) else {
             return;
         };
         let mut seen = HashSet::new();
@@ -499,98 +606,7 @@ impl<'a> LinearChecker<'a> {
         }
     }
 
-    fn named_fields_for_pat(
-        &self,
-        res: &Resolution,
-        shorthand_name: Option<&str>,
-        ty: &Ty,
-    ) -> Option<Vec<(String, Ty)>> {
-        let (did, args) = match ty {
-            Ty::Named(d, a) => (*d, a.as_slice()),
-            _ => return None,
-        };
-        if let Some(s) = self.hir.structs.get(&did) {
-            return Some(
-                s.fields
-                    .iter()
-                    .map(|f| (f.name.clone(), subst_ty(&resolve_hir_type(self.hir, &f.ty), args)))
-                    .collect(),
-            );
-        }
-        let e = self.hir.enums.get(&did)?;
-        let variant = match (res, shorthand_name) {
-            (Resolution::Variant(_, idx), _) => e.variants.get(*idx)?,
-            (_, Some(name)) => e.variants.iter().find(|v| v.name == name)?,
-            _ => return None,
-        };
-        match &variant.kind {
-            HirVariantKind::Struct(fs) => Some(
-                fs.iter()
-                    .map(|f| (f.name.clone(), subst_ty(&resolve_hir_type(self.hir, &f.ty), args)))
-                    .collect(),
-            ),
-            _ => None,
-        }
-    }
-
-    fn variant_tuple_types(&self, ty: &Ty, name: &str) -> Option<Vec<Ty>> {
-        match ty {
-            Ty::Option(inner) if name == "Some" => Some(vec![(**inner).clone()]),
-            Ty::Result(ok, _) if name == "Ok" => Some(vec![(**ok).clone()]),
-            Ty::Result(_, err) if name == "Err" => Some(vec![(**err).clone()]),
-            Ty::Named(did, args) => {
-                let e = self.hir.enums.get(did)?;
-                let v = e.variants.iter().find(|v| v.name == name)?;
-                match &v.kind {
-                    HirVariantKind::Tuple(ts) => Some(
-                        ts.iter()
-                            .map(|t| subst_ty(&resolve_hir_type(self.hir, t), args))
-                            .collect(),
-                    ),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn tuple_struct_or_variant_types(&self, ty: &Ty, res: &Resolution) -> Option<Vec<Ty>> {
-        match (ty, res) {
-            (Ty::Option(inner), Resolution::Builtin(slime_hir::BuiltinSym::Some)) => {
-                Some(vec![(**inner).clone()])
-            }
-            (Ty::Result(ok, _), Resolution::Builtin(slime_hir::BuiltinSym::Ok)) => {
-                Some(vec![(**ok).clone()])
-            }
-            (Ty::Result(_, err), Resolution::Builtin(slime_hir::BuiltinSym::Err)) => {
-                Some(vec![(**err).clone()])
-            }
-            (Ty::Named(did, args), Resolution::Variant(_, vidx)) => {
-                let e = self.hir.enums.get(did)?;
-                let v = e.variants.get(*vidx)?;
-                match &v.kind {
-                    HirVariantKind::Tuple(ts) => Some(
-                        ts.iter()
-                            .map(|t| subst_ty(&resolve_hir_type(self.hir, t), args))
-                            .collect(),
-                    ),
-                    _ => None,
-                }
-            }
-            (Ty::Named(did, args), _) => {
-                let s = self.hir.structs.get(did)?;
-                Some(
-                    s.fields
-                        .iter()
-                        .map(|f| subst_ty(&resolve_hir_type(self.hir, &f.ty), args))
-                        .collect(),
-                )
-            }
-            _ => None,
-        }
-    }
-
-    fn check_spawn_closure(&mut self, body: &HirExpr, flow: &mut Flow) {
+    fn check_spawn_closure(&mut self, body: &'b HirExpr, flow: &mut Flow) {
         // Single-shot `spawn { ... }` takes ownership of any live outer `@linear`
         // locals it mentions (consumed in the outer flow and required to be
         // consumed before the task exits). Borrowed linear params stay forbidden.
@@ -622,16 +638,20 @@ impl<'a> LinearChecker<'a> {
         let prev_outer = self.closure_outer_locals.replace(outer);
         let prev_borrowed = std::mem::take(&mut self.borrowed_linear_params);
         let prev_loops = std::mem::take(&mut self.loops);
+        let prev_cleanups = std::mem::take(&mut self.cleanup_scopes);
+        let prev_temps = std::mem::take(&mut self.pending_linear_temps);
         let _ = self.check_expr(body, &mut cflow, UseMode::Consume);
         if cflow.reachable {
             self.assert_all_consumed(&cflow, body.span, "spawned task exits");
         }
+        self.pending_linear_temps = prev_temps;
+        self.cleanup_scopes = prev_cleanups;
         self.loops = prev_loops;
         self.borrowed_linear_params = prev_borrowed;
         self.closure_outer_locals = prev_outer;
     }
 
-    fn check_expr(&mut self, expr: &HirExpr, flow: &mut Flow, mode: UseMode) -> bool {
+    fn check_expr(&mut self, expr: &'b HirExpr, flow: &mut Flow, mode: UseMode) -> bool {
         let expr_ty = self.expr_ty(expr.id);
         let is_lin = self.is_ty_linear(&expr_ty);
 
@@ -657,6 +677,20 @@ impl<'a> LinearChecker<'a> {
                                     "cannot consume or move out of a borrowed `@linear` parameter",
                                     expr.span,
                                     "mark the parameter `take` to transfer ownership",
+                                );
+                            }
+                            if self.in_cleanup && flow.state(*lid) == ValState::Consumed {
+                                let name = self
+                                    .hir
+                                    .local(*lid)
+                                    .map(|l| l.name.as_str())
+                                    .unwrap_or("value");
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "`@linear` value `{name}` already consumed before `defer`/`errdefer` runs"
+                                    ))
+                                    .with_code("E0407")
+                                    .with_primary(expr.span, "value already consumed on this exit path"),
                                 );
                             }
                             flow.set(*lid, ValState::Consumed);
@@ -700,9 +734,13 @@ impl<'a> LinearChecker<'a> {
                 false
             }
             HirExprKind::Tuple(elems) | HirExprKind::Array(elems) => {
+                let base_temps = self.pending_linear_temps.len();
                 for e in elems {
-                    let _ = self.check_expr(e, flow, UseMode::Consume);
+                    if self.check_expr(e, flow, UseMode::Consume) {
+                        self.pending_linear_temps.push(e.span);
+                    }
                 }
+                self.pending_linear_temps.truncate(base_temps);
                 is_lin
             }
             HirExprKind::ArrayRepeat { value, count, .. } => {
@@ -716,19 +754,28 @@ impl<'a> LinearChecker<'a> {
                 }
             }
             HirExprKind::Range { start, end, .. } => {
+                let base_temps = self.pending_linear_temps.len();
                 if let Some(s) = start {
-                    let _ = self.check_expr(s, flow, UseMode::Consume);
+                    if self.check_expr(s, flow, UseMode::Consume) {
+                        self.pending_linear_temps.push(s.span);
+                    }
                 }
                 if let Some(e) = end {
-                    let _ = self.check_expr(e, flow, UseMode::Consume);
+                    if self.check_expr(e, flow, UseMode::Consume) {
+                        self.pending_linear_temps.push(e.span);
+                    }
                 }
+                self.pending_linear_temps.truncate(base_temps);
                 is_lin
             }
             HirExprKind::StructLit { fields, rest, .. } => {
+                let base_temps = self.pending_linear_temps.len();
                 let mut provided = HashSet::new();
                 for (fname, fval, _) in fields {
                     provided.insert(fname.as_str());
-                    let _ = self.check_expr(fval, flow, UseMode::Consume);
+                    if self.check_expr(fval, flow, UseMode::Consume) {
+                        self.pending_linear_temps.push(fval.span);
+                    }
                 }
                 if let Some(r) = rest {
                     let r_ty = self.expr_ty(r.id);
@@ -753,6 +800,7 @@ impl<'a> LinearChecker<'a> {
                         }
                     }
                 }
+                self.pending_linear_temps.truncate(base_temps);
                 is_lin
             }
             HirExprKind::Field { base, .. } | HirExprKind::FieldProject { base, .. } => {
@@ -802,8 +850,12 @@ impl<'a> LinearChecker<'a> {
             }
             HirExprKind::Try(inner) => {
                 let inner_lin = self.check_expr(inner, flow, UseMode::Consume);
-                // On the early-return error path, every live linear local leaks!
-                self.assert_all_consumed(flow, expr.span, "`?` returns early");
+                // On the early-return error path, active `errdefer` + `defer` cleanups run LIFO;
+                // any remaining live linear local or partially initialized sibling leaks.
+                self.check_pending_temps("`?` returns early");
+                let mut err_flow = flow.clone();
+                self.run_cleanups(&mut err_flow, true, None);
+                self.assert_all_consumed(&err_flow, expr.span, "`?` returns early");
                 if inner_lin && !is_lin {
                     // e.g. `Result<(), Tx>?` propagates `Tx` to caller, not dropped!
                     // Only `Result<Tx, E>?` produces a live linear value for caller.
@@ -816,7 +868,25 @@ impl<'a> LinearChecker<'a> {
                 if let Some(v) = val {
                     let _ = self.check_expr(v, flow, UseMode::Consume);
                 }
-                self.assert_all_consumed(flow, expr.span, "`return` exits the function");
+                self.check_pending_temps("`return` exits the function");
+                let outcome = val
+                    .as_deref()
+                    .and_then(classify_return_expr)
+                    .unwrap_or(if self.ret_is_fallible {
+                        ReturnOutcome::Both
+                    } else {
+                        ReturnOutcome::Ok
+                    });
+                if matches!(outcome, ReturnOutcome::Ok | ReturnOutcome::Both) {
+                    let mut ok_flow = flow.clone();
+                    self.run_cleanups(&mut ok_flow, false, None);
+                    self.assert_all_consumed(&ok_flow, expr.span, "`return` exits the function");
+                }
+                if matches!(outcome, ReturnOutcome::Err | ReturnOutcome::Both) {
+                    let mut err_flow = flow.clone();
+                    self.run_cleanups(&mut err_flow, true, None);
+                    self.assert_all_consumed(&err_flow, expr.span, "`return` exits the function");
+                }
                 flow.reachable = false;
                 false
             }
@@ -824,34 +894,52 @@ impl<'a> LinearChecker<'a> {
                 if let Some(v) = val {
                     let _ = self.check_expr(v, flow, UseMode::Consume);
                 }
-                if let Some(frame) = self.loops.last() {
-                    let locals_to_check: HashSet<LocalId> = flow
-                        .states
-                        .keys()
-                        .copied()
-                        .filter(|lid| !frame.entry_locals.contains(lid))
-                        .collect();
-                    self.assert_locals_consumed(flow, &locals_to_check, expr.span, "`break` exits the loop");
-                    let snap = flow.clone();
+                let cur_depth = self.loops.len();
+                if self.loops.last().is_some() {
+                    let mut exit_flow = flow.clone();
+                    self.run_cleanups(&mut exit_flow, false, Some(cur_depth));
+                    if let Some(frame) = self.loops.last() {
+                        let locals_to_check: HashSet<LocalId> = exit_flow
+                            .states
+                            .keys()
+                            .copied()
+                            .filter(|lid| !frame.entry_locals.contains(lid))
+                            .collect();
+                        self.assert_locals_consumed(
+                            &exit_flow,
+                            &locals_to_check,
+                            expr.span,
+                            "`break` exits the loop",
+                        );
+                    }
                     if let Some(frame) = self.loops.last_mut() {
-                        frame.break_states.push(snap);
+                        frame.break_states.push(exit_flow);
                     }
                 }
                 flow.reachable = false;
                 false
             }
             HirExprKind::Continue => {
-                if let Some(frame) = self.loops.last() {
-                    let locals_to_check: HashSet<LocalId> = flow
-                        .states
-                        .keys()
-                        .copied()
-                        .filter(|lid| !frame.entry_locals.contains(lid))
-                        .collect();
-                    self.assert_locals_consumed(flow, &locals_to_check, expr.span, "`continue` repeats the loop");
-                    let snap = flow.clone();
+                let cur_depth = self.loops.len();
+                if self.loops.last().is_some() {
+                    let mut cont_flow = flow.clone();
+                    self.run_cleanups(&mut cont_flow, false, Some(cur_depth));
+                    if let Some(frame) = self.loops.last() {
+                        let locals_to_check: HashSet<LocalId> = cont_flow
+                            .states
+                            .keys()
+                            .copied()
+                            .filter(|lid| !frame.entry_locals.contains(lid))
+                            .collect();
+                        self.assert_locals_consumed(
+                            &cont_flow,
+                            &locals_to_check,
+                            expr.span,
+                            "`continue` repeats the loop",
+                        );
+                    }
                     if let Some(frame) = self.loops.last_mut() {
-                        frame.continue_states.push(snap);
+                        frame.continue_states.push(cont_flow);
                     }
                 }
                 flow.reachable = false;
@@ -896,11 +984,28 @@ impl<'a> LinearChecker<'a> {
                 let mut joined = base_flow.clone();
                 joined.reachable = false;
                 let mut any_produced = false;
+                let mut prior_unguarded: Vec<&HirPattern> = Vec::new();
                 for arm in arms {
                     let mut arm_flow = base_flow.clone();
                     let mut arm_locals = Vec::new();
                     collect_pat_locals(&arm.pattern, &mut arm_locals);
-                    self.bind_pattern(&arm.pattern, &sc_ty, &mut arm_flow, false);
+                    if let Some(rem_ty) = crate::exhaust::arm_discards_linear(
+                        self.hir,
+                        &sc_ty,
+                        &arm.pattern,
+                        &prior_unguarded,
+                        self.pointer_width,
+                        &|t| self.lower_ty(t),
+                    ) {
+                        self.err_unconsumed(
+                            format!(
+                                "wildcard pattern `_` discards `@linear` value of type `{rem_ty}`"
+                            ),
+                            arm.pattern.span,
+                            "bind the value and consume it explicitly",
+                        );
+                    }
+                    self.bind_pattern(&arm.pattern, &sc_ty, &mut arm_flow, true);
                     let arm_lin_set: HashSet<LocalId> = arm_locals
                         .into_iter()
                         .filter(|l| self.is_local_linear(*l))
@@ -947,6 +1052,9 @@ impl<'a> LinearChecker<'a> {
                             any_produced |= p;
                         }
                         joined.join_from(&arm_flow);
+                    }
+                    if arm.guard.is_none() {
+                        prior_unguarded.push(&arm.pattern);
                     }
                 }
                 *flow = joined;
@@ -1152,7 +1260,8 @@ impl<'a> LinearChecker<'a> {
                         }
                     }
                 }
-                let param_modes = self.callee_param_modes(callee);
+                let param_modes = callee_param_modes(self.fn_sigs, &self.expr_ty(callee.id), callee);
+                let base_temps = self.pending_linear_temps.len();
                 self.check_discard(callee, flow, "callee expression discards a `@linear` value");
                 for (i, arg) in args.iter().enumerate() {
                     let consumes = arg.mode == ArgMode::Take || param_modes.is_take(i);
@@ -1163,6 +1272,9 @@ impl<'a> LinearChecker<'a> {
                         UseMode::Borrow
                     };
                     let tmp_lin = self.check_expr(&arg.value, flow, arg_mode);
+                    if consumes && tmp_lin {
+                        self.pending_linear_temps.push(arg.value.span);
+                    }
                     if !consumes && tmp_lin && arg_lin {
                         self.err_unconsumed(
                             "passing a temporary `@linear` value by borrow drops it after the call",
@@ -1171,6 +1283,7 @@ impl<'a> LinearChecker<'a> {
                         );
                     }
                 }
+                self.pending_linear_temps.truncate(base_temps);
                 is_lin
             }
             HirExprKind::MethodCall {
@@ -1178,8 +1291,9 @@ impl<'a> LinearChecker<'a> {
             } => {
                 let base_ty = self.expr_ty(base.id);
                 let base_lin = self.is_ty_linear(&base_ty);
-                let (recv_mode, param_modes) = self.method_param_modes(&base_ty, method);
+                let (recv_mode, param_modes) = method_param_modes(self.hir, self.fn_sigs, &base_ty, method);
                 let consumes_recv = recv_mode == ParamMode::Take;
+                let base_temps = self.pending_linear_temps.len();
                 let recv_tmp = self.check_expr(
                     base,
                     flow,
@@ -1189,6 +1303,9 @@ impl<'a> LinearChecker<'a> {
                         UseMode::Borrow
                     },
                 );
+                if consumes_recv && recv_tmp {
+                    self.pending_linear_temps.push(base.span);
+                }
                 if !consumes_recv && recv_tmp && base_lin {
                     self.err_unconsumed(
                         format!(
@@ -1222,6 +1339,9 @@ impl<'a> LinearChecker<'a> {
                             UseMode::Borrow
                         },
                     );
+                    if consumes && tmp_lin {
+                        self.pending_linear_temps.push(arg.value.span);
+                    }
                     if !consumes && tmp_lin && arg_lin {
                         self.err_unconsumed(
                             "passing a temporary `@linear` value by borrow drops it after the call",
@@ -1230,6 +1350,7 @@ impl<'a> LinearChecker<'a> {
                         );
                     }
                 }
+                self.pending_linear_temps.truncate(base_temps);
                 is_lin
             }
             HirExprKind::Closure { params, body, .. } => {
@@ -1246,6 +1367,8 @@ impl<'a> LinearChecker<'a> {
                 let prev_outer = self.closure_outer_locals.replace(outer);
                 let prev_borrowed = std::mem::take(&mut self.borrowed_linear_params);
                 let prev_loops = std::mem::take(&mut self.loops);
+                let prev_cleanups = std::mem::take(&mut self.cleanup_scopes);
+                let prev_temps = std::mem::take(&mut self.pending_linear_temps);
                 let mut cflow = Flow::new();
                 for (mode, pat, _) in params {
                     let mut pls = Vec::new();
@@ -1264,6 +1387,8 @@ impl<'a> LinearChecker<'a> {
                 if cflow.reachable {
                     self.assert_all_consumed(&cflow, body.span, "closure exits");
                 }
+                self.pending_linear_temps = prev_temps;
+                self.cleanup_scopes = prev_cleanups;
                 self.loops = prev_loops;
                 self.borrowed_linear_params = prev_borrowed;
                 self.closure_outer_locals = prev_outer;
@@ -1279,17 +1404,27 @@ impl<'a> LinearChecker<'a> {
             HirExprKind::TypeApply { expr: inner, .. } => self.check_expr(inner, flow, mode),
             HirExprKind::EnumShorthand { args, .. } => {
                 if let Some(args) = args {
+                    let base_temps = self.pending_linear_temps.len();
                     for arg in args {
-                        let _ = self.check_expr(&arg.value, flow, UseMode::Consume);
+                        if self.check_expr(&arg.value, flow, UseMode::Consume) {
+                            self.pending_linear_temps.push(arg.value.span);
+                        }
                     }
+                    self.pending_linear_temps.truncate(base_temps);
                 }
                 is_lin
             }
             HirExprKind::MapLit(entries) => {
+                let base_temps = self.pending_linear_temps.len();
                 for (k, v) in entries {
-                    let _ = self.check_expr(k, flow, UseMode::Consume);
-                    let _ = self.check_expr(v, flow, UseMode::Consume);
+                    if self.check_expr(k, flow, UseMode::Consume) {
+                        self.pending_linear_temps.push(k.span);
+                    }
+                    if self.check_expr(v, flow, UseMode::Consume) {
+                        self.pending_linear_temps.push(v.span);
+                    }
                 }
+                self.pending_linear_temps.truncate(base_temps);
                 is_lin
             }
             HirExprKind::Literal(_) | HirExprKind::Path { .. } | HirExprKind::Error => false,
@@ -1314,153 +1449,5 @@ impl<'a> LinearChecker<'a> {
             return false;
         }
         produced && is_lin
-    }
-
-    fn callee_param_modes(&self, callee: &HirExpr) -> ParamModes {
-        match &callee.kind {
-            HirExprKind::Path {
-                res: Resolution::Def(did),
-                ..
-            } => ParamModes::List(
-                self.fn_sigs
-                    .get(did)
-                    .map(|s| s.params.iter().map(|(_, m, _, _, _)| *m).collect())
-                    .unwrap_or_default(),
-            ),
-            HirExprKind::Path {
-                res: Resolution::Builtin(
-                    slime_hir::BuiltinSym::Some
-                    | slime_hir::BuiltinSym::Ok
-                    | slime_hir::BuiltinSym::Err,
-                ),
-                ..
-            }
-            | HirExprKind::Path {
-                res: Resolution::Variant(..),
-                ..
-            } => ParamModes::AllTake,
-            _ => match self.expr_ty(callee.id) {
-                Ty::Fn { params, .. } => {
-                    ParamModes::List(params.iter().map(|(m, _)| *m).collect())
-                }
-                _ => ParamModes::List(Vec::new()),
-            },
-        }
-    }
-
-    fn method_param_modes(&self, base_ty: &Ty, method: &str) -> (ParamMode, ParamModes) {
-        if let Ty::TypeRef(inner) = base_ty {
-            if let Ty::Named(did, _) = inner.as_ref() {
-                if let Some(mid) = self
-                    .hir
-                    .inherent_methods
-                    .get(&(*did, method.to_owned()))
-                    .or_else(|| {
-                        self.hir
-                            .all_trait_impl_methods
-                            .get(&(*did, method.to_owned()))
-                            .and_then(|cs| cs.first().map(|c| &c.fn_id))
-                    })
-                {
-                    if let Some(sig) = self.fn_sigs.get(mid) {
-                        return (
-                            ParamMode::Read,
-                            ParamModes::List(sig.params.iter().map(|(_, m, _, _, _)| *m).collect()),
-                        );
-                    }
-                }
-                if self
-                    .hir
-                    .enums
-                    .get(did)
-                    .is_some_and(|e| e.variants.iter().any(|v| v.name == method))
-                {
-                    return (ParamMode::Read, ParamModes::AllTake);
-                }
-            }
-            return (ParamMode::Read, ParamModes::List(Vec::new()));
-        }
-        if let Ty::Named(did, _) = base_ty {
-            if let Some(mid) = self
-                .hir
-                .inherent_methods
-                .get(&(*did, method.to_owned()))
-                .or_else(|| {
-                    self.hir
-                        .all_trait_impl_methods
-                        .get(&(*did, method.to_owned()))
-                        .and_then(|cs| cs.first().map(|c| &c.fn_id))
-                })
-            {
-                if let Some(sig) = self.fn_sigs.get(mid) {
-                    let recv = sig
-                        .params
-                        .first()
-                        .map(|(_, m, _, _, _)| *m)
-                        .unwrap_or(ParamMode::Read);
-                    let rest = sig.params.iter().skip(1).map(|(_, m, _, _, _)| *m).collect();
-                    return (recv, ParamModes::List(rest));
-                }
-            }
-        }
-        if let Some((sym, _)) = crate::ty::builtin_method_owner(base_ty) {
-            if let Some(mid) = self
-                .hir
-                .builtin_inherent_methods
-                .get(&(sym, method.to_owned()))
-            {
-                if let Some(sig) = self.fn_sigs.get(mid) {
-                    let recv = sig
-                        .params
-                        .first()
-                        .map(|(_, m, _, _, _)| *m)
-                        .unwrap_or(ParamMode::Read);
-                    let rest = sig.params.iter().skip(1).map(|(_, m, _, _, _)| *m).collect();
-                    return (recv, ParamModes::List(rest));
-                }
-            }
-        }
-        if let Ty::BuiltinHandle(hk) = base_ty {
-            if hk.is_consuming_method(method) {
-                return (ParamMode::Take, ParamModes::List(Vec::new()));
-            }
-            let recv = if matches!(
-                (*hk, method),
-                (crate::ty::HandleKind::File, "write" | "sync")
-                    | (crate::ty::HandleKind::TcpStream, "read" | "write" | "shutdown_write")
-                    | (crate::ty::HandleKind::DbConn, "begin_tx" | "set_busy_deadline")
-                    | (
-                        crate::ty::HandleKind::DbStmt,
-                        "bind_i64" | "bind_f64" | "bind_text" | "bind_blob" | "bind_null" | "query" | "exec"
-                    )
-                    | (crate::ty::HandleKind::TlsServerCtx, "rotate")
-                    | (crate::ty::HandleKind::TlsStream, "read" | "write" | "shutdown" | "set_timeout")
-            ) {
-                ParamMode::Mut
-            } else {
-                ParamMode::Read
-            };
-            let arg_modes = match (*hk, method) {
-                (crate::ty::HandleKind::TlsServerCtx, "accept") => {
-                    vec![ParamMode::Take, ParamMode::Read]
-                }
-                (crate::ty::HandleKind::TlsClientCtx, "connect") => {
-                    vec![ParamMode::Take, ParamMode::Read, ParamMode::Read]
-                }
-                _ => Vec::new(),
-            };
-            return (recv, ParamModes::List(arg_modes));
-        }
-        // Built-in container mutating/consuming methods.
-        if matches!(method, "into_table" | "into_columns") {
-            return (ParamMode::Take, ParamModes::List(Vec::new()));
-        }
-        if matches!(method, "push" | "try_push" | "set" | "set_at" | "insert") {
-            return (ParamMode::Mut, ParamModes::AllTake);
-        }
-        if matches!(method, "send" | "try_send_owned" | "send_wait") && matches!(base_ty, Ty::Chan(_)) {
-            return (ParamMode::Read, ParamModes::List(vec![ParamMode::Take]));
-        }
-        (ParamMode::Read, ParamModes::List(Vec::new()))
     }
 }
