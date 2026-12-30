@@ -1943,7 +1943,123 @@ static int publish_archive(const char *temp) {
     return ok;
 }
 
+static int s_live_fd = -1;
+static char s_live_path[sizeof(s_out_path) + sizeof(".live")];
+static size_t s_live_frames_written = 0u;
+static pthread_mutex_t s_shutdown_mu = PTHREAD_MUTEX_INITIALIZER;
+static char s_shutdown_reason[64] = "normal";
+static char s_shutdown_signal[32] = "none";
+static int s_exit_code = 0;
+static uint32_t s_signal_count = 0u;
+static uint32_t s_reload_count = 0u;
+static uint8_t s_shutdown_timed_out = 0u;
+static uint64_t s_shutdown_elapsed_ms = 0u;
+static uint64_t s_shutdown_limit_ms = 0u;
+static uint64_t s_shutdown_completed = 0u;
+static uint64_t s_shutdown_cancelled = 0u;
+static uint8_t s_shutdown_noted = 0u;
+
+static int write_all_fd(int fd, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t done = 0u;
+    while (done < n) {
+        ssize_t w = write(fd, p + done, n - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+static void close_live_archive(int remove_file) {
+    if (s_live_fd >= 0) {
+        close(s_live_fd);
+        s_live_fd = -1;
+    }
+    if (remove_file && s_live_path[0] != '\0') {
+        unlink(s_live_path);
+        s_live_path[0] = '\0';
+    }
+    s_live_frames_written = 0u;
+}
+
+static void append_live_frames_enc(void) {
+    if (s_live_fd < 0 || s_frames_len <= s_live_frames_written) return;
+    while (s_live_frames_written < s_frames_len) {
+        rec_frame_t *fr = &s_frames[s_live_frames_written];
+        uint8_t fhdr[22];
+        put_u32_le(fhdr, (uint32_t)fr->len);
+        put_u64_le(fhdr + 4, fr->seq);
+        put_u16_le(fhdr + 12, fr->kind);
+        uint64_t csum = fnv1a64(fhdr + 4, 10);
+        csum = fnv1a64_update(csum, (const uint8_t *)fr->json, fr->len);
+        put_u64_le(fhdr + 14, csum);
+        if (write_all_fd(s_live_fd, fhdr, sizeof(fhdr)) != 0 ||
+            write_all_fd(s_live_fd, fr->json, fr->len) != 0) {
+            close_live_archive(0);
+            return;
+        }
+        s_live_frames_written++;
+    }
+}
+
+static void init_live_archive_locked(void) {
+    close_live_archive(0);
+    s_live_path[0] = '\0';
+    if (s_rec_mode != 2 || s_retention_enabled) return;
+    struct stat st;
+    if (lstat(s_out_path, &st) == 0 && !S_ISREG(st.st_mode)) return;
+    /* Write crash-readable checkpoint to <out>.live so SIGKILL never leaves
+     * zero trace while preserving atomic non-clobbering publish of <out>. */
+    int lp = snprintf(s_live_path, sizeof(s_live_path), "%s.live", s_out_path);
+    if (lp <= 0 || (size_t)lp >= sizeof(s_live_path)) {
+        s_live_path[0] = '\0';
+        return;
+    }
+
+    json_buf header = {0}, *hmem = &header;
+    json_format(hmem,
+        "{\"abi_version\":\"0.0.7-v1\",\"build_options\":\"record\",\"capability_grants\":[],"
+        "\"cancelled_tasks\":0,\"complete\":false,\"compiler_version\":\"" SLIME_COMPILER_VERSION "\","
+        "\"completed_tasks\":0,\"dropped_bytes\":0,\"dropped_events\":0,"
+        "\"excluded_requests\":0,\"exit_code\":137,\"fidelity\":\"exact\",\"format_version\":2,"
+        "\"handle_abi\":\"u64((generation_u32 << 32) | slot_u32)\",\"handler_fn\":\"main\","
+        "\"incomplete_reason\":\"unclean_exit_or_killed\","
+        "\"package_sha256\":\"\",\"policy\":{\"mode\":\"all\"},"
+        "\"provider_id\":\"native_sqlite_v1\",\"readonly_digests\":{},\"redacted_fields\":[],"
+        "\"reload_count\":0,\"schema_id\":\"native_v1\",\"schema_version\":1,\"seed\":0,"
+        "\"shutdown_elapsed_ms\":0,\"shutdown_limit_ms\":0,\"shutdown_reason\":\"unclean_exit_or_killed\","
+        "\"shutdown_signal\":\"none\",\"shutdown_timed_out\":false,\"signal_count\":0,"
+        "\"source_sha256\":\"\"}");
+    char *hdr = json_finish(hmem);
+    size_t hlen = hmem->len;
+    if (!hdr || hlen > UINT32_MAX) { free(hdr); s_live_path[0] = '\0'; return; }
+
+    char temp[sizeof(s_live_path) + sizeof(".tmp.XXXXXX")];
+    snprintf(temp, sizeof(temp), "%s.tmp.XXXXXX", s_live_path);
+    int fd = mkstemp(temp);
+    if (fd < 0) { free(hdr); s_live_path[0] = '\0'; return; }
+    uint8_t prefix[20];
+    memcpy(prefix, "SLMRUN02", 8);
+    put_u32_le(prefix + 8, (uint32_t)hlen);
+    put_u64_le(prefix + 12, fnv1a64((const uint8_t *)hdr, hlen));
+    int ok = (write_all_fd(fd, prefix, sizeof(prefix)) == 0 &&
+              write_all_fd(fd, hdr, hlen) == 0);
+    free(hdr);
+    if (!ok || rename(temp, s_live_path) != 0) {
+        close(fd);
+        unlink(temp);
+        s_live_path[0] = '\0';
+        return;
+    }
+    s_live_fd = fd;
+    s_live_frames_written = 0u;
+}
+
 static void flush_archive_locked(void) {
+    close_live_archive(0);
     if (s_rec_flushed || !s_rec_enabled) return;
     s_rec_flushed = 1;
     if (s_rec_mode == 1 && !s_rec_failed) return;
@@ -1955,6 +2071,27 @@ static void flush_archive_locked(void) {
             if (s_rec_complete) strcpy(s_incomplete_reason, "incomplete_http_pipeline");
             s_rec_complete = 0;
         }
+    }
+    pthread_mutex_lock(&s_shutdown_mu);
+    char sh_reason[sizeof(s_shutdown_reason)];
+    char sh_signal[sizeof(s_shutdown_signal)];
+    memcpy(sh_reason, s_shutdown_reason, sizeof(sh_reason));
+    memcpy(sh_signal, s_shutdown_signal, sizeof(sh_signal));
+    int sh_exit_code = s_exit_code;
+    uint32_t sh_sig_count = s_signal_count;
+    uint32_t sh_reload_count = s_reload_count;
+    uint8_t sh_timed_out = s_shutdown_timed_out;
+    uint64_t sh_elapsed_ms = s_shutdown_elapsed_ms;
+    uint64_t sh_limit_ms = s_shutdown_limit_ms;
+    uint64_t sh_completed = s_shutdown_completed;
+    uint64_t sh_cancelled = s_shutdown_cancelled;
+    pthread_mutex_unlock(&s_shutdown_mu);
+
+    if (sh_timed_out || strstr(sh_reason, "_twice") != NULL) {
+        if (s_rec_complete) {
+            snprintf(s_incomplete_reason, sizeof(s_incomplete_reason), "%s", sh_reason);
+        }
+        s_rec_complete = 0;
     }
 
     /* A short write at a frame boundary could otherwise look complete. */
@@ -1989,9 +2126,26 @@ static void flush_archive_locked(void) {
         if (i > 0u) json_char(hmem, ',');
         json_escape_append(hmem, s_redacted_fields[i], strlen(s_redacted_fields[i]));
     }
-    json_text(hmem, "],\"schema_id\":\"");
+    json_format(hmem,
+        "],\"cancelled_tasks\":%llu,\"completed_tasks\":%llu,"
+        "\"exit_code\":%d,\"reload_count\":%u,\"schema_id\":\"",
+        (unsigned long long)sh_cancelled,
+        (unsigned long long)sh_completed,
+        sh_exit_code,
+        (unsigned)sh_reload_count);
     json_text(hmem, s_saw_http ? "native_http_sql_v1" : "native_v1");
-    json_text(hmem, "\",\"schema_version\":1,\"seed\":0,\"source_sha256\":\"\"}");
+    json_format(hmem,
+        "\",\"schema_version\":1,\"seed\":0,"
+        "\"shutdown_elapsed_ms\":%llu,\"shutdown_limit_ms\":%llu,\"shutdown_reason\":",
+        (unsigned long long)sh_elapsed_ms,
+        (unsigned long long)sh_limit_ms);
+    json_escape_append(hmem, sh_reason, strlen(sh_reason));
+    json_text(hmem, ",\"shutdown_signal\":");
+    json_escape_append(hmem, sh_signal, strlen(sh_signal));
+    json_format(hmem,
+        ",\"shutdown_timed_out\":%s,\"signal_count\":%u,\"source_sha256\":\"\"}",
+        sh_timed_out ? "true" : "false",
+        (unsigned)sh_sig_count);
     char *hdr = json_finish(hmem);
     size_t hlen = hmem->len;
     if (!hdr || hlen > UINT32_MAX) { free(hdr); return; }
@@ -2039,6 +2193,9 @@ static void flush_archive_locked(void) {
         unlink(temp);
         fputs(!s_retention_enabled ? "slime: cannot publish recording\n"
             : "slime: cannot retain recording, check max_retained and fresh .slimerun path\n", stderr);
+    } else if (s_live_path[0] != '\0') {
+        unlink(s_live_path);
+        s_live_path[0] = '\0';
     }
 }
 
@@ -2402,6 +2559,7 @@ static void enc_process_slab(const rec_slab_t *s) {
         }
         pos += total;
     }
+    append_live_frames_enc();
 }
 
 static void *encoder_main(void *arg) {
@@ -2549,6 +2707,7 @@ static void on_exit_flush(void) {
     s_q_queued_bytes = 0u;
     s_q_woken = 0;
     s_rec_enabled = 0;
+    close_live_archive(0);
     pthread_mutex_unlock(&s_life_mu);
 }
 
@@ -2557,7 +2716,48 @@ static void register_atexit_once(void) {
 }
 
 void slime_runtime_record_note_exit(int code) {
-    if (code != 0) atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
+    pthread_mutex_lock(&s_shutdown_mu);
+    s_exit_code = code;
+    if (code != 0) {
+        atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
+        if (!s_shutdown_noted) {
+            strcpy(s_shutdown_reason, "exit_nonzero");
+        }
+    }
+    pthread_mutex_unlock(&s_shutdown_mu);
+}
+
+void slime_runtime_record_note_lifecycle(
+    const char *reason,
+    const char *signal,
+    int exit_code,
+    uint32_t signal_count,
+    uint32_t reload_count,
+    int timed_out,
+    uint64_t elapsed_ms,
+    uint64_t limit_ms,
+    uint64_t completed_tasks,
+    uint64_t cancelled_tasks) {
+    pthread_mutex_lock(&s_shutdown_mu);
+    if (reason && reason[0] != '\0') {
+        snprintf(s_shutdown_reason, sizeof(s_shutdown_reason), "%s", reason);
+    }
+    if (signal && signal[0] != '\0') {
+        snprintf(s_shutdown_signal, sizeof(s_shutdown_signal), "%s", signal);
+    }
+    s_exit_code = exit_code;
+    s_signal_count = signal_count;
+    s_reload_count = reload_count;
+    s_shutdown_timed_out = timed_out ? 1u : 0u;
+    s_shutdown_elapsed_ms = elapsed_ms;
+    s_shutdown_limit_ms = limit_ms;
+    s_shutdown_completed = completed_tasks;
+    s_shutdown_cancelled = cancelled_tasks;
+    s_shutdown_noted = 1u;
+    pthread_mutex_unlock(&s_shutdown_mu);
+    if (timed_out || (reason && strstr(reason, "_twice") != NULL)) {
+        atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
+    }
 }
 
 void slime_runtime_record_finish(int failed) {
@@ -2650,6 +2850,19 @@ void slime_runtime_record_init(int argc, char **argv) {
     s_rec_dropped_bytes = 0u;
     s_rec_bytes = 0u;
     s_incomplete_reason[0] = '\0';
+    pthread_mutex_lock(&s_shutdown_mu);
+    strcpy(s_shutdown_reason, "normal");
+    strcpy(s_shutdown_signal, "none");
+    s_exit_code = 0;
+    s_signal_count = 0u;
+    s_reload_count = 0u;
+    s_shutdown_timed_out = 0u;
+    s_shutdown_elapsed_ms = 0u;
+    s_shutdown_limit_ms = 0u;
+    s_shutdown_completed = 0u;
+    s_shutdown_cancelled = 0u;
+    s_shutdown_noted = 0u;
+    pthread_mutex_unlock(&s_shutdown_mu);
     s_active_requests = 0;
     sync_active_requests_locked();
     s_sole_request = NULL;
@@ -2670,7 +2883,9 @@ void slime_runtime_record_init(int argc, char **argv) {
     s_q_flush_req = s_q_flush_done = 0u;
     s_q_active = 1;
     atomic_fetch_add_explicit(&s_q_epoch, 1u, memory_order_release);
+    init_live_archive_locked();
     if (pthread_create(&s_enc_thread, NULL, encoder_main, NULL) != 0) {
+        close_live_archive(1);
         s_q_active = 0;
         pthread_mutex_unlock(&s_q_mu);
         pthread_mutex_lock(&s_pub_mu);

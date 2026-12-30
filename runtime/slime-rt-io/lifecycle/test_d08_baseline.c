@@ -167,8 +167,13 @@ static int file_contains(const char *path, const char *needle) {
     char buf[8192];
     size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
     fclose(fp);
+    if (n <= 20u) return 0;
     buf[n] = '\0';
-    return strstr(buf, needle) != NULL;
+    size_t nlen = strlen(needle);
+    for (size_t i = 20u; i + nlen <= n; i++) {
+        if (memcmp(buf + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
 }
 
 static int test_recording_survives_sigkill_and_names_reason(void) {
@@ -203,11 +208,15 @@ static int test_recording_survives_sigkill_and_names_reason(void) {
     int st = 0;
     waitpid(pid, &st, 0);
     struct stat sb;
-    if (stat(path_kill, &sb) != 0 || sb.st_size < 20) {
+    char live_kill[sizeof(path_kill) + 8];
+    snprintf(live_kill, sizeof(live_kill), "%s.live", path_kill);
+    if ((stat(path_kill, &sb) != 0 || sb.st_size < 20) &&
+        (stat(live_kill, &sb) != 0 || sb.st_size < 20)) {
         printf("FAIL recording_survives_sigkill: missing or empty file\n");
         ok = 0;
     }
     unlink(path_kill);
+    unlink(live_kill);
 
     char path_term[] = "/tmp/d08_term_XXXXXX.slimerun";
     fd = mkstemps(path_term, 9);

@@ -1,17 +1,24 @@
 /*
- * Generic C11 Process capability bridge (argv, env, graceful SIGINT/SIGTERM, exit).
- * Zero application policy and zero dependencies on Fs, Net, Store, TLS, or Recorder.
+ * Generic C11 Process capability bridge (argv, env, typed lifecycle signals,
+ * bounded shutdown state, scoped child processes, exit).
+ * Zero application policy and zero dependencies on Fs, Net, Store, TLS, or
+ * Recorder (unless SLIME_STORE_RECORDING is enabled by the build).
  */
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
 #elif defined(__linux__)
 #define _GNU_SOURCE 1
-#else
+#elif !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "lifecycle/slime_lifecycle.h"
+#ifdef SLIME_HAS_CHILD_SCOPE
+#include "lifecycle/slime_child_scope.h"
+#include <stdatomic.h>
+#endif
+
 #include <errno.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,12 +36,37 @@
 
 static int s_argc = 0;
 static char **s_argv = NULL;
-static volatile sig_atomic_t s_shutdown_requested = 0;
 
-static void on_shutdown_signal(int sig) {
-    (void)sig;
-    s_shutdown_requested = 1;
+#ifdef SLIME_STORE_RECORDING
+extern void slime_runtime_record_note_exit(int code);
+extern void slime_runtime_record_note_lifecycle(
+    const char *reason,
+    const char *signal,
+    int exit_code,
+    uint32_t signal_count,
+    uint32_t reload_count,
+    int timed_out,
+    uint64_t elapsed_ms,
+    uint64_t limit_ms,
+    uint64_t completed_tasks,
+    uint64_t cancelled_tasks);
+
+static void bridge_record_lifecycle(
+    const char *reason,
+    const char *signal,
+    int32_t exit_code,
+    uint32_t signal_count,
+    uint32_t reload_count,
+    uint8_t timed_out,
+    uint64_t elapsed_ms,
+    uint64_t limit_ms,
+    uint64_t completed_tasks,
+    uint64_t cancelled_tasks) {
+    slime_runtime_record_note_lifecycle(
+        reason, signal, (int)exit_code, signal_count, reload_count,
+        (int)timed_out, elapsed_ms, limit_ms, completed_tasks, cancelled_tasks);
 }
+#endif
 
 #if defined(_WIN32)
 static void win_parse_utf8_args(void) {
@@ -123,47 +155,103 @@ uint32_t slime_cap_process_env(
     return 0u;
 }
 
-#if defined(_WIN32)
-static BOOL WINAPI on_console_ctrl(DWORD type) {
-    switch (type) {
-    case CTRL_C_EVENT:
-    case CTRL_BREAK_EVENT:
-    case CTRL_CLOSE_EVENT:
-    case CTRL_SHUTDOWN_EVENT:
-        s_shutdown_requested = 1;
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
+void slime_cap_process_install_signals(uint32_t opts) {
+#ifdef SLIME_STORE_RECORDING
+    slime_lifecycle_set_record_hook(bridge_record_lifecycle);
 #endif
+    (void)slime_lifecycle_install(opts);
+}
 
 void slime_cap_process_install_shutdown_signals(void) {
-#if defined(_WIN32)
-    (void)signal(SIGINT, on_shutdown_signal);
-    (void)signal(SIGTERM, on_shutdown_signal);
-    (void)SetConsoleCtrlHandler(on_console_ctrl, TRUE);
-#else
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_shutdown_signal;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    (void)sigaction(SIGINT, &sa, NULL);
-    (void)sigaction(SIGTERM, &sa, NULL);
-#endif
+    slime_cap_process_install_signals(0u);
 }
 
 uint8_t slime_cap_process_shutdown_requested(void) {
-    return s_shutdown_requested ? 1u : 0u;
+    uint8_t req = slime_lifecycle_shutdown_requested();
+#ifdef SLIME_STORE_RECORDING
+    if (req) {
+        slime_shutdown_report_t rep;
+        slime_lifecycle_snapshot(&rep, 0);
+        slime_runtime_record_note_lifecycle(
+            slime_lifecycle_reason_name(rep.reason),
+            slime_lifecycle_signal_name(rep.signal),
+            (int)rep.exit_code,
+            rep.signal_count,
+            rep.reload_count,
+            (int)rep.timed_out,
+            rep.elapsed_ns / 1000000ULL,
+            rep.limit_ns / 1000000ULL,
+            rep.completed_tasks,
+            rep.cancelled_tasks);
+    }
+#endif
+    return req;
 }
 
-#ifdef SLIME_STORE_RECORDING
-extern void slime_runtime_record_note_exit(int code);
-#endif
+uint32_t slime_cap_process_poll_signal(void) {
+    return slime_lifecycle_poll_signal();
+}
+
+uint32_t slime_cap_process_wait_signal(uint64_t timeout_ms) {
+    return slime_lifecycle_wait_signal(timeout_ms);
+}
+
+uint32_t slime_cap_process_signal_count(uint32_t sig) {
+    return slime_lifecycle_signal_count(sig);
+}
+
+uint32_t slime_cap_process_shutdown_count(void) {
+    return slime_lifecycle_shutdown_count();
+}
+
+uint8_t slime_cap_process_shutdown_escalated(void) {
+    return slime_lifecycle_shutdown_escalated();
+}
+
+uint32_t slime_cap_process_shutdown_reason(void) {
+    return slime_lifecycle_exit_reason(0u);
+}
+
+uint32_t slime_cap_process_shutdown_phase(void) {
+    return slime_lifecycle_phase();
+}
+
+void slime_cap_process_set_shutdown_phase(uint32_t phase) {
+    slime_lifecycle_set_phase(phase);
+}
+
+void slime_cap_process_mark_stopped(
+    uint32_t reason,
+    int32_t exit_code,
+    uint8_t timed_out,
+    uint64_t completed,
+    uint64_t cancelled) {
+    slime_lifecycle_mark_stopped(reason, exit_code, timed_out, completed, cancelled);
+}
+
+int32_t slime_cap_process_signal_wake_fd(void) {
+    return (int32_t)slime_lifecycle_wake_fd();
+}
 
 void slime_cap_process_exit(int32_t code) {
+    slime_shutdown_report_t rep;
+    slime_lifecycle_snapshot(&rep, 0);
+    if (slime_lifecycle_phase() != SLIME_PHASE_STOPPED) {
+        slime_lifecycle_mark_stopped(
+            rep.reason, code, rep.timed_out, rep.completed_tasks, rep.cancelled_tasks);
+    }
 #ifdef SLIME_STORE_RECORDING
+    slime_runtime_record_note_lifecycle(
+        slime_lifecycle_reason_name(rep.reason),
+        slime_lifecycle_signal_name(rep.signal),
+        (int)code,
+        rep.signal_count,
+        rep.reload_count,
+        (int)rep.timed_out,
+        rep.elapsed_ns / 1000000ULL,
+        rep.limit_ns / 1000000ULL,
+        rep.completed_tasks,
+        rep.cancelled_tasks);
     slime_runtime_record_note_exit((int)code);
 #endif
     exit((int)code);
@@ -288,5 +376,198 @@ uint32_t slime_cap_process_write_bytes(const uint8_t *data, uint64_t len) {
 
 uint32_t slime_cap_process_flush(void) {
     return fflush(stdout) == 0 ? 0 : 8;
+}
+#endif
+
+#ifdef SLIME_HAS_CHILD_SCOPE
+#define SLIME_MAX_CHILD_SCOPES 64u
+
+typedef struct {
+    slime_child_scope_t *scope;
+    uint32_t gen;
+    uint32_t in_flight;
+    uint8_t closing;
+    uint64_t close_grace_ms;
+} scope_slot_t;
+
+static scope_slot_t s_scopes[SLIME_MAX_CHILD_SCOPES];
+static atomic_flag s_scopes_lock = ATOMIC_FLAG_INIT;
+
+static void scopes_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&s_scopes_lock, memory_order_acquire)) {}
+}
+
+static void scopes_unlock(void) {
+    atomic_flag_clear_explicit(&s_scopes_lock, memory_order_release);
+}
+
+static uint64_t pack_scope_h(uint32_t slot, uint32_t gen) {
+    return ((uint64_t)gen << 32) | (uint64_t)slot;
+}
+
+static slime_child_scope_t *acquire_scope(uint64_t h, uint32_t *out_idx) {
+    uint32_t slot = (uint32_t)(h & 0xffffffffu);
+    uint32_t gen = (uint32_t)(h >> 32);
+    if (slot == 0u || slot > SLIME_MAX_CHILD_SCOPES || gen == 0u) return NULL;
+    scopes_lock();
+    scope_slot_t *s = &s_scopes[slot - 1u];
+    if (!s->scope || s->closing || s->gen != gen) {
+        scopes_unlock();
+        return NULL;
+    }
+    s->in_flight++;
+    slime_child_scope_t *sc = s->scope;
+    scopes_unlock();
+    if (out_idx) *out_idx = slot - 1u;
+    return sc;
+}
+
+static void release_scope(uint32_t idx) {
+    slime_child_scope_t *to_free = NULL;
+    uint64_t grace_ms = 0u;
+    scopes_lock();
+    scope_slot_t *s = &s_scopes[idx];
+    if (s->in_flight > 0u) s->in_flight--;
+    if (s->closing && s->in_flight == 0u && s->scope) {
+        to_free = s->scope;
+        grace_ms = s->close_grace_ms;
+        s->scope = NULL;
+        s->closing = 0u;
+        s->close_grace_ms = 0u;
+    }
+    scopes_unlock();
+    if (to_free) slime_child_scope_destroy(to_free, grace_ms);
+}
+
+uint32_t slime_cap_process_child_scope_open(uint64_t *out_h) {
+    if (!out_h) return SLIME_CHILD_ERR_INVALID;
+    *out_h = 0u;
+    scopes_lock();
+    for (uint32_t i = 0u; i < SLIME_MAX_CHILD_SCOPES; i++) {
+        if (!s_scopes[i].scope && !s_scopes[i].closing) {
+            slime_child_scope_t *sc = NULL;
+            uint32_t rc = slime_child_scope_create(&sc);
+            if (rc != SLIME_CHILD_OK) {
+                scopes_unlock();
+                return rc;
+            }
+            uint32_t gen = s_scopes[i].gen + 1u;
+            if (gen == 0u) gen = 1u;
+            s_scopes[i].gen = gen;
+            s_scopes[i].scope = sc;
+            s_scopes[i].in_flight = 0u;
+            s_scopes[i].closing = 0u;
+            *out_h = pack_scope_h(i + 1u, gen);
+            scopes_unlock();
+            return SLIME_CHILD_OK;
+        }
+    }
+    scopes_unlock();
+    return 14u; /* LimitExceeded */
+}
+
+uint32_t slime_cap_process_child_spawn(
+    uint64_t scope_h,
+    const uint8_t *cmd,
+    uint64_t cmd_len,
+    const uint8_t *args_nul,
+    uint64_t args_len,
+    uint64_t *out_child_h) {
+    uint32_t idx = 0u;
+    slime_child_scope_t *sc = acquire_scope(scope_h, &idx);
+    if (!sc || !cmd || cmd_len == 0u || !out_child_h) {
+        if (sc) release_scope(idx);
+        return SLIME_CHILD_ERR_INVALID;
+    }
+    if (memchr(cmd, '\0', (size_t)cmd_len) != NULL || (args_len > 0u && !args_nul)) {
+        release_scope(idx);
+        return SLIME_CHILD_ERR_INVALID;
+    }
+    char *prog = (char *)malloc((size_t)cmd_len + 1u);
+    if (!prog) {
+        release_scope(idx);
+        return SLIME_CHILD_ERR_IO;
+    }
+    memcpy(prog, cmd, (size_t)cmd_len);
+    prog[cmd_len] = '\0';
+
+    size_t argc = 1u;
+    for (uint64_t i = 0u; i < args_len; i++) {
+        if (args_nul[i] == 0u) argc++;
+    }
+    char **argv = (char **)calloc(argc + 2u, sizeof(char *));
+    char *args_copy = args_len > 0u ? (char *)malloc((size_t)args_len + 1u) : NULL;
+    if (!argv || (args_len > 0u && !args_copy)) {
+        free(prog);
+        free(argv);
+        free(args_copy);
+        release_scope(idx);
+        return SLIME_CHILD_ERR_IO;
+    }
+    size_t ai = 0u;
+    argv[ai++] = prog;
+    if (args_len > 0u) {
+        memcpy(args_copy, args_nul, (size_t)args_len);
+        args_copy[args_len] = '\0';
+        size_t pos = 0u;
+        while (pos < (size_t)args_len) {
+            size_t slen = strlen(args_copy + pos);
+            if (slen > 0u || pos + 1u < (size_t)args_len) {
+                argv[ai++] = args_copy + pos;
+            }
+            pos += slen + 1u;
+        }
+    }
+    argv[ai] = NULL;
+    uint32_t rc = slime_child_scope_spawn(sc, argv, NULL, -1, -1, -1, out_child_h);
+    free(prog);
+    free(argv);
+    free(args_copy);
+    release_scope(idx);
+    return rc;
+}
+
+uint32_t slime_cap_process_child_wait(
+    uint64_t scope_h, uint64_t child_h, uint64_t timeout_ms, int32_t *out_code) {
+    uint32_t idx = 0u;
+    slime_child_scope_t *sc = acquire_scope(scope_h, &idx);
+    if (!sc) return SLIME_CHILD_ERR_NOT_FOUND;
+    uint32_t rc = slime_child_scope_wait(sc, child_h, timeout_ms, out_code);
+    release_scope(idx);
+    return rc;
+}
+
+uint32_t slime_cap_process_child_kill(
+    uint64_t scope_h, uint64_t child_h, uint64_t grace_ms) {
+    uint32_t idx = 0u;
+    slime_child_scope_t *sc = acquire_scope(scope_h, &idx);
+    if (!sc) return SLIME_CHILD_ERR_NOT_FOUND;
+    uint32_t rc = slime_child_scope_kill(sc, child_h, grace_ms);
+    release_scope(idx);
+    return rc;
+}
+
+uint32_t slime_cap_process_child_scope_close(uint64_t scope_h, uint64_t grace_ms) {
+    uint32_t slot = (uint32_t)(scope_h & 0xffffffffu);
+    uint32_t gen = (uint32_t)(scope_h >> 32);
+    if (slot == 0u || slot > SLIME_MAX_CHILD_SCOPES || gen == 0u) return SLIME_CHILD_ERR_NOT_FOUND;
+    slime_child_scope_t *to_free = NULL;
+    scopes_lock();
+    scope_slot_t *s = &s_scopes[slot - 1u];
+    if (!s->scope || s->closing || s->gen != gen) {
+        scopes_unlock();
+        return SLIME_CHILD_ERR_NOT_FOUND;
+    }
+    s->closing = 1u;
+    s->close_grace_ms = grace_ms;
+    if (s->in_flight == 0u) {
+        to_free = s->scope;
+        s->scope = NULL;
+        s->closing = 0u;
+        s->close_grace_ms = 0u;
+    }
+    scopes_unlock();
+    if (to_free) slime_child_scope_destroy(to_free, grace_ms);
+    return SLIME_CHILD_OK;
 }
 #endif

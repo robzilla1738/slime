@@ -525,7 +525,11 @@ impl<'a> FnEmitter<'a> {
             ("Process", "install_shutdown_signals") => {
                 let _ = writeln!(self.out, "  call void @{sym}()");
             }
-            ("Process", "shutdown_requested") => {
+            ("Process", "install_signals") => {
+                let (opts, _) = self.eval_operand(&args[0])?;
+                let _ = writeln!(self.out, "  call void @{sym}(i32 {opts})");
+            }
+            ("Process", "shutdown_requested" | "shutdown_escalated") => {
                 let r8 = self.next_tmp();
                 let r1 = self.next_tmp();
                 let _ = writeln!(self.out, "  {r8} = call i8 @{sym}()");
@@ -533,6 +537,104 @@ impl<'a> FnEmitter<'a> {
                 if let Some(d) = dst {
                     let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r1);
+                }
+            }
+            ("Process", "poll_signal" | "shutdown_count" | "shutdown_reason" | "shutdown_phase") => {
+                let r = self.next_tmp();
+                let _ = writeln!(self.out, "  {r} = call i32 @{sym}()");
+                if let Some(d) = dst {
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
+                    self.store_place(d, &dp, &dty, &r);
+                }
+            }
+            ("Process", "wait_signal") => {
+                let (ms, _) = self.eval_operand(&args[0])?;
+                let r = self.next_tmp();
+                let _ = writeln!(self.out, "  {r} = call i32 @{sym}(i64 {ms})");
+                if let Some(d) = dst {
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
+                    self.store_place(d, &dp, &dty, &r);
+                }
+            }
+            ("Process", "signal_count") => {
+                let (sig, _) = self.eval_operand(&args[0])?;
+                let r = self.next_tmp();
+                let _ = writeln!(self.out, "  {r} = call i32 @{sym}(i32 {sig})");
+                if let Some(d) = dst {
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
+                    self.store_place(d, &dp, &dty, &r);
+                }
+            }
+            ("Process", "set_shutdown_phase") => {
+                let (ph, _) = self.eval_operand(&args[0])?;
+                let _ = writeln!(self.out, "  call void @{sym}(i32 {ph})");
+            }
+            ("Process", "mark_stopped") => {
+                let (reason, _) = self.eval_operand(&args[0])?;
+                let (code, _) = self.eval_operand(&args[1])?;
+                let (to_b, _) = self.eval_operand(&args[2])?;
+                let to8 = self.next_tmp();
+                let _ = writeln!(self.out, "  {to8} = zext i1 {to_b} to i8");
+                let (done, _) = self.eval_operand(&args[3])?;
+                let (canc, _) = self.eval_operand(&args[4])?;
+                let _ = writeln!(
+                    self.out,
+                    "  call void @{sym}(i32 {reason}, i32 {code}, i8 {to8}, i64 {done}, i64 {canc})"
+                );
+            }
+            ("Process", "child_scope_open") => {
+                let out_h = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store i64 0, ptr {out_h}");
+                let rc = self.next_tmp();
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(ptr {out_h})");
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
+                }
+            }
+            ("Process", "child_spawn") => {
+                let (sh, _) = self.eval_operand(&args[0])?;
+                let (cp, cl) = self.cap_slice_parts(&args[1])?;
+                let (ap, al) = self.cap_slice_parts(&args[2])?;
+                let out_h = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  store i64 0, ptr {out_h}");
+                let rc = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {rc} = call i32 @{sym}(i64 {sh}, ptr {cp}, i64 {cl}, ptr {ap}, i64 {al}, ptr {out_h})"
+                );
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_h, "i64")?;
+                }
+            }
+            ("Process", "child_wait") => {
+                let (sh, _) = self.eval_operand(&args[0])?;
+                let (ch, _) = self.eval_operand(&args[1])?;
+                let (ms, _) = self.eval_operand(&args[2])?;
+                let out_c = self.cap_alloc_slot("i32");
+                let _ = writeln!(self.out, "  store i32 0, ptr {out_c}");
+                let rc = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {rc} = call i32 @{sym}(i64 {sh}, i64 {ch}, i64 {ms}, ptr {out_c})"
+                );
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &out_c, "i32")?;
+                }
+            }
+            ("Process", "child_kill" | "child_scope_close") => {
+                let rc = self.next_tmp();
+                if method == "child_kill" {
+                    let (sh, _) = self.eval_operand(&args[0])?;
+                    let (ch, _) = self.eval_operand(&args[1])?;
+                    let (ms, _) = self.eval_operand(&args[2])?;
+                    let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {sh}, i64 {ch}, i64 {ms})");
+                } else {
+                    let (sh, _) = self.eval_operand(&args[0])?;
+                    let (ms, _) = self.eval_operand(&args[1])?;
+                    let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {sh}, i64 {ms})");
+                }
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
                 }
             }
             ("Stdio", "read_bytes") => {

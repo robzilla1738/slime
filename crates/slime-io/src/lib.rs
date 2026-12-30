@@ -6,6 +6,7 @@
 
 pub mod grant;
 pub mod handle;
+pub mod lifecycle;
 pub mod memory;
 pub mod os;
 pub mod random;
