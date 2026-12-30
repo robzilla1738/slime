@@ -253,6 +253,18 @@
     ".github/workflows/ci.yml",
     "tools/ci.sh"
    ]
+  },
+  "P01": {
+   "agent": "pine",
+   "branch": "v0.1.0/work/P01-make-dependency-resolution-reproducible",
+   "since": "2026-12-30T01:11:26Z",
+   "until": "2026-12-30T13:11:26Z",
+   "writes": [
+    "crates/slime-pkg/src/add.rs",
+    "crates/slime-pkg/src/compile.rs",
+    "crates/slime-pkg/src/registry.rs",
+    "crates/slime-pkg/src/upgrade.rs"
+   ]
   }
  },
  "held": {},
