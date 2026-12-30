@@ -301,6 +301,12 @@
    "branch": "v0.1.0/work/L04-finish-generic-interfaces-and-type-infer",
    "since": "2026-12-30T06:40:07Z",
    "until": "2026-12-30T18:40:07Z"
+  },
+  "L07": {
+   "agent": "l07-builder",
+   "branch": "v0.1.0/work/L07-close-the-value-and-numerics-model",
+   "since": "2026-12-30T06:40:13Z",
+   "until": "2026-12-30T18:40:13Z"
   }
  },
  "held": {},
