@@ -123,15 +123,6 @@ fn first_type_arg(tb: &Json) -> Option<&Json> {
         .and_then(|a| a.get("type"))
 }
 
-fn is_std_trait_bound(doc: &CrateDoc, bound: &Json, paths: &[&[&str]]) -> bool {
-    bound
-        .get("trait_bound")
-        .and_then(|b| b.get("trait"))
-        .and_then(|t| t.get("id"))
-        .and_then(Json::as_id)
-        .is_some_and(|tid| is_std_item(doc, &tid, paths))
-}
-
 fn pick_mono_for_bounds(doc: &CrateDoc, bounds: &[Json]) -> Option<ConcreteMono> {
     let mut need_static = false;
     let mut wants_bytes = false;
@@ -291,25 +282,11 @@ pub(super) fn try_resolve_impl_trait_param(doc: &CrateDoc, bounds: &[Json]) -> O
     Some(mono.mapped_type())
 }
 
-fn has_self_sized_bound(doc: &CrateDoc, generics: Option<&Json>) -> bool {
+fn has_where_predicates(generics: Option<&Json>) -> bool {
     generics
         .and_then(|g| g.get("where_predicates"))
         .and_then(Json::as_array)
-        .is_some_and(|preds| {
-            preds.iter().any(|pr| {
-                let Some(bp) = pr.get("bound_predicate") else {
-                    return false;
-                };
-                if bp.get("type").and_then(|t| t.get("generic")).and_then(Json::as_str)
-                    != Some("Self")
-                {
-                    return false;
-                }
-                bp.get("bounds")
-                    .and_then(Json::as_array)
-                    .is_some_and(|bs| bs.iter().any(|b| is_std_trait_bound(doc, b, STD_SIZED)))
-            })
-        })
+        .is_some_and(|preds| !preds.is_empty())
 }
 
 fn json_mentions_self(v: &Json) -> bool {
@@ -374,6 +351,30 @@ fn has_angle_or_const_args(tr_obj: &Json) -> bool {
 }
 
 impl BindCtx<'_> {
+    pub(super) fn ensure_async_handles_send(&self, ty: &MappedType) -> Result<(), (&'static str, String)> {
+        match ty {
+            MappedType::Handle { key, slime } => {
+                if let Some(k) = key {
+                    if !self.handle_is_send(k) {
+                        return Err((
+                            R_BIND_EXTERN_TYPE,
+                            format!("async handle return `{slime}` is not Send"),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            MappedType::Option(inner) | MappedType::Future(inner) => {
+                self.ensure_async_handles_send(inner)
+            }
+            MappedType::Result(ok, err) => {
+                self.ensure_async_handles_send(ok)?;
+                self.ensure_async_handles_send(err)
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn handle_is_send(&self, key: &ItemKey) -> bool {
         let doc = &self.crates[key.crate_idx];
         let Some(item) = doc.index.get(&key.id) else {
@@ -652,9 +653,11 @@ impl BindCtx<'_> {
         let Some(trait_rust_path) = self.item_rust_paths.get(key).cloned() else {
             return false;
         };
-        if t.get("bounds")
-            .and_then(Json::as_array)
-            .is_some_and(|b| !b.is_empty())
+        if t.get("is_dyn_compatible").and_then(Json::as_bool) == Some(false)
+            || has_where_predicates(t.get("generics"))
+            || t.get("bounds")
+                .and_then(Json::as_array)
+                .is_some_and(|b| !b.is_empty())
         {
             return false;
         }
@@ -708,7 +711,7 @@ impl BindCtx<'_> {
                 .unwrap_or(false)
                 || has_any_generics
                 || has_hrtb(f.get("generics"))
-                || has_self_sized_bound(doc, f.get("generics"))
+                || has_where_predicates(f.get("generics"))
             {
                 return false;
             }

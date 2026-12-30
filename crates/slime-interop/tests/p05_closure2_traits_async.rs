@@ -481,3 +481,234 @@ int main(void) {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn round1_review_regressions_where_predicates_not_send_ret_and_handle_preservation() {
+    let Some(rustdoc) = nightly_rustdoc() else {
+        eprintln!("SKIP: nightly rustdoc not installed");
+        return;
+    };
+    let tmp = TmpDir::new("c2_r1_rev");
+    let src = tmp.0.join("lib.rs");
+    fs::write(
+        &src,
+        r#"
+#![allow(dead_code)]
+use core::marker::PhantomData;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+// Defect #1: non-dyn-compatible / bounded `where` traits must NOT emit vtable bridges.
+pub trait WhereSelfSized where Self: Sized { fn f(&self) -> i32; }
+pub trait WhereSelfClone { fn f(&self) -> i32 where Self: Clone; }
+pub trait WhereSelfDebug where Self: core::fmt::Debug { fn f(&self) -> i32; }
+pub trait OkTrait { fn ping(&self) -> i32; }
+
+// Defect #2: `!Send` async return handles must NOT be emitted across threads.
+pub struct NotSendPhantom { _m: PhantomData<*mut ()> }
+pub struct NotSendRc { _r: Rc<i32> }
+pub struct NotSendRaw { _p: *mut u8 }
+pub async fn bad_ret_phantom() -> NotSendPhantom { NotSendPhantom { _m: PhantomData } }
+pub async fn bad_ret_rc() -> NotSendRc { NotSendRc { _r: Rc::new(1) } }
+pub async fn bad_ret_raw() -> NotSendRaw { NotSendRaw { _p: core::ptr::null_mut() } }
+pub async fn bad_ret_res_rc() -> Result<i32, NotSendRc> { Ok(1) }
+pub async fn bad_ret_opt_phantom() -> Option<NotSendPhantom> { None }
+
+// Defect #3: pre-cancelled and queue-full sync errors must NOT consume/drop `ByValue` handles.
+pub static DROPS: AtomicUsize = AtomicUsize::new(0);
+pub struct TrackTok { id: i64 }
+impl TrackTok {
+    pub fn new(id: i64) -> Self { Self { id } }
+    pub fn id(&self) -> i64 { self.id }
+}
+impl Drop for TrackTok {
+    fn drop(&mut self) { DROPS.fetch_add(1, Ordering::AcqRel); }
+}
+pub fn drops_count() -> usize { DROPS.load(Ordering::Acquire) }
+pub async fn consume_track(t: TrackTok) -> i64 { t.id }
+pub fn hold_worker_gate() -> usize {
+    static GATE: std::sync::OnceLock<Arc<Barrier>> = std::sync::OnceLock::new();
+    let b = GATE.get_or_init(|| Arc::new(Barrier::new(2)));
+    let _ = b.wait();
+    1
+}
+pub async fn slow_block() -> i32 {
+    let _ = hold_worker_gate();
+    thread::yield_now();
+    7
+}
+"#,
+    )
+    .expect("write lib.rs");
+
+    assert!(
+        Command::new(&rustdoc)
+            .args(["--edition=2021", "--crate-type=lib", "--crate-name=c2_r1"])
+            .arg(&src)
+            .args(["-Z", "unstable-options", "--output-format", "json", "-o"])
+            .arg(&tmp.0)
+            .status()
+            .expect("rustdoc c2_r1")
+            .success()
+    );
+    let json = fs::read_to_string(tmp.0.join("c2_r1.json")).expect("read json");
+    let bound = bind_rust_crate_from_json(
+        &json,
+        &RustBindOptions { max_workers: 1, max_queue: 1, ..Default::default() },
+    )
+    .expect("bind c2_r1");
+
+    // #1: only OkTrait gets a bridge.
+    assert_eq!(bound.report.wrapped_traits, 1, "{}", bound.report.to_human());
+    for bad in ["WhereSelfSized", "WhereSelfClone", "WhereSelfDebug"] {
+        assert!(
+            !bound.shim_lib_rs.contains(&format!("dyn c2_r1::{bad}")),
+            "non-dyn-compatible trait `{bad}` leaked:\n{}",
+            bound.shim_lib_rs
+        );
+    }
+
+    // #2: all `!Send` async returns rejected.
+    for bad in [
+        "bad_ret_phantom",
+        "bad_ret_rc",
+        "bad_ret_raw",
+        "bad_ret_res_rc",
+        "bad_ret_opt_phantom",
+    ] {
+        assert!(
+            !bound.shim_lib_rs.contains(&format!("slime_c2_r1_{bad}")),
+            "`!Send` async return `{bad}` leaked:\n{}",
+            bound.shim_lib_rs
+        );
+    }
+
+    // Compile rlib + cdylib shim (fails with E0038/E0277 if #1 regressed).
+    let rc = rustc();
+    let rlib = tmp.0.join("libc2_r1.rlib");
+    assert!(
+        Command::new(&rc)
+            .args(["--edition=2021", "--crate-type=lib", "--crate-name=c2_r1", "-o"])
+            .arg(&rlib)
+            .arg(&src)
+            .status()
+            .expect("rustc rlib")
+            .success()
+    );
+    let shim_rs = tmp.0.join("shim.rs");
+    fs::write(&shim_rs, &bound.shim_lib_rs).expect("write shim");
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let dylib = tmp.0.join(format!("libc2_r1_slime_shim.{ext}"));
+    let shim_out = Command::new(&rc)
+        .args(["--edition=2021", "--crate-type=cdylib", "--crate-name=c2_r1_slime_shim", "--extern"])
+        .arg(format!("c2_r1={}", rlib.display()))
+        .arg("-o")
+        .arg(&dylib)
+        .arg(&shim_rs)
+        .output()
+        .expect("rustc cdylib");
+    assert!(
+        shim_out.status.success(),
+        "c2_r1 shim failed:\n{}",
+        String::from_utf8_lossy(&shim_out.stderr)
+    );
+
+    // #3: live C11 ASan/LSan check that pre-cancelled & queue-full return error WITHOUT dropping TrackTok!
+    let driver = tmp.0.join("driver.c");
+    fs::write(
+        &driver,
+        r#"
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+
+typedef void (*done_fn)(void*, int32_t, const uint8_t*, size_t);
+extern void *slime_c2_r1_tracktok_new(int64_t id, int32_t *st);
+extern int32_t slime_c2_r1_tracktok_id(void *self, int64_t *out);
+extern void slime_c2_r1_tracktok_drop(void *ptr);
+extern int32_t slime_c2_r1_drops_count(size_t *out);
+extern int32_t slime_c2_r1_consume_track_start(void *t, const uint32_t *cancel, done_fn cb, void *ud);
+extern int32_t slime_c2_r1_slow_block_start(const uint32_t *cancel, done_fn cb, void *ud);
+extern int32_t slime_c2_r1_hold_worker_gate(size_t *out);
+
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+static int done_cnt = 0;
+static void on_done(void *ud, int32_t st, const uint8_t *p, size_t n) {
+    (void)ud; (void)st; (void)p; (void)n;
+    pthread_mutex_lock(&mu); done_cnt++; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
+}
+
+int main(void) {
+    int32_t st = -1; size_t drops = 0; int64_t id = 0;
+    uint32_t cancelled = 1, live = 0;
+
+    // Pre-cancelled must return SLIME_ABI_ERR_CANCELLED (13) with drops == 0 and tok still valid!
+    void *tok = slime_c2_r1_tracktok_new(42, &st);
+    assert(tok && st == 0);
+    assert(slime_c2_r1_consume_track_start(tok, &cancelled, on_done, NULL) == 13);
+    assert(slime_c2_r1_drops_count(&drops) == 0 && drops == 0);
+    assert(slime_c2_r1_tracktok_id(tok, &id) == 0 && id == 42);
+
+    // Hold the single worker at the barrier, fill max_queue=1, verify QueueFull (15) preserves tok!
+    assert(slime_c2_r1_slow_block_start(&live, on_done, NULL) == 0);
+    struct timespec ts = { 0, 50000000L };
+    nanosleep(&ts, NULL);
+    void *filler = slime_c2_r1_tracktok_new(1, &st);
+    assert(filler && st == 0);
+    assert(slime_c2_r1_consume_track_start(filler, &live, on_done, NULL) == 0);
+    // Queue is now full (cap=1): sync error 15 MUST NOT consume/drop tok!
+    assert(slime_c2_r1_consume_track_start(tok, &live, on_done, NULL) == 15);
+    assert(slime_c2_r1_drops_count(&drops) == 0 && drops == 0);
+    assert(slime_c2_r1_tracktok_id(tok, &id) == 0 && id == 42);
+
+    // Release gate and wait for slow_block + filler to drain, then consume tok cleanly once!
+    size_t gate_out = 0;
+    assert(slime_c2_r1_hold_worker_gate(&gate_out) == 0 && gate_out == 1);
+    pthread_mutex_lock(&mu);
+    while (done_cnt < 2) pthread_cond_wait(&cv, &mu);
+    pthread_mutex_unlock(&mu);
+    assert(slime_c2_r1_consume_track_start(tok, &live, on_done, NULL) == 0);
+    pthread_mutex_lock(&mu);
+    while (done_cnt < 3) pthread_cond_wait(&cv, &mu);
+    pthread_mutex_unlock(&mu);
+    assert(slime_c2_r1_drops_count(&drops) == 0 && drops == 2);
+    printf("C2_R1_REV_OK\n");
+    return 0;
+}
+"#,
+    )
+    .expect("write driver.c");
+    let exe = tmp.0.join("driver_asan");
+    assert!(
+        Command::new("clang")
+            .args([
+                "-std=c11", "-O1", "-g", "-pthread",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all",
+                "-o",
+            ])
+            .arg(&exe)
+            .arg(&driver)
+            .arg(&dylib)
+            .arg(format!("-Wl,-rpath,{}", tmp.0.display()))
+            .status()
+            .expect("clang driver")
+            .success()
+    );
+    let run = Command::new(&exe)
+        .env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+        .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+        .output()
+        .expect("run driver_asan");
+    assert!(
+        run.status.success() && String::from_utf8_lossy(&run.stdout).contains("C2_R1_REV_OK"),
+        "c2_r1 driver_asan failed ({}):\nstdout={}\nstderr={}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

@@ -1297,7 +1297,7 @@ fn emit_shim_preamble(
         out,
         "enum BridgeJob {{ Closure(Box<dyn FnOnce() + Send + 'static>), Task(Arc<AsyncTask>) }}"
     );
-    let _ = writeln!(out, "struct BridgeState {{ q: VecDeque<BridgeJob>, closed: bool }}");
+    let _ = writeln!(out, "struct BridgeState {{ q: VecDeque<BridgeJob>, reserved: usize, closed: bool }}");
     let _ = writeln!(
         out,
         "fn scheduler() -> &'static Arc<(Mutex<BridgeState>, Condvar)> {{"
@@ -1306,7 +1306,7 @@ fn emit_shim_preamble(
     let _ = writeln!(out, "    POOL.get_or_init(|| {{");
     let _ = writeln!(
         out,
-        "        let pair = Arc::new((Mutex::new(BridgeState {{ q: VecDeque::with_capacity({max_queue}.min(64)), closed: false }}), Condvar::new()));"
+        "        let pair = Arc::new((Mutex::new(BridgeState {{ q: VecDeque::with_capacity({max_queue}.min(64)), reserved: 0, closed: false }}), Condvar::new()));"
     );
     let _ = writeln!(out, "        for idx in 0..{max_workers}usize {{");
     let _ = writeln!(out, "            let st = Arc::clone(&pair);");
@@ -1331,7 +1331,7 @@ fn emit_shim_preamble(
     let _ = writeln!(out, "    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());");
     let _ = writeln!(
         out,
-        "    if g.closed || g.q.len() >= {max_queue} {{ return Err(SLIME_ABI_ERR_OOM); }}"
+        "    if g.closed || g.q.len() + g.reserved >= {max_queue} {{ return Err(SLIME_ABI_ERR_OOM); }}"
     );
     let _ = writeln!(out, "    g.q.push_back(BridgeJob::Closure(Box::new(job)));");
     let _ = writeln!(out, "    drop(g);");
@@ -1458,6 +1458,41 @@ fn emit_shim_preamble(
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "struct SlotReservation(bool);");
+    let _ = writeln!(out, "impl Drop for SlotReservation {{");
+    let _ = writeln!(out, "    fn drop(&mut self) {{");
+    let _ = writeln!(out, "        if self.0 {{");
+    let _ = writeln!(out, "            let (lock, _) = &**scheduler();");
+    let _ = writeln!(out, "            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());");
+    let _ = writeln!(out, "            g.reserved = g.reserved.saturating_sub(1);");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "fn reserve_async_slot(cancel_addr: usize) -> Result<SlotReservation, i32> {{");
+    let _ = writeln!(out, "    if is_cancelled(cancel_addr) {{ return Err(SLIME_ABI_ERR_CANCELLED); }}");
+    let _ = writeln!(out, "    let (lock, _) = &**scheduler();");
+    let _ = writeln!(out, "    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());");
+    let _ = writeln!(out, "    if g.closed || g.q.len() + g.reserved >= {max_queue} {{ return Err(SLIME_ABI_ERR_OOM); }}");
+    let _ = writeln!(out, "    g.reserved += 1;");
+    let _ = writeln!(out, "    Ok(SlotReservation(true))");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "impl SlotReservation {{");
+    let _ = writeln!(out, "    fn commit<F>(mut self, fut: F, task_id: u64, cancel_addr: usize, on_done: SlimeCompletionFn, on_wake: SlimeWakeFn, user_data: *mut core::ffi::c_void)");
+    let _ = writeln!(out, "    where F: Future<Output = Vec<u8>> + Send + 'static {{");
+    let _ = writeln!(out, "        let task = Arc::new(AsyncTask {{");
+    let _ = writeln!(out, "            state: AtomicU8::new(TASK_QUEUED),");
+    let _ = writeln!(out, "            task_id, cancel_addr, on_done, on_wake, user_data: user_data as usize,");
+    let _ = writeln!(out, "            fut: Mutex::new(Some(Box::pin(fut))),");
+    let _ = writeln!(out, "        }});");
+    let _ = writeln!(out, "        let (lock, cv) = &**scheduler();");
+    let _ = writeln!(out, "        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());");
+    let _ = writeln!(out, "        g.reserved = g.reserved.saturating_sub(1);");
+    let _ = writeln!(out, "        self.0 = false;");
+    let _ = writeln!(out, "        g.q.push_back(BridgeJob::Task(task));");
+    let _ = writeln!(out, "        drop(g);");
+    let _ = writeln!(out, "        cv.notify_one();");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
     let _ = writeln!(
         out,
         "/// Parks pending futures on the heap without holding any OS worker thread (zero starvation)."
@@ -1468,21 +1503,8 @@ fn emit_shim_preamble(
     );
     let _ = writeln!(out, "where F: Future<Output = Vec<u8>> + Send + 'static {{");
     let _ = writeln!(out, "    let cancel_addr = cancel.map_or(0, |p| p as usize);");
-    let _ = writeln!(out, "    if is_cancelled(cancel_addr) {{ return Err(SLIME_ABI_ERR_CANCELLED); }}");
-    let _ = writeln!(out, "    let task = Arc::new(AsyncTask {{");
-    let _ = writeln!(out, "        state: AtomicU8::new(TASK_QUEUED),");
-    let _ = writeln!(out, "        task_id, cancel_addr, on_done, on_wake, user_data: user_data as usize,");
-    let _ = writeln!(out, "        fut: Mutex::new(Some(Box::pin(fut))),");
-    let _ = writeln!(out, "    }});");
-    let _ = writeln!(out, "    let (lock, cv) = &**scheduler();");
-    let _ = writeln!(out, "    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());");
-    let _ = writeln!(
-        out,
-        "    if g.closed || g.q.len() >= {max_queue} {{ return Err(SLIME_ABI_ERR_OOM); }}"
-    );
-    let _ = writeln!(out, "    g.q.push_back(BridgeJob::Task(task));");
-    let _ = writeln!(out, "    drop(g);");
-    let _ = writeln!(out, "    cv.notify_one();");
+    let _ = writeln!(out, "    let slot = reserve_async_slot(cancel_addr)?;");
+    let _ = writeln!(out, "    slot.commit(fut, task_id, cancel_addr, on_done, on_wake, user_data);");
     let _ = writeln!(out, "    Ok(())");
     let _ = writeln!(out, "}}");
     let _ = writeln!(
@@ -5183,6 +5205,7 @@ impl BindCtx<'_> {
                 other => other,
             };
             let needs_handle_cb = async_type_contains_handle(eff_ret);
+            self.ensure_async_handles_send(eff_ret)?;
             let mut c_params = Vec::new();
             let mut preludes = Vec::new();
             let mut call_args = Vec::new();
@@ -5283,12 +5306,13 @@ impl BindCtx<'_> {
             let rust_code = format!(
                 "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> i32 {{\n\
                  {cb_guard}{pre}\
-                 \x20   let c_ptr = (!cancel.is_null()).then_some(cancel);\n\
+                 \x20   let __cancel_addr = if cancel.is_null() {{ 0 }} else {{ cancel as usize }};\n\
+                 \x20   let __slot = match reserve_async_slot(__cancel_addr) {{ Ok(s) => s, Err(e) => return e }};\n\
                  \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
-                 \x20       Ok(fut) => match spawn_async_task(async move {{ let __out = fut.await; {ser} }}, c_ptr, on_done, user_data) {{\n\
-                 \x20           Ok(()) => SLIME_ABI_OK,\n\
-                 \x20           Err(e) => e,\n\
-                 \x20       }},\n\
+                 \x20       Ok(fut) => {{\n\
+                 \x20           __slot.commit(async move {{ let __out = fut.await; {ser} }}, NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed), __cancel_addr, on_done, None, user_data);\n\
+                 \x20           SLIME_ABI_OK\n\
+                 \x20       }}\n\
                  \x20       Err(_) => SLIME_ABI_ERR_PANIC,\n\
                  \x20   }}\n\
                  }}"
