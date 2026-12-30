@@ -158,7 +158,6 @@ pub struct EmittedCpuKernel {
 
 #[derive(Clone)]
 enum CpuExpr {
-    Param(usize),
     Local(usize),
     Const(ConstValue),
 }
@@ -270,11 +269,7 @@ fn plan_map_func(func: &Function) -> Result<MapIrPlan, Box<MissedOptReport>> {
                         "initialize all locals from parameters or constants",
                     )));
                 }
-                if li < func.param_count {
-                    Ok(CpuExpr::Param(li))
-                } else {
-                    Ok(CpuExpr::Local(li))
-                }
+                Ok(CpuExpr::Local(li))
             }
             Operand::Const(c) => {
                 let ok = match (elem, c) {
@@ -432,7 +427,7 @@ fn plan_map_func(func: &Function) -> Result<MapIrPlan, Box<MissedOptReport>> {
         )));
     };
     let result_local = match read_expr(value, &assigned)? {
-        CpuExpr::Local(l) | CpuExpr::Param(l) => l,
+        CpuExpr::Local(l) => l,
         CpuExpr::Const(_) => {
             return Err(Box::new(MissedOptReport::new(
                 &func.name,
@@ -475,7 +470,6 @@ fn format_const(elem: CpuElemTy, c: &ConstValue) -> String {
 
 fn format_expr_val(expr: &CpuExpr, elem: CpuElemTy, lanes: u32, locals: &[Option<String>]) -> String {
     match expr {
-        CpuExpr::Param(i) => format!("%in_v{i}"),
         CpuExpr::Local(i) => locals[*i].clone().expect("local assigned"),
         CpuExpr::Const(c) => {
             let s = format_const(elem, c);
@@ -753,27 +747,24 @@ fn ptr_params(arity: usize) -> String {
         .join(", ")
 }
 
-/// Emits a complete native CPU map family (`_scalar`, legal `_simd_w{bits}`,
-/// feature-selected `_simd`, `_auto`, and bounded chunk-scheduled `_par_map`)
-/// for any 1..=8 input strict scalar arithmetic kernel.
-pub fn emit_native_map_kernel(
-    func: &Function,
-    symbol: &str,
+fn prof_suffix(cold_true_md: Option<usize>) -> String {
+    cold_true_md.map_or_else(String::new, |id| format!(", !prof !{id}"))
+}
+
+fn select_cpu_width(
+    kernel_name: &str,
+    stage: &'static str,
     triple: &str,
     resolved: &ResolvedCpu,
     requested_bits: Option<u32>,
-    scalar_loop_md: usize,
-) -> Result<EmittedCpuKernel, Box<MissedOptReport>> {
-    let plan = plan_map_func(func)?;
-    let elem = plan.elem;
-    let sty = elem.llvm_ty();
-    let available_bits = resolved.simd_width_bits(triple);
-    let desired_bits = requested_bits.unwrap_or(available_bits);
+) -> (u32, Vec<MissedOptReport>) {
+    let legal = resolved.legal_vector_widths_bits(triple);
+    let available_bits = legal.iter().copied().max().unwrap_or(0);
     let mut missed = Vec::new();
-    let selected_bits = if available_bits == 0 {
+    if available_bits == 0 {
         missed.push(MissedOptReport::new(
-            &func.name,
-            "native-cpu-map",
+            kernel_name,
+            stage,
             MissedOptReason::TargetLacksFeature {
                 required: if triple.starts_with("aarch64") || triple.starts_with("arm64") {
                     "neon".to_owned()
@@ -786,27 +777,60 @@ pub fn emit_native_map_kernel(
             format!("target {triple} ({}) exposes no legal SIMD register width; emitted scalar fallback", resolved.cpu),
             "enable baseline NEON (ARM64) or SSE2/AVX2 (x86-64) for packed variants",
         ));
-        0
-    } else if desired_bits > available_bits {
-        let clamped = [512u32, 256, 128]
-            .into_iter()
-            .find(|&w| w <= available_bits)
-            .unwrap_or(0);
-        missed.push(MissedOptReport::new(
-            &func.name,
-            "native-cpu-map",
-            MissedOptReason::VectorWidthFallback {
-                requested_bits: desired_bits,
-                selected_bits: clamped,
-                reason: format!("target {triple} ({}) lacks {}-bit SIMD", resolved.cpu, desired_bits),
-            },
-            format!("requested {desired_bits}-bit SIMD not available on {}; fell back to {clamped}-bit", resolved.cpu),
-            "select x86-64-v3 (AVX2) or AVX-512F target CPU when wider vectors are required",
-        ));
-        clamped
-    } else {
-        desired_bits
+        return (0, missed);
+    }
+    let Some(req) = requested_bits else {
+        return (available_bits, missed);
     };
+    if req == 0 || legal.contains(&req) {
+        return (req, missed);
+    }
+    let clamped = legal.iter().copied().rev().find(|&w| w <= req).unwrap_or(0);
+    missed.push(MissedOptReport::new(
+        kernel_name,
+        stage,
+        MissedOptReason::VectorWidthFallback {
+            requested_bits: req,
+            selected_bits: clamped,
+            reason: format!("target {triple} ({}) does not support {req}-bit SIMD", resolved.cpu),
+        },
+        format!("requested {req}-bit SIMD unavailable on {}; fell back to {clamped}-bit", resolved.cpu),
+        "select a legal target width (128/256/512) supported by the target CPU",
+    ));
+    (clamped, missed)
+}
+
+/// Emits a complete native CPU map family (`_scalar`, legal `_simd_w{bits}`,
+/// feature-selected `_simd`, `_auto`, and bounded chunk-scheduled `_chunk`)
+/// for any 1..=8 input strict scalar arithmetic kernel.
+pub fn emit_native_map_kernel(
+    func: &Function,
+    symbol: &str,
+    triple: &str,
+    resolved: &ResolvedCpu,
+    requested_bits: Option<u32>,
+    scalar_loop_md: usize,
+) -> Result<EmittedCpuKernel, Box<MissedOptReport>> {
+    emit_native_map_kernel_with_prof(func, symbol, triple, resolved, requested_bits, scalar_loop_md, None)
+}
+
+/// Like [`emit_native_map_kernel`], attaching `!prof !<id>` branch weights to
+/// cold overflow checks only when the caller provides a valid metadata node ID.
+pub fn emit_native_map_kernel_with_prof(
+    func: &Function,
+    symbol: &str,
+    triple: &str,
+    resolved: &ResolvedCpu,
+    requested_bits: Option<u32>,
+    scalar_loop_md: usize,
+    cold_true_md: Option<usize>,
+) -> Result<EmittedCpuKernel, Box<MissedOptReport>> {
+    let plan = plan_map_func(func)?;
+    let elem = plan.elem;
+    let sty = elem.llvm_ty();
+    let available_bits = resolved.simd_width_bits(triple);
+    let (selected_bits, missed) = select_cpu_width(&func.name, "native-cpu-map", triple, resolved, requested_bits);
+    let cold_prof = prof_suffix(cold_true_md);
     let mut ir = String::with_capacity(4096);
     let mut decls = BTreeSet::new();
     let mut emitted_variants = Vec::new();
@@ -822,7 +846,7 @@ pub fn emit_native_map_kernel(
     }
     let (s_res, s_ovf) = emit_map_steps(&mut ir, &plan, 1, &mut decls);
     if let Some(ovf) = s_ovf {
-        let _ = writeln!(ir, "  br i1 {ovf}, label %trap, label %cont, !prof !0\ntrap:");
+        let _ = writeln!(ir, "  br i1 {ovf}, label %trap, label %cont{cold_prof}\ntrap:");
         let _ = writeln!(ir, "  call void @__slime_trap(i32 {})\n  unreachable", TrapCode::IntegerOverflow as u32);
         let _ = writeln!(ir, "cont:");
     } else {
@@ -873,7 +897,7 @@ pub fn emit_native_map_kernel(
             let intr = format!("llvm.vector.reduce.or.v{lanes}i1");
             decls.insert(format!("declare i1 @{intr}(<{lanes} x i1>)"));
             let _ = writeln!(ir, "  %any_ovf = call i1 @{intr}(<{lanes} x i1> {ovf_vec})");
-            let _ = writeln!(ir, "  br i1 %any_ovf, label %ovf_tail, label %commit, !prof !0\ncommit:");
+            let _ = writeln!(ir, "  br i1 %any_ovf, label %ovf_tail, label %commit{cold_prof}\ncommit:");
         } else {
             let _ = writeln!(ir, "  br label %commit\ncommit:");
         }
@@ -935,7 +959,9 @@ pub fn emit_native_map_kernel(
     // 4. Chunk entry point for bounded parallel map execution (zero allocations,
     //    caller runs `lo..hi` chunks across at most MAX_CPU_WORKERS threads).
     let _ = writeln!(ir, "\ndefine i32 @{symbol}_chunk(i32 %lo, i32 %hi, {p_params}) nounwind #0 {{\nentry:");
-    let _ = writeln!(ir, "  %bad = icmp uge i32 %lo, %hi\n  br i1 %bad, label %empty, label %run\nempty:\n  ret i32 0\nrun:");
+    let _ = writeln!(ir, "  %neg_lo = icmp slt i32 %lo, 0\n  %neg_hi = icmp slt i32 %hi, 0\n  %ge = icmp sge i32 %lo, %hi");
+    let _ = writeln!(ir, "  %bad0 = or i1 %neg_lo, %neg_hi\n  %bad = or i1 %bad0, %ge");
+    let _ = writeln!(ir, "  br i1 %bad, label %empty, label %run\nempty:\n  ret i32 0\nrun:");
     let _ = writeln!(ir, "  %n = sub i32 %hi, %lo");
     for i in 0..plan.arity {
         let _ = writeln!(ir, "  %cp{i} = getelementptr {sty}, ptr %in{i}, i32 %lo");
@@ -984,11 +1010,12 @@ fn emit_scalar_reduce_pair(
     out: &mut String,
     op: ReduceOp,
     elem: CpuElemTy,
-    l: &str,
-    r: &str,
+    pair: (&str, &str),
     pfx: &str,
+    cold_prof: &str,
     decls: &mut BTreeSet<String>,
 ) -> String {
+    let (l, r) = pair;
     let sty = elem.llvm_ty();
     match op {
         ReduceOp::FAdd => {
@@ -1006,7 +1033,7 @@ fn emit_scalar_reduce_pair(
             let _ = writeln!(out, "  %{pfx}_p = call {{ {sty}, i1 }} @{intr}({sty} {l}, {sty} {r})");
             let _ = writeln!(out, "  %{pfx} = extractvalue {{ {sty}, i1 }} %{pfx}_p, 0");
             let _ = writeln!(out, "  %{pfx}_o = extractvalue {{ {sty}, i1 }} %{pfx}_p, 1");
-            let _ = writeln!(out, "  br i1 %{pfx}_o, label %{pfx}_trap, label %{pfx}_ok, !prof !0");
+            let _ = writeln!(out, "  br i1 %{pfx}_o, label %{pfx}_trap, label %{pfx}_ok{cold_prof}");
             let _ = writeln!(out, "{pfx}_trap:\n  call void @__slime_trap(i32 {})\n  unreachable\n{pfx}_ok:", TrapCode::IntegerOverflow as u32);
             format!("%{pfx}")
         }
@@ -1091,6 +1118,22 @@ pub fn emit_native_reduce_kernel(
     requested_bits: Option<u32>,
     scalar_loop_md: usize,
 ) -> Result<EmittedCpuKernel, Box<MissedOptReport>> {
+    emit_native_reduce_kernel_with_prof(symbol, op, elem, triple, resolved, requested_bits, scalar_loop_md, None)
+}
+
+/// Like [`emit_native_reduce_kernel`], attaching `!prof !<id>` branch weights
+/// only when the caller supplies a valid metadata node ID.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_native_reduce_kernel_with_prof(
+    symbol: &str,
+    op: ReduceOp,
+    elem: CpuElemTy,
+    triple: &str,
+    resolved: &ResolvedCpu,
+    requested_bits: Option<u32>,
+    scalar_loop_md: usize,
+    cold_true_md: Option<usize>,
+) -> Result<EmittedCpuKernel, Box<MissedOptReport>> {
     if let Err(msg) = op.validate(elem) {
         return Err(Box::new(MissedOptReport::new(
             symbol,
@@ -1103,45 +1146,8 @@ pub fn emit_native_reduce_kernel(
     let sty = elem.llvm_ty();
     let k = elem.tree_lanes();
     let available_bits = resolved.simd_width_bits(triple);
-    let desired_bits = requested_bits.unwrap_or(available_bits);
-    let mut missed = Vec::new();
-    let selected_bits = if available_bits == 0 {
-        missed.push(MissedOptReport::new(
-            symbol,
-            "native-cpu-reduce",
-            MissedOptReason::TargetLacksFeature {
-                required: if triple.starts_with("aarch64") || triple.starts_with("arm64") {
-                    "neon".to_owned()
-                } else {
-                    "sse2".to_owned()
-                },
-                triple: triple.to_owned(),
-                cpu: resolved.cpu.clone(),
-            },
-            format!("target {triple} ({}) lacks SIMD; emitting scalar explicit-tree reduction", resolved.cpu),
-            "enable NEON (ARM64) or SSE2/AVX2 (x86-64) for packed lane-tree reduction",
-        ));
-        0
-    } else if desired_bits > available_bits {
-        let clamped = [512u32, 256, 128]
-            .into_iter()
-            .find(|&w| w <= available_bits)
-            .unwrap_or(0);
-        missed.push(MissedOptReport::new(
-            symbol,
-            "native-cpu-reduce",
-            MissedOptReason::VectorWidthFallback {
-                requested_bits: desired_bits,
-                selected_bits: clamped,
-                reason: format!("target {triple} ({}) lacks {desired_bits}-bit SIMD", resolved.cpu),
-            },
-            format!("requested {desired_bits}-bit SIMD unavailable on {}; using {clamped}-bit", resolved.cpu),
-            "use x86-64-v3 (AVX2) or AVX-512F target CPU for wider vectors",
-        ));
-        clamped
-    } else {
-        desired_bits
-    };
+    let (selected_bits, missed) = select_cpu_width(symbol, "native-cpu-reduce", triple, resolved, requested_bits);
+    let cold_prof = prof_suffix(cold_true_md);
 
     let mut ir = String::with_capacity(4096);
     let mut decls = BTreeSet::new();
@@ -1169,9 +1175,9 @@ pub fn emit_native_reduce_kernel(
                     &mut ir,
                     op,
                     elem,
-                    &pair[0],
-                    &pair[1],
+                    (&pair[0], &pair[1]),
                     &format!("tr{depth}_{pair_i}"),
+                    &cold_prof,
                     &mut decls,
                 ));
             }
@@ -1191,9 +1197,9 @@ pub fn emit_native_reduce_kernel(
                     &mut ir,
                     op,
                     elem,
-                    &pair[0],
-                    &pair[1],
+                    (&pair[0], &pair[1]),
                     &format!("tfm{depth}_{pair_i}"),
+                    &cold_prof,
                     &mut decls,
                 ));
             }
@@ -1206,7 +1212,7 @@ pub fn emit_native_reduce_kernel(
         let _ = writeln!(ir, "  %pacc = phi {sty} [%p0, %tree_part], [%pmerged, %pcont]");
         let _ = writeln!(ir, "  %pp = getelementptr {sty}, ptr %lanes, i32 %pi");
         let _ = writeln!(ir, "  %pv = load {sty}, ptr %pp, align {al}");
-        let pmerged = emit_scalar_reduce_pair(&mut ir, op, elem, "%pacc", "%pv", "pm", &mut decls);
+        let pmerged = emit_scalar_reduce_pair(&mut ir, op, elem, ("%pacc", "%pv"), "pm", &cold_prof, &mut decls);
         let _ = writeln!(ir, "  br label %pcont\npcont:");
         let _ = writeln!(ir, "  %pmerged = phi {sty} [{pmerged}, %ploop]\n  %pnext = add i32 %pi, 1\n  %pmore = icmp ult i32 %pnext, %active");
         let _ = writeln!(ir, "  br i1 %pmore, label %ploop, label %pdone, !llvm.loop !{scalar_loop_md}\npdone:");
@@ -1222,7 +1228,7 @@ pub fn emit_native_reduce_kernel(
     let _ = writeln!(ir, "  %rel = sub i32 %i, %base_lo\n  %lane = and i32 %rel, {}", k - 1);
     let _ = writeln!(ir, "  %ep = getelementptr {sty}, ptr %in, i32 %i\n  %ev = load {sty}, ptr %ep, align {al}");
     let _ = writeln!(ir, "  %lp = getelementptr {sty}, ptr %lanes, i32 %lane\n  %lv = load {sty}, ptr %lp, align {al}");
-    let merged = emit_scalar_reduce_pair(&mut ir, op, elem, "%lv", "%ev", "rm", &mut decls);
+    let merged = emit_scalar_reduce_pair(&mut ir, op, elem, ("%lv", "%ev"), "rm", &cold_prof, &mut decls);
     let _ = writeln!(ir, "  br label %cont\ncont:\n  store {sty} {merged}, ptr %lp, align {al}");
     let _ = writeln!(ir, "  %next = add i32 %i, 1\n  %more = icmp ult i32 %next, %hi");
     let _ = writeln!(ir, "  br i1 %more, label %loop, label %done, !llvm.loop !{scalar_loop_md}\ndone:\n  ret void\n}}");
@@ -1288,54 +1294,53 @@ pub fn emit_native_reduce_kernel(
         let _ = writeln!(ir, "  br label %vloop\nvloop:");
         let _ = writeln!(ir, "  %vi = phi i32 [%body_start, %vprep], [%vnext, %vcommit]");
         let mut phi_names = Vec::with_capacity(groups as usize);
-        for g in 0..groups {
-            let pname = format!("%vacc{g}");
-            let _ = writeln!(ir, "  {pname} = phi {vty} [%av0_{g}, %vprep], [%vupd{g}, %vcommit]");
-            phi_names.push(pname);
-        }
+        let mut phi_lines = String::new();
+        let mut body_lines = String::new();
         let mut upd_names = Vec::with_capacity(groups as usize);
         let mut ovf_acc: Option<String> = None;
-        for (g, pname) in phi_names.iter().enumerate() {
-            let off = g as u32 * lanes;
-            let _ = writeln!(ir, "  %vi_off{g} = add i32 %vi, {off}");
-            let _ = writeln!(ir, "  %vp{g} = getelementptr {sty}, ptr %in, i32 %vi_off{g}");
-            let _ = writeln!(ir, "  %vl{g} = load {vty}, ptr %vp{g}, align 1");
+        for g in 0..groups {
+            let pname = format!("%vacc{g}");
+            let off = g * lanes;
+            let _ = writeln!(body_lines, "  %vi_off{g} = add i32 %vi, {off}");
+            let _ = writeln!(body_lines, "  %vp{g} = getelementptr {sty}, ptr %in, i32 %vi_off{g}");
+            let _ = writeln!(body_lines, "  %vl{g} = load {vty}, ptr %vp{g}, align 1");
             let (upd, ovf) = emit_vec_reduce_pair(
-                &mut ir,
+                &mut body_lines,
                 op,
                 elem,
                 lanes,
-                (pname, &format!("%vl{g}")),
+                (&pname, &format!("%vl{g}")),
                 &format!("vr{g}"),
                 &mut decls,
             );
+            let _ = writeln!(phi_lines, "  {pname} = phi {vty} [%av0_{g}, %vprep], [{upd}, %vcommit]");
+            phi_names.push(pname);
             upd_names.push(upd);
             if let Some(flag) = ovf {
                 ovf_acc = Some(match ovf_acc {
                     None => flag,
                     Some(prev) => {
                         let m = format!("%vovfm{g}");
-                        let _ = writeln!(ir, "  {m} = or <{lanes} x i1> {prev}, {flag}");
+                        let _ = writeln!(body_lines, "  {m} = or <{lanes} x i1> {prev}, {flag}");
                         m
                     }
                 });
             }
         }
+        ir.push_str(&phi_lines);
+        ir.push_str(&body_lines);
         if let Some(ovf_vec) = ovf_acc {
             let intr = format!("llvm.vector.reduce.or.v{lanes}i1");
             decls.insert(format!("declare i1 @{intr}(<{lanes} x i1>)"));
             let _ = writeln!(ir, "  %any_ovf = call i1 @{intr}(<{lanes} x i1> {ovf_vec})");
-            let _ = writeln!(ir, "  br i1 %any_ovf, label %ovf_replay, label %vcommit, !prof !0");
+            let _ = writeln!(ir, "  br i1 %any_ovf, label %ovf_replay, label %vcommit{cold_prof}");
         } else {
             let _ = writeln!(ir, "  br label %vcommit");
         }
         let _ = writeln!(ir, "vcommit:");
-        for (g, upd) in upd_names.iter().enumerate() {
-            let _ = writeln!(ir, "  %vupd{g} = select i1 true, {vty} {upd}, {vty} {upd}");
-        }
         let _ = writeln!(ir, "  %vnext = add i32 %vi, {k}\n  %vmore = icmp ult i32 %vnext, %vec_end\n  br i1 %vmore, label %vloop, label %vstore\nvstore:");
-        for g in 0..groups {
-            let _ = writeln!(ir, "  store {vty} %vupd{g}, ptr %ap{g}, align {al}");
+        for (g, upd) in upd_names.iter().enumerate() {
+            let _ = writeln!(ir, "  store {vty} {upd}, ptr %ap{g}, align {al}");
         }
         let _ = writeln!(ir, "  br label %tail");
         if op == ReduceOp::CheckedAdd {
@@ -1358,12 +1363,17 @@ pub fn emit_native_reduce_kernel(
     // 3. Merge & recursive binary-tree reduction over leaf results (matching slime_par_for_reduce).
     let _ = writeln!(ir, "\ndefine void @{symbol}_merge(ptr %left, ptr %right, ptr %out) nounwind #0 {{\nentry:");
     let _ = writeln!(ir, "  %lv = load {sty}, ptr %left, align {al}\n  %rv = load {sty}, ptr %right, align {al}");
-    let mres = emit_scalar_reduce_pair(&mut ir, op, elem, "%lv", "%rv", "mg", &mut decls);
+        let mres = emit_scalar_reduce_pair(&mut ir, op, elem, ("%lv", "%rv"), "mg", &cold_prof, &mut decls);
     let _ = writeln!(ir, "  br label %done\ndone:\n  store {sty} {mres}, ptr %out, align {al}\n  ret void\n}}");
     emitted_variants.push(format!("{symbol}_merge"));
 
     // C-ABI callbacks compatible directly with `slime_par_for_reduce`.
-    let _ = writeln!(ir, "\ndefine void @{symbol}_leaf_cb(i64 %lo, i64 %hi, ptr %out, ptr %in_ctx) nounwind #0 {{");
+    let _ = writeln!(ir, "\ndefine void @{symbol}_leaf_cb(i64 %lo, i64 %hi, ptr %out, ptr %in_ctx) nounwind #0 {{\nentry:");
+    let _ = writeln!(ir, "  %neg_lo = icmp slt i64 %lo, 0\n  %neg_hi = icmp slt i64 %hi, 0");
+    let _ = writeln!(ir, "  %inv = icmp sgt i64 %lo, %hi\n  %big_hi = icmp sgt i64 %hi, 2147483647");
+    let _ = writeln!(ir, "  %b0 = or i1 %neg_lo, %neg_hi\n  %b1 = or i1 %inv, %big_hi\n  %bad = or i1 %b0, %b1");
+    let _ = writeln!(ir, "  br i1 %bad, label %oob, label %ok{cold_prof}\noob:");
+    let _ = writeln!(ir, "  call void @__slime_trap(i32 {})\n  unreachable\nok:", TrapCode::OutOfBounds as u32);
     let _ = writeln!(ir, "  %lo32 = trunc i64 %lo to i32\n  %hi32 = trunc i64 %hi to i32");
     let _ = writeln!(ir, "  tail call void @{best_leaf}(i32 %lo32, i32 %hi32, ptr %in_ctx, ptr %out)\n  ret void\n}}");
     let _ = writeln!(ir, "\ndefine void @{symbol}_merge_cb(ptr %left, ptr %right, ptr %out, ptr %ctx) nounwind #0 {{");

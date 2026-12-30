@@ -732,12 +732,13 @@ pub(crate) fn emit_module_inner(
                 // Keep `{symbol}_simd` directly at 128-bit for existing C ABI and
                 // disassembly checks, and emit wider feature-selected variants
                 // (`_simd_w256`, `_simd_w512`) whenever the resolved CPU supports them.
-                compute::append_simd_width_named(&mut out, &batch.symbol, "_simd", 128, &plan, &mut batch_decls);
+                let cold_true = tbaa.cold_trap_true();
+                compute::append_simd_width_named(&mut out, &batch.symbol, "_simd", 128, &plan, &cold_true, &mut batch_decls);
                 exported.push(vector);
                 let mut wide_best = None;
                 for w in resolved_cpu.legal_vector_widths_bits(triple) {
                     if w > 128 {
-                        compute::append_simd_width(&mut out, &batch.symbol, w, &plan, &mut batch_decls);
+                        compute::append_simd_width(&mut out, &batch.symbol, w, &plan, &cold_true, &mut batch_decls);
                         let wide_sym = format!("{}_simd_w{w}", batch.symbol);
                         exported.push(wide_sym);
                         wide_best = Some((format!("_simd_w{w}"), w / plan.elem_bits()));

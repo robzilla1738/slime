@@ -783,7 +783,7 @@ fn plan_full_internal(
 pub(crate) fn append_simd(ir: &mut String, batch: &str, plan: &FullVectorPlan, target: Target) {
     let mut decls = BTreeSet::new();
     let (suffix, lanes) = ("_simd", 128 / plan.elem_bits());
-    append_simd_variant(ir, batch, suffix, plan, target, lanes, &mut decls);
+    append_simd_variant(ir, batch, suffix, plan, target, lanes, "", &mut decls);
     for decl in decls {
         ir.push_str(&decl);
         ir.push('\n');
@@ -799,13 +799,14 @@ pub(crate) fn append_simd_width_named(
     suffix: &str,
     width_bits: u32,
     plan: &FullVectorPlan,
+    cold_true: &str,
     decls: &mut BTreeSet<String>,
 ) {
     let lanes = width_bits / plan.elem_bits();
     if lanes < 2 {
         return;
     }
-    append_simd_variant(ir, batch, suffix, plan, Target::Native, lanes, decls);
+    append_simd_variant(ir, batch, suffix, plan, Target::Native, lanes, cold_true, decls);
 }
 
 pub(crate) fn append_simd_width(
@@ -813,12 +814,14 @@ pub(crate) fn append_simd_width(
     batch: &str,
     width_bits: u32,
     plan: &FullVectorPlan,
+    cold_true: &str,
     decls: &mut BTreeSet<String>,
 ) {
     let suffix = format!("_simd_w{width_bits}");
-    append_simd_width_named(ir, batch, &suffix, width_bits, plan, decls);
+    append_simd_width_named(ir, batch, &suffix, width_bits, plan, cold_true, decls);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_simd_variant(
     ir: &mut String,
     batch: &str,
@@ -826,6 +829,7 @@ fn append_simd_variant(
     plan: &FullVectorPlan,
     target: Target,
     lanes: u32,
+    cold_true: &str,
     decls: &mut BTreeSet<String>,
 ) {
     let sty = plan.scalar_llvm_ty();
@@ -867,7 +871,7 @@ vector:
   %x = load {vty}, ptr %pa, align 1
   %y = load {vty}, ptr %pb, align 1
 {body}  %any_ovf = call i1 @{ovf_intr}(<{lanes} x i1> {ovf_vec})
-  br i1 %any_ovf, label %ovf_tail, label %commit, !prof !0
+  br i1 %any_ovf, label %ovf_tail, label %commit{cold_true}
 commit:
   store {vty} {value}, ptr %po, align 1
   %next = add i32 %i, {lanes}

@@ -140,55 +140,46 @@ impl ResolvedCpu {
     /// Widest legal SIMD register width in bits for `triple` under these features,
     /// or `0` when the target must execute strictly scalar loops.
     pub fn simd_width_bits(&self, triple: &str) -> u32 {
-        if triple.starts_with("x86_64-") {
-            if self.has_feature("avx512f") {
-                512
-            } else if self.has_feature("avx2") {
-                256
-            } else if self.feature_enabled("sse2", true) {
-                128
-            } else {
-                0
-            }
-        } else if triple.starts_with("i686-") {
-            if self.has_feature("avx512f") {
-                512
-            } else if self.has_feature("avx2") {
-                256
-            } else if self.has_feature("sse2") {
-                128
-            } else {
-                0
-            }
-        } else if triple.starts_with("aarch64-") || triple.starts_with("arm64-") {
-            if self.feature_enabled("neon", true) {
-                128
-            } else {
-                0
-            }
-        } else if triple.starts_with("wasm32") {
-            if self.has_feature("simd128") {
-                128
-            } else {
-                0
-            }
-        } else {
-            0
-        }
+        self.legal_vector_widths_bits(triple).into_iter().max().unwrap_or(0)
     }
 
     /// Ascending list of legal SIMD widths (in bits) supported on `triple`.
+    /// Each width is gated on its own architectural feature so e.g.
+    /// `+avx512f,-avx2` never advertises 256-bit AVX2.
     pub fn legal_vector_widths_bits(&self, triple: &str) -> Vec<u32> {
-        let max_bits = self.simd_width_bits(triple);
-        [128u32, 256, 512]
-            .into_iter()
-            .filter(|&w| w <= max_bits)
-            .collect()
+        let mut widths = Vec::new();
+        if triple.starts_with("x86_64-") {
+            if self.feature_enabled("sse2", true) {
+                widths.push(128);
+            }
+            if self.has_feature("avx2") {
+                widths.push(256);
+            }
+            if self.has_feature("avx512f") {
+                widths.push(512);
+            }
+        } else if triple.starts_with("i686-") {
+            if self.has_feature("sse2") {
+                widths.push(128);
+            }
+            if self.has_feature("avx2") {
+                widths.push(256);
+            }
+            if self.has_feature("avx512f") {
+                widths.push(512);
+            }
+        } else if triple.starts_with("aarch64-") || triple.starts_with("arm64-") {
+            if self.feature_enabled("neon", true) {
+                widths.push(128);
+            }
+        } else if triple.starts_with("wasm32") && self.has_feature("simd128") {
+            widths.push(128);
+        }
+        widths
     }
 
     pub fn supports_width_bits(&self, triple: &str, width_bits: u32) -> bool {
-        width_bits == 0
-            || (matches!(width_bits, 128 | 256 | 512) && width_bits <= self.simd_width_bits(triple))
+        width_bits == 0 || self.legal_vector_widths_bits(triple).contains(&width_bits)
     }
 
     /// Chooses the widest legal power-of-two lane count for an element of `elem_bits`,

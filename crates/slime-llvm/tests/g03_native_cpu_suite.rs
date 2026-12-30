@@ -12,7 +12,7 @@
 use slime_llvm::emit::compute::{
     explain_native_simd_miss, Batch, Buffer, MissedOptReason,
 };
-use slime_llvm::emit::emit_module_with_compute;
+use slime_llvm::emit::{emit_module_with_build_sources, emit_module_with_compute};
 use slime_llvm::CodegenOptions;
 use slime_llvm::simd::native_cpu::{
     emit_native_map_kernel, emit_native_reduce_kernel, CpuElemTy, ReduceOp, MAX_CPU_WORKERS,
@@ -674,5 +674,219 @@ fn emit_module_with_compute_handles_checked_i32_and_f64_and_wide_v3() {
         .output()
         .expect("clang");
     assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round1_review_defects_all_fixed() {
+    // Defect #5: +avx512f,-avx2 must NOT advertise 256-bit AVX2.
+    let no_avx2 = ResolvedCpu::with_features(
+        "avx512-no-avx2",
+        "x86-64",
+        vec!["+avx512f".into(), "-avx2".into()],
+    );
+    assert_eq!(no_avx2.legal_vector_widths_bits("x86_64-unknown-linux-gnu"), vec![128, 512]);
+    assert!(!no_avx2.supports_width_bits("x86_64-unknown-linux-gnu", 256));
+    assert!(no_avx2.supports_width_bits("x86_64-unknown-linux-gnu", 512));
+    assert_eq!(no_avx2.simd_width_bits("x86_64-unknown-linux-gnu"), 512);
+
+    // Defect #6: non-standard requested_bits (192, 64) must record VectorWidthFallback.
+    let f_reassign = {
+        let mut f = Function::new("reassign", Type::F32, sp());
+        f.is_pub = true;
+        let px = f.add_param("x", Type::F32, true, sp());
+        let py = f.add_param("y", Type::F32, false, sp());
+        let bb = f.add_block();
+        let z = f.add_local("z", Type::F32, false, sp());
+        f.block_mut(bb).stmts.push(Statement::Assign {
+            place: Place::local(px),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::FAdd,
+                lhs: Operand::copy_local(px),
+                rhs: Operand::copy_local(py),
+            },
+            span: sp(),
+        });
+        f.block_mut(bb).stmts.push(Statement::Assign {
+            place: Place::local(z),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::FMul,
+                lhs: Operand::copy_local(px),
+                rhs: Operand::Const(ConstValue::F32(2.0)),
+            },
+            span: sp(),
+        });
+        f.block_mut(bb).set_term(Terminator::Return { value: Operand::copy_local(z), span: sp() });
+        f
+    };
+    let avx2 = ResolvedCpu::with_features("x86-64-v3", "x86-64-v3", vec!["+sse2".into(), "+avx2".into()]);
+    let k_192 = emit_native_map_kernel(&f_reassign, "rmap", "x86_64-unknown-linux-gnu", &avx2, Some(192), 1)
+        .expect("map 192");
+    assert_eq!(k_192.report.selected_bits, 128);
+    assert!(matches!(
+        k_192.report.missed.first().map(|r| &r.reason),
+        Some(MissedOptReason::VectorWidthFallback { requested_bits: 192, selected_bits: 128, .. })
+    ));
+    let k_64 = emit_native_map_kernel(&f_reassign, "rmap64", "x86_64-unknown-linux-gnu", &avx2, Some(64), 1)
+        .expect("map 64");
+    assert_eq!(k_64.report.selected_bits, 0);
+    assert!(matches!(
+        k_64.report.missed.first().map(|r| &r.reason),
+        Some(MissedOptReason::VectorWidthFallback { requested_bits: 64, selected_bits: 0, .. })
+    ));
+    let k_0 = emit_native_map_kernel(&f_reassign, "rmap0", "x86_64-unknown-linux-gnu", &avx2, Some(0), 1)
+        .expect("map 0");
+    assert_eq!(k_0.report.selected_bits, 0);
+    assert!(k_0.report.missed.is_empty());
+
+    let r_192 = emit_native_reduce_kernel("rred", ReduceOp::FAdd, CpuElemTy::F64, "x86_64-unknown-linux-gnu", &avx2, Some(192), 1)
+        .expect("red 192");
+    assert_eq!(r_192.report.selected_bits, 128);
+    assert!(matches!(
+        r_192.report.missed.first().map(|r| &r.reason),
+        Some(MissedOptReason::VectorWidthFallback { requested_bits: 192, selected_bits: 128, .. })
+    ));
+    assert!(!r_192.ir.contains("select i1 true,"));
+    assert!(!k_192.ir.contains("!prof !0"));
+    assert!(!r_192.ir.contains("!prof !0"));
+
+    // Defect #3: DebugInfo (sources = Some) + CheckedAdd i32 batch must pass llc -verify-machineinstrs.
+    let mut dbg_mod = Module::new("dbg_checked_batch");
+    let f_chk = make_map_fn("chk_add", Type::I32, 2, |f, bb, p| {
+        bin_stmt(f, bb, "r", Type::I32, BinOp::CheckedAdd, Operand::copy_local(p[0]), Operand::copy_local(p[1]))
+    });
+    dbg_mod.add_function(f_chk);
+    let mut sources = slime_diagnostics::SourceMap::new();
+    sources.add_file("chk.slime", "fn chk_add(a: i32, b: i32) -> i32 { a + b }\n");
+    let batches = vec![Batch {
+        function: "chk_add".into(),
+        symbol: "slime_map_chk_add".into(),
+        buffers: (0..3).map(|_| Buffer { stride: 4, fields: std::iter::once(0..4).collect() }).collect(),
+        simd: true,
+    }];
+    let triple = slime_llvm::emit::host_triple();
+    let dbg_opts = CodegenOptions {
+        target: Target::Native,
+        native_triple: triple.into(),
+        target_cpu: TargetCpu::Native,
+        simd128: true,
+        ..CodegenOptions::default()
+    };
+    let dbg_emitted = emit_module_with_build_sources(
+        &dbg_mod,
+        &dbg_opts,
+        Some(&sources),
+        &batches,
+        false,
+        None,
+        Some(&sources),
+    )
+    .expect("emit debug checked batch");
+    assert!(!dbg_emitted.llvm_ir.contains("label %commit, !prof !0"));
+    let dir = temp_dir("r1_defects");
+    let dbg_ll = dir.join("dbg_batch.ll");
+    let dbg_asm = dir.join("dbg_batch.s");
+    fs::write(&dbg_ll, &dbg_emitted.llvm_ir).expect("write dbg ll");
+    let llc = Command::new("llc")
+        .args(["-verify-machineinstrs", "-O2", "-filetype=asm"])
+        .arg(&dbg_ll)
+        .args(["-o"])
+        .arg(&dbg_asm)
+        .output()
+        .expect("llc");
+    assert!(llc.status.success(), "llc failed: {}", String::from_utf8_lossy(&llc.stderr));
+
+    // Defects #1, #2, #4: native execution of param reassignment, chunk negative bounds, and leaf_cb i64 range trap.
+    let cpu = resolve_target_cpu(Target::Native, TargetCpu::Native, triple, true);
+    let k_rp = emit_native_map_kernel(&f_reassign, "rp", triple, &cpu, None, 1).expect("rp map");
+    let k_red = emit_native_reduce_kernel("rl", ReduceOp::FAdd, CpuElemTy::F64, triple, &cpu, None, 1).expect("rl red");
+    let mut decls = BTreeSet::new();
+    decls.extend(k_rp.decls.iter().cloned());
+    decls.extend(k_red.decls.iter().cloned());
+    let mut ll = format!(
+        "target triple = \"{triple}\"\n\
+         declare void @__slime_trap(i32)\n{}\n{}\n",
+        k_rp.ir, k_red.ir
+    );
+    for d in decls {
+        ll.push_str(&d);
+        ll.push('\n');
+    }
+    ll.push_str("!1 = distinct !{!1, !{!\"llvm.loop.vectorize.enable\", i1 false}, !{!\"llvm.loop.unroll.disable\"}}\n");
+    ll.push_str(&format!("attributes #0 = {{ \"target-cpu\"=\"{}\" }}\n", cpu.cpu));
+    let ll_path = dir.join("r1.ll");
+    fs::write(&ll_path, ll).expect("write r1 ll");
+    let c_src = r#"
+#include <assert.h>
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+extern uint32_t rp_scalar(uint32_t n, const float *x, const float *y, float *out);
+extern uint32_t rp_simd(uint32_t n, const float *x, const float *y, float *out);
+extern uint32_t rp_chunk(int32_t lo, int32_t hi, const float *x, const float *y, float *out);
+extern void rl_leaf_cb(int64_t lo, int64_t hi, double *out, const double *in);
+static jmp_buf g_jmp;
+static volatile int32_t g_trap = 0;
+void __slime_trap(int32_t code) { g_trap = code; longjmp(g_jmp, 1); }
+static void expect_oob(int64_t lo, int64_t hi, const double *in) {
+    double out = 0.0;
+    g_trap = 0;
+    if (setjmp(g_jmp) == 0) {
+        rl_leaf_cb(lo, hi, &out, in);
+        fprintf(stderr, "expected trap for leaf_cb(%lld, %lld)\n", (long long)lo, (long long)hi);
+        assert(0);
+    }
+    assert(g_trap == 3);
+}
+int main(void) {
+    enum { N = 19 };
+    float x[N], y[N], os[N], ov[N];
+    for (int i = 0; i < N; i++) { x[i] = 10.0f + (float)i; y[i] = 1.0f + (float)i; os[i] = -99.0f; ov[i] = -99.0f; }
+    assert(rp_scalar(N, x, y, os) == N);
+    assert(rp_simd(N, x, y, ov) == N / 4 || rp_simd(N, x, y, ov) == N / 8 || rp_simd(N, x, y, ov) == N / 16);
+    assert(os[0] == 22.0f && ov[0] == 22.0f);
+    for (int i = 0; i < N; i++) {
+        float exp = (x[i] + y[i]) * 2.0f;
+        assert(os[i] == exp && ov[i] == exp);
+    }
+    /* Defect #2: negative or inverted chunk bounds must return 0 with zero writes. */
+    float guard[16];
+    for (int i = 0; i < 16; i++) guard[i] = -7.0f;
+    assert(rp_chunk(-5, -1, x + 8, y + 8, guard + 8) == 0);
+    assert(rp_chunk(-1, 4, x + 8, y + 8, guard + 8) == 0);
+    assert(rp_chunk(5, -1, x + 8, y + 8, guard + 8) == 0);
+    assert(rp_chunk(5, 2, x + 8, y + 8, guard + 8) == 0);
+    assert(rp_chunk(3, 3, x + 8, y + 8, guard + 8) == 0);
+    for (int i = 0; i < 16; i++) assert(guard[i] == -7.0f);
+    assert(rp_chunk(0, 5, x, y, guard) == 5 && guard[0] == 22.0f && guard[4] == (14.0f + 5.0f) * 2.0f);
+    /* Defect #4: leaf_cb validates i64 bounds before truncating to i32. */
+    double din[16], dout = -1.0;
+    for (int i = 0; i < 16; i++) din[i] = 1.0;
+    rl_leaf_cb(0, 10, &dout, din);
+    assert(dout == 10.0);
+    rl_leaf_cb(5, 5, &dout, din);
+    assert(dout == 0.0);
+    expect_oob(-1, 4, din);
+    expect_oob(0, (int64_t)2147483648LL, din);
+    expect_oob((int64_t)4294967296LL, (int64_t)4294967300LL, din);
+    expect_oob(5, 3, din);
+    return 0;
+}
+"#;
+    let c_path = dir.join("r1.c");
+    let exe = dir.join("r1_bin");
+    fs::write(&c_path, c_src).expect("write r1 c");
+    let c = Command::new("clang")
+        .args(["-std=c11", "-O2", "-ffp-contract=off"])
+        .arg(&c_path)
+        .args(["-x", "ir"])
+        .arg(&ll_path)
+        .args(["-o"])
+        .arg(&exe)
+        .output()
+        .expect("compile r1");
+    assert!(c.status.success(), "clang failed: {}", String::from_utf8_lossy(&c.stderr));
+    let r = Command::new(&exe).output().expect("run r1");
+    assert!(r.status.success(), "r1 failed: {}", String::from_utf8_lossy(&r.stderr));
     let _ = fs::remove_dir_all(&dir);
 }
