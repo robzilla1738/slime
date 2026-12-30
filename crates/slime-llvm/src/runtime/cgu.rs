@@ -341,12 +341,13 @@ fn has_debug_cu(llvm_ir: &str) -> bool {
     llvm_ir.lines().any(|line| line.starts_with("!llvm.dbg.cu = "))
 }
 
-fn find_outside_strings(text: &str, needle: &str) -> Option<usize> {
+fn find_outside_strings_pos(text: &str, needle: &str, last: bool) -> Option<usize> {
     let bytes = text.as_bytes();
     let nbytes = needle.as_bytes();
     if nbytes.is_empty() || bytes.len() < nbytes.len() {
         return None;
     }
+    let mut found = None;
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b';' {
@@ -356,7 +357,10 @@ fn find_outside_strings(text: &str, needle: &str) -> Option<usize> {
             continue;
         }
         if bytes[i..].starts_with(nbytes) {
-            return Some(i);
+            if !last {
+                return Some(i);
+            }
+            found = Some(i);
         }
         if bytes[i] == b'"' {
             i += 1;
@@ -368,7 +372,15 @@ fn find_outside_strings(text: &str, needle: &str) -> Option<usize> {
         }
         i += 1;
     }
-    None
+    found
+}
+
+fn find_outside_strings(text: &str, needle: &str) -> Option<usize> {
+    find_outside_strings_pos(text, needle, false)
+}
+
+fn rfind_outside_strings(text: &str, needle: &str) -> Option<usize> {
+    find_outside_strings_pos(text, needle, true)
 }
 
 fn split_global_def(line: &str) -> Option<(&str, &str)> {
@@ -382,6 +394,9 @@ fn has_unsupported_construct(llvm_ir: &str) -> bool {
     llvm_ir.lines().any(|line| {
         line.starts_with("!llvm.dbg.cu = ")
             || line.starts_with("module asm ")
+            || ((line.starts_with("define ") || line.starts_with("declare "))
+                && (find_outside_strings(line, " comdat").is_some()
+                    || find_outside_strings(line, " section \"").is_some()))
             || (line.starts_with('@')
                 && split_global_def(line).is_some_and(|(_, rhs)| {
                     find_outside_strings(rhs, "alias ") == Some(0)
@@ -589,17 +604,27 @@ fn define_to_declare(header: &str, promote_hidden: bool, is_windows: bool) -> St
     let mut depth = 0i32;
     let mut close_idx = None;
     let mut after_at = false;
+    let mut in_quote = false;
     for (i, ch) in rest.char_indices() {
-        if ch == '@' {
-            after_at = true;
-        } else if after_at && ch == '(' {
-            depth += 1;
-        } else if after_at && ch == ')' {
-            depth -= 1;
-            if depth == 0 {
-                close_idx = Some(i + 1);
-                break;
+        if in_quote {
+            if ch == '"' {
+                in_quote = false;
             }
+            continue;
+        }
+        match ch {
+            '"' => in_quote = true,
+            ';' => break,
+            '@' => after_at = true,
+            '(' if after_at => depth += 1,
+            ')' if after_at => {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(i + 1);
+                    break;
+                }
+            }
+            _ => {}
         }
     }
     let sig = close_idx.map_or_else(|| rest.trim_end_matches('{').trim_end(), |end| &rest[..end]);
@@ -637,9 +662,13 @@ fn global_to_extern(line: &str, promote_hidden: bool, is_windows: bool) -> Optio
     let after_kind = after_kind.trim_start();
     let ty_end = parse_llvm_type_len(after_kind)?;
     let ty = &after_kind[..ty_end];
-    let align = after_kind
-        .rfind(", align ")
-        .map_or("", |pos| &after_kind[pos..]);
+    let align = rfind_outside_strings(after_kind, ", align ").map_or("", |pos| {
+        after_kind[pos..]
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+    });
     let vis = if promote_hidden && !is_windows {
         " hidden"
     } else {

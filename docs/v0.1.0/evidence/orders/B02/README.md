@@ -12,6 +12,7 @@
 - `a50a7c02c088f64fcbf01eef8360df2e2071ab16` — merge `origin/v0.1.0/integration` (`3099f65c`, `D02`)
 - `aebb765b80062815a98aa5e275a8637812078354` — merge `origin/v0.1.0/integration` (`614019d7`, `S02`, `L02`, PR #72, PR #71)
 - Final commit adds this evidence file and cleans up two `unused_assignments` warnings plus splits `trivia_grow` vs `trivia_same` in `crates/slime-db/tests/b02_incremental_soundness.rs` (`#[ignore] fn multi_pkg_1m_benchmark`).
+- Round 2 fixes (`#241`, after `3a8d4564` review return): 3 CGU partitioner defects in `crates/slime-llvm/src/runtime/cgu.rs` + 3 regressions in `crates/slime-llvm/tests/b02_cgu_soundness.rs`.
 
 **Hosts / toolchains measured:**
 - **macOS ARM64 (local):** `Darwin 27.3.0 arm64` (`Apple M5 Max`, 18 CPUs, `137438953472` B RAM), `rustc 1.100.1 (20ddd0171 2026-11-25)`, `Homebrew clang version 23.1.8`, Node `v26.15.1`
@@ -43,6 +44,7 @@ Delta vs `origin/v0.1.0/integration` (`614019d7`): 17 files (`+1739 / -249` befo
    - Line-aware `has_debug_cu`, `find_outside_strings`, `split_global_def`, and `has_unsupported_construct` prevent string literals or comments containing `!llvm.dbg.cu = `, ` = alias `, ` section "..."`, or `global ` from disabling partitioning or corrupting extern declarations.
    - `IrFn.text` stores a `&'a str` slice recorded directly during line scan (removes fragile `llvm_ir[cursor..].find(func.header)` and per-function `String` copy).
    - `replace_linkage_in_prefix` scopes `promote_define_header` to `0..@` and `promote_global_def` to the RHS header prefix before `global ` / `constant `; `global_to_extern` uses `split_global_def` plus `find_outside_strings`.
+   - Round 2 (`#241`): `find_outside_strings_pos` backs `rfind_outside_strings` so `global_to_extern` locates `, align ` outside string literals and `;` comments (stripping trailing `;` comments); `define_to_declare` skips `"..."` quoted spans and `;` comments when tracking `(` / `)` depth after `@`; `has_unsupported_construct` checks ` comdat` and ` section "` on `define ` and `declare ` lines outside strings/comments.
 
 ## Failing baseline controls and passing fixes
 
@@ -105,6 +107,29 @@ Observed results (exit `0`):
 Additional macOS test suites run on `88fcb3ec` (before merging `250534eb`/`3099f65c`/`614019d7`):
 - `issue6`: `6/6` (`6.91s`), `large_projects`: `6/6` (`2.64s`), `native_handles`: `11/11` (`8.28s`), `rust_reuse`: `1/1` (`8.32s`), `watch_stdin`: `5/5` (`0.71s`), `watch_repair`: `5/6` under host load (`staggered_whole_file_repairs_and_undo_publish_one_generation_each` failed once at `watch_repair.rs:158`), then passed `1/1` on isolated rerun.
 - `slime-db --test r13_repo_attack`: `1/1` (`237.02s`).
+
+## Round 2 review fixes (`#241`, macOS ARM64)
+
+Returned at `3a8d4564` for 3 defects in `crates/slime-llvm/src/runtime/cgu.rs` (reviewer's blind `b02_review_cgu_adversarial`: 2/5 pass, 3/5 fail before fix). All 3 fixed and covered in `crates/slime-llvm/tests/b02_cgu_soundness.rs`:
+1. `define_to_declare` skips `"..."` quotes and `;` comments while matching `(` / `)` after `@` (`quoted_function_name_with_parens_declares_and_rewrites_intact`).
+2. `global_to_extern` uses `rfind_outside_strings(after_kind, ", align ")` and trims trailing `;` comments (`global_literal_containing_align_does_not_leak_into_extern_declaration`).
+3. `has_unsupported_construct` rejects ` comdat` and ` section "` on `define ` / `declare ` lines outside strings/comments (`define_and_declare_with_section_or_comdat_disable_partitioning`).
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+cargo test --locked -p slime-llvm --lib cgu
+cargo test --locked -p slime-llvm --test b02_cgu_soundness --test r19_review_cgu_adversarial
+cargo test --locked -p slime-cli --test cgu_libc_isolation
+cargo clippy --locked -p slime-llvm --all-targets -- -D warnings
+```
+
+Observed results (exit `0`):
+- `slime-llvm --lib cgu`: `4 passed; 0 failed` (`0.00s`)
+- `slime-llvm --test b02_cgu_soundness`: `6 passed; 0 failed` (`0.00s`)
+- `slime-llvm --test r19_review_cgu_adversarial`: `7 passed; 0 failed` (`0.00s`)
+- `slime-cli --test cgu_libc_isolation`: `1 passed; 0 failed` (`2.56s`)
+- `cargo clippy --locked -p slime-llvm --all-targets -- -D warnings`: `0` warnings (`5.27s`)
+- Note: Linux `ci_perf_guard` / `f100` / `multi_pkg_1m_benchmark` above ran on `257efa3b`; Round 2 changes only `cgu.rs` (`+45 / -16` lines in helper parsing, zero new dependencies, and `cgu_libc_isolation` + `b02_cgu_soundness` re-verified on macOS).
 
 ## Linux x86-64 benchmarks, watch harnesses, and paired perf guard
 

@@ -165,3 +165,115 @@ define i32 @main() {
         "foo unit missing real_target declaration/definition due to comment match:\n{foo_unit}"
     );
 }
+
+#[test]
+fn quoted_function_name_with_parens_declares_and_rewrites_intact() {
+    let ir = "\
+source_filename = \"parens\"
+define internal i32 @\"__pkg_a__fn(with)parens\"(i32 %x) nounwind {
+  ret i32 %x
+}
+define i32 @__pkg_b__caller() nounwind {
+  %r = call i32 @\"__pkg_a__fn(with)parens\"(i32 7)
+  ret i32 %r
+}
+";
+    let units = (2..=8)
+        .find_map(|n| {
+            let us = partition_module_ir(ir, n, false).expect("ok")?;
+            let joined = us.join("\n");
+            joined.contains("declare hidden i32 @").then_some(joined)
+        })
+        .expect("should split across at least one unit count");
+    assert!(
+        units.contains("declare hidden i32 @\"__slime_cgu___pkg_a__fn(with)parens\"(i32 %x)")
+            && units.contains("define hidden i32 @\"__slime_cgu___pkg_a__fn(with)parens\"(i32 %x) nounwind {")
+            && units.contains("call i32 @\"__slime_cgu___pkg_a__fn(with)parens\"(i32 7)"),
+        "quoted fn name with parens was truncated or missed rewrite:\n{units}"
+    );
+}
+
+#[test]
+fn global_literal_containing_align_does_not_leak_into_extern_declaration() {
+    let ir = "\
+source_filename = \"align_lit\"
+@__pkg_a__msg = internal constant [16 x i8] c\"foo, align 16\\00\\00\\00\"
+@__pkg_a__msg2 = internal constant [16 x i8] c\"bar, align 16\\00\\00\\00\", align 4 ; , align 32
+define ptr @__pkg_a__owner() nounwind {
+  %a = getelementptr inbounds [16 x i8], ptr @__pkg_a__msg, i64 0, i64 0
+  %b = getelementptr inbounds [16 x i8], ptr @__pkg_a__msg2, i64 0, i64 0
+  ret ptr %b
+}
+define ptr @__pkg_b__reader() nounwind {
+  %a = getelementptr inbounds [16 x i8], ptr @__pkg_a__msg, i64 0, i64 0
+  %b = getelementptr inbounds [16 x i8], ptr @__pkg_a__msg2, i64 0, i64 0
+  ret ptr %b
+}
+";
+    let units = partition_module_ir(ir, 2, false)
+        .expect("ok")
+        .expect("partitioned across two packages");
+    let joined = units.join("\n");
+    assert!(
+        joined.contains("@__slime_cgu___pkg_a__msg = external hidden constant [16 x i8]\n"),
+        "literal `, align 16` leaked into extern declaration:\n{joined}"
+    );
+    assert!(
+        joined.contains("@__slime_cgu___pkg_a__msg2 = external hidden constant [16 x i8], align 4\n"),
+        "real `, align 4` lost or trailing comment leaked:\n{joined}"
+    );
+}
+
+#[test]
+fn define_and_declare_with_section_or_comdat_disable_partitioning() {
+    let fn_section = "\
+source_filename = \"fn_sec\"
+define internal i32 @__pkg_a__hot() section \".text.hot\" {
+  ret i32 1
+}
+define i32 @__pkg_b__main() {
+  %r = call i32 @__pkg_a__hot()
+  ret i32 %r
+}
+";
+    assert_eq!(partition_module_ir(fn_section, 2, false).unwrap(), None);
+
+    let fn_comdat = "\
+source_filename = \"fn_comdat\"
+define internal i32 @__pkg_a__grp() comdat {
+  ret i32 1
+}
+define i32 @__pkg_b__main() {
+  %r = call i32 @__pkg_a__grp()
+  ret i32 %r
+}
+";
+    assert_eq!(partition_module_ir(fn_comdat, 2, false).unwrap(), None);
+
+    let decl_section = "\
+source_filename = \"decl_sec\"
+declare i32 @ext() section \".text.ext\"
+define i32 @__pkg_a__a() {
+  ret i32 1
+}
+define i32 @__pkg_b__b() {
+  %r = call i32 @ext()
+  ret i32 %r
+}
+";
+    assert_eq!(partition_module_ir(decl_section, 2, false).unwrap(), None);
+
+    // Comment or quoted identifier must not falsely trigger fallback.
+    let comment_only = "\
+source_filename = \"fn_comment\"
+define internal i32 @\"__pkg_a__a comdat\"() {
+  ; section \".text.hot\" comdat
+  ret i32 1
+}
+define i32 @__pkg_b__b() {
+  %r = call i32 @\"__pkg_a__a comdat\"()
+  ret i32 %r
+}
+";
+    assert!(partition_module_ir(comment_only, 2, false).unwrap().is_some());
+}
