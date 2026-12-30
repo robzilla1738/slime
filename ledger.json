@@ -282,6 +282,24 @@
   }
  },
  "active": {
+  "H14": {
+   "agent": "larch",
+   "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
+   "commit": "6bc34677acd85d5b4f6e8e4b9a838f4dd8dd754b",
+   "evidence": "docs/v0.1.0/evidence/orders/H14/README.md",
+   "returned": "H14 edits .github/workflows/ci.yml (job label 22-gate -> 23-gate) but does not update R19's workflow pin in bench/v008/ci/audit.py: REVIEWED_WORKFLOW remains 0db855475d4f69d881931ccd4254986db6615e73ac069ad8b43137098d23c267 while sha256(ci.yml) is ddba12aa3a3257dd9a953d1bce48093665bf058c72ad8170a446999cf1b14e09. python3 -B bench/v008/ci/test_audit.py now fails 4/8 with ValueError: unreviewed provider inventory or workflow (base d65964ff passes 8/8), and ci.yml Linux/macOS jobs run bench/v008/qualify.sh which calls test_audit.py, so CI and qualification fail. Either leave ci.yml unchanged or renew writes for bench/v008/ci/audit.py and update REVIEWED_WORKFLOW to the reviewed new workflow digest, then rerun test_audit.py.",
+   "since": "2026-12-30T03:45:50Z",
+   "submitted": "2026-12-30T05:30:16Z",
+   "until": "2026-12-30T17:40:18Z",
+   "writes": [
+    ".github/workflows/ci.yml",
+    "crates/slime-check/src/checker/incremental.rs",
+    "crates/slime-db/src/db.rs",
+    "crates/slime-db/tests/h14_incremental_literal_coercion.rs",
+    "runtime",
+    "tools/ci.sh"
+   ]
+  },
   "L01": {
    "agent": "wren",
    "branch": "v0.1.0/work/L01-publish-one-semantic-contract-per-functi",
@@ -372,22 +390,5 @@
    "reviewer": "cedar"
   }
  },
- "review": {
-  "H14": {
-   "agent": "larch",
-   "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
-   "commit": "6bc34677acd85d5b4f6e8e4b9a838f4dd8dd754b",
-   "evidence": "docs/v0.1.0/evidence/orders/H14/README.md",
-   "since": "2026-12-30T03:45:50Z",
-   "submitted": "2026-12-30T05:30:16Z",
-   "writes": [
-    ".github/workflows/ci.yml",
-    "crates/slime-check/src/checker/incremental.rs",
-    "crates/slime-db/src/db.rs",
-    "crates/slime-db/tests/h14_incremental_literal_coercion.rs",
-    "runtime",
-    "tools/ci.sh"
-   ]
-  }
- }
+ "review": {}
 }
