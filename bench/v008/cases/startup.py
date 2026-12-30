@@ -21,6 +21,7 @@ def run(slime, work):
     source.write_text(src.replace(ready, '''    Console.eprintln("private-payload")
     let _ = ready_ch.recv_wait(max_dl)
 ''' + ready))
+    (work / "slime.toml").write_text('[package]\nname = "stalled"\nedition = "0.4"\n')
     subprocess.run([slime, "build", source, "--backend", "native", "--release",
                     "--record-runtime", "-o", work], check=True, timeout=180)
     result = subprocess.run(
