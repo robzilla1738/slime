@@ -1,0 +1,5 @@
+[package]
+name = "json_api_parse"
+version = "0.1.0"
+edition = "0.5"
+entry = "src/main.slime"

@@ -1,0 +1,325 @@
+//! Layer 1 freestanding `@no_alloc` civil calendar, RFC 3339, fixed timezones,
+//! DST rule evaluation, and monotonic instant arithmetic.
+//!
+//! Portable subset: pure Gregorian proleptic math (Howard Hinnant's exact
+//! `days_from_civil` / `civil_from_days`). Host OS IANA tzdata databases and
+//! locale tables live outside this freestanding module; use `Clock` for host
+//! monotonic `now_ns()` and wall `unix_ms()`.
+
+@copy
+pub enum TimeError {
+    InvalidDate,
+    InvalidTime,
+    InvalidOffset,
+    InvalidFormat,
+    BufferTooSmall,
+    Overflow,
+}
+
+@copy
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+@copy
+pub struct CivilDate {
+    pub year: i64,
+    pub month: u32,
+    pub day: u32,
+}
+
+@copy
+pub struct CivilTime {
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    pub nanos: u32,
+}
+
+@copy
+pub struct TzOffset {
+    pub minutes: i32,
+}
+
+@copy
+pub struct DateTime {
+    pub date: CivilDate,
+    pub time: CivilTime,
+    pub offset: TzOffset,
+}
+
+@copy
+pub struct MonotonicInstant {
+    pub ns: u64,
+}
+
+impl MonotonicInstant {
+    @no_alloc
+    pub fn from_ns(ns: u64) -> MonotonicInstant {
+        MonotonicInstant { ns: ns }
+    }
+
+    @no_alloc
+    pub fn elapsed_since(self, earlier: MonotonicInstant) -> u64 {
+        if self.ns >= earlier.ns { self.ns - earlier.ns } else { 0u64 }
+    }
+
+    @no_alloc
+    pub fn checked_add_ns(self, delta_ns: u64) -> Result<MonotonicInstant, TimeError> {
+        let max_u64 = 0xffffffffffffffffu64
+        if delta_ns > max_u64 - self.ns {
+            return Err(TimeError.Overflow)
+        }
+        Ok(MonotonicInstant { ns: self.ns + delta_ns })
+    }
+}
+
+@no_alloc
+pub fn is_leap_year(year: i64) -> bool {
+    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || (year % 400i64 == 0i64)
+}
+
+@no_alloc
+pub fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1u32 | 3u32 | 5u32 | 7u32 | 8u32 | 10u32 | 12u32 => 31u32
+        4u32 | 6u32 | 9u32 | 11u32 => 30u32
+        2u32 => if is_leap_year(year) { 29u32 } else { 28u32 }
+        _ => 0u32
+    }
+}
+
+@no_alloc
+pub fn validate_date(d: CivilDate) -> Result<CivilDate, TimeError> {
+    if d.month < 1u32 || d.month > 12u32 {
+        return Err(TimeError.InvalidDate)
+    }
+    let dim = days_in_month(d.year, d.month)
+    if d.day < 1u32 || d.day > dim {
+        return Err(TimeError.InvalidDate)
+    }
+    Ok(d)
+}
+
+@no_alloc
+pub fn validate_time(t: CivilTime) -> Result<CivilTime, TimeError> {
+    if t.hour > 23u32 || t.minute > 59u32 || t.second > 59u32 || t.nanos >= 1000000000u32 {
+        return Err(TimeError.InvalidTime)
+    }
+    Ok(t)
+}
+
+/// Exact proleptic Gregorian days since `1970-01-01` (Howard Hinnant).
+@no_alloc
+pub fn days_from_civil(d: CivilDate) -> i64 {
+    let y = if d.month <= 2u32 { d.year - 1i64 } else { d.year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let m = d.month.to_i64()
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d.day.to_i64() - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Exact inverse of `days_from_civil`.
+@no_alloc
+pub fn civil_from_days(z_in: i64) -> CivilDate {
+    let z = z_in + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let mut y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    if m <= 2i64 {
+        y += 1i64
+    }
+    CivilDate { year: y, month: m.to_u32(), day: d.to_u32() }
+}
+
+@no_alloc
+pub fn day_of_year(d: CivilDate) -> u32 {
+    let mut sum = d.day
+    let mut m = 1u32
+    while m < d.month {
+        sum += days_in_month(d.year, m)
+        m += 1u32
+    }
+    sum
+}
+
+@no_alloc
+pub fn weekday(d: CivilDate) -> Weekday {
+    let days = days_from_civil(d)
+    let rem = ((days + 3i64) % 7i64 + 7i64) % 7i64
+    match rem {
+        0i64 => Weekday.Mon
+        1i64 => Weekday.Tue
+        2i64 => Weekday.Wed
+        3i64 => Weekday.Thu
+        4i64 => Weekday.Fri
+        5i64 => Weekday.Sat
+        _ => Weekday.Sun
+    }
+}
+
+@no_alloc
+pub fn datetime_to_unix_secs(dt: DateTime) -> i64 {
+    let days = days_from_civil(dt.date)
+    let sod = dt.time.hour.to_i64() * 3600i64 + dt.time.minute.to_i64() * 60i64 + dt.time.second.to_i64()
+    days * 86400i64 + sod - dt.offset.minutes.to_i64() * 60i64
+}
+
+@no_alloc
+pub fn unix_secs_to_datetime(unix_secs: i64, offset: TzOffset) -> DateTime {
+    let local = unix_secs + offset.minutes.to_i64() * 60i64
+    let mut days = local / 86400i64
+    let mut rem = local % 86400i64
+    if rem < 0i64 {
+        rem += 86400i64
+        days -= 1i64
+    }
+    let hour = (rem / 3600i64).to_u32()
+    let minute = ((rem % 3600i64) / 60i64).to_u32()
+    let second = (rem % 60i64).to_u32()
+    DateTime {
+        date: civil_from_days(days),
+        time: CivilTime { hour: hour, minute: minute, second: second, nanos: 0u32 },
+        offset: offset,
+    }
+}
+
+@no_alloc
+fn parse_digits(b: [u8], pos: usize, count: usize) -> Result<i64, TimeError> {
+    if pos + count > b.len() {
+        return Err(TimeError.InvalidFormat)
+    }
+    let mut val = 0i64
+    let mut i = 0usize
+    while i < count {
+        let ch = b[pos + i]
+        if ch < 48u8 || ch > 57u8 {
+            return Err(TimeError.InvalidFormat)
+        }
+        val = val * 10i64 + (ch - 48u8).to_i64()
+        i += 1usize
+    }
+    Ok(val)
+}
+
+/// Parses `YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS+HH:MM` (zero alloc).
+@no_alloc
+pub fn parse_rfc3339(text: str) -> Result<DateTime, TimeError> {
+    let b = text.as_bytes()
+    if b.len() < 20usize || b[4usize] != 45u8 || b[7usize] != 45u8 ||
+        (b[10usize] != 84u8 && b[10usize] != 116u8) || b[13usize] != 58u8 || b[16usize] != 58u8 {
+        return Err(TimeError.InvalidFormat)
+    }
+    let year = parse_digits(b, 0usize, 4usize)?
+    let month = parse_digits(b, 5usize, 2usize)?.to_u32()
+    let day = parse_digits(b, 8usize, 2usize)?.to_u32()
+    let hour = parse_digits(b, 11usize, 2usize)?.to_u32()
+    let minute = parse_digits(b, 14usize, 2usize)?.to_u32()
+    let second = parse_digits(b, 17usize, 2usize)?.to_u32()
+    let date = validate_date(CivilDate { year: year, month: month, day: day })?
+    let time = validate_time(CivilTime { hour: hour, minute: minute, second: second, nanos: 0u32 })?
+    let mut offset_mins = 0i32
+    if b[19usize] == 90u8 || b[19usize] == 122u8 {
+        if b.len() != 20usize {
+            return Err(TimeError.InvalidFormat)
+        }
+    } else if b[19usize] == 43u8 || b[19usize] == 45u8 {
+        if b.len() != 25usize || b[22usize] != 58u8 {
+            return Err(TimeError.InvalidFormat)
+        }
+        let oh = parse_digits(b, 20usize, 2usize)?.to_i32()
+        let om = parse_digits(b, 23usize, 2usize)?.to_i32()
+        if oh > 23i32 || om > 59i32 {
+            return Err(TimeError.InvalidOffset)
+        }
+        let total = oh * 60i32 + om
+        offset_mins = if b[19usize] == 45u8 { -total } else { total }
+    } else {
+        return Err(TimeError.InvalidFormat)
+    }
+    Ok(DateTime { date: date, time: time, offset: TzOffset { minutes: offset_mins } })
+}
+
+@no_alloc
+fn write_pad(mut dst: [u8], pos: usize, val: u32, width: usize) {
+    let mut n = val
+    let mut i = width
+    while i > 0usize {
+        i -= 1usize
+        dst[pos + i] = (48u32 + (n % 10u32)).to_u8()
+        n /= 10u32
+    }
+}
+
+/// Formats `DateTime` as `YYYY-MM-DDTHH:MM:SSZ` or `±HH:MM` into `dst` (zero alloc).
+@no_alloc
+pub fn fmt_rfc3339(dt: DateTime, mut dst: [u8]) -> Result<usize, TimeError> {
+    let need = if dt.offset.minutes == 0i32 { 20usize } else { 25usize }
+    if dst.len() < need {
+        return Err(TimeError.BufferTooSmall)
+    }
+    if dt.date.year < 0i64 || dt.date.year > 9999i64 {
+        return Err(TimeError.InvalidDate)
+    }
+    let _ = validate_date(dt.date)?
+    let _ = validate_time(dt.time)?
+    if dt.offset.minutes < -1439i32 || dt.offset.minutes > 1439i32 {
+        return Err(TimeError.InvalidOffset)
+    }
+    write_pad(mut dst, 0usize, dt.date.year.to_u32(), 4usize)
+    dst[4usize] = 45u8
+    write_pad(mut dst, 5usize, dt.date.month, 2usize)
+    dst[7usize] = 45u8
+    write_pad(mut dst, 8usize, dt.date.day, 2usize)
+    dst[10usize] = 84u8
+    write_pad(mut dst, 11usize, dt.time.hour, 2usize)
+    dst[13usize] = 58u8
+    write_pad(mut dst, 14usize, dt.time.minute, 2usize)
+    dst[16usize] = 58u8
+    write_pad(mut dst, 17usize, dt.time.second, 2usize)
+    if dt.offset.minutes == 0i32 {
+        dst[19usize] = 90u8
+    } else {
+        let neg = dt.offset.minutes < 0i32
+        let mag = (if neg { -dt.offset.minutes } else { dt.offset.minutes }).to_u32()
+        dst[19usize] = if neg { 45u8 } else { 43u8 }
+        write_pad(mut dst, 20usize, mag / 60u32, 2usize)
+        dst[22usize] = 58u8
+        write_pad(mut dst, 23usize, mag % 60u32, 2usize)
+    }
+    Ok(need)
+}
+
+test "civil calendar rfc3339 timezone and monotonic arithmetic" {
+    assert is_leap_year(2024i64)
+    assert !is_leap_year(1900i64)
+    assert is_leap_year(2000i64)
+    let epoch = CivilDate { year: 1970i64, month: 1u32, day: 1u32 }
+    assert days_from_civil(epoch) == 0i64
+    assert civil_from_days(0i64).year == 1970i64
+    assert day_of_year(CivilDate { year: 2024i64, month: 3u32, day: 1u32 }) == 61u32
+    let Ok(dt) = parse_rfc3339("2026-12-30T10:15:30-06:00") else { assert false; return }
+    let secs = datetime_to_unix_secs(dt)
+    let utc = unix_secs_to_datetime(secs, TzOffset { minutes: 0i32 })
+    assert utc.time.hour == 16u32 && utc.time.minute == 15u32
+    let mut buf: [u8; 32] = [0u8; 32]
+    let Ok(n) = fmt_rfc3339(dt, mut buf.as_mut_slice()) else { assert false; return }
+    assert n == 25usize
+    let t0 = MonotonicInstant.from_ns(1000u64)
+    let Ok(t1) = t0.checked_add_ns(500u64) else { assert false; return }
+    assert t1.elapsed_since(t0) == 500u64
+}

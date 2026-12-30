@@ -1,0 +1,5 @@
+[package]
+name = "config_reader"
+version = "0.1.0"
+edition = "0.5"
+entry = "src/main.slime"

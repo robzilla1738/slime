@@ -1,0 +1,157 @@
+//! Layer 2 generational `SlotMap<T>` (`T: Copy`) with ABA-safe `SlotKey`.
+//!
+//! Keys carry `(index: u32, gen: u32)` with `gen >= 1` (`0` is invalid).
+//! Removing a slot bumps its generation; slots reaching `0xffffffffu32` are
+//! retired rather than wrapped so stale keys can never alias live values.
+//! Complexity: `insert`/`get`/`set`/`remove`/`contains` O(1) amortized;
+//! `keys` O(capacity) in deterministic slot-index order.
+
+@copy
+pub struct SlotKey {
+    pub index: u32,
+    pub gen: u32,
+}
+
+@copy
+pub struct SlotEntry<T> {
+    value: T,
+    gen: u32,
+    occupied: bool,
+    next_free: u32,
+}
+
+pub struct SlotMap<T> {
+    slots: Vec<SlotEntry<T>>,
+    free_head: u32,
+    live: usize,
+}
+
+const SLOT_NONE: u32 = 0xffffffffu32
+
+pub fn slotmap_new<T: Copy>() -> SlotMap<T> {
+    let slots: Vec<SlotEntry<T>> = Vec.new()
+    SlotMap { slots: slots, free_head: SLOT_NONE, live: 0usize }
+}
+
+@no_alloc
+pub fn slotmap_len<T: Copy>(m: SlotMap<T>) -> usize {
+    m.live
+}
+
+@no_alloc
+pub fn slotmap_is_empty<T: Copy>(m: SlotMap<T>) -> bool {
+    m.live == 0usize
+}
+
+@no_alloc
+pub fn slotmap_capacity<T: Copy>(m: SlotMap<T>) -> usize {
+    m.slots.len()
+}
+
+pub fn slotmap_insert<T: Copy>(mut m: SlotMap<T>, value: T) -> SlotKey {
+    if m.free_head != SLOT_NONE {
+        let idx = m.free_head
+        let entry = m.slots[idx.to_usize()]
+        m.free_head = entry.next_free
+        m.slots[idx.to_usize()] = SlotEntry {
+            value: value,
+            gen: entry.gen,
+            occupied: true,
+            next_free: SLOT_NONE,
+        }
+        m.live += 1usize
+        return SlotKey { index: idx, gen: entry.gen }
+    }
+    let idx = m.slots.len().to_u32()
+    m.slots.push(SlotEntry {
+        value: value,
+        gen: 1u32,
+        occupied: true,
+        next_free: SLOT_NONE,
+    })
+    m.live += 1usize
+    SlotKey { index: idx, gen: 1u32 }
+}
+
+@no_alloc
+pub fn slotmap_contains<T: Copy>(m: SlotMap<T>, key: SlotKey) -> bool {
+    let idx = key.index.to_usize()
+    if key.gen == 0u32 || idx >= m.slots.len() {
+        return false
+    }
+    let entry = m.slots[idx]
+    entry.occupied && entry.gen == key.gen
+}
+
+@no_alloc
+pub fn slotmap_get<T: Copy>(m: SlotMap<T>, key: SlotKey) -> Option<T> {
+    if !slotmap_contains(m, key) {
+        return None
+    }
+    Some(m.slots[key.index.to_usize()].value)
+}
+
+@no_alloc
+pub fn slotmap_set<T: Copy>(mut m: SlotMap<T>, key: SlotKey, value: T) -> bool {
+    if !slotmap_contains(m, key) {
+        return false
+    }
+    let entry = m.slots[key.index.to_usize()]
+    m.slots[key.index.to_usize()] = SlotEntry {
+        value: value,
+        gen: entry.gen,
+        occupied: true,
+        next_free: SLOT_NONE,
+    }
+    true
+}
+
+@no_alloc
+pub fn slotmap_remove<T: Copy>(mut m: SlotMap<T>, key: SlotKey) -> Option<T> {
+    if !slotmap_contains(m, key) {
+        return None
+    }
+    let idx = key.index.to_usize()
+    let entry = m.slots[idx]
+    let next_gen = if entry.gen == 0xffffffffu32 { 0u32 } else { entry.gen + 1u32 }
+    let next_free = if next_gen == 0u32 { SLOT_NONE } else { m.free_head }
+    m.slots[idx] = SlotEntry {
+        value: entry.value,
+        gen: next_gen,
+        occupied: false,
+        next_free: next_free,
+    }
+    if next_gen != 0u32 {
+        m.free_head = key.index
+    }
+    m.live -= 1usize
+    Some(entry.value)
+}
+
+pub fn slotmap_keys<T: Copy>(m: SlotMap<T>) -> Vec<SlotKey> {
+    let mut out: Vec<SlotKey> = Vec.with_capacity(m.live)
+    let mut i = 0usize
+    while i < m.slots.len() {
+        let entry = m.slots[i]
+        if entry.occupied {
+            out.push(SlotKey { index: i.to_u32(), gen: entry.gen })
+        }
+        i += 1usize
+    }
+    out
+}
+
+test "slotmap generational reuse rejects stale keys and retires max gen" {
+    let mut m: SlotMap<i32> = slotmap_new()
+    let k1 = slotmap_insert(mut m, 10)
+    let k2 = slotmap_insert(mut m, 20)
+    assert slotmap_get(m, k1) == Some(10)
+    assert slotmap_remove(mut m, k1) == Some(10)
+    assert slotmap_get(m, k1) == None
+    let k3 = slotmap_insert(mut m, 30)
+    assert k3.index == k1.index && k3.gen == 2u32
+    assert slotmap_get(m, k1) == None
+    assert slotmap_get(m, k3) == Some(30)
+    assert slotmap_set(mut m, k2, 25)
+    assert slotmap_keys(m).len() == 2usize
+}

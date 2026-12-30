@@ -1006,8 +1006,14 @@ pub(crate) fn emit_table_helpers_for_type(
         .iter()
         .map(|col| {
             let (sz, _) = storage_layout(m, &col.ty, target, col.width);
-            (storage_type(m, &col.ty, col.width), sz.max(1) as u64)
+            (storage_type(m, &col.ty, col.width), sz as u64)
         })
+        .collect();
+    let has_nonzero_col = col_meta.iter().any(|(_, sz)| *sz > 0);
+    let nz_cols: Vec<(usize, u64)> = col_meta
+        .iter()
+        .enumerate()
+        .filter_map(|(ci, (_, sz))| (*sz > 0).then_some((ci, *sz)))
         .collect();
 
     // 1. new(table_id, cap) -> %slime.Table
@@ -1019,20 +1025,27 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %is_z = icmp eq i32 %cap0, 0");
     let _ = writeln!(out, "  %cap = select i1 %is_z, i32 4, i32 %cap0");
-    let _ = writeln!(out, "  %cols = call ptr @__slime_alloc(i64 {})", col_count * 8);
     let _ = writeln!(out, "  %cap64 = zext i32 %cap to i64");
-    for (ci, (_, sz)) in col_meta.iter().enumerate() {
-        let _ = writeln!(out, "  %cb{} = mul i64 %cap64, {}", ci, sz);
-        let _ = writeln!(out, "  %c{} = call ptr @__slime_alloc(i64 %cb{})", ci, ci);
-        let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
-        let _ = writeln!(out, "  store ptr %c{}, ptr %cp{}{}", ci, ci, cols_tbaa);
+    if has_nonzero_col {
+        let _ = writeln!(out, "  %cols = call ptr @__slime_alloc(i64 {})", col_count * 8);
+        for (ci, (_, sz)) in col_meta.iter().enumerate() {
+            let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
+            if *sz == 0 {
+                let _ = writeln!(out, "  store ptr null, ptr %cp{}{}", ci, cols_tbaa);
+            } else {
+                let _ = writeln!(out, "  %cb{} = mul i64 %cap64, {}", ci, sz);
+                let _ = writeln!(out, "  %c{} = call ptr @__slime_alloc(i64 %cb{})", ci, ci);
+                let _ = writeln!(out, "  store ptr %c{}, ptr %cp{}{}", ci, ci, cols_tbaa);
+            }
+        }
     }
+    let cols_val = if has_nonzero_col { "%cols" } else { "null" };
     let _ = writeln!(out, "  %sb = mul i64 %cap64, 12");
     let _ = writeln!(out, "  %slots = call ptr @__slime_alloc(i64 %sb)");
     let _ = writeln!(out, "  %db = mul i64 %cap64, 4");
     let _ = writeln!(out, "  %d2s = call ptr @__slime_alloc(i64 %db)");
     let _ = writeln!(out, "  %fl = call ptr @__slime_alloc(i64 %db)");
-    let _ = writeln!(out, "  %t0 = insertvalue %slime.Table undef, ptr %cols, 0");
+    let _ = writeln!(out, "  %t0 = insertvalue %slime.Table undef, ptr {cols_val}, 0");
     let _ = writeln!(out, "  %t1 = insertvalue %slime.Table %t0, i32 0, 1");
     let _ = writeln!(out, "  %t2 = insertvalue %slime.Table %t1, i32 %cap, 2");
     let _ = writeln!(out, "  %t3 = insertvalue %slime.Table %t2, i32 %tid, 3");
@@ -1047,24 +1060,34 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  ret %slime.Table %t11");
     let _ = writeln!(out, "}}");
 
-    // 2. grow_cols(ptr %t, i32 %new_cap)
+    // 2. grow_cols(ptr %t, i32 %new_cap) — atomic two-phase allocation.
     let _ = writeln!(
         out,
         "define internal void @__slime_tbl{}_grow(ptr %t, i32 %ncap) nounwind #0 {{",
         etid
     );
     let _ = writeln!(out, "entry:");
-    let _ = writeln!(out, "  %cols_p = getelementptr %slime.Table, ptr %t, i32 0, i32 0");
-    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
     let _ = writeln!(out, "  %len_p = getelementptr %slime.Table, ptr %t, i32 0, i32 1");
     let _ = writeln!(out, "  %len = load i32, ptr %len_p{hdr_tbaa}");
     let _ = writeln!(out, "  %len64 = zext i32 %len to i64");
     let _ = writeln!(out, "  %ncap64 = zext i32 %ncap to i64");
-    for (ci, (_, sz)) in col_meta.iter().enumerate() {
-        let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
-        let _ = writeln!(out, "  %old{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
-        let _ = writeln!(out, "  %nb{} = mul i64 %ncap64, {}", ci, sz);
-        let _ = writeln!(out, "  %new{} = call ptr @__slime_alloc(i64 %nb{})", ci, ci);
+    // Phase 1: allocate all replacement buffers before copying, freeing, or mutating header.
+    if has_nonzero_col {
+        let _ = writeln!(out, "  %cols_p = getelementptr %slime.Table, ptr %t, i32 0, i32 0");
+        let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
+        for &(ci, sz) in &nz_cols {
+            let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
+            let _ = writeln!(out, "  %old{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
+            let _ = writeln!(out, "  %nb{} = mul i64 %ncap64, {}", ci, sz);
+            let _ = writeln!(out, "  %new{} = call ptr @__slime_alloc(i64 %nb{})", ci, ci);
+        }
+    }
+    let _ = writeln!(out, "  %d2s_p = getelementptr %slime.Table, ptr %t, i32 0, i32 7");
+    let _ = writeln!(out, "  %old_d2s = load ptr, ptr %d2s_p{hdr_tbaa}");
+    let _ = writeln!(out, "  %ndb = mul i64 %ncap64, 4");
+    let _ = writeln!(out, "  %new_d2s = call ptr @__slime_alloc(i64 %ndb)");
+    // Phase 2: commit copies, frees, and pointer updates.
+    for &(ci, sz) in &nz_cols {
         let _ = writeln!(out, "  %ob{} = mul i64 %len64, {}", ci, sz);
         let _ = writeln!(
             out,
@@ -1074,10 +1097,6 @@ pub(crate) fn emit_table_helpers_for_type(
         let _ = writeln!(out, "  call void @__slime_free(ptr %old{})", ci);
         let _ = writeln!(out, "  store ptr %new{}, ptr %cp{}{}", ci, ci, cols_tbaa);
     }
-    let _ = writeln!(out, "  %d2s_p = getelementptr %slime.Table, ptr %t, i32 0, i32 7");
-    let _ = writeln!(out, "  %old_d2s = load ptr, ptr %d2s_p{hdr_tbaa}");
-    let _ = writeln!(out, "  %ndb = mul i64 %ncap64, 4");
-    let _ = writeln!(out, "  %new_d2s = call ptr @__slime_alloc(i64 %ndb)");
     let _ = writeln!(out, "  %odb = mul i64 %len64, 4");
     let _ = writeln!(
         out,
@@ -1090,7 +1109,86 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  ret void");
     let _ = writeln!(out, "}}");
 
-    // 3. grow_slots(ptr %t)
+    // 2b. try_reserve(ptr %t, i32 %add) -> i1 — atomic fallible growth with rollback.
+    let _ = writeln!(
+        out,
+        "define internal i1 @__slime_tbl{etid}_try_reserve(ptr %t, i32 %add) nounwind #0 {{"
+    );
+    let _ = writeln!(out, "entry:");
+    let _ = writeln!(out, "  %len_p = getelementptr %slime.Table, ptr %t, i32 0, i32 1");
+    let _ = writeln!(out, "  %len = load i32, ptr %len_p{hdr_tbaa}");
+    let _ = writeln!(out, "  %cap_p = getelementptr %slime.Table, ptr %t, i32 0, i32 2");
+    let _ = writeln!(out, "  %cap = load i32, ptr %cap_p{hdr_tbaa}");
+    let _ = writeln!(out, "  %nr = call {{ i32, i1 }} @llvm.uadd.with.overflow.i32(i32 %len, i32 %add)");
+    let _ = writeln!(out, "  %needed = extractvalue {{ i32, i1 }} %nr, 0");
+    let _ = writeln!(out, "  %ovf = extractvalue {{ i32, i1 }} %nr, 1");
+    let _ = writeln!(out, "  br i1 %ovf, label %fail, label %chk");
+    let _ = writeln!(out, "chk:");
+    let _ = writeln!(out, "  %need_g = icmp ugt i32 %needed, %cap");
+    let _ = writeln!(out, "  br i1 %need_g, label %alloc_start, label %ok");
+    let _ = writeln!(out, "alloc_start:");
+    let _ = writeln!(out, "  %ncap64 = zext i32 %needed to i64");
+    if has_nonzero_col {
+        let _ = writeln!(out, "  %cols_p = getelementptr %slime.Table, ptr %t, i32 0, i32 0");
+        let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
+    }
+    let _ = writeln!(out, "  br label %alloc_col_0");
+    for (pos, &(ci, sz)) in nz_cols.iter().enumerate() {
+        let _ = writeln!(out, "alloc_col_{pos}:");
+        let _ = writeln!(out, "  %nb{ci} = mul i64 %ncap64, {sz}");
+        let _ = writeln!(out, "  %new{ci} = call ptr @__slime_try_alloc(i64 %nb{ci})");
+        let _ = writeln!(out, "  %null_{ci} = icmp eq ptr %new{ci}, null");
+        let next = if pos + 1 < nz_cols.len() {
+            format!("alloc_col_{}", pos + 1)
+        } else {
+            "alloc_d2s".to_owned()
+        };
+        let _ = writeln!(out, "  br i1 %null_{ci}, label %rb_col_{pos}, label %{next}");
+        let _ = writeln!(out, "rb_col_{pos}:");
+        for &(prev_ci, _) in &nz_cols[..pos] {
+            let _ = writeln!(out, "  call void @__slime_free(ptr %new{prev_ci})");
+        }
+        let _ = writeln!(out, "  br label %fail");
+    }
+    if !has_nonzero_col {
+        let _ = writeln!(out, "alloc_col_0:");
+        let _ = writeln!(out, "  br label %alloc_d2s");
+    }
+    let _ = writeln!(out, "alloc_d2s:");
+    let _ = writeln!(out, "  %ndb = mul i64 %ncap64, 4");
+    let _ = writeln!(out, "  %new_d2s = call ptr @__slime_try_alloc(i64 %ndb)");
+    let _ = writeln!(out, "  %null_d2s = icmp eq ptr %new_d2s, null");
+    let _ = writeln!(out, "  br i1 %null_d2s, label %rb_d2s, label %commit");
+    let _ = writeln!(out, "rb_d2s:");
+    for &(prev_ci, _) in &nz_cols {
+        let _ = writeln!(out, "  call void @__slime_free(ptr %new{prev_ci})");
+    }
+    let _ = writeln!(out, "  br label %fail");
+    let _ = writeln!(out, "commit:");
+    let _ = writeln!(out, "  %len64 = zext i32 %len to i64");
+    for &(ci, sz) in &nz_cols {
+        let _ = writeln!(out, "  %cp{ci} = getelementptr ptr, ptr %cols, i32 {ci}");
+        let _ = writeln!(out, "  %old{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
+        let _ = writeln!(out, "  %ob{ci} = mul i64 %len64, {sz}");
+        let _ = writeln!(out, "  call void @__slime_memcpy(ptr %new{ci}, ptr %old{ci}, i64 %ob{ci})");
+        let _ = writeln!(out, "  call void @__slime_free(ptr %old{ci})");
+        let _ = writeln!(out, "  store ptr %new{ci}, ptr %cp{ci}{cols_tbaa}");
+    }
+    let _ = writeln!(out, "  %d2s_p = getelementptr %slime.Table, ptr %t, i32 0, i32 7");
+    let _ = writeln!(out, "  %old_d2s = load ptr, ptr %d2s_p{hdr_tbaa}");
+    let _ = writeln!(out, "  %odb = mul i64 %len64, 4");
+    let _ = writeln!(out, "  call void @__slime_memcpy(ptr %new_d2s, ptr %old_d2s, i64 %odb)");
+    let _ = writeln!(out, "  call void @__slime_free(ptr %old_d2s)");
+    let _ = writeln!(out, "  store ptr %new_d2s, ptr %d2s_p{hdr_tbaa}");
+    let _ = writeln!(out, "  store i32 %needed, ptr %cap_p{hdr_tbaa}");
+    let _ = writeln!(out, "  br label %ok");
+    let _ = writeln!(out, "ok:");
+    let _ = writeln!(out, "  ret i1 true");
+    let _ = writeln!(out, "fail:");
+    let _ = writeln!(out, "  ret i1 false");
+    let _ = writeln!(out, "}}");
+
+    // 3. grow_slots(ptr %t) — atomic two-phase allocation of slots and free list.
     let _ = writeln!(
         out,
         "define internal void @__slime_tbl{}_grow_slots(ptr %t) nounwind #0 {{",
@@ -1117,22 +1215,21 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %slen = load i32, ptr %slen_p");
     let _ = writeln!(out, "  %slots_p = getelementptr %slime.Table, ptr %t, i32 0, i32 6");
     let _ = writeln!(out, "  %old_s = load ptr, ptr %slots_p");
+    let _ = writeln!(out, "  %fl_p = getelementptr %slime.Table, ptr %t, i32 0, i32 8");
+    let _ = writeln!(out, "  %old_fl = load ptr, ptr %fl_p");
     let _ = writeln!(out, "  %nscap64 = zext i32 %nscap to i64");
     let _ = writeln!(out, "  %slen64 = zext i32 %slen to i64");
+    // Phase 1: allocate both replacement buffers before copying or freeing either old buffer.
     let _ = writeln!(out, "  %nsb = mul i64 %nscap64, 12");
     let _ = writeln!(out, "  %new_s = call ptr @__slime_alloc(i64 %nsb)");
+    let _ = writeln!(out, "  %nfb = mul i64 %nscap64, 4");
+    let _ = writeln!(out, "  %new_fl = call ptr @__slime_alloc(i64 %nfb)");
+    // Phase 2: copy slots and rebuild free list linearly, then swap & free old buffers.
     let _ = writeln!(out, "  %osb = mul i64 %slen64, 12");
     let _ = writeln!(
         out,
         "  call void @__slime_memcpy(ptr %new_s, ptr %old_s, i64 %osb)"
     );
-    let _ = writeln!(out, "  call void @__slime_free(ptr %old_s)");
-    let _ = writeln!(out, "  store ptr %new_s, ptr %slots_p");
-    // Rebuild free list linearly from old ring buffer into new larger buffer.
-    let _ = writeln!(out, "  %fl_p = getelementptr %slime.Table, ptr %t, i32 0, i32 8");
-    let _ = writeln!(out, "  %old_fl = load ptr, ptr %fl_p");
-    let _ = writeln!(out, "  %nfb = mul i64 %nscap64, 4");
-    let _ = writeln!(out, "  %new_fl = call ptr @__slime_alloc(i64 %nfb)");
     let _ = writeln!(out, "  %head_p = getelementptr %slime.Table, ptr %t, i32 0, i32 9");
     let _ = writeln!(out, "  %head = load i32, ptr %head_p");
     let _ = writeln!(out, "  %flen_p = getelementptr %slime.Table, ptr %t, i32 0, i32 11");
@@ -1152,7 +1249,9 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %ni = add i32 %i, 1");
     let _ = writeln!(out, "  br label %fl_loop");
     let _ = writeln!(out, "fl_done:");
+    let _ = writeln!(out, "  call void @__slime_free(ptr %old_s)");
     let _ = writeln!(out, "  call void @__slime_free(ptr %old_fl)");
+    let _ = writeln!(out, "  store ptr %new_s, ptr %slots_p");
     let _ = writeln!(out, "  store ptr %new_fl, ptr %fl_p");
     let _ = writeln!(out, "  store i32 0, ptr %head_p");
     let _ = writeln!(out, "  %tail_p = getelementptr %slime.Table, ptr %t, i32 0, i32 10");
@@ -1168,31 +1267,36 @@ pub(crate) fn emit_table_helpers_for_type(
         etid, row_ty
     );
     let _ = writeln!(out, "entry:");
-    let _ = writeln!(out, "  %didx64 = zext i32 %didx to i64");
-    let _ = writeln!(out, "  %cols_p = getelementptr %slime.Table, ptr %t, i32 0, i32 0");
-    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
-    for (ci, (cty, _)) in col_meta.iter().enumerate() {
-        let col = &col_specs[ci];
-        let col_tbaa = tbaa.col_suffix(ci, &col.ty);
-        let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
-        let _ = writeln!(out, "  %c{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
-        let _ = writeln!(out, "  %ep{} = getelementptr inbounds {}, ptr %c{}, i64 %didx64", ci, cty, ci);
-        if is_struct {
-            if let Some((lane, n)) = col.vec_lane {
-                if lane == 0 {
-                    let _ = writeln!(out, "  %vf{} = extractvalue {} %val, {}", col.field_idx, row_ty, col.field_idx);
+    if has_nonzero_col {
+        let _ = writeln!(out, "  %didx64 = zext i32 %didx to i64");
+        let _ = writeln!(out, "  %cols_p = getelementptr %slime.Table, ptr %t, i32 0, i32 0");
+        let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
+        for (ci, (cty, sz)) in col_meta.iter().enumerate() {
+            if *sz == 0 {
+                continue;
+            }
+            let col = &col_specs[ci];
+            let col_tbaa = tbaa.col_suffix(ci, &col.ty);
+            let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
+            let _ = writeln!(out, "  %c{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
+            let _ = writeln!(out, "  %ep{} = getelementptr inbounds {}, ptr %c{}, i64 %didx64", ci, cty, ci);
+            if is_struct {
+                if let Some((lane, n)) = col.vec_lane {
+                    if lane == 0 {
+                        let _ = writeln!(out, "  %vf{} = extractvalue {} %val, {}", col.field_idx, row_ty, col.field_idx);
+                    }
+                    let _ = writeln!(out, "  %fv{} = extractvalue [{} x float] %vf{}, {}", ci, n, col.field_idx, lane);
+                    let _ = writeln!(out, "  store {} %fv{}, ptr %ep{}{}", cty, ci, ci, col_tbaa);
+                } else {
+                    let _ = writeln!(out, "  %fv{} = extractvalue {} %val, {}", ci, row_ty, col.field_idx);
+                    let _ = writeln!(out, "  store {} %fv{}, ptr %ep{}{}", cty, ci, ci, col_tbaa);
                 }
-                let _ = writeln!(out, "  %fv{} = extractvalue [{} x float] %vf{}, {}", ci, n, col.field_idx, lane);
+            } else if let Some((lane, _)) = col.vec_lane {
+                let _ = writeln!(out, "  %fv{} = extractvalue {} %val, {}", ci, row_ty, lane);
                 let _ = writeln!(out, "  store {} %fv{}, ptr %ep{}{}", cty, ci, ci, col_tbaa);
             } else {
-                let _ = writeln!(out, "  %fv{} = extractvalue {} %val, {}", ci, row_ty, col.field_idx);
-                let _ = writeln!(out, "  store {} %fv{}, ptr %ep{}{}", cty, ci, ci, col_tbaa);
+                let _ = writeln!(out, "  store {} %val, ptr %ep{}{}", cty, ci, col_tbaa);
             }
-        } else if let Some((lane, _)) = col.vec_lane {
-            let _ = writeln!(out, "  %fv{} = extractvalue {} %val, {}", ci, row_ty, lane);
-            let _ = writeln!(out, "  store {} %fv{}, ptr %ep{}{}", cty, ci, ci, col_tbaa);
-        } else {
-            let _ = writeln!(out, "  store {} %val, ptr %ep{}{}", cty, ci, col_tbaa);
         }
     }
     let _ = writeln!(out, "  ret void");
@@ -1205,58 +1309,74 @@ pub(crate) fn emit_table_helpers_for_type(
         row_ty, etid
     );
     let _ = writeln!(out, "entry:");
-    let _ = writeln!(out, "  %didx64 = zext i32 %didx to i64");
-    let _ = writeln!(out, "  %cols_p = getelementptr %slime.Table, ptr %t, i32 0, i32 0");
-    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
-    if is_struct {
-        let mut prev = "undef".to_string();
-        let mut vec_prev = String::new();
-        for (ci, (cty, _)) in col_meta.iter().enumerate() {
-            let col = &col_specs[ci];
-            let col_tbaa = tbaa.col_suffix(ci, &col.ty);
-            let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
-            let _ = writeln!(out, "  %c{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
-            let _ = writeln!(out, "  %ep{} = getelementptr inbounds {}, ptr %c{}, i64 %didx64", ci, cty, ci);
-            let _ = writeln!(out, "  %fv{} = load {}, ptr %ep{}{}", ci, cty, ci, col_tbaa);
-            if let Some((lane, n)) = col.vec_lane {
-                let base = if lane == 0 { "undef" } else { &vec_prev };
-                let vcur = format!("%vacc{}", ci);
-                let _ = writeln!(out, "  {} = insertvalue [{} x float] {}, float %fv{}, {}", vcur, n, base, ci, lane);
-                vec_prev = vcur;
-                if lane + 1 == n {
+    if !has_nonzero_col {
+        let _ = writeln!(out, "  ret {} zeroinitializer", row_ty);
+    } else {
+        let _ = writeln!(out, "  %didx64 = zext i32 %didx to i64");
+        let _ = writeln!(out, "  %cols_p = getelementptr %slime.Table, ptr %t, i32 0, i32 0");
+        let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
+        if is_struct {
+            let mut prev = "undef".to_string();
+            let mut vec_prev = String::new();
+            for (ci, (cty, sz)) in col_meta.iter().enumerate() {
+                let col = &col_specs[ci];
+                if *sz == 0 {
                     let cur = format!("%acc{}", ci);
-                    let _ = writeln!(out, "  {} = insertvalue {} {}, [{} x float] {}, {}", cur, row_ty, prev, n, vec_prev, col.field_idx);
+                    let _ = writeln!(out, "  {} = insertvalue {} {}, {} zeroinitializer, {}", cur, row_ty, prev, cty, col.field_idx);
+                    prev = cur;
+                    continue;
+                }
+                let col_tbaa = tbaa.col_suffix(ci, &col.ty);
+                let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
+                let _ = writeln!(out, "  %c{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
+                let _ = writeln!(out, "  %ep{} = getelementptr inbounds {}, ptr %c{}, i64 %didx64", ci, cty, ci);
+                let _ = writeln!(out, "  %fv{} = load {}, ptr %ep{}{}", ci, cty, ci, col_tbaa);
+                if let Some((lane, n)) = col.vec_lane {
+                    let base = if lane == 0 { "undef" } else { &vec_prev };
+                    let vcur = format!("%vacc{}", ci);
+                    let _ = writeln!(out, "  {} = insertvalue [{} x float] {}, float %fv{}, {}", vcur, n, base, ci, lane);
+                    vec_prev = vcur;
+                    if lane + 1 == n {
+                        let cur = format!("%acc{}", ci);
+                        let _ = writeln!(out, "  {} = insertvalue {} {}, [{} x float] {}, {}", cur, row_ty, prev, n, vec_prev, col.field_idx);
+                        prev = cur;
+                    }
+                } else {
+                    let cur = format!("%acc{}", ci);
+                    let _ = writeln!(out, "  {} = insertvalue {} {}, {} %fv{}, {}", cur, row_ty, prev, cty, ci, col.field_idx);
                     prev = cur;
                 }
-            } else {
+            }
+            let _ = writeln!(out, "  ret {} {}", row_ty, prev);
+        } else if col_specs.len() > 1 {
+            let mut prev = "undef".to_string();
+            for (ci, (cty, sz)) in col_meta.iter().enumerate() {
+                let col = &col_specs[ci];
+                if *sz == 0 {
+                    let cur = format!("%acc{}", ci);
+                    let _ = writeln!(out, "  {} = insertvalue {} {}, {} zeroinitializer, {}", cur, row_ty, prev, cty, ci);
+                    prev = cur;
+                    continue;
+                }
+                let col_tbaa = tbaa.col_suffix(ci, &col.ty);
+                let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
+                let _ = writeln!(out, "  %c{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
+                let _ = writeln!(out, "  %ep{} = getelementptr inbounds {}, ptr %c{}, i64 %didx64", ci, cty, ci);
+                let _ = writeln!(out, "  %fv{} = load {}, ptr %ep{}{}", ci, cty, ci, col_tbaa);
                 let cur = format!("%acc{}", ci);
-                let _ = writeln!(out, "  {} = insertvalue {} {}, {} %fv{}, {}", cur, row_ty, prev, cty, ci, col.field_idx);
+                let _ = writeln!(out, "  {} = insertvalue {} {}, {} %fv{}, {}", cur, row_ty, prev, cty, ci, ci);
                 prev = cur;
             }
+            let _ = writeln!(out, "  ret {} {}", row_ty, prev);
+        } else {
+            let cty = &col_meta[0].0;
+            let col_tbaa = tbaa.col_suffix(0, &col_specs[0].ty);
+            let _ = writeln!(out, "  %cp0 = getelementptr ptr, ptr %cols, i32 0");
+            let _ = writeln!(out, "  %c0 = load ptr, ptr %cp0{cols_tbaa}");
+            let _ = writeln!(out, "  %ep0 = getelementptr inbounds {}, ptr %c0, i64 %didx64", cty);
+            let _ = writeln!(out, "  %v = load {}, ptr %ep0{}", cty, col_tbaa);
+            let _ = writeln!(out, "  ret {} %v", cty);
         }
-        let _ = writeln!(out, "  ret {} {}", row_ty, prev);
-    } else if col_specs.len() > 1 {
-        let mut prev = "undef".to_string();
-        for (ci, (cty, _)) in col_meta.iter().enumerate() {
-            let col = &col_specs[ci];
-            let col_tbaa = tbaa.col_suffix(ci, &col.ty);
-            let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
-            let _ = writeln!(out, "  %c{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
-            let _ = writeln!(out, "  %ep{} = getelementptr inbounds {}, ptr %c{}, i64 %didx64", ci, cty, ci);
-            let _ = writeln!(out, "  %fv{} = load {}, ptr %ep{}{}", ci, cty, ci, col_tbaa);
-            let cur = format!("%acc{}", ci);
-            let _ = writeln!(out, "  {} = insertvalue {} {}, {} %fv{}, {}", cur, row_ty, prev, cty, ci, ci);
-            prev = cur;
-        }
-        let _ = writeln!(out, "  ret {} {}", row_ty, prev);
-    } else {
-        let cty = &col_meta[0].0;
-        let col_tbaa = tbaa.col_suffix(0, &col_specs[0].ty);
-        let _ = writeln!(out, "  %cp0 = getelementptr ptr, ptr %cols, i32 0");
-        let _ = writeln!(out, "  %c0 = load ptr, ptr %cp0{cols_tbaa}");
-        let _ = writeln!(out, "  %ep0 = getelementptr inbounds {}, ptr %c0, i64 %didx64", cty);
-        let _ = writeln!(out, "  %v = load {}, ptr %ep0{}", cty, col_tbaa);
-        let _ = writeln!(out, "  ret {} %v", cty);
     }
     let _ = writeln!(out, "}}");
 

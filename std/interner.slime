@@ -1,0 +1,217 @@
+//! Layer 2 deterministic string `Interner` returning compact copyable `Symbol` IDs.
+//!
+//! Uses a contiguous `String` byte arena plus an open-addressed power-of-two
+//! hash table keyed by SipHash-2-4 with a fixed deterministic key so crafted
+//! inputs resist collision storms without any randomness leaking into symbol
+//! numbering or replay order (`0, 1, 2, ...` assigned strictly on first intern).
+//! Complexity: `intern` / `get` O(1) amortized; `resolve` O(1).
+
+@copy
+pub struct Symbol {
+    pub id: u32,
+}
+
+const INT_K0: u64 = 0x534c494d455f494eu64
+const INT_K1: u64 = 0x5445524e45525f31u64
+const INT_EMPTY: u32 = 0xffffffffu32
+
+@no_alloc
+fn irotl(x: u64, b: u32) -> u64 {
+    (x << b) | (x >> (64u32 - b))
+}
+
+@no_alloc
+fn sip_round4(v0_in: u64, v1_in: u64, v2_in: u64, v3_in: u64) -> (u64, u64, u64, u64) {
+    let mut v0 = v0_in.wrapping_add(v1_in)
+    let mut v1 = irotl(v1_in, 13u32) ^ v0
+    v0 = irotl(v0, 32u32)
+    let mut v2 = v2_in.wrapping_add(v3_in)
+    let mut v3 = irotl(v3_in, 16u32) ^ v2
+    v0 = v0.wrapping_add(v3)
+    v3 = irotl(v3, 21u32) ^ v0
+    v2 = v2.wrapping_add(v1)
+    v1 = irotl(v1, 17u32) ^ v2
+    v2 = irotl(v2, 32u32)
+    (v0, v1, v2, v3)
+}
+
+@no_alloc
+fn hash_bytes_det(data: [u8]) -> u64 {
+    let mut v0 = INT_K0 ^ 0x736f6d6570736575u64
+    let mut v1 = INT_K1 ^ 0x646f72616e646f6du64
+    let mut v2 = INT_K0 ^ 0x6c7967656e657261u64
+    let mut v3 = INT_K1 ^ 0x7465646279746573u64
+    let n = data.len()
+    let mut i = 0usize
+    while i + 8usize <= n {
+        let m = data[i].to_u64() |
+            (data[i + 1usize].to_u64() << 8u32) |
+            (data[i + 2usize].to_u64() << 16u32) |
+            (data[i + 3usize].to_u64() << 24u32) |
+            (data[i + 4usize].to_u64() << 32u32) |
+            (data[i + 5usize].to_u64() << 40u32) |
+            (data[i + 6usize].to_u64() << 48u32) |
+            (data[i + 7usize].to_u64() << 56u32)
+        v3 = v3 ^ m
+        let (a0, a1, a2, a3) = sip_round4(v0, v1, v2, v3)
+        let (b0, b1, b2, b3) = sip_round4(a0, a1, a2, a3)
+        v0 = b0 ^ m; v1 = b1; v2 = b2; v3 = b3
+        i += 8usize
+    }
+    let mut tail = n.to_u64() << 56u32
+    let mut sh = 0u32
+    while i < n {
+        tail = tail | (data[i].to_u64() << sh)
+        sh += 8u32
+        i += 1usize
+    }
+    v3 = v3 ^ tail
+    let (c0, c1, c2, c3) = sip_round4(v0, v1, v2, v3)
+    let (d0, d1, d2, d3) = sip_round4(c0, c1, c2, c3)
+    v0 = d0 ^ tail; v1 = d1; v2 = d2 ^ 0xffu64; v3 = d3
+    let (e0, e1, e2, e3) = sip_round4(v0, v1, v2, v3)
+    let (f0, f1, f2, f3) = sip_round4(e0, e1, e2, e3)
+    let (g0, g1, g2, g3) = sip_round4(f0, f1, f2, f3)
+    let (h0, h1, h2, h3) = sip_round4(g0, g1, g2, g3)
+    h0 ^ h1 ^ h2 ^ h3
+}
+
+pub struct Interner {
+    arena: String,
+    starts: Vec<usize>,
+    lens: Vec<usize>,
+    hashes: Vec<u64>,
+    buckets: Vec<u32>,
+}
+
+impl Interner {
+    pub fn new() -> Interner {
+        Interner {
+            arena: String.new(),
+            starts: Vec.new(),
+            lens: Vec.new(),
+            hashes: Vec.new(),
+            buckets: Vec.new(),
+        }
+    }
+
+    @no_alloc
+    pub fn len(self) -> usize {
+        self.starts.len()
+    }
+
+    @no_alloc
+    pub fn is_empty(self) -> bool {
+        self.starts.len() == 0usize
+    }
+
+    fn grow(mut self, new_cap: usize) {
+        let mut nb: Vec<u32> = Vec.with_capacity(new_cap)
+        let mut i = 0usize
+        while i < new_cap {
+            nb.push(INT_EMPTY)
+            i += 1usize
+        }
+        let mask = new_cap - 1usize
+        let mut id = 0usize
+        while id < self.hashes.len() {
+            let mut slot = self.hashes[id].to_usize() & mask
+            while nb[slot] != INT_EMPTY {
+                slot = (slot + 1usize) & mask
+            }
+            nb[slot] = id.to_u32()
+            id += 1usize
+        }
+        self.buckets = nb
+    }
+
+    @no_alloc
+    pub fn resolve(self, sym: Symbol) -> Option<str> from self {
+        let idx = sym.id.to_usize()
+        if idx >= self.starts.len() {
+            return None
+        }
+        let start = self.starts[idx]
+        let end = start + self.lens[idx]
+        Some(self.arena.as_str()[start..end])
+    }
+
+    @no_alloc
+    pub fn get(self, text: str) -> Option<Symbol> {
+        let cap = self.buckets.len()
+        if cap == 0usize {
+            return None
+        }
+        let h = hash_bytes_det(text.as_bytes())
+        let mask = cap - 1usize
+        let mut slot = h.to_usize() & mask
+        while self.buckets[slot] != INT_EMPTY {
+            let id = self.buckets[slot].to_usize()
+            if self.hashes[id] == h && self.lens[id] == text.len() {
+                let start = self.starts[id]
+                if self.arena.as_str()[start..start + self.lens[id]] == text {
+                    return Some(Symbol { id: id.to_u32() })
+                }
+            }
+            slot = (slot + 1usize) & mask
+        }
+        None
+    }
+
+    pub fn intern(mut self, text: str) -> Symbol {
+        let cap = self.buckets.len()
+        if cap == 0usize || (self.starts.len() + 1usize) * 2usize > cap {
+            let next_cap = if cap == 0usize { 16usize } else { cap * 2usize }
+            self.grow(next_cap)
+        }
+        let h = hash_bytes_det(text.as_bytes())
+        let mask = self.buckets.len() - 1usize
+        let mut slot = h.to_usize() & mask
+        while self.buckets[slot] != INT_EMPTY {
+            let id = self.buckets[slot].to_usize()
+            if self.hashes[id] == h && self.lens[id] == text.len() {
+                let start = self.starts[id]
+                if self.arena.as_str()[start..start + self.lens[id]] == text {
+                    return Symbol { id: id.to_u32() }
+                }
+            }
+            slot = (slot + 1usize) & mask
+        }
+        let id = self.starts.len().to_u32()
+        let start = self.arena.len()
+        self.arena.push_str(text)
+        self.starts.push(start)
+        self.lens.push(text.len())
+        self.hashes.push(h)
+        self.buckets[slot] = id
+        Symbol { id: id }
+    }
+
+    @no_alloc
+    pub fn clear(mut self) {
+        self.arena.clear()
+        self.starts.clear()
+        self.lens.clear()
+        self.hashes.clear()
+        let mut i = 0usize
+        while i < self.buckets.len() {
+            self.buckets[i] = INT_EMPTY
+            i += 1usize
+        }
+    }
+}
+
+test "interner assigns deterministic symbols and resolves accurately" {
+    let mut it = Interner.new()
+    let a = it.intern("alpha")
+    let b = it.intern("beta")
+    let a2 = it.intern("alpha")
+    let e = it.intern("")
+    assert a.id == 0u32 && b.id == 1u32 && a2.id == 0u32 && e.id == 2u32
+    assert it.len() == 3usize
+    assert it.get("beta") == Some(b)
+    assert it.get("gamma") == None
+    assert it.resolve(a) == Some("alpha")
+    assert it.resolve(e) == Some("")
+    assert it.resolve(Symbol { id: 99u32 }) == None
+}

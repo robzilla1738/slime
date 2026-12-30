@@ -750,3 +750,46 @@ Shared identically across `slime-vm`, native (`slime-rt-c`), and `wasm32` (`slim
 | `15` | `INVALID_REFINEMENT` | Failed `where` predicate or invalid range step |
 | `16` | `ALLOCATION_IN_NO_ALLOC` | Allocation attempted inside `@no_alloc` |
 | `17` | `WORLD_CONSTRAINT` | Failed `@world` state invariant |
+
+---
+
+## 7. Explicit Allocation, Memory Resources, ZST Layouts & Cost Visibility (`L11`)
+
+Allocation is always an explicit, inspectable, and replaceable choice with zero hidden process-global dependency in resource-parameterized APIs.
+
+### 7.1 Freestanding C11 Memory Resource API (`runtime/slime-rt-c/slime_rt.h`)
+
+All resource APIs compile cleanly under `-std=c11 -Wall -Wextra -Werror -pedantic` and `-DSLIME_FREESTANDING -ffreestanding` with zero libc or allocator symbol imports (`nm -u` empty):
+
+- **`SlimeAllocStatus`**: `SLIME_ALLOC_OK`, `SLIME_ALLOC_OOM`, `SLIME_ALLOC_INVALID_ARG`, `SLIME_ALLOC_INVALID_ALIGN`, `SLIME_ALLOC_OVERFLOW`, `SLIME_ALLOC_PINNED`, `SLIME_ALLOC_DOUBLE_FREE`.
+- **Host-supplied `SlimeMemResource`:** `{ ctx, vtable: { alloc, realloc?, dealloc } }`. Every helper (`slime_res_alloc`, `slime_res_realloc`, `slime_res_free`) validates power-of-2 alignment and returns `NULL` with `SLIME_ALLOC_*` on failure while preserving prior pointers and bytes on failed `realloc`.
+- **Default, fixed-buffer, and counting allocators:** `slime_default_allocator()` (hosted only, stateless `malloc`/`free`), `SlimeFixedBuffer` (caller backing storage, zero heap; bump allocator that reclaims and decrements `live_allocs` only for the top allocation `last_ptr`, with non-top `dealloc` as a no-op until `slime_fixed_reset`), and `SlimeCountingAlloc` (wraps any resource with exact call/live/peak counters and 1-based `fail_on_call` fault injection).
+- **Fallible heap shims:** `slime_try_alloc` and `slime_try_realloc` return `NULL` on bad alignment, overflow, OOM, or freestanding non-zero allocation without trapping or discarding prior values.
+- **Scoped arenas (`SlimeArena` / `SlimeArenaScope`):** chained over a `SlimeMemResource` or backed by a fixed buffer; `slime_arena_defer` runs scope-local destructors LIFO **exactly once** on `slime_arena_scope_leave`, `reset`, or `destroy`, and frees chained blocks allocated within the scope. `slime_arena_alloc` after `slime_arena_destroy` returns `SLIME_ALLOC_INVALID_ARG`, and `SlimeArena.high_water` tracks maximum single-block `used` bytes.
+- **Fixed-size pools (`SlimePool`):** O(1) alloc/free with arbitrary power-of-2 alignment, double-free detection, per-slot pin protection (`live_count <= pin_count` for ZST pools), partial-init rollback on metadata OOM, and zero backing allocation for `slot_size == 0`.
+- **Pinning (`SlimePin`):** `slime_pin_buf`, `slime_pin_arena`, and `slime_pin_pool_slot` hold explicit pin counts that reject moving buffer growth, arena scope unwind/reset/destroy, freeing pinned pool slots, and pool destroy with `SLIME_ALLOC_PINNED` until a single matching `slime_unpin`. Double-unpin returns `SLIME_ALLOC_INVALID_ARG`.
+- **Fallible growable buffers (`SlimeGrowBuf`):** parameterized by `SlimeMemResource`; `slime_buf_try_reserve` and `slime_buf_try_push` preserve `data`, `len`, `cap`, and every existing element bit-for-bit on overflow, OOM, or pin conflict.
+
+### 7.2 Zero-Sized Layouts (ZSTs)
+
+- A zero-sized value (`()`, empty struct/tuple, `[ZST; N]`) occupies `0` bytes with its natural power-of-2 alignment.
+- Requesting a zero-sized allocation via `slime_try_alloc`, `slime_res_alloc`, `slime_bump_alloc`, `slime_arena_alloc`, or `slime_pool_alloc` returns a non-null aligned dangling sentinel `(void *)(uintptr_t)eff_align` (never dereferenced, never passed to `memcpy`/`free`/`vtable->dealloc`) with **zero** backing allocations and **zero** wasted bump/arena padding. Legacy `slime_alloc(0, align)` returns `NULL`.
+- In `slime-llvm`, `Rvalue::Alloc`, contiguous buffers, `columns<T>`, and `table<T>` data columns skip heap allocation, loads, stores, and copies for zero-byte elements (`table<ZST>` allocates only its generational handle metadata).
+- In `slime-vm`, `ColumnsInstance` over zero-sized columns reports `did_alloc = false` on growth, and `ColumnData::try_reserve` returns `Ok(())` without allocating.
+
+### 7.3 Atomic Two-Phase Container Growth & Freestanding No-Heap Guarantee
+
+- In `slime-llvm`, `columns<T>` and `table<T>` growth (`reserve`, `grow`, `grow_slots`) allocates all replacement buffers before copying, freeing, or updating header pointers/capacity, and provides fallible `__slime_tbl{id}_try_reserve` / `__slime_col{id}_try_reserve` helpers that roll back partial allocations on OOM and return `false` with prior contents intact.
+- In `slime-vm`, `TableInstance::reserve` delegates to `TableInstance::try_reserve` (growing dense columns and `dense_to_slot`, not `slots_cap`) using `checked_add` (`TrapCode::IntegerOverflow`) instead of saturating, and `TableInstance::insert` / `ColumnsInstance::push` validate row shapes and use `try_reserve` before mutating capacity or `alloc_events`.
+- Modules that perform no heap allocation emit zero allocator definitions or references (`@__slime_alloc`, `@__slime_try_alloc`, `@__slime_free`, `@malloc`, `@free`).
+
+### 7.4 Copying, Aliasing & Shared-Ownership Cost Visibility
+
+- `slime query <file|pkg> explain-allocation` and `slime/explainAllocation` emit `ownership_costs` alongside shortest-path allocation `chains`, classifying:
+  - `large_copy` (`> 64 B` by-value copies),
+  - `borrow_view` (zero-copy static borrows, slices, `ColumnsProject`, `FreezeBuffer`),
+  - `runtime_alias_check` (`TablePairMut`, `TableForEachPairMut`, `TableGetMut`),
+  - `shared_atomic` (`SharedNew`, `SharedClone`, `SharedDrop`, `Weak*` atomic refcount operations),
+  - `box_dyn` (`Box<dyn Trait>` heap allocation and dynamic dispatch).
+- `slime inspect layout` reports `is_zst` (`true` when `cpu_size_bytes == 0`).
+- **Proposed surface syntax (not yet accepted in parser/checker):** passing an explicit `alloc: Alloc` memory-resource parameter directly in `.slime` function signatures and `arena`/`pool` block syntax remains **proposed**; today explicit allocation choices use the C runtime APIs above, `with_capacity`, `try_push`, `try_insert`, `fmt_into`, and `@no_alloc`.

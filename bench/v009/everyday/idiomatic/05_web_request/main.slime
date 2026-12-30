@@ -1,0 +1,28 @@
+pub fn main() uses { Net, Clock } {
+    let deadline = Clock.now_ns() + 3000000000u64
+    let mut stream = match Net.tcp_connect(SockAddr.loopback(18765u32), deadline) {
+        Ok(s) => s,
+        Err(e) => {
+            println(e)
+            return
+        }
+    }
+    let req = "GET /hello HTTP/1.1\r\nHost: 127.0.0.1:18765\r\nConnection: close\r\n\r\n"
+    let _ = stream.write(req.as_bytes(), deadline)
+    let mut buf = [0u8; 512]
+    match stream.read(mut buf.as_mut_slice(), deadline) {
+        Ok(n) => {
+            match str.from_utf8(buf[0usize..n]) {
+                Ok(text) => {
+                    match text.split_once("\r\n\r\n") {
+                        Some((_, body)) => println(body.trim()),
+                        None => println("no_body"),
+                    }
+                }
+                Err(_) => println("bad_utf8"),
+            }
+        }
+        Err(e) => println(e),
+    }
+    let _ = stream.close()
+}

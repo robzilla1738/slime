@@ -26,7 +26,7 @@ fn repo_std_dir() -> PathBuf {
 
 #[test]
 fn all_std_modules_parse_format_roundtrip_and_type_check() {
-    assert_eq!(ALL_MODULES.len(), 32, "expected 32 std modules");
+    assert_eq!(ALL_MODULES.len(), 43, "expected 43 std modules");
     assert!(get_module("math").is_some());
     assert!(get_module("utf8").is_some());
     assert!(get_module("io").is_some());
@@ -48,8 +48,8 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
     assert!(get_module("graph").is_some());
     assert!(get_module("nonexistent").is_none());
 
-    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 7);
-    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 9);
+    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 9);
+    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 18);
     assert_eq!(modules_in_layer(StdLayer::TextData).count(), 4);
     assert_eq!(modules_in_layer(StdLayer::Domain).count(), 4);
     assert_eq!(modules_in_layer(StdLayer::Simulation).count(), 1);
@@ -77,29 +77,40 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
             "a11y.slime",
             "assets.slime",
             "audio.slime",
+            "bitset.slime",
             "cli.slime",
             "collections.slime",
             "color.slime",
+            "compress.slime",
             "csv.slime",
             "graph.slime",
+            "hash.slime",
             "http.slime",
+            "interner.slime",
             "io.slime",
             "iter.slime",
             "json.slime",
             "map.slime",
             "math.slime",
             "option.slime",
+            "ordered_map.slime",
+            "path.slime",
             "physics2d.slime",
             "rand.slime",
             "render.slime",
             "result.slime",
+            "ring.slime",
             "rpc.slime",
             "serde.slime",
             "set.slime",
             "sim.slime",
+            "slotmap.slime",
+            "smallvec.slime",
             "sql.slime",
             "store.slime",
             "str.slime",
+            "term.slime",
+            "time.slime",
             "ui.slime",
             "utf8.slime",
             "vec.slime",
@@ -373,4 +384,29 @@ fn execute_all_bundled_tests() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn smallvec_inline_path_performs_zero_heap_allocations() {
+    let src = r#"
+pub fn inline_only() -> i32 {
+    let mut v = smallvec_new(0)
+    let mut i = 0
+    while i < 8 {
+        smallvec_push(mut v, i * 10)
+        i += 1
+    }
+    if smallvec_is_spilled(v) { return -1 }
+    let removed = match smallvec_swap_remove(mut v, 1usize) { Some(x) => x, None => -1 }
+    let moved = match smallvec_get(v, 1usize) { Some(x) => x, None => -1 }
+    removed + moved
+}
+"#;
+    let combined = format!("{}\n{src}", get_module("smallvec").expect("smallvec").source);
+    let mir = compile_to_mir_for_target("std_smallvec_inline", &combined, BuildProfile::Dev, PointerWidth::W64)
+        .expect("smallvec compiles");
+    let mut vm = Vm::new(&mir);
+    let out = vm.call_by_name("inline_only", vec![]).expect("inline_only executes");
+    assert_eq!(out, Value::I32(80));
+    assert_eq!(vm.alloc_count, 0, "SmallVec8 <= 8 elements must perform zero heap allocations");
 }

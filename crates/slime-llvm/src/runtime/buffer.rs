@@ -8,7 +8,9 @@ pub(crate) fn emit(out: &mut String, m: &Module, id: u32, target: Target, bits: 
     let bits = bits.filter(|_| target == Target::Native);
     let row = llvm_type(m, ty);
     let stored = storage_type(m, ty, bits);
-    let size = storage_layout(m, ty, target, bits).0.max(1);
+    let raw_size = storage_layout(m, ty, target, bits).0;
+    let is_zst = raw_size == 0;
+    let size = raw_size;
     let (pack, value, unpack) = if stored == row {
         (String::new(), "%val", "ret ".to_owned() + &row + " %v")
     } else {
@@ -19,6 +21,114 @@ pub(crate) fn emit(out: &mut String, m: &Module, id: u32, target: Target, bits: 
             format!("%wide = {extend} {stored} %v to {row}\n  ret {row} %wide"),
         )
     };
+    if is_zst {
+        let _ = writeln!(
+            out,
+            r#"
+define internal %slime.Table @__slime_tbl{id}_new(i32 %tid, i32 %cap) nounwind #0 {{
+entry:
+  %t0 = insertvalue %slime.Table zeroinitializer, ptr null, 0
+  %t1 = insertvalue %slime.Table %t0, i32 %cap, 2
+  %t2 = insertvalue %slime.Table %t1, i32 %tid, 3
+  ret %slime.Table %t2
+}}
+
+define internal i1 @__slime_tbl{id}_try_reserve(ptr %t, i32 %add) nounwind #0 {{
+entry:
+  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
+  %cp = getelementptr %slime.Table, ptr %t, i32 0, i32 2
+  %len = load i32, ptr %lp
+  %cap = load i32, ptr %cp
+  %needed = add i32 %len, %add
+  %overflow = icmp ult i32 %needed, %len
+  br i1 %overflow, label %fail, label %check
+fail:
+  ret i1 false
+check:
+  %full = icmp ugt i32 %needed, %cap
+  br i1 %full, label %grow, label %ok
+grow:
+  store i32 %needed, ptr %cp
+  br label %ok
+ok:
+  ret i1 true
+}}
+
+define internal void @__slime_tbl{id}_reserve(ptr %t, i32 %add) nounwind #0 {{
+entry:
+  %ok = call i1 @__slime_tbl{id}_try_reserve(ptr %t, i32 %add)
+  br i1 %ok, label %done, label %fail
+fail:
+  call void @__slime_trap(i32 {overflow})
+  unreachable
+done:
+  ret void
+}}
+
+define internal void @__slime_tbl{id}_write_at(ptr %t, i32 %idx, {row} %val) nounwind #0 {{
+entry:
+  ret void
+}}
+
+define internal {row} @__slime_tbl{id}_read_at(ptr %t, i32 %idx) nounwind #0 {{
+entry:
+  ret {row} zeroinitializer
+}}
+
+define internal %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %idx) nounwind #0 {{
+  %tp = getelementptr %slime.Table, ptr %t, i32 0, i32 3
+  %tid = load i32, ptr %tp
+  %h0 = insertvalue %slime.Handle undef, i32 %tid, 0
+  %h1 = insertvalue %slime.Handle %h0, i32 %idx, 1
+  %h2 = insertvalue %slime.Handle %h1, i32 1, 2
+  ret %slime.Handle %h2
+}}
+
+define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwind #0 {{
+  call void @__slime_tbl{id}_reserve(ptr %t, i32 1)
+  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
+  %len = load i32, ptr %lp
+  %next = add i32 %len, 1
+  store i32 %next, ptr %lp
+  %h = call %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %len)
+  ret %slime.Handle %h
+}}
+
+define internal i1 @__slime_tbl{id}_remove(ptr %t, %slime.Handle %h) nounwind #0 {{
+  %idx = extractvalue %slime.Handle %h, 1
+  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
+  %len = load i32, ptr %lp
+  %valid = icmp ult i32 %idx, %len
+  br i1 %valid, label %done, label %fail
+fail:
+  call void @__slime_trap(i32 {stale})
+  unreachable
+done:
+  %last = sub i32 %len, 1
+  store i32 %last, ptr %lp
+  ret i1 true
+}}
+
+define internal i1 @__slime_tbl{id}_swap_remove(ptr %t, %slime.Handle %h) nounwind #0 {{
+  %idx = extractvalue %slime.Handle %h, 1
+  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
+  %len = load i32, ptr %lp
+  %valid = icmp ult i32 %idx, %len
+  br i1 %valid, label %pop, label %fail
+fail:
+  call void @__slime_trap(i32 {stale})
+  unreachable
+pop:
+  %last = sub i32 %len, 1
+  store i32 %last, ptr %lp
+  ret i1 true
+}}
+"#,
+            overflow = TrapCode::IntegerOverflow as u32,
+            stale = TrapCode::StaleHandle as u32
+        );
+        return;
+    }
     let _ = writeln!(
         out,
         r#"
@@ -37,6 +147,42 @@ init:
   %t1 = insertvalue %slime.Table %t0, i32 %cap, 2
   %t2 = insertvalue %slime.Table %t1, i32 %tid, 3
   ret %slime.Table %t2
+}}
+
+define internal i1 @__slime_tbl{id}_try_reserve(ptr %t, i32 %add) nounwind #0 {{
+entry:
+  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
+  %cp = getelementptr %slime.Table, ptr %t, i32 0, i32 2
+  %len = load i32, ptr %lp
+  %cap = load i32, ptr %cp
+  %needed = add i32 %len, %add
+  %overflow = icmp ult i32 %needed, %len
+  br i1 %overflow, label %fail, label %check
+check:
+  %full = icmp ugt i32 %needed, %cap
+  br i1 %full, label %grow, label %ok
+grow:
+  %twice = shl i32 %cap, 1
+  %larger = icmp ugt i32 %twice, %needed
+  %next = select i1 %larger, i32 %twice, i32 %needed
+  %count = zext i32 %next to i64
+  %bytes = mul i64 %count, {size}
+  %data = call ptr @__slime_try_alloc(i64 %bytes)
+  %is_null = icmp eq ptr %data, null
+  br i1 %is_null, label %fail, label %commit
+commit:
+  %old = load ptr, ptr %t
+  %used = zext i32 %len to i64
+  %copy = mul i64 %used, {size}
+  call void @__slime_memcpy(ptr %data, ptr %old, i64 %copy)
+  call void @__slime_free(ptr %old)
+  store ptr %data, ptr %t
+  store i32 %next, ptr %cp
+  br label %ok
+ok:
+  ret i1 true
+fail:
+  ret i1 false
 }}
 
 define internal void @__slime_tbl{id}_reserve(ptr %t, i32 %add) nounwind #0 {{

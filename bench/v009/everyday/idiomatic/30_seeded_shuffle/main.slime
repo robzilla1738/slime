@@ -1,0 +1,28 @@
+use std.math.Rng
+
+pub fn main() {
+    let mut rng = Rng.seed(42u32)
+    let mut counts = [0; 6]
+    for _ in 0usize..60usize {
+        let face = (rng.next_u32() % 6u32).to_usize()
+        counts[face] += 1
+    }
+    for i in 0usize..6usize {
+        print(i + 1usize)
+        print(":")
+        println(counts[i])
+    }
+
+    let mut deck = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let mut i = deck.len()
+    while i > 1usize {
+        i -= 1usize
+        let j = (rng.next_u32() % (i + 1usize).to_u32()).to_usize()
+        let tmp = deck[i]
+        deck[i] = deck[j]
+        deck[j] = tmp
+    }
+    for k in 0usize..5usize {
+        println(deck[k])
+    }
+}

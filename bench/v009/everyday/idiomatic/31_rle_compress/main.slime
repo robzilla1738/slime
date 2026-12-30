@@ -1,0 +1,48 @@
+fn rle_encode(input: str) -> String {
+    let bytes = input.as_bytes()
+    if bytes.len() == 0usize { return String.new() }
+    let mut out = String.new()
+    let mut i = 0usize
+    while i < bytes.len() {
+        let b = bytes[i]
+        let mut count = 1usize
+        while i + count < bytes.len() && bytes[i + count] == b {
+            count += 1usize
+        }
+        out.push_str(count.to_string().as_str())
+        out.push(b.to_char())
+        i += count
+    }
+    out
+}
+
+fn rle_decode(encoded: str) -> String {
+    let bytes = encoded.as_bytes()
+    let mut out = String.new()
+    let mut i = 0usize
+    while i < bytes.len() {
+        let mut count = 0usize
+        while i < bytes.len() && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+            count = count * 10usize + (bytes[i] - 48u8).to_usize()
+            i += 1usize
+        }
+        if i < bytes.len() {
+            let ch = bytes[i].to_char()
+            for _ in 0usize..count {
+                out.push(ch)
+            }
+            i += 1usize
+        }
+    }
+    out
+}
+
+pub fn main() {
+    let src = "AAAABBBCCDAAEEEEEE"
+    let enc = rle_encode(src)
+    let dec = rle_decode(enc.as_str())
+    println(enc)
+    println(dec)
+    println(dec.as_str() == src)
+    println(enc.len() < src.len())
+}
