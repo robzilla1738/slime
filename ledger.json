@@ -488,6 +488,16 @@
     "runtime/slime-rt-c"
    ]
   },
+  "D04": {
+   "agent": "d04-builder",
+   "branch": "v0.1.0/work/D04-text-done-right-in-every-language",
+   "since": "2026-12-30T12:56:01Z",
+   "until": "2026-12-31T00:56:01Z",
+   "writes": [
+    "std/text",
+    "std/utf8.slime"
+   ]
+  },
   "D05": {
    "agent": "d05-builder",
    "branch": "v0.1.0/work/D05-safe-cryptography-by-default",
