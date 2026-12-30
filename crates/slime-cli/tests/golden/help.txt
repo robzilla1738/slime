@@ -34,7 +34,7 @@ Commands:
   upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
                                                  Check package changes and consumers (exit 3 on breakage)
   fmt <file|dir|slime.toml> [--check] [--json]   Format file or package canonically (or verify)
-  run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|native] [--jit-verify] [--json]
+  run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|tiered|native] [--jit-verify] [--json]
                  [--record off|failed|all] [--record-policy TOML] [--record-out PATH]
                  [--record-clock] [--save-run [PATH]] [--no-record]
     Execute a function (default main on the VM). Recording is off by default.
