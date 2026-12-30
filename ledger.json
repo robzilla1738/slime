@@ -522,27 +522,6 @@
     "runtime/slime-rt-c/test_l13_primitives.c",
     "runtime/slime-rt-c/test_l13_systems.c"
    ]
-  },
-  "S03": {
-   "agent": "s03-builder",
-   "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
-   "commit": "b872d0ffc1119cdce922314ce8abb0a78dc6cfe2",
-   "evidence": "docs/v0.1.0/evidence/orders/S03/README.md",
-   "returned": "Blind adversarial review (macOS kqueue/poll + Linux boat.dev io_uring/epoll/poll ASan+LSan+TSan+UBSan) found 3 confirmed defects (plus 3 smaller issues): (1) HIGH leak: net_dns_run_fallback (04_listen_accept_connect.inc:820-953) bumps job->refs from 2 to 3 at line 831 while only 2 unrefs happen, leaking 100% of finite-deadline DNS jobs when blk_hook==NULL (also leaks on queue-full and worker-spawn failure); Linux LSan reports 1200 B leaked in 3 calls. (2) HIGH lost-wakeup hang: slime_net_v1_wait (06_wait_reactor.inc) never checks closing under pool->io_mu (unlike wait_fd_closing), and listener_close/close_stream_internal detach fd before cancel_fd(wake_rfd) (and listener_close never shuts down lfd); closing a listener or stream between slot_acquire() and wait_fd()/wait_many_hook hangs UINT64_MAX indefinitely and leaks in_flight refs + OS fds (reproduced deterministically on both macOS kqueue and Linux io_uring). (3) MEDIUM pool poison: crates/slime-io/src/os.rs DnsPool::submit never decrements st.workers/st.active on resolver panic; after 4 panicking resolvers global_dns_pool() is permanently dead (all future finite-deadline DNS calls hang until TimedOut). Additional issues to fix/address honestly: (4) slime_task_pool_configure_admission max_admission only caps active_blocking (07_timers_io_poll.inc:3896), not CPU workers + blocking helpers together (observed max_admission=2, active_blocking=2, max_cpu=2 -> 4 total). (5) slime_cap_db.c db_blk_dispatch leaks open h_out (conn/tx/rows) if an in-flight open/begin_tx/query completes after timeout/cancel returns -2. (6) Minor: 07_timers_io_poll.inc:3229 ignores POLL_ADD cqe.res < 0 on user fds (leaves waiter hung until deadline); line 3716 frees op after bumping sq_tail if uring_flush_locked fails; 05b_channels_ops_close.inc:613 skips checking blk_send_head/sw_len when a skipped cancelled rendezvous receiver wakes (#199 edge case).",
-   "since": "2026-12-30T10:59:32Z",
-   "submitted": "2026-12-30T11:25:35Z",
-   "until": "2026-12-30T23:32:32Z",
-   "writes": [
-    "crates/slime-io/src/os.rs",
-    "crates/slime-io/tests/s03_dns_deadline.rs",
-    "crates/slime-llvm/src/driver.rs",
-    "docs/v0.1.0/evidence/orders/S03",
-    "runtime/contracts/run_sanitizers.py",
-    "runtime/slime-rt-io",
-    "runtime/slime-rt-store/slime_cap_db.c",
-    "runtime/slime-rt-tasks",
-    "runtime/slime-rt-tls"
-   ]
   }
  },
  "held": {},
@@ -739,6 +718,26 @@
     "crates/slime-vm/src/gpu/eval.rs",
     "crates/slime-vm/src/gpu/exec.rs",
     "docs/spec/03-gpu-and-shaders.md"
+   ]
+  },
+  "S03": {
+   "agent": "s03-builder",
+   "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
+   "commit": "53965b7846c39ef78956c3ceab85f5b9aa47eb64",
+   "evidence": "docs/v0.1.0/evidence/orders/S03/README.md",
+   "returned": "Blind adversarial review (macOS kqueue/poll + Linux boat.dev io_uring/epoll/poll ASan+LSan+TSan+UBSan) found 3 confirmed defects (plus 3 smaller issues): (1) HIGH leak: net_dns_run_fallback (04_listen_accept_connect.inc:820-953) bumps job->refs from 2 to 3 at line 831 while only 2 unrefs happen, leaking 100% of finite-deadline DNS jobs when blk_hook==NULL (also leaks on queue-full and worker-spawn failure); Linux LSan reports 1200 B leaked in 3 calls. (2) HIGH lost-wakeup hang: slime_net_v1_wait (06_wait_reactor.inc) never checks closing under pool->io_mu (unlike wait_fd_closing), and listener_close/close_stream_internal detach fd before cancel_fd(wake_rfd) (and listener_close never shuts down lfd); closing a listener or stream between slot_acquire() and wait_fd()/wait_many_hook hangs UINT64_MAX indefinitely and leaks in_flight refs + OS fds (reproduced deterministically on both macOS kqueue and Linux io_uring). (3) MEDIUM pool poison: crates/slime-io/src/os.rs DnsPool::submit never decrements st.workers/st.active on resolver panic; after 4 panicking resolvers global_dns_pool() is permanently dead (all future finite-deadline DNS calls hang until TimedOut). Additional issues to fix/address honestly: (4) slime_task_pool_configure_admission max_admission only caps active_blocking (07_timers_io_poll.inc:3896), not CPU workers + blocking helpers together (observed max_admission=2, active_blocking=2, max_cpu=2 -> 4 total). (5) slime_cap_db.c db_blk_dispatch leaks open h_out (conn/tx/rows) if an in-flight open/begin_tx/query completes after timeout/cancel returns -2. (6) Minor: 07_timers_io_poll.inc:3229 ignores POLL_ADD cqe.res < 0 on user fds (leaves waiter hung until deadline); line 3716 frees op after bumping sq_tail if uring_flush_locked fails; 05b_channels_ops_close.inc:613 skips checking blk_send_head/sw_len when a skipped cancelled rendezvous receiver wakes (#199 edge case).",
+   "since": "2026-12-30T10:59:32Z",
+   "submitted": "2026-12-30T11:50:58Z",
+   "writes": [
+    "crates/slime-io/src/os.rs",
+    "crates/slime-io/tests/s03_dns_deadline.rs",
+    "crates/slime-llvm/src/driver.rs",
+    "docs/v0.1.0/evidence/orders/S03",
+    "runtime/contracts/run_sanitizers.py",
+    "runtime/slime-rt-io",
+    "runtime/slime-rt-store/slime_cap_db.c",
+    "runtime/slime-rt-tasks",
+    "runtime/slime-rt-tls"
    ]
   }
  }
