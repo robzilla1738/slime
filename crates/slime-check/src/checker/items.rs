@@ -224,6 +224,7 @@ impl Checker<'_> {
                 &self.fn_sigs,
                 &self.call_type_args,
                 &self.tctx,
+                self.pointer_width,
                 t,
                 &mut self.diagnostics,
             );
@@ -486,6 +487,7 @@ impl Checker<'_> {
                 &self.fn_sigs,
                 &self.call_type_args,
                 &self.tctx,
+                self.pointer_width,
                 f,
                 &mut self.diagnostics,
             );
@@ -861,7 +863,8 @@ impl Checker<'_> {
                 self.warn_discarded_send(expr);
             }
             HirStmtKind::Defer { body } | HirStmtKind::ErrDefer { body } => {
-                if matches!(&stmt.kind, HirStmtKind::ErrDefer { .. }) && !self.in_test {
+                let is_err = matches!(&stmt.kind, HirStmtKind::ErrDefer { .. });
+                if is_err && !self.in_test {
                     let ok = matches!(
                         self.cur_ret_ty.as_ref().map(|r| self.tctx.resolve(r)),
                         Some(Ty::Result(..) | Ty::Option(_) | Ty::Error)
@@ -874,9 +877,24 @@ impl Checker<'_> {
                         );
                     }
                 }
+                let saved_moved = self.moved_locals.clone();
+                let saved_views = is_err.then(|| self.borrowed_views.clone());
                 self.defer_scopes.push(self.loops.len());
                 let _ = self.check_expr(body, None);
                 let _ = self.defer_scopes.pop();
+                if is_err {
+                    self.moved_locals = saved_moved;
+                } else {
+                    // `defer` moves of `@linear` handles execute at scope exit, not inline;
+                    // `linear.rs` enforces exactly-once consumption across every exit path.
+                    self.moved_locals.retain(|lid, _| {
+                        saved_moved.contains_key(lid)
+                            || !self.local_types.get(lid).is_some_and(|t| t.is_linear(self.hir))
+                    });
+                }
+                if let Some(prev) = saved_views {
+                    self.borrowed_views = prev;
+                }
                 self.warn_discarded_send(body);
             }
             HirStmtKind::WorkgroupVar { local, name: _, ty } => {
