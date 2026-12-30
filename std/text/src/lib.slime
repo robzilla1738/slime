@@ -1,0 +1,28 @@
+//! `std/text` — Full Unicode 17.0.0 text processing package (loaded only when imported).
+//!
+//! Modules are separated so language data is pulled in only when used:
+//! - `grapheme`: UAX #29 extended grapheme clusters (GB1-GB13 + GB9c, built on `std.utf8`).
+//! - `case`: full Unicode case mapping, titlecasing, case folding, and `tr`/`az`/`lt`/`nl` locales.
+//! - `norm`: UAX #15 normalization (`NFD`, `NFC`, `NFKD`, `NFKC`) and predicates.
+//! - `collation`: UTS #10 DUCET collation and locale tailorings (`sv`/`fi`/`da`/`no`/`de-phonebk`/`fr-CA`/`es`/`tr`/`pl`/`cs`).
+//! - `width`: UAX #11 East Asian Width and grapheme display column width.
+//! - `linebreak`: UAX #14 line breaking (LB1-LB31) and width-aware wrapping.
+//! - `pad`: grapheme- and width-aware padding and truncation.
+//! - `regex`: guaranteed linear-time `O(m * n)` Thompson NFA / Pike VM regular expressions.
+
+mod decode
+mod data_case
+mod data_norm
+mod data_width
+mod data_linebreak
+mod data_ducet
+mod data_props
+
+pub mod grapheme
+pub mod case
+pub mod norm
+pub mod collation
+pub mod width
+pub mod linebreak
+pub mod pad
+pub mod regex

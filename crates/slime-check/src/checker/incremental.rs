@@ -71,7 +71,9 @@ pub fn check_module_tracking_calls(
     if let (Some(out), Some(index)) = (calls, checker.calls.take()) {
         *out = *index;
     }
-    checker.finish()
+    let mut result = checker.finish();
+    crate::secret::check_module_secrets(hir, &mut result);
+    result
 }
 
 /// Rechecks a module using previously verified function and test bodies.
@@ -250,6 +252,7 @@ pub fn check_module_same_bindings_owned(
         {
             return OwnedCheckOutcome::Fallback(previous);
         }
+        crate::secret::check_module_secrets(hir, &mut result);
         return OwnedCheckOutcome::WithErrors {
             current: result,
             previous: Box::new(previous),
@@ -291,6 +294,7 @@ pub fn check_module_same_bindings_owned(
             // overlaps the rechecked edit span.
             result.diagnostics = previous.diagnostics;
         }
+        crate::secret::check_module_secrets(hir, &mut result);
         return OwnedCheckOutcome::Clean(result);
     }
 
@@ -311,6 +315,7 @@ pub fn check_module_same_bindings_owned(
         result.expr_types = previous.expr_types;
         result.call_type_args = previous.call_type_args;
         result.call_trait_ids = previous.call_trait_ids;
+        crate::secret::check_module_secrets(hir, &mut result);
         return OwnedCheckOutcome::Clean(result);
     }
     let destination = |id: HirId| map_merged_range(&ranges, id);
@@ -333,6 +338,7 @@ pub fn check_module_same_bindings_owned(
             result.call_trait_ids.insert(dst, tid);
         }
     }
+    crate::secret::check_module_secrets(hir, &mut result);
     OwnedCheckOutcome::Clean(result)
 }
 
@@ -376,6 +382,7 @@ pub fn try_check_module_incremental_owned(
         result.expr_types = previous.expr_types;
         result.call_type_args = previous.call_type_args;
         result.call_trait_ids = previous.call_trait_ids;
+        crate::secret::check_module_secrets(hir, &mut result);
         return OwnedCheckOutcome::Clean(result);
     }
 
@@ -428,6 +435,7 @@ pub fn try_check_module_incremental_owned(
         {
             return OwnedCheckOutcome::Fallback(previous);
         }
+        crate::secret::check_module_secrets(hir, &mut result);
         return OwnedCheckOutcome::WithErrors {
             current: result,
             previous: Box::new(previous),
@@ -495,6 +503,7 @@ pub fn try_check_module_incremental_owned(
         if extend_opaque_returns(&mut result.opaque_returns, previous.opaque_returns.as_deref(), &reused_set, Some(remap)).is_none() {
             return OwnedCheckOutcome::Fallback(previous);
         }
+        crate::secret::check_module_secrets(hir, &mut result);
         return OwnedCheckOutcome::Clean(result);
     }
 
@@ -516,6 +525,7 @@ pub fn try_check_module_incremental_owned(
             result.call_trait_ids.insert(dst, tid);
         }
     }
+    crate::secret::check_module_secrets(hir, &mut result);
     OwnedCheckOutcome::Clean(result)
 }
 
@@ -813,6 +823,7 @@ fn check_module_incremental_inner(
     }
     merge_borrowed_hir_facts(&mut result, previous, &destination, def_remap)?;
     extend_opaque_returns(&mut result.opaque_returns, previous.opaque_returns.as_deref(), &reused_set, def_remap)?;
+    crate::secret::check_module_secrets(hir, &mut result);
     Some(result)
 }
 
