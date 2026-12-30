@@ -57,7 +57,8 @@ def compare(data):
 
 
 assert b"slimecsv" in run(["--help"])
-assert b"slimecsv" in run(["count", "--help"])
+for sub in ("count", "filter", "sum", "group", "group-sum"):
+    assert b"slimecsv" in run([sub, "--help"])
 assert run(["--version"]) == b"slimecsv 0.1.0\n"
 
 header = b'amount,"a""b",note'

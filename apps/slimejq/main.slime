@@ -28,8 +28,28 @@ fn consume(data: [u8], eof: bool, q: [u8], plan: Plan, index: Lookup, mut stream
         }
         if plan.iterate && stream.close_byte == 0u8 {
             if data[pos] != 91u8 && data[pos] != 123u8 {
+                if !looks_json_start(data[pos]) {
+                    stream.err_pos = pos
+                    stream.status = 4
+                    return pos
+                }
+                let bad_end = value_end(data, pos, 0usize)
+                if bad_end == 0usize {
+                    if !eof { break }
+                    stream.err_pos = pos
+                    stream.status = 4
+                    return pos
+                }
+                if bad_end == data.len() && !eof && data[pos] != 34u8 {
+                    break
+                }
+                if bad_end < data.len() && !whitespace(data[bad_end]) && data[pos] != 34u8 {
+                    stream.err_pos = bad_end
+                    stream.status = 4
+                    return pos
+                }
                 stream.err_pos = pos
-                stream.status = if looks_json_start(data[pos]) { 5 } else { 4 }
+                stream.status = 5
                 return pos
             }
             stream.close_byte = data[pos] + 2u8
@@ -131,7 +151,7 @@ fn process(fd: i32, q: [u8], plan: Plan, index: Lookup, mut writer: Writer, mut 
             let held = large.len()
             if held >= 67108864usize {
                 writer = stream.writer
-                flush(mut writer, out)
+                flush_best_effort(mut writer, out)
                 return error("slimejq: invalid or oversized JSON value (64 MiB limit)\n", 4)
             }
             for i in 0usize..held { large.push(0u8) }
@@ -140,7 +160,8 @@ fn process(fd: i32, q: [u8], plan: Plan, index: Lookup, mut writer: Writer, mut 
         }
     }
     writer = stream.writer
-    flush(mut writer, out)
+    if code == 0 { flush(mut writer, out) }
+    else { flush_best_effort(mut writer, out) }
     code
 }
 
@@ -154,8 +175,10 @@ fn process_null(q: [u8], plan: Plan, index: Lookup, mut writer: Writer, mut out:
     let data = "null".as_bytes()
     let _used = consume(data, true, q, plan, index, mut stream, mut out)
     writer = stream.writer
-    flush(mut writer, out)
-    report_stream_status(stream, data, data.len())
+    let code = report_stream_status(stream, data, data.len())
+    if code == 0 { flush(mut writer, out) }
+    else { flush_best_effort(mut writer, out) }
+    code
 }
 
 fn usage() -> i32 {

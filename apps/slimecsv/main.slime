@@ -68,39 +68,45 @@ fn usage() -> i32 {
     error("usage: slimecsv count | filter COLUMN TEXT | sum COLUMN | group KEY | group-sum KEY COLUMN  [--] [FILE|-]\n", 2)
 }
 
+fn print_help() -> i32 {
+    send(1, "slimecsv reads a CSV with a header from FILE or standard input.\n  slimecsv count [--] [FILE|-]\n  slimecsv filter COLUMN TEXT [--] [FILE|-]\n  slimecsv sum COLUMN [--] [FILE|-]\n  slimecsv group KEY [--] [FILE|-]\n  slimecsv group-sum KEY COLUMN [--] [FILE|-]\n  slimecsv --version\nFilters compare exact text. Sums use signed 64-bit integers.\nExit codes: 0 ok (or broken pipe), 2 usage/IO, 3 column, 4 CSV/limit, 5 numeric.\n".as_bytes())
+    0
+}
+
 fn main(argc: i32, argv: usize) -> i32 {
     ignore_sigpipe()
     if argc < 2 { return usage() }
     let cmd = argument(argv, 1)
-    if matches("--help".as_bytes(), cmd) {
-        send(1, "slimecsv reads a CSV with a header from FILE or standard input.\n  slimecsv count [--] [FILE|-]\n  slimecsv filter COLUMN TEXT [--] [FILE|-]\n  slimecsv sum COLUMN [--] [FILE|-]\n  slimecsv group KEY [--] [FILE|-]\n  slimecsv group-sum KEY COLUMN [--] [FILE|-]\n  slimecsv --version\nFilters compare exact text. Sums use signed 64-bit integers.\nExit codes: 0 ok (or broken pipe), 2 usage/IO, 3 column, 4 CSV/limit, 5 numeric.\n".as_bytes())
-        return 0
-    }
+    if matches("--help".as_bytes(), cmd) { return print_help() }
     if matches("--version".as_bytes(), cmd) {
         send(1, "slimecsv 0.1.0\n".as_bytes())
         return 0
     }
+    let is_filter = matches("filter".as_bytes(), cmd)
+    let is_group_sum = matches("group-sum".as_bytes(), cmd)
+    let is_sum = matches("sum".as_bytes(), cmd)
+    let is_group = matches("group".as_bytes(), cmd)
+    let is_count = matches("count".as_bytes(), cmd)
+    if !is_filter && !is_group_sum && !is_sum && !is_group && !is_count { return usage() }
+    if argc >= 3 && matches("--help".as_bytes(), argument(argv, 2)) { return print_help() }
     let mut query = Query { key: 0usize, value: 0usize, predicate: 0usize }
     let mut i = 2
-    if argc >= 4 && matches("filter".as_bytes(), cmd) {
+    if argc >= 4 && is_filter {
         query.key = argument(argv, 2)
         query.predicate = argument(argv, 3)
         i = 4
-    } else if argc >= 4 && matches("group-sum".as_bytes(), cmd) {
+    } else if argc >= 4 && is_group_sum {
         query.key = argument(argv, 2)
         query.value = argument(argv, 3)
         i = 4
-    } else if argc >= 3 && matches("sum".as_bytes(), cmd) {
+    } else if argc >= 3 && is_sum {
         query.value = argument(argv, 2)
         i = 3
-    } else if argc >= 3 && matches("group".as_bytes(), cmd) {
+    } else if argc >= 3 && is_group {
         query.key = argument(argv, 2)
         i = 3
-    } else if !matches("count".as_bytes(), cmd) { return usage() }
-    if i < argc && matches("--help".as_bytes(), argument(argv, i)) {
-        send(1, "slimecsv reads a CSV with a header from FILE or standard input.\n  slimecsv count [--] [FILE|-]\n  slimecsv filter COLUMN TEXT [--] [FILE|-]\n  slimecsv sum COLUMN [--] [FILE|-]\n  slimecsv group KEY [--] [FILE|-]\n  slimecsv group-sum KEY COLUMN [--] [FILE|-]\n  slimecsv --version\nFilters compare exact text. Sums use signed 64-bit integers.\nExit codes: 0 ok (or broken pipe), 2 usage/IO, 3 column, 4 CSV/limit, 5 numeric.\n".as_bytes())
-        return 0
-    }
+    } else if !is_count { return usage() }
+    if i < argc && matches("--help".as_bytes(), argument(argv, i)) { return print_help() }
     if i < argc && matches("--".as_bytes(), argument(argv, i)) { i += 1 }
     if argc > i + 1 { return usage() }
     let mut fd = 0

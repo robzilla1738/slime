@@ -273,9 +273,9 @@ fn walk(fd: i32, mut path: [u8], size: usize, mut search: Search, pattern: [u8],
         if kind != 8u8 { child = openat(fd, name, DIRECTORY | NOFOLLOW) }
         if child >= 0 {
             let code = walk(child, mut path, end, mut search, pattern, mut buf, mut out, 0usize, 1usize)
+            if search.options.quiet && code == 0 { result = 0; break }
             result = combine(result, code)
             if result == STATUS_EPIPE { break }
-            if search.options.quiet && result == 0 { break }
             continue
         }
         child = openat(fd, name, NOFOLLOW)
@@ -286,9 +286,9 @@ fn walk(fd: i32, mut path: [u8], size: usize, mut search: Search, pattern: [u8],
         let display = if hide && !search.options.files_only { path[0usize..0usize] } else { path[0usize..end] }
         let code = stream(child, mut search, pattern, display, true, mut buf, mut out)
         let _closed = close(child)
+        if search.options.quiet && code == 0 { result = 0; break }
         result = combine(result, code)
         if result == STATUS_EPIPE { break }
-        if search.options.quiet && result == 0 { break }
     }
     let _done = closedir(dir)
     result
@@ -460,8 +460,8 @@ fn main(argc: i32, argv: usize) -> i32 {
         }
         let code = run_one(mut search, p, mut path, len, multi, mut input, mut out)
         if code == STATUS_EPIPE { return 0 }
+        if opts.quiet && code == 0 { return 0 }
         result = combine(result, code)
-        if opts.quiet && result == 0 { return 0 }
     }
     result
 }

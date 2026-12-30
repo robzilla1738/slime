@@ -68,6 +68,19 @@ fn send(fd: i32, data: [u8]) {
     }
 }
 
+fn send_best_effort(fd: i32, data: [u8]) {
+    let mut pos = 0usize
+    while pos < data.len() {
+        let n = write(fd, slime_slice_address(data) + pos, data.len() - pos)
+        if n < 0i64 {
+            if last_errno() == ERR_EINTR { continue }
+            return
+        }
+        if n == 0i64 { return }
+        pos += n.to_usize()
+    }
+}
+
 fn send_u64(fd: i32, value: u64) {
     let mut digits = [0u8; 20]
     let mut i = 20usize

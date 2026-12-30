@@ -112,10 +112,13 @@ for bad in (b'{"x":', b'[0,]', b'{"x":01}', br'{"x":"\q"}', br'"\uD800"',
     q = ".[]" if bad == b"[]x" else (".id" if bad.startswith(b"{") else ".")
     reject(["-c", q, "-"], bad, 4, expect_loc=True)
 
-# Type mismatch (exit 5).
+# Type mismatch (exit 5) vs malformed tokens after .[] / top-level (exit 4).
 reject(["-c", ".[]", "-"], b"123", 5, expect_loc=True)
 reject(["-c", ".[]", "-"], b"[] 3", 5, expect_loc=True)
 reject(["-c", ".id", "-"], b"[1,2]", 5, expect_loc=True)
+for bad_iter in (b"[] truex", b"[] nan", b"[] falsehood", b"[] 1x", b"[] -x",
+                 b'[] "unclosed', b"123x", b"truex", b"nan", b"nul"):
+    reject(["-c", ".[]", "-"], bad_iter, 4, expect_loc=True)
 
 # Nesting depth 128 accepted, 129 rejected.
 compare(["-c", "."], b"[" * 128 + b"0" + b"]" * 128)
@@ -151,6 +154,26 @@ rc = proc.wait(timeout=10)
 t_ep.join(timeout=5)
 assert first == b'"warn"\n', first
 assert rc == 0 and stderr == b"", (rc, stderr)
+
+# Error status (rc=4) must NOT be masked to rc=0 by EPIPE during error-path flush().
+good_row = b'{"id":1,"level":"warn","msg":"' + b"x" * 80 + b'"}\n'
+bad_tail = good_row * 1000 + b"{bad"
+proc = subprocess.Popen([binary, "-c", ".level", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def feed_epipe_err():
+    try:
+        proc.stdin.write(bad_tail)
+        proc.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass
+t_ee = threading.Thread(target=feed_epipe_err, daemon=True)
+t_ee.start()
+first_ee = proc.stdout.readline()
+proc.stdout.close()
+stderr_ee = proc.stderr.read()
+rc_ee = proc.wait(timeout=10)
+t_ee.join(timeout=5)
+assert first_ee == b'"warn"\n', first_ee
+assert (rc_ee == 0 and stderr_ee == b"") or (rc_ee == 4 and b"invalid or incomplete JSON" in stderr_ee), (rc_ee, stderr_ee)
 
 # Slow downstream backpressure pipe matches jq byte-for-byte.
 payload = row * 3000

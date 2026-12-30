@@ -45,11 +45,13 @@ Order **X01** delivers complete documented command subsets for `slimegrep`, `sli
 
 All three executables dynamically link only `libm.so.6`, `libc.so.6`, and `/lib64/ld-linux-x86-64.so.2` (plus kernel `linux-vdso.so.1`). Zero external regex, JSON, CSV, or C host libraries.
 
-| Tool | Raw ELF Bytes | `.text` Bytes | `.rodata` Bytes | SHA-256 |
-| --- | ---: | ---: | ---: | --- |
-| `slimegrep` | `54,080` (`52.81 KiB`) | `36,633` (`67.7%`) | `11,244` (`20.8%`) | `7f403585ead2c8129e7434b9fb3b0445692b45f2e4e50d57e4dd2947db6e91a0` |
-| `slimejq` | `62,200` (`60.74 KiB`) | `43,785` (`70.4%`) | `12,812` (`20.6%`) | `1975ae401b242c64b1b9b6647f6eb2f52e233a488a7f17d593bb5a6495528016` |
-| `slimecsv` | `31,960` (`31.21 KiB`) | `18,937` (`59.3%`) | `7,406` (`23.2%`) | `3d49f10ca29d3b026340bb6c79755e7d87ced1a0cc6df3fbe00766804e532fdc` |
+| Tool | Round 1 (`c31c587b`) Raw ELF (`.text` / `.rodata`) | Round 1 SHA-256 | Round 2 Raw ELF (`.text` / `.rodata`) | Round 2 SHA-256 |
+| --- | ---: | --- | ---: | --- |
+| `slimegrep` | `54,080` (`36,633` / `11,244`) | `7f403585ead2c8129e7434b9fb3b0445692b45f2e4e50d57e4dd2947db6e91a0` | `54,336` (`36,649` / `11,480`) | `45bcd1e49e7ed274062ddc176b6fc8de1fdd980606af5522f625f464cc141306` |
+| `slimejq` | `62,200` (`43,785` / `12,812`) | `1975ae401b242c64b1b9b6647f6eb2f52e233a488a7f17d593bb5a6495528016` | `63,304` (`44,377` / `13,322`) | `f98c926c645d13cf87256a437318cc942e88ebdd3ef3f26d1ea51223e2c0a50f` |
+| `slimecsv` | `31,960` (`18,937` / `7,406`) | `3d49f10ca29d3b026340bb6c79755e7d87ced1a0cc6df3fbe00766804e532fdc` | `32,296` (`19,113` / `7,579`) | `80b160f55d653287bbf0b56ef322e0e0f392e68e1a4ad61dadfbb8c01d6d14aa` |
+
+(Note: the `16.0 GiB`, cold-launch, and paired throughput measurements below were captured on the Round 1 `c31c587b` builds; Round 2 changed only error-path, `--help`, and `-q` short-circuit logic.)
 
 ## Verification Commands & Results
 
@@ -83,6 +85,17 @@ cargo test --release --locked --offline -p slime-lower --test b03_apps_equiv
 5. **`slimejq` `[]x` status classification:** trailing non-JSON garbage after `[]` now exits `4` (parse error) rather than `5` (type error).
 6. **Test pipe deadlock & Python literal fixes:** moved `EPIPE` stdin writers to daemon threads to avoid 64 KiB kernel pipe deadlocks, replaced non-POSIX embedded-NUL argv pattern with `r"nul.hit"` / `"nul"`, changed `"bad\xff\xfe"` to `b"bad\xff\xfe"`, and asserted intentional duplicate-key preservation on `slimejq -c '.'`.
 7. **`ru_maxrss` fork-HWM reporting bug:** `os.wait4` inherits the parent Python process's `~18.5 MiB` RSS prior to `execve`; updated `bench/slime*/x01_bench.py` to compute `hwm_to_input_ratio` from `/proc/<pid>/status` `VmHWM` and verified cold RSS directly with `/usr/bin/time -v`.
+
+### Round 2 Review Fixes (`#1328`)
+
+All 4 defects returned by `@x01-reviewer` in PR #169 Round 1 were fixed at root cause and verified inside `/tmp/x01r2/` on `bx_ysp6rzbp` (using `/tmp/x01rev/slime` read-only; `/tmp/x01r2/` cleaned with `CLEANED_TMP_X01R2`):
+
+1. **`slimejq` `.[]` malformed JSON vs type error (`apps/slimejq/main.slime`):** validates non-`[`/`{` tokens with `value_end` and trailing-delimiter checks (handling chunk-split tokens when `!eof && data[pos] != '"'`), returning exit `4` on `[] truex`, `[] nan`, `[] falsehood`, `[] 1x`, `[] -x`, `[] "unclosed`, `123x`, `truex`, `nan`, `nul` (`DEFECT1_OK 10/10 rc=4`) while keeping exit `5` for valid scalars (`[] 3`, `123`).
+2. **`slimejq` error-path `flush()` masking `rc=4` to `rc=0` on `EPIPE` (`apps/slimejq/{native,render,main}.slime`):** added `send_best_effort` / `flush_best_effort` used whenever `code != 0` in `process()`/`process_null()` so an already-reported error status is never overwritten with `_exit(0)` (`DEFECT2_OK 4 slimejq: invalid or incomplete JSON at byte 11300 (window line 1, column 1)`).
+3. **`slimecsv` subcommand `--help` (`apps/slimecsv/main.slime`):** extracted `print_help()` and checked `argc >= 3 && matches("--help", argv[2])` for all 5 subcommands (`count`, `filter`, `sum`, `group`, `group-sum`; `DEFECT3_OK 5/5 rc=0`).
+4. **`slimegrep -q` missing file + matching file (`apps/slimegrep/main.slime`):** returns `0` immediately whenever `code == 0` under `-q` (both multi-path loop and `walk()`), matching POSIX `-q`, `ripgrep 14.1.0`, and `GNU grep 3.11` (`DEFECT4_OK`).
+
+All three expanded `apps/slime{grep,jq,csv}/test.py` suites passed on the Round 2 binaries.
 
 ## Cold Launch & True Peak RSS (`100` runs each, `/usr/bin/time -v`)
 

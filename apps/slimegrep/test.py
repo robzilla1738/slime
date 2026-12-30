@@ -125,6 +125,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert err.stderr
     err = check(["alpha", f1, root / "missing"], f"{f1}:alpha\n{f1}:alpha alpha\n".encode(), code=2)
     assert err.stderr
+    # POSIX / rg / grep -q: any match exits 0 even if another operand errored.
+    q_res = check(["-q", "alpha", root / "missing", f1], b"", code=0)
+    assert q_res.stderr
 
 # Broken pipe (EPIPE) exits 0 with zero stderr.
 import threading

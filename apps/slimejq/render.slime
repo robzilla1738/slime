@@ -12,6 +12,11 @@ fn flush(mut writer: Writer, out: [u8]) {
     writer.used = 0usize
 }
 
+fn flush_best_effort(mut writer: Writer, out: [u8]) {
+    send_best_effort(1, out[0usize..writer.used])
+    writer.used = 0usize
+}
+
 fn put(mut w: Writer, mut out: [u8], c: u8) {
     if w.used == out.len() { flush(mut w, out) }
     out[w.used] = c
