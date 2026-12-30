@@ -433,6 +433,12 @@
     "docs/spec/01-grammar-and-types.md"
    ]
   },
+  "S02": {
+   "agent": "s02-builder",
+   "branch": "v0.1.0/work/S02-bring-parked-waits-to-the-vm",
+   "since": "2026-12-30T06:46:29Z",
+   "until": "2026-12-30T18:46:29Z"
+  },
   "T01": {
    "agent": "t01-builder",
    "branch": "v0.1.0/work/T01-give-execution-stable-identities",
