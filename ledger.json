@@ -225,29 +225,7 @@
    "reviewer": "dune"
   }
  },
- "active": {
-  "R19": {
-   "agent": "quartz",
-   "branch": "v0.1.0/work/R19-freeze-a-trustworthy-integration-base",
-   "commit": "4e0b68a3d1a58ff9c9220359c8051a10c30fe1e0",
-   "evidence": "docs/v0.1.0/evidence/orders/R19/README.md",
-   "returned": "d442c898 flushes recording TLS only in st_fiber_yield; POSIX fiber waits still call st_fiber_swap(&ctx,&worker_ctx) directly without SLIME_REC_TLS_FLUSH at runtime/slime-rt-tasks/slime_tasks.c:4977 (slime_task_wait_fd) and :5064 (slime_task_wait_fds), and fiber completion swaps at :499 (st_fiber_trampoline). These are the Net.wait/socket paths used by the order_service main fiber, so staged ResponseSent/HandleClose events can still migrate workers out of order and reproduce ambiguous_response_framing. A stub probe shows wait_fd and wait_fds yield with zero worker flush calls (after poller warmup) while a channel wait flushes. Flush before every fiber-to-worker swap (e.g. use st_fiber_yield in wait_fd/fds and flush in trampoline). Also SLIME_REC_TLS_FLUSH is compiled to a no-op on Windows even in recording builds because of !defined(_WIN32).",
-   "since": "2026-12-30T03:20:57Z",
-   "submitted": "2026-12-30T03:21:05Z",
-   "until": "2026-12-30T15:30:51Z",
-   "writes": [
-    ".gitattributes",
-    "apps/slime_importer/clients/web_client.mjs",
-    "bench/v008/ci/audit.py",
-    "bench/v03/w7/public-pin.json",
-    "crates",
-    "docs/v0.1.0/baseline.json",
-    "runtime",
-    "tools/ci_result.mjs",
-    "tools/tests/ci_result.test.mjs"
-   ]
-  }
- },
+ "active": {},
  "held": {},
  "provisional": {
   "E01": {
@@ -293,5 +271,26 @@
    "second": "r18_second_review"
   }
  },
- "review": {}
+ "review": {
+  "R19": {
+   "agent": "quartz",
+   "branch": "v0.1.0/work/R19-freeze-a-trustworthy-integration-base",
+   "commit": "f80d59b68ab8ce658e35d7732f9483c09011c020",
+   "evidence": "docs/v0.1.0/evidence/orders/R19/README.md",
+   "returned": "d442c898 flushes recording TLS only in st_fiber_yield; POSIX fiber waits still call st_fiber_swap(&ctx,&worker_ctx) directly without SLIME_REC_TLS_FLUSH at runtime/slime-rt-tasks/slime_tasks.c:4977 (slime_task_wait_fd) and :5064 (slime_task_wait_fds), and fiber completion swaps at :499 (st_fiber_trampoline). These are the Net.wait/socket paths used by the order_service main fiber, so staged ResponseSent/HandleClose events can still migrate workers out of order and reproduce ambiguous_response_framing. A stub probe shows wait_fd and wait_fds yield with zero worker flush calls (after poller warmup) while a channel wait flushes. Flush before every fiber-to-worker swap (e.g. use st_fiber_yield in wait_fd/fds and flush in trampoline). Also SLIME_REC_TLS_FLUSH is compiled to a no-op on Windows even in recording builds because of !defined(_WIN32).",
+   "since": "2026-12-30T03:20:57Z",
+   "submitted": "2026-12-30T03:41:24Z",
+   "writes": [
+    ".gitattributes",
+    "apps/slime_importer/clients/web_client.mjs",
+    "bench/v008/ci/audit.py",
+    "bench/v03/w7/public-pin.json",
+    "crates",
+    "docs/v0.1.0/baseline.json",
+    "runtime",
+    "tools/ci_result.mjs",
+    "tools/tests/ci_result.test.mjs"
+   ]
+  }
+ }
 }
