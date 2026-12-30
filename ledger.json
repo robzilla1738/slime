@@ -398,6 +398,13 @@
    "commit": "438dbda78758b7c2e8245f3cf7cb83f58355ca9d",
    "evidence": "docs/v0.1.0/evidence/orders/T08/README.md",
    "reviewer": "t08-reviewer"
+  },
+  "V01": {
+   "at": "2026-12-30T10:38:24Z",
+   "author": "v01-builder",
+   "commit": "d8553b16a435080c11073686a790eb4a39199ee4",
+   "evidence": "docs/v0.1.0/evidence/orders/V01/README.md",
+   "reviewer": "v01-reviewer"
   }
  },
  "active": {
@@ -577,50 +584,5 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {
-  "V01": {
-   "agent": "v01-builder",
-   "branch": "v0.1.0/work/V01-one-meaning-many-backends",
-   "commit": "66811a95e8dbd9e479432cdc086dfdb016996325",
-   "evidence": "docs/v0.1.0/evidence/orders/V01/README.md",
-   "since": "2026-12-30T09:51:31Z",
-   "submitted": "2026-12-30T10:35:19Z",
-   "writes": [
-    "conformance/SPEC_RULES.md",
-    "conformance/TABLE.md",
-    "conformance/table.toml",
-    "conformance/test_verdicts.py",
-    "conformance/verify.py",
-    "crates/slime-cli/src/commands/check/mod.rs",
-    "crates/slime-cli/tests/golden/commands/check/help.txt",
-    "crates/slime-cli/tests/v01_op_table_parity.rs",
-    "crates/slime-cranelift/src/lib.rs",
-    "crates/slime-cranelift/src/numeric/mod.rs",
-    "crates/slime-cranelift/src/numeric/ops.rs",
-    "crates/slime-cranelift/src/ops",
-    "crates/slime-cranelift/src/session/mod.rs",
-    "crates/slime-cranelift/tests/v01_unused_extern_jit.rs",
-    "crates/slime-llvm/src/ops/arith.rs",
-    "crates/slime-llvm/src/ops/mod.rs",
-    "crates/slime-llvm/src/ops/module.rs",
-    "crates/slime-llvm/src/ops/rvalue.rs",
-    "crates/slime-llvm/src/ops/table_gen.rs",
-    "crates/slime-llvm/src/runtime/driver/wasm.rs",
-    "crates/slime-llvm/tests/v01_backend_check.rs",
-    "crates/slime-lower/src/interop_lower.rs",
-    "crates/slime-mir/src/ops/check.rs",
-    "crates/slime-mir/src/ops/mod.rs",
-    "crates/slime-mir/src/ops/rvalues.rs",
-    "crates/slime-mir/src/ops/table.rs",
-    "crates/slime-mir/src/ops/table_defs.rs",
-    "crates/slime-mir/src/passes/verify/rvalues.rs",
-    "crates/slime-mir/tests/v01_op_table.rs",
-    "crates/slime-vm/src/lib.rs",
-    "crates/slime-vm/src/numeric/mod.rs",
-    "crates/slime-vm/src/numeric/ops.rs",
-    "crates/slime-vm/src/ops",
-    "docs/v0.1.0/evidence/orders/V01/README.md"
-   ]
-  }
- }
+ "review": {}
 }
