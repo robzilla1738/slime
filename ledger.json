@@ -646,36 +646,6 @@
     "runtime/slime-rt-abi"
    ]
   },
-  "S04": {
-   "agent": "s04-builder",
-   "branch": "v0.1.0/work/S04-scale-scopes-without-a-memory-cliff",
-   "commit": "28f859fe07dded5c65b75c32d9563fc87e1f61f3",
-   "evidence": "docs/v0.1.0/evidence/orders/S04/README.md",
-   "returned": "Round 1 (28f859fe) returned for 6 verified defects found by blind adversarial tests (s04_review_timer_race.c, s04_review_tasks_adversarial.c, s04_review_adversarial.rs): (1) Lost timer wakeup in 05a_channels_queue_wait.inc:292,416,453-458 (chan_note_deadline_locked skips pool->timer_epoch bump when deadline_ns >= earliest_timer_atomic; concurrent slime_task_pool_fire_expired_timers overwrites earliest_timer_ns to UINT64_MAX; deterministically reproduced); (2) 3 TSan data races on non-atomic e->status written outside pool->mu on SLIME_POLL_YIELDED when !scope->max_running (03_scheduler_workgroups.inc:849 vs slime_task_pool_approx_bytes / cancel_scope_tasks); (3) slime_task_pool_set_stack_size integer overflow on SIZE_MAX and SIZE_MAX-1024 (02_fibers.inc:549, 04_pool_scope_api.inc:422) plus stack_bytes==0 returning true against slime_runtime_contracts.h:965; (4) Rust PoolStats ready/runnable usize::MAX underflow (crates/slime-tasks/src/scheduler.rs:226,240 fetch_add(1) after dropping queue mutex; reproduced in 0.05s); (5) Rust priority starvation in both WorkerQueues::pop_seeded (ignores fair_burst) and pop_fair (Normal resets fair_burst=0, starving Low for 257/257 steps); (6) Global rng_state Mutex locked on every pop_local_queue in multi-threaded WorkStealing mode (scheduler.rs:364).",
-   "since": "2026-12-30T13:20:44Z",
-   "submitted": "2026-12-30T14:16:46Z",
-   "until": "2026-12-31T02:25:03Z",
-   "writes": [
-    "bench/v010",
-    "crates/slime-cranelift/src/trampoline/fiber.rs",
-    "crates/slime-mir/src/trusted/mod.rs",
-    "crates/slime-tasks/src/frame.rs",
-    "crates/slime-tasks/src/lib.rs",
-    "crates/slime-tasks/src/scheduler.rs",
-    "crates/slime-tasks/src/sync.rs",
-    "crates/slime-tasks/tests/s04_proof_first.rs",
-    "crates/slime-tasks/tests/s04_scale_and_fairness.rs",
-    "docs/v0.1.0/evidence/orders/S04",
-    "runtime/contracts/check_contracts.py",
-    "runtime/slime-rt-io/parts/slime_net_v1",
-    "runtime/slime-rt-io/slime_cap_net.c",
-    "runtime/slime-rt-io/slime_io_v1.h",
-    "runtime/slime-rt-io/slime_net_v1.c",
-    "runtime/slime-rt-io/tests/s04_stream_scaling.c",
-    "runtime/slime-rt-tasks",
-    "runtime/slime_runtime_contracts.h"
-   ]
-  },
   "S05": {
    "agent": "s05-builder",
    "branch": "v0.1.0/work/S05-finish-the-network-library",
