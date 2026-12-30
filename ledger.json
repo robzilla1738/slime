@@ -580,26 +580,6 @@
     "std/process"
    ]
   },
-  "F02": {
-   "agent": "f02-builder",
-   "branch": "v0.1.0/work/F02-deliver-the-whole-scalar-product",
-   "commit": "70e72b32ca90ec798609866766f6283e2bd46d54",
-   "evidence": "docs/v0.1.0/evidence/orders/F02/README.md",
-   "returned": "Round 1 (70e72b32) found 3 concrete defects across wire/server/web despite strong core parity (11/11 seeds, 1,048,579 flagship, all 6 holdouts h01-h06, 2-proc WAL race, SIGKILL, RGB8 frame, old Dispatch 4/4, Chrome offline, macOS + Linux x86-64 all pass): (1) packages/dispatch_live/src/wire.slime parse_tick_json checks duplicate_tick_target/malformed_tick per event before checking count != len(events), diverging from live_oracle.py validate_tick (which checks count != len(events) first and returns truncated_tick); repro on CLI & server with count=99 and 2 dup-target or bogus events. (2) apps/dispatch/live/server/src/main.slime parse_query_params silently accepts trailing '&' on GET /query?x=1&y=1&radius=1& and GET /frame?x=1&y=1&radius=1&width=8&height=8& (HTTP 200 instead of 400). (3) apps/dispatch/live/web/client.mjs line 7 interpolates ?apiPort= unvalidated into http://127.0.0.1:${apiPort}, allowing WHATWG URL host hijack (e.g. ?apiPort=80@evil.example targets host evil.example), and line 22 runs unguarded JSON.parse on localStorage pending entry.",
-   "since": "2026-12-30T14:40:35Z",
-   "submitted": "2026-12-30T15:01:19Z",
-   "until": "2026-12-31T03:15:48Z",
-   "writes": [
-    "apps/dispatch/live/README.md",
-    "apps/dispatch/live/cli",
-    "apps/dispatch/live/events.schema.json",
-    "apps/dispatch/live/server",
-    "apps/dispatch/live/tests",
-    "apps/dispatch/live/web",
-    "docs/v0.1.0/evidence/orders/F02",
-    "packages/dispatch_live"
-   ]
-  },
   "S04": {
    "agent": "s04-builder",
    "branch": "v0.1.0/work/S04-scale-scopes-without-a-memory-cliff",
@@ -861,6 +841,25 @@
   }
  },
  "review": {
+  "F02": {
+   "agent": "f02-builder",
+   "branch": "v0.1.0/work/F02-deliver-the-whole-scalar-product",
+   "commit": "1e295597f6f1c1edde1d7f70b0b74e1d4a62d353",
+   "evidence": "docs/v0.1.0/evidence/orders/F02/README.md",
+   "returned": "Round 1 (70e72b32) found 3 concrete defects across wire/server/web despite strong core parity (11/11 seeds, 1,048,579 flagship, all 6 holdouts h01-h06, 2-proc WAL race, SIGKILL, RGB8 frame, old Dispatch 4/4, Chrome offline, macOS + Linux x86-64 all pass): (1) packages/dispatch_live/src/wire.slime parse_tick_json checks duplicate_tick_target/malformed_tick per event before checking count != len(events), diverging from live_oracle.py validate_tick (which checks count != len(events) first and returns truncated_tick); repro on CLI & server with count=99 and 2 dup-target or bogus events. (2) apps/dispatch/live/server/src/main.slime parse_query_params silently accepts trailing '&' on GET /query?x=1&y=1&radius=1& and GET /frame?x=1&y=1&radius=1&width=8&height=8& (HTTP 200 instead of 400). (3) apps/dispatch/live/web/client.mjs line 7 interpolates ?apiPort= unvalidated into http://127.0.0.1:${apiPort}, allowing WHATWG URL host hijack (e.g. ?apiPort=80@evil.example targets host evil.example), and line 22 runs unguarded JSON.parse on localStorage pending entry.",
+   "since": "2026-12-30T14:40:35Z",
+   "submitted": "2026-12-30T15:21:28Z",
+   "writes": [
+    "apps/dispatch/live/README.md",
+    "apps/dispatch/live/cli",
+    "apps/dispatch/live/events.schema.json",
+    "apps/dispatch/live/server",
+    "apps/dispatch/live/tests",
+    "apps/dispatch/live/web",
+    "docs/v0.1.0/evidence/orders/F02",
+    "packages/dispatch_live"
+   ]
+  },
   "P07": {
    "agent": "p07-builder",
    "branch": "v0.1.0/work/P07-make-slime-a-library-for-other-ecosystem",
