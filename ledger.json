@@ -282,6 +282,27 @@
   }
  },
  "active": {
+  "L01": {
+   "agent": "wren",
+   "branch": "v0.1.0/work/L01-publish-one-semantic-contract-per-functi",
+   "commit": "76409900a2238f11e2485e4f49b0d7b25d3f767f",
+   "evidence": "docs/v0.1.0/evidence/orders/L01/README.md",
+   "returned": "Published HIR contracts fail independent MIR verification: verify_semantic_contracts rejects unmutated package contracts (e.g. pure_add/touch omit MIR local writes/transfer obligations; pure_add trap none vs MIR IntegerOverflow) and the mutation control verifies a MIR-inferred contract instead of the published contract; target_availability mutation is not checked. Also FunctionContract::specialize marks Send/Sync Satisfied for non-Send concrete types (struct Holder { p: Ptr<i32> } is Violated in HIR but Satisfied after T->Holder).",
+   "since": "2026-12-30T04:59:56Z",
+   "submitted": "2026-12-30T05:36:22Z",
+   "until": "2026-12-30T17:39:13Z",
+   "writes": [
+    "crates/slime-check/Cargo.toml",
+    "crates/slime-check/src/checker.rs",
+    "crates/slime-check/src/lib.rs",
+    "crates/slime-check/src/output.rs",
+    "crates/slime-lower/src/lib.rs",
+    "crates/slime-mir/src/ir.rs",
+    "crates/slime-mir/src/lib.rs",
+    "crates/slime-mir/src/semantics.rs",
+    "crates/slime-pkg/src/iface.rs"
+   ]
+  },
   "S01": {
    "agent": "heron",
    "branch": "v0.1.0/work/S01-define-task-semantics-once",
@@ -366,25 +387,6 @@
     "crates/slime-db/tests/h14_incremental_literal_coercion.rs",
     "runtime",
     "tools/ci.sh"
-   ]
-  },
-  "L01": {
-   "agent": "wren",
-   "branch": "v0.1.0/work/L01-publish-one-semantic-contract-per-functi",
-   "commit": "76409900a2238f11e2485e4f49b0d7b25d3f767f",
-   "evidence": "docs/v0.1.0/evidence/orders/L01/README.md",
-   "since": "2026-12-30T04:59:56Z",
-   "submitted": "2026-12-30T05:36:22Z",
-   "writes": [
-    "crates/slime-check/Cargo.toml",
-    "crates/slime-check/src/checker.rs",
-    "crates/slime-check/src/lib.rs",
-    "crates/slime-check/src/output.rs",
-    "crates/slime-lower/src/lib.rs",
-    "crates/slime-mir/src/ir.rs",
-    "crates/slime-mir/src/lib.rs",
-    "crates/slime-mir/src/semantics.rs",
-    "crates/slime-pkg/src/iface.rs"
    ]
   }
  }
