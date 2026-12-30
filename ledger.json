@@ -226,6 +226,12 @@
   }
  },
  "active": {
+  "H09": {
+   "agent": "oak",
+   "branch": "v0.1.0/work/H09-split-lowering-and-mir",
+   "since": "2026-12-30T00:45:29Z",
+   "until": "2026-12-30T12:45:29Z"
+  },
   "P01": {
    "agent": "pine",
    "branch": "v0.1.0/work/P01-make-dependency-resolution-reproducible",
