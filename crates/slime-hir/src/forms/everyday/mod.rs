@@ -367,13 +367,34 @@ fn collect_module_items(
                         }
                     }
                 }
-                flat_items.push(item.clone());
+                let mut cloned = item.clone();
+                if !is_root {
+                    cloned.vis = Visibility::Private;
+                    if let ItemKind::Extern(ref mut ne) = cloned.kind {
+                        for sub in &mut ne.items {
+                            sub.vis = Visibility::Private;
+                        }
+                    }
+                }
+                flat_items.push(cloned);
             }
             ItemKind::Capability(c) => {
                 bindings.insert(c.name.name.clone(), c.name.name.clone());
                 flat_items.push(item.clone());
             }
-            ItemKind::Impl(_) | ItemKind::Test(_) | ItemKind::Error(_) => {
+            ItemKind::Impl(_) => {
+                let mut cloned = item.clone();
+                if !is_root {
+                    cloned.vis = Visibility::Private;
+                    if let ItemKind::Impl(ref mut imp) = cloned.kind {
+                        for sub in &mut imp.items {
+                            sub.vis = Visibility::Private;
+                        }
+                    }
+                }
+                flat_items.push(cloned);
+            }
+            ItemKind::Test(_) | ItemKind::Error(_) => {
                 flat_items.push(item.clone());
             }
         }

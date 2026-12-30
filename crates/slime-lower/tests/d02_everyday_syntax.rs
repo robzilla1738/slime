@@ -766,10 +766,17 @@ fn d02_inline_mod_whole_file_and_coherence() {
 
 #[test]
 fn d02_round2_review_regressions() {
-    // #1: Standalone inline `mod` with `pub fn` must not drop private `fn main()` in native IR.
+    // #1: Standalone inline `mod` with `pub fn` and `impl { pub fn }` must not drop private `fn main()` in native IR.
     let priv_main = r#"
 mod a {
-    pub fn get() -> i32 { 11 }
+    pub struct Pt { pub x: i32 }
+    impl Pt {
+        pub fn val(self) -> i32 { self.x + 1 }
+    }
+    pub fn get() -> i32 {
+        let p = Pt { x: 10 }
+        p.val()
+    }
 }
 fn main() {
     println("{a.get()}")
