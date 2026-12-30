@@ -659,6 +659,16 @@
  },
  "held": {},
  "provisional": {
+  "B05": {
+   "at": "2026-12-30T21:19:32Z",
+   "author": "b05-builder",
+   "commit": "3d95e7e8dfe5f7b96f0f4694e4e22a91d7f9e92b",
+   "evidence": "docs/v0.1.0/evidence/orders/B05/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: cross-OS builds/measurements deferred (#840: macOS ARM64/x86-64, Windows x86-64, Linux ARM64; Linux x86-64 verified); compiler-level raised-bar items out of B05 size-tools scope (cross-function ICF merging, cold-path splitting, shared drop/layout helper emission, on-demand feature loading); PR cause-diff workflow wiring in .github/workflows/ not yet added; showcase HTML apps (Orbit, Undertow, Atlas, Apex-Vela, Studio, Relay, Editor) not rebuilt via tools/build_showcase.mjs (04_landing_flight.slime excluded per B01); ci_perf.json captured on intermediate pre-PR #163 B05 binary (44,131,992 B, +8.4% vs 40,722,312 B baseline, noisy shop.release_build_ms +15.1%; PR #163 be0e3c67 subsequently reduced compiler size; sweep.json=44,132,136 B, R1 trials.json=44,133,160 B, R2=44,162,696 B); pre-existing release_size.mjs (.slime-native) and cli_command_goldens expand failures untouched; stripped ELF .text unassigned without --no-strip/--debug; unconditional -lm on Linux; no swept app ships a first-run download manifest; sweep.json omits shipped_total_bytes on slime_asteroids (raw=29,432 B + 16,932 B sidecars = 46,364 B).",
+   "reviewer": "b05-reviewer",
+   "second": "b05-second-reviewer"
+  },
   "C01": {
    "at": "2026-12-30T13:42:24Z",
    "author": "c01-builder",
@@ -921,25 +931,6 @@
   }
  },
  "review": {
-  "B05": {
-   "agent": "b05-builder",
-   "branch": "v0.1.0/work/B05-make-binary-ownership-visible",
-   "commit": "35da84a26f189e3f955ce5cc0c6538739baa0fed",
-   "evidence": "docs/v0.1.0/evidence/orders/B05/README.md",
-   "returned": "B05 R2 (0877dc88) verified 7/8 blind + macOS Mach-O/symlink/dSYM/py probes PASS, 2 tiny bugs remain in inspect.rs inspect_html_bundle: (1) minified JS without spaces around '=' (const SLIME_WGSL=\"...\") drops shader/asset to 0; (2) invalid UTF-8 HTML fails reconciliation (122 != 94) via from_utf8_lossy expansion because excess is only subtracted from asset_bytes.",
-   "since": "2026-12-30T20:11:26Z",
-   "submitted": "2026-12-30T21:08:48Z",
-   "writes": [
-    "crates/slime-cli/src/commands/size/mod.rs",
-    "crates/slime-cli/src/main.rs",
-    "crates/slime-cli/src/size_attribution",
-    "crates/slime-cli/tests/b05_size_attribution.rs",
-    "crates/slime-cli/tests/golden/commands/size/help.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "docs/v0.1.0/evidence/orders/B05",
-    "tools/size_attribution.py"
-   ]
-  },
   "X07": {
    "agent": "x07-builder",
    "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
