@@ -3,6 +3,10 @@ name: E06 Windows in-place patch experiment
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
+      - 'v0.1.0/integration'
+      - 'release/**'
     paths:
       - 'experiments/v010/e06/**'
       - '.github/workflows/e06-windows.yml'
