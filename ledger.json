@@ -506,25 +506,6 @@
     "formal/semantics/h04_providers.py",
     "formal/semantics/tests/test_library.py"
    ]
-  },
-  "T08": {
-   "agent": "t08-builder",
-   "branch": "v0.1.0/work/T08-generate-and-shrink-language-tests",
-   "commit": "7cd34970c280a82bc37eab3142d589884ca2e2d3",
-   "evidence": "docs/v0.1.0/evidence/orders/T08/README.md",
-   "returned": "PR #67 (7cd34970) returned with 6 verified defects caught by blind adversarial tests: (1) normalize_slime_for_dedup truncates string literals containing '//' (lang_gen.rs:2622), collapsing distinct programs in ProgramLedger; (2) eval_core leaks inner If-branch variable shadowing into outer scope (lang_gen.rs:763-934), disagreeing with check_core (and render_core_stmts leaks views across branches); (3) all 4 lang_gen shrinkers drift across distinct failures instead of preserving first mismatching observation (shrink_core_positive Value 10!=11->1!=99, shrink_task_schedule Trap (0,6)/(1,9)->(1,9)/(2,5), shrink_api_sequence OptInt None/Some->Some/Some, shrink_edit_sequence StaleBody->StaleSignature on same item); (4) render_core_stmts omits 'mut' on as_mut_slice() causing spurious E0405 on valid BorrowBuf(mut)+WriteMutView and MutMutConflict, CoreRejectKind::MoveWhileBorrowed declares E0409 while real slime check emits E0404 (hidden because t08_prop_identity.rs:311-322 skipped code checks for 3 of 5 reject kinds), and BorrowPairField renders as a comment; (5) write_escaped_slime_string in prop.rs:2227 fails to escape Edition 0.5 braces causing real E0102 on slime test (gen_char emits '{'/'}'), and render_api_sequence_to_slime fails to escape quotes/backslashes/braces; (6) slime-fuzz failure_signature extract_trap_token collapses unlisted traps (Panic, StepLimit, etc.) to empty string so distinct traps compare equal.",
-   "since": "2026-12-30T06:43:34Z",
-   "submitted": "2026-12-30T07:06:32Z",
-   "until": "2026-12-30T19:10:34Z",
-   "writes": [
-    "crates/slime-cli/src/prop_test.rs",
-    "crates/slime-fuzz/src/features.rs",
-    "crates/slime-fuzz/src/shrink.rs",
-    "crates/slime-replay/src/lang_gen.rs",
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/prop.rs",
-    "docs/v0.1.0/evidence/orders/T08/README.md"
-   ]
   }
  },
  "held": {},
@@ -580,5 +561,24 @@
    "reviewer": "cedar"
   }
  },
- "review": {}
+ "review": {
+  "T08": {
+   "agent": "t08-builder",
+   "branch": "v0.1.0/work/T08-generate-and-shrink-language-tests",
+   "commit": "0f0211cbe9cec59fb9a79d8341b7f588fd2a4bac",
+   "evidence": "docs/v0.1.0/evidence/orders/T08/README.md",
+   "returned": "PR #67 (7cd34970) returned with 6 verified defects caught by blind adversarial tests: (1) normalize_slime_for_dedup truncates string literals containing '//' (lang_gen.rs:2622), collapsing distinct programs in ProgramLedger; (2) eval_core leaks inner If-branch variable shadowing into outer scope (lang_gen.rs:763-934), disagreeing with check_core (and render_core_stmts leaks views across branches); (3) all 4 lang_gen shrinkers drift across distinct failures instead of preserving first mismatching observation (shrink_core_positive Value 10!=11->1!=99, shrink_task_schedule Trap (0,6)/(1,9)->(1,9)/(2,5), shrink_api_sequence OptInt None/Some->Some/Some, shrink_edit_sequence StaleBody->StaleSignature on same item); (4) render_core_stmts omits 'mut' on as_mut_slice() causing spurious E0405 on valid BorrowBuf(mut)+WriteMutView and MutMutConflict, CoreRejectKind::MoveWhileBorrowed declares E0409 while real slime check emits E0404 (hidden because t08_prop_identity.rs:311-322 skipped code checks for 3 of 5 reject kinds), and BorrowPairField renders as a comment; (5) write_escaped_slime_string in prop.rs:2227 fails to escape Edition 0.5 braces causing real E0102 on slime test (gen_char emits '{'/'}'), and render_api_sequence_to_slime fails to escape quotes/backslashes/braces; (6) slime-fuzz failure_signature extract_trap_token collapses unlisted traps (Panic, StepLimit, etc.) to empty string so distinct traps compare equal.",
+   "since": "2026-12-30T06:43:34Z",
+   "submitted": "2026-12-30T07:15:26Z",
+   "writes": [
+    "crates/slime-cli/src/prop_test.rs",
+    "crates/slime-fuzz/src/features.rs",
+    "crates/slime-fuzz/src/shrink.rs",
+    "crates/slime-replay/src/lang_gen.rs",
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/prop.rs",
+    "docs/v0.1.0/evidence/orders/T08/README.md"
+   ]
+  }
+ }
 }
