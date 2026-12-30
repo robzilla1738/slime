@@ -667,11 +667,12 @@
    "returned": "Round 1 (3d7eaef5, PR #118) returned for 14 independently reproduced defects: (1) cross-ISA IEEE-754 sNaN divergence in lanes_ifconv.rs FMin/FMax (NEON llvm.minnum returns 0x7fc00000 qNaN vs 0x3fc00000 in vector_ops/scalable/cranelift/slime-vm/znver5); (2) multiversion.rs emits duplicate @llvm.global_ctors when >=2 kernels share a module; (3) Branch same-target and SwitchInt duplicate-target overwrite edge_mask dropping lanes in lanes_ifconv.rs, scalable.rs, and cranelift/lanes.rs; (4) vec4 unroll tmp=(k+1)*1000 SSA collision at >1000 ops (op_3000_p); (5) emit_fixed_vec_shuffle loads %b when lanes==1 && !two_input (UB on NULL %b); (6) scalable.rs missing SwitchInt/SatAdd/CountOnes/checked casts, flips sum([-0.0; N]) to +0.0, and omits alignment guard; (7) cranelift/lanes.rs hardcodes TrapCode::IntegerOverflow, truncates u64 count to i32, corrupts in-place shuffle aliasing, skips NaN canonicalization, poisons FunctionBuilderContext on Err, and lacks SwitchInt/CheckedDiv/checked casts; (8) slime-syntax validate_lanes_fn misses mixed-width contradictory width/lanes; plus attrs.rs is now free (4d2f9165) to accept @lanes in .slime source.",
    "since": "2026-12-30T14:38:44Z",
    "submitted": "2026-12-30T15:08:57Z",
-   "until": "2026-12-31T03:16:59Z",
+   "until": "2026-12-31T03:17:44Z",
    "writes": [
     "crates/slime-cranelift/src/lib.rs",
     "crates/slime-cranelift/src/simd",
     "crates/slime-cranelift/src/trampoline/mod.rs",
+    "crates/slime-hir/src/attrs.rs",
     "crates/slime-llvm/examples/v03_bench20.rs",
     "crates/slime-llvm/src/facts/target.rs",
     "crates/slime-llvm/src/simd",
