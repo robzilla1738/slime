@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::abi::{AbiError, AbiType, ExportModule, LayoutContext, TargetAbi};
-use crate::c_emit::validate_c_names;
+use crate::c_emit::{uses_abi_v1_type, validate_c_names, validate_native_handles};
 use crate::Passing;
 
 /// Configuration options for [`emit_rust_cartridge`].
@@ -53,20 +53,7 @@ pub fn emit_rust_cartridge(
     module.validate()?;
     validate_c_names(module)?;
 
-    let mut handles = Vec::with_capacity(module.handles.len());
-    for (id, h) in module.handles.iter().enumerate() {
-        let (size, align) = record_layout(&h.name).ok_or(AbiError::UnknownTypeId {
-            kind: "native handle",
-            id,
-        })?;
-        if size == 0 {
-            return Err(AbiError::EmptyAggregate {
-                kind: "native handle",
-                name: h.name.clone(),
-            });
-        }
-        handles.push((size as usize, align as usize));
-    }
+    let handles = validate_native_handles(module, &record_layout)?;
     let layouts = LayoutContext {
         module,
         handles: &handles,
@@ -260,12 +247,108 @@ fn emit_lib_rs(
         let _ = writeln!(out);
     }
 
+    // Re-export ABI v1 envelope structs referenced by public signatures.
+    let needs_abi_error = uses_abi_v1_type(module, |t| {
+        matches!(t, AbiType::AbiError | AbiType::AsyncCompletion { .. })
+    });
+    let needs_caller_buf = uses_abi_v1_type(module, |t| matches!(t, AbiType::CallerBuffer));
+    let needs_owned_buf = uses_abi_v1_type(module, |t| matches!(t, AbiType::OwnedBuffer));
+    let needs_async = uses_abi_v1_type(module, |t| matches!(t, AbiType::AsyncCompletion { .. }));
+    let mut public_abi_v1 = Vec::new();
+    if needs_abi_error {
+        public_abi_v1.push("SlimeStr".to_owned());
+        public_abi_v1.push("SlimeAbiError".to_owned());
+    }
+    if needs_caller_buf {
+        public_abi_v1.push("SlimeCallerBuffer".to_owned());
+    }
+    if needs_owned_buf {
+        public_abi_v1.push("SlimeAllocProvenance".to_owned());
+        public_abi_v1.push("SlimeOwnedBuffer".to_owned());
+    }
+    if needs_async {
+        public_abi_v1.push("SlimeCancelToken".to_owned());
+    }
+    for ty in module.collect_helper_types() {
+        if matches!(ty, AbiType::Callback { .. } | AbiType::AsyncCompletion { .. }) {
+            let name = format!("Slime{}", module.mangle_type_name(&ty));
+            public_abi_v1.push(format!("{name}_Fn"));
+            public_abi_v1.push(name);
+        }
+    }
+    if !public_abi_v1.is_empty() {
+        let _ = writeln!(out, "pub use ffi::{{{}}};", public_abi_v1.join(", "));
+        let _ = writeln!(out);
+    }
+
     // Internal FFI module mirroring the C header ABI byte-for-byte.
     let _ = writeln!(out, "mod ffi {{");
     let _ = writeln!(out, "    use super::*;");
     let _ = writeln!(out, "    #[repr(C)]");
     let _ = writeln!(out, "    #[derive(Clone, Copy)]");
     let _ = writeln!(out, "    pub struct SlimeStr {{ pub ptr: *const u8, pub len: usize }}");
+    if needs_abi_error {
+        let _ = writeln!(out, "    #[repr(C)]");
+        let _ = writeln!(out, "    #[derive(Clone, Copy)]");
+        let _ = writeln!(out, "    pub struct SlimeAbiError {{");
+        let _ = writeln!(out, "        pub code: i32,");
+        let _ = writeln!(out, "        pub trap_code: i32,");
+        let _ = writeln!(out, "        pub domain: u32,");
+        let _ = writeln!(out, "        pub reserved: u32,");
+        let _ = writeln!(out, "        pub required_len: u64,");
+        let _ = writeln!(out, "        pub message: SlimeStr,");
+        let _ = writeln!(out, "    }}");
+        if options.emit_layout_asserts {
+            let l = layouts.of(&AbiType::AbiError, options.target);
+            emit_layout_asserts_indented(&mut out, "    ", "SlimeAbiError", l.size, l.align, &l.fields);
+        }
+    }
+    if needs_caller_buf {
+        let _ = writeln!(out, "    #[repr(C)]");
+        let _ = writeln!(out, "    #[derive(Clone, Copy)]");
+        let _ = writeln!(out, "    pub struct SlimeCallerBuffer {{");
+        let _ = writeln!(out, "        pub ptr: *mut u8,");
+        let _ = writeln!(out, "        pub cap: usize,");
+        let _ = writeln!(out, "        pub len: usize,");
+        let _ = writeln!(out, "        pub align: usize,");
+        let _ = writeln!(out, "    }}");
+        if options.emit_layout_asserts {
+            let l = layouts.of(&AbiType::CallerBuffer, options.target);
+            emit_layout_asserts_indented(&mut out, "    ", "SlimeCallerBuffer", l.size, l.align, &l.fields);
+        }
+    }
+    if needs_owned_buf {
+        let _ = writeln!(out, "    #[repr(C)]");
+        let _ = writeln!(out, "    #[derive(Clone, Copy)]");
+        let _ = writeln!(out, "    pub struct SlimeAllocProvenance {{");
+        let _ = writeln!(out, "        pub owner_id: u64,");
+        let _ = writeln!(out, "        pub vtable: *const core::ffi::c_void,");
+        let _ = writeln!(out, "        pub ctx: *mut core::ffi::c_void,");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "    #[repr(C)]");
+        let _ = writeln!(out, "    #[derive(Clone, Copy)]");
+        let _ = writeln!(out, "    pub struct SlimeOwnedBuffer {{");
+        let _ = writeln!(out, "        pub ptr: *mut u8,");
+        let _ = writeln!(out, "        pub len: usize,");
+        let _ = writeln!(out, "        pub cap: usize,");
+        let _ = writeln!(out, "        pub align: usize,");
+        let _ = writeln!(out, "        pub flags: u32,");
+        let _ = writeln!(out, "        pub reserved: u32,");
+        let _ = writeln!(out, "        pub provenance: SlimeAllocProvenance,");
+        let _ = writeln!(out, "    }}");
+        if options.emit_layout_asserts {
+            let l = layouts.of(&AbiType::OwnedBuffer, options.target);
+            emit_layout_asserts_indented(&mut out, "    ", "SlimeOwnedBuffer", l.size, l.align, &[]);
+        }
+    }
+    if needs_async {
+        let _ = writeln!(out, "    #[repr(C)]");
+        let _ = writeln!(out, "    #[derive(Clone, Copy)]");
+        let _ = writeln!(out, "    pub struct SlimeCancelToken {{ pub cancelled: u32 }}");
+        if options.emit_layout_asserts {
+            emit_layout_asserts_indented(&mut out, "    ", "SlimeCancelToken", 4, 4, &[]);
+        }
+    }
     for (id, h) in module.handles.iter().enumerate() {
         let (size, align) = handles[id];
         let _ = writeln!(out, "    #[repr(C, align({align}))]");
@@ -722,6 +805,57 @@ fn emit_raw_helper(
                 }
             }
         }
+        AbiType::Callback { params, ret, .. } => {
+            let fn_name = format!("{rname}_Fn");
+            let mut fn_params = vec!["user_data: *mut core::ffi::c_void".to_owned()];
+            for (i, p) in params.iter().enumerate() {
+                fn_params.push(format!("arg{i}: {}", rs_ffi_type_inner(module, p)));
+            }
+            let ret_ty = if matches!(**ret, AbiType::Void) {
+                "()".to_owned()
+            } else {
+                rs_ffi_type_inner(module, ret)
+            };
+            let _ = writeln!(
+                out,
+                "    pub type {fn_name} = Option<extern \"C\" fn({}) -> {ret_ty}>;",
+                fn_params.join(", ")
+            );
+            let _ = writeln!(out, "    #[repr(C)]");
+            let _ = writeln!(out, "    #[derive(Clone, Copy)]");
+            let _ = writeln!(out, "    pub struct {rname} {{");
+            let _ = writeln!(out, "        pub fn_ptr: {fn_name},");
+            let _ = writeln!(out, "        pub user_data: *mut core::ffi::c_void,");
+            let _ = writeln!(out, "        pub drop_ctx: Option<extern \"C\" fn(*mut core::ffi::c_void)>,");
+            let _ = writeln!(out, "        pub flags: u32,");
+            let _ = writeln!(out, "        pub reserved: u32,");
+            let _ = writeln!(out, "    }}");
+            if options.emit_layout_asserts {
+                let l = layouts.of(ty, options.target);
+                emit_layout_asserts_indented(out, "    ", &rname, l.size, l.align, &[]);
+            }
+        }
+        AbiType::AsyncCompletion { .. } => {
+            let fn_name = format!("{rname}_Fn");
+            let _ = writeln!(
+                out,
+                "    pub type {fn_name} = Option<extern \"C\" fn(user_data: *mut core::ffi::c_void, err: *const SlimeAbiError, result_ptr: *const u8, result_len: usize)>;"
+            );
+            let _ = writeln!(out, "    #[repr(C)]");
+            let _ = writeln!(out, "    #[derive(Clone, Copy)]");
+            let _ = writeln!(out, "    pub struct {rname} {{");
+            let _ = writeln!(out, "        pub on_complete: {fn_name},");
+            let _ = writeln!(out, "        pub user_data: *mut core::ffi::c_void,");
+            let _ = writeln!(out, "        pub drop_ctx: Option<extern \"C\" fn(*mut core::ffi::c_void)>,");
+            let _ = writeln!(out, "        pub cancel: *mut SlimeCancelToken,");
+            let _ = writeln!(out, "        pub state: u32,");
+            let _ = writeln!(out, "        pub reserved: u32,");
+            let _ = writeln!(out, "    }}");
+            if options.emit_layout_asserts {
+                let l = layouts.of(ty, options.target);
+                emit_layout_asserts_indented(out, "    ", &rname, l.size, l.align, &[]);
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -936,7 +1070,12 @@ fn type_is_ffi_direct(module: &ExportModule, ty: &AbiType) -> bool {
         | AbiType::Result { .. }
         | AbiType::Str
         | AbiType::Slice { .. }
-        | AbiType::Handle(_) => false,
+        | AbiType::Handle(_)
+        | AbiType::Callback { .. }
+        | AbiType::AsyncCompletion { .. }
+        | AbiType::CallerBuffer
+        | AbiType::OwnedBuffer
+        | AbiType::AbiError => false,
     }
 }
 
@@ -1040,6 +1179,11 @@ fn rs_type_name(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::Result { ok, err } => {
             format!("Result<{}, {}>", rs_type_name(module, ok), rs_type_name(module, err))
         }
+        AbiType::Callback { .. }
+        | AbiType::AsyncCompletion { .. }
+        | AbiType::CallerBuffer
+        | AbiType::OwnedBuffer
+        | AbiType::AbiError => rs_ffi_type(module, ty),
     }
 }
 
@@ -1098,9 +1242,17 @@ fn rs_ffi_type_inner(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::Str | AbiType::Slice { .. } => {
             format!("Slime{}", module.mangle_type_name(ty))
         }
-        AbiType::Array(_, _) | AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. } => {
+        AbiType::Array(_, _)
+        | AbiType::Tuple(_)
+        | AbiType::Option(_)
+        | AbiType::Result { .. }
+        | AbiType::Callback { .. }
+        | AbiType::AsyncCompletion { .. } => {
             format!("Slime{}", module.mangle_type_name(ty))
         }
+        AbiType::CallerBuffer => "SlimeCallerBuffer".to_owned(),
+        AbiType::OwnedBuffer => "SlimeOwnedBuffer".to_owned(),
+        AbiType::AbiError => "SlimeAbiError".to_owned(),
     }
 }
 
@@ -1129,6 +1281,11 @@ fn collect_slice_types(module: &ExportModule) -> Vec<(AbiType, bool)> {
                 visit(ok, seen, out);
                 visit(err, seen, out);
             }
+            AbiType::Callback { params, ret, .. } => {
+                params.iter().for_each(|p| visit(p, seen, out));
+                visit(ret, seen, out);
+            }
+            AbiType::AsyncCompletion { result } => visit(result, seen, out),
             _ => {}
         }
     }

@@ -121,7 +121,7 @@ Commands:
   gpu cost <file|pkg> [--json]                   Estimate GPU pass costs, bottlenecks & savings
   bind <header.h> --out DIR [--name N] [--lib L] [--json]
                                                  Generate safe Slime FFI bindings from C11 header
-  audit [<file|pkg>] [--json]                    Audit `trusted` FFI packages and replay fidelity
+  audit [<file|pkg>] [--trusted] [--json]        Audit `trusted` FFI packages, primitives, and replay fidelity
   add <source> [--path DIR] [--rev REV] [--registry DIR] [--pubkey HEX] [--cap C]... [--allow-trusted] [--json]
                                                  Add pinned Git or signed registry package + Trust Card
   verify [<file|pkg>] [--strict] [--forbid-trusted] [--json]

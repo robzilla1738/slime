@@ -30,7 +30,17 @@ fn run_real_build_rs_scanner_tests() {
     let harness = r###"
 #[cfg(test)]
 mod adversarial {
-    use super::strip_top_level_tests;
+    fn strip_top_level_tests(src: &str) -> String {
+        let mut out = src.as_bytes().to_vec();
+        for (start, end) in super::find_top_level_test_ranges(src) {
+            for byte in &mut out[start as usize..end as usize] {
+                if *byte != b'\n' && *byte != b'\r' {
+                    *byte = b' ';
+                }
+            }
+        }
+        String::from_utf8(out).expect("stripping tests preserves UTF-8")
+    }
 
     fn assert_len_and_newlines_preserved(orig: &str, stripped: &str, label: &str) {
         assert_eq!(stripped.len(), orig.len(), "{label}: byte length changed");
@@ -207,10 +217,11 @@ fn scanner_diagnostic_line_col_parity_matches_original_std_sources() {
         let mut full_sources = SourceMap::new();
         let full_file = full_sources.add_file(module.path, module.source);
         let mut stripped_sources = SourceMap::new();
-        let stripped_file = stripped_sources.add_file(module.path, module.source_no_tests);
+        let stripped_src = module.source_no_tests();
+        let stripped_file = stripped_sources.add_file(module.path, stripped_src.as_ref());
 
         let full = parse_with_edition(full_file, module.source, module.edition);
-        let stripped = parse_with_edition(stripped_file, module.source_no_tests, module.edition);
+        let stripped = parse_with_edition(stripped_file, &stripped_src, module.edition);
         assert!(!full.diagnostics.has_errors(), "{name}: full parse failed");
         assert!(
             !stripped.diagnostics.has_errors(),
@@ -239,8 +250,9 @@ fn scanner_diagnostic_line_col_parity_matches_original_std_sources() {
 
     for module in ALL_MODULES {
         let mut sources = SourceMap::new();
-        let file = sources.add_file(module.path, module.source_no_tests);
-        let parsed = parse_with_edition(file, module.source_no_tests, module.edition);
+        let stripped_src = module.source_no_tests();
+        let file = sources.add_file(module.path, stripped_src.as_ref());
+        let parsed = parse_with_edition(file, &stripped_src, module.edition);
         assert!(
             !parsed.module.items.iter().any(|i| matches!(i.kind, ItemKind::Test(_))),
             "{}: test item survived",
