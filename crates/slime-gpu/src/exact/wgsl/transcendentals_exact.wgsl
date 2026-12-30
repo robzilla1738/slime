@@ -1570,16 +1570,16 @@ fn slime_exact_tan(x: f32) -> f32 {
         let nm = select(num, slime_fx_neg(num), (num.y & 0x80000000u) != 0u);
         let dm = select(den, slime_fx_neg(den), (den.y & 0x80000000u) != 0u);
         let lt1 = nm.y < dm.y || (nm.y == dm.y && nm.x < dm.x);
-        if (lt1 && dm.y >= 0x08000000u) {
+        if (lt1 && dm.y >= 0x00200000u) {
             let d = slime_fx_div_checked(num, den, 0x200u);
             if (d.z != 0u) {
                 let out = slime_fx_ziv_rn(vec2<u32>(d.x, d.y), 0x8000u, 61, 0);
                 if (out.y != 0u) { return bitcast<f32>(out.x); }
             }
-        } else if (!lt1 && dm.y >= 0x00800000u) {
-            let d = slime_fx_div_checked(slime_fx_shr_s(num, 8u), den, 0x200u);
+        } else if (!lt1 && dm.y >= 0x00200000u) {
+            let d = slime_fx_div_checked(slime_fx_shr_s(num, 10u), den, 0x200u);
             if (d.z != 0u) {
-                let out = slime_fx_ziv_rn(vec2<u32>(d.x, d.y), 0x2000u, 53, 0);
+                let out = slime_fx_ziv_rn(vec2<u32>(d.x, d.y), 0x2000u, 51, 0);
                 if (out.y != 0u) { return bitcast<f32>(out.x); }
             }
         }
@@ -1714,7 +1714,32 @@ fn slime_exact_atan2(y: f32, x: f32) -> f32 {
     let eb = i32((big >> 23u) & 0xffu);
     let es = i32((sm >> 23u) & 0xffu);
     let ediff = eb - es;
-    if (eb > 0 && es > 0 && ediff <= 20) {
+    if (eb > 0 && es > 0 && ediff >= 27) {
+        if (swap || sx) {
+            // sm/big < 2^-26 < (pi/2 - mid(0x3fc90fda, 0x3fc90fdb)) = 1.589e-8.
+            let base = select(0x40490fdbu, 0x3fc90fdbu, swap);
+            return bitcast<f32>(select(base, base | 0x80000000u, sy));
+        }
+        // For u = sm/big < 2^-26, 0 < u - atan(u) < u^3/3 < 2^-53 * u; unless u is an exact
+        // f32 midpoint (1 in 2^25+), atan(u) rounds identically to sm/big.
+        let qf = slime_tr_exact_div_u32(bitcast<f32>(sm), bitcast<f32>(big));
+        let qb = bitcast<u32>(qf);
+        let qexp = i32((qb >> 23u) & 0xffu) - 127;
+        let qm = (qb & 0x7fffffu) | 0x800000u;
+        let ms = (sm & 0x7fffffu) | 0x800000u;
+        let mb = (big & 0x7fffffu) | 0x800000u;
+        let base_e = -ediff - select(0, 1, ms < mb);
+        if (qexp >= -125 && qexp == base_e && qm > 0x800000u) {
+            let lhs = slime_u32_mul_wide(ms, select(1u << 24u, 1u << 25u, ms < mb));
+            let mid_lo = slime_u32_mul_wide((qm << 1u) - 1u, mb);
+            let mid_hi = slime_u32_mul_wide((qm << 1u) + 1u, mb);
+            let is_tie = (lhs.x == mid_lo.x && lhs.y == mid_lo.y) || (lhs.x == mid_hi.x && lhs.y == mid_hi.y);
+            if (!is_tie) {
+                return bitcast<f32>(qb | select(0u, 0x80000000u, sy));
+            }
+        }
+    }
+    if (eb > 0 && es > 0 && ediff <= 26) {
         let mb = (big & 0x7fffffu) | 0x800000u;
         let ms = (sm & 0x7fffffu) | 0x800000u;
         let den = vec2<u32>(0u, mb << 6u); // [1, 2) in Q2.61
@@ -1983,15 +2008,12 @@ fn slime_exact_pow(x: f32, y: f32) -> f32 {
                     ovf = (prod.z >> rsh) != 0u;
                 }
             }
-            if (!ovf && pm.y < 0x80000000u) {
-                let p_neg = lneg != y_neg;
-                // 129.0 in Q10.53 is hi = 0x10200000u; 151.0 is hi = 0x12e00000u.
-                if (!p_neg && pm.y >= 0x10200000u) {
-                    return bitcast<f32>(0x7f800000u | out_sign);
-                }
-                if (p_neg && pm.y >= 0x12e00000u) {
-                    return bitcast<f32>(out_sign);
-                }
+            let p_neg = lneg != y_neg;
+            // 129.0 in Q10.53 is hi = 0x10200000u; 151.0 is hi = 0x12e00000u.
+            if (ovf || pm.y >= select(0x10200000u, 0x12e00000u, p_neg)) {
+                return bitcast<f32>(select(0x7f800000u | out_sign, out_sign, p_neg));
+            }
+            if (pm.y < 0x80000000u) {
                 let p = select(pm, slime_fx_neg(pm), p_neg);
                 // j = round(p * 64) in Q10.53 (add 2^46 then arithmetic shift right by 47).
                 let p_bias = slime_fx_add(p, vec2<u32>(0u, 0x00004000u));
