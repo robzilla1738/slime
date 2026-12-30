@@ -122,7 +122,8 @@ fn gap_derive_fn_not_supported_yet() {
     let src = r#"
 derive fn my_tag(info: TypeInfo) -> Items {
     let mut out = items_new()
-    out.push(Item.const_item(format_ident("{info.name}_FIELD_COUNT"), true, "usize", format_int(info.fields.len().to_i64())))
+    let n = info.fields.len()
+    out.items.push(item_const("{info.name}_FIELD_COUNT", true, "usize", "{n}usize", ""))
     out
 }
 
@@ -131,7 +132,14 @@ struct Rec { a: i32, b: i32 }
 
 pub fn main() -> usize { Rec_FIELD_COUNT }
 "#;
-    let mir = compile_ok(src, PointerWidth::W64).expect("derive fn should parse and expand");
+    let (hir, check) = slime_lower::compile_source_for_target_with_edition(
+        src,
+        PointerWidth::W64,
+        slime_syntax::Edition::V05,
+    )
+    .expect("derive fn should parse and expand");
+    let mir = lower_to_mir_with_profile("l08_gap", &hir, &check, BuildProfile::Dev)
+        .expect("lower expanded derive fn");
     let mut vm = Vm::new(&mir);
     assert_eq!(vm.call_by_name("main", vec![]).expect("vm"), Value::U64(2));
 }

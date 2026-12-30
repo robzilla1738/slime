@@ -608,8 +608,16 @@ fn compile_graph_inner(
         names::present(&graph, &mut diagnostics);
         remap_pkg_diagnostics(&expanded_map, diagnostics)
     };
-    let mut mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)
-        .map_err(present)?;
+    let declared_resources: std::collections::BTreeSet<String> = graph.packages[&graph.root_name]
+        .manifest
+        .resources
+        .iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect();
+    let mut mir = slime_lower::with_declared_resources(Some(declared_resources), || {
+        lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)
+    })
+    .map_err(present)?;
     mir.target = Some(graph.target.as_str().to_owned());
     let root_targets = graph.packages[&graph.root_name]
         .manifest

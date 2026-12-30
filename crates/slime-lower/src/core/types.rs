@@ -40,6 +40,8 @@ impl<'a> MirLowerCtx<'a> {
             profile: BuildProfile::Dev,
             comptime_bindings: HashMap::new(),
             comptime_fuel_used: 0,
+            comptime_depth: 0,
+            comptime_trace: Vec::new(),
             t10: t10::T10State::default(),
             t12: conc::T12State::default(),
             math_stubs: HashMap::new(),

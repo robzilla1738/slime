@@ -1205,6 +1205,8 @@ pub(crate) struct MirLowerCtx<'a> {
     profile: BuildProfile,
     comptime_bindings: HashMap<slime_hir::LocalId, comptime::ComptimeValue>,
     comptime_fuel_used: usize,
+    comptime_depth: usize,
+    comptime_trace: Vec<String>,
     t10: t10::T10State,
     t12: conc::T12State,
     math_stubs: HashMap<(BuiltinSym, bool, bool), FuncId>,

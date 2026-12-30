@@ -68,6 +68,32 @@ pub(crate) fn current_user_cap_io_mode() -> UserCapIoMode {
     USER_CAP_IO_MODE.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static DECLARED_RESOURCES: std::cell::RefCell<Option<std::collections::BTreeSet<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the manifest-declared `resources` allowlist active for `comptime { ... }`
+/// evaluations, restoring the previous allowlist on exit.
+pub fn with_declared_resources<R>(
+    resources: Option<std::collections::BTreeSet<String>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<std::collections::BTreeSet<String>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DECLARED_RESOURCES.with(|r| *r.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = DECLARED_RESOURCES.with(|r| std::mem::replace(&mut *r.borrow_mut(), resources));
+    let _guard = Guard(prev);
+    f()
+}
+
+pub(crate) fn current_declared_resources() -> Option<std::collections::BTreeSet<String>> {
+    DECLARED_RESOURCES.with(|r| r.borrow().clone())
+}
+
 use slime_check::{CheckResult, PointerWidth};
 use slime_diagnostics::{Diagnostic, FileId};
 use slime_hir::{lower_module_for_target, HirModule, ModuleId};

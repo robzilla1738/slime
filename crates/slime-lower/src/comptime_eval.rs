@@ -1232,7 +1232,7 @@ pub fn collect_declared_resource_hashes_from_source(
                     walk_expr(&a.value, out);
                 }
             }
-            ExprKind::Block(b) | ExprKind::Loop { body: b } => walk_block(b, out),
+            ExprKind::Block(b) | ExprKind::Loop { body: b, .. } => walk_block(b, out),
             ExprKind::ComptimeFor { body, .. } => walk_block(body, out),
             ExprKind::For { iter, body, .. } => {
                 walk_expr(iter, out);
@@ -1321,14 +1321,16 @@ pub fn collect_declared_resource_hashes_from_source(
                     walk_expr(b, out);
                 }
             }
-            ExprKind::Return { value: Some(e) } | ExprKind::Break { value: Some(e) } => {
+            ExprKind::Return { value: Some(e) }
+            | ExprKind::Break { value: Some(e), .. }
+            | ExprKind::Yield { value: e } => {
                 walk_expr(e, out);
             }
             ExprKind::Literal(_)
             | ExprKind::Path(_)
             | ExprKind::EnumShorthand { args: None, .. }
-            | ExprKind::Break { value: None }
-            | ExprKind::Continue
+            | ExprKind::Break { value: None, .. }
+            | ExprKind::Continue { .. }
             | ExprKind::Return { value: None }
             | ExprKind::Error => {}
         }

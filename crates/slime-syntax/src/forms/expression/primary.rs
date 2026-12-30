@@ -94,6 +94,23 @@ impl<'a> Parser<'a> {
                 if name == "comptime" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::For) {
                     return self.parse_comptime_for_expr();
                 }
+                if name == "comptime" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LBrace) {
+                    let start = self.bump().span; // `comptime`
+                    let body = self.parse_block();
+                    let span = start.merge(body.span);
+                    return Expr {
+                        kind: ExprKind::ComptimeFor {
+                            binder: Ident::new("_", start),
+                            target: Box::new(crate::ast::TypeExpr {
+                                kind: crate::ast::TypeKind::Tuple(Vec::new()),
+                                span: start,
+                            }),
+                            kind: crate::ast::ReflectKind::Block,
+                            body,
+                        },
+                        span,
+                    };
+                }
                 if name == "tasks"
                     && self
                         .peek_at(1)

@@ -246,11 +246,13 @@ impl<'a> LowerCtx<'a> {
                                     fs.iter().map(|f| self.lower_field(f)).collect(),
                                 ),
                             };
+                            let vattrs = validate_attrs(&v.attrs, false, &mut self.diagnostics);
                             variants.push(HirVariant {
                                 def_id: vid,
                                 index: idx,
                                 name: v.name.name.clone(),
                                 kind,
+                                attrs: vattrs,
                                 span: v.span,
                             });
                         }

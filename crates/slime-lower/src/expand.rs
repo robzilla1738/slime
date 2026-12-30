@@ -81,7 +81,7 @@ pub struct ExpandedSource {
 /// Fast byte check avoiding any parsing/allocation on ordinary files.
 #[inline]
 pub fn source_may_use_custom_derives(source: &str) -> bool {
-    source.contains("@derive_fn") || source.contains("@derive(")
+    source.contains("@derive_fn") || source.contains("@derive(") || source.contains("derive fn")
 }
 
 fn has_attr(attrs: &[Attribute], name: &str) -> bool {

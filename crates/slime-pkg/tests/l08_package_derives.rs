@@ -200,3 +200,65 @@ pub fn main() -> i64 {
         pos.line
     );
 }
+
+#[test]
+fn package_comptime_block_enforces_manifest_resources_and_invalidates() {
+    let pkg = TempPkg::new("ct_block_res");
+    pkg.write(
+        "slime.toml",
+        r#"
+resources = ["assets/scale.txt"]
+
+[package]
+name = "l08_ct_pkg"
+version = "0.1.0"
+edition = "0.5"
+
+[[bin]]
+name = "l08_ct_pkg"
+path = "src/main.slime"
+"#,
+    );
+    pkg.write("assets/scale.txt", "6");
+    let src = r#"
+pub fn main() -> u32 {
+    comptime {
+        let raw = embed("assets/scale.txt")
+        raw[0usize].to_u32() - 48u32
+    }
+}
+"#;
+    pkg.write("src/main.slime", src);
+
+    let c1 = compile_package(pkg.path(), &CompilePkgOptions::default())
+        .expect("declared resource in comptime block must compile");
+    let mut vm1 = Vm::new(&c1.mir);
+    assert_eq!(vm1.call_by_name("main", vec![]).expect("vm1"), Value::U32(6));
+
+    pkg.write("assets/scale.txt", "9");
+    let c2 = compile_package(pkg.path(), &CompilePkgOptions::default())
+        .expect("updated resource in comptime block must recompile");
+    let mut vm2 = Vm::new(&c2.mir);
+    assert_eq!(vm2.call_by_name("main", vec![]).expect("vm2"), Value::U32(9));
+
+    pkg.write(
+        "slime.toml",
+        r#"
+[package]
+name = "l08_ct_pkg"
+version = "0.1.0"
+edition = "0.5"
+
+[[bin]]
+name = "l08_ct_pkg"
+path = "src/main.slime"
+"#,
+    );
+    let errs = compile_package(pkg.path(), &CompilePkgOptions::default())
+        .expect_err("omitting resource from slime.toml must fail comptime block");
+    assert!(
+        errs.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0313")
+            && d.message.contains("not listed in `slime.toml` `resources`")),
+        "unexpected errs: {errs:#?}"
+    );
+}

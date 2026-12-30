@@ -281,6 +281,334 @@ pub struct SlimeDb {
     pub(crate) workspace: Option<WorkspaceState>,
 }
 
+/// Invalidates any function containing a `comptime { ... }` block whose
+/// transitively referenced callees changed body or signature, preserving
+/// unrelated cached definitions (`L08`).
+fn invalidate_comptime_dependents(
+    hir: &HirModule,
+    initial_changed: &BTreeSet<String>,
+    reuse: &mut reuse::Reuse,
+) -> BTreeSet<String> {
+    use slime_hir::{HirExpr, HirExprKind, HirStmtKind, Resolution};
+    use slime_syntax::ast::ReflectKind;
+
+    fn collect_defs_in_expr(
+        hir: &HirModule,
+        expr: &HirExpr,
+        out: &mut BTreeSet<DefId>,
+        seen_fns: &mut BTreeSet<DefId>,
+    ) {
+        match &expr.kind {
+            HirExprKind::Path { res: Resolution::Def(did), .. } => {
+                if out.insert(*did) && seen_fns.insert(*did) {
+                    if let Some(f) = hir.fns.get(did) {
+                        if let Some(fb) = &f.body {
+                            collect_defs_in_block(hir, fb, out, seen_fns);
+                        }
+                    }
+                }
+            }
+            HirExprKind::Call { callee, args, .. } => {
+                collect_defs_in_expr(hir, callee, out, seen_fns);
+                for a in args {
+                    collect_defs_in_expr(hir, &a.value, out, seen_fns);
+                }
+            }
+            HirExprKind::MethodCall { base, args, .. } => {
+                collect_defs_in_expr(hir, base, out, seen_fns);
+                for a in args {
+                    collect_defs_in_expr(hir, &a.value, out, seen_fns);
+                }
+            }
+            HirExprKind::Block(b)
+            | HirExprKind::Loop { body: b, .. }
+            | HirExprKind::ComptimeFor { body: b, .. } => {
+                collect_defs_in_block(hir, b, out, seen_fns);
+            }
+            HirExprKind::If { cond, then_branch, else_branch, .. } => {
+                collect_defs_in_expr(hir, cond, out, seen_fns);
+                collect_defs_in_block(hir, then_branch, out, seen_fns);
+                if let Some(eb) = else_branch {
+                    collect_defs_in_expr(hir, eb, out, seen_fns);
+                }
+            }
+            HirExprKind::While { cond, body, .. } => {
+                collect_defs_in_expr(hir, cond, out, seen_fns);
+                collect_defs_in_block(hir, body, out, seen_fns);
+            }
+            HirExprKind::For { iter, body, .. } => {
+                collect_defs_in_expr(hir, iter, out, seen_fns);
+                collect_defs_in_block(hir, body, out, seen_fns);
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                collect_defs_in_expr(hir, scrutinee, out, seen_fns);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        collect_defs_in_expr(hir, g, out, seen_fns);
+                    }
+                    collect_defs_in_expr(hir, &arm.body, out, seen_fns);
+                }
+            }
+            HirExprKind::Binary { lhs, rhs, .. }
+            | HirExprKind::Index { base: lhs, index: rhs }
+            | HirExprKind::ArrayRepeat { value: lhs, count: rhs, .. } => {
+                collect_defs_in_expr(hir, lhs, out, seen_fns);
+                collect_defs_in_expr(hir, rhs, out, seen_fns);
+            }
+            HirExprKind::Unary { expr: inner, .. }
+            | HirExprKind::Field { base: inner, .. }
+            | HirExprKind::FieldProject { base: inner, .. }
+            | HirExprKind::TypeApply { expr: inner, .. }
+            | HirExprKind::Try(inner)
+            | HirExprKind::Closure { body: inner, .. } => {
+                collect_defs_in_expr(hir, inner, out, seen_fns);
+            }
+            HirExprKind::Array(xs) | HirExprKind::Tuple(xs) => {
+                for x in xs {
+                    collect_defs_in_expr(hir, x, out, seen_fns);
+                }
+            }
+            HirExprKind::MapLit(entries) => {
+                for (k, v) in entries {
+                    collect_defs_in_expr(hir, k, out, seen_fns);
+                    collect_defs_in_expr(hir, v, out, seen_fns);
+                }
+            }
+            HirExprKind::StructLit { fields, rest, .. } => {
+                for (_, v, _) in fields {
+                    collect_defs_in_expr(hir, v, out, seen_fns);
+                }
+                if let Some(r) = rest {
+                    collect_defs_in_expr(hir, r, out, seen_fns);
+                }
+            }
+            HirExprKind::EnumShorthand { args: Some(args), .. } => {
+                for a in args {
+                    collect_defs_in_expr(hir, &a.value, out, seen_fns);
+                }
+            }
+            HirExprKind::Return(Some(e)) | HirExprKind::Break { value: Some(e), .. } => {
+                collect_defs_in_expr(hir, e, out, seen_fns);
+            }
+            HirExprKind::Assert { cond, message } => {
+                collect_defs_in_expr(hir, cond, out, seen_fns);
+                if let Some(m) = message {
+                    collect_defs_in_expr(hir, m, out, seen_fns);
+                }
+            }
+            HirExprKind::FormatString { parts } => {
+                for p in parts {
+                    if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                        collect_defs_in_expr(hir, inner, out, seen_fns);
+                    }
+                }
+            }
+            HirExprKind::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    collect_defs_in_expr(hir, s, out, seen_fns);
+                }
+                if let Some(e) = end {
+                    collect_defs_in_expr(hir, e, out, seen_fns);
+                }
+            }
+            HirExprKind::Provide { providers, body } => {
+                for p in providers {
+                    collect_defs_in_expr(hir, p, out, seen_fns);
+                }
+                collect_defs_in_block(hir, body, out, seen_fns);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_defs_in_block(
+        hir: &HirModule,
+        block: &slime_hir::HirBlock,
+        out: &mut BTreeSet<DefId>,
+        seen_fns: &mut BTreeSet<DefId>,
+    ) {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                HirStmtKind::Let { init, else_branch, .. } => {
+                    collect_defs_in_expr(hir, init, out, seen_fns);
+                    if let Some(eb) = else_branch {
+                        collect_defs_in_block(hir, eb, out, seen_fns);
+                    }
+                }
+                HirStmtKind::Assign { target, value, .. } => {
+                    collect_defs_in_expr(hir, target, out, seen_fns);
+                    collect_defs_in_expr(hir, value, out, seen_fns);
+                }
+                HirStmtKind::Expr { expr, .. } => collect_defs_in_expr(hir, expr, out, seen_fns),
+                HirStmtKind::Defer { body } | HirStmtKind::ErrDefer { body } => {
+                    collect_defs_in_expr(hir, body, out, seen_fns);
+                }
+                HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
+            }
+        }
+        if let Some(tail) = &block.tail {
+            collect_defs_in_expr(hir, tail, out, seen_fns);
+        }
+    }
+
+    fn scan_comptime_blocks_in_expr(
+        hir: &HirModule,
+        expr: &HirExpr,
+        out: &mut BTreeSet<DefId>,
+    ) {
+        match &expr.kind {
+            HirExprKind::ComptimeFor { kind: ReflectKind::Block, body, .. } => {
+                let mut seen = BTreeSet::new();
+                collect_defs_in_block(hir, body, out, &mut seen);
+            }
+            HirExprKind::Block(b)
+            | HirExprKind::Loop { body: b, .. }
+            | HirExprKind::ComptimeFor { body: b, .. } => {
+                scan_comptime_blocks_in_block(hir, b, out);
+            }
+            HirExprKind::If { cond, then_branch, else_branch, .. } => {
+                scan_comptime_blocks_in_expr(hir, cond, out);
+                scan_comptime_blocks_in_block(hir, then_branch, out);
+                if let Some(eb) = else_branch {
+                    scan_comptime_blocks_in_expr(hir, eb, out);
+                }
+            }
+            HirExprKind::While { cond, body, .. } => {
+                scan_comptime_blocks_in_expr(hir, cond, out);
+                scan_comptime_blocks_in_block(hir, body, out);
+            }
+            HirExprKind::For { iter, body, .. } => {
+                scan_comptime_blocks_in_expr(hir, iter, out);
+                scan_comptime_blocks_in_block(hir, body, out);
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                scan_comptime_blocks_in_expr(hir, scrutinee, out);
+                for arm in arms {
+                    scan_comptime_blocks_in_expr(hir, &arm.body, out);
+                }
+            }
+            HirExprKind::Call { callee, args, .. } => {
+                scan_comptime_blocks_in_expr(hir, callee, out);
+                for a in args {
+                    scan_comptime_blocks_in_expr(hir, &a.value, out);
+                }
+            }
+            HirExprKind::MethodCall { base, args, .. } => {
+                scan_comptime_blocks_in_expr(hir, base, out);
+                for a in args {
+                    scan_comptime_blocks_in_expr(hir, &a.value, out);
+                }
+            }
+            HirExprKind::Binary { lhs, rhs, .. }
+            | HirExprKind::Index { base: lhs, index: rhs }
+            | HirExprKind::ArrayRepeat { value: lhs, count: rhs, .. } => {
+                scan_comptime_blocks_in_expr(hir, lhs, out);
+                scan_comptime_blocks_in_expr(hir, rhs, out);
+            }
+            HirExprKind::Unary { expr: inner, .. }
+            | HirExprKind::Field { base: inner, .. }
+            | HirExprKind::FieldProject { base: inner, .. }
+            | HirExprKind::TypeApply { expr: inner, .. }
+            | HirExprKind::Try(inner)
+            | HirExprKind::Closure { body: inner, .. }
+            | HirExprKind::Return(Some(inner))
+            | HirExprKind::Break { value: Some(inner), .. } => {
+                scan_comptime_blocks_in_expr(hir, inner, out);
+            }
+            HirExprKind::Array(xs) | HirExprKind::Tuple(xs) => {
+                for x in xs {
+                    scan_comptime_blocks_in_expr(hir, x, out);
+                }
+            }
+            HirExprKind::StructLit { fields, rest, .. } => {
+                for (_, v, _) in fields {
+                    scan_comptime_blocks_in_expr(hir, v, out);
+                }
+                if let Some(r) = rest {
+                    scan_comptime_blocks_in_expr(hir, r, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_comptime_blocks_in_block(
+        hir: &HirModule,
+        block: &slime_hir::HirBlock,
+        out: &mut BTreeSet<DefId>,
+    ) {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                HirStmtKind::Let { init, else_branch, .. } => {
+                    scan_comptime_blocks_in_expr(hir, init, out);
+                    if let Some(eb) = else_branch {
+                        scan_comptime_blocks_in_block(hir, eb, out);
+                    }
+                }
+                HirStmtKind::Assign { target, value, .. } => {
+                    scan_comptime_blocks_in_expr(hir, target, out);
+                    scan_comptime_blocks_in_expr(hir, value, out);
+                }
+                HirStmtKind::Expr { expr, .. } => scan_comptime_blocks_in_expr(hir, expr, out),
+                HirStmtKind::Defer { body } | HirStmtKind::ErrDefer { body } => {
+                    scan_comptime_blocks_in_expr(hir, body, out);
+                }
+                HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
+            }
+        }
+        if let Some(tail) = &block.tail {
+            scan_comptime_blocks_in_expr(hir, tail, out);
+        }
+    }
+
+    if reuse.skip_module || reuse.ranges.is_empty() || initial_changed.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut deps_by_fn: Vec<(DefId, String, BTreeSet<DefId>)> = Vec::new();
+    for (&id, f) in &hir.fns {
+        if hir.is_std_def(id) {
+            continue;
+        }
+        if let Some(body) = &f.body {
+            let mut deps = BTreeSet::new();
+            scan_comptime_blocks_in_block(hir, body, &mut deps);
+            if !deps.is_empty() {
+                deps_by_fn.push((id, crate::hash::fn_key(hir, f), deps));
+            }
+        }
+    }
+    if deps_by_fn.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut dirty = initial_changed.clone();
+    let mut invalid = BTreeSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (id, key, deps) in &deps_by_fn {
+            if invalid.contains(key) {
+                continue;
+            }
+            let hit = deps.iter().any(|did| {
+                hir.fns
+                    .get(did)
+                    .is_some_and(|callee| dirty.contains(&crate::hash::fn_key(hir, callee)))
+            });
+            if hit {
+                reuse.ids.remove(id);
+                reuse.keys.remove(key);
+                invalid.insert(key.clone());
+                dirty.insert(key.clone());
+                changed = true;
+            }
+        }
+    }
+    if !invalid.is_empty() {
+        reuse.ranges.retain(|(id, _, _)| reuse.ids.contains(id));
+    }
+    invalid
+}
+
 impl Default for SlimeDb {
     fn default() -> Self {
         Self::new()
@@ -1203,6 +1531,11 @@ impl SlimeDb {
                     changed_key_set.extend(reuse.invalidate_caps(
                         &hir, &old_check, summary.changed_defs.iter().copied(), &old_index.rev_deps,
                     ));
+                    changed_key_set.extend(invalidate_comptime_dependents(
+                        &hir,
+                        &changed_key_set,
+                        &mut reuse,
+                    ));
                     let mut mir_changed_ids: Option<Vec<DefId>> = None;
                     let (mut check, saved_check) = if reuse.skip_module {
                         let mut c = old_check;
@@ -2124,6 +2457,17 @@ impl SlimeDb {
                 .filter(|id| !reuse.ids.contains(id) && !hir.is_std_def(*id))
                 .collect();
             reuse.invalidate_caps(&hir, old.check, changed, old.rev_deps);
+            let mut ct_changed: BTreeSet<String> = reuse_signatures
+                .iter()
+                .chain(reuse_bodies.iter())
+                .cloned()
+                .collect();
+            for (id, f) in &hir.fns {
+                if !reuse.ids.contains(id) && !hir.is_std_def(*id) {
+                    ct_changed.insert(crate::hash::fn_key(&hir, f));
+                }
+            }
+            let _ = invalidate_comptime_dependents(&hir, &ct_changed, &mut reuse);
         }
         let use_owned_recovery = recovering_from_invalid
             && !target_changed

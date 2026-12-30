@@ -214,6 +214,8 @@ pub struct HirVariant {
     pub name: String,
     /// Payload shape.
     pub kind: HirVariantKind,
+    /// Validated variant attributes (e.g. `@copy`, `@doc(...)`).
+    pub attrs: ValidatedAttrs,
     /// Span.
     pub span: Span,
 }
