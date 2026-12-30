@@ -2289,21 +2289,51 @@ fn reduce_optional_gets(
     contract: &ProofContract,
     selected: &BTreeSet<&str>,
 ) -> RequestArchive {
-    use RunEventKind::{HandleClose, HandleOpen, RequestStart, ResponseSent};
+    use RunEventKind::{ClientDisconnect, HandleClose, HandleOpen, RequestStart, ResponseSent};
     let mut ids = BTreeMap::new();
-    let mut handles = BTreeMap::new();
+    let mut net_handles = BTreeMap::new();
+    let mut open_net = BTreeSet::new();
+    let mut open_other = BTreeMap::<LogicalHandle, usize>::new();
     for event in &archive.events {
         if event.kind == RunEventKind::RecordGap {
             return archive.clone();
         }
         *ids.entry(event.request_id.as_str()).or_insert(0usize) += 1;
-        if let Some(handle) = event.handle {
-            *handles.entry(handle).or_insert(0usize) += 1;
+        let Some(handle) = event.handle else { continue };
+        let kind = event.payload.get("handle_kind").and_then(Json::as_str);
+        let is_net = matches!(event.kind, RequestStart | ResponseSent | ClientDisconnect)
+            || kind == Some("NetConn");
+        let is_other = kind.is_some_and(|k| k != "NetConn");
+        if event.kind == HandleOpen {
+            if kind == Some("NetConn") {
+                open_net.insert(handle);
+            } else if is_other {
+                *open_other.entry(handle).or_insert(0usize) += 1;
+            }
+        }
+        // Separate handle tables reuse (gen, slot). Ignore events provably
+        // scoped to another open family (DbConn/DbStmt/DbTx); keep any event
+        // that is NetConn-typed, occurs while that NetConn is open, or is
+        // unattributed outside another family's lifetime.
+        if is_net || (!is_other && (open_net.contains(&handle) || !open_other.contains_key(&handle))) {
+            *net_handles.entry(handle).or_insert(0usize) += 1;
+        }
+        if event.kind == HandleClose {
+            if kind == Some("NetConn") {
+                open_net.remove(&handle);
+            } else if is_other {
+                if let Some(depth) = open_other.get_mut(&handle) {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        open_other.remove(&handle);
+                    }
+                }
+            }
         }
     }
 
     let mut remove = BTreeSet::new();
-    for events in archive.events.windows(4) {
+    for (i, events) in archive.events.windows(4).enumerate() {
         let [open, start, reply, close] = events else { continue };
         let Some(handle) = open.handle else { continue };
         let id = start.request_id.as_str();
@@ -2311,7 +2341,7 @@ fn reduce_optional_gets(
             || reply.kind != ResponseSent || close.kind != HandleClose
             || !open.request_id.is_empty() || id.is_empty() || selected.contains(id)
             || reply.request_id != id || close.request_id != id || ids[id] != 3
-            || handles[&handle] != 4 || events.iter().any(|e| e.handle != Some(handle))
+            || net_handles[&handle] != 4 || events.iter().any(|e| e.handle != Some(handle))
             || [open, close].iter().any(|e| e.payload.get("handle_kind").and_then(Json::as_str) != Some("NetConn"))
         {
             continue;
@@ -2325,11 +2355,16 @@ fn reduce_optional_gets(
         if reply.payload.get("status").and_then(Json::as_i64) == Some(*status)
             && !contract.expected_response_contains.iter().any(|needle| response.contains(needle))
         {
-            remove.insert(handle);
+            remove.extend(i..i + 4);
         }
     }
     let mut out = archive.clone();
-    out.events.retain(|event| !event.handle.is_some_and(|h| remove.contains(&h)));
+    let mut idx = 0usize;
+    out.events.retain(|_| {
+        let keep = !remove.contains(&idx);
+        idx += 1;
+        keep
+    });
     out
 }
 
