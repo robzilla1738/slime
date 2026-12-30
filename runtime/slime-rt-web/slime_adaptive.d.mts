@@ -77,7 +77,26 @@ export interface AdaptiveDecision {
   readonly runMs: number;
   readonly elapsedMs: number;
   readonly setupMs: number;
+  readonly workerStartupMs: number;
   readonly snapshotMs: number;
+  readonly downloadBytes: number;
+  readonly transferMode: "streaming" | "buffered" | "memory" | "module";
+  readonly capabilities: {
+    readonly crossOriginIsolated: boolean;
+    readonly isSecureContext: boolean;
+    readonly fileOrigin: boolean;
+    readonly offlineSingleFile: boolean;
+    readonly sharedArrayBuffer: boolean;
+    readonly atomics: boolean;
+    readonly atomicsWaitAsync: boolean;
+    readonly sharedMemory: boolean;
+    readonly isolatedSharedViews: boolean;
+    readonly simd128: boolean;
+    readonly streaming: boolean;
+    readonly workers: boolean;
+    readonly webgpu: boolean;
+    readonly jspi: boolean;
+  } | null;
   /** Host time through synchronized completion, including any loss recovery. */
   readonly synchronizedMs: number;
   readonly gpuEstimate: AdaptiveGpuEstimate;
@@ -112,6 +131,8 @@ export type AdaptiveOptions<D = object> = Omit<ComputeOptions<D>, "backend"> & (
   simd?: boolean;
   /** At least four elements. Defaults to four when SIMD is enabled. */
   minSimdCount?: number;
+  /** Pin a single legal route without silent fallback. */
+  pin?: "auto" | "cpu" | "scalar" | "simd" | "workers" | "gpu";
   /** Opt into a pool of 2–16 workers. Zero (default) disables it. */
   workers?: number;
   /** At least one element per worker, default minimum 4096. */
