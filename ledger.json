@@ -604,6 +604,22 @@
   }
  },
  "active": {
+  "B05": {
+   "agent": "b05-builder",
+   "branch": "v0.1.0/work/B05-make-binary-ownership-visible",
+   "since": "2026-12-30T20:11:26Z",
+   "until": "2026-12-31T08:11:26Z",
+   "writes": [
+    "crates/slime-cli/src/commands/size/mod.rs",
+    "crates/slime-cli/src/main.rs",
+    "crates/slime-cli/src/size_attribution",
+    "crates/slime-cli/tests/b05_size_attribution.rs",
+    "crates/slime-cli/tests/golden/commands/size/help.txt",
+    "crates/slime-cli/tests/golden/help.txt",
+    "docs/v0.1.0/evidence/orders/B05",
+    "tools/size_attribution.py"
+   ]
+  },
   "C04": {
    "agent": "c04-builder",
    "branch": "v0.1.0/work/C04-contain-a-failure-to-the-task-that-faile",
