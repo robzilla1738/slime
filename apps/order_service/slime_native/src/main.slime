@@ -1005,14 +1005,9 @@ fn is_job_cancelled(cancel_mask: AtomicU64, job_slot: u32) -> bool {
 }
 
 fn exec_simple(conn: DbConn, sql: str, dl: u64) -> Result<u64, DbError> uses { Db } {
-    match conn.prepare(sql) {
-        Ok(st) => {
-            let r = st.exec(dl)
-            let _ = st.finalize()
-            r
-        },
-        Err(e) => Err(e),
-    }
+    let st = conn.prepare(sql)?
+    defer { let _ = st.finalize() }
+    st.exec(dl)
 }
 
 fn configure_writer(conn: DbConn, busy_ms: u32, max_dl: u64) -> Result<u64, DbError> uses { Db } {
@@ -1058,15 +1053,14 @@ fn query_key(stmt: DbStmt, key: str, dl: u64) -> Result<DbRows, DbError> uses { 
 }
 
 fn balance(stmt: DbStmt, dl: u64) -> Option<i64> uses { Db } {
-    match stmt.query(dl) {
-        Ok(rows) => {
-            let total = if rows.row_count() == 1u32 {
-                match rows.cell_i64(0u32, 0u32) { Ok(v) => Some(v), Err(_) => None }
-            } else { None }
-            let _ = rows.free()
-            total
-        },
-        Err(_) => None,
+    if let Ok(rows) = stmt.query(dl) {
+        let total = if rows.row_count() == 1u32 {
+            match rows.cell_i64(0u32, 0u32) { Ok(v) => Some(v), Err(_) => None }
+        } else { None }
+        let _ = rows.free()
+        total
+    } else {
+        None
     }
 }
 
@@ -1081,23 +1075,67 @@ fn savepoint_ok(stmt: DbStmt, dl: u64) -> bool uses { Db } {
 }
 
 fn query_page_count(conn: DbConn, dl: u64) -> i64 uses { Db } {
-    match conn.prepare("PRAGMA page_count") {
-        Ok(st) => {
-            let val = match st.query(dl) {
-                Ok(rows) => {
-                    let v = if rows.row_count() > 0u32 {
-                        match rows.cell_i64(0u32, 0u32) { Ok(x) => x, Err(_) => 0i64 }
-                    } else { 0i64 }
-                    let _ = rows.free()
-                    v
-                },
-                Err(_) => 0i64,
+    let mut val = 0i64
+    if let Ok(st) = conn.prepare("PRAGMA page_count") {
+        if let Ok(rows) = st.query(dl) {
+            if rows.row_count() > 0u32 {
+                if let Ok(x) = rows.cell_i64(0u32, 0u32) {
+                    val = x
+                }
             }
-            let _ = st.finalize()
-            val
-        },
-        Err(_) => 0i64,
+            let _ = rows.free()
+        }
+        let _ = st.finalize()
     }
+    val
+}
+
+struct PreparedWriter {
+    get_req: DbStmt,
+    ins_req: DbStmt,
+    get_ord: DbStmt,
+    ins_ord: DbStmt,
+    get_bal: DbStmt,
+    upd_bal: DbStmt,
+    sp_begin: DbStmt,
+    sp_rel: DbStmt,
+    sp_rb: DbStmt,
+}
+
+fn open_writer_stmts(conn: DbConn, max_dl: u64) -> Result<PreparedWriter, DbError> uses { Db } {
+    let get_req = conn.prepare("SELECT payload_hash, outcome FROM requests WHERE req_id=?")?
+    errdefer { let _ = get_req.finalize() }
+    let ins_req = conn.prepare("INSERT INTO requests VALUES(?,?,?)")?
+    errdefer { let _ = ins_req.finalize() }
+    let get_ord = conn.prepare("SELECT cents FROM orders WHERE id=?")?
+    errdefer { let _ = get_ord.finalize() }
+    let ins_ord = conn.prepare("INSERT INTO orders VALUES(?,?)")?
+    errdefer { let _ = ins_ord.finalize() }
+    let get_bal = conn.prepare("SELECT total FROM ledger WHERE id=1")?
+    errdefer { let _ = get_bal.finalize() }
+    // A pre-existing ledger makes the initialization insert a valid no-op.
+    // Require the row itself before advertising readiness.
+    if balance(get_bal, max_dl) == None {
+        return Err(DbError.SchemaMismatch)
+    }
+    let upd_bal = conn.prepare("UPDATE ledger SET total=? WHERE id=1")?
+    errdefer { let _ = upd_bal.finalize() }
+    let sp_begin = conn.prepare("SAVEPOINT job")?
+    errdefer { let _ = sp_begin.finalize() }
+    let sp_rel = conn.prepare("RELEASE job")?
+    errdefer { let _ = sp_rel.finalize() }
+    let sp_rb = conn.prepare("ROLLBACK TO job")?
+    Ok(PreparedWriter {
+        get_req,
+        ins_req,
+        get_ord,
+        ins_ord,
+        get_bal,
+        upd_bal,
+        sp_begin,
+        sp_rel,
+        sp_rb,
+    })
 }
 
 fn apply_import_in_tx(
@@ -1322,30 +1360,24 @@ fn run_writer(
         },
     }
 
-    let stmt_get_req = match conn.prepare("SELECT payload_hash, outcome FROM requests WHERE req_id=?") { Ok(s) => s, Err(_) => { let _ = conn.close(); ready_ch.close(); return } }
-    let stmt_ins_req = match conn.prepare("INSERT INTO requests VALUES(?,?,?)") { Ok(s) => s, Err(_) => { let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
-    let stmt_get_ord = match conn.prepare("SELECT cents FROM orders WHERE id=?") { Ok(s) => s, Err(_) => { let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
-    let stmt_ins_ord = match conn.prepare("INSERT INTO orders VALUES(?,?)") { Ok(s) => s, Err(_) => { let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
-    let stmt_get_bal = match conn.prepare("SELECT total FROM ledger WHERE id=1") { Ok(s) => s, Err(_) => { let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
-    // A pre-existing ledger makes the initialization insert a valid no-op.
-    // Require the row itself before advertising readiness.
-    match balance(stmt_get_bal, max_dl) {
-        Some(_) => {},
-        None => {
-            let _ = stmt_get_bal.finalize()
-            let _ = stmt_ins_ord.finalize()
-            let _ = stmt_get_ord.finalize()
-            let _ = stmt_ins_req.finalize()
-            let _ = stmt_get_req.finalize()
+    let PreparedWriter {
+        get_req: stmt_get_req,
+        ins_req: stmt_ins_req,
+        get_ord: stmt_get_ord,
+        ins_ord: stmt_ins_ord,
+        get_bal: stmt_get_bal,
+        upd_bal: stmt_upd_bal,
+        sp_begin: stmt_sp_begin,
+        sp_rel: stmt_sp_rel,
+        sp_rb: stmt_sp_rb,
+    } = match open_writer_stmts(conn, max_dl) {
+        Ok(stmts) => stmts,
+        Err(_) => {
             let _ = conn.close()
             ready_ch.close()
             return
         },
     }
-    let stmt_upd_bal = match conn.prepare("UPDATE ledger SET total=? WHERE id=1") { Ok(s) => s, Err(_) => { let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
-    let stmt_sp_begin = match conn.prepare("SAVEPOINT job") { Ok(s) => s, Err(_) => { let _ = stmt_upd_bal.finalize(); let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
-    let stmt_sp_rel = match conn.prepare("RELEASE job") { Ok(s) => s, Err(_) => { let _ = stmt_sp_begin.finalize(); let _ = stmt_upd_bal.finalize(); let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
-    let stmt_sp_rb = match conn.prepare("ROLLBACK TO job") { Ok(s) => s, Err(_) => { let _ = stmt_sp_rel.finalize(); let _ = stmt_sp_begin.finalize(); let _ = stmt_upd_bal.finalize(); let _ = stmt_get_bal.finalize(); let _ = stmt_ins_ord.finalize(); let _ = stmt_get_ord.finalize(); let _ = stmt_ins_req.finalize(); let _ = stmt_get_req.finalize(); let _ = conn.close(); ready_ch.close(); return } }
 
     if trace_startup { Console.eprintln("slime-startup writer_ready") }
     // Only the fully initialized writer can deliver readiness. Closing an
