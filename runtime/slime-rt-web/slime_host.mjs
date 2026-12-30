@@ -715,6 +715,9 @@ export class SlimeLinearMemory {
   }
 
   writeBytes(offset, data) {
+    if (ArrayBuffer.isView(data) && data.buffer.detached) {
+      throw new TypeError("writeBytes source buffer is detached");
+    }
     const src = data instanceof Uint8Array ? data : new Uint8Array(data);
     this.checkRange(offset, src.byteLength);
     new Uint8Array(this.memory.buffer, offset, src.byteLength).set(src);
@@ -818,6 +821,17 @@ export class SlimeLinearMemory {
       case "u8":
         this.checkRange(offset, count);
         return new Uint8Array(buf, offset, count);
+      case "i8":
+        this.checkRange(offset, count);
+        return new Int8Array(buf, offset, count);
+      case "u16":
+        checkAlign(2);
+        this.checkRange(offset, count * 2);
+        return new Uint16Array(buf, offset, count);
+      case "i16":
+        checkAlign(2);
+        this.checkRange(offset, count * 2);
+        return new Int16Array(buf, offset, count);
       case "i32":
         checkAlign(4);
         this.checkRange(offset, count * 4);
@@ -834,6 +848,14 @@ export class SlimeLinearMemory {
         checkAlign(8);
         this.checkRange(offset, count * 8);
         return new Float64Array(buf, offset, count);
+      case "i64":
+        checkAlign(8);
+        this.checkRange(offset, count * 8);
+        return new BigInt64Array(buf, offset, count);
+      case "u64":
+        checkAlign(8);
+        this.checkRange(offset, count * 8);
+        return new BigUint64Array(buf, offset, count);
       default:
         throw new Error(`Unsupported columnView type: ${type}`);
     }
@@ -849,7 +871,7 @@ export class SlimeLinearMemory {
     const self = this;
     const refresh = () => {
       const currentGen = self.generation;
-      if (currentGen !== gen) {
+      if (currentGen !== gen || cached.buffer.detached) {
         cached = self.columnView(offset, count, type);
         gen = currentGen;
       }
@@ -862,6 +884,12 @@ export class SlimeLinearMemory {
       get generation() {
         refresh();
         return gen;
+      },
+      get isDetached() {
+        return cached.buffer.detached === true;
+      },
+      get byteOffset() {
+        return refresh().byteOffset;
       },
       get view() {
         return refresh();
@@ -877,6 +905,12 @@ export class SlimeLinearMemory {
       },
       write(index, value) {
         refresh()[index] = value;
+      },
+      subarray(start, end) {
+        return refresh().subarray(start, end);
+      },
+      snapshot() {
+        return refresh().slice();
       },
       toArray() {
         return Array.from(refresh());
@@ -1044,15 +1078,89 @@ export async function bootstrapWebGPU(canvas, options = {}) {
  * Instantiate a Slime `.wasm` module from bytes, ArrayBuffer, or Response.
  */
 export async function loadSlimeWasm(source, options = {}) {
-  let rawBytes;
-  if (source instanceof Uint8Array) {
+  const loadMode = options.loadMode ?? "auto";
+  if (!["auto", "streaming", "buffered"].includes(loadMode)) {
+    throw new RangeError("Expected loadMode auto, streaming or buffered");
+  }
+  const maxBytes = options.maxDownloadBytes ?? Number.MAX_SAFE_INTEGER;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new RangeError("Expected nonnegative safe integer maxDownloadBytes");
+  }
+  const checkBytes = (n) => {
+    if (n > maxBytes) {
+      throw Object.assign(
+        new RangeError(`Wasm download ${n} exceeds limit ${maxBytes}`),
+        { code: "SLIME_COMPUTE_BUDGET", resource: "Wasm download", requiredBytes: n, limitBytes: maxBytes }
+      );
+    }
+  };
+  const startMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+  let rawBytes = null;
+  let module = null;
+  let downloadBytes = 0;
+  let transferMode = "memory";
+  let streaming = false;
+  if (source instanceof WebAssembly.Module) {
+    module = source;
+    transferMode = "module";
+  } else if (source instanceof Uint8Array) {
+    if (source.buffer.detached) throw new TypeError("Wasm source buffer is detached");
     rawBytes = source;
+    downloadBytes = rawBytes.byteLength;
+    checkBytes(downloadBytes);
   } else if (source instanceof ArrayBuffer) {
+    if (source.detached) throw new TypeError("Wasm source buffer is detached");
     rawBytes = new Uint8Array(source);
+    downloadBytes = rawBytes.byteLength;
+    checkBytes(downloadBytes);
   } else if (typeof Response !== "undefined" && source instanceof Response) {
-    rawBytes = new Uint8Array(await source.arrayBuffer());
+    if (!source.ok) throw new Error(`Wasm download returned ${source.status}`);
+    const ct = String(source.headers?.get?.("content-type") ?? "").toLowerCase().split(";")[0].trim();
+    const canStream =
+      loadMode !== "buffered" &&
+      Boolean(source.body) &&
+      typeof WebAssembly.compileStreaming === "function" &&
+      !String(source.url ?? "").startsWith("file:") &&
+      ct === "application/wasm";
+    if (canStream) {
+      let limitErr = null;
+      const counter = new TransformStream({
+        transform(chunk, ctrl) {
+          downloadBytes += chunk.byteLength;
+          if (downloadBytes > maxBytes) {
+            limitErr = Object.assign(
+              new RangeError(`Wasm download ${downloadBytes} exceeds limit ${maxBytes}`),
+              { code: "SLIME_COMPUTE_BUDGET", resource: "Wasm download", requiredBytes: downloadBytes, limitBytes: maxBytes }
+            );
+            ctrl.error(limitErr);
+            return;
+          }
+          ctrl.enqueue(chunk);
+        },
+      });
+      const wrapped = new Response(source.body.pipeThrough(counter), {
+        status: source.status,
+        statusText: source.statusText,
+        headers: source.headers,
+      });
+      try {
+        module = await WebAssembly.compileStreaming(wrapped);
+      } catch (err) {
+        throw limitErr ?? err;
+      }
+      transferMode = "streaming";
+      streaming = true;
+    } else {
+      if (loadMode === "streaming") {
+        throw new Error("Streaming Wasm compilation requires an HTTP(S) application/wasm Response");
+      }
+      rawBytes = new Uint8Array(await source.arrayBuffer());
+      downloadBytes = rawBytes.byteLength;
+      checkBytes(downloadBytes);
+      transferMode = "buffered";
+    }
   } else {
-    throw new TypeError("loadSlimeWasm expects Uint8Array, ArrayBuffer, or Response");
+    throw new TypeError("loadSlimeWasm expects Uint8Array, ArrayBuffer, Response, or Module");
   }
 
   /** @type {SlimeLinearMemory | null} */
@@ -1064,7 +1172,9 @@ export async function loadSlimeWasm(source, options = {}) {
     imports.env.memory = externalMemory;
   }
 
-  const module = await WebAssembly.compile(rawBytes);
+  if (!module) module = await WebAssembly.compile(rawBytes);
+  const compileMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - startMs;
+  const loadStats = Object.freeze({ downloadBytes, transferMode, streaming, compileMs });
   // Only supply imports declared by the module so standalone modules link cleanly.
   const requiredImports = WebAssembly.Module.imports(module);
   const filteredImports = {};
@@ -1121,8 +1231,19 @@ export async function loadSlimeWasm(source, options = {}) {
     memory: memoryHelper,
     rawBytes,
     traps,
+    loadStats,
     listExports: () => exportList,
-    measure: (level = 9) => measureWasmBytes(rawBytes, level),
+    measure: (level = 9) => {
+      if (!rawBytes) {
+        return Promise.resolve({
+          rawBytes: downloadBytes,
+          gzipBytes: null,
+          rawKb: downloadBytes / 1024,
+          gzipKb: null,
+        });
+      }
+      return measureWasmBytes(rawBytes, level);
+    },
     call(name, ...args) {
       return invoke(exports, wasmMemory, name, args, traps);
     },

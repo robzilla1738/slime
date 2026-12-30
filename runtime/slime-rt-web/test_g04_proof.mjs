@@ -148,11 +148,13 @@ try {
   });
 
   // Proof 1: guest memory.grow() inside run() must not silently yield zeros from a stale Uint8Array.
-  await check("G04-1: cpuKernel refreshes view after guest memory.grow()", async () => {
+  await check("G04-1: cpuKernel refreshes view after guest memory.grow() with exact grownBytes", async () => {
     const k = await compute.loadCompute("copy", { backend: "cpu", wasm: growingWasm });
     const src = new Float32Array([1.5, -2.25, 3.75, 42]);
     const out = new Float32Array((await k.run(4, src)).buffer);
     assert.deepEqual([...out], [1.5, -2.25, 3.75, 42]);
+    assert.equal(k.loadStats.memoryGrowthCount, 2);
+    assert.equal(k.loadStats.memoryGrownBytes, 131072);
     k.destroy();
   });
 
@@ -290,23 +292,42 @@ try {
     }
   });
 
-  // Proof 5: duplicate worker reply must be rejected instead of producing duplicate/stale answer.
+  // Proof 5: duplicate/mismatched worker reply must be rejected instead of producing duplicate/stale answer.
   await check("G04-5: worker protocol rejects duplicate/mismatched replies", async () => {
     const dupDir = mkdtempSync(join(tmpdir(), "slime-g04-dup-"));
     try {
       writeFileSync(join(dupDir, "probe.wasm"), controlWasm);
+      // Case A: mismatched request id during active run rejects immediately.
+      const mismatchPkg = makeTempComputePackage(dupDir, {
+        workerPatch: (js) =>
+          js.replace(
+            "port.postMessage({ id, output, threadId }, [output.buffer]);",
+            "port.postMessage({ id: (id ?? 0) + 99, output, threadId }, [output.buffer]);"
+          ),
+      });
+      const mismatchWorkers = await import(mismatchPkg.workersUrl + "?mismatch=1");
+      const broken = await mismatchWorkers.loadWorkerCompute("copy", { wasm: controlWasm, workers: 2 });
+      try {
+        const input = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);
+        await assert.rejects(broken.run(8, input), /mismatched|duplicate|protocol/i);
+      } finally {
+        await broken.destroy();
+      }
+      // Case B: duplicate reply poisons the pool so subsequent calls cannot receive stale data.
       const dupPkg = makeTempComputePackage(dupDir, {
         workerPatch: (js) =>
           js.replace(
-            "port.postMessage({ output, threadId }, [output.buffer]);",
-            "if (message.count === 4) { port.postMessage({ id: message.id, output: output.slice(), threadId }); }" +
-              " port.postMessage({ id: message.id, output, threadId }, [output.buffer]);"
+            "port.postMessage({ id, output, threadId }, [output.buffer]);",
+            "if (message.count === 4) { port.postMessage({ id, output: output.slice(), threadId }); }" +
+              " port.postMessage({ id, output, threadId }, [output.buffer]);"
           ),
       });
-      const dupWorkers = await import(dupPkg.workersUrl);
+      const dupWorkers = await import(dupPkg.workersUrl + "?dup=1");
       const pool = await dupWorkers.loadWorkerCompute("copy", { wasm: controlWasm, workers: 2 });
       try {
         const input = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);
+        await pool.run(8, input);
+        await new Promise((r) => setTimeout(r, 20));
         await assert.rejects(pool.run(8, input), /duplicate|protocol|unexpected/i);
       } finally {
         await pool.destroy();

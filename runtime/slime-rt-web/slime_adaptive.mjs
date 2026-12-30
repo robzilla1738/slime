@@ -65,11 +65,18 @@ export async function loadAdaptiveCompute(name, options = {}) {
   const { objective = "latency", maxCpuScratchBytes = unlimited, maxOutputBytes = unlimited,
     simd = false, minSimdCount = 4, minGpuCount = 4096, maxReadbackBytes = unlimited, maxSnapshotBytes = unlimited,
     maxUploadBytes = unlimited, maxGpuBufferBytes = unlimited, workers = 0, minWorkerCount = 4096,
-    maxWorkerTransferBytes = 64 << 20, workerTimeoutMs = 30000 } = options;
+    maxWorkerTransferBytes = 64 << 20, workerTimeoutMs = 30000,
+    pin = "auto", loadMode = "auto", maxDownloadBytes = unlimited, maxMemoryBytes, shared = false } = options;
   for (const n of [minGpuCount, maxReadbackBytes, maxSnapshotBytes, maxUploadBytes, maxGpuBufferBytes,
-    minWorkerCount, maxWorkerTransferBytes, maxCpuScratchBytes, maxOutputBytes]) {
+    minWorkerCount, maxWorkerTransferBytes, maxCpuScratchBytes, maxOutputBytes, maxDownloadBytes]) {
     if (!Number.isSafeInteger(n) || n < 0) throw new RangeError("Invalid compute policy limit");
   }
+  if (!["auto", "cpu", "scalar", "simd", "workers", "gpu"].includes(pin))
+    throw new RangeError("Expected pin auto, cpu, scalar, simd, workers or gpu");
+  const pinnedRoute = pin === "scalar" ? "cpu" : pin;
+  if (!["auto", "streaming", "buffered"].includes(loadMode))
+    throw new RangeError("Expected loadMode auto, streaming or buffered");
+  if (typeof shared !== "boolean") throw new TypeError("Expected boolean shared option");
   if (objective !== "latency" && objective !== "memory" && objective !== "energy")
     throw new RangeError("Expected latency, memory or energy objective");
   if (objective !== "energy" && options.energyMeter !== undefined)
@@ -90,25 +97,78 @@ export async function loadAdaptiveCompute(name, options = {}) {
   const spec = plans.get(name);
   if (!spec) throw new Error("Unknown Slime kernel " + name);
   const {slots, width} = spec;
-  const {loadCompute, loadSimdCompute} = loaders;
+  const { loadCompute, loadSimdCompute, probeWebCapabilities } = loaders;
+  const capabilities = typeof probeWebCapabilities === "function" ? probeWebCapabilities() : null;
+  if (shared && capabilities && !capabilities.isolatedSharedViews) {
+    throw new TypeError("Shared typed views require crossOriginIsolated, SharedArrayBuffer, and Atomics");
+  }
   const simdUnavailable = !simd ? "disabled" : memoryFirst ? "memory priority" : !loadSimdCompute ? "build without --simd128"
-    : !spec.simd ? "unsupported SIMD kernel" : null;
+    : !spec.simd ? "unsupported SIMD kernel" : (capabilities && !capabilities.simd128 ? "WebAssembly SIMD128 unavailable" : null);
+  let downloadBytes = 0, transferMode = options.wasm instanceof WebAssembly.Module ? "module" : options.wasm != null ? "memory" : "buffered";
   // One fetch and compilation for all private Wasm instances. A mismatch
   // between emitted metadata and the actual artifact is a hard error.
-  if (!simdUnavailable || (workers && !memoryFirst)) {
+  if (!simdUnavailable || (workers && !memoryFirst) || loadMode === "streaming" || maxDownloadBytes < unlimited) {
     let source = options.wasm;
     if (source == null) {
-      const response = await fetch(new URL("./" + encodeURIComponent(stem) + ".wasm", import.meta.url));
+      const response = options.response ?? await fetch(new URL("./" + encodeURIComponent(stem) + ".wasm", import.meta.url));
       if (!response.ok) throw new Error("Wasm download returned " + response.status);
-      source = await response.arrayBuffer();
+      const ct = String(response.headers?.get?.("content-type") ?? "").toLowerCase().split(";")[0].trim();
+      const canStream = loadMode !== "buffered" && Boolean(response.body) &&
+        typeof WebAssembly.compileStreaming === "function" &&
+        !String(response.url ?? "").startsWith("file:") && ct === "application/wasm";
+      if (canStream) {
+        let limitErr = null;
+        const counter = new TransformStream({
+          transform(chunk, ctrl) {
+            downloadBytes += chunk.byteLength;
+            if (downloadBytes > maxDownloadBytes) {
+              limitErr = Object.assign(new RangeError("Wasm download " + downloadBytes + " exceeds limit " + maxDownloadBytes),
+                { code: "SLIME_COMPUTE_BUDGET", resource: "Wasm download", requiredBytes: downloadBytes, limitBytes: maxDownloadBytes });
+              ctrl.error(limitErr);
+              return;
+            }
+            ctrl.enqueue(chunk);
+          },
+        });
+        try {
+          source = await WebAssembly.compileStreaming(new Response(response.body.pipeThrough(counter), {
+            status: response.status, statusText: response.statusText, headers: response.headers,
+          }));
+        } catch (err) {
+          throw limitErr ?? err;
+        }
+        transferMode = "streaming";
+      } else {
+        if (loadMode === "streaming")
+          throw new Error("Streaming Wasm compilation requires an HTTP(S) application/wasm Response");
+        const raw = await response.arrayBuffer();
+        downloadBytes = raw.byteLength;
+        if (downloadBytes > maxDownloadBytes)
+          throw Object.assign(new RangeError("Wasm download " + downloadBytes + " exceeds limit " + maxDownloadBytes),
+            { code: "SLIME_COMPUTE_BUDGET", resource: "Wasm download", requiredBytes: downloadBytes, limitBytes: maxDownloadBytes });
+        source = raw;
+        transferMode = "buffered";
+      }
+    } else if (!(source instanceof WebAssembly.Module)) {
+      if ((ArrayBuffer.isView(source) ? source.buffer : source).detached)
+        throw new TypeError("Wasm source buffer is detached");
+      downloadBytes = source.byteLength;
+      if (downloadBytes > maxDownloadBytes)
+        throw Object.assign(new RangeError("Wasm download " + downloadBytes + " exceeds limit " + maxDownloadBytes),
+          { code: "SLIME_COMPUTE_BUDGET", resource: "Wasm download", requiredBytes: downloadBytes, limitBytes: maxDownloadBytes });
+      transferMode = "memory";
     }
     const wasm = source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source);
-    options = {...options, wasm};
+    options = { ...options, wasm, maxMemoryBytes, shared };
   }
   const workerUnsupported = !workers ? "disabled" : memoryFirst ? "memory priority"
     : options.imports !== undefined || WebAssembly.Module.imports(options.wasm).length
       ? "workers require standalone Wasm" : null;
   const cpu = await loadCompute(name, { ...options, backend: "cpu" });
+  if (downloadBytes === 0 && cpu.loadStats?.downloadBytes) {
+    downloadBytes = cpu.loadStats.downloadBytes;
+    transferMode = cpu.loadStats.transferMode;
+  }
   const vector = simdUnavailable ? null : await loadSimdCompute(name, options);
   const inputs = slots.slice(0, -2);
   const countBytes = slots.at(-1).bytes;
@@ -194,14 +254,14 @@ export async function loadAdaptiveCompute(name, options = {}) {
   // independent recovery snapshot on the caller is budgeted separately.
   function workerPrice(count, steps, views, scratchBytes) {
     const snapshotBytes = inputStride * count + uniformStride * steps;
-    const inputBytes = inputStride * count + uniformStride * steps * workers;
+    const inputBytes = shared ? snapshotBytes : inputStride * count + uniformStride * steps * workers;
     const outputBytes = cpu.outputStride * count;
     const rejected = workerUnsupported ?? workerFailure ?? (
       count < Math.max(workers, minWorkerCount) ? "below worker minimum"
       : snapshotBytes > maxSnapshotBytes ? "snapshot limit"
       : scratchBytes > maxCpuScratchBytes ? "CPU scratch limit"
       : inputBytes + outputBytes > maxWorkerTransferBytes ? "worker transfer limit"
-      : views.some(v => Object.prototype.toString.call(v?.buffer) !== "[object ArrayBuffer]")
+      : !shared && views.some(v => Object.prototype.toString.call(v?.buffer) !== "[object ArrayBuffer]")
         ? "workers require unshared inputs" : null);
     return Object.freeze({ workers, snapshotBytes, inputBytes, outputBytes, scratchBytes, rejected });
   }
@@ -211,8 +271,10 @@ export async function loadAdaptiveCompute(name, options = {}) {
     if (views.length !== inputs.length) throw new Error("Expected " + inputs.length + " input views");
     return views.map((view,i) => {
       const slot = inputs[i];
+      if (!ArrayBuffer.isView(view)) throw new RangeError("Invalid input " + i);
+      if (view.buffer?.detached === true) throw new TypeError("Input " + i + " buffer is detached");
       const length = slot.bytes * (slot.uniform ? steps : count);
-      if (!ArrayBuffer.isView(view) || view.byteLength < length) throw new RangeError("Invalid input " + i);
+      if (view.byteLength < length) throw new RangeError("Invalid input " + i);
       return new Uint8Array(view.buffer, view.byteOffset, length);
     });
   }
@@ -270,6 +332,13 @@ export async function loadAdaptiveCompute(name, options = {}) {
     if (!simdRejected) eligible.push("simd");
     if (!workerRejected) eligible.push("workers");
     if (!gpuRejected) eligible.push("gpu");
+    if (pinnedRoute !== "auto") {
+      if (pinnedRoute === "simd" && simdRejected) throw new Error("Pinned route simd unavailable: " + simdRejected);
+      if (pinnedRoute === "workers" && workerRejected) throw new Error("Pinned route workers unavailable: " + workerRejected);
+      if (pinnedRoute === "gpu" && gpuRejected) throw new Error("Pinned route gpu unavailable: " + gpuRejected);
+      eligible.length = 0;
+      eligible.push(pinnedRoute);
+    }
     // Energy comparisons require identical amounts of work, including CPU
     // tiling. Exact shapes have a separate bounded cache per kernel.
     const key = meter ? [count, steps, cpuEstimate.chunk, ...eligible].join("/")
@@ -285,7 +354,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
       const startJ = meter?.read();
       signal.throwIfAborted();
       let staged = null;
-      let setupMs = 0, snapshotMs = 0;
+      let setupMs = 0, workerStartupMs = 0, snapshotMs = 0;
       function stage() {
         const start = performance.now();
         // Recovery must see the original inputs even if the caller reuses them.
@@ -297,9 +366,9 @@ export async function loadAdaptiveCompute(name, options = {}) {
       let choice = cold ?? "cpu";
       if (meter) {
         ({choice, reason, predictedJ} = energyChoice(times, eligible, meter.resolutionJ));
-        if (eligible.length === 1) reason = gpuRejected;
+        if (eligible.length === 1) reason = pinnedRoute !== "auto" ? "pinned route" : gpuRejected;
       } else if (eligible.length === 1) {
-        reason = memoryFirst ? "minimum scratch" : gpuRejected;
+        reason = pinnedRoute !== "auto" ? "pinned route" : (memoryFirst ? "minimum scratch" : gpuRejected);
       } else if (cold) {
         reason = cold.toUpperCase() + " calibration";
       } else {
@@ -334,6 +403,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
         }
         gpuRejected = unavailable ?? estimate.rejected;
         if (gpuRejected) {
+          if (pinnedRoute === "gpu") throw new Error("Pinned route gpu unavailable: " + gpuRejected);
           reason = gpuRejected;
           eligible.pop();
           choice = meter ? "cpu" : eligible.reduce((a,b) => times[a] <= times[b] ? a : b);
@@ -351,16 +421,19 @@ export async function loadAdaptiveCompute(name, options = {}) {
           try {
             pool = await workerLoader.loadWorkerCompute(name, {
               wasm: options.wasm, workers, maxTransferBytes: maxWorkerTransferBytes,
-              timeoutMs: workerTimeoutMs, signal,
+              timeoutMs: workerTimeoutMs, shared, maxMemoryBytes, signal,
             });
           } catch (error) {
             signal.throwIfAborted();
             if (!(error instanceof workerLoader.WorkerUnavailable)) throw error;
+            if (pinnedRoute === "workers") throw error;
             workerRejected = workerFailure = error.message;
             reason = "worker setup failed";
             choice = "cpu";
           }
-          setupMs += performance.now() - setupStart;
+          const spent = performance.now() - setupStart;
+          workerStartupMs += spent;
+          setupMs += spent;
         }
         if (signal.aborted) await stopWorkers();
         signal.throwIfAborted();
@@ -380,6 +453,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
           await stopWorkers();
           signal.throwIfAborted();
           if (!(error instanceof workerLoader.WorkerUnavailable)) throw error;
+          if (pinnedRoute === "workers") throw error;
           workerRejected = workerFailure = error.message;
           reason = "worker loss recovery";
           history.clear();
@@ -401,6 +475,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
       }
       signal.throwIfAborted();
       if (selected === gpu && unavailable) {
+        if (pinnedRoute === "gpu") throw new Error("Pinned route gpu lost: " + unavailable);
         interrupted = true;
         selected = cpu;
         reason = "device loss recovery";
@@ -448,7 +523,8 @@ export async function loadAdaptiveCompute(name, options = {}) {
       }
       report = Object.freeze({backend, objective, energy, count, steps, reason, ...predicted, runMs,
         cpuEstimate, simdScratchBytes, reservedScratchBytes: (cpuPages + simdPages + total(workerPages)) * page,
-        elapsedMs: (meter ? performance.now() : finished) - started, setupMs, snapshotMs, synchronizedMs, interrupted,
+        elapsedMs: (meter ? performance.now() : finished) - started, setupMs, workerStartupMs, snapshotMs, synchronizedMs, interrupted,
+        downloadBytes, transferMode, capabilities,
         gpuEstimate: estimate, simdRejected, gpuRejected: lost ? unavailable : gpuRejected,
         workerEstimate, workerRejected, workerRun: backend === "workers" ? pool.lastRun : null,
         eligible: Object.freeze(eligible.filter(id => !(lost && id === "gpu" || workerRejected && id === "workers"))),
