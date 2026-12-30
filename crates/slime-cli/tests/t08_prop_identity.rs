@@ -308,42 +308,138 @@ fn generated_core_rejected_and_positive_programs_match_real_compiler() {
             "core reject {:?} seed={seed} falsely accepted:\nsrc:\n{src}",
             rej.kind
         );
-        // AssignImmutable/UseAfterMove/MutShared/MutMut/MoveWhileBorrowed must emit a real error code.
-        if matches!(
+        assert!(
+            stdout.contains(rej.expected_code),
+            "core reject {:?} expected {} in:\n{stdout}\nsrc:\n{src}",
             rej.kind,
-            CoreRejectKind::UseAfterMove | CoreRejectKind::AssignImmutable
-        ) {
-            assert!(
-                stdout.contains(rej.expected_code),
-                "core reject {:?} expected {} in:\n{stdout}\nsrc:\n{src}",
-                rej.kind,
-                rej.expected_code
-            );
-        }
+            rej.expected_code
+        );
         if seen_kinds.len() == CoreRejectKind::all().len() {
             break;
         }
     }
     assert_eq!(seen_kinds.len(), CoreRejectKind::all().len());
+
+    // Verify rendered mutable slice borrow + write passes real `slime run --backend vm`.
+    let mut_slice_src = render_core_to_slime(&slime_replay::lang_gen::CoreProgram {
+        stmts: vec![
+            slime_replay::lang_gen::CoreStmt::NewBuf {
+                name: "b0".into(),
+                initial: vec![1],
+                is_mut: true,
+            },
+            slime_replay::lang_gen::CoreStmt::BorrowBuf {
+                dst: "mv".into(),
+                src: "b0".into(),
+                is_mut: true,
+            },
+            slime_replay::lang_gen::CoreStmt::WriteMutView {
+                view: "mv".into(),
+                val: 9,
+            },
+        ],
+        result_var: None,
+    });
+    let mv_path = dir.join("mut_slice.slime");
+    fs::write(&mv_path, &mut_slice_src).expect("write mut_slice");
+    let mv_out = run_slime(&["run", mv_path.to_str().unwrap(), "--no-record", "--backend", "vm"]);
+    assert!(
+        mv_out.status.success(),
+        "mut_slice failed:\nsrc:\n{mut_slice_src}\nstderr:\n{}",
+        String::from_utf8_lossy(&mv_out.stderr)
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn stale_cache_signature_edit_detected_against_real_slime_check() {
-    let dir = unique_tmp_dir("slime_t08_stale_cache");
-    let path = dir.join("sig.slime");
-    let v1 = "fn leaf(x: i32) -> i32 { x + 1i32 }\npub fn main() { println(\"{leaf(5i32)}\") }\n";
-    fs::write(&path, v1).expect("write v1");
-    let cached_v1 = run_slime(&["check", path.to_str().unwrap(), "--json"]);
-    assert!(cached_v1.status.success(), "v1 check must pass");
-
-    // Apply callee signature edit without updating caller (mirrors StaleSignature fault).
-    let v2 = "fn leaf(x: i32, y: i32) -> i32 { x + y }\npub fn main() { println(\"{leaf(5i32)}\") }\n";
-    fs::write(&path, v2).expect("write v2");
-    let clean_v2 = run_slime(&["check", path.to_str().unwrap(), "--json"]);
+fn escaped_braces_quotes_and_backslashes_run_cleanly_in_api_and_replay_rendering() {
+    use slime_replay::lang_gen::{
+        eval_api_sequence, format_api_obs_stdout, render_api_sequence_to_slime, ApiCall,
+    };
+    use slime_replay::{render_regression_test, PropValue, ReplayToken, REPLAY_TOKEN_VERSION};
+    let dir = unique_tmp_dir("slime_t08_escape");
+    let tricky = "{foo} {} \" \\";
+    let seq = vec![
+        ApiCall::MapInsert {
+            key: tricky.into(),
+            value: 7,
+        },
+        ApiCall::MapGet {
+            key: tricky.into(),
+        },
+        ApiCall::StrAppend(tricky.into()),
+        ApiCall::StrLen,
+        ApiCall::MapRemove {
+            key: tricky.into(),
+        },
+        ApiCall::MapLen,
+    ];
+    let want = format_api_obs_stdout(&eval_api_sequence(&seq, None));
+    let api_src = render_api_sequence_to_slime(&seq);
+    let api_path = dir.join("esc_api.slime");
+    fs::write(&api_path, &api_src).expect("write esc_api");
+    let out = run_slime(&["run", api_path.to_str().unwrap(), "--no-record", "--backend", "vm"]);
     assert!(
-        !clean_v2.status.success(),
-        "clean v2 check must reject stale caller after signature edit"
+        out.status.success() && String::from_utf8_lossy(&out.stdout) == want,
+        "api escape failed:\nsrc:\n{api_src}\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let tok = ReplayToken {
+        version: REPLAY_TOKEN_VERSION,
+        seed: 1,
+        case_index: 0,
+        module_path: "esc.slime".into(),
+        test_name: "braces".into(),
+        args: vec![PropValue::String(tricky.into())],
+    };
+    let rendered = render_regression_test(&tok, &["s"], "assert s.len() == 12usize");
+    let rep_path = dir.join("esc_replay.slime");
+    fs::write(&rep_path, &rendered).expect("write esc_replay");
+    let t_out = run_slime(&["test", rep_path.to_str().unwrap(), "--json"]);
+    assert!(
+        t_out.status.success(),
+        "replay escape test failed:\nsrc:\n{rendered}\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&t_out.stdout),
+        String::from_utf8_lossy(&t_out.stderr)
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_cache_signature_edit_matches_cold_slime_db() {
+    let v1 = "fn leaf(x: i32) -> i32 { x + 1i32 }\npub fn main() { let _r = leaf(5i32) }\n";
+    let v2 = "fn leaf(x: i32, y: i32) -> i32 { x + y }\npub fn main() { let _r = leaf(5i32) }\n";
+
+    let mut warm_db = slime_db::SlimeDb::new();
+    let r1 = warm_db.set_file("sig.slime", v1);
+    assert!(
+        warm_db.diagnostics(r1.file).is_empty(),
+        "v1 diagnostics must be empty"
+    );
+
+    let r2 = warm_db.set_file("sig.slime", v2);
+    let warm_codes: Vec<Option<String>> = warm_db
+        .diagnostics(r2.file)
+        .iter()
+        .map(|d| d.code.map(|c| c.0.to_owned()))
+        .collect();
+
+    let mut cold_db = slime_db::SlimeDb::new();
+    let rc = cold_db.set_file("sig.slime", v2);
+    let cold_codes: Vec<Option<String>> = cold_db
+        .diagnostics(rc.file)
+        .iter()
+        .map(|d| d.code.map(|c| c.0.to_owned()))
+        .collect();
+
+    assert_eq!(
+        warm_codes, cold_codes,
+        "warm incremental SlimeDb diagnostics diverged from cold build"
+    );
+    assert!(
+        !warm_codes.is_empty(),
+        "warm SlimeDb (and cold: {cold_codes:?}) must detect caller arity mismatch after signature edit"
+    );
 }

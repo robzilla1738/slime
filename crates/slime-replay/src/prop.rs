@@ -2275,12 +2275,14 @@ pub fn decode_replay_token(encoded: &str) -> Result<ReplayToken, ReplayError> {
     })
 }
 
-fn write_escaped_slime_string(out: &mut String, s: &str) {
+pub(crate) fn write_escaped_slime_string(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '{' => out.push_str("{{"),
+            '}' => out.push_str("}}"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),

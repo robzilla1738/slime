@@ -59,7 +59,7 @@ fn seeded_wrong_drop_faults_are_caught_and_shrunk_deterministically() {
         assert_eq!(steps_a, steps_b, "step count drift for {fault:?}");
         assert!(check_core(&shrunk_a, None).is_ok(), "shrunk reproducer must stay well-typed");
         assert!(
-            shrunk_a.stmts.len() <= 3,
+            shrunk_a.stmts.len() <= 5,
             "expected short reproducer for {fault:?}, got {} stmts: {shrunk_a:?}",
             shrunk_a.stmts.len()
         );
@@ -167,7 +167,7 @@ fn seeded_schedule_divergence_is_caught_and_shrunk_deterministically() {
         assert_eq!(steps_a, steps_b);
         assert!(task_schedule_well_formed(&min_a));
         assert!(
-            min_a.ops.len() <= 4,
+            min_a.ops.len() <= 6,
             "expected short schedule reproducer for {fault:?}, got {} ops: {min_a:?}",
             min_a.ops.len()
         );
@@ -201,10 +201,9 @@ fn seeded_stale_cache_is_caught_and_shrunk_to_single_edit() {
         assert_eq!(min_a, min_b);
         assert_eq!(mm_a, mm_b);
         assert_eq!(steps_a, steps_b);
-        assert_eq!(
-            min_a.len(),
-            1,
-            "expected single-edit stale-cache reproducer for {fault:?}, got: {min_a:?}"
+        assert!(
+            min_a.len() <= 2,
+            "expected short stale-cache reproducer preserving exact digests for {fault:?}, got: {min_a:?}"
         );
     }
 }
@@ -265,4 +264,215 @@ fn deterministic_shrink_handles_non_monotonic_signed_predicates_without_clock() 
         matches!(v, PropValue::I64(x) if *x < 0 && ((-*x) % 9) >= 3 && ((-*x) % 9) <= 6)
     });
     assert_eq!(r_pos, r_pos2);
+}
+
+#[test]
+fn review_regressions_dedup_if_scope_strict_shrink_and_escaping() {
+    // 1. `//` inside string literals must stay distinct in canonical dedup.
+    let mut ledger = ProgramLedger::new();
+    let u1 = "pub fn main() { println(\"http://a.example\") } // comment 1\n";
+    let u2 = "pub fn main() { println(\"http://b.example\") } // comment 2\n";
+    let u1_dup = "pub fn main() { println(\"http://a.example\") } // other comment\n";
+    ledger.record_positive(u1, "native", "debug");
+    ledger.record_positive(u2, "native", "debug");
+    ledger.record_positive(u1_dup, "web", "release");
+    assert_eq!(ledger.distinct_positive_count(), 2);
+    assert_eq!(ledger.variant_executions, 3);
+
+    // 2. `If` branch declarations are lexically scoped; outer mutations persist.
+    let scoped = CoreProgram {
+        stmts: vec![
+            CoreStmt::LetI32 {
+                name: "x".into(),
+                value: 1,
+                is_mut: true,
+            },
+            CoreStmt::LetI32 {
+                name: "y".into(),
+                value: 2,
+                is_mut: true,
+            },
+            CoreStmt::LetBool {
+                name: "c".into(),
+                value: true,
+            },
+            CoreStmt::If {
+                cond: "c".into(),
+                then_body: vec![
+                    CoreStmt::LetI32 {
+                        name: "x".into(),
+                        value: 99,
+                        is_mut: false,
+                    },
+                    CoreStmt::AssignI32 {
+                        name: "y".into(),
+                        value: 7,
+                    },
+                ],
+                else_body: vec![],
+            },
+            CoreStmt::BinOp {
+                dst: "sum".into(),
+                op: CoreBinOp::Add,
+                lhs: "x".into(),
+                rhs: "y".into(),
+            },
+        ],
+        result_var: Some("sum".into()),
+    };
+    assert!(check_core(&scoped, None).is_ok());
+    assert_eq!(eval_core(&scoped, None).value, 8);
+
+    // 3. All 4 shrinkers reject drift to a different mismatching value/code/digest.
+    let pos = PositiveCoreProgram::try_new(CoreProgram {
+        stmts: vec![
+            CoreStmt::LetI32 {
+                name: "a".into(),
+                value: 1,
+                is_mut: false,
+            },
+            CoreStmt::LetI32 {
+                name: "b".into(),
+                value: 2,
+                is_mut: false,
+            },
+        ],
+        result_var: Some("b".into()),
+    })
+    .unwrap();
+    let (shrunk_core, core_obs, _) = shrink_core_positive(&pos, 64, |p| {
+        if p.stmts.len() == 2 {
+            Some(CoreMismatchObs::Value {
+                expected: 10,
+                actual: 11,
+            })
+        } else {
+            Some(CoreMismatchObs::Value {
+                expected: 1,
+                actual: 99,
+            })
+        }
+    })
+    .unwrap();
+    assert_eq!(shrunk_core.stmts.len(), 2);
+    assert_eq!(
+        core_obs,
+        CoreMismatchObs::Value {
+            expected: 10,
+            actual: 11
+        }
+    );
+
+    let sched = TaskSchedule {
+        num_tasks: 3,
+        num_chans: 1,
+        chan_cap: 1,
+        num_locks: 0,
+        ops: vec![TaskSchedOp::Yield { task: 0 }, TaskSchedOp::Yield { task: 1 }],
+    };
+    let (shrunk_sched, sched_obs, _) = shrink_task_schedule(&sched, 64, |s| {
+        if s.ops.len() == 2 {
+            Some(SchedMismatchObs::Trap {
+                expected: Some((0, 6)),
+                actual: Some((1, 9)),
+            })
+        } else {
+            Some(SchedMismatchObs::Trap {
+                expected: Some((1, 9)),
+                actual: Some((2, 5)),
+            })
+        }
+    })
+    .unwrap();
+    assert_eq!(shrunk_sched.ops.len(), 2);
+    assert_eq!(
+        sched_obs,
+        SchedMismatchObs::Trap {
+            expected: Some((0, 6)),
+            actual: Some((1, 9))
+        }
+    );
+
+    let api = vec![ApiCall::VecPush(1), ApiCall::VecPop];
+    let (shrunk_api, api_obs, _) = shrink_api_sequence(&api, 64, |s| {
+        if s.len() == 2 {
+            Some(ApiMismatch {
+                step: 1,
+                expected: ApiObs::OptInt(None),
+                actual: ApiObs::OptInt(Some(42)),
+            })
+        } else {
+            Some(ApiMismatch {
+                step: 0,
+                expected: ApiObs::OptInt(Some(1)),
+                actual: ApiObs::OptInt(Some(2)),
+            })
+        }
+    })
+    .unwrap();
+    assert_eq!(shrunk_api.len(), 2);
+    assert_eq!(api_obs.actual, ApiObs::OptInt(Some(42)));
+
+    let edits = vec![
+        EditOp::Comment {
+            func: "caller".into(),
+            text: "a".into(),
+        },
+        EditOp::BodyConst {
+            func: "caller".into(),
+            delta: 1,
+        },
+    ];
+    let (shrunk_edits, edit_mm, _) = shrink_edit_sequence(&edits, 64, |es| {
+        if es.len() == 2 {
+            Some(EditMismatch {
+                edit_index: 1,
+                item: "caller".into(),
+                clean_digest: 0xAAAA,
+                cached_digest: 0x1111,
+            })
+        } else {
+            Some(EditMismatch {
+                edit_index: 0,
+                item: "caller".into(),
+                clean_digest: 0xBBBB,
+                cached_digest: 0x2222,
+            })
+        }
+    })
+    .unwrap();
+    assert_eq!(shrunk_edits.len(), 2);
+    assert_eq!(edit_mm.clean_digest, 0xAAAA);
+
+    // 4. `render_core_to_slime` emits `let mut` for mutable slices and escapes strings.
+    let mut_slice_src = render_core_to_slime(&CoreProgram {
+        stmts: vec![
+            CoreStmt::NewBuf {
+                name: "b0".into(),
+                initial: vec![1],
+                is_mut: true,
+            },
+            CoreStmt::BorrowBuf {
+                dst: "mv".into(),
+                src: "b0".into(),
+                is_mut: true,
+            },
+            CoreStmt::WriteMutView {
+                view: "mv".into(),
+                val: 9,
+            },
+        ],
+        result_var: None,
+    });
+    assert!(mut_slice_src.contains("let mut mv = b0.as_mut_slice()"));
+
+    let escaped_api = render_api_sequence_to_slime(&[
+        ApiCall::MapInsert {
+            key: "{k} \"\\".into(),
+            value: 3,
+        },
+        ApiCall::StrAppend("{foo} {}".into()),
+    ]);
+    assert!(escaped_api.contains("\"{{k}} \\\"\\\\\""), "{escaped_api}");
+    assert!(escaped_api.contains("\"{{foo}} {{}}\""), "{escaped_api}");
 }

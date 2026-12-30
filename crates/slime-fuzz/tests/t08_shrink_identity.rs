@@ -72,6 +72,18 @@ fn failure_signature_distinguishes_diagnostic_codes_and_ignores_line_shift() {
     let t2 = "expected trap BOUNDS, got stderr: trap Overflow (2)";
     assert_ne!(failure_signature(t1), failure_signature(t2));
 
+    let t_panic = "expected trap OutOfBounds, got stderr: error: /tmp/run_E0/main.slime:3:1: Panic";
+    let t_step = "expected trap OutOfBounds, got stderr: error: /tmp/run_E0/main.slime:3:1: StepLimit";
+    let t_cap = "expected trap OutOfBounds, got stderr: error: /tmp/run_E0/main.slime:3:1: MissingCapability";
+    assert_ne!(failure_signature(t_panic), failure_signature(t_step));
+    assert_ne!(failure_signature(t_panic), failure_signature(t_cap));
+    assert_eq!(failure_signature(t_panic).detail, "OutOfBounds|got=Panic");
+    assert_eq!(failure_signature(t_step).detail, "OutOfBounds|got=StepLimit");
+    assert_eq!(
+        failure_signature(t_cap).detail,
+        "OutOfBounds|got=MissingCapability"
+    );
+
     // Control: sanity check rendered reject program shifts line cleanly.
     let s1 = Section {
         name: "pad".into(),

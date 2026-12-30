@@ -342,7 +342,7 @@ pub(crate) fn run_forall_test(
         if let Some(first_err) = err_opt {
             let target_id = first_err.identity;
             let mut last_err = first_err.message;
-            let shrunk = shrink_args(&args, ShrinkConfig::default(), |cand| {
+            let shrunk = shrink_args(&args, ShrinkConfig::deterministic(4096), |cand| {
                 let (e, _) = eval_case(image, sources, func.id, &param_mir_tys, cand, false, max_steps);
                 // Preserve diagnostic/trap identity and source site while shrinking.
                 if let Some(fail) = e.filter(|f| f.identity == target_id) {

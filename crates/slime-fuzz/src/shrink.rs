@@ -165,24 +165,65 @@ fn extract_trap_token(text: &str) -> String {
             return tok;
         }
     }
-    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-        if word.starts_with("E0")
-            || word.starts_with("E_")
-            || matches!(
-                word,
-                "BOUNDS"
-                    | "DIV_ZERO"
-                    | "OVERFLOW"
-                    | "ASSERT"
-                    | "DivideByZero"
-                    | "OutOfBounds"
-                    | "IntegerOverflow"
-                    | "Overflow"
-                    | "AssertFailed"
-                    | "TaskPanic"
-            )
+    // Match located runtime errors (`<file>:<line>:<col>: <TrapName>[: ...]`).
+    if let Some(pos) = text.rfind(": ") {
+        let after = text[pos + 2..].trim_start();
+        let candidate: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let prefix = &text[..pos];
+        if !candidate.is_empty()
+            && candidate.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && prefix.ends_with(|c: char| c.is_ascii_digit())
+            && prefix.contains(':')
         {
-            return word.to_owned();
+            return candidate;
+        }
+    }
+    // Check explicit non-path tokens for diagnostic codes or known trap names.
+    for raw in text.split_whitespace() {
+        if raw.contains('/') || raw.contains('\\') {
+            continue;
+        }
+        for word in raw.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if (word.starts_with('E')
+                && word.len() >= 5
+                && word[1..].bytes().all(|b| b.is_ascii_digit()))
+                || word.starts_with("E_")
+                || matches!(
+                    word,
+                    "BOUNDS"
+                        | "DIV_ZERO"
+                        | "OVERFLOW"
+                        | "ASSERT"
+                        | "IntegerOverflow"
+                        | "DivideByZero"
+                        | "OutOfBounds"
+                        | "StaleHandle"
+                        | "Panic"
+                        | "AssertFailed"
+                        | "OutOfMemory"
+                        | "Unreachable"
+                        | "AliasedPairMut"
+                        | "Alignment"
+                        | "WrongTable"
+                        | "GenerationExhausted"
+                        | "InvalidEnumTag"
+                        | "MissingCapability"
+                        | "InvalidRefinement"
+                        | "AllocationInNoAlloc"
+                        | "WorldConstraint"
+                        | "StepLimit"
+                        | "NullPointer"
+                        | "ChannelClosed"
+                        | "StackOverflow"
+                        | "TaskPanic"
+                        | "Overflow"
+                )
+            {
+                return word.to_owned();
+            }
         }
     }
     String::new()

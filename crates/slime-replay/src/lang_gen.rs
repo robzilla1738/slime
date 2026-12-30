@@ -236,9 +236,8 @@ impl CoreRejectKind {
     pub const fn code(self) -> &'static str {
         match self {
             Self::UseAfterMove => "E0407",
-            Self::MutSharedConflict | Self::MutMutConflict => "E0404",
+            Self::MutSharedConflict | Self::MutMutConflict | Self::MoveWhileBorrowed => "E0404",
             Self::AssignImmutable => "E0405",
-            Self::MoveWhileBorrowed => "E0409",
         }
     }
 
@@ -389,7 +388,7 @@ fn check_stmts(
                     return Err(err("E0407", &format!("use of moved value `{src}`")));
                 }
                 if env.has_loan(src, None, reject_disjoint) {
-                    return Err(err("E0409", &format!("cannot move `{src}` while borrowed")));
+                    return Err(err("E0404", &format!("cannot move `{src}` while borrowed")));
                 }
                 if let Some(sb) = env.bindings.get_mut(src) {
                     sb.moved = true;
@@ -740,6 +739,7 @@ enum CoreVal {
 #[derive(Default)]
 struct EvalState {
     vars: BTreeMap<String, CoreVal>,
+    scopes: Vec<BTreeMap<String, Option<CoreVal>>>,
     live_stack: Vec<String>,
     dropped_once: BTreeSet<String>,
     drop_order: Vec<String>,
@@ -748,6 +748,15 @@ struct EvalState {
 }
 
 impl EvalState {
+    fn declare(&mut self, name: String, val: CoreVal) {
+        if let Some(frame) = self.scopes.last_mut() {
+            frame
+                .entry(name.clone())
+                .or_insert_with(|| self.vars.get(&name).cloned());
+        }
+        self.vars.insert(name, val);
+    }
+
     fn record_drop(&mut self, name: &str, allow_double: bool) -> Result<(), CoreTrap> {
         let already = !self.dropped_once.insert(name.to_owned());
         self.drop_order.push(name.to_owned());
@@ -760,18 +769,37 @@ impl EvalState {
         Ok(())
     }
 
+    fn eval_block(&mut self, stmts: &[CoreStmt], fault: Option<CoreFault>) -> Result<(), CoreTrap> {
+        self.scopes.push(BTreeMap::new());
+        let res = self.eval_stmts(stmts, fault);
+        if let Some(frame) = self.scopes.pop() {
+            for (name, old_val) in frame {
+                match old_val {
+                    Some(v) => {
+                        self.vars.insert(name, v);
+                    }
+                    None => {
+                        self.vars.remove(&name);
+                    }
+                }
+            }
+        }
+        res
+    }
+
     fn eval_stmts(&mut self, stmts: &[CoreStmt], fault: Option<CoreFault>) -> Result<(), CoreTrap> {
         let mark = self.live_stack.len();
+        let mut res = Ok(());
         for stmt in stmts {
             match stmt {
                 CoreStmt::LetI32 { name, value, .. } => {
-                    self.vars.insert(name.clone(), CoreVal::I32(*value));
+                    self.declare(name.clone(), CoreVal::I32(*value));
                 }
                 CoreStmt::LetBool { name, value } => {
-                    self.vars.insert(name.clone(), CoreVal::Bool(*value));
+                    self.declare(name.clone(), CoreVal::Bool(*value));
                 }
                 CoreStmt::NewBuf { name, initial, .. } => {
-                    self.vars.insert(
+                    self.declare(
                         name.clone(),
                         CoreVal::Buf {
                             items: initial.clone(),
@@ -781,7 +809,7 @@ impl EvalState {
                     self.live_stack.push(name.clone());
                 }
                 CoreStmt::NewPair { name, a, b, .. } => {
-                    self.vars.insert(name.clone(), CoreVal::Pair { a: *a, b: *b });
+                    self.declare(name.clone(), CoreVal::Pair { a: *a, b: *b });
                 }
                 CoreStmt::MoveBuf { dst, src, .. } => {
                     let items = match self.vars.get_mut(src) {
@@ -789,14 +817,17 @@ impl EvalState {
                             *live = false;
                             std::mem::take(items)
                         }
-                        _ => return Err(CoreTrap::UseAfterDrop),
+                        _ => {
+                            res = Err(CoreTrap::UseAfterDrop);
+                            break;
+                        }
                     };
                     self.live_stack.retain(|n| n != src);
-                    self.vars.insert(dst.clone(), CoreVal::Buf { items, live: true });
+                    self.declare(dst.clone(), CoreVal::Buf { items, live: true });
                     self.live_stack.push(dst.clone());
                 }
                 CoreStmt::BorrowBuf { dst, src, is_mut } => {
-                    self.vars.insert(
+                    self.declare(
                         dst.clone(),
                         CoreVal::View {
                             owner: src.clone(),
@@ -811,7 +842,7 @@ impl EvalState {
                     field,
                     is_mut,
                 } => {
-                    self.vars.insert(
+                    self.declare(
                         dst.clone(),
                         CoreVal::View {
                             owner: pair.clone(),
@@ -825,27 +856,39 @@ impl EvalState {
                 }
                 CoreStmt::PushBuf { buf, val } => match self.vars.get_mut(buf) {
                     Some(CoreVal::Buf { items, live }) if *live => items.push(*val),
-                    _ => return Err(CoreTrap::UseAfterDrop),
+                    _ => {
+                        res = Err(CoreTrap::UseAfterDrop);
+                        break;
+                    }
                 },
                 CoreStmt::BufLen { dst, buf } => {
                     let len = match self.vars.get(buf) {
                         Some(CoreVal::Buf { items, live }) if *live => items.len() as i32,
-                        _ => return Err(CoreTrap::UseAfterDrop),
+                        _ => {
+                            res = Err(CoreTrap::UseAfterDrop);
+                            break;
+                        }
                     };
-                    self.vars.insert(dst.clone(), CoreVal::I32(len));
+                    self.declare(dst.clone(), CoreVal::I32(len));
                 }
                 CoreStmt::ViewLen { dst, view } => {
                     let (owner, field) = match self.vars.get(view) {
                         Some(CoreVal::View { owner, field, .. }) => (owner.clone(), *field),
-                        _ => return Err(CoreTrap::AliasConflict),
+                        _ => {
+                            res = Err(CoreTrap::AliasConflict);
+                            break;
+                        }
                     };
                     let val = match (self.vars.get(&owner), field) {
                         (Some(CoreVal::Buf { items, live }), None) if *live => items.len() as i32,
                         (Some(CoreVal::Pair { a, .. }), Some(CoreField::A)) => *a,
                         (Some(CoreVal::Pair { b, .. }), Some(CoreField::B)) => *b,
-                        _ => return Err(CoreTrap::UseAfterDrop),
+                        _ => {
+                            res = Err(CoreTrap::UseAfterDrop);
+                            break;
+                        }
                     };
-                    self.vars.insert(dst.clone(), CoreVal::I32(val));
+                    self.declare(dst.clone(), CoreVal::I32(val));
                 }
                 CoreStmt::WriteMutView { view, val } => {
                     let (owner, field, is_mut) = match self.vars.get(view) {
@@ -854,10 +897,14 @@ impl EvalState {
                             field,
                             is_mut,
                         }) => (owner.clone(), *field, *is_mut),
-                        _ => return Err(CoreTrap::AliasConflict),
+                        _ => {
+                            res = Err(CoreTrap::AliasConflict);
+                            break;
+                        }
                     };
                     if !is_mut {
-                        return Err(CoreTrap::AliasConflict);
+                        res = Err(CoreTrap::AliasConflict);
+                        break;
                     }
                     match (self.vars.get_mut(&owner), field) {
                         (Some(CoreVal::Buf { items, live }), None) if *live => {
@@ -869,7 +916,10 @@ impl EvalState {
                         }
                         (Some(CoreVal::Pair { a, .. }), Some(CoreField::A)) => *a = *val,
                         (Some(CoreVal::Pair { b, .. }), Some(CoreField::B)) => *b = *val,
-                        _ => return Err(CoreTrap::UseAfterDrop),
+                        _ => {
+                            res = Err(CoreTrap::UseAfterDrop);
+                            break;
+                        }
                     }
                 }
                 CoreStmt::AssignI32 { name, value } => {
@@ -881,29 +931,58 @@ impl EvalState {
                             CoreField::A => *a = *value,
                             CoreField::B => *b = *value,
                         },
-                        _ => return Err(CoreTrap::AliasConflict),
+                        _ => {
+                            res = Err(CoreTrap::AliasConflict);
+                            break;
+                        }
                     }
                 }
                 CoreStmt::BinOp { dst, op, lhs, rhs } => {
                     let (Some(CoreVal::I32(l)), Some(CoreVal::I32(r))) =
                         (self.vars.get(lhs), self.vars.get(rhs))
                     else {
-                        return Err(CoreTrap::AliasConflict);
+                        res = Err(CoreTrap::AliasConflict);
+                        break;
                     };
                     let val = match op {
-                        CoreBinOp::Add => CoreVal::I32(l.checked_add(*r).ok_or(CoreTrap::Overflow)?),
-                        CoreBinOp::Sub => CoreVal::I32(l.checked_sub(*r).ok_or(CoreTrap::Overflow)?),
-                        CoreBinOp::Mul => CoreVal::I32(l.checked_mul(*r).ok_or(CoreTrap::Overflow)?),
+                        CoreBinOp::Add => match l.checked_add(*r) {
+                            Some(v) => CoreVal::I32(v),
+                            None => {
+                                res = Err(CoreTrap::Overflow);
+                                break;
+                            }
+                        },
+                        CoreBinOp::Sub => match l.checked_sub(*r) {
+                            Some(v) => CoreVal::I32(v),
+                            None => {
+                                res = Err(CoreTrap::Overflow);
+                                break;
+                            }
+                        },
+                        CoreBinOp::Mul => match l.checked_mul(*r) {
+                            Some(v) => CoreVal::I32(v),
+                            None => {
+                                res = Err(CoreTrap::Overflow);
+                                break;
+                            }
+                        },
                         CoreBinOp::Div => {
                             if *r == 0 {
-                                return Err(CoreTrap::DivZero);
+                                res = Err(CoreTrap::DivZero);
+                                break;
                             }
-                            CoreVal::I32(l.checked_div(*r).ok_or(CoreTrap::Overflow)?)
+                            match l.checked_div(*r) {
+                                Some(v) => CoreVal::I32(v),
+                                None => {
+                                    res = Err(CoreTrap::Overflow);
+                                    break;
+                                }
+                            }
                         }
                         CoreBinOp::Lt => CoreVal::Bool(l < r),
                         CoreBinOp::Eq => CoreVal::Bool(l == r),
                     };
-                    self.vars.insert(dst.clone(), val);
+                    self.declare(dst.clone(), val);
                 }
                 CoreStmt::DropBuf { name } => {
                     match self.vars.get_mut(name) {
@@ -911,10 +990,16 @@ impl EvalState {
                             *live = false;
                             items.clear();
                         }
-                        _ => return Err(CoreTrap::DoubleDrop),
+                        _ => {
+                            res = Err(CoreTrap::DoubleDrop);
+                            break;
+                        }
                     }
                     self.live_stack.retain(|n| n != name);
-                    self.record_drop(name, false)?;
+                    if let Err(t) = self.record_drop(name, false) {
+                        res = Err(t);
+                        break;
+                    }
                 }
                 CoreStmt::If {
                     cond,
@@ -923,36 +1008,47 @@ impl EvalState {
                 } => {
                     let take_then = matches!(self.vars.get(cond), Some(CoreVal::Bool(true)));
                     let branch = if take_then { then_body } else { else_body };
-                    self.eval_stmts(branch, fault)?;
+                    if let Err(t) = self.eval_block(branch, fault) {
+                        res = Err(t);
+                        break;
+                    }
                 }
                 CoreStmt::Assert { cond } => {
                     if !matches!(self.vars.get(cond), Some(CoreVal::Bool(true))) {
-                        return Err(CoreTrap::AssertFailed);
+                        res = Err(CoreTrap::AssertFailed);
+                        break;
                     }
                 }
             }
         }
         // Scope-exit drop in LIFO order (unless seeded drop fault alters behavior).
-        let mut to_drop = self.live_stack.split_off(mark);
-        if fault != Some(CoreFault::ReverseDropOrder) {
-            to_drop.reverse();
-        }
-        if fault == Some(CoreFault::SkipDrop) {
-            if let Some(skipped) = to_drop.pop() {
-                self.missing_drops.push(skipped);
+        if res.is_ok() {
+            let mut to_drop = self.live_stack.split_off(mark);
+            if fault != Some(CoreFault::ReverseDropOrder) {
+                to_drop.reverse();
             }
-        }
-        for name in to_drop {
-            if let Some(CoreVal::Buf { live, items }) = self.vars.get_mut(&name) {
-                *live = false;
-                items.clear();
+            if fault == Some(CoreFault::SkipDrop) {
+                if let Some(skipped) = to_drop.pop() {
+                    self.missing_drops.push(skipped);
+                }
             }
-            self.record_drop(&name, false)?;
-            if fault == Some(CoreFault::DoubleDrop) && self.double_drops.is_empty() {
-                let _ = self.record_drop(&name, true);
+            for name in to_drop {
+                if let Some(CoreVal::Buf { live, items }) = self.vars.get_mut(&name) {
+                    *live = false;
+                    items.clear();
+                }
+                if let Err(t) = self.record_drop(&name, false) {
+                    res = Err(t);
+                    break;
+                }
+                if fault == Some(CoreFault::DoubleDrop) && self.double_drops.is_empty() {
+                    let _ = self.record_drop(&name, true);
+                }
             }
+        } else {
+            self.live_stack.truncate(mark);
         }
-        Ok(())
+        res
     }
 }
 
@@ -1407,7 +1503,7 @@ fn render_core_stmts(
             CoreStmt::BorrowBuf { dst, src, is_mut } => {
                 views.insert(dst.clone(), (src.clone(), None));
                 let _ = if *is_mut {
-                    writeln!(out, "{pad}let {dst} = {src}.as_mut_slice()")
+                    writeln!(out, "{pad}let mut {dst} = {src}.as_mut_slice()")
                 } else {
                     writeln!(out, "{pad}let {dst} = {src}.as_slice()")
                 };
@@ -1415,8 +1511,11 @@ fn render_core_stmts(
             CoreStmt::BorrowPairField {
                 dst, pair, field, ..
             } => {
+                // Slime represents disjoint struct-field access via direct place
+                // projections (`p.a` / `p.b`), so record the target place for
+                // subsequent `ViewLen`/`WriteMutView` lowering without emitting a
+                // dead comment pretending to bind a field reference local.
                 views.insert(dst.clone(), (pair.clone(), Some(*field)));
-                let _ = writeln!(out, "{pad}// borrow {dst} -> {pair}.{}", field.as_str());
             }
             CoreStmt::EndBorrow { name } => {
                 views.remove(name);
@@ -1469,9 +1568,11 @@ fn render_core_stmts(
                 else_body,
             } => {
                 let _ = writeln!(out, "{pad}if {cond} {{");
-                render_core_stmts(then_body, indent + 1, views, out);
+                let mut then_views = views.clone();
+                render_core_stmts(then_body, indent + 1, &mut then_views, out);
                 let _ = writeln!(out, "{pad}}} else {{");
-                render_core_stmts(else_body, indent + 1, views, out);
+                let mut else_views = views.clone();
+                render_core_stmts(else_body, indent + 1, &mut else_views, out);
                 let _ = writeln!(out, "{pad}}}");
             }
             CoreStmt::Assert { cond } => {
@@ -1610,33 +1711,7 @@ pub fn shrink_core_positive(
 }
 
 fn obs_same_kind_and_slot(target: &CoreMismatchObs, cand: Option<&CoreMismatchObs>) -> bool {
-    match (target, cand) {
-        (CoreMismatchObs::MissingDrop { .. }, Some(CoreMismatchObs::MissingDrop { .. })) => true,
-        (CoreMismatchObs::DoubleDrop { .. }, Some(CoreMismatchObs::DoubleDrop { .. })) => true,
-        (CoreMismatchObs::DropOrder { .. }, Some(CoreMismatchObs::DropOrder { .. })) => true,
-        (
-            CoreMismatchObs::Trap {
-                expected: e1,
-                actual: a1,
-            },
-            Some(CoreMismatchObs::Trap {
-                expected: e2,
-                actual: a2,
-            }),
-        ) => e1 == e2 && a1 == a2,
-        (CoreMismatchObs::Value { .. }, Some(CoreMismatchObs::Value { .. })) => true,
-        (
-            CoreMismatchObs::CheckDecision {
-                expected_code: e1,
-                actual_code: a1,
-            },
-            Some(CoreMismatchObs::CheckDecision {
-                expected_code: e2,
-                actual_code: a2,
-            }),
-        ) => e1 == e2 && a1 == a2,
-        _ => false,
-    }
+    cand == Some(target)
 }
 
 /// Deterministic shrinker for rejected Core programs: preserves the exact
@@ -1874,6 +1949,9 @@ pub fn eval_task_schedule(sched: &TaskSchedule, fault: Option<SchedFault>) -> Sc
             }
             TaskSchedOp::Cancel { target, .. } => {
                 cancelled.insert(target);
+                if fault != Some(SchedFault::LostWakeup) {
+                    parked.retain(|(t, _)| *t != target);
+                }
             }
             TaskSchedOp::Trap { task, code } => {
                 traps.entry(task).or_insert(code);
@@ -1928,15 +2006,41 @@ pub fn first_schedule_mismatch(
 }
 
 fn sched_mismatch_same_class(a: &SchedMismatchObs, b: Option<&SchedMismatchObs>) -> bool {
-    matches!(
-        (a, b),
-        (SchedMismatchObs::Trap { .. }, Some(SchedMismatchObs::Trap { .. }))
-            | (
-                SchedMismatchObs::Delivered { .. },
-                Some(SchedMismatchObs::Delivered { .. })
-            )
-            | (SchedMismatchObs::Parked { .. }, Some(SchedMismatchObs::Parked { .. }))
-    )
+    match (a, b) {
+        (
+            SchedMismatchObs::Trap {
+                expected: e1,
+                actual: a1,
+            },
+            Some(SchedMismatchObs::Trap {
+                expected: e2,
+                actual: a2,
+            }),
+        ) => e1 == e2 && a1 == a2,
+        (
+            SchedMismatchObs::Delivered {
+                expected: e1,
+                actual: a1,
+                ..
+            },
+            Some(SchedMismatchObs::Delivered {
+                expected: e2,
+                actual: a2,
+                ..
+            }),
+        ) => e1 == e2 && a1 == a2,
+        (
+            SchedMismatchObs::Parked {
+                expected: e1,
+                actual: a1,
+            },
+            Some(SchedMismatchObs::Parked {
+                expected: e2,
+                actual: a2,
+            }),
+        ) => e1 == e2 && a1 == a2,
+        _ => false,
+    }
 }
 
 /// Deterministic delta-debugging shrinker for task schedules preserving
@@ -2286,7 +2390,11 @@ pub fn shrink_edit_sequence(
             cand.extend_from_slice(&best[..idx]);
             cand.extend_from_slice(&best[end..]);
             steps += 1;
-            if check(&cand).is_some_and(|m| m.item == target.item) {
+            if check(&cand).is_some_and(|m| {
+                m.item == target.item
+                    && m.clean_digest == target.clean_digest
+                    && m.cached_digest == target.cached_digest
+            }) {
                 best = cand;
                 removed = true;
             } else {
@@ -2479,10 +2587,7 @@ pub fn shrink_api_sequence(
 ) -> Option<(Vec<ApiCall>, ApiMismatch, usize)> {
     let target = mismatch(seq)?;
     let same_kind = |cand: Option<&ApiMismatch>| {
-        cand.is_some_and(|c| {
-            std::mem::discriminant(&c.expected) == std::mem::discriminant(&target.expected)
-                && std::mem::discriminant(&c.actual) == std::mem::discriminant(&target.actual)
-        })
+        cand.is_some_and(|c| c.expected == target.expected && c.actual == target.actual)
     };
     let mut best = seq.to_vec();
     let mut steps = 0usize;
@@ -2555,25 +2660,28 @@ pub fn render_api_sequence_to_slime(seq: &[ApiCall]) -> String {
                 out.push_str("    v.clear()\n    println(\"u\")\n");
             }
             ApiCall::MapInsert { key, value } => {
-                let _ = writeln!(out, "    m.insert(String.from(\"{key}\"), {value}i32)");
+                out.push_str("    m.insert(String.from(");
+                crate::prop::write_escaped_slime_string(&mut out, key);
+                let _ = writeln!(out, "), {value}i32)");
                 out.push_str("    println(\"u\")\n");
             }
             ApiCall::MapGet { key } => {
-                let _ = writeln!(
-                    out,
-                    "    match m.get(\"{key}\") {{ Some(x) => println(\"opt:{{x}}\"), None => println(\"none\") }}"
-                );
+                out.push_str("    match m.get(");
+                crate::prop::write_escaped_slime_string(&mut out, key);
+                out.push_str(") { Some(x) => println(\"opt:{x}\"), None => println(\"none\") }\n");
             }
             ApiCall::MapRemove { key } => {
-                let _ = writeln!(out, "    let _ = m.remove(\"{key}\")");
-                out.push_str("    println(\"u\")\n");
+                out.push_str("    let _ = m.remove(");
+                crate::prop::write_escaped_slime_string(&mut out, key);
+                out.push_str(")\n    println(\"u\")\n");
             }
             ApiCall::MapLen => {
                 out.push_str("    let ml = m.len()\n    println(\"len:{ml}\")\n");
             }
             ApiCall::StrAppend(w) => {
-                let _ = writeln!(out, "    s.push_str(\"{w}\")");
-                out.push_str("    println(\"u\")\n");
+                out.push_str("    s.push_str(");
+                crate::prop::write_escaped_slime_string(&mut out, w);
+                out.push_str(")\n    println(\"u\")\n");
             }
             ApiCall::StrLen => {
                 out.push_str("    let sl = s.len()\n    println(\"len:{sl}\")\n");
@@ -2609,9 +2717,35 @@ pub fn format_api_obs_stdout(obs: &[ApiObs]) -> String {
 // 5. Distinct program counting independent of optimization and target variants
 // ---------------------------------------------------------------------------
 
-/// Normalizes Slime source text by removing comments, generation headers,
-/// target/optimization directives, and redundant whitespace so identical
-/// programs built under different targets or opt levels deduplicate to one key.
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Normalizes Slime source text by removing comments (outside string literals),
+/// generation headers, target/optimization directives, and redundant whitespace
+/// so identical programs built under different targets or opt levels deduplicate
+/// to one key.
 pub fn normalize_slime_for_dedup(source: &str) -> String {
     let mut tokens = Vec::new();
     for line in source.lines() {
@@ -2619,7 +2753,7 @@ pub fn normalize_slime_for_dedup(source: &str) -> String {
         if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("@!budget(") {
             continue;
         }
-        let code = trimmed.split("//").next().unwrap_or("").trim();
+        let code = strip_line_comment(trimmed).trim();
         if !code.is_empty() {
             tokens.push(code);
         }
