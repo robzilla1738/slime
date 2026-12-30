@@ -551,6 +551,49 @@ fn widened_body_invalidates_consumer_and_keeps_stricter_limit() {
 }
 
 #[test]
+fn audio_callback_contract_declares_no_allocation_or_suspension() {
+    let case = "audio_callback";
+    let pkg = package(
+        case,
+        "dsp",
+        "1.0.0",
+        "",
+        "@no_alloc\npub fn render(x: i32) -> i32 { x + 1i32 }\n",
+    );
+    let compiled = compile_package(&pkg, &CompilePkgOptions::default()).expect("compile dsp");
+    let render = compiled.interfaces["dsp"]
+        .functions
+        .iter()
+        .find(|f| f.name == "render")
+        .expect("render contract");
+    assert_eq!(render.contract.allocation.value, AllocationFact::NoAlloc);
+    assert_eq!(
+        render.contract.possible_suspension.value,
+        SuspensionFact::NoSuspend
+    );
+    assert!(render
+        .contract
+        .effects
+        .iter()
+        .any(|fact| fact.value == "@no_alloc"));
+    let mir_fn = compiled
+        .mir
+        .functions
+        .iter()
+        .find(|f| f.name == "render" || f.name.ends_with("__render"))
+        .expect("render MIR");
+    let mir_contract = infer_mir_contract(&compiled.mir, mir_fn);
+    assert_eq!(mir_contract.allocation.value, AllocationFact::NoAlloc);
+    assert_eq!(
+        mir_contract.possible_suspension.value,
+        SuspensionFact::NoSuspend
+    );
+    verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mir_contract))
+        .expect("render MIR contract verifies");
+    let _ = fs::remove_dir_all(pkg.parent().expect("case dir"));
+}
+
+#[test]
 fn package_interface_contract_exposes_version_and_available_targets() {
     let src = "pub fn ping(x: i32) -> i32 { x }\n";
     let hir = hir_of(src);
