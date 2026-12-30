@@ -171,8 +171,12 @@ impl MirLowerCtx<'_> {
             }
         };
         let key_ty = self.lower_checked_ty(&key_chk);
-        let key_is_text = matches!(key_chk, Ty::StrSpan | Ty::StrSpan64 | Ty::String)
-            || matches!(&key_chk, Ty::View(inner) if matches!(inner.as_ref(), Ty::StrSpan | Ty::StrSpan64 | Ty::String));
+        let key_is_text = matches!(key_chk, Ty::Str | Ty::StrSpan | Ty::StrSpan64 | Ty::String)
+            || matches!(
+                &key_chk,
+                Ty::View(inner) | Ty::MutView(inner)
+                    if matches!(inner.as_ref(), Ty::Str | Ty::StrSpan | Ty::StrSpan64 | Ty::String)
+            );
         let by_ref = !self.module.is_type_copy(&elem);
         let row_ty = if by_ref {
             Type::Ref {

@@ -696,6 +696,21 @@ impl Checker<'_> {
                     .all(|((_, ta), (_, tb))| self.tctx.unify_coerce(ta, tb))
                     && self.tctx.unify_coerce(ra, rb)
             }
+            (
+                Ty::Closure { kind: ka, params: pa, ret: ra },
+                Ty::Closure { kind: kb, params: pb, ret: rb },
+            ) if pa.len() == pb.len()
+                && matches!(
+                    (ka, kb),
+                    (ClosureKind::Fn, ClosureKind::FnMut | ClosureKind::FnOnce)
+                        | (ClosureKind::FnMut, ClosureKind::FnOnce)
+                ) =>
+            {
+                pa.iter()
+                    .zip(pb.iter())
+                    .all(|((_, ta), (_, tb))| self.tctx.unify_coerce(ta, tb))
+                    && self.tctx.unify_coerce(ra, rb)
+            }
             _ => false,
         }
     }

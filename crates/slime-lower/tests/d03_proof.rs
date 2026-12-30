@@ -249,7 +249,7 @@ pub fn run_five_patterns() -> i32 {
 
     // 4. Retries
     let mut tries = 0i32
-    let rr = match retry(4usize, || {
+    let rr = match retry(4usize, mut || {
         tries += 1i32
         if tries < 3i32 { Err(tries) } else { Ok(tries * 10i32) }
     }) {

@@ -125,6 +125,7 @@ fn collect_rvalue_uses(rv: &Rvalue, out: &mut BTreeSet<LocalId>) {
             collect_place_uses(table, out);
             collect_operand_uses(op, out);
         }
+        Rvalue::HandleParts(op) => collect_operand_uses(op, out),
         Rvalue::StaticBytes(_) | Rvalue::ReadGlobal(_) => {}
     }
 }
@@ -150,6 +151,11 @@ fn block_def_use(func: &Function, bb: BlockId) -> (BTreeSet<LocalId>, BTreeSet<L
                 collect_place_uses(table, &mut s_uses);
                 collect_operand_uses(handle, &mut s_uses);
                 collect_operand_uses(value, &mut s_uses);
+            }
+            Statement::TableTake { table, handle, dst, .. } => {
+                collect_place_uses(table, &mut s_uses);
+                collect_operand_uses(handle, &mut s_uses);
+                collect_dst_def_or_use(dst, &mut s_def, &mut s_uses);
             }
             Statement::TableRemove { table, handle, dst, .. }
             | Statement::TableSwapRemove { table, handle, dst, .. } => {
@@ -575,6 +581,7 @@ pub(crate) fn split_generator_cfg(
         Rvalue::ColumnsViewField { view, field_pos } => Rvalue::ColumnsViewField { view: remap_place(view), field_pos: *field_pos },
         Rvalue::TableIntoColumns { table } => Rvalue::TableIntoColumns { table: remap_place(table) },
         Rvalue::ColumnsIntoTable { columns, table_id } => Rvalue::ColumnsIntoTable { columns: remap_place(columns), table_id: *table_id },
+        Rvalue::HandleParts(op) => Rvalue::HandleParts(remap_op(op)),
         Rvalue::Alloc { ty, count } => Rvalue::Alloc { ty: ty.clone(), count: remap_op(count) },
     };
 
@@ -751,6 +758,13 @@ pub(crate) fn split_generator_cfg(
                 },
                 Statement::StorageDead { local, span } => Statement::StorageDead {
                     local: shift(*local),
+                    span: *span,
+                },
+                Statement::TableTake { table, handle, swap, dst, span } => Statement::TableTake {
+                    table: remap_place(table),
+                    handle: remap_op(handle),
+                    swap: *swap,
+                    dst: remap_place(dst),
                     span: *span,
                 },
                 Statement::Nop { span } => Statement::Nop { span: *span },

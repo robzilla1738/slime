@@ -1,6 +1,27 @@
 //! Constructor inference and method signatures for owned collections.
 use super::*;
 
+fn is_ord_sort_key(ty: &Ty) -> bool {
+    match ty {
+        Ty::Bool
+        | Ty::Char
+        | Ty::Int(_)
+        | Ty::Float(_)
+        | Ty::Str
+        | Ty::StrSpan
+        | Ty::StrSpan64
+        | Ty::String
+        | Ty::Infer(_)
+        | Ty::Error
+        | Ty::TypeParam(..) => true,
+        Ty::View(inner) | Ty::MutView(inner) => matches!(
+            inner.as_ref(),
+            Ty::Str | Ty::StrSpan | Ty::StrSpan64 | Ty::String
+        ),
+        _ => false,
+    }
+}
+
 fn is_supported_collection_key(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
     match ty {
         Ty::Bool | Ty::Char | Ty::Int(_) | Ty::String | Ty::Str | Ty::Id(_) | Ty::Infer(_) | Ty::Error => true,
@@ -410,10 +431,31 @@ impl Checker<'_> {
                         && matches!(rg, Ty::View(inner) | Ty::MutView(inner) if self.tctx.resolve(inner.as_ref()) == Ty::String))
                     || self.tctx.unify_coerce(&got, &want)
             } else {
-                self.tctx.unify_coerce(&got, &want)
+                self.can_coerce_t10(&got, &want) || self.tctx.unify_coerce(&got, &want)
             };
             if !ok {
                 self.type_mismatch(a.span, &want, &got);
+            }
+            if method == "sort_by_key" && idx == 0 {
+                let ret_ty = match self.tctx.resolve(&got) {
+                    Ty::Fn { ret, .. } | Ty::Closure { ret, .. } => Some(self.tctx.zonk(&ret, true)),
+                    _ => None,
+                };
+                if let Some(rk) = ret_ty {
+                    if !is_ord_sort_key(&rk) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`sort_by_key` key type `{}` is not orderable",
+                                rk.display(self.hir)
+                            ))
+                            .with_code("E0301")
+                            .with_primary(
+                                a.span,
+                                "return an integer, float, bool, char, `str`, or `String` key",
+                            ),
+                        );
+                    }
+                }
             }
         }
         if matches!(inner_receiver, Ty::MapEntry(..))

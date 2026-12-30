@@ -1121,7 +1121,7 @@ impl<'a> MirLowerCtx<'a> {
                     .map(|t| slime_check::ty::subst_ty(t, &self.type_args));
                 if let Some(Ty::Box(elem_chk)) = call_ty {
                     let elem = self.lower_checked_ty(&elem_chk);
-                    let (etid, tid) = self.buffer_for_elem(elem);
+                    let (etid, tid) = self.buffer_for_elem(elem.clone());
                     let tmp = bc.new_temp(Type::Table(etid), span);
                     bc.emit(Statement::Assign {
                         place: Place::local(tmp),
@@ -1131,7 +1131,7 @@ impl<'a> MirLowerCtx<'a> {
                         },
                         span,
                     });
-                    let val = self.lower_expr(bc, &args[0].value);
+                    let val = self.lower_expr_coerced(bc, &args[0].value, &elem, span);
                     mark_moved_expr(bc, &args[0].value);
                     let _ = bc.value(
                         Type::Handle(tid),
