@@ -1,4 +1,11 @@
-#include "slime_tls.h"
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#endif
+
+#include "../tests/tls/tls_loopback_helpers.inc"
 
 #include <assert.h>
 #include <stdio.h>
