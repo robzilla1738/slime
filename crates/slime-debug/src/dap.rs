@@ -326,10 +326,7 @@ impl<'a> DapSession<'a> {
                     .trim();
                 let fid = args.and_then(|a| a.get("frameId")).and_then(JsonValue::as_u64);
                 let target_tid = match fid {
-                    Some(id) => match self.frame_map.get(&id) {
-                        Some(&(t, _)) => Some(t),
-                        None => None,
-                    },
+                    Some(id) => self.frame_map.get(&id).map(|&(t, _)| t),
                     None => self.cursor.current_op().map(TraceOp::task_id),
                 };
                 let found = target_tid.and_then(|tid| {

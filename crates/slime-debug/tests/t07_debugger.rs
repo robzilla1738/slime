@@ -544,8 +544,13 @@ fn round2_regressions_json_values_replay_dap_llvm_ir_and_hot_swap_diff() {
     let mut arena = VarArena::new();
     let arr = Value::Array(vec![Value::U32(65), Value::U32(66), Value::U32(67)]);
     assert_eq!(format_value(&m, &arr), "[65u32, 66u32, 67u32]");
-    let mut tbl = TableInstance::new(1, None, vec![("k".into(), Type::U32)], 4);
-    let _ = tbl.try_insert(Value::Tuple(vec![Value::U32(9)])).expect("insert");
+    let mut tbl = TableInstance::new(1, Some(slime_mir::StructId(0)), vec![("k".into(), Type::U32)], 4);
+    let _ = tbl
+        .try_insert(Value::Struct {
+            id: slime_mir::StructId(0),
+            fields: vec![Value::U32(9)],
+        })
+        .expect("insert");
     let tv = insert_value_standalone(&mut arena, &m, "tbl", &Value::Table(tbl));
     assert_eq!(tv.named_variables, Some(arena.get(tv.variables_reference).len()));
 

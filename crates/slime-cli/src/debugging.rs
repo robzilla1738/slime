@@ -372,6 +372,11 @@ pub fn inspect_dwarf_variables(
         let unit = dwarf.unit(header).map_err(|e| format!("DWARF unit body: {e}"))?;
         let mut tree = unit.entries_tree(None).map_err(|e| format!("DWARF tree: {e}"))?;
         if let Ok(root) = tree.root() {
+            // Skip foreign C shim / runtime compile units (e.g., clang-compiled `nt.shim.c`).
+            let producer = dwarf_entry_string(&dwarf, &unit, root.entry(), gimli::DW_AT_producer);
+            if matches!(producer.as_deref(), Some(p) if !p.starts_with("Slime")) {
+                continue;
+            }
             walk_dwarf_tree(&dwarf, &unit, root, None, false, &mut records);
         }
     }
@@ -425,14 +430,14 @@ fn is_runtime_helper_name(name: &str) -> bool {
 fn walk_dwarf_tree(
     dwarf: &gimli::Dwarf<EndianSlice<'_, LittleEndian>>,
     unit: &gimli::Unit<EndianSlice<'_, LittleEndian>>,
-    node: gimli::EntriesTreeNode<'_, EndianSlice<'_, LittleEndian>>,
+    node: gimli::EntriesTreeNode<'_, '_, EndianSlice<'_, LittleEndian>>,
     current_fn: Option<&str>,
     skip_runtime: bool,
     records: &mut Vec<slime_debug::DwarfVarRecord>,
 ) {
     let entry = node.entry();
     let tag = entry.tag();
-    let mut next_fn_owned: Option<String> = None;
+    let next_fn_owned: Option<String>;
     let mut next_fn = current_fn;
     let mut next_skip = skip_runtime;
 

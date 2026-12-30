@@ -386,7 +386,7 @@ pub fn insert_value(
                     Some(Value::Array(elems)) => Some(elems),
                     Some(Value::Table(t)) => Some(
                         (0..t.dense_to_slot.len())
-                            .filter_map(|i| t.get_at(i).ok())
+                            .filter_map(|i| t.get_at(i as u32).ok())
                             .collect(),
                     ),
                     Some(Value::Columns(c)) => Some(
@@ -395,7 +395,7 @@ pub fn insert_value(
                                 let fields = c
                                     .columns
                                     .iter()
-                                    .map(|col| read_col_elem(col, row_idx))
+                                    .map(|col| read_col_elem(col, row_idx as usize))
                                     .collect();
                                 match c.struct_id {
                                     Some(id) => Value::Struct { id, fields },

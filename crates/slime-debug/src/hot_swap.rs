@@ -95,23 +95,27 @@ pub fn diff_changed_functions(old_mod: &Module, new_mod: &Module) -> (Vec<FuncId
 }
 
 fn functions_equivalent(of: &slime_mir::Function, nf: &slime_mir::Function) -> bool {
-    of.entry_block == nf.entry_block
-        && of.param_count == nf.param_count
-        && of.param_takes == nf.param_takes
-        && of.carried_transfer == nf.carried_transfer
-        && of.needs == nf.needs
-        && of.is_pub == nf.is_pub
-        && of.is_no_alloc == nf.is_no_alloc
-        && of.is_real_time == nf.is_real_time
-        && of.is_may_park == nf.is_may_park
-        && of.is_worker_blocking == nf.is_worker_blocking
-        && of.gpu_stage == nf.gpu_stage
-        && of.is_fast_math == nf.is_fast_math
-        && of.extern_c == nf.extern_c
-        && of.intrinsic == nf.intrinsic
-        && of.ret_ty == nf.ret_ty
-        && of.locals == nf.locals
-        && of.blocks == nf.blocks
+    let mut a = of.clone();
+    let mut b = nf.clone();
+    a.erase_source_locations();
+    b.erase_source_locations();
+    a.entry_block == b.entry_block
+        && a.param_count == b.param_count
+        && a.param_takes == b.param_takes
+        && a.carried_transfer == b.carried_transfer
+        && a.needs == b.needs
+        && a.is_pub == b.is_pub
+        && a.is_no_alloc == b.is_no_alloc
+        && a.is_real_time == b.is_real_time
+        && a.is_may_park == b.is_may_park
+        && a.is_worker_blocking == b.is_worker_blocking
+        && a.gpu_stage == b.gpu_stage
+        && a.is_fast_math == b.is_fast_math
+        && a.extern_c == b.extern_c
+        && a.intrinsic == b.intrinsic
+        && a.ret_ty == b.ret_ty
+        && a.locals == b.locals
+        && a.blocks == b.blocks
 }
 
 /// Validate and migrate a captured `VmExecSnapshot` from `old_mod` to `new_mod`.
