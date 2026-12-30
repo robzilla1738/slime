@@ -1748,11 +1748,9 @@ fn hash_stmt(h: &mut Hasher, hir: &HirModule, s: &HirStmt) {
             } else {
                 h.write_bool(false);
             }
-            if !from_sources.is_empty() {
-                h.write_u64(from_sources.len() as u64);
-                for src in from_sources {
-                    h.write_str(src);
-                }
+            h.write_u64(from_sources.len() as u64);
+            for src in from_sources {
+                h.write_str(src);
             }
             hash_expr(h, hir, init);
             h.write_bool(else_branch.is_some());
@@ -2024,7 +2022,7 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
         HirExprKind::FieldProject {
             base, field_name, ..
         } => {
-            h.write_u64(30);
+            h.write_u64(33);
             hash_expr(h, hir, base);
             h.write_str(field_name);
         }

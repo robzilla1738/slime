@@ -58,12 +58,20 @@ impl Plan {
         fs::create_dir_all(&root)?;
         let identity = fs::canonicalize(path)?;
         let digest = blake3::hash(identity.as_os_str().as_encoded_bytes());
-        let mut store = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join(format!("{:02x}", digest.as_bytes()[0] % SLOTS)))?;
+        let bucket = root.join(format!("{:02x}", digest.as_bytes()[0] % SLOTS));
+        if let Ok(meta) = bucket.symlink_metadata() {
+            if !meta.is_file() {
+                return Err(io::Error::other("test verdict slot is not a regular file"));
+            }
+        }
+        let mut options = File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
+        let mut store = options.open(bucket)?;
         store.lock()?;
         let mut data = Vec::new();
         Read::by_ref(&mut store)
@@ -247,40 +255,66 @@ test "msg" {
     let file_path = dir.join("case.slime");
     fs::write(&file_path, src).expect("write");
     let mut plan = Plan::open(file_path.to_str().expect("utf8"), 1, 1).expect("open plan");
-    let mut deps = Vec::new();
     let fp_base = plan
-        .fingerprint(&base, fid, &name, 1000, &mut deps)
+        .decide(&base, fid, &name, 1000)
+        .key
         .expect("baseline fingerprint");
 
-    // 1. Passing control: comment/span shift leaves fingerprint identical.
+    // 1. Passing control: comment/span shift (including carried_transfer spans) leaves fingerprint identical.
     let src_shifted = format!("// comment shifts spans\n{src}");
     let mut shifted = slime_lower::compile_to_mir("tp_b02", &src_shifted).expect("compile shifted");
     slime_lower::verify_mir(&mut shifted).expect("verify shifted");
     plan.functions.invalidate(fid);
-    deps.clear();
     let fp_shifted = plan
-        .fingerprint(&shifted, fid, &name, 1000, &mut deps)
+        .decide(&shifted, fid, &name, 1000)
+        .key
         .expect("shifted fingerprint");
     assert_eq!(fp_base, fp_shifted, "comment shift must keep fingerprint stable");
+
+    let mut with_transfer_a = base.clone();
+    with_transfer_a.functions[fid.index()].carried_transfer.push(
+        slime_mir::semantics::Fact::proven(
+            slime_mir::semantics::TransferObligation {
+                subject: "param:x".into(),
+                requirement: slime_mir::semantics::TransferRequirement::Send,
+                status: slime_mir::semantics::TransferStatus::Satisfied,
+                detail: "Foo".into(),
+            },
+            slime_mir::Span::new(0, 1, 2),
+            slime_mir::semantics::FactOrigin::Declared,
+        ),
+    );
+    let mut with_transfer_b = with_transfer_a.clone();
+    with_transfer_b.functions[fid.index()].carried_transfer[0].span =
+        slime_mir::Span::new(0, 40, 41);
+    plan.functions.invalidate(fid);
+    let fp_ta = plan
+        .decide(&with_transfer_a, fid, &name, 1000)
+        .key
+        .expect("transfer a");
+    plan.functions.invalidate(fid);
+    let fp_tb = plan
+        .decide(&with_transfer_b, fid, &name, 1000)
+        .key
+        .expect("transfer b");
+    assert_eq!(fp_ta, fp_tb, "carried_transfer span shift must keep fingerprint stable");
 
     // 2. Provider fixture must be rejected (unclassified).
     let mut with_provider = base.clone();
     with_provider
         .provider_tests
         .insert(name.clone(), "fixture".into());
-    deps.clear();
     assert!(
-        plan.fingerprint(&with_provider, fid, &name, 1000, &mut deps)
-            .is_err(),
+        plan.decide(&with_provider, fid, &name, 1000).key.is_none(),
         "provider_tests fixture must force verification"
     );
 
     // 3. Target switch must change the fingerprint.
     let mut other_target = base.clone();
     other_target.target = Some("web".to_owned());
-    deps.clear();
     let fp_target = plan
-        .fingerprint(&other_target, fid, &name, 1000, &mut deps)
+        .decide(&other_target, fid, &name, 1000)
+        .key
         .expect("target fingerprint");
     assert_ne!(fp_base, fp_target, "target switch must change test fingerprint");
 
@@ -289,9 +323,9 @@ test "msg" {
     let mut msg_mod = slime_lower::compile_to_mir("tp_b02", &src_msg).expect("compile msg");
     slime_lower::verify_mir(&mut msg_mod).expect("verify msg");
     plan.functions.invalidate(fid);
-    deps.clear();
     let fp_msg = plan
-        .fingerprint(&msg_mod, fid, &name, 1000, &mut deps)
+        .decide(&msg_mod, fid, &name, 1000)
+        .key
         .expect("msg fingerprint");
     assert_ne!(
         fp_base, fp_msg,
@@ -339,12 +373,26 @@ impl Plan {
         if m.forall_tests.contains_key(name) {
             return Err("property_test");
         }
+        if m.provider_tests.contains_key(name) {
+            return Err("provider_test");
+        }
         if !m.extern_fns.is_empty() {
             return Err("foreign_module");
         }
         let mut h = blake3::Hasher::new();
         h.update(self.context.as_bytes());
         h.update(&max_steps.to_le_bytes());
+        let mut module_inputs = Encoding::default();
+        (
+            &m.target,
+            &m.adapted_slice_elements,
+            m.carried_type_transfer.len(),
+        )
+            .hash(&mut module_inputs);
+        for fact in &m.carried_type_transfer {
+            (&fact.value, fact.certainty, fact.origin).hash(&mut module_inputs);
+        }
+        h.update(blake3::hash(&module_inputs.0).as_bytes());
         // Release expectations live outside the MIR body. Changing only the
         // fixture must invalidate this test even when every callee is reused.
         if let Some(expected) = m.release_tests.get(name) {
@@ -501,6 +549,15 @@ fn classify(f: &slime_mir::Function, module: Option<&Module>) -> Result<Body, &'
     }
     let mut calls = Vec::new();
     let mut body = f.clone();
+    // Hash decoded assertion message strings before erasing spans so message
+    // edits invalidate while comments/line shifts stay cache-stable.
+    if let Some(m) = module {
+        for stmt in body.blocks.iter().flat_map(|b| &b.stmts) {
+            if let Statement::Assert { span, .. } = stmt {
+                m.assertion_messages.get(span).hash(&mut encoded);
+            }
+        }
+    }
     body.erase_source_locations();
     for block in &body.blocks {
         for stmt in &block.stmts {

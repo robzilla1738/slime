@@ -140,6 +140,9 @@ fn decode<'a>(record: &'a [u8], key: &blake3::Hash) -> Option<(&'a [u8], Vec<Was
     let (len, rest) = payload.split_at_checked(8)?;
     let len = usize::try_from(u64::from_le_bytes(len.try_into().ok()?)).ok()?;
     let (meta, module) = rest.split_at_checked(len)?;
+    if !module.starts_with(b"\0asm") {
+        return None;
+    }
     let rows = slime_lsp::json::parse_json(std::str::from_utf8(meta).ok()?).ok()?;
     let symbols = rows
         .as_array()?
@@ -166,12 +169,24 @@ fn restore(
     if !slot.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return Ok(None);
     }
-    let Ok(record) = fs::read(slot) else {
+    let mut read_opts = File::options();
+    read_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        read_opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let mut record = Vec::new();
+    let Ok(mut src) = read_opts.open(slot) else {
         return Ok(None);
     };
+    if io::Read::read_to_end(&mut src, &mut record).is_err() {
+        return Ok(None);
+    }
     let Some((bytes, symbols)) = decode(&record, key) else {
         return Ok(None);
     };
+    let tmp = super::units::unique_tmp_path(path);
     let mut file = File::options();
     #[cfg(unix)]
     {
@@ -179,9 +194,15 @@ fn restore(
         // Match LLD's executable output and respect the current umask.
         file.mode(0o777);
     }
-    file.write(true)
-        .create_new(true)
-        .open(path)?
-        .write_all(bytes)?;
+    let result = (|| {
+        let mut out = file.write(true).create_new(true).open(&tmp)?;
+        out.write_all(bytes)?;
+        drop(out);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result?;
     Ok(Some(symbols))
 }

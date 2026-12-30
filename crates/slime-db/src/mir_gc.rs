@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use slime_mir::{FuncId, Module, Operand, Rvalue, Statement, Terminator};
+use slime_mir::{FuncId, Module};
 
 /// Result of updating specialization reachability after an edit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -234,7 +234,7 @@ impl SpecializationGc {
 
 fn collect_spec_refs(func: &slime_mir::Function, specs: &BTreeSet<FuncId>) -> BTreeSet<FuncId> {
     let mut refs = BTreeSet::new();
-    visit_func_ids(func, |id| {
+    func.visit_func_ids(|id| {
         if specs.contains(&id) {
             refs.insert(id);
         }
@@ -244,143 +244,12 @@ fn collect_spec_refs(func: &slime_mir::Function, specs: &BTreeSet<FuncId>) -> BT
 
 fn func_references_ge(func: &slime_mir::Function, min_id: FuncId) -> bool {
     let mut found = false;
-    visit_func_ids(func, |id| {
+    func.visit_func_ids(|id| {
         if id.index() >= min_id.index() {
             found = true;
         }
     });
     found
-}
-
-fn visit_func_ids(func: &slime_mir::Function, mut f: impl FnMut(FuncId)) {
-    fn operand(op: &Operand, f: &mut impl FnMut(FuncId)) {
-        if let Operand::FuncRef(id) = op {
-            f(*id);
-        }
-    }
-    fn operands(ops: &[Operand], f: &mut impl FnMut(FuncId)) {
-        for op in ops {
-            operand(op, f);
-        }
-    }
-    fn rvalue(rv: &Rvalue, f: &mut impl FnMut(FuncId)) {
-        match rv {
-            Rvalue::Use(op) | Rvalue::UnaryOp { operand: op, .. } | Rvalue::Cast { operand: op, .. } => {
-                operand(op, f);
-            }
-            Rvalue::BinaryOp { lhs, rhs, .. } => {
-                operand(lhs, f);
-                operand(rhs, f);
-            }
-            Rvalue::Aggregate { operands: ops, .. } => operands(ops, f),
-            Rvalue::Subslice { start, end, .. } => {
-                operand(start, f);
-                operand(end, f);
-            }
-            Rvalue::TableNew { capacity: op, .. }
-            | Rvalue::Alloc { count: op, .. }
-            | Rvalue::TableContains { handle: op, .. }
-            | Rvalue::TableInsert { value: op, .. }
-            | Rvalue::TableTryInsert { value: op, .. }
-            | Rvalue::TableGet { handle: op, .. }
-            | Rvalue::TableGetMut { handle: op, .. }
-            | Rvalue::TableGetAt { dense_index: op, .. }
-            | Rvalue::TableHandleAt { dense_index: op, .. }
-            | Rvalue::ColumnsNew { capacity: op, .. }
-            | Rvalue::ColumnsTryPush { value: op, .. }
-            | Rvalue::ColumnsGetAt { index: op, .. } => operand(op, f),
-            Rvalue::Borrow { .. }
-            | Rvalue::EnumTag(_)
-            | Rvalue::StaticBytes(_)
-            | Rvalue::Len(_)
-            | Rvalue::SliceOffset { .. }
-            | Rvalue::ReadGlobal(_)
-            | Rvalue::TableLen { .. }
-            | Rvalue::BufferView { .. }
-            | Rvalue::FreezeBuffer { .. }
-            | Rvalue::ColumnsLen { .. }
-            | Rvalue::ColumnsCap { .. }
-            | Rvalue::ColumnsProject { .. }
-            | Rvalue::ColumnsViewLen { .. }
-            | Rvalue::ColumnsViewField { .. }
-            | Rvalue::TableIntoColumns { .. }
-            | Rvalue::ColumnsIntoTable { .. } => {}
-        }
-    }
-    for block in &func.blocks {
-        for stmt in &block.stmts {
-            match stmt {
-                Statement::Assign { rvalue: rv, .. } => rvalue(rv, &mut f),
-                Statement::WriteGlobal { value, .. }
-                | Statement::TableReserve { additional: value, .. }
-                | Statement::ColumnsReserve { additional: value, .. }
-                | Statement::ColumnsPush { value, .. }
-                | Statement::ColumnsRemove { index: value, .. }
-                | Statement::ColumnsSwapRemove { index: value, .. }
-                | Statement::Assert { cond: value, .. } => operand(value, &mut f),
-                Statement::TableSet { handle, value, .. } => {
-                    operand(handle, &mut f);
-                    operand(value, &mut f);
-                }
-                Statement::TableRemove { handle, .. }
-                | Statement::TableSwapRemove { handle, .. } => operand(handle, &mut f),
-                Statement::TableSetAt { dense_index, value, .. } => {
-                    operand(dense_index, &mut f);
-                    operand(value, &mut f);
-                }
-                Statement::ColumnsSetAt { index, value, .. } => {
-                    operand(index, &mut f);
-                    operand(value, &mut f);
-                }
-                Statement::TableRetainMut { callback, extra_args, .. }
-                | Statement::ColumnsRetainMut { callback, extra_args, .. }
-                | Statement::TableForEachPairMut { callback, extra_args, .. } => {
-                    f(*callback);
-                    operands(extra_args, &mut f);
-                }
-                Statement::ColumnsWithAt { index, callback, extra_args, .. } => {
-                    operand(index, &mut f);
-                    f(*callback);
-                    operands(extra_args, &mut f);
-                }
-                Statement::Swap { .. } => {}
-                Statement::TablePairMut {
-                    callback,
-                    handle_a,
-                    handle_b,
-                    extra_args,
-                    ..
-                } => {
-                    f(*callback);
-                    operand(handle_a, &mut f);
-                    operand(handle_b, &mut f);
-                    operands(extra_args, &mut f);
-                }
-                Statement::CapabilityCall { args, .. } => operands(args, &mut f),
-                Statement::Print { value, .. } => {
-                    if let Some(op) = value {
-                        operand(op, &mut f);
-                    }
-                }
-                Statement::ColumnsClear { .. }
-                | Statement::ColumnsPop { .. }
-                | Statement::Drop { .. }
-                | Statement::StorageLive { .. }
-                | Statement::StorageDead { .. }
-                | Statement::Nop { .. } => {}
-            }
-        }
-        match &block.terminator {
-            Terminator::Branch { cond, .. }
-            | Terminator::SwitchInt { discr: cond, .. }
-            | Terminator::Return { value: cond, .. } => operand(cond, &mut f),
-            Terminator::Call { callee, args, .. } => {
-                operand(callee, &mut f);
-                operands(args, &mut f);
-            }
-            Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
-        }
-    }
 }
 
 #[cfg(test)]

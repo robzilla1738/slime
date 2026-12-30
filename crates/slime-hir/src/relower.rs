@@ -212,7 +212,9 @@ pub fn relower_module(
             match item {
                 HirItem::Fn(id) => return Some(hir.fns.get(id)?.local_ids.start),
                 HirItem::Test(idx) => {
-                    if test_has_locals(&hir.tests[*idx].body) {
+                    if !hir.tests[*idx].params.is_empty()
+                        || test_has_locals(&hir.tests[*idx].body)
+                    {
                         return None;
                     }
                 }
