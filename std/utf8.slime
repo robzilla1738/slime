@@ -933,3 +933,558 @@ test "JSON escapes preserve UTF-8 and reject raw quotes and invalid bytes" {
     assert raw == 4usize && escaped[0] == 92u8 && escaped[1] == 120u8
     assert escaped[2] == 102u8 && escaped[3] == 102u8
 }
+
+// ---------------------------------------------------------------------------
+// Extended Grapheme Cluster segmentation (UAX #29 GB1-GB13 compact tables)
+// Separates bytes, Unicode scalar values, and grapheme clusters explicitly.
+// ---------------------------------------------------------------------------
+
+/// Summary counts separating the three distinct text units over a byte range.
+@copy
+pub struct TextMetrics {
+    pub byte_len: usize,
+    pub scalar_len: usize,
+    pub grapheme_len: usize,
+}
+
+/// Half-open byte span `[byte_start..byte_end]` covering one extended grapheme cluster.
+@copy
+pub struct GraphemeSpan {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub scalar_count: usize,
+}
+
+/// Streaming event emitted by `GraphemeSegmenter`.
+@copy
+pub enum GraphemeEvent {
+    NeedMore,
+    Cluster(GraphemeSpan),
+    Invalid(Utf8Error),
+}
+
+/// Grapheme_Cluster_Break classes for UAX #29 rules GB1-GB13.
+@copy
+pub enum GcbClass {
+    Other,
+    Cr,
+    Lf,
+    Control,
+    Extend,
+    Zwj,
+    RegionalIndicator,
+    Prepend,
+    SpacingMark,
+    HangulL,
+    HangulV,
+    HangulT,
+    HangulLV,
+    HangulLVT,
+    ExtendedPictographic,
+}
+
+@no_alloc
+fn is_gcb_prepend(cp: u32) -> bool {
+    (cp >= 0x0600u32 && cp <= 0x0605u32) ||
+        cp == 0x06ddu32 ||
+        cp == 0x070fu32 ||
+        cp == 0x0890u32 ||
+        cp == 0x0891u32 ||
+        cp == 0x08e2u32 ||
+        cp == 0x0d4eu32 ||
+        cp == 0x110bdu32 ||
+        cp == 0x110cdu32
+}
+
+@no_alloc
+fn is_gcb_control(cp: u32) -> bool {
+    cp <= 0x0009u32 ||
+        cp == 0x000bu32 ||
+        cp == 0x000cu32 ||
+        (cp >= 0x000eu32 && cp <= 0x001fu32) ||
+        (cp >= 0x007fu32 && cp <= 0x009fu32) ||
+        cp == 0x00adu32 ||
+        cp == 0x061cu32 ||
+        cp == 0x180eu32 ||
+        cp == 0x200bu32 ||
+        cp == 0x200eu32 ||
+        cp == 0x200fu32 ||
+        (cp >= 0x2028u32 && cp <= 0x202eu32) ||
+        (cp >= 0x2060u32 && cp <= 0x206fu32) ||
+        cp == 0xfeffu32 ||
+        (cp >= 0xfff0u32 && cp <= 0xfffbu32)
+}
+
+@no_alloc
+fn is_gcb_extend(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036fu32) ||
+        (cp >= 0x0483u32 && cp <= 0x0489u32) ||
+        (cp >= 0x0591u32 && cp <= 0x05bdu32) ||
+        cp == 0x05bfu32 ||
+        cp == 0x05c1u32 ||
+        cp == 0x05c2u32 ||
+        cp == 0x05c4u32 ||
+        cp == 0x05c5u32 ||
+        cp == 0x05c7u32 ||
+        (cp >= 0x0610u32 && cp <= 0x061au32) ||
+        (cp >= 0x064bu32 && cp <= 0x065fu32) ||
+        cp == 0x0670u32 ||
+        (cp >= 0x06d6u32 && cp <= 0x06dcu32) ||
+        (cp >= 0x06dfu32 && cp <= 0x06e4u32) ||
+        cp == 0x06e7u32 ||
+        cp == 0x06e8u32 ||
+        (cp >= 0x06eau32 && cp <= 0x06edu32) ||
+        (cp >= 0x0900u32 && cp <= 0x0902u32) ||
+        cp == 0x093au32 ||
+        cp == 0x093cu32 ||
+        (cp >= 0x0941u32 && cp <= 0x0948u32) ||
+        cp == 0x094du32 ||
+        (cp >= 0x0951u32 && cp <= 0x0957u32) ||
+        cp == 0x0962u32 ||
+        cp == 0x0963u32 ||
+        cp == 0x0981u32 ||
+        cp == 0x09bcu32 ||
+        cp == 0x09c1u32 ||
+        (cp >= 0x09c2u32 && cp <= 0x09c4u32) ||
+        cp == 0x09cdu32 ||
+        cp == 0x0e31u32 ||
+        (cp >= 0x0e34u32 && cp <= 0x0e3au32) ||
+        (cp >= 0x0e47u32 && cp <= 0x0e4eu32) ||
+        (cp >= 0x1ab0u32 && cp <= 0x1affu32) ||
+        (cp >= 0x1dc0u32 && cp <= 0x1dffu32) ||
+        cp == 0x200cu32 ||
+        (cp >= 0x20d0u32 && cp <= 0x20ffu32) ||
+        (cp >= 0x302au32 && cp <= 0x302fu32) ||
+        cp == 0x3099u32 ||
+        cp == 0x309au32 ||
+        (cp >= 0xfe00u32 && cp <= 0xfe0fu32) ||
+        (cp >= 0xfe20u32 && cp <= 0xfe2fu32) ||
+        (cp >= 0x1f3fbu32 && cp <= 0x1f3ffu32) ||
+        (cp >= 0xe0020u32 && cp <= 0xe007fu32) ||
+        (cp >= 0xe0100u32 && cp <= 0xe01efu32)
+}
+
+@no_alloc
+fn is_gcb_spacing_mark(cp: u32) -> bool {
+    cp == 0x0903u32 ||
+        cp == 0x093bu32 ||
+        (cp >= 0x093eu32 && cp <= 0x0940u32) ||
+        (cp >= 0x0949u32 && cp <= 0x094cu32) ||
+        cp == 0x094eu32 ||
+        cp == 0x094fu32 ||
+        cp == 0x0982u32 ||
+        cp == 0x0983u32 ||
+        (cp >= 0x09beu32 && cp <= 0x09c0u32) ||
+        cp == 0x09c7u32 ||
+        cp == 0x09c8u32 ||
+        cp == 0x09cbu32 ||
+        cp == 0x09ccu32 ||
+        cp == 0x0bbeu32 ||
+        cp == 0x0bc0u32 ||
+        (cp >= 0x0bc6u32 && cp <= 0x0bc8u32) ||
+        (cp >= 0x0bcau32 && cp <= 0x0bccu32) ||
+        cp == 0x0d02u32 ||
+        cp == 0x0d03u32 ||
+        (cp >= 0x0d3eu32 && cp <= 0x0d40u32) ||
+        cp == 0x0e33u32 ||
+        cp == 0x0eb3u32 ||
+        (cp >= 0x19b0u32 && cp <= 0x19b4u32) ||
+        cp == 0x19b8u32 ||
+        cp == 0x19b9u32 ||
+        (cp >= 0x19bbu32 && cp <= 0x19c0u32) ||
+        cp == 0x19c8u32 ||
+        cp == 0x19c9u32
+}
+
+@no_alloc
+fn is_gcb_ext_pictographic(cp: u32) -> bool {
+    cp == 0x00a9u32 ||
+        cp == 0x00aeu32 ||
+        cp == 0x203cu32 ||
+        cp == 0x2049u32 ||
+        cp == 0x2122u32 ||
+        cp == 0x2139u32 ||
+        (cp >= 0x2194u32 && cp <= 0x2199u32) ||
+        cp == 0x21a9u32 ||
+        cp == 0x21aau32 ||
+        cp == 0x231au32 ||
+        cp == 0x231bu32 ||
+        cp == 0x2328u32 ||
+        cp == 0x23cfu32 ||
+        (cp >= 0x23e9u32 && cp <= 0x23f3u32) ||
+        (cp >= 0x23f8u32 && cp <= 0x23fau32) ||
+        cp == 0x24c2u32 ||
+        cp == 0x25aau32 ||
+        cp == 0x25abu32 ||
+        cp == 0x25b6u32 ||
+        cp == 0x25c0u32 ||
+        (cp >= 0x25fbu32 && cp <= 0x25feu32) ||
+        (cp >= 0x2600u32 && cp <= 0x27bfu32) ||
+        cp == 0x2934u32 ||
+        cp == 0x2935u32 ||
+        (cp >= 0x2b05u32 && cp <= 0x2b07u32) ||
+        cp == 0x2b1bu32 ||
+        cp == 0x2b1cu32 ||
+        cp == 0x2b50u32 ||
+        cp == 0x2b55u32 ||
+        cp == 0x3030u32 ||
+        cp == 0x303du32 ||
+        cp == 0x3297u32 ||
+        cp == 0x3299u32 ||
+        (cp >= 0x1f000u32 && cp <= 0x1f0ffu32) ||
+        (cp >= 0x1f10du32 && cp <= 0x1f10fu32) ||
+        cp == 0x1f12fu32 ||
+        (cp >= 0x1f16cu32 && cp <= 0x1f171u32) ||
+        cp == 0x1f17eu32 ||
+        cp == 0x1f17fu32 ||
+        cp == 0x1f18eu32 ||
+        (cp >= 0x1f191u32 && cp <= 0x1f19au32) ||
+        (cp >= 0x1f1adu32 && cp <= 0x1f1e5u32) ||
+        (cp >= 0x1f200u32 && cp <= 0x1f2ffu32) ||
+        (cp >= 0x1f300u32 && cp <= 0x1f3fau32) ||
+        (cp >= 0x1f400u32 && cp <= 0x1f6ffu32) ||
+        (cp >= 0x1f780u32 && cp <= 0x1faffu32)
+}
+
+/// Classifies a Unicode scalar value using compact UAX #29 break tables.
+@no_alloc
+pub fn gcb_class(cp: u32) -> GcbClass {
+    if cp == 0x000du32 { return .Cr }
+    if cp == 0x000au32 { return .Lf }
+    if cp == 0x200du32 { return .Zwj }
+    if is_gcb_prepend(cp) { return .Prepend }
+    if is_gcb_control(cp) { return .Control }
+    if cp >= 0x1f1e6u32 && cp <= 0x1f1ffu32 { return .RegionalIndicator }
+    if (cp >= 0x1100u32 && cp <= 0x115fu32) || (cp >= 0xa960u32 && cp <= 0xa97cu32) {
+        return .HangulL
+    }
+    if (cp >= 0x1160u32 && cp <= 0x11a7u32) || (cp >= 0xd7b0u32 && cp <= 0xd7c6u32) {
+        return .HangulV
+    }
+    if (cp >= 0x11a8u32 && cp <= 0x11ffu32) || (cp >= 0xd7cbu32 && cp <= 0xd7fbu32) {
+        return .HangulT
+    }
+    if cp >= 0xac00u32 && cp <= 0xd7a3u32 {
+        if ((cp - 0xac00u32) % 28u32) == 0u32 {
+            return .HangulLV
+        }
+        return .HangulLVT
+    }
+    if is_gcb_extend(cp) { return .Extend }
+    if is_gcb_spacing_mark(cp) { return .SpacingMark }
+    if is_gcb_ext_pictographic(cp) { return .ExtendedPictographic }
+    .Other
+}
+
+@no_alloc
+fn gcb_is_ctrl_break(c: GcbClass) -> bool {
+    match c {
+        .Cr | .Lf | .Control => true,
+        _ => false,
+    }
+}
+
+@no_alloc
+fn gcb_should_break(prev: GcbClass, next: GcbClass, ri_odd: bool, ep_state: u32) -> bool {
+    // GB3: CR x LF
+    if prev == .Cr && next == .Lf { return false }
+    // GB4 / GB5: Control | CR | LF break on both sides
+    if gcb_is_ctrl_break(prev) || gcb_is_ctrl_break(next) { return true }
+    // GB6: L x (L | V | LV | LVT)
+    if prev == .HangulL {
+        match next {
+            .HangulL | .HangulV | .HangulLV | .HangulLVT => return false,
+            _ => {},
+        }
+    }
+    // GB7: (LV | V) x (V | T)
+    if prev == .HangulLV || prev == .HangulV {
+        if next == .HangulV || next == .HangulT { return false }
+    }
+    // GB8: (LVT | T) x T
+    if (prev == .HangulLVT || prev == .HangulT) && next == .HangulT { return false }
+    // GB9: x (Extend | ZWJ)
+    if next == .Extend || next == .Zwj { return false }
+    // GB9a: x SpacingMark
+    if next == .SpacingMark { return false }
+    // GB9b: Prepend x
+    if prev == .Prepend { return false }
+    // GB11: ExtPic Extend* ZWJ x ExtPic
+    if ep_state == 2u32 && next == .ExtendedPictographic { return false }
+    // GB12 / GB13: pair Regional_Indicator symbols
+    if ri_odd && next == .RegionalIndicator { return false }
+    true
+}
+
+/// Incremental, chunk-safe `@no_alloc` UAX #29 extended grapheme cluster segmenter.
+@copy
+pub struct GraphemeSegmenter {
+    dec: Utf8Decoder,
+    scalar_start: usize,
+    has_prev: bool,
+    prev_class: GcbClass,
+    ri_odd: bool,
+    ep_state: u32, // 0 = none, 1 = ExtPic Extend*, 2 = ExtPic Extend* ZWJ
+    cluster_start: usize,
+    cluster_end: usize,
+    cluster_scalars: usize,
+    pub total_scalars: usize,
+}
+
+impl GraphemeSegmenter {
+    @no_alloc
+    pub fn new(policy: Utf8Policy) -> GraphemeSegmenter {
+        GraphemeSegmenter {
+            dec: Utf8Decoder.new(policy),
+            scalar_start: 0usize,
+            has_prev: false,
+            prev_class: .Other,
+            ri_odd: false,
+            ep_state: 0u32,
+            cluster_start: 0usize,
+            cluster_end: 0usize,
+            cluster_scalars: 0usize,
+            total_scalars: 0usize,
+        }
+    }
+
+    @no_alloc
+    pub fn has_pending(self) -> bool {
+        self.dec.has_pending_byte()
+    }
+
+    @no_alloc
+    fn step_scalar(mut self, cp: u32, sc_start: usize, sc_end: usize) -> GraphemeEvent {
+        self.total_scalars += 1usize
+        let nc = gcb_class(cp)
+        if !self.has_prev {
+            self.has_prev = true
+            self.prev_class = nc
+            self.ri_odd = nc == .RegionalIndicator
+            self.ep_state = if nc == .ExtendedPictographic { 1u32 } else { 0u32 }
+            self.cluster_start = sc_start
+            self.cluster_end = sc_end
+            self.cluster_scalars = 1usize
+            return .NeedMore
+        }
+        let brk = gcb_should_break(self.prev_class, nc, self.ri_odd, self.ep_state)
+        if brk {
+            let emitted = GraphemeSpan {
+                byte_start: self.cluster_start,
+                byte_end: self.cluster_end,
+                scalar_count: self.cluster_scalars,
+            }
+            self.cluster_start = sc_start
+            self.cluster_end = sc_end
+            self.cluster_scalars = 1usize
+            self.ri_odd = nc == .RegionalIndicator
+            self.ep_state = if nc == .ExtendedPictographic { 1u32 } else { 0u32 }
+            self.prev_class = nc
+            return .Cluster(emitted)
+        }
+        self.cluster_end = sc_end
+        self.cluster_scalars += 1usize
+        if nc == .RegionalIndicator {
+            self.ri_odd = !self.ri_odd
+        } else {
+            self.ri_odd = false
+        }
+        if self.ep_state == 1u32 && nc == .Extend {
+            self.ep_state = 1u32
+        } else if self.ep_state == 1u32 && nc == .Zwj {
+            self.ep_state = 2u32
+        } else if self.ep_state == 2u32 && nc == .ExtendedPictographic {
+            self.ep_state = 1u32
+        } else if nc == .ExtendedPictographic {
+            self.ep_state = 1u32
+        } else {
+            self.ep_state = 0u32
+        }
+        self.prev_class = nc
+        .NeedMore
+    }
+
+    @no_alloc
+    pub fn feed_byte(mut self, b: u8) -> GraphemeEvent {
+        if !self.dec.is_mid_sequence() {
+            self.scalar_start = self.dec.total_bytes.to_usize()
+        }
+        let step = self.dec.feed_u8(b)
+        match step {
+            .NeedMore => .NeedMore,
+            .Invalid(err) => .Invalid(err),
+            .Codepoint(cp) => {
+                let sc_s = self.scalar_start
+                let sc_e = if self.dec.has_pending_byte() {
+                    self.dec.total_bytes.saturating_sub(1u64).to_usize()
+                } else {
+                    self.dec.total_bytes.to_usize()
+                }
+                self.step_scalar(cp, sc_s, sc_e)
+            },
+        }
+    }
+
+    @no_alloc
+    pub fn drain_pending(mut self) -> GraphemeEvent {
+        if !self.dec.has_pending_byte() {
+            return .NeedMore
+        }
+        if !self.dec.is_mid_sequence() {
+            self.scalar_start = self.dec.total_bytes.saturating_sub(1u64).to_usize()
+        }
+        let step = self.dec.drain_pending()
+        match step {
+            .NeedMore => .NeedMore,
+            .Invalid(err) => .Invalid(err),
+            .Codepoint(cp) => {
+                let sc_s = self.scalar_start
+                let sc_e = if self.dec.has_pending_byte() {
+                    self.dec.total_bytes.saturating_sub(1u64).to_usize()
+                } else {
+                    self.dec.total_bytes.to_usize()
+                }
+                self.step_scalar(cp, sc_s, sc_e)
+            },
+        }
+    }
+
+    /// Flushes any trailing incomplete UTF-8 or the final grapheme cluster at EOF.
+    @no_alloc
+    pub fn finish(mut self) -> GraphemeEvent {
+        match self.dec.finish() {
+            .Invalid(err) => return .Invalid(err),
+            .Codepoint(cp) => {
+                let sc_s = self.scalar_start
+                let sc_e = self.dec.total_bytes.to_usize()
+                let ev = self.step_scalar(cp, sc_s, sc_e)
+                if self.has_prev {
+                    match ev {
+                        .Cluster(_) => return ev,
+                        _ => {},
+                    }
+                }
+            },
+            .NeedMore => {},
+        }
+        if !self.has_prev {
+            return .NeedMore
+        }
+        self.has_prev = false
+        .Cluster(GraphemeSpan {
+            byte_start: self.cluster_start,
+            byte_end: self.cluster_end,
+            scalar_count: self.cluster_scalars,
+        })
+    }
+}
+
+/// Counts extended grapheme clusters in `bytes[start..end]` with strict UTF-8 validation.
+@no_alloc
+pub fn count_graphemes_slice(bytes: [u8], start: usize, end: usize) -> Result<usize, Utf8Error> {
+    let lim = if end > bytes.len() { bytes.len() } else { end }
+    if start >= lim {
+        return Ok(0usize)
+    }
+    let mut seg = GraphemeSegmenter.new(Utf8Policy.Strict)
+    let mut count = 0usize
+    for i in start..lim {
+        let mut ev = seg.feed_byte(bytes[i])
+        loop {
+            match ev {
+                .Cluster(_) => { count += 1usize },
+                .Invalid(err) => return Err(err),
+                .NeedMore => {},
+            }
+            if !seg.has_pending() { break }
+            ev = seg.drain_pending()
+        }
+    }
+    loop {
+        match seg.finish() {
+            .Cluster(_) => { count += 1usize },
+            .Invalid(err) => return Err(err),
+            .NeedMore => break,
+        }
+    }
+    Ok(count)
+}
+
+/// Computes distinct byte, Unicode scalar, and grapheme cluster counts for `bytes[start..end]`.
+@no_alloc
+pub fn text_metrics_slice(bytes: [u8], start: usize, end: usize) -> Result<TextMetrics, Utf8Error> {
+    let lim = if end > bytes.len() { bytes.len() } else { end }
+    if start >= lim {
+        return Ok(TextMetrics { byte_len: 0usize, scalar_len: 0usize, grapheme_len: 0usize })
+    }
+    let mut seg = GraphemeSegmenter.new(Utf8Policy.Strict)
+    let mut graphemes = 0usize
+    for i in start..lim {
+        let mut ev = seg.feed_byte(bytes[i])
+        loop {
+            match ev {
+                .Cluster(_) => { graphemes += 1usize },
+                .Invalid(err) => return Err(err),
+                .NeedMore => {},
+            }
+            if !seg.has_pending() { break }
+            ev = seg.drain_pending()
+        }
+    }
+    loop {
+        match seg.finish() {
+            .Cluster(_) => { graphemes += 1usize },
+            .Invalid(err) => return Err(err),
+            .NeedMore => break,
+        }
+    }
+    Ok(TextMetrics {
+        byte_len: lim - start,
+        scalar_len: seg.total_scalars,
+        grapheme_len: graphemes,
+    })
+}
+
+test "grapheme segmentation separates bytes, scalars, and graphemes across splits" {
+    // "e\u0301🇺🇸👨\u200d👩\u200d👧\u200d👦\r\n"
+    let data = [
+        101u8, 204u8, 129u8,
+        240u8, 159u8, 135u8, 186u8, 240u8, 159u8, 135u8, 184u8,
+        240u8, 159u8, 145u8, 168u8, 226u8, 128u8, 141u8,
+        240u8, 159u8, 145u8, 169u8, 226u8, 128u8, 141u8,
+        240u8, 159u8, 145u8, 167u8, 226u8, 128u8, 141u8,
+        240u8, 159u8, 145u8, 166u8,
+        13u8, 10u8,
+    ]
+    let Ok(m) = text_metrics_slice(data, 0usize, data.len()) else { assert false; return }
+    assert m.byte_len == 38usize
+    assert m.scalar_len == 13usize
+    assert m.grapheme_len == 4usize
+    // Split every single byte boundary and verify identical count.
+    for k in 0usize..(data.len() + 1usize) {
+        let mut seg = GraphemeSegmenter.new(Utf8Policy.Strict)
+        let mut count = 0usize
+        for i in 0usize..k {
+            match seg.feed_byte(data[i]) {
+                .Cluster(_) => { count += 1usize },
+                .Invalid(_) => { assert false },
+                .NeedMore => {},
+            }
+        }
+        for i in k..data.len() {
+            match seg.feed_byte(data[i]) {
+                .Cluster(_) => { count += 1usize },
+                .Invalid(_) => { assert false },
+                .NeedMore => {},
+            }
+        }
+        loop {
+            match seg.finish() {
+                .Cluster(_) => { count += 1usize },
+                .Invalid(_) => { assert false },
+                .NeedMore => break,
+            }
+        }
+        assert count == 4usize && seg.total_scalars == 13usize
+    }
+}

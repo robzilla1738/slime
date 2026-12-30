@@ -1,0 +1,256 @@
+//! Layer 6 (Network/IO) capability-explicit byte readers and writers over
+//! files (`Fs`), TCP sockets (`Net`), bounded byte channels (`Chan`), and
+//! size-bounded growable `Vec<u8>` sinks.
+
+/// Bounded growable byte writer enforcing an explicit `max_bytes` cap.
+pub struct VecWriter {
+    pub buf: Vec<u8>,
+    pub max_bytes: usize,
+}
+
+impl VecWriter {
+    pub fn new(max_bytes: usize) -> VecWriter {
+        VecWriter { buf: Vec.new(), max_bytes }
+    }
+
+    pub fn len(self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn write_all(mut self, src: [u8]) -> Result<usize, IoError> {
+        if self.max_bytes.saturating_sub(self.buf.len()) < src.len() {
+            return Err(IoError.LimitExceeded)
+        }
+        for i in 0usize..src.len() {
+            self.buf.push(src[i])
+        }
+        Ok(src.len())
+    }
+
+    pub fn as_slice(self) -> [u8] from self {
+        self.buf.as_slice()
+    }
+}
+
+/// Capability-gated reader wrapping a rooted `File`.
+pub struct FileReader {
+    file: File,
+    pub total_read: u64,
+}
+
+impl FileReader {
+    pub fn open(path: str) -> Result<FileReader, IoError> uses { Fs } {
+        let f = Fs.open(path, 1u32)?
+        Ok(FileReader { file: f, total_read: 0u64 })
+    }
+
+    pub fn from_file(take file: File) -> FileReader {
+        FileReader { file, total_read: 0u64 }
+    }
+
+    pub fn read_bytes(mut self, mut dst: [u8]) -> Result<usize, IoError> uses { Fs } {
+        let len = dst.len()
+        let n = self.file.read(mut dst[0usize..len])?
+        self.total_read += n.to_u64()
+        Ok(n)
+    }
+
+    pub fn close(take self) -> Result<(), IoError> uses { Fs } {
+        let FileReader { file, total_read: _ } = self
+        file.close()
+    }
+}
+
+/// Capability-gated writer wrapping a rooted `File`.
+pub struct FileWriter {
+    file: File,
+    pub total_written: u64,
+}
+
+impl FileWriter {
+    pub fn create(path: str) -> Result<FileWriter, IoError> uses { Fs } {
+        let f = Fs.open(path, 14u32)?
+        Ok(FileWriter { file: f, total_written: 0u64 })
+    }
+
+    pub fn from_file(take file: File) -> FileWriter {
+        FileWriter { file, total_written: 0u64 }
+    }
+
+    pub fn write_bytes(mut self, src: [u8]) -> Result<usize, IoError> uses { Fs } {
+        let n = self.file.write(src)?
+        self.total_written += n.to_u64()
+        Ok(n)
+    }
+
+    pub fn write_all(mut self, src: [u8]) -> Result<(), IoError> uses { Fs } {
+        let mut pos = 0usize
+        while pos < src.len() {
+            let n = self.file.write(src[pos..src.len()])?
+            if n == 0usize {
+                return Err(IoError.Io)
+            }
+            pos += n
+            self.total_written += n.to_u64()
+        }
+        Ok(())
+    }
+
+    pub fn sync(mut self) -> Result<(), IoError> uses { Fs } {
+        self.file.sync()
+    }
+
+    pub fn close(take self) -> Result<(), IoError> uses { Fs } {
+        let FileWriter { file, total_written: _ } = self
+        file.close()
+    }
+}
+
+/// Capability-gated reader/writer wrapping a `TcpStream` with explicit monotonic deadline.
+pub struct TcpByteStream {
+    stream: TcpStream,
+    pub deadline_ns: u64,
+    pub total_read: u64,
+    pub total_written: u64,
+}
+
+impl TcpByteStream {
+    pub fn new(take stream: TcpStream, deadline_ns: u64) -> TcpByteStream {
+        TcpByteStream { stream, deadline_ns, total_read: 0u64, total_written: 0u64 }
+    }
+
+    pub fn read_bytes(mut self, mut dst: [u8]) -> Result<usize, IoError> uses { Net } {
+        let len = dst.len()
+        let n = self.stream.read(mut dst[0usize..len], self.deadline_ns)?
+        self.total_read += n.to_u64()
+        Ok(n)
+    }
+
+    pub fn write_bytes(mut self, src: [u8]) -> Result<usize, IoError> uses { Net } {
+        let n = self.stream.write(src, self.deadline_ns)?
+        self.total_written += n.to_u64()
+        Ok(n)
+    }
+
+    pub fn write_all(mut self, src: [u8]) -> Result<(), IoError> uses { Net } {
+        let mut pos = 0usize
+        while pos < src.len() {
+            let n = self.stream.write(src[pos..src.len()], self.deadline_ns)?
+            if n == 0usize {
+                return Err(IoError.Io)
+            }
+            pos += n
+            self.total_written += n.to_u64()
+        }
+        Ok(())
+    }
+
+    pub fn shutdown_write(mut self) -> Result<(), IoError> uses { Net } {
+        self.stream.shutdown_write()
+    }
+
+    pub fn close(take self) -> Result<(), IoError> uses { Net } {
+        let TcpByteStream { stream, deadline_ns: _, total_read: _, total_written: _ } = self
+        stream.close()
+    }
+}
+
+/// Bounded byte-chunk channel wrapper (`Chan.bounded<Vec<u8>>`) with leftover
+/// carry buffering so any caller read size receives a lossless continuous byte stream.
+pub struct ChanByteStream {
+    ch: Chan<Vec<u8>>,
+    pub max_chunk_bytes: usize,
+    carry: Vec<u8>,
+    carry_pos: usize,
+    closed: bool,
+    send_closed: bool,
+}
+
+impl ChanByteStream {
+    /// Wraps a caller-owned bounded byte-chunk channel (`Chan.bounded<Vec<u8>>`).
+    /// Note: construct `Chan.bounded` in the caller scope rather than returning a
+    /// freshly allocated `Chan` inside a struct from a helper (known `slime-lower`
+    /// `ChanDrop` tracking gap when moving a local `Chan` into a returned struct).
+    pub fn new(ch: Chan<Vec<u8>>, max_chunk_bytes: usize) -> Result<ChanByteStream, IoError> {
+        if max_chunk_bytes == 0usize {
+            return Err(IoError.InvalidInput)
+        }
+        Ok(ChanByteStream { ch, max_chunk_bytes, carry: Vec.new(), carry_pos: 0usize, closed: false, send_closed: false })
+    }
+    /// Enqueues a copy of `src` as one chunk (must satisfy `<= max_chunk_bytes`).
+    /// Returns `Closed` after `close()` and `WouldBlock` when the bounded channel is full.
+    pub fn try_send(self, src: [u8]) -> Result<usize, IoError> {
+        if self.send_closed {
+            return Err(IoError.Closed)
+        }
+        if src.len() == 0usize {
+            return Ok(0usize)
+        }
+        if src.len() > self.max_chunk_bytes {
+            return Err(IoError.LimitExceeded)
+        }
+        let mut chunk: Vec<u8> = Vec.with_capacity(src.len())
+        for i in 0usize..src.len() {
+            chunk.push(src[i])
+        }
+        if self.ch.send(take chunk) {
+            Ok(src.len())
+        } else {
+            Err(IoError.WouldBlock)
+        }
+    }
+
+    pub fn close(mut self) {
+        self.send_closed = true
+        self.ch.close()
+    }
+
+    /// Reads up to `dst.len()` bytes. Returns `0` only after close and full drain;
+    /// returns `WouldBlock` when open and temporarily empty.
+    pub fn try_recv(mut self, mut dst: [u8]) -> Result<usize, IoError> {
+        if dst.len() == 0usize {
+            return Ok(0usize)
+        }
+        if self.carry_pos >= self.carry.len() {
+            self.carry.clear()
+            self.carry_pos = 0usize
+            if self.closed {
+                return Ok(0usize)
+            }
+            match self.ch.recv_state() {
+                RecvState.Item(chunk) => {
+                    self.carry = chunk
+                }
+                RecvState.Closed => {
+                    self.closed = true
+                    return Ok(0usize)
+                }
+                RecvState.Empty => {
+                    return Err(IoError.WouldBlock)
+                }
+            }
+        }
+        let avail = self.carry.len() - self.carry_pos
+        let take = if dst.len() < avail { dst.len() } else { avail }
+        for i in 0usize..take {
+            dst[i] = self.carry[self.carry_pos + i]
+        }
+        self.carry_pos += take
+        if self.carry_pos == self.carry.len() {
+            self.carry.clear()
+            self.carry_pos = 0usize
+        }
+        Ok(take)
+    }
+}
+
+test "vec writer enforces max_bytes cap" {
+    let mut w = VecWriter.new(4usize)
+    let Ok(n) = w.write_all([1u8, 2u8, 3u8]) else { assert false; return }
+    assert n == 3usize && w.len() == 3usize
+    match w.write_all([4u8, 5u8]) {
+        Err(e) => { assert e == IoError.LimitExceeded },
+        _ => { assert false },
+    }
+    assert w.len() == 3usize
+}
