@@ -1,0 +1,4 @@
+pub fn main() {
+    let s = "hi".to_string()
+    assert s.as_str() == "hi"
+}

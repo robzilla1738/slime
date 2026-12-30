@@ -1,0 +1,7 @@
+(program
+  (fn ticker () -> Int
+    (clock))
+  (pub fn boundary () -> Int
+    (call ticker))
+  (fn probe () -> Int
+    (call boundary)))

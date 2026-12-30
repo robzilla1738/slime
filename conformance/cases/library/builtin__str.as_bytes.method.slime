@@ -1,0 +1,3 @@
+pub fn main() {
+    assert "ab".as_bytes().len() == 2usize
+}

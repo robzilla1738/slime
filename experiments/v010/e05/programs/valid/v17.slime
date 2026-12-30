@@ -1,0 +1,9 @@
+fn main() {
+    let mut o = String.from("alpha beta alpha beta alpha beta")
+    let parts = o.split("zz")
+    let mut pv: Vec<str> = Vec.new()
+    pv.insert(0usize, parts[0])
+    println(pv[0])
+    o.clear()
+    println(o.len())
+}

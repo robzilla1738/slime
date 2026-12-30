@@ -1,0 +1,156 @@
+{
+  "frame": {
+    "frame_id": 5,
+    "generation": 3,
+    "height": 4,
+    "query": {
+      "radius": 1,
+      "x": 10,
+      "y": 10
+    },
+    "raster": {
+      "mode": "cpu_reference",
+      "profile": "exact",
+      "sha256": "17b0761f87b081d5cf10757ccc89f12be355c70e2e29df288b65b30710dcbcd1"
+    },
+    "selected_ids": [
+      7,
+      11
+    ],
+    "state_sha256": "8ff5b3294e862f80efe84cd8e3a1b62ee3c98d705c3b1f37bcdc7a03f2167a23",
+    "tick_seq": 2,
+    "width": 4
+  },
+  "kind": "frame",
+  "name": "h04_frame",
+  "query": {
+    "radius": 1,
+    "x": 10,
+    "y": 10
+  },
+  "raster_sha256": "17b0761f87b081d5cf10757ccc89f12be355c70e2e29df288b65b30710dcbcd1",
+  "reject": [
+    {
+      "code": "LOGICAL_FRAME_MISMATCH",
+      "frame": {
+        "frame_id": 5,
+        "generation": 3,
+        "height": 4,
+        "query": {
+          "radius": 1,
+          "x": 10,
+          "y": 10
+        },
+        "raster": {
+          "mode": "cpu_reference",
+          "profile": "exact",
+          "sha256": "17b0761f87b081d5cf10757ccc89f12be355c70e2e29df288b65b30710dcbcd1"
+        },
+        "selected_ids": [
+          11,
+          7
+        ],
+        "state_sha256": "8ff5b3294e862f80efe84cd8e3a1b62ee3c98d705c3b1f37bcdc7a03f2167a23",
+        "tick_seq": 2,
+        "width": 4
+      }
+    },
+    {
+      "code": "LOGICAL_FRAME_MISMATCH",
+      "frame": {
+        "frame_id": 5,
+        "generation": 3,
+        "height": 4,
+        "query": {
+          "radius": 1,
+          "x": 10,
+          "y": 10
+        },
+        "raster": {
+          "mode": "cpu_reference",
+          "profile": "exact",
+          "sha256": "17b0761f87b081d5cf10757ccc89f12be355c70e2e29df288b65b30710dcbcd1"
+        },
+        "selected_ids": [
+          7,
+          11
+        ],
+        "state_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "tick_seq": 2,
+        "width": 4
+      }
+    },
+    {
+      "code": "RASTER_MISMATCH",
+      "frame": {
+        "frame_id": 5,
+        "generation": 3,
+        "height": 4,
+        "query": {
+          "radius": 1,
+          "x": 10,
+          "y": 10
+        },
+        "raster": {
+          "mode": "cpu_reference",
+          "profile": "exact",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "selected_ids": [
+          7,
+          11
+        ],
+        "state_sha256": "8ff5b3294e862f80efe84cd8e3a1b62ee3c98d705c3b1f37bcdc7a03f2167a23",
+        "tick_seq": 2,
+        "width": 4
+      }
+    },
+    {
+      "code": "UNREGISTERED_TOLERANCE",
+      "frame": {
+        "frame_id": 5,
+        "generation": 3,
+        "height": 4,
+        "query": {
+          "radius": 1,
+          "x": 10,
+          "y": 10
+        },
+        "raster": {
+          "mode": "cpu_reference",
+          "profile": "loose",
+          "sha256": "17b0761f87b081d5cf10757ccc89f12be355c70e2e29df288b65b30710dcbcd1"
+        },
+        "selected_ids": [
+          7,
+          11
+        ],
+        "state_sha256": "8ff5b3294e862f80efe84cd8e3a1b62ee3c98d705c3b1f37bcdc7a03f2167a23",
+        "tick_seq": 2,
+        "width": 4
+      }
+    }
+  ],
+  "snapshot": {
+    "generation": 3,
+    "locations": [
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 11,
+        "version": 1,
+        "x": 11,
+        "y": 10
+      },
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 7,
+        "version": 0,
+        "x": 9,
+        "y": 10
+      }
+    ],
+    "tick_seq": 2
+  }
+}

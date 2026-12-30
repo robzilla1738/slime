@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slime.dev/contracts/v0.1.0/09-diagnostics/schema.json",
+  "title": "slime.diagnostics v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "encoding", "version", "payload"],
+  "properties": {
+    "contract": {"const": "slime.diagnostics"},
+    "encoding": {"const": "json"},
+    "version": {"const": 1},
+    "payload": {"$ref": "#/$defs/payload"}
+  },
+  "$defs": {
+    "span": {
+      "type": "object", "additionalProperties": false,
+      "required": ["start", "end"],
+      "properties": {
+        "start": {"type": "integer", "minimum": 0},
+        "end": {"type": "integer", "minimum": 0}
+      }
+    },
+    "label": {
+      "type": "object", "additionalProperties": false,
+      "required": ["style", "span", "message"],
+      "properties": {
+        "style": {"enum": ["primary", "secondary"]},
+        "span": {"$ref": "#/$defs/span"},
+        "message": {"type": "string", "minLength": 1}
+      }
+    },
+    "suggestion": {
+      "type": "object", "additionalProperties": false,
+      "required": ["message", "span", "replacement", "applicability"],
+      "properties": {
+        "message": {"type": "string", "minLength": 1},
+        "span": {"$ref": "#/$defs/span"},
+        "replacement": {"type": "string"},
+        "applicability": {"enum": ["machine-applicable", "maybe-incorrect", "has-placeholders"]}
+      }
+    },
+    "diagnostic": {
+      "type": "object", "additionalProperties": false,
+      "required": ["code", "severity", "message", "file", "labels"],
+      "properties": {
+        "code": {"type": "string", "pattern": "^E[0-9]{4}$"},
+        "severity": {"enum": ["error", "warning", "note", "help"]},
+        "message": {"type": "string", "minLength": 1},
+        "file": {"type": "string", "minLength": 1},
+        "labels": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/label"}},
+        "suggestion": {"$ref": "#/$defs/suggestion"}
+      }
+    },
+    "file": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "text"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "text": {"type": "string"}
+      }
+    },
+    "payload": {
+      "type": "object", "additionalProperties": false,
+      "required": ["files", "diagnostics"],
+      "properties": {
+        "files": {"type": "array", "items": {"$ref": "#/$defs/file"}},
+        "diagnostics": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}}
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "valid",
+        "count",
+        "codes",
+        "errors",
+        "warnings",
+        "human"
+      ],
+      "properties": {
+        "valid": {
+          "const": true
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "codes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^E[0-9]{4}$"
+          }
+        },
+        "errors": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "warnings": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "human": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

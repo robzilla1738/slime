@@ -1,0 +1,34 @@
+@copy
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+enum Tree {
+    Leaf(i32),
+    Node(Box<Tree>, Box<Tree>),
+}
+
+@copy
+enum Color {
+    Red,
+    Green,
+}
+
+pub fn sum(t: Box<Tree>) -> i32 {
+    match t {
+        Tree.Leaf(v) => v,
+        Tree.Node(l, r) => sum(l) + sum(r),
+    }
+}
+
+test "box recursive enum works" {
+    let t = Box.new(Tree.Node(Box.new(Tree.Leaf(2)), Box.new(Tree.Leaf(3))))
+    assert sum(t) == 5
+}
+
+test "byte char literal is missing" {
+    // Placeholder: b'/' is accepted only if this test parses.
+    let b = 47u8
+    assert b == 47u8
+}

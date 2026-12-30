@@ -1,0 +1,9 @@
+// line comment
+/// doc comment on function
+fn value() -> i32 {
+    /* block /* nested */ comment */
+    42
+}
+pub fn main() {
+    assert value() == 42
+}

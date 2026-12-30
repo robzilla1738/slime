@@ -1,0 +1,8 @@
+fn main() {
+    let o = String.from("alpha alpha alpha alpha alpha")
+    let ls = o.lines()
+    let mut m: Map<i32, String> = Map.new()
+    { let e = m.entry(1).or_insert(o) }
+    m.clear()
+    println(ls[0])
+}

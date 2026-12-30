@@ -1,0 +1,36 @@
+{
+  "schema": "core-slime-h04-bridge-v2",
+  "core_rows": 25,
+  "core_rules": 10,
+  "fixture_errors": [],
+  "h04": {
+    "present": false,
+    "table": "conformance/table.toml",
+    "schema": null,
+    "backends": [],
+    "rows": 0,
+    "feature_rows": 0,
+    "library_rows": 0,
+    "cells": 0,
+    "parse_error": "missing conformance/table.toml",
+    "malformed_rows": [],
+    "mapped_rows": 0,
+    "unmapped_rows": 0,
+    "unmapped_feature_rows": 0,
+    "unmapped_library_rows": 0,
+    "mapped_feature_rows": 0,
+    "mapped_library_rows": 0,
+    "unmapped_feature_sample": [],
+    "unmapped_library_sample": [],
+    "map_errors": [],
+    "stale_map_keys": [],
+    "status": "waiting_for_H04_table",
+    "complete": false
+  },
+  "fixtures_ok": true,
+  "complete": false,
+  "blocking": [
+    "conformance/table.toml is absent on this revision; H04 is not accepted yet"
+  ],
+  "status": "waiting_for_H04"
+}

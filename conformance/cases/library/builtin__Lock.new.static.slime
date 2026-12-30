@@ -1,0 +1,5 @@
+pub fn main() {
+    let lk = Lock.new(10)
+    let v = lk.with(|mut x| { x = x + 1; x.to_i64() })
+    assert v == 11i64
+}

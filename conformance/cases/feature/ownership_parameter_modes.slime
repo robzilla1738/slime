@@ -1,0 +1,11 @@
+struct Boxed { n: i32 }
+fn read(x: Boxed) -> i32 { x.n }
+fn bump(mut x: Boxed) { x.n += 1 }
+fn take_box(take x: Boxed) -> i32 { x.n }
+pub fn main() {
+    let mut b = Boxed { n: 1 }
+    assert read(b) == 1
+    bump(mut b)
+    assert read(b) == 2
+    assert take_box(take b) == 2
+}

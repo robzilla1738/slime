@@ -1,0 +1,4 @@
+pub fn main() {
+    let a: Result<i32, i32> = Ok(9)
+    assert a.ok() == Some(9)
+}

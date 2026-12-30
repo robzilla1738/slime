@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (7isize).to_i16() == 7i16
+}

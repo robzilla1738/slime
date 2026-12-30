@@ -1,0 +1,20 @@
+@copy
+struct Particle { pos: vec2, life: f32 where self >= 0.0 = 1.0 }
+fn parse(s: str) -> Result<i32, str> {
+    match s.parse.<i32>() {
+        Ok(v) => Ok(v),
+        Err(_) => Err("bad"),
+    }
+}
+fn twice(s: str) -> Result<i32, str> {
+    let v = parse(s)?
+    Ok(v * 2)
+}
+pub fn main() {
+    let p = Particle { pos: vec2(0.0f32, 0.0f32) }
+    assert p.life == 1.0f32
+    assert twice("21") == Ok(42i32)
+    assert twice("x") == Err("bad")
+    let o: Option<i32> = None
+    assert o == None && o.is_none()
+}

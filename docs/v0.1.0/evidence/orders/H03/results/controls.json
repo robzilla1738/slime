@@ -1,0 +1,60 @@
+{
+  "command": "controls",
+  "checks": [
+    {
+      "name": "wrong_value_is_rejected",
+      "ok": true
+    },
+    {
+      "name": "missing_trap_is_rejected",
+      "ok": true
+    },
+    {
+      "name": "literal_answer_passes",
+      "ok": true
+    },
+    {
+      "name": "dynamic_use_after_move",
+      "ok": true,
+      "skipped": {
+        "status": "trap",
+        "trap": "UseAfterMove"
+      },
+      "checked": "rejected"
+    },
+    {
+      "name": "dynamic_stale_view",
+      "ok": true,
+      "skipped": {
+        "status": "trap",
+        "trap": "StaleView"
+      },
+      "checked": "rejected"
+    },
+    {
+      "name": "dynamic_move_across_view",
+      "ok": true,
+      "skipped": {
+        "status": "trap",
+        "trap": "StaleView"
+      },
+      "checked": "rejected"
+    },
+    {
+      "name": "dynamic_write_through_shared_view",
+      "ok": true,
+      "skipped": {
+        "status": "trap",
+        "trap": "Exclusivity"
+      },
+      "checked": "rejected"
+    },
+    {
+      "name": "oracle_overflow_control",
+      "ok": true
+    }
+  ],
+  "passed": 8,
+  "failed": 0,
+  "ok": true
+}

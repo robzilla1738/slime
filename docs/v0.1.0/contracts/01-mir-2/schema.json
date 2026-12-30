@@ -1,0 +1,229 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slime.dev/contracts/v0.1.0/01-mir-2/schema.json",
+  "title": "slime.mir v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "encoding", "version", "payload"],
+  "properties": {
+    "contract": {"const": "slime.mir"},
+    "encoding": {"const": "json"},
+    "version": {"const": 2},
+    "payload": {"$ref": "#/$defs/module"}
+  },
+  "$defs": {
+    "type": {
+      "oneOf": [
+        {"enum": ["unit", "bool", "i32", "i64", "u32", "u64", "f32", "f64"]},
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind"],
+          "properties": {
+            "kind": {"enum": ["struct", "enum", "table", "columns", "handle", "func"]},
+            "id": {"type": "integer", "minimum": 0}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "items"],
+          "properties": {"kind": {"const": "tuple"}, "items": {"type": "array", "items": {"$ref": "#/$defs/type"}}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "elem", "len"],
+          "properties": {"kind": {"const": "array"}, "elem": {"$ref": "#/$defs/type"}, "len": {"type": "integer", "minimum": 0}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "elem"],
+          "properties": {"kind": {"const": "columns_view"}, "elem": {"type": "integer", "minimum": 0}, "fields": {"type": "array", "items": {"type": "integer", "minimum": 0}}, "mutable": {"type": "boolean"}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "mutable", "inner"],
+          "properties": {"kind": {"const": "ref"}, "mutable": {"type": "boolean"}, "inner": {"$ref": "#/$defs/type"}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "mutable", "elem"],
+          "properties": {"kind": {"const": "slice"}, "mutable": {"type": "boolean"}, "elem": {"$ref": "#/$defs/type"}}
+        }
+      ]
+    },
+    "span": {
+      "type": "object", "additionalProperties": false,
+      "required": ["file", "start", "end"],
+      "properties": {
+        "file": {"type": "integer", "minimum": 0},
+        "start": {"type": "integer", "minimum": 0},
+        "end": {"type": "integer", "minimum": 0}
+      }
+    },
+    "projection": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "index"],
+          "properties": {"kind": {"enum": ["field", "index", "downcast"]}, "index": {"type": "integer", "minimum": 0}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind"],
+          "properties": {"kind": {"const": "deref"}}
+        }
+      ]
+    },
+    "place": {
+      "type": "object", "additionalProperties": false,
+      "required": ["local", "projections"],
+      "properties": {
+        "local": {"type": "integer", "minimum": 0},
+        "projections": {"type": "array", "items": {"$ref": "#/$defs/projection"}}
+      }
+    },
+    "const": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "unit"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "value"], "properties": {"kind": {"const": "bool"}, "value": {"type": "boolean"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "value"], "properties": {"kind": {"enum": ["i32", "i64", "u32", "u64"]}, "value": {"type": "integer"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "bits"], "properties": {"kind": {"const": "f32"}, "bits": {"type": "string", "pattern": "^0x[0-9a-f]{8}$"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "bits"], "properties": {"kind": {"const": "f64"}, "bits": {"type": "string", "pattern": "^0x[0-9a-f]{16}$"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "bits"], "properties": {"kind": {"const": "vec2"}, "bits": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "string", "pattern": "^0x[0-9a-f]{8}$"}}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "bits"], "properties": {"kind": {"const": "vec3"}, "bits": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "string", "pattern": "^0x[0-9a-f]{8}$"}}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "bits"], "properties": {"kind": {"const": "vec4"}, "bits": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "string", "pattern": "^0x[0-9a-f]{8}$"}}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "bits"], "properties": {"kind": {"const": "mat4"}, "bits": {"type": "array", "minItems": 16, "maxItems": 16, "items": {"type": "string", "pattern": "^0x[0-9a-f]{8}$"}}}}
+      ]
+    },
+    "operand": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["kind", "place"], "properties": {"kind": {"enum": ["copy", "move"]}, "place": {"$ref": "#/$defs/place"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "value"], "properties": {"kind": {"const": "const"}, "value": {"$ref": "#/$defs/const"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "func"], "properties": {"kind": {"const": "func"}, "func": {"type": "integer", "minimum": 0}}}
+      ]
+    },
+    "rvalue": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["kind", "operand"], "properties": {"kind": {"const": "use"}, "operand": {"$ref": "#/$defs/operand"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "op", "lhs", "rhs"], "properties": {"kind": {"const": "binary"}, "op": {"enum": ["add", "sub", "mul", "div", "eq", "lt", "le", "gt", "ge", "and", "or"]}, "lhs": {"$ref": "#/$defs/operand"}, "rhs": {"$ref": "#/$defs/operand"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "op", "operand"], "properties": {"kind": {"const": "unary"}, "op": {"enum": ["neg", "not"]}, "operand": {"$ref": "#/$defs/operand"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "to", "operand"], "properties": {"kind": {"const": "cast"}, "to": {"$ref": "#/$defs/type"}, "operand": {"$ref": "#/$defs/operand"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "mutable", "place"], "properties": {"kind": {"const": "borrow"}, "mutable": {"type": "boolean"}, "place": {"$ref": "#/$defs/place"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "hex"], "properties": {"kind": {"const": "static_bytes"}, "hex": {"type": "string", "pattern": "^([0-9a-f]{2})*$"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "place"], "properties": {"kind": {"const": "len"}, "place": {"$ref": "#/$defs/place"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "global"], "properties": {"kind": {"const": "read_global"}, "global": {"type": "integer", "minimum": 0}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "aggregate", "operands"], "properties": {"kind": {"const": "aggregate"}, "aggregate": {"enum": ["tuple", "array", "struct", "enum"]}, "operands": {"type": "array", "items": {"$ref": "#/$defs/operand"}}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "ty", "count"], "properties": {"kind": {"const": "alloc"}, "ty": {"$ref": "#/$defs/type"}, "count": {"$ref": "#/$defs/operand"}}}
+      ]
+    },
+    "statement": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["kind", "place", "rvalue", "span"], "properties": {"kind": {"const": "assign"}, "place": {"$ref": "#/$defs/place"}, "rvalue": {"$ref": "#/$defs/rvalue"}, "span": {"$ref": "#/$defs/span"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "global", "value", "span"], "properties": {"kind": {"const": "write_global"}, "global": {"type": "integer", "minimum": 0}, "value": {"$ref": "#/$defs/operand"}, "span": {"$ref": "#/$defs/span"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "place", "span"], "properties": {"kind": {"const": "drop"}, "place": {"$ref": "#/$defs/place"}, "span": {"$ref": "#/$defs/span"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "format", "value", "span"], "properties": {"kind": {"const": "print"}, "format": {"enum": ["str", "string", "bool", "signed", "unsigned", "f32", "f64"]}, "value": {"$ref": "#/$defs/operand"}, "span": {"$ref": "#/$defs/span"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "cond", "message", "span"], "properties": {"kind": {"const": "assert"}, "cond": {"$ref": "#/$defs/operand"}, "message": {"type": "string"}, "span": {"$ref": "#/$defs/span"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "span"], "properties": {"kind": {"const": "nop"}, "span": {"$ref": "#/$defs/span"}}}
+      ]
+    },
+    "terminator": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["kind", "target"], "properties": {"kind": {"const": "goto"}, "target": {"type": "integer", "minimum": 0}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "cond", "then_block", "else_block", "span"], "properties": {"kind": {"const": "branch"}, "cond": {"$ref": "#/$defs/operand"}, "then_block": {"type": "integer", "minimum": 0}, "else_block": {"type": "integer", "minimum": 0}, "span": {"$ref": "#/$defs/span"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "callee", "args", "dst", "next", "span"], "properties": {"kind": {"const": "call"}, "callee": {"$ref": "#/$defs/operand"}, "args": {"type": "array", "items": {"$ref": "#/$defs/operand"}}, "dst": {"anyOf": [{"$ref": "#/$defs/place"}, {"type": "null"}]}, "next": {"type": "integer", "minimum": 0}, "span": {"$ref": "#/$defs/span"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "value", "span"], "properties": {"kind": {"const": "return"}, "value": {"$ref": "#/$defs/operand"}, "span": {"$ref": "#/$defs/span"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "code", "span"], "properties": {"kind": {"const": "trap"}, "code": {"enum": ["overflow", "div_zero", "bounds", "generation", "panic", "assert", "oom", "unreachable", "exclusivity", "alignment"]}, "span": {"$ref": "#/$defs/span"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "span"], "properties": {"kind": {"const": "unreachable"}, "span": {"$ref": "#/$defs/span"}}}
+      ]
+    },
+    "local": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "name", "ty"],
+      "properties": {
+        "id": {"type": "integer", "minimum": 0},
+        "name": {"type": "string", "minLength": 1},
+        "ty": {"$ref": "#/$defs/type"}
+      }
+    },
+    "block": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "statements", "terminator"],
+      "properties": {
+        "id": {"type": "integer", "minimum": 0},
+        "statements": {"type": "array", "items": {"$ref": "#/$defs/statement"}},
+        "terminator": {"$ref": "#/$defs/terminator"}
+      }
+    },
+    "func_sig": {
+      "type": "object", "additionalProperties": false,
+      "required": ["params", "ret"],
+      "properties": {
+        "params": {"type": "array", "items": {"$ref": "#/$defs/type"}},
+        "ret": {"$ref": "#/$defs/type"}
+      }
+    },
+    "function": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "sig", "name", "is_pub", "capabilities", "param_count", "locals", "blocks", "entry_block", "ret_ty", "span"],
+      "properties": {
+        "id": {"type": "integer", "minimum": 0},
+        "sig": {"type": "integer", "minimum": 0},
+        "name": {"type": "string", "minLength": 1},
+        "is_pub": {"type": "boolean"},
+        "capabilities": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "param_count": {"type": "integer", "minimum": 0},
+        "locals": {"type": "array", "items": {"$ref": "#/$defs/local"}},
+        "blocks": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/block"}},
+        "entry_block": {"type": "integer", "minimum": 0},
+        "ret_ty": {"$ref": "#/$defs/type"},
+        "span": {"$ref": "#/$defs/span"}
+      }
+    },
+    "module": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "structs", "enums", "func_sigs", "functions", "entry_points"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "structs": {"type": "array", "items": {"type": "object"}},
+        "enums": {"type": "array", "items": {"type": "object"}},
+        "func_sigs": {"type": "array", "items": {"$ref": "#/$defs/func_sig"}},
+        "functions": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/function"}},
+        "entry_points": {"type": "array", "items": {"type": "integer", "minimum": 0}}
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verified",
+        "module",
+        "entry",
+        "signature",
+        "value",
+        "instruction_count"
+      ],
+      "properties": {
+        "verified": {
+          "const": true
+        },
+        "module": {
+          "type": "string",
+          "minLength": 1
+        },
+        "entry": {
+          "type": "string",
+          "minLength": 1
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "instruction_count": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

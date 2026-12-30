@@ -1,0 +1,4 @@
+pub fn main() {
+    assert (6i64).checked_div(2i64).unwrap() == 3i64
+    assert (6i64).checked_div(0i64).is_none()
+}

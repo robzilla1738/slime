@@ -1,0 +1,35 @@
+//! Speed-lab sorting workload: generate `n` pseudorandom u32 values, sort them
+//! ascending with the standard collections sort, and fold a decimal checksum.
+//! Documented growth for this baseline: O(n log n). `n` is the first CLI argument.
+
+use std.collections.sort_unstable
+
+pub fn main() -> i32 uses { Process } {
+    let mut n = 0u32
+    if Process.arg_count() > 1u32 {
+        let b = Process.arg(1u32).as_bytes()
+        let mut k = 0usize
+        while k < b.len() {
+            n = n * 10u32 + (b[k] - 48u8).to_u32()
+            k += 1usize
+        }
+    }
+    let mut values: Vec<u32> = Vec.with_capacity(n.to_usize())
+    let mut state = 2463534242u32
+    let mut i = 0u32
+    while i < n {
+        state = state ^ state.wrapping_shl(13u32)
+        state = state ^ state.wrapping_shr(17u32)
+        state = state ^ state.wrapping_shl(5u32)
+        values.push(state)
+        i = i.wrapping_add(1u32)
+    }
+    sort_unstable(mut values)
+    let mut acc = 0u32
+    let mut j = 0usize
+    while j < values.len() {
+        acc = acc.wrapping_mul(31u32).wrapping_add(values[j])
+        j += 1usize
+    }
+    (acc & 0x7FFFFFFFu32).to_i32()
+}

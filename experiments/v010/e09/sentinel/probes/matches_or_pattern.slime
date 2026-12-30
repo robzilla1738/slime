@@ -1,0 +1,6 @@
+enum E { A, B }
+test "or pattern" {
+    let e = E.A
+    let v = match e { E.A | E.B => 1i32 }
+    assert v == 1
+}

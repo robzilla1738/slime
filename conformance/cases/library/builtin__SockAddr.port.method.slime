@@ -1,0 +1,4 @@
+pub fn main() {
+    let a = SockAddr.loopback(80u32)
+    assert a.port() == 80u32
+}

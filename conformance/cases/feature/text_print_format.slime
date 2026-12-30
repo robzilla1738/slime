@@ -1,0 +1,13 @@
+pub fn main() {
+    print("a")
+    print(1i32)
+    println("")
+    println(true)
+    println(vec2(1.0f32, 2.0f32))
+    let x = 42i32
+    let mut buf = [0u8; 16]
+    match fmt_into(mut buf, "x={x}") {
+        Ok(s) => { assert s == "x=42" }
+        Err(_) => { assert false }
+    }
+}

@@ -1,0 +1,3 @@
+pub fn main() {
+    let _ = mat2.identity()
+}

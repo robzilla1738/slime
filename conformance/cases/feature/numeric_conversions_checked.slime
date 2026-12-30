@@ -1,0 +1,13 @@
+pub fn main() {
+        assert 300u32.wrapping_to_u8() == 44u8
+    assert 300u32.saturating_to_u8() == 255u8
+    assert u8.try_from(300u32) == None
+    assert u8.try_from(255u32) == Some(255u8)
+    assert 1i32.wrapping_add(-2i32) == -1i32
+    assert 1i32.saturating_add(2147483647i32) == 2147483647i32
+    assert 1i32.checked_add(2i32) == Some(3i32)
+    assert f32.from_bits(0x3fc0_0000u32) == 1.5f32
+    assert 1.5f32.to_bits() == 0x3fc0_0000u32
+    assert 255u8.count_ones() == 8u32
+    assert 1u8.rotate_left(1u32) == 2u8
+}

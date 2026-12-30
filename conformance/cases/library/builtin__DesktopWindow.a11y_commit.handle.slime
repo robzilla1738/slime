@@ -1,0 +1,11 @@
+fn run() -> bool uses { Desktop } {
+    let mut w = match Desktop.open("App", 640u32, 480u32) { Ok(v) => v, Err(_) => { return false } }
+    w.a11y_begin()
+    w.a11y_push(1u64, 0u64, 3u32, 0u32, "Save", "", 0.0f32, 0.0f32, 80.0f32, 30.0f32, -1i32, -1i32)
+    assert match w.a11y_commit(1u64) { Ok(_) => true, Err(_) => false }
+    assert match w.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+pub fn main() uses { Desktop } {
+    assert run()
+}

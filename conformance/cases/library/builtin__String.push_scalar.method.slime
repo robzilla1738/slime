@@ -1,0 +1,5 @@
+pub fn main() {
+    let mut s = String.new()
+    assert s.push_scalar(65u32)
+    assert s.as_str() == "A"
+}

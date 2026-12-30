@@ -1,0 +1,12 @@
+(program
+  (fn mk2 () -> Buf
+    (let mut v (buf)
+      (do
+        (push! v 11)
+        (push! v 22)
+        (move v))))
+  (fn probe () -> Int
+    (let v (call mk2)
+      (tasks
+        (spawn (get v 1))
+        (spawn (len v))))))

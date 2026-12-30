@@ -1,0 +1,5 @@
+pub fn main() {
+    let a = [1, 2, 3]
+    let v = a.iter().map(|x| x + 1).collect()
+    assert v.len() == 3usize && v[0] == 2
+}

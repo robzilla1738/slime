@@ -1,0 +1,3 @@
+pub fn main() {
+    assert min(3, 7) == 3
+}

@@ -1,0 +1,3 @@
+fn f(s: String) -> str {
+    s.as_str()
+}

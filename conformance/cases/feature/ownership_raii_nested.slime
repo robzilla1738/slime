@@ -1,0 +1,10 @@
+pub fn main() {
+    let mut rows: Vec<Vec<u32>> = Vec.with_capacity(2usize)
+    let mut a: Vec<u32> = Vec.new()
+    let mut b: Vec<u32> = Vec.new()
+    a.push(11u32)
+    b.push(12u32)
+    rows.push(a)
+    rows.push(b)
+    assert rows.len() == 2usize && rows[0usize][0usize] == 11u32
+}

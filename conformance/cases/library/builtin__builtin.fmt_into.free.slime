@@ -1,0 +1,4 @@
+pub fn main() {
+    let mut buf = [0u8; 16]
+    match fmt_into(mut buf, "hi") { Ok(s) => { assert s == "hi" }, Err(_) => { assert false } }
+}

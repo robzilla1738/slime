@@ -1,0 +1,539 @@
+{
+  "hand": {
+    "push_before_mutation": {
+      "status": "ok",
+      "value": 9,
+      "tags": ["buf"]
+    },
+    "uses_probe_provider": {
+      "status": "ok",
+      "value": 10,
+      "tags": ["effects", "clock"]
+    },
+    "arith": {
+      "status": "ok",
+      "value": 30,
+      "tags": [
+        "arith"
+      ]
+    },
+    "copy_view": {
+      "status": "ok",
+      "value": 16,
+      "tags": [
+        "views",
+        "loans"
+      ]
+    },
+    "effects": {
+      "status": "ok",
+      "value": 15,
+      "tags": [
+        "effects",
+        "clock"
+      ]
+    },
+    "loans_shared": {
+      "status": "ok",
+      "value": 6,
+      "tags": [
+        "views",
+        "loans"
+      ]
+    },
+    "mixed": {
+      "status": "ok",
+      "value": 27,
+      "tags": [
+        "moves",
+        "views",
+        "mviews",
+        "loans",
+        "effects",
+        "tasks"
+      ]
+    },
+    "moves": {
+      "status": "ok",
+      "value": 2,
+      "tags": [
+        "moves",
+        "take_param"
+      ]
+    },
+    "returned_view": {
+      "status": "ok",
+      "value": 43,
+      "tags": [
+        "views",
+        "loans",
+        "returned_view"
+      ]
+    },
+    "tasks_max": {
+      "status": "ok",
+      "value": 15,
+      "tags": [
+        "tasks"
+      ]
+    },
+    "tasks_sum": {
+      "status": "ok",
+      "value": 15,
+      "tags": [
+        "tasks"
+      ]
+    },
+    "tasks_trap": {
+      "status": "trap",
+      "trap": "TaskPanic",
+      "tags": [
+        "tasks",
+        "traps"
+      ]
+    },
+    "tasks_view_capture": {
+      "status": "ok",
+      "value": 25,
+      "tags": [
+        "tasks",
+        "views",
+        "loans"
+      ]
+    },
+    "trap_assert": {
+      "status": "trap",
+      "trap": "AssertFailed",
+      "tags": [
+        "traps"
+      ]
+    },
+    "trap_bounds": {
+      "status": "trap",
+      "trap": "Bounds",
+      "tags": [
+        "traps",
+        "views"
+      ]
+    },
+    "trap_divzero": {
+      "status": "trap",
+      "trap": "DivByZero",
+      "tags": [
+        "traps"
+      ]
+    },
+    "trap_overflow": {
+      "status": "trap",
+      "trap": "Overflow",
+      "tags": [
+        "traps"
+      ]
+    },
+    "views": {
+      "status": "ok",
+      "value": 45,
+      "tags": [
+        "views",
+        "mviews",
+        "loans"
+      ]
+    },
+    "tasks_outer_len": {
+      "status": "ok",
+      "value": 0,
+      "tags": [
+        "tasks",
+        "loans"
+      ]
+    },
+    "tasks_outer_get": {
+      "status": "ok",
+      "value": 24,
+      "tags": [
+        "tasks",
+        "loans"
+      ]
+    },
+    "tasks_outer_view": {
+      "status": "ok",
+      "value": 13,
+      "tags": [
+        "tasks",
+        "views",
+        "loans"
+      ]
+    },
+    "tasks_outer_helper": {
+      "status": "ok",
+      "value": 26,
+      "tags": [
+        "tasks",
+        "loans"
+      ]
+    },
+    "uses_declared_clock": {
+      "status": "ok",
+      "value": 1,
+      "tags": [
+        "effects",
+        "clock"
+      ]
+    },
+    "tasks_outer_mutate": {
+      "status": "ok",
+      "value": 8,
+      "tags": [
+        "tasks",
+        "loans"
+      ]
+    },
+    "mview_then_owner_read": {
+      "status": "ok",
+      "value": 5,
+      "tags": [
+        "mviews",
+        "loans",
+        "views"
+      ]
+    },
+    "read_owner_shared_view": {
+      "status": "ok",
+      "value": 3,
+      "tags": [
+        "views",
+        "loans"
+      ]
+    },
+    "mview_last_use_owner_read": {
+      "status": "ok",
+      "value": 6,
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "owner_read_before_mview": {
+      "status": "ok",
+      "value": 1,
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "mview_len_then_owner_read": {
+      "status": "ok",
+      "value": 2,
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    }
+  },
+  "reject": {
+    "uses_transitive_declared": {
+      "core_codes": ["C0301"],
+      "slime_codes": ["E0315"],
+      "tags": ["effects"]
+    },
+    "uses_empty_declared": {
+      "core_codes": ["C0302"],
+      "slime_codes": ["E0315"],
+      "tags": ["effects"]
+    },
+    "uses_empty_probe": {
+      "core_codes": ["C0302"],
+      "slime_codes": ["E0315"],
+      "tags": ["effects"]
+    },
+    "move_use": {
+      "core_codes": [
+        "C0201"
+      ],
+      "slime_codes": [
+        "E0407"
+      ],
+      "tags": [
+        "moves"
+      ]
+    },
+    "double_move": {
+      "core_codes": [
+        "C0201"
+      ],
+      "slime_codes": [
+        "E0407"
+      ],
+      "tags": [
+        "moves"
+      ]
+    },
+    "borrow_move": {
+      "core_codes": [
+        "C0202"
+      ],
+      "slime_codes": [
+        "E0404",
+        "E0409"
+      ],
+      "tags": [
+        "views",
+        "loans"
+      ]
+    },
+    "mutate_live_view": {
+      "core_codes": [
+        "C0202"
+      ],
+      "slime_codes": [
+        "E0404",
+        "E0409"
+      ],
+      "tags": [
+        "views",
+        "loans"
+      ]
+    },
+    "mview_overlap": {
+      "core_codes": [
+        "C0202"
+      ],
+      "slime_codes": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "not_mutable_call": {
+      "core_codes": [
+        "C0103"
+      ],
+      "slime_codes": [
+        "E0405",
+        "E0406"
+      ],
+      "tags": [
+        "loans"
+      ]
+    },
+    "not_mutable_push": {
+      "core_codes": [
+        "C0103"
+      ],
+      "slime_codes": [
+        "E0405",
+        "E0406"
+      ],
+      "tags": [
+        "loans"
+      ]
+    },
+    "task_move_outer": {
+      "core_codes": [
+        "C0401"
+      ],
+      "slime_codes": [
+        "E0421",
+        "E0409"
+      ],
+      "tags": [
+        "tasks",
+        "loans"
+      ]
+    },
+    "task_mutate_outer": {
+      "core_codes": [
+        "C0401"
+      ],
+      "slime_codes": [
+        "E0421",
+        "E0409"
+      ],
+      "tags": [
+        "tasks",
+        "loans"
+      ]
+    },
+    "tasks_max_zero": {
+      "core_codes": [
+        "C0402"
+      ],
+      "slime_codes": [
+        "E0424"
+      ],
+      "tags": [
+        "tasks"
+      ]
+    },
+    "view_escape": {
+      "core_codes": [
+        "C0203"
+      ],
+      "slime_codes": [
+        "E0409"
+      ],
+      "tags": [
+        "views",
+        "loans"
+      ]
+    },
+    "move_borrowed_param": {
+      "core_codes": [
+        "C0104"
+      ],
+      "slime_codes": [
+        "E_MOVE_OUT_OF_BORROW",
+        "E0407",
+        "E0301"
+      ],
+      "tags": [
+        "moves",
+        "loans"
+      ]
+    },
+    "uses_underdeclared": {
+      "core_codes": [
+        "C0302"
+      ],
+      "slime_codes": [
+        "E0315"
+      ],
+      "tags": [
+        "effects"
+      ]
+    },
+    "read_owner_mview_len": {
+      "core_codes": [
+        "C0202"
+      ],
+      "slime_codes": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "read_owner_mview_get": {
+      "core_codes": [
+        "C0202"
+      ],
+      "slime_codes": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "read_owner_nested_mview": {
+      "core_codes": [
+        "C0202"
+      ],
+      "slime_codes": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "uses_fs_helper": {
+      "core_codes": [
+        "C0303"
+      ],
+      "slime_codes": [
+        "E0315"
+      ],
+      "tags": [
+        "effects"
+      ]
+    },
+    "uses_fs_probe": {
+      "core_codes": [
+        "C0303"
+      ],
+      "slime_codes": [
+        "E0315"
+      ],
+      "tags": [
+        "effects"
+      ]
+    },
+    "uses_fs_private": {
+      "core_codes": [
+        "C0303"
+      ],
+      "slime_codes": [
+        "E0315"
+      ],
+      "tags": [
+        "effects"
+      ]
+    },
+    "read_owner_mview_helper": {
+      "core_codes": [
+        "C0202"
+      ],
+      "slime_codes": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "read_owner_mview_set_index": {
+      "core_codes": [
+        "C0202"
+      ],
+      "slime_codes": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "read_owner_then_mview_len": {
+      "core_codes": [
+        "C0202"
+      ],
+      "slime_codes": [
+        "E0404",
+        "E0409",
+        "E_ALIAS_CONFLICT"
+      ],
+      "tags": [
+        "mviews",
+        "loans"
+      ]
+    },
+    "uses_fs_clock_mix": {
+      "core_codes": [
+        "C0303"
+      ],
+      "slime_codes": [
+        "E0315"
+      ],
+      "tags": [
+        "effects",
+        "unsupported_fs"
+      ]
+    }
+  }
+}

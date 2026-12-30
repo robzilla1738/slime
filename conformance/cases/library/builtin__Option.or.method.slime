@@ -1,0 +1,4 @@
+pub fn main() {
+    let a: Option<i32> = None
+    assert a.or(Some(8)) == Some(8)
+}

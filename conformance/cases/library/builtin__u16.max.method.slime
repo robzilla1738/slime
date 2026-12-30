@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (3u16).max(7u16) == 7u16
+}

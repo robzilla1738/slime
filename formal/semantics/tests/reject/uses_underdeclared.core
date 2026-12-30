@@ -1,0 +1,7 @@
+(program
+  (fn tick () -> Int
+    (clock))
+  (fn helper () -> Int (uses)
+    (call tick))
+  (fn probe () -> Int
+    (call helper)))

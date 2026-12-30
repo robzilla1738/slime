@@ -1,0 +1,1 @@
+pub fn main() uses { Process } { assert Process.arg_count() >= 0u32 }

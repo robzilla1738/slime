@@ -1,0 +1,9 @@
+view struct Token { text: str, span: StrSpan }
+fn make_tok(src: str) -> Token from src {
+    Token { text: src, span: src.span_of(src) }
+}
+pub fn main() {
+    let raw = String.from("hello")
+    let owned = Owned.parse(take raw, |src| make_tok(src))
+    assert owned.view().text == "hello" && owned.view().span.len == 5u32
+}

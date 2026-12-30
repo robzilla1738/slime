@@ -1,0 +1,68 @@
+{
+  "input": {
+    "scope": 1,
+    "max_children": 2,
+    "events": [
+      {"kind": "spawn", "task": 1, "parent": null},
+      {"kind": "spawn", "task": 2, "parent": 1},
+      {"kind": "admit", "task": 1},
+      {"kind": "admit", "task": 2},
+      {"kind": "spawn", "task": 3, "parent": 1},
+      {"kind": "park", "task": 1, "reason": "chan_recv"},
+      {"kind": "chan_send", "task": 2, "chan": 9, "value": 7},
+      {"kind": "wake", "task": 1, "reason": "chan_ready"},
+      {"kind": "chan_recv", "task": 1, "chan": 9, "value": 7},
+      {"kind": "complete", "task": 2, "result": 0},
+      {"kind": "admit", "task": 3},
+      {"kind": "trap", "task": 3, "message": "child failed"},
+      {"kind": "scope_exit", "scope": 1}
+    ]
+  },
+  "expected": {
+    "outcome": "trapped",
+    "live_tasks": 0,
+    "deliveries": 1,
+    "task_states": {"1": "cancelled", "2": "done", "3": "trapped"},
+    "cancelled": [1],
+    "failure_selector": 3
+  },
+  "negative_wire": [
+    {
+      "name": "wrong_recv_value",
+      "patch": [{"path": ["payload", "events", 8, "value"], "value": 8}],
+      "expect_error": "E_TASK_CHANNEL"
+    },
+    {
+      "name": "wrong_send_ticket",
+      "patch": [{"path": ["payload", "events", 6, "ticket"], "value": 2}],
+      "expect_error": "E_TASK_CHANNEL"
+    },
+    {
+      "name": "wake_unparked_task",
+      "patch": [{"path": ["payload", "events", 7, "task"], "value": 3}],
+      "expect_error": "E_TASK_STATE"
+    },
+    {
+      "name": "admission_over_capacity",
+      "patch": [{"path": ["payload", "max_children"], "value": 1}],
+      "expect_error": "E_TASK_CAPACITY"
+    }
+  ],
+  "negative_input": [
+    {
+      "name": "unknown_event_kind",
+      "patch": [{"path": ["events", 0, "kind"], "value": "explode"}],
+      "expect_error": "E_TASK_STRUCTURE"
+    },
+    {
+      "name": "zero_max_children",
+      "patch": [{"path": ["max_children"], "value": 0}],
+      "expect_error": "E_TASK_STRUCTURE"
+    },
+    {
+      "name": "zero_channel",
+      "patch": [{"path": ["events", 6, "chan"], "value": 0}],
+      "expect_error": "E_TASK_STRUCTURE"
+    }
+  ]
+}

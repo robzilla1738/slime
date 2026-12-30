@@ -1,0 +1,17 @@
+@copy
+struct Point { x: f32, y: f32 }
+@export("main")
+pub fn main() -> i32 {
+    let mut pts: Vec<Point> = Vec.new()
+    pts.push(Point { x: 1.0f32, y: 2.0f32 })
+    assert pts[0usize].x == 1.0f32
+    0
+}
+@no_alloc
+@export("conformance_move")
+pub fn move_points(mut pos: [Point], dx: f32) {
+    let n = pos.len()
+    for i in 0usize..n {
+        pos[i].x += dx
+    }
+}

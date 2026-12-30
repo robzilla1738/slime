@@ -1,0 +1,61 @@
+{
+  "schema": "core-slime-h04-bridge-v2",
+  "core_rows": 25,
+  "core_rules": 10,
+  "fixture_errors": [],
+  "h04": {
+    "present": true,
+    "table": "external-snapshot",
+    "schema": "slime-conformance-table/1",
+    "backends": [
+      "vm",
+      "jit",
+      "native",
+      "wasm"
+    ],
+    "rows": 1048,
+    "feature_rows": 70,
+    "library_rows": 978,
+    "cells": 4192,
+    "parse_error": null,
+    "malformed_rows": [],
+    "mapped_rows": 9,
+    "unmapped_rows": 1039,
+    "unmapped_feature_rows": 61,
+    "unmapped_library_rows": 978,
+    "mapped_feature_rows": 9,
+    "mapped_library_rows": 0,
+    "unmapped_feature_sample": [
+      "feature.lex_comments_whitespace",
+      "feature.lex_identifiers_keywords",
+      "feature.lex_integer_literals",
+      "feature.lex_float_literals",
+      "feature.lex_string_char_bool",
+      "feature.lex_operators_precedence",
+      "feature.lex_optional_semicolons",
+      "feature.grammar_items",
+      "feature.grammar_modules_aliases",
+      "feature.types_scalars_math",
+      "feature.types_elementary_math",
+      "feature.types_compound"
+    ],
+    "unmapped_library_sample": [
+      "library.op.1",
+      "library.op.2",
+      "library.op.3",
+      "library.op.4",
+      "library.op.5",
+      "library.op.6"
+    ],
+    "map_errors": [],
+    "stale_map_keys": [],
+    "status": "incomplete_unmapped_rows",
+    "complete": false
+  },
+  "fixtures_ok": true,
+  "complete": false,
+  "blocking": [
+    "1039 H04 rows have no Core Slime mapping (61 features, 978 library rows)"
+  ],
+  "status": "incomplete"
+}

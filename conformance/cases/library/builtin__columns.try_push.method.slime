@@ -1,0 +1,2 @@
+@copy struct Row { v: i32 }
+pub fn main() { let mut c = columns.<Row>.with_capacity(2usize); assert c.try_push(Row { v: 5 }).is_ok() }

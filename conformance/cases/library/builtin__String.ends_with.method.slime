@@ -1,0 +1,4 @@
+pub fn main() {
+    let text = String.from("slime")
+    assert text.ends_with("me")
+}

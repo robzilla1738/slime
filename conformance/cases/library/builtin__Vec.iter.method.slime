@@ -1,0 +1,6 @@
+pub fn main() {
+    let mut v: Vec<i32> = Vec.new()
+    v.push(2)
+    v.push(3)
+    assert v.iter().sum() == 5
+}

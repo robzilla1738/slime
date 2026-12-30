@@ -1,0 +1,8 @@
+(program
+  (fn bump ((mut b Buf)) -> Int
+    (do
+      (push! b 1)
+      (len b)))
+  (fn probe () -> Int
+    (let v (buf)
+      (call bump v))))

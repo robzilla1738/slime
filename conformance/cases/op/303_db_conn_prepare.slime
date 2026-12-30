@@ -1,0 +1,10 @@
+fn run() -> bool uses { Db } {
+    let dl = 18446744073709551615u64
+    let mut conn = match Db.open(":memory:", dl) { Ok(v) => v, Err(_) => { return false } }
+    let setup = match conn.prepare("CREATE TABLE sample(n INTEGER, f REAL, t TEXT, b BLOB, z TEXT)") { Ok(v) => v, Err(_) => { let _ = conn.close(); return false } }
+    assert match setup.exec(dl) { Ok(_) => true, Err(_) => false }
+    assert match setup.finalize() { Ok(_) => true, Err(_) => false }
+    assert match conn.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+pub fn main() uses { Db } { assert run() }

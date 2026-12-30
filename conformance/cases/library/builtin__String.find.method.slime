@@ -1,0 +1,4 @@
+pub fn main() {
+    let text = String.from("slime")
+    assert text.find("im").unwrap() == 2usize
+}

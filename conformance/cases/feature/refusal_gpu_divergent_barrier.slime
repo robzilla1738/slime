@@ -1,0 +1,14 @@
+@gpu(compute)
+@workgroup_size(64)
+fn bad_barrier(
+    @builtin(local_invocation_id) lid: vec3u,
+    @storage(read_write) out: gpu_buf<f32>,
+) {
+    @workgroup_var var tile: [f32; 64]
+    let li = lid.x
+    if li < 32u32 {
+        tile[li] = 1.0f32
+        Gpu.workgroup_barrier()
+    }
+    out[li] = tile[li]
+}

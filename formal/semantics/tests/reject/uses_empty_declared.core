@@ -1,0 +1,4 @@
+(program
+  (pub fn tick () -> Int (uses Clock) 3)
+  (fn outer () -> Int (uses) (call tick))
+  (fn probe () -> Int (call outer)))

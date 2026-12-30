@@ -1,0 +1,4 @@
+pub fn main() {
+    let a: Option<i32> = Some(4)
+    assert a.filter(|x| x > 2) == Some(4)
+}

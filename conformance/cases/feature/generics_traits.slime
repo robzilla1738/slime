@@ -1,0 +1,10 @@
+trait Base { fn base(self) -> i32 }
+@copy
+struct T { n: i32 }
+impl Base for T { fn base(self) -> i32 { self.n + 1 } }
+fn call<X: Base>(x: X) -> i32 { x.base() }
+fn add_two(a: i32, b: i32) -> i32 { a + b }
+pub fn main() {
+    assert call(T { n: 41 }) == 42
+    assert add_two(2, 3) == 5
+}

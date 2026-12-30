@@ -1,0 +1,16 @@
+pub fn main() {
+    let ch: Chan<i32> = Chan.bounded(2usize)
+    assert ch.try_recv() == 0i32
+    assert match ch.recv() { None => true, Some(_) => false }
+    tasks {
+        spawn {
+            assert ch.send(11i32)
+            assert ch.send(42i32)
+            assert !ch.send(73i32)
+        }
+    }
+    ch.close()
+    assert ch.try_recv() == 1i32
+    let value = match ch.recv() { Some(v) => v, None => 0i32 }
+    assert value == 11i32 || value == 42i32
+}
