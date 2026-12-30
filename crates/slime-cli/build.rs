@@ -58,17 +58,6 @@ fn generate_command_registry() {
 /// demand without carrying raw uncompressed copies in `.rodata`.
 fn generate_gzipped_embeds() {
     const EMBEDS: &[(&str, &str)] = &[
-        ("SLIME_STORE_H_GZ", "../../runtime/slime-rt-store/slime_store.h"),
-        ("SLIME_STORE_C_GZ", "../../runtime/slime-rt-store/slime_store.c"),
-        ("SLIME_CAP_DB_C_GZ", "../../runtime/slime-rt-store/slime_cap_db.c"),
-        ("SLIME_IO_H_GZ", "../../runtime/slime-rt-io/slime_io.h"),
-        ("SLIME_IO_V1_H_GZ", "../../runtime/slime-rt-io/slime_io_v1.h"),
-        ("SLIME_NET_V1_C_GZ", "../../runtime/slime-rt-io/slime_net_v1.c"),
-        ("SLIME_CAP_NET_C_GZ", "../../runtime/slime-rt-io/slime_cap_net.c"),
-        ("SLIME_TLS_H_GZ", "../../runtime/slime-rt-tls/slime_tls.h"),
-        ("SLIME_TLS_C_GZ", "../../runtime/slime-rt-tls/slime_tls.c"),
-        ("SLIME_CAP_TLS_C_GZ", "../../runtime/slime-rt-tls/slime_cap_tls.c"),
-        ("SLIME_WIN32_H_GZ", "../../runtime/win32-compat/slime_win32.h"),
         ("SLIME_HOST_MJS_GZ", "../../runtime/slime-rt-web/slime_host.mjs"),
         ("SLIME_WORKLET_MJS_GZ", "../../runtime/slime-rt-web/slime_worklet.mjs"),
         ("SLIME_COMPUTE_MIN_MJS_GZ", "../../runtime/slime-rt-web/slime_compute.min.mjs"),
