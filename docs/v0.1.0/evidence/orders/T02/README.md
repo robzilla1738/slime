@@ -1,7 +1,8 @@
 # T02 · Keep recording fast and complete — Evidence
 
-Branch: `v0.1.0/work/T02-keep-recording-fast-and-complete` (merged `origin/v0.1.0/integration` at `2dd10f38`, incl. `S05` closure, `T07`, `qualify-linux` fixes, and `compiler-size` PR #145)
+Branch: `v0.1.0/work/T02-keep-recording-fast-and-complete` (merged `origin/v0.1.0/integration` at `7d09e3f4`, incl. `Y04`, `S05` closure, `T07`, `qualify-linux` fixes, and `compiler-size` PR #145)
 Implementation commits (newest first):
+- `3a19795c` `fix(t02): advance write_pos with WRAP_MARKER before empty-ring wrap header commit`
 - `41149e68` `fix(t02): latch stop_keep_prefix, track batch first_seq, clean policy check, fix R2 test mode`
 - `dace6565` `fix(t02): resolve all 9 Round 1 blind review defects across ring, policy, redaction, workers, and erasure`
 - `11f34833` `feat(t02): erase recording runtime and keep strip when no recordable effect is used`
@@ -206,6 +207,36 @@ bash tools/check_docs_codeblocks.sh
   # OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)
 cargo clippy --locked --workspace --all-targets -- -D warnings
   # 0 warnings, 0 errors (23.98s)
+```
+
+### 6. Round 3 Review Fix (`3a19795c` + merged `7d09e3f4`)
+
+Fixed the single remaining P0 crash-consistency defect from `#1093` and the optional `parse_policy` reset hygiene:
+
+- **`runtime/slime-rt-record/parts/slime_runtime_record/04_snapshots_frames.inc` (`mm_ring_write_rec`):** when wrap eviction leaves `s_mm_meta_n == 0` with `wskip > 0`, writes `WRAP_MARKER` (`UINT32_MAX` when `wskip >= 4`, else zero bytes) at `phys` and advances `s_mm_wp += wskip; wskip = 0u;` before `mm_write_hdr_raw` + `msync(s_mm_base, 256u, MS_SYNC)`, guaranteeing `read_pos == write_pos` (`<= write_pos`) in the committed header slot.
+- **`runtime/slime-rt-record/parts/slime_runtime_record/03_policy_redaction.inc` (`parse_policy`):** resets `s_mm_backp = -1;` at entry so direct unit callers cannot inherit stale state.
+
+**Round 3 verification results (Linux x86-64 `boat.dev`, sandbox deleted after run):**
+
+```text
+python3 runtime/tools/amalgamate.py --check
+  # runtime amalgamations fresh: 10 files
+core=4126/4126 (budget 8000), full=47096/47120
+
+clang -std=c11 -O2 -Wall -Wextra -Werror -pthread (base & full -DSLIME_RECORD_HEAP=1 -DSLIME_STORE_RECORDING -DSLIME_CAP_DB_ACTIVE)
+  # C_WARN_CHECK_OK (0 warnings both configs)
+
+t02_r3_wrap_adv.c (intercepts MS_SYNC via msync hook: asserts read_pos==write_pos==4096, fseq==0,
+  WRAP=1, COMPLETE=0, drop_ev==1, uncov 1..=1, WRAP_MARKER already at phys=3016;
+  also tests wskip=3 zero-fill and direct parse_policy reset without manual s_mm_backp=-1):
+  # ASan+LSan+UBSan (detect_leaks=1): T02_R3_WRAP_ADV_PASS
+  # TSan:                              T02_R3_WRAP_ADV_PASS
+
+test_slime_record.c (ASan+LSan+UBSan detect_leaks=1 & TSan):
+  # ALL runtime/slime-rt-record tests passed. (2/2)
+
+cargo test --locked -p slime-cli --test t02_recording_e2e
+  # 4 passed; 0 failed (6.62s)
 ```
 
 ## Controls
