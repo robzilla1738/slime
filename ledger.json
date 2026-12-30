@@ -683,22 +683,6 @@
     "docs/v0.1.0/evidence/orders/V02"
    ]
   },
-  "W06": {
-   "agent": "w06-builder",
-   "branch": "v0.1.0/work/W06-keep-secrets-out-of-recordings",
-   "commit": "94182cc52c9086f4439c5c4cfed5c6f71263cbe9",
-   "evidence": "docs/v0.1.0/evidence/orders/W06/README.md",
-   "returned": "PR #160 Round 2 (94182cc5): 17/18 blind adversarial tests passed (all 12 #1226 fixes verified), 1 remaining live panic in scrub_dirty_page_runs (crates/slime-replay/src/privacy/scrub.rs:1505): hardcodes SNAPSHOT_PAGE_SIZE (4096) when writing back scrubbed bytes, panicking on sub-page GpuBufferSnapshot or trailing partial dirty pages (range end index 4096 out of range for slice of length 64).",
-   "since": "2026-12-30T18:51:11Z",
-   "submitted": "2026-12-30T20:12:30Z",
-   "until": "2026-12-31T08:19:19Z",
-   "writes": [
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/privacy",
-    "crates/slime-replay/tests/w06_recording_privacy.rs",
-    "docs/v0.1.0/evidence/orders/W06"
-   ]
-  },
   "X01": {
    "agent": "x01-builder",
    "branch": "v0.1.0/work/X01-run-professional-text-tools-on-real-inpu",
@@ -1005,6 +989,21 @@
   }
  },
  "review": {
+  "W06": {
+   "agent": "w06-builder",
+   "branch": "v0.1.0/work/W06-keep-secrets-out-of-recordings",
+   "commit": "b79ed4dddc0e54980ad5cc4a5ea48b009e610142",
+   "evidence": "docs/v0.1.0/evidence/orders/W06/README.md",
+   "returned": "PR #160 Round 2 (94182cc5): 17/18 blind adversarial tests passed (all 12 #1226 fixes verified), 1 remaining live panic in scrub_dirty_page_runs (crates/slime-replay/src/privacy/scrub.rs:1505): hardcodes SNAPSHOT_PAGE_SIZE (4096) when writing back scrubbed bytes, panicking on sub-page GpuBufferSnapshot or trailing partial dirty pages (range end index 4096 out of range for slice of length 64).",
+   "since": "2026-12-30T18:51:11Z",
+   "submitted": "2026-12-30T20:25:40Z",
+   "writes": [
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/privacy",
+    "crates/slime-replay/tests/w06_recording_privacy.rs",
+    "docs/v0.1.0/evidence/orders/W06"
+   ]
+  },
   "X07": {
    "agent": "x07-builder",
    "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
