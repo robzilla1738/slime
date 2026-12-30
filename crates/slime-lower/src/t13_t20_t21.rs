@@ -280,6 +280,7 @@ impl<'a> MirLowerCtx<'a> {
         else {
             return Operand::Const(ConstValue::Unit);
         };
+        self.embed_sites.insert(span, (raw.clone(), args[0].span));
         // Resolve against the declaring package, including imported modules.
         // Validate again here since assets may change after type checking.
         let base = self.hir.source_roots.get(&args[0].span.file).or(self.embed_root.as_ref());

@@ -417,6 +417,8 @@ pub struct Vm<'m> {
     pub alloc_count: u64,
     pub free_count: u64,
     pub drop_count: u64,
+    pub(crate) max_memory_bytes: u64,
+    pub(crate) reserved_bytes: u64,
     pub(crate) collection_trace: Option<Box<CollectionTrace>>,
     pub(crate) frames: Vec<Frame>,
     pub(crate) literals: LiteralPool,
@@ -473,6 +475,8 @@ impl<'m> Vm<'m> {
             alloc_count: 0,
             free_count: 0,
             drop_count: 0,
+            max_memory_bytes: u64::MAX,
+            reserved_bytes: 0,
             collection_trace: None,
             frames: Vec::new(),
             temp_cells: HashMap::new(),
@@ -506,6 +510,36 @@ impl<'m> Vm<'m> {
             last_trap: None,
             stdout: String::new(),
         }
+    }
+
+    /// Bounds reserved VM allocation bytes (used by compile-time evaluation).
+    pub fn set_max_memory_bytes(&mut self, limit: u64) {
+        self.max_memory_bytes = limit;
+    }
+
+    /// Reserved allocation bytes charged while a memory limit is active.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+
+    #[inline(never)]
+    pub(crate) fn charge_memory(&mut self, bytes: u64, span: Span) -> Result<(), VmError> {
+        if self.max_memory_bytes == u64::MAX || bytes == 0 {
+            return Ok(());
+        }
+        let next = self.reserved_bytes.saturating_add(bytes);
+        if next > self.max_memory_bytes {
+            return Err(self.record_trap(
+                TrapCode::OutOfMemory,
+                TrapOperandKind::None,
+                next,
+                self.max_memory_bytes,
+                "VM memory budget exceeded",
+                span,
+            ));
+        }
+        self.reserved_bytes = next;
+        Ok(())
     }
 
     /// Start tracking collection identity before replay. Enabling twice
@@ -1265,6 +1299,8 @@ impl<'m> Vm<'m> {
                 .ok_or_else(|| VmError::Runtime(format!("invalid global {:?}", gid))),
             Rvalue::Alloc { ty, count } => {
                 let n = as_u32(&self.eval_operand(frame_idx, count, span)?, span)?;
+                let elem_bytes = Self::vm_type_bytes(ty).max(1);
+                self.charge_memory((n as u64).saturating_mul(elem_bytes), span)?;
                 self.alloc_count += 1;
                 let init = if n <= 1 {
                     default_value(self.module, ty)
