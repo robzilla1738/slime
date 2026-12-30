@@ -425,8 +425,9 @@
    "agent": "l05-builder",
    "branch": "v0.1.0/work/L05-unify-errors-and-linear-cleanup",
    "since": "2026-12-30T08:21:35Z",
-   "until": "2026-12-30T20:30:04Z",
+   "until": "2026-12-30T20:30:41Z",
    "writes": [
+    "crates/slime-check/src/checker/items.rs",
     "crates/slime-check/src/exhaust.rs",
     "crates/slime-check/src/linear.rs",
     "crates/slime-check/src/linear_state.rs",
