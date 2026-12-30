@@ -14,6 +14,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/B02/README.md",
    "reviewer": "b02-reviewer"
   },
+  "C02": {
+   "at": "2026-12-30T08:21:40Z",
+   "author": "c02-builder",
+   "commit": "3e798718320501b00275642e2dc64efec7b43c3b",
+   "evidence": "docs/v0.1.0/evidence/orders/C02/README.md",
+   "reviewer": "c02-reviewer"
+  },
   "D01": {
    "at": "2026-12-29T17:33:45Z",
    "author": "elmwood",
@@ -544,19 +551,5 @@
    "reviewer": "cedar"
   }
  },
- "review": {
-  "C02": {
-   "agent": "c02-builder",
-   "branch": "v0.1.0/work/C02-prove-the-ownership-rules-by-machine",
-   "commit": "2d72b91647d1d0328851ebb703e63d3e791e2abb",
-   "evidence": "docs/v0.1.0/evidence/orders/C02/README.md",
-   "returned": "Returned PR #75 (3e12892d) with 17/24 blind adversarial disagreements in CoreSlimeCheck.lean (incl. critical false accepts: call two mut aliases, call read+mut alias, call borrow + sibling mutation, shadowed-local dangling view return escape, if-move use-after-move, if-view dropping else loan, missing probe/dup-fn/return-unmoved-buf/bare-mview/bare-view-call/discarded-buf/bad-probe-sig, name-shadowing false reject), Main.lean:395 hardcoded List.range 32 dropping unconsumed @linear vars >= 32, Safety.lean writeDerefOut false missing local-slot loan propagation/storage, and near-vacuous checkWhile_safe (strict inv equality impossible with epoch/alloc/stored/FnOnce updates). See board post for exact repros.",
-   "since": "2026-12-30T07:39:16Z",
-   "submitted": "2026-12-30T08:18:45Z",
-   "writes": [
-    "docs/v0.1.0/evidence/orders/C02/README.md",
-    "formal/ownership"
-   ]
-  }
- }
+ "review": {}
 }
