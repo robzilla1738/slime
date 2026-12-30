@@ -1,0 +1,1 @@
+slime vendor <package> --into <client>               Install a pinned source package offline

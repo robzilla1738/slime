@@ -19,7 +19,7 @@ use slime_syntax::ast::{ExprKind, Item, ItemKind, Literal};
 use slime_syntax::{parse_with_edition, Edition};
 use slime_diagnostics::{FileId, SourceMap};
 
-use crate::args::{BuildTarget, Command};
+use crate::commands::BuildTarget;
 
 #[derive(Clone, Debug)]
 struct Info {
@@ -199,7 +199,7 @@ fn missing_message(info: &Info, contract: EntryContract) -> String {
         .missing_message(info.pkg_name.as_deref(), &info.display, contract)
 }
 
-fn run_precheck(file: &str, func: Option<&str>) -> Option<Result<i32, String>> {
+pub(crate) fn run_precheck(file: &str, func: Option<&str>) -> Option<Result<i32, String>> {
     if func.is_some() {
         return None;
     }
@@ -209,7 +209,7 @@ fn run_precheck(file: &str, func: Option<&str>) -> Option<Result<i32, String>> {
     Some(Err(missing_message(&facts, EntryContract::Run)))
 }
 
-fn build_precheck(
+pub(crate) fn build_precheck(
     file: &str,
     target: BuildTarget,
     lib: bool,
@@ -247,22 +247,4 @@ pub(crate) fn validate_package_args(args: &crate::package::PackageArgs) -> Resul
         return Ok(());
     };
     Err(missing_message(&facts, contract))
-}
-
-/// Return an early outcome when an entry contract is violated; `None` lets the
-/// command run normally.
-pub(crate) fn precheck(cmd: &Command) -> Option<Result<i32, String>> {
-    match cmd {
-        Command::Run { file, func, .. } => run_precheck(file, func.as_deref()),
-        Command::Build {
-            file,
-            target,
-            lib,
-            window,
-            locked,
-            offline,
-            ..
-        } => build_precheck(file, *target, *lib, *window, *locked, *offline),
-        _ => None,
-    }
 }

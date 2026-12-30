@@ -2,18 +2,22 @@
 lock_version = 1
 toolchain = "slime-0.0.10"
 targets = ["native", "web"]
+interface_version = 1
+type_projection_version = 1
 
 [[package]]
 name = "dispatch"
 version = "0.1.0"
-source = "path:dispatch"
+source = "sha256:6b0354e5027b14fab20c140c70f6436aabdce816b312bf248faa2e7799a161fd"
 sha256 = "6b0354e5027b14fab20c140c70f6436aabdce816b312bf248faa2e7799a161fd"
 dependencies = ["dispatch_score"]
 capabilities = ["Clock", "Console", "Db", "Http", "Net", "Process"]
+origin = "path"
 
 [[package]]
 name = "dispatch_score"
 version = "0.1.0"
-source = "path:dispatch_score"
+source = "sha256:7aec0553c63ec04d565ed86874a5d48bce30e7254fbf4b7fff9d4ed99a8a1f7c"
 sha256 = "7aec0553c63ec04d565ed86874a5d48bce30e7254fbf4b7fff9d4ed99a8a1f7c"
 dependencies = []
+origin = "path"

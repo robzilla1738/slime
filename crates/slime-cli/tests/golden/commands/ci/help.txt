@@ -1,0 +1,1 @@
+slime ci --plan --base REV [--json]                  Report affected jobs and prerequisites in shadow mode

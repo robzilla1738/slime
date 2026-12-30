@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified Slime CI / verification ratchet script (22 gates).
+# Unified Slime CI / verification ratchet script (23 gates).
 # Runs:
 #   1. Host toolchain smoke verification (tools/check_env.sh --verify)
 #   2. Root Rust workspace tests (`cargo test --workspace --no-fail-fast`)
@@ -23,6 +23,7 @@
 #   20. Compiler-verified code blocks in skills/slime/SKILL.md and docs/spec/*.md
 #   21. Exact-commit CI result gate and workflow wiring regression tests
 #   22. Release-mode mixed and repository-wide editor differential tests
+#   23. Runtime contracts, declaration checks, Slime binding freshness and ASan/TSan/UBSan
 set -u
 
 RUNTIME_ONLY=0
@@ -30,7 +31,7 @@ for arg in "$@"; do
   case "$arg" in
     --runtime-only) RUNTIME_ONLY=1 ;;
     -h|--help)
-      sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -391,10 +392,18 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
   done
 fi
 
+run_runtime_contracts_suite() {
+  python3 runtime/contracts/check_contracts.py &&
+    python3 runtime/contracts/test_contracts.py &&
+    python3 runtime/contracts/run_sanitizers.py --selftest &&
+    python3 runtime/contracts/run_sanitizers.py
+}
+
 run_step "runtime-web: self_test.mjs" node runtime/slime-rt-web/self_test.mjs
 run_step "runtime-web: test_app_bundle.mjs" node runtime/slime-rt-web/test_app_bundle.mjs
 run_step "runtime-c: clang/gcc/C++17/tasks/freestanding/ASan+UBSan" run_c_suite
 run_step "runtime-native: clang/gcc/ASan+UBSan/PPM+PNG+WAV/streams" run_native_suite
+run_step "runtime-contracts: contracts + ASan/TSan/UBSan every runtime test" run_runtime_contracts_suite
 run_step "runtime-native-x11: tools/measure_native_ladder.sh" ./tools/measure_native_ladder.sh
 run_step "importer: 32-config bounded failures (compiled order_policy.wasm)" run_importer_compiled_gate
 run_step "editor: tools/validate_editor.mjs" node tools/validate_editor.mjs

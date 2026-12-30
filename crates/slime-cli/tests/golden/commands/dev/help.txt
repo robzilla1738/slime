@@ -1,0 +1,2 @@
+slime dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--json]
+                                                 Live Cranelift hot-swap + Naga shader reload

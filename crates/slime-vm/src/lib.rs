@@ -2,8 +2,15 @@
 #![allow(missing_docs)]
 
 pub mod caps;
+mod calls;
+mod conc;
 pub mod ffi;
+mod gpu;
 pub mod gpu_oracle;
+mod iter;
+mod numeric;
+mod patterns;
+mod text;
 pub mod snapshot;
 mod task_schedule;
 pub use task_schedule::TaskSchedule;

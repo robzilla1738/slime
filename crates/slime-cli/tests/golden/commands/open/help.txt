@@ -1,0 +1,1 @@
+slime open TEST.slimecase [--json]   Inspect recorded order without running code

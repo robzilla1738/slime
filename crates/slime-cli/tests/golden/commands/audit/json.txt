@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "overall_fidelity": "value_logged",
+  "total_symbols": 0,
+  "value_logged_count": 0,
+  "boundary_tainted_count": 0,
+  "trusted_packages": [],
+  "links": []
+}

@@ -2,10 +2,13 @@
 lock_version = 1
 toolchain = "slime-0.0.10"
 targets = ["native", "web"]
+interface_version = 1
+type_projection_version = 1
 
 [[package]]
 name = "lens_core"
 version = "0.1.0"
-source = "path:lens_core"
+source = "sha256:e077f2839d9bb8c4b7b8efa39edad8285d892a4b464d7849ae4c921e6e22078c"
 sha256 = "e077f2839d9bb8c4b7b8efa39edad8285d892a4b464d7849ae4c921e6e22078c"
 dependencies = []
+origin = "path"

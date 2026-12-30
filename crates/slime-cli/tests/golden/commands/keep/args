@@ -1,0 +1,9 @@
+keep
+case.slimerun
+--source
+fixed.slime
+--expect
+u32:0
+--name
+empty-debit
+--json
