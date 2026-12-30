@@ -608,29 +608,6 @@
     "runtime/slime_runtime_contracts.h"
    ]
   },
-  "P02": {
-   "agent": "p02-builder",
-   "branch": "v0.1.0/work/P02-make-packages-safe-to-adopt",
-   "since": "2026-12-30T10:58:13Z",
-   "until": "2026-12-30T22:58:13Z",
-   "writes": [
-    "crates/slime-cli/src/upgrade.rs",
-    "crates/slime-cli/src/v05_cli.rs",
-    "crates/slime-pkg/src/add.rs",
-    "crates/slime-pkg/src/compile.rs",
-    "crates/slime-pkg/src/graph.rs",
-    "crates/slime-pkg/src/hash.rs",
-    "crates/slime-pkg/src/lib.rs",
-    "crates/slime-pkg/src/lockfile.rs",
-    "crates/slime-pkg/src/manifest.rs",
-    "crates/slime-pkg/src/registry.rs",
-    "crates/slime-pkg/src/trust.rs",
-    "crates/slime-pkg/src/upgrade.rs",
-    "crates/slime-pkg/src/vendor.rs",
-    "crates/slime-pkg/tests/p02_safety.rs",
-    "docs/v0.1.0/evidence/orders/P02/README.md"
-   ]
-  },
   "S03": {
    "agent": "s03-builder",
    "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
@@ -708,5 +685,31 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "P02": {
+   "agent": "p02-builder",
+   "branch": "v0.1.0/work/P02-make-packages-safe-to-adopt",
+   "commit": "2f3730521518ccd4dafeea282599ce43bc00a6e5",
+   "evidence": "docs/v0.1.0/evidence/orders/P02/README.md",
+   "since": "2026-12-30T10:58:13Z",
+   "submitted": "2026-12-30T11:14:15Z",
+   "writes": [
+    "crates/slime-cli/src/upgrade.rs",
+    "crates/slime-cli/src/v05_cli.rs",
+    "crates/slime-pkg/src/add.rs",
+    "crates/slime-pkg/src/compile.rs",
+    "crates/slime-pkg/src/graph.rs",
+    "crates/slime-pkg/src/hash.rs",
+    "crates/slime-pkg/src/lib.rs",
+    "crates/slime-pkg/src/lockfile.rs",
+    "crates/slime-pkg/src/manifest.rs",
+    "crates/slime-pkg/src/registry.rs",
+    "crates/slime-pkg/src/trust.rs",
+    "crates/slime-pkg/src/upgrade.rs",
+    "crates/slime-pkg/src/vendor.rs",
+    "crates/slime-pkg/tests/p02_safety.rs",
+    "docs/v0.1.0/evidence/orders/P02/README.md"
+   ]
+  }
+ }
 }
