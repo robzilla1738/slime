@@ -1,0 +1,2 @@
+slime verify [<file|pkg>] [--strict] [--forbid-trusted] [--json]
+                                                 Verify trusted obligations and workspace bans

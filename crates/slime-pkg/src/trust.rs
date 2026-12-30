@@ -726,7 +726,89 @@ pub(crate) fn verify_package_permissions_with_files(
             }
         }
     }
+    enforce_enclosing_workspace_trust_policy(graph, &pkg_extern_counts, &mut diagnostics);
     diagnostics
+}
+
+fn enforce_enclosing_workspace_trust_policy(
+    graph: &PackageGraph,
+    pkg_extern_counts: &BTreeMap<String, usize>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(root_pkg) = graph.packages.get(&graph.root_name) else {
+        return;
+    };
+    let mut forbid_trusted = false;
+    let mut max_trusted: Option<usize> = None;
+    for dir in root_pkg.root.ancestors() {
+        let toml = dir.join("slime.toml");
+        if !toml.is_file() {
+            continue;
+        }
+        let Ok(manifest) = crate::Manifest::load(&toml) else {
+            continue;
+        };
+        if manifest.workspace_forbid_trusted {
+            forbid_trusted = true;
+        }
+        if let Some(cap) = manifest.workspace_max_trusted {
+            max_trusted = Some(max_trusted.map_or(cap, |prev| prev.min(cap)));
+        }
+        if !manifest.workspace_members.is_empty() && manifest.package.is_none() {
+            break;
+        }
+    }
+    if !forbid_trusted && max_trusted.is_none() {
+        return;
+    }
+    let mut trusted_count = 0usize;
+    for pkg_name in &graph.topo_order {
+        let Some(pkg) = graph.packages.get(pkg_name) else {
+            continue;
+        };
+        let meta = pkg.manifest.package.as_ref();
+        let declared_trusted = meta.is_some_and(|m| m.trusted);
+        let links_len = meta.map_or(0, |m| m.links.len());
+        let extern_count = pkg_extern_counts.get(pkg_name).copied().unwrap_or(0);
+        let has_trusted_attr = pkg.source_snapshot().any(|(_, src)| {
+            src.lines().any(|l| {
+                let t = l.trim();
+                t == "@!trusted" || t.starts_with("@!trusted ")
+            })
+        });
+        let has_boundary = declared_trusted
+            || extern_count > 0
+            || pkg.raw_ptr_uses > 0
+            || has_trusted_attr
+            || !pkg.native_inputs.is_empty()
+            || links_len > 0;
+        if !has_boundary {
+            continue;
+        }
+        trusted_count += 1;
+        if forbid_trusted {
+            diagnostics.push(
+                Diagnostic::error(format!(
+                    "package `{pkg_name}` violates `[workspace] forbid_trusted = true` (trusted={declared_trusted}, extern_c={extern_count}, raw_ptrs={}, trusted_attr={has_trusted_attr}, native_inputs={}, links={links_len})",
+                    pkg.raw_ptr_uses,
+                    pkg.native_inputs.len()
+                ))
+                .with_code("E0221")
+                .with_help("remove trusted/foreign code or unset `forbid_trusted` in the workspace slime.toml"),
+            );
+        }
+    }
+    if let Some(cap) = max_trusted {
+        if trusted_count > cap {
+            diagnostics.push(
+                Diagnostic::error(format!(
+                    "trusted package count {trusted_count} exceeds `[workspace] max_trusted = {cap}`"
+                ))
+                .with_code("E0221")
+                .with_help("reduce trusted dependencies or raise `max_trusted` in the workspace slime.toml"),
+            );
+        }
+    }
 }
 
 fn owner_for_symbol(graph: &PackageGraph, sym: &str) -> Option<String> {

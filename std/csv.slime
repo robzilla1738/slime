@@ -611,3 +611,375 @@ test "csv enforces field cap and splits bare CR records when enabled" {
     assert out[5].kind == 2u32 && out[5].record_idx == 2u64
     assert out[6].kind == 3u32
 }
+
+// ---------------------------------------------------------------------------
+// Error locations, RFC 4180 writer, and zero-copy borrowed field cursor (`L10`)
+// ---------------------------------------------------------------------------
+
+/// 0-based byte offset with 1-based line and column (in bytes).
+@copy
+pub struct CsvLocation {
+    pub byte_offset: usize,
+    pub line: usize,
+    pub column: usize,
+}
+
+@no_alloc
+pub fn csv_locate_offset(bytes: [u8], byte_offset: usize) -> CsvLocation {
+    let lim = if byte_offset < bytes.len() { byte_offset } else { bytes.len() }
+    let mut line = 1usize
+    let mut col = 1usize
+    for i in 0usize..lim {
+        if bytes[i] == 10u8 {
+            line += 1usize
+            col = 1usize
+        } else {
+            col += 1usize
+        }
+    }
+    CsvLocation { byte_offset: lim, line, column: col }
+}
+
+/// Writes one RFC 4180 CSV field into `dst[pos..]`, returning the new write offset.
+/// Quotes the field iff it contains the delimiter, `"`, `\r`, or `\n`, doubling `"`.
+@no_alloc
+pub fn write_csv_field(field: [u8], config: CsvConfig, mut dst: [u8], pos: usize) -> Result<usize, CsvError> {
+    if config.delimiter == 34u8 || config.delimiter == 10u8 || config.delimiter == 13u8 {
+        return Err(CsvError { offset: pos, record_idx: 0u64, field_idx: 0u32, kind: .InvalidConfig })
+    }
+    let mut needs_quote = false
+    for i in 0usize..field.len() {
+        let b = field[i]
+        if b == config.delimiter || b == 34u8 || b == 10u8 || b == 13u8 {
+            needs_quote = true
+            break
+        }
+    }
+    let mut p = pos
+    if needs_quote {
+        if p >= dst.len() { return Err(csv_output_error(p, 0u64, 0u32)) }
+        dst[p] = 34u8
+        p += 1usize
+        for i in 0usize..field.len() {
+            let b = field[i]
+            if b == 34u8 {
+                if dst.len().saturating_sub(p) < 2usize { return Err(csv_output_error(p, 0u64, 0u32)) }
+                dst[p] = 34u8
+                dst[p + 1usize] = 34u8
+                p += 2usize
+            } else {
+                if p >= dst.len() { return Err(csv_output_error(p, 0u64, 0u32)) }
+                dst[p] = b
+                p += 1usize
+            }
+        }
+        if p >= dst.len() { return Err(csv_output_error(p, 0u64, 0u32)) }
+        dst[p] = 34u8
+        p += 1usize
+    } else {
+        if dst.len().saturating_sub(p) < field.len() { return Err(csv_output_error(p, 0u64, 0u32)) }
+        for i in 0usize..field.len() {
+            dst[p + i] = field[i]
+        }
+        p += field.len()
+    }
+    Ok(p)
+}
+
+/// Writes a full CSV record of `fields` terminated by LF (or CRLF when `crlf = true`).
+@no_alloc
+pub fn write_csv_record(fields: [str], config: CsvConfig, crlf: bool, mut dst: [u8], pos: usize) -> Result<usize, CsvError> {
+    let mut p = pos
+    for i in 0usize..fields.len() {
+        if i > 0usize {
+            if p >= dst.len() { return Err(csv_output_error(p, 0u64, i.to_u32())) }
+            dst[p] = config.delimiter
+            p += 1usize
+        }
+        p = write_csv_field(fields[i].as_bytes(), config, mut dst, p)?
+    }
+    if crlf {
+        if dst.len().saturating_sub(p) < 2usize { return Err(csv_output_error(p, 0u64, 0u32)) }
+        dst[p] = 13u8
+        dst[p + 1usize] = 10u8
+        p += 2usize
+    } else {
+        if p >= dst.len() { return Err(csv_output_error(p, 0u64, 0u32)) }
+        dst[p] = 10u8
+        p += 1usize
+    }
+    Ok(p)
+}
+
+/// Zero-copy borrowed CSV field pointing into the input buffer `[start..end]`.
+/// When `has_escaped_quote` is `true`, callers must explicitly call `unescape_csv_field`.
+@copy
+pub struct CsvBorrowedField {
+    pub record_idx: u64,
+    pub field_idx: u32,
+    pub start: usize,
+    pub end: usize,
+    pub was_quoted: bool,
+    pub has_escaped_quote: bool,
+    pub record_ended: bool,
+}
+
+/// Zero-copy slice cursor yielding `CsvBorrowedField` spans directly over `str`.
+@copy
+pub struct CsvSliceCursor {
+    pub pos: usize,
+    pub record_idx: u64,
+    pub field_idx: u32,
+    pub config: CsvConfig,
+    rec_start: usize,
+    at_eof_after_delim: bool,
+}
+
+impl CsvSliceCursor {
+    @no_alloc
+    pub fn new(_src: str, config: CsvConfig) -> CsvSliceCursor {
+        CsvSliceCursor {
+            pos: 0usize,
+            record_idx: 0u64,
+            field_idx: 0u32,
+            config,
+            rec_start: 0usize,
+            at_eof_after_delim: false,
+        }
+    }
+
+    @no_alloc
+    pub fn borrow_field(self, src: str, f: CsvBorrowedField) -> Option<str> from src {
+        if f.has_escaped_quote || f.start > f.end || f.end > src.len() {
+            return None
+        }
+        Some(src[f.start..f.end])
+    }
+
+    @no_alloc
+    pub fn next_field(mut self, src: str) -> Result<Option<CsvBorrowedField>, CsvError> {
+        let b = src.as_bytes()
+        let n = b.len()
+        if self.config.delimiter == 34u8 || self.config.delimiter == 10u8 || self.config.delimiter == 13u8 {
+            return Err(CsvError { offset: self.pos, record_idx: self.record_idx, field_idx: self.field_idx, kind: .InvalidConfig })
+        }
+        if self.at_eof_after_delim {
+            self.at_eof_after_delim = false
+            let f = CsvBorrowedField {
+                record_idx: self.record_idx,
+                field_idx: self.field_idx,
+                start: n,
+                end: n,
+                was_quoted: false,
+                has_escaped_quote: false,
+                record_ended: true,
+            }
+            self.record_idx += 1u64
+            self.field_idx = 0u32
+            self.rec_start = n
+            return Ok(Some(f))
+        }
+        if self.pos >= n {
+            return Ok(None)
+        }
+        let rec_idx = self.record_idx
+        let fld_idx = self.field_idx
+        let delim = self.config.delimiter
+        let rec_start = self.rec_start
+        if b[self.pos] == 34u8 {
+            let q_off = self.pos
+            let start = self.pos + 1usize
+            let mut i = start
+            let mut has_esc = false
+            while i < n {
+                if i - start >= self.config.max_field_bytes && b[i] != 34u8 {
+                    return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .FieldTooLarge })
+                }
+                if i - rec_start >= self.config.max_record_bytes {
+                    return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .RecordTooLarge })
+                }
+                if b[i] == 34u8 {
+                    if i + 1usize < n && b[i + 1usize] == 34u8 {
+                        if i - start >= self.config.max_field_bytes {
+                            return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .FieldTooLarge })
+                        }
+                        has_esc = true
+                        i += 2usize
+                    } else {
+                        let end = i
+                        if end - start > self.config.max_field_bytes {
+                            return Err(CsvError { offset: end, record_idx: rec_idx, field_idx: fld_idx, kind: .FieldTooLarge })
+                        }
+                        i += 1usize
+                        if i < n && i - rec_start >= self.config.max_record_bytes && b[i] == delim {
+                            return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .RecordTooLarge })
+                        }
+                        let mut ended = false
+                        if i >= n {
+                            ended = true
+                            self.pos = n
+                        } else if b[i] == delim {
+                            self.pos = i + 1usize
+                            if self.pos == n { self.at_eof_after_delim = true }
+                        } else if b[i] == 10u8 {
+                            self.pos = i + 1usize
+                            ended = true
+                        } else if b[i] == 13u8 {
+                            if i + 1usize < n && b[i + 1usize] == 10u8 {
+                                self.pos = i + 2usize
+                                ended = true
+                            } else if self.config.allow_bare_cr {
+                                self.pos = i + 1usize
+                                ended = true
+                            } else {
+                                return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .InvalidBareCr })
+                            }
+                        } else {
+                            return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .TrailingDataAfterQuote })
+                        }
+                        if ended {
+                            self.record_idx += 1u64
+                            self.field_idx = 0u32
+                            self.rec_start = self.pos
+                        } else {
+                            self.field_idx += 1u32
+                        }
+                        return Ok(Some(CsvBorrowedField {
+                            record_idx: rec_idx,
+                            field_idx: fld_idx,
+                            start,
+                            end,
+                            was_quoted: true,
+                            has_escaped_quote: has_esc,
+                            record_ended: ended,
+                        }))
+                    }
+                } else {
+                    i += 1usize
+                }
+            }
+            return Err(CsvError { offset: q_off, record_idx: rec_idx, field_idx: fld_idx, kind: .UnclosedQuote })
+        }
+        let start = self.pos
+        let mut i = start
+        while i < n {
+            let c = b[i]
+            if i - rec_start >= self.config.max_record_bytes && (c == delim || (c != 10u8 && c != 13u8)) {
+                return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .RecordTooLarge })
+            }
+            if c == 34u8 {
+                return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .QuoteInUnquotedField })
+            }
+            if c == delim {
+                self.pos = i + 1usize
+                if self.pos == n { self.at_eof_after_delim = true }
+                self.field_idx += 1u32
+                return Ok(Some(CsvBorrowedField {
+                    record_idx: rec_idx,
+                    field_idx: fld_idx,
+                    start,
+                    end: i,
+                    was_quoted: false,
+                    has_escaped_quote: false,
+                    record_ended: false,
+                }))
+            }
+            if c == 10u8 {
+                self.pos = i + 1usize
+                self.record_idx += 1u64
+                self.field_idx = 0u32
+                self.rec_start = self.pos
+                return Ok(Some(CsvBorrowedField {
+                    record_idx: rec_idx,
+                    field_idx: fld_idx,
+                    start,
+                    end: i,
+                    was_quoted: false,
+                    has_escaped_quote: false,
+                    record_ended: true,
+                }))
+            }
+            if c == 13u8 {
+                if i + 1usize < n && b[i + 1usize] == 10u8 {
+                    self.pos = i + 2usize
+                } else if self.config.allow_bare_cr {
+                    self.pos = i + 1usize
+                } else {
+                    return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .InvalidBareCr })
+                }
+                self.record_idx += 1u64
+                self.field_idx = 0u32
+                self.rec_start = self.pos
+                return Ok(Some(CsvBorrowedField {
+                    record_idx: rec_idx,
+                    field_idx: fld_idx,
+                    start,
+                    end: i,
+                    was_quoted: false,
+                    has_escaped_quote: false,
+                    record_ended: true,
+                }))
+            }
+            if i - start >= self.config.max_field_bytes {
+                return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .FieldTooLarge })
+            }
+            i += 1usize
+        }
+        self.pos = n
+        self.record_idx += 1u64
+        self.field_idx = 0u32
+        self.rec_start = n
+        Ok(Some(CsvBorrowedField {
+            record_idx: rec_idx,
+            field_idx: fld_idx,
+            start,
+            end: n,
+            was_quoted: false,
+            has_escaped_quote: false,
+            record_ended: true,
+        }))
+    }
+}
+
+/// Explicitly unescapes doubled `""` quotes from a quoted `CsvBorrowedField` into `dst`.
+@no_alloc
+pub fn unescape_csv_field(src: [u8], f: CsvBorrowedField, mut dst: [u8]) -> Result<usize, CsvError> {
+    if f.start > f.end || f.end > src.len() {
+        return Err(CsvError { offset: f.start, record_idx: f.record_idx, field_idx: f.field_idx, kind: .InvalidConfig })
+    }
+    let mut i = f.start
+    let mut out = 0usize
+    while i < f.end {
+        if out >= dst.len() {
+            return Err(csv_output_error(i, f.record_idx, f.field_idx))
+        }
+        let c = src[i]
+        dst[out] = c
+        out += 1usize
+        if c == 34u8 && i + 1usize < f.end && src[i + 1usize] == 34u8 {
+            i += 2usize
+        } else {
+            i += 1usize
+        }
+    }
+    Ok(out)
+}
+
+test "csv writer roundtrips with borrowed cursor and explicit unescape" {
+    let cfg = CsvConfig.rfc4180_default()
+    let mut buf = [0u8; 64]
+    let Ok(p1) = write_csv_field("plain".as_bytes(), cfg, mut buf, 0usize) else { assert false; return }
+    buf[p1] = 44u8
+    let Ok(p2) = write_csv_field("a,\"b\"".as_bytes(), cfg, mut buf, p1 + 1usize) else { assert false; return }
+    assert p1 == 5usize && p2 == 15usize
+    let src = "plain,\"a,\"\"b\"\"\"\n"
+    let mut cur = CsvSliceCursor.new(src, cfg)
+    let Ok(Some(f1)) = cur.next_field(src) else { assert false; return }
+    assert cur.borrow_field(src, f1) == Some("plain") && !f1.record_ended
+    let Ok(Some(f2)) = cur.next_field(src) else { assert false; return }
+    assert f2.was_quoted && f2.has_escaped_quote && f2.record_ended
+    assert cur.borrow_field(src, f2) == None
+    let mut unesc = [0u8; 16]
+    let Ok(un) = unescape_csv_field(src.as_bytes(), f2, mut unesc) else { assert false; return }
+    assert un == 5usize && unesc[2] == 34u8 && unesc[4] == 34u8
+}

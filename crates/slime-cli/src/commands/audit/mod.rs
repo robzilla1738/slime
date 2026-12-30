@@ -11,7 +11,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     options: &[
         OptionSpec { flags: &[r##"--json"##], value: None, help: r##"Emit JSON report"## },
     ],
-    json: JsonSpec::Flag { flag: "--json", schema: "schema_version,overall_fidelity,total_symbols,value_logged_count,boundary_tainted_count,trusted_packages,links" },
+    json: JsonSpec::Flag { flag: "--json", schema: "schema_version,overall_fidelity,trusted_package_count,total_symbols,total_raw_ptr_count,value_logged_count,boundary_tainted_count,trusted_packages,links" },
     agent: Some(AgentToolSpec {
     name: r##"slime_audit"##,
     description: r##"Audit trusted FFI packages, extern "c" symbols, raw pointers, and replay fidelity."##,
