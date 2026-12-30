@@ -196,8 +196,27 @@ impl<'m> Vm<'m> {
                         return Err(VmError::Runtime("expected table".into()));
                     };
                     let dense = live_slot_dense_idx(tbl, slot, span)?;
+                    if tbl.struct_id.is_none() && tbl.columns.len() == 1 {
+                        if let ColumnData::Generic(vals) = &tbl.columns[0] {
+                            return inspect(&vals[dense], row_steps);
+                        }
+                    } else if tbl.struct_id.is_some() {
+                        if let Some((RefStep::Field(f), rest)) = row_steps.split_first() {
+                            if let Some(col) = tbl.columns.get(*f as usize) {
+                                if let ColumnData::Generic(vals) = col {
+                                    return inspect(&vals[dense], rest);
+                                }
+                                let elem = col.get(dense);
+                                let res = inspect(&elem, rest);
+                                dismantle_value(elem);
+                                return res;
+                            }
+                        }
+                    }
                     let row = tbl.read_row(dense);
-                    inspect(&row, row_steps)
+                    let res = inspect(&row, row_steps);
+                    dismantle_value(row);
+                    res
                 })
             }
             RefTarget::ColumnSlice { owner, col_idx, steps } => {
@@ -213,8 +232,13 @@ impl<'m> Vm<'m> {
                     if row_idx >= cols.len as usize {
                         return Err(trap(TrapCode::OutOfBounds, "column index out of bounds", span));
                     }
+                    if let ColumnData::Generic(vals) = &cols.columns[col_idx] {
+                        return inspect(&vals[row_idx], rest);
+                    }
                     let elem = cols.columns[col_idx].get(row_idx);
-                    inspect(&elem, rest)
+                    let res = inspect(&elem, rest);
+                    dismantle_value(elem);
+                    res
                 })
             }
         }

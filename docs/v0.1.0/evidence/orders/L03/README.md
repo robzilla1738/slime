@@ -13,7 +13,9 @@
   - `3b4ff8bc` — Round 1 evidence README
   - `2aba8448` — Round 2: fixed all 8 `#350` review defects and expanded `l03_recursive_structures.rs` from 22 to 30 tests (`50 files changed, +1,095 / -176` vs `3b4ff8bc`)
   - `f379d43b` — clean merge of `origin/v0.1.0/integration` (`Y01` `e21f1bc2`, zero conflicts)
-- **Diff vs `e21f1bc2` (excluding this evidence README):** 95 files changed, `+5,777 / -296` (Round 1 vs `27485e45`: 75 files, `+4,794 / -232`)
+  - `5032b955` — Round 2 evidence README (exact `shop.binary_bytes` checkout-path diagnosis)
+  - Round 3 commit (see `git log -1`) — borrowed `ColumnData::Generic` in VM `inspect_target_dyn` (`crates/slime-vm/src/patterns/places.rs`) and iteratively dismantled fallback temps to fix `match c.get()` stack overflow on deep `Box<Tree>`, plus `round3_vm_match_deep_box_tree_view` (`30 -> 31` tests)
+- **Diff vs `e21f1bc2` (excluding this evidence README):** 95 files changed (Round 3 edits only `crates/slime-vm/src/patterns/places.rs` and `crates/slime-cli/tests/l03_recursive_structures.rs`, both already in the diff)
 - **Dependency / lockfile changes:** None (`Cargo.toml` and `Cargo.lock` untouched)
 - **Safety / policy:** Zero `unsafe`, zero `trusted` in `std/graph.slime` and `bench/l03/*.slime`, zero `unsafe` in `bench/l03/*.rs`, zero `SLIME_PERF_OVERRIDE`
 - **Scorecard rows addressed:** `A01`, `A02`, `A03`, `A04`, `A14`, `A17` (plus inherited Ticket `18`)
@@ -71,6 +73,8 @@
    - **VM deep `Box<Node>` return & match stack overflow:** Non-cloning `Terminator::Return` move when `!popped.is_boundary && !has_lock_guard_at`, `TableInstance::take_row`, and borrowed `Rvalue::EnumTag` (`inspect_target` + `step_ref` instead of deep-cloning via `read_place`). Verified up to `d=20000` `Box<Node>` and `d=5000` mutual `Even`/`Odd` (10,000 nodes) on VM.
    - **Nested `Box.into_inner()` + `mut Box` params:** `materialize_place(..., true, ...)` in `Box::into_inner` (`slime-lower/src/t10.rs`) and `Operand::Move` on auto-borrowed `Box<T>` call args (`slime-lower/src/calls/direct.rs`).
    - **Unhashable `Map`/`Set` without method calls -> `E0301`:** Added `validate_collection_keys_in_ty` on `Map`/`Set` constructors (`slime-check/src/collections.rs`) and `let` type annotations (`slime-check/src/checker/items.rs`).
+8. **Round 3 fix (addressing `#362`):**
+   - `crates/slime-vm/src/patterns/places.rs`: in `inspect_target_dyn`, `RefTarget::TableRow` borrows `&vals[dense]` directly for single-column `ColumnData::Generic` tables (and for `struct_id.is_some()` `RefStep::Field(f)` reads only column `f`, borrowing `Generic` or reading scalar `col.get(dense)` without cloning sibling columns), and `RefTarget::ColumnSlice` borrows `&vals[row_idx]` directly for `ColumnData::Generic`. Fallback owned temps call `dismantle_value`. Fixes VM `match c.get()` stack overflow (`EXIT=134`) at depth `1,500+` on `Box<Tree>` without affecting `slime-llvm` or `slime-cranelift`.
 
 ## Failing Controls & Root Causes Fixed
 
@@ -116,16 +120,17 @@ python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 git diff --check origin/v0.1.0/integration
 ```
 
-Observed (Round 2: `2aba8448` / `f379d43b`):
-- `slime-cli::l03_recursive_structures`: **30/30 passed** on macOS ARM64 (`2aba8448`, `5.31s`; `round2_cross_table_id_isolation_and_map_keys` re-verified `1/1 passed` after moving `@__slime_alloc_table_id` into `runtime/tables.rs`) and **30/30 passed** on Linux x86-64 (`f379d43b`, `bx_8rb2x378`, `5.27s`). Covers all 22 Round 1 tests plus 8 Round 2 regressions (`round2_cross_table_id_isolation_and_map_keys`, `round2_table_remove_non_copy_row_no_uaf`, `round2_shared_get_returns_view_for_non_copy`, `round2_escaping_table_handle_bypasses_rejected_e0409`, `round2_set_tuple_keys_on_all_backends`, `round2_vm_return_deep_box_chain`, `round2_nested_box_into_inner_and_mut_box_params`, `round2_unhashable_map_and_set_without_method_call_rejected_e0301`).
-- Standalone VM deep-chain smoke tests (Round 2): `d=20000` `Box<Node>` return+match+unbox -> `20000 EXIT=0`; mutual `Even`/`Odd` `d=5000` (10,000 nodes) -> `5000 EXIT=0`.
+Observed (Round 2 `2aba8448` / `f379d43b` & Round 3 VM fix):
+- `slime-cli::l03_recursive_structures`: **31/31 passed** on macOS ARM64 (Round 3, `5.07s`, adding `round3_vm_match_deep_box_tree_view` at depth `2,000` for `Box<Tree>` and `Box<Wrap>` across `vm`/`jit`/`native`); **30/30 passed** on Linux x86-64 (Round 2 `f379d43b`, `bx_8rb2x378`, `5.27s`). Covers all 22 Round 1 tests, all 8 Round 2 regressions (`round2_cross_table_id_isolation_and_map_keys`, `round2_table_remove_non_copy_row_no_uaf`, `round2_shared_get_returns_view_for_non_copy`, `round2_escaping_table_handle_bypasses_rejected_e0409`, `round2_set_tuple_keys_on_all_backends`, `round2_vm_return_deep_box_chain`, `round2_nested_box_into_inner_and_mut_box_params`, `round2_unhashable_map_and_set_without_method_call_rejected_e0301`), and `round3_vm_match_deep_box_tree_view`.
+- `slime-vm` (Round 3): **46/46 passed** (`lib` `6/6`, `gpu_oracle` `5/5`, `preflight` `1/1`, `ref_table_model` `2/2`, `s02_parked_waits` `16/16`, `s02_review_adversarial` `10/10`, `task_identity` `1/1`, `vm_tests` `5/5`).
+- Standalone VM deep-chain smoke tests: `d=20000` `Box<Node>` return+match+unbox -> `20000 EXIT=0` (Round 2); mutual `Even`/`Odd` `d=5000` (10,000 nodes) -> `5000 EXIT=0` (Round 2); `d=10000` `Box<Tree>` `match c.get()` -> `9999 EXIT=0` (Round 3).
 - `slime-cli::ticket18_language_gaps`: **8/8 passed** (Round 2).
 - `slime-check --lib`: **23/23 passed**; `h08_module_layout`: **2/2 passed** (Round 2).
 - `slime-lower`: `d01_collections` **23/23 passed**; `t06_collections_parity` **2/2 passed** (incl. 4-backend + ASan/UBSan); `t10_dyn_closures_shared_parity` **3/3 passed** (incl. 4-backend + fused iterator ≤2%) (Round 2).
 - `slime-stdlib`: `module_editions` **2/2**, `source_no_tests` **1/1**, `std_prune_review_scanner` **2/2**, `stdlib_check` **4/4** (includes `std/graph.slime` format roundtrip and bundled test execution), `v05_stdlib` **3/3**, `verify_release_and_replay` **4/4** (Round 2).
 - `slime-llvm`: `codegen_opt` **12/12 passed**; `differential` **15/15 passed** (Round 2).
 - `slime-cranelift`: `differential` **15/15 passed** (Round 2).
-- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings** (`f379d43b`).
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings** (`f379d43b`, Round 2); `cargo clippy --locked -p slime-vm -p slime-cli --all-targets -- -D warnings`: **0 warnings** (Round 3).
 - `bash tools/check_docs_codeblocks.sh`: `OK: verified 92 slime code blocks (check=11, run=44, compile_fail=37, ignore=0, legacy_spec_fragments=0)` (`f379d43b`, after merging `Y01` `docs/book/*.md`).
 - `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`: `Nothing was dropped or reworded since origin/v0.1.0/integration.` (`177 work orders, 45 gates and 28 inherited tickets`, `427 source items traced, none left over`, `56 accepted, 0 in review, 4 active in v0.1.0/ledger at 6305457400ca`).
 - `git diff --check origin/v0.1.0/integration`: clean.
@@ -252,3 +257,4 @@ Confirming directly on macOS ARM64 with the same binary (`target/release/slime`)
 4. **Escaping `Id<T>` coverage:** `check_escaping_table_handle` (`crates/slime-check/src/layout/aliases.rs`) rejects returning `Id<T>` (direct, wrapped in locals/structs/tuples/`Option`, or from method calls on arena-containing structs) unless the exact owning arena local is returned or passed in as a parameter, but does not yet reject general escapes into outer-scope mutable variables across nested blocks.
 5. **Non-`Copy` in-place row edits:** `table.with_mut(id, |mut row| -> R) -> Option<R>` is not yet added; `Copy` rows use `table.set` and `table.pair_mut`.
 6. **Multi-platform / full-scorecard gaps:** Windows x86-64 and Linux ARM64 CI were not run; full `A01`–`A04`/`A14`/`A17` campaigns (e.g. 100k-program fuzzing, 1M audio blocks, F100 100k-line daemon measurements) belong to downstream gate orders.
+7. **Non-blocking review notes (`#362`):** `std/graph.slime` `remove_node` retains removed IDs in `node_ids` and leaves dangling edge references (follow-up candidate for `L09`); `view Item.label == "alive"` equality is pre-existing (`x.label.as_str() == "alive"` works). Linux x86-64 was not re-run for the 2-file Round 3 VM-only fix (Round 2 `f379d43b` passed 30/30 on Linux x86-64).

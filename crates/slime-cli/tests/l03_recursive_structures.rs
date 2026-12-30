@@ -1171,3 +1171,38 @@ pub fn main() {{
         assert_check_fails_with(&format!("r2_unhashable_{name}"), &src, "E0301");
     }
 }
+
+#[test]
+fn round3_vm_match_deep_box_tree_view() {
+    let src = r#"
+enum Tree {
+    Leaf(String),
+    Node(i32, Box<Tree>, Box<Tree>),
+}
+struct Wrap {
+    tag: i32,
+    next: Option<Box<Wrap>>,
+}
+pub fn main() {
+    let mut c = Box.new(Tree.Leaf(String.from("root")))
+    let mut i = 0
+    while i < 2000 {
+        c = Box.new(Tree.Node(i, c, Box.new(Tree.Leaf(String.from("x")))))
+        i += 1
+    }
+    match c.get() {
+        Tree.Node(v, _, _) => println(v)
+        Tree.Leaf(_) => println(-1)
+    }
+
+    let mut w = Box.new(Wrap { tag: 0, next: None })
+    let mut j = 1
+    while j <= 2000 {
+        w = Box.new(Wrap { tag: j, next: Some(w) })
+        j += 1
+    }
+    println(w.get().tag)
+}
+"#;
+    run_backends("r3_vm_match_view_tree", src, &["vm", "jit", "native"], "1999\n2000\n");
+}
