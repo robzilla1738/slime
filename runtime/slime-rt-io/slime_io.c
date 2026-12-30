@@ -674,6 +674,7 @@ typedef struct os_iocp_watch_t {
     SOCKET sock;
     uint64_t user_tag;
     uint32_t events;
+    int iocp_bound;
     int pending_iocp;
     int cancelled;
     struct os_iocp_watch_t *next;
@@ -707,7 +708,9 @@ static uint64_t os_monotonic_raw_ns(void) {
     if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&counter);
     if (freq.QuadPart <= 0) return 0;
-    return (uint64_t)(((double)counter.QuadPart * 1000000000.0) / (double)freq.QuadPart);
+    uint64_t q = (uint64_t)counter.QuadPart;
+    uint64_t f = (uint64_t)freq.QuadPart;
+    return (q / f) * 1000000000ULL + ((q % f) * 1000000000ULL) / f;
 }
 
 static slime_io_err_t map_win_err(DWORD e) {
@@ -1038,34 +1041,45 @@ static slime_io_err_t os_net_dns_resolve(void *ctx, const char *host, uint8_t ou
 static slime_io_err_t os_reactor_watch_fd(void *ctx, uint64_t handle, uint32_t events, uint64_t user_tag) {
     os_ctx_t *o = (os_ctx_t *)ctx;
     SOCKET s = (SOCKET)(uintptr_t)handle;
+    os_iocp_watch_t *existing = NULL;
+    for (os_iocp_watch_t *cur = o->watches; cur; cur = cur->next) {
+        if (cur->sock == s && !cur->cancelled) { existing = cur; break; }
+    }
+    int bound_to_iocp = 1;
     if (CreateIoCompletionPort((HANDLE)s, o->iocp, (ULONG_PTR)user_tag, 0) == NULL) {
         DWORD e = GetLastError();
         if (e != ERROR_INVALID_PARAMETER) return map_win_err(e);
+        if (!existing || !existing->iocp_bound) bound_to_iocp = 0;
     }
-    os_iocp_watch_t *w = (os_iocp_watch_t *)calloc(1, sizeof(*w));
+    os_iocp_watch_t *w = existing ? existing : (os_iocp_watch_t *)calloc(1, sizeof(*w));
     if (!w) return SLIME_IO_ERR_OTHER;
     w->sock = s;
     w->user_tag = user_tag;
     w->events = events;
+    w->iocp_bound = bound_to_iocp;
+    if (!existing) {
+        w->next = o->watches;
+        o->watches = w;
+    }
     int listening = 0;
     int optlen = (int)sizeof(listening);
-    if ((events & SLIME_EV_READ) && !(events & SLIME_EV_WRITE) &&
+    if (bound_to_iocp && !w->pending_iocp &&
+        (events & SLIME_EV_READ) && !(events & SLIME_EV_WRITE) &&
         getsockopt(s, SOL_SOCKET, SO_ACCEPTCONN, (char *)&listening, &optlen) == 0 && listening == 0) {
+        memset(&w->ov, 0, sizeof(w->ov));
         WSABUF empty = { 0, NULL };
         DWORD flags = 0, got = 0;
         int wrc = WSARecv(s, &empty, 1, &got, &flags, &w->ov, NULL);
         if (wrc == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
             DWORD e = (DWORD)WSAGetLastError();
-            free(w);
+            if (!existing) {
+                o->watches = w->next;
+                free(w);
+            }
             return map_win_err(e);
         }
         w->pending_iocp = 1;
-        w->next = o->watches;
-        o->watches = w;
-        return SLIME_IO_OK;
     }
-    w->next = o->watches;
-    o->watches = w;
     return SLIME_IO_OK;
 }
 
@@ -1089,7 +1103,12 @@ static slime_io_err_t os_reactor_poll(void *ctx, uint64_t timeout_ms, slime_reac
     os_ctx_t *o = (os_ctx_t *)ctx;
     *out_count = 0;
     if (max_events == 0) return SLIME_IO_OK;
-    uint64_t deadline = (timeout_ms == UINT64_MAX) ? UINT64_MAX : os_clock_now_ns(ctx) + timeout_ms * 1000000ULL;
+    uint64_t deadline = UINT64_MAX;
+    if (timeout_ms != UINT64_MAX && timeout_ms <= UINT64_MAX / 1000000ULL) {
+        uint64_t start = os_clock_now_ns(ctx);
+        uint64_t span = timeout_ms * 1000000ULL;
+        deadline = (span <= UINT64_MAX - start) ? (start + span) : UINT64_MAX;
+    }
     size_t out_n = 0;
     for (;;) {
         uint64_t now = os_clock_now_ns(ctx);
@@ -1109,38 +1128,53 @@ static slime_io_err_t os_reactor_poll(void *ctx, uint64_t timeout_ms, slime_reac
             *out_count = out_n;
             return SLIME_IO_OK;
         }
-        /* Check any listener/write watches via non-blocking WSAPoll. */
-        WSAPOLLFD pfds[64];
-        os_iocp_watch_t *pmap[64];
+        /* Check any listener/write/non-IOCP watches via non-blocking WSAPoll (no fixed 64 cap). */
+        size_t total_watches = 0;
+        for (os_iocp_watch_t *w = o->watches; w; w = w->next) {
+            if (!w->cancelled && !w->pending_iocp) total_watches++;
+        }
+        WSAPOLLFD stack_pfds[64];
+        os_iocp_watch_t *stack_pmap[64];
+        WSAPOLLFD *pfds = (total_watches <= 64u) ? stack_pfds : (WSAPOLLFD *)malloc(total_watches * sizeof(*pfds));
+        os_iocp_watch_t **pmap = (total_watches <= 64u) ? stack_pmap : (os_iocp_watch_t **)malloc(total_watches * sizeof(*pmap));
         ULONG pn = 0;
-        for (os_iocp_watch_t *w = o->watches; w && pn < 64u; w = w->next) {
-            if (w->cancelled || w->pending_iocp) continue;
-            int listening = 0;
-            int optlen = (int)sizeof(listening);
-            int is_listen = (getsockopt(w->sock, SOL_SOCKET, SO_ACCEPTCONN, (char *)&listening, &optlen) == 0 && listening != 0);
-            if (is_listen || (w->events & SLIME_EV_WRITE)) {
-                pfds[pn].fd = w->sock;
-                pfds[pn].events = (short)(((w->events & SLIME_EV_READ) ? POLLIN : 0) | ((w->events & SLIME_EV_WRITE) ? POLLOUT : 0));
-                pfds[pn].revents = 0;
-                pmap[pn] = w;
-                pn++;
-            }
-        }
-        if (pn > 0) {
-            int pr = WSAPoll(pfds, pn, 0);
-            if (pr > 0) {
-                for (ULONG i = 0; i < pn && out_n < max_events; i++) {
-                    if (!pfds[i].revents) continue;
-                    uint32_t mask = 0;
-                    if (pfds[i].revents & POLLIN) mask |= SLIME_EV_READ;
-                    if (pfds[i].revents & POLLOUT) mask |= SLIME_EV_WRITE;
-                    out_events[out_n].user_tag = pmap[i]->user_tag;
-                    out_events[out_n].events = mask;
-                    out_n++;
+        if (pfds && pmap) {
+            for (os_iocp_watch_t *w = o->watches; w && pn < (ULONG)total_watches; w = w->next) {
+                if (w->cancelled || w->pending_iocp) continue;
+                int listening = 0;
+                int optlen = (int)sizeof(listening);
+                int is_listen = (getsockopt(w->sock, SOL_SOCKET, SO_ACCEPTCONN, (char *)&listening, &optlen) == 0 && listening != 0);
+                if (is_listen || (w->events & SLIME_EV_WRITE) || !w->iocp_bound) {
+                    pfds[pn].fd = w->sock;
+                    pfds[pn].events = (short)(((w->events & SLIME_EV_READ) ? POLLIN : 0) | ((w->events & SLIME_EV_WRITE) ? POLLOUT : 0));
+                    pfds[pn].revents = 0;
+                    pmap[pn] = w;
+                    pn++;
                 }
-                if (out_n > 0) { *out_count = out_n; return SLIME_IO_OK; }
+            }
+            if (pn > 0) {
+                int pr = WSAPoll(pfds, pn, 0);
+                if (pr > 0) {
+                    for (ULONG i = 0; i < pn && out_n < max_events; i++) {
+                        if (!pfds[i].revents) continue;
+                        uint32_t mask = 0;
+                        if (pfds[i].revents & POLLIN) mask |= SLIME_EV_READ;
+                        if (pfds[i].revents & POLLOUT) mask |= SLIME_EV_WRITE;
+                        out_events[out_n].user_tag = pmap[i]->user_tag;
+                        out_events[out_n].events = mask;
+                        out_n++;
+                    }
+                    if (out_n > 0) {
+                        if (pfds != stack_pfds) free(pfds);
+                        if (pmap != stack_pmap) free(pmap);
+                        *out_count = out_n;
+                        return SLIME_IO_OK;
+                    }
+                }
             }
         }
+        if (pfds != stack_pfds) free(pfds);
+        if (pmap != stack_pmap) free(pmap);
         DWORD wait_ms = INFINITE;
         uint64_t next_dl = deadline;
         for (size_t i = 0; i < o->timer_count; i++) {

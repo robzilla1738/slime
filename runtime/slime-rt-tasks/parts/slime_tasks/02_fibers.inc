@@ -31,11 +31,16 @@
     HANDLE iocp;
     SOCKET poll_wake_rd;
     SOCKET poll_wake_wr;
+    SOCKET aux_wake_rd;
+    SOCKET aux_wake_wr;
+    bool aux_started;
     st_thread_t io_thread;
+    st_thread_t aux_thread;
+    uint64_t next_poll_wait_id;
     struct st_iocp_op_t *io_ops_head;
     struct st_iocp_op_t *io_ops_tail;
     struct st_win_poll_wait_t *win_waits_head;
-    struct st_win_ev_wait_t *ev_waits_head;
+    struct st_win_poll_wait_t *aux_waits_head;
     struct st_win_timer_t **io_timers;
     size_t io_timers_len;
     size_t io_timers_cap;

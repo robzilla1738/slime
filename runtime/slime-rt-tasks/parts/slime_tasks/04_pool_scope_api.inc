@@ -91,6 +91,9 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
     pool->iocp = NULL;
     pool->poll_wake_rd = INVALID_SOCKET;
     pool->poll_wake_wr = INVALID_SOCKET;
+    pool->aux_wake_rd = INVALID_SOCKET;
+    pool->aux_wake_wr = INVALID_SOCKET;
+    pool->next_poll_wait_id = 1;
     atomic_init(&pool->reactor_wake_count, 0);
     atomic_init(&pool->last_wake_latency_ns, 0);
     atomic_init(&pool->max_wake_latency_ns, 0);
