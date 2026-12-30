@@ -314,6 +314,13 @@
    "commit": "269381296a44540aa5ebfa4e60fde3bd742a5610",
    "evidence": "docs/v0.1.0/evidence/orders/T01/README.md",
    "reviewer": "t01-reviewer"
+  },
+  "T08": {
+   "at": "2026-12-30T07:18:46Z",
+   "author": "t08-builder",
+   "commit": "438dbda78758b7c2e8245f3cf7cb83f58355ca9d",
+   "evidence": "docs/v0.1.0/evidence/orders/T08/README.md",
+   "reviewer": "t08-reviewer"
   }
  },
  "active": {
@@ -561,24 +568,6 @@
     "docs/v0.1.0/evidence/orders/S02/README.md",
     "formal/semantics/h04_providers.py",
     "formal/semantics/tests/test_library.py"
-   ]
-  },
-  "T08": {
-   "agent": "t08-builder",
-   "branch": "v0.1.0/work/T08-generate-and-shrink-language-tests",
-   "commit": "dff68a952d2c7b45bdefdec89ff1a0c3e2f0c3ee",
-   "evidence": "docs/v0.1.0/evidence/orders/T08/README.md",
-   "returned": "All 6 Round 2 defects + 2 suggestions from #160 are fixed and pass every independent blind adversarial test, builder test, H04 70/70 audit, clippy -D warnings, check_docs_codeblocks.sh (71/71), and swarm.py verify. Returning solely per AGENTS.md merge rule to resolve the 1-line adjacent-module conflict in crates/slime-replay/src/lib.rs (keep both pub mod identity; and pub mod lang_gen;) after merging origin/v0.1.0/integration (26938129, T01).",
-   "since": "2026-12-30T06:43:34Z",
-   "submitted": "2026-12-30T07:17:49Z",
-   "writes": [
-    "crates/slime-cli/src/prop_test.rs",
-    "crates/slime-fuzz/src/features.rs",
-    "crates/slime-fuzz/src/shrink.rs",
-    "crates/slime-replay/src/lang_gen.rs",
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/prop.rs",
-    "docs/v0.1.0/evidence/orders/T08/README.md"
    ]
   }
  }
