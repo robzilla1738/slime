@@ -638,29 +638,6 @@
    "since": "2026-12-30T22:02:46Z",
    "until": "2026-12-31T10:02:46Z"
   },
-  "V02": {
-   "agent": "v02-builder",
-   "branch": "v0.1.0/work/V02-beat-c-where-the-compiler-knows-more",
-   "commit": "8f6b45f2fd7aadef1f359fbfe90b13821dfc0e7d",
-   "evidence": "docs/v0.1.0/evidence/orders/V02/README.md",
-   "returned": "R1 static adversarial review of 8f6b45f2 (#1477 + #1478): 9 P0/P1 soundness bugs (mutual recursion + caller-of-recursive willreturn/speculatable; non-pub wasm_exports/export_aliases/vtables/user_drops/gpu_stage/intrinsic range attrs; nocapture/noalias holes on aggregate-borrow return + transitive CapabilityCall + Subslice/SliceOffset; indirect nested-ref !noalias in tbaa.rs; bounds_hoist visits>16 early stop without widening; version_counting_loops 2-stmt temp clobber hiding acc/idx/masked_shifts writes; hoist_header_asserts missing entry_block/reachability check; private_layout missing narrow_field_shapes/vt.concrete_ty/vt.drop_fn/enum_drops/is_world; cross_pkg_inline missing contains_borrow on ret_ty + Aggregate packing ref param) plus README.md:16 run_v02_kernels.py SHA-256 mismatch (589876dd... vs 9b385f54...).",
-   "since": "2026-12-30T20:40:17Z",
-   "submitted": "2026-12-30T22:21:37Z",
-   "until": "2026-12-31T10:27:03Z",
-   "writes": [
-    "bench/v02_kernels",
-    "crates/slime-llvm/src/calls/abi.rs",
-    "crates/slime-llvm/src/calls/function.rs",
-    "crates/slime-llvm/src/facts",
-    "crates/slime-llvm/src/ops/module.rs",
-    "crates/slime-llvm/src/ops/place.rs",
-    "crates/slime-llvm/src/ops/table_gen.rs",
-    "crates/slime-llvm/tests/v02_proved_facts.rs",
-    "crates/slime-mir/src/passes",
-    "crates/slime-mir/tests/v02_proved_passes.rs",
-    "docs/v0.1.0/evidence/orders/V02"
-   ]
-  },
   "X04": {
    "agent": "x04-builder",
    "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
@@ -1011,6 +988,28 @@
   }
  },
  "review": {
+  "V02": {
+   "agent": "v02-builder",
+   "branch": "v0.1.0/work/V02-beat-c-where-the-compiler-knows-more",
+   "commit": "074441dde744d4c6df58c57321de3127f314f952",
+   "evidence": "docs/v0.1.0/evidence/orders/V02/README.md",
+   "returned": "R1 static adversarial review of 8f6b45f2 (#1477 + #1478): 9 P0/P1 soundness bugs (mutual recursion + caller-of-recursive willreturn/speculatable; non-pub wasm_exports/export_aliases/vtables/user_drops/gpu_stage/intrinsic range attrs; nocapture/noalias holes on aggregate-borrow return + transitive CapabilityCall + Subslice/SliceOffset; indirect nested-ref !noalias in tbaa.rs; bounds_hoist visits>16 early stop without widening; version_counting_loops 2-stmt temp clobber hiding acc/idx/masked_shifts writes; hoist_header_asserts missing entry_block/reachability check; private_layout missing narrow_field_shapes/vt.concrete_ty/vt.drop_fn/enum_drops/is_world; cross_pkg_inline missing contains_borrow on ret_ty + Aggregate packing ref param) plus README.md:16 run_v02_kernels.py SHA-256 mismatch (589876dd... vs 9b385f54...).",
+   "since": "2026-12-30T20:40:17Z",
+   "submitted": "2026-12-30T22:36:50Z",
+   "writes": [
+    "bench/v02_kernels",
+    "crates/slime-llvm/src/calls/abi.rs",
+    "crates/slime-llvm/src/calls/function.rs",
+    "crates/slime-llvm/src/facts",
+    "crates/slime-llvm/src/ops/module.rs",
+    "crates/slime-llvm/src/ops/place.rs",
+    "crates/slime-llvm/src/ops/table_gen.rs",
+    "crates/slime-llvm/tests/v02_proved_facts.rs",
+    "crates/slime-mir/src/passes",
+    "crates/slime-mir/tests/v02_proved_passes.rs",
+    "docs/v0.1.0/evidence/orders/V02"
+   ]
+  },
   "X02": {
    "agent": "x02-builder",
    "branch": "v0.1.0/work/X02-make-notes-a-reference-desktop-app",
