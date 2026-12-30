@@ -108,7 +108,7 @@ static void recurse_into_guard(int depth) {
     volatile char buf[4096];
     buf[0] = (char)depth;
     g_escape = (const void *)buf;
-    g_sink += (int)buf[0];
+    g_sink += (int)buf[0] + (int)((uintptr_t)g_escape & 1u);
     if (depth < 4096) recurse_into_guard(depth + 1);
 }
 

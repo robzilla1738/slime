@@ -207,6 +207,7 @@ typedef struct st_task_entry_t {
     void *task_ctx;
     void (*discard)(void *);
     size_t last_worker;
+    uint32_t wait_idx;
     /* Entries stay at a stable address until their final poll retires. */
     struct st_task_entry_t *slot_next;
     struct st_task_entry_t *scope_prev;
@@ -219,8 +220,11 @@ typedef struct st_queue_t {
     st_mutex_t mu;
     st_task_entry_t *head;
     st_task_entry_t *tail;
-    /* Keep one hot stack per worker. Explicit stepping can share queue zero. */
+    /* Keep bounded hot stacks per worker (default cap 1 via spare_fiber). */
     _Atomic(st_fiber_t *) spare_fiber;
+    st_fiber_t **extra_fibers;
+    size_t extra_fibers_len;
+    size_t extra_fibers_cap;
     _Atomic uint8_t nonempty;
     bool waiting;
 #if defined(__linux__)
@@ -285,10 +289,22 @@ struct slime_task_pool_t {
     uint64_t next_task_id;
     uint64_t next_sync_id;
     uint64_t cancel_seq;
+    uint64_t next_worker_seq;
     size_t next_worker;
     size_t parked_count;
     size_t retiring;
     size_t waiting_workers;
+    _Atomic uint8_t shutdown_flag;
+    _Atomic uint64_t ready_gen_atomic;
+    _Atomic uint64_t earliest_timer_atomic;
+    _Atomic size_t waiting_workers_atomic;
+    _Atomic size_t ready_count;
+    _Atomic size_t running_count;
+    _Atomic size_t waiting_permit_count;
+    _Atomic size_t reserved_stack_bytes;
+    _Atomic size_t fiber_cache_count;
+    _Atomic size_t fiber_cache_cap;
+    size_t fiber_stack_bytes;
 
     st_task_entry_t *inline_slots[ST_INLINE_SLOTS];
     st_task_entry_t **slots; /* bucket heads for live tasks, guarded by mu */
