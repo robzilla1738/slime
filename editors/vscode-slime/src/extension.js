@@ -278,6 +278,81 @@ async function activate(context) {
       vscode.window.showErrorMessage(e.message);
     }
   }));
+  context.subscriptions.push(vscode.commands.registerCommand("slime.newProject", async () => {
+    if (!vscode.workspace.isTrusted) return;
+    const onboarding = require("./onboarding");
+    const command = vscode.workspace.getConfiguration("slime").get("cli.path", "slime");
+    const wsDir = vscode.workspace.workspaceFolders?.[0]?.uri?.fsPath;
+    const loaded = onboarding.loadCatalog(wsDir, command);
+    const items = (loaded?.catalog?.starters || [
+      { id: "app", label: "Starter: App", summary: "Minimal native/web app with tests." },
+      { id: "game", label: "Starter: Game (CPU+GPU)", summary: "SoA table<Particle>, @gpu shaders, @step." },
+      { id: "lib", label: "Starter: Library (WASM/C ABI)", summary: "Embeddable @export library." },
+      { id: "service", label: "Starter: Service (Rewind/Proof)", summary: "Offline-replayable service + contract." },
+    ]).map((s) => ({ label: s.id, description: s.label, detail: s.summary }));
+    const pick = await vscode.window.showQuickPick(items, { placeHolder: "Choose a Slime starter template" });
+    if (!pick) return;
+    const name = await vscode.window.showInputBox({ prompt: "New project directory name", value: `my_${pick.label}` });
+    if (!name) return;
+    const [dest] = await vscode.window.showOpenDialog({
+      title: "Select parent folder for new Slime project",
+      canSelectFiles: false, canSelectFolders: true, canSelectMany: false
+    }) || [];
+    if (!dest) return;
+    try {
+      const created = await onboarding.scaffoldStarter(command, dest.fsPath, name.trim(), pick.label);
+      vscode.window.showInformationMessage(`Created Slime project at ${created}`);
+      await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(created), true);
+    } catch (e) {
+      vscode.window.showErrorMessage(e.message);
+    }
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand("slime.openExample", async () => {
+    if (!vscode.workspace.isTrusted) return;
+    const onboarding = require("./onboarding");
+    const command = vscode.workspace.getConfiguration("slime").get("cli.path", "slime");
+    const wsDir = vscode.workspace.workspaceFolders?.[0]?.uri?.fsPath;
+    const loaded = onboarding.loadCatalog(wsDir, command);
+    if (!loaded) {
+      return vscode.window.showWarningMessage("Could not locate onboarding/catalog.json in workspace or extension.");
+    }
+    const entries = [
+      ...loaded.catalog.starters.map((s) => ({ ...s, kindLabel: "Starter" })),
+      ...loaded.catalog.examples.map((e) => ({ ...e, kindLabel: "Example" })),
+    ];
+    const pick = await vscode.window.showQuickPick(
+      entries.map((e) => ({ label: e.label, description: `${e.kindLabel} · ${e.id}`, detail: e.summary, entry: e })),
+      { placeHolder: "Open a shared Slime starter or example" }
+    );
+    if (!pick) return;
+    const srcPath = require("node:path").join(loaded.root, pick.entry.source);
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(srcPath));
+    await vscode.window.showTextDocument(doc);
+    if (Array.isArray(pick.entry.inputs) && pick.entry.inputs.length > 0) {
+      const inpPath = require("node:path").join(loaded.root, pick.entry.inputs[0].file);
+      const inpDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(inpPath));
+      await vscode.window.showTextDocument(inpDoc, vscode.ViewColumn.Beside);
+    }
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand("slime.explainError", async () => {
+    const onboarding = require("./onboarding");
+    const command = vscode.workspace.getConfiguration("slime").get("cli.path", "slime");
+    const code = await vscode.window.showInputBox({
+      prompt: "Enter a Slime error code (e.g. E0404) or topic (e.g. ownership)",
+      value: "E0404"
+    });
+    if (!code) return;
+    try {
+      const info = await onboarding.explainCode(command, code);
+      const doc = await vscode.workspace.openTextDocument({
+        language: "markdown",
+        content: onboarding.formatExplanationMarkdown(info),
+      });
+      await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
+    } catch (e) {
+      vscode.window.showErrorMessage(e.message);
+    }
+  }));
   const cfg = vscode.workspace.getConfiguration("slime");
   if (!cfg.get("lsp.enabled", true)) return;
 

@@ -449,7 +449,7 @@ fn unified_v007_service_template_cli_mcp_and_full_proof_contract_matrix() {
 
     // - Wrong `receipt_stock` on retry (`replay_stock = stock`, 5 instead of 7) -> exit 1 E_RESPONSE_MISMATCH
     let wrong_retry_stock = good_src.replace(
-        "let replay_stock = if first_stock >= 0i64 { first_stock } else { stock }",
+        "let replay_stock = if first_stock >= 0i64 {\n            first_stock\n        } else {\n            stock\n        }",
         "let replay_stock = stock",
     );
     assert_ne!(wrong_retry_stock, good_src);

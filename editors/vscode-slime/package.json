@@ -31,6 +31,20 @@
         "command": "slime.compareCase",
         "title": "Slime: Compare Saved File Against Baseline",
         "enablement": "editorLangId == slime && isWorkspaceTrusted"
+      },
+      {
+        "command": "slime.newProject",
+        "title": "Slime: New Project from Starter",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "slime.openExample",
+        "title": "Slime: Open Shared Example",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "slime.explainError",
+        "title": "Slime: Explain Error Code or Topic"
       }
     ],
     "languages": [

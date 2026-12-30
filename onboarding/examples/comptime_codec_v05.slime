@@ -1,0 +1,43 @@
+//! Metaprogramming: unroll field-level codecs at compile time using
+//! `comptime for f in T.fields` and `rec.(f)` — plus const-generic `[T; N + 1]`.
+
+struct Packet {
+    @copy
+    id: i32,
+    @copy
+    seq: i32,
+    tag: String,
+}
+
+fn append_checksum<const N: usize>(xs: [i32; N]) -> [i32; N + 1] {
+    let mut out = [0i32; N + 1]
+    let mut sum = 0i32
+    let mut i = 0usize
+    while i < N {
+        out[i] = xs[i]
+        sum += xs[i]
+        i += 1usize
+    }
+    out[N] = sum
+    out
+}
+
+pub fn main() -> i32 {
+    let mut pkt = Packet { id: 10, seq: 3, tag: String.from("ok") }
+    let mut meta = 0i32
+    comptime for f in Packet.fields {
+        if f.has_attr("copy") {
+            let cur: i32 = pkt.(f)
+            pkt.(f) = cur + 1
+            meta += 100
+        }
+        println("field[{f.index}]={f.name}")
+    }
+    let framed = append_checksum([pkt.id, pkt.seq])
+    println("checksum={framed[2usize]}")
+    meta + framed[2usize]
+}
+
+test "comptime reflection updates @copy fields and computes checksum" {
+    assert main() == 215
+}

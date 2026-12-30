@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { loadSlimeEngine } from "../../../site/engine.mjs";
 import { EXAMPLES } from "../../../site/examples.mjs";
+import { buildZip } from "../../../site/zip.mjs";
 
 const wasmPath = resolve(
   process.argv[2] ?? "crates/slime-wasm/target/wasm32-unknown-unknown/release/slime_wasm.wasm"
@@ -433,6 +434,34 @@ for (const id of v05Ids) {
   assert.equal(exTests.ok, true, `Preset ${id} failed tests: ${JSON.stringify(exTests)}`);
   assert.ok(exTests.passed >= 1, `Preset ${id} should have >= 1 passing test`);
 }
+
+// 16. Y01: Shared error catalog explain() + locked project export() + zero-dep ZIP builder
+const expList = engine.explain("--list");
+assert.equal(expList.schema_version, 1);
+assert.ok(expList.errors.length >= 149, `expected >= 149 error codes, got ${expList.errors.length}`);
+const exp404 = engine.explain("E0404");
+assert.equal(exp404.kind, "error");
+assert.equal(exp404.code, "E0404");
+assert.ok(exp404.fix && exp404.failing && exp404.fixed);
+assert.equal(engine.explain("NO_SUCH_CODE").ok, false);
+
+const exported = engine.exportProject({
+  name: "browser_demo",
+  version: "0.1.0",
+  edition: "0.5",
+  entry: "main.slime",
+  source: 'pub fn main() -> i32 { 42 }\ntest "ok" { assert main() == 42 }\n',
+  input_files: { "inputs/sample.json": '{"expected":42}\n' },
+});
+assert.equal(exported.ok, true, JSON.stringify(exported));
+assert.ok(exported.sha256.length === 64);
+assert.ok(exported.files["slime.toml"] && exported.files["slime.lock"] && exported.files["inputs/sample.json"]);
+assert.ok(exported.lock_toml.includes(`source = "sha256:${exported.sha256}"`));
+const zip = buildZip(exported.files);
+assert.equal(zip[0], 0x50);
+assert.equal(zip[1], 0x4b);
+assert.equal(zip[2], 0x03);
+assert.equal(zip[3], 0x04);
 
 console.log(
   `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): engine checks and automatic release order passed.`

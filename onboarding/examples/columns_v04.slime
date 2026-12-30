@@ -1,0 +1,42 @@
+//! v0.4 handle-free columns<T>: zero slot map, zero generation checks.
+//! Disjoint column views (pos vs vel) satisfy the Law of Exclusivity statically,
+//! and retain_mut borrows outer `let mut` counters directly.
+
+@copy
+pub struct Particle {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub life: f32 where self >= 0.0,
+}
+
+fn integrate(mut pv: columns<Particle, pos>, vv: columns<Particle, vel>, dt: f32) {
+    let n = pv.len()
+    for i in 0usize..n {
+        pv.pos[i] = pv.pos[i] + vv.vel[i] * dt
+    }
+}
+
+pub fn main() -> i32 {
+    let mut cols = columns.<Particle>.with_capacity(4u32)
+    cols.push(Particle { pos: vec2(1.0, 2.0), vel: vec2(4.0, 6.0), life: 1.0 })
+    cols.push(Particle { pos: vec2(0.0, 0.0), vel: vec2(1.0, 1.0), life: 0.0 })
+    cols.push(Particle { pos: vec2(2.0, 1.0), vel: vec2(2.0, 0.0), life: 0.5 })
+    integrate(mut cols.project(pos), cols.project(vel), 0.5)
+
+    let mut dropped = 0
+    cols.retain_mut(|mut p| {
+        if p.life > 0.0 {
+            true
+        } else {
+            dropped += 1
+            false
+        }
+    })
+    assert cols.len() == 2usize
+    let pv = cols.project(pos)
+    (pv.pos[0u32].x.round_i32() * 10) + dropped
+}
+
+test "columns project and scoped mut capture" {
+    assert main() == 31
+}

@@ -1,6 +1,7 @@
 import { loadSlimeEngine } from "./engine.mjs";
 import { EXAMPLES } from "./examples.mjs";
 import { mountDemoCanvas } from "./demo_runners.mjs";
+import { buildZip } from "./zip.mjs";
 
 const $ = (id) => document.getElementById(id);
 const codeInput = $("code-input");
@@ -30,6 +31,8 @@ const panels = {
 
 let engine = null;
 let demoManifest = null;
+let catalogEntries = [...EXAMPLES];
+let catalogFiles = new Map();
 let activeTab = "rewind";
 let activeShaderLang = "wgsl";
 let activeEdition = "0.5";
@@ -171,6 +174,64 @@ $("btn-share").addEventListener("click", async () => {
   } catch {
     showToast("Share URL updated in address bar");
   }
+});
+
+async function fetchCatalogText(relPath) {
+  if (catalogFiles.has(relPath)) return catalogFiles.get(relPath);
+  const res = await fetch(relPath);
+  if (!res.ok) return null;
+  const text = await res.text();
+  catalogFiles.set(relPath, text);
+  return text;
+}
+
+function downloadBlob(bytes, filename, mime) {
+  const blob = new Blob([bytes], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function exportCurrentProject() {
+  if (!engine) return null;
+  const ex = currentExample || { id: "slime_project", entry: "main.slime", edition: activeEdition };
+  const rawName = (ex.id || "slime_project").replace(/[^a-zA-Z0-9_-]/g, "_");
+  const entry = ex.entryFile || (ex.entry && ex.entry.endsWith(".slime") ? ex.entry : "main.slime");
+  const inputFiles = {};
+  for (const inp of ex.inputs || []) {
+    const content = await fetchCatalogText(inp.file);
+    if (content !== null) inputFiles[inp.path] = content;
+  }
+  for (const extra of ex.extra_files || []) {
+    const content = await fetchCatalogText(extra.file);
+    if (content !== null) inputFiles[extra.path] = content.replaceAll("{name}", rawName);
+  }
+  const source = codeInput.value;
+  const res = engine.exportProject({
+    name: rawName,
+    version: "0.1.0",
+    edition: activeEdition,
+    entry,
+    source,
+    input_files: inputFiles,
+  });
+  if (!res.ok) {
+    showToast(`Export failed: ${res.error || "invalid project"}`);
+    return null;
+  }
+  const zipBytes = buildZip(res.files);
+  downloadBlob(zipBytes, `${res.project_name}.zip`, "application/zip");
+  showToast(`Exported ${res.project_name}.zip (locked)`);
+  return { ...res, zipBytes };
+}
+
+$("btn-export")?.addEventListener("click", () => {
+  exportCurrentProject();
 });
 
 // Editor gutter, syntax highlighting, & cursor tracking
@@ -487,11 +548,17 @@ for (let i = 0; i < tabs.length; i++) {
 }
 
 // Examples & exclusivity toggle
-for (const ex of EXAMPLES) {
-  const opt = el("option", "", ex.label);
-  opt.value = ex.id;
-  exampleSelect.append(opt);
+function populateExampleSelect() {
+  const prev = exampleSelect.value;
+  exampleSelect.replaceChildren();
+  for (const ex of catalogEntries) {
+    const opt = el("option", "", ex.label);
+    opt.value = ex.id;
+    exampleSelect.append(opt);
+  }
+  if (prev && catalogEntries.some((e) => e.id === prev)) exampleSelect.value = prev;
 }
+populateExampleSelect();
 
 function syncExclToggle() {
   if (currentExample?.brokenSource) {
@@ -514,7 +581,7 @@ exclToggleBtn.addEventListener("click", () => {
 });
 
 function loadExample(id, preserveTab = false) {
-  const found = EXAMPLES.find((e) => e.id === id) || EXAMPLES[0];
+  const found = catalogEntries.find((e) => e.id === id) || catalogEntries[0];
   currentExample = found;
   isBrokenMode = false;
   exampleSelect.value = found.id;
@@ -991,6 +1058,7 @@ function renderDiagnosticsPanel(res) {
     return;
   }
   for (const d of diags) {
+    const wrap = el("div", "diag-wrap");
     const btn = el("button", `diag-card${d.severity === "warning" ? " is-warning" : ""}`);
     btn.type = "button";
     const meta = el("div", "diag-meta");
@@ -1007,7 +1075,24 @@ function renderDiagnosticsPanel(res) {
     for (const help of d.helps || []) {
       btn.append(el("div", "diag-loc mono", `help: ${help}`));
     }
-    panel.append(btn);
+    wrap.append(btn);
+    if (d.code && engine?.explain) {
+      const exp = engine.explain(d.code);
+      if (exp?.kind === "error") {
+        const det = el("details", "diag-explain");
+        det.append(el("summary", "diag-explain-summary", `Explain ${exp.code} (${exp.phase}): ${exp.summary}`));
+        det.append(el("p", "diag-explain-fix", `Fix: ${exp.fix}`));
+        const pair = el("div", "diag-explain-pair");
+        const failBox = el("div", "");
+        failBox.append(el("span", "stat-label", "Failing"), el("pre", "diag-pre", exp.failing));
+        const fixBox = el("div", "");
+        fixBox.append(el("span", "stat-label", "Fixed"), el("pre", "diag-pre", exp.fixed));
+        pair.append(failBox, fixBox);
+        det.append(pair);
+        wrap.append(det);
+      }
+    }
+    panel.append(wrap);
   }
   if (res?.human) {
     const card = el("div", "card");
@@ -1518,12 +1603,41 @@ async function init() {
     let initialCode = null;
     if (sharedCode) initialCode = await decodeSnippet(sharedCode);
 
-    const [eng, manifestRes] = await Promise.all([
+    const [eng, manifestRes, catalogRes] = await Promise.all([
       loadSlimeEngine("engine/slime_wasm.wasm"),
       fetch("demos/manifest.json").then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch("onboarding/catalog.json").then((r) => (r.ok ? r.json() : null)).catch(() => null),
     ]);
     engine = eng;
     demoManifest = manifestRes;
+    if (catalogRes?.starters?.length) {
+      const loadedStarters = [];
+      for (const s of catalogRes.starters) {
+        const rawSrc = await fetchCatalogText(s.source);
+        if (rawSrc !== null) {
+          loadedStarters.push({
+            id: `starter_${s.id}`,
+            label: s.label,
+            entry: s.id === "lib" ? "energy_x2" : "main",
+            entryFile: s.entry,
+            edition: s.edition || "0.5",
+            defaultTab: s.id === "game" ? "shaders" : "tests",
+            summary: s.summary,
+            source: rawSrc.replaceAll("{name}", s.id),
+            extra_files: s.extra_files || [],
+            inputs: s.inputs || [],
+          });
+        }
+      }
+      if (loadedStarters.length) {
+        catalogEntries = [...EXAMPLES, ...loadedStarters];
+        const inputsByEx = new Map((catalogRes.examples || []).map((e) => [e.id, e.inputs || []]));
+        for (const ex of EXAMPLES) {
+          if (inputsByEx.has(ex.id)) ex.inputs = inputsByEx.get(ex.id);
+        }
+        populateExampleSelect();
+      }
+    }
     const engineMeta = demoManifest?.find((m) => m.id === "slime_wasm");
     engineSizeEl.textContent = engineMeta
       ? `slime_wasm.wasm · ${fmtBytes(engineMeta.raw_bytes)} raw / ${fmtBytes(engineMeta.gzip_bytes)} gz-9`

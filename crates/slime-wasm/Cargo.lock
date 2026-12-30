@@ -196,6 +196,7 @@ dependencies = [
  "slime-diagnostics",
  "slime-gpu",
  "slime-hir",
+ "slime-mir",
  "slime-syntax",
 ]
 
