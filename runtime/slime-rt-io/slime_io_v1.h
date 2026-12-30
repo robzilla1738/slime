@@ -17,9 +17,8 @@ extern "C" {
 typedef struct slime_io_v1_fs slime_io_v1_fs_t;
 typedef struct slime_net_v1 slime_net_v1_t;
 
-/* --- Clock (monotonic ns, distinct from wall-clock unix_ms) --- */
+/* --- Clock (monotonic ns) --- */
 uint64_t slime_io_v1_clock_now_ns(void);
-uint64_t slime_io_v1_clock_unix_ms(void);
 uint64_t slime_io_v1_clock_deadline_after_ns(uint64_t now_ns, uint64_t duration_ns);
 int slime_io_v1_clock_is_expired(uint64_t now_ns, uint64_t deadline_ns);
 
