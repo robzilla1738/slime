@@ -535,6 +535,23 @@
     "std/atomic"
    ]
   },
+  "G03": {
+   "agent": "g03-builder",
+   "branch": "v0.1.0/work/G03-make-native-cpu-a-first-class-target",
+   "since": "2026-12-30T12:46:03Z",
+   "until": "2026-12-31T00:46:03Z",
+   "writes": [
+    "crates/slime-cli/src/compute.rs",
+    "crates/slime-llvm/src/facts/target.rs",
+    "crates/slime-llvm/src/facts/tbaa.rs",
+    "crates/slime-llvm/src/ops/module.rs",
+    "crates/slime-llvm/src/simd/compute.rs",
+    "crates/slime-llvm/src/simd/mod.rs",
+    "crates/slime-llvm/src/simd/native_cpu.rs",
+    "crates/slime-tasks/src/par_for.rs",
+    "docs/v0.1.0/evidence/orders/G03"
+   ]
+  },
   "G06": {
    "agent": "g06-builder",
    "branch": "v0.1.0/work/G06-ship-real-native-and-browser-gpu-executi",
