@@ -377,28 +377,6 @@
     "std/str.slime"
    ]
   },
-  "L02": {
-   "agent": "l02-builder",
-   "branch": "v0.1.0/work/L02-make-lifetime-free-ownership-scale",
-   "since": "2026-12-30T06:40:16Z",
-   "until": "2026-12-30T19:06:19Z",
-   "writes": [
-    "crates/slime-check/src/checker/access.rs",
-    "crates/slime-check/src/layout/aliases.rs",
-    "crates/slime-check/src/view_fields.rs",
-    "crates/slime-check/src/views/analyzer.rs",
-    "crates/slime-check/src/views/loans.rs",
-    "crates/slime-check/src/views/return_loans.rs",
-    "crates/slime-check/src/views/storage.rs",
-    "crates/slime-lower/src/calls/specialize.rs",
-    "crates/slime-mir/src/borrow/checks.rs",
-    "crates/slime-mir/src/borrow/drops.rs",
-    "crates/slime-mir/src/borrow/places.rs",
-    "crates/slime-mir/src/passes/verify/function.rs",
-    "crates/slime-mir/src/semantics.rs",
-    "docs/v0.1.0/evidence/orders/L02/README.md"
-   ]
-  },
   "L04": {
    "agent": "l04-builder",
    "branch": "v0.1.0/work/L04-finish-generic-interfaces-and-type-infer",
@@ -564,6 +542,30 @@
   }
  },
  "review": {
+  "L02": {
+   "agent": "l02-builder",
+   "branch": "v0.1.0/work/L02-make-lifetime-free-ownership-scale",
+   "commit": "354b9cc75e3372379250337399af4bd5bbbea121",
+   "evidence": "docs/v0.1.0/evidence/orders/L02/README.md",
+   "since": "2026-12-30T06:40:16Z",
+   "submitted": "2026-12-30T07:08:50Z",
+   "writes": [
+    "crates/slime-check/src/checker/access.rs",
+    "crates/slime-check/src/layout/aliases.rs",
+    "crates/slime-check/src/view_fields.rs",
+    "crates/slime-check/src/views/analyzer.rs",
+    "crates/slime-check/src/views/loans.rs",
+    "crates/slime-check/src/views/return_loans.rs",
+    "crates/slime-check/src/views/storage.rs",
+    "crates/slime-lower/src/calls/specialize.rs",
+    "crates/slime-mir/src/borrow/checks.rs",
+    "crates/slime-mir/src/borrow/drops.rs",
+    "crates/slime-mir/src/borrow/places.rs",
+    "crates/slime-mir/src/passes/verify/function.rs",
+    "crates/slime-mir/src/semantics.rs",
+    "docs/v0.1.0/evidence/orders/L02/README.md"
+   ]
+  },
   "T08": {
    "agent": "t08-builder",
    "branch": "v0.1.0/work/T08-generate-and-shrink-language-tests",
