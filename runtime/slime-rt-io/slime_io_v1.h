@@ -85,14 +85,30 @@ void slime_net_v1_destroy(slime_net_v1_t *net);
 /* Optional cooperative wait hook invoked by tcp_accept/connect/read/write/poll_ready.
  * Return: 0 ready, -2 timed out/cancelled, -1 error, 1 unhandled (fall back to poll(2)). */
 typedef int (*slime_net_wait_fn)(int fd, short events, uint64_t deadline_ns, short *out_revents);
+typedef int (*slime_net_wait_closing_fn)(
+    int fd, short events, uint64_t deadline_ns, short *out_revents, const void *closing);
+typedef void (*slime_net_cancel_fd_fn)(int fd);
+typedef int (*slime_net_blocking_fn)(
+    int (*fn)(void *ctx), void *ctx, void (*destroy)(void *ctx), uint64_t deadline_ns, int *out_rc);
+struct sockaddr_storage;
+typedef int (*slime_net_dns_fn)(
+    const char *host, uint16_t port, struct sockaddr_storage **out_addrs, size_t *out_count);
 void slime_net_v1_set_wait_hook(slime_net_wait_fn hook);
+void slime_net_v1_set_wait_closing_hook(slime_net_wait_closing_fn hook);
+void slime_net_v1_set_cancel_fd_hook(slime_net_cancel_fd_fn hook);
+void slime_net_v1_set_blocking_hook(slime_net_blocking_fn hook);
+void slime_net_v1_set_dns_hook(slime_net_dns_fn hook);
 /* Optional cooperative multi-descriptor wait hook used by Net.wait when the
  * shared reactor cannot park the calling task. Return: 0 ready (out_revents
  * filled), -2 timed out/cancelled, -1 error, 1 unhandled (fall back to poll(2)). */
 typedef int (*slime_net_wait_many_fn)(const int *fds, const short *events,
                                       short *out_revents, size_t count,
                                       uint64_t deadline_ns);
+typedef int (*slime_net_wait_many_closing_fn)(const int *fds, const short *events,
+                                              short *out_revents, size_t count,
+                                              uint64_t deadline_ns, const void *closing);
 void slime_net_v1_set_wait_many_hook(slime_net_wait_many_fn hook);
+void slime_net_v1_set_wait_many_closing_hook(slime_net_wait_many_closing_fn hook);
 size_t slime_net_v1_live_listeners(const slime_net_v1_t *net);
 size_t slime_net_v1_live_streams(const slime_net_v1_t *net);
 

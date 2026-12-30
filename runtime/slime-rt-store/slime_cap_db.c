@@ -22,6 +22,12 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#ifdef SLIME_HAS_TASKS
+#include <stdatomic.h>
+extern int slime_task_run_blocking_current(
+    int (*fn)(void *ctx), void *ctx, void (*destroy)(void *ctx), uint64_t deadline_ns, int *out_rc);
+#endif
+
 static char *dup_cstr(const uint8_t *ptr, uint64_t len) {
     if (len > 0 && (!ptr || memchr(ptr, 0, (size_t)len))) return NULL;
     char *s = (char *)malloc((size_t)len + 1u);
@@ -97,6 +103,74 @@ extern void slime_runtime_record_attach_db(uint64_t conn);
 static _Atomic uint64_t s_barrier_conn = 0;
 #endif
 
+#ifdef SLIME_HAS_TASKS
+typedef struct {
+    _Atomic int refs;
+    _Atomic uint8_t abandoned;
+    int kind; /* 0 open, 1 begin_tx, 2 query, 3 exec, 4 commit, 5 rollback */
+    char *path;
+    uint64_t h_in;
+    uint64_t dl;
+    uint64_t h_out;
+    uint64_t changes;
+    int rc;
+} db_blk_job_t;
+
+static void db_blk_unref(void *ptr) {
+    db_blk_job_t *j = (db_blk_job_t *)ptr;
+    if (atomic_fetch_sub_explicit(&j->refs, 1, memory_order_acq_rel) == 1) {
+        if (atomic_load_explicit(&j->abandoned, memory_order_acquire)
+            && j->rc == SLIME_DB_OK && j->h_out != 0) {
+            if (j->kind == 0) (void)slime_store_v1_close(j->h_out);
+            else if (j->kind == 1) (void)slime_store_v1_rollback(j->h_out);
+            else if (j->kind == 2) (void)slime_store_v1_rows_free(j->h_out);
+        }
+        free(j->path);
+        free(j);
+    }
+}
+
+static int db_blk_run(void *ptr) {
+    db_blk_job_t *j = (db_blk_job_t *)ptr;
+    switch (j->kind) {
+        case 0: j->rc = slime_store_v1_open(j->path, j->dl, &j->h_out); break;
+        case 1: j->rc = slime_store_v1_begin_immediate(j->h_in, j->dl, &j->h_out); break;
+        case 2: j->rc = slime_store_v1_query_owned(j->h_in, j->dl, &j->h_out); break;
+        case 3: j->rc = slime_store_v1_stmt_exec(j->h_in, j->dl, &j->changes); break;
+        case 4: j->rc = slime_store_v1_commit(j->h_in); break;
+        default: j->rc = slime_store_v1_rollback(j->h_in); break;
+    }
+    return 0;
+}
+
+static int db_blk_dispatch(
+    int kind, char *path, uint64_t h_in, uint64_t dl, uint64_t *out_h, uint64_t *out_changes) {
+    db_blk_job_t *j = (db_blk_job_t *)calloc(1, sizeof(*j));
+    if (!j) { free(path); return SLIME_DB_ERR_OTHER; }
+    atomic_init(&j->refs, 2);
+    atomic_init(&j->abandoned, 0);
+    j->kind = kind;
+    j->path = path;
+    j->h_in = h_in;
+    j->dl = dl;
+    int out_rc = 0;
+    uint64_t wait_dl = (kind == 4 || kind == 5 || dl == 0) ? UINT64_MAX : dl;
+    int brc = slime_task_run_blocking_current(db_blk_run, j, db_blk_unref, wait_dl, &out_rc);
+    if (brc != 0) {
+        atomic_store_explicit(&j->abandoned, 1, memory_order_release);
+        db_blk_unref(j);
+        if (brc == -2) return SLIME_DB_ERR_TIMED_OUT;
+        if (brc == -3) return SLIME_DB_ERR_BUSY;
+        return SLIME_DB_ERR_IO;
+    }
+    int rc = j->rc;
+    if (out_h) *out_h = j->h_out;
+    if (out_changes) *out_changes = j->changes;
+    db_blk_unref(j);
+    return rc;
+}
+#endif
+
 uint32_t slime_cap_db_open(const uint8_t *path, uint64_t len, uint64_t dl, uint64_t *out_conn) {
     char *p = dup_cstr(path, len);
     if (!p) return (uint32_t)SLIME_DB_ERR_INVALID_SQL;
@@ -105,8 +179,12 @@ uint32_t slime_cap_db_open(const uint8_t *path, uint64_t len, uint64_t dl, uint6
         return (uint32_t)SLIME_DB_ERR_PERMISSION_DENIED;
     }
     slime_store_handle_t h = 0;
+#ifdef SLIME_HAS_TASKS
+    int rc = db_blk_dispatch(0, p, 0, dl, &h, NULL);
+#else
     int rc = slime_store_v1_open(p, dl, &h);
     free(p);
+#endif
     if (rc == SLIME_DB_OK) {
 #ifdef SLIME_STORE_RECORDING
         slime_runtime_record_attach_db(h);
@@ -132,7 +210,11 @@ uint32_t slime_cap_db_dbconn_prepare(
 
 uint32_t slime_cap_db_dbconn_begin_tx(uint64_t conn, uint64_t dl, uint64_t *out_tx) {
     slime_store_handle_t h = 0;
+#ifdef SLIME_HAS_TASKS
+    int rc = db_blk_dispatch(1, NULL, conn, dl, &h, NULL);
+#else
     int rc = slime_store_v1_begin_immediate(conn, dl, &h);
+#endif
     if (out_tx) *out_tx = h;
     return (uint32_t)rc;
 }
@@ -173,13 +255,21 @@ uint32_t slime_cap_db_dbstmt_bind_null(uint64_t stmt, int32_t idx) {
 
 uint32_t slime_cap_db_dbstmt_query(uint64_t stmt, uint64_t dl, uint64_t *out_rows) {
     slime_store_handle_t h = 0;
+#ifdef SLIME_HAS_TASKS
+    int rc = db_blk_dispatch(2, NULL, stmt, dl, &h, NULL);
+#else
     int rc = slime_store_v1_query_owned(stmt, dl, &h);
+#endif
     if (out_rows) *out_rows = h;
     return (uint32_t)rc;
 }
 
 uint32_t slime_cap_db_dbstmt_exec(uint64_t stmt, uint64_t dl, uint64_t *out_changes) {
+#ifdef SLIME_HAS_TASKS
+    return (uint32_t)db_blk_dispatch(3, NULL, stmt, dl, NULL, out_changes);
+#else
     return (uint32_t)slime_store_v1_stmt_exec(stmt, dl, out_changes);
+#endif
 }
 
 uint32_t slime_cap_db_dbstmt_finalize(uint64_t stmt) {
@@ -187,11 +277,19 @@ uint32_t slime_cap_db_dbstmt_finalize(uint64_t stmt) {
 }
 
 uint32_t slime_cap_db_dbtx_commit(uint64_t tx) {
+#ifdef SLIME_HAS_TASKS
+    return (uint32_t)db_blk_dispatch(4, NULL, tx, UINT64_MAX, NULL, NULL);
+#else
     return (uint32_t)slime_store_v1_commit(tx);
+#endif
 }
 
 uint32_t slime_cap_db_dbtx_rollback(uint64_t tx) {
+#ifdef SLIME_HAS_TASKS
+    return (uint32_t)db_blk_dispatch(5, NULL, tx, UINT64_MAX, NULL, NULL);
+#else
     return (uint32_t)slime_store_v1_rollback(tx);
+#endif
 }
 
 uint32_t slime_cap_db_dbrows_col_count(uint64_t rows) {
