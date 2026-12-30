@@ -24,7 +24,7 @@ impl<T> Vec<T> {
     pub fn insert(mut self, index: usize, value: T) {
         let n = self.len()
         assert index <= n
-        self.push(value)
+        self.push(value.clone())
         let mut i = n
         while i > index {
             self.swap(i, i - 1usize)
@@ -98,7 +98,7 @@ impl<T> Vec<T> {
             let mut part: Vec<T> = Vec.with_capacity(end - i)
             let mut j = i
             while j < end {
-                part.push(self[j])
+                part.push(self[j].clone())
                 j += 1usize
             }
             out.push(part)
@@ -120,7 +120,7 @@ impl<T> Vec<T> {
             let mut part: Vec<T> = Vec.with_capacity(size)
             let mut j = 0usize
             while j < size {
-                part.push(self[i + j])
+                part.push(self[i + j].clone())
                 j += 1usize
             }
             out.push(part)

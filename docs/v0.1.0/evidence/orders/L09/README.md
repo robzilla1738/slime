@@ -138,3 +138,34 @@ python3 -B tools/ci_perf_guard.py --slime target/release/slime --out perf-head.j
 - **Host-OS runtime items deferred outside portable `std/`** (peer `S03` holds `runtime/slime-rt-io`, `runtime/slime-rt-tasks`, and `crates/slime-io`): memory-mapped files (`mmap`), child process spawn/wait/exit status/signals, bounded OS pipes, OS directory notifications (`inotify`/`kqueue`/`ReadDirectoryChangesW`), host locale & IANA timezone database lookups, and raw non-Unicode OS `dirent` syscalls.
 - **Campaigns and targets not run on this macOS host**: Linux and Windows runs, recovery of the missing `original_16` historical tasks, 40 blind counterparts, 10 small tools (`< 5 ms`, `< 300 KB`) on 3 OSes, 40-kernel Rust collection comparison, and Linux 142/142 inherited ops qualification.
 - **No `boat.dev` sandboxes created** for L09.
+
+---
+
+## 6. Round 2 review fixes (`#422`)
+
+Merged `origin/v0.1.0/integration` (`c1e77ac7`, P02 merge) at `ed310096` and fixed all four defect groups plus two minor items reported by `@l09-reviewer`:
+
+1. **`std/path.slime`**: added `is_win_root_or_drive_rel` / `is_override_bytes` and unified `root_prefix_len` so Windows `join`/`join_checked` reject root-relative (`\Windows\System32`, `/etc/passwd`) and drive-relative (`C:..\secret`, `C:secret`) overrides; `parent` preserves `C:\` and `\\server\share\` (returning `None` at the root itself); `normalize` preserves UNC `\\server\share\`.
+2. **`std/compress.slime`**: dynamic Huffman repeat codes (`16`/`17`/`18`) reject `lens.len() + rep > total` with `CompressError.InvalidBlock` instead of silently truncating; gzip `FHCRC` verifies `crc32(data[0..pos]) & 0xffff`; `deflate_decompress` rejects trailing unconsumed bytes (`br.pos < br.data.len() || br.bits >= 8u32`) after `BFINAL=1` (fixing trailing garbage in zlib and gzip).
+3. **`std/term.slime`**: `parse_key_event` scans ECMA-48 CSI parameter/intermediate bytes (`0x20..=0x3f`) through final byte (`0x40..=0x7e`), returning `(KeyEvent.Incomplete, 0usize)` on EOF and exact `consumed` byte counts for multi-byte sequences (`\x1b[5~` -> 4, `\x1b[1;5A` -> 6).
+4. **`std/vec.slime`**: `insert`, `chunks`, and `windows` now clone elements (`value.clone()`, `self[j].clone()`, `self[i + j].clone()`), matching `extend`/`min`/`max` so `Vec<String>` compiles cleanly without `E_MOVE_OUT_OF_BORROW` / `E_ALIAS_CONFLICT`.
+5. **Minor items**: fixed `std/graph.slime` doc comment (`BFS` -> `DFS`); updated `std/cli.slime` Zsh completion to include short flags (`'(-s --long)'{-s,--long}'[...]'`) and escape `[`/`]`/`'` via unified `push_shell_escaped`.
+6. **Left untouched intentionally**: `std/iter.slime:61` (`RangeIter` `-self.step` overflow) belongs to active peer order `D03` (PR #88); `std/option.slime:21` unconditional `@no_alloc` on `unwrap_or_else` is noted as pre-existing outside L09 scope.
+
+Round 2 verification:
+
+```sh
+cargo test --locked --offline -p slime-stdlib --no-fail-fast
+cargo build --locked --offline -p slime-cli --bin slime
+cargo test --locked --offline -p slime-cli --test l09_collections_and_tools --test l09_everyday_library --test ticket14_std_builtin_impls --test ticket15_everyday_ops --test ticket16_loop_any_list -- --test-threads=1
+python3 -B bench/v009/everyday/run_exam.py --slime target/debug/slime --manifest bench/v009/everyday/idiomatic_manifest.json --skip-fix --out target/idiomatic-exam.json
+python3 -B bench/v010/failure-corpus/check_everyday.py --verify-only
+bash tools/check_docs_codeblocks.sh
+cargo clippy --locked --workspace --all-targets -- -D warnings
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+git diff --check
+```
+
+Observed: `slime-stdlib` all pass, `l09_collections_and_tools` **5/5** (incl. `l09_round2_review_regressions_across_all_backends`), `l09_everyday_library` **7/7**, `ticket14`/`15`/`16` **8/8**, 43/43 import sweep, `bash -n` and `zsh -n` clean on generated completions (with `'`, `[`, `]`, and hyphenated command name), idiomatic exam **40/40** (`vm/jit/native`), `check_everyday.py --verify-only` OK, `check_docs_codeblocks.sh` **94/94**, workspace `clippy -D warnings` clean, `swarm.py verify` OK, `git diff --check` clean.
+
+Note: `std/cli.slime`, `std/compress.slime`, `std/graph.slime`, `std/path.slime`, `std/term.slime`, and `std/vec.slime` changed by only a few lines in Round 2 (small net growth vs Round 1's `+0.753%` `compiler_bytes`). Paired release `ci_perf_guard.py` was not re-run in Round 2.

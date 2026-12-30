@@ -310,7 +310,7 @@ impl Graph {
         count
     }
 
-    /// Iterative BFS reachability count from `start` using `Set<Id<GNode>>`.
+    /// Iterative DFS reachability count from `start` using `Set<Id<GNode>>`.
     pub fn reachable_count(self, start: Id<GNode>) -> usize {
         if !self.has_node(start) {
             return 0usize

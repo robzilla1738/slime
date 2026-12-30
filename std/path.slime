@@ -48,6 +48,43 @@ pub fn has_nul(b: [u8]) -> bool {
     false
 }
 
+fn is_win_root_or_drive_rel(b: [u8]) -> bool {
+    b.len() > 0usize && (is_sep(b[0usize], PathFlavor.Windows) || is_win_drive(b))
+}
+
+fn is_override_bytes(b: [u8], flavor: PathFlavor) -> bool {
+    match flavor {
+        PathFlavor.Posix => is_absolute_bytes(b, flavor)
+        PathFlavor.Windows => is_win_root_or_drive_rel(b)
+    }
+}
+
+/// Returns the byte length of the path root prefix that `normalize` / `parent` must preserve.
+fn root_prefix_len(b: [u8], flavor: PathFlavor) -> usize {
+    if b.len() == 0usize {
+        return 0usize
+    }
+    match flavor {
+        PathFlavor.Posix => if b[0usize] == 47u8 { 1usize } else { 0usize }
+        PathFlavor.Windows => {
+            if is_win_drive(b) {
+                if b.len() >= 3usize && is_sep(b[2usize], flavor) { 3usize } else { 2usize }
+            } else if b.len() >= 2usize && is_sep(b[0usize], flavor) && is_sep(b[1usize], flavor) {
+                let mut i = 2usize
+                while i < b.len() && is_sep(b[i], flavor) { i += 1usize }
+                while i < b.len() && !is_sep(b[i], flavor) { i += 1usize }
+                while i < b.len() && is_sep(b[i], flavor) { i += 1usize }
+                while i < b.len() && !is_sep(b[i], flavor) { i += 1usize }
+                if i < b.len() && is_sep(b[i], flavor) { i + 1usize } else { i }
+            } else if is_sep(b[0usize], flavor) {
+                1usize
+            } else {
+                0usize
+            }
+        }
+    }
+}
+
 pub fn is_absolute_bytes(b: [u8], flavor: PathFlavor) -> bool {
     if b.len() == 0usize {
         return false
@@ -181,7 +218,7 @@ impl OsPath {
         if child.len() == 0usize {
             return OsPath.from_bytes(self.bytes.as_slice())
         }
-        if is_absolute_bytes(child, flavor) || self.bytes.len() == 0usize {
+        if is_override_bytes(child, flavor) || self.bytes.len() == 0usize {
             return OsPath.from_bytes(child)
         }
         let mut out: Vec<u8> = Vec.with_capacity(self.bytes.len() + 1usize + child.len())
@@ -199,7 +236,7 @@ impl OsPath {
         if has_nul(self.bytes.as_slice()) || has_nul(rel) {
             return Err(PathError.ContainsNul)
         }
-        if is_absolute_bytes(rel, flavor) {
+        if is_override_bytes(rel, flavor) {
             return Err(PathError.AbsoluteOverride)
         }
         let mut depth = 0i64
@@ -244,16 +281,38 @@ impl OsPath {
         let mut start_idx = 0usize
         let mut abs = false
         let mut prefix: Vec<u8> = Vec.new()
+        let root_len = root_prefix_len(b, flavor)
         if flavor == PathFlavor.Windows && is_win_drive(b) {
             prefix.push(b[0usize])
             prefix.push(b[1usize])
             start_idx = 2usize
-            if b.len() >= 3usize && is_sep(b[2usize], flavor) {
+            if root_len == 3usize {
                 prefix.push(92u8)
                 abs = true
                 start_idx = 3usize
             }
-        } else if is_absolute_bytes(b, flavor) {
+        } else if flavor == PathFlavor.Windows && b.len() >= 2usize && is_sep(b[0usize], flavor) && is_sep(b[1usize], flavor) {
+            abs = true
+            prefix.push(92u8)
+            prefix.push(92u8)
+            let mut p = 2usize
+            while p < b.len() && is_sep(b[p], flavor) { p += 1usize }
+            let srv_start = p
+            while p < b.len() && !is_sep(b[p], flavor) { p += 1usize }
+            push_bytes(mut prefix, b[srv_start..p])
+            while p < b.len() && is_sep(b[p], flavor) { p += 1usize }
+            let sh_start = p
+            while p < b.len() && !is_sep(b[p], flavor) { p += 1usize }
+            if p > sh_start {
+                prefix.push(92u8)
+                push_bytes(mut prefix, b[sh_start..p])
+            }
+            if p < b.len() && is_sep(b[p], flavor) {
+                prefix.push(92u8)
+                p += 1usize
+            }
+            start_idx = p
+        } else if root_len == 1usize {
             abs = true
             prefix.push(sep)
             start_idx = 1usize
@@ -319,20 +378,18 @@ impl OsPath {
 
     pub fn parent(self, flavor: PathFlavor) -> Option<OsPath> {
         let b = self.bytes.as_slice()
+        let min_len = root_prefix_len(b, flavor)
         let mut end = b.len()
-        while end > 0usize && is_sep(b[end - 1usize], flavor) {
+        while end > min_len && is_sep(b[end - 1usize], flavor) {
             end -= 1usize
         }
-        if end == 0usize {
+        if end <= min_len {
             return None
         }
-        while end > 0usize && !is_sep(b[end - 1usize], flavor) {
+        while end > min_len && !is_sep(b[end - 1usize], flavor) {
             end -= 1usize
         }
-        if end == 0usize {
-            return Some(OsPath.from_str(""))
-        }
-        while end > 1usize && is_sep(b[end - 1usize], flavor) {
+        while end > min_len && is_sep(b[end - 1usize], flavor) {
             end -= 1usize
         }
         Some(OsPath.from_bytes(b[0usize..end]))

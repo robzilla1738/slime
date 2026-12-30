@@ -512,10 +512,98 @@ pub fn main() {
     assert match spec.parse(["--bogus"]) { Err(CliError.UnknownOption(_)) => true, _ => false }
     assert match spec.parse(["--help"]) { Err(CliError.HelpRequested) => true, _ => false }
     assert spec.render_completion(Shell.Bash).contains("--delta")
-    assert spec.render_completion(Shell.Zsh).contains("'--delta")
+    assert spec.render_completion(Shell.Zsh).contains("'(-d --delta)'{{-d,--delta}}'[")
     assert spec.render_completion(Shell.Fish).contains("-l delta")
     println("ok")
 }
 "#;
     assert_eq!(run_slime_all_backends("tools_edges", src), "ok\n");
+}
+
+#[test]
+fn l09_round2_review_regressions_across_all_backends() {
+    // Valid gzip with FHCRC for "abc" computed via Python zlib.crc32.
+    let py = Command::new("python3")
+        .args([
+            "-c",
+            "import zlib; hdr=bytes([0x1f,0x8b,0x08,0x02,0,0,0,0,0,0xff]); hcrc=zlib.crc32(hdr)&0xffff; co=zlib.compressobj(wbits=-15); body=co.compress(b'abc')+co.flush(); crc=zlib.crc32(b'abc')&0xffffffff; print((hdr+hcrc.to_bytes(2,'little')+body+crc.to_bytes(4,'little')+(3).to_bytes(4,'little')).hex())",
+        ])
+        .output()
+        .expect("python gzip fhcrc");
+    assert!(py.status.success());
+    let hex = String::from_utf8_lossy(&py.stdout);
+    let hex = hex.trim();
+    let gz_hcrc_hdr: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex byte"))
+        .collect();
+    let mut gz_bad_hcrc = gz_hcrc_hdr.clone();
+    gz_bad_hcrc[10] ^= 0xff;
+
+    let src = format!(
+        r#"
+use std.cli.{{CliSpec, OptKind, Shell}}
+use std.compress.{{deflate_decompress, gzip_decompress, zlib_decompress}}
+use std.path.{{OsPath, PathFlavor}}
+use std.term.{{KeyEvent, parse_key_event}}
+
+pub fn main() {{
+    // 1. Windows path root/drive-relative escapes, parent, and UNC normalize.
+    let win_root = OsPath.from_str("C:\\app")
+    assert win_root.join_checked("\\Windows\\System32".as_bytes(), PathFlavor.Windows).is_err()
+    assert win_root.join_checked("/etc/passwd".as_bytes(), PathFlavor.Windows).is_err()
+    assert win_root.join_checked("C:..\\secret".as_bytes(), PathFlavor.Windows).is_err()
+    assert win_root.join_checked("C:secret".as_bytes(), PathFlavor.Windows).is_err()
+    assert OsPath.from_str("C:\\file.txt").parent(PathFlavor.Windows).unwrap().to_str() == Ok(String.from("C:\\"))
+    assert OsPath.from_str("C:\\").parent(PathFlavor.Windows).is_none()
+    assert OsPath.from_str("\\\\server\\share\\a\\..\\b").normalize(PathFlavor.Windows).to_str() == Ok(String.from("\\\\server\\share\\b"))
+    assert OsPath.from_str("\\\\server\\share\\a").parent(PathFlavor.Windows).unwrap().to_str() == Ok(String.from("\\\\server\\share\\"))
+    assert OsPath.from_str("\\\\server\\share").parent(PathFlavor.Windows).is_none()
+
+    // 2. Compress corrupt stream rejections (repeat overflow, FHCRC, trailing bytes).
+    let dyn_over: [u8; 13] = [5u8, 192u8, 33u8, 9u8, 0u8, 0u8, 0u8, 0u8, 160u8, 255u8, 175u8, 237u8, 0u8]
+    assert deflate_decompress(dyn_over.as_slice()).is_err()
+    let z_trail: [u8; 15] = [120u8, 156u8, 75u8, 76u8, 74u8, 6u8, 0u8, 222u8, 173u8, 190u8, 239u8, 2u8, 77u8, 1u8, 39u8]
+    assert zlib_decompress(z_trail.as_slice()).is_err()
+    let gz_ok: [u8; {gol}] = {gob}
+    let gz_bad: [u8; {gbl}] = {gbb}
+    let Ok(gout) = gzip_decompress(gz_ok.as_slice()) else {{ assert false; return }}
+    assert gout.len() == 3usize && gout[0usize] == 97u8 && gout[2usize] == 99u8
+    assert gzip_decompress(gz_bad.as_slice()).is_err()
+
+    // 3. Multi-byte CSI framing.
+    let pgup: [u8; 4] = [27u8, 91u8, 53u8, 126u8]
+    assert parse_key_event(pgup.as_slice()) == (KeyEvent.Unknown, 4usize)
+    let ctrl_up: [u8; 6] = [27u8, 91u8, 49u8, 59u8, 53u8, 65u8]
+    assert parse_key_event(ctrl_up.as_slice()) == (KeyEvent.Unknown, 6usize)
+    let partial: [u8; 5] = [27u8, 91u8, 49u8, 59u8, 53u8]
+    assert parse_key_event(partial.as_slice()) == (KeyEvent.Incomplete, 0usize)
+    let del: [u8; 4] = [27u8, 91u8, 51u8, 126u8]
+    assert parse_key_event(del.as_slice()) == (KeyEvent.Delete, 4usize)
+
+    // 4. Non-Copy Vec<String> insert, chunks, windows.
+    let mut vs: Vec<String> = Vec.new()
+    vs.push(String.from("a"))
+    vs.push(String.from("c"))
+    vs.insert(1usize, String.from("b"))
+    assert vs.len() == 3usize && vs[0usize].as_str() == "a" && vs[1usize].as_str() == "b" && vs[2usize].as_str() == "c"
+    let cs = vs.chunks(2usize)
+    assert cs.len() == 2usize && cs[0usize][1usize].as_str() == "b" && cs[1usize][0usize].as_str() == "c"
+    let ws = vs.windows(2usize)
+    assert ws.len() == 2usize && ws[1usize][0usize].as_str() == "b" && ws[1usize][1usize].as_str() == "c"
+
+    // 5. Zsh short flag + bracket escaping in help text.
+    let mut cli = CliSpec.new("tool", "demo")
+    cli.add_flag("verbose", "v", "mode [fast]")
+    let zsh = cli.render_completion(Shell.Zsh)
+    assert zsh.contains("'(-v --verbose)'{{{{-v,--verbose}}}}'[mode \\[fast\\]]'")
+    println("ok")
+}}
+"#,
+        gol = gz_hcrc_hdr.len(),
+        gob = fmt_u8_array(&gz_hcrc_hdr),
+        gbl = gz_bad_hcrc.len(),
+        gbb = fmt_u8_array(&gz_bad_hcrc),
+    );
+    assert_eq!(run_slime_all_backends("round2_regs", &src), "ok\n");
 }

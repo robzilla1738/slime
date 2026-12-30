@@ -219,22 +219,29 @@ pub fn parse_key_event(input: [u8]) -> (KeyEvent, usize) {
         }
         let b1 = input[1usize]
         if b1 == 91u8 {
-            if n < 3usize {
+            let mut i = 2usize
+            while i < n && input[i] >= 0x20u8 && input[i] <= 0x3fu8 {
+                i += 1usize
+            }
+            if i >= n {
                 return (KeyEvent.Incomplete, 0usize)
             }
-            let b2 = input[2usize]
-            if b2 == 65u8 { return (KeyEvent.Up, 3usize) }
-            if b2 == 66u8 { return (KeyEvent.Down, 3usize) }
-            if b2 == 67u8 { return (KeyEvent.Right, 3usize) }
-            if b2 == 68u8 { return (KeyEvent.Left, 3usize) }
-            if b2 == 72u8 { return (KeyEvent.Home, 3usize) }
-            if b2 == 70u8 { return (KeyEvent.End, 3usize) }
-            if b2 == 51u8 {
-                if n < 4usize { return (KeyEvent.Incomplete, 0usize) }
-                if input[3usize] == 126u8 { return (KeyEvent.Delete, 4usize) }
-                return (KeyEvent.Unknown, 4usize)
+            let fin = input[i]
+            if !(fin >= 0x40u8 && fin <= 0x7eu8) {
+                return (KeyEvent.Unknown, i + 1usize)
             }
-            return (KeyEvent.Unknown, 3usize)
+            let consumed = i + 1usize
+            if consumed == 3usize {
+                if fin == 65u8 { return (KeyEvent.Up, 3usize) }
+                if fin == 66u8 { return (KeyEvent.Down, 3usize) }
+                if fin == 67u8 { return (KeyEvent.Right, 3usize) }
+                if fin == 68u8 { return (KeyEvent.Left, 3usize) }
+                if fin == 72u8 { return (KeyEvent.Home, 3usize) }
+                if fin == 70u8 { return (KeyEvent.End, 3usize) }
+            } else if consumed == 4usize && input[2usize] == 51u8 && fin == 126u8 {
+                return (KeyEvent.Delete, 4usize)
+            }
+            return (KeyEvent.Unknown, consumed)
         }
         return (KeyEvent.Alt(b1), 2usize)
     }

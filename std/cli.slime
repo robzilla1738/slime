@@ -131,12 +131,16 @@ impl ParsedArgs {
     }
 }
 
-fn push_shell_sq(mut out: String, s: str) {
+fn push_shell_escaped(mut out: String, s: str, escape_brackets: bool) {
     let b = s.as_bytes()
     let mut i = 0usize
     while i < b.len() {
         if b[i] == 39u8 {
             out.push_str("'\\''")
+            i += 1usize
+        } else if escape_brackets && (b[i] == 91u8 || b[i] == 93u8) {
+            out.push_str("\\")
+            let _ = out.push_scalar(b[i].to_u32())
             i += 1usize
         } else if b[i] < 128u8 {
             let _ = out.push_scalar(b[i].to_u32())
@@ -432,10 +436,22 @@ impl CliSpec {
                 out.push_str(cmd)
                 out.push_str("\n_arguments \\\n  '(-h --help)'{-h,--help}'[Show help]'")
                 for opt in self.options {
-                    out.push_str(" \\\n  '--")
-                    out.push_str(opt.long.as_str())
-                    out.push_str("[")
-                    push_shell_sq(mut out, opt.help.as_str())
+                    if opt.short.len() > 0usize {
+                        out.push_str(" \\\n  '(-")
+                        out.push_str(opt.short.as_str())
+                        out.push_str(" --")
+                        out.push_str(opt.long.as_str())
+                        out.push_str(")'{-")
+                        out.push_str(opt.short.as_str())
+                        out.push_str(",--")
+                        out.push_str(opt.long.as_str())
+                        out.push_str("}'[")
+                    } else {
+                        out.push_str(" \\\n  '--")
+                        out.push_str(opt.long.as_str())
+                        out.push_str("[")
+                    }
+                    push_shell_escaped(mut out, opt.help.as_str(), true)
                     out.push_str("]'")
                 }
                 out.push_str("\n")
@@ -455,7 +471,7 @@ impl CliSpec {
                     }
                     if opt.help.len() > 0usize {
                         out.push_str(" -d '")
-                        push_shell_sq(mut out, opt.help.as_str())
+                        push_shell_escaped(mut out, opt.help.as_str(), false)
                         out.push_str("'")
                     }
                     out.push_str("\n")
