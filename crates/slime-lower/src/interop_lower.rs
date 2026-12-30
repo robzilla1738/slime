@@ -102,10 +102,11 @@ fn lower_abi(
         {
             continue;
         }
+        let from_std = hir.def(fid).is_some_and(|d| d.from_std);
         let selected = match scope {
             ExportScope::ExplicitOnly => f.attrs.export.is_some(),
             ExportScope::PublicFallback if has_explicit_exports => f.attrs.export.is_some(),
-            ExportScope::PublicFallback => matches!(f.vis, Visibility::Public(_)),
+            ExportScope::PublicFallback => !from_std && matches!(f.vis, Visibility::Public(_)),
         };
         if !selected || !f.generics.is_empty() {
             continue;

@@ -1,122 +1,34 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BinOp {
-    // Checked integer arithmetic (traps on overflow/div0 in debug & release)
-    CheckedAdd,
-    CheckedSub,
-    CheckedMul,
-    CheckedDiv,
-    CheckedRem,
-    // Explicit wrapping integer arithmetic
-    WrapAdd,
-    WrapSub,
-    WrapMul,
-    // Explicit saturating integer arithmetic
-    SatAdd,
-    SatSub,
-    SatMul,
-    // Bitwise & checked shifts (trap if rhs >= bit_width)
-    BitAnd,
-    BitOr,
-    BitXor,
-    Shl,
-    Shr,
-    // Floating-point arithmetic
-    FAdd,
-    FSub,
-    FMul,
-    FDiv,
-    FRem,
-    FMin,
-    FMax,
-    FPow,
-    FAtan2,
-    // Vector & Matrix arithmetic
-    VecAdd,
-    VecSub,
-    VecMul,
-    VecDiv,
-    VecScale,
-    VecDot,
-    VecCross,
-    MatVecMul,
-    MatMul,
-    // Comparisons
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    // Boolean logic
-    And,
-    Or,
+macro_rules! define_binop_enum {
+    ($(($variant:ident, $($rest:tt)*)),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum BinOp {
+            $($variant,)*
+        }
+    };
 }
+crate::for_each_binop!(define_binop_enum);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum UnOp {
-    CheckedNeg,
-    WrapNeg,
-    FNeg,
-    FExp,
-    FLog,
-    FLog2,
-    FTan,
-    FAbs,
-    FSqrt,
-    FFloor,
-    FCeil,
-    FRound,
-    FSin,
-    FCos,
-    Not,
-    BitNot,
-    CountOnes,
-    LeadingZeros,
-    TrailingZeros,
-    VecNeg,
-    VecLen,
-    VecNormalize,
+macro_rules! define_unop_enum {
+    ($(($variant:ident, $($rest:tt)*)),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum UnOp {
+            $($variant,)*
+        }
+    };
 }
+crate::for_each_unop!(define_unop_enum);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CastKind {
-    I32ToI64,
-    I64ToI32Checked,
-    I64ToI32Trunc,
-    U32ToU64,
-    U32ToI64,
-    U64ToU32Checked,
-    I64ToU64Checked,
-    U64ToI64Checked,
-    I32ToU32Checked,
-    U32ToI32Checked,
-    I32ToU32Wrap,
-    U32ToI32Wrap,
-    I32ToF32,
-    I32ToF64,
-    I64ToF32,
-    U64ToF32,
-    U64ToF64,
-    I64ToF64,
-    U32ToF32,
-    U32ToF64,
-    F32ToF64,
-    F64ToF32,
-    F32ToI32Checked,
-    F32ToU32Checked,
-    F64ToU32Checked,
-    F64ToI64Checked,
-    I64ToU64Wrap,
-    U64ToI64Wrap,
-    F32ToBits,
-    F64ToBits,
-    BitsToF32,
-    BitsToF64,
-    BoolToU32,
-    U32ToBool,
+macro_rules! define_cast_enum {
+    ($(($variant:ident, $($rest:tt)*)),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum CastKind {
+            $($variant,)*
+        }
+    };
 }
+crate::for_each_cast!(define_cast_enum);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AggregateKind {
