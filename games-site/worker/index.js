@@ -193,7 +193,7 @@ async function play(url, env) {
   const key = url.pathname.match(/^\/g\/([\w-]{20,40})$/)?.[1];
   const o = key && await env.STORE.get("game/" + key);
   if (!o) return new Response("Not found", { status: 404 });
-  return new Response(o.body, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": `${UPLOAD}; frame-ancestors https://${env.SITE_HOST}`, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-robots-tag": "noindex", "cache-control": "public, max-age=300" } });
+  return new Response(o.body, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": `${UPLOAD}; frame-ancestors https://${env.SITE_HOST}`, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-robots-tag": "noindex", "cache-control": "public, no-transform, max-age=300" } });
 }
 
 /** One stretch of a file, as a `Range` header asks for it. Anything unusual gets the whole file. */
@@ -221,7 +221,9 @@ async function site(url, req, env) {
   if (film) r.headers.set("accept-ranges", "bytes");
   if (page.ok && /^\/(film|frame|art|covers|font)\//.test(url.pathname)) r.headers.set("cache-control", "public, max-age=86400");
   const csp = url.pathname.startsWith("/games/") ? `${SEALED}; frame-ancestors 'self'`
-    : `default-src 'none'; script-src 'self' 'wasm-unsafe-eval' ${issuer}; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; img-src 'self' data: blob:; connect-src 'self' ${issuer}; frame-src 'self' https://${env.PLAY_HOST}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`;
+    : `default-src 'none'; script-src 'self' 'wasm-unsafe-eval' ${issuer} https://cdn.protect.clerk.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; img-src 'self' data: blob:; connect-src 'self' ${issuer} https://*.protect.clerk.com https://*.client.protect.clerk.com:*; frame-src 'self' https://${env.PLAY_HOST}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`;
+  // Keep automatic analytics scripts out of the sandbox and sign-in page.
+  if (r.headers.get("content-type")?.startsWith("text/html")) r.headers.set("cache-control", "public, no-transform, max-age=0, must-revalidate");
   r.headers.set("content-security-policy", csp);
   r.headers.set("x-content-type-options", "nosniff");
   r.headers.set("referrer-policy", "strict-origin-when-cross-origin");

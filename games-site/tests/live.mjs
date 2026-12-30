@@ -37,8 +37,11 @@ const checks = {
     assert.equal(to.origin + to.pathname, "https://accounts.slimelang.org/sign-in");
     assert.equal(to.searchParams.get("redirect_url"), "https://games.slimelang.org/#games");
     if (play) {
+      const environment = await (await fetch("https://clerk.slimelang.org/v1/environment")).json();
+      assert.equal(environment.display_config.sign_in_url, to.origin + to.pathname);
+      assert.deepEqual(environment.user_settings.attributes.email_address.first_factors, ["email_code"]);
       const portal = await fetch(to);
-      assert.equal(portal.status, 200);
+      assert.equal(portal.status, 200, `Clerk portal HTTP ${portal.status} (cf-mitigated: ${portal.headers.get("cf-mitigated")})`);
       const keys = await fetch("https://clerk.slimelang.org/.well-known/jwks.json");
       assert((await keys.json()).keys.length > 0);
     }

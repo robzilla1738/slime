@@ -200,7 +200,7 @@ function gamePage(id) {
   };
 }
 function talkForm() {
-  if (store.signIn && !store.me) return `<form action="${store.signIn}"><input type="hidden" name="back" value="${esc(location.hash)}"><button class="button glass">Sign in with email to comment</button></form>`;
+  if (store.signIn && !store.me) return `<a class="button glass" href="${store.signIn}?back=${encodeURIComponent(location.hash)}">Sign in with email to comment</a>`;
   return `<form id="comment-form" novalidate>
     ${store.preview ? `<div class="field"><label for="comment-name">Your name</label><input type="text" id="comment-name" maxlength="40" autocomplete="nickname" value="${esc(remember.get("name") || "")}"></div>` : ""}
     <div class="field"><label for="comment-text">Your comment</label><textarea id="comment-text" maxlength="1000" style="min-height:104px"></textarea></div>
@@ -261,8 +261,14 @@ const blank = () => ({ how: "link", url: "", title: "", tagline: "", about: "", 
 let draft = { ...blank(), ...(remember.get("draft") || {}) }, picture = null, file = null;
 
 function sharePage() {
-  if (store.signIn && !store.me && store.state === "ready") {
-    view.innerHTML = `<section class="page wrap"><h1>Share a game</h1><p class="intro">We'll email you a sign-in code. Your games and comments show a player name. Your email stays private.</p><form action="${store.signIn}" style="margin-top:26px"><input type="hidden" name="back" value="#share"><button class="button bright">Sign in with email</button></form></section>`;
+  if (store.signIn && store.state !== "ready") {
+    view.innerHTML = store.state === "loading"
+      ? '<section class="page wrap"><h1>Share a game</h1><p role="status">Checking sign-in…</p></section>'
+      : '<section class="page wrap"><h1>Share a game</h1><p>Couldn’t load your account.</p><button data-act="reload">Try again</button></section>';
+    return;
+  }
+  if (store.signIn && !store.me) {
+    view.innerHTML = `<section class="page wrap"><h1>Share a game</h1><p class="intro">We'll email you a sign-in code. Your games and comments show a player name. Your email stays private.</p><a class="button bright" style="margin-top:26px" href="${store.signIn}?back=%23share">Sign in with email</a></section>`;
     return;
   }
   const pick = (name, type, all, on) => all.map(([v, t]) => `<label class="pick"><input type="${type}" name="${name}" value="${v}"${on(v) ? " checked" : ""}><span>${t}</span></label>`).join("");
@@ -488,7 +494,7 @@ function redraw(force) {
   } else if (route.startsWith("game-") || route === "review") {
     if (drawn !== print()) paint();
     comments(route.slice(5));
-  } else if (route === "share" && drawn !== print() && !view.querySelector("form#share-form")) paint();
+  } else if (route === "share" && drawn !== print() && (!store.me || !view.querySelector("form#share-form"))) paint();
   for (const b of document.querySelectorAll("[data-vote]")) {
     const g = store.games.find(x => x.id === b.dataset.vote);
     if (!g) continue;

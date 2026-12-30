@@ -2,7 +2,7 @@
 
 A place to share, find, vote for and play games made with Slime. "Slime Games" is a working name.
 
-**Putting it online? Follow [GO-LIVE.md](GO-LIVE.md).** It's meant for games.slimelang.org and isn't there yet.
+**Putting it online? Follow [GO-LIVE.md](GO-LIVE.md).** Production runs at https://games.slimelang.org.
 
 - `web/` is the whole page. It needs no build step.
   - `app.js` draws the pages, `store.js` keeps the data and `home.js` is the front page.

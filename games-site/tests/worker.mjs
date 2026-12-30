@@ -19,7 +19,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
   compatibilityDate: "2026-08-01",
   bindings: { SITE_HOST: "games.test", PLAY_HOST: "play.test", OWNER_CLERK_ID: "user_boss" },
   d1Databases: ["DB"], r2Buckets: ["STORE"],
-  serviceBindings: { ASSETS: r => new Response("page " + new URL(r.url).pathname, { headers: { "content-type": "text/html" } }) },
+  serviceBindings: { ASSETS: r => new Response("page " + new URL(r.url).pathname, { headers: { "content-type": r.url.endsWith(".mp4") ? "video/mp4" : "text/html" } }) },
   outboundService: async r => {
     if (r.url === issuer + "/.well-known/jwks.json") return Response.json({ keys: [key] });
     return new Response("no", { status: 500 });
@@ -114,7 +114,7 @@ const tests = {
   },
   async "the page may use everything it needs, and nothing from elsewhere"() {
     const csp = (await go("/")).headers.get("content-security-policy");
-    for (const rule of ["script-src 'self' 'wasm-unsafe-eval' https://clerk.slimelang.org", "media-src 'self'", "font-src 'self'", "connect-src 'self' https://clerk.slimelang.org"]) assert(csp.includes(rule + ";"), rule);
+    for (const rule of ["script-src 'self' 'wasm-unsafe-eval' https://clerk.slimelang.org https://cdn.protect.clerk.com", "media-src 'self'", "font-src 'self'", "connect-src 'self' https://clerk.slimelang.org https://*.protect.clerk.com https://*.client.protect.clerk.com:*"]) assert(csp.includes(rule + ";"), rule);
     assert(!/fonts\.g/.test(csp));
   },
   async "the film comes in parts, the way Safari asks for it"() {
