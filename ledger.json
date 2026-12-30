@@ -232,12 +232,6 @@
    "since": "2026-12-30T01:11:52Z",
    "until": "2026-12-30T13:11:52Z"
   },
-  "H10": {
-   "agent": "willow",
-   "branch": "v0.1.0/work/H10-split-the-native-backend",
-   "since": "2026-12-30T01:11:12Z",
-   "until": "2026-12-30T13:11:12Z"
-  },
   "H13": {
    "agent": "birch",
    "branch": "v0.1.0/work/H13-split-the-command-line-tool",
@@ -354,6 +348,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/H08/README.md",
    "since": "2026-12-30T01:11:15Z",
    "submitted": "2026-12-30T02:05:13Z"
+  },
+  "H10": {
+   "agent": "willow",
+   "branch": "v0.1.0/work/H10-split-the-native-backend",
+   "commit": "0545a204f18c0cae9a04d7f9411bbd31b0bafd7d",
+   "evidence": "docs/v0.1.0/evidence/orders/H10/README.md",
+   "since": "2026-12-30T01:11:12Z",
+   "submitted": "2026-12-30T02:06:06Z"
   },
   "H11": {
    "agent": "spruce",
