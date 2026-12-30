@@ -434,8 +434,9 @@
    "agent": "l06-builder",
    "branch": "v0.1.0/work/L06-make-resource-effects-composable",
    "since": "2026-12-30T08:21:24Z",
-   "until": "2026-12-30T20:24:28Z",
+   "until": "2026-12-30T20:26:48Z",
    "writes": [
+    "contracts/v007_ops.toml",
     "crates/slime-check/src/t11.rs",
     "crates/slime-cli/src/cap_providers.rs",
     "crates/slime-mir/src/no_alloc.rs",
