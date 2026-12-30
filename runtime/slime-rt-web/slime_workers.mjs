@@ -45,8 +45,14 @@ async function compileWorkerWasm({ wasm, response, loadMode = "auto", maxDownloa
   const t0 = performance.now();
   let module, downloadBytes = 0, transferMode = "module", streaming = false;
   if (wasm instanceof WebAssembly.Module) {
+    if (loadMode === "streaming") {
+      throw new Error("Streaming Wasm compilation requires an HTTP(S) application/wasm Response");
+    }
     module = wasm;
   } else if (wasm !== undefined && wasm !== null) {
+    if (loadMode === "streaming") {
+      throw new Error("Streaming Wasm compilation requires an HTTP(S) application/wasm Response");
+    }
     const buf = ArrayBuffer.isView(wasm) ? wasm.buffer : wasm;
     if (isDetachedBuffer(buf)) throw new TypeError("Wasm source buffer is detached");
     downloadBytes = wasm.byteLength;
@@ -119,12 +125,19 @@ function openWorker(Worker, workerUrl, web, timeoutMs) {
       fail(new Error("Worker protocol error: unexpected duplicate message"));
       return;
     }
-    if (message.id !== undefined && message.id !== pending.id) {
+    if (message.id !== pending.id) {
       fail(new Error("Worker protocol error: mismatched or duplicate message id"));
       return;
     }
-    if (message.error !== undefined) fail(new Error(message.error));
-    else pending.resolve(message);
+    const current = pending;
+    pending = null;
+    if (message.error !== undefined) {
+      const err = new Error(message.error);
+      if (!failure) failure = err;
+      current.reject(failure);
+    } else {
+      current.resolve(message);
+    }
   }
   if (web) {
     worker.onmessage = event => receive(event.data);

@@ -85,8 +85,14 @@ async function compileWasmSource({ wasm, response, loadMode = "auto", maxDownloa
   const t0 = performance.now();
   let module, downloadBytes = 0, transferMode = "module", streaming = false;
   if (wasm instanceof WebAssembly.Module) {
+    if (loadMode === "streaming") {
+      throw new Error("Streaming Wasm compilation requires an HTTP(S) application/wasm Response");
+    }
     module = wasm;
   } else if (wasm !== undefined && wasm !== null) {
+    if (loadMode === "streaming") {
+      throw new Error("Streaming Wasm compilation requires an HTTP(S) application/wasm Response");
+    }
     const buf = ArrayBuffer.isView(wasm) ? wasm.buffer : wasm;
     if (isDetachedBuffer(buf)) throw new TypeError("Wasm source buffer is detached");
     downloadBytes = wasm.byteLength;
@@ -494,7 +500,7 @@ export async function loadCompute(name, options = {}) {
   let busy = false;
   const allocate = Symbol();
   const resident = Symbol();
-  async function execute(target, count, views, steps, mode) {
+  async function execute(target, count, views, steps, mode, tileChunk) {
     if (!runner || busy) throw new Error("Compute kernel is busy or destroyed");
     if (!Number.isInteger(count) || count < 0 || count > 0xffffffff) throw new RangeError("Expected u32 count");
     if (!Number.isInteger(steps) || steps < 1 || steps > 0xffffffff) throw new RangeError("Expected positive u32 steps");
@@ -534,8 +540,9 @@ export async function loadCompute(name, options = {}) {
       if (runner.backend === "cpu") {
         // Run all chunks synchronously before yielding so mid-flight input
         // detachment cannot corrupt later chunks while keeping busy observable.
-        for (let i = 0; i < count; i += runner.limit) {
-          const n = Math.min(count - i, runner.limit);
+        const stepLimit = tileChunk && tileChunk > 0 ? Math.min(tileChunk, runner.limit) : runner.limit;
+        for (let i = 0; i < count; i += stepLimit) {
+          const n = Math.min(count - i, stepLimit);
           const chunk = inputs.map((input, j) => {
             if (args[j].uniform) return input;
             const start = i * args[j].bytes;
@@ -548,8 +555,8 @@ export async function loadCompute(name, options = {}) {
         for (let i = 0; i < count; i += runner.limit) {
           const n = Math.min(count - i, runner.limit);
           const chunk = inputs.map((input, j) => {
-            if (args[j].uniform) return input;
             if (isDetachedBuffer(input.buffer)) throw new TypeError("Input " + j + " buffer was detached during execution");
+            if (args[j].uniform) return input;
             const start = i * args[j].bytes;
             return input.subarray(start, start + length(args[j], n));
           });
@@ -582,6 +589,7 @@ export async function loadCompute(name, options = {}) {
       return execute(alternate, count, [state, ...views], steps, resident);
     },
     runSteps(count, steps, ...views) { return execute(allocate, count, views, steps); },
+    runStepsTiled(chunk, count, steps, ...views) { return execute(allocate, count, views, steps, undefined, chunk); },
     runStepsInto(output, count, steps, ...views) { return execute(output, count, views, steps); },
     run(count, ...views) { return execute(allocate, count, views, 1); },
     runInto(output, count, ...views) { return execute(output, count, views, 1); },

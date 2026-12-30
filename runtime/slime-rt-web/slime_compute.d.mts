@@ -20,7 +20,26 @@ export interface WebCapabilities {
   readonly webgpu: boolean;
   readonly jspi: boolean;
 }
+export interface WorkerComputeLike {
+  readonly backend: "workers";
+  readonly outputStride: number;
+  readonly stats: {
+    readonly workers: number;
+    readonly startupMs: number;
+    readonly workerSpawnMs: number;
+    readonly compileMs: number;
+    readonly downloadBytes: number;
+    readonly transferMode: "streaming" | "buffered" | "memory" | "module";
+    readonly streaming: boolean;
+    readonly shared: boolean;
+  };
+  readonly lastRun: Record<string, unknown> | null;
+  run(count: number, ...inputs: ArrayBufferView[]): Promise<Uint8Array>;
+  runSteps(count: number, steps: number, ...inputs: ArrayBufferView[]): Promise<Uint8Array>;
+  destroy(): Promise<void>;
+}
 export interface ComputeLoadStats {
+  /** Bytes downloaded/read for the `.wasm` module (excludes companion `.mjs`/`.wgsl` assets). */
   readonly downloadBytes: number;
   readonly transferMode: "streaming" | "buffered" | "memory" | "module" | "gpu";
   readonly streaming: boolean;
@@ -48,8 +67,9 @@ export interface ComputeOptions<D = Device> {
   maxTransferBytes?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  workerUrl?: string | URL;
   workerSource?: string;
-  workerLoader?: { loadWorkerCompute(name: KernelName, options?: Record<string, unknown>): Promise<ComputeKernel<D>> };
+  workerLoader?: { loadWorkerCompute(name: KernelName, options?: Record<string, unknown>): Promise<WorkerComputeLike> };
   imports?: WebAssembly.Imports;
   wgsl?: string;
 }
@@ -72,5 +92,7 @@ export interface ComputeKernel<D = Device> {
   destroy(): void;
 }
 export function probeWebCapabilities(): WebCapabilities;
-export function loadCompute<D extends Device = Device>(name: KernelName, options?: ComputeOptions<D>): Promise<ComputeKernel<D>>;
+export function loadCompute(name: KernelName, options: ComputeOptions & { backend: "workers" }): Promise<WorkerComputeLike>;
+export function loadCompute<D extends Device = Device>(name: KernelName, options?: ComputeOptions<D> & { backend?: Exclude<ComputeBackend, "workers"> }): Promise<ComputeKernel<D>>;
+export function loadCompute<D extends Device = Device>(name: KernelName, options?: ComputeOptions<D>): Promise<ComputeKernel<D> | WorkerComputeLike>;
 export function loadStreamingCompute<D extends Device = Device>(name: KernelName, options?: Omit<ComputeOptions<D>, "loadMode">): Promise<ComputeKernel<D>>;

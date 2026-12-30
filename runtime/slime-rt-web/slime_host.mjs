@@ -588,12 +588,12 @@ export class SlimeLinearMemory {
     const effAlign = validateAlign(align);
     if (typeof this.exports.__slime_bump_alloc === "function") {
       const ptr = invoke(this.exports, this.memory, "__slime_bump_alloc", [size, effAlign]) >>> 0;
-      this.checkRange(ptr, size);
-      if (ptr % effAlign !== 0) throw new SlimeTrapError(SLIME_TRAP.ALIGNMENT);
-      this.highWater = Math.max(this.highWater, ptr + size);
       if (ptr === 0 && size > 0) {
         throw new SlimeTrapError(SLIME_TRAP.OOM, `module bump alloc returned null for ${size} bytes`);
       }
+      this.checkRange(ptr, size);
+      if (ptr % effAlign !== 0) throw new SlimeTrapError(SLIME_TRAP.ALIGNMENT);
+      this.highWater = Math.max(this.highWater, ptr + size);
       return ptr;
     }
     const start = alignUp(this.bumpCursor, effAlign);
@@ -701,7 +701,13 @@ export class SlimeLinearMemory {
   }
 
   checkRange(offset, byteLength) {
-    if (offset < 0 || byteLength < 0 || offset + byteLength > this.memory.buffer.byteLength) {
+    if (
+      !Number.isSafeInteger(offset) ||
+      !Number.isSafeInteger(byteLength) ||
+      offset < 0 ||
+      byteLength < 0 ||
+      offset + byteLength > this.memory.buffer.byteLength
+    ) {
       throw new SlimeTrapError(
         SLIME_TRAP.BOUNDS,
         `memory access [${offset}, ${offset + byteLength}) out of bounds (${this.memory.buffer.byteLength})`
@@ -952,8 +958,12 @@ export function createSlimeImports(getMemory, options = {}) {
 
   const readMsg = (ptr, len) => {
     const mem = getMemory();
-    if (!mem || len <= 0) return "";
-    return mem.readUtf8(ptr, len);
+    if (!mem) return "";
+    if (!Number.isSafeInteger(len) || len < 0) {
+      throw new SlimeTrapError(SLIME_TRAP.BOUNDS, `invalid message length ${len}`);
+    }
+    if (len === 0) return "";
+    return mem.readUtf8(ptr >>> 0, len);
   };
 
   const slime = {
@@ -1101,14 +1111,23 @@ export async function loadSlimeWasm(source, options = {}) {
   let transferMode = "memory";
   let streaming = false;
   if (source instanceof WebAssembly.Module) {
+    if (loadMode === "streaming") {
+      throw new Error("Streaming Wasm compilation requires an HTTP(S) application/wasm Response");
+    }
     module = source;
     transferMode = "module";
   } else if (source instanceof Uint8Array) {
+    if (loadMode === "streaming") {
+      throw new Error("Streaming Wasm compilation requires an HTTP(S) application/wasm Response");
+    }
     if (source.buffer.detached) throw new TypeError("Wasm source buffer is detached");
     rawBytes = source;
     downloadBytes = rawBytes.byteLength;
     checkBytes(downloadBytes);
   } else if (source instanceof ArrayBuffer) {
+    if (loadMode === "streaming") {
+      throw new Error("Streaming Wasm compilation requires an HTTP(S) application/wasm Response");
+    }
     if (source.detached) throw new TypeError("Wasm source buffer is detached");
     rawBytes = new Uint8Array(source);
     downloadBytes = rawBytes.byteLength;
@@ -1256,19 +1275,15 @@ export async function loadSlimeWasm(source, options = {}) {
       let running = false;
       let tick = 0;
 
-      const stepFn =
-        typeof exports[gpuOptions.stepExport ?? "slime_step"] === "function"
-          ? exports[gpuOptions.stepExport ?? "slime_step"]
-          : null;
-      const renderFn =
-        typeof exports[gpuOptions.renderExport ?? "slime_render"] === "function"
-          ? exports[gpuOptions.renderExport ?? "slime_render"]
-          : null;
+      const stepName = gpuOptions.stepExport ?? "slime_step";
+      const renderName = gpuOptions.renderExport ?? "slime_render";
+      const stepFn = typeof exports[stepName] === "function" ? exports[stepName] : null;
+      const renderFn = typeof exports[renderName] === "function" ? exports[renderName] : null;
 
       const frame = (ts) => {
         if (!running) return;
-        if (stepFn) stepFn(tick, ts);
-        if (renderFn) renderFn(tick, ts);
+        if (stepFn) invoke(exports, wasmMemory, stepName, [tick, ts], traps);
+        if (renderFn) invoke(exports, wasmMemory, renderName, [tick, ts], traps);
         if (gpuOptions.onFrame) gpuOptions.onFrame({ tick, ts, gpu, host: this });
         tick += 1;
         if (typeof requestAnimationFrame === "function") {

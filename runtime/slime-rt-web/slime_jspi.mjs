@@ -62,6 +62,9 @@ export async function loadSuspendingWasm(source, imports = {}, options = {}) {
   const t0 = performance.now();
   let module, downloadBytes = 0, transferMode = "module", streaming = false;
   if (source instanceof WebAssembly.Module) {
+    if (loadMode === "streaming") {
+      throw new Error("Streaming Wasm compilation requires an HTTP(S) application/wasm Response");
+    }
     module = source;
   } else if (typeof Response !== "undefined" && source instanceof Response) {
     if (!source.ok) throw new Error("Wasm download returned " + source.status);
@@ -109,6 +112,9 @@ export async function loadSuspendingWasm(source, imports = {}, options = {}) {
       transferMode = "buffered";
     }
   } else if (ArrayBuffer.isView(source) || source instanceof ArrayBuffer) {
+    if (loadMode === "streaming") {
+      throw new Error("Streaming Wasm compilation requires an HTTP(S) application/wasm Response");
+    }
     if ((ArrayBuffer.isView(source) ? source.buffer : source).detached) {
       throw new TypeError("Wasm source buffer is detached");
     }
@@ -125,12 +131,19 @@ export async function loadSuspendingWasm(source, imports = {}, options = {}) {
     throw new TypeError("loadSuspendingWasm expects Module, Response, ArrayBuffer, or TypedArray");
   }
   const compileMs = performance.now() - t0;
+  let suspendingSet = null;
+  if (options.suspending !== undefined) {
+    if (!Array.isArray(options.suspending) && !(options.suspending instanceof Set)) {
+      throw new TypeError("Expected options.suspending to be an Array or Set of \"module.name\" strings");
+    }
+    suspendingSet = new Set(options.suspending);
+  }
   const wrappedImports = {};
   for (const [mod, entries] of Object.entries(imports)) {
     wrappedImports[mod] = {};
     for (const [name, val] of Object.entries(entries ?? {})) {
       wrappedImports[mod][name] =
-        typeof val === "function" && options.suspending?.includes?.(`${mod}.${name}`)
+        typeof val === "function" && suspendingSet?.has(`${mod}.${name}`)
           ? wrapSuspendingImport(val)
           : val;
     }

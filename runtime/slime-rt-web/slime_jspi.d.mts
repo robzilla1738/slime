@@ -7,7 +7,7 @@ export interface JspiLoadStats {
 export interface JspiLoadOptions {
   readonly loadMode?: "auto" | "streaming" | "buffered";
   readonly maxDownloadBytes?: number;
-  readonly suspending?: readonly string[];
+  readonly suspending?: readonly string[] | ReadonlySet<string>;
 }
 export interface JspiModule {
   readonly module: WebAssembly.Module;

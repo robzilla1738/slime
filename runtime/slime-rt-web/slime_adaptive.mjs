@@ -66,7 +66,8 @@ export async function loadAdaptiveCompute(name, options = {}) {
     simd = false, minSimdCount = 4, minGpuCount = 4096, maxReadbackBytes = unlimited, maxSnapshotBytes = unlimited,
     maxUploadBytes = unlimited, maxGpuBufferBytes = unlimited, workers = 0, minWorkerCount = 4096,
     maxWorkerTransferBytes = 64 << 20, workerTimeoutMs = 30000,
-    pin = "auto", loadMode = "auto", maxDownloadBytes = unlimited, maxMemoryBytes, shared = false } = options;
+    pin = "auto", loadMode = "auto", maxDownloadBytes = unlimited, maxMemoryBytes, shared = false,
+    workerSource, workerUrl } = options;
   for (const n of [minGpuCount, maxReadbackBytes, maxSnapshotBytes, maxUploadBytes, maxGpuBufferBytes,
     minWorkerCount, maxWorkerTransferBytes, maxCpuScratchBytes, maxOutputBytes, maxDownloadBytes]) {
     if (!Number.isSafeInteger(n) || n < 0) throw new RangeError("Invalid compute policy limit");
@@ -104,10 +105,14 @@ export async function loadAdaptiveCompute(name, options = {}) {
   }
   const simdUnavailable = !simd ? "disabled" : memoryFirst ? "memory priority" : !loadSimdCompute ? "build without --simd128"
     : !spec.simd ? "unsupported SIMD kernel" : (capabilities && !capabilities.simd128 ? "WebAssembly SIMD128 unavailable" : null);
-  let downloadBytes = 0, transferMode = options.wasm instanceof WebAssembly.Module ? "module" : options.wasm != null ? "memory" : "buffered";
-  // One fetch and compilation for all private Wasm instances. A mismatch
-  // between emitted metadata and the actual artifact is a hard error.
-  if (!simdUnavailable || (workers && !memoryFirst) || loadMode === "streaming" || maxDownloadBytes < unlimited) {
+  let downloadBytes = 0, compiledHere = false;
+  let transferMode = options.wasm instanceof WebAssembly.Module ? "module" : options.wasm != null ? "memory" : "buffered";
+  if (loadMode === "streaming" && options.wasm != null) {
+    throw new Error("Streaming Wasm compilation requires an HTTP(S) application/wasm Response");
+  }
+  // One fetch and compilation for all private Wasm instances (and any one-shot
+  // options.response). A mismatch between metadata and artifact is a hard error.
+  if (!simdUnavailable || (workers && !memoryFirst) || options.response != null || loadMode === "streaming" || maxDownloadBytes < unlimited) {
     let source = options.wasm;
     if (source == null) {
       const response = options.response ?? await fetch(new URL("./" + encodeURIComponent(stem) + ".wasm", import.meta.url));
@@ -149,6 +154,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
         source = raw;
         transferMode = "buffered";
       }
+      compiledHere = true;
     } else if (!(source instanceof WebAssembly.Module)) {
       if ((ArrayBuffer.isView(source) ? source.buffer : source).detached)
         throw new TypeError("Wasm source buffer is detached");
@@ -159,7 +165,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
       transferMode = "memory";
     }
     const wasm = source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source);
-    options = { ...options, wasm, maxMemoryBytes, shared };
+    options = { ...options, wasm, response: undefined, loadMode: "auto", maxMemoryBytes, shared };
   }
   const workerUnsupported = !workers ? "disabled" : memoryFirst ? "memory priority"
     : options.imports !== undefined || WebAssembly.Module.imports(options.wasm).length
@@ -210,6 +216,7 @@ export async function loadAdaptiveCompute(name, options = {}) {
   function runCpu(plan, count, steps, views, signal) {
     cpuPages = plan.scratchBytes / page;
     if (plan.chunk >= Math.min(cpuLimit, count)) return cpu.runSteps(count, steps, ...views);
+    if (typeof cpu.runStepsTiled === "function") return cpu.runStepsTiled(plan.chunk, count, steps, ...views);
     return runTiled(plan, count, steps, views, signal);
   }
   async function runTiled(plan, count, steps, sources, signal) {
@@ -406,7 +413,10 @@ export async function loadAdaptiveCompute(name, options = {}) {
           if (pinnedRoute === "gpu") throw new Error("Pinned route gpu unavailable: " + gpuRejected);
           reason = gpuRejected;
           eligible.pop();
-          choice = meter ? "cpu" : eligible.reduce((a,b) => times[a] <= times[b] ? a : b);
+          const calibrated = eligible.filter(id => times[id] !== undefined);
+          choice = meter ? "cpu"
+            : calibrated.length ? calibrated.reduce((a,b) => times[a] <= times[b] ? a : b)
+            : eligible[0];
         }
       }
       signal.throwIfAborted();
@@ -421,7 +431,10 @@ export async function loadAdaptiveCompute(name, options = {}) {
           try {
             pool = await workerLoader.loadWorkerCompute(name, {
               wasm: options.wasm, workers, maxTransferBytes: maxWorkerTransferBytes,
-              timeoutMs: workerTimeoutMs, shared, maxMemoryBytes, signal,
+              timeoutMs: workerTimeoutMs, shared, maxMemoryBytes,
+              workerSource, workerUrl, maxDownloadBytes,
+              loadMode: compiledHere ? "auto" : loadMode,
+              signal,
             });
           } catch (error) {
             signal.throwIfAborted();

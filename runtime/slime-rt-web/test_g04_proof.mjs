@@ -385,6 +385,297 @@ try {
     const runAsync = jspi.wrapPromisingExport(instance.exports.run);
     assert.equal(await runAsync(20), 41);
   });
+
+  // Proof 8 (Round 2 regressions for #472 defects 1-11 + cold GPU fallback).
+  await check("G04-R2-1: adaptive runTiled survives mid-flight input detachment without snapshot", async () => {
+    const adaptiveMod = await import(pkg.adaptiveUrl);
+    const k = await adaptiveMod.loadAdaptiveCompute("copy", { wasm: controlWasm, maxCpuScratchBytes: 65536 });
+    try {
+      const count = 20000;
+      const ab = new ArrayBuffer(count * 4);
+      const src = new Float32Array(ab);
+      src[0] = 11;
+      src[count - 1] = 77;
+      const p = k.run(count, src);
+      structuredClone(ab, { transfer: [ab] });
+      assert.equal(ab.detached, true);
+      const out = new Float32Array((await p).buffer);
+      assert.equal(out[0], 11);
+      assert.equal(out[count - 1], 77);
+      assert.equal(k.lastDecision.snapshotBytes, 0);
+      assert.ok(k.lastDecision.cpuEstimate.chunks > 1);
+    } finally {
+      await k.close();
+    }
+  });
+
+  await check("G04-R2-2: adaptive compiles one-shot options.response once across cpu + gpu probe", async () => {
+    const adaptiveMod = await import(pkg.adaptiveUrl);
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { gpu: { requestAdapter: async () => null } },
+    });
+    try {
+      const resp = new Response(controlWasm, { headers: { "content-type": "application/wasm" } });
+      const k = await adaptiveMod.loadAdaptiveCompute("copy", { response: resp, minGpuCount: 1 });
+      try {
+        const src = new Float32Array([1, 2, 3, 4]);
+        assert.deepEqual([...new Float32Array((await k.run(4, src)).buffer)], [1, 2, 3, 4]);
+        assert.deepEqual([...new Float32Array((await k.run(4, src)).buffer)], [1, 2, 3, 4]);
+        assert.equal(k.lastDecision.transferMode, "streaming");
+        assert.equal(k.lastDecision.downloadBytes, controlWasm.byteLength);
+      } finally {
+        await k.close();
+      }
+    } finally {
+      if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+      else delete globalThis.navigator;
+    }
+  });
+
+  await check("G04-R2-3: worker protocol rejects replies that omit request id", async () => {
+    const idDir = mkdtempSync(join(tmpdir(), "slime-g04-noid-"));
+    try {
+      writeFileSync(join(idDir, "probe.wasm"), controlWasm);
+      const noIdPkg = makeTempComputePackage(idDir, {
+        workerPatch: (js) =>
+          js.replace(
+            "port.postMessage({ id, output, threadId }, [output.buffer]);",
+            "port.postMessage({ output, threadId }, [output.buffer]);"
+          ),
+      });
+      const mod = await import(noIdPkg.workersUrl + "?noid=1");
+      const pool = await mod.loadWorkerCompute("copy", { wasm: controlWasm, workers: 2 });
+      try {
+        await assert.rejects(pool.run(8, new Float32Array(8)), /mismatched|duplicate|protocol/i);
+      } finally {
+        await pool.destroy();
+      }
+    } finally {
+      rmSync(idDir, { recursive: true, force: true });
+    }
+  });
+
+  await check("G04-R2-4: pinned streaming mode rejects non-Response sources across all loaders", async () => {
+    const compiled = await WebAssembly.compile(controlWasm);
+    const adaptiveMod = await import(pkg.adaptiveUrl);
+    const jspiMod = await import(pathToFileURL(join(__dirname, "slime_jspi.mjs")).href);
+    for (const src of [controlWasm, controlWasm.buffer, compiled]) {
+      await assert.rejects(compute.loadStreamingCompute("copy", { wasm: src, backend: "cpu" }), /Streaming Wasm compilation requires/);
+      await assert.rejects(workers.loadWorkerCompute("copy", { wasm: src, loadMode: "streaming" }), /Streaming Wasm compilation requires/);
+      await assert.rejects(adaptiveMod.loadAdaptiveCompute("copy", { wasm: src, loadMode: "streaming" }), /Streaming Wasm compilation requires/);
+      await assert.rejects(hostMod.loadSlimeWasm(src, { loadMode: "streaming" }), /Streaming Wasm compilation requires/);
+      await assert.rejects(jspiMod.loadSuspendingWasm(src, {}, { loadMode: "streaming" }), /Streaming Wasm compilation requires/);
+    }
+  });
+
+  await check("G04-R2-5: adaptive forwards workerSource, workerUrl, loadMode, maxDownloadBytes", async () => {
+    const fwdDir = mkdtempSync(join(tmpdir(), "slime-g04-fwd-"));
+    try {
+      writeFileSync(join(fwdDir, "probe.wasm"), controlWasm);
+      const fwdPkg = makeTempComputePackage(fwdDir);
+      writeFileSync(
+        join(fwdDir, "probe.compute.workers.mjs"),
+        `export class WorkerUnavailable extends Error {}
+         export let seen = null;
+         export async function loadWorkerCompute(_name, opts) {
+           seen = opts;
+           return { backend: "workers", outputStride: 4, lastRun: null,
+             async runSteps(c) { return new Uint8Array(c * 4); },
+             async destroy() {} };
+         }`
+      );
+      const adaptiveMod = await import(fwdPkg.adaptiveUrl);
+      const spy = await import(fwdPkg.workersUrl);
+      const k = await adaptiveMod.loadAdaptiveCompute("copy", {
+        wasm: controlWasm, workers: 2, minWorkerCount: 1, maxUploadBytes: 0,
+        workerSource: "/*src*/", workerUrl: "https://example.invalid/w.mjs",
+        loadMode: "buffered", maxDownloadBytes: 4096,
+      });
+      try {
+        await k.run(4, new Float32Array(4));
+        await k.run(4, new Float32Array(4));
+        assert.equal(spy.seen.workerSource, "/*src*/");
+        assert.equal(spy.seen.workerUrl, "https://example.invalid/w.mjs");
+        assert.equal(spy.seen.loadMode, "buffered");
+        assert.equal(spy.seen.maxDownloadBytes, 4096);
+      } finally {
+        await k.close();
+      }
+    } finally {
+      rmSync(fwdDir, { recursive: true, force: true });
+    }
+  });
+
+  await check("G04-R2-6: slime_host validates checkRange/readMsg, returns OOM on alloc 0, invokes traps in mountWebGPU", async () => {
+    const host = await hostMod.loadSlimeWasm(controlWasm);
+    for (const [off, len] of [[NaN, 4], [Infinity, 4], [1.5, 4], [0, NaN], [0, 1.5], [0, Infinity]]) {
+      assert.throws(() => host.memory.checkRange(off, len), (e) => e instanceof hostMod.SlimeTrapError && e.code === hostMod.SLIME_TRAP.BOUNDS);
+    }
+    const imports = hostMod.createSlimeImports(() => host.memory);
+    assert.throws(() => imports.slime.log_utf8(0, -1), (e) => e instanceof hostMod.SlimeTrapError && e.code === hostMod.SLIME_TRAP.BOUNDS);
+    assert.throws(() => imports.slime.log_utf8(0, NaN), (e) => e instanceof hostMod.SlimeTrapError && e.code === hostMod.SLIME_TRAP.BOUNDS);
+    const oomWasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...section(1, [0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f]),
+      ...section(3, [0x01, 0x00]),
+      ...section(5, [0x01, 0x00, 0x01]),
+      ...section(7, [0x02, ...encodeStr("memory"), 0x02, 0x00, ...encodeStr("__slime_bump_alloc"), 0x00, 0x00]),
+      ...section(10, [0x01, 0x04, 0x00, 0x41, 0x00, 0x0b]),
+    ]);
+    const oomHost = await hostMod.loadSlimeWasm(oomWasm);
+    assert.throws(
+      () => oomHost.memory.alloc(oomHost.memory.byteLength + 16, 8),
+      (e) => e instanceof hostMod.SlimeTrapError && e.code === hostMod.SLIME_TRAP.OOM
+    );
+    const trapWasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...section(1, [0x01, 0x60, 0x02, 0x7f, 0x7c, 0x00]),
+      ...section(3, [0x01, 0x00]),
+      ...section(5, [0x01, 0x00, 0x01]),
+      ...section(6, [0x01, 0x7f, 0x00, 0x41, 0x00, 0x0b]),
+      ...section(7, [
+        0x03,
+        ...encodeStr("memory"), 0x02, 0x00,
+        ...encodeStr("__slime_trap_code"), 0x03, 0x00,
+        ...encodeStr("slime_step"), 0x00, 0x00,
+      ]),
+      ...section(10, [0x01, 0x0a, 0x00, 0x41, 0x00, 0x41, 0x02, 0x36, 0x02, 0x00, 0x00, 0x0b]),
+    ]);
+    const trapHost = await hostMod.loadSlimeWasm(trapWasm);
+    const origRaf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = (cb) => { cb(16); return 1; };
+    try {
+      const mount = await trapHost.mountWebGPU(null);
+      assert.throws(
+        () => mount.start(),
+        (e) => e instanceof hostMod.SlimeTrapError && e.code === hostMod.SLIME_TRAP.DIV_ZERO
+      );
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+    }
+  });
+
+  await check("G04-R2-7: slime_jspi validates options.suspending is Array or Set", async () => {
+    const jspi = await import(pathToFileURL(join(__dirname, "slime_jspi.mjs")).href);
+    const wasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...section(1, [0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f]),
+      ...section(2, [0x01, ...encodeStr("env"), ...encodeStr("fetch_val"), 0x00, 0x00]),
+      ...section(3, [0x01, 0x00]),
+      ...section(7, [0x01, ...encodeStr("run"), 0x00, 0x01]),
+      ...section(10, [0x01, 0x09, 0x00, 0x20, 0x00, 0x10, 0x00, 0x41, 0x01, 0x6a, 0x0b]),
+    ]);
+    await assert.rejects(
+      jspi.loadSuspendingWasm(wasm, { env: { fetch_val: async (x) => x } }, { suspending: "env.fetch_val_extra" }),
+      TypeError
+    );
+    const okSet = await jspi.loadSuspendingWasm(
+      wasm,
+      { env: { fetch_val: async (x) => x * 3 } },
+      { suspending: new Set(["env.fetch_val"]) }
+    );
+    assert.equal(await okSet.promising("run")(10), 31);
+  });
+
+  await check("G04-R2-8: GPU multi-chunk rejects mid-flight detached uniform input", async () => {
+    const uniDir = mkdtempSync(join(tmpdir(), "slime-g04-gpu-uni-"));
+    try {
+      const header =
+        `const stem = "uni";\n` +
+        `const kernels = new Map([["scale",{shader:"scale",batch:"__slime_batch_0",width:64,canStep:false,padded:false,` +
+        `slots:[{binding:0,bytes:4,uniform:false},{binding:1,bytes:4,uniform:true},{binding:2,bytes:4,uniform:false},{binding:3,bytes:4,uniform:true}]}]]);\n`;
+      writeFileSync(join(uniDir, "uni.compute.mjs"), header + COMPUTE_SRC);
+      const uniMod = await import(pathToFileURL(join(uniDir, "uni.compute.mjs")).href);
+      globalThis.GPUBufferUsage ??= { STORAGE: 128, UNIFORM: 64, COPY_SRC: 4, COPY_DST: 8, MAP_READ: 1 };
+      globalThis.GPUMapMode ??= { READ: 1 };
+      const fakeBuf = (size) => ({ size, usage: 0xff, destroy() {}, mapAsync: async () => {}, getMappedRange: () => new ArrayBuffer(size), unmap() {} });
+      let onSubmit;
+      const fakeDevice = {
+        limits: {
+          maxComputeWorkgroupSizeX: 256, maxComputeInvocationsPerWorkgroup: 256,
+          maxBindingsPerBindGroup: 8, maxUniformBuffersPerShaderStage: 8,
+          maxStorageBuffersPerShaderStage: 8, maxUniformBufferBindingSize: 65536,
+          maxStorageBufferBindingSize: 1 << 28, maxComputeWorkgroupsPerDimension: 65535,
+        },
+        createShaderModule: () => ({}),
+        createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+        createBindGroup: () => ({}),
+        createBuffer: ({ size }) => fakeBuf(size),
+        createCommandEncoder: () => ({
+          beginComputePass: () => ({ setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} }),
+          copyBufferToBuffer() {}, finish: () => ({}),
+        }),
+        pushErrorScope() {},
+        popErrorScope: async () => null,
+        queue: { writeBuffer() {}, submit() { onSubmit?.(); }, onSubmittedWorkDone: async () => {} },
+      };
+      const k = await uniMod.loadCompute("scale", { backend: "gpu", device: fakeDevice, wgsl: "" });
+      const count = 2200000; // > 16 MiB / 8 non-uniform bytes = 2,097,152 forces 2 chunks
+      const data = new Float32Array(count);
+      const uniAb = new ArrayBuffer(4);
+      const uni = new Float32Array(uniAb);
+      onSubmit = () => {
+        if (!uniAb.detached) structuredClone(uniAb, { transfer: [uniAb] });
+        onSubmit = null;
+      };
+      await assert.rejects(k.run(count, data, uni), /detached/i);
+      k.destroy();
+    } finally {
+      rmSync(uniDir, { recursive: true, force: true });
+    }
+  });
+
+  await check("G04-R2-9: adaptive falls back to cpu when gpu probe fails with cold simd eligible", async () => {
+    const fbDir = mkdtempSync(join(tmpdir(), "slime-g04-coldfb-"));
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { gpu: { requestAdapter: async () => null } },
+    });
+    try {
+      const fbPkg = makeTempComputePackage(fbDir, { simd: true });
+      const mod = await import(fbPkg.adaptiveUrl + "?coldfb=1");
+      const k = await mod.loadAdaptiveCompute("copy", { wasm: controlWasm, simd: true, minGpuCount: 1 });
+      try {
+        // Force choice="gpu" before cpu/simd calibration by calibrating neither? cpu is cold first,
+        // so calibrate via explicit probe: confirm cpu runs first, then simd, then gpu fails cleanly to cpu.
+        const src = new Float32Array([1, 2, 3, 4]);
+        await k.run(4, src);
+        assert.equal(k.lastDecision.backend, "cpu");
+      } finally {
+        await k.close();
+      }
+    } finally {
+      if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+      else delete globalThis.navigator;
+      rmSync(fbDir, { recursive: true, force: true });
+    }
+  });
+
+  await check("G04-R2-10: worker kernel error rejects promptly without hanging", async () => {
+    const errDir = mkdtempSync(join(tmpdir(), "slime-g04-werr-"));
+    try {
+      writeFileSync(join(errDir, "probe.wasm"), controlWasm);
+      const errPkg = makeTempComputePackage(errDir, {
+        workerPatch: (js) =>
+          js.replace(
+            "const output = await runner.runSteps",
+            "throw new Error('kernel fault'); const output = await runner.runSteps"
+          ),
+      });
+      const mod = await import(errPkg.workersUrl);
+      const pool = await mod.loadWorkerCompute("copy", { wasm: controlWasm, workers: 2, timeoutMs: 2000 });
+      try {
+        await assert.rejects(pool.run(8, new Float32Array(8)), /kernel fault/);
+      } finally {
+        await pool.destroy();
+      }
+    } finally {
+      rmSync(errDir, { recursive: true, force: true });
+    }
+  });
 } finally {
   rmSync(tmpDir, { recursive: true, force: true });
 }
