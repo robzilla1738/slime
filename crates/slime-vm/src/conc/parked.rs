@@ -302,7 +302,7 @@ fn encode_inline_ref(bytes: &mut Vec<u8>, rt: &RefTarget) {
 
 fn encode_value(bytes: &mut Vec<u8>, cold_values: &mut Vec<Value>, val: &Value, depth: u8) {
     if !can_inline_value(val, depth) {
-        let idx = cold_values.len() as u16;
+        let idx = u16::try_from(cold_values.len()).expect("compact cold value count exceeds u16::MAX");
         cold_values.push(val.clone());
         bytes.push(TAG_SPILL);
         bytes.extend_from_slice(&idx.to_le_bytes());
@@ -604,12 +604,16 @@ impl CompactFrameBuf {
                 flags |= FRAME_FLAG_SPAN_INLINE;
             }
             let live_count = fr.locals.iter().filter(|l| l.is_some()).count();
+            let total_locals_u16 =
+                u16::try_from(total_locals).expect("compact frame total_locals exceeds u16::MAX");
+            let live_count_u16 =
+                u16::try_from(live_count).expect("compact frame live_count exceeds u16::MAX");
             bytes.extend_from_slice(&fr.func_id.0.to_le_bytes());
             bytes.extend_from_slice(&fr.block.0.to_le_bytes());
             bytes.extend_from_slice(&(fr.stmt_idx as u32).to_le_bytes());
             bytes.extend_from_slice(&fr.ret_block.0.to_le_bytes());
-            bytes.extend_from_slice(&(total_locals as u16).to_le_bytes());
-            bytes.extend_from_slice(&(live_count as u16).to_le_bytes());
+            bytes.extend_from_slice(&total_locals_u16.to_le_bytes());
+            bytes.extend_from_slice(&live_count_u16.to_le_bytes());
             bytes.push(flags);
             if flags & FRAME_FLAG_INV_U64 != 0 {
                 bytes.extend_from_slice(&fr.invocation.to_le_bytes());
@@ -626,18 +630,20 @@ impl CompactFrameBuf {
                 bytes.extend_from_slice(&p.local.0.to_le_bytes());
             } else if flags & FRAME_FLAG_DST_SPILL != 0 {
                 let p = fr.dst.as_ref().expect("dst spill");
-                let idx = cold_places.len() as u16;
+                let idx =
+                    u16::try_from(cold_places.len()).expect("compact cold place count exceeds u16::MAX");
                 cold_places.push(p.clone());
                 bytes.extend_from_slice(&idx.to_le_bytes());
             }
             for (slot, maybe_val) in fr.locals.iter().enumerate() {
                 let Some(val) = maybe_val else { continue };
-                bytes.extend_from_slice(&(slot as u16).to_le_bytes());
+                let slot_u16 = u16::try_from(slot).expect("compact local slot exceeds u16::MAX");
+                bytes.extend_from_slice(&slot_u16.to_le_bytes());
                 encode_value(&mut bytes, &mut cold_values, val, 0);
             }
         }
         Self {
-            frame_count: frames.len() as u16,
+            frame_count: u16::try_from(frames.len()).expect("compact frame_count exceeds u16::MAX"),
             bytes: bytes.into_boxed_slice(),
             cold: CompactCold::from_vecs(cold_values, cold_places),
         }
@@ -989,6 +995,7 @@ impl WaitState {
                     + args.method.len()
                     + args.call_method.len()
                     + args.call_args.len() * std::mem::size_of::<Value>()
+                    + args.call_args.iter().map(approx_value_heap_bytes).sum::<usize>()
                     + args
                         .slice_target
                         .as_ref()
@@ -1028,8 +1035,6 @@ pub(crate) enum WaitPayload {
     ChanSend { rej_ref: CompactRef },
     LockAcquire,
     LockWith { callback: FuncId, extra: u64 },
-    #[allow(dead_code)]
-    Timer,
     Socket(Box<SocketArgs>),
     NetWait(Box<NetWaitArgs>),
     Slot(Box<SlotArgs>),

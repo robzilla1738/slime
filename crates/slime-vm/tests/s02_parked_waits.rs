@@ -1208,3 +1208,466 @@ fn cancelled_parked_waiters_run_on_cancel_in_reverse_order_and_discard_unstarted
     let mut vm = Vm::new(&m);
     assert_eq!(vm.call_by_name("main", vec![]), Ok(Value::U64(5321)));
 }
+
+#[test]
+fn outer_trap_preserves_nested_parked_frame_and_runs_nested_on_cancel() {
+    let span = Span::synthetic();
+    let mut m = Module::new("nested_cancel");
+    let ref_u64 = Type::Ref { mutable: true, inner: Box::new(Type::U64) };
+    let ch_new = add_intr(&mut m, "ch_new", vec![("cap", Type::U64, false)], Type::U64, MirIntrinsic::ChanNew { elem_ty: Type::U64 });
+    let ch_recv = add_intr(&mut m, "ch_recv", vec![("h", Type::U64, false), ("dl", Type::U64, false), ("out", ref_u64, true)], Type::I32, MirIntrinsic::ChanRecvWait { elem_ty: Type::U64 });
+    let a_new = add_intr(&mut m, "a_new", vec![("v", Type::U64, false)], Type::U64, MirIntrinsic::AtomicU64New);
+    let a_add = add_intr(&mut m, "a_add", vec![("h", Type::U64, false), ("d", Type::U64, false)], Type::U64, MirIntrinsic::AtomicU64FetchAdd);
+    let a_load = add_intr(&mut m, "a_load", vec![("h", Type::U64, false)], Type::U64, MirIntrinsic::AtomicU64Load);
+    let s_new = add_intr(&mut m, "s_new", vec![], Type::U64, MirIntrinsic::TaskScopeNew);
+    let s_join = add_intr(&mut m, "s_join", vec![("s", Type::U64, false)], Type::I32, MirIntrinsic::TaskScopeJoin);
+    let gch = add_global_u64(&mut m, "g_ch");
+    let glog = add_global_u64(&mut m, "g_log");
+
+    // Inner cleanup adds 10.
+    let mut inner_oc = Function::new("inner_oc", Type::Unit, span);
+    let _c = inner_oc.add_param("c", Type::U64, false, span);
+    let b0 = inner_oc.add_block();
+    let b1 = inner_oc.add_block();
+    let lg = inner_oc.add_local("lg", Type::U64, false, span);
+    inner_oc.block_mut(b0).push(Statement::Assign { place: Place::local(lg), rvalue: Rvalue::ReadGlobal(glog), span });
+    call_ret(&mut inner_oc, b0, a_add, vec![Operand::copy_local(lg), Operand::Const(ConstValue::U64(10))], None, b1);
+    inner_oc.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span });
+    let f_inner_oc = m.add_function(inner_oc);
+
+    // Outer cleanup for holder adds 1.
+    let mut holder_oc = Function::new("holder_oc", Type::Unit, span);
+    let _c = holder_oc.add_param("c", Type::U64, false, span);
+    let b0 = holder_oc.add_block();
+    let b1 = holder_oc.add_block();
+    let lg = holder_oc.add_local("lg", Type::U64, false, span);
+    holder_oc.block_mut(b0).push(Statement::Assign { place: Place::local(lg), rvalue: Rvalue::ReadGlobal(glog), span });
+    call_ret(&mut holder_oc, b0, a_add, vec![Operand::copy_local(lg), Operand::Const(ConstValue::U64(1))], None, b1);
+    holder_oc.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span });
+    let f_holder_oc = m.add_function(holder_oc);
+
+    // Nested parked task has extra locals so writing `dst` into a shorter parent
+    // frame panics unless `parked.saved_frames` is preserved.
+    let mut parked = Function::new("parked", Type::I32, span);
+    let _c = parked.add_param("c", Type::U64, false, span);
+    let b0 = parked.add_block();
+    let b1 = parked.add_block();
+    let ch = parked.add_local("ch", Type::U64, false, span);
+    let out = parked.add_local("out", Type::U64, true, span);
+    let _pad1 = parked.add_local("pad1", Type::U64, false, span);
+    let _pad2 = parked.add_local("pad2", Type::U64, false, span);
+    let rc = parked.add_local("rc", Type::I32, false, span);
+    parked.block_mut(b0).push(Statement::Assign { place: Place::local(ch), rvalue: Rvalue::ReadGlobal(gch), span });
+    parked.block_mut(b0).push(Statement::Assign { place: Place::local(out), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span });
+    let r = ref_local(&mut parked, b0, out, Type::U64);
+    call_ret(&mut parked, b0, ch_recv, vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(u64::MAX)), Operand::Move(Place::local(r))], Some(rc), b1);
+    let ok = parked.add_local("ok", Type::Bool, false, span);
+    parked.block_mut(b1).push(Statement::Assign { place: Place::local(ok), rvalue: Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::copy_local(rc), rhs: Operand::Const(ConstValue::I32(-3)) }, span });
+    parked.block_mut(b1).push(Statement::Assert { cond: Operand::copy_local(ok), code: TrapCode::AssertFailed, span });
+    parked.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span });
+    let f_parked = m.add_function(parked);
+
+    let sp_inner = add_intr(&mut m, "sp_inner", vec![("s", Type::U64, false), ("c", Type::U64, false)], Type::U64, MirIntrinsic::TaskSpawn { task_fn: f_parked, on_cancel: Some(f_inner_oc), discard: None });
+
+    // Holder (intentionally tiny local count) spawns nested parked child and joins.
+    let mut holder = Function::new("holder", Type::I32, span);
+    let _c = holder.add_param("c", Type::U64, false, span);
+    let b0 = holder.add_block();
+    let b1 = holder.add_block();
+    let b2 = holder.add_block();
+    let b3 = holder.add_block();
+    let ns = holder.add_local("ns", Type::U64, false, span);
+    call_ret(&mut holder, b0, s_new, vec![], Some(ns), b1);
+    call_ret(&mut holder, b1, sp_inner, vec![Operand::copy_local(ns), Operand::Const(ConstValue::U64(0))], None, b2);
+    call_ret(&mut holder, b2, s_join, vec![Operand::copy_local(ns)], None, b3);
+    holder.block_mut(b3).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span });
+    let f_holder = m.add_function(holder);
+
+    let mut fail = Function::new("fail", Type::I32, span);
+    let _c = fail.add_param("c", Type::U64, false, span);
+    let b0 = fail.add_block();
+    fail.block_mut(b0).set_term(Terminator::Trap { code: TrapCode::Panic, span });
+    let f_fail = m.add_function(fail);
+
+    let sp_holder = add_intr(&mut m, "sp_holder", vec![("s", Type::U64, false), ("c", Type::U64, false)], Type::U64, MirIntrinsic::TaskSpawn { task_fn: f_holder, on_cancel: Some(f_holder_oc), discard: None });
+    let sp_fail = add_intr(&mut m, "sp_fail", vec![("s", Type::U64, false), ("c", Type::U64, false)], Type::U64, MirIntrinsic::TaskSpawn { task_fn: f_fail, on_cancel: None, discard: None });
+
+    let mut main = Function::new("main", Type::U64, span);
+    let bs: Vec<_> = (0..8).map(|_| main.add_block()).collect();
+    let ch = main.add_local("ch", Type::U64, false, span);
+    let lg = main.add_local("lg", Type::U64, false, span);
+    let s = main.add_local("s", Type::U64, false, span);
+    let rc = main.add_local("rc", Type::I32, false, span);
+    let got = main.add_local("got", Type::U64, false, span);
+    call_ret(&mut main, bs[0], ch_new, vec![Operand::Const(ConstValue::U64(1))], Some(ch), bs[1]);
+    main.block_mut(bs[1]).push(Statement::WriteGlobal { global: gch, value: Operand::copy_local(ch), span });
+    call_ret(&mut main, bs[1], a_new, vec![Operand::Const(ConstValue::U64(0))], Some(lg), bs[2]);
+    main.block_mut(bs[2]).push(Statement::WriteGlobal { global: glog, value: Operand::copy_local(lg), span });
+    call_ret(&mut main, bs[2], s_new, vec![], Some(s), bs[3]);
+    call_ret(&mut main, bs[3], sp_holder, vec![Operand::copy_local(s), Operand::Const(ConstValue::U64(0))], None, bs[4]);
+    call_ret(&mut main, bs[4], sp_fail, vec![Operand::copy_local(s), Operand::Const(ConstValue::U64(0))], None, bs[5]);
+    call_ret(&mut main, bs[5], s_join, vec![Operand::copy_local(s)], Some(rc), bs[6]);
+    let ok = main.add_local("ok", Type::Bool, false, span);
+    main.block_mut(bs[6]).push(Statement::Assign { place: Place::local(ok), rvalue: Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::copy_local(rc), rhs: Operand::Const(ConstValue::I32(5)) }, span });
+    main.block_mut(bs[6]).push(Statement::Assert { cond: Operand::copy_local(ok), code: TrapCode::AssertFailed, span });
+    call_ret(&mut main, bs[6], a_load, vec![Operand::copy_local(lg)], Some(got), bs[7]);
+    main.block_mut(bs[7]).set_term(Terminator::Return { value: Operand::copy_local(got), span });
+    m.add_function(main);
+
+    verify_all(&mut m).expect("verify nested_cancel");
+    let mut vm = Vm::new(&m);
+    assert_eq!(vm.call_by_name("main", vec![]), Ok(Value::U64(11)));
+}
+
+#[test]
+fn net_wait_race_loser_stays_registered_for_second_send() {
+    let span = Span::synthetic();
+    let mut m = Module::new("nw_loser");
+    let elem_u64 = m.add_table_type("u64s", Type::U64);
+    let tbl_id = m.add_table("conns", elem_u64);
+    let tbl_ty = Type::Table(elem_u64);
+    let ref_tbl = Type::Ref { mutable: true, inner: Box::new(tbl_ty.clone()) };
+    let ref_u64 = Type::Ref { mutable: true, inner: Box::new(Type::U64) };
+    let ch_new = add_intr(&mut m, "ch_new", vec![("cap", Type::U64, false)], Type::U64, MirIntrinsic::ChanNew { elem_ty: Type::U64 });
+    let ch_send = add_intr(&mut m, "ch_send", vec![("h", Type::U64, false), ("v", Type::U64, false), ("dl", Type::U64, false), ("rej", ref_u64.clone(), true)], Type::I32, MirIntrinsic::ChanSendWait { elem_ty: Type::U64 });
+    let nw = add_intr(&mut m, "nw", vec![("l", Type::U64, false), ("c", ref_tbl.clone(), false), ("ch", Type::U64, false), ("dl", Type::U64, false), ("os", ref_u64.clone(), true), ("or", ref_tbl, true), ("om", ref_u64, true)], Type::U32, MirIntrinsic::NetWait { elem_ty: Type::U64 });
+    let a_new = add_intr(&mut m, "a_new", vec![("v", Type::U64, false)], Type::U64, MirIntrinsic::AtomicU64New);
+    let a_add = add_intr(&mut m, "a_add", vec![("h", Type::U64, false), ("d", Type::U64, false)], Type::U64, MirIntrinsic::AtomicU64FetchAdd);
+    let a_load = add_intr(&mut m, "a_load", vec![("h", Type::U64, false)], Type::U64, MirIntrinsic::AtomicU64Load);
+    let gch = add_global_u64(&mut m, "g_ch");
+    let gsum = add_global_u64(&mut m, "g_sum");
+
+    let mk_waiter = |m: &mut Module, name: &str| {
+        let mut f = Function::new(name, Type::I32, span);
+        let _c = f.add_param("c", Type::U64, false, span);
+        let b0 = f.add_block();
+        let b1 = f.add_block();
+        let b2 = f.add_block();
+        let ch = f.add_local("ch", Type::U64, false, span);
+        let sm = f.add_local("sm", Type::U64, false, span);
+        let conns = f.add_local("conns", tbl_ty.clone(), true, span);
+        let out_s = f.add_local("out_s", Type::U64, true, span);
+        let out_r = f.add_local("out_r", tbl_ty.clone(), true, span);
+        let out_m = f.add_local("out_m", Type::U64, true, span);
+        let rc = f.add_local("rc", Type::U32, false, span);
+        f.block_mut(b0).push(Statement::Assign { place: Place::local(ch), rvalue: Rvalue::ReadGlobal(gch), span });
+        f.block_mut(b0).push(Statement::Assign { place: Place::local(sm), rvalue: Rvalue::ReadGlobal(gsum), span });
+        f.block_mut(b0).push(Statement::Assign { place: Place::local(conns), rvalue: Rvalue::TableNew { table_id: tbl_id, capacity: Operand::Const(ConstValue::U32(0)) }, span });
+        f.block_mut(b0).push(Statement::Assign { place: Place::local(out_s), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span });
+        f.block_mut(b0).push(Statement::Assign { place: Place::local(out_r), rvalue: Rvalue::TableNew { table_id: tbl_id, capacity: Operand::Const(ConstValue::U32(0)) }, span });
+        f.block_mut(b0).push(Statement::Assign { place: Place::local(out_m), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span });
+        let rc_c = ref_local(&mut f, b0, conns, tbl_ty.clone());
+        let rs = ref_local(&mut f, b0, out_s, Type::U64);
+        let rr = ref_local(&mut f, b0, out_r, tbl_ty.clone());
+        let rm = ref_local(&mut f, b0, out_m, Type::U64);
+        call_ret(&mut f, b0, nw, vec![Operand::Const(ConstValue::U64(0)), Operand::Move(Place::local(rc_c)), Operand::copy_local(ch), Operand::Const(ConstValue::U64(u64::MAX)), Operand::Move(Place::local(rs)), Operand::Move(Place::local(rr)), Operand::Move(Place::local(rm))], Some(rc), b1);
+        call_ret(&mut f, b1, a_add, vec![Operand::copy_local(sm), Operand::copy_local(out_m)], None, b2);
+        f.block_mut(b2).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span });
+        m.add_function(f)
+    };
+    let fw1 = mk_waiter(&mut m, "w1");
+    let fw2 = mk_waiter(&mut m, "w2");
+
+    let mut sender = Function::new("sender", Type::I32, span);
+    let _c = sender.add_param("c", Type::U64, false, span);
+    let b0 = sender.add_block();
+    let b1 = sender.add_block();
+    let b2 = sender.add_block();
+    let ch = sender.add_local("ch", Type::U64, false, span);
+    let rej = sender.add_local("rej", Type::U64, true, span);
+    sender.block_mut(b0).push(Statement::Assign { place: Place::local(ch), rvalue: Rvalue::ReadGlobal(gch), span });
+    sender.block_mut(b0).push(Statement::Assign { place: Place::local(rej), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span });
+    let r1 = ref_local(&mut sender, b0, rej, Type::U64);
+    call_ret(&mut sender, b0, ch_send, vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(20)), Operand::Const(ConstValue::U64(u64::MAX)), Operand::Move(Place::local(r1))], None, b1);
+    let r2 = ref_local(&mut sender, b1, rej, Type::U64);
+    call_ret(&mut sender, b1, ch_send, vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(22)), Operand::Const(ConstValue::U64(u64::MAX)), Operand::Move(Place::local(r2))], None, b2);
+    sender.block_mut(b2).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span });
+    let fs = m.add_function(sender);
+
+    let scope = add_intr(&mut m, "scope", vec![("c", Type::U64, false)], Type::I32, MirIntrinsic::TaskScopeRun { tasks: vec![fw1, fw2, fs], on_cancel: vec![] });
+    let mut main = Function::new("main", Type::U64, span);
+    let bs: Vec<_> = (0..5).map(|_| main.add_block()).collect();
+    let ch = main.add_local("ch", Type::U64, false, span);
+    let sm = main.add_local("sm", Type::U64, false, span);
+    let out = main.add_local("out", Type::U64, false, span);
+    call_ret(&mut main, bs[0], ch_new, vec![Operand::Const(ConstValue::U64(1))], Some(ch), bs[1]);
+    main.block_mut(bs[1]).push(Statement::WriteGlobal { global: gch, value: Operand::copy_local(ch), span });
+    call_ret(&mut main, bs[1], a_new, vec![Operand::Const(ConstValue::U64(0))], Some(sm), bs[2]);
+    main.block_mut(bs[2]).push(Statement::WriteGlobal { global: gsum, value: Operand::copy_local(sm), span });
+    call_ret(&mut main, bs[2], scope, vec![Operand::Const(ConstValue::U64(0))], None, bs[3]);
+    call_ret(&mut main, bs[3], a_load, vec![Operand::copy_local(sm)], Some(out), bs[4]);
+    main.block_mut(bs[4]).set_term(Terminator::Return { value: Operand::copy_local(out), span });
+    m.add_function(main);
+
+    verify_all(&mut m).expect("verify nw_loser");
+    let mut vm = Vm::new(&m);
+    assert_eq!(vm.call_by_name("main", vec![]), Ok(Value::U64(42)));
+}
+
+#[test]
+fn net_wait_on_rendezvous_channel_pairs_with_send_wait() {
+    let span = Span::synthetic();
+    let mut m = Module::new("nw_rdv");
+    let elem_u64 = m.add_table_type("u64s", Type::U64);
+    let tbl_id = m.add_table("conns", elem_u64);
+    let tbl_ty = Type::Table(elem_u64);
+    let ref_tbl = Type::Ref { mutable: true, inner: Box::new(tbl_ty.clone()) };
+    let ref_u64 = Type::Ref { mutable: true, inner: Box::new(Type::U64) };
+    let ch_new = add_intr(&mut m, "ch_new", vec![], Type::U64, MirIntrinsic::ChanNewRendezvous { elem_ty: Type::U64 });
+    let ch_send = add_intr(&mut m, "ch_send", vec![("h", Type::U64, false), ("v", Type::U64, false), ("dl", Type::U64, false), ("rej", ref_u64.clone(), true)], Type::I32, MirIntrinsic::ChanSendWait { elem_ty: Type::U64 });
+    let nw = add_intr(&mut m, "nw", vec![("l", Type::U64, false), ("c", ref_tbl.clone(), false), ("ch", Type::U64, false), ("dl", Type::U64, false), ("os", ref_u64.clone(), true), ("or", ref_tbl, true), ("om", ref_u64, true)], Type::U32, MirIntrinsic::NetWait { elem_ty: Type::U64 });
+    let a_new = add_intr(&mut m, "a_new", vec![("v", Type::U64, false)], Type::U64, MirIntrinsic::AtomicU64New);
+    let a_add = add_intr(&mut m, "a_add", vec![("h", Type::U64, false), ("d", Type::U64, false)], Type::U64, MirIntrinsic::AtomicU64FetchAdd);
+    let a_load = add_intr(&mut m, "a_load", vec![("h", Type::U64, false)], Type::U64, MirIntrinsic::AtomicU64Load);
+    let gch = add_global_u64(&mut m, "g_ch");
+    let gsum = add_global_u64(&mut m, "g_sum");
+
+    let mut waiter = Function::new("waiter", Type::I32, span);
+    let _c = waiter.add_param("c", Type::U64, false, span);
+    let b0 = waiter.add_block();
+    let b1 = waiter.add_block();
+    let b2 = waiter.add_block();
+    let ch = waiter.add_local("ch", Type::U64, false, span);
+    let sm = waiter.add_local("sm", Type::U64, false, span);
+    let conns = waiter.add_local("conns", tbl_ty.clone(), true, span);
+    let out_s = waiter.add_local("out_s", Type::U64, true, span);
+    let out_r = waiter.add_local("out_r", tbl_ty.clone(), true, span);
+    let out_m = waiter.add_local("out_m", Type::U64, true, span);
+    waiter.block_mut(b0).push(Statement::Assign { place: Place::local(ch), rvalue: Rvalue::ReadGlobal(gch), span });
+    waiter.block_mut(b0).push(Statement::Assign { place: Place::local(sm), rvalue: Rvalue::ReadGlobal(gsum), span });
+    waiter.block_mut(b0).push(Statement::Assign { place: Place::local(conns), rvalue: Rvalue::TableNew { table_id: tbl_id, capacity: Operand::Const(ConstValue::U32(0)) }, span });
+    waiter.block_mut(b0).push(Statement::Assign { place: Place::local(out_s), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span });
+    waiter.block_mut(b0).push(Statement::Assign { place: Place::local(out_r), rvalue: Rvalue::TableNew { table_id: tbl_id, capacity: Operand::Const(ConstValue::U32(0)) }, span });
+    waiter.block_mut(b0).push(Statement::Assign { place: Place::local(out_m), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span });
+    let rc_c = ref_local(&mut waiter, b0, conns, tbl_ty.clone());
+    let rs = ref_local(&mut waiter, b0, out_s, Type::U64);
+    let rr = ref_local(&mut waiter, b0, out_r, tbl_ty);
+    let rm = ref_local(&mut waiter, b0, out_m, Type::U64);
+    call_ret(&mut waiter, b0, nw, vec![Operand::Const(ConstValue::U64(0)), Operand::Move(Place::local(rc_c)), Operand::copy_local(ch), Operand::Const(ConstValue::U64(u64::MAX)), Operand::Move(Place::local(rs)), Operand::Move(Place::local(rr)), Operand::Move(Place::local(rm))], None, b1);
+    call_ret(&mut waiter, b1, a_add, vec![Operand::copy_local(sm), Operand::copy_local(out_m)], None, b2);
+    waiter.block_mut(b2).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span });
+    let fw = m.add_function(waiter);
+
+    let mut sender = Function::new("sender", Type::I32, span);
+    let _c = sender.add_param("c", Type::U64, false, span);
+    let b0 = sender.add_block();
+    let b1 = sender.add_block();
+    let ch = sender.add_local("ch", Type::U64, false, span);
+    let rej = sender.add_local("rej", Type::U64, true, span);
+    sender.block_mut(b0).push(Statement::Assign { place: Place::local(ch), rvalue: Rvalue::ReadGlobal(gch), span });
+    sender.block_mut(b0).push(Statement::Assign { place: Place::local(rej), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span });
+    let r = ref_local(&mut sender, b0, rej, Type::U64);
+    call_ret(&mut sender, b0, ch_send, vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(42)), Operand::Const(ConstValue::U64(u64::MAX)), Operand::Move(Place::local(r))], None, b1);
+    sender.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span });
+    let fs = m.add_function(sender);
+
+    let scope = add_intr(&mut m, "scope", vec![("c", Type::U64, false)], Type::I32, MirIntrinsic::TaskScopeRun { tasks: vec![fw, fs], on_cancel: vec![] });
+    let mut main = Function::new("main", Type::U64, span);
+    let bs: Vec<_> = (0..5).map(|_| main.add_block()).collect();
+    let ch = main.add_local("ch", Type::U64, false, span);
+    let sm = main.add_local("sm", Type::U64, false, span);
+    let out = main.add_local("out", Type::U64, false, span);
+    call_ret(&mut main, bs[0], ch_new, vec![], Some(ch), bs[1]);
+    main.block_mut(bs[1]).push(Statement::WriteGlobal { global: gch, value: Operand::copy_local(ch), span });
+    call_ret(&mut main, bs[1], a_new, vec![Operand::Const(ConstValue::U64(0))], Some(sm), bs[2]);
+    main.block_mut(bs[2]).push(Statement::WriteGlobal { global: gsum, value: Operand::copy_local(sm), span });
+    call_ret(&mut main, bs[2], scope, vec![Operand::Const(ConstValue::U64(0))], None, bs[3]);
+    call_ret(&mut main, bs[3], a_load, vec![Operand::copy_local(sm)], Some(out), bs[4]);
+    main.block_mut(bs[4]).set_term(Terminator::Return { value: Operand::copy_local(out), span });
+    m.add_function(main);
+
+    verify_all(&mut m).expect("verify nw_rdv");
+    let mut vm = Vm::new(&m);
+    assert_eq!(vm.call_by_name("main", vec![]), Ok(Value::U64(42)));
+}
+
+#[test]
+fn nested_spinning_child_does_not_starve_outer_sender() {
+    let span = Span::synthetic();
+    let mut m = Module::new("nested_spin");
+    let ref_u64 = Type::Ref { mutable: true, inner: Box::new(Type::U64) };
+    let ch_new = add_intr(&mut m, "ch_new", vec![("cap", Type::U64, false)], Type::U64, MirIntrinsic::ChanNew { elem_ty: Type::U64 });
+    let ch_recv_st = add_intr(&mut m, "ch_recv_st", vec![("h", Type::U64, false), ("out", ref_u64.clone(), true)], Type::I32, MirIntrinsic::ChanRecvState { elem_ty: Type::U64 });
+    let ch_send = add_intr(&mut m, "ch_send", vec![("h", Type::U64, false), ("v", Type::U64, false), ("dl", Type::U64, false), ("rej", ref_u64, true)], Type::I32, MirIntrinsic::ChanSendWait { elem_ty: Type::U64 });
+    let a_new = add_intr(&mut m, "a_new", vec![("v", Type::U64, false)], Type::U64, MirIntrinsic::AtomicU64New);
+    let a_store = add_intr(&mut m, "a_store", vec![("h", Type::U64, false), ("v", Type::U64, false)], Type::Unit, MirIntrinsic::AtomicU64Store);
+    let a_load = add_intr(&mut m, "a_load", vec![("h", Type::U64, false)], Type::U64, MirIntrinsic::AtomicU64Load);
+    let s_new = add_intr(&mut m, "s_new", vec![], Type::U64, MirIntrinsic::TaskScopeNew);
+    let s_join = add_intr(&mut m, "s_join", vec![("s", Type::U64, false)], Type::I32, MirIntrinsic::TaskScopeJoin);
+    let gch = add_global_u64(&mut m, "g_ch");
+    let gres = add_global_u64(&mut m, "g_res");
+
+    let mut spinner = Function::new("spinner", Type::I32, span);
+    let _c = spinner.add_param("c", Type::U64, false, span);
+    let b0 = spinner.add_block();
+    let b1 = spinner.add_block();
+    let b2 = spinner.add_block();
+    let b3 = spinner.add_block();
+    let ch = spinner.add_local("ch", Type::U64, false, span);
+    let rs = spinner.add_local("rs", Type::U64, false, span);
+    let out = spinner.add_local("out", Type::U64, true, span);
+    let st = spinner.add_local("st", Type::I32, false, span);
+    let got = spinner.add_local("got", Type::Bool, false, span);
+    spinner.block_mut(b0).push(Statement::Assign { place: Place::local(ch), rvalue: Rvalue::ReadGlobal(gch), span });
+    spinner.block_mut(b0).push(Statement::Assign { place: Place::local(rs), rvalue: Rvalue::ReadGlobal(gres), span });
+    spinner.block_mut(b0).push(Statement::Assign { place: Place::local(out), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span });
+    spinner.block_mut(b0).set_term(Terminator::Goto(b1));
+    let r = ref_local(&mut spinner, b1, out, Type::U64);
+    call_ret(&mut spinner, b1, ch_recv_st, vec![Operand::copy_local(ch), Operand::Move(Place::local(r))], Some(st), b2);
+    spinner.block_mut(b2).push(Statement::Assign { place: Place::local(got), rvalue: Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::copy_local(st), rhs: Operand::Const(ConstValue::I32(1)) }, span });
+    spinner.block_mut(b2).set_term(Terminator::Branch { cond: Operand::copy_local(got), then_block: b3, else_block: b1, span });
+    let b4 = spinner.add_block();
+    call_ret(&mut spinner, b3, a_store, vec![Operand::copy_local(rs), Operand::copy_local(out)], None, b4);
+    spinner.block_mut(b4).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span });
+    let f_spin = m.add_function(spinner);
+
+    let sp_spin = add_intr(&mut m, "sp_spin", vec![("s", Type::U64, false), ("c", Type::U64, false)], Type::U64, MirIntrinsic::TaskSpawn { task_fn: f_spin, on_cancel: None, discard: None });
+    let mut holder = Function::new("holder", Type::I32, span);
+    let _c = holder.add_param("c", Type::U64, false, span);
+    let b0 = holder.add_block();
+    let b1 = holder.add_block();
+    let b2 = holder.add_block();
+    let b3 = holder.add_block();
+    let ns = holder.add_local("ns", Type::U64, false, span);
+    call_ret(&mut holder, b0, s_new, vec![], Some(ns), b1);
+    call_ret(&mut holder, b1, sp_spin, vec![Operand::copy_local(ns), Operand::Const(ConstValue::U64(0))], None, b2);
+    call_ret(&mut holder, b2, s_join, vec![Operand::copy_local(ns)], None, b3);
+    holder.block_mut(b3).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span });
+    let f_holder = m.add_function(holder);
+
+    let mut sender = Function::new("sender", Type::I32, span);
+    let _c = sender.add_param("c", Type::U64, false, span);
+    let b0 = sender.add_block();
+    let b1 = sender.add_block();
+    let ch = sender.add_local("ch", Type::U64, false, span);
+    let rej = sender.add_local("rej", Type::U64, true, span);
+    sender.block_mut(b0).push(Statement::Assign { place: Place::local(ch), rvalue: Rvalue::ReadGlobal(gch), span });
+    sender.block_mut(b0).push(Statement::Assign { place: Place::local(rej), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span });
+    let r = ref_local(&mut sender, b0, rej, Type::U64);
+    call_ret(&mut sender, b0, ch_send, vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(42)), Operand::Const(ConstValue::U64(u64::MAX)), Operand::Move(Place::local(r))], None, b1);
+    sender.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span });
+    let f_sender = m.add_function(sender);
+
+    let scope = add_intr(&mut m, "scope", vec![("c", Type::U64, false)], Type::I32, MirIntrinsic::TaskScopeRun { tasks: vec![f_holder, f_sender], on_cancel: vec![] });
+    let mut main = Function::new("main", Type::U64, span);
+    let bs: Vec<_> = (0..5).map(|_| main.add_block()).collect();
+    let ch = main.add_local("ch", Type::U64, false, span);
+    let rs = main.add_local("rs", Type::U64, false, span);
+    let out = main.add_local("out", Type::U64, false, span);
+    call_ret(&mut main, bs[0], ch_new, vec![Operand::Const(ConstValue::U64(1))], Some(ch), bs[1]);
+    main.block_mut(bs[1]).push(Statement::WriteGlobal { global: gch, value: Operand::copy_local(ch), span });
+    call_ret(&mut main, bs[1], a_new, vec![Operand::Const(ConstValue::U64(0))], Some(rs), bs[2]);
+    main.block_mut(bs[2]).push(Statement::WriteGlobal { global: gres, value: Operand::copy_local(rs), span });
+    call_ret(&mut main, bs[2], scope, vec![Operand::Const(ConstValue::U64(0))], None, bs[3]);
+    call_ret(&mut main, bs[3], a_load, vec![Operand::copy_local(rs)], Some(out), bs[4]);
+    main.block_mut(bs[4]).set_term(Terminator::Return { value: Operand::copy_local(out), span });
+    m.add_function(main);
+
+    verify_all(&mut m).expect("verify nested_spin");
+    let mut vm = Vm::with_config(&m, slime_vm::VmConfig { max_steps: 20_000, max_call_depth: 64 });
+    assert_eq!(vm.call_by_name("main", vec![]), Ok(Value::U64(42)));
+}
+
+#[test]
+fn socket_wait_bytes_count_nested_write_buffer_vec() {
+    struct WriteParkCaps {
+        now: u64,
+        polled: u32,
+    }
+    impl CapabilityProvider for WriteParkCaps {
+        fn call(&mut self, cap: &str, method: &str, _args: &[Value]) -> Result<Value, TrapCode> {
+            match (cap, method) {
+                ("Clock", "now_ns") => Ok(Value::U64(self.now)),
+                _ => Err(TrapCode::MissingCapability),
+            }
+        }
+        fn clock_now_ns(&mut self) -> Option<u64> {
+            Some(self.now)
+        }
+        fn is_virtual_clock(&self) -> bool {
+            true
+        }
+        fn advance_virtual_clock_to(&mut self, target_ns: u64) -> bool {
+            if target_ns > self.now {
+                self.now = target_ns;
+                true
+            } else {
+                false
+            }
+        }
+        fn try_call_net_in_task(
+            &mut self,
+            _task_id: u32,
+            method: &str,
+            _args: &[Value],
+        ) -> Option<Result<Option<Value>, TrapCode>> {
+            if method == "tcpstream_write" {
+                self.polled += 1;
+                Some(Ok(None))
+            } else {
+                None
+            }
+        }
+    }
+
+    let span = Span::synthetic();
+    let mut m = Module::new("sock_buf_bytes");
+    let res_ty = m.add_enum(slime_mir::EnumDef {
+        id: slime_mir::EnumId(0),
+        name: "Res".into(),
+        variants: vec![
+            slime_mir::VariantDef { name: "Ok".into(), payload: vec![Type::U64], span },
+            slime_mir::VariantDef { name: "Err".into(), payload: vec![Type::U32], span },
+        ],
+        is_copy: true,
+        span,
+    });
+    let mut writer = Function::new("writer", Type::I32, span);
+    writer.needs.insert("Net");
+    let _c = writer.add_param("c", Type::U64, false, span);
+    let b0 = writer.add_block();
+    let arr_ty = Type::Array(Box::new(Type::U32), 128);
+    let buf = writer.add_local("buf", arr_ty, false, span);
+    let dst = writer.add_local("res", Type::Enum(res_ty), false, span);
+    writer.block_mut(b0).push(Statement::Assign {
+        place: Place::local(buf),
+        rvalue: Rvalue::Aggregate {
+            kind: slime_mir::AggregateKind::Array(Type::U32),
+            operands: vec![Operand::Const(ConstValue::U32(65)); 128],
+        },
+        span,
+    });
+    writer.block_mut(b0).push(Statement::CapabilityCall {
+        cap: "Net".into(),
+        method: "tcpstream_write".into(),
+        args: vec![
+            Operand::Const(ConstValue::U64(1)),
+            Operand::copy_local(buf),
+            Operand::Const(ConstValue::U64(5_000_000_000)),
+        ],
+        dst: Some(Place::local(dst)),
+        span,
+    });
+    writer.block_mut(b0).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span });
+    let f_writer = m.add_function(writer);
+    let scope = add_intr(&mut m, "scope", vec![("c", Type::U64, false)], Type::I32, MirIntrinsic::TaskScopeRun { tasks: vec![f_writer], on_cancel: vec![] });
+    let mut main = Function::new("main", Type::U32, span);
+    main.needs.insert("Net");
+    let b0 = main.add_block();
+    let b1 = main.add_block();
+    call_ret(&mut main, b0, scope, vec![Operand::Const(ConstValue::U64(0))], None, b1);
+    main.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::U32(42)), span });
+    m.add_function(main);
+
+    verify_all(&mut m).expect("verify sock_buf_bytes");
+    let mut vm = Vm::new(&m);
+    let mut caps = WriteParkCaps { now: 0, polled: 0 };
+    assert_eq!(vm.call_by_name_with_caps("main", vec![], &mut caps, None), Ok(Value::U32(42)));
+    let sock_bytes = vm.parked_wait_bytes().bytes_for(slime_vm::ParkedWaitKind::Socket);
+    let expected_floor = 128 * std::mem::size_of::<Value>();
+    eprintln!("socket_wait_bytes_with_128_u32_buf = {sock_bytes} B (floor={expected_floor} B)");
+    assert!(
+        sock_bytes >= expected_floor,
+        "Socket bytes {sock_bytes} B undercounted nested buffer floor {expected_floor} B"
+    );
+}

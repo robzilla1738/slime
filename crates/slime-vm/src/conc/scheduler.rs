@@ -179,6 +179,10 @@ pub(crate) struct VmScheduler {
     /// Parked `Net.wait` tasks watching specific channel handles.
     pub(crate) chan_net_waiters: BTreeMap<u64, Vec<u32>>,
     pub(crate) net_progress_gen: u64,
+    /// Tasks that yielded at quantum expiry in the current fairness round.
+    /// When non-empty, `pick_next_ready_task` schedules across all depths so
+    /// spinning nested children cannot starve shallower senders.
+    pub(crate) quantum_yielded: Vec<u32>,
     pub(crate) virtual_now_ns: u64,
     pub(crate) yield_quantum: u64,
     pub(crate) parked_bytes_report: VmParkedBytesReport,
@@ -202,6 +206,7 @@ impl VmScheduler {
             net_waiters: Vec::new(),
             chan_net_waiters: BTreeMap::new(),
             net_progress_gen: 1,
+            quantum_yielded: Vec::new(),
             virtual_now_ns: initial_now_ns,
             yield_quantum: DEFAULT_YIELD_QUANTUM,
             parked_bytes_report: VmParkedBytesReport {
@@ -507,19 +512,22 @@ impl<'m> Vm<'m> {
     /// Wake a channel's parked receiver directly (if any), transferring `item`
     /// without touching the buffer. Returns `true` if handed off directly.
     pub(crate) fn try_handoff_chan_recv(&mut self, chan_id: u64, item: &Value) -> bool {
-        let waiter = self
-            .chans
-            .get_mut(&chan_id)
-            .and_then(|ch| ch.recv_waiters.pop_front());
-        let Some(rt) = waiter else {
-            return false;
-        };
-        if let Some(sched) = self.scheduler.as_mut() {
-            if sched.commit_outcome(rt, WaitOutcome::RecvItem(item.clone())) {
-                return true;
+        loop {
+            let waiter = self
+                .chans
+                .get_mut(&chan_id)
+                .and_then(|ch| ch.recv_waiters.pop_front());
+            let Some(rt) = waiter else {
+                return false;
+            };
+            if let Some(sched) = self.scheduler.as_mut() {
+                if sched.commit_outcome(rt, WaitOutcome::RecvItem(item.clone())) {
+                    return true;
+                }
+            } else {
+                return false;
             }
         }
-        false
     }
 
     /// After popping an item from a channel buffer, promote the oldest FIFO
@@ -544,6 +552,7 @@ impl<'m> Vm<'m> {
             if let Some(sched) = self.scheduler.as_mut() {
                 sched.commit_outcome(st, WaitOutcome::SendOk);
             }
+            self.notify_chan_activity(chan_id);
         }
     }
 
@@ -597,16 +606,18 @@ impl<'m> Vm<'m> {
             if self.frames.len() < base {
                 break;
             }
-            let slice = self.frames.split_off(base);
-            let local_counts: Vec<usize> = slice
-                .iter()
-                .map(|f| self.module.functions[f.func_id.index()].locals.len())
-                .collect();
-            let compact = CompactFrameBuf::encode(&slice, &local_counts);
-            let sched = self.scheduler.as_mut().expect("sched");
-            if let Some(t) = sched.tasks.get_mut(&cur) {
-                t.top_depth = base + compact.frame_count as usize;
-                t.saved_frames = Some(compact);
+            if self.frames.len() > base {
+                let slice = self.frames.split_off(base);
+                let local_counts: Vec<usize> = slice
+                    .iter()
+                    .map(|f| self.module.functions[f.func_id.index()].locals.len())
+                    .collect();
+                let compact = CompactFrameBuf::encode(&slice, &local_counts);
+                let sched = self.scheduler.as_mut().expect("sched");
+                if let Some(t) = sched.tasks.get_mut(&cur) {
+                    t.top_depth = base + compact.frame_count as usize;
+                    t.saved_frames = Some(compact);
+                }
             }
             if base == stop_len {
                 break;
@@ -953,7 +964,7 @@ impl<'m> Vm<'m> {
             }
             let joiners: Vec<u32> = std::mem::take(&mut scope.join_waiters);
             let trap_rc = scope.traps.first_key_value().map(|(_, &rc)| rc).unwrap_or(0);
-            let cleanups = if trap_rc != 0 && !scope.cleanups_run {
+            let cleanups = if (trap_rc != 0 || scope.cancelled) && !scope.cleanups_run {
                 scope.cleanups_run = true;
                 scope.cleanups.drain(..).rev().collect()
             } else {
@@ -1117,6 +1128,7 @@ impl<'m> Vm<'m> {
                         WaitOutcome::SendTimedOut(value)
                     } else {
                         self.chans.get_mut(&chan).expect("chan").send_waiters.push_back((tid, value));
+                        self.notify_chan_activity(chan);
                         self.suspend_current(WaitState::from_dst(
                             ParkedWaitKind::ChanSend,
                             chan,
@@ -1440,7 +1452,7 @@ impl<'m> Vm<'m> {
         let kind = wait.kind;
         let dl = wait.deadline_ns;
         let base = self.scheduler.as_ref().expect("sched").tasks[&tid].base_depth;
-        if self.frames.len() >= base {
+        if self.frames.len() > base {
             self.save_frames_between(tid, base);
         }
         let sched = self.scheduler.as_mut().expect("sched");
@@ -1512,9 +1524,6 @@ impl<'m> Vm<'m> {
             out_ready,
             out_msg,
         } = nw.as_mut();
-        if cancelled {
-            return Ok(Some(4));
-        }
         if *chan_open && *chan != 0 {
             let popped = match self.chans.get_mut(chan) {
                 Some(ch) => ch.buf.pop_front(),
@@ -1534,6 +1543,9 @@ impl<'m> Vm<'m> {
             if self.chans[chan].closed {
                 *chan_open = false;
             }
+        }
+        if cancelled {
+            return Ok(Some(4));
         }
         if *listener != 0 {
             let res = match caps.try_call_net_in_task(
@@ -1682,7 +1694,6 @@ impl<'m> Vm<'m> {
                 return Ok(());
             }
             (WaitPayload::NetWait(_), WaitOutcome::NetWaitDone(code)) => Value::U32(code),
-            (WaitPayload::Timer, WaitOutcome::TimerFired) => Value::Unit,
             _ => return Err(VmError::Runtime("mismatched VM wait outcome".into())),
         };
         if let Some(d) = dst {
@@ -1899,6 +1910,14 @@ impl<'m> Vm<'m> {
                                     if let Some(t) = sched.tasks.get_mut(&tid) {
                                         t.polled_at_gen = gen;
                                     }
+                                    if let WaitPayload::NetWait(ref nw) = w.payload {
+                                        if nw.chan_open && nw.chan != 0 {
+                                            let list = sched.chan_net_waiters.entry(nw.chan).or_default();
+                                            if !list.contains(&tid) {
+                                                list.push(tid);
+                                            }
+                                        }
+                                    }
                                 }
                                 self.suspend_current(w);
                             }
@@ -1984,22 +2003,40 @@ impl<'m> Vm<'m> {
         if sched.ready.is_empty() {
             return Ok(None);
         }
-        // Prefer the deepest active scope's ready tasks so nested `tasks { ... }`
-        // scopes execute their own runnable children before outer siblings, while
-        // still falling back immediately to outer siblings when nested tasks park.
-        let max_depth = sched
-            .ready
-            .iter()
-            .map(|tid| sched.tasks[tid].base_depth)
-            .max()
-            .unwrap_or(0);
-        let eligible: Vec<usize> = sched
-            .ready
-            .iter()
-            .enumerate()
-            .filter(|(_, tid)| sched.tasks[tid].base_depth == max_depth)
-            .map(|(i, _)| i)
-            .collect();
+        // When no task recently hit a quantum yield, prefer the deepest active
+        // scope's ready tasks so nested `tasks { ... }` scopes execute their
+        // own runnable children before outer siblings. After a quantum yield,
+        // rotate fairly across all depths so spinning nested tasks cannot
+        // starve shallower senders.
+        let eligible: Vec<usize> = if !sched.quantum_yielded.is_empty() {
+            let unyielded: Vec<usize> = sched
+                .ready
+                .iter()
+                .enumerate()
+                .filter(|(_, tid)| !sched.quantum_yielded.contains(tid))
+                .map(|(i, _)| i)
+                .collect();
+            if unyielded.is_empty() {
+                sched.quantum_yielded.clear();
+                (0..sched.ready.len()).collect()
+            } else {
+                unyielded
+            }
+        } else {
+            let max_depth = sched
+                .ready
+                .iter()
+                .map(|tid| sched.tasks[tid].base_depth)
+                .max()
+                .unwrap_or(0);
+            sched
+                .ready
+                .iter()
+                .enumerate()
+                .filter(|(_, tid)| sched.tasks[tid].base_depth == max_depth)
+                .map(|(i, _)| i)
+                .collect()
+        };
         let pick_in_eligible = if eligible.len() > 1 {
             match &mut self.task_schedule {
                 Some(schedule) => schedule.select(eligible.len())?,
@@ -2080,10 +2117,13 @@ impl<'m> Vm<'m> {
                         .is_some_and(VmScheduler::has_other_runnable);
                     if should_yield {
                         let base = self.scheduler.as_ref().expect("sched").tasks[&tid].base_depth;
-                        if self.frames.len() >= base {
+                        if self.frames.len() > base {
                             self.save_frames_between(tid, base);
                         }
                         if let Some(sched) = self.scheduler.as_mut() {
+                            if !sched.quantum_yielded.contains(&tid) {
+                                sched.quantum_yielded.push(tid);
+                            }
                             if !sched.ready.contains(&tid) {
                                 sched.ready.push_back(tid);
                             }
