@@ -1,11 +1,12 @@
 # M02 · Gradients of any function
 
-Status: **verified in Mac Slot #33; ready for independent review (`A01`, `A24`)**.
+Status: **R2 verified on E2B Linux x86-64 (`rustc 1.101.0` / `clippy 0.1.101`); ready for independent R2 review (`A01`, `A24`)**.
 
-- Base branch commit: `30925b19` (`origin/v0.1.0/integration` moved to `36b45a8e` during execution; clean `merge-tree` verified before PR #183).
-- Implementation commit: `5ea6eeb689ce906ff95f0116348bd29dac338bca` (this README update adds the fenced command block and before/after table required by `swarm.py submit`).
-- Machine: Apple Silicon macOS (serialized Mac Slot #33).
-- Toolchain: `rustc 1.100.1 (20ddd0171 2026-11-25)`.
+- Base branch commit: `30925b19` (`origin/v0.1.0/integration` moved to `40822126` post-PR #184; clean `merge-tree` verified before R2 submission).
+- R1 implementation commit: `5ea6eeb689ce906ff95f0116348bd29dac338bca` / R1 submitted commit: `6f5ea0b56269ce75602380510091ff080a54f19e` (returned for 8 concrete defects).
+- Machines / toolchains:
+  - R1: Apple Silicon macOS (serialized Mac Slot #33), `rustc 1.100.1 (20ddd0171 2026-11-25)`.
+  - R2: E2B Linux x86-64 (`slime-linux-x64-v2`, auto-killed), `rustc 1.101.0 (4fe83d837 2026-12-22)`, `clippy 0.1.101 (4fe83d837d 2026-12-22)`.
 - Zero `boat.dev` calls; main checkout untouched.
 
 ## Scope delivered
@@ -26,32 +27,47 @@ Status: **verified in Mac Slot #33; ready for independent review (`A01`, `A24`)*
    - `crates/slime-stdlib/tests/m02_grad_runtime.rs`: executes `std/grad.slime` inline tests on `slime-vm` at W32 and W64.
    - `crates/slime-vm/tests/m02_autodiff.rs`: every math op (`f32`/`f64`/`asin`/`acos`/casts) + IEEE-754 edge cases + 50 distinct MIR programs (`p01..p50`, plus `vec_add_sub_div_neg_len` and `mat4_matmul_id` adjoint identity checks) + 10 effect/safety gating negative controls + checkpointing vs unlimited parity + `E_AD_BUDGET_EXCEEDED` + reverse-pass cost ratio assertion (`step_ratio <= 3.0`).
 
-## Empirical verification results (Mac Slot #33)
+## Round 2 fixes (addressing all 8 review defects)
 
-All Cargo commands ran with `CARGO_BUILD_JOBS=2 nice -n 10` and `--locked --offline` on macOS (serialized Mac Slot #33):
+1. **`reverse.rs` + `cfg.rs` (`Call { dst }` & indirect `&mut` writes):** `record_term_defs` added to `written_in_block`, `written_anywhere`, `may_overwrite`, and `check_written_after`; `collect_indirectly_mutated_locals` forces saving and invalidates `last_snap` across `*r = ...`, `s[i] = ...`, and `Swap` through scoped borrows.
+2. **`reverse.rs` (`emit_rev_intrinsic_call` reused slots):** switched from `n.slots.first()` to `SavedBundle::from_need(need, load_saved).unary`.
+3. **`reverse.rs` + `cfg.rs` + `budget.rs` (checkpointing soundness & ABI budget):** added `saved_ret` snapshot copied at `exit_bb` before any replay; computed `post_blocks` forward from `lp.body` (rejecting re-entry into `lp.header` or non-post `exit_bb`) and routed bypass edges via `rev_post_targets`; rejected `ColumnsView`/`Borrow`/`Subslice` aliases in checkpoint mode; updated `loop_entry_live_locals` to `record_stmt_plain_defs`/`record_term_plain_defs`; updated `loop_mutates_borrowed_state` to check `Terminator::Call`; added `struct_abi_bytes` + actual array ABI size check against `MemoryBudget::Bytes`; re-checked `cur_iter % cp_stride == 0` after compaction doubles `cp_stride`.
+4. **`reverse.rs` (mixed-tuple borrow, loop `Subslice`, scoped-borrow lifetime):** handled all `Projection::{Deref, Field, Index, Downcast}` variants while tracking `cur_ty` (pushing tuple `Field` only when `cnt > 1`); rejected loop-internal `Subslice` with `E_AD_ALIASED_VIEW`; propagated `Rvalue::Use` scoped-borrow aliases; scheduled single-block non-loop shadow borrows right before their first reverse use (`rev_stmt_shadows[(b, last_use_si)]`) so exclusive loans never overlap root reads/writes between `def_si` and `last_use_si`, `exit_bb`, or `epilogue`.
+5. **`forward.rs` (callee `ColumnsView` arity & inactive borrow arg):** introduced `CalleeTanSpec` (`Vec<(usize, Option<u32>)>`) forwarding per-column tangent slices by position; rejected inactive scoped-borrow callee arguments instead of emitting `ConstValue::Unit`.
+6. **`effects.rs` (`compute_activity` backward propagation):** propagated activity backward through mutable `Subslice`, `ColumnsProject`, `BufferView`, `Use` of mutable `Ref`/`Slice`/`ColumnsView`, and `Terminator::Call` mutable borrow args.
+7. **`effects.rs` (effect-gating gaps):** rejected `Rvalue::TableGetMut` (`E_AD_EFFECTFUL`) and checked `ColumnsView { mutable: true }` on all root and callee params (`E_AD_ALIASED_VIEW`).
+8. **`std/grad.slime` (IEEE-754 `Dual::min`/`max` + `Dual64`):** matched `extrema_selector` on `NaN` and `-0.0`/`+0.0` (via `1.0 / x < 0.0`); added `abs`/`min`/`max`/`floor`/`ceil`/`round` to `Dual64`. Added `r2_review_defect_regressions` (7 cases) in `crates/slime-vm/tests/m02_autodiff.rs` and `dual min max preserve ieee754 nan and signed zero` in `std/grad.slime`.
+
+## Empirical verification results (R2, E2B Linux x86-64 `slime-linux-x64-v2`)
 
 ```sh
-CARGO_BUILD_JOBS=2 nice -n 10 cargo test --locked --offline -p slime-mir --lib
-CARGO_BUILD_JOBS=2 nice -n 10 cargo test --locked --offline -p slime-vm --test m02_autodiff -- --nocapture
-CARGO_BUILD_JOBS=2 nice -n 10 cargo test --locked --offline -p slime-stdlib --tests
-CARGO_BUILD_JOBS=2 nice -n 10 cargo clippy --locked --offline -p slime-mir -p slime-stdlib -p slime-vm --no-deps --all-targets -- -D warnings
-bash tools/check_docs_codeblocks.sh
+cargo test --locked -p slime-mir --lib
+cargo test --locked -p slime-vm --test m02_autodiff -- --nocapture
+cargo test --locked -p slime-stdlib --test m02_grad_runtime --test stdlib_check --test source_no_tests --test stdlib_dedup_review
+cargo clippy --locked -p slime-mir -p slime-stdlib -p slime-vm --no-deps --all-targets -- -D warnings
 ```
 
-| Command | Result |
+| Command | R2 Result (`rustc 1.101.0`, Linux x86-64) |
 | --- | --- |
-| `cargo test --locked --offline -p slime-mir --lib` | **PASS** (`23 passed; 0 failed`, `0.12s`, 0 warnings) |
-| `cargo test --locked --offline -p slime-vm --test m02_autodiff -- --nocapture` | **PASS** (`6 passed; 0 failed`, `0.41s`, 0 warnings) |
-| `cargo clippy --locked --offline -p slime-mir -p slime-stdlib -p slime-vm --no-deps --all-targets -- -D warnings` | **PASS** (0 warnings, 0 errors, `3.37s`) |
-| `cargo test --locked --offline -p slime-stdlib --tests` | **PASS on all M02 and stdlib-core suites** (`m02_grad_runtime`, `module_editions`, `source_no_tests`, `std_prune_review_scanner`, `stdlib_check` incl. formatter round-trip + all bundled tests, `stdlib_dedup_review`, `v03_review_simd_adversarial`, `v03_simd_runtime`). **Pre-existing unrelated failure**: `v05_stdlib::v05_std_modules_check_clean_and_pass_tests_zero_alloc` failed on untouched `std/http.slime` W32 lowering (`E0319`: integer literal out of range for `usize` at byte offset `36684..36709`). |
-| `bash tools/check_docs_codeblocks.sh` | **PASS** (`95 slime code blocks: check=11, run=47, compile_fail=37, ignore=0`) |
+| `cargo test --locked -p slime-mir --lib` | **PASS** (`23 passed; 0 failed`, `0.19s`, 0 warnings) |
+| `cargo test --locked -p slime-vm --test m02_autodiff -- --nocapture` | **PASS** (`7 passed; 0 failed`, `0.69s`, 0 warnings; incl. `r2_review_defect_regressions`) |
+| `cargo test --locked -p slime-stdlib --test m02_grad_runtime` | **PASS** (`1 passed; 0 failed`, `0.07s`) |
+| `cargo test --locked -p slime-stdlib --test source_no_tests` | **PASS** (`2 passed; 0 failed`, `0.59s`) |
+| `cargo test --locked -p slime-stdlib --test stdlib_check` | **PASS** (`5 passed; 0 failed`, `3.40s`; formatter round-trip + all bundled tests) |
+| `cargo test --locked -p slime-stdlib --test stdlib_dedup_review` | **PASS** (`3 passed; 0 failed`, `0.54s`) |
+| `cargo clippy --locked -p slime-mir -p slime-stdlib -p slime-vm --no-deps --all-targets -- -D warnings` | **PASS** (0 warnings, 0 errors, `13.23s`) |
+| `bash tools/check_docs_codeblocks.sh` | **PASS in R1** (`95 slime code blocks: check=11, run=47, compile_fail=37, ignore=0`, zero `.slime` doc blocks modified in R2). Inside E2B v2 its internal `--offline` cargo call stopped on uncached `allocator-api2 v0.2.22`. |
 
 ### Reverse-pass cost ratio before vs after optimization (`reverse_pass_cost_ratio_report_and_budget`)
 
-| Program | Before (initial Mac Slot #33 run) | After (final commit) | Primal steps | Reverse steps | Step ratio | Wall ratio (200 runs) | Bound (`<= 3.00x`) |
-| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
-| `poly_deg6` (degree-6 polynomial) | `103` steps (`7.92x`), wall `4.51x` | **`39` steps (`3.00x`), wall `2.44x`** | `13` | `39` | **`3.00x`** | **`2.44x`** | PASS |
-| `projectile_50` (50-step 2D Euler ODE w/ drag + `sqrt`) | `7411` steps (`6.95x`), wall `5.93x` | **`3074` steps (`2.88x`), wall `2.72x`** | `1066` | `3074` | **`2.88x`** | **`2.72x`** | PASS |
+| Program | Before (initial Mac Slot #33 run) | R1 (Mac Slot #33) | R2 (E2B Linux x86-64) | Primal steps | Reverse steps | Step ratio | Bound (`<= 3.00x`) |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| `poly_deg6` (degree-6 polynomial) | `103` steps (`7.92x`), wall `4.51x` | `39` (`3.00x`), wall `2.44x` | **`39` (`3.00x`), wall `2.34x`** | `13` | `39` | **`3.00x`** | PASS |
+| `projectile_50` (50-step 2D Euler ODE w/ drag + `sqrt`) | `7411` steps (`6.95x`), wall `5.93x` | `3074` (`2.88x`), wall `2.72x` | **`3074` (`2.88x`), wall `2.45x`** | `1066` | `3074` | **`2.88x`** | PASS |
+
+### Earlier R1 Mac Slot #33 notes
+
+- R1 also ran `v03_review_simd_adversarial`, `v03_simd_runtime`, and `module_editions` (all PASS). Pre-existing unrelated failure: `v05_stdlib::v05_std_modules_check_clean_and_pass_tests_zero_alloc` failed on untouched `std/http.slime` W32 lowering (`E0319`: integer literal out of range for `usize` at byte offset `36684..36709`).
 
 ### Checkpointing parity (`memory_budget_checkpointing_matches_unlimited_exactly`)
 

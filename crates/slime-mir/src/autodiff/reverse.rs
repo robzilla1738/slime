@@ -17,10 +17,10 @@ use crate::ir::{
 use crate::span::Span;
 use crate::types::{BlockId, ElemTypeId, FieldDef, FuncId, LocalId, StructDef, StructId, Type};
 
-use super::budget::{plan_loop_budget, storage_bytes, LoopStrategy};
+use super::budget::{plan_loop_budget, storage_bytes, struct_abi_bytes, LoopStrategy};
 use super::cfg::{
     analyze_cfg, inline_direct_callees, is_checkpointable_loop, loop_entry_live_locals,
-    normalize_single_exit, record_stmt_defs, CfgInfo, NaturalLoop,
+    normalize_single_exit, record_stmt_defs, record_term_defs, CfgInfo, NaturalLoop,
 };
 use super::derivatives::{
     emit_reverse_binop, emit_reverse_cast, emit_reverse_intrinsic, emit_reverse_unop, fzero,
@@ -120,11 +120,15 @@ struct SaveCtx<'a> {
     cfg: &'a CfgInfo,
     written_in_block: &'a [BTreeSet<LocalId>],
     written_anywhere: &'a BTreeSet<LocalId>,
+    indirectly_mutated: &'a BTreeSet<LocalId>,
     always_tape_loops: bool,
 }
 
 impl<'a> SaveCtx<'a> {
     fn may_overwrite(&self, bid: BlockId, stmt_idx: usize, local: LocalId) -> bool {
+        if self.indirectly_mutated.contains(&local) {
+            return true;
+        }
         if !self.written_anywhere.contains(&local) {
             return false;
         }
@@ -138,6 +142,11 @@ impl<'a> SaveCtx<'a> {
             if defs.contains(&local) {
                 return true;
             }
+        }
+        let mut tdefs = BTreeSet::new();
+        record_term_defs(&bb.terminator, &mut tdefs);
+        if tdefs.contains(&local) {
+            return true;
         }
         let mut visited = BTreeSet::new();
         let mut stack = bb.terminator.successors();
@@ -276,25 +285,50 @@ pub fn build_reverse(
     let mut cp_plan_opt = None;
     let mut use_checkpoint = false;
     if has_loops {
-        if let MemoryBudget::Bytes(_) = options.memory_budget {
+        if let MemoryBudget::Bytes(limit) = options.memory_budget {
+            let has_col_or_borrow_alias = plan.active_params.iter().any(|&i| {
+                matches!(work.locals[i].ty, Type::ColumnsView { .. })
+            }) || work.blocks.iter().any(|bb| {
+                cfg.reachable[bb.id.index()]
+                    && bb.stmts.iter().any(|s| {
+                        matches!(
+                            s,
+                            Statement::Assign {
+                                place,
+                                rvalue: Rvalue::Borrow { .. } | Rvalue::Subslice { .. } | Rvalue::ColumnsViewField { .. },
+                                ..
+                            } if active_locals.contains(&place.local)
+                        )
+                    })
+            });
+            if has_col_or_borrow_alias {
+                return Err(AutodiffError::new(
+                    "E_AD_BUDGET_EXCEEDED",
+                    "bounded checkpointing requires value loop state without ColumnsView/Borrow/Subslice aliases",
+                    &orig.name,
+                    orig.span,
+                ));
+            }
             if cfg.loops.len() == 1 && is_checkpointable_loop(&cfg, &cfg.loops[0]) {
                 let lp = &cfg.loops[0];
                 if !loop_mutates_borrowed_state(&work, lp) {
                     let body_needs = collect_saved_needs(module, &work, &cfg, active_locals, true);
-                    let mut frame_bytes = 0usize;
+                    let mut iter_field_tys = Vec::new();
                     for &b in &lp.body {
-                        frame_bytes += 1; // `took_b` flag
+                        iter_field_tys.push(Type::Bool);
                         for need in body_needs.get(&b).into_iter().flat_map(|m| m.values()) {
                             for (_, ty, _) in &need.slots {
-                                frame_bytes += storage_bytes(module, ty);
+                                iter_field_tys.push(ty.clone());
                             }
                         }
                     }
+                    let frame_bytes = struct_abi_bytes(module, &iter_field_tys);
                     let live = loop_entry_live_locals(&work, lp);
-                    let state_bytes = 4 + live
-                        .iter()
-                        .map(|l| storage_bytes(module, &work.locals[l.index()].ty))
-                        .sum::<usize>();
+                    let mut cp_field_tys = vec![Type::U32];
+                    for &l in &live {
+                        cp_field_tys.push(work.locals[l.index()].ty.clone());
+                    }
+                    let state_bytes = struct_abi_bytes(module, &cp_field_tys);
                     let cp = plan_loop_budget(
                         options.memory_budget,
                         frame_bytes,
@@ -303,6 +337,14 @@ pub fn build_reverse(
                         &orig.name,
                         orig.span,
                     )?;
+                    if cp.peak_bytes > limit {
+                        return Err(AutodiffError::new(
+                            "E_AD_BUDGET_EXCEEDED",
+                            format!("ABI-padded checkpoint + window ({} B) exceeds budget {limit} B", cp.peak_bytes),
+                            &orig.name,
+                            orig.span,
+                        ));
+                    }
                     cp_plan_opt = Some(cp);
                     use_checkpoint = true;
                 } else {
@@ -453,12 +495,39 @@ fn build_intrinsic_reverse(
 
 fn loop_mutates_borrowed_state(func: &Function, lp: &NaturalLoop) -> bool {
     for &b in &lp.body {
-        for stmt in &func.blocks[b.index()].stmts {
-            if let Statement::Assign { place, .. } = stmt {
-                let ty = &func.locals[place.local.index()].ty;
-                if ty.is_scoped_borrow() && !place.projections.is_empty() {
+        let bb = &func.blocks[b.index()];
+        for stmt in &bb.stmts {
+            match stmt {
+                Statement::Assign { place, .. } => {
+                    let ty = &func.locals[place.local.index()].ty;
+                    if ty.is_scoped_borrow() && !place.projections.is_empty() {
+                        return true;
+                    }
+                }
+                Statement::Swap { a, b, .. }
+                    if (func.locals[a.local.index()].ty.is_scoped_borrow() && !a.projections.is_empty())
+                        || (func.locals[b.local.index()].ty.is_scoped_borrow() && !b.projections.is_empty()) =>
+                {
                     return true;
                 }
+                _ => {}
+            }
+        }
+        if let Terminator::Call { args, dst, .. } = &bb.terminator {
+            if let Some(d) = dst {
+                let ty = &func.locals[d.local.index()].ty;
+                if ty.is_scoped_borrow() && !d.projections.is_empty() {
+                    return true;
+                }
+            }
+            if args.iter().any(|a| {
+                matches!(a, Operand::Copy(p) | Operand::Move(p)
+                    if matches!(func.locals[p.local.index()].ty,
+                        Type::Ref { mutable: true, .. }
+                        | Type::Slice { mutable: true, .. }
+                        | Type::ColumnsView { mutable: true, .. }))
+            }) {
+                return true;
             }
         }
     }
@@ -659,6 +728,41 @@ fn analyze_rev_block_info(
     }
 }
 
+fn collect_indirectly_mutated_locals(work: &Function) -> BTreeSet<LocalId> {
+    let mut borrowed = BTreeSet::new();
+    let mut mut_refs = BTreeSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in &work.blocks {
+            for s in &bb.stmts {
+                if let Statement::Assign { place, rvalue, .. } = s {
+                    match rvalue {
+                        Rvalue::Borrow { mutable: true, place: src }
+                        | Rvalue::Subslice { mutable: true, place: src, .. } => {
+                            if borrowed.insert(src.local) {
+                                changed = true;
+                            }
+                            if mut_refs.insert(place.local) {
+                                changed = true;
+                            }
+                        }
+                        Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                            if mut_refs.contains(&src.local) =>
+                        {
+                            if mut_refs.insert(place.local) {
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    borrowed
+}
+
 fn collect_saved_needs(
     module: &Module,
     work: &Function,
@@ -666,6 +770,7 @@ fn collect_saved_needs(
     active_locals: &BTreeSet<LocalId>,
     always_tape_loops: bool,
 ) -> BTreeMap<BlockId, BTreeMap<usize, SavedNeed>> {
+    let indirectly_mutated = collect_indirectly_mutated_locals(work);
     let mut written_in_block = vec![BTreeSet::new(); work.blocks.len()];
     let mut written_anywhere = BTreeSet::new();
     for bb in &work.blocks {
@@ -673,12 +778,15 @@ fn collect_saved_needs(
             record_stmt_defs(s, &mut written_in_block[bb.id.index()]);
             record_stmt_defs(s, &mut written_anywhere);
         }
+        record_term_defs(&bb.terminator, &mut written_in_block[bb.id.index()]);
+        record_term_defs(&bb.terminator, &mut written_anywhere);
     }
     let sctx = SaveCtx {
         work,
         cfg,
         written_in_block: &written_in_block,
         written_anywhere: &written_anywhere,
+        indirectly_mutated: &indirectly_mutated,
         always_tape_loops,
     };
 
@@ -733,8 +841,16 @@ fn collect_saved_needs(
                         for d in defs {
                             last_snap.remove(&d);
                         }
+                        if work.locals[place.local.index()].ty.is_scoped_borrow() && !place.projections.is_empty() {
+                            for m in &indirectly_mutated {
+                                last_snap.remove(m);
+                            }
+                        }
                         continue;
                     }
+                    // Writes through a scoped borrow may mutate any indirectly borrowed root.
+                    let writes_through_borrow = work.locals[place.local.index()].ty.is_scoped_borrow()
+                        && !place.projections.is_empty();
                     // Save dynamic index locals used on LHS place if mutated later.
                     for proj in &place.projections {
                         if let Projection::Index(idx) = proj {
@@ -858,8 +974,13 @@ fn collect_saved_needs(
                     // Register pre-write snaps only if `stmt` did not overwrite that local.
                     let mut defs = BTreeSet::new();
                     record_stmt_defs(stmt, &mut defs);
+                    if writes_through_borrow {
+                        for m in &indirectly_mutated {
+                            last_snap.remove(m);
+                        }
+                    }
                     for (l, sid) in new_snaps {
-                        if !defs.contains(&l) {
+                        if !defs.contains(&l) && !(writes_through_borrow && indirectly_mutated.contains(&l)) {
                             last_snap.insert(l, sid);
                         } else {
                             last_snap.remove(&l);
@@ -884,6 +1005,13 @@ fn collect_saved_needs(
                     }
                     last_snap.remove(&a.local);
                     last_snap.remove(&b.local);
+                    if (work.locals[a.local.index()].ty.is_scoped_borrow() && !a.projections.is_empty())
+                        || (work.locals[b.local.index()].ty.is_scoped_borrow() && !b.projections.is_empty())
+                    {
+                        for m in &indirectly_mutated {
+                            last_snap.remove(m);
+                        }
+                    }
                 }
                 _ => {
                     let mut defs = BTreeSet::new();
@@ -1253,6 +1381,11 @@ fn build_general_reverse(
                             adj_local.insert(place.local, src_adj);
                         }
                     }
+                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_plain_local() => {
+                        if let Some(&src_adj) = adj_local.get(&src.local) {
+                            adj_local.insert(place.local, src_adj);
+                        }
+                    }
                     Rvalue::Borrow { place: src, .. } => {
                         if has_loops
                             && cfg.in_loop.contains(&bb.id)
@@ -1277,24 +1410,95 @@ fn build_general_reverse(
                             let mut cur_ty = work.locals[src.local.index()].ty.clone();
                             for pr in &src.projections {
                                 match pr {
+                                    Projection::Deref => {
+                                        let Type::Ref { inner, .. } = cur_ty else {
+                                            return Err(AutodiffError::new(
+                                                "E_AD_UNSUPPORTED_TYPE",
+                                                "cannot dereference non-Ref inside borrow projection",
+                                                &orig.name,
+                                                stmt.span(),
+                                            ));
+                                        };
+                                        cur_ty = *inner;
+                                        projs.push(Projection::Deref);
+                                    }
                                     Projection::Field(fi) => match cur_ty {
                                         Type::Struct(sid) => {
-                                            if let Some(lay) = tmap.struct_layout(sid) {
-                                                if let Some(ti) = lay.field_map.get(*fi as usize).copied().flatten() {
-                                                    cur_ty = module.structs[sid.index()].fields[*fi as usize].ty.clone();
-                                                    projs.push(Projection::Field(ti));
-                                                }
+                                            let Some(lay) = tmap.struct_layout(sid) else {
+                                                return Err(AutodiffError::new(
+                                                    "E_AD_UNSUPPORTED_TYPE",
+                                                    "borrowed struct has no differentiable layout",
+                                                    &orig.name,
+                                                    stmt.span(),
+                                                ));
+                                            };
+                                            let Some(ti) = lay.field_map.get(*fi as usize).copied().flatten() else {
+                                                return Err(AutodiffError::new(
+                                                    "E_AD_UNSUPPORTED_TYPE",
+                                                    "borrowed struct field is not differentiable",
+                                                    &orig.name,
+                                                    stmt.span(),
+                                                ));
+                                            };
+                                            cur_ty = module.structs[sid.index()].fields[*fi as usize].ty.clone();
+                                            projs.push(Projection::Field(ti));
+                                        }
+                                        Type::Tuple(ref elems) => {
+                                            let (fm, cnt) = tmap.tuple_field_map(module, elems);
+                                            let Some(ti) = fm.get(*fi as usize).copied().flatten() else {
+                                                return Err(AutodiffError::new(
+                                                    "E_AD_UNSUPPORTED_TYPE",
+                                                    "borrowed tuple field is not differentiable",
+                                                    &orig.name,
+                                                    stmt.span(),
+                                                ));
+                                            };
+                                            cur_ty = elems[*fi as usize].clone();
+                                            if cnt > 1 {
+                                                projs.push(Projection::Field(ti));
                                             }
                                         }
-                                        _ => projs.push(pr.clone()),
+                                        Type::Vec2 | Type::Vec3 | Type::Vec4 => {
+                                            cur_ty = Type::F32;
+                                            projs.push(Projection::Field(*fi));
+                                        }
+                                        _ => {
+                                            return Err(AutodiffError::new(
+                                                "E_AD_UNSUPPORTED_TYPE",
+                                                format!("unsupported field borrow projection on `{cur_ty:?}`"),
+                                                &orig.name,
+                                                stmt.span(),
+                                            ));
+                                        }
                                     },
-                                    Projection::Index(il) => {
-                                        projs.push(Projection::Index(map_local(*il)));
+                                    Projection::Index(il) => match cur_ty {
+                                        Type::Array(elem, _) | Type::Slice { elem, .. } => {
+                                            cur_ty = *elem;
+                                            projs.push(Projection::Index(map_local(*il)));
+                                        }
+                                        Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
+                                            cur_ty = Type::F32;
+                                            projs.push(Projection::Index(map_local(*il)));
+                                        }
+                                        _ => {
+                                            return Err(AutodiffError::new(
+                                                "E_AD_UNSUPPORTED_TYPE",
+                                                format!("unsupported index borrow projection on `{cur_ty:?}`"),
+                                                &orig.name,
+                                                stmt.span(),
+                                            ));
+                                        }
+                                    },
+                                    Projection::Downcast(_) => {
+                                        return Err(AutodiffError::new(
+                                            "E_AD_UNSUPPORTED_TYPE",
+                                            "enum downcast borrow projection is not differentiable",
+                                            &orig.name,
+                                            stmt.span(),
+                                        ));
                                     }
-                                    other => projs.push(other.clone()),
                                 }
                             }
-                            let _ = src;
                             shadow_alias_stmts.push((
                                 bb.id,
                                 si,
@@ -1308,6 +1512,14 @@ fn build_general_reverse(
                         }
                     }
                     Rvalue::Subslice { place: src, start, end, .. } => {
+                        if has_loops && cfg.in_loop.contains(&bb.id) {
+                            return Err(AutodiffError::new(
+                                "E_AD_ALIASED_VIEW",
+                                "subslice created inside a loop cannot be safely reversed",
+                                &orig.name,
+                                stmt.span(),
+                            ));
+                        }
                         if let Some(d_src) = adj_local.get(&src.local).copied() {
                             let target_ty = tmap.value_tangent_type(module, &pty).unwrap_or(pty.clone());
                             let target_ty = match target_ty {
@@ -1486,10 +1698,11 @@ fn build_general_reverse(
     out.blocks[init_bb.index()].set_term(Terminator::Goto(fwd_blocks[work.entry_block.index()]));
 
     // Emit forward pass blocks.
-    // Scope single-block non-loop shadow borrows inside `rev_blocks[b]` so mutable loans
-    // never overlap `exit_bb` (`adj_ret = seed`) or `epilogue`.
+    // Scope single-block non-loop shadow borrows right before their first reverse use
+    // (highest `use_si > def_si`) so exclusive loans never overlap `adj_ret = seed`,
+    // `epilogue`, or subsequent root reads/writes between `def_si` and `last_use_si`.
     let mut shadow_by_pos: BTreeMap<(BlockId, usize), (LocalId, Rvalue)> = BTreeMap::new();
-    let mut rev_entry_shadows: BTreeMap<BlockId, Vec<(LocalId, Rvalue)>> = BTreeMap::new();
+    let mut rev_stmt_shadows: BTreeMap<(BlockId, usize), Vec<(LocalId, Rvalue)>> = BTreeMap::new();
     for (b, si, orig_ref_l, aid, rv) in shadow_alias_stmts {
         let same_block_only = !has_loops
             && rev_info
@@ -1497,12 +1710,37 @@ fn build_general_reverse(
                 .get(&orig_ref_l)
                 .is_some_and(|bs| bs.len() == 1 && bs.contains(&b));
         if same_block_only {
-            rev_entry_shadows.entry(b).or_default().push((aid, rv));
+            let stmts = &work.blocks[b.index()].stmts;
+            let mut alias_set = BTreeSet::from([orig_ref_l]);
+            let mut last_use_si: Option<usize> = None;
+            for (j, s) in stmts.iter().enumerate().skip(si + 1) {
+                let mut reads = Vec::new();
+                record_stmt_reads(s, &mut reads);
+                let mut defs = BTreeSet::new();
+                record_stmt_defs(s, &mut defs);
+                if reads.iter().any(|l| alias_set.contains(l)) || defs.iter().any(|l| alias_set.contains(l)) {
+                    last_use_si = Some(j);
+                    if let Statement::Assign {
+                        place,
+                        rvalue: Rvalue::Use(Operand::Copy(src) | Operand::Move(src)),
+                        ..
+                    } = s
+                    {
+                        if src.is_plain_local() && alias_set.contains(&src.local) {
+                            alias_set.insert(place.local);
+                        }
+                    }
+                }
+            }
+            if let Some(use_si) = last_use_si {
+                rev_stmt_shadows.entry((b, use_si)).or_default().push((aid, rv));
+            }
         } else {
             shadow_by_pos.insert((b, si), (aid, rv));
         }
     }
 
+    let indirectly_mutated = collect_indirectly_mutated_locals(work);
     for bb in &work.blocks {
         if !cfg.reachable[bb.id.index()] {
             continue;
@@ -1514,11 +1752,20 @@ fn build_general_reverse(
         let mut written_after_cache: BTreeMap<(usize, LocalId), bool> = BTreeMap::new();
         let mut check_written_after = |si: usize, l: LocalId| -> bool {
             *written_after_cache.entry((si, l)).or_insert_with(|| {
-                bb.stmts.iter().skip(si).any(|s| {
+                if indirectly_mutated.contains(&l) {
+                    return true;
+                }
+                let in_stmts = bb.stmts.iter().skip(si).any(|s| {
                     let mut defs = BTreeSet::new();
                     record_stmt_defs(s, &mut defs);
                     defs.contains(&l)
-                })
+                });
+                if in_stmts {
+                    return true;
+                }
+                let mut tdefs = BTreeSet::new();
+                record_term_defs(&bb.terminator, &mut tdefs);
+                tdefs.contains(&l)
             })
         };
 
@@ -1746,15 +1993,6 @@ fn build_general_reverse(
             frame_local = Some((fl, slot_to_field));
             cur_bb = ctx.cur_bb;
         }
-        if let Some(shadows) = rev_entry_shadows.get(&bb.id) {
-            for (aid, rv) in shadows {
-                out.blocks[cur_bb.index()].push(Statement::Assign {
-                    place: Place::local(*aid),
-                    rvalue: rv.clone(),
-                    span,
-                });
-            }
-        }
 
         let load_saved = |slot_id: usize| -> Option<Operand> {
             if let Some((fl, s2f)) = frame_local {
@@ -1784,6 +2022,15 @@ fn build_general_reverse(
         };
         for (si, stmt) in bb.stmts.iter().enumerate().rev() {
             rstate.cur_si = si;
+            if let Some(shadows) = rev_stmt_shadows.get(&(bb.id, si)) {
+                for (aid, rv) in shadows {
+                    out.blocks[cur_bb.index()].push(Statement::Assign {
+                        place: Place::local(*aid),
+                        rvalue: rv.clone(),
+                        span,
+                    });
+                }
+            }
             let mut ctx = EmitCtx::new(&mut out, cur_bb, stmt.span());
             let saved = SavedBundle::from_need(b_needs.and_then(|m| m.get(&si)), &load_saved);
             emit_reverse_stmt(
@@ -1921,14 +2168,47 @@ fn build_checkpointed_reverse(
 
     // Order `lp.body` blocks topologically ignoring back-edge to `lp.header`.
     let topo_body = topo_sort_subset(work, &lp.body, lp.header);
+    // `post_blocks`: reachable from `lp.body` (outside `lp.body`).
+    // `pre_blocks`: reachable from entry, outside `lp.body` and `post_blocks` (incl. bypass branches).
+    let mut post_blocks: BTreeSet<BlockId> = BTreeSet::new();
+    {
+        let mut stack: Vec<BlockId> = lp
+            .body
+            .iter()
+            .flat_map(|b| work.blocks[b.index()].terminator.successors())
+            .filter(|s| s.index() < work.blocks.len() && cfg.reachable[s.index()] && !lp.body.contains(s))
+            .collect();
+        while let Some(b) = stack.pop() {
+            if !post_blocks.insert(b) {
+                continue;
+            }
+            for s in work.blocks[b.index()].terminator.successors() {
+                if s.index() < work.blocks.len() && cfg.reachable[s.index()] && !lp.body.contains(&s) && !post_blocks.contains(&s) {
+                    stack.push(s);
+                }
+            }
+        }
+    }
+    if post_blocks.iter().any(|&b| can_reach(work, b, lp.header, &lp.body)) {
+        return Err(AutodiffError::new(
+            "E_AD_BUDGET_EXCEEDED",
+            "post-loop path re-enters loop header; bounded checkpointing requires a single acyclic loop region",
+            &orig.name,
+            orig.span,
+        ));
+    }
     let pre_blocks: BTreeSet<BlockId> = (0..work.blocks.len())
         .map(|i| BlockId(i as u32))
-        .filter(|b| cfg.reachable[b.index()] && !lp.body.contains(b) && can_reach(work, *b, lp.header, &lp.body))
+        .filter(|b| cfg.reachable[b.index()] && !lp.body.contains(b) && !post_blocks.contains(b))
         .collect();
-    let post_blocks: BTreeSet<BlockId> = (0..work.blocks.len())
-        .map(|i| BlockId(i as u32))
-        .filter(|b| cfg.reachable[b.index()] && !lp.body.contains(b) && !pre_blocks.contains(b))
-        .collect();
+    if !post_blocks.contains(&exit_bb) {
+        return Err(AutodiffError::new(
+            "E_AD_BUDGET_EXCEEDED",
+            "exit block is not dominated by loop exit; bounded checkpointing requires a post-loop exit",
+            &orig.name,
+            orig.span,
+        ));
+    }
 
     let needs = collect_saved_needs(module, work, cfg, active_locals, true);
     let live_state = loop_entry_live_locals(work, lp);
@@ -2003,8 +2283,21 @@ fn build_checkpointed_reverse(
     // Fixed-size stack arrays for checkpoints & replay window (ZERO heap allocation!).
     let cp_arr_ty = Type::Array(Box::new(Type::Struct(cp_sid)), checkpoint_slots as u32);
     let win_arr_ty = Type::Array(Box::new(Type::Struct(iter_sid)), window_iters as u32);
+    let actual_peak_bytes = storage_bytes(module, &cp_arr_ty).saturating_add(storage_bytes(module, &win_arr_ty));
+    if let MemoryBudget::Bytes(limit) = options.memory_budget {
+        if actual_peak_bytes > limit {
+            return Err(AutodiffError::new(
+                "E_AD_BUDGET_EXCEEDED",
+                format!("actual ABI checkpoint + window buffers ({actual_peak_bytes} B) exceed budget {limit} B"),
+                &orig.name,
+                orig.span,
+            ));
+        }
+    }
     let cp_buf = out.add_local("__ad_cp_buf", cp_arr_ty.clone(), true, span);
     let win_buf = out.add_local("__ad_win_buf", win_arr_ty.clone(), true, span);
+    // Dedicated return snapshot so checkpoint replay can never clobber `ret_local`!
+    let saved_ret = out.add_local("__ad_ret_sv", work.ret_ty.clone(), true, span);
     let cp_len = out.add_local("__ad_cp_len", Type::U32, true, span);
     let cp_stride = out.add_local("__ad_cp_stride", Type::U32, true, span);
     let cur_iter = out.add_local("__ad_iter", Type::U32, true, span);
@@ -2036,6 +2329,8 @@ fn build_checkpointed_reverse(
         ctx.assign(Place::local(total_iters), Rvalue::Use(Operand::Const(ConstValue::U32(0))));
         ctx.assign(Place::local(win_start), Rvalue::Use(Operand::Const(ConstValue::U32(0))));
         ctx.assign(Place::local(win_end), Rvalue::Use(Operand::Const(ConstValue::U32(0))));
+        let z_ret = emit_zero_value(module, ctx.func, ctx.cur_bb, &work.ret_ty, span);
+        ctx.assign(Place::local(saved_ret), Rvalue::Use(z_ret));
         for &lid in scalar_saved.values() {
             let ty = ctx.func.locals[lid.index()].ty.clone();
             let z = emit_zero_value(module, ctx.func, ctx.cur_bb, &ty, span);
@@ -2073,11 +2368,21 @@ fn build_checkpointed_reverse(
     };
     out.blocks[init_bb.index()].set_term(Terminator::Goto(entry_dest));
 
-    // Emit pre-loop forward blocks.
+    // Emit pre-loop forward blocks (routing bypass edges directly to `fwd_post`).
     for &b in &pre_blocks {
         emit_acyclic_fwd_block(
             module, work, b, fwd_pre[&b], &needs, &scalar_saved, &pred_local,
-            &map_local, &|t| if t == lp.header { fwd_loop_hdr } else { fwd_pre[&t] }, &mut out,
+            &map_local,
+            &|t| {
+                if t == lp.header {
+                    fwd_loop_hdr
+                } else if post_blocks.contains(&t) {
+                    fwd_post[&t]
+                } else {
+                    fwd_pre[&t]
+                }
+            },
+            &mut out,
         );
     }
 
@@ -2128,14 +2433,23 @@ fn build_checkpointed_reverse(
                         |_| {},
                     );
                 }
-                let mut ops = vec![Operand::copy_local(cur_iter)];
-                for &ll in &live_state {
-                    ops.push(Operand::copy_local(map_local(ll)));
-                }
-                let snap = c.assign_new("__ad_snap", Type::Struct(cp_sid), Rvalue::Aggregate { kind: AggregateKind::Struct(cp_sid), operands: ops });
-                c.assign(Place::local(cp_buf).index(cp_len), Rvalue::Use(Operand::copy_local(snap)));
-                let nl = c.binop(BinOp::CheckedAdd, Type::U32, Operand::copy_local(cp_len), Operand::Const(ConstValue::U32(1)));
-                c.assign(Place::local(cp_len), Rvalue::Use(Operand::copy_local(nl)));
+                // Re-check stride alignment after doubling so odd `checkpoint_slots` keep uniform 2^k spacing.
+                let rem2 = c.binop(BinOp::CheckedRem, Type::U32, Operand::copy_local(cur_iter), Operand::copy_local(cp_stride));
+                let still_aligned = c.binop(BinOp::Eq, Type::Bool, Operand::copy_local(rem2), Operand::Const(ConstValue::U32(0)));
+                c.branch_if(
+                    Operand::copy_local(still_aligned),
+                    |wc| {
+                        let mut ops = vec![Operand::copy_local(cur_iter)];
+                        for &ll in &live_state {
+                            ops.push(Operand::copy_local(map_local(ll)));
+                        }
+                        let snap = wc.assign_new("__ad_snap", Type::Struct(cp_sid), Rvalue::Aggregate { kind: AggregateKind::Struct(cp_sid), operands: ops });
+                        wc.assign(Place::local(cp_buf).index(cp_len), Rvalue::Use(Operand::copy_local(snap)));
+                        let nl = wc.binop(BinOp::CheckedAdd, Type::U32, Operand::copy_local(cp_len), Operand::Const(ConstValue::U32(1)));
+                        wc.assign(Place::local(cp_len), Rvalue::Use(Operand::copy_local(nl)));
+                    },
+                    |_| {},
+                );
             },
             |_| {},
         );
@@ -2186,6 +2500,7 @@ fn build_checkpointed_reverse(
             let mut ctx = EmitCtx::new(&mut out, fwd_post[&b], span);
             let b_needs = needs.get(&b);
             emit_acyclic_block_stmts(work, b, b_needs, &scalar_saved, &map_local, &mut ctx);
+            ctx.assign(Place::local(saved_ret), Rvalue::Use(Operand::copy_local(map_local(ret_local))));
             if let Some(&ret_adj) = adj_local.get(&ret_local) {
                 let seed_op = match seed_param {
                     Some(sp) => Operand::copy_local(sp),
@@ -2205,7 +2520,17 @@ fn build_checkpointed_reverse(
 
     let rev_info = analyze_rev_block_info(work, cfg, ret_local, active_locals, &adj_local);
 
-    // Reverse post-loop blocks back to `rev_exit_fr_bb`.
+    // Reverse post-loop blocks back to `rev_exit_fr_bb` (or bypass predecessor in `pre_blocks`).
+    let mut rev_post_targets: BTreeMap<BlockId, BlockId> = BTreeMap::new();
+    for (&b, &rb) in &rev_post {
+        rev_post_targets.insert(b, rb);
+    }
+    for (&b, &rb) in &rev_pre {
+        rev_post_targets.insert(b, rb);
+    }
+    for &b in &lp.body {
+        rev_post_targets.insert(b, rev_exit_fr_bb);
+    }
     for &b in &post_blocks {
         let mut ctx = EmitCtx::new(&mut out, rev_post[&b], span);
         emit_rev_block_body(module, work, b, &needs, &|sid| scalar_saved.get(&sid).copied().map(Operand::copy_local), active_locals, &adj_local, &map_local, tmap, &rev_info, &mut ctx);
@@ -2214,10 +2539,11 @@ fn build_checkpointed_reverse(
             .copied()
             .filter(|p| cfg.reachable[p.index()])
             .collect();
-        let next_bb = if rpreds.iter().any(|p| lp.body.contains(p)) {
+        let all_from_loop = !rpreds.is_empty() && rpreds.iter().all(|p| lp.body.contains(p));
+        let next_bb = if all_from_loop {
             rev_exit_fr_bb
         } else {
-            dispatch_acyclic_preds(&mut ctx, b, &rpreds, &pred_local, &rev_post, epilogue_bb, span)
+            dispatch_acyclic_preds(&mut ctx, b, &rpreds, &pred_local, &rev_post_targets, epilogue_bb, span)
         };
         let end = ctx.cur_bb;
         ctx.func.blocks[end.index()].set_term(Terminator::Goto(next_bb));
@@ -2377,7 +2703,7 @@ fn build_checkpointed_reverse(
     }
 
     let mut ectx = EmitCtx::new(&mut out, epilogue_bb, span);
-    let ret_val = emit_pack_return(module, work, plan, ret_local, &adj_local, &map_local, &grad_tys, &mut ectx);
+    let ret_val = emit_pack_return(module, work, plan, saved_ret, &adj_local, &|l| l, &grad_tys, &mut ectx);
     let end = ectx.cur_bb;
     ectx.func.blocks[end.index()].set_term(Terminator::Return {
         value: Operand::copy_local(ret_val),
@@ -2393,7 +2719,7 @@ fn build_checkpointed_reverse(
         stats: AutodiffStats {
             mode: options.mode,
             memory_budget: options.memory_budget,
-            estimated_tape_bytes: cp.peak_bytes,
+            estimated_tape_bytes: actual_peak_bytes,
             checkpoint_slots,
             window_iters,
             checkpointed_loops: 1,
@@ -2809,10 +3135,8 @@ fn emit_rev_intrinsic_call(
         return;
     };
     let need = b_needs.and_then(|m| m.get(&bb.stmts.len()));
-    let x_op = need
-        .and_then(|n| n.slots.first())
-        .and_then(|(sid, _, _)| load_saved(*sid))
-        .unwrap_or_else(|| map_operand(&args[0], map_local));
+    let saved = SavedBundle::from_need(need, load_saved);
+    let x_op = saved.unary.unwrap_or_else(|| map_operand(&args[0], map_local));
     if let Some(dst_adj) = adj_place(module, work, dst, adj_local, map_local, &BTreeMap::new(), ctx, tmap) {
         let dty = place_ty(module, work, dst);
         let g = ctx.assign_new("__ad_gi", dty.clone(), Rvalue::Use(Operand::Copy(dst_adj.clone())));

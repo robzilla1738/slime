@@ -21,6 +21,9 @@ use super::effects::{compute_activity, DiffPlan};
 use super::types::{emit_zero_value, TangentMap};
 use super::{AutodiffError, AutodiffOptions, AutodiffReport, AutodiffStats, DiffMode};
 
+type CalleeTanSpec = Vec<(usize, Option<u32>)>;
+type FwdCalleeInfo = (FuncId, CalleeTanSpec, Option<Type>);
+
 /// Generates forward-mode JVP functions for `plan.root_func` and every active callee.
 pub fn build_forward_jvp(
     module: &mut Module,
@@ -29,7 +32,7 @@ pub fn build_forward_jvp(
     plan: &DiffPlan,
 ) -> Result<AutodiffReport, AutodiffError> {
     let mut tmap = TangentMap::new();
-    let mut fwd_ids: BTreeMap<FuncId, (FuncId, Vec<usize>, Option<Type>)> = BTreeMap::new();
+    let mut fwd_ids: BTreeMap<FuncId, FwdCalleeInfo> = BTreeMap::new();
 
     for &fid in &plan.call_order {
         let orig = module.functions[fid.index()].clone();
@@ -48,7 +51,7 @@ pub fn build_forward_jvp(
         } else {
             format!("__ad_fwd_{}_{}", orig.name, fid.0)
         };
-        let (new_id, ret_diff_ty) = transform_one_forward(
+        let (new_id, tan_specs, ret_diff_ty) = transform_one_forward(
             module,
             &orig,
             &active_params,
@@ -56,12 +59,14 @@ pub fn build_forward_jvp(
             &mut tmap,
             &fwd_ids,
         )?;
-        fwd_ids.insert(fid, (new_id, active_params, ret_diff_ty));
+        fwd_ids.insert(fid, (new_id, tan_specs, ret_diff_ty));
     }
 
-    let (func_id, active_params, ret_diff_ty) = fwd_ids
+    let (func_id, tan_specs, ret_diff_ty) = fwd_ids
         .remove(&root_id)
         .ok_or_else(|| AutodiffError::new("E_AD_INTERNAL", "root JVP missing", "<root>", Span::synthetic()))?;
+    let mut active_params: Vec<usize> = tan_specs.into_iter().map(|(p, _)| p).collect();
+    active_params.dedup();
     let func_name = module.functions[func_id.index()].name.clone();
 
     Ok(AutodiffReport {
@@ -91,8 +96,8 @@ fn transform_one_forward(
     active_params: &[usize],
     gen_name: &str,
     tmap: &mut TangentMap,
-    callees: &BTreeMap<FuncId, (FuncId, Vec<usize>, Option<Type>)>,
-) -> Result<(FuncId, Option<Type>), AutodiffError> {
+    callees: &BTreeMap<FuncId, FwdCalleeInfo>,
+) -> Result<(FuncId, CalleeTanSpec, Option<Type>), AutodiffError> {
     let span = orig.span;
     let ret_diff_ty = tmap.value_tangent_type(module, &orig.ret_ty);
     let combined_ret = match &ret_diff_ty {
@@ -119,6 +124,7 @@ fn transform_one_forward(
     // 2. Tangent parameters for active params (must precede non-param locals!).
     // `ColumnsView` cannot be constructed directly, so pass one tangent slice per diff column.
     let mut extra_tan_params: Vec<(usize, LocalId)> = Vec::new();
+    let mut tan_specs: CalleeTanSpec = Vec::new();
     let mut col_view_tangents: BTreeMap<(LocalId, u32), LocalId> = BTreeMap::new();
     for &pidx in active_params {
         let p = orig.locals[pidx].clone();
@@ -132,6 +138,7 @@ fn transform_one_forward(
                             let tid = out.add_param(format!("d_{}_{}", p.name, cname), st, true, p.span);
                             col_view_tangents.insert((p.id, pos as u32), tid);
                             extra_tan_params.push((pidx, tid));
+                            tan_specs.push((pidx, Some(pos as u32)));
                         }
                     }
                 }
@@ -142,6 +149,7 @@ fn transform_one_forward(
             let tid = out.add_param(format!("d_{}", p.name), dty, true, p.span);
             tan_local.insert(p.id, tid);
             extra_tan_params.push((pidx, tid));
+            tan_specs.push((pidx, None));
         }
     }
     // 3. Original non-parameter locals.
@@ -217,7 +225,7 @@ fn transform_one_forward(
             span,
         });
         out.entry_block = entry;
-        return Ok((module.add_function(out), ret_diff_ty));
+        return Ok((module.add_function(out), tan_specs, ret_diff_ty));
     }
 
     // Pre-synthesize shadow struct types for all locals so block emission can read `tmap` immutably.
@@ -261,6 +269,7 @@ fn transform_one_forward(
             &block_map,
             &map_orig_local,
             &tan_local,
+            &col_view_tangents,
             tmap,
             callees,
             &ret_diff_ty,
@@ -268,7 +277,7 @@ fn transform_one_forward(
         )?;
     }
 
-    Ok((module.add_function(out), ret_diff_ty))
+    Ok((module.add_function(out), tan_specs, ret_diff_ty))
 }
 
 fn map_place(p: &Place, map_orig_local: &impl Fn(LocalId) -> LocalId) -> Place {
@@ -777,8 +786,9 @@ fn emit_fwd_term(
     block_map: &[BlockId],
     map_orig_local: &impl Fn(LocalId) -> LocalId,
     tan_local: &BTreeMap<LocalId, LocalId>,
+    col_view_tangents: &BTreeMap<(LocalId, u32), LocalId>,
     tmap: &mut TangentMap,
-    callees: &BTreeMap<FuncId, (FuncId, Vec<usize>, Option<Type>)>,
+    callees: &BTreeMap<FuncId, FwdCalleeInfo>,
     ret_diff_ty: &Option<Type>,
     ctx: &mut EmitCtx<'_>,
 ) -> Result<(), AutodiffError> {
@@ -802,17 +812,50 @@ fn emit_fwd_term(
             });
         }
         Terminator::Call { callee: Operand::FuncRef(fid), args, dst, next, span } => {
-            let (fwd_id, callee_active, callee_rdiff) = callees
+            let (fwd_id, callee_tan_specs, callee_rdiff) = callees
                 .get(fid)
                 .ok_or_else(|| AutodiffError::new("E_AD_INTERNAL", "missing transformed callee", &orig.name, *span))?;
             let mut full_args: Vec<Operand> = args.iter().map(|a| map_operand(a, map_orig_local)).collect();
-            for &ap in callee_active {
+            for &(ap, col_pos) in callee_tan_specs {
+                if let Some(pos) = col_pos {
+                    let view_local = match &args[ap] {
+                        Operand::Copy(p) | Operand::Move(p) => p.local,
+                        _ => {
+                            return Err(AutodiffError::new(
+                                "E_AD_ALIASED_VIEW",
+                                "ColumnsView callee argument must be a local view binding",
+                                &orig.name,
+                                *span,
+                            ));
+                        }
+                    };
+                    let tid = col_view_tangents.get(&(view_local, pos)).copied().ok_or_else(|| {
+                        AutodiffError::new(
+                            "E_AD_ALIASED_VIEW",
+                            "cannot forward inactive ColumnsView argument to differentiated callee",
+                            &orig.name,
+                            *span,
+                        )
+                    })?;
+                    full_args.push(Operand::copy_local(tid));
+                    continue;
+                }
                 let aty = op_ty(module, orig, &args[ap]);
-                let dop = tan_operand(module, orig, &args[ap], tan_local, map_orig_local, tmap)
-                    .unwrap_or_else(|| {
+                let dop = match tan_operand(module, orig, &args[ap], tan_local, map_orig_local, tmap) {
+                    Some(op) => op,
+                    None if aty.is_scoped_borrow() => {
+                        return Err(AutodiffError::new(
+                            "E_AD_UNSUPPORTED_TYPE",
+                            format!("cannot pass inactive scoped borrow `{aty:?}` to differentiated callee"),
+                            &orig.name,
+                            *span,
+                        ));
+                    }
+                    None => {
                         let dt = tmap.value_tangent_type_ro(module, &aty).unwrap_or(aty);
                         emit_zero_value(module, ctx.func, ctx.cur_bb, &dt, *span)
-                    });
+                    }
+                };
                 full_args.push(dop);
             }
             let next_bb = block_map[next.index()];

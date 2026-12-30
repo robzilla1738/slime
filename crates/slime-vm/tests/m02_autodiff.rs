@@ -1722,3 +1722,222 @@ fn reverse_pass_cost_ratio_report_and_budget() {
         );
     }
 }
+
+#[test]
+fn r2_review_defect_regressions() {
+    // 1. Same-block `y = x * x; x = asin(x)` must save pre-call `x` even via reused slot.
+    verify_scalar_1d_f64(
+        "r2_asin_reused_slot",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "asin_ov", &[("x", Type::F64)], Type::F64);
+            let y = local(m, fid, "y", Type::F64);
+            let out = local(m, fid, "out", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, y, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(LocalId(0)), rhs: Operand::copy_local(LocalId(0)) });
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::copy_local(LocalId(0))],
+                dst: Some(Place::local(LocalId(0))),
+                next: b2,
+                span: sp(),
+            });
+            push_assign(m, fid, b2, out, Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(y), rhs: Operand::copy_local(LocalId(0)) });
+            set_ret(m, fid, b2, Operand::copy_local(out));
+            fid
+        },
+        0.4,
+        1e-9,
+        1e-9,
+    );
+
+    // 2. Mutable subslice backward activity: `s = &mut arr[0..2]; s[0] = x; return arr[0]`.
+    verify_scalar_1d_f64(
+        "r2_subslice_back_act",
+        |m| {
+            let (fid, b) = new_fn(m, "sub_act", &[("x", Type::F64)], Type::F64);
+            let arr = local(m, fid, "arr", Type::Array(Box::new(Type::F64), 2));
+            let s = local(m, fid, "s", Type::Slice { mutable: true, elem: Box::new(Type::F64) });
+            let i0 = local(m, fid, "i0", Type::U32);
+            let y = local(m, fid, "y", Type::F64);
+            push_assign(m, fid, b, arr, Rvalue::Aggregate { kind: AggregateKind::Array(Type::F64), operands: vec![Operand::Const(ConstValue::F64(0.0)), Operand::Const(ConstValue::F64(1.0))] });
+            push_assign(m, fid, b, i0, Rvalue::Use(Operand::Const(ConstValue::U32(0))));
+            push_assign(m, fid, b, s, Rvalue::Subslice { place: Place::local(arr), start: Operand::Const(ConstValue::U64(0)), end: Operand::Const(ConstValue::U64(2)), mutable: true });
+            m.functions[fid.index()].blocks[b.index()].push(Statement::Assign {
+                place: Place::local(s).index(i0),
+                rvalue: Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(LocalId(0)), rhs: Operand::Const(ConstValue::F64(3.0)) },
+                span: sp(),
+            });
+            push_assign(m, fid, b, y, Rvalue::Use(Operand::Copy(Place::local(arr).index(i0))));
+            set_ret(m, fid, b, Operand::copy_local(y));
+            fid
+        },
+        1.5,
+        1e-9,
+        1e-9,
+    );
+
+    // 3. Mixed-tuple borrow `t: (i32, f64); p = &mut t.1; *p = x * 2.0; return t.1`.
+    verify_scalar_1d_f64(
+        "r2_mixed_tuple_borrow",
+        |m| {
+            let (fid, b) = new_fn(m, "mtb", &[("x", Type::F64)], Type::F64);
+            let t = local(m, fid, "t", Type::Tuple(vec![Type::I32, Type::F64]));
+            let p = local(m, fid, "p", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+            let out = local(m, fid, "out", Type::F64);
+            push_assign(m, fid, b, t, Rvalue::Aggregate { kind: AggregateKind::Tuple, operands: vec![Operand::Const(ConstValue::I32(7)), Operand::Const(ConstValue::F64(0.0))] });
+            push_assign(m, fid, b, p, Rvalue::Borrow { mutable: true, place: Place::local(t).field(1) });
+            m.functions[fid.index()].blocks[b.index()].push(Statement::Assign {
+                place: Place::local(p).deref(),
+                rvalue: Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(LocalId(0)), rhs: Operand::Const(ConstValue::F64(2.5)) },
+                span: sp(),
+            });
+            push_assign(m, fid, b, out, Rvalue::Use(Operand::Copy(Place::local(t).field(1))));
+            set_ret(m, fid, b, Operand::copy_local(out));
+            fid
+        },
+        1.3,
+        1e-9,
+        1e-9,
+    );
+
+    // 4. Bypass branch around a checkpointed loop preserves both primal return and bypass gradient.
+    {
+        let mut m = Module::new("r2_cp_bypass");
+        let (fid, entry) = new_fn(&mut m, "bp", &[("x", Type::F64), ("run_loop", Type::Bool)], Type::F64);
+        let sum = local(&mut m, fid, "sum", Type::F64);
+        let i = local(&mut m, fid, "i", Type::I32);
+        let c = local(&mut m, fid, "c", Type::Bool);
+        let hdr = m.functions[fid.index()].add_block();
+        let body = m.functions[fid.index()].add_block();
+        let bypass = m.functions[fid.index()].add_block();
+        let merge = m.functions[fid.index()].add_block();
+        push_assign(&mut m, fid, entry, sum, Rvalue::Use(Operand::copy_local(LocalId(0))));
+        push_assign(&mut m, fid, entry, i, Rvalue::Use(Operand::Const(ConstValue::I32(0))));
+        m.functions[fid.index()].blocks[entry.index()].set_term(Terminator::Branch {
+            cond: Operand::copy_local(LocalId(1)),
+            then_block: hdr,
+            else_block: bypass,
+            span: sp(),
+        });
+        push_assign(&mut m, fid, hdr, c, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(12)) });
+        m.functions[fid.index()].blocks[hdr.index()].set_term(Terminator::Branch { cond: Operand::copy_local(c), then_block: body, else_block: merge, span: sp() });
+        push_assign(&mut m, fid, body, sum, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(sum), rhs: Operand::Const(ConstValue::F64(1.1)) });
+        push_assign(&mut m, fid, body, i, Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(1)) });
+        m.functions[fid.index()].blocks[body.index()].set_term(Terminator::Goto(hdr));
+        push_assign(&mut m, fid, bypass, sum, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(LocalId(0)), rhs: Operand::Const(ConstValue::F64(5.0)) });
+        m.functions[fid.index()].blocks[bypass.index()].set_term(Terminator::Goto(merge));
+        set_ret(&mut m, fid, merge, Operand::copy_local(sum));
+
+        let unlim = build_reverse_grad(&mut m, fid, &AutodiffOptions { generated_name: Some("bp_unlim".into()), ..Default::default() }).expect("unlim");
+        let bounded = build_reverse_grad(
+            &mut m,
+            fid,
+            &AutodiffOptions {
+                memory_budget: MemoryBudget::Bytes(512),
+                generated_name: Some("bp_cp".into()),
+                ..Default::default()
+            },
+        )
+        .expect("cp");
+        verify_all(&mut m).expect("verify bypass");
+        assert!(bounded.stats.estimated_tape_bytes <= 512);
+        for run_loop in [true, false] {
+            let (uy, ud) = as_pair(run_vm(&m, &unlim.func_name, vec![Value::F64(1.2), Value::Bool(run_loop)]).0);
+            let (by, bd) = as_pair(run_vm(&m, &bounded.func_name, vec![Value::F64(1.2), Value::Bool(run_loop)]).0);
+            assert_eq!(as_f64(&by).to_bits(), as_f64(&uy).to_bits(), "run_loop={run_loop}");
+            assert_close(&format!("bp_run_{run_loop}"), as_f64(&bd), as_f64(&ud), 1e-12, 1e-12);
+        }
+    }
+
+    // 5. Inactive mutable ColumnsView param & TableGetMut rejected cleanly.
+    {
+        let mut m = Module::new("r2_inactive_mut_cv");
+        let etid = m.add_table_type("F64Row", Type::F64);
+        let cv = Type::ColumnsView { mutable: true, elem_type: etid, fields: vec![0] };
+        let (fid, b) = new_fn(&mut m, "imcv", &[("x", Type::F64), ("v", cv)], Type::F64);
+        set_ret(&mut m, fid, b, Operand::copy_local(LocalId(0)));
+        let opts = AutodiffOptions { active_params: Some(vec![0]), ..Default::default() };
+        let err = differentiate_function(&mut m, fid, &opts).expect_err("expected E_AD_ALIASED_VIEW");
+        assert_eq!(err.code, "E_AD_ALIASED_VIEW");
+    }
+    {
+        let mut m = Module::new("r2_table_get_mut");
+        let etid = m.add_table_type("Row", Type::F64);
+        let (fid, b) = new_fn(&mut m, "tgm", &[("t", Type::Table(etid)), ("h", Type::Handle(slime_mir::TableId(etid.0)))], Type::F64);
+        let r = local(&mut m, fid, "r", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+        push_assign(&mut m, fid, b, r, Rvalue::TableGetMut { table: Place::local(LocalId(0)), handle: Operand::copy_local(LocalId(1)) });
+        set_ret(&mut m, fid, b, Operand::Const(ConstValue::F64(0.0)));
+        let err = differentiate_function(&mut m, fid, &AutodiffOptions::default()).expect_err("expected E_AD_EFFECTFUL");
+        assert_eq!(err.code, "E_AD_EFFECTFUL");
+    }
+    // 6. Loop-internal Subslice rejected cleanly with E_AD_ALIASED_VIEW.
+    {
+        let mut m = Module::new("r2_loop_subslice");
+        let (fid, entry) = new_fn(&mut m, "ls", &[("x", Type::F64)], Type::F64);
+        let arr = local(&mut m, fid, "arr", Type::Array(Box::new(Type::F64), 4));
+        let i = local(&mut m, fid, "i", Type::U64);
+        let c = local(&mut m, fid, "c", Type::Bool);
+        let s = local(&mut m, fid, "s", Type::Slice { mutable: true, elem: Box::new(Type::F64) });
+        let hdr = m.functions[fid.index()].add_block();
+        let body = m.functions[fid.index()].add_block();
+        let exit = m.functions[fid.index()].add_block();
+        push_assign(&mut m, fid, entry, arr, Rvalue::Aggregate { kind: AggregateKind::Array(Type::F64), operands: vec![Operand::copy_local(LocalId(0)); 4] });
+        push_assign(&mut m, fid, entry, i, Rvalue::Use(Operand::Const(ConstValue::U64(0))));
+        m.functions[fid.index()].blocks[entry.index()].set_term(Terminator::Goto(hdr));
+        push_assign(&mut m, fid, hdr, c, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::U64(2)) });
+        m.functions[fid.index()].blocks[hdr.index()].set_term(Terminator::Branch { cond: Operand::copy_local(c), then_block: body, else_block: exit, span: sp() });
+        push_assign(&mut m, fid, body, s, Rvalue::Subslice { place: Place::local(arr), start: Operand::copy_local(i), end: Operand::Const(ConstValue::U64(4)), mutable: true });
+        push_assign(&mut m, fid, body, i, Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::U64(1)) });
+        m.functions[fid.index()].blocks[body.index()].set_term(Terminator::Goto(hdr));
+        set_ret(&mut m, fid, exit, Operand::copy_local(LocalId(0)));
+        let err = build_reverse_grad(&mut m, fid, &AutodiffOptions::default()).expect_err("expected E_AD_ALIASED_VIEW");
+        assert_eq!(err.code, "E_AD_ALIASED_VIEW");
+    }
+    // 7. Multi-column immutable ColumnsView forwarded to a callee keeps exact per-column slice arity.
+    {
+        let mut m = Module::new("r2_fwd_multicol_cv");
+        let row = m.add_struct(StructDef {
+            id: StructId(0),
+            name: "Pair".into(),
+            fields: vec![
+                FieldDef { name: "x".into(), ty: Type::F64, span: sp(), default_value: None },
+                FieldDef { name: "y".into(), ty: Type::F64, span: sp(), default_value: None },
+            ],
+            is_copy: true,
+            is_world: false,
+            span: sp(),
+        });
+        let etid = m.add_table_type("Pair", Type::Struct(row));
+        let cv_ty = Type::ColumnsView { mutable: false, elem_type: etid, fields: vec![0, 1] };
+        let (callee, cb) = new_fn(&mut m, "cv_dot0", &[("v", cv_ty.clone())], Type::F64);
+        let c0 = local(&mut m, callee, "c0", Type::Slice { mutable: false, elem: Box::new(Type::F64) });
+        let c1 = local(&mut m, callee, "c1", Type::Slice { mutable: false, elem: Box::new(Type::F64) });
+        let i0 = local(&mut m, callee, "i0", Type::U32);
+        let prod = local(&mut m, callee, "prod", Type::F64);
+        push_assign(&mut m, callee, cb, c0, Rvalue::ColumnsViewField { view: Place::local(LocalId(0)), field_pos: 0 });
+        push_assign(&mut m, callee, cb, c1, Rvalue::ColumnsViewField { view: Place::local(LocalId(0)), field_pos: 1 });
+        push_assign(&mut m, callee, cb, i0, Rvalue::Use(Operand::Const(ConstValue::U32(0))));
+        push_assign(&mut m, callee, cb, prod, Rvalue::BinaryOp {
+            op: BinOp::FMul,
+            lhs: Operand::Copy(Place::local(c0).index(i0)),
+            rhs: Operand::Copy(Place::local(c1).index(i0)),
+        });
+        set_ret(&mut m, callee, cb, Operand::copy_local(prod));
+
+        let (root, rb) = new_fn(&mut m, "cv_root", &[("v", cv_ty)], Type::F64);
+        let out = local(&mut m, root, "out", Type::F64);
+        let rb2 = m.functions[root.index()].add_block();
+        m.functions[root.index()].blocks[rb.index()].set_term(Terminator::Call {
+            callee: Operand::FuncRef(callee),
+            args: vec![Operand::copy_local(LocalId(0))],
+            dst: Some(Place::local(out)),
+            next: rb2,
+            span: sp(),
+        });
+        set_ret(&mut m, root, rb2, Operand::copy_local(out));
+        let fwd = build_forward_jvp(&mut m, root, &AutodiffOptions::default()).expect("fwd multicol cv");
+        assert_eq!(m.functions[fwd.func_id.index()].param_count, 3);
+        verify_all(&mut m).expect("verify multicol cv callee");
+    }
+}

@@ -88,6 +88,31 @@ pub fn revolve_split(steps: u32, slots: u32) -> u32 {
     half.clamp(1, steps - 1)
 }
 
+/// Computes the exact ABI byte size of a struct with fields `field_tys` (including alignment padding).
+pub fn struct_abi_bytes(module: &Module, field_tys: &[Type]) -> usize {
+    let rule = match module.target.as_deref() {
+        Some("web") | Some("wasm32") => LayoutRule::Wasm32Abi,
+        _ => LayoutRule::Abi,
+    };
+    let mut offset = 0u64;
+    let mut max_align = 1u64;
+    for ty in field_tys {
+        let (sz, al) = type_size_align(module, ty, rule).unwrap_or((8, 8));
+        let align = u64::from(al.max(1));
+        max_align = max_align.max(align);
+        let rem = offset % align;
+        if rem != 0 {
+            offset = offset.saturating_add(align - rem);
+        }
+        offset = offset.saturating_add(u64::from(sz));
+    }
+    let rem = offset % max_align;
+    if rem != 0 {
+        offset = offset.saturating_add(max_align - rem);
+    }
+    offset as usize
+}
+
 /// Estimates ABI storage bytes for `ty` in tape/checkpoint buffers.
 pub fn storage_bytes(module: &Module, ty: &Type) -> usize {
     let rule = match module.target.as_deref() {

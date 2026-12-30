@@ -131,17 +131,19 @@ pub fn analyze_differentiability(
             .collect(),
     };
 
+    for p in &root.locals[..root.param_count] {
+        if matches!(p.ty, Type::ColumnsView { mutable: true, .. }) {
+            return Err(AutodiffError::new(
+                "E_AD_ALIASED_VIEW",
+                format!("mutable ColumnsView parameter `{}` cannot be safely differentiated", p.name),
+                &root.name,
+                p.span,
+            ));
+        }
+    }
     for &idx in &active_params {
         let ty = &root.locals[idx].ty;
         tmap.validate_diff_type(module, ty, &root.name, root.locals[idx].span)?;
-        if matches!(ty, Type::ColumnsView { mutable: true, .. }) {
-            return Err(AutodiffError::new(
-                "E_AD_ALIASED_VIEW",
-                format!("mutable ColumnsView parameter `{}` cannot be safely differentiated", root.locals[idx].name),
-                &root.name,
-                root.locals[idx].span,
-            ));
-        }
     }
 
     tmap.validate_diff_type(module, &root.ret_ty, &root.name, root.span)?;
@@ -345,6 +347,16 @@ fn check_function_effects(
         }
     }
 
+    for p in func.locals.iter().take(func.param_count) {
+        if matches!(p.ty, Type::ColumnsView { mutable: true, .. }) {
+            return Err(AutodiffError::new(
+                "E_AD_ALIASED_VIEW",
+                format!("mutable ColumnsView parameter `{}` cannot be safely differentiated", p.name),
+                &func.name,
+                p.span,
+            ));
+        }
+    }
     for block in &func.blocks {
         for stmt in &block.stmts {
             match stmt {
@@ -429,6 +441,14 @@ fn check_function_effects(
                             *span,
                         ));
                     }
+                    Rvalue::TableGetMut { .. } => {
+                        return Err(AutodiffError::new(
+                            "E_AD_EFFECTFUL",
+                            "mutable table lookup `TableGetMut` cannot be differentiated",
+                            &func.name,
+                            *span,
+                        ));
+                    }
                     _ => {}
                 },
                 Statement::Swap { .. }
@@ -503,11 +523,29 @@ pub fn compute_activity(
                         if rhs_act && lhs_diff && active.insert(place.local) {
                             changed = true;
                         }
-                        // Writing through a mutable borrow/view propagates activity back to aliased root.
-                        if let Rvalue::Borrow { mutable: true, place: src } = rvalue {
+                        // Writing through a mutable borrow, subslice, view, or copied ref/slice
+                        // propagates activity back to the aliased root local.
+                        let back_src = match rvalue {
+                            Rvalue::Borrow { mutable: true, place: src }
+                            | Rvalue::Subslice { mutable: true, place: src, .. }
+                            | Rvalue::ColumnsProject { mutable: true, columns: src, .. }
+                            | Rvalue::BufferView { mutable: true, table: src } => Some(src.local),
+                            Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                                if matches!(
+                                    lhs_ty,
+                                    Type::Ref { mutable: true, .. }
+                                        | Type::Slice { mutable: true, .. }
+                                        | Type::ColumnsView { mutable: true, .. }
+                                ) =>
+                            {
+                                Some(src.local)
+                            }
+                            _ => None,
+                        };
+                        if let Some(src_l) = back_src {
                             if active.contains(&place.local)
-                                && tmap.is_differentiable(module, &func.locals[src.local.index()].ty)
-                                && active.insert(src.local)
+                                && tmap.is_differentiable(module, &func.locals[src_l.index()].ty)
+                                && active.insert(src_l)
                             {
                                 changed = true;
                             }
@@ -530,14 +568,33 @@ pub fn compute_activity(
                     _ => {}
                 }
             }
-            if let Terminator::Call { callee: Operand::FuncRef(_), args, dst: Some(dst), .. } =
+            if let Terminator::Call { callee: Operand::FuncRef(_), args, dst, .. } =
                 &block.terminator
             {
-                if args.iter().any(|a| operand_is_active(a, &active))
-                    && tmap.is_differentiable(module, &func.locals[dst.local.index()].ty)
-                    && active.insert(dst.local)
-                {
-                    changed = true;
+                let any_active = args.iter().any(|a| operand_is_active(a, &active));
+                if any_active {
+                    if let Some(dst) = dst {
+                        if tmap.is_differentiable(module, &func.locals[dst.local.index()].ty)
+                            && active.insert(dst.local)
+                        {
+                            changed = true;
+                        }
+                    }
+                    // Callees taking mutable Ref/Slice args may write active values through them.
+                    for a in args {
+                        if let Operand::Copy(p) | Operand::Move(p) = a {
+                            let is_mut_borrow = matches!(
+                                func.locals[p.local.index()].ty,
+                                Type::Ref { mutable: true, .. } | Type::Slice { mutable: true, .. }
+                            );
+                            if is_mut_borrow
+                                && tmap.is_differentiable(module, &func.locals[p.local.index()].ty)
+                                && active.insert(p.local)
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
                 }
             }
         }

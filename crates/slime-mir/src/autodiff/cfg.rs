@@ -209,8 +209,10 @@ pub fn loop_entry_live_locals(func: &Function, lp: &NaturalLoop) -> Vec<LocalId>
         for stmt in &bb.stmts {
             record_stmt_defs(stmt, &mut def_in_loop);
         }
+        record_term_defs(&bb.terminator, &mut def_in_loop);
     }
     // BFS forward from header tracking locals definitely defined along every path so far.
+    // Partial field/index writes (`s.a = ...`, `arr[0] = ...`) do NOT kill the whole local.
     let mut work = vec![(lp.header, BTreeSet::<LocalId>::new())];
     let mut seen_blocks: BTreeMap<BlockId, BTreeSet<LocalId>> = BTreeMap::new();
     while let Some((b, mut defs)) = work.pop() {
@@ -232,7 +234,7 @@ pub fn loop_entry_live_locals(func: &Function, lp: &NaturalLoop) -> Vec<LocalId>
                     used_before_def.insert(u);
                 }
             }
-            record_stmt_defs(stmt, &mut defs);
+            record_stmt_plain_defs(stmt, &mut defs);
         }
         let mut tuses = BTreeSet::new();
         record_term_uses(&bb.terminator, &mut tuses);
@@ -241,6 +243,7 @@ pub fn loop_entry_live_locals(func: &Function, lp: &NaturalLoop) -> Vec<LocalId>
                 used_before_def.insert(u);
             }
         }
+        record_term_plain_defs(&bb.terminator, &mut defs);
         must_def.insert(b, defs.clone());
         for s in bb.terminator.successors() {
             if lp.body.contains(&s) && s != lp.header {
@@ -706,15 +709,52 @@ pub(crate) fn record_stmt_defs(stmt: &Statement, out: &mut BTreeSet<LocalId>) {
     }
 }
 
+pub(crate) fn record_stmt_plain_defs(stmt: &Statement, out: &mut BTreeSet<LocalId>) {
+    match stmt {
+        Statement::Assign { place, .. } if place.is_plain_local() => {
+            out.insert(place.local);
+        }
+        Statement::Swap { a, b, .. } => {
+            if a.is_plain_local() {
+                out.insert(a.local);
+            }
+            if b.is_plain_local() {
+                out.insert(b.local);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn record_term_defs(term: &Terminator, out: &mut BTreeSet<LocalId>) {
+    if let Terminator::Call { dst: Some(dst), .. } = term {
+        out.insert(dst.local);
+    }
+}
+
+pub(crate) fn record_term_plain_defs(term: &Terminator, out: &mut BTreeSet<LocalId>) {
+    if let Terminator::Call { dst: Some(dst), .. } = term {
+        if dst.is_plain_local() {
+            out.insert(dst.local);
+        }
+    }
+}
+
 pub(crate) fn record_term_uses(term: &Terminator, out: &mut BTreeSet<LocalId>) {
     match term {
         Terminator::Branch { cond, .. }
         | Terminator::SwitchInt { discr: cond, .. }
         | Terminator::Return { value: cond, .. } => record_op_uses(cond, out),
-        Terminator::Call { callee, args, .. } => {
+        Terminator::Call { callee, args, dst, .. } => {
             record_op_uses(callee, out);
             for a in args {
                 record_op_uses(a, out);
+            }
+            if let Some(d) = dst {
+                if !d.is_plain_local() {
+                    out.insert(d.local);
+                    record_place_index_uses(d, out);
+                }
             }
         }
         _ => {}

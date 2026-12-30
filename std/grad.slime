@@ -194,20 +194,44 @@ impl Dual {
 
     @no_alloc
     pub fn min(self, other: Dual) -> Dual {
-        if self.val <= other.val {
-            Dual { val: min(self.val, other.val), dot: self.dot }
+        let a = self.val
+        let b = other.val
+        let a_nan = a != a
+        let b_nan = b != b
+        let dy = if a_nan && b_nan {
+            a
+        } else if b_nan {
+            self.dot
+        } else if a_nan {
+            other.dot
         } else {
-            Dual { val: min(self.val, other.val), dot: other.dot }
+            let a_nz = a == 0.0 && (1.0 / a < 0.0)
+            let b_nz = b == 0.0 && (1.0 / b < 0.0)
+            let pick_b = b < a || (a == b && !a_nz && b_nz)
+            if pick_b { other.dot } else { self.dot }
         }
+        Dual { val: min(a, b), dot: dy }
     }
 
     @no_alloc
     pub fn max(self, other: Dual) -> Dual {
-        if self.val >= other.val {
-            Dual { val: max(self.val, other.val), dot: self.dot }
+        let a = self.val
+        let b = other.val
+        let a_nan = a != a
+        let b_nan = b != b
+        let dy = if a_nan && b_nan {
+            a
+        } else if b_nan {
+            self.dot
+        } else if a_nan {
+            other.dot
         } else {
-            Dual { val: max(self.val, other.val), dot: other.dot }
+            let a_nz = a == 0.0 && (1.0 / a < 0.0)
+            let b_nz = b == 0.0 && (1.0 / b < 0.0)
+            let pick_b = b > a || (a == b && a_nz && !b_nz)
+            if pick_b { other.dot } else { self.dot }
         }
+        Dual { val: max(a, b), dot: dy }
     }
 
     @no_alloc
@@ -382,6 +406,81 @@ impl Dual64 {
             val: atan2(self.val, x.val),
             dot: py * self.dot + px * x.dot,
         }
+    }
+
+    @no_alloc
+    pub fn abs(self) -> Dual64 {
+        let y = abs(self.val)
+        let dy = if self.val > 0.0 {
+            self.dot
+        } else if self.val < 0.0 {
+            -self.dot
+        } else if self.val == 0.0 {
+            0.0
+        } else {
+            self.val
+        }
+        Dual64 { val: y, dot: dy }
+    }
+
+    @no_alloc
+    pub fn min(self, other: Dual64) -> Dual64 {
+        let a = self.val
+        let b = other.val
+        let a_nan = a != a
+        let b_nan = b != b
+        let dy = if a_nan && b_nan {
+            a
+        } else if b_nan {
+            self.dot
+        } else if a_nan {
+            other.dot
+        } else {
+            let a_nz = a == 0.0 && (1.0 / a < 0.0)
+            let b_nz = b == 0.0 && (1.0 / b < 0.0)
+            let pick_b = b < a || (a == b && !a_nz && b_nz)
+            if pick_b { other.dot } else { self.dot }
+        }
+        Dual64 { val: min(a, b), dot: dy }
+    }
+
+    @no_alloc
+    pub fn max(self, other: Dual64) -> Dual64 {
+        let a = self.val
+        let b = other.val
+        let a_nan = a != a
+        let b_nan = b != b
+        let dy = if a_nan && b_nan {
+            a
+        } else if b_nan {
+            self.dot
+        } else if a_nan {
+            other.dot
+        } else {
+            let a_nz = a == 0.0 && (1.0 / a < 0.0)
+            let b_nz = b == 0.0 && (1.0 / b < 0.0)
+            let pick_b = b > a || (a == b && a_nz && !b_nz)
+            if pick_b { other.dot } else { self.dot }
+        }
+        Dual64 { val: max(a, b), dot: dy }
+    }
+
+    @no_alloc
+    pub fn floor(self) -> Dual64 {
+        let dy = if self.val == self.val { 0.0 } else { self.val }
+        Dual64 { val: floor(self.val), dot: dy }
+    }
+
+    @no_alloc
+    pub fn ceil(self) -> Dual64 {
+        let dy = if self.val == self.val { 0.0 } else { self.val }
+        Dual64 { val: ceil(self.val), dot: dy }
+    }
+
+    @no_alloc
+    pub fn round(self) -> Dual64 {
+        let dy = if self.val == self.val { 0.0 } else { self.val }
+        Dual64 { val: round(self.val), dot: dy }
     }
 
     @no_alloc
@@ -634,4 +733,27 @@ test "central difference and richardson checker" {
     let d2 = central_diff_f64(sin(x + h * 0.5), sin(x - h * 0.5), h * 0.5)
     let dr = richardson_diff_f64(d1, d2)
     assert grad_close_f64(dr, cos(x), 1.0e-11, 1.0e-11)
+}
+
+test "dual min max preserve ieee754 nan and signed zero" {
+    let qnan32: f32 = 0.0 / 0.0
+    let m1 = Dual.new(1.0, 5.0).min(Dual.new(qnan32, 9.0))
+    assert grad_close_f32(m1.dot, 5.0, 1.0e-6, 1.0e-6)
+    let m2 = Dual.new(1.0, 5.0).max(Dual.new(qnan32, 9.0))
+    assert grad_close_f32(m2.dot, 5.0, 1.0e-6, 1.0e-6)
+    let zmin = Dual.new(0.0, 2.0).min(Dual.new(-0.0, 7.0))
+    assert grad_close_f32(zmin.dot, 7.0, 1.0e-6, 1.0e-6)
+    let zmax = Dual.new(-0.0, 2.0).max(Dual.new(0.0, 7.0))
+    assert grad_close_f32(zmax.dot, 7.0, 1.0e-6, 1.0e-6)
+
+    let d64 = Dual64.new(-2.25, 3.0).abs()
+    assert grad_close_f64(d64.val, 2.25, 1.0e-12, 1.0e-12)
+    assert grad_close_f64(d64.dot, -3.0, 1.0e-12, 1.0e-12)
+    let zmin64 = Dual64.new(0.0, 2.0).min(Dual64.new(-0.0, 7.0))
+    assert grad_close_f64(zmin64.dot, 7.0, 1.0e-12, 1.0e-12)
+    let zmax64 = Dual64.new(-0.0, 2.0).max(Dual64.new(0.0, 7.0))
+    assert grad_close_f64(zmax64.dot, 7.0, 1.0e-12, 1.0e-12)
+    assert grad_close_f64(Dual64.new(1.7, 4.0).floor().dot, 0.0, 1.0e-12, 1.0e-12)
+    assert grad_close_f64(Dual64.new(1.7, 4.0).ceil().dot, 0.0, 1.0e-12, 1.0e-12)
+    assert grad_close_f64(Dual64.new(1.7, 4.0).round().dot, 0.0, 1.0e-12, 1.0e-12)
 }
