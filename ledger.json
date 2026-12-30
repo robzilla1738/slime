@@ -232,12 +232,6 @@
    "since": "2026-12-30T02:10:07Z",
    "until": "2026-12-30T14:10:07Z"
   },
-  "H10": {
-   "agent": "willow",
-   "branch": "v0.1.0/work/H10-split-the-native-backend",
-   "since": "2026-12-30T02:09:50Z",
-   "until": "2026-12-30T14:09:50Z"
-  },
   "H11": {
    "agent": "spruce",
    "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
@@ -326,5 +320,14 @@
    "reviewer": "cedar"
   }
  },
- "review": {}
+ "review": {
+  "H10": {
+   "agent": "willow",
+   "branch": "v0.1.0/work/H10-split-the-native-backend",
+   "commit": "13d7df33843d60d3812287693473ec8ab33e4942",
+   "evidence": "docs/v0.1.0/evidence/orders/H10/README.md",
+   "since": "2026-12-30T02:09:50Z",
+   "submitted": "2026-12-30T02:10:47Z"
+  }
+ }
 }
