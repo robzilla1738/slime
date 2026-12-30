@@ -111,32 +111,29 @@ static bool buf_push(byte_buf_t *b, const void *src, size_t n) {
 static bool buf_push_u8(byte_buf_t *b, uint8_t v) { return buf_push(b, &v, 1u); }
 
 #ifdef SLIME_STORE_RECORDING
-static bool buf_push_u16_le(byte_buf_t *b, uint16_t v) {
-    uint8_t t[2];
-    write_u16_le(t, v);
-    return buf_push(b, t, 2u);
-}
-static bool buf_push_u32_le(byte_buf_t *b, uint32_t v) {
-    uint8_t t[4];
-    write_u32_le(t, v);
-    return buf_push(b, t, 4u);
-}
-static bool buf_push_u64_le(byte_buf_t *b, uint64_t v) {
+static bool buf_push_le(byte_buf_t *b, uint64_t v, size_t n) {
     uint8_t t[8];
-    write_u64_le(t, v);
-    return buf_push(b, t, 8u);
+    write_le(t, v, n);
+    return buf_push(b, t, n);
+}
+
+static void buf_replace(byte_buf_t *dst, const void *src, size_t len) {
+    dst->len = 0u;
+    if (!buf_push(dst, src, len)) {
+        free(dst->data);
+        *dst = (byte_buf_t){0};
+    }
 }
 
 static void str_list_free(str_list_t *list) {
     for (size_t i = 0u; i < list->count; ++i) free(list->items[i]);
     free(list->items);
-    list->items = NULL;
-    list->count = 0u;
-    list->cap = 0u;
+    *list = (str_list_t){0};
 }
+
 static bool str_list_contains(const str_list_t *list, const char *s) {
     for (size_t i = 0u; i < list->count; ++i) {
-        if (strcmp(list->items[i], s) == 0 || ascii_eq_ci(list->items[i], s)) return true;
+        if (ascii_eq_ci(list->items[i], s)) return true;
     }
     return false;
 }
@@ -179,26 +176,33 @@ static void emit_event(
     if (!conn || !conn->recorder_cb) return;
     if (incomplete || outcome == SLIME_DB_OUTCOME_UNCERTAIN)
         conn->queries.stale = true;
-    slime_store_record_event_t ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.seq = ++conn->event_seq;
-    ev.event_kind = event_kind;
-    ev.cap_id = (uint16_t)SLIME_CAP_DB;
-    ev.op_code = op_code;
-    ev.conn = conn->self_h;
-    ev.tx = tx_h;
-    ev.stmt = stmt_h;
-    ev.db_err = db_err;
-    ev.sqlite_ext_err = sqlite_ext_err;
-    ev.outcome = outcome;
-    ev.incomplete = incomplete;
-    ev.schema_version = schema_version;
-    ev.user_version = user_version;
-    ev.changes = changes;
-    ev.detail = detail;
-    ev.payload = payload;
-    ev.payload_len = payload_len;
+    slime_store_record_event_t ev = {
+        .seq = ++conn->event_seq,
+        .event_kind = event_kind,
+        .cap_id = (uint16_t)SLIME_CAP_DB,
+        .op_code = op_code,
+        .conn = conn->self_h,
+        .tx = tx_h,
+        .stmt = stmt_h,
+        .db_err = db_err,
+        .sqlite_ext_err = sqlite_ext_err,
+        .outcome = outcome,
+        .incomplete = incomplete,
+        .schema_version = schema_version,
+        .user_version = user_version,
+        .changes = changes,
+        .detail = detail,
+        .payload = payload,
+        .payload_len = payload_len,
+    };
     conn->recorder_cb(conn->recorder_ctx, &ev);
+}
+
+static void emit_gap(
+    v1_conn_t *conn, uint32_t op, slime_store_handle_t tx_h, slime_store_handle_t stmt_h,
+    int err, int ext, uint64_t sv, uint64_t uv, const char *detail
+) {
+    emit_event(conn, SLIME_STORE_EV_RECORD_GAP, op, tx_h, stmt_h, err, ext, 0u, true, sv, uv, 0ULL, detail, NULL, 0u);
 }
 
 /* Each terminal outcome consumes its handle, including cancellations,
@@ -227,9 +231,8 @@ static void check_unmanaged_write(v1_conn_t *conn, const v1_stmt_t *stmt,
     if (before < 0) return;
     bool ddl = stmt->destructive_ddl && step_rc == SQLITE_DONE;
     if (ddl || sqlite3_total_changes64(conn->raw) != before) {
-        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_EXEC, 0, stmt->self_h,
-                   SLIME_DB_OK, SQLITE_OK, 0, true, 0, 0, 0,
-                   ddl ? "schema_changed" : "untracked_table_write", NULL, 0);
+        emit_gap(conn, SLIME_DB_OP_EXEC, 0, stmt->self_h, SLIME_DB_OK, SQLITE_OK, 0, 0,
+                 ddl ? "schema_changed" : "untracked_table_write");
         /* The gap invalidates cached scans. Do not report it a second time
          * as a different writer on the next BEGIN. */
         conn->queries.observed = false;

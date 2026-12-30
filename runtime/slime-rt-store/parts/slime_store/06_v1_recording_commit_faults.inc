@@ -71,10 +71,10 @@ static void begin_delta(v1_conn_t *conn, v1_tx_t *tx) {
     if (external || ddl || rc != SLIME_DB_OK || q->stale) {
         clear_record_scans(q);
         if (external || ddl || rc != SLIME_DB_OK) {
-            emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_BEGIN_TX, tx->self_h, 0,
-                       rc, conn->last_sqlite_ext_err, 0, true, tx->schema_version, 0, 0,
-                       rc != SLIME_DB_OK ? "data_version_unavailable" :
-                       external ? "external_database_change" : "schema_changed", NULL, 0);
+            emit_gap(conn, SLIME_DB_OP_BEGIN_TX, tx->self_h, 0, rc, conn->last_sqlite_ext_err,
+                     tx->schema_version, 0,
+                     rc != SLIME_DB_OK ? "data_version_unavailable" :
+                     external ? "external_database_change" : "schema_changed");
             clear_conn_err(conn);
         }
     }
@@ -99,8 +99,42 @@ static record_scan_t *find_scan_idx(record_queries_t *q, const char *table, size
     return NULL;
 }
 
-static record_scan_t *find_scan(record_queries_t *q, const char *table) {
-    return find_scan_idx(q, table, NULL);
+static bool tx_captured_table(const v1_tx_t *tx, const char *table, size_t scan_idx, bool has_scan) {
+    return (has_scan && (tx->captured_mask & (uint8_t)(1u << scan_idx))) ||
+           str_list_contains(&tx->captured_tables, table);
+}
+
+static bool buf_push_sqlite_value(byte_buf_t *buf, sqlite3 *db, sqlite3_value *v) {
+    if (!v) return false;
+    int type = sqlite3_value_type(v);
+    if (type == SQLITE_NULL) return buf_push_u8(buf, SLIME_DB_VAL_NULL);
+    if (type == SQLITE_INTEGER || type == SQLITE_FLOAT) {
+        if (!buf_reserve(buf, 9u)) return false;
+        uint8_t *cell = buf->data + buf->len;
+        uint64_t bits;
+        if (type == SQLITE_INTEGER) {
+            cell[0] = SLIME_DB_VAL_I64;
+            bits = (uint64_t)sqlite3_value_int64(v);
+        } else {
+            cell[0] = SLIME_DB_VAL_F64;
+            double d = sqlite3_value_double(v);
+            memcpy(&bits, &d, sizeof(bits));
+        }
+        write_le(cell + 1, bits, 8);
+        buf->len += 9u;
+        return true;
+    }
+    bool text = type == SQLITE_TEXT;
+    const void *p = text ? sqlite3_value_text(v) : sqlite3_value_blob(v);
+    int len = sqlite3_value_bytes(v);
+    if (len < 0 || (!p && (len || text || sqlite3_errcode(db) == SQLITE_NOMEM)) ||
+        !buf_reserve(buf, 5u + (size_t)len)) return false;
+    uint8_t *cell = buf->data + buf->len;
+    cell[0] = text ? SLIME_DB_VAL_TEXT : SLIME_DB_VAL_BLOB;
+    write_le(cell + 1, (uint32_t)len, 4);
+    if (len) memcpy(cell + 5, p, (size_t)len);
+    buf->len += 5u + (size_t)len;
+    return true;
 }
 
 #ifdef SLIME_PREUPDATE
@@ -110,41 +144,12 @@ static bool record_row(sqlite3 *db, record_scan_t *scan, sqlite3_int64 id, bool 
     if (n != sqlite3_column_count(scan->stmt) - 1 || scan->entries == UINT32_MAX ||
         !buf_reserve(buf, 9u)) return false;
     buf->data[buf->len++] = old ? 1 : 2;
-    write_u64_le(buf->data + buf->len, (uint64_t)id);
+    write_le(buf->data + buf->len, (uint64_t)id, 8);
     buf->len += 8u;
     for (int i = 0; i < n; ++i) {
         sqlite3_value *v = NULL;
         int rc = old ? sqlite3_preupdate_old(db, i, &v) : sqlite3_preupdate_new(db, i, &v);
-        if (rc != SQLITE_OK || !v) return false;
-        int type = sqlite3_value_type(v);
-        if (type == SQLITE_NULL) {
-            if (!buf_push_u8(buf, SLIME_DB_VAL_NULL)) return false;
-        } else if (type == SQLITE_INTEGER || type == SQLITE_FLOAT) {
-            if (!buf_reserve(buf, 9u)) return false;
-            uint8_t *cell = buf->data + buf->len;
-            uint64_t bits;
-            if (type == SQLITE_INTEGER) {
-                cell[0] = SLIME_DB_VAL_I64;
-                bits = (uint64_t)sqlite3_value_int64(v);
-            } else {
-                cell[0] = SLIME_DB_VAL_F64;
-                double d = sqlite3_value_double(v);
-                memcpy(&bits, &d, sizeof(bits));
-            }
-            write_u64_le(cell + 1, bits);
-            buf->len += 9u;
-        } else {
-            bool text = type == SQLITE_TEXT;
-            const void *p = text ? sqlite3_value_text(v) : sqlite3_value_blob(v);
-            int len = sqlite3_value_bytes(v);
-            if (len < 0 || (!p && (len || text || sqlite3_errcode(db) == SQLITE_NOMEM)) ||
-                !buf_reserve(buf, 5u + (size_t)len)) return false;
-            uint8_t *cell = buf->data + buf->len;
-            cell[0] = text ? SLIME_DB_VAL_TEXT : SLIME_DB_VAL_BLOB;
-            write_u32_le(cell + 1, (uint32_t)len);
-            if (len) memcpy(cell + 5, p, (size_t)len);
-            buf->len += 5u + (size_t)len;
-        }
+        if (rc != SQLITE_OK || !buf_push_sqlite_value(buf, db, v)) return false;
     }
     ++scan->entries;
     return true;
@@ -156,15 +161,11 @@ static void record_change(void *ctx, sqlite3 *db, int op, const char *schema,
     if (conn->record_full() || strcmp(schema, "main") || !strncmp(table, "sqlite_", 7)) return;
     v1_tx_t *tx = conn->active_tx;
     record_queries_t *q = &conn->queries;
-    if (!tx) {
-        q->stale = true;
-        return;
-    }
+    if (!tx) { q->stale = true; return; }
     if (tx->reconcile || q->stale) return;
     size_t scan_idx = 0;
     record_scan_t *scan = find_scan_idx(q, table, &scan_idx);
-    if (!(scan && (tx->captured_mask & (uint8_t)(1u << scan_idx))) &&
-        !str_list_contains(&tx->captured_tables, table)) {
+    if (!tx_captured_table(tx, table, scan_idx, scan != NULL)) {
         tx->untracked_write = true;
         q->stale = true;
         return;
@@ -172,10 +173,7 @@ static void record_change(void *ctx, sqlite3 *db, int op, const char *schema,
     if (!scan || !scan->baseline) return;
     size_t prev = scan->changes.len;
     if (conn->max_prestate_bytes) {
-        if (tx->change_bytes >= conn->max_prestate_bytes) {
-            tx->reconcile = true;
-            return;
-        }
+        if (tx->change_bytes >= conn->max_prestate_bytes) { tx->reconcile = true; return; }
         scan->changes.limit = conn->max_prestate_bytes - tx->change_bytes + prev;
     }
     /* Updates are consecutive remove/put operations, including rowid changes.
@@ -189,7 +187,7 @@ static void record_change(void *ctx, sqlite3 *db, int op, const char *schema,
 
 static int record_scan(v1_conn_t *conn, const char *table, record_scan_t **out) {
     record_queries_t *q = &conn->queries;
-    *out = find_scan(q, table);
+    *out = find_scan_idx(q, table, NULL);
     if (*out) return SQLITE_OK;
     bool rowids = q->delta_enabled && !q->stale && supports_row_changes(conn, table);
     char *sql = sqlite3_mprintf(rowids ? "SELECT rowid,* FROM main.\"%w\" ORDER BY rowid;"
@@ -258,24 +256,21 @@ static int serialize_table_slmp(
         if (!buf_push(out_buf, scan->ref_tpl.data, scan->ref_tpl.len)) {
             return out_buf->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM;
         }
-        write_u64_le(out_buf->data + hdr_start + 17u, schema_ver);
-        write_u64_le(out_buf->data + hdr_start + 25u, user_ver);
+        write_le(out_buf->data + hdr_start + 17u, schema_ver, 8);
+        write_le(out_buf->data + hdr_start + 25u, user_ver, 8);
         scan->prestate_hint = out_buf->len;
         scan->baseline = true;
         *out_rows = 0u;
         return SQLITE_OK;
     }
-    bool ok = buf_push(out_buf, "SLMP", 4u);
-    ok = ok && buf_push_u32_le(out_buf, delta ? 2u : 1u);
+    bool ok = buf_push(out_buf, "SLMP", 4u) && buf_push_le(out_buf, delta ? 2u : 1u, 4);
     if (delta) {
-        ok = ok && buf_push_u64_le(out_buf, conn->self_h);
-        ok = ok && buf_push_u8(out_buf, !prestate ? 2u : scan_rows ? 0u : 1u);
+        ok = ok && buf_push_le(out_buf, conn->self_h, 8) &&
+             buf_push_u8(out_buf, !prestate ? 2u : scan_rows ? 0u : 1u);
     }
-    ok = ok && buf_push_u64_le(out_buf, schema_ver);
-    ok = ok && buf_push_u64_le(out_buf, user_ver);
-    ok = ok && buf_push_u16_le(out_buf, (uint16_t)tlen);
-    ok = ok && buf_push(out_buf, table, tlen);
-    ok = ok && buf_push_u32_le(out_buf, (uint32_t)ddl_len);
+    ok = ok && buf_push_le(out_buf, schema_ver, 8) && buf_push_le(out_buf, user_ver, 8) &&
+         buf_push_le(out_buf, tlen, 2) && buf_push(out_buf, table, tlen) &&
+         buf_push_le(out_buf, ddl_len, 4);
     if (ddl_len > 0u) ok = ok && buf_push(out_buf, ddl, ddl_len);
     size_t row_count_pos = 0u;
     bool used_cached_cols = delta && !scan_rows && scan->cols_tpl.len >= 8u &&
@@ -285,40 +280,29 @@ static int serialize_table_slmp(
         ok = ok && buf_push(out_buf, scan->cols_tpl.data, scan->cols_tpl.len);
     } else {
         size_t cols_start = out_buf->len;
-        ok = ok && buf_push_u32_le(out_buf, col_count);
+        ok = ok && buf_push_le(out_buf, col_count, 4);
         row_count_pos = out_buf->len;
-        ok = ok && buf_push_u32_le(out_buf, 0u);
+        ok = ok && buf_push_le(out_buf, 0u, 4);
         for (uint32_t c = 0u; ok && c < col_count; ++c) {
             const char *cn = sqlite3_column_name(ds, (int)c + offset);
             size_t cnlen = cn ? strlen(cn) : 0u;
             if (!cn || cnlen > UINT16_MAX) {
-                int err = cn ? SQLITE_TOOBIG : SQLITE_NOMEM;
                 sqlite3_reset(ds);
-                return err;
+                return cn ? SQLITE_TOOBIG : SQLITE_NOMEM;
             }
-            ok = buf_push_u16_le(out_buf, (uint16_t)cnlen) && buf_push(out_buf, cn, cnlen);
+            ok = buf_push_le(out_buf, cnlen, 2) && buf_push(out_buf, cn, cnlen);
         }
         if (ok && delta) {
-            size_t clen = out_buf->len - cols_start;
-            scan->cols_tpl.len = 0u;
-            if (buf_push(&scan->cols_tpl, out_buf->data + cols_start, clen)) {
-                scan->cols_schema_ver = schema_ver;
-            } else {
-                free(scan->cols_tpl.data);
-                scan->cols_tpl = (byte_buf_t){0};
-            }
+            buf_replace(&scan->cols_tpl, out_buf->data + cols_start, out_buf->len - cols_start);
+            if (scan->cols_tpl.len > 0u) scan->cols_schema_ver = schema_ver;
         }
     }
     if (ok && delta && prestate && !scan_rows &&
         (scan->ref_tpl.len == 0u || scan->ref_schema_ver != schema_ver || scan->ref_ddl_len != ddl_len)) {
-        size_t hlen = out_buf->len - hdr_start;
-        scan->ref_tpl.len = 0u;
-        if (buf_push(&scan->ref_tpl, out_buf->data + hdr_start, hlen)) {
+        buf_replace(&scan->ref_tpl, out_buf->data + hdr_start, out_buf->len - hdr_start);
+        if (scan->ref_tpl.len > 0u) {
             scan->ref_ddl_len = ddl_len;
             scan->ref_schema_ver = schema_ver;
-        } else {
-            free(scan->ref_tpl.data);
-            scan->ref_tpl = (byte_buf_t){0};
         }
     }
 
@@ -329,49 +313,12 @@ static int serialize_table_slmp(
     }
     while (ok && step_rc == SQLITE_ROW) {
         if (delta)
-            ok = buf_push_u8(out_buf, 0) && buf_push_u64_le(out_buf, (uint64_t)sqlite3_column_int64(ds, 0));
+            ok = buf_push_u8(out_buf, 0) && buf_push_le(out_buf, (uint64_t)sqlite3_column_int64(ds, 0), 8);
         for (uint32_t c = 0u; ok && c < col_count; ++c) {
-            int ct = sqlite3_column_type(ds, (int)c + offset);
-            if (ct == SQLITE_NULL) {
-                ok = buf_push_u8(out_buf, (uint8_t)SLIME_DB_VAL_NULL);
-            } else if (ct == SQLITE_INTEGER || ct == SQLITE_FLOAT) {
-                /* Reserve a whole cell once, including the tag. */
-                ok = buf_reserve(out_buf, 9u);
-                if (!ok) break;
-                uint8_t *cell = out_buf->data + out_buf->len;
-                uint64_t bits;
-                if (ct == SQLITE_INTEGER) {
-                    cell[0] = SLIME_DB_VAL_I64;
-                    bits = (uint64_t)sqlite3_column_int64(ds, (int)c + offset);
-                } else {
-                    cell[0] = SLIME_DB_VAL_F64;
-                    double d = sqlite3_column_double(ds, (int)c + offset);
-                    memcpy(&bits, &d, sizeof(bits));
-                }
-                write_u64_le(cell + 1, bits);
-                out_buf->len += 9u;
-            } else {
-                bool text = ct == SQLITE_TEXT;
-                const uint8_t *p = text ? sqlite3_column_text(ds, (int)c + offset) : sqlite3_column_blob(ds, (int)c + offset);
-                if (!p && (text || sqlite3_errcode(conn->raw) == SQLITE_NOMEM)) {
-                    sqlite3_reset(ds);
-                    return SQLITE_NOMEM;
-                }
-                size_t n = (size_t)sqlite3_column_bytes(ds, (int)c + offset);
-                ok = (n == 0u || p) && buf_reserve(out_buf, 5u + n);
-                if (!ok) break;
-                uint8_t *cell = out_buf->data + out_buf->len;
-                cell[0] = text ? SLIME_DB_VAL_TEXT : SLIME_DB_VAL_BLOB;
-                write_u32_le(cell + 1, (uint32_t)n);
-                if (n) memcpy(cell + 5, p, n);
-                out_buf->len += 5u + n;
-            }
+            ok = buf_push_sqlite_value(out_buf, conn->raw, sqlite3_column_value(ds, (int)c + offset));
         }
         if (ok) {
-            if (row_count == UINT32_MAX) {
-                sqlite3_reset(ds);
-                return SQLITE_TOOBIG;
-            }
+            if (row_count == UINT32_MAX) { sqlite3_reset(ds); return SQLITE_TOOBIG; }
             row_count += 1u;
             step_rc = sqlite3_step(ds);
         }
@@ -379,7 +326,7 @@ static int serialize_table_slmp(
     sqlite3_reset(ds);
     if (!ok) return out_buf->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM;
     if (step_rc != SQLITE_DONE) return step_rc;
-    write_u32_le(out_buf->data + row_count_pos, row_count);
+    write_le(out_buf->data + row_count_pos, row_count, 4);
     if (prestate) {
         scan->prestate_hint = out_buf->len;
         scan->baseline = delta;
@@ -397,12 +344,30 @@ static bool version_deny_armed(const v1_conn_t *conn) {
 #endif
 }
 
+static int read_tx_versions(v1_conn_t *conn, v1_tx_t *tx, uint64_t *out_sv, uint64_t *out_uv) {
+    bool deny_armed = version_deny_armed(conn);
+    if (!deny_armed && tx->versions_valid && !tx->reconcile && !conn->queries.stale) {
+        *out_sv = tx->schema_version;
+        *out_uv = tx->user_version;
+        return SLIME_DB_OK;
+    }
+    int err = query_u64_pragma(conn, "PRAGMA schema_version;", out_sv);
+    if (err == SLIME_DB_OK) err = query_u64_pragma(conn, "PRAGMA user_version;", out_uv);
+    if (err == SLIME_DB_OK && !deny_armed && !tx->reconcile && !conn->queries.stale &&
+        *out_sv == tx->schema_version) {
+        tx->user_version = *out_uv;
+        tx->versions_valid = true;
+        conn->queries.user_version = *out_uv;
+        conn->queries.user_observed = true;
+    }
+    return err;
+}
+
 static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *table, bool is_ddl) {
     if (!conn->recorder_cb) return;
     size_t scan_idx = 0;
     record_scan_t *cached = find_scan_idx(&conn->queries, table, &scan_idx);
-    if ((cached && (tx->captured_mask & (uint8_t)(1u << scan_idx))) ||
-        str_list_contains(&tx->captured_tables, table)) return;
+    if (tx_captured_table(tx, table, scan_idx, cached != NULL)) return;
 
     if (conn->record_full && conn->record_full()) {
         /* Preserve one dropped prestate event per touched table, without
@@ -417,25 +382,8 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
         return;
     }
     conn->in_prestate = true;
-    /* Reuse cached schema_version and user_version while holding the writer
-     * lock with no DDL/pragma writes and no fault-injected version denial. */
-    bool deny_armed = version_deny_armed(conn);
     uint64_t schema_ver = 0ULL, user_ver = 0ULL;
-    int err = SLIME_DB_OK;
-    if (!deny_armed && tx->versions_valid && !tx->reconcile && !conn->queries.stale) {
-        schema_ver = tx->schema_version;
-        user_ver = tx->user_version;
-    } else {
-        err = query_u64_pragma(conn, "PRAGMA schema_version;", &schema_ver);
-        if (err == SLIME_DB_OK) err = query_u64_pragma(conn, "PRAGMA user_version;", &user_ver);
-        if (err == SLIME_DB_OK && !deny_armed && !tx->reconcile && !conn->queries.stale &&
-            schema_ver == tx->schema_version) {
-            tx->user_version = user_ver;
-            tx->versions_valid = true;
-            conn->queries.user_version = user_ver;
-            conn->queries.user_observed = true;
-        }
-    }
+    int err = read_tx_versions(conn, tx, &schema_ver, &user_ver);
 
     /* Reuse cached DDL when schema_version is unchanged on this connection.
      * Keep fresh sqlite_master lookup after DDL, staleness, or cache miss. */
@@ -443,6 +391,11 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
     const char *ddl = NULL;
     size_t ddl_len = 0;
     int rc = SQLITE_OK;
+    byte_buf_t buf = {0};
+    int gap_err = SLIME_DB_OK, gap_ext = SQLITE_OK;
+    uint64_t gap_sv = tx->schema_version, gap_uv = 0ULL;
+    const char *gap_reason = NULL;
+    bool clear_err = false;
     bool using_cached_ddl = cached && cached->ddl && !is_ddl && !tx->reconcile &&
                             !conn->queries.stale && err == SLIME_DB_OK &&
                             cached->ddl_schema_version == schema_ver;
@@ -474,39 +427,27 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
         }
     }
     if (rc != SQLITE_OK) {
-        if (ms) {
-            sqlite3_reset(ms);
-            sqlite3_clear_bindings(ms);
-        }
-        conn->in_prestate = false;
-        if (skip) return;
-        tx->prestate_incomplete = true;
-        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, 0u, tx->self_h, 0ULL,
-                   SLIME_DB_ERR_OTHER, rc, 0u, true, tx->schema_version, 0ULL, 0ULL,
-                   rc == SQLITE_NOMEM ? "prestate_oom" : "prestate_schema", NULL, 0u);
-        return;
+        if (skip) goto out;
+        gap_err = SLIME_DB_ERR_OTHER;
+        gap_ext = rc;
+        gap_reason = rc == SQLITE_NOMEM ? "prestate_oom" : "prestate_schema";
+        goto gap;
     }
     if (err != SLIME_DB_OK) {
         /* Zero is a valid version. Never serialize it for a failed read. */
-        if (ms) {
-            sqlite3_reset(ms);
-            sqlite3_clear_bindings(ms);
-        }
-        conn->in_prestate = false;
-        tx->prestate_incomplete = true;
-        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, 0u, tx->self_h, 0ULL,
-                   err, conn->last_sqlite_ext_err, 0u, true, schema_ver, user_ver, 0ULL,
-                   "prestate_version_unavailable", NULL, 0u);
-        clear_conn_err(conn);
-        return;
+        gap_err = err;
+        gap_ext = conn->last_sqlite_ext_err;
+        gap_sv = schema_ver;
+        gap_uv = user_ver;
+        gap_reason = "prestate_version_unavailable";
+        clear_err = true;
+        goto gap;
     }
 
-    size_t rem_limit = 0u;
     if (conn->max_prestate_bytes > 0u) {
-        rem_limit = (tx->prestate_bytes_used >= conn->max_prestate_bytes)
+        buf.limit = (tx->prestate_bytes_used >= conn->max_prestate_bytes)
             ? 1u : (conn->max_prestate_bytes - tx->prestate_bytes_used);
     }
-    byte_buf_t buf = {.limit = rem_limit};
     uint32_t row_count = 0u;
     int ser_rc = serialize_table_slmp(
         conn, table, ddl, ddl_len, schema_ver, user_ver, &buf, &row_count);
@@ -527,76 +468,87 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
             }
         }
     }
-    if (ms) {
-        sqlite3_reset(ms);
-        sqlite3_clear_bindings(ms);
-    }
-    conn->in_prestate = false;
-
     if (ser_rc != SQLITE_OK) {
-        free(buf.data);
-        tx->prestate_incomplete = true;
-        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, 0u, tx->self_h, 0ULL,
-                   buf.truncated ? SLIME_DB_ERR_RANGE : SLIME_DB_ERR_IO, ser_rc, 0u, true,
-                   schema_ver, user_ver, 0ULL,
-                   buf.truncated ? "prestate_byte_limit_exceeded" : table, NULL, 0u);
-        return;
+        gap_err = buf.truncated ? SLIME_DB_ERR_RANGE : SLIME_DB_ERR_IO;
+        gap_ext = ser_rc;
+        gap_sv = schema_ver;
+        gap_uv = user_ver;
+        gap_reason = buf.truncated ? "prestate_byte_limit_exceeded" : table;
+        goto gap;
     }
-
+    if (ms) { sqlite3_reset(ms); sqlite3_clear_bindings(ms); }
+    conn->in_prestate = false;
     conn->queries.has_history = true;
     tx->prestate_bytes_used += buf.len;
     emit_event(conn, SLIME_STORE_EV_TX_PRESTATE, SLIME_DB_OP_EXEC, tx->self_h, 0ULL,
                SLIME_DB_OK, SQLITE_OK, 0u, false, schema_ver, user_ver, row_count,
                table, buf.data, buf.len);
     release_snapshot(conn, &buf);
+    return;
+
+gap:
+    free(buf.data);
+    tx->prestate_incomplete = true;
+    emit_gap(conn, 0u, tx->self_h, 0ULL, gap_err, gap_ext, gap_sv, gap_uv, gap_reason);
+    if (clear_err) clear_conn_err(conn);
+out:
+    if (ms) { sqlite3_reset(ms); sqlite3_clear_bindings(ms); }
+    conn->in_prestate = false;
 }
 
 /* Serialize directly into the bounded SLMB so the header and every table
  * length prefix consume the same budget as the nested SLMP records. */
 static int write_commit_batch(v1_conn_t *conn, const v1_tx_t *tx, byte_buf_t *batch,
                               uint64_t schema_ver, uint64_t user_ver) {
-    if (!buf_push(batch, "SLMB", 4u) || !buf_push_u32_le(batch, 0u)) {
+    if (!buf_push(batch, "SLMB", 4u) || !buf_push_le(batch, 0u, 4)) {
         return batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM;
     }
     /* Snapshot unique table names (zero heap alloc for common <=8-table tx). */
-    const char *stk[RECORD_SCAN_SLOTS]; char bufs[RECORD_SCAN_SLOTS][64]; size_t ns = 0;
+    const char *stk[RECORD_SCAN_SLOTS];
+    char bufs[RECORD_SCAN_SLOTS][64];
+    size_t ns = 0;
     str_list_t names = {0};
     for (size_t i = 0; i < RECORD_SCAN_SLOTS + tx->captured_tables.count; ++i) {
         bool scan = i < RECORD_SCAN_SLOTS;
-        const char *t = scan ? ((tx->captured_mask & (uint8_t)(1u << i)) ? conn->queries.scans[i].table : NULL) : tx->captured_tables.items[i - RECORD_SCAN_SLOTS];
+        const char *t = scan
+            ? ((tx->captured_mask & (uint8_t)(1u << i)) ? conn->queries.scans[i].table : NULL)
+            : tx->captured_tables.items[i - RECORD_SCAN_SLOTS];
         if (!t) continue;
         bool dup = str_list_contains(&names, t);
-        for (size_t j = 0; !dup && j < ns; ++j) dup = !strcmp(stk[j], t) || ascii_eq_ci(stk[j], t);
+        for (size_t j = 0; !dup && j < ns; ++j) dup = ascii_eq_ci(stk[j], t);
         if (dup) continue;
         size_t tl = strlen(t);
         if (ns < RECORD_SCAN_SLOTS && (!scan || tl < 64u)) {
-            stk[ns] = scan ? (memcpy(bufs[ns], t, tl + 1u), bufs[ns]) : t; ns++;
-        } else if (!str_list_add_unique(&names, t)) { str_list_free(&names); return SQLITE_NOMEM; }
+            stk[ns] = scan ? (memcpy(bufs[ns], t, tl + 1u), bufs[ns]) : t;
+            ns++;
+        } else if (!str_list_add_unique(&names, t)) {
+            str_list_free(&names);
+            return SQLITE_NOMEM;
+        }
     }
     int rc = SQLITE_OK;
     for (size_t i = 0; i < ns + names.count; ++i) {
         const char *t = i < ns ? stk[i] : names.items[i - ns];
         size_t pos = batch->len;
-        if (!buf_push_u32_le(batch, 0)) { rc = batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM; break; }
+        if (!buf_push_le(batch, 0, 4)) { rc = batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM; break; }
         uint32_t rows;
         rc = serialize_table_slmp(conn, t, NULL, 0, schema_ver, user_ver, batch, &rows);
         if (rc != SQLITE_OK) break;
         size_t len = batch->len - pos - 4;
         if (len > UINT32_MAX) { rc = SQLITE_TOOBIG; break; }
-        write_u32_le(batch->data + pos, (uint32_t)len);
+        write_le(batch->data + pos, len, 4);
     }
-    uint32_t emitted = (uint32_t)(ns + names.count);
+    size_t emitted = ns + names.count;
     str_list_free(&names);
-    if (rc == SQLITE_OK) write_u32_le(batch->data + 4u, emitted);
+    if (rc == SQLITE_OK) write_le(batch->data + 4u, emitted, 4);
     return rc;
 }
 
 static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t *batch) {
     if (!conn->recorder_cb) return;
     if (tx->untracked_write)
-        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_COMMIT, tx->self_h, 0,
-                   SLIME_DB_OK, SQLITE_OK, 0, true, tx->schema_version, 0, 0,
-                   "untracked_table_write", NULL, 0);
+        emit_gap(conn, SLIME_DB_OP_COMMIT, tx->self_h, 0, SLIME_DB_OK, SQLITE_OK,
+                 tx->schema_version, 0, "untracked_table_write");
     if (conn->record_full && conn->record_full()) return;
     if (!tx->captured_tables.count && !tx->captured_mask) {
         /* CREATE TABLE by itself has no prestate. Observe its new cookie
@@ -605,9 +557,8 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
             int rc = query_u64_pragma(conn, "PRAGMA schema_version;", &tx->intent_schema);
             if (rc == SLIME_DB_OK) rc = query_u64_pragma(conn, "PRAGMA user_version;", &tx->user_version);
             if (rc != SLIME_DB_OK) {
-                emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_COMMIT, tx->self_h, 0,
-                           rc, conn->last_sqlite_ext_err, 0, true, tx->schema_version, 0, 0,
-                           "commit_snapshot_version_unavailable", NULL, 0);
+                emit_gap(conn, SLIME_DB_OP_COMMIT, tx->self_h, 0, rc, conn->last_sqlite_ext_err,
+                         tx->schema_version, 0, "commit_snapshot_version_unavailable");
                 clear_conn_err(conn);
             }
         }
@@ -616,14 +567,7 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
     conn->in_prestate = true;
     batch->limit = conn->max_prestate_bytes;
     uint64_t schema_ver = 0, user_ver = 0;
-    int err = SLIME_DB_OK;
-    if (!version_deny_armed(conn) && tx->versions_valid && !tx->reconcile && !conn->queries.stale) {
-        schema_ver = tx->schema_version;
-        user_ver = tx->user_version;
-    } else {
-        err = query_u64_pragma(conn, "PRAGMA schema_version;", &schema_ver);
-        if (err == SLIME_DB_OK) err = query_u64_pragma(conn, "PRAGMA user_version;", &user_ver);
-    }
+    int err = read_tx_versions(conn, tx, &schema_ver, &user_ver);
     int rc = conn->last_sqlite_ext_err;
     const char *reason = "commit_snapshot_version_unavailable";
     if (err == SLIME_DB_OK) {
@@ -633,10 +577,8 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
         rc = write_commit_batch(conn, tx, batch, schema_ver, user_ver);
         if (rc == SQLITE_OK) conn->queries.commit_hint = batch->len;
         err = map_sqlite_err(rc, false, false);
-        if (batch->truncated) {
-            err = SLIME_DB_ERR_RANGE;
-            reason = "commit_snapshot_byte_limit_exceeded";
-        } else if (rc == SQLITE_NOMEM) reason = "commit_snapshot_oom";
+        if (batch->truncated) { err = SLIME_DB_ERR_RANGE; reason = "commit_snapshot_byte_limit_exceeded"; }
+        else if (rc == SQLITE_NOMEM) reason = "commit_snapshot_oom";
         else if (rc == SQLITE_ERROR) reason = "commit_snapshot_table_unavailable";
         else if (rc == SQLITE_TOOBIG) reason = "commit_snapshot_size_overflow";
         else reason = "commit_snapshot_serialization_failed";
@@ -648,8 +590,7 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
      * evidence gap once, then allow SQLite to decide the actual outcome. */
     free(batch->data);
     *batch = (byte_buf_t){0};
-    emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_COMMIT, tx->self_h, 0,
-               err, rc, 0u, true, schema_ver, user_ver, 0, reason, NULL, 0);
+    emit_gap(conn, SLIME_DB_OP_COMMIT, tx->self_h, 0, err, rc, schema_ver, user_ver, reason);
     clear_conn_err(conn);
 }
 
@@ -666,16 +607,14 @@ static void capture_stmt_prestate(v1_conn_t *conn, v1_stmt_t *stmt) {
         conn->active_tx->versions_valid = false;
     }
     if (stmt->destructive_ddl && conn->queries.delta_enabled)
-        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_EXEC, conn->active_tx_h, stmt->self_h,
-                   SLIME_DB_OK, SQLITE_OK, 0, true, conn->active_tx->schema_version, 0, 0,
-                   "table_schema_changed", NULL, 0);
+        emit_gap(conn, SLIME_DB_OP_EXEC, conn->active_tx_h, stmt->self_h,
+                 SLIME_DB_OK, SQLITE_OK, conn->active_tx->schema_version, 0, "table_schema_changed");
     if (stmt->tables_incomplete) {
         /* Never deny the application's SQL on a recorder allocation failure.
          * Keep collecting any tables that were identified successfully. */
         conn->active_tx->prestate_incomplete = true;
-        emit_event(conn, SLIME_STORE_EV_RECORD_GAP, 0u, conn->active_tx_h, stmt->self_h,
-                   SLIME_DB_OK, SQLITE_OK, 0u, true, conn->active_tx->schema_version, 0ULL, 0ULL,
-                   "prestate_tables_unavailable", NULL, 0u);
+        emit_gap(conn, 0u, conn->active_tx_h, stmt->self_h,
+                 SLIME_DB_OK, SQLITE_OK, conn->active_tx->schema_version, 0ULL, "prestate_tables_unavailable");
     }
     for (size_t i = 0u; i < stmt->touched_tables.count; ++i) {
         capture_table_prestate(conn, conn->active_tx, stmt->touched_tables.items[i], stmt->saw_ddl);
@@ -699,11 +638,9 @@ int slime_store_v1_set_native_recorder(
     bool (*full)(void),
     bool (*public_column)(const char *)
 ) {
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    pthread_mutex_lock(&conn->mu);
     release_record_queries(conn);
 #ifdef SLIME_PREUPDATE
     if (sqlite3_preupdate_hook && sqlite3_preupdate_count && sqlite3_preupdate_old && sqlite3_preupdate_new) {
@@ -720,12 +657,12 @@ int slime_store_v1_set_native_recorder(
     conn->recorder_ctx = ctx;
     conn->max_prestate_bytes = max_prestate_bytes;
     sqlite3_set_authorizer(conn->raw, cb ? slime_authorizer_cb : NULL, cb ? conn : NULL);
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
+    conn_unlock(conn_h, conn);
     return SLIME_DB_OK;
 }
 #else
 #define emit_event(...) ((void)0)
+#define emit_gap(...) ((void)0)
 #define emit_tx_end(...) ((void)0)
 #define capture_stmt_prestate(c, s) ((void)0)
 #endif
@@ -746,42 +683,38 @@ static bool take_fault(v1_conn_t *conn, uint32_t op_code, slime_store_fault_kind
     return true;
 }
 
-static int apply_non_commit_fault(v1_conn_t *conn, uint32_t op_code) {
-    slime_store_fault_kind_t f = SLIME_STORE_FAULT_NONE;
-    if (!take_fault(conn, op_code, &f)) return SLIME_DB_OK;
-    int err = SLIME_DB_ERR_OTHER;
-    int ext = SQLITE_ERROR;
+static int fault_to_err(slime_store_fault_kind_t f, bool hit_deadline, bool is_commit, int *out_ext, const char **out_msg) {
+    int err = SLIME_DB_OK, ext = SQLITE_ERROR;
     const char *msg = "injected fault";
     switch (f) {
         case SLIME_STORE_FAULT_BUSY:
-            err = conn->op_hit_deadline ? SLIME_DB_ERR_TIMED_OUT : SLIME_DB_ERR_BUSY;
-            ext = SQLITE_BUSY;
-            msg = "injected SQLITE_BUSY";
-            break;
+            err = (!is_commit && hit_deadline) ? SLIME_DB_ERR_TIMED_OUT : SLIME_DB_ERR_BUSY;
+            ext = SQLITE_BUSY; msg = "injected SQLITE_BUSY"; break;
         case SLIME_STORE_FAULT_FULL:
-            err = SLIME_DB_ERR_NO_SPACE;
-            ext = SQLITE_FULL;
-            msg = "injected SQLITE_FULL";
-            break;
+            err = SLIME_DB_ERR_NO_SPACE; ext = SQLITE_FULL; msg = "injected SQLITE_FULL"; break;
         case SLIME_STORE_FAULT_IOERR:
-            err = SLIME_DB_ERR_IO;
-            ext = SQLITE_IOERR_WRITE;
-            msg = "injected SQLITE_IOERR";
-            break;
+            err = SLIME_DB_ERR_IO; ext = is_commit ? SQLITE_IOERR_FSYNC : SQLITE_IOERR_WRITE;
+            msg = "injected SQLITE_IOERR"; break;
         case SLIME_STORE_FAULT_SCHEMA_MISMATCH:
-            err = SLIME_DB_ERR_SCHEMA_MISMATCH;
-            ext = SQLITE_SCHEMA;
-            msg = "injected schema mismatch";
-            break;
+            err = SLIME_DB_ERR_SCHEMA_MISMATCH; ext = SQLITE_SCHEMA; msg = "injected schema mismatch"; break;
         case SLIME_STORE_FAULT_FINALIZE_ERR:
-            err = SLIME_DB_ERR_IO;
-            ext = SQLITE_IOERR_CLOSE;
-            msg = "injected finalize error";
-            break;
+            if (is_commit) return SLIME_DB_OK;
+            err = SLIME_DB_ERR_IO; ext = SQLITE_IOERR_CLOSE; msg = "injected finalize error"; break;
         default:
             return SLIME_DB_OK;
     }
-    set_conn_err(conn, err, ext, msg);
+    if (out_ext) *out_ext = ext;
+    if (out_msg) *out_msg = msg;
+    return err;
+}
+
+static int apply_non_commit_fault(v1_conn_t *conn, uint32_t op_code) {
+    slime_store_fault_kind_t f = SLIME_STORE_FAULT_NONE;
+    if (!take_fault(conn, op_code, &f)) return SLIME_DB_OK;
+    int ext = SQLITE_ERROR;
+    const char *msg = NULL;
+    int err = fault_to_err(f, conn->op_hit_deadline, false, &ext, &msg);
+    if (err != SLIME_DB_OK) set_conn_err(conn, err, ext, msg);
     return err;
 }
 
@@ -798,11 +731,9 @@ int slime_store_v1_set_fault(
     uint32_t after_n,
     bool sticky
 ) {
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    pthread_mutex_lock(&conn->mu);
     conn->fault_kind = fault;
     conn->fault_target_op = target_op;
     conn->fault_countdown = after_n;
@@ -810,18 +741,15 @@ int slime_store_v1_set_fault(
 #ifdef SLIME_STORE_RECORDING
     if (fault == SLIME_STORE_FAULT_NONE) conn->deny_version_once = NULL;
 #endif
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
+    conn_unlock(conn_h, conn);
     return SLIME_DB_OK;
 }
 
 #ifdef SLIME_STORE_RECORDING
 int slime_store_v1_deny_next_version_read(slime_store_handle_t conn_h, bool user_version) {
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    pthread_mutex_lock(&conn->mu);
     if (!conn->recorder_cb) {
         rc = SLIME_DB_ERR_OTHER;
     } else {
@@ -831,8 +759,7 @@ int slime_store_v1_deny_next_version_read(slime_store_handle_t conn_h, bool user
         if (rc == SLIME_DB_OK)
             conn->deny_version_once = user_version ? "user_version" : "schema_version";
     }
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
+    conn_unlock(conn_h, conn);
     return rc;
 }
 #endif
@@ -846,29 +773,22 @@ int slime_store_v1_set_barrier(
     slime_store_barrier_cb_t cb,
     void *ctx
 ) {
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    pthread_mutex_lock(&conn->mu);
     conn->barrier_cb = cb;
     conn->barrier_ctx = ctx;
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
+    conn_unlock(conn_h, conn);
     return SLIME_DB_OK;
 }
 
 int slime_store_v1_barrier(slime_store_handle_t conn_h, slime_store_handle_t tx_h, const char *stage) {
     if (!stage) return SLIME_DB_ERR_INVALID_SQL;
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    slime_store_barrier_cb_t cb;
-    void *ctx;
-    pthread_mutex_lock(&conn->mu);
-    cb = conn->barrier_cb;
-    ctx = conn->barrier_ctx;
+    slime_store_barrier_cb_t cb = conn->barrier_cb;
+    void *ctx = conn->barrier_ctx;
     pthread_mutex_unlock(&conn->mu);
     if (cb) cb(ctx, conn_h, tx_h, stage);
     handle_release(conn_h);

@@ -81,15 +81,50 @@ static int cleanup_stmt_locked(v1_conn_t *conn, v1_stmt_t *stmt) {
     return rc;
 }
 
-/* Every cell is initialized before cleanup can observe it. Destroying a row
- * frees only buffers recorded as TEXT/BLOB in that cell and then clears the
- * cell, so a second cleanup pass cannot double-free it. This handles both the
- * inline cell storage and a heap-allocated row. */
-static void row_cells_init(owned_cell_t *row, uint32_t col_count) {
-    if (row && col_count > 0u) memset(row, 0, (size_t)col_count * sizeof(*row));
+static int finalize_stmts_locked(
+    v1_conn_t *conn, bool match_tx, slime_store_handle_t tx_h, uint32_t *out_count
+) {
+    int first_err = SLIME_DB_OK;
+    while (true) {
+        v1_stmt_t *victim = NULL;
+        for (v1_stmt_t *s = conn->stmts_head; s; s = s->next) {
+            if (!match_tx || s->tx_h == tx_h) { victim = s; break; }
+        }
+        if (!victim) break;
+        slime_store_handle_t sh = victim->self_h;
+        pthread_mutex_unlock(&conn->mu);
+        void *sp = NULL;
+        int brc = handle_begin_close(sh, HK_STMT, &sp);
+        pthread_mutex_lock(&conn->mu);
+        if (brc != SLIME_DB_OK) {
+            if (match_tx) break;
+            continue; /* let racing finalize acquire conn->mu and unlink sh */
+        }
+        int frc = cleanup_stmt_locked(conn, (v1_stmt_t *)sp);
+        if (frc != SLIME_DB_OK && first_err == SLIME_DB_OK) first_err = frc;
+        if (out_count) *out_count += 1u;
+        handle_finish_close(sh);
+        free(sp);
+    }
+    return first_err;
 }
 
-static void row_cells_destroy(owned_cell_t *row, uint32_t col_count) {
+static void finish_tx_locked(
+    v1_conn_t *conn, v1_tx_t *tx, uint32_t op, int err, int ext,
+    uint8_t outcome, uint64_t changes, const char *detail
+) {
+    emit_tx_end(conn, tx, op, err, ext, outcome, changes, detail);
+    conn->active_tx = NULL;
+    conn->active_tx_h = SLIME_STORE_HANDLE_INVALID;
+    tx->closed = true;
+#ifdef SLIME_STORE_RECORDING
+    str_list_free(&tx->captured_tables);
+#endif
+}
+
+/* Partial-row destruction for inline and allocated storage. The cell struct
+ * records ownership of each TEXT/BLOB buffer, so freeing is exactly once. */
+static void row_destroy(owned_cell_t *row, uint32_t col_count, bool inline_storage) {
     if (!row) return;
     for (uint32_t c = 0u; c < col_count; ++c) {
         if (row[c].type == SLIME_DB_VAL_TEXT || row[c].type == SLIME_DB_VAL_BLOB) {
@@ -97,13 +132,6 @@ static void row_cells_destroy(owned_cell_t *row, uint32_t col_count) {
         }
         row[c] = (owned_cell_t){0};
     }
-}
-
-/* Partial-row destruction for inline and allocated storage. The cell struct
- * records ownership of each TEXT/BLOB buffer, so freeing is exactly once. */
-static void row_destroy(owned_cell_t *row, uint32_t col_count, bool inline_storage) {
-    if (!row) return;
-    row_cells_destroy(row, col_count);
     if (!inline_storage) free(row);
 }
 
@@ -137,17 +165,11 @@ int slime_store_v1_open(const char *path, uint64_t busy_deadline_ns, slime_store
     arm_op_deadline(conn, busy_deadline_ns);
 
     int rc = sqlite3_open_v2(
-        path,
-        &conn->raw,
-        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
-        NULL
-    );
+        path, &conn->raw,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL);
     if (rc != SQLITE_OK) {
-        int mapped = map_sqlite_err(conn->raw ? sqlite3_extended_errcode(conn->raw) : rc, false, false);
-        if (conn->raw) sqlite3_close(conn->raw);
-        pthread_mutex_destroy(&conn->mu);
-        free(conn);
-        return mapped;
+        rc = map_sqlite_err(conn->raw ? sqlite3_extended_errcode(conn->raw) : rc, false, false);
+        goto fail;
     }
 
     sqlite3_extended_result_codes(conn->raw, 1);
@@ -155,36 +177,31 @@ int slime_store_v1_open(const char *path, uint64_t busy_deadline_ns, slime_store
     sqlite3_busy_handler(conn->raw, slime_busy_cb, conn);
     sqlite3_progress_handler(conn->raw, 1000, slime_progress_cb, conn);
 
+    uint64_t sync_mode = 0ULL, fk_mode = 0ULL;
     if ((rc = verify_journal_mode(conn)) != SLIME_DB_OK ||
         (rc = exec_pragma_checked(conn, "PRAGMA synchronous = FULL;")) != SLIME_DB_OK ||
-        (rc = exec_pragma_checked(conn, "PRAGMA foreign_keys = ON;")) != SLIME_DB_OK) {
-        sqlite3_close(conn->raw);
-        pthread_mutex_destroy(&conn->mu);
-        free(conn);
-        return rc;
+        (rc = exec_pragma_checked(conn, "PRAGMA foreign_keys = ON;")) != SLIME_DB_OK ||
+        (rc = query_u64_pragma(conn, "PRAGMA synchronous;", &sync_mode)) != SLIME_DB_OK ||
+        (rc = query_u64_pragma(conn, "PRAGMA foreign_keys;", &fk_mode)) != SLIME_DB_OK) {
+        goto fail;
     }
-
-    uint64_t sync_mode = 0ULL, fk_mode = 0ULL;
-    if ((rc = query_u64_pragma(conn, "PRAGMA synchronous;", &sync_mode)) != SLIME_DB_OK ||
-        (rc = query_u64_pragma(conn, "PRAGMA foreign_keys;", &fk_mode)) != SLIME_DB_OK ||
-        sync_mode != 2ULL || fk_mode != 1ULL) {
-        sqlite3_close(conn->raw);
-        pthread_mutex_destroy(&conn->mu);
-        free(conn);
-        return rc != SLIME_DB_OK ? rc : SLIME_DB_ERR_IO;
+    if (sync_mode != 2ULL || fk_mode != 1ULL) {
+        rc = SLIME_DB_ERR_IO;
+        goto fail;
     }
 
     rc = handle_alloc(HK_CONN, conn, &conn->self_h);
-    if (rc != SLIME_DB_OK) {
-        sqlite3_close(conn->raw);
-        pthread_mutex_destroy(&conn->mu);
-        free(conn);
-        return rc;
-    }
+    if (rc != SLIME_DB_OK) goto fail;
     *out_conn = conn->self_h;
     emit_event(conn, SLIME_STORE_EV_HANDLE_OPEN, SLIME_DB_OP_OPEN, 0ULL, 0ULL,
                SLIME_DB_OK, SQLITE_OK, 0u, false, 0ULL, 0ULL, 0ULL, "conn", NULL, 0u);
     return SLIME_DB_OK;
+
+fail:
+    if (conn->raw) sqlite3_close(conn->raw);
+    pthread_mutex_destroy(&conn->mu);
+    free(conn);
+    return rc;
 }
 
 int slime_store_v1_close(slime_store_handle_t conn_h) {
@@ -237,26 +254,8 @@ int slime_store_v1_close_cleanup(
     bool did_rollback = false;
 
     /* Finalize all remaining statements belonging to this connection. */
-    while (true) {
-        pthread_mutex_lock(&conn->mu);
-        v1_stmt_t *s = conn->stmts_head;
-        slime_store_handle_t sh = s ? s->self_h : SLIME_STORE_HANDLE_INVALID;
-        pthread_mutex_unlock(&conn->mu);
-        if (!s) break;
-        void *sp = NULL;
-        if (handle_begin_close(sh, HK_STMT, &sp) == SLIME_DB_OK) {
-            pthread_mutex_lock(&conn->mu);
-            int frc = cleanup_stmt_locked(conn, (v1_stmt_t *)sp);
-            if (frc != SLIME_DB_OK && first_err == SLIME_DB_OK) first_err = frc;
-            fin_count += 1u;
-            pthread_mutex_unlock(&conn->mu);
-            handle_finish_close(sh);
-            free(sp);
-        }
-    }
-
-    /* Roll back any uncommitted active transaction. */
     pthread_mutex_lock(&conn->mu);
+    first_err = finalize_stmts_locked(conn, false, SLIME_STORE_HANDLE_INVALID, &fin_count);
     slime_store_handle_t tx_h = conn->active_tx_h;
     pthread_mutex_unlock(&conn->mu);
     if (tx_h != SLIME_STORE_HANDLE_INVALID) {
@@ -270,15 +269,9 @@ int slime_store_v1_close_cleanup(
                 did_rollback = (rrc == SLIME_DB_OK);
                 if (rrc != SLIME_DB_OK && first_err == SLIME_DB_OK) first_err = rrc;
             }
-            emit_tx_end(conn, tx, SLIME_DB_OP_ROLLBACK, rrc, conn->last_sqlite_ext_err,
-                        did_rollback ? SLIME_DB_OUTCOME_ROLLED_BACK : SLIME_DB_OUTCOME_UNCERTAIN,
-                        0, "cleanup_rollback");
-            conn->active_tx = NULL;
-            conn->active_tx_h = SLIME_STORE_HANDLE_INVALID;
-            tx->closed = true;
-#ifdef SLIME_STORE_RECORDING
-            str_list_free(&tx->captured_tables);
-#endif
+            finish_tx_locked(conn, tx, SLIME_DB_OP_ROLLBACK, rrc, conn->last_sqlite_ext_err,
+                             did_rollback ? SLIME_DB_OUTCOME_ROLLED_BACK : SLIME_DB_OUTCOME_UNCERTAIN,
+                             0, "cleanup_rollback");
             pthread_mutex_unlock(&conn->mu);
             handle_finish_close(tx_h);
             free(tx);
@@ -311,29 +304,23 @@ int slime_store_v1_close_cleanup(
 }
 
 int slime_store_v1_set_busy_deadline(slime_store_handle_t conn_h, uint64_t deadline_ns) {
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    pthread_mutex_lock(&conn->mu);
     conn->conn_deadline_ns = deadline_ns;
     clear_conn_err(conn);
     emit_event(conn, SLIME_STORE_EV_CAP_CALL, SLIME_DB_OP_SET_BUSY_DEADLINE, conn->active_tx_h, 0ULL,
                SLIME_DB_OK, SQLITE_OK, 0u, false, 0ULL, 0ULL, deadline_ns, "set_busy_deadline", NULL, 0u);
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
+    conn_unlock(conn_h, conn);
     return SLIME_DB_OK;
 }
 
 int slime_store_v1_set_busy_timeout_ms(slime_store_handle_t conn_h, uint32_t timeout_ms) {
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    pthread_mutex_lock(&conn->mu);
     conn->busy_timeout_ms = timeout_ms;
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
+    conn_unlock(conn_h, conn);
     return SLIME_DB_OK;
 }
 
@@ -360,74 +347,57 @@ int slime_store_v1_set_cancelled(slime_store_handle_t conn_h, bool cancelled) {
 
 int slime_store_v1_schema_version(slime_store_handle_t conn_h, uint64_t *out_version) {
     if (!out_version) return SLIME_DB_ERR_RANGE;
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    pthread_mutex_lock(&conn->mu);
     clear_conn_err(conn);
     rc = apply_non_commit_fault(conn, SLIME_DB_OP_SCHEMA_VERSION);
-    if (rc == SLIME_DB_OK) {
-        rc = query_u64_pragma(conn, "PRAGMA schema_version;", out_version);
-    }
+    if (rc == SLIME_DB_OK) rc = query_u64_pragma(conn, "PRAGMA schema_version;", out_version);
     emit_event(conn, SLIME_STORE_EV_CAP_CALL, SLIME_DB_OP_SCHEMA_VERSION, conn->active_tx_h, 0ULL,
                rc, conn->last_sqlite_ext_err, 0u, false, rc == SLIME_DB_OK ? *out_version : 0ULL, 0ULL, 0ULL,
                "schema_version", NULL, 0u);
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
+    conn_unlock(conn_h, conn);
     return rc;
 }
 
 int slime_store_v1_user_version(slime_store_handle_t conn_h, uint64_t *out_version) {
     if (!out_version) return SLIME_DB_ERR_RANGE;
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    pthread_mutex_lock(&conn->mu);
     clear_conn_err(conn);
     rc = query_u64_pragma(conn, "PRAGMA user_version;", out_version);
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
+    conn_unlock(conn_h, conn);
     return rc;
 }
 
 int slime_store_v1_set_expected_schema_version(slime_store_handle_t conn_h, bool enabled, uint64_t expected) {
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    pthread_mutex_lock(&conn->mu);
     conn->expect_schema_ver = enabled;
     conn->expected_schema_ver = expected;
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
+    conn_unlock(conn_h, conn);
     return SLIME_DB_OK;
 }
 
 int slime_store_v1_active_stmts(slime_store_handle_t conn_h, uint32_t *out_count) {
     if (!out_count) return SLIME_DB_ERR_RANGE;
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    pthread_mutex_lock(&conn->mu);
     *out_count = conn->active_stmts;
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
+    conn_unlock(conn_h, conn);
     return SLIME_DB_OK;
 }
 
 int slime_store_v1_active_tx(slime_store_handle_t conn_h, slime_store_handle_t *out_tx) {
     if (!out_tx) return SLIME_DB_ERR_RANGE;
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    pthread_mutex_lock(&conn->mu);
     *out_tx = conn->active_tx_h;
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
+    conn_unlock(conn_h, conn);
     return SLIME_DB_OK;
 }
 
@@ -438,21 +408,13 @@ int slime_store_v1_last_error(
     char *out_msg,
     size_t msg_cap
 ) {
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    pthread_mutex_lock(&conn->mu);
     if (out_db_err) *out_db_err = conn->last_db_err;
     if (out_sqlite_ext_err) *out_sqlite_ext_err = conn->last_sqlite_ext_err;
-    if (out_msg && msg_cap > 0u) {
-        size_t n = strlen(conn->last_err_msg);
-        if (n >= msg_cap) n = msg_cap - 1u;
-        memcpy(out_msg, conn->last_err_msg, n);
-        out_msg[n] = '\0';
-    }
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
+    if (out_msg && msg_cap > 0u) copy_cstr_trunc(out_msg, msg_cap, conn->last_err_msg);
+    conn_unlock(conn_h, conn);
     return SLIME_DB_OK;
 }
 
@@ -471,9 +433,9 @@ static int exec_sql_recorded_locked(v1_conn_t *conn, const char *sql, uint64_t *
             int mapped = record_sqlite_err(conn, prc);
             if (conn->active_tx) {
                 conn->active_tx->prestate_incomplete = true;
-                emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_EXEC, conn->active_tx_h, 0ULL,
-                           mapped, conn->last_sqlite_ext_err, 0u, true, conn->active_tx->schema_version,
-                           0ULL, 0ULL, "exec_sql_prepare_failed", NULL, 0u);
+                emit_gap(conn, SLIME_DB_OP_EXEC, conn->active_tx_h, 0ULL,
+                         mapped, conn->last_sqlite_ext_err, conn->active_tx->schema_version, 0ULL,
+                         "exec_sql_prepare_failed");
             }
             str_list_free(&tmp.touched_tables);
             return mapped;
@@ -486,9 +448,9 @@ static int exec_sql_recorded_locked(v1_conn_t *conn, const char *sql, uint64_t *
             if (tmp.saw_ddl) {
                 conn->active_tx->reconcile = true;
                 conn->active_tx->prestate_incomplete = true;
-                emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_EXEC, conn->active_tx_h, 0ULL,
-                           SLIME_DB_OK, SQLITE_OK, 0u, true, conn->active_tx->schema_version,
-                           0ULL, 0ULL, "exec_sql_ddl_in_tx", NULL, 0u);
+                emit_gap(conn, SLIME_DB_OP_EXEC, conn->active_tx_h, 0ULL,
+                         SLIME_DB_OK, SQLITE_OK, conn->active_tx->schema_version, 0ULL,
+                         "exec_sql_ddl_in_tx");
             } else {
                 capture_stmt_prestate(conn, &tmp);
             }
@@ -533,11 +495,9 @@ int slime_store_v1_exec_sql(
 ) {
     if (!sql || sql[0] == '\0') return SLIME_DB_ERR_INVALID_SQL;
     if (out_changes) *out_changes = 0ULL;
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
-    pthread_mutex_lock(&conn->mu);
     clear_conn_err(conn);
     arm_op_deadline(conn, deadline_ns);
     rc = check_cancel_or_deadline(conn);
@@ -545,9 +505,8 @@ int slime_store_v1_exec_sql(
     uint64_t changes = 0ULL;
     if (rc == SLIME_DB_OK) {
 #ifdef SLIME_STORE_RECORDING
-        if (conn->recorder_cb) {
-            rc = exec_sql_recorded_locked(conn, sql, &changes);
-        } else {
+        if (conn->recorder_cb) rc = exec_sql_recorded_locked(conn, sql, &changes);
+        else {
             rc = exec_pragma_checked(conn, sql);
             if (rc == SLIME_DB_OK) changes = (uint64_t)sqlite3_changes64(conn->raw);
         }
@@ -559,38 +518,26 @@ int slime_store_v1_exec_sql(
 #endif
         if (rc == SLIME_DB_OK && out_changes) *out_changes = changes;
     }
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
+    conn_unlock(conn_h, conn);
     return rc;
 }
 
 int slime_store_v1_prepare(slime_store_handle_t conn_h, const char *sql, slime_store_handle_t *out_stmt) {
     if (!sql || sql[0] == '\0' || !out_stmt) return SLIME_DB_ERR_INVALID_SQL;
     *out_stmt = SLIME_STORE_HANDLE_INVALID;
-
-    void *p = NULL;
-    int rc = handle_acquire(conn_h, HK_CONN, &p);
+    v1_conn_t *conn = NULL;
+    int rc = conn_lock(conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
-    v1_conn_t *conn = (v1_conn_t *)p;
 
-    pthread_mutex_lock(&conn->mu);
+    v1_stmt_t *stmt = NULL;
     clear_conn_err(conn);
     arm_op_deadline(conn, 0ULL);
     rc = check_cancel_or_deadline(conn);
     if (rc == SLIME_DB_OK) rc = apply_non_commit_fault(conn, SLIME_DB_OP_PREPARE);
-    if (rc != SLIME_DB_OK) {
-        pthread_mutex_unlock(&conn->mu);
-        handle_release(conn_h);
-        return rc;
-    }
+    if (rc != SLIME_DB_OK) goto fail;
 
-    v1_stmt_t *stmt = (v1_stmt_t *)slime_store_calloc(1, sizeof(*stmt));
-    if (!stmt) {
-        set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "out of memory");
-        pthread_mutex_unlock(&conn->mu);
-        handle_release(conn_h);
-        return SLIME_DB_ERR_OTHER;
-    }
+    stmt = (v1_stmt_t *)slime_store_calloc(1, sizeof(*stmt));
+    if (!stmt) { rc = oom_err(conn); goto fail; }
     stmt->conn_h = conn_h;
     stmt->tx_h = conn->active_tx_h;
 #ifdef SLIME_STORE_RECORDING
@@ -604,46 +551,30 @@ int slime_store_v1_prepare(slime_store_handle_t conn_h, const char *sql, slime_s
 #ifdef SLIME_STORE_RECORDING
     conn->preparing_stmt = NULL;
 #endif
-    if (prc != SQLITE_OK) {
-        int mapped = record_sqlite_err(conn, prc);
-#ifdef SLIME_STORE_RECORDING
-        str_list_free(&stmt->touched_tables);
-#endif
-        free(stmt);
-        pthread_mutex_unlock(&conn->mu);
-        handle_release(conn_h);
-        return mapped;
-    }
+    if (prc != SQLITE_OK) { rc = record_sqlite_err(conn, prc); goto fail; }
     if (!stmt->raw || !sql_tail_is_empty(tail)) {
-        bool was_empty = (stmt->raw == NULL);
+        set_conn_err(conn, SLIME_DB_ERR_INVALID_SQL, SQLITE_ERROR,
+                     !stmt->raw ? "empty SQL statement" : "multiple SQL statements not allowed in prepare");
+        rc = SLIME_DB_ERR_INVALID_SQL;
+        goto fail;
+    }
+    rc = handle_alloc(HK_STMT, stmt, &stmt->self_h);
+    if (rc != SLIME_DB_OK) goto fail;
+    stmt_list_add(conn, stmt);
+    *out_stmt = stmt->self_h;
+    emit_event(conn, SLIME_STORE_EV_HANDLE_OPEN, SLIME_DB_OP_PREPARE, stmt->tx_h, stmt->self_h,
+               SLIME_DB_OK, SQLITE_OK, 0u, false, 0ULL, 0ULL, 0ULL, sql, NULL, 0u);
+    conn_unlock(conn_h, conn);
+    return SLIME_DB_OK;
+
+fail:
+    if (stmt) {
         if (stmt->raw) sqlite3_finalize(stmt->raw);
 #ifdef SLIME_STORE_RECORDING
         str_list_free(&stmt->touched_tables);
 #endif
         free(stmt);
-        set_conn_err(conn, SLIME_DB_ERR_INVALID_SQL, SQLITE_ERROR,
-                     was_empty ? "empty SQL statement" : "multiple SQL statements not allowed in prepare");
-        pthread_mutex_unlock(&conn->mu);
-        handle_release(conn_h);
-        return SLIME_DB_ERR_INVALID_SQL;
     }
-
-    rc = handle_alloc(HK_STMT, stmt, &stmt->self_h);
-    if (rc != SLIME_DB_OK) {
-        sqlite3_finalize(stmt->raw);
-#ifdef SLIME_STORE_RECORDING
-        str_list_free(&stmt->touched_tables);
-#endif
-        free(stmt);
-        pthread_mutex_unlock(&conn->mu);
-        handle_release(conn_h);
-        return rc;
-    }
-    stmt_list_add(conn, stmt);
-    *out_stmt = stmt->self_h;
-    emit_event(conn, SLIME_STORE_EV_HANDLE_OPEN, SLIME_DB_OP_PREPARE, stmt->tx_h, stmt->self_h,
-               SLIME_DB_OK, SQLITE_OK, 0u, false, 0ULL, 0ULL, 0ULL, sql, NULL, 0u);
-    pthread_mutex_unlock(&conn->mu);
-    handle_release(conn_h);
-    return SLIME_DB_OK;
+    conn_unlock(conn_h, conn);
+    return rc;
 }

@@ -11,20 +11,7 @@ static bool query_inject_sqlite(v1_conn_t *conn) {
     return false;
 }
 
-static int query_sqlite_column_count(v1_conn_t *conn, sqlite3_stmt *raw, uint32_t *out_count) {
-    if (query_inject_sqlite(conn)) return SLIME_DB_ERR_OTHER;
-    int count = sqlite3_column_count(raw);
-    if (count < 0) {
-        set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "invalid column count");
-        return SLIME_DB_ERR_OTHER;
-    }
-    *out_count = (uint32_t)count;
-    return SLIME_DB_OK;
-}
-
-static int query_sqlite_column_name(
-    v1_conn_t *conn, sqlite3_stmt *raw, uint32_t col, const char **out_name
-) {
+static int query_col_name(v1_conn_t *conn, sqlite3_stmt *raw, uint32_t col, const char **out_name) {
     if (query_inject_sqlite(conn)) return SLIME_DB_ERR_OTHER;
     const char *name = sqlite3_column_name(raw, (int)col);
     if (!name) {
@@ -35,81 +22,45 @@ static int query_sqlite_column_name(
     return SLIME_DB_OK;
 }
 
-static int query_sqlite_step(v1_conn_t *conn, sqlite3_stmt *raw, int *out_step) {
-    if (query_inject_sqlite(conn)) {
-        *out_step = SQLITE_NOMEM;
-        return SLIME_DB_ERR_OTHER;
-    }
-    *out_step = sqlite3_step(raw);
-    return SLIME_DB_OK;
-}
-
-static int query_sqlite_reset(v1_conn_t *conn, sqlite3_stmt *raw) {
-#ifdef SLIME_STORE_FAULT_INJECT
-    if (query_inject_sqlite(conn)) {
-        (void)sqlite3_reset(raw);
-        return SLIME_DB_ERR_OTHER;
-    }
-#endif
-    int reset_rc = sqlite3_reset(raw);
-    if (reset_rc != SQLITE_OK) return record_sqlite_err(conn, reset_rc);
-    return SLIME_DB_OK;
-}
-
-static int query_sqlite_cell_type(v1_conn_t *conn, sqlite3_stmt *raw, uint32_t col, int *out_type) {
-    if (query_inject_sqlite(conn)) return SLIME_DB_ERR_OTHER;
-    *out_type = sqlite3_column_type(raw, (int)col);
-    return SLIME_DB_OK;
-}
-
-static int query_sqlite_cell_i64(v1_conn_t *conn, sqlite3_stmt *raw, uint32_t col, int64_t *out_val) {
-    if (query_inject_sqlite(conn)) return SLIME_DB_ERR_OTHER;
-    *out_val = (int64_t)sqlite3_column_int64(raw, (int)col);
-    return SLIME_DB_OK;
-}
-
-static int query_sqlite_cell_f64(v1_conn_t *conn, sqlite3_stmt *raw, uint32_t col, double *out_val) {
-    if (query_inject_sqlite(conn)) return SLIME_DB_ERR_OTHER;
-    *out_val = sqlite3_column_double(raw, (int)col);
-    return SLIME_DB_OK;
-}
-
-static int query_sqlite_cell_text(
-    v1_conn_t *conn, sqlite3_stmt *raw, uint32_t col, const uint8_t **out_ptr
+static int query_col_meta(
+    v1_conn_t *conn, v1_stmt_t *stmt, uint32_t col_count, v1_col_meta_t **out_meta, bool *out_owned
 ) {
-    if (query_inject_sqlite(conn)) return SLIME_DB_ERR_OTHER;
-    const unsigned char *p = sqlite3_column_text(raw, (int)col);
-    if (!p && sqlite3_errcode(conn->raw) == SQLITE_NOMEM) {
-        set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "out of memory reading text column");
-        return SLIME_DB_ERR_OTHER;
+    v1_col_meta_t *meta = stmt->col_meta;
+    bool match = meta && meta->col_count == col_count;
+    for (uint32_t c = 0u; match && c < col_count; ++c) {
+        const char *name = NULL;
+        int rc = query_col_name(conn, stmt->raw, c, &name);
+        if (rc != SLIME_DB_OK) return rc;
+        size_t n = strlen(name);
+        if (n != meta->lens[c] || (n > 0u && memcmp(name, meta->names[c], n) != 0)) match = false;
     }
-    *out_ptr = (const uint8_t *)p;
-    return SLIME_DB_OK;
-}
-
-static int query_sqlite_cell_blob(
-    v1_conn_t *conn, sqlite3_stmt *raw, uint32_t col, const uint8_t **out_ptr
-) {
-    if (query_inject_sqlite(conn)) return SLIME_DB_ERR_OTHER;
-    const void *p = sqlite3_column_blob(raw, (int)col);
-    if (!p && sqlite3_errcode(conn->raw) == SQLITE_NOMEM) {
-        set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "out of memory reading blob column");
-        return SLIME_DB_ERR_OTHER;
+    if (!match) {
+        meta = (v1_col_meta_t *)slime_store_calloc(1u, sizeof(*meta));
+        if (!meta) return oom_err(conn);
+        *out_meta = meta;
+        *out_owned = true;
+        atomic_init(&meta->refs, 1u);
+        meta->col_count = col_count;
+        meta->names = (char **)slime_store_calloc(col_count, sizeof(char *));
+        meta->lens = (size_t *)slime_store_calloc(col_count, sizeof(size_t));
+        if (!meta->names || !meta->lens) return oom_err(conn);
+        for (uint32_t c = 0u; c < col_count; ++c) {
+            const char *name = NULL;
+            int rc = query_col_name(conn, stmt->raw, c, &name);
+            if (rc != SLIME_DB_OK) return rc;
+            size_t n = strlen(name);
+            meta->names[c] = (char *)slime_store_malloc(n + 1u);
+            if (!meta->names[c]) return oom_err(conn);
+            if (n > 0u) memcpy(meta->names[c], name, n);
+            meta->names[c][n] = '\0';
+            meta->lens[c] = n;
+        }
+        col_meta_release(stmt->col_meta);
+        stmt->col_meta = meta;
+        *out_owned = false;
     }
-    *out_ptr = (const uint8_t *)p;
-    return SLIME_DB_OK;
-}
-
-static int query_sqlite_cell_bytes(
-    v1_conn_t *conn, sqlite3_stmt *raw, uint32_t col, size_t *out_len
-) {
-    if (query_inject_sqlite(conn)) return SLIME_DB_ERR_OTHER;
-    int bytes = sqlite3_column_bytes(raw, (int)col);
-    if (bytes < 0) {
-        set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "invalid column byte count");
-        return SLIME_DB_ERR_OTHER;
-    }
-    *out_len = (size_t)bytes;
+    atomic_fetch_add_explicit(&meta->refs, 1u, memory_order_relaxed);
+    *out_meta = meta;
     return SLIME_DB_OK;
 }
 
@@ -125,17 +76,13 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
     bool meta_owned = false;
     owned_cell_t *row = NULL;
     bool row_inline = false;
-    slime_store_handle_t rows_h = SLIME_STORE_HANDLE_INVALID;
-    uint32_t col_count = 0u;
-    uint32_t row_count = 0u;
+    uint32_t col_count = 0u, row_count = 0u;
     int step_rc = SQLITE_OK;
-    int rc = SLIME_DB_OK;
+    int rc = acquire_stmt_and_conn(stmt_h, &stmt, &conn_h, &conn);
     bool emit_query_error = false;
 #ifdef SLIME_STORE_RECORDING
     sqlite3_int64 before = -1;
 #endif
-
-    rc = acquire_stmt_and_conn(stmt_h, &stmt, &conn_h, &conn);
     if (rc != SLIME_DB_OK) return rc;
 
     clear_conn_err(conn);
@@ -149,83 +96,30 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
     before = changes_before_statement(conn);
 #endif
 
-    rc = query_sqlite_column_count(conn, stmt->raw, &col_count);
-    if (rc != SLIME_DB_OK) goto cleanup;
-
-    res = (v1_rows_t *)slime_store_calloc(1u, sizeof(*res));
-    if (!res) {
+    if (query_inject_sqlite(conn)) { rc = SLIME_DB_ERR_OTHER; goto cleanup; }
+    int raw_cols = sqlite3_column_count(stmt->raw);
+    if (raw_cols < 0) {
+        set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "invalid column count");
         rc = SLIME_DB_ERR_OTHER;
-        set_conn_err(conn, rc, SQLITE_NOMEM, "out of memory");
         goto cleanup;
     }
+    col_count = (uint32_t)raw_cols;
+
+    res = (v1_rows_t *)slime_store_calloc(1u, sizeof(*res));
+    if (!res) { rc = oom_err(conn); goto cleanup; }
     res->col_count = col_count;
-    res->row_count = 0u;
-    res->row_cap = 0u;
-    res->total_bytes = 0u;
-    row_cells_init(res->inline_cells, SLIME_ROWS_INLINE_COLS);
 
     if (col_count > 0u) {
-        meta = stmt->col_meta;
-        bool match = meta && meta->col_count == col_count;
-        if (match) {
-            for (uint32_t c = 0u; c < col_count; ++c) {
-                const char *name = NULL;
-                rc = query_sqlite_column_name(conn, stmt->raw, c, &name);
-                if (rc != SLIME_DB_OK) goto cleanup;
-                size_t n = strlen(name);
-                if (n != meta->lens[c] || (n > 0u && memcmp(name, meta->names[c], n) != 0)) {
-                    match = false;
-                    break;
-                }
-            }
-        }
-        if (!match) {
-            meta = (v1_col_meta_t *)slime_store_calloc(1u, sizeof(*meta));
-            if (!meta) {
-                rc = SLIME_DB_ERR_OTHER;
-                set_conn_err(conn, rc, SQLITE_NOMEM, "out of memory");
-                goto cleanup;
-            }
-            meta_owned = true;
-            atomic_init(&meta->refs, 1u);
-            meta->col_count = col_count;
-            meta->names = (char **)slime_store_calloc(col_count, sizeof(char *));
-            meta->lens = (size_t *)slime_store_calloc(col_count, sizeof(size_t));
-            if (!meta->names || !meta->lens) {
-                rc = SLIME_DB_ERR_OTHER;
-                set_conn_err(conn, rc, SQLITE_NOMEM, "out of memory");
-                goto cleanup;
-            }
-            for (uint32_t c = 0u; c < col_count; ++c) {
-                const char *name = NULL;
-                rc = query_sqlite_column_name(conn, stmt->raw, c, &name);
-                if (rc != SLIME_DB_OK) goto cleanup;
-                size_t n = strlen(name);
-                meta->names[c] = (char *)slime_store_malloc(n + 1u);
-                if (!meta->names[c]) {
-                    rc = SLIME_DB_ERR_OTHER;
-                    set_conn_err(conn, rc, SQLITE_NOMEM, "out of memory");
-                    goto cleanup;
-                }
-                if (n > 0u) memcpy(meta->names[c], name, n);
-                meta->names[c][n] = '\0';
-                meta->lens[c] = n;
-            }
-            col_meta_release(stmt->col_meta);
-            stmt->col_meta = meta;
-            meta_owned = false;
-        }
-        atomic_fetch_add_explicit(&meta->refs, 1u, memory_order_relaxed);
+        rc = query_col_meta(conn, stmt, col_count, &meta, &meta_owned);
+        if (rc != SLIME_DB_OK) goto cleanup;
         res->col_meta = meta;
-        for (uint32_t c = 0u; c < col_count; ++c) {
-            res->total_bytes += meta->lens[c];
-        }
+        for (uint32_t c = 0u; c < col_count; ++c) res->total_bytes += meta->lens[c];
         meta = NULL;
     }
 
     while (true) {
-        rc = query_sqlite_step(conn, stmt->raw, &step_rc);
-        if (rc != SLIME_DB_OK) break;
+        if (query_inject_sqlite(conn)) { step_rc = SQLITE_NOMEM; rc = SLIME_DB_ERR_OTHER; break; }
+        step_rc = sqlite3_step(stmt->raw);
         if (step_rc != SQLITE_ROW) break;
         if (row_count >= SLIME_MAX_RESULT_ROWS) {
             rc = SLIME_DB_ERR_RANGE;
@@ -236,69 +130,54 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
         row_inline = (row_count == 0u && col_count <= SLIME_ROWS_INLINE_COLS);
         if (row_inline) {
             row = col_count > 0u ? res->inline_cells : NULL;
-            row_cells_init(row, col_count);
+            if (row) memset(row, 0, (size_t)col_count * sizeof(*row));
         } else {
             if (row_count == res->row_cap) {
                 uint32_t next_cap = res->row_cap <= 1u ? 16u : res->row_cap * 2u;
-                owned_cell_t **grown = NULL;
-                if (res->rows == res->inline_rows) {
-                    grown = (owned_cell_t **)slime_store_malloc((size_t)next_cap * sizeof(owned_cell_t *));
-                    if (grown) grown[0] = res->inline_rows[0];
-                } else {
-                    grown = (owned_cell_t **)slime_store_realloc(res->rows, (size_t)next_cap * sizeof(owned_cell_t *));
-                }
-                if (!grown) {
-                    rc = SLIME_DB_ERR_OTHER;
-                    set_conn_err(conn, rc, SQLITE_NOMEM, "out of memory");
-                    break;
-                }
+                owned_cell_t **grown = (res->rows == res->inline_rows)
+                    ? (owned_cell_t **)slime_store_malloc((size_t)next_cap * sizeof(*grown))
+                    : (owned_cell_t **)slime_store_realloc(res->rows, (size_t)next_cap * sizeof(*grown));
+                if (!grown) { rc = oom_err(conn); break; }
+                if (res->rows == res->inline_rows) grown[0] = res->inline_rows[0];
                 res->rows = grown;
                 res->row_cap = next_cap;
             }
-            row = NULL;
-            if (col_count > 0u) {
-                row = (owned_cell_t *)slime_store_malloc((size_t)col_count * sizeof(*row));
-                if (!row) {
-                    rc = SLIME_DB_ERR_OTHER;
-                    set_conn_err(conn, rc, SQLITE_NOMEM, "out of memory");
-                    break;
-                }
-                row_cells_init(row, col_count);
-            }
+            row = col_count > 0u ? (owned_cell_t *)slime_store_malloc((size_t)col_count * sizeof(*row)) : NULL;
+            if (col_count > 0u && !row) { rc = oom_err(conn); break; }
+            if (row) memset(row, 0, (size_t)col_count * sizeof(*row));
         }
 
         for (uint32_t c = 0u; c < col_count; ++c) {
-            int ct = SQLITE_NULL;
-            rc = query_sqlite_cell_type(conn, stmt->raw, c, &ct);
-            if (rc != SLIME_DB_OK) break;
-            if (ct == SQLITE_NULL) {
-                row[c].type = (uint8_t)SLIME_DB_VAL_NULL;
-            } else if (ct == SQLITE_INTEGER) {
-                int64_t v = 0;
-                rc = query_sqlite_cell_i64(conn, stmt->raw, c, &v);
-                if (rc != SLIME_DB_OK) break;
+            if (query_inject_sqlite(conn)) { rc = SLIME_DB_ERR_OTHER; break; }
+            int ct = sqlite3_column_type(stmt->raw, (int)c);
+            if (ct == SQLITE_INTEGER) {
+                if (query_inject_sqlite(conn)) { rc = SLIME_DB_ERR_OTHER; break; }
                 row[c].type = (uint8_t)SLIME_DB_VAL_I64;
-                row[c].v.i64 = v;
+                row[c].v.i64 = (int64_t)sqlite3_column_int64(stmt->raw, (int)c);
             } else if (ct == SQLITE_FLOAT) {
-                double v = 0.0;
-                rc = query_sqlite_cell_f64(conn, stmt->raw, c, &v);
-                if (rc != SLIME_DB_OK) break;
+                if (query_inject_sqlite(conn)) { rc = SLIME_DB_ERR_OTHER; break; }
                 row[c].type = (uint8_t)SLIME_DB_VAL_F64;
-                row[c].v.f64 = v;
+                row[c].v.f64 = sqlite3_column_double(stmt->raw, (int)c);
             } else if (ct == SQLITE_TEXT || ct == SQLITE_BLOB) {
-                const uint8_t *src = NULL;
-                if (ct == SQLITE_TEXT) {
-                    rc = query_sqlite_cell_text(conn, stmt->raw, c, &src);
-                } else {
-                    rc = query_sqlite_cell_blob(conn, stmt->raw, c, &src);
+                if (query_inject_sqlite(conn)) { rc = SLIME_DB_ERR_OTHER; break; }
+                const uint8_t *src = ct == SQLITE_TEXT
+                    ? (const uint8_t *)sqlite3_column_text(stmt->raw, (int)c)
+                    : (const uint8_t *)sqlite3_column_blob(stmt->raw, (int)c);
+                if (!src && sqlite3_errcode(conn->raw) == SQLITE_NOMEM) {
+                    rc = oom_err(conn);
+                    break;
                 }
-                if (rc != SLIME_DB_OK) break;
-                size_t len = 0u;
-                rc = query_sqlite_cell_bytes(conn, stmt->raw, c, &len);
-                if (rc != SLIME_DB_OK) break;
-                if (!src && len > 0u) {
+                if (query_inject_sqlite(conn)) { rc = SLIME_DB_ERR_OTHER; break; }
+                int bytes = sqlite3_column_bytes(stmt->raw, (int)c);
+                if (bytes < 0) {
+                    set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "invalid column byte count");
                     rc = SLIME_DB_ERR_OTHER;
-                    set_conn_err(conn, rc, SQLITE_NOMEM, "sqlite column value unavailable");
+                    break;
+                }
+                size_t len = (size_t)bytes;
+                if (!src && len > 0u) {
+                    set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "sqlite column value unavailable");
+                    rc = SLIME_DB_ERR_OTHER;
                     break;
                 }
                 if (len > SLIME_MAX_RESULT_BYTES || len > SLIME_MAX_RESULT_BYTES - res->total_bytes) {
@@ -307,11 +186,7 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
                     break;
                 }
                 uint8_t *copy = (uint8_t *)slime_store_malloc(len + 1u);
-                if (!copy) {
-                    rc = SLIME_DB_ERR_OTHER;
-                    set_conn_err(conn, rc, SQLITE_NOMEM, "out of memory");
-                    break;
-                }
+                if (!copy) { rc = oom_err(conn); break; }
                 /* Record ownership in the cell before any further work. */
                 row[c].type = ct == SQLITE_TEXT
                     ? (uint8_t)SLIME_DB_VAL_TEXT : (uint8_t)SLIME_DB_VAL_BLOB;
@@ -326,7 +201,6 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
         }
         if (rc != SLIME_DB_OK) break;
 
-        /* Check every exit before publishing the fully built row. */
         if (row_inline) {
             res->rows = res->inline_rows;
             res->row_cap = 1u;
@@ -334,33 +208,35 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
         } else {
             res->rows[row_count] = row;
         }
-        row_count += 1u;
-        res->row_count = row_count;
+        res->row_count = ++row_count;
         row = NULL;
         row_inline = false;
     }
 
-    int reset_rc = query_sqlite_reset(conn, stmt->raw);
+    int reset_rc;
+#ifdef SLIME_STORE_FAULT_INJECT
+    if (query_inject_sqlite(conn)) {
+        (void)sqlite3_reset(stmt->raw);
+        reset_rc = SLIME_DB_ERR_OTHER;
+    } else
+#endif
+    {
+        int raw_reset = sqlite3_reset(stmt->raw);
+        reset_rc = raw_reset == SQLITE_OK ? SLIME_DB_OK : record_sqlite_err(conn, raw_reset);
+    }
     if (rc == SLIME_DB_OK) {
-        if (step_rc != SQLITE_DONE) {
-            rc = record_sqlite_err(conn, step_rc);
-        } else if (reset_rc != SLIME_DB_OK) {
-            rc = reset_rc;
-        }
+        if (step_rc != SQLITE_DONE) rc = record_sqlite_err(conn, step_rc);
+        else if (reset_rc != SLIME_DB_OK) rc = reset_rc;
     }
 #ifdef SLIME_STORE_RECORDING
     check_unmanaged_write(conn, stmt, before, step_rc);
     if (rc != SLIME_DB_OK && conn->active_tx) conn->active_tx->reconcile = true;
 #endif
-    if (rc != SLIME_DB_OK) {
-        emit_query_error = true;
-        goto cleanup;
-    }
+    if (rc != SLIME_DB_OK) { emit_query_error = true; goto cleanup; }
 
-    rows_h = SLIME_STORE_HANDLE_INVALID;
-    int alloc_rc = handle_alloc(HK_ROWS, res, &rows_h);
-    if (alloc_rc != SLIME_DB_OK) {
-        rc = alloc_rc;
+    slime_store_handle_t rows_h = SLIME_STORE_HANDLE_INVALID;
+    rc = handle_alloc(HK_ROWS, res, &rows_h);
+    if (rc != SLIME_DB_OK) {
         set_conn_err(conn, rc, SQLITE_NOMEM, "failed to allocate result handle");
         goto cleanup;
     }
@@ -368,8 +244,6 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
     res = NULL; /* the handle now owns the rows and every cell buffer */
     emit_event(conn, SLIME_STORE_EV_CAP_CALL, SLIME_DB_OP_QUERY, conn->active_tx_h, stmt_h,
                SLIME_DB_OK, SQLITE_OK, 0u, false, 0ULL, 0ULL, row_count, "query_ok", NULL, 0u);
-    rc = SLIME_DB_OK;
-    goto cleanup;
 
 cleanup:
     if (meta_owned) col_meta_release(meta);
@@ -447,8 +321,7 @@ int slime_store_v1_rows_col_name(slime_store_handle_t rows_h, uint32_t col, cons
     return SLIME_DB_OK;
 }
 
-int slime_store_v1_rows_cell_type(slime_store_handle_t rows_h, uint32_t row, uint32_t col, uint8_t *out_type) {
-    if (!out_type) return SLIME_DB_ERR_RANGE;
+static int rows_read_cell(slime_store_handle_t rows_h, uint32_t row, uint32_t col, owned_cell_t *out) {
     v1_rows_t *r = NULL;
     int rc = acquire_rows(rows_h, &r);
     if (rc != SLIME_DB_OK) return rc;
@@ -456,62 +329,49 @@ int slime_store_v1_rows_cell_type(slime_store_handle_t rows_h, uint32_t row, uin
         handle_release(rows_h);
         return SLIME_DB_ERR_RANGE;
     }
-    *out_type = r->rows[row][col].type;
+    *out = r->rows[row][col];
     handle_release(rows_h);
     return SLIME_DB_OK;
 }
 
+int slime_store_v1_rows_cell_type(slime_store_handle_t rows_h, uint32_t row, uint32_t col, uint8_t *out_type) {
+    if (!out_type) return SLIME_DB_ERR_RANGE;
+    owned_cell_t cell;
+    int rc = rows_read_cell(rows_h, row, col, &cell);
+    if (rc == SLIME_DB_OK) *out_type = cell.type;
+    return rc;
+}
+
 int slime_store_v1_rows_cell_i64(slime_store_handle_t rows_h, uint32_t row, uint32_t col, int64_t *out_val) {
     if (!out_val) return SLIME_DB_ERR_RANGE;
-    v1_rows_t *r = NULL;
-    int rc = acquire_rows(rows_h, &r);
+    owned_cell_t cell;
+    int rc = rows_read_cell(rows_h, row, col, &cell);
     if (rc != SLIME_DB_OK) return rc;
-    if (row >= r->row_count || col >= r->col_count || r->rows[row][col].type != SLIME_DB_VAL_I64) {
-        handle_release(rows_h);
-        return SLIME_DB_ERR_RANGE;
-    }
-    *out_val = r->rows[row][col].v.i64;
-    handle_release(rows_h);
+    if (cell.type != SLIME_DB_VAL_I64) return SLIME_DB_ERR_RANGE;
+    *out_val = cell.v.i64;
     return SLIME_DB_OK;
 }
 
 int slime_store_v1_rows_cell_f64(slime_store_handle_t rows_h, uint32_t row, uint32_t col, double *out_val) {
     if (!out_val) return SLIME_DB_ERR_RANGE;
-    v1_rows_t *r = NULL;
-    int rc = acquire_rows(rows_h, &r);
+    owned_cell_t cell;
+    int rc = rows_read_cell(rows_h, row, col, &cell);
     if (rc != SLIME_DB_OK) return rc;
-    if (row >= r->row_count || col >= r->col_count || r->rows[row][col].type != SLIME_DB_VAL_F64) {
-        handle_release(rows_h);
-        return SLIME_DB_ERR_RANGE;
-    }
-    *out_val = r->rows[row][col].v.f64;
-    handle_release(rows_h);
+    if (cell.type != SLIME_DB_VAL_F64) return SLIME_DB_ERR_RANGE;
+    *out_val = cell.v.f64;
     return SLIME_DB_OK;
 }
 
 int slime_store_v1_rows_cell_bytes(
-    slime_store_handle_t rows_h,
-    uint32_t row,
-    uint32_t col,
-    const uint8_t **out_ptr,
-    size_t *out_len
+    slime_store_handle_t rows_h, uint32_t row, uint32_t col, const uint8_t **out_ptr, size_t *out_len
 ) {
     if (!out_ptr || !out_len) return SLIME_DB_ERR_RANGE;
-    v1_rows_t *r = NULL;
-    int rc = acquire_rows(rows_h, &r);
+    owned_cell_t cell;
+    int rc = rows_read_cell(rows_h, row, col, &cell);
     if (rc != SLIME_DB_OK) return rc;
-    if (row >= r->row_count || col >= r->col_count) {
-        handle_release(rows_h);
-        return SLIME_DB_ERR_RANGE;
-    }
-    uint8_t t = r->rows[row][col].type;
-    if (t != SLIME_DB_VAL_TEXT && t != SLIME_DB_VAL_BLOB) {
-        handle_release(rows_h);
-        return SLIME_DB_ERR_RANGE;
-    }
-    *out_ptr = r->rows[row][col].v.bytes.ptr;
-    *out_len = r->rows[row][col].v.bytes.len;
-    handle_release(rows_h);
+    if (cell.type != SLIME_DB_VAL_TEXT && cell.type != SLIME_DB_VAL_BLOB) return SLIME_DB_ERR_RANGE;
+    *out_ptr = cell.v.bytes.ptr;
+    *out_len = cell.v.bytes.len;
     return SLIME_DB_OK;
 }
 
