@@ -723,6 +723,9 @@ impl<'a> MirLowerCtx<'a> {
                         (place, inner)
                     } else {
                         let view = bc.new_temp((**slice).clone(), span);
+                        if let Some(bits) = bc.func.place_narrow_shape(&self.module, &place).and_then(|s| s.as_bits()) {
+                            bc.func.narrow_views.insert(view, bits);
+                        }
                         activate(bc, Statement::Assign {
                             place: Place::local(view),
                             rvalue: Rvalue::Subslice {

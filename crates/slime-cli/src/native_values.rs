@@ -123,7 +123,7 @@ fn requires_conversion(
             .zip(&mir.structs[sid.index()].fields)
             .enumerate()
             .any(|(i, (field, storage))| {
-                let bits = mir.narrow_fields.get(&(*sid, i)).copied();
+                let bits = mir.field_narrow_shape(*sid, i).and_then(|s| s.as_bits());
                 requires_conversion(api, mir, &field.ty, &storage.ty, bits)
             }),
         (Abi::Tuple(parts), Type::Tuple(fields)) => parts
@@ -284,7 +284,7 @@ impl Conversion<'_> {
                 let mut offset = 0;
                 for (i, f) in self.api.structs[id.0].fields.iter().enumerate() {
                     let field = &self.mir.structs[sid.index()].fields[i];
-                    let bits = self.mir.narrow_fields.get(&(*sid, i)).copied();
+                    let bits = self.mir.field_narrow_shape(*sid, i).and_then(|s| s.as_bits());
                     let (size, align) =
                         slime_llvm::emit::storage_layout(self.mir, &field.ty, Target::Native, bits);
                     offset = align_up(offset, align);

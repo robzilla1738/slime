@@ -250,6 +250,9 @@ impl MirLowerCtx<'_> {
             _ => unreachable!("expected array or slice"),
         };
         let view = bc.new_temp(Type::Slice { elem: elem.clone(), mutable }, span);
+        if let Some(bits) = bc.func.place_narrow_shape(&self.module, &place).and_then(|s| s.as_bits()) {
+            bc.func.narrow_views.insert(view, bits);
+        }
         bc.emit(Statement::Assign {
             place: Place::local(view),
             rvalue: Rvalue::Subslice {
@@ -461,7 +464,7 @@ impl MirLowerCtx<'_> {
         let dst_local = bc.new_temp(Type::Slice { elem, mutable }, span);
         if is_utf8 {
             bc.func.narrow_views.insert(dst_local, 8);
-        } else if let Some(&bits) = bc.func.narrow_views.get(&source.local) {
+        } else if let Some(bits) = bc.func.place_narrow_shape(&self.module, &source).and_then(|s| s.as_bits()) {
             bc.func.narrow_views.insert(dst_local, bits);
         }
         let destination = Place::local(dst_local);
@@ -534,6 +537,9 @@ impl MirLowerCtx<'_> {
             let mut halves = Vec::with_capacity(2);
             for (start, end) in [(Operand::Const(ConstValue::U64(0)), at.clone()), (at, len)] {
                 let half = bc.new_temp(view.clone(), span);
+                if let Some(bits) = bc.func.place_narrow_shape(&self.module, &place).and_then(|s| s.as_bits()) {
+                    bc.func.narrow_views.insert(half, bits);
+                }
                 bc.emit(Statement::Assign {
                     place: Place::local(half),
                     rvalue: Rvalue::Subslice {

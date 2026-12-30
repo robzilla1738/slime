@@ -5,6 +5,7 @@
 use slime_diagnostics::Span;
 
 use crate::ast::*;
+use crate::forms::contracts::ContractClause;
 
 pub(crate) trait Relocate {
     fn shift(&mut self, delta: i64);
@@ -65,7 +66,8 @@ fields! {
     UseItem { alias, path, suffix }
     UseTree { alias, segments, suffix, span }
     CapabilityItem { name, items }
-    FnItem { name, generics, params, ret, from_clause, needs, where_clause, body }
+    FnItem { name, generics, params, ret, from_clause, needs, where_clause, contracts, body }
+    ContractClause { binder, expr, span; kind }
     FromClause { sources, span }
     Param { attrs, name, ty, from_clause, refinement, default, span; mode, is_self }
     NeedsClause { capabilities, span }

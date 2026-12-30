@@ -810,6 +810,7 @@ fn classify(f: &slime_mir::Function, module: Option<&Module>) -> Result<Body, &'
                         &field.ty,
                         &field.default_value,
                         m.narrow_fields.get(&(*id, i)),
+                        m.narrow_field_shapes.get(&(*id, i)),
                     )
                         .hash(&mut encoded);
                     pending.push(&field.ty);
@@ -825,6 +826,7 @@ fn classify(f: &slime_mir::Function, module: Option<&Module>) -> Result<Body, &'
                     &rows.name,
                     &rows.elem_ty,
                     rows.buffer.as_ref().map(|b| b.narrow_bits),
+                    m.narrow_buffer_shapes.get(id),
                 )
                     .hash(&mut encoded);
                 pending.push(&rows.elem_ty);

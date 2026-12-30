@@ -49,6 +49,7 @@ fn dummy_fn(name: &str, ret_ty: Type, stmts: Vec<Statement>, terminator: Termina
         gpu_stage: None,
         needs: slime_mir::CapabilitySet::new(),
         narrow_views: Default::default(),
+        narrow_local_shapes: Default::default(),
         call_cleanup: Default::default(),
         trap_cleanup: Default::default(),
         gpu_io: Vec::new(),

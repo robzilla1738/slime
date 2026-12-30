@@ -20,20 +20,72 @@ impl Emitter {
     /// Emits a full parsed Rust file, preserving inner docs, comments, and item ordering.
     pub fn emit_file(&mut self, file: &syn::File) {
         if let Some(first) = file.items.first() {
-            let first_line = item_start_line(first);
-            self.flush_comments_before(first_line, true);
-            if !self.out.is_empty() && !self.out.ends_with("\n\n") {
-                self.out.push('\n');
+            if self.only_items.is_none() {
+                let first_line = item_start_line(first);
+                self.flush_comments_before(first_line, true);
+                if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+                    self.out.push('\n');
+                }
             }
         }
+        if self.extra_root_mod {
+            self.out.push_str("pub mod _crate_root\n");
+            if !self.extra_root_reexports.is_empty() {
+                self.out.push_str(&format!(
+                    "pub use _crate_root.{{{}}}\n",
+                    self.extra_root_reexports.join(", ")
+                ));
+            }
+            self.out.push('\n');
+        }
+        let only_set = self.only_items.clone();
         for (idx, item) in file.items.iter().enumerate() {
+            if let Some(ref keep) = only_set {
+                if !keep.contains(&idx) {
+                    let line = item_start_line(item);
+                    let _ = self.comments.take_before(line, false);
+                    self.consume_item_doc_comments_silent(item);
+                    continue;
+                }
+                let line = item_start_line(item);
+                let _ = self.comments.take_before(line, false);
+                self.emit_item(item);
+                continue;
+            }
+            if self.skip_root_items.contains(&idx) {
+                let line = item_start_line(item);
+                let _ = self.comments.take_before(line, false);
+                self.consume_item_doc_comments_silent(item);
+                continue;
+            }
             if idx > 0 {
                 let line = item_start_line(item);
                 self.flush_comments_before(line, false);
             }
             self.emit_item(item);
         }
-        self.flush_eof_comments();
+        if only_set.is_none() {
+            self.flush_eof_comments();
+        }
+    }
+
+    fn consume_item_doc_comments_silent(&mut self, item: &Item) {
+        let attrs: &[Attribute] = match item {
+            Item::Enum(e) => &e.attrs,
+            Item::Struct(s) => &s.attrs,
+            Item::Type(t) => &t.attrs,
+            Item::Const(c) => &c.attrs,
+            Item::Impl(i) => &i.attrs,
+            _ => return,
+        };
+        for attr in attrs {
+            if attr.path().is_ident("doc") {
+                let mut iter = attr.to_token_stream().into_iter();
+                let start_line = iter.next().map_or(0, |t| t.span().start().line);
+                let end_line = iter.last().map_or(start_line, |t| t.span().end().line);
+                let _ = self.comments.skip_doc_in_range(start_line, end_line);
+            }
+        }
     }
 
     /// Emits one Rust top-level or nested item as readable Slime.
@@ -183,10 +235,65 @@ impl Emitter {
                 self.out.push_str(&format!("// rust import omitted: {line}\n"));
                 continue;
             }
-            self.write_indent();
-            self.emit_vis(&iu.vis);
-            self.out.push_str(&format!("use {line}\n"));
+            for rewritten in self.rewrite_crate_use(&line) {
+                self.write_indent();
+                self.emit_vis(&iu.vis);
+                self.out.push_str(&format!("use {rewritten}\n"));
+            }
         }
+    }
+
+    fn rewrite_crate_use(&self, line: &str) -> Vec<String> {
+        if self.crate_use_rewrites.is_empty() || !line.starts_with("crate.") {
+            return vec![line.to_owned()];
+        }
+        let rest = &line["crate.".len()..];
+        if let Some(inner) = rest.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            let mut unchanged = Vec::new();
+            let mut rewritten = Vec::new();
+            for part in inner.split(',') {
+                let p = part.trim();
+                let (sym, alias) = match p.split_once(" as ") {
+                    Some((s, a)) => (s.trim(), Some(a.trim())),
+                    None => (p, None),
+                };
+                if let Some(target) = self.crate_use_rewrites.get(sym) {
+                    if let Some(a) = alias {
+                        rewritten.push(format!("{target} as {a}"));
+                    } else {
+                        rewritten.push(target.clone());
+                    }
+                } else {
+                    unchanged.push(p.to_owned());
+                }
+            }
+            let mut out = Vec::new();
+            if !unchanged.is_empty() {
+                if unchanged.len() == 1 {
+                    out.push(format!("crate.{}", unchanged[0]));
+                } else {
+                    out.push(format!("crate.{{{}}}", unchanged.join(", ")));
+                }
+            }
+            out.extend(rewritten);
+            return out;
+        }
+        let (first_seg, tail) = match rest.split_once('.') {
+            Some((f, t)) => (f, Some(t)),
+            None => (rest, None),
+        };
+        let (sym, alias) = match first_seg.split_once(" as ") {
+            Some((s, a)) => (s.trim(), Some(a.trim())),
+            None => (first_seg.trim(), None),
+        };
+        if let Some(target) = self.crate_use_rewrites.get(sym) {
+            return match (tail, alias) {
+                (Some(t), _) => vec![format!("{target}.{t}")],
+                (None, Some(a)) => vec![format!("{target} as {a}")],
+                (None, None) => vec![target.clone()],
+            };
+        }
+        vec![line.to_owned()]
     }
 
     fn emit_mod(&mut self, im: &ItemMod) {
@@ -649,20 +756,23 @@ impl Emitter {
         self.begin_fn(qname.to_owned());
         self.push_type_scope();
         self.emit_non_test_cfg(&mf.attrs, line);
+        let prev_unsafe = self.in_unsafe;
         if mf.sig.unsafety.is_some() {
             let ob = obligation_for_unsafe_fn(&mf.sig, qname, &mut self.obligation_counter);
             self.emit_obligations(vec![ob]);
             self.flag("M_UNSAFE", line, "unsafe method converted to trusted obligation");
+            self.in_unsafe = true;
         }
         if mf.sig.asyncness.is_some() {
             self.flag("M_ASYNC", line, "async method requires Slime task/channel rewrite");
         }
         self.write_indent();
         self.emit_vis(&mf.vis);
-        let by_val_mut = self.emit_fn_sig(&mf.sig, true);
+        let prelude = self.emit_fn_sig(&mf.sig, true);
         self.out.push(' ');
-        self.emit_block_with_prelude(&mf.block, &by_val_mut);
+        self.emit_block_with_prelude(&mf.block, &prelude);
         self.out.push('\n');
+        self.in_unsafe = prev_unsafe;
         self.pop_type_scope();
         self.end_fn(qname.to_owned(), line, is_test);
     }
@@ -680,11 +790,13 @@ impl Emitter {
         self.begin_fn(qname.clone());
         self.push_type_scope();
 
+        let prev_unsafe = self.in_unsafe;
         self.emit_non_test_cfg(&func.attrs, line);
         if func.sig.unsafety.is_some() {
             let ob = obligation_for_unsafe_fn(&func.sig, &qname, &mut self.obligation_counter);
             self.emit_obligations(vec![ob]);
             self.flag("M_UNSAFE", line, "unsafe fn converted to trusted obligation");
+            self.in_unsafe = true;
         }
         if func.sig.asyncness.is_some() {
             self.flag("M_ASYNC", line, "async fn requires Slime task/channel rewrite");
@@ -705,6 +817,7 @@ impl Emitter {
             self.out.push_str(&format!("test \"{raw_name}\" "));
             self.emit_block(&func.block);
             self.out.push('\n');
+            self.in_unsafe = prev_unsafe;
             self.pop_type_scope();
             self.end_fn(qname, line, true);
             return;
@@ -712,10 +825,11 @@ impl Emitter {
 
         self.write_indent();
         self.emit_vis(&func.vis);
-        let by_val_mut = self.emit_fn_sig(&func.sig, true);
+        let prelude = self.emit_fn_sig(&func.sig, true);
         self.out.push(' ');
-        self.emit_block_with_prelude(&func.block, &by_val_mut);
+        self.emit_block_with_prelude(&func.block, &prelude);
         self.out.push('\n');
+        self.in_unsafe = prev_unsafe;
         self.pop_type_scope();
         self.end_fn(qname, line, self.in_test_context);
     }
@@ -730,7 +844,8 @@ impl Emitter {
             self.flag("M_VARIADIC", line, "C variadic parameters are not supported directly");
         }
         let mut params = Vec::new();
-        let mut by_val_mut = Vec::new();
+        let mut prelude = Vec::new();
+        let mut synth_idx = 0usize;
         for arg in &sig.inputs {
             match arg {
                 FnArg::Receiver(r) => {
@@ -744,20 +859,34 @@ impl Emitter {
                 }
                 FnArg::Typed(pt) => {
                     let mut is_local_mut = false;
-                    let pname = match pt.pat.as_ref() {
-                        Pat::Ident(pi) => {
-                            is_local_mut = pi.mutability.is_some();
-                            escape_ident(&pi.ident.to_string())
-                        }
-                        other => self.render_pat(other),
-                    };
                     let mapped = translate_type(&pt.ty, self_ty);
                     if let Some((code, msg)) = mapped.note {
                         self.flag(code, line, msg);
                     }
-                    if pname != "_" && !pname.contains('(') {
-                        self.bind_local_type(pname.clone(), mapped.text.clone());
-                    }
+                    let pname = match pt.pat.as_ref() {
+                        Pat::Ident(pi) if pi.ident != "_" => {
+                            is_local_mut = pi.mutability.is_some();
+                            let nm = escape_ident(&pi.ident.to_string());
+                            let depth = if self.in_unsafe {
+                                0
+                            } else {
+                                crate::emit_expr::safe_ref_depth_of_type(&pt.ty)
+                            };
+                            self.bind_local_info(nm.clone(), mapped.text.clone(), depth);
+                            nm
+                        }
+                        Pat::Wild(_) | Pat::Ident(_) => {
+                            synth_idx += 1;
+                            format!("_unused_{synth_idx}")
+                        }
+                        other => {
+                            synth_idx += 1;
+                            let tmp = format!("_arg_{synth_idx}");
+                            let pat_s = self.render_pat(other);
+                            prelude.push(format!("let {pat_s} = {tmp}"));
+                            tmp
+                        }
+                    };
                     let mode_prefix = match pt.ty.as_ref() {
                         syn::Type::Reference(tr) if tr.mutability.is_some() => "mut ",
                         syn::Type::Reference(_) => "",
@@ -765,8 +894,8 @@ impl Emitter {
                         _ => "",
                     };
                     // In Rust, `mut x: T` (by value) mutates a local copy, not the caller's binding.
-                    if is_local_mut && mode_prefix != "mut " && pname != "_" {
-                        by_val_mut.push(pname.clone());
+                    if is_local_mut && mode_prefix != "mut " && !pname.starts_with("_unused_") {
+                        prelude.push(format!("let mut {pname} = {pname}"));
                     }
                     params.push(format!("{mode_prefix}{pname}: {}", mapped.text));
                 }
@@ -794,7 +923,7 @@ impl Emitter {
         let wc = translate_where_clause(sig.generics.where_clause.as_ref(), self_ty);
         self.out
             .push_str(&format!("fn {fname}{gens}({}){ret_str}{wc}", params.join(", ")));
-        by_val_mut
+        prelude
     }
 
     fn emit_vis(&mut self, vis: &Visibility) {
@@ -825,13 +954,16 @@ impl Emitter {
                     if let syn::Expr::Lit(el) = &nv.value {
                         if let syn::Lit::Str(ls) = &el.lit {
                             let val = ls.value();
-                            self.write_indent();
-                            self.out.push_str("///");
-                            if !val.starts_with(' ') && !val.is_empty() {
-                                self.out.push(' ');
+                            for part in val.split('\n') {
+                                let part = part.strip_suffix('\r').unwrap_or(part);
+                                self.write_indent();
+                                self.out.push_str("///");
+                                if !part.starts_with(' ') && !part.is_empty() {
+                                    self.out.push(' ');
+                                }
+                                self.out.push_str(part);
+                                self.out.push('\n');
                             }
-                            self.out.push_str(&val);
-                            self.out.push('\n');
                             let mut iter = attr.to_token_stream().into_iter();
                             let start_line = iter.next().map_or(0, |t| t.span().start().line);
                             let end_line = iter.last().map_or(start_line, |t| t.span().end().line);

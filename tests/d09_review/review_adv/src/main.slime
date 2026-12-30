@@ -1,0 +1,574 @@
+//! Independent blind adversarial test driver for `packages/media` (D09).
+//! Zero edits to production code; exercises every public parser/decoder/encoder.
+
+use media.{
+    MediaFormat, MediaErrorKind, MediaError, MediaLimits,
+    ImageRgba, AudioPcm, sniff_format,
+}
+use media.deflate.{inflate_raw_limited, inflate_zlib_limited}
+use media.png.{probe_png, decode_png, encode_png_rgba}
+use media.jpeg.{probe_jpeg, decode_jpeg}
+use media.webp.{probe_webp, decode_webp, WebpKind}
+use media.avif.{probe_avif, decode_avif, parse_av1_obus}
+use media.svg.{render_svg}
+use media.opentype.{probe_font, shape_text, read_glyph_outline}
+use media.wav.{probe_wav, decode_wav, encode_wav_pcm16}
+use media.flac.{probe_flac, decode_flac}
+use media.mp3.{probe_mp3, decode_mp3}
+use media.opus.{probe_opus_ogg, decode_opus_ogg, parse_opus_packet}
+use media.video.{probe_mp4, probe_webm, probe_avi}
+
+fn err_kind_name(k: MediaErrorKind) -> str {
+    match k {
+        .Empty => "Empty",
+        .Truncated => "Truncated",
+        .InvalidMagic => "InvalidMagic",
+        .InvalidHeader => "InvalidHeader",
+        .InvalidData => "InvalidData",
+        .InvalidChecksum => "InvalidChecksum",
+        .InvalidDimensions => "InvalidDimensions",
+        .IntegerOverflow => "IntegerOverflow",
+        .LimitExceeded => "LimitExceeded",
+        .DecompressionBomb => "DecompressionBomb",
+        .DepthExceeded => "DepthExceeded",
+        .UnsupportedFeature => "UnsupportedFeature",
+        .UnsupportedCodec => "UnsupportedCodec",
+        .SecurityViolation => "SecurityViolation",
+    }
+}
+
+fn fmt_name(f: MediaFormat) -> str {
+    match f {
+        .Unknown => "Unknown",
+        .Png => "Png",
+        .Jpeg => "Jpeg",
+        .Webp => "Webp",
+        .Avif => "Avif",
+        .Svg => "Svg",
+        .OpenType => "OpenType",
+        .Wav => "Wav",
+        .Flac => "Flac",
+        .Mp3 => "Mp3",
+        .OpusOgg => "OpusOgg",
+        .Mp4 => "Mp4",
+        .Webm => "Webm",
+        .Avi => "Avi",
+    }
+}
+
+fn webp_kind_name(k: WebpKind) -> str {
+    match k {
+        .LossyVp8 => "LossyVp8",
+        .LosslessVp8L => "LosslessVp8L",
+        .Extended => "Extended",
+    }
+}
+
+fn push_i64(mut s: String, v: i64) {
+    if v < 0i64 {
+        s.push_str("-")
+        if v == -9223372036854775807i64 - 1i64 {
+            s.push_str("9223372036854775808")
+        } else {
+            s.push_u64_dec((0i64 - v).to_u64())
+        }
+    } else {
+        s.push_u64_dec(v.to_u64())
+    }
+}
+
+fn print_err(e: MediaError) -> i32 uses { Console } {
+    let mut s = String.from("ERR ")
+    s.push_str(err_kind_name(e.kind))
+    s.push_str(" off=")
+    s.push_u64_dec(e.offset.to_u64())
+    s.push_str(" code=")
+    s.push_u64_dec(e.code.to_u64())
+    println(s.as_str())
+    1i32
+}
+
+fn write_all(path: str, data: [u8]) -> bool uses { Fs } {
+    match Fs.open(path, 14u32) {
+        Ok(f) => {
+            let mut mf = f
+            let mut off = 0usize
+            let mut ok = true
+            while off < data.len() && ok {
+                match mf.write(data[off..data.len()]) {
+                    Ok(0usize) => { ok = false }
+                    Ok(n) => { off += n }
+                    Err(_) => { ok = false }
+                }
+            }
+            if ok {
+                match mf.sync() { Ok(_) => {}, Err(_) => { ok = false } }
+            }
+            let _ = mf.close()
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+fn parse_u64_s(s: str) -> u64 {
+    let b = s.as_bytes()
+    let mut acc = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch >= 48u8 && ch <= 57u8 {
+            acc = acc * 10u64 + (ch - 48u8).to_u64()
+        }
+        i += 1usize
+    }
+    acc
+}
+
+fn write_f32_le_bytes(mut out: Vec<u8>, v: f32) {
+    let bits = v.to_bits()
+    out.push((bits & 0xffu32).to_u8())
+    out.push(((bits >> 8u32) & 0xffu32).to_u8())
+    out.push(((bits >> 16u32) & 0xffu32).to_u8())
+    out.push(((bits >> 24u32) & 0xffu32).to_u8())
+}
+
+fn dump_img(img: ImageRgba, out_path: str) -> i32 uses { Console, Fs } {
+    if out_path != "" {
+        if !write_all(out_path, img.pixels.as_slice()) {
+            Console.eprintln("write failed")
+            return 3i32
+        }
+    }
+    let mut s = String.from("OK img ")
+    s.push_u64_dec(img.width.to_u64())
+    s.push_str("x")
+    s.push_u64_dec(img.height.to_u64())
+    s.push_str(" bytes=")
+    s.push_u64_dec(img.pixels.len().to_u64())
+    println(s.as_str())
+    0i32
+}
+
+fn dump_pcm(pcm: AudioPcm, out_path: str) -> i32 uses { Console, Fs } {
+    if out_path != "" {
+        let mut raw: Vec<u8> = Vec.with_capacity(pcm.samples.len() * 4usize)
+        let mut i = 0usize
+        while i < pcm.samples.len() {
+            write_f32_le_bytes(mut raw, pcm.samples[i])
+            i += 1usize
+        }
+        if !write_all(out_path, raw.as_slice()) {
+            Console.eprintln("write failed")
+            return 3i32
+        }
+    }
+    let mut s = String.from("OK pcm sr=")
+    s.push_u64_dec(pcm.sample_rate.to_u64())
+    s.push_str(" ch=")
+    s.push_u64_dec(pcm.channels.to_u64())
+    s.push_str(" bps=")
+    s.push_u64_dec(pcm.bits_per_sample.to_u64())
+    s.push_str(" frames=")
+    s.push_u64_dec(pcm.frames)
+    s.push_str(" samples=")
+    s.push_u64_dec(pcm.samples.len().to_u64())
+    println(s.as_str())
+    0i32
+}
+
+fn read_file(path: str) -> Option<Vec<u8>> uses { Fs, Console } {
+    match Fs.read_bytes(path) {
+        Ok(b) => Some(b),
+        Err(_) => {
+            Console.eprintln("cannot read input file")
+            None
+        }
+    }
+}
+
+fn run_main() -> i32 uses { Process, Console, Fs } {
+    if Process.arg_count() < 2u32 {
+        Console.eprintln("usage: media-review-adv <cmd> [args...]")
+        return 2i32
+    }
+    let cmd = Process.arg(1u32)
+    let lim = MediaLimits.strict_default()
+
+    // Direct in-memory API attacks (no file needed).
+    if cmd == "wav-encode-overflow" {
+        let max_u64 = 0u64.wrapping_sub(1u64)
+        let pcm = AudioPcm {
+            sample_rate: 44100u32,
+            channels: 2u32,
+            bits_per_sample: 16u32,
+            frames: max_u64,
+            samples: Vec.new(),
+        }
+        return match encode_wav_pcm16(pcm) {
+            Ok(_) => { println("OK unexpected"); 0i32 }
+            Err(e) => print_err(e),
+        }
+    }
+
+    if Process.arg_count() < 3u32 {
+        Console.eprintln("missing path")
+        return 2i32
+    }
+    let path = Process.arg(2u32)
+    let Some(data) = read_file(path.as_str()) else { return 3i32 }
+    let out_path = if Process.arg_count() >= 4u32 { Process.arg(3u32) } else { String.from("") }
+
+    if cmd == "sniff" {
+        println(fmt_name(sniff_format(data.as_slice())))
+        return 0i32
+    }
+    if cmd == "inflate-raw" {
+        let a3 = if Process.arg_count() >= 4u32 { Process.arg(3u32) } else { String.from("") }
+        let a4 = if Process.arg_count() >= 5u32 { Process.arg(4u32) } else { String.from("") }
+        let max_out = if Process.arg_count() >= 4u32 { parse_u64_s(a3.as_str()).to_usize() } else { lim.max_output_bytes }
+        let ratio = if Process.arg_count() >= 5u32 { parse_u64_s(a4.as_str()) } else { lim.max_compression_ratio }
+        return match inflate_raw_limited(data.as_slice(), max_out, ratio) {
+            Ok(out) => {
+                let mut s = String.from("OK inflate len=")
+                s.push_u64_dec(out.len().to_u64())
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "inflate-zlib" {
+        let a3 = if Process.arg_count() >= 4u32 { Process.arg(3u32) } else { String.from("") }
+        let a4 = if Process.arg_count() >= 5u32 { Process.arg(4u32) } else { String.from("") }
+        let max_out = if Process.arg_count() >= 4u32 { parse_u64_s(a3.as_str()).to_usize() } else { lim.max_output_bytes }
+        let ratio = if Process.arg_count() >= 5u32 { parse_u64_s(a4.as_str()) } else { lim.max_compression_ratio }
+        return match inflate_zlib_limited(data.as_slice(), max_out, ratio) {
+            Ok(out) => {
+                let mut s = String.from("OK inflate len=")
+                s.push_u64_dec(out.len().to_u64())
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "png-probe" {
+        return match probe_png(data.as_slice(), lim) {
+            Ok(info) => {
+                let mut s = String.from("OK png ")
+                s.push_u64_dec(info.width.to_u64()); s.push_str("x"); s.push_u64_dec(info.height.to_u64())
+                s.push_str(" bd="); s.push_u64_dec(info.bit_depth.to_u64())
+                s.push_str(" ct="); s.push_u64_dec(info.color_type.to_u64())
+                s.push_str(" il="); s.push_u64_dec(info.interlace.to_u64())
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "png-decode" {
+        return match decode_png(data.as_slice(), lim) {
+            Ok(img) => dump_img(img, out_path.as_str()),
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "png-encode-raw" {
+        let a3 = Process.arg(3u32)
+        let a4 = Process.arg(4u32)
+        let w = parse_u64_s(a3.as_str()).to_u32()
+        let h = parse_u64_s(a4.as_str()).to_u32()
+        let dst = Process.arg(5u32)
+        let img = ImageRgba { width: w, height: h, pixels: data }
+        return match encode_png_rgba(img) {
+            Ok(bytes) => {
+                if !write_all(dst.as_str(), bytes.as_slice()) { return 3i32 }
+                let mut s = String.from("OK png-enc len="); s.push_u64_dec(bytes.len().to_u64()); println(s.as_str()); 0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "jpeg-probe" {
+        return match probe_jpeg(data.as_slice(), lim) {
+            Ok(info) => {
+                let mut s = String.from("OK jpeg ")
+                s.push_u64_dec(info.width.to_u64()); s.push_str("x"); s.push_u64_dec(info.height.to_u64())
+                s.push_str(" p="); s.push_u64_dec(info.precision.to_u64())
+                s.push_str(" c="); s.push_u64_dec(info.components.to_u64())
+                s.push_str(" sof="); s.push_u64_dec(info.sof_marker.to_u64())
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "jpeg-decode" {
+        return match decode_jpeg(data.as_slice(), lim) {
+            Ok(img) => dump_img(img, out_path.as_str()),
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "webp-probe" {
+        return match probe_webp(data.as_slice(), lim) {
+            Ok(info) => {
+                let mut s = String.from("OK webp ")
+                s.push_str(webp_kind_name(info.kind))
+                s.push_str(" "); s.push_u64_dec(info.width.to_u64()); s.push_str("x"); s.push_u64_dec(info.height.to_u64())
+                s.push_str(" alpha="); s.push_u64_dec(if info.has_alpha { 1u64 } else { 0u64 })
+                s.push_str(" anim="); s.push_u64_dec(if info.has_animation { 1u64 } else { 0u64 })
+                s.push_str(" frames="); s.push_u64_dec(info.frame_count.to_u64())
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "webp-decode" {
+        return match decode_webp(data.as_slice(), lim) {
+            Ok(img) => dump_img(img, out_path.as_str()),
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "avif-probe" {
+        return match probe_avif(data.as_slice(), lim) {
+            Ok(info) => {
+                let mut s = String.from("OK avif ")
+                s.push_u64_dec(info.width.to_u64()); s.push_str("x"); s.push_u64_dec(info.height.to_u64())
+                s.push_str(" obus="); s.push_u64_dec(info.obu_count.to_u64())
+                s.push_str(" seq="); s.push_u64_dec(if info.has_sequence_header { 1u64 } else { 0u64 })
+                s.push_str(" off="); s.push_u64_dec(info.item_offset.to_u64())
+                s.push_str(" len="); s.push_u64_dec(info.item_length.to_u64())
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "avif-decode" {
+        return match decode_avif(data.as_slice(), lim) {
+            Ok(img) => dump_img(img, out_path.as_str()),
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "av1-obus" {
+        return match parse_av1_obus(data.as_slice(), lim) {
+            Ok(obus) => {
+                let mut s = String.from("OK obus count="); s.push_u64_dec(obus.len().to_u64()); println(s.as_str()); 0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "svg-render" {
+        let txt = match str.from_utf8(data.as_slice()) {
+            Ok(t) => t,
+            Err(_) => { println("ERR InvalidUtf8"); return 1i32 }
+        }
+        return match render_svg(txt.as_str(), lim) {
+            Ok(img) => dump_img(img, out_path.as_str()),
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "font-probe" {
+        return match probe_font(data.as_slice(), lim) {
+            Ok(m) => {
+                let mut s = String.from("OK font upem=")
+                s.push_u64_dec(m.units_per_em.to_u64())
+                s.push_str(" ng="); s.push_u64_dec(m.num_glyphs.to_u64())
+                s.push_str(" hm="); s.push_u64_dec(m.num_hmetrics.to_u64())
+                s.push_str(" loc="); push_i64(mut s, m.index_to_loc_format.to_i64())
+                s.push_str(" glyf="); s.push_u64_dec(if m.has_glyf { 1u64 } else { 0u64 })
+                s.push_str(" kern="); s.push_u64_dec(if m.has_kern { 1u64 } else { 0u64 })
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "font-shape" {
+        let text = if Process.arg_count() >= 4u32 { Process.arg(3u32) } else { String.from("AV") }
+        return match shape_text(data.as_slice(), text.as_str(), lim) {
+            Ok(gs) => {
+                let mut s = String.from("OK shape n=")
+                s.push_u64_dec(gs.len().to_u64())
+                let mut i = 0usize
+                while i < gs.len() && i < 16usize {
+                    s.push_str(" ["); s.push_u64_dec(gs[i].glyph_id.to_u64())
+                    s.push_str(","); push_i64(mut s, gs[i].x_advance.to_i64()); s.push_str("]")
+                    i += 1usize
+                }
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "font-outline" {
+        let a3 = if Process.arg_count() >= 4u32 { Process.arg(3u32) } else { String.from("0") }
+        let gid = parse_u64_s(a3.as_str()).to_u16()
+        return match read_glyph_outline(data.as_slice(), gid, lim) {
+            Ok(o) => {
+                let mut s = String.from("OK outline pts=")
+                s.push_u64_dec(o.points.len().to_u64())
+                s.push_str(" contours=")
+                s.push_u64_dec(o.contour_ends.len().to_u64())
+                if o.points.len() > 0usize {
+                    s.push_str(" p0=(")
+                    push_i64(mut s, o.points[0usize].x.to_i64())
+                    s.push_str(",")
+                    push_i64(mut s, o.points[0usize].y.to_i64())
+                    s.push_str(")")
+                }
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "wav-probe" {
+        return match probe_wav(data.as_slice(), lim) {
+            Ok(info) => {
+                let mut s = String.from("OK wav fmt=")
+                s.push_u64_dec(info.audio_format.to_u64())
+                s.push_str(" ch="); s.push_u64_dec(info.channels.to_u64())
+                s.push_str(" sr="); s.push_u64_dec(info.sample_rate.to_u64())
+                s.push_str(" bps="); s.push_u64_dec(info.bits_per_sample.to_u64())
+                s.push_str(" frames="); s.push_u64_dec(info.frames)
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "wav-decode" {
+        return match decode_wav(data.as_slice(), lim) {
+            Ok(pcm) => dump_pcm(pcm, out_path.as_str()),
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "flac-probe" {
+        return match probe_flac(data.as_slice(), lim) {
+            Ok(info) => {
+                let mut s = String.from("OK flac sr=")
+                s.push_u64_dec(info.sample_rate.to_u64())
+                s.push_str(" ch="); s.push_u64_dec(info.channels.to_u64())
+                s.push_str(" bps="); s.push_u64_dec(info.bits_per_sample.to_u64())
+                s.push_str(" total="); s.push_u64_dec(info.total_samples)
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "flac-decode" {
+        return match decode_flac(data.as_slice(), lim) {
+            Ok(pcm) => dump_pcm(pcm, out_path.as_str()),
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "mp3-probe" {
+        return match probe_mp3(data.as_slice(), lim) {
+            Ok(info) => {
+                let mut s = String.from("OK mp3 v=")
+                s.push_u64_dec(info.version.to_u64())
+                s.push_str(" l="); s.push_u64_dec(info.layer.to_u64())
+                s.push_str(" sr="); s.push_u64_dec(info.sample_rate.to_u64())
+                s.push_str(" ch="); s.push_u64_dec(info.channels.to_u64())
+                s.push_str(" br="); s.push_u64_dec(info.bitrate_kbps.to_u64())
+                s.push_str(" frames="); s.push_u64_dec(info.frame_count.to_u64())
+                s.push_str(" xing="); s.push_u64_dec(if info.has_xing { 1u64 } else { 0u64 })
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "mp3-decode" {
+        return match decode_mp3(data.as_slice(), lim) {
+            Ok(pcm) => dump_pcm(pcm, out_path.as_str()),
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "opus-probe" {
+        return match probe_opus_ogg(data.as_slice(), lim) {
+            Ok(info) => {
+                let mut s = String.from("OK opus ch=")
+                s.push_u64_dec(info.head.channels.to_u64())
+                s.push_str(" pages="); s.push_u64_dec(info.page_count.to_u64())
+                s.push_str(" pkts="); s.push_u64_dec(info.packet_count.to_u64())
+                s.push_str(" tags="); s.push_u64_dec(if info.has_opus_tags { 1u64 } else { 0u64 })
+                s.push_str(" gran="); s.push_u64_dec(info.last_granule)
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "opus-decode" {
+        return match decode_opus_ogg(data.as_slice(), lim) {
+            Ok(pcm) => dump_pcm(pcm, out_path.as_str()),
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "opus-pkt" {
+        return match parse_opus_packet(data.as_slice(), 0usize) {
+            Ok(info) => {
+                let mut s = String.from("OK opuspkt code=")
+                s.push_u64_dec(info.code.to_u64())
+                s.push_str(" fc="); s.push_u64_dec(info.frame_count.to_u64())
+                s.push_str(" vbr="); s.push_u64_dec(if info.is_vbr { 1u64 } else { 0u64 })
+                s.push_str(" pad="); s.push_u64_dec(if info.has_padding { 1u64 } else { 0u64 })
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "mp4-probe" {
+        return match probe_mp4(data.as_slice(), lim) {
+            Ok(info) => {
+                let mut s = String.from("OK mp4 ")
+                s.push_u64_dec(info.width.to_u64()); s.push_str("x"); s.push_u64_dec(info.height.to_u64())
+                s.push_str(" tracks="); s.push_u64_dec(info.track_count.to_u64())
+                s.push_str(" samples="); s.push_u64_dec(info.sample_count)
+                s.push_str(" dur_ms="); s.push_u64_dec(info.duration_ms)
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "webm-probe" {
+        return match probe_webm(data.as_slice(), lim) {
+            Ok(info) => {
+                let mut s = String.from("OK webm ")
+                s.push_u64_dec(info.width.to_u64()); s.push_str("x"); s.push_u64_dec(info.height.to_u64())
+                s.push_str(" tracks="); s.push_u64_dec(info.track_count.to_u64())
+                s.push_str(" clusters="); s.push_u64_dec(info.cluster_count.to_u64())
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    if cmd == "avi-probe" {
+        return match probe_avi(data.as_slice(), lim) {
+            Ok(info) => {
+                let mut s = String.from("OK avi ")
+                s.push_u64_dec(info.width.to_u64()); s.push_str("x"); s.push_u64_dec(info.height.to_u64())
+                s.push_str(" tracks="); s.push_u64_dec(info.track_count.to_u64())
+                s.push_str(" frames="); s.push_u64_dec(info.sample_count)
+                s.push_str(" dur_ms="); s.push_u64_dec(info.duration_ms)
+                println(s.as_str())
+                0i32
+            }
+            Err(e) => print_err(e),
+        }
+    }
+    Console.eprintln("unknown cmd")
+    2i32
+}
+
+pub fn main() uses { Process, Console, Fs } {
+    let rc = run_main()
+    if rc != 0i32 { Process.exit(rc) }
+}

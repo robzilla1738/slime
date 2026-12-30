@@ -460,7 +460,7 @@ pub fn translate_expr_path(path: &Path, self_ty_name: Option<&str>) -> (String, 
         if idx == 0 && name == "self" && segs.len() > 1 {
             continue;
         }
-        if idx == 0 && matches!(name.as_str(), "std" | "core" | "alloc") {
+        if idx == 0 && segs.len() > 1 && matches!(name.as_str(), "std" | "core" | "alloc") {
             continue;
         }
         let escaped = if name == "Self" {

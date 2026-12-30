@@ -1,5 +1,9 @@
-//! Explore complete, serial task dispatch orders of a verified VM candidate.
+//! Explore complete, serial task dispatch orders of a verified VM candidate,
+//! plus offline decision replay (`offline`) and bounded partial-order reduction (`por`).
 //! The normal order is the reference execution and never earns a second pass.
+pub mod offline;
+pub mod por;
+
 use slime_mir::TrapCode;
 use slime_vm::{TaskSchedule, Value, Vm, VmError};
 use std::fmt::Write;
