@@ -348,7 +348,22 @@
    "agent": "l07-builder",
    "branch": "v0.1.0/work/L07-close-the-value-and-numerics-model",
    "since": "2026-12-30T06:40:13Z",
-   "until": "2026-12-30T18:40:13Z"
+   "until": "2026-12-30T18:43:25Z",
+   "writes": [
+    "crates/slime-cranelift/src/numeric/ops.rs",
+    "crates/slime-cranelift/src/numeric/rt.rs",
+    "crates/slime-llvm/src/facts/layout.rs",
+    "crates/slime-llvm/src/ops/arith.rs",
+    "crates/slime-llvm/src/wasm_math",
+    "crates/slime-lower/src/numeric",
+    "crates/slime-lower/src/numeric.rs",
+    "crates/slime-math",
+    "crates/slime-mir/src/passes/verify",
+    "crates/slime-mir/src/semantics.rs",
+    "crates/slime-mir/src/verify.rs",
+    "crates/slime-vm/src/numeric/ops.rs",
+    "docs/spec/01-grammar-and-types.md"
+   ]
   }
  },
  "held": {},
