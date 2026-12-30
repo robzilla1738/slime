@@ -1,12 +1,7 @@
 #if defined(_WIN32) && defined(_MSC_VER)
 #include "slime_win32.h"
 #endif
-/*
- * Generic C11 grant-enforced Db capability bridge wrapping `slime_store_v1_*`.
- * Ambient database access is DENIED by default unless `SLIME_GRANT_DB` matches
- * the requested database path (exact canonical file, `:memory:`, or granted dir).
- * Zero Fs, Net, TLS, or Shop/Order dependencies.
- */
+/* C11 grant-enforced Db bridge wrapping `slime_store_v1_*` (SLIME_GRANT_DB). */
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
 #elif defined(__linux__)
@@ -96,7 +91,9 @@ static int db_path_granted(const char *req) {
 }
 
 #ifdef SLIME_STORE_RECORDING
+extern _Atomic uint8_t slime_record_enabled;
 extern void slime_runtime_record_attach_db(uint64_t conn);
+extern void slime_runtime_record_tls_flush(void);
 #endif
 #ifdef SLIME_STORE_FAULT_INJECT
 #include <stdatomic.h>
@@ -140,6 +137,9 @@ static int db_blk_run(void *ptr) {
         case 4: j->rc = slime_store_v1_commit(j->h_in); break;
         default: j->rc = slime_store_v1_rollback(j->h_in); break;
     }
+#ifdef SLIME_STORE_RECORDING
+    if (atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) slime_runtime_record_tls_flush();
+#endif
     return 0;
 }
 

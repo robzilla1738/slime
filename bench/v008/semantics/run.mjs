@@ -357,7 +357,7 @@ for (const backend of ["vm", "jit"]) {
 }
 host("host/ffi", "native", "libc", 65);
 host("host/ffi", "vm", "libc", /^error: vm error: unresolved extern "c" symbol `toupper`$/);
-host("host/ffi", "jit", "libc", /^error: cranelift error: extern "c" symbol `toupper` requires a shared library path for Cranelift JIT$/);
+host("host/ffi", "jit", "libc", /^error: cranelift error: E_JIT_SHARED_LIBRARY: extern "c" symbol `toupper` requires a shared library path for Cranelift JIT$/);
 for (const key of ["file","ffi"]) {
   const name = "host/" + key;
   const build = join(out, key);
