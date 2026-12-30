@@ -77,7 +77,7 @@ fn verify_cut_image(
             orders.insert(k.clone(), v.clone());
         }
     }
-    let matched = valid_snapshots.iter().any(|s| *s == orders);
+    let matched = valid_snapshots.contains(&orders);
     assert!(
         matched,
         "{label}: HALF-WRITE or LOST-WRITE detected! seq={} orders={orders:?}",

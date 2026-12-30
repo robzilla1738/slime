@@ -546,9 +546,7 @@ struct v1_tx {
     bool prestate_incomplete;
     bool reconcile, untracked_write, saw_pragma_write;
     bool versions_valid;
-    uint64_t user_version;
-    uint64_t intent_schema;
-    uint64_t intent_user;
+    uint64_t user_version, intent_schema;
     size_t change_bytes;
 #endif
 };
@@ -1984,7 +1982,7 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
     const char *reason = "commit_snapshot_version_unavailable";
     if (err == SLIME_DB_OK) {
         tx->intent_schema = schema_ver;
-        tx->intent_user = user_ver;
+        tx->user_version = user_ver;
         reserve_snapshot(conn, batch, conn->queries.commit_hint);
         rc = write_commit_batch(conn, tx, batch, schema_ver, user_ver);
         if (rc == SQLITE_OK) conn->queries.commit_hint = batch->len;
@@ -3814,7 +3812,6 @@ int slime_store_v1_begin_immediate(slime_store_handle_t conn_h, uint64_t deadlin
                SLIME_DB_OK, SQLITE_OK, 0u, false, schema_ver, 0ULL, 0ULL, "begin_immediate", NULL, 0u);
 #ifdef SLIME_STORE_RECORDING
     tx->intent_schema = schema_ver;
-    tx->intent_user = 0ULL;
     if (conn->queries.delta_enabled && !conn->record_full()) begin_delta(conn, tx);
     if (schema_rc == SLIME_DB_OK && conn->recorder_cb && conn->queries.delta_enabled &&
         !(conn->record_full && conn->record_full()) &&
@@ -3890,7 +3887,7 @@ int slime_store_v1_commit(slime_store_handle_t tx_h) {
     byte_buf_t commit_snap = {0};
     capture_tx_commit_snapshot(conn, tx, &commit_snap);
     emit_event(conn, SLIME_STORE_EV_TX_COMMIT_INTENT, SLIME_DB_OP_COMMIT, tx_h, 0ULL,
-               SLIME_DB_OK, SQLITE_OK, 0u, false, tx->intent_schema, tx->intent_user, changes,
+               SLIME_DB_OK, SQLITE_OK, 0u, false, tx->intent_schema, tx->user_version, changes,
                "commit_intent", commit_snap.data, commit_snap.len);
     release_snapshot(conn, &commit_snap);
 #endif

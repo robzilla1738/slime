@@ -628,7 +628,7 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
     const char *reason = "commit_snapshot_version_unavailable";
     if (err == SLIME_DB_OK) {
         tx->intent_schema = schema_ver;
-        tx->intent_user = user_ver;
+        tx->user_version = user_ver;
         reserve_snapshot(conn, batch, conn->queries.commit_hint);
         rc = write_commit_batch(conn, tx, batch, schema_ver, user_ver);
         if (rc == SQLITE_OK) conn->queries.commit_hint = batch->len;

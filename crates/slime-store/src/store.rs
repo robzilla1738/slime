@@ -63,6 +63,9 @@ struct SnapEntry {
 /// Raw `(key, value)` entry pair returned by [`Store::scan_table`].
 pub type KeyValue = (Vec<u8>, Vec<u8>);
 
+/// Committed idempotency receipt `(payload_hash, wal_seq, response)`.
+pub type IdempotencyRecord = ([u8; 32], u64, Vec<u8>);
+
 /// Summary statistics returned from [`Store::stats`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoreStats {
@@ -365,7 +368,7 @@ impl<F: StoreFs> Store<F> {
     }
 
     /// Looks up a previously committed idempotency receipt `(payload_hash, wal_seq, response)`.
-    pub fn lookup_idempotency(&self, key: &[u8]) -> Result<Option<([u8; 32], u64, Vec<u8>)>, StoreError> {
+    pub fn lookup_idempotency(&self, key: &[u8]) -> Result<Option<IdempotencyRecord>, StoreError> {
         match self.get(IDEMPOTENCY_TABLE, key)? {
             None => Ok(None),
             Some(bytes) => decode_idempotency_row(&bytes).map(Some),

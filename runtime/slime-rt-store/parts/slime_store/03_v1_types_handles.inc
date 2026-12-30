@@ -131,9 +131,7 @@ struct v1_tx {
     bool prestate_incomplete;
     bool reconcile, untracked_write, saw_pragma_write;
     bool versions_valid;
-    uint64_t user_version;
-    uint64_t intent_schema;
-    uint64_t intent_user;
+    uint64_t user_version, intent_schema;
     size_t change_bytes;
 #endif
 };

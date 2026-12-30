@@ -31,7 +31,7 @@ pub use pool::{StoreLease, StorePool};
 pub use sql_check::{
     check_sql, parse_create_table, CheckedQuery, QueryKind, ResultColumn, SqlCheckError,
 };
-pub use store::{CommitOutcome, IdempotencyOutcome, Store, StoreStats, Tx};
+pub use store::{CommitOutcome, IdempotencyOutcome, IdempotencyRecord, Store, StoreStats, Tx};
 pub use wal::{
     decode_wal_frame, encode_wal_frame, MemStoreFs, OsStoreFs, StoreError, StoreFs, WalOp,
     WAL_FRAME_MAGIC,
