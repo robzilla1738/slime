@@ -649,6 +649,24 @@
     "runtime/slime-rt-web/slime_host.mjs"
    ]
   },
+  "S08": {
+   "agent": "s08-builder",
+   "branch": "v0.1.0/work/S08-make-a-second-machine-a-normal-target",
+   "commit": "69793739a228a616035679089595186751c26e57",
+   "evidence": "docs/v0.1.0/evidence/orders/S08/README.md",
+   "returned": "PR #161 (69793739) returned with 8 live-reproduced defects on Linux x86-64: (1) P0 fragile timeout string match (detail.contains('timed out')/'WouldBlock') breaks Linux EAGAIN ('os error 11'), aborting healthy 120ms RPCs at 50ms, causing serve_connection to cancel live RPCs at 100ms (failed s08_distributed_rpc::three_process_sigkill and blind storm/crash tests), and ignoring io_timeout until deadline where 'timed out' matches; (2) P0 verify_and_replay_offline fails open (ExactMatch) on 6 attacks (missing worker leaf log, deleted HandlerDecision, empty OwnershipTransfer.replay_input, conflicting parent_span_id, conflicting WalCommit digests, mismatched ClientRecv result_digest); (3) P1 IdempotencyStore compaction cutoff bypassed by client_created_ms==0; (4) P1 failed handler permanently burns/persists ownership epoch without rollback; (5) P1 OwnershipLedger/OwnershipToken saturating_add(1) allows epoch=u64::MAX reuse/double-spend; (6) P1 RpcV2Client accepts mismatched server_version.major and spoofed Ok request_id==0; (7) P2 VersionedMessage::decode accepts duplicate TLV tags; (8) P2 dispatch_stream ignores pre-cancelled token on empty streams.",
+   "since": "2026-12-30T19:25:14Z",
+   "submitted": "2026-12-30T19:41:04Z",
+   "until": "2026-12-31T07:49:07Z",
+   "writes": [
+    "crates/slime-net/src/rpc",
+    "crates/slime-net/src/rpc.rs",
+    "crates/slime-net/tests/s08_distributed_rpc.rs",
+    "crates/slime-replay/tests/s08_w05_split_order.rs",
+    "docs/v0.1.0/evidence/orders/S08",
+    "packages/rpc"
+   ]
+  },
   "X07": {
    "agent": "x07-builder",
    "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
@@ -940,22 +958,6 @@
   }
  },
  "review": {
-  "S08": {
-   "agent": "s08-builder",
-   "branch": "v0.1.0/work/S08-make-a-second-machine-a-normal-target",
-   "commit": "69793739a228a616035679089595186751c26e57",
-   "evidence": "docs/v0.1.0/evidence/orders/S08/README.md",
-   "since": "2026-12-30T19:25:14Z",
-   "submitted": "2026-12-30T19:41:04Z",
-   "writes": [
-    "crates/slime-net/src/rpc",
-    "crates/slime-net/src/rpc.rs",
-    "crates/slime-net/tests/s08_distributed_rpc.rs",
-    "crates/slime-replay/tests/s08_w05_split_order.rs",
-    "docs/v0.1.0/evidence/orders/S08",
-    "packages/rpc"
-   ]
-  },
   "W06": {
    "agent": "w06-builder",
    "branch": "v0.1.0/work/W06-keep-secrets-out-of-recordings",
