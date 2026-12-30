@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use slime_gpu::{
-    validate_gpu_module, BackendLimits, GpuAddressSpace, GpuBarrier, GpuBinaryOp, GpuBuiltin,
-    GpuError, GpuExpr, GpuFuncId, GpuFunction, GpuGlobalId, GpuIoBinding, GpuLiteral, GpuMathFn,
-    GpuModule, GpuPlace, GpuPlaceProj, GpuPlaceRoot, GpuScalar, GpuStage, GpuStmt, GpuStructId,
-    GpuType, GpuUnaryOp, GpuVecSize,
+    validate_gpu_module_structural, BackendLimits, GpuAddressSpace, GpuBarrier, GpuBinaryOp,
+    GpuBuiltin, GpuError, GpuExpr, GpuFuncId, GpuFunction, GpuGlobalId, GpuIoBinding, GpuLiteral,
+    GpuMathFn, GpuModule, GpuPlace, GpuPlaceProj, GpuPlaceRoot, GpuScalar, GpuStage, GpuStmt,
+    GpuStructId, GpuType, GpuUnaryOp, GpuVecSize,
 };
 
 /// Errors reported by the deterministic `@gpu` shader oracle.
@@ -244,9 +244,9 @@ impl OracleValue {
         match ty {
             GpuType::Unit | GpuType::Texture(_) | GpuType::Sampler { .. } => Self::Unit,
             GpuType::Scalar(GpuScalar::Bool) => Self::Bool(false),
-            GpuType::Scalar(GpuScalar::I32) => Self::I32(0),
-            GpuType::Scalar(GpuScalar::U32) => Self::U32(0),
-            GpuType::Scalar(GpuScalar::F32) => Self::F32(0.0),
+            GpuType::Scalar(GpuScalar::I32) | GpuType::Atomic(GpuScalar::I32) => Self::I32(0),
+            GpuType::Scalar(GpuScalar::U32) | GpuType::Atomic(GpuScalar::U32) | GpuType::Atomic(GpuScalar::Bool) => Self::U32(0),
+            GpuType::Scalar(GpuScalar::F16) | GpuType::Scalar(GpuScalar::F32) | GpuType::Atomic(GpuScalar::F16) | GpuType::Atomic(GpuScalar::F32) => Self::F32(0.0),
             GpuType::Vector { size, scalar } => {
                 let n = size.count() as usize;
                 Self::Vec {
