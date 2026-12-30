@@ -22,7 +22,8 @@ use audio_graph.clamp_f32
 use audio_graph.compile_graph
 use audio_graph.empty_graph_desc
 use audio_graph.init_graph_state
-use audio_graph.step_graph_frame
+use audio_graph.is_finite_f32
+use audio_graph.step_graph_frame_at_sr
 
 pub const TWO_PI: f32 = 6.283185307179586f32
 
@@ -201,11 +202,11 @@ pub fn dsp_event(mut state: DspState, cmd: DspCmd, sample_rate: f32) {
         48000.0f32
     }
     if cmd.kind == 0u32 {
-        if cmd.key > 127u32 {
+        if cmd.key > 127u32 || !is_finite_f32(cmd.velocity) {
             return
         }
         let vel = clamp_f32(cmd.velocity, 0.0f32, 1.0f32)
-        if vel <= 0.0f32 {
+        if !(vel > 0.0f32) {
             return
         }
         let mut slot = 0usize
@@ -268,8 +269,10 @@ pub fn dsp_process(
 ) {
     let sr = if sample_rate >= 8000.0f32 && sample_rate <= 192000.0f32 {
         sample_rate
-    } else {
+    } else if state.sample_rate >= 8000.0f32 && state.sample_rate <= 192000.0f32 {
         state.sample_rate
+    } else {
+        48000.0f32
     }
     let dt = 1.0f32 / sr
     let gain = clamp_f32(params.gain, 0.0f32, 1.0f32)
@@ -298,7 +301,7 @@ pub fn dsp_process(
                 state.voices[v].phase = if next_p >= 1.0f32 { next_p - 1.0f32 } else { next_p }
             }
         }
-        step_graph_frame(state.graph, mut state.graph_state, gparams, 0.0f32, 0.0f32, mix * 0.25f32)
+        step_graph_frame_at_sr(state.graph, mut state.graph_state, gparams, sr, 0.0f32, 0.0f32, mix * 0.25f32)
         left[i] = state.graph_state.out_l
         right[i] = state.graph_state.out_r
     }
@@ -325,4 +328,33 @@ test "synth graph compiles, stays silent when idle, and renders 440 Hz tone" {
         if a > peak { peak = a }
     }
     assert peak > 0.05f32 && peak <= 1.0f32
+}
+
+test "synth rejects non-finite velocity and honors live sample rate" {
+    let mut st = dsp_init(48000.0f32)
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    dsp_event(mut st, DspCmd { kind: 0u32, channel: 0u32, key: 69u32, velocity: nan }, 48000.0f32)
+    dsp_event(mut st, DspCmd { kind: 0u32, channel: 0u32, key: 69u32, velocity: inf }, 48000.0f32)
+    let mut l = [0.0f32; 128]
+    let mut r = [0.0f32; 128]
+    dsp_process(mut st, dsp_default_params(), 48000.0f32, mut l, mut r)
+    assert l[0usize] == 0.0f32 && r[0usize] == 0.0f32
+
+    let mut st2 = dsp_init(48000.0f32)
+    let mut p = dsp_default_params()
+    p.cutoff = 0.96f32
+    p.delay_ms = 2.0f32
+    p.delay_mix = 1.0f32
+    dsp_event(mut st2, DspCmd { kind: 0u32, channel: 0u32, key: 69u32, velocity: 1.0f32 }, 96000.0f32)
+    let mut wet_l = [0.0f32; 256]
+    let mut wet_r = [0.0f32; 256]
+    dsp_process(mut st2, p, 96000.0f32, mut wet_l, mut wet_r)
+    let mut first_wet = 0usize
+    for i in 0usize..256usize {
+        if first_wet == 0usize && abs(wet_l[i]) > 1e-4f32 {
+            first_wet = i
+        }
+    }
+    assert first_wet >= 188usize && first_wet <= 200usize
 }

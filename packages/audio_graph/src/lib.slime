@@ -11,8 +11,8 @@ pub const MAX_GRAPH_NODES: usize = 16usize
 pub const MAX_GRAPH_EDGES: usize = 24usize
 pub const MAX_BIQUADS: usize = 4usize
 pub const MAX_DELAYS: usize = 2usize
-pub const DELAY_BUF_LEN: usize = 512usize
-pub const DELAY_BUF_MASK: usize = 511usize
+pub const DELAY_BUF_LEN: usize = 2048usize
+pub const DELAY_BUF_MASK: usize = 2047usize
 pub const NO_SRC: u32 = 0xFFFFFFFFu32
 pub const NO_PARAM: u32 = 0xFFFFFFFFu32
 
@@ -101,26 +101,39 @@ pub struct BiquadCache {
 pub struct GraphState {
     pub values: [f32; 16],
     pub biquads: [BiquadCache; 4],
-    pub delay_0: [f32; 512],
-    pub delay_1: [f32; 512],
+    pub delay_0: [f32; 2048],
+    pub delay_1: [f32; 2048],
     pub delay_head: [u32; 2],
     pub out_l: f32,
     pub out_r: f32,
 }
 
 @realtime
+pub fn is_finite_f32(x: f32) -> bool {
+    x == x && (x - x) == 0.0f32
+}
+
+@realtime
 pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
-    if x < lo { lo } else if x > hi { hi } else { x }
+    if !is_finite_f32(x) {
+        if lo > 0.0f32 { lo } else if hi < 0.0f32 { hi } else { 0.0f32 }
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
 }
 
 @realtime
 pub fn flush_denormal(x: f32) -> f32 {
-    if abs(x) < 1e-20f32 { 0.0f32 } else { x }
+    if !is_finite_f32(x) || abs(x) < 1e-20f32 { 0.0f32 } else { x }
 }
 
 @realtime
 pub fn sanitize_sample(x: f32) -> f32 {
-    if x != x {
+    if !is_finite_f32(x) {
         return 0.0f32
     }
     flush_denormal(clamp_f32(x, -1.0f32, 1.0f32))
@@ -199,8 +212,8 @@ pub fn init_graph_state(sample_rate: f32) -> GraphState {
     GraphState {
         values: [0.0f32; 16],
         biquads: [init_bq; 4],
-        delay_0: [0.0f32; 512],
-        delay_1: [0.0f32; 512],
+        delay_0: [0.0f32; 2048],
+        delay_1: [0.0f32; 2048],
         delay_head: [0u32; 2],
         out_l: 0.0f32,
         out_r: 0.0f32,
@@ -361,21 +374,33 @@ fn read_src(values: [f32; 16], src: u32) -> f32 {
 }
 
 @realtime
-fn step_biquad(mut cache: BiquadCache, sr: f32, cutoff_norm: f32, q_raw: f32, x: f32) -> f32 {
-    let fc = norm_to_cutoff_hz(cutoff_norm, sr)
+fn step_biquad(mut cache: BiquadCache, sr_raw: f32, cutoff_norm: f32, q_raw: f32, x_raw: f32) -> f32 {
+    let sr = if sr_raw >= 8000.0f32 && sr_raw <= 192000.0f32 { sr_raw } else { 48000.0f32 }
+    let fc = norm_to_cutoff_hz(clamp_f32(cutoff_norm, 0.0f32, 1.0f32), sr)
     let q = clamp_f32(q_raw, 0.1f32, 12.0f32)
-    if abs(fc - cache.last_cutoff) > 0.01f32 || abs(q - cache.last_q) > 0.0005f32 || abs(sr - cache.last_sr) > 0.5f32 {
+    let x = if is_finite_f32(x_raw) { x_raw } else { 0.0f32 }
+    let stale_cache = !is_finite_f32(cache.last_cutoff) || !is_finite_f32(cache.last_q) || !is_finite_f32(cache.last_sr)
+    if stale_cache || abs(fc - cache.last_cutoff) > 0.01f32 || abs(q - cache.last_q) > 0.0005f32 || abs(sr - cache.last_sr) > 0.5f32 {
         let mut next = Biquad.lowpass(sr, fc, q)
-        next.x1 = cache.filter.x1
-        next.x2 = cache.filter.x2
-        next.y1 = cache.filter.y1
-        next.y2 = cache.filter.y2
+        if is_finite_f32(cache.filter.x1) && is_finite_f32(cache.filter.x2) && is_finite_f32(cache.filter.y1) && is_finite_f32(cache.filter.y2) {
+            next.x1 = cache.filter.x1
+            next.x2 = cache.filter.x2
+            next.y1 = cache.filter.y1
+            next.y2 = cache.filter.y2
+        }
         cache.filter = next
         cache.last_cutoff = fc
         cache.last_q = q
         cache.last_sr = sr
     }
     let y = cache.filter.step(x)
+    if !is_finite_f32(y) || !is_finite_f32(cache.filter.x1) || !is_finite_f32(cache.filter.x2) || !is_finite_f32(cache.filter.y1) || !is_finite_f32(cache.filter.y2) {
+        cache.filter.x1 = 0.0f32
+        cache.filter.x2 = 0.0f32
+        cache.filter.y1 = 0.0f32
+        cache.filter.y2 = 0.0f32
+        return 0.0f32
+    }
     cache.filter.x1 = flush_denormal(cache.filter.x1)
     cache.filter.x2 = flush_denormal(cache.filter.x2)
     cache.filter.y1 = flush_denormal(cache.filter.y1)
@@ -384,25 +409,45 @@ fn step_biquad(mut cache: BiquadCache, sr: f32, cutoff_norm: f32, q_raw: f32, x:
 }
 
 @realtime
-fn step_saturator(x: f32, drive_raw: f32) -> f32 {
-    let drive = clamp_f32(drive_raw, 0.5f32, 3.5f32)
-    let driven = clamp_f32(x * drive, -2.0f32, 2.0f32)
-    if abs(driven) <= 0.85f32 && drive <= 1.01f32 {
-        driven
+fn soft_limit_c1(u: f32) -> f32 {
+    let ax = abs(u)
+    if ax <= 0.85f32 {
+        u
     } else {
-        soft_clip(driven)
+        let d = ax - 0.85f32
+        let mag = 0.85f32 + 0.15f32 * d / (0.15f32 + d)
+        if u < 0.0f32 { -mag } else { mag }
     }
 }
 
 @realtime
-fn step_delay_0(mut state: GraphState, sr: f32, x: f32, delay_ms: f32, fb_raw: f32) -> f32 {
+fn step_saturator(x_raw: f32, drive_raw: f32) -> f32 {
+    let x = if is_finite_f32(x_raw) { x_raw } else { 0.0f32 }
+    let drive = clamp_f32(drive_raw, 0.5f32, 3.5f32)
+    let driven = x * drive
+    let clean = soft_limit_c1(driven)
+    let blend = clamp_f32((drive - 1.0f32) * 0.5f32, 0.0f32, 1.0f32)
+    if blend <= 0.0f32 {
+        clean
+    } else {
+        let warm = soft_clip(clamp_f32(driven, -1.5f32, 1.5f32))
+        clean * (1.0f32 - blend) + warm * blend
+    }
+}
+
+@realtime
+fn step_delay_0(mut state: GraphState, sr_raw: f32, x_raw: f32, delay_ms: f32, fb_raw: f32) -> f32 {
+    let sr = if sr_raw >= 8000.0f32 && sr_raw <= 192000.0f32 { sr_raw } else { 48000.0f32 }
+    let x = if is_finite_f32(x_raw) { x_raw } else { 0.0f32 }
     let max_tap = (DELAY_BUF_LEN - 1usize).to_f32()
-    let tap_f = clamp_f32(delay_ms * 0.001f32 * sr, 0.0f32, max_tap)
+    let tap_f = clamp_f32(clamp_f32(delay_ms, 0.0f32, 100.0f32) * 0.001f32 * sr, 0.0f32, max_tap)
     let tap = tap_f.to_u32().to_usize()
+    let head = state.delay_head[0usize].to_usize() & DELAY_BUF_MASK
     if tap == 0usize {
+        state.delay_0[head] = 0.0f32
+        state.delay_head[0usize] = ((head + 1usize) & DELAY_BUF_MASK).to_u32()
         return x
     }
-    let head = state.delay_head[0usize].to_usize() & DELAY_BUF_MASK
     let ridx = (head + DELAY_BUF_LEN - tap) & DELAY_BUF_MASK
     let delayed = flush_denormal(state.delay_0[ridx])
     let fb = clamp_f32(fb_raw, 0.0f32, 0.85f32)
@@ -413,14 +458,18 @@ fn step_delay_0(mut state: GraphState, sr: f32, x: f32, delay_ms: f32, fb_raw: f
 }
 
 @realtime
-fn step_delay_1(mut state: GraphState, sr: f32, x: f32, delay_ms: f32, fb_raw: f32) -> f32 {
+fn step_delay_1(mut state: GraphState, sr_raw: f32, x_raw: f32, delay_ms: f32, fb_raw: f32) -> f32 {
+    let sr = if sr_raw >= 8000.0f32 && sr_raw <= 192000.0f32 { sr_raw } else { 48000.0f32 }
+    let x = if is_finite_f32(x_raw) { x_raw } else { 0.0f32 }
     let max_tap = (DELAY_BUF_LEN - 1usize).to_f32()
-    let tap_f = clamp_f32(delay_ms * 0.001f32 * sr, 0.0f32, max_tap)
+    let tap_f = clamp_f32(clamp_f32(delay_ms, 0.0f32, 100.0f32) * 0.001f32 * sr, 0.0f32, max_tap)
     let tap = tap_f.to_u32().to_usize()
+    let head = state.delay_head[1usize].to_usize() & DELAY_BUF_MASK
     if tap == 0usize {
+        state.delay_1[head] = 0.0f32
+        state.delay_head[1usize] = ((head + 1usize) & DELAY_BUF_MASK).to_u32()
         return x
     }
-    let head = state.delay_head[1usize].to_usize() & DELAY_BUF_MASK
     let ridx = (head + DELAY_BUF_LEN - tap) & DELAY_BUF_MASK
     let delayed = flush_denormal(state.delay_1[ridx])
     let fb = clamp_f32(fb_raw, 0.0f32, 0.85f32)
@@ -430,22 +479,32 @@ fn step_delay_1(mut state: GraphState, sr: f32, x: f32, delay_ms: f32, fb_raw: f
     delayed
 }
 
-/// Executes one stereo frame through a pre-compiled DSP graph (`@realtime`).
+/// Executes one stereo frame through a pre-compiled DSP graph using a live `sample_rate`.
 @realtime
-pub fn step_graph_frame(
+pub fn step_graph_frame_at_sr(
     graph: CompiledGraph,
     mut state: GraphState,
     params: [f32; 8],
-    in_l: f32,
-    in_r: f32,
-    osc_sig: f32,
+    sample_rate: f32,
+    in_l_raw: f32,
+    in_r_raw: f32,
+    osc_raw: f32,
 ) {
     if graph.error_code != ERR_NONE {
         state.out_l = 0.0f32
         state.out_r = 0.0f32
         return
     }
-    let sr = graph.sample_rate
+    let sr = if sample_rate >= 8000.0f32 && sample_rate <= 192000.0f32 {
+        sample_rate
+    } else if graph.sample_rate >= 8000.0f32 && graph.sample_rate <= 192000.0f32 {
+        graph.sample_rate
+    } else {
+        48000.0f32
+    }
+    let in_l = if is_finite_f32(in_l_raw) { in_l_raw } else { 0.0f32 }
+    let in_r = if is_finite_f32(in_r_raw) { in_r_raw } else { 0.0f32 }
+    let osc_sig = if is_finite_f32(osc_raw) { osc_raw } else { 0.0f32 }
     let n = if graph.step_count.to_usize() <= MAX_GRAPH_NODES {
         graph.step_count.to_usize()
     } else {
@@ -454,6 +513,9 @@ pub fn step_graph_frame(
     for i in 0usize..n {
         let st = graph.steps[i]
         let dst = st.node_idx.to_usize()
+        if dst >= MAX_GRAPH_NODES {
+            continue
+        }
         let a = read_src(state.values, st.src0)
         let b = read_src(state.values, st.src1)
         let p = read_param(params, st.param_slot, st.value)
@@ -490,6 +552,19 @@ pub fn step_graph_frame(
     }
     state.out_l = sanitize_sample(read_src(state.values, graph.out_l_node))
     state.out_r = sanitize_sample(read_src(state.values, graph.out_r_node))
+}
+
+/// Executes one stereo frame through a pre-compiled DSP graph (`@realtime`).
+@realtime
+pub fn step_graph_frame(
+    graph: CompiledGraph,
+    mut state: GraphState,
+    params: [f32; 8],
+    in_l: f32,
+    in_r: f32,
+    osc_sig: f32,
+) {
+    step_graph_frame_at_sr(graph, mut state, params, graph.sample_rate, in_l, in_r, osc_sig)
 }
 
 test "compile_graph rejects cycles, duplicate ports, and invalid configs" {
@@ -563,4 +638,80 @@ test "compiled stereo effect graph handles silence, impulse echo, and filter att
         if i >= 44usize && i <= 56usize && a > echo_peak { echo_peak = a }
     }
     assert early_peak > 0.1f32 && echo_peak > 0.1f32
+}
+
+test "nan/inf recovery, saturator continuity, live sample rate, 10ms delay at 96k, and OOB node_idx guard" {
+    let mut g = empty_graph_desc()
+    g.node_count = 6u32
+    g.nodes[0usize] = GraphNodeDesc { kind: NODE_INPUT_L, param_slot: NO_PARAM, aux_param_slot: NO_PARAM, value: 0.0f32, aux: 0.0f32 }
+    g.nodes[1usize] = GraphNodeDesc { kind: NODE_BIQUAD_LP, param_slot: 0u32, aux_param_slot: 1u32, value: 0.9f32, aux: 0.707f32 }
+    g.nodes[2usize] = GraphNodeDesc { kind: NODE_SATURATOR, param_slot: 2u32, aux_param_slot: NO_PARAM, value: 1.0f32, aux: 0.0f32 }
+    g.nodes[3usize] = GraphNodeDesc { kind: NODE_DELAY, param_slot: 3u32, aux_param_slot: NO_PARAM, value: 2.0f32, aux: 0.0f32 }
+    g.nodes[4usize] = GraphNodeDesc { kind: NODE_OUTPUT_L, param_slot: NO_PARAM, aux_param_slot: NO_PARAM, value: 0.0f32, aux: 0.0f32 }
+    g.nodes[5usize] = GraphNodeDesc { kind: NODE_OUTPUT_R, param_slot: NO_PARAM, aux_param_slot: NO_PARAM, value: 0.0f32, aux: 0.0f32 }
+    g.edge_count = 5u32
+    g.edges[0usize] = GraphEdgeDesc { from_node: 0u32, to_node: 1u32, to_port: 0u32 }
+    g.edges[1usize] = GraphEdgeDesc { from_node: 1u32, to_node: 2u32, to_port: 0u32 }
+    g.edges[2usize] = GraphEdgeDesc { from_node: 2u32, to_node: 3u32, to_port: 0u32 }
+    g.edges[3usize] = GraphEdgeDesc { from_node: 3u32, to_node: 4u32, to_port: 0u32 }
+    g.edges[4usize] = GraphEdgeDesc { from_node: 3u32, to_node: 5u32, to_port: 0u32 }
+
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    let compiled = compile_graph(g, 48000.0f32)
+    assert compiled.error_code == ERR_NONE
+
+    // 1. Single NaN/Inf input + NaN params recover to exact silence (no DC rail).
+    let mut st = init_graph_state(48000.0f32)
+    let p_ok = [0.85f32, 0.707f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let p_nan = [nan, nan, nan, nan, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    step_graph_frame_at_sr(compiled, mut st, p_nan, nan, nan, inf, nan)
+    step_graph_frame_at_sr(compiled, mut st, p_ok, 48000.0f32, inf, 0.0f32, 0.0f32)
+    for _ in 0usize..256usize {
+        step_graph_frame_at_sr(compiled, mut st, p_ok, 48000.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    assert is_finite_f32(st.out_l) && abs(st.out_l) < 1e-6f32
+    assert is_finite_f32(st.biquads[0usize].filter.y1) && is_finite_f32(st.biquads[0usize].last_cutoff)
+
+    // 2. Saturator continuity across drive=1.01 and amplitude=0.85 (0.8 * 0.02 = 0.016 gain delta).
+    assert abs(step_saturator(0.8f32, 1.009f32) - step_saturator(0.8f32, 1.011f32)) < 0.003f32
+    assert abs(step_saturator(0.8f32, 1.00f32) - step_saturator(0.8f32, 1.02f32)) < 0.02f32
+    assert abs(step_saturator(0.849f32, 1.0f32) - step_saturator(0.851f32, 1.0f32)) < 0.005f32
+    assert abs(step_saturator(10.0f32, 3.0f32)) <= 1.0f32
+
+    // 3. 10 ms delay at 96 kHz lands at ~960 samples, and live SR override works (48k init -> 96k process).
+    let mut st96 = init_graph_state(48000.0f32)
+    let p_96 = [0.95f32, 0.707f32, 1.0f32, 10.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let mut echo_idx = 0usize
+    let mut echo_peak = 0.0f32
+    for i in 0usize..1024usize {
+        let x = if i == 0usize { 1.0f32 } else { 0.0f32 }
+        step_graph_frame_at_sr(compiled, mut st96, p_96, 96000.0f32, x, x, 0.0f32)
+        if i >= 900usize && abs(st96.out_l) > echo_peak {
+            echo_peak = abs(st96.out_l)
+            echo_idx = i
+        }
+    }
+    assert echo_peak > 0.1f32 && echo_idx >= 956usize && echo_idx <= 964usize
+
+    // 4. Delay tap == 0 advances ring and flushes old impulse.
+    let mut st_d = init_graph_state(48000.0f32)
+    let p_d2 = [0.95f32, 0.707f32, 1.0f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let p_d0 = [0.95f32, 0.707f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    step_graph_frame_at_sr(compiled, mut st_d, p_d2, 48000.0f32, 1.0f32, 1.0f32, 0.0f32)
+    for _ in 0usize..128usize {
+        step_graph_frame_at_sr(compiled, mut st_d, p_d0, 48000.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let mut stale = 0.0f32
+    for _ in 0usize..128usize {
+        step_graph_frame_at_sr(compiled, mut st_d, p_d2, 48000.0f32, 0.0f32, 0.0f32, 0.0f32)
+        if abs(st_d.out_l) > stale { stale = abs(st_d.out_l) }
+    }
+    assert stale < 1e-4f32
+
+    // 5. Out-of-bounds crafted node_idx is safely skipped.
+    let mut bad = compiled
+    bad.steps[0usize].node_idx = 99u32
+    step_graph_frame_at_sr(bad, mut st_d, p_ok, 48000.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert is_finite_f32(st_d.out_l)
 }

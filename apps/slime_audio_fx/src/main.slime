@@ -22,7 +22,8 @@ use audio_graph.clamp_f32
 use audio_graph.compile_graph
 use audio_graph.empty_graph_desc
 use audio_graph.init_graph_state
-use audio_graph.step_graph_frame
+use audio_graph.is_finite_f32
+use audio_graph.step_graph_frame_at_sr
 
 @copy
 pub struct DspParams {
@@ -145,7 +146,13 @@ pub fn dsp_process(
     mut out_left: [f32],
     mut out_right: [f32],
 ) {
-    let _sr = sample_rate
+    let sr = if sample_rate >= 8000.0f32 && sample_rate <= 192000.0f32 {
+        sample_rate
+    } else if state.sample_rate >= 8000.0f32 && state.sample_rate <= 192000.0f32 {
+        state.sample_rate
+    } else {
+        48000.0f32
+    }
     let gparams = [
         clamp_f32(params.cutoff, 0.04f32, 0.99f32),
         clamp_f32(params.resonance, 0.1f32, 6.0f32),
@@ -160,7 +167,7 @@ pub fn dsp_process(
     let n_out = if out_left.len() < out_right.len() { out_left.len() } else { out_right.len() }
     let frames = if n_in < n_out { n_in } else { n_out }
     for i in 0usize..frames {
-        step_graph_frame(state.graph, mut state.graph_state, gparams, in_left[i], in_right[i], 0.0f32)
+        step_graph_frame_at_sr(state.graph, mut state.graph_state, gparams, sr, in_left[i], in_right[i], 0.0f32)
         out_left[i] = state.graph_state.out_l
         out_right[i] = state.graph_state.out_r
     }
@@ -191,4 +198,43 @@ test "stereo effect preserves silence and produces bounded impulse echo" {
         if a > echo_l { echo_l = a }
     }
     assert echo_l > 0.05f32
+}
+
+test "effect recovers from NaN/Inf and honors live 96 kHz sample rate and 10 ms delay" {
+    let mut st = dsp_init(48000.0f32)
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    let mut bad_l = [0.0f32; 128]
+    bad_l[0usize] = nan
+    bad_l[1usize] = inf
+    let zero = [0.0f32; 128]
+    let mut out_l = [0.0f32; 128]
+    let mut out_r = [0.0f32; 128]
+    let mut p = dsp_default_params()
+    p.delay_mix = 0.0f32
+    dsp_process(mut st, p, 48000.0f32, bad_l, zero, mut out_l, mut out_r)
+    for _ in 0usize..3usize {
+        dsp_process(mut st, p, 48000.0f32, zero, zero, mut out_l, mut out_r)
+    }
+    assert is_finite_f32(out_l[127usize]) && abs(out_l[127usize]) < 1e-6f32
+
+    let mut st96 = dsp_init(48000.0f32)
+    p.cutoff = 0.95f32
+    p.delay_ms = 10.0f32
+    p.delay_mix = 1.0f32
+    let mut imp = [0.0f32; 1024]
+    imp[0usize] = 1.0f32
+    let z1k = [0.0f32; 1024]
+    let mut ol = [0.0f32; 1024]
+    let mut or_ = [0.0f32; 1024]
+    dsp_process(mut st96, p, 96000.0f32, imp, z1k, mut ol, mut or_)
+    let mut idx = 0usize
+    let mut peak = 0.0f32
+    for i in 900usize..1024usize {
+        if abs(ol[i]) > peak {
+            peak = abs(ol[i])
+            idx = i
+        }
+    }
+    assert peak > 0.1f32 && idx >= 956usize && idx <= 964usize
 }

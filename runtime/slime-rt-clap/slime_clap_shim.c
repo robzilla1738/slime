@@ -625,11 +625,7 @@ static const clap_plugin_state_t g_ext_state = {
 /* ---- Optional slime.hotswap extension ---- */
 static bool CLAP_ABI ext_hotswap_swap(const clap_plugin_t *plugin, const slime_dsp_vtable_t *next_vtable) {
     SlimeClapPlugin *p = (SlimeClapPlugin *)plugin->plugin_data;
-#if SLIME_CLAP_HAS_AUDIO_INPUTS
-    if (!p || !next_vtable || !next_vtable->process_fx) return false;
-#else
-    if (!p || !next_vtable || !next_vtable->process) return false;
-#endif
+    if (!p || !next_vtable || !(SLIME_CLAP_HAS_AUDIO_INPUTS ? next_vtable->process_fx != NULL : next_vtable->process != NULL)) return false;
     const slime_dsp_vtable_t *prev = atomic_exchange_explicit(&p->active_vtable, next_vtable, memory_order_seq_cst);
     /* Wait for any in-flight audio callback that observed `prev` to exit. */
     uint64_t seen = atomic_load_explicit(&p->rt_seq, memory_order_seq_cst);
@@ -791,8 +787,7 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *plugin, 
     }
     uint32_t frames = process->frames_count;
     bool has_out = (frames > 0u && process->audio_outputs_count > 0u && process->audio_outputs != NULL);
-    const float *in_left = NULL;
-    const float *in_right = NULL;
+    const float *in_left = NULL, *in_right = NULL;
     float *left = NULL;
     float *right = NULL;
     clap_audio_buffer_t *out = NULL;
@@ -810,9 +805,7 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *plugin, 
             return CLAP_PROCESS_ERROR;
         }
 #if SLIME_CLAP_HAS_AUDIO_INPUTS
-        if (process->audio_inputs_count < 1u || !process->audio_inputs || process->audio_inputs[0].channel_count < 2u || !process->audio_inputs[0].data32 || !process->audio_inputs[0].data32[0] || !process->audio_inputs[0].data32[1]) {
-            return CLAP_PROCESS_ERROR;
-        }
+        if (process->audio_inputs_count < 1u || !process->audio_inputs || process->audio_inputs[0].channel_count < 2u || !process->audio_inputs[0].data32 || !process->audio_inputs[0].data32[0] || !process->audio_inputs[0].data32[1]) return CLAP_PROCESS_ERROR;
         in_left = process->audio_inputs[0].data32[0];
         in_right = process->audio_inputs[0].data32[1];
 #endif
@@ -844,6 +837,11 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *plugin, 
         return CLAP_PROCESS_CONTINUE;
     }
 
+#if SLIME_CLAP_HAS_AUDIO_INPUTS
+#define SLIME_CALL_PROCESS(vt, p, il, ir, l, r, c, n) (vt)->process_fx((p)->state, (p)->eff_params, (p)->sample_rate, (il) + (c), (ir) + (c), (l) + (c), (r) + (c), (n))
+#else
+#define SLIME_CALL_PROCESS(vt, p, il, ir, l, r, c, n) ((void)(il), (void)(ir), (vt)->process((p)->state, (p)->eff_params, (p)->sample_rate, (l) + (c), (r) + (c), (n)))
+#endif
     uint32_t cursor = 0u;
     for (uint32_t i = 0u; i < ev_count; i++) {
         const clap_event_header_t *hdr = in_ev->get(in_ev, i);
@@ -851,23 +849,13 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *plugin, 
         uint32_t ev_time = hdr->time;
         if (ev_time > frames) ev_time = frames;
         if (ev_time > cursor) {
-#if SLIME_CLAP_HAS_AUDIO_INPUTS
-            vt->process_fx(p->state, p->eff_params, p->sample_rate, in_left + cursor, in_right + cursor, left + cursor, right + cursor, ev_time - cursor);
-#else
-            vt->process(p->state, p->eff_params, p->sample_rate, left + cursor, right + cursor, ev_time - cursor);
-#endif
+            SLIME_CALL_PROCESS(vt, p, in_left, in_right, left, right, cursor, ev_time - cursor);
             cursor = ev_time;
         }
         slime_apply_event(p, vt, hdr);
     }
-    if (cursor < frames) {
-#if SLIME_CLAP_HAS_AUDIO_INPUTS
-        vt->process_fx(p->state, p->eff_params, p->sample_rate, in_left + cursor, in_right + cursor, left + cursor, right + cursor, frames - cursor);
-#else
-        vt->process(p->state, p->eff_params, p->sample_rate, left + cursor, right + cursor, frames - cursor);
-#endif
-    }
-    (void)in_left; (void)in_right;
+    if (cursor < frames) SLIME_CALL_PROCESS(vt, p, in_left, in_right, left, right, cursor, frames - cursor);
+#undef SLIME_CALL_PROCESS
 
     atomic_store_explicit(&p->rt_epoch, vt->epoch, memory_order_release);
     atomic_store_explicit(&p->rt_seq, seq + 2u, memory_order_release);
