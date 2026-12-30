@@ -626,7 +626,7 @@
    "agent": "d08-builder",
    "branch": "v0.1.0/work/D08-stop-and-restart-like-a-good-citizen",
    "since": "2026-12-30T13:22:23Z",
-   "until": "2026-12-31T03:47:39Z",
+   "until": "2026-12-31T03:50:13Z",
    "writes": [
     ".github/workflows/d08-windows-lifecycle.yml",
     "apps/order_service/slime_native/d08_signal_matrix.py",
@@ -643,6 +643,7 @@
     "runtime/contracts/run_sanitizers.py",
     "runtime/slime-rt-io/lifecycle",
     "runtime/slime-rt-io/parts/slime_net_v1/02_grant_rules_hooks.inc",
+    "runtime/slime-rt-io/parts/slime_net_v1/03_lifecycle_limits.inc",
     "runtime/slime-rt-io/parts/slime_net_v1/06_wait_reactor.inc",
     "runtime/slime-rt-io/slime_cap_process.c",
     "runtime/slime-rt-io/slime_io_v1.h",
