@@ -1,0 +1,7 @@
+prove
+case.slimerun
+--source
+fixed.slime
+--expect
+u32:0
+--json

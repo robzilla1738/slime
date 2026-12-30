@@ -1,0 +1,264 @@
+//! Loop, task, capability binding, return, break and assert expression parsing.
+
+use crate::forms::prelude::*;
+
+impl<'a> Parser<'a> {
+    pub(crate) fn parse_for_expr(&mut self) -> Expr {
+        let start = self.bump().span; // `for`
+        let mut binders = Vec::new();
+        loop {
+            let b_start = self.cur_span();
+            let is_mut = self.eat(&TokenKind::Mut).is_some();
+            let pattern = self.parse_pattern();
+            let span = b_start.merge(pattern.span);
+            binders.push(ForBinder {
+                is_mut,
+                pattern,
+                span,
+            });
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let _ = self.expect(&TokenKind::In, " in `for` loop header");
+        let iter = self.parse_expr(false);
+        let body = self.parse_block();
+        let span = start.merge(body.span);
+        Expr {
+            kind: ExprKind::For {
+                binders,
+                iter: Box::new(iter),
+                body,
+            },
+            span,
+        }
+    }
+
+    pub(crate) fn parse_while_expr(&mut self) -> Expr {
+        let start = self.bump().span; // `while`
+        let pattern = self.eat(&TokenKind::Let).map(|_| {
+            let pat = self.parse_pattern();
+            let _ = self.expect(&TokenKind::Eq, " after the `while let` pattern");
+            Box::new(pat)
+        });
+        let cond = self.parse_expr(false);
+        let body = self.parse_block();
+        let span = start.merge(body.span);
+        Expr {
+            kind: ExprKind::While {
+                pattern,
+                cond: Box::new(cond),
+                body,
+            },
+            span,
+        }
+    }
+
+    pub(crate) fn parse_loop_expr(&mut self) -> Expr {
+        let start = self.bump().span; // `loop`
+        let body = self.parse_block();
+        let span = start.merge(body.span);
+        Expr {
+            kind: ExprKind::Loop { body },
+            span,
+        }
+    }
+
+    pub(crate) fn parse_provide_expr(&mut self) -> Expr {
+        let start = self.bump().span; // `with`
+        let _ = self.expect(&TokenKind::LBrace, " after `with`");
+        self.delim_depth += 1;
+        let mut providers = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            let before = self.pos;
+            if let Some(binding) = self.try_parse_cap_binding() {
+                providers.push(binding);
+                if !self.eat_field_sep() && !self.check(&TokenKind::RBrace) {
+                    self.error_expected("`,` or `}` in `with` block");
+                    break;
+                }
+                continue;
+            }
+            providers.push(self.parse_expr(true));
+            if self.pos == before && !self.at_eof() {
+                let _ = self.bump();
+                continue;
+            }
+            if !self.eat_field_sep() && !self.check(&TokenKind::RBrace) {
+                self.error_expected("`,` or `}` in `with` block");
+                break;
+            }
+        }
+        self.delim_depth = self.delim_depth.saturating_sub(1);
+        let _ = self.expect(&TokenKind::RBrace, " to close `with` bindings");
+        let body = self.parse_block();
+        let span = start.merge(body.span);
+        Expr {
+            kind: ExprKind::Provide { providers, body },
+            span,
+        }
+    }
+
+    pub(crate) fn make_sentinel_call(name: &str, kw: Span, label: Option<Ident>, value: Expr, span: Span) -> Expr {
+        Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Path(Path {
+                        segments: vec![PathSegment {
+                            ident: Ident::new(name, kw),
+                            generics: Vec::new(),
+                            span: kw,
+                        }],
+                        span: kw,
+                    }),
+                    span: kw,
+                }),
+                turbofish: Vec::new(),
+                args: vec![CallArg {
+                    label,
+                    mode: ArgMode::Normal,
+                    value,
+                    span,
+                }],
+            },
+            span,
+        }
+    }
+
+    pub(crate) fn parse_tasks_expr(&mut self) -> Expr {
+        let kw = self.bump().span;
+        let mut limits = Vec::new();
+        if self.check(&TokenKind::LParen) {
+            limits = self.parse_call_args();
+            if limits.is_empty() {
+                self.error_msg("E0101", "expected a named task limit", kw);
+            }
+            let mut max = false;
+            let mut running = false;
+            for arg in &limits {
+                let seen = match arg.label.as_ref().map(|label| label.name.as_str()) {
+                    Some("max") => &mut max,
+                    Some("running") => &mut running,
+                    _ => {
+                        self.error_msg("E0101", "expected `max:` or `running:`", arg.span);
+                        continue;
+                    }
+                };
+                if *seen {
+                    self.error_msg("E0101", "duplicate task limit", arg.span);
+                }
+                *seen = true;
+                if arg.mode != ArgMode::Normal {
+                    self.error_msg("E0101", "task limits take integer values", arg.span);
+                }
+            }
+        }
+        let block = self.parse_block();
+        let span = kw.merge(block.span);
+        let mut call = Self::make_sentinel_call(
+            "__slime_tasks",
+            kw,
+            None,
+            Expr { kind: ExprKind::Block(block), span },
+            span,
+        );
+        if let ExprKind::Call { args, .. } = &mut call.kind {
+            args.extend(limits);
+        }
+        call
+    }
+
+    pub(crate) fn parse_spawn_expr(&mut self) -> Expr {
+        let kw = self.bump().span;
+        let block = self.parse_block();
+        let span = kw.merge(block.span);
+        let closure = Expr {
+            kind: ExprKind::Closure {
+                params: Vec::new(),
+                ret: None,
+                body: Box::new(Expr { kind: ExprKind::Block(block), span }),
+            },
+            span,
+        };
+        Self::make_sentinel_call("__slime_spawn", kw, None, closure, span)
+    }
+
+    pub(crate) fn parse_par_for_expr(&mut self) -> Expr {
+        let kw = self.bump().span;
+        let loop_expr = self.parse_for_expr();
+        let span = kw.merge(loop_expr.span);
+        Self::make_sentinel_call("__slime_par_for", kw, None, loop_expr, span)
+    }
+
+    pub(crate) fn try_parse_cap_binding(&mut self) -> Option<Expr> {
+        let cap_name = match self.cur_kind() {
+            TokenKind::Ident(s) => s.clone(),
+            _ => return None,
+        };
+        if !self.peek_at(1).is_some_and(|t| t.kind == TokenKind::Colon) {
+            return None;
+        }
+        let cap_span = self.bump().span;
+        let _ = self.bump(); // `:`
+        let is_dyn = matches!(self.cur_kind(), TokenKind::Ident(s) if s == "dyn");
+        if is_dyn {
+            let _ = self.bump();
+        }
+        let val = self.parse_expr(true);
+        let span = cap_span.merge(val.span);
+        let label = Some(Ident::new(if is_dyn { "provide_dyn" } else { "provide" }, cap_span));
+        Some(Self::make_sentinel_call(&cap_name, cap_span, label, val, span))
+    }
+
+    pub(crate) fn parse_return_expr(&mut self) -> Expr {
+        let start = self.bump().span; // `return`
+        let value = if self.at_stmt_terminator() || self.check(&TokenKind::Comma) {
+            None
+        } else {
+            Some(Box::new(self.parse_expr(true)))
+        };
+        let end = value.as_ref().map(|v| v.span).unwrap_or(start);
+        Expr {
+            kind: ExprKind::Return { value },
+            span: start.merge(end),
+        }
+    }
+
+    pub(crate) fn parse_break_expr(&mut self) -> Expr {
+        let start = self.bump().span; // `break`
+        let value = if self.at_stmt_terminator() || self.check(&TokenKind::Comma) {
+            None
+        } else {
+            Some(Box::new(self.parse_expr(true)))
+        };
+        let end = value.as_ref().map(|v| v.span).unwrap_or(start);
+        Expr {
+            kind: ExprKind::Break { value },
+            span: start.merge(end),
+        }
+    }
+
+    pub(crate) fn parse_assert_expr(&mut self) -> Expr {
+        let start = self.bump().span; // `assert`
+        let mut cond = self.parse_expr(true);
+        let mut end = cond.span;
+        let message = if self.eat(&TokenKind::Comma).is_some() {
+            let message = self.parse_expr(true);
+            end = message.span;
+            Some(Box::new(message))
+        } else if let ExprKind::Tuple(args) = &mut cond.kind {
+            if args.len() == 2 {
+                let message = args.pop().map(Box::new);
+                cond = args.pop().expect("two assertion arguments");
+                message
+            } else { None }
+        } else { None };
+        Expr {
+            kind: ExprKind::Assert {
+                cond: Box::new(cond),
+                message,
+            },
+            span: start.merge(end),
+        }
+    }
+}

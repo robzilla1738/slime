@@ -1,0 +1,2 @@
+slime upgrade-diff <path> [--baseline OLD.wasm] [--json]
+                                                 Audit v0.2/v0.3 compatibility and v0.4 upgrades

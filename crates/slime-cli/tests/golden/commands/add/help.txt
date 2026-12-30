@@ -1,0 +1,2 @@
+slime add <source> [--path DIR] [--rev REV] [--registry DIR] [--pubkey HEX] [--cap C]... [--allow-trusted] [--json]
+                                                 Add pinned Git or signed registry package + Trust Card

@@ -1,0 +1,1 @@
+{"schema_version":2,"name":"empty-debit","verified":true,"sim_runs_passed":0,"original_sha256":"ddee09b506dbd44179b7e4c217b9db08a40010a7d14a445eac90ee69657bb9e7","candidate_sha256":"47c8b69c232115f85f1158030ee54ebce7e217d6b40c45eb0377e67498696eca","out":null,"source":"test \"empty-debit\" {\n    let arg0: u32 = 0u32\n    assert main() == arg0\n}\n"}

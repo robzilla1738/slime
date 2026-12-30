@@ -1,0 +1,2 @@
+slime compare <orig> <edited> --tape T [--after N] [--observe F] [--json]
+                                                 Diff baseline vs edited outcome over a `.tape`

@@ -1,0 +1,459 @@
+//! Top-level definition registration and standard-library binding.
+
+use crate::forms::prelude::*;
+use super::apply_where_clause;
+
+impl<'a> LowerCtx<'a> {
+    // -------------------------------------------------------------------------
+    // Pass 1: Register all top-level definitions and variants
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn register_top_level(&mut self, module: &Module) {
+        for item in &module.items {
+            if matches!(item.kind, ItemKind::Test(_)) { continue; }
+            let attrs = validate_attrs(&item.attrs, false, &mut self.diagnostics);
+            let hash = hash_item(item);
+            match &item.kind {
+                ItemKind::Mod(m) => {
+                    let id = self.alloc_def(
+                        m.name.name.clone(),
+                        DefKind::Mod,
+                        item.vis,
+                        attrs,
+                        item.span,
+                        hash,
+                    );
+                    self.register_symbol(&m.name.name, id, m.name.span);
+                }
+                ItemKind::Use(u) => {
+                    if !self.has_local_std_mod && !self.names.has_file(item.span.file) {
+                        if let Some(target) = crate::std_imports::parse_std_use(u) {
+                            self.pending_std_uses.push((target, item.span));
+                            continue;
+                        }
+                    }
+                    let path = u.path.segments.iter().map(|s| s.ident.name.clone()).collect();
+                    let (is_glob, items) = match &u.suffix {
+                        Some(UseSuffix::Glob(_)) => (true, Vec::new()),
+                        Some(UseSuffix::Group(trees)) => (
+                            false,
+                            trees
+                                .iter()
+                                .filter_map(|t| t.segments.last().map(|s| s.name.clone()))
+                                .collect(),
+                        ),
+                        None => (false, Vec::new()),
+                    };
+                    self.imports.push(HirImport {
+                        path,
+                        is_glob,
+                        items,
+                        span: item.span,
+                    });
+                }
+                ItemKind::Fn(f) => {
+                    let id = self.alloc_def(
+                        f.name.name.clone(),
+                        DefKind::Fn,
+                        item.vis,
+                        attrs,
+                        item.span,
+                        hash,
+                    );
+                    self.register_symbol(&f.name.name, id, f.name.span);
+                }
+                ItemKind::Struct(s) => {
+                    let id = self.alloc_def(
+                        s.name.name.clone(),
+                        DefKind::Struct,
+                        item.vis,
+                        attrs,
+                        item.span,
+                        hash,
+                    );
+                    self.register_symbol(&s.name.name, id, s.name.span);
+                }
+                ItemKind::Enum(e) => {
+                    let enum_id = self.alloc_def(
+                        e.name.name.clone(),
+                        DefKind::Enum,
+                        item.vis,
+                        attrs,
+                        item.span,
+                        hash,
+                    );
+                    self.register_symbol(&e.name.name, enum_id, e.name.span);
+                    self.enum_arity.insert(enum_id, e.generics.len());
+                    for (idx, v) in e.variants.iter().enumerate() {
+                        let v_attrs = validate_attrs(&v.attrs, false, &mut self.diagnostics);
+                        let vid = self.alloc_def(
+                            v.name.name.clone(),
+                            DefKind::Variant,
+                            item.vis,
+                            v_attrs,
+                            v.span,
+                            hash,
+                        );
+                        self.enum_variant_ids
+                            .insert((enum_id, v.name.name.clone()), (vid, idx));
+                    }
+                }
+                ItemKind::Trait(t) => {
+                    let id = self.alloc_def(
+                        t.name.name.clone(),
+                        DefKind::Trait,
+                        item.vis,
+                        attrs,
+                        item.span,
+                        hash,
+                    );
+                    self.register_symbol(&t.name.name, id, t.name.span);
+                }
+                ItemKind::Capability(c) => {
+                    let id = self.alloc_def(
+                        c.name.name.clone(),
+                        DefKind::Capability,
+                        item.vis,
+                        attrs,
+                        item.span,
+                        hash,
+                    );
+                    self.register_symbol(&c.name.name, id, c.name.span);
+                }
+                ItemKind::TypeAlias(t) => {
+                    let id = self.alloc_def(
+                        t.name.name.clone(),
+                        DefKind::TypeAlias,
+                        item.vis,
+                        attrs,
+                        item.span,
+                        hash,
+                    );
+                    self.register_symbol(&t.name.name, id, t.name.span);
+                }
+                ItemKind::Const(c) => {
+                    let id = self.alloc_def(
+                        c.name.name.clone(),
+                        DefKind::Const,
+                        item.vis,
+                        attrs,
+                        item.span,
+                        hash,
+                    );
+                    self.register_symbol(&c.name.name, id, c.name.span);
+                }
+                ItemKind::Extern(ext) => {
+                    for sub in &ext.items {
+                        if let ItemKind::Fn(f) = &sub.kind {
+                            let sub_attrs = if sub.attrs.is_empty() {
+                                attrs.clone()
+                            } else {
+                                validate_attrs(&sub.attrs, false, &mut self.diagnostics)
+                            };
+                            let id = self.alloc_def(
+                                f.name.name.clone(),
+                                DefKind::ExternFn,
+                                item.vis,
+                                sub_attrs,
+                                sub.span,
+                                hash_item(sub),
+                            );
+                            self.register_symbol(&f.name.name, id, f.name.span);
+                        }
+                    }
+                }
+                ItemKind::Impl(_) | ItemKind::Test(_) | ItemKind::Error(_) => {}
+            }
+        }
+    }
+
+    // A package combines application and embedded items in a single module.
+    // Only the linker can mark an individual file as embedded.
+    pub(crate) fn is_std_item(&self, span: Span) -> bool {
+        self.std_module.is_some() || self.names.is_std_file(span.file)
+    }
+
+    pub(crate) fn register_std_binding(&mut self, name: &str, def_id: DefId, span: Span) {
+        match self.symbols.get(name).copied() {
+            Some(prev) if prev == def_id => {}
+            Some(prev) => {
+                let prev_span = self.defs.get(prev.0 as usize).map(|d| d.span);
+                let mut diag = Diagnostic::error(format!(
+                    "import `{name}` conflicts with existing definition `{name}`"
+                ))
+                .with_code("E0211")
+                .with_primary(span, "conflicting import");
+                if let Some(ps) = prev_span {
+                    diag = diag.with_secondary(ps, "first defined here");
+                }
+                self.diagnostics.push(diag);
+            }
+            None => {
+                self.symbols.insert(name.to_owned(), def_id);
+            }
+        }
+    }
+
+    pub(crate) fn load_std_module_into(
+        &mut self,
+        mod_name: &str,
+        span: Span,
+        width: PointerWidth,
+        missing_diag: bool,
+        loaded: &mut HashMap<String, Option<HashMap<String, DefId>>>,
+        pending_methods: &mut Vec<String>,
+    ) -> Option<HashMap<String, DefId>> {
+        if let Some(cached) = loaded.get(mod_name) {
+            return cached.clone();
+        }
+        let empty_scopes = crate::ModuleScopes::default();
+        let Some(parsed) = crate::std_imports::resolve_std_module(mod_name, span.file) else {
+            if missing_diag {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "cannot find standard library module `std.{mod_name}`"
+                    ))
+                    .with_code("E0211")
+                    .with_primary(span, "unknown stdlib module"),
+                );
+            }
+            loaded.insert(mod_name.to_owned(), None);
+            return None;
+        };
+        if parsed.diagnostics.has_errors() {
+            self.diagnostics.extend(parsed.diagnostics.into_vec());
+            loaded.insert(mod_name.to_owned(), None);
+            return None;
+        }
+        let mut transitive_methods = BTreeSet::new();
+        for item in &parsed.module.items {
+            collect_method_names_in_item(item, &mut transitive_methods);
+        }
+        pending_methods.extend(transitive_methods);
+
+        let def_start = self.defs.len();
+        let mut std_ctx = LowerCtx::new(self.module_id, &parsed.module, width, &empty_scopes);
+        std_ctx.defs = std::mem::take(&mut self.defs);
+        std_ctx.items = std::mem::take(&mut self.items);
+        std_ctx.structs = std::mem::take(&mut self.structs);
+        std_ctx.enums = std::mem::take(&mut self.enums);
+        std_ctx.fns = std::mem::take(&mut self.fns);
+        std_ctx.traits = std::mem::take(&mut self.traits);
+        std_ctx.impls = std::mem::take(&mut self.impls);
+        std_ctx.capabilities = std::mem::take(&mut self.capabilities);
+        std_ctx.type_aliases = std::mem::take(&mut self.type_aliases);
+        std_ctx.consts = std::mem::take(&mut self.consts);
+        std_ctx.inherent_methods = std::mem::take(&mut self.inherent_methods);
+        std_ctx.builtin_inherent_methods = std::mem::take(&mut self.builtin_inherent_methods);
+        std_ctx.trait_impl_methods = std::mem::take(&mut self.trait_impl_methods);
+        std_ctx.all_trait_impl_methods = std::mem::take(&mut self.all_trait_impl_methods);
+        std_ctx.trait_impls_by_pair = std::mem::take(&mut self.trait_impls_by_pair);
+        std_ctx.duplicate_inherent_methods = std::mem::take(&mut self.duplicate_inherent_methods);
+        std_ctx.enum_variant_ids = std::mem::take(&mut self.enum_variant_ids);
+        std_ctx.enum_arity = std::mem::take(&mut self.enum_arity);
+        std_ctx.locals = std::mem::take(&mut self.locals);
+        std_ctx.array_const_params = std::mem::take(&mut self.array_const_params);
+        std_ctx.array_const_exprs = std::mem::take(&mut self.array_const_exprs);
+        std_ctx.const_generic_args = std::mem::take(&mut self.const_generic_args);
+        std_ctx.next_hir_id = self.next_hir_id;
+        std_ctx.has_local_std_mod = true;
+        std_ctx.std_module = Some(mod_name);
+
+        std_ctx.register_top_level(&parsed.module);
+        let mut exports = HashMap::new();
+        for info in &std_ctx.defs[def_start..] {
+            if info.vis.is_pub() && std_ctx.symbols.get(&info.name) == Some(&info.id) {
+                exports.insert(info.name.clone(), info.id);
+            }
+        }
+        std_ctx.lower_all(&parsed.module);
+        // Prefix free stdlib function names to prevent VM/LLVM collisions with user helpers.
+        for (&did, hfn) in &mut std_ctx.fns {
+            // Trait bounds are consumed after this module's private
+            // symbol table goes away. Keep their defining scope even
+            // when the user imports only one free function.
+            if did.0 as usize >= def_start {
+                for bound in hfn.generics.iter_mut().flat_map(|gp| &mut gp.bounds) {
+                    if let Some(&id) = std_ctx.symbols.get(bound) {
+                        if std_ctx.traits.contains_key(&id) {
+                            *bound = format!("std.{mod_name}.{bound}");
+                            self.symbols.insert(bound.clone(), id);
+                        }
+                    }
+                }
+            }
+            if did.0 as usize >= def_start
+                && hfn.owner.is_none()
+                && hfn.builtin_owner.is_none()
+                && hfn.trait_id.is_none()
+            {
+                let mangled = format!("std__{mod_name}__{}", hfn.name);
+                hfn.name.clone_from(&mangled);
+                if let Some(info) = std_ctx.defs.get_mut(did.0 as usize) {
+                    info.name = mangled;
+                }
+            }
+        }
+
+        self.defs = std_ctx.defs;
+        self.items = std_ctx.items;
+        self.structs = std_ctx.structs;
+        self.enums = std_ctx.enums;
+        self.fns = std_ctx.fns;
+        self.traits = std_ctx.traits;
+        self.impls = std_ctx.impls;
+        self.capabilities = std_ctx.capabilities;
+        self.type_aliases = std_ctx.type_aliases;
+        self.consts = std_ctx.consts;
+        self.inherent_methods = std_ctx.inherent_methods;
+        self.builtin_inherent_methods = std_ctx.builtin_inherent_methods;
+        self.trait_impl_methods = std_ctx.trait_impl_methods;
+        self.all_trait_impl_methods = std_ctx.all_trait_impl_methods;
+        self.trait_impls_by_pair = std_ctx.trait_impls_by_pair;
+        self.duplicate_inherent_methods = std_ctx.duplicate_inherent_methods;
+        self.enum_variant_ids = std_ctx.enum_variant_ids;
+        self.enum_arity = std_ctx.enum_arity;
+        self.locals = std_ctx.locals;
+        self.array_const_params = std_ctx.array_const_params;
+        self.array_const_exprs = std_ctx.array_const_exprs;
+        self.const_generic_args = std_ctx.const_generic_args;
+        self.next_hir_id = std_ctx.next_hir_id;
+        self.has_shader_operations |= std_ctx.has_shader_operations;
+        self.has_secrets |= std_ctx.has_secrets;
+        self.diagnostics.extend(std_ctx.diagnostics.into_vec());
+        loaded.insert(mod_name.to_owned(), Some(exports.clone()));
+        Some(exports)
+    }
+
+    pub(crate) fn resolve_pending_std_uses(&mut self, module: &Module, width: PointerWidth) {
+        let pending = std::mem::take(&mut self.pending_std_uses);
+        let mut loaded: HashMap<String, Option<HashMap<String, DefId>>> = HashMap::new();
+        let mut method_set = BTreeSet::new();
+        for item in &module.items {
+            collect_method_names_in_item(item, &mut method_set);
+        }
+        let mut pending_methods: Vec<String> = method_set.into_iter().collect();
+
+        for (target, span) in pending {
+            let mod_name = match &target {
+                crate::std_imports::StdUseTarget::Glob { module }
+                | crate::std_imports::StdUseTarget::Items { module, .. } => module.clone(),
+            };
+            let Some(exports) = self.load_std_module_into(
+                &mod_name,
+                span,
+                width,
+                true,
+                &mut loaded,
+                &mut pending_methods,
+            ) else {
+                continue;
+            };
+            match target {
+                crate::std_imports::StdUseTarget::Glob { .. } => {
+                    let mut names: Vec<_> = exports.iter().collect();
+                    names.sort_by_key(|(name, _)| *name);
+                    for (name, &def_id) in names {
+                        self.register_std_binding(name, def_id, span);
+                    }
+                }
+                crate::std_imports::StdUseTarget::Items { entries, .. } => {
+                    for (item, alias) in entries {
+                        match exports.get(&item).copied() {
+                            Some(def_id) => self.register_std_binding(&alias, def_id, span),
+                            None => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "module `std.{mod_name}` does not export public item `{item}`"
+                                    ))
+                                    .with_code("E0211")
+                                    .with_primary(span, "item not found or private"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let file = module
+            .items
+            .first()
+            .map(|i| i.span.file)
+            .unwrap_or(slime_diagnostics::FileId(0));
+        let mut seen_methods = std::collections::HashSet::new();
+        while let Some(method) = pending_methods.pop() {
+            if !seen_methods.insert(method.clone()) {
+                continue;
+            }
+            // A standalone standard module supplies its own inherent impls.
+            // Intrinsics also call private free functions during MIR lowering.
+            // Resolve their transitive contract dependencies in either mode.
+            let modules = if self.std_module.is_some() {
+                slime_diagnostics::builtins::std_helper_modules_for_method(&method)
+            } else {
+                slime_diagnostics::builtins::std_modules_for_method(&method)
+            };
+            for &mod_name in modules {
+                // Package imports and the currently compiled embedded source
+                // are already present. Never import their inherent impls twice.
+                if self.std_module == Some(mod_name)
+                    || crate::std_imports::embedded_file_id(mod_name)
+                        .is_some_and(|id| self.names.is_std_file(id))
+                {
+                    continue;
+                }
+                let _ = self.load_std_module_into(
+                    mod_name,
+                    Span::new(file, 0, 0),
+                    width,
+                    false,
+                    &mut loaded,
+                    &mut pending_methods,
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 2: Lower all declarations, impl blocks, and bodies
+    // -------------------------------------------------------------------------
+
+    // Resolve alias targets before any bodies or method owners, including
+    // forward references. Keep the HirItem in its original source order.
+    pub(crate) fn lower_aliases(&mut self, module: &Module) {
+        for item in &module.items {
+            let ItemKind::TypeAlias(t) = &item.kind else { continue };
+            let Some(&def_id) = self.symbols.get(&t.name.name) else { continue };
+            let (mut generics, tp_map) = self.lower_generic_params(&t.generics, 0);
+            apply_where_clause(&mut generics, t.where_clause.as_ref());
+            self.type_param_scopes.push(tp_map);
+            let target = t.ty.as_ref().map(|ty| self.lower_type(ty));
+            self.type_param_scopes.pop();
+            self.type_aliases.insert(
+                def_id,
+                HirTypeAlias {
+                    def_id,
+                    name: t.name.name.clone(),
+                    generics,
+                    target,
+                    namespace_parent: None,
+                    span: item.span,
+                },
+            );
+        }
+        if !self.type_aliases.is_empty() {
+            aliases::validate(&mut self.type_aliases, &mut self.diagnostics);
+        }
+    }
+
+    // An alias names its own static namespace. Receivers and trait impls
+    // still belong to the canonical type because values have no alias identity.
+    pub(crate) fn method_owner(&self, declared: DefId, trait_id: Option<DefId>, f: &FnItem) -> DefId {
+        if trait_id.is_some() || f.params.first().is_some_and(|p| p.is_self) {
+            self.constructor_def(declared)
+        } else {
+            declared
+        }
+    }
+}

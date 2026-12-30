@@ -7,7 +7,7 @@ use std::cell::OnceCell;
 macro_rules! runtime_api {
     ($ptr:ident; $($id:ident => $name:ident($($arg:ident),*) -> $ret:ident,)*) => {
         #[derive(Copy,Clone)]
-        pub(super) enum Helper { $($id,)* }
+        pub(crate) enum Helper { $($id,)* }
         const ALL: &[Helper] = &[$(Helper::$id,)*];
 
         impl Helper {
@@ -175,7 +175,7 @@ impl RuntimeImports {
         Ok(imports)
     }
 
-    pub(super) fn id(&self, jit: &mut JITModule, helper: Helper) -> Result<ClFuncId, String> {
+    pub(crate) fn id(&self, jit: &mut JITModule, helper: Helper) -> Result<ClFuncId, String> {
         let cell = &self.ids[helper as usize];
         if let Some(id) = cell.get() {
             return Ok(*id);
@@ -186,14 +186,14 @@ impl RuntimeImports {
     }
 }
 
-pub(super) struct Calls<'a> {
+pub(crate) struct Calls<'a> {
     jit: &'a mut JITModule,
     imports: &'a RuntimeImports,
     refs: [Option<FuncRef>; ALL.len()],
 }
 
 impl<'a> Calls<'a> {
-    pub(super) fn new(jit: &'a mut JITModule, imports: &'a RuntimeImports) -> Self {
+    pub(crate) fn new(jit: &'a mut JITModule, imports: &'a RuntimeImports) -> Self {
         Self {
             jit,
             imports,
@@ -203,7 +203,7 @@ impl<'a> Calls<'a> {
 }
 
 impl FnLowerer<'_, '_> {
-    pub(super) fn runtime_call(
+    pub(crate) fn runtime_call(
         &mut self,
         helper: Helper,
         args: &[ClValue],

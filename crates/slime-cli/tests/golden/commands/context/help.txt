@@ -1,0 +1,2 @@
+slime context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--target native|web] [--json]
+                                                 Emit token-budgeted semantic context slice

@@ -5,11 +5,15 @@
 //! validated attributes, and path resolution.
 
 pub mod attrs;
+mod forms;
 pub mod hir;
+mod hash;
 pub mod ids;
 mod constants;
 mod lower;
+mod method_names;
 mod relocate;
+mod relower;
 mod scopes;
 mod std_imports;
 

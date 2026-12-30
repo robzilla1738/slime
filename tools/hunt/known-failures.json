@@ -1,0 +1,314 @@
+{
+  "schema": 1,
+  "note": "Every historical failed test, expected ignored test and newly found failure needs an owner and a test. match-log fails on anything absent.",
+  "failures": [
+    {
+      "id": "HIST-001",
+      "test": "all_std_modules_parse_format_roundtrip_and_type_check",
+      "owner": "R06",
+      "status": "repaired",
+      "reason": "Std imports, R06 `7c7ab125`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-002",
+      "test": "contextual_hints_are_consistent",
+      "owner": "R14",
+      "status": "repaired",
+      "reason": "Alias/hint fixtures, R14 `d0969b30`, `3ac8b28a`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-003",
+      "test": "every_builtin_example_runs_on_every_claimed_target",
+      "owner": "R14",
+      "status": "repaired",
+      "reason": "Invalid Net.wait example, R14 `b8d2006c`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-004",
+      "test": "execute_all_bundled_tests",
+      "owner": "R06",
+      "status": "repaired",
+      "reason": "Std imports, R06 `7c7ab125`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-005",
+      "test": "fix::tests::fix_never_modifies_compiling_programs_and_edition_05_is_idempotent",
+      "owner": "R14",
+      "status": "repaired",
+      "reason": "Undefined fixture variable, R14 `76e9a2be`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-006",
+      "test": "full_lsp_session_over_stdio_framing_on_golden_examples",
+      "owner": "R13",
+      "status": "repaired",
+      "reason": "Incremental editor state, R13 `0c2c873e`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-007",
+      "test": "http_client_framing_redirects_and_3backend_parity",
+      "owner": "R06",
+      "status": "repaired",
+      "reason": "Std HTTP import, R06 `7c7ab125`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-008",
+      "test": "http_client_get_post_limits_grants_and_tls_verification",
+      "owner": "R06",
+      "status": "repaired",
+      "reason": "Std HTTP import and IPv6 host prerequisite, R06 `7c7ab125`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-009",
+      "test": "https_tls_eof_large_body_downgrade_and_3backend_parity",
+      "owner": "R06",
+      "status": "repaired",
+      "reason": "Std HTTP import, R06 `7c7ab125`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-010",
+      "test": "moved_declaration_relowers_generated_table_callback",
+      "owner": "R13",
+      "status": "repaired",
+      "reason": "Incremental lowering, R13 `0c2c873e`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-011",
+      "test": "semantic_queries_on_golden_particle_arena_and_landing_flight",
+      "owner": "R13",
+      "status": "repaired",
+      "reason": "Incremental lowering, R13 `0c2c873e`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-012",
+      "test": "slime_forall_http_fuzz_and_1m_native_parse_never_crash_or_hang",
+      "owner": "R06",
+      "status": "repaired",
+      "reason": "Std HTTP import, R06 `7c7ab125`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-013",
+      "test": "slow_response_reader_does_not_head_of_line_block",
+      "owner": "R06",
+      "status": "repaired",
+      "reason": "Std HTTP import, R06 `7c7ab125`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-014",
+      "test": "specialization_costs_follow_reuse_reachability_and_linked_bodies",
+      "owner": "R15",
+      "status": "repaired",
+      "reason": "Stale locked package hashes, R15 `0891f559`, `0c26526e`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-015",
+      "test": "t06_repo_400loc_parity_and_native_lookup_benchmark",
+      "owner": "R04",
+      "status": "repaired",
+      "reason": "Ownership/reborrow path, R04 `c65cc094`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-016",
+      "test": "t18_asin_acos_four_backend_bit_exact_and_fast_math_and_zero_bytes",
+      "owner": "R14",
+      "status": "repaired",
+      "reason": "Invalid LLVM intrinsic expectation, R14 `d0969b30`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-017",
+      "test": "ticket21_main_result_http_error_shape_and_minimal_binary",
+      "owner": "R06",
+      "status": "repaired",
+      "reason": "Std HTTP import, R06 `7c7ab125`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-018",
+      "test": "twenty_line_http_server_holds_1000_open_conns_with_slow_client_isolation",
+      "owner": "R06",
+      "status": "repaired",
+      "reason": "Std HTTP import, R06 `7c7ab125`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-019",
+      "test": "unused_print_emits_zero_helpers_or_imports",
+      "owner": "R14",
+      "status": "repaired",
+      "reason": "Trap reporting counted as print, R14 `d0969b30`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-020",
+      "test": "v05_std_modules_check_clean_and_pass_tests_zero_alloc",
+      "owner": "R06",
+      "status": "repaired",
+      "reason": "Std imports, R06 `7c7ab125`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-021",
+      "test": "ownership_check_scales_near_linearly_4x_size_within_5x_time",
+      "owner": "R04",
+      "status": "repaired",
+      "reason": "Ownership scaling, R04 `c65cc094`, R18 `12132d7a`",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-022",
+      "test": "explain_codegen_web_matches_size_why_and_wasm_objdump_1_to_1",
+      "owner": "R19",
+      "status": "repaired",
+      "reason": "Old host `llvm-objdump` 18 crash; LLVM 23 CI toolchain",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-023",
+      "test": "linked_dynamic_symbols_survive_stripping_without_duplicate_charges",
+      "owner": "R19",
+      "status": "repaired",
+      "reason": "Old host `ld.lld` launch failure; LLVM 23 CI toolchain",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-024",
+      "test": "one_gib_store_cold_recovery_under_one_second",
+      "owner": "R19",
+      "status": "repaired",
+      "reason": "Old shared disk full; isolated hosted runner",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-025",
+      "test": "v02_asteroids_dual_target_release_and_rule_change",
+      "owner": "R19",
+      "status": "repaired",
+      "reason": "SDL3 absent on old Linux host; R19 full-suite setup",
+      "source": "docs/v0.1.0/evidence/orders/R19/README.md"
+    },
+    {
+      "id": "HIST-026",
+      "test": "add_package_from_pinned_git_repo_and_signed_static_registry",
+      "owner": "R19",
+      "status": "fixture",
+      "reason": "Git author-guard fixture failure in the R01 local Mac replay; not a compiler defect (R19 ledger)",
+      "source": "docs/v0.1.0/baseline.json"
+    },
+    {
+      "id": "F-027",
+      "test": "h15_h04_h07_refusal_borrow_parent_contract",
+      "owner": "H07",
+      "status": "open",
+      "reason": "H07 features.rs still expects refusal_code E0409 for feature.refusal_borrow_parent while H04 table on v0.1.0/next c009ebe9 and the integration compiler both report E0404; features --table exits 2 after 70/70 coverage",
+      "source": "docs/v0.1.0/evidence/orders/H15/README.md",
+      "test_file": "tools/hunt/tests/filed/H07_refusal_borrow_parent_contract.py",
+      "found": "2026-12-29"
+    }
+  ],
+  "expected_skips": [
+    {
+      "id": "SKIP-001",
+      "test": "cache_peak",
+      "owner": "R19",
+      "status": "expected",
+      "reason": "run separately for an isolated Linux process memory high-water mark",
+      "source": "docs/v0.1.0/baseline.json"
+    },
+    {
+      "id": "SKIP-002",
+      "test": "differential_trial",
+      "owner": "R19",
+      "status": "expected",
+      "reason": "1,000 seeded release-mode edit comparisons across 1k/10k/50k/100k LOC",
+      "source": "docs/v0.1.0/baseline.json"
+    },
+    {
+      "id": "SKIP-003",
+      "test": "editor_cache_memory",
+      "owner": "R19",
+      "status": "expected",
+      "reason": "isolated editor cache memory observation",
+      "source": "docs/v0.1.0/baseline.json"
+    },
+    {
+      "id": "SKIP-004",
+      "test": "large_edit_smoke",
+      "owner": "R19",
+      "status": "expected",
+      "reason": "focused large-file index and diagnostic comparison",
+      "source": "docs/v0.1.0/baseline.json"
+    },
+    {
+      "id": "SKIP-005",
+      "test": "live_https_sites_vm_jit_native_parity",
+      "owner": "R19",
+      "status": "expected",
+      "reason": "requires outbound internet",
+      "source": "docs/v0.1.0/baseline.json"
+    },
+    {
+      "id": "SKIP-006",
+      "test": "multi_pkg_differential_trial_100k",
+      "owner": "R19",
+      "status": "expected",
+      "reason": "1,000-edit cold-oracle differential trial on 4-package 100k LOC workspace",
+      "source": "docs/v0.1.0/baseline.json"
+    },
+    {
+      "id": "SKIP-007",
+      "test": "multi_pkg_warm_loop_100k",
+      "owner": "R19",
+      "status": "expected",
+      "reason": "100,000-LOC 4-package incremental latency and RSS plateau benchmark",
+      "source": "docs/v0.1.0/baseline.json"
+    },
+    {
+      "id": "SKIP-008",
+      "test": "single_file_100k_targets",
+      "owner": "R19",
+      "status": "expected",
+      "reason": "single-file 100k sig/field_add/variant_add latency benchmark",
+      "source": "docs/v0.1.0/baseline.json"
+    },
+    {
+      "id": "SKIP-009",
+      "test": "stage_profile",
+      "owner": "R19",
+      "status": "expected",
+      "reason": "release-mode stage profile",
+      "source": "docs/v0.1.0/baseline.json"
+    },
+    {
+      "id": "SKIP-010",
+      "test": "w2_columns_bench_emit_and_run",
+      "owner": "R19",
+      "status": "expected",
+      "reason": "benchmark runner; invoke explicitly with -- --ignored --nocapture",
+      "source": "docs/v0.1.0/baseline.json"
+    },
+    {
+      "id": "SKIP-011",
+      "test": "warm_loop_targets",
+      "owner": "R19",
+      "status": "expected",
+      "reason": "focused warm-loop latency breakdown",
+      "source": "docs/v0.1.0/baseline.json"
+    }
+  ]
+}

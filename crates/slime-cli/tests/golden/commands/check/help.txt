@@ -1,0 +1,3 @@
+slime check <file|pkg> [--locked] [--offline] [--watch [--stdin]] [--json]
+      --watch --json --stdin emits startup, then one report per check line. EOF exits.
+                                                 Parse, resolve, and type-check source or package

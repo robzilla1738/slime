@@ -1,0 +1,1 @@
+{"schema_version":1,"kind":"asset","raw_bytes":31,"gzip_bytes":51,"compressor":"miniz_oxide-9","passed":true}

@@ -1,0 +1,1 @@
+{"kind":"timeline","coverage":"vm_scalar","items":[{"step":1,"task":0,"summary":"TRAP(overflow) 0 - 1 overflowed u32 @ base.slime:1:26"}]}

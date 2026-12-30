@@ -32,7 +32,7 @@ fn references(ty: &HirType, visit: &mut impl FnMut(DefId)) {
 
 /// A rename can forward type parameters unchanged. Concrete substitutions,
 /// reordered parameters and constraints must retain their type information.
-pub(super) fn direct_target(alias: &HirTypeAlias) -> Option<DefId> {
+pub(crate) fn direct_target(alias: &HirTypeAlias) -> Option<DefId> {
     let HirTypeKind::Named {
         res: Resolution::Def(id),
         args,
@@ -53,7 +53,7 @@ pub(super) fn direct_target(alias: &HirTypeAlias) -> Option<DefId> {
     forwards.then_some(*id)
 }
 
-pub(super) fn validate(
+pub(crate) fn validate(
     aliases: &mut HashMap<DefId, HirTypeAlias>,
     diagnostics: &mut DiagnosticBag,
 ) {

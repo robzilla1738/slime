@@ -1,4 +1,6 @@
-//! Token definitions and preserved lexical trivia for Slime source files.
+//! Single source of truth for Slime lexical tokens, the keyword table and
+//! preserved trivia. Standing owner: `crates/slime-syntax/src/token.rs`;
+//! parser and HIR modules must not duplicate token tables.
 
 use slime_diagnostics::Span;
 

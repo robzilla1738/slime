@@ -1,0 +1,2 @@
+slime publish [<pkg_dir>] --dry-run [--baseline OLD] [--json]
+                                                 Run pre-publish check, Trust Card & semver diff

@@ -2,24 +2,29 @@
 lock_version = 1
 toolchain = "slime-0.0.10"
 targets = ["native", "web"]
+interface_version = 1
+type_projection_version = 1
 
 [[package]]
 name = "shop_catalog"
 version = "0.6.0"
-source = "path:catalog"
+source = "sha256:d5a5cc250807bbcd366d428bd9a15f2521261c9ce8f15157394e5f2542af07b4"
 sha256 = "d5a5cc250807bbcd366d428bd9a15f2521261c9ce8f15157394e5f2542af07b4"
 dependencies = []
+origin = "path"
 
 [[package]]
 name = "shop_payments"
 version = "0.6.0"
-source = "path:payments"
+source = "sha256:5008e90f721c19eb9400493b2b7d11d9eaa76834c4f6878b68277fb806e024b3"
 sha256 = "5008e90f721c19eb9400493b2b7d11d9eaa76834c4f6878b68277fb806e024b3"
 dependencies = []
+origin = "path"
 
 [[package]]
 name = "slime_shop"
 version = "0.6.0"
-source = "path:slime_shop"
+source = "sha256:19fd28d1d57755abc7067829d14d0271ad0fd181987de281fff2f1119c73b7a6"
 sha256 = "19fd28d1d57755abc7067829d14d0271ad0fd181987de281fff2f1119c73b7a6"
 dependencies = ["shop_catalog", "shop_payments"]
+origin = "path"
