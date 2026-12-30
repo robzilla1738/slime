@@ -630,6 +630,22 @@
     "runtime/slime-rt-web/slime_host.mjs"
    ]
   },
+  "W01": {
+   "agent": "w01-builder",
+   "branch": "v0.1.0/work/W01-replay-programs-that-use-every-core",
+   "commit": "518373a445e49b1618e461a83e5a85c2467b6613",
+   "evidence": "docs/v0.1.0/evidence/orders/W01/README.md",
+   "returned": "PR #153 @ 518373a4 failed 12 blind adversarial checks (9 real code defects + 1 DoS prealloc + test/doc gaps): (1) dropped producer event with live consumer dep returns Diverged instead of Inconclusive & fails encode_multicore_bin (recorder.rs:212-235, codec.rs:169-185, replay.rs:312-332); (2) Complete archive with SyncOutcome::Unspecified returns ExactMatch (codec.rs, replay.rs:312-347); (3) ReplayScheduler::run_multi_threaded deadlocks if on_event panics (replay.rs:437-513); (4) primitives.rs Replay accepts SyncOutcome::Unspecified (ChanClose/Mutex/AtomicLoad), mismatched ClockRead Value(777)!=1000, and tampered Barrier epoch 999!=1; (5) primitives.rs Replay returns Wait forever after core stream EOF instead of Diverged(extra_event); (6) two distinct trusted symbols declaring point_id=1 collide in resource_id namespace (recorder.rs:176-198, codec.rs:150-166); (7) TrustedSyncManifest TSV round-trip breaks on ':'/';'/'\\t'/'\\n' (trusted.rs:300-415); (8) verify_inventory_sync_declarations misses SPSC rings & unsynchronized process-global symbols in inventory.tsv (trusted.rs:541-560); (9) decode_multicore_bin pre-allocates attacker-controlled Vec capacities before checking remaining bytes (codec.rs:410-496); (10) test/doc honesty gaps (RecordedChannel/Mutex/Barrier untested in Replay mode, W01_SPEED_RETENTION sorts ratios independently, README misattributes #![forbid(unsafe_code)] to recorder.rs).",
+   "since": "2026-12-30T18:50:53Z",
+   "submitted": "2026-12-30T19:08:08Z",
+   "until": "2026-12-31T07:15:43Z",
+   "writes": [
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/multicore",
+    "crates/slime-replay/tests/w01_multicore_replay.rs",
+    "docs/v0.1.0/evidence/orders/W01"
+   ]
+  },
   "W05": {
    "agent": "w05-builder",
    "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
@@ -961,20 +977,6 @@
     "crates/slime-cli/tests/t04_batch_replay.rs",
     "crates/slime-cli/tests/t04_portable_case.rs",
     "docs/v0.1.0/evidence/orders/T04"
-   ]
-  },
-  "W01": {
-   "agent": "w01-builder",
-   "branch": "v0.1.0/work/W01-replay-programs-that-use-every-core",
-   "commit": "518373a445e49b1618e461a83e5a85c2467b6613",
-   "evidence": "docs/v0.1.0/evidence/orders/W01/README.md",
-   "since": "2026-12-30T18:50:53Z",
-   "submitted": "2026-12-30T19:08:08Z",
-   "writes": [
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/multicore",
-    "crates/slime-replay/tests/w01_multicore_replay.rs",
-    "docs/v0.1.0/evidence/orders/W01"
    ]
   }
  }
