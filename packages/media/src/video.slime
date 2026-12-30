@@ -1,0 +1,397 @@
+//! Common video container demuxers with strict bounds, overflow, nesting, and
+//! loop-bomb rejection:
+//! - MP4 / ISOBMFF (`ftyp`, `moov`, `mvhd`, `trak`, `tkhd`, `mdia`, `mdhd`, `hdlr`, `stbl`)
+//! - WebM / Matroska (`EBML` VINT, `Segment`, `Info`, `Tracks`, `Cluster`, `SimpleBlock`)
+//! - AVI / RIFF (`avih`, `strl`/`strh`, `movi`, `idx1`)
+//! Frame decompression for H.264/HEVC/VP8/VP9/AV1 is explicitly `UnsupportedCodec`.
+
+use super.common.{
+    MediaError, MediaLimits, media_err,
+    checked_add_usize, checked_mul_u64, validate_image_rgba_bytes,
+    read_u16_be, read_u16_le, read_u32_be, read_u32_le, read_u64_be, match_fourcc,
+}
+
+@copy
+pub enum VideoContainer {
+    Mp4,
+    Webm,
+    Avi,
+}
+
+@copy
+pub struct VideoTrackInfo {
+    pub track_id: u32,
+    pub is_video: bool,
+    pub is_audio: bool,
+    pub width: u32,
+    pub height: u32,
+    pub sample_count: u64,
+    pub codec_tag: u32,
+}
+
+pub struct VideoInfo {
+    pub container: VideoContainer,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+    pub track_count: usize,
+    pub sample_count: u64,
+    pub cluster_count: usize,
+    pub tracks: Vec<VideoTrackInfo>,
+}
+
+fn mp4_box(data: [u8], pos: usize, limit_end: usize) -> Result<(usize, usize, usize), MediaError> {
+    if limit_end.saturating_sub(pos) < 8usize {
+        return Err(media_err(.Truncated, pos, 1200u32))
+    }
+    let sz32 = read_u32_be(data, pos)?
+    if sz32 == 1u32 {
+        if limit_end.saturating_sub(pos) < 16usize {
+            return Err(media_err(.Truncated, pos, 1201u32))
+        }
+        let sz64 = read_u64_be(data, pos + 8usize)?
+        if sz64 < 16u64 || sz64 > (limit_end - pos).to_u64() {
+            return Err(media_err(.InvalidHeader, pos, 1202u32))
+        }
+        return Ok((pos + 16usize, pos + sz64.to_usize(), pos + 4usize))
+    }
+    if sz32 == 0u32 {
+        return Ok((pos + 8usize, limit_end, pos + 4usize))
+    }
+    if sz32 < 8u32 || sz32.to_usize() > limit_end.saturating_sub(pos) {
+        return Err(media_err(.InvalidHeader, pos, 1203u32))
+    }
+    Ok((pos + 8usize, pos + sz32.to_usize(), pos + 4usize))
+}
+
+fn walk_mp4(
+    data: [u8],
+    start: usize,
+    end: usize,
+    depth: usize,
+    limits: MediaLimits,
+    mut info: VideoInfo,
+    mut box_count: Vec<usize>,
+    mut cur_track: VideoTrackInfo,
+) -> Result<(), MediaError> {
+    if depth > limits.max_depth {
+        return Err(media_err(.DepthExceeded, start, 1210u32))
+    }
+    let mut pos = start
+    while pos < end {
+        box_count[0usize] += 1usize
+        if box_count[0usize] > limits.max_chunks {
+            return Err(media_err(.LimitExceeded, pos, 1211u32))
+        }
+        let (body, be, typ) = mp4_box(data, pos, end)?
+        if match_fourcc(data, typ, 109u8, 118u8, 104u8, 100u8) {
+            // mvhd
+            if be.saturating_sub(body) < 20usize {
+                return Err(media_err(.Truncated, body, 1212u32))
+            }
+            let ver = data[body]
+            if ver == 0u8 {
+                let ts = read_u32_be(data, body + 12usize)?.to_u64()
+                let dur = read_u32_be(data, body + 16usize)?.to_u64()
+                if ts > 0u64 {
+                    info.duration_ms = (dur * 1000u64) / ts
+                }
+            } else if ver == 1u8 {
+                if be.saturating_sub(body) < 32usize {
+                    return Err(media_err(.Truncated, body, 1213u32))
+                }
+                let ts = read_u32_be(data, body + 20usize)?.to_u64()
+                let dur = read_u64_be(data, body + 24usize)?
+                if ts > 0u64 {
+                    info.duration_ms = (dur.saturating_mul(1000u64)) / ts
+                }
+            } else {
+                return Err(media_err(.InvalidHeader, body, 1214u32))
+            }
+        } else if match_fourcc(data, typ, 116u8, 107u8, 104u8, 100u8) {
+            // tkhd
+            if be.saturating_sub(body) < 84usize {
+                return Err(media_err(.Truncated, body, 1215u32))
+            }
+            let ver = data[body]
+            let off_id = if ver == 1u8 { 20usize } else { 12usize }
+            let off_w = if ver == 1u8 { 88usize } else { 76usize }
+            if be.saturating_sub(body) < off_w + 8usize {
+                return Err(media_err(.Truncated, body, 1216u32))
+            }
+            cur_track.track_id = read_u32_be(data, body + off_id)?
+            let w_fp = read_u32_be(data, body + off_w)?
+            let h_fp = read_u32_be(data, body + off_w + 4usize)?
+            cur_track.width = w_fp >> 16u32
+            cur_track.height = h_fp >> 16u32
+            if cur_track.width > 0u32 && cur_track.height > 0u32 {
+                validate_image_rgba_bytes(cur_track.width, cur_track.height, limits, body + off_w)?
+            }
+        } else if match_fourcc(data, typ, 104u8, 100u8, 108u8, 114u8) {
+            // hdlr
+            if be.saturating_sub(body) >= 12usize {
+                if match_fourcc(data, body + 8usize, 118u8, 105u8, 100u8, 101u8) {
+                    cur_track.is_video = true
+                } else if match_fourcc(data, body + 8usize, 115u8, 111u8, 117u8, 110u8) {
+                    cur_track.is_audio = true
+                }
+            }
+        } else if match_fourcc(data, typ, 115u8, 116u8, 115u8, 100u8) {
+            // stsd
+            if be.saturating_sub(body) >= 16usize {
+                cur_track.codec_tag = read_u32_be(data, body + 12usize)?
+            }
+        } else if match_fourcc(data, typ, 115u8, 116u8, 115u8, 122u8) {
+            // stsz
+            if be.saturating_sub(body) < 12usize {
+                return Err(media_err(.Truncated, body, 1217u32))
+            }
+            let sc = read_u32_be(data, body + 8usize)?.to_u64()
+            if sc > limits.max_frames.to_u64() {
+                return Err(media_err(.LimitExceeded, body + 8usize, 1218u32))
+            }
+            let def_sz = read_u32_be(data, body + 4usize)?
+            if def_sz == 0u32 && (be.saturating_sub(body + 12usize)).to_u64() < checked_mul_u64(sc, 4u64, body + 12usize)? {
+                return Err(media_err(.Truncated, body + 12usize, 1219u32))
+            }
+            cur_track.sample_count = sc
+            info.sample_count += sc
+        } else if match_fourcc(data, typ, 116u8, 114u8, 97u8, 107u8) {
+            // trak
+            let mut tr = VideoTrackInfo {
+                track_id: 0u32, is_video: false, is_audio: false,
+                width: 0u32, height: 0u32, sample_count: 0u64, codec_tag: 0u32,
+            }
+            walk_mp4(data, body, be, depth + 1usize, limits, mut info, mut box_count, mut tr)?
+            info.tracks.push(tr)
+            info.track_count += 1usize
+            if tr.is_video && info.width == 0u32 && tr.width > 0u32 && tr.height > 0u32 {
+                info.width = tr.width
+                info.height = tr.height
+            }
+        } else if match_fourcc(data, typ, 109u8, 111u8, 111u8, 118u8) ||
+            match_fourcc(data, typ, 109u8, 100u8, 105u8, 97u8) ||
+            match_fourcc(data, typ, 109u8, 105u8, 110u8, 102u8) ||
+            match_fourcc(data, typ, 115u8, 116u8, 98u8, 108u8) ||
+            match_fourcc(data, typ, 109u8, 111u8, 111u8, 102u8) ||
+            match_fourcc(data, typ, 116u8, 114u8, 97u8, 102u8)
+        {
+            walk_mp4(data, body, be, depth + 1usize, limits, mut info, mut box_count, mut cur_track)?
+        }
+        pos = be
+    }
+    Ok(())
+}
+
+/// Parses and validates an MP4/ISOBMFF container header tree with strict bounds.
+pub fn probe_mp4(data: [u8], limits: MediaLimits) -> Result<VideoInfo, MediaError> {
+    if data.len() == 0usize { return Err(media_err(.Empty, 0usize, 1220u32)) }
+    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1221u32)) }
+    if data.len() < 12usize || !match_fourcc(data, 4usize, 102u8, 116u8, 121u8, 112u8) {
+        return Err(media_err(.InvalidMagic, 0usize, 1222u32))
+    }
+    let mut info = VideoInfo {
+        container: .Mp4, width: 0u32, height: 0u32, duration_ms: 0u64,
+        track_count: 0usize, sample_count: 0u64, cluster_count: 0usize, tracks: Vec.new(),
+    }
+    let mut counter: Vec<usize> = Vec.with_capacity(1usize)
+    counter.push(0usize)
+    let mut dummy = VideoTrackInfo {
+        track_id: 0u32, is_video: false, is_audio: false,
+        width: 0u32, height: 0u32, sample_count: 0u64, codec_tag: 0u32,
+    }
+    walk_mp4(data, 0usize, data.len(), 0usize, limits, mut info, mut counter, mut dummy)?
+    if info.track_count == 0usize {
+        return Err(media_err(.InvalidHeader, 0usize, 1223u32))
+    }
+    Ok(info)
+}
+
+fn read_ebml_vint(data: [u8], pos: usize, end: usize, mask_marker: bool) -> Result<(u64, usize), MediaError> {
+    if pos >= end {
+        return Err(media_err(.Truncated, pos, 1230u32))
+    }
+    let b0 = data[pos].to_u32()
+    if b0 == 0u32 {
+        return Err(media_err(.InvalidData, pos, 1231u32))
+    }
+    let mut len = 1usize
+    let mut mask = 0x80u32
+    while len <= 8usize && (b0 & mask) == 0u32 {
+        len += 1usize
+        mask = mask >> 1u32
+    }
+    if len > 8usize || end.saturating_sub(pos) < len {
+        return Err(media_err(.Truncated, pos, 1232u32))
+    }
+    let mut v = if mask_marker { (b0 & (mask - 1u32)).to_u64() } else { b0.to_u64() }
+    let mut i = 1usize
+    while i < len {
+        v = (v << 8u32) | data[pos + i].to_u64()
+        i += 1usize
+    }
+    Ok((v, pos + len))
+}
+
+fn walk_ebml(
+    data: [u8],
+    start: usize,
+    end: usize,
+    depth: usize,
+    limits: MediaLimits,
+    mut info: VideoInfo,
+    mut elem_count: Vec<usize>,
+) -> Result<(), MediaError> {
+    if depth > limits.max_depth {
+        return Err(media_err(.DepthExceeded, start, 1235u32))
+    }
+    let mut pos = start
+    while pos < end {
+        elem_count[0usize] += 1usize
+        if elem_count[0usize] > limits.max_chunks {
+            return Err(media_err(.LimitExceeded, pos, 1236u32))
+        }
+        let (id, p1) = read_ebml_vint(data, pos, end, false)?
+        let (sz, body) = read_ebml_vint(data, p1, end, true)?
+        let is_unknown = sz == 0x00ffffffffffffffu64 || sz == 0x7fu64
+        let elem_end = if is_unknown {
+            end
+        } else {
+            if sz > (end - body).to_u64() {
+                return Err(media_err(.Truncated, body, 1237u32))
+            }
+            body + sz.to_usize()
+        }
+        if id == 0x18538067u64 || id == 0x1549a966u64 || id == 0x1654ae6bu64 || id == 0xaeu64 || id == 0xe0u64 {
+            // Segment, Info, Tracks, TrackEntry, Video
+            if id == 0xaeu64 {
+                info.track_count += 1usize
+            }
+            walk_ebml(data, body, elem_end, depth + 1usize, limits, mut info, mut elem_count)?
+        } else if id == 0x1f43b675u64 {
+            // Cluster
+            info.cluster_count += 1usize
+            if info.cluster_count > limits.max_frames {
+                return Err(media_err(.LimitExceeded, pos, 1238u32))
+            }
+        } else if id == 0xb0u64 || id == 0xbau64 {
+            // PixelWidth / PixelHeight
+            if elem_end.saturating_sub(body) > 8usize {
+                return Err(media_err(.InvalidHeader, body, 1239u32))
+            }
+            let mut val = 0u64
+            let mut i = body
+            while i < elem_end {
+                val = (val << 8u32) | data[i].to_u64()
+                i += 1usize
+            }
+            if val > 0xffffffffu64 {
+                return Err(media_err(.InvalidHeader, body, 1239u32))
+            }
+            if id == 0xb0u64 { info.width = val.to_u32() } else { info.height = val.to_u32() }
+        }
+        pos = elem_end
+    }
+    Ok(())
+}
+
+/// Parses and validates a WebM/Matroska EBML container with strict VINT & nesting checks.
+pub fn probe_webm(data: [u8], limits: MediaLimits) -> Result<VideoInfo, MediaError> {
+    if data.len() == 0usize { return Err(media_err(.Empty, 0usize, 1240u32)) }
+    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1241u32)) }
+    if data.len() < 4usize ||
+        data[0usize] != 0x1au8 || data[1usize] != 0x45u8 || data[2usize] != 0xdfu8 || data[3usize] != 0xa3u8
+    {
+        return Err(media_err(.InvalidMagic, 0usize, 1242u32))
+    }
+    let mut info = VideoInfo {
+        container: .Webm, width: 0u32, height: 0u32, duration_ms: 0u64,
+        track_count: 0usize, sample_count: 0u64, cluster_count: 0usize, tracks: Vec.new(),
+    }
+    let mut counter: Vec<usize> = Vec.with_capacity(1usize)
+    counter.push(0usize)
+    walk_ebml(data, 0usize, data.len(), 0usize, limits, mut info, mut counter)?
+    if info.width > 0u32 && info.height > 0u32 {
+        validate_image_rgba_bytes(info.width, info.height, limits, 0usize)?
+    }
+    Ok(info)
+}
+
+/// Parses and validates a RIFF/AVI container (`avih`, `LIST hdrl`, `movi`, `idx1`).
+pub fn probe_avi(data: [u8], limits: MediaLimits) -> Result<VideoInfo, MediaError> {
+    if data.len() == 0usize { return Err(media_err(.Empty, 0usize, 1250u32)) }
+    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1251u32)) }
+    if data.len() < 12usize ||
+        !match_fourcc(data, 0usize, 82u8, 73u8, 70u8, 70u8) ||
+        !match_fourcc(data, 8usize, 65u8, 86u8, 73u8, 32u8)
+    {
+        return Err(media_err(.InvalidMagic, 0usize, 1252u32))
+    }
+    let riff_size = read_u32_le(data, 4usize)?.to_usize()
+    if riff_size < 4usize || data.len().saturating_sub(8usize) < riff_size {
+        return Err(media_err(.Truncated, 4usize, 1252u32))
+    }
+    let file_end = checked_add_usize(riff_size, 8usize, 4usize)?
+    let mut info = VideoInfo {
+        container: .Avi, width: 0u32, height: 0u32, duration_ms: 0u64,
+        track_count: 0usize, sample_count: 0u64, cluster_count: 0usize, tracks: Vec.new(),
+    }
+    let mut pos = 12usize
+    let mut saw_avih = false
+    let mut chunks = 0usize
+    while pos < file_end {
+        chunks += 1usize
+        if chunks > limits.max_chunks {
+            return Err(media_err(.LimitExceeded, pos, 1253u32))
+        }
+        if file_end.saturating_sub(pos) < 8usize { break }
+        let csize = read_u32_le(data, pos + 4usize)?.to_usize()
+        let body = pos + 8usize
+        if file_end.saturating_sub(body) < csize {
+            return Err(media_err(.Truncated, body, 1254u32))
+        }
+        if match_fourcc(data, pos, 76u8, 73u8, 83u8, 84u8) && csize >= 4usize {
+            let is_hdrl = match_fourcc(data, body, 104u8, 100u8, 114u8, 108u8)
+            if is_hdrl {
+                let mut lp = body + 4usize
+                let lend = body + csize
+                while lp < lend {
+                    chunks += 1usize
+                    if chunks > limits.max_chunks {
+                        return Err(media_err(.LimitExceeded, lp, 1255u32))
+                    }
+                    if lend.saturating_sub(lp) < 8usize { break }
+                    let lsz = read_u32_le(data, lp + 4usize)?.to_usize()
+                    let lb = lp + 8usize
+                    if lend.saturating_sub(lb) < lsz {
+                        return Err(media_err(.Truncated, lb, 1256u32))
+                    }
+                    if match_fourcc(data, lp, 97u8, 118u8, 105u8, 104u8) && lsz >= 40usize {
+                        let us_per_frame = read_u32_le(data, lb)?.to_u64()
+                        let total_frames = read_u32_le(data, lb + 16usize)?.to_u64()
+                        let streams = read_u32_le(data, lb + 24usize)?.to_usize()
+                        let w = read_u32_le(data, lb + 32usize)?
+                        let h = read_u32_le(data, lb + 36usize)?
+                        if w > 0u32 && h > 0u32 {
+                            validate_image_rgba_bytes(w, h, limits, lb + 32usize)?
+                        }
+                        info.width = w
+                        info.height = h
+                        info.track_count = streams
+                        info.sample_count = total_frames
+                        info.duration_ms = checked_mul_u64(total_frames, us_per_frame, lb)? / 1000u64
+                        saw_avih = true
+                    }
+                    let pad = lsz & 1usize
+                    lp = checked_add_usize(lb, checked_add_usize(lsz, pad, lp)?, lp)?
+                }
+            }
+        }
+        let pad = csize & 1usize
+        pos = checked_add_usize(body, checked_add_usize(csize, pad, pos)?, pos)?
+    }
+    if !saw_avih {
+        return Err(media_err(.InvalidHeader, 0usize, 1257u32))
+    }
+    Ok(info)
+}
