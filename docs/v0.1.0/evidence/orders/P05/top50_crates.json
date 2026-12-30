@@ -1,0 +1,499 @@
+{
+  "tool": "rustdoc 1.102.0-nightly (standalone, no cargo dep resolution)",
+  "summary": {
+    "rustdoc_ok": 23,
+    "bind_ok": 23,
+    "wrapped_complete": 0,
+    "wrapped_with_diagnostics": 21,
+    "diagnostics_only": 2,
+    "bind_err": 0,
+    "rustdoc_blocked": 27
+  },
+  "crates": [
+    {
+      "crate": "syn",
+      "version": "3.0.9",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0433]: cannot find module or crate `proc_macro2` in this scope"
+    },
+    {
+      "crate": "quote",
+      "version": "1.0.47",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0432]: unresolved import `proc_macro2`"
+    },
+    {
+      "crate": "proc-macro2",
+      "version": "1.0.113",
+      "stage": "bound",
+      "json_bytes": 478060,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 74,
+      "skipped_count": 6,
+      "missing_capabilities": {
+        "R_BIND_EXTERN_TYPE": 1,
+        "R_BIND_GENERIC_FN": 1,
+        "R_BIND_I128": 4
+      }
+    },
+    {
+      "crate": "serde",
+      "version": "1.0.230",
+      "stage": "rustdoc_blocked",
+      "reason": "error: environment variable `OUT_DIR` not defined at compile time"
+    },
+    {
+      "crate": "serde_derive",
+      "version": "1.0.230",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0463]: can't find crate for `proc_macro2`"
+    },
+    {
+      "crate": "serde_json",
+      "version": "1.0.157",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0463]: can't find crate for `serde_core`"
+    },
+    {
+      "crate": "rand",
+      "version": "0.9.5",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0432]: unresolved import `rand_core`"
+    },
+    {
+      "crate": "rand_core",
+      "version": "0.9.5",
+      "stage": "bound",
+      "json_bytes": 247795,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 9,
+      "skipped_count": 10,
+      "missing_capabilities": {
+        "R_BIND_EXTERN_TYPE": 2,
+        "R_BIND_GENERIC_FN": 4,
+        "R_BIND_GENERIC_TYPE": 4
+      }
+    },
+    {
+      "crate": "bitflags",
+      "version": "2.13.3",
+      "stage": "bound",
+      "json_bytes": 282732,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 4,
+      "skipped_count": 17,
+      "missing_capabilities": {
+        "R_BIND_DECL_MACRO": 2,
+        "R_BIND_GENERIC_FN": 6,
+        "R_BIND_GENERIC_TYPE": 5,
+        "R_BIND_OPAQUE_IMPL_TRAIT": 2,
+        "R_BIND_TRAIT_FEATURE": 2
+      }
+    },
+    {
+      "crate": "cfg-if",
+      "version": "1.0.5",
+      "stage": "bound",
+      "json_bytes": 44082,
+      "status": "diagnostics_only",
+      "total_wrapped": 0,
+      "skipped_count": 2,
+      "missing_capabilities": {
+        "R_BIND_DECL_MACRO": 1,
+        "R_BIND_NO_PUBLIC_ITEMS": 1
+      }
+    },
+    {
+      "crate": "log",
+      "version": "0.4.35",
+      "stage": "bound",
+      "json_bytes": 319632,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 45,
+      "skipped_count": 17,
+      "missing_capabilities": {
+        "R_BIND_DECL_MACRO": 7,
+        "R_BIND_DYN_TRAIT": 2,
+        "R_BIND_EXTERN_TYPE": 2,
+        "R_BIND_LIFETIME_RETURN": 4,
+        "R_BIND_UNSAFE_ITEM": 2
+      }
+    },
+    {
+      "crate": "tracing",
+      "version": "0.1.45",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0433]: cannot find module or crate `tracing_core` in this scope"
+    },
+    {
+      "crate": "anyhow",
+      "version": "1.0.105",
+      "stage": "bound",
+      "json_bytes": 206083,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 5,
+      "skipped_count": 16,
+      "missing_capabilities": {
+        "R_BIND_DECL_MACRO": 3,
+        "R_BIND_DYN_TRAIT": 2,
+        "R_BIND_EXTERN_TYPE": 3,
+        "R_BIND_GENERIC_FN": 8
+      }
+    },
+    {
+      "crate": "thiserror",
+      "version": "2.0.27",
+      "stage": "rustdoc_blocked",
+      "reason": "error: environment variable `OUT_DIR` not defined at compile time"
+    },
+    {
+      "crate": "bytes",
+      "version": "1.12.2",
+      "stage": "bound",
+      "json_bytes": 859324,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 39,
+      "skipped_count": 14,
+      "missing_capabilities": {
+        "R_BIND_EXTERN_TYPE": 2,
+        "R_BIND_GENERIC_FN": 1,
+        "R_BIND_GENERIC_TYPE": 4,
+        "R_BIND_OPAQUE_IMPL_TRAIT": 2,
+        "R_BIND_RAW_PTR": 1,
+        "R_BIND_UNSAFE_ITEM": 4
+      }
+    },
+    {
+      "crate": "tokio",
+      "version": "1.55.0",
+      "stage": "bound",
+      "json_bytes": 311589,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 20,
+      "skipped_count": 5,
+      "missing_capabilities": {
+        "R_BIND_DECL_MACRO": 1,
+        "R_BIND_EXTERN_TYPE": 1,
+        "R_BIND_UNSAFE_ITEM": 3
+      }
+    },
+    {
+      "crate": "futures",
+      "version": "0.3.34",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0433]: cannot find module or crate `futures_core` in this scope"
+    },
+    {
+      "crate": "futures-core",
+      "version": "0.3.34",
+      "stage": "bound",
+      "json_bytes": 88541,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 5,
+      "skipped_count": 1,
+      "missing_capabilities": {
+        "R_BIND_DECL_MACRO": 1
+      }
+    },
+    {
+      "crate": "futures-util",
+      "version": "0.3.34",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0433]: cannot find module or crate `futures_core` in this scope"
+    },
+    {
+      "crate": "itertools",
+      "version": "0.14.0",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0432]: unresolved import `either`"
+    },
+    {
+      "crate": "once_cell",
+      "version": "1.21.4",
+      "stage": "bound",
+      "json_bytes": 133534,
+      "status": "diagnostics_only",
+      "total_wrapped": 0,
+      "skipped_count": 3,
+      "missing_capabilities": {
+        "R_BIND_GENERIC_TYPE": 2,
+        "R_BIND_NO_PUBLIC_ITEMS": 1
+      }
+    },
+    {
+      "crate": "lazy_static",
+      "version": "1.5.1",
+      "stage": "bound",
+      "json_bytes": 95453,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 1,
+      "skipped_count": 2,
+      "missing_capabilities": {
+        "R_BIND_DECL_MACRO": 1,
+        "R_BIND_GENERIC_FN": 1
+      }
+    },
+    {
+      "crate": "regex",
+      "version": "1.13.2",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0433]: cannot find module or crate `regex_automata` in this scope"
+    },
+    {
+      "crate": "regex-syntax",
+      "version": "0.8.12",
+      "stage": "bound",
+      "json_bytes": 2330221,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 319,
+      "skipped_count": 16,
+      "missing_capabilities": {
+        "R_BIND_EXTERN_TYPE": 5,
+        "R_BIND_GENERIC_FN": 11
+      }
+    },
+    {
+      "crate": "aho-corasick",
+      "version": "1.1.5",
+      "stage": "rustdoc_blocked",
+      "reason": "error: unresolved link to `AhoCorasick::try_stream_find_iter`"
+    },
+    {
+      "crate": "memchr",
+      "version": "2.8.4",
+      "stage": "bound",
+      "json_bytes": 824438,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 117,
+      "skipped_count": 33,
+      "missing_capabilities": {
+        "R_BIND_EXTERN_TYPE": 4,
+        "R_BIND_GENERIC_FN": 9,
+        "R_BIND_UNSAFE_ITEM": 20
+      }
+    },
+    {
+      "crate": "indexmap",
+      "version": "2.15.0",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0432]: unresolved import `hashbrown`"
+    },
+    {
+      "crate": "hashbrown",
+      "version": "0.17.2",
+      "stage": "bound",
+      "json_bytes": 2016766,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 2,
+      "skipped_count": 46,
+      "missing_capabilities": {
+        "R_BIND_DECL_MACRO": 1,
+        "R_BIND_EXTERN_TYPE": 1,
+        "R_BIND_GENERIC_TYPE": 44
+      }
+    },
+    {
+      "crate": "ahash",
+      "version": "0.8.17",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0433]: cannot find module or crate `alloc` in this scope"
+    },
+    {
+      "crate": "smallvec",
+      "version": "1.16.7",
+      "stage": "bound",
+      "json_bytes": 380929,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 1,
+      "skipped_count": 6,
+      "missing_capabilities": {
+        "R_BIND_DECL_MACRO": 1,
+        "R_BIND_EXTERN_TYPE": 1,
+        "R_BIND_GENERIC_TYPE": 3,
+        "R_BIND_UNSAFE_ITEM": 1
+      }
+    },
+    {
+      "crate": "parking_lot",
+      "version": "0.12.5",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0432]: unresolved import `lock_api`"
+    },
+    {
+      "crate": "crossbeam-utils",
+      "version": "0.8.23",
+      "stage": "bound",
+      "json_bytes": 289606,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 7,
+      "skipped_count": 2,
+      "missing_capabilities": {
+        "R_BIND_GENERIC_TYPE": 2
+      }
+    },
+    {
+      "crate": "rayon",
+      "version": "1.12.0",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0432]: unresolved import `either`"
+    },
+    {
+      "crate": "libc",
+      "version": "0.2.192",
+      "stage": "bound",
+      "json_bytes": 6659433,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 202,
+      "skipped_count": 781,
+      "missing_capabilities": {
+        "R_BIND_EXTERN_TYPE": 14,
+        "R_BIND_GENERIC_FN": 3,
+        "R_BIND_UNSAFE_ITEM": 764
+      }
+    },
+    {
+      "crate": "uuid",
+      "version": "1.30.0",
+      "stage": "bound",
+      "json_bytes": 528225,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 68,
+      "skipped_count": 43,
+      "missing_capabilities": {
+        "R_BIND_DECL_MACRO": 1,
+        "R_BIND_EXTERN_TYPE": 25,
+        "R_BIND_I128": 7,
+        "R_BIND_LIFETIME_RETURN": 8,
+        "R_BIND_OPAQUE_IMPL_TRAIT": 1,
+        "R_BIND_UNSAFE_ITEM": 1
+      }
+    },
+    {
+      "crate": "chrono",
+      "version": "0.4.45",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0432]: unresolved import `num_traits`"
+    },
+    {
+      "crate": "time",
+      "version": "0.3.55",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0433]: cannot find module or crate `time_core` in this scope"
+    },
+    {
+      "crate": "url",
+      "version": "2.5.9",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0432]: unresolved import `form_urlencoded`"
+    },
+    {
+      "crate": "http",
+      "version": "1.6.0",
+      "stage": "rustdoc_blocked",
+      "reason": "error: `std` feature currently required, support for `no_std` may be added later"
+    },
+    {
+      "crate": "hyper",
+      "version": "1.13.1",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0432]: unresolved import `http`"
+    },
+    {
+      "crate": "reqwest",
+      "version": "0.13.5",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0432]: unresolved import `futures_core`"
+    },
+    {
+      "crate": "clap",
+      "version": "4.6.7",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0432]: unresolved import `clap_builder`"
+    },
+    {
+      "crate": "base64",
+      "version": "0.23.1",
+      "stage": "bound",
+      "json_bytes": 342595,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 27,
+      "skipped_count": 4,
+      "missing_capabilities": {
+        "R_BIND_EXTERN_TYPE": 1,
+        "R_BIND_GENERIC_FN": 2,
+        "R_BIND_GENERIC_TYPE": 1
+      }
+    },
+    {
+      "crate": "hex",
+      "version": "0.4.3",
+      "stage": "bound",
+      "json_bytes": 403086,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 2,
+      "skipped_count": 3,
+      "missing_capabilities": {
+        "R_BIND_EXTERN_TYPE": 1,
+        "R_BIND_GENERIC_FN": 2
+      }
+    },
+    {
+      "crate": "sha2",
+      "version": "0.11.3",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0432]: unresolved import `digest`"
+    },
+    {
+      "crate": "digest",
+      "version": "0.11.3",
+      "stage": "rustdoc_blocked",
+      "reason": "error[E0433]: cannot find module or crate `common` in this scope"
+    },
+    {
+      "crate": "num-traits",
+      "version": "0.2.19",
+      "stage": "bound",
+      "json_bytes": 2471611,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 54,
+      "skipped_count": 13,
+      "missing_capabilities": {
+        "R_BIND_GENERIC_FN": 11,
+        "R_BIND_TRAIT_FEATURE": 2
+      }
+    },
+    {
+      "crate": "bytemuck",
+      "version": "1.25.2",
+      "stage": "bound",
+      "json_bytes": 532805,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 2,
+      "skipped_count": 48,
+      "missing_capabilities": {
+        "R_BIND_DECL_MACRO": 1,
+        "R_BIND_GENERIC_FN": 38,
+        "R_BIND_UNSAFE_ITEM": 9
+      }
+    },
+    {
+      "crate": "zerocopy",
+      "version": "0.8.66",
+      "stage": "rustdoc_blocked",
+      "reason": "error: environment variable `CARGO_PKG_VERSION` not defined at compile time"
+    },
+    {
+      "crate": "itoa",
+      "version": "1.0.19",
+      "stage": "bound",
+      "json_bytes": 80859,
+      "status": "wrapped_with_diagnostics",
+      "total_wrapped": 2,
+      "skipped_count": 2,
+      "missing_capabilities": {
+        "R_BIND_GENERIC_FN": 1,
+        "R_BIND_TRAIT_FEATURE": 1
+      }
+    }
+  ]
+}

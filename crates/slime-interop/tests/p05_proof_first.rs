@@ -292,7 +292,7 @@ fn defect_missing_safe_nonblocking_callback_async_and_borrow_report() {
         files.lib_rs.contains("pub struct CancelToken")
             && files.lib_rs.contains("pub struct CompletionHandle")
             && files.lib_rs.contains("pub struct BoundedScheduler")
-            && files.lib_rs.contains("impl core::future::Future for CompletionFuture"),
+            && files.lib_rs.contains("impl<T> core::future::Future for CompletionFuture<T>"),
         "DEFECT: generated crate lacks safe CancelToken, CompletionHandle/Future, and BoundedScheduler adapters"
     );
     assert!(
