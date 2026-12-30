@@ -1737,3 +1737,45 @@ fn structured_uniform_layout_pack_unpack_and_mat2_ranges() {
     assert_eq!(layout.unpack(&gpu).expect("unpack GPU layout"), packed);
     assert_eq!(bundle.shaders.spirv_words[0], 0x0723_0203);
 }
+
+#[test]
+fn mangled_entry_point_resolves_resource_and_metal_manifest_names() {
+    let mut m = GpuModule::new("mangled_entry_manifest");
+    let frame = m.add_global(GpuGlobalVar {
+        name: "frame".into(),
+        group: 0,
+        binding: 0,
+        space: GpuAddressSpace::Uniform,
+        ty: GpuType::vec4(),
+        source_table: None,
+        source_column: None,
+    });
+    m.add_function(GpuFunction {
+        name: "__pkg_vela_shade__shade".into(),
+        params: vec![GpuParam {
+            name: "uv".into(),
+            mutable: false,
+            ty: GpuType::vec2(),
+            binding: Some(GpuIoBinding::Location(0)),
+        }],
+        ret: GpuReturn { ty: GpuType::vec4(), binding: Some(GpuIoBinding::Location(0)) },
+        stage: Some(GpuStage::Fragment),
+        workgroup_size: None,
+        body: vec![GpuStmt::Return(Some(GpuExpr::Global(frame)))],
+    });
+    let bundle = compile_gpu_module(&m, &BackendLimits::default(), &CompileOptions::default())
+        .expect("mangled entry point resolves readable resource bindings");
+    let entry = &bundle.manifest.entry_points[0];
+    assert_eq!(entry.source_name, "shade");
+    assert_eq!(bundle.manifest.uniforms[0].entries, vec![entry.shader_name.clone()]);
+    assert!(!bundle.manifest.metal_bindings.is_empty());
+    assert!(
+        bundle
+            .manifest
+            .metal_bindings
+            .iter()
+            .all(|binding| binding.entry == entry.msl_name),
+        "{:?}",
+        bundle.manifest.metal_bindings
+    );
+}

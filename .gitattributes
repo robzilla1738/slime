@@ -3,3 +3,4 @@ slime.toml text eol=lf
 slime.lock text eol=lf
 std/** text eol=lf
 skills/slime/SKILL.md text eol=lf
+.github/workflows/*.yml text eol=lf
