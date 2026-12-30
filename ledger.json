@@ -250,6 +250,12 @@
    "since": "2026-12-30T01:11:50Z",
    "until": "2026-12-30T13:11:50Z"
   },
+  "H12": {
+   "agent": "maple",
+   "branch": "v0.1.0/work/H12-split-the-parser-and-name-resolution",
+   "since": "2026-12-30T01:17:19Z",
+   "until": "2026-12-30T13:17:19Z"
+  },
   "H13": {
    "agent": "birch",
    "branch": "v0.1.0/work/H13-split-the-command-line-tool",
