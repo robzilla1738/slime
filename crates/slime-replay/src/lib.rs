@@ -10,6 +10,7 @@ pub mod error;
 pub mod identity;
 pub mod lang_gen;
 pub mod mini_json;
+pub mod multicore;
 pub mod native_lifecycle;
 pub mod policy;
 pub mod prop;
