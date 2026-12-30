@@ -142,7 +142,7 @@ cargo +nightly build --offline --manifest-path <bound_dir>/Cargo.toml --target-d
 | Cargo `rustdoc` JSON extracted (`rustdoc_ok`) | **`50 / 50`** (`rustdoc_blocked = 0`) |
 | `rust_bind` succeeded (`bind_ok`) | **`50 / 50`** (`bind_err = 0`) |
 | `wrapped_complete` | **`1`** (`sha2`: 10 wrapped, 0 skipped) |
-| `wrapped_with_diagnostics` | **`43`** (e.g. `time`: 329 / 57; `regex-syntax`: 311 / 22; `syn`: 252 / 124; `chrono`: 215 / 66; `libc`: 202 / 781; `aho-corasick`: 127 / 49; `regex`: 118 / 59; `http`: 94 / 50; `memchr`: 78 / 54; `proc-macro2`: 74 / 7; `reqwest`: 71 / 78; `uuid`: 68 / 45; `num-traits`: 56 / 13; `rand`: 44 / 20; `bytes`: 34 / 13; `base64`: 34 / 13; `serde_json`: 25 / 36; `digest`: 24 / 6; `rayon`: 20 / 128; `hyper`: 20 / 6; `log`: 17 / 17; `parking_lot`: 16 / 12; `crossbeam-utils`: 16 / 15) |
+| `wrapped_with_diagnostics` | **`43`** (e.g. `time`: 329 / 57; `regex-syntax`: 309 / 23; `syn`: 252 / 124; `chrono`: 215 / 66; `libc`: 202 / 781; `aho-corasick`: 127 / 49; `regex`: 117 / 60; `http`: 94 / 50; `memchr`: 78 / 54; `proc-macro2`: 74 / 7; `reqwest`: 71 / 78; `uuid`: 68 / 45; `num-traits`: 56 / 13; `rand`: 44 / 20; `bytes`: 34 / 13; `base64`: 34 / 13; `serde_json`: 25 / 36; `digest`: 24 / 6; `rayon`: 20 / 128; `hyper`: 20 / 6; `log`: 17 / 17; `parking_lot`: 16 / 12; `crossbeam-utils`: 16 / 15) |
 | `diagnostics_only` | **`6`** (proc-macro / decl-macro / pure external-crate re-export facades: `serde`, `serde_derive`, `cfg-if`, `thiserror`, `futures`, `clap`) |
 | Generated `lib.slime` passed `slime check` | **`50 / 50`** |
 | Generated Rust shim passed `cargo +nightly check --offline` | **`50 / 50`** |
