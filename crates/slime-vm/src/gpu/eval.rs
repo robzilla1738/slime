@@ -74,7 +74,7 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                         if components.len() == 1 {
                             let c = components[0] as usize;
                             Ok(match scalar {
-                                GpuScalar::F32 => OracleValue::F32(lanes[c]),
+                                GpuScalar::F16 | GpuScalar::F32 => OracleValue::F32(lanes[c]),
                                 GpuScalar::I32 => OracleValue::I32(bits[c] as i32),
                                 GpuScalar::U32 => OracleValue::U32(bits[c]),
                                 GpuScalar::Bool => OracleValue::Bool(bits[c] != 0),
@@ -472,6 +472,23 @@ fn literal_to_value(lit: GpuLiteral) -> OracleValue {
         GpuLiteral::Bool(b) => OracleValue::Bool(b),
         GpuLiteral::I32(v) => OracleValue::I32(v),
         GpuLiteral::U32(v) => OracleValue::U32(v),
+        GpuLiteral::F16(bits) => {
+            let sign = u32::from((bits >> 15) & 1) << 31;
+            let exp = u32::from((bits >> 10) & 0x1f);
+            let frac = u32::from(bits & 0x3ff);
+            let f = if exp == 0 && frac == 0 {
+                f32::from_bits(sign)
+            } else if exp == 31 {
+                f32::from_bits(sign | 0x7f80_0000 | (frac << 13))
+            } else if exp == 0 {
+                let (mut e, mut m) = (-14i32, frac);
+                while (m & 0x400) == 0 { m <<= 1; e -= 1; }
+                f32::from_bits(sign | (((e + 127) as u32) << 23) | ((m & 0x3ff) << 13))
+            } else {
+                f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13))
+            };
+            OracleValue::F32(f)
+        }
         GpuLiteral::F32(v) => OracleValue::F32(v),
     }
 }
@@ -509,7 +526,7 @@ fn read_index(
             }
             let i = idx as usize;
             Ok(match scalar {
-                GpuScalar::F32 => OracleValue::F32(lanes[i]),
+                GpuScalar::F16 | GpuScalar::F32 => OracleValue::F32(lanes[i]),
                 GpuScalar::I32 => OracleValue::I32(bits[i] as i32),
                 GpuScalar::U32 => OracleValue::U32(bits[i]),
                 GpuScalar::Bool => OracleValue::Bool(bits[i] != 0),
@@ -861,6 +878,9 @@ fn eval_bitcast(v: OracleValue, to: GpuScalar) -> Result<OracleValue, OracleErro
         }
     };
     Ok(match to {
+        GpuScalar::F16 => {
+            return Err(OracleError::Execution("cannot bitcast 32-bit value to f16".into()));
+        }
         GpuScalar::F32 => OracleValue::F32(f32::from_bits(bits)),
         GpuScalar::U32 => OracleValue::U32(bits),
         GpuScalar::I32 => OracleValue::I32(bits as i32),

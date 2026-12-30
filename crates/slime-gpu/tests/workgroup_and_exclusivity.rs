@@ -643,7 +643,15 @@ fn workgroup_scalar_struct_and_storage_barrier_compile() {
 
     m.add_function(GpuFunction {
         name: "main".into(),
-        params: vec![lid_param("lid")],
+        params: vec![
+            lid_param("lid"),
+            GpuParam {
+                mutable: false,
+                name: "gid".into(),
+                ty: GpuType::vec3u(),
+                binding: Some(GpuIoBinding::Builtin(GpuBuiltin::GlobalInvocationId)),
+            },
+        ],
         ret: GpuReturn {
             ty: GpuType::Unit,
             binding: None,
@@ -651,19 +659,27 @@ fn workgroup_scalar_struct_and_storage_barrier_compile() {
         stage: Some(GpuStage::Compute),
         workgroup_size: Some([32, 1, 1]),
         body: vec![
-            GpuStmt::Assign {
-                target: GpuPlace::global(shared_scalar),
-                value: GpuExpr::Literal(GpuLiteral::U32(1)),
-            },
-            GpuStmt::Assign {
-                target: GpuPlace::global(shared_struct).field(0),
-                value: GpuExpr::Literal(GpuLiteral::U32(42)),
+            // Guard scalar/struct workgroup initialization to lane 0 and index
+            // storage output by global_invocation_id so the fixture is race-free.
+            GpuStmt::If {
+                cond: bin(GpuBinaryOp::Eq, vec_x(GpuExpr::Param(0)), GpuExpr::Literal(GpuLiteral::U32(0))),
+                then_body: vec![
+                    GpuStmt::Assign {
+                        target: GpuPlace::global(shared_scalar),
+                        value: GpuExpr::Literal(GpuLiteral::U32(1)),
+                    },
+                    GpuStmt::Assign {
+                        target: GpuPlace::global(shared_struct).field(0),
+                        value: GpuExpr::Literal(GpuLiteral::U32(42)),
+                    },
+                ],
+                else_body: Vec::new(),
             },
             GpuStmt::barrier(GpuBarrier::All),
             GpuStmt::barrier(GpuBarrier::Storage),
             store_idx(
                 out,
-                vec_x(GpuExpr::Param(0)),
+                vec_x(GpuExpr::Param(1)),
                 bin(
                     GpuBinaryOp::Add,
                     GpuExpr::Global(shared_scalar),

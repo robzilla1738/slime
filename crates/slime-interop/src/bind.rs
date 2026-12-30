@@ -401,12 +401,14 @@ pub fn bind_header(opts: &BindOptions) -> Result<BoundResult, BindError> {
     let header_text = fs::read_to_string(header_path).unwrap_or_default();
     let header_macro_names = collect_header_macro_names(&header_text);
 
-    let mut bound = parse_clang_ast_json(
+    let long_is_64 = target_long_is_64(opts.target_abi, opts.target_triple.as_deref());
+    let mut bound = parse_clang_ast_json_with_long_width(
         &ast_json,
         &header_path.to_string_lossy(),
         &opts.package_name,
         opts.target_abi,
         opts.allow_system_decls,
+        long_is_64,
     )?;
 
     let mut constants = extract_macro_constants(&macro_defs, &header_macro_names);
@@ -507,13 +509,44 @@ pub fn parse_clang_ast_json(
     target_abi: TargetAbi,
     allow_system_decls: bool,
 ) -> Result<BoundHeader, BindError> {
+    parse_clang_ast_json_with_long_width(
+        ast_json,
+        source_header,
+        package_name,
+        target_abi,
+        allow_system_decls,
+        target_abi.ptr_bytes >= 8,
+    )
+}
+
+fn target_long_is_64(abi: TargetAbi, triple: Option<&str>) -> bool {
+    if abi.ptr_bytes < 8 {
+        return false;
+    }
+    if let Some(t) = triple {
+        let lower = t.to_ascii_lowercase();
+        if lower.contains("windows") || lower.contains("msvc") || lower.contains("mingw") {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_clang_ast_json_with_long_width(
+    ast_json: &str,
+    source_header: &str,
+    package_name: &str,
+    target_abi: TargetAbi,
+    allow_system_decls: bool,
+    long_is_64: bool,
+) -> Result<BoundHeader, BindError> {
     let root = Json::parse(ast_json).map_err(BindError::InvalidAstJson)?;
     let inner = root
         .get("inner")
         .and_then(Json::as_array)
         .ok_or_else(|| BindError::InvalidAstJson("missing top-level `inner` array".to_owned()))?;
 
-    let target_norm = normalize_header_key(source_header);
+    let target_key = normalize_header_key(source_header);
     let mut typedefs_map: BTreeMap<String, CType> = BTreeMap::new();
     let mut typedef_list: Vec<BoundTypedef> = Vec::new();
     let mut structs_map: BTreeMap<String, BoundStruct> = BTreeMap::new();
@@ -525,10 +558,22 @@ pub fn parse_clang_ast_json(
     let mut last_file: Option<String> = None;
     let mut anon_enum_idx = 0usize;
 
-    // Pass 1: gather typedefs from all included files so desugared lookups work reliably.
+    // Pass 1: gather typedefs and anonymous record definitions by AST id.
     let mut raw_typedefs: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut records_by_id: HashMap<String, &Json> = HashMap::new();
     for node in inner {
-        if node.get("kind").and_then(Json::as_str) == Some("TypedefDecl") {
+        let kind = node.get("kind").and_then(Json::as_str);
+        if kind == Some("RecordDecl") {
+            let complete = node
+                .get("completeDefinition")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
+            if complete {
+                if let Some(id) = node.get("id").and_then(Json::as_str) {
+                    records_by_id.insert(id.to_owned(), node);
+                }
+            }
+        } else if kind == Some("TypedefDecl") {
             if let Some(name) = node.get("name").and_then(Json::as_str) {
                 if let Some(ty_obj) = node.get("type") {
                     if let Some(qt) = ty_obj.get("qualType").and_then(Json::as_str) {
@@ -550,7 +595,7 @@ pub fn parse_clang_ast_json(
         }
         let in_target = allow_system_decls
             || match &last_file {
-                Some(f) => header_matches(f, &target_norm),
+                Some(f) => header_matches(f, &target_key),
                 None => true,
             };
         if !in_target {
@@ -567,12 +612,32 @@ pub fn parse_clang_ast_json(
                 if is_compiler_builtin_name(name) {
                     continue;
                 }
+                if let Some(rec_id) = find_typedef_record_id(node) {
+                    if let Some(rec_node) = records_by_id.get(rec_id) {
+                        let rec_name = rec_node.get("name").and_then(Json::as_str).unwrap_or("");
+                        if rec_name.is_empty() && !structs_map.contains_key(name) {
+                            let is_union = rec_node.get("tagUsed").and_then(Json::as_str) == Some("union");
+                            let fields = extract_record_fields(rec_node, &raw_typedefs, long_is_64);
+                            structs_map.insert(
+                                name.to_owned(),
+                                BoundStruct {
+                                    name: name.to_owned(),
+                                    is_opaque: false,
+                                    is_union,
+                                    fields,
+                                    layout: None,
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                }
                 let Some(ty_obj) = node.get("type") else {
                     continue;
                 };
                 let qt = ty_obj.get("qualType").and_then(Json::as_str).unwrap_or("");
                 let dq = ty_obj.get("desugaredQualType").and_then(Json::as_str);
-                let parsed = parse_c_type(qt, dq);
+                let parsed = parse_c_type_with_width(qt, dq, long_is_64);
                 if matches!(&parsed, CType::Named(n) if n == name) {
                     continue;
                 }
@@ -606,50 +671,7 @@ pub fn parse_clang_ast_json(
                     });
                     continue;
                 }
-                let mut fields = Vec::new();
-                let mut anon_idx = 0usize;
-                if let Some(children) = node.get("inner").and_then(Json::as_array) {
-                    for ch in children {
-                        if ch.get("kind").and_then(Json::as_str) != Some("FieldDecl") {
-                            continue;
-                        }
-                        let raw_name = ch.get("name").and_then(Json::as_str).unwrap_or("");
-                        let fname = if raw_name.is_empty() {
-                            anon_idx += 1;
-                            format!("_anon_{anon_idx}")
-                        } else {
-                            raw_name.to_owned()
-                        };
-                        let is_bitfield = ch
-                            .get("isBitfield")
-                            .and_then(Json::as_bool)
-                            .unwrap_or(false);
-                        let ty_obj = ch.get("type");
-                        let qt = ty_obj
-                            .and_then(|t| t.get("qualType"))
-                            .and_then(Json::as_str)
-                            .unwrap_or("int");
-                        let dq = ty_obj
-                            .and_then(|t| t.get("desugaredQualType"))
-                            .and_then(Json::as_str);
-                        let cty = resolve_scalar_typedefs(parse_c_type(qt, dq), &raw_typedefs, 0);
-                        let note = match &cty {
-                            CType::FnPtr { signature } => Some(format!("callback: {signature}")),
-                            CType::Unsupported(raw) => Some(format!("unsupported C type: {raw}")),
-                            _ if is_bitfield => Some("bitfield".to_owned()),
-                            _ => None,
-                        };
-                        fields.push(BoundField {
-                            name: fname,
-                            ty: cty,
-                            offset: 0,
-                            size: None,
-                            padding_before: 0,
-                            is_bitfield,
-                            note,
-                        });
-                    }
-                }
+                let fields = extract_record_fields(node, &raw_typedefs, long_is_64);
                 structs_map.insert(
                     name.to_owned(),
                     BoundStruct {
@@ -711,9 +733,19 @@ pub fn parse_clang_ast_json(
                         .is_some_and(|qt| qt.contains("..."));
                 if is_variadic {
                     if skipped_names.insert(name.to_owned()) {
+                        let fixed = extract_fn_params(node, &raw_typedefs, long_is_64)
+                            .into_iter()
+                            .map(|p| format!("{}: {}", p.name, p.ty.to_slime()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let reason = if fixed.is_empty() {
+                            "variadic C function".to_owned()
+                        } else {
+                            format!("variadic C function (fixed params: {fixed})")
+                        };
                         skipped.push(SkippedDecl {
                             name: name.to_owned(),
-                            reason: "variadic C function".to_owned(),
+                            reason,
                         });
                     }
                     continue;
@@ -724,42 +756,9 @@ pub fn parse_clang_ast_json(
                     .and_then(Json::as_str)
                     .unwrap_or("int ()");
                 let ret_qt = extract_return_qual_type(fn_qt);
-                let ret_raw = parse_c_type(ret_qt, None);
-                let ret = resolve_scalar_typedefs(ret_raw, &raw_typedefs, 0);
-
-                let mut params = Vec::new();
-                if let Some(children) = node.get("inner").and_then(Json::as_array) {
-                    let mut p_idx = 0usize;
-                    let mut used_pnames: BTreeSet<String> = BTreeSet::new();
-                    for ch in children {
-                        if ch.get("kind").and_then(Json::as_str) != Some("ParmVarDecl") {
-                            continue;
-                        }
-                        let raw_p = ch.get("name").and_then(Json::as_str).unwrap_or("");
-                        let mut pname = if raw_p.is_empty() {
-                            format!("arg{p_idx}")
-                        } else {
-                            sanitize_ident(raw_p)
-                        };
-                        while !used_pnames.insert(pname.clone()) {
-                            pname = format!("{pname}_{p_idx}");
-                        }
-                        p_idx += 1;
-                        let ty_obj = ch.get("type");
-                        let qt = ty_obj
-                            .and_then(|t| t.get("qualType"))
-                            .and_then(Json::as_str)
-                            .unwrap_or("int");
-                        let dq = ty_obj
-                            .and_then(|t| t.get("desugaredQualType"))
-                            .and_then(Json::as_str);
-                        let pty = resolve_scalar_typedefs(parse_c_type(qt, dq), &raw_typedefs, 0);
-                        params.push(BoundParam {
-                            name: pname,
-                            ty: pty,
-                        });
-                    }
-                }
+                let ret_raw = parse_c_type_with_width(ret_qt, None, long_is_64);
+                let ret = resolve_scalar_typedefs(ret_raw, &raw_typedefs, 0, long_is_64);
+                let params = extract_fn_params(node, &raw_typedefs, long_is_64);
 
                 let (has_mut_ptr, has_callback, fidelity, fidelity_reason) =
                     classify_fn_fidelity(&params, &ret);
@@ -781,7 +780,7 @@ pub fn parse_clang_ast_json(
     let layout_snapshot: BTreeMap<String, BoundStruct> = structs_map.clone();
     for st in structs_map.values_mut() {
         if !st.is_opaque {
-            compute_struct_layout(st, &layout_snapshot, &raw_typedefs, target_abi);
+            compute_struct_layout(st, &layout_snapshot, &raw_typedefs, target_abi, long_is_64);
         }
     }
 
@@ -825,7 +824,7 @@ pub fn parse_clang_ast_json(
             continue;
         }
         if let Some((qt, dq)) = raw_typedefs.get(&name) {
-            let parsed = parse_c_type(qt, dq.as_deref());
+            let parsed = parse_c_type_with_width(qt, dq.as_deref(), long_is_64);
             if !matches!(&parsed, CType::Named(n) if n == &name)
                 && !matches!(&parsed, CType::Unsupported(_))
             {
@@ -843,7 +842,7 @@ pub fn parse_clang_ast_json(
     typedef_list.retain(|td| !structs_map.contains_key(&td.name));
 
     let functions: Vec<BoundFunc> = funcs_map.into_values().collect();
-    let linear_handles = detect_linear_handles(&functions, &raw_typedefs, &structs_map);
+    let linear_handles = detect_linear_handles(&functions, &raw_typedefs, &structs_map, long_is_64);
     let capability_name = format!("{}Cap", to_pascal_case(package_name));
 
     Ok(BoundHeader {
@@ -903,6 +902,7 @@ fn detect_linear_handles(
     functions: &[BoundFunc],
     raw_typedefs: &HashMap<String, (String, Option<String>)>,
     structs: &BTreeMap<String, BoundStruct>,
+    long_is_64: bool,
 ) -> Vec<LinearHandlePair> {
     const PAIRS: &[(&str, &str, &str)] = &[
         ("open", "close", "open/close"),
@@ -921,7 +921,7 @@ fn detect_linear_handles(
         let base_no_ver = strip_version_suffix(base);
         for (pidx, &(ctor_kw, dtor_kw, _)) in PAIRS.iter().enumerate() {
             if let Some(stem) = match_lifecycle_keyword(base_no_ver, ctor_kw) {
-                for h in candidate_ctor_handles(f, raw_typedefs, structs) {
+                for h in candidate_ctor_handles(f, raw_typedefs, structs, long_is_64) {
                     ctors
                         .entry(h)
                         .or_default()
@@ -929,7 +929,7 @@ fn detect_linear_handles(
                 }
             }
             if let Some(stem) = match_lifecycle_keyword(base_no_ver, dtor_kw) {
-                if let Some(h) = candidate_dtor_handle(f, raw_typedefs, structs) {
+                if let Some(h) = candidate_dtor_handle(f, raw_typedefs, structs, long_is_64) {
                     dtors
                         .entry(h)
                         .or_default()
@@ -1027,11 +1027,47 @@ fn stems_compatible(a: &str, b: &str) -> bool {
     a == b || a.trim_matches('_') == b.trim_matches('_')
 }
 
+fn propose_ownership_note(f: &BoundFunc, handles: &[LinearHandlePair]) -> String {
+    let mut notes = Vec::new();
+    let is_dtor = handles.iter().any(|h| h.destructor == f.name);
+    let is_ctor = handles.iter().any(|h| h.constructors.contains(&f.name));
+    if matches!(f.ret, CType::Ptr { const_pointee: false, .. }) {
+        notes.push(if is_ctor {
+            "return=owned_ret".to_owned()
+        } else {
+            "return=borrowed_mut_or_owned".to_owned()
+        });
+    } else if matches!(f.ret, CType::Ptr { const_pointee: true, .. }) {
+        notes.push("return=borrowed_static_or_callee".to_owned());
+    }
+    for (idx, p) in f.params.iter().enumerate() {
+        let cls = match &p.ty {
+            CType::FnPtr { .. } => "callback_borrowed",
+            CType::Ptr { pointee, const_pointee: false }
+                if matches!(pointee.as_ref(), CType::Ptr { .. }) && is_ctor =>
+            {
+                "owned_out_transfer"
+            }
+            CType::Ptr { const_pointee: false, .. } if idx == 0 && is_dtor => "owned_consumed",
+            CType::Ptr { const_pointee: false, .. } => "borrowed_out_or_mut",
+            CType::Ptr { const_pointee: true, .. } => "borrowed_in",
+            _ => continue,
+        };
+        notes.push(format!("{}={cls}", p.name));
+    }
+    if notes.is_empty() {
+        "value".to_owned()
+    } else {
+        notes.join("; ")
+    }
+}
+
 fn unwrap_handle_name(
     ty: &CType,
     raw_typedefs: &HashMap<String, (String, Option<String>)>,
     structs: &BTreeMap<String, BoundStruct>,
     depth: usize,
+    long_is_64: bool,
 ) -> Option<String> {
     if depth > 6 {
         return None;
@@ -1041,16 +1077,16 @@ fn unwrap_handle_name(
             if matches!(pointee.as_ref(), CType::Void) {
                 return None;
             }
-            unwrap_handle_name(pointee, raw_typedefs, structs, depth + 1)
+            unwrap_handle_name(pointee, raw_typedefs, structs, depth + 1, long_is_64)
         }
         CType::Named(name) => {
             if structs.contains_key(name) {
                 return Some(name.clone());
             }
             if let Some((qt, dq)) = raw_typedefs.get(name) {
-                let target = parse_c_type(qt, dq.as_deref());
+                let target = parse_c_type_with_width(qt, dq.as_deref(), long_is_64);
                 if !matches!(&target, CType::Named(n) if n == name) {
-                    if let Some(found) = unwrap_handle_name(&target, raw_typedefs, structs, depth + 1)
+                    if let Some(found) = unwrap_handle_name(&target, raw_typedefs, structs, depth + 1, long_is_64)
                     {
                         return Some(found);
                     }
@@ -1069,9 +1105,10 @@ fn candidate_ctor_handles(
     f: &BoundFunc,
     raw_typedefs: &HashMap<String, (String, Option<String>)>,
     structs: &BTreeMap<String, BoundStruct>,
+    long_is_64: bool,
 ) -> Vec<String> {
     let mut handles = Vec::new();
-    if let Some(h) = unwrap_handle_name(&f.ret, raw_typedefs, structs, 0) {
+    if let Some(h) = unwrap_handle_name(&f.ret, raw_typedefs, structs, 0, long_is_64) {
         handles.push(h);
     }
     for p in &f.params {
@@ -1079,7 +1116,7 @@ fn candidate_ctor_handles(
         // or caller-allocated init `T *` (e.g., `deflateInit_(z_streamp, ...)`).
         let is_out_or_mut = matches!(&p.ty, CType::Ptr { const_pointee: false, .. });
         if is_out_or_mut {
-            if let Some(h) = unwrap_handle_name(&p.ty, raw_typedefs, structs, 0) {
+            if let Some(h) = unwrap_handle_name(&p.ty, raw_typedefs, structs, 0, long_is_64) {
                 handles.push(h);
             }
         }
@@ -1093,9 +1130,133 @@ fn candidate_dtor_handle(
     f: &BoundFunc,
     raw_typedefs: &HashMap<String, (String, Option<String>)>,
     structs: &BTreeMap<String, BoundStruct>,
+    long_is_64: bool,
 ) -> Option<String> {
     let first = f.params.first()?;
-    unwrap_handle_name(&first.ty, raw_typedefs, structs, 0)
+    unwrap_handle_name(&first.ty, raw_typedefs, structs, 0, long_is_64)
+}
+
+fn find_typedef_record_id(node: &Json) -> Option<&str> {
+    let children = node.get("inner")?.as_array()?;
+    for ch in children {
+        match ch.get("kind").and_then(Json::as_str) {
+            Some("RecordType") => {
+                if let Some(id) = ch.get("decl").and_then(|d| d.get("id")).and_then(Json::as_str) {
+                    return Some(id);
+                }
+            }
+            Some("ElaboratedType" | "AttributedType" | "ParenType") => {
+                if let Some(id) = find_typedef_record_id(ch) {
+                    return Some(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_record_fields(
+    node: &Json,
+    raw_typedefs: &HashMap<String, (String, Option<String>)>,
+    long_is_64: bool,
+) -> Vec<BoundField> {
+    let mut fields = Vec::new();
+    let mut anon_idx = 0usize;
+    if let Some(children) = node.get("inner").and_then(Json::as_array) {
+        for ch in children {
+            if ch.get("kind").and_then(Json::as_str) != Some("FieldDecl") {
+                continue;
+            }
+            let raw_name = ch.get("name").and_then(Json::as_str).unwrap_or("");
+            let fname = if raw_name.is_empty() {
+                anon_idx += 1;
+                format!("_anon_{anon_idx}")
+            } else {
+                raw_name.to_owned()
+            };
+            let is_bitfield = ch
+                .get("isBitfield")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
+            let ty_obj = ch.get("type");
+            let qt = ty_obj
+                .and_then(|t| t.get("qualType"))
+                .and_then(Json::as_str)
+                .unwrap_or("int");
+            let dq = ty_obj
+                .and_then(|t| t.get("desugaredQualType"))
+                .and_then(Json::as_str);
+            let cty = resolve_scalar_typedefs(
+                parse_c_type_with_width(qt, dq, long_is_64),
+                raw_typedefs,
+                0,
+                long_is_64,
+            );
+            let note = match &cty {
+                CType::FnPtr { signature } => Some(format!("callback: {signature}")),
+                CType::Unsupported(raw) => Some(format!("unsupported C type: {raw}")),
+                _ if is_bitfield => Some("bitfield".to_owned()),
+                _ => None,
+            };
+            fields.push(BoundField {
+                name: fname,
+                ty: cty,
+                offset: 0,
+                size: None,
+                padding_before: 0,
+                is_bitfield,
+                note,
+            });
+        }
+    }
+    fields
+}
+
+fn extract_fn_params(
+    node: &Json,
+    raw_typedefs: &HashMap<String, (String, Option<String>)>,
+    long_is_64: bool,
+) -> Vec<BoundParam> {
+    let mut params = Vec::new();
+    if let Some(children) = node.get("inner").and_then(Json::as_array) {
+        let mut p_idx = 0usize;
+        let mut used_pnames: BTreeSet<String> = BTreeSet::new();
+        for ch in children {
+            if ch.get("kind").and_then(Json::as_str) != Some("ParmVarDecl") {
+                continue;
+            }
+            let raw_p = ch.get("name").and_then(Json::as_str).unwrap_or("");
+            let mut pname = if raw_p.is_empty() {
+                format!("arg{p_idx}")
+            } else {
+                sanitize_ident(raw_p)
+            };
+            while !used_pnames.insert(pname.clone()) {
+                pname = format!("{pname}_{p_idx}");
+            }
+            p_idx += 1;
+            let ty_obj = ch.get("type");
+            let qt = ty_obj
+                .and_then(|t| t.get("qualType"))
+                .and_then(Json::as_str)
+                .unwrap_or("int");
+            let dq = ty_obj
+                .and_then(|t| t.get("desugaredQualType"))
+                .and_then(Json::as_str);
+            let pty = resolve_scalar_typedefs(
+                parse_c_type_with_width(qt, dq, long_is_64),
+                raw_typedefs,
+                0,
+                long_is_64,
+            );
+            params.push(BoundParam {
+                name: pname,
+                ty: pty,
+            });
+        }
+    }
+    params
 }
 
 fn compute_struct_layout(
@@ -1103,13 +1264,14 @@ fn compute_struct_layout(
     all_structs: &BTreeMap<String, BoundStruct>,
     raw_typedefs: &HashMap<String, (String, Option<String>)>,
     abi: TargetAbi,
+    long_is_64: bool,
 ) {
     let mut offset = 0u64;
     let mut max_align = 1u64;
     let mut complete = true;
     for field in &mut st.fields {
         let Some((sz, al)) =
-            c_type_size_align(&field.ty, all_structs, raw_typedefs, abi, 0)
+            c_type_size_align(&field.ty, all_structs, raw_typedefs, abi, long_is_64, 0)
         else {
             complete = false;
             field.size = None;
@@ -1143,6 +1305,7 @@ fn c_type_size_align(
     structs: &BTreeMap<String, BoundStruct>,
     raw_typedefs: &HashMap<String, (String, Option<String>)>,
     abi: TargetAbi,
+    long_is_64: bool,
     depth: usize,
 ) -> Option<(u64, u64)> {
     if depth > 8 {
@@ -1158,7 +1321,7 @@ fn c_type_size_align(
         CType::I64 | CType::U64 | CType::F64 => Some((8, align64)),
         CType::ISize | CType::USize | CType::Ptr { .. } | CType::FnPtr { .. } => Some((ptr, ptr)),
         CType::Array { elem, len } => {
-            let (es, ea) = c_type_size_align(elem, structs, raw_typedefs, abi, depth + 1)?;
+            let (es, ea) = c_type_size_align(elem, structs, raw_typedefs, abi, long_is_64, depth + 1)?;
             Some((es.checked_mul(*len)?, ea))
         }
         CType::Named(name) => {
@@ -1170,7 +1333,7 @@ fn c_type_size_align(
                 let mut ma = 1u64;
                 for f in &st.fields {
                     let (fs, fa) =
-                        c_type_size_align(&f.ty, structs, raw_typedefs, abi, depth + 1)?;
+                        c_type_size_align(&f.ty, structs, raw_typedefs, abi, long_is_64, depth + 1)?;
                     ma = ma.max(fa);
                     off = if st.is_union {
                         off.max(fs)
@@ -1181,9 +1344,9 @@ fn c_type_size_align(
                 return Some((align_up(off, ma), ma));
             }
             if let Some((qt, dq)) = raw_typedefs.get(name) {
-                let target = parse_c_type(qt, dq.as_deref());
+                let target = parse_c_type_with_width(qt, dq.as_deref(), long_is_64);
                 if !matches!(&target, CType::Named(n) if n == name) {
-                    return c_type_size_align(&target, structs, raw_typedefs, abi, depth + 1);
+                    return c_type_size_align(&target, structs, raw_typedefs, abi, long_is_64, depth + 1);
                 }
             }
             // Fallback: enums are `int`-sized in standard C11.
@@ -1209,6 +1372,7 @@ fn resolve_scalar_typedefs(
     ty: CType,
     raw_typedefs: &HashMap<String, (String, Option<String>)>,
     depth: usize,
+    long_is_64: bool,
 ) -> CType {
     if depth > 8 {
         return ty;
@@ -1219,15 +1383,15 @@ fn resolve_scalar_typedefs(
             pointee,
         } => CType::Ptr {
             const_pointee,
-            pointee: Box::new(resolve_scalar_typedefs(*pointee, raw_typedefs, depth + 1)),
+            pointee: Box::new(resolve_scalar_typedefs(*pointee, raw_typedefs, depth + 1, long_is_64)),
         },
         CType::Array { elem, len } => CType::Array {
-            elem: Box::new(resolve_scalar_typedefs(*elem, raw_typedefs, depth + 1)),
+            elem: Box::new(resolve_scalar_typedefs(*elem, raw_typedefs, depth + 1, long_is_64)),
             len,
         },
         CType::Named(ref name) => {
             if let Some((qt, dq)) = raw_typedefs.get(name) {
-                let parsed = parse_c_type(qt, dq.as_deref());
+                let parsed = parse_c_type_with_width(qt, dq.as_deref(), long_is_64);
                 if !matches!(&parsed, CType::Named(n) if n == name)
                     && matches!(
                         parsed,
@@ -1249,7 +1413,7 @@ fn resolve_scalar_typedefs(
                             | CType::FnPtr { .. }
                     )
                 {
-                    return resolve_scalar_typedefs(parsed, raw_typedefs, depth + 1);
+                    return resolve_scalar_typedefs(parsed, raw_typedefs, depth + 1, long_is_64);
                 }
             }
             ty
@@ -1259,7 +1423,15 @@ fn resolve_scalar_typedefs(
 }
 
 fn extract_return_qual_type(fn_qt: &str) -> &str {
-    // Handles both `int (const char *, sqlite3 **)` and `void (*(*)(int))(double)`.
+    // Returning a function pointer (`void (*(*)(int))(double)`) decays to a raw pointer signature.
+    if fn_qt.contains("(*") {
+        if let Some(idx) = fn_qt.find('(') {
+            if fn_qt[idx..].starts_with("(*") {
+                return fn_qt.trim();
+            }
+            return fn_qt[..idx].trim();
+        }
+    }
     if let Some(idx) = fn_qt.find('(') {
         fn_qt[..idx].trim()
     } else {
@@ -1268,21 +1440,21 @@ fn extract_return_qual_type(fn_qt: &str) -> &str {
 }
 
 /// Parses a clang C11 `qualType` string (optionally using `desugaredQualType`).
-fn parse_c_type(qual: &str, desugared: Option<&str>) -> CType {
+fn parse_c_type_with_width(qual: &str, desugared: Option<&str>, long_is_64: bool) -> CType {
     let q = strip_c_attributes(qual);
     if q.contains("(*") {
         return CType::FnPtr {
             signature: q.trim().to_owned(),
         };
     }
-    if let Some(arr) = parse_c_array(&q, desugared) {
+    if let Some(arr) = parse_c_array(&q, desugared, long_is_64) {
         return arr;
     }
-    let parsed = parse_c_ptr_or_base(&q);
+    let parsed = parse_c_ptr_or_base(&q, long_is_64);
     if matches!(&parsed, CType::Unsupported(_)) {
         if let Some(dq) = desugared {
             if dq != qual {
-                return parse_c_type(dq, None);
+                return parse_c_type_with_width(dq, None, long_is_64);
             }
         }
     }
@@ -1310,7 +1482,7 @@ fn strip_c_attributes(s: &str) -> String {
     out
 }
 
-fn parse_c_array(s: &str, desugared: Option<&str>) -> Option<CType> {
+fn parse_c_array(s: &str, desugared: Option<&str>, long_is_64: bool) -> Option<CType> {
     let trimmed = s.trim();
     if !trimmed.ends_with(']') {
         return None;
@@ -1319,14 +1491,18 @@ fn parse_c_array(s: &str, desugared: Option<&str>) -> Option<CType> {
     let dim_str = trimmed[open + 1..trimmed.len() - 1].trim();
     let len = dim_str.parse::<u64>().ok()?;
     let elem_str = trimmed[..open].trim();
-    let elem = parse_c_type(elem_str, desugared.and_then(|d| d.rfind('[').map(|i| d[..i].trim())));
+    let elem = parse_c_type_with_width(
+        elem_str,
+        desugared.and_then(|d| d.rfind('[').map(|i| d[..i].trim())),
+        long_is_64,
+    );
     Some(CType::Array {
         elem: Box::new(elem),
         len,
     })
 }
 
-fn parse_c_ptr_or_base(s: &str) -> CType {
+fn parse_c_ptr_or_base(s: &str, long_is_64: bool) -> CType {
     let mut cur = s.trim();
     // Peel trailing `*` / `* const` layers right-to-left.
     if let Some(star) = cur.rfind('*') {
@@ -1335,7 +1511,7 @@ fn parse_c_ptr_or_base(s: &str) -> CType {
         if valid_after {
             let before = cur[..star].trim();
             let (is_const, inner_str) = strip_outer_const(before);
-            let inner = parse_c_ptr_or_base(inner_str);
+            let inner = parse_c_ptr_or_base(inner_str, long_is_64);
             return CType::Ptr {
                 const_pointee: is_const,
                 pointee: Box::new(inner),
@@ -1360,11 +1536,15 @@ fn parse_c_ptr_or_base(s: &str) -> CType {
         "unsigned short" | "unsigned short int" | "uint16_t" | "__uint16_t" => CType::U16,
         "int" | "signed" | "signed int" | "int32_t" | "__int32_t" => CType::I32,
         "unsigned" | "unsigned int" | "uint32_t" | "__uint32_t" => CType::U32,
-        "long" | "long int" | "signed long" | "signed long int" | "long long"
-        | "long long int" | "signed long long" | "signed long long int" | "int64_t"
+        "long" | "long int" | "signed long" | "signed long int" => {
+            if long_is_64 { CType::I64 } else { CType::I32 }
+        }
+        "long long" | "long long int" | "signed long long" | "signed long long int" | "int64_t"
         | "__int64_t" => CType::I64,
-        "unsigned long" | "unsigned long int" | "unsigned long long"
-        | "unsigned long long int" | "uint64_t" | "__uint64_t" => CType::U64,
+        "unsigned long" | "unsigned long int" => {
+            if long_is_64 { CType::U64 } else { CType::U32 }
+        }
+        "unsigned long long" | "unsigned long long int" | "uint64_t" | "__uint64_t" => CType::U64,
         "size_t" | "__darwin_size_t" | "uintptr_t" => CType::USize,
         "ssize_t" | "__darwin_ssize_t" | "ptrdiff_t" | "intptr_t" => CType::ISize,
         "float" => CType::F32,
@@ -1444,9 +1624,12 @@ fn emit_slime_source(bound: &BoundHeader) -> String {
                 if let Some(layout) = &st.layout {
                     let _ = writeln!(
                         out,
-                        "// C11 union `{}` (size={}, align={})",
+                        "// C11 union `{}` (size={}, align={} — align explicitly in foreign buffers)",
                         st.name, layout.size, layout.align
                     );
+                    for f in &st.fields {
+                        let _ = writeln!(out, "//   variant `{}`: {}", f.name, f.ty.to_slime());
+                    }
                     let size = layout.size.max(1);
                     let _ = writeln!(out, "@copy");
                     let _ = writeln!(out, "pub struct {sname} {{");
@@ -1542,6 +1725,8 @@ fn emit_slime_source(bound: &BoundHeader) -> String {
             f.fidelity.as_str(),
             f.fidelity_reason
         );
+        let ownership = propose_ownership_note(f, &bound.linear_handles);
+        let _ = writeln!(out, "    // proposed ownership: {ownership}");
         let _ = writeln!(out, "    pub fn {}({params}){ret}", sanitize_ident(&f.name));
     }
     out.push_str("}\n\n");
@@ -1843,8 +2028,8 @@ fn extract_macro_constants(dm_output: &str, allowed: &BTreeSet<String>) -> Vec<B
         }
     }
     let mut resolved: BTreeMap<String, i64> = BTreeMap::new();
-    // Fixed-point passes evaluate dependent macros like `SQLITE_ABORT_ROLLBACK (SQLITE_ABORT | (2<<8))`.
-    for _ in 0..4 {
+    // Fixed-point passes evaluate chained macros up to 16 levels deep.
+    for _ in 0..16 {
         let mut progress = false;
         for (name, expr) in &raw {
             if resolved.contains_key(name) {
@@ -1876,7 +2061,7 @@ fn eval_c_int_expr(src: &str, env: &BTreeMap<String, i64>) -> Option<i64> {
         i: 0,
         env,
     };
-    let v = p.parse_bitor()?;
+    let v = p.parse_ternary()?;
     p.skip_ws();
     (p.i == p.s.len()).then_some(v)
 }
@@ -1904,6 +2089,38 @@ impl IntExprParser<'_> {
         }
     }
 
+    fn parse_ternary(&mut self) -> Option<i64> {
+        let cond = self.parse_logor()?;
+        if self.eat(b"?") {
+            let then_v = self.parse_ternary()?;
+            if !self.eat(b":") {
+                return None;
+            }
+            let else_v = self.parse_ternary()?;
+            Some(if cond != 0 { then_v } else { else_v })
+        } else {
+            Some(cond)
+        }
+    }
+
+    fn parse_logor(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_logand()?;
+        while self.eat(b"||") {
+            let rhs = self.parse_logand()?;
+            lhs = i64::from(lhs != 0 || rhs != 0);
+        }
+        Some(lhs)
+    }
+
+    fn parse_logand(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_bitor()?;
+        while self.eat(b"&&") {
+            let rhs = self.parse_bitor()?;
+            lhs = i64::from(lhs != 0 && rhs != 0);
+        }
+        Some(lhs)
+    }
+
     fn parse_bitor(&mut self) -> Option<i64> {
         let mut lhs = self.parse_bitxor()?;
         loop {
@@ -1927,12 +2144,46 @@ impl IntExprParser<'_> {
     }
 
     fn parse_bitand(&mut self) -> Option<i64> {
-        let mut lhs = self.parse_shift()?;
+        let mut lhs = self.parse_eq()?;
         loop {
             self.skip_ws();
             if self.s[self.i..].starts_with(b"&") && !self.s[self.i..].starts_with(b"&&") {
                 self.i += 1;
-                lhs &= self.parse_shift()?;
+                lhs &= self.parse_eq()?;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_eq(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_rel()?;
+        loop {
+            if self.eat(b"==") {
+                lhs = i64::from(lhs == self.parse_rel()?);
+            } else if self.eat(b"!=") {
+                lhs = i64::from(lhs != self.parse_rel()?);
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_rel(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_shift()?;
+        loop {
+            if self.eat(b"<=") {
+                lhs = i64::from(lhs <= self.parse_shift()?);
+            } else if self.eat(b">=") {
+                lhs = i64::from(lhs >= self.parse_shift()?);
+            } else if self.s[self.i..].starts_with(b"<") && !self.s[self.i..].starts_with(b"<<") {
+                self.i += 1;
+                lhs = i64::from(lhs < self.parse_shift()?);
+            } else if self.s[self.i..].starts_with(b">") && !self.s[self.i..].starts_with(b">>") {
+                self.i += 1;
+                lhs = i64::from(lhs > self.parse_shift()?);
             } else {
                 break;
             }
@@ -1963,12 +2214,36 @@ impl IntExprParser<'_> {
     }
 
     fn parse_add(&mut self) -> Option<i64> {
-        let mut lhs = self.parse_unary()?;
+        let mut lhs = self.parse_mul()?;
         loop {
             if self.eat(b"+") {
-                lhs = lhs.checked_add(self.parse_unary()?)?;
+                lhs = lhs.checked_add(self.parse_mul()?)?;
             } else if self.eat(b"-") {
-                lhs = lhs.checked_sub(self.parse_unary()?)?;
+                lhs = lhs.checked_sub(self.parse_mul()?)?;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            if self.eat(b"*") {
+                lhs = lhs.checked_mul(self.parse_unary()?)?;
+            } else if self.eat(b"/") {
+                let rhs = self.parse_unary()?;
+                if rhs == 0 {
+                    return None;
+                }
+                lhs = lhs.checked_div(rhs)?;
+            } else if self.eat(b"%") {
+                let rhs = self.parse_unary()?;
+                if rhs == 0 {
+                    return None;
+                }
+                lhs = lhs.checked_rem(rhs)?;
             } else {
                 break;
             }
@@ -1978,7 +2253,12 @@ impl IntExprParser<'_> {
 
     fn parse_unary(&mut self) -> Option<i64> {
         if self.eat(b"(") {
-            let v = self.parse_bitor()?;
+            let saved = self.i;
+            if let Some(val) = self.try_skip_int_cast() {
+                return Some(val);
+            }
+            self.i = saved;
+            let v = self.parse_ternary()?;
             return self.eat(b")").then_some(v);
         }
         if self.eat(b"-") {
@@ -1989,6 +2269,9 @@ impl IntExprParser<'_> {
         }
         if self.eat(b"~") {
             return Some(!self.parse_unary()?);
+        }
+        if self.eat(b"!") {
+            return Some(i64::from(self.parse_unary()? == 0));
         }
         self.skip_ws();
         let start = self.i;
@@ -2010,6 +2293,13 @@ impl IntExprParser<'_> {
                 u64::from_str_radix(hex, 16)
                     .ok()
                     .and_then(|u| i64::try_from(u).ok())
+            } else if let Some(bin) = trimmed
+                .strip_prefix("0b")
+                .or_else(|| trimmed.strip_prefix("0B"))
+            {
+                u64::from_str_radix(bin, 2)
+                    .ok()
+                    .and_then(|u| i64::try_from(u).ok())
             } else if trimmed.len() > 1 && trimmed.starts_with('0') {
                 u64::from_str_radix(&trimmed[1..], 8)
                     .ok()
@@ -2028,6 +2318,39 @@ impl IntExprParser<'_> {
         } else {
             None
         }
+    }
+
+    fn try_skip_int_cast(&mut self) -> Option<i64> {
+        let mut depth = 1usize;
+        let start = self.i;
+        while self.i < self.s.len() && depth > 0 {
+            if self.s[self.i] == b'(' {
+                depth += 1;
+            } else if self.s[self.i] == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            self.i += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+        let ty = std::str::from_utf8(&self.s[start..self.i]).ok()?.trim();
+        let is_int_cast = matches!(
+            ty,
+            "int" | "unsigned" | "unsigned int" | "signed" | "signed int"
+                | "long" | "unsigned long" | "long long" | "unsigned long long"
+                | "short" | "unsigned short" | "char" | "signed char" | "unsigned char"
+                | "int8_t" | "uint8_t" | "int16_t" | "uint16_t"
+                | "int32_t" | "uint32_t" | "int64_t" | "uint64_t" | "size_t" | "ssize_t"
+        );
+        if !is_int_cast {
+            return None;
+        }
+        self.i += 1; // skip ')'
+        self.parse_unary()
     }
 }
 
@@ -2053,19 +2376,28 @@ fn extract_loc_file(node: &Json) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn normalize_header_key(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or(path)
-        .to_owned()
+fn normalize_header_key(path: &str) -> PathBuf {
+    let p = Path::new(path);
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-fn header_matches(file: &str, target_basename: &str) -> bool {
-    Path::new(file)
-        .file_name()
-        .and_then(|f| f.to_str())
-        .is_some_and(|b| b == target_basename)
+fn header_matches(file: &str, target_path: &Path) -> bool {
+    let candidate = Path::new(file);
+    let cand_has_dir = candidate.parent().is_some_and(|p| !p.as_os_str().is_empty());
+    if !cand_has_dir {
+        return candidate.file_name() == target_path.file_name();
+    }
+    if candidate == target_path {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(candidate) {
+        if canon == target_path {
+            return true;
+        }
+    }
+    // If target itself had no directory (synthetic unit test), allow exact match on basename.
+    let target_has_dir = target_path.parent().is_some_and(|p| !p.as_os_str().is_empty());
+    !target_has_dir && candidate.file_name() == target_path.file_name()
 }
 
 fn is_compiler_builtin_name(name: &str) -> bool {
@@ -2187,6 +2519,9 @@ impl Json {
         };
         let v = p.parse_value()?;
         p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err(format!("trailing JSON garbage at byte {}", p.pos));
+        }
         Ok(v)
     }
 
@@ -2301,24 +2636,28 @@ impl JsonParser<'_> {
                     b't' => out.push('\t'),
                     b'u' => {
                         let code = self.parse_hex4()?;
-                        if (0xd800..=0xdbff).contains(&code)
-                            && self.bytes[self.pos..].starts_with(b"\\u")
-                        {
+                        if (0xd800..=0xdbff).contains(&code) {
+                            if !self.bytes[self.pos..].starts_with(b"\\u") {
+                                return Err("unpaired high surrogate in JSON string".to_owned());
+                            }
                             self.pos += 2;
                             let low = self.parse_hex4()?;
-                            if (0xdc00..=0xdfff).contains(&low) {
-                                let cp = 0x10000
-                                    + (((u32::from(code) - 0xd800) << 10)
-                                        | (u32::from(low) - 0xdc00));
-                                if let Some(ch) = char::from_u32(cp) {
-                                    out.push(ch);
-                                }
+                            if !(0xdc00..=0xdfff).contains(&low) {
+                                return Err("invalid low surrogate in JSON string".to_owned());
                             }
+                            let cp = 0x10000
+                                + (((u32::from(code) - 0xd800) << 10)
+                                    | (u32::from(low) - 0xdc00));
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| "invalid Unicode scalar in JSON string".to_owned())?;
+                            out.push(ch);
+                        } else if (0xdc00..=0xdfff).contains(&code) {
+                            return Err("unpaired low surrogate in JSON string".to_owned());
                         } else if let Some(ch) = char::from_u32(u32::from(code)) {
                             out.push(ch);
                         }
                     }
-                    _ => out.push(esc as char),
+                    _ => return Err(format!("invalid JSON escape \\{}", esc as char)),
                 }
             } else if b < 0x80 {
                 out.push(b as char);
