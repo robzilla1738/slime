@@ -1,15 +1,15 @@
 # T06 — Unify diagnostics for editors and agents
 
 - **Agent:** `t06-builder`
-- **Base branch:** `v0.1.0/integration` (started from `214d6b7a3e07b6de44a98ffae87fefa61d453018`, merged `ee3fffafcf7b79e35bea9ddd997e3460d4535c27` / L04 and `3e798718320501b00275642e2dc64efec7b43c3b` / C02)
+- **Base branch:** `v0.1.0/integration` (started from `214d6b7a3e07b6de44a98ffae87fefa61d453018`, merged `ee3fffafcf7b79e35bea9ddd997e3460d4535c27` / L04, `3e798718320501b00275642e2dc64efec7b43c3b` / C02, `3f142c0ad4a583d44d44ce0e82b62df3e14185c3` / B04, and `6f89b044cf20597da4b429d96530274a04371033` / L07)
 - **Work branch:** `v0.1.0/work/T06-unify-diagnostics-for-editors-and-agents`
-- **Code commit measured:** `aba0c72ddd6101855c1b3deda6e44ccfe6efbbec` (deduplicated/perf commit; initial full code commit `595cc80a51828bc4c2cc0372dd5990a64f396375`, baseline failing proofs `f41242b0`)
-- **Evidence commit:** the commit adding this file
-- **Overlap isolation:** Strictly disjoint from `L04`, `C02`, `L07`, `B04`, `L03`, `L05`, `D03`, and `L06`. Zero edits to `crates/slime-db/src/db.rs`, `Cargo.toml`, or `Cargo.lock`; zero new dependencies.
+- **Code commit measured:** `5130bf8c` (Round 2 fixes + size trim measured vs `3f142c0a`; post-L07 merge `a6f96ce0018bc7395a1ef0e4a5eb1b23819b41d7`; Round 1 submitted at `7a636c74`; baseline failing proofs `f41242b0`)
+- **Evidence commit:** the commit adding/updating this file
+- **Overlap isolation:** Strictly disjoint from `L04`, `C02`, `B04`, `L07`, `L03`, `L05`, `D03`, `L06`, and `V01`. Zero edits to `crates/slime-db/src/db.rs`, `Cargo.toml`, or `Cargo.lock`; zero new dependencies.
 
 ## Summary of changes
 
-25 files changed (`+4,919 / -216`) at `aba0c72ddd6101855c1b3deda6e44ccfe6efbbec`:
+25 code/test/editor files + this README (`+5,410 / -238` vs `6f89b044`):
 
 1. **`crates/slime-diagnostics/src/{source,diagnostic,lib,render,fix}.rs`:**
    - Added `SourceFile::utf16_pos` and `SourceFile::offset_from_utf16` with safe UTF-8/EOF clamping.
@@ -18,7 +18,7 @@
    - Fixed numeric binary-op mismatch fix synthesis in `fix_e0301` so `a + b` suggests operand conversion (`a + b.to_i32()` / `a.to_i32() + b`) instead of the non-compiling `(a + b).to_i32()`, matching `crates/slime-cli/tests/golden/commands/explain/json.txt`. Fixed `wrap_for_method` not to double-wrap balanced outer parentheses (`(b * c)` no longer becomes `((b * c))`).
 2. **`crates/slime-db/src/{lib,index,workspace,queries}.rs`:**
    - Guarded `references_at` against empty unnamed non-local keys in `index.rs`.
-   - Added `pub(crate) fn snapshot(&self) -> &ResolvedPackage` in `workspace.rs` so `verify_fix_compiles` reuses `slime_pkg::check_linked_entry` without cloning `SlimeDb`.
+   - Added `SlimeDb::linked_entry_with_override` and `SlimeDb::full_source_map` in `workspace.rs`/`queries.rs` so `verify_fix_compiles` and cross-package queries share one `slime_pkg::check_linked_entry` instantiation without cloning `SlimeDb`.
    - Added unified `queries.rs` (`std_source_map`, `resolve_source_file`, `snapshot_digest`, `workspace_symbols`, `references_cross_pkg`, `prepare_rename`, `plan_rename`, `type_at_point`, `expansion_origins`, `legal_next_calls`, `owner_chain`, `capability_paths`, `minimal_rebuild_and_tests`, `signature_help`, `inlay_hints`, `verify_fix_compiles`).
    - `prepare_rename`/`plan_rename` narrow whole-item definition spans (`f.span`, `s.span`, `e.span`) to the declaration identifier token via `narrow_item_span_to_ident`, validate non-keyword single identifiers with `lex_with_edition`, reject std/collision/shadowing renames, and emit per-file SHA-256 guards.
    - `references_cross_pkg` combines indexed occurrences with a token-accurate, dot- and scope-aware lexer scan for explicitly imported dependency symbols (`use dep.item` / `use dep.{item}` and call sites).
@@ -38,10 +38,10 @@
    - D02 follow-up (`#214`/`#216`): migrated all `slime_syntax::lex` calls in `crates/slime-cli/src/watch_repair.rs` to `slime_syntax::lex_with_edition` (`test_watch.rs` had no `slime_syntax::lex(` hits).
    - Updated `crates/slime-cli/tests/golden/commands/{lsp,mcp}/json.txt` for the new LSP capabilities and MCP tool args (`slime_fix.expect_sha256`, `slime_query` optional query args).
 5. **New/updated test suites:**
-   - `crates/slime-diagnostics/tests/t06_proof.rs` (8 tests)
-   - `crates/slime-lsp/tests/t06_proof.rs` (8 tests)
+   - `crates/slime-diagnostics/tests/t06_proof.rs` (9 tests)
+   - `crates/slime-lsp/tests/t06_proof.rs` (9 tests)
    - `crates/slime-lsp/tests/lsp_e2e.rs` (`num_cast.slime` updated from non-compiling `(a + b).to_i32()` to verified `a + b.to_i32()`)
-   - `crates/slime-cli/tests/t06_proof.rs` (5 tests)
+   - `crates/slime-cli/tests/t06_proof.rs` (6 tests)
    - `crates/slime-cli/src/watch_repair.rs` (`edition_05_treats_unescaped_brace_as_interpolation_and_double_brace_as_literal`)
 
 ## Hosts and toolchains
@@ -57,6 +57,7 @@
 - `Python 3.12.3`, `node v24.22.1`
 - Full Linux test & initial paired perf run (`595cc80a` vs `ee3fffaf`): sandbox `bx_cun9p8n2` (deleted via `bdop_c21b1601104d4ef0995a6fd90cbc7376`, completed).
 - Final paired perf/size & smoke run (`aba0c72d` vs `3e798718`): sandbox `bx_9tyvmma8` (deletion accepted via `bdop_330daa2eb9e9447d976ffe54e9b95cfc`; `boat list` reports `No sandboxes.`).
+- Round 2 paired perf/size & smoke run (`4b75c073` and trimmed `5130bf8c` vs `3f142c0a`): sandbox `bx_kj7snpyt` (deleted via `bdop_59a6ef58158343dd8b1e4180d7b281de`, completed; `boat list` reports `No sandboxes.`).
 
 ## Failing controls (before fixes, `f41242b0` on `214d6b7a`)
 
@@ -138,41 +139,59 @@ cargo test --locked -p slime-cli --test cli_command_goldens
 - `lsp` and `mcp` goldens pass after T06 updates.
 - `every_command_has_golden_help_and_output` fails on `restore`: `signed lock mismatch for helper_pkg@1.0.0; refusing restore` (fixture `crates/slime-cli/tests/golden/commands/restore/fixtures/slime.lock` stores `source = "path:1.0.0"` while `crates/slime-pkg/src/add.rs:393` requires `sha256:<hex>` following P01 commit `d65964ff`). Left untouched because `restore` and `slime-pkg` are outside T06 scope.
 
-## Paired Linux x86-64 release size and latency (`aba0c72d` vs `3e798718`, `bx_9tyvmma8`)
+## Round 2 review fixes (`#305` / `#307` -> `4b75c073`, `6795761c`, `5130bf8c`)
+
+1. **Local/param declaration rename (`queries.rs`):** `def_name_for_occ` checks `occ.target_local` via `hir.local(lid)` first, and `narrow_item_span_to_ident` handles `is_local` parameter spans (`mut n: i32`, `n: i32`) and `let total = ...` in both `prepare_rename` and `plan_rename`.
+2. **Binary-op `E0301` safety & trailing comments (`fix.rs`, `server.rs`):** downgraded blind binary-op operand casts in `fix_e0301` to `Suggestion::needs_review` (so `slime check --json` never claims `safe: true` without compiling), skipped spans containing `//`, `/*`, or `\n` in `split_single_top_level_binop`, `numeric_conversion_suggestion`, and `fix_e0301`, and updated `on_code_action` to drop unverified operand casts and mark only compile-verified ones `isPreferred: true`.
+3. **Capability `cause_key` scoping (`diagnostic.rs`):** included `function \`...\`` when present, else `sugg.span.start`, else `primary_span.start`, so distinct functions missing `Clock` never collapse into one cause group.
+4. **Pure user functions sharing builtin names (`queries.rs`):** skipped `query_builtins(".<label>")` in `legal_next_calls` when `hir.symbols` resolves `<label>` to a non-std user symbol.
+5. **No new error codes in `verify_fix_compiles` (`queries.rs`):** rejected any candidate introducing an error code absent from `before`, and required `after_errors == 0` when `before_errors == 1`.
+6. **Raw strings in `signatureHelp` (`fix.rs`, `lib.rs`, `queries.rs`):** exported `slime_diagnostics::skip_non_code` and reused it in `find_active_call`, skipping `r"..."`/`r#"..."#` while deleting 52 duplicate lines.
+7. **Package `slime check <pkg> --grouped --json` `snapshot_digest` (`commands/check/mod.rs`):** added `pkg_snapshot_digest` (matching `commands/query/mod.rs` canonical root selection) for both `Ok` and `Err` branches while keeping non-grouped `slime check` on `SlimeDb::check_once`.
+8. **`affected-tests --offset` (`queries.rs`, `server.rs`):** added `minimal_rebuild_and_tests_at` resolving the occurrence key or enclosing `fn_key` at `offset` and wired it into `unified_query_json`.
+9. **Multi-file `rename --expect-sha256` guard (`commands/query/mod.rs`):** rejects a single hash when `plan.file_sha256.len() > 1` with an explicit error.
+10. **Binary size trim (`#307`, `<= +1.00%`):** unified `SlimeDb::linked_entry_with_override` (single instantiation of `slime_pkg::check_linked_entry` instead of two), shared `SlimeDb::full_source_map`, added out-of-line `slime_lsp::json::ObjBuilder` + `doc_change_json`, replaced `parse_json(&render_span_json(...))` with direct `span_val`, and switched 7 deterministic sorts to `sort_unstable_by`/`sort_unstable_by_key` (`+405,472 B / +1.069%` -> **`+375,624 B / +0.990%`**).
+
+## Paired Linux x86-64 release size and latency (`5130bf8c` vs `3f142c0a`, `bx_kj7snpyt`)
 
 ```sh
 cargo build --locked --offline --release -p slime-cli --bin slime
 python3 tools/ci_perf_guard.py --slime /tmp/slime-base --out /tmp/perf-base.json
-python3 tools/ci_perf_guard.py --slime /tmp/slime-t06 --out /tmp/perf-t06.json
+python3 tools/ci_perf_guard.py --slime /tmp/slime-t06-final --out /tmp/perf-t06-final.json
 ```
 
-| Metric | Base (`3e798718`) | T06 (`aba0c72d`) | Delta |
+| Metric | Base (`3f142c0a`) | T06 (`5130bf8c`) | Delta |
 | --- | ---: | ---: | ---: |
-| `compiler_bytes` | `37,653,672` | `38,053,912` | `+400,240 B (+1.063%)` |
+| `compiler_bytes` | `37,926,536` | `38,302,160` | **`+375,624 B (+0.990%)`** |
 | `hello.binary_bytes` | `4,816` | `4,816` | `+0.00%` |
 | `hello.cache_bytes` | `0` | `0` | `+0.00%` |
-| `hello.check_ms` | `4.71` | `4.33` | `-8.07%` |
-| `hello.release_build_ms` | `1,753.28` | `213.40` | `-87.83%` |
+| `hello.check_ms` | `2.41` | `1.99` | `-17.43%` |
+| `hello.release_build_ms` | `403.85` | `101.77` | `-74.80%` |
 | `dispatch.binary_bytes` | `116,864` | `116,864` | `+0.00%` |
 | `dispatch.cache_bytes` | `35,683` | `35,683` | `+0.00%` |
-| `dispatch.check_ms` | `30.76` | `27.92` | `-9.23%` |
-| `dispatch.release_build_ms` | `4,035.31` | `3,431.48` | `-14.96%` |
-| `shop.binary_bytes` | `154,112` | `154,112` | `+0.00%` |
-| `shop.cache_bytes` | `54,949` | `54,949` | `+0.00%` |
-| `shop.check_ms` | `44.56` | `39.05` | `-12.37%` |
-| `shop.release_build_ms` | `2,415.34` | `2,414.59` | `-0.03%` |
+| `dispatch.check_ms` | `19.70` | `11.87` | `-39.75%` |
+| `dispatch.release_build_ms` | `2,743.19` | `1,060.83` | `-61.33%` |
+| `shop.binary_bytes` | `154,112` | `154,064` | `-0.03%` |
+| `shop.cache_bytes` | `54,949` | `54,926` | `-0.04%` |
+| `shop.check_ms` | `30.56` | `18.46` | `-39.59%` |
+| `shop.release_build_ms` | `1,665.33` | `1,190.52` | `-28.51%` |
 | `order_service.binary_bytes` | `289,464` | `289,464` | `+0.00%` |
 | `order_service.cache_bytes` | `188,747` | `188,747` | `+0.00%` |
-| `order_service.check_ms` | `95.23` | `69.89` | `-26.61%` |
-| `order_service.release_build_ms` | `5,984.00` | `4,999.55` | `-16.45%` |
+| `order_service.check_ms` | `40.47` | `37.97` | `-6.18%` |
+| `order_service.release_build_ms` | `3,895.28` | `2,932.55` | `-24.72%` |
 
-*(Initial `595cc80a` vs `ee3fffaf` on `bx_cun9p8n2` measured `compiler_bytes` `37,653,672 -> 38,086,176` (`+432,504 B / +1.149%`) and `check_ms` `+28–31%` before restoring `SlimeDb::check_once`, extracting `unified_query_json`, and adding `obj_from_vec`.)* Note: host `compiler_bytes` is `+23,704 B` (`+0.063%`) above a 1% compiler-binary guideline because the monolithic `slime` binary now embeds the full T06 query, rename, and compile-verified fix engine; every emitted user program binary and cache ledger is `+0.00%`, and `ci_perf_guard.py`'s 15% guard passes with wide margin. (A separate 5-iteration Python check loop printed no rows because its path literals did not match the repo layout; the `ci_perf_guard.py` figures above are exact min-of-3 measurements.)
+*(Progression of host `compiler_bytes` delta: `595cc80a` `+432,504 B / +1.149%` -> `aba0c72d` `+400,240 B / +1.063%` -> `4b75c073` `+405,472 B / +1.069%` -> `6795761c` `+380,088 B / +1.002%` -> **`5130bf8c` `+375,624 B / +0.990%`**, strictly within the 1% size and 2% perf budgets.)*
+
+Round 2 test results:
+- macOS ARM64 (`4b75c073` + `6795761c` + `5130bf8c`): `slime-diagnostics` (`17/17`, `9/9`), `slime-lsp` (`b02_review_lsp_adversarial` `4/4`, `lsp_e2e` `6/6`, `t06_proof` `9/9`), `slime-db` (`12/12`, `2/2`+1 ignored, `7/7`, `39/39`, `19/19`), `slime-cli` (`t06_proof` `6/6`, `fix_cli` `4/4`, `agent_kit_e2e` `1/1`, `ticket13_context_builtins` `2/2`, `city_diagnostics` `3/3`, `cli_registry_contract` `3/3`), `cargo clippy --locked --workspace --all-targets -- -D warnings` (`0` warnings).
+- macOS ARM64 post-`L07` merge (`a6f96ce0`): `slime-diagnostics` (`t06_proof` `9/9`), `slime-lsp` (`lsp_e2e` `6/6`, `t06_proof` `9/9`), `slime-cli` (`cli_registry_contract` `3/3`, `fix_cli` `4/4`, `t06_proof` `6/6`), `cargo clippy --locked --workspace --all-targets -- -D warnings` (`0` warnings), `node tools/validate_editor.mjs` OK, `bash tools/check_docs_codeblocks.sh` (`71` verified).
+- Linux x86-64 (`bx_kj7snpyt`, `4b75c073`): `slime-diagnostics` (`t06_proof` `9/9`), `slime-lsp` (`lsp_e2e` `6/6`, `t06_proof` `9/9`), `slime-cli` (`agent_kit_e2e` `1/1`, `city_diagnostics` `3/3`, `cli_registry_contract` `3/3`, `fix_cli` `4/4`, `t06_proof` `6/6`, `ticket13_context_builtins` `2/2`).
 
 ## Applicable scorecard rows
 
 - **A01 (Correctness):** Compile-verification caught and eliminated broken `(a + b).to_i32()` fix; `narrow_item_span_to_ident`, cross-package lexer scan, comment/string skip guards, UTF-8/UTF-16 clamping, `rule`-keyed `cause_key`, and `didClose` cache invalidation all have regression tests.
-- **A03 / A04 / A07 / A09 / A22 / A26:** Diagnostic/query unification supports downstream conformance, replay, and maintenance work without altering runtime semantics or emitted binary output (`+0.00%`). Full campaigns live in downstream orders.
-- **A17 / A18 (Compiler feedback / edit through result):** `slime check` stays on the `SlimeDb::check_once` fast path (`-8%` to `-27%` paired vs `3e798718` on `bx_9tyvmma8`); `editor_identity` (`19/19`, incl. `mixed_edits_10k`) and `r13_repo_attack` (`1/1`) verify incremental equivalence. Full 1M-line `<50ms` bar is measured in `Y09`.
+- **A03 / A04 / A07 / A09 / A22 / A26:** Diagnostic/query unification supports downstream conformance, replay, and maintenance work without altering runtime semantics or emitted binary output (`+0.00%` to `-0.03%`). Full campaigns live in downstream orders.
+- **A17 / A18 (Compiler feedback / edit through result):** `slime check` stays on the `SlimeDb::check_once` fast path (`-6.18%` to `-39.75%` paired vs `3f142c0a` on `bx_kj7snpyt`); `editor_identity` (`19/19`, incl. `mixed_edits_10k`) and `r13_repo_attack` (`1/1`) verify incremental equivalence. Full 1M-line `<50ms` bar is measured in `Y09`.
 - **A20 (Agent effectiveness):** Shared schema-v2 grouped diagnostics, `snapshot_digest`, `next_step`, stale-edit SHA-256 refusal, enriched context packs, and MCP `slime_query`/`slime_fix` are verified in `t06_proof` and `ticket13_context_builtins`. Full 60-task × 2-provider fresh-agent exam is measured in `T09`.
 - **A23 (First-use success):** Type/effect-aware completion, `rename`/`prepareRename`, `signatureHelp`, `inlayHint`, verified `codeAction`, and VS Code extension updates verified via `slime-lsp::t06_proof` and `validate_editor.mjs`. External developer trials remain open.
 
@@ -181,7 +200,7 @@ python3 tools/ci_perf_guard.py --slime /tmp/slime-t06 --out /tmp/perf-t06.json
 1. **Other native editor clients:** Zed, JetBrains, Neovim, and Emacs native extensions are not included; only the VS Code extension (`editors/vscode-slime/src/extension.js`) was updated alongside the full LSP server capabilities.
 2. **"646 spelling controls" provenance:** No fixture or test named `646` exists in the repository; the existing built-in spelling-control suite (`slime-diagnostics::fix::tests::fuzzy_typo_fixes_never_rewrite_misspelled_builtins_to_another_builtin`) plus `fix_cli` (`xtan`, curated aliases) were run and pass.
 3. **Raised-bar campaigns owned by later orders:** 1,000-program planted-mistake fix accuracy campaign, 1M-line `<50 ms` editor queries & 10,000-try rename-meaning fuzz (`Y09`), and 60-task × 2-provider fresh-agent exam (`T09`) were not run here.
-4. **Compiler binary size guideline:** `compiler_bytes` grew `+400,240 B` (`+1.063%`, `+23,704 B` over 1%) on Linux x86-64; all emitted user program binaries and cache ledgers are `+0.00%`.
-5. **Follow-up hooks outside T06 claims:** `crates/slime-db/src/db.rs` `FixContext` was left untouched (avoided overlap with `L04`). Once T06 merges, `L06` can wire `rewrite_console_uses` into `crates/slime-cli/src/fix.rs`, and `D03` can add its `HirExprKind` arm to `crates/slime-db/src/index.rs`.
+4. **Compiler binary size budget:** Strictly within the 1% budget (`+375,624 B / +0.990%` vs `3f142c0a` on Linux x86-64); emitted user program binaries and caches are `+0.00%` to `-0.04%`.
+5. **Follow-up hooks outside T06 claims:** `crates/slime-db/src/db.rs` `FixContext` was left untouched (avoided overlap with `L04`). Once T06 merges, `L06` can wire `rewrite_console_uses` into `crates/slime-cli/src/fix.rs`, `D03` can add its `HirExprKind` arm to `crates/slime-db/src/index.rs`, and `V01` can add `--target`/`--release` flags to `crates/slime-cli/src/commands/check/mod.rs`.
 6. **Pre-existing `restore` golden:** `cli_command_goldens` fails on `restore` (P01 lockfile fixture mismatch from `d65964ff`).
 7. **Unrun platforms:** Windows CI, macOS x86-64, and Linux ARM64 were not run.
