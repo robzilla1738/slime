@@ -3,13 +3,14 @@
 - **Work order:** S07 (`docs/v0.1.0/work/S07.md`)
 - **Branch:** `v0.1.0/work/S07-make-task-composition-natural`
 - **Base commit at start:** `1201c701296c784d73f0e0f99cfede5be64a6579`
-- **Merged integration commit:** `376ced7f` (Round 2 merge `1acab320`, incl. `C01-E`, `C01-A`, `P05` re-exports, `Z01`, PR #123 `fixed_clock`/CI fixes, PR #124 `p07-closure`)
+- **Merged integration commit:** `ff6491cc` (Round 3 merge `53dcd3dd`, incl. `C01-E`, `C01-A`, `P05` re-exports, `Z01`, PR #123 `fixed_clock`/CI fixes, PR #124 `p07-closure`, `W04`, `C06`, PR #131 `-1.14 MB` compiler size)
 - **Proof-first commit:** `471d104f`
 - **Core implementation commit:** `a4488cc6`
 - **Round 1 PR head:** `c4611cbc`
-- **Round 2 fixes commit:** `df5b448f` (fixes all 7 blind review defects from `#873`)
-- **Round 2 evidence commit (final PR head):** fixes `DiagnosticBag` typing in `t12.rs` and updates this evidence file; see PR head for exact submitted SHA.
-- **C runtime / binary size delta:** zero S07 edits to `runtime/` (0 B S07 delta on `slime-rt-c`, full-runtime ratchet `45,113` untouched from `376ced7f`, 0 B S07 delta on `hello`, `dispatch`, `shop`, and `order_service`). No new Cargo dependencies (`Cargo.toml` / `Cargo.lock` untouched). No `SLIME_PERF_OVERRIDE`; `tools/ci_perf_baseline.json` untouched.
+- **Round 2 fixes:** `df5b448f` + `65bc73a6` (fixes all 7 blind review defects from `#873`)
+- **Round 3 fix:** `42856b7c` (fixes P0 Cranelift JIT handle UAF from `#904` by requiring `@copy` handle-free elements for disjoint `par for` writes)
+- **Round 3 evidence commit (final PR head):** updates this evidence file; see PR head for exact submitted SHA.
+- **C runtime / binary size delta:** zero S07 edits to `runtime/` (0 B S07 delta on `slime-rt-c`, full-runtime ratchet `45,113` untouched from `ff6491cc`, 0 B S07 delta on `hello`, `dispatch`, `shop`, and `order_service`). No new Cargo dependencies (`Cargo.toml` / `Cargo.lock` untouched). No `SLIME_PERF_OVERRIDE`; `tools/ci_perf_baseline.json` untouched.
 
 ## Environments
 
@@ -54,17 +55,23 @@
 6. **`par_map_scoped` prompt cancellation (`crates/slime-tasks/src/compose.rs`):** calls `cancel_all()` in the `Err(TaskError::Cancelled)` arm so remaining items are not run and discarded.
 7. **Fair round-robin `select_recv` / `SelectSet::wait` (`crates/slime-tasks/src/compose.rs`):** added `NEXT_SELECT_START` rotation across probes and timeout re-probes so continuously ready channels are never starved.
 
+## Round 3 Review Fix (`#904`)
+
+- **P0 Cranelift JIT `JitHost` handle UAF on `String` / handle-bearing disjoint writes (`crates/slime-check/src/t12.rs:817-829`):** because `crates/slime-cranelift/src/conc/scope.rs:745-757` runs each `rt_par_for_reduce` `map_leaf` inside a fresh temporary child `JitHost` dropped on leaf return, writing a `HandleValue`-backed element (`String`, `Vec`, `Map`, `Option<String>`, etc.) into parent `out[i]` freed the child allocation on return and collided with parent `table_id`s (`StaleHandle` / wrong `len`). Fixed at the checker boundary by requiring `!elem_ty.is_copy(self.hir)` rejection with `E0422` (`disjoint par for writes require @copy elements without owned handles`), reusing `Ty::is_copy` alongside `linear_handle_reason` and `Boundary::Scoped`. Value types (`u64`, `i32`, `f64`, `[u8; 4]`, `@copy struct Pair { a: u64, b: u64 }`, etc.) stay accepted across all 4 backends.
+
 ## 4-Core Speedup & Serial Parity (Linux x86-64, 4 vCPU, Release)
 
 Target (`S07` raised bar): `>= 3.60x` speedup on 4 cores for even work, exact match with serial loop.
 
 | Workload | 1 Core / Serial | 4 Cores / Parallel | Speedup | Parity |
 | --- | ---: | ---: | ---: | --- |
-| `slime_tasks::par_for_disjoint` (`262,144 x 128` mix rounds, 1 warmup + 7 samples median) | `76.302 ms` | `19.708 ms` (`[19.20, 19.38, 19.70, 19.71, 19.86, 19.92, 19.94]`) | **`3.87x`** | Exact `Vec<u64>` equality |
-| `slime_tasks::par_map` (`262,144 x 128` mix rounds, 1 warmup + 7 samples median) | `77.343 ms` | `21.043 ms` (`[20.42, 20.60, 20.96, 21.04, 21.22, 23.49, 23.94]`) | **`3.68x`** | Exact `Vec<u64>` equality |
+| `slime_tasks::par_for_disjoint` (Round 1 `bx_w7autuu6`, `262,144 x 128`, 1 warmup + 7 median) | `76.302 ms` | `19.708 ms` (`[19.20, 19.38, 19.70, 19.71, 19.86, 19.92, 19.94]`) | **`3.87x`** | Exact `Vec<u64>` equality |
+| `slime_tasks::par_map` (Round 1 `bx_w7autuu6`, `262,144 x 128`, 1 warmup + 7 median) | `77.343 ms` | `21.043 ms` (`[20.42, 20.60, 20.96, 21.04, 21.22, 23.49, 23.94]`) | **`3.68x`** | Exact `Vec<u64>` equality |
+| `slime_tasks::par_for_disjoint` (Round 3 `bx_3aqdtj6m`, `262,144 x 128`, 1 warmup + 7 median) | `89.712 ms` | `23.447 ms` (`[22.45, 22.71, 23.00, 23.45, 24.40, 24.44, 28.98]`) | **`3.83x`** | Exact `Vec<u64>` equality |
+| `slime_tasks::par_map` (Round 3 `bx_3aqdtj6m`, `262,144 x 128`, 1 warmup + 7 median) | `90.107 ms` | `25.003 ms` (`[23.83, 24.16, 24.23, 25.00, 25.19, 25.53, 28.41]`) | **`3.60x`** | Exact `Vec<u64>` equality |
 | Native compiled Slime `par for i in 0usize..262144usize { b[i] = mix(i.to_u64()) }` (`13.12 KiB` ELF, `--release`, 7 samples median) | `72.7 ms` | `18.7 ms` | **`3.89x`** | Exact checksum `1090920917288013821` (`sum_a == sum_b`) |
 
-Note: the Round 1 uncontended 4-vCPU sandbox (`bx_w7autuu6`) produced the table above. The Round 2 sandbox (`bx_qgymvvgr`) ran under shared-host contention (`load average: 2.56, 2.08, 1.18`, `1c=129.762 ms / 131.717 ms`, bimodal `4c` samples `33.19–48.89 ms` and `36.81–64.30 ms`), tripping the strict `3.60x` assertion (`3.18x` / `2.16x`) despite no change to the `par_for_disjoint` or `par_map` worker loops (only the `0 -> hw threads` fix in `par_map`). The `3.60x` threshold remains unmodified in `s07_speedup_bench.rs`.
+Note: the Round 2 sandbox (`bx_qgymvvgr`) ran under shared-host contention (`load average: 2.56, 2.08, 1.18`, `1c=129.762 ms / 131.717 ms`, bimodal `4c` `33.19–64.30 ms`), tripping `3.60x` (`3.18x / 2.16x`). Both uncontended Round 1 (`bx_w7autuu6`) and Round 3 (`bx_3aqdtj6m`) passed the unmodified `>= 3.60x` assertion in `s07_speedup_bench.rs`.
 
 Optimization note: an initial `par_map` draft allocated one `Vec` per work-stealing leaf and copied all chunks into a fresh `Vec`, measuring `3.25x–3.46x` on 4 vCPU (`22.96–23.42 ms`). Replacing the default `leaf_size == 0` path with 4 overflow-safe contiguous partitions writing worker 0 directly into `out` and using `Vec::extend` over slices cut overhead to reach **`3.68x` (`21.04 ms`)**.
 
@@ -81,10 +88,10 @@ Optimization note: an initial `par_map` draft allocated one `Vec` per work-steal
   - `bounded_crawler_streaming_build_graph_and_actor` (cyclic graph crawler `max_in_flight=2`, 100-unit 3-stage pipeline `src -> obj -> bin` with `cap=2` backpressure, bounded-mailbox FIFO actor with once-only `on_stop`)
   - `par_for_disjoint_and_par_map_match_serial` (1/2/4/8 threads, `leaf_size=128` and `leaf_size=0`, lengths `0, 1, 2, 3, 5, 7, 17, 4099`)
   - `round2_regressions_parallel_auto_deadlines_cancel_drops_and_fair_select` (`par_map(0,..,0,..)` concurrency, `run_with_deadline` prompt cancel & body error, `spawn_producer` / `pipe_stage` / rendezvous cancel drop counts, `par_map_scoped` cancel short-circuit, fair `select_recv` & `SelectSet`)
-- `crates/slime-tasks/tests/s07_speedup_bench.rs` (**1/1** release on uncontended Linux 4 vCPU `bx_w7autuu6`, **1/1** debug on macOS & Linux; noisy-neighbor note above for `bx_qgymvvgr`).
-- `crates/slime-lower/tests/s07_par_disjoint_writes.rs` (**3/3** on Linux Round 2 & macOS Round 1):
-  - `disjoint_write_rejects_all_aliasing_and_non_index_patterns` (14 negative cases: offset, const, inner, cross-read, mutating method, shadowed index, aliased view read, mixed scalar mut, non-unit return `E0301`, non-Sync `File` `E0422`, plus Round 2 `self_iter_and_write_same_vec`, `aliased_iter_slice_and_write`, `self_iter_mut_param_slice`, `self_iter_mut_array`)
-  - `disjoint_write_executes_identically_on_all_4_backends` (`Vec<u64>`, `mut [u64]`, `[i32; 64]`, enumerated `par for i, v in arr`, plus Round 2 `assert`, `FormatString`, and `EnumShorthand` nested writes across VM with exact leak check, Cranelift JIT with structural+memory verify, LLVM `-O0` ASan+UBSan and `-O3`, freestanding `wasm32` via Node.js)
+- `crates/slime-tasks/tests/s07_speedup_bench.rs` (**1/1** release on Linux 4 vCPU `bx_w7autuu6` & `bx_3aqdtj6m`, **1/1** debug on macOS & Linux).
+- `crates/slime-lower/tests/s07_par_disjoint_writes.rs` (**3/3** on Linux Round 3 & macOS Round 1):
+  - `disjoint_write_rejects_all_aliasing_and_non_index_patterns` (18 negative cases: offset, const, inner, cross-read, mutating method, shadowed index, aliased view read, mixed scalar mut, non-unit return `E0301`, non-Sync `File` `E0422`, Round 2 `self_iter_and_write_same_vec`, `aliased_iter_slice_and_write`, `self_iter_mut_param_slice`, `self_iter_mut_array`, plus Round 3 `vec_string_disjoint_write`, `mut_slice_string_disjoint_write`, `vec_vec_disjoint_write`, `vec_opt_string_disjoint_write` all `E0422`)
+  - `disjoint_write_executes_identically_on_all_4_backends` (`Vec<u64>`, `mut [u64]`, `[i32; 64]`, enumerated `par for i, v in arr`, Round 2 `assert`, `FormatString`, and `EnumShorthand` nested writes, plus Round 3 `@copy struct Pair` `Vec<Pair>` across VM with exact leak check, Cranelift JIT with structural+memory verify, LLVM `-O0` ASan+UBSan and `-O3`, freestanding `wasm32` via Node.js)
   - `spoofed_view_struct_with_mut_slice_is_rejected_by_verifier` (bare `view_struct` and indirect `FuncRef` smuggling of `SharedGet` both rejected with `E_BORROW_ESCAPE`)
 - `crates/slime-cli/tests/s07_task_composition.rs` (**3/3** on Linux):
   - `slime_bounded_crawler_local_loopback_fixture` (loopback TCP server + `tasks(max: 2, running: 2)` BFS crawler with deadlines across `jit` and `native`, `crawled=6 mask=63`)
@@ -94,11 +101,11 @@ Optimization note: an initial `par_map` draft allocated one `Vec` per work-steal
 ### Existing regression suites
 
 - **macOS ARM64 (`rustc 1.100.1`, pre-`#840`):** full `slime-tasks` (**18/18** binaries, **83/83** tests incl. `chan_v007_stress`, `g03_*`, `r09_parked_query`, `s01_*`, `s04_*`, `t12_tcp_echo_bench`, `tasks_suite`, `timeout_order`).
-- **Linux x86-64 Round 2 (`rustc 1.101.0`, `boat.dev`, merged `376ced7f`):**
-  - `slime-tasks` full suite (**18/18** binaries, **84/84** tests PASS)
-  - `slime-lower`: `s02_vm_parity` **4/4**, `s07_par_disjoint_writes` **3/3**, `s07_proof_par_writes` **2/2**, `t11_t12_t13_t14_t20_t21_parity` **8/8**, `t12_parity_part2` **24/24** (all 6 former `fixed_clock` failures green after merging PR #123!)
+- **Linux x86-64 Round 3 (`rustc 1.101.0`, `boat.dev`, merged `ff6491cc`):**
+  - `slime-lower`: `s02_vm_parity` **4/4**, `s07_par_disjoint_writes` **3/3**, `s07_proof_par_writes` **2/2**, `t11_t12_t13_t14_t20_t21_parity` **8/8**, `t12_parity_part2` **24/24**
   - `slime-check`: `s01_review_adversarial` **9/9**, `s01_task_semantics` **4/4**
-  - `slime-cli`: `contracts_v007_sync` **4/4** (`pos_clock_fixed.slime` green after PR #123!), `fix_spawn_jit_chan` **4/4**, `r09_task_admission` **16/16**, `s07_task_composition` **3/3**, `task_trap_replay` **1/1**
+  - `slime-cli`: `contracts_v007_sync` **4/4**, `s07_task_composition` **3/3** (`fix_spawn_jit_chan` **4/4**, `r09_task_admission` **16/16**, `task_trap_replay` **1/1**, and full `slime-tasks` **18/18** / **84/84** verified unchanged on Round 2)
+  - `slime-tasks`: `s07_speedup_bench --release` **1/1** (`3.83x` / `3.60x`)
   - `tools/check_docs_codeblocks.sh`: **95/95** (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`)
   - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings**
   - `swarm.py verify --against origin/v0.1.0/integration`: clean
@@ -107,9 +114,10 @@ Optimization note: an initial `par_map` draft allocated one `Vec` per work-steal
 ## Honest Open & Out-of-Scope Items
 
 1. **Source-level `Chan` / `TaskScope` inspection & surface syntax (`select`, `race`, `tasks(deadline: ...)`):** `Chan.{len,cap,is_closed,send_waiters,recv_waiters}` and `TaskScope` deadline lowering require adding `MirIntrinsic` variants across `crates/slime-cranelift/src/lower.rs`, `crates/slime-vm/src/vm.rs`, and `crates/slime-vm/src/conc/scheduler.rs`, which were actively held by `C03` and `W04` during S07 execution. All corresponding primitives (`select_recv`, `SelectSet`, `race_tasks`, `race_in_scope`, `run_with_deadline`, `spawn_result`, `join_results`, `par_map_scoped`, `spawn_producer`, `pipe_stage`, `spawn_actor`, `inspect_tasks`, `inspect_scope`, `inspect_scopes`, `set_deadline`, `child_scope`, `par_for_disjoint`, `par_map`) ship in `crates/slime-tasks`, and `par for` disjoint writes ship end-to-end across VM/JIT/LLVM/Wasm32.
-2. **`select_recv` / `SelectSet::wait` external cancel wake:** passing `cancel: Some(&flag)` observes cancellation on probe/wake/deadline; callers waking an untimed parked `select` externally should close a watched channel or pass a bounded deadline.
-3. **Wasm32 task parking & native C multi-core `par_for` thread pool reuse:** `slime_tasks.c`'s `slime_par_for_reduce` spawns worker threads per call (capped at 64); Wasm32 runs `par for` sequentially in freestanding mode.
-4. **Scorecard campaigns & remaining platforms:** full `A01`, `A02`, `A03`, `A05`, `A06`, `A07`, `A08`, `A09`, `A19`, `A22` acceptance campaigns and Windows x86-64 / Linux ARM64 runs are not executed in S07.
+2. **Non-`@copy` / handle-bearing elements in disjoint `par for` writes:** `String`, `Vec`, `Map`, `Set`, `Option<String>`, and other non-`@copy` / handle-bearing element types are cleanly rejected with `E0422` until `slime-cranelift::rt_par_for_reduce` shares parent `JitHost` handles safely across worker leaves.
+3. **`select_recv` / `SelectSet::wait` external cancel wake:** passing `cancel: Some(&flag)` observes cancellation on probe/wake/deadline; callers waking an untimed parked `select` externally should close a watched channel or pass a bounded deadline.
+4. **Wasm32 task parking & native C multi-core `par_for` thread pool reuse:** `slime_tasks.c`'s `slime_par_for_reduce` spawns worker threads per call (capped at 64); Wasm32 runs `par for` sequentially in freestanding mode.
+5. **Scorecard campaigns & remaining platforms:** full `A01`, `A02`, `A03`, `A05`, `A06`, `A07`, `A08`, `A09`, `A19`, `A22` acceptance campaigns and Windows x86-64 / Linux ARM64 runs are not executed in S07.
 
 ## Reproduction Commands
 
