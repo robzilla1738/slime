@@ -764,6 +764,14 @@
    "open": "hardware: one integrated and one discrete graphics chip on each of Metal, Vulkan and D3D12",
    "reviewer": "g06-reviewer"
   },
+  "G11": {
+   "at": "2026-12-30T15:13:22Z",
+   "author": "g11-builder",
+   "commit": "4d2f916513926c98cecec934071f3fae9361b367",
+   "evidence": "docs/v0.1.0/evidence/orders/G11/README.md",
+   "open": "hardware: an audio interface for the million block run",
+   "reviewer": "g11-reviewer"
+  },
   "P05": {
    "at": "2026-12-30T14:55:53Z",
    "author": "p05-builder",
@@ -842,34 +850,6 @@
     "apps/dispatch/live/web",
     "docs/v0.1.0/evidence/orders/F02",
     "packages/dispatch_live"
-   ]
-  },
-  "G11": {
-   "agent": "g11-builder",
-   "branch": "v0.1.0/work/G11-support-real-time-systems",
-   "commit": "c90ca97a46d96913cd34ef1adb2701df5e7077af",
-   "evidence": "docs/v0.1.0/evidence/orders/G11/README.md",
-   "returned": "Round 1 blind review (287417d2) found 5 verified defects: (1) ChanTrySendOwned/ChanTryRecv/ChanRecvState allowed as RealTimeSafe in suspension.rs (and g11_proof_realtime.rs) despite taking two OS mutexes, calling free(), flushing TLS recorder, and waking tasks in runtime/slime-rt-tasks and Mutex::lock in crates/slime-tasks; (2) generic_sharing.rs fn_fingerprint omits is_real_time/is_may_park/is_worker_blocking, folding @worker_blocking generic helpers into pure ones and bypassing check_real_time_roots on @no_alloc audio exports; (3) worklet_emit.rs silently falls back to 48000/256 on explicit negative/zero/NaN sampleRate or maxBlockFrames instead of throwing RangeError; (4) slime_clap_shim.c silently accepts audio_inputs_count>0 with NULL audio_inputs and drops in_events on frames_count==0 calls; (5) slime_worklet.mjs SlimeSpscRing({buffer}) ignores header capacity/stride (and live-dsp.mjs skips commandStride/commandBuffer byteLength bounds checks).",
-   "since": "2026-12-30T14:09:10Z",
-   "submitted": "2026-12-30T15:05:30Z",
-   "writes": [
-    "apps/slime_studio/clap/clap_host_verify.c",
-    "apps/slime_studio/macos/SlimeStudioHost.swift",
-    "apps/slime_studio/web/live-dsp.mjs",
-    "crates/slime-hir/src/attrs.rs",
-    "crates/slime-interop/src/audio_abi.rs",
-    "crates/slime-interop/src/clap_emit.rs",
-    "crates/slime-interop/src/worklet_emit.rs",
-    "crates/slime-lower/src/calls/specialize.rs",
-    "crates/slime-lower/src/generic_sharing.rs",
-    "crates/slime-lower/src/iter/yield_gen.rs",
-    "crates/slime-mir/src/passes/no_alloc/suspension.rs",
-    "crates/slime-mir/src/trusted/mod.rs",
-    "crates/slime-mir/tests/l06_suspension_proof.rs",
-    "docs/v0.1.0/evidence/orders/G11",
-    "runtime/contracts/check_contracts.py",
-    "runtime/slime-rt-clap/slime_clap_shim.c",
-    "runtime/slime-rt-web/slime_worklet.mjs"
    ]
   },
   "M01": {
