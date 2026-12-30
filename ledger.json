@@ -499,6 +499,24 @@
     "crates/slime-vm/src/calls/shared.rs"
    ]
   },
+  "G01": {
+   "agent": "g01-builder",
+   "branch": "v0.1.0/work/G01-define-one-typed-compute-graph",
+   "since": "2026-12-30T10:58:36Z",
+   "until": "2026-12-30T22:58:36Z",
+   "writes": [
+    "crates/slime-gpu/src",
+    "crates/slime-lower/src/compute_graph.rs",
+    "crates/slime-lower/src/gpu/mod.rs",
+    "crates/slime-lower/src/gpu/pointwise.rs",
+    "crates/slime-lower/src/gpu_from_mir.rs",
+    "crates/slime-mir/src/gpu.rs",
+    "crates/slime-mir/src/graph.rs",
+    "crates/slime-mir/src/passes/gpu.rs",
+    "crates/slime-vm/src/compute_graph.rs",
+    "docs/spec/03-gpu-and-shaders.md"
+   ]
+  },
   "L08": {
    "agent": "l08-builder",
    "branch": "v0.1.0/work/L08-make-compile-time-code-predictable",
