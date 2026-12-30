@@ -215,6 +215,8 @@ pub enum TaskError {
     ChannelClosed,
     /// Task was cancelled (cooperatively or by a sibling trap).
     Cancelled,
+    /// Deadline expired before the task or scope completed.
+    TimedOut,
     /// Task trapped.
     Trapped(TaskTrap),
     /// Wait-for graph cycle detected.
@@ -238,6 +240,7 @@ impl fmt::Display for TaskError {
             }
             Self::ChannelClosed => write!(f, "channel closed"),
             Self::Cancelled => write!(f, "task cancelled"),
+            Self::TimedOut => write!(f, "task timed out"),
             Self::Trapped(t) => write!(f, "task {} trapped: {}", t.task_id.0, t.message),
             Self::Deadlock(report) => write!(f, "{}", report.summary),
             Self::NotLockOwner { task_id, owner } => {
