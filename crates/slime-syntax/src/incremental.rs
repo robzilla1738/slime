@@ -148,7 +148,7 @@ fn is_fence_balanced(slice: &str) -> bool {
     brace_depth == 0
 }
 
-fn is_pure_trivia_gap(slice: &str) -> bool {
+fn is_pure_trivia_gap(slice: &str, before_item: bool) -> bool {
     let bytes = slice.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -160,6 +160,11 @@ fn is_pure_trivia_gap(slice: &str) -> bool {
                 i += 2;
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
+                }
+                if before_item && i == bytes.len() {
+                    // An unterminated `//` comment immediately before an item
+                    // would swallow the item's opening tokens.
+                    return false;
                 }
             }
             _ => return false,
@@ -283,42 +288,64 @@ fn reparse_module_inner(
             Vec::new(),
         ));
     }
-    if previous.len() == source.len() {
+    if previous.len().max(source.len()) <= u32::MAX as usize {
         let prev_bytes = previous.as_bytes();
         let src_bytes = source.as_bytes();
         let prefix = common_prefix_len(prev_bytes, src_bytes);
         let suffix = common_suffix_len(&prev_bytes[prefix..], &src_bytes[prefix..]);
         let old_end = previous.len() - suffix;
+        let new_end = source.len() - suffix;
+        let delta = source.len() as i64 - previous.len() as i64;
         let items = &module.items;
         let left = items.partition_point(|item| item.span.end as usize <= prefix);
         let prev_end = if left == 0 {
             0
-        } else if boundary(&items[left - 1], previous.as_bytes()) {
+        } else if boundary(&items[left - 1], prev_bytes) {
             items[left - 1].span.end as usize
         } else {
             usize::MAX
         };
-        let gap_end = items
+        let old_gap_end = items
             .get(left)
             .map_or(previous.len(), |it| it.span.start as usize);
+        let new_gap_end_i = old_gap_end as i64 + delta;
+        let before_item = left < items.len();
         if prev_end <= prefix
-            && old_end <= gap_end
-            && previous.is_char_boundary(prev_end)
-            && previous.is_char_boundary(gap_end)
-            && source.is_char_boundary(prev_end)
-            && source.is_char_boundary(gap_end)
-            && is_pure_trivia_gap(&previous[prev_end..gap_end])
-            && is_pure_trivia_gap(&source[prev_end..gap_end])
+            && old_end <= old_gap_end
+            && new_gap_end_i >= prev_end as i64
+            && (new_gap_end_i as usize) <= source.len()
+            && new_end <= new_gap_end_i as usize
         {
-            return Some((
-                ReparseEdit {
-                    old_items: left..left,
-                    old_range: prev_end as u32..gap_end as u32,
-                    new_item_count: 0,
-                    byte_delta: 0,
-                },
-                Vec::new(),
-            ));
+            let new_gap_end = new_gap_end_i as usize;
+            if previous.is_char_boundary(prev_end)
+                && previous.is_char_boundary(old_gap_end)
+                && source.is_char_boundary(prev_end)
+                && source.is_char_boundary(new_gap_end)
+                && is_pure_trivia_gap(&previous[prev_end..old_gap_end], before_item)
+                && is_pure_trivia_gap(&source[prev_end..new_gap_end], before_item)
+            {
+                if delta != 0 {
+                    for item in &mut module.items[left..] {
+                        item.shift(delta);
+                    }
+                    if left == 0 && module.inner_docs.is_empty() && module.attrs.is_empty() {
+                        module.span.start = module
+                            .items
+                            .first()
+                            .map_or(module.span.start, |it| it.span.start);
+                    }
+                    module.span.end = (i64::from(module.span.end) + delta) as u32;
+                }
+                return Some((
+                    ReparseEdit {
+                        old_items: left..left,
+                        old_range: prev_end as u32..old_gap_end as u32,
+                        new_item_count: 0,
+                        byte_delta: delta,
+                    },
+                    Vec::new(),
+                ));
+            }
         }
     }
     let (first, start, last, end, old_item_end, delta) =
