@@ -252,6 +252,12 @@
     "crates/slime-db/tests/h14_incremental_literal_coercion.rs",
     "tools/ci.sh"
    ]
+  },
+  "L01": {
+   "agent": "wren",
+   "branch": "v0.1.0/work/L01-publish-one-semantic-contract-per-functi",
+   "since": "2026-12-30T04:59:56Z",
+   "until": "2026-12-30T16:59:56Z"
   }
  },
  "held": {},
