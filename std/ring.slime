@@ -1,0 +1,133 @@
+//! Layer 2 fixed-capacity runtime-sized generic circular buffer `Ring<T>`.
+//!
+//! Zero heap allocation after `Ring.with_capacity`. Logical indices run `0..len`
+//! from oldest (front) to newest (back), so replay order is completely defined.
+//! Complexity: all operations O(1), `@no_alloc` after construction.
+
+pub struct Ring<T> {
+    slots: Vec<T>,
+    head: usize,
+    count: usize,
+}
+
+pub fn ring_with_capacity<T: Copy>(cap: usize, fill: T) -> Ring<T> {
+    let mut slots: Vec<T> = Vec.with_capacity(cap)
+    let mut i = 0usize
+    while i < cap {
+        slots.push(fill)
+        i += 1usize
+    }
+    Ring { slots: slots, head: 0usize, count: 0usize }
+}
+
+@no_alloc
+pub fn ring_len<T: Copy>(r: Ring<T>) -> usize {
+    r.count
+}
+
+@no_alloc
+pub fn ring_capacity<T: Copy>(r: Ring<T>) -> usize {
+    r.slots.len()
+}
+
+@no_alloc
+pub fn ring_is_empty<T: Copy>(r: Ring<T>) -> bool {
+    r.count == 0usize
+}
+
+@no_alloc
+pub fn ring_is_full<T: Copy>(r: Ring<T>) -> bool {
+    r.count == r.slots.len()
+}
+
+@no_alloc
+pub fn ring_get<T: Copy>(r: Ring<T>, index: usize) -> Option<T> {
+    if index >= r.count {
+        return None
+    }
+    Some(r.slots[(r.head + index) % r.slots.len()])
+}
+
+@no_alloc
+pub fn ring_peek<T: Copy>(r: Ring<T>) -> Option<T> {
+    ring_get(r, 0usize)
+}
+
+@no_alloc
+pub fn ring_peek_back<T: Copy>(r: Ring<T>) -> Option<T> {
+    if r.count == 0usize {
+        return None
+    }
+    ring_get(r, r.count - 1usize)
+}
+
+/// Returns `Err(value)` without modifying existing entries when full.
+@no_alloc
+pub fn ring_try_push<T: Copy>(mut r: Ring<T>, value: T) -> Result<(), T> {
+    let cap = r.slots.len()
+    if r.count == cap {
+        return Err(value)
+    }
+    let tail = (r.head + r.count) % cap
+    r.slots[tail] = value
+    r.count += 1usize
+    Ok(())
+}
+
+/// Pushes to the back, overwriting and returning the oldest item if full.
+@no_alloc
+pub fn ring_push_overwrite<T: Copy>(mut r: Ring<T>, value: T) -> Option<T> {
+    let cap = r.slots.len()
+    if cap == 0usize {
+        return Some(value)
+    }
+    if r.count == cap {
+        let evicted = r.slots[r.head]
+        r.slots[r.head] = value
+        r.head = (r.head + 1usize) % cap
+        return Some(evicted)
+    }
+    let tail = (r.head + r.count) % cap
+    r.slots[tail] = value
+    r.count += 1usize
+    None
+}
+
+@no_alloc
+pub fn ring_pop<T: Copy>(mut r: Ring<T>) -> Option<T> {
+    if r.count == 0usize {
+        return None
+    }
+    let v = r.slots[r.head]
+    r.head = (r.head + 1usize) % r.slots.len()
+    r.count -= 1usize
+    Some(v)
+}
+
+@no_alloc
+pub fn ring_clear<T: Copy>(mut r: Ring<T>) {
+    r.head = 0usize
+    r.count = 0usize
+}
+
+test "ring fifo wrap-around overwrite and zero-capacity" {
+    let mut z = ring_with_capacity(0usize, 0)
+    assert ring_is_full(z)
+    assert ring_push_overwrite(mut z, 7) == Some(7)
+
+    let mut r = ring_with_capacity(3usize, 0)
+    assert ring_is_empty(r)
+    assert ring_try_push(mut r, 10).is_ok()
+    assert ring_try_push(mut r, 20).is_ok()
+    assert ring_try_push(mut r, 30).is_ok()
+    assert ring_is_full(r)
+    assert ring_try_push(mut r, 40) == Err(40)
+    assert ring_push_overwrite(mut r, 40) == Some(10)
+    assert ring_peek(r) == Some(20)
+    assert ring_peek_back(r) == Some(40)
+    assert ring_get(r, 1usize) == Some(30)
+    assert ring_pop(mut r) == Some(20)
+    assert ring_len(r) == 2usize
+    ring_clear(mut r)
+    assert ring_is_empty(r)
+}

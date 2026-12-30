@@ -1613,7 +1613,7 @@ impl<'a> IndexBuilder<'a> {
                 self.visit_expr(base);
                 self.visit_expr(index);
             }
-            HirExprKind::Block(b) | HirExprKind::Loop(b) => self.visit_block(b),
+            HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => self.visit_block(b),
             HirExprKind::If {
                 cond,
                 then_branch,
@@ -1660,6 +1660,7 @@ impl<'a> IndexBuilder<'a> {
                 binders,
                 iter,
                 body,
+                ..
             } => {
                 self.visit_expr(iter);
                 self.scope_stack.push(Vec::new());
@@ -1669,15 +1670,16 @@ impl<'a> IndexBuilder<'a> {
                 self.visit_block(body);
                 self.scope_stack.pop();
             }
-            HirExprKind::While { cond, body } => {
+            HirExprKind::While { cond, body, .. } => {
                 self.visit_expr(cond);
                 self.visit_block(body);
             }
-            HirExprKind::Break(v) | HirExprKind::Return(v) => {
+            HirExprKind::Break { value: v, .. } | HirExprKind::Return(v) => {
                 if let Some(x) = v {
                     self.visit_expr(x);
                 }
             }
+            HirExprKind::Yield(v) => self.visit_expr(v),
             HirExprKind::Assert { cond, message } => {
                 self.visit_expr(cond);
                 if let Some(m) = message {
@@ -1741,7 +1743,7 @@ impl<'a> IndexBuilder<'a> {
                 self.visit_block(body);
                 self.scope_stack.pop();
             }
-            HirExprKind::Literal(_) | HirExprKind::Continue | HirExprKind::Error => {}
+            HirExprKind::Literal(_) | HirExprKind::Continue { .. } | HirExprKind::Error => {}
         }
     }
 

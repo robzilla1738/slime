@@ -65,7 +65,7 @@ impl Formatter {
                     && matches!(p.segments[0].ident.name.as_str(), "Fn" | "FnMut" | "FnOnce")
                     && p.segments[0].generics.len() == 1 =>
             {
-                if let GenericArg::Type(TypeExpr { kind: TypeKind::Fn { params, ret, .. }, .. }) =
+                if let GenericArg::Type(TypeExpr { kind: TypeKind::Fn { params, ret, needs }, .. }) =
                     &p.segments[0].generics[0]
                 {
                     self.out.push_str(&p.segments[0].ident.name);
@@ -85,6 +85,10 @@ impl Formatter {
                     if let Some(r) = ret {
                         self.out.push_str(" -> ");
                         self.fmt_type(r);
+                    }
+                    if let Some(n) = needs {
+                        self.out.push(' ');
+                        self.fmt_needs(n);
                     }
                 } else {
                     self.fmt_path(p);

@@ -588,6 +588,13 @@ pub(crate) extern "C" fn rt_fat_resolve(
             TrapCode::Panic as u32
         };
     }
+    if data_id == 0 {
+        return if write_raw_u64(out_ptr, 0) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        };
+    }
     with_host_mut(ctx, |host| {
         let Some((buf, _)) = host.fat_cells.get_mut(&data_id) else {
             return TrapCode::StaleHandle as u32;
@@ -602,7 +609,7 @@ pub(crate) extern "C" fn rt_fat_resolve(
     .unwrap_or(TrapCode::Panic as u32)
 }
 pub(crate) extern "C" fn rt_fat_free(ctx: *mut JitContext, data_id: u64, owned: u32) -> u32 {
-    if owned == 0 {
+    if owned == 0 || data_id == 0 {
         return 0;
     }
     with_host_mut(ctx, |host| {

@@ -87,6 +87,8 @@ pub enum TokenKind {
     // Identifiers
     /// Regular identifier (`foo`, `vec2`, `table`).
     Ident(String),
+    /// Loop label (`'outer`, `'inner`).
+    Label(String),
 
     // Keywords
     /// `mod`
@@ -350,6 +352,7 @@ impl TokenKind {
     pub fn describe(&self) -> &'static str {
         match self {
             Self::Ident(_) => "identifier",
+            Self::Label(_) => "loop label",
             Self::Mod => "`mod`",
             Self::Use => "`use`",
             Self::Pub => "`pub`",
@@ -450,6 +453,7 @@ impl TokenKind {
         matches!(
             self,
             Self::Ident(_)
+                | Self::Label(_)
                 | Self::Int { .. }
                 | Self::Float { .. }
                 | Self::String(_)

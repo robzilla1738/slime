@@ -44,7 +44,7 @@
 #define SLIME_RT_CONTRACT(service, ret, name, params, ownership, errors, threads)
 #endif
 
-/* ===== service: slime-rt-c (23 exported functions) ===== */
+/* ===== service: slime-rt-c (56 exported functions) ===== */
 SLIME_RT_CONTRACT(
     "slime-rt-c",
     void *,
@@ -62,6 +62,303 @@ SLIME_RT_CONTRACT(
     "no pointer parameters or return; all values passed by value",
     "returns counter value only; no error path; never unwinds",
     "single-thread/process-global counter (not synchronized)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    void *,
+    slime_arena_alloc,
+    (SlimeArena *arena, size_t size, size_t align, SlimeAllocStatus *out_status),
+    "return=borrowed_callee (owned by arena until scope leave/reset/destroy); arena=borrowed_opaque (caller-owned SlimeArena borrowed for this call; callee does not free); out_status=borrowed_out (optional status written when non-NULL)",
+    "returns NULL with SLIME_ALLOC_* status on invalid arg, bad align, overflow, or OOM; size==0 returns aligned non-NULL sentinel without allocating; never unwinds",
+    "any thread per distinct SlimeArena; caller must serialize access to same arena"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_arena_defer,
+    (SlimeArena *arena, SlimeDropFn fn, void *ctx),
+    "arena=borrowed_opaque (caller-owned SlimeArena borrowed for this call; callee does not free); fn=callback (invoked once in LIFO order on scope leave/reset/destroy); ctx=borrowed_opaque_ctx (passed to fn; caller owns target lifetime)",
+    "returns SLIME_ALLOC_OK or SLIME_ALLOC_INVALID_ARG/OOM/OVERFLOW; never unwinds",
+    "any thread per distinct SlimeArena; caller must serialize access to same arena"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_arena_destroy,
+    (SlimeArena *arena),
+    "arena=borrowed_struct_released (runs remaining destructors and frees chained blocks via backing resource; caller owns struct storage)",
+    "returns SLIME_ALLOC_PINNED without freeing if any pin is active, SLIME_ALLOC_INVALID_ARG on NULL, else SLIME_ALLOC_OK; never unwinds",
+    "owner thread only; caller must serialize access to same arena"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_arena_init,
+    (SlimeArena *arena, SlimeMemResource backing, size_t default_block_size),
+    "arena=borrowed_out (caller-owned SlimeArena initialized in place)",
+    "returns SLIME_ALLOC_OK or SLIME_ALLOC_INVALID_ARG; lazy block allocation; never unwinds",
+    "any thread per distinct SlimeArena; zero process-global state"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_arena_init_fixed,
+    (SlimeArena *arena, void *backing, size_t cap),
+    "arena=borrowed_out (caller-owned SlimeArena initialized in place); backing=borrowed_mut (caller-owned buffer used for arena storage; caller frees)",
+    "returns SLIME_ALLOC_OK or SLIME_ALLOC_INVALID_ARG; zero heap allocation; never unwinds",
+    "any thread per distinct SlimeArena; zero process-global state"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_arena_reset,
+    (SlimeArena *arena),
+    "arena=borrowed_opaque (runs remaining destructors and resets arena storage for reuse)",
+    "returns SLIME_ALLOC_PINNED without resetting if any pin is active, SLIME_ALLOC_INVALID_ARG on NULL, else SLIME_ALLOC_OK; never unwinds",
+    "any thread per distinct SlimeArena; caller must serialize access to same arena"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeArenaScope,
+    slime_arena_scope_enter,
+    (SlimeArena *arena),
+    "arena=borrowed_opaque (captures current block, offset, dtor head, and pin floor)",
+    "no error return; returns empty scope on NULL arena; never unwinds",
+    "any thread per distinct SlimeArena; caller must serialize access to same arena"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_arena_scope_leave,
+    (SlimeArena *arena, SlimeArenaScope scope),
+    "arena=borrowed_opaque (runs scope destructors LIFO and rewinds blocks)",
+    "returns SLIME_ALLOC_PINNED without unwinding if a pin created in this scope is still active, SLIME_ALLOC_INVALID_ARG on NULL, else SLIME_ALLOC_OK; never unwinds",
+    "any thread per distinct SlimeArena; caller must serialize access to same arena"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_buf_drop,
+    (SlimeGrowBuf *buf),
+    "buf=borrowed_struct_released (frees backing buffer via stored SlimeMemResource; caller owns struct storage)",
+    "returns SLIME_ALLOC_PINNED without freeing if pinned, SLIME_ALLOC_INVALID_ARG on NULL, else SLIME_ALLOC_OK; never unwinds",
+    "any thread per distinct SlimeGrowBuf; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_buf_init,
+    (SlimeGrowBuf *buf, SlimeMemResource res, size_t elem_size, size_t elem_align),
+    "buf=borrowed_out (caller-owned SlimeGrowBuf initialized in place)",
+    "returns SLIME_ALLOC_OK or SLIME_ALLOC_INVALID_ARG/INVALID_ALIGN; zero allocation on init; never unwinds",
+    "any thread per distinct SlimeGrowBuf; zero process-global state"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_buf_try_push,
+    (SlimeGrowBuf *buf, const void *elem),
+    "buf=borrowed_opaque (caller-owned SlimeGrowBuf borrowed for this call); elem=borrowed_bytes_in (elem_size bytes copied on success; unused when elem_size==0)",
+    "returns SLIME_ALLOC_OK on append, or SLIME_ALLOC_OOM/OVERFLOW/PINNED/INVALID_ARG preserving prior elements and len; never unwinds",
+    "any thread per distinct SlimeGrowBuf; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_buf_try_reserve,
+    (SlimeGrowBuf *buf, size_t additional),
+    "buf=borrowed_opaque (caller-owned SlimeGrowBuf borrowed for this call)",
+    "returns SLIME_ALLOC_OK on success (zero allocations for elem_size==0), or SLIME_ALLOC_OOM/OVERFLOW/PINNED/INVALID_ARG preserving prior data, len, and cap; never unwinds",
+    "any thread per distinct SlimeGrowBuf; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    void,
+    slime_counting_init,
+    (SlimeCountingAlloc *ca, SlimeMemResource inner),
+    "ca=borrowed_out (caller-owned SlimeCountingAlloc initialized in place)",
+    "no error return; NULL pointer ignored; zero process-global state; never unwinds",
+    "any thread per distinct SlimeCountingAlloc; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeMemResource,
+    slime_counting_resource,
+    (SlimeCountingAlloc *ca),
+    "ca=borrowed_opaque_ctx (returned resource stores pointer to ca; caller keeps ca alive)",
+    "no error return; returns resource handle; never unwinds",
+    "any thread per distinct SlimeCountingAlloc; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    void,
+    slime_counting_set_fail_on,
+    (SlimeCountingAlloc *ca, uint64_t call_index),
+    "ca=borrowed_opaque (sets 1-based fault-injection index, or 0 to disable)",
+    "no error return; NULL pointer ignored; never unwinds",
+    "any thread per distinct SlimeCountingAlloc; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeMemResource,
+    slime_default_allocator,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; hosted mode only; stateless malloc/free wrapper; never unwinds",
+    "any thread (libc allocator is thread-safe); zero process-global counters"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    void,
+    slime_fixed_init,
+    (SlimeFixedBuffer *fb, void *backing, size_t cap),
+    "fb=borrowed_out (caller-owned SlimeFixedBuffer initialized in place); backing=borrowed_mut (caller-owned writable storage; caller frees)",
+    "no error return; NULL fb ignored; zero heap allocation; never unwinds",
+    "any thread per distinct SlimeFixedBuffer; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    void,
+    slime_fixed_reset,
+    (SlimeFixedBuffer *fb),
+    "fb=borrowed_opaque (resets offset and live allocation count)",
+    "no error return; NULL fb ignored; never unwinds",
+    "any thread per distinct SlimeFixedBuffer; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeMemResource,
+    slime_fixed_resource,
+    (SlimeFixedBuffer *fb),
+    "fb=borrowed_opaque_ctx (returned resource stores pointer to fb; caller keeps fb alive)",
+    "no error return; returns resource handle; never unwinds",
+    "any thread per distinct SlimeFixedBuffer; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_pin_arena,
+    (SlimeArena *arena, void *ptr, size_t len, size_t align, SlimePin *out_pin),
+    "arena=borrowed_opaque (increments arena pin_count); ptr=borrowed_in (address verified for alignment when len>0); out_pin=borrowed_out (caller must release once via slime_unpin)",
+    "returns SLIME_ALLOC_OK or SLIME_ALLOC_INVALID_ARG/INVALID_ALIGN; never unwinds",
+    "any thread per distinct SlimeArena; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_pin_buf,
+    (SlimeGrowBuf *buf, SlimePin *out_pin),
+    "buf=borrowed_opaque (increments buf pin_count preventing moving growth/drop); out_pin=borrowed_out (caller must release once via slime_unpin)",
+    "returns SLIME_ALLOC_OK or SLIME_ALLOC_INVALID_ARG; never unwinds",
+    "any thread per distinct SlimeGrowBuf; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_pin_pool_slot,
+    (SlimePool *pool, void *slot, SlimePin *out_pin),
+    "pool=borrowed_opaque (increments pool pin_count preventing pool destroy); slot=borrowed_in (must be live pool slot); out_pin=borrowed_out (caller must release once via slime_unpin)",
+    "returns SLIME_ALLOC_OK or SLIME_ALLOC_INVALID_ARG; never unwinds",
+    "any thread per distinct SlimePool; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    void *,
+    slime_pool_alloc,
+    (SlimePool *pool, SlimeAllocStatus *out_status),
+    "return=borrowed_callee (owned by pool until slime_pool_free or slime_pool_destroy); pool=borrowed_opaque (caller-owned SlimePool); out_status=borrowed_out (optional status written when non-NULL)",
+    "returns NULL with SLIME_ALLOC_OOM/INVALID_ARG when full or invalid; slot_size==0 returns aligned non-NULL sentinel; never unwinds",
+    "any thread per distinct SlimePool; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_pool_destroy,
+    (SlimePool *pool),
+    "pool=borrowed_struct_released (frees pool storage via backing resource when owned; caller owns struct storage)",
+    "returns SLIME_ALLOC_PINNED without freeing if any pin is active, SLIME_ALLOC_INVALID_ARG on NULL, else SLIME_ALLOC_OK; never unwinds",
+    "owner thread only; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_pool_free,
+    (SlimePool *pool, void *ptr),
+    "pool=borrowed_opaque (returns slot to freelist); ptr=consumed_in (must be live slot from pool)",
+    "returns SLIME_ALLOC_OK, SLIME_ALLOC_INVALID_ARG, or SLIME_ALLOC_DOUBLE_FREE; never unwinds",
+    "any thread per distinct SlimePool; caller must serialize access"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_pool_init,
+    (SlimePool *pool, SlimeMemResource backing, size_t slot_count, size_t slot_size, size_t slot_align),
+    "pool=borrowed_out (caller-owned SlimePool initialized in place)",
+    "returns SLIME_ALLOC_OK or SLIME_ALLOC_INVALID_ARG/INVALID_ALIGN/OVERFLOW/OOM (rolls back partial slab alloc on metadata OOM); slot_size==0 allocates nothing; never unwinds",
+    "any thread per distinct SlimePool; zero process-global state"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_pool_init_fixed,
+    (SlimePool *pool, void *backing, size_t cap, size_t slot_count, size_t slot_size, size_t slot_align),
+    "pool=borrowed_out (caller-owned SlimePool initialized in place); backing=borrowed_mut (caller-owned storage; caller frees)",
+    "returns SLIME_ALLOC_OK or SLIME_ALLOC_INVALID_ARG/INVALID_ALIGN/OVERFLOW/OOM; zero heap allocation; slot_size==0 touches no backing bytes; never unwinds",
+    "any thread per distinct SlimePool; zero process-global state"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    void *,
+    slime_res_alloc,
+    (const SlimeMemResource *res, size_t size, size_t align, SlimeAllocStatus *out_status),
+    "return=owned_caller (release via slime_res_free with same res/size/align); res=borrowed_in (read-only memory resource handle); out_status=borrowed_out (optional status written when non-NULL)",
+    "returns NULL with SLIME_ALLOC_* status on invalid arg, bad align, or OOM; size==0 returns aligned non-NULL sentinel with zero backing calls; never unwinds",
+    "any thread if res->vtable is thread-safe; zero process-global state"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    void,
+    slime_res_free,
+    (const SlimeMemResource *res, void *ptr, size_t size, size_t align),
+    "res=borrowed_in (read-only memory resource handle); ptr=owned_consumed (callee releases; no-op for NULL or size==0)",
+    "no error return; NULL ptr or size==0 no-op; never unwinds",
+    "any thread if res->vtable is thread-safe; zero process-global state"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    void *,
+    slime_res_realloc,
+    (const SlimeMemResource *res, void *ptr, size_t old_size, size_t new_size, size_t align, SlimeAllocStatus *out_status),
+    "return=owned_caller (release via slime_res_free); res=borrowed_in (read-only memory resource handle); ptr=borrowed_mut (preserved untouched on NULL return; consumed on non-NULL return); out_status=borrowed_out (optional status written when non-NULL)",
+    "returns NULL with SLIME_ALLOC_* status on failure while preserving old ptr and bytes; zero-size transitions never pass sentinel to vtable; never unwinds",
+    "any thread if res->vtable is thread-safe; zero process-global state"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    void *,
+    slime_try_alloc,
+    (size_t size, size_t align),
+    "return=owned_caller (release via slime_free)",
+    "returns NULL on bad align, overflow, OOM, or freestanding non-zero alloc; size==0 returns aligned non-NULL sentinel; never traps or unwinds",
+    "any thread (libc allocator is thread-safe); alloc stat counters are unsynchronized"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    void *,
+    slime_try_realloc,
+    (void *ptr, size_t old_size, size_t new_size, size_t align),
+    "return=owned_caller (release via slime_free); ptr=borrowed_mut (preserved untouched on NULL return; consumed on non-NULL return)",
+    "returns NULL on bad align, overflow, OOM, or freestanding non-zero alloc while preserving old ptr and bytes; never traps or unwinds",
+    "any thread (libc allocator is thread-safe); alloc stat counters are unsynchronized"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    SlimeAllocStatus,
+    slime_unpin,
+    (SlimePin *pin),
+    "pin=borrowed_struct_released (decrements owner pin_count once and clears pin; double-unpin rejected)",
+    "returns SLIME_ALLOC_OK on first unpin, SLIME_ALLOC_INVALID_ARG on NULL/already-unpinned; never unwinds",
+    "any thread per distinct owner; caller must serialize access"
 )
 SLIME_RT_CONTRACT(
     "slime-rt-c",

@@ -398,12 +398,14 @@ pub enum Ty {
     Box(Box<Ty>),
     /// Stored/returned heap closure (`Fn` / `FnMut` / `FnOnce`).
     Closure {
-        /// Ownership kind (`Fn` / `FnMut` / `FnOnce`).
+        /// Ownership kind.
         kind: ClosureKind,
         /// Parameter modes and types.
         params: Vec<(ParamMode, Ty)>,
         /// Return type.
         ret: Box<Ty>,
+        /// Capability names required when calling.
+        needs: Vec<String>,
     },
     /// Zero-allocation fused iterator pipeline descriptor over elements of type `T`.
     Iter(Box<Ty>),
@@ -681,10 +683,11 @@ impl Ty {
                     _ => ClosureKind::FnOnce,
                 };
                 match arg0(Self::Error) {
-                    Self::Fn { params, ret, .. } => Self::Closure { kind, params, ret },
+                    Self::Fn { params, ret, needs } => Self::Closure { kind, params, ret, needs },
                     _ => return None,
                 }
             }
+            BuiltinSym::Iter => Self::Iter(Box::new(arg0(Self::Error))),
             BuiltinSym::Tape => Self::Tape(Box::new(arg0(Self::Error))),
             BuiltinSym::Run => Self::Run(Box::new(arg0(Self::Error)), Box::new(arg1(Self::Error))),
             BuiltinSym::Branch => Self::Branch(
@@ -752,9 +755,10 @@ impl Ty {
                 let name = hir.traits.get(tid).map_or("?", |t| t.name.as_str());
                 format!("Box<dyn {name}>")
             }
-            Self::Closure { kind, params, ret } => {
+            Self::Closure { kind, params, ret, needs } => {
                 let ps: Vec<String> = params.iter().map(|(_, t)| t.display(hir)).collect();
-                format!("{}({}) -> {}", kind.as_str(), ps.join(", "), ret.display(hir))
+                let fx = if needs.is_empty() { String::new() } else { format!(" uses {{ {} }}", needs.join(", ")) };
+                format!("{}({}) -> {}{fx}", kind.as_str(), ps.join(", "), ret.display(hir))
             }
             Self::Iter(elem) => format!("Iter<{}>", elem.display(hir)),
             Self::Ptr(t) => format!("Ptr<{}>", t.display(hir)),
@@ -1266,14 +1270,10 @@ impl TypeCtx {
             (Ty::DynTrait(a), Ty::DynTrait(b)) => a == b,
             (Ty::BoxDyn(a), Ty::BoxDyn(b)) => a == b,
             (Ty::Iter(a), Ty::Iter(b)) => self.unify(a, b),
-            (
-                Ty::Closure { kind: ka, params: pa, ret: ra },
-                Ty::Closure { kind: kb, params: pb, ret: rb },
-            ) if ka == kb && pa.len() == pb.len() => {
-                pa.iter()
-                    .zip(pb.iter())
-                    .all(|((_, ta), (_, tb))| self.unify(ta, tb))
-                    && self.unify(ra, rb)
+            (Ty::Closure { kind: ka, params: pa, ret: ra, needs: na }, Ty::Closure { kind: kb, params: pb, ret: rb, needs: nb })
+                if ka == kb && pa.len() == pb.len() && na.len() == nb.len() && na.iter().all(|c| nb.contains(c)) =>
+            {
+                pa.iter().zip(pb.iter()).all(|((_, ta), (_, tb))| self.unify(ta, tb)) && self.unify(ra, rb)
             }
             (Ty::Tape(a), Ty::Tape(b)) => self.unify(a, b),
             (Ty::Run(w1, i1), Ty::Run(w2, i2)) => self.unify(w1, w2) && self.unify(i1, i2),

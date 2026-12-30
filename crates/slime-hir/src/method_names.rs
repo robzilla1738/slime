@@ -418,7 +418,7 @@ pub(crate) fn collect_method_names_in_expr(expr: &Expr, out: &mut BTreeSet<Strin
             collect_method_names_in_expr(base, out);
             collect_method_names_in_expr(index, out);
         }
-        ExprKind::Block(b) | ExprKind::Loop { body: b } => collect_method_names_in_block(b, out),
+        ExprKind::Block(b) | ExprKind::Loop { body: b, .. } => collect_method_names_in_block(b, out),
         ExprKind::ComptimeFor { target, body, .. } => {
             collect_in_type(target, out);
             collect_method_names_in_block(body, out);
@@ -454,6 +454,7 @@ pub(crate) fn collect_method_names_in_expr(expr: &Expr, out: &mut BTreeSet<Strin
             binders,
             iter,
             body,
+            ..
         } => {
             for binder in binders {
                 collect_in_pattern(&binder.pattern, out);
@@ -465,6 +466,7 @@ pub(crate) fn collect_method_names_in_expr(expr: &Expr, out: &mut BTreeSet<Strin
             pattern,
             cond,
             body,
+            ..
         } => {
             if let Some(pat) = pattern {
                 collect_in_pattern(pat, out);
@@ -472,11 +474,12 @@ pub(crate) fn collect_method_names_in_expr(expr: &Expr, out: &mut BTreeSet<Strin
             collect_method_names_in_expr(cond, out);
             collect_method_names_in_block(body, out);
         }
-        ExprKind::Break { value } | ExprKind::Return { value } => {
+        ExprKind::Break { value, .. } | ExprKind::Return { value } => {
             if let Some(v) = value {
                 collect_method_names_in_expr(v, out);
             }
         }
+        ExprKind::Yield { value } => collect_method_names_in_expr(value, out),
         ExprKind::Assert { cond, message } => {
             collect_method_names_in_expr(cond, out);
             if let Some(m) = message {
@@ -510,7 +513,7 @@ pub(crate) fn collect_method_names_in_expr(expr: &Expr, out: &mut BTreeSet<Strin
         }
         ExprKind::Literal(_)
         | ExprKind::EnumShorthand { args: None, .. }
-        | ExprKind::Continue
+        | ExprKind::Continue { .. }
         | ExprKind::Error => {}
     }
 }

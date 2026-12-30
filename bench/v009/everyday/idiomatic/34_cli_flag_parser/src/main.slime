@@ -1,0 +1,22 @@
+use std.cli.parse_flags
+
+struct ServerFlags {
+    host: String,
+    port: u32,
+    workers: i32,
+    verbose: bool,
+}
+
+pub fn main() {
+    let mut defaults = ServerFlags {
+        host: String.from("127.0.0.1"),
+        port: 3000u32,
+        workers: 1,
+        verbose: false,
+    }
+    let argv = ["host=0.0.0.0", "port=8443", "workers=4", "verbose=true"]
+    match parse_flags(argv, mut defaults) {
+        Ok(cfg) => println("host={cfg.host} port={cfg.port} workers={cfg.workers} verbose={cfg.verbose}"),
+        Err(e) => println("err={e}"),
+    }
+}

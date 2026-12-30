@@ -830,7 +830,7 @@ fn visit_expr(expr: &Expr, state: &mut AstAuditState) {
             visit_expr(base, state);
             visit_expr(index, state);
         }
-        ExprKind::Block(b) | ExprKind::Loop { body: b } => {
+        ExprKind::Block(b) | ExprKind::Loop { body: b, .. } => {
             let mut ignored = Vec::new();
             visit_block(b, state, &mut ignored);
         }
@@ -868,11 +868,12 @@ fn visit_expr(expr: &Expr, state: &mut AstAuditState) {
             let mut ignored = Vec::new();
             visit_block(body, state, &mut ignored);
         }
-        ExprKind::Break { value } | ExprKind::Return { value } => {
+        ExprKind::Break { value, .. } | ExprKind::Return { value } => {
             if let Some(v) = value {
                 visit_expr(v, state);
             }
         }
+        ExprKind::Yield { value } => visit_expr(value, state),
         ExprKind::Assert { cond, message } => {
             visit_expr(cond, state);
             if let Some(m) = message {
@@ -899,7 +900,7 @@ fn visit_expr(expr: &Expr, state: &mut AstAuditState) {
             let mut ignored = Vec::new();
             visit_block(body, state, &mut ignored);
         }
-        ExprKind::Literal(_) | ExprKind::EnumShorthand { args: None, .. } | ExprKind::Continue | ExprKind::Error => {}
+        ExprKind::Literal(_) | ExprKind::EnumShorthand { args: None, .. } | ExprKind::Continue { .. } | ExprKind::Error => {}
     }
 }
 

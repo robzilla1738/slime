@@ -6,7 +6,7 @@ use slime_diagnostics::{Diagnostic, FileId, SourceMap};
 use slime_hir::HirModule;
 use slime_interop::*;
 use slime_mir::{
-    no_alloc::{allocation_paths, callees_of},
+    no_alloc::{allocation_paths, callees_of, ownership_cost_sites, OwnershipCostKind as MirOwnershipCostKind},
     Module,
 };
 use slime_pkg::{CompilePkgOptions, TargetKind};
@@ -181,6 +181,7 @@ impl Program {
     ) -> Result<String, String> {
         let m = self.mir()?;
         let mut chains = Vec::new();
+        let mut ownership_costs = Vec::new();
         let mut selected = None;
         for f in &m.functions {
             if name.is_some_and(|n| n != f.name)
@@ -190,6 +191,35 @@ impl Program {
             }
             if offset.is_some() || name.is_some() {
                 selected = Some(f.name.clone());
+            }
+            for site in ownership_cost_sites(&m, f) {
+                let (file, line, col) = match self.sources.get(FileId(site.span.file)) {
+                    Some(source) => {
+                        let loc = source.line_col(site.span.start);
+                        (source.name().into(), loc.line as u32, loc.column as u32)
+                    }
+                    None => ("<synthetic>".into(), 0, 0),
+                };
+                let kind = match site.kind {
+                    MirOwnershipCostKind::LargeCopy => OwnershipCostKind::LargeCopy,
+                    MirOwnershipCostKind::BorrowView => OwnershipCostKind::BorrowView,
+                    MirOwnershipCostKind::RuntimeAliasCheck => OwnershipCostKind::RuntimeAliasCheck,
+                    MirOwnershipCostKind::SharedAtomic => OwnershipCostKind::SharedAtomic,
+                    MirOwnershipCostKind::BoxDyn => OwnershipCostKind::BoxDyn,
+                };
+                ownership_costs.push(OwnershipCostEntry {
+                    func_name: f.name.clone(),
+                    kind,
+                    op: site.op.into(),
+                    estimated_bytes: site.estimated_bytes,
+                    allocates: site.allocates,
+                    atomic: site.atomic,
+                    note: site.note.into(),
+                    file,
+                    line,
+                    col,
+                    span: (site.span.start, site.span.end),
+                });
             }
             for site in allocation_paths(&m, f) {
                 let mut call_chain = Vec::new();
@@ -228,6 +258,7 @@ impl Program {
             target_fn: selected,
             allocation_free: chains.is_empty(),
             chains,
+            ownership_costs,
         };
         Ok(if json {
             format_allocation_report_json(&report)

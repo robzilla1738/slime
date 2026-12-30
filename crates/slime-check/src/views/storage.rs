@@ -109,7 +109,7 @@ pub(crate) fn collect_break_expr(
     out: &mut Vec<PlacePath>,
 ) {
     match &expr.kind {
-        HirExprKind::Break(Some(value)) => {
+        HirExprKind::Break { value: Some(value), .. } => {
             collect_storage_place_paths(ctx, value, projections, out);
         }
         HirExprKind::Block(block) => collect_loop_break_values(ctx, block, projections, out),
@@ -129,7 +129,7 @@ pub(crate) fn collect_break_expr(
             }
         }
         // Nested loops and closures own their break/return edges.
-        HirExprKind::Loop(_)
+        HirExprKind::Loop { .. }
         | HirExprKind::For { .. }
         | HirExprKind::While { .. }
         | HirExprKind::Closure { .. } => {}
@@ -314,7 +314,7 @@ pub(crate) fn collect_storage_place_paths(
                 collect_storage_place_paths(ctx, &arm.body, &projections, out);
             }
         }
-        HirExprKind::Loop(block) => {
+        HirExprKind::Loop { body: block, .. } => {
             collect_loop_break_values(ctx, block, &projections, out);
         }
         HirExprKind::ComptimeFor { body, .. } => {
@@ -467,156 +467,214 @@ pub(crate) fn builtin_stored_args(receiver: &Ty, method: &str, arity: usize) -> 
     slots.iter().copied().filter(|&i| i < arity).collect()
 }
 
-/// Visit every `break value` belonging directly to the enclosing loop, not
-/// nested loops or closures.
-pub(crate) fn for_each_loop_break_block<'a>(
+pub(crate) fn for_each_loop_break_block_for<'a>(
     block: &'a HirBlock,
+    target_label: Option<&str>,
     visit: &mut impl FnMut(&'a HirExpr),
 ) {
     for stmt in &block.stmts {
-        match &stmt.kind {
-            HirStmtKind::Let {
-                init, else_branch, ..
-            } => {
-                for_each_loop_break_expr(init, visit);
-                if let Some(eb) = else_branch {
-                    for_each_loop_break_block(eb, visit);
-                }
+        if let HirStmtKind::Expr { expr, .. } = &stmt.kind {
+            for_each_loop_break_expr_for(expr, target_label, false, visit);
+        } else if let HirStmtKind::Let { init, else_branch, .. } = &stmt.kind {
+            for_each_loop_break_expr_for(init, target_label, false, visit);
+            if let Some(eb) = else_branch {
+                for_each_loop_break_block_for(eb, target_label, visit);
             }
-            HirStmtKind::Assign { target, value, .. } => {
-                for_each_loop_break_expr(target, visit);
-                for_each_loop_break_expr(value, visit);
-            }
-            HirStmtKind::Expr { expr, .. }
-            | HirStmtKind::Defer { body: expr }
-            | HirStmtKind::ErrDefer { body: expr } => for_each_loop_break_expr(expr, visit),
-            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }
     if let Some(tail) = &block.tail {
-        for_each_loop_break_expr(tail, visit);
+        for_each_loop_break_expr_for(tail, target_label, false, visit);
     }
 }
 
-pub(crate) fn for_each_loop_break_expr<'a>(expr: &'a HirExpr, visit: &mut impl FnMut(&'a HirExpr)) {
+fn for_each_loop_break_expr_for<'a>(
+    expr: &'a HirExpr,
+    target_label: Option<&str>,
+    nested: bool,
+    visit: &mut impl FnMut(&'a HirExpr),
+) {
     match &expr.kind {
-        HirExprKind::Break(Some(value)) => visit(value),
-        HirExprKind::Block(b) | HirExprKind::ComptimeFor { body: b, .. } => {
-            for_each_loop_break_block(b, visit);
+        HirExprKind::Break { label, value: Some(value) } => {
+            let matches = match (label.as_deref(), target_label) {
+                (None, _) => !nested,
+                (Some(bl), Some(tl)) => bl == tl,
+                (Some(_), None) => false,
+            };
+            if matches {
+                visit(value);
+            }
         }
-        // Nested loops own their breaks. Closures cannot break across calls.
-        HirExprKind::Loop(_)
-        | HirExprKind::While { .. }
-        | HirExprKind::For { .. }
-        | HirExprKind::Closure { .. } => {}
+        HirExprKind::Block(b) | HirExprKind::ComptimeFor { body: b, .. } => {
+            for stmt in &b.stmts {
+                if let HirStmtKind::Expr { expr, .. } | HirStmtKind::Assign { value: expr, .. } = &stmt.kind {
+                    for_each_loop_break_expr_for(expr, target_label, nested, visit);
+                } else if let HirStmtKind::Let { init, else_branch, .. } = &stmt.kind {
+                    for_each_loop_break_expr_for(init, target_label, nested, visit);
+                    if let Some(eb) = else_branch {
+                        for stmt in &eb.stmts {
+                            if let HirStmtKind::Expr { expr, .. } | HirStmtKind::Assign { value: expr, .. } = &stmt.kind {
+                                for_each_loop_break_expr_for(expr, target_label, nested, visit);
+                            }
+                        }
+                        if let Some(t) = &eb.tail {
+                            for_each_loop_break_expr_for(t, target_label, nested, visit);
+                        }
+                    }
+                }
+            }
+            if let Some(t) = &b.tail {
+                for_each_loop_break_expr_for(t, target_label, nested, visit);
+            }
+        }
+        // Closures cannot break across calls. Nested loops still scan for matching outer label.
+        HirExprKind::Closure { .. } => {}
+        HirExprKind::Loop { label, body } => {
+            if target_label.is_some() && label.as_deref() != target_label {
+                if let Some(t) = &body.tail {
+                    for_each_loop_break_expr_for(t, target_label, true, visit);
+                }
+                for stmt in &body.stmts {
+                    if let HirStmtKind::Expr { expr, .. } | HirStmtKind::Assign { value: expr, .. } = &stmt.kind {
+                        for_each_loop_break_expr_for(expr, target_label, true, visit);
+                    }
+                }
+            }
+        }
+        HirExprKind::While { label, body, .. } | HirExprKind::For { label, body, .. } => {
+            if target_label.is_some() && label.as_deref() != target_label {
+                if let Some(t) = &body.tail {
+                    for_each_loop_break_expr_for(t, target_label, true, visit);
+                }
+                for stmt in &body.stmts {
+                    if let HirStmtKind::Expr { expr, .. } | HirStmtKind::Assign { value: expr, .. } = &stmt.kind {
+                        for_each_loop_break_expr_for(expr, target_label, true, visit);
+                    }
+                }
+            }
+        }
         HirExprKind::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            for_each_loop_break_expr(cond, visit);
-            for_each_loop_break_block(then_branch, visit);
+            for_each_loop_break_expr_for(cond, target_label, nested, visit);
+            for stmt in &then_branch.stmts {
+                if let HirStmtKind::Expr { expr, .. } | HirStmtKind::Assign { value: expr, .. } = &stmt.kind {
+                    for_each_loop_break_expr_for(expr, target_label, nested, visit);
+                }
+            }
+            if let Some(t) = &then_branch.tail {
+                for_each_loop_break_expr_for(t, target_label, nested, visit);
+            }
             if let Some(e) = else_branch {
-                for_each_loop_break_expr(e, visit);
+                for_each_loop_break_expr_for(e, target_label, nested, visit);
             }
         }
         HirExprKind::Match { scrutinee, arms } => {
-            for_each_loop_break_expr(scrutinee, visit);
+            for_each_loop_break_expr_for(scrutinee, target_label, nested, visit);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    for_each_loop_break_expr(g, visit);
+                    for_each_loop_break_expr_for(g, target_label, nested, visit);
                 }
-                for_each_loop_break_expr(&arm.body, visit);
+                for_each_loop_break_expr_for(&arm.body, target_label, nested, visit);
             }
         }
         HirExprKind::Call { callee, args, .. } => {
-            for_each_loop_break_expr(callee, visit);
+            for_each_loop_break_expr_for(callee, target_label, nested, visit);
             for arg in args {
-                for_each_loop_break_expr(&arg.value, visit);
+                for_each_loop_break_expr_for(&arg.value, target_label, nested, visit);
             }
         }
         HirExprKind::MethodCall { base, args, .. } => {
-            for_each_loop_break_expr(base, visit);
+            for_each_loop_break_expr_for(base, target_label, nested, visit);
             for arg in args {
-                for_each_loop_break_expr(&arg.value, visit);
+                for_each_loop_break_expr_for(&arg.value, target_label, nested, visit);
             }
         }
         HirExprKind::Binary { lhs, rhs, .. } => {
-            for_each_loop_break_expr(lhs, visit);
-            for_each_loop_break_expr(rhs, visit);
+            for_each_loop_break_expr_for(lhs, target_label, nested, visit);
+            for_each_loop_break_expr_for(rhs, target_label, nested, visit);
         }
         HirExprKind::Unary { expr, .. }
         | HirExprKind::Try(expr)
         | HirExprKind::Field { base: expr, .. }
         | HirExprKind::FieldProject { base: expr, .. }
         | HirExprKind::TypeApply { expr, .. }
-        | HirExprKind::Return(Some(expr)) => for_each_loop_break_expr(expr, visit),
+        | HirExprKind::Return(Some(expr))
+        | HirExprKind::Yield(expr) => for_each_loop_break_expr_for(expr, target_label, nested, visit),
         HirExprKind::Index { base, index } => {
-            for_each_loop_break_expr(base, visit);
-            for_each_loop_break_expr(index, visit);
+            for_each_loop_break_expr_for(base, target_label, nested, visit);
+            for_each_loop_break_expr_for(index, target_label, nested, visit);
         }
         HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
             for e in es {
-                for_each_loop_break_expr(e, visit);
+                for_each_loop_break_expr_for(e, target_label, nested, visit);
             }
         }
         HirExprKind::StructLit { fields, rest, .. } => {
             for (_, e, _) in fields {
-                for_each_loop_break_expr(e, visit);
+                for_each_loop_break_expr_for(e, target_label, nested, visit);
             }
             if let Some(r) = rest {
-                for_each_loop_break_expr(r, visit);
+                for_each_loop_break_expr_for(r, target_label, nested, visit);
             }
         }
         HirExprKind::MapLit(entries) => {
             for (k, v) in entries {
-                for_each_loop_break_expr(k, visit);
-                for_each_loop_break_expr(v, visit);
+                for_each_loop_break_expr_for(k, target_label, nested, visit);
+                for_each_loop_break_expr_for(v, target_label, nested, visit);
             }
         }
         HirExprKind::ArrayRepeat { value, count, .. } => {
-            for_each_loop_break_expr(value, visit);
-            for_each_loop_break_expr(count, visit);
+            for_each_loop_break_expr_for(value, target_label, nested, visit);
+            for_each_loop_break_expr_for(count, target_label, nested, visit);
         }
         HirExprKind::Provide { providers, body } => {
             for p in providers {
-                for_each_loop_break_expr(p, visit);
+                for_each_loop_break_expr_for(p, target_label, nested, visit);
             }
-            for_each_loop_break_block(body, visit);
+            for stmt in &body.stmts {
+                if let HirStmtKind::Expr { expr, .. } = &stmt.kind {
+                    for_each_loop_break_expr_for(expr, target_label, nested, visit);
+                }
+            }
+            if let Some(t) = &body.tail {
+                for_each_loop_break_expr_for(t, target_label, nested, visit);
+            }
         }
         HirExprKind::Assert { cond, message } => {
-            for_each_loop_break_expr(cond, visit);
+            for_each_loop_break_expr_for(cond, target_label, nested, visit);
             if let Some(m) = message {
-                for_each_loop_break_expr(m, visit);
+                for_each_loop_break_expr_for(m, target_label, nested, visit);
             }
         }
         HirExprKind::FormatString { parts } => {
             for part in parts {
                 if let slime_hir::HirFormatPart::Expr { expr, .. } = part {
-                    for_each_loop_break_expr(expr, visit);
+                    for_each_loop_break_expr_for(expr, target_label, nested, visit);
                 }
             }
         }
         HirExprKind::Range { start, end, .. } => {
             if let Some(s) = start {
-                for_each_loop_break_expr(s, visit);
+                for_each_loop_break_expr_for(s, target_label, nested, visit);
             }
             if let Some(e) = end {
-                for_each_loop_break_expr(e, visit);
+                for_each_loop_break_expr_for(e, target_label, nested, visit);
             }
         }
         HirExprKind::EnumShorthand { args, .. } => {
             if let Some(args) = args {
                 for arg in args {
-                    for_each_loop_break_expr(&arg.value, visit);
+                    for_each_loop_break_expr_for(&arg.value, target_label, nested, visit);
                 }
             }
         }
         HirExprKind::Literal(_)
         | HirExprKind::Path { .. }
         | HirExprKind::Return(None)
-        | HirExprKind::Break(None)
-        | HirExprKind::Continue
+        | HirExprKind::Break { value: None, .. }
+        | HirExprKind::Continue { .. }
         | HirExprKind::Error => {}
     }
 }

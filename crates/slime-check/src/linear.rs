@@ -991,57 +991,49 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 self.finish_return_expr(val.as_deref(), expr.span, flow, "`return` exits the function");
                 false
             }
-            HirExprKind::Break(val) => {
+            HirExprKind::Yield(val) => {
+                let _ = self.check_expr(val, flow, UseMode::Consume);
+                false
+            }
+            HirExprKind::Break { label, value: val } => {
                 if let Some(v) = val {
                     let _ = self.check_expr(v, flow, UseMode::Consume);
                 }
-                let cur_depth = self.loops.len();
-                if self.loops.last().is_some() {
+                let target_idx = match label.as_deref() {
+                    Some(l) => self.loops.iter().rposition(|f| f.label.as_deref() == Some(l)),
+                    None => self.loops.len().checked_sub(1),
+                };
+                if let Some(idx) = target_idx {
                     let mut exit_flow = flow.clone();
-                    self.run_cleanups(&mut exit_flow, false, Some(cur_depth));
-                    if let Some(frame) = self.loops.last() {
-                        let locals_to_check: HashSet<LocalId> = exit_flow
-                            .states
-                            .keys()
-                            .copied()
-                            .filter(|lid| !frame.entry_locals.contains(lid))
-                            .collect();
-                        self.assert_locals_consumed(
-                            &exit_flow,
-                            &locals_to_check,
-                            expr.span,
-                            "`break` exits the loop",
-                        );
-                    }
-                    if let Some(frame) = self.loops.last_mut() {
-                        frame.break_states.push(exit_flow);
-                    }
+                    self.run_cleanups(&mut exit_flow, false, Some(idx + 1));
+                    let locals_to_check: HashSet<LocalId> = exit_flow
+                        .states
+                        .keys()
+                        .copied()
+                        .filter(|lid| !self.loops[idx].entry_locals.contains(lid))
+                        .collect();
+                    self.assert_locals_consumed(&exit_flow, &locals_to_check, expr.span, "`break` exits the loop");
+                    self.loops[idx].break_states.push(exit_flow);
                 }
                 flow.reachable = false;
                 false
             }
-            HirExprKind::Continue => {
-                let cur_depth = self.loops.len();
-                if self.loops.last().is_some() {
+            HirExprKind::Continue { label } => {
+                let target_idx = match label.as_deref() {
+                    Some(l) => self.loops.iter().rposition(|f| f.label.as_deref() == Some(l)),
+                    None => self.loops.len().checked_sub(1),
+                };
+                if let Some(idx) = target_idx {
                     let mut cont_flow = flow.clone();
-                    self.run_cleanups(&mut cont_flow, false, Some(cur_depth));
-                    if let Some(frame) = self.loops.last() {
-                        let locals_to_check: HashSet<LocalId> = cont_flow
-                            .states
-                            .keys()
-                            .copied()
-                            .filter(|lid| !frame.entry_locals.contains(lid))
-                            .collect();
-                        self.assert_locals_consumed(
-                            &cont_flow,
-                            &locals_to_check,
-                            expr.span,
-                            "`continue` repeats the loop",
-                        );
-                    }
-                    if let Some(frame) = self.loops.last_mut() {
-                        frame.continue_states.push(cont_flow);
-                    }
+                    self.run_cleanups(&mut cont_flow, false, Some(idx + 1));
+                    let locals_to_check: HashSet<LocalId> = cont_flow
+                        .states
+                        .keys()
+                        .copied()
+                        .filter(|lid| !self.loops[idx].entry_locals.contains(lid))
+                        .collect();
+                    self.assert_locals_consumed(&cont_flow, &locals_to_check, expr.span, "`continue` repeats the loop");
+                    self.loops[idx].continue_states.push(cont_flow);
                 }
                 flow.reachable = false;
                 false
@@ -1079,11 +1071,12 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 }
             }
             HirExprKind::Match { scrutinee, arms } => self.check_match(scrutinee, arms, flow, mode, false),
-            HirExprKind::Loop(body) => {
+            HirExprKind::Loop { label, body } => {
                 let entry_locals: HashSet<LocalId> = flow.states.keys().copied().collect();
                 let mut loop_entry = flow.clone();
                 let (exit_flow, produced) = loop {
                     self.loops.push(LoopFrame {
+                        label: label.clone(),
                         entry_locals: entry_locals.clone(),
                         continue_states: Vec::new(),
                         break_states: Vec::new(),
@@ -1128,7 +1121,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 *flow = exit_flow;
                 produced
             }
-            HirExprKind::While { cond, body } => {
+            HirExprKind::While { label, cond, body } => {
                 let entry_locals: HashSet<LocalId> = flow.states.keys().copied().collect();
                 let mut loop_entry = flow.clone();
                 let exit_flow = loop {
@@ -1139,6 +1132,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                         "`while` condition discards a `@linear` value",
                     );
                     self.loops.push(LoopFrame {
+                        label: label.clone(),
                         entry_locals: entry_locals.clone(),
                         continue_states: Vec::new(),
                         break_states: Vec::new(),
@@ -1182,6 +1176,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 false
             }
             HirExprKind::For {
+                label,
                 binders,
                 iter,
                 body,
@@ -1203,6 +1198,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 };
                 let exit_flow = loop {
                     self.loops.push(LoopFrame {
+                        label: label.clone(),
                         entry_locals: entry_locals.clone(),
                         continue_states: Vec::new(),
                         break_states: Vec::new(),

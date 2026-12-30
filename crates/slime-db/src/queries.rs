@@ -1787,8 +1787,8 @@ fn collect_direct_caps_in_expr(expr: &HirExpr, out: &mut BTreeSet<String>) {
                 collect_direct_caps_in_expr(&arm.body, out);
             }
         }
-        HirExprKind::Loop(b) => collect_direct_caps_in_block(b, out),
-        HirExprKind::While { cond, body } => {
+        HirExprKind::Loop { body: b, .. } => collect_direct_caps_in_block(b, out),
+        HirExprKind::While { cond, body, .. } => {
             collect_direct_caps_in_expr(cond, out);
             collect_direct_caps_in_block(body, out);
         }
@@ -1802,6 +1802,8 @@ fn collect_direct_caps_in_expr(expr: &HirExpr, out: &mut BTreeSet<String>) {
         }
         HirExprKind::Unary { expr: inner, .. }
         | HirExprKind::Return(Some(inner))
+        | HirExprKind::Break { value: Some(inner), .. }
+        | HirExprKind::Yield(inner)
         | HirExprKind::Field { base: inner, .. } => {
             collect_direct_caps_in_expr(inner, out);
         }
