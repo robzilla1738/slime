@@ -480,6 +480,24 @@
     "formal/semantics/tests/test_library.py"
    ]
   },
+  "T01": {
+   "agent": "t01-builder",
+   "branch": "v0.1.0/work/T01-give-execution-stable-identities",
+   "commit": "9aeeb0bc1b32dded700a586e7354a83259d04e03",
+   "evidence": "docs/v0.1.0/evidence/orders/T01/README.md",
+   "returned": "Round 1 blind review of 9aeeb0bc (PR #65) found 5 defect groups (11/13 independent adversarial tests failed on t01_review_adversarial.rs; 2 passed): (1) EventIdentity::logical_key hashes raw logical_seq (identity.rs:835,1668) so naturally renumbering after eliding an opt_invariant=false temp breaks link_execution_traces (Mismatch) and adding an unrelated local store shifts blame event_key; (2) t01_cross_engine_identities.rs:124-253 links hand-built observable_trace stubs instead of live events from JIT/native O2; (3) CoverageManifest::is_truly_complete (identity.rs:1098) ignores redacted_fields, sampled_families, and BoundaryTainted (false Match/blame), link_execution_traces ignores MonotonicClock resolution mismatches (lines 1924-1938) and edge.resource mismatches (lines 1994-2006), resolve_blame ignores Sampled/Unavailable precision and omitted causal ancestors (lines 2045-2058); (4) request_run.rs ignores seq gaps (1->3 returns complete:true), truncates gen/slot as u32, ignores packed mismatch, drops malformed span JSON as None, accepts unknown fidelity; resource_for_slimerun saturating_add(1) collides u32::MAX-1 and u32::MAX; slimerun.rs accepts portable=true with BoundaryTainted; from_request_archive links TxCommitIntent(A)->TxOutcome(B) across request_ids, from_slimerun mislabels atomic/lock/task ops as ObservedExternal and ignores seq gaps, from_vm_observations mislabels local Store as AtomicStore; native_lifecycle check_atomicity ignores unclosed stray DbTx open outside request; (5) IdentityEvent/Trace/Resource validation allows (SampledMetric,BitExact), uncovered event families in complete manifest, duplicate causal edges, inverted spans, uppercase FD:/PTR:/ADDR:, non-canonical JSON, and schema.rs silently drops b on duplicate rename target [(a,x),(b,x)].",
+   "since": "2026-12-30T06:44:55Z",
+   "submitted": "2026-12-30T06:55:41Z",
+   "until": "2026-12-30T19:00:36Z",
+   "writes": [
+    "crates/slime-replay/src/identity.rs",
+    "crates/slime-replay/src/native_lifecycle.rs",
+    "crates/slime-replay/src/request_run.rs",
+    "crates/slime-replay/src/schema.rs",
+    "crates/slime-replay/src/slimerun.rs",
+    "docs/v0.1.0/evidence/orders/T01/README.md"
+   ]
+  },
   "T08": {
    "agent": "t08-builder",
    "branch": "v0.1.0/work/T08-generate-and-shrink-language-tests",
@@ -549,22 +567,5 @@
    "reviewer": "cedar"
   }
  },
- "review": {
-  "T01": {
-   "agent": "t01-builder",
-   "branch": "v0.1.0/work/T01-give-execution-stable-identities",
-   "commit": "9aeeb0bc1b32dded700a586e7354a83259d04e03",
-   "evidence": "docs/v0.1.0/evidence/orders/T01/README.md",
-   "since": "2026-12-30T06:44:55Z",
-   "submitted": "2026-12-30T06:55:41Z",
-   "writes": [
-    "crates/slime-replay/src/identity.rs",
-    "crates/slime-replay/src/native_lifecycle.rs",
-    "crates/slime-replay/src/request_run.rs",
-    "crates/slime-replay/src/schema.rs",
-    "crates/slime-replay/src/slimerun.rs",
-    "docs/v0.1.0/evidence/orders/T01/README.md"
-   ]
-  }
- }
+ "review": {}
 }
