@@ -145,16 +145,10 @@ pub struct slime_task_ring_t {}
 pub struct slime_task_scope_t {}
 // opaque C struct slime_tls_client_ctx_t
 pub struct slime_tls_client_ctx_t {}
-// opaque C struct slime_tls_config_t
-pub struct slime_tls_config_t {}
 // opaque C struct slime_tls_conn_t
 pub struct slime_tls_conn_t {}
-// opaque C struct slime_tls_record_t
-pub struct slime_tls_record_t {}
 // opaque C struct slime_tls_server_ctx_t
 pub struct slime_tls_server_ctx_t {}
-// opaque C struct slime_tls_session_t
-pub struct slime_tls_session_t {}
 // opaque C struct slime_wait_chan_t
 pub struct slime_wait_chan_t {}
 // opaque C struct slime_ws_frame_meta_v1_t
@@ -2418,26 +2412,6 @@ extern "c" {
     // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
     // threads: caller thread; connection not shared
     pub fn slime_tls_connect_fd(ctx: MutPtr<slime_tls_client_ctx_t>, fd: i32, server_name: Ptr<u8>, timeout_ms: u32, out_conn: MutPtr<MutPtr<slime_tls_conn_t>>, out_verify_code: MutPtr<isize>) -> i32
-    // ownership: buf=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_rec=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_consumed=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
-    // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
-    // threads: any thread; pure record decoder
-    pub fn slime_tls_decode_record(buf: Ptr<u8>, buf_len: usize, out_rec: MutPtr<slime_tls_record_t>, out_consumed: MutPtr<usize>) -> i32
-    // ownership: payload=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_written=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
-    // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
-    // threads: any thread; pure record encoder
-    pub fn slime_tls_encode_record(content_type: u8, payload: Ptr<u8>, payload_len: usize, out: MutPtr<u8>, out_cap: usize, out_written: MutPtr<usize>) -> i32
-    // ownership: client=borrowed_opaque (caller-owned slime_tls_session_t borrowed for this call; callee does not free); server=borrowed_opaque (caller-owned slime_tls_session_t borrowed for this call; callee does not free); server_alpn=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); out_negotiated_alpn=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API)
-    // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
-    // threads: single thread per session pair (sessions not shared)
-    pub fn slime_tls_loopback_handshake(client: MutPtr<slime_tls_session_t>, server: MutPtr<slime_tls_session_t>, server_alpn: Ptr<u8>, out_negotiated_alpn: MutPtr<Ptr<u8>>) -> i32
-    // ownership: no pointer parameters or return; all values passed by value
-    // errors: returns selected backend enum; no error path
-    // threads: any thread; compile-time backend selection
-    pub fn slime_tls_native_backend() -> i32
-    // ownership: no pointer parameters or return; all values passed by value
-    // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds
-    // threads: any thread; self-contained loopback test helper
-    pub fn slime_tls_openssl_loopback_https_test() -> i32
     // ownership: cert_pem_path=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); key_pem_path=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); alpn_csv=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); out_ctx=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API)
     // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
     // threads: any thread (returns new context; server context uses rwlock internally)
@@ -2454,18 +2428,6 @@ extern "c" {
     // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
     // threads: any thread; rotate synchronized by server context rwlock
     pub fn slime_tls_server_ctx_rotate(ctx: MutPtr<slime_tls_server_ctx_t>, cert_pem_path: Ptr<u8>, key_pem_path: Ptr<u8>) -> i32
-    // ownership: return=owned_caller (release via slime_tls_session_destroy); cfg=borrowed_in (read-only pointer to slime_tls_config_t; caller retains ownership for the call)
-    // errors: returns owned session pointer or NULL on NULL config/invalid version (>1.3 or <1.2)/OOM; no error code
-    // threads: any thread (returns isolated session)
-    pub fn slime_tls_session_create(cfg: Ptr<slime_tls_config_t>) -> MutPtr<slime_tls_session_t>
-    // ownership: sess=owned_consumed (callee frees/releases; caller must not use pointer after)
-    // errors: no error return; NULL handle no-op; never unwinds
-    // threads: caller thread after session users stop
-    pub fn slime_tls_session_destroy(sess: MutPtr<slime_tls_session_t>)
-    // ownership: no pointer parameters or return; all values passed by value
-    // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds
-    // threads: any thread; self-contained loopback test helper (uses own sockets/threads)
-    pub fn slime_tls_tcp_loopback_echo_test() -> i32
 }
 
 // ===== service: slime-rt-native =====

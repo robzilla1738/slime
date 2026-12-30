@@ -4821,7 +4821,7 @@ SLIME_RT_CONTRACT(
     "main/UI thread only (SDL3 present)"
 )
 
-/* ===== service: slime-rt-tls (40 exported functions) ===== */
+/* ===== service: slime-rt-tls (32 exported functions) ===== */
 SLIME_RT_CONTRACT(
     "slime-rt-tls",
     int,
@@ -5077,51 +5077,6 @@ SLIME_RT_CONTRACT(
 SLIME_RT_CONTRACT(
     "slime-rt-tls",
     int,
-    slime_tls_decode_record,
-    (const uint8_t *buf, size_t buf_len, slime_tls_record_t *out_rec, size_t *out_consumed),
-    "buf=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_rec=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_consumed=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
-    "returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present",
-    "any thread; pure record decoder"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-tls",
-    int,
-    slime_tls_encode_record,
-    (uint8_t content_type, const uint8_t *payload, size_t payload_len, uint8_t *out, size_t out_cap, size_t *out_written),
-    "payload=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_written=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)",
-    "returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present",
-    "any thread; pure record encoder"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-tls",
-    int,
-    slime_tls_loopback_handshake,
-    (slime_tls_session_t *client, slime_tls_session_t *server, const char *server_alpn, const char **out_negotiated_alpn),
-    "client=borrowed_opaque (caller-owned slime_tls_session_t borrowed for this call; callee does not free); server=borrowed_opaque (caller-owned slime_tls_session_t borrowed for this call; callee does not free); server_alpn=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); out_negotiated_alpn=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API)",
-    "returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present",
-    "single thread per session pair (sessions not shared)"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-tls",
-    slime_tls_backend_t,
-    slime_tls_native_backend,
-    (void),
-    "no pointer parameters or return; all values passed by value",
-    "returns selected backend enum; no error path",
-    "any thread; compile-time backend selection"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-tls",
-    int,
-    slime_tls_openssl_loopback_https_test,
-    (void),
-    "no pointer parameters or return; all values passed by value",
-    "returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds",
-    "any thread; self-contained loopback test helper"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-tls",
-    int,
     slime_tls_server_ctx_create,
     (const char *cert_pem_path, const char *key_pem_path, uint16_t min_version, const char *alpn_csv, slime_tls_server_ctx_t **out_ctx),
     "cert_pem_path=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); key_pem_path=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); alpn_csv=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); out_ctx=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API)",
@@ -5154,33 +5109,6 @@ SLIME_RT_CONTRACT(
     "ctx=borrowed_opaque_ctx (caller-owned opaque context; callee neither inspects nor frees); cert_pem_path=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); key_pem_path=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership)",
     "returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present",
     "any thread; rotate synchronized by server context rwlock"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-tls",
-    slime_tls_session_t *,
-    slime_tls_session_create,
-    (const slime_tls_config_t *cfg),
-    "return=owned_caller (release via slime_tls_session_destroy); cfg=borrowed_in (read-only pointer to slime_tls_config_t; caller retains ownership for the call)",
-    "returns owned session pointer or NULL on NULL config/invalid version (>1.3 or <1.2)/OOM; no error code",
-    "any thread (returns isolated session)"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-tls",
-    void,
-    slime_tls_session_destroy,
-    (slime_tls_session_t *sess),
-    "sess=owned_consumed (callee frees/releases; caller must not use pointer after)",
-    "no error return; NULL handle no-op; never unwinds",
-    "caller thread after session users stop"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-tls",
-    int,
-    slime_tls_tcp_loopback_echo_test,
-    (void),
-    "no pointer parameters or return; all values passed by value",
-    "returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds",
-    "any thread; self-contained loopback test helper (uses own sockets/threads)"
 )
 
 /* ===== service: slime-rt-native (57 exported functions) ===== */

@@ -1,8 +1,9 @@
 # D08 · Stop and restart like a good citizen
 
 Work order: `D08` (`docs/v0.1.0/work/D08.md`), Scorecard rows: `A01`, `A05`, `A22`.
-Branch: `v0.1.0/work/D08-stop-and-restart-like-a-good-citizen` (branched from `origin/v0.1.0/integration` at `f2bd76e62da44937e9343fd0334c57ce01971d71`, merged through `ff6491ccb34865ae1d72a73b86bc4018f9148a68` incl. `S04`, `S06`, `C01-E`, `C01-A`, `P05` re-exports, PR #123 `9fdadf8e`, PR #124 `376ced7f`, `C06` PR #112, `W04` PR #127, and PR #131 `a0008205`).
-Round 2 code commit verified on Linux x86-64 (`boat.dev`): `4602e2f0` (fixes all 11 `#869` blind-review defects; merged cleanly with `ff6491cc`, ratchet `47,748`).
+Branch: `v0.1.0/work/D08-stop-and-restart-like-a-good-citizen` (branched from `origin/v0.1.0/integration` at `f2bd76e62da44937e9343fd0334c57ce01971d71`, merged through `a7d2000d29379e0ffae92630879992d049491fa7` incl. `S04`, `S06`, `C01-E`, `C01-A`, `P05` re-exports, PR #123 `9fdadf8e`, PR #124 `376ced7f`, `C06` PR #112, `W04` PR #127, PR #131 `a0008205`, PR #134 `26fc2736`, and `C01-G` PR #135 `a7d2000d`).
+Round 3 code commit verified on Linux x86-64 (`boat.dev`): `f5e00d91` (fixes `#925` `T21b` wake-drain CPU spin; merged cleanly with `a7d2000d`, ratchet **`46,887`**).
+Round 2 code commit verified on Linux x86-64 (`boat.dev`): `4602e2f0` (fixes all 11 `#869` blind-review defects).
 Round 1 code tip previously verified on macOS ARM64, Linux x86-64, and Windows MSVC: `274a1d048cc3722c59d67c9344437c6eb08f81e1` (C source identical to `90352d5eaca6d6293c128c8ae404b4031aeeb9b1`).
 
 ## Summary of Deliverables
@@ -121,7 +122,14 @@ All 11 independent blind-review defects from `#869` were fixed at root cause wit
 9. **Wake-pipe drain hiding unconsumed `RELOAD` (`slime_lifecycle.c`):** `slime_lifecycle_wait_signal` re-signals the wake channel whenever `slime_lifecycle_has_wake_signal()` remains non-zero after popping a signal (and skips draining in `poll`/`WaitForSingleObject` while signals remain). Regression: `T11b_drain_wake_preserves_unconsumed_reload`.
 10. **`.slimerun.live` fd missing `FD_CLOEXEC` (`05_archive_encoder.inc`, regenerated `slime_runtime_record.c`):** sets `FD_CLOEXEC` immediately after `mkstemp` for both `.live` and temp archive files. Regressions: `T18_record_live_fd_cloexec`, `T18b_child_does_not_inherit_live_recording_fd`.
 11. **`Duration::MAX` overflow panic (`crates/slime-io/src/lifecycle.rs`):** switched `wait_signal` and `run_shutdown` to `Instant::checked_add` (`cv.wait` when `deadline` is `None`). Regression: `lifecycle::tests::duration_max_does_not_panic`.
-12. **Merge & ratchet reconciliation:** merged `origin/v0.1.0/integration` through `ff6491cc` (incl. `376ced7f` PR #123/`45,113`, `C06`, `W04`, PR #131). Reconciled `FULL_RUNTIME_RATCHET_LINES` / `TRUSTED_C_FULL_RUNTIME_RATCHET_LINES` to exact `47,748` (`core` untouched at `4,126 / 8,000`).
+12. **Merge & ratchet reconciliation:** merged `origin/v0.1.0/integration` through `a7d2000d` (incl. `376ced7f` PR #123/`45,113`, `C06`, `W04`, PR #131, PR #134, and `C01-G` TLS `-874`L). Reconciled `FULL_RUNTIME_RATCHET_LINES` / `TRUSTED_C_FULL_RUNTIME_RATCHET_LINES` to exact **`46,887`** (`core` untouched at `4,126 / 8,000`).
+
+## Round 3 Review Fix (`#925`, commit `f5e00d91`)
+
+- **Wake-drain busy-spin after consuming a shutdown signal (`runtime/slime-rt-io/lifecycle/slime_lifecycle.c`):** added `has_unconsumed_signal()` checking `s_total[sig] != s_consumed[sig]` across `SLIME_SIG_INTERRUPT..=SLIME_SIG_CONSOLE_CLOSE` (leaving `slime_lifecycle_has_wake_signal()` intact for `g_signal_wake_hook`). `slime_lifecycle_wait_signal()` now drains the wake pipe and re-signals only when `has_unconsumed_signal()` is non-zero (both fast-path pop and loop pop), and drains/resets on `poll`/`WaitForSingleObject` when `!has_unconsumed_signal()`.
+- **Verified on Linux x86-64 `boat.dev` (`bx_d5gqd4dh`, `$0.0022`, deleted):**
+  - `test_d08_lifecycle` (`-O2`, ASan+LSan+UBSan, TSan): **`PASS T21b_run_shutdown_no_cpu_spin wall_ms=152 cpu_ms=0`** (down from `150 ms` = 100% CPU), `PASS T11b_drain_wake_preserves_unconsumed_reload` (now also asserts `poll(&pfd, 1, 0) == 0` after consuming `RELOAD`), `PASS T12_concurrent_install_no_fd_leak`, `PASS d08_lifecycle_all`.
+  - `test_d08_baseline` (4/4), `test_d08_cap_process` (ASan+LSan+UBSan: `T9`, `T10`, `T18`, `T18b`), `c01_trusted_inventory` (5/5), `d08_process_lifecycle` (3/3), `cargo clippy --locked -p slime-mir -p slime-io -p slime-cli --all-targets -- -D warnings` (0 warnings).
 
 ### C11 Sanitizers & Strict Compiles
 
@@ -199,7 +207,7 @@ git diff --check
 - `slime-mir --test c01_trusted_inventory`: **5/5** (Linux Round 2 `4602e2f0` & Round 1 macOS/Linux).
 - `slime-cli --test c01_trusted_fence`: **4/4** (Linux Round 2 `4602e2f0` & Round 1 `274a1d04`).
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings** (Linux Round 2 `4602e2f0` & Round 1).
-- `check_contracts.py --trusted-only`: **OK** (`slime-rt-c` `4,126 / 8,000` untouched; full runtime C ratchet `45,113 -> 47,748` after Round 2 + `ff6491cc` merge, `-7` lines from `ff6491cc`).
+- `check_contracts.py --trusted-only`: **OK** (`slime-rt-c` `4,126 / 8,000` untouched; full runtime C ratchet `45,113 -> 46,887` after Round 3 + `a7d2000d` merge).
 - `amalgamate.py --check`: **10 fresh**.
 - `check_docs_codeblocks.sh`: **95/95** (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`).
 - `swarm.py verify --against origin/v0.1.0/integration` and `git diff --check`: **clean**.
@@ -230,15 +238,17 @@ Standalone Linux `-O2` object sizes:
 | `order_service.check_ms` / `release_build_ms` | `178.07` / `12,157.56` | `60.96` / `4,408.71` | `-65.8%` / `-63.7%` |
 
 macOS ARM64 `order_service` default raw binary size: `307,480 B` (code `238,340 B`); `--record-runtime` raw: `420,840 B` (code `322,332 B`).
-Linux `boat.dev` sandbox costs (all auto-deleted): Round 2 `bx_cpqh87xn` (`$0.0007`), `bx_ugxdxy57` (`$0.0062`), `bx_34rawmrr` (`$0.0120`); Round 1 `bx_h7ts5jzz` (`$0.0047`), `bx_xmw6rgc8` (`$0.0094`), `bx_vskpdupt` (`$0.0103`), and earlier `bx_5w34k25a`, `bx_e9xay7jy`, `bx_976ftp9t`.
+Linux `boat.dev` sandbox costs (all auto-deleted): Round 3 `bx_d5gqd4dh` (`$0.0022`); Round 2 `bx_cpqh87xn` (`$0.0007`), `bx_ugxdxy57` (`$0.0062`), `bx_34rawmrr` (`$0.0120`); Round 1 `bx_h7ts5jzz` (`$0.0047`), `bx_xmw6rgc8` (`$0.0094`), `bx_vskpdupt` (`$0.0103`), and earlier `bx_5w34k25a`, `bx_e9xay7jy`, `bx_976ftp9t`.
 Round 2 Linux `order_service` release sizes (`4602e2f0`): default raw `331,200 B` (code `286,426 B`), `--record-runtime` raw `502,944 B` (code `381,914 B`).
 
-## C Ratchet Delta (`45,113 -> 47,748`, `+2,635` net lines after `ff6491cc`)
+## C Ratchet Delta (`44,239 -> 46,887`, `+2,648` net lines over `a7d2000d`)
 
 - Round 1 D08 delta over `45,089`: `+2,353` (`slime_lifecycle.{h,c}`, `slime_child_scope.{h,c}`, `slime_cap_process.c`, `slime_io_v1.h`, `slime_net_v1.c`, `slime_runtime_record.c`).
 - PR #123 (`9fdadf8e`): `+24` (`02_os_provider.inc`, `45,089 -> 45,113`).
-- Round 2 D08 fixes (`4602e2f0`): `+289` (`slime_child_scope.{h,c}` sync/socketpair/fd-close/`cancel_all`/`install_stdio_fds`, `slime_lifecycle.c` `s_install_lock` + wake-preserve, `slime_cap_process.c` `scope_close`, `05_archive_encoder.inc` `FD_CLOEXEC`).
+- Round 2 D08 fixes (`4602e2f0`): `+289` (`slime_child_scope.{h,c}`, `slime_lifecycle.c`, `slime_cap_process.c`, `05_archive_encoder.inc`).
 - `ff6491cc` merge (`C06` + `W04` + PR #131): `-7` (`47,755 -> 47,748`).
+- Round 3 D08 fix (`f5e00d91`): `+13` (`slime_lifecycle.c`, `47,748 -> 47,761`).
+- `C01-G` PR #135 (`a7d2000d`): `-874` (`47,761 -> 46,887`).
 - Core `runtime/slime-rt-c/`: untouched at `4,126 / 8,000`.
 
 ## Remaining Risks & Open Items
