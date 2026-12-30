@@ -27,6 +27,9 @@ impl<'m> Vm<'m> {
         self.push_frame(fid, args, None, BlockId(0), true, span)?;
         let result = self.run_until_depth(base_depth, caps, tracer);
         if result.is_err() {
+            // Run `call_cleanup` entries on caller frames above `base_depth` LIFO,
+            // preserving the original trap diagnostics and cumulative step budget.
+            self.run_call_cleanups_down_to(base_depth, caps, tracer);
             // A trap bypasses Return and callback writeback. Discard this
             // invocation's frames and scratch cells, preserving the caller's
             // references, cumulative step budget and observable writes.
@@ -34,6 +37,58 @@ impl<'m> Vm<'m> {
             self.temp_cells.retain(|&id, _| id < first_temp);
         }
         result
+    }
+
+    pub(crate) fn run_call_cleanups_down_to(
+        &mut self,
+        target_depth: usize,
+        caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) {
+        let saved_trap = self.last_trap.clone();
+        while self.frames.len() > target_depth {
+            let frame_idx = self.frames.len() - 1;
+            let (fid, blk) = (self.frames[frame_idx].func_id, self.frames[frame_idx].block);
+            let entries = self
+                .module
+                .functions
+                .get(fid.index())
+                .and_then(|f| f.call_cleanup.get(&blk))
+                .cloned();
+            if let Some(entries) = entries {
+                for (local, drop_fid) in entries {
+                    let Some(val_opt) = self.frames[frame_idx].locals.get(local.index()) else {
+                        continue;
+                    };
+                    if val_opt.is_none() {
+                        continue;
+                    }
+                    let is_intrinsic = self
+                        .module
+                        .functions
+                        .get(drop_fid.index())
+                        .is_some_and(|f| f.intrinsic.is_some());
+                    let arg = if is_intrinsic {
+                        val_opt.clone().unwrap_or(Value::Unit)
+                    } else {
+                        Value::Ref(RefTarget::Local {
+                            frame: frame_idx,
+                            local: local.0,
+                            steps: Vec::new(),
+                        })
+                    };
+                    let _ = self.run_nested_call(drop_fid, vec![arg], Span::synthetic(), caps, tracer);
+                }
+            }
+            if let Some(mut popped) = self.frames.pop() {
+                for slot in popped.locals.iter_mut() {
+                    if let Some(val) = slot.take() {
+                        dismantle_value(val);
+                    }
+                }
+            }
+        }
+        self.last_trap = saved_trap;
     }
     /// Run whole tasks in controlled order with no external capability provider.
     /// A default schedule follows the ordinary VM order. Advance it only after

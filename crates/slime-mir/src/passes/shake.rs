@@ -88,6 +88,22 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
     }
 
     loop {
+        if !module.user_drops.is_empty() {
+            let mut drop_roots = Vec::new();
+            for (&sid, &df) in &module.user_drops.struct_drops {
+                if live_structs.contains(&sid) && df.index() < module.functions.len() && live_funcs.insert(df) {
+                    drop_roots.push(df);
+                }
+            }
+            for (&eid, &df) in &module.user_drops.enum_drops {
+                if live_enums.contains(&eid) && df.index() < module.functions.len() && live_funcs.insert(df) {
+                    drop_roots.push(df);
+                }
+            }
+            for df in drop_roots {
+                queue.push_back(df);
+            }
+        }
         while let Some(fid) = queue.pop_front() {
             let f = &module.functions[fid.index()];
             live_spans.insert(f.span);
@@ -730,6 +746,16 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
     for (&fid, locals) in &module.unpacked_linear_temps {
         if let Some(&new) = func_map.get(&fid) {
             out.unpacked_linear_temps.insert(new, locals.clone());
+        }
+    }
+    for (&sid, &df) in &module.user_drops.struct_drops {
+        if let (Some(&new_s), Some(&new_f)) = (struct_map.get(&sid), func_map.get(&df)) {
+            out.user_drops.struct_drops.insert(new_s, new_f);
+        }
+    }
+    for (&eid, &df) in &module.user_drops.enum_drops {
+        if let (Some(&new_e), Some(&new_f)) = (enum_map.get(&eid), func_map.get(&df)) {
+            out.user_drops.enum_drops.insert(new_e, new_f);
         }
     }
     out.world_type = module.world_type.and_then(|w| struct_map.get(&w).copied());

@@ -446,7 +446,63 @@ pub fn lower_user_drops(module: &mut Module, registry: &DropRegistry) -> DropLow
         }
     }
 
+    propagate_glue_capabilities(module, orig_fn_count);
     stats
+}
+
+fn propagate_glue_capabilities(module: &mut Module, first_glue_idx: usize) {
+    if first_glue_idx >= module.functions.len() {
+        return;
+    }
+    loop {
+        let mut changed = false;
+        for fi in 0..module.functions.len() {
+            if fi < first_glue_idx && !module.functions[fi].name.starts_with("__t10_drop_") {
+                continue;
+            }
+            let mut needed: Vec<String> = Vec::new();
+            for block in &module.functions[fi].blocks {
+                for stmt in &block.stmts {
+                    let cb_opt = match stmt {
+                        Statement::ColumnsWithAt { callback, .. }
+                        | Statement::TableRetainMut { callback, .. } => Some(*callback),
+                        _ => None,
+                    };
+                    if let Some(callback) = cb_opt {
+                        if let Some(callee) = module.functions.get(callback.index()) {
+                            for cap in &callee.needs.caps {
+                                if !module.functions[fi].needs.contains(cap) {
+                                    needed.push(cap.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Terminator::Call {
+                    callee: Operand::FuncRef(fid),
+                    ..
+                } = &block.terminator
+                {
+                    if let Some(callee) = module.functions.get(fid.index()) {
+                        for cap in &callee.needs.caps {
+                            if !module.functions[fi].needs.contains(cap) {
+                                needed.push(cap.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            for cap in needed {
+                if !module.functions[fi].needs.contains(&cap) {
+                    module.functions[fi].needs.insert(cap);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 enum SplitKind {
@@ -768,28 +824,53 @@ fn emit_collection_drop_loop(
         return cur_bb;
     }
     let elem_glue = ensure_glue_fn(module, registry, &elem_ty, cache, glue_set, stats);
+    if !is_columns {
+        let cb_idx = module.functions.len();
+        let mut cb = Function::new(format!("__slime_user_drop_row_{cb_idx}"), Type::Bool, span);
+        let row_ref_ty = Type::Ref {
+            mutable: true,
+            inner: Box::new(elem_ty),
+        };
+        let p_local = cb.add_param("p", row_ref_ty, true, span);
+        let cb_entry = cb.add_block();
+        let cb_done = cb.add_block();
+        cb.entry_block = cb_entry;
+        cb.block_mut(cb_entry).set_term(Terminator::Call {
+            callee: Operand::FuncRef(elem_glue),
+            args: vec![Operand::Move(Place::local(p_local))],
+            dst: None,
+            next: cb_done,
+            span,
+        });
+        cb.block_mut(cb_done).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Bool(false)),
+            span,
+        });
+        let row_cb = module.add_function(cb);
+        glue_set.insert(row_cb);
+        module.functions[fid.index()]
+            .block_mut(cur_bb)
+            .push(Statement::TableRetainMut {
+                table: coll_place,
+                callback: row_cb,
+                extra_args: Vec::new(),
+                span,
+            });
+        return cur_bb;
+    }
+
     let len_local = module.functions[fid.index()].add_local("__drop_len", Type::U32, true, span);
     let idx_local = module.functions[fid.index()].add_local("__drop_i", Type::U32, true, span);
     let cond_local = module.functions[fid.index()].add_local("__drop_cmp", Type::Bool, true, span);
-    let row_ref_ty = Type::Ref {
-        mutable: true,
-        inner: Box::new(elem_ty.clone()),
-    };
-    let row_ref = module.functions[fid.index()].add_local("__drop_row_ref", row_ref_ty, true, span);
 
     let hdr_bb = module.functions[fid.index()].add_block();
     let body_bb = module.functions[fid.index()].add_block();
     let next_bb = module.functions[fid.index()].add_block();
     let done_bb = module.functions[fid.index()].add_block();
 
-    let len_rv = if is_columns {
-        Rvalue::ColumnsLen { columns: coll_place.clone() }
-    } else {
-        Rvalue::TableLen { table: coll_place.clone() }
-    };
     module.functions[fid.index()].block_mut(cur_bb).push(Statement::Assign {
         place: Place::local(len_local),
-        rvalue: len_rv,
+        rvalue: Rvalue::ColumnsLen { columns: coll_place.clone() },
         span,
     });
     module.functions[fid.index()].block_mut(cur_bb).push(Statement::Assign {
@@ -819,55 +900,18 @@ fn emit_collection_drop_loop(
             span,
         });
 
-    if is_columns {
-        module.functions[fid.index()].block_mut(body_bb).push(Statement::ColumnsWithAt {
-            columns: coll_place,
-            index: Operand::Copy(Place::local(idx_local)),
-            mutable: true,
-            callback: elem_glue,
-            extra_args: Vec::new(),
-            dst: None,
-            span,
-        });
-        module.functions[fid.index()]
-            .block_mut(body_bb)
-            .set_term(Terminator::Goto(next_bb));
-    } else if let Some(tid) = module
-        .tables
-        .iter()
-        .find(|t| t.elem_type == elem_type)
-        .map(|t| t.id)
-    {
-        let h_local =
-            module.functions[fid.index()].add_local("__drop_handle", Type::Handle(tid), true, span);
-        module.functions[fid.index()].block_mut(body_bb).push(Statement::Assign {
-            place: Place::local(h_local),
-            rvalue: Rvalue::TableHandleAt {
-                table: coll_place.clone(),
-                dense_index: Operand::Copy(Place::local(idx_local)),
-            },
-            span,
-        });
-        module.functions[fid.index()].block_mut(body_bb).push(Statement::Assign {
-            place: Place::local(row_ref),
-            rvalue: Rvalue::TableGetMut {
-                table: coll_place,
-                handle: Operand::Copy(Place::local(h_local)),
-            },
-            span,
-        });
-        module.functions[fid.index()].block_mut(body_bb).set_term(Terminator::Call {
-            callee: Operand::FuncRef(elem_glue),
-            args: vec![Operand::Move(Place::local(row_ref))],
-            dst: None,
-            next: next_bb,
-            span,
-        });
-    } else {
-        module.functions[fid.index()]
-            .block_mut(body_bb)
-            .set_term(Terminator::Goto(next_bb));
-    }
+    module.functions[fid.index()].block_mut(body_bb).push(Statement::ColumnsWithAt {
+        columns: coll_place,
+        index: Operand::Copy(Place::local(idx_local)),
+        mutable: true,
+        callback: elem_glue,
+        extra_args: Vec::new(),
+        dst: None,
+        span,
+    });
+    module.functions[fid.index()]
+        .block_mut(body_bb)
+        .set_term(Terminator::Goto(next_bb));
 
     module.functions[fid.index()].block_mut(next_bb).push(Statement::Assign {
         place: Place::local(idx_local),

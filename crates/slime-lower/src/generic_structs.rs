@@ -69,6 +69,7 @@ impl MirLowerCtx<'_> {
         }
         self.struct_fields.insert(sid, indices);
         self.module.structs[sid.index()].fields = fields;
+        self.maybe_register_generic_drop(did, &args, Some(sid), None);
         Type::Struct(sid)
     }
 
@@ -114,6 +115,7 @@ impl MirLowerCtx<'_> {
             self.module.linear_enums.insert(eid);
         }
         self.fill_enum(did, eid, &args);
+        self.maybe_register_generic_drop(did, &args, None, Some(eid));
         Some(eid)
     }
 
@@ -150,5 +152,56 @@ impl MirLowerCtx<'_> {
             });
         }
         self.module.enums[eid.index()].variants = variants;
+    }
+
+    fn maybe_register_generic_drop(
+        &mut self,
+        did: DefId,
+        args: &[Ty],
+        sid: Option<StructId>,
+        eid: Option<EnumId>,
+    ) {
+        if args.is_empty() {
+            return;
+        }
+        if sid.is_some_and(|s| self.module.user_drops.struct_drops.contains_key(&s))
+            || eid.is_some_and(|e| self.module.user_drops.enum_drops.contains_key(&e))
+        {
+            return;
+        }
+        let drop_did = self.hir.impls.iter().find_map(|imp| {
+            let tid = imp.trait_id?;
+            let tr = self.hir.traits.get(&tid)?;
+            if !slime_syntax::cleanup::is_drop_trait_name(&tr.name) {
+                return None;
+            }
+            let target_did = match &imp.target.kind {
+                HirTypeKind::Named {
+                    res: Resolution::Def(t),
+                    ..
+                } => *t,
+                _ => return None,
+            };
+            if target_did != did {
+                return None;
+            }
+            imp.methods
+                .iter()
+                .copied()
+                .find(|mid| self.hir.fns.get(mid).is_some_and(|f| f.name == "drop"))
+        });
+        let Some(drop_did) = drop_did else { return };
+        let Some(hfn) = self.hir.fns.get(&drop_did).cloned() else { return };
+        let Some(target_ty) = sid.map(Type::Struct).or_else(|| eid.map(Type::Enum)) else { return };
+        let ref_ty = Type::Ref {
+            mutable: true,
+            inner: Box::new(target_ty),
+        };
+        let fid = self.monomorphize_fn(&hfn, &[ref_ty], Type::Unit, &[], args.to_vec(), false);
+        if let Some(s) = sid {
+            self.module.user_drops.struct_drops.insert(s, fid);
+        } else if let Some(e) = eid {
+            self.module.user_drops.enum_drops.insert(e, fid);
+        }
     }
 }

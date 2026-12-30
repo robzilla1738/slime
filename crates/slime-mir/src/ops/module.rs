@@ -165,6 +165,8 @@ pub struct Module {
     pub comptime_origins: Vec<ComptimeOrigin>,
     /// Aggregated compile-time evaluation and expansion metrics.
     pub comptime_stats: ComptimeStats,
+    /// User-written `impl Drop for T` destructors (empty = zero cost).
+    pub user_drops: crate::cleanup::DropRegistry,
 }
 
 impl Module {
@@ -219,6 +221,7 @@ impl Module {
             extern_fns: Vec::new(),
             comptime_origins: Vec::new(),
             comptime_stats: ComptimeStats::default(),
+            user_drops: Default::default(),
         }
     }
 
@@ -472,6 +475,7 @@ impl Module {
             Type::Struct(sid) => {
                 if self.shared_structs.contains_key(sid)
                     || self.fat_ptr_structs.get(sid).is_some_and(|d| d.owned)
+                    || self.user_drops.struct_drops.contains_key(sid)
                 {
                     return true;
                 }
@@ -491,6 +495,9 @@ impl Module {
                 res
             }
             Type::Enum(eid) => {
+                if self.user_drops.enum_drops.contains_key(eid) {
+                    return true;
+                }
                 let key = (true, eid.0);
                 if visiting.contains(&key) {
                     return false;

@@ -116,6 +116,7 @@ fn move_out_of_drop_rejected_but_wrapper_partial_move_allowed() {
     let drop_fn = build_drop_fn(&mut module, "Guard_drop", guard);
     let mut registry = DropRegistry::default();
     registry.struct_drops.insert(guard, drop_fn);
+    module.user_drops = registry.clone();
 
     let mut f = Function::new("test_fn", Type::Unit, sp);
     let g = f.add_local("g", Type::Struct(guard), false, sp);
@@ -307,6 +308,7 @@ fn snapshot_ordering_prevents_double_drop_and_self_call_cleanup() {
 
     let mut registry = DropRegistry::default();
     registry.struct_drops.insert(guard, drop_fn);
+    module.user_drops = registry.clone();
 
     let mut f = Function::new("run", Type::Unit, sp);
     let cond = f.add_param("cond", Type::Bool, false, sp);
