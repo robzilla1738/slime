@@ -15,7 +15,7 @@ type Group = Rc<[MoveWord]>;
 
 /// Read-only view of one local's move state without cloning path sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MoveStateView<'a> {
+pub(crate) enum MoveStateView<'a> {
     Uninit,
     Init,
     Moved,
@@ -26,11 +26,11 @@ pub(super) enum MoveStateView<'a> {
 
 impl MoveStateView<'_> {
     #[cfg(test)]
-    pub(super) fn owns_storage(self) -> bool {
+    pub(crate) fn owns_storage(self) -> bool {
         matches!(self, Self::Init | Self::PartialMoved(_) | Self::PartialUnknown)
     }
 
-    pub(super) fn to_owned(self) -> MoveState {
+    pub(crate) fn to_owned(self) -> MoveState {
         match self {
             Self::Uninit => MoveState::Uninit,
             Self::Init => MoveState::Init,
@@ -242,10 +242,10 @@ fn join_group(left: &mut Group, right: &Group) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct MoveStates(Vec<Group>);
+pub(crate) struct MoveStates(Vec<Group>);
 
 impl MoveStates {
-    pub(super) fn entry(locals: usize, parameters: usize) -> Self {
+    pub(crate) fn entry(locals: usize, parameters: usize) -> Self {
         let uninit_group: Group = Rc::from(vec![MoveWord::default(); GROUP_WORDS]);
         let groups = (0..locals)
             .step_by(GROUP_LOCALS)
@@ -272,12 +272,12 @@ impl MoveStates {
         Self(groups)
     }
 
-    pub(super) fn get(&self, index: usize) -> MoveStateView<'_> {
+    pub(crate) fn get(&self, index: usize) -> MoveStateView<'_> {
         let rem = index % GROUP_LOCALS;
         self.0[index / GROUP_LOCALS][rem / WORD_BITS].get((rem % WORD_BITS) as u8)
     }
 
-    pub(super) fn owns_storage(&self, index: usize) -> bool {
+    pub(crate) fn owns_storage(&self, index: usize) -> bool {
         let rem = index % GROUP_LOCALS;
         let word = &self.0[index / GROUP_LOCALS][rem / WORD_BITS];
         (word.owns_mask() & (1u64 << (rem % WORD_BITS))) != 0
@@ -300,19 +300,19 @@ impl MoveStates {
         Rc::make_mut(&mut self.0[gi])[wi].set(bit, state);
     }
 
-    pub(super) fn set_uninit(&mut self, index: usize) {
+    pub(crate) fn set_uninit(&mut self, index: usize) {
         self.set_simple(index, false, false);
     }
 
-    pub(super) fn set_init(&mut self, index: usize) {
+    pub(crate) fn set_init(&mut self, index: usize) {
         self.set_simple(index, true, false);
     }
 
-    pub(super) fn set_moved(&mut self, index: usize) {
+    pub(crate) fn set_moved(&mut self, index: usize) {
         self.set_simple(index, false, true);
     }
 
-    pub(super) fn set_partial_unknown(&mut self, index: usize) {
+    pub(crate) fn set_partial_unknown(&mut self, index: usize) {
         let gi = index / GROUP_LOCALS;
         let rem = index % GROUP_LOCALS;
         let wi = rem / WORD_BITS;
@@ -325,7 +325,7 @@ impl MoveStates {
         Rc::make_mut(&mut self.0[gi])[wi].set(bit, MoveState::PartialUnknown);
     }
 
-    pub(super) fn add_partial_move(&mut self, index: usize, path: Vec<StaticProj>) {
+    pub(crate) fn add_partial_move(&mut self, index: usize, path: Vec<StaticProj>) {
         let gi = index / GROUP_LOCALS;
         let rem = index % GROUP_LOCALS;
         let wi = rem / WORD_BITS;
@@ -347,7 +347,7 @@ impl MoveStates {
         }
     }
 
-    pub(super) fn restore_partial_move(&mut self, index: usize, written: &[StaticProj]) {
+    pub(crate) fn restore_partial_move(&mut self, index: usize, written: &[StaticProj]) {
         let gi = index / GROUP_LOCALS;
         let rem = index % GROUP_LOCALS;
         let wi = rem / WORD_BITS;
@@ -366,7 +366,7 @@ impl MoveStates {
         }
     }
 
-    pub(super) fn join_from(&mut self, other: &Self) -> bool {
+    pub(crate) fn join_from(&mut self, other: &Self) -> bool {
         debug_assert_eq!(self.0.len(), other.0.len());
         let mut changed = false;
         for (group, right) in self.0.iter_mut().zip(&other.0) {
@@ -375,7 +375,7 @@ impl MoveStates {
         changed
     }
 
-    pub(super) fn for_each_owning(&self, limit: usize, mut f: impl FnMut(usize, MoveStateView<'_>)) {
+    pub(crate) fn for_each_owning(&self, limit: usize, mut f: impl FnMut(usize, MoveStateView<'_>)) {
         for (gi, group) in self.0.iter().enumerate() {
             for (wi, word) in group.iter().enumerate() {
                 let mut mask = word.owns_mask();
@@ -395,7 +395,7 @@ impl MoveStates {
 
     /// Visit locals that own storage in `self` and are `Moved`/`MaybeMoved` in `other`,
     /// in strict reverse declaration order.
-    pub(super) fn edge_drop_candidates<'a>(
+    pub(crate) fn edge_drop_candidates<'a>(
         &'a self,
         other: &'a Self,
         mut f: impl FnMut(usize),

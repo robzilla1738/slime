@@ -3,14 +3,14 @@
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Callback {
+pub(crate) struct Callback {
     pub index: usize,
     pub function: FuncId,
     pub captures: Vec<Type>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Specialization {
+pub(crate) struct Specialization {
     pub definition: DefId,
     pub type_args: Vec<Ty>,
     pub parameters: Vec<Type>,
@@ -20,7 +20,7 @@ pub(super) struct Specialization {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct TemplateAlias {
+pub(crate) struct TemplateAlias {
     pub definition: DefId,
     pub reference: HirId,
 }
@@ -31,11 +31,11 @@ fn has_callback_parameters(function: &HirFn) -> bool {
     })
 }
 
-pub(super) fn is_template(f: &HirFn) -> bool {
+pub(crate) fn is_template(f: &HirFn) -> bool {
     !f.generics.is_empty() || has_callback_parameters(f)
 }
 
-pub(super) fn argument_mode(mode: ArgMode, expected: Option<&Type>) -> ParamMode {
+pub(crate) fn argument_mode(mode: ArgMode, expected: Option<&Type>) -> ParamMode {
     match mode {
         ArgMode::Take => ParamMode::Take,
         ArgMode::Mut => ParamMode::Mut,

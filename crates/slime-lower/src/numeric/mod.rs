@@ -1,5 +1,6 @@
 //! Preserve the declared bit width when MIR uses a wider carrier.
 use super::*;
+pub(crate) mod ops;
 
 fn word(n: u32) -> Operand {
     Operand::Const(ConstValue::U32(n))

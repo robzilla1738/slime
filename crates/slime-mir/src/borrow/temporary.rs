@@ -3,14 +3,14 @@
 //! storage dependencies separately from the exclusivity of a particular loan.
 use super::*;
 
-pub(super) struct Dependents {
+pub(crate) struct Dependents {
     edges: Vec<Vec<LocalId>>,
     pending: Vec<LocalId>,
     visited: Vec<bool>,
 }
 
 impl Dependents {
-    pub(super) fn build(func: &Function) -> Self {
+    pub(crate) fn build(func: &Function) -> Self {
         let mut edges = vec![Vec::new(); func.locals.len()];
         let mut add = |from: &Place, to: &Place| {
             if from.local != to.local && may_reference(&func.locals[to.local.index()].ty) {
@@ -71,7 +71,7 @@ impl Dependents {
         }
     }
 
-    pub(super) fn still_needed(&mut self, storage: LocalId, live: &LivePlaces) -> bool {
+    pub(crate) fn still_needed(&mut self, storage: LocalId, live: &LivePlaces) -> bool {
         self.pending.push(storage);
         self.visited[storage.index()] = true;
         let mut index = 0;

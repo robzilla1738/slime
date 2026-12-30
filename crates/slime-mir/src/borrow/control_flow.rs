@@ -2,7 +2,7 @@
 //! propagation and the reachable reverse postorder used by ownership analysis.
 use crate::{BlockId, Function};
 
-pub(super) fn order_and_cycles(func: &Function) -> (Vec<usize>, Vec<bool>) {
+pub(crate) fn order_and_cycles(func: &Function) -> (Vec<usize>, Vec<bool>) {
     traverse(func.blocks.len(), func.entry_block.index(), |b| {
         func.blocks[b].terminator.successors()
     })

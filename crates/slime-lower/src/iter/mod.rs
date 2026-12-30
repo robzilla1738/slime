@@ -14,6 +14,7 @@ use slime_mir::{
 };
 
 use super::{emit_cast, text_type, BodyCtx, LoopFrame, MirLowerCtx};
+pub(crate) mod for_loop;
 
 enum IterTerm<'a> {
     Fold(&'a HirExpr, &'a HirExpr),
