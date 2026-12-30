@@ -99,6 +99,7 @@ struct GpuDebugTarget {
     entry: String,
     workgroups: [u32; 3],
     globals: BTreeMap<u32, OracleValue>,
+    call_cursor: u64,
     step_cursor: u64,
     workgroup: [u32; 3],
     breakpoints: BTreeSet<u64>,
@@ -220,6 +221,7 @@ impl LiveDapSession {
             entry: entry_name.into(),
             workgroups: num_workgroups,
             globals,
+            call_cursor: 0,
             step_cursor: 0,
             workgroup: [0, 0, 0],
             breakpoints: BTreeSet::new(),
@@ -1555,6 +1557,7 @@ impl LiveDapSession {
             return Err("no @gpu kernel attached to this debug session".to_owned());
         };
         if reset || workgroup.is_some_and(|wg| wg != target.workgroup) {
+            target.call_cursor = 0;
             target.step_cursor = 0;
             if let Some(wg) = workgroup {
                 target.workgroup = wg;
@@ -1573,26 +1576,59 @@ impl LiveDapSession {
             500_000,
         )
         .map_err(|e| e.to_string())?;
-        // Replay deterministically to the saved cursor so stepping/continuing persists across DAP calls.
-        let mut replayed = 0u64;
-        while replayed < target.step_cursor {
+        // Replay deterministically by exact `step_one()` call count so stepping past barriers advances.
+        let mut replayed_stmt = 0u64;
+        for _ in 0..target.call_cursor {
             match kdbg.step_one().map_err(|e| e.to_string())? {
-                KernelStepOutcome::Stepped { stmt_index, .. } => replayed = stmt_index,
-                KernelStepOutcome::Completed { .. } => break,
+                KernelStepOutcome::Stepped { stmt_index, .. } => replayed_stmt = stmt_index,
                 KernelStepOutcome::Barrier { .. } => {}
+                KernelStepOutcome::Completed { .. } => {
+                    target.call_cursor = u64::MAX;
+                    target.step_cursor = u64::MAX;
+                    break;
+                }
             }
         }
-        kdbg.set_step_breakpoints(target.breakpoints.iter().copied().filter(|&b| b > target.step_cursor));
-        let outcome = if single_step {
+        kdbg.set_step_breakpoints(target.breakpoints.iter().copied().filter(|&b| b > replayed_stmt));
+        let outcome = if target.step_cursor == u64::MAX {
             kdbg.step_one().map_err(|e| e.to_string())?
+        } else if single_step {
+            let out = kdbg.step_one().map_err(|e| e.to_string())?;
+            target.call_cursor = target.call_cursor.saturating_add(1);
+            match out {
+                KernelStepOutcome::Stepped { stmt_index, .. } => target.step_cursor = stmt_index,
+                KernelStepOutcome::Completed { .. } => {
+                    target.call_cursor = u64::MAX;
+                    target.step_cursor = u64::MAX;
+                }
+                KernelStepOutcome::Barrier { .. } => {}
+            }
+            out
         } else {
-            kdbg.continue_run().map_err(|e| e.to_string())?
+            loop {
+                let out = kdbg.step_one().map_err(|e| e.to_string())?;
+                target.call_cursor = target.call_cursor.saturating_add(1);
+                match out {
+                    KernelStepOutcome::Stepped {
+                        stmt_index,
+                        hit_breakpoint: true,
+                        ..
+                    } => {
+                        target.step_cursor = stmt_index;
+                        break out;
+                    }
+                    KernelStepOutcome::Completed { .. } => {
+                        target.call_cursor = u64::MAX;
+                        target.step_cursor = u64::MAX;
+                        break out;
+                    }
+                    KernelStepOutcome::Stepped { stmt_index, .. } => {
+                        target.step_cursor = stmt_index;
+                    }
+                    KernelStepOutcome::Barrier { .. } => {}
+                }
+            }
         };
-        match outcome {
-            KernelStepOutcome::Stepped { stmt_index, .. } => target.step_cursor = stmt_index,
-            KernelStepOutcome::Completed { .. } => target.step_cursor = u64::MAX,
-            KernelStepOutcome::Barrier { .. } => {}
-        }
         let mut out = String::from("{\"entry\":");
         push_json_str(&mut out, &target.entry);
         out.push_str(",\"outcome\":");
@@ -1888,7 +1924,13 @@ fn parse_condition(cond: &str) -> Result<(&str, CondOp, &str), String> {
             if l.is_empty() || r.is_empty() || !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
                 return Err(format!("unsupported breakpoint condition `{cond}`"));
             }
-            if r.contains(' ') && !(r.starts_with('"') && r.ends_with('"')) {
+            let quoted = r.starts_with('"') && r.ends_with('"');
+            if !quoted
+                && (r.contains(' ')
+                    || ["==", "!=", "<=", ">=", "<", ">", "&&", "||"]
+                        .iter()
+                        .any(|extra| r.contains(extra)))
+            {
                 return Err(format!("unsupported breakpoint condition `{cond}`"));
             }
             return Ok((l, op, r));

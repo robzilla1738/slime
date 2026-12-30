@@ -663,3 +663,145 @@ fn round2_regressions_json_values_replay_dap_llvm_ir_and_hot_swap_diff() {
     assert_eq!(old_ids, vec![FuncId(0)]);
     assert_eq!(changed_rm, vec!["main".to_owned()]);
 }
+
+#[test]
+fn round3_gpu_step_advances_past_barrier_and_rejects_chained_condition() {
+    let mut gmod = GpuModule::new("barrier_kern");
+    let out_id = gmod.add_global(GpuGlobalVar {
+        name: "out_buf".into(),
+        group: 0,
+        binding: 0,
+        space: GpuAddressSpace::StorageReadWrite,
+        ty: GpuType::runtime_array(GpuType::Scalar(GpuScalar::U32)),
+        source_table: None,
+        source_column: None,
+    });
+    gmod.add_function(GpuFunction {
+        name: "b_kern".into(),
+        params: vec![GpuParam {
+            name: "lid".into(),
+            ty: GpuType::Vector {
+                size: GpuVecSize::Tri,
+                scalar: GpuScalar::U32,
+            },
+            binding: Some(slime_gpu::GpuIoBinding::Builtin(GpuBuiltin::LocalInvocationId)),
+            mutable: false,
+        }],
+        ret: GpuReturn {
+            ty: GpuType::Unit,
+            binding: None,
+        },
+        stage: Some(GpuStage::Compute),
+        workgroup_size: Some([2, 1, 1]),
+        body: vec![
+            GpuStmt::Assign {
+                target: GpuPlace::global(out_id).index(GpuExpr::Swizzle {
+                    base: Box::new(GpuExpr::Param(0)),
+                    components: vec![0],
+                }),
+                value: GpuExpr::Literal(GpuLiteral::U32(1)),
+            },
+            GpuStmt::Barrier {
+                barrier: GpuBarrier::Storage,
+                span: None,
+            },
+            GpuStmt::Assign {
+                target: GpuPlace::global(out_id).index(GpuExpr::Swizzle {
+                    base: Box::new(GpuExpr::Param(0)),
+                    components: vec![0],
+                }),
+                value: GpuExpr::Literal(GpuLiteral::U32(2)),
+            },
+        ],
+    });
+
+    let mut m = Module::new("bhost");
+    m.functions.push(Function {
+        id: FuncId(0),
+        name: "main".into(),
+        is_pub: true,
+        is_no_alloc: false,
+        is_real_time: false,
+        is_may_park: false,
+        is_worker_blocking: false,
+        gpu_stage: None,
+        is_world_ctor: false,
+        is_step: false,
+        is_render: false,
+        needs: Default::default(),
+        param_count: 0,
+        param_takes: vec![],
+        carried_transfer: vec![],
+        lexical_scopes: vec![],
+        call_cleanup: Default::default(),
+        trap_cleanup: Default::default(),
+        narrow_views: Default::default(),
+        narrow_local_shapes: Default::default(),
+        locals: vec![],
+        ret_ty: Type::I64,
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            stmts: vec![],
+            terminator: Terminator::Return {
+                value: Operand::Const(ConstValue::I64(0)),
+                span: Span::new(0, 0, 1),
+            },
+        }],
+        entry_block: BlockId(0),
+        span: Span::new(0, 0, 1),
+        gpu_io: vec![],
+        return_loan_shared_mask: 0,
+        return_loan_mut_mask: 0,
+        is_fast_math: false,
+        extern_c: None,
+        intrinsic: None,
+    });
+    let mut sm = SourceMap::new();
+    sm.add_file("b.slime", "fn main() -> i64 { 0i64 }\n");
+    let mut globals = BTreeMap::new();
+    globals.insert(
+        0,
+        OracleValue::Array(vec![OracleValue::U32(0), OracleValue::U32(0)]),
+    );
+    let mut sess = LiveDapSession::new(m, sm, LiveDapConfig::default())
+        .expect("init live dap")
+        .with_gpu_kernel(gmod, "b_kern", [1, 1, 1], globals);
+
+    let mut saw_barrier = false;
+    let mut completed = false;
+    for seq in 1..20 {
+        let resp = sess
+            .handle_raw(&format!(
+                r#"{{"seq":{seq},"type":"request","command":"slime/inspectKernel","arguments":{{"step":true}}}}"#
+            ))
+            .expect("inspectKernel step");
+        let j = parse_json(&resp[0]).expect("parse inspectKernel");
+        let outcome = j
+            .get("body")
+            .and_then(|b| b.get("outcome"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        if outcome.starts_with("barrier ") {
+            saw_barrier = true;
+        }
+        if outcome.starts_with("completed ") {
+            completed = true;
+            break;
+        }
+    }
+    assert!(saw_barrier, "expected to pause at storage barrier");
+    assert!(completed, "stepping past barrier must complete within 19 steps");
+
+    let bad_cond = sess
+        .handle_raw(r#"{"seq":30,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"b.slime"},"breakpoints":[{"line":1,"condition":"x == 1==2"}]}}"#)
+        .expect("setBreakpoints chained condition");
+    let bj = parse_json(&bad_cond[0]).expect("parse bp resp");
+    let verified = bj
+        .get("body")
+        .and_then(|b| b.get("breakpoints"))
+        .and_then(JsonValue::as_array)
+        .and_then(|a| a.first())
+        .and_then(|b| b.get("verified"))
+        .and_then(JsonValue::as_bool);
+    assert_eq!(verified, Some(false), "chained condition must be rejected");
+}
