@@ -128,6 +128,69 @@ impl<'a> MirLowerCtx<'a> {
         }
     }
 
+    pub(crate) fn drop_impl_target_def(
+        hir: &HirModule,
+        imp: &slime_hir::HirImpl,
+    ) -> Option<DefId> {
+        let (did, args) = match &imp.target.kind {
+            HirTypeKind::Named {
+                res: Resolution::Def(did),
+                args,
+                ..
+            } => (*did, args),
+            _ => return None,
+        };
+        let expected = hir
+            .structs
+            .get(&did)
+            .map(|s| s.generics.len())
+            .or_else(|| hir.enums.get(&did).map(|e| e.generics.len()))
+            .unwrap_or(0);
+        if args.len() != expected {
+            return None;
+        }
+        let mut seen = BTreeSet::new();
+        for a in args {
+            match &a.kind {
+                HirTypeKind::Named {
+                    res: Resolution::TypeParam(idx, _),
+                    args: inner,
+                    ..
+                } if inner.is_empty() && seen.insert(*idx) => {}
+                _ => return None,
+            }
+        }
+        Some(did)
+    }
+
+    pub(crate) fn register_drop_impls(&mut self) {
+        for imp in &self.hir.impls {
+            let Some(tid) = imp.trait_id else { continue };
+            let Some(tr) = self.hir.traits.get(&tid) else { continue };
+            if !slime_syntax::cleanup::is_drop_trait_name(&tr.name) {
+                continue;
+            }
+            let Some(target_did) = Self::drop_impl_target_def(self.hir, imp) else {
+                continue;
+            };
+            let Some(&drop_did) = imp
+                .methods
+                .iter()
+                .find(|&&mid| self.hir.fns.get(&mid).is_some_and(|f| f.name == "drop"))
+            else {
+                continue;
+            };
+            let Some(&fid) = self.func_map.get(&drop_did) else {
+                continue;
+            };
+            if let Some(&sid) = self.struct_map.get(&target_did) {
+                self.module.user_drops.struct_drops.insert(sid, fid);
+            } else if let Some(&eid) = self.enum_map.get(&target_did) {
+                self.module.user_drops.enum_drops.insert(eid, fid);
+            }
+        }
+    }
+
     pub(crate) fn enum_for_expr(&mut self, id: HirId) -> Option<EnumId> {
         let Ty::Named(did, args) = self.check.expr_types.get(&id)? else { return None };
         self.enum_instance(*did, args)

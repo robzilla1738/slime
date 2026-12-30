@@ -370,6 +370,7 @@ impl<'a> MirLowerCtx<'a> {
                 fixed_clock: None,
                 temp_counter: 0,
                 owned_scopes: vec![Vec::new()],
+                scope_drop_locals: Vec::new(),
                 moved_owned: std::collections::HashSet::new(),
                 conc_locals: HashMap::new(),
                 yield_stub: None,
@@ -427,6 +428,7 @@ impl<'a> MirLowerCtx<'a> {
             fixed_clock: None,
             temp_counter: 0,
             owned_scopes: vec![Vec::new()],
+            scope_drop_locals: Vec::new(),
             moved_owned: std::collections::HashSet::new(),
             conc_locals: HashMap::new(),
             yield_stub: None,
@@ -511,6 +513,7 @@ impl<'a> MirLowerCtx<'a> {
         let block_span = Self::mir_span(block.span);
         bc.func.lexical_scopes.push(block_span);
         bc.owned_scopes.push(Vec::new());
+        bc.scope_drop_locals.push((bc.loop_stack.len(), Vec::new()));
         self.cleanup_push_scope(bc);
         for stmt in &block.stmts {
             if bc.terminated {
@@ -521,6 +524,7 @@ impl<'a> MirLowerCtx<'a> {
         if bc.terminated {
             let _ = self.cleanup_pop_scope(bc);
             bc.owned_scopes.pop();
+            bc.scope_drop_locals.pop();
             return None;
         }
         let tail = block.tail.as_ref().map(|t| {
@@ -561,9 +565,28 @@ impl<'a> MirLowerCtx<'a> {
         };
         if !bc.terminated {
             self.emit_pop_owned_scope(bc, block_span);
+            let drops = bc.scope_drop_locals.pop().map(|(_, v)| v).unwrap_or_default();
+            if drops.is_empty() {
+                tail
+            } else {
+                let tail = tail.map(|op| match &op {
+                    Operand::Copy(p) | Operand::Move(p) if drops.contains(&p.local) => {
+                        self.materialize_cleanup_value(bc, op, block_span)
+                    }
+                    _ => op,
+                });
+                for ml in drops.into_iter().rev() {
+                    bc.emit(Statement::StorageDead {
+                        local: ml,
+                        span: block_span,
+                    });
+                }
+                tail
+            }
         } else {
             bc.owned_scopes.pop();
+            bc.scope_drop_locals.pop();
+            tail
         }
-        tail
     }
 }
