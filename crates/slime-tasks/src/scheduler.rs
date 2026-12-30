@@ -850,6 +850,29 @@ impl TaskScope {
         tasks.get(&id.0).and_then(|e| e.frame.as_ref().map(f))
     }
 
+    /// True when at least one ready task of this scope is still queued.
+    pub fn has_queued_tasks(&self) -> bool {
+        self.shared.queues.iter().any(|queue| {
+            queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|task| task.scope_id == self.id)
+        })
+    }
+
+    /// Start an extra worker confined to this scope. Callers use this when
+    /// synchronous children occupy every pool worker and joining would stall.
+    pub fn spawn_scope_worker(&self) -> std::io::Result<std::thread::JoinHandle<()>> {
+        let shared = Arc::clone(&self.shared);
+        let id = self.id;
+        std::thread::Builder::new().name("slime-scope".into()).spawn(move || {
+            while let Some((task, index)) = shared.take_scoped(id) {
+                shared.run_one(task, index);
+            }
+        })
+    }
+
     /// Join synchronous callbacks which cannot return Pending while waiting
     /// for a sibling. After a stalled interval, lend this scope one extra
     /// worker. It can only claim jobs from this scope, never unrelated work.

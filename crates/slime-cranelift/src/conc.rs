@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slime_io::IoErrorKind;
 use slime_mir::{FuncId, Module, TrapCode, TrapOperandKind};
@@ -1906,6 +1906,9 @@ fn close_scope_and_finalize(
     fiber_tid: Option<TaskId>,
     extra_join: &str,
 ) -> i32 {
+    let mut extra_workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut last_live = usize::MAX;
+    let mut stalled_since = Instant::now();
     loop {
         let (live, wait_gen) = {
             let inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1921,9 +1924,38 @@ fn close_scope_and_finalize(
                 abort_deadlock(&sync, &scope, &report);
                 continue;
             }
+            if live != last_live {
+                last_live = live;
+                stalled_since = Instant::now();
+            } else if stalled_since.elapsed() >= Duration::from_millis(2) {
+                stalled_since = Instant::now();
+                let spawned = {
+                    let inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner
+                        .scope
+                        .as_ref()
+                        .filter(|task_scope| task_scope.has_queued_tasks())
+                        .map(|task_scope| task_scope.spawn_scope_worker())
+                };
+                match spawned {
+                    Some(Ok(handle)) => extra_workers.push(handle),
+                    Some(Err(_)) => {
+                        abort_deadlock(
+                            &sync,
+                            &scope,
+                            "task deadlock: could not start an extra task worker",
+                        );
+                        continue;
+                    }
+                    None => {}
+                }
+            }
         }
         let label = format!("join of scope #{scope_id}");
         park_scope_tick(ctx, &scope, fiber_tid, &label, wait_gen);
+    }
+    for handle in extra_workers {
+        let _ = handle.join();
     }
     let task_scope = {
         let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());

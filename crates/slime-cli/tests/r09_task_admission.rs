@@ -600,3 +600,43 @@ pub fn main() {
         );
     }
 }
+
+#[test]
+fn synchronous_spinning_waiters_beyond_pool_workers_make_progress() {
+    for count in [5u64, 17u64] {
+        let waiters = (0..count)
+            .map(|_| {
+                "        spawn {\n\
+                 \x20           let _ = started.fetch_add(1u64)\n\
+                 \x20           while !ready.load() {}\n\
+                 \x20           let _ = finished.fetch_add(1u64)\n\
+                 \x20       }"
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let source = format!(
+            "pub fn main() {{\n\
+             \x20   let started = AtomicU64.new(0u64)\n\
+             \x20   let finished = AtomicU64.new(0u64)\n\
+             \x20   let ready = AtomicBool.new(false)\n\
+             \x20   tasks {{\n\
+             {waiters}\n\
+             \x20       spawn {{\n\
+             \x20           while started.load() != {count}u64 {{}}\n\
+             \x20           ready.store(true)\n\
+             \x20       }}\n\
+             \x20   }}\n\
+             \x20   println(finished.load())\n\
+             }}\n"
+        );
+        let path = temp_case(&format!("task-progress-{count}"), &source);
+        let result = run_case(&path, "jit", Duration::from_secs(10));
+        assert!(
+            !result.timed_out,
+            "{count} waiters exceeded the JIT worker pool and hung: stdout={:?} stderr={:?}",
+            result.stdout, result.stderr
+        );
+        assert_eq!(result.code, Some(0), "{count} waiters: {:?}", result.stderr);
+        assert_eq!(result.stdout.lines().next(), Some(count.to_string().as_str()));
+    }
+}
