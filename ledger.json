@@ -226,6 +226,16 @@
   }
  },
  "active": {
+  "H09": {
+   "agent": "oak",
+   "branch": "v0.1.0/work/H09-split-lowering-and-mir",
+   "commit": "db26753e848fab41b500aa4fd27ab421f4d2a128",
+   "evidence": "docs/v0.1.0/evidence/orders/H09/README.md",
+   "returned": "git diff --check 277f87ad...db26753e exits 2 with three whitespace errors in newly added files: trailing blank line at EOF in crates/slime-lower/src/collections/mod.rs:751, crates/slime-lower/src/gpu/mod.rs:212, and crates/slime-mir/src/ops/function.rs:884; remove them in a new commit and resubmit. Also, the H09 Prove section asks to compare MIR and all backend output, but crates/slime-lower/examples/h09_mir_identity.rs and the evidence compare only diagnostics, lowered/verified MIR, release lowering diagnostics, GPU lowering IR and interop ABI; add a byte-for-byte backend output comparison (VM/JIT/native LLVM/Wasm/GPU) tied to the exact build, or an equivalent proof. Independent checks otherwise passed: owned tests 413 passed, 1 ignored; workspace strict clippy exit 0; MIR identity digest 44b3c4b68d8747be0b3c1e76481ba166df1377f66ce513c726d904e253a0debd matches base 277f87ad.",
+   "since": "2026-12-30T02:12:37Z",
+   "submitted": "2026-12-30T02:38:30Z",
+   "until": "2026-12-30T14:57:02Z"
+  },
   "H11": {
    "agent": "spruce",
    "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
@@ -343,14 +353,6 @@
    "evidence": "docs/v0.1.0/evidence/orders/H08/README.md",
    "since": "2026-12-30T02:10:07Z",
    "submitted": "2026-12-30T02:10:51Z"
-  },
-  "H09": {
-   "agent": "oak",
-   "branch": "v0.1.0/work/H09-split-lowering-and-mir",
-   "commit": "db26753e848fab41b500aa4fd27ab421f4d2a128",
-   "evidence": "docs/v0.1.0/evidence/orders/H09/README.md",
-   "since": "2026-12-30T02:12:37Z",
-   "submitted": "2026-12-30T02:38:30Z"
   },
   "H10": {
    "agent": "willow",
