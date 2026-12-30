@@ -232,6 +232,12 @@
    "since": "2026-12-30T01:11:15Z",
    "until": "2026-12-30T13:11:15Z"
   },
+  "H09": {
+   "agent": "oak",
+   "branch": "v0.1.0/work/H09-split-lowering-and-mir",
+   "since": "2026-12-30T01:11:52Z",
+   "until": "2026-12-30T13:11:52Z"
+  },
   "H10": {
    "agent": "willow",
    "branch": "v0.1.0/work/H10-split-the-native-backend",
