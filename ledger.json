@@ -256,12 +256,6 @@
    "since": "2026-12-30T01:17:19Z",
    "until": "2026-12-30T13:17:19Z"
   },
-  "H13": {
-   "agent": "birch",
-   "branch": "v0.1.0/work/H13-split-the-command-line-tool",
-   "since": "2026-12-30T01:11:05Z",
-   "until": "2026-12-30T13:11:05Z"
-  },
   "H14": {
    "agent": "larch",
    "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
@@ -366,5 +360,14 @@
    "reviewer": "cedar"
   }
  },
- "review": {}
+ "review": {
+  "H13": {
+   "agent": "birch",
+   "branch": "v0.1.0/work/H13-split-the-command-line-tool",
+   "commit": "c7a440ef47d81a1c43e7282b67e51d8b4a6b69d1",
+   "evidence": "docs/v0.1.0/evidence/orders/H13/README.md",
+   "since": "2026-12-30T01:11:05Z",
+   "submitted": "2026-12-30T01:44:10Z"
+  }
+ }
 }
