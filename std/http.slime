@@ -344,6 +344,7 @@ pub struct HttpBinaryPage {
 /// Client limits & trust configuration. TLS certificate and hostname
 /// verification is ALWAYS enabled and cannot be disabled.
 pub struct HttpClientOptions {
+    pub dns_timeout_ms: u64,
     pub connect_timeout_ms: u64,
     pub read_timeout_ms: u64,
     pub write_timeout_ms: u64,
@@ -356,6 +357,19 @@ pub struct HttpClientOptions {
     pub headers: String,
     /// Follow HTTP 301/302/303/307/308 redirects safely (default true).
     pub follow_redirects: bool,
+}
+
+/// Idle keep-alive connection pool limits for [`HttpConnPool`].
+/// `enable_tls_pooling` defaults to `false` because `TlsStream` currently lacks
+/// `poll_ready` in `runtime/slime-rt-tls`, so idle TLS sockets cannot detect
+/// unsolicited late records or `close_notify` before reuse. Enable only for
+/// trusted peers until `TlsStream.poll_ready` lands.
+@copy
+pub struct HttpPoolOptions {
+    pub max_idle: usize,
+    pub max_idle_per_host: usize,
+    pub idle_timeout_ms: u64,
+    pub enable_tls_pooling: bool,
 }
 
 pub struct HttpServerOptions {
@@ -392,6 +406,7 @@ pub struct HttpServerResp {
 
 pub fn default_client_options() -> HttpClientOptions {
     HttpClientOptions {
+        dns_timeout_ms: 5000u64,
         connect_timeout_ms: 10000u64,
         read_timeout_ms: 15000u64,
         write_timeout_ms: 10000u64,
@@ -402,6 +417,34 @@ pub fn default_client_options() -> HttpClientOptions {
         headers: String.new(),
         follow_redirects: true,
     }
+}
+
+pub fn default_pool_options() -> HttpPoolOptions {
+    HttpPoolOptions {
+        max_idle: 32usize,
+        max_idle_per_host: 8usize,
+        idle_timeout_ms: 30000u64,
+        enable_tls_pooling: false,
+    }
+}
+
+@no_alloc
+fn ms_to_ns_sat(ms: u64) -> u64 {
+    if ms >= 18446744073709u64 { return 18446744073709551615u64 }
+    ms * 1000000u64
+}
+
+fn deadline_after_ms_sat(ms: u64) -> u64 uses { Clock } {
+    Clock.deadline_after_ns(ms_to_ns_sat(ms))
+}
+
+/// Returns the tighter non-zero timeout between DNS and TCP connect deadlines.
+/// `Net.tcp_connect_host` currently applies one deadline to both resolution and connect.
+@no_alloc
+pub fn effective_connect_timeout_ms(dns_timeout_ms: u64, connect_timeout_ms: u64) -> u64 {
+    if dns_timeout_ms == 0u64 { return connect_timeout_ms }
+    if connect_timeout_ms == 0u64 { return dns_timeout_ms }
+    if dns_timeout_ms < connect_timeout_ms { dns_timeout_ms } else { connect_timeout_ms }
 }
 
 pub fn default_server_options() -> HttpServerOptions {
@@ -826,16 +869,21 @@ fn resolve_redirect_url(base: ParsedUrl, location: str) -> Result<String, HttpEr
     Ok(out)
 }
 
-fn build_http_request_bytes(
+fn append_request_head(
     method: str,
     u: ParsedUrl,
     content_type: str,
-    body: [u8],
     extra_headers: str,
-) -> Result<Vec<u8>, HttpError> {
+    keep_alive: bool,
+    chunked: bool,
+    body_len: usize,
+) -> Result<String, HttpError> {
     if method.len() == 0usize || !is_valid_header_name(method.as_bytes()) { return Err(HttpError.Malformed) }
     if !is_valid_header_value(content_type.as_bytes()) { return Err(HttpError.Malformed) }
     if !validate_extra_headers_str(extra_headers) { return Err(HttpError.Malformed) }
+    if chunked && (has_header_ci(extra_headers, "content-length") || has_header_ci(extra_headers, "transfer-encoding")) {
+        return Err(HttpError.Malformed)
+    }
     let mut req = String.new()
     req.push_str(method)
     req.push_str(" ")
@@ -852,15 +900,19 @@ fn build_http_request_bytes(
     if !has_header_ci(extra_headers, "accept-encoding") {
         req.push_str("Accept-Encoding: identity\r\n")
     }
-    req.push_str("Connection: close\r\n")
+    if !has_header_ci(extra_headers, "connection") {
+        req.push_str(if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" })
+    }
     if content_type.len() > 0usize {
         req.push_str("Content-Type: ")
         req.push_str(content_type)
         req.push_str("\r\n")
     }
-    if body.len() > 0usize || method == "POST" || method == "PUT" {
+    if chunked {
+        req.push_str("Transfer-Encoding: chunked\r\n")
+    } else if body_len > 0usize || method == "POST" || method == "PUT" {
         req.push_str("Content-Length: ")
-        let cl = push_u64_dec(body.len().to_u64())
+        let cl = push_u64_dec(body_len.to_u64())
         req.push_str(cl.as_str())
         req.push_str("\r\n")
     }
@@ -872,6 +924,18 @@ fn build_http_request_bytes(
         }
     }
     req.push_str("\r\n")
+    Ok(req)
+}
+
+fn build_http_request_bytes(
+    method: str,
+    u: ParsedUrl,
+    content_type: str,
+    body: [u8],
+    extra_headers: str,
+    keep_alive: bool,
+) -> Result<Vec<u8>, HttpError> {
+    let req = append_request_head(method, u, content_type, extra_headers, keep_alive, false, body.len())?
     let hb = req.as_bytes()
     let mut out: Vec<u8> = Vec.with_capacity(hb.len() + body.len())
     let mut i = 0usize
@@ -881,9 +945,53 @@ fn build_http_request_bytes(
     Ok(out)
 }
 
+fn build_stream_request_head(
+    method: str,
+    u: ParsedUrl,
+    content_type: str,
+    extra_headers: str,
+    keep_alive: bool,
+) -> Result<Vec<u8>, HttpError> {
+    let req = append_request_head(method, u, content_type, extra_headers, keep_alive, true, 0usize)?
+    Ok(copy_vec_u8(req.as_bytes()))
+}
+
+fn push_u64_hex_lower(n_in: u64, mut out: Vec<u8>) {
+    if n_in == 0u64 {
+        out.push(48u8)
+        return
+    }
+    let mut rev: Vec<u8> = Vec.with_capacity(16usize)
+    let mut n = n_in
+    while n > 0u64 {
+        let d = (n & 15u64).to_u8()
+        rev.push(if d < 10u8 { 48u8 + d } else { 87u8 + d })
+        n = n >> 4u32
+    }
+    let mut i = rev.len()
+    while i > 0usize {
+        i = i - 1usize
+        out.push(rev[i])
+    }
+}
+
+/// Encodes one non-empty HTTP/1.1 chunk frame (`<hex>\r\n<payload>\r\n`).
+pub fn encode_chunk_frame(chunk: [u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.with_capacity(chunk.len() + 20usize)
+    push_u64_hex_lower(chunk.len().to_u64(), mut out)
+    out.push(13u8)
+    out.push(10u8)
+    let mut i = 0usize
+    while i < chunk.len() { out.push(chunk[i]); i = i + 1usize }
+    out.push(13u8)
+    out.push(10u8)
+    out
+}
+
 struct RawHttpBinaryResponse {
     page: HttpBinaryPage,
     location: String,
+    trailing_clean: bool,
 }
 
 fn find_crlf_crlf(buf: [u8], start: usize) -> Option<usize> {
@@ -1078,7 +1186,7 @@ fn finish_parsed_response_binary(take res: HttpReq) -> Result<RawHttpBinaryRespo
     }
     let body = res.body()
     let _ = res.free()
-    Ok(RawHttpBinaryResponse { page: HttpBinaryPage { status, body, content_type: ct, content_length: cl, keep_alive }, location })
+    Ok(RawHttpBinaryResponse { page: HttpBinaryPage { status, body, content_type: ct, content_length: cl, keep_alive }, location, trailing_clean: true })
 }
 
 fn parse_head_response_binary(raw: [u8], head_end: usize, m: HeadMeta, max_headers: u32, max_header_bytes: u32) -> Result<RawHttpBinaryResponse, HttpError> uses { Http } {
@@ -1169,23 +1277,39 @@ fn write_all_tls(mut stream: TlsStream, data: [u8], write_dl: u64) -> Result<(),
 fn try_consume_response(
     take raw: Vec<u8>, head_end: usize, m: HeadMeta, max_headers: u32, max_header_bytes: u32, max_body_bytes: u32, is_head: bool, eof: bool,
 ) -> Result<(Option<RawHttpBinaryResponse>, Vec<u8>, bool), HttpError> uses { Http } {
+    let raw_len = raw.len()
     if m.status >= 100u32 && m.status <= 199u32 && m.status != 101u32 {
         return match Http.parse_response(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes) {
             Ok(res) => { let c = res.consumed().to_usize(); let _ = res.free(); Ok((None, drain_prefix(raw, c), true)) }
             Err(code) => Err(map_parse_err(code)),
         }
     }
-    if is_head { return Ok((Some(parse_head_response_binary(raw.as_slice(), head_end, m, max_headers, max_header_bytes)?), Vec.new(), false)) }
+    if is_head {
+        let mut r = parse_head_response_binary(raw.as_slice(), head_end, m, max_headers, max_header_bytes)?
+        r.trailing_clean = raw_len == head_end + 4usize
+        return Ok((Some(r), Vec.new(), false))
+    }
     let parsed = if eof { Http.parse_response_eof(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes) } else { Http.parse_response(raw.as_slice(), max_headers, max_header_bytes, max_body_bytes) }
     match parsed {
-        Ok(res) => Ok((Some(finish_parsed_response_binary(take res)?), Vec.new(), false)),
+        Ok(res) => {
+            let consumed = res.consumed().to_usize()
+            let mut r = finish_parsed_response_binary(take res)?
+            r.trailing_clean = !eof && raw_len == consumed
+            Ok((Some(r), Vec.new(), false))
+        }
         Err(code) => if !eof && code == HTTP_V1_ERR_INCOMPLETE { Ok((None, raw, false)) } else { Err(map_parse_err(code)) },
     }
 }
 
-fn read_plain_response(
-    mut stream: TcpStream, max_headers: u32, max_header_bytes: u32, max_body_bytes: u32, read_dl: u64, max_raw: usize, is_head: bool,
-) -> Result<RawHttpBinaryResponse, HttpError> uses { Net, Http, Clock } {
+enum PoolReadOutcome {
+    Ready(RawHttpBinaryResponse),
+    StaleZero,
+    Failed(HttpError),
+}
+
+fn read_plain_response_outcome(
+    mut stream: TcpStream, max_headers: u32, max_header_bytes: u32, max_body_bytes: u32, read_dl: u64, max_raw: usize, is_head: bool, is_reused: bool,
+) -> PoolReadOutcome uses { Net, Http, Clock } {
     let mut raw: Vec<u8> = Vec.new()
     let mut chunk = [0u8; 8192]
     let mut head_end = 0usize
@@ -1195,62 +1319,109 @@ fn read_plain_response(
     let mut interim_seen = 0u32
     loop {
         if have_head && http_body_ready(raw.as_slice(), head_end, meta, max_body_bytes, true, is_head) {
-            let (done, next_raw, skipped_1xx) = try_consume_response(take raw, head_end, meta, max_headers, max_header_bytes, max_body_bytes, is_head, false)?
-            raw = next_raw
-            match done {
-                Some(resp) => { return Ok(resp) }
-                None => if skipped_1xx {
-                    interim_seen = interim_seen + 1u32
-                    if interim_seen > 8u32 { return Err(HttpError.Malformed) }
-                    have_head = false; head_end = 0usize; scan_from = 0usize
-                    match find_crlf_crlf(raw.as_slice(), 0usize) {
-                        Some(he) => { head_end = he; meta = scan_head_meta(raw.as_slice(), he); have_head = true }
-                        None => { scan_from = if raw.len() > 3usize { raw.len() - 3usize } else { 0usize } }
+            match try_consume_response(take raw, head_end, meta, max_headers, max_header_bytes, max_body_bytes, is_head, false) {
+                Ok((done, next_raw, skipped_1xx)) => {
+                    raw = next_raw
+                    match done {
+                        Some(resp) => { return PoolReadOutcome.Ready(resp) }
+                        None => if skipped_1xx {
+                            interim_seen = interim_seen + 1u32
+                            if interim_seen > 8u32 { return PoolReadOutcome.Failed(HttpError.Malformed) }
+                            have_head = false; head_end = 0usize; scan_from = 0usize
+                            match find_crlf_crlf(raw.as_slice(), 0usize) {
+                                Some(he) => { head_end = he; meta = scan_head_meta(raw.as_slice(), he); have_head = true }
+                                None => { scan_from = if raw.len() > 3usize { raw.len() - 3usize } else { 0usize } }
+                            }
+                            continue
+                        },
                     }
-                    continue
-                },
+                }
+                Err(e) => { return PoolReadOutcome.Failed(e) }
             }
         }
-        if Clock.is_expired(read_dl) { return Err(HttpError.Timeout) }
+        if Clock.is_expired(read_dl) { return PoolReadOutcome.Failed(HttpError.Timeout) }
         match stream.read(chunk.as_slice(), read_dl) {
             Ok(0usize) => {
-                if !have_head { return Err(HttpError.Malformed) }
-                let (done, _, _) = try_consume_response(take raw, head_end, meta, max_headers, max_header_bytes, max_body_bytes, is_head, true)?
-                return match done { Some(r) => Ok(r), None => Err(HttpError.Malformed) }
+                if !have_head {
+                    return if raw.len() == 0usize { PoolReadOutcome.StaleZero } else { PoolReadOutcome.Failed(HttpError.Malformed) }
+                }
+                return match try_consume_response(take raw, head_end, meta, max_headers, max_header_bytes, max_body_bytes, is_head, true) {
+                    Ok((Some(r), _, _)) => PoolReadOutcome.Ready(r),
+                    Ok((None, _, _)) => PoolReadOutcome.Failed(HttpError.Malformed),
+                    Err(e) => PoolReadOutcome.Failed(e),
+                }
             }
             Ok(n) => {
                 let mut i = 0usize
                 while i < n { raw.push(chunk[i]); i = i + 1usize }
-                if raw.len() > max_raw { return Err(HttpError.BodyLimit) }
+                if raw.len() > max_raw { return PoolReadOutcome.Failed(HttpError.BodyLimit) }
                 if !have_head {
                     match find_crlf_crlf(raw.as_slice(), scan_from) {
                         Some(he) => {
-                            if he > max_header_bytes.to_usize() { return Err(HttpError.HeaderLimit) }
+                            if he > max_header_bytes.to_usize() { return PoolReadOutcome.Failed(HttpError.HeaderLimit) }
                             head_end = he; meta = scan_head_meta(raw.as_slice(), he); have_head = true
                         }
                         None => {
-                            if raw.len() > max_header_bytes.to_usize() + 4usize { return Err(HttpError.HeaderLimit) }
+                            if raw.len() > max_header_bytes.to_usize() + 4usize { return PoolReadOutcome.Failed(HttpError.HeaderLimit) }
                             scan_from = if raw.len() > 3usize { raw.len() - 3usize } else { 0usize }
                         }
                     }
                 }
             }
-            Err(e) => { return Err(map_net_err(e)) }
+            Err(e) => {
+                if is_reused && raw.len() == 0usize && !have_head && e != IoError.TimedOut && e != IoError.PermissionDenied {
+                    return PoolReadOutcome.StaleZero
+                }
+                return PoolReadOutcome.Failed(map_net_err(e))
+            }
         }
     }
 }
 
+fn outcome_to_result(take o: PoolReadOutcome) -> Result<RawHttpBinaryResponse, HttpError> {
+    match o {
+        PoolReadOutcome.Ready(r) => Ok(r),
+        PoolReadOutcome.StaleZero => Err(HttpError.Malformed),
+        PoolReadOutcome.Failed(e) => Err(e),
+    }
+}
+
+fn connect_deadline_ns(dns_timeout_ms: u64, connect_timeout_ms: u64) -> u64 uses { Clock } {
+    let eff_ms = effective_connect_timeout_ms(dns_timeout_ms, connect_timeout_ms)
+    if eff_ms == 0u64 { 18446744073709551615u64 } else { deadline_after_ms_sat(eff_ms) }
+}
+
+fn tls_handshake_timeout_ms(dns_timeout_ms: u64, connect_timeout_ms: u64) -> u32 {
+    let ms = if connect_timeout_ms == 0u64 {
+        effective_connect_timeout_ms(dns_timeout_ms, connect_timeout_ms)
+    } else {
+        connect_timeout_ms
+    }
+    if ms > 4294967295u64 { 4294967295u32 } else { ms.to_u32() }
+}
+
+fn max_raw_bytes(max_header_bytes: u32, max_body_bytes: u32) -> usize {
+    max_header_bytes.to_usize() + max_body_bytes.to_usize() + (max_body_bytes.to_usize() / 16usize) + 4096usize
+}
+
+fn connect_plain_stream(u: ParsedUrl, dns_timeout_ms: u64, connect_timeout_ms: u64) -> Result<TcpStream, HttpError> uses { Net, Clock } {
+    let conn_dl = connect_deadline_ns(dns_timeout_ms, connect_timeout_ms)
+    match Net.tcp_connect_host(u.host.as_str(), u.port, conn_dl) {
+        Ok(s) => Ok(s),
+        Err(e) => Err(map_net_err(e)),
+    }
+}
+
 fn request_plain_raw(
-    u: ParsedUrl, wire: [u8], connect_timeout_ms: u64, read_timeout_ms: u64, write_timeout_ms: u64, max_headers: u32, max_header_bytes: u32, max_body_bytes: u32, is_head: bool,
+    u: ParsedUrl, wire: [u8], dns_timeout_ms: u64, connect_timeout_ms: u64, read_timeout_ms: u64, write_timeout_ms: u64, max_headers: u32, max_header_bytes: u32, max_body_bytes: u32, is_head: bool,
 ) -> Result<RawHttpBinaryResponse, HttpError> uses { Net, Http, Clock } {
-    let conn_dl = if connect_timeout_ms == 0u64 { 18446744073709551615u64 } else { Clock.deadline_after_ns(connect_timeout_ms * 1000000u64) }
-    let mut stream = match Net.tcp_connect_host(u.host.as_str(), u.port, conn_dl) { Ok(s) => s, Err(e) => { return Err(map_net_err(e)) } }
-    let write_dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
+    let mut stream = connect_plain_stream(u, dns_timeout_ms, connect_timeout_ms)?
+    let write_dl = deadline_after_ms_sat(write_timeout_ms)
     let out = match write_all_tcp(mut stream, wire, write_dl) {
         Ok(_) => {
-            let read_dl = Clock.deadline_after_ns(read_timeout_ms * 1000000u64)
-            let max_raw = max_header_bytes.to_usize() + max_body_bytes.to_usize() + (max_body_bytes.to_usize() / 16usize) + 4096usize
-            read_plain_response(mut stream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw, is_head)
+            let read_dl = deadline_after_ms_sat(read_timeout_ms)
+            let max_raw = max_raw_bytes(max_header_bytes, max_body_bytes)
+            outcome_to_result(read_plain_response_outcome(mut stream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw, is_head, false))
         }
         Err(e) => Err(e),
     }
@@ -1258,9 +1429,9 @@ fn request_plain_raw(
     out
 }
 
-fn read_tls_response(
-    mut tstream: TlsStream, max_headers: u32, max_header_bytes: u32, max_body_bytes: u32, read_dl: u64, max_raw: usize, is_head: bool,
-) -> Result<RawHttpBinaryResponse, HttpError> uses { Http, Tls, Clock } {
+fn read_tls_response_outcome(
+    mut tstream: TlsStream, max_headers: u32, max_header_bytes: u32, max_body_bytes: u32, read_dl: u64, max_raw: usize, is_head: bool, is_reused: bool,
+) -> PoolReadOutcome uses { Http, Tls, Clock } {
     let mut raw: Vec<u8> = Vec.new()
     let mut chunk = [0u8; 8192]
     let mut head_end = 0usize
@@ -1270,55 +1441,94 @@ fn read_tls_response(
     let mut interim_seen = 0u32
     loop {
         if have_head && http_body_ready(raw.as_slice(), head_end, meta, max_body_bytes, true, is_head) {
-            let (done, next_raw, skipped_1xx) = try_consume_response(take raw, head_end, meta, max_headers, max_header_bytes, max_body_bytes, is_head, false)?
-            raw = next_raw
-            match done {
-                Some(resp) => { return Ok(resp) }
-                None => if skipped_1xx {
-                    interim_seen = interim_seen + 1u32
-                    if interim_seen > 8u32 { return Err(HttpError.Malformed) }
-                    have_head = false; head_end = 0usize; scan_from = 0usize
-                    match find_crlf_crlf(raw.as_slice(), 0usize) {
-                        Some(he) => { head_end = he; meta = scan_head_meta(raw.as_slice(), he); have_head = true }
-                        None => { scan_from = if raw.len() > 3usize { raw.len() - 3usize } else { 0usize } }
+            match try_consume_response(take raw, head_end, meta, max_headers, max_header_bytes, max_body_bytes, is_head, false) {
+                Ok((done, next_raw, skipped_1xx)) => {
+                    raw = next_raw
+                    match done {
+                        Some(resp) => { return PoolReadOutcome.Ready(resp) }
+                        None => if skipped_1xx {
+                            interim_seen = interim_seen + 1u32
+                            if interim_seen > 8u32 { return PoolReadOutcome.Failed(HttpError.Malformed) }
+                            have_head = false; head_end = 0usize; scan_from = 0usize
+                            match find_crlf_crlf(raw.as_slice(), 0usize) {
+                                Some(he) => { head_end = he; meta = scan_head_meta(raw.as_slice(), he); have_head = true }
+                                None => { scan_from = if raw.len() > 3usize { raw.len() - 3usize } else { 0usize } }
+                            }
+                            continue
+                        },
                     }
-                    continue
-                },
+                }
+                Err(e) => { return PoolReadOutcome.Failed(e) }
             }
         }
-        let rms = remaining_ms(read_dl)?
+        let rms = match remaining_ms(read_dl) {
+            Ok(v) => v,
+            Err(e) => { return PoolReadOutcome.Failed(e) }
+        }
         let _ = tstream.set_timeout(rms, rms)
         match tstream.read(chunk.as_slice()) {
             Ok(0usize) => {
-                if !have_head { return Err(HttpError.Malformed) }
-                let (done, _, _) = try_consume_response(take raw, head_end, meta, max_headers, max_header_bytes, max_body_bytes, is_head, true)?
-                return match done { Some(r) => Ok(r), None => Err(HttpError.Malformed) }
+                if !have_head {
+                    return if raw.len() == 0usize { PoolReadOutcome.StaleZero } else { PoolReadOutcome.Failed(HttpError.Malformed) }
+                }
+                return match try_consume_response(take raw, head_end, meta, max_headers, max_header_bytes, max_body_bytes, is_head, true) {
+                    Ok((Some(r), _, _)) => PoolReadOutcome.Ready(r),
+                    Ok((None, _, _)) => PoolReadOutcome.Failed(HttpError.Malformed),
+                    Err(e) => PoolReadOutcome.Failed(e),
+                }
             }
             Ok(n) => {
                 let mut i = 0usize
                 while i < n { raw.push(chunk[i]); i = i + 1usize }
-                if raw.len() > max_raw { return Err(HttpError.BodyLimit) }
+                if raw.len() > max_raw { return PoolReadOutcome.Failed(HttpError.BodyLimit) }
                 if !have_head {
                     match find_crlf_crlf(raw.as_slice(), scan_from) {
                         Some(he) => {
-                            if he > max_header_bytes.to_usize() { return Err(HttpError.HeaderLimit) }
+                            if he > max_header_bytes.to_usize() { return PoolReadOutcome.Failed(HttpError.HeaderLimit) }
                             head_end = he; meta = scan_head_meta(raw.as_slice(), he); have_head = true
                         }
                         None => {
-                            if raw.len() > max_header_bytes.to_usize() + 4usize { return Err(HttpError.HeaderLimit) }
+                            if raw.len() > max_header_bytes.to_usize() + 4usize { return PoolReadOutcome.Failed(HttpError.HeaderLimit) }
                             scan_from = if raw.len() > 3usize { raw.len() - 3usize } else { 0usize }
                         }
                     }
                 }
             }
-            Err(code) => { if code == TLS_ERR_TIMEOUT { return Err(HttpError.Timeout) }; return Err(HttpError.IoError(code)) }
+            Err(code) => {
+                if code == TLS_ERR_TIMEOUT { return PoolReadOutcome.Failed(HttpError.Timeout) }
+                if is_reused && raw.len() == 0usize && !have_head { return PoolReadOutcome.StaleZero }
+                return PoolReadOutcome.Failed(HttpError.IoError(code))
+            }
         }
     }
+}
+
+fn connect_tls_stream(u: ParsedUrl, dns_timeout_ms: u64, connect_timeout_ms: u64, ca_pem_path: str) -> Result<TlsStream, HttpError> uses { Net, Tls, Clock } {
+    let raw_stream = connect_plain_stream(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, dns_timeout_ms, connect_timeout_ms)?
+    let use_sys = ca_pem_path.len() == 0usize
+    let ctx = match Tls.client_ctx(ca_pem_path, use_sys, 0x0303u32, "http/1.1") {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = raw_stream.close()
+            return Err(HttpError.TlsVerifyFailed)
+        }
+    }
+    let tls_ms = tls_handshake_timeout_ms(dns_timeout_ms, connect_timeout_ms)
+    let tstream = match ctx.connect(take raw_stream, u.host.as_str(), tls_ms) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = ctx.free()
+            return Err(HttpError.TlsVerifyFailed)
+        }
+    }
+    let _ = ctx.free()
+    Ok(tstream)
 }
 
 fn request_tls_raw(
     u: ParsedUrl,
     wire: [u8],
+    dns_timeout_ms: u64,
     connect_timeout_ms: u64,
     read_timeout_ms: u64,
     write_timeout_ms: u64,
@@ -1328,37 +1538,13 @@ fn request_tls_raw(
     ca_pem_path: str,
     is_head: bool,
 ) -> Result<RawHttpBinaryResponse, HttpError> uses { Net, Http, Tls, Clock } {
-    let conn_dl = if connect_timeout_ms == 0u64 {
-        18446744073709551615u64
-    } else {
-        Clock.deadline_after_ns(connect_timeout_ms * 1000000u64)
-    }
-    let raw_stream = match Net.tcp_connect_host(u.host.as_str(), u.port, conn_dl) {
-        Ok(s) => s,
-        Err(e) => { return Err(map_net_err(e)) }
-    }
-    let use_sys = ca_pem_path.len() == 0usize
-    let ctx = match Tls.client_ctx(ca_pem_path, use_sys, 0x0303u32, "http/1.1") {
-        Ok(c) => c,
-        Err(_) => {
-            let _ = raw_stream.close()
-            return Err(HttpError.TlsVerifyFailed)
-        }
-    }
-    let mut tstream = match ctx.connect(take raw_stream, u.host.as_str(), connect_timeout_ms.to_u32()) {
-        Ok(s) => s,
-        Err(_) => {
-            let _ = ctx.free()
-            return Err(HttpError.TlsVerifyFailed)
-        }
-    }
-    let _ = ctx.free()
-    let write_dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
+    let mut tstream = connect_tls_stream(u, dns_timeout_ms, connect_timeout_ms, ca_pem_path)?
+    let write_dl = deadline_after_ms_sat(write_timeout_ms)
     let out = match write_all_tls(mut tstream, wire, write_dl) {
         Ok(_) => {
-            let read_dl = Clock.deadline_after_ns(read_timeout_ms * 1000000u64)
-            let max_raw = max_header_bytes.to_usize() + max_body_bytes.to_usize() + (max_body_bytes.to_usize() / 16usize) + 4096usize
-            read_tls_response(mut tstream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw, is_head)
+            let read_dl = deadline_after_ms_sat(read_timeout_ms)
+            let max_raw = max_raw_bytes(max_header_bytes, max_body_bytes)
+            outcome_to_result(read_tls_response_outcome(mut tstream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw, is_head, false))
         }
         Err(e) => Err(e),
     }
@@ -1395,7 +1581,7 @@ pub fn request_bytes(
             port: cur_url.port,
             path: cur_url.path.clone(),
         }
-        let wire = build_http_request_bytes(cur_method.as_str(), req_u, cur_ct.as_str(), cur_body.as_slice(), cur_headers.as_str())?
+        let wire = build_http_request_bytes(cur_method.as_str(), req_u, cur_ct.as_str(), cur_body.as_slice(), cur_headers.as_str(), false)?
         let hop_u = ParsedUrl {
             is_https: cur_url.is_https,
             host: cur_url.host.clone(),
@@ -1406,6 +1592,7 @@ pub fn request_bytes(
             request_tls_raw(
                 hop_u,
                 wire.as_slice(),
+                opts.dns_timeout_ms,
                 opts.connect_timeout_ms,
                 opts.read_timeout_ms,
                 opts.write_timeout_ms,
@@ -1419,6 +1606,7 @@ pub fn request_bytes(
             request_plain_raw(
                 hop_u,
                 wire.as_slice(),
+                opts.dns_timeout_ms,
                 opts.connect_timeout_ms,
                 opts.read_timeout_ms,
                 opts.write_timeout_ms,
@@ -1498,7 +1686,7 @@ pub fn head(url: str) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls
 
 pub fn get_with(url: str, opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
     let page = get_bytes_with(url, opts)?
-    raw_binary_to_text(RawHttpBinaryResponse { page, location: String.new() })
+    raw_binary_to_text(RawHttpBinaryResponse { page, location: String.new(), trailing_clean: true })
 }
 
 pub fn get(url: str) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
@@ -1507,11 +1695,746 @@ pub fn get(url: str) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock
 
 pub fn post_with(url: str, content_type: str, body: str, opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
     let page = post_bytes_with(url, content_type, body.as_bytes(), opts)?
-    raw_binary_to_text(RawHttpBinaryResponse { page, location: String.new() })
+    raw_binary_to_text(RawHttpBinaryResponse { page, location: String.new(), trailing_clean: true })
 }
 
 pub fn post(url: str, content_type: str, body: str) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
     post_with(url, content_type, body, default_client_options())
+}
+
+// --- Streaming request body iterator & keep-alive connection pool ---
+
+/// Pull-based byte-chunk iterator for streaming HTTP/1.1 chunked request bodies.
+/// Returning `Some` with an empty chunk is skipped; returning `None` ends the body.
+pub trait ByteChunkIter {
+    fn next_chunk(mut self) -> Option<Vec<u8>>
+}
+
+/// Fixed-size chunk iterator slicing an owned `Vec<u8>`.
+pub struct VecChunkIter {
+    data: Vec<u8>,
+    pos: usize,
+    chunk_size: usize,
+}
+
+impl VecChunkIter {
+    pub fn new(take data: Vec<u8>, chunk_size: usize) -> VecChunkIter {
+        let step = if chunk_size == 0usize { 16384usize } else { chunk_size }
+        VecChunkIter { data, pos: 0usize, chunk_size: step }
+    }
+}
+
+impl ByteChunkIter for VecChunkIter {
+    fn next_chunk(mut self) -> Option<Vec<u8>> {
+        if self.pos >= self.data.len() { return None }
+        let avail = self.data.len() - self.pos
+        let n = if avail < self.chunk_size { avail } else { self.chunk_size }
+        let mut chunk: Vec<u8> = Vec.with_capacity(n)
+        let mut i = 0usize
+        while i < n {
+            chunk.push(self.data[self.pos + i])
+            i = i + 1usize
+        }
+        self.pos = self.pos + n
+        Some(chunk)
+    }
+}
+
+fn stream_body_tcp<I: ByteChunkIter>(
+    mut stream: TcpStream,
+    mut chunks: I,
+    max_body_bytes: u32,
+    write_timeout_ms: u64,
+) -> Result<(), HttpError> uses { Net, Clock } {
+    let limit = max_body_bytes.to_usize()
+    let mut sent = 0usize
+    loop {
+        match chunks.next_chunk() {
+            Some(chunk) => {
+                if chunk.len() == 0usize { continue }
+                if chunk.len() > limit - sent { return Err(HttpError.BodyLimit) }
+                let frame = encode_chunk_frame(chunk.as_slice())
+                let dl = deadline_after_ms_sat(write_timeout_ms)
+                write_all_tcp(mut stream, frame.as_slice(), dl)?
+                sent = sent + chunk.len()
+            }
+            None => {
+                let dl = deadline_after_ms_sat(write_timeout_ms)
+                return write_all_tcp(mut stream, "0\r\n\r\n".as_bytes(), dl)
+            }
+        }
+    }
+}
+
+fn stream_body_tls<I: ByteChunkIter>(
+    mut tstream: TlsStream,
+    mut chunks: I,
+    max_body_bytes: u32,
+    write_timeout_ms: u64,
+) -> Result<(), HttpError> uses { Tls, Clock } {
+    let limit = max_body_bytes.to_usize()
+    let mut sent = 0usize
+    loop {
+        match chunks.next_chunk() {
+            Some(chunk) => {
+                if chunk.len() == 0usize { continue }
+                if chunk.len() > limit - sent { return Err(HttpError.BodyLimit) }
+                let frame = encode_chunk_frame(chunk.as_slice())
+                let dl = deadline_after_ms_sat(write_timeout_ms)
+                write_all_tls(mut tstream, frame.as_slice(), dl)?
+                sent = sent + chunk.len()
+            }
+            None => {
+                let dl = deadline_after_ms_sat(write_timeout_ms)
+                return write_all_tls(mut tstream, "0\r\n\r\n".as_bytes(), dl)
+            }
+        }
+    }
+}
+
+fn lowercase_ascii_str(s: str) -> String {
+    let b = s.as_bytes()
+    let mut out = String.new()
+    let mut i = 0usize
+    while i < b.len() {
+        let _ = out.push_scalar(to_lower_ascii(b[i]).to_u32())
+        i = i + 1usize
+    }
+    out
+}
+
+fn origin_pool_key(is_https: bool, host: str, port: u32, ca_pem_path: str) -> String {
+    let mut key = String.from(if is_https { "https://" } else { "http://" })
+    let lh = lowercase_ascii_str(host)
+    key.push_str(lh.as_str())
+    key.push_str(":")
+    let ps = push_u64_dec(port.to_u64())
+    key.push_str(ps.as_str())
+    if is_https {
+        key.push_str("|")
+        key.push_str(ca_pem_path)
+    }
+    key
+}
+
+fn is_idempotent_method_str(method: str) -> bool {
+    method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "PUT" || method == "DELETE"
+}
+
+fn tcp_is_idle_healthy(mut stream: TcpStream) -> bool uses { Net } {
+    match stream.poll_ready(1u32, 0u64) {
+        Err(e) => e == IoError.TimedOut,
+        Ok(_) => false,
+    }
+}
+
+fn header_requests_close(eh: str) -> bool {
+    let b = eh.as_bytes()
+    let mut pos = 0usize
+    while pos < b.len() {
+        let mut end = pos
+        while end < b.len() && b[end] != 13u8 && b[end] != 10u8 { end = end + 1usize }
+        let mut col = pos
+        while col < end && b[col] != 58u8 { col = col + 1usize }
+        if hdr_eq_ci(b, pos, col, "connection".as_bytes()) {
+            let mut p = col + 1usize
+            while p <= end {
+                let mut q = p
+                while q < end && b[q] != 44u8 { q = q + 1usize }
+                let mut ts = p
+                let mut te = q
+                while ts < te && (b[ts] == 32u8 || b[ts] == 9u8) { ts = ts + 1usize }
+                while te > ts && (b[te - 1usize] == 32u8 || b[te - 1usize] == 9u8) { te = te - 1usize }
+                if hdr_eq_ci(b, ts, te, "close".as_bytes()) { return true }
+                if q == end { break }
+                p = q + 1usize
+            }
+        }
+        if end < b.len() && b[end] == 13u8 && end + 1usize < b.len() && b[end + 1usize] == 10u8 {
+            pos = end + 2usize
+        } else {
+            pos = end + 1usize
+        }
+    }
+    false
+}
+
+fn clone_client_options(opts: HttpClientOptions, take headers: String) -> HttpClientOptions {
+    HttpClientOptions {
+        dns_timeout_ms: opts.dns_timeout_ms,
+        connect_timeout_ms: opts.connect_timeout_ms,
+        read_timeout_ms: opts.read_timeout_ms,
+        write_timeout_ms: opts.write_timeout_ms,
+        max_headers: opts.max_headers,
+        max_header_bytes: opts.max_header_bytes,
+        max_body_bytes: opts.max_body_bytes,
+        ca_pem_path: opts.ca_pem_path.clone(),
+        headers,
+        follow_redirects: opts.follow_redirects,
+    }
+}
+
+/// Streams a chunked HTTP/1.1 request body directly from `chunks` without buffering the whole payload.
+pub fn request_stream<I: ByteChunkIter>(
+    method_in: str,
+    url: str,
+    content_type: str,
+    mut chunks: I,
+    opts: HttpClientOptions,
+) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+    let u = parse_url(url)?
+    let is_head = method_in == "HEAD"
+    let head = build_stream_request_head(method_in, ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: u.path.clone() }, content_type, opts.headers.as_str(), false)?
+    let max_raw = max_raw_bytes(opts.max_header_bytes, opts.max_body_bytes)
+    let raw_resp = if u.is_https {
+        let mut tstream = connect_tls_stream(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, opts.dns_timeout_ms, opts.connect_timeout_ms, opts.ca_pem_path.as_str())?
+        let write_dl = deadline_after_ms_sat(opts.write_timeout_ms)
+        let out = match write_all_tls(mut tstream, head.as_slice(), write_dl) {
+            Ok(_) => match stream_body_tls(mut tstream, mut chunks, opts.max_body_bytes, opts.write_timeout_ms) {
+                Ok(_) => {
+                    let read_dl = deadline_after_ms_sat(opts.read_timeout_ms)
+                    outcome_to_result(read_tls_response_outcome(mut tstream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head, false))
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+        let _ = tstream.close()
+        out?
+    } else {
+        let mut stream = connect_plain_stream(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, opts.dns_timeout_ms, opts.connect_timeout_ms)?
+        let write_dl = deadline_after_ms_sat(opts.write_timeout_ms)
+        let out = match write_all_tcp(mut stream, head.as_slice(), write_dl) {
+            Ok(_) => match stream_body_tcp(mut stream, mut chunks, opts.max_body_bytes, opts.write_timeout_ms) {
+                Ok(_) => {
+                    let read_dl = deadline_after_ms_sat(opts.read_timeout_ms)
+                    outcome_to_result(read_plain_response_outcome(mut stream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head, false))
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+        let _ = stream.close()
+        out?
+    }
+    let st = raw_resp.page.status
+    let is_redir = st == 301u32 || st == 302u32 || st == 303u32 || st == 307u32 || st == 308u32
+    if !opts.follow_redirects || !is_redir || raw_resp.location.len() == 0usize {
+        return Ok(raw_resp.page)
+    }
+    if !((st == 303u32 && method_in != "HEAD") || ((st == 301u32 || st == 302u32) && method_in == "POST")) {
+        return Err(HttpError.Malformed)
+    }
+    let next_url_str = resolve_redirect_url(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: u.path.clone() }, raw_resp.location.as_str())?
+    let next_u = parse_url(next_url_str.as_str())?
+    if u.is_https && !next_u.is_https { return Err(HttpError.Denied) }
+    let next_headers = if !same_origin(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, ParsedUrl { is_https: next_u.is_https, host: next_u.host.clone(), port: next_u.port, path: String.new() }) {
+        strip_sensitive_headers(opts.headers.as_str())
+    } else {
+        opts.headers.clone()
+    }
+    get_bytes_with(next_url_str.as_str(), clone_client_options(opts, next_headers))
+}
+
+pub fn post_stream<I: ByteChunkIter>(
+    url: str,
+    content_type: str,
+    mut chunks: I,
+    opts: HttpClientOptions,
+) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+    request_stream("POST", url, content_type, mut chunks, opts)
+}
+
+/// Bounded HTTP/1.1 keep-alive connection pool for plain TCP and TLS streams.
+/// TLS pool keys include `ca_pem_path` so sockets never cross trust domains.
+pub struct HttpConnPool {
+    opts: HttpPoolOptions,
+    tcp_keys: Vec<String>,
+    tcp_expires_ns: Vec<u64>,
+    tcp_conns: Vec<TcpStream>,
+    tls_keys: Vec<String>,
+    tls_expires_ns: Vec<u64>,
+    tls_conns: Vec<TlsStream>,
+}
+
+impl HttpConnPool {
+    pub fn new() -> HttpConnPool {
+        HttpConnPool.with_limits(default_pool_options())
+    }
+
+    pub fn with_limits(opts: HttpPoolOptions) -> HttpConnPool {
+        HttpConnPool {
+            opts,
+            tcp_keys: Vec.new(),
+            tcp_expires_ns: Vec.new(),
+            tcp_conns: Vec.new(),
+            tls_keys: Vec.new(),
+            tls_expires_ns: Vec.new(),
+            tls_conns: Vec.new(),
+        }
+    }
+
+    pub fn idle_len(self) -> usize {
+        self.tcp_conns.len() + self.tls_conns.len()
+    }
+
+    pub fn evict_expired(mut self) -> usize uses { Net, Tls, Clock } {
+        let now = Clock.now_ns()
+        let mut evicted = 0usize
+        let mut i = self.tcp_conns.len()
+        while i > 0usize {
+            i = i - 1usize
+            if now >= self.tcp_expires_ns[i] {
+                let _ = self.tcp_keys.swap_remove(i)
+                let _ = self.tcp_expires_ns.swap_remove(i)
+                match self.tcp_conns.swap_remove(i) {
+                    Some(s) => { let _ = s.close() }
+                    None => {}
+                }
+                evicted = evicted + 1usize
+            }
+        }
+        let mut j = self.tls_conns.len()
+        while j > 0usize {
+            j = j - 1usize
+            if now >= self.tls_expires_ns[j] {
+                let _ = self.tls_keys.swap_remove(j)
+                let _ = self.tls_expires_ns.swap_remove(j)
+                match self.tls_conns.swap_remove(j) {
+                    Some(s) => { let _ = s.close() }
+                    None => {}
+                }
+                evicted = evicted + 1usize
+            }
+        }
+        evicted
+    }
+
+    fn take_tcp(mut self, key: str) -> Option<TcpStream> uses { Net, Clock } {
+        let now = Clock.now_ns()
+        let mut i = self.tcp_conns.len()
+        while i > 0usize {
+            i = i - 1usize
+            if self.tcp_keys[i].as_str() == key {
+                let exp = self.tcp_expires_ns[i]
+                let _ = self.tcp_keys.swap_remove(i)
+                let _ = self.tcp_expires_ns.swap_remove(i)
+                match self.tcp_conns.swap_remove(i) {
+                    Some(mut s) => {
+                        if now < exp && tcp_is_idle_healthy(mut s) {
+                            return Some(s)
+                        }
+                        let _ = s.close()
+                    }
+                    None => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn take_tls(mut self, key: str) -> Option<TlsStream> uses { Tls, Clock } {
+        if !self.opts.enable_tls_pooling { return None }
+        let now = Clock.now_ns()
+        let mut i = self.tls_conns.len()
+        while i > 0usize {
+            i = i - 1usize
+            if self.tls_keys[i].as_str() == key {
+                let exp = self.tls_expires_ns[i]
+                let _ = self.tls_keys.swap_remove(i)
+                let _ = self.tls_expires_ns.swap_remove(i)
+                match self.tls_conns.swap_remove(i) {
+                    Some(s) => {
+                        if now < exp { return Some(s) }
+                        let _ = s.close()
+                    }
+                    None => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn put_tcp(mut self, key: str, take stream: TcpStream, reusable: bool) uses { Net, Tls, Clock } {
+        let mut s = stream
+        if !reusable || self.opts.max_idle == 0usize || self.opts.max_idle_per_host == 0usize || self.opts.idle_timeout_ms == 0u64 {
+            let _ = s.close()
+            return
+        }
+        let _ = self.evict_expired()
+        let mut per_host = 0usize
+        let mut ki = 0usize
+        while ki < self.tcp_keys.len() {
+            if self.tcp_keys[ki].as_str() == key { per_host = per_host + 1usize }
+            ki = ki + 1usize
+        }
+        if self.idle_len() >= self.opts.max_idle || per_host >= self.opts.max_idle_per_host || !tcp_is_idle_healthy(mut s) {
+            let _ = s.close()
+            return
+        }
+        let exp = deadline_after_ms_sat(self.opts.idle_timeout_ms)
+        self.tcp_keys.push(String.from(key))
+        self.tcp_expires_ns.push(exp)
+        self.tcp_conns.push(take s)
+    }
+
+    fn put_tls(mut self, key: str, take stream: TlsStream, reusable: bool) uses { Net, Tls, Clock } {
+        if !self.opts.enable_tls_pooling || !reusable || self.opts.max_idle == 0usize || self.opts.max_idle_per_host == 0usize || self.opts.idle_timeout_ms == 0u64 {
+            let _ = stream.close()
+            return
+        }
+        let _ = self.evict_expired()
+        let mut per_host = 0usize
+        let mut ki = 0usize
+        while ki < self.tls_keys.len() {
+            if self.tls_keys[ki].as_str() == key { per_host = per_host + 1usize }
+            ki = ki + 1usize
+        }
+        if self.idle_len() >= self.opts.max_idle || per_host >= self.opts.max_idle_per_host {
+            let _ = stream.close()
+            return
+        }
+        let exp = deadline_after_ms_sat(self.opts.idle_timeout_ms)
+        self.tls_keys.push(String.from(key))
+        self.tls_expires_ns.push(exp)
+        self.tls_conns.push(take stream)
+    }
+
+    pub fn close(take self) uses { Net, Tls } {
+        let HttpConnPool { opts: _, tcp_keys: _, tcp_expires_ns: _, tcp_conns, tls_keys: _, tls_expires_ns: _, tls_conns } = self
+        for s in tcp_conns { let _ = s.close() }
+        for s in tls_conns { let _ = s.close() }
+    }
+
+    fn exchange_plain(
+        mut self,
+        key: str,
+        u: ParsedUrl,
+        wire: [u8],
+        opts: HttpClientOptions,
+        is_head: bool,
+        can_retry: bool,
+        want_keep: bool,
+    ) -> Result<RawHttpBinaryResponse, HttpError> uses { Net, Http, Tls, Clock } {
+        let max_raw = max_raw_bytes(opts.max_header_bytes, opts.max_body_bytes)
+        let mut attempt = 0u32
+        loop {
+            let pooled = self.take_tcp(key)
+            let reused = pooled.is_some()
+            let mut stream = match pooled {
+                Some(s) => s,
+                None => connect_plain_stream(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, opts.dns_timeout_ms, opts.connect_timeout_ms)?,
+            }
+            let write_dl = deadline_after_ms_sat(opts.write_timeout_ms)
+            let write_res = write_all_tcp(mut stream, wire, write_dl)
+            match write_res {
+                Err(e) => {
+                    let _ = stream.close()
+                    if reused && can_retry && attempt == 0u32 && e != HttpError.Timeout && e != HttpError.Denied {
+                        attempt = attempt + 1u32
+                        continue
+                    }
+                    return Err(e)
+                }
+                Ok(_) => {}
+            }
+            let read_dl = deadline_after_ms_sat(opts.read_timeout_ms)
+            match read_plain_response_outcome(mut stream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head, reused) {
+                PoolReadOutcome.Ready(resp) => {
+                    self.put_tcp(key, take stream, want_keep && resp.page.status != 101u32 && resp.page.keep_alive && resp.trailing_clean)
+                    return Ok(resp)
+                }
+                PoolReadOutcome.StaleZero => {
+                    let _ = stream.close()
+                    if reused && can_retry && attempt == 0u32 {
+                        attempt = attempt + 1u32
+                        continue
+                    }
+                    return Err(HttpError.Malformed)
+                }
+                PoolReadOutcome.Failed(e) => {
+                    let _ = stream.close()
+                    return Err(e)
+                }
+            }
+        }
+    }
+
+    fn exchange_tls(
+        mut self,
+        key: str,
+        u: ParsedUrl,
+        wire: [u8],
+        opts: HttpClientOptions,
+        ca_pem_path: str,
+        is_head: bool,
+        can_retry: bool,
+        want_keep: bool,
+    ) -> Result<RawHttpBinaryResponse, HttpError> uses { Net, Http, Tls, Clock } {
+        let max_raw = max_raw_bytes(opts.max_header_bytes, opts.max_body_bytes)
+        let mut attempt = 0u32
+        loop {
+            let pooled = self.take_tls(key)
+            let reused = pooled.is_some()
+            let mut tstream = match pooled {
+                Some(s) => s,
+                None => connect_tls_stream(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, opts.dns_timeout_ms, opts.connect_timeout_ms, ca_pem_path)?,
+            }
+            let write_dl = deadline_after_ms_sat(opts.write_timeout_ms)
+            match write_all_tls(mut tstream, wire, write_dl) {
+                Err(e) => {
+                    let _ = tstream.close()
+                    if reused && can_retry && attempt == 0u32 && e != HttpError.Timeout && e != HttpError.Denied {
+                        attempt = attempt + 1u32
+                        continue
+                    }
+                    return Err(e)
+                }
+                Ok(_) => {}
+            }
+            let read_dl = deadline_after_ms_sat(opts.read_timeout_ms)
+            match read_tls_response_outcome(mut tstream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head, reused) {
+                PoolReadOutcome.Ready(resp) => {
+                    self.put_tls(key, take tstream, want_keep && resp.page.status != 101u32 && resp.page.keep_alive && resp.trailing_clean)
+                    return Ok(resp)
+                }
+                PoolReadOutcome.StaleZero => {
+                    let _ = tstream.close()
+                    if reused && can_retry && attempt == 0u32 {
+                        attempt = attempt + 1u32
+                        continue
+                    }
+                    return Err(HttpError.Malformed)
+                }
+                PoolReadOutcome.Failed(e) => {
+                    let _ = tstream.close()
+                    return Err(e)
+                }
+            }
+        }
+    }
+
+    pub fn request_bytes(
+        mut self,
+        method_in: str,
+        url: str,
+        content_type: str,
+        body: [u8],
+        opts: HttpClientOptions,
+    ) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+        let mut cur_method = String.from(method_in)
+        let mut cur_ct = String.from(content_type)
+        let mut cur_body = copy_vec_u8(body)
+        let mut cur_headers = String.from(opts.headers.as_str())
+        let ca_pem = String.from(opts.ca_pem_path.as_str())
+        let mut cur_url = parse_url(url)?
+        let mut hops = 0u32
+        loop {
+            let is_head = cur_method.as_str() == "HEAD"
+            let want_keep = !header_requests_close(cur_headers.as_str())
+            let can_retry = is_idempotent_method_str(cur_method.as_str())
+            let wire = build_http_request_bytes(cur_method.as_str(), ParsedUrl { is_https: cur_url.is_https, host: cur_url.host.clone(), port: cur_url.port, path: cur_url.path.clone() }, cur_ct.as_str(), cur_body.as_slice(), cur_headers.as_str(), want_keep)?
+            let key = origin_pool_key(cur_url.is_https, cur_url.host.as_str(), cur_url.port, ca_pem.as_str())
+            let hop_opts = clone_client_options(opts, cur_headers.clone())
+            let resp = if cur_url.is_https {
+                self.exchange_tls(key.as_str(), ParsedUrl { is_https: cur_url.is_https, host: cur_url.host.clone(), port: cur_url.port, path: cur_url.path.clone() }, wire.as_slice(), hop_opts, ca_pem.as_str(), is_head, can_retry, want_keep)?
+            } else {
+                self.exchange_plain(key.as_str(), ParsedUrl { is_https: cur_url.is_https, host: cur_url.host.clone(), port: cur_url.port, path: cur_url.path.clone() }, wire.as_slice(), hop_opts, is_head, can_retry, want_keep)?
+            }
+            let st = resp.page.status
+            let is_redir = st == 301u32 || st == 302u32 || st == 303u32 || st == 307u32 || st == 308u32
+            if !opts.follow_redirects || !is_redir || resp.location.len() == 0usize {
+                return Ok(resp.page)
+            }
+            if hops >= 10u32 { return Err(HttpError.Malformed) }
+            hops = hops + 1u32
+            let next_url_str = resolve_redirect_url(ParsedUrl { is_https: cur_url.is_https, host: cur_url.host.clone(), port: cur_url.port, path: cur_url.path.clone() }, resp.location.as_str())?
+            let next_u = parse_url(next_url_str.as_str())?
+            if cur_url.is_https && !next_u.is_https { return Err(HttpError.Denied) }
+            if !same_origin(ParsedUrl { is_https: cur_url.is_https, host: cur_url.host.clone(), port: cur_url.port, path: String.new() }, ParsedUrl { is_https: next_u.is_https, host: next_u.host.clone(), port: next_u.port, path: String.new() }) {
+                cur_headers = strip_sensitive_headers(cur_headers.as_str())
+            }
+            if (st == 303u32 && cur_method.as_str() != "HEAD") || ((st == 301u32 || st == 302u32) && cur_method.as_str() == "POST") {
+                cur_method = String.from("GET")
+                cur_ct = String.new()
+                cur_body = Vec.new()
+            }
+            cur_url = next_u
+        }
+    }
+
+    pub fn get_bytes(mut self, url: str, opts: HttpClientOptions) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+        self.request_bytes("GET", url, "", "".as_bytes(), opts)
+    }
+
+    pub fn post_bytes(mut self, url: str, content_type: str, body: [u8], opts: HttpClientOptions) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+        self.request_bytes("POST", url, content_type, body, opts)
+    }
+
+    pub fn head(mut self, url: str, opts: HttpClientOptions) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+        self.request_bytes("HEAD", url, "", "".as_bytes(), opts)
+    }
+
+    pub fn get(mut self, url: str, opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
+        let page = self.get_bytes(url, opts)?
+        raw_binary_to_text(RawHttpBinaryResponse { page, location: String.new(), trailing_clean: true })
+    }
+
+    pub fn post(mut self, url: str, content_type: str, body: str, opts: HttpClientOptions) -> Result<HttpPage, HttpError> uses { Net, Http, Tls, Clock } {
+        let page = self.post_bytes(url, content_type, body.as_bytes(), opts)?
+        raw_binary_to_text(RawHttpBinaryResponse { page, location: String.new(), trailing_clean: true })
+    }
+
+    pub fn request_stream<I: ByteChunkIter>(
+        mut self,
+        method_in: str,
+        url: str,
+        content_type: str,
+        mut chunks: I,
+        opts: HttpClientOptions,
+    ) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+        let u = parse_url(url)?
+        let is_head = method_in == "HEAD"
+        let want_keep = !header_requests_close(opts.headers.as_str())
+        let head = build_stream_request_head(method_in, ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: u.path.clone() }, content_type, opts.headers.as_str(), want_keep)?
+        let key = origin_pool_key(u.is_https, u.host.as_str(), u.port, opts.ca_pem_path.as_str())
+        let max_raw = max_raw_bytes(opts.max_header_bytes, opts.max_body_bytes)
+        let raw_resp = if u.is_https {
+            let mut reused_tls = false
+            let mut tstream = match self.take_tls(key.as_str()) {
+                Some(s) => { reused_tls = true; s }
+                None => connect_tls_stream(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, opts.dns_timeout_ms, opts.connect_timeout_ms, opts.ca_pem_path.as_str())?,
+            }
+            let write_dl = deadline_after_ms_sat(opts.write_timeout_ms)
+            match write_all_tls(mut tstream, head.as_slice(), write_dl) {
+                Err(e) => { let _ = tstream.close(); return Err(e) }
+                Ok(_) => {}
+            }
+            match stream_body_tls(mut tstream, mut chunks, opts.max_body_bytes, opts.write_timeout_ms) {
+                Err(e) => { let _ = tstream.close(); return Err(e) }
+                Ok(_) => {}
+            }
+            let read_dl = deadline_after_ms_sat(opts.read_timeout_ms)
+            match read_tls_response_outcome(mut tstream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head, reused_tls) {
+                PoolReadOutcome.Ready(r) => {
+                    self.put_tls(key.as_str(), take tstream, want_keep && r.page.status != 101u32 && r.page.keep_alive && r.trailing_clean)
+                    r
+                }
+                PoolReadOutcome.StaleZero => { let _ = tstream.close(); return Err(HttpError.Malformed) }
+                PoolReadOutcome.Failed(e) => { let _ = tstream.close(); return Err(e) }
+            }
+        } else {
+            let mut reused_tcp = false
+            let mut stream = match self.take_tcp(key.as_str()) {
+                Some(s) => { reused_tcp = true; s }
+                None => connect_plain_stream(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, opts.dns_timeout_ms, opts.connect_timeout_ms)?,
+            }
+            let write_dl = deadline_after_ms_sat(opts.write_timeout_ms)
+            match write_all_tcp(mut stream, head.as_slice(), write_dl) {
+                Err(e) => { let _ = stream.close(); return Err(e) }
+                Ok(_) => {}
+            }
+            match stream_body_tcp(mut stream, mut chunks, opts.max_body_bytes, opts.write_timeout_ms) {
+                Err(e) => { let _ = stream.close(); return Err(e) }
+                Ok(_) => {}
+            }
+            let read_dl = deadline_after_ms_sat(opts.read_timeout_ms)
+            match read_plain_response_outcome(mut stream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head, reused_tcp) {
+                PoolReadOutcome.Ready(r) => {
+                    self.put_tcp(key.as_str(), take stream, want_keep && r.page.status != 101u32 && r.page.keep_alive && r.trailing_clean)
+                    r
+                }
+                PoolReadOutcome.StaleZero => { let _ = stream.close(); return Err(HttpError.Malformed) }
+                PoolReadOutcome.Failed(e) => { let _ = stream.close(); return Err(e) }
+            }
+        }
+        let st = raw_resp.page.status
+        let is_redir = st == 301u32 || st == 302u32 || st == 303u32 || st == 307u32 || st == 308u32
+        if !opts.follow_redirects || !is_redir || raw_resp.location.len() == 0usize {
+            return Ok(raw_resp.page)
+        }
+        if !((st == 303u32 && method_in != "HEAD") || ((st == 301u32 || st == 302u32) && method_in == "POST")) {
+            return Err(HttpError.Malformed)
+        }
+        let next_url_str = resolve_redirect_url(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: u.path.clone() }, raw_resp.location.as_str())?
+        let next_u = parse_url(next_url_str.as_str())?
+        if u.is_https && !next_u.is_https { return Err(HttpError.Denied) }
+        let next_headers = if !same_origin(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, ParsedUrl { is_https: next_u.is_https, host: next_u.host.clone(), port: next_u.port, path: String.new() }) {
+            strip_sensitive_headers(opts.headers.as_str())
+        } else {
+            opts.headers.clone()
+        }
+        self.get_bytes(next_url_str.as_str(), clone_client_options(opts, next_headers))
+    }
+
+    pub fn post_stream<I: ByteChunkIter>(
+        mut self,
+        url: str,
+        content_type: str,
+        mut chunks: I,
+        opts: HttpClientOptions,
+    ) -> Result<HttpBinaryPage, HttpError> uses { Net, Http, Tls, Clock } {
+        self.request_stream("POST", url, content_type, mut chunks, opts)
+    }
+}
+
+test "dns deadline pool key isolation and streaming chunk iterator" {
+    assert effective_connect_timeout_ms(250u64, 1000u64) == 250u64
+    assert effective_connect_timeout_ms(2000u64, 500u64) == 500u64
+    assert effective_connect_timeout_ms(0u64, 500u64) == 500u64
+    assert effective_connect_timeout_ms(300u64, 0u64) == 300u64
+    let d = default_client_options()
+    assert d.dns_timeout_ms == 5000u64
+
+    let k1 = origin_pool_key(false, "Example.COM", 8080u32, "")
+    let k2 = origin_pool_key(false, "example.com", 8080u32, "")
+    assert k1.as_str() == k2.as_str()
+    let kt1 = origin_pool_key(true, "example.com", 443u32, "/a/ca.pem")
+    let kt2 = origin_pool_key(true, "example.com", 443u32, "/b/ca.pem")
+    assert kt1.as_str() != kt2.as_str()
+
+    assert header_requests_close("Connection: keep-alive, close\r\n")
+    assert !header_requests_close("Connection: keep-alive\r\n")
+
+    let frame = encode_chunk_frame("hello world".as_bytes())
+    assert starts_with_bytes(frame.as_slice(), "b\r\nhello world\r\n".as_bytes())
+    assert frame.len() == 16usize
+
+    let mut it = VecChunkIter.new(copy_vec_u8("abcdefg".as_bytes()), 3usize)
+    let mut joined: Vec<u8> = Vec.new()
+    let mut parts = 0usize
+    loop {
+        match it.next_chunk() {
+            Some(c) => {
+                parts = parts + 1usize
+                let mut i = 0usize
+                while i < c.len() { joined.push(c[i]); i = i + 1usize }
+            }
+            None => { break }
+        }
+    }
+    assert parts == 3usize
+    assert starts_with_bytes(joined.as_slice(), "abcdefg".as_bytes()) && joined.len() == 7usize
+
+    let u = match parse_url("http://127.0.0.1:8080/upload") { Ok(x) => x, Err(_) => { assert false; return } }
+    match build_stream_request_head("POST", u, "text/plain", "Content-Length: 5\r\n", true) {
+        Err(.Malformed) => { assert true }
+        _ => { assert false }
+    }
+    let u2 = match parse_url("http://127.0.0.1:8080/upload") { Ok(x) => x, Err(_) => { assert false; return } }
+    match build_stream_request_head("POST", u2, "text/plain", "", true) {
+        Ok(h) => {
+            assert starts_with_bytes(h.as_slice(), "POST /upload HTTP/1.1\r\n".as_bytes())
+        }
+        Err(_) => { assert false }
+    }
+
+    let po = default_pool_options()
+    assert po.max_idle == 32usize && po.max_idle_per_host == 8usize && po.idle_timeout_ms == 30000u64 && !po.enable_tls_pooling
+    assert ms_to_ns_sat(0u64) == 0u64
+    assert ms_to_ns_sat(5u64) == 5000000u64
+    assert ms_to_ns_sat(18446744073709u64) == 18446744073709551615u64
+    assert ms_to_ns_sat(18446744073709551615u64) == 18446744073709551615u64
 }
 
 fn drain_prefix(buf: Vec<u8>, consumed: usize) -> Vec<u8> {
@@ -1533,18 +2456,53 @@ pub fn write_response_to_stream(
     keep_alive: bool,
     write_timeout_ms: u64,
 ) -> Result<(), HttpError> uses { Net, Http, Clock } {
-    let dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
-    match Http.encode_response(
-        resp.status,
-        status_reason_str(resp.status),
-        resp.content_type.as_str(),
-        resp.extra_headers.as_str(),
-        resp.body.as_slice(),
-        keep_alive,
-    ) {
-        Ok(wire) => write_all_tcp(mut stream, wire.as_slice(), dl),
-        Err(code) => Err(HttpError.IoError(code)),
+    if resp.status < 100u32 || resp.status > 599u32 { return Err(HttpError.Malformed) }
+    if !is_valid_header_value(resp.content_type.as_bytes()) { return Err(HttpError.Malformed) }
+    let extra = resp.extra_headers.as_str()
+    if !validate_extra_headers_str(extra) { return Err(HttpError.Malformed) }
+    if has_header_ci(extra, "content-length") || has_header_ci(extra, "transfer-encoding") {
+        return Err(HttpError.Malformed)
     }
+    let dl = deadline_after_ms_sat(write_timeout_ms)
+    let mut hdr = String.from("HTTP/1.1 ")
+    let st_s = push_u64_dec(resp.status.to_u64())
+    hdr.push_str(st_s.as_str())
+    hdr.push_str(" ")
+    hdr.push_str(status_reason_str(resp.status))
+    hdr.push_str("\r\n")
+    if resp.content_type.len() > 0usize {
+        hdr.push_str("Content-Type: ")
+        hdr.push_str(resp.content_type.as_str())
+        hdr.push_str("\r\n")
+    }
+    if extra.len() > 0usize {
+        hdr.push_str(extra)
+        let eb = extra.as_bytes()
+        if eb[eb.len() - 1usize] != 10u8 { hdr.push_str("\r\n") }
+    }
+    hdr.push_str("Content-Length: ")
+    let cl_s = push_u64_dec(resp.body.len().to_u64())
+    hdr.push_str(cl_s.as_str())
+    hdr.push_str("\r\n")
+    if !keep_alive && !has_header_ci(extra, "connection") {
+        hdr.push_str("Connection: close\r\n")
+    }
+    hdr.push_str("\r\n")
+    let hb = hdr.as_bytes()
+    let body = resp.body.as_slice()
+    if body.len() == 0usize {
+        return write_all_tcp(mut stream, hb, dl)
+    }
+    if body.len() <= 2048usize {
+        let mut combined: Vec<u8> = Vec.with_capacity(hb.len() + body.len())
+        let mut i = 0usize
+        while i < hb.len() { combined.push(hb[i]); i = i + 1usize }
+        let mut j = 0usize
+        while j < body.len() { combined.push(body[j]); j = j + 1usize }
+        return write_all_tcp(mut stream, combined.as_slice(), dl)
+    }
+    write_all_tcp(mut stream, hb, dl)?
+    write_all_tcp(mut stream, body, dl)
 }
 
 pub fn write_error_to_stream(mut stream: TcpStream, status: u32, write_timeout_ms: u64) uses { Net, Http, Clock } {
@@ -1601,9 +2559,9 @@ fn read_request_until(
 ) -> Result<(Option<HttpServerReq>, Vec<u8>), HttpError> uses { Net, Http, Clock } {
     let max_raw = opts.max_header_bytes.to_usize() + opts.max_body_bytes.to_usize() + (opts.max_body_bytes.to_usize() / 16usize) + 4096usize
     let mut dl = if first_req || leftover.len() > 0usize {
-        Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
+        deadline_after_ms_sat(opts.read_timeout_ms)
     } else {
-        Clock.deadline_after_ns(opts.idle_timeout_ms * 1000000u64)
+        deadline_after_ms_sat(opts.idle_timeout_ms)
     }
     // The initial wait is bounded too, but an idle connection has no
     // request to time out. Start its one upload budget on the first byte.
@@ -1641,7 +2599,7 @@ fn read_request_until(
                         write_error_to_stream(mut stream, 400u32, opts.write_timeout_ms)
                         return Err(HttpError.Malformed)
                     }
-                    let cont_dl = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+                    let cont_dl = deadline_after_ms_sat(opts.write_timeout_ms)
                     match write_all_tcp(mut stream, "HTTP/1.1 100 Continue\r\n\r\n".as_bytes(), cont_dl) {
                         Ok(_) => { sent_continue = true }
                         Err(e) => { return Err(e) }
@@ -1707,7 +2665,7 @@ fn read_request_until(
             }
             return Ok((None, Vec.new()))
         }
-        let mut chunk = [0u8; 4096]
+        let mut chunk = [0u8; 16384]
         let wake = match stopping {
             Some(signal) => {
                 if signal.load() { return Ok((None, Vec.new())) }
@@ -1725,7 +2683,7 @@ fn read_request_until(
             Ok(n) => {
                 if !started {
                     started = true
-                    dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
+                    dl = deadline_after_ms_sat(opts.read_timeout_ms)
                 }
                 let mut i = 0usize
                 while i < n {
@@ -1776,7 +2734,7 @@ fn run_connection<H: HttpHandler>(
     handler: H,
     stopping: AtomicBool,
 ) uses { Net, Http, Clock, Process } {
-    let mut buf: Vec<u8> = Vec.new()
+    let mut buf: Vec<u8> = Vec.with_capacity(4096usize)
     let mut first = true
     while !Process.shutdown_requested() {
         match read_request_until(mut stream, mut buf, opts, first, Some(stopping)) {
