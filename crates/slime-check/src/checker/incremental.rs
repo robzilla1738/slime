@@ -887,7 +887,7 @@ pub(crate) fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> 
             | Ty::TableStats | Ty::CapacityError | Ty::HistoryError | Ty::TapeError
             | Ty::CheckError | Ty::FmtError | Ty::IoError | Ty::DbError | Ty::FsMeta | Ty::SockAddr | Ty::BuiltinHandle(_) | Ty::ComptimeField | Ty::ComptimeVariant | Ty::ComptimeProj
             | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64
-            | Ty::TypeParam(..) | Ty::ConstVal(_) | Ty::Capability(_) | Ty::Never) => scalar.clone(),
+            | Ty::TypeParam(..) | Ty::ConstVal(_) | Ty::ConstExpr(_) | Ty::Capability(_) | Ty::Never) => scalar.clone(),
     })
 }
 

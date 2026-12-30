@@ -257,3 +257,105 @@ fn make(v: i32) -> impl ReadVal { One { v: v } }
 "#;
     assert_all_cpu_backends_i32("opaque_reverse_order", src, 15);
 }
+
+#[test]
+fn assoc_const_disambiguates_active_trait_bound_on_all_backends() {
+    let src = r#"
+trait Left { const N: i32 = 11i32 fn get_l(self) -> i32 }
+trait Right { const N: i32 = 22i32 fn get_r(self) -> i32 }
+@copy struct Both { v: i32 }
+impl Left for Both { fn get_l(self) -> i32 { self.v } }
+impl Right for Both { fn get_r(self) -> i32 { self.v } }
+fn read_left<T: Left>(x: T) -> i32 { T.N }
+fn read_right<T: Right>(x: T) -> i32 { T.N }
+@export
+pub fn main() -> i32 {
+    let b = Both { v: 1i32 }
+    read_left(b) * 100i32 + read_right(b)
+}
+"#;
+    assert_all_cpu_backends_i32("assoc_const_disambiguate", src, 1122);
+}
+
+#[test]
+fn box_dyn_and_default_trait_method_with_mut_self_run_on_all_backends() {
+    let src = r#"
+trait Counter {
+    fn bump(mut self, d: i32) -> i32
+    fn bump_twice(mut self, d: i32) -> i32 {
+        let a = self.bump(d)
+        let b = self.bump(d)
+        a + b
+    }
+}
+@copy struct Acc { v: i32 }
+impl Counter for Acc {
+    fn bump(mut self, d: i32) -> i32 {
+        self.v = self.v + d
+        self.v
+    }
+}
+fn call_erased(mut c: dyn Counter, d: i32) -> i32 {
+    c.bump(d) + c.bump_twice(d)
+}
+@export
+pub fn main() -> i32 {
+    let mut a = Acc { v: 0i32 }
+    let direct = a.bump_twice(2i32) // 2 + 4 = 6, v = 4
+    let mut b = Acc { v: 0i32 }
+    let erased = call_erased(mut b, 3i32) // 3 + (6 + 9) = 18
+    let mut bx: Box<dyn Counter> = Box.new(Acc { v: 10i32 })
+    let boxed = bx.bump(5i32) // 15
+    direct + erased + boxed
+}
+"#;
+    assert_all_cpu_backends_i32("mut_self_dyn_and_default", src, 6 + 18 + 15);
+}
+
+#[test]
+fn gpu_nested_generic_and_default_trait_method_compile_all_targets() {
+    let src = r#"
+trait Scale {
+    fn factor(self) -> f32
+    fn doubled_factor(self) -> f32 {
+        self.factor() * 2.0
+    }
+}
+@copy
+struct Gain {
+    k: f32,
+}
+impl Scale for Gain {
+    fn factor(self) -> f32 {
+        self.k
+    }
+}
+fn inner<T: Scale>(x: T, v: f32) -> f32 {
+    v * x.doubled_factor()
+}
+fn outer<U: Scale>(x: U, v: f32) -> f32 {
+    inner(x, v)
+}
+@gpu(compute)
+@workgroup_size(64)
+pub fn main(
+    @storage(read) input: gpu_buf<f32>,
+    @storage(read_write) output: gpu_buf<f32>,
+    @builtin(global_invocation_id) gid: vec3u,
+) {
+    let i = gid.x
+    let g = Gain { k: 3.0 }
+    output[i] = outer(g, input[i])
+}
+"#;
+    let (hir, check) = compile_source_for_target(src, PointerWidth::W64)
+        .unwrap_or_else(|d| panic!("gpu nested frontend failed: {d:?}"));
+    let gpu = lower_to_gpu("l04_gpu_nested_default", &hir, &check)
+        .unwrap_or_else(|d| panic!("lower_to_gpu nested failed: {d:?}"));
+    let bundle = compile_gpu_module(&gpu, &BackendLimits::default(), &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("compile_gpu_module nested failed: {e:?}"));
+    assert!(!bundle.shaders.wgsl.is_empty());
+    assert!(!bundle.shaders.spirv_words.is_empty());
+    assert!(!bundle.shaders.msl.is_empty());
+    assert!(!bundle.shaders.hlsl.is_empty());
+}

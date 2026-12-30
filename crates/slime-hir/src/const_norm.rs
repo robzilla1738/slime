@@ -277,7 +277,7 @@ pub fn normalize_const_len(expr: &ConstLenExpr) -> Result<ConstLenExpr, &'static
     // are allowed as long as they are valid linear combinations like `2 * N - N` or `N - 1`).
     if let Poly::Terms(ref terms) = poly {
         for &coeff in terms.values() {
-            if usize::try_from(coeff.unsigned_abs()).is_err() {
+            if u32::try_from(coeff.unsigned_abs()).is_err() {
                 return Err("const array length must fit in u32");
             }
         }

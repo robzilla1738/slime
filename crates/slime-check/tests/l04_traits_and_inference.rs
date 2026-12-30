@@ -422,4 +422,15 @@ fn bad_pat() -> i32 {
             );
         }
     }
+
+    let forall_diags = check_all(r#"
+test "bad_forall" (forall x: Option<i32>) {
+    assert(true)
+}
+"#);
+    assert!(
+        forall_diags.iter().any(|d| d.message.contains("Option<i32>"))
+            && forall_diags.iter().all(|d| !d.message.contains("Option(Int(")),
+        "expected surface type Display in forall diagnostic, got {forall_diags:?}"
+    );
 }

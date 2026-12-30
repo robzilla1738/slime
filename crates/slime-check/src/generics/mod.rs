@@ -8,6 +8,11 @@ pub fn resolve_hir_type(hir: &HirModule, hty: &HirType) -> Ty {
             HirConstArg::Param(idx, name) => Ty::TypeParam(*idx, name.clone()),
         };
     }
+    if !matches!(hty.kind, HirTypeKind::Array { .. }) {
+        if let Some(expr) = hir.array_const_exprs.get(&hty.id) {
+            return Ty::ConstExpr(Box::new(expr.clone()));
+        }
+    }
     match &hty.kind {
         HirTypeKind::Named { res, args, .. } => {
             let mut lowered_args: Vec<Ty> = args.iter().map(|a| resolve_hir_type(hir, a)).collect();
@@ -236,7 +241,8 @@ impl Checker<'_> {
             other => {
                 self.diagnostics.push(
                     Diagnostic::error(format!(
-                        "type `{other:?}` is not supported in `forall` property test parameters"
+                        "type `{}` is not supported in `forall` property test parameters",
+                        other.display(self.hir)
                     ))
                     .with_code("E0332")
                     .with_primary(
@@ -345,6 +351,18 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::View(t) => Ty::View(Box::new(subst_ty(t, args))),
         Ty::MutView(t) => Ty::MutView(Box::new(subst_ty(t, args))),
         Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| subst_ty(t, args)).collect()),
+        Ty::ConstExpr(expr) => {
+            let substituted = subst_const_expr(expr, args);
+            match slime_hir::normalize_const_len(&substituted) {
+                Ok(slime_hir::ConstLenExpr::Lit(k)) => Ty::ConstVal(k),
+                Ok(slime_hir::ConstLenExpr::Param(p, pn)) => args
+                    .get(p as usize)
+                    .cloned()
+                    .unwrap_or(Ty::TypeParam(p, pn)),
+                Ok(norm) => Ty::ConstExpr(Box::new(norm)),
+                Err(_) => Ty::ConstExpr(substituted),
+            }
+        }
         Ty::Range(t) => Ty::Range(Box::new(subst_ty(t, args))),
         Ty::Named(id, inner) => Ty::Named(*id, inner.iter().map(|t| subst_ty(t, args)).collect()),
         Ty::Fn { params, ret, needs } => Ty::Fn {

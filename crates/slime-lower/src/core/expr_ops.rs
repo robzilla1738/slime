@@ -793,9 +793,13 @@ impl<'a> MirLowerCtx<'a> {
             }
             if let Ty::Named(did, _) = concrete_t {
                 if !self.hir.enums.contains_key(&did) && !self.hir.traits.is_empty() {
+                    let wanted_tid = self.check.call_trait_ids.get(&expr.id).copied();
                     let mut ac_found = None;
                     for imp in &self.hir.impls {
                         let Some(tid) = imp.trait_id else { continue };
+                        if wanted_tid.is_some() && wanted_tid != Some(tid) {
+                            continue;
+                        }
                         if imp.target_def != Some(did) {
                             continue;
                         }

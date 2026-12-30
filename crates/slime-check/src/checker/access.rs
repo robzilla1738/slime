@@ -438,7 +438,13 @@ impl Checker<'_> {
         }
     }
 
-    pub(crate) fn check_field_access(&mut self, base: &HirExpr, field: &str, field_span: Span) -> Ty {
+    pub(crate) fn check_field_access(
+        &mut self,
+        expr_id: HirId,
+        base: &HirExpr,
+        field: &str,
+        field_span: Span,
+    ) -> Ty {
         let base_ty = self.check_expr(base, None);
         if let Some(bounds) = self.opaque_exprs.get(&base.id) {
             let names = bounds.iter().map(|(_, n, _)| n.as_str()).collect::<Vec<_>>().join(" + ");
@@ -675,7 +681,9 @@ impl Checker<'_> {
                         _ => {}
                     }
                     if found.len() == 1 {
-                        return found.pop().expect("len 1").1;
+                        let (tid, ty) = found.pop().expect("len 1");
+                        self.call_trait_ids.insert(expr_id, tid);
+                        return ty;
                     }
                     if found.len() > 1 {
                         let mut diag = Diagnostic::error(format!(
@@ -695,17 +703,20 @@ impl Checker<'_> {
                         self.diagnostics.push(diag);
                         return Ty::Error;
                     }
-                    if let Ty::Named(did, _) = inner.as_ref() {
-                        if self.hir.structs.contains_key(did) {
-                            self.diagnostics.push(
-                                Diagnostic::error(format!(
-                                    "type `{}` has no associated constant `{field}`",
-                                    inner.display(self.hir)
-                                ))
-                                .with_code("E0306")
-                                .with_primary(field_span, "unknown associated constant"),
-                            );
-                        }
+                    let report_missing = match inner.as_ref() {
+                        Ty::TypeParam(..) => true,
+                        Ty::Named(did, _) => self.hir.structs.contains_key(did),
+                        _ => false,
+                    };
+                    if report_missing {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "type `{}` has no associated constant `{field}`",
+                                inner.display(self.hir)
+                            ))
+                            .with_code("E0306")
+                            .with_primary(field_span, "unknown associated constant"),
+                        );
                     }
                 }
                 Ty::Error

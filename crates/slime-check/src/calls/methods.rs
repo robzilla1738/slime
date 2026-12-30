@@ -343,8 +343,12 @@ impl Checker<'_> {
                     } else {
                         raw_tid
                     };
-                    if !t10::implements_trait(self.hir, &resolved_v, target_tid)
-                        && resolved_v != Ty::Error
+                    if !t10::implements_trait_in_scope(
+                        self.hir,
+                        &resolved_v,
+                        target_tid,
+                        &self.active_type_param_bounds,
+                    ) && resolved_v != Ty::Error
                     {
                         let tname = self.hir.traits.get(&target_tid).map_or("?", |t| t.name.as_str());
                         self.diagnostics.push(
@@ -364,6 +368,7 @@ impl Checker<'_> {
                             self.hir,
                             &resolved_v,
                             target_tid,
+                            &self.active_type_param_bounds,
                             call_span,
                         ) {
                             self.diagnostics.push(diag);

@@ -309,13 +309,16 @@ pub(super) fn check_trait_object_transfer(
     hir: &HirModule,
     concrete_ty: &Ty,
     trait_id: DefId,
+    active_bounds: &crate::checker::traits::coherence::ActiveBounds,
     span: slime_diagnostics::Span,
 ) -> Option<slime_diagnostics::Diagnostic> {
     let req = crate::checker::traits::coherence::trait_transfer_requirement(hir, trait_id)?;
     let mut visited = HashSet::new();
     let mut missing = false;
-    let why = crate::checker::t12::transfer_error(hir, concrete_ty, req, &mut visited, &mut |_, _| {
-        missing = true;
+    let why = crate::checker::t12::transfer_error(hir, concrete_ty, req, &mut visited, &mut |idx, r| {
+        if !crate::checker::traits::coherence::active_bounds_satisfy_transfer(hir, active_bounds, idx, r) {
+            missing = true;
+        }
     });
     let reason = why.or_else(|| {
         missing.then(|| "unbounded generic type parameter inside trait object".to_owned())
@@ -332,10 +335,26 @@ pub(super) fn check_trait_object_transfer(
     )
 }
 
-/// Returns `true` if `ty` implements trait `trait_id` (including generic, conditional, and blanket impls).
-pub(super) fn implements_trait(hir: &HirModule, ty: &Ty, trait_id: DefId) -> bool {
-    let empty = std::collections::HashMap::new();
-    crate::checker::traits::coherence::find_matching_impl(hir, ty, trait_id, &[], &empty).is_some()
+/// Returns `true` if `ty` implements trait `trait_id` (including generic, conditional, blanket,
+/// and bounded type-parameter impls).
+pub(super) fn implements_trait_in_scope(
+    hir: &HirModule,
+    ty: &Ty,
+    trait_id: DefId,
+    active_bounds: &crate::checker::traits::coherence::ActiveBounds,
+) -> bool {
+    if let Ty::TypeParam(..) = ty {
+        let tname = hir.traits.get(&trait_id).map_or("", |t| t.name.as_str());
+        return crate::checker::traits::coherence::type_satisfies_bound(
+            hir,
+            ty,
+            Some(trait_id),
+            tname,
+            active_bounds,
+        );
+    }
+    crate::checker::traits::coherence::find_matching_impl(hir, ty, trait_id, &[], active_bounds)
+        .is_some()
 }
 
 /// Finds an operator trait impl (`Add`, `Sub`, `Mul`, `Div`, `Neg`, `Index`) for `ty`.
@@ -403,12 +422,11 @@ impl Checker<'_> {
                 .first()
                 .is_some_and(|p| p.name == "self" && p.mode == ParamMode::Mut)
             {
-                let mutable_box = is_box
-                    && self
-                        .place_root_local(base)
-                        .and_then(|id| self.hir.local(id))
-                        .is_some_and(|l| l.is_mut);
-                if !mutable_box {
+                let mutable_recv = self
+                    .place_root_local(base)
+                    .and_then(|id| self.hir.local(id))
+                    .is_some_and(|l| l.is_mut);
+                if !mutable_recv {
                     self.diagnostics.push(
                         slime_diagnostics::Diagnostic::error(format!(
                             "cannot call `mut self` trait method `{}.{method}` on immutable `{}`",
@@ -469,9 +487,23 @@ impl Checker<'_> {
     pub(super) fn can_coerce_t10(&mut self, actual: &Ty, expected: &Ty) -> bool {
         let (a, e) = (self.tctx.resolve(actual), self.tctx.resolve(expected));
         match (&a, &e) {
-            (Ty::Named(_, _), Ty::DynTrait(tid)) => {
-                implements_trait(self.hir, &a, *tid)
+            (Ty::Named(_, _) | Ty::TypeParam(..), Ty::DynTrait(tid)) => {
+                if implements_trait_in_scope(self.hir, &a, *tid, &self.active_type_param_bounds)
                     && check_object_safety(self.hir, *tid, slime_diagnostics::Span::DUMMY).is_none()
+                {
+                    if let Some(diag) = check_trait_object_transfer(
+                        self.hir,
+                        &a,
+                        *tid,
+                        &self.active_type_param_bounds,
+                        slime_diagnostics::Span::DUMMY,
+                    ) {
+                        self.diagnostics.push(diag);
+                    }
+                    true
+                } else {
+                    false
+                }
             }
             (Ty::BoxDyn(aid), Ty::DynTrait(tid)) => aid == tid,
             (Ty::BoxDyn(aid), Ty::BoxDyn(tid)) => aid == tid,

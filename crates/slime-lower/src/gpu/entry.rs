@@ -74,7 +74,10 @@ impl<'a> GpuLowerer<'a> {
         bound_globals: &[(usize, GpuGlobalId)],
     ) -> Option<GpuFuncId> {
         let generic_key = type_args.map(|targs| {
-            let key_args: Vec<String> = targs.iter().map(|t| t.display(self.hir)).collect();
+            let mut key_args: Vec<String> = targs.iter().map(|t| t.display(self.hir)).collect();
+            if let Some((tid, ref sty)) = self.trait_self_override {
+                key_args.push(format!("@self:{}:{}", tid.0, sty.display(self.hir)));
+            }
             (def_id, key_args, bound_globals.to_vec())
         });
         if let Some(ref key) = generic_key {
@@ -102,8 +105,13 @@ impl<'a> GpuLowerer<'a> {
             let ty = if let Some(hty) = p.ty.as_ref() {
                 self.lower_hir_type(hty, p.span)?
             } else if p.is_self {
-                let owner = f.owner?;
-                GpuType::Struct(self.ensure_struct(owner)?)
+                if let Some(owner) = f.owner {
+                    GpuType::Struct(self.ensure_struct(owner)?)
+                } else if let Some((_, ref sty)) = self.trait_self_override.clone() {
+                    self.lower_checked_ty(sty)?
+                } else {
+                    return None;
+                }
             } else {
                 return None;
             };
@@ -995,40 +1003,75 @@ impl<'a> GpuLowerer<'a> {
                         args: gargs,
                     }
                 } else {
-                    let recv_ty = self
+                    let mut recv_ty = self
                         .check
                         .expr_types
                         .get(&base.id)
                         .map(|t| slime_check::ty::subst_ty(t, &self.type_args));
-                    let resolved_mid = match recv_ty {
-                        Some(Ty::Named(did, _)) => {
-                            if let Some(&tid) = self.check.call_trait_ids.get(&expr.id) {
+                    if let (Some(Ty::Named(did, _)), Some((ovr_tid, ref ovr_ty))) =
+                        (&recv_ty, &self.trait_self_override)
+                    {
+                        if did == ovr_tid {
+                            recv_ty = Some(ovr_ty.clone());
+                        }
+                    }
+                    let (resolved_mid, recv_args) = match &recv_ty {
+                        Some(Ty::Named(did, rargs)) => {
+                            let mid = if let Some(&tid) = self.check.call_trait_ids.get(&expr.id) {
                                 self.hir
                                     .all_trait_impl_methods
-                                    .get(&(did, method.clone()))
+                                    .get(&(*did, method.clone()))
                                     .and_then(|cands| cands.iter().find(|c| c.trait_id == tid))
                                     .map(|c| c.fn_id)
                             } else {
                                 self.hir
                                     .inherent_methods
-                                    .get(&(did, method.clone()))
+                                    .get(&(*did, method.clone()))
                                     .copied()
                                     .or_else(|| {
                                         self.hir
                                             .trait_impl_methods
-                                            .get(&(did, method.clone()))
+                                            .get(&(*did, method.clone()))
                                             .map(|(_, f)| *f)
                                     })
-                            }
+                            };
+                            (mid, rargs.clone())
                         }
-                        _ => None,
+                        _ => (None, Vec::new()),
                     };
                     if let Some(mid) = resolved_mid {
-                        if let Some(fid) = self.ensure_helper(mid) {
+                        let is_gen = self.hir.fns.get(&mid).is_some_and(|f| !f.generics.is_empty());
+                        let fid_opt = if is_gen {
+                            self.ensure_helper_generic(mid, &recv_args, &[])
+                        } else {
+                            self.ensure_helper(mid)
+                        };
+                        if let Some(fid) = fid_opt {
                             return GpuExpr::Call {
                                 func: fid,
                                 args: gargs,
                             };
+                        }
+                    } else if let (Some(&tid), Some(conc_ty)) =
+                        (self.check.call_trait_ids.get(&expr.id), recv_ty.clone())
+                    {
+                        if let Some(tfn) = self.hir.traits.get(&tid).and_then(|tr| {
+                            tr.methods
+                                .iter()
+                                .filter_map(|m| self.hir.fns.get(m))
+                                .find(|f| f.name == *method && f.body.is_some())
+                                .cloned()
+                        }) {
+                            let saved_self =
+                                self.trait_self_override.replace((tid, conc_ty.clone()));
+                            let fid_opt = self.ensure_helper_generic(tfn.def_id, &[conc_ty], &[]);
+                            self.trait_self_override = saved_self;
+                            if let Some(fid) = fid_opt {
+                                return GpuExpr::Call {
+                                    func: fid,
+                                    args: gargs,
+                                };
+                            }
                         }
                     }
                     self.invalid_expr(expr, "unsupported method")
@@ -1193,6 +1236,14 @@ impl<'a> GpuLowerer<'a> {
                 Resolution::TypeParam(idx, _) => {
                     let concrete = self.type_args.get(*idx as usize)?.clone();
                     self.lower_checked_ty(&concrete)
+                }
+                Resolution::SelfType(Some(did)) => {
+                    if let Some((ovr_tid, ref ovr_ty)) = self.trait_self_override.clone() {
+                        if *did == ovr_tid {
+                            return self.lower_checked_ty(ovr_ty);
+                        }
+                    }
+                    self.ensure_struct(*did).map(GpuType::Struct)
                 }
                 _ => None,
             },

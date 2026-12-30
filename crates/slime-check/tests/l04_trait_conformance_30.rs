@@ -527,4 +527,98 @@ impl BaseVal for One { fn base(self) -> i32 { self.v + 1 } }
 impl ReadVal for One { fn get(self) -> i32 { self.v } }
 fn make(v: i32) -> impl ReadVal { One { v: v } }
 "#);
+
+    // Round 2 review regressions (#252):
+    assert_refuse("generic_impl_non_send_rejected", r#"
+@!trusted
+trait Worker: Send { fn run(self) -> i32 }
+struct RawWrap<T> { p: MutPtr<i32>, inner: T }
+impl<T> Worker for RawWrap<T> { fn run(self) -> i32 { 0 } }
+"#, Some("E0425"));
+
+    assert_refuse("dyn_coerce_non_send_rejected", r#"
+@!trusted
+trait SendTask: Send { fn run(self) -> i32 }
+struct Bad { p: MutPtr<i32> }
+impl SendTask for Bad { fn run(self) -> i32 { 0 } }
+pub fn bad(p: MutPtr<i32>) -> i32 {
+    let b = Bad { p: p }
+    let d: dyn SendTask = b
+    d.run()
+}
+"#, Some("E0425"));
+
+    assert_accept("box_new_generic_send_bound_accepted", r#"
+trait SendWork: Send { fn run(self) -> i32 }
+fn box_generic<T: SendWork>(take x: T) -> Box<dyn SendWork> {
+    Box.new(x)
+}
+"#);
+
+    assert_refuse("impl_param_type_mismatch", r#"
+trait T { fn f(self, x: i32) -> i32 }
+struct S {}
+impl T for S { fn f(self, x: bool) -> i32 { 0 } }
+"#, Some("E0301"));
+
+    assert_refuse("impl_return_type_mismatch", r#"
+trait T { fn f(self) -> i32 }
+struct S {}
+impl T for S { fn f(self) -> bool { true } }
+"#, Some("E0301"));
+
+    assert_refuse("impl_extra_effect", r#"
+trait T { fn f(self) -> i32 }
+struct S {}
+impl T for S { fn f(self) -> i32 uses { Clock } { 0 } }
+"#, Some("E0315"));
+
+    assert_refuse("impl_unknown_assoc_type", r#"
+trait T { fn f(self) -> i32 }
+struct S {}
+impl T for S { type Surprise = i32 fn f(self) -> i32 { 0 } }
+"#, Some("E0318"));
+
+    assert_refuse("impl_unknown_assoc_const", r#"
+trait T { fn f(self) -> i32 }
+struct S {}
+impl T for S { const EXTRA: i32 = 7 fn f(self) -> i32 { 0 } }
+"#, Some("E0318"));
+
+    assert_refuse("impl_assoc_const_wrong_type", r#"
+trait T { const CAP: i32 = 4 fn f(self) -> i32 }
+struct S {}
+impl T for S { const CAP: bool = true fn f(self) -> i32 { 0 } }
+"#, Some("E0301"));
+
+    assert_refuse("object_safety_via_type_alias_refused", r#"
+trait NonSafe { fn make() -> i32 }
+type Alias = NonSafe
+fn take_obj(x: dyn Alias) -> i32 { 0 }
+"#, Some("E0311"));
+
+    assert_refuse("const_generic_expr_type_arg_mismatch", r#"
+struct Ring<T, const N: usize> { buf: [T; N] }
+fn bad<const N: usize>(r: Ring<f32, N + 1>) -> Ring<f32, N + 2> { r }
+"#, Some("E0301"));
+
+    assert_refuse("const_generic_coeff_over_u32_max", r#"
+struct Big<const N: usize> { buf: [i32; (100000 * N) * 100000] }
+"#, Some("E0320"));
+
+    assert_refuse("missing_assoc_const_on_type_param", r#"
+trait Left { const N: i32 = 11 fn get(self) -> i32 }
+fn bad_missing<T: Left>(x: T) -> i32 { T.NOPE }
+"#, Some("E0306"));
+
+    assert_refuse("opaque_return_rejects_concrete_let_annotation", r#"
+trait ReadVal { fn get(self) -> i32 }
+struct One { v: i32 }
+impl ReadVal for One { fn get(self) -> i32 { self.v } }
+fn make(v: i32) -> impl ReadVal { One { v: v } }
+pub fn bad() -> i32 {
+    let x: One = make(1)
+    x.get()
+}
+"#, Some("E0301"));
 }

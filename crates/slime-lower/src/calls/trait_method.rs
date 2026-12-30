@@ -135,11 +135,18 @@ impl MirLowerCtx<'_> {
             let self_op = match self_ty {
                 Type::Ref { mutable, .. } => {
                     let p = self.materialize_place(bc, base, *mutable || *self_mut, span);
-                    bc.value(
-                        self_ty.clone(),
-                        Rvalue::Borrow { mutable: *mutable, place: p },
+                    let rty = self_ty.clone();
+                    let tmp = bc.new_temp(rty, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Borrow { mutable: *mutable, place: p },
                         span,
-                    )
+                    });
+                    if *mutable {
+                        Operand::Move(Place::local(tmp))
+                    } else {
+                        Operand::Copy(Place::local(tmp))
+                    }
                 }
                 _ => self.lower_expr_coerced(bc, base, self_ty, span),
             };

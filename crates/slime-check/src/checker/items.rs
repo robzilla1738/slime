@@ -543,7 +543,24 @@ impl Checker<'_> {
                 let ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
                 let init_ty = self.check_expr(init, ann_ty.as_ref());
                 let final_ty = if let Some(ref ann) = ann_ty {
-                    if matches!(init.kind, HirExprKind::FormatString { .. })
+                    if let Some(bounds) = self.opaque_exprs.get(&init.id) {
+                        let resolved_ann = self.tctx.resolve(ann);
+                        if !matches!(resolved_ann, Ty::Error | Ty::Infer(_)) {
+                            let names = bounds
+                                .iter()
+                                .map(|(_, n, _)| n.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" + ");
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "cannot assign opaque return type `impl {names}` to concrete type `{}`",
+                                    resolved_ann.display(self.hir)
+                                ))
+                                .with_code("E0301")
+                                .with_primary(init.span, "concrete type behind `impl Trait` is hidden from callers"),
+                            );
+                        }
+                    } else if matches!(init.kind, HirExprKind::FormatString { .. })
                         && self.tctx.resolve(ann) == Ty::Str
                     {
                         self.diagnostics.push(

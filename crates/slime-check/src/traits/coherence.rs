@@ -10,7 +10,7 @@ use slime_hir::{DefId, HirGenericParam, HirImpl, HirModule, HirTrait, HirType, H
 use crate::checker::{resolve_hir_type, t10, t12, Checker};
 use crate::ty::{subst_ty, InferKind, Ty, TypeCtx};
 
-type ActiveBounds = HashMap<u32, Vec<(Option<DefId>, String, Span)>>;
+pub(crate) type ActiveBounds = HashMap<u32, Vec<(Option<DefId>, String, Span)>>;
 
 /// Instantiates an `impl` block's generic params with fresh disjoint inference variables.
 fn freshen_impl(
@@ -72,6 +72,27 @@ pub(crate) fn expand_trait_supertraits(
         }
     }
     (ids, builtins)
+}
+
+/// Checks whether `active_bounds[idx]` guarantees `req` directly or via a supertrait bound.
+pub(crate) fn active_bounds_satisfy_transfer(
+    hir: &HirModule,
+    active_bounds: &ActiveBounds,
+    idx: u32,
+    req: t12::Boundary,
+) -> bool {
+    let want = if req == t12::Boundary::Transfer { "Send" } else { "Sync" };
+    active_bounds.get(&idx).is_some_and(|bs| {
+        bs.iter().any(|(id, n, _)| match id {
+            None => n == want || (want == "Sync" && n == "Send"),
+            Some(tid) => {
+                let (_, builtins) = expand_trait_supertraits(hir, *tid);
+                builtins
+                    .iter()
+                    .any(|b| b == want || (want == "Sync" && b == "Send"))
+            }
+        })
+    })
 }
 
 /// Returns whether a trait or any of its transitive supertraits carries a `Send`/`Sync` bound.
@@ -267,13 +288,7 @@ fn type_satisfies_bound_inner(
             let mut tv = HashSet::new();
             let mut missing_param = false;
             let err = t12::transfer_error(hir, ty, boundary, &mut tv, &mut |idx, req| {
-                let want = if req == t12::Boundary::Transfer { "Send" } else { "Sync" };
-                let has = active_bounds.get(&idx).is_some_and(|bs| {
-                    bs.iter().any(|(id, n, _)| {
-                        id.is_none() && (n == want || (want == "Sync" && n == "Send"))
-                    })
-                });
-                if !has {
+                if !active_bounds_satisfy_transfer(hir, active_bounds, idx, req) {
                     missing_param = true;
                 }
             });
@@ -468,8 +483,8 @@ fn validate_impl_against_trait(
         active_bounds.insert(gp.index, bs);
     }
 
-    // 1. Verify required supertraits (and concrete builtin Send/Sync bounds).
-    if imp.generics.is_empty() && !matches!(target_ty, Ty::Error | Ty::TypeParam(..)) {
+    // 1. Verify required supertraits (and builtin Send/Sync bounds on concrete and generic impls).
+    if !matches!(target_ty, Ty::Error | Ty::TypeParam(..)) {
         for bname in &tr.builtin_supertraits {
             if !type_satisfies_bound(hir, &target_ty, None, bname, &active_bounds) {
                 let code = if matches!(bname.as_str(), "Send" | "Sync") {
@@ -539,6 +554,27 @@ fn validate_impl_against_trait(
                         .with_secondary(tfn.span, "trait signature declared here"),
                     );
                 } else {
+                    let mut trait_arg_tys: Vec<Ty> = imp
+                        .trait_args
+                        .iter()
+                        .map(|t| resolve_hir_type(hir, t))
+                        .collect();
+                    for gp in tr.generics.iter().skip(trait_arg_tys.len()) {
+                        if let Some(def_ty) = &gp.default_ty {
+                            let resolved = subst_ty(&resolve_hir_type(hir, def_ty), &trait_arg_tys);
+                            trait_arg_tys.push(resolved);
+                        }
+                    }
+                    let tr_gen_len = tr.generics.len();
+                    let subst_sig_ty = |hty: &HirType| -> Ty {
+                        let raw = resolve_hir_type(hir, hty);
+                        let with_self = crate::checker::traits::subst_trait_self_ty(
+                            &raw,
+                            tr.def_id,
+                            &target_ty,
+                        );
+                        subst_trait_params(&with_self, &trait_arg_tys, tr_gen_len)
+                    };
                     for (ip, tp) in ifn.params.iter().zip(&tfn.params) {
                         if ip.mode != tp.mode {
                             diags.push(
@@ -549,6 +585,55 @@ fn validate_impl_against_trait(
                                 .with_code("E0301")
                                 .with_primary(ip.span, "parameter passing mode mismatch")
                                 .with_secondary(tp.span, "trait parameter declared here"),
+                            );
+                        } else if !(ip.is_self && tp.is_self) {
+                            let actual = ip.ty.as_ref().map(|t| resolve_hir_type(hir, t)).unwrap_or(Ty::Error);
+                            let expected = tp.ty.as_ref().map(subst_sig_ty).unwrap_or(Ty::Error);
+                            let mut tctx = TypeCtx::new();
+                            if !tctx.unify(&actual, &expected) {
+                                diags.push(
+                                    Diagnostic::error(format!(
+                                        "method `{}` parameter `{}` has type `{}`, trait `{}` expects `{}`",
+                                        ifn.name,
+                                        ip.name,
+                                        actual.display(hir),
+                                        tr.name,
+                                        expected.display(hir)
+                                    ))
+                                    .with_code("E0301")
+                                    .with_primary(ip.span, "parameter type mismatch")
+                                    .with_secondary(tp.span, "trait parameter declared here"),
+                                );
+                            }
+                        }
+                    }
+                    let actual_ret = ifn.ret.as_ref().map(|t| resolve_hir_type(hir, t)).unwrap_or(Ty::Unit);
+                    let expected_ret = tfn.ret.as_ref().map(subst_sig_ty).unwrap_or(Ty::Unit);
+                    let mut tctx = TypeCtx::new();
+                    if !tctx.unify(&actual_ret, &expected_ret) {
+                        diags.push(
+                            Diagnostic::error(format!(
+                                "method `{}` returns `{}`, trait `{}` expects `{}`",
+                                ifn.name,
+                                actual_ret.display(hir),
+                                tr.name,
+                                expected_ret.display(hir)
+                            ))
+                            .with_code("E0301")
+                            .with_primary(ifn.span, "return type mismatch")
+                            .with_secondary(tfn.span, "trait return type declared here"),
+                        );
+                    }
+                    for cap in &ifn.needs {
+                        if !tfn.needs.contains(cap) {
+                            diags.push(
+                                Diagnostic::error(format!(
+                                    "method `{}` in `impl {} for {target_name}` requires capability `{cap}` not declared by trait `{}`",
+                                    ifn.name, tr.name, tr.name
+                                ))
+                                .with_code("E0315")
+                                .with_primary(ifn.span, format!("undeclared capability `{cap}`"))
+                                .with_secondary(tfn.span, "trait method signature declared here"),
                             );
                         }
                     }
@@ -634,21 +719,110 @@ fn validate_impl_against_trait(
         }
     }
 
-    // 5. Verify required associated constants.
-    for tac in &tr.assoc_consts {
-        let provided = imp.assoc_consts.iter().find(|c| c.name == tac.name);
-        if provided.is_none() && tac.value.is_none() {
+    // 4b. Reject unknown associated types not declared on the trait.
+    for pat in &imp.assoc_types {
+        if !tr.assoc_types.iter().any(|tat| tat.name == pat.name) {
             diags.push(
                 Diagnostic::error(format!(
-                    "missing associated constant `{}` in `impl {} for {target_name}`",
-                    tac.name, tr.name
+                    "associated type `{}` is not a member of trait `{}`",
+                    pat.name, tr.name
                 ))
                 .with_code("E0318")
-                .with_primary(imp.span, format!("missing `const {}`", tac.name))
-                .with_secondary(tac.span, "associated constant declared here"),
+                .with_primary(pat.span, "not declared in trait")
+                .with_secondary(tr.span, format!("trait `{}` declared here", tr.name)),
             );
         }
     }
+
+    // 5. Verify required associated constants, types, and reject unknown constants.
+    for tac in &tr.assoc_consts {
+        match imp.assoc_consts.iter().find(|c| c.name == tac.name) {
+            None if tac.value.is_none() => {
+                diags.push(
+                    Diagnostic::error(format!(
+                        "missing associated constant `{}` in `impl {} for {target_name}`",
+                        tac.name, tr.name
+                    ))
+                    .with_code("E0318")
+                    .with_primary(imp.span, format!("missing `const {}`", tac.name))
+                    .with_secondary(tac.span, "associated constant declared here"),
+                );
+            }
+            Some(pac) => {
+                let actual_ty = resolve_hir_type(hir, &pac.ty);
+                let expected_ty = resolve_hir_type(hir, &tac.ty);
+                let mut tctx = TypeCtx::new();
+                if !tctx.unify(&actual_ty, &expected_ty) {
+                    diags.push(
+                        Diagnostic::error(format!(
+                            "associated constant `{}` has type `{}`, trait `{}` expects `{}`",
+                            pac.name,
+                            actual_ty.display(hir),
+                            tr.name,
+                            expected_ty.display(hir)
+                        ))
+                        .with_code("E0301")
+                        .with_primary(pac.span, "associated constant type mismatch")
+                        .with_secondary(tac.span, "trait constant declared here"),
+                    );
+                }
+            }
+            None => {}
+        }
+    }
+    for pac in &imp.assoc_consts {
+        if !tr.assoc_consts.iter().any(|tac| tac.name == pac.name) {
+            diags.push(
+                Diagnostic::error(format!(
+                    "associated constant `{}` is not a member of trait `{}`",
+                    pac.name, tr.name
+                ))
+                .with_code("E0318")
+                .with_primary(pac.span, "not declared in trait")
+                .with_secondary(tr.span, format!("trait `{}` declared here", tr.name)),
+            );
+        }
+    }
+}
+
+fn subst_trait_params(ty: &Ty, trait_args: &[Ty], tr_gen_len: usize) -> Ty {
+    if tr_gen_len == 0 || trait_args.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        Ty::TypeParam(idx, _) if (*idx as usize) < tr_gen_len => {
+            trait_args.get(*idx as usize).cloned().unwrap_or_else(|| ty.clone())
+        }
+        Ty::Option(t) => Ty::Option(Box::new(subst_trait_params(t, trait_args, tr_gen_len))),
+        Ty::Result(a, b) => Ty::Result(
+            Box::new(subst_trait_params(a, trait_args, tr_gen_len)),
+            Box::new(subst_trait_params(b, trait_args, tr_gen_len)),
+        ),
+        Ty::VecList(t) => Ty::VecList(Box::new(subst_trait_params(t, trait_args, tr_gen_len))),
+        Ty::Slice(t) => Ty::Slice(Box::new(subst_trait_params(t, trait_args, tr_gen_len))),
+        Ty::Array(t, n) => Ty::Array(Box::new(subst_trait_params(t, trait_args, tr_gen_len)), n.clone()),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| subst_trait_params(t, trait_args, tr_gen_len)).collect()),
+        Ty::Named(id, args) => Ty::Named(
+            *id,
+            args.iter().map(|a| subst_trait_params(a, trait_args, tr_gen_len)).collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn resolve_trait_through_aliases(hir: &HirModule, mut tid: DefId) -> Option<DefId> {
+    for _ in 0..16 {
+        if hir.traits.contains_key(&tid) {
+            return Some(tid);
+        }
+        let alias = hir.type_aliases.get(&tid)?;
+        let target = alias.target.as_ref()?;
+        match &target.kind {
+            HirTypeKind::Named { res: Resolution::Def(next), .. } => tid = *next,
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn check_type_for_object_safety(
@@ -663,21 +837,25 @@ fn check_type_for_object_safety(
                 slime_hir::BuiltinSym::DynTrait | slime_hir::BuiltinSym::Box
             ) {
                 if let Some(arg0) = args.first() {
-                    if let HirTypeKind::Named { res: Resolution::Def(tid), .. } = &arg0.kind {
-                        if hir.traits.contains_key(tid) {
-                            if let Some(diag) = t10::check_object_safety(hir, *tid, hty.span) {
-                                diags.push(diag);
-                            }
+                    let target_tid = match &arg0.kind {
+                        HirTypeKind::Named { res: Resolution::Def(tid), .. } => {
+                            resolve_trait_through_aliases(hir, *tid)
                         }
-                    } else if let HirTypeKind::Named { res: Resolution::Builtin(slime_hir::BuiltinSym::DynTrait), args: inner_args, .. } = &arg0.kind {
-                        if let Some(inner0) = inner_args.first() {
-                            if let HirTypeKind::Named { res: Resolution::Def(tid), .. } = &inner0.kind {
-                                if hir.traits.contains_key(tid) {
-                                    if let Some(diag) = t10::check_object_safety(hir, *tid, hty.span) {
-                                        diags.push(diag);
-                                    }
-                                }
+                        HirTypeKind::Named {
+                            res: Resolution::Builtin(slime_hir::BuiltinSym::DynTrait),
+                            args: inner_args,
+                            ..
+                        } => match inner_args.first().map(|a| &a.kind) {
+                            Some(HirTypeKind::Named { res: Resolution::Def(tid), .. }) => {
+                                resolve_trait_through_aliases(hir, *tid)
                             }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(tid) = target_tid {
+                        if let Some(diag) = t10::check_object_safety(hir, tid, hty.span) {
+                            diags.push(diag);
                         }
                     }
                 }

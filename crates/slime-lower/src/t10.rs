@@ -804,6 +804,7 @@ impl<'a> MirLowerCtx<'a> {
         );
         let mut call_args = Vec::with_capacity(1 + slot_params.len());
         let self_arg = match impl_self_ty {
+            Some(Type::Ref { mutable: true, .. }) => Operand::Move(Place::local(self_ml)),
             Some(Type::Ref { .. }) => Operand::Copy(Place::local(self_ml)),
             _ => self.read_place_op(&f, Place::local(self_ml).deref()),
         };
