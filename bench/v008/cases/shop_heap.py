@@ -20,8 +20,8 @@ CONTROLS = {
 
 def inject(source, condition, transient, retained):
     """Finish a short-lived copy, then hold independent strings through ResponseSent."""
-    write = "write_all_stream(mut stream, resp.as_slice(), write_dl)"
-    marker = "                " + write
+    write = "let _ = write_response_to_stream(mut stream, resp, false, 1000u64)"
+    marker = "                    " + write
     assert source.count(marker) == 1, "Review the Shop response boundary"
     lines = [f"if {condition} {{",
              '    let burst = String.from("' + 't' * transient + '")',
@@ -34,7 +34,7 @@ def inject(source, condition, transient, retained):
     for index in range(len(retained)):
         lines.append(f'    let _ = held{index}.as_str()')
     lines.extend(["} else {", "    " + write, "}"])
-    return source.replace(marker, "\n".join("                " + line for line in lines))
+    return source.replace(marker, "\n".join("                    " + line for line in lines))
 
 
 def predict(baseline, request, transient, retained):
