@@ -516,39 +516,6 @@
     "crates/slime-syntax/src/forms/item/mod.rs"
    ]
   },
-  "L10": {
-   "agent": "l10-builder",
-   "branch": "v0.1.0/work/L10-standardize-streaming-and-data-exchange",
-   "since": "2026-12-30T11:47:45Z",
-   "until": "2026-12-30T23:47:45Z",
-   "writes": [
-    "crates/slime-cli/tests/l10_proof_first.rs",
-    "crates/slime-cli/tests/l10_streaming_codecs.rs",
-    "crates/slime-stdlib/src/lib.rs",
-    "crates/slime-stdlib/tests/source_no_tests.rs",
-    "crates/slime-stdlib/tests/stdlib_check.rs",
-    "docs/spec/07-streaming-and-codecs.md",
-    "docs/v0.1.0/evidence/orders/L10",
-    "packages/stream_parser/slime.lock",
-    "std/arrow.slime",
-    "std/compress.slime",
-    "std/csv.slime",
-    "std/io_stream.slime",
-    "std/json.slime",
-    "std/msgpack.slime",
-    "std/parquet.slime",
-    "std/protobuf.slime",
-    "std/serde.slime",
-    "std/stream.slime",
-    "std/tar.slime",
-    "std/toml.slime",
-    "std/utf8.slime",
-    "std/wire.slime",
-    "std/xml.slime",
-    "std/yaml.slime",
-    "std/zip.slime"
-   ]
-  },
   "S03": {
    "agent": "s03-builder",
    "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
@@ -691,6 +658,41 @@
     "crates/slime-gpu/tests/g05_metal_lifecycle.rs",
     "docs/spec/03-gpu-and-shaders.md",
     "docs/v0.1.0/evidence/orders/G05"
+   ]
+  },
+  "L10": {
+   "agent": "l10-builder",
+   "branch": "v0.1.0/work/L10-standardize-streaming-and-data-exchange",
+   "commit": "7474cd2845531d1c543af8f70d8b064cb870550a",
+   "evidence": "docs/v0.1.0/evidence/orders/L10/README.md",
+   "since": "2026-12-30T11:47:45Z",
+   "submitted": "2026-12-30T12:28:11Z",
+   "writes": [
+    "crates/slime-cli/tests/l10_proof_first.rs",
+    "crates/slime-cli/tests/l10_streaming_codecs.rs",
+    "crates/slime-stdlib/src/lib.rs",
+    "crates/slime-stdlib/tests/source_no_tests.rs",
+    "crates/slime-stdlib/tests/stdlib_check.rs",
+    "docs/spec/07-streaming-and-codecs.md",
+    "docs/v0.1.0/evidence/orders/L10",
+    "packages/stream_parser/slime.lock",
+    "std/arrow.slime",
+    "std/compress.slime",
+    "std/csv.slime",
+    "std/io_stream.slime",
+    "std/json.slime",
+    "std/msgpack.slime",
+    "std/parquet.slime",
+    "std/protobuf.slime",
+    "std/serde.slime",
+    "std/stream.slime",
+    "std/tar.slime",
+    "std/toml.slime",
+    "std/utf8.slime",
+    "std/wire.slime",
+    "std/xml.slime",
+    "std/yaml.slime",
+    "std/zip.slime"
    ]
   },
   "L13": {
