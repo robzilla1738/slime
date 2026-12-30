@@ -155,3 +155,101 @@ fn package_non_leaf_body_edit_is_incremental() {
         "non-leaf body edit must be incremental: {ev}"
     );
 }
+
+#[test]
+#[ignore = "V05 external save-to-print p99 watch benchmark at 95k lines"]
+fn v05_external_watch_p99_95k() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    let tmp = TempDir::new("ext_p99_95k");
+    fs::create_dir_all(tmp.0.join("src")).expect("src");
+    fs::write(
+        tmp.0.join("slime.toml"),
+        "[package]\nname = \"ext95k\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .expect("manifest");
+    let count = 9_500usize;
+    let mut rules = String::with_capacity(count * 160);
+    for i in 0..count {
+        writeln!(
+            rules,
+            "fn r_{i}(u: i32) -> i32 {{\n    let cost = u * {}\n    let adj = cost + 10\n    let disc = if adj > 500 {{\n        20\n    }} else {{\n        0\n    }}\n    adj - disc\n}}",
+            (i % 31) + 1
+        )
+        .expect("rule");
+    }
+    let lib = tmp.0.join("src/lib.slime");
+    let mut src = format!(
+        "fn helper(x: i32) -> i32 {{ x + 1 }}\npub fn caller(x: i32) -> i32 {{ helper(x) }}\n{rules}"
+    );
+    let total_lines = src.lines().count();
+    fs::write(&lib, &src).expect("init");
+
+    let mut client = WatchClient::spawn(tmp.0.to_str().expect("path"));
+    let t_start = Instant::now();
+    let startup = client.next_line();
+    let startup_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(json_bool(&startup, "incremental"), Some(false), "{startup}");
+
+    // First switch onto resident WatchDb via a non-leaf edit (let binding + helper call).
+    src = src.replacen(
+        "pub fn caller(x: i32) -> i32 { helper(x) }",
+        "pub fn caller(x: i32) -> i32 {\n    let y = helper(x)\n    y + 10\n}",
+        1,
+    );
+    fs::write(&lib, &src).expect("warmup");
+    let warm_ev = client.request_check();
+    assert_eq!(json_bool(&warm_ev, "incremental"), Some(true), "{warm_ev}");
+
+    let mut prev_add = 10usize;
+    let mut non_leaf_ms = Vec::with_capacity(200);
+    for step in 0..200usize {
+        let next_add = 10 + (step % 89);
+        src = src.replacen(
+            &format!("    y + {prev_add}\n}}"),
+            &format!("    y + {next_add}\n}}"),
+            1,
+        );
+        prev_add = next_add;
+        let t = Instant::now();
+        fs::write(&lib, &src).expect("write");
+        let ev = client.request_check();
+        non_leaf_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(json_bool(&ev, "incremental"), Some(true), "step={step} {ev}");
+        assert!(ev.contains("\"event\":\"check\""), "step={step} {ev}");
+    }
+
+    let last = count - 1;
+    let needle = format!("fn r_{last}(u: i32) -> i32 {{\n    let cost = u * ");
+    let mut leaf_ms = Vec::with_capacity(200);
+    for step in 0..200usize {
+        let pos = src.find(&needle).expect("needle") + needle.len();
+        let end = src[pos..].find('\n').expect("eol") + pos;
+        src = format!("{}{}{}", &src[..pos], 2 + (step % 23), &src[end..]);
+        let t = Instant::now();
+        fs::write(&lib, &src).expect("write");
+        let ev = client.request_check();
+        leaf_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(json_bool(&ev, "incremental"), Some(true), "leaf step={step} {ev}");
+        assert!(ev.contains("\"event\":\"check\""), "leaf step={step} {ev}");
+    }
+
+    let cold = Command::new(env!("CARGO_BIN_EXE_slime"))
+        .args(["check", tmp.0.to_str().expect("path"), "--json"])
+        .output()
+        .expect("cold check");
+    assert!(cold.status.success(), "{}", String::from_utf8_lossy(&cold.stderr));
+
+    let pct = |mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        let n = v.len();
+        (v[n / 2], v[(n * 95) / 100], v[(n * 99) / 100], v[n - 1])
+    };
+    let nl = pct(non_leaf_ms);
+    let lf = pct(leaf_ms);
+    eprintln!(
+        "ext_watch_95k lines={total_lines} startup_ms={startup_ms:.2} non_leaf_ms(p50,p95,p99,max)=({:.2},{:.2},{:.2},{:.2}) leaf_ms(p50,p95,p99,max)=({:.2},{:.2},{:.2},{:.2})",
+        nl.0, nl.1, nl.2, nl.3, lf.0, lf.1, lf.2, lf.3
+    );
+}

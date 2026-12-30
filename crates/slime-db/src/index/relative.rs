@@ -251,11 +251,88 @@ impl Navigation {
         self.max_end.clear();
         self.has_unowned = false;
         let mut end = 0;
-        for declaration in &self.declarations {
+        for declaration in &mut self.declarations {
+            if !declaration.targets.is_empty() {
+                declaration.projected.take();
+            }
             self.has_unowned |= !declaration.relative;
             end = end.max(declaration.span().end);
             self.max_end.push(end);
         }
+    }
+
+    pub fn finish_incremental(
+        &mut self,
+        hir: &HirModule,
+        kept_declarations: usize,
+        updated_ids: &[DefId],
+        has_preserved: bool,
+        byte_delta: i64,
+        old_end: u32,
+        file: FileId,
+    ) -> bool {
+        if has_preserved || self.has_unowned || self.definitions.len() != hir.defs.len() {
+            return false;
+        }
+        self.all.take();
+        if byte_delta != 0 {
+            for sp in &mut self.definitions {
+                if *sp != Span::DUMMY && sp.file == file && sp.start >= old_end {
+                    let s = i64::from(sp.start) + byte_delta;
+                    let e = i64::from(sp.end) + byte_delta;
+                    if s < 0 || e < s || e > i64::from(u32::MAX) {
+                        return false;
+                    }
+                    sp.start = s as u32;
+                    sp.end = e as u32;
+                }
+            }
+        }
+        let mut changed_targets = false;
+        for &id in updated_ids {
+            if let (Some(slot), Some(info)) = (self.definitions.get_mut(id.0 as usize), hir.def(id)) {
+                if *slot != info.span {
+                    *slot = info.span;
+                    changed_targets = true;
+                }
+            }
+        }
+        // Any declaration referencing a shifted or resized target definition caches
+        // its resolved `target_span` inside `projected`, so invalidate before projecting.
+        if byte_delta != 0 || changed_targets {
+            for d in &mut self.declarations[..kept_declarations] {
+                if !d.targets.is_empty() {
+                    d.projected.take();
+                }
+            }
+        }
+        // Existing prefix declarations remain sorted by `(base, Reverse(end))`.
+        // Insert only the freshly pushed declarations without re-sorting the whole file.
+        let tail = self.declarations.split_off(kept_declarations);
+        let mut earliest = self.declarations.len();
+        for decl in tail {
+            self.has_unowned |= !decl.relative;
+            let key = (decl.base, std::cmp::Reverse(decl.span().end));
+            let pos = self
+                .declarations
+                .partition_point(|d| (d.base, std::cmp::Reverse(d.span().end)) <= key);
+            self.declarations.insert(pos, decl);
+            earliest = earliest.min(pos);
+        }
+        if byte_delta != 0 {
+            earliest = 0;
+        }
+        self.max_end.truncate(earliest);
+        let mut end = earliest.checked_sub(1).and_then(|i| self.max_end.get(i).copied()).unwrap_or(0);
+        for d in &self.declarations[earliest..] {
+            end = end.max(d.span().end);
+            self.max_end.push(end);
+        }
+        true
+    }
+
+    pub fn has_unowned(&self) -> bool {
+        self.has_unowned
     }
 
     /// Bulk API for consumers comparing or enumerating the entire file.
@@ -291,5 +368,52 @@ impl Navigation {
                 .filter(|_| !self.has_unowned)
                 .map(|d| d.projected(&self.definitions)),
         )
+    }
+
+    pub fn shift_spans_from(&mut self, file: FileId, old_end: u32, byte_delta: i64) -> bool {
+        if byte_delta == 0 {
+            return true;
+        }
+        if self.has_unowned {
+            return false;
+        }
+        let span_ok = |sp: Span| -> bool {
+            sp == Span::DUMMY
+                || sp.file != file
+                || sp.start < old_end
+                || (i64::from(sp.start) + byte_delta >= 0
+                    && i64::from(sp.end) + byte_delta <= i64::from(u32::MAX))
+        };
+        if self.definitions.iter().any(|&sp| !span_ok(sp)) {
+            return false;
+        }
+        for d in &mut self.declarations {
+            if d.file == file && d.base >= old_end {
+                let end = d.base.saturating_add(d.width);
+                if i64::from(d.base) + byte_delta < 0
+                    || i64::from(end) + byte_delta > i64::from(u32::MAX)
+                {
+                    return false;
+                }
+            }
+        }
+        self.all.take();
+        for sp in &mut self.definitions {
+            if *sp != Span::DUMMY && sp.file == file && sp.start >= old_end {
+                sp.start = (i64::from(sp.start) + byte_delta) as u32;
+                sp.end = (i64::from(sp.end) + byte_delta) as u32;
+            }
+        }
+        self.max_end.clear();
+        let mut max_end = 0u32;
+        for d in &mut self.declarations {
+            d.projected.take();
+            if d.file == file && d.base >= old_end {
+                d.base = (i64::from(d.base) + byte_delta) as u32;
+            }
+            max_end = max_end.max(d.base.saturating_add(d.width));
+            self.max_end.push(max_end);
+        }
+        true
     }
 }

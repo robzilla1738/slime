@@ -1,0 +1,469 @@
+//! O(fn) semantic check fast path for a single self-contained free function body edit.
+//!
+//! When a `same_bindings` edit modifies exactly one non-generic free function whose
+//! signature, attributes, locals, and body contain zero references to user definitions,
+//! types, methods, generics, closures, or capabilities, checking a 1-function `HirModule`
+//! avoids re-walking all other definitions in the file. Any precondition miss returns
+//! `None` and falls through unchanged to `check_module_same_bindings_owned`.
+
+use std::collections::HashMap;
+
+use slime_check::{check_module_for_target, CheckResult};
+use slime_diagnostics::DiagnosticBag;
+use slime_hir::{
+    DefId, DefInfo, DefKind, HirBlock, HirExpr, HirExprKind, HirFn, HirFormatPart, HirId, HirItem,
+    HirModule, HirPattern, HirPatternKind, HirStmtKind, HirType, HirTypeKind, LocalId, ModuleId,
+    Resolution,
+};
+use slime_syntax::ast::Visibility;
+
+/// Checks `def_id` in isolation and splices its type maps into `previous`.
+/// Returns `Ok(updated)` on clean match, or `Err(previous)` untouched on fallback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_check_single_pure_fn(
+    hir: &HirModule,
+    mut previous: CheckResult,
+    def_id: DefId,
+    old_range: (u32, u32),
+    has_generic_fns: bool,
+    has_hir_linear: bool,
+    changed_sigs: bool,
+) -> Result<CheckResult, CheckResult> {
+    if changed_sigs
+        || has_generic_fns
+        || has_hir_linear
+        || hir.has_shader_operations
+        || hir.has_secrets
+        || !hir.consts.is_empty()
+        || !hir.traits.is_empty()
+        || !hir.impls.is_empty()
+        || !hir.capabilities.is_empty()
+        || !hir.type_aliases.is_empty()
+        || !hir.trait_impls_by_pair.is_empty()
+        || !hir.duplicate_inherent_methods.is_empty()
+        || previous
+            .inferred_caps
+            .get(&def_id)
+            .is_some_and(|c| !c.is_empty())
+        || previous.shader_only.contains(&def_id)
+    {
+        return Err(previous);
+    }
+    let Some(f) = hir.fns.get(&def_id) else {
+        return Err(previous);
+    };
+    if f.from_std
+        || f.name == "main"
+        || f.owner.is_some()
+        || f.trait_id.is_some()
+        || !f.generics.is_empty()
+        || !f.needs.is_empty()
+        || f.opaque_ret_bounds.is_some()
+        || f.return_from.is_some()
+        || f.attrs.gpu_stage.is_some()
+        || f.attrs.is_cpu_gpu
+        || f.attrs.is_step
+        || f.attrs.is_no_alloc
+        || f.attrs.is_render
+        || f.attrs.is_trusted
+        || f.attrs.is_real_time
+        || f.attrs.is_may_park
+        || f.attrs.is_worker_blocking
+        || f.attrs.is_on_cancel
+        || f.attrs.is_derive_fn
+        || !f.attrs.budgets.is_empty()
+        || f.attrs.export.is_some()
+        || f.body.is_none()
+        || f.node_ids.start >= f.node_ids.end
+        || f.node_ids.end - f.node_ids.start > 512
+        || (f.node_ids.start, f.node_ids.end) != old_range
+    {
+        return Err(previous);
+    }
+    let Some(body) = &f.body else {
+        return Err(previous);
+    };
+    if !params_and_ret_pure(f) || !block_is_pure(body) {
+        return Err(previous);
+    }
+    let local_start = f.local_ids.start as usize;
+    let local_end = f.local_ids.end as usize;
+    let Some(locals_slice) = hir.locals.get(local_start..local_end) else {
+        return Err(previous);
+    };
+    let hir_base = f.node_ids.start;
+    let local_base = f.local_ids.start;
+    let mut mini_fn = f.clone();
+    mini_fn.def_id = DefId(0);
+    mini_fn.vis = Visibility::Private;
+    mini_fn.node_ids = 0..(f.node_ids.end - hir_base);
+    mini_fn.local_ids = 0..(f.local_ids.end - local_base);
+    rebase_fn(&mut mini_fn, hir_base, local_base);
+    let mut mini_locals = Vec::with_capacity(locals_slice.len());
+    for l in locals_slice {
+        let Some(new_id) = l.id.0.checked_sub(local_base) else {
+            return Err(previous);
+        };
+        let mut lc = l.clone();
+        lc.id = LocalId(new_id);
+        mini_locals.push(lc);
+    }
+    let mut symbols = HashMap::with_capacity(1);
+    symbols.insert(mini_fn.name.clone(), DefId(0));
+    let mut fns = HashMap::with_capacity(1);
+    let fn_name = mini_fn.name.clone();
+    let fn_span = mini_fn.span;
+    fns.insert(DefId(0), mini_fn);
+    let mini_hir = HirModule {
+        std_module: None,
+        edition: hir.edition,
+        source_roots: HashMap::new(),
+        source_editions: HashMap::new(),
+        has_shader_operations: false,
+        has_secrets: false,
+        id: ModuleId(hir.id.0),
+        attrs: Default::default(),
+        items: vec![HirItem::Fn(DefId(0))],
+        defs: vec![DefInfo {
+            id: DefId(0),
+            kind: DefKind::Fn,
+            name: fn_name,
+            vis: Visibility::Private,
+            attrs: Default::default(),
+            from_std: false,
+            span: fn_span,
+            hash: slime_hir::DefHash(0),
+        }],
+        symbols,
+        imports: Vec::new(),
+        structs: HashMap::new(),
+        enums: HashMap::new(),
+        fns,
+        traits: HashMap::new(),
+        impls: Vec::new(),
+        capabilities: HashMap::new(),
+        type_aliases: HashMap::new(),
+        consts: HashMap::new(),
+        constant_scopes: Default::default(),
+        tests: Vec::new(),
+        inherent_methods: HashMap::new(),
+        builtin_inherent_methods: HashMap::new(),
+        trait_impl_methods: HashMap::new(),
+        all_trait_impl_methods: HashMap::new(),
+        trait_impls_by_pair: HashMap::new(),
+        duplicate_inherent_methods: Vec::new(),
+        locals: mini_locals,
+        array_const_params: HashMap::new(),
+        array_const_exprs: HashMap::new(),
+        const_generic_args: HashMap::new(),
+        diagnostics: DiagnosticBag::new(),
+    };
+    let mini = check_module_for_target(&mini_hir, previous.pointer_width);
+    if !mini.diagnostics.is_empty()
+        || !mini.shader_only.is_empty()
+        || !mini.gpu_dispatches.is_empty()
+        || !mini.embed_requests.is_empty()
+        || mini
+            .inferred_caps
+            .get(&DefId(0))
+            .is_some_and(|c| !c.is_empty())
+        || mini
+            .coerced_string_literals
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        || mini
+            .coerced_vec_literals
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        || mini.try_from_impls.as_deref().is_some_and(|m| !m.is_empty())
+        || mini.extern_lends.as_deref().is_some_and(|m| !m.is_empty())
+        || mini.opaque_returns.as_deref().is_some_and(|m| !m.is_empty())
+    {
+        return Err(previous);
+    }
+    let (s, e) = old_range;
+    for id in s..e {
+        let hid = HirId(id);
+        previous.expr_types.remove(&hid);
+        previous.call_type_args.remove(&hid);
+        previous.call_trait_ids.remove(&hid);
+        if let Some(set) = previous.coerced_string_literals.as_deref_mut() {
+            set.remove(&hid);
+        }
+        if let Some(set) = previous.coerced_vec_literals.as_deref_mut() {
+            set.remove(&hid);
+        }
+        if let Some(map) = previous.try_from_impls.as_deref_mut() {
+            map.remove(&hid);
+        }
+    }
+    if let Some(map) = previous.extern_lends.as_deref_mut() {
+        map.retain(|&(hid, _), _| hid.0 < s || hid.0 >= e);
+    }
+    for (id, ty) in mini.expr_types {
+        previous.expr_types.insert(HirId(id.0 + hir_base), ty);
+    }
+    for (id, args) in mini.call_type_args {
+        previous.call_type_args.insert(HirId(id.0 + hir_base), args);
+    }
+    for (id, tid) in mini.call_trait_ids {
+        previous.call_trait_ids.insert(HirId(id.0 + hir_base), tid);
+    }
+    previous.inferred_caps.remove(&def_id);
+    Ok(previous)
+}
+
+fn type_is_builtin_pure(ty: &HirType) -> bool {
+    match &ty.kind {
+        HirTypeKind::Named { res: Resolution::Builtin(_), args, .. } => {
+            args.iter().all(type_is_builtin_pure)
+        }
+        HirTypeKind::Tuple(ts) => ts.iter().all(type_is_builtin_pure),
+        HirTypeKind::Array { elem, .. } => type_is_builtin_pure(elem),
+        _ => false,
+    }
+}
+
+fn params_and_ret_pure(f: &HirFn) -> bool {
+    f.params.iter().all(|p| {
+        !p.is_self
+            && p.default.is_none()
+            && p.refinement.is_none()
+            && p.from_sources.is_empty()
+            && p.ty.as_ref().is_some_and(type_is_builtin_pure)
+    }) && f.ret.as_ref().is_none_or(type_is_builtin_pure)
+}
+
+fn pat_is_pure(pat: &HirPattern) -> bool {
+    match &pat.kind {
+        HirPatternKind::Wildcard | HirPatternKind::Literal { .. } => true,
+        HirPatternKind::Binding { subpattern, .. } => {
+            subpattern.as_deref().is_none_or(pat_is_pure)
+        }
+        HirPatternKind::Range { start, end, .. } => {
+            start.as_deref().is_none_or(pat_is_pure) && end.as_deref().is_none_or(pat_is_pure)
+        }
+        HirPatternKind::Tuple(ps) | HirPatternKind::Or(ps) => ps.iter().all(pat_is_pure),
+        HirPatternKind::Path(..)
+        | HirPatternKind::EnumShorthand { .. }
+        | HirPatternKind::TupleStruct { .. }
+        | HirPatternKind::Struct { .. }
+        | HirPatternKind::Slice(_)
+        | HirPatternKind::Error => false,
+    }
+}
+
+fn block_is_pure(block: &HirBlock) -> bool {
+    block.stmts.iter().all(|s| match &s.kind {
+        HirStmtKind::Let { pattern, ty, from_sources, init, else_branch, .. } => {
+            from_sources.is_empty()
+                && pat_is_pure(pattern)
+                && ty.as_deref().is_none_or(type_is_builtin_pure)
+                && expr_is_pure(init)
+                && else_branch.as_deref().is_none_or(block_is_pure)
+        }
+        HirStmtKind::Assign { target, value, .. } => expr_is_pure(target) && expr_is_pure(value),
+        HirStmtKind::Expr { expr, .. } => expr_is_pure(expr),
+        HirStmtKind::Defer { .. }
+        | HirStmtKind::ErrDefer { .. }
+        | HirStmtKind::WorkgroupVar { .. }
+        | HirStmtKind::Item => false,
+    }) && block.tail.as_deref().is_none_or(expr_is_pure)
+}
+
+fn expr_is_pure(expr: &HirExpr) -> bool {
+    match &expr.kind {
+        HirExprKind::Literal(_) | HirExprKind::Continue { .. } => true,
+        HirExprKind::Path { res: Resolution::Local(_), .. } => true,
+        HirExprKind::Unary { expr, .. } => expr_is_pure(expr),
+        HirExprKind::Binary { lhs, rhs, .. } | HirExprKind::Index { base: lhs, index: rhs } => {
+            expr_is_pure(lhs) && expr_is_pure(rhs)
+        }
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => es.iter().all(expr_is_pure),
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => block_is_pure(b),
+        HirExprKind::If { cond, then_branch, else_branch } => {
+            expr_is_pure(cond)
+                && block_is_pure(then_branch)
+                && else_branch.as_deref().is_none_or(expr_is_pure)
+        }
+        HirExprKind::While { cond, body, .. } => expr_is_pure(cond) && block_is_pure(body),
+        HirExprKind::Match { scrutinee, arms } => {
+            expr_is_pure(scrutinee)
+                && arms.iter().all(|a| {
+                    pat_is_pure(&a.pattern)
+                        && a.guard.as_ref().is_none_or(expr_is_pure)
+                        && expr_is_pure(&a.body)
+                })
+        }
+        HirExprKind::Break { value, .. } | HirExprKind::Return(value) => {
+            value.as_deref().is_none_or(expr_is_pure)
+        }
+        HirExprKind::Range { start, end, .. } => {
+            start.as_deref().is_none_or(expr_is_pure) && end.as_deref().is_none_or(expr_is_pure)
+        }
+        HirExprKind::FormatString { parts } => parts.iter().all(|p| match p {
+            HirFormatPart::Literal(_) => true,
+            HirFormatPart::Expr { expr, .. } => expr_is_pure(expr),
+        }),
+        _ => false,
+    }
+}
+
+fn rebase_fn(f: &mut HirFn, hir_base: u32, local_base: u32) {
+    for p in &mut f.params {
+        p.local.0 -= local_base;
+        if let Some(t) = &mut p.ty {
+            rebase_type(t, hir_base);
+        }
+    }
+    if let Some(ret) = &mut f.ret {
+        rebase_type(ret, hir_base);
+    }
+    if let Some(b) = &mut f.body {
+        rebase_block(b, hir_base, local_base);
+    }
+}
+
+fn rebase_type(t: &mut HirType, hir_base: u32) {
+    t.id.0 -= hir_base;
+    match &mut t.kind {
+        HirTypeKind::Named { args, .. } => {
+            for a in args {
+                rebase_type(a, hir_base);
+            }
+        }
+        HirTypeKind::Tuple(ts) => {
+            for x in ts {
+                rebase_type(x, hir_base);
+            }
+        }
+        HirTypeKind::Array { elem, .. } | HirTypeKind::Slice(elem) => rebase_type(elem, hir_base),
+        HirTypeKind::Fn { params, ret, .. } => {
+            for (_, p) in params {
+                rebase_type(p, hir_base);
+            }
+            rebase_type(ret, hir_base);
+        }
+        HirTypeKind::Infer | HirTypeKind::Error => {}
+    }
+}
+
+fn rebase_block(b: &mut HirBlock, hir_base: u32, local_base: u32) {
+    b.id.0 -= hir_base;
+    for s in &mut b.stmts {
+        s.id.0 -= hir_base;
+        match &mut s.kind {
+            HirStmtKind::Let { pattern, ty, init, else_branch, .. } => {
+                rebase_pat(pattern, hir_base, local_base);
+                if let Some(t) = ty {
+                    rebase_type(t, hir_base);
+                }
+                rebase_expr(init, hir_base, local_base);
+                if let Some(eb) = else_branch {
+                    rebase_block(eb, hir_base, local_base);
+                }
+            }
+            HirStmtKind::Assign { target, value, .. } => {
+                rebase_expr(target, hir_base, local_base);
+                rebase_expr(value, hir_base, local_base);
+            }
+            HirStmtKind::Expr { expr, .. } => rebase_expr(expr, hir_base, local_base),
+            _ => {}
+        }
+    }
+    if let Some(t) = &mut b.tail {
+        rebase_expr(t, hir_base, local_base);
+    }
+}
+
+fn rebase_pat(p: &mut HirPattern, hir_base: u32, local_base: u32) {
+    p.id.0 -= hir_base;
+    match &mut p.kind {
+        HirPatternKind::Binding { local, subpattern, .. } => {
+            local.0 -= local_base;
+            if let Some(sp) = subpattern {
+                rebase_pat(sp, hir_base, local_base);
+            }
+        }
+        HirPatternKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                rebase_pat(s, hir_base, local_base);
+            }
+            if let Some(e) = end {
+                rebase_pat(e, hir_base, local_base);
+            }
+        }
+        HirPatternKind::Tuple(ps) | HirPatternKind::Or(ps) => {
+            for x in ps {
+                rebase_pat(x, hir_base, local_base);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rebase_expr(e: &mut HirExpr, hir_base: u32, local_base: u32) {
+    e.id.0 -= hir_base;
+    match &mut e.kind {
+        HirExprKind::Path { res: Resolution::Local(l), .. } => {
+            l.0 -= local_base;
+        }
+        HirExprKind::Unary { expr, .. } => {
+            rebase_expr(expr, hir_base, local_base);
+        }
+        HirExprKind::Binary { lhs, rhs, .. } | HirExprKind::Index { base: lhs, index: rhs } => {
+            rebase_expr(lhs, hir_base, local_base);
+            rebase_expr(rhs, hir_base, local_base);
+        }
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            for x in es {
+                rebase_expr(x, hir_base, local_base);
+            }
+        }
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
+            rebase_block(b, hir_base, local_base);
+        }
+        HirExprKind::If { cond, then_branch, else_branch } => {
+            rebase_expr(cond, hir_base, local_base);
+            rebase_block(then_branch, hir_base, local_base);
+            if let Some(eb) = else_branch {
+                rebase_expr(eb, hir_base, local_base);
+            }
+        }
+        HirExprKind::While { cond, body, .. } => {
+            rebase_expr(cond, hir_base, local_base);
+            rebase_block(body, hir_base, local_base);
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            rebase_expr(scrutinee, hir_base, local_base);
+            for a in arms {
+                rebase_pat(&mut a.pattern, hir_base, local_base);
+                if let Some(g) = &mut a.guard {
+                    rebase_expr(g, hir_base, local_base);
+                }
+                rebase_expr(&mut a.body, hir_base, local_base);
+            }
+        }
+        HirExprKind::Break { value, .. } | HirExprKind::Return(value) => {
+            if let Some(v) = value {
+                rebase_expr(v, hir_base, local_base);
+            }
+        }
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                rebase_expr(s, hir_base, local_base);
+            }
+            if let Some(en) = end {
+                rebase_expr(en, hir_base, local_base);
+            }
+        }
+        HirExprKind::FormatString { parts } => {
+            for p in parts {
+                if let HirFormatPart::Expr { expr, .. } = p {
+                    rebase_expr(expr, hir_base, local_base);
+                }
+            }
+        }
+        _ => {}
+    }
+}
