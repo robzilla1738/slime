@@ -2442,7 +2442,8 @@ pub fn write_response_to_stream(
     }
     let dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
     let mut hdr = String.from("HTTP/1.1 ")
-    hdr.push_u64_dec(resp.status.to_u64())
+    let st_s = push_u64_dec(resp.status.to_u64())
+    hdr.push_str(st_s.as_str())
     hdr.push_str(" ")
     hdr.push_str(status_reason_str(resp.status))
     hdr.push_str("\r\n")
@@ -2457,7 +2458,8 @@ pub fn write_response_to_stream(
         if eb[eb.len() - 1usize] != 10u8 { hdr.push_str("\r\n") }
     }
     hdr.push_str("Content-Length: ")
-    hdr.push_u64_dec(resp.body.len().to_u64())
+    let cl_s = push_u64_dec(resp.body.len().to_u64())
+    hdr.push_str(cl_s.as_str())
     hdr.push_str("\r\n")
     if !keep_alive && !has_header_ci(extra, "connection") {
         hdr.push_str("Connection: close\r\n")
