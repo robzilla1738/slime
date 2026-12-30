@@ -94,9 +94,9 @@ impl<'a> FnEmitter<'a> {
         &mut self,
         slice_ptr: &str,
         elem_ty: &Type,
-        width: Option<u32>,
+        shape: Option<&NarrowShape>,
     ) -> (String, String, String, &'static str, String, String, Option<(String, String)>) {
-        let (elem_sz, elem_align) = storage_layout(self.m, elem_ty, self.opts.target, width);
+        let (elem_sz, elem_align) = shaped_storage_layout(self.m, elem_ty, self.opts.target, shape);
         let stride = align_up(elem_sz, elem_align);
         let len_p = self.next_tmp();
         let data_pp = self.next_tmp();
@@ -187,7 +187,7 @@ impl<'a> FnEmitter<'a> {
         &mut self,
         slice_ptr: &str,
         elem_ty: &Type,
-        width: Option<u32>,
+        shape: Option<&NarrowShape>,
         cache_key: Option<LocalId>,
     ) -> (String, String, String) {
         let adapted = self.m.adapted_slice_elements.contains(elem_ty);
@@ -209,7 +209,7 @@ impl<'a> FnEmitter<'a> {
             }
         }
         if !adapted {
-            let (elem_sz, elem_align) = storage_layout(self.m, elem_ty, self.opts.target, width);
+            let (elem_sz, elem_align) = shaped_storage_layout(self.m, elem_ty, self.opts.target, shape);
             let stride = align_up(elem_sz, elem_align);
             let fits_fast = match self.opts.target {
                 Target::Native => stride <= 2_147_483_647,
@@ -218,7 +218,7 @@ impl<'a> FnEmitter<'a> {
             if fits_fast {
                 self.slice_checks.insert((elem_sz, elem_align));
                 let (data_p, len_i64, len_i32, len_ty, check_len, len_bad, nz_pbad) =
-                    self.emit_slice_header_conds(slice_ptr, elem_ty, width);
+                    self.emit_slice_header_conds(slice_ptr, elem_ty, shape);
                 let slow = self.next_lbl("slice_bad");
                 let ok = self.next_lbl("slice_ok");
                 // Branch sequentially rather than folding `len_bad | (nz & pbad)`
@@ -332,7 +332,7 @@ impl<'a> FnEmitter<'a> {
             }
         };
 
-        let (elem_sz, elem_align) = storage_layout(self.m, elem_ty, self.opts.target, width);
+        let (elem_sz, elem_align) = shaped_storage_layout(self.m, elem_ty, self.opts.target, shape);
         let stride = align_up(elem_sz, elem_align);
 
         let mut bytes = self.next_tmp();

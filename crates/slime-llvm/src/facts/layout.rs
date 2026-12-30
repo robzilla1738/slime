@@ -9,22 +9,75 @@ pub(crate) fn math_symbol(target: Target, name: &str, single: bool) -> String {
     format!("__slime_cr_{name}{suffix}")
 }
 
-pub(crate) fn field_width(m: &Module, id: slime_mir::StructId, i: usize, target: Target) -> Option<u32> {
-    if target == Target::Native { m.narrow_fields.get(&(id, i)).copied() } else { None }
+pub(crate) fn field_narrow_shape(
+    m: &Module,
+    id: slime_mir::StructId,
+    i: usize,
+    target: Target,
+) -> Option<NarrowShape> {
+    if target == Target::Native { m.field_narrow_shape(id, i) } else { None }
 }
 
-pub(crate) fn storage_type(m: &Module, ty: &Type, width: Option<u32>) -> String {
-    match (width, ty) {
-        (Some(bits), Type::Array(_, n)) => format!("[{n} x i{bits}]"),
-        (Some(bits), ty) if ty.is_int() => format!("i{bits}"),
+pub(crate) fn shaped_storage_type(
+    m: &Module,
+    ty: &Type,
+    shape: Option<&NarrowShape>,
+) -> String {
+    match (shape, ty) {
+        (Some(NarrowShape::Bits(bits)), Type::Array(elem, n)) if elem.is_int_or_int_array() => {
+            format!("[{n} x {}]", shaped_storage_type(m, elem, shape))
+        }
+        (Some(NarrowShape::Array(inner)), Type::Array(elem, n)) => {
+            format!("[{n} x {}]", shaped_storage_type(m, elem, Some(inner)))
+        }
+        (Some(NarrowShape::Tuple(fields)), Type::Tuple(elems)) => {
+            if elems.is_empty() {
+                "{}".into()
+            } else {
+                let parts: Vec<String> = elems
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| shaped_storage_type(m, e, fields.get(i).and_then(Option::as_ref)))
+                    .collect();
+                format!("{{ {} }}", parts.join(", "))
+            }
+        }
+        (Some(NarrowShape::Bits(bits)), ty) if ty.is_int() => format!("i{bits}"),
         _ => llvm_type(m, ty),
     }
 }
 
 pub fn storage_layout(m: &Module, ty: &Type, target: Target, width: Option<u32>) -> (u32, u32) {
-    match (width, ty) {
-        (Some(bits), Type::Array(_, n)) => (n.saturating_mul(bits / 8), bits / 8),
-        (Some(bits), ty) if ty.is_int() => (bits / 8, bits / 8),
+    shaped_storage_layout(m, ty, target, width.map(NarrowShape::Bits).as_ref())
+}
+
+pub(crate) fn shaped_storage_layout(
+    m: &Module,
+    ty: &Type,
+    target: Target,
+    shape: Option<&NarrowShape>,
+) -> (u32, u32) {
+    match (shape, ty) {
+        (Some(NarrowShape::Bits(bits)), Type::Array(elem, n)) if elem.is_int_or_int_array() => {
+            let (es, ea) = shaped_storage_layout(m, elem, target, shape);
+            (align_up(es, ea).saturating_mul(*n), ea)
+        }
+        (Some(NarrowShape::Array(inner)), Type::Array(elem, n)) => {
+            let (es, ea) = shaped_storage_layout(m, elem, target, Some(inner));
+            (align_up(es, ea).saturating_mul(*n), ea)
+        }
+        (Some(NarrowShape::Tuple(fields)), Type::Tuple(elems)) => {
+            let mut off = 0u32;
+            let mut max_a = 1u32;
+            for (i, e) in elems.iter().enumerate() {
+                let (s, a) =
+                    shaped_storage_layout(m, e, target, fields.get(i).and_then(Option::as_ref));
+                off = align_up(off, a).saturating_add(s);
+                max_a = max_a.max(a);
+            }
+            (align_up(off, max_a), max_a)
+        }
+        (Some(NarrowShape::Bits(bits)), ty) if ty.is_int() => (bits / 8, bits / 8),
         _ => llvm_type_size_align(m, ty, target),
     }
 }
@@ -90,7 +143,7 @@ pub fn llvm_type_size_align(m: &Module, ty: &Type, target: Target) -> (u32, u32)
             let mut off = 0u32;
             let mut max_a = 1u32;
             for (i, f) in def.fields.iter().enumerate() {
-                let (s, a) = storage_layout(m, &f.ty, target, field_width(m, *sid, i, target));
+                let (s, a) = shaped_storage_layout(m, &f.ty, target, field_narrow_shape(m, *sid, i, target).as_ref());
                 off = align_up(off, a);
                 off = off.saturating_add(s);
                 max_a = max_a.max(a);
@@ -248,26 +301,32 @@ pub(crate) fn llvm_const(c: &ConstValue) -> String {
     }
 }
 
-// Subviews and reborrows preserve the stride of their originating slice.
-pub(crate) fn view_widths(f: &Function, target: Target) -> Vec<Option<u32>> {
-    let mut widths = vec![None; f.locals.len()];
+// Subviews and reborrows preserve the stride and tuple shape of their originating storage.
+pub(crate) fn view_shapes(f: &Function, target: Target) -> Vec<Option<NarrowShape>> {
+    let mut shapes: Vec<Option<NarrowShape>> = if target == Target::Native {
+        f.locals.iter().map(|l| f.local_narrow_shape(l.id)).collect()
+    } else {
+        vec![None; f.locals.len()]
+    };
     if target != Target::Native {
-        return widths;
-    }
-    for (&local, &width) in &f.narrow_views {
-        widths[local.index()] = Some(width);
+        return shapes;
     }
     loop {
         let mut changed = false;
         for stmt in f.blocks.iter().flat_map(|b| &b.stmts) {
             let Statement::Assign { place, rvalue, .. } = stmt else { continue };
             let dst = place.local.index();
-            if !place.is_plain_local() || widths[dst].is_some() || !(f.locals[dst].ty.is_scoped_borrow() || matches!(f.locals[dst].ty, Type::Array(..))) {
+            if dst < f.param_count
+                || !place.is_plain_local()
+                || shapes[dst].is_some()
+                || !(f.locals[dst].ty.is_scoped_borrow()
+                    || matches!(f.locals[dst].ty, Type::Array(..) | Type::Tuple(_)))
+            {
                 continue;
             }
             let src = match rvalue {
                 Rvalue::StaticBytes(_) => {
-                    widths[dst] = Some(8);
+                    shapes[dst] = Some(NarrowShape::Bits(8));
                     changed = true;
                     continue;
                 }
@@ -275,12 +334,18 @@ pub(crate) fn view_widths(f: &Function, target: Target) -> Vec<Option<u32>> {
                 | Rvalue::Borrow { place: p, .. }
                 | Rvalue::BufferView { table: p, .. }
                 | Rvalue::FreezeBuffer { table: p }
-                | Rvalue::Subslice { place: p, .. } => p.local.index(),
+                | Rvalue::Subslice { place: p, .. }
+                    if p.is_plain_local() =>
+                {
+                    p.local.index()
+                }
                 _ => continue,
             };
-            widths[dst] = widths[src];
-            changed |= widths[dst].is_some();
+            shapes[dst] = shapes[src].clone();
+            changed |= shapes[dst].is_some();
         }
-        if !changed { return widths; }
+        if !changed {
+            return shapes;
+        }
     }
 }

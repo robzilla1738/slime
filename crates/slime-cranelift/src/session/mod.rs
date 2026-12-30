@@ -1160,6 +1160,8 @@ impl LiveSession {
             && old.linear_structs == next.linear_structs
             && old.linear_enums == next.linear_enums
             && old.narrow_fields == next.narrow_fields
+            && old.narrow_field_shapes == next.narrow_field_shapes
+            && old.narrow_buffer_shapes == next.narrow_buffer_shapes
             && old.adapted_slice_elements == next.adapted_slice_elements
             && old.extern_fns.is_empty()
             && next.extern_fns.is_empty()

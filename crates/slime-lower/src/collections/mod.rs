@@ -6,7 +6,8 @@ use super::*;
 pub(crate) mod storage;
 pub(crate) mod methods;
 
-pub(crate) type BufferTypes = HashMap<(Type, Option<u32>), (ElemTypeId, slime_mir::TableId)>;
+pub(crate) type BufferTypes =
+    HashMap<(Type, Option<slime_mir::NarrowShape>), (ElemTypeId, slime_mir::TableId)>;
 
 fn word(x: u32) -> Operand {
     Operand::Const(ConstValue::U32(x))

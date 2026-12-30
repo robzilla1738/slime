@@ -52,12 +52,12 @@ fn col_meta_for(m: &Module, etid: u32, target: Target) -> (String, bool, Vec<(St
         .into_iter()
         .enumerate()
         .map(|(i, (_, ty))| {
-            let width = match elem_ty {
-                Type::Struct(id) => field_width(m, *id, i, target),
+            let shape = match elem_ty {
+                Type::Struct(id) => field_narrow_shape(m, *id, i, target),
                 _ => None,
             };
-            let (sz, _) = storage_layout(m, &ty, target, width);
-            (storage_type(m, &ty, width), ty, sz as u64)
+            let (sz, _) = shaped_storage_layout(m, &ty, target, shape.as_ref());
+            (shaped_storage_type(m, &ty, shape.as_ref()), ty, sz as u64)
         })
         .collect();
     (row_ty, is_struct, cols)
@@ -90,8 +90,8 @@ pub(crate) fn emit_helpers_for_type(
     let row_ty = llvm_type(m, &tt.elem_ty);
     let is_struct = matches!(tt.elem_ty, Type::Struct(_));
     let col_meta: Vec<_> = layout.iter().map(|col| {
-        let (sz, _) = storage_layout(m, &col.ty, target, col.width);
-        (storage_type(m, &col.ty, col.width), col.ty.clone(), sz as u64)
+        let (sz, _) = shaped_storage_layout(m, &col.ty, target, col.shape.as_ref());
+        (shaped_storage_type(m, &col.ty, col.shape.as_ref()), col.ty.clone(), sz as u64)
     }).collect();
     let col_count = col_meta.len();
     let has_nonzero_col = col_meta.iter().any(|(_, _, sz)| *sz > 0);

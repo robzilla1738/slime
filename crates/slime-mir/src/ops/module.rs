@@ -1,4 +1,5 @@
 use super::*;
+use crate::NarrowShape;
 
 /// Build observations, kept outside Function so timing cannot affect IR equality.
 #[derive(Clone, Debug)]
@@ -128,6 +129,12 @@ pub struct Module {
     /// Physical integer widths (bits) at ABI boundaries. Values in MIR registers
     /// are still sign- or zero-extended to 32 bits for arithmetic.
     pub narrow_fields: std::collections::BTreeMap<(StructId, usize), u32>,
+    /// Recursive narrow storage shapes for struct fields containing tuples with
+    /// narrow integer arrays (plain scalar/array widths remain in `narrow_fields`).
+    pub narrow_field_shapes: std::collections::BTreeMap<(StructId, usize), NarrowShape>,
+    /// Recursive narrow storage shapes for contiguous buffer elements (`Vec<T>`)
+    /// containing tuples with narrow integer arrays.
+    pub narrow_buffer_shapes: std::collections::BTreeMap<ElemTypeId, NarrowShape>,
     /// Native element types whose slice ABI includes storage operations.
     /// Every view of the same type shares the descriptor, including views
     /// created from local arrays and passed to a foreign-capable helper.
@@ -199,6 +206,8 @@ impl Module {
             linear_enums: Default::default(),
             unpacked_linear_temps: Default::default(),
             narrow_fields: Default::default(),
+            narrow_field_shapes: Default::default(),
+            narrow_buffer_shapes: Default::default(),
             adapted_slice_elements: Vec::new(),
             assertion_messages: Default::default(),
             enums: Vec::new(),
@@ -516,6 +525,23 @@ impl Module {
             }
             _ => false,
         }
+    }
+
+    pub fn field_narrow_shape(&self, id: StructId, field: usize) -> Option<NarrowShape> {
+        self.narrow_field_shapes
+            .get(&(id, field))
+            .cloned()
+            .or_else(|| self.narrow_fields.get(&(id, field)).copied().map(NarrowShape::Bits))
+    }
+
+    pub fn buffer_narrow_shape(&self, id: ElemTypeId) -> Option<NarrowShape> {
+        self.narrow_buffer_shapes.get(&id).cloned().or_else(|| {
+            self.table_types
+                .get(id.index())
+                .and_then(|tt| tt.buffer.as_ref())
+                .and_then(|b| b.narrow_bits)
+                .map(NarrowShape::Bits)
+        })
     }
 
     pub fn soa_columns_for(&self, elem_ty: &Type) -> Vec<(String, Type)> {
