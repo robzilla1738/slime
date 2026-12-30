@@ -909,6 +909,7 @@ version = "0.0.10"
 name = "slime-llvm"
 version = "0.0.10"
 dependencies = [
+ "flate2",
  "shlex",
  "slime-diagnostics",
  "slime-mir",

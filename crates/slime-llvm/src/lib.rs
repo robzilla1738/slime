@@ -6,6 +6,7 @@ mod debug;
 pub mod cgu;
 pub mod driver;
 pub mod emit;
+pub mod runtime_embeds;
 mod wasm_math;
 
 pub use emit::calls::{app_adapter, result_main};
