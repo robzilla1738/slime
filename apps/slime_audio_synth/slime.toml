@@ -1,0 +1,11 @@
+[package]
+name = "slime_audio_synth"
+version = "0.1.0"
+edition = "2026"
+
+[lib]
+path = "src/main.slime"
+
+[dependencies]
+audio_biquad = { path = "../../packages/audio_biquad", capabilities = [] }
+audio_graph = { path = "../../packages/audio_graph", capabilities = [] }

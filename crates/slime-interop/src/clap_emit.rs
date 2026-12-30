@@ -66,6 +66,11 @@ pub fn emit_clap_descriptor_header(contract: &AudioContract, options: &ClapEmitO
         contract.cmd.as_ref().map_or(0, |c| c.byte_size)
     );
     let _ = writeln!(out, "#define SLIME_CLAP_PARAM_COUNT {}", contract.params.len());
+    let _ = writeln!(
+        out,
+        "#define SLIME_CLAP_HAS_AUDIO_INPUTS {}",
+        i32::from(contract.has_inputs)
+    );
     let _ = writeln!(out, "#define SLIME_CLAP_HAS_INIT {}", i32::from(contract.has_init));
     let _ = writeln!(out, "#define SLIME_CLAP_HAS_EVENT {}", i32::from(contract.has_event));
     let _ = writeln!(
@@ -212,19 +217,37 @@ pub fn emit_clap_descriptor_header(contract: &AudioContract, options: &ClapEmitO
     }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "static inline void slime_clap_bind_process(void *state_bytes, const void *params_bytes, float sample_rate, float *left, float *right, size_t frames) {{"
-    );
-    let _ = writeln!(out, "    {params_ty} p;");
-    let _ = writeln!(out, "    __builtin_memcpy(&p, params_bytes, sizeof(p));");
-    let _ = writeln!(out, "    SlimeMutSlice_F32 lslice = {{ left, frames }};");
-    let _ = writeln!(out, "    SlimeMutSlice_F32 rslice = {{ right, frames }};");
-    let _ = writeln!(
-        out,
-        "    dsp_process(({state_ty} *)state_bytes, p, sample_rate, lslice, rslice);"
-    );
-    let _ = writeln!(out, "}}");
+    if contract.has_inputs {
+        let _ = writeln!(
+            out,
+            "static inline void slime_clap_bind_process_fx(void *state_bytes, const void *params_bytes, float sample_rate, const float *in_left, const float *in_right, float *left, float *right, size_t frames) {{"
+        );
+        let _ = writeln!(out, "    {params_ty} p;");
+        let _ = writeln!(out, "    __builtin_memcpy(&p, params_bytes, sizeof(p));");
+        let _ = writeln!(out, "    SlimeSlice_F32 ilslice = {{ in_left, frames }};");
+        let _ = writeln!(out, "    SlimeSlice_F32 irslice = {{ in_right, frames }};");
+        let _ = writeln!(out, "    SlimeMutSlice_F32 lslice = {{ left, frames }};");
+        let _ = writeln!(out, "    SlimeMutSlice_F32 rslice = {{ right, frames }};");
+        let _ = writeln!(
+            out,
+            "    dsp_process(({state_ty} *)state_bytes, p, sample_rate, ilslice, irslice, lslice, rslice);"
+        );
+        let _ = writeln!(out, "}}");
+    } else {
+        let _ = writeln!(
+            out,
+            "static inline void slime_clap_bind_process(void *state_bytes, const void *params_bytes, float sample_rate, float *left, float *right, size_t frames) {{"
+        );
+        let _ = writeln!(out, "    {params_ty} p;");
+        let _ = writeln!(out, "    __builtin_memcpy(&p, params_bytes, sizeof(p));");
+        let _ = writeln!(out, "    SlimeMutSlice_F32 lslice = {{ left, frames }};");
+        let _ = writeln!(out, "    SlimeMutSlice_F32 rslice = {{ right, frames }};");
+        let _ = writeln!(
+            out,
+            "    dsp_process(({state_ty} *)state_bytes, p, sample_rate, lslice, rslice);"
+        );
+        let _ = writeln!(out, "}}");
+    }
     let _ = writeln!(out);
     let _ = writeln!(
         out,

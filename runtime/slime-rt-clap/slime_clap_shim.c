@@ -216,7 +216,11 @@ static bool slime_parse_value(const char *text, double *out) {
 
 static const slime_dsp_vtable_t g_default_vtable = {
     .epoch = 0,
+#if SLIME_CLAP_HAS_AUDIO_INPUTS
+    .process_fx = slime_clap_bind_process_fx,
+#else
     .process = slime_clap_bind_process,
+#endif
     .event = slime_clap_bind_event,
 };
 
@@ -403,15 +407,15 @@ static void slime_apply_event(SlimeClapPlugin *p, const slime_dsp_vtable_t *vt, 
 /* ---- clap_plugin_audio_ports ---- */
 static uint32_t CLAP_ABI ext_audio_ports_count(const clap_plugin_t *plugin, bool is_input) {
     (void)plugin;
-    return is_input ? 0u : 1u;
+    return is_input ? (uint32_t)SLIME_CLAP_HAS_AUDIO_INPUTS : 1u;
 }
 
 static bool CLAP_ABI ext_audio_ports_get(const clap_plugin_t *plugin, uint32_t index, bool is_input, clap_audio_port_info_t *info) {
     (void)plugin;
-    if (is_input || index != 0u || !info) return false;
+    if ((is_input && !SLIME_CLAP_HAS_AUDIO_INPUTS) || index != 0u || !info) return false;
     memset(info, 0, sizeof(*info));
     info->id = 0u;
-    memcpy(info->name, "Main Out", 9);
+    memcpy(info->name, is_input ? "Main In" : "Main Out", is_input ? 8u : 9u);
     info->flags = CLAP_AUDIO_PORT_IS_MAIN;
     info->channel_count = 2u;
     info->port_type = CLAP_PORT_STEREO;
@@ -427,12 +431,12 @@ static const clap_plugin_audio_ports_t g_ext_audio_ports = {
 /* ---- clap_plugin_note_ports ---- */
 static uint32_t CLAP_ABI ext_note_ports_count(const clap_plugin_t *plugin, bool is_input) {
     (void)plugin;
-    return is_input ? 1u : 0u;
+    return is_input ? (uint32_t)SLIME_CLAP_HAS_EVENT : 0u;
 }
 
 static bool CLAP_ABI ext_note_ports_get(const clap_plugin_t *plugin, uint32_t index, bool is_input, clap_note_port_info_t *info) {
     (void)plugin;
-    if (!is_input || index != 0u || !info) return false;
+    if (!is_input || !SLIME_CLAP_HAS_EVENT || index != 0u || !info) return false;
     memset(info, 0, sizeof(*info));
     info->id = 0u;
     info->supported_dialects = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI;
@@ -621,7 +625,11 @@ static const clap_plugin_state_t g_ext_state = {
 /* ---- Optional slime.hotswap extension ---- */
 static bool CLAP_ABI ext_hotswap_swap(const clap_plugin_t *plugin, const slime_dsp_vtable_t *next_vtable) {
     SlimeClapPlugin *p = (SlimeClapPlugin *)plugin->plugin_data;
+#if SLIME_CLAP_HAS_AUDIO_INPUTS
+    if (!p || !next_vtable || !next_vtable->process_fx) return false;
+#else
     if (!p || !next_vtable || !next_vtable->process) return false;
+#endif
     const slime_dsp_vtable_t *prev = atomic_exchange_explicit(&p->active_vtable, next_vtable, memory_order_seq_cst);
     /* Wait for any in-flight audio callback that observed `prev` to exit. */
     uint64_t seen = atomic_load_explicit(&p->rt_seq, memory_order_seq_cst);
@@ -783,6 +791,8 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *plugin, 
     }
     uint32_t frames = process->frames_count;
     bool has_out = (frames > 0u && process->audio_outputs_count > 0u && process->audio_outputs != NULL);
+    const float *in_left = NULL;
+    const float *in_right = NULL;
     float *left = NULL;
     float *right = NULL;
     clap_audio_buffer_t *out = NULL;
@@ -799,6 +809,13 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *plugin, 
         if (slime_bufs_overlap(left, right, frames)) {
             return CLAP_PROCESS_ERROR;
         }
+#if SLIME_CLAP_HAS_AUDIO_INPUTS
+        if (process->audio_inputs_count < 1u || !process->audio_inputs || process->audio_inputs[0].channel_count < 2u || !process->audio_inputs[0].data32 || !process->audio_inputs[0].data32[0] || !process->audio_inputs[0].data32[1]) {
+            return CLAP_PROCESS_ERROR;
+        }
+        in_left = process->audio_inputs[0].data32[0];
+        in_right = process->audio_inputs[0].data32[1];
+#endif
         for (uint32_t bi = 0u; bi < process->audio_inputs_count; bi++) {
             const clap_audio_buffer_t *in = &process->audio_inputs[bi];
             if (!in->data32) continue;
@@ -834,14 +851,23 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *plugin, 
         uint32_t ev_time = hdr->time;
         if (ev_time > frames) ev_time = frames;
         if (ev_time > cursor) {
+#if SLIME_CLAP_HAS_AUDIO_INPUTS
+            vt->process_fx(p->state, p->eff_params, p->sample_rate, in_left + cursor, in_right + cursor, left + cursor, right + cursor, ev_time - cursor);
+#else
             vt->process(p->state, p->eff_params, p->sample_rate, left + cursor, right + cursor, ev_time - cursor);
+#endif
             cursor = ev_time;
         }
         slime_apply_event(p, vt, hdr);
     }
     if (cursor < frames) {
+#if SLIME_CLAP_HAS_AUDIO_INPUTS
+        vt->process_fx(p->state, p->eff_params, p->sample_rate, in_left + cursor, in_right + cursor, left + cursor, right + cursor, frames - cursor);
+#else
         vt->process(p->state, p->eff_params, p->sample_rate, left + cursor, right + cursor, frames - cursor);
+#endif
     }
+    (void)in_left; (void)in_right;
 
     atomic_store_explicit(&p->rt_epoch, vt->epoch, memory_order_release);
     atomic_store_explicit(&p->rt_seq, seq + 2u, memory_order_release);
@@ -881,9 +907,11 @@ static void CLAP_ABI plugin_on_main_thread(const clap_plugin_t *plugin) {
 }
 
 static const char *const g_plugin_features[] = {
-    CLAP_PLUGIN_FEATURE_INSTRUMENT,
-    CLAP_PLUGIN_FEATURE_SYNTHESIZER,
-    CLAP_PLUGIN_FEATURE_STEREO,
+#if SLIME_CLAP_HAS_AUDIO_INPUTS
+    CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_FILTER, CLAP_PLUGIN_FEATURE_STEREO,
+#else
+    CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_SYNTHESIZER, CLAP_PLUGIN_FEATURE_STEREO,
+#endif
     NULL,
 };
 
