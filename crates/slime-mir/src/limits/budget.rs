@@ -589,7 +589,7 @@ mod tests {
         assert_eq!(budget.limit_bytes(), 70);
         assert!(budget.try_charge(25).is_ok());
         assert_eq!(
-            budget.try_charge(10).unwrap_err().kind,
+            budget.try_charge(10).expect_err("over inner cap").kind,
             AllocErrorKind::BudgetExceeded
         );
         // Deeper scope asking for 1000 bytes stays capped at enclosing 70 bytes.
@@ -608,7 +608,7 @@ mod tests {
         budget.set_fail_on_alloc(2);
         assert!(budget.try_charge(1).is_ok());
         assert_eq!(
-            budget.try_charge(1).unwrap_err().kind,
+            budget.try_charge(1).expect_err("injected fault").kind,
             AllocErrorKind::FaultInjected
         );
         assert!(budget.try_charge(1).is_ok());
@@ -616,9 +616,9 @@ mod tests {
 
     #[test]
     fn checked_alloc_bytes_rejects_overflow() {
-        assert_eq!(checked_alloc_bytes(8, 16).unwrap(), 128);
+        assert_eq!(checked_alloc_bytes(8, 16).expect("valid mul"), 128);
         assert_eq!(
-            checked_alloc_bytes(u64::MAX, 2).unwrap_err().kind,
+            checked_alloc_bytes(u64::MAX, 2).expect_err("overflow").kind,
             AllocErrorKind::Overflow
         );
     }
