@@ -793,3 +793,32 @@ All resource APIs compile cleanly under `-std=c11 -Wall -Wextra -Werror -pedanti
   - `box_dyn` (`Box<dyn Trait>` heap allocation and dynamic dispatch).
 - `slime inspect layout` reports `is_zst` (`true` when `cpu_size_bytes == 0`).
 - **Proposed surface syntax (not yet accepted in parser/checker):** passing an explicit `alloc: Alloc` memory-resource parameter directly in `.slime` function signatures and `arena`/`pool` block syntax remains **proposed**; today explicit allocation choices use the C runtime APIs above, `with_capacity`, `try_push`, `try_insert`, `fmt_into`, and `@no_alloc`.
+
+---
+
+## 8. Trusted Systems Primitives, Obligations & Workspace Bans (`L13`)
+
+Low-level systems code lives behind declared trust boundaries (`trusted = true` in `slime.toml` and explicit `allow_trusted = true` on parent dependency edges). Ordinary packages cannot introduce `extern "c"`, `Ptr<T>`, `MutPtr<T>`, `@!trusted`, `links`, or native inputs (`E0221`).
+
+### 8.1 Freestanding C11 Primitive Interface (`runtime/slime-rt-c/slime_primitives.h`)
+
+Compiles standalone under `-std=c11 -Wall -Wextra -Werror -pedantic -DSLIME_FREESTANDING -ffreestanding` with zero libc imports (`nm -u` empty), zero process-global mutable state, and C++17 header compatibility:
+
+- **Allocator identity (`SlimeAllocId`):** non-zero resource token matched before free/realloc/DMA (`SLIME_PRIM_ERR_ALLOC_MISMATCH`).
+- **Alignment:** power-of-2 checks and overflow-safe `slime_prim_align_up` (`SLIME_PRIM_ERR_INVALID_ALIGN`, `SLIME_PRIM_ERR_OVERFLOW`).
+- **Disjoint byte ranges (`SlimeByteRange`):** overflow-safe interval checks, `slime_prim_split_range`, and non-overlapping `slime_prim_copy_disjoint` (`SLIME_PRIM_ERR_OVERLAP`).
+- **Provenance & pinning (`SlimeProvTable`, `SlimeProvToken`):** zero-heap generational slot table with permanent retirement on `UINT32_MAX`, hierarchical ancestor-chain `pin`/`unpin` validation, and multi-pass revocation reclaiming all descendant slots while rejecting live pinned ancestors (`SLIME_PRIM_ERR_STALE_PROV`, `SLIME_PRIM_ERR_PINNED`).
+- **Typed initialization (`SlimeInitSlot`):** `UNINIT -> VALID -> DROPPED` / `FAILED` state machine (zero-initialized before use) with `type_tag` matching, range-overflow validation, single-drop execution, rejection of re-initializing `VALID` slots (`SLIME_PRIM_ERR_ALREADY_INIT`), and `UNINIT -> FAILED` rollback (`SLIME_PRIM_ERR_UNINIT`, `SLIME_PRIM_ERR_DOUBLE_DROP`).
+- **Atomic ordering (`SlimeMemOrder`):** C11 memory-order validation for load, store, RMW, CAS (`failure` order validity and strength), and fences over aligned pointers (`SLIME_PRIM_ERR_BAD_ORDER`).
+- **DMA handoff (`SlimeDmaDesc`):** `CPU_OWNED -> DEVICE_SUBMITTED -> DEVICE_COMPLETE|DEVICE_CANCELLED -> RECLAIMED` with atomic acquire/release/CAS `state` transitions, provenance/`SlimePin` pinning, `RELEASE`/`ACQUIRE` fences, exclusive CPU lockout while submitted (`SLIME_PRIM_ERR_DMA_BUSY`), exact sequence matching (`SLIME_PRIM_ERR_DMA_STALE_SEQ`), and exact submitted-pin-address matching on reclaim.
+- **Volatile MMIO, checked bit fields, tagged union slots, exact layout, and compiler barrier:** value-passed `SlimeMmioRegion`, `slime_prim_bitfield_{get,set}_u64`, `SlimeUnionSlot` (with range-overflow checks), `_Static_assert` layout checks, register-local `slime_prim_bump_next_offset`, `SLIME_PRIM_DEBUG=1` trapping fast-path checks (`SLIME_PRIM_TRAP()`), `SLIME_PRIM_MUST(NULL, ...)` trapping fallback, and `slime_prim_compiler_barrier`.
+- **Remaining trusted operations registry:** `slime_prim_obligation_count()` and `slime_prim_obligation_at(i)` enumerate all 19 remaining trusted operations, their preconditions, check modes, and mapped `SlimeTrapCode` values (matching the 19 `@slime-obligation(...)` entries in `slime_primitives.h`).
+
+### 8.2 Workspace Policy, Counts & `slime verify`
+
+- `[workspace] forbid_trusted = true` bans `trusted = true`, `@!trusted`, `extern "c"`, raw pointers, `links`, and native inputs across the workspace (including non-virtual root packages and declared members) and its transitive closure (`E0221`), enforced in both `slime verify` and `verify_package_permissions` (`slime check`, `build`, `run`, `test`, `add`).
+- `[workspace] max_trusted = N` caps the total count of trusted or foreign-code packages across both `slime verify` and `verify_package_permissions`.
+- `slime audit [<file|pkg>] [--json]` scans nested `src/` trees recursively, classifies compound raw-pointer types recursively (`MutPtr` > `Callback` > `ConstPtr`), and reports `trusted_package_count`, `total_symbols`, and `total_raw_ptr_count` alongside replay fidelity.
+- `slime verify [<file|pkg>] [--strict] [--forbid-trusted] [--json]` verifies trust boundaries with exhaustive AST scanning, prints per-package counts, enforces workspace bans, and checks machine-readable `@slime-obligation(...)` comments (incl. trailing inline comments, UTF-8 text, duplicate-key and unterminated-quote rejection, and `op=fence`). Statuses are strict: `proven` only when `exact_layout` `size=S` matches a real `_Static_assert(sizeof(...) == S)` in target, `declared_valid` for valid standalone comment clauses not yet AST-bound, `runtime_checked` only when backed by a real function definition witness (ignoring comments, C prototypes, and call sites), `unproven` when a witness is missing, and `failed` for malformed or violated clauses.
+- **MIR verification:** `slime-mir` checks `extern "c"` symbol hygiene (rejecting empty and leading-`.` symbols), declaration-to-stub signature parity, `ExternArgMode::Direct` parameter type parity, `Type::U64` backing for `Slice`/`ScalarRef`, and slice/`ScalarRef` mutability and element type matching (`E_BAD_EXTERN_FN`).
+- **Proposed surface syntax (not yet accepted in parser/checker):** inline `.slime` `trusted { ... }` blocks, native `.slime` union declarations, bit-field syntax, and inline assembly syntax remain **proposed** (parser/checker work is gated on concurrent frontend ownership). Today trusted systems primitives live behind `trusted = true` packages, `@linear` safe wrappers, and `runtime/slime-rt-c/slime_primitives.h`.

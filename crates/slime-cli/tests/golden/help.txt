@@ -124,6 +124,8 @@ Commands:
   audit [<file|pkg>] [--json]                    Audit `trusted` FFI packages and replay fidelity
   add <source> [--path DIR] [--rev REV] [--registry DIR] [--pubkey HEX] [--cap C]... [--allow-trusted] [--json]
                                                  Add pinned Git or signed registry package + Trust Card
+  verify [<file|pkg>] [--strict] [--forbid-trusted] [--json]
+                                                 Verify trusted obligations and workspace bans
   publish [<pkg_dir>] --dry-run [--baseline OLD] [--json]
                                                  Run pre-publish check, Trust Card & semver diff
   lsp                                            Run Slime LSP 3.17 server over stdio

@@ -9,6 +9,7 @@ pub mod gpu;
 pub mod graph;
 pub mod ir;
 pub mod layout;
+pub mod layout_facts;
 pub mod no_alloc;
 pub mod ownership;
 pub mod release;
@@ -26,7 +27,18 @@ pub use ir::{
     Module, Operand, Place, PrintFormat, Projection, Rvalue, Statement, Terminator, UnOp,
     VtableDef,
 };
-pub use layout::{compute_struct_layout, compute_table_soa_layout, type_size_align};
+pub use layout::{
+    check_external_layout_stability, compute_struct_layout, compute_table_soa_layout,
+    derive_layout_observability, describe_layout, describe_table_layout, type_size_align,
+    validate_private_rep_change, FieldDescriptor, LayoutDescriptor, LayoutDiagnostic,
+    LayoutObservability, LayoutVisibility, PaddingRegion, StorageLayoutKind,
+};
+pub use layout_facts::{
+    analyze_field_usage, check_stable_slot, derive_graph_nonalias_facts, derive_layout_facts,
+    derive_nonalias_facts, derive_range_facts, derive_stable_index_range_facts,
+    derive_tiled_range_facts, FieldUsage, FieldUsageSummary, LayoutFacts, NonaliasFact,
+    NonaliasKind, RangeFact, RangeOrigin,
+};
 pub use no_alloc::check_no_alloc;
 pub use ownership::{check_and_insert_drops, places_conflict, OwnershipReport};
 pub use release::{check_release_invariants, is_test_or_dev_fn, release_roots};
