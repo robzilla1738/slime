@@ -496,6 +496,7 @@ pub fn relower_module(
         in_self_builtin_expansion: false,
         next_hir_id: old_hir_start,
         pending_std_uses: Vec::new(),
+        std_bindings: Vec::new(),
         has_local_std_mod: false,
         std_module: hir.std_module.as_deref(),
         diagnostics: DiagnosticBag::new(),

@@ -392,3 +392,48 @@ pub fn main() -> usize {
         .values()
         .any(|f| f.from_std && f.name == "to_uppercase"));
 }
+
+#[test]
+fn inline_mod_preserves_root_and_nested_std_imports() {
+    let hir = lower(
+        r#"
+mod LexMod { pub const LEX_K: i32 = 3i32 }
+use std.sim.{SimClock, SimSeed}
+mod Inner {
+    use std.sim.{SimClock}
+    pub fn make_inner() -> SimClock { SimClock.new(2u64) }
+}
+pub fn main() -> i32 {
+    let _c = SimClock.new(1u64)
+    let _s = SimSeed.from_u64(1u64)
+    let _i = Inner.make_inner()
+    LexMod.LEX_K
+}
+"#,
+        Edition::V04,
+    );
+    assert!(!hir.diagnostics.has_errors(), "{:?}", hir.diagnostics);
+}
+
+#[test]
+fn sibling_inline_mods_share_same_std_import_without_root_use() {
+    let hir = lower(
+        r#"
+mod ModA {
+    use std.sim.{SimClock}
+    pub fn a() -> SimClock { SimClock.new(1u64) }
+}
+mod ModB {
+    use std.sim.{SimClock}
+    pub fn b() -> SimClock { SimClock.new(2u64) }
+}
+pub fn main() -> u64 {
+    let _a = ModA.a()
+    let _b = ModB.b()
+    0u64
+}
+"#,
+        Edition::V04,
+    );
+    assert!(!hir.diagnostics.has_errors(), "{:?}", hir.diagnostics);
+}

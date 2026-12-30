@@ -130,6 +130,7 @@ struct SearchResp { total: i32, hits: Vec<SearchHit>, facets: Map<String, i32>, 
 struct ConfigResp { env: String, flags: Map<String, bool>, weights: Map<String, f64>, overrides: Map<String, Map<String, String>> }
 
 // 20. Analytics Event Batch
+@copy
 enum EventKind { Click, Purchase(i64) }
 struct AnalyticsEvent { kind: EventKind, ts: i64, props: Map<String, String> }
 struct AnalyticsBatch { batch_id: String, events: Vec<AnalyticsEvent> }
