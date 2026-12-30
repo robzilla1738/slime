@@ -564,26 +564,39 @@ buffer when a fiber yielded and resumed on another worker, so a `ResponseSent` e
 (monotonic_ns 47546157137571) was appended after `HandleClose` events for the same
 connection (monotonic_ns 47546159162343) and the archive closed with
 `incomplete_reason: ambiguous_response_framing` and `dropped_events: 1`. `d442c898`
-flushes the recording TLS buffer in `st_fiber_yield` before the fiber switch; the
-macro is a no-op outside recording builds. In the Linux preflight container on
-`d442c898`, a clean release build and a five-pair `record_perf.py --service w5` ladder
-run produced 20 record archives across clients 1/4/16/32, all complete with zero
-dropped events or bytes and no incomplete reason. That five-pair run exits only on
-the legacy statistical budget line because the release gate uses 30 pairs.
+flushed the recording TLS buffer in `st_fiber_yield`, but reviewer cedar returned the
+candidate because `slime_task_wait_fd`, `slime_task_wait_fds` and
+`st_fiber_trampoline` still switched from a fiber to its worker with raw
+`st_fiber_swap`/`SwitchToFiber` without flushing, and the flush macro was disabled on
+Windows recording builds. `44d86dee` flushes before every fiber-to-worker swap
+(including the Windows trampoline) and enables the flush on Windows; the macro
+remains a no-op in non-recording builds. Reviewer cedar's independent static test
+`tools/tests/r19_cedar_fiber_recording_flush.test.mjs` failed on the returned
+candidate on those three bypassing swaps and passes on `44d86dee`. In the Linux
+preflight container on `44d86dee`, a clean release build and five-pair
+`record_perf.py` ladder runs for both W5 and Shop produced 20 record archives each
+across clients 1/4/16/32, all complete with zero dropped events or bytes and no
+incomplete reason; both runs exit only on the legacy statistical budget line
+because the release gate uses 30 pairs.
 
 ```sh
 python3 -B bench/v008/ci/test_audit.py
 node bench/v03/w7/test_public.mjs
-# Linux preflight container, d442c898:
+# Reviewer test copied into tools/tests for the check:
+node --test tools/tests/cedar_fiber_check.tmp.test.mjs
+# Linux preflight container, 44d86dee:
 cargo build --release --locked --offline -p slime-cli --bin slime
-target/release/slime build apps/order_service/slime_native/src/main.slime --backend native --release -o target/fix-w5/default
-target/release/slime build apps/order_service/slime_native/src/main.slime --backend native --release --record-runtime -o target/fix-w5/record
-python3 -B bench/v008/cases/record_perf.py --service w5 --client c --default target/fix-w5/default/main --record target/fix-w5/record/main --out target/fix-w5/out --pairs 5
+target/release/slime build apps/order_service/slime_native/src/main.slime --backend native --release -o target/fix2/w5-default
+target/release/slime build apps/order_service/slime_native/src/main.slime --backend native --release --record-runtime -o target/fix2/w5-record
+target/release/slime build apps/slime_shop/server/main.slime --backend native --release -o target/fix2/shop-default
+target/release/slime build apps/slime_shop/server/main.slime --backend native --release --record-runtime -o target/fix2/shop-record
+python3 -B bench/v008/cases/record_perf.py --service w5 --client c --default target/fix2/w5-default/main --record target/fix2/w5-record/main --out target/fix2/w5 --pairs 5
+python3 -B bench/v008/cases/record_perf.py --service shop --client c --default target/fix2/shop-default/main --record target/fix2/shop-record/main --out target/fix2/shop --pairs 5
 ```
 
-Observed: `test_audit.py` 8/8 OK; `test_public.mjs` passed its checks with zero
-failures; the Linux five-pair run completed every arm and audited all 20 record
-archives as complete with zero drops.
+Observed: `test_audit.py` 8/8 OK; `test_public.mjs` 3/3 passed; the reviewer
+static test passed; the Linux five-pair runs completed every arm and audited all 20
+W5 and 20 Shop record archives as complete with zero drops.
 
 Remaining pre-merge facts and risks:
 
