@@ -8,15 +8,22 @@ ownership directories `ops/`, `facts/`, `simd/`, `profile/`, `calls/` and
 1,500 lines. The change moves code, visibility markers and imports; it adds no
 stub, fallback, weakened check or behavior change.
 
-- Base revision: `origin/v0.1.0/integration`
+- Object-comparison base revision: `origin/v0.1.0/integration`
   `4cc90f0be8d6851fd5decbd9e62a69d388bea7fd` (merged into the work branch at
   `85eb311f`).
+- Submitted merge revision: `origin/v0.1.0/integration`
+  `277f87ad33db70de63874a77c860d5663b1f65c0` (merged at `936557df`). Between
+  `4cc90f0b` and `277f87ad` there are no changes under `crates/slime-llvm/src`
+  or `runtime/`; the only crate change is the Windows/Linux `-lm` fix in
+  `crates/slime-llvm/tests/t18_asin_acos_parity.rs`. After the merge the focused
+  reruns passed: `t18_asin_acos_parity` 2/2, `h10_split_layout` 1/1, and the
+  R19 MinGW + harness node tests 4/4.
 - Code commit: `83cffd73a2983936c9517028ad7b22776d986884`
   (`H10: split the native backend into ops, facts, simd, profile, calls and runtime`).
 - Work branch: `v0.1.0/work/H10-split-the-native-backend`.
-- The submitted commit is the evidence commit on top of the code commit
-  (recorded by `swarm.py submit` and the draft PR). It contains only the
-  evidence file and `compare_objects.py`.
+- The submitted commit is the evidence commit on top of the merge of
+  `277f87ad` (recorded by `swarm.py submit` and the draft PR). It contains only
+  the evidence files.
 
 ## Machine and tools
 
