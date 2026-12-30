@@ -984,6 +984,16 @@
    "open": "hardware: a slow phone and an iPhone with Safari",
    "reviewer": "y02-reviewer"
   },
+  "Y05": {
+   "at": "2026-12-30T22:50:51Z",
+   "author": "y05-builder",
+   "commit": "311b1caea33851aad3a74e810c387971de67fc74",
+   "evidence": "docs/v0.1.0/evidence/orders/Y05/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Raised bar #1 quiet-host live native <1% recording overhead not measured (offline SLMRUN02/SLMRNG01 derivation is 0.00%; JS proof harness measured +18.20% median on 15us reads and +10.08% median on local APFS SQLite writes, spread -27.28%..+33.73%; two-service proof and Relay endpoints are manual JS instrumentation, not zero-code-change native Slime); Raised bar #2 20/20 planted-slow-spot suite uses synthetic ProfileTrace structs rather than 20 compiled/replayed Slime programs, and hardware PMU cache + live GPU timestamp capture remain open for G10; live container daemon / cloud request-driven host execution and apps/relay/verify.mjs browser run (relay.wasm unbuilt) not run here; cross-OS CI pending (3 checks pending on R3); pre-existing unrelated cli_command_goldens expand memory_bytes mismatch (25192 vs 10084) and 3 Rust 1.100.1 clippy lints (privacy/crypto.rs:551, world/replicated_store.rs:2575, v05_cli.rs:416) untouched",
+   "reviewer": "y05-reviewer",
+   "second": "y05-second-reviewer"
+  },
   "Z01": {
    "at": "2026-12-30T16:11:08Z",
    "author": "z01-builder",
@@ -995,35 +1005,5 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {
-  "Y05": {
-   "agent": "y05-builder",
-   "branch": "v0.1.0/work/Y05-operate-a-service-through-failure",
-   "commit": "5aa62004cfdf1ab133155e569c19c5ee25f42d7e",
-   "evidence": "docs/v0.1.0/evidence/orders/Y05/README.md",
-   "returned": "PR #176 R2 (6e207d11): Mac Slot #24 empirical blind suite y05_review_adversarial caught 2 real P0/P1 defects (3/5 pass, 2/5 fail) \u2014 (1) P0 observability.rs: sanitize_string leaks embedded sk_live_ADV_IDENT_SECRET_88888 inside req-sk_live_... across otlp_json/logs_jsonl/chrome_trace (sanitize_log_line only matches token-prefix secrets, missing embedded sk_live_/sk_test_/ghp_/xoxb-/AKIA tokens in req_key/paths/strings); (2) P1 profiler.rs:918-936: verify_change skips the entire target view_name() in check_views and omits alloc_count/bytes_allocated/calls/GPU sub-metrics from sibling_checks, so fixing RetentionLeak by jumping alloc_count 100->100000 and bytes_allocated 16MB->160MB returns verdict='improved' (99.3%) instead of 'regressed'. Also address #1501 tiny items if trivial: profiler.rs single-event duration_ms wall fallback and service_bundle.py contiguous 13-19 digit PAN regex.",
-   "since": "2026-12-30T22:02:42Z",
-   "submitted": "2026-12-30T22:48:31Z",
-   "writes": [
-    "apps/order_service",
-    "apps/order_service/ops",
-    "apps/relay",
-    "apps/relay/server.mjs",
-    "crates/slime-cli/src/commands/observe",
-    "crates/slime-cli/tests/golden/commands/observe",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/y05_observe_cli.rs",
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/observability.rs",
-    "crates/slime-replay/src/profiler.rs",
-    "crates/slime-replay/tests/y05_observability_and_profiler.rs",
-    "docs/v0.1.0/evidence/orders/Y05",
-    "packages/ops",
-    "tools/dist",
-    "tools/dist/service_bundle.py",
-    "tools/dist/service_supervisor.py",
-    "tools/dist/test_y05_ops.py"
-   ]
-  }
- }
+ "review": {}
 }
