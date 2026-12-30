@@ -827,6 +827,22 @@ impl LspServer {
         Ok(JsonValue::Array(items))
     }
 
+    fn doc_change_json(&self, uri: &str, edits: Vec<JsonValue>) -> JsonValue {
+        let version = self
+            .open_versions
+            .get(uri)
+            .and_then(|v| *v)
+            .map_or(JsonValue::Null, |v| JsonValue::Number(f64::from(v)));
+        let td = crate::json::ObjBuilder::new()
+            .s("uri", uri)
+            .val("version", version)
+            .build();
+        crate::json::ObjBuilder::new()
+            .val("textDocument", td)
+            .val("edits", JsonValue::Array(edits))
+            .build()
+    }
+
     fn on_workspace_symbol(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
         let query = params.get("query").and_then(JsonValue::as_str).unwrap_or("");
         let items: Vec<JsonValue> = self
@@ -836,21 +852,18 @@ impl LspServer {
             .filter_map(|sym| {
                 let sf = self.db.resolve_source_file(sym.file)?;
                 let uri = self.uri_for_db_path(&sym.path, &sym.path);
-                let mut map = BTreeMap::from([
-                    ("name".to_string(), JsonValue::String(sym.name)),
-                    ("kind".to_string(), symbol_kind(sym.kind)),
-                    (
-                        "location".to_string(),
-                        obj([
-                            ("uri", JsonValue::String(uri)),
-                            ("range", span_to_lsp_range(sf, sym.span)),
-                        ]),
-                    ),
-                ]);
+                let loc = crate::json::ObjBuilder::new()
+                    .str("uri", uri)
+                    .val("range", span_to_lsp_range(sf, sym.span))
+                    .build();
+                let mut b = crate::json::ObjBuilder::new()
+                    .str("name", sym.name)
+                    .val("kind", symbol_kind(sym.kind))
+                    .val("location", loc);
                 if let Some(container) = sym.container_name {
-                    map.insert("containerName".to_string(), JsonValue::String(container));
+                    b = b.str("containerName", container);
                 }
-                Some(JsonValue::Object(map))
+                Some(b.build())
             })
             .collect();
         Ok(JsonValue::Array(items))
@@ -870,10 +883,10 @@ impl LspServer {
         let Some(target) = self.db.prepare_rename(fid, off as u32) else {
             return Ok(JsonValue::Null);
         };
-        Ok(obj([
-            ("range", self.span_range(fid, src, target.span)),
-            ("placeholder", JsonValue::String(target.placeholder)),
-        ]))
+        Ok(crate::json::ObjBuilder::new()
+            .val("range", self.span_range(fid, src, target.span))
+            .str("placeholder", target.placeholder)
+            .build())
     }
 
     fn on_rename(&self, params: &JsonValue) -> Result<JsonValue, String> {
@@ -901,40 +914,25 @@ impl LspServer {
                 .resolve_source_file(edit.file)
                 .map(SourceFile::source)
                 .unwrap_or(src);
-            by_uri.entry(target_uri).or_default().push(obj([
-                ("range", self.span_range(edit.file, target_src, edit.span)),
-                ("newText", JsonValue::String(edit.new_text)),
-            ]));
+            by_uri.entry(target_uri).or_default().push(
+                crate::json::ObjBuilder::new()
+                    .val("range", self.span_range(edit.file, target_src, edit.span))
+                    .str("newText", edit.new_text)
+                    .build(),
+            );
         }
         let doc_changes: Vec<JsonValue> = by_uri
             .iter()
-            .map(|(doc_uri, edits)| {
-                let version = self
-                    .open_versions
-                    .get(doc_uri)
-                    .and_then(|v| *v)
-                    .map(|v| JsonValue::Number(f64::from(v)))
-                    .unwrap_or(JsonValue::Null);
-                obj([
-                    (
-                        "textDocument",
-                        obj([
-                            ("uri", JsonValue::String(doc_uri.clone())),
-                            ("version", version),
-                        ]),
-                    ),
-                    ("edits", JsonValue::Array(edits.clone())),
-                ])
-            })
+            .map(|(doc_uri, edits)| self.doc_change_json(doc_uri, edits.clone()))
             .collect();
         let changes_map = by_uri
             .into_iter()
             .map(|(k, v)| (k, JsonValue::Array(v)))
             .collect();
-        Ok(obj([
-            ("changes", JsonValue::Object(changes_map)),
-            ("documentChanges", JsonValue::Array(doc_changes)),
-        ]))
+        Ok(crate::json::ObjBuilder::new()
+            .val("changes", JsonValue::Object(changes_map))
+            .val("documentChanges", JsonValue::Array(doc_changes))
+            .build())
     }
 
     fn on_signature_help(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
@@ -954,23 +952,19 @@ impl LspServer {
         let parameters: Vec<JsonValue> = sig
             .parameters
             .into_iter()
-            .map(|p| obj([("label", JsonValue::String(p.label))]))
+            .map(|p| crate::json::ObjBuilder::new().str("label", p.label).build())
             .collect();
-        let mut sig_map = BTreeMap::from([
-            ("label".to_string(), JsonValue::String(sig.label)),
-            ("parameters".to_string(), JsonValue::Array(parameters)),
-        ]);
+        let mut sig_b = crate::json::ObjBuilder::new()
+            .str("label", sig.label)
+            .val("parameters", JsonValue::Array(parameters));
         if !sig.requires_caps.is_empty() {
-            sig_map.insert(
-                "documentation".to_string(),
-                JsonValue::String(format!("uses {{ {} }}", sig.requires_caps.join(", "))),
-            );
+            sig_b = sig_b.str("documentation", format!("uses {{ {} }}", sig.requires_caps.join(", ")));
         }
-        Ok(obj([
-            ("signatures", JsonValue::Array(vec![JsonValue::Object(sig_map)])),
-            ("activeSignature", JsonValue::Number(0.0)),
-            ("activeParameter", JsonValue::Number(sig.active_parameter as f64)),
-        ]))
+        Ok(crate::json::ObjBuilder::new()
+            .val("signatures", JsonValue::Array(vec![sig_b.build()]))
+            .n("activeSignature", 0.0)
+            .n("activeParameter", sig.active_parameter as f64)
+            .build())
     }
 
     fn on_inlay_hint(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
@@ -1006,12 +1000,12 @@ impl LspServer {
                     InlayHintKind::Borrow => 2,
                     InlayHintKind::Cost => 1,
                 };
-                obj([
-                    ("position", pos_json(line, col)),
-                    ("label", JsonValue::String(h.label)),
-                    ("kind", JsonValue::Number(f64::from(kind))),
-                    ("paddingRight", JsonValue::Bool(true)),
-                ])
+                crate::json::ObjBuilder::new()
+                    .val("position", pos_json(line, col))
+                    .str("label", h.label)
+                    .n("kind", f64::from(kind))
+                    .b("paddingRight", true)
+                    .build()
             })
             .collect();
         Ok(JsonValue::Array(items))
@@ -1162,36 +1156,23 @@ impl LspServer {
                     ("range", self.span_range(target_fid, target_src, sugg.span)),
                     ("newText", JsonValue::String(sugg.replacement.clone())),
                 ]);
-                let changes = obj([(target_uri.as_str(), JsonValue::Array(vec![text_edit.clone()]))]);
-                let version = self
-                    .open_versions
-                    .get(&target_uri)
-                    .and_then(|v| *v)
-                    .map(|v| JsonValue::Number(f64::from(v)))
-                    .unwrap_or(JsonValue::Null);
-                let doc_changes = JsonValue::Array(vec![obj([
-                    (
-                        "textDocument",
-                        obj([
-                            ("uri", JsonValue::String(target_uri.clone())),
-                            ("version", version),
-                        ]),
-                    ),
-                    ("edits", JsonValue::Array(vec![text_edit])),
-                ])]);
-                actions.push(obj([
-                    ("title", JsonValue::String(sugg.message.clone())),
-                    ("kind", JsonValue::String("quickfix".to_string())),
-                    ("isPreferred", JsonValue::Bool((sugg.is_safe() || is_operand_cast) && verified)),
-                    ("diagnostics", JsonValue::Array(vec![lsp_diag.clone()])),
-                    (
-                        "edit",
-                        obj([
-                            ("changes", changes),
-                            ("documentChanges", doc_changes),
-                        ]),
-                    ),
-                ]));
+                let changes = crate::json::ObjBuilder::new()
+                    .val(&target_uri, JsonValue::Array(vec![text_edit.clone()]))
+                    .build();
+                let doc_changes = JsonValue::Array(vec![self.doc_change_json(&target_uri, vec![text_edit])]);
+                let edit = crate::json::ObjBuilder::new()
+                    .val("changes", changes)
+                    .val("documentChanges", doc_changes)
+                    .build();
+                actions.push(
+                    crate::json::ObjBuilder::new()
+                        .str("title", sugg.message.clone())
+                        .s("kind", "quickfix")
+                        .b("isPreferred", (sugg.is_safe() || is_operand_cast) && verified)
+                        .val("diagnostics", JsonValue::Array(vec![lsp_diag.clone()]))
+                        .val("edit", edit)
+                        .build(),
+                );
             }
         }
         Ok(JsonValue::Array(actions))
