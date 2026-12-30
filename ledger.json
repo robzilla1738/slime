@@ -42,6 +42,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/C03/README.md",
    "reviewer": "c03-reviewer"
   },
+  "C04": {
+   "at": "2026-12-30T20:46:08Z",
+   "author": "c04-builder",
+   "commit": "b079b456d9c5758b1bfdca0c3fbb8b2a65b42de2",
+   "evidence": "docs/v0.1.0/evidence/orders/C04/README.md",
+   "reviewer": "c04-reviewer"
+  },
   "D01": {
    "at": "2026-12-29T17:33:45Z",
    "author": "elmwood",
@@ -911,53 +918,6 @@
     "crates/slime-cli/tests/golden/help.txt",
     "docs/v0.1.0/evidence/orders/B05",
     "tools/size_attribution.py"
-   ]
-  },
-  "C04": {
-   "agent": "c04-builder",
-   "branch": "v0.1.0/work/C04-contain-a-failure-to-the-task-that-faile",
-   "commit": "936c040c87d4e86af3f5922af4b5be41653a0b92",
-   "evidence": "docs/v0.1.0/evidence/orders/C04/README.md",
-   "returned": "R2 fixed 6/7 defects cleanly (all blind tasks/VM/JIT/Wasm + 4/5 native + 5-crate clippy passed). One remaining 2-line LSan leak in crates/slime-llvm/src/containment.rs:497-568: free(cl->cleanups) and free(cl->locks) are guarded by len > 0, so a cleanup callback that pushes and pops a cleanup/lock leaks 128B+96B=224B on free(cl). Move free(cl->cleanups) and free(cl->locks) unconditionally before free(cl).",
-   "since": "2026-12-30T19:10:00Z",
-   "submitted": "2026-12-30T20:42:34Z",
-   "writes": [
-    "crates/slime-cranelift/src/conc.rs",
-    "crates/slime-cranelift/src/conc/locks.rs",
-    "crates/slime-cranelift/src/conc/scope.rs",
-    "crates/slime-cranelift/src/conc/tests.rs",
-    "crates/slime-cranelift/src/containment.rs",
-    "crates/slime-cranelift/src/lib.rs",
-    "crates/slime-cranelift/src/runtime.rs",
-    "crates/slime-cranelift/src/session/calls.rs",
-    "crates/slime-cranelift/src/session/mod.rs",
-    "crates/slime-cranelift/tests/c04_jit_containment.rs",
-    "crates/slime-llvm/src/containment.rs",
-    "crates/slime-llvm/src/driver.rs",
-    "crates/slime-llvm/src/lib.rs",
-    "crates/slime-llvm/src/limits/mod.rs",
-    "crates/slime-llvm/src/ops/emitter.rs",
-    "crates/slime-llvm/src/ops/traps.rs",
-    "crates/slime-llvm/src/runtime/conc.rs",
-    "crates/slime-llvm/src/runtime/driver/wasm.rs",
-    "crates/slime-llvm/tests/c04_native_containment.rs",
-    "crates/slime-llvm/tests/c04_wasm_containment.rs",
-    "crates/slime-mir/src/containment",
-    "crates/slime-mir/src/lib.rs",
-    "crates/slime-tasks/src/containment",
-    "crates/slime-tasks/src/frame.rs",
-    "crates/slime-tasks/src/lib.rs",
-    "crates/slime-tasks/src/sync.rs",
-    "crates/slime-tasks/tests/c04_containment.rs",
-    "crates/slime-vm/src/calls/invoke.rs",
-    "crates/slime-vm/src/conc/intrinsics.rs",
-    "crates/slime-vm/src/conc/scheduler.rs",
-    "crates/slime-vm/src/containment.rs",
-    "crates/slime-vm/src/lib.rs",
-    "crates/slime-vm/src/vm.rs",
-    "crates/slime-vm/tests/c04_vm_containment.rs",
-    "docs/v0.1.0/evidence/orders/C04",
-    "runtime/slime-rt-web/slime_host.mjs"
    ]
   },
   "X01": {
