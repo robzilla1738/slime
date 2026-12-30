@@ -1,65 +1,137 @@
 //! Pure safe-Rust SHA-1 (RFC 6455 WebSocket handshake), SHA-256 (interface digest),
 //! and RFC 4648 Base64 encoding.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
 /// Compute the 20-byte SHA-1 digest of `data` (used solely for RFC 6455 `Sec-WebSocket-Accept`).
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xEFCD_AB89;
-    let mut h2: u32 = 0x98BA_DCFE;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xC3D2_E1F0;
+    sha1_pair(data, &[])
+}
 
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity((data.len() + 9 + 63) & !63);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
+pub(crate) fn sha1_pair(first: &[u8], second: &[u8]) -> [u8; 20] {
+    let mut state: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let mut block = [0u8; 64];
+    let mut buffered = 0usize;
+    let mut total_bytes: u64 = 0;
 
-    let mut w = [0u32; 80];
-    for chunk in msg.chunks_exact(64) {
-        for (i, slot) in w[..16].iter_mut().enumerate() {
-            let o = i * 4;
-            *slot = u32::from_be_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+    for part in [first, second] {
+        let mut rest = part;
+        total_bytes = total_bytes.wrapping_add(rest.len() as u64);
+        if buffered > 0 {
+            let take = (64 - buffered).min(rest.len());
+            if let (Some(dst), Some(src)) =
+                (block.get_mut(buffered..buffered + take), rest.get(..take))
+            {
+                dst.copy_from_slice(src);
+            }
+            buffered += take;
+            rest = rest.get(take..).unwrap_or(&[]);
+            if buffered == 64 {
+                sha1_compress(&mut state, &block);
+                buffered = 0;
+            }
         }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        let mut chunks = rest.chunks_exact(64);
+        for chunk in &mut chunks {
+            let mut full = [0u8; 64];
+            full.copy_from_slice(chunk);
+            sha1_compress(&mut state, &full);
         }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            if let Some(dst) = block.get_mut(..rem.len()) {
+                dst.copy_from_slice(rem);
+                buffered = rem.len();
+            }
         }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
     }
+
+    if let Some(slot) = block.get_mut(buffered) {
+        *slot = 0x80;
+    }
+    buffered += 1;
+    if buffered > 56 {
+        if let Some(tail) = block.get_mut(buffered..) {
+            tail.fill(0);
+        }
+        sha1_compress(&mut state, &block);
+        block.fill(0);
+    } else if let Some(tail) = block.get_mut(buffered..56) {
+        tail.fill(0);
+    }
+    let bit_len = total_bytes.wrapping_mul(8);
+    block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    sha1_compress(&mut state, &block);
 
     let mut out = [0u8; 20];
-    out[0..4].copy_from_slice(&h0.to_be_bytes());
-    out[4..8].copy_from_slice(&h1.to_be_bytes());
-    out[8..12].copy_from_slice(&h2.to_be_bytes());
-    out[12..16].copy_from_slice(&h3.to_be_bytes());
-    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    for (dst, word) in out.chunks_exact_mut(4).zip(state) {
+        dst.copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn sha1_compress(state: &mut [u32; 5], chunk: &[u8; 64]) {
+    let mut w = [0u32; 80];
+    for (slot, word) in w[..16].iter_mut().zip(chunk.chunks_exact(4)) {
+        if let [b0, b1, b2, b3] = *word {
+            *slot = u32::from_be_bytes([b0, b1, b2, b3]);
+        }
+    }
+    for i in 16..80 {
+        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e] = *state;
+    for (i, &wi) in w.iter().enumerate() {
+        let (f, k) = match i {
+            0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+            20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+            40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+            _ => (b ^ c ^ d, 0xCA62_C1D6),
+        };
+        let temp = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(wi);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = temp;
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+}
+
+pub(crate) fn base64_encode_20(input: &[u8; 20]) -> [u8; 28] {
+    let mut out = [b'='; 28];
+    for (chunk, dst) in input.chunks(3).zip(out.chunks_exact_mut(4)) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        dst[0] = BASE64_TABLE[((n >> 18) & 0x3f) as usize];
+        dst[1] = BASE64_TABLE[((n >> 12) & 0x3f) as usize];
+        if chunk.len() > 1 {
+            dst[2] = BASE64_TABLE[((n >> 6) & 0x3f) as usize];
+        }
+        if chunk.len() > 2 {
+            dst[3] = BASE64_TABLE[(n & 0x3f) as usize];
+        }
+    }
     out
 }
 
@@ -83,7 +155,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    let mut msg = Vec::with_capacity(data.len().saturating_add(72) & !63);
     msg.extend_from_slice(data);
     msg.push(0x80);
     while (msg.len() % 64) != 56 {
@@ -157,22 +229,21 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Standard RFC 4648 Base64 encoding with `=` padding.
 pub fn base64_encode(input: &[u8]) -> String {
-    const TAB: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
         let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
         let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
         let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TAB[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TAB[((n >> 12) & 0x3f) as usize] as char);
+        out.push(BASE64_TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64_TABLE[((n >> 12) & 0x3f) as usize] as char);
         out.push(if chunk.len() > 1 {
-            TAB[((n >> 6) & 0x3f) as usize] as char
+            BASE64_TABLE[((n >> 6) & 0x3f) as usize] as char
         } else {
             '='
         });
         out.push(if chunk.len() > 2 {
-            TAB[(n & 0x3f) as usize] as char
+            BASE64_TABLE[(n & 0x3f) as usize] as char
         } else {
             '='
         });

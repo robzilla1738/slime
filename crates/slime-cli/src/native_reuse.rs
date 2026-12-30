@@ -143,6 +143,9 @@ impl Key {
         }
         fields!(
             name,
+            target,
+            declared_targets,
+            carried_type_transfer,
             contains_secrets,
             embedded_assets,
             structs,

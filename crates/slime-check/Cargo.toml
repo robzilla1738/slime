@@ -11,6 +11,7 @@ slime-app = { path = "../slime-app" }
 slime-diagnostics = { path = "../slime-diagnostics" }
 slime-gpu = { path = "../slime-gpu" }
 slime-hir = { path = "../slime-hir" }
+slime-mir = { path = "../slime-mir" }
 slime-syntax = { path = "../slime-syntax" }
 
 [lints]

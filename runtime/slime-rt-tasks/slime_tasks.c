@@ -1538,8 +1538,10 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
             chan_remove_waiter(wc, tid);
         }
         if (trapped) {
+            uint8_t *old_trap_bytes = NULL;
             st_mutex_lock(&pool->mu);
-            if (!scope->has_trap) {
+            if (!scope->has_trap || tid < scope->trap_task) {
+                old_trap_bytes = scope->trap_bytes;
                 scope->has_trap = true;
                 scope->trap_task = tid;
                 scope->trap_msg = e->frame.trap_msg ? e->frame.trap_msg : "trap";
@@ -1549,6 +1551,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
                 scope->cancelled = true;
             }
             st_mutex_unlock(&pool->mu);
+            free(old_trap_bytes);
             /* Cancel siblings before decrementing scope->remaining so join_all
              * cannot return and destroy scope during the cancellation walk. */
             cancel_scope_tasks(pool, scope);

@@ -54,7 +54,7 @@ struct TaskEntry {
 struct ScopeState {
     remaining: usize,
     cancelled: bool,
-    first_trap: Option<TaskTrap>,
+    traps: BTreeMap<u64, TaskTrap>,
     tasks: Vec<TaskId>,
 }
 
@@ -450,9 +450,7 @@ impl PoolShared {
             if let Some(scope) = scopes.get_mut(&scope_id) {
                 scope.remaining = scope.remaining.saturating_sub(1);
                 if let Some(t) = trap {
-                    if scope.first_trap.is_none() {
-                        scope.first_trap = Some(t);
-                    }
+                    scope.traps.insert(t.task_id.0, t);
                     scope.cancelled = true;
                 }
             }
@@ -646,7 +644,7 @@ impl TaskPool {
                 ScopeState {
                     remaining: 0,
                     cancelled: false,
-                    first_trap: None,
+                    traps: BTreeMap::new(),
                     tasks: Vec::new(),
                 },
             );
@@ -970,7 +968,10 @@ impl TaskScope {
 
         let trap = {
             let mut scopes = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
-            scopes.get_mut(&self.id).and_then(|s| s.first_trap.take())
+            scopes.get_mut(&self.id).and_then(|s| {
+                let first = s.traps.keys().next().copied()?;
+                s.traps.remove(&first)
+            })
         };
         match trap {
             Some(t) => Err(TaskError::Trapped(t)),

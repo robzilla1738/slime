@@ -83,6 +83,8 @@ fn push_unop(m: &mut Module, name: &str, op: UnOp, fty: Type, bty: Type, to_bits
         name: name.into(),
         locals,
         param_count: 1,
+        param_takes: vec![],
+        carried_transfer: vec![],
         ret_ty: bty,
         blocks: vec![BasicBlock {
             id: BlockId(0),
@@ -170,6 +172,8 @@ fn push_binop(m: &mut Module, name: &str, op: BinOp, fty: Type, bty: Type, to_bi
         name: name.into(),
         locals,
         param_count: 2,
+        param_takes: vec![],
+        carried_transfer: vec![],
         ret_ty: bty,
         blocks: vec![BasicBlock {
             id: BlockId(0),
