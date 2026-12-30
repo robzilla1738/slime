@@ -7,6 +7,7 @@ pub mod clock;
 pub mod codec;
 pub mod error;
 pub mod identity;
+pub mod lang_gen;
 pub mod mini_json;
 pub mod native_lifecycle;
 pub mod policy;
