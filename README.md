@@ -50,7 +50,8 @@ A web build of the [full example](examples/07_cpu_gpu.slime) writes a WebAssembl
 Say your app uses `tidy_text`, a package that lines up columns, and an update starts reading files. The next check stops:
 
 ```text
-error[E0221]: capability escalation in dependency `tidy_text` (`tidy_text`): requires [Fs], not granted by `app`
+error[E0221]: capability escalation in dependency `tidy_text` (`tidy_text`):
+  requires [Fs], not granted by `app`
 ```
 
 If you agree, grant file access to that one package in your `slime.toml`, and add `uses { Fs }` to your public functions that call it.
@@ -149,7 +150,7 @@ Older builds: [0.0.6](docs/v0.0.6-release.md) has downloads for Mac and Linux, a
 
 ## What comes with it
 
-One `slime` command does all of this.
+One `slime` command does all of this. Run these from the `slime` folder.
 
 | To do this | Run |
 |---|---|
