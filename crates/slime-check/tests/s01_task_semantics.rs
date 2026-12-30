@@ -110,9 +110,8 @@ fn legal_scoped_borrows_and_owned_transfers_are_accepted() {
             }
         }"#,
         r#"fn need() -> f32 uses { Clock } { Clock.delta_secs() }
-        struct Fixed { delta: f32 }
-        fn f(delta: Fixed) {
-            with { Clock: delta } { tasks { spawn { let _ = need() } } }
+        fn f() {
+            with { Clock: Clock.Fixed(0.016f32) } { tasks { spawn { let _ = need() } } }
         }"#,
         r#"fn f() {
             let data = [1i32, 2i32]
