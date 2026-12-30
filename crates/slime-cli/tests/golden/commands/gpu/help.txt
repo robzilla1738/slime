@@ -1,0 +1,1 @@
+slime gpu cost <file|pkg> [--json]                   Estimate GPU pass costs, bottlenecks & savings

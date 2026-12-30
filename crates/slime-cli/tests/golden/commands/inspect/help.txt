@@ -1,0 +1,1 @@
+slime inspect layout <file|pkg> --type NAME [--target native|web] [--json]

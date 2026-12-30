@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 
 use slime_pkg::Manifest;
 
-use crate::args::BuildTarget;
+use crate::commands::BuildTarget;
 use crate::commands::{self, BuildRequest};
 
 /// Supported output package formats.

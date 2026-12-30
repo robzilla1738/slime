@@ -1,0 +1,2 @@
+@gpu(fragment)
+pub fn shade() -> @location(0) vec4 { vec4(1.0, 0.0, 0.0, 1.0) }

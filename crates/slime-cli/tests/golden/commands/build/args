@@ -1,0 +1,7 @@
+build
+ok.slime
+--target
+web
+--out
+outweb
+--json

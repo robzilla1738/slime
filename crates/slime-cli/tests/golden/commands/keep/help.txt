@@ -1,0 +1,1 @@
+slime keep TEST.slimecase --out TEST.slime [--max-opens N]

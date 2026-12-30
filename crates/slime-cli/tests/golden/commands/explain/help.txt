@@ -1,0 +1,1 @@
+slime explain <E0xxx|E_*|topic> [--json]             Explain a compiler error code or language topic

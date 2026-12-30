@@ -1,0 +1,10 @@
+compare
+flight.slime
+flight_floor.slime
+--tape
+flight.tape.json
+--after
+12
+--observe
+speed
+--json

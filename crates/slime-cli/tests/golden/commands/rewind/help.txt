@@ -1,0 +1,2 @@
+slime rewind <file.slimerun> [--request ID] [--at EVENT|commit] [--step-back N] [--json]
+                                                 Step backward and inspect recorded request state offline

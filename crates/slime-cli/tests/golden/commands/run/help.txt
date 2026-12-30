@@ -1,0 +1,24 @@
+slime run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|native] [--jit-verify] [--json]
+                 [--record off|failed|all] [--record-policy TOML] [--record-out PATH]
+                 [--record-clock] [--save-run [PATH]] [--no-record]
+    Execute a function (default main on the VM). Recording is off by default.
+    Host files, TCP and SQLite need explicit grants, even with uses { Fs, Net, Db }.
+      --grant-fs DIR              Read and write beneath an existing directory
+      --grant-fs-ro               Make the preceding --grant-fs read-only
+      --grant-net SPEC            Allow loopback, 127.0.0.1:PORT, listen:IP:PORT|*, or connect:HOST:PORT|* (repeatable)
+      --grant-db PATH             Allow one database, a directory ending in / or :memory:
+      --io-mode os|memory|recorded   OS by default. Memory and replay require VM or JIT.
+      --record-io PATH            Save provider responses for offline replay (VM or JIT)
+      --replay-io PATH            Supply the transcript for --io-mode recorded
+    Examples
+      slime run write.slime --io-mode os --grant-fs ./data
+      slime run read.slime --grant-fs ./data --grant-fs-ro
+      slime run server.slime --grant-net 127.0.0.1:8080 --grant-db ./shop.db
+      slime run demo.slime --io-mode memory --record-io calls.tsv
+      slime run demo.slime --io-mode recorded --replay-io calls.tsv
+      slime run math.slime --fn square --arg i32:7 --backend jit --jit-verify --json
+      slime run demo.slime --record all --record-policy record.toml --record-out demo.slimerun
+      slime run demo.slime --record-clock --save-run clock.slimerun
+      slime run demo.slime --no-record
+    For built executables set SLIME_GRANT_FS_ROOT, SLIME_GRANT_FS_RO=1,
+    SLIME_GRANT_NET or SLIME_GRANT_DB in the process environment.

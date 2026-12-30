@@ -1,0 +1,216 @@
+//! `slime size` command declaration and implementation.
+
+use crate::cli::*;
+use super::shared::*;
+
+pub(crate) const COMMAND: CommandSpec = CommandSpec {
+    name: r##"size"##,
+    about: r##"Inspect decimal bytes, ledger, or build diff"##,
+    help: &[
+        HelpBlock { order: 84, text: r##"  size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
+                [--budget-kib N] [--gzip-budget-kib N] [--json]
+                                                 Inspect decimal bytes, ledger, or build diff"## },
+        HelpBlock { order: 87, text: r##"  size --asset FILE|- [--budget-bytes N] [--gzip-budget-bytes N] [--json]
+                                                 Measure complete files using portable level-9 gzip"## },
+        HelpBlock { order: 89, text: r##"  size <binary> --why [--source FILE] [--target native|web] [--json]"## },
+    ],
+    options: &[
+        OptionSpec { flags: &[r##"--asset"##], value: None, help: r##"Measure a complete file instead of a binary"## },
+        OptionSpec { flags: &[r##"--why"##], value: None, help: r##"Explain artifact size"## },
+        OptionSpec { flags: &[r##"--source"##], value: Some(r##"FILE"##), help: r##"Source file for --why"## },
+        OptionSpec { flags: &[r##"--target"##], value: Some(r##"native|web"##), help: r##"Target for --why"## },
+        OptionSpec { flags: &[r##"--ledger"##], value: None, help: r##"Emit machine-readable ByteLedger"## },
+        OptionSpec { flags: &[r##"--diff"##], value: Some(r##"OLD"##), help: r##"Compare against baseline binary"## },
+        OptionSpec { flags: &[r##"--budget-bytes"##], value: Some(r##"N"##), help: r##"Strict raw byte budget"## },
+        OptionSpec { flags: &[r##"--gzip-budget-bytes"##], value: Some(r##"N"##), help: r##"Strict gzip byte budget"## },
+        OptionSpec { flags: &[r##"--budget-kib"##], value: Some(r##"N"##), help: r##"Raw KiB budget"## },
+        OptionSpec { flags: &[r##"--budget-kb"##], value: Some(r##"N"##), help: r##"Alias for --budget-kib"## },
+        OptionSpec { flags: &[r##"--gzip-budget-kib"##], value: Some(r##"N"##), help: r##"Gzip KiB budget"## },
+        OptionSpec { flags: &[r##"--gzip-budget-kb"##], value: Some(r##"N"##), help: r##"Alias for --gzip-budget-kib"## },
+        OptionSpec { flags: &[r##"--json"##], value: None, help: r##"Emit JSON report"## },
+    ],
+    json: JsonSpec::Flag { flag: "--json", schema: "schema_version,kind,raw_bytes,gzip_bytes,compressor,passed | artifact,ledger,diff,budgets" },
+    agent: None,
+    run,
+};
+
+/// Count an entire shipped file without claiming section-level attribution.
+pub fn cmd_asset_size(path: &str, raw_limit: Option<u64>, gzip_limit: Option<u64>, json: bool) -> Result<i32, String> {
+    let (raw, gzip) = if path == "-" {
+        slime_interop::measure_asset(std::io::stdin().lock())
+    } else {
+        std::fs::File::open(path).and_then(slime_interop::measure_asset)
+    }
+    .map_err(|e| format!("cannot measure {path}: {e}"))?;
+    let passed = !raw_limit.is_some_and(|n| raw > n) && !gzip_limit.is_some_and(|n| gzip > n);
+    if json {
+        println!(r#"{{"schema_version":1,"kind":"asset","raw_bytes":{raw},"gzip_bytes":{gzip},"compressor":"miniz_oxide-9","passed":{passed}}}"#);
+    } else {
+        println!("{path}  {raw} B raw  {gzip} B gzip (miniz_oxide level 9)");
+        if let Some(n) = raw_limit.filter(|&n| raw > n) { println!("raw budget exceeded by {} B", raw - n); }
+        if let Some(n) = gzip_limit.filter(|&n| gzip > n) { println!("gzip budget exceeded by {} B", gzip - n); }
+    }
+    Ok(i32::from(!passed))
+}
+
+/// `slime size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]`
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_size(
+    binary: &str,
+    ledger: bool,
+    diff: Option<&str>,
+    budget_bytes: Option<u64>,
+    gzip_budget_bytes: Option<u64>,
+    budget_kb: Option<f64>,
+    gzip_budget_kb: Option<f64>,
+    json: bool,
+) -> Result<i32, String> {
+    let report = load_size_report_any(Path::new(binary))?;
+    let budget = BudgetDecl {
+        max_binary_kb: budget_kb,
+        max_gzip_kb: gzip_budget_kb,
+        max_code_kb: None,
+    };
+    let byte_budget = ByteBudget {
+        max_binary_bytes: budget_bytes,
+        max_gzip_bytes: gzip_budget_bytes,
+        max_code_bytes: None,
+    };
+    let checks = SizeChecks::new(&report, &budget, &byte_budget);
+    if let Some(old_path) = diff {
+        let old_rep = load_size_report_any(Path::new(old_path))?;
+        let d = diff_size_reports(&old_rep, &report);
+        if json {
+            println!("{}", format_size_diff_json_with_checks(&d, &checks));
+        } else {
+            print!("{}", format_size_diff_human(&d));
+        }
+    } else if ledger {
+        let bl = build_byte_ledger(&report, &BTreeMap::new());
+        if json {
+            println!("{}", format_ledger_json_with_checks(&bl, &checks));
+        } else {
+            println!(
+                "Byte ledger: {} ({}, {} B raw, {} B unassigned)",
+                bl.artifact, bl.target, bl.raw_bytes, bl.unassigned_bytes
+            );
+            for e in &bl.entries {
+                println!(
+                    "  [{:<12}] {:<28} {:>8} B  consumer={}",
+                    e.section, e.attribution, e.linked_bytes, e.consumer
+                );
+            }
+        }
+    } else if json {
+        println!("{}", format_size_json_with_checks(&report, &checks));
+    } else {
+        print!("{}", format_size_table_with_checks(&report, &checks));
+    }
+    if !json && (ledger || diff.is_some()) {
+        print!("{}", checks.human());
+    }
+    Ok(if checks.passed() { 0 } else { 1 })
+}
+
+fn parse_size(args: &[String]) -> Result<SizeArgs, String> {
+    let mut asset = false;
+    let mut binary = None;
+    let mut why = false;
+    let mut source = None;
+    let mut target = None;
+    let mut ledger = false;
+    let mut diff = None;
+    let mut budget_bytes = None;
+    let mut gzip_budget_bytes = None;
+    let mut budget_kb = None;
+    let mut gzip_budget_kb = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--asset" if !asset => asset = true,
+            "-" if binary.is_none() => binary = Some("-".into()),
+            "--why" => why=true,
+            "--source" => source=Some(next_arg(args,&mut i,"--source")?),
+            "--target" => target=Some(next_arg(args,&mut i,"--target")?),
+            "--ledger" => ledger = true,
+            "--diff" => diff = Some(next_arg(args, &mut i, "--diff")?),
+            "--budget-bytes" => {
+                let raw = next_arg(args, &mut i, "--budget-bytes")?;
+                budget_bytes = Some(parse_u64_flag(&raw, "--budget-bytes")?);
+            }
+            "--gzip-budget-bytes" => {
+                let raw = next_arg(args, &mut i, "--gzip-budget-bytes")?;
+                gzip_budget_bytes = Some(parse_u64_flag(&raw, "--gzip-budget-bytes")?);
+            }
+            "--budget-kb" | "--budget-kib" => {
+                let raw = next_arg(args, &mut i, "--budget-kib")?;
+                budget_kb = Some(parse_non_neg_f64(&raw, "--budget-kib")?);
+            }
+            "--gzip-budget-kb" | "--gzip-budget-kib" => {
+                let raw = next_arg(args, &mut i, "--gzip-budget-kib")?;
+                gzip_budget_kb = Some(parse_non_neg_f64(&raw, "--gzip-budget-kib")?);
+            }
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime size`")),
+            pos => {
+                if binary.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                binary = Some(pos.to_owned());
+            }
+        }
+        i += 1;
+    }
+    if asset {
+        if why || ledger || diff.is_some() || source.is_some() || target.is_some()
+            || budget_kb.is_some() || gzip_budget_kb.is_some() {
+            return Err("--asset accepts only byte budgets and --json".into());
+        }
+        return Ok(SizeArgs::Asset {
+            path: binary.ok_or("expected an asset path or - for stdin")?,
+            raw_limit: budget_bytes,
+            gzip_limit: gzip_budget_bytes,
+            json,
+        });
+    }
+    if binary.as_deref() == Some("-") {
+        return Err("stdin requires --asset".into());
+    }
+    if why {
+        if ledger || diff.is_some() || budget_bytes.is_some() || gzip_budget_bytes.is_some() || budget_kb.is_some() || gzip_budget_kb.is_some() {
+            return Err("use --why separately from ledger, diff and budget checks".into());
+        }
+        return Ok(SizeArgs::Why { binary: binary.ok_or("missing binary")?, source, target, json });
+    }
+    if source.is_some() || target.is_some() {return Err("--source and --target require --why".into());}
+    Ok(SizeArgs::Size {
+        binary: binary.ok_or_else(|| "missing <binary> for `slime size`".to_owned())?,
+        ledger,
+        diff,
+        budget_bytes,
+        gzip_budget_bytes,
+        budget_kb,
+        gzip_budget_kb,
+        json,
+    })
+}
+
+enum SizeArgs {
+    Asset { path: String, raw_limit: Option<u64>, gzip_limit: Option<u64>, json: bool },
+    Why { binary: String, source: Option<String>, target: Option<String>, json: bool },
+    Size { binary: String, ledger: bool, diff: Option<String>, budget_bytes: Option<u64>,
+           gzip_budget_bytes: Option<u64>, budget_kb: Option<f64>, gzip_budget_kb: Option<f64>, json: bool },
+}
+
+pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
+    match parse_size(args).map_err(CliError::usage)? {
+        SizeArgs::Asset { path, raw_limit, gzip_limit, json } =>
+            cmd_asset_size(&path, raw_limit, gzip_limit, json).map_err(CliError::runtime),
+        SizeArgs::Why { binary, source, target, json } =>
+            crate::cartridge::cmd_why(&binary, source.as_deref(), target.as_deref(), json).map_err(CliError::runtime),
+        SizeArgs::Size { binary, ledger, diff, budget_bytes, gzip_budget_bytes, budget_kb, gzip_budget_kb, json } =>
+            cmd_size(&binary, ledger, diff.as_deref(), budget_bytes, gzip_budget_bytes, budget_kb, gzip_budget_kb, json).map_err(CliError::runtime),
+    }
+}
+

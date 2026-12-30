@@ -1,0 +1,299 @@
+//! `slime dev` command declaration and implementation.
+
+use crate::cli::*;
+use super::shared::*;
+
+pub(crate) const COMMAND: CommandSpec = CommandSpec {
+    name: r##"dev"##,
+    about: r##"Live Cranelift hot-swap + Naga shader reload"##,
+    help: &[
+        HelpBlock { order: 94, text: r##"  dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--json]
+                                                 Live Cranelift hot-swap + Naga shader reload"## },
+    ],
+    options: &[
+        OptionSpec { flags: &[r##"--fn"##], value: Some(r##"F"##), help: r##"Function to execute on startup and reload"## },
+        OptionSpec { flags: &[r##"--once"##], value: None, help: r##"Exit after initial compile/run"## },
+        OptionSpec { flags: &[r##"--watch"##], value: None, help: r##"Watch and reload on edits"## },
+        OptionSpec { flags: &[r##"--max-reloads"##], value: Some(r##"N"##), help: r##"Maximum watch reloads (0 unlimited)"## },
+        OptionSpec { flags: &[r##"--allow-reset"##], value: None, help: r##"Allow fresh JIT session on layout change"## },
+        OptionSpec { flags: &[r##"--json"##], value: None, help: r##"Emit JSON telemetry lines"## },
+    ],
+    json: JsonSpec::Flag { flag: "--json", schema: "event,file,init_ms,gpu_shaders,result" },
+    agent: None,
+    run,
+};
+
+fn dev_revision(
+    db: &SlimeDb,
+    id: FileId,
+    file: &str,
+    source: &str,
+) -> Result<(MirModule, Option<slime_gpu::CompiledGpuBundle>), String> {
+    let (Some(mir), Some(hir), Some(check)) = (db.verified_mir(id), db.hir(id), db.check_result(id)) else {
+        return Ok((compile_verified_mir(file, source)?, try_compile_shaders(file, source, &CompileOptions::default(), false).map_err(CompileError::into_message)?));
+    };
+    let gpu = if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu) {
+        let module = slime_lower::lower_to_gpu(&module_stem(file), hir, check)
+            .map_err(|diags| render_diags(file, source, &diags, false))?;
+        Some(compile_gpu_module(&module, &BackendLimits::default(), &CompileOptions::default())
+            .map_err(|e| format!("shader compile failed: {e}"))?)
+    } else {
+        None
+    };
+    Ok((mir.clone(), gpu))
+}
+
+/// `slime dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--json]`
+pub fn cmd_dev(
+    file: &str,
+    func_opt: Option<&str>,
+    once: bool,
+    max_reloads: usize,
+    allow_reset: bool,
+    json: bool,
+) -> Result<i32, String> {
+    let init_t = Instant::now();
+    use crate::source_watch::{Inputs, Notifications};
+    use crate::dev_host::source_hash;
+    let mut db = SlimeDb::new();
+    let source = if once {
+        read_source(file)?
+    } else {
+        crate::source_watch::read_watched_text(file)?
+    };
+    let edition = Manifest::source_edition(Path::new(file))?;
+    let initial = db.set_file_with_edition(file, &source, TargetKind::Native, edition);
+    let (mir, mut shaders) = dev_revision(&db, initial.file, file, &source)?;
+    let hash = source_hash(&crate::program_inputs::identity(&mir, source.as_bytes()));
+    let mut dev_host = crate::dev_host::DevHost::new(file, &source, hash)?;
+    let mut inputs = Inputs::single(file, &source, edition, Some(&mir))?;
+    inputs.track_requests(db.check_result(initial.file));
+    let watch = (!once).then(|| Notifications::new(&inputs));
+    if inputs.snapshot() != inputs.files {
+        return Err("inputs changed while preparing initial session".into());
+    }
+    let options = JitOptions { verify_mode: VerifyMode::Full, ..JitOptions::default() };
+    let mut session = LiveSession::new(mir, options.clone()).map_err(|e| e.to_string())?;
+    let init_ms = init_t.elapsed().as_secs_f64() * 1000.0;
+    let gpu_ok = shaders.is_some();
+
+    let initial_val = if let Some(fn_name) = func_opt {
+        let v = session
+            .call_by_name(fn_name, Vec::new())
+            .map_err(|e| e.to_string())?;
+        Some(v)
+    } else {
+        None
+    };
+
+    if json {
+        let v_json = initial_val
+            .as_ref()
+            .map(value_to_json)
+            .unwrap_or_else(|| "null".to_owned());
+        println!(
+            "{{\"event\":\"ready\",\"file\":\"{}\",\"init_ms\":{init_ms:.3},\"gpu_shaders\":{gpu_ok},\"result\":{v_json}}}",
+            json_escape(file)
+        );
+    } else {
+        println!(
+            "slime dev ready: {file} ({init_ms:.2} ms, gpu_shaders={gpu_ok}{})",
+            initial_val
+                .as_ref()
+                .map(|v| format!(", result={}", format_value(v)))
+                .unwrap_or_default()
+        );
+    }
+
+    let Some(mut watch) = watch else { return Ok(0) };
+
+    let mut reloads = 0usize;
+    loop {
+        inputs.files = watch.wait(&inputs, false).files;
+        let t0 = Instant::now();
+        let read = crate::source_watch::read_watched_text(file).and_then(|text|
+            Manifest::source_edition(Path::new(file)).map(|edition| (text, edition)));
+        let (source, edition) = match read {
+            Ok(pair) => pair,
+            Err(message) => {
+                if json {
+                    println!(r#"{{"event":"error","message":"{}"}}"#, json_escape(&message));
+                } else {
+                    eprintln!("{message}");
+                }
+                continue;
+            }
+        };
+        let rep = db.set_file_with_edition(file, &source, TargetKind::Native, edition);
+        let mut observed = match Inputs::single(file, &source, edition, db.verified_mir(rep.file)) {
+            Ok(value) => value,
+            Err(_) => continue, // A concurrent save changed the inputs. Reconcile again.
+        };
+        observed.track_requests(db.check_result(rep.file));
+        if !inputs.files.keys().eq(observed.files.keys()) {
+            watch = Notifications::new(&observed);
+        }
+        inputs = observed;
+        if inputs.snapshot() != inputs.files {
+            continue;
+        }
+        let diags = db.diagnostics(rep.file);
+        if diags
+            .iter()
+            .any(|d| d.severity == slime_diagnostics::Severity::Error)
+        {
+            if json {
+                println!(
+                    "{{\"event\":\"error\",\"diagnostics\":{}}}",
+                    db.diagnostics_json(rep.file)
+                );
+            } else {
+                eprint!("{}", render_diags(file, &source, &diags, false));
+            }
+            continue;
+        }
+
+        let staged = dev_revision(&db, rep.file, file, &source).and_then(|(next, next_shaders)| {
+            if let Some(name) = func_opt {
+                if !next.func_by_name(name).is_some_and(|f| f.param_count == 0) {
+                    return Err(format!("watched function {name} must exist and take zero arguments"));
+                }
+            }
+            let hash = source_hash(&crate::program_inputs::identity(&next, source.as_bytes()));
+            let mut outcome = None;
+            let mut accept = || {
+                if inputs.snapshot() != inputs.files {
+                    return false;
+                }
+                let result = dev_host.apply_source_reload(&source, hash, u32::from(next_shaders.is_some()));
+                let accepted = matches!(result, slime_app::ReloadOutcome::Committed { .. });
+                outcome = Some(result);
+                accepted
+            };
+            let (swapped, reset) = if session.can_swap_module(&next) {
+                let count = session.hot_swap_module(next, accept).map_err(|e| e.to_string())?;
+                (count.unwrap_or(0), false)
+            } else {
+                if !allow_reset {
+                    return Err("live layout changed, keeping current state. Restart or use --allow-reset to permit a fresh session".into());
+                }
+                let fresh = LiveSession::new(next, options.clone()).map_err(|e| e.to_string())?;
+                let accepted = accept();
+                if accepted {
+                    session = fresh;
+                }
+                (0, accepted)
+            };
+            let result = outcome.ok_or("inputs changed while staging reload")?;
+            if matches!(result, slime_app::ReloadOutcome::Committed { .. }) {
+                shaders = next_shaders;
+            }
+            Ok((swapped, reset, result))
+        });
+        let (swapped, fallback_reset, reload_outcome) = match staged {
+            Ok(reload) => reload,
+            Err(err) => {
+                if json {
+                    println!(r#"{{"event":"error","message":"{}"}}"#, json_escape(&err));
+                } else {
+                    eprintln!("reload rejected (keeping active version): {err}");
+                }
+                continue;
+            }
+        };
+        let reload_gpu = shaders.is_some();
+        let (reload_gen, state_bytes, rolled_back) = match &reload_outcome {
+            slime_app::ReloadOutcome::Committed {
+                to_gen,
+                state_bytes,
+                ..
+            } => (*to_gen, *state_bytes, false),
+            slime_app::ReloadOutcome::RolledBack {
+                kept_gen, ..
+            } => (*kept_gen, dev_host.coordinator.state.total_bytes(), true),
+        };
+        let call = func_opt.map(|n| session.call_by_name(n, Vec::new())).transpose();
+        let reload_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (val, failure) = match call {
+            Ok(value) => (value, String::new()),
+            Err(err) if json => (None, format!(r#","call_error":"{}""#, json_escape(&err.to_string()))),
+            Err(err) => {
+                eprintln!("watched function failed: {err}");
+                (None, String::new())
+            }
+        };
+        reloads += 1;
+
+        if json {
+            let v_json = val
+                .as_ref()
+                .map(value_to_json)
+                .unwrap_or_else(|| "null".to_owned());
+            println!(
+                "{{\"event\":\"reload\",\"reload\":{reloads},\"swapped\":{swapped},\"fallback_reset\":{fallback_reset},\"reload_ms\":{reload_ms:.3},\"gpu_shaders\":{reload_gpu},\"gen\":{reload_gen},\"state_bytes\":{state_bytes},\"schema_rolled_back\":{rolled_back},\"result\":{v_json}{failure}}}"
+            );
+        } else {
+            let reset_note = if fallback_reset { ", fallback_reset=true" } else { "" };
+            let rb_note = if rolled_back { ", schema_rolled_back=true" } else { "" };
+            println!(
+                "reloaded #{reloads}: {swapped} fn(s) hot-swapped in {reload_ms:.2} ms (gen={reload_gen}, state_bytes={state_bytes}, gpu_shaders={reload_gpu}{reset_note}{rb_note}{})",
+                val.as_ref()
+                    .map(|v| format!(", result={}", format_value(v)))
+                    .unwrap_or_default()
+            );
+        }
+        if max_reloads > 0 && reloads >= max_reloads {
+            break;
+        }
+    }
+    Ok(0)
+}
+
+fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
+    let mut file = None;
+    let mut func = None;
+    let mut once = false;
+    let mut max_reloads = 0usize;
+    let mut allow_reset = false;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--fn" => func = Some(next_arg(args, &mut i, "--fn")?),
+            "--once" => once = true,
+            "--watch" => once = false,
+            "--allow-reset" => allow_reset = true,
+            "--max-reloads" => {
+                let raw = next_arg(args, &mut i, "--max-reloads")?;
+                max_reloads = raw
+                    .parse()
+                    .map_err(|_| format!("invalid `--max-reloads` value `{raw}`"))?;
+            }
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime dev`")),
+            pos => {
+                if file.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                file = Some(pos.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(DevArgs {
+        file: file.ok_or_else(|| "missing <file> for `slime dev`".to_owned())?,
+        func,
+        once,
+        max_reloads,
+        allow_reset,
+        json,
+    })
+}
+
+struct DevArgs { file: String, func: Option<String>, once: bool, max_reloads: usize, allow_reset: bool, json: bool }
+
+pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
+    let a = parse_dev(args).map_err(CliError::usage)?;
+    cmd_dev(&a.file, a.func.as_deref(), a.once, a.max_reloads, a.allow_reset, a.json).map_err(CliError::runtime)
+}
+

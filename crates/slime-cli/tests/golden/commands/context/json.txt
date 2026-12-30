@@ -1,0 +1,1 @@
+{"schema_version":1,"target":"main","file":"ok.slime","line":1,"token_budget":2000,"estimated_tokens":35,"truncated":false,"definition":"pub fn main() -> i32 { 1 + 2 }","diagnostics":[],"diagnostic_sites":[],"referenced_types":[],"callers":[],"callees":[],"snippet":"fn checked(x: i32) -> Result<i32, str> { if x < 0 { Err(\"neg\") } else { Ok(x) } }"}

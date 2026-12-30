@@ -1,0 +1,2 @@
+slime branch <orig> --tape T --after N --candidate C [--observe F] [--json]
+                                                 Branch from tick N onto edited code & trace diff
