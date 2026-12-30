@@ -215,6 +215,44 @@ static slime_io_err_t pending_append(file_slot_t *f, const uint8_t *src, size_t 
     return SLIME_IO_OK;
 }
 
+#if defined(SLIME_HAS_SDL3) || defined(SLIME_DESKTOP_TEST_HOOKS)
+static const char *path_basename(const char *path) {
+    const char *base = strrchr(path, '/');
+    if (!base) base = strrchr(path, '\\');
+    return base ? base + 1 : path;
+}
+#endif
+
+static file_slot_t *file_slot_alloc(slime_desktop_v1_t *ctx, int is_save, uint32_t *out_slot) {
+    for (uint32_t i = 0; i < MAX_FILES; i++) {
+        if (!ctx->files[i].alive) {
+            file_slot_t *f = &ctx->files[i];
+            uint32_t next_gen = f->gen + 1u ? f->gen + 1u : 1u;
+            file_slot_reset(f);
+            f->gen = next_gen;
+            f->is_save = is_save;
+            *out_slot = i;
+            return f;
+        }
+    }
+    return NULL;
+}
+
+static void file_finish_grant(
+    file_slot_t *f, uint32_t slot, uint64_t *out_file,
+    char *name_buf, size_t name_cap, size_t *out_name_len
+) {
+    f->alive = 1;
+    *out_file = make_handle(slot, f->gen);
+    size_t n = strlen(f->name);
+    if (name_buf && name_cap > 0) {
+        size_t wrote = copy_str_utf8(name_buf, name_cap, f->name, n);
+        if (out_name_len) *out_name_len = wrote;
+    } else if (out_name_len) {
+        *out_name_len = n;
+    }
+}
+
 static slime_io_err_t open_dialog_common(
     slime_desktop_v1_t *ctx,
     uint64_t win,
@@ -232,18 +270,9 @@ static slime_io_err_t open_dialog_common(
     win_slot_t *w = get_win(ctx, win);
     if (!w) return SLIME_IO_ERR_STALE_HANDLE;
 
-    uint32_t slot = MAX_FILES;
-    for (uint32_t i = 0; i < MAX_FILES; i++) {
-        if (!ctx->files[i].alive) { slot = i; break; }
-    }
-    if (slot == MAX_FILES) return SLIME_IO_ERR_LIMIT_EXCEEDED;
-    file_slot_t *f = &ctx->files[slot];
-    uint32_t next_gen = f->gen + 1u;
-    if (next_gen == 0) next_gen = 1u;
-    memset(f, 0, sizeof(*f));
-    f->gen = next_gen;
-    f->is_save = is_save;
-    f->fd = -1;
+    uint32_t slot = 0;
+    file_slot_t *f = file_slot_alloc(ctx, is_save, &slot);
+    if (!f) return SLIME_IO_ERR_LIMIT_EXCEEDED;
 
     if (!is_save && ctx->has_replay_open) {
         f->name = dup_cstr(ctx->replay_open_name ? ctx->replay_open_name : "");
@@ -285,25 +314,14 @@ static slime_io_err_t open_dialog_common(
         f->path = st->path;
         st->path = NULL;
         dialog_state_release(st);
-        const char *base = strrchr(f->path, '/');
-        if (!base) base = strrchr(f->path, '\\');
-        base = base ? base + 1 : f->path;
-        f->name = dup_cstr(base);
+        f->name = dup_cstr(path_basename(f->path));
         if (!f->name) { file_slot_reset(f); return SLIME_IO_ERR_NO_SPACE; }
 #else
         (void)default_name;
         return SLIME_IO_ERR_CANCELLED;
 #endif
     }
-    f->alive = 1;
-    *out_file = make_handle(slot, f->gen);
-    if (name_buf && name_cap > 0) {
-        size_t n = strlen(f->name);
-        size_t wrote = copy_str_utf8(name_buf, name_cap, f->name, n);
-        if (out_name_len) *out_name_len = wrote;
-    } else if (out_name_len) {
-        *out_name_len = strlen(f->name);
-    }
+    file_finish_grant(f, slot, out_file, name_buf, name_cap, out_name_len);
     return SLIME_IO_OK;
 }
 
@@ -441,34 +459,13 @@ slime_io_err_t slime_desktop_test_grant_path(
     if (!ctx || !path || !out_file) return SLIME_IO_ERR_INVALID_INPUT;
     if (ctx->kind == SLIME_DESKTOP_BACKEND_DENIED) return SLIME_IO_ERR_PERMISSION_DENIED;
     if (!get_win(ctx, win)) return SLIME_IO_ERR_STALE_HANDLE;
-    uint32_t slot = MAX_FILES;
-    for (uint32_t i = 0; i < MAX_FILES; i++) {
-        if (!ctx->files[i].alive) { slot = i; break; }
-    }
-    if (slot == MAX_FILES) return SLIME_IO_ERR_LIMIT_EXCEEDED;
-    file_slot_t *f = &ctx->files[slot];
-    uint32_t next_gen = f->gen + 1u;
-    if (next_gen == 0) next_gen = 1u;
-    uint32_t keep_gen = next_gen;
-    file_slot_reset(f);
-    f->gen = keep_gen;
-    f->is_save = is_save;
-    f->fd = -1;
+    uint32_t slot = 0;
+    file_slot_t *f = file_slot_alloc(ctx, is_save, &slot);
+    if (!f) return SLIME_IO_ERR_LIMIT_EXCEEDED;
     f->path = dup_cstr(path);
-    const char *base = strrchr(path, '/');
-    if (!base) base = strrchr(path, '\\');
-    base = base ? base + 1 : path;
-    f->name = dup_cstr(base);
+    f->name = dup_cstr(path_basename(path));
     if (!f->path || !f->name) { file_slot_reset(f); return SLIME_IO_ERR_NO_SPACE; }
-    f->alive = 1;
-    *out_file = make_handle(slot, f->gen);
-    if (name_buf && name_cap > 0) {
-        size_t n = strlen(f->name);
-        size_t wrote = copy_str_utf8(name_buf, name_cap, f->name, n);
-        if (out_name_len) *out_name_len = wrote;
-    } else if (out_name_len) {
-        *out_name_len = strlen(f->name);
-    }
+    file_finish_grant(f, slot, out_file, name_buf, name_cap, out_name_len);
     return SLIME_IO_OK;
 }
 #endif

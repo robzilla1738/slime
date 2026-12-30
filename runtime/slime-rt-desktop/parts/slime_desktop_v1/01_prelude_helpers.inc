@@ -233,31 +233,33 @@ static uint64_t make_handle(uint32_t slot_zero_based, uint32_t gen) {
     return ((uint64_t)gen << 32) | (uint64_t)(slot_zero_based + 1u);
 }
 
-static win_slot_t *get_win(slime_desktop_v1_t *ctx, uint64_t h) {
-    if (!ctx || h == 0) return NULL;
+static int decode_handle(uint64_t h, uint32_t max_slots, uint32_t *out_slot, uint32_t *out_gen) {
     uint32_t slot = (uint32_t)(h & 0xFFFFFFFFu);
-    uint32_t gen = (uint32_t)(h >> 32);
-    if (slot == 0 || slot > MAX_WINDOWS) return NULL;
-    win_slot_t *w = &ctx->wins[slot - 1u];
-    return (w->alive && w->gen == gen) ? w : NULL;
+    if (h == 0 || slot == 0 || slot > max_slots) return 0;
+    *out_slot = slot - 1u;
+    *out_gen = (uint32_t)(h >> 32);
+    return 1;
+}
+
+static win_slot_t *get_win(slime_desktop_v1_t *ctx, uint64_t h) {
+    uint32_t i, g;
+    if (!ctx || !decode_handle(h, MAX_WINDOWS, &i, &g)) return NULL;
+    win_slot_t *w = &ctx->wins[i];
+    return (w->alive && w->gen == g) ? w : NULL;
 }
 
 static file_slot_t *get_file(slime_desktop_v1_t *ctx, uint64_t h) {
-    if (!ctx || h == 0) return NULL;
-    uint32_t slot = (uint32_t)(h & 0xFFFFFFFFu);
-    uint32_t gen = (uint32_t)(h >> 32);
-    if (slot == 0 || slot > MAX_FILES) return NULL;
-    file_slot_t *f = &ctx->files[slot - 1u];
-    return (f->alive && f->gen == gen) ? f : NULL;
+    uint32_t i, g;
+    if (!ctx || !decode_handle(h, MAX_FILES, &i, &g)) return NULL;
+    file_slot_t *f = &ctx->files[i];
+    return (f->alive && f->gen == g) ? f : NULL;
 }
 
 static img_slot_t *get_img(win_slot_t *w, uint64_t h) {
-    if (!w || h == 0) return NULL;
-    uint32_t slot = (uint32_t)(h & 0xFFFFFFFFu);
-    uint32_t gen = (uint32_t)(h >> 32);
-    if (slot == 0 || slot > MAX_IMAGES) return NULL;
-    img_slot_t *im = &w->images[slot - 1u];
-    return (im->alive && im->gen == gen) ? im : NULL;
+    uint32_t i, g;
+    if (!w || !decode_handle(h, MAX_IMAGES, &i, &g)) return NULL;
+    img_slot_t *im = &w->images[i];
+    return (im->alive && im->gen == g) ? im : NULL;
 }
 
 static uint32_t fnv1a_32(const uint8_t *p, size_t n) {
@@ -268,16 +270,6 @@ static uint32_t fnv1a_32(const uint8_t *p, size_t n) {
     }
     return h;
 }
-
-#if defined(SLIME_HAS_SDL3)
-static void copy_str(char *dst, size_t cap, const char *src, size_t len) {
-    if (!dst || cap == 0) return;
-    if (!src) { dst[0] = '\0'; return; }
-    if (len >= cap) len = cap - 1u;
-    memcpy(dst, src, len);
-    dst[len] = '\0';
-}
-#endif
 
 static char *dup_cstr(const char *s) {
     if (!s) return NULL;
@@ -291,39 +283,20 @@ static char *dup_cstr(const char *s) {
 /* Complete RFC 3629 UTF-8 validation: no overlongs, surrogates, out-of-range
  * scalars, stray continuation or truncated trailing sequences. */
 static int utf8_valid(const uint8_t *s, size_t n) {
-    size_t i = 0u;
-    while (i < n) {
-        uint8_t b0 = s[i];
-        if (b0 < 0x80u) { i++; continue; }
-        if (b0 >= 0xC2u && b0 <= 0xDFu) {
-            if (i + 1u >= n) return 0;
-            uint8_t b1 = s[i + 1u];
-            if ((b1 & 0xC0u) != 0x80u) return 0;
-            i += 2u;
-            continue;
+    for (size_t i = 0u; i < n; ) {
+        uint8_t c = s[i];
+        if (c < 0x80u) { i++; continue; }
+        size_t need = (c >= 0xC2u && c <= 0xDFu) ? 2u
+                    : (c >= 0xE0u && c <= 0xEFu) ? 3u
+                    : (c >= 0xF0u && c <= 0xF4u) ? 4u : 0u;
+        if (!need || i + need > n) return 0;
+        uint8_t c1 = s[i + 1u];
+        for (size_t k = 1u; k < need; k++) {
+            if ((s[i + k] & 0xC0u) != 0x80u) return 0;
         }
-        if (b0 >= 0xE0u && b0 <= 0xEFu) {
-            if (i + 2u >= n) return 0;
-            uint8_t b1 = s[i + 1u], b2 = s[i + 2u];
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return 0;
-            uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12u) |
-                          ((uint32_t)(b1 & 0x3Fu) << 6u) | (uint32_t)(b2 & 0x3Fu);
-            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return 0;
-            i += 3u;
-            continue;
-        }
-        if (b0 >= 0xF0u && b0 <= 0xF4u) {
-            if (i + 3u >= n) return 0;
-            uint8_t b1 = s[i + 1u], b2 = s[i + 2u], b3 = s[i + 3u];
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return 0;
-            uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18u) |
-                          ((uint32_t)(b1 & 0x3Fu) << 12u) |
-                          ((uint32_t)(b2 & 0x3Fu) << 6u) | (uint32_t)(b3 & 0x3Fu);
-            if (cp < 0x10000u || cp > 0x10FFFFu) return 0;
-            i += 4u;
-            continue;
-        }
-        return 0;
+        if ((c == 0xE0u && c1 < 0xA0u) || (c == 0xEDu && c1 >= 0xA0u) ||
+            (c == 0xF0u && c1 < 0x90u) || (c == 0xF4u && c1 >= 0x90u)) return 0;
+        i += need;
     }
     return 1;
 }
