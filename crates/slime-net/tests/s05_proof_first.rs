@@ -287,7 +287,9 @@ fn defect_http2_rfc9113_security_checks() {
     srv4.consume_preface(CLIENT_PREFACE).expect("preface");
     for i in 0..150u32 {
         let sid = i * 2 + 1;
-        let b = srv4.encoder.encode(&[(":method", "GET")], false);
+        let b = srv4
+            .encoder
+            .encode(&[(":method", "GET"), (":scheme", "https"), (":path", "/")], false);
         srv4.receive_frame(H2Frame::headers(sid, b, true, true)).expect("open");
         srv4.send_headers(sid, &[(":status", "200")], true, true).expect("close");
     }
@@ -301,4 +303,112 @@ fn defect_http2_rfc9113_security_checks() {
         payload: (H2ErrorCode::Cancel as u32).to_be_bytes().to_vec(),
     };
     assert!(srv4.receive_frame(old_rst).is_ok(), "RST_STREAM on evicted closed stream must be ignored");
+}
+
+#[test]
+fn s05_round2_regressions_http1_http2_and_ws() {
+    use slime_net::{Http1ConnReader, WsFrame, WsMessage, WsOpcode, WsReassembler};
+
+    // 1. Http1ConnReader::next_request must NOT report expects_continue for HTTP/1.0.
+    let cfg = Http1Config {
+        max_headers: 16,
+        max_header_bytes: 1024,
+        max_body_bytes: 1024,
+        deadline: Duration::from_secs(5),
+        max_pool_idle: 0,
+    };
+    let mut reader = Http1ConnReader::new(cfg.clone());
+    reader
+        .feed(b"POST / HTTP/1.0\r\nHost: x\r\nExpect: 100-continue\r\n\r\n", 0)
+        .expect("feed");
+    let r10 = reader.next_request(0).expect("parse").expect("complete");
+    assert!(!r10.expects_continue, "HTTP/1.0 must not expect 100-continue");
+
+    // 2. Reject Content-Length + Transfer-Encoding: identity and NBSP-only Host.
+    assert!(Http1Request::parse(
+        b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nTransfer-Encoding: identity\r\n\r\n",
+        &cfg,
+        None,
+    )
+    .is_err());
+    assert!(Http1Response::parse(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: identity\r\n\r\n",
+        &cfg,
+    )
+    .is_err());
+    let nbsp_host = Http1Request::parse("GET / HTTP/1.1\r\nHost: \u{00a0}\r\n\r\n".as_bytes(), &cfg, None)
+        .expect("syntactic parse");
+    assert!(!nbsp_host.has_host(), "NBSP-only Host must not satisfy has_host()");
+
+    // 3. H2 validate_h2_headers rejects CTL, leading/trailing OWS, colon/high-byte names, missing pseudos.
+    let bad_h2: &[(&str, &[(&str, &str)])] = &[
+        ("ctl_0x01", &[(":method", "GET"), (":scheme", "https"), (":path", "/"), ("x-a", "a\x01b")]),
+        ("ctl_esc", &[(":method", "GET"), (":scheme", "https"), (":path", "/"), ("x-a", "a\x1bb")]),
+        ("leading_sp", &[(":method", "GET"), (":scheme", "https"), (":path", "/"), ("x-a", " a")]),
+        ("trailing_tab", &[(":method", "GET"), (":scheme", "https"), (":path", "/"), ("x-a", "a\t")]),
+        ("colon_in_name", &[(":method", "GET"), (":scheme", "https"), (":path", "/"), ("x:a", "v")]),
+        ("high_byte_name", &[(":method", "GET"), (":scheme", "https"), (":path", "/"), ("x\u{00e9}", "v")]),
+        ("missing_scheme", &[(":method", "GET"), (":path", "/")]),
+    ];
+    for (idx, (label, hdrs)) in bad_h2.iter().enumerate() {
+        let mut s = H2Connection::new(true);
+        s.consume_preface(CLIENT_PREFACE).expect("preface");
+        let b = s.encoder.encode(hdrs, false);
+        let sid = (idx as u32) * 2 + 1;
+        assert_eq!(
+            s.receive_frame(H2Frame::headers(sid, b, true, true)).expect_err(label).code,
+            H2ErrorCode::ProtocolError,
+            "bad h2 header {label}"
+        );
+    }
+
+    // 4. Client receives :status: 100 then :status: 200 with END_STREAM=0 + DATA.
+    let mut cli = H2Connection::new(false);
+    cli.send_headers(1, &[(":method", "POST"), (":scheme", "https"), (":path", "/u")], false, false)
+        .expect("send req");
+    let h100 = cli.encoder.encode(&[(":status", "100")], false);
+    assert!(cli.receive_frame(H2Frame::headers(1, h100, false, true)).is_ok());
+    let h200 = cli.encoder.encode(&[(":status", "200")], false);
+    assert!(cli.receive_frame(H2Frame::headers(1, h200, false, true)).is_ok());
+    assert!(cli.receive_frame(H2Frame::data(1, b"ok".to_vec(), true)).is_ok());
+    // Post-final HEADERS without END_STREAM must fail as trailer.
+    let mut cli2 = H2Connection::new(false);
+    cli2.send_headers(1, &[(":method", "GET"), (":scheme", "https"), (":path", "/")], true, false)
+        .expect("send req2");
+    let h200_2 = cli2.encoder.encode(&[(":status", "200")], false);
+    assert!(cli2.receive_frame(H2Frame::headers(1, h200_2, false, true)).is_ok());
+    let bad_tr = cli2.encoder.encode(&[("x-t", "1")], false);
+    assert_eq!(
+        cli2.receive_frame(H2Frame::headers(1, bad_tr, false, true)).expect_err("trailer").code,
+        H2ErrorCode::ProtocolError
+    );
+
+    // 5. Server RST_STREAM on idle even stream 2 after stream 5 must fail with ProtocolError.
+    let mut srv = H2Connection::new(true);
+    srv.consume_preface(CLIENT_PREFACE).expect("preface");
+    let b5 = srv.encoder.encode(&[(":method", "GET"), (":scheme", "https"), (":path", "/")], false);
+    srv.receive_frame(H2Frame::headers(5, b5, true, true)).expect("open 5");
+    let rst2 = H2Frame {
+        header: H2FrameHeader {
+            length: 4,
+            frame_type: H2FrameType::RstStream as u8,
+            flags: 0,
+            stream_id: 2,
+        },
+        payload: (H2ErrorCode::Cancel as u32).to_be_bytes().to_vec(),
+    };
+    assert_eq!(srv.receive_frame(rst2).expect_err("idle even rst").code, H2ErrorCode::ProtocolError);
+
+    // 6. WsReassembler handles split multi-byte UTF-8 incrementally in O(n) with valid_up_to cursor.
+    let mut re = WsReassembler::new(65_536);
+    let msg = "café-😀-ok".as_bytes();
+    assert!(re.push_frame(WsFrame { fin: false, opcode: WsOpcode::Text, payload: msg[..1].to_vec() }).expect("f0").is_none());
+    for i in 1..msg.len() - 1 {
+        assert!(re.push_frame(WsFrame { fin: false, opcode: WsOpcode::Continuation, payload: msg[i..i + 1].to_vec() }).expect("fc").is_none());
+    }
+    let out = re
+        .push_frame(WsFrame { fin: true, opcode: WsOpcode::Continuation, payload: msg[msg.len() - 1..].to_vec() })
+        .expect("ff")
+        .expect("msg");
+    assert_eq!(out, WsMessage::Text("café-😀-ok".into()));
 }

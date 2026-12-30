@@ -593,6 +593,7 @@ int32_t slime_cap_http_encode_response(
     cap += (size_t)eh_len;
     if (body_len > SIZE_MAX - cap) return SLIME_HTTP_V1_ERR_LIMIT;
     cap += (size_t)body_len;
+    if (status < 100u || status > 599u) return SLIME_HTTP_V1_ERR_MALFORMED;
     uint32_t flags = keep_alive ? SLIME_HTTP_FLAG_KEEP_ALIVE : 0u;
     for (int attempt = 0; attempt < 4; attempt++) {
         uint8_t *buf = (uint8_t *)malloc(cap);

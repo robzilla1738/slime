@@ -45,6 +45,13 @@ int main(void) {
                (const uint8_t *)"dGhlIHNhbXBsZSBub25jZQ==", 24, 1024, &consumed)
            == SLIME_HTTP_V1_ERR_PROTOCOL);
 
+    /* Defect 4: Content-Length + Transfer-Encoding: identity rejected. */
+    const char *cl_te_id =
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nTransfer-Encoding: identity\r\n\r\n";
+    assert(slime_http_v1_parse_request(
+               NULL, (const uint8_t *)cl_te_id, strlen(cl_te_id), 0,
+               &meta, hdrs, 8, body, sizeof(body)) == SLIME_HTTP_V1_ERR_MALFORMED);
+
     puts("PASS s05_ffi_proof_first");
     return 0;
 }

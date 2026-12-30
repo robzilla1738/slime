@@ -805,7 +805,7 @@ fn resolve_redirect_url(base: ParsedUrl, location: str) -> Result<String, HttpEr
             if pb[k] == 63u8 { qpos = k; break }
             k = k + 1usize
         }
-        let stem = push_ascii_slice(pb, 0usize, qpos)
+        let Some(stem) = bytes_to_utf8_strict(pb[0usize..qpos]) else { return Err(HttpError.InvalidUrl) }
         out.push_str(stem.as_str())
         out.push_str(location)
         return Ok(out)
@@ -819,7 +819,7 @@ fn resolve_redirect_url(base: ParsedUrl, location: str) -> Result<String, HttpEr
     if slash == 0usize {
         out.push_str("/")
     } else {
-        let dir = push_ascii_slice(pb, 0usize, slash)
+        let Some(dir) = bytes_to_utf8_strict(pb[0usize..slash]) else { return Err(HttpError.InvalidUrl) }
         out.push_str(dir.as_str())
     }
     out.push_str(location)
@@ -916,12 +916,24 @@ struct HeadMeta {
     cl_vs: usize,
     cl_ve: usize,
     te_count: u32,
+    te_chunked: bool,
     te_valid_head: bool,
     expect_100: bool,
+    bad_head: bool,
 }
 
 fn empty_head_meta() -> HeadMeta {
-    HeadMeta { status: 0u32, is_h11: false, host_ok: false, host_count: 0u32, cl_count: 0u32, cl_vs: 0usize, cl_ve: 0usize, te_count: 0u32, te_valid_head: false, expect_100: false }
+    HeadMeta { status: 0u32, is_h11: false, host_ok: false, host_count: 0u32, cl_count: 0u32, cl_vs: 0usize, cl_ve: 0usize, te_count: 0u32, te_chunked: false, te_valid_head: true, expect_100: false, bad_head: false }
+}
+
+fn is_ascii_host_bytes(raw: [u8], s: usize, e: usize) -> bool {
+    if e <= s { return false }
+    let mut k = s
+    while k < e {
+        if raw[k] <= 32u8 || raw[k] >= 127u8 { return false }
+        k = k + 1usize
+    }
+    true
 }
 
 fn scan_head_meta(raw: [u8], head_end: usize) -> HeadMeta {
@@ -946,23 +958,44 @@ fn scan_head_meta(raw: [u8], head_end: usize) -> HeadMeta {
         if i < head_end { i = i + 1usize }
         let mut col = ls
         while col < le && raw[col] != 58u8 { col = col + 1usize }
+        if col == le { m.bad_head = true; continue }
+        let mut k = ls
+        while k < le {
+            let b = raw[k]
+            if (b < 32u8 && b != 9u8) || b == 127u8 { m.bad_head = true }
+            k = k + 1usize
+        }
+        if !is_valid_header_name(raw[ls..col]) { m.bad_head = true }
         let mut ne = col
         while ne > ls && (raw[ne - 1usize] == 32u8 || raw[ne - 1usize] == 9u8) { ne = ne - 1usize }
-        let mut vs = if col < le { col + 1usize } else { le }
+        let mut vs = col + 1usize
         let mut ve = le
         while vs < ve && (raw[vs] == 32u8 || raw[vs] == 9u8) { vs = vs + 1usize }
         while ve > vs && (raw[ve - 1usize] == 32u8 || raw[ve - 1usize] == 9u8) { ve = ve - 1usize }
         if hdr_eq_ci(raw, ls, ne, "host".as_bytes()) {
             m.host_count = m.host_count + 1u32
-            if ve > vs { m.host_ok = true }
+            m.host_ok = is_ascii_host_bytes(raw, vs, ve)
         } else if hdr_eq_ci(raw, ls, ne, "content-length".as_bytes()) {
             if m.cl_count == 0u32 { m.cl_vs = vs; m.cl_ve = ve }
             m.cl_count = m.cl_count + 1u32
         } else if hdr_eq_ci(raw, ls, ne, "transfer-encoding".as_bytes()) {
             m.te_count = m.te_count + 1u32
-            m.te_valid_head = hdr_eq_ci(raw, vs, ve, "chunked".as_bytes())
-                || hdr_eq_ci(raw, vs, ve, "identity, chunked".as_bytes())
-                || hdr_eq_ci(raw, vs, ve, "identity".as_bytes())
+            let mut p = vs
+            let mut saw_tok = false
+            while p <= ve {
+                let mut q = p
+                while q < ve && raw[q] != 44u8 { q = q + 1usize }
+                let mut ts = p; let mut te = q
+                while ts < te && (raw[ts] == 32u8 || raw[ts] == 9u8) { ts = ts + 1usize }
+                while te > ts && (raw[te - 1usize] == 32u8 || raw[te - 1usize] == 9u8) { te = te - 1usize }
+                if ts == te || m.te_chunked { m.te_valid_head = false }
+                else if hdr_eq_ci(raw, ts, te, "chunked".as_bytes()) { m.te_chunked = true }
+                else if !hdr_eq_ci(raw, ts, te, "identity".as_bytes()) { m.te_valid_head = false }
+                saw_tok = true
+                if q == ve { break }
+                p = q + 1usize
+            }
+            if !saw_tok { m.te_valid_head = false }
         } else if hdr_eq_ci(raw, ls, ne, "expect".as_bytes()) && hdr_eq_ci(raw, vs, ve, "100-continue".as_bytes()) {
             m.expect_100 = true
         }
@@ -972,22 +1005,46 @@ fn scan_head_meta(raw: [u8], head_end: usize) -> HeadMeta {
 
 fn chunked_ready(raw: [u8], body_start: usize) -> bool {
     let n = raw.len()
-    if n < body_start + 5usize { return false }
-    if !(raw[n - 4usize] == 13u8 && raw[n - 3usize] == 10u8 && raw[n - 2usize] == 13u8 && raw[n - 1usize] == 10u8) {
-        return false
+    let mut pos = body_start
+    loop {
+        let mut cr = pos
+        while cr < n && raw[cr] != 10u8 { cr = cr + 1usize }
+        if cr == n { return false }
+        if cr == pos || raw[cr - 1usize] != 13u8 { return true }
+        let le = cr - 1usize
+        let mut se = pos
+        while se < le && raw[se] != 59u8 { se = se + 1usize }
+        if se < le {
+            while se > pos && (raw[se - 1usize] == 32u8 || raw[se - 1usize] == 9u8) { se = se - 1usize }
+        }
+        if se == pos { return true }
+        let mut sz = 0usize
+        let mut k = pos
+        while k < se {
+            let b = raw[k]
+            let d = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_usize() }
+                else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_usize() }
+                else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_usize() }
+                else { return true }
+            if sz > (18446744073709551615usize / 16usize) { return true }
+            sz = sz * 16usize + d
+            k = k + 1usize
+        }
+        pos = cr + 1usize
+        if sz == 0usize {
+            if pos + 2usize > n { return false }
+            if raw[pos] == 13u8 && raw[pos + 1usize] == 10u8 { return true }
+            let mut t = pos
+            while t + 3usize < n {
+                if raw[t] == 13u8 && raw[t + 1usize] == 10u8 && raw[t + 2usize] == 13u8 && raw[t + 3usize] == 10u8 { return true }
+                t = t + 1usize
+            }
+            return false
+        }
+        if sz > n || pos + sz + 2usize > n { return false }
+        if raw[pos + sz] != 13u8 || raw[pos + sz + 1usize] != 10u8 { return true }
+        pos = pos + sz + 2usize
     }
-    if raw[n - 5usize] == 48u8 { return true }
-    if n >= body_start + 7usize && raw[body_start] == 48u8 && raw[body_start + 1usize] == 13u8 && raw[body_start + 2usize] == 10u8 {
-        return true
-    }
-    let mut i = body_start
-    while i + 5usize <= n - 2usize {
-        if raw[i] == 13u8 && raw[i + 1usize] == 10u8 && raw[i + 2usize] == 48u8
-            && raw[i + 3usize] == 13u8 && raw[i + 4usize] == 10u8
-        { return true }
-        i = i + 1usize
-    }
-    false
 }
 
 fn http_body_ready(raw: [u8], head_end: usize, m: HeadMeta, max_body_bytes: u32, is_resp: bool, is_head: bool) -> bool {
@@ -996,7 +1053,10 @@ fn http_body_ready(raw: [u8], head_end: usize, m: HeadMeta, max_body_bytes: u32,
     }
     let body_start = head_end + 4usize
     if m.te_count > 0u32 && m.cl_count > 0u32 { return true }
-    if m.te_count > 0u32 { return chunked_ready(raw, body_start) }
+    if m.te_count > 0u32 {
+        if !m.te_valid_head || !m.te_chunked { return true }
+        return chunked_ready(raw, body_start)
+    }
     if m.cl_count > 1u32 { return true }
     if m.cl_count == 1u32 {
         return match parse_content_length(raw[m.cl_vs..m.cl_ve]) {
@@ -1022,8 +1082,8 @@ fn finish_parsed_response_binary(take res: HttpReq) -> Result<RawHttpBinaryRespo
 }
 
 fn parse_head_response_binary(raw: [u8], head_end: usize, m: HeadMeta, max_headers: u32, max_header_bytes: u32) -> Result<RawHttpBinaryResponse, HttpError> uses { Http } {
-    if m.cl_count > 1u32 || m.te_count > 1u32 || (m.cl_count > 0u32 && m.te_count > 0u32) { return Err(HttpError.Malformed) }
-    if m.te_count == 1u32 && !m.te_valid_head { return Err(HttpError.Malformed) }
+    if m.cl_count > 1u32 || (m.cl_count > 0u32 && m.te_count > 0u32) { return Err(HttpError.Malformed) }
+    if m.te_count > 0u32 && !m.te_valid_head { return Err(HttpError.Malformed) }
     let reported_cl = if m.cl_count == 1u32 {
         match parse_content_length(raw[m.cl_vs..m.cl_ve]) { Some(n) => n, None => { return Err(HttpError.Malformed) } }
     } else { 0u64 }
@@ -1577,7 +1637,7 @@ fn read_request_until(
                 let host_ok = meta.host_count <= 1u32 && (!meta.is_h11 || (meta.host_count == 1u32 && meta.host_ok))
                 let ready = http_body_ready(leftover.as_slice(), head_end, meta, opts.max_body_bytes, false, false)
                 if !ready && !sent_continue && meta.is_h11 && meta.expect_100 {
-                    if !host_ok {
+                    if meta.bad_head || !host_ok || meta.cl_count > 1u32 || (meta.te_count > 0u32 && (meta.cl_count > 0u32 || !meta.te_valid_head)) {
                         write_error_to_stream(mut stream, 400u32, opts.write_timeout_ms)
                         return Err(HttpError.Malformed)
                     }

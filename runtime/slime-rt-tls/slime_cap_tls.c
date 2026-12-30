@@ -18,6 +18,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/socket.h>
+#endif
 
 extern int slime_cap_net_internal_stream_fd(uint64_t h);
 extern uint32_t slime_cap_net_tcpstream_close(uint64_t h);
@@ -80,7 +83,15 @@ static int32_t free_slot(tls_table_t *t, uint64_t h, tls_destroy_fn dfn) {
     pthread_mutex_lock(&t->mu);
     tls_slot_t *s = lookup_locked(t, h);
     if (!s) { pthread_mutex_unlock(&t->mu); return SLIME_TLS_ERR_INVAL; }
-    if (s->in_flight > 0) { s->closing = 1; }
+    if (s->in_flight > 0) {
+        s->closing = 1;
+#ifndef _WIN32
+        if (t == &s_stm && s->ptr) {
+            int fd = slime_cap_net_internal_stream_fd(((tls_stm_t *)s->ptr)->net_stream);
+            if (fd >= 0) (void)shutdown(fd, SHUT_RDWR);
+        }
+#endif
+    }
     else {
         dead = s->ptr; s->ptr = NULL; s->used = 0; s->closing = 0;
         if (s->gen == UINT32_MAX) s->exhausted = 1; else s->gen++;
@@ -126,6 +137,7 @@ static int alloc_stream_slot(slime_tls_conn_t *conn, uint64_t net_stream, uint64
 
 static char *dup_cstr(const uint8_t *p, uint64_t len) {
     if ((len > 0u && !p) || len >= (uint64_t)SIZE_MAX) return NULL;
+    if (len > 0u && memchr(p, '\0', (size_t)len) != NULL) return NULL;
     char *s = (char *)malloc((size_t)len + 1u);
     if (!s) return NULL;
     if (len > 0u) memcpy(s, p, (size_t)len);

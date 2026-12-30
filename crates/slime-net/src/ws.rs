@@ -352,6 +352,7 @@ pub struct WsReassembler {
     max_message_bytes: usize,
     pending_kind: Option<WsOpcode>,
     pending_buf: Vec<u8>,
+    utf8_valid_up_to: usize,
 }
 
 impl WsReassembler {
@@ -361,6 +362,7 @@ impl WsReassembler {
             max_message_bytes,
             pending_kind: None,
             pending_buf: Vec::new(),
+            utf8_valid_up_to: 0,
         }
     }
 
@@ -405,15 +407,21 @@ impl WsReassembler {
                 {
                     self.pending_kind = None;
                     self.pending_buf.clear();
+                    self.utf8_valid_up_to = 0;
                     return Err(WsError::MessageTooBig);
                 }
                 self.pending_buf.extend_from_slice(&frame.payload);
                 if kind == WsOpcode::Text {
-                    if let Err(err) = core::str::from_utf8(&self.pending_buf) {
-                        if frame.fin || err.error_len().is_some() {
-                            self.pending_kind = None;
-                            self.pending_buf.clear();
-                            return Err(WsError::InvalidUtf8);
+                    match core::str::from_utf8(&self.pending_buf[self.utf8_valid_up_to..]) {
+                        Ok(_) => self.utf8_valid_up_to = self.pending_buf.len(),
+                        Err(err) => {
+                            if frame.fin || err.error_len().is_some() {
+                                self.pending_kind = None;
+                                self.pending_buf.clear();
+                                self.utf8_valid_up_to = 0;
+                                return Err(WsError::InvalidUtf8);
+                            }
+                            self.utf8_valid_up_to += err.valid_up_to();
                         }
                     }
                 }
@@ -421,6 +429,7 @@ impl WsReassembler {
                     return Ok(None);
                 }
                 self.pending_kind = None;
+                self.utf8_valid_up_to = 0;
                 let data = core::mem::take(&mut self.pending_buf);
                 finish_data_message(kind, data).map(Some)
             }
@@ -434,10 +443,15 @@ impl WsReassembler {
                 if frame.fin {
                     return finish_data_message(kind, frame.payload).map(Some);
                 }
+                self.utf8_valid_up_to = 0;
                 if kind == WsOpcode::Text {
-                    if let Err(err) = core::str::from_utf8(&frame.payload) {
-                        if err.error_len().is_some() {
-                            return Err(WsError::InvalidUtf8);
+                    match core::str::from_utf8(&frame.payload) {
+                        Ok(_) => self.utf8_valid_up_to = frame.payload.len(),
+                        Err(err) => {
+                            if err.error_len().is_some() {
+                                return Err(WsError::InvalidUtf8);
+                            }
+                            self.utf8_valid_up_to = err.valid_up_to();
                         }
                     }
                 }

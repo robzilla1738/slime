@@ -108,9 +108,10 @@ impl<'a> Http1Request<'a> {
                 .any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue"))
     }
 
-    /// Returns `true` if the message carries a non-empty `Host` header.
+    /// Returns `true` if the message carries a non-empty ASCII `Host` header (RFC 9110 §7.2).
     pub fn has_host(&self) -> bool {
-        self.header("host").is_some_and(|v| !v.is_empty())
+        self.header("host")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b > 0x20 && b < 0x7f))
     }
 
     /// Parse one HTTP/1.1 request from `buf` under `cfg` and optional `started_at`.
@@ -170,6 +171,7 @@ impl<'a> Http1Request<'a> {
 
         let mut headers = Vec::new();
         let mut content_length: Option<usize> = None;
+        let mut saw_te = false;
         let mut chunked = false;
         let mut saw_host = false;
         let mut keep_alive = version == "HTTP/1.1";
@@ -204,6 +206,7 @@ impl<'a> Http1Request<'a> {
                 }
                 content_length = Some(parsed);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                saw_te = true;
                 parse_transfer_encoding(val, &mut chunked)?;
             } else if name.eq_ignore_ascii_case("connection") {
                 for tok in val.split(',').map(trim_ows) {
@@ -217,7 +220,7 @@ impl<'a> Http1Request<'a> {
             headers.try_reserve(1).map_err(|_| Http1Error::HeaderLimit)?;
             headers.push((name, val));
         }
-        if chunked && content_length.is_some() {
+        if saw_te && content_length.is_some() {
             return Err(Http1Error::Malformed("both Transfer-Encoding and Content-Length"));
         }
 
@@ -436,6 +439,7 @@ impl Http1Response {
 
         let mut headers = Vec::new();
         let mut content_length = None;
+        let mut saw_te = false;
         let mut chunked = false;
         let mut keep_alive = ver == "HTTP/1.1";
         for line in lines {
@@ -461,6 +465,7 @@ impl Http1Response {
                 }
                 content_length = Some(n);
             } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                saw_te = true;
                 parse_transfer_encoding(val, &mut chunked)?;
             } else if k.eq_ignore_ascii_case("connection")
                 && val.split(',').any(|t| trim_ows(t).eq_ignore_ascii_case("close"))
@@ -472,7 +477,7 @@ impl Http1Response {
             headers.try_reserve(1).map_err(|_| Http1Error::HeaderLimit)?;
             headers.push((k_owned, v_owned));
         }
-        if chunked && content_length.is_some() {
+        if saw_te && content_length.is_some() {
             return Err(Http1Error::Malformed("both Transfer-Encoding and Content-Length"));
         }
         let body_start = head_end.checked_add(4).ok_or(Http1Error::HeaderLimit)?;
@@ -796,6 +801,7 @@ impl Http1ConnReader {
         match Http1Request::parse_with_elapsed_ns(&self.buf, &self.cfg, elapsed) {
             Ok(req) => {
                 let consumed = req.consumed;
+                let expects_continue = req.expects_continue();
                 let owned = OwnedHttp1Request {
                     method: req.method.to_owned(),
                     target: req.target.to_owned(),
@@ -807,10 +813,7 @@ impl Http1ConnReader {
                         .collect(),
                     body: req.body,
                     keep_alive: req.keep_alive,
-                    expects_continue: req
-                        .headers
-                        .iter()
-                        .any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue")),
+                    expects_continue,
                 };
                 self.buf.drain(..consumed);
                 self.req_start_ns = if self.buf.is_empty() { None } else { Some(now_ns) };

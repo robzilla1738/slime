@@ -189,6 +189,12 @@ fn s05_client_100_continue_head_binary_utf8_and_ipv6_parity() {
                         ("GET", "/trunc-chunk") => {
                             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n");
                         }
+                        ("GET", "/chunk-ext") => {
+                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nworld\r\n0;fin=1\r\n\r\n");
+                        }
+                        ("HEAD", "/head-te-nospace") => {
+                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity,chunked\r\nConnection: close\r\n\r\n");
+                        }
                         _ => {
                             let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                         }
@@ -296,7 +302,19 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock, Console }} {{
         Err(_) => println("bin_post:ERR"),
     }}
 
-    // 6. Body errors stay errors.
+    // 6. Round 2: chunked terminator extension (0;fin=1) & HEAD TE without space.
+    match get("http://127.0.0.1:{port}/chunk-ext") {{
+        Ok(p) => if p.status == 200u32 && p.body.as_str() == "world" {{ println("chunk_ext:OK") }} else {{ println("chunk_ext:BAD") }},
+        Err(_) => println("chunk_ext:ERR"),
+    }}
+    let mut hopts2 = default_client_options()
+    hopts2.max_body_bytes = 1024u32
+    match head_with("http://127.0.0.1:{port}/head-te-nospace", hopts2) {{
+        Ok(p) => if p.status == 200u32 && p.body.len() == 0usize {{ println("head_te:OK") }} else {{ println("head_te:BAD") }},
+        Err(_) => println("head_te:ERR"),
+    }}
+
+    // 7. Body errors stay errors.
     match get_bytes("http://127.0.0.1:{port}/trunc-body") {{
         Err(.Malformed) => println("trunc_cl:OK"),
         _ => println("trunc_cl:BAD"),
@@ -326,6 +344,8 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock, Console }} {{
         "bin_get:OK",
         "bin_text_err:OK",
         "bin_post:OK",
+        "chunk_ext:OK",
+        "head_te:OK",
         "trunc_cl:OK",
         "trunc_chk:OK",
         "v6:OK",
@@ -561,6 +581,15 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
     // Duplicate Host -> 400.
     let dup_host = send_raw(b"GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\nConnection: close\r\n\r\n");
     assert!(dup_host.contains("400"), "dup Host expected 400, got {dup_host:?}");
+    // NBSP-only Host -> 400.
+    let nbsp_host = send_raw(b"GET / HTTP/1.1\r\nHost: \xc2\xa0\r\nConnection: close\r\n\r\n");
+    assert!(nbsp_host.contains("400"), "NBSP Host expected 400, got {nbsp_host:?}");
+    // Invalid TE + Expect: 100-continue -> immediate 400 with NO 100 Continue.
+    let bad_100 = send_raw(b"POST /bad HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n");
+    assert!(bad_100.contains("400") && !bad_100.contains("100 Continue"), "bad 100 expected 400 without 100, got {bad_100:?}");
+    // Server handles terminating chunk extension 0;fin=1 without hanging.
+    let ext_req = send_raw(b"POST /up HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nworld\r\n0;fin=1\r\n\r\n");
+    assert!(ext_req.starts_with("HTTP/1.1 200 OK") && ext_req.ends_with("world"), "chunk ext req failed: {ext_req:?}");
 
     // Expect: 100-continue -> server replies 100 Continue BEFORE body is sent!
     let mut s = TcpStream::connect(("127.0.0.1", sport)).expect("connect 100");

@@ -152,15 +152,31 @@ static void test_alpn_stability_and_concurrent_close(void) {
     assert(first_alpn_len == 8 && memcmp(first_alpn, "http/1.1", 8) == 0);
     assert(slime_cap_tls_tlsstream_version(c_hs[0]) == 0x0304u);
 
-    /* Concurrent read (with 120ms timeout) racing with close must NOT UAF under ASan/TSan! */
+    /* Embedded NUL in SNI / paths / ALPN must be rejected cleanly. */
+    const uint8_t nul_sni[] = "localhost\0evil.invalid";
+    int nsv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, nsv) == 0);
+    uint64_t nul_h = 0;
+    assert(slime_cap_tls_tlsclientctx_connect(
+        cli, (uint64_t)(nsv[1] + 1000), nul_sni, sizeof(nul_sni) - 1, 1000u, &nul_h) == SLIME_TLS_ERR_INVAL);
+    close(nsv[0]);
+    const uint8_t nul_alpn[] = "http/1.1\0h2";
+    assert(slime_cap_tls_client_ctx(NULL, 0, 1, 0x0304u, nul_alpn, sizeof(nul_alpn) - 1, &nul_h) == SLIME_TLS_ERR_INVAL);
+
+    /* Concurrent read (with 2000ms timeout) racing with close must return promptly & NOT UAF! */
     extern int32_t slime_cap_tls_tlsstream_set_timeout(uint64_t h, uint32_t r, uint32_t w);
-    assert(slime_cap_tls_tlsstream_set_timeout(c_hs[0], 120u, 120u) == SLIME_TLS_OK);
+    assert(slime_cap_tls_tlsstream_set_timeout(c_hs[0], 2000u, 2000u) == SLIME_TLS_OK);
     race_arg_t ra = { c_hs[0] };
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     pthread_t rt, ct;
     assert(pthread_create(&rt, NULL, reader_thread, &ra) == 0);
     assert(pthread_create(&ct, NULL, closer_thread, &ra) == 0);
     assert(pthread_join(ct, NULL) == 0);
     assert(pthread_join(rt, NULL) == 0);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+    assert(elapsed_ms < 1000L);
     assert(slime_cap_tls_tlsstream_close(c_hs[0]) == SLIME_TLS_ERR_INVAL);
 
     /* Clean up remaining 39 client + 40 server handles and ctxs. */
