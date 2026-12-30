@@ -1,0 +1,492 @@
+slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, void *hook_ctx) {
+    slime_task_pool_t *pool = (slime_task_pool_t *)calloc(1, sizeof(slime_task_pool_t));
+    if (!pool) {
+        return NULL;
+    }
+    pool->deterministic = (threads == 0);
+    pool->slots = pool->inline_slots;
+    pool->slots_cap = ST_INLINE_SLOTS;
+    pool->num_workers = pool->deterministic ? 1 : threads;
+    pool->earliest_timer_ns = UINT64_MAX;
+    pool->hook = hook;
+    pool->hook_ctx = hook_ctx;
+    st_mutex_init(&pool->mu);
+    st_cond_init(&pool->cv);
+    st_cond_init(&pool->join_cv);
+#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
+    st_mutex_init(&pool->io_mu);
+    pool->io_fd = -1;
+    pool->io_wake_rd = -1;
+    pool->io_wake_wr = -1;
+#endif
+    pool->queues = (st_queue_t *)calloc(pool->num_workers, sizeof(st_queue_t));
+    if (!pool->queues) {
+#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
+        st_mutex_destroy(&pool->io_mu);
+#endif
+        st_cond_destroy(&pool->join_cv);
+        st_cond_destroy(&pool->cv);
+        st_mutex_destroy(&pool->mu);
+        free(pool);
+        return NULL;
+    }
+    for (size_t i = 0; i < pool->num_workers; i++) {
+        st_mutex_init(&pool->queues[i].mu);
+        atomic_init(&pool->queues[i].spare_fiber, NULL);
+    }
+    if (!pool->deterministic) {
+        pool->workers = (st_thread_t *)calloc(pool->num_workers, sizeof(st_thread_t));
+        if (!pool->workers) {
+            slime_task_pool_destroy(pool);
+            return NULL;
+        }
+        for (size_t i = 0; i < pool->num_workers; i++) {
+            st_worker_arg_t *wa = (st_worker_arg_t *)malloc(sizeof(st_worker_arg_t));
+            if (!wa) {
+                slime_task_pool_destroy(pool);
+                return NULL;
+            }
+            wa->pool = pool;
+            wa->idx = i;
+            if (!st_thread_start(&pool->workers[i], worker_main, wa)) {
+                free(wa);
+                slime_task_pool_destroy(pool);
+                return NULL;
+            }
+            pool->started_workers++;
+        }
+    }
+    return pool;
+}
+
+#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
+static void io_interrupt(int fd) {
+    /* EAGAIN means an unread wake is already pending. */
+    uint8_t byte = 1;
+    while (write(fd, &byte, 1) < 0 && errno == EINTR) {}
+}
+#endif
+
+void slime_task_pool_destroy(slime_task_pool_t *pool) {
+    if (!pool) {
+        return;
+    }
+    /* Callbacks borrow the pool. Skipping just the self-join and freeing
+     * the pool would leave run_one_task using released queues and frames. */
+    for (size_t i = 0; i < pool->started_workers; i++) {
+        if (st_thread_is_current(pool->workers[i])) {
+            return;
+        }
+    }
+    st_mutex_lock(&pool->mu);
+    pool->shutdown = true;
+#if defined(__linux__)
+    size_t shut_ids[64];
+    size_t shut_n = pool->deterministic ? 0 : pool_claim_all_wakes_locked(pool, shut_ids, 64);
+#endif
+    st_cond_broadcast(&pool->cv);
+    st_cond_broadcast(&pool->join_cv);
+    st_mutex_unlock(&pool->mu);
+#if defined(__linux__)
+    if (shut_n > 0) pool_flush_wakes(pool, shut_ids, shut_n);
+#endif
+#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
+    st_mutex_lock(&pool->io_mu);
+    pool->io_stop = true;
+    st_mutex_unlock(&pool->io_mu);
+    if (pool->io_started) {
+        io_interrupt(pool->io_wake_wr);
+        st_thread_join(pool->io_thread);
+    }
+#endif
+    if (pool->workers) {
+        for (size_t i = 0; i < pool->started_workers; i++) {
+            st_thread_join(pool->workers[i]);
+        }
+        free(pool->workers);
+    }
+#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
+    if (pool->io_fd >= 0) close(pool->io_fd);
+    if (pool->io_wake_rd >= 0) close(pool->io_wake_rd);
+    if (pool->io_wake_wr >= 0) close(pool->io_wake_wr);
+    free(pool->io_slots);
+    free(pool->io_timers);
+    st_mutex_destroy(&pool->io_mu);
+#endif
+    for (size_t i = 0; i < pool->slots_cap; i++) {
+        st_task_entry_t *e = pool->slots[i];
+        while (e) {
+            st_task_entry_t *next = e->slot_next;
+            task_free(e);
+            e = next;
+        }
+    }
+    if (pool->slots != pool->inline_slots) free(pool->slots);
+    free(pool->waits);
+    free(pool->holders);
+    if (pool->queues) {
+        for (size_t i = 0; i < pool->num_workers; i++) {
+#if ST_HAS_FIBERS
+            st_fiber_free(atomic_load(&pool->queues[i].spare_fiber));
+#endif
+            st_mutex_destroy(&pool->queues[i].mu);
+        }
+        free(pool->queues);
+    }
+    st_cond_destroy(&pool->join_cv);
+    st_cond_destroy(&pool->cv);
+    st_mutex_destroy(&pool->mu);
+    free(pool);
+}
+
+size_t slime_task_pool_parked_count(slime_task_pool_t *pool) {
+    if (!pool) {
+        return 0;
+    }
+    st_mutex_lock(&pool->mu);
+    size_t c = pool->parked_count;
+    st_mutex_unlock(&pool->mu);
+    return c;
+}
+
+size_t slime_task_pool_approx_bytes(slime_task_pool_t *pool) {
+    if (!pool) {
+        return 0;
+    }
+    st_mutex_lock(&pool->mu);
+    size_t bytes = pool->slots_cap * sizeof(st_task_entry_t *);
+    for (size_t i = 0; i < pool->slots_cap; i++) {
+        for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
+            bytes += sizeof(st_task_entry_t) + e->frame.byte_len;
+            /* Running callbacks can grow their cleanup list without pool->mu. */
+            if (e->status != ST_RUNNING) {
+                bytes += (size_t)e->frame.on_cancel_cap * sizeof(slime_cancel_entry_t);
+            }
+        }
+    }
+    st_mutex_unlock(&pool->mu);
+    return bytes;
+}
+
+bool slime_task_pool_step_specific(slime_task_pool_t *pool, slime_task_id_t task_id) {
+    if (!pool || !queue_remove(&pool->queues[0], task_id)) {
+        return false;
+    }
+    return run_one_task(pool, task_id, 0);
+}
+
+static bool wg_dfs(
+    slime_task_pool_t *pool,
+    st_task_entry_t *task,
+    slime_deadlock_edge_t *stack,
+    size_t depth,
+    slime_deadlock_report_t *out) {
+    slime_task_id_t tid = task->id;
+    task->wg_color = 1;
+    const st_wait_edge_t *w = NULL;
+    for (size_t i = 0; i < pool->waits_len; i++) {
+        if (pool->waits[i].task_id == tid) {
+            w = &pool->waits[i];
+            break;
+        }
+    }
+    if (w) {
+        for (size_t i = 0; i < pool->holders_len; i++) {
+            if (pool->holders[i].resource_id != w->resource_id) {
+                continue;
+            }
+            slime_task_id_t hid = pool->holders[i].holder_id;
+            st_task_entry_t *holder = slot_get_locked(pool, hid);
+            if (!holder) continue;
+            stack[depth].task_id = tid;
+            stack[depth].resource_id = w->resource_id;
+            stack[depth].resource_label = w->label;
+            stack[depth].holder_id = hid;
+            stack[depth].task_site = task->frame.call_site;
+            stack[depth].holder_site = holder->frame.call_site;
+            if (holder->wg_color == 1) {
+                size_t start = 0;
+                for (size_t k = 0; k <= depth; k++) {
+                    if (stack[k].task_id == hid) {
+                        start = k;
+                        break;
+                    }
+                }
+                size_t clen = depth - start + 1;
+                out->edges = (slime_deadlock_edge_t *)malloc(clen * sizeof(slime_deadlock_edge_t));
+                if (!out->edges) {
+                    return false;
+                }
+                memcpy(out->edges, stack + start, clen * sizeof(slime_deadlock_edge_t));
+                out->len = clen;
+                return true;
+            }
+            if (holder->wg_color == 0 && wg_dfs(pool, holder, stack, depth + 1, out)) {
+                return true;
+            }
+        }
+    }
+    task->wg_color = 2;
+    return false;
+}
+
+bool slime_task_pool_detect_deadlock(slime_task_pool_t *pool, slime_deadlock_report_t *out) {
+    if (!pool || !out) {
+        return false;
+    }
+    out->edges = NULL;
+    out->len = 0;
+    st_mutex_lock(&pool->mu);
+    bool found = false;
+    if (pool->slots_len && pool->waits_len && pool->holders_len) {
+        slime_deadlock_edge_t *stack = calloc(pool->waits_len, sizeof(*stack));
+        if (stack) {
+            for (size_t i = 0; i < pool->slots_cap; ++i) {
+                for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) e->wg_color = 0;
+            }
+            for (size_t i = 0; i < pool->waits_len; i++) {
+                st_task_entry_t *e = slot_get_locked(pool, pool->waits[i].task_id);
+                if (e && e->wg_color == 0 && wg_dfs(pool, e, stack, 0, out)) {
+                    found = true;
+                    break;
+                }
+            }
+            free(stack);
+        }
+    }
+    st_mutex_unlock(&pool->mu);
+    return found;
+}
+
+void slime_deadlock_report_free(slime_deadlock_report_t *report) {
+    if (!report) {
+        return;
+    }
+    free(report->edges);
+    report->edges = NULL;
+    report->len = 0;
+}
+
+slime_task_scope_t *slime_task_scope_create(slime_task_pool_t *pool) {
+    if (!pool) {
+        return NULL;
+    }
+    slime_task_scope_t *s = (slime_task_scope_t *)calloc(1, sizeof(slime_task_scope_t));
+    if (!s) {
+        return NULL;
+    }
+    s->pool = pool;
+    return s;
+}
+
+slime_task_scope_t *slime_task_scope_create_closed(slime_task_pool_t *pool) {
+    slime_task_scope_t *s = slime_task_scope_create(pool);
+    if (s) s->closed_world = true;
+    return s;
+}
+
+bool slime_task_scope_set_running_limit(slime_task_scope_t *scope, size_t limit) {
+    if (!scope) return false;
+    st_mutex_lock(&scope->pool->mu);
+    bool ok = scope->remaining == 0;
+    if (ok) scope->max_running = limit;
+    st_mutex_unlock(&scope->pool->mu);
+    return ok;
+}
+
+void slime_task_scope_set_limit(slime_task_scope_t *scope, size_t max_in_flight) {
+    if (!scope || !scope->pool) {
+        return;
+    }
+    st_mutex_lock(&scope->pool->mu);
+    scope->max_in_flight = max_in_flight;
+    scope_wake_waiters_locked(scope);
+    st_cond_broadcast(&scope->pool->join_cv);
+    st_mutex_unlock(&scope->pool->mu);
+}
+
+void slime_task_scope_destroy(slime_task_scope_t *scope) {
+    if (!scope) {
+        return;
+    }
+    free(scope->trap_bytes);
+    free(scope);
+}
+
+static slime_task_id_t task_scope_spawn_internal(
+    slime_task_scope_t *scope,
+    uint32_t frame_bytes,
+    const char *call_site,
+    slime_task_step_fn step,
+    void *task_ctx,
+    bool use_fiber,
+    void (*discard)(void *)) {
+    if (!scope || !scope->pool) {
+        return 0;
+    }
+    slime_task_pool_t *pool = scope->pool;
+    st_task_entry_t *e = (st_task_entry_t *)calloc(1, sizeof(st_task_entry_t));
+    if (!e) {
+        return 0;
+    }
+    if (frame_bytes > 0) {
+        e->frame.bytes = (uint8_t *)calloc(frame_bytes, 1);
+        if (!e->frame.bytes) {
+            free(e);
+            return 0;
+        }
+        e->frame.byte_len = frame_bytes;
+    }
+    e->frame.call_site = call_site ? call_site : "";
+    atomic_init(&e->frame.cancelled, 0);
+    e->scope = scope;
+    e->status = ST_READY;
+    e->use_fiber = use_fiber;
+    e->step = step;
+    e->task_ctx = task_ctx;
+    e->discard = discard;
+
+    size_t qidx;
+    st_mutex_lock(&pool->mu);
+    /* Enforce bounded concurrency (`tasks(max: N)`) before admitting another task. */
+    while (scope->max_in_flight > 0 && scope->remaining >= scope->max_in_flight && !scope->cancelled) {
+        if (pool->deterministic) {
+            st_mutex_unlock(&pool->mu);
+            slime_task_id_t pumped = 0;
+            if (queue_pop_front(&pool->queues[0], &pumped)) {
+                (void)run_one_task(pool, pumped, 0);
+            } else {
+                /* Only the deterministic driver can supply the missing wake. */
+                task_free(e);
+                return 0;
+            }
+            st_mutex_lock(&pool->mu);
+        } else {
+            scope_wait_locked(scope, &scope->submitters);
+        }
+    }
+    if (scope->cancelled || !task_admit_locked(pool, e)) {
+        st_mutex_unlock(&pool->mu);
+        task_free(e);
+        return 0;
+    }
+    slime_task_id_t id = e->id;
+    scope->remaining++;
+    qidx = pool->next_worker++ % pool->num_workers;
+    st_mutex_unlock(&pool->mu);
+
+    slime_runtime_event_t ev;
+    ev.kind = SLIME_EV_TASK_SPAWN;
+    ev.task_id = id;
+    ev.sync_id = 0;
+    ev.resource_slot = 0;
+    ev.seq = 0;
+    ev.label = e->frame.call_site;
+    emit_event(pool, ev);
+
+    e->last_worker = qidx;
+    queue_push(&pool->queues[qidx], e);
+    st_mutex_lock(&pool->mu);
+    pool->ready_gen++;
+#if defined(__linux__)
+    if (!pool->deterministic) {
+        int wi = pool_claim_one_wake_locked(pool, qidx);
+        st_mutex_unlock(&pool->mu);
+        if (wi >= 0) st_futex_wake_one((uint32_t *)&pool->queues[wi].park_word);
+        return id;
+    }
+#endif
+    if (pool->waiting_workers) st_cond_signal(&pool->cv);
+    st_mutex_unlock(&pool->mu);
+    return id;
+}
+
+slime_task_id_t slime_task_scope_spawn(
+    slime_task_scope_t *scope,
+    uint32_t frame_bytes,
+    const char *call_site,
+    slime_task_step_fn step,
+    void *task_ctx) {
+    return task_scope_spawn_internal(scope, frame_bytes, call_site, step, task_ctx, false, NULL);
+}
+
+slime_task_id_t slime_task_scope_spawn_fiber_guarded(
+    slime_task_scope_t *scope,
+    uint32_t frame_bytes,
+    const char *call_site,
+    slime_task_step_fn step,
+    void *task_ctx,
+    void (*discard)(void *)) {
+    return task_scope_spawn_internal(scope, frame_bytes, call_site, step, task_ctx, true, discard);
+}
+
+slime_task_id_t slime_task_scope_spawn_fiber(
+    slime_task_scope_t *scope,
+    uint32_t frame_bytes,
+    const char *call_site,
+    slime_task_step_fn step,
+    void *task_ctx) {
+    return task_scope_spawn_internal(scope, frame_bytes, call_site, step, task_ctx, true, NULL);
+}
+
+void slime_task_scope_cancel_all(slime_task_scope_t *scope) {
+    if (scope && scope->pool) {
+        cancel_scope_tasks(scope->pool, scope);
+    }
+}
+
+slime_scope_status_t slime_task_scope_join_all(
+    slime_task_scope_t *scope,
+    slime_task_id_t *out_trap_task,
+    const char **out_trap_msg,
+    slime_deadlock_report_t *out_deadlock) {
+    if (!scope || !scope->pool) {
+        return SLIME_SCOPE_ERR;
+    }
+    slime_task_pool_t *pool = scope->pool;
+    if (pool->deterministic) {
+        for (;;) {
+            st_mutex_lock(&pool->mu);
+            size_t rem = scope->remaining;
+            st_mutex_unlock(&pool->mu);
+            if (rem == 0) {
+                break;
+            }
+            slime_task_id_t tid = 0;
+            if (queue_pop_front(&pool->queues[0], &tid)) {
+                (void)run_one_task(pool, tid, 0);
+            } else if (out_deadlock && slime_task_pool_detect_deadlock(pool, out_deadlock)) {
+                return SLIME_SCOPE_DEADLOCK;
+            } else {
+                /* No runnable work is not a successful join. The driver can
+                 * deliver an external event or cancel and then retry. */
+                return SLIME_SCOPE_ERR;
+            }
+        }
+    } else {
+        for (;;) {
+            st_mutex_lock(&pool->mu);
+            if (scope->remaining == 0) {
+                st_mutex_unlock(&pool->mu);
+                break;
+            }
+            scope_wait_locked(scope, &scope->joiners);
+            st_mutex_unlock(&pool->mu);
+        }
+    }
+    st_mutex_lock(&pool->mu);
+    bool has_trap = scope->has_trap;
+    bool deadlocked = scope->deadlocked;
+    if (has_trap) {
+        if (out_trap_task) {
+            *out_trap_task = scope->trap_task;
+        }
+        if (out_trap_msg) {
+            *out_trap_msg = scope->trap_msg;
+        }
+    }
+    st_mutex_unlock(&pool->mu);
+    if (has_trap) return SLIME_SCOPE_TRAPPED;
+    return deadlocked ? SLIME_SCOPE_DEADLOCK : SLIME_SCOPE_OK;
+}
+

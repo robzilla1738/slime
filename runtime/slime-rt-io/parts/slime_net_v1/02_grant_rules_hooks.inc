@@ -1,0 +1,436 @@
+static int set_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void disable_sigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
+#else
+    (void)fd;
+#endif
+}
+
+static void to_sin(slime_sockaddr_t a, struct sockaddr_in *sin) {
+    memset(sin, 0, sizeof(*sin));
+    sin->sin_family = AF_INET;
+    sin->sin_port = htons(a.port);
+    memcpy(&sin->sin_addr.s_addr, a.ip, 4);
+}
+
+static void to_ss(int is_v6, const uint8_t ip[16], uint16_t port, struct sockaddr_storage *ss, socklen_t *slen) {
+    memset(ss, 0, sizeof(*ss));
+    if (is_v6) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ss;
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+        memcpy(sin6->sin6_addr.s6_addr, ip, 16u);
+        *slen = (socklen_t)sizeof(*sin6);
+    } else {
+        struct sockaddr_in *sin = (struct sockaddr_in *)ss;
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        memcpy(&sin->sin_addr.s_addr, ip, 4u);
+        *slen = (socklen_t)sizeof(*sin);
+    }
+}
+
+static slime_sockaddr_t from_ss(const struct sockaddr_storage *ss) {
+    slime_sockaddr_t a;
+    memset(&a, 0, sizeof(a));
+    if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)ss;
+        memcpy(a.ip, &sin->sin_addr.s_addr, 4u);
+        a.port = ntohs(sin->sin_port);
+    } else if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ss;
+        const uint8_t *b = sin6->sin6_addr.s6_addr;
+        if (all_zero(b, 10u) && b[10] == 0xffu && b[11] == 0xffu) {
+            memcpy(a.ip, b + 12, 4u);
+        }
+        a.port = ntohs(sin6->sin6_port);
+    }
+    return a;
+}
+
+typedef enum {
+    NET_HOST_IPV4 = 1,
+    NET_HOST_IPV6 = 2,
+    NET_HOST_NAME = 3
+} net_host_kind_t;
+
+typedef struct {
+    net_host_kind_t kind;
+    uint8_t ip[16];
+    char *host;
+    uint16_t port;
+    int any_port;
+} net_rule_t;
+
+#define SLIME_NET_TAG_CHAN        0u
+#define SLIME_NET_TAG_LISTENER    1u
+#define SLIME_NET_TAG_STREAM_BASE 2u
+
+typedef struct {
+    pthread_mutex_t mu;
+    int used;
+    int exhausted;
+    uint32_t gen;
+    int fd;
+    int write_closed;
+    _Atomic uint8_t want_write;
+    uint8_t watched_events;
+    int watched_fd;
+} net_slot_t;
+
+struct slime_net_v1 {
+    pthread_mutex_t mu;
+    pthread_mutex_t reactor_mu;
+    _Atomic uint8_t reactor_busy;
+    int reactor_fd;
+    const void *reactor_chan_ptr;
+    int reactor_chan_fd;
+    uint64_t reactor_listener_handle;
+    int reactor_listener_fd;
+    uint32_t *slot_to_vec;
+    uint64_t *slot_wait_gen;
+    uint64_t *slot_seen_gen;
+    uint64_t cur_wait_gen;
+    uint64_t cur_seen_gen;
+    uint8_t wait_prio;
+    size_t next_listener_hint;
+    size_t next_stream_hint;
+    net_rule_t *listen_rules;
+    size_t listen_count;
+    net_rule_t *connect_rules;
+    size_t connect_count;
+    size_t max_conns;
+    _Atomic size_t live_listeners;
+    _Atomic size_t live_streams;
+    net_slot_t *listeners;
+    net_slot_t *streams;
+};
+
+static void free_rules(net_rule_t *rules, size_t count) {
+    if (!rules) return;
+    for (size_t i = 0; i < count; i++) free(rules[i].host);
+    free(rules);
+}
+
+static int push_rule(net_rule_t **arr, size_t *count, const net_rule_t *rule) {
+    if (*count >= SLIME_MAX_GRANT_RULES) return 0;
+    net_rule_t *next = (net_rule_t *)realloc(*arr, (*count + 1u) * sizeof(net_rule_t));
+    if (!next) return 0;
+    *arr = next;
+    (*arr)[*count] = *rule;
+    (*count)++;
+    return 1;
+}
+
+static int add_ip_rule(net_rule_t **arr, size_t *count, int is_v6, const uint8_t ip[16], int any_port, uint16_t port) {
+    net_rule_t r;
+    memset(&r, 0, sizeof(r));
+    r.kind = is_v6 ? NET_HOST_IPV6 : NET_HOST_IPV4;
+    memcpy(r.ip, ip, is_v6 ? 16u : 4u);
+    r.port = port;
+    r.any_port = any_port;
+    return push_rule(arr, count, &r);
+}
+
+static int add_loopback_rules(slime_net_v1_t *n, int any_port, uint16_t port, int include_v6) {
+    uint8_t v4[16];
+    memset(v4, 0, sizeof(v4));
+    v4[0] = 127u; v4[3] = 1u;
+    if (!add_ip_rule(&n->listen_rules, &n->listen_count, 0, v4, any_port, port)) return 0;
+    if (!add_ip_rule(&n->connect_rules, &n->connect_count, 0, v4, any_port, port)) return 0;
+    if (include_v6) {
+        uint8_t v6[16];
+        memset(v6, 0, sizeof(v6));
+        v6[15] = 1u;
+        if (!add_ip_rule(&n->listen_rules, &n->listen_count, 1, v6, any_port, port)) return 0;
+        if (!add_ip_rule(&n->connect_rules, &n->connect_count, 1, v6, any_port, port)) return 0;
+    }
+    return 1;
+}
+
+static int parse_grant_entry(slime_net_v1_t *n, const char *raw, size_t len) {
+    if (len == 0u) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c <= 0x20u || c >= 0x7fu) return 0;
+    }
+    if (len == 8u && memcmp(raw, "loopback", 8u) == 0) {
+        return add_loopback_rules(n, 1, 0u, 1);
+    }
+    if (len > 10u && memcmp(raw, "127.0.0.1:", 10u) == 0) {
+        uint16_t port = 0u;
+        if (!parse_port_strict(raw + 10u, len - 10u, 0, &port)) return 0;
+        return add_loopback_rules(n, 0, port, 0);
+    }
+    if (len > 7u && memcmp(raw, "listen:", 7u) == 0) {
+        const char *host_s = NULL;
+        size_t host_len = 0u;
+        int any_port = 0;
+        uint16_t port = 0u;
+        if (!split_grant_host_port(raw + 7u, len - 7u, &host_s, &host_len, &any_port, &port)) return 0;
+        int is_v6 = 0;
+        uint8_t ip[16];
+        if (!parse_bracketed_or_v4(host_s, host_len, &is_v6, ip)) return 0;
+        return add_ip_rule(&n->listen_rules, &n->listen_count, is_v6, ip, any_port, port);
+    }
+    if (len > 8u && memcmp(raw, "connect:", 8u) == 0) {
+        const char *host_s = NULL;
+        size_t host_len = 0u;
+        int any_port = 0;
+        uint16_t port = 0u;
+        if (!split_grant_host_port(raw + 8u, len - 8u, &host_s, &host_len, &any_port, &port)) return 0;
+        int is_v6 = 0;
+        uint8_t ip[16];
+        if (parse_bracketed_or_v4(host_s, host_len, &is_v6, ip)) {
+            return add_ip_rule(&n->connect_rules, &n->connect_count, is_v6, ip, any_port, port);
+        }
+        char norm[256];
+        if (!normalize_hostname_c(host_s, host_len, norm, sizeof(norm))) return 0;
+        size_t nlen = strlen(norm);
+        char *dup = (char *)malloc(nlen + 1u);
+        if (!dup) return 0;
+        memcpy(dup, norm, nlen + 1u);
+        net_rule_t r;
+        memset(&r, 0, sizeof(r));
+        r.kind = NET_HOST_NAME;
+        r.host = dup;
+        r.port = port;
+        r.any_port = any_port;
+        if (!push_rule(&n->connect_rules, &n->connect_count, &r)) {
+            free(dup);
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int rules_match_ip(
+    const net_rule_t *rules, size_t count, int is_v6, const uint8_t ip[16], uint16_t port) {
+    net_host_kind_t want = is_v6 ? NET_HOST_IPV6 : NET_HOST_IPV4;
+    size_t cmp_len = is_v6 ? 16u : 4u;
+    for (size_t i = 0; i < count; i++) {
+        const net_rule_t *r = &rules[i];
+        if (r->kind != want) continue;
+        if (!r->any_port && r->port != port) continue;
+        if (memcmp(r->ip, ip, cmp_len) == 0) return 1;
+    }
+    return 0;
+}
+
+static int rules_match_host(
+    const net_rule_t *rules, size_t count, const char *norm_host, uint16_t port) {
+    for (size_t i = 0; i < count; i++) {
+        const net_rule_t *r = &rules[i];
+        if (r->kind != NET_HOST_NAME || !r->host) continue;
+        if (!r->any_port && r->port != port) continue;
+        if (strcmp(r->host, norm_host) == 0) return 1;
+    }
+    return 0;
+}
+
+static int alloc_net_slot(net_slot_t *arr, size_t cap, size_t *hint, int fd, uint64_t *out_handle) {
+    size_t start = hint ? (*hint % cap) : 0;
+    for (size_t off = 0; off < cap; off++) {
+        size_t i = (start + off) % cap;
+        net_slot_t *s = &arr[i];
+        pthread_mutex_lock(&s->mu);
+        if (!s->used && !s->exhausted) {
+            if (s->gen == 0) s->gen = 1;
+            s->used = 1;
+            s->fd = fd;
+            s->write_closed = 0;
+            atomic_store_explicit(&s->want_write, 0, memory_order_relaxed);
+            s->watched_events = 0;
+            s->watched_fd = -1;
+            uint64_t h = slime_handle_pack((uint32_t)(i + 1), s->gen);
+            pthread_mutex_unlock(&s->mu);
+            if (hint) *hint = (i + 1) % cap;
+            *out_handle = h;
+            return 1;
+        }
+        pthread_mutex_unlock(&s->mu);
+    }
+    return 0;
+}
+
+static _Atomic(slime_net_wait_fn) g_wait_hook = NULL;
+static _Atomic(slime_net_wait_many_fn) g_wait_many_hook = NULL;
+
+void slime_net_v1_set_wait_hook(slime_net_wait_fn hook) {
+    atomic_store_explicit(&g_wait_hook, hook, memory_order_release);
+}
+
+void slime_net_v1_set_wait_many_hook(slime_net_wait_many_fn hook) {
+    atomic_store_explicit(&g_wait_many_hook, hook, memory_order_release);
+}
+
+static void reactor_watch_fd_locked(slime_net_v1_t *n, int fd, uint8_t prev_events, uint8_t events, uint64_t tag) {
+    if (n->reactor_fd < 0 || fd < 0) return;
+#if defined(SLIME_NET_KQUEUE)
+    struct kevent kev[2];
+    int k = 0;
+    if ((events & SLIME_EV_READ) && !(prev_events & SLIME_EV_READ)) {
+        EV_SET(&kev[k++], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, (void *)(uintptr_t)tag);
+    } else if (!(events & SLIME_EV_READ) && (prev_events & SLIME_EV_READ)) {
+        EV_SET(&kev[k++], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    }
+    if ((events & SLIME_EV_WRITE) && !(prev_events & SLIME_EV_WRITE)) {
+        EV_SET(&kev[k++], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, (void *)(uintptr_t)tag);
+    } else if (!(events & SLIME_EV_WRITE) && (prev_events & SLIME_EV_WRITE)) {
+        EV_SET(&kev[k++], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    }
+    if (k > 0) (void)kevent(n->reactor_fd, kev, k, NULL, 0, NULL);
+#elif defined(SLIME_NET_EPOLL)
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    if (events & SLIME_EV_READ) ev.events |= EPOLLIN | EPOLLRDHUP;
+    if (events & SLIME_EV_WRITE) ev.events |= EPOLLOUT;
+    ev.data.u64 = tag;
+    int op = (prev_events == 0) ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
+    if (epoll_ctl(n->reactor_fd, op, fd, &ev) != 0) {
+        if (op == EPOLL_CTL_ADD && errno == EEXIST) {
+            (void)epoll_ctl(n->reactor_fd, EPOLL_CTL_MOD, fd, &ev);
+        } else if (op == EPOLL_CTL_MOD && errno == ENOENT) {
+            (void)epoll_ctl(n->reactor_fd, EPOLL_CTL_ADD, fd, &ev);
+        }
+    }
+#else
+    (void)prev_events; (void)events; (void)tag;
+#endif
+}
+
+static void reactor_detach_fd_locked(slime_net_v1_t *n, int fd, uint8_t prev_events) {
+    if (n->reactor_fd < 0 || fd < 0 || prev_events == 0) return;
+#if defined(SLIME_NET_KQUEUE)
+    struct kevent kev[2];
+    int k = 0;
+    if (prev_events & SLIME_EV_READ) {
+        EV_SET(&kev[k++], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    }
+    if (prev_events & SLIME_EV_WRITE) {
+        EV_SET(&kev[k++], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    }
+    if (k > 0) (void)kevent(n->reactor_fd, kev, k, NULL, 0, NULL);
+#elif defined(SLIME_NET_EPOLL)
+    (void)epoll_ctl(n->reactor_fd, EPOLL_CTL_DEL, fd, NULL);
+#endif
+}
+
+static int ensure_reactor_locked(slime_net_v1_t *n) {
+#if defined(SLIME_NET_KQUEUE) || defined(SLIME_NET_EPOLL)
+    if (n->reactor_fd >= 0) return 0;
+#if defined(SLIME_NET_KQUEUE)
+    int fd = kqueue();
+    if (fd >= 0) {
+        int fl = fcntl(fd, F_GETFD, 0);
+        if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+#else
+    int fd = epoll_create1(EPOLL_CLOEXEC);
+#endif
+    if (fd < 0) return -1;
+    n->reactor_fd = fd;
+    n->reactor_chan_fd = -1;
+    n->reactor_listener_fd = -1;
+    n->slot_to_vec = (uint32_t *)calloc(n->max_conns ? n->max_conns : 1u, sizeof(uint32_t));
+    n->slot_wait_gen = (uint64_t *)calloc(n->max_conns ? n->max_conns : 1u, sizeof(uint64_t));
+    n->slot_seen_gen = (uint64_t *)calloc(n->max_conns ? n->max_conns : 1u, sizeof(uint64_t));
+    if (!n->slot_to_vec || !n->slot_wait_gen || !n->slot_seen_gen) {
+        free(n->slot_to_vec); n->slot_to_vec = NULL;
+        free(n->slot_wait_gen); n->slot_wait_gen = NULL;
+        free(n->slot_seen_gen); n->slot_seen_gen = NULL;
+        close(fd);
+        n->reactor_fd = -1;
+        return -1;
+    }
+    return 0;
+#else
+    (void)n;
+    return -1;
+#endif
+}
+
+/* Register before checking the queue: an earlier send is in the queue,
+ * a later send signals the descriptor. Balance every prior registration. */
+static int chan_recheck(const slime_wait_chan_t *chan, int *chan_active, void *out_msg) {
+    if (!*chan_active || !chan) return 0;
+    chan->wake_arm(chan->chan);
+    int crc = chan->try_recv(chan->chan, out_msg);
+    if (crc == 1) return 1;
+    if (crc == -1) {
+        chan->wake_disarm(chan->chan);
+        *chan_active = 0;
+        return -1;
+    }
+    return 0;
+}
+
+#if defined(SLIME_NET_KQUEUE) || defined(SLIME_NET_EPOLL)
+static void reactor_disable_chan(slime_net_v1_t *net) {
+    pthread_mutex_lock(&net->reactor_mu);
+    if (net->reactor_chan_fd >= 0) {
+        reactor_detach_fd_locked(net, net->reactor_chan_fd, SLIME_EV_READ);
+        net->reactor_chan_fd = -1;
+        net->reactor_chan_ptr = NULL;
+    }
+    pthread_mutex_unlock(&net->reactor_mu);
+}
+
+/* Idle streams stay registered between waits. Drop a removed stream on its
+ * first stale event so level-triggered EOF cannot keep the reactor awake. */
+static void reactor_drop_stream(slime_net_v1_t *net, size_t idx) {
+    pthread_mutex_lock(&net->mu);
+    net_slot_t *s = &net->streams[idx];
+    pthread_mutex_lock(&net->reactor_mu);
+    reactor_detach_fd_locked(net, s->watched_fd, s->watched_events);
+    pthread_mutex_unlock(&net->reactor_mu);
+    s->watched_fd = -1;
+    s->watched_events = 0;
+    pthread_mutex_unlock(&net->mu);
+}
+#endif
+
+static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
+    if (deadline_ns != 0) {
+        slime_net_wait_fn hook = atomic_load_explicit(&g_wait_hook, memory_order_acquire);
+        if (hook) {
+            int hrc = hook(fd, events, deadline_ns, out_revents);
+            if (hrc != 1) return hrc;
+        }
+    }
+    for (;;) {
+        int timeout_ms = -1;
+        if (deadline_ns == 0) {
+            timeout_ms = 0;
+        } else if (deadline_ns != UINT64_MAX) {
+            uint64_t now = net_now_ns();
+            if (now >= deadline_ns) return -2; /* timed out */
+            uint64_t rem_ms = (deadline_ns - now + 999999ULL) / 1000000ULL;
+            timeout_ms = (rem_ms > 60000ULL) ? 60000 : (int)rem_ms;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = events;
+        pfd.revents = 0;
+        int rc = poll(&pfd, 1, timeout_ms);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (rc == 0) {
+            if (deadline_ns == 0 || (deadline_ns != UINT64_MAX && net_now_ns() >= deadline_ns)) return -2;
+            continue;
+        }
+        if (out_revents) *out_revents = pfd.revents;
+        return 0;
+    }
+}
+
