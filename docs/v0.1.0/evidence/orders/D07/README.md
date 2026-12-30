@@ -5,7 +5,7 @@
 Added user-written deterministic type cleanup (`impl Drop for T { fn drop(mut self) [uses { ... }] { ... } }`) across syntax, type/effect/contract checking, MIR ownership/lowering, `slime-lower`, `slime-vm`, and `slime-cli` incremental native reuse, plus the tracked L05 review `#332` fix rejecting non-linear double-moves through `errdefer`.
 
 - **Branch:** `v0.1.0/work/D07-let-types-clean-up-after-themselves`
-- **Base:** `origin/v0.1.0/integration` (`9b0c4cab` initial; cleanly merged through `ecfcb32e` incl. `G06`)
+- **Base:** `origin/v0.1.0/integration` (`9b0c4cab` initial; cleanly merged through `3782d51a` incl. `G06`, `D04`, `D05`)
 - **Zero-cost when unused:** O(1) early returns in `slime-check::cleanup` and `slime-mir::cleanup` emit zero glue functions, blocks, or instructions when a module declares no `impl Drop`.
 - **Host / toolchain (macOS ARM64):** `Darwin 27.3.0 arm64`, `rustc 1.100.1 (20ddd0171 2026-11-25)`, `Apple clang version 21.0.0 (clang-2100.5.3.3)`, Node `v26.15.1`
 - **Host / toolchain (Linux x86-64, `boat.dev` `--from slime-v010-base`):** `Linux 7.0.0-44-generic x86_64`, `Ubuntu clang version 23.1.8`, `rustc 1.101.0 (4fe83d837 2026-12-22)`
@@ -19,7 +19,46 @@ Added user-written deterministic type cleanup (`impl Drop for T { fn drop(mut se
 - `51e07350` — `#[derive(Hash)]` on `DropRegistry`, hash `user_drops` in `crates/slime-cli/src/native_reuse.rs`, and `clippy::type_complexity` type aliases in `crates/slime-mir/src/cleanup/mod.rs`
 - `cbed23eb` — Round 2 root-cause fixes for all 8 independent review defects + regression tests
 - `1394fdd6` — Merge `origin/v0.1.0/integration` (`ecfcb32e`, incl. `G06`)
-- Final Round 2 clippy & evidence commit — clean `unnecessary_cast` (`slime-check/src/cleanup/mod.rs`) and `int_plus_one` (`slime-lower/src/patterns/control.rs`) lints + Round 2 evidence
+- `9500bcd4` — Round 2 clippy & evidence commit (clean `unnecessary_cast` and `int_plus_one` lints + Round 2 evidence)
+- `de3065ce` — Round 3 root-cause fix for partial-move field reinitialization (`drop_places_for_projected_dst` in `crates/slime-mir/src/borrow/{drops,checks}.rs` + `d07_round3_partial_move_field_reinit_straight_cond_call_and_nested`)
+
+## Round 3 Review Fix
+
+Fixed the remaining Round 2 defect across straight-line, call-destination, conditional, and nested partial-move field reinitializations:
+
+- **Root cause (`crates/slime-mir/src/borrow/checks.rs`):** both `Terminator::Call` and `Statement::Assign` projected-destination cleanup previously inserted `Drop(dst)` unconditionally without consulting `state.moves.get(dst.local.index())`, causing VM `invalid projection step`, Cranelift JIT `UninitializedRead`, and LLVM invoking `Drop::drop` on already-moved zeroed fields (`id = 0`).
+- **Fix (`crates/slime-mir/src/borrow/{drops,checks}.rs`):** added `drop_places_for_projected_dst`, which returns only currently initialized sub-places (`Init`/`PartialUnknown` -> `dst`, `Uninit`/`Moved`/`MaybeMoved` -> empty, `PartialMoved` -> `collect_live_drop_places` for static paths and static-prefix guard for dynamic projections). On conditional joins (`if flag { consume(take p.a); } p.a = ...`), `borrow/drops.rs` edge drops already destroy `p.a` on the non-moving predecessor edge, so neither branch leaks or double-drops.
+
+### Round 3 macOS ARM64 (`rustc 1.100.1`, `Apple clang 21.0.0`, `node v26.15.1`)
+
+```bash
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+cargo test --locked -p slime-mir
+cargo test --locked -p slime-lower --test d07_user_drop_e2e --test e2e --test d01_collections --test scoped_collections --test task_borrow_failure
+cargo test --locked -p slime-llvm --test differential
+cargo test --locked -p slime-cranelift --lib
+cargo clippy --locked --workspace --all-targets -- -D warnings
+bash tools/check_docs_codeblocks.sh
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+git diff --check origin/v0.1.0/integration...HEAD
+```
+
+- Round 3 batch total (`de3065ce`): **270 passed; 0 failed across 35 suites** (incl. `slime-mir` all suites + `d07_cleanup_proof` **4/4**, `slime-lower::d07_user_drop_e2e` **16/16** across VM64/VM32/JIT `with_verify(true)`/LLVM `-O0`/`-O3`/Wasm32 Node.js, `d01_collections` **23/23**, `e2e` **17/17**, `scoped_collections` **9/9**, `task_borrow_failure` **8/8**, `slime-llvm::differential` **15/15**, `slime-cranelift --lib` **19/19**).
+- Post-merge (`3782d51a`, incl. `D04` & `D05`) local checks: `slime-check::d07_cleanup_proof` **5/5**, `slime-lower::d07_user_drop_e2e` **16/16**, `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 warnings**, `check_docs_codeblocks.sh` **95/95**, `swarm.py verify --against origin/v0.1.0/integration` **clean**, `git diff --check` **clean**.
+
+### Round 3 Linux x86-64 & Sanitizers (`boat.dev --from slime-v010-base`, sandbox deleted)
+
+```bash
+cargo test --locked -p slime-check --test d07_cleanup_proof
+cargo test --locked -p slime-mir --test d07_cleanup_proof
+cargo test --locked -p slime-lower --test d07_user_drop_e2e -- --skip d07_wasm32
+```
+
+- `slime-check::d07_cleanup_proof`: **5/5 passed**
+- `slime-mir::d07_cleanup_proof`: **4/4 passed**
+- `slime-lower::d07_user_drop_e2e`: **14/14** native/VM/JIT cases passed (including `d07_round3_partial_move_field_reinit_straight_cond_call_and_nested` VM64/VM32/JIT `with_verify(true)`/LLVM `-O0`/`-O3`; only the embedded Wasm32 link step failed due to `wasm-ld-18` absent on base image, verified on macOS ARM64 Node.js).
+- Emitted LLVM IR `reinit` (`18,104 B`, `clang-23` `-O1 -g`): ASan+LSan+UBSan **CLEAN (exit 0)**, TSan **CLEAN (exit 0)**, output `2,3,4,90,12,13,14,91,22,23,24,92,22,23,24,93,32,33,34,94,32,33,34,95,41,42,43,45,44,`.
+- Sandbox deleted and confirmed absent (`No sandboxes.`).
 
 ## Round 2 Review Fixes
 
@@ -190,9 +229,9 @@ TSAN_OPTIONS=halt_on_error=1 "/tmp/d07_san/${f}_tsan"
 - `d07_plain` (`5,229 B` LLVM IR, no `impl Drop`): `grep -c __slime_user_drop_` = **`0`** (zero emitted drop glue).
 - Sandbox deleted and confirmed absent from `boat list`.
 
-## Performance, Binary Size, and Zero-Cost Guard
+## Performance, Binary Size, and Zero-Cost Guard (Round 1 Baseline Reference)
 
-Paired equal-length-path (`43` chars each) release comparison against `e7788147` (no `SLIME_PERF_OVERRIDE`; `tools/ci_perf_baseline.json` untouched):
+Paired equal-length-path (`43` chars each) release comparison against `e7788147` (Round 1 reference; Round 2/3 touched zero hot paths for non-`Drop` code; no `SLIME_PERF_OVERRIDE`; `tools/ci_perf_baseline.json` untouched):
 
 ```bash
 cargo build --locked --release -p slime-cli
