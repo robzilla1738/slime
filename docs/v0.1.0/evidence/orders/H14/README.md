@@ -3,12 +3,14 @@
 ## Submission
 
 - Order: H14 (author larch)
-- Base branch: `v0.1.0/integration` at `64c40785ad4315b02fbd3851d5a5f425857e8fd5`
-  (H08 checker split + reviewer tests over `3d0dca12`)
+- Base branch: `v0.1.0/integration` at `d65964ff145dfcee8b9cc24b965c3e9c686fdc95`
+  (H13/H15/P01 merges over H09–H12 `671b64bf`; the runtime/H14 relevant paths
+  are unchanged from `64c40785` through `d65964ff`)
 - Work branch: `v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge`
 - Runtime implementation commit: `d0d657057af476bf1b757a8b404d7c82f4dd7037`
 - Integration merges: `5587648f31bb9a60db724c1f6b270dd7cb882f4b` (R19
-  `3d0dca12`) and `eb7634f0` (H08 `64c40785`)
+  `3d0dca12`), `eb7634f0` (H08 `64c40785`), `a2f1fd25` (H09–H12 `671b64bf`),
+  and `0abfa311` (H13/H15/P01 `d65964ff`)
 - Split boundary cleanup: `e26b9636`
 - Incremental-check root fix + regression: `d7a22560`
 - Evidence commit: the commit containing this README
@@ -66,7 +68,7 @@ fiber switches use the sanitizer fiber-switch APIs so stack traces and
 happens-before tracking stay valid across cooperative switches, and R19's
 recording-TLS flushes are present before every fiber yield/completion and I/O
 park. The sanitizer code is guarded by `__has_feature` / `__SANITIZE_*__`
-macros. Production objects are byte-identical to base `64c40785` for 9 of 10
+macros. Production objects are byte-identical to final base `d65964ff` for 9 of 10
 units; `slime_tls.c` has equal text size and differs only by the embedded source
 path string.
 
@@ -131,7 +133,7 @@ selftest PASS: thread caught injected defect (exit -6)
 selftest PASS: undefined caught injected defect (exit -6)
 ```
 
-Observed full run on base `64c40785` with the root fix merged:
+Observed full run on the merged tree with the root fix; `runtime/` is byte-identical from `64c40785` through the final base `d65964ff`:
 
 ```text
 sanitizer summary: 96 passed, 3 compile-only live probes, 0 failed
@@ -181,21 +183,21 @@ ok: package `slime_rt_bindings` (1 package(s) checked, 0 errors)
 The six negative controls (missing contract, blank ownership, missing pointer
 ownership, unknown export, conflicting C signature, stale Slime binding) all
 fail for the expected reason; the baseline passes. Logs held outside Git
-(SHA-256): `H14-contracts-final.log`
+(SHA-256): `H14-contracts-final2.log`
 `f4ece5fc5a589c80af24c3529b27717b38817c73f3823c21037158e9e3ac1001`;
-`H14-contracts-controls-final.log`
+`H14-contracts-controls-final2.log`
 `6b437515a9e4b705e454a0ad0d2718d50c6ae785e3fd80114d7331ec7c5314e3`;
-`H14-binding-check-final.log`
+`H14-binding-check-final2.log`
 `2c66b9b3d781a311ed211054515c2af368ca568c5f5507fc6ecdbaef241883a6`;
-`H14-amalgamate-check-final.log`
+`H14-amalgamate-check-final2.log`
 `d47a5c2e8c7c0c0017b78a5270d274828ccb8d1aafdb705aedf88f175bb8f863`;
-`H14-slime-check-final.log`
+`H14-slime-check-final2.log`
 `81747713c87ffec21bcf5acfcaf27ab1aa61f50eddb947de9d372befae8f5df2`.
 
 ### Production object parity
 
 Each split unit was compiled at `-O2` with its production flags from base
-`64c40785` and from the split tree; the `__TEXT,__text` sizes and bytes were
+`d65964ff` and from the split tree; the `__TEXT,__text` sizes and bytes were
 compared:
 
 ```text
@@ -212,7 +214,7 @@ runtime/slime-rt-native/slime_native_host.c: text 8820/8820 size_equal=True obje
 ```
 
 The `slime_tls.c` object differs only by the embedded source path string.
-Log held outside Git: `H14-object-parity-final.log` SHA-256
+Log held outside Git: `H14-object-parity-final2.log` SHA-256
 `93806d5a7e22cb8f2cf61ce30f99a407db37ef68b0cae53db5b8a78c727d71fb`.
 
 ### Workspace, regression and lint checks
@@ -226,7 +228,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 node --test tools/tests/*.test.mjs
 SLIME_BIN_PREBUILT=1 SLIME_BIN=$PWD/target/debug/slime bash tools/check_docs_codeblocks.sh
 node tools/validate_editor.mjs
-git diff --check 64c40785...HEAD
+git diff --check d65964ff...HEAD
 ```
 
 Observed on the final tree:
@@ -234,7 +236,8 @@ Observed on the final tree:
 - `slime-check` suite: 168 passed, 0 failed.
 - Minimized regression: `reused_string_comparison_matches_fresh_mir` passed.
 - Repository-wide random-edit attack: `R13_ATTACK_OK files=1170 edits=100000
-  seed=0x123456789abcdef0` in 408.28 s.
+  seed=0x123456789abcdef0` in 426.63 s (run on the `671b64bf` merge; core
+  compiler paths are unchanged through `d65964ff`).
 - Strict workspace Clippy: exit 0.
 - Node tests including R19 fiber-flush and review-harness guards: 40 passed,
   0 failed.
@@ -242,21 +245,21 @@ Observed on the final tree:
   compile_fail=28, ignore=0, legacy_spec_fragments=0)`.
 - Editor validation: `All vscode-slime checks passed (46 regexes, 34/34
   keywords, extension.js syntax OK).`
-- `git diff --check 64c40785...HEAD`: exit 0.
+- `git diff --check d65964ff...HEAD`: exit 0.
 
-Logs held outside Git (SHA-256): `H14-checker-tests-final.log`
-`f5d7a9223cd07d5fffd151dd2ccf001c5446c7e069028619f7e26929c908f303`;
-`H14-regression-final2.log`
-`d60ea145f9eff03b00a8aa7722f090fd405572dc91f95f65c7520e97459bb2c8`;
-`H14-r13-final.log`
-`8ccf80e6dabe5b70db45894b687ebc3011472d2685ca2b6d98b00c7ae314538b`;
-`H14-clippy-final.log`
-`98da82052c170423d0b54706d6cb1ab2a89aea4bab55000deb8f7c3a45430013`;
-`H14-node-tests-final.log`
-`9a4e39ddd1682309ea19b78dc7d9124b5049ed45473829420a26fb8ff7a02cf4`;
-`H14-docs-blocks-final.log`
+Logs held outside Git (SHA-256): `H14-checker-tests-final2.log`
+`33c7ef88147bd743af5e200db6fc354488031507993cf73f1a31140e66d6583c`;
+`H14-regression-final4.log`
+`b2b3ac43e528621df7b4ec3d56b4a6c4da1cc800990657b8693aacbb25d6c123`;
+`H14-r13-final2.log`
+`54f99fb1553bae01566e668c1f2c959f243c797cff132c956fb609e192aa2241`;
+`H14-clippy-final3.log`
+`e84baf571fad2e18448d67710836091246ec4dba3d4f54735f0af7cf1081107a`;
+`H14-node-tests-final2.log`
+`6f3d36a00672d35c7bb02f3a00737c1639c39ff347f91cd6b50110e4ae4e04e6`;
+`H14-docs-blocks-final2.log`
 `3f1163c1d2328f5302c1a138b372120f992411980c77047d9dfd8f3ca1c270e9`;
-`H14-validate-editor-final.log`
+`H14-validate-editor-final2.log`
 `74d022e4a4ca789bee7b199191ba48ffbd44f260f9ca8232f918ef52ed13d712`.
 
 ### A15 small artifacts
@@ -281,7 +284,7 @@ showcase HTML < 1,000,000). Observed:
 
 Before measurements (base source, CLI built from base) and after measurements
 match byte-for-byte and SHA-256-for-SHA-256 for all five fixtures. Log held
-outside Git: `H14-a15-final3.log` SHA-256
+outside Git: `H14-a15-final4.log` SHA-256
 `9a55f97c5679c692666cf3ce860bc17f00631553365f7fd0f32588638b02e92b`.
 
 The historical 14,520 B stripped Linux importer reference under its historical
@@ -302,7 +305,7 @@ recipe were not touched, and the runtime production objects are unchanged.
   target/sanitizer entries; gate 23 adds this suite plus contract checks to the
   Linux 23-gate CI job. The split adds 112 sanitizer-only lines in
   `slime_tasks.c`; no production artifact bytes or hashes grew. The
-  implementation diff from `64c40785` (before this evidence file) touches 87
+  implementation diff from `d65964ff` (before this evidence file) touches 87
   files (33,739 insertions, 10 deletions), almost all split parts, contract
   metadata, generated binding and evidence tooling.
 - Remaining risks/open checks:
