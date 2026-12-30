@@ -463,6 +463,9 @@ pub(crate) fn split_generator_cfg(
     // Build initializer function: same params as `func`, returns `__Gen_<name>`.
     let mut init_fn = Function::new(func.name.clone(), gen_ty.clone(), span);
     init_fn.is_no_alloc = func.is_no_alloc;
+    init_fn.is_real_time = func.is_real_time;
+    init_fn.is_may_park = func.is_may_park;
+    init_fn.is_worker_blocking = func.is_worker_blocking;
     init_fn.needs = func.needs.clone();
     let mut init_ops = vec![Operand::Const(ConstValue::U32(0))];
     let mut param_ids = Vec::with_capacity(func.param_count);
@@ -534,6 +537,9 @@ pub(crate) fn split_generator_cfg(
     let opt_ty = Type::Enum(opt_eid);
     let mut next_fn = Function::new(format!("__gen_next_{}", func.name), opt_ty.clone(), span);
     next_fn.is_no_alloc = func.is_no_alloc;
+    next_fn.is_real_time = func.is_real_time;
+    next_fn.is_may_park = func.is_may_park;
+    next_fn.is_worker_blocking = func.is_worker_blocking;
     next_fn.needs = func.needs.clone();
     let self_ml = next_fn.add_param(
         "self",
