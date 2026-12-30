@@ -692,20 +692,6 @@
     "runtime/slime_runtime_contracts.h"
    ]
   },
-  "S05": {
-   "agent": "s05-builder",
-   "branch": "v0.1.0/work/S05-finish-the-network-library",
-   "since": "2026-12-30T14:22:07Z",
-   "until": "2026-12-31T02:22:07Z",
-   "writes": [
-    "crates/slime-net",
-    "docs/v0.1.0/evidence/orders/S05",
-    "runtime/slime-rt-io/slime_cap_http.c",
-    "runtime/slime-rt-tls",
-    "std/http.slime",
-    "std/ws.slime"
-   ]
-  },
   "T02": {
    "agent": "t02-builder",
    "branch": "v0.1.0/work/T02-keep-recording-fast-and-complete",
@@ -914,6 +900,22 @@
     "apps/dispatch/live/web",
     "docs/v0.1.0/evidence/orders/F02",
     "packages/dispatch_live"
+   ]
+  },
+  "S05": {
+   "agent": "s05-builder",
+   "branch": "v0.1.0/work/S05-finish-the-network-library",
+   "commit": "2105eb615ebc930d4148c4197e6c5a0b67619708",
+   "evidence": "docs/v0.1.0/evidence/orders/S05/README.md",
+   "since": "2026-12-30T14:22:07Z",
+   "submitted": "2026-12-30T15:02:53Z",
+   "writes": [
+    "crates/slime-net",
+    "docs/v0.1.0/evidence/orders/S05",
+    "runtime/slime-rt-io/slime_cap_http.c",
+    "runtime/slime-rt-tls",
+    "std/http.slime",
+    "std/ws.slime"
    ]
   }
  }
