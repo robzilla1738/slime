@@ -421,12 +421,14 @@
    "agent": "t08-builder",
    "branch": "v0.1.0/work/T08-generate-and-shrink-language-tests",
    "since": "2026-12-30T06:43:34Z",
-   "until": "2026-12-30T18:45:02Z",
+   "until": "2026-12-30T18:45:13Z",
    "writes": [
+    "crates/slime-cli/src/prop_test.rs",
     "crates/slime-fuzz/src/features.rs",
     "crates/slime-fuzz/src/shrink.rs",
     "crates/slime-replay/src/lang_gen.rs",
     "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/prop.rs",
     "docs/v0.1.0/evidence/orders/T08/README.md"
    ]
   }
