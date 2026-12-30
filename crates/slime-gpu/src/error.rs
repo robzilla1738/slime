@@ -23,6 +23,18 @@ pub enum GpuErrorKind {
     BindingAlias,
     /// Derivative or implicit-LOD sample executed in non-uniform control flow (`E_GPU_DIVERGENT_DERIVATIVE`).
     DivergentDerivative,
+    /// Host/queue access conflicts with an in-flight GPU submission or pending encoder (`E_GPU_IN_FLIGHT`).
+    InFlightHazard,
+    /// Buffer, map, readback, encoder, or fence handle is released, consumed, or wrong generation (`E_GPU_STALE_HANDLE`).
+    StaleHandle,
+    /// Readback, completion, or wait targets a cancelled submission or abandoned device epoch (`E_GPU_ABANDONED_GENERATION`).
+    AbandonedGeneration,
+    /// Operation attempted against a lost device epoch before recovery (`E_GPU_DEVICE_LOST`).
+    DeviceLost,
+    /// Host mapping conflicts with an existing map or GPU access (`E_GPU_HOST_MAP`).
+    HostMapConflict,
+    /// Device buffer allocation exceeds the configured memory budget or generation space (`E_GPU_OOM`).
+    OutOfMemory,
 }
 
 impl GpuErrorKind {
@@ -32,6 +44,12 @@ impl GpuErrorKind {
             Self::DivergentBarrier => Some("E_GPU_DIVERGENT_BARRIER"),
             Self::BindingAlias => Some("E_GPU_BINDING_ALIAS"),
             Self::DivergentDerivative => Some("E_GPU_DIVERGENT_DERIVATIVE"),
+            Self::InFlightHazard => Some("E_GPU_IN_FLIGHT"),
+            Self::StaleHandle => Some("E_GPU_STALE_HANDLE"),
+            Self::AbandonedGeneration => Some("E_GPU_ABANDONED_GENERATION"),
+            Self::DeviceLost => Some("E_GPU_DEVICE_LOST"),
+            Self::HostMapConflict => Some("E_GPU_HOST_MAP"),
+            Self::OutOfMemory => Some("E_GPU_OOM"),
             Self::Layout
             | Self::Validation
             | Self::Lowering

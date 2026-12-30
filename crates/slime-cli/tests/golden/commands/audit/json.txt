@@ -1,7 +1,9 @@
 {
   "schema_version": 1,
   "overall_fidelity": "value_logged",
+  "trusted_package_count": 0,
   "total_symbols": 0,
+  "total_raw_ptr_count": 0,
   "value_logged_count": 0,
   "boundary_tainted_count": 0,
   "trusted_packages": [],

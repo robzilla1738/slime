@@ -169,6 +169,10 @@ pub struct Manifest {
     pub package: Option<PackageMeta>,
     /// Optional `[workspace] members = [...]` relative paths.
     pub workspace_members: Vec<PathBuf>,
+    /// When `true`, `[workspace] forbid_trusted = true` bans trusted/unchecked code.
+    pub workspace_forbid_trusted: bool,
+    /// Optional `[workspace] max_trusted = N` cap on total trusted boundaries.
+    pub workspace_max_trusted: Option<usize>,
     /// Common `[dependencies]`.
     pub dependencies: BTreeMap<String, DepSpec>,
     /// Target-specific `[target.native.dependencies]` / `[target.web.dependencies]`.
@@ -253,7 +257,12 @@ impl Manifest {
         );
 
         if let Some(ws) = root.get("workspace").and_then(TomlValue::as_table) {
-            warn_unknown_keys(ws, &["members"], "[workspace]", &mut warnings);
+            warn_unknown_keys(
+                ws,
+                &["members", "forbid_trusted", "max_trusted"],
+                "[workspace]",
+                &mut warnings,
+            );
             if let Some(members) = ws.get("members").and_then(TomlValue::as_array) {
                 for item in members {
                     let s = item
@@ -261,6 +270,23 @@ impl Manifest {
                         .ok_or_else(|| "workspace.members entries must be strings".to_owned())?;
                     m.workspace_members.push(PathBuf::from(s));
                 }
+            }
+            if let Some(val) = ws.get("forbid_trusted") {
+                m.workspace_forbid_trusted = val
+                    .as_bool()
+                    .ok_or_else(|| "[workspace] `forbid_trusted` must be a boolean".to_owned())?;
+            }
+            if let Some(val) = ws.get("max_trusted") {
+                let raw = val
+                    .as_int()
+                    .ok_or_else(|| "[workspace] `max_trusted` must be a non-negative integer".to_owned())?;
+                if raw < 0 {
+                    return Err("[workspace] `max_trusted` must be a non-negative integer".to_owned());
+                }
+                m.workspace_max_trusted = Some(
+                    usize::try_from(raw)
+                        .map_err(|_| "[workspace] `max_trusted` exceeds platform limit".to_owned())?,
+                );
             }
         }
 
