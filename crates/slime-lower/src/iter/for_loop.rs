@@ -555,10 +555,171 @@ impl<'a> MirLowerCtx<'a> {
                     bc.cur_block = exit_bb;
                     bc.terminated = false;
                 }
-                _ => self.diagnostics.push(Diagnostic::error("cannot iterate over this value")
-                    .with_code("E0322").with_primary(iter.span, "expected a range, array, slice or table")),
+                _ => {
+                    if let Ty::Named(did, recv_args) = &source {
+                        if self.try_lower_user_iter_for(bc, *did, recv_args, place, binders, body, span) {
+                            return Operand::Const(ConstValue::Unit);
+                        }
+                    }
+                    self.diagnostics.push(Diagnostic::error("cannot iterate over this value")
+                        .with_code("E0322").with_primary(iter.span, "expected a range, array, slice or table"));
+                }
             }
         }
         Operand::Const(ConstValue::Unit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_lower_user_iter_for(
+        &mut self,
+        bc: &mut BodyCtx,
+        did: DefId,
+        recv_args: &[Ty],
+        init_place: Place,
+        binders: &[(bool, HirPattern)],
+        body: &HirBlock,
+        span: MirSpan,
+    ) -> bool {
+        let mid = self
+            .hir
+            .all_trait_impl_methods
+            .get(&(did, "next".to_owned()))
+            .and_then(|cands| {
+                cands
+                    .iter()
+                    .find(|c| {
+                        self.hir
+                            .traits
+                            .get(&c.trait_id)
+                            .is_some_and(|t| matches!(t.name.as_str(), "Iterator" | "LendingIterator"))
+                    })
+                    .map(|c| c.fn_id)
+            })
+            .or_else(|| self.hir.inherent_methods.get(&(did, "next".to_owned())).copied())
+            .or_else(|| {
+                self.hir
+                    .trait_impl_methods
+                    .get(&(did, "next".to_owned()))
+                    .map(|(_, f)| *f)
+            });
+        let Some(mid) = mid else { return false };
+        let Some(hfn) = self.hir.fns.get(&mid).cloned() else { return false };
+        if hfn.params.len() != 1 || !hfn.params[0].is_self || hfn.body.is_none() {
+            return false;
+        }
+        let Some(ret_hir) = hfn.ret.as_ref() else { return false };
+        let ret_chk = slime_check::ty::subst_ty(&slime_check::resolve_hir_type(self.hir, ret_hir), recv_args);
+        let Ty::Option(elem_chk) = ret_chk else { return false };
+        let elem_ty = self.lower_checked_ty(&elem_chk);
+        let it_ty = self.place_ty(&bc.func, &init_place);
+        let self_is_mut = hfn.params[0].mode == ParamMode::Mut;
+        let self_is_ref = self_is_mut || (hfn.params[0].mode == ParamMode::Read && !self.module.is_type_copy(&it_ty));
+        let self_param_ty = if self_is_ref {
+            Type::Ref {
+                mutable: self_is_mut,
+                inner: Box::new(it_ty.clone()),
+            }
+        } else {
+            it_ty.clone()
+        };
+        let opt_eid = self.ensure_option_enum(elem_ty.clone());
+        let opt_ty = Type::Enum(opt_eid);
+        let next_fid = if let Some(fid) = self.lookup_func(&mid) {
+            fid
+        } else {
+            let targs = if hfn.generics.is_empty() {
+                Vec::new()
+            } else {
+                let mut v = recv_args.to_vec();
+                v.resize(hfn.generics.len(), Ty::Error);
+                v
+            };
+            self.monomorphize_fn(&hfn, std::slice::from_ref(&self_param_ty), opt_ty.clone(), &[], targs, false)
+        };
+        let mut it_val = self.read_place_op(&bc.func, init_place);
+        if let Type::Ref { .. } = self.operand_ty(&bc.func, &it_val) {
+            let tmp = bc.value_local(it_val, it_ty.clone(), span);
+            it_val = self.read_place_op(&bc.func, Place::local(tmp));
+        }
+        let it_needs_drop = self.module.type_needs_drop(&it_ty);
+        let it_ml = bc.func.add_local("__user_iter".to_owned(), it_ty, true, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(it_ml),
+            rvalue: Rvalue::Use(it_val),
+            span,
+        });
+        if it_needs_drop {
+            if let Some(scope) = bc.owned_scopes.last_mut() {
+                scope.push(it_ml);
+            }
+        }
+        let head_bb = bc.func.add_block();
+        let body_bb = bc.func.add_block();
+        let step_bb = bc.func.add_block();
+        let exit_bb = bc.func.add_block();
+        bc.jumps(head_bb);
+        bc.cur_block = head_bb;
+        bc.terminated = false;
+        let recv_op = if self_is_ref {
+            let tmp = bc.new_temp(self_param_ty, span);
+            bc.emit(Statement::Assign {
+                place: Place::local(tmp),
+                rvalue: Rvalue::Borrow {
+                    mutable: self_is_mut,
+                    place: Place::local(it_ml),
+                },
+                span,
+            });
+            if self_is_mut {
+                Operand::Move(Place::local(tmp))
+            } else {
+                Operand::Copy(Place::local(tmp))
+            }
+        } else {
+            self.read_place_op(&bc.func, Place::local(it_ml))
+        };
+        let opt_op = self.emit_direct_call(bc, next_fid, vec![recv_op], span);
+        let opt_ml = bc.value_local(opt_op, opt_ty, span);
+        let tag = bc.value(Type::U32, Rvalue::EnumTag(Place::local(opt_ml)), span);
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::SwitchInt {
+            discr: tag,
+            targets: vec![(1u64, body_bb)],
+            otherwise: exit_bb,
+            span,
+        });
+        bc.cur_block = body_bb;
+        bc.terminated = false;
+        let saved_locals = bc.locals.clone();
+        let payload_place = Place::local(opt_ml).downcast(1).field(0);
+        if binders.len() == 1 {
+            self.bind_pattern_mir(bc, payload_place, &elem_ty, &binders[0].1, span);
+        } else if let Type::Tuple(ts) = &elem_ty {
+            let row = bc.value_local(self.read_place_op(&bc.func, payload_place), elem_ty.clone(), span);
+            for (fi, ((_, pat), fty)) in binders.iter().zip(ts.iter()).enumerate() {
+                self.bind_pattern_mir(bc, Place::local(row).field(fi as u32), fty, pat, span);
+            }
+        } else if binders.len() == 2 {
+            // Unindexed user iterators don't have a built-in index; treat second binder as element.
+            self.bind_pattern_mir(bc, payload_place, &elem_ty, &binders[1].1, span);
+        }
+        bc.loop_stack.push(LoopFrame::new(exit_bb, step_bb, None));
+        let _ = self.lower_block(bc, body);
+        bc.loop_stack.pop();
+        if !bc.terminated {
+            bc.jumps(step_bb);
+        }
+        bc.locals = saved_locals;
+        bc.cur_block = step_bb;
+        bc.terminated = false;
+        bc.jumps(head_bb);
+        bc.cur_block = exit_bb;
+        bc.terminated = false;
+        if it_needs_drop {
+            bc.emit(Statement::Drop { place: Place::local(it_ml), span });
+            if let Some(scope) = bc.owned_scopes.last_mut() {
+                scope.retain(|&l| l != it_ml);
+            }
+        }
+        true
     }
 }

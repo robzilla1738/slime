@@ -898,7 +898,7 @@ impl<'a> MirLowerCtx<'a> {
             let expected_pty = fid
                 .and_then(|id| self.module.functions[id.index()].locals.get(i))
                 .map(|l| l.ty.clone());
-            if matches!(p.ty.as_ref().map(|t| &t.kind), Some(HirTypeKind::Fn { .. })) {
+            if callbacks::is_callback_param(hfn, p) {
                 for stmt in pending_borrows.drain(..) {
                     bc.emit(stmt);
                 }

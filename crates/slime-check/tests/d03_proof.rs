@@ -293,7 +293,7 @@ fn run(k: i32) -> i32 {
     assert_has_code(
         "closure_effect_missing_cap_rejected",
         r#"
-fn run_io(f: Fn(i32) -> i32 uses Fs) -> i32 {
+fn run_io(f: Fn(i32) -> i32 uses { Fs }) -> i32 {
     f(1i32)
 }
 "#,
@@ -303,7 +303,7 @@ fn run_io(f: Fn(i32) -> i32 uses Fs) -> i32 {
     assert_ok(
         "closure_effect_with_cap_accepted",
         r#"
-fn run_io(f: Fn(i32) -> i32 uses Fs) -> i32 uses Fs {
+fn run_io(f: Fn(i32) -> i32 uses { Fs }) -> i32 uses { Fs } {
     f(1i32)
 }
 "#,

@@ -1586,6 +1586,50 @@ fn hash_attrs(h: &mut Hasher, attrs: &ValidatedAttrs) {
     }
 }
 
+fn hash_hir_type_structural(h: &mut Hasher, ty: &HirType) {
+    match &ty.kind {
+        HirTypeKind::Named { name, args, .. } => {
+            h.write_u64(1);
+            h.write_str(name);
+            h.write_u64(args.len() as u64);
+            for a in args {
+                hash_hir_type_structural(h, a);
+            }
+        }
+        HirTypeKind::Tuple(elems) => {
+            h.write_u64(2);
+            h.write_u64(elems.len() as u64);
+            for e in elems {
+                hash_hir_type_structural(h, e);
+            }
+        }
+        HirTypeKind::Array { elem, len } => {
+            h.write_u64(3);
+            hash_hir_type_structural(h, elem);
+            h.write_u64(len.unwrap_or(0) as u64);
+        }
+        HirTypeKind::Slice(elem) => {
+            h.write_u64(4);
+            hash_hir_type_structural(h, elem);
+        }
+        HirTypeKind::Fn { params, ret, needs } => {
+            h.write_u64(5);
+            h.write_u64(params.len() as u64);
+            for (mode, pty) in params {
+                hash_param_mode(h, *mode);
+                hash_hir_type_structural(h, pty);
+            }
+            hash_hir_type_structural(h, ret);
+            h.write_u64(needs.len() as u64);
+            for cap in needs {
+                h.write_str(cap);
+            }
+        }
+        HirTypeKind::Infer => h.write_u64(6),
+        HirTypeKind::Error => h.write_u64(7),
+    }
+}
+
 fn hash_generics(h: &mut Hasher, generics: &[HirGenericParam]) {
     h.write_u64(generics.len() as u64);
     for g in generics {
@@ -1593,6 +1637,11 @@ fn hash_generics(h: &mut Hasher, generics: &[HirGenericParam]) {
         h.write_u64(g.bounds.len() as u64);
         for b in &g.bounds {
             h.write_str(b);
+        }
+        h.write_u64(g.fn_bounds.len() as u64);
+        for (name, sig) in &g.fn_bounds {
+            h.write_str(name);
+            hash_hir_type_structural(h, sig);
         }
     }
 }

@@ -51,6 +51,8 @@ pub struct HirGenericParam {
     pub bounds: Vec<String>,
     /// Canonical trait `DefId`s parallel to `bounds` (`None` for built-in bounds like `Copy`/`Ord`/`Send`/`Sync`).
     pub bound_ids: Vec<Option<DefId>>,
+    /// Closure trait bounds (`Fn`/`FnMut`/`FnOnce`) preserving their full `HirTypeKind::Fn` signature.
+    pub fn_bounds: Vec<(String, HirType)>,
     /// True for `const N: usize` generic parameters.
     pub is_const: bool,
     /// Declared type for a const generic parameter.

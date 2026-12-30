@@ -168,7 +168,67 @@ impl Checker<'_> {
                     self.bind_pattern(&ps[1], v);
                 }
             }
-            _ => {
+            (Ty::Named(did, sargs), n) => {
+                if let Some((elem, borrows_self)) = self.user_iter_next_elem(*did, sargs) {
+                    let elem_res = self.tctx.resolve(&elem);
+                    if n == 1 {
+                        self.bind_pattern(&binders[0].1, &elem);
+                    } else if let Ty::Tuple(ts) = &elem_res {
+                        if ts.len() == n {
+                            for ((_, pat), t) in binders.iter().zip(ts.iter()) {
+                                self.bind_pattern(pat, t);
+                            }
+                        } else {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!("expected {} tuple binding(s), got {n}", ts.len()))
+                                    .with_code("E0322")
+                                    .with_primary(for_span, "invalid loop bindings"),
+                            );
+                        }
+                    } else if n == 2 {
+                        self.bind_pattern(&binders[0].1, &Ty::Int(IntTy::Usize));
+                        self.bind_pattern(&binders[1].1, &elem);
+                    } else {
+                        self.diagnostics.push(
+                            Diagnostic::error("expected one iterator element binding")
+                                .with_code("E0322")
+                                .with_primary(for_span, "invalid loop bindings"),
+                        );
+                    }
+                    if borrows_self {
+                        if let Some(place) = self.extract_place_path(iter_place) {
+                            let binder = binders
+                                .last()
+                                .and_then(|(_, p)| pattern_name(p))
+                                .unwrap_or("item")
+                                .to_owned();
+                            self.active_mut_iters.push(ActiveMutIter {
+                                place: place.clone(),
+                                binder,
+                                for_span,
+                            });
+                            pushed_mut_iter = true;
+                            for (_, pat) in binders {
+                                self.record_borrowed_view_pattern(pat, std::slice::from_ref(&place), None);
+                            }
+                        }
+                    }
+                } else if !matches!(iter_res, Ty::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "cannot iterate over value of type `{}`",
+                            iter_res.display(self.hir)
+                        ))
+                        .with_code("E0322")
+                        .with_primary(iter.span, "type does not implement `Iterator` (`fn next(mut self) -> Option<T>`)"),
+                    );
+                    let err = Ty::Error;
+                    for (_, pat) in binders {
+                        self.bind_pattern(pat, &err);
+                    }
+                }
+            }
+            (Ty::Error | Ty::Infer(_), _) => {
                 let err = if matches!(iter_res, Ty::Error) {
                     Ty::Error
                 } else {
@@ -176,6 +236,19 @@ impl Checker<'_> {
                 };
                 for (_, pat) in binders {
                     self.bind_pattern(pat, &err);
+                }
+            }
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "cannot iterate over value of type `{}`",
+                        iter_res.display(self.hir)
+                    ))
+                    .with_code("E0322")
+                    .with_primary(iter.span, "expected a range, collection, slice, or iterator"),
+                );
+                for (_, pat) in binders {
+                    self.bind_pattern(pat, &Ty::Error);
                 }
             }
         }
@@ -212,6 +285,44 @@ impl Checker<'_> {
             let _ = self.active_mut_iters.pop();
         }
         Ty::Unit
+    }
+
+    fn user_iter_next_elem(&self, did: DefId, sargs: &[Ty]) -> Option<(Ty, bool)> {
+        let mid = self
+            .hir
+            .all_trait_impl_methods
+            .get(&(did, "next".to_owned()))
+            .and_then(|cands| {
+                cands
+                    .iter()
+                    .find(|c| {
+                        self.hir
+                            .traits
+                            .get(&c.trait_id)
+                            .is_some_and(|t| matches!(t.name.as_str(), "Iterator" | "LendingIterator"))
+                    })
+                    .map(|c| c.fn_id)
+            })
+            .or_else(|| self.hir.inherent_methods.get(&(did, "next".to_owned())).copied())
+            .or_else(|| {
+                self.hir
+                    .trait_impl_methods
+                    .get(&(did, "next".to_owned()))
+                    .map(|(_, f)| *f)
+            })?;
+        let hfn = self.hir.fns.get(&mid)?;
+        if hfn.params.len() != 1 || !hfn.params[0].is_self {
+            return None;
+        }
+        let sig = self.fn_sigs.get(&mid)?;
+        let ret = subst_ty(&sig.ret, sargs);
+        let Ty::Option(elem) = self.tctx.resolve(&ret) else {
+            return None;
+        };
+        let borrows_self = sig.return_loans.shared_mask & 1 != 0
+            || sig.return_loans.mut_mask & 1 != 0
+            || views::contains_return_view_in(self.hir, &elem);
+        Some((*elem, borrows_self))
     }
 
     pub(crate) fn check_mut_iter_structural_op(&mut self, base: &HirExpr, method: &str, method_span: Span) {

@@ -186,7 +186,7 @@ pub fn run() -> i32 {
 }
 "#;
     let (lv, _, _) = run_vm_i32("labelled", src_label, "run");
-    assert_eq!(lv, (0 + 1) + (10 + 11) + (20 + 21) + 100);
+    assert_eq!(lv, 1 + (10 + 11) + (20 + 21) + 100);
 
     let src_yield = r#"
 fn evens(n: i32) -> Iter<i32> {
@@ -201,7 +201,7 @@ pub fn run() -> i32 {
 }
 "#;
     let (yv, ya, yf) = run_vm_i32("yield_gen", src_yield, "run");
-    assert_eq!(yv, 0 + 2 + 4 + 6);
+    assert_eq!(yv, 2 + 4 + 6);
     assert_eq!(ya, yf);
     assert_eq!(ya, 0, "scalar yield generator must allocate zero bytes, got {ya}");
 }
@@ -273,4 +273,30 @@ pub fn run_five_patterns() -> i32 {
     let (v, allocs, frees) = run_vm_i32("five_patterns", src, "run_five_patterns");
     assert_eq!(allocs, frees, "memory leak: allocs={allocs}, frees={frees}");
     assert_eq!(v, (8 + 8) + 15 + (20 + 5) + 30 + 107);
+}
+
+#[test]
+fn d03_proof_flat_map_vec_take_chain_no_leak() {
+    let src = r#"
+fn pair_vec(x: i32) -> Vec<i32> {
+    let mut v: Vec<i32> = Vec.new()
+    v.push(x)
+    v.push(x * 10i32)
+    v
+}
+
+pub fn run() -> i32 {
+    let a = [1i32, 2i32, 3i32]
+    let b = [100i32, 200i32]
+    a.iter()
+        .flat_map(|x| pair_vec(x))
+        .take(3usize)
+        .chain(b.iter())
+        .sum()
+}
+"#;
+    let (v, allocs, frees) = run_vm_i32("flat_map_take_chain", src, "run");
+    assert_eq!(v, 1 + 10 + 2 + 100 + 200);
+    assert!(allocs > 0, "expected pair_vec allocations");
+    assert_eq!(allocs, frees, "flat_map.take.chain leaked: allocs={allocs} frees={frees}");
 }
