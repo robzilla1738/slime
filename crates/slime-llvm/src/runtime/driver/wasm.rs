@@ -271,13 +271,18 @@ fn link_wasm(
 /// is still bounded by the stack, placed below static data to grow toward 0.
 fn wasm_stack_size(usage: &str, has_stack_guard: bool) -> Result<(u32, u64), CodegenError> {
     let mut sum = 0u64;
+    let mut max_frame = 0u64;
     for row in usage.lines() {
         let frame = row.split('\t').nth(1).and_then(|n| n.parse::<u32>().ok())
             .ok_or_else(|| CodegenError::new(format!("invalid wasm stack usage: {row}")))?;
-        sum = sum.saturating_add(u64::from(frame));
+        let f = u64::from(frame);
+        sum = sum.saturating_add(f);
+        max_frame = max_frame.max(f);
     }
+    // Wasm prologues decrement $__stack_pointer before IR entry guards run, so
+    // reserve one extra max_frame landing pad beyond the guarded ceiling.
     let reserve = if has_stack_guard {
-        (sum / 32).max(32 * 1024)
+        (sum / 32).max(32 * 1024).saturating_add(max_frame)
     } else {
         16 * 1024
     };
@@ -535,8 +540,8 @@ mod tests {
     fn wasm_stack_size_reserves_headroom_below_guarded_limit() {
         let usage = "f\t131120\tstatic\n";
         let (stack, cap) = wasm_stack_size(usage, true).expect("guarded");
-        assert_eq!(stack, 196_608);
-        assert_eq!(cap, 163_840);
+        assert_eq!(stack, 327_680);
+        assert_eq!(cap, 163_792);
         let (un_stack, _) = wasm_stack_size(usage, false).expect("unguarded");
         assert_eq!(un_stack, 196_608);
     }
