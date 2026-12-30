@@ -656,7 +656,7 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
                     Some(AtomicU64Drop | AtomicBoolDrop | LockDrop | ChanDrop) =>
                         handle.ty == Type::U64 && param.ty == Type::U64,
                     None => glue.extern_c.is_none() && module.type_needs_drop(&handle.ty)
-                        && matches!(&param.ty, Type::Ref { mutable: false, inner } if **inner == handle.ty),
+                        && matches!(&param.ty, Type::Ref { inner, .. } if **inner == handle.ty),
                     _ => false,
                 }
             });

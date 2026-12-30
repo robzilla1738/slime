@@ -188,7 +188,8 @@ impl Key {
             shared_structs,
             fat_ptr_structs,
             vtables,
-            extern_fns
+            extern_fns,
+            user_drops
         );
     }
 }

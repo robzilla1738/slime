@@ -441,9 +441,15 @@ fn finish_stmt_dst(
         if state.moves.owns_storage(dst.local.index()) {
             if let Some(p) = plan {
                 if let Ok((ty, _)) = place_type(module, func, dst) {
-                    if module.type_needs_drop(&ty) {
+                    let places = drop_places_for_projected_dst(
+                        module,
+                        &ty,
+                        dst,
+                        state.moves.get(dst.local.index()),
+                    );
+                    if !places.is_empty() {
                         let stage = overlaps_self.then_some(ty);
-                        p.before_stmt.insert((b, si), (vec![dst.clone()], stage));
+                        p.before_stmt.insert((b, si), (places, stage));
                     }
                 }
             }
@@ -886,9 +892,9 @@ pub(crate) fn check_stmt(
                 // Note: writing through `*r = ...` where `r` is a mutable Ref borrows `r` itself,
                 // not conflicting with `r`'s own target borrow!
                 check_write_exclusivity(module, func, place, state, *span, diags);
-                // Overwriting an owned field must also destroy its old contents.
-                // An earlier move cleared the slot, so cleanup is safe on either
-                // side of a join where only one predecessor moved the field.
+                // Overwriting an owned field must destroy only its currently
+                // initialized sub-places; moved fields are already dropped on
+                // the moving path (and on join edges when moved conditionally).
                 if let Some(p) = plan {
                     let already_dropped = si > 0 && matches!(
                         &func.blocks[b].stmts[si - 1],
@@ -896,12 +902,18 @@ pub(crate) fn check_stmt(
                     );
                     if state.moves.owns_storage(place.local.index()) && !already_dropped {
                         if let Ok((ty, _)) = place_type(module, func, place) {
-                            if module.type_needs_drop(&ty) {
+                            let places = drop_places_for_projected_dst(
+                                module,
+                                &ty,
+                                place,
+                                state.moves.get(place.local.index()),
+                            );
+                            if !places.is_empty() {
                                 let stage = match rvalue {
                                     Rvalue::Use(Operand::Move(src)) if src.is_plain_local() && src.local != place.local => None,
                                     _ => Some(ty),
                                 };
-                                p.before_stmt.insert((b, si), (vec![place.clone()], stage));
+                                p.before_stmt.insert((b, si), (places, stage));
                             }
                         }
                     }

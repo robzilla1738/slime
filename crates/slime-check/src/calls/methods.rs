@@ -452,11 +452,24 @@ impl Checker<'_> {
                     _ => {}
                 }
             }
-            if matches!(inner.as_ref(), Ty::Secret(_)) && method == "new" && args.len() == 1 {
-                let vt = self.check_expr(&args[0].value, None);
-                let rv = self.tctx.zonk(&vt, true);
-                self.mark_moved_if_non_copy(&args[0].value, &rv);
-                return Ty::Secret(Box::new(rv));
+            if matches!(inner.as_ref(), Ty::Secret(_)) && args.len() == 1 {
+                match method {
+                    "new" => {
+                        let vt = self.check_expr(&args[0].value, None);
+                        let rv = self.tctx.zonk(&vt, true);
+                        self.mark_moved_if_non_copy(&args[0].value, &rv);
+                        return Ty::Secret(Box::new(rv));
+                    }
+                    "declassify_ct_bit" | "declassify_ciphertext" => {
+                        let is_buf = method == "declassify_ciphertext";
+                        let exp = if is_buf { Ty::Slice(Box::new(Ty::Int(IntTy::U8))) } else { Ty::Int(IntTy::U8) };
+                        let vt = self.check_expr(&args[0].value, Some(&exp));
+                        let ok = if is_buf { self.tctx.unify_coerce(&vt, &exp) } else { self.tctx.unify(&vt, &exp) };
+                        if !ok { self.type_mismatch(args[0].span, &exp, &vt); }
+                        return if is_buf { Ty::Unit } else { exp };
+                    }
+                    _ => {}
+                }
             }
             if let Some(ret) = self.check_t12_static_method(&inner, method, args, expected, call_span) {
                 return ret;

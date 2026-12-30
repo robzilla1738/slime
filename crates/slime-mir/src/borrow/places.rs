@@ -174,6 +174,16 @@ pub(crate) fn check_operand(
         }
         Operand::Move(place) => {
             check_place_initialized(func, place, state, span, diags);
+            if let Some(d) = crate::cleanup::check_no_move_out_of_drop(
+                module,
+                &module.user_drops,
+                func,
+                place,
+                span,
+            ) {
+                diags.push(d);
+                return;
+            }
             if place.projections.iter().any(|p| matches!(p, Projection::Deref)) {
                 diags.push(err(
                     "E_MOVE_OUT_OF_BORROW",

@@ -587,6 +587,7 @@ pub fn lower_to_mir_reusing_same_bindings_indexed(
     }
     ctx.register_types();
     ctx.register_functions();
+    ctx.register_drop_impls();
     let mut reused = Vec::new();
     let reg_len = ctx.module.functions.len();
     let can_reuse = same.unique_names
@@ -679,6 +680,7 @@ pub fn lower_to_mir_reusing_owned(
     }
     ctx.register_types();
     ctx.register_functions();
+    ctx.register_drop_impls();
     let mut reused = Vec::new();
     if let Some(mut old) = reuse {
         let ids = registered_contracts_match(&ctx.module, &old.previous)
@@ -921,6 +923,7 @@ fn lower_to_mir_reusing_inner(
     }
     ctx.register_types();
     ctx.register_functions();
+    ctx.register_drop_impls();
     let mut reused = Vec::new();
     let reuse = reuse.filter(|old| registered_contracts_match(&ctx.module, old.previous));
     let function_ids = reuse.and_then(|old| registered_function_ids(&ctx.module, old.previous, hir, old.previous_hir));
@@ -966,6 +969,8 @@ fn registered_contracts_match(registered: &Module, previous: &Module) -> bool {
         && previous.view_structs == registered.view_structs
         && previous.owned_structs == registered.owned_structs
         && previous.linear_enums == registered.linear_enums
+        && previous.user_drops.struct_drops.keys().eq(registered.user_drops.struct_drops.keys())
+        && previous.user_drops.enum_drops.keys().eq(registered.user_drops.enum_drops.keys())
         && previous.world_type == registered.world_type
         && previous.budget_binary_kb == registered.budget_binary_kb
         && previous.budget_frame_ms == registered.budget_frame_ms
@@ -1270,6 +1275,7 @@ pub(crate) struct BodyCtx {
     fixed_clock: Option<LocalId>,
     temp_counter: u32,
     owned_scopes: Vec<Vec<LocalId>>,
+    scope_drop_locals: Vec<(usize, Vec<LocalId>)>,
     moved_owned: std::collections::HashSet<LocalId>,
     conc_locals: HashMap<LocalId, conc::ConcKind>,
     yield_stub: Option<FuncId>,
@@ -1295,6 +1301,7 @@ impl BodyCtx {
             fixed_clock: None,
             temp_counter: 0,
             owned_scopes: Vec::new(),
+            scope_drop_locals: Vec::new(),
             moved_owned: std::collections::HashSet::new(),
             conc_locals: HashMap::new(),
             yield_stub: None,

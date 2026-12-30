@@ -106,6 +106,7 @@ impl Checker<'_> {
         // Keep HIR access independent of mutable checker state. A full
         // recheck must inspect every body, but need not clone their syntax.
         let hir = self.hir;
+        cleanup::validate_drop_impls(hir, &mut self.diagnostics);
         self.shader_only = gpu_resources::validate(self.hir, &mut self.diagnostics);
         if !self.hir.consts.is_empty() {
             let consts: Vec<_> = self.hir.consts.values().cloned().collect();
@@ -228,6 +229,10 @@ impl Checker<'_> {
                 t,
                 &mut self.diagnostics,
             );
+        }
+        if !self.cleanup_index.is_empty() {
+            let idx = self.cleanup_index.clone();
+            cleanup::check_body_drop_rules(self, &idx, &t.body, &[], false);
         }
         let test_callees = std::mem::take(&mut self.current_test_callees);
         if !test_callees.is_empty() {
@@ -503,6 +508,17 @@ impl Checker<'_> {
                 f,
                 &mut self.diagnostics,
             );
+        }
+
+        if !self.cleanup_index.is_empty() {
+            let idx = self.cleanup_index.clone();
+            let extra: Vec<_> = f
+                .params
+                .iter()
+                .filter(|p| p.mode == ParamMode::Take)
+                .map(|p| (p.local, p.span))
+                .collect();
+            cleanup::check_body_drop_rules(self, &idx, body, &extra, true);
         }
 
         self.cur_ret_ty = None;
@@ -896,16 +912,16 @@ impl Checker<'_> {
                 self.defer_scopes.push(self.loops.len());
                 let _ = self.check_expr(body, None);
                 let _ = self.defer_scopes.pop();
-                if is_err {
-                    self.moved_locals = saved_moved;
-                } else {
-                    // `defer` moves of `@linear` handles execute at scope exit, not inline;
-                    // `linear.rs` enforces exactly-once consumption across every exit path.
-                    self.moved_locals.retain(|lid, _| {
-                        saved_moved.contains_key(lid)
-                            || !self.local_types.get(lid).is_some_and(|t| t.is_linear(self.hir))
-                    });
-                }
+                let mut partial_diags = Vec::new();
+                super::cleanup::check_cleanup_partial_moves(self, body, &mut partial_diags);
+                self.diagnostics.extend(partial_diags);
+                // Cleanup moves of `@linear` handles run at exit and are verified
+                // path-sensitively by `linear.rs`; non-linear moves stay marked moved
+                // in both `defer` and `errdefer` to prevent double-move (L05 #332).
+                self.moved_locals.retain(|lid, _| {
+                    saved_moved.contains_key(lid)
+                        || !self.local_types.get(lid).is_some_and(|t| t.is_linear(self.hir))
+                });
                 if let Some(prev) = saved_views {
                     self.borrowed_views = prev;
                 }
