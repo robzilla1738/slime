@@ -654,6 +654,25 @@
     "packages/media"
    ]
   },
+  "S07": {
+   "agent": "s07-builder",
+   "branch": "v0.1.0/work/S07-make-task-composition-natural",
+   "commit": "65bc73a625e08d8ac3515569d0adbcd4f961192f",
+   "evidence": "docs/v0.1.0/evidence/orders/S07/README.md",
+   "returned": "Round 2 (65bc73a6, PR #129) fixed ALL 7 Round 1 defects (s07_review_adversarial 13/13, t12_parity_part2 24/24, contracts_v007_sync 4/4, s07_task_composition 3/3, s07_composition 8/8, s07_par_disjoint_writes 3/3, and 6/7 s07_review_par_writes_adversarial). HOWEVER, once format_string stopped aborting early, disjoint_write_vec_string_and_assert_format_map_enum exposed a P0 silent handle-corruption / UAF / StaleHandle bug on Cranelift JIT: rt_par_for_reduce (crates/slime-cranelift/src/conc/scope.rs:745-757) spawns a fresh empty child JitHost per leaf and drops it on return, so writing String (or any HandleValue-bearing element) in par for i in 0..n { out[i] = \"updated\" } writes child-local handles into parent buffer out and drops the child host. Reproduced: n=16 VM=112 (allocs=34 frees=34), LLVM -O0 ASan+UBSan=112, Wasm32=112, Cranelift JIT=256 (16*16 for \"a\", \"updated\", and \"abcdefghijklmno\"; out[0]==\"updated\" is false; same for mut [String] param); n=10 JIT sum_len=100 (10*10) and len0/eq0 trap StaleHandle; n=5 JIT sum_len=25 (5*5) and len0/eq0 trap StaleHandle. Serial Vec<String> and par for Vec<Pair> pass all 4 backends (112). Fix in Round 3 (either support safe parent-owned HandleValue alloc/drop across rt_par_for_reduce workers or reject HandleValue-bearing disjoint-write element types with E0422 in t12.rs).",
+   "since": "2026-12-30T15:50:49Z",
+   "submitted": "2026-12-30T16:40:07Z",
+   "until": "2026-12-31T04:45:29Z",
+   "writes": [
+    "crates/slime-check/src/t12.rs",
+    "crates/slime-cranelift/src/conc/scope.rs",
+    "crates/slime-lower/src/conc/env.rs",
+    "crates/slime-lower/src/conc/par.rs",
+    "crates/slime-mir/src/passes/verify/mod.rs",
+    "crates/slime-tasks",
+    "docs/v0.1.0/evidence/orders/S07"
+   ]
+  },
   "T02": {
    "agent": "t02-builder",
    "branch": "v0.1.0/work/T02-keep-recording-fast-and-complete",
@@ -890,24 +909,5 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {
-  "S07": {
-   "agent": "s07-builder",
-   "branch": "v0.1.0/work/S07-make-task-composition-natural",
-   "commit": "65bc73a625e08d8ac3515569d0adbcd4f961192f",
-   "evidence": "docs/v0.1.0/evidence/orders/S07/README.md",
-   "returned": "Round 1 blind adversarial review (c4611cbc, PR #129) found 7 reproducible defects on Linux x86-64: (1) HIGH silent wrongcode: slime-lower collect_disjoint_write_targets_expr omits Assert/FormatString/EnumShorthand/MapLit while slime-check accepts them (assert=0/136, format=0/136, enum_shorthand=0/36); (2) HIGH aliasing soundness hole: slime-check t12.rs:125-147 skips iter in disjoint-write alias checks, accepting par for i, v in out { out[i] = v + 1 } plus aliased slice/mut-param/mut-array variants with zero errors; (3) HIGH par_map(0, &items, 0, f) clamps threads 0->1 and runs single-threaded on 8 vCPU (par_for.rs:209); (4) HIGH run_with_deadline omits scope.cancel_all() on body Err and overwrites Err(InvalidConfig) with Err(TimedOut) after 5.000s (compose.rs:486-500); (5) HIGH spawn_producer and pipe_stage on_cancel call close() without cancel_send_waiter/cancel_recv_waiter, leaking parked payloads and rendezvous handoffs inside live channels (compose.rs:659-688, 742-781); (6) MEDIUM par_map_scoped runs 20/20 items after item 0 returns Err(TaskError::Cancelled) (compose.rs:609-612); (7) MEDIUM select_recv unconditionally starves channel 1+ (c0_hits=100, c1_hits=0) (compose.rs:335-341, 457-463). Also merge 376ced7f (PR #123 fixed_clock) for Round 2.",
-   "since": "2026-12-30T15:50:49Z",
-   "submitted": "2026-12-30T16:40:07Z",
-   "writes": [
-    "crates/slime-check/src/t12.rs",
-    "crates/slime-cranelift/src/conc/scope.rs",
-    "crates/slime-lower/src/conc/env.rs",
-    "crates/slime-lower/src/conc/par.rs",
-    "crates/slime-mir/src/passes/verify/mod.rs",
-    "crates/slime-tasks",
-    "docs/v0.1.0/evidence/orders/S07"
-   ]
-  }
- }
+ "review": {}
 }
