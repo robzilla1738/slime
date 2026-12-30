@@ -266,7 +266,7 @@ fn build_table_ops_module() -> (Module, StructId, ElemTypeId, TableId) {
             },
             span: sp(),
         });
-        let h_slot = f.add_local(&format!("h{k}"), Type::Handle(tid), false, sp());
+        let h_slot = f.add_local(format!("h{k}"), Type::Handle(tid), false, sp());
         f.block_mut(b_init).push(Statement::Assign {
             place: Place::local(h_slot),
             rvalue: Rvalue::TableInsert { table: Place::local(t), value: Operand::copy_local(item) },
@@ -487,9 +487,9 @@ fn build_table_ops_module() -> (Module, StructId, ElemTypeId, TableId) {
 fn row_model_matches_vm_and_native_llvm_and_rejects_stale_and_wrong_table_handles() {
     let (mut m, _sid, _etid, _tid) = build_table_ops_module();
     // Flip assert to assert `!stale_alive`!
-    let run_idx = m.functions.iter().position(|f| f.name == "run_sequence").unwrap();
+    let run_idx = m.functions.iter().position(|f| f.name == "run_sequence").expect("run_sequence fn");
     let stmts = &mut m.functions[run_idx].blocks[0].stmts;
-    let assert_pos = stmts.iter().position(|s| matches!(s, Statement::Assert { .. })).unwrap();
+    let assert_pos = stmts.iter().position(|s| matches!(s, Statement::Assert { .. })).expect("assert stmt");
     let not_stale = m.functions[run_idx].add_local("not_stale", Type::Bool, false, sp());
     let stmts = &mut m.functions[run_idx].blocks[0].stmts;
     let stale_op = match &stmts[assert_pos] {
@@ -592,7 +592,7 @@ fn row_model_matches_vm_and_native_llvm_and_rejects_stale_and_wrong_table_handle
     };
     let _ = (sid, etid, tid);
     let mut vm_trap = Vm::new(&m_trap);
-    let err = vm_trap.call_by_name("use_stale", vec![]).unwrap_err();
+    let err = vm_trap.call_by_name("use_stale", vec![]).expect_err("stale handle must trap");
     assert!(matches!(err, VmError::Trap { code: TrapCode::StaleHandle, .. }), "{err:?}");
     let nat_trap = run_native(
         &m_trap,

@@ -137,23 +137,12 @@ pub(crate) fn emit_table_retain_mut(
             storage_type(em.m, ty, width)
         })
         .collect();
-    let col_sizes: Vec<u64> = col_specs
-        .iter()
-        .enumerate()
-        .map(|(i, (_, ty))| {
-            let width = match elem_ty {
-                Type::Struct(id) => field_width(em.m, id, i, em.opts.target),
-                _ => None,
-            };
-            storage_layout(em.m, ty, em.opts.target, width).0 as u64
-        })
-        .collect();
+    let col_sizes: Vec<u64> = col_specs.iter().enumerate().map(|(i, (_, ty))| {
+        let width = match elem_ty { Type::Struct(id) => field_width(em.m, id, i, em.opts.target), _ => None };
+        storage_layout(em.m, ty, em.opts.target, width).0 as u64
+    }).collect();
     let has_nonzero_col = col_sizes.iter().any(|&sz| sz > 0);
-    let col_tbaa: Vec<String> = col_specs
-        .iter()
-        .enumerate()
-        .map(|(i, (_, ty))| em.tbaa.col_suffix(i, ty))
-        .collect();
+    let col_tbaa: Vec<String> = col_specs.iter().enumerate().map(|(i, (_, ty))| em.tbaa.col_suffix(i, ty)).collect();
     let hdr_tbaa = em.tbaa.hdr_suffix();
     let cols_tbaa = em.tbaa.cols_suffix();
     let cb = &em.m.functions[callback.index()];
@@ -177,10 +166,7 @@ pub(crate) fn emit_table_retain_mut(
     let len_p = em.next_tmp();
     let orig_len = em.next_tmp();
     let non_empty = em.next_tmp();
-    let _ = writeln!(
-        em.out,
-        "  {len_p} = getelementptr inbounds %slime.Table, ptr {tptr}, i32 0, i32 1"
-    );
+    let _ = writeln!(em.out, "  {len_p} = getelementptr inbounds %slime.Table, ptr {tptr}, i32 0, i32 1");
     let _ = writeln!(em.out, "  {orig_len} = load i32, ptr {len_p}{hdr_tbaa}");
     let _ = writeln!(em.out, "  {non_empty} = icmp ne i32 {orig_len}, 0");
 
@@ -204,16 +190,10 @@ pub(crate) fn emit_table_retain_mut(
     if has_nonzero_col {
         let cols_p = em.next_tmp();
         let cols = em.next_tmp();
-        let _ = writeln!(
-            em.out,
-            "  {cols_p} = getelementptr inbounds %slime.Table, ptr {tptr}, i32 0, i32 0"
-        );
+        let _ = writeln!(em.out, "  {cols_p} = getelementptr inbounds %slime.Table, ptr {tptr}, i32 0, i32 0");
         let _ = writeln!(em.out, "  {cols} = load ptr, ptr {cols_p}{hdr_tbaa}");
         for (ci, &sz) in col_sizes.iter().enumerate() {
-            if sz == 0 {
-                col_ptrs.push("null".to_owned());
-                continue;
-            }
+            if sz == 0 { col_ptrs.push("null".to_owned()); continue; }
             let cp = em.next_tmp();
             let c = em.next_tmp();
             let _ = writeln!(em.out, "  {cp} = getelementptr inbounds ptr, ptr {cols}, i32 {ci}");
@@ -224,17 +204,7 @@ pub(crate) fn emit_table_retain_mut(
         col_ptrs.resize(col_tys.len(), "null".to_owned());
     }
     let _ = writeln!(em.out, "  br label %{l_pre_hdr}");
-
-    let row = RowLayout {
-        col_ptrs: &col_ptrs,
-        col_tys: &col_tys,
-        col_sizes: &col_sizes,
-        col_tbaa: &col_tbaa,
-        is_struct,
-        row_lty: &row_lty,
-        row_buf: &row_buf,
-        dirty: &dirty,
-    };
+    let row = RowLayout { col_ptrs: &col_ptrs, col_tys: &col_tys, col_sizes: &col_sizes, col_tbaa: &col_tbaa, is_struct, row_lty: &row_lty, row_buf: &row_buf, dirty: &dirty };
 
     // Phase 1: fast surviving-prefix loop (write == read, zero handle traffic).
     let _ = writeln!(em.out, "{l_pre_hdr}:");

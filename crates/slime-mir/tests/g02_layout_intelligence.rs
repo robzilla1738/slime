@@ -214,8 +214,8 @@ fn observability_allows_unobserved_private_rep_change_and_blocks_all_four_observ
     let (m_priv, sid, etid, tid) = particle_module();
     let obs_priv = derive_layout_observability(&m_priv, &Type::Struct(sid), Some(etid));
     assert!(obs_priv.can_change_private_rep(), "{obs_priv:?}");
-    let before = describe_table_layout(&m_priv, etid, StorageLayoutKind::Row { rule: LayoutRule::Abi }, LayoutVisibility::Private, None).unwrap();
-    let after = describe_table_layout(&m_priv, etid, StorageLayoutKind::Column { flattened_vecs: true }, LayoutVisibility::Private, None).unwrap();
+    let before = describe_table_layout(&m_priv, etid, StorageLayoutKind::Row { rule: LayoutRule::Abi }, LayoutVisibility::Private, None).expect("before desc");
+    let after = describe_table_layout(&m_priv, etid, StorageLayoutKind::Column { flattened_vecs: true }, LayoutVisibility::Private, None).expect("after desc");
     validate_private_rep_change(&before, &after, &obs_priv).expect("unobserved private rep change allowed");
 
     // 2. Address observed (Borrow).
@@ -234,7 +234,7 @@ fn observability_allows_unobserved_private_rep_change_and_blocks_all_four_observ
     m_addr.add_function(f);
     let obs_addr = derive_layout_observability(&m_addr, &Type::Struct(sid), Some(etid));
     assert!(obs_addr.address_observed && !obs_addr.can_change_private_rep());
-    assert_eq!(validate_private_rep_change(&before, &after, &obs_addr).unwrap_err()[0].code, "E_LAYOUT_OBSERVABLE");
+    assert_eq!(validate_private_rep_change(&before, &after, &obs_addr).expect_err("addr observed")[0].code, "E_LAYOUT_OBSERVABLE");
 
     // 3. ABI observed (pub fn).
     let mut m_abi = m_priv.clone();
@@ -277,9 +277,9 @@ fn observability_allows_unobserved_private_rep_change_and_blocks_all_four_observ
     assert!(obs_id.identity_observed && !obs_id.can_change_private_rep());
 
     // 6. External visibility always rejects rep change with E_LAYOUT_PADDING_DIFF.
-    let ext_before = describe_table_layout(&m_priv, etid, StorageLayoutKind::Row { rule: LayoutRule::Abi }, LayoutVisibility::ExternalAbi, None).unwrap();
-    let ext_after = describe_table_layout(&m_priv, etid, StorageLayoutKind::Column { flattened_vecs: false }, LayoutVisibility::ExternalAbi, None).unwrap();
-    assert_eq!(validate_private_rep_change(&ext_before, &ext_after, &obs_priv).unwrap_err()[0].code, "E_LAYOUT_PADDING_DIFF");
+    let ext_before = describe_table_layout(&m_priv, etid, StorageLayoutKind::Row { rule: LayoutRule::Abi }, LayoutVisibility::ExternalAbi, None).expect("ext before");
+    let ext_after = describe_table_layout(&m_priv, etid, StorageLayoutKind::Column { flattened_vecs: false }, LayoutVisibility::ExternalAbi, None).expect("ext after");
+    assert_eq!(validate_private_rep_change(&ext_before, &ext_after, &obs_priv).expect_err("ext rep change")[0].code, "E_LAYOUT_PADDING_DIFF");
 }
 
 #[test]
@@ -424,8 +424,8 @@ fn nonalias_range_facts_and_stable_slot_validation_are_conservative_and_exact() 
 
     // Tiled range facts (exact multiple vs non-multiple tail).
     let tiled = derive_tiled_range_facts(130, 64, 16, 8).expect("tiled ranges");
-    let gx = tiled.iter().find(|r| r.subject == "global_x").unwrap();
-    let gy = tiled.iter().find(|r| r.subject == "global_y").unwrap();
+    let gx = tiled.iter().find(|r| r.subject == "global_x").expect("global_x");
+    let gy = tiled.iter().find(|r| r.subject == "global_y").expect("global_y");
     assert!(!gx.proves_inbounds, "130 is not multiple of 16; tail guard required");
     assert!(gy.proves_inbounds, "64 is multiple of 8");
 
@@ -439,10 +439,10 @@ fn nonalias_range_facts_and_stable_slot_validation_are_conservative_and_exact() 
         (7, 99, 3), // slot OOB
         (7, 2, 2), // stale gen
     ] {
-        assert_eq!(check_stable_slot(7, bad, 12, Some((3, 5, 1))).unwrap_err().code, "E_LAYOUT_STALE_ID");
+        assert_eq!(check_stable_slot(7, bad, 12, Some((3, 5, 1))).expect_err("bad handle").code, "E_LAYOUT_STALE_ID");
     }
-    assert_eq!(check_stable_slot(7, (7, 2, 3), 12, Some((3, 5, 2))).unwrap_err().code, "E_LAYOUT_STALE_ID"); // exhausted
-    assert_eq!(check_stable_slot(7, (7, 2, 3), 12, Some((3, 5, 0))).unwrap_err().code, "E_LAYOUT_STALE_ID"); // dead
+    assert_eq!(check_stable_slot(7, (7, 2, 3), 12, Some((3, 5, 2))).expect_err("exhausted slot").code, "E_LAYOUT_STALE_ID"); // exhausted
+    assert_eq!(check_stable_slot(7, (7, 2, 3), 12, Some((3, 5, 0))).expect_err("dead slot").code, "E_LAYOUT_STALE_ID"); // dead
 
     // Graph nonalias & layout validation.
     let mut g = ComputeGraph::new("g02_graph");
