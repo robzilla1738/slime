@@ -148,6 +148,10 @@ pub fn gpu_diagnostic(err: slime_gpu::GpuError, fallback: Option<Span>) -> Diagn
         let label = match err.kind {
             GpuErrorKind::DivergentBarrier => "barrier executed in non-uniform control flow",
             GpuErrorKind::DivergentDerivative => "derivative or implicit-LOD sample executed in non-uniform control flow",
+            GpuErrorKind::DataRace => "unsynchronized shared-memory or non-atomic storage data race",
+            GpuErrorKind::Unsupported => "unsupported GPU backend or capability",
+            GpuErrorKind::QueueFault => "GPU queue fault",
+            GpuErrorKind::ShaderInvalid => "shader validation or reflection mismatch",
             _ => err.context.as_deref().unwrap_or("invalid shader"),
         };
         diagnostic = diagnostic.with_primary(span, label);

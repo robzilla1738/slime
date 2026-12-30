@@ -238,7 +238,13 @@ pub fn validate_derivative_uniformity(module: &GpuModule) -> Result<(), GpuError
 }
 
 fn is_uniform_builtin(b: GpuBuiltin) -> bool {
-    matches!(b, GpuBuiltin::WorkgroupId | GpuBuiltin::NumWorkgroups)
+    matches!(
+        b,
+        GpuBuiltin::WorkgroupId
+            | GpuBuiltin::NumWorkgroups
+            | GpuBuiltin::SubgroupSize
+            | GpuBuiltin::NumSubgroups
+    )
 }
 
 fn struct_has_non_uniform_builtin(module: &GpuModule, ty: &GpuType) -> bool {
@@ -333,6 +339,7 @@ fn barrier_label(b: GpuBarrier) -> &'static str {
         GpuBarrier::WorkGroup => "workgroup_barrier()",
         GpuBarrier::Storage => "storage_barrier()",
         GpuBarrier::All => "barrier()",
+        GpuBarrier::Subgroup => "subgroup_barrier()",
     }
 }
 
@@ -566,6 +573,60 @@ impl<'a> Analyzer<'a> {
                 GpuStmt::Expr(expr) => {
                     let (_, b) = self.eval_expr(expr, state)?;
                     saw_barrier |= b;
+                }
+                GpuStmt::Atomic { target, value, compare, result_local, .. } => {
+                    for proj in &target.projections {
+                        if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                            let (_, b) = self.eval_expr(idx, state)?;
+                            saw_barrier |= b;
+                        }
+                    }
+                    let (_, b) = self.eval_expr(value, state)?;
+                    saw_barrier |= b;
+                    if let Some(c) = compare {
+                        let (_, bc) = self.eval_expr(c, state)?;
+                        saw_barrier |= bc;
+                    }
+                    if let Some(id) = result_local {
+                        state.locals.insert(*id, Dep::non_uniform());
+                    }
+                }
+                GpuStmt::TextureStore { texture, coord, value } => {
+                    let (_, b1) = self.eval_expr(texture, state)?;
+                    let (_, b2) = self.eval_expr(coord, state)?;
+                    let (_, b3) = self.eval_expr(value, state)?;
+                    saw_barrier |= b1 || b2 || b3;
+                }
+                GpuStmt::SubgroupBallot { predicate, result_local } => {
+                    if let Some(p) = predicate {
+                        let (_, b) = self.eval_expr(p, state)?;
+                        saw_barrier |= b;
+                    }
+                    state.locals.insert(*result_local, Dep::non_uniform());
+                }
+                GpuStmt::SubgroupCollective { value, result_local, .. } => {
+                    let (_, b) = self.eval_expr(value, state)?;
+                    saw_barrier |= b;
+                    state.locals.insert(*result_local, Dep::non_uniform());
+                }
+                GpuStmt::SubgroupShuffle { value, lane_or_mask, result_local, .. } => {
+                    let (_, b) = self.eval_expr(value, state)?;
+                    saw_barrier |= b;
+                    if let Some(l) = lane_or_mask {
+                        let (_, bl) = self.eval_expr(l, state)?;
+                        saw_barrier |= bl;
+                    }
+                    state.locals.insert(*result_local, Dep::non_uniform());
+                }
+                GpuStmt::MatrixUnitMulAdd { dst, a, b, c, .. } => {
+                    for place in [dst, a, b, c] {
+                        for proj in &place.projections {
+                            if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                                let (_, bi) = self.eval_expr(idx, state)?;
+                                saw_barrier |= bi;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -998,6 +1059,43 @@ fn collect_callees_stmts(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
                     collect_callees_stmts(std::slice::from_ref(s.as_ref()), out);
                 }
                 collect_callees_stmts(body, out);
+            }
+            GpuStmt::Atomic { target, value, compare, .. } => {
+                for proj in &target.projections {
+                    if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                        collect_callees_expr(idx, out);
+                    }
+                }
+                collect_callees_expr(value, out);
+                if let Some(c) = compare {
+                    collect_callees_expr(c, out);
+                }
+            }
+            GpuStmt::TextureStore { texture, coord, value } => {
+                collect_callees_expr(texture, out);
+                collect_callees_expr(coord, out);
+                collect_callees_expr(value, out);
+            }
+            GpuStmt::SubgroupBallot { predicate, .. } => {
+                if let Some(p) = predicate {
+                    collect_callees_expr(p, out);
+                }
+            }
+            GpuStmt::SubgroupCollective { value, .. } => collect_callees_expr(value, out),
+            GpuStmt::SubgroupShuffle { value, lane_or_mask, .. } => {
+                collect_callees_expr(value, out);
+                if let Some(l) = lane_or_mask {
+                    collect_callees_expr(l, out);
+                }
+            }
+            GpuStmt::MatrixUnitMulAdd { dst, a, b, c, .. } => {
+                for place in [dst, a, b, c] {
+                    for proj in &place.projections {
+                        if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                            collect_callees_expr(idx, out);
+                        }
+                    }
+                }
             }
             GpuStmt::Return(None)
             | GpuStmt::Break
