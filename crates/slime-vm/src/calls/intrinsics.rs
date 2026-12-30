@@ -286,13 +286,17 @@ impl<'m> Vm<'m> {
             MirIntrinsic::FatPtrMake {
                 fat_struct,
                 vtable,
+                data_ty,
                 owned,
-                ..
             } => {
                 let val = args
                     .pop()
                     .ok_or_else(|| VmError::Runtime("FatPtrMake expects 1 argument".into()))?;
-                let data_id = if owned {
+                let is_zst_nodrop = matches!(data_ty, Type::Struct(sid) if self.module.structs[sid.index()].fields.is_empty())
+                    && self.module.vtables.get(vtable.index()).is_some_and(|v| v.drop_fn.is_none());
+                let data_id = if owned && is_zst_nodrop {
+                    0
+                } else if owned {
                     let hid = self.next_heap_id;
                     self.next_heap_id += 1;
                     self.alloc_count += 1;
@@ -355,29 +359,49 @@ impl<'m> Vm<'m> {
                     Some(Type::Ref { .. })
                 );
                 let recv = if owned {
-                    if let Some(&actual_vt) = self.fat_cell_vtables.get(&data_id) {
-                        if actual_vt.0 as u64 != vt_id {
+                    if data_id == 0 {
+                        let empty_sid = match &vt.concrete_ty {
+                            Type::Struct(sid)
+                                if self.module.structs[sid.index()].fields.is_empty() =>
+                            {
+                                Some(*sid)
+                            }
+                            _ => None,
+                        };
+                        let Some(sid) = empty_sid else {
                             return Err(self.record_trap(
-                                TrapCode::InvalidEnumTag,
+                                TrapCode::StaleHandle,
                                 TrapOperandKind::None,
                                 data_id,
                                 vt_id,
-                                "FatPtrCall vtable mismatch on owned object",
+                                "FatPtrCall null pointer on non-empty owned object",
                                 span,
                             ));
+                        };
+                        if wants_ref {
+                            Value::Ref(RefTarget::Heap {
+                                alloc_id: 0,
+                                steps: Vec::new(),
+                            })
+                        } else {
+                            Value::Struct {
+                                id: sid,
+                                fields: Vec::new(),
+                            }
                         }
                     } else {
-                        return Err(self.record_trap(
-                            TrapCode::StaleHandle,
-                            TrapOperandKind::None,
-                            data_id,
-                            vt_id,
-                            "FatPtrCall on dropped owned object",
-                            span,
-                        ));
-                    }
-                    if wants_ref {
-                        if !self.heap_cells.contains_key(&data_id) {
+                        if let Some(&actual_vt) = self.fat_cell_vtables.get(&data_id) {
+                            if actual_vt.0 as u64 != vt_id {
+                                return Err(self.record_trap(
+                                    TrapCode::InvalidEnumTag,
+                                    TrapOperandKind::None,
+                                    data_id,
+                                    vt_id,
+                                    "FatPtrCall vtable mismatch on owned object",
+                                    span,
+                                ));
+                            }
+                        } else {
                             return Err(self.record_trap(
                                 TrapCode::StaleHandle,
                                 TrapOperandKind::None,
@@ -387,21 +411,33 @@ impl<'m> Vm<'m> {
                                 span,
                             ));
                         }
-                        Value::Ref(RefTarget::Heap {
-                            alloc_id: data_id,
-                            steps: Vec::new(),
-                        })
-                    } else {
-                        self.heap_cells.get(&data_id).cloned().ok_or_else(|| {
-                            self.record_trap(
-                                TrapCode::StaleHandle,
-                                TrapOperandKind::None,
-                                data_id,
-                                vt_id,
-                                "FatPtrCall on dropped owned object",
-                                span,
-                            )
-                        })?
+                        if wants_ref {
+                            if !self.heap_cells.contains_key(&data_id) {
+                                return Err(self.record_trap(
+                                    TrapCode::StaleHandle,
+                                    TrapOperandKind::None,
+                                    data_id,
+                                    vt_id,
+                                    "FatPtrCall on dropped owned object",
+                                    span,
+                                ));
+                            }
+                            Value::Ref(RefTarget::Heap {
+                                alloc_id: data_id,
+                                steps: Vec::new(),
+                            })
+                        } else {
+                            self.heap_cells.get(&data_id).cloned().ok_or_else(|| {
+                                self.record_trap(
+                                    TrapCode::StaleHandle,
+                                    TrapOperandKind::None,
+                                    data_id,
+                                    vt_id,
+                                    "FatPtrCall on dropped owned object",
+                                    span,
+                                )
+                            })?
+                        }
                     }
                 } else {
                     let rt = self

@@ -1399,7 +1399,10 @@ fn shift_hir_expr(
     shift_hid(&mut e.id);
     shift_sp(&mut e.span);
     match &mut e.kind {
-        HirExprKind::Literal(_) | HirExprKind::Continue | HirExprKind::Error => {}
+        HirExprKind::Literal(_) | HirExprKind::Continue { .. } | HirExprKind::Error => {}
+        HirExprKind::Yield(v) => {
+            shift_hir_expr(v, shift_def, shift_hid, shift_lid, shift_sp);
+        }
         HirExprKind::Path { res, .. } => shift_res(res, shift_def, shift_lid),
         HirExprKind::EnumShorthand { args, .. } => {
             if let Some(list) = args.as_mut() {
@@ -1490,7 +1493,7 @@ fn shift_hir_expr(
                 shift_hir_expr(&mut a.value, shift_def, shift_hid, shift_lid, shift_sp);
             }
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => {
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
             shift_hir_block(b, shift_def, shift_hid, shift_lid, shift_sp);
         }
         HirExprKind::If {
@@ -1519,6 +1522,7 @@ fn shift_hir_expr(
             binders,
             iter,
             body,
+            ..
         } => {
             for (_, p) in binders {
                 shift_hir_pat(p, shift_def, shift_hid, shift_lid, shift_sp);
@@ -1526,11 +1530,11 @@ fn shift_hir_expr(
             shift_hir_expr(iter, shift_def, shift_hid, shift_lid, shift_sp);
             shift_hir_block(body, shift_def, shift_hid, shift_lid, shift_sp);
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             shift_hir_expr(cond, shift_def, shift_hid, shift_lid, shift_sp);
             shift_hir_block(body, shift_def, shift_hid, shift_lid, shift_sp);
         }
-        HirExprKind::Break(v) | HirExprKind::Return(v) => {
+        HirExprKind::Break { value: v, .. } | HirExprKind::Return(v) => {
             if let Some(x) = v.as_mut() {
                 shift_hir_expr(x, shift_def, shift_hid, shift_lid, shift_sp);
             }

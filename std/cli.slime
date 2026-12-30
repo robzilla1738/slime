@@ -1,4 +1,8 @@
-//! Layer 2 (Collections) typed CLI flag parser built on `comptime for f in T.fields` (`T09`).
+//! Layer 2 (Collections) typed CLI parsers:
+//! - `parse_flags_into` / `parse_flags`: `key=val` reflection parser (`T.fields`)
+//! - `CliSpec`: declarative option parser supporting `--long`, `-s`, `--k=v`,
+//!   `--no-flag`, `--` terminator, positional args, `--help`, and `bash`/`zsh`/`fish`
+//!   shell completions.
 
 pub fn parse_flags_into<T>(args: [str], mut out: T) -> Result<(), FmtError> {
     let mut i = 0usize
@@ -35,17 +39,477 @@ pub fn parse_flags<T>(args: [str], mut out: T) -> Result<T, FmtError> {
     Ok(out.clone())
 }
 
+@copy
+pub enum OptKind {
+    Flag,
+    Str,
+    Int,
+    UInt,
+    Float,
+}
+
+@copy
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+pub struct OptSpec {
+    pub long: String,
+    pub short: String,
+    pub value_name: String,
+    pub help: String,
+    pub default_val: String,
+    pub kind: OptKind,
+    pub required: bool,
+}
+
+pub struct CliSpec {
+    pub name: String,
+    pub summary: String,
+    pub options: Vec<OptSpec>,
+}
+
+pub enum CliError {
+    HelpRequested,
+    UnknownOption(String),
+    MissingValue(String),
+    MissingRequired(String),
+    InvalidValue(String),
+}
+
+pub struct ParsedArgs {
+    values: Map<String, String>,
+    flags: Map<String, bool>,
+    pub positionals: Vec<String>,
+}
+
+impl ParsedArgs {
+    pub fn flag(self, long: str) -> bool {
+        match self.flags.get(long) {
+            Some(v) => v
+            None => false
+        }
+    }
+
+    pub fn get_str(self, long: str) -> Option<String> {
+        match self.values.get(long) {
+            Some(v) => Some(v.clone())
+            None => None
+        }
+    }
+
+    pub fn get_i64(self, long: str) -> Result<Option<i64>, CliError> {
+        match self.values.get(long) {
+            Some(v) => match v.as_str().parse.<i64>() {
+                Ok(n) => Ok(Some(n))
+                Err(_) => Err(CliError.InvalidValue(String.from(long)))
+            }
+            None => Ok(None)
+        }
+    }
+
+    pub fn get_u64(self, long: str) -> Result<Option<u64>, CliError> {
+        match self.values.get(long) {
+            Some(v) => match v.as_str().parse.<u64>() {
+                Ok(n) => Ok(Some(n))
+                Err(_) => Err(CliError.InvalidValue(String.from(long)))
+            }
+            None => Ok(None)
+        }
+    }
+
+    pub fn get_f64(self, long: str) -> Result<Option<f64>, CliError> {
+        match self.values.get(long) {
+            Some(v) => match v.as_str().parse.<f64>() {
+                Ok(n) => Ok(Some(n))
+                Err(_) => Err(CliError.InvalidValue(String.from(long)))
+            }
+            None => Ok(None)
+        }
+    }
+}
+
+fn push_shell_escaped(mut out: String, s: str, escape_brackets: bool) {
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 39u8 {
+            out.push_str("'\\''")
+            i += 1usize
+        } else if escape_brackets && (b[i] == 91u8 || b[i] == 93u8) {
+            out.push_str("\\")
+            let _ = out.push_scalar(b[i].to_u32())
+            i += 1usize
+        } else if b[i] < 128u8 {
+            let _ = out.push_scalar(b[i].to_u32())
+            i += 1usize
+        } else {
+            let mut end = i + 1usize
+            while end < b.len() && (b[end] & 0xc0u8) == 0x80u8 {
+                end += 1usize
+            }
+            out.push_str(s[i..end])
+            i = end
+        }
+    }
+}
+
+fn after_prefix(s: str, prefix: str) -> Option<str> from s {
+    if !s.starts_with(prefix) {
+        return None
+    }
+    Some(s[prefix.len()..s.len()])
+}
+
+fn opt_is_flag(kind: OptKind) -> bool {
+    match kind { OptKind.Flag => true, _ => false }
+}
+
+fn validate_opt_value(kind: OptKind, val: str, name: str) -> Result<(), CliError> {
+    match kind {
+        OptKind.Flag => {
+            if val == "true" || val == "false" { Ok(()) } else { Err(CliError.InvalidValue(String.from(name))) }
+        }
+        OptKind.Str => Ok(())
+        OptKind.Int => match val.parse.<i64>() {
+            Ok(_) => Ok(())
+            Err(_) => Err(CliError.InvalidValue(String.from(name)))
+        }
+        OptKind.UInt => match val.parse.<u64>() {
+            Ok(_) => Ok(())
+            Err(_) => Err(CliError.InvalidValue(String.from(name)))
+        }
+        OptKind.Float => match val.parse.<f64>() {
+            Ok(_) => Ok(())
+            Err(_) => Err(CliError.InvalidValue(String.from(name)))
+        }
+    }
+}
+
+impl CliSpec {
+    pub fn new(name: str, summary: str) -> CliSpec {
+        CliSpec {
+            name: String.from(name),
+            summary: String.from(summary),
+            options: Vec.new(),
+        }
+    }
+
+    pub fn add_flag(mut self, long: str, short: str, help: str) {
+        self.options.push(OptSpec {
+            long: String.from(long),
+            short: String.from(short),
+            value_name: String.new(),
+            help: String.from(help),
+            default_val: String.from("false"),
+            kind: OptKind.Flag,
+            required: false,
+        })
+    }
+
+    pub fn add_option(
+        mut self,
+        long: str,
+        short: str,
+        value_name: str,
+        help: str,
+        default_val: str,
+        kind: OptKind,
+        required: bool,
+    ) {
+        self.options.push(OptSpec {
+            long: String.from(long),
+            short: String.from(short),
+            value_name: String.from(value_name),
+            help: String.from(help),
+            default_val: String.from(default_val),
+            kind: kind,
+            required: required,
+        })
+    }
+
+    fn find_long(self, name: str) -> Option<usize> {
+        let mut i = 0usize
+        while i < self.options.len() {
+            if self.options[i].long.as_str() == name {
+                return Some(i)
+            }
+            i += 1usize
+        }
+        None
+    }
+
+    fn find_short(self, name: str) -> Option<usize> {
+        if name.len() == 0usize {
+            return None
+        }
+        let mut i = 0usize
+        while i < self.options.len() {
+            if self.options[i].short.as_str() == name {
+                return Some(i)
+            }
+            i += 1usize
+        }
+        None
+    }
+
+    /// Parses argv slices (excluding argv[0]). Deterministic order, O(args * opts).
+    pub fn parse(self, args: [str]) -> Result<ParsedArgs, CliError> {
+        let mut values: Map<String, String> = Map.new()
+        let mut flags: Map<String, bool> = Map.new()
+        let mut positionals: Vec<String> = Vec.new()
+        for opt in self.options {
+            if opt_is_flag(opt.kind) {
+                flags.insert(opt.long.clone(), opt.default_val.as_str() == "true")
+            } else if opt.default_val.len() > 0usize {
+                values.insert(opt.long.clone(), opt.default_val.clone())
+            }
+        }
+        let mut after_sep = false
+        let mut i = 0usize
+        while i < args.len() {
+            let tok = args[i]
+            if after_sep {
+                positionals.push(String.from(tok))
+                i += 1usize
+                continue
+            }
+            if tok == "--" {
+                after_sep = true
+                i += 1usize
+                continue
+            }
+            if tok == "--help" || tok == "-h" {
+                return Err(CliError.HelpRequested)
+            }
+            if let Some(rest) = after_prefix(tok, "--") {
+                if let Some(neg) = after_prefix(rest, "no-") {
+                    if let Some(idx) = self.find_long(neg) {
+                        if opt_is_flag(self.options[idx].kind) {
+                            flags.insert(self.options[idx].long.clone(), false)
+                            i += 1usize
+                            continue
+                        }
+                    }
+                }
+                match rest.split_once("=") {
+                    Some((k, v)) => {
+                        let Some(idx) = self.find_long(k) else {
+                            return Err(CliError.UnknownOption(String.from(tok)))
+                        }
+                        let kind = self.options[idx].kind
+                        let long_name = self.options[idx].long.clone()
+                        validate_opt_value(kind, v, long_name.as_str())?
+                        if opt_is_flag(kind) {
+                            flags.insert(long_name, v == "true")
+                        } else {
+                            values.insert(long_name, String.from(v))
+                        }
+                    }
+                    None => {
+                        let Some(idx) = self.find_long(rest) else {
+                            return Err(CliError.UnknownOption(String.from(tok)))
+                        }
+                        let kind = self.options[idx].kind
+                        let long_name = self.options[idx].long.clone()
+                        if opt_is_flag(kind) {
+                            flags.insert(long_name, true)
+                        } else {
+                            if i + 1usize >= args.len() {
+                                return Err(CliError.MissingValue(long_name))
+                            }
+                            i += 1usize
+                            let v = args[i]
+                            validate_opt_value(kind, v, long_name.as_str())?
+                            values.insert(long_name, String.from(v))
+                        }
+                    }
+                }
+                i += 1usize
+                continue
+            }
+            if let Some(short) = after_prefix(tok, "-") {
+                if short.len() == 1usize {
+                    let Some(idx) = self.find_short(short) else {
+                        return Err(CliError.UnknownOption(String.from(tok)))
+                    }
+                    let kind = self.options[idx].kind
+                    let long_name = self.options[idx].long.clone()
+                    if opt_is_flag(kind) {
+                        flags.insert(long_name, true)
+                    } else {
+                        if i + 1usize >= args.len() {
+                            return Err(CliError.MissingValue(long_name))
+                        }
+                        i += 1usize
+                        let v = args[i]
+                        validate_opt_value(kind, v, long_name.as_str())?
+                        values.insert(long_name, String.from(v))
+                    }
+                    i += 1usize
+                    continue
+                }
+                if short.len() > 1usize {
+                    return Err(CliError.UnknownOption(String.from(tok)))
+                }
+            }
+            positionals.push(String.from(tok))
+            i += 1usize
+        }
+        for opt in self.options {
+            if opt.required && !opt_is_flag(opt.kind) && !values.contains_key(opt.long.as_str()) {
+                return Err(CliError.MissingRequired(opt.long.clone()))
+            }
+        }
+        Ok(ParsedArgs { values: values, flags: flags, positionals: positionals })
+    }
+
+    pub fn render_help(self) -> String {
+        let mut out = String.new()
+        out.push_str(self.name.as_str())
+        if self.summary.len() > 0usize {
+            out.push_str(" - ")
+            out.push_str(self.summary.as_str())
+        }
+        out.push_str("\n\nUsage: ")
+        out.push_str(self.name.as_str())
+        out.push_str(" [OPTIONS] [ARGS...]\n\nOptions:\n")
+        for opt in self.options {
+            out.push_str("  ")
+            if opt.short.len() > 0usize {
+                out.push_str("-")
+                out.push_str(opt.short.as_str())
+                out.push_str(", ")
+            } else {
+                out.push_str("    ")
+            }
+            out.push_str("--")
+            out.push_str(opt.long.as_str())
+            if !opt_is_flag(opt.kind) {
+                out.push_str(" <")
+                out.push_str(if opt.value_name.len() > 0usize { opt.value_name.as_str() } else { "VALUE" })
+                out.push_str(">")
+            }
+            if opt.help.len() > 0usize {
+                out.push_str("  ")
+                out.push_str(opt.help.as_str())
+            }
+            if !opt_is_flag(opt.kind) && opt.default_val.len() > 0usize {
+                out.push_str(" [default: ")
+                out.push_str(opt.default_val.as_str())
+                out.push_str("]")
+            } else if opt.required {
+                out.push_str(" [required]")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  -h, --help  Show this help message\n")
+        out
+    }
+
+    pub fn render_completion(self, shell: Shell) -> String {
+        let mut out = String.new()
+        let cmd = self.name.as_str()
+        match shell {
+            Shell.Bash => {
+                out.push_str("_")
+                out.push_str(cmd)
+                out.push_str("_complete() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"--help -h")
+                for opt in self.options {
+                    out.push_str(" --")
+                    out.push_str(opt.long.as_str())
+                    if opt.short.len() > 0usize {
+                        out.push_str(" -")
+                        out.push_str(opt.short.as_str())
+                    }
+                }
+                out.push_str("\" -- \"$cur\") )\n}\ncomplete -F _")
+                out.push_str(cmd)
+                out.push_str("_complete ")
+                out.push_str(cmd)
+                out.push_str("\n")
+            }
+            Shell.Zsh => {
+                out.push_str("#compdef ")
+                out.push_str(cmd)
+                out.push_str("\n_arguments \\\n  '(-h --help)'{-h,--help}'[Show help]'")
+                for opt in self.options {
+                    if opt.short.len() > 0usize {
+                        out.push_str(" \\\n  '(-")
+                        out.push_str(opt.short.as_str())
+                        out.push_str(" --")
+                        out.push_str(opt.long.as_str())
+                        out.push_str(")'{-")
+                        out.push_str(opt.short.as_str())
+                        out.push_str(",--")
+                        out.push_str(opt.long.as_str())
+                        out.push_str("}'[")
+                    } else {
+                        out.push_str(" \\\n  '--")
+                        out.push_str(opt.long.as_str())
+                        out.push_str("[")
+                    }
+                    push_shell_escaped(mut out, opt.help.as_str(), true)
+                    out.push_str("]'")
+                }
+                out.push_str("\n")
+            }
+            Shell.Fish => {
+                for opt in self.options {
+                    out.push_str("complete -c ")
+                    out.push_str(cmd)
+                    out.push_str(" -l ")
+                    out.push_str(opt.long.as_str())
+                    if opt.short.len() > 0usize {
+                        out.push_str(" -s ")
+                        out.push_str(opt.short.as_str())
+                    }
+                    if !opt_is_flag(opt.kind) {
+                        out.push_str(" -r")
+                    }
+                    if opt.help.len() > 0usize {
+                        out.push_str(" -d '")
+                        push_shell_escaped(mut out, opt.help.as_str(), false)
+                        out.push_str("'")
+                    }
+                    out.push_str("\n")
+                }
+                out.push_str("complete -c ")
+                out.push_str(cmd)
+                out.push_str(" -s h -l help -d 'Show help'\n")
+            }
+        }
+        out
+    }
+}
+
 struct CliCfg {
     host: String,
     port: u32,
     verbose: bool,
 }
 
-test "cli parse_flags" {
+test "cli parse_flags and declarative CliSpec" {
     let mut defaults = CliCfg { host: String.from("localhost"), port: 8080u32, verbose: false }
     let args = ["host=example.com", "port=9090", "verbose=true"]
     let Ok(cfg) = parse_flags(args, mut defaults) else { assert false; return }
     assert cfg.host == "example.com"
     assert cfg.port == 9090u32
     assert cfg.verbose
+
+    let mut spec = CliSpec.new("demo", "Sample tool")
+    spec.add_flag("verbose", "v", "Enable verbose logs")
+    spec.add_option("port", "p", "PORT", "TCP port", "8080", OptKind.UInt, false)
+    let raw = ["-v", "--port=9001", "--", "--not-a-flag"]
+    let Ok(parsed) = spec.parse(raw) else { assert false; return }
+    assert parsed.flag("verbose")
+    assert parsed.get_u64("port") == Ok(Some(9001u64))
+    assert parsed.positionals.len() == 1usize
+    assert parsed.positionals[0usize].as_str() == "--not-a-flag"
+    assert spec.render_help().contains("--port <PORT>")
+    assert spec.render_completion(Shell.Bash).contains("complete -F _demo_complete demo")
+    assert spec.render_completion(Shell.Zsh).contains("#compdef demo")
+    assert spec.render_completion(Shell.Fish).contains("complete -c demo -l port")
 }

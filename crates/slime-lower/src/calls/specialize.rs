@@ -162,6 +162,8 @@ impl<'a> MirLowerCtx<'a> {
             owned_scopes: vec![Vec::new()],
             moved_owned: std::collections::HashSet::new(),
             conc_locals: HashMap::new(),
+            yield_stub: None,
+            yield_defers: Vec::new(),
         };
         for (i, p) in hfn.params.iter().enumerate() {
             if let Some(cb) = callbacks.iter().find(|c| c.index == i) {

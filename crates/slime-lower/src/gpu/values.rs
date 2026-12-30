@@ -82,7 +82,7 @@ impl GpuLowerer<'_> {
             b.stmts.last().map(|s| &s.kind),
             Some(HirStmtKind::Expr {
                 expr: HirExpr {
-                    kind: HirExprKind::Return(_) | HirExprKind::Break(_) | HirExprKind::Continue,
+                    kind: HirExprKind::Return(_) | HirExprKind::Break { .. } | HirExprKind::Continue { .. },
                     ..
                 },
                 ..
@@ -95,7 +95,7 @@ impl GpuLowerer<'_> {
     pub(super) fn lower_value_into(&mut self, e: &HirExpr, id: u32, ctx: &mut FnCtx, out: &mut Vec<GpuStmt>) {
         match &e.kind {
             HirExprKind::Block(b) => self.block_value(b, id, ctx, out),
-            HirExprKind::Return(_) | HirExprKind::Continue | HirExprKind::Break(_) => {
+            HirExprKind::Return(_) | HirExprKind::Continue { .. } | HirExprKind::Break { .. } => {
                 self.lower_effect(e, ctx, out)
             }
             HirExprKind::If {

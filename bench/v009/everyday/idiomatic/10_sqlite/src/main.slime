@@ -1,0 +1,56 @@
+pub fn main() uses { Db, Clock } {
+    let deadline = Clock.now_ns() + 3000000000u64
+    let mut conn = match Db.open(":memory:", deadline) {
+        Ok(c) => c,
+        Err(e) => {
+            println("open_err={e}")
+            return
+        }
+    }
+    let mut s1 = match conn.prepare("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)") {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = conn.close()
+            println("prep1_err={e}")
+            return
+        }
+    }
+    let _ = s1.exec(deadline)
+    let _ = s1.finalize()
+
+    let mut s2 = match conn.prepare("INSERT INTO items (id, name, qty) VALUES (?, ?, ?)") {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = conn.close()
+            println("prep2_err={e}")
+            return
+        }
+    }
+    let _ = s2.bind_i64(1, 1i64)
+    let _ = s2.bind_text(2, "bolt")
+    let _ = s2.bind_i64(3, 12i64)
+    let _ = s2.exec(deadline)
+    let _ = s2.finalize()
+
+    let mut s3 = match conn.prepare("SELECT id, name, qty FROM items ORDER BY id") {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = conn.close()
+            println("prep3_err={e}")
+            return
+        }
+    }
+    if let Ok(rows) = s3.query(deadline) {
+        let rc = rows.row_count()
+        for r in 0u32..rc {
+            let id = match rows.cell_i64(r, 0u32) { Ok(v) => v, Err(_) => -1i64 }
+            let name_bytes = match rows.cell_bytes(r, 1u32) { Ok(b) => b, Err(_) => Vec.new() }
+            let name = match str.from_utf8(name_bytes.as_slice()) { Ok(t) => t, Err(_) => "" }
+            let qty = match rows.cell_i64(r, 2u32) { Ok(v) => v, Err(_) => -1i64 }
+            println("{id}:{name}:{qty}")
+        }
+        let _ = rows.free()
+    }
+    let _ = s3.finalize()
+    let _ = conn.close()
+}

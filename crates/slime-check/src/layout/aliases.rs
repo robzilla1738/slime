@@ -380,10 +380,10 @@ impl Checker<'_> {
             HirExprKind::Match { arms, .. } => {
                 !arms.is_empty() && arms.iter().all(|a| self.is_static_view_expr(&a.body))
             }
-            HirExprKind::Loop(body) => {
+            HirExprKind::Loop { label, body } => {
                 let mut saw = false;
                 let mut all = true;
-                views::for_each_loop_break_block(body, &mut |value| {
+                views::for_each_loop_break_block_for(body, label.as_deref(), &mut |value| {
                     saw = true;
                     if !self.is_static_view_expr(value) {
                         all = false;
@@ -391,7 +391,7 @@ impl Checker<'_> {
                 });
                 saw && all
             }
-            HirExprKind::Break(Some(value)) => self.is_static_view_expr(value),
+            HirExprKind::Break { value: Some(value), .. } => self.is_static_view_expr(value),
             HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
                 es.iter().all(&static_elem)
             }
@@ -627,14 +627,14 @@ impl Checker<'_> {
                     self.collect_view_sources(tail, sources);
                 }
             }
-            HirExprKind::Loop(body) => {
+            HirExprKind::Loop { label, body } => {
                 let mut values = Vec::new();
-                views::for_each_loop_break_block(body, &mut |value| values.push(value));
+                views::for_each_loop_break_block_for(body, label.as_deref(), &mut |value| values.push(value));
                 for value in values {
                     self.collect_view_sources(value, sources);
                 }
             }
-            HirExprKind::Break(Some(value)) => self.collect_view_sources(value, sources),
+            HirExprKind::Break { value: Some(value), .. } => self.collect_view_sources(value, sources),
             HirExprKind::Tuple(elems) | HirExprKind::Array(elems) => {
                 for e in elems {
                     self.collect_view_sources(e, sources);

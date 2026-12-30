@@ -15,6 +15,9 @@ use slime_mir::{
 
 use super::{emit_cast, text_type, BodyCtx, LoopFrame, MirLowerCtx};
 pub(crate) mod for_loop;
+mod rev;
+pub(crate) mod yield_gen;
+mod zip;
 
 enum IterTerm<'a> {
     Fold(&'a HirExpr, &'a HirExpr),
@@ -26,28 +29,39 @@ enum IterTerm<'a> {
     Collect,
 }
 
-type YieldFn<'y, 'a> =
-    dyn FnMut(&mut MirLowerCtx<'a>, &mut BodyCtx, Operand, &Type, &Ty, BlockId, BlockId) + 'y;
+type YieldFn<'y, 'a> = dyn FnMut(
+        &mut MirLowerCtx<'a>,
+        &mut BodyCtx,
+        Operand,
+        &Type,
+        &Ty,
+        BlockId,
+        BlockId,
+        &mut Vec<LocalId>,
+    ) + 'y;
 
 impl<'a> MirLowerCtx<'a> {
     /// Lowers `for pat in iter_expr { body }` over any `Ty::Iter<T>` chain.
     pub(super) fn lower_for_iter(
         &mut self,
         bc: &mut BodyCtx,
+        label: Option<&str>,
         binders: &[(bool, HirPattern)],
         iter: &HirExpr,
         body: &HirBlock,
         span: MirSpan,
     ) -> Operand {
         let exit_bb = bc.func.add_block();
+        let mut live_drops = Vec::new();
         let ok = self.emit_iter_stream(
             bc,
             iter,
             exit_bb,
             exit_bb,
             false,
+            &mut live_drops,
             span,
-            &mut |this, bc, item_op, item_ty, _item_chk, step_bb, break_bb| {
+            &mut |this, bc, item_op, item_ty, _item_chk, step_bb, break_bb, _drops| {
                 let saved = bc.locals.clone();
                 if binders.len() == 1 {
                     let tmp = bc.value_local(item_op, item_ty.clone(), span);
@@ -58,7 +72,7 @@ impl<'a> MirLowerCtx<'a> {
                         this.bind_pattern_mir(bc, Place::local(row).field(fi as u32), fty, pat, span);
                     }
                 }
-                bc.loop_stack.push(LoopFrame::new(break_bb, step_bb, None));
+                bc.loop_stack.push(LoopFrame::new(label.map(str::to_owned), break_bb, step_bb, None));
                 let _ = this.lower_block(bc, body);
                 bc.loop_stack.pop();
                 if !bc.terminated {
@@ -198,14 +212,16 @@ impl<'a> MirLowerCtx<'a> {
         };
 
         let done_bb = bc.func.add_block();
+        let mut live_drops = Vec::new();
         let ok = self.emit_iter_stream(
             bc,
             base,
             done_bb,
             done_bb,
             borrow_non_copy,
+            &mut live_drops,
             span,
-            &mut |this, bc, cur_val, cur_ty, cur_chk, step_bb, exit_bb| {
+            &mut |this, bc, cur_val, cur_ty, cur_chk, step_bb, exit_bb, _drops| {
                 match term {
                     IterTerm::Fold(_, step_expr) => {
                         let HirExprKind::Closure { params, body: fbody, .. } = &step_expr.kind else {
@@ -213,8 +229,10 @@ impl<'a> MirLowerCtx<'a> {
                         };
                         let saved = bc.locals.clone();
                         if let Some((_, pat, _)) = params.first() {
-                            if let HirPatternKind::Binding { local, .. } = &pat.kind {
+                            if let HirPatternKind::Binding { local, subpattern: None, .. } = &pat.kind {
                                 bc.locals.insert(*local, res_ml);
+                            } else {
+                                this.bind_pattern_mir(bc, Place::local(res_ml), &out_ty, pat, span);
                             }
                         }
                         let item_ml = bc.value_local(cur_val, cur_ty.clone(), span);
@@ -222,8 +240,10 @@ impl<'a> MirLowerCtx<'a> {
                             bc.is_ref_param.insert(item_ml, true);
                         }
                         if let Some((_, pat, _)) = params.get(1) {
-                            if let HirPatternKind::Binding { local, .. } = &pat.kind {
+                            if let HirPatternKind::Binding { local, subpattern: None, .. } = &pat.kind {
                                 bc.locals.insert(*local, item_ml);
+                            } else {
+                                this.bind_pattern_mir(bc, Place::local(item_ml), cur_ty, pat, span);
                             }
                         }
                         let next_acc = this.lower_expr_coerced(bc, fbody, &out_ty, span);
@@ -257,7 +277,7 @@ impl<'a> MirLowerCtx<'a> {
                         let next_c = bc.value(
                             out_ty.clone(),
                             Rvalue::BinaryOp {
-                                op: BinOp::WrapAdd,
+                                op: BinOp::CheckedAdd,
                                 lhs: Operand::copy_local(res_ml),
                                 rhs: Operand::Const(one),
                             },
@@ -404,8 +424,10 @@ impl<'a> MirLowerCtx<'a> {
             bc.is_ref_param.insert(item_ml, true);
         }
         if let Some((_, pat, _)) = params.first() {
-            if let HirPatternKind::Binding { local, .. } = &pat.kind {
+            if let HirPatternKind::Binding { local, subpattern: None, .. } = &pat.kind {
                 bc.locals.insert(*local, item_ml);
+            } else {
+                self.bind_pattern_mir(bc, Place::local(item_ml), item_ty, pat, span);
             }
         }
         let val = self.lower_expr(bc, body);
@@ -416,10 +438,79 @@ impl<'a> MirLowerCtx<'a> {
     fn lower_u32_count(&mut self, bc: &mut BodyCtx, expr: &HirExpr, span: MirSpan) -> LocalId {
         let raw = self.lower_expr(bc, expr);
         let u32_op = match self.operand_ty(&bc.func, &raw) {
-            Type::U64 => emit_cast(bc, CastKind::U64ToU32Checked, raw, Type::U32, span),
+            Type::U64 => {
+                // Saturate counts above u32::MAX instead of trapping on W64 slices/ranges.
+                let over = bc.value(
+                    Type::Bool,
+                    Rvalue::BinaryOp {
+                        op: BinOp::Gt,
+                        lhs: raw.clone(),
+                        rhs: Operand::Const(ConstValue::U64(u64::from(u32::MAX))),
+                    },
+                    span,
+                );
+                let dst = bc.new_temp(Type::U32, span);
+                let sat_bb = bc.func.add_block();
+                let ok_bb = bc.func.add_block();
+                let join_bb = bc.func.add_block();
+                bc.fork(over, sat_bb, ok_bb, span);
+                bc.cur_block = sat_bb;
+                bc.terminated = false;
+                bc.emit(Statement::Assign {
+                    place: Place::local(dst),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::MAX))),
+                    span,
+                });
+                bc.jumps(join_bb);
+                bc.cur_block = ok_bb;
+                bc.terminated = false;
+                let trunc = emit_cast(bc, CastKind::U64ToU32Checked, raw, Type::U32, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(dst),
+                    rvalue: Rvalue::Use(trunc),
+                    span,
+                });
+                bc.jumps(join_bb);
+                bc.cur_block = join_bb;
+                bc.terminated = false;
+                return dst;
+            }
             Type::I64 => {
                 let u = emit_cast(bc, CastKind::I64ToU64Checked, raw, Type::U64, span);
-                emit_cast(bc, CastKind::U64ToU32Checked, u, Type::U32, span)
+                let over = bc.value(
+                    Type::Bool,
+                    Rvalue::BinaryOp {
+                        op: BinOp::Gt,
+                        lhs: u.clone(),
+                        rhs: Operand::Const(ConstValue::U64(u64::from(u32::MAX))),
+                    },
+                    span,
+                );
+                let dst = bc.new_temp(Type::U32, span);
+                let sat_bb = bc.func.add_block();
+                let ok_bb = bc.func.add_block();
+                let join_bb = bc.func.add_block();
+                bc.fork(over, sat_bb, ok_bb, span);
+                bc.cur_block = sat_bb;
+                bc.terminated = false;
+                bc.emit(Statement::Assign {
+                    place: Place::local(dst),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::MAX))),
+                    span,
+                });
+                bc.jumps(join_bb);
+                bc.cur_block = ok_bb;
+                bc.terminated = false;
+                let trunc = emit_cast(bc, CastKind::U64ToU32Checked, u, Type::U32, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(dst),
+                    rvalue: Rvalue::Use(trunc),
+                    span,
+                });
+                bc.jumps(join_bb);
+                bc.cur_block = join_bb;
+                bc.terminated = false;
+                return dst;
             }
             Type::I32 => emit_cast(bc, CastKind::I32ToU32Checked, raw, Type::U32, span),
             _ => raw,
@@ -508,6 +599,8 @@ impl<'a> MirLowerCtx<'a> {
         reversed: bool,
         borrow_non_copy: bool,
         stage_exit_bb: BlockId,
+        outer_exit_bb: BlockId,
+        live_drops: &mut Vec<LocalId>,
         span: MirSpan,
         yield_item: &mut YieldFn<'_, 'a>,
     ) {
@@ -533,7 +626,7 @@ impl<'a> MirLowerCtx<'a> {
             let max_i = bc.value(
                 Type::U32,
                 Rvalue::BinaryOp {
-                    op: BinOp::CheckedSub,
+                    op: BinOp::WrapSub,
                     lhs: Operand::copy_local(len_ml),
                     rhs: Operand::Const(ConstValue::U32(1)),
                 },
@@ -542,7 +635,7 @@ impl<'a> MirLowerCtx<'a> {
             bc.value(
                 Type::U32,
                 Rvalue::BinaryOp {
-                    op: BinOp::CheckedSub,
+                    op: BinOp::WrapSub,
                     lhs: max_i,
                     rhs: Operand::copy_local(i_ml),
                 },
@@ -570,7 +663,7 @@ impl<'a> MirLowerCtx<'a> {
         } else {
             (self.clone_place(bc, elem_place, elem_ty, span), elem_ty.clone())
         };
-        yield_item(self, bc, val, &yield_ty, elem_chk, step, stage_exit_bb);
+        yield_item(self, bc, val, &yield_ty, elem_chk, step, outer_exit_bb, live_drops);
         bc.cur_block = step;
         let next_i = bc.value(
             Type::U32,
@@ -598,6 +691,7 @@ impl<'a> MirLowerCtx<'a> {
         stage_exit_bb: BlockId,
         outer_exit_bb: BlockId,
         borrow_non_copy: bool,
+        live_drops: &mut Vec<LocalId>,
         span: MirSpan,
         yield_item: &mut YieldFn<'_, 'a>,
     ) -> bool {
@@ -618,31 +712,25 @@ impl<'a> MirLowerCtx<'a> {
                     false,
                     borrow_non_copy,
                     stage_exit_bb,
+                    outer_exit_bb,
+                    live_drops,
                     span,
                     yield_item,
                 );
                 true
             }
             "rev" if args.is_empty() => {
-                if let HirExprKind::MethodCall { base: src, method: m, args: a, .. } = &base.kind {
-                    if m == "iter" && a.is_empty() {
-                        let Some((storage, len_op, elem_ty, elem_chk)) = self.iter_seq_source(bc, src, span) else {
-                            return false;
-                        };
-                        self.emit_direct_seq_loop(
-                            bc,
-                            storage,
-                            len_op,
-                            &elem_ty,
-                            &elem_chk,
-                            true,
-                            borrow_non_copy,
-                            stage_exit_bb,
-                            span,
-                            yield_item,
-                        );
-                        return true;
-                    }
+                if self.try_emit_rev_stream(
+                    bc,
+                    base,
+                    stage_exit_bb,
+                    outer_exit_bb,
+                    borrow_non_copy,
+                    live_drops,
+                    span,
+                    yield_item,
+                ) {
+                    return true;
                 }
                 let Some((buf, len, elem_ty, elem_chk)) =
                     self.collect_iter_to_buf(bc, base, outer_exit_bb, span)
@@ -650,6 +738,9 @@ impl<'a> MirLowerCtx<'a> {
                     return false;
                 };
                 let view = self.buffer_view(bc, Place::local(buf), false, span);
+                let rev_done = bc.func.add_block();
+                let rev_early = bc.func.add_block();
+                live_drops.push(buf);
                 self.emit_direct_seq_loop(
                     bc,
                     view,
@@ -658,10 +749,21 @@ impl<'a> MirLowerCtx<'a> {
                     &elem_chk,
                     true,
                     borrow_non_copy,
-                    stage_exit_bb,
+                    rev_done,
+                    rev_early,
+                    live_drops,
                     span,
                     yield_item,
                 );
+                live_drops.pop();
+                bc.cur_block = rev_early;
+                bc.terminated = false;
+                bc.emit(Statement::Drop { place: Place::local(buf), span });
+                bc.jumps(outer_exit_bb);
+                bc.cur_block = rev_done;
+                bc.terminated = false;
+                bc.emit(Statement::Drop { place: Place::local(buf), span });
+                bc.jumps(stage_exit_bb);
                 true
             }
             "filter" if args.len() == 1 => {
@@ -672,9 +774,10 @@ impl<'a> MirLowerCtx<'a> {
                     stage_exit_bb,
                     outer_exit_bb,
                     borrow_non_copy,
+                    live_drops,
                     span,
-                    &mut |this, bc, val, ty, chk, step_bb, exit_bb| {
-                        let (pred_arg, forward) = if matches!(ty, Type::Ref { .. }) {
+                    &mut |this, bc, val, ty, chk, step_bb, exit_bb, drops| {
+                        let (pred_arg, forward) = if matches!(ty, Type::Ref { .. }) || this.module.is_type_copy(ty) {
                             (val.clone(), val)
                         } else {
                             let val_ml = bc.value_local(val, ty.clone(), span);
@@ -687,7 +790,7 @@ impl<'a> MirLowerCtx<'a> {
                         let pass_bb = bc.func.add_block();
                         bc.fork(keep, pass_bb, step_bb, span);
                         bc.cur_block = pass_bb;
-                        yield_item(this, bc, forward, ty, chk, step_bb, exit_bb);
+                        yield_item(this, bc, forward, ty, chk, step_bb, exit_bb, drops);
                     },
                 )
             }
@@ -703,13 +806,14 @@ impl<'a> MirLowerCtx<'a> {
                     stage_exit_bb,
                     outer_exit_bb,
                     borrow_non_copy,
+                    live_drops,
                     span,
-                    &mut |this, bc, val, ty, _chk, step_bb, exit_bb| {
+                    &mut |this, bc, val, ty, _chk, step_bb, exit_bb, drops| {
                         let Some(mapped) = this.eval_iter_closure(bc, mapper, val, ty, span) else {
                             return;
                         };
                         let mapped_ty = this.operand_ty(&bc.func, &mapped);
-                        yield_item(this, bc, mapped, &mapped_ty, &out_elem_chk, step_bb, exit_bb);
+                        yield_item(this, bc, mapped, &mapped_ty, &out_elem_chk, step_bb, exit_bb, drops);
                     },
                 )
             }
@@ -735,8 +839,9 @@ impl<'a> MirLowerCtx<'a> {
                     stage_exit_bb,
                     outer_exit_bb,
                     false,
+                    live_drops,
                     span,
-                    &mut |this, bc, val, ty, chk, step_bb, exit_bb| {
+                    &mut |this, bc, val, ty, chk, step_bb, exit_bb, drops| {
                         let cur_idx = bc.value(idx_ty.clone(), Rvalue::Use(Operand::copy_local(counter)), span);
                         let next_idx = bc.value(
                             idx_ty.clone(),
@@ -764,7 +869,7 @@ impl<'a> MirLowerCtx<'a> {
                             span,
                         });
                         let pair_op = this.read_place_op(&bc.func, Place::local(pair));
-                        yield_item(this, bc, pair_op, &pair_ty, &pair_chk, step_bb, exit_bb);
+                        yield_item(this, bc, pair_op, &pair_ty, &pair_chk, step_bb, exit_bb, drops);
                     },
                 )
             }
@@ -776,8 +881,9 @@ impl<'a> MirLowerCtx<'a> {
                     stage_exit_bb,
                     outer_exit_bb,
                     borrow_non_copy,
+                    live_drops,
                     span,
-                    &mut |this, bc, val, ty, chk, step_bb, exit_bb| {
+                    &mut |this, bc, val, ty, chk, step_bb, exit_bb, drops| {
                         let skipping = bc.value(
                             Type::Bool,
                             Rvalue::BinaryOp {
@@ -807,20 +913,22 @@ impl<'a> MirLowerCtx<'a> {
                         });
                         bc.jumps(step_bb);
                         bc.cur_block = pass_bb;
-                        yield_item(this, bc, val, ty, chk, step_bb, exit_bb);
+                        yield_item(this, bc, val, ty, chk, step_bb, exit_bb, drops);
                     },
                 )
             }
             "take" if args.len() == 1 => {
                 let rem = self.lower_u32_count(bc, &args[0].value, span);
+                let drop_depth = live_drops.len();
                 self.emit_iter_stream(
                     bc,
                     base,
                     stage_exit_bb,
                     outer_exit_bb,
                     borrow_non_copy,
+                    live_drops,
                     span,
-                    &mut |this, bc, val, ty, chk, step_bb, exit_bb| {
+                    &mut |this, bc, val, ty, chk, step_bb, exit_bb, drops| {
                         let has_more = bc.value(
                             Type::Bool,
                             Rvalue::BinaryOp {
@@ -831,7 +939,17 @@ impl<'a> MirLowerCtx<'a> {
                             span,
                         );
                         let pass_bb = bc.func.add_block();
-                        bc.fork(has_more, pass_bb, exit_bb, span);
+                        if drops.len() > drop_depth {
+                            let stop_bb = bc.func.add_block();
+                            bc.fork(has_more, pass_bb, stop_bb, span);
+                            bc.cur_block = stop_bb;
+                            for &buf in drops[drop_depth..].iter().rev() {
+                                bc.emit(Statement::Drop { place: Place::local(buf), span });
+                            }
+                            bc.jumps(stage_exit_bb);
+                        } else {
+                            bc.fork(has_more, pass_bb, stage_exit_bb, span);
+                        }
                         bc.cur_block = pass_bb;
                         let next_rem = bc.value(
                             Type::U32,
@@ -847,13 +965,13 @@ impl<'a> MirLowerCtx<'a> {
                             rvalue: Rvalue::Use(next_rem),
                             span,
                         });
-                        yield_item(this, bc, val, ty, chk, step_bb, exit_bb);
+                        yield_item(this, bc, val, ty, chk, step_bb, exit_bb, drops);
                     },
                 )
             }
             "chain" if args.len() == 1 => {
                 let second_bb = bc.func.add_block();
-                if !self.emit_iter_stream(bc, base, second_bb, outer_exit_bb, borrow_non_copy, span, yield_item) {
+                if !self.emit_iter_stream(bc, base, second_bb, outer_exit_bb, borrow_non_copy, live_drops, span, yield_item) {
                     return false;
                 }
                 bc.cur_block = second_bb;
@@ -864,47 +982,106 @@ impl<'a> MirLowerCtx<'a> {
                     stage_exit_bb,
                     outer_exit_bb,
                     borrow_non_copy,
+                    live_drops,
                     span,
                     yield_item,
                 )
             }
             "zip" if args.len() == 1 => {
-                let (sa, len_a, ty_a, chk_a, tmp_a) = match &base.kind {
-                    HirExprKind::MethodCall { base: src_a, method: ma, args: aa, .. }
-                        if ma == "iter" && aa.is_empty() =>
-                    {
-                        let Some((s, l, t, c)) = self.iter_seq_source(bc, src_a, span) else {
-                            return false;
-                        };
-                        (s, l, t, c, None)
-                    }
-                    _ => {
-                        let Some((buf, l, t, c)) = self.collect_iter_to_buf(bc, base, outer_exit_bb, span) else {
-                            return false;
-                        };
-                        let v = self.buffer_view(bc, Place::local(buf), false, span);
-                        (v, l, t, c, Some(buf))
-                    }
+                let (fast_a, fast_b) = (
+                    match &base.kind {
+                        HirExprKind::MethodCall { base: src_a, method: ma, args: aa, .. }
+                            if ma == "iter" && aa.is_empty() =>
+                        {
+                            self.iter_seq_source(bc, src_a, span)
+                        }
+                        _ => None,
+                    },
+                    match &args[0].value.kind {
+                        HirExprKind::MethodCall { base: src_b, method: mb, args: ab, .. }
+                            if mb == "iter" && ab.is_empty() =>
+                        {
+                            self.iter_seq_source(bc, src_b, span)
+                        }
+                        _ => None,
+                    },
+                );
+                if let (Some((sa, len_a, ty_a, chk_a)), Some((sb, len_b, ty_b, chk_b))) = (fast_a, fast_b) {
+                    let a_lt_b = bc.value(
+                        Type::Bool,
+                        Rvalue::BinaryOp { op: BinOp::Lt, lhs: len_a.clone(), rhs: len_b.clone() },
+                        span,
+                    );
+                    let min_len = bc.select_operand(Type::U32, a_lt_b, span, |_| len_a, |_| len_b);
+                    let i_ml = bc.value_local(Operand::Const(ConstValue::U32(0)), Type::U32, span);
+                    let head = bc.func.add_block();
+                    let body = bc.func.add_block();
+                    let step = bc.func.add_block();
+                    bc.jumps(head);
+                    bc.cur_block = head;
+                    let cond = bc.value(
+                        Type::Bool,
+                        Rvalue::BinaryOp {
+                            op: BinOp::Lt,
+                            lhs: Operand::copy_local(i_ml),
+                            rhs: min_len,
+                        },
+                        span,
+                    );
+                    bc.fork(cond, body, stage_exit_bb, span);
+                    bc.cur_block = body;
+                    let va = self.clone_place(bc, Place::local(sa).index(i_ml), &ty_a, span);
+                    let vb = self.clone_place(bc, Place::local(sb).index(i_ml), &ty_b, span);
+                    let pair_ty = Type::Tuple(vec![ty_a, ty_b]);
+                    let pair_chk = Ty::Tuple(vec![chk_a, chk_b]);
+                    let pair = bc.new_temp(pair_ty.clone(), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(pair),
+                        rvalue: Rvalue::Aggregate { kind: AggregateKind::Tuple, operands: vec![va, vb] },
+                        span,
+                    });
+                    let pair_op = self.read_place_op(&bc.func, Place::local(pair));
+                    yield_item(self, bc, pair_op, &pair_ty, &pair_chk, step, outer_exit_bb, live_drops);
+                    bc.cur_block = step;
+                    let next_i = bc.value(
+                        Type::U32,
+                        Rvalue::BinaryOp {
+                            op: BinOp::CheckedAdd,
+                            lhs: Operand::copy_local(i_ml),
+                            rhs: Operand::Const(ConstValue::U32(1)),
+                        },
+                        span,
+                    );
+                    bc.emit(Statement::Assign {
+                        place: Place::local(i_ml),
+                        rvalue: Rvalue::Use(next_i),
+                        span,
+                    });
+                    bc.jumps(head);
+                    return true;
+                }
+                if self.emit_fused_pull_zip(
+                    bc,
+                    base,
+                    &args[0].value,
+                    stage_exit_bb,
+                    outer_exit_bb,
+                    live_drops,
+                    span,
+                    yield_item,
+                ) {
+                    return true;
+                }
+                let Some((buf_a, len_a, ty_a, chk_a)) = self.collect_iter_to_buf(bc, base, outer_exit_bb, span) else {
+                    return false;
                 };
-                let (sb, len_b, ty_b, chk_b, tmp_b) = match &args[0].value.kind {
-                    HirExprKind::MethodCall { base: src_b, method: mb, args: ab, .. }
-                        if mb == "iter" && ab.is_empty() =>
-                    {
-                        let Some((s, l, t, c)) = self.iter_seq_source(bc, src_b, span) else {
-                            return false;
-                        };
-                        (s, l, t, c, None)
-                    }
-                    _ => {
-                        let Some((buf, l, t, c)) =
-                            self.collect_iter_to_buf(bc, &args[0].value, outer_exit_bb, span)
-                        else {
-                            return false;
-                        };
-                        let v = self.buffer_view(bc, Place::local(buf), false, span);
-                        (v, l, t, c, Some(buf))
-                    }
+                let sa = self.buffer_view(bc, Place::local(buf_a), false, span);
+                let Some((buf_b, len_b, ty_b, chk_b)) =
+                    self.collect_iter_to_buf(bc, &args[0].value, outer_exit_bb, span)
+                else {
+                    return false;
                 };
+                let sb = self.buffer_view(bc, Place::local(buf_b), false, span);
                 let a_lt_b = bc.value(
                     Type::Bool,
                     Rvalue::BinaryOp { op: BinOp::Lt, lhs: len_a.clone(), rhs: len_b.clone() },
@@ -915,8 +1092,8 @@ impl<'a> MirLowerCtx<'a> {
                 let head = bc.func.add_block();
                 let body = bc.func.add_block();
                 let step = bc.func.add_block();
-                let needs_drop = tmp_a.is_some() || tmp_b.is_some();
-                let zip_done = if needs_drop { bc.func.add_block() } else { stage_exit_bb };
+                let zip_done = bc.func.add_block();
+                let zip_early = bc.func.add_block();
                 bc.jumps(head);
                 bc.cur_block = head;
                 let cond = bc.value(
@@ -941,7 +1118,11 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
                 let pair_op = self.read_place_op(&bc.func, Place::local(pair));
-                yield_item(self, bc, pair_op, &pair_ty, &pair_chk, step, zip_done);
+                live_drops.push(buf_a);
+                live_drops.push(buf_b);
+                yield_item(self, bc, pair_op, &pair_ty, &pair_chk, step, zip_early, live_drops);
+                live_drops.pop();
+                live_drops.pop();
                 bc.cur_block = step;
                 let next_i = bc.value(
                     Type::U32,
@@ -958,14 +1139,16 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
                 bc.jumps(head);
-                if needs_drop {
-                    bc.cur_block = zip_done;
-                    bc.terminated = false;
-                    for buf in [tmp_a, tmp_b].into_iter().flatten() {
-                        bc.emit(Statement::Drop { place: Place::local(buf), span });
-                    }
-                    bc.jumps(stage_exit_bb);
-                }
+                bc.cur_block = zip_early;
+                bc.terminated = false;
+                bc.emit(Statement::Drop { place: Place::local(buf_a), span });
+                bc.emit(Statement::Drop { place: Place::local(buf_b), span });
+                bc.jumps(outer_exit_bb);
+                bc.cur_block = zip_done;
+                bc.terminated = false;
+                bc.emit(Statement::Drop { place: Place::local(buf_a), span });
+                bc.emit(Statement::Drop { place: Place::local(buf_b), span });
+                bc.jumps(stage_exit_bb);
                 true
             }
             "flat_map" if args.len() == 1 => {
@@ -992,8 +1175,9 @@ impl<'a> MirLowerCtx<'a> {
                     stage_exit_bb,
                     outer_exit_bb,
                     borrow_non_copy,
+                    live_drops,
                     span,
-                    &mut |this, bc, val, ty, _chk, outer_step_bb, outer_item_exit| {
+                    &mut |this, bc, val, ty, _chk, outer_step_bb, outer_item_exit, drops| {
                         let Some(sub_op) = this.eval_iter_closure(bc, mapper, val, ty, span) else {
                             return;
                         };
@@ -1024,6 +1208,7 @@ impl<'a> MirLowerCtx<'a> {
                                     &inner_elem_chk,
                                     outer_step_bb,
                                     outer_item_exit,
+                                    drops,
                                 );
                             }
                             Ty::VecList(_) | Ty::Array(..) | Ty::Slice(_) => {
@@ -1062,9 +1247,13 @@ impl<'a> MirLowerCtx<'a> {
                                                    it: &Type,
                                                    ic: &Ty,
                                                    istep: BlockId,
-                                                   _iexit: BlockId| {
-                                    yield_item(this, bc, iv, it, ic, istep, inner_early);
+                                                   _iexit: BlockId,
+                                                   idrops: &mut Vec<LocalId>| {
+                                    yield_item(this, bc, iv, it, ic, istep, inner_early, idrops);
                                 };
+                                if needs_drop {
+                                    drops.push(sub_ml);
+                                }
                                 this.emit_direct_seq_loop(
                                     bc,
                                     storage,
@@ -1074,9 +1263,14 @@ impl<'a> MirLowerCtx<'a> {
                                     false,
                                     borrow_non_copy,
                                     inner_done,
+                                    inner_early,
+                                    drops,
                                     span,
                                     &mut wrapped,
                                 );
+                                if needs_drop {
+                                    drops.pop();
+                                }
                                 if needs_drop {
                                     bc.cur_block = inner_early;
                                     bc.terminated = false;
@@ -1122,14 +1316,16 @@ impl<'a> MirLowerCtx<'a> {
             span,
         });
         let collected_bb = bc.func.add_block();
+        let mut inner_drops = Vec::new();
         let ok = self.emit_iter_stream(
             bc,
             expr,
             collected_bb,
             outer_exit_bb,
             false,
+            &mut inner_drops,
             span,
-            &mut |_this, bc, val, _ty, _chk, step_bb, _exit_bb| {
+            &mut |_this, bc, val, _ty, _chk, step_bb, _exit_bb, _drops| {
                 let _ = bc.value(
                     Type::Handle(tid),
                     Rvalue::TableInsert { table: Place::local(buf), value: val },

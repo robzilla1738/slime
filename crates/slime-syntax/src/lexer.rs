@@ -781,6 +781,23 @@ impl<'a> Lexer<'a> {
 
     fn scan_char(&mut self, start: usize) -> TokenKind {
         let _ = self.bump(); // opening '\''
+        if let Some(ch) = self.peek() {
+            if is_ident_start(ch) {
+                let mut end = self.pos + ch.len_utf8();
+                for c in self.source[end..].chars() {
+                    if is_ident_continue(c) {
+                        end += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if !self.source[end..].starts_with('\'') {
+                    let name = self.source[self.pos..end].to_owned();
+                    self.pos = end;
+                    return TokenKind::Label(name);
+                }
+            }
+        }
         let value = match self.bump() {
             Some('\\') => self.scan_escape(start).unwrap_or('\0'),
             Some('\'') | None => {
@@ -1046,5 +1063,18 @@ mod tests {
             let res = lex(FileId(0), bad);
             assert!(res.diagnostics.has_errors(), "expected error for: {bad}");
         }
+    }
+
+    #[test]
+    fn lexes_loop_labels_without_breaking_char_literals() {
+        let (k, errs) = kinds("'outer: for i in 0..3 { break 'outer } 'a");
+        assert_eq!(errs, 0);
+        assert_eq!(k[0], TokenKind::Label("outer".into()));
+        assert_eq!(k[1], TokenKind::Colon);
+        assert_eq!(k[10], TokenKind::Label("outer".into()));
+        assert_eq!(k[12], TokenKind::Label("a".into()));
+        let (kc, ec) = kinds("'a' '\\n' '\\''");
+        assert_eq!(ec, 0);
+        assert_eq!(kc, vec![TokenKind::Char('a'), TokenKind::Char('\n'), TokenKind::Char('\'')]);
     }
 }

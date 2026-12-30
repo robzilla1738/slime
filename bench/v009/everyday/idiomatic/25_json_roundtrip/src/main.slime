@@ -1,0 +1,35 @@
+use std.serde.{json_encode_struct, json_decode_struct}
+
+struct AppConfig {
+    name: String,
+    port: u32,
+    retries: i32,
+    enabled: bool,
+}
+
+pub fn main() {
+    let cfg = AppConfig {
+        name: String.from("worker"),
+        port: 8080u32,
+        retries: 3,
+        enabled: true,
+    }
+    let encoded = json_encode_struct(cfg)
+    let mut decoded = AppConfig {
+        name: String.new(),
+        port: 0u32,
+        retries: 0,
+        enabled: false,
+    }
+    match json_decode_struct(encoded.as_str(), mut decoded) {
+        Ok(_) => {
+            println("json={encoded}")
+            let ok = decoded.name == cfg.name
+                && decoded.port == cfg.port
+                && decoded.retries == cfg.retries
+                && decoded.enabled == cfg.enabled
+            println("match={ok}")
+        }
+        Err(e) => println("err={e}"),
+    }
+}

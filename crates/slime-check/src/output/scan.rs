@@ -442,7 +442,7 @@ impl<'a> HirContractScan<'a> {
     ) {
         const ALLOC_METHODS: &[&str] = &[
             "push", "push_str", "insert", "reserve", "clone", "to_string", "collect",
-            "extend", "sort", "sort_by", "format", "into_bytes", "concat",
+            "extend", "sort", "sort_by", "sort_by_key", "format", "into_bytes", "concat",
             "bounded", "rendezvous",
         ];
         const SUSPEND_METHODS: &[&str] = &[
@@ -689,7 +689,7 @@ impl<'a> HirContractScan<'a> {
                 let mutates = matches!(
                     method.as_str(),
                     "push" | "push_str" | "insert" | "reserve" | "pop" | "remove"
-                        | "clear" | "set" | "sort" | "sort_by" | "swap" | "extend" | "retain"
+                        | "clear" | "set" | "sort" | "sort_by" | "sort_by_key" | "swap" | "extend" | "retain"
                 );
                 let receiver_int = matches!(
                     self.check.expr_types.get(&base.id),
@@ -784,6 +784,7 @@ impl<'a> HirContractScan<'a> {
                 binders,
                 iter,
                 body,
+                ..
             } => {
                 self.expr(iter, AccessMode::Read);
                 for (_, pattern) in binders {
@@ -791,17 +792,18 @@ impl<'a> HirContractScan<'a> {
                 }
                 self.block(body);
             }
-            HirExprKind::While { cond, body } => {
+            HirExprKind::While { cond, body, .. } => {
                 self.expr(cond, AccessMode::Read);
                 self.block(body);
             }
-            HirExprKind::Loop(body) => self.block(body),
-            HirExprKind::Break(value) => {
+            HirExprKind::Loop { body, .. } => self.block(body),
+            HirExprKind::Break { value, .. } => {
                 if let Some(value) = value {
                     self.expr(value, AccessMode::Read);
                 }
             }
-            HirExprKind::Continue => {}
+            HirExprKind::Continue { .. } => {}
+            HirExprKind::Yield(value) => self.expr(value, AccessMode::Read),
             HirExprKind::Return(value) => {
                 if let Some(value) = value {
                     let non_copy = self

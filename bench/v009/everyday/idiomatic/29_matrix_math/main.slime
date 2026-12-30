@@ -1,0 +1,43 @@
+fn mat_mul(a: [i32; 9], b: [i32; 9]) -> [i32; 9] {
+    let mut out = [0; 9]
+    for r in 0usize..3usize {
+        for c in 0usize..3usize {
+            let mut sum = 0
+            for k in 0usize..3usize {
+                sum += a[r * 3usize + k] * b[k * 3usize + c]
+            }
+            out[r * 3usize + c] = sum
+        }
+    }
+    out
+}
+
+fn mat_transpose(a: [i32; 9]) -> [i32; 9] {
+    let mut out = [0; 9]
+    for r in 0usize..3usize {
+        for c in 0usize..3usize {
+            out[c * 3usize + r] = a[r * 3usize + c]
+        }
+    }
+    out
+}
+
+fn mat_det(m: [i32; 9]) -> i32 {
+    m[0usize] * (m[4usize] * m[8usize] - m[5usize] * m[7usize])
+        - m[1usize] * (m[3usize] * m[8usize] - m[5usize] * m[6usize])
+        + m[2usize] * (m[3usize] * m[7usize] - m[4usize] * m[6usize])
+}
+
+pub fn main() {
+    let a = [1, 2, 3, 0, 1, 4, 5, 6, 0]
+    let b = [2, 0, 1, 1, 3, 0, 0, 2, 4]
+    let c = mat_mul(a, b)
+    let t = mat_transpose(a)
+    println(mat_det(a))
+    println(mat_det(b))
+    println(mat_det(c))
+    println(c[0usize])
+    println(c[4usize])
+    println(c[8usize])
+    println(t[3usize])
+}

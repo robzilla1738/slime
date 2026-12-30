@@ -1,0 +1,263 @@
+//! Layer 2 portable terminal color/style formatting, `NO_COLOR` detection,
+//! ANSI stripping, and CSI keyboard input decoding.
+
+@copy
+pub enum AnsiColor {
+    Default,
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+    BrightBlack,
+    BrightRed,
+    BrightGreen,
+    BrightYellow,
+    BrightBlue,
+    BrightMagenta,
+    BrightCyan,
+    BrightWhite,
+    Ansi256(u8),
+    Rgb(u8, u8, u8),
+}
+
+@copy
+pub struct TermStyle {
+    pub fg: AnsiColor,
+    pub bg: AnsiColor,
+    pub bold: bool,
+    pub dim: bool,
+    pub underline: bool,
+}
+
+@copy
+pub enum KeyEvent {
+    Char(u8),
+    Enter,
+    Tab,
+    Backspace,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    Delete,
+    Ctrl(u8),
+    Alt(u8),
+    Incomplete,
+    Unknown,
+}
+
+impl TermStyle {
+    @no_alloc
+    pub fn plain() -> TermStyle {
+        TermStyle {
+            fg: AnsiColor.Default,
+            bg: AnsiColor.Default,
+            bold: false,
+            dim: false,
+            underline: false,
+        }
+    }
+
+    @no_alloc
+    pub fn fg(color: AnsiColor) -> TermStyle {
+        TermStyle {
+            fg: color,
+            bg: AnsiColor.Default,
+            bold: false,
+            dim: false,
+            underline: false,
+        }
+    }
+}
+
+/// Respects `NO_COLOR` (any non-empty value), `TERM=dumb`, and non-TTY output.
+@no_alloc
+pub fn should_color(no_color: Option<str>, term: Option<str>, is_tty: bool) -> bool {
+    if !is_tty {
+        return false
+    }
+    if let Some(nc) = no_color {
+        if nc.len() > 0usize {
+            return false
+        }
+    }
+    if let Some(t) = term {
+        if t == "dumb" {
+            return false
+        }
+    }
+    true
+}
+
+fn push_u32_dec(mut out: String, val: u32) {
+    if val == 0u32 {
+        let _ = out.push_scalar(48u32)
+        return
+    }
+    let mut buf: [u8; 10] = [0u8; 10]
+    let mut len = 0usize
+    let mut n = val
+    while n > 0u32 {
+        buf[len] = (48u32 + (n % 10u32)).to_u8()
+        n /= 10u32
+        len += 1usize
+    }
+    while len > 0usize {
+        len -= 1usize
+        let _ = out.push_scalar(buf[len].to_u32())
+    }
+}
+
+fn push_sgr_color(mut out: String, color: AnsiColor, is_bg: bool) {
+    let base = if is_bg { 40u32 } else { 30u32 }
+    let bright = if is_bg { 100u32 } else { 90u32 }
+    match color {
+        AnsiColor.Default => {}
+        AnsiColor.Black => { out.push_str(";"); push_u32_dec(mut out, base) }
+        AnsiColor.Red => { out.push_str(";"); push_u32_dec(mut out, base + 1u32) }
+        AnsiColor.Green => { out.push_str(";"); push_u32_dec(mut out, base + 2u32) }
+        AnsiColor.Yellow => { out.push_str(";"); push_u32_dec(mut out, base + 3u32) }
+        AnsiColor.Blue => { out.push_str(";"); push_u32_dec(mut out, base + 4u32) }
+        AnsiColor.Magenta => { out.push_str(";"); push_u32_dec(mut out, base + 5u32) }
+        AnsiColor.Cyan => { out.push_str(";"); push_u32_dec(mut out, base + 6u32) }
+        AnsiColor.White => { out.push_str(";"); push_u32_dec(mut out, base + 7u32) }
+        AnsiColor.BrightBlack => { out.push_str(";"); push_u32_dec(mut out, bright) }
+        AnsiColor.BrightRed => { out.push_str(";"); push_u32_dec(mut out, bright + 1u32) }
+        AnsiColor.BrightGreen => { out.push_str(";"); push_u32_dec(mut out, bright + 2u32) }
+        AnsiColor.BrightYellow => { out.push_str(";"); push_u32_dec(mut out, bright + 3u32) }
+        AnsiColor.BrightBlue => { out.push_str(";"); push_u32_dec(mut out, bright + 4u32) }
+        AnsiColor.BrightMagenta => { out.push_str(";"); push_u32_dec(mut out, bright + 5u32) }
+        AnsiColor.BrightCyan => { out.push_str(";"); push_u32_dec(mut out, bright + 6u32) }
+        AnsiColor.BrightWhite => { out.push_str(";"); push_u32_dec(mut out, bright + 7u32) }
+        AnsiColor.Ansi256(n) => {
+            out.push_str(if is_bg { ";48;5;" } else { ";38;5;" })
+            push_u32_dec(mut out, n.to_u32())
+        }
+        AnsiColor.Rgb(r, g, b) => {
+            out.push_str(if is_bg { ";48;2;" } else { ";38;2;" })
+            push_u32_dec(mut out, r.to_u32())
+            out.push_str(";")
+            push_u32_dec(mut out, g.to_u32())
+            out.push_str(";")
+            push_u32_dec(mut out, b.to_u32())
+        }
+    }
+}
+
+pub fn style_text(text: str, style: TermStyle, enabled: bool) -> String {
+    if !enabled {
+        return String.from(text)
+    }
+    let mut out = String.new()
+    let _ = out.push_scalar(27u32)
+    out.push_str("[0")
+    if style.bold { out.push_str(";1") }
+    if style.dim { out.push_str(";2") }
+    if style.underline { out.push_str(";4") }
+    push_sgr_color(mut out, style.fg, false)
+    push_sgr_color(mut out, style.bg, true)
+    out.push_str("m")
+    out.push_str(text)
+    let _ = out.push_scalar(27u32)
+    out.push_str("[0m")
+    out
+}
+
+pub fn strip_ansi(text: str) -> String {
+    let b = text.as_bytes()
+    let n = b.len()
+    let mut out = String.with_capacity(n)
+    let mut i = 0usize
+    while i < n {
+        if b[i] == 27u8 && i + 1usize < n && b[i + 1usize] == 91u8 {
+            i += 2usize
+            while i < n && !(b[i] >= 64u8 && b[i] <= 126u8) {
+                i += 1usize
+            }
+            if i < n {
+                i += 1usize
+            }
+        } else if b[i] < 128u8 {
+            let _ = out.push_scalar(b[i].to_u32())
+            i += 1usize
+        } else {
+            let mut end = i + 1usize
+            while end < n && (b[end] & 0xc0u8) == 0x80u8 {
+                end += 1usize
+            }
+            out.push_str(text[i..end])
+            i = end
+        }
+    }
+    out
+}
+
+/// Decodes one keyboard event from `input`, returning `(event, bytes_consumed)`.
+@no_alloc
+pub fn parse_key_event(input: [u8]) -> (KeyEvent, usize) {
+    let n = input.len()
+    if n == 0usize {
+        return (KeyEvent.Incomplete, 0usize)
+    }
+    let b0 = input[0usize]
+    if b0 == 13u8 || b0 == 10u8 { return (KeyEvent.Enter, 1usize) }
+    if b0 == 9u8 { return (KeyEvent.Tab, 1usize) }
+    if b0 == 127u8 || b0 == 8u8 { return (KeyEvent.Backspace, 1usize) }
+    if b0 >= 1u8 && b0 <= 26u8 {
+        return (KeyEvent.Ctrl((b0 + 96u8)), 1usize)
+    }
+    if b0 == 27u8 {
+        if n == 1usize {
+            return (KeyEvent.Escape, 1usize)
+        }
+        let b1 = input[1usize]
+        if b1 == 91u8 {
+            let mut i = 2usize
+            while i < n && input[i] >= 0x20u8 && input[i] <= 0x3fu8 {
+                i += 1usize
+            }
+            if i >= n {
+                return (KeyEvent.Incomplete, 0usize)
+            }
+            let fin = input[i]
+            if !(fin >= 0x40u8 && fin <= 0x7eu8) {
+                return (KeyEvent.Unknown, i + 1usize)
+            }
+            let consumed = i + 1usize
+            if consumed == 3usize {
+                if fin == 65u8 { return (KeyEvent.Up, 3usize) }
+                if fin == 66u8 { return (KeyEvent.Down, 3usize) }
+                if fin == 67u8 { return (KeyEvent.Right, 3usize) }
+                if fin == 68u8 { return (KeyEvent.Left, 3usize) }
+                if fin == 72u8 { return (KeyEvent.Home, 3usize) }
+                if fin == 70u8 { return (KeyEvent.End, 3usize) }
+            } else if consumed == 4usize && input[2usize] == 51u8 && fin == 126u8 {
+                return (KeyEvent.Delete, 4usize)
+            }
+            return (KeyEvent.Unknown, consumed)
+        }
+        return (KeyEvent.Alt(b1), 2usize)
+    }
+    (KeyEvent.Char(b0), 1usize)
+}
+
+test "term colors strip ansi no_color and key events" {
+    assert should_color(None, Some("xterm-256color"), true)
+    assert !should_color(Some("1"), Some("xterm-256color"), true)
+    assert !should_color(None, Some("dumb"), true)
+    assert !should_color(None, Some("xterm"), false)
+    let styled = style_text("ok", TermStyle.fg(AnsiColor.Green), true)
+    assert strip_ansi(styled.as_str()).as_str() == "ok"
+    assert style_text("ok", TermStyle.fg(AnsiColor.Red), false).as_str() == "ok"
+    let up: [u8; 3] = [27u8, 91u8, 65u8]
+    assert parse_key_event(up.as_slice()) == (KeyEvent.Up, 3usize)
+    let ctrl_c: [u8; 1] = [3u8]
+    assert parse_key_event(ctrl_c.as_slice()) == (KeyEvent.Ctrl(99u8), 1usize)
+}

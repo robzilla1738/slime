@@ -1,0 +1,20 @@
+mod shapes
+use crate.shapes.{Shape, area, perimeter}
+
+pub fn main() {
+    let list = [
+        Shape.Circle(3.0f64),
+        Shape.Rect(4.0f64, 5.0f64),
+        Shape.RightTri(3.0f64, 4.0f64),
+    ]
+    let mut total_area = 0.0f64
+    let mut total_perim = 0.0f64
+    for s in list {
+        let a = area(s)
+        let p = perimeter(s)
+        total_area += a
+        total_perim += p
+        println("area={a:.2} perim={p:.2}")
+    }
+    println("total_area={total_area:.2} total_perim={total_perim:.2}")
+}

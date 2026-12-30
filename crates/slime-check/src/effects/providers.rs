@@ -333,7 +333,7 @@ fn expr_provides_cap_at(expr: &HirExpr, cap: &str, target: Span) -> bool {
             }
             block_provides_cap_at(body, cap, target)
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) | HirExprKind::ComptimeFor { body: b, .. } => {
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } | HirExprKind::ComptimeFor { body: b, .. } => {
             block_provides_cap_at(b, cap, target)
         }
         HirExprKind::If {
@@ -347,7 +347,7 @@ fn expr_provides_cap_at(expr: &HirExpr, cap: &str, target: Span) -> bool {
                     .as_deref()
                     .is_some_and(|eb| expr_provides_cap_at(eb, cap, target))
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             expr_provides_cap_at(cond, cap, target) || block_provides_cap_at(body, cap, target)
         }
         HirExprKind::For { iter, body, .. } => {
@@ -386,7 +386,8 @@ fn expr_provides_cap_at(expr: &HirExpr, cap: &str, target: Span) -> bool {
         | HirExprKind::TypeApply { expr: e, .. }
         | HirExprKind::Closure { body: e, .. }
         | HirExprKind::Return(Some(e))
-        | HirExprKind::Break(Some(e)) => expr_provides_cap_at(e, cap, target),
+        | HirExprKind::Break { value: Some(e), .. }
+        | HirExprKind::Yield(e) => expr_provides_cap_at(e, cap, target),
         HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
             es.iter().any(|e| expr_provides_cap_at(e, cap, target))
         }
@@ -485,7 +486,7 @@ fn check_expr_providers(
             check_block_providers(checker, body, &mut next_scope, diags);
             *scope = saved;
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) | HirExprKind::ComptimeFor { body: b, .. } => {
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } | HirExprKind::ComptimeFor { body: b, .. } => {
             check_block_providers(checker, b, scope, diags)
         }
         HirExprKind::If {
@@ -499,7 +500,7 @@ fn check_expr_providers(
                 check_expr_providers(checker, eb, scope, diags);
             }
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             check_expr_providers(checker, cond, scope, diags);
             check_block_providers(checker, body, scope, diags);
         }
@@ -543,7 +544,8 @@ fn check_expr_providers(
         | HirExprKind::TypeApply { expr: e, .. }
         | HirExprKind::Closure { body: e, .. }
         | HirExprKind::Return(Some(e))
-        | HirExprKind::Break(Some(e)) => check_expr_providers(checker, e, scope, diags),
+        | HirExprKind::Break { value: Some(e), .. }
+        | HirExprKind::Yield(e) => check_expr_providers(checker, e, scope, diags),
         HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
             for e in es {
                 check_expr_providers(checker, e, scope, diags);

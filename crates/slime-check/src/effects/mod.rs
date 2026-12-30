@@ -642,7 +642,7 @@ impl Checker<'_> {
                         scan_expr(checker, &a.value, print_span, callees);
                     }
                 }
-                HirExprKind::Block(b) | HirExprKind::Loop(b) => {
+                HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
                     scan_block(checker, b, print_span, callees);
                 }
                 HirExprKind::If { cond, then_branch, else_branch, .. } => {
@@ -707,7 +707,9 @@ impl Checker<'_> {
                         scan_expr(checker, v, print_span, callees);
                     }
                 }
-                HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
+                HirExprKind::Return(Some(e))
+                | HirExprKind::Break { value: Some(e), .. }
+                | HirExprKind::Yield(e) => {
                     scan_expr(checker, e, print_span, callees);
                 }
                 _ => {}

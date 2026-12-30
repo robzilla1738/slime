@@ -1,0 +1,55 @@
+fn to_roman(n_in: i32) -> String {
+    let mut n = n_in
+    let vals = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+    let syms = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
+    let mut out = String.new()
+    for i in 0usize..13usize {
+        while n >= vals[i] {
+            out.push_str(syms[i])
+            n -= vals[i]
+        }
+    }
+    out
+}
+
+fn roman_val(b: u8) -> i32 {
+    match b {
+        73u8 => 1,
+        86u8 => 5,
+        88u8 => 10,
+        76u8 => 50,
+        67u8 => 100,
+        68u8 => 500,
+        77u8 => 1000,
+        _ => 0,
+    }
+}
+
+fn from_roman(s: str) -> i32 {
+    let bytes = s.as_bytes()
+    let mut total = 0
+    let mut i = 0usize
+    while i < bytes.len() {
+        let cur = roman_val(bytes[i])
+        let next = if i + 1usize < bytes.len() { roman_val(bytes[i + 1usize]) } else { 0 }
+        if cur < next {
+            total += next - cur
+            i += 2usize
+        } else {
+            total += cur
+            i += 1usize
+        }
+    }
+    total
+}
+
+pub fn main() {
+    let nums = [4, 9, 42, 1994, 2026]
+    for n in nums {
+        let r = to_roman(n)
+        let back = from_roman(r.as_str())
+        print(r)
+        print("=")
+        println(back)
+    }
+}

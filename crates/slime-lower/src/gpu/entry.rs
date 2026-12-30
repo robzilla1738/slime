@@ -602,7 +602,7 @@ impl<'a> GpuLowerer<'a> {
         }
         if matches!(expr.kind, HirExprKind::For { .. }) {
             self.lower_range_loop(expr, ctx, out);
-        } else if let HirExprKind::Loop(body) = &expr.kind {
+        } else if let HirExprKind::Loop { body, .. } = &expr.kind {
             out.push(GpuStmt::Loop { body: self.lower_block_body(body, ctx, false), continuing: Vec::new() });
         } else if let HirExprKind::If {
             cond,
@@ -643,16 +643,16 @@ impl<'a> GpuLowerer<'a> {
         } else if let HirExprKind::Return(val) = &expr.kind {
             let v = val.as_ref().map(|e| self.lower_expr(e, ctx));
             out.push(GpuStmt::Return(v));
-        } else if let HirExprKind::Break(_) = &expr.kind {
+        } else if let HirExprKind::Break { .. } = &expr.kind {
             out.push(GpuStmt::Break);
-        } else if let HirExprKind::Continue = &expr.kind {
+        } else if let HirExprKind::Continue { .. } = &expr.kind {
             out.push(GpuStmt::Continue);
         } else if matches!(&expr.kind,
             HirExprKind::Call { callee, args, .. }
                 if args.is_empty() && matches!(&callee.kind,
                     HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::Discard), .. })) {
             out.push(GpuStmt::Discard);
-        } else if let HirExprKind::While { cond, body } = &expr.kind {
+        } else if let HirExprKind::While { cond, body, .. } = &expr.kind {
             let c = self.lower_expr(cond, ctx);
             let b = self.lower_block_body(body, ctx, false);
             out.push(GpuStmt::For {

@@ -1,0 +1,379 @@
+[
+  {
+    "id": "01_calculator",
+    "source": "original_16_reconstructed",
+    "category": "arithmetic",
+    "prompt": "Write a calculator that evaluates integer +, -, *, / expressions and reports division by zero.",
+    "path": "idiomatic/01_calculator/main.slime",
+    "kind": "file",
+    "expected_stdout": "42\n42\n42\n42\ndiv_zero\n"
+  },
+  {
+    "id": "02_config_reader",
+    "source": "original_16_reconstructed",
+    "category": "fs_parsing",
+    "prompt": "Read a key=value config.ini file from a granted directory, ignoring comments, and print host, port, and mode.",
+    "path": "idiomatic/02_config_reader",
+    "kind": "pkg",
+    "fs_files": {
+      "config.ini": "# sample config\nhost = example.org\nport = 9000\nmode = prod\n"
+    },
+    "expected_stdout": "host=example.org port=9000 mode=prod\n"
+  },
+  {
+    "id": "03_dates",
+    "source": "original_16_reconstructed",
+    "category": "dates",
+    "prompt": "Implement leap years, days in month, adding days across month/year boundaries, and day-of-year.",
+    "path": "idiomatic/03_dates",
+    "kind": "pkg",
+    "expected_stdout": "leap2024=true leap1900=false leap2000=true\nd2=2024-3-1 doy=61\nd3=2027-1-4 doy=4\n"
+  },
+  {
+    "id": "04_environment",
+    "source": "original_16_reconstructed",
+    "category": "env",
+    "prompt": "Read environment variables SLIME_EXAM_APP and SLIME_EXAM_MISSING with fallback defaults.",
+    "path": "idiomatic/04_environment/main.slime",
+    "kind": "file",
+    "env": {
+      "SLIME_EXAM_APP": "slime_cli"
+    },
+    "expected_stdout": "app=slime_cli\nmissing=fallback\n"
+  },
+  {
+    "id": "05_web_request",
+    "source": "original_16_reconstructed",
+    "category": "http_client",
+    "prompt": "Make an HTTP GET request to http://127.0.0.1:18765/hello and print the response body.",
+    "path": "idiomatic/05_web_request/main.slime",
+    "kind": "file",
+    "grant_net": "loopback",
+    "http_fixture": {
+      "port": 18765,
+      "body": "hello from server\n"
+    },
+    "expected_stdout": "hello from server\n"
+  },
+  {
+    "id": "06_guessing_game",
+    "source": "original_16_reconstructed",
+    "category": "control_flow",
+    "prompt": "Run a number guessing game against a secret value using a sequence of guesses and report attempts.",
+    "path": "idiomatic/06_guessing_game",
+    "kind": "pkg",
+    "expected_stdout": "guess 50: too high\nguess 25: too low\nguess 40: too high\nguess 35: too low\nguess 37: correct in 5 tries\n"
+  },
+  {
+    "id": "07_web_page",
+    "source": "original_16_reconstructed",
+    "category": "http_server",
+    "prompt": "Serve an HTML page over loopback HTTP and fetch it to verify the response body.",
+    "path": "idiomatic/07_web_page",
+    "kind": "pkg",
+    "grant_net": "loopback",
+    "expected_stdout": "<!doctype html><html><head><title>Slime</title></head><body><h1>Hello, world!</h1></body></html>\n"
+  },
+  {
+    "id": "08_primes",
+    "source": "original_16_reconstructed",
+    "category": "math",
+    "prompt": "Count and sum all prime numbers below 50.",
+    "path": "idiomatic/08_primes/main.slime",
+    "kind": "file",
+    "expected_stdout": "count=15\nsum=328\n"
+  },
+  {
+    "id": "09_shapes",
+    "source": "original_16_reconstructed",
+    "category": "multi_file",
+    "prompt": "Multi-file geometry package computing area and perimeter of Circle, Rect, and RightTri.",
+    "path": "idiomatic/09_shapes",
+    "kind": "pkg",
+    "expected_stdout": "area=28.27 perim=18.85\narea=20.00 perim=18.00\narea=6.00 perim=12.00\ntotal_area=54.27 total_perim=48.85\n"
+  },
+  {
+    "id": "10_sqlite",
+    "source": "original_16_reconstructed",
+    "category": "sqlite",
+    "prompt": "Open an in-memory SQLite database, create a table, insert a row, and query it back.",
+    "path": "idiomatic/10_sqlite",
+    "kind": "pkg",
+    "grant_db": ":memory:",
+    "expected_stdout": "1:bolt:12\n"
+  },
+  {
+    "id": "11_stack",
+    "source": "original_16_reconstructed",
+    "category": "generics",
+    "prompt": "Implement a generic Stack<T> constructed with Stack.<i32>.new() and test push/pop/len.",
+    "path": "idiomatic/11_stack/main.slime",
+    "kind": "file",
+    "expected_stdout": "3\n30\n20\n10\n0\n"
+  },
+  {
+    "id": "12_threads",
+    "source": "original_16_reconstructed",
+    "category": "concurrency",
+    "prompt": "Spawn tasks inside a loop to sum squares 1..=8 atomically.",
+    "path": "idiomatic/12_threads/main.slime",
+    "kind": "file",
+    "expected_stdout": "204\n"
+  },
+  {
+    "id": "13_todo_list",
+    "source": "original_16_reconstructed",
+    "category": "lists",
+    "prompt": "Manage a to-do list of owned items: add, mark done, remove, and print remaining items.",
+    "path": "idiomatic/13_todo_list",
+    "kind": "pkg",
+    "expected_stdout": "[x] write tests\n[ ] ship release\nopen=1 total=2\n"
+  },
+  {
+    "id": "14_tree",
+    "source": "original_16_reconstructed",
+    "category": "recursive_types",
+    "prompt": "Build a binary tree using Box<Tree> and compute the sum of all node values.",
+    "path": "idiomatic/14_tree/main.slime",
+    "kind": "file",
+    "expected_stdout": "27\n"
+  },
+  {
+    "id": "15_word_count",
+    "source": "original_16_reconstructed",
+    "category": "fs_text",
+    "prompt": "Read sample.txt from a granted directory and report line count, word count, unique words, and occurrences of 'the'.",
+    "path": "idiomatic/15_word_count",
+    "kind": "pkg",
+    "fs_files": {
+      "sample.txt": "the quick brown fox\njumps over the lazy dog\n"
+    },
+    "expected_stdout": "lines=2 words=9 unique=8 the=2\n"
+  },
+  {
+    "id": "16_fizzbuzz",
+    "source": "original_16_reconstructed",
+    "category": "control_flow",
+    "prompt": "Print FizzBuzz for integers 1 through 20.",
+    "path": "idiomatic/16_fizzbuzz/main.slime",
+    "kind": "file",
+    "expected_stdout": "1\n2\nFizz\n4\nBuzz\nFizz\n7\n8\nFizz\nBuzz\n11\nFizz\n13\n14\nFizzBuzz\n16\n17\nFizz\n19\nBuzz\n"
+  },
+  {
+    "id": "17_unit_converter",
+    "source": "new_24",
+    "category": "enums",
+    "prompt": "Convert temperatures (C/F/K) and distances (Km/Mi) with typed enums and exhaustive match.",
+    "path": "idiomatic/17_unit_converter/main.slime",
+    "kind": "file",
+    "expected_stdout": "212\n27315\n621\n805\n"
+  },
+  {
+    "id": "18_shopping_cart",
+    "source": "new_24",
+    "category": "lists",
+    "prompt": "Compute line totals, subtotal, 10% bulk discount, 8% tax, and final total for a Vec<CartItem>.",
+    "path": "idiomatic/18_shopping_cart",
+    "kind": "pkg",
+    "expected_stdout": "apples: 4 x 125 = 500\nbread: 2 x 350 = 700\ncoffee: 1 x 1200 = 1200\nsubtotal=2400 discount=240 tax=173 total=2333\n"
+  },
+  {
+    "id": "19_grade_stats",
+    "source": "new_24",
+    "category": "maps_sorting",
+    "prompt": "Sort exam scores and print count, min, max, mean, median, and letter-grade histogram.",
+    "path": "idiomatic/19_grade_stats",
+    "kind": "pkg",
+    "expected_stdout": "count=8 min=55 max=95 avg=78.12 median=80.0\nA:2\nB:2\nC:2\nD:1\nF:1\n"
+  },
+  {
+    "id": "20_unique_tags",
+    "source": "new_24",
+    "category": "sets_sorting",
+    "prompt": "Normalize, deduplicate with Set<String>, and sort a list of tags, reporting unique and duplicate counts.",
+    "path": "idiomatic/20_unique_tags/main.slime",
+    "kind": "file",
+    "expected_stdout": "unique=5\ndups=4\nc\ngo\nrust\nslime\nzig\n"
+  },
+  {
+    "id": "21_kv_store",
+    "source": "new_24",
+    "category": "maps_option",
+    "prompt": "Process PUT/GET/DEL/COUNT commands against an in-memory Map<String, String>.",
+    "path": "idiomatic/21_kv_store/main.slime",
+    "kind": "file",
+    "expected_stdout": "OK\nOK\nlocalhost\nMISS\nOK\n127.0.0.1\nDELETED\nMISS\n1\n"
+  },
+  {
+    "id": "22_log_analyzer",
+    "source": "new_24",
+    "category": "logs_maps",
+    "prompt": "Parse structured log lines, count INFO/WARN/ERROR, compute avg/max latency, and list error services.",
+    "path": "idiomatic/22_log_analyzer",
+    "kind": "pkg",
+    "expected_stdout": "INFO=3 WARN=1 ERROR=2 avg_ms=105 max_ms=320\nerror_service=db\nerror_service=auth\n"
+  },
+  {
+    "id": "23_csv_summary",
+    "source": "new_24",
+    "category": "csv",
+    "prompt": "Parse CSV sales rows, aggregate revenue per item in a map, and report the top seller and grand total.",
+    "path": "idiomatic/23_csv_summary",
+    "kind": "pkg",
+    "expected_stdout": "pen=2250\nnotebook=3600\neraser=600\ntop=notebook total=6450\n"
+  },
+  {
+    "id": "24_json_api_parse",
+    "source": "new_24",
+    "category": "json",
+    "prompt": "Decode a JSON API user object into a typed struct using std.serde and print its fields.",
+    "path": "idiomatic/24_json_api_parse",
+    "kind": "pkg",
+    "expected_stdout": "id=42 name=Ada active=true score=98.5\n"
+  },
+  {
+    "id": "25_json_roundtrip",
+    "source": "new_24",
+    "category": "json",
+    "prompt": "Encode a config struct to JSON and decode it back, verifying field equality.",
+    "path": "idiomatic/25_json_roundtrip",
+    "kind": "pkg",
+    "expected_stdout": "json={\"name\":\"worker\",\"port\":8080,\"retries\":3,\"enabled\":true}\nmatch=true\n"
+  },
+  {
+    "id": "26_iter_pipeline",
+    "source": "new_24",
+    "category": "iterators",
+    "prompt": "Use iter().filter().map().fold() to sum squares of positive even numbers and count positives.",
+    "path": "idiomatic/26_iter_pipeline/main.slime",
+    "kind": "file",
+    "expected_stdout": "156\n6\n"
+  },
+  {
+    "id": "27_result_chain",
+    "source": "new_24",
+    "category": "result_try",
+    "prompt": "Validate host, port, and timeout using Result<T, ConfigErr> and postfix ?.",
+    "path": "idiomatic/27_result_chain/main.slime",
+    "kind": "file",
+    "expected_stdout": "ok:example.com:443:5000\nerr:empty_host\nerr:bad_port\nerr:timeout_range\n"
+  },
+  {
+    "id": "28_multi_file_ledger",
+    "source": "new_24",
+    "category": "multi_file",
+    "prompt": "Multi-file ledger tracking deposits and transfers with overdraft Result errors.",
+    "path": "idiomatic/28_multi_file_ledger",
+    "kind": "pkg",
+    "expected_stdout": "t1=ok t2=insufficient alice=400 bob=450\n"
+  },
+  {
+    "id": "29_matrix_math",
+    "source": "new_24",
+    "category": "math",
+    "prompt": "Multiply two 3x3 integer matrices, transpose the first, and compute determinants.",
+    "path": "idiomatic/29_matrix_math/main.slime",
+    "kind": "file",
+    "expected_stdout": "1\n26\n26\n4\n11\n5\n2\n"
+  },
+  {
+    "id": "30_seeded_shuffle",
+    "source": "new_24",
+    "category": "random_math",
+    "prompt": "Use std.math.Rng(42) to simulate 60 die rolls and Fisher-Yates shuffle 0..10.",
+    "path": "idiomatic/30_seeded_shuffle/main.slime",
+    "kind": "file",
+    "expected_stdout": "1:15\n2:12\n3:10\n4:10\n5:8\n6:5\n0\n6\n4\n1\n7\n"
+  },
+  {
+    "id": "31_rle_compress",
+    "source": "new_24",
+    "category": "text",
+    "prompt": "Run-length encode and decode an ASCII string and verify lossless compression.",
+    "path": "idiomatic/31_rle_compress/main.slime",
+    "kind": "file",
+    "expected_stdout": "4A3B2C1D2A6E\nAAAABBBCCDAAEEEEEE\ntrue\ntrue\n"
+  },
+  {
+    "id": "32_palindrome_anagram",
+    "source": "new_24",
+    "category": "text",
+    "prompt": "Check palindromes (ignoring case/punctuation) and anagrams on sample pairs.",
+    "path": "idiomatic/32_palindrome_anagram/main.slime",
+    "kind": "file",
+    "expected_stdout": "true\nfalse\ntrue\ntrue\nfalse\n"
+  },
+  {
+    "id": "33_roman_numerals",
+    "source": "new_24",
+    "category": "text",
+    "prompt": "Convert integers to Roman numerals and back, checking roundtrip equality.",
+    "path": "idiomatic/33_roman_numerals/main.slime",
+    "kind": "file",
+    "expected_stdout": "IV=4\nIX=9\nXLII=42\nMCMXCIV=1994\nMMXXVI=2026\n"
+  },
+  {
+    "id": "34_cli_flag_parser",
+    "source": "new_24",
+    "category": "cli_args",
+    "prompt": "Parse key=val CLI flags into a typed struct using std.cli.parse_flags.",
+    "path": "idiomatic/34_cli_flag_parser",
+    "kind": "pkg",
+    "expected_stdout": "host=0.0.0.0 port=8443 workers=4 verbose=true\n"
+  },
+  {
+    "id": "35_binary_search_contacts",
+    "source": "new_24",
+    "category": "sorting_search",
+    "prompt": "Binary search a sorted Vec<Contact> by name and print phone numbers or not_found.",
+    "path": "idiomatic/35_binary_search_contacts/main.slime",
+    "kind": "file",
+    "expected_stdout": "carol:555-0103\neve:not_found\nalice:555-0101\n"
+  },
+  {
+    "id": "36_interval_merge",
+    "source": "new_24",
+    "category": "sorting_lists",
+    "prompt": "Sort and merge overlapping [start, end) intervals and print merged ranges and total covered length.",
+    "path": "idiomatic/36_interval_merge/main.slime",
+    "kind": "file",
+    "expected_stdout": "1-6\n8-12\n15-18\ncovered=12\n"
+  },
+  {
+    "id": "37_bracket_matcher",
+    "source": "new_24",
+    "category": "lists_result",
+    "prompt": "Validate balanced (), [], {} brackets and report mismatch or unclosed byte index.",
+    "path": "idiomatic/37_bracket_matcher/main.slime",
+    "kind": "file",
+    "expected_stdout": "ok\nmismatch:2\nunclosed:0\nok\n"
+  },
+  {
+    "id": "38_mini_template",
+    "source": "new_24",
+    "category": "text_maps",
+    "prompt": "Render {{key}} template placeholders from a Map<String, String> and report missing keys.",
+    "path": "idiomatic/38_mini_template/main.slime",
+    "kind": "file",
+    "expected_stdout": "Hello Ada, you have 3 items.\nmissing:missing\n"
+  },
+  {
+    "id": "39_http_loopback",
+    "source": "new_24",
+    "category": "http_json",
+    "prompt": "Run a loopback HTTP JSON server and client concurrently using tasks and print the JSON body.",
+    "path": "idiomatic/39_http_loopback",
+    "kind": "pkg",
+    "grant_net": "loopback",
+    "expected_stdout": "{\"ok\":true}\n"
+  },
+  {
+    "id": "40_zlib_roundtrip",
+    "source": "new_24",
+    "category": "c_ffi",
+    "prompt": "Compress and decompress text via C zlib (trusted package with links = [\"z\"]) and verify roundtrip.",
+    "path": "idiomatic/40_zlib_roundtrip",
+    "kind": "pkg",
+    "expected_stdout": "rc1=0 rc2=0 smaller=true same=true\n"
+  }
+]

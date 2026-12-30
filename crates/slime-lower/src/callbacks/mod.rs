@@ -25,10 +25,19 @@ pub(crate) struct TemplateAlias {
     pub reference: HirId,
 }
 
+pub(crate) fn is_callback_param(function: &HirFn, param: &slime_hir::HirParam) -> bool {
+    match param.ty.as_ref().map(|ty| &ty.kind) {
+        Some(HirTypeKind::Fn { .. }) => true,
+        Some(HirTypeKind::Named { res: Resolution::TypeParam(idx, _), .. }) => function
+            .generics
+            .get(*idx as usize)
+            .is_some_and(|gp| !gp.fn_bounds.is_empty()),
+        _ => false,
+    }
+}
+
 fn has_callback_parameters(function: &HirFn) -> bool {
-    function.params.iter().any(|param| {
-        matches!(param.ty.as_ref().map(|ty| &ty.kind), Some(HirTypeKind::Fn { .. }))
-    })
+    function.params.iter().any(|param| is_callback_param(function, param))
 }
 
 pub(crate) fn is_template(f: &HirFn) -> bool {
@@ -169,11 +178,9 @@ impl MirLowerCtx<'_> {
                 ..
             } => bc.callbacks.get(id).cloned(),
             HirExprKind::Closure { params, body, .. } => {
-                let Ty::Fn {
-                    params: types, ret, ..
-                } = self.check.expr_types.get(&expr.id)?.clone()
-                else {
-                    return None;
+                let (types, ret) = match self.check.expr_types.get(&expr.id)?.clone() {
+                    Ty::Fn { params, ret, .. } | Ty::Closure { params, ret, .. } => (params, ret),
+                    _ => return None,
                 };
                 if params.iter().any(|(mode, pat, _)| {
                     *mode == ParamMode::Mut

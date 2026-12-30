@@ -561,21 +561,33 @@ impl Checker<'_> {
                     return out;
                 }
                 (Ty::BoxDyn(raw_tid), "new") if args.len() == 1 => {
-                    let val_ty = self.check_expr(&args[0].value, None);
+                    let box_inner_hint = (raw_tid == BOX_CONSTRUCTOR)
+                        .then(|| match expected.map(|e| self.tctx.resolve(e)) {
+                            Some(Ty::Box(exp_inner)) => Some(*exp_inner),
+                            _ => None,
+                        })
+                        .flatten();
+                    let val_ty = self.check_expr(&args[0].value, box_inner_hint.as_ref());
                     let resolved_v = self.tctx.zonk(&val_ty, true);
                     let target_tid = if raw_tid == BOX_CONSTRUCTOR {
                         match expected.map(|e| self.tctx.resolve(e)) {
                             Some(Ty::BoxDyn(tid)) => tid,
                             Some(Ty::Box(exp_inner)) => {
-                                if !self.tctx.unify_coerce(&resolved_v, &exp_inner) {
+                                if !self.can_coerce_t10(&resolved_v, &exp_inner)
+                                    && !self.tctx.unify_coerce(&resolved_v, &exp_inner)
+                                {
                                     self.type_mismatch(args[0].span, &exp_inner, &resolved_v);
                                 }
                                 self.mark_moved_if_non_copy(&args[0].value, &resolved_v);
-                                return Ty::Box(Box::new(self.tctx.zonk(&exp_inner, true)));
+                                let out = Ty::Box(Box::new(self.tctx.zonk(&exp_inner, true)));
+                                self.reject_t10_in_restricted_fn(&out, call_span);
+                                return out;
                             }
                             _ => {
                                 self.mark_moved_if_non_copy(&args[0].value, &resolved_v);
-                                return Ty::Box(Box::new(resolved_v));
+                                let out = Ty::Box(Box::new(resolved_v));
+                                self.reject_t10_in_restricted_fn(&out, call_span);
+                                return out;
                             }
                         }
                     } else {
@@ -1265,8 +1277,31 @@ impl Checker<'_> {
                 .get(&sid)
                 .and_then(|s| s.fields.iter().find(|f| f.name == method))
                 .map(|f| subst_ty(&resolve_hir_type(self.hir, &f.ty), sargs));
-            if let Some(Ty::Closure { kind, params, ret }) = field_ty {
+            if let Some(Ty::Closure { kind, params, ret, needs }) = field_ty {
+                self.require_capabilities(&needs, call_span);
                 if kind == crate::ty::ClosureKind::FnMut {
+                    let mutable_recv = self
+                        .place_root_local(base)
+                        .and_then(|id| {
+                            let root_is_mut_view = self
+                                .local_types
+                                .get(&id)
+                                .is_some_and(|t| matches!(self.tctx.resolve(t), Ty::MutView(_)));
+                            self.hir
+                                .local(id)
+                                .map(|l| l.is_mut || root_is_mut_view)
+                        })
+                        .unwrap_or(false)
+                        && !self.is_shared_view(base);
+                    if !mutable_recv {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "cannot call `FnMut` field `{method}` on immutable binding"
+                            ))
+                            .with_code("E0405")
+                            .with_primary(base.span, "declare the owning binding with `let mut`"),
+                        );
+                    }
                     self.mut_access_exprs.insert(base.id);
                     self.check_receiver_mut_exclusivity(base, args, call_span);
                     if let Some(root) = self.place_root_local(base) {
