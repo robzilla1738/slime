@@ -850,3 +850,129 @@ fn round2_review_regressions_seq_independence_completeness_precision_and_schema(
     // 13. Ensure OperationKind::LocalStore is distinct from RunEventKind::AtomicStore.
     assert_ne!(OperationKind::LocalStore.as_str(), OperationKind::RunEvent(RunEventKind::AtomicStore).as_str());
 }
+
+#[test]
+fn check_atomicity_allows_only_closed_pre_request_native_startup_tx() {
+    let tx_open = |seq, rid, gen| ev(seq, RunEventKind::HandleOpen, rid, LogicalHandle::new(gen, 1), Json::obj([("handle_kind", Json::s("DbTx"))]));
+    let tx_intent = |seq, rid, gen| ev(seq, RunEventKind::TxCommitIntent, rid, LogicalHandle::new(gen, 1), Json::Null);
+    let tx_out = |seq, rid, gen, outcome| ev(seq, RunEventKind::TxOutcome, rid, LogicalHandle::new(gen, 1), Json::obj([("outcome", Json::s(outcome))]));
+    let req_start = |seq, rid| ev(seq, RunEventKind::RequestStart, rid, LogicalHandle::new(1, 2), Json::Null);
+    let resp_sent = |seq, rid| ev(seq, RunEventKind::ResponseSent, rid, LogicalHandle::new(1, 2), Json::Null);
+    let changed = BTreeSet::from(["A".to_owned()]);
+
+    // Valid: two startup native txs (commit + rollback) strictly before RequestStart("A"), then request tx.
+    let mut valid = RequestArchive::new(RequestHeader::default());
+    valid.events = vec![
+        tx_open(1, "native", 1),
+        tx_intent(2, "native", 1),
+        tx_out(3, "native", 1, "committed"),
+        tx_open(4, "native", 2),
+        tx_out(5, "native", 2, "rolled_back"),
+        req_start(6, "A"),
+        tx_open(7, "A", 3),
+        tx_intent(8, "A", 3),
+        tx_out(9, "A", 3, "committed"),
+        resp_sent(10, "A"),
+    ];
+    assert_eq!(check_atomicity(&valid, &changed).expect("valid startup txs"), None);
+
+    // Valid: startup native tx followed by an HTTP request literally named "native".
+    let mut req_named_native = RequestArchive::new(RequestHeader::default());
+    req_named_native.events = vec![
+        tx_open(1, "native", 1),
+        tx_intent(2, "native", 1),
+        tx_out(3, "native", 1, "committed"),
+        req_start(4, "native"),
+        tx_open(5, "native", 2),
+        tx_intent(6, "native", 2),
+        tx_out(7, "native", 2, "committed"),
+        resp_sent(8, "native"),
+    ];
+    assert_eq!(
+        check_atomicity(&req_named_native, &BTreeSet::from(["native".to_owned()])).expect("native request"),
+        None
+    );
+
+    // Reject: unclosed native tx crossing into RequestStart.
+    let mut open_at_req = RequestArchive::new(RequestHeader::default());
+    open_at_req.events = vec![tx_open(1, "native", 1), req_start(2, "A"), resp_sent(3, "A")];
+    assert!(check_atomicity(&open_at_req, &BTreeSet::new()).is_err());
+
+    // Reject: native tx commit missing TxCommitIntent.
+    let mut no_intent = RequestArchive::new(RequestHeader::default());
+    no_intent.events = vec![
+        tx_open(1, "native", 1),
+        tx_out(2, "native", 1, "committed"),
+        req_start(3, "A"),
+        resp_sent(4, "A"),
+    ];
+    assert!(check_atomicity(&no_intent, &BTreeSet::new()).is_err());
+
+    // Reject: request reuses DbTx generation from startup native tx.
+    let mut reuse_gen = RequestArchive::new(RequestHeader::default());
+    reuse_gen.events = vec![
+        tx_open(1, "native", 1),
+        tx_intent(2, "native", 1),
+        tx_out(3, "native", 1, "committed"),
+        req_start(4, "A"),
+        tx_open(5, "A", 1),
+        tx_intent(6, "A", 1),
+        tx_out(7, "A", 1, "committed"),
+        resp_sent(8, "A"),
+    ];
+    assert!(check_atomicity(&reuse_gen, &changed).is_err());
+
+    // Reject: native tx after first RequestStart / ResponseSent.
+    let mut after_req = RequestArchive::new(RequestHeader::default());
+    after_req.events = vec![
+        req_start(1, "A"),
+        resp_sent(2, "A"),
+        tx_open(3, "native", 1),
+        tx_intent(4, "native", 1),
+        tx_out(5, "native", 1, "committed"),
+    ];
+    assert!(check_atomicity(&after_req, &BTreeSet::new()).is_err());
+
+    // Reject: native tx during an active request.
+    let mut during_req = RequestArchive::new(RequestHeader::default());
+    during_req.events = vec![
+        req_start(1, "A"),
+        tx_open(2, "native", 1),
+        tx_intent(3, "native", 1),
+        tx_out(4, "native", 1, "committed"),
+        resp_sent(5, "A"),
+    ];
+    assert!(check_atomicity(&during_req, &BTreeSet::new()).is_err());
+
+    // Reject: non-native tx before first RequestStart.
+    let mut non_native = RequestArchive::new(RequestHeader::default());
+    non_native.events = vec![
+        tx_open(1, "A", 1),
+        tx_intent(2, "A", 1),
+        tx_out(3, "A", 1, "committed"),
+        req_start(4, "A"),
+        resp_sent(5, "A"),
+    ];
+    assert!(check_atomicity(&non_native, &BTreeSet::new()).is_err());
+
+    // Reject: only startup native tx with zero HTTP requests.
+    let mut only_startup = RequestArchive::new(RequestHeader::default());
+    only_startup.events = vec![
+        tx_open(1, "native", 1),
+        tx_intent(2, "native", 1),
+        tx_out(3, "native", 1, "committed"),
+    ];
+    assert!(check_atomicity(&only_startup, &BTreeSet::new()).is_err());
+
+    // Reject: stray native TxCommitIntent after valid startup tx closes.
+    let mut stray_intent = RequestArchive::new(RequestHeader::default());
+    stray_intent.events = vec![
+        tx_open(1, "native", 1),
+        tx_intent(2, "native", 1),
+        tx_out(3, "native", 1, "committed"),
+        tx_intent(4, "native", 2),
+        req_start(5, "A"),
+        resp_sent(6, "A"),
+    ];
+    assert!(check_atomicity(&stray_intent, &BTreeSet::new()).is_err());
+}
