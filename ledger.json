@@ -381,7 +381,7 @@
    "agent": "l04-builder",
    "branch": "v0.1.0/work/L04-finish-generic-interfaces-and-type-infer",
    "since": "2026-12-30T07:05:35Z",
-   "until": "2026-12-30T19:05:35Z",
+   "until": "2026-12-30T19:11:37Z",
    "writes": [
     "crates/slime-check/src/calls/mod.rs",
     "crates/slime-check/src/generics/mod.rs",
@@ -401,6 +401,7 @@
     "crates/slime-hir/src/hir/module.rs",
     "crates/slime-hir/src/lib.rs",
     "crates/slime-lower/src/calls/direct.rs",
+    "crates/slime-lower/src/core/types.rs",
     "crates/slime-lower/src/generic_sharing.rs",
     "crates/slime-lower/src/generic_structs.rs",
     "crates/slime-lower/src/lib.rs",
