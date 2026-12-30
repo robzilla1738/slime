@@ -11,6 +11,7 @@ mod modules;
 mod tests_a;
 mod tests_b;
 mod tests_c;
+mod tests_struct_array;
 
 use modules::*;
 

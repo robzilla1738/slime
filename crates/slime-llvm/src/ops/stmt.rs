@@ -1,8 +1,8 @@
 use super::super::*;
 
 impl<'a> FnEmitter<'a> {
-    pub(crate) fn emit_type_size_i64(&mut self, ty: &Type, width: Option<u32>) -> String {
-        let lty = storage_type(self.m, ty, width);
+    pub(crate) fn emit_type_size_i64(&mut self, ty: &Type, shape: Option<&NarrowShape>) -> String {
+        let lty = shaped_storage_type(self.m, ty, shape);
         let sz_p = self.next_tmp();
         let sz = self.next_tmp();
         let _ = writeln!(self.out, "  {sz_p} = getelementptr {lty}, ptr null, i32 1");
@@ -10,8 +10,8 @@ impl<'a> FnEmitter<'a> {
         sz
     }
 
-    pub(crate) fn emit_copy_type(&mut self, dst: &str, src: &str, ty: &Type, width: Option<u32>, overlapping: bool) {
-        let sz = self.emit_type_size_i64(ty, width);
+    pub(crate) fn emit_copy_type(&mut self, dst: &str, src: &str, ty: &Type, shape: Option<&NarrowShape>, overlapping: bool) {
+        let sz = self.emit_type_size_i64(ty, shape);
         let intrinsic = if overlapping { "memmove" } else { "memcpy" };
         let _ = writeln!(
             self.out,
@@ -19,8 +19,8 @@ impl<'a> FnEmitter<'a> {
         );
     }
 
-    pub(crate) fn emit_zero_type(&mut self, ptr: &str, ty: &Type, width: Option<u32>) {
-        let sz = self.emit_type_size_i64(ty, width);
+    pub(crate) fn emit_zero_type(&mut self, ptr: &str, ty: &Type, shape: Option<&NarrowShape>) {
+        let sz = self.emit_type_size_i64(ty, shape);
         let _ = writeln!(
             self.out,
             "  call void @llvm.memset.p0.p0.i64(ptr {ptr}, i8 0, i64 {sz}, i1 false)"
@@ -161,14 +161,17 @@ impl<'a> FnEmitter<'a> {
                         )))
                     {
                         let (ptr, ty) = self.place_address(place, view::Access::Write)?;
-                        self.emit_zero_type(&ptr, &ty, self.place_width(place));
+                        let lhs_shape = self.place_narrow_shape(place);
+                        self.emit_zero_type(&ptr, &ty, lhs_shape.as_ref());
                         self.finish_writes(false);
                         return Ok(());
                     }
                 }
                 if let Rvalue::Use(op @ (Operand::Copy(src) | Operand::Move(src))) = rvalue {
+                    let src_shape = self.place_narrow_shape(src);
+                    let lhs_shape = self.place_narrow_shape(place);
                     if is_large_copy_type(self.m, &lhs_ty, self.opts.target)
-                        && self.place_width(src) == self.place_width(place)
+                        && src_shape == lhs_shape
                         && place_type(self.m, self.f, src).ok().is_some_and(|(st, _)| st == lhs_ty)
                     {
                         let (src_ptr, actual_ty) = self.emit_place_ptr(src)?;
@@ -176,7 +179,7 @@ impl<'a> FnEmitter<'a> {
                         let disjoint = place.is_plain_local()
                             && src.is_plain_local()
                             && place.local != src.local;
-                        self.emit_copy_type(&lhs_ptr, &src_ptr, &actual_ty, self.place_width(place), !disjoint);
+                        self.emit_copy_type(&lhs_ptr, &src_ptr, &actual_ty, lhs_shape.as_ref(), !disjoint);
                         if matches!(op, Operand::Move(_))
                             && self.m.type_needs_drop(&actual_ty)
                             && place != src
@@ -187,7 +190,7 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(self.out, "  {ne} = icmp ne ptr {lhs_ptr}, {src_ptr}");
                             let _ = writeln!(self.out, "  br i1 {ne}, label %{do_zero}, label %{done}");
                             let _ = writeln!(self.out, "{do_zero}:");
-                            self.emit_zero_type(&src_ptr, &actual_ty, self.place_width(src));
+                            self.emit_zero_type(&src_ptr, &actual_ty, src_shape.as_ref());
                             let _ = writeln!(self.out, "  br label %{done}");
                             let _ = writeln!(self.out, "{done}:");
                         }
@@ -197,7 +200,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 if let Rvalue::Borrow { place: source, .. } = rvalue {
                     if self.opts.target == Target::Native && place.is_plain_local() {
-                        self.borrow_widths.insert(place.local, self.place_width(source));
+                        self.borrow_shapes.insert(place.local, self.place_narrow_shape(source));
                     }
                 }
                 let val = self.emit_rvalue(rvalue, &lhs_ty)?;
@@ -885,7 +888,7 @@ impl<'a> FnEmitter<'a> {
                         let is_byte_str = self.opts.target == Target::Native
                             && match op {
                                 Operand::Copy(p) | Operand::Move(p) => {
-                                    self.view_widths.get(p.local.index()).copied().flatten() == Some(8)
+                                    self.view_shapes.get(p.local.index()).and_then(Option::as_ref).and_then(NarrowShape::as_bits) == Some(8)
                                 }
                                 _ => false,
                             }

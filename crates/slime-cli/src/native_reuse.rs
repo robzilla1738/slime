@@ -171,6 +171,8 @@ impl Key {
             linear_enums,
             unpacked_linear_temps,
             narrow_fields,
+            narrow_field_shapes,
+            narrow_buffer_shapes,
             adapted_slice_elements,
             assertion_messages,
             enums,
