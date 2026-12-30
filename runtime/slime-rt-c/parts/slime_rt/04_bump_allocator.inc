@@ -1,4 +1,8 @@
 
+static void *slime_zst_ptr(size_t eff_align) {
+    return (void *)(uintptr_t)eff_align;
+}
+
 void slime_bump_init(SlimeBump *bump, void *backing, size_t cap) {
     if (!bump) {
         slime_trap(SLIME_TRAP_PANIC);
@@ -10,12 +14,18 @@ void slime_bump_init(SlimeBump *bump, void *backing, size_t cap) {
 }
 
 void *slime_bump_alloc(SlimeBump *bump, size_t size, size_t align) {
-    if (!bump || !bump->base) {
+    if (!bump) {
         slime_trap(SLIME_TRAP_PANIC);
     }
     size_t eff_align = (align == 0) ? 1 : align;
     if (!slime_is_pow2(eff_align)) {
         slime_trap(SLIME_TRAP_ALIGNMENT);
+    }
+    if (size == 0) {
+        return slime_zst_ptr(eff_align);
+    }
+    if (!bump->base) {
+        slime_trap(SLIME_TRAP_PANIC);
     }
     size_t addr = (size_t)bump->base + bump->offset;
     size_t aligned_addr = slime_align_up(addr, eff_align);

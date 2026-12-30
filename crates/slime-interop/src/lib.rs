@@ -61,7 +61,8 @@ pub use cost_report::{
     format_size_why_human, format_size_why_json, format_type_layout_human, format_type_layout_json,
     suggested_alternative_for, AllocationChain, AllocationReport, ByteCategory, CallHop,
     CategoryBytes, ControlledRelinkDelta, ExportedAbiSummary, FieldCostEntry, GpuLayoutSummary,
-    InclusionReason, InspectTarget, SizeWhyReport, TypeLayoutReport, COST_REPORT_SCHEMA_VERSION,
+    InclusionReason, InspectTarget, OwnershipCostEntry, OwnershipCostKind, SizeWhyReport,
+    TypeLayoutReport, COST_REPORT_SCHEMA_VERSION,
 };
 pub use elf_size::{parse_elf_size, ElfSection, ElfSizeError, ElfSizeReport};
 pub use macho_size::parse_macho_size;

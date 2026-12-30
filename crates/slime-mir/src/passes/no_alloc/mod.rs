@@ -315,6 +315,201 @@ pub fn check_no_alloc(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
     }
 }
 
+/// Classification of copying, borrowing/aliasing, and shared-ownership costs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnershipCostKind {
+    /// Value copy exceeding 64 bytes (or aggregate clone).
+    LargeCopy,
+    /// Zero-copy shared/mutable borrow or slice/column view.
+    BorrowView,
+    /// Operation guarded by a runtime aliasing or handle exclusivity check.
+    RuntimeAliasCheck,
+    /// Atomic reference-counted shared/weak ownership (`Shared<T>` / `Weak<T>`).
+    SharedAtomic,
+    /// Heap-boxed trait object (`Box<dyn Trait>`) with indirect dispatch.
+    BoxDyn,
+}
+
+/// Single ownership, copying, aliasing, or shared-ownership cost site in MIR.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnershipCostSite {
+    pub kind: OwnershipCostKind,
+    pub op: &'static str,
+    pub estimated_bytes: Option<u32>,
+    pub allocates: bool,
+    pub atomic: bool,
+    pub note: &'static str,
+    pub span: Span,
+}
+
+fn mir_type_bytes_est(module: &Module, ty: &crate::Type, depth: u8) -> Option<u32> {
+    use crate::Type;
+    if depth > 8 {
+        return None;
+    }
+    Some(match ty {
+        Type::Unit => 0,
+        Type::Bool => 1,
+        Type::I32 | Type::U32 | Type::F32 => 4,
+        Type::I64 | Type::U64 | Type::F64 | Type::Vec2 => 8,
+        Type::Vec3 | Type::Handle(_) => 12,
+        Type::Vec4 | Type::Slice { .. } | Type::Columns(_) => 16,
+        Type::Mat4 => 64,
+        Type::Table(_) => 72,
+        Type::Ref { .. } | Type::Func(_) => 8,
+        Type::ColumnsView { fields, .. } => (fields.len() as u32).saturating_mul(8).saturating_add(8),
+        Type::Array(elem, len) => mir_type_bytes_est(module, elem, depth + 1)?.saturating_mul(*len),
+        Type::Tuple(elems) => elems.iter().try_fold(0u32, |acc, e| {
+            Some(acc.saturating_add(mir_type_bytes_est(module, e, depth + 1)?))
+        })?,
+        Type::Struct(sid) => module.structs.get(sid.index())?.fields.iter().try_fold(0u32, |acc, f| {
+            Some(acc.saturating_add(mir_type_bytes_est(module, &f.ty, depth + 1)?))
+        })?,
+        Type::Enum(eid) => {
+            let max_p = module.enums.get(eid.index())?.variants.iter().try_fold(0u32, |m, v| {
+                let sz = v.payload.iter().try_fold(0u32, |acc, p| {
+                    Some(acc.saturating_add(mir_type_bytes_est(module, p, depth + 1)?))
+                })?;
+                Some(m.max(sz))
+            })?;
+            if max_p == 0 { 4 } else { 8u32.saturating_add(max_p) }
+        }
+    })
+}
+
+/// Collects copying, aliasing, borrow-view, and shared-ownership cost sites for one function.
+pub fn ownership_cost_sites(module: &Module, func: &Function) -> Vec<OwnershipCostSite> {
+    let mut sites = Vec::new();
+    match &func.intrinsic {
+        Some(MirIntrinsic::SharedNew { .. }) => sites.push(OwnershipCostSite {
+            kind: OwnershipCostKind::SharedAtomic,
+            op: "SharedNew",
+            estimated_bytes: None,
+            allocates: true,
+            atomic: true,
+            note: "Heap-allocates Shared<T> control block with atomic refcounts.",
+            span: func.span,
+        }),
+        Some(MirIntrinsic::SharedClone { .. }) => sites.push(OwnershipCostSite {
+            kind: OwnershipCostKind::SharedAtomic,
+            op: "SharedClone",
+            estimated_bytes: Some(0),
+            allocates: false,
+            atomic: true,
+            note: "Atomic fetch_add refcount increment (cache-line contention across threads).",
+            span: func.span,
+        }),
+        Some(MirIntrinsic::SharedDrop { .. }) => sites.push(OwnershipCostSite {
+            kind: OwnershipCostKind::SharedAtomic,
+            op: "SharedDrop",
+            estimated_bytes: Some(0),
+            allocates: false,
+            atomic: true,
+            note: "Atomic fetch_sub refcount decrement; frees control block at zero.",
+            span: func.span,
+        }),
+        Some(MirIntrinsic::WeakDowngrade { .. })
+        | Some(MirIntrinsic::WeakClone { .. })
+        | Some(MirIntrinsic::WeakUpgrade { .. })
+        | Some(MirIntrinsic::WeakDrop { .. }) => sites.push(OwnershipCostSite {
+            kind: OwnershipCostKind::SharedAtomic,
+            op: "WeakAtomicOp",
+            estimated_bytes: Some(0),
+            allocates: false,
+            atomic: true,
+            note: "Atomic weak/strong refcount operation on Shared<T> control block.",
+            span: func.span,
+        }),
+        Some(MirIntrinsic::FatPtrMake { owned: true, .. }) => sites.push(OwnershipCostSite {
+            kind: OwnershipCostKind::BoxDyn,
+            op: "BoxDynNew",
+            estimated_bytes: None,
+            allocates: true,
+            atomic: false,
+            note: "Heap-allocates owned Box<dyn Trait> payload with dynamic vtable dispatch.",
+            span: func.span,
+        }),
+        _ => {}
+    }
+
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            match stmt {
+                Statement::Assign { place, rvalue, span } => match rvalue {
+                    Rvalue::Use(Operand::Copy(_)) => {
+                        let ty = &func.locals[place.local.index()].ty;
+                        if let Some(bytes) = mir_type_bytes_est(module, ty, 0) {
+                            if bytes > 64 && !matches!(ty, crate::Type::Ref { .. }) {
+                                sites.push(OwnershipCostSite {
+                                    kind: OwnershipCostKind::LargeCopy,
+                                    op: "LargeValueCopy",
+                                    estimated_bytes: Some(bytes),
+                                    allocates: false,
+                                    atomic: false,
+                                    note: "Copies >64 bytes by value; prefer passing a view or mut borrow.",
+                                    span: *span,
+                                });
+                            }
+                        }
+                    }
+                    Rvalue::Borrow { .. }
+                    | Rvalue::BufferView { .. }
+                    | Rvalue::FreezeBuffer { .. }
+                    | Rvalue::ColumnsProject { .. } => {
+                        let op = match rvalue {
+                            Rvalue::Borrow { mutable: true, .. } => "MutBorrow",
+                            Rvalue::Borrow { mutable: false, .. } => "SharedBorrow",
+                            Rvalue::BufferView { .. } => "BufferView",
+                            Rvalue::FreezeBuffer { .. } => "FreezeBuffer",
+                            Rvalue::ColumnsProject { .. } => "ColumnsProject",
+                            _ => unreachable!(),
+                        };
+                        sites.push(OwnershipCostSite {
+                            kind: OwnershipCostKind::BorrowView,
+                            op,
+                            estimated_bytes: Some(0),
+                            allocates: false,
+                            atomic: false,
+                            note: "Zero-copy borrow/view (checked statically, no heap allocation).",
+                            span: *span,
+                        });
+                    }
+                    Rvalue::TableGetMut { .. } => sites.push(OwnershipCostSite {
+                        kind: OwnershipCostKind::RuntimeAliasCheck,
+                        op: "TableGetMut",
+                        estimated_bytes: Some(0),
+                        allocates: false,
+                        atomic: false,
+                        note: "Runtime generational handle validation (StaleHandle / WrongTable).",
+                        span: *span,
+                    }),
+                    _ => {}
+                },
+                Statement::TablePairMut { span, .. } => sites.push(OwnershipCostSite {
+                    kind: OwnershipCostKind::RuntimeAliasCheck,
+                    op: "TablePairMut",
+                    estimated_bytes: Some(0),
+                    allocates: false,
+                    atomic: false,
+                    note: "Runtime exclusivity check verifying a != b (traps AliasedPairMut).",
+                    span: *span,
+                }),
+                Statement::TableForEachPairMut { span, .. } => sites.push(OwnershipCostSite {
+                    kind: OwnershipCostKind::RuntimeAliasCheck,
+                    op: "TableForEachPairMut",
+                    estimated_bytes: Some(0),
+                    allocates: false,
+                    atomic: false,
+                    note: "Disjoint unordered pair iteration (O(n^2) visits, zero heap allocation).",
+                    span: *span,
+                }),
+                _ => {}
+            }
+        }
+    }
+    sites
+}
+
 pub mod suspension;
 pub use suspension::{
     check_may_park_roots, check_real_time_roots, classify_function_execution, suspension_paths,

@@ -67,11 +67,96 @@ oom:
   unreachable
 }}
 
+define internal ptr @__slime_try_alloc_aligned(i64 %bytes, i32 %align) nounwind #0 {{
+entry:
+  %mask32 = sub i32 %align, 1
+  %extra = and i32 %align, %mask32
+  %notpow2 = icmp ne i32 %extra, 0
+  %zeroalign = icmp eq i32 %align, 0
+  %invalid = or i1 %notpow2, %zeroalign
+  br i1 %invalid, label %fail, label %check
+check:
+  %too_big = icmp ugt i64 %bytes, 4294967295
+  br i1 %too_big, label %fail, label %reserve
+reserve:
+  %cursor = load i64, ptr @__slime_heap_ptr, align 8
+  %uninit = icmp eq i64 %cursor, 0
+  %base32 = ptrtoint ptr @__heap_base to i32
+  %base = zext i32 %base32 to i64
+  %cur = select i1 %uninit, i64 %base, i64 %cursor
+  %mask = zext i32 %mask32 to i64
+  %inv = xor i64 %mask, -1
+  %padded = add i64 %cur, %mask
+  %start = and i64 %padded, %inv
+  %empty = icmp eq i64 %bytes, 0
+  %len = select i1 %empty, i64 1, i64 %bytes
+  %end = add i64 %start, %len
+  %overflow = icmp ugt i64 %end, 4294967296
+  br i1 %overflow, label %fail, label %capacity
+capacity:
+  %rounded = add i64 %end, 65535
+  %required64 = lshr i64 %rounded, 16
+  %required = trunc i64 %required64 to i32
+  %pages = call i32 @llvm.wasm.memory.size.i32(i32 0)
+  %need_grow = icmp ugt i32 %required, %pages
+  br i1 %need_grow, label %grow, label %commit
+grow:
+  %delta = sub i32 %required, %pages
+  %old = call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 %delta)
+  %failed = icmp eq i32 %old, -1
+  br i1 %failed, label %fail, label %commit
+commit:
+  store i64 %end, ptr @__slime_heap_ptr, align 8
+  %ret = inttoptr i64 %start to ptr
+  ret ptr %ret
+fail:
+  ret ptr null
+}}
+
 "#, alignment = TrapCode::Alignment as u32, oom = TrapCode::OutOfMemory as u32);
             out.push_str(&include_str!("../wasm_heap.ir").replace("OOM_CODE", &(TrapCode::OutOfMemory as u32).to_string()));
+            let _ = writeln!(out, r#"
+define internal ptr @__slime_try_alloc(i64 %bytes) nounwind #0 {{
+entry:
+  %too_big = icmp ugt i64 %bytes, 4294967295
+  br i1 %too_big, label %fail, label %round
+round:
+  %small = icmp ult i64 %bytes, 8
+  %payload = select i1 %small, i64 8, i64 %bytes
+  %padded = add i64 %payload, 15
+  %aligned = and i64 %padded, -8
+  %oversize = icmp ugt i64 %aligned, 4294967295
+  br i1 %oversize, label %fail, label %alloc
+alloc:
+  %need = trunc i64 %aligned to i32
+  %fresh = call ptr @__slime_try_alloc_aligned(i64 %aligned, i32 8)
+  %null = icmp eq ptr %fresh, null
+  br i1 %null, label %fail, label %finish
+finish:
+  %header = getelementptr %slime.Block, ptr %fresh, i32 0, i32 1
+  store i32 %need, ptr %header, align 4
+  %data = getelementptr %slime.Block, ptr %fresh, i32 1
+  ret ptr %data
+fail:
+  ret ptr null
+}}
+"#);
         }
-        Target::Native => emit_native_allocator(out, false),
+        Target::Native => {
+            emit_native_allocator(out, false);
+            emit_native_try_alloc(out);
+        }
     }
+}
+
+fn emit_native_try_alloc(out: &mut String) {
+    let _ = writeln!(out, "define internal ptr @__slime_try_alloc(i64 %bytes) nounwind #0 {{");
+    let _ = writeln!(out, "  %sz_is_z = icmp eq i64 %bytes, 0");
+    let _ = writeln!(out, "  %sz = select i1 %sz_is_z, i64 8, i64 %bytes");
+    let _ = writeln!(out, "  %p = call ptr @malloc(i64 %sz)");
+    let _ = writeln!(out, "  ret ptr %p");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
 }
 
 pub(crate) fn emit_native_allocator(out: &mut String, record: bool) {

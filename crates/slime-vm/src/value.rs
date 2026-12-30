@@ -65,6 +65,29 @@ impl ColumnData {
         }
     }
 
+    pub fn is_zst(&self) -> bool {
+        matches!(self, Self::Unit(_))
+    }
+
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), TrapCode> {
+        let res = match self {
+            Self::Unit(_) => return Ok(()),
+            Self::Bool(v) => v.try_reserve(additional),
+            Self::I32(v) => v.try_reserve(additional),
+            Self::I64(v) => v.try_reserve(additional),
+            Self::U32(v) => v.try_reserve(additional),
+            Self::U64(v) => v.try_reserve(additional),
+            Self::F32(v) => v.try_reserve(additional),
+            Self::F64(v) => v.try_reserve(additional),
+            Self::Vec2(v) => v.try_reserve(additional),
+            Self::Vec3(v) => v.try_reserve(additional),
+            Self::Vec4(v) => v.try_reserve(additional),
+            Self::Mat4(v) => v.try_reserve(additional),
+            Self::Generic(v) => v.try_reserve(additional),
+        };
+        res.map_err(|_| TrapCode::OutOfMemory)
+    }
+
     pub fn reserve(&mut self, additional: usize) {
         match self {
             Self::Unit(v) => v.reserve(additional),
@@ -396,21 +419,32 @@ impl TableInstance {
         self.dense_to_slot.is_empty()
     }
 
-    pub fn reserve(&mut self, additional: u32) -> bool {
-        let needed = self.len().saturating_add(additional);
+    pub fn try_reserve(&mut self, additional: u32) -> Result<bool, TrapCode> {
+        let needed = self
+            .len()
+            .checked_add(additional)
+            .ok_or(TrapCode::IntegerOverflow)?;
         if needed > self.capacity {
-            // Vec::reserve accepts an increment relative to len, not capacity.
-            let grow = additional;
+            let grow = (needed - self.len()) as usize;
+            let has_heap = !self.columns.iter().all(ColumnData::is_zst);
             for col in &mut self.columns {
-                col.reserve(grow as usize);
+                col.try_reserve(grow)?;
             }
-            self.dense_to_slot.reserve(grow as usize);
+            self.dense_to_slot
+                .try_reserve(grow)
+                .map_err(|_| TrapCode::OutOfMemory)?;
             self.capacity = needed;
-            self.alloc_events += 1;
-            true
+            if has_heap || !self.dense_to_slot.is_empty() || needed > 0 {
+                self.alloc_events += 1;
+            }
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
+    }
+
+    pub fn reserve(&mut self, additional: u32) -> Result<bool, TrapCode> {
+        self.try_reserve(additional)
     }
 
     fn split_row(&self, val: Value) -> Result<Vec<Value>, TrapCode> {
@@ -443,6 +477,7 @@ impl TableInstance {
 
     /// Inserts a row, returning `(HandleValue, did_allocate)`.
     pub fn insert(&mut self, val: Value) -> Result<(HandleValue, bool), TrapCode> {
+        let parts = self.split_row(val)?;
         let mut did_alloc = false;
         let len = self.len();
         if len >= self.capacity {
@@ -451,16 +486,18 @@ impl TableInstance {
             } else {
                 self.capacity.checked_mul(2).ok_or(TrapCode::OutOfMemory)?
             };
+            let grow = (new_cap - len) as usize;
             for col in &mut self.columns {
-                col.reserve((new_cap - self.capacity) as usize);
+                col.try_reserve(grow)?;
             }
-            self.dense_to_slot.reserve((new_cap - self.capacity) as usize);
+            self.dense_to_slot
+                .try_reserve(grow)
+                .map_err(|_| TrapCode::OutOfMemory)?;
             self.capacity = new_cap;
             self.alloc_events += 1;
             did_alloc = true;
         }
 
-        let parts = self.split_row(val)?;
         let dense_idx = len;
         for (col, v) in self.columns.iter_mut().zip(parts) {
             col.push(v)?;
@@ -822,19 +859,26 @@ impl ColumnsInstance {
         self.len == 0
     }
 
-    pub fn reserve(&mut self, additional: u32) -> Result<bool, TrapCode> {
+    pub fn try_reserve(&mut self, additional: u32) -> Result<bool, TrapCode> {
         let needed = self.len.checked_add(additional).ok_or(TrapCode::IntegerOverflow)?;
         if needed > self.capacity {
             let grow = self.capacity.saturating_mul(2).max(needed);
             let extra = (grow - self.len) as usize;
-            for col in &mut self.columns {
-                col.reserve(extra);
+            let all_zst = self.columns.iter().all(ColumnData::is_zst);
+            if !all_zst {
+                for col in &mut self.columns {
+                    col.try_reserve(extra)?;
+                }
             }
             self.capacity = grow;
-            Ok(true)
+            Ok(!all_zst)
         } else {
             Ok(false)
         }
+    }
+
+    pub fn reserve(&mut self, additional: u32) -> Result<bool, TrapCode> {
+        self.try_reserve(additional)
     }
 
     pub fn clear(&mut self) {
@@ -891,22 +935,25 @@ impl ColumnsInstance {
     }
 
     pub fn push(&mut self, val: Value) -> Result<bool, TrapCode> {
+        let parts = self.split_row(val)?;
+        let all_zst = self.columns.iter().all(ColumnData::is_zst);
         let did_alloc = if self.len >= self.capacity {
             let new_cap = if self.capacity == 0 {
                 4
             } else {
                 self.capacity.checked_mul(2).ok_or(TrapCode::OutOfMemory)?
             };
-            let extra = (new_cap - self.len) as usize;
-            for col in &mut self.columns {
-                col.reserve(extra);
+            if !all_zst {
+                let extra = (new_cap - self.len) as usize;
+                for col in &mut self.columns {
+                    col.try_reserve(extra)?;
+                }
             }
             self.capacity = new_cap;
-            true
+            !all_zst
         } else {
             false
         };
-        let parts = self.split_row(val)?;
         for (col, v) in self.columns.iter_mut().zip(parts) {
             col.push(v)?;
         }

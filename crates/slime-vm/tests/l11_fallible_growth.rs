@@ -19,13 +19,14 @@ fn l11_table_reserve_does_not_silently_saturate_on_u32_overflow() {
     let mut tbl = TableInstance::new(1, None, vec![("x".into(), Type::I32)], 0);
     tbl.insert(Value::I32(9)).expect("insert");
     let old_cap = tbl.capacity;
-    let grew = tbl.reserve(u32::MAX);
-    // Note: before fix `Table::reserve` returns `bool` and calls `saturating_add`,
-    // silently treating len=1 + u32::MAX as capacity=u32::MAX!
-    assert!(
-        !grew || tbl.capacity != u32::MAX,
-        "Table::reserve silently saturated capacity to u32::MAX (was {old_cap})"
-    );
+    let err = tbl
+        .reserve(u32::MAX)
+        .expect_err("Table::reserve must reject u32 overflow");
+    assert_eq!(err, TrapCode::IntegerOverflow);
+    assert_eq!(tbl.capacity, old_cap);
+    assert_eq!(tbl.len(), 1);
+    assert_eq!(tbl.try_reserve(u32::MAX), Err(TrapCode::IntegerOverflow));
+    assert_eq!(tbl.capacity, old_cap);
 }
 
 #[test]

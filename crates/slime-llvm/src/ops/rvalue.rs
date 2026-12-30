@@ -900,7 +900,12 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::Alloc { ty, count } => {
                 let (c, _) = self.eval_operand(count)?;
-                let (sz, _) = llvm_type_size_align(self.m, ty, self.opts.target);
+                let (sz, align) = llvm_type_size_align(self.m, ty, self.opts.target);
+                if sz == 0 {
+                    let p = self.next_tmp();
+                    let _ = writeln!(self.out, "  {} = inttoptr i64 {} to ptr", p, align.max(1));
+                    return Ok(p);
+                }
                 let c64 = self.next_tmp();
                 let pair = self.next_tmp();
                 let bytes = self.next_tmp();
@@ -912,9 +917,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(
                     self.out,
                     "  {} = call {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64 {}, i64 {})",
-                    pair,
-                    c64,
-                    sz.max(1)
+                    pair, c64, sz
                 );
                 let _ = writeln!(self.out, "  {} = extractvalue {{ i64, i1 }} {}, 0", bytes, pair);
                 let _ = writeln!(self.out, "  {} = extractvalue {{ i64, i1 }} {}, 1", ovf, pair);

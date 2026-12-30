@@ -266,10 +266,10 @@ fn control_freestanding_no_heap_caller_pulls_zero_allocator_symbols() {
         }
         if target == Target::Native {
             let dir = std::env::temp_dir().join(format!("slime-l11-noheap-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(&dir).expect("create temp dir");
             let ll = dir.join("no_heap.ll");
             let obj = dir.join("no_heap.o");
-            std::fs::write(&ll, &emitted.llvm_ir).unwrap();
+            std::fs::write(&ll, &emitted.llvm_ir).expect("write ll");
             let status = Command::new("clang")
                 .args(["-c", "-O2", "-ffreestanding", "-x", "ir"])
                 .arg(&ll)
@@ -356,4 +356,217 @@ fn l11_container_growth_allocates_all_buffers_before_freeing_or_mutating() {
             );
         }
     }
+}
+
+#[test]
+fn l11_executed_fault_injection_preserves_values_on_llvm_try_reserve() {
+    let m = pair_containers_module();
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O0,
+        trap_mode: TrapMode::TrapCode,
+        ..Default::default()
+    };
+    let emitted = emit_module(&m, &opts).expect("emit pair_grow");
+    let mut patched_ir = emitted
+        .llvm_ir
+        .replace("declare ptr @malloc(i64)", "declare ptr @l11_malloc(i64)")
+        .replace("call ptr @malloc(", "call ptr @l11_malloc(")
+        .replace("declare void @free(ptr)", "declare void @l11_free(ptr)")
+        .replace("call void @free(", "call void @l11_free(");
+    patched_ir.push_str(
+        r#"
+define void @l11_col_new(ptr %out, i32 %cap) nounwind {
+  %c = call %slime.Columns @__slime_col0_new(i32 %cap)
+  store %slime.Columns %c, ptr %out
+  ret void
+}
+define void @l11_col_push(ptr %c, i32 %a, i32 %b) nounwind {
+  %p0 = insertvalue %struct.S0 undef, i32 %a, 0
+  %p1 = insertvalue %struct.S0 %p0, i32 %b, 1
+  call void @__slime_col0_push(ptr %c, %struct.S0 %p1)
+  ret void
+}
+define i32 @l11_col_read_a(ptr %c, i32 %idx) nounwind {
+  %p = call %struct.S0 @__slime_col0_read_at(ptr %c, i32 %idx)
+  %a = extractvalue %struct.S0 %p, 0
+  ret i32 %a
+}
+define i32 @l11_col_read_b(ptr %c, i32 %idx) nounwind {
+  %p = call %struct.S0 @__slime_col0_read_at(ptr %c, i32 %idx)
+  %b = extractvalue %struct.S0 %p, 1
+  ret i32 %b
+}
+define i8 @l11_col_try_reserve(ptr %c, i32 %add) nounwind {
+  %ok = call i1 @__slime_col0_try_reserve(ptr %c, i32 %add)
+  %r = zext i1 %ok to i8
+  ret i8 %r
+}
+define void @l11_col_drop(ptr %c) nounwind {
+  call void @__slime_col_drop(ptr %c, i32 2)
+  ret void
+}
+define void @l11_tbl_new(ptr %out, i32 %tid, i32 %cap) nounwind {
+  %t = call %slime.Table @__slime_tbl0_new(i32 %tid, i32 %cap)
+  store %slime.Table %t, ptr %out
+  ret void
+}
+define void @l11_tbl_insert(ptr %t, i32 %a, i32 %b) nounwind {
+  %p0 = insertvalue %struct.S0 undef, i32 %a, 0
+  %p1 = insertvalue %struct.S0 %p0, i32 %b, 1
+  %h = call %slime.Handle @__slime_tbl0_insert(ptr %t, %struct.S0 %p1)
+  ret void
+}
+define i32 @l11_tbl_read_a(ptr %t, i32 %idx) nounwind {
+  %p = call %struct.S0 @__slime_tbl0_read_at(ptr %t, i32 %idx)
+  %a = extractvalue %struct.S0 %p, 0
+  ret i32 %a
+}
+define i32 @l11_tbl_read_b(ptr %t, i32 %idx) nounwind {
+  %p = call %struct.S0 @__slime_tbl0_read_at(ptr %t, i32 %idx)
+  %b = extractvalue %struct.S0 %p, 1
+  ret i32 %b
+}
+define i8 @l11_tbl_try_reserve(ptr %t, i32 %add) nounwind {
+  %ok = call i1 @__slime_tbl0_try_reserve(ptr %t, i32 %add)
+  %r = zext i1 %ok to i8
+  ret i8 %r
+}
+define void @l11_tbl_drop(ptr %t) nounwind {
+  call void @__slime_tbl_drop(ptr %t, i32 2)
+  ret void
+}
+"#,
+    );
+
+    let harness_c = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct { void *cols; uint32_t len; uint32_t cap; } SlimeCols;
+typedef struct {
+    void *cols; uint32_t len; uint32_t cap; uint32_t tid;
+    uint32_t slen; uint32_t scap; void *slots; void *d2s; void *fl;
+    uint32_t head; uint32_t tail; uint32_t flen;
+} SlimeTbl;
+
+extern void l11_col_new(SlimeCols *out, uint32_t cap);
+extern void l11_col_push(SlimeCols *c, int32_t a, int32_t b);
+extern int32_t l11_col_read_a(SlimeCols *c, uint32_t idx);
+extern int32_t l11_col_read_b(SlimeCols *c, uint32_t idx);
+extern uint8_t l11_col_try_reserve(SlimeCols *c, uint32_t add);
+extern void l11_col_drop(SlimeCols *c);
+
+extern void l11_tbl_new(SlimeTbl *out, uint32_t tid, uint32_t cap);
+extern void l11_tbl_insert(SlimeTbl *t, int32_t a, int32_t b);
+extern int32_t l11_tbl_read_a(SlimeTbl *t, uint32_t idx);
+extern int32_t l11_tbl_read_b(SlimeTbl *t, uint32_t idx);
+extern uint8_t l11_tbl_try_reserve(SlimeTbl *t, uint32_t add);
+extern void l11_tbl_drop(SlimeTbl *t);
+
+static int g_seq = 0;
+static int g_fail_at = 0;
+static int g_live = 0;
+static int g_failed = 0;
+
+void *l11_malloc(uint64_t sz) {
+    g_seq++;
+    if (g_fail_at > 0 && g_seq == g_fail_at) {
+        g_failed++;
+        return NULL;
+    }
+    void *p = malloc((size_t)sz);
+    if (p) g_live++;
+    return p;
+}
+
+void l11_free(void *p) {
+    if (!p) return;
+    g_live--;
+    free(p);
+}
+
+void __slime_trap(int32_t code) {
+    fprintf(stderr, "unexpected trap %d\n", code);
+    exit(100 + code);
+}
+
+int main(void) {
+    for (int k = 1; k <= 2; k++) {
+        g_seq = 0; g_fail_at = 0; g_live = 0; g_failed = 0;
+        SlimeCols c;
+        l11_col_new(&c, 2);
+        l11_col_push(&c, 11, 22);
+        int base_live = g_live;
+        g_seq = 0; g_fail_at = k;
+        uint8_t ok = l11_col_try_reserve(&c, 16);
+        int32_t ga = l11_col_read_a(&c, 0);
+        int32_t gb = l11_col_read_b(&c, 0);
+        if (ok != 0 || g_failed != 1 || c.len != 1 || c.cap != 2 || ga != 11 || gb != 22 || g_live != base_live) {
+            fprintf(stderr, "FAIL col k=%d ok=%u failed=%d len=%u cap=%u pair=(%d,%d) live=%d base=%d\n",
+                    k, ok, g_failed, c.len, c.cap, ga, gb, g_live, base_live);
+            return 1;
+        }
+        g_fail_at = 0;
+        if (l11_col_try_reserve(&c, 16) != 1 || c.cap < 17) return 2;
+        if (l11_col_read_a(&c, 0) != 11 || l11_col_read_b(&c, 0) != 22) return 3;
+        l11_col_drop(&c);
+        if (g_live != 0) return 4;
+    }
+
+    for (int k = 1; k <= 3; k++) {
+        g_seq = 0; g_fail_at = 0; g_live = 0; g_failed = 0;
+        SlimeTbl t;
+        l11_tbl_new(&t, 7, 2);
+        l11_tbl_insert(&t, 33, 44);
+        int base_live = g_live;
+        g_seq = 0; g_fail_at = k;
+        uint8_t ok = l11_tbl_try_reserve(&t, 16);
+        int32_t ga = l11_tbl_read_a(&t, 0);
+        int32_t gb = l11_tbl_read_b(&t, 0);
+        if (ok != 0 || g_failed != 1 || t.len != 1 || t.cap != 2 || ga != 33 || gb != 44 || g_live != base_live) {
+            fprintf(stderr, "FAIL tbl k=%d ok=%u failed=%d len=%u cap=%u pair=(%d,%d) live=%d base=%d\n",
+                    k, ok, g_failed, t.len, t.cap, ga, gb, g_live, base_live);
+            return 5;
+        }
+        g_fail_at = 0;
+        if (l11_tbl_try_reserve(&t, 16) != 1 || t.cap < 17) return 6;
+        if (l11_tbl_read_a(&t, 0) != 33 || l11_tbl_read_b(&t, 0) != 44) return 7;
+        l11_tbl_drop(&t);
+        if (g_live != 0) return 8;
+    }
+
+    printf("PASS: LLVM executed fault injection on columns (2 pts) and table (3 pts)\n");
+    return 0;
+}
+"#;
+    let dir = std::env::temp_dir().join(format!("slime-l11-fault-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let ll = dir.join("pair.ll");
+    let cc = dir.join("harness.c");
+    let bin = dir.join("harness");
+    std::fs::write(&ll, patched_ir).expect("write patched ir");
+    std::fs::write(&cc, harness_c).expect("write harness c");
+    let compile = Command::new("clang")
+        .args(["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wno-override-module"])
+        .arg(&ll)
+        .arg(&cc)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("clang compile fault harness");
+    assert!(
+        compile.status.success(),
+        "clang failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = Command::new(&bin).output().expect("run fault harness");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        run.status.success(),
+        "fault harness failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
 }
