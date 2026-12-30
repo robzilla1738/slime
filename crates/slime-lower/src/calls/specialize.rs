@@ -447,6 +447,9 @@ impl<'a> MirLowerCtx<'a> {
         self.synth_counter += 1;
         let mut func = Function::new(name, ret_ty.clone(), span);
         func.is_no_alloc = outer_bc.func.is_no_alloc;
+        func.is_real_time = outer_bc.func.is_real_time;
+        func.is_may_park = outer_bc.func.is_may_park;
+        func.is_worker_blocking = outer_bc.func.is_worker_blocking;
         func.needs = outer_bc.func.needs.clone();
         let entry = func.add_block();
         func.entry_block = entry;

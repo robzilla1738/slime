@@ -1,7 +1,8 @@
 //! Bounded and rendezvous (zero-capacity) MPMC `Chan<T>`, fair ticket `Lock<T>`,
 //! and wait-for-graph deadlock detector.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -340,18 +341,128 @@ struct RecvWaiter {
     timer_id: Option<u64>,
 }
 
+struct WaitNode<T> {
+    value: T,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Safe O(1) FIFO waiter queue keyed by `TaskId` (slab + HashMap + intrusive links).
+struct WaitQueue<T> {
+    nodes: Vec<Option<WaitNode<T>>>,
+    free: Vec<usize>,
+    index: HashMap<TaskId, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<T> Default for WaitQueue<T> {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            index: HashMap::new(),
+            head: None,
+            tail: None,
+        }
+    }
+}
+
+impl<T> WaitQueue<T> {
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    fn contains(&self, id: TaskId) -> bool {
+        self.index.contains_key(&id)
+    }
+
+    fn get_mut(&mut self, id: TaskId) -> Option<&mut T> {
+        let &slot = self.index.get(&id)?;
+        self.nodes[slot].as_mut().map(|n| &mut n.value)
+    }
+
+    fn push_back(&mut self, id: TaskId, value: T) {
+        if let Some(existing) = self.get_mut(id) {
+            *existing = value;
+            return;
+        }
+        let prev = self.tail;
+        let node = WaitNode {
+            value,
+            prev,
+            next: None,
+        };
+        let slot = if let Some(free_slot) = self.free.pop() {
+            self.nodes[free_slot] = Some(node);
+            free_slot
+        } else {
+            let s = self.nodes.len();
+            self.nodes.push(Some(node));
+            s
+        };
+        if let Some(t) = prev {
+            if let Some(tn) = self.nodes[t].as_mut() {
+                tn.next = Some(slot);
+            }
+        } else {
+            self.head = Some(slot);
+        }
+        self.tail = Some(slot);
+        self.index.insert(id, slot);
+    }
+
+    fn unlink_slot(&mut self, slot: usize) -> Option<T> {
+        let node = self.nodes[slot].take()?;
+        if let Some(p) = node.prev {
+            if let Some(pn) = self.nodes[p].as_mut() {
+                pn.next = node.next;
+            }
+        } else {
+            self.head = node.next;
+        }
+        if let Some(n) = node.next {
+            if let Some(nn) = self.nodes[n].as_mut() {
+                nn.prev = node.prev;
+            }
+        } else {
+            self.tail = node.prev;
+        }
+        self.free.push(slot);
+        Some(node.value)
+    }
+
+    fn pop_front(&mut self, task_id_of: impl Fn(&T) -> TaskId) -> Option<T> {
+        let slot = self.head?;
+        let val = self.unlink_slot(slot)?;
+        self.index.remove(&task_id_of(&val));
+        Some(val)
+    }
+
+    fn remove(&mut self, id: TaskId) -> Option<T> {
+        let slot = self.index.remove(&id)?;
+        self.unlink_slot(slot)
+    }
+}
+
 struct ChanState<T> {
     buf: VecDeque<T>,
     cap: usize,
     closed: bool,
     seq: u64,
-    send_waiters: VecDeque<SendWaiter<T>>,
-    send_outcomes: BTreeMap<TaskId, SendWaitOutcome<T>>,
-    recv_waiters: VecDeque<RecvWaiter>,
+    send_waiters: WaitQueue<SendWaiter<T>>,
+    send_deadlines: BinaryHeap<Reverse<(u64, TaskId)>>,
+    send_outcomes: HashMap<TaskId, SendWaitOutcome<T>>,
+    recv_waiters: WaitQueue<RecvWaiter>,
+    recv_deadlines: BinaryHeap<Reverse<(u64, TaskId)>>,
     /// Values committed directly to a waiting receiver on a rendezvous (`cap == 0`) channel.
     /// Once placed here, the sender has already been granted `SendWaitOutcome::Ok`.
-    recv_handoff: BTreeMap<TaskId, T>,
-    recv_timed_out: BTreeSet<TaskId>,
+    recv_handoff: HashMap<TaskId, T>,
+    recv_timed_out: HashSet<TaskId>,
     peak_len: usize,
     peak_send_waiters: usize,
     peak_recv_waiters: usize,
@@ -410,11 +521,13 @@ impl<T: Send + 'static> Chan<T> {
                 cap: capacity,
                 closed: false,
                 seq: 0,
-                send_waiters: VecDeque::new(),
-                send_outcomes: BTreeMap::new(),
-                recv_waiters: VecDeque::new(),
-                recv_handoff: BTreeMap::new(),
-                recv_timed_out: BTreeSet::new(),
+                send_waiters: WaitQueue::default(),
+                send_deadlines: BinaryHeap::new(),
+                send_outcomes: HashMap::new(),
+                recv_waiters: WaitQueue::default(),
+                recv_deadlines: BinaryHeap::new(),
+                recv_handoff: HashMap::new(),
+                recv_timed_out: HashSet::new(),
                 peak_len: 0,
                 peak_send_waiters: 0,
                 peak_recv_waiters: 0,
@@ -552,7 +665,11 @@ impl<T: Send + 'static> Chan<T> {
     }
 
     fn pop_next_recv_waiter(st: &mut ChanState<T>) -> Option<RecvWaiter> {
-        st.recv_waiters.pop_front()
+        st.recv_waiters.pop_front(|w| w.task_id)
+    }
+
+    fn pop_next_send_waiter(st: &mut ChanState<T>) -> Option<SendWaiter<T>> {
+        st.send_waiters.pop_front(|w| w.task_id)
     }
 
     fn register_wait_cleanup(self: &Arc<Self>, task_id: TaskId) {
@@ -587,7 +704,7 @@ impl<T: Send + 'static> Chan<T> {
                 st.seq = st.seq.saturating_add(1);
                 seq = st.seq;
                 st.recv_total = st.recv_total.saturating_add(1);
-                if let Some(sw) = st.send_waiters.pop_front() {
+                if let Some(sw) = Self::pop_next_send_waiter(&mut st) {
                     cancel_tid = sw.timer_id;
                     st.buf.push_back(sw.value);
                     st.note_len();
@@ -611,7 +728,7 @@ impl<T: Send + 'static> Chan<T> {
                     wg.clear_waiting(sid);
                 }
             } else if st.cap == 0 {
-                if let Some(sw) = st.send_waiters.pop_front() {
+                if let Some(sw) = Self::pop_next_send_waiter(&mut st) {
                     cancel_tid = sw.timer_id;
                     item = sw.value;
                     st.seq = st.seq.saturating_add(1);
@@ -773,12 +890,15 @@ impl<T: Send + 'static> Chan<T> {
                     }
                     return SendWaitState::TimedOut(value);
                 } else {
-                    st.send_waiters.push_back(SendWaiter {
+                    st.send_waiters.push_back(task_id, SendWaiter {
                         task_id,
                         value,
                         deadline_ns,
                         timer_id: None,
                     });
+                    if let Some(dl) = deadline_ns {
+                        st.send_deadlines.push(Reverse((dl, task_id)));
+                    }
                     st.note_send_waiters();
                     let need_timer = deadline_ns.is_some();
                     self.register_wait_cleanup(task_id);
@@ -817,12 +937,15 @@ impl<T: Send + 'static> Chan<T> {
                 }
                 return SendWaitState::TimedOut(value);
             } else {
-                st.send_waiters.push_back(SendWaiter {
+                st.send_waiters.push_back(task_id, SendWaiter {
                     task_id,
                     value,
                     deadline_ns,
                     timer_id: None,
                 });
+                if let Some(dl) = deadline_ns {
+                    st.send_deadlines.push(Reverse((dl, task_id)));
+                }
                 st.note_send_waiters();
                 let need_timer = deadline_ns.is_some();
                 self.register_wait_cleanup(task_id);
@@ -853,7 +976,7 @@ impl<T: Send + 'static> Chan<T> {
         let mut stale = false;
         {
             let mut st = self.lock_state();
-            if let Some(w) = st.send_waiters.iter_mut().find(|w| w.task_id == task_id) {
+            if let Some(w) = st.send_waiters.get_mut(task_id) {
                 w.timer_id = Some(timer_id);
             } else {
                 stale = true;
@@ -868,7 +991,7 @@ impl<T: Send + 'static> Chan<T> {
         let mut stale = false;
         {
             let mut st = self.lock_state();
-            if let Some(w) = st.recv_waiters.iter_mut().find(|w| w.task_id == task_id) {
+            if let Some(w) = st.recv_waiters.get_mut(task_id) {
                 w.timer_id = Some(timer_id);
             } else {
                 stale = true;
@@ -923,7 +1046,7 @@ impl<T: Send + 'static> Chan<T> {
                 st.seq = st.seq.saturating_add(1);
                 seq = st.seq;
                 st.recv_total = st.recv_total.saturating_add(1);
-                if let Some(sw) = st.send_waiters.pop_front() {
+                if let Some(sw) = Self::pop_next_send_waiter(&mut st) {
                     cancel_tid = sw.timer_id;
                     st.buf.push_back(sw.value);
                     st.note_len();
@@ -950,7 +1073,7 @@ impl<T: Send + 'static> Chan<T> {
                     }
                 }
             } else if st.cap == 0 && !st.send_waiters.is_empty() {
-                let sw = st.send_waiters.pop_front().expect("checked non-empty");
+                let sw = Self::pop_next_send_waiter(&mut st).expect("checked non-empty");
                 cancel_tid = sw.timer_id;
                 item = sw.value;
                 st.seq = st.seq.saturating_add(1);
@@ -971,25 +1094,36 @@ impl<T: Send + 'static> Chan<T> {
                 }
                 return (RecvWaitState::Closed, 0);
             } else if cancelled {
-                st.recv_waiters.retain(|w| w.task_id != task_id);
+                st.recv_waiters.remove(task_id);
                 if let Some(wg) = &self.wait_graph {
                     wg.clear_waiting(task_id);
                 }
                 return (RecvWaitState::Cancelled, 0);
             } else if deadline_ns.is_some_and(|dl| now_ns >= dl) {
-                st.recv_waiters.retain(|w| w.task_id != task_id);
+                st.recv_waiters.remove(task_id);
                 if let Some(wg) = &self.wait_graph {
                     wg.clear_waiting(task_id);
                 }
                 return (RecvWaitState::TimedOut, 0);
             } else {
-                if !st.recv_waiters.iter().any(|w| w.task_id == task_id) {
-                    st.recv_waiters.push_back(RecvWaiter {
+                if !st.recv_waiters.contains(task_id) {
+                    st.recv_waiters.push_back(
                         task_id,
-                        deadline_ns,
-                        timer_id: None,
-                    });
+                        RecvWaiter {
+                            task_id,
+                            deadline_ns,
+                            timer_id: None,
+                        },
+                    );
+                    if let Some(dl) = deadline_ns {
+                        st.recv_deadlines.push(Reverse((dl, task_id)));
+                    }
                     st.note_recv_waiters();
+                } else if let Some(existing) = st.recv_waiters.get_mut(task_id) {
+                    existing.deadline_ns = deadline_ns;
+                    if let Some(dl) = deadline_ns {
+                        st.recv_deadlines.push(Reverse((dl, task_id)));
+                    }
                 }
                 let need_timer = deadline_ns.is_some();
                 self.register_wait_cleanup(task_id);
@@ -1056,9 +1190,7 @@ impl<T: Send + 'static> Chan<T> {
         let mut timer_id = None;
         let removed_val = {
             let mut st = self.lock_state();
-            let pos = st.send_waiters.iter().position(|w| w.task_id == task_id);
-            if let Some(i) = pos {
-                let sw = st.send_waiters.remove(i).expect("valid index");
+            if let Some(sw) = st.send_waiters.remove(task_id) {
                 timer_id = sw.timer_id;
                 if let Some(wg) = &self.wait_graph {
                     wg.clear_waiting(task_id);
@@ -1078,8 +1210,7 @@ impl<T: Send + 'static> Chan<T> {
         let mut timer_id = None;
         let handoff = {
             let mut st = self.lock_state();
-            if let Some(pos) = st.recv_waiters.iter().position(|w| w.task_id == task_id) {
-                let rw = st.recv_waiters.remove(pos).expect("valid index");
+            if let Some(rw) = st.recv_waiters.remove(task_id) {
                 timer_id = rw.timer_id;
             }
             st.recv_timed_out.remove(&task_id);
@@ -1099,41 +1230,52 @@ impl<T: Send + 'static> Chan<T> {
         let mut cancel_timers = Vec::new();
         {
             let mut st = self.lock_state();
-            let mut remaining_s = VecDeque::with_capacity(st.send_waiters.len());
-            while let Some(sw) = st.send_waiters.pop_front() {
-                if sw.deadline_ns.is_some_and(|dl| now_ns >= dl) {
+            while let Some(&Reverse((dl, id))) = st.send_deadlines.peek() {
+                if dl > now_ns {
+                    break;
+                }
+                let _ = st.send_deadlines.pop();
+                let due = st
+                    .send_waiters
+                    .get_mut(id)
+                    .is_some_and(|w| w.deadline_ns.is_some_and(|w_dl| w_dl == dl && now_ns >= w_dl));
+                if !due {
+                    continue;
+                }
+                if let Some(sw) = st.send_waiters.remove(id) {
                     if let Some(tid) = sw.timer_id {
                         cancel_timers.push(tid);
                     }
-                    let id = sw.task_id;
                     st.send_outcomes.insert(id, SendWaitOutcome::TimedOut(sw.value));
                     if let Some(wg) = &self.wait_graph {
                         wg.clear_waiting(id);
                     }
                     woken.push(id);
-                } else {
-                    remaining_s.push_back(sw);
                 }
             }
-            st.send_waiters = remaining_s;
-
-            let mut remaining_r = VecDeque::with_capacity(st.recv_waiters.len());
-            while let Some(rw) = st.recv_waiters.pop_front() {
-                if rw.deadline_ns.is_some_and(|dl| now_ns >= dl) {
+            while let Some(&Reverse((dl, id))) = st.recv_deadlines.peek() {
+                if dl > now_ns {
+                    break;
+                }
+                let _ = st.recv_deadlines.pop();
+                let due = st
+                    .recv_waiters
+                    .get_mut(id)
+                    .is_some_and(|w| w.deadline_ns.is_some_and(|w_dl| w_dl == dl && now_ns >= w_dl));
+                if !due {
+                    continue;
+                }
+                if let Some(rw) = st.recv_waiters.remove(id) {
                     if let Some(tid) = rw.timer_id {
                         cancel_timers.push(tid);
                     }
-                    let id = rw.task_id;
                     st.recv_timed_out.insert(id);
                     if let Some(wg) = &self.wait_graph {
                         wg.clear_waiting(id);
                     }
                     woken.push(id);
-                } else {
-                    remaining_r.push_back(rw);
                 }
             }
-            st.recv_waiters = remaining_r;
         }
         for tid in cancel_timers {
             self.cancel_timer(Some(tid));
@@ -1195,30 +1337,18 @@ impl<T: Send + 'static> Chan<T> {
         let mut cancel_timers = Vec::new();
         {
             let mut st = self.lock_state();
-            let mut keep_s = VecDeque::with_capacity(st.send_waiters.len());
-            while let Some(sw) = st.send_waiters.pop_front() {
-                if sw.task_id == task_id {
-                    if let Some(tid) = sw.timer_id {
-                        cancel_timers.push(tid);
-                    }
-                    st.send_outcomes
-                        .insert(task_id, SendWaitOutcome::Cancelled(sw.value));
-                } else {
-                    keep_s.push_back(sw);
+            if let Some(sw) = st.send_waiters.remove(task_id) {
+                if let Some(tid) = sw.timer_id {
+                    cancel_timers.push(tid);
+                }
+                st.send_outcomes
+                    .insert(task_id, SendWaitOutcome::Cancelled(sw.value));
+            }
+            if let Some(rw) = st.recv_waiters.remove(task_id) {
+                if let Some(tid) = rw.timer_id {
+                    cancel_timers.push(tid);
                 }
             }
-            st.send_waiters = keep_s;
-            let mut keep_r = VecDeque::with_capacity(st.recv_waiters.len());
-            while let Some(rw) = st.recv_waiters.pop_front() {
-                if rw.task_id == task_id {
-                    if let Some(tid) = rw.timer_id {
-                        cancel_timers.push(tid);
-                    }
-                } else {
-                    keep_r.push_back(rw);
-                }
-            }
-            st.recv_waiters = keep_r;
             st.recv_timed_out.remove(&task_id);
         }
         for tid in cancel_timers {
@@ -1252,7 +1382,7 @@ impl<T: Send + 'static> Chan<T> {
             st.seq = st.seq.saturating_add(1);
             seq = st.seq;
             let mut s_ids = Vec::with_capacity(st.send_waiters.len());
-            while let Some(sw) = st.send_waiters.pop_front() {
+            while let Some(sw) = Self::pop_next_send_waiter(&mut st) {
                 if let Some(tid) = sw.timer_id {
                     cancel_timers.push(tid);
                 }
@@ -1260,14 +1390,16 @@ impl<T: Send + 'static> Chan<T> {
                 st.send_outcomes
                     .insert(sw.task_id, SendWaitOutcome::Closed(sw.value));
             }
+            st.send_deadlines.clear();
             senders = s_ids;
             let mut r_ids = Vec::with_capacity(st.recv_waiters.len());
-            while let Some(rw) = st.recv_waiters.pop_front() {
+            while let Some(rw) = Self::pop_next_recv_waiter(&mut st) {
                 if let Some(tid) = rw.timer_id {
                     cancel_timers.push(tid);
                 }
                 r_ids.push(rw.task_id);
             }
+            st.recv_deadlines.clear();
             receivers = r_ids;
             if let Some(wg) = &self.wait_graph {
                 for &id in senders.iter().chain(receivers.iter()) {

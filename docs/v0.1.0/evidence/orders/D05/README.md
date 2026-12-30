@@ -26,7 +26,7 @@
 
 ## 2. Deliverables & SHA-256 Digests
 
-Renewed claim `--writes crates/slime-check/src/checker/incremental.rs,crates/slime-check/src/calls/methods.rs,crates/slime-check/src/secret,crates/slime-lower/src/t13_t20_t21.rs,std/crypto,std/crypto_native` (plus 1-line `mod secret;` registration in `crates/slime-check/src/lib.rs` and `crates/slime-check/tests/d05_secret_semantics.rs`).
+Renewed claim `--writes crates/slime-check/src/checker/incremental.rs,crates/slime-check/src/calls/methods.rs,crates/slime-check/src/secret,crates/slime-lower/src/t13_t20_t21.rs,std/crypto,native/crypto_openssl` (plus 1-line `mod secret;` registration in `crates/slime-check/src/lib.rs` and `crates/slime-check/tests/d05_secret_semantics.rs`; native C provider subsequently moved outside `std/` to `native/crypto_openssl/` so consumers of `std/` do not hit `E0221`).
 
 - **Static `Secret<T>` & constant-time checker** (`crates/slime-check/src/secret/{mod.rs,analyzer.rs,calls.rs}`, `crates/slime-check/src/checker/incremental.rs`, `crates/slime-check/src/lib.rs`):
   - Returns immediately when `!hir.has_secrets` (O(1) exit on ordinary modules).
@@ -36,7 +36,7 @@ Renewed claim `--writes crates/slime-check/src/checker/incremental.rs,crates/sli
   - `Secret.declassify_ct_bit(bit: u8) -> u8`: forbidden when `branch_depth > 0` (`E0336`, returns `Taint::DIRECT`), and masked with `BinOp::BitAnd` `1` in MIR lowering so at most 1 bit (`0` or `1`) is ever returned across VM, JIT, and native.
   - `Secret.declassify_ciphertext(buf: [u8]) -> ()`: forbidden when `branch_depth > 0` (`E0336`, returns `Taint::DIRECT`); unwraps `as_slice`/`as_mut_slice`/`Index { Range }` via `place_root_and_field` and clears only the targeted field/element (never sibling secret fields or whole-struct taint).
   - Invoked at exactly 3 audited sites in `std/crypto/src/lib.slime`: `hmac_sha256_verify_ct`, `aead_open_ct` (verdict bit only; plaintext `out_pt` remains tainted), and `aead_seal_into` (completed ciphertext `out`).
-- **Native OpenSSL `libcrypto` provider** (`std/crypto_native/`): relocated outside `std/crypto/` (and outside `runtime/` to leave C01's `42,009` ratchet untouched) so pure-Slime `std/crypto` works as a zero-capability path dependency.
+- **Native OpenSSL `libcrypto` provider** (`native/crypto_openssl/`): relocated outside `std/` (and outside `runtime/` to leave C01's `42,009` ratchet untouched) so pure-Slime `std/crypto` and `std/` package consumers work with zero `E0221` errors.
 - **Pure Slime `crypto` package** (`std/crypto/slime.toml`, `std/crypto/src/lib.slime`): portable `@no_alloc` RFC/FIPS implementations with `Key32`/`SecretKey32` wrapping `Secret<[u8; 32]>`, non-`@copy` `NonceGen`, full-byte KAT tests, and `d05_kat_parity_mask()` (8-bit mask `255`).
 - **Audit readiness packet** (`std/crypto/AUDIT.md`).
 
@@ -50,10 +50,10 @@ e49178fd5022b15375c9613feeff14d5c9f70fb2f10a44a8708c617f9921266d  crates/slime-c
 66852fbc4b31ddf59841fac5034cec442eddc5ec7c7d36e5dbb9e8c07c6fcf82  std/crypto/AUDIT.md
 d38186ca3ba7aca2d10650d2ff196dbfffcedef2897f0304fee2fdb46124aafd  std/crypto/slime.toml
 6748b4e6d12e92f8e114638f068bcd34a54b9b2c3928cf5f9a72977f4b59f9d1  std/crypto/src/lib.slime
-4a188797e3cca4e13a4cc2c0df0b8d506af3fb8b3d6b84868e59c6bb493579a5  std/crypto_native/bench_d05_timing.c
-92572a7e3e272c2c4533d9fe1d8dc5ea2e60b7d0fae0e34afa2cecf872f3c536  std/crypto_native/slime_crypto.h
-93049c114535e6039f9bdbfac16f476663cb1d5899e5aae4e87285b8b53c4de5  std/crypto_native/slime_crypto_openssl.c
-7970769d53aeda533af1f5f1aba019f94630a57d106050ea4d30a0bbfe31b768  std/crypto_native/test_slime_crypto_vectors.c
+4a188797e3cca4e13a4cc2c0df0b8d506af3fb8b3d6b84868e59c6bb493579a5  native/crypto_openssl/bench_d05_timing.c
+92572a7e3e272c2c4533d9fe1d8dc5ea2e60b7d0fae0e34afa2cecf872f3c536  native/crypto_openssl/slime_crypto.h
+93049c114535e6039f9bdbfac16f476663cb1d5899e5aae4e87285b8b53c4de5  native/crypto_openssl/slime_crypto_openssl.c
+7970769d53aeda533af1f5f1aba019f94630a57d106050ea4d30a0bbfe31b768  native/crypto_openssl/test_slime_crypto_vectors.c
 ```
 
 ## 3. Round 1 (`#575`) & Round 2 (`#606`) Fixes
@@ -65,7 +65,7 @@ All 5 Round 2 defects fixed with regressions:
 2. **`Secret.declassify_ct_bit` guard & `& 1u8` mask (`calls.rs`, `t13_t20_t21.rs`):** rejects calls when `branch_depth > 0` with `E0336` (returning `Taint::DIRECT`), and emits `BinOp::BitAnd` with `ConstValue::U32(1)` in MIR lowering. Verified `0x42 -> 0`, `0x43 -> 1` across VM, JIT, and native (`MASK_VM=1`, `MASK_JIT=1`, `MASK_NATIVE=1`).
 3. **Inline `a.as_slice()[0]` & `a[0..2][0]` (`analyzer.rs`):** added `resolve_container_elem_taint` unwrapping `Index { Range }` and `as_slice`/`as_mut_slice`/`slice`/`clone`/`to_vec`/`split_at`.
 4. **`String.push_str` / `insert_str` (`calls.rs`):** added `Ty::String` plus `push_str`, `push_char`, and `insert_str` propagating whole-string taint into `locals[root]`.
-5. **Real zero-capability path-dep consumer (`std/crypto_native/`):** moved `std/crypto/native/` to `std/crypto_native/` so `[dependencies] crypto = { path = "<repo>/std/crypto" }` compiles and runs cleanly with zero `E0221` errors (`consumer` -> `std/crypto`: `ok`, `CONSUMER_NATIVE=255`; `aead_probe` -> `std/crypto`: `ok`).
+5. **Real zero-capability path-dep consumer (`native/crypto_openssl/`):** moved `std/crypto/native/` outside `std/` to `native/crypto_openssl/` so `[dependencies] crypto = { path = "<repo>/std/crypto" }` and `std/` consumers compile and run cleanly with zero `E0221` errors (`consumer` -> `std/crypto`: `ok`, `CONSUMER_NATIVE=255`; `aead_probe` -> `std/crypto`: `ok`).
 
 ## 4. Proof-First & Test Results
 
@@ -88,9 +88,9 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --lo
 
 On Apple M5 Max (`OpenSSL 4.1.1`), `EVP_DecryptFinal_ex(EVP_chacha20_poly1305())` leaked ~62–66 ns on tag validation (`EVP_DecryptFinal_ex valid=27.70 ns invalid=94.18 ns`; `CRYPTO_memcmp eq=0.01 ns neq=0.01 ns`). Initial `slime_aead_open_64B` measured `|t_crop|=1101.804` (`366.97` vs `431.21`), then `|t_crop|=1042.307` (`397.21` vs `459.44`) with an unconditional `volatile` mask wipe. Switching `slime_crypto_aead_open` to `EVP_chacha20()` + `EVP_MAC("POLY1305")` + `CRYPTO_memcmp()` + unconditional `volatile` mask wipe eliminated the leak on both Apple M5 Max and AMD EPYC Linux x86-64.
 
-## 6. Known-Answer Vectors, Sanitizers & Timing Results (`std/crypto_native/`)
+## 6. Known-Answer Vectors, Sanitizers & Timing Results (`native/crypto_openssl/`)
 
-Note: `std/crypto_native/` contains the exact byte-identical C/H files moved from `std/crypto/native/` (same SHA-256 digests).
+Note: `native/crypto_openssl/` contains the exact byte-identical C/H files moved from `std/crypto/native/` (same SHA-256 digests).
 
 ### macOS ARM64 (`Apple M5 Max`, `Apple clang 21.0.0`, `OpenSSL 4.1.1`, `cntfrq=1000000000`)
 
@@ -98,18 +98,18 @@ Note: `std/crypto_native/` contains the exact byte-identical C/H files moved fro
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 /usr/bin/clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
-  -I/opt/homebrew/opt/openssl/include -Istd/crypto_native \
-  std/crypto_native/slime_crypto_openssl.c std/crypto_native/test_slime_crypto_vectors.c \
+  -I/opt/homebrew/opt/openssl/include -Inative/crypto_openssl \
+  native/crypto_openssl/slime_crypto_openssl.c native/crypto_openssl/test_slime_crypto_vectors.c \
   -L/opt/homebrew/opt/openssl/lib -lcrypto -o "$TMP/test_kat_asan"
 "$TMP/test_kat_asan"
 /usr/bin/clang -std=c11 -O2 -Wall -Wextra -Werror \
-  -I/opt/homebrew/opt/openssl/include -Istd/crypto_native \
-  std/crypto_native/slime_crypto_openssl.c std/crypto_native/bench_d05_timing.c \
+  -I/opt/homebrew/opt/openssl/include -Inative/crypto_openssl \
+  native/crypto_openssl/slime_crypto_openssl.c native/crypto_openssl/bench_d05_timing.c \
   -L/opt/homebrew/opt/openssl/lib -lcrypto -lm -o "$TMP/bench_d05_timing"
 "$TMP/bench_d05_timing" --full
 ```
 
-- Round 3 ASan+UBSan KAT from `std/crypto_native/`: `PASS: all D05 OpenSSL KAT vectors and misuse checks passed`.
+- Round 3 ASan+UBSan KAT from `native/crypto_openssl/`: `PASS: all D05 OpenSSL KAT vectors and misuse checks passed`.
 - Round 2 `--full` 1,000,000-sample timing (byte-identical C sources):
 
 ```text

@@ -136,6 +136,9 @@ bool slime_par_for_reduce(
     if (workers == 0) {
         workers = 1;
     }
+    if (workers > 64u) {
+        workers = 64u;
+    }
     if (workers > n_ranges) {
         workers = n_ranges;
     }
@@ -2824,7 +2827,7 @@ static st_thread_ret_t ST_THREAD_CALL st_blocking_worker_main(void *arg) {
             }
             size_t adm_blk_cap = pool->max_admission > 1u ? (pool->max_admission - 1u) : 1u;
             bool room = pool->active_blocking < adm_blk_cap
-                && (pool->active_cpu + pool->active_blocking < pool->max_admission || pool->max_admission == 0);
+                && (atomic_load_explicit(&pool->active_cpu_atomic, memory_order_seq_cst) + pool->active_blocking < pool->max_admission || pool->max_admission == 0);
             if (pool->blk_head && (pool->blk_stop || room)) break;
             st_cond_wait(&pool->blk_cv, &pool->blk_mu);
         }
@@ -2854,6 +2857,9 @@ static st_thread_ret_t ST_THREAD_CALL st_blocking_worker_main(void *arg) {
         }
         st_mutex_lock(&pool->blk_mu);
         pool->active_blocking--;
+        if (pool->active_blocking == 0u && pool->blk_queue_len == 0u && !pool->blk_stop) {
+            atomic_store_explicit(&pool->blk_engaged, 0u, memory_order_seq_cst);
+        }
         st_cond_broadcast(&pool->blk_cv);
         st_mutex_unlock(&pool->blk_mu);
         st_blocking_job_unref(job);
@@ -2864,6 +2870,7 @@ static st_thread_ret_t ST_THREAD_CALL st_blocking_worker_main(void *arg) {
 static void st_blocking_pool_shutdown(slime_task_pool_t *pool) {
     st_mutex_lock(&pool->blk_mu);
     pool->blk_stop = true;
+    atomic_store_explicit(&pool->blk_engaged, 1u, memory_order_seq_cst);
     st_cond_broadcast(&pool->blk_cv);
     size_t n = pool->blk_helper_count;
     st_thread_t *threads = pool->blk_helpers;
@@ -2893,6 +2900,9 @@ static bool st_blocking_unlink_locked(slime_task_pool_t *pool, st_blocking_job_t
     job->next = NULL;
     job->queued = false;
     if (pool->blk_queue_len > 0) pool->blk_queue_len--;
+    if (pool->active_blocking == 0u && pool->blk_queue_len == 0u && !pool->blk_stop) {
+        atomic_store_explicit(&pool->blk_engaged, 0u, memory_order_seq_cst);
+    }
     return true;
 }
 
@@ -2928,6 +2938,45 @@ void slime_task_pool_get_stats(slime_task_pool_t *pool, slime_task_pool_stats_t 
     st_mutex_unlock(&pool->blk_mu);
     out->parked_count = slime_task_pool_parked_count(pool);
     out->approx_bytes = slime_task_pool_approx_bytes(pool);
+    size_t ready = atomic_load_explicit(&pool->ready_count, memory_order_relaxed);
+    size_t running = atomic_load_explicit(&pool->running_count, memory_order_relaxed);
+    size_t waiting_permit = atomic_load_explicit(&pool->waiting_permit_count, memory_order_relaxed);
+    out->ready_count = ready;
+    out->running_count = running;
+    out->runnable_count = ready + running + waiting_permit;
+    out->live_tasks = out->runnable_count + out->parked_count;
+    size_t stack_res = atomic_load_explicit(&pool->reserved_stack_bytes, memory_order_relaxed);
+    out->reserved_bytes = out->approx_bytes + stack_res;
+    size_t stack_committed = 0;
+#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
+    st_mutex_lock(&pool->mu);
+    for (size_t i = 0; i < pool->slots_cap; i++) {
+        for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
+            if (e->fiber && atomic_load_explicit(&e->status, memory_order_acquire) != ST_RUNNING) {
+                stack_committed += st_fiber_resident_bytes(e->fiber);
+            }
+        }
+    }
+    st_mutex_unlock(&pool->mu);
+    for (size_t i = 0; i < pool->num_workers; i++) {
+        st_queue_t *q = &pool->queues[i];
+        st_fiber_t *sp = atomic_exchange_explicit(&q->spare_fiber, NULL, memory_order_acquire);
+        if (sp) {
+            atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+            stack_committed += st_fiber_resident_bytes(sp);
+            st_fiber_release(pool, i, sp);
+        }
+        st_mutex_lock(&q->mu);
+        for (size_t j = 0; j < q->extra_fibers_len; j++) {
+            stack_committed += st_fiber_resident_bytes(q->extra_fibers[j]);
+        }
+        st_mutex_unlock(&q->mu);
+    }
+#endif
+    out->committed_bytes = out->approx_bytes + stack_committed;
+    out->fiber_cache_count = atomic_load_explicit(&pool->fiber_cache_count, memory_order_relaxed);
+    out->fiber_cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
+    out->stack_bytes = pool->fiber_stack_bytes ? pool->fiber_stack_bytes : (256u * 1024u);
 #if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
     out->reactor_wake_count = atomic_load_explicit(&pool->reactor_wake_count, memory_order_relaxed);
     out->last_wake_latency_ns = atomic_load_explicit(&pool->last_wake_latency_ns, memory_order_relaxed);
@@ -3000,6 +3049,7 @@ int slime_task_run_blocking(
         free(job);
         return err;
     }
+    atomic_store_explicit(&pool->blk_engaged, 1u, memory_order_seq_cst);
     job->queued = true;
     job->prev = pool->blk_tail;
     if (pool->blk_tail) pool->blk_tail->next = job;
@@ -3022,6 +3072,9 @@ int slime_task_run_blocking(
     }
     if (pool->blk_helper_count == 0) {
         (void)st_blocking_unlink_locked(pool, job);
+        if (pool->active_blocking == 0u && pool->blk_queue_len == 0u && !pool->blk_stop) {
+            atomic_store_explicit(&pool->blk_engaged, 0u, memory_order_seq_cst);
+        }
         st_mutex_unlock(&pool->blk_mu);
         st_cond_destroy(&job->cv);
         st_mutex_destroy(&job->mu);

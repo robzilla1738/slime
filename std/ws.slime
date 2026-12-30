@@ -74,6 +74,7 @@ pub enum WsFrameError {
     MaskForbidden,
     NonCanonicalLength,
     PayloadTooLarge,
+    InvalidCloseLength,
 }
 
 @copy
@@ -153,6 +154,9 @@ pub fn parse_frame_header(
         }
         if payload_len > 125u64 {
             return Err(.ControlTooLarge)
+        }
+        if opcode == .Close && payload_len == 1u64 {
+            return Err(.InvalidCloseLength)
         }
     }
     if payload_len > max_payload {
@@ -249,6 +253,11 @@ test "ws header parsing rejects protocol violations and masks round-trip" {
     // Mask required check.
     match parse_frame_header([0x81u8, 0x02u8], true, false, 1024u64) {
         Err(.MaskRequired) => { assert true },
+        _ => { assert false },
+    }
+    // 1-byte Close payload rejected (RFC 6455 §5.5.1).
+    match parse_frame_header([0x88u8, 0x01u8], false, false, 1024u64) {
+        Err(.InvalidCloseLength) => { assert true },
         _ => { assert false },
     }
 

@@ -344,7 +344,7 @@ fn h2spec_conformance_suite() {
     // 13. HEADERS + 2 CONTINUATION frames reassemble cleanly.
     let mut cli = H2Connection::new(false);
     let hblock = cli.encoder.encode(
-        &[(":method", "POST"), (":path", "/rpc"), ("x-trace", "abc123def456")],
+        &[(":method", "POST"), (":scheme", "https"), (":path", "/rpc"), ("x-trace", "abc123def456")],
         true,
     );
     let p1 = hblock[..2].to_vec();
@@ -374,7 +374,7 @@ fn h2spec_conformance_suite() {
     let mut pad_srv = H2Connection::new(true);
     pad_srv.consume_preface(CLIENT_PREFACE).expect("pref");
     let mut padded_hdr = vec![3u8]; // pad len = 3
-    padded_hdr.extend_from_slice(&cli.encoder.encode(&[(":method", "POST")], true));
+    padded_hdr.extend_from_slice(&cli.encoder.encode(&[(":method", "POST"), (":scheme", "https"), (":path", "/")], true));
     padded_hdr.extend_from_slice(&[0u8; 3]);
     let mut ph_frame = H2Frame::headers(1, padded_hdr, false, true);
     ph_frame.header.flags |= 0x8;
@@ -394,7 +394,7 @@ fn h2spec_conformance_suite() {
     // 16. Connection & per-stream flow-control exhaustion and replenishment.
     let mut fc_srv = H2Connection::new(true);
     fc_srv.consume_preface(CLIENT_PREFACE).expect("pref");
-    let open_hdr = fc_srv.encoder.encode(&[(":method", "POST")], true);
+    let open_hdr = fc_srv.encoder.encode(&[(":method", "POST"), (":scheme", "https"), (":path", "/")], true);
     fc_srv.receive_frame(H2Frame::headers(1, open_hdr, false, true)).expect("open 1");
     fc_srv.streams.get_mut(&1).expect("s1").recv_window = 5;
     assert_eq!(
@@ -463,13 +463,13 @@ fn h2spec_conformance_suite() {
         fc_srv.receive_frame(H2Frame::headers(2, vec![0x82], true, true)).expect_err("even").code,
         H2ErrorCode::ProtocolError
     );
-    fc_srv.receive_frame(H2Frame::headers(5, vec![0x82], true, true)).expect("open 5");
+    fc_srv.receive_frame(H2Frame::headers(5, vec![0x82, 0x87, 0x84], true, true)).expect("open 5");
     assert_eq!(
-        fc_srv.receive_frame(H2Frame::headers(3, vec![0x82], true, true)).expect_err("non-mono").code,
+        fc_srv.receive_frame(H2Frame::headers(3, vec![0x82, 0x87, 0x84], true, true)).expect_err("non-mono").code,
         H2ErrorCode::ProtocolError
     );
     assert_eq!(
-        fc_srv.receive_frame(H2Frame::headers(5, vec![0x82], true, true)).expect_err("closed").code,
+        fc_srv.receive_frame(H2Frame::headers(5, vec![0x82, 0x87, 0x84], true, true)).expect_err("closed").code,
         H2ErrorCode::StreamClosed
     );
     assert_eq!(
@@ -1000,7 +1000,7 @@ fn order_service_39_scenarios() {
     h2_srv.consume_preface(CLIENT_PREFACE).expect("pref");
     h2_srv.outbound.clear();
     let raw_req = get_env.encode_binary();
-    h2_cli.send_headers(1, &[(":method", "POST"), (":path", "/__slime_rpc")], false, true).expect("ch");
+    h2_cli.send_headers(1, &[(":method", "POST"), (":scheme", "https"), (":path", "/__slime_rpc")], false, true).expect("ch");
     h2_cli.send_data(1, raw_req.clone(), true).expect("cd");
     for f in h2_cli.outbound.drain(..) {
         h2_srv.receive_frame(f).expect("srv rx");

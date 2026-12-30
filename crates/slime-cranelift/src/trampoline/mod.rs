@@ -493,6 +493,41 @@ pub(crate) fn call_osr_entry(
     invoke_code_addr(ctx_ptr, func_id, code_addr, raw_locals, ret_buf)
 }
 
+/// Safely invokes a finalized `cranelift-jit` SIMD or `@lanes` kernel using
+/// the unified calling convention (`args` holds pointers/counts as `u64`).
+///
+/// Validates non-null code pointer and runs with a fresh [`JitContext`] so
+/// callers (including `#![deny(unsafe_code)]` tests) stay completely safe.
+pub fn call_simd_kernel(
+    jit: &cranelift_jit::JITModule,
+    func_id: cranelift_module::FuncId,
+    args: &[u64],
+) -> u32 {
+    let code_ptr = jit.get_finalized_function(func_id);
+    if code_ptr.is_null() {
+        return TrapCode::Panic as u32;
+    }
+    let mut ctx = JitContext {
+        dispatch_table: ptr::null(),
+        dispatch_len: 0,
+        trap_span_file: 0,
+        trap_span_start: 0,
+        trap_span_end: 0,
+        trap_code: 0,
+        call_depth: 0,
+        max_call_depth: 1024,
+        host_ptr: ptr::null_mut(),
+        edit_words: ptr::null(),
+        trap_operand_kind: 0,
+        trap_val0: 0,
+        trap_val1: 0,
+        frame_stack_ptr: ptr::null_mut(),
+        frame_stack_len: 0,
+    };
+    let mut ret_buf = [0u8; 8];
+    invoke_code_addr(ptr::from_mut(&mut ctx), 0, code_ptr as usize, args, &mut ret_buf)
+}
+
 fn invoke_code_addr(
     ctx_ptr: *mut JitContext,
     func_id: u32,

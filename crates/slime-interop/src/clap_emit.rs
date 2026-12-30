@@ -95,8 +95,18 @@ pub fn emit_clap_descriptor_header(contract: &AudioContract, options: &ClapEmitO
     );
     let _ = writeln!(
         out,
+        "_Static_assert(_Alignof({state_ty}) == {}, \"CLAP state alignment mismatch\");",
+        contract.state.align
+    );
+    let _ = writeln!(
+        out,
         "_Static_assert(sizeof({params_ty}) == {}, \"CLAP params size mismatch\");",
         contract.params_struct.byte_size
+    );
+    let _ = writeln!(
+        out,
+        "_Static_assert(_Alignof({params_ty}) == {}, \"CLAP params alignment mismatch\");",
+        contract.params_struct.align
     );
     for p in &contract.params {
         let _ = writeln!(
@@ -110,6 +120,11 @@ pub fn emit_clap_descriptor_header(contract: &AudioContract, options: &ClapEmitO
             out,
             "_Static_assert(sizeof({}) == {}, \"CLAP cmd size mismatch\");",
             cmd.name, cmd.byte_size
+        );
+        let _ = writeln!(
+            out,
+            "_Static_assert(_Alignof({}) == {}, \"CLAP cmd alignment mismatch\");",
+            cmd.name, cmd.align
         );
     }
     let _ = writeln!(out);

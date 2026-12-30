@@ -91,6 +91,8 @@ pub struct LoadedPackage {
     pub imports: Vec<ImportDecl>,
     /// True if this package's entry AST contains no local `mod` declarations.
     single_file_pkg: bool,
+    /// Local struct/enum names cached to avoid scanning all items per leaf edit.
+    local_types: BTreeSet<String>,
     /// Latest cross-package diagnostics (missing imports, private access, arity mismatches).
     pub cross_diagnostics: Vec<Diagnostic>,
 }
@@ -165,9 +167,18 @@ impl SlimeDb {
             ..WorkspaceState::default()
         };
         let mut loaded = Vec::new();
-        for graph in graphs {
+        let mut seen_pkgs = BTreeSet::new();
+        struct PkgTask<'a> {
+            rp: &'a slime_pkg::ResolvedPackage,
+            entry: String,
+            text: String,
+            has_overlay: bool,
+            fresh_fid: Option<FileId>,
+        }
+        let mut tasks = Vec::new();
+        for graph in &graphs {
             for pkg_name in &graph.topo_order {
-                if ws.packages.contains_key(pkg_name) {
+                if !seen_pkgs.insert(pkg_name.clone()) {
                     continue;
                 }
                 let rp = &graph.packages[pkg_name];
@@ -177,49 +188,198 @@ impl SlimeDb {
                     .and_then(|_| self.file_id(&entry))
                     .and_then(|file| self.source(file))
                     .map(str::to_owned);
-                let text = source.as_deref().unwrap_or(&rp.entry_source);
-                let report = self.set_file_with_edition(entry.clone(), text, target, rp.edition());
-                if let Some(text) = source {
-                    overlays.push((rp.entry_file.clone(), text));
-                }
-                let (pub_hash, pub_projections, exposed_types, body_hash) =
-                    self.compute_pkg_hashes(target, report.file, &rp.public_items);
-                let (used_dep_projections, base_dep_projections, item_dep_projections, glob_imports, item_count) =
-                    self.collect_dep_projections(report.file, &rp.deps, &rp.imports);
-                ws.path_to_pkg.insert(entry, rp.name.clone());
-                for dep in rp.deps.values() {
-                    ws.rev_deps.entry(dep.clone()).or_default().insert(rp.name.clone());
-                }
-                let single_file_pkg = self
-                    .syntax_ast(report.file)
-                    .is_some_and(|ast| !ast.items.iter().any(|i| matches!(i.kind, slime_syntax::ast::ItemKind::Mod(_))));
-                ws.packages.insert(
-                    rp.name.clone(),
-                    LoadedPackage {
-                        snapshot: rp.clone(),
-                        name: rp.name.clone(),
-                        version: rp.version.clone(),
-                        root: rp.root.clone(),
-                        entry_file: rp.entry_file.clone(),
-                        deps: rp.deps.clone(),
-                        pub_iface_hash: pub_hash,
-                        pub_projections,
-                        exposed_types,
-                        used_dep_projections,
-                        item_dep_projections,
-                        item_count,
-                        base_dep_projections,
-                        glob_imports,
-                        body_hash,
-                        public_items: rp.public_items.clone(),
-                        private_items: rp.private_items.clone(),
-                        imports: rp.imports.clone(),
-                        single_file_pkg,
-                        cross_diagnostics: Vec::new(),
-                    },
-                );
-                loaded.push(rp.name.clone());
+                let has_overlay = source.is_some();
+                let text = source.unwrap_or_else(|| rp.entry_source.clone());
+                let fresh_fid = self.alloc_fresh_file_id(&entry);
+                tasks.push(PkgTask {
+                    rp,
+                    entry,
+                    text,
+                    has_overlay,
+                    fresh_fid,
+                });
             }
+        }
+        let build_fresh = |task: &PkgTask<'_>, fid: FileId| {
+            let mut local = SlimeDb::new_isolated_at(fid);
+            let report = local.set_file_with_edition(
+                task.entry.clone(),
+                task.text.as_str(),
+                target,
+                task.rp.edition(),
+            );
+            debug_assert_eq!(report.file, fid);
+            let (pub_hash, pub_projections, exposed_types, body_hash) =
+                local.compute_pkg_hashes(target, fid, &task.rp.public_items);
+            let (
+                used_dep_projections,
+                base_dep_projections,
+                item_dep_projections,
+                glob_imports,
+                item_count,
+            ) = local.collect_dep_projections(fid, &task.rp.deps, &task.rp.imports);
+            let (single_file_pkg, local_types) = local
+                .syntax_ast(fid)
+                .map(|ast| {
+                    let mut has_mod = false;
+                    let mut types = BTreeSet::new();
+                    for i in &ast.items {
+                        match &i.kind {
+                            slime_syntax::ast::ItemKind::Mod(_) => has_mod = true,
+                            slime_syntax::ast::ItemKind::Struct(s) => {
+                                types.insert(s.name.name.clone());
+                            }
+                            slime_syntax::ast::ItemKind::Enum(e) => {
+                                types.insert(e.name.name.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    (!has_mod, types)
+                })
+                .unwrap_or((false, BTreeSet::new()));
+            (
+                local,
+                (pub_hash, pub_projections, exposed_types, body_hash),
+                (
+                    used_dep_projections,
+                    base_dep_projections,
+                    item_dep_projections,
+                    glob_imports,
+                    item_count,
+                ),
+                (single_file_pkg, local_types),
+            )
+        };
+        let fresh_indices: Vec<usize> = tasks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, t)| t.fresh_fid.map(|_| idx))
+            .collect();
+        let workers = self.worker_count().min(fresh_indices.len()).max(1);
+        let mut built_fresh: Vec<(usize, _)> = if workers > 1 && fresh_indices.len() > 1 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let tasks_ref = &tasks;
+            let indices_ref = &fresh_indices;
+            let mut results = Vec::with_capacity(fresh_indices.len());
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut chunk = Vec::new();
+                            loop {
+                                let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&idx) = indices_ref.get(slot) else {
+                                    break;
+                                };
+                                let task = &tasks_ref[idx];
+                                let fid = task.fresh_fid.expect("fresh fid");
+                                chunk.push((idx, build_fresh(task, fid)));
+                            }
+                            chunk
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    results.extend(h.join().expect("parallel package check thread panicked"));
+                }
+            });
+            results.sort_by_key(|(idx, _)| *idx);
+            results
+        } else {
+            fresh_indices
+                .iter()
+                .map(|&idx| {
+                    let task = &tasks[idx];
+                    let fid = task.fresh_fid.expect("fresh fid");
+                    (idx, build_fresh(task, fid))
+                })
+                .collect()
+        };
+        let mut fresh_iter = built_fresh.drain(..).peekable();
+        for (idx, task) in tasks.into_iter().enumerate() {
+            let rp = task.rp;
+            if task.has_overlay {
+                overlays.push((rp.entry_file.clone(), task.text.clone()));
+            }
+            let (
+                (pub_hash, pub_projections, exposed_types, body_hash),
+                (
+                    used_dep_projections,
+                    base_dep_projections,
+                    item_dep_projections,
+                    glob_imports,
+                    item_count,
+                ),
+                (single_file_pkg, local_types),
+            ) = if let Some(fid) = task.fresh_fid {
+                let (built_idx, (local, hashes, deps_info, ast_info)) =
+                    fresh_iter.next().expect("matching built fresh package");
+                debug_assert_eq!(built_idx, idx);
+                self.merge_isolated_file(fid, local);
+                (hashes, deps_info, ast_info)
+            } else {
+                let report = self.set_file_with_edition(
+                    task.entry.clone(),
+                    task.text.as_str(),
+                    target,
+                    rp.edition(),
+                );
+                let hashes = self.compute_pkg_hashes(target, report.file, &rp.public_items);
+                let deps_info = self.collect_dep_projections(report.file, &rp.deps, &rp.imports);
+                let ast_info = self
+                    .syntax_ast(report.file)
+                    .map(|ast| {
+                        let mut has_mod = false;
+                        let mut types = BTreeSet::new();
+                        for i in &ast.items {
+                            match &i.kind {
+                                slime_syntax::ast::ItemKind::Mod(_) => has_mod = true,
+                                slime_syntax::ast::ItemKind::Struct(s) => {
+                                    types.insert(s.name.name.clone());
+                                }
+                                slime_syntax::ast::ItemKind::Enum(e) => {
+                                    types.insert(e.name.name.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                        (!has_mod, types)
+                    })
+                    .unwrap_or((false, BTreeSet::new()));
+                (hashes, deps_info, ast_info)
+            };
+            ws.path_to_pkg.insert(task.entry, rp.name.clone());
+            for dep in rp.deps.values() {
+                ws.rev_deps.entry(dep.clone()).or_default().insert(rp.name.clone());
+            }
+            ws.packages.insert(
+                rp.name.clone(),
+                LoadedPackage {
+                    snapshot: rp.clone(),
+                    name: rp.name.clone(),
+                    version: rp.version.clone(),
+                    root: rp.root.clone(),
+                    entry_file: rp.entry_file.clone(),
+                    deps: rp.deps.clone(),
+                    pub_iface_hash: pub_hash,
+                    pub_projections,
+                    exposed_types,
+                    used_dep_projections,
+                    item_dep_projections,
+                    item_count,
+                    base_dep_projections,
+                    glob_imports,
+                    body_hash,
+                    public_items: rp.public_items.clone(),
+                    private_items: rp.private_items.clone(),
+                    imports: rp.imports.clone(),
+                    single_file_pkg,
+                    local_types,
+                    cross_diagnostics: Vec::new(),
+                },
+            );
+            loaded.push(rp.name.clone());
         }
         self.workspace = Some(ws);
         for (path, text) in overlays {
@@ -244,24 +404,107 @@ impl SlimeDb {
             return self.load_package(&dir, target);
         }
 
-        let mut graphs = Vec::new();
-        let mut all_errors: Vec<Diagnostic> = Vec::new();
-        let mut seen_errs: BTreeSet<(Option<String>, String)> = BTreeSet::new();
-        for member in &manifest.workspace_members {
-            let member_dir = dir.join(member);
-            let graph = match resolve_package_graph(&member_dir, target) {
-                Ok(g) => g,
-                Err(errs) => {
-                    for e in errs {
-                        let key = (e.code.map(|c| c.as_str().to_string()), e.message.clone());
-                        if seen_errs.insert(key) {
-                            all_errors.push(e);
+        // Collect member manifests once so roots are resolved before dependencies
+        // they already validate cleanly, avoiding repeated parsing of shared packages
+        // (e.g. a 4-member chain parsing the base crate 4 times).
+        let member_dirs: Vec<PathBuf> = manifest
+            .workspace_members
+            .iter()
+            .map(|m| normalize_pkg_dir(&dir.join(m)))
+            .collect();
+        let member_set: BTreeSet<PathBuf> = member_dirs.iter().cloned().collect();
+        let mut depended_on: BTreeSet<PathBuf> = BTreeSet::new();
+        for mdir in &member_dirs {
+            if let Ok(m) = Manifest::load(&mdir.join("slime.toml")) {
+                for spec in m
+                    .dependencies
+                    .values()
+                    .chain(m.target_dependencies.values().flat_map(|t| t.values()))
+                {
+                    if let slime_pkg::DepSource::Path(p) = &spec.source {
+                        let dep_dir = normalize_pkg_dir(&mdir.join(p));
+                        if member_set.contains(&dep_dir) {
+                            depended_on.insert(dep_dir);
                         }
                     }
-                    continue;
                 }
-            };
-            graphs.push(graph);
+            }
+        }
+        let (roots, others): (Vec<PathBuf>, Vec<PathBuf>) = member_dirs
+            .into_iter()
+            .partition(|d| !depended_on.contains(d));
+        let workers = self.worker_count();
+        let resolve_batch = |batch: &[PathBuf]| -> Vec<Result<PackageGraph, Vec<Diagnostic>>> {
+            if workers > 1 && batch.len() > 1 {
+                let n = workers.min(batch.len());
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let mut out: Vec<(usize, Result<PackageGraph, Vec<Diagnostic>>)> =
+                    Vec::with_capacity(batch.len());
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..n)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                let mut chunk = Vec::new();
+                                loop {
+                                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some(mdir) = batch.get(idx) else {
+                                        break;
+                                    };
+                                    chunk.push((idx, resolve_package_graph(mdir, target)));
+                                }
+                                chunk
+                            })
+                        })
+                        .collect();
+                    for h in handles {
+                        out.extend(h.join().expect("parallel package graph resolve panicked"));
+                    }
+                });
+                out.sort_by_key(|(idx, _)| *idx);
+                out.into_iter().map(|(_, r)| r).collect()
+            } else {
+                batch.iter().map(|d| resolve_package_graph(d, target)).collect()
+            }
+        };
+
+        let mut graphs = Vec::new();
+        let mut subsumed_roots: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut all_errors: Vec<Diagnostic> = Vec::new();
+        let mut seen_errs: BTreeSet<(Option<String>, String)> = BTreeSet::new();
+        let record_res = |res: Result<PackageGraph, Vec<Diagnostic>>,
+                          graphs: &mut Vec<PackageGraph>,
+                          subsumed_roots: &mut BTreeSet<PathBuf>,
+                          all_errors: &mut Vec<Diagnostic>,
+                          seen_errs: &mut BTreeSet<(Option<String>, String)>| match res {
+            Ok(g) => {
+                if g.packages
+                    .values()
+                    .all(|p| p.enabled_features.is_empty() && p.manifest.overrides.is_empty())
+                {
+                    for p in g.packages.values() {
+                        subsumed_roots.insert(p.root.clone());
+                    }
+                }
+                graphs.push(g);
+            }
+            Err(errs) => {
+                for e in errs {
+                    let key = (e.code.map(|c| c.as_str().to_string()), e.message.clone());
+                    if seen_errs.insert(key) {
+                        all_errors.push(e);
+                    }
+                }
+            }
+        };
+        for res in resolve_batch(&roots) {
+            record_res(res, &mut graphs, &mut subsumed_roots, &mut all_errors, &mut seen_errs);
+        }
+        let remaining: Vec<PathBuf> = others
+            .into_iter()
+            .filter(|d| !subsumed_roots.contains(d))
+            .collect();
+        for res in resolve_batch(&remaining) {
+            record_res(res, &mut graphs, &mut subsumed_roots, &mut all_errors, &mut seen_errs);
         }
         if !all_errors.is_empty() {
             return Err(all_errors);
@@ -307,7 +550,7 @@ impl SlimeDb {
         let prev_clean = pkg.cross_diagnostics.is_empty();
         let pkg_deps = &pkg.deps;
         let cached_imports = &pkg.imports;
-        let file_clean_for_skip = self.diagnostics(fid).is_empty()
+        let file_clean_for_skip = !self.has_diagnostics(fid)
             || (!file_report.check_skipped
                 && self
                     .last_reparse_items(fid)
@@ -336,7 +579,13 @@ impl SlimeDb {
                 .then(|| self.last_reparse_items(fid))
                 .flatten();
             let updated_items = if let Some((start, end)) = incremental_item_range {
-                self.collect_item_range_dep_projections(fid, pkg_deps, cached_imports, start..end)
+                self.collect_item_range_dep_projections(
+                    fid,
+                    pkg_deps,
+                    cached_imports,
+                    &pkg.local_types,
+                    start..end,
+                )
             } else {
                 None
             };
@@ -415,7 +664,7 @@ impl SlimeDb {
             && pkg_deps.is_empty()
             && !file_report.config_changed
             && !file_report.target_changed
-            && self.diagnostics(fid).is_empty()
+            && !self.has_diagnostics(fid)
             && self.last_reparse_items(fid).is_some_and(|(s, e)| {
                 self.syntax_ast(fid).is_some_and(|ast| {
                     ast.items.get(s..e).is_some_and(|slice| {
@@ -460,9 +709,26 @@ impl SlimeDb {
         let (used_dep_projections, base_dep_projections, item_dep_projections, glob_imports, item_count) =
             self.collect_dep_projections(fid, pkg_deps, &imports);
 
-        let single_file_pkg = self
+        let (single_file_pkg, new_local_types) = self
             .syntax_ast(fid)
-            .is_some_and(|ast| !ast.items.iter().any(|i| matches!(i.kind, slime_syntax::ast::ItemKind::Mod(_))));
+            .map(|ast| {
+                let mut has_mod = false;
+                let mut types = BTreeSet::new();
+                for i in &ast.items {
+                    match &i.kind {
+                        slime_syntax::ast::ItemKind::Mod(_) => has_mod = true,
+                        slime_syntax::ast::ItemKind::Struct(s) => {
+                            types.insert(s.name.name.clone());
+                        }
+                        slime_syntax::ast::ItemKind::Enum(e) => {
+                            types.insert(e.name.name.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                (!has_mod, types)
+            })
+            .unwrap_or((false, BTreeSet::new()));
         let (pub_iface_changed, changed_projections, private_body_changed, invalidated_dependents, reused_dependents) = {
             let Some(ws) = self.workspace.as_mut() else {
                 return PackageUpdateReport {
@@ -521,6 +787,7 @@ impl SlimeDb {
             pkg.private_items = private_items;
             pkg.imports = imports;
             pkg.single_file_pkg = single_file_pkg;
+            pkg.local_types = new_local_types;
             pkg.cross_diagnostics = diagnostics;
             let all_deps = transitive_dependents(&ws.rev_deps, &pkg_name);
             let (invalidated, reused) = if pub_changed {
@@ -764,6 +1031,7 @@ impl SlimeDb {
         file: FileId,
         deps: &BTreeMap<String, String>,
         imports: &[ImportDecl],
+        local_types: &BTreeSet<String>,
         range: std::ops::Range<usize>,
     ) -> Option<Vec<(usize, DepProjMap)>> {
         let module = self.syntax_ast(file)?;
@@ -783,18 +1051,6 @@ impl SlimeDb {
             return Some(Vec::new());
         }
         let all_deps: BTreeSet<String> = deps.values().cloned().collect();
-        let mut local_types = BTreeSet::new();
-        for item in &module.items {
-            match &item.kind {
-                slime_syntax::ast::ItemKind::Struct(s) => {
-                    local_types.insert(s.name.name.clone());
-                }
-                slime_syntax::ast::ItemKind::Enum(e) => {
-                    local_types.insert(e.name.name.clone());
-                }
-                _ => {}
-            }
-        }
         let mut out = Vec::with_capacity(items.len());
         for (offset, item) in items.iter().enumerate() {
             if !matches!(
@@ -809,7 +1065,7 @@ impl SlimeDb {
                 &alias_to_dep,
                 &globs,
                 &all_deps,
-                &local_types,
+                local_types,
                 &mut item_used,
             );
             out.push((start + offset, item_used));

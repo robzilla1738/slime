@@ -19,7 +19,8 @@ function studioPcmReceiver(pcm) {
       const control = this.control;
       const samples = this.samples;
       const left = outputs[0]?.[0], right = outputs[0]?.[1];
-      if (left?.length !== pcm.frames || right?.length !== pcm.frames) {
+      if (left?.length !== pcm.frames || right?.length !== pcm.frames || left === right ||
+          (left.buffer === right.buffer && left.byteOffset < right.byteOffset + right.byteLength && right.byteOffset < left.byteOffset + left.byteLength)) {
         Atomics.compareExchange(control, pcm.fault, 0, 1);
         Atomics.add(control, pcm.wake, 1);
         Atomics.notify(control, pcm.wake, 1);
@@ -85,12 +86,16 @@ function studioDspProducer(pcm) {
   function applyCommands() {
     let head = Atomics.load(commands, CTRL_HEAD);
     const tail = Atomics.load(commands, CTRL_TAIL);
-    while (head !== tail) {
+    const pending = (tail - head) >>> 0;
+    if (pending > commandCapacity) throw Error("Command ring overflow or corruption");
+    let drained = 0;
+    while (head !== tail && drained < commandCapacity) {
       const word = (SPSC_HEADER_BYTES >>> 2) + (head & (commandCapacity - 1)) * commandStride;
       const kind = commands[word], key = commands[word + 2], velocity = commandFloats[word + 3];
       if (kind === DSP_CMD_KIND.SET_PARAM) active._applyParam(key, velocity);
       active._fnEvent(active._statePtr, kind, commands[word + 1], key, velocity, sampleRate);
       head = (head + 1) | 0;
+      drained++;
     }
     Atomics.store(commands, CTRL_HEAD, head);
   }
@@ -153,12 +158,17 @@ function studioDspProducer(pcm) {
         abi = data.manifest;
         baseline = data.module;
         sampleRate = data.sampleRate;
+        if (!Number.isFinite(sampleRate) || sampleRate <= 0) throw Error("Invalid sampleRate");
         control = new Int32Array(data.pcmBuffer);
         samples = new Float32Array(data.pcmBuffer);
         commands = new Int32Array(data.commandBuffer);
         commandFloats = new Float32Array(data.commandBuffer);
         commandCapacity = Atomics.load(commands, CTRL_CAPACITY);
-        commandStride = Atomics.load(commands, CTRL_STRIDE) >>> 2;
+        if (commandCapacity <= 0 || (commandCapacity & (commandCapacity - 1)) !== 0) throw Error("Invalid command ring capacity");
+        const rawCommandStride = Atomics.load(commands, CTRL_STRIDE);
+        if (rawCommandStride < 16 || (rawCommandStride & 3) !== 0) throw Error("Invalid command ring stride");
+        if (data.commandBuffer.byteLength < SPSC_HEADER_BYTES + commandCapacity * rawCommandStride) throw Error("Command ring buffer too small");
+        commandStride = rawCommandStride >>> 2;
         if (typeof Atomics.waitAsync !== "function") throw Error("Live DSP requires Atomics.waitAsync");
         active = instantiate(baseline);
         Atomics.store(control, pcm.activeWasm, active._u8.byteLength);

@@ -30,6 +30,29 @@ impl FrameRef {
     }
 }
 
+/// Scheduling priority lane for cooperative tasks (lower numeric value = higher priority).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TaskPriority {
+    /// Latency-sensitive wake/control work.
+    High = 0,
+    /// Default priority for ordinary application tasks.
+    #[default]
+    Normal = 1,
+    /// Background work guaranteed forward progress via anti-starvation fairness.
+    Low = 2,
+}
+
+impl TaskPriority {
+    /// Total number of priority lanes (`0..=2`).
+    pub const COUNT: usize = 3;
+
+    /// Lane index in `0..Self::COUNT`.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// Target memory ceiling per parked task (bytes), leaving room for 1M tasks in 1 GB.
 pub const PARKED_FRAME_BUDGET_BYTES: usize = 1024;
 

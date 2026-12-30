@@ -326,10 +326,18 @@ fn intrinsic_exp2_scalar_and_vec4_all_backends() {
         args: vec![idx_expr(inp)],
     });
     let bs = compile_ok(&m_s);
-    assert!(bs.shaders.wgsl.contains("exp2("));
-    assert!(bs.shaders.msl.contains("exp2("));
-    assert!(bs.shaders.hlsl.contains("exp2("));
-    assert!(compile_ok(&m_v).shaders.wgsl.contains("exp2("));
+    // Exact-by-default (M01) emits the correctly-rounded helper (`slime_exact_exp2_`,
+    // Naga 24 appends `_` to identifiers ending in digits); `@within(ulps)` emits raw `exp2(`.
+    assert!(bs.shaders.wgsl.contains("slime_exact_exp2_("));
+    assert!(bs.shaders.msl.contains("slime_exact_exp2_("));
+    assert!(bs.shaders.hlsl.contains("slime_exact_exp2_("));
+    assert!(compile_ok(&m_v).shaders.wgsl.contains("slime_exact_exp2_("));
+    let fast_opts = CompileOptions::default().with_within_ulps(4);
+    let bs_fast = compile_gpu_module(&m_s, &BackendLimits::default(), &fast_opts)
+        .expect("within(4) exp2 compiles");
+    assert!(bs_fast.shaders.wgsl.contains("exp2("));
+    assert!(bs_fast.shaders.msl.contains("exp2("));
+    assert!(bs_fast.shaders.hlsl.contains("exp2("));
 }
 
 #[test]
@@ -432,7 +440,7 @@ fn intrinsics_combined_in_fragment_optics_shader() {
         ],
     ));
     let b = compile_ok(&m);
-    for needle in ["refract(", "reflect(", "acos(", "asin(", "sign(", "log(", "exp2("] {
+    for needle in ["refract(", "reflect(", "acos(", "asin(", "sign(", "log(", "slime_exact_exp2_("] {
         assert!(b.shaders.wgsl.contains(needle), "missing {needle} in WGSL");
     }
 }

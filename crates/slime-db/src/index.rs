@@ -174,6 +174,7 @@ pub struct FileIndex {
     pub struct_fields: BTreeMap<String, Vec<(String, String)>>,
     /// Inherent + trait method names and signatures keyed by owner type name.
     pub type_methods: BTreeMap<String, Vec<(String, String)>>,
+    user_fn_count: Option<usize>,
 }
 
 pub(crate) use relocate::PrevIndexSnapshot;
@@ -212,6 +213,57 @@ impl FileIndex {
         Self::refresh(hir, check, "", None, &BTreeSet::new(), None, None, false).0
     }
 
+    pub(crate) fn can_shift_spans_from(&self, file: FileId, old_end: u32, byte_delta: i64) -> bool {
+        if byte_delta == 0 {
+            return true;
+        }
+        fn check_sym(sym: &DocumentSymbol, file: FileId, old_end: u32, delta: i64) -> bool {
+            let ok = |sp: Span| {
+                sp == Span::DUMMY
+                    || sp.file != file
+                    || sp.start < old_end
+                    || (i64::from(sp.start) + delta >= 0
+                        && i64::from(sp.end) + delta <= i64::from(u32::MAX))
+            };
+            ok(sym.span)
+                && ok(sym.selection_span)
+                && sym.children.iter().all(|c| check_sym(c, file, old_end, delta))
+        }
+        self.symbols
+            .iter()
+            .all(|s| check_sym(s, file, old_end, byte_delta))
+            && self.navigation.can_shift_spans_from(file, old_end, byte_delta)
+    }
+
+    pub(crate) fn shift_spans_from(&mut self, file: FileId, old_end: u32, byte_delta: i64) -> bool {
+        if byte_delta == 0 {
+            return true;
+        }
+        fn shift_sym(sym: &mut DocumentSymbol, file: FileId, old_end: u32, delta: i64) {
+            let shift = |sp: &mut Span| {
+                if *sp != Span::DUMMY && sp.file == file && sp.start >= old_end {
+                    sp.start = (i64::from(sp.start) + delta) as u32;
+                    sp.end = (i64::from(sp.end) + delta) as u32;
+                }
+            };
+            shift(&mut sym.span);
+            shift(&mut sym.selection_span);
+            for child in &mut sym.children {
+                shift_sym(child, file, old_end, delta);
+            }
+        }
+        if !self.can_shift_spans_from(file, old_end, byte_delta) {
+            return false;
+        }
+        if !self.navigation.shift_spans_from(file, old_end, byte_delta) {
+            return false;
+        }
+        for sym in &mut self.symbols {
+            shift_sym(sym, file, old_end, byte_delta);
+        }
+        true
+    }
+
     /// Fast path for `same_bindings` edits on pure fn/test modules (no structs,
     /// enums, traits, impls, type aliases, or consts).
     /// Only removes `excluded_old_spans`, shifts suffix entries past `old_range.end`,
@@ -235,6 +287,7 @@ impl FileIndex {
         if !has_restored {
             return Self::finish_refresh(Self::default(), hir, check, &HashSet::new(), false);
         }
+        let old_range_end = old_range.end;
         let Some(()) = relocate::restore_same_bindings(
             &mut previous,
             hir,
@@ -252,6 +305,7 @@ impl FileIndex {
                 false,
             );
         };
+        let kept_declarations = previous.navigation.declarations.len();
         Self::remove_edges_for_keys(&mut previous, removed_fn_keys);
         for &tidx in reindex_test_indices {
             if let Some(t) = hir.tests.get(tidx) {
@@ -259,16 +313,19 @@ impl FileIndex {
                 Self::remove_single_edges(&mut previous, &key);
             }
         }
-        let total_fns = hir
-            .fns
-            .values()
-            .filter(|f| !hir.is_std_def(f.def_id))
-            .count();
         let reindexed_fns = reindex_ids
             .iter()
             .filter(|id| hir.fns.get(id).is_some_and(|f| !hir.is_std_def(f.def_id)))
             .count();
-        let reused_functions = total_fns.saturating_sub(reindexed_fns);
+        let reused_functions = previous
+            .user_fn_count
+            .unwrap_or_else(|| {
+                hir.fns
+                    .values()
+                    .filter(|f| !hir.is_std_def(f.def_id))
+                    .count()
+            })
+            .saturating_sub(reindexed_fns);
 
         let kept_symbols = previous.symbols.len();
 
@@ -311,15 +368,18 @@ impl FileIndex {
             scope_stack: Vec::new(),
             enum_hint: None,
         };
+        let mut updated_ids: Vec<DefId> = Vec::with_capacity(reindex_ids.len() + reindex_test_indices.len());
         for &did in reindex_ids {
             if let Some(f) = hir.fns.get(&did) {
                 if !hir.is_std_def(did) {
+                    updated_ids.push(did);
                     builder.visit_fn(f);
                 }
             }
         }
         for &tidx in reindex_test_indices {
             if let Some(t) = hir.tests.get(tidx) {
+                updated_ids.push(t.def_id);
                 builder.visit_test(t);
             }
         }
@@ -327,7 +387,16 @@ impl FileIndex {
         Self::insert_rev_edges_for(&mut previous, &inserted_keys);
 
         let _ = insert_sorted_tail(&mut previous.symbols, kept_symbols, cmp_symbol);
-        previous.navigation.finish(hir);
+        if !previous.navigation.finish_incremental(
+            hir,
+            kept_declarations,
+            &updated_ids,
+            !preserved.is_empty(),
+            byte_delta,
+            old_range_end,
+        ) {
+            previous.navigation.finish(hir);
+        }
         (previous, reused_functions)
     }
 
@@ -369,6 +438,7 @@ impl FileIndex {
             .values()
             .filter(|f| !hir.is_std_def(f.def_id))
             .count();
+        previous.user_fn_count = Some(total_fns);
         let reindexed_fns = reindex_fn_ids
             .iter()
             .filter(|id| hir.fns.get(id).is_some_and(|f| !hir.is_std_def(f.def_id)))
@@ -678,6 +748,12 @@ impl FileIndex {
         } else {
             idx.symbols.sort_by(cmp_symbol);
         }
+        idx.user_fn_count = Some(
+            hir.fns
+                .values()
+                .filter(|f| !hir.is_std_def(f.def_id))
+                .count(),
+        );
         idx.navigation.finish(hir);
         (idx, reused_functions)
     }
