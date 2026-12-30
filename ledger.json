@@ -356,9 +356,10 @@
    "agent": "b04-builder",
    "branch": "v0.1.0/work/B04-make-a-fast-development-engine",
    "since": "2026-12-30T07:59:15Z",
-   "until": "2026-12-30T19:59:15Z",
+   "until": "2026-12-30T20:05:18Z",
    "writes": [
     "crates/slime-cli/src/commands/run/mod.rs",
+    "crates/slime-cli/src/commands/shared.rs",
     "crates/slime-cli/src/commands/test/mod.rs",
     "crates/slime-cli/src/jit_tests.rs",
     "crates/slime-cli/src/main.rs",
