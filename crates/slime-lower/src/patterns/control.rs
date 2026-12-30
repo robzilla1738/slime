@@ -78,12 +78,12 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
             let exit_bb = frame.exit;
+            if let Some(ref w) = frame.writeback {
+                self.emit_loop_writeback(bc, w, span);
+            }
             let cleanups = self.cleanup_snapshot_loop(bc);
             if !cleanups.is_empty() {
                 self.emit_cleanup_exprs(bc, &cleanups);
-            }
-            if let Some(ref w) = frame.writeback {
-                self.emit_loop_writeback(bc, w, span);
             }
             bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(exit_bb));
             bc.terminated = true;
@@ -98,6 +98,25 @@ impl<'a> MirLowerCtx<'a> {
         span: MirSpan,
     ) -> Operand {
         let ret_ty = bc.func.ret_ty.clone();
+        let wbs: Vec<LoopWriteback> = bc
+            .loop_stack
+            .iter()
+            .rev()
+            .filter_map(|frame| frame.writeback.clone())
+            .collect();
+        // Flush loop writebacks before reading a non-mutating return value so `return xs` /
+        // `return xs[0]` observes mutated `for mut x in xs` elements (and writes before move).
+        let wb_before_val = val.is_some_and(|e| {
+            matches!(
+                e.kind,
+                HirExprKind::Path { .. } | HirExprKind::Index { .. } | HirExprKind::Field { .. }
+            )
+        });
+        if wb_before_val {
+            for w in &wbs {
+                self.emit_loop_writeback(bc, w, span);
+            }
+        }
         let v = val
             .map(|e| {
                 let op = if ret_ty == Type::Unit {
@@ -117,6 +136,11 @@ impl<'a> MirLowerCtx<'a> {
         if bc.terminated {
             return Operand::Const(ConstValue::Unit);
         }
+        if !wb_before_val {
+            for w in &wbs {
+                self.emit_loop_writeback(bc, w, span);
+            }
+        }
         let entries = self.cleanup_snapshot_entries_all(bc);
         let v = if !entries.is_empty() {
             self.emit_exit_cleanups_for_value(bc, Some(v), entries, span)
@@ -124,15 +148,6 @@ impl<'a> MirLowerCtx<'a> {
         } else {
             v
         };
-        let wbs: Vec<LoopWriteback> = bc
-            .loop_stack
-            .iter()
-            .rev()
-            .filter_map(|frame| frame.writeback.clone())
-            .collect();
-        for w in &wbs {
-            self.emit_loop_writeback(bc, w, span);
-        }
         self.emit_all_owned_drops(bc, span);
         bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
             value: v,
@@ -431,22 +446,24 @@ impl<'a> MirLowerCtx<'a> {
             self.emit_cleanup_exprs(bc, &ok_defers);
             return saved;
         }
-        let ok_tag = match &bc.func.ret_ty {
-            Type::Enum(eid) => {
-                let first = self
-                    .module
-                    .enums
-                    .get(eid.index())
-                    .and_then(|e| e.variants.first())
-                    .map(|v| v.name.as_str());
-                match first {
-                    Some("Ok") => Some(0u64),
-                    Some("None") => Some(1u64),
-                    _ => None,
+        let ok_tag = saved.as_ref().and_then(|op| {
+            match self.operand_ty(&bc.func, op) {
+                Type::Enum(eid) => {
+                    let first = self
+                        .module
+                        .enums
+                        .get(eid.index())
+                        .and_then(|e| e.variants.first())
+                        .map(|v| v.name.as_str());
+                    match first {
+                        Some("Ok") => Some(0u64),
+                        Some("None") => Some(1u64),
+                        _ => None,
+                    }
                 }
+                _ => None,
             }
-            _ => None,
-        };
+        });
         let Some(ok_tag) = ok_tag else {
             self.emit_cleanup_exprs(bc, &ok_defers);
             return saved;

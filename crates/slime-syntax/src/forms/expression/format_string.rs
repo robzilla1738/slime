@@ -25,6 +25,7 @@ impl<'a> Parser<'a> {
                         }
                         continue;
                     }
+                    let mut raw_expr_range: Option<(usize, usize)> = None;
                     if let Some(raw) = raw_inner {
                         if let Some(open_pos) = find_raw_open_brace(raw, raw_pos) {
                             if is_raw_json_object(raw, open_pos) {
@@ -90,6 +91,7 @@ impl<'a> Parser<'a> {
                                 }
                             }
                             if let Some(close_pos) = find_raw_placeholder_end(raw, open_pos) {
+                                raw_expr_range = Some((open_pos + 1, close_pos));
                                 raw_pos = close_pos + 1;
                             } else {
                                 raw_pos = raw.len();
@@ -102,9 +104,27 @@ impl<'a> Parser<'a> {
                     let expr_start = idx + 1;
                     let mut scan_stack = vec![FmtScan::Interp(1)];
                     let mut expr_end = None;
+                    let mut prev_is_ident = false;
                     while let Some((j, c)) = chars.next() {
+                        let cur_is_ident = c == '_' || c.is_ascii_alphanumeric();
                         match scan_stack.last_mut() {
                             Some(FmtScan::Interp(depth)) => match c {
+                                'r' if !prev_is_ident
+                                    && matches!(chars.peek().map(|&(_, ch)| ch), Some('"' | '#')) =>
+                                {
+                                    let saved_chars = chars.clone();
+                                    let mut hashes = 0usize;
+                                    while chars.peek().is_some_and(|&(_, ch)| ch == '#') {
+                                        let _ = chars.next();
+                                        hashes += 1;
+                                    }
+                                    if chars.peek().is_some_and(|&(_, ch)| ch == '"') {
+                                        let _ = chars.next();
+                                        scan_stack.push(FmtScan::RawQuote(hashes));
+                                    } else {
+                                        chars = saved_chars;
+                                    }
+                                }
                                 '"' => scan_stack.push(FmtScan::Quote),
                                 '\'' => scan_stack.push(FmtScan::Char),
                                 '{' => *depth += 1,
@@ -120,6 +140,20 @@ impl<'a> Parser<'a> {
                                 }
                                 _ => {}
                             },
+                            Some(FmtScan::RawQuote(hashes)) => {
+                                if c == '"' {
+                                    let mut matched = 0usize;
+                                    while matched < *hashes
+                                        && chars.peek().is_some_and(|&(_, ch)| ch == '#')
+                                    {
+                                        let _ = chars.next();
+                                        matched += 1;
+                                    }
+                                    if matched == *hashes {
+                                        let _ = scan_stack.pop();
+                                    }
+                                }
+                            }
                             Some(FmtScan::Quote) => match c {
                                 '"' => {
                                     let _ = scan_stack.pop();
@@ -172,6 +206,7 @@ impl<'a> Parser<'a> {
                             },
                             None => break,
                         }
+                        prev_is_ident = cur_is_ident;
                     }
                     let Some(end_idx) = expr_end else {
                         self.diagnostics.push(
@@ -234,11 +269,18 @@ impl<'a> Parser<'a> {
                             self.diagnostics.push(d.with_primary(span, "in format string placeholder"));
                         }
                     }
-                    let trimmed_ws = raw_expr_src.len() - raw_expr_src.trim_start().len();
+                    let (base_off, trimmed_ws) = if let (Some(raw), Some((rs, re))) = (raw_inner, raw_expr_range) {
+                        let raw_slice = raw.get(rs..re).unwrap_or("");
+                        let (raw_inner_expr, _) = split_format_expr_and_spec(raw_slice);
+                        let ws = raw_inner_expr.len() - raw_inner_expr.trim_start().len();
+                        (rs, ws)
+                    } else {
+                        (expr_start, raw_expr_src.len() - raw_expr_src.trim_start().len())
+                    };
                     let delta = i64::from(
                         span.start
                             .saturating_add(1)
-                            .saturating_add(expr_start as u32)
+                            .saturating_add(base_off as u32)
                             .saturating_add(trimmed_ws as u32)
                             .min(span.end),
                     );
@@ -442,6 +484,7 @@ fn scan_raw_json_object(raw: &str, open_brace: usize) -> Result<usize, &'static 
 enum FmtScan {
     Interp(usize),
     Quote,
+    RawQuote(usize),
     Char,
 }
 
@@ -449,6 +492,7 @@ enum FmtScan {
 enum RawScan {
     Interp(usize),
     UnescapedQuote,
+    RawQuote(usize),
     EscapedQuote,
     Char,
 }
@@ -460,6 +504,23 @@ fn find_raw_placeholder_end(raw: &str, open_brace: usize) -> Option<usize> {
     while i < bytes.len() {
         match stack.last_mut() {
             Some(RawScan::Interp(depth)) => match bytes[i] {
+                b'r' if (i == open_brace + 1
+                    || !(bytes[i - 1] == b'_' || bytes[i - 1].is_ascii_alphanumeric()))
+                    && matches!(bytes.get(i + 1), Some(b'"' | b'#')) =>
+                {
+                    let mut j = i + 1;
+                    let mut hashes = 0usize;
+                    while bytes.get(j) == Some(&b'#') {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'"') {
+                        stack.push(RawScan::RawQuote(hashes));
+                        i = j + 1;
+                    } else {
+                        i += 1;
+                    }
+                }
                 b'\\' if bytes.get(i + 1) == Some(&b'"') => {
                     stack.push(RawScan::EscapedQuote);
                     i += 2;
@@ -503,6 +564,22 @@ fn find_raw_placeholder_end(raw: &str, open_brace: usize) -> Option<usize> {
                 b'}' if bytes.get(i + 1) == Some(&b'}') => i += 2,
                 _ => i += 1,
             },
+            Some(RawScan::RawQuote(hashes)) => {
+                if bytes[i] == b'"' {
+                    let mut j = i + 1;
+                    let mut matched = 0usize;
+                    while matched < *hashes && bytes.get(j) == Some(&b'#') {
+                        matched += 1;
+                        j += 1;
+                    }
+                    if matched == *hashes {
+                        let _ = stack.pop();
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
             Some(RawScan::EscapedQuote) => {
                 if bytes[i] == b'\\' {
                     if bytes.get(i + 1) == Some(&b'"') {
@@ -534,12 +611,30 @@ fn find_raw_placeholder_end(raw: &str, open_brace: usize) -> Option<usize> {
 fn split_format_expr_and_spec(inner: &str) -> (&str, Option<String>) {
     let mut depth = 0usize;
     let mut in_quote: Option<char> = None;
+    let mut in_raw: Option<usize> = None;
     let mut escaped = false;
     let bytes = inner.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         let ch = inner[i..].chars().next().unwrap_or('\0');
         let clen = ch.len_utf8();
+        if let Some(hashes) = in_raw {
+            if ch == '"' {
+                let mut j = i + 1;
+                let mut matched = 0usize;
+                while matched < hashes && bytes.get(j) == Some(&b'#') {
+                    matched += 1;
+                    j += 1;
+                }
+                if matched == hashes {
+                    in_raw = None;
+                }
+                i = j;
+                continue;
+            }
+            i += clen;
+            continue;
+        }
         if let Some(q) = in_quote {
             if escaped {
                 escaped = false;
@@ -550,6 +645,22 @@ fn split_format_expr_and_spec(inner: &str) -> (&str, Option<String>) {
             }
         } else {
             match ch {
+                'r' if (i == 0
+                    || !(bytes[i - 1] == b'_' || bytes[i - 1].is_ascii_alphanumeric()))
+                    && matches!(bytes.get(i + 1), Some(b'"' | b'#')) =>
+                {
+                    let mut j = i + 1;
+                    let mut hashes = 0usize;
+                    while bytes.get(j) == Some(&b'#') {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'"') {
+                        in_raw = Some(hashes);
+                        i = j + 1;
+                        continue;
+                    }
+                }
                 '"' | '\'' => in_quote = Some(ch),
                 '(' | '[' | '{' => depth += 1,
                 ')' | ']' | '}' => depth = depth.saturating_sub(1),

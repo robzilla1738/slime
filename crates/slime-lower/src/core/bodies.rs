@@ -511,8 +511,14 @@ impl<'a> MirLowerCtx<'a> {
             op
         });
         let cleanups = self.cleanup_pop_scope(bc);
+        let tail_is_result_or_opt = block.tail.as_ref().is_some_and(|t| {
+            matches!(
+                self.check.expr_types.get(&t.id),
+                Some(Ty::Result(..) | Ty::Option(_))
+            )
+        });
         let tail = if !bc.terminated && !cleanups.is_empty() {
-            if is_fn_root {
+            if is_fn_root || (tail_is_result_or_opt && cleanups.iter().any(|e| e.is_err)) {
                 self.emit_exit_cleanups_for_value(bc, tail, cleanups, block_span)
             } else {
                 let defers: Vec<_> = cleanups

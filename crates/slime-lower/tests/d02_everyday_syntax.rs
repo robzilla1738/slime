@@ -763,3 +763,189 @@ fn d02_inline_mod_whole_file_and_coherence() {
     // Coherent impl rule must still reject inherent impl on foreign primitive inside inline mod.
     assert!(check_v05("mod m { impl i32 { pub fn bad(self) -> i32 { self } } }").is_err());
 }
+
+#[test]
+fn d02_round2_review_regressions() {
+    // #1: Standalone inline `mod` with `pub fn` must not drop private `fn main()` in native IR.
+    let priv_main = r#"
+mod a {
+    pub fn get() -> i32 { 11 }
+}
+fn main() {
+    println("{a.get()}")
+}
+"#;
+    let mir = compile_v05("d02_priv_main", priv_main).expect("priv main with pub mod fn");
+    assert_eq!(run_d02_native(&mir), "11\n");
+
+    // #3: format_source_with_edition preserves comments and formats quoted interpolation canonically.
+    let with_comment = "// header\npub fn f() -> String {\n    \"hi {\"world\"}\" // trail\n}\n";
+    let fmt1 = format_source_with_edition(with_comment, Edition::V05).expect("fmt comment + quoted interp");
+    assert!(fmt1.contains("// header") && fmt1.contains("// trail") && fmt1.contains("\"hi {\"world\"}\""), "got:\n{fmt1}");
+    let fmt2 = format_source_with_edition(&fmt1, Edition::V05).expect("fmt idempotent");
+    assert_eq!(fmt1, fmt2);
+
+    // #4: Nested block errdefer runs on error tail (both directly and through let).
+    let nested_errdefer = r#"
+fn nested_tail(mut log: Vec<i32>) -> Result<i32, i32> {
+    errdefer log.push(1)
+    {
+        errdefer log.push(2)
+        Err(9)
+    }
+}
+fn nested_let(mut log: Vec<i32>) -> Result<i32, i32> {
+    errdefer log.push(1)
+    let _r = {
+        errdefer log.push(2)
+        Err(9)
+    }
+    Ok(0)
+}
+fn nested_ok(mut log: Vec<i32>) -> Result<i32, i32> {
+    errdefer log.push(1)
+    {
+        errdefer log.push(2)
+        Ok(9)
+    }
+}
+pub fn main() {
+    let mut a: Vec<i32> = Vec.new()
+    let _ = nested_tail(mut a)
+    let mut b: Vec<i32> = Vec.new()
+    let _ = nested_let(mut b)
+    let mut c: Vec<i32> = Vec.new()
+    let _ = nested_ok(mut c)
+    println("{a.len()}:{a[0]}:{a[1]}|{b.len()}:{b[0]}|{c.len()}")
+}
+"#;
+    assert_eq!(capture_print(nested_errdefer, "main").expect("nested errdefer"), "2:2:1|1:2|0\n");
+
+    // #5: errdefer inside a non-Result/Option closure inside a test block must be rejected.
+    let bad_closure_test = r#"
+test "t" {
+    let c = || -> i32 {
+        errdefer { let _ = 1 }
+        0
+    }
+    assert c() == 0
+}
+"#;
+    assert!(check_v05(bad_closure_test).is_err(), "errdefer in non-Result closure inside test must error");
+
+    // #6: Standalone inline mod `pub use` re-exports (including chained re-exports).
+    let reexport = r#"
+mod inner {
+    pub fn val() -> i32 { 42 }
+}
+mod outer {
+    pub use inner.val
+}
+mod chain {
+    pub use outer.val as cval
+}
+fn main() {
+    println("{outer.val()}:{chain.cval()}")
+}
+"#;
+    let mir_re = compile_v05("d02_reexport", reexport).expect("inline mod pub use re-export");
+    assert_eq!(run_d02_native(&mir_re), "42:42\n");
+
+    // #7: Format-string placeholder span stays exact after escapes and multibyte UTF-8.
+    let src_span = "pub fn f() -> String { \"αβ \\\"\\n {unknown_var}\" }";
+    let parsed = parse_with_edition(FileId(0), src_span, Edition::V05);
+    assert!(!parsed.diagnostics.has_errors(), "{:?}", parsed.diagnostics);
+    let slime_syntax::ast::ItemKind::Fn(func) = &parsed.module.items[0].kind else { panic!("expected fn") };
+    let tail = func
+        .body
+        .as_ref()
+        .expect("fn body")
+        .tail
+        .as_ref()
+        .expect("format tail");
+    let slime_syntax::ast::ExprKind::FormatString { parts } = &tail.kind else { panic!("expected format string") };
+    let slime_syntax::ast::FormatPart::Expr { expr, .. } = parts
+        .iter()
+        .find(|p| matches!(p, slime_syntax::ast::FormatPart::Expr { .. }))
+        .expect("format expr part")
+    else {
+        unreachable!()
+    };
+    assert_eq!(&src_span[expr.span.start as usize..expr.span.end as usize], "unknown_var");
+
+    // #8: `defer` + `return` / `break` inside `for mut` sees written-back element.
+    let wb = r#"
+fn ret_wb_arr(mut seen: Vec<i32>) -> [i32; 2] {
+    let mut xs = [1, 2]
+    for mut x in xs {
+        defer { seen.push(xs[0]) }
+        x = 99
+        return xs
+    }
+    xs
+}
+fn ret_wb_vec_no_uaf() -> Vec<i32> {
+    let mut xs: Vec<i32> = [1, 2]
+    for mut x in xs {
+        x = 88
+        return xs
+    }
+    xs
+}
+fn ret_wb_vec_borrow(mut xs: Vec<i32>, mut seen: Vec<i32>) -> i32 {
+    for mut x in xs {
+        defer { seen.push(xs[0]) }
+        x = 66
+        return xs[0]
+    }
+    0
+}
+fn brk_wb(mut seen: Vec<i32>) -> i32 {
+    let mut xs: Vec<i32> = [1, 2]
+    for mut x in xs {
+        defer { seen.push(xs[0]) }
+        x = 77
+        break
+    }
+    xs[0]
+}
+pub fn main() {
+    let mut s1: Vec<i32> = Vec.new()
+    let r = ret_wb_arr(mut s1)
+    let rv = ret_wb_vec_no_uaf()
+    let mut xs3: Vec<i32> = [1, 2]
+    let mut s3: Vec<i32> = Vec.new()
+    let r3 = ret_wb_vec_borrow(mut xs3, mut s3)
+    let mut s2: Vec<i32> = Vec.new()
+    let b = brk_wb(mut s2)
+    println("{r[0]}|{s1[0]}|{rv[0]}|{r3}|{s3[0]}|{b}|{s2[0]}")
+}
+"#;
+    assert_eq!(capture_print(wb, "main").expect("for mut defer writeback"), "99|99|88|66|66|77|77\n");
+
+    // Bonus: raw string inside format braces + `defer x = 3` / `errdefer n += 2` assignment syntax.
+    let bonus = r##"
+fn assign_defer(fail: bool, mut n: i32) -> Result<i32, str> {
+    defer n += 1
+    errdefer n += 2
+    if fail { return Err("e") }
+    Ok(0)
+}
+pub fn main() {
+    let mut x = 0
+    {
+        defer x = 3
+        x = 1
+    }
+    let mut a = 0
+    let _ = assign_defer(false, mut a)
+    let mut b = 0
+    let _ = assign_defer(true, mut b)
+    let raw = "raw={r#"a"b:c"#}"
+    println("{x}|{a}|{b}|{raw}")
+}
+"##;
+    let b_fmt = format_source_with_edition(bonus, Edition::V05).expect("format bonus");
+    assert_eq!(format_source_with_edition(&b_fmt, Edition::V05).expect("idempotent bonus"), b_fmt);
+    assert_eq!(capture_print(bonus, "main").expect("bonus runtime"), "3|1|3|raw=a\"b:c\n");
+}

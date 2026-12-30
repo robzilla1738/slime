@@ -486,12 +486,14 @@ impl Checker<'_> {
         let outer_ret = self.cur_ret_ty.replace(ret_hint.clone());
         let outer_loops = std::mem::take(&mut self.loops);
         let outer_defers = std::mem::take(&mut self.defer_scopes);
+        let outer_in_test = std::mem::replace(&mut self.in_test, false);
         let outer_task = self.task_body;
         self.task_body = outer_task.filter(|&id| id == body.id);
         self.closure_depth += 1;
         let body_ty = self.check_expr(body, exp_ret.as_ref());
         self.closure_depth -= 1;
         self.task_body = outer_task;
+        self.in_test = outer_in_test;
         self.defer_scopes = outer_defers;
         self.loops = outer_loops;
         self.cur_ret_ty = outer_ret;

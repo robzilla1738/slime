@@ -44,6 +44,7 @@ pub(crate) fn lex_from_with_edition(
 enum StrCtx {
     Interp(usize),
     Quote,
+    RawQuote(usize),
     Char,
 }
 
@@ -641,6 +642,30 @@ impl<'a> Lexer<'a> {
                     other => value.push(other),
                 },
                 Some(StrCtx::Interp(depth)) => match ch {
+                    'r' if matches!(self.peek(), Some('"' | '#'))
+                        && !self
+                            .source
+                            .get(..self.pos.saturating_sub(1))
+                            .and_then(|s| s.chars().next_back())
+                            .is_some_and(is_ident_continue) =>
+                    {
+                        let saved = self.pos;
+                        let mut hashes = 0usize;
+                        while self.eat('#') {
+                            hashes += 1;
+                        }
+                        if self.eat('"') {
+                            value.push('r');
+                            for _ in 0..hashes {
+                                value.push('#');
+                            }
+                            value.push('"');
+                            stack.push(StrCtx::RawQuote(hashes));
+                        } else {
+                            self.pos = saved;
+                            value.push('r');
+                        }
+                    }
                     '"' => {
                         value.push('"');
                         stack.push(StrCtx::Quote);
@@ -704,6 +729,19 @@ impl<'a> Lexer<'a> {
                     }
                     other => value.push(other),
                 },
+                Some(StrCtx::RawQuote(hashes)) => {
+                    value.push(ch);
+                    if ch == '"' {
+                        let mut matched = 0usize;
+                        while matched < *hashes && self.eat('#') {
+                            value.push('#');
+                            matched += 1;
+                        }
+                        if matched == *hashes {
+                            let _ = stack.pop();
+                        }
+                    }
+                }
                 Some(StrCtx::Char) => match ch {
                     '\'' => {
                         value.push('\'');

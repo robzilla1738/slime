@@ -49,7 +49,7 @@ Baseline result on unmodified `094b2a55`: 3 passed (`d02_passing_controls`, `d02
 
 ### 2. 100 Small Everyday Tasks — Unedited Fresh-Agent First Tries
 
-Two fresh cold-start subagents (`tasks-a`: `001`–`050`, `tasks-b`: `051`–`100`) generated 100 standalone Edition 0.5 programs from `docs/v0.1.0/evidence/orders/D02/tasks100/manifest.json` with no compiler runs and no access to `crates/` or git history. Solutions live unedited in `docs/v0.1.0/evidence/orders/D02/tasks100/solutions/{part_a,part_b}.json`. These are LLM agents, distinct from the human developer study in `A23`.
+Two fresh cold-start subagents (`tasks-a`: `001`–`050`, `tasks-b`: `051`–`100`) generated 100 standalone Edition 0.5 programs from `docs/v0.1.0/evidence/orders/D02/tasks100/manifest.json` with no compiler runs and no access to `crates/` or git history. Solutions live unedited in `docs/v0.1.0/evidence/orders/D02/tasks100/solutions/{part_a,part_b}.json`. Note: `manifest.json` explicitly cues the D02 syntax forms (e.g. quotes inside `{}`, `to_string()`, inline `mod`, `defer`/`errdefer`, unsuffixed literals) alongside 10 general everyday tasks (`091`–`100`), and these are LLM agents distinct from the human developer study in `A23`.
 
 ```bash
 python3 -B docs/v0.1.0/evidence/orders/D02/tasks100/score_tasks100.py \
@@ -127,6 +127,20 @@ python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: 0 warnings.
 - `bash tools/check_docs_codeblocks.sh`: `OK: verified 71 slime code blocks (check=11, run=32, compile_fail=28, ignore=0, legacy_spec_fragments=0)`.
 - `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`: passed (`Nothing was dropped or reworded since origin/v0.1.0/integration`).
+
+## Round 2 Review Fixes (responding to `#194`)
+
+Merged `origin/v0.1.0/integration` (`438dbda7`, includes `T08`) and fixed the verified findings from independent review (`#194`), covered by `d02_round2_review_regressions` in `crates/slime-lower/tests/d02_everyday_syntax.rs`:
+
+1. **Private `fn main()` dropped with inline `mod` `pub fn`:** `flatten_inline_modules` now sets `cloned.vis = Visibility::Private` on flattened non-root items (`Fn`, `Struct`, `Enum`, `Trait`, `TypeAlias`, `Const`) after recording `ModNode.exports`, so `__mod.a.get` never enters `module.entry_points` and never shakes out private `fn main()` from native IR.
+2. **Commented formatting with quoted interpolation (`crates/slime-syntax/src/format/mod.rs`):** `restore_comments` now lexes formatted output with `lex_with_edition(..., edition)` instead of hardcoded `Edition::V04`.
+3. **Nested block `errdefer` on error tail (`crates/slime-lower/src/core/bodies.rs`, `patterns/control.rs`):** `emit_exit_cleanups_for_value` now inspects the materialized value's `Type` instead of `bc.func.ret_ty`, and `lower_block_with_root` invokes it on nested blocks whose tail has checked type `Ty::Result(..)` or `Ty::Option(_)` when `errdefer` is present.
+4. **`errdefer` inside non-`Result`/`Option` closure in `test` (`crates/slime-check/src/closures/mod.rs`):** `check_closure` now saves and clears `self.in_test` alongside `self.defer_scopes`.
+5. **Inline `mod` `pub use` re-exports (`crates/slime-hir/src/forms/everyday/mod.rs`):** tracks `is_pub` on imports, inserts resolved `pub use` items into `node.exports`, and iterates export propagation + import resolution to a fixpoint so re-export chains resolve cleanly.
+6. **Format-string placeholder span drift (`crates/slime-syntax/src/forms/expression/format_string.rs`):** computes `delta` from raw `raw_inner` offsets (`open_pos + 1`..`close_pos`) instead of unescaped `value` byte offsets, keeping spans exact after escapes and multibyte UTF-8.
+7. **`defer` + `return`/`break` loop writeback ordering (`crates/slime-lower/src/patterns/control.rs`):** runs `emit_loop_writeback` before `emit_cleanup_exprs` on `break` and before `emit_exit_cleanups_for_value` on `return` (and before evaluating `Path`/`Index`/`Field` return values so `return xs` / `return xs[0]` observes mutated elements and flushes before moving owned `xs`).
+8. **Bonus items:** raw strings `r#*"..."#*` inside `{}` (`lexer.rs`, `format_string.rs`, `split_format_expr_and_spec`) and assignment statements in `defer`/`errdefer` (`defer x = 3`, `errdefer n += 2`, wrapped in a single-statement `ExprKind::Block`).
+9. **Design note on `#194` item 2 (`"brace={if true {"{" + "}"} else {"x"}}"`):** In Edition 0.5, every `"..."` literal supports `{expr}` interpolation (unless doubled `{{`/`}}`). The byte sequence `"{" + "}"` is lexically identical to an interpolated string containing the string literal `" + "` — the exact same behavior as Python 3.12+/3.15 PEP 701 (`f"{" + "}" == ' + '`). Disabling interpolation inside nested quotes would break `"outer={"inner {pick("x", "y", true)}"}"` and give `"..."` two meanings. Escape literal braces inside interpolated strings as `"{{"` and `"}}"` (or use raw strings `r"{"`).
 
 ## Remaining Gaps and Follow-Ups
 

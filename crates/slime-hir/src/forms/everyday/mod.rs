@@ -11,7 +11,7 @@ struct ModNode {
     bindings: BTreeMap<String, String>,
     exports: BTreeMap<String, String>,
     children: Vec<String>,
-    imports: Vec<(UseItem, Span)>,
+    imports: Vec<(UseItem, bool, bool, Span)>,
 }
 
 /// Flattens inline `mod name { ... }` bodies in a standalone file into top-level
@@ -46,65 +46,107 @@ pub(crate) fn flatten_inline_modules(
         &mut diags,
     );
 
-    // Propagate child `pub` exports into parent bindings (and `pub` child exports upward).
-    // Post-order ensures children finish before parents read them.
-    for path in &order {
-        let children = nodes.get(path).map(|n| n.children.clone()).unwrap_or_default();
-        let mut add_bindings = Vec::new();
-        let mut add_exports = Vec::new();
-        for child_name in children {
-            let child_path = if path.is_empty() {
-                child_name.clone()
-            } else {
-                format!("{path}.{child_name}")
-            };
-            let Some((child_is_pub, child_exports)) = nodes
-                .get(&child_path)
-                .map(|c| (is_child_pub(path, &child_name, module, &nodes), c.exports.clone()))
-            else {
-                continue;
-            };
-            for (k, v) in child_exports {
-                let qualified = format!("{child_name}.{k}");
-                add_bindings.push((qualified.clone(), v.clone()));
-                if child_is_pub {
-                    add_exports.push((qualified, v));
+    // Propagate child `pub` exports and resolve local/relative `use` items (including
+    // `pub use` re-exports) until fixpoint so multi-hop re-export chains work cleanly.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for path in &order {
+            let children = nodes.get(path).map(|n| n.children.clone()).unwrap_or_default();
+            let mut add_bindings = Vec::new();
+            let mut add_exports = Vec::new();
+            for child_name in children {
+                let child_path = if path.is_empty() {
+                    child_name.clone()
+                } else {
+                    format!("{path}.{child_name}")
+                };
+                let Some((child_is_pub, child_exports)) = nodes
+                    .get(&child_path)
+                    .map(|c| (is_child_pub(path, &child_name, module, &nodes), c.exports.clone()))
+                else {
+                    continue;
+                };
+                for (k, v) in child_exports {
+                    let qualified = format!("{child_name}.{k}");
+                    add_bindings.push((qualified.clone(), v.clone()));
+                    if child_is_pub {
+                        add_exports.push((qualified, v));
+                    }
+                }
+            }
+            if let Some(node) = nodes.get_mut(path) {
+                for (k, v) in add_bindings {
+                    if let std::collections::btree_map::Entry::Vacant(slot) = node.bindings.entry(k) {
+                        slot.insert(v);
+                        changed = true;
+                    }
+                }
+                for (k, v) in add_exports {
+                    if let std::collections::btree_map::Entry::Vacant(slot) = node.exports.entry(k) {
+                        slot.insert(v);
+                        changed = true;
+                    }
                 }
             }
         }
-        if let Some(node) = nodes.get_mut(path) {
-            for (k, v) in add_bindings {
-                node.bindings.entry(k).or_insert(v);
+
+        for path in order.iter().rev() {
+            let imports = nodes.get(path).map(|n| n.imports.clone()).unwrap_or_default();
+            let mut extra = Vec::new();
+            let mut newly_resolved = Vec::new();
+            for (idx, (use_item, is_pub, resolved, _span)) in imports.into_iter().enumerate() {
+                if resolved {
+                    continue;
+                }
+                let mut local_extra = Vec::new();
+                if resolve_inline_use(path, &use_item, module, &nodes, &mut local_extra) {
+                    newly_resolved.push(idx);
+                    for (k, v) in local_extra {
+                        extra.push((k, v, is_pub));
+                    }
+                }
             }
-            for (k, v) in add_exports {
-                node.exports.entry(k).or_insert(v);
+            if let Some(node) = nodes.get_mut(path) {
+                for idx in newly_resolved {
+                    node.imports[idx].2 = true;
+                    changed = true;
+                }
+                for (k, v, is_pub) in extra {
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        node.bindings.entry(k.clone())
+                    {
+                        slot.insert(v.clone());
+                        changed = true;
+                    }
+                    if is_pub {
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            node.exports.entry(k)
+                        {
+                            slot.insert(v);
+                            changed = true;
+                        }
+                    }
+                }
             }
         }
     }
 
-    // Resolve local/relative `use` items inside each module against the collected tree.
-    let mut unresolved_uses = Vec::new();
     for path in order.iter().rev() {
-        let imports = nodes.get(path).map(|n| n.imports.clone()).unwrap_or_default();
-        let mut extra = Vec::new();
-        for (use_item, span) in imports {
-            if !resolve_inline_use(path, &use_item, module, &nodes, &mut extra) {
-                unresolved_uses.push(Item {
-                    docs: Vec::new(),
-                    attrs: Vec::new(),
-                    vis: Visibility::Private,
-                    kind: ItemKind::Use(use_item),
-                    span,
-                });
-            }
-        }
-        if let Some(node) = nodes.get_mut(path) {
-            for (k, v) in extra {
-                node.bindings.entry(k).or_insert(v);
+        if let Some(node) = nodes.get(path) {
+            for (use_item, _is_pub, resolved, span) in &node.imports {
+                if !resolved {
+                    flat_items.push(Item {
+                        docs: Vec::new(),
+                        attrs: Vec::new(),
+                        vis: Visibility::Private,
+                        kind: ItemKind::Use(use_item.clone()),
+                        span: *span,
+                    });
+                }
             }
         }
     }
-    flat_items.extend(unresolved_uses);
 
     // Insert innermost scopes first so tie-breaks on equal spans pick the nested module.
     let mut scopes = ModuleScopes::default();
@@ -221,7 +263,7 @@ fn collect_module_items(
                 if u.path.segments.first().is_some_and(|s| s.ident.name == "std") {
                     flat_items.push(item.clone());
                 } else {
-                    imports.push((u.clone(), item.span));
+                    imports.push((u.clone(), is_pub, false, item.span));
                 }
             }
             ItemKind::Fn(f) => {
@@ -232,6 +274,9 @@ fn collect_module_items(
                     exports.insert(f.name.name.clone(), mangled.clone());
                 }
                 if !is_root {
+                    // Module-level `pub` controls visibility from the enclosing module,
+                    // not crate/binary entry-point export status.
+                    cloned.vis = Visibility::Private;
                     if let ItemKind::Fn(ref mut nf) = cloned.kind {
                         nf.name.name = mangled;
                     }
@@ -246,6 +291,7 @@ fn collect_module_items(
                     exports.insert(s.name.name.clone(), mangled.clone());
                 }
                 if !is_root {
+                    cloned.vis = Visibility::Private;
                     if let ItemKind::Struct(ref mut ns) = cloned.kind {
                         ns.name.name = mangled;
                     }
@@ -260,6 +306,7 @@ fn collect_module_items(
                     exports.insert(e.name.name.clone(), mangled.clone());
                 }
                 if !is_root {
+                    cloned.vis = Visibility::Private;
                     if let ItemKind::Enum(ref mut ne) = cloned.kind {
                         ne.name.name = mangled;
                     }
@@ -274,6 +321,7 @@ fn collect_module_items(
                     exports.insert(t.name.name.clone(), mangled.clone());
                 }
                 if !is_root {
+                    cloned.vis = Visibility::Private;
                     if let ItemKind::Trait(ref mut nt) = cloned.kind {
                         nt.name.name = mangled;
                     }
@@ -288,6 +336,7 @@ fn collect_module_items(
                     exports.insert(t.name.name.clone(), mangled.clone());
                 }
                 if !is_root {
+                    cloned.vis = Visibility::Private;
                     if let ItemKind::TypeAlias(ref mut nt) = cloned.kind {
                         nt.name.name = mangled;
                     }
@@ -302,6 +351,7 @@ fn collect_module_items(
                     exports.insert(c.name.name.clone(), mangled.clone());
                 }
                 if !is_root {
+                    cloned.vis = Visibility::Private;
                     if let ItemKind::Const(ref mut nc) = cloned.kind {
                         nc.name.name = mangled;
                     }
