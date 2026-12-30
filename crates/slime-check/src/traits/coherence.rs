@@ -624,17 +624,19 @@ fn validate_impl_against_trait(
                             .with_secondary(tfn.span, "trait return type declared here"),
                         );
                     }
-                    for cap in &ifn.needs {
-                        if !tfn.needs.contains(cap) {
-                            diags.push(
-                                Diagnostic::error(format!(
-                                    "method `{}` in `impl {} for {target_name}` requires capability `{cap}` not declared by trait `{}`",
-                                    ifn.name, tr.name, tr.name
-                                ))
-                                .with_code("E0315")
-                                .with_primary(ifn.span, format!("undeclared capability `{cap}`"))
-                                .with_secondary(tfn.span, "trait method signature declared here"),
-                            );
+                    if !slime_syntax::cleanup::is_drop_trait_name(&tr.name) {
+                        for cap in &ifn.needs {
+                            if !tfn.needs.contains(cap) {
+                                diags.push(
+                                    Diagnostic::error(format!(
+                                        "method `{}` in `impl {} for {target_name}` requires capability `{cap}` not declared by trait `{}`",
+                                        ifn.name, tr.name, tr.name
+                                    ))
+                                    .with_code("E0315")
+                                    .with_primary(ifn.span, format!("undeclared capability `{cap}`"))
+                                    .with_secondary(tfn.span, "trait method signature declared here"),
+                                );
+                            }
                         }
                     }
                 }

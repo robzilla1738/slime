@@ -1,0 +1,241 @@
+//! Full Unicode 17.0.0 UAX #15 Normalization (`NFD`, `NFC`, `NFKD`, `NFKC`)
+//! and normalization predicates (`is_nfd`, `is_nfc`, `is_nfkd`, `is_nfkc`).
+
+use crate.data_norm.{canon_compose, canon_decomp_into, compat_decomp_into, norm_ccc}
+use crate.decode.{decode_scalars_lossy, encode_scalars}
+
+const HANGUL_S_BASE: u32 = 0xac00u32
+const HANGUL_L_BASE: u32 = 0x1100u32
+const HANGUL_V_BASE: u32 = 0x1161u32
+const HANGUL_T_BASE: u32 = 0x11a7u32
+const HANGUL_L_COUNT: u32 = 19u32
+const HANGUL_V_COUNT: u32 = 21u32
+const HANGUL_T_COUNT: u32 = 28u32
+const HANGUL_N_COUNT: u32 = 588u32
+const HANGUL_S_COUNT: u32 = 11172u32
+
+/// Returns the Unicode Canonical Combining Class (`0..=254`) for `cp`.
+@no_alloc
+pub fn combining_class(cp: u32) -> u8 {
+    norm_ccc(cp)
+}
+
+@no_alloc
+fn hangul_compose(a: u32, b: u32) -> u32 {
+    if a >= HANGUL_L_BASE && a < HANGUL_L_BASE + HANGUL_L_COUNT &&
+        b >= HANGUL_V_BASE && b < HANGUL_V_BASE + HANGUL_V_COUNT
+    {
+        let l_idx = a - HANGUL_L_BASE
+        let v_idx = b - HANGUL_V_BASE
+        return HANGUL_S_BASE + (l_idx * HANGUL_V_COUNT + v_idx) * HANGUL_T_COUNT
+    }
+    if a >= HANGUL_S_BASE && a < HANGUL_S_BASE + HANGUL_S_COUNT &&
+        ((a - HANGUL_S_BASE) % HANGUL_T_COUNT) == 0u32 &&
+        b > HANGUL_T_BASE && b < HANGUL_T_BASE + HANGUL_T_COUNT
+    {
+        return a + (b - HANGUL_T_BASE)
+    }
+    0u32
+}
+
+/// Composes two Unicode scalars under canonical composition (including Hangul), returning `0` on miss.
+@no_alloc
+pub fn compose_pair(a: u32, b: u32) -> u32 {
+    let h = hangul_compose(a, b)
+    if h != 0u32 {
+        return h
+    }
+    canon_compose(a, b)
+}
+
+fn decompose_one(cp: u32, compat: bool, mut out: Vec<u32>) {
+    // Iterative stack eliminates recursion even on deep compatibility chains.
+    let mut stack: Vec<u32> = Vec.new()
+    stack.push(cp)
+    let mut tmp = [0u32; 24]
+    while stack.len() > 0usize {
+        let Some(cur) = stack.pop() else { break }
+        if cur >= HANGUL_S_BASE && cur < HANGUL_S_BASE + HANGUL_S_COUNT {
+            let s_idx = cur - HANGUL_S_BASE
+            let l = HANGUL_L_BASE + s_idx / HANGUL_N_COUNT
+            let v = HANGUL_V_BASE + (s_idx % HANGUL_N_COUNT) / HANGUL_T_COUNT
+            let t = s_idx % HANGUL_T_COUNT
+            out.push(l)
+            out.push(v)
+            if t > 0u32 {
+                out.push(HANGUL_T_BASE + t)
+            }
+            continue
+        }
+        let mut n = 0usize
+        if compat {
+            n = compat_decomp_into(cur, mut tmp)
+        }
+        if n == 0usize {
+            n = canon_decomp_into(cur, mut tmp)
+        }
+        if n == 0usize {
+            out.push(cur)
+        } else {
+            let mut k = n
+            while k > 0usize {
+                k -= 1usize
+                stack.push(tmp[k])
+            }
+        }
+    }
+}
+
+fn reorder_canonical(mut cps: Vec<u32>) {
+    let len = cps.len()
+    let mut i = 0usize
+    while i < len {
+        let c = norm_ccc(cps[i])
+        if c == 0u8 {
+            i += 1usize
+            continue
+        }
+        let start = i
+        while i < len && norm_ccc(cps[i]) != 0u8 {
+            i += 1usize
+        }
+        // Stable insertion sort within the non-starter run [start..i].
+        let mut j = start + 1usize
+        while j < i {
+            let val = cps[j]
+            let vc = norm_ccc(val)
+            let mut k = j
+            while k > start && norm_ccc(cps[k - 1usize]) > vc {
+                cps[k] = cps[k - 1usize]
+                k -= 1usize
+            }
+            cps[k] = val
+            j += 1usize
+        }
+    }
+}
+
+fn decompose_and_reorder(src: [u32], compat: bool) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec.new()
+    for i in 0usize..src.len() {
+        decompose_one(src[i], compat, mut out)
+    }
+    reorder_canonical(mut out)
+    out
+}
+
+fn compose_reordered(cps: [u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec.new()
+    if cps.len() == 0usize {
+        return out
+    }
+    if cps.len() == 1usize {
+        out.push(cps[0])
+        return out
+    }
+    let mut starter_idx = 0usize
+    let mut has_starter = false
+    let mut last_ccc = -1i32
+    for i in 0usize..cps.len() {
+        let ch = cps[i]
+        let ccc = norm_ccc(ch).to_i32()
+        if has_starter && last_ccc < ccc {
+            let comp = compose_pair(out[starter_idx], ch)
+            if comp != 0u32 {
+                out[starter_idx] = comp
+                continue
+            }
+        }
+        if ccc == 0i32 {
+            starter_idx = out.len()
+            has_starter = true
+            last_ccc = -1i32
+        } else {
+            last_ccc = ccc
+        }
+        out.push(ch)
+    }
+    out
+}
+
+/// Normalizes scalar slice `src` to NFD.
+pub fn nfd_scalars(src: [u32]) -> Vec<u32> {
+    decompose_and_reorder(src, false)
+}
+
+/// Normalizes scalar slice `src` to NFKD.
+pub fn nfkd_scalars(src: [u32]) -> Vec<u32> {
+    decompose_and_reorder(src, true)
+}
+
+/// Normalizes scalar slice `src` to NFC.
+pub fn nfc_scalars(src: [u32]) -> Vec<u32> {
+    let d = decompose_and_reorder(src, false)
+    compose_reordered(d.as_slice())
+}
+
+/// Normalizes scalar slice `src` to NFKC.
+pub fn nfkc_scalars(src: [u32]) -> Vec<u32> {
+    let d = decompose_and_reorder(src, true)
+    compose_reordered(d.as_slice())
+}
+
+/// Normalizes `s` to Unicode Normalization Form D (canonical decomposition).
+pub fn nfd(s: str) -> String {
+    let cps = decode_scalars_lossy(s)
+    encode_scalars(nfd_scalars(cps.as_slice()).as_slice())
+}
+
+/// Normalizes `s` to Unicode Normalization Form C (canonical decomposition then composition).
+pub fn nfc(s: str) -> String {
+    let cps = decode_scalars_lossy(s)
+    encode_scalars(nfc_scalars(cps.as_slice()).as_slice())
+}
+
+/// Normalizes `s` to Unicode Normalization Form KD (compatibility decomposition).
+pub fn nfkd(s: str) -> String {
+    let cps = decode_scalars_lossy(s)
+    encode_scalars(nfkd_scalars(cps.as_slice()).as_slice())
+}
+
+/// Normalizes `s` to Unicode Normalization Form KC (compatibility decomposition then composition).
+pub fn nfkc(s: str) -> String {
+    let cps = decode_scalars_lossy(s)
+    encode_scalars(nfkc_scalars(cps.as_slice()).as_slice())
+}
+
+fn scalars_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Returns true if `s` is already in NFD.
+pub fn is_nfd(s: str) -> bool {
+    let cps = decode_scalars_lossy(s)
+    let norm = nfd_scalars(cps.as_slice())
+    scalars_eq(cps.as_slice(), norm.as_slice())
+}
+
+/// Returns true if `s` is already in NFC.
+pub fn is_nfc(s: str) -> bool {
+    let cps = decode_scalars_lossy(s)
+    let norm = nfc_scalars(cps.as_slice())
+    scalars_eq(cps.as_slice(), norm.as_slice())
+}
+
+/// Returns true if `s` is already in NFKD.
+pub fn is_nfkd(s: str) -> bool {
+    let cps = decode_scalars_lossy(s)
+    let norm = nfkd_scalars(cps.as_slice())
+    scalars_eq(cps.as_slice(), norm.as_slice())
+}
+
+/// Returns true if `s` is already in NFKC.
+pub fn is_nfkc(s: str) -> bool {
+    let cps = decode_scalars_lossy(s)
+    let norm = nfkc_scalars(cps.as_slice())
+    scalars_eq(cps.as_slice(), norm.as_slice())
+}

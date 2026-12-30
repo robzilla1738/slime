@@ -19,6 +19,8 @@ mod collections;
 mod closures;
 #[path = "calls/mod.rs"]
 mod calls;
+#[path = "cleanup/mod.rs"]
+pub(crate) mod cleanup;
 #[path = "checker/access.rs"]
 mod access;
 #[path = "checker/expr.rs"]
@@ -424,6 +426,7 @@ struct Checker<'a> {
     allow_generator_call_id: Option<HirId>,
     /// Cached flag: true iff any struct or enum in this module carries `@linear`.
     module_has_linear: bool,
+    cleanup_index: cleanup::CleanupIndex,
     /// True if any checked expression contains a `.dispatch(...)` method call.
     saw_gpu_dispatch: bool,
     /// String literals visibly coerced to owned `String`.
@@ -513,6 +516,7 @@ impl<'a> Checker<'a> {
             saw_yield: false,
             allow_generator_call_id: None,
             module_has_linear,
+            cleanup_index: cleanup::CleanupIndex::collect(hir),
             saw_gpu_dispatch: false,
             coerced_string_literals: HashSet::new(),
             coerced_vec_literals: HashSet::new(),
