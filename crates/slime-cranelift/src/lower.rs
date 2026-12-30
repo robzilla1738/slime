@@ -75,8 +75,51 @@ pub(crate) fn compile_body(
     edit_words: usize,
     verify_memory: bool,
 ) -> Result<ClFuncId, String> {
+    compile_body_with_osr(
+        jit,
+        imports,
+        fb_ctx,
+        mir_module,
+        mir_func,
+        intern_type,
+        literals,
+        edit_words,
+        verify_memory,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_body_with_osr(
+    jit: &mut JITModule,
+    imports: &RuntimeImports,
+    fb_ctx: &mut FunctionBuilderContext,
+    mir_module: &Module,
+    mir_func: &Function,
+    intern_type: &mut impl FnMut(&Type) -> u32,
+    literals: &mut Vec<(cranelift_module::DataId, std::sync::Arc<[u8]>)>,
+    edit_words: usize,
+    verify_memory: bool,
+    osr_entry: Option<(slime_mir::BlockId, &[bool])>,
+) -> Result<ClFuncId, String> {
+    if let Some((header, present)) = osr_entry {
+        if mir_func.extern_c.is_some() || mir_func.intrinsic.is_some() || edit_words > 0 {
+            return Err(format!("OSR entry unsupported for `{}`", mir_func.name));
+        }
+        if header.index() >= mir_func.blocks.len() || present.len() != mir_func.locals.len() {
+            return Err(format!("invalid OSR header or local mask for `{}`", mir_func.name));
+        }
+    }
     let sig = unified_signature(jit);
-    let sym_name = format!("__slime_fn_{}_{}", mir_func.id.0, sanitize_name(&mir_func.name));
+    let sym_name = match osr_entry {
+        Some((header, _)) => format!(
+            "__slime_osr_{}_{}_{}",
+            mir_func.id.0,
+            header.0,
+            sanitize_name(&mir_func.name)
+        ),
+        None => format!("__slime_fn_{}_{}", mir_func.id.0, sanitize_name(&mir_func.name)),
+    };
     let cl_fid = jit
         .declare_function(&sym_name, Linkage::Export, &sig)
         .map_err(|e| format!("declare `{}` failed: {}", mir_func.name, e))?;
@@ -299,29 +342,50 @@ pub(crate) fn compile_body(
     }
 
     let shadow_prologue_blk = verify_memory.then(|| builder.create_block());
-    if let Some(sp_blk) = shadow_prologue_blk {
-        builder.ins().jump(sp_blk, &[]);
-    } else {
-        // Copy incoming arguments from `args_ptr` into local parameter stack slots.
-        for i in 0..mir_func.param_count {
-            let ty = &mir_func.locals[i].ty;
-            let sz = local_sizes[i];
-            let slot_addr = builder.ins().stack_addr(ptr_ty, local_slots[i], 0);
-            let raw = builder.ins().load(types::I64, MemFlagsData::new(), args_ptr, (i as i32) * 8);
-            if is_direct_arg_type(ty) {
-                store_direct_value(&mut builder, ty, raw, slot_addr);
-            } else if sz > 0 {
-                emit_memcpy_raw(&mut builder, slot_addr, raw, sz);
-            }
-        }
-        // Zero-initialize non-parameter locals so drops on uninitialized/moved slots are safe.
-        for i in mir_func.param_count..locals.len() {
-            let sz = local_sizes[i];
-            if sz > 0 {
+    if shadow_prologue_blk.is_none() {
+        if let Some((_, present)) = osr_entry {
+            for (i, &is_live) in present.iter().enumerate() {
+                let sz = local_sizes[i];
+                if sz == 0 {
+                    continue;
+                }
                 let slot_addr = builder.ins().stack_addr(ptr_ty, local_slots[i], 0);
-                emit_memzero_raw(&mut builder, slot_addr, sz);
+                if is_live {
+                    let ty = &mir_func.locals[i].ty;
+                    let raw = builder.ins().load(types::I64, MemFlagsData::new(), args_ptr, (i as i32) * 8);
+                    if is_direct_arg_type(ty) {
+                        store_direct_value(&mut builder, ty, raw, slot_addr);
+                    } else {
+                        emit_memcpy_raw(&mut builder, slot_addr, raw, sz);
+                    }
+                } else {
+                    emit_memzero_raw(&mut builder, slot_addr, sz);
+                }
+            }
+        } else {
+            // Copy incoming arguments from `args_ptr` into local parameter stack slots.
+            for i in 0..mir_func.param_count {
+                let ty = &mir_func.locals[i].ty;
+                let sz = local_sizes[i];
+                let slot_addr = builder.ins().stack_addr(ptr_ty, local_slots[i], 0);
+                let raw = builder.ins().load(types::I64, MemFlagsData::new(), args_ptr, (i as i32) * 8);
+                if is_direct_arg_type(ty) {
+                    store_direct_value(&mut builder, ty, raw, slot_addr);
+                } else if sz > 0 {
+                    emit_memcpy_raw(&mut builder, slot_addr, raw, sz);
+                }
+            }
+            // Zero-initialize non-parameter locals so drops on uninitialized/moved slots are safe.
+            for i in mir_func.param_count..locals.len() {
+                let sz = local_sizes[i];
+                if sz > 0 {
+                    let slot_addr = builder.ins().stack_addr(ptr_ty, local_slots[i], 0);
+                    emit_memzero_raw(&mut builder, slot_addr, sz);
+                }
             }
         }
+    } else if let Some(sp_blk) = shadow_prologue_blk {
+        builder.ins().jump(sp_blk, &[]);
     }
 
     // Create Cranelift blocks for all MIR basic blocks.
@@ -330,10 +394,11 @@ pub(crate) fn compile_body(
         mir_blocks.push(builder.create_block());
     }
 
+    let target_mir_block = osr_entry.map_or(mir_func.entry_block, |(header, _)| header);
     let entry_target = mir_blocks
-        .get(mir_func.entry_block.index())
+        .get(target_mir_block.index())
         .copied()
-        .ok_or_else(|| format!("invalid entry block {:?} in `{}`", mir_func.entry_block, mir_func.name))?;
+        .ok_or_else(|| format!("invalid entry block {:?} in `{}`", target_mir_block, mir_func.name))?;
     if shadow_prologue_blk.is_none() {
         builder.ins().jump(entry_target, &[]);
     }
@@ -396,7 +461,7 @@ pub(crate) fn compile_body(
     }
 
     if let Some(sp_blk) = shadow_prologue_blk {
-        lowerer.emit_shadow_prologue(sp_blk, args_ptr, edit_words, entry_target)?;
+        lowerer.emit_shadow_prologue(sp_blk, args_ptr, edit_words, entry_target, osr_entry.map(|(_, p)| p))?;
     }
 
     lowerer.builder.seal_all_blocks();
@@ -529,6 +594,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         args_ptr: ClValue,
         edit_words: usize,
         entry_target: Block,
+        osr_present: Option<&[bool]>,
     ) -> Result<(), String> {
         self.builder.switch_to_block(sp_blk);
         self.current_span = self.func.span;
@@ -591,30 +657,54 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             )?;
         }
 
-        // Copy incoming parameters with full shadow verification, marking parameter slots initialized.
-        for i in 0..self.func.param_count {
-            let ty = self.func.locals[i].ty.clone();
-            let sz = self.local_sizes[i];
-            let slot_addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[i], 0);
-            self.emit_shadow_check_off(args_ptr, (i as i32) * 8, 8, 8, AccessMode::ReadInit)?;
-            let raw = self.builder.ins().load(types::I64, MemFlagsData::new(), args_ptr, (i as i32) * 8);
-            if is_direct_arg_type(&ty) {
-                if sz > 0 {
-                    let align = self.type_align(&ty);
-                    self.emit_shadow_check(slot_addr, sz, align, AccessMode::Write)?;
-                    store_direct_value(&mut self.builder, &ty, raw, slot_addr);
+        // Copy incoming parameters (or live OSR locals) with full shadow verification.
+        if let Some(present) = osr_present {
+            for (i, &is_live) in present.iter().enumerate() {
+                let sz = self.local_sizes[i];
+                if sz == 0 {
+                    continue;
                 }
-            } else if sz > 0 {
-                let align = self.type_align(&ty);
-                self.emit_memcpy(slot_addr, raw, sz, align, align)?;
-            }
-        }
-        // Drop-safety zeroing for non-parameter locals intentionally leaves them uninitialized in shadow state.
-        for i in self.func.param_count..local_count {
-            let sz = self.local_sizes[i];
-            if sz > 0 {
                 let slot_addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[i], 0);
-                emit_memzero_raw(&mut self.builder, slot_addr, sz);
+                if is_live {
+                    let ty = self.func.locals[i].ty.clone();
+                    self.emit_shadow_check_off(args_ptr, (i as i32) * 8, 8, 8, AccessMode::ReadInit)?;
+                    let raw = self.builder.ins().load(types::I64, MemFlagsData::new(), args_ptr, (i as i32) * 8);
+                    let align = self.type_align(&ty);
+                    if is_direct_arg_type(&ty) {
+                        self.emit_shadow_check(slot_addr, sz, align, AccessMode::Write)?;
+                        store_direct_value(&mut self.builder, &ty, raw, slot_addr);
+                    } else {
+                        self.emit_memcpy(slot_addr, raw, sz, align, align)?;
+                    }
+                } else {
+                    emit_memzero_raw(&mut self.builder, slot_addr, sz);
+                }
+            }
+        } else {
+            for i in 0..self.func.param_count {
+                let ty = self.func.locals[i].ty.clone();
+                let sz = self.local_sizes[i];
+                let slot_addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[i], 0);
+                self.emit_shadow_check_off(args_ptr, (i as i32) * 8, 8, 8, AccessMode::ReadInit)?;
+                let raw = self.builder.ins().load(types::I64, MemFlagsData::new(), args_ptr, (i as i32) * 8);
+                if is_direct_arg_type(&ty) {
+                    if sz > 0 {
+                        let align = self.type_align(&ty);
+                        self.emit_shadow_check(slot_addr, sz, align, AccessMode::Write)?;
+                        store_direct_value(&mut self.builder, &ty, raw, slot_addr);
+                    }
+                } else if sz > 0 {
+                    let align = self.type_align(&ty);
+                    self.emit_memcpy(slot_addr, raw, sz, align, align)?;
+                }
+            }
+            // Drop-safety zeroing for non-parameter locals intentionally leaves them uninitialized in shadow state.
+            for i in self.func.param_count..local_count {
+                let sz = self.local_sizes[i];
+                if sz > 0 {
+                    let slot_addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[i], 0);
+                    emit_memzero_raw(&mut self.builder, slot_addr, sz);
+                }
             }
         }
         self.builder.ins().jump(entry_target, &[]);
