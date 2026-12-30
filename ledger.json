@@ -345,6 +345,36 @@
   }
  },
  "active": {
+  "B02": {
+   "agent": "b02-builder",
+   "branch": "v0.1.0/work/B02-make-builds-scale-with-the-edit",
+   "commit": "3a8d4564f26a8ccb996f81419b5526200a783a6a",
+   "evidence": "docs/v0.1.0/evidence/orders/B02/README.md",
+   "returned": "3 confirmed LLVM IR CGU partitioner defects in crates/slime-llvm/src/runtime/cgu.rs caught by blind adversarial tests: (1) define_to_declare (lines 582-607) counts parens inside quoted symbol names, truncating cross-unit declarations like @\"__pkg_a__fn(with)parens\" to invalid IR declare hidden i32 @\"__pkg_a__fn(with) and preventing rewrite_symbols from renaming it; (2) global_to_extern (lines 640-642) uses after_kind.rfind(\", align \") instead of searching outside strings, leaking literal text into invalid extern declarations (e.g. external hidden constant [16 x i8], align 16\\00\\00\\00\"); (3) has_unsupported_construct (lines 381-395) restricts comdat and section \" checks to '@' lines, so define ... section \".text.hot\" (and define ... comdat) is partitioned and silently loses its attribute in cross-unit declares.",
+   "since": "2026-12-30T06:49:08Z",
+   "submitted": "2026-12-30T07:43:06Z",
+   "until": "2026-12-30T19:50:06Z",
+   "writes": [
+    "crates/slime-cli/src/native_reuse.rs",
+    "crates/slime-cli/src/native_reuse/units.rs",
+    "crates/slime-cli/src/native_reuse/wasm.rs",
+    "crates/slime-cli/src/test_plan.rs",
+    "crates/slime-cli/tests/b02_reuse_soundness.rs",
+    "crates/slime-db/src/hash.rs",
+    "crates/slime-db/src/mir_gc.rs",
+    "crates/slime-db/src/workspace.rs",
+    "crates/slime-db/tests/b02_incremental_soundness.rs",
+    "crates/slime-hir/src/relower.rs",
+    "crates/slime-llvm/src/runtime/cgu.rs",
+    "crates/slime-llvm/tests/b02_cgu_soundness.rs",
+    "crates/slime-lower/src/mir_lower.rs",
+    "crates/slime-lsp/src/server.rs",
+    "crates/slime-lsp/tests/b02_cancel.rs",
+    "crates/slime-mir/src/ir.rs",
+    "crates/slime-mir/src/ops/function.rs",
+    "docs/v0.1.0/evidence/orders/B02/README.md"
+   ]
+  },
   "C02": {
    "agent": "c02-builder",
    "branch": "v0.1.0/work/C02-prove-the-ownership-rules-by-machine",
@@ -485,34 +515,5 @@
    "reviewer": "cedar"
   }
  },
- "review": {
-  "B02": {
-   "agent": "b02-builder",
-   "branch": "v0.1.0/work/B02-make-builds-scale-with-the-edit",
-   "commit": "3a8d4564f26a8ccb996f81419b5526200a783a6a",
-   "evidence": "docs/v0.1.0/evidence/orders/B02/README.md",
-   "since": "2026-12-30T06:49:08Z",
-   "submitted": "2026-12-30T07:43:06Z",
-   "writes": [
-    "crates/slime-cli/src/native_reuse.rs",
-    "crates/slime-cli/src/native_reuse/units.rs",
-    "crates/slime-cli/src/native_reuse/wasm.rs",
-    "crates/slime-cli/src/test_plan.rs",
-    "crates/slime-cli/tests/b02_reuse_soundness.rs",
-    "crates/slime-db/src/hash.rs",
-    "crates/slime-db/src/mir_gc.rs",
-    "crates/slime-db/src/workspace.rs",
-    "crates/slime-db/tests/b02_incremental_soundness.rs",
-    "crates/slime-hir/src/relower.rs",
-    "crates/slime-llvm/src/runtime/cgu.rs",
-    "crates/slime-llvm/tests/b02_cgu_soundness.rs",
-    "crates/slime-lower/src/mir_lower.rs",
-    "crates/slime-lsp/src/server.rs",
-    "crates/slime-lsp/tests/b02_cancel.rs",
-    "crates/slime-mir/src/ir.rs",
-    "crates/slime-mir/src/ops/function.rs",
-    "docs/v0.1.0/evidence/orders/B02/README.md"
-   ]
-  }
- }
+ "review": {}
 }
