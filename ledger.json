@@ -225,29 +225,7 @@
    "reviewer": "dune"
   }
  },
- "active": {
-  "H09": {
-   "agent": "oak",
-   "branch": "v0.1.0/work/H09-split-lowering-and-mir",
-   "commit": "db26753e848fab41b500aa4fd27ab421f4d2a128",
-   "evidence": "docs/v0.1.0/evidence/orders/H09/README.md",
-   "returned": "git diff --check 277f87ad...db26753e exits 2 with three whitespace errors in newly added files: trailing blank line at EOF in crates/slime-lower/src/collections/mod.rs:751, crates/slime-lower/src/gpu/mod.rs:212, and crates/slime-mir/src/ops/function.rs:884; remove them in a new commit and resubmit. Also, the H09 Prove section asks to compare MIR and all backend output, but crates/slime-lower/examples/h09_mir_identity.rs and the evidence compare only diagnostics, lowered/verified MIR, release lowering diagnostics, GPU lowering IR and interop ABI; add a byte-for-byte backend output comparison (VM/JIT/native LLVM/Wasm/GPU) tied to the exact build, or an equivalent proof. Independent checks otherwise passed: owned tests 413 passed, 1 ignored; workspace strict clippy exit 0; MIR identity digest 44b3c4b68d8747be0b3c1e76481ba166df1377f66ce513c726d904e253a0debd matches base 277f87ad.",
-   "since": "2026-12-30T02:12:37Z",
-   "submitted": "2026-12-30T02:38:30Z",
-   "until": "2026-12-30T14:57:02Z"
-  },
-  "H14": {
-   "agent": "larch",
-   "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
-   "since": "2026-12-30T02:09:53Z",
-   "until": "2026-12-30T15:03:44Z",
-   "writes": [
-    ".github/workflows/ci.yml",
-    "crates/slime-db/src/db.rs",
-    "tools/ci.sh"
-   ]
-  }
- },
+ "active": {},
  "held": {},
  "provisional": {
   "E01": {
@@ -291,106 +269,7 @@
    "open": "MISSED TARGET: Frozen 2% check latency: Dispatch 16.67 ms exceeds 15.6468 ms cap; Shop 25.205 ms exceeds 21.4302 ms cap",
    "reviewer": "r19_prep",
    "second": "r18_second_review"
-  },
-  "R19": {
-   "at": "2026-12-30T02:09:05Z",
-   "author": "quartz",
-   "commit": "277f87ad33db70de63874a77c860d5663b1f65c0",
-   "evidence": "docs/v0.1.0/evidence/orders/R19/README.md",
-   "open": "a Mac run of the repaired base. Hosted Mac runners cover most of it",
-   "reviewer": "cedar"
   }
  },
- "review": {
-  "H08": {
-   "agent": "ash",
-   "branch": "v0.1.0/work/H08-split-the-checker-so-eight-tracks-can-wo",
-   "commit": "f81479f7b8d5a12b60d8ced2ec2ffd147c2dfec8",
-   "evidence": "docs/v0.1.0/evidence/orders/H08/README.md",
-   "since": "2026-12-30T02:10:07Z",
-   "submitted": "2026-12-30T02:10:51Z"
-  },
-  "H10": {
-   "agent": "willow",
-   "branch": "v0.1.0/work/H10-split-the-native-backend",
-   "commit": "13d7df33843d60d3812287693473ec8ab33e4942",
-   "evidence": "docs/v0.1.0/evidence/orders/H10/README.md",
-   "since": "2026-12-30T02:09:50Z",
-   "submitted": "2026-12-30T02:10:47Z"
-  },
-  "H11": {
-   "agent": "spruce",
-   "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
-   "commit": "6d273f5a9f66ef1d968094d2b5216c47ff1831dc",
-   "evidence": "docs/v0.1.0/evidence/orders/H11/README.md",
-   "returned": "H11 implementation checks passed (mechanical split with identical normalized function/arm tokens, no file over 1,500 lines, owned/workspace strict Clippy, crate tests, generator corpus across five engines, JIT guard and new VM/JIT print parity test all pass), but the submission is not merge-ready: (1) git diff --check 277f87ad...981135b0 reports 8 whitespace errors in added files: trailing whitespace in crates/slime-cranelift/src/calls/intrinsics.rs:499, crates/slime-cranelift/src/calls/statements.rs:93, crates/slime-vm/src/calls/intrinsics.rs:314, plus new blank lines at EOF in crates/slime-cranelift/src/conc/atomics.rs, channels.rs, locks.rs, scope.rs and crates/slime-cranelift/tests/differential/tests_a.rs. (2) The evidence's after binary size/hash and generator-corpus proof cite commit 017a973b, which does not exist in the repository history, so those measurements are not linked to the submitted build as the brief requires. Update the evidence to cite the actual submitted commit and rerun/reconfirm the release measurements on it; also note the full workspace test run started before the final path-only restore. Fix both in a new commit and resubmit.",
-   "since": "2026-12-30T02:10:04Z",
-   "submitted": "2026-12-30T03:05:09Z"
-  },
-  "H12": {
-   "agent": "maple",
-   "branch": "v0.1.0/work/H12-split-the-parser-and-name-resolution",
-   "commit": "173def6d6dbdb1aece11ac663e3c244edb07b68c",
-   "evidence": "docs/v0.1.0/evidence/orders/H12/README.md",
-   "since": "2026-12-30T02:10:01Z",
-   "submitted": "2026-12-30T02:11:46Z"
-  },
-  "H13": {
-   "agent": "birch",
-   "branch": "v0.1.0/work/H13-split-the-command-line-tool",
-   "commit": "dba03fcccfc4334ef74b17129a677f2deed54af9",
-   "evidence": "docs/v0.1.0/evidence/orders/H13/README.md",
-   "since": "2026-12-30T02:10:11Z",
-   "submitted": "2026-12-30T02:12:50Z"
-  },
-  "H15": {
-   "agent": "alder",
-   "branch": "v0.1.0/work/H15-hunt-for-bugs-without-pause",
-   "commit": "6de4918da4e80901bec624ae6c343a1fecd95b11",
-   "evidence": "docs/v0.1.0/evidence/orders/H15/README.md",
-   "since": "2026-12-30T02:09:58Z",
-   "submitted": "2026-12-30T02:11:43Z"
-  },
-  "P01": {
-   "agent": "pine",
-   "branch": "v0.1.0/work/P01-make-dependency-resolution-reproducible",
-   "commit": "5a2dd6a3c2beb1a980e196580782fee2c5fd943b",
-   "evidence": "docs/v0.1.0/evidence/orders/P01/README.md",
-   "since": "2026-12-30T02:12:40Z",
-   "submitted": "2026-12-30T03:15:22Z",
-   "writes": [
-    "apps/dispatch/desktop/linux/slime.lock",
-    "apps/dispatch/server/slime.lock",
-    "apps/life_of_jesus/globe/slime.lock",
-    "apps/life_of_jesus/pedestal/slime.lock",
-    "apps/life_of_jesus/story/slime.lock",
-    "apps/notes/slime.lock",
-    "apps/package_registry",
-    "apps/package_registry/slime.lock",
-    "apps/slime_importer/slime.lock",
-    "apps/slime_shop/slime.lock",
-    "apps/slime_studio/core/slime.lock",
-    "crates/slime-pkg/src/add.rs",
-    "crates/slime-pkg/src/compile.rs",
-    "crates/slime-pkg/src/graph.rs",
-    "crates/slime-pkg/src/lib.rs",
-    "crates/slime-pkg/src/lockfile.rs",
-    "crates/slime-pkg/src/manifest.rs",
-    "crates/slime-pkg/src/registry.rs",
-    "crates/slime-pkg/src/upgrade.rs",
-    "crates/slime-pkg/src/vendor.rs",
-    "packages/dispatch_score/slime.lock",
-    "packages/lens_core/slime.lock",
-    "packages/order_policy/slime.lock",
-    "packages/owned_index/slime.lock",
-    "packages/priority_queue/slime.lock",
-    "packages/stream_parser/slime.lock",
-    "tools/slimefall/packages/field_named_like_import/top/slime.lock",
-    "tools/slimefall/packages/field_named_like_own_fn/top/slime.lock",
-    "tools/slimefall/packages/import_after_range/top/slime.lock",
-    "tools/slimefall/packages/multiline_use/top/slime.lock",
-    "tools/slimefall/packages/same_name_two_packages/top/slime.lock"
-   ]
-  }
- }
+ "review": {}
 }
