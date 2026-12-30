@@ -182,7 +182,15 @@ pub(crate) fn emit_helpers_for_type(
                 "fresh_commit".to_owned()
             };
             let _ = writeln!(out, "fresh_{pos}:");
-            let _ = writeln!(out, "  %fb{ci} = mul i64 %ncap64, {sz}");
+            crate::limits::emit_checked_mul_bytes(
+                out,
+                &format!("fb_{ci}"),
+                "%ncap64",
+                sz,
+                &format!("%fb{ci}"),
+                &format!("fresh_rb_{pos}"),
+                &format!("fresh_ok_{pos}"),
+            );
             let _ = writeln!(out, "  %fc{ci} = call ptr @__slime_try_alloc(i64 %fb{ci})");
             let _ = writeln!(out, "  %fc_null_{ci} = icmp eq ptr %fc{ci}, null");
             let _ = writeln!(out, "  br i1 %fc_null_{ci}, label %fresh_rb_{pos}, label %{next_lbl}");
@@ -213,7 +221,15 @@ pub(crate) fn emit_helpers_for_type(
                 "realloc_commit".to_owned()
             };
             let _ = writeln!(out, "realloc_{pos}:");
-            let _ = writeln!(out, "  %nb{ci} = mul i64 %ncap64, {sz}");
+            crate::limits::emit_checked_mul_bytes(
+                out,
+                &format!("nb_{ci}"),
+                "%ncap64",
+                sz,
+                &format!("%nb{ci}"),
+                &format!("realloc_rb_{pos}"),
+                &format!("realloc_ok_{pos}"),
+            );
             let _ = writeln!(out, "  %new{ci} = call ptr @__slime_try_alloc(i64 %nb{ci})");
             let _ = writeln!(out, "  %new_null_{ci} = icmp eq ptr %new{ci}, null");
             let _ = writeln!(out, "  br i1 %new_null_{ci}, label %realloc_rb_{pos}, label %{next_lbl}");

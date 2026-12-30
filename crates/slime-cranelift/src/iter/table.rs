@@ -35,17 +35,51 @@ pub(crate) extern "C" fn rt_table_new(
             return st;
         }
         let id = host.next_table_handle;
-        if is_buffer(&host.module, table_id) {
-            let buf = match Buffer::new(&host.module, table_id, elem_ty, capacity, &mut host.shadow) {
-                Ok(buf) => buf,
-                Err(code) => return err_code(code),
+        let is_buf = is_buffer(&host.module, table_id);
+        let charged = if capacity > 0 && host.memory_budget.is_active() {
+            let row = if is_buf {
+                crate::layout::array_elem_stride(&host.module, &elem_ty)
+                    .unwrap_or(8)
+                    .max(1) as u64
+            } else {
+                cols.iter()
+                    .map(|(_, ty)| type_size_abi(&host.module, ty).unwrap_or(8) as u64)
+                    .fold(0u64, u64::saturating_add)
+                    .saturating_add(16)
             };
+            let Ok(bytes) = crate::limits::checked_alloc_bytes(capacity as u64, row) else {
+                return err_code(TrapCode::OutOfMemory);
+            };
+            if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, bytes) {
+                return err_code(code);
+            }
+            bytes
+        } else {
+            0
+        };
+        if is_buf {
+            let mut buf = match Buffer::new(&host.module, table_id, elem_ty, capacity, &mut host.shadow) {
+                Ok(buf) => buf,
+                Err(code) => {
+                    host.memory_budget.release(charged);
+                    return err_code(code);
+                }
+            };
+            buf.charged_bytes = charged;
             host.buffers.insert(id, buf);
         } else {
-            let mut inst = TableInstance::new(table_id, sid, cols, capacity);
+            let mut inst = match TableInstance::try_new(table_id, sid, cols, capacity) {
+                Ok(inst) => inst,
+                Err(code) => {
+                    host.memory_budget.release(charged);
+                    return err_code(code);
+                }
+            };
             inst.arena_id = id as u32;
             host.tables.insert(id, HostTable {
-                instance: inst, elem_ty,
+                instance: inst,
+                elem_ty,
+                charged_bytes: charged,
             });
         }
         host.next_table_handle += 1;
@@ -87,23 +121,75 @@ pub(crate) extern "C" fn rt_table_reserve(ctx: *mut JitContext, tbl_handle: u64,
     with_host_mut(ctx, |host| {
         let module = Arc::clone(&host.module);
         if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
+            let mut charged = 0u64;
+            if host.memory_budget.is_active() && additional > 0 {
+                let needed = match buf.len.checked_add(additional) {
+                    Some(n) => n,
+                    None => return err_code(TrapCode::IntegerOverflow),
+                };
+                if needed > buf.capacity {
+                    let next_cap = buf.capacity.saturating_mul(2).max(needed);
+                    let grow = (next_cap - buf.capacity) as u64;
+                    let Ok(bytes) = crate::limits::checked_alloc_bytes(grow, buf.stride as u64) else {
+                        return err_code(TrapCode::OutOfMemory);
+                    };
+                    if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, bytes) {
+                        return err_code(code);
+                    }
+                    charged = bytes;
+                }
+            }
             return match buf.reserve(additional, &mut host.shadow, &module) {
                 Ok(grew) => {
+                    if grew {
+                        buf.charged_bytes = buf.charged_bytes.saturating_add(charged);
+                    } else {
+                        host.memory_budget.release(charged);
+                    }
                     host.alloc_count += u64::from(grew);
                     ok()
                 }
-                Err(code) => code,
+                Err(code) => {
+                    host.memory_budget.release(charged);
+                    code
+                }
             };
         }
         let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
+        let mut charged = 0u64;
+        if host.memory_budget.is_active() && additional > 0 {
+            let needed = match tbl.instance.len().checked_add(additional) {
+                Some(n) => n,
+                None => return err_code(TrapCode::IntegerOverflow),
+            };
+            if needed > tbl.instance.capacity {
+                let grow = (needed - tbl.instance.capacity) as u64;
+                let row = type_size_abi(&module, &tbl.elem_ty).unwrap_or(8) as u64 + 16;
+                let Ok(bytes) = crate::limits::checked_alloc_bytes(grow, row) else {
+                    return err_code(TrapCode::OutOfMemory);
+                };
+                if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, bytes) {
+                    return err_code(code);
+                }
+                charged = bytes;
+            }
+        }
         match tbl.instance.reserve(additional) {
             Ok(grew) => {
+                if grew {
+                    tbl.charged_bytes = tbl.charged_bytes.saturating_add(charged);
+                } else {
+                    host.memory_budget.release(charged);
+                }
                 host.alloc_count += u64::from(grew);
                 ok()
             }
-            Err(code) => err_code(code),
+            Err(code) => {
+                host.memory_budget.release(charged);
+                err_code(code)
+            }
         }
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
@@ -155,12 +241,35 @@ pub(crate) extern "C" fn rt_table_insert(
         }
         let module = Arc::clone(&host.module);
         if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
+            let mut charged = 0u64;
+            if host.memory_budget.is_active() && buf.len >= buf.capacity {
+                let Some(needed) = buf.len.checked_add(1) else {
+                    return err_code(TrapCode::IntegerOverflow);
+                };
+                let next_cap = buf.capacity.saturating_mul(2).max(needed);
+                let grow = (next_cap - buf.capacity) as u64;
+                let Ok(bytes) = crate::limits::checked_alloc_bytes(grow, buf.stride as u64) else {
+                    return err_code(TrapCode::OutOfMemory);
+                };
+                if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, bytes) {
+                    return err_code(code);
+                }
+                charged = bytes;
+            }
             return match buf.push(val_ptr, val_len, out_h_ptr, &mut host.shadow, &module) {
                 Ok(grew) => {
+                    if grew {
+                        buf.charged_bytes = buf.charged_bytes.saturating_add(charged);
+                    } else {
+                        host.memory_budget.release(charged);
+                    }
                     host.alloc_count += u64::from(grew);
                     ok()
                 }
-                Err(code) => code,
+                Err(code) => {
+                    host.memory_budget.release(charged);
+                    code
+                }
             };
         }
         let Some(elem_ty) = host.tables.get(&tbl_handle).map(|t| t.elem_ty.clone()) else {
@@ -182,17 +291,44 @@ pub(crate) extern "C" fn rt_table_insert(
         let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
+        let mut charged = 0u64;
+        if host.memory_budget.is_active() && tbl.instance.len() >= tbl.instance.capacity {
+            let cap = tbl.instance.capacity;
+            let new_cap = if cap == 0 {
+                4
+            } else {
+                match cap.checked_mul(2) {
+                    Some(v) => v,
+                    None => return err_code(TrapCode::OutOfMemory),
+                }
+            };
+            let grow = (new_cap - cap) as u64;
+            let row = type_size_abi(&module, &tbl.elem_ty).unwrap_or(8) as u64 + 16;
+            let Ok(bytes) = crate::limits::checked_alloc_bytes(grow, row) else {
+                return err_code(TrapCode::OutOfMemory);
+            };
+            if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, bytes) {
+                return err_code(code);
+            }
+            charged = bytes;
+        }
         match tbl.instance.insert(val) {
             Ok((h, did_alloc)) => {
                 if did_alloc {
+                    tbl.charged_bytes = tbl.charged_bytes.saturating_add(charged);
                     host.alloc_count += 1;
+                } else {
+                    host.memory_budget.release(charged);
                 }
                 if !write_raw_handle(out_h_ptr, h) {
                     return err_code(TrapCode::Panic);
                 }
                 ok()
             }
-            Err(code) => err_code(code),
+            Err(code) => {
+                host.memory_budget.release(charged);
+                err_code(code)
+            }
         }
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))

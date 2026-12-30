@@ -18,6 +18,7 @@ mod ops;
 mod patterns;
 mod text;
 pub mod layout;
+pub mod limits;
 #[cfg(unix)]
 mod net_wait;
 pub mod lower;

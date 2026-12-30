@@ -74,6 +74,7 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
     atomic_init(&pool->active_cpu_atomic, 0);
     atomic_init(&pool->blk_engaged, 0);
     pool->fiber_stack_bytes = 256u * 1024u;
+    pool->fiber_stack_explicit = false;
     pool->hook = hook;
     pool->hook_ctx = hook_ctx;
     st_mutex_init(&pool->mu);
@@ -429,7 +430,10 @@ bool slime_task_pool_set_stack_size(slime_task_pool_t *pool, size_t stack_bytes)
 #endif
     st_mutex_lock(&pool->mu);
     bool ok = (pool->slots_len == 0u);
-    if (ok) pool->fiber_stack_bytes = aligned;
+    if (ok) {
+        pool->fiber_stack_bytes = aligned;
+        pool->fiber_stack_explicit = true;
+    }
     st_mutex_unlock(&pool->mu);
     return ok;
 #else

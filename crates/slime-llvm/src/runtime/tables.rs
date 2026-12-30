@@ -1135,7 +1135,15 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  br label %alloc_col_0");
     for (pos, &(ci, sz)) in nz_cols.iter().enumerate() {
         let _ = writeln!(out, "alloc_col_{pos}:");
-        let _ = writeln!(out, "  %nb{ci} = mul i64 %ncap64, {sz}");
+        crate::limits::emit_checked_mul_bytes(
+            out,
+            &format!("nb_{ci}"),
+            "%ncap64",
+            sz,
+            &format!("%nb{ci}"),
+            &format!("rb_col_{pos}"),
+            &format!("alloc_col_ok_{pos}"),
+        );
         let _ = writeln!(out, "  %new{ci} = call ptr @__slime_try_alloc(i64 %nb{ci})");
         let _ = writeln!(out, "  %null_{ci} = icmp eq ptr %new{ci}, null");
         let next = if pos + 1 < nz_cols.len() {
@@ -1219,11 +1227,20 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %old_fl = load ptr, ptr %fl_p");
     let _ = writeln!(out, "  %nscap64 = zext i32 %nscap to i64");
     let _ = writeln!(out, "  %slen64 = zext i32 %slen to i64");
-    // Phase 1: allocate both replacement buffers before copying or freeing either old buffer.
-    let _ = writeln!(out, "  %nsb = mul i64 %nscap64, 12");
-    let _ = writeln!(out, "  %new_s = call ptr @__slime_alloc(i64 %nsb)");
-    let _ = writeln!(out, "  %nfb = mul i64 %nscap64, 4");
-    let _ = writeln!(out, "  %new_fl = call ptr @__slime_alloc(i64 %nfb)");
+    // Phase 1: allocate both replacement buffers fallibly so OOM never leaks `%new_s`.
+    crate::limits::emit_checked_mul_bytes(out, "nsb", "%nscap64", 12, "%nsb", "gs_oom", "gs_nsb_ok");
+    let _ = writeln!(out, "  %new_s = call ptr @__slime_try_alloc(i64 %nsb)");
+    let _ = writeln!(out, "  %new_s_null = icmp eq ptr %new_s, null");
+    let _ = writeln!(out, "  br i1 %new_s_null, label %gs_oom, label %gs_alloc_fl");
+    let _ = writeln!(out, "gs_alloc_fl:");
+    crate::limits::emit_checked_mul_bytes(out, "nfb", "%nscap64", 4, "%nfb", "gs_oom_free_s", "gs_nfb_ok");
+    let _ = writeln!(out, "  %new_fl = call ptr @__slime_try_alloc(i64 %nfb)");
+    let _ = writeln!(out, "  %new_fl_null = icmp eq ptr %new_fl, null");
+    let _ = writeln!(out, "  br i1 %new_fl_null, label %gs_oom_free_s, label %gs_copy");
+    let _ = writeln!(out, "gs_oom_free_s:");
+    let _ = writeln!(out, "  call void @__slime_free(ptr %new_s)");
+    let _ = writeln!(out, "  br label %gs_oom");
+    let _ = writeln!(out, "gs_copy:");
     // Phase 2: copy slots and rebuild free list linearly, then swap & free old buffers.
     let _ = writeln!(out, "  %osb = mul i64 %slen64, 12");
     let _ = writeln!(
@@ -1236,7 +1253,7 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %flen = load i32, ptr %flen_p");
     let _ = writeln!(out, "  br label %fl_loop");
     let _ = writeln!(out, "fl_loop:");
-    let _ = writeln!(out, "  %i = phi i32 [ 0, %gs_ok ], [ %ni, %fl_body ]");
+    let _ = writeln!(out, "  %i = phi i32 [ 0, %gs_copy ], [ %ni, %fl_body ]");
     let _ = writeln!(out, "  %done = icmp uge i32 %i, %flen");
     let _ = writeln!(out, "  br i1 %done, label %fl_done, label %fl_body");
     let _ = writeln!(out, "fl_body:");
