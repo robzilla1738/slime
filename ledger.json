@@ -252,6 +252,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/L07/README.md",
    "reviewer": "l07-reviewer"
   },
+  "L09": {
+   "at": "2026-12-30T11:44:31Z",
+   "author": "l09-builder",
+   "commit": "115b7d6b5167255850054f6a1a7a45606ee33da4",
+   "evidence": "docs/v0.1.0/evidence/orders/L09/README.md",
+   "reviewer": "l09-reviewer"
+  },
   "L11": {
    "at": "2026-12-30T11:41:56Z",
    "author": "l11-builder",
@@ -666,45 +673,5 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {
-  "L09": {
-   "agent": "l09-builder",
-   "branch": "v0.1.0/work/L09-complete-the-everyday-library",
-   "commit": "f2adb5d3b70bec6a42f1c9731d77733344cd2a20",
-   "evidence": "docs/v0.1.0/evidence/orders/L09/README.md",
-   "returned": "Blind adversarial review found 4 defect groups: (1) std/path.slime Windows join_checked accepts root-relative (\\Windows\\System32, /etc/passwd) and drive-relative (C:..\\secret, C:secret) paths, parent(C:\\file.txt) returns C: and parent(C:\\) returns empty string, normalize drops leading UNC double-slash; (2) std/compress.slime silently accepts dynamic Huffman bit-length repeat overflow past hlit+hdist, skips gzip FHCRC verification, and ignores zlib trailing bytes before Adler-32; (3) std/term.slime parse_key_event consumes only 3 bytes of multi-byte CSI sequences (\\x1b[5~, \\x1b[1;5A), leaving trailing bytes as phantom Char events; (4) std/vec.slime insert/chunks/windows fail to compile for non-Copy Vec<String> (E_MOVE_OUT_OF_BORROW, E_ALIAS_CONFLICT).",
-   "since": "2026-12-30T10:55:58Z",
-   "submitted": "2026-12-30T11:38:25Z",
-   "writes": [
-    "bench/v009/everyday",
-    "bench/v009/everyday/idiomatic",
-    "bench/v009/everyday/idiomatic_manifest.json",
-    "contracts/v007_ops.toml",
-    "crates/slime-cli/tests/l09_collections_and_tools.rs",
-    "crates/slime-cli/tests/l09_everyday_library.rs",
-    "crates/slime-cli/tests/ticket15_everyday_ops.rs",
-    "crates/slime-stdlib/src/lib.rs",
-    "crates/slime-stdlib/tests/source_no_tests.rs",
-    "crates/slime-stdlib/tests/stdlib_check.rs",
-    "docs/spec/06-portable-stdlib.md",
-    "docs/v0.0.7-api-reference.md",
-    "docs/v0.1.0/evidence/orders/L09",
-    "std",
-    "std/bitset.slime",
-    "std/cli.slime",
-    "std/compress.slime",
-    "std/graph.slime",
-    "std/hash.slime",
-    "std/interner.slime",
-    "std/ordered_map.slime",
-    "std/path.slime",
-    "std/ring.slime",
-    "std/slotmap.slime",
-    "std/smallvec.slime",
-    "std/term.slime",
-    "std/time.slime",
-    "std/vec.slime"
-   ]
-  }
- }
+ "review": {}
 }
