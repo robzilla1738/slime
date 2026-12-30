@@ -92,10 +92,11 @@ def query_tests(slime, work, binary, policy):
 
 def run(slime, work):
     source = (HERE / "service.slime").read_text()
-    marker = 'Response { status, body: String.from("{}") }'
+    marker = 'Response { status, body: String.from("{{}}") }'
     assert source.count(marker) == 1
     program = work / "service.slime"
-    source = source.replace(marker, marker.replace('"{}"', json.dumps(RESPONSE)))
+    response = json.dumps(RESPONSE).replace("{", "{{").replace("}", "}}")
+    source = source.replace(marker, marker.replace('"{{}}"', response))
     # This probe exceeds the register's 32-byte maximum. Consume it even
     # when the headers arrive on a separate read.
     limit = "24u32, 4096u32, 32u32"

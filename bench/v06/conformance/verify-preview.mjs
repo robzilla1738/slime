@@ -44,8 +44,9 @@ function verify(file) {
   assert.equal(Number(archiveBytes), host.archive_bytes, "archive size differs");
   assert(host.archive_bytes > 0 && host.archive_bytes < 15 * 1024 ** 2, "archive size budget");
 
+  const currentPreview = version !== "0.5.0" && version !== "0.0.6";
   const installedTests = ["iso add", "particle step"];
-  if (version === "0.0.8") installedTests.push("full point excluded and ties prefer lower IDs");
+  if (currentPreview) installedTests.push("full point excluded and ties prefer lower IDs");
   const summaries = installedTests.map(name => {
     const {index} = match(new RegExp(`^test ${name} \\.\\.\\. ok \\(\\d+(?:\\.\\d+)? ms\\)$`));
     assert.match(lines[index + 1], /^test result: 1 passed; 0 failed \(\d+(?:\.\d+)? ms\)$/, name);
@@ -53,7 +54,7 @@ function verify(file) {
   });
   assert.deepEqual(lines.flatMap((line, i) => line.startsWith("test result: 1 passed;") ? [i] : []),
     summaries, "extracted toolchain test order and counts");
-  if (version === "0.0.8") {
+  if (currentPreview) {
     const files = [
       "manifest.json", "wgsl", "wasm", "compute.mjs", "compute.d.mts",
       "compute.auto.mjs", "compute.auto.d.mts", "compute.workers.mjs",
@@ -134,7 +135,7 @@ function verify(file) {
     assert(Number.isSafeInteger(total) && passed > 0 && total === passed + skipped, "CLAP validator test counts");
     validator = {total, passed, skipped};
   }
-  const audioCount = version === "0.0.8" ? 4 : 2;
+  const audioCount = currentPreview ? 4 : 2;
   const audio = match(new RegExp("^running " + audioCount + " tests$")).index;
   const denied = match(/^test rejects_non_no_alloc_audio_entrypoints \.\.\. ok$/).index;
   const audioResult = match(/^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [\d.]+s$/);

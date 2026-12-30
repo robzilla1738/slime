@@ -20,21 +20,45 @@ CONTROLS = {
 
 def inject(source, condition, transient, retained):
     """Finish a short-lived copy, then hold independent strings through ResponseSent."""
-    write = "write_all_stream(mut stream, resp.as_slice(), write_dl)"
-    marker = "                " + write
+    old_import = "use std.http.{read_request_buffered, write_response_to_stream, HttpServerOptions, HttpServerResp, HttpError}"
+    new_import = "use std.http.{read_request_buffered, status_reason_str, HttpServerOptions, HttpServerResp, HttpError}"
+    write = "let _ = write_response_to_stream(mut stream, resp, false, 1000u64)"
+    marker = "                    " + write
+    assert source.count(old_import) == 1, "Review the Shop std.http import"
     assert source.count(marker) == 1, "Review the Shop response boundary"
-    lines = [f"if {condition} {{",
+    send_wire = [
+        "let mut off = 0usize",
+        "let data = wire.as_slice()",
+        "while off < data.len() {",
+        "    match stream.write(data[off..data.len()], write_dl) {",
+        "        Ok(0usize) => { off = data.len() }",
+        "        Ok(n) => { off = off + n }",
+        "        Err(_) => { off = data.len() }",
+        "    }",
+        "}",
+    ]
+    inner = [f"if {condition} {{",
              '    let burst = String.from("' + 't' * transient + '")',
              '    let _ = burst.as_str()',
              '}',
              f'if {condition} {{']
     for index, length in enumerate(retained):
-        lines.append(f'    let held{index} = String.from("{"r" * length}")')
-    lines.append("    " + write)
+        inner.append(f'    let held{index} = String.from("{"r" * length}")')
+    inner.extend("    " + line for line in send_wire)
     for index in range(len(retained)):
-        lines.append(f'    let _ = held{index}.as_str()')
-    lines.extend(["} else {", "    " + write, "}"])
-    return source.replace(marker, "\n".join("                " + line for line in lines))
+        inner.append(f'    let _ = held{index}.as_str()')
+    inner.extend(["} else {", *("    " + line for line in send_wire), "}"])
+    lines = [
+        "let write_dl = Clock.deadline_after_ns(1000u64 * 1000000u64)",
+        "match Http.encode_response(resp.status, status_reason_str(resp.status), resp.content_type.as_str(), resp.extra_headers.as_str(), resp.body.as_slice(), false) {",
+        "    Ok(wire) => {",
+        *("        " + line for line in inner),
+        "    }",
+        "    Err(_) => {}",
+        "}",
+    ]
+    return source.replace(old_import, new_import, 1).replace(
+        marker, "\n".join("                    " + line for line in lines), 1)
 
 
 def predict(baseline, request, transient, retained):

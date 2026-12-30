@@ -86,6 +86,8 @@ def qualify(service, slime, work, archive, fixture, variant, text):
                 "../../../packages", str(ROOT / "packages"))
             (out / "slime.toml").write_text(manifest)
             project = out
+        else:
+            (out / "slime.toml").write_text(f'[package]\nname = "{src.stem}"\nedition = "0.4"\n')
         args = [slime, "build", project, "--backend", "native", "--release", "-o", out / "out"]
         if kind != "incomplete":
             args.append("--record-runtime")
