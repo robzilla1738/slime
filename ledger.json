@@ -604,7 +604,7 @@
    "agent": "c04-builder",
    "branch": "v0.1.0/work/C04-contain-a-failure-to-the-task-that-faile",
    "since": "2026-12-30T19:10:00Z",
-   "until": "2026-12-31T07:10:00Z",
+   "until": "2026-12-31T07:23:36Z",
    "writes": [
     "crates/slime-cranelift/src/conc.rs",
     "crates/slime-cranelift/src/conc/locks.rs",
@@ -616,6 +616,7 @@
     "crates/slime-llvm/src/driver.rs",
     "crates/slime-llvm/src/lib.rs",
     "crates/slime-llvm/src/limits/mod.rs",
+    "crates/slime-llvm/src/ops/emitter.rs",
     "crates/slime-llvm/src/ops/traps.rs",
     "crates/slime-llvm/src/runtime/conc.rs",
     "crates/slime-llvm/src/runtime/driver/wasm.rs",
