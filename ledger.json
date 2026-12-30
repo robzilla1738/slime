@@ -472,7 +472,27 @@
    "agent": "t06-builder",
    "branch": "v0.1.0/work/T06-unify-diagnostics-for-editors-and-agents",
    "since": "2026-12-30T07:56:26Z",
-   "until": "2026-12-30T19:56:26Z"
+   "until": "2026-12-30T19:59:30Z",
+   "writes": [
+    "crates/slime-cli/src/commands/check/mod.rs",
+    "crates/slime-cli/src/commands/query/mod.rs",
+    "crates/slime-cli/src/context.rs",
+    "crates/slime-cli/src/context/facts.rs",
+    "crates/slime-cli/src/fix.rs",
+    "crates/slime-cli/src/mcp.rs",
+    "crates/slime-cli/src/watch_repair.rs",
+    "crates/slime-cli/tests/golden/commands/check/help.txt",
+    "crates/slime-cli/tests/golden/commands/lsp/json.txt",
+    "crates/slime-cli/tests/golden/commands/mcp/json.txt",
+    "crates/slime-cli/tests/golden/commands/query/help.txt",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-db/src/index.rs",
+    "crates/slime-db/src/lib.rs",
+    "crates/slime-db/src/queries.rs",
+    "crates/slime-diagnostics",
+    "crates/slime-lsp",
+    "editors/vscode-slime/src/extension.js"
+   ]
   }
  },
  "held": {},
