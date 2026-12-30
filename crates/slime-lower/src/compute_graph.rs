@@ -132,7 +132,7 @@ pub fn lower_explicit_pipeline(
         env.insert(p.name.clone(), handle);
     }
 
-    if let Some(body) = &hfn.body {
+    let tail_handle = hfn.body.as_ref().and_then(|body| {
         lower_pipeline_block(
             hir,
             mir,
@@ -142,18 +142,22 @@ pub fn lower_explicit_pipeline(
             &mut env,
             &mut current_step,
             &mut last_node_in_step,
-        );
-    }
+        )
+    });
 
-    if let Some(tail) = hfn.body.as_ref().and_then(|b| b.tail.as_ref()) {
-        if let Some(out_handle) = resolve_buf_expr(tail, &env) {
-            if let Some(decl) = graph.buffers.get_mut(out_handle.id.index()) {
-                if decl.lifetime == BufferLifetime::Transient {
-                    decl.lifetime = BufferLifetime::Output;
-                }
+    let out_handle = tail_handle.or_else(|| {
+        hfn.body
+            .as_ref()
+            .and_then(|b| b.tail.as_ref())
+            .and_then(|tail| resolve_buf_expr(tail, &env))
+    });
+    if let Some(out_handle) = out_handle {
+        if let Some(decl) = graph.buffers.get_mut(out_handle.id.index()) {
+            if decl.lifetime == BufferLifetime::Transient {
+                decl.lifetime = BufferLifetime::Output;
             }
-            graph.mark_output(out_handle);
         }
+        graph.mark_output(out_handle);
     }
 
     Ok(graph)
@@ -169,7 +173,7 @@ fn lower_pipeline_block(
     env: &mut HashMap<String, BufferHandle>,
     step: &mut StepId,
     prev_node: &mut Option<NodeId>,
-) {
+) -> Option<BufferHandle> {
     for stmt in &block.stmts {
         match &stmt.kind {
             HirStmtKind::Let { pattern, init, .. } => {
@@ -187,9 +191,10 @@ fn lower_pipeline_block(
             _ => {}
         }
     }
-    if let Some(tail) = &block.tail {
-        let _ = lower_pipeline_expr(hir, mir, tail, graph, env, step, prev_node);
-    }
+    block
+        .tail
+        .as_ref()
+        .and_then(|tail| lower_pipeline_expr(hir, mir, tail, graph, env, step, prev_node))
 }
 
 fn lower_pipeline_expr(
