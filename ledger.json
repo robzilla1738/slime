@@ -238,6 +238,12 @@
    "since": "2026-12-30T00:45:31Z",
    "until": "2026-12-30T12:45:31Z"
   },
+  "H13": {
+   "agent": "birch",
+   "branch": "v0.1.0/work/H13-split-the-command-line-tool",
+   "since": "2026-12-30T00:45:35Z",
+   "until": "2026-12-30T12:45:35Z"
+  },
   "P01": {
    "agent": "pine",
    "branch": "v0.1.0/work/P01-make-dependency-resolution-reproducible",
