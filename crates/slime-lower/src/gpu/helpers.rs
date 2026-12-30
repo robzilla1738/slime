@@ -189,7 +189,8 @@ pub(crate) fn remap_expr_param_to_local(expr: &mut GpuExpr, param_idx: u32, loca
         }
         GpuExpr::Located { expr: e, .. }
         | GpuExpr::Unary { expr: e, .. }
-        | GpuExpr::Cast { expr: e, .. } => {
+        | GpuExpr::Cast { expr: e, .. }
+        | GpuExpr::Bitcast { expr: e, .. } => {
             remap_expr_param_to_local(e, param_idx, local_id)
         }
         GpuExpr::Binary { lhs, rhs, .. } => {
@@ -312,7 +313,8 @@ pub(crate) fn remap_params_expr(expr: &mut GpuExpr, map: &HashMap<u32, u32>) {
         }
         GpuExpr::Located { expr: e, .. }
         | GpuExpr::Unary { expr: e, .. }
-        | GpuExpr::Cast { expr: e, .. } => remap_params_expr(e, map),
+        | GpuExpr::Cast { expr: e, .. }
+        | GpuExpr::Bitcast { expr: e, .. } => remap_params_expr(e, map),
         GpuExpr::Binary { lhs, rhs, .. } => {
             remap_params_expr(lhs, map);
             remap_params_expr(rhs, map);

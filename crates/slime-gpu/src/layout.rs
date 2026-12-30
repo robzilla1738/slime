@@ -933,7 +933,8 @@ fn collect_globals_expr(expr: &GpuExpr, out: &mut HashSet<GpuGlobalId>) {
         | GpuExpr::Swizzle { base, .. }
         | GpuExpr::Unary { expr: base, .. }
         | GpuExpr::Located { expr: base, .. }
-        | GpuExpr::Cast { expr: base, .. } => collect_globals_expr(base, out),
+        | GpuExpr::Cast { expr: base, .. }
+        | GpuExpr::Bitcast { expr: base, .. } => collect_globals_expr(base, out),
         GpuExpr::Index { base, index } => {
             collect_globals_expr(base, out);
             collect_globals_expr(index, out);
@@ -1050,7 +1051,8 @@ fn collect_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         | GpuExpr::Swizzle { base, .. }
         | GpuExpr::Unary { expr: base, .. }
         | GpuExpr::Located { expr: base, .. }
-        | GpuExpr::Cast { expr: base, .. } => collect_callees_expr(base, out),
+        | GpuExpr::Cast { expr: base, .. }
+        | GpuExpr::Bitcast { expr: base, .. } => collect_callees_expr(base, out),
         GpuExpr::Index { base, index } => {
             collect_callees_expr(base, out);
             collect_callees_expr(index, out);

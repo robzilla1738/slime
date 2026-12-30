@@ -1077,7 +1077,8 @@ fn collect_direct_global_expr(
         | GpuExpr::Swizzle { base, .. }
         | GpuExpr::Unary { expr: base, .. }
         | GpuExpr::Located { expr: base, .. }
-        | GpuExpr::Cast { expr: base, .. } => {
+        | GpuExpr::Cast { expr: base, .. }
+        | GpuExpr::Bitcast { expr: base, .. } => {
             collect_direct_global_expr(module, base, visited, reads, writes);
         }
         GpuExpr::Index { base, index } => {
@@ -1237,7 +1238,8 @@ fn validate_expr(
         }
         GpuExpr::Field { base, .. }
         | GpuExpr::Unary { expr: base, .. }
-        | GpuExpr::Cast { expr: base, .. } => validate_expr(module, fid, func, base, stage_mask)?,
+        | GpuExpr::Cast { expr: base, .. }
+        | GpuExpr::Bitcast { expr: base, .. } => validate_expr(module, fid, func, base, stage_mask)?,
         GpuExpr::Located { expr, span } => validate_expr(module, fid, func, expr, stage_mask)
             .map_err(|e| if e.span.is_some() { e } else { e.with_span(Some(*span)) })?,
         GpuExpr::Index { base, index } => {
@@ -1325,7 +1327,8 @@ fn direct_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         | GpuExpr::Swizzle { base, .. }
         | GpuExpr::Unary { expr: base, .. }
         | GpuExpr::Located { expr: base, .. }
-        | GpuExpr::Cast { expr: base, .. } => direct_callees_expr(base, out),
+        | GpuExpr::Cast { expr: base, .. }
+        | GpuExpr::Bitcast { expr: base, .. } => direct_callees_expr(base, out),
         GpuExpr::Index { base, index } => {
             direct_callees_expr(base, out);
             direct_callees_expr(index, out);

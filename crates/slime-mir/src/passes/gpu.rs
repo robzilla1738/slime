@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use crate::ir::{Function, Module, Operand, Rvalue, Statement, Terminator};
 use crate::layout::compute_struct_layout;
 use crate::span::MirDiagnostic;
-use crate::types::{FuncId, GpuStage, LayoutRule, StructId, StructLayout, Type};
+use crate::types::{FuncId, GpuStage, LayoutRule, LocalId, StructId, StructLayout, Type};
 
 #[derive(Clone, Debug)]
 pub struct GpuEntryReport {
@@ -20,68 +20,196 @@ pub struct GpuReport {
     pub std430_layouts: Vec<StructLayout>,
 }
 
-fn is_gpu_legal_type(
+/// Target capability profile controlling check-time GPU validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuTargetProfile {
+    pub name: &'static str,
+    pub native_i64: bool,
+    pub native_f64: bool,
+    pub allow_emulated_64: bool,
+    pub allow_tagged_enums: bool,
+    pub allow_closures_static: bool,
+}
+
+impl GpuTargetProfile {
+    /// Strict v0.1 `@gpu` subset (no 64-bit, no enums) matching legacy `check_gpu`.
+    pub const fn legacy_strict() -> Self {
+        Self {
+            name: "legacy-v0.1",
+            native_i64: false,
+            native_f64: false,
+            allow_emulated_64: false,
+            allow_tagged_enums: false,
+            allow_closures_static: false,
+        }
+    }
+
+    /// Standard WebGPU / Vulkan / Metal portable target using software 64-bit emulation.
+    pub const fn portable_emulated_64() -> Self {
+        Self {
+            name: "portable-emulated-64",
+            native_i64: false,
+            native_f64: false,
+            allow_emulated_64: true,
+            allow_tagged_enums: true,
+            allow_closures_static: true,
+        }
+    }
+
+    /// Apple Metal profile (hardware 64-bit ints, software f64 emulation).
+    pub const fn metal_apple() -> Self {
+        Self {
+            name: "apple-metal",
+            native_i64: true,
+            native_f64: false,
+            allow_emulated_64: true,
+            allow_tagged_enums: true,
+            allow_closures_static: true,
+        }
+    }
+}
+
+fn is_gpu_legal_type_for(
     module: &Module,
     ty: &Type,
     allow_ref: bool,
+    profile: GpuTargetProfile,
     visiting: &mut HashSet<StructId>,
-) -> Result<(), String> {
+    visiting_enum: &mut HashSet<crate::types::EnumId>,
+) -> Result<(&'static str, String), (&'static str, String)> {
     match ty {
-        Type::Unit | Type::Bool | Type::I32 | Type::U32 | Type::F32 => Ok(()),
-        Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => Ok(()),
-        Type::I64 | Type::U64 | Type::F64 => {
-            Err(format!("64-bit scalar {:?} is not supported in v0.1 @gpu subset", ty))
+        Type::Unit | Type::Bool | Type::I32 | Type::U32 | Type::F32 => Ok(("", String::new())),
+        Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => Ok(("", String::new())),
+        Type::I64 | Type::U64 => {
+            if profile.native_i64 || profile.allow_emulated_64 {
+                Ok(("", String::new()))
+            } else {
+                Err((
+                    "native_i64",
+                    format!("64-bit scalar {:?} requires missing chip feature `native_i64` (or emulated 64-bit lowering)", ty),
+                ))
+            }
+        }
+        Type::F64 => {
+            if profile.native_f64 || profile.allow_emulated_64 {
+                Ok(("", String::new()))
+            } else {
+                Err((
+                    "native_f64",
+                    format!("64-bit scalar {:?} requires missing chip feature `native_f64` (or emulated 64-bit lowering)", ty),
+                ))
+            }
         }
         Type::Table(_) | Type::Columns(_) | Type::ColumnsView { .. } | Type::Handle(_) => {
-            Err(format!("host table/columns/handle type {:?} is not legal inside @gpu code (bind SoA column views instead)", ty))
+            Err((
+                "host_table_handle",
+                format!("host table/columns/handle type {:?} is not legal inside @gpu code (bind SoA column views instead)", ty),
+            ))
         }
-        Type::Slice { .. } | Type::Func(_) => {
-            Err(format!("type {:?} is not legal inside @gpu code", ty))
+        Type::Slice { elem, .. } => {
+            if profile.allow_tagged_enums && allow_ref {
+                is_gpu_legal_type_for(module, elem, false, profile, visiting, visiting_enum)
+            } else {
+                Err((
+                    "unsized_slice",
+                    format!("type {:?} is not legal inside @gpu code (missing feature: unsized_slice)", ty),
+                ))
+            }
         }
-        Type::Enum(_) => {
-            Err(format!("tagged enum {:?} is not supported in v0.1 @gpu subset", ty))
+        Type::Func(_) => {
+            if profile.allow_closures_static && allow_ref {
+                Ok(("", String::new()))
+            } else {
+                Err((
+                    "indirect_calls",
+                    format!("function value {:?} is not legal inside @gpu code (missing feature: indirect_calls)", ty),
+                ))
+            }
+        }
+        Type::Enum(eid) => {
+            if !profile.allow_tagged_enums {
+                return Err((
+                    "tagged_enums",
+                    format!("tagged enum {:?} is not supported in v0.1 @gpu subset", ty),
+                ));
+            }
+            if !visiting_enum.insert(*eid) {
+                return Err((
+                    "recursive_enum",
+                    format!("recursive enum {:?} is illegal in @gpu code (missing feature: heap_allocation)", eid),
+                ));
+            }
+            let res = if let Some(e) = module.enums.get(eid.index()) {
+                let mut r = Ok(("", String::new()));
+                'outer: for v in &e.variants {
+                    for p in &v.payload {
+                        if let Err((feat, msg)) = is_gpu_legal_type_for(module, p, false, profile, visiting, visiting_enum) {
+                            r = Err((feat, format!("enum `{}` variant `{}`: {msg}", e.name, v.name)));
+                            break 'outer;
+                        }
+                    }
+                }
+                r
+            } else {
+                Err(("invalid_type", format!("invalid enum {:?}", eid)))
+            };
+            visiting_enum.remove(eid);
+            res
         }
         Type::Ref { inner, .. } => {
             if allow_ref {
-                is_gpu_legal_type(module, inner, false, visiting)
+                is_gpu_legal_type_for(module, inner, false, profile, visiting, visiting_enum)
             } else {
-                Err(format!("nested/value reference {:?} is not legal inside @gpu code", ty))
+                Err((
+                    "nested_reference",
+                    format!("nested/value reference {:?} is not legal inside @gpu code", ty),
+                ))
             }
         }
-        Type::Array(elem, _) => is_gpu_legal_type(module, elem, false, visiting),
+        Type::Array(elem, _) => is_gpu_legal_type_for(module, elem, false, profile, visiting, visiting_enum),
         Type::Tuple(elems) => {
             for e in elems {
-                is_gpu_legal_type(module, e, false, visiting)?;
+                is_gpu_legal_type_for(module, e, false, profile, visiting, visiting_enum)?;
             }
-            Ok(())
+            Ok(("", String::new()))
         }
         Type::Struct(sid) => {
             if module.shared_structs.contains_key(sid) {
-                return Err(format!("Shared<T> struct {:?} is not legal inside @gpu code", sid));
+                return Err((
+                    "shared_heap_pointer",
+                    format!("Shared<T> struct {:?} is not legal inside @gpu code (missing feature: heap_allocation)", sid),
+                ));
             }
             if module.fat_ptr_structs.contains_key(sid) {
-                return Err(format!("dyn/closure fat-pointer struct {:?} is not legal inside @gpu code", sid));
+                return Err((
+                    "dynamic_dispatch",
+                    format!("dyn/closure fat-pointer struct {:?} is not legal inside @gpu code (missing feature: indirect_calls)", sid),
+                ));
             }
             if !visiting.insert(*sid) {
-                return Err(format!("recursive struct {:?} is illegal in @gpu code", sid));
+                return Err((
+                    "recursive_struct",
+                    format!("recursive struct {:?} is illegal in @gpu code (missing feature: heap_allocation)", sid),
+                ));
             }
             let res = if let Some(s) = module.structs.get(sid.index()) {
-                let mut r = Ok(());
+                let mut r = Ok(("", String::new()));
                 for f in &s.fields {
-                    if let Err(m) = is_gpu_legal_type(module, &f.ty, false, visiting) {
-                        r = Err(format!("struct `{}` field `{}`: {}", s.name, f.name, m));
+                    if let Err((feat, msg)) = is_gpu_legal_type_for(module, &f.ty, false, profile, visiting, visiting_enum) {
+                        r = Err((feat, format!("struct `{}` field `{}`: {}", s.name, f.name, msg)));
                         break;
                     }
                 }
                 r
             } else {
-                Err(format!("invalid struct {:?}", sid))
+                Err(("invalid_type", format!("invalid struct {:?}", sid)))
             };
             visiting.remove(sid);
             res
         }
     }
 }
+
 
 fn collect_structs_in_type(module: &Module, ty: &Type, out: &mut BTreeSet<StructId>) {
     match ty {
@@ -129,26 +257,68 @@ fn gpu_direct_callees(func: &Function) -> Vec<(FuncId, crate::span::Span)> {
 ///
 /// Also computes exact `std140` and `std430` buffer layouts for referenced structs.
 pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
+    let roots: Vec<(FuncId, GpuStage)> = module
+        .functions
+        .iter()
+        .filter_map(|f| f.gpu_stage.map(|s| (f.id, s)))
+        .collect();
+    check_gpu_impl(module, &roots, GpuTargetProfile::legacy_strict())
+}
+
+/// Validates all `@gpu`-annotated entry points against `profile`, naming the
+/// exact source span and missing chip feature on every refusal.
+pub fn check_gpu_for_target(
+    module: &Module,
+    profile: GpuTargetProfile,
+) -> Result<GpuReport, Vec<MirDiagnostic>> {
+    let roots: Vec<(FuncId, GpuStage)> = module
+        .functions
+        .iter()
+        .filter_map(|f| f.gpu_stage.map(|s| (f.id, s)))
+        .collect();
+    check_gpu_impl(module, &roots, profile)
+}
+
+/// Validates arbitrary MIR functions (such as pure heap-free `std` functions
+/// or `@cpu_gpu` kernels) as GPU entry points for `profile`.
+pub fn check_gpu_roots_for_target(
+    module: &Module,
+    roots: &[(FuncId, GpuStage)],
+    profile: GpuTargetProfile,
+) -> Result<GpuReport, Vec<MirDiagnostic>> {
+    check_gpu_impl(module, roots, profile)
+}
+
+fn check_gpu_impl(
+    module: &Module,
+    roots: &[(FuncId, GpuStage)],
+    profile: GpuTargetProfile,
+) -> Result<GpuReport, Vec<MirDiagnostic>> {
     let mut diags = Vec::new();
     let mut entries = Vec::new();
     let mut referenced_structs = BTreeSet::new();
 
-    for root in &module.functions {
-        let Some(stage) = root.gpu_stage else {
+    for &(root_id, stage) in roots {
+        let Some(root) = module.functions.get(root_id.index()) else {
+            diags.push(MirDiagnostic::error(
+                "E_GPU_VALIDATION",
+                format!("unknown GPU root function id {}", root_id.0),
+                crate::span::Span::synthetic(),
+            ));
             continue;
         };
         if !root.needs.is_empty() {
-            diags.push(
-                MirDiagnostic::error(
-                    "E_GPU_EFFECT",
-                    format!(
-                        "@gpu function `{}` cannot declare capabilities {:?}",
-                        root.name, root.needs.caps
-                    ),
-                    root.span,
-                )
-                .with_func(&root.name),
-            );
+            let mut d = MirDiagnostic::error(
+                "E_GPU_EFFECT",
+                format!(
+                    "@gpu function `{}` cannot declare capabilities {:?} (missing feature: host_capabilities)",
+                    root.name, root.needs.caps
+                ),
+                root.span,
+            )
+            .with_func(&root.name);
+            d.notes.push("missing_feature=host_capabilities".to_owned());
+            diags.push(d);
         }
 
         // BFS to gather all reachable helpers.
@@ -166,45 +336,81 @@ pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
             if fid != root.id {
                 helpers.push(fid);
                 if !f.needs.is_empty() {
-                    diags.push(
-                        MirDiagnostic::error(
-                            "E_GPU_EFFECT",
-                            format!(
-                                "@gpu helper `{}` reachable from `{}` cannot declare capabilities {:?}",
-                                f.name, root.name, f.needs.caps
-                            ),
-                            f.span,
-                        )
-                        .with_func(&f.name),
-                    );
+                    let mut d = MirDiagnostic::error(
+                        "E_GPU_EFFECT",
+                        format!(
+                            "@gpu helper `{}` reachable from `{}` cannot declare capabilities {:?} (missing feature: host_capabilities)",
+                            f.name, root.name, f.needs.caps
+                        ),
+                        f.span,
+                    )
+                    .with_func(&f.name);
+                    d.notes.push("missing_feature=host_capabilities".to_owned());
+                    diags.push(d);
                 }
             }
 
             // Check types in signature and locals.
             let is_entry = fid == root.id;
+            let borrow_locals: HashSet<LocalId> = if profile.allow_tagged_enums {
+                f.blocks
+                    .iter()
+                    .flat_map(|b| &b.stmts)
+                    .filter_map(|s| match s {
+                        Statement::Assign {
+                            place,
+                            rvalue: Rvalue::Borrow { .. },
+                            ..
+                        } if place.projections.is_empty() => Some(place.local),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                HashSet::new()
+            };
             for (i, l) in f.locals.iter().enumerate() {
-                let allow_ref = !is_entry && i < f.param_count;
-                if let Err(msg) = is_gpu_legal_type(module, &l.ty, allow_ref, &mut HashSet::new()) {
-                    diags.push(
-                        MirDiagnostic::error(
-                            "E_GPU_ILLEGAL_TYPE",
-                            format!("@gpu local `{}`: {}", l.name, msg),
-                            l.span,
-                        )
-                        .with_func(&f.name),
-                    );
+                let allow_ref = (!is_entry && i < f.param_count)
+                    || (profile.allow_tagged_enums && i < f.param_count)
+                    || borrow_locals.contains(&l.id);
+                if let Err((feat, msg)) = is_gpu_legal_type_for(
+                    module,
+                    &l.ty,
+                    allow_ref,
+                    profile,
+                    &mut HashSet::new(),
+                    &mut HashSet::new(),
+                ) {
+                    let mut d = MirDiagnostic::error(
+                        "E_GPU_ILLEGAL_TYPE",
+                        format!("@gpu local `{}`: {}", l.name, msg),
+                        l.span,
+                    )
+                    .with_func(&f.name);
+                    if !feat.is_empty() {
+                        d.notes.push(format!("missing_feature={feat}"));
+                    }
+                    diags.push(d);
                 }
                 collect_structs_in_type(module, &l.ty, &mut referenced_structs);
             }
-            if let Err(msg) = is_gpu_legal_type(module, &f.ret_ty, false, &mut HashSet::new()) {
-                diags.push(
-                    MirDiagnostic::error(
-                        "E_GPU_ILLEGAL_TYPE",
-                        format!("@gpu return type: {}", msg),
-                        f.span,
-                    )
-                    .with_func(&f.name),
-                );
+            if let Err((feat, msg)) = is_gpu_legal_type_for(
+                module,
+                &f.ret_ty,
+                false,
+                profile,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+            ) {
+                let mut d = MirDiagnostic::error(
+                    "E_GPU_ILLEGAL_TYPE",
+                    format!("@gpu return type: {}", msg),
+                    f.span,
+                )
+                .with_func(&f.name);
+                if !feat.is_empty() {
+                    d.notes.push(format!("missing_feature={feat}"));
+                }
+                diags.push(d);
             }
             collect_structs_in_type(module, &f.ret_ty, &mut referenced_structs);
 
@@ -214,30 +420,36 @@ pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
                     match stmt {
                         Statement::CapabilityCall {
                             cap, method, span, ..
-                        } => diags.push(
-                            MirDiagnostic::error(
+                        } => {
+                            let mut d = MirDiagnostic::error(
                                 "E_GPU_EFFECT",
-                                format!("@gpu code cannot perform capability call `{}.{}`", cap, method),
+                                format!("@gpu code cannot perform capability call `{}.{}` (missing feature: capability:{cap})", cap, method),
                                 *span,
                             )
-                            .with_func(&f.name),
-                        ),
-                        Statement::Print { span, .. } => diags.push(
-                            MirDiagnostic::error(
+                            .with_func(&f.name);
+                            d.notes.push(format!("missing_feature=capability:{cap}"));
+                            diags.push(d);
+                        }
+                        Statement::Print { span, .. } => {
+                            let mut d = MirDiagnostic::error(
                                 "E_GPU_EFFECT",
-                                "@gpu code cannot perform host I/O (`print`/`println`)",
+                                "@gpu code cannot perform host I/O (`print`/`println`) (missing feature: host_io)",
                                 *span,
                             )
-                            .with_func(&f.name),
-                        ),
-                        Statement::WriteGlobal { span, .. } => diags.push(
-                            MirDiagnostic::error(
+                            .with_func(&f.name);
+                            d.notes.push("missing_feature=host_io".to_owned());
+                            diags.push(d);
+                        }
+                        Statement::WriteGlobal { span, .. } => {
+                            let mut d = MirDiagnostic::error(
                                 "E_GPU_EFFECT",
-                                "@gpu code cannot mutate globals",
+                                "@gpu code cannot mutate globals (missing feature: mutable_globals)",
                                 *span,
                             )
-                            .with_func(&f.name),
-                        ),
+                            .with_func(&f.name);
+                            d.notes.push("missing_feature=mutable_globals".to_owned());
+                            diags.push(d);
+                        }
                         Statement::Assign {
                             rvalue:
                                 Rvalue::Alloc { .. }
@@ -265,14 +477,24 @@ pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
                                 | Rvalue::ColumnsIntoTable { .. },
                             span,
                             ..
-                        } => diags.push(
-                            MirDiagnostic::error(
+                        } => {
+                            let mut d = MirDiagnostic::error(
                                 "E_GPU_ILLEGAL_OP",
-                                "@gpu code cannot allocate or directly operate on host table<T>/columns<T>",
+                                "@gpu code cannot allocate or directly operate on host table<T>/columns<T> (missing feature: heap_allocation)",
                                 *span,
                             )
-                            .with_func(&f.name),
-                        ),
+                            .with_func(&f.name);
+                            d.notes.push("missing_feature=heap_allocation".to_owned());
+                            diags.push(d);
+                        }
+                        Statement::Assign {
+                            rvalue: Rvalue::Use(Operand::FuncRef(cb)),
+                            ..
+                        } if profile.allow_closures_static => {
+                            if visited.insert(*cb) {
+                                queue.push_back(*cb);
+                            }
+                        }
                         Statement::TableReserve { span, .. }
                         | Statement::TableSet { span, .. }
                         | Statement::TableSetAt { span, .. }
@@ -290,42 +512,86 @@ pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
                         | Statement::ColumnsRemove { span, .. }
                         | Statement::ColumnsSwapRemove { span, .. }
                         | Statement::ColumnsRetainMut { span, .. }
-                        | Statement::ColumnsWithAt { span, .. } => diags.push(
-                            MirDiagnostic::error(
+                        | Statement::ColumnsWithAt { span, .. } => {
+                            let mut d = MirDiagnostic::error(
                                 "E_GPU_ILLEGAL_OP",
-                                "@gpu code cannot mutate host table<T>/columns<T>",
+                                "@gpu code cannot mutate host table<T>/columns<T> (missing feature: heap_allocation)",
                                 *span,
                             )
-                            .with_func(&f.name),
-                        ),
+                            .with_func(&f.name);
+                            d.notes.push("missing_feature=heap_allocation".to_owned());
+                            diags.push(d);
+                        }
                         _ => {}
                     }
                 }
-                if let Terminator::Call { callee, span, .. } = &block.terminator {
+                if let Terminator::Call { callee, args, span, .. } = &block.terminator {
                     if let Operand::FuncRef(fid) = callee {
                         if module
                             .functions
                             .get(fid.index())
                             .is_some_and(|tf| tf.intrinsic.is_some() || tf.extern_c.is_some())
                         {
-                            diags.push(
-                                MirDiagnostic::error(
-                                    "E_GPU_ILLEGAL_OP",
-                                    "@gpu code cannot call host runtime intrinsics or extern \"c\" functions",
-                                    *span,
-                                )
-                                .with_func(&f.name),
-                            );
-                        }
-                    } else {
-                        diags.push(
-                            MirDiagnostic::error(
+                            let mut d = MirDiagnostic::error(
                                 "E_GPU_ILLEGAL_OP",
-                                "@gpu code cannot make indirect function calls",
+                                "@gpu code cannot call host runtime intrinsics or extern \"c\" functions (missing feature: host_ffi)",
                                 *span,
                             )
-                            .with_func(&f.name),
-                        );
+                            .with_func(&f.name);
+                            d.notes.push("missing_feature=host_ffi".to_owned());
+                            diags.push(d);
+                        }
+                    } else if !profile.allow_closures_static {
+                        let mut d = MirDiagnostic::error(
+                            "E_GPU_ILLEGAL_OP",
+                            "@gpu code cannot make indirect function calls (missing feature: indirect_calls)",
+                            *span,
+                        )
+                        .with_func(&f.name);
+                        d.notes.push("missing_feature=indirect_calls".to_owned());
+                        diags.push(d);
+                    } else {
+                        let is_static_callee = match callee {
+                            Operand::Copy(place) | Operand::Move(place)
+                                if place.projections.is_empty() =>
+                            {
+                                let is_param = place.local.index() < f.param_count;
+                                let local_assigned_funcref = f.blocks.iter().any(|bb| {
+                                    bb.stmts.iter().any(|st| {
+                                        matches!(
+                                            st,
+                                            Statement::Assign {
+                                                place: dst,
+                                                rvalue: Rvalue::Use(Operand::FuncRef(_)),
+                                                ..
+                                            } if dst.local == place.local && dst.projections.is_empty()
+                                        )
+                                    })
+                                });
+                                is_param || local_assigned_funcref
+                            }
+                            _ => false,
+                        };
+                        if !is_static_callee {
+                            let mut d = MirDiagnostic::error(
+                                "E_GPU_ILLEGAL_OP",
+                                "@gpu code cannot make non-static indirect function calls (missing feature: indirect_calls)",
+                                *span,
+                            )
+                            .with_func(&f.name);
+                            d.notes.push("missing_feature=indirect_calls".to_owned());
+                            diags.push(d);
+                        }
+                    }
+                    // Transitive check for compile-time-known closure/callback arguments.
+                    if profile.allow_closures_static {
+                        for arg in args {
+                            if let Operand::FuncRef(cb) = arg {
+                                if visited.insert(*cb) {
+                                    queue.push_back(*cb);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -347,17 +613,17 @@ pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
             if color.get(&node).copied().unwrap_or(0) == 0 {
                 if let Some(cyc) = find_cycle(node, &adj, &mut color) {
                     let cyc_name = &module.functions[cyc.index()].name;
-                    diags.push(
-                        MirDiagnostic::error(
-                            "E_GPU_RECURSION",
-                            format!(
-                                "@gpu entry `{}` reaches recursive call involving `{}`",
-                                root.name, cyc_name
-                            ),
-                            module.functions[cyc.index()].span,
-                        )
-                        .with_func(&root.name),
-                    );
+                    let mut d = MirDiagnostic::error(
+                        "E_GPU_RECURSION",
+                        format!(
+                            "@gpu entry `{}` reaches recursive call involving `{}` (missing feature: recursion)",
+                            root.name, cyc_name
+                        ),
+                        module.functions[cyc.index()].span,
+                    )
+                    .with_func(&root.name);
+                    d.notes.push("missing_feature=recursion".to_owned());
+                    diags.push(d);
                     break;
                 }
             }
