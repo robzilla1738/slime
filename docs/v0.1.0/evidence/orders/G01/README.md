@@ -5,10 +5,12 @@
 - **Order:** `G01` · Define one typed compute graph (`docs/v0.1.0/work/G01.md`)
 - **Branch:** `v0.1.0/work/G01-define-one-typed-compute-graph`
 - **Base (`origin/v0.1.0/integration` at claim):** `24f28042fcb1ac0a133b5f6eb8b3665ed67840f8`
-- **Merged `origin/v0.1.0/integration` (`P02`):** `c1e77ac7a651f90a87e7c4176841f7c97b4bfc58`
+- **Merged `origin/v0.1.0/integration` (`P02`, `L11`, `L09`):** `115b7d6b5167255850054f6a1a7a45606ee33da4`
 - **Baseline failing proof commit:** `768ba450`
-- **Implementation commit:** `2bcbb411`
-- **Merged tested code commit:** `9680ee48`
+- **Round 1 implementation commit:** `2bcbb411`
+- **Round 1 submitted commit:** `ac35b6af`
+- **Round 2 fixes commit:** `4db17c68`
+- **Merged tested code commit:** `7210a780`
 - **Host / OS:** `macOS 27.3.1 arm64`
 - **GPU hardware:** `Apple M5 Max` (`40` cores, `Metal Support: Metal 4`)
 - **Toolchain:**
@@ -50,6 +52,23 @@ Commit `768ba450` adds `crates/slime-lower/tests/g01_proof_baseline.rs`, which p
 - **Passing control (`baseline_control_simple_f32_pointwise_compiles`):** a simple `@gpu` `f32` pointwise kernel continued to compile through the existing path.
 - **Post-fix bug caught & resolved during verification:** `std_rand_u64` oracle execution returned `0x00042021_00042021` instead of `0x00042021_04080601` until `crates/slime-vm/src/gpu/{eval,exec}.rs` wrote back mutated `out_params` on `GpuExpr::Call`.
 
+## Round 2 Review Fixes (`4db17c68`, PR #89)
+
+All 11 defects + `git diff --check` trailing blank line reported in review #430 are fixed and covered by `crates/slime-lower/tests/g01_round2_regressions.rs` (4/4 passing):
+
+1. **Local `FuncRef` indirect call purity bypass:** `check_callback_purity` (`crates/slime-mir/src/graph/validate.rs`) now scans all `Rvalue` operands for `Operand::FuncRef` and rejects opaque indirect calls with `E_GRAPH_EFFECT` before device selection; `passes/gpu.rs` likewise tracks local `FuncRef` assignments and rejects non-static indirect calls under `allow_closures_static`.
+2. **`MirIntrinsic` and `Table*`/`Columns*` mutation purity bypass:** `check_callback_purity` rejects `f.intrinsic.is_some()` and all mutating `Statement::Table*`/`Columns*` ops (while still enqueuing callbacks) with `E_GRAPH_EFFECT`.
+3. **Step-boundary, duplicate-producer, and SoA column bugs:** `validate.rs` rejects step `< to_step` reads of `StepBoundary` destinations (`E_GRAPH_CYCLE`), rejects handles produced by both a `StepBoundary` and a `GraphNode` (`E_GRAPH_VERSION`), and tracks per-column producers so disjoint same-version SoA columns (`read(h, col=0)` + `write(h, col=1)`) validate cleanly.
+4. **`max_len` shape & `u64` byte-capacity overflow:** `BufferShape::compatible_with` enforces `n <= max_len`; `validate.rs` uses `checked_mul` at both buffer-capacity and device-limit checks (`E_GRAPH_CAPACITY` on overflow).
+5. **Executor `OverflowPolicy`:** `crates/slime-vm/src/compute_graph.rs` applies `CheckedTrap` / `Wrapping` / `Saturating` across `i32`, `u32`, `i64`, and `u64` in `apply_scan_op` and scatter `Sum`.
+6. **Lowered `f32` `scan`/`reduce` & `scatter` `target_len`:** `crates/slime-lower/src/compute_graph.rs` derives composer parameter `elem_ty` from HIR type annotations, emits matching typed zero identities, parses `scatter` `target_len` literals, and matches module-qualified `fn_packages` suffixes.
+7. **`bool` inside structs/arrays in storage IO:** `crates/slime-lower/src/gpu_from_mir/mod.rs` recursively mirrors `bool` fields to `u32` (`*_io` structs) and converts at the compute entry boundary so `struct Flagged { ok: bool, value: i32 }` passes Naga across all four backends and matches CPU.
+8. **`SatAdd`/`SatSub`/`SatMul`:** Implemented exact saturating helpers for `i32`, `u32`, `i64`, and `u64` in `expr.rs` and `emulate64.rs`.
+9. **`f64_sqrt` extreme exponent range:** Exponent-scales finite positive inputs into `[1.0, 4.0)` before `f32` seeding and restores `k = (eu - odd) / 2`, matching `1e-100`, `1e100`, and `5e-324`.
+10. **Subnormal `f64_mul`/`f64_div`, `-x / +Inf` sign, `f64_to_i64`/`f64_to_u64`:** Normalizes subnormal operands, preserves subnormal outputs via shared `__slime_f64_pack_sub`, preserves signed zero on `f64_div(-x, +Inf)` and `f64_min(-0.0, +0.0)`, and saturates `f64_to_i64` (`NaN -> 0`, out-of-range -> `i64::MIN`/`MAX`) / `f64_to_u64` (used by `F64ToU32Checked`) under the trap-free GPU Presentation profile (documented in `docs/spec/03-gpu-and-shaders.md` §7).
+11. **`u64_to_f32` single rounding & `f64_to_f32` subnormals:** Exact single-rounding IEEE-754 RNE for `u64_to_f32` (`0x0100000180000001 -> 0x5b800001`) and subnormal packing for `f64_to_f32` (`1e-40 -> 0x000116c2`).
+12. **Whitespace gate:** Removed trailing blank line in `crates/slime-mir/src/graph/mod.rs`.
+
 ## Verification Commands & Observed Results
 
 ### 1. G01 suites, GPU CLI oracle, and docs codeblocks
@@ -68,7 +87,8 @@ git diff --check
 Observed results:
 
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **PASS** (0 warnings; re-run cleanly after merging `c1e77ac7`).
-- `slime-lower --test g01_compute_graph`: **2 passed; 0 failed** (0.01s) — all 7 ops on empty (`0`), odd (`1`, `3`), nonmultiple (`65`, `67`), duplicate, and oversized (`257`) inputs; cycle rejection, step-boundary ping-pong carry, race rejection, alias rejection, numeric policy refusal, cross-package hidden effect rejected with **empty** candidate device list, scatter `ErrorOnDuplicate`, capacity overflow, and escaping transient buffer.
+- `slime-lower --test g01_round2_regressions`: **4 passed; 0 failed** (0.13s) — covers every defect and edge case from review #430.
+- `slime-lower --test g01_compute_graph`: **2 passed; 0 failed** (0.00s) — all 7 ops on empty (`0`), odd (`1`, `3`), nonmultiple (`65`, `67`), duplicate, and oversized (`257`) inputs; cycle rejection, step-boundary ping-pong carry, race rejection, alias rejection, numeric policy refusal, cross-package hidden effect rejected with **empty** candidate device list, scatter `ErrorOnDuplicate`, capacity overflow, and escaping transient buffer.
 - `slime-lower --test g01_proof_baseline`: **2 passed; 0 failed** (0.01s).
 - `slime-lower --test g01_std_gpu_attack`: **1 passed; 0 failed** (4.47s) — pure heap-free `std/` attack suite matching CPU `Vm`, `gpu_oracle`, all four Naga shader backends (WGSL, SPIR-V, MSL, HLSL), and **physical Apple M5 Max Metal 4 GPU** execution of emulated `u64` FNV-1a and emulated `f64` arithmetic (67 elements each).
 - `slime-lower --test g01_std_gpu_parity`: **3 passed; 0 failed** (0.71s) — pure `std/` + normal Slime structs/enums/closures/generics, check-time line+`missing_feature` refusal, and two-stage pipeline compiled from one `.slime` source matching **physical Apple M5 Max Metal 4 GPU**.
@@ -76,7 +96,7 @@ Observed results:
 - `slime-gpu`: **75 passed; 0 failed** (`r19_review_gpu_manifest` 2, `shader_suite` 14, `t22_gpu_core` 52, `workgroup_and_exclusivity` 7).
 - `slime-mir`: **114 passed; 0 failed** (lib 18, `b01_review_shake_adversarial` 2, `b01_shake_reachability` 5, `l01_contracts` 4, `l01_review` 5, `l02_mir_borrow` 12, `l02_place_model` 2, `l02_review_mir` 18, `l06_review_effects_mir` 4, `l06_suspension_proof` 4, `passes` 18, `r04_edge_alloc` 1, `r04_sparse_cfg` 1, `r18_ownership_order` 2, `review_l07_verify_adversarial` 4, `review_v01_op_table_adversarial` 5, `semantics_matrix` 2, `v01_op_table` 7).
 - `slime-vm`: **46 passed; 0 failed** (lib 6, `gpu_oracle` 5, `preflight` 1, `ref_table_model` 2, `s02_parked_waits` 16, `s02_review_adversarial` 10, `task_identity` 1, `vm_tests` 5).
-- `bash tools/check_docs_codeblocks.sh`: **OK: verified 92 slime code blocks (check=11, run=44, compile_fail=37, ignore=0, legacy_spec_fragments=0)**.
+- `bash tools/check_docs_codeblocks.sh`: **OK: verified 94 slime code blocks (check=11, run=46, compile_fail=37, ignore=0, legacy_spec_fragments=0)**.
 - `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`: **OK** (nothing dropped or reworded).
 - `git diff --check`: **clean** (exit 0).
 
