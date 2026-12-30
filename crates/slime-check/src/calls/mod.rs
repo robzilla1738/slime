@@ -28,6 +28,22 @@ impl Checker<'_> {
         // Check Law of Exclusivity across all call arguments!
         self.check_exclusivity_in_args(args);
 
+        if let HirExprKind::Path {
+            res: Resolution::Def(did),
+            ..
+        } = &callee.kind
+        {
+            if crate::checker::iteration::hir_fn_has_yield(self.hir, *did)
+                && self.allow_generator_call_id != Some(call_id)
+            {
+                self.diagnostics.push(
+                    Diagnostic::error("`yield` generator functions (proposed) must be consumed directly in a `for` loop")
+                        .with_code("E0510")
+                        .with_primary(call_span, "storing or chaining a `yield` generator is not yet supported"),
+                );
+            }
+        }
+
         // Built-in free functions & constructors.
         if let HirExprKind::Path {
             res: Resolution::Builtin(sym),
@@ -186,21 +202,56 @@ impl Checker<'_> {
                 self.record_closure_call_storage(callee, args, call_span);
                 *ret
             }
-            Ty::Closure { kind, ref params, ref ret } => {
-                if kind == crate::ty::ClosureKind::FnOnce {
-                    self.mark_moved_if_non_copy(callee, &resolved_callee);
-                }
-                for (i, arg) in args.iter().enumerate() {
-                    let exp_p = params.get(i).map(|(_, t)| t);
-                    let got = self.check_expr(&arg.value, exp_p);
-                    if let Some((_, pty)) = params.get(i) {
-                        if !self.can_coerce_t10(&got, pty) && !self.tctx.unify_coerce(&got, pty) {
-                            self.type_mismatch(arg.span, pty, &got);
-                        }
+            Ty::Closure { kind, ref params, ref ret, ref needs } => {
+                self.check_closure_call_target(callee, kind, params, ret, needs, false, false, args, call_span)
+            }
+            Ty::View(ref inner) | Ty::MutView(ref inner) => {
+                let is_ro = matches!(resolved_callee, Ty::View(_));
+                match inner.as_ref() {
+                    Ty::Closure { kind, params, ret, needs } => {
+                        self.check_closure_call_target(callee, *kind, params, ret, needs, true, is_ro, args, call_span)
                     }
+                    Ty::Box(boxed) => match boxed.as_ref() {
+                        Ty::Closure { kind, params, ret, needs } => {
+                            self.check_closure_call_target(callee, *kind, params, ret, needs, true, is_ro, args, call_span)
+                        }
+                        _ => self.emit_not_callable(callee, &resolved_callee, type_args, args),
+                    },
+                    _ => self.emit_not_callable(callee, &resolved_callee, type_args, args),
                 }
-                self.record_closure_call_storage(callee, args, call_span);
-                (**ret).clone()
+            }
+            Ty::Box(ref boxed) => match boxed.as_ref() {
+                Ty::Closure { kind, params, ret, needs } => {
+                    self.check_closure_call_target(callee, *kind, params, ret, needs, false, false, args, call_span)
+                }
+                _ => self.emit_not_callable(callee, &resolved_callee, type_args, args),
+            },
+            Ty::TypeParam(idx, _) => {
+                let bound = self
+                    .current_fn_id
+                    .and_then(|id| self.hir.fns.get(&id))
+                    .and_then(|hfn| hfn.generics.get(idx as usize))
+                    .and_then(|gp| {
+                        gp.fn_bounds.iter().find_map(|(bname, sig)| {
+                            let kind = match bname.as_str() {
+                                "Fn" => crate::ty::ClosureKind::Fn,
+                                "FnMut" => crate::ty::ClosureKind::FnMut,
+                                "FnOnce" => crate::ty::ClosureKind::FnOnce,
+                                _ => return None,
+                            };
+                            Some((kind, sig.clone()))
+                        })
+                    });
+                if let Some((kind, sig_hir)) = bound {
+                    let sig_ty = self.lower_hir_type(&sig_hir);
+                    if let Ty::Fn { params, ret, needs } = sig_ty {
+                        self.check_closure_call_target(callee, kind, &params, &ret, &needs, false, false, args, call_span)
+                    } else {
+                        self.emit_not_callable(callee, &resolved_callee, type_args, args)
+                    }
+                } else {
+                    self.emit_not_callable(callee, &resolved_callee, type_args, args)
+                }
             }
             Ty::Error => {
                 for a in args {
@@ -208,29 +259,119 @@ impl Checker<'_> {
                 }
                 Ty::Error
             }
-            other => {
-                let i32_cast = args.len() == 1 && type_args.is_empty() && matches!(
-                    &callee.kind,
-                    HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::I32), .. }
+            other => self.emit_not_callable(callee, &other, type_args, args),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_closure_call_target(
+        &mut self,
+        callee: &HirExpr,
+        kind: crate::ty::ClosureKind,
+        params: &[(ParamMode, Ty)],
+        ret: &Ty,
+        needs: &[String],
+        through_view: bool,
+        is_ro_view: bool,
+        args: &[HirCallArg],
+        call_span: Span,
+    ) -> Ty {
+        self.require_capabilities(needs, call_span);
+        if kind == crate::ty::ClosureKind::FnMut {
+            let mutable_ok = !is_ro_view
+                && self
+                    .place_root_local(callee)
+                    .and_then(|id| {
+                        let root_is_mut_view = self
+                            .local_types
+                            .get(&id)
+                            .is_some_and(|t| matches!(self.tctx.resolve(t), Ty::MutView(_)));
+                        self.hir.local(id).map(|l| l.is_mut || root_is_mut_view)
+                    })
+                    .unwrap_or(false)
+                && !self.is_shared_view(callee);
+            if !mutable_ok {
+                self.diagnostics.push(
+                    Diagnostic::error("cannot call `FnMut` closure on immutable binding or read-only view")
+                        .with_code("E0405")
+                        .with_primary(callee.span, "declare the binding with `let mut`"),
                 );
-                let mut diag = Diagnostic::error(format!(
-                    "cannot call value of type `{}`",
-                    other.display(self.hir)
-                ))
-                .with_code("E0308")
-                .with_primary(callee.span, "not callable");
-                for a in args {
-                    let arg = self.check_expr(&a.value, None);
-                    if i32_cast && matches!(self.tctx.resolve(&arg),
-                        Ty::Float(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Float, .. })
-                    ) {
-                        diag = diag.with_help("convert a float to `i32` with `x.trunc_i32()` to truncate toward zero");
-                    }
-                }
-                self.diagnostics.push(diag);
-                Ty::Error
+            }
+        } else if kind == crate::ty::ClosureKind::FnOnce {
+            if through_view {
+                self.diagnostics.push(
+                    Diagnostic::error("cannot call `FnOnce` closure through a borrowed view")
+                        .with_code("E0405")
+                        .with_primary(callee.span, "`FnOnce` consumes the closure value"),
+                );
+            } else {
+                let ty = self
+                    .expr_types
+                    .get(&callee.id)
+                    .cloned()
+                    .unwrap_or(Ty::Error);
+                self.mark_moved_if_non_copy(callee, &ty);
             }
         }
+        if args.len() != params.len() {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "closure expects {} argument(s), received {}",
+                    params.len(),
+                    args.len()
+                ))
+                .with_code("E0309")
+                .with_primary(call_span, "incorrect number of arguments"),
+            );
+        }
+        for (i, arg) in args.iter().enumerate() {
+            let exp_p = params.get(i).map(|(_, t)| t);
+            let got = self.check_expr(&arg.value, exp_p);
+            if let Some((_, pty)) = params.get(i) {
+                if !self.can_coerce_t10(&got, pty) && !self.tctx.unify_coerce(&got, pty) {
+                    self.type_mismatch(arg.span, pty, &got);
+                }
+            }
+        }
+        self.record_closure_call_storage(callee, args, call_span);
+        ret.clone()
+    }
+
+    fn emit_not_callable(
+        &mut self,
+        callee: &HirExpr,
+        other: &Ty,
+        type_args: &[HirType],
+        args: &[HirCallArg],
+    ) -> Ty {
+        let i32_cast = args.len() == 1
+            && type_args.is_empty()
+            && matches!(
+                &callee.kind,
+                HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::I32), .. }
+            );
+        let mut diag = Diagnostic::error(format!(
+            "cannot call value of type `{}`",
+            other.display(self.hir)
+        ))
+        .with_code("E0308")
+        .with_primary(callee.span, "not callable");
+        for a in args {
+            let arg = self.check_expr(&a.value, None);
+            if i32_cast
+                && matches!(
+                    self.tctx.resolve(&arg),
+                    Ty::Float(_)
+                        | Ty::Infer(crate::ty::InferVar { kind: InferKind::Float, .. })
+                )
+            {
+                diag = diag.with_help(
+                    "convert a float to `i32` with `x.trunc_i32()` to truncate toward zero",
+                );
+            }
+        }
+        self.diagnostics.push(diag);
+        Ty::Error
     }
 
     pub(crate) fn check_call_argument(

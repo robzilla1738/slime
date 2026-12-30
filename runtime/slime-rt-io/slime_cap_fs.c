@@ -22,6 +22,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef SLIME_HAS_TASKS
+#include <stdatomic.h>
+extern int slime_task_run_blocking_current(
+    int (*fn)(void *ctx), void *ctx, void (*destroy)(void *ctx), uint64_t deadline_ns, int *out_rc);
+#endif
+
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
@@ -63,22 +69,156 @@ uint32_t slime_cap_fs_open(const uint8_t *path, uint64_t len, uint32_t mode, uin
     return (uint32_t)rc;
 }
 
+#ifdef SLIME_HAS_TASKS
+typedef struct {
+    _Atomic int refs;
+    int kind; /* 0 read, 1 write, 2 sync, 3 sync_dir, 4 write_atomic, 5 read_bytes */
+    slime_io_v1_fs_t *fs;
+    uint64_t h;
+    char *path;
+    uint8_t *buf;
+    size_t len;
+    size_t out_n;
+    slime_io_err_t rc;
+} fs_blk_job_t;
+
+static void fs_blk_unref(void *ptr) {
+    fs_blk_job_t *j = (fs_blk_job_t *)ptr;
+    if (atomic_fetch_sub_explicit(&j->refs, 1, memory_order_acq_rel) == 1) {
+        free(j->path);
+        free(j->buf);
+        free(j);
+    }
+}
+
+static int fs_blk_run(void *ptr) {
+    fs_blk_job_t *j = (fs_blk_job_t *)ptr;
+    switch (j->kind) {
+        case 0:
+            j->rc = slime_io_v1_fs_file_read(j->fs, j->h, j->buf, j->len, &j->out_n);
+            break;
+        case 1:
+            j->rc = slime_io_v1_fs_file_write(j->fs, j->h, j->buf, j->len, &j->out_n);
+            break;
+        case 2:
+            j->rc = slime_io_v1_fs_file_sync(j->fs, j->h);
+            break;
+        case 3:
+            j->rc = slime_io_v1_fs_sync_dir(j->fs, j->path);
+            break;
+        case 4:
+            j->rc = slime_io_v1_fs_write_atomic(j->fs, j->path, j->buf, (uint64_t)j->len);
+            break;
+        default: {
+            uint64_t fh = 0;
+            j->rc = slime_io_v1_fs_open(j->fs, j->path, SLIME_FS_OPEN_READ, &fh);
+            if (j->rc != SLIME_IO_OK) break;
+            const size_t limit = 16u * 1024u * 1024u;
+            uint8_t *data = NULL;
+            size_t size = 0, cap = 0;
+            for (;;) {
+                if (size == cap) {
+                    cap = cap ? cap * 2u : 8192u;
+                    if (cap > limit) cap = limit + 1u;
+                    uint8_t *g = (uint8_t *)realloc(data, cap);
+                    if (!g) { j->rc = SLIME_IO_ERR_NO_SPACE; break; }
+                    data = g;
+                }
+                size_t n = 0;
+                j->rc = slime_io_v1_fs_file_read(j->fs, fh, data + size, cap - size, &n);
+                if (j->rc != SLIME_IO_OK || n == 0) break;
+                size += n;
+                if (size > limit) { j->rc = SLIME_IO_ERR_LIMIT_EXCEEDED; break; }
+            }
+            slime_io_err_t cl = slime_io_v1_fs_file_close(j->fs, fh);
+            if (j->rc == SLIME_IO_OK) j->rc = cl;
+            if (j->rc != SLIME_IO_OK) { free(data); data = NULL; size = 0; }
+            j->buf = data;
+            j->out_n = size;
+            break;
+        }
+    }
+    return 0;
+}
+
+static uint32_t fs_blk_err(int brc) {
+    if (brc == -2) return (uint32_t)SLIME_IO_ERR_TIMED_OUT;
+    if (brc == -3) return (uint32_t)SLIME_IO_ERR_LIMIT_EXCEEDED;
+    return (uint32_t)SLIME_IO_ERR_IO;
+}
+
+static fs_blk_job_t *fs_blk_new(int kind, slime_io_v1_fs_t *fs, uint64_t h, char *path, size_t buf_len, const uint8_t *src) {
+    fs_blk_job_t *j = (fs_blk_job_t *)calloc(1, sizeof(*j));
+    if (!j) return NULL;
+    atomic_init(&j->refs, 2);
+    j->kind = kind;
+    j->fs = fs;
+    j->h = h;
+    j->path = path;
+    j->len = buf_len;
+    if (buf_len > 0) {
+        j->buf = (uint8_t *)malloc(buf_len);
+        if (!j->buf) { free(j); return NULL; }
+        if (src) memcpy(j->buf, src, buf_len);
+    }
+    return j;
+}
+#endif
+
 uint32_t slime_cap_fs_file_read(uint64_t h, uint8_t *buf, uint64_t cap, uint64_t *out_n) {
+#ifdef SLIME_HAS_TASKS
+    if (cap > 0 && !buf) return (uint32_t)SLIME_IO_ERR_INVALID_INPUT;
+    fs_blk_job_t *j = fs_blk_new(0, cap_fs(), h, NULL, (size_t)cap, NULL);
+    if (!j) return (uint32_t)SLIME_IO_ERR_NO_SPACE;
+    int rc = 0;
+    int brc = slime_task_run_blocking_current(fs_blk_run, j, fs_blk_unref, UINT64_MAX, &rc);
+    if (brc != 0) { fs_blk_unref(j); return fs_blk_err(brc); }
+    slime_io_err_t res = j->rc;
+    if (res == SLIME_IO_OK && j->out_n > 0) memcpy(buf, j->buf, j->out_n);
+    if (out_n) *out_n = (uint64_t)j->out_n;
+    fs_blk_unref(j);
+    return (uint32_t)res;
+#else
     size_t n = 0;
     slime_io_err_t rc = slime_io_v1_fs_file_read(cap_fs(), h, buf, (size_t)cap, &n);
     if (out_n) *out_n = (uint64_t)n;
     return (uint32_t)rc;
+#endif
 }
 
 uint32_t slime_cap_fs_file_write(uint64_t h, const uint8_t *buf, uint64_t len, uint64_t *out_n) {
+#ifdef SLIME_HAS_TASKS
+    if (len > 0 && !buf) return (uint32_t)SLIME_IO_ERR_INVALID_INPUT;
+    fs_blk_job_t *j = fs_blk_new(1, cap_fs(), h, NULL, (size_t)len, buf);
+    if (!j) return (uint32_t)SLIME_IO_ERR_NO_SPACE;
+    int rc = 0;
+    int brc = slime_task_run_blocking_current(fs_blk_run, j, fs_blk_unref, UINT64_MAX, &rc);
+    if (brc != 0) { fs_blk_unref(j); return fs_blk_err(brc); }
+    slime_io_err_t res = j->rc;
+    if (out_n) *out_n = (uint64_t)j->out_n;
+    fs_blk_unref(j);
+    return (uint32_t)res;
+#else
     size_t n = 0;
     slime_io_err_t rc = slime_io_v1_fs_file_write(cap_fs(), h, buf, (size_t)len, &n);
     if (out_n) *out_n = (uint64_t)n;
     return (uint32_t)rc;
+#endif
 }
 
 uint32_t slime_cap_fs_file_sync(uint64_t h) {
+#ifdef SLIME_HAS_TASKS
+    fs_blk_job_t *j = fs_blk_new(2, cap_fs(), h, NULL, 0, NULL);
+    if (!j) return (uint32_t)SLIME_IO_ERR_NO_SPACE;
+    int rc = 0;
+    int brc = slime_task_run_blocking_current(fs_blk_run, j, fs_blk_unref, UINT64_MAX, &rc);
+    if (brc != 0) { fs_blk_unref(j); return fs_blk_err(brc); }
+    slime_io_err_t res = j->rc;
+    fs_blk_unref(j);
+    return (uint32_t)res;
+#else
     return (uint32_t)slime_io_v1_fs_file_sync(cap_fs(), h);
+#endif
 }
 
 uint32_t slime_cap_fs_file_close(uint64_t h) {
@@ -119,9 +259,20 @@ uint32_t slime_cap_fs_rename(
 uint32_t slime_cap_fs_sync_dir(const uint8_t *path, uint64_t len) {
     char *p = dup_cstr(path, len);
     if (!p) return (uint32_t)SLIME_IO_ERR_INVALID_INPUT;
+#ifdef SLIME_HAS_TASKS
+    fs_blk_job_t *j = fs_blk_new(3, cap_fs(), 0, p, 0, NULL);
+    if (!j) { free(p); return (uint32_t)SLIME_IO_ERR_NO_SPACE; }
+    int rc = 0;
+    int brc = slime_task_run_blocking_current(fs_blk_run, j, fs_blk_unref, UINT64_MAX, &rc);
+    if (brc != 0) { fs_blk_unref(j); return fs_blk_err(brc); }
+    slime_io_err_t res = j->rc;
+    fs_blk_unref(j);
+    return (uint32_t)res;
+#else
     slime_io_err_t rc = slime_io_v1_fs_sync_dir(cap_fs(), p);
     free(p);
     return (uint32_t)rc;
+#endif
 }
 
 uint32_t slime_cap_fs_remove(const uint8_t *path, uint64_t len) {
@@ -167,9 +318,22 @@ uint32_t slime_cap_fs_write_atomic(
     const uint8_t *path, uint64_t len, const uint8_t *data, uint64_t size) {
     char *p = dup_cstr(path, len);
     if (!p) return SLIME_IO_ERR_INVALID_INPUT;
+#ifdef SLIME_HAS_TASKS
+    if (size > 0 && !data) { free(p); return (uint32_t)SLIME_IO_ERR_INVALID_INPUT; }
+    if (size > 16u * 1024u * 1024u) { free(p); return (uint32_t)SLIME_IO_ERR_NO_SPACE; }
+    fs_blk_job_t *j = fs_blk_new(4, cap_fs(), 0, p, (size_t)size, data);
+    if (!j) { free(p); return (uint32_t)SLIME_IO_ERR_NO_SPACE; }
+    int rc = 0;
+    int brc = slime_task_run_blocking_current(fs_blk_run, j, fs_blk_unref, UINT64_MAX, &rc);
+    if (brc != 0) { fs_blk_unref(j); return fs_blk_err(brc); }
+    slime_io_err_t res = j->rc;
+    fs_blk_unref(j);
+    return (uint32_t)res;
+#else
     slime_io_err_t rc = slime_io_v1_fs_write_atomic(cap_fs(), p, data, size);
     free(p);
     return (uint32_t)rc;
+#endif
 }
 
 void slime_cap_fs_free_buf(uint8_t *data) { free(data); }
@@ -178,6 +342,23 @@ uint32_t slime_cap_fs_read_bytes(
     const uint8_t *path, uint64_t len, uint8_t **out, uint64_t *out_len) {
     *out = NULL;
     *out_len = 0;
+#ifdef SLIME_HAS_TASKS
+    char *p = dup_cstr(path, len);
+    if (!p) return (uint32_t)SLIME_IO_ERR_INVALID_INPUT;
+    fs_blk_job_t *j = fs_blk_new(5, cap_fs(), 0, p, 0, NULL);
+    if (!j) { free(p); return (uint32_t)SLIME_IO_ERR_NO_SPACE; }
+    int rc = 0;
+    int brc = slime_task_run_blocking_current(fs_blk_run, j, fs_blk_unref, UINT64_MAX, &rc);
+    if (brc != 0) { fs_blk_unref(j); return fs_blk_err(brc); }
+    slime_io_err_t res = j->rc;
+    if (res == SLIME_IO_OK) {
+        *out = j->buf;
+        *out_len = (uint64_t)j->out_n;
+        j->buf = NULL;
+    }
+    fs_blk_unref(j);
+    return (uint32_t)res;
+#else
     uint64_t h;
     uint32_t rc = slime_cap_fs_open(path, len, SLIME_FS_OPEN_READ, &h);
     if (rc != SLIME_IO_OK) return rc;
@@ -204,4 +385,5 @@ uint32_t slime_cap_fs_read_bytes(
     *out = data;
     *out_len = size;
     return SLIME_IO_OK;
+#endif
 }

@@ -5,8 +5,8 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
     pub(super) fn eval(
         &mut self,
         expr: &'m GpuExpr,
-        params: &[OracleValue],
-        locals: &HashMap<u32, OracleValue>,
+        params: &mut [OracleValue],
+        locals: &mut HashMap<u32, OracleValue>,
     ) -> Result<OracleValue, OracleError> {
         if !matches!(expr, GpuExpr::Located { .. }) {
             self.tick()?;
@@ -194,6 +194,10 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                 let v = self.eval(inner, params, locals)?;
                 eval_cast(v, *to)
             }
+            GpuExpr::Bitcast { expr: inner, to } => {
+                let v = self.eval(inner, params, locals)?;
+                eval_bitcast(v, *to)
+            }
             GpuExpr::Select {
                 cond,
                 then_val,
@@ -251,7 +255,7 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                             .into(),
                     ));
                 }
-                self.eval(tail, &sub.params, &sub.locals)
+                self.eval(tail, &mut sub.params, &mut sub.locals)
             }
             GpuExpr::Math { func, args } => {
                 let mut vals = Vec::with_capacity(args.len());
@@ -284,7 +288,27 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                         vals.push(self.eval(a, params, locals)?);
                     }
                 }
-                let (ret, _) = self.call_helper(*func, vals, callee_storage)?;
+                let (ret, out_params) = self.call_helper(*func, vals, callee_storage)?;
+                if let Some(callee) = self.module.functions.get(func.0 as usize) {
+                    for (i, (p, a)) in callee.params.iter().zip(args.iter()).enumerate() {
+                        if !p.mutable || self.module.storage_param_space(*func, i as u32).is_some() {
+                            continue;
+                        }
+                        if let Some(updated) = out_params.get(i).cloned() {
+                            match a {
+                                GpuExpr::Param(pi) => {
+                                    if let Some(slot) = params.get_mut(*pi as usize) {
+                                        *slot = updated;
+                                    }
+                                }
+                                GpuExpr::Local(li) => {
+                                    locals.insert(*li, updated);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 Ok(ret)
             }
             GpuExpr::Sample { .. } | GpuExpr::Load { .. } => {
@@ -299,8 +323,8 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
     pub(super) fn extract_global_path(
         &mut self,
         expr: &'m GpuExpr,
-        params: &[OracleValue],
-        locals: &HashMap<u32, OracleValue>,
+        params: &mut [OracleValue],
+        locals: &mut HashMap<u32, OracleValue>,
     ) -> Result<Option<(GpuGlobalId, Vec<u32>)>, OracleError> {
         match expr {
             GpuExpr::Global(gid) => Ok(Some((*gid, Vec::new()))),
@@ -825,6 +849,27 @@ fn eval_cast(v: OracleValue, to: GpuScalar) -> Result<OracleValue, OracleError> 
     }
 }
 
+fn eval_bitcast(v: OracleValue, to: GpuScalar) -> Result<OracleValue, OracleError> {
+    let bits = match v {
+        OracleValue::F32(x) => x.to_bits(),
+        OracleValue::U32(x) => x,
+        OracleValue::I32(x) => x as u32,
+        other => {
+            return Err(OracleError::Execution(format!(
+                "invalid bitcast {other:?} -> {to:?}"
+            )));
+        }
+    };
+    Ok(match to {
+        GpuScalar::F32 => OracleValue::F32(f32::from_bits(bits)),
+        GpuScalar::U32 => OracleValue::U32(bits),
+        GpuScalar::I32 => OracleValue::I32(bits as i32),
+        GpuScalar::Bool => {
+            return Err(OracleError::Execution("cannot bitcast to bool".into()));
+        }
+    })
+}
+
 fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, OracleError> {
     use GpuMathFn::*;
     if !matches!(
@@ -986,6 +1031,21 @@ fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, Oracl
                 }))
             }
             _ => Err(OracleError::Execution("refract expects (vec/f32, vec/f32, f32)".into())),
+        },
+        CountOnes => match &args[0] {
+            OracleValue::U32(x) => Ok(OracleValue::U32(x.count_ones())),
+            OracleValue::I32(x) => Ok(OracleValue::I32(x.count_ones() as i32)),
+            other => Err(OracleError::Execution(format!("count_ones expects i32/u32, got {other:?}"))),
+        },
+        LeadingZeros => match &args[0] {
+            OracleValue::U32(x) => Ok(OracleValue::U32(x.leading_zeros())),
+            OracleValue::I32(x) => Ok(OracleValue::I32(x.leading_zeros() as i32)),
+            other => Err(OracleError::Execution(format!("leading_zeros expects i32/u32, got {other:?}"))),
+        },
+        TrailingZeros => match &args[0] {
+            OracleValue::U32(x) => Ok(OracleValue::U32(x.trailing_zeros())),
+            OracleValue::I32(x) => Ok(OracleValue::I32(x.trailing_zeros() as i32)),
+            other => Err(OracleError::Execution(format!("trailing_zeros expects i32/u32, got {other:?}"))),
         },
         Dpdx | Dpdy | Fwidth => Err(OracleError::Unsupported(format!(
             "fragment derivative {func:?} requires a 2x2 pixel quad"

@@ -700,7 +700,8 @@ impl<'a> Analyzer<'a> {
             }
             GpuExpr::Swizzle { base, .. }
             | GpuExpr::Unary { expr: base, .. }
-            | GpuExpr::Cast { expr: base, .. } => self.eval_expr(base, state),
+            | GpuExpr::Cast { expr: base, .. }
+            | GpuExpr::Bitcast { expr: base, .. } => self.eval_expr(base, state),
             GpuExpr::Index { base, index } => {
                 let (mut d, b1) = self.eval_expr(base, state)?;
                 let (id, b2) = self.eval_expr(index, state)?;
@@ -1051,7 +1052,8 @@ fn collect_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         | GpuExpr::Swizzle { base, .. }
         | GpuExpr::Unary { expr: base, .. }
         | GpuExpr::Located { expr: base, .. }
-        | GpuExpr::Cast { expr: base, .. } => collect_callees_expr(base, out),
+        | GpuExpr::Cast { expr: base, .. }
+        | GpuExpr::Bitcast { expr: base, .. } => collect_callees_expr(base, out),
         GpuExpr::Index { base, index } => {
             collect_callees_expr(base, out);
             collect_callees_expr(index, out);

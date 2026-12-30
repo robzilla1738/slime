@@ -1,7 +1,7 @@
 //! Real OS capability providers (`Fs.Os`, `Net.Os`, `Clock.Os`, `Env.Os`, `Args.Os`,
 //! `Console.Os`, `Process.Os`) implemented in pure safe Rust (`#![forbid(unsafe_code)]`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{
@@ -9,6 +9,7 @@ use std::net::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -555,67 +556,109 @@ impl OsNet {
         }
         Err(last_err)
     }
+}
 
-    /// Connects to an IP literal or granted hostname using a caller-supplied resolver
-    /// invoked at most once. Returns `(result, recorded_dns_ips)` so callers can log
-    /// DNS lookups deterministically without re-resolving.
-    pub fn connect_tcp_host_with_resolver<F>(
+const DNS_MAX_WORKERS: usize = 4;
+const DNS_MAX_QUEUE: usize = 64;
+
+type DnsJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct DnsPoolState {
+    queue: VecDeque<DnsJob>,
+    workers: usize,
+    active: usize,
+}
+
+struct DnsPool {
+    state: Mutex<DnsPoolState>,
+    cv: Condvar,
+}
+
+fn global_dns_pool() -> &'static DnsPool {
+    static POOL: OnceLock<DnsPool> = OnceLock::new();
+    POOL.get_or_init(|| DnsPool {
+        state: Mutex::new(DnsPoolState {
+            queue: VecDeque::new(),
+            workers: 0,
+            active: 0,
+        }),
+        cv: Condvar::new(),
+    })
+}
+
+impl DnsPool {
+    fn submit(&'static self, job: DnsJob) -> IoResult<()> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.queue.len() >= DNS_MAX_QUEUE {
+            return Err(IoError::new(
+                IoErrorKind::LimitExceeded,
+                "DNS helper queue full",
+            ));
+        }
+        st.queue.push_back(job);
+        let want = st.queue.len() + st.active;
+        if st.workers < DNS_MAX_WORKERS && st.workers < want {
+            let spawned = thread::Builder::new()
+                .name("slime-dns".to_owned())
+                .spawn(move || {
+                    struct WorkerGuard(&'static DnsPool);
+                    impl Drop for WorkerGuard {
+                        fn drop(&mut self) {
+                            let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.workers = guard.workers.saturating_sub(1);
+                        }
+                    }
+                    struct ActiveGuard(&'static DnsPool);
+                    impl Drop for ActiveGuard {
+                        fn drop(&mut self) {
+                            let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.active = guard.active.saturating_sub(1);
+                        }
+                    }
+                    let _worker_guard = WorkerGuard(self);
+                    loop {
+                        let next = {
+                            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.queue.is_empty() {
+                                guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            guard.active += 1;
+                            guard.queue.pop_front()
+                        };
+                        let _active_guard = ActiveGuard(self);
+                        if let Some(work) = next {
+                            work();
+                        }
+                    }
+                });
+            if spawned.is_ok() {
+                st.workers += 1;
+            }
+        }
+        if st.workers == 0 {
+            let _ = st.queue.pop_back();
+            return Err(IoError::new(
+                IoErrorKind::Io,
+                "failed to spawn DNS helper thread",
+            ));
+        }
+        self.cv.notify_one();
+        Ok(())
+    }
+}
+
+impl OsNet {
+    fn finish_resolved_connect(
         &mut self,
-        host: &str,
+        normalized: &str,
         port: u16,
         deadline: Deadline,
         clock: &mut impl ClockCap,
-        resolve: F,
-    ) -> (IoResult<StreamHandle>, Option<Vec<IpAddr>>)
-    where
-        F: FnOnce(&str, u16) -> IoResult<Vec<IpAddr>>,
-    {
-        if port == 0 || host.is_empty() || host.bytes().any(|b| b == 0) {
-            return (
-                Err(IoError::new(
-                    IoErrorKind::InvalidInput,
-                    "invalid host or port",
-                )),
-                None,
-            );
-        }
-        if let Some(ip) = parse_host_ip_literal(host) {
-            let target = std::net::SocketAddr::new(ip, port);
-            if let Err(e) = self.grant.check_connect_std(target) {
-                return (Err(e), None);
-            }
-            if self.stream_handles.live_count() >= self.grant.max_connections {
-                return (
-                    Err(IoError::new(
-                        IoErrorKind::LimitExceeded,
-                        format!("connection limit {} reached", self.grant.max_connections),
-                    )),
-                    None,
-                );
-            }
-            return (self.connect_std_addrs(&[target], deadline, clock), None);
-        }
-        let normalized = match normalize_hostname(host) {
-            Ok(h) => h,
-            Err(e) => return (Err(e), None),
-        };
-        // Check the grant BEFORE calling the resolver so ungranted hosts leak zero DNS queries.
-        if let Err(e) = self.grant.check_connect_host(&normalized, port) {
-            return (Err(e), None);
-        }
-        if self.stream_handles.live_count() >= self.grant.max_connections {
-            return (
-                Err(IoError::new(
-                    IoErrorKind::LimitExceeded,
-                    format!("connection limit {} reached", self.grant.max_connections),
-                )),
-                None,
-            );
-        }
-        let ips = match resolve(&normalized, port) {
-            Ok(list) => list,
-            Err(e) => return (Err(e), None),
-        };
+        ips: Vec<IpAddr>,
+    ) -> (IoResult<StreamHandle>, Option<Vec<IpAddr>>) {
         if ips.is_empty() {
             return (
                 Err(IoError::new(
@@ -639,6 +682,147 @@ impl OsNet {
         (self.connect_std_addrs(&targets, deadline, clock), Some(ips))
     }
 
+    fn prepare_host_connect(
+        &mut self,
+        host: &str,
+        port: u16,
+        deadline: Deadline,
+        clock: &mut impl ClockCap,
+    ) -> Result<String, (IoResult<StreamHandle>, Option<Vec<IpAddr>>)> {
+        if port == 0 || host.is_empty() || host.bytes().any(|b| b == 0) {
+            return Err((
+                Err(IoError::new(
+                    IoErrorKind::InvalidInput,
+                    "invalid host or port",
+                )),
+                None,
+            ));
+        }
+        if let Some(ip) = parse_host_ip_literal(host) {
+            let target = std::net::SocketAddr::new(ip, port);
+            if let Err(e) = self.grant.check_connect_std(target) {
+                return Err((Err(e), None));
+            }
+            if self.stream_handles.live_count() >= self.grant.max_connections {
+                return Err((
+                    Err(IoError::new(
+                        IoErrorKind::LimitExceeded,
+                        format!("connection limit {} reached", self.grant.max_connections),
+                    )),
+                    None,
+                ));
+            }
+            return Err((self.connect_std_addrs(&[target], deadline, clock), None));
+        }
+        let normalized = match normalize_hostname(host) {
+            Ok(h) => h,
+            Err(e) => return Err((Err(e), None)),
+        };
+        // Check the grant BEFORE calling the resolver so ungranted hosts leak zero DNS queries.
+        if let Err(e) = self.grant.check_connect_host(&normalized, port) {
+            return Err((Err(e), None));
+        }
+        if self.stream_handles.live_count() >= self.grant.max_connections {
+            return Err((
+                Err(IoError::new(
+                    IoErrorKind::LimitExceeded,
+                    format!("connection limit {} reached", self.grant.max_connections),
+                )),
+                None,
+            ));
+        }
+        Ok(normalized)
+    }
+
+    /// Connects to an IP literal or granted hostname using a caller-supplied resolver
+    /// invoked at most once. Returns `(result, recorded_dns_ips)` so callers can log
+    /// DNS lookups deterministically without re-resolving.
+    pub fn connect_tcp_host_with_resolver<F>(
+        &mut self,
+        host: &str,
+        port: u16,
+        deadline: Deadline,
+        clock: &mut impl ClockCap,
+        resolve: F,
+    ) -> (IoResult<StreamHandle>, Option<Vec<IpAddr>>)
+    where
+        F: FnOnce(&str, u16) -> IoResult<Vec<IpAddr>>,
+    {
+        let normalized = match self.prepare_host_connect(host, port, deadline, clock) {
+            Ok(h) => h,
+            Err(done) => return done,
+        };
+        let ips = match resolve(&normalized, port) {
+            Ok(list) => list,
+            Err(e) => return (Err(e), None),
+        };
+        self.finish_resolved_connect(&normalized, port, deadline, clock, ips)
+    }
+
+    /// Same contract as `connect_tcp_host_with_resolver`, but runs finite-deadline
+    /// DNS resolution on the bounded helper pool so stalled resolvers honor `deadline`.
+    pub fn connect_tcp_host_with_resolver_timed<F>(
+        &mut self,
+        host: &str,
+        port: u16,
+        deadline: Deadline,
+        clock: &mut impl ClockCap,
+        resolve: F,
+    ) -> (IoResult<StreamHandle>, Option<Vec<IpAddr>>)
+    where
+        F: FnOnce(&str, u16) -> IoResult<Vec<IpAddr>> + Send + 'static,
+    {
+        let normalized = match self.prepare_host_connect(host, port, deadline, clock) {
+            Ok(h) => h,
+            Err(done) => return done,
+        };
+        if deadline.at_ns == 0 {
+            return (
+                Err(IoError::new(IoErrorKind::WouldBlock, "non-blocking DNS")),
+                None,
+            );
+        }
+        if deadline.at_ns == u64::MAX {
+            let ips = match resolve(&normalized, port) {
+                Ok(list) => list,
+                Err(e) => return (Err(e), None),
+            };
+            return self.finish_resolved_connect(&normalized, port, deadline, clock, ips);
+        }
+        if deadline.is_expired(clock) {
+            return (
+                Err(IoError::new(IoErrorKind::TimedOut, "DNS deadline exceeded")),
+                None,
+            );
+        }
+        let rem_ns = deadline.remaining_ns(clock);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let host_owned = normalized.clone();
+        if let Err(e) = global_dns_pool().submit(Box::new(move || {
+            let res = resolve(&host_owned, port);
+            let _ = tx.send(res);
+        })) {
+            return (Err(e), None);
+        }
+        let ips = match rx.recv_timeout(Duration::from_nanos(rem_ns.max(1))) {
+            Ok(Ok(list)) => list,
+            Ok(Err(e)) => return (Err(e), None),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return (
+                    Err(IoError::new(IoErrorKind::TimedOut, "DNS deadline exceeded")),
+                    None,
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return (
+                    Err(IoError::new(IoErrorKind::Io, "DNS helper terminated")),
+                    None,
+                );
+            }
+        };
+        self.finish_resolved_connect(&normalized, port, deadline, clock, ips)
+    }
+
     /// Connects via the OS resolver once, returning any DNS lookup results for recording.
     pub fn connect_tcp_host_recorded(
         &mut self,
@@ -647,7 +831,7 @@ impl OsNet {
         deadline: Deadline,
         clock: &mut impl ClockCap,
     ) -> (IoResult<StreamHandle>, Option<Vec<IpAddr>>) {
-        self.connect_tcp_host_with_resolver(host, port, deadline, clock, |h, p| {
+        self.connect_tcp_host_with_resolver_timed(host, port, deadline, clock, |h, p| {
             let addrs = (h, p).to_socket_addrs().map_err(map_io_err)?;
             let mut out = Vec::new();
             for a in addrs {

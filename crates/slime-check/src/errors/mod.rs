@@ -184,7 +184,8 @@ fn collect_default_omitted_edges(
         | HirExprKind::TypeApply { expr: e, .. }
         | HirExprKind::Closure { body: e, .. }
         | HirExprKind::Return(Some(e))
-        | HirExprKind::Break(Some(e)) => collect_default_omitted_edges(hir, local_types, e, out),
+        | HirExprKind::Break { value: Some(e), .. }
+        | HirExprKind::Yield(e) => collect_default_omitted_edges(hir, local_types, e, out),
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Index { base: lhs, index: rhs }
         | HirExprKind::ArrayRepeat { value: lhs, count: rhs, .. } => {
@@ -208,13 +209,13 @@ fn collect_default_omitted_edges(
             for (_, e, _) in fields { collect_default_omitted_edges(hir, local_types, e, out); }
             if let Some(r) = rest { collect_default_omitted_edges(hir, local_types, r, out); }
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => walk_block(b, out),
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => walk_block(b, out),
         HirExprKind::If { cond, then_branch, else_branch } => {
             collect_default_omitted_edges(hir, local_types, cond, out);
             walk_block(then_branch, out);
             if let Some(eb) = else_branch { collect_default_omitted_edges(hir, local_types, eb, out); }
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             collect_default_omitted_edges(hir, local_types, cond, out);
             walk_block(body, out);
         }

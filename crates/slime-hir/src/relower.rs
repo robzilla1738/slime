@@ -868,7 +868,7 @@ fn test_has_locals(block: &HirBlock) -> bool {
 
 fn expr_has_locals(expr: &HirExpr) -> bool {
     match &expr.kind {
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => test_has_locals(b),
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => test_has_locals(b),
         HirExprKind::If {
             cond,
             then_branch,
@@ -882,7 +882,7 @@ fn expr_has_locals(expr: &HirExpr) -> bool {
             expr_has_locals(scrutinee) || !arms.is_empty()
         }
         HirExprKind::For { .. } | HirExprKind::ComptimeFor { .. } | HirExprKind::Closure { .. } => true,
-        HirExprKind::While { cond, body } => expr_has_locals(cond) || test_has_locals(body),
+        HirExprKind::While { cond, body, .. } => expr_has_locals(cond) || test_has_locals(body),
         HirExprKind::Provide { providers, body } => {
             providers.iter().any(expr_has_locals) || test_has_locals(body)
         }
@@ -921,14 +921,16 @@ fn expr_has_locals(expr: &HirExpr) -> bool {
         HirExprKind::EnumShorthand { args, .. } => args
             .as_deref()
             .is_some_and(|args| args.iter().any(|a| expr_has_locals(&a.value))),
-        HirExprKind::Break(v) | HirExprKind::Return(v) => {
+        HirExprKind::Break { value: v, .. } | HirExprKind::Return(v) => {
             v.as_deref().is_some_and(expr_has_locals)
         }
+        HirExprKind::Yield(v) => expr_has_locals(v),
         HirExprKind::Assert { cond, message } => {
             expr_has_locals(cond) || message.as_deref().is_some_and(expr_has_locals)
         }
-        HirExprKind::Literal(_) | HirExprKind::Path { .. } | HirExprKind::Continue | HirExprKind::Error => {
-            false
-        }
+        HirExprKind::Literal(_)
+        | HirExprKind::Path { .. }
+        | HirExprKind::Continue { .. }
+        | HirExprKind::Error => false,
     }
 }

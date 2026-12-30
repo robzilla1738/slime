@@ -81,6 +81,8 @@ static slime_io_err_t map_errno_v1(int e) {
 typedef struct {
     int used;
     int exhausted;
+    int closing;
+    uint32_t in_flight;
     uint32_t gen;
     int fd;
     uint32_t mode;
@@ -198,7 +200,7 @@ void slime_io_v1_fs_destroy(slime_io_v1_fs_t *fs) {
     if (!fs) return;
     if (fs->slots) {
         for (size_t i = 0; i < fs->max_handles; i++) {
-            if (fs->slots[i].used && fs->slots[i].fd >= 0) close(fs->slots[i].fd);
+            if ((fs->slots[i].used || fs->slots[i].closing) && fs->slots[i].fd >= 0) close(fs->slots[i].fd);
         }
         free(fs->slots);
     }
@@ -220,8 +222,24 @@ static fs_slot_t *lookup_slot_locked(slime_io_v1_fs_t *fs, uint64_t handle) {
     uint32_t slot = slime_handle_slot(handle);
     if (slot > fs->max_handles) return NULL;
     fs_slot_t *s = &fs->slots[slot - 1u];
-    if (!s->used || s->exhausted || s->gen != slime_handle_gen(handle)) return NULL;
+    if (!s->used || s->closing || s->exhausted || s->gen != slime_handle_gen(handle)) return NULL;
     return s;
+}
+
+static void fs_slot_release(slime_io_v1_fs_t *fs, fs_slot_t *s) {
+    int close_fd = -1;
+    pthread_mutex_lock(&fs->mu);
+    if (s->in_flight > 0) s->in_flight--;
+    if (s->in_flight == 0 && s->closing) {
+        close_fd = s->fd;
+        s->fd = -1;
+        s->closing = 0;
+        if (s->gen == UINT32_MAX) s->exhausted = 1;
+        else s->gen++;
+        fs->live--;
+    }
+    pthread_mutex_unlock(&fs->mu);
+    if (close_fd >= 0) (void)close(close_fd);
 }
 
 slime_io_err_t slime_io_v1_fs_open(
@@ -267,9 +285,11 @@ slime_io_err_t slime_io_v1_fs_open(
 
     pthread_mutex_lock(&fs->mu);
     for (size_t i = 0; i < fs->max_handles; i++) {
-        if (!fs->slots[i].used && !fs->slots[i].exhausted) {
+        if (!fs->slots[i].used && !fs->slots[i].closing && !fs->slots[i].exhausted) {
             if (fs->slots[i].gen == 0) fs->slots[i].gen = 1;
             fs->slots[i].used = 1;
+            fs->slots[i].closing = 0;
+            fs->slots[i].in_flight = 0;
             fs->slots[i].fd = fd;
             fs->slots[i].mode = mode_flags;
             fs->live++;
@@ -292,14 +312,16 @@ slime_io_err_t slime_io_v1_fs_file_read(
     if (!fs || !out_read || (cap > 0 && !buf)) return SLIME_IO_ERR_INVALID_INPUT;
     pthread_mutex_lock(&fs->mu);
     fs_slot_t *s = lookup_slot_locked(fs, handle);
-    int fd = s ? s->fd : -1;
-    uint32_t mode = s ? s->mode : 0;
+    if (!s) { pthread_mutex_unlock(&fs->mu); return SLIME_IO_ERR_STALE_HANDLE; }
+    if (!(s->mode & SLIME_FS_OPEN_READ)) { pthread_mutex_unlock(&fs->mu); return SLIME_IO_ERR_PERMISSION_DENIED; }
+    int fd = s->fd;
+    s->in_flight++;
     pthread_mutex_unlock(&fs->mu);
-    if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
-    if (!(mode & SLIME_FS_OPEN_READ)) return SLIME_IO_ERR_PERMISSION_DENIED;
     ssize_t n;
     do { n = read(fd, buf, cap); } while (n < 0 && errno == EINTR);
-    if (n < 0) return map_errno_v1(errno);
+    int e = errno;
+    fs_slot_release(fs, s);
+    if (n < 0) return map_errno_v1(e);
     *out_read = (size_t)n;
     return SLIME_IO_OK;
 }
@@ -313,14 +335,19 @@ slime_io_err_t slime_io_v1_fs_file_write(
     if (!fs || !out_written || (len > 0 && !data)) return SLIME_IO_ERR_INVALID_INPUT;
     pthread_mutex_lock(&fs->mu);
     fs_slot_t *s = lookup_slot_locked(fs, handle);
-    int fd = s ? s->fd : -1;
-    uint32_t mode = s ? s->mode : 0;
+    if (!s) { pthread_mutex_unlock(&fs->mu); return SLIME_IO_ERR_STALE_HANDLE; }
+    if (!(s->mode & (SLIME_FS_OPEN_WRITE | SLIME_FS_OPEN_APPEND))) {
+        pthread_mutex_unlock(&fs->mu);
+        return SLIME_IO_ERR_PERMISSION_DENIED;
+    }
+    int fd = s->fd;
+    s->in_flight++;
     pthread_mutex_unlock(&fs->mu);
-    if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
-    if (!(mode & (SLIME_FS_OPEN_WRITE | SLIME_FS_OPEN_APPEND))) return SLIME_IO_ERR_PERMISSION_DENIED;
     ssize_t n;
     do { n = write(fd, data, len); } while (n < 0 && errno == EINTR);
-    if (n < 0) return map_errno_v1(errno);
+    int e = errno;
+    fs_slot_release(fs, s);
+    if (n < 0) return map_errno_v1(e);
     *out_written = (size_t)n;
     return SLIME_IO_OK;
 }
@@ -366,10 +393,14 @@ slime_io_err_t slime_io_v1_fs_file_sync(slime_io_v1_fs_t *fs, uint64_t handle) {
     if (!fs) return SLIME_IO_ERR_INVALID_INPUT;
     pthread_mutex_lock(&fs->mu);
     fs_slot_t *s = lookup_slot_locked(fs, handle);
-    int fd = s ? s->fd : -1;
+    if (!s) { pthread_mutex_unlock(&fs->mu); return SLIME_IO_ERR_STALE_HANDLE; }
+    int fd = s->fd;
+    s->in_flight++;
     pthread_mutex_unlock(&fs->mu);
-    if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
-    return (fsync(fd) == 0) ? SLIME_IO_OK : map_errno_v1(errno);
+    int rc = fsync(fd);
+    int e = errno;
+    fs_slot_release(fs, s);
+    return (rc == 0) ? SLIME_IO_OK : map_errno_v1(e);
 }
 
 slime_io_err_t slime_io_v1_fs_rename(slime_io_v1_fs_t *fs, const char *from_rel, const char *to_rel) {
@@ -404,8 +435,14 @@ slime_io_err_t slime_io_v1_fs_file_close(slime_io_v1_fs_t *fs, uint64_t handle) 
         return SLIME_IO_ERR_STALE_HANDLE;
     }
     int fd = s->fd;
-    s->fd = -1;
     s->used = 0;
+    s->closing = 1;
+    if (s->in_flight > 0) {
+        pthread_mutex_unlock(&fs->mu);
+        return SLIME_IO_OK;
+    }
+    s->fd = -1;
+    s->closing = 0;
     if (s->gen == UINT32_MAX) s->exhausted = 1;
     else s->gen++;
     fs->live--;

@@ -280,7 +280,7 @@ impl<'a> Scan<'a> {
                 }
                 self.block(body, &inner_prov);
             }
-            HirExprKind::Block(b) | HirExprKind::Loop(b) => self.block(b, provided),
+            HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => self.block(b, provided),
             HirExprKind::If {
                 cond,
                 then_branch,
@@ -323,7 +323,8 @@ impl<'a> Scan<'a> {
             | HirExprKind::TypeApply { expr: e, .. }
             | HirExprKind::Closure { body: e, .. }
             | HirExprKind::Return(Some(e))
-            | HirExprKind::Break(Some(e)) => self.expr(e, provided),
+            | HirExprKind::Break { value: Some(e), .. }
+            | HirExprKind::Yield(e) => self.expr(e, provided),
             HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
                 for e in es {
                     self.expr(e, provided);

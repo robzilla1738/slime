@@ -25,14 +25,14 @@ pub(crate) fn collect_expr_view_origins(
                 temps.push(expr.span);
             }
         }
-        HirExprKind::Loop(body) => {
+        HirExprKind::Loop { label, body } => {
             let mut values = Vec::new();
-            for_each_loop_break_block(body, &mut |value| values.push(value));
+            for_each_loop_break_block_for(body, label.as_deref(), &mut |value| values.push(value));
             for value in values {
                 collect_expr_view_origins(hir, value, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
             }
         }
-        HirExprKind::Break(Some(value)) => {
+        HirExprKind::Break { value: Some(value), .. } => {
             collect_expr_view_origins(hir, value, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
         }
         HirExprKind::Path {
@@ -395,7 +395,7 @@ pub(crate) struct Loan {
 
 pub(crate) fn may_repeat(expr: &HirExpr) -> bool {
     matches!(expr.kind,
-        HirExprKind::Loop(_) | HirExprKind::While { .. } | HirExprKind::For { .. }
+        HirExprKind::Loop { .. } | HirExprKind::While { .. } | HirExprKind::For { .. }
         | HirExprKind::ComptimeFor { .. } | HirExprKind::Closure { .. }
     )
 }
@@ -784,14 +784,14 @@ impl<'a> LoanAnalyzer<'a> {
                     self.collect_expr_loans(rest, out, include_self_view);
                 }
             }
-            HirExprKind::Loop(body) => {
+            HirExprKind::Loop { label, body } => {
                 let mut values = Vec::new();
-                for_each_loop_break_block(body, &mut |value| values.push(value));
+                for_each_loop_break_block_for(body, label.as_deref(), &mut |value| values.push(value));
                 for value in values {
                     self.collect_expr_loans(value, out, include_self_view);
                 }
             }
-            HirExprKind::Break(Some(value)) => {
+            HirExprKind::Break { value: Some(value), .. } => {
                 self.collect_expr_loans(value, out, include_self_view);
             }
             HirExprKind::Index { base, index } => {

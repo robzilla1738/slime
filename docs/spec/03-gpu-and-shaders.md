@@ -346,3 +346,22 @@ Verify exact offsets with `slime inspect layout <file> --type <T>`. Individual S
 2. `slime-gpu` emits `naga::Module` IR and gates every shader through `naga::valid::Validator` before writing WGSL, SPIR-V, MSL, and HLSL.
 3. **`slime-vm` `@gpu` oracle (`slime test <file|pkg> --gpu-oracle`):** Executes `@gpu(vertex|fragment|compute)` entry points across workgroup grids inside `slime-vm` using deterministic access epochs to catch `@workgroup_var` and `@storage(read_write)` data races, cross-checking Metal/WebGPU/Vulkan readbacks within declared ULP tolerances.
 4. Shaders run under the **Presentation** determinism profile. Any GPU readback fed back into `@step` state must be recorded as an input on `Tape<I>`.
+
+---
+
+## 7. Typed Compute Graph & MIR-to-GPU Lowering (v0.1.0 / G01)
+
+Explicit Slime pipeline compositions lower to a versioned compute graph (`slime_mir::graph::ComputeGraph`) through `slime_lower::compute_graph`:
+
+- **Operators:** `Map`, `Zip`, `Filter` (stable compaction via exclusive prefix scan), `PrefixScan` (inclusive/exclusive, built-in or custom pure callback), `Reduce`, `Scatter` (`ErrorOnDuplicate`, `KeepFirst`, `KeepLast`, `Sum`, `Min`, `Max`), and `RenderConsumer`.
+- **Per-node contracts:** `shape`, `layout`, `access` (buffer id, version, optional projected SoA column), `numeric` (`FloatContract`, `RoundingMode`, `OverflowPolicy`, `allow_emulated_64`, `require_native_64`), `ordering`, `traps`, `purity`, and `lifetime`.
+- **Validation before device selection:** `validate_compute_graph` and `select_device` run transitive callback purity closure first (including callbacks attributed to other packages via `fn_packages`), rejecting hidden effects (`E_GRAPH_EFFECT`), intra-step cycles without a `StepBoundary` (`E_GRAPH_CYCLE`), unordered races (`E_GRAPH_RACE`), intra-node mutable aliases (`E_GRAPH_ALIAS`), unsupported numeric policies (`E_GRAPH_NUMERIC`), shape mismatches (`E_GRAPH_SHAPE`), capacity overflows (`E_GRAPH_CAPACITY`), and escaping transient buffers (`E_GRAPH_LIFETIME`) with source spans before any device is considered.
+- **Deterministic scalar executor:** `slime_vm::compute_graph::execute_compute_graph` executes validated graphs in topological order per step, chunking oversized inputs across `max_chunk_elements`, crossing `StepBoundary` carries, propagating traps, and rasterizing `RenderConsumer` outputs.
+
+Normal Slime functions lower from typed CFG MIR (`slime_mir::Module`) through `slime_lower::gpu_from_mir::lower_mir_fn_to_gpu`:
+
+- **Supported constructs:** structs, tagged enums (`{ tag: u32, variant_payloads... }`), `match`, monomorphized generics, compile-time-known closures (specialized per call site), fixed arrays, loops (arbitrary CFG lowered to structured `loop` dispatcher), mutable `self` borrows, and all numeric types.
+- **64-bit software emulation:** On targets lacking hardware 64-bit support (`GpuTargetProfile::portable_emulated_64`), `i64`, `u64`, and IEEE-754 binary64 `f64` lower to `vec2<u32>` (`x = lo`, `y = hi`) backed by pure 32-bit helpers emitted into `GpuModule` (preserving IEEE-754 subnormals, signed zeroes, single-rounded `u64_to_f32`, exponent-scaled `f64_sqrt`, and trap-free saturating `f64_to_i64`/`f64_to_u64` on `NaN`/out-of-range under the Presentation profile).
+- **Check-time refusal:** Unsupported ops, capabilities, host I/O, heap allocation, recursion, or missing chip features fail at check time with `line`, `column`, and `missing_feature` (for example `host_io`, `heap_allocation`, `native_i64`, `native_f64`, `recursion`).
+- **Build invariant:** Every kernel accepted by the check compiles through Naga to WGSL, SPIR-V, MSL, and HLSL.
+- **Cross-stage note:** Single-file compilation via `compile_pipeline_from_source` produces a `CompiledPipeline` containing both a validated `ComputeGraph` and a `CompiledGpuBundle`. Multi-vendor physical GPU validation (beyond Apple Metal) remains tracked separately.

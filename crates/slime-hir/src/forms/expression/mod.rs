@@ -278,6 +278,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             ExprKind::For {
+                label,
                 binders,
                 iter,
                 body,
@@ -291,12 +292,13 @@ impl<'a> LowerCtx<'a> {
                 let h_body = self.lower_block(body);
                 self.pop_scope();
                 HirExprKind::For {
+                    label: label.as_ref().map(|l| l.name.clone()),
                     binders: h_binders,
                     iter: h_iter,
                     body: h_body,
                 }
             }
-            ExprKind::While { pattern: Some(pat), cond, body } => {
+            ExprKind::While { label, pattern: Some(pat), cond, body } => {
                 // Re-evaluate the scrutinee on every iteration. Bindings live
                 // only in the success arm, including on continue and break.
                 let span = expr.span;
@@ -312,12 +314,17 @@ impl<'a> LowerCtx<'a> {
                     HirMatchArm {
                         pattern: HirPattern { id: self.alloc_hir_id(), kind: HirPatternKind::Wildcard, span },
                         guard: None,
-                        body: HirExpr { id: self.alloc_hir_id(), kind: HirExprKind::Break(None), span },
+                        body: HirExpr {
+                            id: self.alloc_hir_id(),
+                            kind: HirExprKind::Break { label: None, value: None },
+                            span,
+                        },
                         span,
                     },
                 ];
                 let tail = HirExpr { id: self.alloc_hir_id(), kind: HirExprKind::Match { scrutinee, arms }, span };
                 HirExprKind::While {
+                    label: label.as_ref().map(|l| l.name.clone()),
                     cond: Box::new(HirExpr {
                         id: self.alloc_hir_id(),
                         kind: HirExprKind::Literal(slime_syntax::ast::Literal::Bool(true)), span,
@@ -325,15 +332,23 @@ impl<'a> LowerCtx<'a> {
                     body: HirBlock { id: self.alloc_hir_id(), stmts: Vec::new(), tail: Some(Box::new(tail)), span },
                 }
             }
-            ExprKind::While { pattern: None, cond, body } => HirExprKind::While {
+            ExprKind::While { label, pattern: None, cond, body } => HirExprKind::While {
+                label: label.as_ref().map(|l| l.name.clone()),
                 cond: Box::new(self.lower_expr(cond)),
                 body: self.lower_block(body),
             },
-            ExprKind::Loop { body } => HirExprKind::Loop(self.lower_block(body)),
-            ExprKind::Break { value } => {
-                HirExprKind::Break(value.as_ref().map(|v| Box::new(self.lower_expr(v))))
-            }
-            ExprKind::Continue => HirExprKind::Continue,
+            ExprKind::Loop { label, body } => HirExprKind::Loop {
+                label: label.as_ref().map(|l| l.name.clone()),
+                body: self.lower_block(body),
+            },
+            ExprKind::Break { label, value } => HirExprKind::Break {
+                label: label.as_ref().map(|l| l.name.clone()),
+                value: value.as_ref().map(|v| Box::new(self.lower_expr(v))),
+            },
+            ExprKind::Continue { label } => HirExprKind::Continue {
+                label: label.as_ref().map(|l| l.name.clone()),
+            },
+            ExprKind::Yield { value } => HirExprKind::Yield(Box::new(self.lower_expr(value))),
             ExprKind::Return { value } => {
                 HirExprKind::Return(value.as_ref().map(|v| Box::new(self.lower_expr(v))))
             }

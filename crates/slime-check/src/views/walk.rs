@@ -4,7 +4,7 @@ impl<'a> LoanAnalyzer<'a> {
     pub(crate) fn collect_inner(&mut self, expr: &HirExpr) {
         match &expr.kind {
             HirExprKind::Block(b)
-            | HirExprKind::Loop(b)
+            | HirExprKind::Loop { body: b, .. }
             | HirExprKind::ComptimeFor { body: b, .. } => {
                 self.collect_block(b);
             }
@@ -27,7 +27,7 @@ impl<'a> LoanAnalyzer<'a> {
                 self.branch_depth -= 1;
                 self.finish_branch(expr.id);
             }
-            HirExprKind::While { cond, body } => {
+            HirExprKind::While { cond, body, .. } => {
                 self.collect_expr(cond);
                 self.collect_block(body);
             }
@@ -221,7 +221,8 @@ impl<'a> LoanAnalyzer<'a> {
             | HirExprKind::FieldProject { base: e, .. }
             | HirExprKind::TypeApply { expr: e, .. }
             | HirExprKind::Return(Some(e))
-            | HirExprKind::Break(Some(e)) => self.collect_expr(e),
+            | HirExprKind::Break { value: Some(e), .. }
+            | HirExprKind::Yield(e) => self.collect_expr(e),
             HirExprKind::Index { base, index } => {
                 self.collect_expr(base);
                 self.collect_expr(index);
@@ -279,7 +280,7 @@ impl<'a> LoanAnalyzer<'a> {
                 }
             }
             HirExprKind::Literal(_) | HirExprKind::Path { .. } | HirExprKind::Return(None)
-            | HirExprKind::Break(None) | HirExprKind::Continue | HirExprKind::Error => {}
+            | HirExprKind::Break { value: None, .. } | HirExprKind::Continue { .. } | HirExprKind::Error => {}
         }
     }
 
@@ -634,7 +635,7 @@ impl<'a> LoanAnalyzer<'a> {
                 *live = joined;
                 self.walk_expr(scrutinee, live, emit);
             }
-            HirExprKind::Loop(body) => {
+            HirExprKind::Loop { body, .. } => {
                 let mut loop_live = live.clone();
                 loop {
                     let prev = loop_live.clone();
@@ -649,7 +650,7 @@ impl<'a> LoanAnalyzer<'a> {
                 }
                 *live = loop_live;
             }
-            HirExprKind::While { cond, body } => {
+            HirExprKind::While { cond, body, .. } => {
                 let mut loop_live = live.clone();
                 loop {
                     let prev = loop_live.clone();
@@ -734,7 +735,8 @@ impl<'a> LoanAnalyzer<'a> {
             | HirExprKind::TypeApply { expr: e, .. }
             | HirExprKind::Closure { body: e, .. }
             | HirExprKind::Return(Some(e))
-            | HirExprKind::Break(Some(e)) => self.walk_expr(e, live, emit),
+            | HirExprKind::Break { value: Some(e), .. }
+            | HirExprKind::Yield(e) => self.walk_expr(e, live, emit),
             HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
                 for e in es.iter().rev() {
                     self.walk_expr(e, live, emit);
@@ -789,7 +791,7 @@ impl<'a> LoanAnalyzer<'a> {
             }
             HirExprKind::FieldProject { base, .. } => self.walk_expr(base, live, emit),
             HirExprKind::Literal(_) | HirExprKind::Path { .. } | HirExprKind::Return(None)
-            | HirExprKind::Break(None) | HirExprKind::Continue | HirExprKind::Error => {}
+            | HirExprKind::Break { value: None, .. } | HirExprKind::Continue { .. } | HirExprKind::Error => {}
         }
     }
 }

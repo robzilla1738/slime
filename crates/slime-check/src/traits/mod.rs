@@ -64,13 +64,14 @@ pub(crate) fn subst_trait_self_ty(ty: &Ty, trait_id: DefId, replacement: &Ty) ->
         Ty::Chan(v) => Ty::Chan(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Lock(v) => Ty::Lock(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Iter(v) => Ty::Iter(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
-        Ty::Closure { kind, params, ret } => Ty::Closure {
+        Ty::Closure { kind, params, ret, needs } => Ty::Closure {
             kind: *kind,
             params: params
                 .iter()
                 .map(|(m, t)| (*m, subst_trait_self_ty(t, trait_id, replacement)))
                 .collect(),
             ret: Box::new(subst_trait_self_ty(ret, trait_id, replacement)),
+            needs: needs.clone(),
         },
         Ty::Set(inner) => Ty::Set(Box::new(subst_trait_self_ty(inner, trait_id, replacement))),
         Ty::Fn { params, ret, needs } => Ty::Fn {

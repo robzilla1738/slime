@@ -622,9 +622,10 @@ fn walk_expr(
         | GpuExpr::Swizzle { base, .. }
         | GpuExpr::Unary { expr: base, .. }
         | GpuExpr::Located { expr: base, .. }
-        | GpuExpr::Cast { expr: base, .. } => {
+        | GpuExpr::Cast { expr: base, .. }
+        | GpuExpr::Bitcast { expr: base, .. } => {
             walk_expr(module, fid, func, base, loop_trip, mult, acc, visited, local_types, depth);
-            if matches!(expr, GpuExpr::Unary { .. } | GpuExpr::Cast { .. }) {
+            if matches!(expr, GpuExpr::Unary { .. } | GpuExpr::Cast { .. } | GpuExpr::Bitcast { .. }) {
                 acc.arith_ops = acc.arith_ops.saturating_add(mult);
             }
         }

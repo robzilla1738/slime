@@ -3,6 +3,13 @@
 use crate::forms::prelude::*;
 use super::apply_where_clause_resolved;
 
+struct ImplTraitBound {
+    def_id: Option<DefId>,
+    name: String,
+    fn_sig: Option<HirType>,
+    span: Span,
+}
+
 impl<'a> LowerCtx<'a> {
     pub(crate) fn def_attrs(&self, id: DefId) -> ValidatedAttrs {
         self.defs
@@ -27,7 +34,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn impl_trait_bounds(&self, ty: &TypeExpr) -> Option<Vec<(Option<DefId>, String, Span)>> {
+    fn impl_trait_bounds(&mut self, ty: &TypeExpr) -> Option<Vec<ImplTraitBound>> {
         let TypeKind::Path(p) = &ty.kind else {
             return None;
         };
@@ -40,12 +47,30 @@ impl<'a> LowerCtx<'a> {
                 if let TypeKind::Path(bp) = &bt.kind {
                     let (bname, bid) = self.resolve_trait_bound_path(bp);
                     if let Some(name) = bname {
-                        out.push((bid, name, bt.span));
+                        let fn_sig = self.lower_closure_bound_sig(bp, &name);
+                        out.push(ImplTraitBound {
+                            def_id: bid,
+                            name,
+                            fn_sig,
+                            span: bt.span,
+                        });
                     }
                 }
             }
         }
         Some(out)
+    }
+
+    pub(super) fn lower_closure_bound_sig(&mut self, path: &Path, name: &str) -> Option<HirType> {
+        if !matches!(name, "Fn" | "FnMut" | "FnOnce") || path.segments.len() != 1 {
+            return None;
+        }
+        match path.segments[0].generics.as_slice() {
+            [GenericArg::Type(inner)] if matches!(inner.kind, TypeKind::Fn { .. }) => {
+                Some(self.lower_type(inner))
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn lower_generic_params(
@@ -63,10 +88,14 @@ impl<'a> LowerCtx<'a> {
                 } => {
                     let mut bound_names = Vec::new();
                     let mut bound_ids = Vec::new();
+                    let mut fn_bounds = Vec::new();
                     for b in bounds {
                         if let TypeKind::Path(p) = &b.kind {
                             let (bname, bid) = self.resolve_trait_bound_path(p);
                             if let Some(n) = bname {
+                                if let Some(sig) = self.lower_closure_bound_sig(p, &n) {
+                                    fn_bounds.push((n.clone(), sig));
+                                }
                                 bound_names.push(n);
                                 bound_ids.push(bid);
                             }
@@ -79,6 +108,7 @@ impl<'a> LowerCtx<'a> {
                         name: name.name.clone(),
                         bounds: bound_names,
                         bound_ids,
+                        fn_bounds,
                         is_const: false,
                         const_ty: None,
                         default_ty,
@@ -136,6 +166,7 @@ impl<'a> LowerCtx<'a> {
                         name: name.name.clone(),
                         bounds: Vec::new(),
                         bound_ids: Vec::new(),
+                        fn_bounds: Vec::new(),
                         is_const: true,
                         const_ty: Some(Box::new(lowered_ty)),
                         default_ty: None,
@@ -211,7 +242,11 @@ impl<'a> LowerCtx<'a> {
                         let name = format!("__impl_{idx}");
                         let mut bounds = Vec::with_capacity(impl_bounds.len());
                         let mut bound_ids = Vec::with_capacity(impl_bounds.len());
-                        for (bid, bname, _) in impl_bounds {
+                        let mut fn_bounds = Vec::new();
+                        for ImplTraitBound { def_id: bid, name: bname, fn_sig, .. } in impl_bounds {
+                            if let Some(sig) = fn_sig {
+                                fn_bounds.push((bname.clone(), sig));
+                            }
                             bounds.push(bname);
                             bound_ids.push(bid);
                         }
@@ -220,6 +255,7 @@ impl<'a> LowerCtx<'a> {
                             name: name.clone(),
                             bounds,
                             bound_ids,
+                            fn_bounds,
                             is_const: false,
                             const_ty: None,
                             default_ty: None,
@@ -285,6 +321,10 @@ impl<'a> LowerCtx<'a> {
         let (ret, opaque_ret_bounds) = match f.ret.as_ref() {
             Some(t) => {
                 if let Some(bounds) = self.impl_trait_bounds(t) {
+                    let bounds = bounds
+                        .into_iter()
+                        .map(|b| (b.def_id, b.name, b.span))
+                        .collect();
                     (
                         Some(HirType {
                             id: self.alloc_hir_id(),

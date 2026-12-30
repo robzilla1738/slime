@@ -588,6 +588,12 @@ pub enum GpuMathFn {
     Fwidth,
     /// `fma(a, b, c)` (componentwise fused multiply-add).
     Fma,
+    /// `countOneBits(x)` (integer population count).
+    CountOnes,
+    /// `countLeadingZeros(x)` (leading zero bits).
+    LeadingZeros,
+    /// `countTrailingZeros(x)` (trailing zero bits).
+    TrailingZeros,
 }
 
 /// Pure GPU expression tree node.
@@ -731,6 +737,13 @@ pub enum GpuExpr {
     },
     /// Explicit scalar (or component-wise vector) conversion cast.
     Cast {
+        /// Source expression.
+        expr: Box<GpuExpr>,
+        /// Target scalar type.
+        to: GpuScalar,
+    },
+    /// Bit-preserving reinterpretation (`bitcast<T>(expr)`) between 32-bit scalars/vectors.
+    Bitcast {
         /// Source expression.
         expr: Box<GpuExpr>,
         /// Target scalar type.
