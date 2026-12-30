@@ -399,3 +399,164 @@ pub fn invalid_slime_fmt_specs_flagged(v: i32, f: f64) -> String {
     assert!(by_name["byte_to_owned_flagged"].diag_codes.contains(&"M_TO_OWNED".to_owned()));
     assert!(by_name["invalid_slime_fmt_specs_flagged"].diag_codes.contains(&"M_FORMAT_SPEC".to_owned()));
 }
+
+#[test]
+fn wave2_round2_review_fixes_all_5_defects() {
+    // 1. Value-returning if-let chain (both i32 and non-Default struct) + 2. M_MACRO_ARGS escaping + 6. `{`/`}` fill char.
+    let rust = r#"
+pub struct NoDef {
+    pub x: i32,
+}
+
+pub fn let_chain_expr_val(a: bool, opt: Option<i32>, b: bool) -> i32 {
+    if a && let Some(v) = opt && b {
+        v + 10
+    } else if a {
+        5
+    } else {
+        1
+    }
+}
+
+pub fn let_chain_struct_val(opt: Option<i32>, b: bool) -> NoDef {
+    if b && let Some(v) = opt {
+        NoDef { x: v }
+    } else {
+        NoDef { x: -1 }
+    }
+}
+
+fn macro_args_escaped(x: i32) {
+    println!(unknown_ident, "hi {x}");
+}
+"#;
+    let m = translate_source(rust, "src/r2_fixes.rs", &MigrateOptions::default()).expect("translate");
+    assert!(
+        m.diagnostics.iter().any(|d| d.code == "M_MACRO_ARGS"),
+        "M_MACRO_ARGS must stay flagged:\n{:?}",
+        m.diagnostics
+    );
+    let fm = translate_source(
+        "pub fn brace_fill_spec_flagged(v: i32) -> String { format!(\"{v:{>8} {v:}>8}\") }\n",
+        "src/fmt_brace.rs",
+        &MigrateOptions::default(),
+    )
+    .expect("translate fmt");
+    assert!(
+        fm.diagnostics.iter().any(|d| d.code == "M_FORMAT_SPEC"),
+        "`{{`/`}}` fill chars must stay flagged M_FORMAT_SPEC"
+    );
+
+    let root = temp_dir("r2_fixes");
+    let fp = root.join("r2.slime");
+    fs::write(
+        &fp,
+        format!(
+            "{}\nfn main() {{\n    println(\"{{let_chain_expr_val(true, Some(7i32), true)}}\")\n    println(\"{{let_chain_expr_val(true, Some(7i32), false)}}\")\n    println(\"{{let_chain_expr_val(true, None, true)}}\")\n    println(\"{{let_chain_expr_val(false, Some(7i32), true)}}\")\n    println(\"{{let_chain_struct_val(Some(9i32), true).x}}\")\n    println(\"{{let_chain_struct_val(Some(9i32), false).x}}\")\n}}\n",
+            m.slime_source
+        ),
+    )
+    .expect("write r2.slime");
+    let chk = Command::new(slime_bin()).args(["check", "--json"]).arg(&fp).output().expect("slime check");
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        !chk_out.contains("\"E01"),
+        "expected zero E01xx (M_MACRO_ARGS escaping):\n{chk_out}\nsrc:\n{}",
+        m.slime_source
+    );
+    let run = Command::new(slime_bin()).args(["run"]).arg(&fp).output().expect("slime run");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success()
+            && stdout.lines().collect::<Vec<_>>() == vec!["17", "5", "5", "1", "9", "-1"],
+        "unexpected value-returning let-chain output:\nstatus={}\nstdout={stdout}\nstderr={}\nsrc:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stderr),
+        m.slime_source
+    );
+
+    // 3. Relative module shim preference (`src/a/foo.rs` over `src/foo.rs`) + external dep not hijacked.
+    let rel_app = root.join("rel_app");
+    let rel_dep = root.join("foo");
+    let rel_out = root.join("rel_out");
+    fs::create_dir_all(rel_dep.join("src")).expect("mkdir");
+    fs::create_dir_all(rel_app.join("src/a/foo")).expect("mkdir");
+    fs::write(rel_dep.join("Cargo.toml"), "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n").expect("w");
+    fs::write(rel_dep.join("src/lib.rs"), "pub mod bar { pub fn z() -> i32 { 3 } }\n").expect("w");
+    fs::write(
+        rel_app.join("Cargo.toml"),
+        "[package]\nname = \"rel_app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfoo = { path = \"../foo\" }\n",
+    )
+    .expect("w");
+    fs::write(rel_app.join("src/lib.rs"), "pub mod a;\npub mod top { pub fn t() -> i32 { 1 } }\n").expect("w");
+    fs::write(rel_app.join("src/a/mod.rs"), "pub mod foo;\nuse foo as local_foo;\npub fn v() -> i32 { local_foo::x() }\n").expect("w");
+    fs::write(rel_app.join("src/a/foo/mod.rs"), "pub fn x() -> i32 { 42 }\n").expect("w");
+    let _ = translate_crate(&rel_app, &rel_out, &MigrateOptions::default()).expect("translate rel_app");
+    let a_mod = fs::read_to_string(rel_out.join("src/a/mod.slime")).expect("a/mod.slime");
+    assert!(
+        a_mod.contains("mod local_foo {\n    pub use crate.a.foo.*\n}"),
+        "relative module shim must resolve to crate.a.foo:\n{a_mod}"
+    );
+    // Root file with dep `foo` and `use foo::bar;` must NOT hijack dep `foo` into a local module shim.
+    let hijack_app = root.join("hijack_app");
+    let hijack_out = root.join("hijack_out");
+    fs::create_dir_all(hijack_app.join("src")).expect("mkdir");
+    fs::write(
+        hijack_app.join("Cargo.toml"),
+        "[package]\nname = \"hijack_app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfoo = { path = \"../foo\" }\n",
+    )
+    .expect("w");
+    fs::write(hijack_app.join("src/lib.rs"), "pub mod bar { pub fn k() -> i32 { 1 } }\nuse foo::bar;\npub fn g() -> i32 { bar::z() }\n").expect("w");
+    let _ = translate_crate(&hijack_app, &hijack_out, &MigrateOptions::default()).expect("translate hijack");
+    let h_lib = fs::read_to_string(hijack_out.join("src/lib.slime")).expect("h lib");
+    assert!(
+        !h_lib.contains("pub use crate.foo.bar.*") && h_lib.contains("use foo.bar\n"),
+        "external dep import must not be hijacked as local module shim:\n{h_lib}"
+    );
+
+    // 4. Cycle-break visibility preservation + exact AST ref closure + 5. exact comment accounting.
+    let cyc_app = root.join("cyc_app");
+    let cyc_out = root.join("cyc_out");
+    fs::create_dir_all(cyc_app.join("src")).expect("mkdir");
+    fs::write(cyc_app.join("Cargo.toml"), "[package]\nname = \"cyc_app\"\nversion = \"0.1.0\"\n").expect("w");
+    fs::write(
+        cyc_app.join("src/lib.rs"),
+        "//! Root doc.\nmod sub;\n\n// comment on Item\npub struct Item {\n    pub helper: i32,\n}\n\n// comment on unrelated helper\nfn helper() -> i32 { 99 }\n\n// comment on priv_inner\nmod priv_inner {\n    pub const K: i32 = 5;\n}\n\n// comment on priv_fn\nfn priv_fn() -> i32 { 7 }\n",
+    )
+    .expect("w");
+    fs::write(
+        cyc_app.join("src/sub.rs"),
+        "use crate::Item;\nuse crate::priv_inner;\nuse crate::priv_fn;\npub fn f(it: Item) -> i32 { it.helper + priv_inner::K + priv_fn() }\n",
+    )
+    .expect("w");
+    let cyc_rep = translate_crate(&cyc_app, &cyc_out, &MigrateOptions::default()).expect("translate cyc");
+    let cyc_lib = fs::read_to_string(cyc_out.join("src/lib.slime")).expect("cyc lib");
+    let cyc_root = fs::read_to_string(cyc_out.join("src/_crate_root.slime")).expect("cyc root");
+    assert!(
+        cyc_lib.contains("mod priv_inner {\n    pub use crate._crate_root.priv_inner.*\n}")
+            && !cyc_lib.contains("pub mod priv_inner"),
+        "private extracted mod must stay private:\n{cyc_lib}"
+    );
+    assert!(
+        cyc_lib.contains("pub use _crate_root.{Item}")
+            && cyc_lib.contains("use _crate_root.{priv_fn}")
+            && !cyc_lib.contains("pub use _crate_root.{Item, priv_fn}")
+            && !cyc_root.contains("fn helper")
+            && cyc_lib.contains("fn helper()"),
+        "private extracted fn must stay private and unrelated field-named fn `helper` must stay in lib.slime:\nlib:\n{cyc_lib}\nroot:\n{cyc_root}"
+    );
+    assert!(
+        cyc_root.contains("// comment on priv_inner")
+            && cyc_root.contains("// comment on priv_fn")
+            && cyc_root.contains("// comment on Item")
+            && cyc_lib.contains("// comment on unrelated helper"),
+        "comments must partition 1:1 between lib.slime and _crate_root.slime:\nlib:\n{cyc_lib}\nroot:\n{cyc_root}"
+    );
+    assert_eq!(
+        cyc_rep.comments_emitted, cyc_rep.comments_total,
+        "must preserve 100% of comments across extracted _crate_root (got {}/{})",
+        cyc_rep.comments_emitted, cyc_rep.comments_total
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

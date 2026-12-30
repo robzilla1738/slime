@@ -36,9 +36,16 @@ impl Emitter {
                     self.extra_root_reexports.join(", ")
                 ));
             }
-            for m in &self.extra_root_mods {
+            if !self.extra_root_priv_reexports.is_empty() {
                 self.out.push_str(&format!(
-                    "pub mod {m} {{\n    pub use crate._crate_root.{m}.*\n}}\n"
+                    "use _crate_root.{{{}}}\n",
+                    self.extra_root_priv_reexports.join(", ")
+                ));
+            }
+            for (is_pub, m) in &self.extra_root_mods {
+                let kw = if *is_pub { "pub mod" } else { "mod" };
+                self.out.push_str(&format!(
+                    "{kw} {m} {{\n    pub use crate._crate_root.{m}.*\n}}\n"
                 ));
             }
             self.out.push('\n');
@@ -61,7 +68,11 @@ impl Emitter {
                     continue;
                 }
                 let line = item_start_line(item);
-                let _ = self.comments.take_before(line, false);
+                if idx > 0 {
+                    self.flush_comments_before(line, false);
+                } else {
+                    let _ = self.comments.take_before(line, false);
+                }
                 self.emit_item(item);
                 continue;
             }
@@ -322,11 +333,20 @@ impl Emitter {
                 format!("{}.{rem}", segs.join("."))
             }
         } else {
+            let first = raw_path.split('.').next().unwrap_or(raw_path);
             let cur = self.module_path.split_once("::").map_or("", |(_, tail)| tail);
-            if cur.is_empty() || self.known_modules.contains(raw_path) {
+            if cur.is_empty() {
+                if self.dep_names.contains(first) {
+                    return None;
+                }
                 raw_path.to_owned()
             } else {
-                format!("{}.{raw_path}", cur.replace("::", "."))
+                let rel = format!("{}.{raw_path}", cur.replace("::", "."));
+                if self.known_modules.contains(&rel) {
+                    rel
+                } else {
+                    return None;
+                }
             }
         };
         if !self.known_modules.contains(&resolved) {

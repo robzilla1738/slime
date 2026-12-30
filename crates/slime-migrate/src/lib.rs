@@ -354,6 +354,7 @@ fn translate_source_with_context(
         skip_root_items,
         extra_root_reexports,
         &[],
+        &[],
         false,
         &BTreeSet::new(),
         &BTreeSet::new(),
@@ -372,7 +373,8 @@ fn emit_parsed_file(
     crate_use_rewrites: &BTreeMap<String, String>,
     skip_root_items: &BTreeSet<usize>,
     extra_root_reexports: &[String],
-    extra_root_mods: &[String],
+    extra_root_priv_reexports: &[String],
+    extra_root_mods: &[(bool, String)],
     is_root_file: bool,
     known_modules: &BTreeSet<String>,
     dep_names: &BTreeSet<String>,
@@ -389,12 +391,14 @@ fn emit_parsed_file(
     emitter.skip_root_items = skip_root_items.clone();
     emitter.is_root_file = is_root_file;
     emitter.known_modules = known_modules.clone();
+    emitter.dep_names = dep_names.clone();
     emitter.file_local_names = collect_file_local_names(&file.items);
     emitter.implicit_dep_mods =
         collect_implicit_dep_mods(file, dep_names, &emitter.file_local_names);
     if !skip_root_items.is_empty() {
         emitter.extra_root_mod = true;
         emitter.extra_root_reexports = extra_root_reexports.to_vec();
+        emitter.extra_root_priv_reexports = extra_root_priv_reexports.to_vec();
         emitter.extra_root_mods = extra_root_mods.to_vec();
     }
     emitter.emit_file(file);
@@ -550,7 +554,7 @@ fn translate_crate_with_active(
 
     // Break `crate -> submod -> crate` cycles via direct re-export forwarding and root-item extraction.
     let cycle_plan = plan_cycle_breaks(&expanded_files, &crate_index, &final_name);
-    for m in &cycle_plan.extracted_mod_names {
+    for (_, m) in &cycle_plan.extracted_mod_names {
         known_modules.insert(format!("_crate_root.{m}"));
     }
     let dep_names: BTreeSet<String> = if opts.emit_slime_toml && depth < 3 {
@@ -611,6 +615,11 @@ fn translate_crate_with_active(
         } else {
             &[]
         };
+        let extra_priv_reexports = if is_lib_rs {
+            cycle_plan.extracted_priv_names.as_slice()
+        } else {
+            &[]
+        };
         let extra_mods = if is_lib_rs {
             cycle_plan.extracted_mod_names.as_slice()
         } else {
@@ -626,6 +635,7 @@ fn translate_crate_with_active(
             &cycle_plan.rewrites,
             skip_set,
             extra_reexports,
+            extra_priv_reexports,
             extra_mods,
             is_root_file,
             &known_modules,
@@ -800,7 +810,8 @@ struct CyclePlan {
     skip_lib_items: BTreeSet<usize>,
     empty_skip: BTreeSet<usize>,
     extracted_names: Vec<String>,
-    extracted_mod_names: Vec<String>,
+    extracted_priv_names: Vec<String>,
+    extracted_mod_names: Vec<(bool, String)>,
     extracted_module: Option<ExtractedRoot>,
 }
 
@@ -823,6 +834,7 @@ fn plan_cycle_breaks(
         skip_lib_items: BTreeSet::new(),
         empty_skip: BTreeSet::new(),
         extracted_names: Vec::new(),
+        extracted_priv_names: Vec::new(),
         extracted_mod_names: Vec::new(),
         extracted_module: None,
     };
@@ -925,7 +937,24 @@ fn plan_cycle_breaks(
         em.only_items = Some(plan.skip_lib_items.clone());
         em.out.push_str("//! Items extracted from crate root to break `crate -> mod -> crate` import cycles.\n\n");
         em.emit_file(lib_file);
-        let inline_extracted_mods: BTreeSet<String> = lib_file
+        let item_is_pub: BTreeMap<String, bool> = lib_file
+            .items
+            .iter()
+            .filter_map(|item| {
+                let (raw_nm, is_pub) = match item {
+                    syn::Item::Struct(s) => (s.ident.to_string(), matches!(s.vis, syn::Visibility::Public(_))),
+                    syn::Item::Enum(e) => (e.ident.to_string(), matches!(e.vis, syn::Visibility::Public(_))),
+                    syn::Item::Type(t) => (t.ident.to_string(), matches!(t.vis, syn::Visibility::Public(_))),
+                    syn::Item::Const(c) if c.ident != "_" => (c.ident.to_string(), matches!(c.vis, syn::Visibility::Public(_))),
+                    syn::Item::Fn(f) => (f.sig.ident.to_string(), matches!(f.vis, syn::Visibility::Public(_))),
+                    syn::Item::Trait(t) => (t.ident.to_string(), matches!(t.vis, syn::Visibility::Public(_))),
+                    syn::Item::Mod(m) if m.content.is_some() => (m.ident.to_string(), matches!(m.vis, syn::Visibility::Public(_))),
+                    _ => return None,
+                };
+                Some((crate::keywords::escape_ident(&raw_nm), is_pub))
+            })
+            .collect();
+        let inline_extracted_mods: BTreeMap<String, bool> = lib_file
             .items
             .iter()
             .enumerate()
@@ -935,7 +964,10 @@ fn plan_cycle_breaks(
             })
             .filter_map(|(_, item)| {
                 if let syn::Item::Mod(m) = item {
-                    Some(crate::keywords::escape_path_seg(&m.ident.to_string()))
+                    Some((
+                        crate::keywords::escape_path_seg(&m.ident.to_string()),
+                        matches!(m.vis, syn::Visibility::Public(_)),
+                    ))
                 } else {
                     None
                 }
@@ -945,13 +977,22 @@ fn plan_cycle_breaks(
             plan.rewrites.insert(nm.clone(), format!("crate._crate_root.{nm}"));
         }
         let emitted_comments = em.comments.emitted();
-        // Do not emit `pub use _crate_root.<mod>` for extracted inline modules; emit forwarding
-        // shim modules in `lib.slime` via `known_modules` / `crate_use_rewrites` instead.
-        plan.extracted_names = root_item_names
+        // Do not emit `use _crate_root.<mod>` for extracted inline modules; emit forwarding
+        // shim modules in `lib.slime` preserving the original module visibility.
+        for nm in root_item_names {
+            if inline_extracted_mods.contains_key(&nm) {
+                continue;
+            }
+            if item_is_pub.get(&nm).copied().unwrap_or(false) {
+                plan.extracted_names.push(nm);
+            } else {
+                plan.extracted_priv_names.push(nm);
+            }
+        }
+        plan.extracted_mod_names = inline_extracted_mods
             .into_iter()
-            .filter(|nm| !inline_extracted_mods.contains(nm))
+            .map(|(nm, is_pub)| (is_pub, nm))
             .collect();
-        plan.extracted_mod_names = inline_extracted_mods.into_iter().collect();
         plan.extracted_module = Some(ExtractedRoot {
             slime_source: em.out,
             functions: em.fn_records,
@@ -1166,21 +1207,78 @@ fn collect_file_local_names(items: &[syn::Item]) -> BTreeSet<String> {
 }
 
 fn collect_item_ident_tokens(item: &syn::Item) -> BTreeSet<String> {
-    use quote::ToTokens;
-    let mut out = BTreeSet::new();
-    fn walk(ts: proc_macro2::TokenStream, out: &mut BTreeSet<String>) {
-        for tt in ts {
-            match tt {
-                proc_macro2::TokenTree::Ident(id) => {
-                    out.insert(id.to_string());
+    use syn::visit::Visit;
+    struct ItemRefVisitor {
+        out: BTreeSet<String>,
+    }
+    impl<'a> Visit<'a> for ItemRefVisitor {
+        fn visit_path(&mut self, path: &'a syn::Path) {
+            if path.leading_colon.is_none() {
+                if let Some(first) = path.segments.first() {
+                    let s = first.ident.to_string();
+                    if !matches!(s.as_str(), "self" | "Self" | "crate" | "super") {
+                        self.out.insert(s);
+                    }
                 }
-                proc_macro2::TokenTree::Group(g) => walk(g.stream(), out),
-                _ => {}
+            }
+            syn::visit::visit_path(self, path);
+        }
+        fn visit_field(&mut self, f: &'a syn::Field) {
+            // Skip field name `ident`; only visit field type and attributes.
+            for attr in &f.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_type(&f.ty);
+        }
+        fn visit_field_value(&mut self, fv: &'a syn::FieldValue) {
+            // Skip field name `member`; only visit initializer expression.
+            self.visit_expr(&fv.expr);
+        }
+        fn visit_expr_field(&mut self, ef: &'a syn::ExprField) {
+            // Skip field name `member`; only visit base expression.
+            self.visit_expr(&ef.base);
+        }
+        fn visit_expr_method_call(&mut self, mc: &'a syn::ExprMethodCall) {
+            // Skip method name `method`; visit receiver, turbofish, and args.
+            self.visit_expr(&mc.receiver);
+            if let Some(tb) = &mc.turbofish {
+                self.visit_angle_bracketed_generic_arguments(tb);
+            }
+            for arg in &mc.args {
+                self.visit_expr(arg);
+            }
+        }
+        fn visit_pat_ident(&mut self, pi: &'a syn::PatIdent) {
+            // Skip local binding name; still visit any `@ subpat`.
+            if let Some((_, sub)) = &pi.subpat {
+                self.visit_pat(sub);
+            }
+        }
+        fn visit_macro(&mut self, mac: &'a syn::Macro) {
+            self.visit_path(&mac.path);
+            for tt in mac.tokens.clone() {
+                walk_macro_idents(tt, &mut self.out);
             }
         }
     }
-    walk(item.to_token_stream(), &mut out);
-    out
+    fn walk_macro_idents(tt: proc_macro2::TokenTree, out: &mut BTreeSet<String>) {
+        match tt {
+            proc_macro2::TokenTree::Ident(id) => {
+                out.insert(id.to_string());
+            }
+            proc_macro2::TokenTree::Group(g) => {
+                for inner in g.stream() {
+                    walk_macro_idents(inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut visitor = ItemRefVisitor {
+        out: BTreeSet::new(),
+    };
+    visitor.visit_item(item);
+    visitor.out
 }
 
 fn parse_local_path_deps(manifest: &str, crate_dir: &Path) -> Vec<(String, PathBuf)> {

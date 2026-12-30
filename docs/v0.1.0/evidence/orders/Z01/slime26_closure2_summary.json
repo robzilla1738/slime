@@ -2,7 +2,7 @@
   "crates": 26,
   "files_total": 1380,
   "rust_loc": 690312,
-  "slime_loc": 443127,
+  "slime_loc": 443122,
   "parse_errors": 0,
   "slime_parse_clean_files": 1360,
   "slime_parse_total_files": 1380,
@@ -59,7 +59,7 @@
       "files_total": 7,
       "parse_errors": 0,
       "rust_loc": 3578,
-      "slime_loc": 3021,
+      "slime_loc": 3022,
       "prod_fns_total": 119,
       "prod_fns_clean": 80,
       "clean_prod_pct": 67.23,
@@ -80,7 +80,7 @@
       "files_total": 115,
       "parse_errors": 0,
       "rust_loc": 58880,
-      "slime_loc": 35193,
+      "slime_loc": 35191,
       "prod_fns_total": 745,
       "prod_fns_clean": 415,
       "clean_prod_pct": 55.7,
@@ -92,7 +92,7 @@
       "uses_trusted": false,
       "obligations_count": 0,
       "slime_check_ok": false,
-      "slime_check_diag_count": 119
+      "slime_check_diag_count": 118
     },
     {
       "name": "slime-cli",
@@ -113,7 +113,7 @@
       "uses_trusted": false,
       "obligations_count": 0,
       "slime_check_ok": false,
-      "slime_check_diag_count": 437
+      "slime_check_diag_count": 434
     },
     {
       "name": "slime-cranelift",
@@ -155,7 +155,7 @@
       "uses_trusted": false,
       "obligations_count": 0,
       "slime_check_ok": false,
-      "slime_check_diag_count": 219
+      "slime_check_diag_count": 218
     },
     {
       "name": "slime-debug",
@@ -311,7 +311,7 @@
       "files_total": 99,
       "parse_errors": 0,
       "rust_loc": 52673,
-      "slime_loc": 35565,
+      "slime_loc": 35561,
       "prod_fns_total": 574,
       "prod_fns_clean": 398,
       "clean_prod_pct": 69.34,
@@ -323,7 +323,7 @@
       "uses_trusted": false,
       "obligations_count": 0,
       "slime_check_ok": false,
-      "slime_check_diag_count": 25
+      "slime_check_diag_count": 23
     },
     {
       "name": "slime-lower",
@@ -344,7 +344,7 @@
       "uses_trusted": false,
       "obligations_count": 0,
       "slime_check_ok": false,
-      "slime_check_diag_count": 177
+      "slime_check_diag_count": 176
     },
     {
       "name": "slime-lsp",
@@ -365,7 +365,7 @@
       "uses_trusted": false,
       "obligations_count": 0,
       "slime_check_ok": false,
-      "slime_check_diag_count": 227
+      "slime_check_diag_count": 226
     },
     {
       "name": "slime-math",
@@ -449,7 +449,7 @@
       "uses_trusted": false,
       "obligations_count": 0,
       "slime_check_ok": false,
-      "slime_check_diag_count": 180
+      "slime_check_diag_count": 179
     },
     {
       "name": "slime-replay",
@@ -596,7 +596,7 @@
       "uses_trusted": true,
       "obligations_count": 19,
       "slime_check_ok": false,
-      "slime_check_diag_count": 219
+      "slime_check_diag_count": 218
     }
   ]
 }

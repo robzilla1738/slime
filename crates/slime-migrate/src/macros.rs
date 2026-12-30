@@ -958,7 +958,10 @@ fn is_slime_fmt_spec(s: &str) -> bool {
     if let Some(after) = rest.strip_prefix(['<', '>', '^']) {
         align = rest.chars().next();
         rest = after;
-    } else if rest.len() >= 2 && matches!(rest.as_bytes()[1], b'<' | b'>' | b'^') {
+    } else if rest.len() >= 2
+        && !matches!(rest.as_bytes()[0], b'{' | b'}')
+        && matches!(rest.as_bytes()[1], b'<' | b'>' | b'^')
+    {
         align = Some(rest.as_bytes()[1] as char);
         rest = &rest[2..];
     }

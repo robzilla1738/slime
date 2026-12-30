@@ -1109,8 +1109,9 @@ impl Emitter {
                 if ei.else_branch.is_none() {
                     return self.render_nested_let_chain(&parts, &ei.then_branch, None);
                 }
-                let flag = self.fresh_let_chain_flag();
-                let then_chain = self.render_nested_let_chain(&parts, &ei.then_branch, Some(&flag));
+                let res = self.fresh_let_chain_flag();
+                let val_name = format!("{res}_v");
+                let then_chain = self.render_nested_let_chain(&parts, &ei.then_branch, Some(&res));
                 let saved_pending = std::mem::take(&mut self.pending_obligations);
                 let else_s = match &ei.else_branch {
                     Some((_, eb)) => match eb.as_ref() {
@@ -1123,7 +1124,7 @@ impl Emitter {
                 let leaked = std::mem::take(&mut self.pending_obligations);
                 self.pending_obligations = saved_pending;
                 self.pending_obligations.extend(leaked);
-                return format!("{{ let mut {flag} = false; {then_chain}; if !{flag} {else_s} }}");
+                return format!("{{ let mut {res} = None; {then_chain}; match {res} {{ Some({val_name}) => {val_name}, None => {else_s} }} }}");
             }
         }
         let cond = self.render_no_struct_cond(&ei.cond);
@@ -1171,7 +1172,7 @@ impl Emitter {
         let inner = if tail.is_empty() {
             let body = self.render_block_isolated(then_branch);
             match hit_flag {
-                Some(flag) => format!("{{ {flag} = true; {body} }}"),
+                Some(res) => format!("{{ {res} = Some({body}) }}"),
                 None => body,
             }
         } else {
@@ -1493,7 +1494,13 @@ impl Emitter {
                     return format!("{name}({})", formatted.text);
                 }
                 self.flag("M_MACRO_ARGS", line, format!("could not parse `{name}!` arguments"));
-                format!("{name}(\"/* {} */\")", sanitize_block_comment(&mac.tokens.to_string()))
+                format!(
+                    "{name}({})",
+                    escape_slime_plain_string(&format!(
+                        "/* {} */",
+                        sanitize_block_comment(&mac.tokens.to_string())
+                    ))
+                )
             }
             "vec" => {
                 let raw = mac.tokens.to_string();

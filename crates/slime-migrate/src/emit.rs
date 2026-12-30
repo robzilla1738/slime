@@ -84,12 +84,16 @@ pub struct Emitter {
     pub extra_root_mod: bool,
     /// Items re-exported from `_crate_root` when extracted from `lib.rs`.
     pub extra_root_reexports: Vec<String>,
-    /// Inline modules extracted into `_crate_root` (forwarded via `pub mod <m> { pub use crate._crate_root.<m>.* }`).
-    pub extra_root_mods: Vec<String>,
+    /// Private items re-exported from `_crate_root` when extracted from `lib.rs`.
+    pub extra_root_priv_reexports: Vec<String>,
+    /// Inline modules extracted into `_crate_root` as `(is_pub, name)`.
+    pub extra_root_mods: Vec<(bool, String)>,
     /// True when emitting the crate root file (`src/lib.rs` or `src/main.rs`).
     pub is_root_file: bool,
     /// Known module paths across the crate (dotted relative to crate root, e.g. `forms.cleanup`).
     pub known_modules: BTreeSet<String>,
+    /// External path dependency names declared in `Cargo.toml` (prevents hijacking dep `use` imports).
+    pub dep_names: BTreeSet<String>,
     /// Names declared locally at the top level of the active file (prevents module-shim shadowing).
     pub file_local_names: BTreeSet<String>,
     /// External path dependency names referenced via Rust-2018+ `dep::...` without `use dep::...`.
@@ -126,9 +130,11 @@ impl Emitter {
             in_unsafe: false,
             extra_root_mod: false,
             extra_root_reexports: Vec::new(),
+            extra_root_priv_reexports: Vec::new(),
             extra_root_mods: Vec::new(),
             is_root_file: false,
             known_modules: BTreeSet::new(),
+            dep_names: BTreeSet::new(),
             file_local_names: BTreeSet::new(),
             implicit_dep_mods: Vec::new(),
         }
