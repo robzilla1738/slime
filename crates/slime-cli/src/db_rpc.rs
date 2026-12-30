@@ -9,7 +9,9 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use crate::runtime_helper::{embeds, gunzip_bytes, hash_win32_compat};
+use slime_llvm::runtime_embeds::blobs;
+
+use crate::runtime_helper::{gunzip_bytes, hash_win32_compat};
 
 const DB_RPC_MAIN_C: &str = r#"
 #include <stdint.h>
@@ -284,9 +286,9 @@ impl Drop for DbRpcClient {
 }
 
 fn ensure_helper_binary() -> Result<PathBuf, String> {
-    let store_h = gunzip_bytes(embeds::SLIME_STORE_H_GZ);
-    let store_c_bytes = gunzip_bytes(embeds::SLIME_STORE_C_GZ);
-    let cap_db_bytes = gunzip_bytes(embeds::SLIME_CAP_DB_C_GZ);
+    let store_h = gunzip_bytes(blobs::SLIME_STORE_H_GZ);
+    let store_c_bytes = gunzip_bytes(blobs::SLIME_STORE_C_GZ);
+    let cap_db_bytes = gunzip_bytes(blobs::SLIME_CAP_DB_C_GZ);
     let mut h = blake3::Hasher::new();
     h.update(&store_h);
     h.update(&store_c_bytes);
