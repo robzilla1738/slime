@@ -19,8 +19,8 @@ What you'll end up with:
 | R2 bucket | `slime-games` | pictures and uploaded game files |
 | GitHub OAuth app | Slime Games | signing in |
 
-**Leave slimelang.org itself alone.** It is a different site, on GitHub Pages, deployed from
-`main`. This needs no change to its DNS records, its workflow or `main`.
+**Leave slimelang.org itself alone.** It runs on the Cloudflare Pages project `slimelang`,
+deployed from `main`. This needs no change to its DNS records, its workflow or `main`.
 
 ## 0. Try it on your own computer
 

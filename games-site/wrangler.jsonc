@@ -9,7 +9,7 @@
     { "pattern": "play.slimelang.org", "custom_domain": true }
   ],
   "vars": { "SITE_HOST": "games.slimelang.org", "PLAY_HOST": "play.slimelang.org", "ADMINS": "135086771" },
-  "d1_databases": [{ "binding": "DB", "database_name": "slime-games", "database_id": "FILL_IN" }],
+  "d1_databases": [{ "binding": "DB", "database_name": "slime-games", "database_id": "f138f586-785b-4bf2-999b-8c5dd9a59455" }],
   "r2_buckets": [{ "binding": "STORE", "bucket_name": "slime-games" }]
   // Secrets, set with `wrangler secret put`: GITHUB_ID, GITHUB_SECRET, SESSION_KEY
 }
