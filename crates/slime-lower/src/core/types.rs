@@ -544,7 +544,35 @@ impl<'a> MirLowerCtx<'a> {
                     }
                     _ => Type::Unit,
                 },
-                Resolution::Def(did) | Resolution::SelfType(Some(did)) => {
+                Resolution::SelfType(Some(did)) => {
+                    if let Some((tid, concrete)) = self
+                        .t10
+                        .trait_self_override
+                        .as_ref()
+                        .filter(|(tid, _)| *tid == *did)
+                        .cloned()
+                    {
+                        let _ = tid;
+                        return self.lower_checked_ty(&concrete);
+                    }
+                    if let Some(&sid) = self.struct_map.get(did) {
+                        Type::Struct(sid)
+                    } else if self.hir.structs.contains_key(did) || self.hir.enums.contains_key(did)
+                        || self.hir.type_aliases.contains_key(did) && !args.is_empty() {
+                        let resolved = slime_check::resolve_hir_type(self.hir, hty);
+                        let concrete = slime_check::ty::subst_ty(&resolved, &self.type_args);
+                        self.lower_checked_ty(&concrete)
+                    } else if let Some(alias) = self.hir.type_aliases.get(did) {
+                        if let Some(ref t) = alias.target {
+                            self.lower_hir_type(t)
+                        } else {
+                            Type::Unit
+                        }
+                    } else {
+                        Type::Unit
+                    }
+                }
+                Resolution::Def(did) => {
                     if let Some(&sid) = self.struct_map.get(did) {
                         Type::Struct(sid)
                     } else if self.hir.structs.contains_key(did) || self.hir.enums.contains_key(did)
@@ -913,10 +941,25 @@ impl<'a> MirLowerCtx<'a> {
             let base_ty = if let Some(ref t) = p.ty {
                 self.lower_hir_type(t)
             } else if p.is_self {
-                f.owner
-                    .and_then(|o| self.struct_map.get(&o).copied().map(Type::Struct)
-                        .or_else(|| self.enum_map.get(&o).copied().map(Type::Enum)))
-                    .unwrap_or(Type::Unit)
+                let override_ty = self
+                    .t10
+                    .trait_self_override
+                    .as_ref()
+                    .filter(|(tid, _)| f.trait_id == Some(*tid))
+                    .map(|(_, ty)| ty.clone());
+                if let Some(ty) = override_ty {
+                    self.lower_checked_ty(&ty)
+                } else {
+                    f.owner
+                        .and_then(|o| {
+                            self.struct_map
+                                .get(&o)
+                                .copied()
+                                .map(Type::Struct)
+                                .or_else(|| self.enum_map.get(&o).copied().map(Type::Enum))
+                        })
+                        .unwrap_or(Type::Unit)
+                }
             } else {
                 Type::Unit
             };
@@ -992,9 +1035,14 @@ impl<'a> MirLowerCtx<'a> {
                 let _ = self.register_extern_fn(did);
                 continue;
             }
-            // Skip generic templates, trait signatures, externs, lazy `std/` built-in methods, and `@gpu` entry points.
-            if callbacks::is_template(f) || f.builtin_owner.is_some() || f.body.is_none() || f.attrs.gpu_stage.is_some()
-                || self.check.shader_only.contains(&did) {
+            // Skip generic templates, trait signatures/defaults, externs, lazy `std/` built-in methods, and `@gpu` entry points.
+            if callbacks::is_template(f)
+                || f.builtin_owner.is_some()
+                || (f.trait_id.is_some() && f.owner.is_none())
+                || f.body.is_none()
+                || f.attrs.gpu_stage.is_some()
+                || self.check.shader_only.contains(&did)
+            {
                 continue;
             }
             let next_id = FuncId(self.module.functions.len() as u32);
