@@ -214,6 +214,11 @@ fn prop_to_vm_value(
     }
 }
 
+struct EvalFailure {
+    identity: String,
+    message: String,
+}
+
 fn eval_case(
     image: &VmImage,
     sources: &SourceMap,
@@ -222,13 +227,21 @@ fn eval_case(
     args: &[PropValue],
     trace_edges: bool,
     max_steps: u64,
-) -> (Option<String>, Vec<BranchEdge>) {
+) -> (Option<EvalFailure>, Vec<BranchEdge>) {
     let mir = image.module();
     let mut vm_args = Vec::with_capacity(args.len());
     for (val, mir_ty) in args.iter().zip(param_mir_tys) {
         match prop_to_vm_value(val, mir_ty, mir) {
             Ok(v) => vm_args.push(v),
-            Err(e) => return (Some(e), Vec::new()),
+            Err(e) => {
+                return (
+                    Some(EvalFailure {
+                        identity: format!("conv:{e}"),
+                        message: e,
+                    }),
+                    Vec::new(),
+                );
+            }
         }
     }
     let mut vm = image.instantiate();
@@ -246,8 +259,25 @@ fn eval_case(
             code,
             message,
             span,
-        }) => Some(format_located_trap(sources, span, code, &message)),
-        Err(e) => Some(e.to_string()),
+        }) => {
+            let loc = slime_diagnostics::Span::new(FileId(span.file), span.start, span.end);
+            let identity = match sources.locate(loc) {
+                Some((src, start, _)) => format!("trap:{code:?}:{}:{start}", src.name()),
+                None => format!("trap:{code:?}:{message}"),
+            };
+            Some(EvalFailure {
+                identity,
+                message: format_located_trap(sources, span, code, &message),
+            })
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let head = msg.split(':').next().unwrap_or(&msg).to_owned();
+            Some(EvalFailure {
+                identity: format!("vm:{head}"),
+                message: msg,
+            })
+        }
     };
     let edges = if trace_edges {
         vm.take_edge_trace()
@@ -310,11 +340,13 @@ pub(crate) fn run_forall_test(
         scheduler.record_execution(case_seed, args.clone(), &edges);
 
         if let Some(first_err) = err_opt {
-            let mut last_err = first_err;
+            let target_id = first_err.identity;
+            let mut last_err = first_err.message;
             let shrunk = shrink_args(&args, ShrinkConfig::default(), |cand| {
                 let (e, _) = eval_case(image, sources, func.id, &param_mir_tys, cand, false, max_steps);
-                if let Some(msg) = e {
-                    last_err = msg;
+                // Preserve diagnostic/trap identity and source site while shrinking.
+                if let Some(fail) = e.filter(|f| f.identity == target_id) {
+                    last_err = fail.message;
                     true
                 } else {
                     false

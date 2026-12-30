@@ -1066,6 +1066,17 @@ pub struct ShrinkConfig {
     pub max_duration_ms: u64,
 }
 
+impl ShrinkConfig {
+    /// Step-bounded shrinking with no wall-clock deadline (`Instant::now()` is never called),
+    /// ensuring reproducible results across loaded or fresh hosts and `wasm32`.
+    pub const fn deterministic(max_steps: usize) -> Self {
+        Self {
+            max_steps,
+            max_duration_ms: 0,
+        }
+    }
+}
+
 impl Default for ShrinkConfig {
     fn default() -> Self {
         Self {
@@ -1107,7 +1118,7 @@ pub struct ShrinkArgsResult {
 
 struct ShrinkBudget {
     max_steps: usize,
-    deadline: Instant,
+    deadline: Option<Instant>,
     steps: usize,
     timed_out: bool,
 }
@@ -1116,7 +1127,8 @@ impl ShrinkBudget {
     fn new(config: ShrinkConfig) -> Self {
         Self {
             max_steps: config.max_steps,
-            deadline: Instant::now() + Duration::from_millis(config.max_duration_ms),
+            deadline: (config.max_duration_ms > 0)
+                .then(|| Instant::now() + Duration::from_millis(config.max_duration_ms)),
             steps: 0,
             timed_out: false,
         }
@@ -1126,7 +1138,10 @@ impl ShrinkBudget {
         if self.timed_out {
             return true;
         }
-        if self.steps >= self.max_steps || (self.steps >= 128 && Instant::now() >= self.deadline) {
+        let clock_expired = self
+            .deadline
+            .is_some_and(|dl| self.steps >= 128 && Instant::now() >= dl);
+        if self.steps >= self.max_steps || clock_expired {
             self.timed_out = true;
             return true;
         }
@@ -1188,6 +1203,23 @@ fn shrink_signed_value(
             changed = true;
         } else {
             lo = mid;
+        }
+    }
+    // Non-monotonic / modular signed predicates can trap binary search in a far
+    // bucket; scan small values matching `best`'s sign directly.
+    let sign = if best < 0 { -1i128 } else { 1i128 };
+    let small_cap = best.unsigned_abs().min(17) as i128;
+    for mag in 1..small_cap {
+        let small = sign * mag;
+        if budget.exhausted() {
+            return (best, changed);
+        }
+        if small < min || small > max || small == lo || small == best {
+            continue;
+        }
+        let cand = wrap(small);
+        if budget.test(&cand, fails) {
+            return (small, true);
         }
     }
     (best, changed)
@@ -1652,7 +1684,26 @@ pub fn shrink_value(
     }
     let mut budget = ShrinkBudget::new(config);
     let mut cur = initial.clone();
-    while !budget.exhausted() && shrink_inner(&mut cur, &mut budget, &mut fails, 0) {}
+    let is_atomic_scalar = matches!(
+        cur,
+        PropValue::Unit
+            | PropValue::Bool(_)
+            | PropValue::I8(_)
+            | PropValue::I16(_)
+            | PropValue::I32(_)
+            | PropValue::I64(_)
+            | PropValue::Isize(_)
+            | PropValue::U8(_)
+            | PropValue::U16(_)
+            | PropValue::U32(_)
+            | PropValue::U64(_)
+            | PropValue::Usize(_)
+    );
+    while !budget.exhausted() && shrink_inner(&mut cur, &mut budget, &mut fails, 0) {
+        if is_atomic_scalar {
+            break;
+        }
+    }
     ShrinkResult {
         initial_failed: true,
         original: initial.clone(),
