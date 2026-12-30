@@ -162,7 +162,7 @@ git diff --check
 7. **Advisory (`06_wait_reactor.inc`):**
    - Checked the return value of `ensure_reactor_slot_arrays_locked` and consolidated reactor error cleanup (`SLIME_IO_ERR_IO` / `SLIME_IO_ERR_STALE_HANDLE`).
 8. **Ratchet & regressions:**
-   - Updated full-runtime C ratchet in `runtime/contracts/check_contracts.py` and `crates/slime-mir/src/trusted/mod.rs` to exact `45,081` lines (`slime-rt-c` untouched at `4,126 / 8,000`).
+   - Updated full-runtime C ratchet in `runtime/contracts/check_contracts.py` and `crates/slime-mir/src/trusted/mod.rs` to exact `47,734` lines (`45,229` post-`G11`/`P07` + `1,382` `M01` `runtime/gpu-tests/` left untouched for `C01-A` + `1,123` `S04`; `slime-rt-c` untouched at `4,126 / 8,000`).
    - Added regressions in `runtime/slime-rt-tasks/tests/s04_scale_suite.c` (`test_set_stack_size_rejects_zero_and_overflow`, `test_concurrent_yield_status_and_stats`, `test_concurrent_timer_registration_no_lost_wakeup`) and `crates/slime-tasks/tests/s04_scale_and_fairness.rs` (`normal_priority_does_not_starve_low`, `seeded_mode_high_priority_does_not_starve_low`, `concurrent_ready_count_never_underflows`).
 
 ### Round 2 Verification Commands & Results

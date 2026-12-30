@@ -33,7 +33,7 @@ INVENTORY_HEADER = (
 )
 CORE_BUDGET_LINES = 8_000
 CORE_RATCHET_LINES = 4_126
-FULL_RUNTIME_RATCHET_LINES = 45_078
+FULL_RUNTIME_RATCHET_LINES = 47_734
 RUNTIME_SOURCE_EXTS = (".c", ".h", ".m", ".mm", ".cpp", ".cc", ".cxx", ".hpp")
 KEYWORD_WITNESSES = {
     "return", "unsafe", "fn", "if", "else", "static", "void", "int",

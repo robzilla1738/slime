@@ -9,7 +9,7 @@ tracked as open on D05 (`money: an outside cryptography audit`).
 
 | Component | Path | Backing Implementation | Audit Status |
 | --- | --- | --- | --- |
-| Native C provider | `std/crypto_native/slime_crypto_openssl.c` | OpenSSL `libcrypto` (EVP / `EVP_MAC` / `EVP_KDF` / `RAND_bytes` / `CRYPTO_memcmp` / `OPENSSL_cleanse`) | Calls long-audited OpenSSL; Slime wrapper awaits outside audit |
+| Native C provider | `native/crypto_openssl/slime_crypto_openssl.c` | OpenSSL `libcrypto` (EVP / `EVP_MAC` / `EVP_KDF` / `RAND_bytes` / `CRYPTO_memcmp` / `OPENSSL_cleanse`) | Calls long-audited OpenSSL; Slime wrapper awaits outside audit |
 | Pure Slime library | `std/crypto/src/lib.slime` | Portable `@no_alloc` RFC/FIPS implementations (5x26-bit Poly1305, 16-limb `i64` Curve25519/Edwards25519) | Cross-checked vs OpenSSL vectors; awaits outside audit (NOT claimed formally verified) |
 | Static secret checker | `crates/slime-check/src/secret/` | Post-typecheck HIR taint and interprocedural constant-time analyzer | Unit/adversarial tested; awaits outside review |
 

@@ -1,2 +1,2 @@
-slime bind <header.h> --out DIR [--name N] [--lib L] [--json]
+slime bind <header.h> --out DIR [--name N] [--lib L] [--umbrella] [--json]
                                                  Generate safe Slime FFI bindings from C11 header
