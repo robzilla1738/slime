@@ -948,8 +948,7 @@ fn lower_to_mir_reusing_inner(
             })
             .map(|(_, &fid)| fid)
             .collect();
-        let ledger =
-            generic_sharing::share_generic_bodies(&mut ctx.module, &specialized_fids, enabled);
+        let ledger = generic_sharing::share_generic_bodies_for_hir(&mut ctx.module, hir, &ctx.func_map, &specialized_fids, enabled);
         let dispatch = generic_sharing::report_call_dispatch(&ctx.module);
         return Ok((ctx.module, reused, Some(ledger), Some(dispatch)));
     }
