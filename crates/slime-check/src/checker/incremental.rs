@@ -842,6 +842,8 @@ pub(crate) fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> 
         Ty::Ptr(inner) => Ty::Ptr(map(inner)?),
         Ty::MutPtr(inner) => Ty::MutPtr(map(inner)?),
         Ty::Secret(inner) => Ty::Secret(map(inner)?),
+        Ty::Wrapping(inner) => Ty::Wrapping(map(inner)?),
+        Ty::Saturating(inner) => Ty::Saturating(map(inner)?),
         Ty::Chan(inner) => Ty::Chan(map(inner)?),
         Ty::RecvState(inner) => Ty::RecvState(map(inner)?),
         Ty::SendOwnedResult(inner) => Ty::SendOwnedResult(map(inner)?),
@@ -886,7 +888,7 @@ pub(crate) fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> 
             | Ty::Str | Ty::String | Ty::GpuResource(_) | Ty::Vec(..) | Ty::Mat(_)
             | Ty::TableStats | Ty::CapacityError | Ty::HistoryError | Ty::TapeError
             | Ty::CheckError | Ty::FmtError | Ty::IoError | Ty::DbError | Ty::FsMeta | Ty::SockAddr | Ty::BuiltinHandle(_) | Ty::ComptimeField | Ty::ComptimeVariant | Ty::ComptimeProj
-            | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64
+            | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 | Ty::Decimal | Ty::BigInt
             | Ty::TypeParam(..) | Ty::ConstVal(_) | Ty::ConstExpr(_) | Ty::Capability(_) | Ty::Never) => scalar.clone(),
     })
 }

@@ -6,6 +6,7 @@
 
 #![deny(unsafe_code)]
 
+mod cache;
 mod callback;
 mod calls;
 mod conc;
@@ -22,17 +23,20 @@ pub mod lower;
 pub mod runtime;
 pub mod session;
 pub mod shadow;
+mod tiered;
 pub mod trampoline;
 pub mod watchpoint;
 
+pub use cache::{CodeCacheStats, ContentCodeCache};
 pub use layout::{
     NATIVE_SLICE_ALIGN, NATIVE_SLICE_LEN_OFF, NATIVE_SLICE_PTR_OFF, NATIVE_SLICE_SIZE,
 };
 pub use session::{
-    CraneliftError, HostArg, JitOptions, JitTrapDetail, LiveSession, PinnedEpoch,
+    CraneliftError, HostArg, JitOptions, JitTrapDetail, LiveSession, ModuleSwapReport, PinnedEpoch,
     PreparedCallback, SwapReport, VerifyMode,
 };
 pub use shadow::{JitVerifyError, JitVerifyErrorKind, JIT_VERIFY_TRAP_CODE};
+pub use tiered::{TieredOptions, TieredSession, TieredStats};
 pub use watchpoint::{
     CowCheckpoint, CowMemory, WatchHit, WatchTarget, WriteBarrierLog, WriteRecord, COW_PAGE_SIZE,
 };

@@ -139,32 +139,32 @@ pub const CROSS_BACKEND_SEMANTICS_MATRIX: &[SemanticsMatrixEntry] = &[
     SemanticsMatrixEntry {
         category: "float",
         feature: "IEEE-754 FAdd / FSub / FMul / FDiv / FRem / FMin / FMax / FNeg & Comparisons",
-        contract: "No fast-math. FRem = a - trunc(a / b) * b. FMin/FMax pick non-NaN over NaN and break +/-0.0 ties deterministically (-0.0 < +0.0). NaN comparisons are false except Ne (true).",
+        contract: "No fast-math by default (opt-in @fast_math emits LLVM fast flags). FRem is exact IEEE-754 fmod (slime_math::fmodf/fmod across all backends, preserving signed zero and returning NaN on b == 0 or |a| == Inf). FMin/FMax pick non-NaN over NaN and break +/-0.0 ties deterministically (-0.0 < +0.0). NaN comparisons are false except Ne (true).",
         vm: SupportLevel::Full,
         cranelift: SupportLevel::Full,
         llvm_native: SupportLevel::Full,
         llvm_wasm32: SupportLevel::Full,
-        notes: "NaN payload bits are not part of the cross-backend equality contract (any NaN == any NaN in differential oracle).",
+        notes: "Arithmetic/fmod/min/max/round/sqrt/transcendental NaN results canonicalize to quiet NaN (0x7fc0_0000 for f32, 0x7ff8_0000_0000_0000 for f64).",
     },
     SemanticsMatrixEntry {
         category: "float",
         feature: "Scalar f32/f64 sqrt, abs, floor, ceil, round and round_i32",
-        contract: "sqrt preserves signed zero and returns NaN for negative inputs. abs clears the sign bit. floor rounds toward negative infinity, ceil toward positive infinity and round to nearest with ties away from zero. round_i32 performs checked conversion after rounding.",
+        contract: "sqrt preserves signed zero and returns canonical quiet NaN for negative/NaN inputs. abs clears the sign bit. floor rounds toward negative infinity, ceil toward positive infinity and round to nearest with ties away from zero (canonical quiet NaN on NaN). round_i32 performs checked conversion after rounding.",
         vm: SupportLevel::Full,
         cranelift: SupportLevel::Full,
         llvm_native: SupportLevel::Full,
         llvm_wasm32: SupportLevel::Full,
-        notes: "NaN payloads are unspecified. Conversion of non-finite or out-of-range results to i32 traps.",
+        notes: "Conversion of non-finite or out-of-range results to i32 traps TrapCode::IntegerOverflow (1).",
     },
     SemanticsMatrixEntry {
         category: "float",
-        feature: "Scalar f32/f64 pow, exp, log, log2, sin, cos, tan, atan2, step and smoothstep",
-        contract: "Natural and base-2 logarithms, radians and atan2(y,x). Step is one for x >= edge, otherwise zero. Smoothstep uses clamped cubic interpolation, with a hard step for equal edges.",
-        vm: SupportLevel::Partial,
-        cranelift: SupportLevel::Partial,
-        llvm_native: SupportLevel::Partial,
-        llvm_wasm32: SupportLevel::Partial,
-        notes: "Exact parity on the integer power, power-of-two log2, and dyadic interpolation corpus. Transcendentals use system math or freestanding musl (including wasm_math/log2.c and log2f.c) with tolerance checks. No bit-exact portable libm guarantee.",
+        feature: "Scalar f32/f64 pow, exp, log, log2, sin, cos, tan, asin, acos, atan2, step and smoothstep",
+        contract: "Correctly-rounded 0-ULP round-to-nearest-even software implementations (crates/slime-math and freestanding C wasm_math/cr) with canonical quiet NaNs across VM, Cranelift, native LLVM, and freestanding wasm32. Step is one for x >= edge, otherwise zero. Smoothstep uses clamped cubic interpolation, with a hard step for equal edges.",
+        vm: SupportLevel::Full,
+        cranelift: SupportLevel::Full,
+        llvm_native: SupportLevel::Full,
+        llvm_wasm32: SupportLevel::Full,
+        notes: "Verified against MPFR 1024-bit reference sweeps (0 mismatches) with zero implicit FMA contraction.",
     },
     SemanticsMatrixEntry {
         category: "vectors",
@@ -319,25 +319,37 @@ pub fn format_matrix_markdown() -> String {
     out
 }
 
+/// Canonical quiet NaN bit pattern for `f32`.
+pub const CANON_NAN_F32_BITS: u32 = 0x7fc0_0000;
+/// Canonical quiet NaN bit pattern for `f64`.
+pub const CANON_NAN_F64_BITS: u64 = 0x7ff8_0000_0000_0000;
+
 // Rust's min/max may return either operand on a signed-zero tie. Equal
 // non-NaNs have identical bits except for that sign, so OR chooses -0 for
 // minima and AND chooses +0 for maxima, just as the LLVM emitter does.
+// When both operands are NaN, return the canonical quiet NaN bit pattern.
 macro_rules! float_extrema {
-    ($ty:ty, $min:ident, $max:ident) => {
-        /// Minimum with a deterministic signed-zero tie and number preferred to NaN.
+    ($ty:ty, $canon:expr, $min:ident, $max:ident) => {
+        /// Minimum with a deterministic signed-zero tie, number preferred to NaN,
+        /// and canonical quiet NaN when both inputs are NaN.
         #[inline]
         pub fn $min(a: $ty, b: $ty) -> $ty {
-            if a == b {
+            if a.is_nan() && b.is_nan() {
+                <$ty>::from_bits($canon)
+            } else if a == b {
                 <$ty>::from_bits(a.to_bits() | b.to_bits())
             } else {
                 a.min(b)
             }
         }
 
-        /// Maximum with a deterministic signed-zero tie and number preferred to NaN.
+        /// Maximum with a deterministic signed-zero tie, number preferred to NaN,
+        /// and canonical quiet NaN when both inputs are NaN.
         #[inline]
         pub fn $max(a: $ty, b: $ty) -> $ty {
-            if a == b {
+            if a.is_nan() && b.is_nan() {
+                <$ty>::from_bits($canon)
+            } else if a == b {
                 <$ty>::from_bits(a.to_bits() & b.to_bits())
             } else {
                 a.max(b)
@@ -346,8 +358,8 @@ macro_rules! float_extrema {
     };
 }
 
-float_extrema!(f32, min_f32, max_f32);
-float_extrema!(f64, min_f64, max_f64);
+float_extrema!(f32, CANON_NAN_F32_BITS, min_f32, max_f32);
+float_extrema!(f64, CANON_NAN_F64_BITS, min_f64, max_f64);
 
 /// Schema version of the canonical per-function semantic contract summary.
 pub const SEMANTIC_CONTRACT_VERSION: u32 = 1;

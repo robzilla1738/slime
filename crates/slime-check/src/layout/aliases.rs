@@ -8,7 +8,7 @@ pub(crate) fn contains_view(hir: &HirModule, ty: &Ty) -> bool {
 pub(crate) fn contains_view_inner(hir: &HirModule, ty: &Ty, visiting: &mut HashSet<DefId>) -> bool {
     match ty {
         Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) | Ty::DynTrait(_) => true,
-        Ty::Owned(_) | Ty::Shared(_) | Ty::Box(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::Ptr(_) | Ty::MutPtr(_) | Ty::Secret(_) | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
+        Ty::Owned(_) | Ty::Shared(_) | Ty::Box(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::Ptr(_) | Ty::MutPtr(_) | Ty::Secret(_) | Ty::Wrapping(_) | Ty::Saturating(_) | Ty::Decimal | Ty::BigInt | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
         Ty::Tuple(fields) => fields.iter().any(|f| contains_view_inner(hir, f, visiting)),
         Ty::Named(id, fields) => {
             if let Some(s) = hir.structs.get(id) {

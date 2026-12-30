@@ -5,7 +5,7 @@ use crate::source_watch::{revision, Change, Inputs, Notifications, Refresh, Snap
 use slime_diagnostics::FileId;
 use slime_mir::Span;
 use slime_pkg::Manifest;
-use slime_syntax::{lex, token::TokenKind};
+use slime_syntax::{lex_with_edition, token::TokenKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -539,7 +539,7 @@ enum PatchResult {
 
 fn is_incomplete_source(id: FileId, edition: slime_pkg::Edition, text: &str) -> bool {
     text.is_empty()
-        || lex(id, text).diagnostics.has_errors()
+        || lex_with_edition(id, text, edition).diagnostics.has_errors()
         || slime_syntax::parse_with_edition(id, text, edition)
             .diagnostics
             .has_errors()
@@ -762,8 +762,8 @@ fn patch_revision(
         // the linked body exactly after remapping its symbol and ID.
         let original = old.get(start..end as usize)?;
         let updated = new.get(start..updated_end as usize)?;
-        let before = lex(id, original);
-        let after = lex(id, updated);
+        let before = lex_with_edition(id, original, edition);
+        let after = lex_with_edition(id, updated, edition);
         if before.tokens.len() != after.tokens.len()
             || before.diagnostics.has_errors()
             || after.diagnostics.has_errors()
@@ -1053,7 +1053,7 @@ impl Revision for Checked {
                 return PatchOutcome::Failed;
             }
         }
-        if leading.is_some() || trailing_comment(id, old, new) {
+        if leading.is_some() || trailing_comment(id, edit.edition, old, new) {
             if let Some(cache) = self.inputs.syntax.as_mut() {
                 cache.defer_comment(id, old);
             }
@@ -1201,6 +1201,47 @@ fn leaf_patch_uses_verified_bytes_and_reconciliation_rejects_a_later_save() {
     assert_ne!(inputs.files, inputs.snapshot());
 }
 
+#[test]
+fn v05_interpolation_uses_edition_aware_lexing() {
+    let id = FileId(0);
+    // In V05, nested quotes inside `{...}` stay inside a single string token;
+    // in V04 default lexing, the first inner `"` terminates the string and fails.
+    let interp_v05 = "pub fn msg() -> String { \"hi {\"x\"}\" }";
+    let interp_with_comment = "pub fn msg() -> String { \"hi {\"x\"}\" } // note\n";
+    let v04_lex = slime_syntax::lex_with_edition(id, interp_v05, slime_pkg::Edition::V04);
+    let v05_lex = slime_syntax::lex_with_edition(id, interp_v05, slime_pkg::Edition::V05);
+    assert_ne!(
+        v04_lex.tokens.len(),
+        v05_lex.tokens.len(),
+        "control: V04 splits nested-quote V05 interpolation into separate tokens"
+    );
+    // Passing control: valid V05 file is complete.
+    assert!(!is_incomplete_source(
+        id,
+        slime_pkg::Edition::V05,
+        "pub fn price() -> i32 { 42 }\n"
+    ));
+    // Valid V05 interpolation with trailing comment must be recognized under V05.
+    assert!(!is_incomplete_source(id, slime_pkg::Edition::V05, interp_v05));
+    assert!(trailing_comment(
+        id,
+        slime_pkg::Edition::V05,
+        interp_v05,
+        interp_with_comment
+    ));
+    // A V05-only nested quote inside a string with an unclosed `{` fails under V05 lexing
+    // while V04 accepts it as an ordinary string literal.
+    let unclosed_v05 = "pub fn msg() -> String { \"hi {x\" }\n";
+    let unclosed_v04_lex =
+        slime_syntax::lex_with_edition(id, unclosed_v05, slime_pkg::Edition::V04);
+    assert!(!unclosed_v04_lex.diagnostics.has_errors());
+    assert!(is_incomplete_source(
+        id,
+        slime_pkg::Edition::V05,
+        unclosed_v05
+    ));
+}
+
 // Restrict prefix changes to ordinary, complete, non-doc comment lines.
 // Everything after the line must be byte-for-byte identical.
 fn leading_line(old: &str, new: &str) -> Option<(u32, u32)> {
@@ -1222,7 +1263,7 @@ fn leading_line(old: &str, new: &str) -> Option<(u32, u32)> {
     (left == right && (a > 0 || b > 0)).then_some((a, b))
 }
 
-fn trailing_comment(id: FileId, old: &str, new: &str) -> bool {
+fn trailing_comment(id: FileId, edition: slime_pkg::Edition, old: &str, new: &str) -> bool {
     let (short, long) = if old.len() <= new.len() {
         (old, new)
     } else {
@@ -1240,8 +1281,8 @@ fn trailing_comment(id: FileId, old: &str, new: &str) -> bool {
     if comment.starts_with(['/', '!']) || comment.trim_end().contains(['\r', '\n']) {
         return false;
     }
-    let a = lex(id, short);
-    let b = lex(id, long);
+    let a = lex_with_edition(id, short, edition);
+    let b = lex_with_edition(id, long, edition);
     !a.diagnostics.has_errors()
         && !b.diagnostics.has_errors()
         && a.tokens.len() == b.tokens.len()

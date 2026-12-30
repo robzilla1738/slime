@@ -22,6 +22,8 @@ fn contains_unknown_ty(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) -
         | Ty::Shared(t)
         | Ty::Box(t)
         | Ty::Secret(t)
+        | Ty::Wrapping(t)
+        | Ty::Saturating(t)
         | Ty::Chan(t)
         | Ty::Lock(t)
         | Ty::Ptr(t)

@@ -557,7 +557,30 @@ impl<'a> MirLowerCtx<'a> {
                             let cur_ty = self.place_ty(&bc.func, &place);
                             let rhs_ty = self.operand_ty(&bc.func, &rhs);
                             let source_ty = self.check.expr_types.get(&target.id);
-                            if let (Some(Ty::Vec(..)), Type::Array(elem, n)) = (source_ty, &cur_ty) {
+                            if let Some(is_bf16) = numeric::half_float::is_half_ty(source_ty) {
+                                let bop = match other {
+                                    AssignOp::AddAssign => BinOp::FAdd,
+                                    AssignOp::SubAssign => BinOp::FSub,
+                                    AssignOp::MulAssign => BinOp::FMul,
+                                    AssignOp::DivAssign => BinOp::FDiv,
+                                    AssignOp::RemAssign => BinOp::FRem,
+                                    _ => return,
+                                };
+                                self.half_binary(bc, is_bf16, bop, cur_op, rhs, span)
+                            } else if let Some(signed) = numeric::wide128::is_wide128_ty(source_ty) {
+                                let Some(bop) = numeric::wide128_methods::assign_to_binary(*other) else { return };
+                                self.w128_binary(bc, bop, cur_op, rhs, signed, span)
+                            } else if let Some((is_wrap, inner_ty)) = numeric::wide128::unwrap_wrapper_ty(source_ty) {
+                                let Some(bop) = numeric::wide128_methods::assign_to_binary(*other) else { return };
+                                let inner_ty = inner_ty.clone();
+                                self.lower_wrapper_binary(bc, is_wrap, &inner_ty, bop, (cur_op, rhs), span)
+                            } else if matches!(source_ty, Some(Ty::Decimal)) {
+                                let Some(bop) = numeric::wide128_methods::assign_to_binary(*other) else { return };
+                                self.lower_decimal_binary(bc, bop, cur_op, rhs, span)
+                            } else if matches!(source_ty, Some(Ty::BigInt)) {
+                                let Some(bop) = numeric::wide128_methods::assign_to_binary(*other) else { return };
+                                let rp = self.materialize_place(bc, value, false, span); let lp = place.clone(); self.lower_bigint_binary_p(bc, bop, &lp, &rp, span)
+                            } else if let (Some(Ty::Vec(..)), Type::Array(elem, n)) = (source_ty, &cur_ty) {
                                 let bop = assign_op_to_binop(*other, elem, elem);
                                 vectors::binary(bc, *elem.clone(), *n, bop, (cur_op, cur_ty), (rhs, rhs_ty), span)
                             } else {
@@ -811,8 +834,14 @@ impl<'a> MirLowerCtx<'a> {
                 // Parse the unsigned magnitude and apply the sign before
                 // conversion, so -2^63 never needs a positive i64 temporary.
                 let magnitude = u64::from_str_radix(&text.replace('_', ""), base.radix()).ok();
-                if magnitude == Some(0) && matches!(ty, Ty::Float(FloatTy::F32)) {
-                    return ConstValue::F32(if negated { -0.0 } else { 0.0 });
+                if magnitude == Some(0) {
+                    match ty {
+                        Ty::Float(FloatTy::F16) => return ConstValue::U32(if negated { 0x8000 } else { 0 }),
+                        Ty::Float(FloatTy::Bf16) => return ConstValue::U32(if negated { 0x8000 } else { 0 }),
+                        Ty::Float(FloatTy::F32) => return ConstValue::F32(if negated { -0.0 } else { 0.0 }),
+                        Ty::Float(FloatTy::F64) => return ConstValue::F64(if negated { -0.0 } else { 0.0 }),
+                        _ => {}
+                    }
                 }
                 let value = magnitude.and_then(|m| {
                     let n = if negated { -i128::from(m) } else { i128::from(m) };
@@ -827,6 +856,7 @@ impl<'a> MirLowerCtx<'a> {
                         IntTy::U16 => ConstValue::U32(u16::try_from(n).ok()?.into()),
                         IntTy::U32 | IntTy::Usize => ConstValue::U32(u32::try_from(n).ok()?),
                         IntTy::U64 => ConstValue::U64(u64::try_from(n).ok()?),
+                        IntTy::I128 | IntTy::U128 => return None,
                     })
                 });
                 value.unwrap_or_else(|| {
@@ -839,7 +869,15 @@ impl<'a> MirLowerCtx<'a> {
             }
             Literal::Float { text, suffix } => {
                 let clean = text.replace('_', "");
-                if suffix.as_deref() == Some("f64") || matches!(ty, Ty::Float(FloatTy::F64)) {
+                if matches!(suffix.as_deref(), Some("f16" | "bf16"))
+                    || matches!(ty, Ty::Float(FloatTy::F16 | FloatTy::Bf16))
+                {
+                    let is_bf16 = suffix.as_deref() == Some("bf16")
+                        || matches!(ty, Ty::Float(FloatTy::Bf16));
+                    let value = clean.parse::<f64>().unwrap_or(0.0);
+                    let signed = if negated { -value } else { value };
+                    ConstValue::U32(numeric::half_float::f64_to_half_bits(signed, is_bf16))
+                } else if suffix.as_deref() == Some("f64") || matches!(ty, Ty::Float(FloatTy::F64)) {
                     let value = clean.parse::<f64>().unwrap_or(0.0);
                     ConstValue::F64(if negated { -value } else { value })
                 } else {
@@ -1065,6 +1103,17 @@ impl<'a> MirLowerCtx<'a> {
                     self.copy_str_to_string(bc, &Place::local(sp), span)
                 } else {
                     slice
+                }
+            }
+            HirExprKind::Literal(lit @ Literal::Int { text, base, suffix }) => {
+                let ty = self.check.expr_types.get(&expr.id).cloned().unwrap_or(Ty::Error);
+                if matches!(ty, Ty::Int(IntTy::I128 | IntTy::U128))
+                    || matches!(suffix.as_deref(), Some("i128" | "u128"))
+                {
+                    let bits = u128::from_str_radix(&text.replace('_', ""), base.radix()).unwrap_or(0);
+                    self.w128_const(bc, bits, span)
+                } else {
+                    Operand::Const(self.lower_literal(lit, expr.id, expr.span, false))
                 }
             }
             HirExprKind::Literal(lit) => {
