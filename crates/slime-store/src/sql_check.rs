@@ -588,6 +588,13 @@ struct ExprFlags {
     non_agg_cols: Vec<(String, String)>,
 }
 
+struct PendingOnClause {
+    start: usize,
+    end: usize,
+    scope: BTreeMap<String, StructSchema>,
+    nullable_aliases: BTreeSet<String>,
+}
+
 fn check_select(
     p: &mut Parser<'_>,
     ctx: &mut CheckCtx<'_>,
@@ -614,8 +621,7 @@ fn check_select(
     let mut scope: BTreeMap<String, StructSchema> = BTreeMap::new();
     let mut ordered_tables: Vec<(String, StructSchema, bool)> = Vec::new();
     let mut nullable_aliases: BTreeSet<String> = BTreeSet::new();
-    let mut on_clauses: Vec<(usize, usize, BTreeMap<String, StructSchema>, BTreeSet<String>)> =
-        Vec::new();
+    let mut on_clauses: Vec<PendingOnClause> = Vec::new();
 
     parse_table_source(p, ctx, &mut scope, &mut ordered_tables, &mut nullable_aliases, false, &["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION"])?;
 
@@ -677,7 +683,12 @@ fn check_select(
                 p.pos += 1;
             }
             let on_end = p.pos;
-            on_clauses.push((on_start, on_end, scope.clone(), nullable_aliases.clone()));
+            on_clauses.push(PendingOnClause {
+                start: on_start,
+                end: on_end,
+                scope: scope.clone(),
+                nullable_aliases: nullable_aliases.clone(),
+            });
         } else if !is_cross {
             return Err(err("JOIN requires an ON predicate (use CROSS JOIN for cartesian product)"));
         }
@@ -761,10 +772,10 @@ fn check_select(
         return Err(err("SELECT projection cannot be empty"));
     }
 
-    for (on_start, on_end, on_scope, on_null) in on_clauses {
-        let mut op = Parser::new(&p.toks[on_start..on_end]);
+    for on in on_clauses {
+        let mut op = Parser::new(&p.toks[on.start..on.end]);
         let mut flags = ExprFlags::default();
-        check_bool_expr(&mut op, ctx, &on_scope, &on_null, &mut flags)?;
+        check_bool_expr(&mut op, ctx, &on.scope, &on.nullable_aliases, &mut flags)?;
         if flags.saw_agg {
             return Err(err("aggregate function not allowed in JOIN ON clause"));
         }

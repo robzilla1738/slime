@@ -1060,7 +1060,7 @@ fn parse_quote_values(line: &str) -> Result<Vec<DbValue>, DbErr> {
 }
 
 fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, DbErr> {
-    if !hex.len().is_multiple_of(2) {
+    if hex.len() % 2 != 0 {
         return Err(DbErr::new(DbErrorCode::InvalidSql, "odd-length SQLite BLOB hex literal"));
     }
     let mut out = Vec::with_capacity(hex.len() / 2);

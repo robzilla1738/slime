@@ -193,6 +193,7 @@ fn live_sqlite_full_lifecycle_streaming_cancel_pool_and_zero_db_replay() {
         assert_eq!(srow.values[1], DbValue::Bytes(raw_bytes));
         assert!(scur.next_row().expect("eof").is_none());
         scur.close();
+        drop(scur);
 
         // TINYINT schema parity between schema_file.rs and sqlite_adapter.rs.
         let expected_types = parse_schema_sql(
@@ -296,6 +297,13 @@ fn live_mysql_full_y04_suite() {
 
     let mut provider = MysqlProvider::new(client);
     run_product_tx_suite(&mut provider, "?");
+    // Reconnect after the cancelled MySQL cursor intentionally dropped the unread socket stream.
+    assert!(provider.client_mut().is_broken());
+    drop(provider);
+    let mut provider = MysqlProvider::new(
+        MysqlClient::connect(&addr, &user, &pass, &db, Some(Duration::from_secs(5)))
+            .expect("mysql reconnect"),
+    );
 
     let expected = StructSchema {
         name: "y04_orders".into(),

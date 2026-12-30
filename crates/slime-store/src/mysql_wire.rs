@@ -113,20 +113,19 @@ pub struct MysqlColumn {
     pub flags: u16,
 }
 
-/// Writes one MySQL v4.1 packet `(3-byte LE len, 1-byte seq, payload)`.
+/// Writes one MySQL v4.1 packet `(3-byte LE len, 1-byte seq, payload)` in a single write.
 pub fn write_packet<W: Write>(w: &mut W, seq: u8, payload: &[u8]) -> Result<(), MysqlError> {
     if payload.len() > MAX_PACKET_LEN {
         return Err(MysqlError::Protocol("MySQL packet exceeds 16 MiB".into()));
     }
     let len = payload.len();
-    let hdr = [
-        (len & 0xff) as u8,
-        ((len >> 8) & 0xff) as u8,
-        ((len >> 16) & 0xff) as u8,
-        seq,
-    ];
-    w.write_all(&hdr).map_err(map_mysql_io)?;
-    w.write_all(payload).map_err(map_mysql_io)?;
+    let mut frame = Vec::with_capacity(4 + len);
+    frame.push((len & 0xff) as u8);
+    frame.push(((len >> 8) & 0xff) as u8);
+    frame.push(((len >> 16) & 0xff) as u8);
+    frame.push(seq);
+    frame.extend_from_slice(payload);
+    w.write_all(&frame).map_err(map_mysql_io)?;
     w.flush().map_err(map_mysql_io)?;
     Ok(())
 }
@@ -480,6 +479,9 @@ impl<S: Read + Write> MysqlClient<S> {
 
     /// Sends `COM_PING`.
     pub fn ping(&mut self) -> Result<(), MysqlError> {
+        if self.broken {
+            return Err(MysqlError::Io("MySQL connection is broken".into()));
+        }
         if let Err(e) = write_packet(&mut self.stream, 0, &[COM_PING]) {
             self.broken = true;
             return Err(e);
@@ -502,6 +504,9 @@ impl<S: Read + Write> MysqlClient<S> {
 
     /// Executes a SQL statement returning affected row count.
     pub fn exec(&mut self, sql: &str) -> Result<u64, MysqlError> {
+        if self.broken {
+            return Err(MysqlError::Io("MySQL connection is broken".into()));
+        }
         let is_commit = crate::db_iface::is_commit_sql(sql);
         let mut payload = Vec::with_capacity(1 + sql.len());
         payload.push(COM_QUERY);
@@ -590,6 +595,9 @@ impl<S: Read + Write> MysqlClient<S> {
         sql: &str,
         cancel: CancelToken,
     ) -> Result<MysqlCursor<'a, S>, MysqlError> {
+        if self.broken {
+            return Err(MysqlError::Io("MySQL connection is broken".into()));
+        }
         let mut payload = Vec::with_capacity(1 + sql.len());
         payload.push(COM_QUERY);
         payload.extend_from_slice(sql.as_bytes());
