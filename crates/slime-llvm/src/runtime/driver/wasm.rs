@@ -183,7 +183,8 @@ fn link_wasm(
     }
     let usage = fs::read_to_string(obj.with_extension("su"))
         .map_err(|e| CodegenError::new(format!("cannot read wasm stack usage: {e}")))?;
-    let stack = wasm_stack_size(&usage)?;
+    let has_stack_guard = llvm_ir.contains("@__slime_max_stack_bytes");
+    let (stack, max_guarded_stack) = wasm_stack_size(&usage, has_stack_guard)?;
     cmd.arg(format!("-Wl,--stack-first,-z,stack-size={stack}"))
         .arg(&obj).arg("-o").arg(out_path);
     let prefix_map = format!("-ffile-prefix-map={}=/slime-build", tmp.display());
@@ -219,6 +220,15 @@ fn link_wasm(
     fs::write(&helper, include_bytes!("../../wasm_multi3.c"))
         .map_err(|e| CodegenError::new(format!("cannot stage wasm multiply helper: {e}")))?;
     cmd.arg(compile_c(&helper, &[])?);
+    if has_stack_guard {
+        let limit_c = tmp.join("wasm_stack_limit.c");
+        fs::write(
+            &limit_c,
+            format!("unsigned long long __slime_max_stack_bytes = {max_guarded_stack}ULL;\n"),
+        )
+        .map_err(|e| CodegenError::new(format!("cannot stage wasm stack limit: {e}")))?;
+        cmd.arg(compile_c(&limit_c, &[])?);
+    }
     let (cr_sources, cr_flags) = crate::wasm_math::prepare_cr(&tmp, llvm_ir)
         .map_err(|e| CodegenError::new(format!("cannot stage wasm math sources: {e}")))?;
     for src in cr_sources {
@@ -259,15 +269,25 @@ fn link_wasm(
 /// Sum one frame per emitted function to cover acyclic paths even through
 /// indirect calls. Allow 16 KiB for runtime helpers and alignment. Recursion
 /// is still bounded by the stack, placed below static data to grow toward 0.
-fn wasm_stack_size(usage: &str) -> Result<u32, CodegenError> {
-    let mut bytes = 16 * 1024u64;
+fn wasm_stack_size(usage: &str, has_stack_guard: bool) -> Result<(u32, u64), CodegenError> {
+    let mut sum = 0u64;
     for row in usage.lines() {
         let frame = row.split('\t').nth(1).and_then(|n| n.parse::<u32>().ok())
             .ok_or_else(|| CodegenError::new(format!("invalid wasm stack usage: {row}")))?;
-        bytes += u64::from(frame);
+        sum = sum.saturating_add(u64::from(frame));
     }
-    u32::try_from(bytes.next_multiple_of(65536))
-        .map_err(|_| CodegenError::new("wasm stack exceeds the wasm32 address space"))
+    let reserve = if has_stack_guard {
+        (sum / 32).max(32 * 1024)
+    } else {
+        16 * 1024
+    };
+    let total = sum.saturating_add(reserve).next_multiple_of(65536);
+    let stack = u32::try_from(total)
+        .map_err(|_| CodegenError::new("wasm stack exceeds the wasm32 address space"))?;
+    let max_guarded = total
+        .saturating_sub(reserve)
+        .min(slime_mir::limits::DEFAULT_MAX_STACK_BYTES);
+    Ok((stack, max_guarded))
 }
 
 /// Read finalized `(code_offset, total_bytes, name)` extents directly from the
@@ -505,4 +525,19 @@ fn parse_code_bodies(payload: &[u8]) -> Result<Vec<(usize, usize)>, CodegenError
         pos = end;
     }
     Ok(bodies)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wasm_stack_size;
+
+    #[test]
+    fn wasm_stack_size_reserves_headroom_below_guarded_limit() {
+        let usage = "f\t131120\tstatic\n";
+        let (stack, cap) = wasm_stack_size(usage, true).expect("guarded");
+        assert_eq!(stack, 196_608);
+        assert_eq!(cap, 163_840);
+        let (un_stack, _) = wasm_stack_size(usage, false).expect("unguarded");
+        assert_eq!(un_stack, 196_608);
+    }
 }

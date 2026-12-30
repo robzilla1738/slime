@@ -234,6 +234,7 @@ pub(crate) fn emit_function(
         let _ = writeln!(em.out, "__slime_entry_ok:");
         let (_, tracked) = crate::limits::emit_entry_guards(
             &mut em.out,
+            options.target,
             options.trap_mode,
             false,
             frame_bytes,
@@ -244,6 +245,7 @@ pub(crate) fn emit_function(
     } else {
         let (saved, tracked) = crate::limits::emit_entry_guards(
             &mut em.out,
+            options.target,
             options.trap_mode,
             depth_plan.needs_check(f.id),
             frame_bytes,

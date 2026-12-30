@@ -55,6 +55,44 @@ static slime_task_poll_t fiber_step(slime_task_frame_t *f, void *ctx) {
     return SLIME_POLL_COMPLETED;
 }
 
+static slime_task_poll_t leak_frames_step(slime_task_frame_t *f, void *ctx) {
+    (void)f;
+    uint32_t *first_depth = (uint32_t *)ctx;
+    *first_depth = slime_frame_push(500u);
+    for (uint32_t i = 1; i < 17; i++) {
+        (void)slime_frame_push(500u + i);
+    }
+    return SLIME_POLL_COMPLETED;
+}
+
+static slime_task_poll_t check_clean_step(slime_task_frame_t *f, void *ctx) {
+    (void)f;
+    uint32_t *first_depth = (uint32_t *)ctx;
+    uint32_t d = slime_frame_push(900u);
+    *first_depth = d;
+    slime_frame_restore(d);
+    return SLIME_POLL_COMPLETED;
+}
+
+static void test_fiber_reuse_clears_stale_rt_frames(void) {
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+    assert(pool);
+    slime_task_pool_set_fiber_cache_cap(pool, 1);
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    assert(scope);
+    uint32_t d1 = 999u, d2 = 999u;
+    slime_task_id_t t1 = slime_task_scope_spawn_fiber(scope, 0, "leak", leak_frames_step, &d1);
+    assert(t1 != 0 && slime_task_pool_step_specific(pool, t1));
+    assert(d1 == 0u);
+    slime_task_id_t t2 = slime_task_scope_spawn_fiber(scope, 0, "clean", check_clean_step, &d2);
+    assert(t2 != 0 && slime_task_pool_step_specific(pool, t2));
+    assert(d2 == 0u);
+    assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    slime_task_scope_destroy(scope);
+    slime_task_pool_destroy(pool);
+    puts("PASS fiber_reuse_clears_stale_rt_frames");
+}
+
 int main(void) {
     slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
     assert(pool);
@@ -79,6 +117,7 @@ int main(void) {
     slime_task_scope_destroy(scope);
     slime_task_pool_destroy(pool);
     puts("PASS fiber_tls_frame_depth_isolated");
+    test_fiber_reuse_clears_stale_rt_frames();
     return 0;
 }
 #else

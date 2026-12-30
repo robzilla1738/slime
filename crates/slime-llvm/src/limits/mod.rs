@@ -50,6 +50,12 @@ pub(crate) fn emit_depth_globals(
     }
     if emit_stack {
         let _ = writeln!(out, "@__slime_stack_bytes = internal {tls}global i64 0, align 8");
+        if target == Target::Wasm32 {
+            let _ = writeln!(
+                out,
+                "@__slime_max_stack_bytes = weak global i64 {DEFAULT_MAX_STACK_BYTES}, align 8"
+            );
+        }
     }
 }
 
@@ -57,6 +63,7 @@ pub(crate) fn emit_depth_globals(
 /// Returns `(saved_depth_reg, stack_bytes_added)`.
 pub(crate) fn emit_entry_guards(
     out: &mut String,
+    target: Target,
     trap_mode: TrapMode,
     need_depth: bool,
     frame_bytes: u64,
@@ -91,10 +98,21 @@ pub(crate) fn emit_entry_guards(
         );
         let _ = writeln!(out, "  %__slime_next_stack = extractvalue {{ i64, i1 }} %__slime_stk_pair, 0");
         let _ = writeln!(out, "  %__slime_stk_ovf = extractvalue {{ i64, i1 }} %__slime_stk_pair, 1");
-        let _ = writeln!(
-            out,
-            "  %__slime_stk_over = icmp ugt i64 %__slime_next_stack, {DEFAULT_MAX_STACK_BYTES}"
-        );
+        if target == Target::Wasm32 {
+            let _ = writeln!(
+                out,
+                "  %__slime_stk_lim = load i64, ptr @__slime_max_stack_bytes, align 8"
+            );
+            let _ = writeln!(
+                out,
+                "  %__slime_stk_over = icmp ugt i64 %__slime_next_stack, %__slime_stk_lim"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  %__slime_stk_over = icmp ugt i64 %__slime_next_stack, {DEFAULT_MAX_STACK_BYTES}"
+            );
+        }
         let _ = writeln!(out, "  %__slime_stk_bad = or i1 %__slime_stk_ovf, %__slime_stk_over");
         let _ = writeln!(
             out,

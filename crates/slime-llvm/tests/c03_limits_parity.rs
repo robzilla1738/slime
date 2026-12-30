@@ -394,3 +394,81 @@ fn task_worker_failure_trap_code_avoids_frame_restore_symbol() {
         em.llvm_ir
     );
 }
+
+#[test]
+fn wasm32_big_frame_uses_link_time_max_stack_bytes_global() {
+    let mut m = Module::new("wasm_max_stack");
+    let big_ty = Type::Array(Box::new(Type::U8), 128 * 1024);
+    let mut f = Function::new("big_rec", Type::U64, sp());
+    f.is_pub = true;
+    let n = f.add_param("n", Type::U64, false, sp());
+    let buf = f.add_local("buf", big_ty, true, sp());
+    let i0 = f.add_local("i0", Type::U32, false, sp());
+    let cond = f.add_local("cond", Type::Bool, false, sp());
+    let next = f.add_local("next", Type::U64, false, sp());
+    let sub = f.add_local("sub", Type::U64, false, sp());
+    let entry = f.add_block();
+    let base = f.add_block();
+    let rec = f.add_block();
+    f.entry_block = entry;
+    f.block_mut(entry).push(Statement::Assign {
+        place: Place::local(cond),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::Eq,
+            lhs: Operand::copy_local(n),
+            rhs: Operand::Const(ConstValue::U64(0)),
+        },
+        span: sp(),
+    });
+    f.block_mut(entry).set_term(Terminator::Branch {
+        cond: Operand::copy_local(cond),
+        then_block: base,
+        else_block: rec,
+        span: sp(),
+    });
+    f.block_mut(base).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::U64(0)),
+        span: sp(),
+    });
+    f.block_mut(rec).push(Statement::Assign {
+        place: Place::local(i0),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+        span: sp(),
+    });
+    let mut idx0 = Place::local(buf);
+    idx0.projections.push(slime_mir::Projection::Index(i0));
+    f.block_mut(rec).push(Statement::Assign {
+        place: idx0,
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::U8(1))),
+        span: sp(),
+    });
+    f.block_mut(rec).push(Statement::Assign {
+        place: Place::local(next),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::CheckedSub,
+            lhs: Operand::copy_local(n),
+            rhs: Operand::Const(ConstValue::U64(1)),
+        },
+        span: sp(),
+    });
+    f.block_mut(rec).set_term(Terminator::Call {
+        callee: Operand::FuncRef(slime_mir::FuncId(0)),
+        args: vec![Operand::copy_local(next)],
+        dst: Some(Place::local(sub)),
+        next: base,
+        span: sp(),
+    });
+    let f0 = m.add_function(f);
+    m.entry_points.push(f0);
+
+    let opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::O0,
+        trap_mode: TrapMode::TrapCode,
+        tree_shake: false,
+        ..Default::default()
+    };
+    let em = emit_module(&m, &opts).expect("emit wasm32");
+    assert!(em.llvm_ir.contains("@__slime_max_stack_bytes = weak global i64"));
+    assert!(em.llvm_ir.contains("load i64, ptr @__slime_max_stack_bytes, align 8"));
+}

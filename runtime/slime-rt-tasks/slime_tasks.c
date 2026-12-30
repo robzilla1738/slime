@@ -411,6 +411,7 @@ struct st_fiber_t {
     slime_task_frame_t *frame;
     slime_task_step_fn step;
     void *task_ctx;
+    void *rt_frames;
     slime_task_poll_t result;
     const char *internal_wait;
     bool done;
@@ -484,6 +485,7 @@ static __attribute__((noinline)) void st_fiber_free(st_fiber_t *f) {
 static void st_fiber_free(st_fiber_t *f) {
 #endif
     if (!f) return;
+    slime_rt_swap_frame_tls(NULL, &f->rt_frames);
     if (f->pool) {
         atomic_fetch_sub_explicit(&f->pool->reserved_stack_bytes, f->stack_bytes, memory_order_relaxed);
     }
@@ -493,16 +495,7 @@ static void st_fiber_free(st_fiber_t *f) {
 
 static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f) {
     if (!f) return;
-#if !defined(ST_SANITIZER_ASAN) && !defined(ST_SANITIZER_TSAN)
-    if (f->map_base && f->guard_bytes > 0u && f->stack_committed > f->stack_initial) {
-        size_t shrink = f->stack_committed - f->stack_initial;
-        void *lo = (void *)((uintptr_t)f->map_base + f->map_size - f->stack_committed);
-        if (mprotect(lo, shrink, PROT_NONE) == 0) {
-            (void)madvise(lo, shrink, MADV_DONTNEED);
-            f->stack_committed = f->stack_initial;
-        }
-    }
-#endif
+    slime_rt_swap_frame_tls(NULL, &f->rt_frames);
     st_queue_t *worker = &pool->queues[widx];
     size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
     if (cache_cap == 0u) {
@@ -1011,6 +1004,7 @@ static ST_FIBER_NOINLINE void st_fiber_free(st_fiber_t *f) {
 
 static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f) {
     if (!f) return;
+    slime_rt_swap_frame_tls(NULL, &f->rt_frames);
 #if !defined(ST_SANITIZER_ASAN) && !defined(ST_SANITIZER_TSAN)
     if (f->map_base && f->guard_bytes > 0u && f->stack_committed > f->stack_initial) {
         size_t shrink = f->stack_committed - f->stack_initial;
