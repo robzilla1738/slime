@@ -412,3 +412,24 @@ fn s05_round2_regressions_http1_http2_and_ws() {
         .expect("msg");
     assert_eq!(out, WsMessage::Text("café-😀-ok".into()));
 }
+
+#[test]
+fn s05_closure_round2_101_and_eof_disable_keep_alive() {
+    let cfg = Http1Config::default();
+
+    // 1. 101 Switching Protocols must never be eligible for HTTP/1.1 keep-alive pool reuse.
+    let upgrade = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+    let (resp_101, used_101) =
+        Http1Response::parse_for_request(upgrade, &cfg, false, false).expect("101 response");
+    assert_eq!(used_101, upgrade.len());
+    assert_eq!(resp_101.status, 101);
+    assert!(!resp_101.keep_alive, "101 must disable keep_alive");
+
+    // 2. EOF-delimited HTTP/1.1 response must never leave keep_alive enabled.
+    let eof_raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\neof-body";
+    let (resp_eof, used_eof) =
+        Http1Response::parse_for_request(eof_raw, &cfg, false, true).expect("eof response");
+    assert_eq!(used_eof, eof_raw.len());
+    assert_eq!(resp_eof.body, b"eof-body");
+    assert!(!resp_eof.keep_alive, "EOF-framed response must disable keep_alive");
+}
