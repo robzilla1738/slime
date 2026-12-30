@@ -546,7 +546,7 @@
    "returned": "Blind adversarial review of 034d91ba (PR #105) found 8 verified defects: (1) Cranelift JIT StaleHandle trap on table<Row> and columns<Row> where Row owns String + impl Drop (double-drop via elem_glue + storage drop); (2) Map.insert overwrite silently leaks Drop::drop for overwritten value (got 5,4,1,2, missing 3 on VM and ASan); (3) lexical block exit fails to run Drop::drop before following statements (delays drops until fn exit: printed 8932142121 vs 2819321421, ,4,x5132 vs 132,4,x5, ,,653412 vs 12,34,65, ,3421 vs 21,34); (4) non-assert traps (div-zero and bounds) leak live Drop locals in the trapping frame on VM (run_div_zero got 4 vs 54, run_bounds got 6 vs 76); (5) collect_assert_cleanups filters .filter(|p| p.is_plain_local()), silently skipping surviving field o.b after partial move of o.a on assert failure; (6) is_drop_trait_name hijacks unrelated traits ending in __Drop (trait Water__Drop on @copy struct Rain fails with 3 bogus E0320 errors); (7) impl Drop for Wrap<i32> ignores generic args across CleanupIndex, register_drop_impls, and maybe_register_generic_drop (forces Console E0315 on Wrap<String> and leaves self.val unsubstituted as T); (8) slime-check gaps in check_pattern_move_out (nested tuple/Result/EnumShorthand), partial move in errdefer then Ok(o), and reject_try_expr/scan_hir_expr_drops missing ArrayRepeat/FormatString/ComptimeFor/Range/MapLit/EnumShorthand/Assert (plus verify cranelift lower.rs:855-871 and llvm task_failure.rs:273-296 call_cleanup + drops double-drop hazard and propagate_glue_capabilities coverage).",
    "since": "2026-12-30T11:57:13Z",
    "submitted": "2026-12-30T13:48:21Z",
-   "until": "2026-12-31T01:59:36Z",
+   "until": "2026-12-31T02:05:38Z",
    "writes": [
     "crates/slime-check/src/checker.rs",
     "crates/slime-check/src/checker/items.rs",
@@ -559,6 +559,8 @@
     "crates/slime-check/src/output/scan.rs",
     "crates/slime-check/src/traits/coherence.rs",
     "crates/slime-cli/src/native_reuse.rs",
+    "crates/slime-llvm/src/ops/stmt.rs",
+    "crates/slime-lower/src/calls/specialize.rs",
     "crates/slime-lower/src/collections/methods.rs",
     "crates/slime-lower/src/collections/mod.rs",
     "crates/slime-lower/src/conc/mod.rs",
