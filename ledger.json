@@ -293,6 +293,13 @@
    "commit": "f9400fcb6681b41ddc2864521274280e43cb8ff8",
    "evidence": "docs/v0.1.0/evidence/orders/R17/README.md",
    "reviewer": "dune"
+  },
+  "S01": {
+   "at": "2026-12-30T06:41:22Z",
+   "author": "s01-shepherd",
+   "commit": "094b2a55c13a1bc5c8945b175d44fc649b066d40",
+   "evidence": "docs/v0.1.0/evidence/orders/S01/README.md",
+   "reviewer": "s01-reviewer"
   }
  },
  "active": {
@@ -390,34 +397,6 @@
     "crates/slime-mir/src/shake.rs",
     "docs/v0.1.0/evidence/orders/B01/README.md",
     "tools/dist/stage-runtime.sh"
-   ]
-  },
-  "S01": {
-   "agent": "s01-shepherd",
-   "branch": "v0.1.0/work/S01-define-task-semantics-once",
-   "commit": "f1c69102bac8beaf6361a378356a2a6d238c474f",
-   "evidence": "docs/v0.1.0/evidence/orders/S01/README.md",
-   "returned": "Independent adversarial review of c0ab23ab found 4 concrete defects violating S01 contract/raised bar: (1) crates/slime-check/src/t12.rs:409-414 block_contains_spawn ignores HirStmtKind::Assign and HirStmtKind::Let.else_branch, so with { Clock: bad_provider } accepts non-Send/non-Sync provider in assign/let-else containing tasks or par for; (2) crates/slime-check/src/t12.rs:75,603-624,740-750,982-988 allow non-Sync linear handle File directly in par for and struct-wrapped File in both par for and multi-spawn (def_is_linear is non-recursive and Boundary::Scoped returns None for sendable BuiltinHandle); (3) crates/slime-tasks/src/reference.rs:1000-1006,1735-1778 nested scope cancellation cancels parent parked on Wait::Join(inner) before inner children finish cleanup (outer live=0 while inner live=1, child Runnable), violating outer-join-waits-for-cleanup; (4) crates/slime-tasks/src/reference.rs:1466-1497 re-entrant Lock deadlocks instead of trapping Panic(5) per docs/v0.0.10-runtime.md. Minor audit note: Wait::Send resume_wait (reference.rs:961-964) lacks re-park branch on None; docs evidence 'zero racy programs accepted' needs refresh after fixes.",
-   "since": "2026-12-30T06:00:49Z",
-   "submitted": "2026-12-30T06:33:42Z",
-   "writes": [
-    "crates/slime-check/src/checker/expr.rs",
-    "crates/slime-check/src/t12.rs",
-    "crates/slime-check/src/transfer.rs",
-    "crates/slime-check/tests/s01_task_semantics.rs",
-    "crates/slime-pkg/tests/s01_package_transfer.rs",
-    "crates/slime-tasks/src/lib.rs",
-    "crates/slime-tasks/src/reference.rs",
-    "crates/slime-tasks/src/scheduler.rs",
-    "crates/slime-tasks/src/transfer.rs",
-    "crates/slime-tasks/tests/s01_reference.rs",
-    "crates/slime-tasks/tests/s01_runtime.rs",
-    "crates/slime-tasks/tests/s01_transfer_matrix.rs",
-    "docs/v0.0.10-runtime.md",
-    "docs/v0.1.0/evidence/orders/S01/README.md",
-    "runtime/slime-rt-tasks/parts/slime_tasks/03_scheduler_workgroups.inc",
-    "runtime/slime-rt-tasks/slime_tasks.c",
-    "runtime/slime-rt-tasks/test_slime_tasks.c"
    ]
   }
  }
