@@ -707,6 +707,16 @@
    "open": "money: an outside cryptography audit. Agents can only get it ready to start",
    "reviewer": "d05-reviewer"
   },
+  "D09": {
+   "at": "2026-12-30T17:15:23Z",
+   "author": "d09-builder",
+   "commit": "7fab8ce676bff3dd349c6acd6c12cfde3cce6a70",
+   "evidence": "docs/v0.1.0/evidence/orders/D09/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: unimplemented compressed bitstream synthesis (explicit UnsupportedCodec/UnsupportedFeature, zero fake output): AV1 pixel synthesis (AVIF), lossy VP8 and animated ANMF (WebP), progressive JPEG (SOF2), MP3 Layer III Huffman/IMDCT/polyphase synthesis, Opus SILK/CELT waveform synthesis, video frame decompression (H.264/HEVC/VP8/VP9/AV1), and OpenType GSUB/GPOS lookup execution and glyph rasterization; SVG arcs (A/a) and skewX/skewY return UnsupportedFeature while rect rx/ry (stale doc comment at svg.slime:4), style, and text are not implemented; media.gpu provides 8 standalone @cpu_gpu kernels not yet wired into decode_* paths; minor opus.slime:250-251 pending_pkt does not filter interleaved Ogg logical stream serial numbers; fuzz volume (1M random macOS ARM64, 1M random Linux x86-64, 2M seeded Linux x86-64, 1100 mutations) is short of 1B per format; 512x512 decode speed (PNG 6.03x, JPEG 20.13x vs PIL) is short of 1.2x leading C decoder; full official PNGSuite/Opus/FLAC conformance suites, Windows x86-64, and Round 2 macOS ARM64 rerun (held per #840) remain open",
+   "reviewer": "d09-reviewer",
+   "second": "d09-second-reviewer"
+  },
   "E01": {
    "at": "2026-12-29T06:37:12Z",
    "author": "willow",
@@ -892,19 +902,5 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {
-  "D09": {
-   "agent": "d09-builder",
-   "branch": "v0.1.0/work/D09-pictures-fonts-sound-and-video-files",
-   "commit": "cdda75a6e3169f1b674a7a99c8882cd3aa722180",
-   "evidence": "docs/v0.1.0/evidence/orders/D09/README.md",
-   "returned": "Blind adversarial review on Linux x86-64 (boat.dev, bx_s4c8mkk4 deleted) reproduced 4 live rc=101 IntegerOverflow traps (svg.slime:479:29 extreme rect coords, opentype.slime:635:28 18-level compound DAG bomb with no total-point cap, opentype.slime:630:42 compound coord i32 overflow, wav.slime:292:8 encode_wav_pcm16 frames*channels overflow), 8 SVG security blocklist bypasses (SCRIPT/Script/svg:script/FOREIGNOBJECT/JAVASCRIPT:/  http:// /HTTP:/ //), vanished horizontal <path> strokes & dropped transform scale (svg.slime:370,876), ignored <circle>/<ellipse> stroke (svg.slime:801-815), compound glyph scale ignored & reserved n_contours=-2 accepted (opentype.slime:492,615-624), truncated/EOI-less JPEG & duplicate component IDs accepted (jpeg.slime:96-99,565-615), AVIF ipco max_chunks bypass & iloc-before-pitm failure (avif.slime:296,312-345), deflate ratio floor=65536 bypass & ignored PNG max_compression_ratio (deflate.slime:274, png.slime:527), VP8X/VP8L dim mismatch (webp.slime:843), duplicate PNG gAMA/sRGB, unclosed SVG transform/bogus unit, truncated WAV/AVI RIFF & invalid wValidBitsPerSample=99, AVI avih outside hdrl, FLAC missing audio frames, MP3 trailing garbage, Opus unterminated trailing packet, loose sniff_format false positives, and uniform-random 0..95B fuzz harness omitting SVG. Fix root causes and resubmit merged with latest origin/v0.1.0/integration.",
-   "since": "2026-12-30T15:38:25Z",
-   "submitted": "2026-12-30T16:53:06Z",
-   "writes": [
-    "docs/v0.1.0/evidence/orders/D09/README.md",
-    "packages/media"
-   ]
-  }
- }
+ "review": {}
 }
