@@ -614,37 +614,6 @@
     "std/process"
    ]
   },
-  "G06": {
-   "agent": "g06-builder",
-   "branch": "v0.1.0/work/G06-ship-real-native-and-browser-gpu-executi",
-   "commit": "ae86fbfc8698e15ea51331e009aed3cf4ab99d48",
-   "evidence": "docs/v0.1.0/evidence/orders/G06/README.md",
-   "returned": "Round 2 (ae86fbfc, PR #102) fixed 26/27 slime-gpu blind tests + 2/2 slime-vm blind tests + parallel g06_metal_execution + C01 ratchet checks cleanly. Returning for 1 remaining verified ABI bug + 1 evidence-table fix: (1) crates/slime-gpu/src/layout.rs reports GpuType::Scalar(GpuScalar::F16) as size=2/align=2/elem_stride=2 in BindingManifest (f16_ops.manifest.json), while Naga lowers F16 to f32 (array<f32> in WGSL, typedef float in MSL, Load(_e5*4) in HLSL) and GpuType::Vector { scalar: F16 } already reports 4 B/lane \u2014 risking 2x buffer under-allocation on hosts reading manifest strides (keep GpuScalar::F16.byte_size()==2 for native PTX); (2) docs/v0.1.0/evidence/orders/G06/README.md lines 72-84 column 'HLSL SM 6.0 / PTX (sm_80)' says 'emitted + reflection validated' on rows where PTX returned Err(Unsupported) ('\u2014' in lines 50-66).",
-   "since": "2026-12-30T12:34:07Z",
-   "submitted": "2026-12-30T13:57:11Z",
-   "until": "2026-12-31T02:00:44Z",
-   "writes": [
-    "crates/slime-cli/src/codegen_explain.rs",
-    "crates/slime-cli/src/commands/test/mod.rs",
-    "crates/slime-diagnostics/src/explain.rs",
-    "crates/slime-gpu/examples",
-    "crates/slime-gpu/src",
-    "crates/slime-gpu/tests/g06_contracts_and_features.rs",
-    "crates/slime-gpu/tests/g06_metal_execution.rs",
-    "crates/slime-gpu/tests/g06_proof_baseline.rs",
-    "crates/slime-gpu/tests/workgroup_and_exclusivity.rs",
-    "crates/slime-lower/src/gpu",
-    "crates/slime-lower/src/gpu_from_mir",
-    "crates/slime-mir/src/trusted/mod.rs",
-    "crates/slime-vm/src/gpu",
-    "docs/spec/03-gpu-and-shaders.md",
-    "docs/v0.1.0/evidence/orders/G06",
-    "runtime/contracts/check_contracts.py",
-    "runtime/slime-rt-gpu",
-    "runtime/slime-rt-web",
-    "tools/gpu"
-   ]
-  },
   "G11": {
    "agent": "g11-builder",
    "branch": "v0.1.0/work/G11-support-real-time-systems",
@@ -835,6 +804,36 @@
   }
  },
  "review": {
+  "G06": {
+   "agent": "g06-builder",
+   "branch": "v0.1.0/work/G06-ship-real-native-and-browser-gpu-executi",
+   "commit": "fa979cd71c07efaa6d4bc3aa20e96e1a671e71c2",
+   "evidence": "docs/v0.1.0/evidence/orders/G06/README.md",
+   "returned": "Round 2 (ae86fbfc, PR #102) fixed 26/27 slime-gpu blind tests + 2/2 slime-vm blind tests + parallel g06_metal_execution + C01 ratchet checks cleanly. Returning for 1 remaining verified ABI bug + 1 evidence-table fix: (1) crates/slime-gpu/src/layout.rs reports GpuType::Scalar(GpuScalar::F16) as size=2/align=2/elem_stride=2 in BindingManifest (f16_ops.manifest.json), while Naga lowers F16 to f32 (array<f32> in WGSL, typedef float in MSL, Load(_e5*4) in HLSL) and GpuType::Vector { scalar: F16 } already reports 4 B/lane \u2014 risking 2x buffer under-allocation on hosts reading manifest strides (keep GpuScalar::F16.byte_size()==2 for native PTX); (2) docs/v0.1.0/evidence/orders/G06/README.md lines 72-84 column 'HLSL SM 6.0 / PTX (sm_80)' says 'emitted + reflection validated' on rows where PTX returned Err(Unsupported) ('\u2014' in lines 50-66).",
+   "since": "2026-12-30T12:34:07Z",
+   "submitted": "2026-12-30T14:03:24Z",
+   "writes": [
+    "crates/slime-cli/src/codegen_explain.rs",
+    "crates/slime-cli/src/commands/test/mod.rs",
+    "crates/slime-diagnostics/src/explain.rs",
+    "crates/slime-gpu/examples",
+    "crates/slime-gpu/src",
+    "crates/slime-gpu/tests/g06_contracts_and_features.rs",
+    "crates/slime-gpu/tests/g06_metal_execution.rs",
+    "crates/slime-gpu/tests/g06_proof_baseline.rs",
+    "crates/slime-gpu/tests/workgroup_and_exclusivity.rs",
+    "crates/slime-lower/src/gpu",
+    "crates/slime-lower/src/gpu_from_mir",
+    "crates/slime-mir/src/trusted/mod.rs",
+    "crates/slime-vm/src/gpu",
+    "docs/spec/03-gpu-and-shaders.md",
+    "docs/v0.1.0/evidence/orders/G06",
+    "runtime/contracts/check_contracts.py",
+    "runtime/slime-rt-gpu",
+    "runtime/slime-rt-web",
+    "tools/gpu"
+   ]
+  },
   "P05": {
    "agent": "p05-builder",
    "branch": "v0.1.0/work/P05-replace-one-rust-module-with-slime",
