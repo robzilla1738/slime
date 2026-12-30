@@ -603,4 +603,3 @@ pub(crate) fn emit_drop_helpers(
     }
     Ok(())
 }
-
