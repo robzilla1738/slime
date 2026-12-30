@@ -412,6 +412,15 @@
     "std/iter.slime"
    ]
   },
+  "L03": {
+   "agent": "l03-builder",
+   "branch": "v0.1.0/work/L03-make-recursive-structures-ordinary",
+   "since": "2026-12-30T08:28:08Z",
+   "until": "2026-12-30T20:28:08Z",
+   "writes": [
+    "docs/spec/02-memory-and-tables.md"
+   ]
+  },
   "L05": {
    "agent": "l05-builder",
    "branch": "v0.1.0/work/L05-unify-errors-and-linear-cleanup",
