@@ -78,7 +78,9 @@ impl RangeIter {
             }
         } else {
             if self.cur <= self.end {
-                RangeIter { cur: self.cur, end: self.cur, step: -self.step }
+                RangeIter { cur: self.cur, end: self.cur, step: 1i64 }
+            } else if self.step == (-9223372036854775807i64 - 1i64) {
+                RangeIter { cur: self.cur, end: self.cur + 1i64, step: 1i64 }
             } else {
                 let last = self.cur - ((self.cur - 1i64 - self.end) / (-self.step)) * (-self.step)
                 RangeIter { cur: last, end: self.cur - self.step, step: -self.step }
@@ -180,4 +182,6 @@ test "std range and repeat iterators" {
     assert rep.next() == Some(7i32)
     assert rep.next() == Some(7i32)
     assert rep.next() == None
+    let min_step = RangeIter.with_step(0i64, 10i64, -9223372036854775807i64 - 1i64)
+    assert min_step.rev().next() == None
 }

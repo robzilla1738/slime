@@ -95,4 +95,23 @@ fn yield_expr_and_contextual_ident_round_trip() {
     let out2 = round_trip(ident);
     assert!(out2.contains("let yield = 7i32"), "{out2}");
     assert!(out2.contains("yield + 1i32"), "{out2}");
+
+    let sub = r#"fn plain_sub() -> i32 {
+    let yield = 10i32
+    yield - 1i32
+}
+"#;
+    let out3 = round_trip(sub);
+    assert!(out3.contains("yield - 1i32"), "{out3}");
+    let p_sub = parse(FileId(0), sub);
+    assert!(!p_sub.diagnostics.has_errors(), "{:?}", p_sub.diagnostics);
+    let has_yield_expr = format!("{:?}", p_sub.module).contains("Yield {");
+    assert!(!has_yield_expr, "expected binary subtraction, got Yield: {:?}", p_sub.module);
+
+    let neg_gen = r#"fn neg() -> Iter<i32> {
+    yield -1i32
+}
+"#;
+    let out4 = round_trip(neg_gen);
+    assert!(out4.contains("yield -1i32"), "{out4}");
 }

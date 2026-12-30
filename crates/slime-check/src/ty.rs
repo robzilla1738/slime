@@ -1271,7 +1271,7 @@ impl TypeCtx {
             (Ty::BoxDyn(a), Ty::BoxDyn(b)) => a == b,
             (Ty::Iter(a), Ty::Iter(b)) => self.unify(a, b),
             (Ty::Closure { kind: ka, params: pa, ret: ra, needs: na }, Ty::Closure { kind: kb, params: pb, ret: rb, needs: nb })
-                if ka == kb && pa.len() == pb.len() && na == nb =>
+                if ka == kb && pa.len() == pb.len() && na.len() == nb.len() && na.iter().all(|c| nb.contains(c)) =>
             {
                 pa.iter().zip(pb.iter()).all(|((_, ta), (_, tb))| self.unify(ta, tb)) && self.unify(ra, rb)
             }

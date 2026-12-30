@@ -373,6 +373,7 @@ impl<'a> MirLowerCtx<'a> {
                 moved_owned: std::collections::HashSet::new(),
                 conc_locals: HashMap::new(),
                 yield_stub: None,
+            yield_defers: Vec::new(),
             };
             for (hl, ml) in param_locals {
                 bc.locals.insert(hl, ml);
@@ -429,6 +430,7 @@ impl<'a> MirLowerCtx<'a> {
             moved_owned: std::collections::HashSet::new(),
             conc_locals: HashMap::new(),
             yield_stub: None,
+            yield_defers: Vec::new(),
         };
 
         if let Some(ret_hir) = hfn.ret.as_ref() {

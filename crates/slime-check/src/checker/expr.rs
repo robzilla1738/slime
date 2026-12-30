@@ -784,6 +784,15 @@ impl Checker<'_> {
                     let _ = self.check_expr(val, None);
                     return Ty::Unit;
                 }
+                if !self.defer_scopes.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot `yield` from inside `defer` or `errdefer`")
+                            .with_code("E0314")
+                            .with_primary(expr.span, "yield inside cleanup scope"),
+                    );
+                    let _ = self.check_expr(val, None);
+                    return Ty::Unit;
+                }
                 let ret_elem = (self.closure_depth == 0)
                     .then_some(self.cur_ret_ty.as_ref())
                     .flatten()
@@ -794,7 +803,7 @@ impl Checker<'_> {
                 if let Some(elem) = ret_elem {
                     self.saw_yield = true;
                     let got = self.check_expr(val, Some(&elem));
-                    self.record_move(val, &elem);
+                    self.mark_moved_if_non_copy(val, &elem);
                     if !self.tctx.unify_coerce(&got, &elem) {
                         self.type_mismatch(val.span, &elem, &got);
                     }

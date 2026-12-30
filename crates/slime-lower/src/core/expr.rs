@@ -1196,6 +1196,10 @@ impl<'a> MirLowerCtx<'a> {
                 let v = self.lower_expr(bc, val);
                 if let Some(ystub) = bc.yield_stub {
                     if !bc.terminated {
+                        let defers = self.cleanup_snapshot_to_loop(bc, 0);
+                        if !defers.is_empty() {
+                            bc.yield_defers.push((bc.cur_block, defers));
+                        }
                         let next_bb = bc.func.add_block();
                         bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
                             callee: Operand::FuncRef(ystub),

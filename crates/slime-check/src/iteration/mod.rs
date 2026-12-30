@@ -10,7 +10,11 @@ impl Checker<'_> {
         body: &HirBlock,
         for_span: Span,
     ) -> Ty {
+        let allow_gen = matches!(iter.kind, HirExprKind::Call { .. }).then_some(iter.id);
+        let prev_allow_gen = self.allow_generator_call_id;
+        self.allow_generator_call_id = allow_gen;
         let iter_ty = self.check_expr(iter, None);
+        self.allow_generator_call_id = prev_allow_gen;
         let iter_res = match self.tctx.resolve(&iter_ty) {
             Ty::View(inner) | Ty::MutView(inner) => *inner,
             other => other,
@@ -171,6 +175,9 @@ impl Checker<'_> {
             }
             (Ty::Named(did, sargs), n) => {
                 if let Some((elem, borrows_self)) = self.user_iter_next_elem(*did, sargs) {
+                    if !borrows_self {
+                        self.mark_moved_if_non_copy(iter, &iter_res);
+                    }
                     let elem_res = self.tctx.resolve(&elem);
                     if n == 1 {
                         self.bind_pattern(&binders[0].1, &elem);
@@ -304,13 +311,7 @@ impl Checker<'_> {
                     })
                     .map(|c| c.fn_id)
             })
-            .or_else(|| self.hir.inherent_methods.get(&(did, "next".to_owned())).copied())
-            .or_else(|| {
-                self.hir
-                    .trait_impl_methods
-                    .get(&(did, "next".to_owned()))
-                    .map(|(_, f)| *f)
-            })?;
+            .or_else(|| self.hir.inherent_methods.get(&(did, "next".to_owned())).copied())?;
         let hfn = self.hir.fns.get(&mid)?;
         if hfn.params.len() != 1 || !hfn.params[0].is_self {
             return None;
@@ -373,6 +374,86 @@ impl Checker<'_> {
         }
     }
 
+}
+
+pub(crate) fn hir_fn_has_yield(hir: &HirModule, did: DefId) -> bool {
+    hir.fns
+        .get(&did)
+        .and_then(|f| f.body.as_ref())
+        .is_some_and(block_has_yield)
+}
+
+fn block_has_yield(block: &HirBlock) -> bool {
+    block.stmts.iter().any(|s| match &s.kind {
+        HirStmtKind::Let { init, else_branch, .. } => {
+            expr_has_yield(init) || else_branch.as_deref().is_some_and(block_has_yield)
+        }
+        HirStmtKind::Assign { value, .. } => expr_has_yield(value),
+        HirStmtKind::Expr { expr, .. } => expr_has_yield(expr),
+        HirStmtKind::Defer { body, .. } | HirStmtKind::ErrDefer { body, .. } => expr_has_yield(body),
+        HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => false,
+    }) || block.tail.as_deref().is_some_and(expr_has_yield)
+}
+
+fn expr_has_yield(expr: &HirExpr) -> bool {
+    match &expr.kind {
+        HirExprKind::Yield(_) => true,
+        HirExprKind::Block(b)
+        | HirExprKind::Loop { body: b, .. }
+        | HirExprKind::ComptimeFor { body: b, .. }
+        | HirExprKind::Provide { body: b, .. } => block_has_yield(b),
+        HirExprKind::If { cond, then_branch, else_branch } => {
+            expr_has_yield(cond)
+                || block_has_yield(then_branch)
+                || else_branch.as_deref().is_some_and(expr_has_yield)
+        }
+        HirExprKind::While { cond, body, .. } => expr_has_yield(cond) || block_has_yield(body),
+        HirExprKind::For { iter, body, .. } => expr_has_yield(iter) || block_has_yield(body),
+        HirExprKind::Match { scrutinee, arms } => {
+            expr_has_yield(scrutinee)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(expr_has_yield) || expr_has_yield(&a.body)
+                })
+        }
+        HirExprKind::Binary { lhs, rhs, .. } | HirExprKind::Index { base: lhs, index: rhs } => {
+            expr_has_yield(lhs) || expr_has_yield(rhs)
+        }
+        HirExprKind::Unary { expr: e, .. }
+        | HirExprKind::Try(e)
+        | HirExprKind::Field { base: e, .. }
+        | HirExprKind::FieldProject { base: e, .. }
+        | HirExprKind::TypeApply { expr: e, .. }
+        | HirExprKind::Return(Some(e))
+        | HirExprKind::Break { value: Some(e), .. } => expr_has_yield(e),
+        HirExprKind::Call { callee, args, .. } => {
+            expr_has_yield(callee) || args.iter().any(|a| expr_has_yield(&a.value))
+        }
+        HirExprKind::MethodCall { base, args, .. } => {
+            expr_has_yield(base) || args.iter().any(|a| expr_has_yield(&a.value))
+        }
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => es.iter().any(expr_has_yield),
+        HirExprKind::StructLit { fields, rest, .. } => {
+            fields.iter().any(|(_, e, _)| expr_has_yield(e))
+                || rest.as_deref().is_some_and(expr_has_yield)
+        }
+        HirExprKind::MapLit(ps) => ps.iter().any(|(k, v)| expr_has_yield(k) || expr_has_yield(v)),
+        HirExprKind::ArrayRepeat { value, count, .. } => {
+            expr_has_yield(value) || expr_has_yield(count)
+        }
+        HirExprKind::Assert { cond, message } => {
+            expr_has_yield(cond) || message.as_deref().is_some_and(expr_has_yield)
+        }
+        HirExprKind::Closure { .. }
+        | HirExprKind::Literal(_)
+        | HirExprKind::Path { .. }
+        | HirExprKind::EnumShorthand { .. }
+        | HirExprKind::Range { .. }
+        | HirExprKind::FormatString { .. }
+        | HirExprKind::Return(None)
+        | HirExprKind::Break { value: None, .. }
+        | HirExprKind::Continue { .. }
+        | HirExprKind::Error => false,
+    }
 }
 
 #[cfg(test)]

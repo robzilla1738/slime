@@ -55,7 +55,7 @@ pub(super) struct T10State {
     drop_fns: HashMap<Type, FuncId>,
     pub(super) trait_self_override: Option<(DefId, Ty)>,
     default_trait_methods: HashMap<(DefId, DefId, Type), FuncId>,
-    pub(super) generators: HashMap<DefId, (StructId, FuncId, Type)>,
+    pub(super) generators: HashMap<DefId, (StructId, FuncId, Type, Option<FuncId>)>,
 }
 
 /// Returns `true` if `ty` is or transitively contains a `T10` owned heap handle
@@ -1567,7 +1567,8 @@ impl<'a> MirLowerCtx<'a> {
                 .enumerate()
                 .map(|(i, f)| (i as u32, f.ty.clone()))
                 .collect();
-            let idx = self.t10.drop_fns.len();
+            let idx = self.synth_counter;
+            self.synth_counter += 1;
             let mut f = Function::new(format!("__t10_env_drop_{idx}"), Type::Unit, span);
             let p_ml = f.add_param(
                 "p",

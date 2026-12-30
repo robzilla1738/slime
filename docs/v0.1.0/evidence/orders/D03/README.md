@@ -2,9 +2,10 @@
 
 - **Work order:** `docs/v0.1.0/work/D03.md`
 - **Branch:** `v0.1.0/work/D03-loops-and-closures-that-go-anywhere`
-- **Base commit (`origin/v0.1.0/integration`):** `24f28042` (merged `c1e77ac7` / `P02` prior to submit)
+- **Base commit (`origin/v0.1.0/integration`):** `24f28042` (merged `P02` `c1e77ac7`, `L11` `35341d32`, and `L09` `115b7d6b` prior to Round 2 submit)
 - **Proof-first failing commit:** `1047286f`
-- **Tested code commit:** `42f7b542`
+- **Tested Round 1 code commit:** `42f7b542`
+- **Round 2 review fixes:** addresses all 12 defects + 4 minors from early blind review (`#428`) plus `contracts/v007_ops.toml` `sort_by_key` entries and `std/iter.slime` `i64::MIN` `rev()` fix
 - **Host / toolchain:** `Darwin 27.3.0 arm64`, `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `Homebrew clang version 23.1.8`, `node v26.15.1`, `Python 3.15.3`
 - **Status of `yield`:** **proposed** (pure-MIR stackless state-machine lowering implemented behind `-> Iter<T>` functions; syntax/semantics remain marked proposed pending spec finalization)
 
@@ -13,7 +14,8 @@
 1. **User `Iterator<T>` trait and lending safety (`std/iter.slime`, `slime-check/src/iteration/`, `slime-lower/src/iter/`):**
    - `trait Iterator<T> { fn next(mut self) -> Option<T> }` usable directly in `for` loops, including non-Copy owned iterators with drop safety.
    - `BuiltinSym::Iter => Self::Iter(Box::new(arg0(Self::Error)))` and `Ord`-bounded `Vec.sort_by_key`.
-   - Temporary `sort_by_key -> collections` helper fallback in `std_imports.rs`, `forms/item/registration.rs`, and `relower.rs` (agreed with `L09` in `#399` while `L09` holds `contracts/v007_ops.toml`).
+   - Added `Vec.sort_by_key` and `{Array, Slice}.sort_by_key` entries to `contracts/v007_ops.toml` (`std_mod = "collections"`, `std_helper = true`) and removed the temporary `sort_by_key -> collections` fallbacks from `std_imports.rs`, `forms/item/registration.rs`, and `relower.rs`.
+   - Fixed `RangeIter.rev()` in `std/iter.slime` when `step == i64::MIN` (avoids `-self.step` overflow).
 2. **`yield` generator functions (**proposed**):**
    - Contextual `yield` parsing, formatting, incremental span relocation, and AST/HIR/DB hashing (`ExprKind::Yield`, `HirExprKind::Yield`, tag `34`).
    - Checker rules: `E0314` outside `-> Iter<T>` or inside a closure, `E0510` inside `@gpu`. Allows `Unit` body tail when `saw_yield` is set.
@@ -44,6 +46,22 @@ During Phase B2b/B2c, two real bugs were caught and fixed at root cause:
 1. **LLVM `-O0` ASan SEGV in `five_patterns`:** `shake.rs` dropped and compacted non-capturing closure vtables because Phase B2 emitted a raw `Rvalue::Aggregate([0, vt_id])` bypassing `MirIntrinsic::FatPtrMake`. Routing empty-env closures through `FatPtrMake` with zero-alloc ZST no-drop fast paths across VM, Cranelift, and LLVM fixed ASan/UBSan cleanly while keeping `alloc_count == 0`.
 2. **Speed-lab `c38_zip_filtered_zero_alloc` `+76.02%` retired instructions:** `PullIter::Filter` emitted a nested loop that blocked LLVM `-O3` unrolling. Introducing a shared `latch` block in `emit_fused_pull_zip` matched the hand-written loop (`243` vs `241` static instructions, `-0.00%` retired instructions).
 
+## Round 2 Fixes (Blind Review `#428`)
+
+1. **Duplicate `__t10_env_drop_0` symbol (`crates/slime-lower/src/t10.rs`):** allocate unique IDs from `self.synth_counter` instead of unused `self.t10.drop_fns.len()`. Verified with 2+ `String`-capturing `Box<Fn>` closures across all 4 backends + ASan/UBSan + Wasm32 (`two_string_box_fn`).
+2. **`sort_by_key(|it| it.name.as_str())` borrow escape (`crates/slime-lower/src/sort.rs`):** inline borrowed-`str` key closures inside `sort_key_operation` (avoiding returning a borrowed `Slice` from `__sort_key_N`) and deref `Ty::View(Ty::String)` before `buffer_view`. Verified across all 4 backends (`sort_by_key_str`).
+3. **Generator `defer` on early `break` & `defer { yield }` (`crates/slime-lower/src/iter/yield_gen.rs`, `core/expr.rs`, `checker/expr.rs`):** reject `yield` inside `defer`/`errdefer` (`E0314`); record active `defer` snapshots per yield block and synthesize an idempotent `__gen_drop_<fid>` called at `exit_bb` (`gen_defer_break` prints `"10\ndefer\n"`).
+4. **2-binder user iterator (`crates/slime-lower/src/iter/for_loop.rs`):** allocate sequential `usize` counter local incremented with `CheckedAdd` in `step_bb` for non-tuple 2-binder user iterators (`user_iter_2binder` = `360` across all 4 backends).
+5. **Non-`Copy` user iterator reuse (`crates/slime-check/src/iteration/mod.rs`):** call `mark_moved_if_non_copy(iter, &iter_res)` when `!borrows_self` so reuse after `for` fails with `E0407`.
+6. **`FnMut` `Copy` capture snapshot (`crates/slime-check/src/closures/mod.rs`):** mark mutably captured outer bindings (even `Copy`) moved in `self.moved_locals` for stored/boxed `FnMut`/`FnOnce` closures so subsequent reads fail with `E0407` instead of seeing a stale snapshot (preserving `make_counter` which returns the closure without re-reading the moved local).
+7. **Stored, chained, and generic generators (`crates/slime-check/src/checker/items.rs`, `calls/mod.rs`, `iteration/mod.rs`):** reject generic `yield` functions and generator calls outside direct `for x in gen(...)` with `E0510`.
+8. **Double `yield` of non-`Copy` value (`crates/slime-check/src/checker/expr.rs`):** use `mark_moved_if_non_copy` instead of `record_move` so the second `yield s` fails with `E0407`.
+9. **`skip`/`take` past `u32::MAX` (`crates/slime-lower/src/iter/mod.rs`):** saturate `U64`/`I64` counts `> u32::MAX` to `u32::MAX` instead of trapping (`big_skip_take` passes VM64, Cranelift JIT, LLVM `-O3`).
+10. **`zip`+`filter` over non-`Copy` `Vec<String>` (`crates/slime-lower/src/iter/zip.rs`):** borrow non-`Copy` items as `&T` inside `PullIter::Filter` instead of calling `clone_place` (note: `PullIter::Seq` still clones row elements into tuple storage — `zip_filter_str` runs with `allocs=12, frees=12` for 7 initial allocs, zero leaks; disclosed below).
+11. **Unrelated trait with `fn next` (`crates/slime-check/src/iteration/mod.rs`, `crates/slime-lower/src/iter/for_loop.rs`):** removed generic `trait_impl_methods` fallback so only `Iterator`, `LendingIterator`, or inherent `next` qualify (`E0322`).
+12. **Effectful `sort_by_key` closure (`crates/slime-check/src/collections.rs`):** reuse `expr_callable_caps_with_env` and reject effectful key closures with `E0315`.
+- **Minor items fixed:** `yield - 1i32` binary subtraction vs `yield -1i32` unary negation (`loops.rs`); order-insensitive `Ty::Closure.needs` unification (`ty.rs`); `HirStmtKind::Assign` scan in `for_each_loop_break_expr_for` (`views/storage.rs`); `IterTerm::Count` switched to `CheckedAdd` (`iter/mod.rs`).
+
 ## Verification Commands & Results
 
 ```bash
@@ -65,13 +83,13 @@ Observed results:
 - `slime-syntax`: all 11 suites passed (including `d03_labels_yield` 3/3, `parser_fuzz`, `repo_corpus_roundtrip`, `form_layout`, `incremental`).
 - `slime-hir`: all 6 suites passed.
 - `slime-db`: `lib` 12/12, `apps_check` 1/1, `b02_incremental_soundness` 2/2 (1 ignored), `b02_review_db_adversarial` 7/7, `db_suite` 39/39, `embedded_inputs` 2/2, `h14_incremental_literal_coercion` 1/1, `incremental_trials` 2/2 (8 ignored), `pkg_incremental` 7/7, `r06_edition_roundtrip` 1/1. (`r13_repo_attack` failed on pre-existing `L03` bug — see Open Items.)
-- `slime-check`: `lib` 24/24, `d03_proof` 6/6, `h08_module_layout` 2/2, `l04_traits_and_inference` 11/11, `l05_linear_and_errors_proof`, `l06_effects_proof`, `l06_review_effects_adversarial`, `linear`, `negative_tests`, `ownership_matrix` 3/3, `s01_task_semantics` 4/4, `t05_views` — all passed.
-- `slime-lower`: `d03_full_parity` 4/4 (VM + Cranelift JIT `verify_memory: true` + LLVM `-O0` ASan/UBSan + LLVM `-O3` + freestanding Wasm32 Node.js, including 32-bit `compile_to_mir_for_target` on `five_patterns`), `d03_proof` 8/8 (`allocs == frees`, 0 allocs on non-capturing closures), `d03_iter_fusion_40` 1/1 (all 40 chains parity + 0 VM allocs + `<= +1.5%` static LLVM `-O3` instructions), `t10_dyn_closures_shared_parity` 3/3 (preserves `order_policy.wasm == 734 B`), `collections` 8/8, `ranges` 2/2, `t06_collections_parity` 2/2, `trait_generics` 2/2, `l04_lowering_parity` 5/5, `l04_review_adversarial` 7/7, `l05_cleanup_and_from` 4/4, `l05_review_adversarial` 5/5. (`lists_maps_closures::{fix3a,fix4}` failed on pre-existing `L06` `E0315` rule — see Open Items.)
+- `slime-check`: `lib` 24/24, `d03_proof` 7/7 (incl. `d03_round2_review_regressions`), `h08_module_layout` 2/2, `l04_traits_and_inference` 11/11, `l05_linear_and_errors_proof`, `l06_effects_proof`, `l06_review_effects_adversarial`, `linear`, `negative_tests`, `ownership_matrix` 3/3, `s01_task_semantics` 4/4, `t05_views` — all passed.
+- `slime-lower`: `d03_full_parity` 5/5 (incl. Round 2 regressions across VM + Cranelift JIT `verify_memory: true` + LLVM `-O0` ASan/UBSan + LLVM `-O3` + freestanding Wasm32 Node.js, including 32-bit `compile_to_mir_for_target` on `five_patterns`), `d03_proof` 8/8 (`allocs == frees`, 0 allocs on non-capturing closures), `d03_iter_fusion_40` 1/1 (all 40 chains parity + 0 VM allocs + `<= +1.5%` static LLVM `-O3` instructions), `t10_dyn_closures_shared_parity` 3/3 (preserves `order_policy.wasm == 734 B`), `collections` 8/8, `ranges` 2/2, `t06_collections_parity` 2/2, `trait_generics` 2/2, `l04_lowering_parity` 5/5, `l04_review_adversarial` 7/7, `l05_cleanup_and_from` 4/4, `l05_review_adversarial` 5/5. (`lists_maps_closures::{fix3a,fix4}` failed on pre-existing `L06` `E0315` rule — see Open Items.)
 - `slime-stdlib`: `stdlib_check` 4/4, `v05_stdlib` 3/3.
 - `slime-cranelift`: `differential` 15/15, `t10_t13b_jit` 3/3.
 - `slime-llvm`: `differential` 15/15, `t10_shared_dyn_closures_llvm` 2/2.
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: 0 warnings, 0 errors (re-run on `slime-lower`, `slime-check`, `slime-cli` after `zip.rs` edit: 0 warnings, 0 errors).
-- `bash tools/check_docs_codeblocks.sh`: `OK: verified 92 slime code blocks (check=11, run=44, compile_fail=37, ignore=0, legacy_spec_fragments=0)`.
+- `bash tools/check_docs_codeblocks.sh`: `OK: verified 94 slime code blocks (check=11, run=46, compile_fail=37, ignore=0, legacy_spec_fragments=0)`.
 - `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`: passed (177 work orders, 45 gates, 28 inherited tickets, 427 source items traced).
 - `git diff --check`: clean.
 
@@ -192,7 +210,9 @@ The initial concurrent-load `ci_perf_guard.py` run showed single-run timing spik
 ## Remaining Risks & Open Items
 
 - **`yield` status:** explicitly **proposed**; full language-level stabilization belongs to spec review.
-- **`contracts/v007_ops.toml` `Vec.sort_by_key` entry:** deferred until after `L09` merges (temporary `sort_by_key -> collections` fallback in `std_imports.rs`, `forms/item/registration.rs`, and `relower.rs`, per `#399`).
+- **`zip`+`filter` over non-`Copy` `Vec<String>`:** predicate clones in `PullIter::Filter` are eliminated by shared borrowing (`&T`); `PullIter::Seq` still clones non-`Copy` row elements into tuple storage (`zip_filter_str` runs with `allocs=12, frees=12` for 7 initial allocs, zero leaks). Borrowing rows through `PullIter::Zip` tuples is left as follow-up.
+- **Generator consumer early-`return`:** `__gen_drop_<fid>` runs active `defer` cleanups on consumer early `break` (and normal exhaustion as a no-op); early `return` from inside `for v in gen()` is not yet hooked into `owned_scopes` custom drop calls.
+- **`contracts/v007_ops.toml` `Vec.sort_by_key` & `{Array, Slice}.sort_by_key`:** now added directly in `contracts/v007_ops.toml` after `L09` merged at `115b7d6b`; temporary `slime-hir` fallbacks removed.
 - **`crates/slime-cli/src/upgrade.rs` & `crates/slime-pkg/src/trust.rs`:** minimal exhaustive-match updates claimed on D03 after `P02` merged at `c1e77ac7`.
 - **Pre-existing upstream failures (not introduced by D03):**
   - `slime-db --test r13_repo_attack`: panics at `crates/slime-lower/src/collections/storage.rs:54` (`L03` commit `4813c218`) on `conformance/cases/feature/ownership_clone_derive.slime` step 1.

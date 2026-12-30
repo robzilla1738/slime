@@ -1268,6 +1268,7 @@ pub(crate) struct BodyCtx {
     moved_owned: std::collections::HashSet<LocalId>,
     conc_locals: HashMap<LocalId, conc::ConcKind>,
     yield_stub: Option<FuncId>,
+    yield_defers: Vec<(BlockId, Vec<HirExpr>)>,
 }
 
 impl BodyCtx {
@@ -1292,6 +1293,7 @@ impl BodyCtx {
             moved_owned: std::collections::HashSet::new(),
             conc_locals: HashMap::new(),
             yield_stub: None,
+            yield_defers: Vec::new(),
         }
     }
     fn new_temp(&mut self, ty: Type, span: MirSpan) -> LocalId {

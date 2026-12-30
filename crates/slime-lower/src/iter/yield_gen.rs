@@ -28,6 +28,7 @@ pub(crate) struct GeneratorArtifacts {
     pub(crate) gen_struct: StructId,
     pub(crate) init_fn: Function,
     pub(crate) next_fn: Function,
+    pub(crate) yield_states: Vec<(BlockId, u32)>,
 }
 
 #[derive(Clone)]
@@ -987,7 +988,8 @@ pub(crate) fn split_generator_cfg(
         span,
     });
 
-    GeneratorArtifacts { gen_struct, init_fn, next_fn }
+    let yield_states = sites.iter().map(|s| (s.block, s.state_id)).collect();
+    GeneratorArtifacts { gen_struct, init_fn, next_fn, yield_states }
 }
 
 pub(crate) fn hir_block_contains_yield(block: &HirBlock) -> bool {
@@ -1112,10 +1114,67 @@ impl<'a> MirLowerCtx<'a> {
                 span,
             });
         }
+        let yield_defers = std::mem::take(&mut bc.yield_defers);
         let artifacts = split_generator_cfg(&mut self.module, &bc.func, yield_stub, &elem_ty, opt_eid);
+        let gen_struct = artifacts.gen_struct;
         self.module.functions[fid.index()] = artifacts.init_fn;
         let next_fid = self.module.add_function(artifacts.next_fn);
-        self.t10.generators.insert(hfn.def_id, (artifacts.gen_struct, next_fid, elem_ty));
+        let drop_fid = if yield_defers.is_empty() {
+            None
+        } else {
+            let gen_ty = Type::Struct(gen_struct);
+            let mut df = Function::new(format!("__gen_drop_{}", fid.0), Type::Unit, span);
+            df.is_no_alloc = hfn.attrs.is_no_alloc;
+            let self_ml = df.add_param(
+                "self",
+                Type::Ref { mutable: true, inner: Box::new(gen_ty) },
+                true,
+                span,
+            );
+            let entry_bb = df.add_block();
+            df.entry_block = entry_bb;
+            let done_bb = df.add_block();
+            let mut dbc = BodyCtx::empty(df, entry_bb);
+            dbc.is_ref_param.insert(self_ml, true);
+            let state_op = dbc.value(
+                Type::U32,
+                Rvalue::Use(Operand::Copy(Place::local(self_ml).deref().field(0))),
+                span,
+            );
+            dbc.emit(Statement::Assign {
+                place: Place::local(self_ml).deref().field(0),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::MAX))),
+                span,
+            });
+            let mut targets = Vec::new();
+            for (bb, defers) in yield_defers {
+                if let Some(&(_, sid)) = artifacts.yield_states.iter().find(|(b, _)| *b == bb) {
+                    let arm_bb = dbc.func.add_block();
+                    dbc.cur_block = arm_bb;
+                    dbc.terminated = false;
+                    self.emit_cleanup_exprs(&mut dbc, &defers);
+                    if !dbc.terminated {
+                        dbc.jumps(done_bb);
+                    }
+                    targets.push((u64::from(sid), arm_bb));
+                }
+            }
+            dbc.func.block_mut(entry_bb).set_term(Terminator::SwitchInt {
+                discr: state_op,
+                targets,
+                otherwise: done_bb,
+                span,
+            });
+            dbc.cur_block = done_bb;
+            dbc.terminated = false;
+            dbc.func.block_mut(done_bb).set_term(Terminator::Return {
+                value: Operand::Const(ConstValue::Unit),
+                span,
+            });
+            dbc.func.needs = self.helper_needs(&dbc.func);
+            Some(self.module.add_function(dbc.func))
+        };
+        self.t10.generators.insert(hfn.def_id, (gen_struct, next_fid, elem_ty, drop_fid));
     }
 
     pub(crate) fn try_lower_generator_for(
@@ -1149,7 +1208,7 @@ impl<'a> MirLowerCtx<'a> {
             gbc.owned_scopes.push(Vec::new());
             self.lower_generator_fn_body(&hfn, fid, hbody, gbc, &elem_chk);
         }
-        let (gen_struct, next_fid, elem_ty) = self.t10.generators[did].clone();
+        let (gen_struct, next_fid, elem_ty, gen_drop_fid) = self.t10.generators[did].clone();
         let param_tys: Vec<Type> = self.module.functions[fid.index()]
             .locals
             .iter()
@@ -1226,6 +1285,18 @@ impl<'a> MirLowerCtx<'a> {
         bc.jumps(head_bb);
         bc.cur_block = exit_bb;
         bc.terminated = false;
+        if let Some(drop_fid) = gen_drop_fid {
+            let g_drop_ref = bc.new_temp(
+                Type::Ref { mutable: true, inner: Box::new(Type::Struct(gen_struct)) },
+                span,
+            );
+            bc.emit(Statement::Assign {
+                place: Place::local(g_drop_ref),
+                rvalue: Rvalue::Borrow { mutable: true, place: Place::local(g_ml) },
+                span,
+            });
+            let _ = self.emit_direct_call(bc, drop_fid, vec![Operand::Move(Place::local(g_drop_ref))], span);
+        }
         if g_needs_drop {
             bc.emit(Statement::Drop { place: Place::local(g_ml), span });
             if let Some(scope) = bc.owned_scopes.last_mut() {

@@ -267,12 +267,18 @@ impl<'a> MirLowerCtx<'a> {
                 self.emit_pull_step_with_retry(bc, inner, item, check_bb, on_none, span, Some(loop_bb));
                 bc.cur_block = check_bb;
                 bc.terminated = false;
-                let pred_arg = if self.module.is_type_copy(&inner_ty) {
-                    Operand::Copy(Place::local(item))
+                let (pred_arg, pred_ty) = if self.module.is_type_copy(&inner_ty) {
+                    (Operand::Copy(Place::local(item)), inner_ty.clone())
                 } else {
-                    self.clone_place(bc, Place::local(item), &inner_ty, span)
+                    let ref_ty = Type::Ref { mutable: false, inner: Box::new(inner_ty.clone()) };
+                    let r = bc.value(
+                        ref_ty.clone(),
+                        Rvalue::Borrow { mutable: false, place: Place::local(item) },
+                        span,
+                    );
+                    (r, ref_ty)
                 };
-                let Some(keep) = self.eval_iter_closure(bc, pred, pred_arg, &inner_ty, span) else {
+                let Some(keep) = self.eval_iter_closure(bc, pred, pred_arg, &pred_ty, span) else {
                     bc.jumps(on_none);
                     return;
                 };

@@ -142,12 +142,18 @@ impl<'a> Parser<'a> {
                     | TokenKind::While
                     | TokenKind::Loop
                     | TokenKind::Label(_)
-                    | TokenKind::Minus
                     | TokenKind::Bang
                     | TokenKind::Tilde
                     | TokenKind::Pipe
                     | TokenKind::PipePipe
             )
+            || (same_line
+                && next.kind == TokenKind::Minus
+                && !self
+                    .source
+                    .as_bytes()
+                    .get(next.span.end as usize)
+                    .is_some_and(|b| b.is_ascii_whitespace()))
     }
 
     pub(crate) fn parse_yield_expr(&mut self) -> Expr {

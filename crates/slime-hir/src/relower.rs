@@ -144,7 +144,7 @@ pub fn relower_module(
         && (!hir.source_editions.is_empty()
             || new_method_names
                 .iter()
-                .any(|m| m == "sort_by_key" || !slime_diagnostics::builtins::std_modules_for_method(m).is_empty()))
+                .any(|m| !slime_diagnostics::builtins::std_modules_for_method(m).is_empty()))
     {
         return Err(RelowerFallback);
     }

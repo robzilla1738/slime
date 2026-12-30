@@ -427,6 +427,13 @@ impl Checker<'_> {
         let is_gen_unit = self.saw_yield
             && matches!(self.tctx.resolve(&ret_ty), Ty::Iter(_))
             && matches!(self.tctx.resolve(&body_ty), Ty::Unit);
+        if self.saw_yield && !f.generics.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error("generic `yield` generator functions (proposed) are not yet supported")
+                    .with_code("E0510")
+                    .with_primary(f.span, "remove generic parameters from `yield` generator"),
+            );
+        }
         if ret_ty != Ty::Unit && !is_gen_unit && !self.tctx.unify_coerce(&body_ty, &ret_ty) {
             let tail_span = body.tail.as_ref().map(|t| t.span).unwrap_or(body.span);
             self.type_mismatch(tail_span, &ret_ty, &body_ty);

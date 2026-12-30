@@ -132,7 +132,6 @@ pub fn required_std_helpers(
 ) -> &'static [&'static str] {
     let needed = referenced_methods.iter().any(|method| {
         slime_diagnostics::builtins::std_helper_modules_for_method(method).contains(&mod_name)
-            || (mod_name == "collections" && method == "sort_by_key")
     });
     if !needed {
         return &[];

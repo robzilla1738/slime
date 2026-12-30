@@ -506,13 +506,13 @@ fn for_each_loop_break_expr_for<'a>(
         }
         HirExprKind::Block(b) | HirExprKind::ComptimeFor { body: b, .. } => {
             for stmt in &b.stmts {
-                if let HirStmtKind::Expr { expr, .. } = &stmt.kind {
+                if let HirStmtKind::Expr { expr, .. } | HirStmtKind::Assign { value: expr, .. } = &stmt.kind {
                     for_each_loop_break_expr_for(expr, target_label, nested, visit);
                 } else if let HirStmtKind::Let { init, else_branch, .. } = &stmt.kind {
                     for_each_loop_break_expr_for(init, target_label, nested, visit);
                     if let Some(eb) = else_branch {
                         for stmt in &eb.stmts {
-                            if let HirStmtKind::Expr { expr, .. } = &stmt.kind {
+                            if let HirStmtKind::Expr { expr, .. } | HirStmtKind::Assign { value: expr, .. } = &stmt.kind {
                                 for_each_loop_break_expr_for(expr, target_label, nested, visit);
                             }
                         }
@@ -534,7 +534,7 @@ fn for_each_loop_break_expr_for<'a>(
                     for_each_loop_break_expr_for(t, target_label, true, visit);
                 }
                 for stmt in &body.stmts {
-                    if let HirStmtKind::Expr { expr, .. } = &stmt.kind {
+                    if let HirStmtKind::Expr { expr, .. } | HirStmtKind::Assign { value: expr, .. } = &stmt.kind {
                         for_each_loop_break_expr_for(expr, target_label, true, visit);
                     }
                 }
@@ -546,7 +546,7 @@ fn for_each_loop_break_expr_for<'a>(
                     for_each_loop_break_expr_for(t, target_label, true, visit);
                 }
                 for stmt in &body.stmts {
-                    if let HirStmtKind::Expr { expr, .. } = &stmt.kind {
+                    if let HirStmtKind::Expr { expr, .. } | HirStmtKind::Assign { value: expr, .. } = &stmt.kind {
                         for_each_loop_break_expr_for(expr, target_label, true, visit);
                     }
                 }
@@ -559,7 +559,7 @@ fn for_each_loop_break_expr_for<'a>(
         } => {
             for_each_loop_break_expr_for(cond, target_label, nested, visit);
             for stmt in &then_branch.stmts {
-                if let HirStmtKind::Expr { expr, .. } = &stmt.kind {
+                if let HirStmtKind::Expr { expr, .. } | HirStmtKind::Assign { value: expr, .. } = &stmt.kind {
                     for_each_loop_break_expr_for(expr, target_label, nested, visit);
                 }
             }

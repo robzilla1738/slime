@@ -602,13 +602,7 @@ impl<'a> MirLowerCtx<'a> {
                     })
                     .map(|c| c.fn_id)
             })
-            .or_else(|| self.hir.inherent_methods.get(&(did, "next".to_owned())).copied())
-            .or_else(|| {
-                self.hir
-                    .trait_impl_methods
-                    .get(&(did, "next".to_owned()))
-                    .map(|(_, f)| *f)
-            });
+            .or_else(|| self.hir.inherent_methods.get(&(did, "next".to_owned())).copied());
         let Some(mid) = mid else { return false };
         let Some(hfn) = self.hir.fns.get(&mid).cloned() else { return false };
         if hfn.params.len() != 1 || !hfn.params[0].is_self || hfn.body.is_none() {
@@ -660,6 +654,21 @@ impl<'a> MirLowerCtx<'a> {
                 scope.push(it_ml);
             }
         }
+        let indexed_user = binders.len() == 2 && !matches!(&elem_ty, Type::Tuple(_));
+        let user_idx_ml = if indexed_user {
+            let idx_ty = self.lower_checked_ty(&Ty::Int(IntTy::Usize));
+            let zero = if idx_ty == Type::U64 {
+                ConstValue::U64(0)
+            } else {
+                ConstValue::U32(0)
+            };
+            Some((
+                bc.value_local(Operand::Const(zero), idx_ty.clone(), span),
+                idx_ty,
+            ))
+        } else {
+            None
+        };
         let head_bb = bc.func.add_block();
         let body_bb = bc.func.add_block();
         let step_bb = bc.func.add_block();
@@ -705,8 +714,9 @@ impl<'a> MirLowerCtx<'a> {
             for (fi, ((_, pat), fty)) in binders.iter().zip(ts.iter()).enumerate() {
                 self.bind_pattern_mir(bc, Place::local(row).field(fi as u32), fty, pat, span);
             }
-        } else if binders.len() == 2 {
-            // Unindexed user iterators don't have a built-in index; treat second binder as element.
+        } else if let Some((idx_ml, _)) = &user_idx_ml {
+            let idx_ty = self.place_ty(&bc.func, &Place::local(*idx_ml));
+            self.bind_pattern_mir(bc, Place::local(*idx_ml), &idx_ty, &binders[0].1, span);
             self.bind_pattern_mir(bc, payload_place, &elem_ty, &binders[1].1, span);
         }
         bc.loop_stack.push(LoopFrame::new(label.map(str::to_owned), exit_bb, step_bb, None));
@@ -718,6 +728,27 @@ impl<'a> MirLowerCtx<'a> {
         bc.locals = saved_locals;
         bc.cur_block = step_bb;
         bc.terminated = false;
+        if let Some((idx_ml, idx_ty)) = user_idx_ml {
+            let one = if idx_ty == Type::U64 {
+                ConstValue::U64(1)
+            } else {
+                ConstValue::U32(1)
+            };
+            let next_i = bc.value(
+                idx_ty,
+                Rvalue::BinaryOp {
+                    op: BinOp::CheckedAdd,
+                    lhs: Operand::copy_local(idx_ml),
+                    rhs: Operand::Const(one),
+                },
+                span,
+            );
+            bc.emit(Statement::Assign {
+                place: Place::local(idx_ml),
+                rvalue: Rvalue::Use(next_i),
+                span,
+            });
+        }
         bc.jumps(head_bb);
         bc.cur_block = exit_bb;
         bc.terminated = false;

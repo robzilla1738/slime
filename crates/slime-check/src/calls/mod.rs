@@ -28,6 +28,22 @@ impl Checker<'_> {
         // Check Law of Exclusivity across all call arguments!
         self.check_exclusivity_in_args(args);
 
+        if let HirExprKind::Path {
+            res: Resolution::Def(did),
+            ..
+        } = &callee.kind
+        {
+            if crate::checker::iteration::hir_fn_has_yield(self.hir, *did)
+                && self.allow_generator_call_id != Some(call_id)
+            {
+                self.diagnostics.push(
+                    Diagnostic::error("`yield` generator functions (proposed) must be consumed directly in a `for` loop")
+                        .with_code("E0510")
+                        .with_primary(call_span, "storing or chaining a `yield` generator is not yet supported"),
+                );
+            }
+        }
+
         // Built-in free functions & constructors.
         if let HirExprKind::Path {
             res: Resolution::Builtin(sym),

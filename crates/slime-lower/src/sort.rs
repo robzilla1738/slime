@@ -186,7 +186,18 @@ impl MirLowerCtx<'_> {
         } else {
             elem
         };
-        let (target, values) = if let HirExprKind::Closure { params, body, .. } = &key_expr.kind {
+        let key_is_borrowed_str = key_is_text && !matches!(key_chk, Ty::String);
+        let inline_str_closure = if key_is_borrowed_str {
+            match &key_expr.kind {
+                HirExprKind::Closure { params, body, .. } => Some((params.as_slice(), body.as_ref())),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (target, values) = if inline_str_closure.is_some() {
+            (None, Vec::new())
+        } else if let HirExprKind::Closure { params, body, .. } = &key_expr.kind {
             let (id, extras) = self.synthesize_closure_callback(
                 bc,
                 "sort_key",
@@ -239,7 +250,17 @@ impl MirLowerCtx<'_> {
             by_ref,
             bits,
         };
-        let function = self.sort_key_operation(bc, &index_ty, &captures, access, key_ty, key_chk, key_is_text, span);
+        let function = self.sort_key_operation(
+            bc,
+            &index_ty,
+            &captures,
+            access,
+            key_ty,
+            key_chk,
+            key_is_text,
+            inline_str_closure,
+            span,
+        );
         let callback = callbacks::Callback {
             index: 1,
             function,
@@ -268,6 +289,7 @@ impl MirLowerCtx<'_> {
         key_ty: Type,
         key_chk: Ty,
         key_is_text: bool,
+        inline_str_closure: Option<InlineKeyClosure<'_>>,
         span: MirSpan,
     ) -> FuncId {
         let name = format!("__sort_key_op_{}", self.synth_counter);
@@ -314,12 +336,34 @@ impl MirLowerCtx<'_> {
             span,
         });
         bc.cur_block = compare;
-        let callee_opt = if access.target.is_none() {
+        let callee_opt = if access.target.is_none() && inline_str_closure.is_none() {
             extras.pop()
         } else {
             None
         };
         let eval_key = |this: &mut Self, bc: &mut BodyCtx, place: Place| -> LocalId {
+            if let Some((params, body)) = inline_str_closure {
+                let saved = bc.locals.clone();
+                let row_arg = if access.by_ref {
+                    bc.value(access.row_ty.clone(), Rvalue::Borrow { mutable: false, place }, span)
+                } else {
+                    Operand::Copy(place)
+                };
+                let row_ml = bc.value_local(row_arg, access.row_ty.clone(), span);
+                if access.by_ref {
+                    bc.is_ref_param.insert(row_ml, true);
+                }
+                if let Some((_, pat, _)) = params.first() {
+                    if let HirPatternKind::Binding { local, subpattern: None, .. } = &pat.kind {
+                        bc.locals.insert(*local, row_ml);
+                    } else {
+                        this.bind_pattern_mir(bc, Place::local(row_ml), &access.row_ty, pat, span);
+                    }
+                }
+                let op = this.lower_expr_coerced(bc, body, &key_ty, span);
+                bc.locals = saved;
+                return bc.value_local(op, key_ty.clone(), span);
+            }
             let row_arg = if access.by_ref {
                 bc.value(access.row_ty.clone(), Rvalue::Borrow { mutable: false, place }, span)
             } else {
@@ -348,18 +392,18 @@ impl MirLowerCtx<'_> {
         let ka = eval_key(self, &mut bc, a);
         let kb = eval_key(self, &mut bc, b);
         let lt = if key_is_text {
-            let l_view = if matches!(key_chk, Ty::String) {
-                self.buffer_view(&mut bc, Place::local(ka), false, span)
-            } else {
-                bc.func.narrow_views.insert(ka, 8);
-                ka
+            let to_view = |this: &mut Self, bc: &mut BodyCtx, k: LocalId| -> LocalId {
+                if matches!(key_chk, Ty::String) {
+                    this.buffer_view(bc, Place::local(k), false, span)
+                } else if matches!(&key_chk, Ty::View(i) | Ty::MutView(i) if matches!(i.as_ref(), Ty::String)) {
+                    this.buffer_view(bc, Place::local(k).deref(), false, span)
+                } else {
+                    bc.func.narrow_views.insert(k, 8);
+                    k
+                }
             };
-            let r_view = if matches!(key_chk, Ty::String) {
-                self.buffer_view(&mut bc, Place::local(kb), false, span)
-            } else {
-                bc.func.narrow_views.insert(kb, 8);
-                kb
-            };
+            let l_view = to_view(self, &mut bc, ka);
+            let r_view = to_view(self, &mut bc, kb);
             let cmp = self.str_cmp_operand(&mut bc, &Place::local(l_view), &Place::local(r_view), span);
             bc.value(
                 Type::Bool,
@@ -496,6 +540,8 @@ impl MirLowerCtx<'_> {
         self.module.add_function(bc.func)
     }
 }
+
+type InlineKeyClosure<'h> = (&'h [(ParamMode, HirPattern, Option<HirType>)], &'h HirExpr);
 
 struct RowAccess {
     target: Option<FuncId>,

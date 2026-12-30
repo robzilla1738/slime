@@ -277,7 +277,7 @@ impl<'a> MirLowerCtx<'a> {
                         let next_c = bc.value(
                             out_ty.clone(),
                             Rvalue::BinaryOp {
-                                op: BinOp::WrapAdd,
+                                op: BinOp::CheckedAdd,
                                 lhs: Operand::copy_local(res_ml),
                                 rhs: Operand::Const(one),
                             },
@@ -438,10 +438,79 @@ impl<'a> MirLowerCtx<'a> {
     fn lower_u32_count(&mut self, bc: &mut BodyCtx, expr: &HirExpr, span: MirSpan) -> LocalId {
         let raw = self.lower_expr(bc, expr);
         let u32_op = match self.operand_ty(&bc.func, &raw) {
-            Type::U64 => emit_cast(bc, CastKind::U64ToU32Checked, raw, Type::U32, span),
+            Type::U64 => {
+                // Saturate counts above u32::MAX instead of trapping on W64 slices/ranges.
+                let over = bc.value(
+                    Type::Bool,
+                    Rvalue::BinaryOp {
+                        op: BinOp::Gt,
+                        lhs: raw.clone(),
+                        rhs: Operand::Const(ConstValue::U64(u64::from(u32::MAX))),
+                    },
+                    span,
+                );
+                let dst = bc.new_temp(Type::U32, span);
+                let sat_bb = bc.func.add_block();
+                let ok_bb = bc.func.add_block();
+                let join_bb = bc.func.add_block();
+                bc.fork(over, sat_bb, ok_bb, span);
+                bc.cur_block = sat_bb;
+                bc.terminated = false;
+                bc.emit(Statement::Assign {
+                    place: Place::local(dst),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::MAX))),
+                    span,
+                });
+                bc.jumps(join_bb);
+                bc.cur_block = ok_bb;
+                bc.terminated = false;
+                let trunc = emit_cast(bc, CastKind::U64ToU32Checked, raw, Type::U32, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(dst),
+                    rvalue: Rvalue::Use(trunc),
+                    span,
+                });
+                bc.jumps(join_bb);
+                bc.cur_block = join_bb;
+                bc.terminated = false;
+                return dst;
+            }
             Type::I64 => {
                 let u = emit_cast(bc, CastKind::I64ToU64Checked, raw, Type::U64, span);
-                emit_cast(bc, CastKind::U64ToU32Checked, u, Type::U32, span)
+                let over = bc.value(
+                    Type::Bool,
+                    Rvalue::BinaryOp {
+                        op: BinOp::Gt,
+                        lhs: u.clone(),
+                        rhs: Operand::Const(ConstValue::U64(u64::from(u32::MAX))),
+                    },
+                    span,
+                );
+                let dst = bc.new_temp(Type::U32, span);
+                let sat_bb = bc.func.add_block();
+                let ok_bb = bc.func.add_block();
+                let join_bb = bc.func.add_block();
+                bc.fork(over, sat_bb, ok_bb, span);
+                bc.cur_block = sat_bb;
+                bc.terminated = false;
+                bc.emit(Statement::Assign {
+                    place: Place::local(dst),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::MAX))),
+                    span,
+                });
+                bc.jumps(join_bb);
+                bc.cur_block = ok_bb;
+                bc.terminated = false;
+                let trunc = emit_cast(bc, CastKind::U64ToU32Checked, u, Type::U32, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(dst),
+                    rvalue: Rvalue::Use(trunc),
+                    span,
+                });
+                bc.jumps(join_bb);
+                bc.cur_block = join_bb;
+                bc.terminated = false;
+                return dst;
             }
             Type::I32 => emit_cast(bc, CastKind::I32ToU32Checked, raw, Type::U32, span),
             _ => raw,

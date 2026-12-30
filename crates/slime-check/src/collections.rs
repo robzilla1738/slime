@@ -437,6 +437,22 @@ impl Checker<'_> {
                 self.type_mismatch(a.span, &want, &got);
             }
             if method == "sort_by_key" && idx == 0 {
+                let key_caps = crate::checker::effects::providers::expr_callable_caps_with_env(
+                    self,
+                    &a.value,
+                    &Default::default(),
+                );
+                if !key_caps.is_empty() {
+                    let list: Vec<_> = key_caps.into_iter().collect();
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`sort_by_key` key closure must be pure (uses {{ {} }})",
+                            list.join(", ")
+                        ))
+                        .with_code("E0315")
+                        .with_primary(a.span, "effectful key closure is not allowed in `sort_by_key`"),
+                    );
+                }
                 let ret_ty = match self.tctx.resolve(&got) {
                     Ty::Fn { ret, .. } | Ty::Closure { ret, .. } => Some(self.tctx.zonk(&ret, true)),
                     _ => None,

@@ -521,9 +521,13 @@ impl Checker<'_> {
             for (_, pat, _) in params {
                 collect_pat_locals(pat, &mut bound);
             }
+            let mut mut_caps_set = HashSet::new();
+            let mut mut_caps = Vec::new();
+            collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
+            for (lid, _) in &mut_caps {
+                mut_caps_set.insert(*lid);
+            }
             if kind == crate::ty::ClosureKind::Fn {
-                let mut mut_caps = Vec::new();
-                collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
                 if let Some((lid, cap_span)) = mut_caps.first() {
                     let cname = self.hir.local(*lid).map_or("?", |l| l.name.as_str());
                     self.diagnostics.push(
@@ -535,9 +539,10 @@ impl Checker<'_> {
                     );
                 }
             }
-            // Stored/returned `Fn`/`FnMut`/`FnOnce` closures pack non-Copy captures by move
-            // into their heap environment (`t10::lower_closure_value`). Record those moves so
-            // subsequent uses of the moved outer binding fail with E0407 instead of UAF/double-free.
+            // Stored/returned `Fn`/`FnMut`/`FnOnce` closures pack captures into their heap
+            // environment (`t10::lower_closure_value`). Mark non-Copy captures and mutably
+            // captured bindings (even Copy) moved so later reads fail with E0407 instead
+            // of observing a stale snapshot or causing UAF/double-free.
             let mut all_caps = Vec::new();
             collect_expr_free_locals(body, &bound, &mut all_caps);
             let mut seen_moved = HashSet::new();
@@ -549,10 +554,12 @@ impl Checker<'_> {
                     continue;
                 };
                 let zonked = self.tctx.zonk(&lty, true);
-                if !matches!(
-                    zonked,
-                    Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::Fn { .. } | Ty::Error | Ty::Infer(_)
-                ) && !self.copy_proven(&zonked)
+                let is_mut_cap = kind != crate::ty::ClosureKind::Fn && mut_caps_set.contains(&lid);
+                if is_mut_cap
+                    || (!matches!(
+                        zonked,
+                        Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::Fn { .. } | Ty::Error | Ty::Infer(_)
+                    ) && !self.copy_proven(&zonked))
                 {
                     self.invalidate_borrowed_views(lid, cap_span);
                     self.moved_locals.insert(lid, cap_span);

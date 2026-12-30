@@ -420,6 +420,8 @@ struct Checker<'a> {
     defer_scopes: Vec<usize>,
     /// True if the current `-> Iter<T>` function body executed a `yield`.
     saw_yield: bool,
+    /// When type-checking `for x in gen(...)`, permits that exact generator call expression.
+    allow_generator_call_id: Option<HirId>,
     /// Cached flag: true iff any struct or enum in this module carries `@linear`.
     module_has_linear: bool,
     /// True if any checked expression contains a `.dispatch(...)` method call.
@@ -509,6 +511,7 @@ impl<'a> Checker<'a> {
             loops: Vec::new(),
             defer_scopes: Vec::new(),
             saw_yield: false,
+            allow_generator_call_id: None,
             module_has_linear,
             saw_gpu_dispatch: false,
             coerced_string_literals: HashSet::new(),

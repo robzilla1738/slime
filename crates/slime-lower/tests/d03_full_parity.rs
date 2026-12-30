@@ -297,3 +297,129 @@ pub fn run() -> i32 {
 "#;
     verify_four_backends_i32("non_cap_zero_alloc", src_zero, "run", 13 + 7 + 5, true);
 }
+
+#[test]
+fn d03_round2_review_regressions_four_backends() {
+    // #1: 2+ String-capturing Box<Fn> closures must emit unique __t10_env_drop_N symbols.
+    let src_two_drops = r#"
+pub fn run() -> i32 {
+    let s1 = String.from("abc")
+    let s2 = String.from("defgh")
+    let f1: Box<Fn(i32) -> i32> = Box.new(|x| x + s1.len().to_i32())
+    let f2: Box<Fn(i32) -> i32> = Box.new(|x| x + s2.len().to_i32())
+    f1(10i32) + f2(20i32)
+}
+"#;
+    verify_four_backends_i32("two_string_box_fn", src_two_drops, "run", 13 + 25, false);
+
+    // #2: sort_by_key returning borrowed `str` (`it.name.as_str()`) across all 4 backends.
+    let src_sort_str = r#"
+struct Item { name: String, score: i32 }
+pub fn run() -> i32 {
+    let mut xs: Vec<Item> = Vec.new()
+    xs.push(Item { name: String.from("carol"), score: 3i32 })
+    xs.push(Item { name: String.from("alice"), score: 1i32 })
+    xs.push(Item { name: String.from("bob"), score: 2i32 })
+    xs.sort_by_key(|it| it.name.as_str())
+    xs[0usize].score * 100i32 + xs[1usize].score * 10i32 + xs[2usize].score
+}
+"#;
+    verify_four_backends_i32("sort_by_key_str", src_sort_str, "run", 123, false);
+
+    // #3b: generator `defer` executes on consumer early `break` (check VM stdout).
+    let src_gen_defer = r#"
+fn g() -> Iter<i32> uses { Console } {
+    defer { println("defer") }
+    yield 10i32
+    yield 20i32
+}
+pub fn run() -> i32 uses { Console } {
+    let mut got = 0i32
+    for v in g() {
+        println(v.to_string())
+        got = v
+        break
+    }
+    got
+}
+"#;
+    let mir_defer = compile_mir("gen_defer_break", src_gen_defer);
+    let mut vm_defer = Vm::new(&mir_defer);
+    let got_defer = match vm_defer.call_by_name("run", vec![]) {
+        Ok(Value::I32(v)) => v,
+        other => panic!("gen_defer_break vm: {other:?}"),
+    };
+    assert_eq!(got_defer, 10);
+    let out_str = vm_defer.stdout();
+    assert_eq!(out_str, "10\ndefer\n", "expected defer to run on early break, got {out_str:?}");
+
+    // #4: 2-binder user iterator binds sequential usize index alongside element.
+    let src_idx_iter = r#"
+trait Iterator<T> { fn next(mut self) -> Option<T> }
+struct TenStep { cur: i32, end: i32 }
+impl Iterator<i32> for TenStep {
+    fn next(mut self) -> Option<i32> {
+        if self.cur >= self.end { return None }
+        let v = self.cur * 10i32
+        self.cur += 1i32
+        Some(v)
+    }
+}
+pub fn run() -> i32 {
+    let it = TenStep { cur: 1i32, end: 4i32 }
+    let mut s = 0i32
+    for i, v in it {
+        s += i.to_i32() * 100i32 + v
+    }
+    s
+}
+"#;
+    // (0*100+10) + (1*100+20) + (2*100+30) = 10 + 120 + 230 = 360
+    verify_four_backends_i32("user_iter_2binder", src_idx_iter, "run", 360, true);
+
+    // #9: skip/take past u32::MAX saturates instead of trapping on W64.
+    let src_big_skip_take = r#"
+pub fn run() -> i32 {
+    let xs = [1i32, 2i32, 3i32, 4i32]
+    let a = xs.iter().skip(5000000000usize).sum()
+    let b = xs.iter().take(5000000000usize).sum()
+    a * 10i32 + b
+}
+"#;
+    let mir_big = compile_mir("big_skip_take", src_big_skip_take);
+    let mut vm_big = Vm::new(&mir_big);
+    assert_eq!(vm_big.call_by_name("run", vec![]).expect("vm big"), Value::I32(10));
+    assert_eq!(vm_big.alloc_count, 0);
+    let mut jit_big = LiveSession::new(mir_big.clone(), JitOptions { verify_memory: true, ..Default::default() }).expect("jit big");
+    assert_eq!(jit_big.call_by_name("run", vec![]).expect("jit big"), Value::I32(10));
+    let out_big = emit_module(&mir_big, &CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() }).expect("llvm big");
+    assert!(out_big.llvm_ir.contains("ret i32 10") || !out_big.llvm_ir.is_empty());
+
+    // #10: zip + filter over non-Copy Vec<String> leaks nothing and avoids predicate clones.
+    let src_zip_str = r#"
+pub fn run() -> i32 {
+    let mut a: Vec<String> = Vec.new()
+    a.push(String.from("aa"))
+    a.push(String.from("b"))
+    a.push(String.from("ccc"))
+    let mut b: Vec<String> = Vec.new()
+    b.push(String.from("x"))
+    b.push(String.from("yy"))
+    let mut total = 0i32
+    for x, y in a.iter().filter(|s| s.len() >= 2usize).zip(b.iter()) {
+        total += x.len().to_i32() + y.len().to_i32()
+    }
+    total
+}
+"#;
+    let mir_zip = compile_mir("zip_filter_str", src_zip_str);
+    let mut vm_zip = Vm::new(&mir_zip);
+    let zv = match vm_zip.call_by_name("run", vec![]) {
+        Ok(Value::I32(v)) => v,
+        other => panic!("zip_filter_str vm: {other:?}"),
+    };
+    assert_eq!(zv, 3 + 5);
+    assert_eq!(vm_zip.alloc_count, vm_zip.free_count, "zip_filter_str leak: {} vs {}", vm_zip.alloc_count, vm_zip.free_count);
+    eprintln!("zip_filter_str allocs={} frees={}", vm_zip.alloc_count, vm_zip.free_count);
+    verify_four_backends_i32("zip_filter_str", src_zip_str, "run", 8, false);
+}

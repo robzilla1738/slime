@@ -462,3 +462,141 @@ fn ok(f: Fn(i32) -> i32) -> i32 uses { Fs } {
 "#,
     );
 }
+
+#[test]
+fn d03_round2_review_regressions() {
+    // #3a: yield inside defer rejected with E0314.
+    assert_has_code(
+        "yield_in_defer_rejected",
+        r#"
+fn bad() -> Iter<i32> {
+    defer { yield 1i32 }
+}
+"#,
+        "E0314",
+    );
+
+    // #5: non-Copy user iterator reused after `for` rejected with E0407.
+    assert_has_code(
+        "non_copy_user_iter_use_after_for",
+        r#"
+trait Iterator<T> { fn next(mut self) -> Option<T> }
+struct Cur { data: String, cur: i32 }
+impl Iterator<i32> for Cur {
+    fn next(mut self) -> Option<i32> {
+        if self.cur > 0i32 { return None }
+        self.cur = 1i32
+        Some(1i32)
+    }
+}
+fn bad() -> usize {
+    let c = Cur { data: String.from("hi"), cur: 0i32 }
+    for v in c { let _ = v }
+    c.data.len()
+}
+"#,
+        "E0407",
+    );
+
+    // #6: reading outer Copy binding after boxed FnMut mutably captured it fails with E0407.
+    assert_has_code(
+        "fn_mut_copy_capture_read_after_rejected",
+        r#"
+fn bad() -> i32 {
+    let mut n = 0i32
+    let mut cb: FnMut(i32) -> i32 = |x| { n += x; n }
+    let a = cb(5i32)
+    let b = cb(3i32)
+    a + b + n
+}
+"#,
+        "E0407",
+    );
+
+    // #7: stored, chained, and generic yield generators rejected cleanly with E0510.
+    assert_has_code(
+        "stored_generator_rejected",
+        r#"
+fn nums(n: i32) -> Iter<i32> {
+    for i in 0i32..n { yield i }
+}
+fn bad() {
+    let g = nums(4i32)
+    for x in g { let _ = x }
+}
+"#,
+        "E0510",
+    );
+    assert_has_code(
+        "chained_generator_rejected",
+        r#"
+fn nums(n: i32) -> Iter<i32> {
+    for i in 0i32..n { yield i }
+}
+fn bad() -> i32 {
+    nums(5i32).filter(|x| x > 1i32).sum()
+}
+"#,
+        "E0510",
+    );
+    assert_has_code(
+        "generic_generator_rejected",
+        r#"
+fn yield_all<T>(xs: Vec<T>) -> Iter<T> {
+    for x in xs { yield x }
+}
+"#,
+        "E0510",
+    );
+
+    // #8: double yield of non-Copy String rejected with E0407.
+    assert_has_code(
+        "double_yield_string_rejected",
+        r#"
+fn bad() -> Iter<String> {
+    let s = String.from("hi")
+    yield s
+    yield s
+}
+"#,
+        "E0407",
+    );
+
+    // #11: unrelated trait with `next` must NOT make a type iterable.
+    assert_has_code(
+        "unrelated_trait_next_rejected",
+        r#"
+trait Stepper { fn next(mut self) -> Option<i32> }
+struct Counter { i: i32 }
+impl Stepper for Counter {
+    fn next(mut self) -> Option<i32> { None }
+}
+fn bad(c: Counter) {
+    for v in c { let _ = v }
+}
+"#,
+        "E0322",
+    );
+
+    // #12: effectful sort_by_key closure rejected with E0315.
+    assert_has_code(
+        "sort_by_key_effectful_rejected",
+        r#"
+fn bad(mut xs: Vec<i32>) uses { Console } {
+    xs.sort_by_key(|x| { println(x.to_string()); x })
+}
+"#,
+        "E0315",
+    );
+
+    // Minor B: order-insensitive closure effect row equality.
+    assert_ok(
+        "closure_effect_order_insensitive",
+        r#"
+fn take_ab(f: Fn(i32) -> i32 uses { Fs, Net }) -> i32 uses { Fs, Net } { f(1i32) }
+fn ok(f: Fn(i32) -> i32 uses { Net, Fs }) -> i32 uses { Fs, Net } {
+    take_ab(f)
+}
+"#,
+    );
+}
