@@ -1509,6 +1509,30 @@ pub(crate) fn query_slimerun_render(
     target_str: Option<&str>,
     json: bool,
 ) -> Result<String, String> {
+    if let Some(tl) = try_load_unified_timeline(path)? {
+        return query_timeline_render(&tl, kind_str, at_str, target_str, json);
+    }
+    if matches!(kind_str, "cause" | "blame" | "history" | "jump") {
+        let (_archive, session, meta) = load_slimerun_session(path)?;
+        let coverage = match meta.as_ref().map(|m| m.coverage.as_str()) {
+            Some("truncated") => slime_debug::timeline::CoverageStatus::Truncated {
+                reason: "recording truncated, final writer unavailable".to_owned(),
+            },
+            Some("redacted") => slime_debug::timeline::CoverageStatus::Redacted {
+                fields: vec!["recording_redacted".to_owned()],
+            },
+            Some("unavailable") => slime_debug::timeline::CoverageStatus::Unavailable {
+                reason: "value recording unavailable".to_owned(),
+            },
+            _ => slime_debug::timeline::CoverageStatus::Complete,
+        };
+        let tl = slime_debug::timeline::from_session_trace(
+            &session,
+            slime_replay::identity::ExecutionEngine::Vm,
+            coverage,
+        );
+        return query_timeline_render(&tl, kind_str, at_str, target_str, json);
+    }
     let (_archive, session, meta) = load_slimerun_session(path)?;
     let at_step = match at_str {
         None | Some("crash") => None,
@@ -1528,7 +1552,7 @@ pub(crate) fn query_slimerun_render(
         },
         other => {
             return Err(format!(
-                "unknown `.slimerun` query `{other}` (expected events|tasks|value|last-write)"
+                "unknown `.slimerun` query `{other}` (expected events|tasks|value|last-write|cause|blame|history|jump)"
             ));
         }
     };
@@ -1540,6 +1564,102 @@ pub(crate) fn query_slimerun_render(
     }
     let out = execute_query(&session, &kind, at_step);
     Ok(if json { out.to_json() } else { out.render_human() })
+}
+
+fn try_load_unified_timeline(path: &str) -> Result<Option<slime_debug::timeline::Timeline>, String> {
+    use slime_debug::timeline::{
+        decode_timeline_json, from_identity_trace, from_offline_bundle, from_request_archive,
+        TIMELINE_FORMAT_TAG,
+    };
+    let bytes = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    if slime_replay::RequestArchive::is_slimerun02(&bytes) {
+        let arch = slime_replay::RequestArchive::decode(&bytes)?;
+        return from_request_archive(&arch, slime_replay::identity::ExecutionEngine::Native)
+            .map(Some)
+            .map_err(|e| e.to_string());
+    }
+    if bytes.starts_with(slime_replay::task_orders::offline::OFFLINE_BUNDLE_MAGIC) {
+        let bundle = slime_replay::task_orders::offline::decode_bundle_bin(&bytes)
+            .map_err(|e| format!("invalid offline bundle `{path}`: {e}"))?;
+        return from_offline_bundle(&bundle)
+            .map(Some)
+            .map_err(|e| e.to_string());
+    }
+    if bytes.starts_with(slime_replay::EXEC_IDENTITY_MAGIC) {
+        let trace = slime_replay::decode_identity_trace_bin(&bytes)
+            .map_err(|e| format!("invalid identity trace `{path}`: {e}"))?;
+        return from_identity_trace(&trace)
+            .map(Some)
+            .map_err(|e| e.to_string());
+    }
+    if bytes.first().is_some_and(|b| *b == b'{') {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if text.contains(TIMELINE_FORMAT_TAG) {
+                return decode_timeline_json(text)
+                    .map(Some)
+                    .map_err(|e| e.to_string());
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn query_timeline_render(
+    tl: &slime_debug::timeline::Timeline,
+    kind_str: &str,
+    at_str: Option<&str>,
+    target_str: Option<&str>,
+    json: bool,
+) -> Result<String, String> {
+    use slime_debug::timeline::{TimelineQuery, TimelineTarget};
+    let at_event = match at_str {
+        None | Some("crash") => None,
+        Some(raw) => Some(
+            raw.parse::<usize>()
+                .map_err(|_| format!("invalid `--at` event index `{raw}`"))?,
+        ),
+    };
+    let target = match target_str {
+        Some(raw) => TimelineTarget::parse(raw).map_err(|e| e.to_string())?,
+        None => TimelineTarget::Any,
+    };
+    let query = match kind_str {
+        "cause" | "blame" => TimelineQuery::ExplainCause {
+            target,
+            at_event,
+            include_rolled_back: false,
+            max_depth: 64,
+        },
+        "last-write" => TimelineQuery::LastWrite {
+            target,
+            at_event,
+            include_rolled_back: false,
+        },
+        "history" => TimelineQuery::History {
+            target,
+            from_event: None,
+            to_event: at_event,
+            include_rolled_back: true,
+        },
+        "jump" => {
+            let idx = at_event.ok_or_else(|| "`jump` requires `--at <event_idx>`".to_owned())?;
+            TimelineQuery::JumpToEvent { event_idx: idx }
+        }
+        "events" => TimelineQuery::Events {
+            task_id: None,
+            engine: None,
+            offset: 0,
+            limit: 1024,
+        },
+        "tasks" => TimelineQuery::TasksAt { at_event },
+        other => {
+            return Err(format!(
+                "unknown timeline query `{other}` (expected events|tasks|last-write|cause|blame|history|jump)"
+            ));
+        }
+    };
+    let ans = tl.query(&query);
+    Ok(if json { ans.to_json() } else { ans.render_human() })
 }
 
 fn parse_watch_target(target_str: Option<&str>) -> Result<WatchRange, String> {
