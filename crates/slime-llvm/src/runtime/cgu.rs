@@ -12,7 +12,7 @@ const AUTO_BYTES_PER_UNIT: usize = 128 * 1024;
 /// Choose the codegen-unit count for `--codegen-units auto` (and the default build mode).
 /// Tiny programs (such as `hello`) stay single-unit so binary size and cold latency never grow.
 pub fn auto_codegen_units(llvm_ir: &str, max_units: usize) -> usize {
-    if max_units <= 1 || llvm_ir.len() < AUTO_MIN_IR_BYTES || llvm_ir.contains("!llvm.dbg.cu = ") {
+    if max_units <= 1 || llvm_ir.len() < AUTO_MIN_IR_BYTES || has_debug_cu(llvm_ir) {
         return 1;
     }
     let fn_count = llvm_ir.lines().filter(|l| l.starts_with("define ")).count();
@@ -28,6 +28,7 @@ pub fn auto_codegen_units(llvm_ir: &str, max_units: usize) -> usize {
 struct IrGlobal<'a> {
     name: &'a str,
     line: &'a str,
+    rhs: &'a str,
     is_duplicable_const: bool,
     is_internal: bool,
 }
@@ -41,7 +42,7 @@ struct IrFn<'a> {
     name: &'a str,
     header: &'a str,
     is_internal: bool,
-    text: String,
+    text: &'a str,
     refs: BTreeSet<&'a str>,
 }
 
@@ -63,8 +64,17 @@ pub fn partition_module_ir(
     let mut declares: Vec<IrDecl<'_>> = Vec::new();
     let mut functions: Vec<IrFn<'_>> = Vec::new();
 
-    let mut lines = llvm_ir.lines();
-    while let Some(line) = lines.next() {
+    let mut offset = 0usize;
+    let bytes = llvm_ir.as_bytes();
+    while offset < bytes.len() {
+        let line_start = offset;
+        let line_end = bytes[offset..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |rel| offset + rel);
+        let next_offset = (line_end + 1).min(bytes.len());
+        let line = llvm_ir[line_start..line_end].strip_suffix('\r').unwrap_or(&llvm_ir[line_start..line_end]);
+        offset = next_offset;
         if line.is_empty() {
             continue;
         }
@@ -75,13 +85,17 @@ pub fn partition_module_ir(
             let Some(name) = first_symbol(line) else {
                 return Ok(None);
             };
-            let mut text = String::with_capacity(256);
-            text.push_str(line);
-            text.push('\n');
             let mut closed = false;
-            for body_line in lines.by_ref() {
-                text.push_str(body_line);
-                text.push('\n');
+            let mut fn_end = offset;
+            while offset < bytes.len() {
+                let bl_start = offset;
+                let bl_end = bytes[offset..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(bytes.len(), |rel| offset + rel);
+                offset = (bl_end + 1).min(bytes.len());
+                fn_end = offset;
+                let body_line = llvm_ir[bl_start..bl_end].strip_suffix('\r').unwrap_or(&llvm_ir[bl_start..bl_end]);
                 if body_line == "}" {
                     closed = true;
                     break;
@@ -95,7 +109,7 @@ pub fn partition_module_ir(
                 name,
                 header: line,
                 is_internal,
-                text,
+                text: &llvm_ir[line_start..fn_end],
                 refs: BTreeSet::new(),
             });
         } else if line.starts_with("declare ") {
@@ -104,17 +118,22 @@ pub fn partition_module_ir(
             };
             declares.push(IrDecl { name, line });
         } else if line.starts_with('@') {
-            let Some(name) = first_symbol(line) else {
+            let Some((name, rhs)) = split_global_def(line) else {
                 return Ok(None);
             };
-            if line.contains(" comdat") || line.contains(" section \"") {
+            if find_outside_strings(rhs, " comdat").is_some()
+                || find_outside_strings(rhs, " section \"").is_some()
+            {
                 return Ok(None);
             }
-            let is_duplicable_const = line.contains("= private unnamed_addr constant ");
-            let is_internal = line.contains("= internal ") || line.contains("= private ");
+            let is_duplicable_const =
+                find_outside_strings(rhs, "private unnamed_addr constant ") == Some(0);
+            let is_internal = find_outside_strings(rhs, "internal ") == Some(0)
+                || find_outside_strings(rhs, "private ") == Some(0);
             globals.push(IrGlobal {
                 name,
                 line,
+                rhs,
                 is_duplicable_const,
                 is_internal,
             });
@@ -135,17 +154,9 @@ pub fn partition_module_ir(
         return Ok(None);
     }
 
-    // Collect references against slices backed by `llvm_ir` (not the owned copy).
-    let mut cursor = 0usize;
     for func in &mut functions {
-        let pos = llvm_ir[cursor..]
-            .find(func.header)
-            .map(|rel| cursor + rel)
-            .ok_or_else(|| CodegenError::new(format!("failed to locate `{}` in IR", func.name)))?;
-        let end = pos + func.text.len().min(llvm_ir.len() - pos);
-        scan_refs(&llvm_ir[pos..end], &mut func.refs);
+        scan_refs(func.text, &mut func.refs);
         func.refs.remove(func.name);
-        cursor = end;
     }
 
     let mut global_index: BTreeMap<&str, usize> = BTreeMap::new();
@@ -153,9 +164,7 @@ pub fn partition_module_ir(
     for (gi, g) in globals.iter().enumerate() {
         global_index.insert(g.name, gi);
         let mut refs = BTreeSet::new();
-        if let Some((_, rhs)) = g.line.split_once(" = ") {
-            scan_refs(rhs, &mut refs);
-        }
+        scan_refs(g.rhs, &mut refs);
         global_refs.push(refs);
     }
 
@@ -306,9 +315,15 @@ pub fn partition_module_ir(
                 out.push('\n');
                 if let Some(rest) = f.text.split_once('\n').map(|(_, r)| r) {
                     out.push_str(&rewrite_symbols(rest, &renames));
+                    if !rest.ends_with('\n') {
+                        out.push('\n');
+                    }
                 }
             } else {
-                out.push_str(&rewrite_symbols(&f.text, &renames));
+                out.push_str(&rewrite_symbols(f.text, &renames));
+                if !f.text.ends_with('\n') {
+                    out.push('\n');
+                }
             }
             out.push('\n');
         }
@@ -322,13 +337,61 @@ pub fn partition_module_ir(
     Ok(Some(units))
 }
 
+fn has_debug_cu(llvm_ir: &str) -> bool {
+    llvm_ir.lines().any(|line| line.starts_with("!llvm.dbg.cu = "))
+}
+
+fn find_outside_strings(text: &str, needle: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let nbytes = needle.as_bytes();
+    if nbytes.is_empty() || bytes.len() < nbytes.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b';' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(nbytes) {
+            return Some(i);
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_global_def(line: &str) -> Option<(&str, &str)> {
+    let name = first_symbol(line)?;
+    let name_end = line.find('@')? + 1 + name.len();
+    let rhs = line[name_end..].strip_prefix(" = ")?;
+    Some((name, rhs))
+}
+
 fn has_unsupported_construct(llvm_ir: &str) -> bool {
-    llvm_ir.contains("!llvm.dbg.cu = ")
-        || llvm_ir.contains("\nmodule asm ")
-        || llvm_ir.contains(" = alias ")
-        || llvm_ir.contains(" = ifunc ")
-        || llvm_ir.contains(" comdat")
-        || llvm_ir.contains(" section \"")
+    llvm_ir.lines().any(|line| {
+        line.starts_with("!llvm.dbg.cu = ")
+            || line.starts_with("module asm ")
+            || (line.starts_with('@')
+                && split_global_def(line).is_some_and(|(_, rhs)| {
+                    find_outside_strings(rhs, "alias ") == Some(0)
+                        || find_outside_strings(rhs, "ifunc ") == Some(0)
+                        || find_outside_strings(rhs, " comdat").is_some()
+                        || find_outside_strings(rhs, " section \"").is_some()
+                        || find_outside_strings(rhs, " alias ").is_some()
+                        || find_outside_strings(rhs, " ifunc ").is_some()
+                }))
+    })
 }
 
 fn has_linkage(header: &str, linkage: &str) -> bool {
@@ -495,9 +558,9 @@ fn allocate_promoted_name(name: &str, taken: &mut BTreeSet<String>) -> String {
     format!("{quote}{mangled}{quote}")
 }
 
-fn replace_linkage(line: &str, old: &str, new: &str) -> Option<String> {
+fn replace_linkage_in_prefix(line: &str, range: std::ops::Range<usize>, old: &str, new: &str) -> Option<String> {
     let needle = format!(" {old} ");
-    let rel = line.find(&needle)?;
+    let rel = range.start + line.get(range.clone())?.find(&needle)?;
     let mut out = String::with_capacity(line.len() + new.len());
     out.push_str(&line[..rel + 1]);
     if !new.is_empty() {
@@ -510,8 +573,9 @@ fn replace_linkage(line: &str, old: &str, new: &str) -> Option<String> {
 
 fn promote_define_header(header: &str, is_windows: bool) -> String {
     let vis = if is_windows { "" } else { "hidden" };
-    replace_linkage(header, "internal", vis)
-        .or_else(|| replace_linkage(header, "private", vis))
+    let end = header.find('@').unwrap_or(header.len());
+    replace_linkage_in_prefix(header, 0..end, "internal", vis)
+        .or_else(|| replace_linkage_in_prefix(header, 0..end, "private", vis))
         .unwrap_or_else(|| header.to_owned())
 }
 
@@ -544,19 +608,31 @@ fn define_to_declare(header: &str, promote_hidden: bool, is_windows: bool) -> St
 
 fn promote_global_def(line: &str, is_windows: bool) -> String {
     let vis = if is_windows { "" } else { "hidden" };
-    replace_linkage(line, "internal", vis)
-        .or_else(|| replace_linkage(line, "private", vis))
+    let Some((_, rhs)) = split_global_def(line) else {
+        return line.to_owned();
+    };
+    let start = line.len() - rhs.len() - 1; // include the space after `=`
+    let kind_pos = find_outside_strings(rhs, "global ")
+        .or_else(|| find_outside_strings(rhs, "constant "))
+        .unwrap_or(rhs.len());
+    let end = (line.len() - rhs.len()) + kind_pos;
+    replace_linkage_in_prefix(line, start..end, "internal", vis)
+        .or_else(|| replace_linkage_in_prefix(line, start..end, "private", vis))
         .unwrap_or_else(|| line.to_owned())
 }
 
 fn global_to_extern(line: &str, promote_hidden: bool, is_windows: bool) -> Option<String> {
-    let (lhs, rhs) = line.split_once(" = ")?;
-    let (prefix, kind, after_kind) = if let Some((p, r)) = rhs.split_once("global ") {
-        (p, "global", r)
-    } else if let Some((p, r)) = rhs.split_once("constant ") {
-        (p, "constant", r)
-    } else {
-        return None;
+    let (name, rhs) = split_global_def(line)?;
+    let lhs_end = line.find('@')? + 1 + name.len();
+    let lhs = &line[..lhs_end];
+    let (prefix, kind, after_kind) = match (
+        find_outside_strings(rhs, "global "),
+        find_outside_strings(rhs, "constant "),
+    ) {
+        (Some(gp), Some(cp)) if gp < cp => (&rhs[..gp], "global", &rhs[gp + "global ".len()..]),
+        (Some(gp), None) => (&rhs[..gp], "global", &rhs[gp + "global ".len()..]),
+        (_, Some(cp)) => (&rhs[..cp], "constant", &rhs[cp + "constant ".len()..]),
+        (None, None) => return None,
     };
     let after_kind = after_kind.trim_start();
     let ty_end = parse_llvm_type_len(after_kind)?;
