@@ -27,7 +27,8 @@ use crate::layout::{
 use crate::shadow::{AccessMode, SlotAction};
 use crate::trampoline::{
     CTX_CALL_DEPTH_OFF, CTX_FRAME_STACK_LEN_OFF,
-    CTX_FRAME_STACK_PTR_OFF, CTX_MAX_CALL_DEPTH_OFF, CTX_TRAP_CODE_OFF, CTX_TRAP_OPERAND_KIND_OFF,
+    CTX_FRAME_STACK_PTR_OFF, CTX_MAX_CALL_DEPTH_OFF, CTX_MAX_STACK_BYTES_OFF, CTX_STACK_BYTES_OFF,
+    CTX_TRAP_CODE_OFF, CTX_TRAP_OPERAND_KIND_OFF,
     CTX_TRAP_SPAN_END_OFF, CTX_TRAP_SPAN_FILE_OFF, CTX_TRAP_SPAN_START_OFF, CTX_TRAP_VAL0_OFF,
     CTX_TRAP_VAL1_OFF,
 };
@@ -341,6 +342,43 @@ pub(crate) fn compile_body_with_osr(
         local_sizes.push(sz);
     }
 
+    let frame_bytes = crate::limits::frame_stack_bytes(&local_sizes);
+    let saved_stack_bytes = if frame_bytes > crate::limits::DEFAULT_MAX_STACK_BYTES
+        || frame_bytes >= crate::limits::STACK_FRAME_TRACK_THRESHOLD_BYTES
+    {
+        let cur_stk = builder.ins().load(types::I64, MemFlagsData::new(), ctx_ptr, CTX_STACK_BYTES_OFF);
+        let max_stk = builder.ins().load(types::I64, MemFlagsData::new(), ctx_ptr, CTX_MAX_STACK_BYTES_OFF);
+        let add_v = builder.ins().iconst(types::I64, frame_bytes as i64);
+        let (next_stk, ovf) = builder.ins().uadd_overflow(cur_stk, add_v);
+        let over = builder.ins().icmp(IntCC::UnsignedGreaterThan, next_stk, max_stk);
+        let bad = builder.ins().bor(ovf, over);
+        let stk_fail = builder.create_block();
+        let stk_ok = builder.create_block();
+        builder.ins().brif(bad, stk_fail, &[], stk_ok, &[]);
+
+        builder.switch_to_block(stk_fail);
+        builder.ins().store(MemFlagsData::new(), saved_depth, ctx_ptr, CTX_CALL_DEPTH_OFF);
+        let oom_code = builder.ins().iconst(types::I32, TrapCode::OutOfMemory as i64);
+        let f = builder.ins().iconst(types::I32, mir_func.span.file as i64);
+        let s = builder.ins().iconst(types::I32, mir_func.span.start as i64);
+        let e = builder.ins().iconst(types::I32, mir_func.span.end as i64);
+        let k = builder.ins().iconst(types::I32, TrapOperandKind::Oom as i64);
+        builder.ins().store(MemFlagsData::new(), f, ctx_ptr, CTX_TRAP_SPAN_FILE_OFF);
+        builder.ins().store(MemFlagsData::new(), s, ctx_ptr, CTX_TRAP_SPAN_START_OFF);
+        builder.ins().store(MemFlagsData::new(), e, ctx_ptr, CTX_TRAP_SPAN_END_OFF);
+        builder.ins().store(MemFlagsData::new(), k, ctx_ptr, CTX_TRAP_OPERAND_KIND_OFF);
+        builder.ins().store(MemFlagsData::new(), add_v, ctx_ptr, CTX_TRAP_VAL0_OFF);
+        builder.ins().store(MemFlagsData::new(), max_stk, ctx_ptr, CTX_TRAP_VAL1_OFF);
+        builder.ins().store(MemFlagsData::new(), oom_code, ctx_ptr, CTX_TRAP_CODE_OFF);
+        builder.ins().return_(&[oom_code]);
+
+        builder.switch_to_block(stk_ok);
+        builder.ins().store(MemFlagsData::new(), next_stk, ctx_ptr, CTX_STACK_BYTES_OFF);
+        Some(cur_stk)
+    } else {
+        None
+    };
+
     let shadow_prologue_blk = verify_memory.then(|| builder.create_block());
     if shadow_prologue_blk.is_none() {
         if let Some((_, present)) = osr_entry {
@@ -412,6 +450,7 @@ pub(crate) fn compile_body_with_osr(
         ctx_ptr,
         ret_ptr,
         saved_depth,
+        saved_stack_bytes,
         edit_base,
         local_slots,
         local_sizes,
@@ -482,6 +521,7 @@ pub(crate) struct FnLowerer<'a, 'f> {
     pub(crate) ctx_ptr: ClValue,
     pub(crate) ret_ptr: ClValue,
     pub(crate) saved_depth: ClValue,
+    pub(crate) saved_stack_bytes: Option<ClValue>,
     pub(crate) edit_base: Option<ClValue>,
     pub(crate) local_slots: Vec<StackSlot>,
     pub(crate) local_sizes: Vec<u32>,
@@ -735,6 +775,16 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         self.builder
             .ins()
             .store(MemFlagsData::new(), restore_depth, self.ctx_ptr, CTX_CALL_DEPTH_OFF);
+        if let Some(saved_stk) = self.saved_stack_bytes {
+            let cur_stk = self
+                .builder
+                .ins()
+                .load(types::I64, MemFlagsData::new(), self.ctx_ptr, CTX_STACK_BYTES_OFF);
+            let restore_stk = self.builder.ins().select(is_ok, saved_stk, cur_stk);
+            self.builder
+                .ins()
+                .store(MemFlagsData::new(), restore_stk, self.ctx_ptr, CTX_STACK_BYTES_OFF);
+        }
         let ret_code = if self.verify_memory {
             let call = self.runtime_call(Helper::ShadowFramePop, &[self.ctx_ptr])?;
             let pop_status = self.builder.inst_results(call)[0];

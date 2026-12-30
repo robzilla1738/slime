@@ -14,6 +14,7 @@ pub mod opt_visibility;
 pub mod prove;
 pub mod provenance;
 pub mod query;
+pub mod timeline;
 pub mod values;
 
 pub use checkpoint::{

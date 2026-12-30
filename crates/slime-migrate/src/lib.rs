@@ -353,6 +353,11 @@ fn translate_source_with_context(
         crate_use_rewrites,
         skip_root_items,
         extra_root_reexports,
+        &[],
+        &[],
+        false,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
         in_test_file,
     )
 }
@@ -368,6 +373,11 @@ fn emit_parsed_file(
     crate_use_rewrites: &BTreeMap<String, String>,
     skip_root_items: &BTreeSet<usize>,
     extra_root_reexports: &[String],
+    extra_root_priv_reexports: &[String],
+    extra_root_mods: &[(bool, String)],
+    is_root_file: bool,
+    known_modules: &BTreeSet<String>,
+    dep_names: &BTreeSet<String>,
     in_test_file: bool,
 ) -> Result<TranslatedModule, MigrateError> {
     let mut emitter = Emitter::new(source, in_test_file);
@@ -379,9 +389,17 @@ fn emit_parsed_file(
     emitter.module_path = module_path.to_owned();
     emitter.crate_use_rewrites = crate_use_rewrites.clone();
     emitter.skip_root_items = skip_root_items.clone();
+    emitter.is_root_file = is_root_file;
+    emitter.known_modules = known_modules.clone();
+    emitter.dep_names = dep_names.clone();
+    emitter.file_local_names = collect_file_local_names(&file.items);
+    emitter.implicit_dep_mods =
+        collect_implicit_dep_mods(file, dep_names, &emitter.file_local_names);
     if !skip_root_items.is_empty() {
         emitter.extra_root_mod = true;
         emitter.extra_root_reexports = extra_root_reexports.to_vec();
+        emitter.extra_root_priv_reexports = extra_root_priv_reexports.to_vec();
+        emitter.extra_root_mods = extra_root_mods.to_vec();
     }
     emitter.emit_file(file);
 
@@ -408,7 +426,8 @@ pub fn translate_crate(
     opts: &MigrateOptions,
 ) -> Result<CrateReport, MigrateError> {
     let mut visited = BTreeSet::new();
-    translate_crate_inner(crate_dir, out_dir, opts, &mut visited, 0)
+    let mut translated_deps = BTreeMap::new();
+    translate_crate_inner(crate_dir, out_dir, opts, &mut visited, None, &mut translated_deps, 0)
 }
 
 fn translate_crate_inner(
@@ -416,6 +435,8 @@ fn translate_crate_inner(
     out_dir: &Path,
     opts: &MigrateOptions,
     visited: &mut BTreeSet<PathBuf>,
+    deps_root: Option<&Path>,
+    translated_deps: &mut BTreeMap<PathBuf, String>,
     depth: usize,
 ) -> Result<CrateReport, MigrateError> {
     let manifest_path = crate_dir.join("Cargo.toml");
@@ -429,7 +450,15 @@ fn translate_crate_inner(
     if let Some(ref c) = canon_self {
         visited.insert(c.clone());
     }
-    let res = translate_crate_with_active(crate_dir, out_dir, opts, visited, depth);
+    let res = translate_crate_with_active(
+        crate_dir,
+        out_dir,
+        opts,
+        visited,
+        deps_root,
+        translated_deps,
+        depth,
+    );
     if let Some(c) = canon_self {
         visited.remove(&c);
     }
@@ -441,6 +470,8 @@ fn translate_crate_with_active(
     out_dir: &Path,
     opts: &MigrateOptions,
     visited: &mut BTreeSet<PathBuf>,
+    deps_root: Option<&Path>,
+    translated_deps: &mut BTreeMap<PathBuf, String>,
     depth: usize,
 ) -> Result<CrateReport, MigrateError> {
     let manifest_path = crate_dir.join("Cargo.toml");
@@ -476,6 +507,7 @@ fn translate_crate_with_active(
     // Pass 1: collect `#[macro_export]` macros, crate-wide type/struct index, and parsed ASTs.
     let mut macros = MacroTable::default();
     let mut crate_index = CrateIndex::default();
+    let mut known_modules = BTreeSet::new();
     let mut cached_sources: Vec<(String, String, Result<syn::File, String>)> =
         Vec::with_capacity(rs_files.len());
     for path in &rs_files {
@@ -507,6 +539,11 @@ fn translate_crate_with_active(
                     0
                 };
                 crate_index.collect_file(&pf);
+                let mod_dot = module_dot_path_for_rel(&rel);
+                if !mod_dot.is_empty() {
+                    known_modules.insert(mod_dot.clone());
+                }
+                collect_inline_mod_paths(&pf.items, &mod_dot, &mut known_modules);
                 expanded_files.push((rel, src, Some(pf), expanded));
             }
             Err(_) => {
@@ -517,6 +554,23 @@ fn translate_crate_with_active(
 
     // Break `crate -> submod -> crate` cycles via direct re-export forwarding and root-item extraction.
     let cycle_plan = plan_cycle_breaks(&expanded_files, &crate_index, &final_name);
+    for (_, m) in &cycle_plan.extracted_mod_names {
+        known_modules.insert(format!("_crate_root.{m}"));
+    }
+    let dep_names: BTreeSet<String> = if opts.emit_slime_toml && depth < 3 {
+        parse_local_path_deps(&manifest, crate_dir)
+            .into_iter()
+            .filter_map(|(dep_name, dep_dir)| {
+                let canon = fs::canonicalize(&dep_dir).ok()?;
+                if visited.contains(&canon) || !dep_dir.join("Cargo.toml").is_file() {
+                    return None;
+                }
+                Some(sanitize_pkg_name(&dep_name))
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
 
     fs::create_dir_all(out_dir)?;
     let mut report = CrateReport {
@@ -549,6 +603,7 @@ fn translate_crate_with_active(
         };
         let is_test_file = rel.starts_with("tests/");
         let is_lib_rs = rel == "src/lib.rs";
+        let is_root_file = is_lib_rs || rel == "src/main.rs";
         let mod_path = module_path_for_rel(&final_name, rel);
         let skip_set = if is_lib_rs {
             &cycle_plan.skip_lib_items
@@ -557,6 +612,16 @@ fn translate_crate_with_active(
         };
         let extra_reexports = if is_lib_rs {
             cycle_plan.extracted_names.as_slice()
+        } else {
+            &[]
+        };
+        let extra_priv_reexports = if is_lib_rs {
+            cycle_plan.extracted_priv_names.as_slice()
+        } else {
+            &[]
+        };
+        let extra_mods = if is_lib_rs {
+            cycle_plan.extracted_mod_names.as_slice()
         } else {
             &[]
         };
@@ -570,6 +635,11 @@ fn translate_crate_with_active(
             &cycle_plan.rewrites,
             skip_set,
             extra_reexports,
+            extra_priv_reexports,
+            extra_mods,
+            is_root_file,
+            &known_modules,
+            &dep_names,
             is_test_file,
         ) else {
             report.parse_errors += 1;
@@ -644,10 +714,15 @@ fn translate_crate_with_active(
         }
     }
 
-    // Recursively translate local Cargo `[dependencies]` path crates (bounded depth, cycle-safe)
-    // so `slime.toml` wires real `[dependencies]` instead of emitting `E0202`.
-    let mut slime_deps = Vec::new();
+    // Recursively translate local Cargo `[dependencies]` path crates into one shared
+    // `<root>/deps/` directory (bounded depth, cycle-safe) so diamond dependencies share
+    // a single canonical path instead of triggering `E0204`.
+    let mut slime_deps: Vec<(String, String)> = Vec::new();
+    let mut seen_dep_pkgs = BTreeSet::new();
     if opts.emit_slime_toml && depth < 3 {
+        let own_deps_root = out_dir.join("deps");
+        let eff_deps_root = deps_root.unwrap_or(&own_deps_root);
+        let rel_prefix = if depth == 0 { "deps" } else { ".." };
         let local_deps = parse_local_path_deps(&manifest, crate_dir);
         for (dep_name, dep_dir) in local_deps {
             let Ok(canon) = fs::canonicalize(&dep_dir) else {
@@ -656,8 +731,14 @@ fn translate_crate_with_active(
             if visited.contains(&canon) {
                 continue;
             }
+            if let Some(existing_pkg) = translated_deps.get(&canon) {
+                if seen_dep_pkgs.insert(existing_pkg.clone()) {
+                    slime_deps.push((existing_pkg.clone(), format!("{rel_prefix}/{existing_pkg}")));
+                }
+                continue;
+            }
             let dep_pkg = sanitize_pkg_name(&dep_name);
-            let dep_out = out_dir.join("deps").join(&dep_pkg);
+            let dep_out = eff_deps_root.join(&dep_pkg);
             let dep_opts = MigrateOptions {
                 check_rust: false,
                 translate_tests: false,
@@ -667,8 +748,21 @@ fn translate_crate_with_active(
                 verify_with_slime: None,
                 run_slime_tests: false,
             };
-            if translate_crate_inner(&dep_dir, &dep_out, &dep_opts, visited, depth + 1).is_ok() {
-                slime_deps.push((dep_pkg.clone(), format!("deps/{dep_pkg}")));
+            if translate_crate_inner(
+                &dep_dir,
+                &dep_out,
+                &dep_opts,
+                visited,
+                Some(eff_deps_root),
+                translated_deps,
+                depth + 1,
+            )
+            .is_ok()
+            {
+                translated_deps.insert(canon, dep_pkg.clone());
+                if seen_dep_pkgs.insert(dep_pkg.clone()) {
+                    slime_deps.push((dep_pkg.clone(), format!("{rel_prefix}/{dep_pkg}")));
+                }
             }
         }
     }
@@ -716,6 +810,8 @@ struct CyclePlan {
     skip_lib_items: BTreeSet<usize>,
     empty_skip: BTreeSet<usize>,
     extracted_names: Vec<String>,
+    extracted_priv_names: Vec<String>,
+    extracted_mod_names: Vec<(bool, String)>,
     extracted_module: Option<ExtractedRoot>,
 }
 
@@ -738,6 +834,8 @@ fn plan_cycle_breaks(
         skip_lib_items: BTreeSet::new(),
         empty_skip: BTreeSet::new(),
         extracted_names: Vec::new(),
+        extracted_priv_names: Vec::new(),
+        extracted_mod_names: Vec::new(),
         extracted_module: None,
     };
     let Some((_, lib_src, Some(lib_file), _)) = files.iter().find(|(rel, _, _, _)| rel == "src/lib.rs") else {
@@ -773,43 +871,65 @@ fn plan_cycle_breaks(
         }
     }
 
-    // 3. Collect root-defined items (`struct`, `enum`, `type`, `const`) imported by submodules
-    //    (along with their inherent/trait impl blocks) and extract into `src/_crate_root.slime`.
+    // 3. Collect root-defined items (`struct`, `enum`, `type`, `const`, `fn`, `trait`) imported
+    //    by submodules (along with their inherent/trait impl blocks and local root dependencies)
+    //    and extract into `src/_crate_root.slime`.
     let mut extracted_names_set = BTreeSet::new();
     let mut root_item_names = BTreeSet::new();
-    for (idx, item) in lib_file.items.iter().enumerate() {
-        let name = match item {
-            syn::Item::Struct(s) => Some(s.ident.to_string()),
-            syn::Item::Enum(e) => Some(e.ident.to_string()),
-            syn::Item::Type(t) => Some(t.ident.to_string()),
-            syn::Item::Const(c) => Some(c.ident.to_string()),
-            _ => None,
-        };
-        if let Some(raw_nm) = name {
+    let root_decls: Vec<(usize, String, String)> = lib_file
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let raw_nm = match item {
+                syn::Item::Struct(s) => s.ident.to_string(),
+                syn::Item::Enum(e) => e.ident.to_string(),
+                syn::Item::Type(t) => t.ident.to_string(),
+                syn::Item::Const(c) if c.ident != "_" => c.ident.to_string(),
+                syn::Item::Fn(f) => f.sig.ident.to_string(),
+                syn::Item::Trait(t) => t.ident.to_string(),
+                syn::Item::Mod(m) if m.content.is_some() => m.ident.to_string(),
+                _ => return None,
+            };
             let nm = crate::keywords::escape_ident(&raw_nm);
-            if needed_from_root.contains(&nm) && !plan.rewrites.contains_key(&nm) {
-                plan.skip_lib_items.insert(idx);
-                extracted_names_set.insert(raw_nm);
-                root_item_names.insert(nm);
-            }
+            Some((idx, raw_nm, nm))
+        })
+        .collect();
+    for (idx, raw_nm, nm) in &root_decls {
+        if needed_from_root.contains(nm) && !plan.rewrites.contains_key(nm) {
+            plan.skip_lib_items.insert(*idx);
+            extracted_names_set.insert(raw_nm.clone());
+            root_item_names.insert(nm.clone());
         }
     }
     if !extracted_names_set.is_empty() {
-        let mut impl_indices = Vec::new();
-        for (idx, item) in lib_file.items.iter().enumerate() {
-            if let syn::Item::Impl(imp) = item {
-                if let syn::Type::Path(tp) = imp.self_ty.as_ref() {
-                    if tp.qself.is_none() && tp.path.segments.len() == 1 {
-                        let seg = &tp.path.segments[0];
-                        if extracted_names_set.contains(&seg.ident.to_string()) {
-                            impl_indices.push(idx);
-                        }
+        // Pull in any root-level declarations referenced by extracted items/impls so
+        // `_crate_root.slime` remains self-contained without importing `crate`.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (idx, item) in lib_file.items.iter().enumerate() {
+                let is_selected = plan.skip_lib_items.contains(&idx)
+                    || matches!(item, syn::Item::Impl(imp) if matches!(imp.self_ty.as_ref(), syn::Type::Path(tp) if tp.qself.is_none() && tp.path.segments.len() == 1 && extracted_names_set.contains(&tp.path.segments[0].ident.to_string())));
+                if is_selected && plan.skip_lib_items.insert(idx) {
+                    changed = true;
+                }
+                if !is_selected {
+                    continue;
+                }
+                let refs = collect_item_ident_tokens(item);
+                for (dep_idx, dep_raw, dep_nm) in &root_decls {
+                    if !plan.skip_lib_items.contains(dep_idx)
+                        && !plan.rewrites.contains_key(dep_nm)
+                        && refs.contains(dep_raw)
+                    {
+                        plan.skip_lib_items.insert(*dep_idx);
+                        extracted_names_set.insert(dep_raw.clone());
+                        root_item_names.insert(dep_nm.clone());
+                        changed = true;
                     }
                 }
             }
-        }
-        for idx in impl_indices {
-            plan.skip_lib_items.insert(idx);
         }
         let mut em = Emitter::new(lib_src, false);
         em.index = crate_index.clone();
@@ -817,11 +937,62 @@ fn plan_cycle_breaks(
         em.only_items = Some(plan.skip_lib_items.clone());
         em.out.push_str("//! Items extracted from crate root to break `crate -> mod -> crate` import cycles.\n\n");
         em.emit_file(lib_file);
+        let item_is_pub: BTreeMap<String, bool> = lib_file
+            .items
+            .iter()
+            .filter_map(|item| {
+                let (raw_nm, is_pub) = match item {
+                    syn::Item::Struct(s) => (s.ident.to_string(), matches!(s.vis, syn::Visibility::Public(_))),
+                    syn::Item::Enum(e) => (e.ident.to_string(), matches!(e.vis, syn::Visibility::Public(_))),
+                    syn::Item::Type(t) => (t.ident.to_string(), matches!(t.vis, syn::Visibility::Public(_))),
+                    syn::Item::Const(c) if c.ident != "_" => (c.ident.to_string(), matches!(c.vis, syn::Visibility::Public(_))),
+                    syn::Item::Fn(f) => (f.sig.ident.to_string(), matches!(f.vis, syn::Visibility::Public(_))),
+                    syn::Item::Trait(t) => (t.ident.to_string(), matches!(t.vis, syn::Visibility::Public(_))),
+                    syn::Item::Mod(m) if m.content.is_some() => (m.ident.to_string(), matches!(m.vis, syn::Visibility::Public(_))),
+                    _ => return None,
+                };
+                Some((crate::keywords::escape_ident(&raw_nm), is_pub))
+            })
+            .collect();
+        let inline_extracted_mods: BTreeMap<String, bool> = lib_file
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(idx, item)| {
+                plan.skip_lib_items.contains(idx)
+                    && matches!(item, syn::Item::Mod(m) if m.content.is_some())
+            })
+            .filter_map(|(_, item)| {
+                if let syn::Item::Mod(m) = item {
+                    Some((
+                        crate::keywords::escape_path_seg(&m.ident.to_string()),
+                        matches!(m.vis, syn::Visibility::Public(_)),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
         for nm in &root_item_names {
             plan.rewrites.insert(nm.clone(), format!("crate._crate_root.{nm}"));
         }
         let emitted_comments = em.comments.emitted();
-        plan.extracted_names = root_item_names.into_iter().collect();
+        // Do not emit `use _crate_root.<mod>` for extracted inline modules; emit forwarding
+        // shim modules in `lib.slime` preserving the original module visibility.
+        for nm in root_item_names {
+            if inline_extracted_mods.contains_key(&nm) {
+                continue;
+            }
+            if item_is_pub.get(&nm).copied().unwrap_or(false) {
+                plan.extracted_names.push(nm);
+            } else {
+                plan.extracted_priv_names.push(nm);
+            }
+        }
+        plan.extracted_mod_names = inline_extracted_mods
+            .into_iter()
+            .map(|(nm, is_pub)| (is_pub, nm))
+            .collect();
         plan.extracted_module = Some(ExtractedRoot {
             slime_source: em.out,
             functions: em.fn_records,
@@ -833,6 +1004,57 @@ fn plan_cycle_breaks(
     }
 
     plan
+}
+
+fn collect_implicit_dep_mods(
+    file: &syn::File,
+    dep_names: &BTreeSet<String>,
+    local_names: &BTreeSet<String>,
+) -> Vec<String> {
+    if dep_names.is_empty() {
+        return Vec::new();
+    }
+    use syn::visit::Visit;
+    struct DepPathVisitor<'a> {
+        dep_names: &'a BTreeSet<String>,
+        use_roots: BTreeSet<String>,
+        used_deps: BTreeSet<String>,
+    }
+    impl<'a> Visit<'a> for DepPathVisitor<'a> {
+        fn visit_item_use(&mut self, iu: &'a syn::ItemUse) {
+            if let Some(root) = use_tree_root_ident(&iu.tree) {
+                self.use_roots.insert(root);
+            }
+        }
+        fn visit_path(&mut self, path: &'a syn::Path) {
+            if path.segments.len() >= 2 {
+                let first = path.segments[0].ident.to_string();
+                if self.dep_names.contains(&first) {
+                    self.used_deps.insert(first);
+                }
+            }
+            syn::visit::visit_path(self, path);
+        }
+    }
+    fn use_tree_root_ident(tree: &syn::UseTree) -> Option<String> {
+        match tree {
+            syn::UseTree::Path(p) => Some(p.ident.to_string()),
+            syn::UseTree::Name(n) => Some(n.ident.to_string()),
+            syn::UseTree::Rename(r) => Some(r.ident.to_string()),
+            _ => None,
+        }
+    }
+    let mut visitor = DepPathVisitor {
+        dep_names,
+        use_roots: BTreeSet::new(),
+        used_deps: BTreeSet::new(),
+    };
+    visitor.visit_file(file);
+    visitor
+        .used_deps
+        .into_iter()
+        .filter(|d| !local_names.contains(d) && !visitor.use_roots.contains(d))
+        .collect()
 }
 
 fn collect_crate_root_refs(items: &[syn::Item], out: &mut BTreeSet<String>) {
@@ -921,16 +1143,142 @@ fn collect_reexport_targets(
 }
 
 fn module_path_for_rel(pkg_name: &str, rel: &str) -> String {
+    let dot = module_dot_path_for_rel(rel);
+    if dot.is_empty() {
+        pkg_name.to_owned()
+    } else {
+        format!("{pkg_name}::{}", dot.replace('.', "::"))
+    }
+}
+
+fn module_dot_path_for_rel(rel: &str) -> String {
     let trimmed = rel
         .strip_prefix("src/")
         .unwrap_or(rel)
         .strip_suffix(".rs")
         .unwrap_or(rel);
     if trimmed == "lib" || trimmed == "main" {
-        return pkg_name.to_owned();
+        return String::new();
     }
     let clean = trimmed.strip_suffix("/mod").unwrap_or(trimmed);
-    format!("{pkg_name}::{}", clean.replace('/', "::"))
+    clean
+        .split('/')
+        .map(crate::keywords::escape_path_seg)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn collect_inline_mod_paths(items: &[syn::Item], prefix: &str, out: &mut BTreeSet<String>) {
+    for item in items {
+        if let syn::Item::Mod(im) = item {
+            let seg = crate::keywords::escape_path_seg(&im.ident.to_string());
+            let full = if prefix.is_empty() {
+                seg
+            } else {
+                format!("{prefix}.{seg}")
+            };
+            out.insert(full.clone());
+            if let Some((_, sub)) = &im.content {
+                collect_inline_mod_paths(sub, &full, out);
+            }
+        }
+    }
+}
+
+fn collect_file_local_names(items: &[syn::Item]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for item in items {
+        let name = match item {
+            syn::Item::Mod(m) => Some(m.ident.to_string()),
+            syn::Item::Struct(s) => Some(s.ident.to_string()),
+            syn::Item::Enum(e) => Some(e.ident.to_string()),
+            syn::Item::Fn(f) => Some(f.sig.ident.to_string()),
+            syn::Item::Trait(t) => Some(t.ident.to_string()),
+            syn::Item::Type(t) => Some(t.ident.to_string()),
+            syn::Item::Const(c) => Some(c.ident.to_string()),
+            syn::Item::Static(s) => Some(s.ident.to_string()),
+            _ => None,
+        };
+        if let Some(n) = name {
+            out.insert(crate::keywords::escape_path_seg(&n));
+        }
+    }
+    out
+}
+
+fn collect_item_ident_tokens(item: &syn::Item) -> BTreeSet<String> {
+    use syn::visit::Visit;
+    struct ItemRefVisitor {
+        out: BTreeSet<String>,
+    }
+    impl<'a> Visit<'a> for ItemRefVisitor {
+        fn visit_path(&mut self, path: &'a syn::Path) {
+            if path.leading_colon.is_none() {
+                if let Some(first) = path.segments.first() {
+                    let s = first.ident.to_string();
+                    if !matches!(s.as_str(), "self" | "Self" | "crate" | "super") {
+                        self.out.insert(s);
+                    }
+                }
+            }
+            syn::visit::visit_path(self, path);
+        }
+        fn visit_field(&mut self, f: &'a syn::Field) {
+            // Skip field name `ident`; only visit field type and attributes.
+            for attr in &f.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_type(&f.ty);
+        }
+        fn visit_field_value(&mut self, fv: &'a syn::FieldValue) {
+            // Skip field name `member`; only visit initializer expression.
+            self.visit_expr(&fv.expr);
+        }
+        fn visit_expr_field(&mut self, ef: &'a syn::ExprField) {
+            // Skip field name `member`; only visit base expression.
+            self.visit_expr(&ef.base);
+        }
+        fn visit_expr_method_call(&mut self, mc: &'a syn::ExprMethodCall) {
+            // Skip method name `method`; visit receiver, turbofish, and args.
+            self.visit_expr(&mc.receiver);
+            if let Some(tb) = &mc.turbofish {
+                self.visit_angle_bracketed_generic_arguments(tb);
+            }
+            for arg in &mc.args {
+                self.visit_expr(arg);
+            }
+        }
+        fn visit_pat_ident(&mut self, pi: &'a syn::PatIdent) {
+            // Skip local binding name; still visit any `@ subpat`.
+            if let Some((_, sub)) = &pi.subpat {
+                self.visit_pat(sub);
+            }
+        }
+        fn visit_macro(&mut self, mac: &'a syn::Macro) {
+            self.visit_path(&mac.path);
+            for tt in mac.tokens.clone() {
+                walk_macro_idents(tt, &mut self.out);
+            }
+        }
+    }
+    fn walk_macro_idents(tt: proc_macro2::TokenTree, out: &mut BTreeSet<String>) {
+        match tt {
+            proc_macro2::TokenTree::Ident(id) => {
+                out.insert(id.to_string());
+            }
+            proc_macro2::TokenTree::Group(g) => {
+                for inner in g.stream() {
+                    walk_macro_idents(inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut visitor = ItemRefVisitor {
+        out: BTreeSet::new(),
+    };
+    visitor.visit_item(item);
+    visitor.out
 }
 
 fn parse_local_path_deps(manifest: &str, crate_dir: &Path) -> Vec<(String, PathBuf)> {

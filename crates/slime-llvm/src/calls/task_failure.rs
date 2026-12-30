@@ -246,9 +246,12 @@ impl FnEmitter<'_> {
     }
 
     fn worker_return_zero(&mut self) {
-        if let Some(depth) = &self.saved_depth {
-            let _ = writeln!(self.out, "  call void @__slime_frame_restore(i32 {depth})");
-        }
+        crate::limits::emit_return_restore(
+            &mut self.out,
+            self.opts.trap_mode,
+            self.saved_depth.as_deref(),
+            self.tracked_stack_bytes,
+        );
         let ty = match self.sroa_enum_rets.get(&self.f.id) {
             Some(&(_, words)) => sroa_enum_ret_ty(words).to_owned(),
             None => llvm_type(self.m, &self.f.ret_ty),

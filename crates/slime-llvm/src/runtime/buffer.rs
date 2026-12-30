@@ -216,11 +216,18 @@ entry:
   br i1 %empty, label %init, label %allocate
 allocate:
   %n = zext i32 %cap to i64
-  %bytes = mul i64 %n, {size}
+  %np = call {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64 %n, i64 {size})
+  %bytes = extractvalue {{ i64, i1 }} %np, 0
+  %novf = extractvalue {{ i64, i1 }} %np, 1
+  br i1 %novf, label %new_oom, label %new_go
+new_oom:
+  call void @__slime_trap(i32 {oom})
+  unreachable
+new_go:
   %storage = call ptr @__slime_alloc(i64 %bytes)
   br label %init
 init:
-  %data = phi ptr [ null, %entry ], [ %storage, %allocate ]
+  %data = phi ptr [ null, %entry ], [ %storage, %new_go ]
   %t0 = insertvalue %slime.Table zeroinitializer, ptr %data, 0
   %t1 = insertvalue %slime.Table %t0, i32 %cap, 2
   %t2 = insertvalue %slime.Table %t1, i32 %tid, 3
@@ -244,7 +251,11 @@ grow:
   %larger = icmp ugt i32 %twice, %needed
   %next = select i1 %larger, i32 %twice, i32 %needed
   %count = zext i32 %next to i64
-  %bytes = mul i64 %count, {size}
+  %tr_p = call {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64 %count, i64 {size})
+  %bytes = extractvalue {{ i64, i1 }} %tr_p, 0
+  %tr_ovf = extractvalue {{ i64, i1 }} %tr_p, 1
+  br i1 %tr_ovf, label %fail, label %try_go
+try_go:
   %data = call ptr @__slime_try_alloc(i64 %bytes)
   %is_null = icmp eq ptr %data, null
   br i1 %is_null, label %fail, label %commit
@@ -282,7 +293,14 @@ grow:
   %larger = icmp ugt i32 %twice, %needed
   %next = select i1 %larger, i32 %twice, i32 %needed
   %count = zext i32 %next to i64
-  %bytes = mul i64 %count, {size}
+  %rp = call {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64 %count, i64 {size})
+  %bytes = extractvalue {{ i64, i1 }} %rp, 0
+  %r_ovf = extractvalue {{ i64, i1 }} %rp, 1
+  br i1 %r_ovf, label %res_oom, label %res_go
+res_oom:
+  call void @__slime_trap(i32 {oom})
+  unreachable
+res_go:
   %data = call ptr @__slime_alloc(i64 %bytes)
   %old = load ptr, ptr %t
   %used = zext i32 %len to i64
@@ -389,6 +407,7 @@ pop:
 }}
 "#,
         overflow = TrapCode::IntegerOverflow as u32,
-        stale = TrapCode::StaleHandle as u32
+        stale = TrapCode::StaleHandle as u32,
+        oom = TrapCode::OutOfMemory as u32
     );
 }

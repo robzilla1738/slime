@@ -779,15 +779,19 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
                 st_ensure_guard_altstack();
 #endif
                 st_fiber_t *prev = st_cur_fiber;
+                void *worker_frames = NULL;
                 st_cur_fiber = f;
+                slime_rt_swap_frame_tls(&worker_frames, &f->rt_frames);
 #if defined(_WIN32)
                 bool converted = !IsThreadAFiber();
                 if (converted && !ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH)) {
+                    slime_rt_swap_frame_tls(&f->rt_frames, &worker_frames);
                     st_cur_fiber = prev;
                     poll = SLIME_POLL_TRAPPED;
                 } else {
                     f->worker_fiber = GetCurrentFiber();
                     SwitchToFiber(f->handle);
+                    slime_rt_swap_frame_tls(&f->rt_frames, &worker_frames);
                     st_cur_fiber = prev;
                     if (converted) ConvertFiberToThread();
                     if (f->done) {
@@ -814,6 +818,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
 #else
                 st_fiber_swap(&f->worker_ctx, &f->ctx);
 #endif
+                slime_rt_swap_frame_tls(&f->rt_frames, &worker_frames);
                 st_cur_fiber = prev;
                 if (f->done) {
                     poll = f->result;

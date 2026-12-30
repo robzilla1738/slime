@@ -33,6 +33,9 @@ pub(crate) fn emit_function(
     all_workers: &task_failure::Workers,
     fault_inject: bool,
     record_files: Option<&slime_diagnostics::SourceMap>,
+    depth_plan: &slime_mir::CallDepthPlan,
+    frame_bytes: u64,
+    track_stack: bool,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(m, &f.ret_ty);
     let ret_hdr = match sroa_enum_rets.get(&f.id) {
@@ -211,7 +214,7 @@ pub(crate) fn emit_function(
     if options.trap_mode == TrapMode::TrapSite {
         em.saved_depth = Some("%__slime_saved_depth".to_string());
         let _ = writeln!(em.out, "  %__slime_saved_depth = call i32 @__slime_frame_push(i32 {func_table_id})");
-        let _ = writeln!(em.out, "  %__slime_depth_ok = icmp ult i32 %__slime_saved_depth, 512");
+        let _ = writeln!(em.out, "  %__slime_depth_ok = icmp ult i32 %__slime_saved_depth, {}", slime_mir::DEFAULT_MAX_CALL_DEPTH);
         let _ = writeln!(
             em.out,
             "  br i1 %__slime_depth_ok, label %__slime_entry_ok, label %__slime_depth_bad{}",
@@ -224,11 +227,33 @@ pub(crate) fn emit_function(
             TrapCode::OutOfMemory,
             TrapOperandKind::CallDepth,
             "%__slime_depth_64",
-            "512",
+            &slime_mir::DEFAULT_MAX_CALL_DEPTH.to_string(),
             "",
             &f.name,
         );
         let _ = writeln!(em.out, "__slime_entry_ok:");
+        let (_, tracked) = crate::limits::emit_entry_guards(
+            &mut em.out,
+            options.target,
+            options.trap_mode,
+            false,
+            frame_bytes,
+            track_stack,
+            &tbaa.cold_trap_false(),
+        );
+        em.tracked_stack_bytes = tracked;
+    } else {
+        let (saved, tracked) = crate::limits::emit_entry_guards(
+            &mut em.out,
+            options.target,
+            options.trap_mode,
+            depth_plan.needs_check(f.id),
+            frame_bytes,
+            track_stack,
+            &tbaa.cold_trap_false(),
+        );
+        em.saved_depth = saved;
+        em.tracked_stack_bytes = tracked;
     }
     let _ = writeln!(em.out, "  br label %bb{}", f.entry_block.0);
 

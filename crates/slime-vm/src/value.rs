@@ -373,29 +373,35 @@ pub struct TableInstance {
 }
 
 impl TableInstance {
-    pub fn new(
+    pub fn try_new(
         table_id: u32,
         struct_id: Option<StructId>,
         col_specs: Vec<(String, Type)>,
         capacity: u32,
-    ) -> Self {
-        let mut col_names = Vec::with_capacity(col_specs.len());
-        let mut columns = Vec::with_capacity(col_specs.len());
+    ) -> Result<Self, TrapCode> {
+        let mut col_names = Vec::new();
+        col_names.try_reserve_exact(col_specs.len()).map_err(|_| TrapCode::OutOfMemory)?;
+        let mut columns = Vec::new();
+        columns.try_reserve_exact(col_specs.len()).map_err(|_| TrapCode::OutOfMemory)?;
         for (name, ty) in col_specs {
             col_names.push(name);
             let mut col = ColumnData::new_for_type(&ty);
             if capacity > 0 {
-                col.reserve(capacity as usize);
+                col.try_reserve(capacity as usize)?;
             }
             columns.push(col);
         }
         let mut dense_to_slot = Vec::new();
         let mut slots = Vec::new();
         if capacity > 0 {
-            dense_to_slot.reserve(capacity as usize);
-            slots.reserve(capacity as usize);
+            dense_to_slot
+                .try_reserve_exact(capacity as usize)
+                .map_err(|_| TrapCode::OutOfMemory)?;
+            slots
+                .try_reserve_exact(capacity as usize)
+                .map_err(|_| TrapCode::OutOfMemory)?;
         }
-        Self {
+        Ok(Self {
             table_id,
             arena_id: table_id,
             struct_id,
@@ -408,7 +414,16 @@ impl TableInstance {
             capacity,
             alloc_events: if capacity > 0 { 1 } else { 0 },
             frozen: None,
-        }
+        })
+    }
+
+    pub fn new(
+        table_id: u32,
+        struct_id: Option<StructId>,
+        col_specs: Vec<(String, Type)>,
+        capacity: u32,
+    ) -> Self {
+        Self::try_new(table_id, struct_id, col_specs, capacity).expect("table allocation failed")
     }
 
     pub fn len(&self) -> u32 {
@@ -510,6 +525,7 @@ impl TableInstance {
             entry.alive = true;
             (free_slot, entry.gen)
         } else {
+            self.slots.try_reserve(1).map_err(|_| TrapCode::OutOfMemory)?;
             let slot_idx = self.slots.len() as u32;
             self.slots.push(SlotEntry {
                 gen: 1,
@@ -552,6 +568,7 @@ impl TableInstance {
             entry.alive = true;
             (free_slot, entry.gen)
         } else {
+            self.slots.try_reserve(1).map_err(|_| TrapCode::OutOfMemory)?;
             let slot_idx = self.slots.len() as u32;
             self.slots.push(SlotEntry {
                 gen: 1,
@@ -826,29 +843,39 @@ pub struct ColumnsInstance {
 }
 
 impl ColumnsInstance {
-    pub fn new(
+    pub fn try_new(
         struct_id: Option<StructId>,
         col_specs: Vec<(String, Type)>,
         capacity: u32,
-    ) -> Self {
-        let mut col_names = Vec::with_capacity(col_specs.len());
-        let mut columns = Vec::with_capacity(col_specs.len());
+    ) -> Result<Self, TrapCode> {
+        let mut col_names = Vec::new();
+        col_names.try_reserve_exact(col_specs.len()).map_err(|_| TrapCode::OutOfMemory)?;
+        let mut columns = Vec::new();
+        columns.try_reserve_exact(col_specs.len()).map_err(|_| TrapCode::OutOfMemory)?;
         for (name, ty) in col_specs {
             col_names.push(name);
             let mut col = ColumnData::new_for_type(&ty);
             if capacity > 0 {
-                col.reserve(capacity as usize);
+                col.try_reserve(capacity as usize)?;
             }
             columns.push(col);
         }
-        Self {
+        Ok(Self {
             struct_id,
             col_names: col_names.into(),
             collection_id: None,
             columns,
             len: 0,
             capacity,
-        }
+        })
+    }
+
+    pub fn new(
+        struct_id: Option<StructId>,
+        col_specs: Vec<(String, Type)>,
+        capacity: u32,
+    ) -> Self {
+        Self::try_new(struct_id, col_specs, capacity).expect("columns allocation failed")
     }
 
     pub fn len(&self) -> u32 {

@@ -170,6 +170,10 @@ pub const CTX_TRAP_VAL1_OFF: i32 = std::mem::offset_of!(JitContext, trap_val1) a
 pub const CTX_FRAME_STACK_PTR_OFF: i32 = std::mem::offset_of!(JitContext, frame_stack_ptr) as i32;
 /// Byte offset of `frame_stack_len` within [`JitContext`].
 pub const CTX_FRAME_STACK_LEN_OFF: i32 = std::mem::offset_of!(JitContext, frame_stack_len) as i32;
+/// Byte offset of `stack_bytes` within [`JitContext`].
+pub const CTX_STACK_BYTES_OFF: i32 = std::mem::offset_of!(JitContext, stack_bytes) as i32;
+/// Byte offset of `max_stack_bytes` within [`JitContext`].
+pub const CTX_MAX_STACK_BYTES_OFF: i32 = std::mem::offset_of!(JitContext, max_stack_bytes) as i32;
 
 /// Uniform compiled JIT entry-point signature.
 ///
@@ -215,6 +219,10 @@ pub struct JitContext {
     pub(crate) frame_stack_ptr: *mut TrapFrameSlot,
     /// Capacity (in slots) of `frame_stack_ptr`.
     pub frame_stack_len: u32,
+    /// Cumulative local-slot stack bytes active on this call chain (`C03`).
+    pub stack_bytes: u64,
+    /// Maximum allowed cumulative stack bytes before trapping `OutOfMemory` (`C03`).
+    pub max_stack_bytes: u64,
 }
 
 pub(crate) const CTX_EDIT_WORDS_OFF: i32 = std::mem::offset_of!(JitContext, edit_words) as i32;
@@ -355,6 +363,68 @@ impl ScopedCapsSlot {
     }
 }
 
+/// Compute conservative usable stack headroom for the current thread so large-frame
+/// recursion traps with `TrapCode::OutOfMemory` before hitting the OS guard page,
+/// even on 512 KiB / 2 MiB worker or test threads.
+pub(crate) fn safe_max_stack_bytes() -> u64 {
+    const GUARD_HEADROOM: usize = 256 * 1024;
+    let cap = crate::limits::DEFAULT_MAX_STACK_BYTES;
+    #[cfg(target_os = "macos")]
+    {
+        let marker = 0u8;
+        let sp = ptr::addr_of!(marker) as usize;
+        // SAFETY: `pthread_self()` returns the calling thread handle; the `*_np`
+        // stack queries read immutable thread-stack bounds.
+        let (top, sz) = unsafe {
+            let me = libc::pthread_self();
+            (
+                libc::pthread_get_stackaddr_np(me) as usize,
+                libc::pthread_get_stacksize_np(me),
+            )
+        };
+        let low = top.saturating_sub(sz);
+        if sp > low && sp <= top {
+            return sp
+                .saturating_sub(low)
+                .saturating_sub(GUARD_HEADROOM)
+                .min(cap as usize) as u64;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let marker = 0u8;
+        let sp = ptr::addr_of!(marker) as usize;
+        // SAFETY: Initializes, queries, and destroys a stack-local `pthread_attr_t`.
+        let bounds = unsafe {
+            let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+            if libc::pthread_attr_init(&mut attr) == 0 {
+                let got = if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) == 0 {
+                    let mut addr: *mut libc::c_void = ptr::null_mut();
+                    let mut sz: libc::size_t = 0;
+                    (libc::pthread_attr_getstack(&attr, &mut addr, &mut sz) == 0)
+                        .then_some((addr as usize, sz))
+                } else {
+                    None
+                };
+                libc::pthread_attr_destroy(&mut attr);
+                got
+            } else {
+                None
+            }
+        };
+        if let Some((low, sz)) = bounds {
+            let top = low.saturating_add(sz);
+            if sp > low && sp <= top {
+                return sp
+                    .saturating_sub(low)
+                    .saturating_sub(GUARD_HEADROOM)
+                    .min(cap as usize) as u64;
+            }
+        }
+    }
+    cap
+}
+
 /// Runs `f` with a stack-allocated [`JitContext`] bound to `dispatch` and `host`.
 ///
 /// The returned value cannot reference the scoped `JitContext` pointer.
@@ -387,6 +457,8 @@ pub(crate) fn with_scoped_host<R>(
         trap_val1: 0,
         frame_stack_ptr,
         frame_stack_len,
+        stack_bytes: 0,
+        max_stack_bytes: safe_max_stack_bytes(),
     };
     f(ptr::from_mut(&mut ctx))
 }
@@ -446,6 +518,8 @@ pub(crate) fn call_dispatch_with_child(
         trap_val1: 0,
         frame_stack_ptr,
         frame_stack_len,
+        stack_bytes: 0,
+        max_stack_bytes: safe_max_stack_bytes(),
     };
     call_dispatch(ptr::from_mut(&mut ctx), func_id, args, ret_buf)
 }
@@ -515,7 +589,7 @@ pub fn call_simd_kernel(
         trap_span_end: 0,
         trap_code: 0,
         call_depth: 0,
-        max_call_depth: 1024,
+        max_call_depth: crate::limits::DEFAULT_MAX_CALL_DEPTH,
         host_ptr: ptr::null_mut(),
         edit_words: ptr::null(),
         trap_operand_kind: 0,
@@ -523,6 +597,8 @@ pub fn call_simd_kernel(
         trap_val1: 0,
         frame_stack_ptr: ptr::null_mut(),
         frame_stack_len: 0,
+        stack_bytes: 0,
+        max_stack_bytes: safe_max_stack_bytes(),
     };
     let mut ret_buf = [0u8; 8];
     invoke_code_addr(ptr::from_mut(&mut ctx), 0, code_ptr as usize, args, &mut ret_buf)
