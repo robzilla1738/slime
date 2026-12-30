@@ -1,0 +1,145 @@
+//! UAX #29 Extended Grapheme Cluster utilities (Unicode 17.0.0 GB1-GB13 + GB9c).
+//! Builds directly on `std.utf8.GraphemeSegmenter` with zero duplicated tables.
+
+use std.utf8.{
+    GcbClass,
+    GraphemeEvent,
+    GraphemeSegmenter,
+    GraphemeSpan,
+    TextMetrics,
+    Utf8Error,
+    Utf8Policy,
+    count_graphemes_slice,
+    gcb_class,
+    is_ext_pictographic,
+    is_incb_consonant,
+    is_incb_linker,
+    text_metrics_slice,
+}
+
+/// Computes extended grapheme cluster byte spans `[byte_start..byte_end]` for `s`.
+/// Uses replacement semantics for any invalid UTF-8 bytes.
+pub fn grapheme_spans(s: str) -> Vec<GraphemeSpan> {
+    let bytes = s.as_bytes()
+    let mut out: Vec<GraphemeSpan> = Vec.new()
+    let mut seg = GraphemeSegmenter.new(Utf8Policy.Replace)
+    for i in 0usize..bytes.len() {
+        let mut ev = seg.feed_byte(bytes[i])
+        loop {
+            match ev {
+                .Cluster(sp) => { out.push(sp) },
+                _ => {},
+            }
+            if !seg.has_pending() { break }
+            ev = seg.drain_pending()
+        }
+    }
+    loop {
+        match seg.finish() {
+            .Cluster(sp) => { out.push(sp) },
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Computes extended grapheme cluster byte spans with strict UTF-8 validation.
+pub fn grapheme_spans_strict(s: str) -> Result<Vec<GraphemeSpan>, Utf8Error> {
+    let bytes = s.as_bytes()
+    let mut out: Vec<GraphemeSpan> = Vec.new()
+    let mut seg = GraphemeSegmenter.new(Utf8Policy.Strict)
+    for i in 0usize..bytes.len() {
+        let mut ev = seg.feed_byte(bytes[i])
+        loop {
+            match ev {
+                .Cluster(sp) => { out.push(sp) },
+                .Invalid(err) => return Err(err),
+                .NeedMore => {},
+            }
+            if !seg.has_pending() { break }
+            ev = seg.drain_pending()
+        }
+    }
+    loop {
+        match seg.finish() {
+            .Cluster(sp) => { out.push(sp) },
+            .Invalid(err) => return Err(err),
+            .NeedMore => break,
+        }
+    }
+    Ok(out)
+}
+
+/// Splits `s` into owned extended grapheme clusters.
+pub fn graphemes(s: str) -> Vec<String> {
+    let spans = grapheme_spans(s)
+    let mut out: Vec<String> = Vec.new()
+    for i in 0usize..spans.len() {
+        let sp = spans[i]
+        out.push(String.from(s[sp.byte_start..sp.byte_end]))
+    }
+    out
+}
+
+/// Counts extended grapheme clusters in valid UTF-8 `s`.
+pub fn grapheme_count(s: str) -> usize {
+    let bytes = s.as_bytes()
+    match count_graphemes_slice(bytes, 0usize, bytes.len()) {
+        Ok(n) => n,
+        Err(_) => grapheme_spans(s).len(),
+    }
+}
+
+/// Returns byte, Unicode scalar, and extended grapheme cluster counts for `s`.
+pub fn metrics(s: str) -> Result<TextMetrics, Utf8Error> {
+    let bytes = s.as_bytes()
+    text_metrics_slice(bytes, 0usize, bytes.len())
+}
+
+/// Reverses `s` by extended grapheme cluster (preserving combining marks, flags, and ZWJ sequences).
+pub fn reverse_graphemes(s: str) -> String {
+    let spans = grapheme_spans(s)
+    let mut out = String.with_capacity(s.len())
+    let mut i = spans.len()
+    while i > 0usize {
+        i -= 1usize
+        let sp = spans[i]
+        out.push_str(s[sp.byte_start..sp.byte_end])
+    }
+    out
+}
+
+/// Returns the sub-string spanning grapheme indices `[start..end)` (clamped to length).
+pub fn slice_graphemes(s: str, start: usize, end: usize) -> String {
+    let spans = grapheme_spans(s)
+    let lo = if start > spans.len() { spans.len() } else { start }
+    let hi = if end > spans.len() { spans.len() } else { end }
+    if lo >= hi {
+        return String.new()
+    }
+    String.from(s[spans[lo].byte_start..spans[hi - 1usize].byte_end])
+}
+
+/// Returns true if `cp` is an Indic conjunct consonant (`InCB=Consonant`).
+@no_alloc
+pub fn is_indic_consonant(cp: u32) -> bool {
+    is_incb_consonant(cp)
+}
+
+/// Returns true if `cp` is an Indic conjunct linker (`InCB=Linker`).
+@no_alloc
+pub fn is_indic_linker(cp: u32) -> bool {
+    is_incb_linker(cp)
+}
+
+/// Returns true if `cp` is `Extended_Pictographic`.
+@no_alloc
+pub fn is_extended_pictographic(cp: u32) -> bool {
+    is_ext_pictographic(cp)
+}
+
+/// Classifies `cp` into its UAX #29 `Grapheme_Cluster_Break` class.
+@no_alloc
+pub fn grapheme_break_class(cp: u32) -> GcbClass {
+    gcb_class(cp)
+}
