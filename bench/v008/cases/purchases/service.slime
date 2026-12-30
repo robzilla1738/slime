@@ -5,7 +5,7 @@ const FOREVER: u64 = 18446744073709551615u64
 struct Response { status: u32, body: String }
 
 fn bad(status: u32) -> Response {
-    Response { status, body: String.from("{}") }
+    Response { status, body: String.from("{{}}") }
 }
 
 fn positive(bytes: [u8]) -> i64 {
@@ -22,7 +22,7 @@ fn positive(bytes: [u8]) -> i64 {
 }
 
 fn price(bytes: [u8]) -> i64 {
-    let prefix = "{\"cents\":".as_bytes()
+    let prefix = "{{\"cents\":".as_bytes()
     if bytes.len() < prefix.len() + 2usize || bytes[bytes.len()-1usize] != 125u8 { return 0i64 }
     let mut i = 0usize
     while i < prefix.len() {
@@ -38,11 +38,11 @@ fn decimal(mut text: String, n: i64) {
 }
 
 fn receipt(id: i64, cents: i64) -> Response {
-    let mut body = String.from("{\"purchase\":")
+    let mut body = String.from("{{\"purchase\":")
     decimal(mut body, id)
     body.push_str(",\"cents\":")
     decimal(mut body, cents)
-    body.push_str("}")
+    body.push_str("}}")
     Response { status: 201u32, body }
 }
 

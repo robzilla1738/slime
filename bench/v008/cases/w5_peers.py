@@ -91,6 +91,7 @@ if __name__ == "__main__":
     out.mkdir(parents=True)
     source = out / "slime_order.slime"
     source.write_text(instrument(admission=args.admission_only))
+    (out / "slime.toml").write_text('[package]\nname = "slime_order"\nedition = "0.4"\n')
     subprocess.run([args.slime.resolve(), "build", source, "--backend", "native", "--release",
                     "--fault-inject", "-o", out], check=True, timeout=600)
     env = dict(os.environ, SLIME_ORDER_BIN=str(out / "slime_order"),

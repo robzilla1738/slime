@@ -132,24 +132,25 @@ def audit_edges(directory, remember):
         "edge native driver",
     )
     traps = [
-        ("checked", -1, "AssertFailed", 6),
-        ("divide", 0, "DivideByZero", 2),
-        ("lookup", 2, "OutOfBounds", 3),
-        ("child", 0, "Panic", 5),
+        ("checked", -1, "AssertFailed", 6, 66, 5),
+        ("divide", 0, "DivideByZero", 2, 71, 32),
+        ("lookup", 2, "OutOfBounds", 3, 74, 30),
+        ("child", 0, "Panic", 5, 81, 5),
     ]
     require(len(observations) == len(values) + len(traps), "edge coverage")
     for row, (fn, x, value) in zip(observations, values):
         expected = dict.fromkeys(backends, value)
         require(equal(row, {"fn": fn, "x": x, "actual": expected}), f"{fn}({x})")
-    for row, (fn, x, kind, number) in zip(observations[len(values) :], traps):
+    for row, (fn, x, kind, number, line, col) in zip(observations[len(values) :], traps):
         actual = row["actual"]
         require(row["fn"] == fn and equal(row["x"], x) and set(actual) == backends, fn)
         require(all(isinstance(v, str) for v in actual.values()), "trap message")
         require(actual["wasm"] == "unreachable", f"{fn} wasm trap")
-        require(f"native trap code {number} (Some({kind}))" in actual["native"], fn)
-        for backend in ("vm", "jit"):
-            require(f"trap {kind} ({number})" in actual[backend], fn)
-            if kind == "Panic":
+        for backend in ("vm", "jit", "native"):
+            prefix = "vm trap " if backend == "vm" else "trap "
+            require(f"{prefix}{kind} ({number})" in actual[backend], fn)
+            require(f"edges.slime:{line}:{col}" in actual[backend], f"{fn} trap location")
+            if kind == "Panic" and backend != "native":
                 require("AssertFailed (6)" in actual[backend], "child trap cause")
 
 
