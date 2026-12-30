@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "tests/memory_provider.inc"
+
 typedef struct {
     size_t count;
     int saw_fs_meta;

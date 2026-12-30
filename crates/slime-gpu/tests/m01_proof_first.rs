@@ -8,7 +8,7 @@
 //! - Failing proofs verify that plain `f32` arithmetic (`+`, `*`, `/`, `sqrt`,
 //!   `fma`, `<`, `sin`, `exp`, `log`) is NOT lowered to exact correctly-rounded
 //!   helpers by default, that `E_GPU_PRECISION_LOSS` is absent, that
-//!   `crates/slime-gpu/src/exact/` and `runtime/gpu-tests/` do not yet exist,
+//!   `crates/slime-gpu/src/exact/` and `runtime/tests/gpu/` do not yet exist,
 //!   and that `slime-gpu` has no exactness / `@within(ulps)` verification path.
 
 use std::path::PathBuf;
@@ -216,12 +216,12 @@ fn baseline_gap_exact_modules_and_gpu_tests_exist() {
         "crates/slime-gpu/src/exact/mod.rs missing"
     );
     assert!(
-        root.join("runtime/gpu-tests/README.md").exists(),
-        "runtime/gpu-tests/README.md missing"
+        root.join("runtime/tests/gpu/README.md").exists(),
+        "runtime/tests/gpu/README.md missing"
     );
     assert!(
-        root.join("runtime/gpu-tests/exact_oracle.h").exists(),
-        "runtime/gpu-tests/exact_oracle.h missing"
+        root.join("runtime/tests/gpu/exact_oracle.h").exists(),
+        "runtime/tests/gpu/exact_oracle.h missing"
     );
 }
 
