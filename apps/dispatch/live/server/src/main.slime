@@ -996,6 +996,7 @@ struct FrameQueryParams {
 }
 
 fn parse_query_params(qs: [u8], is_frame: bool) -> Option<FrameQueryParams> {
+    if qs.len() > 0usize && qs[qs.len() - 1usize] == 38u8 { return None }
     let mut has_x = false
     let mut has_y = false
     let mut has_r = false

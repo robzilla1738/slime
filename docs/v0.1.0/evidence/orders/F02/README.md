@@ -3,9 +3,10 @@
 - **Order:** `F02` (`docs/v0.1.0/work/F02.md`)
 - **Branch:** `v0.1.0/work/F02-deliver-the-whole-scalar-product`
 - **Base commit (`origin/v0.1.0/integration` at branch start):** `2b17d2c251f2648e773c0422049c019fad3bdfa5`
-- **Merged integration commit:** `cddde5998285036aa9d90880838623171639439f` (includes PR #113 `native/crypto_openssl/` hotfix and P05)
+- **Merged integration commit:** `4d2f9165` (includes PR #113 `native/crypto_openssl/` hotfix, P05 `cddde599`, and G11 `4d2f9165`)
 - **Proof-first failing commit:** `9e64d2d7`
-- **Implementation commit (Linux x86-64 full suite & Chrome measured here):** `a270ca16`
+- **Round 1 implementation commit (Linux x86-64 full suite & Chrome measured here):** `a270ca16`
+- **Round 1 submission commit:** `70e72b32` (returned for 3 concrete defects, fixed in Round 2)
 - **Evidence commit:** commit containing this file (`swarm.py submit --commit HEAD`)
 
 ## Summary
@@ -130,6 +131,16 @@ Note: post-merge (`cddde599`) lockfile refresh for `std/crypto`'s 1-line comment
 | A21 Portability and adoption | One shared pure Slime package running on macOS ARM64, Linux x86-64, and browser Wasm | Verified on macOS ARM64, Linux x86-64, Node Wasm, and headless Chrome; Windows/other hosts deferred |
 | A22 Recovery | Lost-response retry, stale-read recovery, `SIGKILL` crash/restart, two-process race, overflow rejections | Verified in F02 functional suite; 7,200 s endurance soak remains separate |
 | A24 Application breadth | Complete working scalar reference across CLI, durable server, and offline browser with replayable schema | Verified; independent second-operator repeat belongs to F04 |
+
+## Round 2 Review Fixes (after `70e72b32`, merged `4d2f9165`)
+
+Fixed all 3 Round 1 blind-review defects:
+
+1. **`packages/dispatch_live/src/wire.slime` (`parse_tick_json`):** added iterative depth-bounded (`<= 64`) `skip_json_value` so `events` array syntax is scanned and `count == len(events)` is checked (returning `truncated_tick`) before per-event `parse_tick_event_at` / `DuplicateTickTarget` validation, matching `live_oracle.py::validate_tick` exactly. Verified with 11/11 CLI edge cases plus server regression tests in `f02_proof_first.py`.
+2. **`apps/dispatch/live/server/src/main.slime` (`parse_query_params`):** reject trailing `&` on both `GET /query` and `GET /frame` (`400 {"error":"malformed_query","status":400}`).
+3. **`apps/dispatch/live/web/client.mjs`:** added `resolveApiPort` validating `?apiPort=` strictly against `/^\d{1,5}$/` and `1..65535` (preventing `?apiPort=80@evil.example` host hijack; falls back to `"8793"`) and `loadStoredPending` wrapping `localStorage` JSON parse/shape checks in `try/catch` and removing corrupt entries. Verified in `apps/dispatch/live/web/test.mjs`, Node unit checks, and headless Chrome (`file://target/dispatch-live/index.html?apiPort=80@evil.example` -> exact flagship top-8).
+
+Round 2 macOS ARM64 rebuild & checks: `slime test packages/dispatch_live --offline` **5/5** (`54.11 ms`), `slime check --locked` OK on `dispatch_live` / `dispatch_live_cli` / `dispatch_live_server`, `dispatch_live.wasm` **17,877 B raw / 7,374 B gzip** (unchanged), offline `index.html` **194,519 B raw / 77,068 B gzip** (`sha256: eda6314a1a3091746c29831600dd1096be4349c14c8f8830afd73bfbb896a76e`), `dispatch_live_cli` **141,616 B** (`73,964 B` code), `dispatch_live_server` **259,256 B** (`164,904 B` code), `node apps/dispatch/live/web/test.mjs` **PASS**, `python3 -B apps/dispatch/live/tests/f02_proof_first.py -v` **7/7 PASS (`19.498 s`)**. Note: Linux x86-64 `boat.dev` results above were measured on Round 1 (`a270ca16`); Round 2 uses only pure Slime/JS changes re-verified on macOS ARM64.
 
 ## Remaining Risks & Open Scope (Outside F02)
 

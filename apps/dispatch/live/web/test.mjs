@@ -101,6 +101,18 @@ const sizeReport = JSON.parse(readFileSync(`${root}/target/dispatch-live/size.js
 assert.ok(sizeReport.gzip_bytes <= 1048576, `bundle too large: ${sizeReport.gzip_bytes}`);
 assert.ok(statSync(`${root}/target/dispatch-live/index.html`).size === sizeReport.bytes);
 
+// 8. Verify apiPort host-hijack rejection and corrupt localStorage guard in client.mjs
+const clientSrc = readFileSync(`${root}/apps/dispatch/live/web/client.mjs`, "utf8");
+assert.match(clientSrc, /function resolveApiPort\(search\)/);
+assert.match(clientSrc, /\/\^\\d\{1,5\}\$\//);
+assert.match(clientSrc, /function loadStoredPending\(\)/);
+const portFn = new Function("return (" + clientSrc.match(/function resolveApiPort\(search\) \{[\s\S]*?\n\}/)[0] + ")")();
+assert.equal(portFn("?apiPort=80@evil.example"), "8793");
+assert.equal(portFn("?apiPort=0"), "8793");
+assert.equal(portFn("?apiPort=65536"), "8793");
+assert.equal(portFn("?apiPort=9001"), "9001");
+assert.equal(portFn(""), "8793");
+
 console.log(
   `PASS Dispatch Live Wasm parity (11/11 seeds + 1,048,579 flagship query + guards + bundle ${sizeReport.gzip_bytes} B gzip)`,
 );

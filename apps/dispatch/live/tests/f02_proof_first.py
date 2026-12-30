@@ -462,10 +462,36 @@ class DispatchLiveServerTests(unittest.TestCase):
                 self.assertEqual(st, 200, raw)
                 self.assertEqual(json.loads(raw)["locations"][0]["capacity"], 5)
 
-                # Malformed GET /query matrix
-                for qs in ["x=01&y=10&radius=1", "x=10&y=10&radius=1&x=10", "x=10&y=10", "x=10&y=10&radius=1&extra=0", "x=32768&y=0&radius=0"]:
+                # Malformed GET /query and GET /frame matrix (incl. trailing '&')
+                for qs in [
+                    "x=01&y=10&radius=1",
+                    "x=10&y=10&radius=1&x=10",
+                    "x=10&y=10",
+                    "x=10&y=10&radius=1&extra=0",
+                    "x=32768&y=0&radius=0",
+                    "x=1&y=1&radius=1&",
+                    "&x=1&y=1&radius=1",
+                ]:
                     mst, mraw = http_req(left, "GET", f"/query?{qs}")
                     self.assertEqual((mst, mraw), (400, '{"error":"malformed_query","status":400}'), qs)
+                mst, mraw = http_req(left, "GET", "/frame?x=1&y=1&radius=1&width=8&height=8&")
+                self.assertEqual((mst, mraw), (400, '{"error":"malformed_query","status":400}'))
+
+                # Tick count != len(events) must report truncated_tick before duplicate/event errors
+                obs_now = json.loads(raw)
+                for bad_tick in [
+                    {"count": 99, "events": [{"dx": 1, "dy": 0, "id": 0, "kind": "move"}, {"dx": 2, "dy": 0, "id": 0, "kind": "move"}], "generation": obs_now["generation"], "seq": obs_now["tick_seq"] + 1},
+                    {"count": 99, "events": [{"kind": "bogus"}], "generation": obs_now["generation"], "seq": obs_now["tick_seq"] + 1},
+                ]:
+                    tst, traw = http_req(left, "POST", "/tick", bad_tick)
+                    self.assertEqual((tst, traw), (400, '{"error":"truncated_tick","status":400}'), bad_tick)
+                    btp = write_snapshot(tmp, bad_tick, "bad_tick.json")
+                    cproc = subprocess.run(
+                        [str(CLI_BIN), "tick", "--snapshot", sp.name, "--tick", btp.name],
+                        env=dict(os.environ, SLIME_GRANT_FS_ROOT=str(tmp)), capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertNotEqual(cproc.returncode, 0)
+                    self.assertEqual(cproc.stdout.strip(), '{"error":"truncated_tick","status":400}', bad_tick)
 
                 # CLI vs server raster.sha256 exact match on current snapshot
                 obs = json.loads(raw)

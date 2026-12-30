@@ -4,7 +4,34 @@ const $ = (id) => document.getElementById(id);
 const standalone =
   location.protocol === "file:" ||
   document.documentElement.hasAttribute("data-standalone");
-const apiPort = new URLSearchParams(location.search).get("apiPort") || "8793";
+function resolveApiPort(search) {
+  const raw = new URLSearchParams(search).get("apiPort");
+  if (raw && /^\d{1,5}$/.test(raw)) {
+    const n = Number(raw);
+    if (n >= 1 && n <= 65535) return String(n);
+  }
+  return "8793";
+}
+function loadStoredPending() {
+  if (standalone) return null;
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      (parsed.kind === "pending" || parsed.kind === "confirmed") &&
+      parsed.body &&
+      typeof parsed.body === "object"
+    ) {
+      return parsed;
+    }
+  } catch {}
+  try { localStorage.removeItem(storageKey); } catch {}
+  return null;
+}
+const apiPort = resolveApiPort(location.search);
 const service = `http://127.0.0.1:${apiPort}`;
 const storageKey = "dispatch-live.pending.v1";
 const compute = await createDispatchLiveCompute();
@@ -19,7 +46,7 @@ const SEEDS = {
 let connected = false;
 let snapshot = { generation: 0, tick_seq: 0, locations: [] };
 let lastResults = [];
-let active = standalone ? null : JSON.parse(localStorage.getItem(storageKey) || "null");
+let active = loadStoredPending();
 let traceSteps = [];
 let initialSnapshot = null;
 

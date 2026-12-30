@@ -567,14 +567,162 @@ fn parse_tick_event_at(b: [u8], p0: Parser) -> Result<(Parser, TickEvent), Failu
     }
 }
 
+// Iterative strict-enough JSON value skipper for counting `events` elements
+// before per-event schema/duplicate validation (so `count != len(events)`
+// always produces `truncated_tick`, matching `live_oracle.py::validate_tick`).
+fn skip_json_value(b: [u8], p0: Parser) -> Option<Parser> {
+    let mut p = skip_ws(b, p0)
+    if p.pos >= b.len() { return None }
+    let mut stack: Vec<u8> = Vec.new() // 125='}' expects obj key/end; 93=']' expects val/end
+    let mut expect_val = true
+    let mut after_key = false
+    loop {
+        p = skip_ws(b, p)
+        if p.pos >= b.len() { return None }
+        let ch = b[p.pos]
+        if after_key {
+            if ch != 58u8 { return None }
+            p.pos = p.pos + 1usize
+            after_key = false
+            expect_val = true
+            continue
+        }
+        if expect_val {
+            if ch == 123u8 {
+                if stack.len() >= 64usize { return None }
+                p.pos = p.pos + 1usize
+                p = skip_ws(b, p)
+                if p.pos < b.len() && b[p.pos] == 125u8 {
+                    p.pos = p.pos + 1usize
+                    expect_val = false
+                } else {
+                    stack.push(125u8)
+                    expect_val = false
+                    // Next token must be an object key string.
+                    if p.pos >= b.len() || b[p.pos] != 34u8 { return None }
+                    p.pos = p.pos + 1usize
+                    while p.pos < b.len() && b[p.pos] != 34u8 {
+                        if b[p.pos] < 32u8 { return None }
+                        if b[p.pos] == 92u8 { p.pos = p.pos + 1usize; if p.pos >= b.len() { return None } }
+                        p.pos = p.pos + 1usize
+                    }
+                    if p.pos >= b.len() { return None }
+                    p.pos = p.pos + 1usize
+                    after_key = true
+                    continue
+                }
+            } else if ch == 91u8 {
+                if stack.len() >= 64usize { return None }
+                p.pos = p.pos + 1usize
+                p = skip_ws(b, p)
+                if p.pos < b.len() && b[p.pos] == 93u8 {
+                    p.pos = p.pos + 1usize
+                    expect_val = false
+                } else {
+                    stack.push(93u8)
+                    expect_val = true
+                    continue
+                }
+            } else if ch == 34u8 {
+                p.pos = p.pos + 1usize
+                while p.pos < b.len() && b[p.pos] != 34u8 {
+                    if b[p.pos] < 32u8 { return None }
+                    if b[p.pos] == 92u8 { p.pos = p.pos + 1usize; if p.pos >= b.len() { return None } }
+                    p.pos = p.pos + 1usize
+                }
+                if p.pos >= b.len() { return None }
+                p.pos = p.pos + 1usize
+                expect_val = false
+            } else if ch == 116u8 {
+                if !bytes_match_literal(b, p.pos, "true") { return None }
+                p.pos = p.pos + 4usize
+                expect_val = false
+            } else if ch == 102u8 {
+                if !bytes_match_literal(b, p.pos, "false") { return None }
+                p.pos = p.pos + 5usize
+                expect_val = false
+            } else if ch == 110u8 {
+                if !bytes_match_literal(b, p.pos, "null") { return None }
+                p.pos = p.pos + 4usize
+                expect_val = false
+            } else if ch == 45u8 || (ch >= 48u8 && ch <= 57u8) {
+                if ch == 45u8 { p.pos = p.pos + 1usize; if p.pos >= b.len() { return None } }
+                let ds = p.pos
+                while p.pos < b.len() && b[p.pos] >= 48u8 && b[p.pos] <= 57u8 { p.pos = p.pos + 1usize }
+                if p.pos == ds { return None }
+                if p.pos < b.len() && b[p.pos] == 46u8 {
+                    p.pos = p.pos + 1usize
+                    let fs = p.pos
+                    while p.pos < b.len() && b[p.pos] >= 48u8 && b[p.pos] <= 57u8 { p.pos = p.pos + 1usize }
+                    if p.pos == fs { return None }
+                }
+                if p.pos < b.len() && (b[p.pos] == 101u8 || b[p.pos] == 69u8) {
+                    p.pos = p.pos + 1usize
+                    if p.pos < b.len() && (b[p.pos] == 43u8 || b[p.pos] == 45u8) { p.pos = p.pos + 1usize }
+                    let es = p.pos
+                    while p.pos < b.len() && b[p.pos] >= 48u8 && b[p.pos] <= 57u8 { p.pos = p.pos + 1usize }
+                    if p.pos == es { return None }
+                }
+                expect_val = false
+            } else {
+                return None
+            }
+        }
+        if stack.len() == 0usize {
+            return Some(p)
+        }
+        p = skip_ws(b, p)
+        if p.pos >= b.len() { return None }
+        let top = stack[stack.len() - 1usize]
+        if b[p.pos] == 44u8 {
+            p.pos = p.pos + 1usize
+            if top == 125u8 {
+                p = skip_ws(b, p)
+                if p.pos >= b.len() || b[p.pos] != 34u8 { return None }
+                p.pos = p.pos + 1usize
+                while p.pos < b.len() && b[p.pos] != 34u8 {
+                    if b[p.pos] < 32u8 { return None }
+                    if b[p.pos] == 92u8 { p.pos = p.pos + 1usize; if p.pos >= b.len() { return None } }
+                    p.pos = p.pos + 1usize
+                }
+                if p.pos >= b.len() { return None }
+                p.pos = p.pos + 1usize
+                after_key = true
+            } else {
+                expect_val = true
+            }
+        } else if b[p.pos] == top {
+            p.pos = p.pos + 1usize
+            let _ = stack.pop()
+            if stack.len() == 0usize {
+                return Some(p)
+            }
+            expect_val = false
+        } else {
+            return None
+        }
+    }
+}
+
+fn bytes_match_literal(b: [u8], pos: usize, lit: str) -> bool {
+    let lb = lit.as_bytes()
+    if pos + lb.len() > b.len() { return false }
+    let mut i = 0usize
+    while i < lb.len() {
+        if b[pos + i] != lb[i] { return false }
+        i = i + 1usize
+    }
+    true
+}
+
 pub fn parse_tick_json(b: [u8]) -> Result<TickRequest, FailureCode> {
     let mut p = match expect_byte(b, Parser { pos: 0usize }, 123u8) { Some(v) => v, None => { return Err(.MalformedTick) } }
     let mut seen = [false; 4]
     let mut count = 0u32
     let mut generation = 0u64
     let mut seq = 0u64
-    let mut events: Vec<TickEvent> = Vec.new()
-    let mut targets = u32_set_new(16usize)
+    let mut elem_starts: Vec<usize> = Vec.new()
+    let mut elem_ends: Vec<usize> = Vec.new()
     let mut n = 0usize
     while n < 4usize {
         let (p_key, ks, ke) = match read_plain_string(b, p) { Some(v) => v, None => { return Err(.MalformedTick) } }
@@ -605,16 +753,13 @@ pub fn parse_tick_json(b: [u8]) -> Result<TickRequest, FailureCode> {
                 p = Parser { pos: p.pos + 1usize }
             } else {
                 loop {
-                    let (p_ev, ev) = match parse_tick_event_at(b, p) {
-                        Ok(v) => v,
-                        Err(e) => { return Err(e) }
+                    let es = skip_ws(b, p).pos
+                    let p_ev = match skip_json_value(b, p) {
+                        Some(v) => v,
+                        None => { return Err(.MalformedTick) }
                     }
-                    let target = match ev {
-                        TickEvent.Move(m) => m.id,
-                        TickEvent.Capacity(c) => c.id,
-                    }
-                    if !u32_set_insert(mut targets, target) { return Err(.DuplicateTickTarget) }
-                    events.push(ev)
+                    elem_starts.push(es)
+                    elem_ends.push(p_ev.pos)
                     p = skip_ws(b, p_ev)
                     if p.pos >= b.len() { return Err(.MalformedTick) }
                     if b[p.pos] == 44u8 {
@@ -635,8 +780,29 @@ pub fn parse_tick_json(b: [u8]) -> Result<TickRequest, FailureCode> {
     if skip_ws(b, p).pos != b.len() {
         return Err(.MalformedTick)
     }
-    if count.to_usize() != events.len() {
+    // Check `count == len(events)` before per-event schema or duplicate validation.
+    if count.to_usize() != elem_starts.len() {
         return Err(.TruncatedTick)
+    }
+    let mut events: Vec<TickEvent> = Vec.new()
+    let mut targets = u32_set_new(16usize)
+    let mut ei = 0usize
+    while ei < elem_starts.len() {
+        let slice = b[elem_starts[ei]..elem_ends[ei]]
+        let (p_end, ev) = match parse_tick_event_at(slice, Parser { pos: 0usize }) {
+            Ok(v) => v,
+            Err(e) => { return Err(e) }
+        }
+        if skip_ws(slice, p_end).pos != slice.len() {
+            return Err(.MalformedTick)
+        }
+        let target = match ev {
+            TickEvent.Move(m) => m.id,
+            TickEvent.Capacity(c) => c.id,
+        }
+        if !u32_set_insert(mut targets, target) { return Err(.DuplicateTickTarget) }
+        events.push(ev)
+        ei = ei + 1usize
     }
     Ok(TickRequest { generation: generation, seq: seq, count: count, events: events })
 }
