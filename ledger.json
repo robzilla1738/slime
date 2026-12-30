@@ -726,6 +726,16 @@
  },
  "held": {},
  "provisional": {
+  "C01": {
+   "at": "2026-12-30T13:42:24Z",
+   "author": "c01-builder",
+   "commit": "3e1939cf4b8422309f9dc7159cebfd6213c44b56",
+   "evidence": "docs/v0.1.0/evidence/orders/C01/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Whole-runtime non-test C/C++/ObjC/header lines are 42,009 (ratcheted <= 42,009; 37,514 .c-only vs 28,227 cdc18ee3 baseline incl. tls_interop_server.c; win32-compat 1,124 & vendored include/clap 6,814 excluded), exceeding the < 8,000 whole-runtime brief target because shipped OS/subsystem drivers (slime-rt-tasks 8,384, slime-rt-io 7,614, slime-rt-desktop 5,441, slime-rt-store 5,152, slime-rt-tls 1,967, slime-rt-abi 1,371) alone total 29,929 lines. Core runtime/slime-rt-c/ is 4,126 hand-written (4,785 incl. generated wrappers) < 8,000 and ratcheted. Also note for owner closure: 193 of 575 host_capability inventory rows are contract-only (0 core/primitive/obligation/rust_unsafe rows), and slime_safe_core.slime / slime_trusted_wrappers.h remain standalone (not yet wired into LLVM codegen).",
+   "reviewer": "c01-reviewer",
+   "second": "c01-second-reviewer"
+  },
   "E01": {
    "at": "2026-12-29T06:37:12Z",
    "author": "willow",
@@ -801,26 +811,5 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {
-  "C01": {
-   "agent": "c01-builder",
-   "branch": "v0.1.0/work/C01-shrink-and-fence-the-code-that-must-be-t",
-   "commit": "82ecf2afcb844f77609555acb40d6e11e9db97c8",
-   "evidence": "docs/v0.1.0/evidence/orders/C01/README.md",
-   "returned": "Round 2 (2e857b07) verified all 5 Round 1 defect groups fixed (incl. blind macOS+Linux boat.dev ASan+UBSan+TSan+freestanding+C++17, c01_review_trusted_inventory_adversarial 4/4, c01_review_audit_trusted_adversarial 2/2, Clippy 0 warnings, docs 95/95, swarm.py verify clean), but returned for 2 blockers: (1) c01_trusted_fence.rs:882 fails on 2e857b07 (evil.cpp+evil.hpp = 40,000 lines <= FULL_RUNTIME_RATCHET_LINES 40,638 -> AssertionError: [] after bumping ratchet post-S03 without re-running c01_trusted_fence); (2) origin/v0.1.0/integration moved to e7788147 incl. P04 adding runtime/slime-rt-abi/slime_abi_v1.{c,h} (+1,371 non-test C/H lines), so C01 must merge latest integration, update FULL_RUNTIME_RATCHET_LINES consistently, raise the evil.cpp/evil.hpp test fixture well above the ratchet, and re-run c01_trusted_fence + c01_trusted_inventory + check_contracts.py --trusted-only.",
-   "since": "2026-12-30T12:36:39Z",
-   "submitted": "2026-12-30T13:34:42Z",
-   "writes": [
-    "crates/slime-cli/src/commands/audit/mod.rs",
-    "crates/slime-cli/src/v05_cli.rs",
-    "crates/slime-cli/tests/golden/commands/audit/help.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-mir/src/trusted",
-    "docs/v0.1.0/evidence/orders/C01",
-    "runtime/contracts/check_contracts.py",
-    "runtime/contracts/gen_trusted_wrappers.py",
-    "runtime/slime-rt-c"
-   ]
-  }
- }
+ "review": {}
 }
