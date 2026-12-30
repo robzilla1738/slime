@@ -1001,7 +1001,7 @@ pub fn list_std_json() -> String {
         write_json_str(&mut out, m.path);
         out.push_str(",\"layer\":");
         write_json_str(&mut out, layer);
-        let _ = write!(out, ",\"bytes\":{}}}", m.source.len());
+        let _ = write!(out, ",\"bytes\":{}}}", m.raw_len());
     }
     out.push(']');
     out
@@ -1017,7 +1017,7 @@ pub fn read_std_json(name: &str) -> (bool, String) {
     out.push_str(",\"path\":");
     write_json_str(&mut out, m.path);
     out.push_str(",\"source\":");
-    write_json_str(&mut out, m.source);
+    write_json_str(&mut out, m.source());
     out.push('}');
     (true, out)
 }

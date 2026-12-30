@@ -28,12 +28,12 @@ fn apply_ranges_reference(src: &str, ranges: &[(u32, u32)]) -> String {
 
 #[test]
 fn all_std_modules_match_range_invariants_bytes_spans_and_borrow_contract() {
-    assert_eq!(ALL_MODULES.len(), 54, "expected 54 bundled std modules");
+    assert_eq!(ALL_MODULES.len(), 55, "expected 55 bundled std modules");
     let mut saw_non_empty = 0usize;
     let mut saw_empty = 0usize;
 
     for module in ALL_MODULES {
-        let len = module.source.len();
+        let len = module.source().len();
         let mut prev_end = 0usize;
         for (idx, &(s, e)) in module.test_ranges.iter().enumerate() {
             let start = s as usize;
@@ -49,7 +49,7 @@ fn all_std_modules_match_range_invariants_bytes_spans_and_borrow_contract() {
                 module.path
             );
             assert!(
-                module.source.is_char_boundary(start) && module.source.is_char_boundary(end),
+                module.source().is_char_boundary(start) && module.source().is_char_boundary(end),
                 "{}: range {start}..{end} splits UTF-8 code point",
                 module.path
             );
@@ -65,7 +65,7 @@ fn all_std_modules_match_range_invariants_bytes_spans_and_borrow_contract() {
                 module.path
             );
             assert!(
-                std::ptr::eq(stripped.as_ref(), module.source),
+                std::ptr::eq(stripped.as_ref(), module.source()),
                 "{}: borrowed source must point to original static str",
                 module.path
             );
@@ -78,7 +78,7 @@ fn all_std_modules_match_range_invariants_bytes_spans_and_borrow_contract() {
             );
         }
 
-        let expected = apply_ranges_reference(module.source, module.test_ranges);
+        let expected = apply_ranges_reference(module.source(), module.test_ranges);
         assert_eq!(
             stripped.as_bytes(),
             expected.as_bytes(),
@@ -92,7 +92,7 @@ fn all_std_modules_match_range_invariants_bytes_spans_and_borrow_contract() {
             module.path
         );
 
-        let orig_bytes = module.source.as_bytes();
+        let orig_bytes = module.source().as_bytes();
         let stripped_bytes = stripped.as_bytes();
         let mut in_range = vec![false; len];
         for &(s, e) in module.test_ranges {
@@ -113,8 +113,8 @@ fn all_std_modules_match_range_invariants_bytes_spans_and_borrow_contract() {
         }
 
         let mut sources = SourceMap::new();
-        let file = sources.add_file(module.path, module.source);
-        let full = parse_with_edition(file, module.source, module.edition);
+        let file = sources.add_file(module.path, module.source());
+        let full = parse_with_edition(file, module.source(), module.edition);
         assert!(
             !full.diagnostics.has_errors(),
             "{}: full parse failed",
@@ -169,14 +169,14 @@ fn all_std_modules_match_range_invariants_bytes_spans_and_borrow_contract() {
 #[test]
 fn synthetic_empty_utf8_crlf_and_full_span_edge_cases() {
     for src in ["", "pub fn ok() -> i32 { 1 }\r\n", "// café 中 🦀\r\nfn id() {}\r"] {
-        let module = StdModule {
-            name: "empty_case",
-            path: "std/empty_case.slime",
-            layer: StdLayer::Freestanding,
-            edition: Edition::V04,
-            source: src,
-            test_ranges: &[],
-        };
+        let module = StdModule::plain(
+            "empty_case",
+            "std/empty_case.slime",
+            StdLayer::Freestanding,
+            Edition::V04,
+            src,
+            &[],
+        );
         let out = module.source_no_tests();
         assert!(matches!(out, Cow::Borrowed(_)));
         assert!(std::ptr::eq(out.as_ref(), src));
@@ -188,14 +188,14 @@ fn synthetic_empty_utf8_crlf_and_full_span_edge_cases() {
     let t_start = utf8_src.find("test ").expect("test start") as u32;
     let t_end = utf8_src.find("\n// ok").expect("test end") as u32;
     let utf8_ranges: &'static [(u32, u32)] = Box::leak(vec![(t_start, t_end)].into_boxed_slice());
-    let module = StdModule {
-        name: "utf8_crlf",
-        path: "std/utf8_crlf.slime",
-        layer: StdLayer::Freestanding,
-        edition: Edition::V04,
-        source: utf8_src,
-        test_ranges: utf8_ranges,
-    };
+    let module = StdModule::plain(
+        "utf8_crlf",
+        "std/utf8_crlf.slime",
+        StdLayer::Freestanding,
+        Edition::V04,
+        utf8_src,
+        utf8_ranges,
+    );
     let out = module.source_no_tests();
     assert!(matches!(out, Cow::Owned(_)));
     assert_eq!(out.len(), utf8_src.len());
@@ -209,14 +209,14 @@ fn synthetic_empty_utf8_crlf_and_full_span_edge_cases() {
     let full_src = "é\r\n中\n🦀\r";
     let full_ranges: &'static [(u32, u32)] =
         Box::leak(vec![(0, full_src.len() as u32)].into_boxed_slice());
-    let full_mod = StdModule {
-        name: "full_span",
-        path: "std/full_span.slime",
-        layer: StdLayer::Freestanding,
-        edition: Edition::V04,
-        source: full_src,
-        test_ranges: full_ranges,
-    };
+    let full_mod = StdModule::plain(
+        "full_span",
+        "std/full_span.slime",
+        StdLayer::Freestanding,
+        Edition::V04,
+        full_src,
+        full_ranges,
+    );
     let full_out = full_mod.source_no_tests();
     assert_eq!(full_out.as_ref(), "  \r\n   \n    \r");
     assert_eq!(full_out.len(), full_src.len());
