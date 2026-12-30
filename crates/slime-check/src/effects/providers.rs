@@ -1,17 +1,20 @@
 //! L06 effect type parameters, user-declared capability provider conformance,
 //! and static capability-grant narrowing checks.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use slime_diagnostics::{Diagnostic, Span};
 use slime_hir::{
-    DefId, HirBlock, HirCallArg, HirExpr, HirExprKind, HirFn, HirModule, HirStmtKind, HirType,
-    HirTypeKind, Resolution,
+    DefId, HirBlock, HirCallArg, HirExpr, HirExprKind, HirFn, HirModule, HirPatternKind,
+    HirStmtKind, HirType, HirTypeKind, LocalId, Resolution,
 };
 
 use super::super::Checker;
 use super::inference::parse_cap_binding;
 use crate::ty::Ty;
+
+/// Maps local variables to every callable expression ever bound or assigned to them.
+pub(crate) type CallableEnv<'h> = HashMap<LocalId, Vec<&'h HirExpr>>;
 
 /// Returns the set of generic parameter names on `f` that are used as effect-row
 /// parameters inside `uses { E }` on `f` itself or on any callback parameter type.
@@ -59,11 +62,51 @@ fn collect_type_effect_params(
                 collect_type_effect_params(t, generic_names, out);
             }
         }
-        HirTypeKind::Array { elem, .. }
-        | HirTypeKind::Slice(elem) => collect_type_effect_params(elem, generic_names, out),
+        HirTypeKind::Array { elem, .. } | HirTypeKind::Slice(elem) => {
+            collect_type_effect_params(elem, generic_names, out);
+        }
         HirTypeKind::Named { args, .. } => {
             for a in args {
                 collect_type_effect_params(a, generic_names, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects bound effect-row variables for a parameter type (including `Fn` inside
+/// tuples or generic wrappers).
+fn collect_param_effect_vars(
+    ty: &HirType,
+    eff_params: &BTreeSet<String>,
+    vars: &mut BTreeSet<String>,
+    fixed: &mut BTreeSet<String>,
+) {
+    match &ty.kind {
+        HirTypeKind::Fn { params, ret, needs } => {
+            for n in needs {
+                if eff_params.contains(n) {
+                    vars.insert(n.clone());
+                } else {
+                    fixed.insert(n.clone());
+                }
+            }
+            for (_, p) in params {
+                collect_param_effect_vars(p, eff_params, vars, fixed);
+            }
+            collect_param_effect_vars(ret, eff_params, vars, fixed);
+        }
+        HirTypeKind::Tuple(ts) => {
+            for t in ts {
+                collect_param_effect_vars(t, eff_params, vars, fixed);
+            }
+        }
+        HirTypeKind::Array { elem, .. } | HirTypeKind::Slice(elem) => {
+            collect_param_effect_vars(elem, eff_params, vars, fixed);
+        }
+        HirTypeKind::Named { args, .. } => {
+            for a in args {
+                collect_param_effect_vars(a, eff_params, vars, fixed);
             }
         }
         _ => {}
@@ -77,6 +120,15 @@ pub(crate) fn instantiate_effect_params(
     callee_fn: &HirFn,
     args: &[HirCallArg],
 ) -> (Vec<String>, bool) {
+    instantiate_effect_params_with_env(checker, callee_fn, args, &CallableEnv::new())
+}
+
+pub(crate) fn instantiate_effect_params_with_env(
+    checker: &Checker<'_>,
+    callee_fn: &HirFn,
+    args: &[HirCallArg],
+    env: &CallableEnv<'_>,
+) -> (Vec<String>, bool) {
     let eff_params = effect_param_names(callee_fn);
     if eff_params.is_empty() {
         return (callee_fn.needs.clone(), false);
@@ -84,28 +136,18 @@ pub(crate) fn instantiate_effect_params(
     let mut bindings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (idx, p) in callee_fn.params.iter().enumerate() {
         let Some(pty) = &p.ty else { continue };
-        let HirTypeKind::Fn { needs: param_needs, .. } = &pty.kind else {
-            continue;
-        };
-        let bound_vars: Vec<&str> = param_needs
-            .iter()
-            .filter(|n| eff_params.contains(n.as_str()))
-            .map(String::as_str)
-            .collect();
+        let mut bound_vars = BTreeSet::new();
+        let mut fixed_in_param = BTreeSet::new();
+        collect_param_effect_vars(pty, &eff_params, &mut bound_vars, &mut fixed_in_param);
         if bound_vars.is_empty() {
             continue;
         }
         let Some(arg) = args.get(idx) else { continue };
-        let actual_caps = expr_callable_caps(checker, &arg.value);
-        let fixed_in_param: BTreeSet<&str> = param_needs
-            .iter()
-            .filter(|n| !eff_params.contains(n.as_str()))
-            .map(String::as_str)
-            .collect();
+        let actual_caps = expr_callable_caps_with_env(checker, &arg.value, env);
         for var in bound_vars {
-            let entry = bindings.entry(var.to_owned()).or_default();
+            let entry = bindings.entry(var).or_default();
             for cap in &actual_caps {
-                if !fixed_in_param.contains(cap.as_str()) {
+                if !fixed_in_param.contains(cap) {
                     entry.insert(cap.clone());
                 }
             }
@@ -129,25 +171,32 @@ pub(crate) fn instantiate_effect_params(
 }
 
 /// Returns the capability set required to invoke a callable expression.
-pub(crate) fn expr_callable_caps(checker: &Checker<'_>, expr: &HirExpr) -> BTreeSet<String> {
+pub(crate) fn expr_callable_caps_with_env(
+    checker: &Checker<'_>,
+    expr: &HirExpr,
+    env: &CallableEnv<'_>,
+) -> BTreeSet<String> {
     let mut caps = BTreeSet::new();
-    let mut visited = HashSet::new();
-    collect_callable_caps(checker, expr, &mut caps, &mut visited);
+    let mut visited_fns = HashSet::new();
+    let mut visited_locals = HashSet::new();
+    collect_callable_caps(checker, expr, env, &mut caps, &mut visited_fns, &mut visited_locals);
     caps
 }
 
 fn collect_callable_caps(
     checker: &Checker<'_>,
     expr: &HirExpr,
+    env: &CallableEnv<'_>,
     out: &mut BTreeSet<String>,
-    visited: &mut HashSet<DefId>,
+    visited_fns: &mut HashSet<DefId>,
+    visited_locals: &mut HashSet<LocalId>,
 ) {
     match &expr.kind {
         HirExprKind::Path {
             res: Resolution::Def(did),
             ..
         } => {
-            if !visited.insert(*did) {
+            if !visited_fns.insert(*did) {
                 return;
             }
             if let Some(f) = checker.hir.fns.get(did) {
@@ -168,12 +217,57 @@ fn collect_callable_caps(
                 }
             }
         }
+        HirExprKind::Path {
+            res: Resolution::Local(lid),
+            ..
+        } => {
+            if visited_locals.insert(*lid) {
+                if let Some(bound_exprs) = env.get(lid) {
+                    for bound in bound_exprs {
+                        collect_callable_caps(checker, bound, env, out, visited_fns, visited_locals);
+                    }
+                    return;
+                }
+            }
+            if let Some(ty) = checker.expr_types.get(&expr.id) {
+                if let Ty::Fn { needs, .. } = checker.tctx.resolve(ty) {
+                    out.extend(needs);
+                }
+            }
+        }
         HirExprKind::TypeApply { expr: inner, .. } => {
-            collect_callable_caps(checker, inner, out, visited);
+            collect_callable_caps(checker, inner, env, out, visited_fns, visited_locals);
         }
         HirExprKind::Closure { body, .. } => {
-            let scan = super::suspension::scan_expr_effects(checker, body);
+            let scan = super::suspension::scan_expr_effects_with_env(checker, body, env);
             out.extend(scan.caps);
+        }
+        HirExprKind::Tuple(items) => {
+            for item in items {
+                collect_callable_caps(checker, item, env, out, visited_fns, visited_locals);
+            }
+        }
+        HirExprKind::Block(b) | HirExprKind::Provide { body: b, .. } => {
+            if let Some(tail) = &b.tail {
+                collect_callable_caps(checker, tail, env, out, visited_fns, visited_locals);
+            }
+        }
+        HirExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            if let Some(tail) = &then_branch.tail {
+                collect_callable_caps(checker, tail, env, out, visited_fns, visited_locals);
+            }
+            if let Some(eb) = else_branch {
+                collect_callable_caps(checker, eb, env, out, visited_fns, visited_locals);
+            }
+        }
+        HirExprKind::Match { arms, .. } => {
+            for arm in arms {
+                collect_callable_caps(checker, &arm.body, env, out, visited_fns, visited_locals);
+            }
         }
         _ => {
             if let Some(ty) = checker.expr_types.get(&expr.id) {
@@ -185,9 +279,134 @@ fn collect_callable_caps(
     }
 }
 
+/// Checks whether `target` span lies lexically inside the body of a `with { cap: ... } { ... }`
+/// expression within `block`.
+pub(crate) fn block_provides_cap_at(block: &HirBlock, cap: &str, target: Span) -> bool {
+    for stmt in &block.stmts {
+        let hit = match &stmt.kind {
+            HirStmtKind::Let {
+                init, else_branch, ..
+            } => {
+                expr_provides_cap_at(init, cap, target)
+                    || else_branch
+                        .as_deref()
+                        .is_some_and(|eb| block_provides_cap_at(eb, cap, target))
+            }
+            HirStmtKind::Assign {
+                target: lhs, value, ..
+            } => expr_provides_cap_at(lhs, cap, target) || expr_provides_cap_at(value, cap, target),
+            HirStmtKind::Expr { expr, .. }
+            | HirStmtKind::Defer { body: expr }
+            | HirStmtKind::ErrDefer { body: expr } => expr_provides_cap_at(expr, cap, target),
+            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    block
+        .tail
+        .as_deref()
+        .is_some_and(|t| expr_provides_cap_at(t, cap, target))
+}
+
+fn expr_provides_cap_at(expr: &HirExpr, cap: &str, target: Span) -> bool {
+    match &expr.kind {
+        HirExprKind::Provide { providers, body } => {
+            let covers_target = body.span.file == target.file
+                && body.span.start <= target.start
+                && target.end <= body.span.end;
+            if covers_target {
+                for p in providers {
+                    let provided = parse_cap_binding(p)
+                        .map(|(name, _)| name.to_owned())
+                        .or_else(|| super::extract_provider_cap(p));
+                    if provided.as_deref() == Some(cap) {
+                        return true;
+                    }
+                }
+            }
+            for p in providers {
+                if expr_provides_cap_at(p, cap, target) {
+                    return true;
+                }
+            }
+            block_provides_cap_at(body, cap, target)
+        }
+        HirExprKind::Block(b) | HirExprKind::Loop(b) | HirExprKind::ComptimeFor { body: b, .. } => {
+            block_provides_cap_at(b, cap, target)
+        }
+        HirExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_provides_cap_at(cond, cap, target)
+                || block_provides_cap_at(then_branch, cap, target)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|eb| expr_provides_cap_at(eb, cap, target))
+        }
+        HirExprKind::While { cond, body } => {
+            expr_provides_cap_at(cond, cap, target) || block_provides_cap_at(body, cap, target)
+        }
+        HirExprKind::For { iter, body, .. } => {
+            expr_provides_cap_at(iter, cap, target) || block_provides_cap_at(body, cap, target)
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            expr_provides_cap_at(scrutinee, cap, target)
+                || arms.iter().any(|a| {
+                    a.guard
+                        .as_ref()
+                        .is_some_and(|g| expr_provides_cap_at(g, cap, target))
+                        || expr_provides_cap_at(&a.body, cap, target)
+                })
+        }
+        HirExprKind::Call { callee, args, .. } => {
+            expr_provides_cap_at(callee, cap, target)
+                || args
+                    .iter()
+                    .any(|a| expr_provides_cap_at(&a.value, cap, target))
+        }
+        HirExprKind::MethodCall { base, args, .. } => {
+            expr_provides_cap_at(base, cap, target)
+                || args
+                    .iter()
+                    .any(|a| expr_provides_cap_at(&a.value, cap, target))
+        }
+        HirExprKind::Binary { lhs, rhs, .. }
+        | HirExprKind::Index {
+            base: lhs,
+            index: rhs,
+        } => expr_provides_cap_at(lhs, cap, target) || expr_provides_cap_at(rhs, cap, target),
+        HirExprKind::Unary { expr: e, .. }
+        | HirExprKind::Try(e)
+        | HirExprKind::Field { base: e, .. }
+        | HirExprKind::FieldProject { base: e, .. }
+        | HirExprKind::TypeApply { expr: e, .. }
+        | HirExprKind::Closure { body: e, .. }
+        | HirExprKind::Return(Some(e))
+        | HirExprKind::Break(Some(e)) => expr_provides_cap_at(e, cap, target),
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            es.iter().any(|e| expr_provides_cap_at(e, cap, target))
+        }
+        HirExprKind::StructLit { fields, rest, .. } => {
+            fields
+                .iter()
+                .any(|(_, e, _)| expr_provides_cap_at(e, cap, target))
+                || rest
+                    .as_deref()
+                    .is_some_and(|r| expr_provides_cap_at(r, cap, target))
+        }
+        _ => false,
+    }
+}
+
 /// Validates every `with { Cap: provider } { body }` binding across the module:
-/// - user-declared capability providers must define every required operation with a matching signature
-/// - built-in capability providers must match the capability type (not arbitrary values)
+/// - user-declared capability providers must define every required operation with matching
+///   `ParamMode`, parameter/return types, and no undeclared extra effects
+/// - user-declared capabilities cannot provide themselves (`with { Kv: Kv }`)
+/// - built-in capability providers must have type `Ty::Capability(cap)` (never arbitrary structs)
 /// - nested `Fs` grants may only narrow (never widen `ro -> rw` or escape root with `..`/absolute paths)
 pub(crate) fn check_module_providers(checker: &mut Checker<'_>) {
     let mut diags = Vec::new();
@@ -252,19 +471,23 @@ fn check_expr_providers(
     match &expr.kind {
         HirExprKind::Provide { providers, body } => {
             let saved = scope.clone();
+            let mut next_scope = scope.clone();
+            // Validate every provider expression against the outer scope first.
             for p in providers {
                 if let Some((cap_name, val_expr)) = parse_cap_binding(p) {
                     check_expr_providers(checker, val_expr, scope, diags);
-                    validate_cap_binding(checker, cap_name, val_expr, scope, diags);
+                    validate_cap_binding(checker, cap_name, val_expr, scope, &mut next_scope, diags);
                 } else {
                     check_expr_providers(checker, p, scope, diags);
-                    validate_direct_provider(checker, p, scope, diags);
+                    validate_direct_provider(checker, p, scope, &mut next_scope, diags);
                 }
             }
-            check_block_providers(checker, body, scope, diags);
+            check_block_providers(checker, body, &mut next_scope, diags);
             *scope = saved;
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => check_block_providers(checker, b, scope, diags),
+        HirExprKind::Block(b) | HirExprKind::Loop(b) | HirExprKind::ComptimeFor { body: b, .. } => {
+            check_block_providers(checker, b, scope, diags)
+        }
         HirExprKind::If {
             cond,
             then_branch,
@@ -357,7 +580,8 @@ fn check_expr_providers(
 fn validate_direct_provider(
     _checker: &Checker<'_>,
     expr: &HirExpr,
-    scope: &mut GrantScope,
+    outer_scope: &GrantScope,
+    next_scope: &mut GrantScope,
     diags: &mut Vec<Diagnostic>,
 ) {
     if let HirExprKind::MethodCall {
@@ -368,7 +592,7 @@ fn validate_direct_provider(
             &base.kind,
             HirExprKind::Path { segments, .. } if segments.first().is_some_and(|s| s == "Fs")
         ) {
-            check_fs_narrowing(method, args, expr.span, scope, diags);
+            check_fs_narrowing(method, args, expr.span, outer_scope, next_scope, diags);
         }
     }
 }
@@ -377,12 +601,13 @@ fn validate_cap_binding(
     checker: &Checker<'_>,
     cap_name: &str,
     val_expr: &HirExpr,
-    scope: &mut GrantScope,
+    outer_scope: &GrantScope,
+    next_scope: &mut GrantScope,
     diags: &mut Vec<Diagnostic>,
 ) {
     if cap_name == "Fs" {
         if let HirExprKind::MethodCall { method, args, .. } = &val_expr.kind {
-            check_fs_narrowing(method, args, val_expr.span, scope, diags);
+            check_fs_narrowing(method, args, val_expr.span, outer_scope, next_scope, diags);
         }
     }
 
@@ -390,10 +615,9 @@ fn validate_cap_binding(
         if super::builtin_cap_spec(cap_name).is_some() {
             if let Some(ty) = checker.expr_types.get(&val_expr.id) {
                 let resolved = checker.tctx.resolve(ty);
-                if !matches!(
-                    resolved,
-                    Ty::Capability(_) | Ty::Error | Ty::Infer(_) | Ty::Named(..)
-                ) {
+                if !matches!(resolved, Ty::Capability(ref name) if name == cap_name)
+                    && !matches!(resolved, Ty::Error | Ty::Infer(_))
+                {
                     diags.push(
                         Diagnostic::error(format!(
                             "invalid provider of type `{}` for built-in capability `{cap_name}`",
@@ -421,7 +645,16 @@ fn validate_cap_binding(
             Ty::Named(did, _) => Some(did),
             _ => None,
         },
-        Ty::Capability(ref name) if name == cap_name => return,
+        Ty::Capability(ref name) if name == cap_name => {
+            diags.push(
+                Diagnostic::error(format!(
+                    "capability `{cap_name}` cannot be bound as its own provider"
+                ))
+                .with_code("E0315")
+                .with_primary(val_expr.span, "pass a concrete provider struct/enum"),
+            );
+            return;
+        }
         Ty::Error | Ty::Infer(_) => return,
         other => {
             diags.push(
@@ -436,10 +669,7 @@ fn validate_cap_binding(
         }
     };
     let Some(pdef) = provider_def else { return };
-    let ptype_name = checker
-        .hir
-        .def(pdef)
-        .map_or("?", |d| d.name.as_str());
+    let ptype_name = checker.hir.def(pdef).map_or("?", |d| d.name.as_str());
 
     let mut ops: Vec<(&str, DefId)> = cdef
         .ops
@@ -484,9 +714,19 @@ fn validate_cap_binding(
             );
             continue;
         }
-        for (idx, ((_, _, exp_ty, _, _), (_, _, got_ty, _, _))) in
+        for (idx, ((_, exp_mode, exp_ty, _, _), (_, got_mode, got_ty, _, _))) in
             expected_sig.params.iter().zip(impl_params.iter()).enumerate()
         {
+            if exp_mode != got_mode {
+                diags.push(
+                    Diagnostic::error(format!(
+                        "provider method `{ptype_name}.{op_name}` parameter {} has mode `{got_mode:?}`, capability `{cap_name}.{op_name}` requires `{exp_mode:?}`",
+                        idx + 1,
+                    ))
+                    .with_code("E0301")
+                    .with_primary(val_expr.span, "provider parameter mode mismatch"),
+                );
+            }
             if !tys_match(checker, exp_ty, got_ty) {
                 diags.push(
                     Diagnostic::error(format!(
@@ -511,6 +751,44 @@ fn validate_cap_binding(
                 .with_primary(val_expr.span, "provider return type mismatch"),
             );
         }
+        if let Some(op_fn) = checker.hir.fns.get(&op_id) {
+            if op_fn.attrs.is_real_time
+                && (impl_fn.attrs.is_may_park || impl_fn.attrs.is_worker_blocking)
+            {
+                diags.push(
+                    Diagnostic::error(format!(
+                        "provider method `{ptype_name}.{op_name}` may suspend or block, violating `@real_time` capability op `{cap_name}.{op_name}`"
+                    ))
+                    .with_code("E0315")
+                    .with_primary(val_expr.span, "provider method violates `@real_time` contract"),
+                );
+            } else if op_fn.attrs.is_may_park && impl_fn.attrs.is_worker_blocking {
+                diags.push(
+                    Diagnostic::error(format!(
+                        "provider method `{ptype_name}.{op_name}` is `@worker_blocking`, violating `@may_park` capability op `{cap_name}.{op_name}`"
+                    ))
+                    .with_code("E0315")
+                    .with_primary(val_expr.span, "provider method violates `@may_park` contract"),
+                );
+            }
+        }
+        let mut required_caps: BTreeSet<&str> = impl_sig.needs.iter().map(String::as_str).collect();
+        if !impl_fn.vis.is_pub() {
+            if let Some(inf) = checker.inferred_caps.get(&impl_id) {
+                required_caps.extend(inf.iter().map(String::as_str));
+            }
+        }
+        for cap in required_caps {
+            if cap != cap_name && !expected_sig.needs.iter().any(|n| n == cap) {
+                diags.push(
+                    Diagnostic::error(format!(
+                        "provider method `{ptype_name}.{op_name}` requires undeclared capability `{cap}` not permitted by `{cap_name}.{op_name}`"
+                    ))
+                    .with_code("E0315")
+                    .with_primary(val_expr.span, format!("extra effect `{cap}` on provider method")),
+                );
+            }
+        }
     }
 }
 
@@ -522,6 +800,11 @@ fn find_provider_method(hir: &HirModule, owner: DefId, name: &str) -> Option<Def
             hir.trait_impl_methods
                 .get(&(owner, name.to_owned()))
                 .map(|&(_, mid)| mid)
+        })
+        .or_else(|| {
+            hir.all_trait_impl_methods
+                .get(&(owner, name.to_owned()))
+                .and_then(|cands| cands.first().map(|c| c.fn_id))
         })
 }
 
@@ -538,7 +821,8 @@ fn check_fs_narrowing(
     method: &str,
     args: &[HirCallArg],
     span: Span,
-    scope: &mut GrantScope,
+    outer_scope: &GrantScope,
+    next_scope: &mut GrantScope,
     diags: &mut Vec<Diagnostic>,
 ) {
     if !matches!(method, "rooted" | "read_only" | "narrow") {
@@ -546,7 +830,10 @@ fn check_fs_narrowing(
     }
     if let Some(path_arg) = args.first() {
         if let HirExprKind::Literal(slime_syntax::ast::Literal::String(s)) = &path_arg.value.kind {
-            if s.starts_with('/') || s.starts_with('\\') || s.split(['/', '\\']).any(|seg| seg == "..") {
+            if s.starts_with('/')
+                || s.starts_with('\\')
+                || s.split(['/', '\\']).any(|seg| seg == "..")
+            {
                 diags.push(
                     Diagnostic::error(format!(
                         "filesystem grant narrowing cannot escape parent root via `{s}`"
@@ -557,24 +844,40 @@ fn check_fs_narrowing(
             }
         }
     }
-    let requested_ro = if method == "read_only" {
-        Some(true)
-    } else {
-        args.iter()
-            .find(|a| a.label.as_deref() == Some("read_only") || a.label.as_deref() == Some("readonly"))
-            .and_then(|a| match &a.value.kind {
-                HirExprKind::Literal(slime_syntax::ast::Literal::Bool(b)) => Some(*b),
-                _ => None,
-            })
+    let explicit_ro = args
+        .iter()
+        .find(|a| a.label.as_deref() == Some("read_only") || a.label.as_deref() == Some("readonly"))
+        .or_else(|| {
+            args.get(1)
+                .filter(|a| a.label.is_none())
+        })
+        .and_then(|a| match &a.value.kind {
+            HirExprKind::Literal(slime_syntax::ast::Literal::Bool(b)) => Some(*b),
+            _ => None,
+        });
+    let requested_ro = match method {
+        "read_only" => Some(true),
+        "rooted" => Some(explicit_ro.unwrap_or(false)),
+        _ => explicit_ro,
     };
     if let Some(ro) = requested_ro {
-        if scope.fs_readonly == Some(true) && !ro {
+        if outer_scope.fs_readonly == Some(true) && !ro {
             diags.push(
                 Diagnostic::error("cannot widen read-only `Fs` grant to read-write")
                     .with_code("E0315")
                     .with_primary(span, "attempted privilege escalation on `Fs` grant"),
             );
         }
-        scope.fs_readonly = Some(scope.fs_readonly.unwrap_or(false) || ro);
+        next_scope.fs_readonly = Some(next_scope.fs_readonly.unwrap_or(false) || ro);
+    }
+}
+
+pub(crate) fn record_callable_binding<'h>(
+    env: &mut CallableEnv<'h>,
+    pat: &slime_hir::HirPattern,
+    init: &'h HirExpr,
+) {
+    if let HirPatternKind::Binding { local, .. } = &pat.kind {
+        env.insert(*local, vec![init]);
     }
 }

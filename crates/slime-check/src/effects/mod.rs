@@ -129,10 +129,7 @@ impl Checker<'_> {
             if let Some(&oid) = cdef.ops.get(method) {
                 self.require_capabilities(&[cap_name.to_owned()], call_span);
                 let provided_by_with = self.active_caps.contains(cap_name)
-                    && !self
-                        .current_fn_id
-                        .and_then(|id| self.hir.fns.get(&id))
-                        .is_some_and(|f| f.needs.iter().any(|n| n == cap_name));
+                    && self.span_is_provided_by_with(cap_name, call_span);
                 if !provided_by_with {
                     self.record_unavailable_cap_call(cap_name, call_span);
                 }
@@ -241,6 +238,13 @@ impl Checker<'_> {
         match (cap_name, method) {
             ("Input", "pressed" | "held" | "released") => Ty::Bool,
             ("Gpu", "draw_instanced" | "dispatch") => Ty::Unit,
+            ("Window", "open" | "close") => Ty::Unit,
+            ("Window", "width" | "height") => Ty::Int(IntTy::U32),
+            ("Window", "is_open") => Ty::Bool,
+            ("Audio", "sample_rate") => Ty::Int(IntTy::U32),
+            ("Audio", "next_sample") => Ty::Float(FloatTy::F32),
+            ("Audio", "push_sample") => Ty::Unit,
+            ("Audio", "buffered") => Ty::Int(IntTy::U64),
             _ => Ty::Error,
         }
     }
@@ -443,15 +447,28 @@ impl Checker<'_> {
                 );
             } else if self.in_entry_point && !is_cap_runtime_active(cap) {
                 let provided_by_with = self.hir.capabilities.contains_key(cap)
-                    && !self
-                        .current_fn_id
-                        .and_then(|id| self.hir.fns.get(&id))
-                        .is_some_and(|f| f.needs.iter().any(|n| n == cap));
+                    && self.span_is_provided_by_with(cap, span);
                 if !provided_by_with {
                     self.emit_unavailable_cap_provider(cap, span, None);
                 }
             }
         }
+    }
+
+    fn span_is_provided_by_with(&self, cap: &str, target: Span) -> bool {
+        if let Some(fid) = self.current_fn_id {
+            if let Some(body) = self.hir.fns.get(&fid).and_then(|f| f.body.as_ref()) {
+                return providers::block_provides_cap_at(body, cap, target);
+            }
+        }
+        if self.in_test {
+            return self
+                .hir
+                .tests
+                .iter()
+                .any(|t| providers::block_provides_cap_at(&t.body, cap, target));
+        }
+        false
     }
 
     pub(crate) fn check_entry_point_cap_reachability(&mut self) {

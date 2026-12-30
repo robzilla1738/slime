@@ -1,9 +1,19 @@
 //! Edition 0.5 rewriter inserting `uses { Console }` on public functions that
-//! transitively invoke `print`, `println`, `dbg`, or `Console.*`.
+//! transitively invoke `print`, `println`, `dbg`, or `Console.*` (including
+//! through method calls, generic `TypeApply`, local aliases, closures, and
+//! `comptime for` blocks).
+
+use std::collections::{HashMap, HashSet};
 
 use slime_diagnostics::{FileId, Span};
+use slime_hir::{
+    BuiltinSym, DefId, HirBlock, HirExpr, HirExprKind, HirModule, HirPatternKind, HirStmtKind,
+    LocalId, Resolution,
+};
 use slime_syntax::ast::{Item, ItemKind};
 use slime_syntax::Edition;
+
+use crate::ty::Ty;
 
 /// One idempotent source replacement produced by [`rewrite_console_uses`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,7 +29,7 @@ pub struct ConsoleRewriteEdit {
 /// Rewrites `source` so every non-`main` `pub fn` that transitively performs
 /// console output declares `Console` in its `uses { ... }` clause.
 ///
-/// Uses Slime's real parser, HIR lowering, and capability inference (never text
+/// Uses Slime's real parser, HIR lowering, type checker, and effect graph (never
 /// regexes). Calling it again on the returned string yields zero edits.
 pub fn rewrite_console_uses(source: &str, edition: Edition) -> (String, Vec<ConsoleRewriteEdit>) {
     let parsed = slime_syntax::parse_with_edition(FileId(0), source, edition);
@@ -30,7 +40,8 @@ pub fn rewrite_console_uses(source: &str, edition: Edition) -> (String, Vec<Cons
     if hir.diagnostics.has_errors() {
         return (source.to_owned(), Vec::new());
     }
-    let console_fns = console_reaching_fns(&hir);
+    let checked = crate::check_module(&hir);
+    let console_fns = console_reaching_fns(&hir, &checked);
     let mut edits = Vec::new();
     collect_edits(&parsed.module.items, source, &hir, &console_fns, &mut edits);
     if edits.is_empty() {
@@ -48,47 +59,108 @@ pub fn rewrite_console_uses(source: &str, edition: Edition) -> (String, Vec<Cons
     (out, edits)
 }
 
-fn console_reaching_fns(hir: &slime_hir::HirModule) -> std::collections::HashSet<slime_hir::DefId> {
-    use std::collections::{HashMap, HashSet};
-    use slime_hir::{BuiltinSym, DefId, HirBlock, HirExpr, HirExprKind, HirStmtKind, Resolution};
+#[derive(Clone)]
+enum LocalCallee<'a> {
+    Def(DefId),
+    Closure(&'a HirExpr),
+}
 
-    fn scan_block(
-        block: &HirBlock,
-        provided_console: bool,
-        direct: &mut bool,
-        callees: &mut Vec<DefId>,
-    ) {
+struct ConsoleScan<'a> {
+    hir: &'a HirModule,
+    checked: &'a crate::CheckResult,
+    locals: HashMap<LocalId, Vec<LocalCallee<'a>>>,
+    direct: bool,
+    callees: Vec<DefId>,
+}
+
+impl<'a> ConsoleScan<'a> {
+    fn resolve_callees(&self, expr: &'a HirExpr) -> Vec<LocalCallee<'a>> {
+        match &expr.kind {
+            HirExprKind::Path {
+                res: Resolution::Def(did),
+                ..
+            } => vec![LocalCallee::Def(*did)],
+            HirExprKind::Path {
+                res: Resolution::Local(lid),
+                ..
+            } => self.locals.get(lid).cloned().unwrap_or_default(),
+            HirExprKind::TypeApply { expr: inner, .. } => self.resolve_callees(inner),
+            HirExprKind::Closure { .. } => vec![LocalCallee::Closure(expr)],
+            HirExprKind::Block(b) | HirExprKind::Provide { body: b, .. } => b
+                .tail
+                .as_deref()
+                .map_or_else(Vec::new, |t| self.resolve_callees(t)),
+            HirExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let mut out = then_branch
+                    .tail
+                    .as_deref()
+                    .map_or_else(Vec::new, |t| self.resolve_callees(t));
+                if let Some(eb) = else_branch {
+                    out.extend(self.resolve_callees(eb));
+                }
+                out
+            }
+            HirExprKind::Match { arms, .. } => {
+                let mut out = Vec::new();
+                for arm in arms {
+                    out.extend(self.resolve_callees(&arm.body));
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn block(&mut self, block: &'a HirBlock, provided_console: bool) {
         for s in &block.stmts {
             match &s.kind {
-                HirStmtKind::Let { init, else_branch, .. } => {
-                    scan_expr(init, provided_console, direct, callees);
+                HirStmtKind::Let {
+                    pattern,
+                    init,
+                    else_branch,
+                    ..
+                } => {
+                    self.expr(init, provided_console);
+                    if let HirPatternKind::Binding { local, .. } = &pattern.kind {
+                        let c = self.resolve_callees(init);
+                        if !c.is_empty() {
+                            self.locals.insert(*local, c);
+                        }
+                    }
                     if let Some(eb) = else_branch {
-                        scan_block(eb, provided_console, direct, callees);
+                        self.block(eb, provided_console);
                     }
                 }
                 HirStmtKind::Assign { target, value, .. } => {
-                    scan_expr(target, provided_console, direct, callees);
-                    scan_expr(value, provided_console, direct, callees);
+                    self.expr(target, provided_console);
+                    self.expr(value, provided_console);
+                    if let HirExprKind::Path {
+                        res: Resolution::Local(lid),
+                        ..
+                    } = &target.kind
+                    {
+                        let c = self.resolve_callees(value);
+                        if !c.is_empty() {
+                            self.locals.entry(*lid).or_default().extend(c);
+                        }
+                    }
                 }
                 HirStmtKind::Expr { expr, .. }
                 | HirStmtKind::Defer { body: expr }
-                | HirStmtKind::ErrDefer { body: expr } => {
-                    scan_expr(expr, provided_console, direct, callees);
-                }
+                | HirStmtKind::ErrDefer { body: expr } => self.expr(expr, provided_console),
                 HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
             }
         }
         if let Some(tail) = &block.tail {
-            scan_expr(tail, provided_console, direct, callees);
+            self.expr(tail, provided_console);
         }
     }
 
-    fn scan_expr(
-        expr: &HirExpr,
-        provided_console: bool,
-        direct: &mut bool,
-        callees: &mut Vec<DefId>,
-    ) {
+    fn expr(&mut self, expr: &'a HirExpr, provided_console: bool) {
         match &expr.kind {
             HirExprKind::Call { callee, args, .. } => {
                 if let HirExprKind::Path {
@@ -100,85 +172,122 @@ fn console_reaching_fns(hir: &slime_hir::HirModule) -> std::collections::HashSet
                 } = &callee.kind
                 {
                     if !provided_console {
-                        *direct = true;
-                    }
-                } else if let HirExprKind::Path {
-                    res: Resolution::Def(did),
-                    ..
-                } = &callee.kind
-                {
-                    if !provided_console {
-                        callees.push(*did);
+                        self.direct = true;
                     }
                 } else {
-                    scan_expr(callee, provided_console, direct, callees);
+                    let targets = self.resolve_callees(callee);
+                    if targets.is_empty() {
+                        self.expr(callee, provided_console);
+                    } else {
+                        for t in targets {
+                            match t {
+                                LocalCallee::Def(did) => {
+                                    if !provided_console {
+                                        self.callees.push(did);
+                                    }
+                                }
+                                LocalCallee::Closure(cl) => {
+                                    if let HirExprKind::Closure { body, .. } = &cl.kind {
+                                        self.expr(body, provided_console);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 for a in args {
-                    scan_expr(&a.value, provided_console, direct, callees);
+                    self.expr(&a.value, provided_console);
                 }
             }
-            HirExprKind::MethodCall { base, args, .. } => {
+            HirExprKind::MethodCall {
+                base, method, args, ..
+            } => {
                 if let HirExprKind::Path {
                     res: Resolution::Builtin(BuiltinSym::CapConsole),
                     ..
                 } = &base.kind
                 {
                     if !provided_console {
-                        *direct = true;
+                        self.direct = true;
                     }
                 } else {
-                    scan_expr(base, provided_console, direct, callees);
+                    self.expr(base, provided_console);
+                    if !provided_console {
+                        if let Some(Ty::Named(did, _)) = self.checked.expr_types.get(&base.id) {
+                            if let Some(mid) = self
+                                .hir
+                                .inherent_methods
+                                .get(&(*did, method.clone()))
+                                .copied()
+                                .or_else(|| {
+                                    self.hir
+                                        .trait_impl_methods
+                                        .get(&(*did, method.clone()))
+                                        .map(|&(_, m)| m)
+                                })
+                                .or_else(|| {
+                                    self.hir
+                                        .all_trait_impl_methods
+                                        .get(&(*did, method.clone()))
+                                        .and_then(|c| c.first().map(|m| m.fn_id))
+                                })
+                            {
+                                self.callees.push(mid);
+                            }
+                        }
+                    }
                 }
                 for a in args {
-                    scan_expr(&a.value, provided_console, direct, callees);
+                    self.expr(&a.value, provided_console);
                 }
             }
             HirExprKind::Provide { providers, body } => {
                 let mut inner_provided = provided_console;
+                // Evaluate every provider expression against the outer scope first.
                 for p in providers {
                     if let Some((cap, val)) = parse_cap_binding_local(p) {
-                        scan_expr(val, inner_provided, direct, callees);
+                        self.expr(val, provided_console);
                         if cap == "Console" {
                             inner_provided = true;
                         }
                     } else {
-                        scan_expr(p, inner_provided, direct, callees);
+                        self.expr(p, provided_console);
                         if extract_provider_cap_local(p).as_deref() == Some("Console") {
                             inner_provided = true;
                         }
                     }
                 }
-                scan_block(body, inner_provided, direct, callees);
+                self.block(body, inner_provided);
             }
-            HirExprKind::Block(b) | HirExprKind::Loop(b) => {
-                scan_block(b, provided_console, direct, callees);
+            HirExprKind::Block(b) | HirExprKind::Loop(b) | HirExprKind::ComptimeFor { body: b, .. } => {
+                self.block(b, provided_console);
             }
             HirExprKind::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                scan_expr(cond, provided_console, direct, callees);
-                scan_block(then_branch, provided_console, direct, callees);
+                self.expr(cond, provided_console);
+                self.block(then_branch, provided_console);
                 if let Some(eb) = else_branch {
-                    scan_expr(eb, provided_console, direct, callees);
+                    self.expr(eb, provided_console);
                 }
             }
             HirExprKind::While { cond, body } => {
-                scan_expr(cond, provided_console, direct, callees);
-                scan_block(body, provided_console, direct, callees);
+                self.expr(cond, provided_console);
+                self.block(body, provided_console);
             }
             HirExprKind::For { iter, body, .. } => {
-                scan_expr(iter, provided_console, direct, callees);
-                scan_block(body, provided_console, direct, callees);
+                self.expr(iter, provided_console);
+                self.block(body, provided_console);
             }
             HirExprKind::Match { scrutinee, arms } => {
-                scan_expr(scrutinee, provided_console, direct, callees);
+                self.expr(scrutinee, provided_console);
                 for a in arms {
                     if let Some(g) = &a.guard {
-                        scan_expr(g, provided_console, direct, callees);
+                        self.expr(g, provided_console);
                     }
-                    scan_expr(&a.body, provided_console, direct, callees);
+                    self.expr(&a.body, provided_console);
                 }
             }
             HirExprKind::Binary { lhs, rhs, .. }
@@ -186,8 +295,8 @@ fn console_reaching_fns(hir: &slime_hir::HirModule) -> std::collections::HashSet
                 base: lhs,
                 index: rhs,
             } => {
-                scan_expr(lhs, provided_console, direct, callees);
-                scan_expr(rhs, provided_console, direct, callees);
+                self.expr(lhs, provided_console);
+                self.expr(rhs, provided_console);
             }
             HirExprKind::Unary { expr: e, .. }
             | HirExprKind::Try(e)
@@ -196,44 +305,67 @@ fn console_reaching_fns(hir: &slime_hir::HirModule) -> std::collections::HashSet
             | HirExprKind::TypeApply { expr: e, .. }
             | HirExprKind::Closure { body: e, .. }
             | HirExprKind::Return(Some(e))
-            | HirExprKind::Break(Some(e)) => scan_expr(e, provided_console, direct, callees),
+            | HirExprKind::Break(Some(e)) => self.expr(e, provided_console),
             HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
                 for e in es {
-                    scan_expr(e, provided_console, direct, callees);
+                    self.expr(e, provided_console);
                 }
             }
             HirExprKind::StructLit { fields, rest, .. } => {
                 for (_, e, _) in fields {
-                    scan_expr(e, provided_console, direct, callees);
+                    self.expr(e, provided_console);
                 }
                 if let Some(r) = rest {
-                    scan_expr(r, provided_console, direct, callees);
+                    self.expr(r, provided_console);
                 }
             }
             HirExprKind::FormatString { parts } => {
                 for p in parts {
                     if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
-                        scan_expr(inner, provided_console, direct, callees);
+                        self.expr(inner, provided_console);
                     }
+                }
+            }
+            HirExprKind::ArrayRepeat { value, count, .. } => {
+                self.expr(value, provided_console);
+                self.expr(count, provided_console);
+            }
+            HirExprKind::MapLit(entries) => {
+                for (k, v) in entries {
+                    self.expr(k, provided_console);
+                    self.expr(v, provided_console);
+                }
+            }
+            HirExprKind::Assert { cond, message } => {
+                self.expr(cond, provided_console);
+                if let Some(m) = message {
+                    self.expr(m, provided_console);
                 }
             }
             _ => {}
         }
     }
+}
 
+fn console_reaching_fns(hir: &HirModule, checked: &crate::CheckResult) -> HashSet<DefId> {
     let mut callers: HashMap<DefId, Vec<DefId>> = HashMap::new();
     let mut dirty = HashSet::new();
     let mut stack = Vec::new();
     for (&did, f) in &hir.fns {
-        let mut direct = f.needs.iter().any(|c| c == "Console");
-        let mut callees = Vec::new();
+        let mut scan = ConsoleScan {
+            hir,
+            checked,
+            locals: HashMap::new(),
+            direct: f.needs.iter().any(|c| c == "Console"),
+            callees: Vec::new(),
+        };
         if let Some(body) = &f.body {
-            scan_block(body, false, &mut direct, &mut callees);
+            scan.block(body, false);
         }
-        for c in callees {
+        for c in scan.callees {
             callers.entry(c).or_default().push(did);
         }
-        if direct && dirty.insert(did) {
+        if scan.direct && dirty.insert(did) {
             stack.push(did);
         }
     }
@@ -249,12 +381,12 @@ fn console_reaching_fns(hir: &slime_hir::HirModule) -> std::collections::HashSet
     dirty
 }
 
-fn parse_cap_binding_local(expr: &slime_hir::HirExpr) -> Option<(&str, &slime_hir::HirExpr)> {
-    if let slime_hir::HirExprKind::Call { callee, args, .. } = &expr.kind {
+fn parse_cap_binding_local(expr: &HirExpr) -> Option<(&str, &HirExpr)> {
+    if let HirExprKind::Call { callee, args, .. } = &expr.kind {
         if args.len() == 1
             && matches!(args[0].label.as_deref(), Some("provide" | "provide_dyn"))
         {
-            if let slime_hir::HirExprKind::Path { segments, .. } = &callee.kind {
+            if let HirExprKind::Path { segments, .. } = &callee.kind {
                 return segments.first().map(|cap| (cap.as_str(), &args[0].value));
             }
         }
@@ -262,15 +394,16 @@ fn parse_cap_binding_local(expr: &slime_hir::HirExpr) -> Option<(&str, &slime_hi
     None
 }
 
-fn extract_provider_cap_local(expr: &slime_hir::HirExpr) -> Option<String> {
+fn extract_provider_cap_local(expr: &HirExpr) -> Option<String> {
     match &expr.kind {
-        slime_hir::HirExprKind::Field { base, .. }
-        | slime_hir::HirExprKind::MethodCall { base, .. } => extract_provider_cap_local(base),
-        slime_hir::HirExprKind::Path {
-            res: slime_hir::Resolution::Builtin(b),
+        HirExprKind::Field { base, .. } | HirExprKind::MethodCall { base, .. } => {
+            extract_provider_cap_local(base)
+        }
+        HirExprKind::Path {
+            res: Resolution::Builtin(b),
             ..
         } => b.capability_name().map(str::to_owned),
-        slime_hir::HirExprKind::Path { segments, .. } => segments.first().cloned(),
+        HirExprKind::Path { segments, .. } => segments.first().cloned(),
         _ => None,
     }
 }
@@ -278,8 +411,8 @@ fn extract_provider_cap_local(expr: &slime_hir::HirExpr) -> Option<String> {
 fn collect_edits(
     items: &[Item],
     source: &str,
-    hir: &slime_hir::HirModule,
-    console_fns: &std::collections::HashSet<slime_hir::DefId>,
+    hir: &HirModule,
+    console_fns: &HashSet<DefId>,
     edits: &mut Vec<ConsoleRewriteEdit>,
 ) {
     for item in items {
@@ -304,10 +437,7 @@ fn collect_edits(
                 }
                 if let Some(needs) = &f.needs {
                     let close = needs.span.end.saturating_sub(1);
-                    let prefix = source
-                        .get(..close as usize)
-                        .unwrap_or("")
-                        .trim_end();
+                    let prefix = source.get(..close as usize).unwrap_or("").trim_end();
                     let insert_at = if needs.capabilities.is_empty() {
                         needs.span.start + "uses {".len() as u32
                     } else {

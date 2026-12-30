@@ -199,19 +199,51 @@ impl MemFs {
                 "Fs grant is read-only",
             ));
         }
+        if raw.bytes().any(|b| b == 0) {
+            return Err(IoError::new(
+                IoErrorKind::InvalidInput,
+                "path contains NUL byte",
+            ));
+        }
         if raw.split(['/', '\\']).any(|seg| seg == "..") {
             return Err(IoError::new(
                 IoErrorKind::PathEscape,
                 format!("parent traversal '..' rejected by rooted grant: {raw}"),
             ));
         }
-        if root.as_os_str() != "/" && (raw.starts_with('/') || raw.starts_with('\\')) {
+        let is_narrowed = root.as_os_str() != "/";
+        if is_narrowed && (raw.starts_with('/') || raw.starts_with('\\')) {
             return Err(IoError::new(
                 IoErrorKind::PathEscape,
                 format!("absolute path rejected by narrowed grant: {raw}"),
             ));
         }
-        Ok((normalize_path(raw), max_file_bytes))
+        let rel = normalize_path(raw);
+        let full = if is_narrowed {
+            let root_norm = normalize_path(&root.to_string_lossy());
+            if rel == "/" {
+                root_norm
+            } else {
+                format!("{}{}", root_norm.trim_end_matches('/'), rel)
+            }
+        } else {
+            rel
+        };
+        let mut acc = String::new();
+        for seg in full.split('/').filter(|s| !s.is_empty()) {
+            acc.push('/');
+            acc.push_str(seg);
+            if let Some(target) = self.symlinks.get(&acc) {
+                return Err(IoError::new(
+                    IoErrorKind::PathEscape,
+                    format!("symlink rejected by rooted grant: {raw} -> {target}"),
+                ));
+            }
+        }
+        if acc.is_empty() {
+            acc.push('/');
+        }
+        Ok((acc, max_file_bytes))
     }
 
     fn take_fault(&mut self, norm: &str) -> IoResult<()> {
@@ -680,7 +712,7 @@ impl FsCap for MemFs {
     }
 
     fn read_dir(&mut self, path: &str) -> IoResult<Vec<String>> {
-        let norm = normalize_path(path);
+        let (norm, _) = self.check_fs_cap_path(path, false)?;
         self.take_fault(&norm)?;
         if !self.dir_exists(&norm) {
             return Err(IoError::new(
@@ -714,7 +746,7 @@ impl FsCap for MemFs {
     }
 
     fn stat(&mut self, path: &str) -> IoResult<FsMetaToken> {
-        let norm = normalize_path(path);
+        let (norm, _) = self.check_fs_cap_path(path, false)?;
         self.take_fault(&norm)?;
         if let Some(f) = self.lookup_file(&norm) {
             return Ok(FsMetaToken {

@@ -269,10 +269,10 @@ impl<'a> Scan<'a> {
                 let mut inner_prov = provided.clone();
                 for p in providers {
                     if let Some((cap, val)) = parse_cap_binding(p) {
-                        self.expr(val, &inner_prov);
+                        self.expr(val, provided);
                         inner_prov.insert(cap.to_owned());
                     } else {
-                        self.expr(p, &inner_prov);
+                        self.expr(p, provided);
                         if let Some(cap) = super::extract_provider_cap(p) {
                             inner_prov.insert(cap);
                         }

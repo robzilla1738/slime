@@ -125,4 +125,24 @@ fn real_time_rejects_lock_and_indirect_with_unknown_class() {
     let err = check_real_time_roots(&m, &[ind_root]).expect_err("indirect must fail @real_time");
     assert!(err.iter().any(|d| d.code == "E_INDIRECT_IN_REAL_TIME"
         && d.message.contains("audio_dyn -> dyn_shim")));
+
+    let park_ind = check_may_park_roots(&m, &[ind_root]).expect_err("indirect must fail @may_park");
+    assert!(park_ind.iter().any(|d| d.code == "E_INDIRECT_IN_MAY_PARK"
+        && d.message.contains("audio_dyn -> dyn_shim")));
+
+    let mut custom_cap = Function::new("custom_op", Type::Unit, SP);
+    let b0 = custom_cap.add_block();
+    custom_cap.block_mut(b0).push(Statement::CapabilityCall {
+        cap: "CustomCap".to_owned(),
+        method: "do_blocking_thing".to_owned(),
+        args: vec![],
+        dst: None,
+        span: SP,
+    });
+    let cap_id = m.add_function(custom_cap);
+    let cap_root = add_caller(&mut m, "park_custom", cap_id);
+    let cap_err = check_may_park_roots(&m, &[cap_root])
+        .expect_err("unannotated provider call must fail @may_park");
+    assert!(cap_err.iter().any(|d| d.code == "E_INDIRECT_IN_MAY_PARK"
+        && d.message.contains("park_custom -> custom_op")));
 }

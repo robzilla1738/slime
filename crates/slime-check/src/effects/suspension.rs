@@ -2,9 +2,9 @@
 //!
 //! Propagates capability rows, allocation, and `RealTimeSafe` / `MayPark` /
 //! `WorkerBlocking` / `Unknown` requirements context-sensitively through
-//! closures, local callback aliases, and higher-order call chains with full
-//! chain witnesses. Also enforces `Console` in `Edition::V05` with default
-//! grants on `main` and `test`.
+//! closures (with lexical capture environments), mutable callback reassignments,
+//! local callback aliases, and higher-order call chains with full chain witnesses.
+//! Also enforces `Console` in `Edition::V05` with default grants on `main` and `test`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -18,7 +18,7 @@ use slime_syntax::Edition;
 
 use super::super::Checker;
 use super::inference::parse_cap_binding;
-use super::providers::effect_param_names;
+use super::providers::{effect_param_names, record_callable_binding, CallableEnv};
 use crate::ty::Ty;
 
 /// Inferred allocation class for an expression or function.
@@ -84,12 +84,13 @@ impl EffectRow {
 #[derive(Clone)]
 enum BoundCallable<'h> {
     Named(DefId),
-    Closure(&'h HirExpr),
+    Closure(&'h HirExpr, HashMap<LocalId, Vec<BoundCallable<'h>>>),
+    Unknown,
 }
 
 struct WalkCtx<'c, 'h> {
     checker: &'c Checker<'h>,
-    env: HashMap<LocalId, BoundCallable<'h>>,
+    env: HashMap<LocalId, Vec<BoundCallable<'h>>>,
     provided_caps: BTreeSet<String>,
     fixed_clock: bool,
     chain: Vec<String>,
@@ -97,11 +98,51 @@ struct WalkCtx<'c, 'h> {
     active_closures: HashSet<slime_hir::HirId>,
 }
 
-/// Scans an expression's direct and transitively invoked effect row.
-pub(crate) fn scan_expr_effects(checker: &Checker<'_>, expr: &HirExpr) -> EffectRow {
+/// Scans an expression's direct and transitively invoked effect row, seeded with
+/// enclosing lexical callable bindings.
+pub(crate) fn scan_expr_effects_with_env<'h>(
+    checker: &Checker<'h>,
+    expr: &'h HirExpr,
+    callable_env: &CallableEnv<'h>,
+) -> EffectRow {
+    let mut seed_env: HashMap<LocalId, Vec<BoundCallable<'h>>> = HashMap::new();
+    for (&lid, exprs) in callable_env {
+        let mut bound = Vec::new();
+        for e in exprs {
+            if let HirExprKind::Path {
+                res: Resolution::Def(did),
+                ..
+            } = &e.kind
+            {
+                bound.push(BoundCallable::Named(*did));
+            }
+        }
+        if !bound.is_empty() {
+            seed_env.insert(lid, bound);
+        }
+    }
+    // Second pass captures enclosing named and previously captured closure bindings.
+    let snapshot_base = seed_env.clone();
+    for (&lid, exprs) in callable_env {
+        for e in exprs {
+            if matches!(e.kind, HirExprKind::Closure { .. }) {
+                let mut captured = snapshot_base.clone();
+                captured.remove(&lid);
+                for (other_lid, other_bound) in &seed_env {
+                    if *other_lid != lid {
+                        captured.entry(*other_lid).or_insert_with(|| other_bound.clone());
+                    }
+                }
+                seed_env
+                    .entry(lid)
+                    .or_default()
+                    .push(BoundCallable::Closure(e, captured));
+            }
+        }
+    }
     let mut ctx = WalkCtx {
         checker,
-        env: HashMap::new(),
+        env: seed_env,
         provided_caps: BTreeSet::new(),
         fixed_clock: false,
         chain: Vec::new(),
@@ -115,7 +156,8 @@ pub(crate) fn scan_expr_effects(checker: &Checker<'_>, expr: &HirExpr) -> Effect
 
 /// Runs L06's full higher-order effect checks across `checker.hir`:
 /// 1. `@real_time` and `@may_park` validation with full call chains.
-/// 2. Pure exported callback bounds (`pub fn hof(cb: fn() -> T)` rejects effectful callbacks).
+/// 2. Pure exported callback bounds (`pub fn hof(cb: fn() -> T)` rejects effectful callbacks,
+///    including closures bound to locals and HOFs called through local aliases).
 /// 3. `Edition::V05` `Console` effect enforcement (`main`/`test` granted by default).
 pub(crate) fn check_module_effects(checker: &mut Checker<'_>) {
     let mut diags = Vec::new();
@@ -129,10 +171,8 @@ pub(crate) fn check_module_effects(checker: &mut Checker<'_>) {
             emit_execution_class_diags(f, &row, &mut diags);
         }
 
-        // Pure exported callback bounds & effect-param completeness.
         check_call_callback_bounds(checker, f, body, &mut diags);
 
-        // Edition 0.5: `Console` is a named effect granted by default to `main` and `test`.
         if checker.edition == Edition::V05 && !is_entry {
             let row = analyze_fn(checker, f);
             if row.caps.contains("Console")
@@ -155,13 +195,23 @@ pub(crate) fn check_module_effects(checker: &mut Checker<'_>) {
                     f.name,
                     chain.join(" -> ")
                 ));
+                let insert_at = Span::new(body.span.file, body.span.start, body.span.start);
                 if f.needs.is_empty() {
-                    let insert_at = Span::new(body.span.file, body.span.start, body.span.start);
                     diag = diag.with_suggestion(Suggestion {
                         span: insert_at,
                         replacement: "uses { Console } ".to_owned(),
                         message: "insert `uses { Console }`".to_owned(),
                         applicability: Applicability::MachineApplicable,
+                    });
+                } else {
+                    diag = diag.with_suggestion(Suggestion {
+                        span: insert_at,
+                        replacement: String::new(),
+                        message: format!(
+                            "append `Console` to `uses {{ {}, Console }}`",
+                            f.needs.join(", ")
+                        ),
+                        applicability: Applicability::MaybeIncorrect,
                     });
                 }
                 diags.push(diag);
@@ -170,7 +220,8 @@ pub(crate) fn check_module_effects(checker: &mut Checker<'_>) {
     }
 
     for t in &checker.hir.tests {
-        check_call_callback_bounds_block(checker, &t.body, &t.needs, true, &mut diags);
+        let mut env = CallableEnv::new();
+        check_call_callback_bounds_block(checker, &t.body, &mut env, &mut diags);
     }
 
     checker.diagnostics.extend(diags);
@@ -216,7 +267,7 @@ fn emit_execution_class_diags(f: &HirFn, row: &EffectRow, diags: &mut Vec<Diagno
                 );
             }
         }
-        if row.alloc != AllocClass::NoAlloc && row.suspend == ExecutionClass::RealTimeSafe {
+        if row.alloc != AllocClass::NoAlloc {
             if let Some((reason, chain, span)) = &row.alloc_witness {
                 let chain_text = chain.join(" -> ");
                 diags.push(
@@ -230,16 +281,26 @@ fn emit_execution_class_diags(f: &HirFn, row: &EffectRow, diags: &mut Vec<Diagno
                 );
             }
         }
-    } else if f.attrs.is_may_park && row.suspend == ExecutionClass::WorkerBlocking {
+    } else if f.attrs.is_may_park {
+        let (code, kind) = match row.suspend {
+            ExecutionClass::RealTimeSafe | ExecutionClass::MayPark => return,
+            ExecutionClass::WorkerBlocking => {
+                ("E_BLOCKING_IN_MAY_PARK", "worker-blocking operation")
+            }
+            ExecutionClass::Unknown => (
+                "E_INDIRECT_IN_MAY_PARK",
+                "unverified call that may block",
+            ),
+        };
         if let Some((reason, chain, span)) = &row.suspend_witness {
             let chain_text = chain.join(" -> ");
             diags.push(
                 Diagnostic::error(format!(
-                    "`@may_park` function `{}` reaches worker-blocking operation `{reason}` via call chain: {chain_text}",
+                    "`@may_park` function `{}` reaches {kind} `{reason}` via call chain: {chain_text}",
                     f.name
                 ))
-                .with_code("E_BLOCKING_IN_MAY_PARK")
-                .with_primary(*span, format!("worker-blocking `{reason}` forbidden in `@may_park`"))
+                .with_code(code)
+                .with_primary(*span, format!("{kind} `{reason}` forbidden in `@may_park`"))
                 .with_help(format!("full call chain: {chain_text}")),
             );
         }
@@ -248,156 +309,140 @@ fn emit_execution_class_diags(f: &HirFn, row: &EffectRow, diags: &mut Vec<Diagno
 
 fn check_call_callback_bounds(
     checker: &Checker<'_>,
-    f: &HirFn,
+    _f: &HirFn,
     body: &HirBlock,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let mut allowed = f.needs.clone();
-    if !f.vis.is_pub() && f.attrs.export.is_none() {
-        if let Some(inf) = checker.inferred_caps.get(&f.def_id) {
-            allowed.extend(inf.iter().cloned());
-        }
-    }
-    check_call_callback_bounds_block(checker, body, &allowed, false, diags);
+    let mut env = CallableEnv::new();
+    check_call_callback_bounds_block(checker, body, &mut env, diags);
 }
 
-fn check_call_callback_bounds_block(
-    checker: &Checker<'_>,
-    block: &HirBlock,
-    allowed_caps: &[String],
-    is_test: bool,
+fn check_call_callback_bounds_block<'h>(
+    checker: &Checker<'h>,
+    block: &'h HirBlock,
+    env: &mut CallableEnv<'h>,
     diags: &mut Vec<Diagnostic>,
 ) {
     for stmt in &block.stmts {
         match &stmt.kind {
             HirStmtKind::Let {
-                init, else_branch, ..
+                pattern,
+                init,
+                else_branch,
+                ..
             } => {
-                check_call_callback_bounds_expr(checker, init, allowed_caps, is_test, diags);
+                check_call_callback_bounds_expr(checker, init, env, diags);
+                record_callable_binding(env, pattern, init);
                 if let Some(eb) = else_branch {
-                    check_call_callback_bounds_block(checker, eb, allowed_caps, is_test, diags);
+                    check_call_callback_bounds_block(checker, eb, env, diags);
                 }
             }
             HirStmtKind::Assign { target, value, .. } => {
-                check_call_callback_bounds_expr(checker, target, allowed_caps, is_test, diags);
-                check_call_callback_bounds_expr(checker, value, allowed_caps, is_test, diags);
+                check_call_callback_bounds_expr(checker, target, env, diags);
+                check_call_callback_bounds_expr(checker, value, env, diags);
+                if let HirExprKind::Path {
+                    res: Resolution::Local(lid),
+                    ..
+                } = &target.kind
+                {
+                    env.entry(*lid).or_default().push(value);
+                }
             }
             HirStmtKind::Expr { expr, .. }
             | HirStmtKind::Defer { body: expr }
             | HirStmtKind::ErrDefer { body: expr } => {
-                check_call_callback_bounds_expr(checker, expr, allowed_caps, is_test, diags);
+                check_call_callback_bounds_expr(checker, expr, env, diags);
             }
             HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }
     if let Some(tail) = &block.tail {
-        check_call_callback_bounds_expr(checker, tail, allowed_caps, is_test, diags);
+        check_call_callback_bounds_expr(checker, tail, env, diags);
     }
 }
 
-fn check_call_callback_bounds_expr(
-    checker: &Checker<'_>,
-    expr: &HirExpr,
-    allowed_caps: &[String],
-    is_test: bool,
+fn check_call_callback_bounds_expr<'h>(
+    checker: &Checker<'h>,
+    expr: &'h HirExpr,
+    env: &mut CallableEnv<'h>,
     diags: &mut Vec<Diagnostic>,
 ) {
     match &expr.kind {
         HirExprKind::Call { callee, args, .. } => {
-            if let Some(did) = unwrap_def_callee(callee) {
+            let mut visited_locals = HashSet::new();
+            let def_targets = resolve_def_callees(callee, env, &mut visited_locals);
+            for did in def_targets {
                 if let Some(callee_fn) = checker.hir.fns.get(&did) {
                     if callee_fn.vis.is_pub() || callee_fn.attrs.export.is_some() {
                         let eff_params = effect_param_names(callee_fn);
                         for (idx, p) in callee_fn.params.iter().enumerate() {
                             let Some(pty) = &p.ty else { continue };
-                            let HirTypeKind::Fn { needs, .. } = &pty.kind else {
-                                continue;
-                            };
-                            // Effect-parameterized callbacks propagate to the caller instead of
-                            // requiring a fixed bound here.
-                            if needs.iter().any(|n| eff_params.contains(n)) {
-                                continue;
-                            }
                             let Some(arg) = args.get(idx) else { continue };
-                            let actual = super::providers::expr_callable_caps(checker, &arg.value);
-                            for cap in actual {
-                                if !needs.iter().any(|n| n == &cap) {
-                                    diags.push(
-                                        Diagnostic::error(format!(
-                                            "callback requires capability `{cap}`, which is not allowed by `{}` parameter `{}`",
-                                            callee_fn.name, p.name
-                                        ))
-                                        .with_code("E0315")
-                                        .with_primary(
-                                            arg.span,
-                                            format!("callback requires `{cap}`"),
-                                        )
-                                        .with_help(format!(
-                                            "add `uses {{ {cap} }}` to parameter `{}` or pass a pure callback",
-                                            p.name
-                                        )),
-                                    );
-                                }
-                            }
+                            check_param_callback_bounds(
+                                checker,
+                                pty,
+                                &arg.value,
+                                arg.span,
+                                &eff_params,
+                                &callee_fn.name,
+                                &p.name,
+                                env,
+                                diags,
+                            );
                         }
                     }
                 }
             }
-            check_call_callback_bounds_expr(checker, callee, allowed_caps, is_test, diags);
+            check_call_callback_bounds_expr(checker, callee, env, diags);
             for a in args {
-                check_call_callback_bounds_expr(checker, &a.value, allowed_caps, is_test, diags);
+                check_call_callback_bounds_expr(checker, &a.value, env, diags);
             }
         }
         HirExprKind::Provide { providers, body } => {
-            let mut next_allowed = allowed_caps.to_vec();
             for p in providers {
-                if let Some((cap, val)) = parse_cap_binding(p) {
-                    check_call_callback_bounds_expr(checker, val, &next_allowed, is_test, diags);
-                    next_allowed.push(cap.to_owned());
+                if let Some((_, val)) = parse_cap_binding(p) {
+                    check_call_callback_bounds_expr(checker, val, env, diags);
                 } else {
-                    check_call_callback_bounds_expr(checker, p, &next_allowed, is_test, diags);
-                    if let Some(cap) = super::extract_provider_cap(p) {
-                        next_allowed.push(cap);
-                    }
+                    check_call_callback_bounds_expr(checker, p, env, diags);
                 }
             }
-            check_call_callback_bounds_block(checker, body, &next_allowed, is_test, diags);
+            check_call_callback_bounds_block(checker, body, env, diags);
         }
         HirExprKind::Block(b) | HirExprKind::Loop(b) => {
-            check_call_callback_bounds_block(checker, b, allowed_caps, is_test, diags);
+            check_call_callback_bounds_block(checker, b, env, diags);
         }
         HirExprKind::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            check_call_callback_bounds_expr(checker, cond, allowed_caps, is_test, diags);
-            check_call_callback_bounds_block(checker, then_branch, allowed_caps, is_test, diags);
+            check_call_callback_bounds_expr(checker, cond, env, diags);
+            check_call_callback_bounds_block(checker, then_branch, env, diags);
             if let Some(eb) = else_branch {
-                check_call_callback_bounds_expr(checker, eb, allowed_caps, is_test, diags);
+                check_call_callback_bounds_expr(checker, eb, env, diags);
             }
         }
         HirExprKind::While { cond, body } => {
-            check_call_callback_bounds_expr(checker, cond, allowed_caps, is_test, diags);
-            check_call_callback_bounds_block(checker, body, allowed_caps, is_test, diags);
+            check_call_callback_bounds_expr(checker, cond, env, diags);
+            check_call_callback_bounds_block(checker, body, env, diags);
         }
         HirExprKind::For { iter, body, .. } => {
-            check_call_callback_bounds_expr(checker, iter, allowed_caps, is_test, diags);
-            check_call_callback_bounds_block(checker, body, allowed_caps, is_test, diags);
+            check_call_callback_bounds_expr(checker, iter, env, diags);
+            check_call_callback_bounds_block(checker, body, env, diags);
         }
         HirExprKind::Match { scrutinee, arms } => {
-            check_call_callback_bounds_expr(checker, scrutinee, allowed_caps, is_test, diags);
+            check_call_callback_bounds_expr(checker, scrutinee, env, diags);
             for a in arms {
                 if let Some(g) = &a.guard {
-                    check_call_callback_bounds_expr(checker, g, allowed_caps, is_test, diags);
+                    check_call_callback_bounds_expr(checker, g, env, diags);
                 }
-                check_call_callback_bounds_expr(checker, &a.body, allowed_caps, is_test, diags);
+                check_call_callback_bounds_expr(checker, &a.body, env, diags);
             }
         }
         HirExprKind::MethodCall { base, args, .. } => {
-            check_call_callback_bounds_expr(checker, base, allowed_caps, is_test, diags);
+            check_call_callback_bounds_expr(checker, base, env, diags);
             for a in args {
-                check_call_callback_bounds_expr(checker, &a.value, allowed_caps, is_test, diags);
+                check_call_callback_bounds_expr(checker, &a.value, env, diags);
             }
         }
         HirExprKind::Binary { lhs, rhs, .. }
@@ -405,8 +450,8 @@ fn check_call_callback_bounds_expr(
             base: lhs,
             index: rhs,
         } => {
-            check_call_callback_bounds_expr(checker, lhs, allowed_caps, is_test, diags);
-            check_call_callback_bounds_expr(checker, rhs, allowed_caps, is_test, diags);
+            check_call_callback_bounds_expr(checker, lhs, env, diags);
+            check_call_callback_bounds_expr(checker, rhs, env, diags);
         }
         HirExprKind::Unary { expr: e, .. }
         | HirExprKind::Try(e)
@@ -416,37 +461,249 @@ fn check_call_callback_bounds_expr(
         | HirExprKind::Closure { body: e, .. }
         | HirExprKind::Return(Some(e))
         | HirExprKind::Break(Some(e)) => {
-            check_call_callback_bounds_expr(checker, e, allowed_caps, is_test, diags);
+            check_call_callback_bounds_expr(checker, e, env, diags);
+        }
+        HirExprKind::ComptimeFor { body, .. } => {
+            check_call_callback_bounds_block(checker, body, env, diags);
         }
         _ => {}
     }
 }
 
-fn unwrap_def_callee(expr: &HirExpr) -> Option<DefId> {
-    match &expr.kind {
-        HirExprKind::Path {
-            res: Resolution::Def(did),
-            ..
-        } => Some(*did),
-        HirExprKind::TypeApply { expr: inner, .. } => unwrap_def_callee(inner),
+#[allow(clippy::too_many_arguments)]
+fn check_param_callback_bounds(
+    checker: &Checker<'_>,
+    pty: &slime_hir::HirType,
+    arg_expr: &HirExpr,
+    arg_span: Span,
+    eff_params: &BTreeSet<String>,
+    callee_name: &str,
+    param_name: &str,
+    env: &CallableEnv<'_>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match &pty.kind {
+        HirTypeKind::Fn { needs, .. } => {
+            if needs.iter().any(|n| eff_params.contains(n)) {
+                return;
+            }
+            let actual = super::providers::expr_callable_caps_with_env(checker, arg_expr, env);
+            for cap in actual {
+                if !needs.iter().any(|n| n == &cap) {
+                    diags.push(
+                        Diagnostic::error(format!(
+                            "callback requires capability `{cap}`, which is not allowed by `{callee_name}` parameter `{param_name}`"
+                        ))
+                        .with_code("E0315")
+                        .with_primary(arg_span, format!("callback requires `{cap}`"))
+                        .with_help(format!(
+                            "add `uses {{ {cap} }}` to parameter `{param_name}` or pass a pure callback"
+                        )),
+                    );
+                }
+            }
+        }
+        HirTypeKind::Tuple(ts) => {
+            if let HirExprKind::Tuple(elems) = &arg_expr.kind {
+                for (t, e) in ts.iter().zip(elems.iter()) {
+                    check_param_callback_bounds(
+                        checker,
+                        t,
+                        e,
+                        e.span,
+                        eff_params,
+                        callee_name,
+                        param_name,
+                        env,
+                        diags,
+                    );
+                }
+            } else {
+                for t in ts {
+                    if let Some(fixed) = fn_param_fixed_needs(t, eff_params) {
+                        let actual =
+                            super::providers::expr_callable_caps_with_env(checker, arg_expr, env);
+                        for cap in actual {
+                            if !fixed.iter().any(|n| n == &cap) {
+                                diags.push(
+                                    Diagnostic::error(format!(
+                                        "callback requires capability `{cap}`, which is not allowed by `{callee_name}` parameter `{param_name}`"
+                                    ))
+                                    .with_code("E0315")
+                                    .with_primary(arg_span, format!("callback requires `{cap}`"))
+                                    .with_help(format!(
+                                        "add `uses {{ {cap} }}` to parameter `{param_name}` or pass a pure callback"
+                                    )),
+                                );
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        HirTypeKind::Named { args, .. } => {
+            for a in args {
+                if let Some(fixed) = fn_param_fixed_needs(a, eff_params) {
+                    let actual =
+                        super::providers::expr_callable_caps_with_env(checker, arg_expr, env);
+                    for cap in actual {
+                        if !fixed.iter().any(|n| n == &cap) {
+                            diags.push(
+                                Diagnostic::error(format!(
+                                    "callback requires capability `{cap}`, which is not allowed by `{callee_name}` parameter `{param_name}`"
+                                ))
+                                .with_code("E0315")
+                                .with_primary(arg_span, format!("callback requires `{cap}`"))
+                                .with_help(format!(
+                                    "add `uses {{ {cap} }}` to parameter `{param_name}` or pass a pure callback"
+                                )),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn fn_param_fixed_needs<'a>(
+    pty: &'a slime_hir::HirType,
+    eff_params: &BTreeSet<String>,
+) -> Option<&'a [String]> {
+    match &pty.kind {
+        HirTypeKind::Fn { needs, .. } => {
+            if needs.iter().any(|n| eff_params.contains(n)) {
+                None
+            } else {
+                Some(needs.as_slice())
+            }
+        }
+        HirTypeKind::Named { args, .. } | HirTypeKind::Tuple(args) => args
+            .iter()
+            .find_map(|a| fn_param_fixed_needs(a, eff_params)),
         _ => None,
     }
 }
 
+fn resolve_def_callees(
+    expr: &HirExpr,
+    env: &CallableEnv<'_>,
+    visited: &mut HashSet<LocalId>,
+) -> Vec<DefId> {
+    match &expr.kind {
+        HirExprKind::Path {
+            res: Resolution::Def(did),
+            ..
+        } => vec![*did],
+        HirExprKind::Path {
+            res: Resolution::Local(lid),
+            ..
+        } => {
+            if !visited.insert(*lid) {
+                return Vec::new();
+            }
+            let Some(exprs) = env.get(lid) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for e in exprs {
+                out.extend(resolve_def_callees(e, env, visited));
+            }
+            out
+        }
+        HirExprKind::TypeApply { expr: inner, .. } => resolve_def_callees(inner, env, visited),
+        HirExprKind::Block(b) | HirExprKind::Provide { body: b, .. } => b
+            .tail
+            .as_deref()
+            .map_or_else(Vec::new, |t| resolve_def_callees(t, env, visited)),
+        HirExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let mut out = then_branch
+                .tail
+                .as_deref()
+                .map_or_else(Vec::new, |t| resolve_def_callees(t, env, visited));
+            if let Some(eb) = else_branch {
+                out.extend(resolve_def_callees(eb, env, visited));
+            }
+            out
+        }
+        HirExprKind::Match { arms, .. } => {
+            let mut out = Vec::new();
+            for arm in arms {
+                out.extend(resolve_def_callees(&arm.body, env, visited));
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
 impl<'h> WalkCtx<'_, 'h> {
-    fn resolve_callable(&self, expr: &'h HirExpr) -> Option<BoundCallable<'h>> {
+    fn resolve_callables(&self, expr: &'h HirExpr) -> Vec<BoundCallable<'h>> {
         match &expr.kind {
             HirExprKind::Path {
                 res: Resolution::Def(did),
                 ..
-            } => Some(BoundCallable::Named(*did)),
+            } => vec![BoundCallable::Named(*did)],
             HirExprKind::Path {
                 res: Resolution::Local(lid),
                 ..
-            } => self.env.get(lid).cloned(),
-            HirExprKind::Closure { .. } => Some(BoundCallable::Closure(expr)),
-            HirExprKind::TypeApply { expr: inner, .. } => self.resolve_callable(inner),
-            _ => None,
+            } => self.env.get(lid).cloned().unwrap_or_default(),
+            HirExprKind::Closure { .. } => {
+                vec![BoundCallable::Closure(expr, self.env.clone())]
+            }
+            HirExprKind::TypeApply { expr: inner, .. } => self.resolve_callables(inner),
+            HirExprKind::Block(b) | HirExprKind::Provide { body: b, .. } => b
+                .tail
+                .as_deref()
+                .map_or_else(Vec::new, |t| self.resolve_callables(t)),
+            HirExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let mut out = then_branch
+                    .tail
+                    .as_deref()
+                    .map_or_else(Vec::new, |t| self.resolve_callables(t));
+                if let Some(eb) = else_branch {
+                    out.extend(self.resolve_callables(eb));
+                }
+                out
+            }
+            HirExprKind::Match { arms, .. } => {
+                let mut out = Vec::new();
+                for arm in arms {
+                    out.extend(self.resolve_callables(&arm.body));
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn bind_local(&mut self, local: LocalId, expr: &'h HirExpr, replace: bool) {
+        let targets = self.resolve_callables(expr);
+        if targets.is_empty() {
+            if replace {
+                self.env.remove(&local);
+            } else if matches!(
+                self.checker.expr_types.get(&expr.id).map(|t| self.checker.tctx.resolve(t)),
+                Some(Ty::Fn { .. } | Ty::Closure { .. })
+            ) {
+                self.env.entry(local).or_default().push(BoundCallable::Unknown);
+            }
+            return;
+        }
+        if replace {
+            self.env.insert(local, targets);
+        } else {
+            self.env.entry(local).or_default().extend(targets);
         }
     }
 
@@ -461,9 +718,7 @@ impl<'h> WalkCtx<'_, 'h> {
                 } => {
                     self.expr(init, row);
                     if let HirPatternKind::Binding { local, .. } = &pattern.kind {
-                        if let Some(bound) = self.resolve_callable(init) {
-                            self.env.insert(*local, bound);
-                        }
+                        self.bind_local(*local, init, true);
                     }
                     if let Some(eb) = else_branch {
                         self.block(eb, row);
@@ -472,6 +727,13 @@ impl<'h> WalkCtx<'_, 'h> {
                 HirStmtKind::Assign { target, value, .. } => {
                     self.expr(target, row);
                     self.expr(value, row);
+                    if let HirExprKind::Path {
+                        res: Resolution::Local(lid),
+                        ..
+                    } = &target.kind
+                    {
+                        self.bind_local(*lid, value, false);
+                    }
                 }
                 HirStmtKind::Expr { expr, .. }
                 | HirStmtKind::Defer { body: expr }
@@ -522,8 +784,9 @@ impl<'h> WalkCtx<'_, 'h> {
                 let mut child_env = HashMap::new();
                 for (idx, p) in callee.params.iter().enumerate() {
                     if let Some(arg) = args.get(idx) {
-                        if let Some(bound) = self.resolve_callable(&arg.value) {
-                            child_env.insert(p.local, bound);
+                        let resolved = self.resolve_callables(&arg.value);
+                        if !resolved.is_empty() {
+                            child_env.insert(p.local, resolved);
                         }
                     }
                 }
@@ -548,16 +811,22 @@ impl<'h> WalkCtx<'_, 'h> {
                     row.note_suspend(sub.suspend, reason, wchain.clone(), *wspan);
                 }
             }
-            BoundCallable::Closure(closure_expr) => {
+            BoundCallable::Closure(closure_expr, captured_env) => {
                 if !self.active_closures.insert(closure_expr.id) {
                     return;
                 }
                 if let HirExprKind::Closure { body, .. } = &closure_expr.kind {
+                    let saved_env = std::mem::replace(&mut self.env, captured_env);
                     self.chain.push("<closure>".to_owned());
                     self.expr(body, row);
                     self.chain.pop();
+                    self.env = saved_env;
                 }
                 self.active_closures.remove(&closure_expr.id);
+            }
+            BoundCallable::Unknown => {
+                row.note_suspend(ExecutionClass::Unknown, "IndirectCall", self.chain.clone(), span);
+                row.note_alloc(AllocClass::Unknown, "IndirectCall", self.chain.clone(), span);
             }
         }
     }
@@ -566,7 +835,6 @@ impl<'h> WalkCtx<'_, 'h> {
         match &expr.kind {
             HirExprKind::Call { callee, args, .. } => {
                 for a in args {
-                    // Only evaluate non-closure args eagerly; closure bodies run when invoked.
                     if !matches!(a.value.kind, HirExprKind::Closure { .. }) {
                         self.expr(&a.value, row);
                     }
@@ -599,7 +867,7 @@ impl<'h> WalkCtx<'_, 'h> {
                             for a in args {
                                 if matches!(a.value.kind, HirExprKind::Closure { .. }) {
                                     self.invoke_callable(
-                                        BoundCallable::Closure(&a.value),
+                                        BoundCallable::Closure(&a.value, self.env.clone()),
                                         &[],
                                         a.span,
                                         row,
@@ -611,8 +879,11 @@ impl<'h> WalkCtx<'_, 'h> {
                     }
                     return;
                 }
-                if let Some(target) = self.resolve_callable(callee) {
-                    self.invoke_callable(target, args, expr.span, row);
+                let targets = self.resolve_callables(callee);
+                if !targets.is_empty() {
+                    for target in targets {
+                        self.invoke_callable(target, args, expr.span, row);
+                    }
                 } else {
                     self.expr(callee, row);
                     row.note_suspend(
@@ -691,7 +962,7 @@ impl<'h> WalkCtx<'_, 'h> {
                         for a in args {
                             if matches!(a.value.kind, HirExprKind::Closure { .. }) {
                                 self.invoke_callable(
-                                    BoundCallable::Closure(&a.value),
+                                    BoundCallable::Closure(&a.value, self.env.clone()),
                                     &[],
                                     a.span,
                                     row,
@@ -700,13 +971,38 @@ impl<'h> WalkCtx<'_, 'h> {
                         }
                     }
                 }
-                if matches!(
-                    method.as_str(),
-                    "push" | "push_str" | "insert" | "reserve" | "clone" | "to_string" | "collect"
-                ) {
+                let is_container_from = method == "from"
+                    && matches!(
+                        &base.kind,
+                        HirExprKind::Path { segments, .. }
+                            if segments.first().is_some_and(|s| matches!(
+                                s.as_str(),
+                                "String" | "Vec" | "Map" | "HashMap" | "BTreeMap" | "Set"
+                            ))
+                    );
+                if is_container_from
+                    || matches!(
+                        method.as_str(),
+                        "push"
+                            | "push_str"
+                            | "insert"
+                            | "reserve"
+                            | "clone"
+                            | "to_string"
+                            | "collect"
+                            | "new"
+                            | "with_capacity"
+                            | "bounded"
+                            | "rendezvous"
+                            | "extend"
+                            | "append"
+                            | "format"
+                            | "into_bytes"
+                            | "concat"
+                    )
+                {
                     row.note_alloc(AllocClass::MayAlloc, method, self.chain.clone(), expr.span);
                 }
-                // Check user-defined / inherent / trait method calls if statically known.
                 if let Some(bty) = self.checker.expr_types.get(&base.id) {
                     let resolved = self.checker.tctx.resolve(bty);
                     if let Ty::Named(did, _) = resolved {
@@ -732,22 +1028,27 @@ impl<'h> WalkCtx<'_, 'h> {
             HirExprKind::Provide { providers, body } => {
                 let saved_caps = self.provided_caps.clone();
                 let saved_clock = self.fixed_clock;
+                let mut next_caps = saved_caps.clone();
+                let mut next_clock = saved_clock;
+                // Evaluate every provider expression against the outer scope before exposing new caps.
                 for p in providers {
                     if let Some((cap, val)) = parse_cap_binding(p) {
                         self.expr(val, row);
-                        self.provided_caps.insert(cap.to_owned());
+                        next_caps.insert(cap.to_owned());
                     } else {
                         self.expr(p, row);
                         if let Some(cap) = super::extract_provider_cap(p) {
                             if cap == "Clock"
                                 && matches!(&p.kind, HirExprKind::MethodCall { method, .. } if method == "Fixed")
                             {
-                                self.fixed_clock = true;
+                                next_clock = true;
                             }
-                            self.provided_caps.insert(cap);
+                            next_caps.insert(cap);
                         }
                     }
                 }
+                self.provided_caps = next_caps;
+                self.fixed_clock = next_clock;
                 self.block(body, row);
                 self.provided_caps = saved_caps;
                 self.fixed_clock = saved_clock;
@@ -820,19 +1121,20 @@ impl<'h> WalkCtx<'_, 'h> {
                 }
             }
             HirExprKind::FormatString { parts } => {
+                row.note_alloc(AllocClass::MayAlloc, "format", self.chain.clone(), expr.span);
                 for p in parts {
                     if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
                         self.expr(inner, row);
                     }
                 }
             }
+            HirExprKind::ComptimeFor { body, .. } => self.block(body, row),
             HirExprKind::Assert { cond, message } => {
                 self.expr(cond, row);
                 if let Some(m) = message {
                     self.expr(m, row);
                 }
             }
-            // Constructing a closure captures no execution effect until invoked.
             HirExprKind::Closure { .. } => {}
             _ => {}
         }
@@ -861,9 +1163,11 @@ fn classify_cap_op(cap: &str, method: &str) -> (ExecutionClass, &'static str) {
             | "tcpstream_read_into"
             | "tcpstream_write",
         ) => (ExecutionClass::WorkerBlocking, "NetBlocking"),
-        ("Clock", "delta_secs" | "now_ns" | "unix_ms" | "deadline_after_ns" | "is_expired" | "poll_ready_timers") => {
-            (ExecutionClass::RealTimeSafe, "Clock")
-        }
+        (
+            "Clock",
+            "delta_secs" | "now_ns" | "unix_ms" | "deadline_after_ns" | "is_expired"
+            | "poll_ready_timers",
+        ) => (ExecutionClass::RealTimeSafe, "Clock"),
         _ => (ExecutionClass::Unknown, "ProviderCall"),
     }
 }

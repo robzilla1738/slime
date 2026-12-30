@@ -311,7 +311,7 @@ pub fn check_real_time_roots(module: &Module, roots: &[FuncId]) -> Result<(), Ve
 }
 
 /// Verifies every function in `roots` may park cooperatively but never blocks an
-/// OS worker thread.
+/// OS worker thread or calls an unverified target that could block.
 pub fn check_may_park_roots(module: &Module, roots: &[FuncId]) -> Result<(), Vec<MirDiagnostic>> {
     let mut diags = Vec::new();
     for &rid in roots {
@@ -319,17 +319,24 @@ pub fn check_may_park_roots(module: &Module, roots: &[FuncId]) -> Result<(), Vec
             continue;
         };
         for site in suspension_paths(module, root) {
-            if site.class != ExecutionClass::WorkerBlocking {
-                continue;
-            }
+            let (code, kind) = match site.class {
+                ExecutionClass::RealTimeSafe | ExecutionClass::MayPark => continue,
+                ExecutionClass::WorkerBlocking => {
+                    ("E_BLOCKING_IN_MAY_PARK", "worker-blocking operation")
+                }
+                ExecutionClass::Unknown => (
+                    "E_INDIRECT_IN_MAY_PARK",
+                    "unverified call that may block",
+                ),
+            };
             let Some(&(_, span)) = site.hops.last() else {
                 continue;
             };
             let path = format_path(module, &site.hops);
             let mut d = MirDiagnostic::error(
-                "E_BLOCKING_IN_MAY_PARK",
+                code,
                 format!(
-                    "@may_park function `{}` reaches worker-blocking operation `{}` via shortest path: {path}",
+                    "@may_park function `{}` reaches {kind} `{}` via shortest path: {path}",
                     root.name, site.reason
                 ),
                 span,

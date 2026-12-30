@@ -2353,6 +2353,140 @@ fn from_hex(s: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+fn encode_generic_value(v: &Value) -> Option<String> {
+    match v {
+        Value::Unit => Some("u".to_owned()),
+        Value::Bool(b) => Some(format!("b{b}")),
+        Value::I32(n) => Some(format!("i{n}")),
+        Value::I64(n) => Some(format!("I{n}")),
+        Value::U32(n) => Some(format!("w{n}")),
+        Value::U64(n) => Some(format!("W{n}")),
+        Value::F32(f) => Some(format!("f{}", f.to_bits())),
+        Value::F64(f) => Some(format!("F{}", f.to_bits())),
+        Value::Tuple(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(to_hex(encode_generic_value(item)?.as_bytes()));
+            }
+            Some(format!("T{}", parts.join(",")))
+        }
+        Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(to_hex(encode_generic_value(item)?.as_bytes()));
+            }
+            Some(format!("A{}", parts.join(",")))
+        }
+        Value::Struct { id, fields } => {
+            let mut parts = Vec::with_capacity(fields.len());
+            for field in fields {
+                parts.push(to_hex(encode_generic_value(field)?.as_bytes()));
+            }
+            Some(format!("R{}:{}", id.0, parts.join(",")))
+        }
+        Value::Enum {
+            id,
+            variant,
+            payload,
+        } => {
+            let mut parts = Vec::with_capacity(payload.len());
+            for item in payload {
+                parts.push(to_hex(encode_generic_value(item)?.as_bytes()));
+            }
+            Some(format!("N{}:{variant}:{}", id.0, parts.join(",")))
+        }
+        _ => None,
+    }
+}
+
+fn decode_generic_value(raw: &str) -> Result<Value, String> {
+    if raw == "u" {
+        return Ok(Value::Unit);
+    }
+    if let Some(s) = raw.strip_prefix('b') {
+        return Ok(Value::Bool(s.parse().map_err(|e| format!("{e}"))?));
+    }
+    if let Some(s) = raw.strip_prefix('i') {
+        return Ok(Value::I32(s.parse().map_err(|e| format!("{e}"))?));
+    }
+    if let Some(s) = raw.strip_prefix('I') {
+        return Ok(Value::I64(s.parse().map_err(|e| format!("{e}"))?));
+    }
+    if let Some(s) = raw.strip_prefix('w') {
+        return Ok(Value::U32(s.parse().map_err(|e| format!("{e}"))?));
+    }
+    if let Some(s) = raw.strip_prefix('W') {
+        return Ok(Value::U64(s.parse().map_err(|e| format!("{e}"))?));
+    }
+    if let Some(s) = raw.strip_prefix('f') {
+        return Ok(Value::F32(f32::from_bits(s.parse().map_err(|e| format!("{e}"))?)));
+    }
+    if let Some(s) = raw.strip_prefix('F') {
+        return Ok(Value::F64(f64::from_bits(s.parse().map_err(|e| format!("{e}"))?)));
+    }
+    if let Some(rest) = raw.strip_prefix('T') {
+        let mut out = Vec::new();
+        if !rest.is_empty() {
+            for h in rest.split(',') {
+                let s = String::from_utf8(from_hex(h)?).map_err(|e| format!("{e}"))?;
+                out.push(decode_generic_value(&s)?);
+            }
+        }
+        return Ok(Value::Tuple(out));
+    }
+    if let Some(rest) = raw.strip_prefix('A') {
+        let mut out = Vec::new();
+        if !rest.is_empty() {
+            for h in rest.split(',') {
+                let s = String::from_utf8(from_hex(h)?).map_err(|e| format!("{e}"))?;
+                out.push(decode_generic_value(&s)?);
+            }
+        }
+        return Ok(Value::Array(out));
+    }
+    if let Some(rest) = raw.strip_prefix('R') {
+        let (id_s, fields_s) = rest
+            .split_once(':')
+            .ok_or_else(|| format!("invalid struct replay value: {raw}"))?;
+        let id = slime_mir::StructId(id_s.parse().map_err(|e| format!("{e}"))?);
+        let mut fields = Vec::new();
+        if !fields_s.is_empty() {
+            for h in fields_s.split(',') {
+                let s = String::from_utf8(from_hex(h)?).map_err(|e| format!("{e}"))?;
+                fields.push(decode_generic_value(&s)?);
+            }
+        }
+        return Ok(Value::Struct { id, fields });
+    }
+    if let Some(rest) = raw.strip_prefix('N') {
+        let mut iter = rest.splitn(3, ':');
+        let id_s = iter
+            .next()
+            .ok_or_else(|| format!("invalid enum replay value: {raw}"))?;
+        let var_s = iter
+            .next()
+            .ok_or_else(|| format!("invalid enum replay value: {raw}"))?;
+        let payload_s = iter
+            .next()
+            .ok_or_else(|| format!("invalid enum replay value: {raw}"))?;
+        let id = slime_mir::EnumId(id_s.parse().map_err(|e| format!("{e}"))?);
+        let variant: u32 = var_s.parse().map_err(|e| format!("{e}"))?;
+        let mut payload = Vec::new();
+        if !payload_s.is_empty() {
+            for h in payload_s.split(',') {
+                let s = String::from_utf8(from_hex(h)?).map_err(|e| format!("{e}"))?;
+                payload.push(decode_generic_value(&s)?);
+            }
+        }
+        return Ok(Value::Enum {
+            id,
+            variant,
+            payload,
+        });
+    }
+    Err(format!("unknown generic replay tag: {raw}"))
+}
+
 fn encode_io_entry(cap: &str, method: &str, v: &Value) -> Option<String> {
     if cap == "Console" {
         return None;
@@ -2368,7 +2502,7 @@ fn encode_io_entry(cap: &str, method: &str, v: &Value) -> Option<String> {
         Value::Bool(b) => format!("SB:{b}"),
         Value::Tuple(t) if t.len() == 2 => match (&t[0], &t[1]) {
             (Value::U32(a), Value::U32(b)) => format!("ST2:{a},{b}"),
-            _ => return None,
+            _ => format!("SG:{}", encode_generic_value(v)?),
         },
         Value::Array(items) => {
             let bytes: Option<Vec<u8>> = items
@@ -2378,11 +2512,15 @@ fn encode_io_entry(cap: &str, method: &str, v: &Value) -> Option<String> {
                     _ => None,
                 })
                 .collect();
-            format!("SBV:{}", to_hex(&bytes?))
+            match bytes {
+                Some(raw) => format!("SBV:{}", to_hex(&raw)),
+                None => format!("SG:{}", encode_generic_value(v)?),
+            }
         }
+        Value::Tuple(_) | Value::Struct { .. } => format!("SG:{}", encode_generic_value(v)?),
         Value::Enum { variant: 1, payload, .. } => match payload.first() {
             Some(Value::U32(c)) => format!("ER:{c}"),
-            _ => return None,
+            _ => format!("SG:{}", encode_generic_value(v)?),
         },
         Value::Enum { variant: 0, payload, .. } => match payload.first() {
             Some(Value::Unit) => "EU".to_owned(),
@@ -2392,11 +2530,17 @@ fn encode_io_entry(cap: &str, method: &str, v: &Value) -> Option<String> {
             Some(Value::I64(n)) => format!("EI:{n}"),
             Some(Value::F64(f)) => format!("ED:{}", f.to_bits()),
             Some(Value::Array(items)) => {
-                let bytes: Vec<u8> = items.iter().filter_map(|i| match i {
-                    Value::U32(b) => Some(*b as u8),
-                    _ => None,
-                }).collect();
-                format!("EB:{}", to_hex(&bytes))
+                let bytes: Option<Vec<u8>> = items
+                    .iter()
+                    .map(|i| match i {
+                        Value::U32(b) => u8::try_from(*b).ok(),
+                        _ => None,
+                    })
+                    .collect();
+                match bytes {
+                    Some(raw) => format!("EB:{}", to_hex(&raw)),
+                    None => format!("SG:{}", encode_generic_value(v)?),
+                }
             }
             Some(Value::Tuple(t)) if t.len() == 2 => match (&t[0], &t[1]) {
                 (Value::U32(ip), Value::U32(port)) => format!("EA:{ip},{port}"),
@@ -2404,20 +2548,31 @@ fn encode_io_entry(cap: &str, method: &str, v: &Value) -> Option<String> {
                     if let (Value::U32(ip), Value::U32(port)) = (&a[0], &a[1]) {
                         format!("ET:{s},{ip},{port}")
                     } else {
-                        return None;
+                        format!("SG:{}", encode_generic_value(v)?)
                     }
                 }
-                _ => return None,
+                _ => format!("SG:{}", encode_generic_value(v)?),
             },
             Some(Value::Tuple(t)) if t.len() == 4 => {
                 let mut parts = Vec::with_capacity(4);
+                let mut all_u64 = true;
                 for x in t {
-                    if let Value::U64(n) = x { parts.push(n.to_string()); } else { return None; }
+                    if let Value::U64(n) = x {
+                        parts.push(n.to_string());
+                    } else {
+                        all_u64 = false;
+                        break;
+                    }
                 }
-                format!("EM:{}", parts.join(","))
+                if all_u64 {
+                    format!("EM:{}", parts.join(","))
+                } else {
+                    format!("SG:{}", encode_generic_value(v)?)
+                }
             }
-            _ => return None,
+            _ => format!("SG:{}", encode_generic_value(v)?),
         },
+        Value::Enum { .. } => format!("SG:{}", encode_generic_value(v)?),
         _ => return None,
     };
     Some(format!("{cap}\t{method}\t{body}"))
@@ -2455,6 +2610,8 @@ fn parse_io_transcript(text: &str) -> Result<VecDeque<(String, String, Value)>, 
             Value::Tuple(vec![Value::U32(nums[0]), Value::U32(nums[1])])
         } else if let Some(s) = raw.strip_prefix("SBV:") {
             bytes_to_val(&from_hex(s)?)
+        } else if let Some(s) = raw.strip_prefix("SG:") {
+            decode_generic_value(s)?
         } else if let Some(s) = raw.strip_prefix("SI:") {
             Value::I64(s.parse().map_err(|e| format!("{e}"))?)
         } else if let Some(s) = raw.strip_prefix("SF:") {
@@ -2715,10 +2872,31 @@ mod tests {
             _ => unreachable!(),
         };
         let mut entries = parse_io_transcript(&transcript).expect("parse transcript");
-        // Also prove user-declared capability return values (i32 + raw bytes) round-trip.
+        // Also prove user-declared capability return values (scalars, bytes, tuples,
+        // non-byte arrays, structs, enums, and Ok/Err wrapping them) round-trip cleanly.
         let custom_line = encode_io_entry("UserKv", "get_i32", &Value::I32(-42)).expect("i32");
         let bytes_line = encode_io_entry("UserKv", "get_bytes", &bytes_to_val(b"slime")).expect("bytes");
-        entries.extend(parse_io_transcript(&format!("{custom_line}\n{bytes_line}")).expect("parse custom"));
+        let tuple_val = Value::Tuple(vec![Value::I64(-99), Value::Bool(true)]);
+        let tuple_line = encode_io_entry("UserKv", "get_pair", &tuple_val).expect("tuple");
+        let arr_val = Value::Array(vec![Value::I32(1000), Value::I32(-2)]);
+        let arr_line = encode_io_entry("UserKv", "get_nums", &arr_val).expect("arr");
+        let struct_val = Value::Struct {
+            id: slime_mir::StructId(7),
+            fields: vec![Value::U32(42), tuple_val.clone()],
+        };
+        let struct_line = encode_io_entry("UserKv", "get_rec", &struct_val).expect("struct");
+        let enum_val = Value::Enum {
+            id: slime_mir::EnumId(3),
+            variant: 2,
+            payload: vec![struct_val.clone()],
+        };
+        let enum_line = encode_io_entry("UserKv", "get_enum", &enum_val).expect("enum");
+        entries.extend(
+            parse_io_transcript(&format!(
+                "{custom_line}\n{bytes_line}\n{tuple_line}\n{arr_line}\n{struct_line}\n{enum_line}"
+            ))
+            .expect("parse custom"),
+        );
         let mut rec = HostCapabilities::Recorded(Box::new(RecordedCaps {
             entries,
             console: CaptureConsole::new(),
@@ -2732,6 +2910,10 @@ mod tests {
         assert_eq!(rec.call("Audio", "next_sample", &[]), Ok(Value::F32(0.25)));
         assert_eq!(rec.call("UserKv", "get_i32", &[]), Ok(Value::I32(-42)));
         assert_eq!(rec.call("UserKv", "get_bytes", &[]), Ok(bytes_to_val(b"slime")));
+        assert_eq!(rec.call("UserKv", "get_pair", &[]), Ok(tuple_val));
+        assert_eq!(rec.call("UserKv", "get_nums", &[]), Ok(arr_val));
+        assert_eq!(rec.call("UserKv", "get_rec", &[]), Ok(struct_val));
+        assert_eq!(rec.call("UserKv", "get_enum", &[]), Ok(enum_val));
     }
 
     #[test]

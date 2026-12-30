@@ -361,3 +361,388 @@ pub fn main() {
         "Edition 0.5 main must be granted Console by default and private helper infers it: {errs:?}"
     );
 }
+
+#[test]
+fn round2_may_park_rejects_unknown_indirect_callback() {
+    let src = r#"
+@may_park
+pub fn call_cb(cb: fn() -> i32) -> i32 {
+    cb()
+}
+"#;
+    let errs = errors_full(src, Edition::V04);
+    assert!(
+        errs.iter().any(|e| e.contains("E_INDIRECT_IN_MAY_PARK")),
+        "@may_park must reject unknown indirect callback: {errs:?}"
+    );
+}
+
+#[test]
+fn round2_real_time_catches_reassignment_captures_format_comptime_and_allocs() {
+    let reassign = r#"
+fn pure_op() -> i32 { 1 }
+fn stall() -> i32 uses { Fs } {
+    match Fs.exists("x") { Ok(_) => 1, Err(_) => 0 }
+}
+
+@real_time
+pub fn cb(flag: bool) -> i32 uses { Fs } {
+    let mut f = pure_op
+    if flag {
+        f = stall
+    }
+    f()
+}
+"#;
+    let errs = errors_full(reassign, Edition::V04);
+    assert!(
+        errs.iter().any(|e| e.contains("E_BLOCKING_IN_REAL_TIME") && e.contains("stall")),
+        "mutable callback reassignment must be tracked in @real_time: {errs:?}"
+    );
+
+    let captured = r#"
+fn stall() -> i32 uses { Fs } {
+    match Fs.exists("x") { Ok(_) => 1, Err(_) => 0 }
+}
+fn run_cb(f: fn() -> i32 uses { Fs }) -> i32 uses { Fs } { f() }
+
+@real_time
+pub fn cb() -> i32 uses { Fs } {
+    let c1 = || stall()
+    let c2 = || c1()
+    run_cb(c2)
+}
+"#;
+    let errs = errors_full(captured, Edition::V04);
+    assert!(
+        errs.iter().any(|e| e.contains("E_BLOCKING_IN_REAL_TIME") && e.contains("stall")),
+        "nested captured closure must retain outer closure binding and report stall: {errs:?}"
+    );
+
+    let fmt = r#"
+@real_time
+pub fn fmt_sample(x: i32) -> String {
+    "val={x}"
+}
+"#;
+    let errs = errors_full(fmt, Edition::V05);
+    assert!(
+        errs.iter().any(|e| e.contains("E_ALLOC_IN_REAL_TIME")),
+        "FormatString must be rejected in @real_time: {errs:?}"
+    );
+
+    let with_cap = r#"
+@real_time
+pub fn alloc_both(path: str) -> bool uses { Fs } {
+    let _buf: Vec<i32> = Vec.with_capacity(8usize)
+    match Fs.exists(path) { Ok(v) => v, Err(_) => false }
+}
+"#;
+    let errs = errors_full(with_cap, Edition::V04);
+    assert!(
+        errs.iter().any(|e| e.contains("E_BLOCKING_IN_REAL_TIME"))
+            && errs.iter().any(|e| e.contains("E_ALLOC_IN_REAL_TIME")),
+        "E_ALLOC_IN_REAL_TIME must not be suppressed when suspend != RealTimeSafe: {errs:?}"
+    );
+
+    let str_from = r#"
+@real_time
+pub fn make_str() -> String {
+    String.from("hi")
+}
+"#;
+    let errs = errors_full(str_from, Edition::V04);
+    assert!(
+        errs.iter().any(|e| e.contains("E_ALLOC_IN_REAL_TIME")),
+        "String.from must be rejected in @real_time: {errs:?}"
+    );
+}
+
+#[test]
+fn round2_callback_bounds_track_locals_aliases_branches_and_tuples() {
+    let local_cb = r#"
+pub fn run_pure(cb: fn() -> f32) -> f32 { cb() }
+
+pub fn caller() -> f32 uses { Clock } {
+    let cb = || Clock.delta_secs()
+    run_pure(cb)
+}
+"#;
+    assert!(
+        errors_full(local_cb, Edition::V04)
+            .iter()
+            .any(|e| e.contains("E0315") && e.contains("Clock")),
+        "local closure passed to pure HOF must fail E0315"
+    );
+
+    let alias_hof = r#"
+pub fn run_pure(cb: fn() -> f32) -> f32 { cb() }
+
+pub fn caller() -> f32 uses { Clock } {
+    let h = run_pure
+    h(|| Clock.delta_secs())
+}
+"#;
+    assert!(
+        errors_full(alias_hof, Edition::V04)
+            .iter()
+            .any(|e| e.contains("E0315") && e.contains("Clock")),
+        "local alias to pure HOF must enforce callback bounds"
+    );
+
+    let branch_cb = r#"
+fn pure_fn() -> f32 { 1.0f32 }
+fn tick() -> f32 uses { Clock } { Clock.delta_secs() }
+pub fn run_pure(cb: fn() -> f32) -> f32 { cb() }
+
+pub fn caller(flag: bool) -> f32 uses { Clock } {
+    let cb = if flag { pure_fn } else { tick }
+    run_pure(cb)
+}
+"#;
+    assert!(
+        errors_full(branch_cb, Edition::V04)
+            .iter()
+            .any(|e| e.contains("E0315") && e.contains("Clock")),
+        "if-selected callback passed to pure HOF must enforce callback bounds"
+    );
+
+    let tuple_cb = r#"
+fn tick() -> f32 uses { Clock } { Clock.delta_secs() }
+pub fn pair<E>(cbs: (fn() -> f32 uses { E }, fn() -> f32)) -> f32 uses { E } {
+    cbs.0() + cbs.1()
+}
+
+pub fn caller() -> f32 uses { Clock } {
+    pair((tick, tick))
+}
+"#;
+    assert!(
+        errors_full(tuple_cb, Edition::V04)
+            .iter()
+            .any(|e| e.contains("E0315") && e.contains("Clock")),
+        "second pure callback in tuple param must still reject Clock"
+    );
+}
+
+#[test]
+fn round2_provider_conformance_and_fs_narrowing_are_strict() {
+    let bogus_builtin = r#"
+struct Bogus { x: i32 }
+fn read_dt() -> f32 uses { Clock } { Clock.delta_secs() }
+pub fn run() -> f32 {
+    let b = Bogus { x: 1i32 }
+    with { Clock: b } { read_dt() }
+}
+"#;
+    assert!(
+        errors_full(bogus_builtin, Edition::V04)
+            .iter()
+            .any(|e| e.contains("E0315") && e.contains("Clock")),
+        "unrelated struct must not provide built-in Clock"
+    );
+
+    let self_provide = r#"
+capability Kv {
+    fn get(key: i32) -> i32
+}
+pub fn run() -> i32 {
+    with { Kv: Kv } { Kv.get(1) }
+}
+"#;
+    assert!(
+        errors_full(self_provide, Edition::V04)
+            .iter()
+            .any(|e| e.contains("E0315") && e.contains("cannot be bound as its own provider")),
+        "user capability must not provide itself"
+    );
+
+    let mode_mismatch = r#"
+capability Kv {
+    fn set(val: i32) -> i32
+}
+struct P { x: i32 }
+impl P {
+    fn set(self, mut val: i32) -> i32 { val }
+}
+pub fn run() -> i32 {
+    let p = P { x: 1 }
+    with { Kv: p } { Kv.set(2) }
+}
+"#;
+    assert!(
+        errors_full(mode_mismatch, Edition::V04)
+            .iter()
+            .any(|e| e.contains("E0301") && e.contains("mode")),
+        "provider ParamMode mismatch must fail E0301"
+    );
+
+    let extra_cap = r#"
+capability Kv {
+    fn get(key: i32) -> i32
+}
+struct P { x: i32 }
+impl P {
+    fn get(self, key: i32) -> i32 uses { Fs } {
+        let _ = Fs.exists("a")
+        key
+    }
+}
+pub fn run() -> i32 uses { Fs } {
+    let p = P { x: 1 }
+    with { Kv: p } { Kv.get(1) }
+}
+"#;
+    assert!(
+        errors_full(extra_cap, Edition::V04)
+            .iter()
+            .any(|e| e.contains("E0315") && e.contains("undeclared capability `Fs`")),
+        "provider method requiring undeclared extra capability must fail E0315"
+    );
+
+    let blocking_for_rt = r#"
+capability Dsp {
+    @real_time
+    fn step(x: i32) -> i32
+}
+struct Slow {}
+impl Slow {
+    @worker_blocking
+    fn step(self, x: i32) -> i32 { x }
+}
+pub fn run() -> i32 {
+    let s = Slow {}
+    with { Dsp: s } { Dsp.step(1) }
+}
+"#;
+    assert!(
+        errors_full(blocking_for_rt, Edition::V04)
+            .iter()
+            .any(|e| e.contains("E0315") && e.contains("@real_time")),
+        "@worker_blocking provider method must fail @real_time capability op"
+    );
+
+    let fs_widen = r#"
+pub fn bad() {
+    with { Fs.read_only("root") } {
+        with { Fs.rooted("sub") } {
+            let _ = Fs.exists("a")
+        }
+    }
+}
+"#;
+    let errs = errors_full(fs_widen, Edition::V04);
+    assert!(
+        errs.iter().any(|e| e.contains("E0315") && e.contains("widen")),
+        "nesting Fs.rooted inside Fs.read_only must fail E0315 (not E0310): {errs:?}"
+    );
+    assert!(
+        !errs.iter().any(|e| e.contains("E0310")),
+        "Fs.read_only and Fs.rooted must be recognized provider ctors: {errs:?}"
+    );
+
+    let fs_narrow_ok = r#"
+pub fn ok() {
+    with { Fs.read_only("root") } {
+        with { Fs.rooted("sub", read_only: true) } {
+            let _ = Fs.exists("a")
+        }
+    }
+}
+"#;
+    assert!(
+        errors_full(fs_narrow_ok, Edition::V04).is_empty(),
+        "narrowing Fs.read_only -> Fs.rooted(read_only: true) must pass"
+    );
+}
+
+#[test]
+fn round2_window_and_audio_ops_and_console_rewriter_and_suggestions() {
+    let media_ok = r#"
+pub fn frame() -> f32 uses { Window, Audio } {
+    Window.open(800u32, 600u32)
+    let _w = Window.width()
+    let _h = Window.height()
+    let _open = Window.is_open()
+    Window.close()
+    let _sr = Audio.sample_rate()
+    Audio.push_sample(0.25f32)
+    let _n = Audio.buffered()
+    Audio.next_sample()
+}
+"#;
+    let errs = errors_full(media_ok, Edition::V04);
+    assert!(errs.is_empty(), "Window and Audio ops must check cleanly: {errs:?}");
+
+    let media_missing = r#"
+pub fn bad() -> u32 {
+    Window.width() + Audio.sample_rate()
+}
+"#;
+    let errs = errors_full(media_missing, Edition::V04);
+    assert!(
+        errs.iter().any(|e| e.contains("E0315") && e.contains("Window"))
+            && errs.iter().any(|e| e.contains("E0315") && e.contains("Audio")),
+        "Window and Audio calls must require their capabilities: {errs:?}"
+    );
+
+    let src = r#"
+struct Logger {}
+impl Logger {
+    fn emit(self) {
+        println("hi")
+    }
+}
+fn gen_log<T>(x: T) {
+    println("gen")
+    let _ = x
+}
+pub fn via_method(l: Logger) {
+    l.emit()
+}
+pub fn via_generic() {
+    gen_log.<i32>(7)
+}
+pub fn via_alias() {
+    let f = gen_log.<i32>
+    f(1)
+}
+pub fn via_closure() {
+    let c = || println("cl")
+    c()
+}
+pub fn main() {
+    println("ok")
+}
+"#;
+    let (rewritten, edits) = slime_check::rewrite_console_uses(src, Edition::V05);
+    assert_eq!(edits.len(), 4, "expected 4 Console edits, got {edits:?}");
+    let (second, edits2) = slime_check::rewrite_console_uses(&rewritten, Edition::V05);
+    assert_eq!(second, rewritten);
+    assert!(edits2.is_empty(), "rewriter must be idempotent: {edits2:?}");
+    let after_errs = errors_full(&rewritten, Edition::V05);
+    assert!(
+        after_errs.is_empty(),
+        "rewritten source must pass Edition::V05: {after_errs:?}\n{rewritten}"
+    );
+
+    let with_existing_uses = r#"
+pub fn log_clock() -> f32 uses { Clock } {
+    println("tick")
+    Clock.delta_secs()
+}
+"#;
+    let diags = check_with_edition(with_existing_uses, Edition::V05);
+    let console_diag = diags
+        .iter()
+        .find(|d| d.code.is_some_and(|c| c.as_str() == "E0315") && d.message.contains("Console"))
+        .expect("expected E0315 for Console");
+    assert!(
+        console_diag
+            .suggestions
+            .iter()
+            .any(|s| s.message.contains("Clock, Console")),
+        "expected suggestion mentioning existing uses clause: {:?}",
+        console_diag.suggestions
+    );
+}

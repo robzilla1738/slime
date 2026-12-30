@@ -121,6 +121,40 @@ fn fs_grant_narrows_to_readonly_subdir_and_blocks_escape_and_widening() {
             .kind,
         IoErrorKind::PathEscape
     );
+    assert_eq!(
+        mem.read("bad\0name")
+            .expect_err("mem grant must reject NUL byte")
+            .kind,
+        IoErrorKind::InvalidInput
+    );
+    let mut mem_rw = MemFs::with_grant(FsGrant::rooted_rw("/").narrow("docs", false).expect("rw docs"));
+    mem_rw.mkdir_all(".").expect("mkdir narrowed root");
+    mem_rw.write("note.txt", b"ok").expect("write inside narrowed root");
+    assert_eq!(mem_rw.read("note.txt").expect("read back"), b"ok");
+    mem_rw
+        .create_symlink("docs/escape", "../secret.txt")
+        .expect("create symlink");
+    assert_eq!(
+        mem_rw
+            .read("escape")
+            .expect_err("mem grant must reject symlink escape")
+            .kind,
+        IoErrorKind::PathEscape
+    );
+    assert_eq!(
+        mem_rw
+            .stat("escape")
+            .expect_err("mem stat must reject symlink escape")
+            .kind,
+        IoErrorKind::PathEscape
+    );
+    assert_eq!(
+        mem_rw
+            .read_dir("escape")
+            .expect_err("mem read_dir must reject symlink escape")
+            .kind,
+        IoErrorKind::PathEscape
+    );
 
     #[cfg(unix)]
     {
