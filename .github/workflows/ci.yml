@@ -53,20 +53,21 @@ jobs:
           import json, os, subprocess
 
           def is_non_code_doc(path: str) -> bool:
-              if not path.endswith(".md"):
+              if not path.endswith(".md") or path.startswith("/") or ".." in path.split("/"):
                   return False
-              # Markdown files embedded into slime-cli, verified by check_docs_codeblocks.sh,
-              # or read by workspace/CI tests must still run full CI.
-              if path.startswith(("docs/spec/", "docs/book/", "skills/")):
-                  return False
-              return path not in {
-                  "docs/v0.0.7-api-reference.md",
-                  "docs/v0.3-wasm-memory.md",
-                  "docs/v0.1.0/SCORECARD.md",
-                  "docs/v0.1.0/ROADMAP.md",
-                  "docs/v0.1.0/BASELINE.md",
-                  "docs/v0.1.0/evidence/orders/R01/README.md",
-                  "runtime/tests/gpu/README.md",
+              # Allowlist only non-packaged v0.1.0 planning/evidence prose; everything in
+              # code/kit/spec/book/skills/std/packages/apps/bench/runtime runs full CI.
+              if path.startswith("docs/v0.1.0/evidence/"):
+                  return path != "docs/v0.1.0/evidence/orders/R01/README.md"
+              if path.startswith("docs/v0.1.0/work/"):
+                  return True
+              return path in {
+                  "docs/v0.1.0/CHANGES.md",
+                  "docs/v0.1.0/COVERAGE.md",
+                  "docs/v0.1.0/INDEX.md",
+                  "docs/v0.1.0/OWNER-LIST.md",
+                  "docs/v0.1.0/PROMPT.md",
+                  "docs/v0.1.0/VISION.md",
               }
 
           docs_only = False

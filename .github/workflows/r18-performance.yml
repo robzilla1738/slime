@@ -8,6 +8,7 @@ on:
     paths:
       - '**'
       - '!**.md'
+      - 'skills/slime/SKILL.md'
       - '!docs/v0.1.0/evidence/**'
       - 'docs/v0.1.0/evidence/orders/R18/**'
       - '!docs/v0.1.0/evidence/orders/R18/**.md'
