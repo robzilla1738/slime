@@ -1,0 +1,316 @@
+//! Typed process lifecycle, signals, bounded clean shutdown, and scoped child
+//! process specifications (`std/process`).
+//!
+//! Discriminants, exit codes, and canonical reason strings match
+//! `runtime/slime-rt-io/lifecycle/slime_lifecycle.h` and
+//! `crates/slime-io/src/lifecycle.rs` verbatim.
+
+/// Cross-platform typed process signal notification.
+@copy
+pub enum SignalKind {
+    Interrupt,
+    Terminate,
+    Reload,
+    ConsoleClose,
+}
+
+/// Monotonic bounded-shutdown lifecycle phase.
+@copy
+pub enum ShutdownPhase {
+    Running,
+    Draining,
+    Cancelling,
+    Flushing,
+    TimedOut,
+    Stopped,
+}
+
+/// Canonical process exit reason.
+@copy
+pub enum ExitReason {
+    Normal,
+    Interrupt,
+    Terminate,
+    Reload,
+    ConsoleClose,
+    InterruptTwice,
+    TerminateTwice,
+    ConsoleCloseTwice,
+    ShutdownTimeout,
+    Killed,
+}
+
+/// Policy configuring bounded clean shutdown and signal handling.
+@copy
+pub struct ShutdownPolicy {
+    pub drain_limit_ms: u64,
+    pub console_close_budget_ms: u64,
+    pub graceful_exit_zero: bool,
+    pub hup_closes_console: bool,
+}
+
+/// Pure state tracker mirroring `slime_lifecycle.c` transitions.
+@copy
+pub struct ShutdownTracker {
+    pub phase: ShutdownPhase,
+    pub first_signal: u32,
+    pub shutdown_count: u32,
+    pub reload_count: u32,
+    pub escalated: bool,
+    pub timed_out: bool,
+}
+
+/// Configuration for a scoped child process that cannot outlive its scope.
+@copy
+pub struct ChildScopePolicy {
+    pub grace_ms: u64,
+    pub kill_tree_on_parent_death: bool,
+}
+
+@no_alloc
+pub fn signal_code(sig: SignalKind) -> u32 {
+    match sig {
+        .Interrupt => 1u32,
+        .Terminate => 2u32,
+        .Reload => 3u32,
+        .ConsoleClose => 4u32,
+    }
+}
+
+@no_alloc
+pub fn signal_from_code(code: u32) -> Option<SignalKind> {
+    match code {
+        1u32 => Some(.Interrupt),
+        2u32 => Some(.Terminate),
+        3u32 => Some(.Reload),
+        4u32 => Some(.ConsoleClose),
+        _ => None,
+    }
+}
+
+@no_alloc
+pub fn signal_name(sig: SignalKind) -> str {
+    match sig {
+        .Interrupt => "interrupt",
+        .Terminate => "terminate",
+        .Reload => "reload",
+        .ConsoleClose => "console_close",
+    }
+}
+
+@no_alloc
+pub fn phase_code(phase: ShutdownPhase) -> u32 {
+    match phase {
+        .Running => 0u32,
+        .Draining => 1u32,
+        .Cancelling => 2u32,
+        .Flushing => 3u32,
+        .TimedOut => 4u32,
+        .Stopped => 5u32,
+    }
+}
+
+@no_alloc
+pub fn reason_code(reason: ExitReason) -> u32 {
+    match reason {
+        .Normal => 0u32,
+        .Interrupt => 1u32,
+        .Terminate => 2u32,
+        .Reload => 3u32,
+        .ConsoleClose => 4u32,
+        .InterruptTwice => 5u32,
+        .TerminateTwice => 6u32,
+        .ConsoleCloseTwice => 7u32,
+        .ShutdownTimeout => 8u32,
+        .Killed => 9u32,
+    }
+}
+
+@no_alloc
+pub fn reason_name(reason: ExitReason) -> str {
+    match reason {
+        .Normal => "normal",
+        .Interrupt => "interrupt",
+        .Terminate => "terminate",
+        .Reload => "reload",
+        .ConsoleClose => "console_close",
+        .InterruptTwice => "interrupt_twice",
+        .TerminateTwice => "terminate_twice",
+        .ConsoleCloseTwice => "console_close_twice",
+        .ShutdownTimeout => "shutdown_timeout",
+        .Killed => "killed",
+    }
+}
+
+/// Map exit reason to process exit code (`128 + signo`, `124` timeout, `137` killed).
+/// When `graceful_zero` is `true`, single non-escalated clean shutdowns return `0`.
+@no_alloc
+pub fn exit_code_for_reason(reason: ExitReason, graceful_zero: bool) -> i32 {
+    if graceful_zero {
+        match reason {
+            .Normal => return 0i32,
+            .Interrupt => return 0i32,
+            .Terminate => return 0i32,
+            .ConsoleClose => return 0i32,
+            _ => {},
+        }
+    }
+    match reason {
+        .Normal => 0i32,
+        .Interrupt => 130i32,
+        .InterruptTwice => 130i32,
+        .Terminate => 143i32,
+        .TerminateTwice => 143i32,
+        .Reload => 129i32,
+        .ConsoleClose => 129i32,
+        .ConsoleCloseTwice => 129i32,
+        .ShutdownTimeout => 124i32,
+        .Killed => 137i32,
+    }
+}
+
+/// Default service shutdown policy (2 s drain, 3.5 s Windows console close budget).
+@no_alloc
+pub fn default_shutdown_policy() -> ShutdownPolicy {
+    ShutdownPolicy {
+        drain_limit_ms: 2000u64,
+        console_close_budget_ms: 3500u64,
+        graceful_exit_zero: false,
+        hup_closes_console: false,
+    }
+}
+
+/// Default child scope policy (500 ms graceful stop, always kill tree on parent death).
+@no_alloc
+pub fn default_child_scope_policy() -> ChildScopePolicy {
+    ChildScopePolicy {
+        grace_ms: 500u64,
+        kill_tree_on_parent_death: true,
+    }
+}
+
+@no_alloc
+pub fn tracker_new() -> ShutdownTracker {
+    ShutdownTracker {
+        phase: .Running,
+        first_signal: 0u32,
+        shutdown_count: 0u32,
+        reload_count: 0u32,
+        escalated: false,
+        timed_out: false,
+    }
+}
+
+@no_alloc
+pub fn tracker_apply_signal(
+    tracker: ShutdownTracker,
+    raw: SignalKind,
+    hup_closes_console: bool,
+) -> ShutdownTracker {
+    let sig = match raw {
+        .Reload => if hup_closes_console { SignalKind.ConsoleClose } else { SignalKind.Reload },
+        _ => raw,
+    }
+    match sig {
+        .Reload => ShutdownTracker {
+            phase: tracker.phase,
+            first_signal: tracker.first_signal,
+            shutdown_count: tracker.shutdown_count,
+            reload_count: tracker.reload_count + 1u32,
+            escalated: tracker.escalated,
+            timed_out: tracker.timed_out,
+        },
+        _ => {
+            let code = signal_code(sig)
+            let first = if tracker.first_signal == 0u32 { code } else { tracker.first_signal }
+            let next_count = tracker.shutdown_count + 1u32
+            let esc = tracker.escalated || tracker.shutdown_count >= 1u32
+            let next_phase = if esc {
+                match tracker.phase {
+                    .Running => ShutdownPhase.Cancelling,
+                    .Draining => ShutdownPhase.Cancelling,
+                    _ => tracker.phase,
+                }
+            } else {
+                match tracker.phase {
+                    .Running => ShutdownPhase.Draining,
+                    _ => tracker.phase,
+                }
+            }
+            ShutdownTracker {
+                phase: next_phase,
+                first_signal: first,
+                shutdown_count: next_count,
+                reload_count: tracker.reload_count,
+                escalated: esc,
+                timed_out: tracker.timed_out,
+            }
+        },
+    }
+}
+
+@no_alloc
+pub fn tracker_mark_timeout(tracker: ShutdownTracker) -> ShutdownTracker {
+    ShutdownTracker {
+        phase: .TimedOut,
+        first_signal: tracker.first_signal,
+        shutdown_count: tracker.shutdown_count,
+        reload_count: tracker.reload_count,
+        escalated: tracker.escalated,
+        timed_out: true,
+    }
+}
+
+@no_alloc
+pub fn tracker_exit_reason(tracker: ShutdownTracker) -> ExitReason {
+    if tracker.timed_out {
+        return .ShutdownTimeout
+    }
+    match tracker.first_signal {
+        1u32 => if tracker.escalated { .InterruptTwice } else { .Interrupt },
+        2u32 => if tracker.escalated { .TerminateTwice } else { .Terminate },
+        4u32 => if tracker.escalated { .ConsoleCloseTwice } else { .ConsoleClose },
+        _ => .Normal,
+    }
+}
+
+test "reload does not request shutdown or escalate" {
+    let t0 = tracker_new()
+    let t1 = tracker_apply_signal(t0, .Reload, false)
+    let t2 = tracker_apply_signal(t1, .Reload, false)
+    assert(t2.reload_count == 2u32)
+    assert(t2.shutdown_count == 0u32)
+    assert(!t2.escalated)
+    assert(phase_code(t2.phase) == 0u32)
+    assert(reason_code(tracker_exit_reason(t2)) == 0u32)
+}
+
+test "hup as console close maps to exit 129" {
+    let t = tracker_apply_signal(tracker_new(), .Reload, true)
+    assert(t.shutdown_count == 1u32)
+    assert(phase_code(t.phase) == 1u32)
+    let r = tracker_exit_reason(t)
+    assert(reason_code(r) == 4u32)
+    assert(exit_code_for_reason(r, false) == 129i32)
+    assert(exit_code_for_reason(r, true) == 0i32)
+}
+
+test "double sigterm escalates and stays nonzero" {
+    let t1 = tracker_apply_signal(tracker_new(), .Terminate, false)
+    assert(phase_code(t1.phase) == 1u32)
+    assert(!t1.escalated)
+    let t2 = tracker_apply_signal(t1, .Terminate, false)
+    assert(phase_code(t2.phase) == 2u32)
+    assert(t2.escalated)
+    let r = tracker_exit_reason(t2)
+    assert(reason_code(r) == 6u32)
+    assert(exit_code_for_reason(r, true) == 143i32)
+}
+
+test "timeout overrides reason with exit 124" {
+    let t1 = tracker_apply_signal(tracker_new(), .Interrupt, false)
+    let t2 = tracker_mark_timeout(t1)
+    let r = tracker_exit_reason(t2)
+    assert(reason_code(r) == 8u32)
+    assert(exit_code_for_reason(r, true) == 124i32)
+}

@@ -1,0 +1,6 @@
+# Run TLS terminator in same network namespace since shop_web_server binds 127.0.0.1:8080.
+app = "slime_shop"
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"

@@ -396,11 +396,37 @@ pub fn compile_native_with_units(
         )?;
     }
     if uses_cap_process {
+        let lc_dir = tmp.join("lifecycle");
+        fs::create_dir_all(&lc_dir).map_err(|e| {
+            CodegenError::new(format!("failed to create {}: {e}", lc_dir.display()))
+        })?;
         if ["slime_cap_process_read_bytes", "slime_cap_process_write_bytes", "slime_cap_process_flush"]
             .iter()
             .any(|sym| has_sym(sym))
         {
             cap_cflags.push("-DSLIME_BINARY_STDIO".to_owned());
+        }
+        if uses_cap_net {
+            cap_cflags.push("-DSLIME_HAS_NET".to_owned());
+        }
+        stage_c(
+            "lifecycle/slime_lifecycle.h",
+            include_str!("../../../runtime/slime-rt-io/lifecycle/slime_lifecycle.h"),
+        )?;
+        stage_c(
+            "lifecycle/slime_lifecycle.c",
+            include_str!("../../../runtime/slime-rt-io/lifecycle/slime_lifecycle.c"),
+        )?;
+        if has_prefix("slime_cap_process_child_") {
+            cap_cflags.push("-DSLIME_HAS_CHILD_SCOPE".to_owned());
+            stage_c(
+                "lifecycle/slime_child_scope.h",
+                include_str!("../../../runtime/slime-rt-io/lifecycle/slime_child_scope.h"),
+            )?;
+            stage_c(
+                "lifecycle/slime_child_scope.c",
+                include_str!("../../../runtime/slime-rt-io/lifecycle/slime_child_scope.c"),
+            )?;
         }
         stage_c(
             "slime_cap_process.c",

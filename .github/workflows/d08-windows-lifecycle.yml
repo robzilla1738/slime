@@ -1,0 +1,42 @@
+name: D08 Windows lifecycle verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - v0.1.0/work/D08-stop-and-restart-like-a-good-citizen
+    paths:
+      - 'runtime/slime-rt-io/lifecycle/**'
+      - 'runtime/slime-rt-io/slime_cap_process.c'
+      - '.github/workflows/d08-windows-lifecycle.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-lifecycle:
+    name: Windows x86-64 lifecycle & child scope (MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build and run D08 lifecycle & child-scope tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = Join-Path $env:RUNNER_TEMP "d08_win"
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          cl /nologo /O2 /std:c11 /experimental:c11atomics /W3 /WX /Iruntime\slime-rt-io\lifecycle runtime\slime-rt-io\lifecycle\test_d08_lifecycle.c runtime\slime-rt-io\lifecycle\slime_lifecycle.c /Fe"$out\test_d08_lifecycle.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$out\test_d08_lifecycle.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cl /nologo /O2 /std:c11 /experimental:c11atomics /W3 /WX /Iruntime\slime-rt-io\lifecycle runtime\slime-rt-io\lifecycle\test_d08_child_scope.c runtime\slime-rt-io\lifecycle\slime_child_scope.c /Fe"$out\test_d08_child_scope.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$out\test_d08_child_scope.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cl /nologo /O2 /std:c11 /experimental:c11atomics /W3 /c /DSLIME_HAS_CHILD_SCOPE /Iruntime\slime-rt-io runtime\slime-rt-io\slime_cap_process.c /Fo"$out\slime_cap_process.obj"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "PASS d08_windows_lifecycle_all"

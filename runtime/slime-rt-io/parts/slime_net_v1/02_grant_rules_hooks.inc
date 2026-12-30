@@ -73,6 +73,7 @@ typedef struct {
 #define SLIME_NET_TAG_CHAN        0u
 #define SLIME_NET_TAG_LISTENER    1u
 #define SLIME_NET_TAG_STREAM_BASE 2u
+#define SLIME_NET_TAG_SIGWAKE     UINT64_MAX
 
 typedef struct {
     pthread_mutex_t mu;
@@ -111,6 +112,7 @@ struct slime_net_v1 {
     int reactor_fd;
     const void *reactor_chan_ptr;
     int reactor_chan_fd;
+    int reactor_sig_fd;
     uint64_t reactor_listener_handle;
     int reactor_listener_fd;
     size_t reactor_slot_cap;
@@ -358,6 +360,7 @@ static _Atomic(slime_net_cancel_fd_fn) g_cancel_fd_hook = NULL;
 static _Atomic(slime_net_blocking_fn) g_blocking_hook = NULL;
 static _Atomic(slime_net_dns_fn) g_dns_hook = NULL;
 static _Atomic(slime_net_signal_wake_fn) g_signal_wake_hook = NULL;
+static _Atomic int g_signal_wake_fd = -1;
 
 void slime_net_v1_set_wait_hook(slime_net_wait_fn hook) {
     atomic_store_explicit(&g_wait_hook, hook, memory_order_release);
@@ -414,6 +417,20 @@ void slime_net_v1_set_dns_hook(slime_net_dns_fn hook) {
 
 void slime_net_v1_set_signal_wake_hook(slime_net_signal_wake_fn hook) {
     atomic_store_explicit(&g_signal_wake_hook, hook, memory_order_release);
+}
+
+void slime_net_v1_set_signal_wake_fd(int fd) {
+    atomic_store_explicit(&g_signal_wake_fd, fd, memory_order_release);
+}
+
+static void drain_sig_wake_fd(int fd) {
+#if !defined(_WIN32)
+    if (fd < 0) return;
+    unsigned char wb[32];
+    while (read(fd, wb, sizeof(wb)) > 0) {}
+#else
+    (void)fd;
+#endif
 }
 
 static net_slot_t *slot_acquire(
@@ -525,6 +542,7 @@ static int ensure_reactor_locked(slime_net_v1_t *n) {
     if (fd < 0) return -1;
     n->reactor_fd = fd;
     n->reactor_chan_fd = -1;
+    n->reactor_sig_fd = -1;
     n->reactor_listener_fd = -1;
     size_t init_cap = atomic_load_explicit(&n->streams.cap, memory_order_acquire);
     if (init_cap == 0u) init_cap = 1u;

@@ -107,6 +107,7 @@ void slime_net_v1_set_cancel_fd_hook(slime_net_cancel_fd_fn hook);
 void slime_net_v1_set_blocking_hook(slime_net_blocking_fn hook);
 void slime_net_v1_set_dns_hook(slime_net_dns_fn hook);
 void slime_net_v1_set_signal_wake_hook(slime_net_signal_wake_fn hook);
+void slime_net_v1_set_signal_wake_fd(int fd);
 /* Optional cooperative multi-descriptor wait hook used by Net.wait when the
  * shared reactor cannot park the calling task. Return: 0 ready (out_revents
  * filled), -2 timed out/cancelled, -1 error, 1 unhandled (fall back to poll(2)). */

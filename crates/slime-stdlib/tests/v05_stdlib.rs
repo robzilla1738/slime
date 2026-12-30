@@ -24,8 +24,8 @@ fn v05_std_modules_check_clean_and_pass_tests_zero_alloc() {
     for (idx, name) in V05_MODULES.iter().enumerate() {
         let module = get_module(name).unwrap_or_else(|| panic!("missing std module `{name}`"));
         let mut sm = SourceMap::new();
-        let fid = sm.add_file(module.path, module.source);
-        let parsed = parse(fid, module.source);
+        let fid = sm.add_file(module.path, module.source());
+        let parsed = parse(fid, module.source());
         assert!(
             parsed.diagnostics.is_empty(),
             "{} parse diagnostics:\n{}",
@@ -71,7 +71,7 @@ fn v05_std_modules_check_clean_and_pass_tests_zero_alloc() {
         }
 
         let expected = module
-            .source
+            .source()
             .lines()
             .filter(|s| s.trim_start().starts_with("test \""))
             .count();
@@ -79,7 +79,7 @@ fn v05_std_modules_check_clean_and_pass_tests_zero_alloc() {
 
         for width in [PointerWidth::W32, PointerWidth::W64] {
             let mut mir =
-                compile_to_mir_for_target(module.name, module.source, BuildProfile::Dev, width)
+                compile_to_mir_for_target(module.name, module.source(), BuildProfile::Dev, width)
                     .unwrap_or_else(|e| panic!("{} failed to lower on {width:?}: {e:?}", module.path));
             verify_all(&mut mir)
                 .unwrap_or_else(|e| panic!("{} MIR invalid on {width:?}: {e:?}", module.path));
@@ -111,7 +111,7 @@ fn v05_std_modules_check_clean_and_pass_tests_zero_alloc() {
 
 fn assert_unconsumed_linear(module_name: &str, snippet: &str) {
     let base = get_module(module_name).unwrap_or_else(|| panic!("missing `{module_name}`"));
-    let src = format!("{}\n{snippet}\n", base.source);
+    let src = format!("{}\n{snippet}\n", base.source());
     let mut sm = SourceMap::new();
     let fid = sm.add_file(format!("{module_name}_leak.slime"), &src);
     let parsed = parse(fid, &src);

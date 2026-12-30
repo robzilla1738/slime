@@ -181,9 +181,72 @@ impl WorkerQueues {
     }
 }
 
+/// Snapshot of a task's scheduling status for source-level inspection.
+///
+/// `Runnable` covers both queued and currently executing tasks without adding
+/// a shard-lock round-trip to the hot dispatch path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskStatusSnapshot {
+    /// Queued or actively executing on a worker.
+    Runnable,
+    /// Suspended waiting on a channel, lock, timer, or external event.
+    Parked,
+    /// Completed normally.
+    Done,
+    /// Terminated by cooperative cancellation.
+    Cancelled,
+    /// Terminated with a trap.
+    Trapped,
+}
+
+/// Read-only inspection view of a single task registered in a [`TaskPool`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskSnapshot {
+    /// Unique task identifier.
+    pub id: TaskId,
+    /// Owning structured scope identifier.
+    pub scope_id: u64,
+    /// Configured priority lane.
+    pub priority: TaskPriority,
+    /// Current lifecycle state.
+    pub status: TaskStatusSnapshot,
+    /// True once cooperative cancellation has been requested for this task.
+    pub cancelled: bool,
+    /// Retained frame byte size (0 if currently executing on a worker).
+    pub frame_bytes: usize,
+    /// Recorded call-site labels, if available (when parked or completed).
+    pub call_sites: Vec<String>,
+}
+
+/// Read-only inspection view of a structured [`TaskScope`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeSnapshot {
+    /// Unique scope identifier.
+    pub id: u64,
+    /// Parent scope identifier, or `None` for a root scope.
+    pub parent_id: Option<u64>,
+    /// True once cancellation has been requested for this scope or an ancestor.
+    pub cancelled: bool,
+    /// True if this scope's deadline expired.
+    pub timed_out: bool,
+    /// Unfinished direct children still counted against this scope's join.
+    pub remaining: usize,
+    /// Total direct child tasks spawned into this scope.
+    pub task_count: usize,
+    /// Live nested child scope identifiers.
+    pub child_scopes: Vec<u64>,
+    /// Number of direct children that recorded a trap.
+    pub trapped_count: usize,
+}
+
 struct ScopeState {
+    parent_scope: Option<u64>,
+    child_scopes: Vec<u64>,
     remaining: usize,
     cancelled: bool,
+    cancel_flag: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+    deadline_timer: Option<u64>,
     traps: BTreeMap<u64, TaskTrap>,
     tasks: Vec<TaskId>,
 }
@@ -449,14 +512,28 @@ impl PoolShared {
     }
 
     fn cancel_scope(&self, scope_id: u64) {
-        let to_wake = {
+        let mut to_wake = Vec::new();
+        let mut cancel_timers = Vec::new();
+        {
+            // Walk the entire scope subtree iteratively so deep cancellation trees cannot overflow.
             let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(scope) = scopes.get_mut(&scope_id) else {
-                return;
-            };
-            scope.cancelled = true;
-            scope.tasks.clone()
-        };
+            let mut stack = vec![scope_id];
+            while let Some(cur_id) = stack.pop() {
+                let Some(scope) = scopes.get_mut(&cur_id) else {
+                    continue;
+                };
+                scope.cancelled = true;
+                scope.cancel_flag.store(true, Ordering::SeqCst);
+                if let Some(tid) = scope.deadline_timer.take() {
+                    cancel_timers.push(tid);
+                }
+                to_wake.extend(scope.tasks.iter().copied());
+                stack.extend(scope.child_scopes.iter().copied());
+            }
+        }
+        for tid in cancel_timers {
+            self.cancel_timer(tid);
+        }
         let mut ready = Vec::new();
         for id in to_wake {
             let mut tasks = self.task_shard(id).lock().unwrap_or_else(|e| e.into_inner());
@@ -816,14 +893,43 @@ impl TaskPool {
 
     /// Allocate a fresh structured [`TaskScope`] bound to this pool.
     pub fn scope(&self) -> TaskScope {
-        let id = self.shared.next_scope_id.fetch_add(1, Ordering::Relaxed);
+        Self::create_scope(&self.shared, None)
+    }
+
+    /// Allocate a fresh root [`TaskScope`] configured with an absolute monotonic deadline.
+    pub fn scope_with_deadline(&self, deadline_ns: u64) -> TaskScope {
+        let scope = self.scope();
+        scope.set_deadline(deadline_ns);
+        scope
+    }
+
+    fn create_scope(shared: &Arc<PoolShared>, parent_scope: Option<u64>) -> TaskScope {
+        let id = shared.next_scope_id.fetch_add(1, Ordering::Relaxed);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
         {
-            let mut scopes = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut scopes = shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
+            let inherited_cancel = parent_scope
+                .and_then(|pid| scopes.get(&pid).map(|p| p.cancelled))
+                .unwrap_or(false);
+            if inherited_cancel {
+                cancel_flag.store(true, Ordering::SeqCst);
+            }
+            if let Some(pid) = parent_scope {
+                if let Some(parent) = scopes.get_mut(&pid) {
+                    parent.child_scopes.push(id);
+                }
+            }
             scopes.insert(
                 id,
                 ScopeState {
+                    parent_scope,
+                    child_scopes: Vec::new(),
                     remaining: 0,
-                    cancelled: false,
+                    cancelled: inherited_cancel,
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    timed_out: Arc::clone(&timed_out),
+                    deadline_timer: None,
                     traps: BTreeMap::new(),
                     tasks: Vec::new(),
                 },
@@ -831,9 +937,76 @@ impl TaskPool {
         }
         TaskScope {
             id,
-            shared: Arc::clone(&self.shared),
+            shared: Arc::clone(shared),
+            cancel_flag,
+            timed_out,
             joined: false,
         }
+    }
+
+    /// Snapshot all tasks currently registered across every scope in this pool.
+    pub fn inspect_tasks(&self) -> Vec<TaskSnapshot> {
+        let mut out = Vec::new();
+        for shard in &self.shared.tasks {
+            let tasks = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (&id, entry) in tasks.iter() {
+                let status = match entry.status {
+                    TaskStatus::Ready => TaskStatusSnapshot::Runnable,
+                    TaskStatus::Parked => TaskStatusSnapshot::Parked,
+                    TaskStatus::Done => TaskStatusSnapshot::Done,
+                    TaskStatus::Cancelled => TaskStatusSnapshot::Cancelled,
+                    TaskStatus::Trapped => TaskStatusSnapshot::Trapped,
+                };
+                let (frame_bytes, call_sites) = match entry.frame.as_ref() {
+                    Some(f) => (f.bytes.len(), f.call_sites().to_vec()),
+                    None => (0, Vec::new()),
+                };
+                out.push(TaskSnapshot {
+                    id: TaskId(id),
+                    scope_id: entry.scope_id,
+                    priority: entry.priority,
+                    status,
+                    cancelled: entry.cancel_flag.load(Ordering::Acquire),
+                    frame_bytes,
+                    call_sites,
+                });
+            }
+        }
+        out.sort_by_key(|t| t.id.0);
+        out
+    }
+
+    /// Snapshot a single live scope by ID.
+    pub fn inspect_scope(&self, scope_id: u64) -> Option<ScopeSnapshot> {
+        let scopes = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        scopes.get(&scope_id).map(|s| ScopeSnapshot {
+            id: scope_id,
+            parent_id: s.parent_scope,
+            cancelled: s.cancelled,
+            timed_out: s.timed_out.load(Ordering::Acquire),
+            remaining: s.remaining,
+            task_count: s.tasks.len(),
+            child_scopes: s.child_scopes.clone(),
+            trapped_count: s.traps.len(),
+        })
+    }
+
+    /// Snapshot all live scopes in ascending scope ID order.
+    pub fn inspect_scopes(&self) -> Vec<ScopeSnapshot> {
+        let scopes = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        scopes
+            .iter()
+            .map(|(&id, s)| ScopeSnapshot {
+                id,
+                parent_id: s.parent_scope,
+                cancelled: s.cancelled,
+                timed_out: s.timed_out.load(Ordering::Acquire),
+                remaining: s.remaining,
+                task_count: s.tasks.len(),
+                child_scopes: s.child_scopes.clone(),
+                trapped_count: s.traps.len(),
+            })
+            .collect()
     }
 
     /// Check the wait-for graph for deadlock cycles.
@@ -961,10 +1134,136 @@ impl Drop for TaskPool {
 pub struct TaskScope {
     id: u64,
     shared: Arc<PoolShared>,
+    cancel_flag: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
     joined: bool,
 }
 
 impl TaskScope {
+    /// Unique identifier for this structured scope.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Create a nested child scope whose cancellation is linked to this scope.
+    ///
+    /// Cancelling this scope immediately propagates to every descendant scope
+    /// and task before the enclosing join completes.
+    pub fn child_scope(&self) -> TaskScope {
+        TaskPool::create_scope(&self.shared, Some(self.id))
+    }
+
+    /// Shared lock-free cancellation token toggled when this scope or any ancestor cancels.
+    pub fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+
+    /// True once this scope or an ancestor has requested cancellation.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Acquire)
+    }
+
+    /// True once this scope's configured deadline expired.
+    pub fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Acquire)
+    }
+
+    /// Attach or replace an absolute monotonic deadline that cancels this scope subtree on expiry.
+    ///
+    /// In `Deterministic` / `Seeded` modes, the deadline fires when `fire_expired_timers(now_ns)`
+    /// reaches `deadline_ns` (never sleeps or reads wall clock implicitly).
+    pub fn set_deadline(&self, deadline_ns: u64) {
+        if !self.shared.deterministic && deadline_ns <= monotonic_now_ns() {
+            self.timed_out.store(true, Ordering::SeqCst);
+            self.shared.cancel_scope(self.id);
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let timed_out = Arc::clone(&self.timed_out);
+        let id = self.id;
+        let timer_id = self.shared.register_timer(
+            deadline_ns,
+            Timer::Callback(Arc::new(move |_| {
+                timed_out.store(true, Ordering::SeqCst);
+                shared.cancel_scope(id);
+            })),
+        );
+        let mut stale = None;
+        let mut cancel_now = false;
+        {
+            let mut scopes = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(scope) = scopes.get_mut(&self.id) {
+                if scope.cancelled {
+                    cancel_now = true;
+                } else {
+                    stale = scope.deadline_timer.replace(timer_id);
+                }
+            } else {
+                cancel_now = true;
+            }
+        }
+        if cancel_now {
+            self.shared.cancel_timer(timer_id);
+        }
+        if let Some(old) = stale {
+            self.shared.cancel_timer(old);
+        }
+    }
+
+    /// Snapshot this scope's current task counts, children, and cancellation state.
+    pub fn snapshot(&self) -> ScopeSnapshot {
+        let scopes = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        scopes
+            .get(&self.id)
+            .map(|s| ScopeSnapshot {
+                id: self.id,
+                parent_id: s.parent_scope,
+                cancelled: s.cancelled,
+                timed_out: s.timed_out.load(Ordering::Acquire),
+                remaining: s.remaining,
+                task_count: s.tasks.len(),
+                child_scopes: s.child_scopes.clone(),
+                trapped_count: s.traps.len(),
+            })
+            .unwrap_or(ScopeSnapshot {
+                id: self.id,
+                parent_id: None,
+                cancelled: self.is_cancelled(),
+                timed_out: self.timed_out(),
+                remaining: 0,
+                task_count: 0,
+                child_scopes: Vec::new(),
+                trapped_count: 0,
+            })
+    }
+
+    /// Access this scope's pool context for constructing channels, locks, or timers.
+    pub fn ctx(&self) -> TaskCtx {
+        TaskCtx {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Expose the pool wake callback for channel construction inside composed helpers.
+    pub(crate) fn wake_callback(&self) -> WakeFn {
+        let shared = Arc::clone(&self.shared);
+        Arc::new(move |id| shared.enqueue_wake(id))
+    }
+
+    /// True if this scope belongs to a single-thread deterministic/seeded pool.
+    pub(crate) fn is_deterministic(&self) -> bool {
+        self.shared.deterministic
+    }
+
+    /// Drive one ready task in deterministic mode (used by bounded composition helpers).
+    pub(crate) fn step_one_deterministic(&self) -> bool {
+        if let Some(task) = self.shared.pop_task(0) {
+            self.shared.run_one(task, 0)
+        } else {
+            false
+        }
+    }
+
     /// Allocate a fresh [`TaskId`] and spawn a resumable task inside this scope at `Normal` priority.
     pub fn spawn(
         &self,
@@ -1184,6 +1483,7 @@ impl TaskScope {
         };
         match trap {
             Some(t) => Err(TaskError::Trapped(t)),
+            None if self.timed_out.load(Ordering::Acquire) => Err(TaskError::TimedOut),
             None => Ok(()),
         }
     }
@@ -1198,8 +1498,21 @@ impl Drop for TaskScope {
             let _ = self.join_all();
         }
         // with_frame remains valid until the scope handle is dropped.
-        // Release the scope lock before taking any task shard locks.
-        let scope = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        // Release the scope lock before taking any task shard or timer locks.
+        let (scope, deadline_timer) = {
+            let mut scopes = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = scopes.remove(&self.id);
+            let timer = removed.as_ref().and_then(|s| s.deadline_timer);
+            if let Some(parent_id) = removed.as_ref().and_then(|s| s.parent_scope) {
+                if let Some(parent) = scopes.get_mut(&parent_id) {
+                    parent.child_scopes.retain(|&cid| cid != self.id);
+                }
+            }
+            (removed, timer)
+        };
+        if let Some(tid) = deadline_timer {
+            self.shared.cancel_timer(tid);
+        }
         if let Some(scope) = scope {
             let mut freed_bytes = 0usize;
             for id in scope.tasks {

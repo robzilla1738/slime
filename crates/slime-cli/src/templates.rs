@@ -63,34 +63,32 @@ impl ProjectTemplate {
 
     /// Extra scaffold files (`(relative_path, contents)`) including shared sample input files.
     pub fn extra_files(self, name: &str) -> Vec<(&'static str, String)> {
+        use crate::runtime_helper::{embeds, gunzip_str};
         match self {
             Self::App => vec![(
                 "inputs/sample.json",
-                include_str!("../../../onboarding/starters/app/inputs/sample.json").to_owned(),
+                gunzip_str(embeds::STARTER_APP_SAMPLE_JSON_GZ),
             )],
             Self::Game => vec![(
                 "inputs/scene.json",
-                include_str!("../../../onboarding/starters/game/inputs/scene.json").to_owned(),
+                gunzip_str(embeds::STARTER_GAME_SCENE_JSON_GZ),
             )],
             Self::Lib => vec![(
                 "inputs/vectors.json",
-                include_str!("../../../onboarding/starters/lib/inputs/vectors.json").to_owned(),
+                gunzip_str(embeds::STARTER_LIB_VECTORS_JSON_GZ),
             )],
             Self::Service => vec![
                 (
                     "record.toml",
-                    include_str!("../../../onboarding/starters/service/record.toml")
-                        .replace("{name}", name),
+                    gunzip_str(embeds::STARTER_SVC_RECORD_TOML_GZ).replace("{name}", name),
                 ),
                 (
                     "order.contract",
-                    include_str!("../../../onboarding/starters/service/order.contract")
-                        .replace("{name}", name),
+                    gunzip_str(embeds::STARTER_SVC_CONTRACT_GZ).replace("{name}", name),
                 ),
                 (
                     "inputs/orders.json",
-                    include_str!("../../../onboarding/starters/service/inputs/orders.json")
-                        .to_owned(),
+                    gunzip_str(embeds::STARTER_SVC_ORDERS_JSON_GZ),
                 ),
             ],
         }
@@ -103,11 +101,12 @@ impl ProjectTemplate {
 
     /// Generate starter `.slime` source guaranteed to pass `slime check` and `slime test`.
     pub fn source(self, name: &str) -> String {
+        use crate::runtime_helper::{embeds, gunzip_str};
         let raw = match self {
-            Self::App => include_str!("../../../onboarding/starters/app/main.slime"),
-            Self::Game => include_str!("../../../onboarding/starters/game/main.slime"),
-            Self::Service => include_str!("../../../onboarding/starters/service/src/main.slime"),
-            Self::Lib => include_str!("../../../onboarding/starters/lib/lib.slime"),
+            Self::App => gunzip_str(embeds::STARTER_APP_MAIN_GZ),
+            Self::Game => gunzip_str(embeds::STARTER_GAME_MAIN_GZ),
+            Self::Service => gunzip_str(embeds::STARTER_SVC_MAIN_GZ),
+            Self::Lib => gunzip_str(embeds::STARTER_LIB_MAIN_GZ),
         };
         raw.replace("{name}", name)
     }

@@ -11,8 +11,8 @@ use slime_syntax::{parse_with_edition, Edition};
 fn every_std_module_compiles_under_its_own_edition() {
     for (index, module) in ALL_MODULES.iter().enumerate() {
         let mut sources = SourceMap::new();
-        let file = sources.add_file(module.path, module.source);
-        let parsed = parse_with_edition(file, module.source, module.edition);
+        let file = sources.add_file(module.path, module.source());
+        let parsed = parse_with_edition(file, module.source(), module.edition);
         assert!(
             parsed.diagnostics.is_empty(),
             "{} failed to parse under its own edition {}:\n{}",
