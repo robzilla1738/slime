@@ -1,0 +1,671 @@
+//! Named memory orderings and checked atomic wrappers (`std/atomic`).
+//! `Ordering` discriminants match `SlimeMemOrder` in
+//! `runtime/slime-rt-c/slime_primitives.h` (`0..=4`) verbatim so Slime code
+//! and C11 trusted primitives agree on every ordering code and legality check.
+//! Runtime note: Slime's current built-in `AtomicU64` and `AtomicBool`
+//! intrinsics execute as `SeqCst` across VM, Cranelift, and LLVM
+//! (`docs/v0.0.10-runtime.md`). `SeqCst` is a sound strengthening of every
+//! weaker ordering; `std/atomic` validates every ordering contract at the API
+//! boundary and exposes `order_code` for C11 lowering. Weak hardware/C11
+//! reorderings are exhaustively checked by `slime_replay::weakmem`.
+//! Ownership note: wrappers are move-only (`E0407`) and rejected inside
+//! `Shared<T>` (`E0330`). On the current compiler, `tasks { spawn { ... } }`
+//! borrows raw `AtomicU64`/`AtomicBool` handles directly rather than wrapper
+//! structs.
+
+/// Named atomic memory ordering matching C11 / `SlimeMemOrder`.
+@copy
+pub enum Ordering {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+}
+
+/// Error returned when an atomic operation receives an illegal ordering.
+@copy
+pub enum OrderError {
+    InvalidLoadOrder,
+    InvalidStoreOrder,
+    InvalidFenceOrder,
+    InvalidCasFailureOrder,
+    CasFailureStrongerThanSuccess,
+}
+
+/// Result of an atomic compare-and-exchange operation.
+@copy
+pub struct CasOutcome {
+    pub succeeded: bool,
+    pub previous: u64,
+}
+
+/// Result of a 32-bit atomic compare-and-exchange operation.
+@copy
+pub struct CasOutcomeU32 {
+    pub succeeded: bool,
+    pub previous: u32,
+}
+
+/// Result of a signed 64-bit atomic compare-and-exchange operation.
+@copy
+pub struct CasOutcomeI64 {
+    pub succeeded: bool,
+    pub previous: i64,
+}
+
+/// Move-only `u64` atomic cell enforcing named memory-order legality.
+pub struct OrderedU64 {
+    cell: AtomicU64,
+}
+
+/// Move-only `u32` atomic cell enforcing named memory-order legality and 32-bit wrap.
+pub struct OrderedU32 {
+    cell: AtomicU64,
+}
+
+/// Move-only `i64` atomic cell using exact two's-complement bit representation.
+pub struct OrderedI64 {
+    cell: AtomicU64,
+}
+
+/// Move-only `bool` atomic flag enforcing named memory-order legality.
+pub struct OrderedBool {
+    cell: AtomicBool,
+}
+
+/// Numeric code matching `SlimeMemOrder` (`0..=4`).
+@no_alloc
+pub fn order_code(order: Ordering) -> u32 {
+    match order {
+        .Relaxed => 0u32,
+        .Acquire => 1u32,
+        .Release => 2u32,
+        .AcqRel => 3u32,
+        .SeqCst => 4u32,
+    }
+}
+
+/// Decodes a `SlimeMemOrder` integer code back into a named `Ordering`.
+@no_alloc
+pub fn order_from_code(code: u32) -> Option<Ordering> {
+    if code == 0u32 {
+        return Some(.Relaxed)
+    }
+    if code == 1u32 {
+        return Some(.Acquire)
+    }
+    if code == 2u32 {
+        return Some(.Release)
+    }
+    if code == 3u32 {
+        return Some(.AcqRel)
+    }
+    if code == 4u32 {
+        return Some(.SeqCst)
+    }
+    None
+}
+
+/// Canonical lowercase ordering name.
+@no_alloc
+pub fn order_name(order: Ordering) -> str {
+    match order {
+        .Relaxed => "relaxed",
+        .Acquire => "acquire",
+        .Release => "release",
+        .AcqRel => "acq_rel",
+        .SeqCst => "seq_cst",
+    }
+}
+
+/// Ordering lattice rank matching `slime_prim_order_rank` (Acquire and Release are incomparable).
+@no_alloc
+pub fn order_rank(order: Ordering) -> u32 {
+    match order {
+        .Relaxed => 0u32,
+        .Acquire => 1u32,
+        .Release => 1u32,
+        .AcqRel => 2u32,
+        .SeqCst => 3u32,
+    }
+}
+
+/// Returns `true` for orderings with acquire semantics (`Acquire`, `AcqRel`, `SeqCst`).
+@no_alloc
+pub fn order_is_acquire(order: Ordering) -> bool {
+    match order {
+        .Acquire | .AcqRel | .SeqCst => true,
+        .Relaxed | .Release => false,
+    }
+}
+
+/// Returns `true` for orderings with release semantics (`Release`, `AcqRel`, `SeqCst`).
+@no_alloc
+pub fn order_is_release(order: Ordering) -> bool {
+    match order {
+        .Release | .AcqRel | .SeqCst => true,
+        .Relaxed | .Acquire => false,
+    }
+}
+
+/// Returns `true` only for `SeqCst`.
+@no_alloc
+pub fn order_is_seq_cst(order: Ordering) -> bool {
+    match order {
+        .SeqCst => true,
+        .Relaxed | .Acquire | .Release | .AcqRel => false,
+    }
+}
+
+/// Least upper bound in the C11 ordering lattice (`Acquire ⊔ Release = AcqRel`).
+@no_alloc
+pub fn order_join(a: Ordering, b: Ordering) -> Ordering {
+    if order_is_seq_cst(a) || order_is_seq_cst(b) {
+        return .SeqCst
+    }
+    let acq = order_is_acquire(a) || order_is_acquire(b)
+    let rel = order_is_release(a) || order_is_release(b)
+    if acq && rel {
+        return .AcqRel
+    }
+    if acq {
+        return .Acquire
+    }
+    if rel {
+        return .Release
+    }
+    .Relaxed
+}
+
+/// Strongest valid CAS failure ordering no stronger than `success`.
+@no_alloc
+pub fn cas_failure_order(success: Ordering) -> Ordering {
+    match success {
+        .Relaxed => .Relaxed,
+        .Release => .Relaxed,
+        .Acquire => .Acquire,
+        .AcqRel => .Acquire,
+        .SeqCst => .SeqCst,
+    }
+}
+
+@no_alloc
+pub fn is_valid_load_order(order: Ordering) -> bool {
+    match order {
+        .Relaxed | .Acquire | .SeqCst => true,
+        .Release | .AcqRel => false,
+    }
+}
+
+@no_alloc
+pub fn is_valid_store_order(order: Ordering) -> bool {
+    match order {
+        .Relaxed | .Release | .SeqCst => true,
+        .Acquire | .AcqRel => false,
+    }
+}
+
+@no_alloc
+pub fn is_valid_rmw_order(order: Ordering) -> bool {
+    let _ = order
+    true
+}
+
+/// Rejects `Relaxed` fences to match Rust `std::sync::atomic::fence`.
+/// Note: L13's `slime_prim_atomic_thread_fence` follows C11 `valid_rmw` where `Relaxed` is a no-op.
+@no_alloc
+pub fn is_valid_fence_order(order: Ordering) -> bool {
+    match order {
+        .Acquire | .Release | .AcqRel | .SeqCst => true,
+        .Relaxed => false,
+    }
+}
+
+@no_alloc
+pub fn validate_load_order(order: Ordering) -> Result<Ordering, OrderError> {
+    if is_valid_load_order(order) {
+        return Ok(order)
+    }
+    Err(.InvalidLoadOrder)
+}
+
+@no_alloc
+pub fn validate_store_order(order: Ordering) -> Result<Ordering, OrderError> {
+    if is_valid_store_order(order) {
+        return Ok(order)
+    }
+    Err(.InvalidStoreOrder)
+}
+
+@no_alloc
+pub fn validate_rmw_order(order: Ordering) -> Result<Ordering, OrderError> {
+    let _ = is_valid_rmw_order(order)
+    Ok(order)
+}
+
+@no_alloc
+pub fn validate_fence_order(order: Ordering) -> Result<Ordering, OrderError> {
+    if is_valid_fence_order(order) {
+        return Ok(order)
+    }
+    Err(.InvalidFenceOrder)
+}
+
+/// Validates a compare-exchange `(success, failure)` pair per C11 §7.17.7.4 and L13.
+@no_alloc
+pub fn validate_cas_order(success: Ordering, failure: Ordering) -> Result<Ordering, OrderError> {
+    if !is_valid_load_order(failure) {
+        return Err(.InvalidCasFailureOrder)
+    }
+    match (success, failure) {
+        (.Release, .Acquire) => return Err(.CasFailureStrongerThanSuccess),
+        _ => {},
+    }
+    if order_rank(failure) > order_rank(success) {
+        return Err(.CasFailureStrongerThanSuccess)
+    }
+    Ok(success)
+}
+
+/// Validates a memory fence ordering.
+/// Current Slime backends execute atomics as `SeqCst`, which already satisfies every fence.
+@no_alloc
+pub fn atomic_fence(order: Ordering) -> Result<(), OrderError> {
+    let _ = validate_fence_order(order)?
+    Ok(())
+}
+
+@no_alloc
+fn bits_i64_to_u64(v: i64) -> u64 {
+    if v < 0i64 {
+        0u64.wrapping_sub(0i64.wrapping_sub(v.wrapping_add(1i64)).to_u64().wrapping_add(1u64))
+    } else {
+        v.to_u64()
+    }
+}
+
+@no_alloc
+fn bits_u64_to_i64(bits: u64) -> i64 {
+    if bits >= 9223372036854775808u64 {
+        let mag = 0u64.wrapping_sub(bits)
+        0i64.wrapping_sub(mag.wrapping_sub(1u64).to_i64()).wrapping_sub(1i64)
+    } else {
+        bits.to_i64()
+    }
+}
+
+// ----- OrderedU64 -----
+pub fn new_u64(initial: u64) -> OrderedU64 {
+    OrderedU64 { cell: AtomicU64.new(initial) }
+}
+
+@no_alloc
+pub fn load_u64(a: OrderedU64, order: Ordering) -> Result<u64, OrderError> {
+    let _ = validate_load_order(order)?
+    Ok(a.cell.load())
+}
+
+@no_alloc
+pub fn store_u64(a: OrderedU64, value: u64, order: Ordering) -> Result<(), OrderError> {
+    let _ = validate_store_order(order)?
+    a.cell.store(value)
+    Ok(())
+}
+
+@no_alloc
+pub fn fetch_add_u64(a: OrderedU64, delta: u64, order: Ordering) -> Result<u64, OrderError> {
+    let _ = validate_rmw_order(order)?
+    Ok(a.cell.fetch_add(delta))
+}
+
+@no_alloc
+pub fn compare_exchange_u64(a: OrderedU64, expected: u64, desired: u64, success: Ordering, failure: Ordering) -> Result<CasOutcome, OrderError> {
+    let _ = validate_cas_order(success, failure)?
+    let prev = a.cell.compare_exchange(expected, desired)
+    Ok(CasOutcome { succeeded: prev == expected, previous: prev })
+}
+
+@no_alloc
+pub fn compare_exchange_auto_u64(a: OrderedU64, expected: u64, desired: u64, success: Ordering) -> Result<CasOutcome, OrderError> {
+    compare_exchange_u64(a, expected, desired, success, cas_failure_order(success))
+}
+
+@no_alloc
+pub fn swap_u64(a: OrderedU64, value: u64, order: Ordering) -> Result<u64, OrderError> {
+    let _ = validate_rmw_order(order)?
+    let mut cur = a.cell.load()
+    loop {
+        let prev = a.cell.compare_exchange(cur, value)
+        if prev == cur {
+            return Ok(prev)
+        }
+        cur = prev
+    }
+}
+
+@no_alloc
+pub fn fetch_sub_u64(a: OrderedU64, delta: u64, order: Ordering) -> Result<u64, OrderError> {
+    let _ = validate_rmw_order(order)?
+    Ok(a.cell.fetch_add(0u64.wrapping_sub(delta)))
+}
+
+@no_alloc
+pub fn fetch_and_u64(a: OrderedU64, mask: u64, order: Ordering) -> Result<u64, OrderError> {
+    let _ = validate_rmw_order(order)?
+    let mut cur = a.cell.load()
+    loop {
+        let next = cur & mask
+        let prev = a.cell.compare_exchange(cur, next)
+        if prev == cur {
+            return Ok(prev)
+        }
+        cur = prev
+    }
+}
+
+@no_alloc
+pub fn fetch_or_u64(a: OrderedU64, mask: u64, order: Ordering) -> Result<u64, OrderError> {
+    let _ = validate_rmw_order(order)?
+    let mut cur = a.cell.load()
+    loop {
+        let next = cur | mask
+        let prev = a.cell.compare_exchange(cur, next)
+        if prev == cur {
+            return Ok(prev)
+        }
+        cur = prev
+    }
+}
+
+@no_alloc
+pub fn fetch_xor_u64(a: OrderedU64, mask: u64, order: Ordering) -> Result<u64, OrderError> {
+    let _ = validate_rmw_order(order)?
+    let mut cur = a.cell.load()
+    loop {
+        let next = cur ^ mask
+        let prev = a.cell.compare_exchange(cur, next)
+        if prev == cur {
+            return Ok(prev)
+        }
+        cur = prev
+    }
+}
+
+@no_alloc
+pub fn fetch_max_u64(a: OrderedU64, value: u64, order: Ordering) -> Result<u64, OrderError> {
+    let _ = validate_rmw_order(order)?
+    let mut cur = a.cell.load()
+    loop {
+        let next = if value > cur {
+            value
+        } else {
+            cur
+        }
+        let prev = a.cell.compare_exchange(cur, next)
+        if prev == cur {
+            return Ok(prev)
+        }
+        cur = prev
+    }
+}
+
+@no_alloc
+pub fn fetch_min_u64(a: OrderedU64, value: u64, order: Ordering) -> Result<u64, OrderError> {
+    let _ = validate_rmw_order(order)?
+    let mut cur = a.cell.load()
+    loop {
+        let next = if value < cur {
+            value
+        } else {
+            cur
+        }
+        let prev = a.cell.compare_exchange(cur, next)
+        if prev == cur {
+            return Ok(prev)
+        }
+        cur = prev
+    }
+}
+
+// ----- OrderedU32 -----
+pub fn new_u32(initial: u32) -> OrderedU32 {
+    OrderedU32 { cell: AtomicU64.new(initial.to_u64()) }
+}
+
+@no_alloc
+pub fn load_u32(a: OrderedU32, order: Ordering) -> Result<u32, OrderError> {
+    let _ = validate_load_order(order)?
+    Ok((a.cell.load() & 4294967295u64).to_u32())
+}
+
+@no_alloc
+pub fn store_u32(a: OrderedU32, value: u32, order: Ordering) -> Result<(), OrderError> {
+    let _ = validate_store_order(order)?
+    a.cell.store(value.to_u64())
+    Ok(())
+}
+
+@no_alloc
+pub fn fetch_add_u32(a: OrderedU32, delta: u32, order: Ordering) -> Result<u32, OrderError> {
+    let _ = validate_rmw_order(order)?
+    let mut cur = a.cell.load()
+    loop {
+        let old32 = (cur & 4294967295u64).to_u32()
+        let next32 = old32.wrapping_add(delta)
+        let prev = a.cell.compare_exchange(cur, next32.to_u64())
+        if prev == cur {
+            return Ok(old32)
+        }
+        cur = prev
+    }
+}
+
+@no_alloc
+pub fn fetch_sub_u32(a: OrderedU32, delta: u32, order: Ordering) -> Result<u32, OrderError> {
+    let _ = validate_rmw_order(order)?
+    let mut cur = a.cell.load()
+    loop {
+        let old32 = (cur & 4294967295u64).to_u32()
+        let next32 = old32.wrapping_sub(delta)
+        let prev = a.cell.compare_exchange(cur, next32.to_u64())
+        if prev == cur {
+            return Ok(old32)
+        }
+        cur = prev
+    }
+}
+
+@no_alloc
+pub fn compare_exchange_u32(a: OrderedU32, expected: u32, desired: u32, success: Ordering, failure: Ordering) -> Result<CasOutcomeU32, OrderError> {
+    let _ = validate_cas_order(success, failure)?
+    let exp64 = expected.to_u64()
+    let prev = a.cell.compare_exchange(exp64, desired.to_u64())
+    Ok(CasOutcomeU32 { succeeded: prev == exp64, previous: (prev & 4294967295u64).to_u32() })
+}
+
+// ----- OrderedI64 -----
+pub fn new_i64(initial: i64) -> OrderedI64 {
+    OrderedI64 { cell: AtomicU64.new(bits_i64_to_u64(initial)) }
+}
+
+@no_alloc
+pub fn load_i64(a: OrderedI64, order: Ordering) -> Result<i64, OrderError> {
+    let _ = validate_load_order(order)?
+    Ok(bits_u64_to_i64(a.cell.load()))
+}
+
+@no_alloc
+pub fn store_i64(a: OrderedI64, value: i64, order: Ordering) -> Result<(), OrderError> {
+    let _ = validate_store_order(order)?
+    a.cell.store(bits_i64_to_u64(value))
+    Ok(())
+}
+
+@no_alloc
+pub fn fetch_add_i64(a: OrderedI64, delta: i64, order: Ordering) -> Result<i64, OrderError> {
+    let _ = validate_rmw_order(order)?
+    Ok(bits_u64_to_i64(a.cell.fetch_add(bits_i64_to_u64(delta))))
+}
+
+@no_alloc
+pub fn fetch_sub_i64(a: OrderedI64, delta: i64, order: Ordering) -> Result<i64, OrderError> {
+    let _ = validate_rmw_order(order)?
+    let neg = 0u64.wrapping_sub(bits_i64_to_u64(delta))
+    Ok(bits_u64_to_i64(a.cell.fetch_add(neg)))
+}
+
+@no_alloc
+pub fn compare_exchange_i64(a: OrderedI64, expected: i64, desired: i64, success: Ordering, failure: Ordering) -> Result<CasOutcomeI64, OrderError> {
+    let _ = validate_cas_order(success, failure)?
+    let exp_bits = bits_i64_to_u64(expected)
+    let prev_bits = a.cell.compare_exchange(exp_bits, bits_i64_to_u64(desired))
+    Ok(CasOutcomeI64 { succeeded: prev_bits == exp_bits, previous: bits_u64_to_i64(prev_bits) })
+}
+
+// ----- OrderedBool -----
+pub fn new_bool(initial: bool) -> OrderedBool {
+    OrderedBool { cell: AtomicBool.new(initial) }
+}
+
+@no_alloc
+pub fn load_bool(a: OrderedBool, order: Ordering) -> Result<bool, OrderError> {
+    let _ = validate_load_order(order)?
+    Ok(a.cell.load())
+}
+
+@no_alloc
+pub fn store_bool(a: OrderedBool, value: bool, order: Ordering) -> Result<(), OrderError> {
+    let _ = validate_store_order(order)?
+    a.cell.store(value)
+    Ok(())
+}
+
+@no_alloc
+pub fn swap_bool(a: OrderedBool, value: bool, order: Ordering) -> Result<bool, OrderError> {
+    let _ = validate_rmw_order(order)?
+    Ok(a.cell.swap(value))
+}
+
+/// Attempts a false-to-true flag transition using an acquire ordering
+/// (`Acquire`, `AcqRel`, or `SeqCst`).
+@no_alloc
+pub fn try_acquire_flag(a: OrderedBool, order: Ordering) -> Result<bool, OrderError> {
+    if !order_is_acquire(order) {
+        return Err(.InvalidLoadOrder)
+    }
+    Ok(!a.cell.swap(true))
+}
+
+/// Releases a flag back to `false` using a valid store ordering.
+@no_alloc
+pub fn release_flag(a: OrderedBool, order: Ordering) -> Result<(), OrderError> {
+    store_bool(a, false, order)
+}
+
+test "ordering codes and lattice match SlimeMemOrder" {
+    assert order_code(.Relaxed) == 0u32
+    assert order_code(.Acquire) == 1u32
+    assert order_code(.Release) == 2u32
+    assert order_code(.AcqRel) == 3u32
+    assert order_code(.SeqCst) == 4u32
+    assert order_from_code(0u32) == Some(.Relaxed)
+    assert order_from_code(1u32) == Some(.Acquire)
+    assert order_from_code(2u32) == Some(.Release)
+    assert order_from_code(3u32) == Some(.AcqRel)
+    assert order_from_code(4u32) == Some(.SeqCst)
+    assert order_from_code(5u32) == None
+    assert order_join(.Acquire, .Release) == .AcqRel
+    assert order_join(.Relaxed, .Release) == .Release
+    assert order_join(.AcqRel, .SeqCst) == .SeqCst
+    assert order_name(.AcqRel) == "acq_rel"
+    assert cas_failure_order(.Release) == .Relaxed
+    assert cas_failure_order(.AcqRel) == .Acquire
+    assert cas_failure_order(.SeqCst) == .SeqCst
+}
+
+test "full C11 ordering validation matrix rejects illegal orderings" {
+    assert validate_load_order(.Relaxed).is_ok()
+    assert validate_load_order(.Acquire).is_ok()
+    assert validate_load_order(.SeqCst).is_ok()
+    assert validate_load_order(.Release) == Err(.InvalidLoadOrder)
+    assert validate_load_order(.AcqRel) == Err(.InvalidLoadOrder)
+    assert validate_store_order(.Relaxed).is_ok()
+    assert validate_store_order(.Release).is_ok()
+    assert validate_store_order(.SeqCst).is_ok()
+    assert validate_store_order(.Acquire) == Err(.InvalidStoreOrder)
+    assert validate_store_order(.AcqRel) == Err(.InvalidStoreOrder)
+    assert atomic_fence(.Relaxed) == Err(.InvalidFenceOrder)
+    assert atomic_fence(.Acquire).is_ok()
+    assert atomic_fence(.Release).is_ok()
+    assert atomic_fence(.AcqRel).is_ok()
+    assert atomic_fence(.SeqCst).is_ok()
+    assert validate_cas_order(.Relaxed, .Relaxed).is_ok()
+    assert validate_cas_order(.Relaxed, .Acquire) == Err(.CasFailureStrongerThanSuccess)
+    assert validate_cas_order(.Relaxed, .SeqCst) == Err(.CasFailureStrongerThanSuccess)
+    assert validate_cas_order(.Release, .Relaxed).is_ok()
+    assert validate_cas_order(.Release, .Acquire) == Err(.CasFailureStrongerThanSuccess)
+    assert validate_cas_order(.Acquire, .Acquire).is_ok()
+    assert validate_cas_order(.Acquire, .SeqCst) == Err(.CasFailureStrongerThanSuccess)
+    assert validate_cas_order(.AcqRel, .Acquire).is_ok()
+    assert validate_cas_order(.AcqRel, .Release) == Err(.InvalidCasFailureOrder)
+    assert validate_cas_order(.AcqRel, .AcqRel) == Err(.InvalidCasFailureOrder)
+    assert validate_cas_order(.AcqRel, .SeqCst) == Err(.CasFailureStrongerThanSuccess)
+    assert validate_cas_order(.SeqCst, .Acquire).is_ok()
+    assert validate_cas_order(.SeqCst, .SeqCst).is_ok()
+    assert validate_cas_order(.SeqCst, .Release) == Err(.InvalidCasFailureOrder)
+}
+
+test "OrderedU64 operations validate orderings and preserve exact values" {
+    let a = new_u64(10u64)
+    assert load_u64(a, .Release) == Err(.InvalidLoadOrder)
+    assert store_u64(a, 1u64, .Acquire) == Err(.InvalidStoreOrder)
+    assert compare_exchange_u64(a, 10u64, 20u64, .Release, .Acquire) == Err(.CasFailureStrongerThanSuccess)
+    assert load_u64(a, .Acquire)? == 10u64
+    store_u64(a, 20u64, .Release)?
+    assert fetch_add_u64(a, 5u64, .AcqRel)? == 20u64
+    assert fetch_sub_u64(a, 3u64, .Relaxed)? == 25u64
+    assert fetch_or_u64(a, 8u64, .AcqRel)? == 22u64
+    assert fetch_and_u64(a, 14u64, .Acquire)? == 30u64
+    assert fetch_xor_u64(a, 4u64, .Release)? == 14u64
+    assert fetch_max_u64(a, 50u64, .SeqCst)? == 10u64
+    assert fetch_min_u64(a, 7u64, .SeqCst)? == 50u64
+    assert swap_u64(a, 99u64, .AcqRel)? == 7u64
+    let miss = compare_exchange_auto_u64(a, 7u64, 100u64, .AcqRel)?
+    assert !miss.succeeded && miss.previous == 99u64
+    let hit = compare_exchange_u64(a, 99u64, 123u64, .SeqCst, .Acquire)?
+    assert hit.succeeded && hit.previous == 99u64
+    assert load_u64(a, .SeqCst)? == 123u64
+}
+
+test "OrderedU32, OrderedI64, and OrderedBool wrap and validate cleanly" {
+    let u = new_u32(4294967295u32)
+    assert fetch_add_u32(u, 2u32, .AcqRel)? == 4294967295u32
+    assert load_u32(u, .Acquire)? == 1u32
+    assert fetch_sub_u32(u, 3u32, .Release)? == 1u32
+    assert load_u32(u, .Relaxed)? == 4294967294u32
+    let ucas = compare_exchange_u32(u, 4294967294u32, 7u32, .AcqRel, .Acquire)?
+    assert ucas.succeeded && ucas.previous == 4294967294u32
+    let s = new_i64(-9223372036854775807i64 - 1i64)
+    assert load_i64(s, .Acquire)? == -9223372036854775807i64 - 1i64
+    assert fetch_sub_i64(s, 1i64, .AcqRel)? == -9223372036854775807i64 - 1i64
+    assert load_i64(s, .Acquire)? == 9223372036854775807i64
+    store_i64(s, -5i64, .Release)?
+    assert fetch_add_i64(s, 9i64, .SeqCst)? == -5i64
+    let scas = compare_exchange_i64(s, 4i64, -100i64, .SeqCst, .SeqCst)?
+    assert scas.succeeded && scas.previous == 4i64
+    assert load_i64(s, .SeqCst)? == -100i64
+    let f = new_bool(false)
+    assert load_bool(f, .Release) == Err(.InvalidLoadOrder)
+    assert release_flag(f, .Acquire) == Err(.InvalidStoreOrder)
+    assert try_acquire_flag(f, .Relaxed) == Err(.InvalidLoadOrder)
+    assert try_acquire_flag(f, .Release) == Err(.InvalidLoadOrder)
+    assert try_acquire_flag(f, .Acquire)?
+    assert !try_acquire_flag(f, .AcqRel)?
+    release_flag(f, .Release)?
+    assert try_acquire_flag(f, .SeqCst)?
+    release_flag(f, .Release)?
+    assert !load_bool(f, .Acquire)?
+    assert !swap_bool(f, true, .AcqRel)?
+    assert load_bool(f, .SeqCst)?
+}

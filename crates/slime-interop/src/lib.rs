@@ -29,9 +29,11 @@ pub mod wasm_size;
 pub mod worklet_emit;
 
 pub use abi::{
-    c_symbol_name, AbiEnum, AbiEnumVariant, AbiError, AbiField, AbiFunc, AbiParam, AbiStruct,
-    AbiType, BudgetDecl, EnumId, ExportModule, FieldLayout, HandleId, OpaqueHandle, StructId,
-    TargetAbi, TrapCode, TypeLayout, VariantLayout,
+    check_abi_compatibility, c_symbol_name, pack_abi_version, AbiEnum, AbiEnumVariant, AbiError,
+    AbiField, AbiFunc, AbiIncompatibility, AbiParam, AbiStruct, AbiType, BudgetDecl, EnumId,
+    ExportModule, FieldLayout, HandleId, OpaqueHandle, StructId, TargetAbi, TrapCode, TypeLayout,
+    VariantLayout, SLIME_ABI_VERSION, SLIME_ABI_VERSION_MAJOR, SLIME_ABI_VERSION_MINOR,
+    SLIME_ABI_VERSION_PATCH,
 };
 pub use audio_abi::{
     emit_audio_manifest_json, extract_audio_contract, verify_audio_no_alloc, AudioAbiError,
@@ -48,7 +50,7 @@ pub use bind::{
     BoundConstant, BoundEnum, BoundField, BoundFunc, BoundHeader, BoundParam, BoundResult,
     BoundStruct, BoundTypedef, CType, LinearHandlePair, SkippedDecl, StructLayoutInfo,
 };
-pub use c_emit::{emit_c_header, emit_slime_c_header, validate_c_names, CEmitOptions};
+pub use c_emit::{emit_c_header, emit_cpp_header, emit_slime_c_header, emit_slime_cpp_header, validate_c_names, CEmitOptions};
 pub use clap_emit::{emit_clap_descriptor_header, ClapEmitOptions};
 pub use coff_size::{
     is_coff_archive, is_coff_object, is_pe_executable, parse_coff_archive_size,

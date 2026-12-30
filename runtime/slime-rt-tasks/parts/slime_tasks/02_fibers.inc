@@ -23,6 +23,32 @@
     _Atomic uint64_t max_wake_latency_ns;
     struct slime_task_pool_t *pool_prev;
     struct slime_task_pool_t *pool_next;
+#elif defined(_WIN32)
+    st_mutex_t io_mu;
+    bool io_started;
+    bool io_stop;
+    int io_driver;
+    HANDLE iocp;
+    SOCKET poll_wake_rd;
+    SOCKET poll_wake_wr;
+    SOCKET aux_wake_rd;
+    SOCKET aux_wake_wr;
+    bool aux_started;
+    st_thread_t io_thread;
+    st_thread_t aux_thread;
+    uint64_t next_poll_wait_id;
+    struct st_iocp_op_t *io_ops_head;
+    struct st_iocp_op_t *io_ops_tail;
+    struct st_win_poll_wait_t *win_waits_head;
+    struct st_win_poll_wait_t *aux_waits_head;
+    struct st_win_timer_t **io_timers;
+    size_t io_timers_len;
+    size_t io_timers_cap;
+    _Atomic uint64_t reactor_wake_count;
+    _Atomic uint64_t last_wake_latency_ns;
+    _Atomic uint64_t max_wake_latency_ns;
+    struct slime_task_pool_t *pool_prev;
+    struct slime_task_pool_t *pool_next;
 #endif
     /* Shared admission budget + lazy bounded blocking helper pool. */
     st_mutex_t blk_mu;

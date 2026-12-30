@@ -875,7 +875,14 @@ fn type_is_inline_c_backed(
         | AbiType::Vec3
         | AbiType::Vec4
         | AbiType::Mat4 => true,
-        AbiType::Str | AbiType::Slice { .. } | AbiType::Handle(_) => false,
+        AbiType::Str
+        | AbiType::Slice { .. }
+        | AbiType::Handle(_)
+        | AbiType::Callback { .. }
+        | AbiType::AsyncCompletion { .. }
+        | AbiType::CallerBuffer
+        | AbiType::OwnedBuffer
+        | AbiType::AbiError => false,
         AbiType::Array(elem, _) | AbiType::Option(elem) => {
             type_is_inline_c_backed(module, elem, visiting)
         }
@@ -1171,6 +1178,11 @@ fn swift_type_name(module: &ExportModule, ty: &AbiType) -> String {
             };
             format!("Result<{}, {err_ty}>", swift_type_name(module, ok))
         }
+        AbiType::Callback { .. }
+        | AbiType::AsyncCompletion { .. }
+        | AbiType::CallerBuffer
+        | AbiType::OwnedBuffer
+        | AbiType::AbiError => format!("Slime{}", module.mangle_type_name(ty)),
     }
 }
 
@@ -1211,7 +1223,12 @@ fn c_swift_type(module: &ExportModule, cmod: &str, ty: &AbiType) -> String {
             format!("{cmod}.Slime{}", module.mangle_type_name(ty))
         }
         AbiType::Str => format!("{cmod}.SlimeStr"),
-        AbiType::Slice { .. } => format!("{cmod}.Slime{}", module.mangle_type_name(ty)),
+        AbiType::Slice { .. }
+        | AbiType::Callback { .. }
+        | AbiType::AsyncCompletion { .. } => format!("{cmod}.Slime{}", module.mangle_type_name(ty)),
+        AbiType::CallerBuffer => format!("{cmod}.SlimeCallerBuffer"),
+        AbiType::OwnedBuffer => format!("{cmod}.SlimeOwnedBuffer"),
+        AbiType::AbiError => format!("{cmod}.SlimeAbiError"),
         AbiType::Void => "Void".to_owned(),
     }
 }
