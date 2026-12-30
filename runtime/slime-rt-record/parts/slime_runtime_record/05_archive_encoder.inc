@@ -586,8 +586,9 @@ static void enc_process_slab(const rec_slab_t *s) {
                         || ((h.event_kind == SLIME_EV_HANDLE_OPEN || h.event_kind == SLIME_EV_HANDLE_CLOSE)
                             && (meta.stmt != 0u || meta.tx != 0u));
                     if (skip) {
-                        uint64_t sq = s_rec_seq++;
-                        mm_note_drop(1u, (uint64_t)(h.len1 + h.len2 + 22u), sq, "flight_history_filtered");
+                        uint64_t sq = s_rec_seq++, fb = (uint64_t)(h.len1 + h.len2 + 22u);
+                        if (s_mm_base) mm_note_drop(1u, fb, sq, sq, "flight_history_filtered");
+                        else { s_rec_complete = 0; if (!s_incomplete_reason[0]) strcpy(s_incomplete_reason, "flight_history_filtered"); atomic_fetch_add_explicit(&s_rec_dropped_events, 1u, memory_order_relaxed); atomic_fetch_add_explicit(&s_rec_dropped_bytes, fb, memory_order_relaxed); }
                         break;
                     }
                 }

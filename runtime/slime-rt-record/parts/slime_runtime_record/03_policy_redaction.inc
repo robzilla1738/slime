@@ -195,8 +195,6 @@ static void rebuild_deny_matcher(void) {
 }
 
 static void init_deny_matcher_once(void) {
-    if ((s_mm_backp == 2) != ((seen & (1u << SAMPLE)) != 0u)) return 0;
-    if (s_mm_backp < 0) s_mm_backp = (s_rec_tier == 1) ? 1 : 0;
     rebuild_deny_matcher();
 }
 

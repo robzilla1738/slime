@@ -545,7 +545,11 @@ fn round1_review_regressions_redaction_bounds_workers_and_counters() {
     assert_eq!(wb.len(), 4);
     assert!(wb.unique_payloads() <= 16, "unbounded payloads retained: {}", wb.unique_payloads());
     assert!(wb.uncovered_head.as_ref().expect("head").dropped_bytes > 0);
-    let mut rh = RequestRecorder::new(RecordPolicy::default(), RequestHeader::default()).expect("rh");
+    let mut rh = RequestRecorder::new(
+        RecordPolicy::parse_toml("[record]\nmode = \"all\"\n").expect("pol"),
+        RequestHeader::default(),
+    )
+    .expect("rh");
     handoff_workers_ordered(vec![wb], &mut rh).expect("handoff");
     let ah = rh.finish();
     assert!(!ah.header.complete);
