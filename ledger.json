@@ -979,6 +979,16 @@
    "open": "hardware: an audio interface and a real audio host program",
    "reviewer": "x07-reviewer"
   },
+  "X10": {
+   "at": "2026-12-30T23:57:58Z",
+   "author": "x10-builder",
+   "commit": "e7567103f0882f71e9264f8ffd2329fd250cdc33",
+   "evidence": "docs/v0.1.0/evidence/orders/X10/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Physical browser execution (Safari/Chrome/Firefox) of apps/plugin_editor_demo/web_host/index.html unrun (verified via Node v26.15.1 offline Wasm verifier); PR #181 cross-OS CI and Linux perf comparison still pending (11 pending, 0 failing); README reports editor_policy.wasm 1,105 B raw/675 B gzip vs 868 B raw/544 B gzip measured by x10-reviewer (both <= 16.00 KiB); host.rs AggregateKind::Array checks per-statement peak rather than cumulative bytes; hot_replace rollback drops staged_recording even if staging init_fn called a neighbor; emit_plugin_host_mjs does not inspect module-defined internal (memory ...) sections; c_policy_host.c path-based sha256-then-dlopen has standard TOCTOU.",
+   "reviewer": "x10-reviewer",
+   "second": "x10-second-reviewer"
+  },
   "Y01": {
    "at": "2026-12-30T10:00:23Z",
    "author": "y01-builder",
@@ -1036,25 +1046,6 @@
     "crates/slime-vm/tests/m02_autodiff.rs",
     "docs/v0.1.0/evidence/orders/M02/README.md",
     "std/grad.slime"
-   ]
-  },
-  "X10": {
-   "agent": "x10-builder",
-   "branch": "v0.1.0/work/X10-use-slime-as-an-embedded-extension-langu",
-   "commit": "997dc956b7ee14178dd725f4ecd7560ebdb3fd5e",
-   "evidence": "docs/v0.1.0/evidence/orders/X10/README.md",
-   "returned": "PR #181 (961a912b) static audit returned: 10 concrete P0/P1 defects (hot_replace state/taint/cancel/record leaks; drive_park + Drop cleanup hang bypassing fuel/cancel; cross-instance ExecBudget reset; stdout memory bypass + pre-grant slice copy; native SHA-256/dlopen-before-verify/load_instance(Native); non-end-to-end Wasm 10-plugin demo + no slow Wasm hostile; emit_plugin_host_mjs import/replace/maxPages gaps; version Rust code injection + compat gaps; contains_secrets error leak; serial <5ns bench + cargo --offline).",
-   "since": "2026-12-30T21:30:40Z",
-   "submitted": "2026-12-30T23:47:09Z",
-   "writes": [
-    "apps/plugin_editor_demo",
-    "crates/slime-interop/src/lib.rs",
-    "crates/slime-interop/src/plugin_host.rs",
-    "crates/slime-interop/tests/x10_plugin_host.rs",
-    "crates/slime-vm/src/embed",
-    "crates/slime-vm/src/lib.rs",
-    "crates/slime-vm/tests/x10_embed_host.rs",
-    "docs/v0.1.0/evidence/orders/X10"
    ]
   }
  }
