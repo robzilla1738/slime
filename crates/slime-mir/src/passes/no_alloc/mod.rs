@@ -309,5 +309,11 @@ pub fn check_no_alloc(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
     }
 }
 
+pub mod suspension;
+pub use suspension::{
+    check_may_park_roots, check_real_time_roots, classify_function_execution, suspension_paths,
+    ExecutionClass, SuspensionPath,
+};
+
 #[cfg(test)]
 mod tests;

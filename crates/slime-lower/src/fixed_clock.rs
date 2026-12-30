@@ -15,10 +15,27 @@ pub(super) fn has_clock_param(function: &Function) -> bool {
 
 impl MirLowerCtx<'_> {
     pub(super) fn function_needs(&self, function: &HirFn) -> CapabilitySet {
-        let mut needs = CapabilitySet::from_names(function.needs.iter().cloned());
+        let generic_names: std::collections::HashSet<&str> = function
+            .generics
+            .iter()
+            .filter(|g| !g.is_const)
+            .map(|g| g.name.as_str())
+            .collect();
+        let mut needs = CapabilitySet::from_names(
+            function
+                .needs
+                .iter()
+                .filter(|cap| !generic_names.contains(cap.as_str()))
+                .cloned(),
+        );
         if !function.vis.is_pub() {
             if let Some(inferred) = self.check.inferred_caps.get(&function.def_id) {
-                needs.caps.extend(inferred.iter().cloned());
+                needs.caps.extend(
+                    inferred
+                        .iter()
+                        .filter(|cap| !generic_names.contains(cap.as_str()))
+                        .cloned(),
+                );
             }
         }
         if function.body.as_ref().is_some_and(block_uses_host_replay) {

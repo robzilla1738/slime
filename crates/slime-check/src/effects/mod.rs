@@ -1,6 +1,8 @@
 use super::*;
 
 pub(crate) mod inference;
+pub(crate) mod providers;
+pub(crate) mod suspension;
 
 pub(crate) fn builtin_cap_spec(name: &str) -> Option<&'static slime_diagnostics::builtins::CapSpec> {
     slime_diagnostics::builtins::cap_spec(name)
@@ -68,7 +70,15 @@ impl Checker<'_> {
     }
 
     pub(crate) fn check_entry_point_caps(&mut self, caps: &[String], span: Span) {
+        let eff_params = self
+            .current_fn_id
+            .and_then(|id| self.hir.fns.get(&id))
+            .map(providers::effect_param_names)
+            .unwrap_or_default();
         for cap in caps {
+            if eff_params.contains(cap) {
+                continue;
+            }
             if !is_cap_runtime_active(cap) {
                 self.emit_unavailable_cap_provider(cap, span, None);
             }
@@ -118,7 +128,14 @@ impl Checker<'_> {
         if let Some(cdef) = self.hir.capabilities.get(cap_name) {
             if let Some(&oid) = cdef.ops.get(method) {
                 self.require_capabilities(&[cap_name.to_owned()], call_span);
-                self.record_unavailable_cap_call(cap_name, call_span);
+                let provided_by_with = self.active_caps.contains(cap_name)
+                    && !self
+                        .current_fn_id
+                        .and_then(|id| self.hir.fns.get(&id))
+                        .is_some_and(|f| f.needs.iter().any(|n| n == cap_name));
+                if !provided_by_with {
+                    self.record_unavailable_cap_call(cap_name, call_span);
+                }
                 let Some(sig) = self.fn_sigs.get(&oid).cloned() else {
                     for a in args {
                         let _ = self.check_expr(&a.value, None);
@@ -388,6 +405,9 @@ impl Checker<'_> {
 
     pub(crate) fn require_call_caps(&mut self, required: &[String], span: Span, callee: Option<DefId>) {
         for cap in required {
+            if self.in_entry_point && cap == "Console" {
+                continue;
+            }
             if !self.active_caps.contains(cap) {
                 if !self.in_step {
                     if let Some(fid) = self.current_fn_id {
@@ -422,12 +442,21 @@ impl Checker<'_> {
                         )),
                 );
             } else if self.in_entry_point && !is_cap_runtime_active(cap) {
-                self.emit_unavailable_cap_provider(cap, span, None);
+                let provided_by_with = self.hir.capabilities.contains_key(cap)
+                    && !self
+                        .current_fn_id
+                        .and_then(|id| self.hir.fns.get(&id))
+                        .is_some_and(|f| f.needs.iter().any(|n| n == cap));
+                if !provided_by_with {
+                    self.emit_unavailable_cap_provider(cap, span, None);
+                }
             }
         }
     }
 
     pub(crate) fn check_entry_point_cap_reachability(&mut self) {
+        providers::check_module_providers(self);
+        suspension::check_module_effects(self);
         if self.fn_direct_unavailable_caps.is_empty() {
             return;
         }

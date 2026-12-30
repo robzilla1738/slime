@@ -1,0 +1,128 @@
+//! L06 proof tests for MIR execution-class and suspension-path analysis.
+
+use slime_mir::no_alloc::{
+    check_may_park_roots, check_real_time_roots, classify_function_execution, ExecutionClass,
+};
+use slime_mir::{Function, MirIntrinsic, Module, Operand, Span, Statement, Terminator, Type};
+
+const SP: Span = Span::new(1, 1, 10);
+
+fn add_caller(m: &mut Module, name: &str, target: slime_mir::FuncId) -> slime_mir::FuncId {
+    let mut f = Function::new(name, Type::Unit, SP);
+    let b0 = f.add_block();
+    let b1 = f.add_block();
+    f.block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(target),
+        args: vec![],
+        dst: None,
+        next: b1,
+        span: SP,
+    });
+    m.add_function(f)
+}
+
+#[test]
+fn real_time_allows_pure_and_nonblocking_atomics_and_try_chan() {
+    let mut m = Module::new("rt_ok");
+    let mut try_recv = Function::new("poll_msg", Type::Unit, SP);
+    try_recv.intrinsic = Some(MirIntrinsic::ChanTryRecv { elem_ty: Type::I32 });
+    let try_id = m.add_function(try_recv);
+
+    let mut atomic_load = Function::new("load_gain", Type::Unit, SP);
+    atomic_load.intrinsic = Some(MirIntrinsic::AtomicU64Load);
+    let atomic_id = m.add_function(atomic_load);
+
+    let mid = add_caller(&mut m, "step", try_id);
+    let mut rt = Function::new("audio_cb", Type::Unit, SP);
+    let b0 = rt.add_block();
+    let b1 = rt.add_block();
+    let b2 = rt.add_block();
+    rt.block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(mid),
+        args: vec![],
+        dst: None,
+        next: b1,
+        span: SP,
+    });
+    rt.block_mut(b1).set_term(Terminator::Call {
+        callee: Operand::FuncRef(atomic_id),
+        args: vec![],
+        dst: None,
+        next: b2,
+        span: SP,
+    });
+    let rt_id = m.add_function(rt);
+
+    let (class, paths) = classify_function_execution(&m, &m.functions[rt_id.index()]);
+    assert_eq!(class, ExecutionClass::RealTimeSafe, "unexpected paths: {paths:?}");
+    assert!(check_real_time_roots(&m, &[rt_id]).is_ok());
+    assert!(check_may_park_roots(&m, &[rt_id]).is_ok());
+}
+
+#[test]
+fn differentiates_may_park_vs_worker_blocking_with_full_call_chain() {
+    let mut m = Module::new("park_vs_block");
+
+    let mut recv = Function::new("chan_recv_op", Type::Unit, SP);
+    recv.intrinsic = Some(MirIntrinsic::ChanRecv { elem_ty: Type::I32 });
+    let recv_id = m.add_function(recv);
+    let park_mid = add_caller(&mut m, "await_job", recv_id);
+    let park_root = add_caller(&mut m, "task_entry", park_mid);
+
+    let (class, _) = classify_function_execution(&m, &m.functions[park_root.index()]);
+    assert_eq!(class, ExecutionClass::MayPark);
+    assert!(check_may_park_roots(&m, &[park_root]).is_ok());
+    let rt_err = check_real_time_roots(&m, &[park_root]).expect_err("park must fail @real_time");
+    assert!(rt_err.iter().any(|d| d.code == "E_PARK_IN_REAL_TIME"
+        && d.message.contains("task_entry -> await_job -> chan_recv_op")));
+
+    let mut fs_leaf = Function::new("read_cfg", Type::Unit, SP);
+    let b0 = fs_leaf.add_block();
+    fs_leaf.block_mut(b0).push(Statement::CapabilityCall {
+        cap: "Fs".to_owned(),
+        method: "open".to_owned(),
+        args: vec![],
+        dst: None,
+        span: SP,
+    });
+    let fs_id = m.add_function(fs_leaf);
+    let block_mid = add_caller(&mut m, "load_preset", fs_id);
+    let block_root = add_caller(&mut m, "handler", block_mid);
+
+    let (class, _) = classify_function_execution(&m, &m.functions[block_root.index()]);
+    assert_eq!(class, ExecutionClass::WorkerBlocking);
+    let park_err =
+        check_may_park_roots(&m, &[block_root]).expect_err("blocking must fail @may_park");
+    assert!(park_err.iter().any(|d| d.code == "E_BLOCKING_IN_MAY_PARK"
+        && d.message.contains("handler -> load_preset -> read_cfg")));
+    let rt_err =
+        check_real_time_roots(&m, &[block_root]).expect_err("blocking must fail @real_time");
+    assert!(rt_err.iter().any(|d| d.code == "E_BLOCKING_IN_REAL_TIME"
+        && d.message.contains("handler -> load_preset -> read_cfg")));
+}
+
+#[test]
+fn real_time_rejects_lock_and_indirect_with_unknown_class() {
+    let mut m = Module::new("rt_lock_ind");
+    let mut lock_fn = Function::new("take_lock", Type::Unit, SP);
+    lock_fn.intrinsic = Some(MirIntrinsic::LockAcquire);
+    let lock_id = m.add_function(lock_fn);
+    let root = add_caller(&mut m, "dsp_cb", lock_id);
+    let err = check_real_time_roots(&m, &[root]).expect_err("lock must fail @real_time");
+    assert!(err.iter().any(|d| d.code == "E_BLOCKING_IN_REAL_TIME"
+        && d.message.contains("dsp_cb -> take_lock")));
+
+    let mut ind = Function::new("dyn_shim", Type::Unit, SP);
+    ind.intrinsic = Some(MirIntrinsic::FatPtrCall {
+        fat_struct: slime_mir::StructId(0),
+        method_index: 0,
+        consumes: false,
+    });
+    let ind_id = m.add_function(ind);
+    let ind_root = add_caller(&mut m, "audio_dyn", ind_id);
+    let (class, _) = classify_function_execution(&m, &m.functions[ind_root.index()]);
+    assert_eq!(class, ExecutionClass::Unknown);
+    let err = check_real_time_roots(&m, &[ind_root]).expect_err("indirect must fail @real_time");
+    assert!(err.iter().any(|d| d.code == "E_INDIRECT_IN_REAL_TIME"
+        && d.message.contains("audio_dyn -> dyn_shim")));
+}

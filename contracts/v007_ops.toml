@@ -2679,17 +2679,17 @@ runtime_active = true
 [builtin_caps.Input]
 provider_ctors = ["Scripted"]
 provider_values = []
-runtime_active = false
+runtime_active = true
 
 [builtin_caps.Window]
 provider_ctors = ["Virtual"]
 provider_values = []
-runtime_active = false
+runtime_active = true
 
 [builtin_caps.Audio]
 provider_ctors = []
 provider_values = ["Capture"]
-runtime_active = false
+runtime_active = true
 
 [builtin_caps.Fs]
 provider_ctors = ["Memory"]

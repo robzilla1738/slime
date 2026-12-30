@@ -109,9 +109,15 @@ struct Scan<'a> {
 
 impl<'a> Scan<'a> {
     fn function(hir: &'a HirModule, f: &'a HirFn) -> Self {
+        let eff_params = super::providers::effect_param_names(f);
         let mut scan = Scan {
             hir,
-            direct: f.needs.iter().cloned().collect(),
+            direct: f
+                .needs
+                .iter()
+                .filter(|cap| !eff_params.contains(*cap))
+                .cloned()
+                .collect(),
             callees: Vec::new(),
             aliases: HashMap::new(),
         };
@@ -137,6 +143,7 @@ impl<'a> Scan<'a> {
                 res: Resolution::Local(id),
                 ..
             } => self.aliases.get(id).copied(),
+            HirExprKind::TypeApply { expr: inner, .. } => self.target(inner),
             HirExprKind::Block(block) | HirExprKind::Provide { body: block, .. } => {
                 self.target(block.tail.as_deref()?)
             }
@@ -203,7 +210,19 @@ impl<'a> Scan<'a> {
             HirExprKind::Call { callee, args, .. } => {
                 self.expr(callee, provided);
                 match self.target(callee) {
-                    Some(Target::Named(id)) => self.callees.push((id, provided.clone())),
+                    Some(Target::Named(id)) => {
+                        let callee_fn = self.hir.fns.get(&id);
+                        let eff_params = callee_fn
+                            .map(super::providers::effect_param_names)
+                            .unwrap_or_default();
+                        if eff_params.is_empty() {
+                            self.callees.push((id, provided.clone()));
+                        } else {
+                            let mut filtered = provided.clone();
+                            filtered.extend(eff_params);
+                            self.callees.push((id, filtered));
+                        }
+                    }
                     Some(Target::Signature { needs, .. }) => {
                         self.direct
                             .extend(needs.iter().filter(|cap| !provided.contains(*cap)).cloned());
@@ -228,6 +247,16 @@ impl<'a> Scan<'a> {
                         if !constructor && !provided.contains(name) {
                             self.direct.insert(name.to_owned());
                         }
+                    }
+                } else if let HirExprKind::Path { segments, .. } = &base.kind {
+                    if let Some(name) = segments.first() {
+                        if self.hir.capabilities.contains_key(name) && !provided.contains(name) {
+                            self.direct.insert(name.clone());
+                        } else {
+                            self.expr(base, provided);
+                        }
+                    } else {
+                        self.expr(base, provided);
                     }
                 } else {
                     self.expr(base, provided);
@@ -291,6 +320,7 @@ impl<'a> Scan<'a> {
             HirExprKind::Unary { expr: e, .. }
             | HirExprKind::Try(e)
             | HirExprKind::Field { base: e, .. }
+            | HirExprKind::TypeApply { expr: e, .. }
             | HirExprKind::Closure { body: e, .. }
             | HirExprKind::Return(Some(e))
             | HirExprKind::Break(Some(e)) => self.expr(e, provided),
