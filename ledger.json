@@ -610,10 +610,14 @@
    "agent": "v05-builder",
    "branch": "v0.1.0/work/V05-answer-every-edit-in-ten-milliseconds",
    "since": "2026-12-30T13:12:53Z",
-   "until": "2026-12-31T01:12:53Z",
+   "until": "2026-12-31T01:19:57Z",
    "writes": [
     "crates/slime-cli/src/test_watch.rs",
     "crates/slime-db",
+    "crates/slime-hir/src/lib.rs",
+    "crates/slime-hir/src/lower.rs",
+    "crates/slime-hir/src/relocate.rs",
+    "crates/slime-hir/src/relower.rs",
     "crates/slime-syntax/src/incremental.rs",
     "docs/v0.1.0/evidence/orders/V05"
    ]
