@@ -423,7 +423,8 @@ impl<'a> Parser<'a> {
             lhs.kind,
             ExprKind::Return { .. }
                 | ExprKind::Break { .. }
-                | ExprKind::Continue
+                | ExprKind::Continue { .. }
+                | ExprKind::Yield { .. }
                 | ExprKind::Assert { .. }
                 | ExprKind::Error
         ) {
@@ -438,7 +439,7 @@ impl<'a> Parser<'a> {
             StmtKind::Expr { expr, .. }
                 if matches!(
                     expr.kind,
-                    ExprKind::Return { .. } | ExprKind::Break { .. } | ExprKind::Continue
+                    ExprKind::Return { .. } | ExprKind::Break { .. } | ExprKind::Continue { .. }
                 )
         )
     }

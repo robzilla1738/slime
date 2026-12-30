@@ -26,6 +26,7 @@ impl<'a> Parser<'a> {
         let span = start.merge(body.span);
         Expr {
             kind: ExprKind::For {
+                label: None,
                 binders,
                 iter: Box::new(iter),
                 body,
@@ -46,6 +47,7 @@ impl<'a> Parser<'a> {
         let span = start.merge(body.span);
         Expr {
             kind: ExprKind::While {
+                label: None,
                 pattern,
                 cond: Box::new(cond),
                 body,
@@ -59,7 +61,101 @@ impl<'a> Parser<'a> {
         let body = self.parse_block();
         let span = start.merge(body.span);
         Expr {
-            kind: ExprKind::Loop { body },
+            kind: ExprKind::Loop { label: None, body },
+            span,
+        }
+    }
+
+    pub(crate) fn parse_labelled_loop_expr(&mut self) -> Expr {
+        let ltok = self.bump();
+        let name = match ltok.kind {
+            TokenKind::Label(name) => name,
+            _ => unreachable!("expected loop label token"),
+        };
+        let label = Some(Ident::new(name, ltok.span));
+        let _ = self.expect(&TokenKind::Colon, " after loop label");
+        let mut expr = match self.cur_kind() {
+            TokenKind::For => self.parse_for_expr(),
+            TokenKind::While => self.parse_while_expr(),
+            TokenKind::Loop => self.parse_loop_expr(),
+            _ => {
+                self.error_expected("`for`, `while`, or `loop` after loop label");
+                return Expr {
+                    kind: ExprKind::Error,
+                    span: ltok.span,
+                };
+            }
+        };
+        match &mut expr.kind {
+            ExprKind::For { label: slot, .. }
+            | ExprKind::While { label: slot, .. }
+            | ExprKind::Loop { label: slot, .. } => *slot = label,
+            _ => {}
+        }
+        expr.span = ltok.span.merge(expr.span);
+        expr
+    }
+
+    pub(crate) fn eat_loop_label(&mut self) -> Option<Ident> {
+        if self.cur_has_newline() {
+            return None;
+        }
+        match self.cur_kind().clone() {
+            TokenKind::Label(name) => {
+                let tok = self.bump();
+                Some(Ident::new(name, tok.span))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn starts_yield_operand(&self) -> bool {
+        let Some(next) = self.peek_at(1) else {
+            return false;
+        };
+        let same_line = self
+            .source
+            .get(self.cur_span().end as usize..next.span.start as usize)
+            .is_some_and(|gap| !gap.contains('\n'));
+        same_line
+            && matches!(
+                next.kind,
+                TokenKind::Int { .. }
+                    | TokenKind::Float { .. }
+                    | TokenKind::String(_)
+                    | TokenKind::RawString { .. }
+                    | TokenKind::Char(_)
+                    | TokenKind::True
+                    | TokenKind::False
+                    | TokenKind::SelfLower
+                    | TokenKind::SelfUpper
+                    | TokenKind::Ident(_)
+                    | TokenKind::Take
+                    | TokenKind::Test
+                    | TokenKind::Dot
+                    | TokenKind::LParen
+                    | TokenKind::LBracket
+                    | TokenKind::LBrace
+                    | TokenKind::If
+                    | TokenKind::Match
+                    | TokenKind::For
+                    | TokenKind::While
+                    | TokenKind::Loop
+                    | TokenKind::Label(_)
+                    | TokenKind::Minus
+                    | TokenKind::Bang
+                    | TokenKind::Tilde
+                    | TokenKind::Pipe
+                    | TokenKind::PipePipe
+            )
+    }
+
+    pub(crate) fn parse_yield_expr(&mut self) -> Expr {
+        let start = self.bump().span; // contextual `yield`
+        let value = Box::new(self.parse_expr(true));
+        let span = start.merge(value.span);
+        Expr {
+            kind: ExprKind::Yield { value },
             span,
         }
     }
@@ -226,14 +322,19 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn parse_break_expr(&mut self) -> Expr {
         let start = self.bump().span; // `break`
+        let label = self.eat_loop_label();
         let value = if self.at_stmt_terminator() || self.check(&TokenKind::Comma) {
             None
         } else {
             Some(Box::new(self.parse_expr(true)))
         };
-        let end = value.as_ref().map(|v| v.span).unwrap_or(start);
+        let end = value
+            .as_ref()
+            .map(|v| v.span)
+            .or_else(|| label.as_ref().map(|l| l.span))
+            .unwrap_or(start);
         Expr {
-            kind: ExprKind::Break { value },
+            kind: ExprKind::Break { label, value },
             span: start.merge(end),
         }
     }

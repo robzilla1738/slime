@@ -242,6 +242,8 @@ pub enum HirExprKind {
     },
     /// `for` loop.
     For {
+        /// Optional loop label.
+        label: Option<String>,
         /// Binders `(is_mut, pattern)`.
         binders: Vec<(bool, HirPattern)>,
         /// Iterable.
@@ -251,17 +253,34 @@ pub enum HirExprKind {
     },
     /// `while` loop.
     While {
+        /// Optional loop label.
+        label: Option<String>,
         /// Condition.
         cond: Box<HirExpr>,
         /// Body.
         body: HirBlock,
     },
     /// `loop` block.
-    Loop(HirBlock),
-    /// `break [expr]`.
-    Break(Option<Box<HirExpr>>),
-    /// `continue`.
-    Continue,
+    Loop {
+        /// Optional loop label.
+        label: Option<String>,
+        /// Body block.
+        body: HirBlock,
+    },
+    /// `break ['label] [expr]`.
+    Break {
+        /// Optional target loop label.
+        label: Option<String>,
+        /// Optional yielded loop value.
+        value: Option<Box<HirExpr>>,
+    },
+    /// `continue ['label]`.
+    Continue {
+        /// Optional target loop label.
+        label: Option<String>,
+    },
+    /// Proposed generator yield expression (`yield expr`).
+    Yield(Box<HirExpr>),
     /// `return [expr]`.
     Return(Option<Box<HirExpr>>),
     /// `assert cond [, msg]`.

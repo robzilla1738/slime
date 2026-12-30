@@ -191,7 +191,11 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             owned,
             ..
         } => {
-            let data_word = if *owned {
+            let is_zst_nodrop = matches!(data_ty, Type::Struct(sid) if self.mir_module.structs[sid.index()].fields.is_empty())
+                && self.mir_module.vtables.get(vtable.index()).is_some_and(|v| v.drop_fn.is_none());
+            let data_word = if *owned && is_zst_nodrop {
+                self.fb.ins().iconst(types::I64, 0)
+            } else if *owned {
                 let sz = type_size_abi(self.mir_module, data_ty)?;
                 let src_ptr = if is_direct_arg_type(data_ty) {
                     let ss = self.fb.create_sized_stack_slot(StackSlotData::new(

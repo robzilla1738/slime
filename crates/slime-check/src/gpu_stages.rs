@@ -268,7 +268,7 @@ impl Scan<'_> {
                 }
             }
             Call { callee, args, .. } => self.call(callee, args),
-            Block(block) | Loop(block) => self.block(block),
+            Block(block) | Loop { body: block, .. } => self.block(block),
             Array(values) | Tuple(values) => values.iter().for_each(|v| self.expr(v)),
             MapLit(pairs) => {
                 for (k, v) in pairs {
@@ -324,8 +324,9 @@ impl Scan<'_> {
             | Field { base: expr, .. }
             | Try(expr)
             | TypeApply { expr, .. }
-            | Break(Some(expr))
-            | Return(Some(expr)) => self.expr(expr),
+            | Break { value: Some(expr), .. }
+            | Return(Some(expr))
+            | Yield(expr) => self.expr(expr),
             If {
                 cond,
                 then_branch,
@@ -343,7 +344,7 @@ impl Scan<'_> {
                     self.expr(msg);
                 }
             }
-            For { iter, body, .. } | While { cond: iter, body } => {
+            For { iter, body, .. } | While { cond: iter, body, .. } => {
                 self.expr(iter);
                 self.block(body);
             }
@@ -379,7 +380,12 @@ impl Scan<'_> {
                 }
             }
             ComptimeFor { body, .. } => self.block(body),
-            Path { .. } | Continue | Break(None) | Return(None) | Literal(_) | Error => {}
+            Path { .. }
+            | Continue { .. }
+            | Break { value: None, .. }
+            | Return(None)
+            | Literal(_)
+            | Error => {}
         }
     }
 }

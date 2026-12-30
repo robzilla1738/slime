@@ -648,50 +648,72 @@ impl Checker<'_> {
                 self.check_match(scrutinee, arms, expected, expr.span)
             }
             HirExprKind::For {
+                label,
                 binders,
                 iter,
                 body,
-            } => self.check_for(binders, iter, body, expr.span),
-            HirExprKind::While { cond, body } => {
+            } => self.check_for(label.as_deref(), binders, iter, body, expr.span),
+            HirExprKind::While { label, cond, body } => {
                 let cty = self.check_expr(cond, Some(&Ty::Bool));
                 if !self.tctx.unify(&cty, &Ty::Bool) {
                     self.type_mismatch(cond.span, &Ty::Bool, &cty);
                 }
-                self.loops.push(None);
+                self.loops.push((label.clone(), None));
                 let _ = self.check_block(body, Some(&Ty::Unit));
                 self.loops.pop();
                 Ty::Unit
             }
-            HirExprKind::Loop(body) => {
+            HirExprKind::Loop { label, body } => {
                 let result = expected.cloned().unwrap_or_else(|| self.tctx.fresh(InferKind::General));
-                self.loops.push(Some((result.clone(), false)));
+                self.loops.push((label.clone(), Some((result.clone(), false))));
                 let _ = self.check_block(body, None);
                 match self.loops.pop() {
-                    Some(Some((_, true))) => self.tctx.resolve(&result),
+                    Some((_, Some((_, true)))) => self.tctx.resolve(&result),
                     _ => Ty::Never,
                 }
             }
-            HirExprKind::Break(val) => {
-                if self
-                    .defer_scopes
-                    .last()
-                    .is_some_and(|&base| self.loops.len() <= base)
-                {
+            HirExprKind::Break { label, value: val } => {
+                let target_idx = match label.as_deref() {
+                    Some(l) => self.loops.iter().rposition(|(lbl, _)| lbl.as_deref() == Some(l)),
+                    None => self.loops.len().checked_sub(1),
+                };
+                if let Some(idx) = target_idx {
+                    if self.defer_scopes.last().is_some_and(|&base| idx < base) {
+                        self.diagnostics.push(
+                            Diagnostic::error("cannot `break` out of `defer` or `errdefer`")
+                                .with_code("E0314")
+                                .with_primary(expr.span, "control flow cannot leave a cleanup body"),
+                        );
+                    }
+                    if self.current_gpu_stage.is_some()
+                        && label.is_some()
+                        && idx + 1 != self.loops.len()
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error("labelled `break` targeting an outer loop is not supported inside `@gpu` functions")
+                                .with_code("E0510")
+                                .with_primary(expr.span, "multi-level loop jump disallowed in `@gpu`"),
+                        );
+                    }
+                } else if self.defer_scopes.last().is_some_and(|&base| self.loops.len() <= base) {
                     self.diagnostics.push(
                         Diagnostic::error("cannot `break` out of `defer` or `errdefer`")
                             .with_code("E0314")
                             .with_primary(expr.span, "control flow cannot leave a cleanup body"),
                     );
                 }
-                let result = match self.loops.last_mut() {
-                    Some(Some((ty, seen))) => {
+                let result = match target_idx.and_then(|idx| self.loops.get_mut(idx)) {
+                    Some((_, Some((ty, seen)))) => {
                         *seen = true;
                         Some(ty.clone())
                     }
-                    Some(None) if val.is_none() => None,
+                    Some((_, None)) if val.is_none() => None,
                     other => {
-                        let message = if other.is_none() { "`break` outside of a loop" }
-                            else { "only `loop` can yield a break value" };
+                        let message = match (other.is_none(), label.as_deref()) {
+                            (true, Some(l)) => format!("use of undeclared label `'{l}`"),
+                            (true, None) => "`break` outside of a loop".to_owned(),
+                            (false, _) => "only `loop` can yield a break value".to_owned(),
+                        };
                         self.diagnostics.push(Diagnostic::error(message)
                             .with_code("E0314").with_primary(expr.span, "invalid break"));
                         None
@@ -709,26 +731,82 @@ impl Checker<'_> {
                 }
                 Ty::Never
             }
-            HirExprKind::Continue => {
-                if self
-                    .defer_scopes
-                    .last()
-                    .is_some_and(|&base| self.loops.len() <= base)
-                {
+            HirExprKind::Continue { label } => {
+                let target_idx = match label.as_deref() {
+                    Some(l) => self.loops.iter().rposition(|(lbl, _)| lbl.as_deref() == Some(l)),
+                    None => self.loops.len().checked_sub(1),
+                };
+                if let Some(idx) = target_idx {
+                    if self.defer_scopes.last().is_some_and(|&base| idx < base) {
+                        self.diagnostics.push(
+                            Diagnostic::error("cannot `continue` out of `defer` or `errdefer`")
+                                .with_code("E0314")
+                                .with_primary(expr.span, "control flow cannot leave a cleanup body"),
+                        );
+                    }
+                    if self.current_gpu_stage.is_some()
+                        && label.is_some()
+                        && idx + 1 != self.loops.len()
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error("labelled `continue` targeting an outer loop is not supported inside `@gpu` functions")
+                                .with_code("E0510")
+                                .with_primary(expr.span, "multi-level loop jump disallowed in `@gpu`"),
+                        );
+                    }
+                } else {
+                    if self.defer_scopes.last().is_some_and(|&base| self.loops.len() <= base) {
+                        self.diagnostics.push(
+                            Diagnostic::error("cannot `continue` out of `defer` or `errdefer`")
+                                .with_code("E0314")
+                                .with_primary(expr.span, "control flow cannot leave a cleanup body"),
+                        );
+                    }
+                    let msg = match label.as_deref() {
+                        Some(l) => format!("use of undeclared label `'{l}`"),
+                        None => "`continue` outside of a loop".to_owned(),
+                    };
                     self.diagnostics.push(
-                        Diagnostic::error("cannot `continue` out of `defer` or `errdefer`")
+                        Diagnostic::error(msg)
                             .with_code("E0314")
-                            .with_primary(expr.span, "control flow cannot leave a cleanup body"),
-                    );
-                }
-                if self.loops.is_empty() {
-                    self.diagnostics.push(
-                        Diagnostic::error("`continue` outside of a loop")
-                            .with_code("E0314")
-                            .with_primary(expr.span, "not inside a loop"),
+                            .with_primary(expr.span, "invalid continue"),
                     );
                 }
                 Ty::Never
+            }
+            HirExprKind::Yield(val) => {
+                if self.current_gpu_stage.is_some() {
+                    self.diagnostics.push(
+                        Diagnostic::error("`yield` generators are not supported inside `@gpu` functions")
+                            .with_code("E0510")
+                            .with_primary(expr.span, "generator `yield` disallowed in `@gpu`"),
+                    );
+                    let _ = self.check_expr(val, None);
+                    return Ty::Unit;
+                }
+                let ret_elem = (self.closure_depth == 0)
+                    .then(|| self.cur_ret_ty.as_ref())
+                    .flatten()
+                    .and_then(|r| match self.tctx.resolve(r) {
+                        Ty::Iter(elem) => Some(*elem),
+                        _ => None,
+                    });
+                if let Some(elem) = ret_elem {
+                    self.saw_yield = true;
+                    let got = self.check_expr(val, Some(&elem));
+                    self.record_move(val, &elem);
+                    if !self.tctx.unify_coerce(&got, &elem) {
+                        self.type_mismatch(val.span, &elem, &got);
+                    }
+                } else {
+                    let _ = self.check_expr(val, None);
+                    self.diagnostics.push(
+                        Diagnostic::error("`yield` requires an enclosing function returning `Iter<T>`")
+                            .with_code("E0314")
+                            .with_primary(expr.span, "not inside a generator function"),
+                    );
+                }
+                Ty::Unit
             }
             HirExprKind::Return(val) if self.task_body.is_some() => {
                 if !self.defer_scopes.is_empty() {

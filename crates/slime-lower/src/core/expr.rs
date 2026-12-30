@@ -22,7 +22,7 @@ impl<'a> MirLowerCtx<'a> {
                     }
                     return bc.value(target_ty.clone(), Rvalue::Use(Operand::FuncRef(fid)), span);
                 }
-                if let Some(Ty::Closure { kind, params: p_chk, ret: r_chk }) =
+                if let Some(Ty::Closure { kind, params: p_chk, ret: r_chk, .. }) =
                     self.check.expr_types.get(&expr.id).cloned()
                 {
                     return self.lower_closure_value(
@@ -1174,24 +1174,38 @@ impl<'a> MirLowerCtx<'a> {
             HirExprKind::Match { scrutinee, arms } => {
                 self.lower_match(bc, scrutinee, arms, expr.id, None, span)
             }
-            HirExprKind::While { cond, body } => self.lower_while_expr(bc, cond, body, span),
-            HirExprKind::Loop(body) => self.lower_loop_expr(bc, expr, body, span),
+            HirExprKind::While { label, cond, body } => {
+                self.lower_while_expr(bc, label.as_deref(), cond, body, span)
+            }
+            HirExprKind::Loop { label, body } => {
+                self.lower_loop_expr(bc, expr, label.as_deref(), body, span)
+            }
             HirExprKind::For {
+                label,
                 binders,
                 iter,
                 body,
-            } => self.lower_for(bc, binders, iter, body, span),
-            HirExprKind::Break(value) => self.lower_break_expr(bc, value.as_deref(), span),
-            HirExprKind::Continue => {
-                if let Some(frame) = bc.loop_stack.last() {
-                    let cont_bb = frame.resume;
-                    let cleanups = self.cleanup_snapshot_loop(bc);
-                    if !cleanups.is_empty() {
-                        self.emit_cleanup_exprs(bc, &cleanups);
-                    }
+            } => self.lower_for(bc, label.as_deref(), binders, iter, body, span),
+            HirExprKind::Break { label, value } => {
+                self.lower_break_expr(bc, label.as_deref(), value.as_deref(), span)
+            }
+            HirExprKind::Continue { label } => {
+                self.lower_continue_expr(bc, label.as_deref(), span)
+            }
+            HirExprKind::Yield(val) => {
+                let v = self.lower_expr(bc, val);
+                if let Some(ystub) = bc.yield_stub {
                     if !bc.terminated {
-                        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(cont_bb));
-                        bc.terminated = true;
+                        let next_bb = bc.func.add_block();
+                        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                            callee: Operand::FuncRef(ystub),
+                            args: vec![v],
+                            dst: None,
+                            next: next_bb,
+                            span,
+                        });
+                        bc.cur_block = next_bb;
+                        bc.terminated = false;
                     }
                 }
                 Operand::Const(ConstValue::Unit)

@@ -1527,7 +1527,7 @@ fn collect_single_item_dep_projections(
                     walk_expr(&a.value, ctx, used, locals);
                 }
             }
-            ExprKind::Block(b) | ExprKind::Loop { body: b } => {
+            ExprKind::Block(b) | ExprKind::Loop { body: b, .. } => {
                 walk_block(b, ctx, used, locals);
             }
             ExprKind::If { pattern, cond, then_branch, else_branch } => {
@@ -1545,7 +1545,7 @@ fn collect_single_item_dep_projections(
                     None => {}
                 }
             }
-            ExprKind::While { pattern, cond, body } => {
+            ExprKind::While { pattern, cond, body, .. } => {
                 walk_expr(cond, ctx, used, locals);
                 let mark = locals.mark();
                 if let Some(pat) = pattern {
@@ -1555,7 +1555,7 @@ fn collect_single_item_dep_projections(
                 walk_block(body, ctx, used, locals);
                 locals.restore(mark);
             }
-            ExprKind::For { binders, iter, body } => {
+            ExprKind::For { binders, iter, body, .. } => {
                 walk_expr(iter, ctx, used, locals);
                 let mark = locals.mark();
                 for b in binders {
@@ -1576,7 +1576,9 @@ fn collect_single_item_dep_projections(
                     walk_expr(e, ctx, used, locals);
                 }
             }
-            ExprKind::Return { value: Some(e) } | ExprKind::Break { value: Some(e) } => {
+            ExprKind::Return { value: Some(e) }
+            | ExprKind::Break { value: Some(e), .. }
+            | ExprKind::Yield { value: e } => {
                 walk_expr(e, ctx, used, locals);
             }
             ExprKind::Closure { params, body, .. } => {

@@ -107,6 +107,9 @@ impl<'a> Parser<'a> {
                 if name == "par" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::For) {
                     return self.parse_par_for_expr();
                 }
+                if name == "yield" && self.starts_yield_operand() {
+                    return self.parse_yield_expr();
+                }
                 let tok = self.bump();
                 let path = Path {
                     segments: vec![PathSegment {
@@ -159,14 +162,17 @@ impl<'a> Parser<'a> {
             TokenKind::For => self.parse_for_expr(),
             TokenKind::While => self.parse_while_expr(),
             TokenKind::Loop => self.parse_loop_expr(),
+            TokenKind::Label(_) => self.parse_labelled_loop_expr(),
             TokenKind::With => self.parse_provide_expr(),
             TokenKind::Return => self.parse_return_expr(),
             TokenKind::Break => self.parse_break_expr(),
             TokenKind::Continue => {
                 let tok = self.bump();
+                let label = self.eat_loop_label();
+                let end = label.as_ref().map(|l| l.span).unwrap_or(tok.span);
                 Expr {
-                    kind: ExprKind::Continue,
-                    span: tok.span,
+                    kind: ExprKind::Continue { label },
+                    span: tok.span.merge(end),
                 }
             }
             TokenKind::Assert => self.parse_assert_expr(),

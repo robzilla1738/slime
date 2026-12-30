@@ -310,10 +310,11 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::WaitEvent(t) => Ty::WaitEvent(Box::new(subst_ty(t, args))),
         Ty::Lock(t) => Ty::Lock(Box::new(subst_ty(t, args))),
         Ty::Iter(e) => Ty::Iter(Box::new(subst_ty(e, args))),
-        Ty::Closure { kind, params, ret } => Ty::Closure {
+        Ty::Closure { kind, params, ret, needs } => Ty::Closure {
             kind: *kind,
             params: params.iter().map(|(m, t)| (*m, subst_ty(t, args))).collect(),
             ret: Box::new(subst_ty(ret, args)),
+            needs: needs.clone(),
         },
         Ty::Tape(i) => Ty::Tape(Box::new(subst_ty(i, args))),
         Ty::Run(w, i) => Ty::Run(Box::new(subst_ty(w, args)), Box::new(subst_ty(i, args))),

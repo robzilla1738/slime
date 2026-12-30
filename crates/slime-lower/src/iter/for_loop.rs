@@ -5,6 +5,7 @@ impl<'a> MirLowerCtx<'a> {
     pub(crate) fn lower_for(
         &mut self,
         bc: &mut BodyCtx,
+        label: Option<&str>,
         binders: &[(bool, HirPattern)],
         iter: &HirExpr,
         body: &HirBlock,
@@ -25,7 +26,7 @@ impl<'a> MirLowerCtx<'a> {
                         .with_code("E0322").with_primary(iter.span, "missing endpoint"));
                     return Operand::Const(ConstValue::Unit);
                 }
-                _ => return self.stored_range_loop(bc, &binders[0].1, iter, body, span),
+                _ => return self.stored_range_loop(bc, label, &binders[0].1, iter, body, span),
             };
             let idx_ty = self.operand_ty(&bc.func, &s_op);
             let idx_local = bc.new_temp(idx_ty.clone(), span);
@@ -71,7 +72,7 @@ impl<'a> MirLowerCtx<'a> {
                     });
                 }
             }
-            bc.loop_stack.push(LoopFrame::new(exit_bb, step_bb, None));
+            bc.loop_stack.push(LoopFrame::new(label.map(str::to_owned), exit_bb, step_bb, None));
             let _ = self.lower_block(bc, body);
             if !bc.terminated {
                 bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(step_bb));
@@ -111,6 +112,11 @@ impl<'a> MirLowerCtx<'a> {
             return Operand::Const(ConstValue::Unit);
         }
 
+        // Proposed generator functions (`fn f(...) -> Iter<T> { ... yield x ... }`).
+        if self.try_lower_generator_for(bc, label, iter, binders, body, span) {
+            return Operand::Const(ConstValue::Unit);
+        }
+
         // Array / slice / collection iteration: `for item in xs { ... }` or `for item in xs.iter() { ... }`.
         // Adapted/chained iterators (`enumerate`, `zip`, `skip`, `take`, `rev`, `chain`, `flat_map`, etc.)
         // route through `lower_for_iter`; bare `xs.iter()` keeps the direct-place fast path below.
@@ -120,7 +126,7 @@ impl<'a> MirLowerCtx<'a> {
                 HirExprKind::MethodCall { method, args, .. } if method == "iter" && args.is_empty()
             )
         {
-            return self.lower_for_iter(bc, binders, iter, body, span);
+            return self.lower_for_iter(bc, label, binders, iter, body, span);
         }
         {
             let iter = match &iter.kind {
@@ -166,7 +172,7 @@ impl<'a> MirLowerCtx<'a> {
                     if let Some((_, pat)) = binders.first() {
                         self.bind_pattern_mir(bc, place.downcast(1).field(0), &elem, pat, span);
                     }
-                    bc.loop_stack.push(LoopFrame::new(exit, exit, None));
+                    bc.loop_stack.push(LoopFrame::new(label.map(str::to_owned), exit, exit, None));
                     self.lower_block(bc, body);
                     bc.loop_stack.pop();
                     if !bc.terminated {
@@ -298,7 +304,7 @@ impl<'a> MirLowerCtx<'a> {
                             }
                         }
                     }
-                    bc.loop_stack.push(LoopFrame::new(exit_bb, step_bb, idx_wb.clone()));
+                    bc.loop_stack.push(LoopFrame::new(label.map(str::to_owned), exit_bb, step_bb, idx_wb.clone()));
                     let _ = self.lower_block(bc, body);
                     if !bc.terminated {
                         bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(step_bb));
@@ -415,7 +421,7 @@ impl<'a> MirLowerCtx<'a> {
                         }
                         tbl_wb
                     };
-                    bc.loop_stack.push(LoopFrame::new(exit_bb, step_bb, tbl_wb.clone()));
+                    bc.loop_stack.push(LoopFrame::new(label.map(str::to_owned), exit_bb, step_bb, tbl_wb.clone()));
                     let _ = self.lower_block(bc, body);
                     if !bc.terminated {
                         bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(step_bb));
@@ -532,7 +538,7 @@ impl<'a> MirLowerCtx<'a> {
                             }
                         }
                     }
-                    bc.loop_stack.push(LoopFrame::new(exit_bb, step_bb, col_wb.clone()));
+                    bc.loop_stack.push(LoopFrame::new(label.map(str::to_owned), exit_bb, step_bb, col_wb.clone()));
                     let _ = self.lower_block(bc, body);
                     if !bc.terminated {
                         bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(step_bb));
@@ -557,7 +563,7 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 _ => {
                     if let Ty::Named(did, recv_args) = &source {
-                        if self.try_lower_user_iter_for(bc, *did, recv_args, place, binders, body, span) {
+                        if self.try_lower_user_iter_for(bc, label, *did, recv_args, place, binders, body, span) {
                             return Operand::Const(ConstValue::Unit);
                         }
                     }
@@ -573,6 +579,7 @@ impl<'a> MirLowerCtx<'a> {
     fn try_lower_user_iter_for(
         &mut self,
         bc: &mut BodyCtx,
+        label: Option<&str>,
         did: DefId,
         recv_args: &[Ty],
         init_place: Place,
@@ -702,7 +709,7 @@ impl<'a> MirLowerCtx<'a> {
             // Unindexed user iterators don't have a built-in index; treat second binder as element.
             self.bind_pattern_mir(bc, payload_place, &elem_ty, &binders[1].1, span);
         }
-        bc.loop_stack.push(LoopFrame::new(exit_bb, step_bb, None));
+        bc.loop_stack.push(LoopFrame::new(label.map(str::to_owned), exit_bb, step_bb, None));
         let _ = self.lower_block(bc, body);
         bc.loop_stack.pop();
         if !bc.terminated {

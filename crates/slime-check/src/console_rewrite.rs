@@ -259,7 +259,7 @@ impl<'a> ConsoleScan<'a> {
                 }
                 self.block(body, inner_provided);
             }
-            HirExprKind::Block(b) | HirExprKind::Loop(b) | HirExprKind::ComptimeFor { body: b, .. } => {
+            HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } | HirExprKind::ComptimeFor { body: b, .. } => {
                 self.block(b, provided_console);
             }
             HirExprKind::If {
@@ -273,7 +273,7 @@ impl<'a> ConsoleScan<'a> {
                     self.expr(eb, provided_console);
                 }
             }
-            HirExprKind::While { cond, body } => {
+            HirExprKind::While { cond, body, .. } => {
                 self.expr(cond, provided_console);
                 self.block(body, provided_console);
             }
@@ -305,7 +305,8 @@ impl<'a> ConsoleScan<'a> {
             | HirExprKind::TypeApply { expr: e, .. }
             | HirExprKind::Closure { body: e, .. }
             | HirExprKind::Return(Some(e))
-            | HirExprKind::Break(Some(e)) => self.expr(e, provided_console),
+            | HirExprKind::Break { value: Some(e), .. }
+            | HirExprKind::Yield(e) => self.expr(e, provided_console),
             HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
                 for e in es {
                     self.expr(e, provided_console);

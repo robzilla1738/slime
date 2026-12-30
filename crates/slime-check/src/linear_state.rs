@@ -86,6 +86,7 @@ impl Flow {
 }
 
 pub(crate) struct LoopFrame {
+    pub(crate) label: Option<String>,
     pub(crate) entry_locals: HashSet<LocalId>,
     pub(crate) continue_states: Vec<Flow>,
     pub(crate) break_states: Vec<Flow>,

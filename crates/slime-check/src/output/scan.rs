@@ -784,6 +784,7 @@ impl<'a> HirContractScan<'a> {
                 binders,
                 iter,
                 body,
+                ..
             } => {
                 self.expr(iter, AccessMode::Read);
                 for (_, pattern) in binders {
@@ -791,17 +792,18 @@ impl<'a> HirContractScan<'a> {
                 }
                 self.block(body);
             }
-            HirExprKind::While { cond, body } => {
+            HirExprKind::While { cond, body, .. } => {
                 self.expr(cond, AccessMode::Read);
                 self.block(body);
             }
-            HirExprKind::Loop(body) => self.block(body),
-            HirExprKind::Break(value) => {
+            HirExprKind::Loop { body, .. } => self.block(body),
+            HirExprKind::Break { value, .. } => {
                 if let Some(value) = value {
                     self.expr(value, AccessMode::Read);
                 }
             }
-            HirExprKind::Continue => {}
+            HirExprKind::Continue { .. } => {}
+            HirExprKind::Yield(value) => self.expr(value, AccessMode::Read),
             HirExprKind::Return(value) => {
                 if let Some(value) = value {
                     let non_copy = self

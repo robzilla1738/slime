@@ -286,13 +286,17 @@ impl<'m> Vm<'m> {
             MirIntrinsic::FatPtrMake {
                 fat_struct,
                 vtable,
+                data_ty,
                 owned,
-                ..
             } => {
                 let val = args
                     .pop()
                     .ok_or_else(|| VmError::Runtime("FatPtrMake expects 1 argument".into()))?;
-                let data_id = if owned {
+                let is_zst_nodrop = matches!(data_ty, Type::Struct(sid) if self.module.structs[sid.index()].fields.is_empty())
+                    && self.module.vtables.get(vtable.index()).is_some_and(|v| v.drop_fn.is_none());
+                let data_id = if owned && is_zst_nodrop {
+                    0
+                } else if owned {
                     let hid = self.next_heap_id;
                     self.next_heap_id += 1;
                     self.alloc_count += 1;

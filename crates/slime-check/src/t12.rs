@@ -937,7 +937,7 @@ fn expr_contains_spawn(expr: &HirExpr) -> bool {
         }
         HirExprKind::Path { .. }
         | HirExprKind::Literal(_)
-        | HirExprKind::Continue
+        | HirExprKind::Continue { .. }
         | HirExprKind::Error => false,
         HirExprKind::Unary { expr: inner, .. }
         | HirExprKind::Try(inner)
@@ -945,7 +945,8 @@ fn expr_contains_spawn(expr: &HirExpr) -> bool {
         | HirExprKind::FieldProject { base: inner, .. }
         | HirExprKind::TypeApply { expr: inner, .. }
         | HirExprKind::Return(Some(inner))
-        | HirExprKind::Break(Some(inner)) => expr_contains_spawn(inner),
+        | HirExprKind::Break { value: Some(inner), .. }
+        | HirExprKind::Yield(inner) => expr_contains_spawn(inner),
         HirExprKind::Range { start, end, .. } => {
             start.as_deref().is_some_and(expr_contains_spawn)
                 || end.as_deref().is_some_and(expr_contains_spawn)
@@ -981,7 +982,7 @@ fn expr_contains_spawn(expr: &HirExpr) -> bool {
             fields.iter().any(|(_, e, _)| expr_contains_spawn(e))
                 || rest.as_deref().is_some_and(expr_contains_spawn)
         }
-        HirExprKind::Block(block) | HirExprKind::Loop(block) => block_contains_spawn(block),
+        HirExprKind::Block(block) | HirExprKind::Loop { body: block, .. } => block_contains_spawn(block),
         HirExprKind::If {
             cond,
             then_branch,
@@ -991,7 +992,7 @@ fn expr_contains_spawn(expr: &HirExpr) -> bool {
                 || block_contains_spawn(then_branch)
                 || else_branch.as_deref().is_some_and(expr_contains_spawn)
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             expr_contains_spawn(cond) || block_contains_spawn(body)
         }
         HirExprKind::For { iter, body, .. } => {
@@ -1008,7 +1009,7 @@ fn expr_contains_spawn(expr: &HirExpr) -> bool {
             expr_contains_spawn(cond) || message.as_deref().is_some_and(expr_contains_spawn)
         }
         HirExprKind::Closure { body, .. } => expr_contains_spawn(body),
-        HirExprKind::Return(None) | HirExprKind::Break(None) => false,
+        HirExprKind::Return(None) | HirExprKind::Break { value: None, .. } => false,
     }
 }
 

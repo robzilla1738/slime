@@ -166,7 +166,7 @@ pub(crate) fn collect_expr_free_locals(
                 collect_expr_free_locals(r, bound, out);
             }
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => collect_block_free_locals(b, bound, out),
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => collect_block_free_locals(b, bound, out),
         HirExprKind::If {
             cond,
             then_branch,
@@ -178,7 +178,7 @@ pub(crate) fn collect_expr_free_locals(
                 collect_expr_free_locals(eb, bound, out);
             }
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             collect_expr_free_locals(cond, bound, out);
             collect_block_free_locals(body, bound, out);
         }
@@ -186,6 +186,7 @@ pub(crate) fn collect_expr_free_locals(
             binders,
             iter,
             body,
+            ..
         } => {
             collect_expr_free_locals(iter, bound, out);
             let mut nb = bound.clone();
@@ -212,7 +213,9 @@ pub(crate) fn collect_expr_free_locals(
             }
             collect_expr_free_locals(body, &nb, out);
         }
-        HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
+        HirExprKind::Return(Some(e))
+        | HirExprKind::Break { value: Some(e), .. }
+        | HirExprKind::Yield(e) => {
             collect_expr_free_locals(e, bound, out);
         }
         HirExprKind::Assert { cond, message } => {
@@ -388,7 +391,7 @@ pub(crate) fn collect_expr_mut_free_locals(
                 collect_expr_mut_free_locals(r, bound, out);
             }
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => {
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
             collect_block_mut_free_locals(b, bound, out)
         }
         HirExprKind::If {
@@ -402,7 +405,7 @@ pub(crate) fn collect_expr_mut_free_locals(
                 collect_expr_mut_free_locals(eb, bound, out);
             }
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             collect_expr_mut_free_locals(cond, bound, out);
             collect_block_mut_free_locals(body, bound, out);
         }
@@ -410,6 +413,7 @@ pub(crate) fn collect_expr_mut_free_locals(
             binders,
             iter,
             body,
+            ..
         } => {
             collect_expr_mut_free_locals(iter, bound, out);
             let mut nb = bound.clone();
@@ -436,7 +440,9 @@ pub(crate) fn collect_expr_mut_free_locals(
             }
             collect_expr_mut_free_locals(body, &nb, out);
         }
-        HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
+        HirExprKind::Return(Some(e))
+        | HirExprKind::Break { value: Some(e), .. }
+        | HirExprKind::Yield(e) => {
             collect_expr_mut_free_locals(e, bound, out);
         }
         HirExprKind::Assert { cond, message } => {
@@ -464,7 +470,7 @@ impl Checker<'_> {
         });
         let exp_fn = expected.and_then(|e| match self.tctx.resolve(e) {
             Ty::Fn { params, ret, needs } => Some((params, *ret, needs)),
-            Ty::Closure { params, ret, .. } => Some((params, *ret, Vec::new())),
+            Ty::Closure { params, ret, needs, .. } => Some((params, *ret, needs)),
             _ => None,
         });
         let saved_scope = self.in_scope_locals.len();
@@ -484,7 +490,7 @@ impl Checker<'_> {
         }
         let exp_ret = ret_ann
             .map(|r| self.lower_hir_type(r))
-            .or_else(|| exp_fn.map(|(_, r, _)| r));
+            .or_else(|| exp_fn.as_ref().map(|(_, r, _)| r.clone()));
         let ret_hint = exp_ret
             .clone()
             .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
@@ -556,6 +562,7 @@ impl Checker<'_> {
                 kind,
                 params: param_tys,
                 ret: Box::new(ret_ty),
+                needs: exp_fn.map(|(_, _, ns)| ns).unwrap_or_default(),
             };
             self.reject_t10_in_restricted_fn(&cty, body.span);
             return cty;
@@ -944,7 +951,7 @@ impl Checker<'_> {
             HirExprKind::Block(b) | HirExprKind::Provide { body: b, .. } => {
                 self.walk_closure_block(b, live, emit);
             }
-            HirExprKind::While { cond, body } => {
+            HirExprKind::While { cond, body, .. } => {
                 let after = live.clone();
                 let mut cur = after.clone();
                 for _ in 0..3 {
@@ -965,7 +972,7 @@ impl Checker<'_> {
                 }
                 *live = cur;
             }
-            HirExprKind::Loop(body) => {
+            HirExprKind::Loop { body, .. } => {
                 let after = live.clone();
                 let mut cur = after.clone();
                 for _ in 0..3 {
@@ -1040,7 +1047,9 @@ impl Checker<'_> {
                     self.walk_closure_expr(s, live, emit);
                 }
             }
-            HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
+            HirExprKind::Return(Some(e))
+            | HirExprKind::Break { value: Some(e), .. }
+            | HirExprKind::Yield(e) => {
                 self.walk_closure_expr(e, live, emit);
             }
             HirExprKind::Assert { cond, message } => {
@@ -1066,8 +1075,8 @@ impl Checker<'_> {
             | HirExprKind::Path { .. }
             | HirExprKind::EnumShorthand { args: None, .. }
             | HirExprKind::Return(None)
-            | HirExprKind::Break(None)
-            | HirExprKind::Continue
+            | HirExprKind::Break { value: None, .. }
+            | HirExprKind::Continue { .. }
             | HirExprKind::Error => {}
         }
     }

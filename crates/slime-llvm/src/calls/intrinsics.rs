@@ -316,7 +316,11 @@ pub(crate) fn emit_intrinsic_function(
             let _ = writeln!(out, "  ret void");
         }
         MirIntrinsic::FatPtrMake { vtable, data_ty, owned, .. } => {
-            let word = if *owned {
+            let is_zst_nodrop = matches!(data_ty, Type::Struct(sid) if m.structs[sid.index()].fields.is_empty())
+                && m.vtables.get(vtable.index()).is_some_and(|v| v.drop_fn.is_none());
+            let word = if *owned && is_zst_nodrop {
+                "0"
+            } else if *owned {
                 let (sz, al) = llvm_type_size_align(m, data_ty, target);
                 let alloc_sz = sz.max(8);
                 let lty = llvm_type(m, data_ty);

@@ -9,22 +9,12 @@
 //! - closures: owning/lending/FnMut/FnOnce, boxed, generic zero-cost, non-capturing 0-alloc,
 //!   and the 5 required patterns (event handlers, middleware, sort keys, retries, plugin table).
 
-use slime_check::{check_module_for_target, PointerWidth};
-use slime_diagnostics::FileId;
-use slime_hir::{lower_module, ModuleId};
-use slime_lower::{lower_to_mir_with_profile, verify_mir, BuildProfile};
-use slime_syntax::parse;
+use slime_lower::verify_mir;
 use slime_vm::{Value, Vm};
 
 fn run_vm_i32(label: &str, src: &str, fn_name: &str) -> (i32, u64, u64) {
-    let parsed = parse(FileId(0), src);
-    assert!(!parsed.diagnostics.has_errors(), "{label} parse: {:?}", parsed.diagnostics);
-    let hir = lower_module(ModuleId(0), &parsed.module);
-    assert!(!hir.diagnostics.has_errors(), "{label} hir: {:?}", hir.diagnostics);
-    let check = check_module_for_target(&hir, PointerWidth::W64);
-    assert!(!check.diagnostics.has_errors(), "{label} check: {:?}", check.diagnostics);
-    let mut mir = lower_to_mir_with_profile(label, &hir, &check, BuildProfile::Dev)
-        .unwrap_or_else(|e| panic!("{label} lower: {e:?}"));
+    let mut mir = slime_lower::compile_to_mir(label, src)
+        .unwrap_or_else(|e| panic!("{label} compile: {e:?}"));
     verify_mir(&mut mir).unwrap_or_else(|e| panic!("{label} verify: {e:?}"));
     let mut vm = Vm::new(&mir);
     let got = match vm.call_by_name(fn_name, vec![]) {
@@ -272,7 +262,8 @@ pub fn run_five_patterns() -> i32 {
 "#;
     let (v, allocs, frees) = run_vm_i32("five_patterns", src, "run_five_patterns");
     assert_eq!(allocs, frees, "memory leak: allocs={allocs}, frees={frees}");
-    assert_eq!(v, (8 + 8) + 15 + (20 + 5) + 30 + 107);
+    // stable sort by |x - 3| on [5, 1, 4, 2] -> [4, 2, 5, 1] => 4 * 10 + 1 = 41
+    assert_eq!(v, (8 + 8) + 15 + 41 + 30 + 107);
 }
 
 #[test]

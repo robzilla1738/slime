@@ -281,10 +281,10 @@ fn bad() -> i32 {
 fn take_mut(mut f: FnMut(i32) -> i32) -> i32 { f(1i32) }
 fn take_once(take f: FnOnce(i32) -> i32) -> i32 { f(2i32) }
 fn run(k: i32) -> i32 {
-    let f: Fn(i32) -> i32 = |x| x + k
+    let mut f: Fn(i32) -> i32 = |x| x + k
     let mut n = 0i32
     let mut fm: FnMut(i32) -> i32 = |x| { n += x; n }
-    take_mut(f) + take_once(f) + take_once(fm)
+    take_mut(mut f) + take_once(f) + take_once(fm)
 }
 "#,
     );
@@ -348,5 +348,117 @@ fn retry<T, E, F: FnMut() -> Result<T, E>>(attempts: usize, mut op: F) -> Result
         "gpu_refuses_box_fn",
         r#"@gpu(compute) pub fn k(cb: Box<Fn(i32) -> i32>) {}"#,
         "E0510",
+    );
+}
+
+#[test]
+fn d03_extra_edge_cases() {
+    assert_has_code(
+        "break_across_defer_rejected",
+        r#"
+fn bad() {
+    'outer: loop {
+        defer {
+            break 'outer
+        }
+        break
+    }
+}
+"#,
+        "E0314",
+    );
+
+    assert_has_code(
+        "continue_across_closure_rejected",
+        r#"
+fn bad() {
+    'outer: loop {
+        let f = || { continue 'outer }
+        let _ = f
+        break
+    }
+}
+"#,
+        "E0314",
+    );
+
+    assert_has_code(
+        "gpu_refuses_outer_labelled_break",
+        r#"
+@gpu(compute)
+pub fn bad() {
+    'outer: for _ in 0i32..4i32 {
+        for _ in 0i32..4i32 {
+            break 'outer
+        }
+    }
+}
+"#,
+        "E0510",
+    );
+
+    assert_has_code(
+        "yield_outside_generator_rejected",
+        r#"
+fn bad() -> i32 {
+    yield 1i32
+    0i32
+}
+"#,
+        "E0314",
+    );
+
+    assert_has_code(
+        "yield_inside_closure_rejected",
+        r#"
+fn bad() -> Iter<i32> {
+    let f = || { yield 1i32 }
+    let _ = f
+}
+"#,
+        "E0314",
+    );
+
+    assert_has_code(
+        "sort_by_key_non_ord_rejected",
+        r#"
+struct Pair { a: i32, b: i32 }
+fn bad(mut xs: Vec<i32>) {
+    xs.sort_by_key(|x| Pair { a: x, b: x })
+}
+"#,
+        "E0301",
+    );
+
+    assert_has_code(
+        "fn_mut_struct_field_immutable_rejected",
+        r#"
+struct Btn { on_click: FnMut(i32) -> i32 }
+fn bad(b: Btn) -> i32 {
+    b.on_click(1i32)
+}
+"#,
+        "E0405",
+    );
+
+    assert_has_code(
+        "closure_effect_subset_reverse_rejected",
+        r#"
+fn take_pure(f: Fn(i32) -> i32) -> i32 { f(1i32) }
+fn bad(f: Fn(i32) -> i32 uses { Fs }) -> i32 uses { Fs } {
+    take_pure(f)
+}
+"#,
+        "E0301",
+    );
+
+    assert_ok(
+        "closure_effect_subset_pure_to_effectful_ok",
+        r#"
+fn take_io(f: Fn(i32) -> i32 uses { Fs }) -> i32 uses { Fs } { f(1i32) }
+fn ok(f: Fn(i32) -> i32) -> i32 uses { Fs } {
+    take_io(f)
+}
+"#,
     );
 }

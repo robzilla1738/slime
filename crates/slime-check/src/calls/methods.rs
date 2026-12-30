@@ -1277,7 +1277,8 @@ impl Checker<'_> {
                 .get(&sid)
                 .and_then(|s| s.fields.iter().find(|f| f.name == method))
                 .map(|f| subst_ty(&resolve_hir_type(self.hir, &f.ty), sargs));
-            if let Some(Ty::Closure { kind, params, ret }) = field_ty {
+            if let Some(Ty::Closure { kind, params, ret, needs }) = field_ty {
+                self.require_capabilities(&needs, call_span);
                 if kind == crate::ty::ClosureKind::FnMut {
                     let mutable_recv = self
                         .place_root_local(base)

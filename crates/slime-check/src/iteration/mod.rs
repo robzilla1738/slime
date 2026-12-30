@@ -4,6 +4,7 @@ use super::*;
 impl Checker<'_> {
     pub(crate) fn check_for(
         &mut self,
+        label: Option<&str>,
         binders: &[(bool, HirPattern)],
         iter: &HirExpr,
         body: &HirBlock,
@@ -277,7 +278,7 @@ impl Checker<'_> {
                 self.record_pattern_view_aliases(pat, &iter_aliases, true);
             }
         }
-        self.loops.push(None);
+        self.loops.push((label.map(str::to_owned), None));
         let _ = self.check_block(body, Some(&Ty::Unit));
         self.loops.pop();
         self.in_scope_locals.truncate(saved_scope);

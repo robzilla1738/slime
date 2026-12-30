@@ -426,7 +426,9 @@ impl<'a> LowerCtx<'a> {
                 // A standalone standard module supplies its own inherent impls.
                 // Intrinsics also call private free functions during MIR lowering.
                 // Resolve their transitive contract dependencies in either mode.
-                let modules = if self.std_module.is_some() {
+                let modules = if method == "sort_by_key" {
+                    &["collections"][..]
+                } else if self.std_module.is_some() {
                     slime_diagnostics::builtins::std_helper_modules_for_method(&method)
                 } else {
                     slime_diagnostics::builtins::std_modules_for_method(&method)

@@ -237,6 +237,7 @@ impl Checker<'_> {
         self.in_entry_point = false;
         self.in_scope_locals.clear();
         self.active_caps.clear();
+        self.saw_yield = false;
         self.borrowed_views.clear();
         self.escaping_closure_locals.clear();
         self.closure_captures.clear();
@@ -421,8 +422,12 @@ impl Checker<'_> {
         }
         self.moved_locals = saved_moved;
         self.borrowed_views = saved_views;
+        self.saw_yield = false;
         let body_ty = self.check_block(body, Some(&ret_ty));
-        if ret_ty != Ty::Unit && !self.tctx.unify_coerce(&body_ty, &ret_ty) {
+        let is_gen_unit = self.saw_yield
+            && matches!(self.tctx.resolve(&ret_ty), Ty::Iter(_))
+            && matches!(self.tctx.resolve(&body_ty), Ty::Unit);
+        if ret_ty != Ty::Unit && !is_gen_unit && !self.tctx.unify_coerce(&body_ty, &ret_ty) {
             let tail_span = body.tail.as_ref().map(|t| t.span).unwrap_or(body.span);
             self.type_mismatch(tail_span, &ret_ty, &body_ty);
         }
@@ -503,6 +508,7 @@ impl Checker<'_> {
         self.current_gpu_stage = None;
         self.cur_is_no_alloc = false;
         self.active_caps.clear();
+        self.saw_yield = false;
         self.active_mut_iters.clear();
         self.moved_locals.clear();
         self.borrowed_views.clear();

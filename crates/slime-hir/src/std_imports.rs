@@ -132,6 +132,7 @@ pub fn required_std_helpers(
 ) -> &'static [&'static str] {
     let needed = referenced_methods.iter().any(|method| {
         slime_diagnostics::builtins::std_helper_modules_for_method(method).contains(&mod_name)
+            || (mod_name == "collections" && method == "sort_by_key")
     });
     if !needed {
         return &[];
@@ -967,7 +968,7 @@ impl ReachWalker<'_> {
                 self.walk_expr(base);
                 self.walk_expr(index);
             }
-            ExprKind::Block(block) | ExprKind::Loop { body: block } => self.walk_block(block),
+            ExprKind::Block(block) | ExprKind::Loop { body: block, .. } => self.walk_block(block),
             ExprKind::ComptimeFor { target, body, .. } => {
                 self.walk_type(target);
                 self.walk_block(body);
@@ -999,7 +1000,7 @@ impl ReachWalker<'_> {
                     self.walk_expr(&arm.body);
                 }
             }
-            ExprKind::For { binders, iter, body } => {
+            ExprKind::For { binders, iter, body, .. } => {
                 for binder in binders {
                     self.walk_pattern(&binder.pattern);
                 }
@@ -1010,6 +1011,7 @@ impl ReachWalker<'_> {
                 pattern,
                 cond,
                 body,
+                ..
             } => {
                 if let Some(pat) = pattern {
                     self.walk_pattern(pat);
@@ -1017,11 +1019,12 @@ impl ReachWalker<'_> {
                 self.walk_expr(cond);
                 self.walk_block(body);
             }
-            ExprKind::Break { value } | ExprKind::Return { value } => {
+            ExprKind::Break { value, .. } | ExprKind::Return { value } => {
                 if let Some(v) = value {
                     self.walk_expr(v);
                 }
             }
+            ExprKind::Yield { value } => self.walk_expr(value),
             ExprKind::Assert { cond, message } => {
                 self.walk_expr(cond);
                 if let Some(m) = message {
@@ -1055,7 +1058,7 @@ impl ReachWalker<'_> {
             }
             ExprKind::Literal(_)
             | ExprKind::EnumShorthand { args: None, .. }
-            | ExprKind::Continue
+            | ExprKind::Continue { .. }
             | ExprKind::Error => {}
         }
     }

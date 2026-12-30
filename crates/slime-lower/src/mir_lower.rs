@@ -1215,6 +1215,7 @@ pub(crate) struct MirLowerCtx<'a> {
 
 #[derive(Clone)]
 pub(crate) struct LoopFrame {
+    label: Option<String>,
     exit: BlockId,
     resume: BlockId,
     writeback: Option<LoopWriteback>,
@@ -1222,8 +1223,8 @@ pub(crate) struct LoopFrame {
 }
 
 impl LoopFrame {
-    fn new(exit: BlockId, resume: BlockId, writeback: Option<LoopWriteback>) -> Self {
-        Self { exit, resume, writeback, result: None }
+    fn new(label: Option<String>, exit: BlockId, resume: BlockId, writeback: Option<LoopWriteback>) -> Self {
+        Self { label, exit, resume, writeback, result: None }
     }
 }
 
@@ -1266,6 +1267,7 @@ pub(crate) struct BodyCtx {
     owned_scopes: Vec<Vec<LocalId>>,
     moved_owned: std::collections::HashSet<LocalId>,
     conc_locals: HashMap<LocalId, conc::ConcKind>,
+    yield_stub: Option<FuncId>,
 }
 
 impl BodyCtx {
@@ -1289,6 +1291,7 @@ impl BodyCtx {
             owned_scopes: Vec::new(),
             moved_owned: std::collections::HashSet::new(),
             conc_locals: HashMap::new(),
+            yield_stub: None,
         }
     }
     fn new_temp(&mut self, ty: Type, span: MirSpan) -> LocalId {

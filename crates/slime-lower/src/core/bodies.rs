@@ -372,6 +372,7 @@ impl<'a> MirLowerCtx<'a> {
                 owned_scopes: vec![Vec::new()],
                 moved_owned: std::collections::HashSet::new(),
                 conc_locals: HashMap::new(),
+                yield_stub: None,
             };
             for (hl, ml) in param_locals {
                 bc.locals.insert(hl, ml);
@@ -427,7 +428,22 @@ impl<'a> MirLowerCtx<'a> {
             owned_scopes: vec![Vec::new()],
             moved_owned: std::collections::HashSet::new(),
             conc_locals: HashMap::new(),
+            yield_stub: None,
         };
+
+        if let Some(ret_hir) = hfn.ret.as_ref() {
+            if let Ty::Iter(elem_chk) = slime_check::resolve_hir_type(self.hir, ret_hir) {
+                if super::iter::yield_gen::hir_block_contains_yield(body) {
+                    if self.t10.generators.contains_key(&hfn.def_id) {
+                        self.in_std_fn = prev_in_std;
+                        return;
+                    }
+                    self.lower_generator_fn_body(hfn, fid, body, bc, &elem_chk);
+                    self.in_std_fn = prev_in_std;
+                    return;
+                }
+            }
+        }
 
         for (i, p) in hfn.params.iter().enumerate() {
             let ml = LocalId(i as u32);

@@ -45,6 +45,7 @@ impl<'a> MirLowerCtx<'a> {
     pub(super) fn lower_for_iter(
         &mut self,
         bc: &mut BodyCtx,
+        label: Option<&str>,
         binders: &[(bool, HirPattern)],
         iter: &HirExpr,
         body: &HirBlock,
@@ -71,7 +72,7 @@ impl<'a> MirLowerCtx<'a> {
                         this.bind_pattern_mir(bc, Place::local(row).field(fi as u32), fty, pat, span);
                     }
                 }
-                bc.loop_stack.push(LoopFrame::new(break_bb, step_bb, None));
+                bc.loop_stack.push(LoopFrame::new(label.map(str::to_owned), break_bb, step_bb, None));
                 let _ = this.lower_block(bc, body);
                 bc.loop_stack.pop();
                 if !bc.terminated {

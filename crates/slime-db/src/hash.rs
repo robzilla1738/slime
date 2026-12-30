@@ -2006,11 +2006,16 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
             }
         }
         HirExprKind::For {
+            label,
             binders,
             iter,
             body,
         } => {
             h.write_u64(20);
+            h.write_bool(label.is_some());
+            if let Some(l) = label {
+                h.write_str(l);
+            }
             h.write_u64(binders.len() as u64);
             for (is_mut, pat) in binders {
                 h.write_bool(*is_mut);
@@ -2019,23 +2024,45 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
             hash_expr(h, hir, iter);
             hash_block(h, hir, body);
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { label, cond, body } => {
             h.write_u64(21);
+            h.write_bool(label.is_some());
+            if let Some(l) = label {
+                h.write_str(l);
+            }
             hash_expr(h, hir, cond);
             hash_block(h, hir, body);
         }
-        HirExprKind::Loop(b) => {
+        HirExprKind::Loop { label, body: b } => {
             h.write_u64(22);
+            h.write_bool(label.is_some());
+            if let Some(l) = label {
+                h.write_str(l);
+            }
             hash_block(h, hir, b);
         }
-        HirExprKind::Break(v) => {
+        HirExprKind::Break { label, value: v } => {
             h.write_u64(23);
+            h.write_bool(label.is_some());
+            if let Some(l) = label {
+                h.write_str(l);
+            }
             h.write_bool(v.is_some());
             if let Some(x) = v {
                 hash_expr(h, hir, x);
             }
         }
-        HirExprKind::Continue => h.write_u64(24),
+        HirExprKind::Continue { label } => {
+            h.write_u64(24);
+            h.write_bool(label.is_some());
+            if let Some(l) = label {
+                h.write_str(l);
+            }
+        }
+        HirExprKind::Yield(v) => {
+            h.write_u64(34);
+            hash_expr(h, hir, v);
+        }
         HirExprKind::Return(v) => {
             h.write_u64(25);
             h.write_bool(v.is_some());

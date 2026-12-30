@@ -55,6 +55,7 @@ pub(super) struct T10State {
     drop_fns: HashMap<Type, FuncId>,
     pub(super) trait_self_override: Option<(DefId, Ty)>,
     default_trait_methods: HashMap<(DefId, DefId, Type), FuncId>,
+    pub(super) generators: HashMap<DefId, (StructId, FuncId, Type)>,
 }
 
 /// Returns `true` if `ty` is or transitively contains a `T10` owned heap handle
@@ -1011,7 +1012,7 @@ pub(super) struct ClosureSig<'a> {
 
 impl<'a> MirLowerCtx<'a> {
     /// Emits a `FatPtrCall` for a stored closure using either a materialized place or a consumed operand.
-    fn emit_closure_call(
+    pub(super) fn emit_closure_call(
         &mut self,
         bc: &mut BodyCtx,
         sig: ClosureSig<'_>,
@@ -1065,7 +1066,7 @@ impl<'a> MirLowerCtx<'a> {
         if let Ty::Named(did, ref sargs) = base_chk {
             let has_method = self.resolve_method_def_id(did, method, call_hir_id).is_some();
             if !has_method {
-                if let Some((fi, Ty::Closure { kind, params, ret })) = self
+                if let Some((fi, Ty::Closure { kind, params, ret, .. })) = self
                     .hir
                     .structs
                     .get(&did)
@@ -1447,7 +1448,12 @@ impl<'a> MirLowerCtx<'a> {
                 bc.moved_owned.insert(outer_ml);
                 v
             };
-            let frozen = bc.value(cty.clone(), Rvalue::Use(op), span);
+            let frozen_ml = bc.value_local(op, cty.clone(), span);
+            let frozen = if self.module.is_type_copy(&cty) {
+                Operand::Copy(Place::local(frozen_ml))
+            } else {
+                Operand::Move(Place::local(frozen_ml))
+            };
             env_fields.push(FieldDef {
                 name: format!("c{}", env_ops.len()),
                 ty: cty.clone(),
@@ -1468,20 +1474,15 @@ impl<'a> MirLowerCtx<'a> {
             span,
         });
         let env_ty = Type::Struct(env_sid);
-        let env_local = if env_is_empty {
-            None
-        } else {
-            let l = bc.new_temp(env_ty.clone(), span);
-            bc.emit(Statement::Assign {
-                place: Place::local(l),
-                rvalue: Rvalue::Aggregate {
-                    kind: AggregateKind::Struct(env_sid),
-                    operands: env_ops,
-                },
-                span,
-            });
-            Some(l)
-        };
+        let env_local = bc.new_temp(env_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(env_local),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Struct(env_sid),
+                operands: env_ops,
+            },
+            span,
+        });
 
         let env_is_mut = kind == ClosureKind::FnMut || !mut_free_hls.is_empty();
         let wrap_name = format!("__closure_call_{}", self.synth_counter);
@@ -1559,8 +1560,43 @@ impl<'a> MirLowerCtx<'a> {
         methods.push(wrap_fid);
         let drop_fn = if env_is_empty {
             None
+        } else if t10_owned_contains(&self.module, &env_ty) || self.module.type_needs_drop(&env_ty) {
+            let env_fields: Vec<(u32, Type)> = self.module.structs[env_sid.index()]
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (i as u32, f.ty.clone()))
+                .collect();
+            let idx = self.t10.drop_fns.len();
+            let mut f = Function::new(format!("__t10_env_drop_{idx}"), Type::Unit, span);
+            let p_ml = f.add_param(
+                "p",
+                Type::Ref { mutable: true, inner: Box::new(env_ty.clone()) },
+                true,
+                span,
+            );
+            let bb = f.add_block();
+            f.entry_block = bb;
+            let mut dbc = BodyCtx::empty(f, bb);
+            dbc.is_ref_param.insert(p_ml, true);
+            for (fi, fty) in env_fields {
+                let fp = Place::local(p_ml).deref().field(fi);
+                if t10_owned_contains(&self.module, &fty) {
+                    self.emit_t10_drop_place(&mut dbc, fp.clone(), &fty, span);
+                }
+                if self.module.type_needs_drop(&fty) {
+                    dbc.emit(Statement::Drop { place: fp, span });
+                }
+            }
+            if !dbc.terminated {
+                dbc.func.block_mut(dbc.cur_block).set_term(Terminator::Return {
+                    value: Operand::Const(ConstValue::Unit),
+                    span,
+                });
+            }
+            Some(self.module.add_function(dbc.func))
         } else {
-            self.ensure_t10_drop_fn(&env_ty)
+            None
         };
         let vt_id = self.module.add_vtable(VtableDef {
             id: VtableId(0),
@@ -1569,31 +1605,18 @@ impl<'a> MirLowerCtx<'a> {
             methods,
         });
         let dst = bc.new_temp(Type::Struct(fat_sid), span);
-        if let Some(env_local) = env_local {
-            let make_fid = self.ensure_fat_make_stub(fat_sid, vt_id, &env_ty, true);
-            let next_bb = bc.func.add_block();
-            bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
-                callee: Operand::FuncRef(make_fid),
-                args: vec![Operand::Move(Place::local(env_local))],
-                dst: Some(Place::local(dst)),
-                next: next_bb,
-                span,
-            });
-            bc.cur_block = next_bb;
-        } else {
-            // Non-capturing closure: sentinel data pointer `0` skips heap allocation and free.
-            bc.emit(Statement::Assign {
-                place: Place::local(dst),
-                rvalue: Rvalue::Aggregate {
-                    kind: AggregateKind::Struct(fat_sid),
-                    operands: vec![
-                        Operand::Const(ConstValue::U64(0)),
-                        Operand::Const(ConstValue::U64(u64::from(vt_id.0))),
-                    ],
-                },
-                span,
-            });
-        }
+        // Always route through FatPtrMake so shake keeps/remaps `vt_id`;
+        // backends emit data word `0` with zero allocation for empty no-drop envs.
+        let make_fid = self.ensure_fat_make_stub(fat_sid, vt_id, &env_ty, true);
+        let next_bb = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+            callee: Operand::FuncRef(make_fid),
+            args: vec![Operand::Move(Place::local(env_local))],
+            dst: Some(Place::local(dst)),
+            next: next_bb,
+            span,
+        });
+        bc.cur_block = next_bb;
         self.read_place_op(&bc.func, Place::local(dst))
     }
 

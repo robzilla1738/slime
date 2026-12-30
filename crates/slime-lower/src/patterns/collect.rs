@@ -65,7 +65,7 @@ pub(crate) fn collect_free_locals_expr(expr: &HirExpr, bound: &[HirLocalId], out
                 out.push(*hl);
             }
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => {
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
             let mut inner = bound.to_vec();
             collect_free_locals_block(b, &mut inner, out);
         }
@@ -117,7 +117,7 @@ pub(crate) fn collect_free_locals_expr(expr: &HirExpr, bound: &[HirLocalId], out
                 collect_free_locals_expr(v, bound, out);
             }
         }
-        HirExprKind::For { binders, iter, body } => {
+        HirExprKind::For { binders, iter, body, .. } => {
             collect_free_locals_expr(iter, bound, out);
             let mut inner = bound.to_vec();
             for (_, p) in binders {
@@ -187,12 +187,14 @@ pub(crate) fn collect_free_locals_expr(expr: &HirExpr, bound: &[HirLocalId], out
                 collect_free_locals_expr(eb, bound, out);
             }
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             collect_free_locals_expr(cond, bound, out);
             let mut inner = bound.to_vec();
             collect_free_locals_block(body, &mut inner, out);
         }
-        HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
+        HirExprKind::Return(Some(e))
+        | HirExprKind::Break { value: Some(e), .. }
+        | HirExprKind::Yield(e) => {
             collect_free_locals_expr(e, bound, out);
         }
         HirExprKind::Assert { cond, message } => {
@@ -323,7 +325,7 @@ pub(crate) fn collect_mut_free_locals_expr(
                 collect_mut_free_locals_expr(v, bound, out);
             }
         }
-        HirExprKind::For { binders, iter, body } => {
+        HirExprKind::For { binders, iter, body, .. } => {
             collect_mut_free_locals_expr(iter, bound, out);
             let mut inner = bound.to_vec();
             for (_, p) in binders {
@@ -437,16 +439,18 @@ pub(crate) fn collect_mut_free_locals_expr(
                 collect_mut_free_locals_expr(eb, bound, out);
             }
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             collect_mut_free_locals_expr(cond, bound, out);
             let mut inner = bound.to_vec();
             collect_mut_free_locals_block(body, &mut inner, out);
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => {
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
             let mut inner = bound.to_vec();
             collect_mut_free_locals_block(b, &mut inner, out);
         }
-        HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
+        HirExprKind::Return(Some(e))
+        | HirExprKind::Break { value: Some(e), .. }
+        | HirExprKind::Yield(e) => {
             collect_mut_free_locals_expr(e, bound, out);
         }
         HirExprKind::Assert { cond, message } => {
