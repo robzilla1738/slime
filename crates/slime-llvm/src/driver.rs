@@ -406,6 +406,9 @@ pub fn compile_native_with_units(
         {
             cap_cflags.push("-DSLIME_BINARY_STDIO".to_owned());
         }
+        if uses_cap_net {
+            cap_cflags.push("-DSLIME_HAS_NET".to_owned());
+        }
         stage_c(
             "lifecycle/slime_lifecycle.h",
             include_str!("../../../runtime/slime-rt-io/lifecycle/slime_lifecycle.h"),

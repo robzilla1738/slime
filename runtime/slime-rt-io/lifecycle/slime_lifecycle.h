@@ -119,6 +119,7 @@ uint32_t slime_lifecycle_signal_count(uint32_t sig);
 uint32_t slime_lifecycle_shutdown_count(void);
 uint8_t slime_lifecycle_shutdown_requested(void);
 uint8_t slime_lifecycle_shutdown_escalated(void);
+uint8_t slime_lifecycle_has_wake_signal(void);
 uint32_t slime_lifecycle_first_shutdown_signal(void);
 uint32_t slime_lifecycle_phase(void);
 void slime_lifecycle_set_phase(uint32_t phase);

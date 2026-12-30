@@ -41,6 +41,7 @@ static _Atomic uint8_t s_final_timed_out = 0u;
 static _Atomic uint8_t s_has_final = 0u;
 static _Atomic uint64_t s_final_elapsed_ns = 0u;
 static _Atomic uint64_t s_final_limit_ns = 0u;
+static _Atomic uint64_t s_drain_start_ns = 0u;
 static _Atomic uint64_t s_final_completed = 0u;
 static _Atomic uint64_t s_final_cancelled = 0u;
 static _Atomic uint32_t s_win_close_budget_ms = 3500u;
@@ -309,6 +310,7 @@ void slime_lifecycle_reset(void) {
     atomic_store_explicit(&s_has_final, 0u, memory_order_release);
     atomic_store_explicit(&s_final_elapsed_ns, 0u, memory_order_release);
     atomic_store_explicit(&s_final_limit_ns, 0u, memory_order_release);
+    atomic_store_explicit(&s_drain_start_ns, 0u, memory_order_release);
     atomic_store_explicit(&s_final_completed, 0u, memory_order_release);
     atomic_store_explicit(&s_final_cancelled, 0u, memory_order_release);
 }
@@ -437,6 +439,13 @@ uint8_t slime_lifecycle_shutdown_escalated(void) {
     return atomic_load_explicit(&s_escalated, memory_order_acquire) ? 1u : 0u;
 }
 
+uint8_t slime_lifecycle_has_wake_signal(void) {
+    if (atomic_load_explicit(&s_shutdown_count, memory_order_acquire) > 0u) return 1u;
+    uint32_t r_tot = atomic_load_explicit(&s_total[SLIME_SIG_RELOAD], memory_order_acquire);
+    uint32_t r_cons = atomic_load_explicit(&s_consumed[SLIME_SIG_RELOAD], memory_order_acquire);
+    return (r_tot != r_cons) ? 1u : 0u;
+}
+
 uint32_t slime_lifecycle_first_shutdown_signal(void) {
     return atomic_load_explicit(&s_first_shutdown_sig, memory_order_acquire);
 }
@@ -447,6 +456,15 @@ uint32_t slime_lifecycle_phase(void) {
 
 void slime_lifecycle_set_phase(uint32_t phase) {
     if (phase <= SLIME_PHASE_STOPPED) {
+        if (phase == SLIME_PHASE_DRAINING || phase == SLIME_PHASE_CANCELLING) {
+            uint64_t expected = 0u;
+            uint64_t now = slime_lifecycle_now_ns();
+            if (now > 0u) {
+                (void)atomic_compare_exchange_strong_explicit(
+                    &s_drain_start_ns, &expected, now,
+                    memory_order_acq_rel, memory_order_relaxed);
+            }
+        }
         atomic_store_explicit(&s_phase, phase, memory_order_release);
     }
 }
@@ -583,6 +601,15 @@ static void mark_stopped_impl(
     atomic_store_explicit(&s_final_timed_out, timed_out ? 1u : 0u, memory_order_release);
     atomic_store_explicit(&s_final_completed, completed_tasks, memory_order_release);
     atomic_store_explicit(&s_final_cancelled, cancelled_tasks, memory_order_release);
+    if (atomic_load_explicit(&s_final_elapsed_ns, memory_order_acquire) == 0u) {
+        uint64_t ds = atomic_load_explicit(&s_drain_start_ns, memory_order_acquire);
+        if (ds > 0u) {
+            uint64_t now = slime_lifecycle_now_ns();
+            if (now >= ds) {
+                atomic_store_explicit(&s_final_elapsed_ns, now - ds, memory_order_release);
+            }
+        }
+    }
     atomic_store_explicit(&s_has_final, 1u, memory_order_release);
     atomic_store_explicit(&s_phase, SLIME_PHASE_STOPPED, memory_order_release);
 

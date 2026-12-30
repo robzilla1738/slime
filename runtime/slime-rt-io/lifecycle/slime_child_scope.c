@@ -772,7 +772,7 @@ uint32_t slime_child_scope_wait(
     uint64_t limit_ns = (timeout_ms == UINT64_MAX || timeout_ms > UINT64_MAX / 1000000ULL)
         ? UINT64_MAX
         : timeout_ms * 1000000ULL;
-    uint64_t dl = (limit_ns == UINT64_MAX) ? UINT64_MAX : (start + limit_ns);
+    uint64_t dl = (limit_ns > UINT64_MAX - start) ? UINT64_MAX : (start + limit_ns);
     for (;;) {
         int st = 0;
         pid_t wp = waitpid(e->guardian_pid, &st, (timeout_ms == UINT64_MAX) ? 0 : WNOHANG);

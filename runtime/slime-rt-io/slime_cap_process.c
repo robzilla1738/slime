@@ -66,6 +66,28 @@ static void bridge_record_lifecycle(
         reason, signal, (int)exit_code, signal_count, reload_count,
         (int)timed_out, elapsed_ms, limit_ms, completed_tasks, cancelled_tasks);
 }
+
+static void note_record_lifecycle(const slime_shutdown_report_t *rep, int32_t exit_code) {
+    slime_runtime_record_note_lifecycle(
+        slime_lifecycle_reason_name(rep->reason),
+        slime_lifecycle_signal_name(rep->signal),
+        (int)exit_code,
+        rep->signal_count,
+        rep->reload_count,
+        (int)rep->timed_out,
+        rep->elapsed_ns / 1000000ULL,
+        rep->limit_ns / 1000000ULL,
+        rep->completed_tasks,
+        rep->cancelled_tasks);
+}
+#endif
+
+#ifdef SLIME_HAS_NET
+extern void slime_net_v1_set_signal_wake_hook(int (*hook)(void));
+extern void slime_net_v1_set_signal_wake_fd(int fd);
+static int bridge_signal_wake_hook(void) {
+    return (int)slime_lifecycle_has_wake_signal();
+}
 #endif
 
 #if defined(_WIN32)
@@ -160,6 +182,10 @@ void slime_cap_process_install_signals(uint32_t opts) {
     slime_lifecycle_set_record_hook(bridge_record_lifecycle);
 #endif
     (void)slime_lifecycle_install(opts);
+#ifdef SLIME_HAS_NET
+    slime_net_v1_set_signal_wake_hook(bridge_signal_wake_hook);
+    slime_net_v1_set_signal_wake_fd(slime_lifecycle_wake_fd());
+#endif
 }
 
 void slime_cap_process_install_shutdown_signals(void) {
@@ -172,17 +198,7 @@ uint8_t slime_cap_process_shutdown_requested(void) {
     if (req) {
         slime_shutdown_report_t rep;
         slime_lifecycle_snapshot(&rep, 0);
-        slime_runtime_record_note_lifecycle(
-            slime_lifecycle_reason_name(rep.reason),
-            slime_lifecycle_signal_name(rep.signal),
-            (int)rep.exit_code,
-            rep.signal_count,
-            rep.reload_count,
-            (int)rep.timed_out,
-            rep.elapsed_ns / 1000000ULL,
-            rep.limit_ns / 1000000ULL,
-            rep.completed_tasks,
-            rep.cancelled_tasks);
+        note_record_lifecycle(&rep, rep.exit_code);
     }
 #endif
     return req;
@@ -241,17 +257,7 @@ void slime_cap_process_exit(int32_t code) {
             rep.reason, code, rep.timed_out, rep.completed_tasks, rep.cancelled_tasks);
     }
 #ifdef SLIME_STORE_RECORDING
-    slime_runtime_record_note_lifecycle(
-        slime_lifecycle_reason_name(rep.reason),
-        slime_lifecycle_signal_name(rep.signal),
-        (int)code,
-        rep.signal_count,
-        rep.reload_count,
-        (int)rep.timed_out,
-        rep.elapsed_ns / 1000000ULL,
-        rep.limit_ns / 1000000ULL,
-        rep.completed_tasks,
-        rep.cancelled_tasks);
+    note_record_lifecycle(&rep, code);
     slime_runtime_record_note_exit((int)code);
 #endif
     exit((int)code);

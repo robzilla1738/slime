@@ -5,6 +5,7 @@ slime_io_err_t slime_net_v1_create_denied(slime_net_v1_t **out_net) {
     if (!n) return SLIME_IO_ERR_OTHER;
     n->reactor_fd = -1;
     n->reactor_chan_fd = -1;
+    n->reactor_sig_fd = -1;
     n->reactor_listener_fd = -1;
     atomic_init(&n->reactor_busy, 0u);
     if (pthread_mutex_init(&n->mu, NULL) != 0) { free(n); return SLIME_IO_ERR_OTHER; }
@@ -47,6 +48,7 @@ static slime_io_err_t alloc_net_tables(
     slime_net_v1_t *n, size_t initial_cap, size_t hard_max, int dynamic_cap) {
     n->reactor_fd = -1;
     n->reactor_chan_fd = -1;
+    n->reactor_sig_fd = -1;
     n->reactor_listener_fd = -1;
     atomic_init(&n->reactor_busy, 0u);
     n->dynamic_cap = dynamic_cap;
