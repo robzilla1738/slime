@@ -87,6 +87,9 @@ typedef struct slime_tls_server_ctx slime_tls_server_ctx_t;
 typedef struct slime_tls_client_ctx slime_tls_client_ctx_t;
 typedef struct slime_tls_conn slime_tls_conn_t;
 
+typedef int (*slime_tls_wait_fn)(int fd, short events, uint64_t deadline_ns, short *out_revents);
+void slime_tls_set_wait_hook(slime_tls_wait_fn hook);
+
 int slime_tls_server_ctx_create(
     const char *cert_pem_path,
     const char *key_pem_path,

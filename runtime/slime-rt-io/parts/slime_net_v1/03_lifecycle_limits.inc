@@ -110,14 +110,16 @@ void slime_net_v1_destroy(slime_net_v1_t *net) {
     free(net->slot_seen_gen);
     if (net->listeners) {
         for (size_t i = 0; i < net->max_conns; i++) {
-            if (net->listeners[i].used && net->listeners[i].fd >= 0) close(net->listeners[i].fd);
+            if ((net->listeners[i].used || atomic_load_explicit(&net->listeners[i].closing, memory_order_relaxed))
+                && net->listeners[i].fd >= 0) close(net->listeners[i].fd);
             pthread_mutex_destroy(&net->listeners[i].mu);
         }
         free(net->listeners);
     }
     if (net->streams) {
         for (size_t i = 0; i < net->max_conns; i++) {
-            if (net->streams[i].used && net->streams[i].fd >= 0) close(net->streams[i].fd);
+            if ((net->streams[i].used || atomic_load_explicit(&net->streams[i].closing, memory_order_relaxed))
+                && net->streams[i].fd >= 0) close(net->streams[i].fd);
             pthread_mutex_destroy(&net->streams[i].mu);
         }
         free(net->streams);

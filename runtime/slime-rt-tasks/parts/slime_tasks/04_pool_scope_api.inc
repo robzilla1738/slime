@@ -1,4 +1,47 @@
 
+#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
+static st_mutex_t g_io_pools_mu =
+#ifdef _WIN32
+    {0};
+#else
+    PTHREAD_MUTEX_INITIALIZER;
+#endif
+static slime_task_pool_t *g_io_pools_head = NULL;
+
+static int st_parse_env_io_driver(void) {
+    const char *raw = getenv("SLIME_IO_DRIVER");
+    if (!raw || !raw[0] || strcmp(raw, "auto") == 0) return SLIME_IO_DRIVER_AUTO;
+    if (strcmp(raw, "io_uring") == 0) return SLIME_IO_DRIVER_IO_URING;
+    if (strcmp(raw, "epoll") == 0) return SLIME_IO_DRIVER_EPOLL;
+    if (strcmp(raw, "kqueue") == 0) return SLIME_IO_DRIVER_KQUEUE;
+    if (strcmp(raw, "poll") == 0) return SLIME_IO_DRIVER_POLL;
+    if (strcmp(raw, "iocp") == 0) return SLIME_IO_DRIVER_IOCP;
+    return SLIME_IO_DRIVER_AUTO;
+}
+
+static void st_io_pool_register(slime_task_pool_t *pool) {
+    st_mutex_lock(&g_io_pools_mu);
+    pool->pool_next = g_io_pools_head;
+    if (g_io_pools_head) g_io_pools_head->pool_prev = pool;
+    g_io_pools_head = pool;
+    st_mutex_unlock(&g_io_pools_mu);
+}
+
+static void st_io_pool_unregister(slime_task_pool_t *pool) {
+    st_mutex_lock(&g_io_pools_mu);
+    if (pool->pool_prev) pool->pool_prev->pool_next = pool->pool_next;
+    else if (g_io_pools_head == pool) g_io_pools_head = pool->pool_next;
+    if (pool->pool_next) pool->pool_next->pool_prev = pool->pool_prev;
+    pool->pool_prev = NULL;
+    pool->pool_next = NULL;
+    st_mutex_unlock(&g_io_pools_mu);
+}
+
+static void st_io_uring_destroy(slime_task_pool_t *pool);
+#endif
+
+static void st_blocking_pool_shutdown(slime_task_pool_t *pool);
+
 slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, void *hook_ctx) {
     slime_task_pool_t *pool = (slime_task_pool_t *)calloc(1, sizeof(slime_task_pool_t));
     if (!pool) {
@@ -14,17 +57,35 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
     st_mutex_init(&pool->mu);
     st_cond_init(&pool->cv);
     st_cond_init(&pool->join_cv);
+    st_mutex_init(&pool->blk_mu);
+    st_cond_init(&pool->blk_cv);
+    pool->blk_helper_cap = pool->num_workers < 2u ? 2u : (pool->num_workers > 8u ? 8u : pool->num_workers);
+    pool->max_admission = pool->num_workers + pool->blk_helper_cap;
+    pool->blk_queue_cap = pool->blk_helper_cap * 16u;
+    if (pool->blk_queue_cap < 64u) pool->blk_queue_cap = 64u;
 #if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
     st_mutex_init(&pool->io_mu);
+    pool->io_driver = st_parse_env_io_driver();
     pool->io_fd = -1;
     pool->io_wake_rd = -1;
     pool->io_wake_wr = -1;
+    pool->io_timer_fd = -1;
+    pool->io_timer_armed_ns = UINT64_MAX;
+    atomic_init(&pool->reactor_wake_count, 0);
+    atomic_init(&pool->last_wake_latency_ns, 0);
+    atomic_init(&pool->max_wake_latency_ns, 0);
+    if (!pool->deterministic) {
+        st_io_pool_register(pool);
+    }
 #endif
     pool->queues = (st_queue_t *)calloc(pool->num_workers, sizeof(st_queue_t));
     if (!pool->queues) {
 #if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
+        if (!pool->deterministic) st_io_pool_unregister(pool);
         st_mutex_destroy(&pool->io_mu);
 #endif
+        st_cond_destroy(&pool->blk_cv);
+        st_mutex_destroy(&pool->blk_mu);
         st_cond_destroy(&pool->join_cv);
         st_cond_destroy(&pool->cv);
         st_mutex_destroy(&pool->mu);
@@ -92,6 +153,7 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
     if (shut_n > 0) pool_flush_wakes(pool, shut_ids, shut_n);
 #endif
 #if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
+    if (!pool->deterministic) st_io_pool_unregister(pool);
     st_mutex_lock(&pool->io_mu);
     pool->io_stop = true;
     st_mutex_unlock(&pool->io_mu);
@@ -100,6 +162,7 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
         st_thread_join(pool->io_thread);
     }
 #endif
+    st_blocking_pool_shutdown(pool);
     if (pool->workers) {
         for (size_t i = 0; i < pool->started_workers; i++) {
             st_thread_join(pool->workers[i]);
@@ -107,13 +170,17 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
         free(pool->workers);
     }
 #if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
+    st_io_uring_destroy(pool);
     if (pool->io_fd >= 0) close(pool->io_fd);
     if (pool->io_wake_rd >= 0) close(pool->io_wake_rd);
     if (pool->io_wake_wr >= 0) close(pool->io_wake_wr);
+    if (pool->io_timer_fd >= 0) close(pool->io_timer_fd);
     free(pool->io_slots);
     free(pool->io_timers);
     st_mutex_destroy(&pool->io_mu);
 #endif
+    st_cond_destroy(&pool->blk_cv);
+    st_mutex_destroy(&pool->blk_mu);
     for (size_t i = 0; i < pool->slots_cap; i++) {
         st_task_entry_t *e = pool->slots[i];
         while (e) {
