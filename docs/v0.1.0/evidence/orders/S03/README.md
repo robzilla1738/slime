@@ -13,6 +13,7 @@ adapter for file, SQLite database, DNS, and foreign calls.
 - Round 1 implementation commit: `466462c184cbba1719ba401cc7c1318fdddce820`
 - Round 2 review-fix commit (PR `#86`, merged at `03bd65e1`): `88bb885f`
 - Round 3 Windows IOCP commits (branched from `03bd65e1`): `af37ddbe` (IOCP reactor + OS provider + portable `s03_coop_waits.c` + workflow), `2dd73dc8` (Windows `st_fiber_yield`, blocking timer, `far` macro, `GetProcessMemoryInfo`/`psapi.lib`), `3af7f34c` (Windows smoke test `net_tcp_close`/`net_listener_close` + FS round-trip)
+- Round 4 review-fix commits (PR `#96`, addressing all `#518` findings): `576e28a7` (`wsapoll` owner IDs, auxiliary `WSAPoll` thread, tombstone compaction, `len == 0` rw, `02_os_provider.inc` integer QPC/overflow/dedup/dynamic arrays, Windows regression tests), `45a85566` (eliminate cancel-before-park race in `run_win_concurrent_and_cancel_tests`)
 
 ### Key changes
 
@@ -81,6 +82,60 @@ Observed baseline results on `24f28042` + proof commit `22975af2`:
 - `s03_cancel_blk_waiters`: `control_live_handoff` passed; 3 failures (`blk_send_head` accepted cancelled sender `rrc=1 got=77`; `blk_recv_head` rendezvous did not skip cancelled receiver; `blk_recv_head` buffered did not skip cancelled receiver).
 - `s03_net_close_reuse`: `control_echo` passed; 2 failures (`close/reuse reader: finished=0 elapsed_ms=369`; `close/reuse listener accept: finished=0 elapsed_ms=376`).
 - `s03_dns_deadline`: `control_fast_dns_succeeds_and_ungranted_skips_resolver` passed; `dns_resolution_respects_caller_deadline` failed (`elapsed=460.062417ms`, expected `<250ms` and `TimedOut`).
+
+## Round 4 review-fix verification (PR `#96`, addressing all `#518` findings)
+
+All 3 blockers and items 4–7 from `#518` were fixed and verified on hosted GitHub `windows-latest` MSVC, MinGW-w64, macOS ARM64, and Linux x86-64 (`boat.dev`):
+
+1. **`wsapoll_poller_main` stack UAF (`07_timers_io_poll.inc`)**: added monotonic `uint64_t id` (`pool->next_poll_wait_id`) and `list_head` on `st_win_poll_wait_t`; `win_wsapoll_loop` stores `uint64_t owner_ids[]` (never raw `owners[]` pointers) and re-resolves live nodes via `win_poll_wait_find_locked(*head, owner_ids[i])` under `pool->io_mu`.
+2. **Concurrent same-socket waiters & `UnregisterWaitEx` worker block + unconditional `e->woken = 0` (`07_timers_io_poll.inc`, `02_fibers.inc`, `04_pool_scope_api.inc`)**: deleted `st_win_ev_wait_t`, `WSAEventSelect`, `RegisterWaitForSingleObject`, `UnregisterWaitEx`, and unconditional `e->woken = 0`. Replaced with one lazy per-pool auxiliary `WSAPoll` thread (`aux_wake_rd`/`aux_wake_wr`/`aux_waits_head`/`aux_thread`) sharing `win_wsapoll_loop(pool, is_aux)` via `win_wait_fds_poll_queue`. Connected-socket IOCP `POLLIN` waits never spawn the aux thread; `slime_task_cancel_fd` scans `io_ops_head`, `win_waits_head`, and `aux_waits_head`.
+3. **`g_win_sock_tab` tombstone leak + deadlock (`07_timers_io_poll.inc`)**: tracked `g_win_sock_tombs`; `win_sock_clear_pool` decrements `g_win_sock_len` and increments `g_win_sock_tombs`; `win_sock_set_owner` rehashes on `(live + tombs + 1) * 2 >= cap` (same-capacity compaction when `live * 4 < cap`), recomputes `g_win_sock_len`/`g_win_sock_tombs`, and bounds all probe loops to `g_win_sock_cap`.
+4. **`len == 0` owned async rw (`07_timers_io_poll.inc`)**: both `io_owned_rw` and `win_io_owned_rw` return `0` immediately (`*out_n = 0`) without posting blocking zero-byte `WSARecv`.
+5. **Windows OS provider hardening (`runtime/slime-rt-io/parts/slime_io/02_os_provider.inc`, regenerated `slime_io.c`)**: exact integer `os_monotonic_raw_ns` (no `double`), overflow-safe `timeout_ms` to `deadline`, per-socket deduplication + `iocp_bound` tracking in `os_reactor_watch_fd`, and dynamic `pfds`/`pmap` (stack 64, heap when `> 64`) in `os_reactor_poll`.
+6. **Windows regression tests (`runtime/slime-rt-io/tests/s03_coop_waits.c`)**: added `run_win_concurrent_and_cancel_tests` on both `iocp` and `wsapoll` covering `len == 0` owned read/write, two concurrent `POLLOUT` waiters on the same connected socket, two concurrent `POLLIN` waiters on the same listening socket cancelled with `-3`, and 25x cancel (`-3`) / 5 ms deadline timeout (`-2`) stress. Commit `45a85566` fixed a cancel-before-park race observed in cancelled run `52753610587` (`576e28a7`, which used `UINT64_MAX` without retry; bounded 2 s safety deadlines + retry loops + strict `rc == -3` / `rc == -2` assertions).
+
+Verified GitHub Actions run `52754895870` (`https://github.com/robzilla1738/slime/actions/runs/52754895870`, commit `45a85566`, `success`):
+
+```text
+runtime amalgamations fresh: 10 files
+[windows auto driver] iocp
+[contract iocp] wakes=2 last_wake_us=38 max_wake_us=43 helpers=0/2 q=0/64 approx_b=256
+[contract iocp] close/reuse races (1,2,4 workers x 40): PASS
+[contract wsapoll] wakes=3 last_wake_us=52 max_wake_us=52 helpers=0/2 q=0/64 approx_b=256
+[contract wsapoll] close/reuse races (1,2,4 workers x 40): PASS
+[adapter iocp] ok=5 rejected_qfull=2 helpers=2/2 q_cap=4 timer_during_stall_ms=21 rss_mib=4.83 vsize_mib=0.95
+[wait close races] listener+stream (25x each + 2-waiter, UINT64_MAX): PASS
+[win extra iocp] zero-rw + 2-waiter same-socket + cancel/timeout (25x): PASS
+[win extra wsapoll] zero-rw + 2-waiter same-socket + cancel/timeout (25x): PASS
+[bench wsapoll] idle=512 active=8 reqs=4800 elapsed_ms=243.26 req_per_s=19732 last_wake_us=205 max_wake_us=252 rss_mib=8.94 vsize_mib=11.16
+[bench iocp] idle=512 active=8 reqs=4800 elapsed_ms=69.91 req_per_s=68661 last_wake_us=1 max_wake_us=378 rss_mib=8.89 vsize_mib=11.16
+[bench ratio] iocp/wsapoll = 3.48x
+PASS s03_coop_waits
+[windows auto driver] wsapoll
+[contract wsapoll] wakes=3 last_wake_us=72 max_wake_us=72 helpers=0/2 q=0/64 approx_b=256
+[contract wsapoll] close/reuse races (1,2,4 workers x 40): PASS
+[adapter wsapoll] ok=5 rejected_qfull=2 helpers=2/2 q_cap=4 timer_during_stall_ms=21 rss_mib=4.43 vsize_mib=1.02
+[wait close races] listener+stream (25x each + 2-waiter, UINT64_MAX): PASS
+[win extra wsapoll] zero-rw + 2-waiter same-socket + cancel/timeout (25x): PASS
+PASS s03_coop_waits
+PASS s03_cancel_blk_waiters
+Windows OS reactor: iocp
+PASS s03_windows_iocp_smoke
+```
+
+Wake latency note (`#518` item 7): the `max_wake_us=408058` spike in Round 3 run `52749035696` did not reproduce — Round 4 measured `last_wake_us=19 max_wake_us=19` (partial cancelled run `52753610587`) and `last_wake_us=38 max_wake_us=43` (green run `52754895870`) on `[contract iocp]`, confirming shared-VM preemption during the `spin_fiber` test.
+
+Round 4 non-regression checks:
+
+```bash
+python3 runtime/tools/amalgamate.py --check
+x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Wno-unknown-pragmas -Iruntime/slime-rt-tasks -Iruntime/slime-rt-io -DSLIME_HAS_TASKS -c runtime/slime-rt-io/tests/s03_coop_waits.c
+clang -std=c11 -O2 -Wall -Wextra -Werror -pthread -Iruntime/slime-rt-tasks -Iruntime/slime-rt-io -DSLIME_HAS_TASKS runtime/slime-rt-io/tests/s03_coop_waits.c runtime/slime-rt-tasks/slime_tasks.c runtime/slime-rt-io/slime_net_v1.c -o /tmp/s03_coop_waits_mac && /tmp/s03_coop_waits_mac
+```
+
+- MinGW-w64 cross-compile: clean on all Round 4 code (`slime_tasks.c`, `slime_io.c`, `s03_coop_waits.c`, `s03_cancel_blk_waiters.c`; only pre-existing GCC `-Wdangling-pointer=` on `scope_wait_locked`).
+- macOS ARM64 (`-O2 -std=c11 -Wall -Wextra -Werror`): `s03_coop_waits` `PASS` (`kqueue` `last_wake_us=15 max_wake_us=536`, `poll` `last_wake_us=12 max_wake_us=524`, `adapter kqueue` `timer_during_stall_ms=21`, `wait close races` `PASS`).
+- Linux x86-64 (`boat.dev --from slime-v010-base`, Ubuntu clang 23.1.8, `-O2 -std=c11 -Wall -Wextra -Werror`, sandbox `bx_zps44dbc` deleted): `amalgamate.py --check` (`10 files`), `slime_io.c` compile OK, `s03_coop_waits` `PASS` on default `io_uring`, `SLIME_IO_DRIVER=epoll`, and `SLIME_IO_DRIVER=poll`, `s03_cancel_blk_waiters` `PASS`.
 
 ## Round 3 Windows IOCP verification (hosted `windows-latest` MSVC)
 
