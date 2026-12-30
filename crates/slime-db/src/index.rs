@@ -213,7 +213,7 @@ impl FileIndex {
         Self::refresh(hir, check, "", None, &BTreeSet::new(), None, None, false).0
     }
 
-    pub(crate) fn shift_spans_from(&mut self, file: FileId, old_end: u32, byte_delta: i64) -> bool {
+    pub(crate) fn can_shift_spans_from(&self, file: FileId, old_end: u32, byte_delta: i64) -> bool {
         if byte_delta == 0 {
             return true;
         }
@@ -229,6 +229,16 @@ impl FileIndex {
                 && ok(sym.selection_span)
                 && sym.children.iter().all(|c| check_sym(c, file, old_end, delta))
         }
+        self.symbols
+            .iter()
+            .all(|s| check_sym(s, file, old_end, byte_delta))
+            && self.navigation.can_shift_spans_from(file, old_end, byte_delta)
+    }
+
+    pub(crate) fn shift_spans_from(&mut self, file: FileId, old_end: u32, byte_delta: i64) -> bool {
+        if byte_delta == 0 {
+            return true;
+        }
         fn shift_sym(sym: &mut DocumentSymbol, file: FileId, old_end: u32, delta: i64) {
             let shift = |sp: &mut Span| {
                 if *sp != Span::DUMMY && sp.file == file && sp.start >= old_end {
@@ -242,7 +252,7 @@ impl FileIndex {
                 shift_sym(child, file, old_end, delta);
             }
         }
-        if self.symbols.iter().any(|s| !check_sym(s, file, old_end, byte_delta)) {
+        if !self.can_shift_spans_from(file, old_end, byte_delta) {
             return false;
         }
         if !self.navigation.shift_spans_from(file, old_end, byte_delta) {

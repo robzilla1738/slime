@@ -620,7 +620,7 @@ impl SlimeDb {
     }
 
     /// Returns `true` when `file` has any parse, HIR, or check diagnostic without cloning sources.
-    pub(crate) fn has_diagnostics(&self, file: FileId) -> bool {
+    pub fn has_diagnostics(&self, file: FileId) -> bool {
         let Some(entry) = self.files.get(&file) else {
             return false;
         };
@@ -682,7 +682,18 @@ impl SlimeDb {
         target: TargetKind,
         edition: Edition,
     ) -> UpdateReport {
-        self.update_file(path.into(), text.into(), target, edition, true)
+        self.update_file(path.into(), text.into(), target, edition, true, true)
+    }
+
+    /// Update a buffer for watch mode, omitting the full `reused_defs` name vector clone.
+    pub fn set_file_for_watch(
+        &mut self,
+        path: impl Into<String>,
+        text: impl Into<String>,
+        target: TargetKind,
+        edition: Edition,
+    ) -> UpdateReport {
+        self.update_file(path.into(), text.into(), target, edition, true, false)
     }
 
     /// Run the same checks as an editor update without retaining edit history.
@@ -710,7 +721,7 @@ impl SlimeDb {
         };
         let effective = expanded.as_ref().map_or(text, |e| e.source.as_str());
         let mut db = Self::new();
-        let file = db.update_file(path.into(), effective.to_owned(), target, edition, false).file;
+        let file = db.update_file(path.into(), effective.to_owned(), target, edition, false, true).file;
         let mut diagnostics = db.diagnostics(file);
         if let Some(hir) = db.hir(file) {
             slime_hir::check_unresolved_imports(hir, &mut diagnostics);
@@ -728,6 +739,7 @@ impl SlimeDb {
         target: TargetKind,
         edition: Edition,
         incremental: bool,
+        populate_reused: bool,
     ) -> UpdateReport {
         let start = Instant::now();
         debug_assert!(incremental || self.files.is_empty());
@@ -1407,6 +1419,7 @@ impl SlimeDb {
                     .map_or(true, |m| can_shift_mir_spans_from(m, fid, old_end, delta));
                 diags_ok
                     && mir_ok
+                    && old.index.can_shift_spans_from(fid, old_end, delta)
                     && slime_hir::shift_hir_spans_from(&mut old.hir, fid, old_end, delta)
                     && old.index.shift_spans_from(fid, old_end, delta)
                     && {
@@ -2261,7 +2274,9 @@ impl SlimeDb {
                             .into_iter()
                             .filter(|k| !changed_key_set.contains(k))
                             .collect();
-                        if reuse.skip_module {
+                        if !populate_reused {
+                            (Vec::new(), changed_key_set.iter().cloned().collect(), callers)
+                        } else if reuse.skip_module {
                             (all_keys.clone(), Vec::new(), callers)
                         } else {
                             let reused = all_keys

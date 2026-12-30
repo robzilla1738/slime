@@ -1024,7 +1024,7 @@ impl WatchDb {
         {
             return None;
         }
-        let rep = self.db.set_file_with_edition(
+        let rep = self.db.set_file_for_watch(
             self.path.clone(),
             edit.text.clone(),
             slime_pkg::TargetKind::Native,
@@ -1056,8 +1056,12 @@ impl WatchDb {
         } else {
             Vec::new()
         };
-        diags.extend(self.db.diagnostics(rep.file));
-        slime_hir::check_unresolved_imports(hir, &mut diags);
+        if self.db.has_diagnostics(rep.file) {
+            diags.extend(self.db.diagnostics(rep.file));
+        }
+        if !hir.imports.is_empty() {
+            slime_hir::check_unresolved_imports(hir, &mut diags);
+        }
         if diags
             .iter()
             .any(|d| d.severity == slime_diagnostics::Severity::Error)

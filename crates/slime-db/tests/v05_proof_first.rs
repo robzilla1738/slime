@@ -803,3 +803,137 @@ fn round1_review_regressions_gpu_lowering_and_trivia_atomicity() {
     let go = i2.find("get").expect("get") as u32;
     assert_eq!(db.hover(ri2.file, go), cold.hover(ric.file, go));
 }
+
+#[test]
+#[ignore = "V05 high-volume 1,000,000 randomized edits differential parity campaign"]
+fn v05_1m_random_edits_differential() {
+    let total_edits: usize = std::env::var("SLIME_V05_DIFF_EDITS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1_000_000);
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(16);
+    let t0 = Instant::now();
+    std::thread::scope(|scope| {
+        let per = total_edits.div_ceil(workers);
+        let handles: Vec<_> = (0..workers)
+            .map(|w| {
+                scope.spawn(move || {
+                    let start = w * per;
+                    let end = (start + per).min(total_edits);
+                    let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ ((w as u64).wrapping_add(1) * 0xbf58_476d_1ce4_e5b9);
+                    let mut db = SlimeDb::new();
+                    let render = |comment_len: usize, pval: u32, hval: u32, sig2: bool, broken: bool, extra_field: bool| {
+                        let pad = "x".repeat(comment_len);
+                        let field = if extra_field { ", pub z: i32" } else { "" };
+                        let ret_expr = if broken {
+                            "true".to_owned()
+                        } else if sig2 {
+                            format!("helper(x, {hval}) + {pval}")
+                        } else {
+                            format!("helper(x) + {pval}")
+                        };
+                        let hsig = if sig2 {
+                            "fn helper(a: i32, b: i32) -> i32 { a + b + 1 }"
+                        } else {
+                            "fn helper(a: i32) -> i32 { a + 1 }"
+                        };
+                        format!(
+                            "// {pad}\n@copy pub struct P {{ pub x: i32{field} }}\n{hsig}\npub fn caller(x: i32) -> i32 {{ {ret_expr} }}\npub fn leaf(u: i32) -> i32 {{ u * {} }}\n",
+                            (pval % 17) + 2
+                        )
+                    };
+                    let mut comment_len = 2usize;
+                    let mut pval = 3u32;
+                    let mut hval = 5u32;
+                    let mut sig2 = false;
+                    let mut broken = false;
+                    let mut extra_field = false;
+                    let init = render(comment_len, pval, hval, sig2, broken, extra_field);
+                    let _ = db.set_file("rand.slime", &init);
+                    let mut done = 0usize;
+                    for step in start..end {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        match rng % 7 {
+                            0 | 1 => pval = (rng as u32 % 900) + 1,
+                            2 => hval = (rng as u32 % 90) + 1,
+                            3 => comment_len = (rng as usize % 32) + 1,
+                            4 => sig2 = !sig2,
+                            5 => broken = !broken,
+                            _ => extra_field = !extra_field,
+                        }
+                        let src = render(comment_len, pval, hval, sig2, broken, extra_field);
+                        let rep = db.set_file("rand.slime", &src);
+                        // Compare diagnostics, MIR functions, symbols, hover, and goto vs clean build on every edit.
+                        let mut cold = SlimeDb::new();
+                        let rc = cold.set_file("rand.slime", &src);
+                        assert_eq!(db.diagnostics_json(rep.file), cold.diagnostics_json(rc.file), "w={w} step={step}");
+                        assert_eq!(
+                            db.verified_mir(rep.file).map(|m| &m.functions),
+                            cold.verified_mir(rc.file).map(|m| &m.functions),
+                            "w={w} step={step} mir"
+                        );
+                        assert_eq!(db.document_symbols(rep.file), cold.document_symbols(rc.file), "w={w} step={step} sym");
+                        let off = src.find("caller").expect("caller") as u32;
+                        assert_eq!(db.hover(rep.file, off), cold.hover(rc.file, off), "w={w} step={step} hover");
+                        assert_eq!(db.goto_definition(rep.file, off), cold.goto_definition(rc.file, off), "w={w} step={step} goto");
+                        done += 1;
+                    }
+                    done
+                })
+            })
+            .collect();
+        let sum: usize = handles.into_iter().map(|h| h.join().expect("worker")).sum();
+        assert_eq!(sum, total_edits);
+    });
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "v05_random_diff total_edits={total_edits} diffs=0 workers={workers} elapsed_s={elapsed_s:.2} edits_per_sec={:.0}",
+        total_edits as f64 / elapsed_s
+    );
+}
+
+#[test]
+fn mini_check_callee_stub_matches_cold_check() {
+    let mut db = SlimeDb::new();
+    let v1 = "\
+fn helper(a: i32) -> i32 { a + 1 }
+fn helper2(a: i32, b: i32) -> i32 { a * b }
+pub fn caller(x: i32) -> i32 { helper(x) + 1 }
+";
+    let v2 = "\
+fn helper(a: i32) -> i32 { a + 1 }
+fn helper2(a: i32, b: i32) -> i32 { a * b }
+pub fn caller(x: i32) -> i32 {
+    let y = helper(x)
+    helper2(y, 3) + 2
+}
+";
+    let v3 = "\
+fn helper(a: i32) -> i32 { a + 1 }
+fn helper2(a: i32, b: i32) -> i32 { a * b }
+pub fn caller(x: i32) -> i32 {
+    let y = helper(x, 99)
+    helper2(y, 3) + 2
+}
+";
+    let _ = db.set_file("callee_mini.slime", v1);
+    for src in [v2, v3, v2] {
+        let rep = db.set_file("callee_mini.slime", src);
+        let mut cold = SlimeDb::new();
+        let rc = cold.set_file("callee_mini.slime", src);
+        assert_eq!(db.diagnostics_json(rep.file), cold.diagnostics_json(rc.file));
+        assert_eq!(
+            db.verified_mir(rep.file).map(|m| &m.functions),
+            cold.verified_mir(rc.file).map(|m| &m.functions)
+        );
+        assert_eq!(db.document_symbols(rep.file), cold.document_symbols(rc.file));
+        let off = src.find("caller").expect("caller") as u32;
+        assert_eq!(db.hover(rep.file, off), cold.hover(rc.file, off));
+        assert_eq!(db.goto_definition(rep.file, off), cold.goto_definition(rc.file, off));
+    }
+}

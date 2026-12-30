@@ -370,7 +370,7 @@ impl Navigation {
         )
     }
 
-    pub fn shift_spans_from(&mut self, file: FileId, old_end: u32, byte_delta: i64) -> bool {
+    pub fn can_shift_spans_from(&self, file: FileId, old_end: u32, byte_delta: i64) -> bool {
         if byte_delta == 0 {
             return true;
         }
@@ -387,7 +387,7 @@ impl Navigation {
         if self.definitions.iter().any(|&sp| !span_ok(sp)) {
             return false;
         }
-        for d in &mut self.declarations {
+        for d in &self.declarations {
             if d.file == file && d.base >= old_end {
                 let end = d.base.saturating_add(d.width);
                 if i64::from(d.base) + byte_delta < 0
@@ -396,6 +396,16 @@ impl Navigation {
                     return false;
                 }
             }
+        }
+        true
+    }
+
+    pub fn shift_spans_from(&mut self, file: FileId, old_end: u32, byte_delta: i64) -> bool {
+        if byte_delta == 0 {
+            return true;
+        }
+        if !self.can_shift_spans_from(file, old_end, byte_delta) {
+            return false;
         }
         self.all.take();
         for sp in &mut self.definitions {
