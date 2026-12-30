@@ -216,6 +216,7 @@ the size check remains a real trap-reporting growth check.
 | `decodes_20_real_world_json_replies_across_all_backends` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `default_deny_and_single_host_grant_parity_across_all_three_backends` | Windows accepted test streams inherited nonblocking mode | 3e4a5e14 |
 | `desktop-package (Windows GNU cross-compile)` | win32-compat headers staged for MinGW conflicted with MinGW CRT declarations | a4d6b31e |
+| `string_owner_moves` | Concurrent tests reused pid+SystemTime temp path on a Windows clock tick; diagnostics came from vector_and_map source | 3cfccffd |
 | `diagnostics_for_utf8_mut_addr_plus_length_and_alias_are_accurate` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `differential_arithmetic_and_traps_vm_native_wasm` | dllimport _write regression crashed static-CRT native trap tests | 95f332db |
 | `differential_fibonacci_and_size_under_15kb` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
@@ -253,7 +254,7 @@ the size check remains a real trap-reporting growth check.
 | `failed_uncle_cancels_a_parent_waiting_to_admit_a_sender` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `fallible_methods_return_none_instead_of_trapping` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `fast_math_links_and_runs_all_math_functions` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
-| `fast_trig_helper_contract_links_and_matches_exact_bits` | Win64 PE has no COFF symbol table; inspect linked objects with llvm-nm | 8efc9f0b |
+| `fast_trig_helper_contract_links_and_matches_exact_bits` | Win64 PE has no COFF symbol table; Linux glibc sqrt requires libm | 8efc9f0b, 54a1f44f |
 | `file_network_and_database_errors_match_on_vm_jit_and_native` | Windows slime-cli harness portability: file:// URLs, EXE_SUFFIX, POSIX tools, path escaping | d1539b65 |
 | `five_backend_parity_copy_ops_projections_retain_and_conversions` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `five_backend_parity_oob_traps_and_option_bounds` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
@@ -516,12 +517,27 @@ produces valid PE executables for `apps/notes` and `apps/dispatch/desktop/linux`
 `x86_64-pc-windows-gnu`; and `ticket24_cross_compile::cross_compile_all_available_targets`
 passes. R19 was reopened for this fix; the failed qualification attempt does not count.
 
+Qualification attempt run [52652183471](https://github.com/robzilla1738/slime/actions/runs/52652183471)
+on merge `4cc90f0b` passed desktop-package and Windows clean-machine install but failed Linux and
+Windows workspace tests: (a) Linux `fast_trig_helper_contract_links_and_matches_exact_bits`
+failed with `ld.lld: undefined symbol: sqrt` because the C math objects keep an external sqrt
+under `-fno-builtin` and glibc keeps sqrt in libm; `54a1f44f` adds `-lm` on non-Windows only.
+(b) Windows `string_owner_moves` failed with diagnostics at byte 303/line 10 col 13 instead of
+byte 220/line 8 col 13; that span exactly matches the `Vec<R>` source from concurrent
+`vector_and_map_owner_moves`, proving the two tests shared a pid+`SystemTime` nonce path on a
+repeated Windows clock tick; `3cfccffd` adds a process-local atomic counter, leaving all
+assertions unchanged. R19 was reopened again for these two fixes.
+
 Qualification attempt run [52648169628](https://github.com/robzilla1738/slime/actions/runs/52648169628)
 (Linux performance comparison) still missed the inherited R18 frozen caps: dispatch.check_ms
 15.34 -> 24.48 ms (+59.6% > 2%), shop.check_ms 21.01 -> 37.335 ms (+77.7% > 2%),
 dispatch.release_build_ms +13.0%, shop.release_build_ms +13.0%; the 15% working guard also
 flagged candidate dispatch.release_build_ms (+15.6%/+19.3%), shop.release_build_ms
-(+16.5%/+16.8%) and shop.cache_bytes 98280 -> 114232 (+16.2%). The owner decision remains open.
+(+16.5%/+16.8%) and shop.cache_bytes 98280 -> 114232 (+16.2%). The owner decision remains open. The follow-up performance run
+[52652183451](https://github.com/robzilla1738/slime/actions/runs/52652183451) on `4cc90f0b`
+still missed the frozen 2% check caps: dispatch.check_ms 15.34 -> 16.525 ms (+7.7%) and
+shop.check_ms 21.01 -> 24.9 ms (+18.5%); the 15% working guard passed on that run.
+
 
 Remaining pre-merge facts and risks:
 
