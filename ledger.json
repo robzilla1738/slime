@@ -226,12 +226,6 @@
   }
  },
  "active": {
-  "H08": {
-   "agent": "ash",
-   "branch": "v0.1.0/work/H08-split-the-checker-so-eight-tracks-can-wo",
-   "since": "2026-12-30T02:10:07Z",
-   "until": "2026-12-30T14:10:07Z"
-  },
   "H11": {
    "agent": "spruce",
    "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
@@ -321,6 +315,14 @@
   }
  },
  "review": {
+  "H08": {
+   "agent": "ash",
+   "branch": "v0.1.0/work/H08-split-the-checker-so-eight-tracks-can-wo",
+   "commit": "f81479f7b8d5a12b60d8ced2ec2ffd147c2dfec8",
+   "evidence": "docs/v0.1.0/evidence/orders/H08/README.md",
+   "since": "2026-12-30T02:10:07Z",
+   "submitted": "2026-12-30T02:10:51Z"
+  },
   "H10": {
    "agent": "willow",
    "branch": "v0.1.0/work/H10-split-the-native-backend",
