@@ -125,7 +125,7 @@ fn native_shop_emits_delta_snapshots_redacts_secrets_and_reports_saturation() {
     )
     .expect("write pol1");
     let mut child = Command::new(&bin)
-        .args(["--db", db1.to_str().unwrap(), "--port", "0"])
+        .args(["--db", db1.to_str().expect("utf8 db1"), "--port", "0"])
         .env("SLIME_GRANT_NET", "loopback")
         .env("SLIME_GRANT_DB", &db1)
         .env("SLIME_RECORD_OUT", &arc1)
@@ -168,7 +168,7 @@ fn native_shop_emits_delta_snapshots_redacts_secrets_and_reports_saturation() {
     let pol2 = dir.path().join("sat.toml");
     fs::write(&pol2, "[record]\nmode = \"all\"\n[limits]\nmax_ring_events = 3\n").expect("write pol2");
     let mut child2 = Command::new(&bin)
-        .args(["--db", db2.to_str().unwrap(), "--port", "0"])
+        .args(["--db", db2.to_str().expect("utf8 db2"), "--port", "0"])
         .env("SLIME_GRANT_NET", "loopback")
         .env("SLIME_GRANT_DB", &db2)
         .env("SLIME_RECORD_OUT", &arc2)
@@ -235,7 +235,7 @@ fn cli_rewind_recovers_torn_wrapped_slmrng01_ring() {
     fs::write(&ring_path, &torn).expect("write ring");
 
     let out = Command::new(slime_bin())
-        .args(["rewind", ring_path.to_str().unwrap(), "--json"])
+        .args(["rewind", ring_path.to_str().expect("utf8 ring_path"), "--json"])
         .output()
         .expect("run slime rewind");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -282,7 +282,7 @@ fn native_shop_flight_history_mmap_ring_survives_sigkill_and_wraps() {
     )
     .expect("write ring.toml");
     let mut child = Command::new(&bin)
-        .args(["--db", db.to_str().unwrap(), "--port", "0"])
+        .args(["--db", db.to_str().expect("utf8 db"), "--port", "0"])
         .env("SLIME_GRANT_NET", "loopback")
         .env("SLIME_GRANT_DB", &db)
         .env("SLIME_RECORD_OUT", &ring_path)
@@ -325,7 +325,7 @@ fn native_shop_flight_history_mmap_ring_survives_sigkill_and_wraps() {
     let pol_c = dir.path().join("cnt.toml");
     fs::write(&pol_c, "[record]\nmode = \"all\"\ntier = \"counters\"\n").expect("write cnt.toml");
     let mut child_c = Command::new(&bin)
-        .args(["--db", db_c.to_str().unwrap(), "--port", "0"])
+        .args(["--db", db_c.to_str().expect("utf8 db_c"), "--port", "0"])
         .env("SLIME_GRANT_NET", "loopback")
         .env("SLIME_GRANT_DB", &db_c)
         .env("SLIME_RECORD_OUT", &arc_c)
