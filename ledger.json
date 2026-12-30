@@ -506,24 +506,6 @@
   }
  },
  "active": {
-  "D05": {
-   "agent": "d05-builder",
-   "branch": "v0.1.0/work/D05-safe-cryptography-by-default",
-   "commit": "f8e2c4bf9b11bda187d5421f2b7d7226b7ee118f",
-   "evidence": "docs/v0.1.0/evidence/orders/D05/README.md",
-   "returned": "Round 2 review at 4f2b7a6fe98d3109596be54e1cd0e95c0d551cb9 (PR #103; ledger submit f8e2c4bf) verified all 14 Round 1 fixes clean (10/11 in d05_review_secret_adversarial; C ASan+UBSan PASS incl. SIZE_MAX and nonce overlap; pure-Slime 13/13 incl. all 3 Ed25519 small-order rejections; NonceGen E0407; VM/JIT/native 255/255/255; h08 2/2; 13/13 SHA-256 OK; zero /Users/), but reproduced 5 concrete defects (4 in d05_review_round2_adversarial.rs + 1 consumer E0221): (1) Secret.declassify_ciphertext(p.ct) in calls.rs:514-517 uses place_root_local and wipes unrelated sibling secret field p.secret (if p.secret == 42i32 got []); (2) Secret.declassify_ct_bit (calls.rs:290-294,376-378; t13_t20_t21.rs:340-345) has no branch_depth==0 check, no &1u8 mask, and no audit/trust restriction \u2014 arbitrary full secret byte declassified inside if pub_cond got []; (3) inline a.as_slice()[0usize] drops DIRECT element taint (if/div got []) unlike let sl = a.as_slice(); (4) String.push_str(s.expose_secret()) drops taint (Record.emit(buf.as_str()) got []); (5) real path-dep consumer [dependencies] crypto = { path = 'std/crypto' } fails with two E0221 errors because std/crypto/native/*.c sits inside the non-trusted std/crypto package root (split native/ outside std/crypto/ \u2014 avoid runtime/ to keep C01's 42,009 ratchet intact).",
-   "since": "2026-12-30T12:36:41Z",
-   "submitted": "2026-12-30T13:51:25Z",
-   "until": "2026-12-31T01:58:47Z",
-   "writes": [
-    "crates/slime-check/src/calls/methods.rs",
-    "crates/slime-check/src/checker/incremental.rs",
-    "crates/slime-check/src/secret",
-    "crates/slime-lower/src/t13_t20_t21.rs",
-    "std/crypto",
-    "std/crypto_native"
-   ]
-  },
   "D07": {
    "agent": "d07-builder",
    "branch": "v0.1.0/work/D07-let-types-clean-up-after-themselves",
@@ -816,6 +798,23 @@
    "writes": [
     "std/text",
     "std/utf8.slime"
+   ]
+  },
+  "D05": {
+   "agent": "d05-builder",
+   "branch": "v0.1.0/work/D05-safe-cryptography-by-default",
+   "commit": "e84823c891f2fb984708a177b146e9e32b6a9d46",
+   "evidence": "docs/v0.1.0/evidence/orders/D05/README.md",
+   "returned": "Round 2 review at 4f2b7a6fe98d3109596be54e1cd0e95c0d551cb9 (PR #103; ledger submit f8e2c4bf) verified all 14 Round 1 fixes clean (10/11 in d05_review_secret_adversarial; C ASan+UBSan PASS incl. SIZE_MAX and nonce overlap; pure-Slime 13/13 incl. all 3 Ed25519 small-order rejections; NonceGen E0407; VM/JIT/native 255/255/255; h08 2/2; 13/13 SHA-256 OK; zero /Users/), but reproduced 5 concrete defects (4 in d05_review_round2_adversarial.rs + 1 consumer E0221): (1) Secret.declassify_ciphertext(p.ct) in calls.rs:514-517 uses place_root_local and wipes unrelated sibling secret field p.secret (if p.secret == 42i32 got []); (2) Secret.declassify_ct_bit (calls.rs:290-294,376-378; t13_t20_t21.rs:340-345) has no branch_depth==0 check, no &1u8 mask, and no audit/trust restriction \u2014 arbitrary full secret byte declassified inside if pub_cond got []; (3) inline a.as_slice()[0usize] drops DIRECT element taint (if/div got []) unlike let sl = a.as_slice(); (4) String.push_str(s.expose_secret()) drops taint (Record.emit(buf.as_str()) got []); (5) real path-dep consumer [dependencies] crypto = { path = 'std/crypto' } fails with two E0221 errors because std/crypto/native/*.c sits inside the non-trusted std/crypto package root (split native/ outside std/crypto/ \u2014 avoid runtime/ to keep C01's 42,009 ratchet intact).",
+   "since": "2026-12-30T12:36:41Z",
+   "submitted": "2026-12-30T14:07:52Z",
+   "writes": [
+    "crates/slime-check/src/calls/methods.rs",
+    "crates/slime-check/src/checker/incremental.rs",
+    "crates/slime-check/src/secret",
+    "crates/slime-lower/src/t13_t20_t21.rs",
+    "std/crypto",
+    "std/crypto_native"
    ]
   },
   "V05": {
