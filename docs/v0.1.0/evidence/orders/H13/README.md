@@ -195,6 +195,9 @@ fixed in `7dee3fe3`:
 2. `git diff --check` flagged trailing blank lines at EOF in 10 new command
    files; those files now end with exactly one newline.
 
+The crate now has 436 `#[test]` functions (432 at base plus our 4 new tests),
+restoring the two lost tests while keeping the new coverage.
+
 Verification on `7dee3fe3`:
 
 ```sh
