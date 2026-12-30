@@ -5,8 +5,8 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use slime_db::{CompletionKind, DocumentSymbol, SlimeDb, SymbolKind};
-use slime_diagnostics::{Diagnostic, FileId, Severity, SourceFile, Span};
+use slime_db::{CompletionKind, DocumentSymbol, InlayHintKind, SlimeDb, SymbolKind};
+use slime_diagnostics::{Diagnostic, FileId, LabelStyle, Severity, SourceFile, Span};
 use slime_pkg::TargetKind;
 
 use crate::json::{obj, parse_json, JsonValue};
@@ -200,12 +200,31 @@ impl LspServer {
                             ("definitionProvider", JsonValue::Bool(true)),
                             ("referencesProvider", JsonValue::Bool(true)),
                             ("documentSymbolProvider", JsonValue::Bool(true)),
+                            ("workspaceSymbolProvider", JsonValue::Bool(true)),
+                            (
+                                "renameProvider",
+                                obj([("prepareProvider", JsonValue::Bool(true))]),
+                            ),
+                            (
+                                "signatureHelpProvider",
+                                obj([(
+                                    "triggerCharacters",
+                                    JsonValue::Array(vec![
+                                        JsonValue::String("(".to_string()),
+                                        JsonValue::String(",".to_string()),
+                                    ]),
+                                )]),
+                            ),
+                            ("inlayHintProvider", JsonValue::Bool(true)),
                             ("documentFormattingProvider", JsonValue::Bool(true)),
                             (
                                 "codeActionProvider",
                                 obj([(
                                     "codeActionKinds",
-                                    JsonValue::Array(vec![JsonValue::String("quickfix".to_string())]),
+                                    JsonValue::Array(vec![
+                                        JsonValue::String("quickfix".to_string()),
+                                        JsonValue::String("refactor".to_string()),
+                                    ]),
                                 )]),
                             ),
                             (
@@ -243,6 +262,9 @@ impl LspServer {
                 {
                     self.open_versions.remove(uri);
                     if let Some(path) = self.workspace_path_for_uri(uri) {
+                        if let Some(fid) = self.file_id_for_uri(uri) {
+                            self.line_indexes.borrow_mut().remove(&fid);
+                        }
                         if let Ok(rep) = self.db.revert_overlay(&path) {
                             let mut out = vec![self.publish_diagnostics_for_uri(uri)];
                             for dep_name in &rep.invalidated_dependents {
@@ -302,10 +324,50 @@ impl LspServer {
             "textDocument/documentSymbol" => {
                 (self.handle_req(id, params, Self::on_doc_symbols), false)
             }
+            "workspace/symbol" => {
+                (self.handle_req(id, params, Self::on_workspace_symbol), false)
+            }
+            "textDocument/prepareRename" => {
+                (self.handle_req(id, params, Self::on_prepare_rename), false)
+            }
+            "textDocument/rename" => {
+                let out = id
+                    .map(|rid| match params {
+                        Some(p) => match self.on_rename(p) {
+                            Ok(val) => vec![rpc_ok(rid, val)],
+                            Err(msg) => vec![rpc_error(rid, -32602, &msg)],
+                        },
+                        None => vec![rpc_error(rid, -32602, "Missing params")],
+                    })
+                    .unwrap_or_default();
+                (out, false)
+            }
+            "textDocument/signatureHelp" => {
+                (self.handle_req(id, params, Self::on_signature_help), false)
+            }
+            "textDocument/inlayHint" => {
+                (self.handle_req(id, params, Self::on_inlay_hint), false)
+            }
             "textDocument/completion" => (self.handle_req(id, params, Self::on_completion), false),
             "textDocument/formatting" => (self.handle_req(id, params, Self::on_formatting), false),
             "textDocument/codeAction" => (self.handle_req(id, params, Self::on_code_action), false),
             "textDocument/codeLens" => (self.handle_req(id, params, Self::on_code_lens), false),
+            "slime/diagnosticsGrouped"
+            | "slime/typeAtPoint"
+            | "slime/expansionOrigin"
+            | "slime/legalNextCalls"
+            | "slime/ownerChain"
+            | "slime/capabilityPaths"
+            | "slime/affectedTests"
+            | "slime/snapshot" => {
+                let out = id
+                    .map(|rid| match self.unified_query(method, params) {
+                        Ok(val) => vec![rpc_ok(rid, val)],
+                        Err(msg) => vec![rpc_error(rid, -32602, &msg)],
+                    })
+                    .unwrap_or_default();
+                (out, false)
+            }
             "slime/inspectLayout" | "slime/explainAllocation" | "slime/explainSize" => {
                 let out = id.map(|rid| match self.cost_request(method,params) {
                     Ok(report)=>vec![rpc_ok(rid,report)],
@@ -566,7 +628,11 @@ impl LspServer {
         let Some(h) = self.db.hover_cross_pkg(fid, off as u32) else {
             return Ok(JsonValue::Null);
         };
-        let range_src = self.db.source(h.span.file).unwrap_or(src);
+        let range_src = self
+            .db
+            .resolve_source_file(h.span.file)
+            .map(SourceFile::source)
+            .unwrap_or(src);
         Ok(obj([
             (
                 "contents",
@@ -595,10 +661,14 @@ impl LspServer {
         };
         let target_uri = self
             .db
-            .file_path(loc.file)
-            .map(|p| self.uri_for_db_path(p, uri))
+            .resolve_source_file(loc.file)
+            .map(|sf| self.uri_for_db_path(sf.name(), uri))
             .unwrap_or_else(|| uri.to_string());
-        let target_src = self.db.source(loc.file).unwrap_or(src);
+        let target_src = self
+            .db
+            .resolve_source_file(loc.file)
+            .map(SourceFile::source)
+            .unwrap_or(src);
         Ok(obj([
             ("uri", JsonValue::String(target_uri)),
             ("range", self.span_range(loc.file, target_src, loc.span)),
@@ -616,16 +686,20 @@ impl LspServer {
         let Some(off) = self.lsp_offset(fid, src, line, col) else {
             return Ok(JsonValue::Array(Vec::new()));
         };
-        let locs = self.db.references(fid, off as u32);
+        let locs = self.db.references_cross_pkg(fid, off as u32);
         let items: Vec<JsonValue> = locs
             .into_iter()
             .map(|loc| {
                 let target_uri = self
                     .db
-                    .file_path(loc.file)
-                    .map(|p| self.uri_for_db_path(p, uri))
+                    .resolve_source_file(loc.file)
+                    .map(|sf| self.uri_for_db_path(sf.name(), uri))
                     .unwrap_or_else(|| uri.to_string());
-                let target_src = self.db.source(loc.file).unwrap_or(src);
+                let target_src = self
+                    .db
+                    .resolve_source_file(loc.file)
+                    .map(SourceFile::source)
+                    .unwrap_or(src);
                 obj([
                     ("uri", JsonValue::String(target_uri)),
                     ("range", self.span_range(loc.file, target_src, loc.span)),
@@ -703,11 +777,12 @@ impl LspServer {
         let Some(off) = self.lsp_offset(fid, src, line, col) else {
             return Ok(JsonValue::Array(Vec::new()));
         };
-        let items: Vec<JsonValue> = self
-            .db
-            .completions_cross_pkg(fid, off as u32)
+        let next = self.db.legal_next_calls(fid, off as u32);
+        let items: Vec<JsonValue> = next
+            .calls
             .into_iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(rank, c)| {
                 let kind = match c.kind {
                     CompletionKind::Method => 2,
                     CompletionKind::Function => 3,
@@ -719,21 +794,280 @@ impl LspServer {
                     CompletionKind::Type => 22,
                     CompletionKind::Keyword => 14,
                 };
-                if let Some(detail) = c.detail {
-                    obj([
-                        ("label", JsonValue::String(c.label)),
-                        ("kind", JsonValue::Number(kind as f64)),
-                        ("detail", JsonValue::String(detail)),
-                    ])
-                } else {
-                    obj([
-                        ("label", JsonValue::String(c.label)),
-                        ("kind", JsonValue::Number(kind as f64)),
-                    ])
+                let mut detail_parts = Vec::new();
+                if let Some(d) = c.detail {
+                    detail_parts.push(d);
                 }
+                if !c.requires_caps.is_empty() {
+                    detail_parts.push(format!("uses {{ {} }}", c.requires_caps.join(", ")));
+                }
+                if let Some(reason) = c.blocked_reason {
+                    detail_parts.push(format!("blocked: {reason}"));
+                } else if let Some(warn) = c.alloc_warning {
+                    detail_parts.push(warn);
+                }
+                let sort_prefix = if c.callable_now { "0" } else { "1" };
+                let mut map = BTreeMap::from([
+                    ("label".to_string(), JsonValue::String(c.label)),
+                    ("kind".to_string(), JsonValue::Number(kind as f64)),
+                    (
+                        "sortText".to_string(),
+                        JsonValue::String(format!("{sort_prefix}_{rank:05}")),
+                    ),
+                ]);
+                if !detail_parts.is_empty() {
+                    map.insert(
+                        "detail".to_string(),
+                        JsonValue::String(detail_parts.join(" · ")),
+                    );
+                }
+                JsonValue::Object(map)
             })
             .collect();
         Ok(JsonValue::Array(items))
+    }
+
+    fn doc_change_json(&self, uri: &str, edits: Vec<JsonValue>) -> JsonValue {
+        let version = self
+            .open_versions
+            .get(uri)
+            .and_then(|v| *v)
+            .map_or(JsonValue::Null, |v| JsonValue::Number(f64::from(v)));
+        let td = crate::json::ObjBuilder::new()
+            .s("uri", uri)
+            .val("version", version)
+            .build();
+        crate::json::ObjBuilder::new()
+            .val("textDocument", td)
+            .val("edits", JsonValue::Array(edits))
+            .build()
+    }
+
+    fn on_workspace_symbol(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
+        let query = params.get("query").and_then(JsonValue::as_str).unwrap_or("");
+        let items: Vec<JsonValue> = self
+            .db
+            .workspace_symbols(query)
+            .into_iter()
+            .filter_map(|sym| {
+                let sf = self.db.resolve_source_file(sym.file)?;
+                let uri = self.uri_for_db_path(&sym.path, &sym.path);
+                let loc = crate::json::ObjBuilder::new()
+                    .str("uri", uri)
+                    .val("range", span_to_lsp_range(sf, sym.span))
+                    .build();
+                let mut b = crate::json::ObjBuilder::new()
+                    .str("name", sym.name)
+                    .val("kind", symbol_kind(sym.kind))
+                    .val("location", loc);
+                if let Some(container) = sym.container_name {
+                    b = b.str("containerName", container);
+                }
+                Some(b.build())
+            })
+            .collect();
+        Ok(JsonValue::Array(items))
+    }
+
+    fn on_prepare_rename(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
+        let (uri, line, col) = extract_text_pos(params)?;
+        let Some(fid) = self.file_id_for_uri(uri) else {
+            return Ok(JsonValue::Null);
+        };
+        let Some(src) = self.db.source(fid) else {
+            return Ok(JsonValue::Null);
+        };
+        let Some(off) = self.lsp_offset(fid, src, line, col) else {
+            return Ok(JsonValue::Null);
+        };
+        let Some(target) = self.db.prepare_rename(fid, off as u32) else {
+            return Ok(JsonValue::Null);
+        };
+        Ok(crate::json::ObjBuilder::new()
+            .val("range", self.span_range(fid, src, target.span))
+            .str("placeholder", target.placeholder)
+            .build())
+    }
+
+    fn on_rename(&self, params: &JsonValue) -> Result<JsonValue, String> {
+        let (uri, line, col) = extract_text_pos(params).map_err(str::to_owned)?;
+        let new_name = params
+            .get("newName")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "missing newName".to_owned())?;
+        let fid = self
+            .file_id_for_uri(uri)
+            .ok_or_else(|| "document is not open".to_owned())?;
+        let src = self
+            .db
+            .source(fid)
+            .ok_or_else(|| "document source missing".to_owned())?;
+        let off = self
+            .lsp_offset(fid, src, line, col)
+            .ok_or_else(|| "position outside document".to_owned())?;
+        let plan = self.db.plan_rename(fid, off as u32, new_name)?;
+        let mut by_uri: BTreeMap<String, Vec<JsonValue>> = BTreeMap::new();
+        for edit in plan.edits {
+            let target_uri = self.uri_for_db_path(&edit.path, uri);
+            let target_src = self
+                .db
+                .resolve_source_file(edit.file)
+                .map(SourceFile::source)
+                .unwrap_or(src);
+            by_uri.entry(target_uri).or_default().push(
+                crate::json::ObjBuilder::new()
+                    .val("range", self.span_range(edit.file, target_src, edit.span))
+                    .str("newText", edit.new_text)
+                    .build(),
+            );
+        }
+        let doc_changes: Vec<JsonValue> = by_uri
+            .iter()
+            .map(|(doc_uri, edits)| self.doc_change_json(doc_uri, edits.clone()))
+            .collect();
+        let changes_map = by_uri
+            .into_iter()
+            .map(|(k, v)| (k, JsonValue::Array(v)))
+            .collect();
+        Ok(crate::json::ObjBuilder::new()
+            .val("changes", JsonValue::Object(changes_map))
+            .val("documentChanges", JsonValue::Array(doc_changes))
+            .build())
+    }
+
+    fn on_signature_help(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
+        let (uri, line, col) = extract_text_pos(params)?;
+        let Some(fid) = self.file_id_for_uri(uri) else {
+            return Ok(JsonValue::Null);
+        };
+        let Some(src) = self.db.source(fid) else {
+            return Ok(JsonValue::Null);
+        };
+        let Some(off) = self.lsp_offset(fid, src, line, col) else {
+            return Ok(JsonValue::Null);
+        };
+        let Some(sig) = self.db.signature_help(fid, off as u32) else {
+            return Ok(JsonValue::Null);
+        };
+        let parameters: Vec<JsonValue> = sig
+            .parameters
+            .into_iter()
+            .map(|p| crate::json::ObjBuilder::new().str("label", p.label).build())
+            .collect();
+        let mut sig_b = crate::json::ObjBuilder::new()
+            .str("label", sig.label)
+            .val("parameters", JsonValue::Array(parameters));
+        if !sig.requires_caps.is_empty() {
+            sig_b = sig_b.str("documentation", format!("uses {{ {} }}", sig.requires_caps.join(", ")));
+        }
+        Ok(crate::json::ObjBuilder::new()
+            .val("signatures", JsonValue::Array(vec![sig_b.build()]))
+            .n("activeSignature", 0.0)
+            .n("activeParameter", sig.active_parameter as f64)
+            .build())
+    }
+
+    fn on_inlay_hint(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
+        let uri = params
+            .get("textDocument")
+            .and_then(|td| td.get("uri"))
+            .and_then(JsonValue::as_str)
+            .ok_or("missing textDocument.uri")?;
+        let Some(fid) = self.file_id_for_uri(uri) else {
+            return Ok(JsonValue::Array(Vec::new()));
+        };
+        let Some(src) = self.db.source(fid) else {
+            return Ok(JsonValue::Array(Vec::new()));
+        };
+        let (start, end) = if let Some(range) = params.get("range") {
+            let s = extract_pos(range.get("start"))
+                .and_then(|(l, c)| self.lsp_offset(fid, src, l, c))
+                .unwrap_or(0);
+            let e = extract_pos(range.get("end"))
+                .and_then(|(l, c)| self.lsp_offset(fid, src, l, c))
+                .unwrap_or(src.len());
+            (s as u32, e.max(s) as u32)
+        } else {
+            (0, src.len() as u32)
+        };
+        let items: Vec<JsonValue> = self
+            .db
+            .inlay_hints(fid, Span::new(fid, start, end))
+            .into_iter()
+            .map(|h| {
+                let (line, col) = self.offset_pos(fid, src, h.offset as usize);
+                let kind = match h.kind {
+                    InlayHintKind::Borrow => 2,
+                    InlayHintKind::Cost => 1,
+                };
+                crate::json::ObjBuilder::new()
+                    .val("position", pos_json(line, col))
+                    .str("label", h.label)
+                    .n("kind", f64::from(kind))
+                    .b("paddingRight", true)
+                    .build()
+            })
+            .collect();
+        Ok(JsonValue::Array(items))
+    }
+
+    fn unified_query(&self, method: &str, params: Option<&JsonValue>) -> Result<JsonValue, String> {
+        let p = params.ok_or_else(|| "missing parameters".to_owned())?;
+        let uri = p
+            .get("textDocument")
+            .and_then(|td| td.get("uri"))
+            .and_then(JsonValue::as_str)
+            .or_else(|| p.get("uri").and_then(JsonValue::as_str))
+            .ok_or_else(|| "missing textDocument.uri".to_owned())?;
+        let fid = self
+            .file_id_for_uri(uri)
+            .ok_or_else(|| "document is not open".to_owned())?;
+        let src = self
+            .db
+            .source(fid)
+            .ok_or_else(|| "document source missing".to_owned())?;
+        let pos_offset = p
+            .get("position")
+            .and_then(|pos| extract_pos(Some(pos)))
+            .and_then(|(l, c)| self.lsp_offset(fid, src, l, c))
+            .map(|o| o as u32);
+        let offset = pos_offset.or_else(|| p.get("offset").and_then(JsonValue::as_usize).map(|o| o as u32));
+        match method {
+            "slime/snapshot" => {
+                let digest = self.db.snapshot_digest(fid);
+                let diags = self.diagnostics_for_uri(uri, fid);
+                Ok(obj([
+                    ("schema_version", JsonValue::Number(2.0)),
+                    ("uri", JsonValue::String(uri.to_owned())),
+                    ("snapshot_digest", digest.map_or(JsonValue::Null, JsonValue::String)),
+                    ("error_count", JsonValue::Number(diags.iter().filter(|d| d.is_error()).count() as f64)),
+                    ("warning_count", JsonValue::Number(diags.iter().filter(|d| d.severity == Severity::Warning).count() as f64)),
+                ]))
+            }
+            "slime/diagnosticsGrouped" => {
+                let diags = self.diagnostics_for_uri(uri, fid);
+                let digest = self.db.snapshot_digest(fid);
+                let sm = self.db.full_source_map();
+                let json = slime_diagnostics::render_diagnostics_grouped_json(
+                    &diags,
+                    &sm,
+                    digest.as_deref(),
+                    if diags.iter().any(Diagnostic::is_error) {
+                        Some("slime fix --plan")
+                    } else {
+                        Some("ok")
+                    },
+                );
+                parse_json(&json).map_err(|e| e.to_string())
+            }
+            "slime/typeAtPoint"
+            | "slime/expansionOrigin"
+            | "slime/legalNextCalls"
+            | "slime/ownerChain"
+            | "slime/capabilityPaths"
+            | "slime/affectedTests" => unified_query_json(&self.db, fid, method, offset),
+            _ => Err(format!("unknown slime query `{method}`")),
+        }
     }
 
     fn on_code_action(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
@@ -774,8 +1108,7 @@ impl LspServer {
             .lsp_offset(fid, src, el, ec)
             .unwrap_or(src.len())
             .max(req_start);
-        let mut all = self.db.diagnostics(fid);
-        all.extend(self.db.cross_pkg_diagnostics_for_file(fid));
+        let all = self.diagnostics_for_uri(uri, fid);
         let mut actions = Vec::new();
         for diag in &all {
             if diag.suggestions.is_empty() {
@@ -795,31 +1128,51 @@ impl LspServer {
             if !diag_hits {
                 continue;
             }
-            let lsp_diag = self.with_line_index(fid, src, |file| diag_to_lsp(file, diag));
+            let lsp_diag = self.diag_to_lsp_resolved(uri, fid, src, diag);
             for sugg in &diag.suggestions {
                 let target_fid = if sugg.span.file.is_dummy() {
                     fid
                 } else {
                     sugg.span.file
                 };
+                let verified = self.db.verify_fix_compiles(target_fid, sugg);
+                let is_operand_cast = sugg.message.starts_with("convert right operand to `")
+                    || sugg.message.starts_with("convert left operand to `");
+                // Safe quickfixes and binary-op numeric casts must compile cleanly before offer.
+                if (sugg.is_safe() || is_operand_cast) && !verified {
+                    continue;
+                }
                 let target_uri = self
                     .db
-                    .file_path(target_fid)
-                    .map(|p| self.uri_for_db_path(p, uri))
+                    .resolve_source_file(target_fid)
+                    .map(|sf| self.uri_for_db_path(sf.name(), uri))
                     .unwrap_or_else(|| uri.to_string());
-                let target_src = self.db.source(target_fid).unwrap_or(src);
+                let target_src = self
+                    .db
+                    .resolve_source_file(target_fid)
+                    .map(SourceFile::source)
+                    .unwrap_or(src);
                 let text_edit = obj([
                     ("range", self.span_range(target_fid, target_src, sugg.span)),
                     ("newText", JsonValue::String(sugg.replacement.clone())),
                 ]);
-                let changes = obj([(target_uri.as_str(), JsonValue::Array(vec![text_edit]))]);
-                actions.push(obj([
-                    ("title", JsonValue::String(sugg.message.clone())),
-                    ("kind", JsonValue::String("quickfix".to_string())),
-                    ("isPreferred", JsonValue::Bool(sugg.is_safe())),
-                    ("diagnostics", JsonValue::Array(vec![lsp_diag.clone()])),
-                    ("edit", obj([("changes", changes)])),
-                ]));
+                let changes = crate::json::ObjBuilder::new()
+                    .val(&target_uri, JsonValue::Array(vec![text_edit.clone()]))
+                    .build();
+                let doc_changes = JsonValue::Array(vec![self.doc_change_json(&target_uri, vec![text_edit])]);
+                let edit = crate::json::ObjBuilder::new()
+                    .val("changes", changes)
+                    .val("documentChanges", doc_changes)
+                    .build();
+                actions.push(
+                    crate::json::ObjBuilder::new()
+                        .str("title", sugg.message.clone())
+                        .s("kind", "quickfix")
+                        .b("isPreferred", (sugg.is_safe() || is_operand_cast) && verified)
+                        .val("diagnostics", JsonValue::Array(vec![lsp_diag.clone()]))
+                        .val("edit", edit)
+                        .build(),
+                );
             }
         }
         Ok(JsonValue::Array(actions))
@@ -894,30 +1247,77 @@ impl LspServer {
         ])]))
     }
 
+    fn diagnostics_for_uri(&self, uri: &str, fid: FileId) -> Vec<Diagnostic> {
+        let src = self.db.source(fid).unwrap_or("");
+        let package = file_uri_to_path(uri)
+            .filter(|_| self.single_buffer)
+            .and_then(|path| slime_pkg::check_buffer(&path, src, self.target));
+        package.unwrap_or_else(|| {
+            let mut local = self.db.diagnostics(fid);
+            // In particular, a valid imported name can look unbound
+            // in isolation. Recheck the live graph before publishing it.
+            if local.iter().any(slime_diagnostics::Diagnostic::is_error) {
+                if let Some(linked) = self.db.linked_entry(fid) {
+                    return linked.diagnostics;
+                }
+            }
+            local.extend(self.db.cross_pkg_diagnostics_for_file(fid));
+            local
+        })
+    }
+
+    fn diag_to_lsp_resolved(&self, fallback_uri: &str, fid: FileId, src: &str, d: &Diagnostic) -> JsonValue {
+        let span = d.primary_span().unwrap_or(Span::DUMMY);
+        let range = if span.file.is_dummy() {
+            obj([("start", pos_json(0, 0)), ("end", pos_json(0, 0))])
+        } else if span.file == fid {
+            self.span_range(fid, src, span)
+        } else if let Some(sf) = self.db.resolve_source_file(span.file) {
+            span_to_lsp_range(sf, span)
+        } else {
+            self.span_range(fid, src, span)
+        };
+        let related: Vec<JsonValue> = d
+            .labels
+            .iter()
+            .filter(|l| l.style == LabelStyle::Secondary && !l.span.file.is_dummy())
+            .map(|l| {
+                let (loc_uri, loc_range) = if l.span.file == fid {
+                    (fallback_uri.to_owned(), self.span_range(fid, src, l.span))
+                } else if let Some(sf) = self.db.resolve_source_file(l.span.file) {
+                    (self.uri_for_db_path(sf.name(), fallback_uri), span_to_lsp_range(sf, l.span))
+                } else {
+                    (fallback_uri.to_owned(), self.span_range(fid, src, l.span))
+                };
+                obj([
+                    (
+                        "location",
+                        obj([
+                            ("uri", JsonValue::String(loc_uri)),
+                            ("range", loc_range),
+                        ]),
+                    ),
+                    ("message", JsonValue::String(l.message.clone())),
+                ])
+            })
+            .collect();
+        let mut map = build_lsp_diag_map(range, d);
+        if !related.is_empty() {
+            map.insert("relatedInformation".to_owned(), JsonValue::Array(related));
+        }
+        JsonValue::Object(map)
+    }
+
     fn publish_diagnostics_for_uri(&self, uri: &str) -> JsonValue {
         let diags = if let Some(fid) = self.file_id_for_uri(uri) {
             let src = self.db.source(fid).unwrap_or("");
-            let package = file_uri_to_path(uri)
-                .filter(|_| self.single_buffer)
-                .and_then(|path| slime_pkg::check_buffer(&path, src, self.target));
-            let all = package.unwrap_or_else(|| {
-                let mut local = self.db.diagnostics(fid);
-                // In particular, a valid imported name can look unbound
-                // in isolation. Recheck the live graph before publishing it.
-                if local.iter().any(slime_diagnostics::Diagnostic::is_error) {
-                    if let Some(linked) = self.db.linked_entry(fid) {
-                        return linked.diagnostics;
-                    }
-                }
-                local.extend(self.db.cross_pkg_diagnostics_for_file(fid));
-                local
-            });
+            let all = self.diagnostics_for_uri(uri, fid);
             if all.is_empty() {
                 Vec::new()
             } else {
-                self.with_line_index(fid, src, |file| {
-                    all.into_iter().map(|d| diag_to_lsp(file, &d)).collect()
-                })
+                all.into_iter()
+                    .map(|d| self.diag_to_lsp_resolved(uri, fid, src, &d))
+                    .collect()
             }
         } else {
             Vec::new()
@@ -1045,17 +1445,7 @@ fn sym_to_json(file: &SourceFile, s: &DocumentSymbol) -> JsonValue {
     ])
 }
 
-fn diag_to_lsp(file: &SourceFile, d: &Diagnostic) -> JsonValue {
-    let span = d
-        .labels
-        .first()
-        .map(|l| l.span)
-        .unwrap_or(Span::DUMMY);
-    let range = if span.file.is_dummy() {
-        obj([("start", pos_json(0, 0)), ("end", pos_json(0, 0))])
-    } else {
-        span_to_lsp_range(file, span)
-    };
+fn build_lsp_diag_map(range: JsonValue, d: &Diagnostic) -> BTreeMap<String, JsonValue> {
     let severity = match d.severity {
         Severity::Error => 1,
         Severity::Warning => 2,
@@ -1065,42 +1455,44 @@ fn diag_to_lsp(file: &SourceFile, d: &Diagnostic) -> JsonValue {
         .code
         .map(|c| JsonValue::String(c.as_str().to_string()))
         .unwrap_or(JsonValue::Null);
-    obj([
-        ("range", range),
-        ("severity", JsonValue::Number(severity as f64)),
-        ("code", code_str),
-        ("source", JsonValue::String("slime".to_string())),
-        ("message", JsonValue::String(d.message.clone())),
+    let data = obj([
+        ("schema_version", JsonValue::Number(2.0)),
+        ("rule", JsonValue::String(d.rule().to_owned())),
+        (
+            "notes",
+            JsonValue::Array(d.notes.iter().cloned().map(JsonValue::String).collect()),
+        ),
+        (
+            "helps",
+            JsonValue::Array(d.helps.iter().cloned().map(JsonValue::String).collect()),
+        ),
+    ]);
+    BTreeMap::from([
+        ("range".to_owned(), range),
+        ("severity".to_owned(), JsonValue::Number(severity as f64)),
+        ("code".to_owned(), code_str),
+        ("source".to_owned(), JsonValue::String("slime".to_string())),
+        ("message".to_owned(), JsonValue::String(d.message.clone())),
+        ("data".to_owned(), data),
     ])
 }
 
+fn diag_to_lsp(file: &SourceFile, d: &Diagnostic) -> JsonValue {
+    let span = d.primary_span().unwrap_or(Span::DUMMY);
+    let range = if span.file.is_dummy() {
+        obj([("start", pos_json(0, 0)), ("end", pos_json(0, 0))])
+    } else {
+        span_to_lsp_range(file, span)
+    };
+    JsonValue::Object(build_lsp_diag_map(range, d))
+}
+
 fn source_offset_to_lsp_pos(file: &SourceFile, byte_offset: usize) -> (usize, usize) {
-    let clamped = byte_offset.min(file.source().len());
-    let lc = file.line_col(clamped as u32);
-    let line_start = file.line_byte_range(lc.line).map_or(0, |(start, _)| start);
-    let end = clamped.min(file.source().len()).max(line_start);
-    let prefix = file.source().get(line_start..end).unwrap_or("");
-    let col_utf16: usize = prefix
-        .chars()
-        .filter(|&c| c != '\r')
-        .map(char::len_utf16)
-        .sum();
-    (lc.line.saturating_sub(1), col_utf16)
+    file.utf16_pos(u32::try_from(byte_offset).unwrap_or(u32::MAX))
 }
 
 fn source_lsp_pos_to_offset(file: &SourceFile, target_line: usize, target_utf16: usize) -> Option<usize> {
-    let (start, _) = file.line_byte_range(target_line.checked_add(1)?)?;
-    let mut col = 0;
-    for (rel, ch) in file.source()[start..].char_indices() {
-        if col == target_utf16 || matches!(ch, '\r' | '\n') {
-            return Some(start + rel);
-        }
-        col += ch.len_utf16();
-        if col > target_utf16 {
-            return None; // Middle of a UTF-16 surrogate pair.
-        }
-    }
-    Some(file.source().len())
+    file.offset_from_utf16(target_line, target_utf16)
 }
 
 /// Converts a UTF-8 byte offset into a 0-based `(line, utf16_col)` LSP position.
@@ -1211,4 +1603,127 @@ fn path_to_file_uri(path: &Path) -> String {
         }
     }
     out
+}
+
+/// Shared schema-v2 JSON serializer for unified T06 queries used by LSP, CLI, and MCP.
+#[inline(never)]
+pub fn unified_query_json(
+    db: &SlimeDb,
+    fid: FileId,
+    kind: &str,
+    offset: Option<u32>,
+) -> Result<JsonValue, String> {
+    use crate::json::ObjBuilder;
+    let base = || {
+        ObjBuilder::new()
+            .n("schema_version", 2.0)
+            .opt("snapshot_digest", db.snapshot_digest(fid))
+    };
+    match kind {
+        "slime/typeAtPoint" | "type-at-point" => {
+            let off = offset.ok_or_else(|| "missing position or offset".to_owned())?;
+            Ok(match db.type_at_point(fid, off) {
+                Some(t) => base()
+                    .str("label", t.label)
+                    .str("type", t.type_str)
+                    .s("origin_kind", t.origin_kind)
+                    .strs("attrs", t.attrs)
+                    .strs("declared_uses", t.declared_uses)
+                    .strs("inferred_uses", t.inferred_uses)
+                    .b("is_copy", t.is_copy)
+                    .b("is_linear", t.is_linear)
+                    .b("is_mut", t.is_mut)
+                    .build(),
+                None => JsonValue::Null,
+            })
+        }
+        "slime/expansionOrigin" | "expansion-origins" => {
+            let off = offset.ok_or_else(|| "missing position or offset".to_owned())?;
+            Ok(match db.expansion_origins(fid, off) {
+                Some(o) => base()
+                    .s("kind", o.kind)
+                    .str("name", o.name)
+                    .opt("origin_path", o.origin_path)
+                    .strs("generic_params", o.generic_params)
+                    .strs("type_args", o.type_args)
+                    .strs("chain", o.chain)
+                    .build(),
+                None => JsonValue::Null,
+            })
+        }
+        "slime/legalNextCalls" | "legal-next-calls" => {
+            let info = db.legal_next_calls(fid, offset.unwrap_or(0));
+            let calls = info
+                .calls
+                .into_iter()
+                .map(|c| {
+                    ObjBuilder::new()
+                        .str("label", c.label)
+                        .opt("detail", c.detail)
+                        .b("callable_now", c.callable_now)
+                        .b("mutates", c.mutates)
+                        .b("consumes", c.consumes)
+                        .strs("requires_caps", c.requires_caps)
+                        .strs("missing_caps", c.missing_caps)
+                        .opt("blocked_reason", c.blocked_reason)
+                        .opt("alloc_warning", c.alloc_warning)
+                        .build()
+                })
+                .collect();
+            Ok(base()
+                .opt("enclosing_fn", info.enclosing_fn)
+                .strs("available_caps", info.available_caps)
+                .b("is_no_alloc", info.is_no_alloc)
+                .b("is_gpu", info.is_gpu)
+                .val("calls", JsonValue::Array(calls))
+                .build())
+        }
+        "slime/ownerChain" | "owner-chain" => {
+            let off = offset.ok_or_else(|| "missing position or offset".to_owned())?;
+            Ok(match db.owner_chain(fid, off) {
+                Some(c) => base()
+                    .opt("enclosing_fn", c.enclosing_fn)
+                    .str("symbol", c.symbol)
+                    .str("mode", c.mode)
+                    .b("is_mut", c.is_mut)
+                    .b("is_copy", c.is_copy)
+                    .b("is_linear", c.is_linear)
+                    .b("is_world", c.is_world)
+                    .strs("from_sources", c.from_sources)
+                    .strs("return_from", c.return_from)
+                    .strs("chain", c.chain)
+                    .build(),
+                None => JsonValue::Null,
+            })
+        }
+        "slime/capabilityPaths" | "capability-paths" => {
+            let paths = db
+                .capability_paths(fid, offset)
+                .into_iter()
+                .map(|cp| {
+                    ObjBuilder::new()
+                        .str("function", cp.function)
+                        .str("capability", cp.capability)
+                        .b("declared", cp.declared)
+                        .b("missing", cp.missing)
+                        .s("grant_hint", cp.grant_hint)
+                        .strs("path", cp.path)
+                        .build()
+                })
+                .collect();
+            Ok(base().val("paths", JsonValue::Array(paths)).build())
+        }
+        "slime/affectedTests" | "affected-tests" => {
+            let info = db.minimal_rebuild_and_tests_at(fid, offset);
+            Ok(ObjBuilder::new()
+                .n("schema_version", 2.0)
+                .opt("snapshot_digest", info.snapshot_digest)
+                .strs("direct_callers", info.direct_callers)
+                .strs("affected_tests", info.affected_tests)
+                .strs("all_tests", info.all_tests)
+                .strs("dependent_packages", info.dependent_packages)
+                .build())
+        }
+        _ => Err(format!("unknown slime query `{kind}`")),
+    }
 }

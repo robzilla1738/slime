@@ -22,6 +22,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         AgentArg { name: r##"path"##, kind: AgentArgType::String, minimum: None, required: true },
         AgentArg { name: r##"plan"##, kind: AgentArgType::Boolean, minimum: None, required: false },
         AgentArg { name: r##"edition"##, kind: AgentArgType::String, minimum: None, required: false },
+        AgentArg { name: r##"expect_sha256"##, kind: AgentArgType::String, minimum: None, required: false },
     ],
     additional_properties: false,
     order: 20,

@@ -128,6 +128,11 @@ class LspClient {
         const diag = new vscode.Diagnostic(range, d.message || "", sev);
         if (d.code !== undefined) diag.code = d.code;
         diag.source = d.source || "slime";
+        if (Array.isArray(d.relatedInformation) && d.relatedInformation.length > 0) {
+          diag.relatedInformation = d.relatedInformation.map(
+            (r) => new vscode.DiagnosticRelatedInformation(toLspLocation(r.location), r.message || "")
+          );
+        }
         return diag;
       });
       this.diagnostics.set(uri, items);
@@ -176,6 +181,29 @@ function toLspPos(pos) {
 
 function toLspLocation(loc) {
   return new vscode.Location(vscode.Uri.parse(loc.uri), toVsRange(loc.range));
+}
+
+function toWorkspaceEdit(edit) {
+  const wsEdit = new vscode.WorkspaceEdit();
+  if (!edit) return wsEdit;
+  if (Array.isArray(edit.documentChanges)) {
+    for (const dc of edit.documentChanges) {
+      const uri = vscode.Uri.parse(dc.textDocument.uri);
+      for (const e of dc.edits || []) {
+        wsEdit.replace(uri, toVsRange(e.range), e.newText);
+      }
+    }
+    return wsEdit;
+  }
+  if (edit.changes) {
+    for (const [uriStr, edits] of Object.entries(edit.changes)) {
+      const uri = vscode.Uri.parse(uriStr);
+      for (const e of edits || []) {
+        wsEdit.replace(uri, toVsRange(e.range), e.newText);
+      }
+    }
+  }
+  return wsEdit;
 }
 
 function toVsSymbols(items) {
@@ -344,6 +372,93 @@ async function activate(context) {
           options: { tabSize: options.tabSize, insertSpaces: options.insertSpaces },
         });
         return (res || []).map((e) => vscode.TextEdit.replace(toVsRange(e.range), e.newText));
+      },
+    }),
+    vscode.languages.registerWorkspaceSymbolProvider({
+      async provideWorkspaceSymbols(query) {
+        const res = await client.request("workspace/symbol", { query: query || "" });
+        return (res || []).map(
+          (s) => new vscode.SymbolInformation(s.name, s.kind || vscode.SymbolKind.Function, s.containerName || "", toLspLocation(s.location))
+        );
+      },
+    }),
+    vscode.languages.registerRenameProvider(selector, {
+      async prepareRename(doc, pos) {
+        const res = await client.request("textDocument/prepareRename", {
+          textDocument: { uri: doc.uri.toString() },
+          position: toLspPos(pos),
+        });
+        if (!res?.range) return null;
+        return { range: toVsRange(res.range), placeholder: res.placeholder || "" };
+      },
+      async provideRenameEdits(doc, pos, newName) {
+        const res = await client.request("textDocument/rename", {
+          textDocument: { uri: doc.uri.toString() },
+          position: toLspPos(pos),
+          newName,
+        });
+        return toWorkspaceEdit(res);
+      },
+    }),
+    vscode.languages.registerSignatureHelpProvider(selector, {
+      async provideSignatureHelp(doc, pos) {
+        const res = await client.request("textDocument/signatureHelp", {
+          textDocument: { uri: doc.uri.toString() },
+          position: toLspPos(pos),
+        });
+        if (!res?.signatures?.length) return null;
+        const help = new vscode.SignatureHelp();
+        help.activeSignature = res.activeSignature || 0;
+        help.activeParameter = res.activeParameter || 0;
+        help.signatures = res.signatures.map((s) => {
+          const info = new vscode.SignatureInformation(s.label, s.documentation || "");
+          info.parameters = (s.parameters || []).map((p) => new vscode.ParameterInformation(p.label));
+          return info;
+        });
+        return help;
+      },
+    }, "(", ","),
+    vscode.languages.registerInlayHintsProvider(selector, {
+      async provideInlayHints(doc, range) {
+        const res = await client.request("textDocument/inlayHint", {
+          textDocument: { uri: doc.uri.toString() },
+          range: { start: toLspPos(range.start), end: toLspPos(range.end) },
+        });
+        return (res || []).map((h) => {
+          const hint = new vscode.InlayHint(
+            new vscode.Position(h.position.line, h.position.character),
+            h.label,
+            h.kind === 2 ? vscode.InlayHintKind.Parameter : vscode.InlayHintKind.Type
+          );
+          hint.paddingRight = Boolean(h.paddingRight);
+          return hint;
+        });
+      },
+    }),
+    vscode.languages.registerCodeActionsProvider(selector, {
+      async provideCodeActions(doc, range, ctx) {
+        const res = await client.request("textDocument/codeAction", {
+          textDocument: { uri: doc.uri.toString() },
+          range: { start: toLspPos(range.start), end: toLspPos(range.end) },
+          context: {
+            diagnostics: [],
+            only: ctx.only ? [ctx.only.value] : undefined,
+          },
+        });
+        return (res || []).map((a) => {
+          const action = new vscode.CodeAction(a.title, vscode.CodeActionKind.QuickFix);
+          action.isPreferred = Boolean(a.isPreferred);
+          if (a.edit) action.edit = toWorkspaceEdit(a.edit);
+          return action;
+        });
+      },
+    }),
+    vscode.languages.registerCodeLensProvider(selector, {
+      async provideCodeLenses(doc) {
+        const res = await client.request("textDocument/codeLens", {
+          textDocument: { uri: doc.uri.toString() },
+        });
+        return (res || []).map((l) => new vscode.CodeLens(toVsRange(l.range), l.command));
       },
     }),
     { dispose: () => { client.stop(); } }
