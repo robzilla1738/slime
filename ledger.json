@@ -640,53 +640,15 @@
    "evidence": "docs/v0.1.0/evidence/orders/R19/README.md",
    "open": "a Mac run of the repaired base. Hosted Mac runners cover most of it",
    "reviewer": "cedar"
+  },
+  "Y01": {
+   "at": "2026-12-30T10:00:23Z",
+   "author": "y01-builder",
+   "commit": "e21f1bc2eaa6a3fcd34d3c2595b995b5de5d298d",
+   "evidence": "docs/v0.1.0/evidence/orders/Y01/README.md",
+   "open": "people: at least 20 first time developers",
+   "reviewer": "y01-reviewer"
   }
  },
- "review": {
-  "Y01": {
-   "agent": "y01-builder",
-   "branch": "v0.1.0/work/Y01-win-the-first-project",
-   "commit": "e622f6e5f21b9d0e4df86f29b4b7df5cd2d80b3d",
-   "evidence": "docs/v0.1.0/evidence/orders/Y01/README.md",
-   "returned": "4 blocking defect groups caught by blind adversarial tests + diff audit: (1) docs/book/06-gpu-and-shipping.md verbatim commands/exercises fail exit 1 (lines 51 missing --window/--lib, 52 dist_web/main.wasm vs my_game.wasm, 61 dist_lib/lib.wasm vs my_lib.wasm) and docs/book/01-first-project.md:58 wrongly claims ./dist/hello_slime exits 35 (actual: prints 35, exits 0); (2) crates/slime-wasm/src/export.rs emits invalid slime.toml on unescaped entry quotes (entry=\"a\\\".slime\") and mismatched slime.lock capability sets rejected by slime check --locked --offline with E0221 (omits ItemKind::Trait/Extern vs trust.rs, and includes unimported .slime files); (3) onboarding/starters/game/main.slime and onboarding/starters/service/src/main.slime fail slime fmt --check out of the box; (4) standalone VS Code extension onboarding.js returns null for loadCatalog outside repo root (never checks <sdk>/share/slime/onboarding). Plus build_book.mjs missing <ol>, reference.md count/stdlib inaccuracies (149 vs 163 codes, 11 of 31 std modules), git diff --check trailing whitespace in Y01/README.md, and browser explain missing TOPICS.",
-   "since": "2026-12-30T09:23:27Z",
-   "submitted": "2026-12-30T09:56:57Z",
-   "writes": [
-    "crates/slime-cli/src/commands/build/mod.rs",
-    "crates/slime-cli/src/commands/new/mod.rs",
-    "crates/slime-cli/src/explain.rs",
-    "crates/slime-cli/src/templates.rs",
-    "crates/slime-cli/tests/v007_proof_matrix_e2e.rs",
-    "crates/slime-cli/tests/y01_onboarding.rs",
-    "crates/slime-diagnostics/src/explain.rs",
-    "crates/slime-diagnostics/src/lib.rs",
-    "crates/slime-llvm/src/runtime/driver/discovery.rs",
-    "crates/slime-wasm/Cargo.lock",
-    "crates/slime-wasm/src/engine.rs",
-    "crates/slime-wasm/src/export.rs",
-    "crates/slime-wasm/src/ffi.rs",
-    "crates/slime-wasm/src/lib.rs",
-    "crates/slime-wasm/tests/node_smoke.mjs",
-    "crates/slime-wasm/tests/verify_site.mjs",
-    "docs/book",
-    "docs/v0.1.0/evidence/orders/Y01",
-    "editors/vscode-slime/package.json",
-    "editors/vscode-slime/src/extension.js",
-    "editors/vscode-slime/src/onboarding.js",
-    "onboarding",
-    "site/engine.mjs",
-    "site/examples.mjs",
-    "site/home.slime",
-    "site/index.html",
-    "site/playground.mjs",
-    "site/style.css",
-    "site/zip.mjs",
-    "tools/build_book.mjs",
-    "tools/build_playground.sh",
-    "tools/check_docs_codeblocks.sh",
-    "tools/dist/stage-runtime.sh",
-    "tools/validate_editor.mjs"
-   ]
-  }
- }
+ "review": {}
 }
