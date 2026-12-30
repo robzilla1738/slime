@@ -22,14 +22,8 @@ slime_io_err_t slime_net_v1_wait(
     int lfd = -1;
     net_slot_t *lslot = NULL;
     if (listener != 0 && atomic_load_explicit(&net->live_streams, memory_order_relaxed) < net->max_conns) {
-        if (!net->listeners || !slime_handle_valid(listener)) return SLIME_IO_ERR_STALE_HANDLE;
-        uint32_t idx = slime_handle_slot(listener);
-        if (idx > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
-        lslot = &net->listeners[idx - 1u];
-        pthread_mutex_lock(&lslot->mu);
-        lfd = (lslot->used && !lslot->exhausted && lslot->gen == slime_handle_gen(listener)) ? lslot->fd : -1;
-        pthread_mutex_unlock(&lslot->mu);
-        if (lfd < 0) return SLIME_IO_ERR_STALE_HANDLE;
+        lslot = slot_acquire(net->listeners, net->max_conns, listener, &lfd, NULL);
+        if (!lslot) return SLIME_IO_ERR_STALE_HANDLE;
     }
 
     int chan_wfd = -1;
@@ -41,11 +35,31 @@ slime_io_err_t slime_net_v1_wait(
             int crc = chan_recheck(chan, &chan_active, out_msg);
             if (crc == 1) {
                 chan->wake_disarm(chan->chan);
+                slot_release(net, lslot, 1);
                 *out_kind = SLIME_WAIT_MESSAGE;
                 return SLIME_IO_OK;
             }
             /* Closed channels stay inactive: keep waiting on sockets/listener. */
         }
+    }
+
+    net_slot_t *stack_held[64];
+    net_slot_t **held = (conn_count <= 64u) ? stack_held : (net_slot_t **)calloc(conn_count, sizeof(*held));
+    if (!held) {
+        if (chan_active) chan->wake_disarm(chan->chan);
+        slot_release(net, lslot, 1);
+        return SLIME_IO_ERR_OTHER;
+    }
+    size_t held_n = 0;
+    for (size_t i = 0; i < conn_count; i++) {
+        int sfd = -1;
+        net_slot_t *hs = slot_acquire(net->streams, net->max_conns, conns[i], &sfd, NULL);
+        if (hs) held[held_n++] = hs;
+    }
+    if (!lslot && !chan_active && conn_count > 0 && held_n == 0) {
+        if (held != stack_held) free(held);
+        *out_kind = SLIME_WAIT_TIME_UP;
+        return SLIME_IO_OK;
     }
 
 #if defined(SLIME_NET_KQUEUE) || defined(SLIME_NET_EPOLL)
@@ -59,6 +73,9 @@ slime_io_err_t slime_net_v1_wait(
         pthread_mutex_unlock(&net->reactor_mu);
         pthread_mutex_unlock(&net->mu);
         if (chan_active) chan->wake_disarm(chan->chan);
+        for (size_t i = 0; i < held_n; i++) slot_release(net, held[i], 0);
+        if (held != stack_held) free(held);
+        slot_release(net, lslot, 1);
         atomic_store_explicit(&net->reactor_busy, 0u, memory_order_release);
         return SLIME_IO_ERR_IO;
     }
@@ -81,6 +98,9 @@ slime_io_err_t slime_net_v1_wait(
         pthread_mutex_unlock(&net->reactor_mu);
         pthread_mutex_unlock(&net->mu);
         if (chan_active) chan->wake_disarm(chan->chan);
+        for (size_t i = 0; i < held_n; i++) slot_release(net, held[i], 0);
+        if (held != stack_held) free(held);
+        slot_release(net, lslot, 1);
         atomic_store_explicit(&net->reactor_busy, 0u, memory_order_release);
         return SLIME_IO_ERR_STALE_HANDLE;
     }
@@ -146,19 +166,45 @@ slime_io_err_t slime_net_v1_wait(
 
         int hooked = 0;
         if (deadline_ns != 0) {
-            slime_net_wait_fn hook = atomic_load_explicit(&g_wait_hook, memory_order_acquire);
-            if (hook) {
-                short hrev = 0;
-                int hrc = hook(rfd, POLLIN, deadline_ns, &hrev);
-                if (hrc == 0) {
-                    hooked = 1;
-                } else if (hrc == -2) {
-                    *out_kind = SLIME_WAIT_TIME_UP;
-                    break;
-                } else if (hrc < 0) {
-                    rc = SLIME_IO_ERR_IO;
-                    break;
+            net_waiter_t waiter;
+            int any_closing = 0;
+            pthread_mutex_lock(&net->mu);
+            if (lslot && atomic_load_explicit(&lslot->closing, memory_order_relaxed)) any_closing = 1;
+            for (size_t i = 0; !any_closing && i < held_n; i++) {
+                if (atomic_load_explicit(&held[i]->closing, memory_order_relaxed)) any_closing = 1;
+            }
+            if (!any_closing) net_waiter_add_locked(net, &waiter);
+            pthread_mutex_unlock(&net->mu);
+            if (any_closing) {
+                if (lslot && atomic_load_explicit(&lslot->closing, memory_order_acquire)) rc = SLIME_IO_ERR_CLOSED;
+                else *out_kind = SLIME_WAIT_TIME_UP;
+                break;
+            }
+            short hrev = 0;
+            int hrc = wait_fd_closing(rfd, POLLIN, deadline_ns, &hrev, &waiter.closed);
+            pthread_mutex_lock(&net->mu);
+            net_waiter_remove_locked(net, &waiter);
+            int own_closing = 0;
+            if (hrc == -3) {
+                if (lslot && atomic_load_explicit(&lslot->closing, memory_order_acquire)) own_closing = 1;
+                for (size_t i = 0; !own_closing && i < held_n; i++) {
+                    if (atomic_load_explicit(&held[i]->closing, memory_order_acquire)) own_closing = 1;
                 }
+            }
+            pthread_mutex_unlock(&net->mu);
+            if (hrc == 0) {
+                hooked = 1;
+            } else if (hrc == -2) {
+                *out_kind = SLIME_WAIT_TIME_UP;
+                break;
+            } else if (hrc == -3) {
+                if (!own_closing) continue;
+                if (lslot && atomic_load_explicit(&lslot->closing, memory_order_acquire)) rc = SLIME_IO_ERR_CLOSED;
+                else *out_kind = SLIME_WAIT_TIME_UP;
+                break;
+            } else if (hrc < 0) {
+                rc = SLIME_IO_ERR_IO;
+                break;
             }
         }
 
@@ -289,6 +335,9 @@ slime_io_err_t slime_net_v1_wait(
         if (decided) break;
     }
     if (chan_active) chan->wake_disarm(chan->chan);
+    for (size_t i = 0; i < held_n; i++) slot_release(net, held[i], 0);
+    if (held != stack_held) free(held);
+    slot_release(net, lslot, 1);
     atomic_store_explicit(&net->reactor_busy, 0u, memory_order_release);
     return rc;
     }
@@ -313,6 +362,9 @@ slime_io_err_t slime_net_v1_wait(
         if (map_events != stack_events) free(map_events);
         if (map_revents != stack_revents) free(map_revents);
         if (chan_active) chan->wake_disarm(chan->chan);
+        for (size_t i = 0; i < held_n; i++) slot_release(net, held[i], 0);
+        if (held != stack_held) free(held);
+        slot_release(net, lslot, 1);
         return SLIME_IO_ERR_OTHER;
     }
     slime_io_err_t rc = SLIME_IO_OK;
@@ -356,9 +408,36 @@ slime_io_err_t slime_net_v1_wait(
         }
         int hooked = 0;
         if (deadline_ns != 0) {
+            slime_net_wait_many_closing_fn mchook = atomic_load_explicit(&g_wait_many_closing_hook, memory_order_acquire);
             slime_net_wait_many_fn hook = atomic_load_explicit(&g_wait_many_hook, memory_order_acquire);
-            if (hook) {
-                int hrc = hook(map_fds, map_events, map_revents, m, deadline_ns);
+            if (mchook || hook) {
+                net_waiter_t waiter;
+                int any_closing = 0;
+                pthread_mutex_lock(&net->mu);
+                if (lslot && atomic_load_explicit(&lslot->closing, memory_order_relaxed)) any_closing = 1;
+                for (size_t i = 0; !any_closing && i < held_n; i++) {
+                    if (atomic_load_explicit(&held[i]->closing, memory_order_relaxed)) any_closing = 1;
+                }
+                if (!any_closing) net_waiter_add_locked(net, &waiter);
+                pthread_mutex_unlock(&net->mu);
+                if (any_closing) {
+                    if (lslot && atomic_load_explicit(&lslot->closing, memory_order_acquire)) rc = SLIME_IO_ERR_CLOSED;
+                    else *out_kind = SLIME_WAIT_TIME_UP;
+                    break;
+                }
+                int hrc = mchook
+                    ? mchook(map_fds, map_events, map_revents, m, deadline_ns, (const void *)&waiter.closed)
+                    : hook(map_fds, map_events, map_revents, m, deadline_ns);
+                pthread_mutex_lock(&net->mu);
+                net_waiter_remove_locked(net, &waiter);
+                int own_closing = 0;
+                if (hrc == -3) {
+                    if (lslot && atomic_load_explicit(&lslot->closing, memory_order_acquire)) own_closing = 1;
+                    for (size_t i = 0; !own_closing && i < held_n; i++) {
+                        if (atomic_load_explicit(&held[i]->closing, memory_order_acquire)) own_closing = 1;
+                    }
+                }
+                pthread_mutex_unlock(&net->mu);
                 if (hrc == 0) {
                     hooked = 1;
                     size_t any = 0;
@@ -369,6 +448,11 @@ slime_io_err_t slime_net_v1_wait(
                     if (any == 0) continue;
                 } else if (hrc == -2) {
                     *out_kind = SLIME_WAIT_TIME_UP;
+                    break;
+                } else if (hrc == -3) {
+                    if (!own_closing) continue;
+                    if (lslot && atomic_load_explicit(&lslot->closing, memory_order_acquire)) rc = SLIME_IO_ERR_CLOSED;
+                    else *out_kind = SLIME_WAIT_TIME_UP;
                     break;
                 } else if (hrc < 0) {
                     rc = SLIME_IO_ERR_IO;
@@ -425,5 +509,8 @@ slime_io_err_t slime_net_v1_wait(
     if (map_events != stack_events) free(map_events);
     if (map_revents != stack_revents) free(map_revents);
     if (chan_active) chan->wake_disarm(chan->chan);
+    for (size_t i = 0; i < held_n; i++) slot_release(net, held[i], 0);
+    if (held != stack_held) free(held);
+    slot_release(net, lslot, 1);
     return rc;
 }

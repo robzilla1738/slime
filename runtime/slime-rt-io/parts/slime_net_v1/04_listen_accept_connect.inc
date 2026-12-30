@@ -126,16 +126,21 @@ slime_io_err_t slime_net_v1_tcp_accept(
     if (!net->listeners || !slime_handle_valid(listener)) return SLIME_IO_ERR_STALE_HANDLE;
     uint32_t lslot = slime_handle_slot(listener);
     if (lslot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
-    net_slot_t *l = &net->listeners[lslot - 1u];
-    pthread_mutex_lock(&l->mu);
-    int lfd = (l->used && !l->exhausted && l->gen == slime_handle_gen(listener)) ? l->fd : -1;
-    pthread_mutex_unlock(&l->mu);
-    if (lfd < 0) return SLIME_IO_ERR_STALE_HANDLE;
+    uint32_t lgen = slime_handle_gen(listener);
+    int lfd = -1;
+    net_slot_t *l = slot_acquire(net->listeners, net->max_conns, listener, &lfd, NULL);
+    if (!l) return SLIME_IO_ERR_STALE_HANDLE;
     if (atomic_load_explicit(&net->live_streams, memory_order_relaxed) >= net->max_conns) {
+        slot_release(net, l, 1);
         return SLIME_IO_ERR_LIMIT_EXCEEDED;
     }
+    slime_io_err_t ret = SLIME_IO_OK;
     unsigned retries = 0;
     for (;;) {
+        if (atomic_load_explicit(&l->closing, memory_order_acquire) || l->gen != lgen) {
+            ret = SLIME_IO_ERR_CLOSED;
+            break;
+        }
         struct sockaddr_storage ss;
         socklen_t slen = sizeof(ss);
         int fd = accept(lfd, (struct sockaddr *)&ss, &slen);
@@ -145,7 +150,7 @@ slime_io_err_t slime_net_v1_tcp_accept(
             int allowed = replay_peer(fd, &ss);
             if (allowed <= 0) {
                 close(fd);
-                if (allowed < 0) return SLIME_IO_ERR_IO;
+                if (allowed < 0) { ret = SLIME_IO_ERR_IO; break; }
                 /* Use the same bounded retry path as a peer that hung up
                  * before accept. Never allocate or record a Slime handle. */
                 fd = -1;
@@ -157,18 +162,20 @@ slime_io_err_t slime_net_v1_tcp_accept(
             int yes = 1;
             disable_sigpipe(fd);
             (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, (socklen_t)sizeof(yes));
-            if (set_nonblock(fd) != 0) { int e = errno; close(fd); return map_net_errno(e); }
+            if (set_nonblock(fd) != 0) { int ne = errno; close(fd); ret = map_net_errno(ne); break; }
             pthread_mutex_lock(&net->mu);
             if (atomic_load_explicit(&net->live_streams, memory_order_relaxed) >= net->max_conns
                 || !alloc_net_slot(net->streams, net->max_conns, &net->next_stream_hint, fd, out_stream)) {
                 pthread_mutex_unlock(&net->mu);
                 close(fd);
-                return SLIME_IO_ERR_LIMIT_EXCEEDED;
+                ret = SLIME_IO_ERR_LIMIT_EXCEEDED;
+                break;
             }
             atomic_fetch_add_explicit(&net->live_streams, 1, memory_order_release);
             pthread_mutex_unlock(&net->mu);
             if (out_peer) *out_peer = from_ss(&ss);
-            return SLIME_IO_OK;
+            ret = SLIME_IO_OK;
+            break;
         }
         if (e == EINTR || e == ECONNABORTED
 #ifdef EPROTO
@@ -176,18 +183,22 @@ slime_io_err_t slime_net_v1_tcp_accept(
 #endif
         ) {
             if (deadline_ns == 0) {
-                if (++retries >= 32u) return SLIME_IO_ERR_WOULD_BLOCK;
+                if (++retries >= 32u) { ret = SLIME_IO_ERR_WOULD_BLOCK; break; }
             } else if (deadline_ns != UINT64_MAX && net_now_ns() >= deadline_ns) {
-                return SLIME_IO_ERR_TIMED_OUT;
+                ret = SLIME_IO_ERR_TIMED_OUT;
+                break;
             }
             continue;
         }
-        if (e != EAGAIN && e != EWOULDBLOCK) return map_net_errno(e);
-        if (deadline_ns == 0) return SLIME_IO_ERR_WOULD_BLOCK;
-        int w = wait_fd(lfd, POLLIN, deadline_ns, NULL);
-        if (w == -2) return SLIME_IO_ERR_TIMED_OUT;
-        if (w < 0) return map_net_errno(errno);
+        if (e != EAGAIN && e != EWOULDBLOCK) { ret = map_net_errno(e); break; }
+        if (deadline_ns == 0) { ret = SLIME_IO_ERR_WOULD_BLOCK; break; }
+        int w = wait_fd_closing(lfd, POLLIN, deadline_ns, NULL, &l->closing);
+        if (w == -3 || atomic_load_explicit(&l->closing, memory_order_acquire)) { ret = SLIME_IO_ERR_CLOSED; break; }
+        if (w == -2) { ret = SLIME_IO_ERR_TIMED_OUT; break; }
+        if (w < 0) { ret = map_net_errno(errno); break; }
     }
+    slot_release(net, l, 1);
+    return ret;
 }
 
 static slime_io_err_t connect_one_ss(
@@ -305,6 +316,241 @@ slime_io_err_t slime_net_v1_tcp_connect_host_with_addrs(
     return last_err;
 }
 
+typedef struct net_dns_job {
+    _Atomic int refs;
+    char host[256];
+    uint16_t port;
+    slime_net_dns_fn hook;
+    struct sockaddr_storage *addrs;
+    size_t count;
+    slime_io_err_t err;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int done;
+    struct net_dns_job *next;
+} net_dns_job_t;
+
+static void net_dns_job_unref(net_dns_job_t *job) {
+    if (atomic_fetch_sub_explicit(&job->refs, 1, memory_order_acq_rel) == 1) {
+        free(job->addrs);
+        pthread_cond_destroy(&job->cv);
+        pthread_mutex_destroy(&job->mu);
+        free(job);
+    }
+}
+
+static void net_dns_job_destroy_cb(void *ctx) {
+    net_dns_job_unref((net_dns_job_t *)ctx);
+}
+
+static int net_dns_job_run(void *ctx) {
+    net_dns_job_t *job = (net_dns_job_t *)ctx;
+    if (job->hook) {
+        struct sockaddr_storage *list = NULL;
+        size_t count = 0;
+        int rc = job->hook(job->host, job->port, &list, &count);
+        if (rc != 0) {
+            free(list);
+            job->err = SLIME_IO_ERR_NOT_FOUND;
+            return 0;
+        }
+        if (count == 0u || !list) {
+            free(list);
+            job->err = SLIME_IO_ERR_NOT_FOUND;
+            return 0;
+        }
+        for (size_t i = 0; i < count; i++) {
+            if (is_forbidden_sockaddr((const struct sockaddr *)&list[i])) {
+                free(list);
+                job->err = SLIME_IO_ERR_PERMISSION_DENIED;
+                return 0;
+            }
+        }
+        job->addrs = list;
+        job->count = count;
+        job->err = SLIME_IO_OK;
+        return 0;
+    }
+    char port_buf[6];
+    unsigned pv = job->port;
+    size_t plen = 0;
+    char rev[6];
+    while (pv > 0u) { rev[plen++] = (char)('0' + (pv % 10u)); pv /= 10u; }
+    for (size_t i = 0; i < plen; i++) port_buf[i] = rev[plen - 1u - i];
+    port_buf[plen] = '\0';
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(job->host, port_buf, &hints, &res) != 0 || !res) {
+        if (res) freeaddrinfo(res);
+        job->err = SLIME_IO_ERR_NOT_FOUND;
+        return 0;
+    }
+    size_t count = 0;
+    for (const struct addrinfo *ai = res; ai; ai = ai->ai_next) count++;
+    struct sockaddr_storage *list = (struct sockaddr_storage *)calloc(count, sizeof(*list));
+    if (!list) {
+        freeaddrinfo(res);
+        job->err = SLIME_IO_ERR_OTHER;
+        return 0;
+    }
+    size_t idx = 0;
+    int bad = 0;
+    for (const struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        size_t min_len = (ai->ai_family == AF_INET)
+            ? sizeof(struct sockaddr_in)
+            : (ai->ai_family == AF_INET6 ? sizeof(struct sockaddr_in6) : 0u);
+        if (min_len == 0u || ai->ai_addrlen < min_len || ai->ai_addrlen > sizeof(*list)
+            || is_forbidden_sockaddr(ai->ai_addr)) {
+            bad = 1;
+            break;
+        }
+        memcpy(&list[idx++], ai->ai_addr, ai->ai_addrlen);
+    }
+    freeaddrinfo(res);
+    if (bad || idx == 0u) {
+        free(list);
+        job->err = bad ? SLIME_IO_ERR_PERMISSION_DENIED : SLIME_IO_ERR_NOT_FOUND;
+        return 0;
+    }
+    job->addrs = list;
+    job->count = idx;
+    job->err = SLIME_IO_OK;
+    return 0;
+}
+
+/* Lazy bounded fallback DNS pool (max 4 helpers, max 64 queued) used only when
+ * no runtime blocking hook is registered and a finite deadline is requested. */
+enum { NET_DNS_MAX_WORKERS = 4, NET_DNS_MAX_QUEUE = 64 };
+static pthread_mutex_t g_dns_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_dns_cv = PTHREAD_COND_INITIALIZER;
+static net_dns_job_t *g_dns_head = NULL;
+static net_dns_job_t *g_dns_tail = NULL;
+static size_t g_dns_qlen = 0;
+static size_t g_dns_workers = 0;
+static size_t g_dns_active = 0;
+static int g_dns_stop = 0;
+static int g_dns_atexit = 0;
+static pthread_t g_dns_threads[NET_DNS_MAX_WORKERS];
+
+static void *net_dns_worker_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_dns_mu);
+        while (!g_dns_head && !g_dns_stop) pthread_cond_wait(&g_dns_cv, &g_dns_mu);
+        if (g_dns_stop && !g_dns_head) {
+            pthread_mutex_unlock(&g_dns_mu);
+            return NULL;
+        }
+        net_dns_job_t *job = g_dns_head;
+        g_dns_head = job->next;
+        if (!g_dns_head) g_dns_tail = NULL;
+        job->next = NULL;
+        g_dns_qlen--;
+        g_dns_active++;
+        pthread_mutex_unlock(&g_dns_mu);
+
+        (void)net_dns_job_run(job);
+        pthread_mutex_lock(&job->mu);
+        job->done = 1;
+        pthread_cond_signal(&job->cv);
+        pthread_mutex_unlock(&job->mu);
+
+        pthread_mutex_lock(&g_dns_mu);
+        g_dns_active--;
+        pthread_mutex_unlock(&g_dns_mu);
+        net_dns_job_unref(job);
+    }
+}
+
+static void net_dns_pool_shutdown(void) {
+    pthread_mutex_lock(&g_dns_mu);
+    g_dns_stop = 1;
+    size_t n = g_dns_workers;
+    pthread_cond_broadcast(&g_dns_cv);
+    pthread_mutex_unlock(&g_dns_mu);
+    for (size_t i = 0; i < n; i++) (void)pthread_join(g_dns_threads[i], NULL);
+}
+
+static int net_dns_run_fallback(net_dns_job_t *job, uint64_t deadline_ns) {
+    /* Consumes the runner ref (caller keeps its own ref from refs = 2). */
+    pthread_mutex_lock(&g_dns_mu);
+    if (!g_dns_atexit) {
+        g_dns_atexit = 1;
+        (void)atexit(net_dns_pool_shutdown);
+    }
+    if (g_dns_stop || g_dns_qlen >= NET_DNS_MAX_QUEUE) {
+        int err = g_dns_stop ? -1 : -3;
+        pthread_mutex_unlock(&g_dns_mu);
+        net_dns_job_unref(job);
+        return err;
+    }
+    if (g_dns_tail) g_dns_tail->next = job;
+    else g_dns_head = job;
+    g_dns_tail = job;
+    g_dns_qlen++;
+    if (g_dns_workers < NET_DNS_MAX_WORKERS && g_dns_workers < g_dns_qlen + g_dns_active) {
+        if (pthread_create(&g_dns_threads[g_dns_workers], NULL, net_dns_worker_main, NULL) == 0) {
+            g_dns_workers++;
+        }
+    }
+    int no_workers = (g_dns_workers == 0);
+    if (no_workers) {
+        net_dns_job_t *prev = NULL;
+        for (net_dns_job_t *cur = g_dns_head; cur; prev = cur, cur = cur->next) {
+            if (cur == job) {
+                if (prev) prev->next = cur->next;
+                else g_dns_head = cur->next;
+                if (g_dns_tail == cur) g_dns_tail = prev;
+                cur->next = NULL;
+                if (g_dns_qlen > 0) g_dns_qlen--;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_dns_mu);
+        net_dns_job_unref(job);
+        return -1;
+    }
+    pthread_cond_signal(&g_dns_cv);
+    pthread_mutex_unlock(&g_dns_mu);
+
+    pthread_mutex_lock(&job->mu);
+    while (!job->done) {
+        uint64_t now = net_now_ns();
+        if (now >= deadline_ns) {
+            pthread_mutex_unlock(&job->mu);
+            return -2;
+        }
+        uint64_t rem = deadline_ns - now;
+        struct timespec ts;
+#if defined(CLOCK_REALTIME)
+        if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+            pthread_mutex_unlock(&job->mu);
+            return -1;
+        }
+#else
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        ts.tv_sec = tv.tv_sec;
+        ts.tv_nsec = (long)tv.tv_usec * 1000L;
+#endif
+        ts.tv_sec += (time_t)(rem / 1000000000ULL);
+        ts.tv_nsec += (long)(rem % 1000000000ULL);
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        int wrc = pthread_cond_timedwait(&job->cv, &job->mu, &ts);
+        if (wrc == ETIMEDOUT && !job->done && net_now_ns() >= deadline_ns) {
+            pthread_mutex_unlock(&job->mu);
+            return -2;
+        }
+    }
+    pthread_mutex_unlock(&job->mu);
+    return 0;
+}
+
 slime_io_err_t slime_net_v1_tcp_connect_host(
     slime_net_v1_t *net,
     const char *host,
@@ -334,56 +580,69 @@ slime_io_err_t slime_net_v1_tcp_connect_host(
     if (!normalize_hostname_c(host, host_len, norm, sizeof(norm))) {
         return SLIME_IO_ERR_INVALID_INPUT;
     }
-    /* Check grant BEFORE getaddrinfo so ungranted hosts leak zero DNS queries. */
+    /* Check grant BEFORE DNS so ungranted hosts leak zero DNS queries. */
     if (!rules_match_host(net->connect_rules, net->connect_count, norm, (uint16_t)port)) {
         return SLIME_IO_ERR_PERMISSION_DENIED;
     }
-    char port_buf[6];
-    unsigned pv = port;
-    size_t plen = 0;
-    char rev[6];
-    while (pv > 0u) { rev[plen++] = (char)('0' + (pv % 10u)); pv /= 10u; }
-    for (size_t i = 0; i < plen; i++) port_buf[i] = rev[plen - 1u - i];
-    port_buf[plen] = '\0';
+    if (deadline_ns == 0) return SLIME_IO_ERR_WOULD_BLOCK;
+    if (deadline_ns != UINT64_MAX && net_now_ns() >= deadline_ns) return SLIME_IO_ERR_TIMED_OUT;
 
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    struct addrinfo *res = NULL;
-    if (getaddrinfo(norm, port_buf, &hints, &res) != 0 || !res) {
-        if (res) freeaddrinfo(res);
-        return SLIME_IO_ERR_NOT_FOUND;
-    }
-    size_t count = 0;
-    for (const struct addrinfo *ai = res; ai; ai = ai->ai_next) count++;
-    struct sockaddr_storage *list = (struct sockaddr_storage *)calloc(count, sizeof(*list));
-    if (!list) {
-        freeaddrinfo(res);
-        return SLIME_IO_ERR_OTHER;
-    }
-    size_t idx = 0;
-    int bad = 0;
-    for (const struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-        size_t min_len = (ai->ai_family == AF_INET)
-            ? sizeof(struct sockaddr_in)
-            : (ai->ai_family == AF_INET6 ? sizeof(struct sockaddr_in6) : 0u);
-        if (min_len == 0u || ai->ai_addrlen < min_len || ai->ai_addrlen > sizeof(*list)
-            || is_forbidden_sockaddr(ai->ai_addr)) {
-            bad = 1;
-            break;
+    slime_net_dns_fn dns_hook = atomic_load_explicit(&g_dns_hook, memory_order_acquire);
+    slime_net_blocking_fn blk_hook = atomic_load_explicit(&g_blocking_hook, memory_order_acquire);
+    net_dns_job_t *job = (net_dns_job_t *)calloc(1, sizeof(*job));
+    if (!job) return SLIME_IO_ERR_OTHER;
+    atomic_init(&job->refs, 2); /* one for caller, one for runner/destroy */
+    size_t nlen = strlen(norm);
+    memcpy(job->host, norm, nlen + 1u);
+    job->port = (uint16_t)port;
+    job->hook = dns_hook;
+    job->err = SLIME_IO_ERR_NOT_FOUND;
+    pthread_mutex_init(&job->mu, NULL);
+    pthread_cond_init(&job->cv, NULL);
+
+    int brc = 0;
+    if (blk_hook) {
+        int out_rc = 0;
+        brc = blk_hook(net_dns_job_run, job, net_dns_job_destroy_cb, deadline_ns, &out_rc);
+    } else if (deadline_ns != UINT64_MAX) {
+        brc = net_dns_run_fallback(job, deadline_ns);
+        if (brc != 0) {
+            net_dns_job_unref(job);
+            if (brc == -2) return SLIME_IO_ERR_TIMED_OUT;
+            if (brc == -3) return SLIME_IO_ERR_LIMIT_EXCEEDED;
+            return SLIME_IO_ERR_IO;
         }
-        memcpy(&list[idx++], ai->ai_addr, ai->ai_addrlen);
+        slime_io_err_t rc = job->err;
+        if (rc == SLIME_IO_OK) {
+            rc = slime_net_v1_tcp_connect_host_with_addrs(
+                net, norm, nlen, port, job->addrs, job->count, deadline_ns, out_stream);
+        }
+        net_dns_job_unref(job);
+        return rc;
+    } else {
+        (void)net_dns_job_run(job);
+        slime_io_err_t rc = job->err;
+        if (rc == SLIME_IO_OK) {
+            rc = slime_net_v1_tcp_connect_host_with_addrs(
+                net, norm, nlen, port, job->addrs, job->count, deadline_ns, out_stream);
+        }
+        net_dns_job_unref(job);
+        net_dns_job_unref(job);
+        return rc;
     }
-    freeaddrinfo(res);
-    if (bad || idx == 0u) {
-        free(list);
-        return bad ? SLIME_IO_ERR_PERMISSION_DENIED : SLIME_IO_ERR_NOT_FOUND;
+    if (brc != 0) {
+        /* blk_hook owns the runner ref via destroy; caller only drops its own ref. */
+        net_dns_job_unref(job);
+        if (brc == -2) return SLIME_IO_ERR_TIMED_OUT;
+        if (brc == -3) return SLIME_IO_ERR_LIMIT_EXCEEDED;
+        return SLIME_IO_ERR_IO;
     }
-    slime_io_err_t rc = slime_net_v1_tcp_connect_host_with_addrs(
-        net, norm, strlen(norm), port, list, idx, deadline_ns, out_stream);
-    free(list);
+    slime_io_err_t rc = job->err;
+    if (rc == SLIME_IO_OK) {
+        rc = slime_net_v1_tcp_connect_host_with_addrs(
+            net, norm, nlen, port, job->addrs, job->count, deadline_ns, out_stream);
+    }
+    net_dns_job_unref(job);
     return rc;
 }
 
@@ -396,24 +655,34 @@ slime_io_err_t slime_net_v1_tcp_read(
     size_t *out_read) {
     if (!net || !out_read || (cap > 0 && !buf)) return SLIME_IO_ERR_INVALID_INPUT;
     if (!net->streams || !slime_handle_valid(stream)) return SLIME_IO_ERR_STALE_HANDLE;
-    uint32_t slot = slime_handle_slot(stream);
-    if (slot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
-    net_slot_t *s = &net->streams[slot - 1u];
-    pthread_mutex_lock(&s->mu);
-    int fd = (s->used && !s->exhausted && s->gen == slime_handle_gen(stream)) ? s->fd : -1;
-    pthread_mutex_unlock(&s->mu);
-    if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
+    int fd = -1;
+    uint32_t gen = slime_handle_gen(stream);
+    net_slot_t *s = slot_acquire(net->streams, net->max_conns, stream, &fd, NULL);
+    if (!s) return SLIME_IO_ERR_STALE_HANDLE;
+    slime_io_err_t ret = SLIME_IO_OK;
     for (;;) {
+        if (atomic_load_explicit(&s->closing, memory_order_acquire) || s->gen != gen) {
+            ret = SLIME_IO_ERR_CLOSED;
+            break;
+        }
         ssize_t n = recv(fd, buf, cap, 0);
-        if (n >= 0) { *out_read = (size_t)n; return SLIME_IO_OK; }
+        if (n >= 0) {
+            if (atomic_load_explicit(&s->closing, memory_order_acquire)) { ret = SLIME_IO_ERR_CLOSED; break; }
+            *out_read = (size_t)n;
+            ret = SLIME_IO_OK;
+            break;
+        }
         int e = errno;
         if (e == EINTR) continue;
-        if (e != EAGAIN && e != EWOULDBLOCK) return map_net_errno(e);
-        if (deadline_ns == 0) return SLIME_IO_ERR_WOULD_BLOCK;
-        int w = wait_fd(fd, POLLIN, deadline_ns, NULL);
-        if (w == -2) return SLIME_IO_ERR_TIMED_OUT;
-        if (w < 0) return map_net_errno(errno);
+        if (e != EAGAIN && e != EWOULDBLOCK) { ret = map_net_errno(e); break; }
+        if (deadline_ns == 0) { ret = SLIME_IO_ERR_WOULD_BLOCK; break; }
+        int w = wait_fd_closing(fd, POLLIN, deadline_ns, NULL, &s->closing);
+        if (w == -3 || atomic_load_explicit(&s->closing, memory_order_acquire)) { ret = SLIME_IO_ERR_CLOSED; break; }
+        if (w == -2) { ret = SLIME_IO_ERR_TIMED_OUT; break; }
+        if (w < 0) { ret = map_net_errno(errno); break; }
     }
+    slot_release(net, s, 0);
+    return ret;
 }
 
 slime_io_err_t slime_net_v1_tcp_write(
@@ -425,21 +694,24 @@ slime_io_err_t slime_net_v1_tcp_write(
     size_t *out_written) {
     if (!net || !out_written || (len > 0 && !buf)) return SLIME_IO_ERR_INVALID_INPUT;
     if (!net->streams || !slime_handle_valid(stream)) return SLIME_IO_ERR_STALE_HANDLE;
-    uint32_t slot = slime_handle_slot(stream);
-    if (slot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
-    net_slot_t *s = &net->streams[slot - 1u];
-    pthread_mutex_lock(&s->mu);
-    int valid = (s->used && !s->exhausted && s->gen == slime_handle_gen(stream));
-    int fd = valid ? s->fd : -1;
-    int wclosed = valid ? s->write_closed : 0;
-    pthread_mutex_unlock(&s->mu);
-    if (fd < 0) return SLIME_IO_ERR_STALE_HANDLE;
-    if (wclosed) return SLIME_IO_ERR_CLOSED;
+    int fd = -1, wclosed = 0;
+    uint32_t gen = slime_handle_gen(stream);
+    net_slot_t *s = slot_acquire(net->streams, net->max_conns, stream, &fd, &wclosed);
+    if (!s) return SLIME_IO_ERR_STALE_HANDLE;
+    if (wclosed) {
+        slot_release(net, s, 0);
+        return SLIME_IO_ERR_CLOSED;
+    }
     int flags = 0;
 #ifdef MSG_NOSIGNAL
     flags = MSG_NOSIGNAL;
 #endif
+    slime_io_err_t ret = SLIME_IO_OK;
     for (;;) {
+        if (atomic_load_explicit(&s->closing, memory_order_acquire) || s->gen != gen) {
+            ret = SLIME_IO_ERR_CLOSED;
+            break;
+        }
         ssize_t n = send(fd, buf, len, flags);
         if (n >= 0) {
             if ((size_t)n < len) {
@@ -448,17 +720,21 @@ slime_io_err_t slime_net_v1_tcp_write(
                 atomic_store_explicit(&s->want_write, 0, memory_order_release);
             }
             *out_written = (size_t)n;
-            return SLIME_IO_OK;
+            ret = SLIME_IO_OK;
+            break;
         }
         int e = errno;
         if (e == EINTR) continue;
-        if (e != EAGAIN && e != EWOULDBLOCK) return map_net_errno(e);
+        if (e != EAGAIN && e != EWOULDBLOCK) { ret = map_net_errno(e); break; }
         atomic_store_explicit(&s->want_write, 1, memory_order_release);
-        if (deadline_ns == 0) return SLIME_IO_ERR_WOULD_BLOCK;
-        int w = wait_fd(fd, POLLOUT, deadline_ns, NULL);
-        if (w == -2) return SLIME_IO_ERR_TIMED_OUT;
-        if (w < 0) return map_net_errno(errno);
+        if (deadline_ns == 0) { ret = SLIME_IO_ERR_WOULD_BLOCK; break; }
+        int w = wait_fd_closing(fd, POLLOUT, deadline_ns, NULL, &s->closing);
+        if (w == -3 || atomic_load_explicit(&s->closing, memory_order_acquire)) { ret = SLIME_IO_ERR_CLOSED; break; }
+        if (w == -2) { ret = SLIME_IO_ERR_TIMED_OUT; break; }
+        if (w < 0) { ret = map_net_errno(errno); break; }
     }
+    slot_release(net, s, 0);
+    return ret;
 }
 
 slime_io_err_t slime_net_v1_tcp_poll_ready(

@@ -6,6 +6,7 @@ pub mod limits;
 pub mod ops;
 pub mod passes;
 pub mod gpu;
+pub mod graph;
 pub mod ir;
 pub mod layout;
 pub mod no_alloc;

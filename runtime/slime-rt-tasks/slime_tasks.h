@@ -138,10 +138,86 @@ bool slime_task_scope_set_running_limit(slime_task_scope_t *scope, size_t limit)
 /* A full deterministic scope rejects admission if no runnable task can free a slot. */
 void slime_task_scope_set_limit(slime_task_scope_t *scope, size_t max_in_flight);
 void slime_task_scope_destroy(slime_task_scope_t *scope);
+/* Wait driver selection (SLIME_IO_DRIVER env var overrides AUTO at creation). */
+typedef enum slime_io_driver_t {
+    SLIME_IO_DRIVER_AUTO = 0,
+    SLIME_IO_DRIVER_IO_URING = 1,
+    SLIME_IO_DRIVER_EPOLL = 2,
+    SLIME_IO_DRIVER_KQUEUE = 3,
+    SLIME_IO_DRIVER_POLL = 4,
+    SLIME_IO_DRIVER_IOCP = 5
+} slime_io_driver_t;
+
+typedef struct slime_task_pool_stats_t {
+    size_t cpu_workers;
+    size_t helper_count;
+    size_t helper_cap;
+    size_t blocking_queue_len;
+    size_t blocking_queue_cap;
+    size_t active_blocking;
+    size_t max_admission;
+    size_t parked_count;
+    uint64_t reactor_wake_count;
+    uint64_t last_wake_latency_ns;
+    uint64_t max_wake_latency_ns;
+    size_t approx_bytes;
+    const char *io_driver;
+} slime_task_pool_stats_t;
+
+typedef int (*slime_blocking_fn)(void *ctx);
+typedef void (*slime_blocking_destroy_fn)(void *ctx);
+
+const char *slime_task_pool_io_driver(slime_task_pool_t *pool);
+bool slime_task_pool_set_io_driver(slime_task_pool_t *pool, slime_io_driver_t driver);
+bool slime_task_pool_configure_admission(
+    slime_task_pool_t *pool,
+    size_t max_admission,
+    size_t max_helpers,
+    size_t max_queue);
+void slime_task_pool_get_stats(slime_task_pool_t *pool, slime_task_pool_stats_t *out);
+
+/* Wake every fiber currently parked on `fd` with result -3 so a closing
+ * socket/listener never closes or reuses the OS descriptor underneath a wait. */
+void slime_task_cancel_fd(int fd);
+
+/* Bounded cooperative blocking adapter for truly blocking file, DB, DNS, and
+ * foreign calls. `ctx` remains owned by the adapter via `destroy` until `fn`
+ * returns, even after caller timeout or cancellation.
+ * Returns: 0 ok, -2 timed out/cancelled, -3 queue full, -1 error. */
+int slime_task_run_blocking(
+    slime_task_pool_t *pool,
+    slime_blocking_fn fn,
+    void *ctx,
+    slime_blocking_destroy_fn destroy,
+    uint64_t deadline_ns,
+    int *out_rc);
+int slime_task_run_blocking_current(
+    slime_blocking_fn fn,
+    void *ctx,
+    slime_blocking_destroy_fn destroy,
+    uint64_t deadline_ns,
+    int *out_rc);
+
+/* Cooperative owned-buffer I/O. Kernel operations target an internal refcounted
+ * heap buffer so cancelling/timing out never lets an in-flight read or write
+ * touch freed caller memory.
+ * Returns: 0 ok, -2 timed out/cancelled, -3 descriptor cancelled, -1 error
+ * (*out_errno set), 1 caller is not on a threaded fiber. */
+int slime_task_io_read_owned(
+    int fd, uint8_t *dst, size_t cap, uint64_t deadline_ns, size_t *out_n, int *out_errno);
+int slime_task_io_write_owned(
+    int fd, const uint8_t *src, size_t len, uint64_t deadline_ns, size_t *out_n, int *out_errno);
+
 /* Yield the active cooperative fiber until `fd` matches `events` (POLLIN/POLLOUT),
  * deadline_ns expires, or task is cancelled. Keep fd open until all waits return.
- * Returns: 0 ready, -2 timed out/cancelled, -1 error, 1 caller is not on a fiber. */
+ * Returns: 0 ready, -2 timed out/cancelled, -3 cancelled via slime_task_cancel_fd,
+ * -1 error, 1 caller is not on a fiber. */
 int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents);
+/* Same as slime_task_wait_fd, but checks `*closing != 0` under the reactor lock
+ * so a concurrent close that sets `*closing = 1` before calling
+ * slime_task_cancel_fd(fd) cannot miss waking this waiter. */
+int slime_task_wait_fd_closing(
+    int fd, short events, uint64_t deadline_ns, short *out_revents, const void *closing);
 /* Park a fiber until any of `count` descriptors has readiness in `events`,
  * `deadline_ns` expires, or the task is cancelled. With zero descriptors,
  * wait only for the deadline or cancellation. Writes per-descriptor
@@ -149,6 +225,11 @@ int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_re
  * -1 error, 1 caller is not on a threaded fiber. */
 int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
                         size_t count, uint64_t deadline_ns);
+/* Same as slime_task_wait_fds, checking `*closing != 0` under the reactor lock
+ * so a concurrent close that sets `*closing = 1` before calling
+ * slime_task_cancel_fd cannot miss waking this waiter. */
+int slime_task_wait_fds_closing(const int *fds, const short *events, short *out_revents,
+                                size_t count, uint64_t deadline_ns, const void *closing);
 slime_task_id_t slime_task_scope_spawn(
     slime_task_scope_t *scope,
     uint32_t frame_bytes,
