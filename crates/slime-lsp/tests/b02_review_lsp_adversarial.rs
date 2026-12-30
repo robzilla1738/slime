@@ -23,7 +23,10 @@ fn temp_dir(prefix: &str) -> PathBuf {
 
 fn init_server(server: &mut LspServer, root_uri: Option<&str>) {
     let params = match root_uri {
-        Some(uri) => format!(r#"{{"rootUri":"{uri}"}}"#),
+        Some(uri) => format!(
+            r#"{{"rootUri":{}}}"#,
+            JsonValue::String(uri.to_owned()).to_json_string()
+        ),
         None => "{}".to_owned(),
     };
     let (resps, exit) = server.handle_raw(&format!(
@@ -117,17 +120,18 @@ fn did_close_reverts_overlay_and_republishes_dependent_diagnostics() {
     fs::write(app.join("slime.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.slime\"\n[dependencies]\ndep = { path = \"../dep\" }\n").expect("app");
     fs::write(app.join("src/main.slime"), "use dep.api\nfn main() -> i32 { api(1) }\n").expect("app src");
 
-    let root_uri = format!("file://{}", fs::canonicalize(&dir).expect("canon dir").display());
-    let dep_uri = format!("file://{}", fs::canonicalize(dep.join("src/main.slime")).expect("canon dep").display());
-    let app_uri = format!("file://{}", fs::canonicalize(app.join("src/main.slime")).expect("canon app").display());
+    let root_uri = slime_lsp::server::path_to_file_uri(&fs::canonicalize(&dir).expect("canon dir"));
+    let dep_uri = slime_lsp::server::path_to_file_uri(&fs::canonicalize(dep.join("src/main.slime")).expect("canon dep"));
+    let app_uri = slime_lsp::server::path_to_file_uri(&fs::canonicalize(app.join("src/main.slime")).expect("canon app"));
+    let dep_uri_json = JsonValue::String(dep_uri.clone()).to_json_string();
 
     let mut server = LspServer::new();
     init_server(&mut server, Some(&root_uri));
     server.handle_raw(&format!(
-        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{dep_uri}","version":1,"text":"fn api(x: i32) -> i32 {{ x + 1 }}\n"}}}}}}"#
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{dep_uri_json},"version":1,"text":"fn api(x: i32) -> i32 {{ x + 1 }}\n"}}}}}}"#
     ));
     let (close_out, _) = server.handle_raw(&format!(
-        r#"{{"jsonrpc":"2.0","method":"textDocument/didClose","params":{{"textDocument":{{"uri":"{dep_uri}"}}}}}}"#
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didClose","params":{{"textDocument":{{"uri":{dep_uri_json}}}}}}}"#
     ));
     let app_pub = close_out
         .iter()

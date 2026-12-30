@@ -342,7 +342,8 @@ fn adv_watch_locked_and_edition_flip_and_lsp_cli_test_consistency() {
 
     // LSP session: initialize, didOpen, incremental range didChange with emoji line before edit,
     // verify publishDiagnostics matches cold check on both error and recovery!
-    let uri = format!("file://{}", lib.canonicalize().expect("canon").display());
+    let uri = slime_lsp::server::path_to_file_uri(&lib.canonicalize().expect("canon"));
+    let uri_json = slime_lsp::json::JsonValue::String(uri).to_json_string();
     let send_frame = |w: &mut ChildStdin, payload: &str| {
         let header = format!("Content-Length: {}\r\n\r\n", payload.len());
         w.write_all(header.as_bytes()).expect("write header");
@@ -377,17 +378,18 @@ fn adv_watch_locked_and_edition_flip_and_lsp_cli_test_consistency() {
     let mut lsp_in = lsp.stdin.take().expect("lsp stdin");
     let mut lsp_out = BufReader::new(lsp.stdout.take().expect("lsp stdout"));
 
-    let root_uri = format!("file://{}", dir.canonicalize().expect("canon").display());
+    let root_uri = slime_lsp::server::path_to_file_uri(&dir.canonicalize().expect("canon"));
+    let root_uri_json = slime_lsp::json::JsonValue::String(root_uri).to_json_string();
     send_frame(
         &mut lsp_in,
-        &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#),
+        &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":{root_uri_json},"capabilities":{{}}}}}}"#),
     );
     let _init_resp = read_frame(&mut lsp_out);
     send_frame(&mut lsp_in, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
     let v2_json = serde_json_escape(&v2);
     send_frame(
         &mut lsp_in,
-        &format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"slime","version":1,"text":"{v2_json}"}}}}}}"#),
+        &format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{uri_json},"languageId":"slime","version":1,"text":"{v2_json}"}}}}}}"#),
     );
     let open_diag = read_frame(&mut lsp_out);
     assert!(open_diag.contains("\"diagnostics\":[]"), "lsp open diag mismatch: {open_diag}");
@@ -395,7 +397,7 @@ fn adv_watch_locked_and_edition_flip_and_lsp_cli_test_consistency() {
     // Replace `x + 99` with `missing_sym` (line 1, col 32..38).
     send_frame(
         &mut lsp_in,
-        &format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":2}},"contentChanges":[{{"range":{{"start":{{"line":1,"character":32}},"end":{{"line":1,"character":38}}}},"text":"missing_sym"}}]}}}}"#),
+        &format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":{uri_json},"version":2}},"contentChanges":[{{"range":{{"start":{{"line":1,"character":32}},"end":{{"line":1,"character":38}}}},"text":"missing_sym"}}]}}}}"#),
     );
     let err_diag = read_frame(&mut lsp_out);
     assert!(err_diag.contains("missing_sym") || err_diag.contains("E0211"), "lsp missed error: {err_diag}");
@@ -403,7 +405,7 @@ fn adv_watch_locked_and_edition_flip_and_lsp_cli_test_consistency() {
     // Restore `x + 99`.
     send_frame(
         &mut lsp_in,
-        &format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":3}},"contentChanges":[{{"range":{{"start":{{"line":1,"character":32}},"end":{{"line":1,"character":43}}}},"text":"x + 99"}}]}}}}"#),
+        &format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":{uri_json},"version":3}},"contentChanges":[{{"range":{{"start":{{"line":1,"character":32}},"end":{{"line":1,"character":43}}}},"text":"x + 99"}}]}}}}"#),
     );
     let fix_diag = read_frame(&mut lsp_out);
     assert!(fix_diag.contains("\"diagnostics\":[]"), "lsp failed to clear error: {fix_diag}");

@@ -11,6 +11,10 @@ use slime_lsp::json::{parse_json, JsonValue};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn json_str(value: &str) -> String {
+    JsonValue::String(value.to_owned()).to_json_string()
+}
+
 fn as_bool(v: &JsonValue) -> Option<bool> {
     match v {
         JsonValue::Bool(b) => Some(*b),
@@ -74,7 +78,8 @@ fn cli_query_and_mcp_share_schema_positions_and_package_snapshot_digest() {
     assert!(q_grp.status.success(), "stderr: {}", String::from_utf8_lossy(&q_grp.stderr));
     let q_grp_json = parse_json(&String::from_utf8_lossy(&q_grp.stdout)).expect("query diagnostics-grouped");
 
-    let mcp_res = mcp_call("slime_query", &format!(r#"{{"path":"{fstr}","kind":"diagnostics-grouped"}}"#));
+    let f_json = json_str(fstr);
+    let mcp_res = mcp_call("slime_query", &format!(r#"{{"path":{f_json},"kind":"diagnostics-grouped"}}"#));
     assert_eq!(mcp_res.get("result").and_then(|r| r.get("isError")).and_then(as_bool), Some(false));
     let mcp_text = mcp_res
         .get("result")
@@ -143,10 +148,11 @@ fn stale_edit_refusal_never_writes_even_for_same_length_edit() {
     assert!(!stale_fix.status.success(), "stale fix should fail");
     assert_eq!(fs::read_to_string(&file).expect("unwrap"), v2, "stale fix mutated file");
 
+    let f_json = json_str(fstr);
     // MCP slime_fix with stale hash refuses without writing.
     let mcp_fix = mcp_call(
         "slime_fix",
-        &format!(r#"{{"path":"{fstr}","expect_sha256":"{sha_v1}"}}"#),
+        &format!(r#"{{"path":{f_json},"expect_sha256":"{sha_v1}"}}"#),
     );
     assert_eq!(
         mcp_fix.get("result").and_then(|r| r.get("isError")).and_then(as_bool),
@@ -167,7 +173,7 @@ fn stale_edit_refusal_never_writes_even_for_same_length_edit() {
     // MCP slime_query rename apply=true with stale hash refuses without writing.
     let mcp_ren = mcp_call(
         "slime_query",
-        &format!(r#"{{"path":"{fstr}","kind":"rename","offset":{off},"name":"_n","expect_sha256":"{sha_v1}","apply":true}}"#),
+        &format!(r#"{{"path":{f_json},"kind":"rename","offset":{off},"name":"_n","expect_sha256":"{sha_v1}","apply":true}}"#),
     );
     assert_eq!(
         mcp_ren.get("result").and_then(|r| r.get("isError")).and_then(as_bool),
@@ -279,8 +285,9 @@ fn generic_expansion_origin_affected_tests_and_mcp_refusals() {
     );
 
     // MCP refusal guards remain intact.
+    let f_json = json_str(fstr);
     for flag in ["grant_live", "enable_network", "enable_fs", "modify_contract", "update_expected"] {
-        let refused = mcp_call("slime_prove", &format!(r#"{{"path":"{fstr}","candidate":"{fstr}","{flag}":true}}"#));
+        let refused = mcp_call("slime_prove", &format!(r#"{{"path":{f_json},"candidate":{f_json},"{flag}":true}}"#));
         assert_eq!(
             refused.get("result").and_then(|r| r.get("isError")).and_then(as_bool),
             Some(true),
