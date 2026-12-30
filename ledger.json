@@ -288,7 +288,39 @@
    "reviewer": "dune"
   }
  },
- "active": {},
+ "active": {
+  "L01": {
+   "agent": "l01-builder",
+   "branch": "v0.1.0/work/L01-publish-one-semantic-contract-per-functi",
+   "commit": "c622223dbaf609ffdc50ebf2add0323abe22390f",
+   "evidence": "docs/v0.1.0/evidence/orders/L01/README.md",
+   "returned": "Returned c622223d (PR #60): 11/13 independent adversarial tests failed (0/5 slime-mir::l01_review, 2/8 slime-pkg::l01_review). Key root-cause defects: (1) output.rs:131-207 fails to propagate callee effects (e.g. io from println) and writes:unknown across calls/cycles, while semantics.rs:2190-2202 wrongly propagates @no_alloc upward to allocating callers; (2) output.rs:277-285 omits return Send/Sync for implicit Unit functions (f.ret == None) causing E_CONTRACT_UNDERAPPROX vs MIR; (3) semantics.rs:1386 marks Borrow as read instead of write, so unmutated forwarded mut param helper (bump_twice) fails MIR verify; (4) output.rs:295 only checks top-level Error/Infer, marking Option<Error> and Option<Infer> as Proven Satisfied; (5) cross-pkg dep.Holder fails unmutated MIR verify (dep.Holder vs Holder) and qualified dep.Holder resolves to {error} Unknown; (6) semantics.rs:2508,2525 skip allocation/suspension verification when certainty==Unknown, allowing MayAlloc/MaySuspend to be mutated to Unknown(NoAlloc/NoSuspend); (7) semantics.rs:1938-1941 leaves extern_c functions as Proven NoSuspend and trap-free none; (8) iface.rs:276-288 and semantics.rs:2097-2111 hardcode target_availability to active build target instead of portable availability (pure_add claims web=false on native and native=false on web); (9) type_transfer_status misses Fn(, VecList<, chained substitutions, and substitute_words corrupts subject prefix if a type param is named param; (10) contract_widens misses NoSuspend->Unknown, trap none->unknown, target loss, writes/consumed/escaping_origins/disjointness, and Satisfied->Unknown; (11) indirect callee propagation drops unknown writes and effects (semantics.rs:2186-2287).",
+   "since": "2026-12-30T06:00:40Z",
+   "submitted": "2026-12-30T06:23:37Z",
+   "until": "2026-12-30T18:27:00Z",
+   "writes": [
+    "Cargo.lock",
+    "crates/slime-check/Cargo.toml",
+    "crates/slime-check/src/checker.rs",
+    "crates/slime-check/src/lib.rs",
+    "crates/slime-check/src/output.rs",
+    "crates/slime-cli/src/native_reuse.rs",
+    "crates/slime-llvm/src/runtime/table_retain.rs",
+    "crates/slime-lower/src/core/types.rs",
+    "crates/slime-lower/src/functions.rs",
+    "crates/slime-lower/src/mir_lower.rs",
+    "crates/slime-lower/tests/math_parity.rs",
+    "crates/slime-lower/tests/trap_diagnostics.rs",
+    "crates/slime-mir/src/lib.rs",
+    "crates/slime-mir/src/ops/function.rs",
+    "crates/slime-mir/src/ops/module.rs",
+    "crates/slime-mir/src/semantics.rs",
+    "crates/slime-pkg/src/compile.rs",
+    "crates/slime-pkg/src/iface.rs",
+    "crates/slime-pkg/src/linked_source.rs"
+   ]
+  }
+ },
  "held": {},
  "provisional": {
   "E01": {
@@ -360,35 +392,6 @@
     "crates/slime-mir/src/shake.rs",
     "docs/v0.1.0/evidence/orders/B01/README.md",
     "tools/dist/stage-runtime.sh"
-   ]
-  },
-  "L01": {
-   "agent": "l01-builder",
-   "branch": "v0.1.0/work/L01-publish-one-semantic-contract-per-functi",
-   "commit": "c622223dbaf609ffdc50ebf2add0323abe22390f",
-   "evidence": "docs/v0.1.0/evidence/orders/L01/README.md",
-   "since": "2026-12-30T06:00:40Z",
-   "submitted": "2026-12-30T06:23:37Z",
-   "writes": [
-    "Cargo.lock",
-    "crates/slime-check/Cargo.toml",
-    "crates/slime-check/src/checker.rs",
-    "crates/slime-check/src/lib.rs",
-    "crates/slime-check/src/output.rs",
-    "crates/slime-cli/src/native_reuse.rs",
-    "crates/slime-llvm/src/runtime/table_retain.rs",
-    "crates/slime-lower/src/core/types.rs",
-    "crates/slime-lower/src/functions.rs",
-    "crates/slime-lower/src/mir_lower.rs",
-    "crates/slime-lower/tests/math_parity.rs",
-    "crates/slime-lower/tests/trap_diagnostics.rs",
-    "crates/slime-mir/src/lib.rs",
-    "crates/slime-mir/src/ops/function.rs",
-    "crates/slime-mir/src/ops/module.rs",
-    "crates/slime-mir/src/semantics.rs",
-    "crates/slime-pkg/src/compile.rs",
-    "crates/slime-pkg/src/iface.rs",
-    "crates/slime-pkg/src/linked_source.rs"
    ]
   },
   "S01": {
