@@ -371,6 +371,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/T01/README.md",
    "reviewer": "t01-reviewer"
   },
+  "T06": {
+   "at": "2026-12-30T09:19:09Z",
+   "author": "t06-builder",
+   "commit": "feee0976fa654c39e08f3872df3560c0b8f779fd",
+   "evidence": "docs/v0.1.0/evidence/orders/T06/README.md",
+   "reviewer": "t06-reviewer"
+  },
   "T08": {
    "at": "2026-12-30T07:18:46Z",
    "author": "t08-builder",
@@ -571,38 +578,5 @@
    "reviewer": "cedar"
   }
  },
- "review": {
-  "T06": {
-   "agent": "t06-builder",
-   "branch": "v0.1.0/work/T06-unify-diagnostics-for-editors-and-agents",
-   "commit": "dc89b85060b065f2bf0bc0e8ff664ec27089f62c",
-   "evidence": "docs/v0.1.0/evidence/orders/T06/README.md",
-   "returned": "8 confirmed defects caught by blind adversarial review (see board): (1) prepare_rename/plan_rename fail on local/param declaration sites (queries.rs def_name_for_occ ignores target_local when key is empty); (2) fix_e0301 marks uncompilable rhs-only numeric binop casts safe/MachineApplicable and wraps trailing line comments inside parens; (3) cause_key collapses distinct functions missing the same capability into one group; (4) legal_next_calls falsely blocks pure user fns sharing a builtin name as requiring Fs/etc.; (5) verify_fix_compiles accepts edits introducing new error codes despite its doc contract; (6) find_active_call signatureHelp does not skip raw strings; (7) slime check <pkg> --grouped --json emits snapshot_digest: null vs query diagnostics-grouped; (8) unified_query_json affected-tests ignores offset and always passes None.",
-   "since": "2026-12-30T07:56:26Z",
-   "submitted": "2026-12-30T09:16:09Z",
-   "writes": [
-    "crates/slime-cli/src/commands/check/mod.rs",
-    "crates/slime-cli/src/commands/fix/mod.rs",
-    "crates/slime-cli/src/commands/query/mod.rs",
-    "crates/slime-cli/src/context.rs",
-    "crates/slime-cli/src/context/facts.rs",
-    "crates/slime-cli/src/fix.rs",
-    "crates/slime-cli/src/mcp.rs",
-    "crates/slime-cli/src/watch_repair.rs",
-    "crates/slime-cli/tests/golden/commands/check/help.txt",
-    "crates/slime-cli/tests/golden/commands/lsp/json.txt",
-    "crates/slime-cli/tests/golden/commands/mcp/json.txt",
-    "crates/slime-cli/tests/golden/commands/query/help.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/t06_proof.rs",
-    "crates/slime-db/src/index.rs",
-    "crates/slime-db/src/lib.rs",
-    "crates/slime-db/src/queries.rs",
-    "crates/slime-db/src/workspace.rs",
-    "crates/slime-diagnostics",
-    "crates/slime-lsp",
-    "editors/vscode-slime/src/extension.js"
-   ]
-  }
- }
+ "review": {}
 }
