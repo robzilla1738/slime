@@ -534,7 +534,7 @@
    "agent": "d07-builder",
    "branch": "v0.1.0/work/D07-let-types-clean-up-after-themselves",
    "since": "2026-12-30T11:57:13Z",
-   "until": "2026-12-31T01:25:45Z",
+   "until": "2026-12-31T01:30:16Z",
    "writes": [
     "crates/slime-check/src/checker.rs",
     "crates/slime-check/src/checker/items.rs",
@@ -546,6 +546,7 @@
     "crates/slime-check/src/output/mod.rs",
     "crates/slime-check/src/output/scan.rs",
     "crates/slime-check/src/traits/coherence.rs",
+    "crates/slime-cli/src/native_reuse.rs",
     "crates/slime-lower/src/conc/mod.rs",
     "crates/slime-lower/src/core/bodies.rs",
     "crates/slime-lower/src/core/types.rs",
