@@ -753,30 +753,52 @@ pub fn open_envelope_with_keyring(
     purpose: &str,
     audit_log: &mut AccessAuditLog,
 ) -> Result<(EnvelopeHeader, Vec<u8>), PrivacyError> {
+    if actor.trim().is_empty() || purpose.trim().is_empty() {
+        let rec_id = peek_envelope_header(bytes)
+            .map(|h| extract_recording_id(&h.aad))
+            .unwrap_or_else(|_| "<unknown>".to_owned());
+        let safe_actor = if actor.trim().is_empty() { "<missing>" } else { actor };
+        let safe_purpose = if purpose.trim().is_empty() { "<missing>" } else { purpose };
+        let key_hex = peek_envelope_header(bytes)
+            .map(|h| h.key_id_hex())
+            .unwrap_or_else(|_| "0000000000000000".to_owned());
+        let _ = audit_log.record(
+            now_ms,
+            safe_actor,
+            safe_purpose,
+            &rec_id,
+            &key_hex,
+            AuditAction::OpenUnauthorized,
+        );
+        return Err(PrivacyError::MissingAuditIdentity(if actor.trim().is_empty() {
+            "actor"
+        } else {
+            "purpose"
+        }));
+    }
+    validate_audit_text("actor", actor)?;
+    validate_audit_text("purpose", purpose)?;
+
     let header = peek_envelope_header(bytes).inspect_err(|_| {
-        if !actor.trim().is_empty() && !purpose.trim().is_empty() {
-            let _ = audit_log.record(
-                now_ms,
-                actor,
-                purpose,
-                "<corrupt>",
-                "0000000000000000",
-                AuditAction::OpenCorrupt,
-            );
-        }
+        let _ = audit_log.record(
+            now_ms,
+            actor,
+            purpose,
+            "<corrupt>",
+            "0000000000000000",
+            AuditAction::OpenCorrupt,
+        );
     })?;
     let Some(key) = keyring.iter().find(|k| ct_eq(&k.key_id(), &header.key_id)) else {
         let rec_id = extract_recording_id(&header.aad);
-        if !actor.trim().is_empty() && !purpose.trim().is_empty() {
-            audit_log.record(
-                now_ms,
-                actor,
-                purpose,
-                &rec_id,
-                &header.key_id_hex(),
-                AuditAction::OpenBadKey,
-            )?;
-        }
+        audit_log.record(
+            now_ms,
+            actor,
+            purpose,
+            &rec_id,
+            &header.key_id_hex(),
+            AuditAction::OpenBadKey,
+        )?;
         return Err(PrivacyError::BadKey {
             expected: header.key_id_hex(),
             actual: "<not_in_keyring>".to_owned(),
@@ -791,10 +813,13 @@ pub struct PurgeReport {
     pub scanned: usize,
     pub purged: Vec<PathBuf>,
     pub retained: Vec<PathBuf>,
+    pub skipped_corrupt: Vec<PathBuf>,
+    pub skipped_symlinks: Vec<PathBuf>,
 }
 
 /// Scans `dir` for `SLMENC01` files, wipes (zero-overwrites) and removes expired files,
-/// and logs an `AuditAction::Purge` entry for each deleted recording.
+/// skips symlinks and corrupt `SLMENC01` files without aborting the sweep, and logs an
+/// `AuditAction::Purge` entry for each deleted recording.
 pub fn purge_expired_dir(
     dir: &Path,
     now_ms: u64,
@@ -808,20 +833,39 @@ pub fn purge_expired_dir(
     for item in entries {
         let entry = item.map_err(|e| PrivacyError::Io(format!("dir entry: {e}")))?;
         let path = entry.path();
-        if !path.is_file() {
+        let ftype = entry
+            .file_type()
+            .map_err(|e| PrivacyError::Io(format!("file_type {}: {e}", path.display())))?;
+        if ftype.is_symlink() {
+            report.skipped_symlinks.push(path);
+            continue;
+        }
+        if !ftype.is_file() {
+            continue;
+        }
+        let file_len = entry
+            .metadata()
+            .map_err(|e| PrivacyError::Io(format!("stat: {e}")))?
+            .len() as usize;
+        if file_len < ENVELOPE_MAGIC.len() {
             continue;
         }
         let mut f = fs::File::open(&path)
             .map_err(|e| PrivacyError::Io(format!("open {}: {e}", path.display())))?;
-        let mut hdr_buf = vec![0u8; (FIXED_HEADER_LEN + MAX_AAD_BYTES + 8).min(entry.metadata().map_err(|e| PrivacyError::Io(format!("stat: {e}")))?.len() as usize)];
-        f.read_exact(&mut hdr_buf)
-            .map_err(|e| PrivacyError::Io(format!("read header {}: {e}", path.display())))?;
+        let mut hdr_buf = vec![0u8; (FIXED_HEADER_LEN + MAX_AAD_BYTES + 8).min(file_len)];
+        if f.read_exact(&mut hdr_buf).is_err() {
+            report.skipped_corrupt.push(path);
+            continue;
+        }
         drop(f);
         if !hdr_buf.starts_with(ENVELOPE_MAGIC) {
             continue;
         }
         report.scanned += 1;
-        let header = peek_envelope_header(&hdr_buf)?;
+        let Ok(header) = peek_envelope_header(&hdr_buf) else {
+            report.skipped_corrupt.push(path);
+            continue;
+        };
         if header.is_expired(now_ms) {
             let rec_id = extract_recording_id(&header.aad);
             zero_wipe_file(&path)?;

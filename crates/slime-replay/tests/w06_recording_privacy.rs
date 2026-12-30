@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
 
-use slime_mir::{FieldDef, Module, StructDef, StructId, Type};
+use slime_mir::{EnumId, FieldDef, Module, StructDef, StructId, Type};
 use slime_replay::codec::{decode_tape_bin, encode_tape_bin};
 use slime_replay::compact_ring::CompactRingWriter;
 use slime_replay::mini_json::{hex_decode, hex_encode, Json};
 use slime_replay::policy::{RecordMode, RecordPolicy};
 use slime_replay::privacy::{
-    aead_open, aead_seal, assert_no_leaks, base64_encode, base64url_encode,
+    aead_open, aead_seal, assert_no_leaks, base64_decode, base64_encode, base64url_encode,
     capture_crash_snapshot, capture_request_archive, capture_slimerun, capture_tape,
     chacha20_xor, hkdf_sha256, hmac_sha256, is_secret_type_name, open_envelope,
     open_envelope_with_keyring, poly1305_tag, purge_expired_dir, sanitize_log_line,
@@ -29,13 +29,14 @@ use slime_replay::slimerun::{
     SnapshotChunk,
 };
 use slime_replay::snapshot::{
-    CowPageHeap, ExternalEffectKind, ExternalEffectRequest, PortableColumn, PortableTable,
-    PortableValue, ProgramSnapshot, RebindPolicy, RuntimeCounters, SnapshotHeader, EffectState,
-    FLAG_SECRETS_SCRUBBED, SNAPSHOT_PAGE_SIZE,
+    CowPageHeap, ExternalEffectKind, ExternalEffectRequest, FileOpenMode, GpuBufferFormat,
+    GpuBufferSnapshot, PortableColumn, PortableColumns, PortableFrame, PortableSlotEntry,
+    PortableTable, PortableValue, ProgramSnapshot, RebindPolicy, RuntimeCounters, SnapshotHeader,
+    EffectState, encode_snapshot_bin, FLAG_SECRETS_SCRUBBED, SNAPSHOT_PAGE_SIZE,
 };
 use slime_replay::tape::{DeterminismProfile, Tape, TapeHeader};
 use slime_replay::{LogicalHandle, ResourceFamily};
-use slime_vm::Value;
+use slime_vm::{ColumnData, ColumnsInstance, SlotEntry, TableInstance, Value};
 
 fn luhn_valid(s: &str) -> bool {
     let digits: Vec<u32> = s.bytes().filter(u8::is_ascii_digit).map(|b| u32::from(b - b'0')).collect();
@@ -1013,4 +1014,584 @@ fn envelope_ttl_purge_tamper_and_audit_chain_verification() {
     )
     .expect("test step succeeds");
     assert!(!clean_qlog.contains("correct") && !clean_qlog.contains("horse") && !clean_qlog.contains("staple"), "quoted password leaked: {clean_qlog}");
+}
+
+#[test]
+fn round2_regressions_scanner_classify_and_crypto() {
+    // Defect #2: standard Base64 prefixed with `_` or `-` must still be decoded and caught.
+    let std_secret = "S3cr3t?>>?/Token??";
+    let b64_std = base64_encode(std_secret.as_bytes());
+    assert!(b64_std.contains('+') && b64_std.contains('/'), "fixture must contain + and /: {b64_std}");
+    let planted_std = vec![PlantedValue::secret("std_tok", std_secret.as_bytes())];
+    for prefix in ["my_tok", "my-tok"] {
+        let hay = format!("{prefix}{b64_std}");
+        let hits = scan_bytes_for_leaks(hay.as_bytes(), &planted_std);
+        assert!(
+            hits.iter().any(|h| h.encoding == LeakEncoding::Base64),
+            "missed standard Base64 with prefix `{prefix}`: {hits:?}"
+        );
+    }
+
+    // Defect #6: SeparatorStripped matching for PlantedValue::Secret and Bytes.
+    let ssn_secret = vec![PlantedValue::secret("ssn", b"123-45-6789")];
+    let ssn_hits = scan_bytes_for_leaks(b"ssn=123456789", &ssn_secret);
+    assert!(
+        ssn_hits.iter().any(|h| h.encoding == LeakEncoding::SeparatorStripped),
+        "missed separator-stripped Secret SSN: {ssn_hits:?}"
+    );
+    let ssn_bytes = vec![PlantedValue::bytes("ssn", b"123-45-6789")];
+    let ssn_byte_hits = scan_bytes_for_leaks(b"ssn=123456789", &ssn_bytes);
+    assert!(
+        ssn_byte_hits.iter().any(|h| h.encoding == LeakEncoding::SeparatorStripped),
+        "missed separator-stripped Bytes SSN: {ssn_byte_hits:?}"
+    );
+
+    // Defect #7: is_secret_type_name handles lifetime-annotated refs and mut refs.
+    for ty in ["&'static Secret<String>", "&'a mut Key32", "& 'a SecretKey32"] {
+        assert!(is_secret_type_name(ty), "expected secret type name: {ty}");
+    }
+
+    // Defect #8: struct-level mark_field cannot downgrade a global Secret rule.
+    let mut schema = TypePrivacySchema::new();
+    schema.mark_field_global("pin", FieldPrivacy::Secret).expect("test step succeeds");
+    assert!(matches!(
+        schema.mark_field("User", "pin", FieldPrivacy::Public),
+        Err(PrivacyError::SecretRejected { .. })
+    ));
+    assert_eq!(schema.classify(Some("User"), "pin", None, None), FieldPrivacy::Secret);
+
+    // Defect #9: register_mir_struct enforces RecordPolicy::default() mandatory denials.
+    let def = StructDef {
+        id: StructId(0),
+        name: "Login".into(),
+        fields: vec![
+            FieldDef { name: "user".into(), ty: Type::I64, span: Default::default(), default_value: None },
+            FieldDef { name: "password".into(), ty: Type::I64, span: Default::default(), default_value: None },
+        ],
+        is_copy: false,
+        is_world: false,
+        span: Default::default(),
+    };
+    schema.register_mir_struct(&def, &[]).expect("test step succeeds");
+    let meta = schema.mir_struct_by_name("Login").expect("registered Login struct");
+    assert_eq!(meta.fields[1], ("password".to_owned(), FieldPrivacy::Secret));
+    assert_eq!(schema.classify(Some("Login"), "password", None, None), FieldPrivacy::Secret);
+
+    // Defect #12a: strict RFC 4648 section 3.5 Base64 padding & unused-bit rejection.
+    assert!(base64_decode("AAAA===").is_err());
+    assert!(base64_decode("AB==").is_err());
+    assert!(base64_decode("A=AA").is_err());
+    assert!(base64_decode("AA=A").is_err());
+    assert!(base64_decode("AA==").is_ok());
+    assert_eq!(base64_decode("YQ==").expect("valid padded b64"), b"a");
+}
+
+#[test]
+fn round2_regressions_request_archive_tape_and_log_sanitizer() {
+    let key = make_key(0x66);
+    let standins = StandInGenerator::from_key(&key).expect("test step succeeds");
+    let policy = RecordPolicy {
+        mode: RecordMode::All,
+        ..Default::default()
+    };
+
+    // Defect #3: URL-like fields, inline secrets, Secret request_id, and StagedWrite.pk without TxPrestate.
+    let mut req_schema = TypePrivacySchema::new();
+    req_schema.mark_field_global("request_id", FieldPrivacy::Secret).expect("test step succeeds");
+    req_schema
+        .mark_field("accounts", "acct_num", FieldPrivacy::Private(PrivateShape::NumericId))
+        .expect("test step succeeds");
+    let mut raw_arch = RequestArchive::new(RequestHeader::default());
+    raw_arch.events.push(RequestEvent {
+        seq: 1,
+        kind: RunEventKind::RequestStart,
+        task_id: 1,
+        request_id: "SECRET_REQ_ID_888".into(),
+        handle: None,
+        monotonic_ns: Some(10),
+        span: None,
+        callers: Vec::new(),
+        payload: Json::obj([
+            ("url", Json::s("https://example.com/pay?token=URL_TOK_ALPHA")),
+            ("uri", Json::s("/cb?access_token=URI_TOK_BETA")),
+            ("target", Json::s("/t?refresh_token=TGT_TOK_GAMMA")),
+            ("location", Json::s("/l?client_secret=LOC_SEC_DELTA")),
+            ("referer", Json::s("https://ref.example/?passwd=REF_PASS_EPS")),
+            ("redirect", Json::s("/next?cookie=RED_CK_ZETA")),
+            ("note", Json::s("inline token=INLINE_TOK_999")),
+        ]),
+    });
+    let mut commit_cols = BTreeMap::new();
+    commit_cols.insert("acct_num".into(), DbCell::I64(777888999));
+    raw_arch.events.push(RequestEvent {
+        seq: 2,
+        kind: RunEventKind::TxCommitIntent,
+        task_id: 1,
+        request_id: "SECRET_REQ_ID_888".into(),
+        handle: None,
+        monotonic_ns: Some(20),
+        span: None,
+        callers: Vec::new(),
+        payload: Json::obj([(
+            "writes",
+            Json::Arr(vec![StagedWrite {
+                table: "accounts".into(),
+                op: "insert".into(),
+                pk: "777888999".into(),
+                version: 1,
+                cols: commit_cols,
+            }
+            .to_json()]),
+        )]),
+    });
+    assert!(matches!(
+        capture_request_archive(&req_schema, &standins, &raw_arch, Some(&policy), SecretHandling::Reject),
+        Err(PrivacyError::SecretRejected { .. })
+    ));
+    let (clean_arch, _) =
+        capture_request_archive(&req_schema, &standins, &raw_arch, Some(&policy), SecretHandling::Redact)
+            .expect("test step succeeds");
+    let req_planted = vec![
+        PlantedValue::secret("req_id", b"SECRET_REQ_ID_888"),
+        PlantedValue::secret("url_tok", b"URL_TOK_ALPHA"),
+        PlantedValue::secret("uri_tok", b"URI_TOK_BETA"),
+        PlantedValue::secret("tgt_tok", b"TGT_TOK_GAMMA"),
+        PlantedValue::secret("loc_sec", b"LOC_SEC_DELTA"),
+        PlantedValue::secret("ref_pass", b"REF_PASS_EPS"),
+        PlantedValue::secret("red_ck", b"RED_CK_ZETA"),
+        PlantedValue::secret("inline_tok", b"INLINE_TOK_999"),
+        PlantedValue::int("acct_num", 777888999),
+    ];
+    let arch_hits = scan_request_archive(&clean_arch, &req_planted);
+    assert!(arch_hits.is_empty(), "request archive leaked: {arch_hits:?}");
+    let clean_pk = clean_arch.events[1]
+        .payload
+        .get("writes")
+        .and_then(Json::as_arr)
+        .and_then(|a| a.first())
+        .and_then(|w| w.get("pk"))
+        .and_then(Json::as_str)
+        .expect("clean write pk");
+    assert_ne!(clean_pk, "777888999");
+
+    // Defect #4: capture_tape covers Enum, Vec2..Mat4, Table (incl. frozen), Columns, and module_contains_secrets.
+    let sid = StructId(0);
+    let mut tape_schema = TypePrivacySchema::new();
+    let def = StructDef {
+        id: sid,
+        name: "SecretRow".into(),
+        fields: vec![
+            FieldDef { name: "id".into(), ty: Type::I64, span: Default::default(), default_value: None },
+            FieldDef { name: "pin".into(), ty: Type::I64, span: Default::default(), default_value: None },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: Default::default(),
+    };
+    tape_schema
+        .register_mir_struct(&def, &[("id", FieldPrivacy::Public), ("pin", FieldPrivacy::Secret)])
+        .expect("test step succeeds");
+    let mut vm_tbl = TableInstance::try_new(
+        1,
+        Some(sid),
+        vec![("id".into(), Type::I64), ("pin".into(), Type::I64)],
+        1,
+    )
+    .expect("table alloc");
+    vm_tbl.columns = vec![ColumnData::I64(vec![1]), ColumnData::I64(vec![55112233])];
+    vm_tbl.slots.push(SlotEntry { gen: 0, dense_idx: 0, alive: true, exhausted: false });
+    vm_tbl.dense_to_slot.push(0);
+    vm_tbl.frozen = Some(std::sync::Arc::from(&55112233i64.to_le_bytes()[..]));
+    let mut vm_cols = ColumnsInstance::try_new(
+        Some(sid),
+        vec![("id".into(), Type::I64), ("pin".into(), Type::I64)],
+        1,
+    )
+    .expect("cols alloc");
+    vm_cols.columns = vec![ColumnData::I64(vec![2]), ColumnData::I64(vec![66223344])];
+    vm_cols.len = 1;
+    let tape = Tape::new(
+        TapeHeader {
+            profile: DeterminismProfile::Portable,
+            ..TapeHeader::default()
+        },
+        vec![
+            Value::Enum {
+                id: EnumId(0),
+                variant: 1,
+                payload: vec![Value::Struct {
+                    id: sid,
+                    fields: vec![Value::I64(1), Value::I64(44001122)],
+                }],
+            },
+            Value::Table(vm_tbl),
+            Value::Columns(vm_cols),
+            Value::Vec4([1.25, 2.5, 3.75, 99.0]),
+        ],
+    )
+    .expect("test step succeeds");
+    assert!(matches!(
+        capture_tape(&tape_schema, &standins, &tape, SecretHandling::Reject),
+        Err(PrivacyError::SecretRejected { .. })
+    ));
+    let (clean_tape, _) = capture_tape(&tape_schema, &standins, &tape, SecretHandling::Redact).expect("test step succeeds");
+    let tape_planted = vec![
+        PlantedValue::int("enum_pin", 44001122),
+        PlantedValue::int("tbl_pin", 55112233),
+        PlantedValue::int("col_pin", 66223344),
+    ];
+    assert!(scan_tape(&clean_tape, &tape_planted).is_empty());
+    if let Value::Table(t) = &clean_tape.inputs[1] {
+        assert!(t.frozen.is_none(), "frozen buffer must be cleared on redacted table");
+    } else {
+        panic!("expected Value::Table");
+    }
+    let mut mod_schema = TypePrivacySchema::new();
+    mod_schema.set_module_contains_secrets(true);
+    assert!(matches!(
+        capture_tape(&mod_schema, &standins, &tape, SecretHandling::Reject),
+        Err(PrivacyError::SecretRejected { .. })
+    ));
+    let (mod_clean, _) = capture_tape(&mod_schema, &standins, &tape, SecretHandling::Redact).expect("test step succeeds");
+    assert!(scan_tape(&mod_clean, &tape_planted).is_empty());
+    assert_eq!(mod_clean.inputs[3], Value::Vec4([0.0; 4]));
+
+    // Defect #5: sanitize_log_line handles URL in key=val, Digest auth, quoted Private, tabs, quoted Secret.
+    let mut log_schema = TypePrivacySchema::new();
+    log_schema.mark_field_global("email", FieldPrivacy::Private(PrivateShape::Email)).expect("test step succeeds");
+    log_schema.mark_field_global("full_name", FieldPrivacy::Private(PrivateShape::Name)).expect("test step succeeds");
+    log_schema.mark_field_global("authorization", FieldPrivacy::Secret).expect("test step succeeds");
+    let cases = [
+        (
+            "url=https://example.com/pay?email=alice@corp.com&token=SECRET_URL_TOK_99",
+            vec![
+                PlantedValue::text("email", "alice@corp.com"),
+                PlantedValue::secret("tok", b"SECRET_URL_TOK_99"),
+            ],
+        ),
+        (
+            "Authorization: Digest username=\"bob\", response=\"SECRET_DIGEST_RESP\" status=401",
+            vec![PlantedValue::secret("digest", b"SECRET_DIGEST_RESP")],
+        ),
+        (
+            "full_name=\"Cccov Johnson\" status=200",
+            vec![
+                PlantedValue::text("first", "Cccov"),
+                PlantedValue::text("last", "Johnson"),
+            ],
+        ),
+        (
+            "level=info\ttoken=SECRET_TAB_TOK_99",
+            vec![PlantedValue::secret("tab_tok", b"SECRET_TAB_TOK_99")],
+        ),
+        (
+            "authorization=\"Bearer QUOTED_SECRET_VAL\" ok=true",
+            vec![PlantedValue::secret("q_auth", b"QUOTED_SECRET_VAL")],
+        ),
+    ];
+    for (raw, planted) in cases {
+        assert!(!scan_log(raw, &planted).is_empty(), "failing control missed: {raw}");
+        let (clean, _) = sanitize_log_line(
+            &log_schema,
+            &standins,
+            Some(&policy),
+            raw,
+            &[],
+            SecretHandling::Redact,
+        )
+        .expect("test step succeeds");
+        let hits = scan_log(&clean, &planted);
+        assert!(hits.is_empty(), "log bypass on `{raw}` -> `{clean}`: {hits:?}");
+    }
+}
+
+#[test]
+fn round2_regressions_snapshot_scan_capture_and_envelope_purge() {
+    let key = make_key(0x77);
+    let standins = StandInGenerator::from_key(&key).expect("test step succeeds");
+    let mut schema = TypePrivacySchema::new();
+    let sid = StructId(0);
+    let def = StructDef {
+        id: sid,
+        name: "Account".into(),
+        fields: vec![
+            FieldDef { name: "id".into(), ty: Type::I64, span: Default::default(), default_value: None },
+            FieldDef { name: "pin".into(), ty: Type::I64, span: Default::default(), default_value: None },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: Default::default(),
+    };
+    schema
+        .register_mir_struct(&def, &[("id", FieldPrivacy::Public), ("pin", FieldPrivacy::Secret)])
+        .expect("test step succeeds");
+
+    // Defects #1 and #10: valid SLMSNP01 snapshot covering every non-heap field + cross-page GPU buffer.
+    let mut heap = CowPageHeap::zeroed(SNAPSHOT_PAGE_SIZE).expect("test step succeeds");
+    let gpu_secret = b"GPU_CROSS_PAGE_SECRET_88";
+    let mut gpu_bytes = vec![0u8; SNAPSHOT_PAGE_SIZE * 2];
+    let gpu_off = SNAPSHOT_PAGE_SIZE - 8;
+    gpu_bytes[gpu_off..gpu_off + gpu_secret.len()].copy_from_slice(gpu_secret);
+    let gpu_buf = GpuBufferSnapshot::from_bytes(
+        7,
+        gpu_bytes.len() as u64,
+        1,
+        GpuBufferFormat::Bytes,
+        0,
+        &gpu_bytes,
+        None,
+    )
+    .expect("gpu buffer");
+
+    let mut temp_cells = BTreeMap::new();
+    temp_cells.insert(1, PortableValue::Array(b"TEMP_CELL_SEC".iter().map(|&b| PortableValue::U32(u32::from(b))).collect()));
+    let mut heap_cells = BTreeMap::new();
+    heap_cells.insert(2, PortableValue::I64(314159265));
+    let mut shared_cells = BTreeMap::new();
+    shared_cells.insert(3, (0u64, 0u64, Some(PortableValue::I64(271828182))));
+
+    let snap = ProgramSnapshot {
+        header: SnapshotHeader::portable_default([3; 32], [4; 32], 1),
+        counters: RuntimeCounters::default(),
+        heap: heap.snapshot_full(Vec::new(), true),
+        tables: vec![PortableTable {
+            table_id: 1,
+            arena_id: 0,
+            struct_id: Some(0),
+            col_names: vec!["id".into(), "pin".into()],
+            columns: vec![PortableColumn::I64(vec![1]), PortableColumn::I64(vec![99441122])],
+            slots: vec![PortableSlotEntry { gen: 1, dense_idx: 0, alive: true, exhausted: false }],
+            dense_to_slot: vec![0],
+            free_list: Vec::new(),
+            capacity: 1,
+            alloc_events: 0,
+            frozen: Some(b"FROZEN_TBL_SEC_1".to_vec()),
+        }],
+        globals: vec![PortableValue::Struct {
+            id: 0,
+            fields: vec![PortableValue::I64(1), PortableValue::I64(88332211)],
+        }],
+        frames: vec![PortableFrame {
+            func_id: 0,
+            invocation: 1,
+            span_file: 0,
+            span_start: 0,
+            span_end: 0,
+            locals: vec![Some(PortableValue::Struct {
+                id: 0,
+                fields: vec![PortableValue::I64(2), PortableValue::I64(77221100)],
+            })],
+            block: 0,
+            stmt_idx: 0,
+            dst: None,
+            ret_block: 0,
+            is_boundary: false,
+        }],
+        temp_cells,
+        heap_cells,
+        shared_cells,
+        borrowed_fat_refs: BTreeMap::new(),
+        fat_cell_vtables: BTreeMap::new(),
+        atomics: BTreeMap::new(),
+        chans: BTreeMap::new(),
+        locks: BTreeMap::new(),
+        task_scopes: BTreeMap::new(),
+        scheduler: None,
+        gpu_buffers: vec![gpu_buf],
+        effects: vec![
+            ExternalEffectRequest {
+                logical_handle: LogicalHandle::new(1, 1).expect("handle"),
+                family: ResourceFamily::File,
+                kind: ExternalEffectKind::HttpRequest {
+                    method: "GET".into(),
+                    target: "https://example.com/?token=HTTP_SNAP_TOK_1".into(),
+                    request_id: 1,
+                    headers_sha256: [0; 32],
+                },
+                idempotency_key: "token=IDEM_SNAP_TOK_2".into(),
+                state: EffectState::Open,
+                rebind_policy: RebindPolicy::ReplayFromReceipt,
+            },
+            ExternalEffectRequest {
+                logical_handle: LogicalHandle::new(2, 1).expect("handle"),
+                family: ResourceFamily::File,
+                kind: ExternalEffectKind::File {
+                    path_key: "/tmp/cfg?password=FILE_SNAP_PASS_3".into(),
+                    mode: FileOpenMode::Read,
+                    cursor: 0,
+                    content_sha256: None,
+                },
+                idempotency_key: "idem_f".into(),
+                state: EffectState::Open,
+                rebind_policy: RebindPolicy::ReplayFromReceipt,
+            },
+            ExternalEffectRequest {
+                logical_handle: LogicalHandle::new(3, 1).expect("handle"),
+                family: ResourceFamily::File,
+                kind: ExternalEffectKind::TcpListen {
+                    bind_addr: "token=BIND_SNAP_TOK_4".into(),
+                    backlog: 16,
+                },
+                idempotency_key: "idem_t".into(),
+                state: EffectState::Open,
+                rebind_policy: RebindPolicy::ReplayFromReceipt,
+            },
+        ],
+        stdout: "token=STDOUT_SNAP_TOK_5".into(),
+    };
+    let snap_planted = vec![
+        PlantedValue::int("table_pin", 99441122),
+        PlantedValue::secret("frozen", b"FROZEN_TBL_SEC_1"),
+        PlantedValue::int("global", 88332211),
+        PlantedValue::int("frame_local", 77221100),
+        PlantedValue::secret("temp_cell", b"TEMP_CELL_SEC"),
+        PlantedValue::int("heap_cell", 314159265),
+        PlantedValue::int("shared_cell", 271828182),
+        PlantedValue::secret("gpu_buf", gpu_secret),
+        PlantedValue::secret("http_tok", b"HTTP_SNAP_TOK_1"),
+        PlantedValue::secret("idem", b"IDEM_SNAP_TOK_2"),
+        PlantedValue::secret("file_tok", b"FILE_SNAP_PASS_3"),
+        PlantedValue::secret("bind_addr", b"BIND_SNAP_TOK_4"),
+        PlantedValue::secret("stdout_tok", b"STDOUT_SNAP_TOK_5"),
+    ];
+    let raw_bin = encode_snapshot_bin(&snap).expect("encode raw SLMSNP01");
+    let raw_snap_hits = scan_crash_snapshot(&snap, &snap_planted);
+    let raw_bin_hits = scan_bytes_for_leaks(&raw_bin, &snap_planted);
+    for pv in &snap_planted {
+        let lbl = match pv {
+            PlantedValue::Int { label, .. }
+            | PlantedValue::Secret { label, .. }
+            | PlantedValue::Text { label, .. }
+            | PlantedValue::Bytes { label, .. } => label.as_str(),
+        };
+        assert!(raw_snap_hits.iter().any(|h| h.label == lbl), "scan_crash_snapshot missed {lbl}");
+        assert!(raw_bin_hits.iter().any(|h| h.label == lbl), "SLMSNP01 binary scan missed {lbl}");
+    }
+
+    let (clean_snap, _) = capture_crash_snapshot(
+        &schema,
+        &standins,
+        &snap,
+        &[],
+        &[],
+        &[gpu_secret, b"TEMP_CELL_SEC"],
+        SecretHandling::Redact,
+    )
+    .expect("capture crash snapshot");
+    let clean_bin = encode_snapshot_bin(&clean_snap).expect("encode clean SLMSNP01");
+    let clean_planted = vec![
+        PlantedValue::int("table_pin", 99441122),
+        PlantedValue::secret("frozen", b"FROZEN_TBL_SEC_1"),
+        PlantedValue::int("global", 88332211),
+        PlantedValue::int("frame_local", 77221100),
+        PlantedValue::secret("gpu_buf", gpu_secret),
+        PlantedValue::secret("http_tok", b"HTTP_SNAP_TOK_1"),
+        PlantedValue::secret("idem", b"IDEM_SNAP_TOK_2"),
+        PlantedValue::secret("file_tok", b"FILE_SNAP_PASS_3"),
+        PlantedValue::secret("bind_addr", b"BIND_SNAP_TOK_4"),
+        PlantedValue::secret("stdout_tok", b"STDOUT_SNAP_TOK_5"),
+    ];
+    assert!(scan_crash_snapshot(&clean_snap, &clean_planted).is_empty());
+    assert!(scan_bytes_for_leaks(&clean_bin, &clean_planted).is_empty());
+    assert!(clean_snap.tables[0].frozen.is_none());
+
+    // Also verify module_contains_secrets under Redact scrubs PortableValue::Columns and cells.
+    let mut mod_snap = snap.clone();
+    mod_snap.globals.push(PortableValue::Columns(PortableColumns {
+        struct_id: Some(0),
+        col_names: vec!["id".into(), "pin".into()],
+        columns: vec![PortableColumn::I64(vec![1]), PortableColumn::I64(vec![123456789])],
+        len: 1,
+        capacity: 1,
+    }));
+    let mut mod_schema = TypePrivacySchema::new();
+    mod_schema.set_module_contains_secrets(true);
+    let (mod_clean, _) = capture_crash_snapshot(
+        &mod_schema,
+        &standins,
+        &mod_snap,
+        &[],
+        &[],
+        &[],
+        SecretHandling::Redact,
+    )
+    .expect("module secret snapshot redact");
+    assert!(scan_crash_snapshot(&mod_clean, &snap_planted).is_empty());
+    assert!(scan_crash_snapshot(&mod_clean, &[PlantedValue::int("cols_pin", 123456789)]).is_empty());
+
+    // Defect #11 and #12b: purge_expired_dir skips corrupt SLMENC01 + symlinks; keyring checks actor/purpose first.
+    let tmp = std::env::temp_dir().join(format!("slime_w06_r2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create tmp dir");
+    let mut log = AccessAuditLog::in_memory();
+    let mut ng = NonceGen::new(0x9988);
+    let k_ok = make_key(0x33);
+    let k_other = make_key(0x44);
+
+    let expired = seal_envelope(
+        b"expired-payload",
+        RecordingKind::CrashSnapshot,
+        &k_ok,
+        ng.next_nonce().expect("nonce"),
+        TtlPolicy::new(1_000, 2_000).expect("ttl"),
+        "rec_exp",
+        b"",
+        "alice",
+        "triage",
+        &mut log,
+    )
+    .expect("seal expired");
+    let active = seal_envelope(
+        b"active-payload",
+        RecordingKind::CrashSnapshot,
+        &k_ok,
+        ng.next_nonce().expect("nonce"),
+        TtlPolicy::new(1_000, 20_000).expect("ttl"),
+        "rec_act",
+        b"",
+        "alice",
+        "triage",
+        &mut log,
+    )
+    .expect("seal active");
+
+    // Defect #12b: empty actor/purpose fails with MissingAuditIdentity and OpenUnauthorized even when key_id is absent.
+    let before_entries = log.entries().len();
+    assert!(matches!(
+        open_envelope_with_keyring(&active, &[k_other], 5_000, "", "debug", &mut log),
+        Err(PrivacyError::MissingAuditIdentity("actor"))
+    ));
+    assert_eq!(log.entries().len(), before_entries + 1);
+    assert_eq!(log.entries()[before_entries].action, AuditAction::OpenUnauthorized);
+    assert!(matches!(
+        open_envelope_with_keyring(&active, &[], 5_000, "alice", "   ", &mut log),
+        Err(PrivacyError::MissingAuditIdentity("purpose"))
+    ));
+    assert_eq!(log.entries()[before_entries + 1].action, AuditAction::OpenUnauthorized);
+
+    let outside = tmp.join("outside");
+    std::fs::create_dir_all(&outside).expect("create outside dir");
+    let p_expired = tmp.join("expired.slmenc");
+    let p_active = tmp.join("active.slmenc");
+    let p_corrupt = tmp.join("corrupt.slmenc");
+    let p_target = outside.join("outside_target.slmenc");
+    let p_link = tmp.join("link.slmenc");
+    std::fs::write(&p_expired, &expired).expect("write expired");
+    std::fs::write(&p_active, &active).expect("write active");
+    std::fs::write(&p_corrupt, b"SLMENC01bad").expect("write corrupt");
+    std::fs::write(&p_target, &expired).expect("write symlink target");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&p_target, &p_link).expect("create symlink");
+
+    let purge = purge_expired_dir(&tmp, 5_000, "janitor", &mut log).expect("purge");
+    assert_eq!(purge.purged, vec![p_expired.clone()]);
+    assert!(purge.retained.contains(&p_active));
+    assert_eq!(purge.skipped_corrupt, vec![p_corrupt.clone()]);
+    #[cfg(unix)]
+    assert_eq!(purge.skipped_symlinks, vec![p_link]);
+    assert!(!p_expired.exists());
+    assert!(p_active.exists());
+    assert!(p_corrupt.exists());
+    assert!(p_target.exists(), "symlink target must not be touched");
+    let _ = std::fs::remove_dir_all(&tmp);
 }

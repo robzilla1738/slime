@@ -117,6 +117,7 @@ impl TypePrivacySchema {
     }
 
     /// Marks a field on a specific struct type (`User.email`).
+    /// Refuses downgrading an existing struct-level or global `Secret` rule.
     pub fn mark_field(
         &mut self,
         struct_type: &str,
@@ -124,7 +125,8 @@ impl TypePrivacySchema {
         privacy: FieldPrivacy,
     ) -> Result<(), PrivacyError> {
         let k = (norm(struct_type), norm(field_name));
-        if matches!(self.field_rules.get(&k), Some(FieldPrivacy::Secret))
+        if (matches!(self.field_rules.get(&k), Some(FieldPrivacy::Secret))
+            || matches!(self.global_field_rules.get(&k.1), Some(FieldPrivacy::Secret)))
             && privacy != FieldPrivacy::Secret
         {
             return Err(PrivacyError::SecretRejected {
@@ -156,12 +158,13 @@ impl TypePrivacySchema {
     }
 
     /// Registers a `slime_mir::StructDef` together with field privacy annotations bound to
-    /// its exact `struct_schema_hash`.
+    /// its exact `struct_schema_hash`. Consults `RecordPolicy::default()` for mandatory denials.
     pub fn register_mir_struct(
         &mut self,
         def: &StructDef,
         field_rules: &[(&str, FieldPrivacy)],
     ) -> Result<u64, PrivacyError> {
+        let default_policy = RecordPolicy::default();
         let mut by_name = BTreeMap::new();
         for (fname, priv_cls) in field_rules {
             self.mark_field(&def.name, fname, priv_cls.clone())?;
@@ -169,10 +172,17 @@ impl TypePrivacySchema {
         }
         let mut resolved = Vec::with_capacity(def.fields.len());
         for f in &def.fields {
+            let fn_norm = norm(&f.name);
             let cls = by_name
-                .get(&norm(&f.name))
+                .get(&fn_norm)
                 .cloned()
-                .unwrap_or_else(|| self.classify(Some(&def.name), &f.name, None, None));
+                .unwrap_or_else(|| {
+                    self.classify(Some(&def.name), &f.name, None, Some(&default_policy))
+                });
+            if cls == FieldPrivacy::Secret {
+                self.field_rules
+                    .insert((norm(&def.name), fn_norm), FieldPrivacy::Secret);
+            }
             resolved.push((f.name.clone(), cls));
         }
         let hash = struct_schema_hash(def);
@@ -242,6 +252,9 @@ impl TypePrivacySchema {
                 return FieldPrivacy::Secret;
             }
         }
+        if matches!(self.global_field_rules.get(&fn_key), Some(FieldPrivacy::Secret)) {
+            return FieldPrivacy::Secret;
+        }
         if let Some(st) = &st_key {
             if let Some(rule) = self.field_rules.get(&(st.clone(), fn_key.clone())) {
                 return if *rule == FieldPrivacy::Public
@@ -294,7 +307,22 @@ pub fn is_secret_type_name(type_name: &str) -> bool {
         return is_secret_type_name(elem);
     }
     if let Some(rest) = trimmed.strip_prefix('&') {
-        let rest = rest.trim_start().strip_prefix("mut").unwrap_or(rest);
+        let mut rest = rest.trim_start();
+        if let Some(after_tick) = rest.strip_prefix('\'') {
+            let end = after_tick
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after_tick.len());
+            rest = after_tick[end..].trim_start();
+        }
+        if let Some(after_mut) = rest.strip_prefix("mut") {
+            if after_mut
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace())
+            {
+                rest = after_mut.trim_start();
+            }
+        }
         return is_secret_type_name(rest);
     }
     let (base, args) = match trimmed.find('<') {

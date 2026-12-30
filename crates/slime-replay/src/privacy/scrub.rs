@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use slime_vm::Value;
+use slime_vm::{ColumnData, Value};
 
 use crate::codec::{decode_tape_bin, encode_tape_json};
 use crate::compact_ring::recover_ring;
@@ -13,9 +13,9 @@ use crate::request_run::{
 };
 use crate::slimerun::{decode_slimerun_bin, SlimerunArchive, SLMRUN_MAGIC};
 use crate::snapshot::{
-    decode_snapshot_bin, encode_snapshot_json, scrub_snapshot_secrets, ExternalEffectKind,
-    PortableColumn, PortableValue, ProgramSnapshot, FLAG_SECRETS_SCRUBBED, SNAPSHOT_MAGIC,
-    SNAPSHOT_PAGE_SIZE,
+    decode_snapshot_bin, encode_snapshot_json, scrub_snapshot_secrets, DirtyPage,
+    ExternalEffectKind, PortableColumn, PortableValue, ProgramSnapshot, FLAG_SECRETS_SCRUBBED,
+    SNAPSHOT_MAGIC, SNAPSHOT_PAGE_SIZE,
 };
 use crate::tape::Tape;
 
@@ -122,7 +122,7 @@ fn transform_json(
                         continue;
                     }
                 }
-                if k == "path" && matches!(v, Json::Str(_)) {
+                if is_url_field_key(k) && matches!(v, Json::Str(_)) {
                     let cls = schema.classify(declared_type, k, None, policy);
                     if cls == FieldPrivacy::Public {
                         if let Some(raw_path) = v.as_str() {
@@ -586,11 +586,8 @@ pub fn capture_request_archive(
         }
     }
     for ev in &mut out.events {
-        let ev_scope = if ev.request_id.is_empty() {
-            ev.kind.as_str().to_owned()
-        } else {
-            format!("{}:{}", ev.kind.as_str(), ev.request_id)
-        };
+        let ev_scope = format!("{}:seq{}", ev.kind.as_str(), ev.seq);
+        let orig_writes = ev.payload.get("writes").and_then(Json::as_arr).map(<[Json]>::to_vec);
         ev.payload = apply_privacy_to_json(
             schema,
             standins,
@@ -600,24 +597,58 @@ pub fn capture_request_archive(
             handling,
             &mut report,
         )?;
-        // Also align `StagedWrite.pk` when its table's primary-key column is private/secret.
+        // Also align `StagedWrite.pk` when its table's primary-key column (or any matching
+        // private/secret column when no prior `TxPrestate` exists) is private/secret.
         if let Some(Json::Arr(writes)) = ev.payload.get("writes").cloned() {
             let mut updated = writes;
             for (wi, w) in updated.iter_mut().enumerate() {
                 if let Json::Obj(wmap) = w {
                     if let Some(tbl) = wmap.get("table").and_then(Json::as_str).map(str::to_owned) {
-                        if let Some(pk_col) = pk_cols.get(&tbl) {
-                            let cls = schema.classify(Some(&tbl), pk_col, None, Some(eff_policy));
-                            if let Some(pk_val) = wmap.get("pk").cloned() {
+                        let pk_cls = pk_cols
+                            .get(&tbl)
+                            .map(|col| schema.classify(Some(&tbl), col, None, Some(eff_policy)))
+                            .unwrap_or_else(|| {
+                                let direct = schema.classify(Some(&tbl), "pk", None, Some(eff_policy));
+                                if direct != FieldPrivacy::Public {
+                                    return direct;
+                                }
+                                let Some(orig_w) = orig_writes.as_ref().and_then(|arr| arr.get(wi)) else {
+                                    return FieldPrivacy::Public;
+                                };
+                                let Some(orig_pk) = orig_w.get("pk").and_then(Json::as_str) else {
+                                    return FieldPrivacy::Public;
+                                };
+                                let Some(cols) = orig_w.get("cols").and_then(Json::as_obj) else {
+                                    return FieldPrivacy::Public;
+                                };
+                                for (cname, cval) in cols {
+                                    let matches_pk = dbcell_matches_pk_str(cval, orig_pk);
+                                    if matches_pk {
+                                        let cls = schema.classify(Some(&tbl), cname, None, Some(eff_policy));
+                                        if cls != FieldPrivacy::Public {
+                                            return cls;
+                                        }
+                                    }
+                                }
+                                FieldPrivacy::Public
+                            });
+                        if pk_cls != FieldPrivacy::Public {
+                            if let Some(orig_pk_val) = orig_writes
+                                .as_ref()
+                                .and_then(|arr| arr.get(wi))
+                                .and_then(|ow| ow.get("pk"))
+                                .cloned()
+                                .or_else(|| wmap.get("pk").cloned())
+                            {
                                 let pk_path = format!("{ev_scope}.writes[{wi}].pk");
-                                let new_pk = match cls {
+                                let new_pk = match pk_cls {
                                     FieldPrivacy::Secret => {
                                         handle_secret_json(&pk_path, handling, &mut report)?
                                     }
                                     FieldPrivacy::Private(ref shape) => replace_json_with_standin(
-                                        standins, shape, &pk_path, &pk_val, &mut report,
+                                        standins, shape, &pk_path, &orig_pk_val, &mut report,
                                     )?,
-                                    FieldPrivacy::Public => pk_val,
+                                    FieldPrivacy::Public => orig_pk_val,
                                 };
                                 wmap.insert("pk".to_owned(), new_pk);
                             }
@@ -629,13 +660,23 @@ pub fn capture_request_archive(
                 pmap.insert("writes".to_owned(), Json::Arr(updated));
             }
         }
-        // Also normalize top-level `RequestEvent::request_id` when typed private.
+        // Normalize or block top-level `RequestEvent::request_id` when typed private/secret.
         if !ev.request_id.is_empty() {
-            if let FieldPrivacy::Private(shape) =
-                schema.classify(None, "request_id", None, Some(eff_policy))
-            {
-                ev.request_id = standins.stand_in_str(&shape, "capture", &ev.request_id);
-                report.note_standin(&ev_scope);
+            match schema.classify(None, "request_id", None, Some(eff_policy)) {
+                FieldPrivacy::Secret => {
+                    if handling == SecretHandling::Reject {
+                        return Err(PrivacyError::SecretRejected {
+                            context: format!("secret request_id at `{ev_scope}`"),
+                        });
+                    }
+                    ev.request_id = REDACTED_MARKER.to_owned();
+                    report.note_redacted(&format!("{ev_scope}.request_id"), true);
+                }
+                FieldPrivacy::Private(shape) => {
+                    ev.request_id = standins.stand_in_str(&shape, "capture", &ev.request_id);
+                    report.note_standin(&ev_scope);
+                }
+                FieldPrivacy::Public => {}
             }
         }
     }
@@ -681,36 +722,9 @@ fn transform_vm_value(
     report: &mut CaptureReport,
 ) -> Result<Value, PrivacyError> {
     if schema.module_contains_secrets() {
-        return Ok(match val {
-            Value::I32(_) => Value::I32(0),
-            Value::I64(_) => Value::I64(0),
-            Value::U32(_) => Value::U32(0),
-            Value::U64(_) => Value::U64(0),
-            Value::F32(_) => Value::F32(0.0),
-            Value::F64(_) => Value::F64(0.0),
-            Value::Bool(_) => Value::Bool(false),
-            Value::Array(items) => Value::Array(
-                items
-                    .iter()
-                    .map(|v| transform_vm_value(schema, standins, path, v, handling, report))
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-            Value::Tuple(items) => Value::Tuple(
-                items
-                    .iter()
-                    .map(|v| transform_vm_value(schema, standins, path, v, handling, report))
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-            Value::Struct { id, fields } => Value::Struct {
-                id: *id,
-                fields: fields
-                    .iter()
-                    .map(|v| transform_vm_value(schema, standins, path, v, handling, report))
-                    .collect::<Result<Vec<_>, _>>()?,
-            },
-            other => other.clone(),
-        });
+        return Ok(redact_vm_value(val));
     }
+    let default_policy = RecordPolicy::default();
     match val {
         Value::Struct { id, fields } => {
             let meta = schema.mir_struct_by_id(id.index() as u32);
@@ -744,6 +758,92 @@ fn transform_vm_value(
             }
             Ok(Value::Struct { id: *id, fields: out })
         }
+        Value::Enum {
+            id,
+            variant,
+            payload,
+        } => {
+            let mut out = Vec::with_capacity(payload.len());
+            for (i, pv) in payload.iter().enumerate() {
+                out.push(transform_vm_value(
+                    schema,
+                    standins,
+                    &format!("{path}::{variant}[{i}]"),
+                    pv,
+                    handling,
+                    report,
+                )?);
+            }
+            Ok(Value::Enum {
+                id: *id,
+                variant: *variant,
+                payload: out,
+            })
+        }
+        Value::Table(tbl) => {
+            let mut out = tbl.clone();
+            let meta = out.struct_id.and_then(|id| schema.mir_struct_by_id(id.index() as u32));
+            let mut next_cols = Vec::with_capacity(out.columns.len());
+            for (ci, col) in out.columns.iter().enumerate() {
+                let cname = out.col_names.get(ci).map(String::as_str).unwrap_or("col");
+                let cls = meta
+                    .and_then(|m| m.fields.iter().find(|(n, _)| n == cname))
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_else(|| {
+                        schema.classify(meta.map(|m| m.name.as_str()), cname, None, Some(&default_policy))
+                    });
+                next_cols.push(transform_vm_column(
+                    schema,
+                    standins,
+                    &format!("{path}.{cname}"),
+                    col,
+                    &cls,
+                    handling,
+                    report,
+                )?);
+            }
+            out.columns = next_cols;
+            if out.frozen.is_some() {
+                let has_non_public_col = out.col_names.iter().any(|cname| {
+                    meta.and_then(|m| m.fields.iter().find(|(n, _)| n == cname))
+                        .map(|(_, c)| c.clone())
+                        .unwrap_or_else(|| {
+                            schema.classify(meta.map(|m| m.name.as_str()), cname, None, Some(&default_policy))
+                        })
+                        != FieldPrivacy::Public
+                });
+                if has_non_public_col {
+                    out.frozen = None;
+                    report.note_redacted(&format!("{path}.frozen"), true);
+                }
+            }
+            Ok(Value::Table(out))
+        }
+        Value::Columns(cols) => {
+            let mut out = cols.clone();
+            let meta = out.struct_id.and_then(|id| schema.mir_struct_by_id(id.index() as u32));
+            let mut next_cols = Vec::with_capacity(out.columns.len());
+            for (ci, col) in out.columns.iter().enumerate() {
+                let cname = out.col_names.get(ci).map(String::as_str).unwrap_or("col");
+                let cls = meta
+                    .and_then(|m| m.fields.iter().find(|(n, _)| n == cname))
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_else(|| {
+                        schema.classify(meta.map(|m| m.name.as_str()), cname, None, Some(&default_policy))
+                    });
+                next_cols.push(transform_vm_column(
+                    schema,
+                    standins,
+                    &format!("{path}.{cname}"),
+                    col,
+                    &cls,
+                    handling,
+                    report,
+                )?);
+            }
+            out.columns = next_cols;
+            Ok(Value::Columns(out))
+        }
         Value::Tuple(items) => Ok(Value::Tuple(
             items
                 .iter()
@@ -766,6 +866,90 @@ fn transform_vm_value(
     }
 }
 
+fn transform_vm_column(
+    schema: &TypePrivacySchema,
+    standins: &StandInGenerator,
+    path: &str,
+    col: &ColumnData,
+    cls: &FieldPrivacy,
+    handling: SecretHandling,
+    report: &mut CaptureReport,
+) -> Result<ColumnData, PrivacyError> {
+    match cls {
+        FieldPrivacy::Secret => {
+            if handling == SecretHandling::Reject {
+                return Err(PrivacyError::SecretRejected {
+                    context: format!("secret column `{path}`"),
+                });
+            }
+            report.note_redacted(path, true);
+            Ok(redact_vm_column(col))
+        }
+        FieldPrivacy::Private(_) => Ok(match col {
+            ColumnData::I32(v) => {
+                report.note_standin(path);
+                ColumnData::I32(
+                    v.iter()
+                        .map(|n| standins.stand_in_i64("capture", i64::from(*n)) as i32)
+                        .collect(),
+                )
+            }
+            ColumnData::I64(v) => {
+                report.note_standin(path);
+                ColumnData::I64(v.iter().map(|n| standins.stand_in_i64("capture", *n)).collect())
+            }
+            ColumnData::U32(v) => {
+                report.note_standin(path);
+                ColumnData::U32(
+                    v.iter()
+                        .map(|n| standins.stand_in_u64("capture", u64::from(*n)) as u32)
+                        .collect(),
+                )
+            }
+            ColumnData::U64(v) => {
+                report.note_standin(path);
+                ColumnData::U64(v.iter().map(|n| standins.stand_in_u64("capture", *n)).collect())
+            }
+            ColumnData::Generic(v) => ColumnData::Generic(
+                v.iter()
+                    .enumerate()
+                    .map(|(i, item)| standin_vm_value(standins, &format!("{path}[{i}]"), item, report))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }),
+        FieldPrivacy::Public => match col {
+            ColumnData::Generic(v) => Ok(ColumnData::Generic(
+                v.iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        transform_vm_value(schema, standins, &format!("{path}[{i}]"), item, handling, report)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+            other => Ok(other.clone()),
+        },
+    }
+}
+
+fn redact_vm_column(col: &ColumnData) -> ColumnData {
+    match col {
+        ColumnData::Unit(v) => ColumnData::Unit(v.clone()),
+        ColumnData::Bool(v) => ColumnData::Bool(vec![false; v.len()]),
+        ColumnData::I32(v) => ColumnData::I32(vec![0; v.len()]),
+        ColumnData::I64(v) => ColumnData::I64(vec![0; v.len()]),
+        ColumnData::U32(v) => ColumnData::U32(vec![0; v.len()]),
+        ColumnData::U64(v) => ColumnData::U64(vec![0; v.len()]),
+        ColumnData::F32(v) => ColumnData::F32(vec![0.0; v.len()]),
+        ColumnData::F64(v) => ColumnData::F64(vec![0.0; v.len()]),
+        ColumnData::Vec2(v) => ColumnData::Vec2(vec![[0.0; 2]; v.len()]),
+        ColumnData::Vec3(v) => ColumnData::Vec3(vec![[0.0; 3]; v.len()]),
+        ColumnData::Vec4(v) => ColumnData::Vec4(vec![[0.0; 4]; v.len()]),
+        ColumnData::Mat4(v) => ColumnData::Mat4(vec![[0.0; 16]; v.len()]),
+        ColumnData::Generic(v) => ColumnData::Generic(v.iter().map(redact_vm_value).collect()),
+    }
+}
+
 fn redact_vm_value(val: &Value) -> Value {
     match val {
         Value::Bool(_) => Value::Bool(false),
@@ -775,12 +959,36 @@ fn redact_vm_value(val: &Value) -> Value {
         Value::U64(_) => Value::U64(0),
         Value::F32(_) => Value::F32(0.0),
         Value::F64(_) => Value::F64(0.0),
+        Value::Vec2(_) => Value::Vec2([0.0; 2]),
+        Value::Vec3(_) => Value::Vec3([0.0; 3]),
+        Value::Vec4(_) => Value::Vec4([0.0; 4]),
+        Value::Mat4(_) => Value::Mat4([0.0; 16]),
         Value::Array(items) => Value::Array(items.iter().map(redact_vm_value).collect()),
         Value::Tuple(items) => Value::Tuple(items.iter().map(redact_vm_value).collect()),
         Value::Struct { id, fields } => Value::Struct {
             id: *id,
             fields: fields.iter().map(redact_vm_value).collect(),
         },
+        Value::Enum {
+            id,
+            variant,
+            payload,
+        } => Value::Enum {
+            id: *id,
+            variant: *variant,
+            payload: payload.iter().map(redact_vm_value).collect(),
+        },
+        Value::Table(tbl) => {
+            let mut out = tbl.clone();
+            out.columns = out.columns.iter().map(redact_vm_column).collect();
+            out.frozen = None;
+            Value::Table(out)
+        }
+        Value::Columns(cols) => {
+            let mut out = cols.clone();
+            out.columns = out.columns.iter().map(redact_vm_column).collect();
+            Value::Columns(out)
+        }
         other => other.clone(),
     }
 }
@@ -953,6 +1161,7 @@ pub fn capture_crash_snapshot(
     handling: SecretHandling,
 ) -> Result<(ProgramSnapshot, CaptureReport), PrivacyError> {
     let mut report = CaptureReport::default();
+    let default_policy = RecordPolicy::default();
     if schema.module_contains_secrets() && handling == SecretHandling::Reject {
         return Err(PrivacyError::SecretRejected {
             context: "crash snapshot from module containing erased Secret<T> values".to_owned(),
@@ -964,31 +1173,106 @@ pub fn capture_crash_snapshot(
         report.fields_redacted += spans.len();
         report.secrets_blocked += spans.len();
     }
-    // Scrub needles across contiguous 4 KiB dirty-page runs so page-boundary secrets cannot survive.
-    scrub_cross_page_dirty_pages(&mut out, secret_needles, handling, &mut report)?;
+    if scrub_dirty_page_runs(
+        &mut out.heap.dirty_pages,
+        secret_needles,
+        "heap.dirty_pages",
+        handling,
+        &mut report,
+    )? {
+        out.heap.content_sha256 = None;
+    }
+    if schema.module_contains_secrets() {
+        for dp in &mut out.heap.dirty_pages {
+            zeroize_bytes(&mut dp.bytes);
+        }
+        out.heap.content_sha256 = None;
+        report.note_redacted("heap.dirty_pages", true);
+    }
+    for (gi, gbuf) in out.gpu_buffers.iter_mut().enumerate() {
+        if scrub_dirty_page_runs(
+            &mut gbuf.dirty_pages,
+            secret_needles,
+            &format!("gpu_buffers[{gi}].dirty_pages"),
+            handling,
+            &mut report,
+        )? {
+            gbuf.content_sha256 = None;
+        }
+        if schema.module_contains_secrets() {
+            for dp in &mut gbuf.dirty_pages {
+                zeroize_bytes(&mut dp.bytes);
+            }
+            gbuf.content_sha256 = None;
+            report.note_redacted(&format!("gpu_buffers[{gi}].dirty_pages"), true);
+        }
+    }
 
     for (i, eff) in out.effects.iter_mut().enumerate() {
         let p = format!("effects[{i}]");
+        let (clean_idem, ri) = sanitize_log_line(
+            schema,
+            standins,
+            Some(&default_policy),
+            &eff.idempotency_key,
+            secret_needles,
+            handling,
+        )?;
+        merge_report(&mut report, ri);
+        eff.idempotency_key = clean_idem;
         match &mut eff.kind {
             ExternalEffectKind::Custom { args_payload, .. } => {
                 scrub_buffer_needles(args_payload, secret_needles, &p, handling, &mut report)?;
             }
             ExternalEffectKind::HttpRequest { target, .. } => {
                 *target = sanitize_url_target(
-                    schema, standins, target, None, handling, &p, &mut report,
+                    schema,
+                    standins,
+                    target,
+                    Some(&default_policy),
+                    handling,
+                    &p,
+                    &mut report,
                 )?;
+                let mut t = target.clone();
+                scrub_text_needles(&mut t, secret_needles, handling, &mut report)?;
+                *target = t;
             }
             ExternalEffectKind::File { path_key, .. } => {
-                let (clean, r) =
-                    sanitize_log_line(schema, standins, None, path_key, secret_needles, handling)?;
+                let (clean, r) = sanitize_log_line(
+                    schema,
+                    standins,
+                    Some(&default_policy),
+                    path_key,
+                    secret_needles,
+                    handling,
+                )?;
                 merge_report(&mut report, r);
                 *path_key = clean;
             }
             ExternalEffectKind::DatabaseConn { dsn_key, .. } => {
-                let (clean, r) =
-                    sanitize_log_line(schema, standins, None, dsn_key, secret_needles, handling)?;
+                let (clean, r) = sanitize_log_line(
+                    schema,
+                    standins,
+                    Some(&default_policy),
+                    dsn_key,
+                    secret_needles,
+                    handling,
+                )?;
                 merge_report(&mut report, r);
                 *dsn_key = clean;
+            }
+            ExternalEffectKind::TcpListen { bind_addr, .. } => {
+                let (clean, r) = sanitize_log_line(
+                    schema,
+                    standins,
+                    Some(&default_policy),
+                    bind_addr,
+                    secret_needles,
+                    handling,
+                )?;
+                merge_report(&mut report, r);
+                *bind_addr = clean;
             }
             ExternalEffectKind::TcpStream {
                 peer_key,
@@ -996,25 +1280,74 @@ pub fn capture_crash_snapshot(
                 tls_sni,
                 ..
             } => {
-                let (clean_peer, r) =
-                    sanitize_log_line(schema, standins, None, peer_key, secret_needles, handling)?;
+                let (clean_peer, r) = sanitize_log_line(
+                    schema,
+                    standins,
+                    Some(&default_policy),
+                    peer_key,
+                    secret_needles,
+                    handling,
+                )?;
                 merge_report(&mut report, r);
                 *peer_key = clean_peer;
                 if let Some(lk) = local_key {
-                    let (clean_lk, r) =
-                        sanitize_log_line(schema, standins, None, lk, secret_needles, handling)?;
+                    let (clean_lk, r) = sanitize_log_line(
+                        schema,
+                        standins,
+                        Some(&default_policy),
+                        lk,
+                        secret_needles,
+                        handling,
+                    )?;
                     merge_report(&mut report, r);
                     *lk = clean_lk;
                 }
                 if let Some(sni) = tls_sni {
-                    let (clean_sni, r) =
-                        sanitize_log_line(schema, standins, None, sni, secret_needles, handling)?;
+                    let (clean_sni, r) = sanitize_log_line(
+                        schema,
+                        standins,
+                        Some(&default_policy),
+                        sni,
+                        secret_needles,
+                        handling,
+                    )?;
                     merge_report(&mut report, r);
                     *sni = clean_sni;
                 }
             }
             _ => {}
         }
+    }
+    if schema.module_contains_secrets() {
+        for gv in &mut out.globals {
+            *gv = redact_portable_value(gv);
+        }
+        for frame in &mut out.frames {
+            for v in frame.locals.iter_mut().flatten() {
+                *v = redact_portable_value(v);
+            }
+        }
+        for v in out.temp_cells.values_mut() {
+            *v = redact_portable_value(v);
+        }
+        for v in out.heap_cells.values_mut() {
+            *v = redact_portable_value(v);
+        }
+        for (_, _, maybe_v) in out.shared_cells.values_mut() {
+            if let Some(v) = maybe_v {
+                *v = redact_portable_value(v);
+            }
+        }
+        for tbl in &mut out.tables {
+            tbl.columns = tbl.columns.iter().map(redact_portable_col).collect();
+            tbl.frozen = None;
+        }
+        if !out.stdout.is_empty() {
+            out.stdout = REDACTED_MARKER.to_owned();
+        }
+        report.note_redacted("<module>", true);
+        out.header.flags |= FLAG_SECRETS_SCRUBBED;
+        return Ok((out, report));
     }
     for (i, gv) in out.globals.iter_mut().enumerate() {
         *gv = transform_portable_value(
@@ -1081,7 +1414,12 @@ pub fn capture_crash_snapshot(
                 .and_then(|m| m.fields.iter().find(|(n, _)| n == cname))
                 .map(|(_, c)| c.clone())
                 .unwrap_or_else(|| {
-                    schema.classify(struct_meta.map(|m| m.name.as_str()), cname, None, None)
+                    schema.classify(
+                        struct_meta.map(|m| m.name.as_str()),
+                        cname,
+                        None,
+                        Some(&default_policy),
+                    )
                 });
             let cpath = format!("tables[{ti}].{cname}");
             tcols.push(transform_portable_col(
@@ -1089,12 +1427,38 @@ pub fn capture_crash_snapshot(
             )?);
         }
         tbl.columns = tcols;
+        if tbl.frozen.is_some() {
+            let has_non_public_col = tbl.col_names.iter().any(|cname| {
+                struct_meta
+                    .and_then(|m| m.fields.iter().find(|(n, _)| n == cname))
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_else(|| {
+                        schema.classify(
+                            struct_meta.map(|m| m.name.as_str()),
+                            cname,
+                            None,
+                            Some(&default_policy),
+                        )
+                    })
+                    != FieldPrivacy::Public
+            });
+            if has_non_public_col {
+                tbl.frozen = None;
+                report.note_redacted(&format!("tables[{ti}].frozen"), true);
+            }
+        }
     }
     if !out.stdout.is_empty() {
         let mut lines = Vec::new();
         for line in out.stdout.split('\n') {
-            let (clean, r) =
-                sanitize_log_line(schema, standins, None, line, secret_needles, handling)?;
+            let (clean, r) = sanitize_log_line(
+                schema,
+                standins,
+                Some(&default_policy),
+                line,
+                secret_needles,
+                handling,
+            )?;
             merge_report(&mut report, r);
             lines.push(clean);
         }
@@ -1104,51 +1468,112 @@ pub fn capture_crash_snapshot(
     Ok((out, report))
 }
 
-fn scrub_cross_page_dirty_pages(
-    snap: &mut ProgramSnapshot,
+fn scrub_dirty_page_runs(
+    pages: &mut [DirtyPage],
     secret_needles: &[&[u8]],
+    path: &str,
     handling: SecretHandling,
     report: &mut CaptureReport,
-) -> Result<(), PrivacyError> {
-    if secret_needles.is_empty() || snap.heap.dirty_pages.is_empty() {
-        return Ok(());
+) -> Result<bool, PrivacyError> {
+    if secret_needles.is_empty() || pages.is_empty() {
+        return Ok(false);
     }
-    let mut order: Vec<usize> = (0..snap.heap.dirty_pages.len()).collect();
-    order.sort_by_key(|&i| snap.heap.dirty_pages[i].page_index);
-
+    let mut order: Vec<usize> = (0..pages.len()).collect();
+    order.sort_by_key(|&i| pages[i].page_index);
+    let mut changed = false;
     let mut run_start = 0usize;
     while run_start < order.len() {
         let mut run_end = run_start + 1;
         while run_end < order.len()
-            && snap.heap.dirty_pages[order[run_end]].page_index
-                == snap.heap.dirty_pages[order[run_end - 1]].page_index.saturating_add(1)
+            && pages[order[run_end]].page_index
+                == pages[order[run_end - 1]].page_index.saturating_add(1)
         {
             run_end += 1;
         }
         let mut flat = Vec::with_capacity((run_end - run_start) * SNAPSHOT_PAGE_SIZE);
         for &idx in &order[run_start..run_end] {
-            flat.extend_from_slice(&snap.heap.dirty_pages[idx].bytes);
+            flat.extend_from_slice(&pages[idx].bytes);
         }
         let before_redacted = report.fields_redacted;
-        scrub_buffer_needles(
-            &mut flat,
-            secret_needles,
-            "heap.dirty_pages",
-            handling,
-            report,
-        )?;
+        scrub_buffer_needles(&mut flat, secret_needles, path, handling, report)?;
         if report.fields_redacted != before_redacted {
-            snap.heap.content_sha256 = None;
+            changed = true;
             for (k, &idx) in order[run_start..run_end].iter().enumerate() {
                 let start = k * SNAPSHOT_PAGE_SIZE;
-                snap.heap.dirty_pages[idx]
+                pages[idx]
                     .bytes
                     .copy_from_slice(&flat[start..start + SNAPSHOT_PAGE_SIZE]);
             }
         }
         run_start = run_end;
     }
-    Ok(())
+    Ok(changed)
+}
+
+fn redact_portable_col(col: &PortableColumn) -> PortableColumn {
+    match col {
+        PortableColumn::Unit(n) => PortableColumn::Unit(*n),
+        PortableColumn::Bool(v) => PortableColumn::Bool(vec![false; v.len()]),
+        PortableColumn::I32(v) => PortableColumn::I32(vec![0; v.len()]),
+        PortableColumn::I64(v) => PortableColumn::I64(vec![0; v.len()]),
+        PortableColumn::U32(v) => PortableColumn::U32(vec![0; v.len()]),
+        PortableColumn::U64(v) => PortableColumn::U64(vec![0; v.len()]),
+        PortableColumn::F32Bits(v) => PortableColumn::F32Bits(vec![0; v.len()]),
+        PortableColumn::F64Bits(v) => PortableColumn::F64Bits(vec![0; v.len()]),
+        PortableColumn::Vec2Bits(v) => PortableColumn::Vec2Bits(vec![[0; 2]; v.len()]),
+        PortableColumn::Vec3Bits(v) => PortableColumn::Vec3Bits(vec![[0; 3]; v.len()]),
+        PortableColumn::Vec4Bits(v) => PortableColumn::Vec4Bits(vec![[0; 4]; v.len()]),
+        PortableColumn::Mat4Bits(v) => PortableColumn::Mat4Bits(vec![[0; 16]; v.len()]),
+        PortableColumn::Generic(v) => PortableColumn::Generic(v.iter().map(redact_portable_value).collect()),
+    }
+}
+
+fn redact_portable_value(val: &PortableValue) -> PortableValue {
+    match val {
+        PortableValue::Unit => PortableValue::Unit,
+        PortableValue::Bool(_) => PortableValue::Bool(false),
+        PortableValue::I32(_) => PortableValue::I32(0),
+        PortableValue::I64(_) => PortableValue::I64(0),
+        PortableValue::U32(_) => PortableValue::U32(0),
+        PortableValue::U64(_) => PortableValue::U64(0),
+        PortableValue::F32Bits(_) => PortableValue::F32Bits(0),
+        PortableValue::F64Bits(_) => PortableValue::F64Bits(0),
+        PortableValue::Vec2Bits(_) => PortableValue::Vec2Bits([0; 2]),
+        PortableValue::Vec3Bits(_) => PortableValue::Vec3Bits([0; 3]),
+        PortableValue::Vec4Bits(_) => PortableValue::Vec4Bits([0; 4]),
+        PortableValue::Mat4Bits(_) => PortableValue::Mat4Bits([0; 16]),
+        PortableValue::Struct { id, fields } => PortableValue::Struct {
+            id: *id,
+            fields: fields.iter().map(redact_portable_value).collect(),
+        },
+        PortableValue::Enum {
+            id,
+            variant,
+            payload,
+        } => PortableValue::Enum {
+            id: *id,
+            variant: *variant,
+            payload: payload.iter().map(redact_portable_value).collect(),
+        },
+        PortableValue::Tuple(items) => {
+            PortableValue::Tuple(items.iter().map(redact_portable_value).collect())
+        }
+        PortableValue::Array(items) => {
+            PortableValue::Array(items.iter().map(redact_portable_value).collect())
+        }
+        PortableValue::Table(tbl) => {
+            let mut out = tbl.clone();
+            out.columns = out.columns.iter().map(redact_portable_col).collect();
+            out.frozen = None;
+            PortableValue::Table(out)
+        }
+        PortableValue::Columns(cols) => {
+            let mut out = cols.clone();
+            out.columns = out.columns.iter().map(redact_portable_col).collect();
+            PortableValue::Columns(out)
+        }
+        other => other.clone(),
+    }
 }
 
 fn transform_portable_col(
@@ -1181,7 +1606,7 @@ fn transform_portable_col(
             PortableColumn::Vec4Bits(v) => PortableColumn::Vec4Bits(vec![[0; 4]; v.len()]),
             PortableColumn::Mat4Bits(v) => PortableColumn::Mat4Bits(vec![[0; 16]; v.len()]),
             PortableColumn::Generic(v) => {
-                PortableColumn::Generic(vec![PortableValue::Unit; v.len()])
+                PortableColumn::Generic(v.iter().map(redact_portable_value).collect())
             }
         });
     }
@@ -1250,6 +1675,7 @@ fn transform_portable_value(
     handling: SecretHandling,
     report: &mut CaptureReport,
 ) -> Result<PortableValue, PrivacyError> {
+    let default_policy = RecordPolicy::default();
     match val {
         PortableValue::Struct { id, fields } => {
             let meta = schema.mir_struct_by_id(*id);
@@ -1269,7 +1695,7 @@ fn transform_portable_value(
                         }
                         SecretHandling::Redact => {
                             report.note_redacted(&fpath, true);
-                            PortableValue::Unit
+                            redact_portable_value(fv)
                         }
                     },
                     FieldPrivacy::Private(_shape) => {
@@ -1309,14 +1735,23 @@ fn transform_portable_value(
             let mut next_tbl = tbl.clone();
             let struct_meta = next_tbl.struct_id.and_then(|id| schema.mir_struct_by_id(id));
             let mut next_cols = Vec::with_capacity(next_tbl.columns.len());
+            let mut has_non_public_col = false;
             for (ci, col) in next_tbl.columns.iter().enumerate() {
                 let cname = next_tbl.col_names.get(ci).map(String::as_str).unwrap_or("col");
                 let cls = struct_meta
                     .and_then(|m| m.fields.iter().find(|(n, _)| n == cname))
                     .map(|(_, c)| c.clone())
                     .unwrap_or_else(|| {
-                        schema.classify(struct_meta.map(|m| m.name.as_str()), cname, None, None)
+                        schema.classify(
+                            struct_meta.map(|m| m.name.as_str()),
+                            cname,
+                            None,
+                            Some(&default_policy),
+                        )
                     });
+                if cls != FieldPrivacy::Public {
+                    has_non_public_col = true;
+                }
                 next_cols.push(transform_portable_col(
                     schema,
                     standins,
@@ -1328,7 +1763,41 @@ fn transform_portable_value(
                 )?);
             }
             next_tbl.columns = next_cols;
+            if next_tbl.frozen.is_some() && has_non_public_col {
+                next_tbl.frozen = None;
+                report.note_redacted(&format!("{path}.frozen"), true);
+            }
             Ok(PortableValue::Table(next_tbl))
+        }
+        PortableValue::Columns(cols) => {
+            let mut next_cols_obj = cols.clone();
+            let struct_meta = next_cols_obj.struct_id.and_then(|id| schema.mir_struct_by_id(id));
+            let mut next_cols = Vec::with_capacity(next_cols_obj.columns.len());
+            for (ci, col) in next_cols_obj.columns.iter().enumerate() {
+                let cname = next_cols_obj.col_names.get(ci).map(String::as_str).unwrap_or("col");
+                let cls = struct_meta
+                    .and_then(|m| m.fields.iter().find(|(n, _)| n == cname))
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_else(|| {
+                        schema.classify(
+                            struct_meta.map(|m| m.name.as_str()),
+                            cname,
+                            None,
+                            Some(&default_policy),
+                        )
+                    });
+                next_cols.push(transform_portable_col(
+                    schema,
+                    standins,
+                    &format!("{path}.{cname}"),
+                    col,
+                    &cls,
+                    handling,
+                    report,
+                )?);
+            }
+            next_cols_obj.columns = next_cols;
+            Ok(PortableValue::Columns(next_cols_obj))
         }
         PortableValue::Tuple(items) => Ok(PortableValue::Tuple(
             items
@@ -1430,9 +1899,11 @@ pub fn sanitize_log_line(
             return Ok((out, report));
         }
     }
-    let mut tokens = Vec::new();
-    let mut iter = line.split(' ').peekable();
-    while let Some(tok) = iter.next() {
+    let mut out = String::with_capacity(line.len());
+    let parts = split_ws_preserving_delims(line);
+    let mut i = 0usize;
+    while i < parts.len() {
+        let (tok, ws) = parts[i];
         if let Some(hdr) = tok.strip_suffix(':') {
             let clean_k = hdr.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.');
             if !clean_k.is_empty() {
@@ -1444,24 +1915,60 @@ pub fn sanitize_log_line(
                             });
                         }
                         report.note_redacted(clean_k, true);
-                        tokens.push(tok.to_owned());
-                        if let Some(next_tok) = iter.next() {
-                            if next_tok.eq_ignore_ascii_case("bearer")
-                                || next_tok.eq_ignore_ascii_case("basic")
-                            {
-                                let _ = iter.next();
+                        out.push_str(tok);
+                        if i + 1 < parts.len() {
+                            out.push_str(ws);
+                            i += 1;
+                            let (first_v, mut last_ws) = parts[i];
+                            let is_scheme = first_v.eq_ignore_ascii_case("bearer")
+                                || first_v.eq_ignore_ascii_case("basic")
+                                || first_v.eq_ignore_ascii_case("digest");
+                            let is_multi_param = is_scheme
+                                || matches!(
+                                    clean_k.to_ascii_lowercase().as_str(),
+                                    "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+                                );
+                            if is_scheme && i + 1 < parts.len() {
+                                i += 1;
+                                last_ws = parts[i].1;
                             }
-                            tokens.push(REDACTED_MARKER.to_owned());
+                            if is_multi_param {
+                                // Consume comma/semicolon-chained header params (`username="bob", response="..."`).
+                                while i + 1 < parts.len() {
+                                    let cur_tok = parts[i].0;
+                                    let next_tok = parts[i + 1].0;
+                                    let cur_continues = cur_tok.ends_with(',') || cur_tok.ends_with(';');
+                                    let next_is_auth_param = is_auth_param_pair(next_tok);
+                                    if cur_continues || next_is_auth_param {
+                                        i += 1;
+                                        last_ws = parts[i].1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            out.push_str(REDACTED_MARKER);
+                            out.push_str(last_ws);
+                        } else {
+                            out.push_str(ws);
                         }
+                        i += 1;
                         continue;
                     }
                     FieldPrivacy::Private(shape) => {
-                        if let Some(next_tok) = iter.next() {
-                            let clean_v = next_tok.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';');
-                            let repl = standins.stand_in_str(&shape, "capture", clean_v);
+                        if i + 1 < parts.len() {
+                            out.push_str(tok);
+                            out.push_str(ws);
+                            i += 1;
+                            let (full_val, last_ws) = consume_maybe_quoted(&parts, &mut i);
+                            let (lead, core, trail) = trim_val_affixes(&full_val);
+                            let repl = standins.stand_in_str(&shape, "capture", core);
                             report.note_standin(clean_k);
-                            tokens.push(tok.to_owned());
-                            tokens.push(next_tok.replace(clean_v, &repl));
+                            out.push_str(lead);
+                            out.push_str(&repl);
+                            out.push_str(trail);
+                            out.push_str(last_ws);
+                            i += 1;
                             continue;
                         }
                     }
@@ -1471,45 +1978,66 @@ pub fn sanitize_log_line(
         }
         if let Some((k, v)) = tok.split_once('=') {
             let clean_k = k.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.');
-            let clean_v = v.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';');
-            match schema.classify(None, clean_k, None, policy) {
-                FieldPrivacy::Secret => {
-                    if handling == SecretHandling::Reject {
-                        return Err(PrivacyError::SecretRejected {
-                            context: format!("secret log field `{clean_k}`"),
-                        });
-                    }
-                    // Consume the remainder of a quoted value spanning spaces (`password="a b"`).
-                    if let Some(q) = v.chars().next().filter(|&c| c == '"' || c == '\'') {
-                        if !v[q.len_utf8()..].contains(q) {
-                            for more in iter.by_ref() {
-                                if more.contains(q) {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    report.note_redacted(clean_k, true);
-                    tokens.push(format!("{k}={REDACTED_MARKER}"));
-                    continue;
+            let cls = schema.classify(None, clean_k, None, policy);
+            if cls == FieldPrivacy::Secret {
+                if handling == SecretHandling::Reject {
+                    return Err(PrivacyError::SecretRejected {
+                        context: format!("secret log field `{clean_k}`"),
+                    });
                 }
-                FieldPrivacy::Private(shape) if !clean_v.is_empty() => {
-                    let repl = standins.stand_in_str(&shape, "capture", clean_v);
+                let (_, last_ws) = consume_quoted_tail(&parts, v, &mut i);
+                report.note_redacted(clean_k, true);
+                out.push_str(k);
+                out.push('=');
+                out.push_str(REDACTED_MARKER);
+                out.push_str(last_ws);
+                i += 1;
+                continue;
+            }
+            if let FieldPrivacy::Private(shape) = cls {
+                let (full_v, last_ws) = consume_quoted_tail(&parts, v, &mut i);
+                let (lead, core, trail) = trim_val_affixes(&full_v);
+                if !core.is_empty() {
+                    let repl = standins.stand_in_str(&shape, "capture", core);
                     report.note_standin(clean_k);
-                    tokens.push(format!("{k}={}", v.replace(clean_v, &repl)));
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(lead);
+                    out.push_str(&repl);
+                    out.push_str(trail);
+                    out.push_str(last_ws);
+                    i += 1;
                     continue;
                 }
-                FieldPrivacy::Public if looks_like_inline_secret(clean_v) => {
-                    if handling == SecretHandling::Reject {
-                        return Err(PrivacyError::SecretRejected {
-                            context: format!("credential value in log field `{clean_k}`"),
-                        });
-                    }
-                    report.note_redacted(clean_k, true);
-                    tokens.push(format!("{k}={REDACTED_MARKER}"));
-                    continue;
+            }
+            let (_, clean_v, _) = trim_val_affixes(v);
+            if v.contains("://") || v.contains('?') || v.contains('#') {
+                let (lead, core, trail) = trim_val_affixes(v);
+                let cleaned = sanitize_url_target(
+                    schema, standins, core, policy, handling, "log.url", &mut report,
+                )?;
+                out.push_str(k);
+                out.push('=');
+                out.push_str(lead);
+                out.push_str(&cleaned);
+                out.push_str(trail);
+                out.push_str(ws);
+                i += 1;
+                continue;
+            }
+            if looks_like_inline_secret(clean_v) {
+                if handling == SecretHandling::Reject {
+                    return Err(PrivacyError::SecretRejected {
+                        context: format!("credential value in log field `{clean_k}`"),
+                    });
                 }
-                _ => {}
+                report.note_redacted(clean_k, true);
+                out.push_str(k);
+                out.push('=');
+                out.push_str(REDACTED_MARKER);
+                out.push_str(ws);
+                i += 1;
+                continue;
             }
         } else if looks_like_inline_secret(tok) {
             if handling == SecretHandling::Reject {
@@ -1518,20 +2046,131 @@ pub fn sanitize_log_line(
                 });
             }
             report.note_redacted("log", true);
-            tokens.push(REDACTED_MARKER.to_owned());
+            out.push_str(REDACTED_MARKER);
+            out.push_str(ws);
+            i += 1;
             continue;
         } else if tok.contains('?') || tok.contains('#') {
             let cleaned = sanitize_url_target(
                 schema, standins, tok, policy, handling, "log.url", &mut report,
             )?;
-            tokens.push(cleaned);
+            out.push_str(&cleaned);
+            out.push_str(ws);
+            i += 1;
             continue;
         }
-        tokens.push(tok.to_owned());
+        out.push_str(tok);
+        out.push_str(ws);
+        i += 1;
     }
-    let mut out = tokens.join(" ");
     scrub_text_needles(&mut out, secret_needles, handling, &mut report)?;
     Ok((out, report))
+}
+
+fn split_ws_preserving_delims(s: &str) -> Vec<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let tok_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let ws_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if tok_start < ws_start || ws_start < i {
+            out.push((&s[tok_start..ws_start], &s[ws_start..i]));
+        }
+    }
+    out
+}
+
+fn consume_maybe_quoted<'a>(parts: &[(&'a str, &'a str)], i: &mut usize) -> (String, &'a str) {
+    let first = parts[*i].0;
+    consume_quoted_tail(parts, first, i)
+}
+
+fn consume_quoted_tail<'a>(
+    parts: &[(&'a str, &'a str)],
+    first_val: &str,
+    i: &mut usize,
+) -> (String, &'a str) {
+    let mut acc = first_val.to_owned();
+    let mut last_ws = parts[*i].1;
+    if let Some(q) = first_val.chars().next().filter(|&c| c == '"' || c == '\'') {
+        if !first_val[q.len_utf8()..].contains(q) {
+            while *i + 1 < parts.len() {
+                acc.push_str(last_ws);
+                *i += 1;
+                let (next_tok, next_ws) = parts[*i];
+                acc.push_str(next_tok);
+                last_ws = next_ws;
+                if next_tok.contains(q) {
+                    break;
+                }
+            }
+        }
+    }
+    (acc, last_ws)
+}
+
+fn trim_val_affixes(s: &str) -> (&str, &str, &str) {
+    let is_affix = |c: char| matches!(c, '"' | '\'' | ',' | ';');
+    let lead_end = s.find(|c: char| !is_affix(c)).unwrap_or(s.len());
+    let trail_start = s.rfind(|c: char| !is_affix(c)).map_or(lead_end, |idx| {
+        idx + s[idx..].chars().next().map_or(0, char::len_utf8)
+    });
+    let core_end = trail_start.max(lead_end);
+    (&s[..lead_end], &s[lead_end..core_end], &s[core_end..])
+}
+
+fn is_auth_param_pair(tok: &str) -> bool {
+    let Some((k, _)) = tok.split_once('=') else {
+        return false;
+    };
+    matches!(
+        k.trim().to_ascii_lowercase().as_str(),
+        "username"
+            | "realm"
+            | "nonce"
+            | "uri"
+            | "response"
+            | "opaque"
+            | "qop"
+            | "nc"
+            | "cnonce"
+            | "algorithm"
+            | "userhash"
+    )
+}
+
+fn is_url_field_key(k: &str) -> bool {
+    matches!(
+        k.to_ascii_lowercase().as_str(),
+        "path" | "url" | "uri" | "target" | "location" | "referer" | "referrer" | "redirect" | "callback_url" | "return_url" | "next"
+    )
+}
+
+fn dbcell_matches_pk_str(cell: &Json, pk: &str) -> bool {
+    if let Some(s) = cell.as_str() {
+        return s == pk;
+    }
+    if let Some(n) = cell.as_i64() {
+        return n.to_string() == pk;
+    }
+    if let Some(n) = cell.as_u64() {
+        return n.to_string() == pk;
+    }
+    if let Some(tag) = cell.get("t").and_then(Json::as_str) {
+        return match tag {
+            "text" => cell.get("v").and_then(Json::as_str) == Some(pk),
+            "i64" => cell.get("v").and_then(Json::as_i64).is_some_and(|n| n.to_string() == pk),
+            _ => false,
+        };
+    }
+    false
 }
 
 fn scrub_text_needles(
@@ -1703,38 +2342,318 @@ pub fn scan_crash_snapshot(snapshot: &ProgramSnapshot, planted: &[PlantedValue])
     let mut findings = Vec::new();
     let json = encode_snapshot_json(snapshot);
     scan_bytes_inner(json.as_bytes(), planted, "snapshot_json", 0, None, &mut findings);
-    for (i, dp) in snapshot.heap.dirty_pages.iter().enumerate() {
+    scan_program_snapshot_fields(snapshot, planted, "snapshot", 0, &mut findings);
+    findings
+}
+
+fn scan_dirty_page_runs(
+    pages: &[DirtyPage],
+    planted: &[PlantedValue],
+    prefix: &str,
+    depth: u8,
+    findings: &mut Vec<LeakFinding>,
+) {
+    for (i, dp) in pages.iter().enumerate() {
         scan_bytes_inner(
             &dp.bytes,
             planted,
-            &format!("snapshot.dirty_page[{i}]"),
-            0,
+            &format!("{prefix}.dirty_page[{i}]"),
+            depth,
             None,
-            &mut findings,
+            findings,
         );
     }
-    // Also scan contiguous page runs so secrets spanning 4 KiB boundaries are caught.
-    let mut order: Vec<usize> = (0..snapshot.heap.dirty_pages.len()).collect();
-    order.sort_by_key(|&i| snapshot.heap.dirty_pages[i].page_index);
+    let mut order: Vec<usize> = (0..pages.len()).collect();
+    order.sort_by_key(|&i| pages[i].page_index);
     let mut s = 0usize;
     while s < order.len() {
         let mut e = s + 1;
         while e < order.len()
-            && snapshot.heap.dirty_pages[order[e]].page_index
-                == snapshot.heap.dirty_pages[order[e - 1]].page_index.saturating_add(1)
+            && pages[order[e]].page_index == pages[order[e - 1]].page_index.saturating_add(1)
         {
             e += 1;
         }
         if e - s > 1 {
             let mut flat = Vec::with_capacity((e - s) * SNAPSHOT_PAGE_SIZE);
             for &idx in &order[s..e] {
-                flat.extend_from_slice(&snapshot.heap.dirty_pages[idx].bytes);
+                flat.extend_from_slice(&pages[idx].bytes);
             }
-            scan_bytes_inner(&flat, planted, "snapshot.contiguous_heap", 0, None, &mut findings);
+            scan_bytes_inner(
+                &flat,
+                planted,
+                &format!("{prefix}.contiguous_pages"),
+                depth,
+                None,
+                findings,
+            );
         }
         s = e;
     }
-    findings
+}
+
+fn scan_program_snapshot_fields(
+    snap: &ProgramSnapshot,
+    planted: &[PlantedValue],
+    prefix: &str,
+    depth: u8,
+    findings: &mut Vec<LeakFinding>,
+) {
+    scan_dirty_page_runs(&snap.heap.dirty_pages, planted, &format!("{prefix}.heap"), depth, findings);
+    for (gi, gbuf) in snap.gpu_buffers.iter().enumerate() {
+        scan_dirty_page_runs(
+            &gbuf.dirty_pages,
+            planted,
+            &format!("{prefix}.gpu_buffers[{gi}]"),
+            depth,
+            findings,
+        );
+    }
+    for (ti, tbl) in snap.tables.iter().enumerate() {
+        scan_portable_table(tbl, planted, &format!("{prefix}.tables[{ti}]"), depth, findings);
+    }
+    for (i, gv) in snap.globals.iter().enumerate() {
+        scan_portable_value(gv, planted, &format!("{prefix}.globals[{i}]"), depth, findings);
+    }
+    for (fi, frame) in snap.frames.iter().enumerate() {
+        for (li, slot) in frame.locals.iter().enumerate() {
+            if let Some(v) = slot {
+                scan_portable_value(
+                    v,
+                    planted,
+                    &format!("{prefix}.frames[{fi}].locals[{li}]"),
+                    depth,
+                    findings,
+                );
+            }
+        }
+    }
+    for (k, v) in &snap.temp_cells {
+        scan_portable_value(v, planted, &format!("{prefix}.temp_cells[{k}]"), depth, findings);
+    }
+    for (k, v) in &snap.heap_cells {
+        scan_portable_value(v, planted, &format!("{prefix}.heap_cells[{k}]"), depth, findings);
+    }
+    for (k, (_, _, maybe_v)) in &snap.shared_cells {
+        if let Some(v) = maybe_v {
+            scan_portable_value(v, planted, &format!("{prefix}.shared_cells[{k}]"), depth, findings);
+        }
+    }
+    for (ei, eff) in snap.effects.iter().enumerate() {
+        let ep = format!("{prefix}.effects[{ei}]");
+        scan_bytes_inner(
+            eff.idempotency_key.as_bytes(),
+            planted,
+            &format!("{ep}.idempotency_key"),
+            depth,
+            None,
+            findings,
+        );
+        match &eff.kind {
+            ExternalEffectKind::File { path_key, .. } => {
+                scan_bytes_inner(path_key.as_bytes(), planted, &format!("{ep}.path_key"), depth, None, findings);
+            }
+            ExternalEffectKind::TcpListen { bind_addr, .. } => {
+                scan_bytes_inner(bind_addr.as_bytes(), planted, &format!("{ep}.bind_addr"), depth, None, findings);
+            }
+            ExternalEffectKind::TcpStream {
+                peer_key,
+                local_key,
+                protocol,
+                tls_sni,
+                ..
+            } => {
+                scan_bytes_inner(peer_key.as_bytes(), planted, &format!("{ep}.peer_key"), depth, None, findings);
+                scan_bytes_inner(protocol.as_bytes(), planted, &format!("{ep}.protocol"), depth, None, findings);
+                if let Some(lk) = local_key {
+                    scan_bytes_inner(lk.as_bytes(), planted, &format!("{ep}.local_key"), depth, None, findings);
+                }
+                if let Some(sni) = tls_sni {
+                    scan_bytes_inner(sni.as_bytes(), planted, &format!("{ep}.tls_sni"), depth, None, findings);
+                }
+            }
+            ExternalEffectKind::HttpRequest { method, target, .. } => {
+                scan_bytes_inner(method.as_bytes(), planted, &format!("{ep}.method"), depth, None, findings);
+                scan_bytes_inner(target.as_bytes(), planted, &format!("{ep}.target"), depth, None, findings);
+            }
+            ExternalEffectKind::DatabaseConn { dsn_key, .. } => {
+                scan_bytes_inner(dsn_key.as_bytes(), planted, &format!("{ep}.dsn_key"), depth, None, findings);
+            }
+            ExternalEffectKind::Custom {
+                capability,
+                operation,
+                args_payload,
+            } => {
+                scan_bytes_inner(capability.as_bytes(), planted, &format!("{ep}.capability"), depth, None, findings);
+                scan_bytes_inner(operation.as_bytes(), planted, &format!("{ep}.operation"), depth, None, findings);
+                scan_bytes_inner(args_payload, planted, &format!("{ep}.args_payload"), depth, None, findings);
+            }
+            _ => {}
+        }
+    }
+    if !snap.stdout.is_empty() {
+        scan_bytes_inner(
+            snap.stdout.as_bytes(),
+            planted,
+            &format!("{prefix}.stdout"),
+            depth,
+            None,
+            findings,
+        );
+    }
+}
+
+fn scan_portable_table(
+    tbl: &crate::snapshot::PortableTable,
+    planted: &[PlantedValue],
+    prefix: &str,
+    depth: u8,
+    findings: &mut Vec<LeakFinding>,
+) {
+    for (ci, name) in tbl.col_names.iter().enumerate() {
+        scan_bytes_inner(
+            name.as_bytes(),
+            planted,
+            &format!("{prefix}.col_names[{ci}]"),
+            depth,
+            None,
+            findings,
+        );
+    }
+    if let Some(frozen) = &tbl.frozen {
+        scan_bytes_inner(frozen, planted, &format!("{prefix}.frozen"), depth, None, findings);
+    }
+    for (ci, col) in tbl.columns.iter().enumerate() {
+        scan_portable_col(col, planted, &format!("{prefix}.columns[{ci}]"), depth, findings);
+    }
+}
+
+fn scan_portable_col(
+    col: &PortableColumn,
+    planted: &[PlantedValue],
+    prefix: &str,
+    depth: u8,
+    findings: &mut Vec<LeakFinding>,
+) {
+    match col {
+        PortableColumn::I32(v) => {
+            for &n in v {
+                scan_int_bytes(i64::from(n), planted, prefix, findings);
+            }
+        }
+        PortableColumn::I64(v) => {
+            for &n in v {
+                scan_int_bytes(n, planted, prefix, findings);
+            }
+        }
+        PortableColumn::U32(v) => {
+            for &n in v {
+                scan_int_bytes(i64::from(n), planted, prefix, findings);
+            }
+        }
+        PortableColumn::U64(v) => {
+            for &n in v {
+                scan_bytes_inner(&n.to_le_bytes(), planted, prefix, depth, None, findings);
+                scan_bytes_inner(&n.to_be_bytes(), planted, prefix, depth, None, findings);
+            }
+        }
+        PortableColumn::F32Bits(v) => {
+            for &b in v {
+                scan_bytes_inner(&b.to_le_bytes(), planted, prefix, depth, None, findings);
+            }
+        }
+        PortableColumn::F64Bits(v) => {
+            for &b in v {
+                scan_bytes_inner(&b.to_le_bytes(), planted, prefix, depth, None, findings);
+            }
+        }
+        PortableColumn::Generic(v) => {
+            for (i, item) in v.iter().enumerate() {
+                scan_portable_value(item, planted, &format!("{prefix}[{i}]"), depth, findings);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_portable_value(
+    val: &PortableValue,
+    planted: &[PlantedValue],
+    prefix: &str,
+    depth: u8,
+    findings: &mut Vec<LeakFinding>,
+) {
+    match val {
+        PortableValue::I32(n) => scan_int_bytes(i64::from(*n), planted, prefix, findings),
+        PortableValue::I64(n) => scan_int_bytes(*n, planted, prefix, findings),
+        PortableValue::U32(n) => scan_int_bytes(i64::from(*n), planted, prefix, findings),
+        PortableValue::U64(n) => {
+            scan_bytes_inner(&n.to_le_bytes(), planted, prefix, depth, None, findings);
+            scan_bytes_inner(&n.to_be_bytes(), planted, prefix, depth, None, findings);
+        }
+        PortableValue::Struct { fields, .. } => {
+            for (i, f) in fields.iter().enumerate() {
+                scan_portable_value(f, planted, &format!("{prefix}.{i}"), depth, findings);
+            }
+        }
+        PortableValue::Enum { payload, .. } => {
+            for (i, f) in payload.iter().enumerate() {
+                scan_portable_value(f, planted, &format!("{prefix}::{i}"), depth, findings);
+            }
+        }
+        PortableValue::Tuple(items) => {
+            for (i, f) in items.iter().enumerate() {
+                scan_portable_value(f, planted, &format!("{prefix}[{i}]"), depth, findings);
+            }
+        }
+        PortableValue::Array(items) => {
+            if !items.is_empty() && items.iter().all(|x| matches!(x, PortableValue::U32(v) if *v <= 255)) {
+                let raw: Vec<u8> = items
+                    .iter()
+                    .filter_map(|x| match x {
+                        PortableValue::U32(v) => Some(*v as u8),
+                        _ => None,
+                    })
+                    .collect();
+                scan_bytes_inner(&raw, planted, prefix, depth, None, findings);
+            }
+            for (i, f) in items.iter().enumerate() {
+                scan_portable_value(f, planted, &format!("{prefix}[{i}]"), depth, findings);
+            }
+        }
+        PortableValue::Table(tbl) => scan_portable_table(tbl, planted, prefix, depth, findings),
+        PortableValue::Columns(cols) => {
+            for (ci, name) in cols.col_names.iter().enumerate() {
+                scan_bytes_inner(
+                    name.as_bytes(),
+                    planted,
+                    &format!("{prefix}.col_names[{ci}]"),
+                    depth,
+                    None,
+                    findings,
+                );
+            }
+            for (ci, col) in cols.columns.iter().enumerate() {
+                scan_portable_col(col, planted, &format!("{prefix}.columns[{ci}]"), depth, findings);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_int_bytes(n: i64, planted: &[PlantedValue], prefix: &str, findings: &mut Vec<LeakFinding>) {
+    for (idx, item) in planted.iter().enumerate() {
+        if let PlantedValue::Int { label, value } = item {
+            if n == *value {
+                findings.push(LeakFinding {
+                    value_index: idx,
+                    label: label.clone(),
+                    encoding: LeakEncoding::IntLeBytes,
+                    offset: 0,
+                    container_path: prefix.to_owned(),
+                });
+            }
+        }
+    }
 }
 
 pub fn scan_log(log_text: &str, planted: &[PlantedValue]) -> Vec<LeakFinding> {
@@ -1870,6 +2789,19 @@ fn scan_bytes_inner(
                     };
                     push(findings, enc, off);
                 }
+                if let Ok(s) = std::str::from_utf8(value) {
+                    if has_ident_separator(s) {
+                        let stripped_needle = strip_ident_separators(value);
+                        if stripped_needle.len() >= 8 {
+                            let stripped_hay = strip_ident_separators(&data_lower);
+                            if let Some(off) =
+                                find_subseq(&stripped_hay, &stripped_needle.to_ascii_lowercase())
+                            {
+                                push(findings, LeakEncoding::SeparatorStripped, off);
+                            }
+                        }
+                    }
+                }
             }
             PlantedValue::Int { value, .. } => {
                 let dec = value.to_string();
@@ -1946,7 +2878,7 @@ fn scan_bytes_inner(
         }
     }
 
-    // Decode contiguous Base64 & Base64url runs across all alignment phases and `=` prefixes.
+    // Decode contiguous Base64 & Base64url runs across all alignment phases and `=`/`_`/`-` prefixes.
     for (start, run) in extract_runs(
         data,
         |b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='),
@@ -1954,13 +2886,17 @@ fn scan_bytes_inner(
     ) {
         if let Ok(s) = std::str::from_utf8(run) {
             let mut candidates: Vec<(usize, &str)> = vec![(0, s)];
-            for (eq_idx, b) in s.bytes().enumerate() {
-                if b == b'=' && eq_idx + 1 < s.len() && s[eq_idx + 1..].len() >= 8 {
-                    candidates.push((eq_idx + 1, &s[eq_idx + 1..]));
+            for (sep_idx, b) in s.bytes().enumerate() {
+                if matches!(b, b'=' | b'_' | b'-')
+                    && sep_idx + 1 < s.len()
+                    && s[sep_idx + 1..].len() >= 8
+                {
+                    candidates.push((sep_idx + 1, &s[sep_idx + 1..]));
                 }
             }
             'cand: for (base_off, cand) in candidates {
-                let is_url = cand.contains('-') || cand.contains('_');
+                let has_url_chars = cand.contains('-') || cand.contains('_');
+                let has_std_chars = cand.contains('+') || cand.contains('/');
                 for shift in 0..4usize {
                     if shift >= cand.len() {
                         break;
@@ -1969,15 +2905,18 @@ fn scan_bytes_inner(
                     if sub.len() < 8 {
                         break;
                     }
-                    let decoded = if is_url {
-                        base64url_decode(sub).ok().map(|b| (LeakEncoding::Base64Url, b))
-                    } else {
-                        base64_decode(sub)
-                            .ok()
-                            .map(|b| (LeakEncoding::Base64, b))
-                            .or_else(|| base64url_decode(sub).ok().map(|b| (LeakEncoding::Base64Url, b)))
-                    };
-                    if let Some((enc, bytes)) = decoded {
+                    let mut attempts = Vec::with_capacity(2);
+                    if !has_url_chars {
+                        if let Ok(b) = base64_decode(sub) {
+                            attempts.push((LeakEncoding::Base64, b));
+                        }
+                    }
+                    if !has_std_chars {
+                        if let Ok(b) = base64url_decode(sub) {
+                            attempts.push((LeakEncoding::Base64Url, b));
+                        }
+                    }
+                    for (enc, bytes) in attempts {
                         if bytes.len() <= MAX_DECODED_BYTES && bytes.len() >= 4 {
                             let before = findings.len();
                             scan_bytes_inner(
@@ -2132,6 +3071,13 @@ fn scan_bytes_inner(
                 &format!("{container_path}:snapshot"),
                 depth + 1,
                 Some(LeakEncoding::ContainerDecoded),
+                findings,
+            );
+            scan_program_snapshot_fields(
+                &snap,
+                planted,
+                &format!("{container_path}:snapshot"),
+                depth + 1,
                 findings,
             );
         }
@@ -2313,6 +3259,7 @@ fn looks_like_inline_secret(val: &str) -> bool {
     let lower = val.trim().to_ascii_lowercase();
     lower.starts_with("bearer ")
         || lower.starts_with("basic ")
+        || lower.starts_with("digest ")
         || lower.starts_with("sk_live_")
         || lower.starts_with("sk_test_")
         || lower.starts_with("ghp_")
@@ -2321,5 +3268,17 @@ fn looks_like_inline_secret(val: &str) -> bool {
             && lower.len() >= 16
             && lower.bytes().all(|b| b.is_ascii_alphanumeric()))
         || lower.contains("password=")
+        || lower.contains("passwd=")
+        || lower.contains("passphrase=")
         || lower.contains("api_key=")
+        || lower.contains("apikey=")
+        || lower.contains("token=")
+        || lower.contains("access_token=")
+        || lower.contains("refresh_token=")
+        || lower.contains("id_token=")
+        || lower.contains("secret=")
+        || lower.contains("client_secret=")
+        || lower.contains("cookie=")
+        || lower.contains("set-cookie=")
+        || lower.contains("authorization:")
 }

@@ -543,10 +543,17 @@ fn b64_val(b: u8, url_safe: bool) -> Option<u8> {
 }
 
 fn decode_base64_with(input: &str, url_safe: bool) -> Result<Vec<u8>, PrivacyError> {
-    let trimmed = input.trim_end_matches('=');
-    let bytes = trimmed.as_bytes();
-    if bytes.len() % 4 == 1 {
-        return Err(PrivacyError::Codec("invalid base64 length".to_owned()));
+    let raw = input.as_bytes();
+    let pad_count = raw.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad_count > 2 {
+        return Err(PrivacyError::Codec("invalid base64 padding length".to_owned()));
+    }
+    if pad_count > 0 && raw.len() % 4 != 0 {
+        return Err(PrivacyError::Codec("padded base64 length must be a multiple of 4".to_owned()));
+    }
+    let bytes = &raw[..raw.len() - pad_count];
+    if bytes.contains(&b'=') || bytes.len() % 4 == 1 {
+        return Err(PrivacyError::Codec("invalid base64 padding or length".to_owned()));
     }
     let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
     let mut i = 0;
@@ -556,10 +563,16 @@ fn decode_base64_with(input: &str, url_safe: bool) -> Result<Vec<u8>, PrivacyErr
             .ok_or_else(|| PrivacyError::Codec("invalid base64 byte".to_owned()))?;
         let v1 = b64_val(bytes[i + 1], url_safe)
             .ok_or_else(|| PrivacyError::Codec("invalid base64 byte".to_owned()))?;
+        if rem == 2 && (v1 & 0x0f) != 0 {
+            return Err(PrivacyError::Codec("non-zero base64 trailing pad bits".to_owned()));
+        }
         out.push((v0 << 2) | (v1 >> 4));
         if rem >= 3 {
             let v2 = b64_val(bytes[i + 2], url_safe)
                 .ok_or_else(|| PrivacyError::Codec("invalid base64 byte".to_owned()))?;
+            if rem == 3 && (v2 & 0x03) != 0 {
+                return Err(PrivacyError::Codec("non-zero base64 trailing pad bits".to_owned()));
+            }
             out.push((v1 << 4) | (v2 >> 2));
             if rem >= 4 {
                 let v3 = b64_val(bytes[i + 3], url_safe)

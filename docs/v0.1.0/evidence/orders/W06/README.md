@@ -13,61 +13,70 @@ Order `W06` adds `slime_replay::privacy` (`crates/slime-replay/src/privacy/`) an
   - `StandInGenerator` derives an independent HKDF-SHA256 subkey (`slime-standin-prf-v1`) from `RecordingKey` and supports all 14 shapes: `Email`, `Phone`, `Uuid`, `Identifier`, `Token`, `Name`, `Address`, `IpV4`, `IpV6`, `CardNumber`, `NumericId`, `Date`, `Bytes`, and `PreservePattern`.
   - Guarantees format validity (RFC 4122 v4 UUID, Luhn-valid test BIN card number, RFC 5737 IPv4 on a distinct block, RFC 3849 IPv6, valid `YYYY-MM-DD` date, exact length/digit/sign preservation), determinism within a capture key, cross-key unlinkability, and non-identity / no-substring overlap (`!(original.len() >= 4 && cand.contains(original))`).
 - **Capture-time transforms & multi-encoding leak scanner (`scrub.rs`):**
-  - Transforms `SLMRUN02` `RequestArchive` (including `raw_hex` HTTP request lines/headers/JSON/form bodies, query/fragment URLs, typed `DbCell`, and `pk_column`-synchronized `TablePrestate.rows[].pk` and `StagedWrite.pk`), `SLMTAPE1` `Tape<Value>`, `SLMRUN01` `SlimerunArchive` (`fs_refs`, `snapshots`, `payloads` with default `RecordPolicy` and unconditional needle scrub, and `embedded_tape`), `SLMSNP01` `ProgramSnapshot` crash snapshots (cross-page 4 KiB CoW dirty-page scrubbing, `PortableValue` incl. `Enum`/`Table`, `ExternalEffectRequest` incl. `Custom`/`HttpRequest`/`File`/`DatabaseConn`/`TcpStream`, `stdout`, and `FLAG_SECRETS_SCRUBBED`), and log lines (JSON, `key=value` incl. multi-word quoted values, `Header: value`, URLs, inline credentials, and literal needles).
-  - `scan_bytes_for_leaks` / `assert_no_leaks` and container scanners check raw UTF-8, case-folded ASCII, UTF-16LE, UTF-16BE, JSON `\uXXXX` + surrogate pairs, lowercase/uppercase hex, decoded hex runs, Base64 & Base64url across all 4 alignment phases and `=` prefixes, percent-encoding (raw bytes), separator-stripped structured IDs, integer LE/BE bytes, embedded `SLMCMP01` decompressed payloads, and recursive `SLMRUN02`, `SLMRNG01`, `SLMRUN01`, `SLMTAPE1`, and `SLMSNP01` decoding.
+  - Transforms `SLMRUN02` `RequestArchive` (including `raw_hex` HTTP request lines/headers/JSON/form bodies, query/fragment URLs across URL-like keys `path|url|uri|target|location|referer|referrer|redirect|callback_url|return_url|next`, extended inline secret detection, typed `DbCell`, `FieldPrivacy::Secret`/`Private` on `ev.request_id` using sequence-based `ev_scope` so `request_id` never enters `redacted_fields`/`redacted_paths`, and `StagedWrite.pk` synchronization both with and without prior `TxPrestate`), `SLMTAPE1` `Tape<Value>` (recursing into `Struct`, `Enum`, `Table` incl. clearing `frozen`, `Columns`, `Tuple`, `Array`, and redacting `Vec2..Mat4` under both `Secret` fields and `module_contains_secrets`), `SLMRUN01` `SlimerunArchive` (`fs_refs`, `snapshots`, `payloads` with default `RecordPolicy` and unconditional needle scrub, and `embedded_tape`), `SLMSNP01` `ProgramSnapshot` crash snapshots (cross-page 4 KiB CoW dirty-page scrubbing across `heap` and `gpu_buffers`, `PortableValue` incl. `Enum`/`Table`/`Columns`, clearing `frozen` on tables with non-public columns, `ExternalEffectRequest` incl. `idempotency_key`/`Custom`/`HttpRequest`/`File`/`DatabaseConn`/`TcpListen.bind_addr`/`TcpStream`, `stdout`, `RecordPolicy::default()` enforcement, `module_contains_secrets` under `Redact`, and `FLAG_SECRETS_SCRUBBED`), and log lines (JSON, whitespace-delimited `key=value` incl. tabs, multi-word quoted `Secret` and `Private` values, URL-bearing `key=value`, multi-parameter `Authorization`/`Cookie`/`Digest` headers, inline credentials, and literal needles).
+  - `scan_bytes_for_leaks` / `assert_no_leaks` and container scanners check raw UTF-8, case-folded ASCII, UTF-16LE, UTF-16BE, JSON `\uXXXX` + surrogate pairs, lowercase/uppercase hex, decoded hex runs, Base64 & Base64url across all 4 alignment phases and `=`/`_`/`-` prefixes, percent-encoding (raw bytes), separator-stripped structured IDs (for `Text`, `Bytes`, and `Secret`), integer LE/BE bytes, embedded `SLMCMP01` decompressed payloads, and recursive `SLMRUN02`, `SLMRNG01`, `SLMRUN01`, `SLMTAPE1`, and `SLMSNP01` decoding (walking `heap`/`gpu_buffers` dirty pages incl. contiguous cross-page runs, `tables`, `globals`, `frames.locals`, `temp_cells`, `heap_cells`, `shared_cells`, all `effects` fields, `stdout`, and byte-valued `PortableValue::Array`).
 - **Pure safe Rust RFC/FIPS crypto (`crypto.rs`) & `SLMENC01` encrypted retention envelope (`envelope.rs`):**
-  - Reuses `crate::identity::sha256` and `crate::secret::Secret` / `Zeroize`. Implements RFC 2104 HMAC-SHA256, RFC 5869 HKDF-SHA256, RFC 8439 ChaCha20, Poly1305 (5-limb radix-2^26 `u128` arithmetic), ChaCha20-Poly1305 AEAD, RFC 4648 Base64/Base64url, constant-time `ct_eq`, non-`Clone` monotone `NonceGen`, and `RecordingKey` (redacted `Debug`/`Display`, zeroized on drop).
-  - `SLMENC01` binds magic, version, flags, `key_id`, `nonce`, `created_at_ms`, `expires_at_ms`, `kind`, and `aad` (incl. `recording_id`) as Poly1305 AAD; refuses trailing bytes, unknown flags, wrong keys, empty `actor`/`purpose`, tampered TTL headers, and expired recordings (`now_ms >= expires_at_ms`).
-  - `purge_expired_dir` peeks headers without decrypting, zero-overwrites and fsyncs expired `SLMENC01` files before unlinking, leaves active and non-`SLMENC01` files intact, and logs `AuditAction::Purge`.
+  - Reuses `crate::identity::sha256` and `crate::secret::Secret` / `Zeroize`. Implements RFC 2104 HMAC-SHA256, RFC 5869 HKDF-SHA256, RFC 8439 ChaCha20, Poly1305 (5-limb radix-2^26 `u128` arithmetic), ChaCha20-Poly1305 AEAD, strict RFC 4648 §3.5 Base64/Base64url (rejecting invalid padding length, internal `=`, and non-zero unused trailing bits), constant-time `ct_eq`, non-`Clone` monotone `NonceGen`, and `RecordingKey` (redacted `Debug`/`Display`, zeroized on drop).
+  - `SLMENC01` binds magic, version, flags, `key_id`, `nonce`, `created_at_ms`, `expires_at_ms`, `kind`, and `aad` (incl. `recording_id`) as Poly1305 AAD; refuses trailing bytes, unknown flags, wrong keys, empty `actor`/`purpose` (validated and audited as `OpenUnauthorized` before keyring lookup), tampered TTL headers, and expired recordings (`now_ms >= expires_at_ms`).
+  - `purge_expired_dir` skips symlinks (`skipped_symlinks`) via `DirEntry::file_type()` before opening/wiping, skips corrupt `SLMENC01` files (`skipped_corrupt`) without aborting the sweep, peeks headers without decrypting, zero-overwrites and fsyncs expired `SLMENC01` files before unlinking, leaves active and non-`SLMENC01` files intact, and logs `AuditAction::Purge`.
   - `AccessAuditLog` persists append-only fsynced hash-chained JSONL records for every seal, open, denial (`OpenUnauthorized`, `OpenBadKey`, `OpenExpired`, `OpenTampered`, `OpenCorrupt`), and purge, and `verify_chain()` rejects edits, deletions, reorders, and control-character injection.
 
 ## 2. File Checksums (SHA-256)
 
-Verified on Linux x86-64 (`rustc 1.101.0 (4fe83d837 2026-12-22)`, kernel `7.0.0-44-generic x86_64`):
+Verified on Linux x86-64 (`rustc 1.101.0 (4fe83d837 2026-12-22)`, Round 2 on `7c3c05fd` base, merged with `6194d74f` locally):
 
 ```text
-1a24d2bd0381b314b7d17551d1144955615976ae291b7da70001a0b8d759ef21  crates/slime-replay/src/privacy/classify.rs
-520be5b34b02b3add912fb79b2094ecc5473b51d7e296e402e58f0b4ef159014  crates/slime-replay/src/privacy/crypto.rs
-af110f62582f4c1a8747eeefbd9a8621db0a1c3c9f08df7f3d83af67fe240e15  crates/slime-replay/src/privacy/envelope.rs
+bc3d36b94060d4f9fd99747d916acc643093b508c953b16c1d0f243770f22168  crates/slime-replay/src/privacy/classify.rs
+a1b3f7a90d3e09a8410067e9c4ffa4afbbdb4a1289f0268ea1136eb2934578e9  crates/slime-replay/src/privacy/crypto.rs
+b5b30352d1c433ed4cca213ddb2df356be4dcb1c8dc622e3f063e622e32a1979  crates/slime-replay/src/privacy/envelope.rs
 20aec9ac9cfbbe34501961f165d3c82f66a1c923a970ba4923ec4960ab0ce148  crates/slime-replay/src/privacy/mod.rs
-29260c4b6f2677824fa7bf7fd6742cbcfdc194c4b427572665b4edaf219e896f  crates/slime-replay/src/privacy/scrub.rs
-b377c7c990f99f82e5549bbc31a466840c0f2163bb74a0056af41a01022a988f  crates/slime-replay/tests/w06_recording_privacy.rs
+a04cb1c2c9dd28cdb0c44acb084597130444e0bcb5c837d2f060bdc8a22d10e2  crates/slime-replay/src/privacy/scrub.rs
+de726a76993faa239e1590b129212d2aaddbeaca86593fa02c05657b8328be49  crates/slime-replay/tests/w06_recording_privacy.rs
 ```
 
 ## 3. Verification Commands & Observed Results
 
-All builds and tests ran on remote Linux x86-64 `boat.dev` sandboxes (`bx_j43a29r7` for initial iteration, then isolated `/tmp/w06fin/` on `HELD_FOR_REUSE:bx_udnz3mxd` after `W01` merged at `24c0755c`; zero `boat new`/`boat delete` after pool rule `#1146`; `/tmp/w06fin` removed; zero local macOS builds; zero local `target/` or `.slime/`).
+All Round 2 builds and tests ran on remote Linux x86-64 `boat.dev` pool sandbox `bx_s9harxyc` inside isolated `/tmp/w06r2/repo` with `CARGO_TARGET_DIR=/tmp/w06r2/target` (`HELD_FOR_REUSE:bx_s9harxyc`, `/tmp/w06r2` removed and confirmed absent, zero `boat new`/`boat delete` per pool rule, zero local macOS builds, zero local `target/` or `.slime/`).
 
 ```text
-# Post-W01 merge (24c0755c + 1-line pub mod privacy; in crates/slime-replay/src/lib.rs):
-cargo clippy --locked --offline --workspace --all-targets -- -D warnings
-  -> Finished `dev` profile in 1m 28s (0 warnings, 0 errors)
-
+# Round 2 (fixes all 12 Round 1 review defects + ev_scope request_id leak + frozen/Columns/Array(U32) hardening):
 cargo test --locked --offline -p slime-replay --test w06_recording_privacy -- --nocapture
-  -> test result: ok. 7 passed; 0 failed; 0 ignored; finished in 85.93s
-  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=85747.19
+  -> test result: ok. 10 passed; 0 failed; 0 ignored; finished in 43.12s
+  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=43056.32
 
 cargo test --release --locked --offline -p slime-replay --test w06_recording_privacy -- --nocapture
-  -> test result: ok. 7 passed; 0 failed; 0 ignored; finished in 18.49s
-  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=18417.63
+  -> test result: ok. 10 passed; 0 failed; 0 ignored; finished in 8.19s
+  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=8171.02
 
-cargo test --locked --offline -p slime-replay --test w04_snapshot_suite
-  -> test result: ok. 8 passed; 0 failed; 0 ignored; finished in 16.86s
+cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+  -> Finished `dev` profile in 34.22s (0 warnings, 0 errors)
 
-cargo test --locked --offline -p slime-replay --test w05_world_sim -- --test-threads=1
-  -> test result: 18 passed; 1 failed (a22_two_hour_durable_soak_20000_receipts_above_1000x hit 792x vs 1000x under unoptimized debug + shared VM load; unrelated to W06)
-
-cargo test --locked --offline -p slime-replay
-  -> All existing unit/integration suites incl. w01_multicore_replay (8/8) passed except w01_review_adversarial::primitives_replay_happy_path_and_strict_outcome_checks (confirmed test-only yield_now() ring-fill race, subsequently fixed on v0.1.0/integration at 1ee6f82c)
-
-bash tools/check_docs_codeblocks.sh
+cargo build --locked --offline -p slime-cli --bin slime
+SLIME_BIN=/tmp/w06r2/target/debug/slime bash tools/check_docs_codeblocks.sh
   -> OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)
 
-# Earlier quiet-sandbox baseline (bx_j43a29r7, c5cbf6dd):
-cargo test --release --locked --offline -p slime-replay --test w06_recording_privacy -- --nocapture
-  -> test result: ok. 7 passed; 0 failed; 0 ignored; finished in 6.30s
-  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=6288.32
+# Prior to the 1-line clippy::manual_flatten refactor in scrub.rs:1326:
+cargo test --locked --offline -p slime-replay
+  -> All 34 unit/integration test binaries passed (0 failed, incl. w01_multicore_replay 8/8,
+     w01_review_adversarial 18/18, w04_snapshot_suite 8/8, w04_review_adversarial 13/13,
+     w05_world_sim 19/19 incl. a22_two_hour_durable_soak_20000_receipts_above_1000x,
+     c06_review_secret_adversarial 5/5, w06_recording_privacy 10/10)
 ```
+
+### Round 1 review defects fixed in Round 2
+
+1. `scan_crash_snapshot` and `SLMSNP01` container scanning now walk `heap`/`gpu_buffers` dirty pages (incl. contiguous cross-page runs), `tables`, `globals`, `frames.locals`, `temp_cells`, `heap_cells`, `shared_cells`, all `effects` fields, `stdout`, and byte-valued `PortableValue::Array`.
+2. Standard Base64 prefixed with `_` or `-` (containing `+`/`/`) now decodes cleanly in `scan_bytes_inner`.
+3. `capture_request_archive` sanitizes URL-like keys, extends `looks_like_inline_secret`, handles `Secret`/`Private` `ev.request_id` (and replaces `ev_scope` with `ev.seq` so `request_id` never leaks into `out.header.redacted_fields`), and synchronizes `StagedWrite.pk` without a prior `TxPrestate`.
+4. `capture_tape` recurses into `Value::Enum`, `Value::Table` (clearing `frozen`), `Value::Columns`, and redacts `Vec2..Mat4` under both `Secret` fields and `module_contains_secrets`.
+5. `sanitize_log_line` preserves all ASCII whitespace (incl. tabs), routes URL-bearing `key=value` through `sanitize_url_target`, redacts multi-parameter `Digest`/`Basic`/`Bearer`/`Cookie`/`Set-Cookie` headers, and handles multi-word quoted `Secret` and `Private` values.
+6. `scan_bytes_inner` applies `SeparatorStripped` matching to UTF-8 `PlantedValue::Secret` and `PlantedValue::Bytes` values.
+7. `is_secret_type_name` strips optional lifetime `'ident` and whitespace-delimited `mut` after `&`.
+8. `mark_field` refuses downgrading global `Secret` rules, and `classify` enforces global `Secret` rules ahead of struct overrides.
+9. `register_mir_struct` enforces `RecordPolicy::default()` mandatory denials and records resolved `Secret` fields in `field_rules` so `classify(Some(struct), field, None, None)` returns `Secret`.
+10. `capture_crash_snapshot` enforces `RecordPolicy::default()` across `effects`/`stdout`, scrubs `idempotency_key`, `TcpListen.bind_addr`, and cross-page `gpu_buffers[].dirty_pages`, clears `frozen` on `PortableTable`/`PortableValue::Table` with non-public columns, transforms `PortableValue::Columns`, and handles `module_contains_secrets` under `Redact` via `redact_portable_value`/`redact_portable_col`.
+11. `purge_expired_dir` checks `DirEntry::file_type().is_symlink()` before opening/wiping and records corrupt/unreadable `SLMENC01` files in `PurgeReport::skipped_corrupt` without aborting the directory sweep.
+12. `decode_base64_with` rejects invalid padding lengths, internal `=`, and non-zero unused trailing bits per RFC 4648 §3.5; `open_envelope_with_keyring` validates `actor`/`purpose` and logs `OpenUnauthorized` before checking keyring membership.
 
 ### Passing vs. failing controls
 
@@ -80,7 +89,7 @@ cargo test --release --locked --offline -p slime-replay --test w06_recording_pri
   - RFC 4231 (cases 2, 6), RFC 5869 (case 1), RFC 8439 (§2.4.2, §2.5.2, §2.8.2) vectors match byte-for-byte.
   - All 14 `PrivateShape` stand-ins pass validity, determinism, key separation, and non-identity assertions.
   - 100/100 seeded checkout/order runs (`>= 95%` bar) replay cleanly through `rewind_archive` and `judge_request_proof` with zero planted values found in `SLMRUN02`, compressed `SLMRNG01`, `SLMENC01`, audit logs, or sanitized logs.
-  - Release timing across 100 full runs (including failing-control scans, multi-encoding leak scanning across every artifact, ChaCha20-Poly1305 seal/open, and replay proof): `6,288.32 ms` (~`62.9 ms/run`) on `bx_j43a29r7`, `18,417.63 ms` on shared `bx_udnz3mxd`.
+  - Release timing across 100 full runs (including failing-control scans, multi-encoding leak scanning across every artifact, ChaCha20-Poly1305 seal/open, and replay proof): `8,171.02 ms` (~`81.7 ms/run`) on `bx_s9harxyc` (`6,126.23 ms` in the earlier Round 2 run; `6,288.32 ms` in Round 1 on `bx_j43a29r7`).
 
 ## 4. Remaining Risks & Honest Disclosures
 
