@@ -508,6 +508,30 @@
     "tools/compute-runtime"
    ]
   },
+  "G05": {
+   "agent": "g05-builder",
+   "branch": "v0.1.0/work/G05-make-device-buffers-obey-ownership",
+   "commit": "aa4ffddfd7e8785d28f83a2ec7ebf0c674b759ef",
+   "evidence": "docs/v0.1.0/evidence/orders/G05/README.md",
+   "returned": "Independent blind review reproduced 16 real failures (5/5 controls passed): (1) abandoned_fences grows O(N) under alternating complete/cancel (2500 intervals / 5000 cycles, mod.rs:921); (2) partial barrier on Col(0) or [0..64] deletes Whole/[0..128] RAW hazard (submit.rs:423, exclusivity.rs:287); (3) unconsumed ReadbackHandle does not block host_write/map_write (host_recovery.rs:19); (4) forged fence=0, forged submission.id on begin_readback, tampered metadata on cancel_readback, and tampered span on finish_readback all accepted (host_recovery.rs:293-468); (5) same-queue FIFO consumer readback succeeds after producer cancelled (host_recovery.rs:475); (6) chained .slice() drops outer offset in gpu_exclusivity.rs:833; (7) handle_gpu_cap_method skips visiting args (gpu_exclusivity.rs:342); (8) Gpu.cancel clears in-flight rights immediately without retirement and permanently poisons abandoned_readbacks across subsequent dispatch+wait (gpu_exclusivity.rs:540-587); (9) partial Gpu.wait/unmap on 1-byte slice clears whole-buffer lock (gpu_exclusivity.rs:531,649); (10) map_write/index read ignore device_lost/released_buffers and double Gpu.unmap accepted (gpu_exclusivity.rs:440,614,646).",
+   "since": "2026-12-30T11:58:56Z",
+   "submitted": "2026-12-30T12:17:50Z",
+   "until": "2026-12-31T00:22:15Z",
+   "writes": [
+    "crates/slime-check/src/gpu_exclusivity.rs",
+    "crates/slime-check/tests/g05_gpu_exclusivity.rs",
+    "crates/slime-diagnostics/src/explain.rs",
+    "crates/slime-gpu/src/error.rs",
+    "crates/slime-gpu/src/exclusivity.rs",
+    "crates/slime-gpu/src/lib.rs",
+    "crates/slime-gpu/src/resources",
+    "crates/slime-gpu/src/resources.rs",
+    "crates/slime-gpu/tests/g05_buffer_ownership.rs",
+    "crates/slime-gpu/tests/g05_metal_lifecycle.rs",
+    "docs/spec/03-gpu-and-shaders.md",
+    "docs/v0.1.0/evidence/orders/G05"
+   ]
+  },
   "L10": {
    "agent": "l10-builder",
    "branch": "v0.1.0/work/L10-standardize-streaming-and-data-exchange",
@@ -671,28 +695,6 @@
   }
  },
  "review": {
-  "G05": {
-   "agent": "g05-builder",
-   "branch": "v0.1.0/work/G05-make-device-buffers-obey-ownership",
-   "commit": "aa4ffddfd7e8785d28f83a2ec7ebf0c674b759ef",
-   "evidence": "docs/v0.1.0/evidence/orders/G05/README.md",
-   "since": "2026-12-30T11:58:56Z",
-   "submitted": "2026-12-30T12:17:50Z",
-   "writes": [
-    "crates/slime-check/src/gpu_exclusivity.rs",
-    "crates/slime-check/tests/g05_gpu_exclusivity.rs",
-    "crates/slime-diagnostics/src/explain.rs",
-    "crates/slime-gpu/src/error.rs",
-    "crates/slime-gpu/src/exclusivity.rs",
-    "crates/slime-gpu/src/lib.rs",
-    "crates/slime-gpu/src/resources",
-    "crates/slime-gpu/src/resources.rs",
-    "crates/slime-gpu/tests/g05_buffer_ownership.rs",
-    "crates/slime-gpu/tests/g05_metal_lifecycle.rs",
-    "docs/spec/03-gpu-and-shaders.md",
-    "docs/v0.1.0/evidence/orders/G05"
-   ]
-  },
   "L08": {
    "agent": "l08-builder",
    "branch": "v0.1.0/work/L08-make-compile-time-code-predictable",
