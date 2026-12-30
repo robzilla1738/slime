@@ -673,21 +673,6 @@
     "runtime/slime-rt-tasks",
     "runtime/slime_runtime_contracts.h"
    ]
-  },
-  "S06": {
-   "agent": "s06-builder",
-   "branch": "v0.1.0/work/S06-keep-durable-work-observable",
-   "since": "2026-12-30T13:19:15Z",
-   "until": "2026-12-31T02:09:05Z",
-   "writes": [
-    "apps/order_service/slime_native",
-    "apps/slime_shop",
-    "bench/v007/paired_bench/run_w5_paired.mjs",
-    "bench/v007/paired_bench/test_w5_paired_negatives.mjs",
-    "crates/slime-store",
-    "docs/v0.1.0/evidence/orders/S06",
-    "runtime/slime-rt-store"
-   ]
   }
  },
  "held": {},
@@ -814,6 +799,23 @@
     "crates/slime-lower/src/t13_t20_t21.rs",
     "std/crypto",
     "std/crypto_native"
+   ]
+  },
+  "S06": {
+   "agent": "s06-builder",
+   "branch": "v0.1.0/work/S06-keep-durable-work-observable",
+   "commit": "a75f0262ec81cdafd9b84f93f7652709ca241490",
+   "evidence": "docs/v0.1.0/evidence/orders/S06/README.md",
+   "since": "2026-12-30T13:19:15Z",
+   "submitted": "2026-12-30T14:09:14Z",
+   "writes": [
+    "apps/order_service/slime_native",
+    "apps/slime_shop",
+    "bench/v007/paired_bench/run_w5_paired.mjs",
+    "bench/v007/paired_bench/test_w5_paired_negatives.mjs",
+    "crates/slime-store",
+    "docs/v0.1.0/evidence/orders/S06",
+    "runtime/slime-rt-store"
    ]
   },
   "V05": {
