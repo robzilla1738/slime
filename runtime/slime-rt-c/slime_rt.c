@@ -341,110 +341,75 @@ static void format_trap_detail_c(
 ) {
     if (!kind || strcmp(kind, "none") == 0) {
         snprintf(out, cap, "%s", (site_detail && site_detail[0]) ? site_detail : default_trap_message(code));
-    } else if (strcmp(kind, "bounds") == 0) {
-        snprintf(out, cap, "index %llu >= len %llu", (unsigned long long)v0, (unsigned long long)v1);
-    } else if (strcmp(kind, "slice_range") == 0) {
-        snprintf(out, cap, "range start %llu > end %llu", (unsigned long long)v0, (unsigned long long)v1);
-    } else if (strcmp(kind, "add_i32") == 0) {
-        snprintf(out, cap, "%d + %d overflowed i32", (int32_t)(uint32_t)v0, (int32_t)(uint32_t)v1);
-    } else if (strcmp(kind, "add_i64") == 0) {
-        snprintf(out, cap, "%lld + %lld overflowed i64", (long long)(int64_t)v0, (long long)(int64_t)v1);
-    } else if (strcmp(kind, "add_u32") == 0) {
-        snprintf(out, cap, "%u + %u overflowed u32", (uint32_t)v0, (uint32_t)v1);
-    } else if (strcmp(kind, "add_u64") == 0) {
-        snprintf(out, cap, "%llu + %llu overflowed u64", (unsigned long long)v0, (unsigned long long)v1);
-    } else if (strcmp(kind, "sub_i32") == 0) {
-        snprintf(out, cap, "%d - %d overflowed i32", (int32_t)(uint32_t)v0, (int32_t)(uint32_t)v1);
-    } else if (strcmp(kind, "sub_i64") == 0) {
-        snprintf(out, cap, "%lld - %lld overflowed i64", (long long)(int64_t)v0, (long long)(int64_t)v1);
-    } else if (strcmp(kind, "sub_u32") == 0) {
-        snprintf(out, cap, "%u - %u overflowed u32", (uint32_t)v0, (uint32_t)v1);
-    } else if (strcmp(kind, "sub_u64") == 0) {
-        snprintf(out, cap, "%llu - %llu overflowed u64", (unsigned long long)v0, (unsigned long long)v1);
-    } else if (strcmp(kind, "mul_i32") == 0) {
-        snprintf(out, cap, "%d * %d overflowed i32", (int32_t)(uint32_t)v0, (int32_t)(uint32_t)v1);
-    } else if (strcmp(kind, "mul_i64") == 0) {
-        snprintf(out, cap, "%lld * %lld overflowed i64", (long long)(int64_t)v0, (long long)(int64_t)v1);
-    } else if (strcmp(kind, "mul_u32") == 0) {
-        snprintf(out, cap, "%u * %u overflowed u32", (uint32_t)v0, (uint32_t)v1);
-    } else if (strcmp(kind, "mul_u64") == 0) {
-        snprintf(out, cap, "%llu * %llu overflowed u64", (unsigned long long)v0, (unsigned long long)v1);
-    } else if (strcmp(kind, "div0_i32") == 0) {
-        snprintf(out, cap, "%d / 0", (int32_t)(uint32_t)v0);
-    } else if (strcmp(kind, "div0_i64") == 0) {
-        snprintf(out, cap, "%lld / 0", (long long)(int64_t)v0);
-    } else if (strcmp(kind, "div0_u32") == 0) {
-        snprintf(out, cap, "%u / 0", (uint32_t)v0);
-    } else if (strcmp(kind, "div0_u64") == 0) {
-        snprintf(out, cap, "%llu / 0", (unsigned long long)v0);
-    } else if (strcmp(kind, "div_ovf_i32") == 0) {
-        snprintf(out, cap, "%d / %d overflowed i32", (int32_t)(uint32_t)v0, (int32_t)(uint32_t)v1);
-    } else if (strcmp(kind, "div_ovf_i64") == 0) {
-        snprintf(out, cap, "%lld / %lld overflowed i64", (long long)(int64_t)v0, (long long)(int64_t)v1);
-    } else if (strcmp(kind, "rem0_i32") == 0) {
-        snprintf(out, cap, "%d %% 0", (int32_t)(uint32_t)v0);
-    } else if (strcmp(kind, "rem0_i64") == 0) {
-        snprintf(out, cap, "%lld %% 0", (long long)(int64_t)v0);
-    } else if (strcmp(kind, "rem0_u32") == 0) {
-        snprintf(out, cap, "%u %% 0", (uint32_t)v0);
-    } else if (strcmp(kind, "rem0_u64") == 0) {
-        snprintf(out, cap, "%llu %% 0", (unsigned long long)v0);
-    } else if (strcmp(kind, "rem_ovf_i32") == 0) {
-        snprintf(out, cap, "%d %% %d overflowed i32", (int32_t)(uint32_t)v0, (int32_t)(uint32_t)v1);
-    } else if (strcmp(kind, "rem_ovf_i64") == 0) {
-        snprintf(out, cap, "%lld %% %lld overflowed i64", (long long)(int64_t)v0, (long long)(int64_t)v1);
-    } else if (strcmp(kind, "shl_ovf") == 0) {
-        snprintf(out, cap, "shift left amount %llu >= bit width %llu", (unsigned long long)v0, (unsigned long long)v1);
-    } else if (strcmp(kind, "shr_ovf") == 0) {
-        snprintf(out, cap, "shift right amount %llu >= bit width %llu", (unsigned long long)v0, (unsigned long long)v1);
-    } else if (strcmp(kind, "neg_ovf_i32") == 0) {
-        snprintf(out, cap, "-(%d) overflowed i32", (int32_t)(uint32_t)v0);
-    } else if (strcmp(kind, "neg_ovf_i64") == 0) {
-        snprintf(out, cap, "-(%lld) overflowed i64", (long long)(int64_t)v0);
-    } else if (strcmp(kind, "cast_i64") == 0) {
-        snprintf(out, cap, "cast operand %lld out of range", (long long)(int64_t)v0);
-    } else if (strcmp(kind, "cast_u64") == 0) {
-        snprintf(out, cap, "cast operand %llu out of range", (unsigned long long)v0);
-    } else if (strcmp(kind, "cast_f32") == 0 || strcmp(kind, "refine_f32") == 0) {
-        uint32_t bits = (uint32_t)v0;
+        return;
+    }
+    int32_t s32a = (int32_t)(uint32_t)v0, s32b = (int32_t)(uint32_t)v1;
+    int64_t s64a = (int64_t)v0, s64b = (int64_t)v1;
+    uint32_t u32a = (uint32_t)v0, u32b = (uint32_t)v1;
+    unsigned long long u64a = (unsigned long long)v0, u64b = (unsigned long long)v1;
+#define SLIME_FMT_IF(k, fmt, ...) if (strcmp(kind, (k)) == 0) { snprintf(out, cap, fmt, __VA_ARGS__); return; }
+    SLIME_FMT_IF("bounds", "index %llu >= len %llu", u64a, u64b)
+    SLIME_FMT_IF("slice_range", "range start %llu > end %llu", u64a, u64b)
+    SLIME_FMT_IF("add_i32", "%d + %d overflowed i32", s32a, s32b)
+    SLIME_FMT_IF("add_i64", "%lld + %lld overflowed i64", (long long)s64a, (long long)s64b)
+    SLIME_FMT_IF("add_u32", "%u + %u overflowed u32", u32a, u32b)
+    SLIME_FMT_IF("add_u64", "%llu + %llu overflowed u64", u64a, u64b)
+    SLIME_FMT_IF("sub_i32", "%d - %d overflowed i32", s32a, s32b)
+    SLIME_FMT_IF("sub_i64", "%lld - %lld overflowed i64", (long long)s64a, (long long)s64b)
+    SLIME_FMT_IF("sub_u32", "%u - %u overflowed u32", u32a, u32b)
+    SLIME_FMT_IF("sub_u64", "%llu - %llu overflowed u64", u64a, u64b)
+    SLIME_FMT_IF("mul_i32", "%d * %d overflowed i32", s32a, s32b)
+    SLIME_FMT_IF("mul_i64", "%lld * %lld overflowed i64", (long long)s64a, (long long)s64b)
+    SLIME_FMT_IF("mul_u32", "%u * %u overflowed u32", u32a, u32b)
+    SLIME_FMT_IF("mul_u64", "%llu * %llu overflowed u64", u64a, u64b)
+    SLIME_FMT_IF("div0_i32", "%d / 0", s32a)
+    SLIME_FMT_IF("div0_i64", "%lld / 0", (long long)s64a)
+    SLIME_FMT_IF("div0_u32", "%u / 0", u32a)
+    SLIME_FMT_IF("div0_u64", "%llu / 0", u64a)
+    SLIME_FMT_IF("div_ovf_i32", "%d / %d overflowed i32", s32a, s32b)
+    SLIME_FMT_IF("div_ovf_i64", "%lld / %lld overflowed i64", (long long)s64a, (long long)s64b)
+    SLIME_FMT_IF("rem0_i32", "%d %% 0", s32a)
+    SLIME_FMT_IF("rem0_i64", "%lld %% 0", (long long)s64a)
+    SLIME_FMT_IF("rem0_u32", "%u %% 0", u32a)
+    SLIME_FMT_IF("rem0_u64", "%llu %% 0", u64a)
+    SLIME_FMT_IF("rem_ovf_i32", "%d %% %d overflowed i32", s32a, s32b)
+    SLIME_FMT_IF("rem_ovf_i64", "%lld %% %lld overflowed i64", (long long)s64a, (long long)s64b)
+    SLIME_FMT_IF("shl_ovf", "shift left amount %llu >= bit width %llu", u64a, u64b)
+    SLIME_FMT_IF("shr_ovf", "shift right amount %llu >= bit width %llu", u64a, u64b)
+    SLIME_FMT_IF("neg_ovf_i32", "-(%d) overflowed i32", s32a)
+    SLIME_FMT_IF("neg_ovf_i64", "-(%lld) overflowed i64", (long long)s64a)
+    SLIME_FMT_IF("cast_i64", "cast operand %lld out of range", (long long)s64a)
+    SLIME_FMT_IF("cast_u64", "cast operand %llu out of range", u64a)
+    SLIME_FMT_IF("wrong_table", "handle belongs to table %llu, expected table %llu", u64b, u64a)
+    SLIME_FMT_IF("aliased_pair", "aliased mutable pair (table %llu, slot %llu)", u64a, u64b)
+    SLIME_FMT_IF("enum_tag", "invalid enum tag %llu (expected %llu)", u64a, u64b)
+    SLIME_FMT_IF("enum_tag_lt", "invalid enum tag %llu (expected < %llu)", u64a, u64b)
+    SLIME_FMT_IF("alignment", "address 0x%llx is not %llu-byte aligned", u64a, u64b)
+    SLIME_FMT_IF("refine_i64", "refinement failed for value %lld", (long long)s64a)
+    SLIME_FMT_IF("refine_u64", "refinement failed for value %llu", u64a)
+    SLIME_FMT_IF("oom", "out of memory requesting %llu bytes", u64a)
+    SLIME_FMT_IF("call_depth", "call depth %llu exceeded limit %llu", u64a, u64b)
+#undef SLIME_FMT_IF
+    if (strcmp(kind, "cast_f32") == 0 || strcmp(kind, "refine_f32") == 0) {
+        uint32_t bits = u32a;
         float fv = 0.0f;
         memcpy(&fv, &bits, sizeof(fv));
         char fb[SLIME_FLOAT_TEXT_CAP];
         format_float_operand((double)fv, fb, sizeof(fb));
-        if (kind[0] == 'c') snprintf(out, cap, "cast operand %s out of range", fb);
-        else snprintf(out, cap, "refinement failed for value %s", fb);
+        snprintf(out, cap, kind[0] == 'c' ? "cast operand %s out of range" : "refinement failed for value %s", fb);
     } else if (strcmp(kind, "cast_f64") == 0 || strcmp(kind, "refine_f64") == 0) {
         double dv = 0.0;
         memcpy(&dv, &v0, sizeof(dv));
         char fb[SLIME_FLOAT_TEXT_CAP];
         format_float_operand(dv, fb, sizeof(fb));
-        if (kind[0] == 'c') snprintf(out, cap, "cast operand %s out of range", fb);
-        else snprintf(out, cap, "refinement failed for value %s", fb);
+        snprintf(out, cap, kind[0] == 'c' ? "cast operand %s out of range" : "refinement failed for value %s", fb);
     } else if (strcmp(kind, "generation") == 0) {
-        uint32_t tid = (uint32_t)(v0 >> 32), slot = (uint32_t)v0;
-        uint32_t exp = (uint32_t)(v1 >> 32), got = (uint32_t)v1;
-        snprintf(out, cap, "stale handle (table %u, slot %u, got gen %u, expected gen %u)", tid, slot, got, exp);
-    } else if (strcmp(kind, "wrong_table") == 0) {
-        snprintf(out, cap, "handle belongs to table %llu, expected table %llu", (unsigned long long)v1, (unsigned long long)v0);
+        snprintf(out, cap, "stale handle (table %u, slot %u, got gen %u, expected gen %u)",
+                 (uint32_t)(v0 >> 32), (uint32_t)v0, (uint32_t)v1, (uint32_t)(v1 >> 32));
     } else if (strcmp(kind, "gen_exhausted") == 0) {
-        uint32_t tid = (uint32_t)(v0 >> 32), slot = (uint32_t)v0;
-        snprintf(out, cap, "generation exhausted (table %u, slot %u, gen %llu)", tid, slot, (unsigned long long)v1);
-    } else if (strcmp(kind, "aliased_pair") == 0) {
-        snprintf(out, cap, "aliased mutable pair (table %llu, slot %llu)", (unsigned long long)v0, (unsigned long long)v1);
-    } else if (strcmp(kind, "enum_tag") == 0) {
-        snprintf(out, cap, "invalid enum tag %llu (expected %llu)", (unsigned long long)v0, (unsigned long long)v1);
-    } else if (strcmp(kind, "enum_tag_lt") == 0) {
-        snprintf(out, cap, "invalid enum tag %llu (expected < %llu)", (unsigned long long)v0, (unsigned long long)v1);
-    } else if (strcmp(kind, "alignment") == 0) {
-        snprintf(out, cap, "address 0x%llx is not %llu-byte aligned", (unsigned long long)v0, (unsigned long long)v1);
-    } else if (strcmp(kind, "refine_i64") == 0) {
-        snprintf(out, cap, "refinement failed for value %lld", (long long)(int64_t)v0);
-    } else if (strcmp(kind, "refine_u64") == 0) {
-        snprintf(out, cap, "refinement failed for value %llu", (unsigned long long)v0);
-    } else if (strcmp(kind, "oom") == 0) {
-        snprintf(out, cap, "out of memory requesting %llu bytes", (unsigned long long)v0);
+        snprintf(out, cap, "generation exhausted (table %u, slot %u, gen %llu)",
+                 (uint32_t)(v0 >> 32), (uint32_t)v0, u64b);
     } else if (strcmp(kind, "task_failure") == 0) {
-        /* Long names follow TrapCode::as_str in slime-mir. */
         static const char *const names[] = {
             NULL, "IntegerOverflow", "DivideByZero", "OutOfBounds",
             "StaleHandle", "Panic", "AssertFailed", "OutOfMemory", "Unreachable",
@@ -453,13 +418,10 @@ static void format_trap_detail_c(
             "AllocationInNoAlloc", "WorldConstraint"
         };
         if (v0 > 0 && v0 < sizeof names / sizeof names[0]) {
-            snprintf(out, cap, "panic after child task trapped with %s (%llu)",
-                     names[v0], (unsigned long long)v0);
+            snprintf(out, cap, "panic after child task trapped with %s (%llu)", names[v0], u64a);
         } else {
-            snprintf(out, cap, "panic after child task returned status %llu", (unsigned long long)v0);
+            snprintf(out, cap, "panic after child task returned status %llu", u64a);
         }
-    } else if (strcmp(kind, "call_depth") == 0) {
-        snprintf(out, cap, "call depth %llu exceeded limit %llu", (unsigned long long)v0, (unsigned long long)v1);
     } else {
         snprintf(out, cap, "%s", default_trap_message(code));
     }

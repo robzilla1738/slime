@@ -26,6 +26,7 @@ pub mod tape;
 mod table_history;
 pub mod task_orders;
 pub mod vm_trace;
+pub mod weakmem;
 
 pub use codec::{decode_tape_bin, decode_tape_json, encode_tape_bin, encode_tape_json};
 pub use error::ReplayError;

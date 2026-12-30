@@ -99,7 +99,8 @@ pub fn resolve_std_module_with_sources(
 }
 
 fn parse_std_module(file: FileId, module: &StdModule) -> slime_syntax::ParseResult {
-    let mut parsed = slime_syntax::parse_with_edition(file, module.source_no_tests, module.edition);
+    let source = module.source_no_tests();
+    let mut parsed = slime_syntax::parse_with_edition(file, &source, module.edition);
     parsed
         .module
         .items
