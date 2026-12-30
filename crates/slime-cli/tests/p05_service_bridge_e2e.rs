@@ -87,11 +87,19 @@ fn run_ok(cmd: &mut Command, label: &str) -> String {
 
 fn nightly_rustdoc() -> Option<String> {
     if let Ok(p) = std::env::var("RUSTDOC_NIGHTLY") {
-        return Some(p);
+        if PathBuf::from(&p).is_file() {
+            return Some(p);
+        }
     }
-    let home = std::env::var_os("HOME")?;
-    let cand = PathBuf::from(home).join(".rustup/toolchains/nightly-aarch64-apple-darwin/bin/rustdoc");
-    cand.is_file().then(|| cand.to_string_lossy().into_owned())
+    let out = Command::new("rustup")
+        .args(["which", "--toolchain", "nightly", "rustdoc"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    PathBuf::from(&p).is_file().then_some(p)
 }
 
 #[test]
@@ -694,19 +702,19 @@ int main(void) {
         bound.slime_lib
     );
 
-    // Also prove Slime itself (`trusted = true`, `links = [...]`, `extern "c"`) calls the compiled Rust shim!
+    // Also prove Slime itself (`trusted = true`, `links = [...]`, `extern "c"`) calls the
+    // generated `bound.slime_lib` bindings directly: Counter::new -> get -> next -> next_batch -> drop,
+    // plus hash_bytes / checked_div_or_panic / panic containment!
     let slime_pkg_dir = tmp.0.join("slime_caller");
     fs::create_dir_all(&slime_pkg_dir).expect("mkdir slime_caller");
     fs::write(
         slime_pkg_dir.join("slime.toml"),
-        "[package]\nname = \"slime_caller\"\nversion = \"0.1.0\"\nedition = \"0.5\"\ntrusted = true\nlinks = [\"math_dep_slime_shim\"]\n[lib]\npath = \"lib.slime\"\n",
+        &bound.slime_toml,
     )
     .expect("write slime.toml");
-    fs::write(
-        slime_pkg_dir.join("lib.slime"),
-        "extern \"c\" fn slime_math_dep_abi_version() -> u32\n\
-         extern \"c\" fn slime_math_dep_checked_div_or_panic(a: i32, b: i32, out: MutPtr<i32>) -> i32\n\
-         pub fn main() -> i32 {\n\
+    let mut caller_src = bound.slime_lib.clone();
+    caller_src.push_str(
+        "\npub fn main() -> i32 {\n\
              let ver = slime_math_dep_abi_version()\n\
              if ver == 0u32 { return 1 }\n\
              let mut q: i32 = 0\n\
@@ -714,10 +722,22 @@ int main(void) {
              if st != 0 || q != 7 { return 2 }\n\
              let pst = slime_math_dep_checked_div_or_panic(42, 0, mut q)\n\
              if pst != 16 { return 3 }\n\
+             let mut cst: i32 = -1\n\
+             let c = slime_math_dep_counter_new(10i64, mut cst)\n\
+             if cst != 0 { return 4 }\n\
+             let mut got: i64 = 0\n\
+             if slime_math_dep_counter_get(c, mut got) != 0 || got != 10i64 { return 5 }\n\
+             if slime_math_dep_counter_next(c, mut got) != 1 || got != 10i64 { return 6 }\n\
+             let mut buf: [i64; 3] = [0i64, 0i64, 0i64]\n\
+             let n = slime_math_dep_counter_next_batch(c, mut buf, 3usize)\n\
+             if n != 3usize || buf[0] != 11i64 || buf[1] != 12i64 || buf[2] != 13i64 { return 7 }\n\
+             slime_math_dep_counter_drop(c)\n\
              0\n\
          }\n",
-    )
-    .expect("write lib.slime");
+    );
+    // Note: abi_version isn't declared in lib.slime (it's preamble metadata), so declare it here.
+    caller_src = format!("extern \"c\" fn slime_math_dep_abi_version() -> u32\n{caller_src}");
+    fs::write(slime_pkg_dir.join("lib.slime"), &caller_src).expect("write lib.slime");
     let slime_out_dir = tmp.0.join("slime_caller_out");
     let build_out = Command::new(slime_bin())
         .env("DYLD_LIBRARY_PATH", &shim_dir)
@@ -735,16 +755,121 @@ int main(void) {
         String::from_utf8_lossy(&build_out.stdout),
         String::from_utf8_lossy(&build_out.stderr)
     );
-    let exec = Command::new(slime_out_dir.join("slime_caller"))
+    let exec = Command::new(slime_out_dir.join("math_dep"))
         .env("DYLD_LIBRARY_PATH", &shim_dir)
         .env("LD_LIBRARY_PATH", &shim_dir)
         .output()
-        .expect("run slime_caller");
+        .expect("run slime_caller (math_dep)");
     assert!(
         exec.status.success(),
         "slime_caller exited {}:\n{}\n{}",
         exec.status,
         String::from_utf8_lossy(&exec.stdout),
         String::from_utf8_lossy(&exec.stderr)
+    );
+}
+
+#[test]
+fn slime_bind_rust_cli_generates_checkable_package_and_honest_report() {
+    let Some(rustdoc) = nightly_rustdoc() else {
+        eprintln!("SKIP: nightly rustdoc not installed");
+        return;
+    };
+    let tmp = TmpDir::new("cli_bind_rust");
+    let crate_dir = tmp.0.join("cli_dep");
+    let out_dir = tmp.0.join("bound_pkg");
+    let doc_dir = tmp.0.join("doc");
+    fs::create_dir_all(crate_dir.join("src")).expect("mkdir crate");
+    fs::create_dir_all(&doc_dir).expect("mkdir doc");
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"cli_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    fs::write(
+        crate_dir.join("src/lib.rs"),
+        "pub fn double(x: i32) -> i32 { x * 2 }\npub const FLAG: u32 = 1;\npub trait T {}\n",
+    )
+    .expect("write lib.rs");
+    run_ok(
+        Command::new(&rustdoc)
+            .args(["--edition=2021", "--crate-type=lib", "--crate-name=cli_dep"])
+            .arg(crate_dir.join("src/lib.rs"))
+            .args(["-Z", "unstable-options", "--output-format", "json", "-o"])
+            .arg(&doc_dir),
+        "rustdoc cli_dep",
+    );
+    let out = run_ok(
+        Command::new(slime_bin())
+            .args(["bind", "--rust"])
+            .arg(doc_dir.join("cli_dep.json"))
+            .args(["--out"])
+            .arg(&out_dir)
+            .args(["--json"]),
+        "slime bind --rust json",
+    );
+    assert!(out.contains("\"mode\":\"rust\""), "{out}");
+    assert!(out.contains("\"wrapped_functions\":1"), "{out}");
+    assert!(out.contains("\"wrapped_traits\":0"), "{out}");
+    assert!(out_dir.join("slime.toml").is_file());
+    assert!(out_dir.join("lib.slime").is_file());
+    assert!(out_dir.join("audit.json").is_file());
+    assert!(out_dir.join("report.json").is_file());
+    assert!(out_dir.join("shim/Cargo.toml").is_file());
+    assert!(out_dir.join("shim/src/lib.rs").is_file());
+    run_ok(
+        Command::new(slime_bin()).args(["check"]).arg(&out_dir),
+        "slime check bound output",
+    );
+
+    // Defect #6: --no-default-features must be forwarded to cargo +nightly rustdoc,
+    // and dep discovery warnings must prevent wrapped_complete status.
+    let nf_crate = tmp.0.join("nf_crate");
+    let nf_out = tmp.0.join("nf_bound");
+    let bad_dep = tmp.0.join("bad_dep");
+    fs::create_dir_all(nf_crate.join("src")).expect("mkdir nf_crate");
+    fs::create_dir_all(bad_dep.join("src")).expect("mkdir bad_dep");
+    fs::write(
+        bad_dep.join("Cargo.toml"),
+        "[package]\nname = \"bad_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write bad_dep Cargo.toml");
+    fs::write(
+        bad_dep.join("src/lib.rs"),
+        "#[cfg(doc)]\ncompile_error!(\"doc boom\");\npub struct Ext;\n",
+    )
+    .expect("write bad_dep lib.rs");
+    fs::write(
+        nf_crate.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"nf_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\ndefault = [\"bad\"]\nbad = []\n\n[dependencies]\nbad_dep = {{ path = \"{}\" }}\n",
+            bad_dep.display().to_string().replace('\\', "/")
+        ),
+    )
+    .expect("write nf_crate Cargo.toml");
+    fs::write(
+        nf_crate.join("src/lib.rs"),
+        "#[cfg(feature = \"bad\")]\ncompile_error!(\"default feature enabled!\");\npub use bad_dep::Ext;\npub fn add1(x: i32) -> i32 { x + 1 }\n",
+    )
+    .expect("write nf_crate lib.rs");
+    let nf_json = run_ok(
+        Command::new(slime_bin())
+            .args(["bind", "--rust"])
+            .arg(&nf_crate)
+            .args(["--no-default-features", "--out"])
+            .arg(&nf_out)
+            .args(["--json"]),
+        "slime bind --rust --no-default-features",
+    );
+    assert!(nf_json.contains("\"wrapped_functions\":1"), "{nf_json}");
+    assert!(nf_json.contains("\"dep_warnings\":1"), "{nf_json}");
+    assert!(nf_json.contains("\"status\":\"wrapped_with_diagnostics\""), "{nf_json}");
+    let nf_report = fs::read_to_string(nf_out.join("report.json")).expect("read nf report.json");
+    assert!(nf_report.contains("\"<dep_discovery>\""), "{nf_report}");
+    assert!(nf_report.contains("\"status\": \"wrapped_with_diagnostics\""), "{nf_report}");
+    assert!(
+        fs::read_to_string(nf_out.join("shim/Cargo.toml"))
+            .expect("read shim Cargo.toml")
+            .contains("default-features = false")
     );
 }
