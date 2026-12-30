@@ -538,6 +538,65 @@ flagged candidate dispatch.release_build_ms (+15.6%/+19.3%), shop.release_build_
 still missed the frozen 2% check caps: dispatch.check_ms 15.34 -> 16.525 ms (+7.7%) and
 shop.check_ms 21.01 -> 24.9 ms (+18.5%); the 15% working guard passed on that run.
 
+Qualification attempt run [52660383344](https://github.com/robzilla1738/slime/actions/runs/52660383344)
+on accepted merge `277f87ad` passed Windows MSVC, desktop packaging and the Windows
+clean-machine install, cross-targets and the CI self-checks, but Linux failed in
+`tools/dist/package_toolchain.sh --verify-preview`: `bench/v03/w7/public-pin.json` still
+pinned the pre-`80fb946e` importer source (actual source lines 2707 vs pinned 2699)
+after that accepted order gave `apps/slime_importer/src/main.slime` its missing main.
+The preview step exited before `node tools/build_showcase.mjs` wrote
+`target/showcase/sizes.json`, so step 17 failed on the missing file as well. `831bd575`
+recomputes the public pin from the current sources; only the importer main's hashes and
+line count changed. The later macOS jobs from this invalid attempt were cancelled once
+Linux failed.
+
+Qualification attempt run [52661661357](https://github.com/robzilla1738/slime/actions/runs/52661661357)
+on `277f87ad` failed `qualify-linux.yml` twice: (a) `bench/v008/ci/test_audit.py`
+expected the old four-job workflow digest and provider inventory; `b0c0d283` pins the
+current reviewed `ci.yml` digest
+`0db855475d4f69d881931ccd4254986db6615e73ac069ad8b43137098d23c267` and lists the five
+reviewed non-shadow v0.1.0 jobs (`cross-targets`, `desktop-package`,
+`windows-installer-verify`, `ci-self-check`, `promotion`) in `NON_SHADOW_JOBS`; the
+digest still binds every workflow byte and any other job id is rejected.
+(b) `record_matrix.py` failed with `service=w5 arm=c4-p2-record unclosed HTTP
+connection`: recording events could remain staged in the old worker thread's TLS
+buffer when a fiber yielded and resumed on another worker, so a `ResponseSent` event
+(monotonic_ns 47546157137571) was appended after `HandleClose` events for the same
+connection (monotonic_ns 47546159162343) and the archive closed with
+`incomplete_reason: ambiguous_response_framing` and `dropped_events: 1`. `d442c898`
+flushed the recording TLS buffer in `st_fiber_yield`, but reviewer cedar returned the
+candidate because `slime_task_wait_fd`, `slime_task_wait_fds` and
+`st_fiber_trampoline` still switched from a fiber to its worker with raw
+`st_fiber_swap`/`SwitchToFiber` without flushing, and the flush macro was disabled on
+Windows recording builds. `44d86dee` flushes before every fiber-to-worker swap
+(including the Windows trampoline) and enables the flush on Windows; the macro
+remains a no-op in non-recording builds. Reviewer cedar's independent static test
+`tools/tests/r19_cedar_fiber_recording_flush.test.mjs` failed on the returned
+candidate on those three bypassing swaps and passes on `44d86dee`. In the Linux
+preflight container on `44d86dee`, a clean release build and five-pair
+`record_perf.py` ladder runs for both W5 and Shop produced 20 record archives each
+across clients 1/4/16/32, all complete with zero dropped events or bytes and no
+incomplete reason; both runs exit only on the legacy statistical budget line
+because the release gate uses 30 pairs.
+
+```sh
+python3 -B bench/v008/ci/test_audit.py
+node bench/v03/w7/test_public.mjs
+# Reviewer test copied into tools/tests for the check:
+node --test tools/tests/cedar_fiber_check.tmp.test.mjs
+# Linux preflight container, 44d86dee:
+cargo build --release --locked --offline -p slime-cli --bin slime
+target/release/slime build apps/order_service/slime_native/src/main.slime --backend native --release -o target/fix2/w5-default
+target/release/slime build apps/order_service/slime_native/src/main.slime --backend native --release --record-runtime -o target/fix2/w5-record
+target/release/slime build apps/slime_shop/server/main.slime --backend native --release -o target/fix2/shop-default
+target/release/slime build apps/slime_shop/server/main.slime --backend native --release --record-runtime -o target/fix2/shop-record
+python3 -B bench/v008/cases/record_perf.py --service w5 --client c --default target/fix2/w5-default/main --record target/fix2/w5-record/main --out target/fix2/w5 --pairs 5
+python3 -B bench/v008/cases/record_perf.py --service shop --client c --default target/fix2/shop-default/main --record target/fix2/shop-record/main --out target/fix2/shop --pairs 5
+```
+
+Observed: `test_audit.py` 8/8 OK; `test_public.mjs` 3/3 passed; the reviewer
+static test passed; the Linux five-pair runs completed every arm and audited all 20
+W5 and 20 Shop record archives as complete with zero drops.
 
 Remaining pre-merge facts and risks:
 
