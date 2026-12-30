@@ -15,6 +15,18 @@ use crate::{graph::collect_imports, mangle_sym, ImportDecl, PackageGraph, Resolv
 
 type Names = BTreeMap<String, String>;
 
+struct ParsedStd {
+    file_id: FileId,
+    span: Span,
+    items: Vec<Item>,
+}
+
+#[derive(Default)]
+struct StdRequest {
+    all: bool,
+    seeds: BTreeSet<String>,
+}
+
 pub(crate) struct LinkedSource {
     pub module: Module,
     pub source_roots: HashMap<FileId, std::path::PathBuf>,
@@ -36,7 +48,9 @@ struct Resolver {
     exports: BTreeMap<String, Names>,
     private: BTreeMap<String, BTreeSet<String>>,
     std_exports: BTreeMap<String, Names>,
-    std_files: BTreeSet<FileId>,
+    std_parsed: BTreeMap<String, ParsedStd>,
+    std_requests: BTreeMap<String, StdRequest>,
+    cur_std_files: BTreeSet<FileId>,
 }
 
 impl LinkedSource {
@@ -59,8 +73,9 @@ impl LinkedSource {
             let root = *name == graph.root_name;
             let start = linker.items.len();
             let (parsed, exports) = linker.resolve_unit(pkg, root, sources);
-            let pkg_files: BTreeSet<FileId> =
+            let mut pkg_files: BTreeSet<FileId> =
                 linker.items[start..].iter().map(|item| item.span.file).collect();
+            pkg_files.extend(std::mem::take(&mut linker.cur_std_files));
             if root {
                 module.span = parsed.span;
                 module.inner_docs = parsed.inner_docs;
@@ -81,7 +96,77 @@ impl LinkedSource {
         for (name, exports) in linker.exports {
             graph.packages.get_mut(&name).expect("resolved package").public_symbols = exports;
         }
-        dependency_files.extend(linker.std_files);
+        // Converge method calls across user packages and requested std modules,
+        // then prune and mangle surviving std declarations once per module.
+        let mut referenced_methods = BTreeSet::new();
+        for item in &linker.items {
+            slime_hir::collect_method_names_in_item(item, &mut referenced_methods);
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (std_name, req) in &linker.std_requests {
+                let Some(parsed) = linker.std_parsed.get(std_name) else {
+                    continue;
+                };
+                let required_helpers: BTreeSet<String> =
+                    slime_hir::required_std_helpers(std_name, &referenced_methods)
+                        .iter()
+                        .map(|&name| name.to_owned())
+                        .collect();
+                let filter = if req.all {
+                    slime_hir::StdItemFilter::All
+                } else {
+                    slime_hir::StdItemFilter::Reachable {
+                        seeds: &req.seeds,
+                        referenced_methods: &referenced_methods,
+                        required_helpers: &required_helpers,
+                    }
+                };
+                for method in slime_hir::std_reachable_methods(&parsed.items, filter) {
+                    if referenced_methods.insert(method) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let mut active_std_files = BTreeSet::new();
+        for (std_name, req) in std::mem::take(&mut linker.std_requests) {
+            let Some(parsed) = linker.std_parsed.remove(&std_name) else {
+                continue;
+            };
+            let required_helpers: BTreeSet<String> =
+                slime_hir::required_std_helpers(&std_name, &referenced_methods)
+                    .iter()
+                    .map(|&name| name.to_owned())
+                    .collect();
+            let filter = if req.all {
+                slime_hir::StdItemFilter::All
+            } else {
+                slime_hir::StdItemFilter::Reachable {
+                    seeds: &req.seeds,
+                    referenced_methods: &referenced_methods,
+                    required_helpers: &required_helpers,
+                }
+            };
+            let (pruned, _) = slime_hir::prune_std_items(parsed.items, filter);
+            if pruned.is_empty() {
+                continue;
+            }
+            active_std_files.insert(parsed.file_id);
+            let mut kept_names = Names::new();
+            for mut std_item in pruned {
+                if let Some(ident) = declaration(&mut std_item) {
+                    let orig = ident.name.clone();
+                    let mangled = mangle_sym(&format!("std.{std_name}"), &orig);
+                    ident.name = mangled.clone();
+                    kept_names.insert(orig, mangled);
+                }
+                linker.items.push(std_item);
+            }
+            linker.scopes.insert(parsed.span, kept_names);
+        }
+        dependency_files.extend(active_std_files);
         module.items = linker.items;
         // Retain a human-readable listing for API consumers. It is never
         // reparsed, and plays no part in resolution or source locations.
@@ -520,7 +605,6 @@ impl Unit<'_> {
                     );
                 };
                 let std_id = parsed.module.span.file;
-                self.linker.std_files.insert(std_id);
                 self.linker.scopes.mark_std_file(std_id);
                 if parsed.diagnostics.has_errors() {
                     self.linker.diagnostics.extend(parsed.diagnostics.into_vec());
@@ -528,23 +612,36 @@ impl Unit<'_> {
                 }
                 self.linker.source_editions.insert(std_id, parsed.module.edition);
                 let std_span = parsed.module.span;
-                let mut all_names = Names::new();
+                let mut items = parsed.module.items;
                 let mut exports = Names::new();
-                for mut std_item in parsed.module.items {
+                for std_item in &mut items {
                     let is_pub = std_item.vis.is_pub();
-                    if let Some(ident) = declaration(&mut std_item) {
+                    if let Some(ident) = declaration(std_item) {
                         let orig = ident.name.clone();
-                        let mangled = mangle_sym(&format!("std.{std_name}"), &orig);
-                        ident.name = mangled.clone();
-                        all_names.insert(orig.clone(), mangled.clone());
                         if is_pub {
+                            let mangled = mangle_sym(&format!("std.{std_name}"), &orig);
                             exports.insert(orig, mangled);
                         }
                     }
-                    self.linker.items.push(std_item);
                 }
-                self.linker.scopes.insert(std_span, all_names);
+                self.linker.std_parsed.insert(
+                    std_name.clone(),
+                    ParsedStd {
+                        file_id: std_id,
+                        span: std_span,
+                        items,
+                    },
+                );
                 self.linker.std_exports.insert(std_name.clone(), exports);
+            }
+            if let Some(parsed) = self.linker.std_parsed.get(std_name) {
+                self.linker.cur_std_files.insert(parsed.file_id);
+            }
+            let req = self.linker.std_requests.entry(std_name.clone()).or_default();
+            if imp.item == "*" {
+                req.all = true;
+            } else if self.linker.std_exports[std_name].contains_key(&imp.item) {
+                req.seeds.insert(imp.item.clone());
             }
             (&self.linker.std_exports[std_name], String::new())
         } else {

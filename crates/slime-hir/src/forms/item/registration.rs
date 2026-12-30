@@ -3,6 +3,30 @@
 use crate::forms::prelude::*;
 use super::apply_where_clause;
 
+struct ParsedStd {
+    parsed: slime_syntax::ParseResult,
+    exports: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct StdRequest {
+    all: bool,
+    seeds: BTreeSet<String>,
+}
+
+enum PendingStdBinding {
+    Glob {
+        module: String,
+        span: Span,
+    },
+    Item {
+        module: String,
+        item: String,
+        alias: String,
+        span: Span,
+    },
+}
+
 impl<'a> LowerCtx<'a> {
     // -------------------------------------------------------------------------
     // Pass 1: Register all top-level definitions and variants
@@ -194,43 +218,13 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(crate) fn load_std_module_into(
+    fn lower_pruned_std_module(
         &mut self,
         mod_name: &str,
-        span: Span,
         width: PointerWidth,
-        missing_diag: bool,
-        loaded: &mut HashMap<String, Option<HashMap<String, DefId>>>,
-        pending_methods: &mut Vec<String>,
-    ) -> Option<HashMap<String, DefId>> {
-        if let Some(cached) = loaded.get(mod_name) {
-            return cached.clone();
-        }
+        parsed: slime_syntax::ParseResult,
+    ) -> HashMap<String, DefId> {
         let empty_scopes = crate::ModuleScopes::default();
-        let Some(parsed) = crate::std_imports::resolve_std_module(mod_name, span.file) else {
-            if missing_diag {
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "cannot find standard library module `std.{mod_name}`"
-                    ))
-                    .with_code("E0211")
-                    .with_primary(span, "unknown stdlib module"),
-                );
-            }
-            loaded.insert(mod_name.to_owned(), None);
-            return None;
-        };
-        if parsed.diagnostics.has_errors() {
-            self.diagnostics.extend(parsed.diagnostics.into_vec());
-            loaded.insert(mod_name.to_owned(), None);
-            return None;
-        }
-        let mut transitive_methods = BTreeSet::new();
-        for item in &parsed.module.items {
-            collect_method_names_in_item(item, &mut transitive_methods);
-        }
-        pending_methods.extend(transitive_methods);
-
         let def_start = self.defs.len();
         let mut std_ctx = LowerCtx::new(self.module_id, &parsed.module, width, &empty_scopes);
         std_ctx.defs = std::mem::take(&mut self.defs);
@@ -321,96 +315,220 @@ impl<'a> LowerCtx<'a> {
         self.has_shader_operations |= std_ctx.has_shader_operations;
         self.has_secrets |= std_ctx.has_secrets;
         self.diagnostics.extend(std_ctx.diagnostics.into_vec());
-        loaded.insert(mod_name.to_owned(), Some(exports.clone()));
-        Some(exports)
+        exports
+    }
+
+    fn parse_std_cached(
+        &mut self,
+        mod_name: &str,
+        span: Span,
+        missing_diag: bool,
+        parsed_std: &mut std::collections::BTreeMap<String, Option<ParsedStd>>,
+    ) -> bool {
+        if let Some(entry) = parsed_std.get(mod_name) {
+            return entry.is_some();
+        }
+        let Some(parsed) = crate::std_imports::resolve_std_module(mod_name, span.file) else {
+            if missing_diag {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "cannot find standard library module `std.{mod_name}`"
+                    ))
+                    .with_code("E0211")
+                    .with_primary(span, "unknown stdlib module"),
+                );
+            }
+            parsed_std.insert(mod_name.to_owned(), None);
+            return false;
+        };
+        if parsed.diagnostics.has_errors() {
+            self.diagnostics.extend(parsed.diagnostics.into_vec());
+            parsed_std.insert(mod_name.to_owned(), None);
+            return false;
+        }
+        let exports = crate::std_imports::collect_pub_exports(&parsed.module.items);
+        parsed_std.insert(mod_name.to_owned(), Some(ParsedStd { parsed, exports }));
+        true
     }
 
     pub(crate) fn resolve_pending_std_uses(&mut self, module: &Module, width: PointerWidth) {
         let pending = std::mem::take(&mut self.pending_std_uses);
-        let mut loaded: HashMap<String, Option<HashMap<String, DefId>>> = HashMap::new();
-        let mut method_set = BTreeSet::new();
-        for item in &module.items {
-            collect_method_names_in_item(item, &mut method_set);
-        }
-        let mut pending_methods: Vec<String> = method_set.into_iter().collect();
+        let mut parsed_std: std::collections::BTreeMap<String, Option<ParsedStd>> =
+            std::collections::BTreeMap::new();
+        let mut requests: std::collections::BTreeMap<String, StdRequest> =
+            std::collections::BTreeMap::new();
+        let mut pending_bindings: Vec<PendingStdBinding> = Vec::new();
 
+        // Phase 1: parse explicit `use std.<m>...` once and validate against
+        // unpruned public exports so missing/private diagnostics remain exact.
         for (target, span) in pending {
             let mod_name = match &target {
                 crate::std_imports::StdUseTarget::Glob { module }
                 | crate::std_imports::StdUseTarget::Items { module, .. } => module.clone(),
             };
-            let Some(exports) = self.load_std_module_into(
-                &mod_name,
-                span,
-                width,
-                true,
-                &mut loaded,
-                &mut pending_methods,
-            ) else {
+            if !self.parse_std_cached(&mod_name, span, true, &mut parsed_std) {
+                continue;
+            }
+            let Some(Some(entry)) = parsed_std.get(&mod_name) else {
                 continue;
             };
+            let req = requests.entry(mod_name.clone()).or_default();
             match target {
                 crate::std_imports::StdUseTarget::Glob { .. } => {
-                    let mut names: Vec<_> = exports.iter().collect();
-                    names.sort_by_key(|(name, _)| *name);
-                    for (name, &def_id) in names {
-                        self.register_std_binding(name, def_id, span);
-                    }
+                    req.all = true;
+                    pending_bindings.push(PendingStdBinding::Glob {
+                        module: mod_name,
+                        span,
+                    });
                 }
                 crate::std_imports::StdUseTarget::Items { entries, .. } => {
                     for (item, alias) in entries {
-                        match exports.get(&item).copied() {
-                            Some(def_id) => self.register_std_binding(&alias, def_id, span),
-                            None => {
-                                self.diagnostics.push(
-                                    Diagnostic::error(format!(
-                                        "module `std.{mod_name}` does not export public item `{item}`"
-                                    ))
-                                    .with_code("E0211")
-                                    .with_primary(span, "item not found or private"),
-                                );
-                            }
+                        if entry.exports.contains(&item) {
+                            req.seeds.insert(item.clone());
+                            pending_bindings.push(PendingStdBinding::Item {
+                                module: mod_name.clone(),
+                                item,
+                                alias,
+                                span,
+                            });
+                        } else {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "module `std.{mod_name}` does not export public item `{item}`"
+                                ))
+                                .with_code("E0211")
+                                .with_primary(span, "item not found or private"),
+                            );
                         }
                     }
                 }
             }
         }
 
+        // Phase 2: converge implicit std modules, helper intrinsics, and
+        // transitive method calls across all requested modules before lowering.
         let file = module
             .items
             .first()
             .map(|i| i.span.file)
             .unwrap_or(slime_diagnostics::FileId(0));
-        let mut seen_methods = std::collections::HashSet::new();
-        while let Some(method) = pending_methods.pop() {
-            if !seen_methods.insert(method.clone()) {
+        let implicit_span = Span::new(file, 0, 0);
+        let mut referenced_methods = BTreeSet::new();
+        for item in &module.items {
+            collect_method_names_in_item(item, &mut referenced_methods);
+        }
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let methods_snapshot: Vec<String> = referenced_methods.iter().cloned().collect();
+            for method in methods_snapshot {
+                // A standalone standard module supplies its own inherent impls.
+                // Intrinsics also call private free functions during MIR lowering.
+                // Resolve their transitive contract dependencies in either mode.
+                let modules = if self.std_module.is_some() {
+                    slime_diagnostics::builtins::std_helper_modules_for_method(&method)
+                } else {
+                    slime_diagnostics::builtins::std_modules_for_method(&method)
+                };
+                for &mod_name in modules {
+                    // Package imports and the currently compiled embedded source
+                    // are already present. Never import their inherent impls twice.
+                    if self.std_module == Some(mod_name)
+                        || crate::std_imports::embedded_file_id(mod_name)
+                            .is_some_and(|id| self.names.is_std_file(id))
+                    {
+                        continue;
+                    }
+                    if self.parse_std_cached(mod_name, implicit_span, false, &mut parsed_std)
+                        && !requests.contains_key(mod_name)
+                    {
+                        requests.insert(mod_name.to_owned(), StdRequest::default());
+                        changed = true;
+                    }
+                }
+            }
+            for (mod_name, req) in &requests {
+                let Some(Some(entry)) = parsed_std.get(mod_name) else {
+                    continue;
+                };
+                let required_helpers: BTreeSet<String> =
+                    crate::std_imports::required_std_helpers(mod_name, &referenced_methods)
+                        .iter()
+                        .map(|&name| name.to_owned())
+                        .collect();
+                let filter = if req.all {
+                    crate::std_imports::StdItemFilter::All
+                } else {
+                    crate::std_imports::StdItemFilter::Reachable {
+                        seeds: &req.seeds,
+                        referenced_methods: &referenced_methods,
+                        required_helpers: &required_helpers,
+                    }
+                };
+                for m in crate::std_imports::std_reachable_methods(&entry.parsed.module.items, filter)
+                {
+                    if referenced_methods.insert(m) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Phase 3: prune and lower each requested std module at most once in
+        // deterministic module order, then apply explicit bindings in source order.
+        let mut lowered_exports: std::collections::BTreeMap<String, HashMap<String, DefId>> =
+            std::collections::BTreeMap::new();
+        for (mod_name, req) in requests {
+            let Some(Some(mut entry)) = parsed_std.remove(&mod_name) else {
+                continue;
+            };
+            let required_helpers: BTreeSet<String> =
+                crate::std_imports::required_std_helpers(&mod_name, &referenced_methods)
+                    .iter()
+                    .map(|&name| name.to_owned())
+                    .collect();
+            let filter = if req.all {
+                crate::std_imports::StdItemFilter::All
+            } else {
+                crate::std_imports::StdItemFilter::Reachable {
+                    seeds: &req.seeds,
+                    referenced_methods: &referenced_methods,
+                    required_helpers: &required_helpers,
+                }
+            };
+            let (pruned, _) =
+                crate::std_imports::prune_std_items(entry.parsed.module.items, filter);
+            if pruned.is_empty() {
                 continue;
             }
-            // A standalone standard module supplies its own inherent impls.
-            // Intrinsics also call private free functions during MIR lowering.
-            // Resolve their transitive contract dependencies in either mode.
-            let modules = if self.std_module.is_some() {
-                slime_diagnostics::builtins::std_helper_modules_for_method(&method)
-            } else {
-                slime_diagnostics::builtins::std_modules_for_method(&method)
-            };
-            for &mod_name in modules {
-                // Package imports and the currently compiled embedded source
-                // are already present. Never import their inherent impls twice.
-                if self.std_module == Some(mod_name)
-                    || crate::std_imports::embedded_file_id(mod_name)
-                        .is_some_and(|id| self.names.is_std_file(id))
-                {
-                    continue;
+            entry.parsed.module.items = pruned;
+            let exports = self.lower_pruned_std_module(&mod_name, width, entry.parsed);
+            lowered_exports.insert(mod_name, exports);
+        }
+
+        for binding in pending_bindings {
+            match binding {
+                PendingStdBinding::Glob { module, span } => {
+                    let Some(exports) = lowered_exports.get(&module) else {
+                        continue;
+                    };
+                    let mut names: Vec<_> = exports.iter().collect();
+                    names.sort_by_key(|(name, _)| *name);
+                    for (name, &def_id) in names {
+                        self.register_std_binding(name, def_id, span);
+                    }
                 }
-                let _ = self.load_std_module_into(
-                    mod_name,
-                    Span::new(file, 0, 0),
-                    width,
-                    false,
-                    &mut loaded,
-                    &mut pending_methods,
-                );
+                PendingStdBinding::Item {
+                    module,
+                    item,
+                    alias,
+                    span,
+                } => {
+                    if let Some(&def_id) = lowered_exports.get(&module).and_then(|e| e.get(&item)) {
+                        self.register_std_binding(&alias, def_id, span);
+                    }
+                }
             }
         }
     }
