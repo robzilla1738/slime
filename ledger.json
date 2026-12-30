@@ -506,16 +506,6 @@
   }
  },
  "active": {
-  "D04": {
-   "agent": "d04-builder",
-   "branch": "v0.1.0/work/D04-text-done-right-in-every-language",
-   "since": "2026-12-30T12:56:01Z",
-   "until": "2026-12-31T00:56:01Z",
-   "writes": [
-    "std/text",
-    "std/utf8.slime"
-   ]
-  },
   "D05": {
    "agent": "d05-builder",
    "branch": "v0.1.0/work/D05-safe-cryptography-by-default",
@@ -831,5 +821,18 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "D04": {
+   "agent": "d04-builder",
+   "branch": "v0.1.0/work/D04-text-done-right-in-every-language",
+   "commit": "83673107cc82afdc065f38d878a128f87abbfc30",
+   "evidence": "docs/v0.1.0/evidence/orders/D04/README.md",
+   "since": "2026-12-30T12:56:01Z",
+   "submitted": "2026-12-30T13:46:56Z",
+   "writes": [
+    "std/text",
+    "std/utf8.slime"
+   ]
+  }
+ }
 }
