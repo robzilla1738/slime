@@ -3370,6 +3370,20 @@ doc = "Sorts Copy elements in place using a comparator."
 
 [[builtins]]
 receiver = "Vec"
+method = "sort_by_key"
+std_mod = "collections"
+std_helper = true
+kind = "method"
+signature = "Vec<T>.sort_by_key(mut self, key: Fn(T) -> K)"
+params = ["Fn(T)->K"]
+returns = "Unit"
+mutates = true
+example = "let mut v: Vec<i32> = Vec.new()\nv.push(3)\nv.push(1)\nv.sort_by_key(|a| a)\nassert v[0] == 1"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Stably sorts elements in place using an orderable key closure."
+
+[[builtins]]
+receiver = "Vec"
 method = "clone"
 kind = "method"
 signature = "Vec<T>.clone(self) -> Vec<T>"
@@ -4393,6 +4407,20 @@ mutates = true
 example = "let mut a = [3, 1, 2]\na.sort_by(|x, y| x < y)\nassert a[0] == 1"
 targets = ["vm", "jit", "native", "wasm"]
 doc = "Sorts Copy elements in place."
+
+[[builtins]]
+receivers = ["Array", "Slice"]
+method = "sort_by_key"
+std_mod = "collections"
+std_helper = true
+kind = "method"
+signature = "{R}.sort_by_key(mut self, key: Fn(T) -> K)"
+params = ["Fn(T)->K"]
+returns = "Unit"
+mutates = true
+example = "let mut a = [3, 1, 2]\na.sort_by_key(|x| x)\nassert a[0] == 1"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Stably sorts elements in place using an orderable key closure."
 
 [[builtins]]
 receivers = ["Array", "Slice"]

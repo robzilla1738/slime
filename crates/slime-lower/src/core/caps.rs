@@ -24,7 +24,7 @@ pub(crate) fn collect_provided_caps_expr(expr: &HirExpr, caps: &mut CapabilitySe
             }
             collect_provided_caps_block(body, caps);
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => collect_provided_caps_block(b, caps),
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => collect_provided_caps_block(b, caps),
         HirExprKind::If {
             then_branch,
             else_branch,
@@ -84,11 +84,11 @@ pub(crate) fn expr_uses_host_replay(expr: &HirExpr) -> bool {
         HirExprKind::MethodCall { base, args, .. } => {
             expr_uses_host_replay(base) || args.iter().any(|a| expr_uses_host_replay(&a.value))
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => block_uses_host_replay(b),
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => block_uses_host_replay(b),
         HirExprKind::For { iter, body, .. } => {
             expr_uses_host_replay(iter) || block_uses_host_replay(body)
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             expr_uses_host_replay(cond) || block_uses_host_replay(body)
         }
         HirExprKind::Match { scrutinee, arms } => {

@@ -408,7 +408,7 @@ fn check_call_callback_bounds_expr<'h>(
             }
             check_call_callback_bounds_block(checker, body, env, diags);
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => {
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
             check_call_callback_bounds_block(checker, b, env, diags);
         }
         HirExprKind::If {
@@ -422,7 +422,7 @@ fn check_call_callback_bounds_expr<'h>(
                 check_call_callback_bounds_expr(checker, eb, env, diags);
             }
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             check_call_callback_bounds_expr(checker, cond, env, diags);
             check_call_callback_bounds_block(checker, body, env, diags);
         }
@@ -460,7 +460,8 @@ fn check_call_callback_bounds_expr<'h>(
         | HirExprKind::TypeApply { expr: e, .. }
         | HirExprKind::Closure { body: e, .. }
         | HirExprKind::Return(Some(e))
-        | HirExprKind::Break(Some(e)) => {
+        | HirExprKind::Break { value: Some(e), .. }
+        | HirExprKind::Yield(e) => {
             check_call_callback_bounds_expr(checker, e, env, diags);
         }
         HirExprKind::ComptimeFor { body, .. } => {
@@ -1053,7 +1054,7 @@ impl<'h> WalkCtx<'_, 'h> {
                 self.provided_caps = saved_caps;
                 self.fixed_clock = saved_clock;
             }
-            HirExprKind::Block(b) | HirExprKind::Loop(b) => self.block(b, row),
+            HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => self.block(b, row),
             HirExprKind::If {
                 cond,
                 then_branch,
@@ -1065,7 +1066,7 @@ impl<'h> WalkCtx<'_, 'h> {
                     self.expr(eb, row);
                 }
             }
-            HirExprKind::While { cond, body } => {
+            HirExprKind::While { cond, body, .. } => {
                 self.expr(cond, row);
                 self.block(body, row);
             }
@@ -1096,7 +1097,8 @@ impl<'h> WalkCtx<'_, 'h> {
             | HirExprKind::FieldProject { base: e, .. }
             | HirExprKind::TypeApply { expr: e, .. }
             | HirExprKind::Return(Some(e))
-            | HirExprKind::Break(Some(e)) => self.expr(e, row),
+            | HirExprKind::Break { value: Some(e), .. }
+            | HirExprKind::Yield(e) => self.expr(e, row),
             HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
                 for e in es {
                     self.expr(e, row);

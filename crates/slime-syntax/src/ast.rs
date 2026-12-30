@@ -1058,6 +1058,8 @@ pub enum ExprKind {
     },
     /// `for` loop (`for id, mut p in world.particles { ... }`).
     For {
+        /// Optional loop label (`'outer: for ...`).
+        label: Option<Ident>,
         /// One or more comma-separated loop binders.
         binders: Vec<ForBinder>,
         /// Iterable expression.
@@ -1067,6 +1069,8 @@ pub enum ExprKind {
     },
     /// `while` loop (`while cond { ... }`).
     While {
+        /// Optional loop label (`'outer: while ...`).
+        label: Option<Ident>,
         /// Pattern matched against each condition value in a while-let loop.
         pattern: Option<Box<Pattern>>,
         /// Loop condition.
@@ -1076,16 +1080,28 @@ pub enum ExprKind {
     },
     /// Infinite `loop { ... }`.
     Loop {
+        /// Optional loop label (`'outer: loop ...`).
+        label: Option<Ident>,
         /// Loop body.
         body: Block,
     },
-    /// `break [value]`
+    /// `break ['label] [value]`
     Break {
+        /// Optional target loop label.
+        label: Option<Ident>,
         /// Optional yielded loop value.
         value: Option<Box<Expr>>,
     },
-    /// `continue`
-    Continue,
+    /// `continue ['label]`
+    Continue {
+        /// Optional target loop label.
+        label: Option<Ident>,
+    },
+    /// Proposed generator yield expression (`yield expr`).
+    Yield {
+        /// Value yielded to the caller of `next()`.
+        value: Box<Expr>,
+    },
     /// `return [value]`
     Return {
         /// Optional returned value.

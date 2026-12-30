@@ -29,6 +29,7 @@ impl GpuLowerer<'_> {
             binders,
             iter,
             body,
+            ..
         } = &expr.kind
         else {
             unreachable!()

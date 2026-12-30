@@ -1586,6 +1586,50 @@ fn hash_attrs(h: &mut Hasher, attrs: &ValidatedAttrs) {
     }
 }
 
+fn hash_hir_type_structural(h: &mut Hasher, ty: &HirType) {
+    match &ty.kind {
+        HirTypeKind::Named { name, args, .. } => {
+            h.write_u64(1);
+            h.write_str(name);
+            h.write_u64(args.len() as u64);
+            for a in args {
+                hash_hir_type_structural(h, a);
+            }
+        }
+        HirTypeKind::Tuple(elems) => {
+            h.write_u64(2);
+            h.write_u64(elems.len() as u64);
+            for e in elems {
+                hash_hir_type_structural(h, e);
+            }
+        }
+        HirTypeKind::Array { elem, len } => {
+            h.write_u64(3);
+            hash_hir_type_structural(h, elem);
+            h.write_u64(len.unwrap_or(0) as u64);
+        }
+        HirTypeKind::Slice(elem) => {
+            h.write_u64(4);
+            hash_hir_type_structural(h, elem);
+        }
+        HirTypeKind::Fn { params, ret, needs } => {
+            h.write_u64(5);
+            h.write_u64(params.len() as u64);
+            for (mode, pty) in params {
+                hash_param_mode(h, *mode);
+                hash_hir_type_structural(h, pty);
+            }
+            hash_hir_type_structural(h, ret);
+            h.write_u64(needs.len() as u64);
+            for cap in needs {
+                h.write_str(cap);
+            }
+        }
+        HirTypeKind::Infer => h.write_u64(6),
+        HirTypeKind::Error => h.write_u64(7),
+    }
+}
+
 fn hash_generics(h: &mut Hasher, generics: &[HirGenericParam]) {
     h.write_u64(generics.len() as u64);
     for g in generics {
@@ -1593,6 +1637,11 @@ fn hash_generics(h: &mut Hasher, generics: &[HirGenericParam]) {
         h.write_u64(g.bounds.len() as u64);
         for b in &g.bounds {
             h.write_str(b);
+        }
+        h.write_u64(g.fn_bounds.len() as u64);
+        for (name, sig) in &g.fn_bounds {
+            h.write_str(name);
+            hash_hir_type_structural(h, sig);
         }
     }
 }
@@ -1957,11 +2006,16 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
             }
         }
         HirExprKind::For {
+            label,
             binders,
             iter,
             body,
         } => {
             h.write_u64(20);
+            h.write_bool(label.is_some());
+            if let Some(l) = label {
+                h.write_str(l);
+            }
             h.write_u64(binders.len() as u64);
             for (is_mut, pat) in binders {
                 h.write_bool(*is_mut);
@@ -1970,23 +2024,45 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
             hash_expr(h, hir, iter);
             hash_block(h, hir, body);
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { label, cond, body } => {
             h.write_u64(21);
+            h.write_bool(label.is_some());
+            if let Some(l) = label {
+                h.write_str(l);
+            }
             hash_expr(h, hir, cond);
             hash_block(h, hir, body);
         }
-        HirExprKind::Loop(b) => {
+        HirExprKind::Loop { label, body: b } => {
             h.write_u64(22);
+            h.write_bool(label.is_some());
+            if let Some(l) = label {
+                h.write_str(l);
+            }
             hash_block(h, hir, b);
         }
-        HirExprKind::Break(v) => {
+        HirExprKind::Break { label, value: v } => {
             h.write_u64(23);
+            h.write_bool(label.is_some());
+            if let Some(l) = label {
+                h.write_str(l);
+            }
             h.write_bool(v.is_some());
             if let Some(x) = v {
                 hash_expr(h, hir, x);
             }
         }
-        HirExprKind::Continue => h.write_u64(24),
+        HirExprKind::Continue { label } => {
+            h.write_u64(24);
+            h.write_bool(label.is_some());
+            if let Some(l) = label {
+                h.write_str(l);
+            }
+        }
+        HirExprKind::Yield(v) => {
+            h.write_u64(34);
+            hash_expr(h, hir, v);
+        }
         HirExprKind::Return(v) => {
             h.write_u64(25);
             h.write_bool(v.is_some());

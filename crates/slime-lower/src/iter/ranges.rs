@@ -165,6 +165,7 @@ impl MirLowerCtx<'_> {
     pub(super) fn stored_range_loop(
         &mut self,
         bc: &mut BodyCtx,
+        label: Option<&str>,
         pattern: &HirPattern,
         iter: &HirExpr,
         body: &HirBlock,
@@ -195,7 +196,7 @@ impl MirLowerCtx<'_> {
         bc.cur_block = visit;
         bc.terminated = false;
         self.bind_pattern_mir(bc, Place::local(current), &r.ty, pattern, span);
-        bc.loop_stack.push(LoopFrame::new(exit, step, None));
+        bc.loop_stack.push(LoopFrame::new(label.map(str::to_owned), exit, step, None));
         self.lower_block(bc, body);
         bc.loop_stack.pop();
         if !bc.terminated {

@@ -45,55 +45,7 @@ impl<'a> Parser<'a> {
                 if matches!(s.as_str(), "Fn" | "FnMut" | "FnOnce")
                     && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LParen) =>
             {
-                let kind_name = s.clone();
-                let name_span = self.bump().span;
-                let _ = self.expect(&TokenKind::LParen, " in closure type");
-                self.delim_depth += 1;
-                let mut params = Vec::new();
-                while !self.check(&TokenKind::RParen) && !self.at_eof() {
-                    let p_start = self.cur_span();
-                    let mode = if self.eat(&TokenKind::Mut).is_some() {
-                        ParamMode::Mut
-                    } else if self.eat(&TokenKind::Take).is_some() {
-                        ParamMode::Take
-                    } else {
-                        ParamMode::Read
-                    };
-                    let ty = self.parse_type();
-                    let p_span = p_start.merge(ty.span);
-                    params.push(FnTypeParam { mode, ty, span: p_span });
-                    if self.eat(&TokenKind::Comma).is_none() && !self.check(&TokenKind::RParen) {
-                        self.error_expected("`,` or `)` in closure type");
-                        break;
-                    }
-                }
-                self.delim_depth = self.delim_depth.saturating_sub(1);
-                let rp_span = self
-                    .expect(&TokenKind::RParen, " to close closure type")
-                    .map(|t| t.span)
-                    .unwrap_or_else(|| self.prev_span());
-                let ret = if self.eat(&TokenKind::Arrow).is_some() {
-                    Some(Box::new(self.parse_type()))
-                } else {
-                    None
-                };
-                let end = ret.as_ref().map_or(rp_span, |r| r.span);
-                let span = start.merge(end);
-                let fn_te = TypeExpr {
-                    kind: TypeKind::Fn { params, ret, needs: None },
-                    span,
-                };
-                TypeExpr {
-                    kind: TypeKind::Path(Path {
-                        segments: vec![PathSegment {
-                            ident: Ident::new(kind_name, name_span),
-                            generics: vec![GenericArg::Type(fn_te)],
-                            span,
-                        }],
-                        span,
-                    }),
-                    span,
-                }
+                self.parse_closure_fn_type()
             }
             TokenKind::LParen => {
                 let _ = self.bump();
@@ -157,47 +109,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Fn => {
                 let _ = self.bump();
-                let _ = self.expect(&TokenKind::LParen, " in `fn` type");
-                self.delim_depth += 1;
-                let mut params = Vec::new();
-                while !self.check(&TokenKind::RParen) && !self.at_eof() {
-                    let before = self.pos;
-                    let p_start = self.cur_span();
-                    let mode = if self.eat(&TokenKind::Mut).is_some() {
-                        ParamMode::Mut
-                    } else if self.eat(&TokenKind::Take).is_some() {
-                        ParamMode::Take
-                    } else {
-                        ParamMode::Read
-                    };
-                    let ty = self.parse_type();
-                    let p_span = p_start.merge(ty.span);
-                    params.push(FnTypeParam {
-                        mode,
-                        ty,
-                        span: p_span,
-                    });
-                    if self.eat(&TokenKind::Comma).is_none() && !self.check(&TokenKind::RParen) {
-                        if self.pos == before {
-                            let _ = self.bump();
-                        } else {
-                            self.error_expected("`,` or `)` in `fn` type");
-                            break;
-                        }
-                    }
-                }
-                self.delim_depth = self.delim_depth.saturating_sub(1);
-                let _ = self.expect(&TokenKind::RParen, " to close `fn` type parameters");
-                let ret = if self.eat(&TokenKind::Arrow).is_some() {
-                    Some(Box::new(self.parse_type()))
-                } else {
-                    None
-                };
-                let needs = if self.check(&TokenKind::Uses) {
-                    Some(self.parse_needs_clause())
-                } else {
-                    None
-                };
+                let (params, ret, needs) = self.parse_fn_type_tail("`fn`");
                 TypeExpr {
                     kind: TypeKind::Fn { params, ret, needs },
                     span: start.merge(self.prev_span()),
@@ -224,5 +136,79 @@ impl<'a> Parser<'a> {
         };
         self.exit_recursion();
         ty
+    }
+
+    pub(crate) fn parse_closure_fn_type(&mut self) -> TypeExpr {
+        let start = self.cur_span();
+        let kind_name = match self.cur_kind() {
+            TokenKind::Ident(s) => s.clone(),
+            _ => unreachable!("caller checks Fn/FnMut/FnOnce"),
+        };
+        let name_span = self.bump().span;
+        let (params, ret, needs) = self.parse_fn_type_tail("closure");
+        let span = start.merge(self.prev_span());
+        let fn_te = TypeExpr {
+            kind: TypeKind::Fn { params, ret, needs },
+            span,
+        };
+        TypeExpr {
+            kind: TypeKind::Path(Path {
+                segments: vec![PathSegment {
+                    ident: Ident::new(kind_name, name_span),
+                    generics: vec![GenericArg::Type(fn_te)],
+                    span,
+                }],
+                span,
+            }),
+            span,
+        }
+    }
+
+    fn parse_fn_type_tail(
+        &mut self,
+        label: &str,
+    ) -> (Vec<FnTypeParam>, Option<Box<TypeExpr>>, Option<NeedsClause>) {
+        let _ = self.expect(&TokenKind::LParen, &format!(" in {label} type"));
+        self.delim_depth += 1;
+        let mut params = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.at_eof() {
+            let before = self.pos;
+            let p_start = self.cur_span();
+            let mode = if self.eat(&TokenKind::Mut).is_some() {
+                ParamMode::Mut
+            } else if self.eat(&TokenKind::Take).is_some() {
+                ParamMode::Take
+            } else {
+                ParamMode::Read
+            };
+            let ty = self.parse_type();
+            let p_span = p_start.merge(ty.span);
+            params.push(FnTypeParam {
+                mode,
+                ty,
+                span: p_span,
+            });
+            if self.eat(&TokenKind::Comma).is_none() && !self.check(&TokenKind::RParen) {
+                if self.pos == before {
+                    let _ = self.bump();
+                } else {
+                    self.error_expected(&format!("`,` or `)` in {label} type"));
+                    break;
+                }
+            }
+        }
+        self.delim_depth = self.delim_depth.saturating_sub(1);
+        let _ = self.expect(&TokenKind::RParen, &format!(" to close {label} type parameters"));
+        let ret = if self.eat(&TokenKind::Arrow).is_some() {
+            Some(Box::new(self.parse_type()))
+        } else {
+            None
+        };
+        let needs = if self.check(&TokenKind::Uses) {
+            Some(self.parse_needs_clause())
+        } else {
+            None
+        };
+        (params, ret, needs)
     }
 }

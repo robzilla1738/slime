@@ -331,10 +331,14 @@ impl Formatter {
                 }
             }
             ExprKind::For {
+                label,
                 binders,
                 iter,
                 body,
             } => {
+                if let Some(l) = label {
+                    let _ = write!(self.out, "'{}: ", l.name);
+                }
                 self.out.push_str("for ");
                 for (i, b) in binders.iter().enumerate() {
                     if i > 0 {
@@ -347,7 +351,15 @@ impl Formatter {
                 self.out.push(' ');
                 self.fmt_block(body);
             }
-            ExprKind::While { pattern, cond, body } => {
+            ExprKind::While {
+                label,
+                pattern,
+                cond,
+                body,
+            } => {
+                if let Some(l) = label {
+                    let _ = write!(self.out, "'{}: ", l.name);
+                }
                 self.out.push_str("while ");
                 if let Some(pat) = pattern {
                     self.out.push_str("let ");
@@ -358,18 +370,33 @@ impl Formatter {
                 self.out.push(' ');
                 self.fmt_block(body);
             }
-            ExprKind::Loop { body } => {
+            ExprKind::Loop { label, body } => {
+                if let Some(l) = label {
+                    let _ = write!(self.out, "'{}: ", l.name);
+                }
                 self.out.push_str("loop ");
                 self.fmt_block(body);
             }
-            ExprKind::Break { value } => {
+            ExprKind::Break { label, value } => {
                 self.out.push_str("break");
+                if let Some(l) = label {
+                    let _ = write!(self.out, " '{}", l.name);
+                }
                 if let Some(v) = value {
                     self.out.push(' ');
                     self.fmt_expr(v, ctx);
                 }
             }
-            ExprKind::Continue => self.out.push_str("continue"),
+            ExprKind::Continue { label } => {
+                self.out.push_str("continue");
+                if let Some(l) = label {
+                    let _ = write!(self.out, " '{}", l.name);
+                }
+            }
+            ExprKind::Yield { value } => {
+                self.out.push_str("yield ");
+                self.fmt_expr(value, ctx);
+            }
             ExprKind::Return { value } => {
                 self.out.push_str("return");
                 if let Some(v) = value {
@@ -496,6 +523,7 @@ impl Formatter {
                     | ExprKind::Range { .. }
                     | ExprKind::Return { .. }
                     | ExprKind::Break { .. }
+                    | ExprKind::Yield { .. }
                     | ExprKind::Assert { .. }
             );
         if need_paren {
@@ -568,6 +596,7 @@ fn expr_prec(expr: &Expr) -> u8 {
         ExprKind::Closure { .. }
         | ExprKind::Return { .. }
         | ExprKind::Break { .. }
+        | ExprKind::Yield { .. }
         | ExprKind::Assert { .. } => 0,
         _ => 25,
     }

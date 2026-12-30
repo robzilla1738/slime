@@ -266,7 +266,7 @@ fn collect_provided_caps_expr_full(expr: &HirExpr, caps: &mut CapabilitySet) {
             }
             collect_provided_caps_block_full(body, caps);
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) | HirExprKind::ComptimeFor { body: b, .. } => {
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } | HirExprKind::ComptimeFor { body: b, .. } => {
             collect_provided_caps_block_full(b, caps);
         }
         HirExprKind::If {
@@ -280,7 +280,7 @@ fn collect_provided_caps_expr_full(expr: &HirExpr, caps: &mut CapabilitySet) {
                 collect_provided_caps_expr_full(eb, caps);
             }
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             collect_provided_caps_expr_full(cond, caps);
             collect_provided_caps_block_full(body, caps);
         }
@@ -323,7 +323,8 @@ fn collect_provided_caps_expr_full(expr: &HirExpr, caps: &mut CapabilitySet) {
         | HirExprKind::FieldProject { base: e, .. }
         | HirExprKind::TypeApply { expr: e, .. }
         | HirExprKind::Return(Some(e))
-        | HirExprKind::Break(Some(e)) => collect_provided_caps_expr_full(e, caps),
+        | HirExprKind::Break { value: Some(e), .. }
+        | HirExprKind::Yield(e) => collect_provided_caps_expr_full(e, caps),
         HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
             for e in es {
                 collect_provided_caps_expr_full(e, caps);

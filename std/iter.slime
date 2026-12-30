@@ -2,12 +2,32 @@
 //! Fused `xs.iter().filter(...).map(...).<terminal>` chains continue to lower
 //! directly to single flat loops for zero-overhead codegen.
 
+/// Core iterator trait for user types usable in `for` loops.
+pub trait Iterator<T> {
+    @no_alloc
+    fn next(mut self) -> Option<T>
+}
+
 /// Half-open `i64` range iterator `[cur, end)` with explicit signed `step`.
 @copy
 pub struct RangeIter {
     pub cur: i64,
     pub end: i64,
     pub step: i64,
+}
+
+impl Iterator<i64> for RangeIter {
+    @no_alloc
+    fn next(mut self) -> Option<i64> {
+        if (self.step > 0i64 && self.cur >= self.end) ||
+            (self.step < 0i64 && self.cur <= self.end)
+        {
+            return None
+        }
+        let val = self.cur
+        self.cur += self.step
+        Some(val)
+    }
 }
 
 impl RangeIter {
@@ -58,7 +78,9 @@ impl RangeIter {
             }
         } else {
             if self.cur <= self.end {
-                RangeIter { cur: self.cur, end: self.cur, step: -self.step }
+                RangeIter { cur: self.cur, end: self.cur, step: 1i64 }
+            } else if self.step == (-9223372036854775807i64 - 1i64) {
+                RangeIter { cur: self.cur, end: self.cur + 1i64, step: 1i64 }
             } else {
                 let last = self.cur - ((self.cur - 1i64 - self.end) / (-self.step)) * (-self.step)
                 RangeIter { cur: last, end: self.cur - self.step, step: -self.step }
@@ -104,6 +126,17 @@ pub struct RepeatIter<T> {
     pub remaining: usize,
 }
 
+impl<T> Iterator<T> for RepeatIter<T> {
+    @no_alloc
+    fn next(mut self) -> Option<T> {
+        if self.remaining == 0usize {
+            return None
+        }
+        self.remaining -= 1usize
+        Some(self.value)
+    }
+}
+
 impl<T> RepeatIter<T> {
     @no_alloc
     pub fn new(value: T, count: usize) -> RepeatIter<T> {
@@ -124,6 +157,11 @@ test "std range and repeat iterators" {
     let r = RangeIter.new(1i64, 6i64)
     assert r.count() == 5usize
     assert r.sum() == 15i64
+    let mut for_sum = 0i64
+    for v in r {
+        for_sum += v
+    }
+    assert for_sum == 15i64
     assert r.skip(2usize).sum() == 12i64
     assert r.fold(0i64, |acc, x| acc + x * x) == 55i64
     let mut rev = r.rev()
@@ -136,7 +174,14 @@ test "std range and repeat iterators" {
     assert stepped.next() == Some(9i64)
     assert stepped.next() == None
     let mut rep = RepeatIter.new(7i32, 2usize)
+    let mut rep_sum = 0i32
+    for v in rep {
+        rep_sum += v
+    }
+    assert rep_sum == 14i32
     assert rep.next() == Some(7i32)
     assert rep.next() == Some(7i32)
     assert rep.next() == None
+    let min_step = RangeIter.with_step(0i64, 10i64, -9223372036854775807i64 - 1i64)
+    assert min_step.rev().next() == None
 }

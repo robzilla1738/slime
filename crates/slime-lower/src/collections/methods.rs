@@ -161,6 +161,7 @@ impl MirLowerCtx<'_> {
                 | "reserve"
                 | "retain_mut"
                 | "sort_by"
+                | "sort_by_key"
                 | "swap"
                 | "split_at_mut"
                 | "push_str"
@@ -292,6 +293,11 @@ impl MirLowerCtx<'_> {
             "sort_by" => {
                 let view = self.buffer_view(b, rows.at, true, s);
                 self.lower_slice_sort_by(b, Place::local(view), rows.elem, args, s);
+                unit
+            }
+            "sort_by_key" => {
+                let view = self.buffer_view(b, rows.at, true, s);
+                self.lower_slice_sort_by_key(b, Place::local(view), rows.elem, args, s);
                 unit
             }
             "swap" => {
@@ -653,7 +659,22 @@ impl MirLowerCtx<'_> {
                 }
                 let key_local = self.collection_local(b, &args[0].value, s);
                 if method == "insert" {
-                    let value = args.get(1).map(|arg| self.collection_arg(b, &arg.value, s));
+                    let value = args.get(1).map(|arg| {
+                        let map_val_ty = match &source {
+                            Ty::Map(_, v) => Some(self.lower_checked_ty(v.as_ref())),
+                            _ => None,
+                        };
+                        if let Some(vt @ Type::Struct(sid)) = map_val_ty {
+                            if self.module.fat_ptr_structs.contains_key(&sid)
+                                || self.module.shared_structs.contains_key(&sid)
+                            {
+                                let v = self.lower_expr_coerced(b, &arg.value, &vt, s);
+                                t10::mark_moved_expr(b, &arg.value);
+                                return v;
+                            }
+                        }
+                        self.collection_arg(b, &arg.value, s)
+                    });
                     let inserted = map.insert_place(self, b, key_local, value, s);
                     return Some(if matches!(source, Ty::Set(_)) {
                         inserted
@@ -893,7 +914,22 @@ impl MirLowerCtx<'_> {
             } else {
                 (None, self.as_view(b, &args[0].value, false, s))
             };
-            let value = args.get(1).map(|arg| self.collection_arg(b, &arg.value, s));
+            let value = args.get(1).map(|arg| {
+                let map_val_ty = match source {
+                    Ty::Map(_, v) => Some(self.lower_checked_ty(v.as_ref())),
+                    _ => None,
+                };
+                if let Some(vt @ Type::Struct(sid)) = map_val_ty {
+                    if self.module.fat_ptr_structs.contains_key(&sid)
+                        || self.module.shared_structs.contains_key(&sid)
+                    {
+                        let v = self.lower_expr_coerced(b, &arg.value, &vt, s);
+                        t10::mark_moved_expr(b, &arg.value);
+                        return v;
+                    }
+                }
+                self.collection_arg(b, &arg.value, s)
+            });
             let vacant = self.insert_text_key_val(b, map, owned_key_tmp, &view, value, s);
             return if matches!(source, Ty::Set(_)) {
                 vacant

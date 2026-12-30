@@ -45,7 +45,7 @@ pub(super) fn apply_where_clause(
 }
 
 pub(super) fn apply_where_clause_resolved(
-    ctx: &LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_>,
     generics: &mut [HirGenericParam],
     where_clause: Option<&slime_syntax::ast::WhereClause>,
 ) {
@@ -62,9 +62,9 @@ pub(super) fn apply_where_clause_resolved(
         let Some(tp_name) = p.segments.last().filter(|_| p.segments.len() == 1).map(|s| &s.ident.name) else {
             continue;
         };
-        let Some(gp) = generics
-            .iter_mut()
-            .find(|g| !g.is_const && &g.name == tp_name)
+        let Some(gp_idx) = generics
+            .iter()
+            .position(|g| !g.is_const && &g.name == tp_name)
         else {
             continue;
         };
@@ -72,9 +72,14 @@ pub(super) fn apply_where_clause_resolved(
             if let TypeKind::Path(bp) = &bound.kind {
                 let (bname, bid) = ctx.resolve_trait_bound_path(bp);
                 if let Some(name) = bname {
+                    let fn_sig = ctx.lower_closure_bound_sig(bp, &name);
+                    let gp = &mut generics[gp_idx];
                     if !gp.bounds.contains(&name) {
-                        gp.bounds.push(name);
+                        gp.bounds.push(name.clone());
                         gp.bound_ids.push(bid);
+                    }
+                    if let Some(sig) = fn_sig {
+                        gp.fn_bounds.push((name, sig));
                     }
                 }
             }

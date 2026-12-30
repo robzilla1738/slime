@@ -858,13 +858,14 @@ pub(crate) fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> 
         Ty::DynTrait(tid) => Ty::DynTrait(*definitions.get(tid)?),
         Ty::BoxDyn(BOX_CONSTRUCTOR) => Ty::BoxDyn(BOX_CONSTRUCTOR),
         Ty::BoxDyn(tid) => Ty::BoxDyn(*definitions.get(tid)?),
-        Ty::Closure { kind, params, ret } => Ty::Closure {
+        Ty::Closure { kind, params, ret, needs } => Ty::Closure {
             kind: *kind,
             params: params
                 .iter()
                 .map(|(mode, ty)| Some((*mode, remap_nominal_ty(ty, definitions)?)))
                 .collect::<Option<Vec<_>>>()?,
             ret: map(ret)?,
+            needs: needs.clone(),
         },
         Ty::Set(inner) => Ty::Set(map(inner)?),
         Ty::Tape(inner) => Ty::Tape(map(inner)?),

@@ -40,6 +40,15 @@ impl<'m> Vm<'m> {
             self.borrowed_fat_refs.remove(&data_id);
             return Ok(());
         }
+        if data_id == 0
+            && self
+                .module
+                .vtables
+                .get(vt_id as usize)
+                .is_some_and(|v| matches!(&v.concrete_ty, Type::Struct(sid) if self.module.structs[sid.index()].fields.is_empty()))
+        {
+            return Ok(());
+        }
         let Some(val) = self.heap_cells.remove(&data_id) else {
             return Err(self.record_trap(
                 TrapCode::StaleHandle,

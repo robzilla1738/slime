@@ -166,7 +166,7 @@ pub(crate) fn collect_expr_free_locals(
                 collect_expr_free_locals(r, bound, out);
             }
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => collect_block_free_locals(b, bound, out),
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => collect_block_free_locals(b, bound, out),
         HirExprKind::If {
             cond,
             then_branch,
@@ -178,7 +178,7 @@ pub(crate) fn collect_expr_free_locals(
                 collect_expr_free_locals(eb, bound, out);
             }
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             collect_expr_free_locals(cond, bound, out);
             collect_block_free_locals(body, bound, out);
         }
@@ -186,6 +186,7 @@ pub(crate) fn collect_expr_free_locals(
             binders,
             iter,
             body,
+            ..
         } => {
             collect_expr_free_locals(iter, bound, out);
             let mut nb = bound.clone();
@@ -212,7 +213,9 @@ pub(crate) fn collect_expr_free_locals(
             }
             collect_expr_free_locals(body, &nb, out);
         }
-        HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
+        HirExprKind::Return(Some(e))
+        | HirExprKind::Break { value: Some(e), .. }
+        | HirExprKind::Yield(e) => {
             collect_expr_free_locals(e, bound, out);
         }
         HirExprKind::Assert { cond, message } => {
@@ -303,6 +306,11 @@ pub(crate) fn collect_expr_mut_free_locals(
             collect_expr_mut_free_locals(value, bound, out);
             collect_expr_mut_free_locals(count, bound, out);
         }
+        HirExprKind::EnumShorthand { args: Some(args), .. } => {
+            for arg in args {
+                collect_expr_mut_free_locals(&arg.value, bound, out);
+            }
+        }
         HirExprKind::MapLit(entries) => {
             for (k, v) in entries {
                 collect_expr_mut_free_locals(k, bound, out);
@@ -383,7 +391,7 @@ pub(crate) fn collect_expr_mut_free_locals(
                 collect_expr_mut_free_locals(r, bound, out);
             }
         }
-        HirExprKind::Block(b) | HirExprKind::Loop(b) => {
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
             collect_block_mut_free_locals(b, bound, out)
         }
         HirExprKind::If {
@@ -397,7 +405,7 @@ pub(crate) fn collect_expr_mut_free_locals(
                 collect_expr_mut_free_locals(eb, bound, out);
             }
         }
-        HirExprKind::While { cond, body } => {
+        HirExprKind::While { cond, body, .. } => {
             collect_expr_mut_free_locals(cond, bound, out);
             collect_block_mut_free_locals(body, bound, out);
         }
@@ -405,6 +413,7 @@ pub(crate) fn collect_expr_mut_free_locals(
             binders,
             iter,
             body,
+            ..
         } => {
             collect_expr_mut_free_locals(iter, bound, out);
             let mut nb = bound.clone();
@@ -431,7 +440,9 @@ pub(crate) fn collect_expr_mut_free_locals(
             }
             collect_expr_mut_free_locals(body, &nb, out);
         }
-        HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
+        HirExprKind::Return(Some(e))
+        | HirExprKind::Break { value: Some(e), .. }
+        | HirExprKind::Yield(e) => {
             collect_expr_mut_free_locals(e, bound, out);
         }
         HirExprKind::Assert { cond, message } => {
@@ -459,7 +470,7 @@ impl Checker<'_> {
         });
         let exp_fn = expected.and_then(|e| match self.tctx.resolve(e) {
             Ty::Fn { params, ret, needs } => Some((params, *ret, needs)),
-            Ty::Closure { params, ret, .. } => Some((params, *ret, Vec::new())),
+            Ty::Closure { params, ret, needs, .. } => Some((params, *ret, needs)),
             _ => None,
         });
         let saved_scope = self.in_scope_locals.len();
@@ -479,7 +490,7 @@ impl Checker<'_> {
         }
         let exp_ret = ret_ann
             .map(|r| self.lower_hir_type(r))
-            .or_else(|| exp_fn.map(|(_, r, _)| r));
+            .or_else(|| exp_fn.as_ref().map(|(_, r, _)| r.clone()));
         let ret_hint = exp_ret
             .clone()
             .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
@@ -506,13 +517,17 @@ impl Checker<'_> {
             ret_hint
         };
         if let Some(kind) = exp_closure_kind {
+            let mut bound = HashSet::new();
+            for (_, pat, _) in params {
+                collect_pat_locals(pat, &mut bound);
+            }
+            let mut mut_caps_set = HashSet::new();
+            let mut mut_caps = Vec::new();
+            collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
+            for (lid, _) in &mut_caps {
+                mut_caps_set.insert(*lid);
+            }
             if kind == crate::ty::ClosureKind::Fn {
-                let mut bound = HashSet::new();
-                for (_, pat, _) in params {
-                    collect_pat_locals(pat, &mut bound);
-                }
-                let mut mut_caps = Vec::new();
-                collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
                 if let Some((lid, cap_span)) = mut_caps.first() {
                     let cname = self.hir.local(*lid).map_or("?", |l| l.name.as_str());
                     self.diagnostics.push(
@@ -524,10 +539,37 @@ impl Checker<'_> {
                     );
                 }
             }
+            // Stored/returned `Fn`/`FnMut`/`FnOnce` closures pack captures into their heap
+            // environment (`t10::lower_closure_value`). Mark non-Copy captures and mutably
+            // captured bindings (even Copy) moved so later reads fail with E0407 instead
+            // of observing a stale snapshot or causing UAF/double-free.
+            let mut all_caps = Vec::new();
+            collect_expr_free_locals(body, &bound, &mut all_caps);
+            let mut seen_moved = HashSet::new();
+            for (lid, cap_span) in all_caps {
+                if !seen_moved.insert(lid) || self.moved_locals.contains_key(&lid) {
+                    continue;
+                }
+                let Some(lty) = self.local_types.get(&lid).cloned() else {
+                    continue;
+                };
+                let zonked = self.tctx.zonk(&lty, true);
+                let is_mut_cap = kind != crate::ty::ClosureKind::Fn && mut_caps_set.contains(&lid);
+                if is_mut_cap
+                    || (!matches!(
+                        zonked,
+                        Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::Fn { .. } | Ty::Error | Ty::Infer(_)
+                    ) && !self.copy_proven(&zonked))
+                {
+                    self.invalidate_borrowed_views(lid, cap_span);
+                    self.moved_locals.insert(lid, cap_span);
+                }
+            }
             let cty = Ty::Closure {
                 kind,
                 params: param_tys,
                 ret: Box::new(ret_ty),
+                needs: exp_fn.map(|(_, _, ns)| ns).unwrap_or_default(),
             };
             self.reject_t10_in_restricted_fn(&cty, body.span);
             return cty;
@@ -916,7 +958,7 @@ impl Checker<'_> {
             HirExprKind::Block(b) | HirExprKind::Provide { body: b, .. } => {
                 self.walk_closure_block(b, live, emit);
             }
-            HirExprKind::While { cond, body } => {
+            HirExprKind::While { cond, body, .. } => {
                 let after = live.clone();
                 let mut cur = after.clone();
                 for _ in 0..3 {
@@ -937,7 +979,7 @@ impl Checker<'_> {
                 }
                 *live = cur;
             }
-            HirExprKind::Loop(body) => {
+            HirExprKind::Loop { body, .. } => {
                 let after = live.clone();
                 let mut cur = after.clone();
                 for _ in 0..3 {
@@ -1012,7 +1054,9 @@ impl Checker<'_> {
                     self.walk_closure_expr(s, live, emit);
                 }
             }
-            HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
+            HirExprKind::Return(Some(e))
+            | HirExprKind::Break { value: Some(e), .. }
+            | HirExprKind::Yield(e) => {
                 self.walk_closure_expr(e, live, emit);
             }
             HirExprKind::Assert { cond, message } => {
@@ -1038,8 +1082,8 @@ impl Checker<'_> {
             | HirExprKind::Path { .. }
             | HirExprKind::EnumShorthand { args: None, .. }
             | HirExprKind::Return(None)
-            | HirExprKind::Break(None)
-            | HirExprKind::Continue
+            | HirExprKind::Break { value: None, .. }
+            | HirExprKind::Continue { .. }
             | HirExprKind::Error => {}
         }
     }

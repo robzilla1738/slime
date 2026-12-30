@@ -290,7 +290,8 @@ impl Relocator<'_> {
         self.shift_hir_id(id);
         self.shift_span(span);
         match kind {
-            HirExprKind::Literal(_) | HirExprKind::Continue | HirExprKind::Error => true,
+            HirExprKind::Literal(_) | HirExprKind::Continue { .. } | HirExprKind::Error => true,
+            HirExprKind::Yield(v) => self.relocate_expr(v),
             HirExprKind::Path { segments, res } => {
                 if !self.added_names.is_empty()
                     && segments.first().is_some_and(|s| self.added_names.contains(s))
@@ -365,7 +366,7 @@ impl Relocator<'_> {
             HirExprKind::Index { base, index } => {
                 self.relocate_expr(base) && self.relocate_expr(index)
             }
-            HirExprKind::Block(b) | HirExprKind::Loop(b) => self.relocate_block(b),
+            HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => self.relocate_block(b),
             HirExprKind::If { cond, then_branch, else_branch } => {
                 self.relocate_expr(cond)
                     && self.relocate_block(then_branch)
@@ -387,15 +388,15 @@ impl Relocator<'_> {
                 }
                 true
             }
-            HirExprKind::For { binders, iter, body } => {
+            HirExprKind::For { binders, iter, body, .. } => {
                 binders.iter_mut().all(|(_, p)| self.relocate_pattern(p))
                     && self.relocate_expr(iter)
                     && self.relocate_block(body)
             }
-            HirExprKind::While { cond, body } => {
+            HirExprKind::While { cond, body, .. } => {
                 self.relocate_expr(cond) && self.relocate_block(body)
             }
-            HirExprKind::Break(v) | HirExprKind::Return(v) => {
+            HirExprKind::Break { value: v, .. } | HirExprKind::Return(v) => {
                 v.as_mut().map_or(true, |x| self.relocate_expr(x))
             }
             HirExprKind::Assert { cond, message } => {

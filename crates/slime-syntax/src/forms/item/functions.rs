@@ -238,11 +238,21 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn parse_trait_bounds(&mut self) -> Vec<TypeExpr> {
         let mut bounds = Vec::new();
-        bounds.push(self.parse_path_type());
+        bounds.push(self.parse_trait_bound());
         while self.eat(&TokenKind::Plus).is_some() {
-            bounds.push(self.parse_path_type());
+            bounds.push(self.parse_trait_bound());
         }
         bounds
+    }
+
+    fn parse_trait_bound(&mut self) -> TypeExpr {
+        if matches!(self.cur_kind(), TokenKind::Ident(s) if matches!(s.as_str(), "Fn" | "FnMut" | "FnOnce"))
+            && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LParen)
+        {
+            self.parse_closure_fn_type()
+        } else {
+            self.parse_path_type()
+        }
     }
 
     pub(crate) fn parse_where_clause(&mut self) -> WhereClause {

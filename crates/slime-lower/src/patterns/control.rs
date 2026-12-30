@@ -5,6 +5,7 @@ impl<'a> MirLowerCtx<'a> {
     pub(crate) fn lower_while_expr(
         &mut self,
         bc: &mut BodyCtx,
+        label: Option<&str>,
         cond: &HirExpr,
         body: &HirBlock,
         span: MirSpan,
@@ -21,7 +22,7 @@ impl<'a> MirLowerCtx<'a> {
             else_block: exit_bb,
             span,
         });
-        bc.loop_stack.push(LoopFrame::new(exit_bb, head_bb, None));
+        bc.loop_stack.push(LoopFrame::new(label.map(str::to_owned), exit_bb, head_bb, None));
         bc.cur_block = body_bb;
         bc.terminated = false;
         let _ = self.lower_block(bc, body);
@@ -38,6 +39,7 @@ impl<'a> MirLowerCtx<'a> {
         &mut self,
         bc: &mut BodyCtx,
         expr: &HirExpr,
+        label: Option<&str>,
         body: &HirBlock,
         span: MirSpan,
     ) -> Operand {
@@ -47,7 +49,7 @@ impl<'a> MirLowerCtx<'a> {
         let ty = self.check.expr_types.get(&expr.id).cloned().unwrap_or(Ty::Unit);
         let result_ty = self.lower_checked_ty(&ty);
         let result = (result_ty != Type::Unit).then(|| bc.new_temp(result_ty, span));
-        bc.loop_stack.push(LoopFrame { exit: exit_bb, resume: body_bb, writeback: None, result });
+        bc.loop_stack.push(LoopFrame { label: label.map(str::to_owned), exit: exit_bb, resume: body_bb, writeback: None, result });
         bc.cur_block = body_bb;
         bc.terminated = false;
         let _ = self.lower_block(bc, body);
@@ -64,10 +66,16 @@ impl<'a> MirLowerCtx<'a> {
     pub(crate) fn lower_break_expr(
         &mut self,
         bc: &mut BodyCtx,
+        label: Option<&str>,
         value: Option<&HirExpr>,
         span: MirSpan,
     ) -> Operand {
-        if let Some(frame) = bc.loop_stack.last().cloned() {
+        let target_idx = match label {
+            Some(l) => bc.loop_stack.iter().rposition(|f| f.label.as_deref() == Some(l)),
+            None => bc.loop_stack.len().checked_sub(1),
+        };
+        if let Some(idx) = target_idx {
+            let frame = bc.loop_stack[idx].clone();
             if let Some(expr) = value {
                 let operand = self.lower_expr(bc, expr);
                 if bc.terminated { return Operand::Const(ConstValue::Unit); }
@@ -77,16 +85,52 @@ impl<'a> MirLowerCtx<'a> {
                     });
                 }
             }
-            let exit_bb = frame.exit;
-            if let Some(ref w) = frame.writeback {
+            let wbs: Vec<LoopWriteback> = bc.loop_stack[idx..]
+                .iter()
+                .rev()
+                .filter_map(|f| f.writeback.clone())
+                .collect();
+            for w in &wbs {
                 self.emit_loop_writeback(bc, w, span);
             }
-            let cleanups = self.cleanup_snapshot_loop(bc);
+            let cleanups = self.cleanup_snapshot_to_loop(bc, idx + 1);
             if !cleanups.is_empty() {
                 self.emit_cleanup_exprs(bc, &cleanups);
             }
-            bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(exit_bb));
+            bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(frame.exit));
             bc.terminated = true;
+        }
+        Operand::Const(ConstValue::Unit)
+    }
+
+    pub(crate) fn lower_continue_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        label: Option<&str>,
+        span: MirSpan,
+    ) -> Operand {
+        let target_idx = match label {
+            Some(l) => bc.loop_stack.iter().rposition(|f| f.label.as_deref() == Some(l)),
+            None => bc.loop_stack.len().checked_sub(1),
+        };
+        if let Some(idx) = target_idx {
+            let cont_bb = bc.loop_stack[idx].resume;
+            let wbs: Vec<LoopWriteback> = bc.loop_stack[(idx + 1)..]
+                .iter()
+                .rev()
+                .filter_map(|f| f.writeback.clone())
+                .collect();
+            for w in &wbs {
+                self.emit_loop_writeback(bc, w, span);
+            }
+            let cleanups = self.cleanup_snapshot_to_loop(bc, idx + 1);
+            if !cleanups.is_empty() {
+                self.emit_cleanup_exprs(bc, &cleanups);
+            }
+            if !bc.terminated {
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(cont_bb));
+                bc.terminated = true;
+            }
         }
         Operand::Const(ConstValue::Unit)
     }
@@ -373,9 +417,8 @@ impl<'a> MirLowerCtx<'a> {
         })
     }
 
-    pub(crate) fn cleanup_snapshot_loop(&self, bc: &BodyCtx) -> Vec<HirExpr> {
+    pub(crate) fn cleanup_snapshot_to_loop(&self, bc: &BodyCtx, target_loop_len: usize) -> Vec<HirExpr> {
         let key = cleanup_key(bc);
-        let cur_loop_len = bc.loop_stack.len();
         CLEANUP_SCOPES.with(|map| {
             let m = map.borrow();
             let Some(stack) = m.get(&key) else {
@@ -383,7 +426,7 @@ impl<'a> MirLowerCtx<'a> {
             };
             let mut out = Vec::new();
             for (loop_len, entries) in stack.iter().rev() {
-                if *loop_len < cur_loop_len {
+                if *loop_len < target_loop_len {
                     break;
                 }
                 for e in entries.iter().rev() {

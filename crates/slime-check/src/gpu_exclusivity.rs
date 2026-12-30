@@ -179,7 +179,7 @@ impl<'a> DispatchChecker<'a> {
                     self.visit_expr(&a.value);
                 }
             }
-            HirExprKind::Block(b) | HirExprKind::Loop(b) => self.visit_block(b),
+            HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => self.visit_block(b),
             HirExprKind::If {
                 cond,
                 then_branch,
@@ -191,7 +191,7 @@ impl<'a> DispatchChecker<'a> {
                     self.visit_expr(e);
                 }
             }
-            HirExprKind::While { cond, body } => {
+            HirExprKind::While { cond, body, .. } => {
                 self.visit_expr(cond);
                 self.visit_block(body);
             }
@@ -240,8 +240,9 @@ impl<'a> DispatchChecker<'a> {
             | HirExprKind::FieldProject { base: e, .. }
             | HirExprKind::Try(e)
             | HirExprKind::TypeApply { expr: e, .. }
-            | HirExprKind::Break(Some(e))
-            | HirExprKind::Return(Some(e)) => self.visit_expr(e),
+            | HirExprKind::Break { value: Some(e), .. }
+            | HirExprKind::Return(Some(e))
+            | HirExprKind::Yield(e) => self.visit_expr(e),
             HirExprKind::Index { base, index } => {
                 self.visit_expr(base);
                 self.visit_expr(index);

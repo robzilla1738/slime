@@ -10,16 +10,60 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
-        if let Some(Ty::Closure { kind, params: p_chk, ret: r_chk }) =
-            self.check.expr_types.get(&callee.id).cloned()
-        {
-            return self.lower_closure_call(
-                bc,
-                callee,
-                t10::ClosureSig { kind, params: &p_chk, ret: &r_chk },
-                args,
-                span,
-            );
+        if let Some(callee_ty) = self.check.expr_types.get(&callee.id).cloned() {
+            let callee_ty = slime_check::ty::subst_ty(&callee_ty, &self.type_args);
+            let (is_view, inner_ty) = match callee_ty {
+                Ty::View(inner) | Ty::MutView(inner) => (true, *inner),
+                other => (false, other),
+            };
+            match inner_ty {
+                Ty::Closure { kind, params: p_chk, ret: r_chk, .. } if !is_view => {
+                    return self.lower_closure_call(
+                        bc,
+                        callee,
+                        t10::ClosureSig { kind, params: &p_chk, ret: &r_chk },
+                        args,
+                        span,
+                    );
+                }
+                Ty::Closure { kind, params: p_chk, ret: r_chk, .. } => {
+                    let mut place = self.materialize_place(
+                        bc,
+                        callee,
+                        kind == slime_check::ClosureKind::FnMut,
+                        span,
+                    );
+                    if matches!(self.place_ty(&bc.func, &place), Type::Ref { .. }) {
+                        place = place.deref();
+                    }
+                    return self.emit_closure_call(
+                        bc,
+                        t10::ClosureSig { kind, params: &p_chk, ret: &r_chk },
+                        Ok(place),
+                        args,
+                        span,
+                    );
+                }
+                Ty::Box(boxed) => {
+                    if let Ty::Closure { kind, params: p_chk, ret: r_chk, .. } = *boxed {
+                        let mutable = kind == slime_check::ClosureKind::FnMut;
+                        let mut box_place = self.materialize_place(bc, callee, mutable, span);
+                        if matches!(self.place_ty(&bc.func, &box_place), Type::Ref { .. }) {
+                            box_place = box_place.deref();
+                        }
+                        let view = self.buffer_view(bc, box_place, mutable, span);
+                        let idx0 = bc.value_local(Operand::Const(ConstValue::U32(0)), Type::U32, span);
+                        return self.emit_closure_call(
+                            bc,
+                            t10::ClosureSig { kind, params: &p_chk, ret: &r_chk },
+                            Ok(Place::local(view).index(idx0)),
+                            args,
+                            span,
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
         if let HirExprKind::Path { res: Resolution::Local(id), .. } = &callee.kind {
             if let Some(alias) = bc.template_aliases.get(id).copied() {
@@ -903,7 +947,7 @@ impl<'a> MirLowerCtx<'a> {
             let expected_pty = fid
                 .and_then(|id| self.module.functions[id.index()].locals.get(i))
                 .map(|l| l.ty.clone());
-            if matches!(p.ty.as_ref().map(|t| &t.kind), Some(HirTypeKind::Fn { .. })) {
+            if callbacks::is_callback_param(hfn, p) {
                 for stmt in pending_borrows.drain(..) {
                     bc.emit(stmt);
                 }

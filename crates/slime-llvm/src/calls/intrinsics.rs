@@ -316,7 +316,11 @@ pub(crate) fn emit_intrinsic_function(
             let _ = writeln!(out, "  ret void");
         }
         MirIntrinsic::FatPtrMake { vtable, data_ty, owned, .. } => {
-            let word = if *owned {
+            let is_zst_nodrop = matches!(data_ty, Type::Struct(sid) if m.structs[sid.index()].fields.is_empty())
+                && m.vtables.get(vtable.index()).is_some_and(|v| v.drop_fn.is_none());
+            let word = if *owned && is_zst_nodrop {
+                "0"
+            } else if *owned {
                 let (sz, al) = llvm_type_size_align(m, data_ty, target);
                 let alloc_sz = sz.max(8);
                 let lty = llvm_type(m, data_ty);
@@ -390,6 +394,9 @@ pub(crate) fn emit_intrinsic_function(
                     phi_arms.push(format!("[ %rv_{}, %vt_{} ]", vt.id.0, vt.id.0));
                 }
                 if *consumes && owned {
+                    let _ = writeln!(out, "  %nn_{} = icmp ne i64 %dw, 0", vt.id.0);
+                    let _ = writeln!(out, "  br i1 %nn_{}, label %free_{}, label %done", vt.id.0, vt.id.0);
+                    let _ = writeln!(out, "free_{}:", vt.id.0);
                     if let Some(df) = vt.drop_fn {
                         let df_fn = &m.functions[df.index()];
                         let df_ref = matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
@@ -401,6 +408,9 @@ pub(crate) fn emit_intrinsic_function(
                         }
                     }
                     let _ = writeln!(out, "  call void @__slime_free(ptr %dptr)");
+                    if ret_hdr != "void" {
+                        phi_arms.push(format!("[ %rv_{}, %free_{} ]", vt.id.0, vt.id.0));
+                    }
                 }
                 let _ = writeln!(out, "  br label %done");
             }
@@ -424,6 +434,11 @@ pub(crate) fn emit_intrinsic_function(
                 let _ = writeln!(out, "  %dw = extractvalue {fat_lty} %p0, 0");
                 let _ = writeln!(out, "  %vt = extractvalue {fat_lty} %p0, 1");
                 let _ = writeln!(out, "  %dptr = inttoptr i64 %dw to ptr");
+                let _ = writeln!(out, "  %is_null = icmp eq i64 %dw, 0");
+                let _ = writeln!(out, "  br i1 %is_null, label %null_done, label %check_vt");
+                let _ = writeln!(out, "null_done:");
+                let _ = writeln!(out, "  ret void");
+                let _ = writeln!(out, "check_vt:");
                 let drops: Vec<_> = m
                     .vtables
                     .iter()

@@ -782,18 +782,18 @@ fn expr_param_deps(
             }
             out
         }
-        HirExprKind::Loop(b) | HirExprKind::While { body: b, .. } | HirExprKind::For { body: b, .. } => {
+        HirExprKind::Loop { label, body: b } | HirExprKind::While { label, body: b, .. } | HirExprKind::For { label, body: b, .. } => {
             let mut out = HashSet::new();
             let mut breaks = Vec::new();
-            for_each_loop_break_block(b, &mut |v| breaks.push(v));
+            for_each_loop_break_block_for(b, label.as_deref(), &mut |v| breaks.push(v));
             block_param_deps(hir, b, env, visiting, returned);
             for v in breaks {
                 out.extend(expr_param_deps(hir, v, env, visiting, returned));
             }
             out
         }
-        HirExprKind::Break(Some(v)) => expr_param_deps(hir, v, env, visiting, returned),
-        HirExprKind::Return(Some(v)) => {
+        HirExprKind::Break { value: Some(v), .. } => expr_param_deps(hir, v, env, visiting, returned),
+        HirExprKind::Return(Some(v)) | HirExprKind::Yield(v) => {
             let deps = expr_param_deps(hir, v, env, visiting, returned);
             returned.extend(deps);
             HashSet::new()
