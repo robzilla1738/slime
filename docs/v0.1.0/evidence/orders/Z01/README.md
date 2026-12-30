@@ -4,6 +4,7 @@
 - **Branch:** `v0.1.0/work/Z01-turn-rust-code-into-slime-code`
 - **Base commit (`origin/v0.1.0/integration`):** `cddde5998285036aa9d90880838623171639439f` (merged `4d2f916513926c98cecec934071f3fae9361b367` [`G11`], `6fea81c63b8c044828762a5e57dcf8ab76deed3c` [`M01`], and `62066f43` [`P07`/`F02`/`V05`/`V03`/`S05`] before Round 2 submit)
 - **Round 1 implementation commit:** `8bc53aa9a52532bd31526d02b39e5b043b31789b` (PR #119)
+- **Round 2 implementation commit (macOS + Linux verified):** `b06b169401f2f0a232029b99b5454705c80cbddb` (`d244419f` + merge of `62066f43`)
 - **Round 2 fixes:** all 6 defect groups / 14 items from Round 1 blind review (`#753`) plus 2 bugs caught in Round 2 self-testing (duplicate `///` doc comments inside item bodies, `for i in 1..=limit` range integer inference, and enum struct-variant field docs).
 - **Owned crate & scope:** `crates/slime-migrate/` (standalone library + CLI `slime-migrate`), `Cargo.toml` (+1 workspace member line), `Cargo.lock` (+9 lines referencing already-locked `proc-macro2`, `quote`, `syn 2.0.119`), `docs/v0.1.0/evidence/orders/Z01/{README.md,slime26_summary.json,open100_summary.json}`. Zero edits to any compiler crate, runtime, stdlib, `slime-cli`, or `tools/ci_perf_baseline.json` (0.000% compiler/app binary impact).
 - **Scorecard rows:** `A01`, `A21`, `A42`.
@@ -12,7 +13,7 @@
 ## Hosts and Toolchains
 
 - **macOS ARM64 (`arm64-apple-darwin`):** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Homebrew `clang 23.1.8`, `Python 3.15.3`, `Node v26.15.1`.
-- **Linux x86-64 (Round 1 `bx_x5b5dwet`, deleted):** `boat.dev --from slime-v010-base --type large`, kernel `7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`, Ubuntu `clang 23.1.8`, `Python 3.12.3`, `Node v24.22.1`. *(Round 2 Linux run appended immediately after pushing the code commit.)*
+- **Linux x86-64 (Round 2 `bx_7c976vkr`, deleted; Round 1 `bx_x5b5dwet`, deleted):** `boat.dev --from slime-v010-base --type large`, kernel `7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`, Ubuntu `clang 23.1.8`, `Python 3.12.3`, `Node v24.22.1`.
 
 ## Deliverable (`crates/slime-migrate/`)
 
@@ -96,7 +97,8 @@ python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 git diff --check
 ```
 
-- **macOS ARM64 (Round 2):** `slime-migrate` **19/19** (`z01_translate_unit` **10/10**, `z01_differential_parity` **3/3**, `z01_round2_regressions` **6/6**); `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 warnings** (`slime-migrate` re-checked after final `emit_item.rs` fix); `check_docs_codeblocks.sh` and `swarm.py verify` run cleanly post-merge.
+- **macOS ARM64 (Round 2 `b06b1694`):** `slime-migrate` **19/19** (`z01_translate_unit` **10/10**, `z01_differential_parity` **3/3**, `z01_round2_regressions` **6/6**); `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 warnings**; `check_docs_codeblocks.sh` **95/95** (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`); `swarm.py verify --against origin/v0.1.0/integration` clean; `git diff --check` clean.
+- **Linux x86-64 (Round 2 `bx_7c976vkr` at `b06b1694`, deleted):** `cargo build --locked -p slime-cli -p slime-migrate` OK; `cargo test --locked -p slime-migrate` **19/19** (`z01_translate_unit` **10/10**, `z01_differential_parity` **3/3**, `z01_round2_regressions` **6/6**); `cargo clippy --locked -p slime-migrate --all-targets -- -D warnings` **0 warnings**; `slime-migrate crate crates/slime-syntax --check-with ./target/debug/slime --json` (post-`V03` `forms/lanes` merge: **53** files, **0** parse errors) -> **241/329 honest M-clean (73.25%)**, **42/73** M-clean tests, **2/2** macros expanded, **984/984 (100.00%)** comments, **3 `resolve/name` diagnostics** (`2x E0202`, `1x E0212`, stopping before body typechecking; `114.64 ms`).
 - **Compiler/app size & perf impact:** `slime-migrate` is a standalone workspace crate with zero edges from `slime-cli` or any compiler/runtime crate; `slime` binary size and guarded app binaries/caches are unaffected (`0.000%` delta by construction).
 
 ## Honest Missed Targets / Open Gaps (for owner decision via `--missed`)
