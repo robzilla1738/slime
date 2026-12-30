@@ -232,6 +232,12 @@
    "since": "2026-12-30T00:45:29Z",
    "until": "2026-12-30T12:45:29Z"
   },
+  "H12": {
+   "agent": "maple",
+   "branch": "v0.1.0/work/H12-split-the-parser-and-name-resolution",
+   "since": "2026-12-30T00:45:31Z",
+   "until": "2026-12-30T12:45:31Z"
+  },
   "P01": {
    "agent": "pine",
    "branch": "v0.1.0/work/P01-make-dependency-resolution-reproducible",
