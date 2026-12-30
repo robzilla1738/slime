@@ -1,7 +1,9 @@
 # T02 · Keep recording fast and complete — Evidence
 
-Branch: `v0.1.0/work/T02-keep-recording-fast-and-complete` (merged `origin/v0.1.0/integration` at `fea53599`)
+Branch: `v0.1.0/work/T02-keep-recording-fast-and-complete` (merged `origin/v0.1.0/integration` at `2dd10f38`, incl. `S05` closure, `T07`, `qualify-linux` fixes, and `compiler-size` PR #145)
 Implementation commits (newest first):
+- `41149e68` `fix(t02): latch stop_keep_prefix, track batch first_seq, clean policy check, fix R2 test mode`
+- `dace6565` `fix(t02): resolve all 9 Round 1 blind review defects across ring, policy, redaction, workers, and erasure`
 - `11f34833` `feat(t02): erase recording runtime and keep strip when no recordable effect is used`
 - `e689e5d9` `chore(t02): replace unwrap with expect in t02_recording_e2e`
 - `92223daa` `feat(t02): batch SLMRNG01 JSON/LZ ring, epoch hash table, skip stmt/tx dupes, dedup SLMRUN02 header`
@@ -144,6 +146,67 @@ SIGKILL wrapped-ring E2E (t02_recording_e2e::native_shop_flight_history_mmap_rin
 | Real `shop-c1-p1` FULL (`chunk=1024`) | `8,471,002` | `175,351` | `48.31x` | `83.1` | **`19.9 MB`** |
 | Real `w5-c1-p1` FULL (`chunk=20359`) | `10,133,806` | `360,266` | `28.13x` | `319.4` | `76.7 MB` |
 | Real `w5-c1-p1` `IO_ONLY` (effect inputs) | — | `54,631` | — | `48.4` | **`11.6 MB`** |
+
+### 5. Round 2 Review Fixes (`dace6565`, `41149e68` + merged `2dd10f38`)
+
+All 9 Round 1 blind adversarial defects (`#1066`) were fixed at root cause and verified on Linux x86-64 (`boat.dev`, `rustc 1.101.0`, `clang 23.1.8`, sandbox deleted after run):
+
+1. **Oversized `SLMRNG01` record & batch accounting (`04_snapshots_frames.inc`):** `mm_ring_write_rec` takes `fseq`, `seq`, and `ev_cnt`; `s_mm_meta` records `fseq`/`seq`/`cnt`; `s_mm_bfseq`/`s_mm_bseq`/`s_mm_bcnt` track exact batch bounds; `mm_note_drop` clears `RING_FLAG_COMPLETE`, updates `s_mm_drop_ev`/`s_mm_drop_by`/`s_mm_uncov_first`/`s_mm_uncov`, sets `s_rec_complete = 0` and preserves the first `s_incomplete_reason`, and syncs `s_rec_dropped_*` atomics.
+2. **Wrap header commit ordering & `stop_keep_prefix` latch (`04_snapshots_frames.inc`):** when eviction advances `s_mm_rp`, `mm_ring_write_rec` updates `s_mm_fseq`, issues `atomic_thread_fence(memory_order_release)`, writes the header (`mm_write_hdr_raw`), and runs `msync(s_mm_base, 256u, MS_SYNC)` before writing `WRAP_MARKER` or overwriting `dst`. With `s_mm_backp == 0`, overflow/oversized/OOM latches `s_mm_stopped = 1` so smaller later records cannot skip past a dropped record.
+3. **False `complete=true` native ring paths (`04_snapshots_frames.inc`, `05_archive_encoder.inc`, `06_public_init_conn.inc`):** `counters` starts `s_mm_flags = 0u` and notes `counters_only`; `sample_every > 1` drops note `sampled`; `flight_history` filtering in `enc_process_slab` notes `flight_history_filtered` (with non-mmap fallback atomic increments).
+4. **Native `parse_policy` parity (`03_policy_redaction.inc`, `06_public_init_conn.inc`):** accepts `"flight-history"`, `"stop_keep_prefix"`, `"overwrite"`; tracks `s_mm_backp` (reset to `-1` in init, defaulting to `1` for `flight_history` and `0` for `complete`); rejects `"sample"` without `sample_every` and `sample_every` without `"sample"`. Removed a duplicate check accidentally left in `init_deny_matcher_once`.
+5. **Collection-time redaction (`policy.rs`):** `sanitize_request_bytes_bounded` picks the earliest `\r\n\r\n` vs `\n\n` header terminator and checks `\r\n` line endings; `sanitize_request_target` runs `redact_kv_pairs` on `#fragment` containing `=` plus `looks_like_credential` fallback.
+6. **`required_fields` & `max_field_bytes` (`policy.rs`, `request_run.rs`):** added `redact_headers_bounded`, `redact_kv_pairs_bounded`, `sanitize_request_bytes_bounded`; `record_request_start` passes `&mut ev_truncated`; `redact_json_bounded` records dotted lowercase paths; `bound_string` handles limits `<= TRUNCATED_SUFFIX.len()`.
+7. **`Counters`, `WorkerEventBuffer`, `handoff_workers_ordered` (`request_run.rs`):** `Counters` sets `dropped_events`, `dropped_bytes`, `complete = false`, `incomplete_reason = "counters_only"`; `WorkerEventBuffer` calls `compact_live_storage()` when `payloads`/`dict` grow past `2x`/`4x` `max_events` and tracks real `dropped_bytes`; `handoff_workers_ordered` propagates `dropped_bytes`/`bytes_seen`/`bytes_dropped`.
+8. **Prealloc bounds & `uncovered_head.first_seq` (`compact_ring.rs`, `04_snapshots_frames.inc`):** caps `decompress_bytes` initial `Vec::with_capacity` to `min(raw_len, data.len()*4, 65_536)` and `JV_ARR` to `n.min(64)`; stores `uncovered_head_first_seq` in header slot `[96..104]` (fallback `1` if `0`); `recover_ring` reports `"ring_dropped"` when `RING_FLAG_WRAPPED == 0`.
+9. **Multicore sync erasure & `harness_c` consistency (`driver.rs`, `shared.rs`, `build/mod.rs`):** keeps recording enabled for `slime_task_`, `slime_chan_`, `slime_lock_`, `slime_par_for_reduce` and exposes `should_enable_recording(llvm_ir, harness_c)` used consistently across `shared.rs` and `build/mod.rs`.
+
+**Round 2 verification results (Linux x86-64, exact merged HEAD):**
+
+```text
+python3 runtime/tools/amalgamate.py --check
+  # runtime amalgamations fresh: 10 files
+core=4126/4126 (budget 8000), full=47092/47120
+
+clang -std=c11 -O2 -Wall -Wextra -Werror -pthread -Iruntime/slime-rt-record -Iruntime/slime-rt-io -c runtime/slime-rt-record/slime_runtime_record.c -o /tmp/t02_rec_base.o
+clang -std=c11 -O2 -Wall -Wextra -Werror -pthread -DSLIME_RECORD_HEAP=1 -DSLIME_STORE_RECORDING -DSLIME_CAP_DB_ACTIVE -Iruntime/slime-rt-record -Iruntime/slime-rt-io -Iruntime/slime-rt-store -c runtime/slime-rt-record/slime_runtime_record.c -o /tmp/t02_rec_db.o
+  # C_WARN_CHECK_OK (0 warnings both configs)
+
+t02_r2_mm_adv.c (policy parity, oversized single + batch ev_cnt=3 seq 10..12,
+  stop_keep_prefix latch, wrap header commit + fseq/lseq, counters flags=0, sample_every=3):
+  # ASan+UBSan: T02_R2_MM_ADV_PASS
+  # TSan:       T02_R2_MM_ADV_PASS
+
+cargo test --locked -p slime-replay
+  # all 27 test binaries + doc-tests passed, 0 failed
+  # incl. t02_proof_first 8/8, t02_recording_complete 5/5 (new R2 test), t02_compact_ring 4/4, fuzzer 3/3
+cargo test --locked -p slime-llvm --lib recorded_heap          # 2 passed; 0 failed (1.34s)
+cargo test --locked -p slime-llvm --test t14_native_record_link # 2 passed; 0 failed (1.32s)
+cargo test --locked -p slime-cli --test t01_cross_engine_identities # 1 passed; 0 failed (1.47s)
+cargo test --locked -p slime-cli --test t02_recording_e2e       # 4 passed; 0 failed (4.53s)
+cargo test --locked -p slime-cli --test t14b_cli_record_e2e build_release_links_recorder_only_with_record_flag
+  # 1 passed; 0 failed (2.89s)
+
+Erasure check (target/release/slime --target native --release vs --record):
+  ERASURE pure:  off=4832(c651954e48ff,rec=False)  on=4832(c651954e48ff,rec=False)  same=True
+  ERASURE tight: off=4976(871a84a72bdf,rec=False)  on=4976(871a84a72bdf,rec=False)  same=True
+  ERASURE clock: off=5080(d30330e1902f,rec=False)  on=89136(af0b0e9e1454,rec=True)  same=False
+
+SLIME_BIN=target/release/slime python3 bench/v008/cases/record_delta.py --slime target/release/slime
+  # Verified fresh SQLite snapshot bytes, growth, fallback and limits.
+  # slime-rt-store recording/prestate + fault matrix + 5-barrier crash-reopen tests PASS
+  # Verified all 268 events across 64 overlapping intervals, slot reuse and overflow.
+  # Verified four ordered HTTP exchanges across coalesced and fragmented callbacks.
+  # Verified 4,096 allocations from eight concurrent workers.
+SLIME_BIN=target/release/slime python3 bench/v008/cases/record_policy.py --slime target/release/slime --out /tmp/t02_pol
+  # limit-0 / limit-4096 / ring-short / ring-zero prove+test -> E_INCONCLUSIVE_TRUNCATED ['incomplete_recording']
+  # Native policy, retention, truncation and publication checks passed
+
+bash tools/check_docs_codeblocks.sh
+  # OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)
+cargo clippy --locked --workspace --all-targets -- -D warnings
+  # 0 warnings, 0 errors (23.98s)
+```
 
 ## Controls
 
