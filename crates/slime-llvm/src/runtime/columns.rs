@@ -57,7 +57,7 @@ fn col_meta_for(m: &Module, etid: u32, target: Target) -> (String, bool, Vec<(St
                 _ => None,
             };
             let (sz, _) = storage_layout(m, &ty, target, width);
-            (storage_type(m, &ty, width), ty, sz.max(1) as u64)
+            (storage_type(m, &ty, width), ty, sz as u64)
         })
         .collect();
     (row_ty, is_struct, cols)
@@ -720,6 +720,8 @@ pub(crate) fn emit_columns_retain_mut(
     let cb = &em.m.functions[callback.index()];
     let cb_name = cb.name.clone();
     let dirty = table_retain::dirty_columns(em.m, cb, &elem_ty, col_meta.len());
+    let touched = slime_mir::analyze_field_usage(em.m, &elem_ty, &[cb]).touched_fields();
+    let has_nonzero_col = col_meta.iter().any(|(_, _, sz)| *sz > 0);
     let helper_name = format!("__slime_col{}_retain_{}", etid.0, callback.0);
     if !pending_retain_fns.iter().any(|s| s.starts_with(&format!("define internal i32 @{helper_name}("))) {
         // The owned-row path above always runs destructors. Only skip the
@@ -740,6 +742,7 @@ pub(crate) fn emit_columns_retain_mut(
             is_struct,
             &col_meta,
             &dirty,
+            &touched,
             &extra_params,
             em.tbaa,
             em.opts.opt_level == OptLevel::O3 && is_aarch64_native(em.opts),
@@ -750,17 +753,27 @@ pub(crate) fn emit_columns_retain_mut(
     let l_done = em.next_lbl("cret_done");
     let _ = writeln!(em.out, "  br i1 {non_empty}, label %{l_call}, label %{l_done}");
     let _ = writeln!(em.out, "{l_call}:");
-    let cols_p = em.next_tmp();
-    let cols = em.next_tmp();
-    let _ = writeln!(em.out, "  {cols_p} = getelementptr %slime.Columns, ptr {cptr}, i32 0, i32 0");
-    let _ = writeln!(em.out, "  {cols} = load ptr, ptr {cols_p}{hdr_tbaa}");
     let mut call_args = Vec::with_capacity(col_meta.len() + 1 + extra_vals.len());
-    for ci in 0..col_meta.len() {
-        let cp = em.next_tmp();
-        let col = em.next_tmp();
-        let _ = writeln!(em.out, "  {cp} = getelementptr ptr, ptr {cols}, i32 {ci}");
-        let _ = writeln!(em.out, "  {col} = load ptr, ptr {cp}{cols_tbaa}");
-        call_args.push(format!("ptr {col}"));
+    if has_nonzero_col {
+        let cols_p = em.next_tmp();
+        let cols = em.next_tmp();
+        let _ = writeln!(em.out, "  {cols_p} = getelementptr %slime.Columns, ptr {cptr}, i32 0, i32 0");
+        let _ = writeln!(em.out, "  {cols} = load ptr, ptr {cols_p}{hdr_tbaa}");
+        for (ci, (_, _, sz)) in col_meta.iter().enumerate() {
+            if *sz == 0 {
+                call_args.push("ptr null".to_owned());
+                continue;
+            }
+            let cp = em.next_tmp();
+            let col = em.next_tmp();
+            let _ = writeln!(em.out, "  {cp} = getelementptr ptr, ptr {cols}, i32 {ci}");
+            let _ = writeln!(em.out, "  {col} = load ptr, ptr {cp}{cols_tbaa}");
+            call_args.push(format!("ptr {col}"));
+        }
+    } else {
+        for _ in 0..col_meta.len() {
+            call_args.push("ptr null".to_owned());
+        }
     }
     call_args.push(format!("i32 {orig_len}"));
     call_args.extend(extra_vals);
@@ -782,14 +795,23 @@ fn build_bitmask_compactor_fn(
     is_struct: bool,
     col_meta: &[(String, Type, u64)],
     dirty: &[bool],
+    touched: &[bool],
     extra_params: &[(String, String)],
     tbaa: &crate::tbaa::Tbaa,
     scan_bits: bool,
 ) -> String {
     let mut s = String::with_capacity(4096);
     let row_lty = llvm_type(m, elem_ty);
-    let mut sig_params: Vec<String> = (0..col_meta.len())
-        .map(|ci| format!("ptr noalias %c{ci}"))
+    let mut sig_params: Vec<String> = col_meta
+        .iter()
+        .enumerate()
+        .map(|(ci, (_, _, sz))| {
+            if *sz == 0 {
+                format!("ptr %c{ci}")
+            } else {
+                format!("ptr noalias %c{ci}")
+            }
+        })
         .collect();
     sig_params.push("i32 %orig_len".to_owned());
     for (p, _) in extra_params {
@@ -809,9 +831,17 @@ fn build_bitmask_compactor_fn(
     }
     let cb_args = cb_args.join(", ");
     // Load the whole row before writing any destination. Moving a survivor
-    // copies clean fields too, while in-place updates only write dirty fields.
+    // copies clean fields too, while in-place updates skip cold/clean columns
+    // and zero-sized columns never dereference their null buffer.
     let emit_row = |s: &mut String, prefix: &str, src: &str, dst: Option<&str>| {
-        for (ci, (cty, orig_ty, _)) in col_meta.iter().enumerate() {
+        for (ci, (cty, orig_ty, sz)) in col_meta.iter().enumerate() {
+            if *sz == 0
+                || (dst.is_none()
+                    && !touched.get(ci).copied().unwrap_or(true)
+                    && !dirty.get(ci).copied().unwrap_or(true))
+            {
+                continue;
+            }
             let ctbaa = tbaa.col_suffix(ci, orig_ty);
             let _ = writeln!(s, "  %{prefix}lep{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 {src}");
             let _ = writeln!(s, "  %{prefix}lv{ci} = load {cty}, ptr %{prefix}lep{ci}{ctbaa}");
@@ -823,7 +853,10 @@ fn build_bitmask_compactor_fn(
             }
         }
         let _ = writeln!(s, "  %{prefix}keep = call i1 @{cb_name}({cb_args})");
-        for (ci, ((cty, orig_ty, _), &is_dirty)) in col_meta.iter().zip(dirty.iter()).enumerate() {
+        for (ci, ((cty, orig_ty, sz), &is_dirty)) in col_meta.iter().zip(dirty.iter()).enumerate() {
+            if *sz == 0 {
+                continue;
+            }
             if dst.is_none() && !is_dirty {
                 continue;
             }
@@ -908,10 +941,17 @@ fn build_bitmask_compactor_fn(
     } else {
         let _ = writeln!(s, "  %dense_runs = icmp ugt i64 %trans, {threshold}");
     }
-    let alternating_loop = loops.filter(|_| col_meta.iter().all(|(_, ty, size)| {
-        matches!(size, 1 | 2 | 4 | 8)
-            && matches!(ty, Type::I32 | Type::U32 | Type::I64 | Type::U64 | Type::F32 | Type::F64 | Type::Vec2)
-    }));
+    let alternating_loop = loops.filter(|_| {
+        col_meta.iter().any(|(_, _, size)| *size > 0)
+            && col_meta.iter().all(|(_, ty, size)| {
+                *size == 0
+                    || (matches!(size, 1 | 2 | 4 | 8)
+                        && matches!(
+                            ty,
+                            Type::I32 | Type::U32 | Type::I64 | Type::U64 | Type::F32 | Type::F64 | Type::Vec2
+                        ))
+            })
+    });
     let alternating = alternating_loop.is_some();
     let scatter_entry = if alternating { "scatter_select" } else { "cmp_prep" };
     let dense_target = if alternating { "scatter_select" } else { "scatter_hdr" };
@@ -935,7 +975,10 @@ fn build_bitmask_compactor_fn(
     let _ = writeln!(s, "  %ssrc_idx = add i32 %base, %sj");
     let _ = writeln!(s, "  %ssrc64 = zext i32 %ssrc_idx to i64");
     let _ = writeln!(s, "  %sdst64 = zext i32 %sw to i64");
-    for (ci, (cty, orig_ty, _)) in col_meta.iter().enumerate() {
+    for (ci, (cty, orig_ty, sz)) in col_meta.iter().enumerate() {
+        if *sz == 0 {
+            continue;
+        }
         let ctbaa = tbaa.col_suffix(ci, orig_ty);
         let _ = writeln!(s, "  %ss{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 %ssrc64");
         let _ = writeln!(s, "  %svx{ci} = load {cty}, ptr %ss{ci}{ctbaa}");
@@ -987,7 +1030,10 @@ fn build_bitmask_compactor_fn(
         let _ = writeln!(s, "  br i1 %is_one, label %copy_one, label %copy_run");
 
         let _ = writeln!(s, "copy_one:");
-        for (ci, (cty, orig_ty, _)) in col_meta.iter().enumerate() {
+        for (ci, (cty, orig_ty, sz)) in col_meta.iter().enumerate() {
+            if *sz == 0 {
+                continue;
+            }
             let ctbaa = tbaa.col_suffix(ci, orig_ty);
             let _ = writeln!(s, "  %os{ci} = getelementptr {cty}, ptr %c{ci}, i64 %src64");
             let _ = writeln!(s, "  %ov{ci} = load {cty}, ptr %os{ci}{ctbaa}");
@@ -999,6 +1045,9 @@ fn build_bitmask_compactor_fn(
         let _ = writeln!(s, "copy_run:");
     }
     for (ci, (cty, _, sz)) in col_meta.iter().enumerate() {
+        if *sz == 0 {
+            continue;
+        }
         let _ = writeln!(s, "  %rs{ci} = getelementptr {cty}, ptr %c{ci}, i64 %src64");
         let _ = writeln!(s, "  %rd{ci} = getelementptr {cty}, ptr %c{ci}, i64 %dst64");
         let _ = writeln!(s, "  %rb{ci} = mul i64 %rlen64, {sz}");
@@ -1206,6 +1255,9 @@ fn emit_alternating_compaction(
     let _ = writeln!(out, "  %alt_src = or i64 %alt_src_base, %alt_offset");
     let _ = writeln!(out, "  %alt_dst = add i64 %alt_dst_base, %alt_i");
     for (column, (storage, ty, size)) in columns.iter().enumerate() {
+        if *size == 0 {
+            continue;
+        }
         let bits = size * 8;
         let ctbaa = tbaa.col_suffix(column, ty);
         let _ = writeln!(out, "  %alt_from{column} = getelementptr inbounds {storage}, ptr %c{column}, i64 %alt_src");
