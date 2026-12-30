@@ -191,7 +191,7 @@ impl<'a> Parser<'a> {
                     let _ = self.expect(&TokenKind::Colon, " after const generic parameter name");
                     let ty = self.parse_type();
                     let default = if self.eat(&TokenKind::Eq).is_some() {
-                        Some(self.parse_expr(false))
+                        Some(self.parse_expr_bp(9, false))
                     } else {
                         None
                     };

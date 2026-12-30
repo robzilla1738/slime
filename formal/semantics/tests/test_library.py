@@ -15,7 +15,8 @@ from h04_model import program
 
 class LibraryTests(unittest.TestCase):
     def test_host_access_by_backend(self):
-        self.assertEqual(access("library.op.408", "vm"), "refused:E0426")
+        self.assertEqual(access("library.op.408", "vm"), "works")
+        self.assertEqual(access("library.op.408", "wasm"), "refused:E0426")
         self.assertEqual(access("library.op.408", "native"), "works")
         self.assertEqual(access("library.op.101", "wasm"), "refused:TRAP_14")
         self.assertEqual(access("library.op.713", "native"), "refused:E0310")

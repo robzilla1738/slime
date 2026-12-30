@@ -92,12 +92,134 @@ pub fn check_and_insert_drops_reusing(
 }
 
 pub(crate) struct DropPlan {
-    /// (block, statement) -> (old destination, optional RHS staging type).
-    pub(crate) before_stmt: BTreeMap<(usize, usize), (Place, Option<Type>)>,
-    /// Insert `Drop(local)` right before the terminator of block `block_idx`.
-    pub(crate) before_term: Vec<(usize, LocalId, Span)>,
-    /// Insert `Drop(local)` along CFG edge `(pred, succ)`.
-    pub(crate) on_edge: Vec<(usize, usize, LocalId, Span)>,
+    /// (block, statement) -> (old destination sub-places, optional RHS staging type).
+    pub(crate) before_stmt: BTreeMap<(usize, usize), (Vec<Place>, Option<Type>)>,
+    /// Insert `Drop(place)` right before the terminator of block `block_idx`.
+    pub(crate) before_term: Vec<(usize, Place, Span)>,
+    /// Insert `Drop(place)` along CFG edge `(pred, succ)`.
+    pub(crate) on_edge: Vec<(usize, usize, Place, Span)>,
+}
+
+fn collect_live_drop_places(
+    module: &Module,
+    ty: &Type,
+    place: &Place,
+    prefix: &mut Vec<StaticProj>,
+    moved: &BTreeSet<Vec<StaticProj>>,
+    out: &mut Vec<Place>,
+) {
+    if moved.iter().any(|m| m.len() <= prefix.len() && prefix.starts_with(m)) {
+        return;
+    }
+    let has_moved_child = moved.iter().any(|m| m.len() > prefix.len() && m.starts_with(prefix));
+    if !has_moved_child {
+        if module.type_needs_drop(ty) {
+            out.push(place.clone());
+        }
+        return;
+    }
+    match ty {
+        Type::Struct(sid) => {
+            if let Some(def) = module.structs.get(sid.index()) {
+                for (i, f) in def.fields.iter().enumerate().rev() {
+                    prefix.push(StaticProj::Field(i as u32));
+                    collect_live_drop_places(module, &f.ty, &place.clone().field(i as u32), prefix, moved, out);
+                    prefix.pop();
+                }
+            }
+        }
+        Type::Tuple(elems) => {
+            for (i, elem) in elems.iter().enumerate().rev() {
+                prefix.push(StaticProj::Field(i as u32));
+                collect_live_drop_places(module, elem, &place.clone().field(i as u32), prefix, moved, out);
+                prefix.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn drop_places_for_state(
+    module: &Module,
+    ty: &Type,
+    base: Place,
+    view: MoveStateView<'_>,
+) -> Vec<Place> {
+    match view {
+        MoveStateView::Init | MoveStateView::PartialUnknown => vec![base],
+        MoveStateView::PartialMoved(moved) => {
+            let mut out = Vec::new();
+            let mut prefix = Vec::new();
+            collect_live_drop_places(module, ty, &base, &mut prefix, moved, &mut out);
+            out
+        }
+        MoveStateView::Uninit | MoveStateView::Moved | MoveStateView::MaybeMoved => Vec::new(),
+    }
+}
+
+fn collect_moved_diff_drops(
+    module: &Module,
+    ty: &Type,
+    place: &Place,
+    prefix: &mut Vec<StaticProj>,
+    pred_moved: Option<&BTreeSet<Vec<StaticProj>>>,
+    succ_moved: &BTreeSet<Vec<StaticProj>>,
+    out: &mut Vec<Place>,
+) {
+    if pred_moved.is_some_and(|pm| pm.iter().any(|m| m.len() <= prefix.len() && prefix.starts_with(m))) {
+        return;
+    }
+    if succ_moved.iter().any(|m| m.len() <= prefix.len() && prefix.starts_with(m)) {
+        // Moved in successor, still initialized in predecessor (or partially moved inside).
+        match pred_moved {
+            None => {
+                if module.type_needs_drop(ty) {
+                    out.push(place.clone());
+                }
+            }
+            Some(pm) => collect_live_drop_places(module, ty, place, prefix, pm, out),
+        }
+        return;
+    }
+    let descends = succ_moved.iter().any(|m| m.len() > prefix.len() && m.starts_with(prefix));
+    if !descends {
+        return;
+    }
+    match ty {
+        Type::Struct(sid) => {
+            if let Some(def) = module.structs.get(sid.index()) {
+                for (i, f) in def.fields.iter().enumerate().rev() {
+                    prefix.push(StaticProj::Field(i as u32));
+                    collect_moved_diff_drops(
+                        module,
+                        &f.ty,
+                        &place.clone().field(i as u32),
+                        prefix,
+                        pred_moved,
+                        succ_moved,
+                        out,
+                    );
+                    prefix.pop();
+                }
+            }
+        }
+        Type::Tuple(elems) => {
+            for (i, elem) in elems.iter().enumerate().rev() {
+                prefix.push(StaticProj::Field(i as u32));
+                collect_moved_diff_drops(
+                    module,
+                    elem,
+                    &place.clone().field(i as u32),
+                    prefix,
+                    pred_moved,
+                    succ_moved,
+                    out,
+                );
+                prefix.pop();
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Cleanup after a call consumed its arguments but failed to produce a result.
@@ -123,7 +245,10 @@ pub fn call_failure_drops(
         // Verification stages projected destinations and drops overwritten values
         // before calling. The result slot is initialized only on the normal edge.
         let result = dst.as_ref().map(|p| p.local);
-        let locals = exit_drops(module, func, &state).filter(|l| Some(*l) != result);
+        let mut seen = BTreeSet::new();
+        let locals = exit_drops(module, func, &state)
+            .map(|p| p.local)
+            .filter(|l| Some(*l) != result && seen.insert(*l));
         drops.insert(id, locals.collect());
     }
     drops
@@ -133,12 +258,20 @@ pub(crate) fn exit_drops<'a>(
     module: &'a Module,
     func: &'a Function,
     state: &'a FlowState<'_>,
-) -> impl Iterator<Item = LocalId> + 'a {
-    func.locals.iter().rev().filter_map(move |local| {
+) -> impl Iterator<Item = Place> + 'a {
+    func.locals.iter().rev().flat_map(move |local| {
         let id = local.id;
-        (state.moves.owns_storage(id.index())
-            && (module.type_needs_drop(&local.ty) || state.heap_allocs.contains(&id)))
-            .then_some(id)
+        let idx = id.index();
+        if !state.moves.owns_storage(idx) {
+            return Vec::new();
+        }
+        if state.heap_allocs.contains(&id) {
+            return vec![Place::local(id)];
+        }
+        if !module.type_needs_drop(&local.ty) {
+            return Vec::new();
+        }
+        drop_places_for_state(module, &local.ty, Place::local(id), state.moves.get(idx))
     })
 }
 
@@ -297,13 +430,51 @@ pub(crate) fn analyze_function(module: &Module, func: &Function) -> Analysis {
         for succ in func.blocks[b].terminator.successors() {
             let s = succ.index();
             if let Some(ref succ_in) = in_states[s] {
-                // Only needed when `succ_in` is MaybeMoved/Moved while `b`'s exit is Init.
-                state.moves.edge_drop_candidates(&succ_in.moves, |l_idx| {
+                // Drop live fields initialized on exit from `b` that are moved/maybe-moved/partially-moved in `succ`.
+                state.moves.edge_drop_candidates_with_partial(&succ_in.moves, |l_idx| {
                     let lid = LocalId(l_idx as u32);
-                    if !liveness.live_in[s].contains(&lid)
-                        && (module.type_needs_drop(&func.locals[l_idx].ty) || state.heap_allocs.contains(&lid))
-                    {
-                        plan.on_edge.push((b, s, lid, func.blocks[b].terminator.span()));
+                    let ty = &func.locals[l_idx].ty;
+                    let is_heap = state.heap_allocs.contains(&lid);
+                    if !module.type_needs_drop(ty) && !is_heap {
+                        return;
+                    }
+                    let span = func.blocks[b].terminator.span();
+                    let pred_view = state.moves.get(l_idx);
+                    match succ_in.moves.get(l_idx) {
+                        MoveStateView::PartialMoved(succ_moved) => {
+                            let pred_moved = match pred_view {
+                                MoveStateView::PartialMoved(pm) => Some(pm),
+                                MoveStateView::Init => None,
+                                _ => return,
+                            };
+                            let mut places = Vec::new();
+                            let mut prefix = Vec::new();
+                            collect_moved_diff_drops(
+                                module,
+                                ty,
+                                &Place::local(lid),
+                                &mut prefix,
+                                pred_moved,
+                                succ_moved,
+                                &mut places,
+                            );
+                            for place in places {
+                                plan.on_edge.push((b, s, place, span));
+                            }
+                        }
+                        MoveStateView::Moved | MoveStateView::MaybeMoved => {
+                            if liveness.live_in[s].contains(&lid) {
+                                return;
+                            }
+                            if is_heap {
+                                plan.on_edge.push((b, s, Place::local(lid), span));
+                            } else {
+                                for place in drop_places_for_state(module, ty, Place::local(lid), pred_view) {
+                                    plan.on_edge.push((b, s, place, span));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -409,13 +580,22 @@ pub(crate) fn transfer_block(
     );
 }
 
-pub(crate) fn can_hold_borrow(module: &Module, ty: &Type, seen: &mut BTreeSet<(bool, usize)>) -> bool {
+pub(crate) fn can_hold_borrow(module: &Module, ty: &Type, seen: &mut BTreeSet<(u8, usize)>) -> bool {
     match ty {
         Type::Ref { .. } | Type::Slice { .. } | Type::ColumnsView { .. } => true,
         Type::Tuple(elems) => elems.iter().any(|t| can_hold_borrow(module, t, seen)),
         Type::Array(elem, _) => can_hold_borrow(module, elem, seen),
+        Type::Table(id) | Type::Columns(id) => {
+            if !seen.insert((2, id.index())) {
+                return false;
+            }
+            module
+                .table_types
+                .get(id.index())
+                .is_some_and(|tt| can_hold_borrow(module, &tt.elem_ty, seen))
+        }
         Type::Struct(sid) => {
-            if !seen.insert((false, sid.index())) {
+            if !seen.insert((0, sid.index())) {
                 return false;
             }
             module.structs[sid.index()]
@@ -424,7 +604,7 @@ pub(crate) fn can_hold_borrow(module: &Module, ty: &Type, seen: &mut BTreeSet<(b
                 .any(|f| can_hold_borrow(module, &f.ty, seen))
         }
         Type::Enum(eid) => {
-            if !seen.insert((true, eid.index())) {
+            if !seen.insert((1, eid.index())) {
                 return false;
             }
             module.enums[eid.index()]
@@ -432,6 +612,45 @@ pub(crate) fn can_hold_borrow(module: &Module, ty: &Type, seen: &mut BTreeSet<(b
                 .iter()
                 .flat_map(|v| &v.payload)
                 .any(|t| can_hold_borrow(module, t, seen))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn can_hold_mut_borrow(module: &Module, ty: &Type, seen: &mut BTreeSet<(u8, usize)>) -> bool {
+    match ty {
+        Type::Ref { mutable, inner } => *mutable || can_hold_mut_borrow(module, inner, seen),
+        Type::Slice { mutable, elem } => *mutable || can_hold_mut_borrow(module, elem, seen),
+        Type::ColumnsView { mutable, .. } => *mutable,
+        Type::Tuple(elems) => elems.iter().any(|t| can_hold_mut_borrow(module, t, seen)),
+        Type::Array(elem, _) => can_hold_mut_borrow(module, elem, seen),
+        Type::Table(id) | Type::Columns(id) => {
+            if !seen.insert((2, id.index())) {
+                return false;
+            }
+            module
+                .table_types
+                .get(id.index())
+                .is_some_and(|tt| can_hold_mut_borrow(module, &tt.elem_ty, seen))
+        }
+        Type::Struct(sid) => {
+            if !seen.insert((0, sid.index())) {
+                return false;
+            }
+            module.structs[sid.index()]
+                .fields
+                .iter()
+                .any(|f| can_hold_mut_borrow(module, &f.ty, seen))
+        }
+        Type::Enum(eid) => {
+            if !seen.insert((1, eid.index())) {
+                return false;
+            }
+            module.enums[eid.index()]
+                .variants
+                .iter()
+                .flat_map(|v| &v.payload)
+                .any(|t| can_hold_mut_borrow(module, t, seen))
         }
         _ => false,
     }

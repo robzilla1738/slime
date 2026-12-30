@@ -24,9 +24,20 @@ impl Checker<'_> {
             let ty = if let Some(t) = &p.ty {
                 self.lower_hir_type(t)
             } else if p.is_self {
-                f.owner
-                    .map(|o| self_type_for_def(self.hir, o))
-                    .unwrap_or(Ty::Error)
+                if let Some(o) = f.owner {
+                    self_type_for_def(self.hir, o)
+                } else if let Some(imp) = self
+                    .hir
+                    .impls
+                    .iter()
+                    .find(|imp| imp.methods.contains(&f.def_id))
+                {
+                    resolve_hir_type(self.hir, &imp.target)
+                } else if let Some(tid) = f.trait_id {
+                    self_type_for_def(self.hir, tid)
+                } else {
+                    Ty::Error
+                }
             } else {
                 Ty::Error
             };
@@ -49,11 +60,14 @@ impl Checker<'_> {
                 p.refinement.clone(),
             ));
         }
-        let ret = f
-            .ret
-            .as_ref()
-            .map(|t| self.lower_hir_type(t))
-            .unwrap_or(Ty::Unit);
+        let ret = if f.opaque_ret_bounds.is_some() {
+            self.tctx.fresh(InferKind::General)
+        } else {
+            f.ret
+                .as_ref()
+                .map(|t| self.lower_hir_type(t))
+                .unwrap_or(Ty::Unit)
+        };
         let generic_bounds = self.resolve_generic_bounds(f);
         let mut loan_diags = Vec::new();
         let return_loans = views::resolve_return_loans(self.hir, f, &ret, &mut loan_diags, true);
@@ -169,6 +183,7 @@ impl Checker<'_> {
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
         self.move_access_exprs.clear();
+        self.opaque_locals.clear();
         for p in &t.params {
             let ty = self.lower_hir_type(&p.ty);
             let mut visited = HashSet::new();
@@ -340,6 +355,7 @@ impl Checker<'_> {
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
         self.move_access_exprs.clear();
+        self.opaque_locals.clear();
 
         let saved_moved = self.moved_locals.clone();
         let saved_views = self.borrowed_views.clone();
@@ -408,6 +424,31 @@ impl Checker<'_> {
         if ret_ty != Ty::Unit && !self.tctx.unify_coerce(&body_ty, &ret_ty) {
             let tail_span = body.tail.as_ref().map(|t| t.span).unwrap_or(body.span);
             self.type_mismatch(tail_span, &ret_ty, &body_ty);
+        }
+        if let Some(bounds) = &f.opaque_ret_bounds {
+            let concrete_ret = self.tctx.zonk(&ret_ty, true);
+            if !matches!(concrete_ret, Ty::Error | Ty::Never | Ty::Infer(_)) {
+                self.opaque_returns.insert(f.def_id, concrete_ret.clone());
+                for (tid_opt, bname, bspan) in bounds {
+                    if !crate::checker::traits::coherence::type_satisfies_bound(
+                        self.hir,
+                        &concrete_ret,
+                        *tid_opt,
+                        bname,
+                        &self.active_type_param_bounds,
+                    ) {
+                        let ret_disp = concrete_ret.display(self.hir);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "opaque return type `{ret_disp}` does not satisfy trait bound `{bname}`"
+                            ))
+                            .with_code("E0318")
+                            .with_primary(*bspan, format!("`{ret_disp}` does not implement `{bname}`"))
+                            .with_help(format!("implement `impl {bname} for {ret_disp} {{ ... }}`")),
+                        );
+                    }
+                }
+            }
         }
         self.check_function_value_bounds();
         if let Some(ref tail) = body.tail {
@@ -502,7 +543,24 @@ impl Checker<'_> {
                 let ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
                 let init_ty = self.check_expr(init, ann_ty.as_ref());
                 let final_ty = if let Some(ref ann) = ann_ty {
-                    if matches!(init.kind, HirExprKind::FormatString { .. })
+                    if let Some(bounds) = self.opaque_exprs.get(&init.id) {
+                        let resolved_ann = self.tctx.resolve(ann);
+                        if !matches!(resolved_ann, Ty::Error | Ty::Infer(_)) {
+                            let names = bounds
+                                .iter()
+                                .map(|(_, n, _)| n.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" + ");
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "cannot assign opaque return type `impl {names}` to concrete type `{}`",
+                                    resolved_ann.display(self.hir)
+                                ))
+                                .with_code("E0301")
+                                .with_primary(init.span, "concrete type behind `impl Trait` is hidden from callers"),
+                            );
+                        }
+                    } else if matches!(init.kind, HirExprKind::FormatString { .. })
                         && self.tctx.resolve(ann) == Ty::Str
                     {
                         self.diagnostics.push(
@@ -563,6 +621,11 @@ impl Checker<'_> {
                     self.record_move(init, &final_ty);
                 }
                 self.bind_pattern(pattern, &final_ty);
+                if let HirPatternKind::Binding { local, subpattern: None, .. } = &pattern.kind {
+                    if let Some(bounds) = self.opaque_exprs.get(&init.id).cloned() {
+                        self.opaque_locals.insert(*local, bounds);
+                    }
+                }
                 if else_branch.is_none()
                     && !matches!(pattern.kind, HirPatternKind::Binding { subpattern: None, .. } | HirPatternKind::Wildcard)
                     && !crate::exhaust::is_irrefutable(self.hir, &self.tctx.zonk(&final_ty, true),

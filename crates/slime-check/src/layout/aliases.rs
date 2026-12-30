@@ -17,8 +17,36 @@ pub(crate) fn contains_view_inner(hir: &HirModule, ty: &Ty, visiting: &mut HashS
                 }
                 if visiting.insert(*id) {
                     let any = s.fields.iter().any(|f| {
-                        let fty = resolve_hir_type(hir, &f.ty);
+                        let mut fty = resolve_hir_type(hir, &f.ty);
+                        if !fields.is_empty() {
+                            fty = subst_ty(&fty, fields);
+                        }
                         contains_view_inner(hir, &fty, visiting)
+                    });
+                    visiting.remove(id);
+                    if any {
+                        return true;
+                    }
+                }
+            }
+            if let Some(e) = hir.enums.get(id) {
+                if visiting.insert(*id) {
+                    let any = e.variants.iter().any(|v| match &v.kind {
+                        slime_hir::HirVariantKind::Unit => false,
+                        slime_hir::HirVariantKind::Tuple(tys) => tys.iter().any(|t| {
+                            let mut fty = resolve_hir_type(hir, t);
+                            if !fields.is_empty() {
+                                fty = subst_ty(&fty, fields);
+                            }
+                            contains_view_inner(hir, &fty, visiting)
+                        }),
+                        slime_hir::HirVariantKind::Struct(fs) => fs.iter().any(|f| {
+                            let mut fty = resolve_hir_type(hir, &f.ty);
+                            if !fields.is_empty() {
+                                fty = subst_ty(&fty, fields);
+                            }
+                            contains_view_inner(hir, &fty, visiting)
+                        }),
                     });
                     visiting.remove(id);
                     if any {
@@ -82,20 +110,42 @@ impl Checker<'_> {
                     }
                     Some(Resolution::Def(did)) => {
                         if let Some(sig) = self.fn_sigs.get(did) {
-                            for (arg_index, param_index) in
-                                views::call_arg_param_indices(sig, false, args)
-                            {
-                                if sig.return_loans.borrows_param(param_index) {
-                                    for place in views::storage_place_paths(
-                                        self.hir,
-                                        &args[arg_index].value,
-                                        &self.expr_types,
-                                        &self.fn_sigs,
-                                        &self.call_trait_ids,
-                                        &self.borrowed_views,
-                                    ) {
-                                        self.add_storage_alias_place(place, out);
-                                    }
+                            let slots = views::call_arg_param_indices(sig, false, args);
+                            let borrowed: Vec<usize> = if !sig.return_loans.is_empty() {
+                                slots
+                                    .into_iter()
+                                    .filter(|(_, p)| sig.return_loans.borrows_param(*p))
+                                    .map(|(a, _)| a)
+                                    .collect()
+                            } else {
+                                let arg_exprs: Vec<_> = slots
+                                    .iter()
+                                    .map(|&(ai, pi)| (pi, &args[ai].value))
+                                    .collect();
+                                let gen = views::generic_ret_borrowed_params(
+                                    self.hir,
+                                    sig,
+                                    self.expr_types.get(&expr.id),
+                                    None,
+                                    &arg_exprs,
+                                    &self.expr_types,
+                                );
+                                slots
+                                    .into_iter()
+                                    .filter(|(_, p)| gen.contains(p))
+                                    .map(|(a, _)| a)
+                                    .collect()
+                            };
+                            for arg_index in borrowed {
+                                for place in views::storage_place_paths(
+                                    self.hir,
+                                    &args[arg_index].value,
+                                    &self.expr_types,
+                                    &self.fn_sigs,
+                                    &self.call_trait_ids,
+                                    &self.borrowed_views,
+                                ) {
+                                    self.add_storage_alias_place(place, out);
                                 }
                             }
                         }
@@ -114,33 +164,44 @@ impl Checker<'_> {
                 )
                 .and_then(|mid| self.fn_sigs.get(&mid));
                 if let Some(sig) = sig {
-                    if !sig.return_loans.is_empty() {
-                        if sig.return_loans.borrows_param(0) {
+                    let slots = views::call_arg_param_indices(sig, true, args);
+                    let gen = if sig.return_loans.is_empty() {
+                        let mut arg_exprs = vec![(0, base.as_ref())];
+                        arg_exprs.extend(slots.iter().map(|&(ai, pi)| (pi, &args[ai].value)));
+                        views::generic_ret_borrowed_params(
+                            self.hir,
+                            sig,
+                            self.expr_types.get(&expr.id),
+                            None,
+                            &arg_exprs,
+                            &self.expr_types,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    if sig.return_loans.borrows_param(0) || gen.contains(&0) {
+                        for place in views::storage_place_paths(
+                            self.hir,
+                            base,
+                            &self.expr_types,
+                            &self.fn_sigs,
+                            &self.call_trait_ids,
+                            &self.borrowed_views,
+                        ) {
+                            self.add_storage_alias_place(place, out);
+                        }
+                    }
+                    for (arg_index, param_index) in slots {
+                        if sig.return_loans.borrows_param(param_index) || gen.contains(&param_index) {
                             for place in views::storage_place_paths(
                                 self.hir,
-                                base,
+                                &args[arg_index].value,
                                 &self.expr_types,
                                 &self.fn_sigs,
                                 &self.call_trait_ids,
                                 &self.borrowed_views,
                             ) {
                                 self.add_storage_alias_place(place, out);
-                            }
-                        }
-                        for (arg_index, param_index) in
-                            views::call_arg_param_indices(sig, true, args)
-                        {
-                            if sig.return_loans.borrows_param(param_index) {
-                                for place in views::storage_place_paths(
-                                    self.hir,
-                                    &args[arg_index].value,
-                                    &self.expr_types,
-                                    &self.fn_sigs,
-                                    &self.call_trait_ids,
-                                    &self.borrowed_views,
-                                ) {
-                                    self.add_storage_alias_place(place, out);
-                                }
                             }
                         }
                     }
@@ -458,10 +519,27 @@ impl Checker<'_> {
                 }
                 Some(Resolution::Def(did)) => {
                     if let Some(sig) = self.fn_sigs.get(did) {
-                        for (arg_index, param_index) in
-                            views::call_arg_param_indices(sig, false, args)
-                        {
-                            if sig.return_loans.borrows_param(param_index) {
+                        let slots = views::call_arg_param_indices(sig, false, args);
+                        let gen = if sig.return_loans.is_empty() {
+                            let arg_exprs: Vec<_> = slots
+                                .iter()
+                                .map(|&(ai, pi)| (pi, &args[ai].value))
+                                .collect();
+                            views::generic_ret_borrowed_params(
+                                self.hir,
+                                sig,
+                                self.expr_types.get(&expr.id),
+                                None,
+                                &arg_exprs,
+                                &self.expr_types,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        for (arg_index, param_index) in slots {
+                            if sig.return_loans.borrows_param(param_index)
+                                || gen.contains(&param_index)
+                            {
                                 self.collect_view_sources(&args[arg_index].value, sources);
                             }
                         }
@@ -510,13 +588,28 @@ impl Checker<'_> {
                 let sig = views::resolve_method_def(self.hir, base, method, expr.id, &self.expr_types, &self.call_trait_ids)
                     .and_then(|mid| self.fn_sigs.get(&mid));
                 if let Some(sig) = sig {
-                    if sig.return_loans.borrows_param(0) {
+                    let slots = views::call_arg_param_indices(sig, true, args);
+                    let gen = if sig.return_loans.is_empty() {
+                        let mut arg_exprs = vec![(0, base.as_ref())];
+                        arg_exprs.extend(slots.iter().map(|&(ai, pi)| (pi, &args[ai].value)));
+                        views::generic_ret_borrowed_params(
+                            self.hir,
+                            sig,
+                            self.expr_types.get(&expr.id),
+                            None,
+                            &arg_exprs,
+                            &self.expr_types,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    if sig.return_loans.borrows_param(0) || gen.contains(&0) {
                         self.collect_view_sources(base, sources);
                     }
-                    for (arg_index, param_index) in
-                        views::call_arg_param_indices(sig, true, args)
-                    {
-                        if sig.return_loans.borrows_param(param_index) {
+                    for (arg_index, param_index) in slots {
+                        if sig.return_loans.borrows_param(param_index)
+                            || gen.contains(&param_index)
+                        {
                             self.collect_view_sources(&args[arg_index].value, sources);
                         }
                     }

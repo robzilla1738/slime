@@ -2792,6 +2792,59 @@ pub fn verify_semantic_contracts(
                 );
             }
         }
+        let contains_type_ident = |haystack: &str, needle: &str| {
+            if needle.is_empty() {
+                return false;
+            }
+            let is_type_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.';
+            let hb = haystack.as_bytes();
+            let nb = needle.len();
+            let mut from = 0;
+            while let Some(rel) = haystack[from..].find(needle) {
+                let start = from + rel;
+                let end = start + nb;
+                let left_ok = start == 0 || !is_type_ident_byte(hb[start - 1]);
+                let right_ok = end == hb.len() || !is_type_ident_byte(hb[end]);
+                if left_ok && right_ok {
+                    return true;
+                }
+                from = start + 1;
+            }
+            false
+        };
+        for expected in &module.carried_type_transfer {
+            if expected.value.status != TransferStatus::Violated {
+                continue;
+            }
+            let expected_name = normalize_pkg_qualifiers(&expected.value.name, owner);
+            let in_scope = owner.is_none()
+                || pkg_owner_of(&expected.value.name) == owner
+                || contract.transfer_obligations.iter().any(|ob| {
+                    contains_type_ident(&normalize_pkg_qualifiers(&ob.value.detail, owner), &expected_name)
+                });
+            if !in_scope {
+                continue;
+            }
+            let declared_present = contract.type_transfer.iter().any(|fact| {
+                normalize_pkg_qualifiers(&fact.value.name, owner) == expected_name
+                    && fact.value.requirement == expected.value.requirement
+            });
+            if !declared_present {
+                diagnostics.push(
+                    MirDiagnostic::error(
+                        "E_CONTRACT_MISMATCH",
+                        format!(
+                            "contract for `{}` omits carried violated type_transfer `{}` ({})",
+                            contract.function,
+                            expected.value.name,
+                            expected.value.requirement.as_str(),
+                        ),
+                        if expected.span.is_synthetic() { func.span } else { expected.span },
+                    )
+                    .with_func(&contract.function),
+                );
+            }
+        }
     }
     if diagnostics.is_empty() {
         Ok(())

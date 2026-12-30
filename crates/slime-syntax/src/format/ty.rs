@@ -33,6 +33,22 @@ impl Formatter {
         match &ty.kind {
             TypeKind::Path(p)
                 if p.segments.len() == 1
+                    && p.segments[0].ident.name == "impl"
+                    && !p.segments[0].generics.is_empty() =>
+            {
+                self.out.push_str("impl ");
+                for (i, arg) in p.segments[0].generics.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(" + ");
+                    }
+                    match arg {
+                        GenericArg::Type(t) => self.fmt_type(t),
+                        GenericArg::Const(e) => self.fmt_expr(e, ExprCtx::NoStruct),
+                    }
+                }
+            }
+            TypeKind::Path(p)
+                if p.segments.len() == 1
                     && matches!(p.segments[0].ident.name.as_str(), "view" | "mut" | "dyn" | "stored")
                     && p.segments[0].generics.len() == 1 =>
             {

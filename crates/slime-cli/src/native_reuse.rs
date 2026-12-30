@@ -33,13 +33,20 @@ impl Hasher for Key {
 
 impl Key {
     fn compiler(domain: &str) -> io::Result<Self> {
-        // Include paths supplied by the caller can contain mutable overlays
-        // outside the installed toolchain (e.g. a project-local stdint.h).
+        // Include paths and external driver config/override inputs can alter
+        // compilation outside the installed toolchain binary.
         for name in [
             "CPATH",
             "C_INCLUDE_PATH",
             "CPLUS_INCLUDE_PATH",
             "OBJC_INCLUDE_PATH",
+            "CLANG_CONFIG_FILE_SYSTEM_DIR",
+            "CLANG_CONFIG_FILE_USER_DIR",
+            "CCC_OVERRIDE_OPTIONS",
+            "COMPILER_PATH",
+            "LIBRARY_PATH",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
         ] {
             if env::var_os(name).is_some_and(|value| !value.is_empty()) {
                 return Err(io::ErrorKind::Unsupported.into());
@@ -50,6 +57,15 @@ impl Key {
         key.file(&env::current_exe()?)?;
         env::current_dir()?.hash(&mut key);
         env::vars_os().collect::<BTreeMap<_, _>>().hash(&mut key);
+        if let Some(sdk) = env::var_os("SDKROOT").filter(|v| !v.is_empty()) {
+            let sdk = PathBuf::from(sdk);
+            for meta in ["SDKSettings.plist", "SDKSettings.json"] {
+                let candidate = sdk.join(meta);
+                if candidate.is_file() {
+                    key.file(&candidate)?;
+                }
+            }
+        }
         key.tool("clang")?;
         Ok(key)
     }
@@ -214,6 +230,7 @@ impl Slot {
             req.lib,
             req.release,
             req.record,
+            req.fault_inject,
             req.emit_llvm,
             req.emit_iface,
             req.emit_shaders,

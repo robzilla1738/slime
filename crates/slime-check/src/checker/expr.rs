@@ -306,7 +306,7 @@ impl Checker<'_> {
             } => {
                 self.borrowed_place_exprs.insert(base.id);
                 self.select_view_read(expr);
-                let ty = self.check_field_access(base, field, *field_span);
+                let ty = self.check_field_access(expr.id, base, field, *field_span);
                 if self.non_copy_index_ids.contains(&base.id) {
                     self.non_copy_index_ids.insert(expr.id);
                 }

@@ -42,7 +42,19 @@ impl Checker<'_> {
                         }
                         &selected
                     } else { view };
-                    if self.is_shared_binding(*lid) || matches!(self.local_types.get(lid), Some(Ty::Named(..) | Ty::Array(..))) {
+                    if self.is_shared_binding(*lid)
+                        || matches!(
+                            self.local_types.get(lid),
+                            Some(
+                                Ty::Named(..)
+                                    | Ty::Array(..)
+                                    | Ty::Tuple(..)
+                                    | Ty::Option(..)
+                                    | Ty::Result(..)
+                                    | Ty::DynTrait(..)
+                            )
+                        )
+                    {
                         if let Some(owner) = vinfo.sources.iter()
                             .find(|p| !self.in_scope_locals.contains(&p.root))
                             .and_then(|p| self.hir.local(p.root))
@@ -77,6 +89,9 @@ impl Checker<'_> {
                         }
                         self.diagnostics.push(diag);
                     }
+                }
+                if let Some(bounds) = self.opaque_locals.get(lid).cloned() {
+                    self.opaque_exprs.insert(id, bounds);
                 }
                 self.local_types.get(lid).cloned().unwrap_or(Ty::Error)
             }
@@ -423,8 +438,25 @@ impl Checker<'_> {
         }
     }
 
-    pub(crate) fn check_field_access(&mut self, base: &HirExpr, field: &str, field_span: Span) -> Ty {
+    pub(crate) fn check_field_access(
+        &mut self,
+        expr_id: HirId,
+        base: &HirExpr,
+        field: &str,
+        field_span: Span,
+    ) -> Ty {
         let base_ty = self.check_expr(base, None);
+        if let Some(bounds) = self.opaque_exprs.get(&base.id) {
+            let names = bounds.iter().map(|(_, n, _)| n.as_str()).collect::<Vec<_>>().join(" + ");
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "cannot access field `{field}` on opaque return type `impl {names}`"
+                ))
+                .with_code("E0306")
+                .with_primary(field_span, "concrete fields of `impl Trait` are hidden from callers"),
+            );
+            return Ty::Error;
+        }
         let resolved = self.tctx.resolve(&base_ty);
         let (resolved, view_mutability) = match resolved {
             Ty::View(inner) => (self.tctx.resolve(&inner), Some(false)),
@@ -594,6 +626,97 @@ impl Checker<'_> {
                             return Ty::Named(enum_id, Vec::new());
                         }
                         self.emit_unknown_variant(&e, field, "", field_span);
+                        return Ty::Error;
+                    }
+                }
+                if !self.hir.traits.is_empty()
+                    && matches!(inner.as_ref(), Ty::Named(..) | Ty::TypeParam(..))
+                {
+                    let mut found: Vec<(DefId, Ty)> = Vec::new();
+                    let mut seen_traits = HashSet::new();
+                    match inner.as_ref() {
+                        Ty::TypeParam(idx, _) => {
+                            let bounds = self
+                                .active_type_param_bounds
+                                .get(idx)
+                                .cloned()
+                                .unwrap_or_default();
+                            for (tid_opt, _, _) in self.expand_trait_bounds(&bounds) {
+                                let Some(tid) = tid_opt else { continue };
+                                if !seen_traits.insert(tid) {
+                                    continue;
+                                }
+                                if let Some(tr) = self.hir.traits.get(&tid) {
+                                    if let Some(ac) = tr.assoc_consts.iter().find(|c| c.name == field) {
+                                        found.push((tid, self.lower_hir_type(&ac.ty)));
+                                    }
+                                }
+                            }
+                        }
+                        Ty::Named(did, _) => {
+                            if let Some(tr) = self.hir.traits.get(did) {
+                                if let Some(ac) = tr.assoc_consts.iter().find(|c| c.name == field) {
+                                    found.push((*did, self.lower_hir_type(&ac.ty)));
+                                }
+                            } else {
+                                for imp in &self.hir.impls {
+                                    let Some(tid) = imp.trait_id else { continue };
+                                    if !seen_traits.insert(tid) {
+                                        continue;
+                                    }
+                                    if let Some((cty, _)) =
+                                        crate::checker::traits::coherence::resolve_assoc_const(
+                                            self.hir,
+                                            inner.as_ref(),
+                                            tid,
+                                            field,
+                                            &self.active_type_param_bounds,
+                                        )
+                                    {
+                                        found.push((tid, cty));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if found.len() == 1 {
+                        let (tid, ty) = found.pop().expect("len 1");
+                        self.call_trait_ids.insert(expr_id, tid);
+                        return ty;
+                    }
+                    if found.len() > 1 {
+                        let mut diag = Diagnostic::error(format!(
+                            "ambiguous associated constant `{field}` on `{}`",
+                            inner.display(self.hir)
+                        ))
+                        .with_code("E0317")
+                        .with_primary(field_span, "multiple traits define this associated constant");
+                        for (tid, _) in found {
+                            if let Some(tr) = self.hir.traits.get(&tid) {
+                                diag = diag.with_secondary(
+                                    tr.span,
+                                    format!("candidate from trait `{}`", tr.name),
+                                );
+                            }
+                        }
+                        self.diagnostics.push(diag);
+                        return Ty::Error;
+                    }
+                    let report_missing = match inner.as_ref() {
+                        Ty::TypeParam(..) => true,
+                        Ty::Named(did, _) => self.hir.structs.contains_key(did),
+                        _ => false,
+                    };
+                    if report_missing {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "type `{}` has no associated constant `{field}`",
+                                inner.display(self.hir)
+                            ))
+                            .with_code("E0306")
+                            .with_primary(field_span, "unknown associated constant"),
+                        );
                     }
                 }
                 Ty::Error
