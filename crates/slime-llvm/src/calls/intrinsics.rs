@@ -2,8 +2,8 @@ use super::super::*;
 
 #[derive(Clone, Copy)]
 pub(crate) struct IntrinsicWorkers<'a> {
-    current: Option<&'a task_failure::Workers>,
-    all: &'a task_failure::Workers,
+    pub(crate) current: Option<&'a task_failure::Workers>,
+    pub(crate) all: &'a task_failure::Workers,
 }
 
 pub(crate) fn emit_intrinsic_function(

@@ -4,10 +4,8 @@
 mod debug;
 #[path = "runtime/cgu.rs"]
 pub mod cgu;
-#[path = "runtime/driver/mod.rs"]
 pub mod driver;
 pub mod emit;
-#[path = "runtime/wasm_math/mod.rs"]
 mod wasm_math;
 
 pub use emit::calls::{app_adapter, result_main};

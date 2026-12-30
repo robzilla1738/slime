@@ -387,7 +387,7 @@ pub(crate) fn emit_module_inner(
     if column_loops {
         let _ = writeln!(out, "declare <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8>, <16 x i8>)");
     }
-    cap_emit::emit_declarations(&mut out, m, options.target, fault_inject);
+    cap_symbols::emit_declarations(&mut out, m, options.target, fault_inject);
     if let Some(files) = record_files {
         record_sites::declare(&mut out, m, files);
     }

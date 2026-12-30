@@ -492,10 +492,10 @@ pub(crate) fn emit_drop_helpers(
 }
 
 pub(crate) struct TableCol {
-    field_idx: usize,
-    vec_lane: Option<(usize, usize)>,
-    ty: Type,
-    width: Option<u32>,
+    pub(crate) field_idx: usize,
+    pub(crate) vec_lane: Option<(usize, usize)>,
+    pub(crate) ty: Type,
+    pub(crate) width: Option<u32>,
 }
 
 pub(crate) fn vec_scalar_len(ty: &Type) -> Option<usize> {

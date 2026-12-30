@@ -1,14 +1,14 @@
 use super::super::*;
 
 pub(crate) struct SlowLoopOutline {
-    name: String,
-    live_in: Vec<LocalId>,
-    slice_ref_in: Vec<bool>,
-    live_out: Vec<LocalId>,
-    exit_blocks: Vec<u32>,
-    has_return: bool,
-    ret_lty: String,
-    out_ty: String,
+    pub(crate) name: String,
+    pub(crate) live_in: Vec<LocalId>,
+    pub(crate) slice_ref_in: Vec<bool>,
+    pub(crate) live_out: Vec<LocalId>,
+    pub(crate) exit_blocks: Vec<u32>,
+    pub(crate) has_return: bool,
+    pub(crate) ret_lty: String,
+    pub(crate) out_ty: String,
 }
 
 pub(crate) fn collect_locals_in_operand(op: &Operand, uses: &mut std::collections::HashSet<LocalId>) {

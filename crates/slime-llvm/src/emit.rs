@@ -26,23 +26,22 @@ pub use facts::layout::{storage_layout, llvm_type_size_align, uses_byval};
 pub use simd::compute;
 pub(crate) use calls::function::emit_function;
 pub(crate) use calls::intrinsics::{emit_intrinsic_function, IntrinsicWorkers};
-pub(crate) use calls::{abi, cap_emit, native_memory, task_failure};
+pub(crate) use calls::{abi, cap_symbols, native_memory, task_failure};
 pub(crate) use facts::layout::{
     enum_max_payload_bytes, field_width, fmt_f32, fmt_f64, is_large_copy_type, is_zst,
     llvm_const, llvm_type, math_symbol, native_slice_ref, sroa_enum_ret_ty, sroa_enum_words,
     storage_type, view_widths,
 };
 pub(crate) use facts::types::{
-    collect_columns_elem_types_in_ty, collect_funcrefs_in_operand, collect_funcrefs_in_rvalue,
-    collect_funcrefs_in_stmt, collect_table_elem_types_in_ty, collect_used_columns_elem_types,
+    collect_columns_elem_types_in_ty, collect_funcrefs_in_operand, collect_funcrefs_in_stmt,
+    collect_table_elem_types_in_ty, collect_used_columns_elem_types,
     collect_used_table_elem_types, module_mentions_columns_types, module_mentions_slice_types,
     module_mentions_table_types, module_uses_alloc, module_uses_columns, module_uses_tables,
-    type_mentions_columns, type_mentions_slice, type_mentions_table_or_handle,
 };
 pub(crate) use ops::emitter::resolve_site_loc;
 pub(crate) use ops::module::emit_module_inner;
 pub(crate) use ops::slow_loop::{
-    analyze_slow_loop_outline, collect_locals_in_operand, collect_locals_in_place, SlowLoopOutline,
+    analyze_slow_loop_outline, SlowLoopOutline,
 };
 pub(crate) use ops::{view, wrapping_fold};
 pub(crate) use profile::recording_ir;
@@ -53,7 +52,7 @@ pub(crate) use runtime::allocator::{
 pub(crate) use runtime::slice_checks::emit_slice_check_helpers;
 pub(crate) use runtime::tables::{
     emit_drop_helpers, emit_helper_trap, emit_table_helpers_for_type, emit_table_runtime_common,
-    physical_columns, table_storage_cols, vec_scalar_len, SoaLayouts, TableCol,
+    table_storage_cols, SoaLayouts, TableCol,
 };
 pub(crate) use runtime::{buffer, columns, conc, print, table_retain};
 
@@ -275,7 +274,7 @@ pub fn emit_module_with_build_sources(
 }
 
 #[derive(Default)]
-struct TrapMsgs {
+pub(crate) struct TrapMsgs {
     msgs: Vec<String>,
     ids: std::collections::HashMap<String, usize>,
 }
@@ -329,7 +328,7 @@ impl TrapMsgs {
 type InvLenTrampolineMap =
     std::collections::BTreeMap<(u32, u32), (String, Vec<(LocalId, LocalId)>)>;
 
-struct FnEmitter<'a> {
+pub(crate) struct FnEmitter<'a> {
     worker: Option<&'a task_failure::Cleanup>,
     m: &'a Module,
     f: &'a Function,
