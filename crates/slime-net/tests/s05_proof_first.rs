@@ -317,7 +317,7 @@ fn s05_round2_regressions_http1_http2_and_ws() {
         deadline: Duration::from_secs(5),
         max_pool_idle: 0,
     };
-    let mut reader = Http1ConnReader::new(cfg.clone());
+    let mut reader = Http1ConnReader::new(cfg);
     reader
         .feed(b"POST / HTTP/1.0\r\nHost: x\r\nExpect: 100-continue\r\n\r\n", 0)
         .expect("feed");

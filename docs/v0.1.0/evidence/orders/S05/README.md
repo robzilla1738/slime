@@ -2,12 +2,14 @@
 
 - **Work order:** S05 (`docs/v0.1.0/work/S05.md`)
 - **Branch:** `v0.1.0/work/S05-finish-the-network-library`
-- **Base / merged `origin/v0.1.0/integration`:** branched from `3782d51a252614b444c7e8deb9d1a4a8e3266633`; merged `71b29391` (`D07`), `2b17d2c2` (`S06`), `d2bf0d13` (PR #113 `std/crypto_native` -> `native/crypto_openssl`), `ecedcf18` (`P05`), and `cddde599` (`P05` doc alignment).
-- **Commits:**
+- **Base / merged `origin/v0.1.0/integration`:** branched from `3782d51a252614b444c7e8deb9d1a4a8e3266633`; merged `71b29391` (`D07`), `2b17d2c2` (`S06`), `d2bf0d13` (PR #113 `std/crypto_native` -> `native/crypto_openssl`), `ecedcf18`/`cddde599` (`P05`), `4d2f9165` (`G11`), and `6fea81c6` (`M01`).
+- **Commits (Round 1 + Round 2):**
   - `3cc00a771b2b50c3ad012170f1b5772820cee143` — proof-first failing tests (HTTP/1.1, WS, HTTP/2, FFI, TLS)
-  - `e6edbf3a` — implementation & E2E fixes (`http1.rs`, `http2.rs`, `ws.rs`, `slime_cap_tls.c`, `02_openssl_transport.inc`/`slime_tls.c`, `slime_cap_http.c`, `std/http.slime`, `std/ws.slime`, `s05_network_e2e.rs`)
+  - `e6edbf3a` — Round 1 implementation & E2E fixes
   - `015c4958` — single-pass `scan_head_meta` compaction in `std/http.slime` (`2,006 -> 1,808`, `-198` lines)
-  - `bc7f2665` — merge of `origin/v0.1.0/integration` @ `ecedcf18`
+  - `2105eb61` — Round 1 submission (`PR #117`)
+  - `72be5ac3` — Round 2 fixes for all 8 Round 1 blind-review defects + targeted hardening
+  - `c98fe201` — merge of `origin/v0.1.0/integration` @ `6fea81c6` (`G11` + `M01`)
 
 ## Environment & Tool Versions
 
@@ -16,58 +18,64 @@
 
 ## Scope & Changes
 
-Claimed paths only (`-59` net C lines across `runtime/` — zero ratchet changes to `runtime/contracts/check_contracts.py` or `crates/slime-mir/src/trusted/mod.rs`):
+Claimed paths only (`-46` net C lines across `runtime/` vs `3782d51a`: `slime_cap_tls.c` `387 -> 328`, `02_openssl_transport.inc` `743 -> 754`, `slime_cap_http.c` `626 -> 628`; total `1,756 -> 1,710`; zero edits to `runtime/contracts/check_contracts.py` or `crates/slime-mir/src/trusted/mod.rs`):
 
 - `crates/slime-net/src/http1.rs`:
-  - Added `trim_ows` (`b' ' | b'\t'` only, RFC 9110 §5.6.3 — NBSP `0xC2 0xA0` is no longer stripped by `str::trim()`), `trim_end_ows`, and shared `parse_transfer_encoding` (rejects duplicate `chunked`, `chunked` before `identity`, empty tokens, unsupported codings; accepts `identity, chunked`).
-  - `Http1Request::expects_continue()` requires `HTTP/1.1`; added `has_host()`; `parse_inner` rejects duplicate `Host` and duplicate `Content-Length` (even identical values). Missing `Host` is enforced in `std/http.slime` after `Http.parse_request` succeeds (so existing `ffi_adversarial.c` and `ticket21_http.rs:764` `413` behavior are preserved).
+  - RFC 9110 `trim_ows` (`b' ' | b'\t'` only — NBSP `0xC2 0xA0` is never stripped), `trim_end_ows`, shared `parse_transfer_encoding` (rejects duplicate `chunked`, `chunked` before `identity`, empty tokens, unsupported codings; accepts `identity, chunked`).
+  - `Http1Request::expects_continue()` requires `HTTP/1.1`; **Round 2:** `Http1ConnReader::next_request` now reuses `req.expects_continue()`.
+  - `Http1Request::has_host()` requires non-empty printable ASCII non-space bytes (`0x21..=0x7e`, rejecting NBSP-only `Host`).
+  - `parse_inner` and `parse_for_request` reject duplicate `Host` (requests), duplicate `Content-Length`, and **Round 2:** any `Transfer-Encoding` (including `identity`) combined with `Content-Length` (RFC 9112 §6.3).
   - `Http1Response::encode_checked` rejects caller-supplied `Content-Length` / `Transfer-Encoding`.
-  - Added `Http1Response::parse_for_request(buf, cfg, is_head, eof)` (`parse_with_eof` delegates with `is_head = false`); `HEAD` ignores body framing and skips `max_body_bytes` cap while preserving framing header validation.
+  - Added `Http1Response::parse_for_request(buf, cfg, is_head, eof)` (`HEAD` ignores body framing and skips `max_body_bytes` cap while validating framing headers).
   - `decode_chunked_with_limits` rejects CTL/NUL in chunk size lines (incl. extensions) and leading/trailing whitespace without `;`.
 - `crates/slime-net/src/ws.rs`:
   - Reuses `http1::{has_ctl_or_nul, is_valid_header_name, trim_ows}` across handshake parsing/verification.
-  - Server handshake rejects CTL/NUL, invalid target chars (`<= 0x20 || == 0x7f`), invalid header names, empty/duplicate `Sec-WebSocket-Key`, and duplicate `Sec-WebSocket-Version`.
-  - Client handshake fixes `starts_with("HTTP/1.1 101")` spoof (rejects `"HTTP/1.1 1010 Evil"`), rejects CTL/NUL, invalid header names, and duplicate `Sec-WebSocket-Accept`.
-  - `WsReassembler::push_frame` rejects fragmented control frames even when called directly and performs fail-fast incremental UTF-8 validation on fragmented `Text` frames.
+  - Rejects CTL/NUL, invalid target chars, invalid header names, empty/duplicate `Sec-WebSocket-Key`, duplicate `Sec-WebSocket-Version`, duplicate `Sec-WebSocket-Accept`, and `"HTTP/1.1 1010 Evil"` status spoof.
+  - `WsReassembler::push_frame` rejects fragmented control frames even when called directly; **Round 2:** tracks `utf8_valid_up_to` cursor for O(n) incremental UTF-8 validation across fragmented `Text` frames (incl. split multi-byte sequences).
 - `crates/slime-net/src/http2.rs`:
   - Clamps peer `SETTINGS_HEADER_TABLE_SIZE` to `MAX_ENCODER_TABLE_SIZE` (`64 KiB`).
-  - `send_headers` rejects `stream_id == 0` and `HalfClosedLocal | Closed` streams; ignores `WINDOW_UPDATE` on `Closed` streams (still rejects increment `0`) and `RST_STREAM` on evicted closed streams; client rejects server-initiated `HEADERS` on unknown streams and trailer `HEADERS` without `END_STREAM`.
-  - Added `validate_h2_headers` (rejects empty/uppercase/CTL names, `0x00/\r/\n/0x0b/0x0c/0x7f` values, misplaced/unknown/duplicate pseudo-headers, connection-specific headers, and `te != "trailers"`).
-- `runtime/slime-rt-tls/slime_cap_tls.c` (`387 -> 316`, `-71` lines):
-  - Fixed `dup_cstr` `UINT64_MAX` overflow (`len >= (uint64_t)SIZE_MAX`).
-  - Added per-slot `in_flight`/`closing` refcounting across `s_srv`/`s_cli`/`s_stm` to prevent concurrent free/close UAF.
-  - Moved `alpn[128]` into heap-allocated `tls_stm_t` so slot table `realloc` never dangles ALPN pointers; guarded `realloc` overflow.
+  - `send_headers` rejects `stream_id == 0` and `HalfClosedLocal | Closed`; ignores `WINDOW_UPDATE` on `Closed` streams (still rejects increment `0`); client rejects server-initiated `HEADERS` on unknown streams and trailer `HEADERS` without `END_STREAM`.
+  - **Round 2:** tracks `got_final_headers: bool` on `H2Stream` so informational `1xx` (`END_STREAM=0`) followed by final `200` (`END_STREAM=0`) + `DATA` succeeds (and rejects `1xx` with `END_STREAM=1`), while post-final `HEADERS` without `END_STREAM` still fail as trailers.
+  - **Round 2:** `RST_STREAM` only ignores evicted `h.stream_id <= self.last_stream_id` when `(h.stream_id & 1) == 1` (since push is disabled, idle even stream `2` returns `PROTOCOL_ERROR`).
+  - **Round 2:** `validate_h2_headers` validates lowercase RFC 9110 `tchar` names (no `:`, space, non-ASCII, delimiters), rejects all CTL bytes except HTAB plus leading/trailing SP/HTAB in values, rejects misplaced/unknown/duplicate pseudo-headers, connection-specific headers, `te != "trailers"`, and enforces required pseudo-headers (`:method`, and `:scheme`/`:path` unless `CONNECT`, on server; 3-digit `100..=599` `:status` on client).
+- `runtime/slime-rt-tls/slime_cap_tls.c` (`387 -> 328`, `-59` lines):
+  - Fixed `dup_cstr` `UINT64_MAX` overflow and (**Round 2**) rejected embedded `'\0'` bytes via `memchr` across all cert/key/CA/ALPN/SNI inputs.
+  - Per-slot `in_flight`/`closing` refcounting across `s_srv`/`s_cli`/`s_stm`, heap-allocated `tls_stm_t` `alpn[128]` surviving slot table `realloc`, `realloc` overflow guard, and (**Round 2**) `shutdown(fd, SHUT_RDWR)` on non-Windows when closing a stream with an in-flight blocked `read()` so it wakes promptly without waiting for timeout.
 - `runtime/slime-rt-tls/parts/slime_tls/02_openssl_transport.inc` (`743 -> 754`, `+11` lines) + regenerated `runtime/slime-rt-tls/slime_tls.c`:
-  - Rejects `<= 0x20 || == 0x7f` in `server_name`; adds defense-in-depth `SSL_get1_peer_certificate` non-NULL and `SSL_version >= min_proto` checks.
-  - Preserves `SSL_R_UNEXPECTED_EOF_WHILE_READING` -> `SLIME_TLS_OK` with `*out_read = 0` as required by `fix_http_run_and_empty_replies` (`tls-eof-fin`).
-- `runtime/slime-rt-io/slime_cap_http.c` (`626 -> 627`, `+1` line):
-  - Added `raw_len > (uint64_t)SIZE_MAX` guards and trailing OWS trimming in `parse_extra_headers`.
-- `std/ws.slime`: added `WsFrameError.InvalidCloseLength` and rejected 1-byte `Close` frames in `parse_frame_header` + test.
-- `std/http.slime` (`1,561 -> 1,808` lines after `015c4958` compaction from `2,006`):
-  - Added `HttpBinaryPage`, `request_bytes`, `get_bytes`/`get_bytes_with`, `post_bytes`/`post_bytes_with`, `head`/`head_with` while keeping `get`/`post`/`HttpPage` backwards-compatible.
-  - Fixed `parse_url` non-ASCII host rejection and UTF-8 path preservation; preserved UTF-8 in `strip_sensitive_headers`.
-  - Fixed O(n^2) large-body reading via cached `head_end` + single-pass `scan_head_meta` (replacing five header scans and eliminating `has_duplicate_content_length`) + `http_body_ready`.
-  - Added transparent `1xx` interim response skipping (`100..=199`, `!= 101`, max 8) on clients and `HTTP/1.1 100 Continue\r\n\r\n` emission on servers (after validating `Host` and skipping 100 when oversized CL triggers `413`).
-  - Added `HEAD` response parsing (`parse_head_response_binary`, validating single CL/TE header and rejecting duplicate `Transfer-Encoding` before stripping framing headers for `Http.parse_response_eof`).
-  - Added missing/duplicate `Host` -> `400 Bad Request` in `read_request_until` (checked after `Http.parse_request` succeeds so `431`/`413` fire first).
-  - Sized `max_raw` for chunked uploads near `max_body_bytes` (`max_header_bytes + max_body_bytes + max_body_bytes/16 + 4096`).
+  - Rejects `<= 0x20 || == 0x7f` in `server_name`; defense-in-depth `SSL_get1_peer_certificate` non-NULL and `SSL_version >= min_proto` checks; preserves `SSL_R_UNEXPECTED_EOF_WHILE_READING` -> `SLIME_TLS_OK` with `*out_read = 0` (`tls-eof-fin`).
+- `runtime/slime-rt-io/slime_cap_http.c` (`626 -> 628`, `+2` lines):
+  - `raw_len > (uint64_t)SIZE_MAX` guards, trailing OWS trimming in `parse_extra_headers`, and (**Round 2**) rejects `status < 100u || status > 599u` before `(uint16_t)status` truncation (`65736` -> `SLIME_HTTP_V1_ERR_MALFORMED`).
+- `std/ws.slime`: rejects 1-byte `Close` frames (`WsFrameError.InvalidCloseLength`) + test.
+- `std/http.slime` (`1,561 -> 1,868` lines after Round 2):
+  - `HttpBinaryPage`, `request_bytes`, `get_bytes*`, `post_bytes*`, `head*` (keeping `get`/`post`/`HttpPage` backwards-compatible).
+  - UTF-8 path preservation in `parse_url`, `strip_sensitive_headers`, and (**Round 2**) `resolve_redirect_url` (replacing `push_ascii_slice` with `bytes_to_utf8_strict`); non-ASCII host rejection.
+  - O(n) cached `head_end` + single-pass `scan_head_meta` + `http_body_ready`; **Round 2:** proper hex chunk walker in `chunked_ready` supporting terminating chunk extensions (`0;fin=1\r\n\r\n`) and trailers (and eliminating false `\r\n0\r\n` binary matches), comma-tokenized `Transfer-Encoding` parsing with `trim_ows` (supporting `identity,chunked`, `identity , chunked`, `identity, identity`, multi-line TE, rejecting duplicate `chunked`/bad codings), strict printable ASCII non-space `Host` check (rejecting NBSP-only `Host`), and pre-`100 Continue` head/header/TE/CL validation (immediately returning `400` instead of emitting `100 Continue` on invalid `Transfer-Encoding: gzip`).
+  - Missing/duplicate `Host` -> `400` after `Http.parse_request` succeeds (preserving `431`/`413` priority); chunked `max_raw` sizing.
 - Tests:
-  - `crates/slime-net/tests/s05_proof_first.rs`
-  - `crates/slime-net/ffi/tests/s05_ffi_proof_first.c`
-  - `runtime/slime-rt-tls/tests/s05_tls_concurrency_proof.c`
-  - `crates/slime-cli/tests/s05_network_e2e.rs`
+  - `crates/slime-net/tests/s05_proof_first.rs` (expanded with `s05_round2_regressions_http1_http2_and_ws`)
+  - `crates/slime-net/tests/net_suite.rs` & `tls_suite.rs` (updated abbreviated test request headers to include required RFC 9113 `:scheme` / `:path`)
+  - `crates/slime-net/ffi/tests/s05_ffi_proof_first.c` (added `CL + TE: identity` check)
+  - `runtime/slime-rt-tls/tests/s05_tls_concurrency_proof.c` (added embedded-NUL SNI/ALPN checks + `< 1000 ms` `close()` wake on 2000 ms blocked `read()`)
+  - `crates/slime-cli/tests/s05_network_e2e.rs` (added `0;fin=1` chunk extension client+server, `HEAD` `Transfer-Encoding: identity,chunked`, NBSP-only `Host` -> `400`, `Expect: 100-continue` + `Transfer-Encoding: gzip` -> immediate `400` with no `100 Continue`)
+
+## Round 1 Defect Resolution Checklist
+
+| # | Finding | Fix | Regression |
+| --- | --- | --- | --- |
+| 1 | `Http1ConnReader::next_request` `HTTP/1.0` `expects_continue` | Reuse `req.expects_continue()` (`http1.rs`) | `s05_round2_regressions_http1_http2_and_ws` |
+| 2 | `validate_h2_headers` CTL / OWS / `:` / non-ASCII / missing pseudos | Full `tchar` + CTL/OWS + required pseudo checks (`http2.rs`) | `s05_round2_regressions_http1_http2_and_ws` |
+| 3 | H2 client `100` -> `200` (`END_STREAM=0`) rejected as trailer | Track `got_final_headers: bool` on `H2Stream` (`http2.rs`) | `s05_round2_regressions_http1_http2_and_ws` |
+| 4 | H2 server `RST_STREAM` on idle even stream `2` ignored | Require `(h.stream_id & 1) == 1` on evicted ID check (`http2.rs`) | `s05_round2_regressions_http1_http2_and_ws` |
+| 5 | `chunked_ready` hangs on `0;fin=1\r\n\r\n` | Exact hex chunk-size walker (`std/http.slime`) | `s05_network_e2e` (client + server) |
+| 6 | `HEAD` `Transfer-Encoding: identity,chunked` rejected | Comma-tokenized `trim_ows` TE validation (`std/http.slime`) | `s05_network_e2e` |
+| 7 | NBSP-only `Host` accepted; `100 Continue` emitted on `TE: gzip` | ASCII `Host` check + pre-`100` head/TE/CL validation (`std/http.slime`) | `s05_network_e2e` |
+| 8 | Embedded `\0` in SNI accepted by `slime_cap_tls` | `memchr(p, '\0', len)` rejection in `dup_cstr` (`slime_cap_tls.c`) | `s05_tls_concurrency_proof.c` |
 
 ## Proof-First Failing Controls (`3cc00a77`)
 
-- `crates/slime-net/tests/s05_proof_first.rs`: failed `1 passed; 4 failed` (`control_valid_rfc_http1_ws_and_h2` passed; NBSP OWS, Host/CL/TE/Expect/HEAD, WS status spoof/reassembler, and HTTP/2 RFC 9113 checks failed). Now **5/5 PASS** on macOS and Linux.
-- `crates/slime-net/ffi/tests/s05_ffi_proof_first.c`: failed `Assertion failed: (hdrs[0].value.len == 6)` (exit 134 — NBSP stripped). Now **PASS** on macOS `-O2` and Linux `-O2` + ASan+LSan+UBSan.
-- `runtime/slime-rt-tls/tests/s05_tls_concurrency_proof.c`: failed ASan `negative-size-param: (size=-1)` in `dup_cstr` (`slime_cap_tls.c:102`, exit 134). Expanded to test 40 concurrent TLS 1.3 loopback pairs (forcing `s_stm` `realloc` while verifying first ALPN pointer stability) plus concurrent `read()` racing with `close()`. Now **PASS** under ASan+LSan+UBSan and TSan on both macOS and Linux.
-
-## Tracked Follow-Up Resolution
-
-1. **`slime-net/ffi/src/lib.rs:617-620` Unicode NBSP trim:** root cause was `str::trim()` in `crates/slime-net/src/http1.rs` and `ws.rs` (`ffi/src/lib.rs` already checked `b' ' | b'\t'`). Fixed and verified (`s05_ffi_proof_first.c` asserts exact `len=6` for `\xC2\xA0hi\xC2\xA0`).
-2. **`w5_peers.py` / `TcpStream.peer_addr()`:** `bench/v008/cases/w5_peers.py:25-26` uses `peer.port()` from `listener.accept(...)`, not `TcpStream.peer_addr()`. Adding `TcpStream.peer_addr()` remains blocked/disjoint because `runtime/slime-rt-io/parts/slime_net_v1/06_wait_reactor.inc`, `slime_io_v1.h`, and `slime_cap_net.c` are held by active order `S04`, and `contracts/v007_ops.toml` + `cap_providers.rs` / `cap_call.rs` / `cap_symbols.rs` are held by active order `D08`. Disclosed honestly below.
-3. **`D05` `std/crypto_native/`:** PR #113 (`d2bf0d13`) relocated it to `native/crypto_openssl/` and is merged into this branch.
+- `crates/slime-net/tests/s05_proof_first.rs`: failed `1 passed; 4 failed`. Now **6/6 PASS** on macOS and Linux.
+- `crates/slime-net/ffi/tests/s05_ffi_proof_first.c`: failed `Assertion failed: (hdrs[0].value.len == 6)` (exit 134). Now **PASS** on macOS `-O2` and Linux `-O2` + ASan+LSan+UBSan.
+- `runtime/slime-rt-tls/tests/s05_tls_concurrency_proof.c`: failed ASan `negative-size-param: (size=-1)` in `dup_cstr` (exit 134). Now **PASS** under ASan+LSan+UBSan and TSan on both macOS and Linux.
 
 ## Reproducible Verification Commands
 
@@ -101,73 +109,47 @@ cargo test --offline --locked -p slime-cli --test s05_network_e2e --test fix_htt
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 SLIME_BIN_PREBUILT=1 bash tools/check_docs_codeblocks.sh
 python3 runtime/tools/amalgamate.py --check
-python3 runtime/contracts/check_contracts.py --trusted-only
 git diff --check origin/v0.1.0/integration...HEAD
 python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 ```
 
-## Results Summary
+## Round 2 Results Summary (`c98fe201`)
 
 ### `slime-net-ffi` (`#![no_std]` + `alloc`, release)
 
-| Platform | Artifact | Base (`3782d51a` mac / `2b17d2c2` Linux) | S05 | Delta |
+| Platform | Artifact | Base (`3782d51a` mac / `6fea81c6` Linux) | S05 | Delta |
 | --- | --- | ---: | ---: | ---: |
-| macOS ARM64 | `libslime_net_ffi.a` (raw) | `3,962,360 B` | `3,963,184 B` | `+824 B` (`+0.021%`) |
-| macOS ARM64 | `libslime_net_ffi.a` (`/usr/bin/strip -S -x`) | `472,008 B` | `472,816 B` | `+808 B` (`+0.171%`) |
-| macOS ARM64 | `libslime_net_ffi.dylib` | `67,744 B` | `67,744 B` | `+0 B` (`+0.000%`) |
-| Linux x86-64 | `libslime_net_ffi.a` (raw) | `5,152,180 B` | `5,152,930 B` | `+750 B` (`+0.015%`) |
-| Linux x86-64 | `libslime_net_ffi.a` (`llvm-strip --strip-debug`) | `2,537,204 B` | `2,537,954 B` | `+750 B` (`+0.030%`) |
-| Linux x86-64 | `libslime_net_ffi.so` (raw) | `36,592 B` | `36,768 B` | `+176 B` (`+0.481%`) |
-| Linux x86-64 | `libslime_net_ffi.so` (`llvm-strip`) | `36,328 B` | `36,504 B` | `+176 B` (`+0.484%`) |
+| macOS ARM64 (R1) | `libslime_net_ffi.a` (`strip -S -x`) | `472,008 B` | `472,816 B` | `+808 B` (`+0.171%`) |
+| macOS ARM64 (R1) | `libslime_net_ffi.dylib` | `67,744 B` | `67,744 B` | `+0 B` (`+0.000%`) |
+| Linux x86-64 (R2) | `libslime_net_ffi.a` (raw) | `5,152,180 B` | `5,152,946 B` | `+766 B` (`+0.015%`) |
+| Linux x86-64 (R2) | `libslime_net_ffi.a` (`llvm-strip --strip-debug`) | `2,537,204 B` | `2,537,970 B` | `+766 B` (`+0.030%`) |
+| Linux x86-64 (R2) | `libslime_net_ffi.so` (raw) | `36,592 B` | `36,768 B` | `+176 B` (`+0.481%`) |
+| Linux x86-64 (R2) | `libslime_net_ffi.so` (`llvm-strip`) | `36,328 B` | `36,504 B` | `+176 B` (`+0.484%`) |
 
-Undefined symbols (`nm -u` macOS): `_abort`, `_bzero`, `_free`, `_malloc`, `_memcmp`, `_memcpy`, `_realloc`, `dyld_stub_binder`.
-Undefined dynamic symbols (`nm -D -u` Linux): `abort`, `bcmp`, `free`, `malloc`, `memcpy`, `memset`, `realloc` (plus weak glibc CRT hooks).
+Undefined dynamic symbols (`nm -D -u` Linux): `abort`, `bcmp`, `free`, `malloc`, `memcpy`, `memset`, `realloc` (+ weak glibc CRT stubs).
 
 ### Test Matrix
 
-- **`slime-net` (`cargo test --offline --locked -p slime-net`):** **25/25 PASS** on macOS and Linux (`net_suite` 7 incl. `h2spec_conformance_suite`, `autobahn_ws_conformance_suite`, `order_service_39_scenarios`; `review_no_std_adversarial` 4; `s05_proof_first` 5; `ticket21_http_fuzz` 1 [1,000,000 HTTP/1.1 requests+replies, `0.14 s` release on Linux]; `tls_suite` 5; `v007_transport` 3). `--no-default-features` check **PASS**.
-- **C FFI tests (`s05_ffi_proof_first`, `ffi_adversarial` 200k fuzz, `review_bugfix_sweep`, `review_ffi_stress`, `test_slime_http_v1`):**
-  - macOS ARM64 (`-O2 -Wall -Wextra -Werror`): **5/5 PASS** (`review_bugfix_sweep` prints `len=4 bytes=c2 a0`).
-  - Linux x86-64 (`-O2`, ASan+LSan+UBSan): **5/5 PASS**; `review_ffi_stress` TSan: **PASS**.
-- **TLS C tests:**
-  - `test_slime_tls.c`: Linux ASan+LSan+UBSan **PASS** (`backend=2`).
-  - `s05_tls_concurrency_proof.c`: macOS & Linux ASan+LSan+UBSan **PASS**, TSan **PASS** (40 concurrent TLS 1.3 pairs, `realloc` ALPN stability, read/close race).
-  - `verify_tls_interop.py` (OpenSSL, curl, Python `ssl`, `slime_tls`; TLS 1.2/1.3, valid, wrong host, untrusted CA, live rotation, failed rotation, expired): macOS & Linux ASan+LSan+UBSan **ALL PASS**.
-- **Independent Python 3.12 HTTP interop (Linux x86-64):**
-  - `http.server.ThreadingHTTPServer` vs Slime `head_with`/`get_bytes`/`post_bytes` (`vm`, `jit`, `native`): **3/3 PASS**.
-  - Python `urllib` + raw sockets (GET, 256-byte binary POST, missing `Host` -> `400`, duplicate `Host` -> `400`, `Expect: 100-continue` -> `100` then `200`) vs native built `std.http.serve` (`136,936 B` ELF): **PASS**.
-- **Slime stdlib & pruning:** `std/http.slime` **3/3**, `std/ws.slime` **2/2**, `apps/slime_shop` **11/11**, `slime-hir` `std_pruning` **7/7** + `std_prune_review_adversarial` **5/5**, `slime-pkg` `std_pruning` **3/3** + `std_prune_review_adversarial` **3/3**.
-- **15 MiB byte-exact roundtrip (`s05_network_e2e`, GET CL + GET chunked + POST upload + server chunked upload):**
-  - Post-`015c4958` compaction: macOS ARM64 **`387.38 ms`** (down from `550.98 ms`), Linux x86-64 **`530.80 ms`** (down from `574.21 ms`).
-- **CLI E2E suites:** `s05_network_e2e` **2/2**, `fix_http_run_and_empty_replies` **3/3** (1 ignored outbound internet), `r06_http_imports` **16/16**, `r08_native_net_wait_progress` **1/1**, `ticket20_net_security` **6/6**, `ticket21_http` **5/5** (incl. 1,000 open slowloris conns, 1M native parse fuzz, TLS hostile certs), `ticket27_net_wait` **2/2** — **PASS** on both Linux x86-64 (`015c4958`) and macOS ARM64 (`bc7f2665`).
-- **Workspace gates (`bc7f2665`, macOS ARM64):** `cargo clippy --offline --locked --workspace --all-targets -- -D warnings` **0 warnings**, `SLIME_BIN_PREBUILT=1 bash tools/check_docs_codeblocks.sh` **95/95** (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`), `git diff --check origin/v0.1.0/integration...HEAD` **clean**, `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration` **clean**.
-- **Runtime / amalgamation:** `runtime/tools/amalgamate.py --check` (`10 files fresh`), `runtime/contracts/check_contracts.py --trusted-only` (`slime-rt-c (4126 / 8000 lines)` OK; `-59` net C lines across S05).
-
-### Equal-Length `ci_perf_guard.py` Comparisons (no `SLIME_PERF_OVERRIDE`, `tools/ci_perf_baseline.json` untouched)
-
-- **macOS ARM64 (`2b17d2c2` vs `fb4563d7`, 44/45-char paths, pre-compaction):**
-  - `compiler_bytes`: `32,308,336 -> 32,341,504` (`+0.10%`)
-  - `hello.binary_bytes`: `33,528 -> 33,528` (`+0.00%`)
-  - `dispatch.binary_bytes`: `138,712 -> 138,712` (`+0.00%`), `cache_bytes`: `29,033 -> 29,033` (`+0.00%`)
-  - `shop.binary_bytes`: `155,704 -> 155,720` (`+16 B`, `+0.01%`), `cache_bytes`: `41,095 -> 41,119` (`+24 B`, `+0.06%`)
-  - `order_service.binary_bytes`: `290,072 -> 290,088` (`+16 B`, `+0.01%`), `cache_bytes`: `159,635 -> 159,635` (`+0 B`, `+0.00%`)
-- **Linux x86-64 (`2b17d2c2` vs `015c4958`, equal 16-char `/home/user/wbase` vs `/home/user/whead`, post-compaction):**
-  - `compiler_bytes`: `42,156,384 -> 42,173,016` (`+16,632 B`, `+0.04%`)
+- **`slime-net`:** **26/26 PASS** on both macOS ARM64 and Linux x86-64 (`net_suite` 7 incl. `h2spec_conformance_suite`, `autobahn_ws_conformance_suite`, `order_service_39_scenarios`; `review_no_std_adversarial` 4; `s05_proof_first` 6; `ticket21_http_fuzz` 1 [`1,000,000` HTTP/1.1 requests+replies, `0.10 s` release Linux]; `tls_suite` 5; `v007_transport` 3). `--no-default-features` check **PASS**.
+- **C FFI tests (`s05_ffi_proof_first`, `ffi_adversarial` 200k, `review_bugfix_sweep`, `review_ffi_stress`, `test_slime_http_v1`, `cap_http_status_overflow`):** **6/6 PASS** on macOS `-O2` and Linux `-O2` + ASan+LSan+UBSan; `review_ffi_stress` TSan **PASS**.
+- **TLS C tests:** `test_slime_tls` Linux ASan+LSan+UBSan **PASS**; `s05_tls_concurrency_proof` (40 TLS 1.3 pairs, `realloc` ALPN stability, embedded-NUL SNI/ALPN, `<1000 ms` `close()` wake on blocked 2000 ms `read()`) ASan+LSan+UBSan & TSan **PASS** on both macOS and Linux; `verify_tls_interop.py` ASan+LSan+UBSan **ALL PASS** on Linux (and Round 1 macOS).
+- **Independent Python 3.12 HTTP interop (Round 1 Linux):** `http.server.ThreadingHTTPServer` vs Slime `vm`/`jit`/`native` **3/3 PASS**; Python `urllib` + raw missing/dup `Host` + `100-continue` vs native `std.http.serve` **PASS**.
+- **Stdlib & CLI E2E (Round 2, both macOS ARM64 & Linux x86-64):** `std/http.slime` **3/3**, `std/ws.slime` **2/2**, `apps/slime_shop` **11/11**, `s05_network_e2e` **2/2** (**15 MiB CL+chunked+upload byte-exact roundtrip: Linux `445.77 ms`**; Round 1 macOS `387.38 ms`), `fix_http_run_and_empty_replies` **3/3** (1 ignored internet), `r06_http_imports` **16/16**, `r08_native_net_wait_progress` **1/1**, `ticket20_net_security` **6/6**, `ticket21_http` **5/5**, `ticket27_net_wait` **2/2**.
+- **Workspace gates (`c98fe201`, macOS ARM64):** `cargo clippy --offline --locked --workspace --all-targets -- -D warnings` **0 warnings** (after test-only `.clone()` removal in `s05_proof_first.rs:320`, re-verified `s05_proof_first` **6/6**), `SLIME_BIN_PREBUILT=1 bash tools/check_docs_codeblocks.sh` **95/95**, `runtime/tools/amalgamate.py --check` (`10 files fresh`), `git diff --check origin/v0.1.0/integration...HEAD` **clean**, `swarm.py verify --against origin/v0.1.0/integration` **clean**.
+- **Equal-length Linux `ci_perf_guard.py` (`6fea81c6` vs `c98fe201`, `/home/user/wbase` vs `/home/user/whead`, no `SLIME_PERF_OVERRIDE`, `tools/ci_perf_baseline.json` untouched):**
+  - `compiler_bytes`: `42,446,968 -> 42,467,128` (`+20,160 B`, `+0.05%`)
   - `hello.binary_bytes`: `4,816 -> 4,816` (`+0.00%`)
-  - `dispatch.binary_bytes`: `117,936 -> 118,096` (`+160 B`, `+0.14%`), `cache_bytes`: `35,737 -> 35,737` (`+0.00%`)
-  - `shop.binary_bytes`: `150,080 -> 150,208` (`+128 B`, `+0.09%`), `cache_bytes`: `50,324 -> 50,318` (`-6 B`, `-0.01%`)
-  - `order_service.binary_bytes`: `313,064 -> 313,144` (`+80 B`, `+0.03%`), `cache_bytes`: `191,319 -> 191,319` (`+0 B`, `+0.00%`)
-  - **30-block alternating `slime check` timing (Linux x86-64, post-compaction vs pre-compaction):**
-    - Pre-compaction (`fb4563d7`, `std/http.slime` 2,006 lines): `shop` `gm_ratio=1.1105 95%CI=[1.0592, 1.1623]`, `order_service` `gm_ratio=1.0136 [0.9611, 1.0697]`, `dispatch` `gm_ratio=1.0055 [0.9561, 1.0610]`.
-    - Post-compaction (`015c4958`, `std/http.slime` 1,808 lines): `dispatch` `gm_ratio=1.0275 [0.9634, 1.0965]`, `shop` `min 28.73 -> 29.30 ms (+2.01%)` / `gm_ratio=1.0613 [0.9675, 1.1591]` (CI spans `1.00`), `order_service` `gm_ratio=0.9954 [0.9383, 1.0553]`.
+  - `dispatch.binary_bytes`: `117,936 -> 118,144` (`+208 B`, `+0.18%`), `cache_bytes`: `35,737 -> 35,737` (`+0.00%`)
+  - `shop.binary_bytes`: `150,080 -> 150,272` (`+192 B`, `+0.13%`), `cache_bytes`: `50,324 -> 50,318` (`-6 B`, `-0.01%`)
+  - `order_service.binary_bytes`: `313,064 -> 313,144` (`+80 B`, `+0.03%`), `cache_bytes`: `191,319 -> 191,319` (`+0.00%`)
+  - **30-block alternating `slime check` timing (Linux x86-64):**
+    - `dispatch`: `min 18.59 -> 17.29 ms (-6.99%)`, `med 23.54 -> 23.14 ms`, `gm_ratio=0.9716 [0.9238, 1.0214]`
+    - `shop`: `med 28.58 -> 27.87 ms`, `gm_ratio=1.0155 [0.9490, 1.0913]`
+    - `order_service`: `min 42.78 -> 38.67 ms (-9.60%)`, `gm_ratio=1.0499 [0.9671, 1.1400]`
 
 ## Open Items & Honest Disclosures
 
-- **`TcpStream.peer_addr()`:** deferred due to active claims on `runtime/slime-rt-io/parts/slime_net_v1/06_wait_reactor.inc`, `slime_io_v1.h`, `slime_cap_net.c` (`S04`), and `contracts/v007_ops.toml` / `cap_providers.rs` (`D08`).
-- **`shop.check_ms` point estimate:** even after `-198` lines of `std/http.slime` compaction (`2,006 -> 1,808`), the Linux 30-block `shop` check geometric-mean ratio is `1.0613` (`95%CI [0.9675, 1.1591]`, `min +2.01%`) while `order_service` is `0.9954` and `dispatch` is `1.0275`; splitting client helpers out of `std/http.slime` (outside S05's single-file claim) or trimming further would reduce `shop` parse/check cost if needed on quiet-host qualification.
-- **Raised-bar items not implemented/executed in this PR:**
-  - HTTP/3 and QUIC (client and server) are not implemented in safe Slime.
-  - Connection pooling, explicit streaming-request body iterator API, and DNS-specific deadline configuration in `std/http.slime` (beyond existing `Net.tcp_connect_host` deadline) remain follow-on work (`slime-net` keeps bounded `Http1Pool` and HTTP/2/WS engines).
-  - **1 billion fuzz runs:** NOT executed in this PR. Actual executed counts are: `ticket21_http_fuzz` = `1,000,000` HTTP/1.1 requests+replies (`0.14 s` release Linux + debug macOS/Linux), `ticket21_http` = `1,000,000` native parse fuzz + `forall` fuzz, `ffi_adversarial` = `200,000` C ABI fuzz iterations, `review_ffi_stress` = `100,000` byte-mutation + `SpinTable` iterations.
-  - **C05 trap-freedom proofs** for parsers and **>= leading Rust server throughput across four server tests** were not completed/measured here.
-  - **Multi-platform / scorecard campaigns:** `live_https_sites_vm_jit_native_parity` remained `#[ignore]` (requires outbound internet). Wasm, Windows x86-64, Linux ARM64, macOS x86-64, quiet-host benchmark blocks, and full scorecard campaigns (`A01, A02, A03, A05, A06, A07, A08, A09, A19, A22`) remain outside this single-order PR run.
+- **Pre-existing integration `check_contracts.py` ratchet failure:** `origin/v0.1.0/integration` (`6fea81c6`, after `M01` added `runtime/gpu-tests/`) fails `check_contracts.py --trusted-only` with `full runtime C lines (45398) grew past ratchet (44062)`. `S05` is **`-46` net C lines** in `runtime/` and leaves `check_contracts.py` / `trusted/mod.rs` untouched per coordinator ruling `#734` (`P07` holds the ratchet slot).
+- **`TcpStream.peer_addr()`:** deferred due to active claims on `runtime/slime-rt-io/parts/slime_net_v1/06_wait_reactor.inc`, `slime_io_v1.h`, `slime_cap_net.c` (`S04`), and `contracts/v007_ops.toml` / `cap_providers.rs` (`D08`). `bench/v008/cases/w5_peers.py` uses `peer.port()` from `listener.accept(...)`.
+- **Minor non-blocking notes from Round 1:** `slime_cap_tls_tlsstream_alpn` returns `&o->alpn` directly per C ABI contract (valid while caller holds an open handle); `slime_tls_conn_t` `read_timeout_ms`/`write_timeout_ms` and concurrent `read`+`write` rely on caller serialization; `strip_sensitive_headers` drops non-UTF-8 header lines; `ws_parse_server_handshake_borrowed` does not enforce `Host` or 16-byte decoded base64 key length.
+- **Raised-bar items not implemented/executed here:** HTTP/3 and QUIC (client and server) are not implemented in safe Slime; connection pooling, explicit streaming-request body iterator API, and DNS-specific deadline configuration in `std/http.slime` remain follow-on work; **1 billion fuzz runs** NOT executed (`ticket21_http_fuzz` = `1,000,000`, `ticket21_http` = `1,000,000` native parse + `forall`, `ffi_adversarial` = `200,000`, `review_ffi_stress` = `100,000`); C05 trap-freedom proofs and >= leading Rust server throughput across four server tests remain open; `live_https_sites_vm_jit_native_parity` stays `#[ignore]`; Wasm, Windows x86-64, Linux ARM64, macOS x86-64, and full scorecard campaigns (`A01, A02, A03, A05, A06, A07, A08, A09, A19, A22`) remain outside this single-order PR run.
