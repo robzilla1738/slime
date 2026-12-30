@@ -14,6 +14,7 @@ mod text;
 pub mod snapshot;
 mod task_schedule;
 pub use task_schedule::TaskSchedule;
+pub mod tiered_hook;
 pub mod trace;
 pub mod value;
 pub mod vm;

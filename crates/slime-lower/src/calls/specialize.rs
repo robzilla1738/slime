@@ -11,6 +11,7 @@ fn is_trivially_transfer_safe(ty: &Ty) -> bool {
         | Ty::StrSpan
         | Ty::ByteSpan
         | Ty::StrSpan64
+        | Ty::Decimal
         | Ty::Vec(..)
         | Ty::Mat(_)
         | Ty::IoError
@@ -26,7 +27,7 @@ fn is_trivially_transfer_safe(ty: &Ty) -> bool {
         | Ty::CheckError
         | Ty::FmtError
         | Ty::ConstVal(_) => true,
-        Ty::Option(inner) | Ty::Array(inner, _) => is_trivially_transfer_safe(inner),
+        Ty::Option(inner) | Ty::Wrapping(inner) | Ty::Saturating(inner) | Ty::Array(inner, _) => is_trivially_transfer_safe(inner),
         Ty::Result(a, b) => is_trivially_transfer_safe(a) && is_trivially_transfer_safe(b),
         Ty::Tuple(elems) => elems.iter().all(is_trivially_transfer_safe),
         _ => false,

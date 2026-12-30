@@ -1,12 +1,14 @@
 //! Execute independent JIT tests in bounded batches. Only the caller publishes
 //! stdout, diagnostics, verdicts and recordings, always in discovery order.
 use crate::commands::{format_located_trap, TestCaps};
-use slime_cranelift::{session::JitImage, CraneliftError, JitOptions, LiveSession};
+use slime_cranelift::{
+    session::JitImage, ContentCodeCache, CraneliftError, JitOptions, LiveSession,
+};
 use slime_diagnostics::SourceMap;
 use slime_mir::{FuncId, TrapCode};
 use slime_replay::{clock::ClockTape, releases::ReleaseGuard};
 use slime_vm::VmImage;
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 #[derive(Default)]
 pub(crate) struct Outcome {
@@ -21,6 +23,68 @@ type Test = (String, String, FuncId);
 pub(crate) struct Compiled {
     image: JitImage,
     entries: BTreeMap<FuncId, FuncId>,
+}
+
+/// Reusable prepared JIT suite keeping a live `LiveSession` and shared
+/// `ContentCodeCache` across incremental test runs (e.g., `slime test --watch --backend jit`).
+#[derive(Default)]
+pub(crate) struct PreparedJitSuite {
+    session: Option<LiveSession>,
+    entries: BTreeMap<FuncId, FuncId>,
+    roots: Vec<FuncId>,
+    cache: Arc<ContentCodeCache>,
+    opt_level: &'static str,
+    verify_memory: bool,
+}
+
+impl PreparedJitSuite {
+    /// Compiles on first use (or layout/root change), otherwise hot-swaps only
+    /// changed reachable functions in place and snapshots an isolated `JitImage`.
+    pub(crate) fn prepare_or_update(
+        &mut self,
+        mir: &slime_mir::Module,
+        tests: &[Test],
+        opts: JitOptions,
+    ) -> Result<(Compiled, Vec<FuncId>), String> {
+        let (selected, entries) = selected_module(mir, tests)?;
+        let roots: Vec<FuncId> = entries.keys().copied().collect();
+        let compatible = self.roots == roots
+            && self.opt_level == opts.opt_level
+            && self.verify_memory == opts.verify_memory
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.can_swap_module(&selected));
+        let rebuilt = if compatible {
+            let session = self.session.as_mut().expect("checked session");
+            match session.hot_swap_module_report(selected, || true) {
+                Ok(Some(report)) => report.rebuilt_funcs,
+                Ok(None) => Vec::new(),
+                Err(err) => return Err(err.to_string()),
+            }
+        } else {
+            let all_fids: Vec<FuncId> = selected.functions.iter().map(|f| f.id).collect();
+            let session = LiveSession::new_with_cache(selected, opts.clone(), Arc::clone(&self.cache))
+                .map_err(|e| e.to_string())?;
+            self.opt_level = opts.opt_level;
+            self.verify_memory = opts.verify_memory;
+            self.roots = roots;
+            self.entries = entries.clone();
+            self.session = Some(session);
+            all_fids
+        };
+        let image = self.session.as_ref().expect("installed session").snapshot_image();
+        Ok((Compiled { image, entries }, rebuilt))
+    }
+
+    /// Explicitly drops cached session state so the next run compiles clean.
+    #[allow(dead_code)]
+    pub(crate) fn invalidate(&mut self) {
+        self.session = None;
+        self.entries.clear();
+        self.roots.clear();
+        self.cache.clear();
+    }
 }
 
 // The package has already passed full verification. Keep the original module
@@ -51,6 +115,7 @@ fn selected_module(
     Ok((selected, entries))
 }
 
+#[allow(dead_code)]
 pub(crate) fn compile(
     mir: &slime_mir::Module,
     tests: &[Test],
@@ -215,5 +280,52 @@ fn last() -> i32 { shared(2) }
         for (_, name, id) in roots {
             assert_eq!(selected.functions[entries[&id].index()].name, name);
         }
+    }
+
+    #[test]
+    fn prepared_jit_suite_rebuilds_only_changed_private_helper_and_supports_invalidate() {
+        let build = |bonus: i32| {
+            let mut mir = slime_lower::compile_to_mir(
+                "prep_suite",
+                &format!(
+                    r#"
+fn helper(x: i32) -> i32 {{ x + {bonus} }}
+test "t1" {{ assert helper(2) == {expected} }}
+test "t2" {{ assert 3 + 4 == 7 }}
+"#,
+                    expected = 2 + bonus
+                ),
+            )
+            .expect("compile");
+            slime_lower::verify_mir(&mut mir).expect("verify");
+            let tests: Vec<_> = mir
+                .functions
+                .iter()
+                .filter(|f| f.name.starts_with("__test_"))
+                .map(|f| (f.name.clone(), f.name.clone(), f.id))
+                .collect();
+            (mir, tests)
+        };
+        let mut suite = PreparedJitSuite::default();
+        let (m0, t0) = build(10);
+        let (_, rebuilt0) = suite
+            .prepare_or_update(&m0, &t0, JitOptions::default())
+            .expect("cold compile");
+        assert!(rebuilt0.len() >= 3);
+        let (m1, t1) = build(10);
+        let (_, rebuilt1) = suite
+            .prepare_or_update(&m1, &t1, JitOptions::default())
+            .expect("unchanged update");
+        assert!(rebuilt1.is_empty());
+        let (m2, t2) = build(25);
+        let (_, rebuilt2) = suite
+            .prepare_or_update(&m2, &t2, JitOptions::default())
+            .expect("edited update");
+        assert!(rebuilt2.len() <= 2, "expected only edited funcs rebuilt: {rebuilt2:?}");
+        suite.invalidate();
+        let (_, rebuilt3) = suite
+            .prepare_or_update(&m2, &t2, JitOptions::default())
+            .expect("post-invalidate compile");
+        assert_eq!(rebuilt3.len(), rebuilt0.len());
     }
 }

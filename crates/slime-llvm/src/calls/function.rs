@@ -138,6 +138,12 @@ pub(crate) fn emit_function(
         None
     };
     let f = folded.as_ref().unwrap_or(f);
+    let elided = if debug.is_none() && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3) {
+        overflow_elide::rewrite(f)
+    } else {
+        None
+    };
+    let f = elided.as_ref().unwrap_or(f);
     let cleanup = worker.map(|w| w.cleanup(m, f));
     let mut em = FnEmitter::new(
         m,

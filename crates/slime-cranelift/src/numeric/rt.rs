@@ -17,7 +17,10 @@ pub(crate) extern "C" fn rt_f32_atan2(y: f32, x: f32) -> f32 {
     slime_math::atan2f(y, x)
 }
 pub(crate) extern "C" fn rt_f32_round(x: f32) -> f32 {
-    x.round()
+    slime_math::canon_f32(x.round())
+}
+pub(crate) extern "C" fn rt_f32_fmod(a: f32, b: f32) -> f32 {
+    slime_math::fmodf(a, b)
 }
 pub(crate) extern "C" fn rt_f32_sin(x: f32) -> f32 {
     slime_math::sinf(x)
@@ -50,7 +53,10 @@ pub(crate) extern "C" fn rt_f64_atan2(y: f64, x: f64) -> f64 {
     slime_math::atan2(y, x)
 }
 pub(crate) extern "C" fn rt_f64_round(x: f64) -> f64 {
-    x.round()
+    slime_math::canon_f64(x.round())
+}
+pub(crate) extern "C" fn rt_f64_fmod(a: f64, b: f64) -> f64 {
+    slime_math::fmod(a, b)
 }
 pub(crate) extern "C" fn rt_f64_sin(x: f64) -> f64 {
     slime_math::sin(x)
