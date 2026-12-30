@@ -19,7 +19,15 @@
   - `b05f6a54` — tighten `FULL_RUNTIME_RATCHET_LINES` / `TRUSTED_C_FULL_RUNTIME_RATCHET_LINES` to exact measured count `47,140` (zero loose slack below authorized `47,199`)
   - `638205c0` — merge `origin/v0.1.0/integration` (`2dd10f38`: PR #142 `s05-closure` + PR #145 `compiler-size-p2`; clean auto-merge adding `pub mod runtime_embeds;` in `crates/slime-llvm/src/lib.rs`)
 - **Merged Round 1 integration commits:** `f2e20845`, `376ced7f`, `ff6491cc`, `7fab8ce6` (Round 1 tip `01b813ec`)
-- **Authorized ratchets (`#1014`):** core `runtime/slime-rt-c/` `4,126 -> 4,151` (`+25`L genuine TLS fiber-swap isolation); full runtime C `47,120 -> 47,140` (PR #137 actual `47,061` + C03 `+79`L; exact ceiling `47,140`, `59`L under authorized `47,199`).
+- **Round 3 commits (fixing all 3 `#1098` Round 2 review defects + `-O2` dead-alloca edge case):**
+  - `2ce23dde` — merge `origin/v0.1.0/integration` (`c5cbf6dd`: PR #150 macOS/goldens + PR #147 `T02`; clean merge)
+  - `e341ea8c` — remove misplaced POSIX shrink block from `#if defined(_WIN32)` `st_fiber_release`, add `void *rt_frames;` to `_WIN32` `st_fiber_t`, clear `f->rt_frames` on `st_fiber_release` (POSIX & `_WIN32`) and `_WIN32` `st_fiber_free`, emit `@__slime_max_stack_bytes` weak global on Wasm32 (`driver/wasm.rs` link-time override), add `fiber_reuse_clears_stale_rt_frames` & `wasm32_big_frame_uses_link_time_max_stack_bytes_global` tests, tighten full runtime C ratchet `47,140 -> 47,134`
+  - `4beade3f` — reconcile full runtime C ratchet to exact `47,169` after `T02` (`c5cbf6dd`, `+35`L -> `47,169`, `30`L under authorized `47,199`)
+  - `7cc339e2` — use `slime_task_pool_configure_fiber_cache` in `c03_fiber_tls_frames.c`
+  - `6bc66916` — use `Type::Array(Box::new(Type::U64), 16 * 1024)` (`128 KiB`) in Wasm32 test
+  - `734e97d9` — reserve one `max_frame` landing pad in `wasm_stack_size` so Wasm prologues fit before IR entry guards run
+  - `46d4568c` — floor Wasm32 `max_guarded` at `max_guarded_ir_frame(llvm_ir)` so `-O2` dead-alloca elision does not trigger false `OutOfMemory` on depth 1
+- **Authorized ratchets (`#1014`):** core `runtime/slime-rt-c/` `4,126 -> 4,151` (`+25`L genuine TLS fiber-swap isolation); full runtime C exact **`47,169 / 47,169`** (`30`L under authorized `47,199` post-`T02` `c5cbf6dd`).
 - **Applicable scorecard rows:** `A01`, `A03`, `A22` (stricter inherited limits preserved)
 
 ## Environments
@@ -235,9 +243,23 @@ Equal-length paths `/tmp/slime_base` and `/tmp/slime_cand` (15 chars each), sepa
 - **10-pair alternating `dispatch` rerun (`bx_bhzewqxk`):** `release_build_ms` **med `1611.6 -> 1559.6` (`-3.22%`)**, **p25 `1464.0 -> 1487.5` (`+1.60%`)**, min `1434.2 -> 1471.5` (`+2.60%`), **`cand <= base 6/10`** (confirming the single-run `+8.4%` and earlier 6-pair `+10.06%` were shared-VM jitter; `obj_diffs` in that custom script compared basenames after `rglob`, while `ci_perf_guard.py` showed the exact `shop` `unit0` `+432 B` slot).
 - Note on merge `638205c0` (`2dd10f38`): PR #142 (`s05-closure`) and PR #145 (`compiler-size-p2`, `-1.30 MB` compiler size) landed after `bx_65h22yv8`/`bx_bhzewqxk` started; auto-merge touched only `pub mod runtime_embeds;` in `crates/slime-llvm/src/lib.rs` (zero C03 file conflicts). `amalgamate.py --check` and `check_contracts.py --trusted-only` passed on `638205c0`.
 
+## Round 3 Fixes & Verification (Addressing All 3 `#1098` Review Defects)
+
+1. **`_WIN32` fiber struct & release (`runtime/slime-rt-tasks/parts/slime_tasks/02_fibers.inc`):** removed the mistakenly pasted POSIX `mprotect`/`madvise` shrink block from `#if defined(_WIN32)` `st_fiber_release`, added `void *rt_frames;` to `_WIN32` `struct st_fiber_t`, and called `slime_rt_swap_frame_tls(NULL, &f->rt_frames);` in `_WIN32` `st_fiber_free` and `st_fiber_release`.
+2. **Fiber reuse stale TLS cleanup (`02_fibers.inc`, `runtime/slime-rt-tasks/tests/c03_fiber_tls_frames.c`):** called `slime_rt_swap_frame_tls(NULL, &f->rt_frames);` in POSIX `st_fiber_release` before caching `f` and added `fiber_reuse_clears_stale_rt_frames` regression.
+3. **Wasm32 runtime stack ceiling (`crates/slime-llvm/src/limits/mod.rs`, `calls/function.rs`, `runtime/driver/wasm.rs`):** emits `@__slime_max_stack_bytes = weak global i64 6291456, align 8` on `Target::Wasm32` only (zero Native IR change; `order_service.binary_bytes` stays `+0.988%`), overrides it at link time via `wasm_stack_limit.c`, reserves `(sum / 32).max(32 KiB) + max_frame` in `wasm_stack_size` so Wasm prologues decrementing `$__stack_pointer` before IR entry guards run never hit linear-memory OOB, and floors `max_guarded` at `max_guarded_ir_frame(llvm_ir)` so `-O2` dead-alloca elision does not falsely trap at depth 1.
+
+- **`bx_mhvm5zkq` (`7cc339e2`, `large`, auto-deleted):** `c03_fiber_tls_frames` (both `fiber_tls_frame_depth_isolated` and `fiber_reuse_clears_stale_rt_frames`) **PASS** under `-O2 -Wall -Wextra -Werror -pedantic`, `rt.o tasks.o`, `tasks.o rt.o`, ASan+LSan(`detect_leaks=1`)+UBSan, and TSan; `c03_growing_stack` **5/5 PASS** (`-O2 -Werror -pedantic`), ASan+LSan+UBSan & TSan **PASS** (2 guard-overflow tests skipped in sanitizer builds); `slime-mir --test c01_trusted_inventory` **5/5 PASS** (`0.04s`).
+- **`bx_3aby6w5y` (`46d4568c`, `large`, auto-deleted):**
+  - `amalgamate.py --check`: `runtime amalgamations fresh: 10 files`; `check_contracts.py --trusted-only`: `trusted contracts OK: slime-rt-c (4151 / 8000 lines), inventory & witnesses verified, generated wrappers fresh` (full exact `47,169 / 47,169`).
+  - `slime-llvm --lib wasm_stack_size`: **1/1 PASS** (`0.00s`); `c03_limits_parity`: **6/6 PASS** (`0.16s`); `c03_limits_proof_first`: **5/5 PASS** (`0.26s`).
+  - Live **Node 24 Wasm32** big-frame probes (`16 * 1024` `u64` = `128 KiB`, `compile_wasm`, `tmp_c03_wasm_probe.rs` deleted after run): `REC_O0_0=OK:0`, `REC_O0_1=TRAP:7:RuntimeError:unreachable`, `REC_O0_12=TRAP:7:RuntimeError:unreachable`, `REC_O2_0=OK:0`, `REC_O2_1=TRAP:7:RuntimeError:unreachable`, `REC_O2_12=TRAP:7:RuntimeError:unreachable`, `DAG_O0_12x128K=OK:42`.
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings**.
+
 ## Remaining Risks & Honest Disclosures
 
-- **Resolved in Round 2:** `slime_rt` `g_frame_*` TLS is now saved/restored across cooperative `st_fiber_swap` yields via `slime_rt_swap_frame_tls`; live **Node 24 Wasm32** big-frame trap (`WASM_TRAP=unreachable`, `387 B`) executed and passed.
+- **Resolved in Round 2–3:** `slime_rt` `g_frame_*` TLS is now saved/restored across cooperative POSIX `st_fiber_swap` yields and cleared on cached fiber release; live **Node 24 Wasm32** `-O0`/`-O2` big-frame recursion traps with `TRAP:7:RuntimeError:unreachable` (`OutOfMemory`) and acyclic `12 x 128 KiB` DAG passes (`OK:42`).
+- **`_WIN32` fiber TLS hook:** `_WIN32` `st_fiber_t` carries `rt_frames` and calls `slime_rt_swap_frame_tls(NULL, &f->rt_frames)` on free/release, while `slime_rt_swap_frame_tls` stays a `static` no-op on MSVC/Windows (no weak-symbol override); Windows x86-64 was not compiled or run in C03.
 - **Module-local `TrapCode` counters:** `@__slime_depth` and `@__slime_stack_bytes` remain OS-thread-local (not fiber-swapped).
 - **`VmExecSnapshot` `scope_depth`:** `restore_exec_snapshot` restores `limit_bytes` and `used_bytes` without changing the `SLMSNP01` binary snapshot format; nested `scope_depth` resets to `0` on restore.
 - **Cold fiber count:** `s04_concurrency_scorecard` ran `--max-tasks 100000 --fibers 256` on Linux (not `100,000` cold fibers under C03's `8 MiB` virtual growing-stack reservations).
