@@ -23,7 +23,7 @@ use crate::types::{BlockId, ElemTypeId, EnumId, FuncId, LocalId, StructId, Type}
 use crate::verify::place_type;
 
 /// Registry mapping nominal types with user-written `impl Drop` to their `fn drop(&mut self)` MIR function.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DropRegistry {
     /// Struct types implementing `Drop`.
     pub struct_drops: BTreeMap<StructId, FuncId>,
@@ -192,6 +192,13 @@ pub fn registry_drop_fns(registry: &DropRegistry) -> BTreeSet<FuncId> {
         .collect()
 }
 
+type DropSite = (usize, Place, Type, Span, FuncId);
+type DropPlan = (usize, usize, Vec<DropSite>);
+type AssertSite = (usize, usize, Vec<(LocalId, Type, FuncId)>);
+type AssertLiveSite = (usize, usize, Vec<(LocalId, Type)>);
+type AssertPlan = (usize, Vec<AssertSite>);
+type CallCleanupPlan = (usize, BTreeMap<BlockId, Vec<(LocalId, FuncId)>>);
+
 /// Lowers every `Statement::Drop` whose type transitively contains a user-written `Drop`
 /// into an explicit call to synthesized recursive drop glue `__slime_user_drop_*(&mut place)`.
 ///
@@ -210,9 +217,9 @@ pub fn lower_user_drops(module: &mut Module, registry: &DropRegistry) -> DropLow
     // so removed `Statement::Drop` nodes never look "still live" to later analyses and
     // drop-glue calls never attach themselves to `call_cleanup`.
     let orig_fn_count = module.functions.len();
-    let mut drop_plans: Vec<(usize, usize, Vec<(usize, Place, Type, Span, FuncId)>)> = Vec::new();
-    let mut assert_plans: Vec<(usize, Vec<(usize, usize, Vec<(LocalId, Type, FuncId)>)>)> = Vec::new();
-    let mut call_plans: Vec<(usize, BTreeMap<BlockId, Vec<(LocalId, FuncId)>>)> = Vec::new();
+    let mut drop_plans: Vec<DropPlan> = Vec::new();
+    let mut assert_plans: Vec<AssertPlan> = Vec::new();
+    let mut call_plans: Vec<CallCleanupPlan> = Vec::new();
 
     for fi in 0..orig_fn_count {
         let fid = module.functions[fi].id;
@@ -521,7 +528,7 @@ fn collect_assert_cleanups(
     module: &Module,
     registry: &DropRegistry,
     func: &Function,
-) -> Vec<(usize, usize, Vec<(LocalId, Type)>)> {
+) -> Vec<AssertLiveSite> {
     if func.blocks.is_empty() || func.entry_block.index() >= func.blocks.len() {
         return Vec::new();
     }
