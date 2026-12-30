@@ -635,6 +635,14 @@
    "open": "hardware: non-Apple/multi-vendor physical GPUs (NVIDIA, AMD, Intel on Vulkan/D3D12/WebGPU)",
    "reviewer": "g01-reviewer"
   },
+  "G04": {
+   "at": "2026-12-30T12:27:40Z",
+   "author": "g04-builder",
+   "commit": "9f261b4d6aadb4eaab2bdeeb6ee8c1064a4d0e7e",
+   "evidence": "docs/v0.1.0/evidence/orders/G04/README.md",
+   "open": "hardware: an iPhone or a Mac for Safari",
+   "reviewer": "g04-reviewer"
+  },
   "R02": {
    "at": "2026-12-29T05:58:44Z",
    "author": "onyx",
@@ -697,21 +705,6 @@
     "crates/slime-mir/src/layout_facts.rs",
     "crates/slime-mir/src/lib.rs",
     "docs/v0.1.0/evidence/orders/G02"
-   ]
-  },
-  "G04": {
-   "agent": "g04-builder",
-   "branch": "v0.1.0/work/G04-give-wasm-a-complete-execution-path",
-   "commit": "0af3d9770a48a55bb1820924634e5b7cd70e4179",
-   "evidence": "docs/v0.1.0/evidence/orders/G04/README.md",
-   "returned": "Blind adversarial review found 11 verified defects in runtime/slime-rt-web (see board post): (1) slime_adaptive.mjs:215-228 runTiled mid-flight input detachment crash; (2) slime_adaptive.mjs:110,167,390 one-shot options.response consumed before GPU probe on call #2; (3) slime_workers.mjs:122 accepts worker replies omitting id (undefined); (4) slime_compute.mjs:87-96 (plus workers/adaptive/host/jspi) loadStreamingCompute/loadMode:streaming silently accepts non-streamable Uint8Array/ArrayBuffer/Module with streaming:false; (5) slime_compute.mjs:550-555 GPU multi-chunk path skips detached check on uniform inputs; (6) slime_adaptive.mjs:422-425 drops workerSource/workerUrl/loadMode/maxDownloadBytes when spawning workers; (7) slime_host.mjs:703 checkRange accepts NaN/Infinity/fractional offsets and readMsg:953 accepts negative/NaN len and lacks ptr>>>0; (8) slime_host.mjs:591-596 alloc(0) with size>byteLength throws BOUNDS instead of OOM; (9) slime_host.mjs:1270-1271 mountWebGPU calls stepFn/renderFn directly bypassing __slime_trap_code decoding; (10) slime_jspi.mjs:133 options.suspending accepts string via substring .includes(); (11) slime_compute.d.mts:52 falsely types loadWorkerCompute as returning ComputeKernel<D> instead of WorkerCompute.",
-   "since": "2026-12-30T11:56:52Z",
-   "submitted": "2026-12-30T12:24:28Z",
-   "writes": [
-    "crates/slime-wasm",
-    "docs/v0.1.0/evidence/orders/G04",
-    "runtime/slime-rt-web",
-    "tools/compute-runtime"
    ]
   },
   "G05": {
