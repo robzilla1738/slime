@@ -1,22 +1,14 @@
 name: One-worker progress
 
 on:
-  pull_request:
-    branches: ['v0.1.0/integration']
-    paths:
-      - .github/workflows/r08-progress.yml
-      - docs/v0.1.0/evidence/orders/R08/**
-      - runtime/slime-rt-tasks/**
-      - runtime/slime-rt-io/**
-      - std/http.slime
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: r08-progress-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: r08-progress-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   progress:
@@ -28,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24

@@ -405,9 +405,22 @@ int slime_lifecycle_wake_fd(void) {
 #endif
 }
 
+static uint8_t has_unconsumed_signal(void) {
+    for (uint32_t sig = SLIME_SIG_INTERRUPT; sig <= SLIME_SIG_CONSOLE_CLOSE; sig++) {
+        uint32_t tot = atomic_load_explicit(&s_total[sig], memory_order_acquire);
+        uint32_t cons = atomic_load_explicit(&s_consumed[sig], memory_order_acquire);
+        if (tot != cons) return 1u;
+    }
+    return 0u;
+}
+
 uint32_t slime_lifecycle_wait_signal(uint64_t timeout_ms) {
     uint32_t sig = slime_lifecycle_poll_signal();
-    if (sig != SLIME_SIG_NONE) return sig;
+    if (sig != SLIME_SIG_NONE) {
+        slime_lifecycle_drain_wake();
+        if (has_unconsumed_signal()) wake_signal_waiters();
+        return sig;
+    }
     if (timeout_ms == 0u) return SLIME_SIG_NONE;
 
     uint64_t start = slime_lifecycle_now_ns();
@@ -419,7 +432,7 @@ uint32_t slime_lifecycle_wait_signal(uint64_t timeout_ms) {
         sig = slime_lifecycle_poll_signal();
         if (sig != SLIME_SIG_NONE) {
             slime_lifecycle_drain_wake();
-            if (slime_lifecycle_has_wake_signal()) wake_signal_waiters();
+            if (has_unconsumed_signal()) wake_signal_waiters();
             return sig;
         }
         uint64_t now = slime_lifecycle_now_ns();
@@ -432,7 +445,7 @@ uint32_t slime_lifecycle_wait_signal(uint64_t timeout_ms) {
         } else {
             DWORD wait_ms = (rem_ms > 50u) ? 50u : (DWORD)rem_ms;
             DWORD wr = WaitForSingleObject(ev, wait_ms);
-            if (wr == WAIT_OBJECT_0 && !slime_lifecycle_has_wake_signal()) (void)ResetEvent(ev);
+            if (wr == WAIT_OBJECT_0 && !has_unconsumed_signal()) (void)ResetEvent(ev);
         }
 #else
         int rd = atomic_load_explicit(&s_wake_rd, memory_order_acquire);
@@ -445,7 +458,7 @@ uint32_t slime_lifecycle_wait_signal(uint64_t timeout_ms) {
             pfd.revents = 0;
             int wait_ms = (rem_ms > 5000u) ? 5000 : (int)rem_ms;
             int pr = poll(&pfd, 1u, wait_ms);
-            if (pr > 0 && !slime_lifecycle_has_wake_signal()) slime_lifecycle_drain_wake();
+            if (pr > 0 && !has_unconsumed_signal()) slime_lifecycle_drain_wake();
             else if (pr < 0 && errno != EINTR) return SLIME_SIG_NONE;
         }
 #endif

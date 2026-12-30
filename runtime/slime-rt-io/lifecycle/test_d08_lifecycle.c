@@ -371,8 +371,57 @@ static void test_drain_wake_preserves_unconsumed_reload(void) {
     pfd.revents = 0;
     assert(poll(&pfd, 1u, 0) == 1 && (pfd.revents & POLLIN) != 0);
     assert(slime_lifecycle_wait_signal(200u) == SLIME_SIG_RELOAD);
+    assert(poll(&pfd, 1u, 0) == 0);
     slime_lifecycle_reset();
     puts("PASS T11b_drain_wake_preserves_unconsumed_reload");
+}
+
+static uint64_t thread_cpu_ns(void) {
+    struct timespec ts;
+    assert(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+typedef struct {
+    uint64_t drain_at_ns;
+    int stopped;
+    int flushed_storage;
+    int flushed_recording;
+} cpu_ctx_t;
+
+static void cpu_stop(void *raw) { ((cpu_ctx_t *)raw)->stopped = 1; }
+static uint64_t cpu_poll(void *raw, uint64_t *done) {
+    cpu_ctx_t *c = (cpu_ctx_t *)raw;
+    if (slime_lifecycle_now_ns() >= c->drain_at_ns) {
+        if (done) *done = 1u;
+        return 0u;
+    }
+    if (done) *done = 0u;
+    return 1u;
+}
+static uint64_t cpu_cancel(void *raw) { (void)raw; return 0u; }
+static int32_t cpu_flush_s(void *raw) { ((cpu_ctx_t *)raw)->flushed_storage = 1; return 0; }
+static int32_t cpu_flush_r(void *raw) { ((cpu_ctx_t *)raw)->flushed_recording = 1; return 0; }
+
+static void test_run_shutdown_no_cpu_spin(void) {
+    slime_lifecycle_reset();
+    assert(slime_lifecycle_install(0u) == 0);
+    slime_lifecycle_notify(SLIME_SIG_TERMINATE);
+    uint64_t wall0 = slime_lifecycle_now_ns();
+    uint64_t cpu0 = thread_cpu_ns();
+    cpu_ctx_t ctx = { wall0 + 150000000ULL, 0, 0, 0 };
+    slime_shutdown_hooks_t hooks = {
+        &ctx, cpu_stop, cpu_poll, cpu_cancel, cpu_flush_s, cpu_flush_r
+    };
+    slime_shutdown_report_t rep;
+    assert(slime_lifecycle_run_shutdown(500000000ULL, 1, &hooks, &rep) == 0);
+    uint64_t wall_ms = (slime_lifecycle_now_ns() - wall0) / 1000000ULL;
+    uint64_t cpu_ms = (thread_cpu_ns() - cpu0) / 1000000ULL;
+    assert(rep.reason == SLIME_EXIT_TERMINATE && ctx.stopped && ctx.flushed_storage && ctx.flushed_recording);
+    assert(wall_ms >= 140ULL && cpu_ms < 50ULL);
+    printf("PASS T21b_run_shutdown_no_cpu_spin wall_ms=%llu cpu_ms=%llu\n",
+        (unsigned long long)wall_ms, (unsigned long long)cpu_ms);
+    slime_lifecycle_reset();
 }
 #endif
 
@@ -385,6 +434,7 @@ int main(void) {
     test_posix_signals_and_wake_latency();
     test_concurrent_install_no_fd_leak();
     test_drain_wake_preserves_unconsumed_reload();
+    test_run_shutdown_no_cpu_spin();
 #endif
     puts("PASS d08_lifecycle_all");
     return 0;
