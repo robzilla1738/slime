@@ -97,6 +97,35 @@ pub fn validate_compute_graph(
         }
     }
 
+    // 2b. Validate declared buffer layouts (tiled dimensions and stable-index shape).
+    for decl in &graph.buffers {
+        match &decl.layout {
+            BufferLayoutKind::Tiled { tile_x, tile_y } if *tile_x == 0 || *tile_y == 0 => {
+                diags.push(GraphDiagnostic::new(
+                    "E_GRAPH_SHAPE",
+                    format!(
+                        "tiled buffer `{}` requires positive tile dimensions ({tile_x}x{tile_y})",
+                        decl.name
+                    ),
+                    decl.span,
+                ));
+            }
+            BufferLayoutKind::StableIndex
+                if matches!(decl.shape, BufferShape::Scalar | BufferShape::RenderTarget { .. }) =>
+            {
+                diags.push(GraphDiagnostic::new(
+                    "E_GRAPH_SHAPE",
+                    format!(
+                        "stable-index buffer `{}` cannot use shape {:?}",
+                        decl.name, decl.shape
+                    ),
+                    decl.span,
+                ));
+            }
+            _ => {}
+        }
+    }
+
     // 3. Per-node buffer existence, version uniqueness, aliasing, shape, numeric, and capacity checks.
     for node in &graph.nodes {
         for edge in &node.inputs {
@@ -620,6 +649,22 @@ fn check_node_semantics(
             .with_node(node.id)
             .with_feature("exact_rounding"),
         );
+    }
+
+    if let BufferLayoutKind::Tiled { tile_x, tile_y } = node.layout {
+        if tile_x == 0 || tile_y == 0 {
+            diags.push(
+                GraphDiagnostic::new(
+                    "E_GRAPH_SHAPE",
+                    format!(
+                        "tiled node `{}` requires positive tile dimensions ({tile_x}x{tile_y})",
+                        node.name
+                    ),
+                    node.span,
+                )
+                .with_node(node.id),
+            );
+        }
     }
 
     match &node.op {
