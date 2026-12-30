@@ -266,12 +266,6 @@
     "tools/ci.sh"
    ]
   },
-  "H15": {
-   "agent": "alder",
-   "branch": "v0.1.0/work/H15-hunt-for-bugs-without-pause",
-   "since": "2026-12-30T01:11:42Z",
-   "until": "2026-12-30T13:11:42Z"
-  },
   "P01": {
    "agent": "pine",
    "branch": "v0.1.0/work/P01-make-dependency-resolution-reproducible",
@@ -368,6 +362,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/H13/README.md",
    "since": "2026-12-30T01:11:05Z",
    "submitted": "2026-12-30T01:44:10Z"
+  },
+  "H15": {
+   "agent": "alder",
+   "branch": "v0.1.0/work/H15-hunt-for-bugs-without-pause",
+   "commit": "479698fc027aec29ad00e7b44d37573359bcc18a",
+   "evidence": "docs/v0.1.0/evidence/orders/H15/README.md",
+   "since": "2026-12-30T01:11:42Z",
+   "submitted": "2026-12-30T01:46:47Z"
   }
  }
 }
