@@ -77,7 +77,7 @@ static slime_task_poll_t check_clean_step(slime_task_frame_t *f, void *ctx) {
 static void test_fiber_reuse_clears_stale_rt_frames(void) {
     slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
     assert(pool);
-    slime_task_pool_set_fiber_cache_cap(pool, 1);
+    slime_task_pool_configure_fiber_cache(pool, 1);
     slime_task_scope_t *scope = slime_task_scope_create(pool);
     assert(scope);
     uint32_t d1 = 999u, d2 = 999u;
