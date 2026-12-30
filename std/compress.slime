@@ -1,0 +1,600 @@
+//! Layer 2 pure-Slime portable checksums and RFC 1950/1951/1952 compression.
+//!
+//! Includes CRC-32 (IEEE), Adler-32, zlib framing (`zlib_compress`,
+//! `zlib_decompress`), gzip framing (`gzip_compress`, `gzip_decompress`), and
+//! DEFLATE stored-block + LZ77 fixed-Huffman encoding/decoding (stored + fixed
+//! + dynamic Huffman decode). Zero `trusted` code, works identically on VM,
+//! JIT, native, and Wasm32.
+
+@copy
+pub enum CompressError {
+    Truncated,
+    InvalidHeader,
+    InvalidBlock,
+    InvalidDistance,
+    ChecksumMismatch,
+    LengthMismatch,
+    UnsupportedMethod,
+}
+
+/// IEEE CRC-32 checksum. O(n), `@no_alloc`.
+@no_alloc
+pub fn crc32(data: [u8]) -> u32 {
+    let mut crc = 0xffffffffu32
+    let mut i = 0usize
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let mut b = 0u32
+        while b < 8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xedb88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+            b += 1u32
+        }
+        i += 1usize
+    }
+    crc ^ 0xffffffffu32
+}
+
+/// RFC 1950 Adler-32 checksum. O(n), `@no_alloc`.
+@no_alloc
+pub fn adler32(data: [u8]) -> u32 {
+    let mut s1 = 1u32
+    let mut s2 = 0u32
+    let mut i = 0usize
+    while i < data.len() {
+        s1 = (s1 + data[i].to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+        i += 1usize
+    }
+    (s2 << 16u32) | s1
+}
+
+struct BitWriter {
+    out: Vec<u8>,
+    buf: u64,
+    bits: u32,
+}
+
+impl BitWriter {
+    fn new(cap: usize) -> BitWriter {
+        BitWriter { out: Vec.with_capacity(cap), buf: 0u64, bits: 0u32 }
+    }
+
+    fn write_lsb(mut self, val: u32, count: u32) {
+        self.buf = self.buf | (val.to_u64() << self.bits)
+        self.bits += count
+        while self.bits >= 8u32 {
+            self.out.push((self.buf & 0xffu64).to_u8())
+            self.buf = self.buf >> 8u32
+            self.bits -= 8u32
+        }
+    }
+
+    fn write_msb(mut self, val: u32, count: u32) {
+        let mut rev = 0u32
+        let mut i = 0u32
+        while i < count {
+            rev = (rev << 1u32) | ((val >> i) & 1u32)
+            i += 1u32
+        }
+        self.write_lsb(rev, count)
+    }
+
+    fn flush(mut self) {
+        if self.bits > 0u32 {
+            self.out.push((self.buf & 0xffu64).to_u8())
+            self.buf = 0u64
+            self.bits = 0u32
+        }
+    }
+}
+
+fn write_fixed_lit(mut bw: BitWriter, sym: u32) {
+    if sym <= 143u32 {
+        bw.write_msb(sym + 48u32, 8u32)
+    } else if sym <= 255u32 {
+        bw.write_msb(sym - 144u32 + 400u32, 9u32)
+    } else if sym <= 279u32 {
+        bw.write_msb(sym - 256u32, 7u32)
+    } else {
+        bw.write_msb(sym - 280u32 + 192u32, 8u32)
+    }
+}
+
+fn write_fixed_len(mut bw: BitWriter, len: usize) {
+    let base: [usize; 29] = [
+        3usize, 4usize, 5usize, 6usize, 7usize, 8usize, 9usize, 10usize,
+        11usize, 13usize, 15usize, 17usize, 19usize, 23usize, 27usize, 31usize,
+        35usize, 43usize, 51usize, 59usize, 67usize, 83usize, 99usize, 115usize,
+        131usize, 163usize, 195usize, 227usize, 258usize,
+    ]
+    let extra: [u32; 29] = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32, 2u32,
+        3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32,
+        5u32, 5u32, 5u32, 5u32, 0u32,
+    ]
+    let mut i = 28usize
+    while i > 0usize && base[i] > len {
+        i -= 1usize
+    }
+    write_fixed_lit(mut bw, 257u32 + i.to_u32())
+    if extra[i] > 0u32 {
+        bw.write_lsb((len - base[i]).to_u32(), extra[i])
+    }
+}
+
+fn write_fixed_dist(mut bw: BitWriter, dist: usize) {
+    let base: [usize; 30] = [
+        1usize, 2usize, 3usize, 4usize, 5usize, 7usize, 9usize, 13usize,
+        17usize, 25usize, 33usize, 49usize, 65usize, 97usize, 129usize, 193usize,
+        257usize, 385usize, 513usize, 769usize, 1025usize, 1537usize, 2049usize, 3073usize,
+        4097usize, 6145usize, 8193usize, 12289usize, 16385usize, 24577usize,
+    ]
+    let extra: [u32; 30] = [
+        0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32,
+        3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32, 6u32,
+        7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32,
+        11u32, 11u32, 12u32, 12u32, 13u32, 13u32,
+    ]
+    let mut i = 29usize
+    while i > 0usize && base[i] > dist {
+        i -= 1usize
+    }
+    bw.write_msb(i.to_u32(), 5u32)
+    if extra[i] > 0u32 {
+        bw.write_lsb((dist - base[i]).to_u32(), extra[i])
+    }
+}
+
+/// Compresses `data` into a single final RFC 1951 fixed-Huffman LZ77 DEFLATE stream.
+pub fn deflate_compress(data: [u8]) -> Vec<u8> {
+    let n = data.len()
+    let mut bw = BitWriter.new(n + 8usize)
+    bw.write_lsb(1u32, 1u32) // BFINAL = 1
+    bw.write_lsb(1u32, 2u32) // BTYPE = 01 (fixed Huffman)
+    let mut head: Vec<u32> = Vec.with_capacity(4096usize)
+    let mut h_i = 0usize
+    while h_i < 4096usize {
+        head.push(0xffffffffu32)
+        h_i += 1usize
+    }
+    let mut pos = 0usize
+    while pos < n {
+        let mut best_len = 0usize
+        let mut best_dist = 0usize
+        if pos + 3usize <= n {
+            let h = ((data[pos].to_u32() * 251u32) ^ (data[pos + 1usize].to_u32() * 17u32) ^ data[pos + 2usize].to_u32()) & 4095u32
+            let cand = head[h.to_usize()]
+            head[h.to_usize()] = pos.to_u32()
+            if cand != 0xffffffffu32 {
+                let cpos = cand.to_usize()
+                let dist = pos - cpos
+                if dist > 0usize && dist <= 32768usize {
+                    let mut max_l = n - pos
+                    if max_l > 258usize { max_l = 258usize }
+                    let mut m = 0usize
+                    while m < max_l && data[cpos + m] == data[pos + m] {
+                        m += 1usize
+                    }
+                    if m >= 3usize {
+                        best_len = m
+                        best_dist = dist
+                    }
+                }
+            }
+        }
+        if best_len >= 3usize {
+            write_fixed_len(mut bw, best_len)
+            write_fixed_dist(mut bw, best_dist)
+            let mut k = 1usize
+            while k < best_len && pos + k + 3usize <= n {
+                let kh = ((data[pos + k].to_u32() * 251u32) ^ (data[pos + k + 1usize].to_u32() * 17u32) ^ data[pos + k + 2usize].to_u32()) & 4095u32
+                head[kh.to_usize()] = (pos + k).to_u32()
+                k += 1usize
+            }
+            pos += best_len
+        } else {
+            write_fixed_lit(mut bw, data[pos].to_u32())
+            pos += 1usize
+        }
+    }
+    write_fixed_lit(mut bw, 256u32) // end of block
+    bw.flush()
+    bw.out
+}
+
+struct BitReader {
+    data: Vec<u8>,
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl BitReader {
+    fn new(src: [u8]) -> BitReader {
+        let mut v: Vec<u8> = Vec.with_capacity(src.len())
+        let mut i = 0usize
+        while i < src.len() {
+            v.push(src[i])
+            i += 1usize
+        }
+        BitReader { data: v, pos: 0usize, buf: 0u64, bits: 0u32 }
+    }
+
+    fn fill(mut self, need: u32) -> Result<(), CompressError> {
+        while self.bits < need {
+            if self.pos >= self.data.len() {
+                return Err(CompressError.Truncated)
+            }
+            self.buf = self.buf | (self.data[self.pos].to_u64() << self.bits)
+            self.pos += 1usize
+            self.bits += 8u32
+        }
+        Ok(())
+    }
+
+    fn read_bits(mut self, count: u32) -> Result<u32, CompressError> {
+        if count == 0u32 {
+            return Ok(0u32)
+        }
+        self.fill(count)?
+        let mask = (1u64 << count) - 1u64
+        let v = (self.buf & mask).to_u32()
+        self.buf = self.buf >> count
+        self.bits -= count
+        Ok(v)
+    }
+
+    fn align_byte(mut self) {
+        let drop = self.bits & 7u32
+        if drop > 0u32 {
+            self.buf = self.buf >> drop
+            self.bits -= drop
+        }
+    }
+}
+
+struct HuffTable {
+    counts: [u32; 16],
+    symbols: Vec<u32>,
+}
+
+fn build_huff(lengths: [u32]) -> Result<HuffTable, CompressError> {
+    let mut counts: [u32; 16] = [0u32; 16]
+    let mut i = 0usize
+    while i < lengths.len() {
+        let l = lengths[i]
+        if l > 15u32 {
+            return Err(CompressError.InvalidBlock)
+        }
+        counts[l.to_usize()] += 1u32
+        i += 1usize
+    }
+    let mut offs: [usize; 16] = [0usize; 16]
+    let mut left = 1i32
+    let mut sum = 0usize
+    let mut bits = 1usize
+    while bits < 16usize {
+        offs[bits] = sum
+        let c = counts[bits]
+        left = (left << 1u32) - c.to_i32()
+        if left < 0i32 {
+            return Err(CompressError.InvalidBlock)
+        }
+        sum += c.to_usize()
+        bits += 1usize
+    }
+    let mut syms: Vec<u32> = Vec.with_capacity(sum)
+    let mut z = 0usize
+    while z < sum {
+        syms.push(0u32)
+        z += 1usize
+    }
+    i = 0usize
+    while i < lengths.len() {
+        let l = lengths[i].to_usize()
+        if l != 0usize {
+            syms[offs[l]] = i.to_u32()
+            offs[l] += 1usize
+        }
+        i += 1usize
+    }
+    Ok(HuffTable { counts: counts, symbols: syms })
+}
+
+fn decode_huff(mut br: BitReader, tbl: HuffTable) -> Result<u32, CompressError> {
+    let mut code = 0u32
+    let mut first = 0u32
+    let mut idx = 0usize
+    let mut len = 1usize
+    while len <= 15usize {
+        code = code | br.read_bits(1u32)?
+        let count = tbl.counts[len]
+        if code < first + count {
+            return Ok(tbl.symbols[idx + (code - first).to_usize()])
+        }
+        idx += count.to_usize()
+        first = (first + count) << 1u32
+        code = code << 1u32
+        len += 1usize
+    }
+    Err(CompressError.InvalidBlock)
+}
+
+fn decode_huff_data(mut br: BitReader, ll: HuffTable, dist_tbl: HuffTable, mut out: Vec<u8>) -> Result<(), CompressError> {
+    let len_base: [usize; 29] = [
+        3usize, 4usize, 5usize, 6usize, 7usize, 8usize, 9usize, 10usize,
+        11usize, 13usize, 15usize, 17usize, 19usize, 23usize, 27usize, 31usize,
+        35usize, 43usize, 51usize, 59usize, 67usize, 83usize, 99usize, 115usize,
+        131usize, 163usize, 195usize, 227usize, 258usize,
+    ]
+    let len_extra: [u32; 29] = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32, 2u32,
+        3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32,
+        5u32, 5u32, 5u32, 5u32, 0u32,
+    ]
+    let dist_base: [usize; 30] = [
+        1usize, 2usize, 3usize, 4usize, 5usize, 7usize, 9usize, 13usize,
+        17usize, 25usize, 33usize, 49usize, 65usize, 97usize, 129usize, 193usize,
+        257usize, 385usize, 513usize, 769usize, 1025usize, 1537usize, 2049usize, 3073usize,
+        4097usize, 6145usize, 8193usize, 12289usize, 16385usize, 24577usize,
+    ]
+    let dist_extra: [u32; 30] = [
+        0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32,
+        3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32, 6u32,
+        7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32,
+        11u32, 11u32, 12u32, 12u32, 13u32, 13u32,
+    ]
+    while true {
+        let sym = decode_huff(mut br, ll)?
+        if sym < 256u32 {
+            out.push(sym.to_u8())
+        } else if sym == 256u32 {
+            return Ok(())
+        } else if sym <= 285u32 {
+            let li = (sym - 257u32).to_usize()
+            let length = len_base[li] + br.read_bits(len_extra[li])?.to_usize()
+            let dsym = decode_huff(mut br, dist_tbl)?.to_usize()
+            if dsym >= 30usize {
+                return Err(CompressError.InvalidDistance)
+            }
+            let dist = dist_base[dsym] + br.read_bits(dist_extra[dsym])?.to_usize()
+            if dist == 0usize || dist > out.len() {
+                return Err(CompressError.InvalidDistance)
+            }
+            let mut k = 0usize
+            while k < length {
+                let b = out[out.len() - dist]
+                out.push(b)
+                k += 1usize
+            }
+        } else {
+            return Err(CompressError.InvalidBlock)
+        }
+    }
+    Ok(())
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream (stored, fixed, and dynamic blocks).
+pub fn deflate_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
+    let mut br = BitReader.new(data)
+    let mut out: Vec<u8> = Vec.new()
+    let mut done = false
+    while !done {
+        let bfinal = br.read_bits(1u32)?
+        let btype = br.read_bits(2u32)?
+        done = bfinal != 0u32
+        if btype == 0u32 {
+            br.align_byte()
+            let len = br.read_bits(16u32)?
+            let nlen = br.read_bits(16u32)?
+            if (len ^ 0xffffu32) != nlen {
+                return Err(CompressError.InvalidBlock)
+            }
+            let mut i = 0u32
+            while i < len {
+                out.push(br.read_bits(8u32)?.to_u8())
+                i += 1u32
+            }
+        } else if btype == 1u32 {
+            let mut ll_lens: Vec<u32> = Vec.with_capacity(288usize)
+            let mut i = 0usize
+            while i < 288usize {
+                let v = if i <= 143usize { 8u32 } else if i <= 255usize { 9u32 } else if i <= 279usize { 7u32 } else { 8u32 }
+                ll_lens.push(v)
+                i += 1usize
+            }
+            let mut d_lens: Vec<u32> = Vec.with_capacity(32usize)
+            i = 0usize
+            while i < 32usize {
+                d_lens.push(5u32)
+                i += 1usize
+            }
+            let ll = build_huff(ll_lens.as_slice())?
+            let dt = build_huff(d_lens.as_slice())?
+            decode_huff_data(mut br, ll, dt, mut out)?
+        } else if btype == 2u32 {
+            let hlit = br.read_bits(5u32)?.to_usize() + 257usize
+            let hdist = br.read_bits(5u32)?.to_usize() + 1usize
+            let hclen = br.read_bits(4u32)?.to_usize() + 4usize
+            if hlit > 286usize || hdist > 30usize {
+                return Err(CompressError.InvalidBlock)
+            }
+            let order: [usize; 19] = [
+                16usize, 17usize, 18usize, 0usize, 8usize, 7usize, 9usize, 6usize, 10usize,
+                5usize, 11usize, 4usize, 12usize, 3usize, 13usize, 2usize, 14usize, 1usize, 15usize,
+            ]
+            let mut cl_lens: [u32; 19] = [0u32; 19]
+            let mut i = 0usize
+            while i < hclen {
+                cl_lens[order[i]] = br.read_bits(3u32)?
+                i += 1usize
+            }
+            let cl_tbl = build_huff(cl_lens.as_slice())?
+            let total = hlit + hdist
+            let mut lens: Vec<u32> = Vec.with_capacity(total)
+            while lens.len() < total {
+                let sym = decode_huff(mut br, cl_tbl)?
+                if sym < 16u32 {
+                    lens.push(sym)
+                } else if sym == 16u32 {
+                    if lens.len() == 0usize { return Err(CompressError.InvalidBlock) }
+                    let prev = lens[lens.len() - 1usize]
+                    let rep = br.read_bits(2u32)?.to_usize() + 3usize
+                    let mut r = 0usize
+                    while r < rep && lens.len() < total { lens.push(prev); r += 1usize }
+                } else if sym == 17u32 {
+                    let rep = br.read_bits(3u32)?.to_usize() + 3usize
+                    let mut r = 0usize
+                    while r < rep && lens.len() < total { lens.push(0u32); r += 1usize }
+                } else if sym == 18u32 {
+                    let rep = br.read_bits(7u32)?.to_usize() + 11usize
+                    let mut r = 0usize
+                    while r < rep && lens.len() < total { lens.push(0u32); r += 1usize }
+                } else {
+                    return Err(CompressError.InvalidBlock)
+                }
+            }
+            let ll = build_huff(lens.as_slice()[0usize..hlit])?
+            let dt = build_huff(lens.as_slice()[hlit..total])?
+            decode_huff_data(mut br, ll, dt, mut out)?
+        } else {
+            return Err(CompressError.InvalidBlock)
+        }
+    }
+    Ok(out)
+}
+
+/// RFC 1950 zlib compression (compatible with host `zlib.decompress`).
+pub fn zlib_compress(data: [u8]) -> Vec<u8> {
+    let body = deflate_compress(data)
+    let sum = adler32(data)
+    let mut out: Vec<u8> = Vec.with_capacity(body.len() + 6usize)
+    out.push(0x78u8)
+    out.push(0x9cu8)
+    let mut i = 0usize
+    while i < body.len() { out.push(body[i]); i += 1usize }
+    out.push(((sum >> 24u32) & 0xffu32).to_u8())
+    out.push(((sum >> 16u32) & 0xffu32).to_u8())
+    out.push(((sum >> 8u32) & 0xffu32).to_u8())
+    out.push((sum & 0xffu32).to_u8())
+    out
+}
+
+/// RFC 1950 zlib decompression with header and Adler-32 verification.
+pub fn zlib_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
+    if data.len() < 6usize {
+        return Err(CompressError.Truncated)
+    }
+    let cmf = data[0usize].to_u32()
+    let flg = data[1usize].to_u32()
+    if (cmf & 0x0fu32) != 8u32 || (cmf >> 4u32) > 7u32 || ((cmf * 256u32 + flg) % 31u32) != 0u32 {
+        return Err(CompressError.InvalidHeader)
+    }
+    if (flg & 0x20u32) != 0u32 {
+        return Err(CompressError.UnsupportedMethod)
+    }
+    let n = data.len()
+    let out = deflate_decompress(data[2usize..n - 4usize])?
+    let want = (data[n - 4usize].to_u32() << 24u32) |
+        (data[n - 3usize].to_u32() << 16u32) |
+        (data[n - 2usize].to_u32() << 8u32) |
+        data[n - 1usize].to_u32()
+    if adler32(out.as_slice()) != want {
+        return Err(CompressError.ChecksumMismatch)
+    }
+    Ok(out)
+}
+
+/// RFC 1952 gzip compression (compatible with host `gzip.decompress`).
+pub fn gzip_compress(data: [u8]) -> Vec<u8> {
+    let body = deflate_compress(data)
+    let crc = crc32(data)
+    let isize = data.len().to_u32()
+    let mut out: Vec<u8> = Vec.with_capacity(body.len() + 18usize)
+    out.push(0x1fu8); out.push(0x8bu8); out.push(0x08u8); out.push(0x00u8)
+    out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    out.push(0u8); out.push(0xffu8)
+    let mut i = 0usize
+    while i < body.len() { out.push(body[i]); i += 1usize }
+    out.push((crc & 0xffu32).to_u8())
+    out.push(((crc >> 8u32) & 0xffu32).to_u8())
+    out.push(((crc >> 16u32) & 0xffu32).to_u8())
+    out.push(((crc >> 24u32) & 0xffu32).to_u8())
+    out.push((isize & 0xffu32).to_u8())
+    out.push(((isize >> 8u32) & 0xffu32).to_u8())
+    out.push(((isize >> 16u32) & 0xffu32).to_u8())
+    out.push(((isize >> 24u32) & 0xffu32).to_u8())
+    out
+}
+
+/// RFC 1952 gzip decompression with header, CRC-32, and ISIZE verification.
+pub fn gzip_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
+    if data.len() < 18usize {
+        return Err(CompressError.Truncated)
+    }
+    if data[0usize] != 0x1fu8 || data[1usize] != 0x8bu8 || data[2usize] != 0x08u8 {
+        return Err(CompressError.InvalidHeader)
+    }
+    let flg = data[3usize]
+    let mut pos = 10usize
+    if (flg & 4u8) != 0u8 {
+        if pos + 2usize > data.len() { return Err(CompressError.Truncated) }
+        let xlen = data[pos].to_usize() | (data[pos + 1usize].to_usize() << 8u32)
+        pos += 2usize
+        if xlen > data.len() - pos { return Err(CompressError.Truncated) }
+        pos += xlen
+    }
+    if (flg & 8u8) != 0u8 {
+        while pos < data.len() && data[pos] != 0u8 { pos += 1usize }
+        if pos >= data.len() { return Err(CompressError.Truncated) }
+        pos += 1usize
+    }
+    if (flg & 16u8) != 0u8 {
+        while pos < data.len() && data[pos] != 0u8 { pos += 1usize }
+        if pos >= data.len() { return Err(CompressError.Truncated) }
+        pos += 1usize
+    }
+    if (flg & 2u8) != 0u8 {
+        if pos + 2usize > data.len() { return Err(CompressError.Truncated) }
+        pos += 2usize
+    }
+    if pos + 8usize > data.len() {
+        return Err(CompressError.Truncated)
+    }
+    let n = data.len()
+    let out = deflate_decompress(data[pos..n - 8usize])?
+    let want_crc = data[n - 8usize].to_u32() |
+        (data[n - 7usize].to_u32() << 8u32) |
+        (data[n - 6usize].to_u32() << 16u32) |
+        (data[n - 5usize].to_u32() << 24u32)
+    let want_len = data[n - 4usize].to_u32() |
+        (data[n - 3usize].to_u32() << 8u32) |
+        (data[n - 2usize].to_u32() << 16u32) |
+        (data[n - 1usize].to_u32() << 24u32)
+    if crc32(out.as_slice()) != want_crc {
+        return Err(CompressError.ChecksumMismatch)
+    }
+    if out.len().to_u32() != want_len {
+        return Err(CompressError.LengthMismatch)
+    }
+    Ok(out)
+}
+
+test "crc32 adler32 zlib and gzip roundtrip" {
+    assert crc32("123456789".as_bytes()) == 0xcbf43926u32
+    assert adler32("Wikipedia".as_bytes()) == 0x11e60398u32
+    let sample = "slime compress slime compress slime compress!".as_bytes()
+    let z = zlib_compress(sample)
+    assert z.len() < sample.len() + 6usize
+    let Ok(zu) = zlib_decompress(z.as_slice()) else { assert false; return }
+    assert zu.len() == sample.len() && zu[0usize] == sample[0usize] && zu[zu.len() - 1usize] == sample[sample.len() - 1usize]
+    let g = gzip_compress(sample)
+    let Ok(gu) = gzip_decompress(g.as_slice()) else { assert false; return }
+    assert gu.len() == sample.len() && gu[5usize] == sample[5usize]
+}

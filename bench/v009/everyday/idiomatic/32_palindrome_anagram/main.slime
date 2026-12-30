@@ -1,0 +1,55 @@
+fn is_ascii_alpha_num(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+fn lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn is_palindrome(s: str) -> bool {
+    let bytes = s.as_bytes()
+    let mut clean: Vec<u8> = Vec.new()
+    for b in bytes {
+        if is_ascii_alpha_num(b) {
+            clean.push(lower_ascii(b))
+        }
+    }
+    let mut i = 0usize
+    let mut j = clean.len()
+    while i < j {
+        j -= 1usize
+        if clean[i] != clean[j] { return false }
+        i += 1usize
+    }
+    true
+}
+
+fn is_anagram(a: str, b: str) -> bool {
+    let mut counts = [0; 26]
+    for ch in a.as_bytes() {
+        let lo = lower_ascii(ch)
+        if lo >= 97u8 && lo <= 122u8 {
+            counts[(lo - 97u8).to_usize()] += 1
+        }
+    }
+    for ch in b.as_bytes() {
+        let lo = lower_ascii(ch)
+        if lo >= 97u8 && lo <= 122u8 {
+            counts[(lo - 97u8).to_usize()] -= 1
+        }
+    }
+    for c in counts {
+        if c != 0 { return false }
+    }
+    true
+}
+
+pub fn main() {
+    println(is_palindrome("A man, a plan, a canal: Panama"))
+    println(is_palindrome("Slime lang"))
+    println(is_anagram("listen", "silent"))
+    println(is_anagram("Dormitory", "Dirty room"))
+    println(is_anagram("hello", "world"))
+}

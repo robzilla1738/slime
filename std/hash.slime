@@ -1,0 +1,161 @@
+//! Layer 1 freestanding `@no_alloc` keyed SipHash-2-4.
+//!
+//! Deterministic across every target (VM, JIT, native, Wasm32): callers supply
+//! `(k0, k1)` explicitly so hashing resists crafted collision inputs without
+//! ambient randomness leaking into observable collection order or replay.
+//!
+//! Complexity: O(n) time, O(1) stack space, 0 heap allocations.
+
+@no_alloc
+fn rotl64(x: u64, b: u32) -> u64 {
+    (x << b) | (x >> (64u32 - b))
+}
+
+@no_alloc
+fn load_le_u64(data: [u8], pos: usize) -> u64 {
+    data[pos].to_u64() |
+        (data[pos + 1usize].to_u64() << 8u32) |
+        (data[pos + 2usize].to_u64() << 16u32) |
+        (data[pos + 3usize].to_u64() << 24u32) |
+        (data[pos + 4usize].to_u64() << 32u32) |
+        (data[pos + 5usize].to_u64() << 40u32) |
+        (data[pos + 6usize].to_u64() << 48u32) |
+        (data[pos + 7usize].to_u64() << 56u32)
+}
+
+@copy
+pub struct SipHasher {
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    tail: u64,
+    tail_len: u32,
+    total_len: u64,
+}
+
+impl SipHasher {
+    @no_alloc
+    pub fn new(k0: u64, k1: u64) -> SipHasher {
+        SipHasher {
+            v0: k0 ^ 0x736f6d6570736575u64,
+            v1: k1 ^ 0x646f72616e646f6du64,
+            v2: k0 ^ 0x6c7967656e657261u64,
+            v3: k1 ^ 0x7465646279746573u64,
+            tail: 0u64,
+            tail_len: 0u32,
+            total_len: 0u64,
+        }
+    }
+
+    @no_alloc
+    fn sip_round(mut self) {
+        self.v0 = self.v0.wrapping_add(self.v1)
+        self.v1 = rotl64(self.v1, 13u32)
+        self.v1 = self.v1 ^ self.v0
+        self.v0 = rotl64(self.v0, 32u32)
+        self.v2 = self.v2.wrapping_add(self.v3)
+        self.v3 = rotl64(self.v3, 16u32)
+        self.v3 = self.v3 ^ self.v2
+        self.v0 = self.v0.wrapping_add(self.v3)
+        self.v3 = rotl64(self.v3, 21u32)
+        self.v3 = self.v3 ^ self.v0
+        self.v2 = self.v2.wrapping_add(self.v1)
+        self.v1 = rotl64(self.v1, 17u32)
+        self.v1 = self.v1 ^ self.v2
+        self.v2 = rotl64(self.v2, 32u32)
+    }
+
+    @no_alloc
+    fn compress(mut self, m: u64) {
+        self.v3 = self.v3 ^ m
+        self.sip_round()
+        self.sip_round()
+        self.v0 = self.v0 ^ m
+    }
+
+    @no_alloc
+    pub fn write_bytes(mut self, data: [u8]) {
+        let n = data.len()
+        self.total_len = self.total_len.wrapping_add(n.to_u64())
+        let mut i = 0usize
+        if self.tail_len > 0u32 {
+            while i < n && self.tail_len < 8u32 {
+                self.tail = self.tail | (data[i].to_u64() << (self.tail_len * 8u32))
+                self.tail_len += 1u32
+                i += 1usize
+            }
+            if self.tail_len == 8u32 {
+                let m = self.tail
+                self.tail = 0u64
+                self.tail_len = 0u32
+                self.compress(m)
+            }
+        }
+        while i + 8usize <= n {
+            self.compress(load_le_u64(data, i))
+            i += 8usize
+        }
+        while i < n {
+            self.tail = self.tail | (data[i].to_u64() << (self.tail_len * 8u32))
+            self.tail_len += 1u32
+            i += 1usize
+        }
+    }
+
+    @no_alloc
+    pub fn write_u64(mut self, value: u64) {
+        let mut buf: [u8; 8] = [0u8; 8]
+        for i in 0usize..8usize {
+            buf[i] = ((value >> (i * 8usize).to_u32()) & 0xffu64).to_u8()
+        }
+        self.write_bytes(buf.as_slice())
+    }
+
+    @no_alloc
+    pub fn write_str(mut self, text: str) {
+        self.write_bytes(text.as_bytes())
+    }
+
+    @no_alloc
+    pub fn finish(mut self) -> u64 {
+        let b = (self.total_len << 56u32) | self.tail
+        self.compress(b)
+        self.v2 = self.v2 ^ 0xffu64
+        self.sip_round()
+        self.sip_round()
+        self.sip_round()
+        self.sip_round()
+        self.v0 ^ self.v1 ^ self.v2 ^ self.v3
+    }
+}
+
+@no_alloc
+pub fn siphash24(k0: u64, k1: u64, data: [u8]) -> u64 {
+    let mut h = SipHasher.new(k0, k1)
+    h.write_bytes(data)
+    h.finish()
+}
+
+@no_alloc
+pub fn siphash24_str(k0: u64, k1: u64, text: str) -> u64 {
+    siphash24(k0, k1, text.as_bytes())
+}
+
+@no_alloc
+pub fn siphash24_u64(k0: u64, k1: u64, value: u64) -> u64 {
+    let mut h = SipHasher.new(k0, k1)
+    h.write_u64(value)
+    h.finish()
+}
+
+test "siphash24 matches official reference vector" {
+    let k0 = 0x0706050403020100u64
+    let k1 = 0x0f0e0d0c0b0a0908u64
+    let msg: [u8; 15] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8]
+    assert siphash24(k0, k1, msg.as_slice()) == 0xa129ca6149be45e5u64
+    let mut s = SipHasher.new(k0, k1)
+    s.write_bytes(msg[0usize..5usize])
+    s.write_bytes(msg[5usize..15usize])
+    assert s.finish() == 0xa129ca6149be45e5u64
+}

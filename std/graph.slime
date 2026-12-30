@@ -1,11 +1,17 @@
 //! Checked generational graph built on `table<T>`, `Id<T>`, `Map<Id<T>, V>`,
 //! and `Set<Id<T>>`. Zero `trusted` code, compact copyable handles, and
 //! iterative traversal suitable for arbitrarily deep graphs.
+//!
+//! Complexity: `add_node` O(1) amortized, `add_edge` O(1) amortized,
+//! `remove_edge` O(1), `remove_node` O(deg(v)) (cleans `node_ids`, outgoing,
+//! and incoming edges with no dangling entries), `reachable_count` /
+//! `has_cycle` O(V + E).
 
 @copy
 pub struct GNode {
     pub label: i32,
     pub first_out: Option<Id<GEdge>>,
+    pub first_in: Option<Id<GEdge>>,
 }
 
 @copy
@@ -13,13 +19,17 @@ pub struct GEdge {
     pub from: Id<GNode>,
     pub to: Id<GNode>,
     pub weight: i32,
+    pub prev_out: Option<Id<GEdge>>,
     pub next_out: Option<Id<GEdge>>,
+    pub prev_in: Option<Id<GEdge>>,
+    pub next_in: Option<Id<GEdge>>,
 }
 
 pub struct Graph {
     pub nodes: table<GNode>,
     pub edges: table<GEdge>,
     pub node_ids: Vec<Id<GNode>>,
+    node_pos: Map<Id<GNode>, usize>,
 }
 
 impl Graph {
@@ -28,6 +38,7 @@ impl Graph {
             nodes: table.new(),
             edges: table.new(),
             node_ids: Vec.new(),
+            node_pos: Map.new(),
         }
     }
 
@@ -40,8 +51,14 @@ impl Graph {
     }
 
     pub fn add_node(mut self, label: i32) -> Id<GNode> {
-        let id = self.nodes.insert(GNode { label: label, first_out: None })
+        let id = self.nodes.insert(GNode {
+            label: label,
+            first_out: None,
+            first_in: None,
+        })
+        let pos = self.node_ids.len()
         self.node_ids.push(id)
+        self.node_pos.insert(id, pos)
         id
     }
 
@@ -59,7 +76,124 @@ impl Graph {
         }
     }
 
+    pub fn remove_edge(mut self, eid: Id<GEdge>) -> Option<GEdge> {
+        let e = match self.edges.remove(eid) {
+            Some(edge) => edge
+            None => return None
+        }
+        // Unlink from source's outgoing list.
+        match e.prev_out {
+            Some(pid) => {
+                if let Some(p) = self.edges.get(pid) {
+                    let _ = self.edges.set(pid, GEdge {
+                        from: p.from,
+                        to: p.to,
+                        weight: p.weight,
+                        prev_out: p.prev_out,
+                        next_out: e.next_out,
+                        prev_in: p.prev_in,
+                        next_in: p.next_in,
+                    })
+                }
+            }
+            None => {
+                if let Some(src) = self.nodes.get(e.from) {
+                    let _ = self.nodes.set(e.from, GNode {
+                        label: src.label,
+                        first_out: e.next_out,
+                        first_in: src.first_in,
+                    })
+                }
+            }
+        }
+        if let Some(nid) = e.next_out {
+            if let Some(n) = self.edges.get(nid) {
+                let _ = self.edges.set(nid, GEdge {
+                    from: n.from,
+                    to: n.to,
+                    weight: n.weight,
+                    prev_out: e.prev_out,
+                    next_out: n.next_out,
+                    prev_in: n.prev_in,
+                    next_in: n.next_in,
+                })
+            }
+        }
+        // Unlink from target's incoming list (re-reads node in case of self-loop).
+        match e.prev_in {
+            Some(pid) => {
+                if let Some(p) = self.edges.get(pid) {
+                    let _ = self.edges.set(pid, GEdge {
+                        from: p.from,
+                        to: p.to,
+                        weight: p.weight,
+                        prev_out: p.prev_out,
+                        next_out: p.next_out,
+                        prev_in: p.prev_in,
+                        next_in: e.next_in,
+                    })
+                }
+            }
+            None => {
+                if let Some(dst) = self.nodes.get(e.to) {
+                    let _ = self.nodes.set(e.to, GNode {
+                        label: dst.label,
+                        first_out: dst.first_out,
+                        first_in: e.next_in,
+                    })
+                }
+            }
+        }
+        if let Some(nid) = e.next_in {
+            if let Some(n) = self.edges.get(nid) {
+                let _ = self.edges.set(nid, GEdge {
+                    from: n.from,
+                    to: n.to,
+                    weight: n.weight,
+                    prev_out: n.prev_out,
+                    next_out: n.next_out,
+                    prev_in: e.prev_in,
+                    next_in: n.next_in,
+                })
+            }
+        }
+        Some(e)
+    }
+
     pub fn remove_node(mut self, id: Id<GNode>) -> Option<GNode> {
+        if !self.has_node(id) {
+            return None
+        }
+        // Detach every outgoing and incoming edge before dropping the node so
+        // self-loops and multi-edges are unlinked once through `remove_edge`.
+        while true {
+            let next = match self.nodes.get(id) {
+                Some(n) => n.first_out
+                None => None
+            }
+            match next {
+                Some(eid) => { let _ = self.remove_edge(eid) }
+                None => break
+            }
+        }
+        while true {
+            let next = match self.nodes.get(id) {
+                Some(n) => n.first_in
+                None => None
+            }
+            match next {
+                Some(eid) => { let _ = self.remove_edge(eid) }
+                None => break
+            }
+        }
+        if let Some(pos) = self.node_pos.remove(id) {
+            let last_idx = self.node_ids.len() - 1usize
+            let _ = self.node_ids.swap_remove(pos)
+            if pos < last_idx {
+                let moved = self.node_ids[pos]
+                self.node_pos.insert(moved, pos)
+            }
+        }
         self.nodes.remove(id)
     }
 
@@ -68,17 +202,65 @@ impl Graph {
             Some(n) => n
             None => return None
         }
-        match self.nodes.get(to) {
-            Some(_) => {}
+        let dst = match self.nodes.get(to) {
+            Some(n) => n
             None => return None
         }
+        let old_out = src.first_out
+        let old_in = dst.first_in
         let eid = self.edges.insert(GEdge {
             from: from,
             to: to,
             weight: weight,
-            next_out: src.first_out,
+            prev_out: None,
+            next_out: old_out,
+            prev_in: None,
+            next_in: old_in,
         })
-        let _ = self.nodes.set(from, GNode { label: src.label, first_out: Some(eid) })
+        if let Some(prev_head) = old_out {
+            if let Some(pe) = self.edges.get(prev_head) {
+                let _ = self.edges.set(prev_head, GEdge {
+                    from: pe.from,
+                    to: pe.to,
+                    weight: pe.weight,
+                    prev_out: Some(eid),
+                    next_out: pe.next_out,
+                    prev_in: pe.prev_in,
+                    next_in: pe.next_in,
+                })
+            }
+        }
+        if let Some(prev_head) = old_in {
+            if let Some(pe) = self.edges.get(prev_head) {
+                let _ = self.edges.set(prev_head, GEdge {
+                    from: pe.from,
+                    to: pe.to,
+                    weight: pe.weight,
+                    prev_out: pe.prev_out,
+                    next_out: pe.next_out,
+                    prev_in: Some(eid),
+                    next_in: pe.next_in,
+                })
+            }
+        }
+        if from == to {
+            let _ = self.nodes.set(from, GNode {
+                label: src.label,
+                first_out: Some(eid),
+                first_in: Some(eid),
+            })
+        } else {
+            let _ = self.nodes.set(from, GNode {
+                label: src.label,
+                first_out: Some(eid),
+                first_in: src.first_in,
+            })
+            let _ = self.nodes.set(to, GNode {
+                label: dst.label,
+                first_out: dst.first_out,
+                first_in: Some(eid),
+            })
+        }
         Some(eid)
     }
 
@@ -95,6 +277,29 @@ impl Graph {
                         Some(e) => {
                             count += 1usize
                             cur = e.next_out
+                        }
+                        None => return count
+                    }
+                }
+                None => return count
+            }
+        }
+        count
+    }
+
+    pub fn in_degree(self, id: Id<GNode>) -> usize {
+        let mut cur = match self.nodes.get(id) {
+            Some(n) => n.first_in
+            None => return 0usize
+        }
+        let mut count = 0usize
+        while true {
+            match cur {
+                Some(eid) => {
+                    match self.edges.get(eid) {
+                        Some(e) => {
+                            count += 1usize
+                            cur = e.next_in
                         }
                         None => return count
                     }
@@ -209,7 +414,7 @@ impl Graph {
     }
 }
 
-test "graph nodes edges bfs cycle and stale handles" {
+test "graph nodes edges remove_node cleanup bfs cycle and stale handles" {
     let mut g = Graph.new()
     let a = g.add_node(1)
     let b = g.add_node(2)
@@ -221,15 +426,21 @@ test "graph nodes edges bfs cycle and stale handles" {
     let _ = g.add_edge(a, c, 3)
     assert g.edge_count() == 3usize
     assert g.out_degree(a) == 2usize
+    assert g.in_degree(c) == 2usize
     assert g.reachable_count(a) == 3usize
     assert !g.has_cycle()
     let _ = g.add_edge(c, a, 4)
+    let _ = g.add_edge(c, c, 5)
     assert g.has_cycle()
     match g.remove_node(c) {
         Some(n) => { assert n.label == 3 }
         None => { assert false }
     }
     assert !g.has_node(c)
+    assert g.node_ids.len() == 3usize
+    assert g.edge_count() == 1usize
+    assert g.out_degree(a) == 1usize
+    assert g.out_degree(b) == 0usize
     assert !g.has_cycle()
     assert g.node_label(d) == Some(4)
 }

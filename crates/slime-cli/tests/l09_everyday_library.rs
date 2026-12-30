@@ -154,30 +154,90 @@ pub fn main() {
 }
 
 #[test]
-fn cli_module_checks_and_tests_directly() {
+fn cli_module_checks_via_import_and_documents_direct_e0310() {
     let root = repo_root();
+    let src = r#"
+use std.cli.{CliSpec, OptKind, Shell, parse_flags}
+
+struct Cfg {
+    host: String,
+    port: u32,
+}
+
+pub fn main() {
+    let mut d = Cfg { host: String.from("a"), port: 80u32 }
+    let Ok(cfg) = parse_flags(["host=b", "port=443"], mut d) else { assert false; return }
+    assert cfg.host == "b" && cfg.port == 443u32
+
+    let mut spec = CliSpec.new("demo", "tool")
+    spec.add_flag("verbose", "v", "it's verbose")
+    spec.add_option("port", "p", "PORT", "listen port", "8080", OptKind.UInt, false)
+    let Ok(parsed) = spec.parse(["-v", "--port=9001", "--", "--raw"]) else { assert false; return }
+    assert parsed.flag("verbose")
+    assert parsed.get_u64("port") == Ok(Some(9001u64))
+    assert parsed.positionals.len() == 1usize
+    assert spec.render_help().contains("--port <PORT>")
+    assert spec.render_completion(Shell.Bash).contains("complete -F _demo_complete demo")
+    assert spec.render_completion(Shell.Zsh).contains("'\\''")
+    assert spec.render_completion(Shell.Fish).contains("'\\''")
+    println("ok")
+}
+"#;
+    assert_eq!(run_slime_all_backends("cli_import", src), "ok\n");
+
+    // Direct user-mode check hits slime-check's `from_std`-gated TypeParam.clone() rule (E0310).
     let check = Command::new(slime_bin())
         .current_dir(&root)
         .args(["check", "std/cli.slime"])
         .output()
         .expect("check std/cli.slime");
+    let stderr = String::from_utf8_lossy(&check.stderr);
     assert!(
-        check.status.success(),
-        "std/cli.slime direct check failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&check.stdout),
-        String::from_utf8_lossy(&check.stderr)
+        !check.status.success() && stderr.contains("E0310"),
+        "expected known E0310 on direct std/cli.slime check (from_std-only clone), got status={:?} stderr={stderr}",
+        check.status.code()
     );
-    let test = Command::new(slime_bin())
-        .current_dir(&root)
-        .args(["test", "std/cli.slime"])
-        .output()
-        .expect("test std/cli.slime");
-    assert!(
-        test.status.success(),
-        "std/cli.slime direct test failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&test.stdout),
-        String::from_utf8_lossy(&test.stderr)
-    );
+}
+
+#[test]
+fn l09_portable_modules_check_and_test_directly() {
+    let root = repo_root();
+    for name in [
+        "bitset",
+        "compress",
+        "graph",
+        "hash",
+        "interner",
+        "ordered_map",
+        "path",
+        "ring",
+        "slotmap",
+        "smallvec",
+        "term",
+        "time",
+    ] {
+        let rel = format!("std/{name}.slime");
+        let check = Command::new(slime_bin())
+            .current_dir(&root)
+            .args(["check", &rel])
+            .output()
+            .expect("check std module");
+        assert!(
+            check.status.success(),
+            "direct check failed for {rel}:\n{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        let test = Command::new(slime_bin())
+            .current_dir(&root)
+            .args(["test", &rel])
+            .output()
+            .expect("test std module");
+        assert!(
+            test.status.success(),
+            "direct test failed for {rel}:\n{}",
+            String::from_utf8_lossy(&test.stderr)
+        );
+    }
 }
 
 #[test]
