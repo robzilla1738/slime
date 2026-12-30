@@ -28,6 +28,7 @@ members = [
     "crates/slime-cli",
     "crates/slime-fuzz",
     "crates/slime-migrate",
+    "crates/slime-live",
 ]
 
 [workspace.package]
