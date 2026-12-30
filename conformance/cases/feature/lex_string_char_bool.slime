@@ -1,0 +1,9 @@
+pub fn main() {
+    let escaped = "a\nb"
+    assert escaped.len() == 3usize
+    let raw = r#"a\b"#
+    assert raw.len() == 3usize
+    let ch = '\u{1f600}'
+    assert ch == '\u{1f600}'
+    assert true && !false
+}

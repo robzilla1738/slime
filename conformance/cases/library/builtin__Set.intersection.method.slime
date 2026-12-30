@@ -1,0 +1,7 @@
+pub fn main() {
+    let mut a: Set<i32> = Set.new()
+    let _ = a.insert(1)
+    let mut b: Set<i32> = Set.new()
+    let _ = b.insert(1)
+    assert a.intersection(b).len() == 1usize
+}

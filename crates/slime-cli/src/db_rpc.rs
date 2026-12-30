@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const SLIME_STORE_H: &str = include_str!("../../../runtime/slime-rt-store/slime_store.h");
@@ -298,10 +298,23 @@ fn ensure_helper_binary() -> Result<PathBuf, String> {
     let key = &h.finalize().to_hex()[..16];
     let dir = std::env::temp_dir().join(format!("slime_db_rpc_{key}"));
     let bin = dir.join(crate::runtime_helper::helper_name("slime_db_rpc"));
-    if bin.exists() {
+    if bin.is_file() {
         return Ok(bin);
     }
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Readers must never truncate a source that another process is compiling.
+    // Keep the cache-key lock through publication, then let waiters reuse it.
+    let builder = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("build.lock"))
+        .map_err(|e| e.to_string())?;
+    builder.lock().map_err(|e| e.to_string())?;
+    if bin.is_file() {
+        return Ok(bin);
+    }
     let write_src = |name: &str, body: &str| -> Result<PathBuf, String> {
         let p = dir.join(name);
         if let Some(parent) = p.parent() {
@@ -341,6 +354,6 @@ fn ensure_helper_binary() -> Result<PathBuf, String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned());
     }
-    let _ = fs::rename(&tmp_bin, &bin);
-    Ok(Path::new(&bin).to_path_buf())
+    fs::rename(&tmp_bin, &bin).map_err(|e| e.to_string())?;
+    Ok(bin)
 }

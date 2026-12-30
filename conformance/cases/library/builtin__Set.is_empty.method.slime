@@ -1,0 +1,4 @@
+pub fn main() {
+    let s: Set<i32> = Set.new()
+    assert s.is_empty()
+}

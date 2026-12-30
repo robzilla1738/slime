@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (7u8).to_u32() == 7u32
+}

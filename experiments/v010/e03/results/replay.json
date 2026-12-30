@@ -1,0 +1,53 @@
+{
+  "build": {
+    "commit": "69374c6dd37be58021ec46e9d68521c317ff6c12",
+    "compiler_sha256": "89b320acac209d1e9bc65bc45c3030128a7989e5d8ab4fe3d76f6c75c9763345",
+    "prototype_sha256": "c0473b7d3b804c9c4234c60a2e1279e87067d633b167333cc2f4799e6c558824"
+  },
+  "bytes_added_ns_per_request": 244.557812,
+  "bytes_median_ns_per_pass": 7963.95,
+  "bytes_ns_per_pass": [
+    7752.05,
+    7963.95,
+    8267.45
+  ],
+  "bytes_trials": 3,
+  "control_median_ns_per_pass": 138.1,
+  "control_ns_per_pass": [
+    137.6,
+    138.1,
+    207.9
+  ],
+  "control_trials": 3,
+  "events_added_ns_per_request": 29.379687,
+  "events_median_ns_per_pass": 1078.25,
+  "events_ns_per_pass": [
+    977.85,
+    1078.25,
+    1119.9
+  ],
+  "events_per_request": 19.875,
+  "events_trials": 3,
+  "passes": 20000,
+  "payload_bytes_per_request": 5797.59375,
+  "requests_covered": 32,
+  "trace_events": 636,
+  "trace_payload_bytes": 185523,
+  "trace_sha256": "5a4f81037709ff10271ec33466c48691b5dcff6eed60a941b44afa6e757f5872",
+  "trials": 15,
+  "unit_control_median_ns_per_event": 0.2705,
+  "unit_control_ns_per_event": [
+    0.27025,
+    0.2705,
+    0.2725
+  ],
+  "unit_control_trials": 3,
+  "unit_event_median_ns_per_event": 1.642,
+  "unit_event_net_ns_per_event": 1.3715,
+  "unit_event_ns_per_event": [
+    1.46525,
+    1.642,
+    1.8505
+  ],
+  "unit_trials": 3
+}

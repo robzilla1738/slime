@@ -1,0 +1,3 @@
+(program
+  (fn probe () -> Int (uses Fs)
+    3))

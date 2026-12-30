@@ -1,0 +1,2 @@
+fn check_in() uses { Input } { let _ = Input.released(.Space) }
+pub fn main() uses { Input } { check_in() }

@@ -1,0 +1,4 @@
+pub fn main() {
+    let m: Map<i32, i32> = Map.with_capacity(8usize)
+    assert m.len() == 0usize
+}

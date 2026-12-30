@@ -1,0 +1,9 @@
+pub fn main() {
+    let c0 = vec4(1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let c1 = vec4(0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    let c2 = vec4(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    let c3 = vec4(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let m = mat4.from_cols(c0, c1, c2, c3)
+    let v = m * c0
+    assert v.x == 1.0f32 && v.w == 0.0f32
+}

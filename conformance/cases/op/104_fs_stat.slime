@@ -1,0 +1,14 @@
+fn run() -> bool uses { Fs } {
+    let f = match Fs.open("a.txt", 15u32) { Ok(v) => v, Err(_) => { return false } }
+    assert match f.write("x".as_bytes()) { Ok(n) => n == 1usize, Err(_) => false }
+    assert match f.close() { Ok(_) => true, Err(_) => false }
+    let m = match Fs.stat("a.txt") { Ok(v) => v, Err(_) => { return false } }
+    let _ = m.size()
+    let _ = m.path_hash()
+    let _ = m.dev_inode()
+    let _ = m.mtime_ns()
+    true
+}
+pub fn main() uses { Fs } {
+    assert run()
+}

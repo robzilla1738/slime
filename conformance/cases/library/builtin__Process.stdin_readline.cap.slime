@@ -1,0 +1,6 @@
+pub fn main() uses { Process } {
+    match Process.stdin_readline() {
+        Some(line) => { let _ = line.len() },
+        None => (),
+    }
+}

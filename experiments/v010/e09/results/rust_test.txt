@@ -1,0 +1,60 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
+     Running unittests src/lib.rs ($CARGO_TARGET_DIR/debug/deps/slime_syntax-750b6101885c6cbe)
+
+running 5 tests
+test fmt_spec::tests::parses_valid_layout_and_numeric_specs ... ok
+test fmt_spec::tests::rejects_malformed_and_json_specs ... ok
+test lexer::tests::lexes_nested_block_and_doc_comments ... ok
+test lexer::tests::lexes_numbers_ranges_and_suffixes_accurately ... ok
+test lexer::tests::lexes_strings_escapes_and_reports_errors_without_panicking ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/examples_roundtrip.rs ($CARGO_TARGET_DIR/debug/deps/examples_roundtrip-63528b0eafb4dbe9)
+
+running 1 test
+test parses_and_round_trips_all_golden_examples ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/formatter.rs ($CARGO_TARGET_DIR/debug/deps/formatter-cc8024f029b13e8a)
+
+running 4 tests
+test comments_survive_list_layout_and_parenthesis_changes ... ok
+test otherwise_empty_blocks_keep_their_comments ... ok
+test wide_literals_and_imports_break_per_item ... ok
+test nested_comparisons_are_non_associative ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/incremental.rs ($CARGO_TARGET_DIR/debug/deps/incremental-10c32660f8f53b86)
+
+running 4 tests
+test lexical_boundary_damage_falls_back_to_full_diagnostics ... ok
+test top_level_recovery_fence_and_incremental_recovering_match_full_parse ... ok
+test preserves_shifted_spans_and_docs_in_real_modules ... ok
+test checks_all_character_boundaries_around_braces_comments_and_strings ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/parser_suite.rs ($CARGO_TARGET_DIR/debug/deps/parser_suite-eec6b026f5e5df8b)
+
+running 9 tests
+test parses_all_top_level_items_and_attributes ... ok
+test fuzz_corpus_never_panics_or_loops ... ok
+test parses_and_roundtrips_view_types_and_contextual_from_clauses ... ok
+test parses_nested_generics_and_fn_type_modes ... ok
+test recovers_and_reports_multiple_syntax_errors ... ok
+test reserved_words_are_located_at_the_binding ... ok
+test respects_spec_operator_precedence_and_newline_rules ... ok
+test disambiguates_newline_enum_shorthand_from_postfix_chaining ... ok
+test token_soup_fuzz_2500_inputs_terminates_without_panicking ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+   Doc-tests slime_syntax
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1,0 +1,6 @@
+test parses_valid_layout_and_numeric_specs ... ok (63.27 ms)
+test rejects_malformed_and_json_specs ... ok (108.05 ms)
+test lexes_nested_block_and_doc_comments ... ok (38.43 ms)
+test lexes_numbers_ranges_and_suffixes_accurately ... ok (616.13 ms)
+test lexes_strings_escapes_and_reports_errors_without_panicking ... ok (23.25 ms)
+test result: 5 passed; 0 failed (1601.60 ms)

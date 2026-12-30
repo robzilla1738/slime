@@ -1,0 +1,4 @@
+pub fn main() {
+    let a = [1, 4, 6]
+    assert a.iter().find(|x| x > 3).unwrap() == 4
+}

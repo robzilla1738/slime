@@ -1,0 +1,53 @@
+{
+  "schema": "core-slime-h04-bridge-v2",
+  "core_rows": 25,
+  "core_rules": 10,
+  "fixture_errors": [],
+  "h04": {
+    "present": true,
+    "table": "formal/semantics/tests/h04_table_sample.toml",
+    "schema": "slime-conformance-table/1",
+    "backends": [
+      "vm",
+      "jit",
+      "native",
+      "wasm"
+    ],
+    "rows": 2,
+    "feature_rows": 1,
+    "library_rows": 1,
+    "cells": 8,
+    "parse_error": null,
+    "malformed_rows": [],
+    "mapped_rows": 1,
+    "unmapped_rows": 1,
+    "unmapped_feature_rows": 0,
+    "unmapped_library_rows": 1,
+    "mapped_feature_rows": 1,
+    "mapped_library_rows": 0,
+    "unmapped_feature_sample": [],
+    "unmapped_library_sample": [
+      "library.op.1"
+    ],
+    "map_errors": [],
+    "stale_map_keys": [
+      "feature.ownership_parameter_modes",
+      "feature.ownership_returned_views",
+      "feature.ownership_scoped_mut",
+      "feature.tasks_borrow_until_join",
+      "feature.caps_uses_with",
+      "feature.refusal_use_after_move",
+      "feature.refusal_borrow_parent",
+      "feature.refusal_private_effect"
+    ],
+    "status": "incomplete_unmapped_rows",
+    "complete": false
+  },
+  "fixtures_ok": true,
+  "complete": false,
+  "blocking": [
+    "1 H04 rows have no Core Slime mapping (0 features, 1 library rows)",
+    "8 stale h04_map.json keys absent from H04 table"
+  ],
+  "status": "incomplete"
+}

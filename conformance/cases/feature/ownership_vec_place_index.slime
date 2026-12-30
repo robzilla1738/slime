@@ -1,0 +1,14 @@
+struct Item { name: String, qty: i32 }
+pub fn main() {
+    let mut items: Vec<Item> = Vec.new()
+    items.push(Item { name: String.from("tea"), qty: 2 })
+    let first = items.get(0usize)
+    let qty = match first { Some(item) => item.qty, None => 0 }
+    items.push(Item { name: String.from("coffee"), qty: 3 })
+    match items.get_mut(1usize) {
+        Some(item) => { item.qty += 1 }
+        None => { assert false }
+    }
+    items[0usize].qty = 5
+    assert qty == 2 && items[0usize].qty == 5 && items[1usize].qty == 4
+}

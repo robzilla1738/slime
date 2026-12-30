@@ -1,0 +1,5 @@
+pub fn main() {
+    let mut m: Map<i32, i32> = Map.new()
+    m.insert(3, 9)
+    assert m.get_mut(3).is_some()
+}

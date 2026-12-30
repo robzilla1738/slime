@@ -1,0 +1,13 @@
+fn frame<T>(x: T) -> f32 { Clock.delta_secs() }
+fn invoke<T>(callback: fn(T) -> f32 uses { Clock }, value: T) -> f32 { callback(value) }
+fn sample() -> f32 {
+    let call = invoke
+    call(frame, 7i32)
+}
+pub fn main() {
+    with { Clock.Fixed(0.5f32) } {
+        assert sample() == 0.5f32
+        with { Clock.Fixed(0.25f32) } { assert sample() == 0.25f32 }
+        assert sample() == 0.5f32
+    }
+}

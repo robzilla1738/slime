@@ -1,0 +1,3 @@
+pub fn main() {
+    assert 65u8.to_char() == 'A'
+}

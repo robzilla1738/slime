@@ -1,0 +1,4 @@
+pub fn main() {
+    let text = String.from("ab")
+    assert text.as_bytes().len() == 2usize
+}

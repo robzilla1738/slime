@@ -1,0 +1,1 @@
+pub fn main() uses { Ws } { assert Ws.encode_frame(true, 1u32, "hi".as_bytes(), false, 0u32).is_ok() }

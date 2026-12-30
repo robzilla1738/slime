@@ -1,0 +1,43 @@
+{
+  "passing_control_check": {
+    "cmd": [
+      "$SLIME",
+      "check",
+      "experiments/v010/e09/sentinel/translated/control.slime",
+      "--json"
+    ],
+    "exit": 0,
+    "stdout_tail": [
+      "[]"
+    ],
+    "stderr_tail": []
+  },
+  "passing_control_test": {
+    "cmd": [
+      "$SLIME",
+      "test",
+      "experiments/v010/e09/sentinel/translated/control.slime",
+      "--no-record"
+    ],
+    "exit": 0,
+    "stdout_tail": [
+      "test control_roundtrip ... ok (0.20 ms)",
+      "test result: 1 passed; 0 failed (16.13 ms)"
+    ],
+    "stderr_tail": []
+  },
+  "failing_control_test": {
+    "cmd": [
+      "$SLIME",
+      "test",
+      "experiments/v010/e09/sentinel/fail/control.slime",
+      "--no-record"
+    ],
+    "exit": 1,
+    "stdout_tail": [
+      "test failing control ... FAILED (0.14 ms): experiments/v010/e09/sentinel/fail/control.slime:2:5: AssertFailed: assertion failed",
+      "test result: 0 passed; 1 failed (1.38 ms)"
+    ],
+    "stderr_tail": []
+  }
+}

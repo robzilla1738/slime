@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (0isize).wrapping_neg() == 0isize
+}

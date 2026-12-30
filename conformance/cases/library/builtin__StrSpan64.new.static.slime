@@ -1,0 +1,4 @@
+pub fn main() {
+    let sp = StrSpan64.new(0u64, 2u64)
+    assert "abc".slice(sp) == "ab"
+}

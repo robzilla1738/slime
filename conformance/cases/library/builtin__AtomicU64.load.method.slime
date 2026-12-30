@@ -1,0 +1,4 @@
+pub fn main() {
+    let a = AtomicU64.new(5u64)
+    assert a.load() == 5u64
+}

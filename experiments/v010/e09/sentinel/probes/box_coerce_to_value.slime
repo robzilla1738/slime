@@ -1,0 +1,6 @@
+struct S { x: i32 }
+fn read(s: S) -> i32 { s.x }
+test "box coerce" {
+    let b = Box.new(S { x: 3 })
+    assert read(b) == 3
+}

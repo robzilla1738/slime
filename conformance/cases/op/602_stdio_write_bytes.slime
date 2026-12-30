@@ -1,0 +1,3 @@
+pub fn main() uses { Stdio } {
+    match Stdio.write_bytes("".as_bytes()) { Ok(_) => (), Err(_) => { assert false } }
+}

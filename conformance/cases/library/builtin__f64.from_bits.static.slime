@@ -1,0 +1,3 @@
+pub fn main() {
+    assert f64.from_bits(0u64) == 0.0f64
+}

@@ -1,0 +1,15 @@
+@copy
+struct Row { v: i32 }
+pub fn main() {
+    let mut t = table.<Row>.new()
+    assert t.is_empty()
+    let id = t.insert(Row { v: 5 })
+    assert t.len() == 1usize && t.get(id).unwrap().v == 5
+    let _ = t.remove(id)
+    assert t.is_empty()
+    let id2 = t.insert(Row { v: 9 })
+    assert id2 != id
+    assert t.get(id) == None
+    let row = t.get(id2).unwrap()
+    assert row.v == 9
+}

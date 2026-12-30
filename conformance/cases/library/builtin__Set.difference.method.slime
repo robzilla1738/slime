@@ -1,0 +1,8 @@
+pub fn main() {
+    let mut a: Set<i32> = Set.new()
+    let _ = a.insert(1)
+    let _ = a.insert(2)
+    let mut b: Set<i32> = Set.new()
+    let _ = b.insert(2)
+    assert a.difference(b).len() == 1usize
+}
