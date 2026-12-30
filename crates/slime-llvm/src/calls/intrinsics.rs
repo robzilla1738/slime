@@ -152,12 +152,16 @@ pub(crate) fn emit_intrinsic_function(
             } else {
                 let (_, al) = llvm_type_size_align(m, inner_ty, target);
                 let pay_off = slime_mir::align_up(16, al.max(1));
-                let lty = llvm_type(m, inner_ty);
                 let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
                 let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
                 let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
-                let _ = writeln!(out, "  %val = load {lty}, ptr %pay, align {al}");
-                let _ = writeln!(out, "  ret {ret_hdr} %val");
+                if matches!(f.ret_ty, Type::Ref { .. }) {
+                    let _ = writeln!(out, "  ret {ret_hdr} %pay");
+                } else {
+                    let lty = llvm_type(m, inner_ty);
+                    let _ = writeln!(out, "  %val = load {lty}, ptr %pay, align {al}");
+                    let _ = writeln!(out, "  ret {ret_hdr} %val");
+                }
             }
         }
         MirIntrinsic::SharedRefCount { .. } => {

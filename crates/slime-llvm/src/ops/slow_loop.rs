@@ -245,6 +245,7 @@ pub(crate) fn analyze_slow_loop_outline(
                 | Statement::ColumnsPush { value: op, .. }
                 | Statement::TableRemove { handle: op, .. }
                 | Statement::TableSwapRemove { handle: op, .. }
+                | Statement::TableTake { handle: op, .. }
                 | Statement::ColumnsRemove { index: op, .. }
                 | Statement::ColumnsSwapRemove { index: op, .. }
                 | Statement::Assert { cond: op, .. } => collect_locals_in_operand(op, &mut read_outside),

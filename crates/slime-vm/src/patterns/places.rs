@@ -45,6 +45,7 @@ impl<'m> Vm<'m> {
                     | RefTarget::TableRow { row_steps: steps, .. }
                     | RefTarget::Temp { steps, .. }
                     | RefTarget::Heap { steps, .. }
+                    | RefTarget::Shared { steps, .. }
                     | RefTarget::ColumnSlice { steps, .. } => steps.extend_from_slice(&tail[..pos]),
                 }
                 pt
@@ -97,6 +98,7 @@ impl<'m> Vm<'m> {
             | RefTarget::TableRow { row_steps: steps, .. }
             | RefTarget::Temp { steps, .. }
             | RefTarget::Heap { steps, .. }
+            | RefTarget::Shared { steps, .. }
             | RefTarget::ColumnSlice { steps, .. } => steps.extend(tail),
         }
         Ok(target)
@@ -171,6 +173,16 @@ impl<'m> Vm<'m> {
                     message: "heap allocation already dropped".into(),
                     span,
                 })?;
+                inspect(root, steps)
+            }
+            RefTarget::Shared { handle, steps } => {
+                let Some((_, _, Some(root))) = self.shared_cells.get(handle) else {
+                    return Err(VmError::Trap {
+                        code: TrapCode::StaleHandle,
+                        message: "Shared<T> deref on dropped handle".into(),
+                        span,
+                    });
+                };
                 inspect(root, steps)
             }
             RefTarget::TableRow {
@@ -251,6 +263,9 @@ impl<'m> Vm<'m> {
                     span,
                 })?;
                 mutate(root, steps)
+            }
+            RefTarget::Shared { .. } => {
+                Err(VmError::Runtime("cannot mutate through Shared<T> view".into()))
             }
             RefTarget::TableRow { owner, slot, row_steps } => {
                 let slot = *slot;

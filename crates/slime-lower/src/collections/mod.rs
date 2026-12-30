@@ -100,15 +100,21 @@ impl Rows {
     ) {
         if ctx.module.type_needs_drop(&self.elem) {
             let dead = b.new_temp(self.elem.clone(), s);
-            b.emit(Statement::Assign {
-                place: Place::local(dead),
-                rvalue: Rvalue::TableGetAt {
+            let handle = b.value(
+                Type::Handle(self.table_id),
+                Rvalue::TableHandleAt {
                     table: self.at.clone(),
-                    dense_index: index.clone(),
+                    dense_index: index,
                 },
+                s,
+            );
+            b.emit(Statement::TableTake {
+                table: self.at.clone(),
+                handle,
+                swap,
+                dst: Place::local(dead),
                 span: s,
             });
-            self.remove_raw(b, index, swap, s);
             b.emit(Statement::Drop {
                 place: Place::local(dead),
                 span: s,
@@ -288,6 +294,7 @@ pub(crate) struct OrderedIndex {
     keys: Option<Rows>,
     key_ty: Type,
     is_text_key: bool,
+    is_set: bool,
 }
 
 pub(crate) fn is_text_ty(ty: &Ty) -> bool {
@@ -304,6 +311,7 @@ impl OrderedIndex {
             unreachable!("index row")
         };
         let key_ty = fields[0].clone();
+        let is_set = fields.len() == 1;
         if let Some(val_ty) = fields.get(1) {
             if is_text_key || !ctx.module.is_type_copy(val_ty) || !ctx.module.is_type_copy(&key_ty) {
                 return Self {
@@ -312,16 +320,18 @@ impl OrderedIndex {
                     keys: Some(Rows::new_buffer(ctx, key_ty.clone(), at.field(2))),
                     key_ty,
                     is_text_key,
+                    is_set,
                 };
             }
         }
-        let rows_elem = if is_text_key || fields.len() == 1 { key_ty.clone() } else { elem };
+        let rows_elem = if is_text_key || is_set { key_ty.clone() } else { elem };
         Self {
             rows: Rows::new_buffer(ctx, rows_elem, at.clone().field(0)),
             slots: Rows::new_buffer(ctx, slot_type(), at.field(1)),
             keys: None,
             key_ty,
             is_text_key,
+            is_set,
         }
     }
 
@@ -723,7 +733,7 @@ impl OrderedIndex {
             rvalue: Rvalue::Use(i_val),
             span: s,
         });
-        let row_key = if self.keys.is_some() || !matches!(self.rows.elem, Type::Tuple(_)) {
+        let row_key = if self.keys.is_some() || self.is_set {
             Operand::Copy(Place::local(key_view).index(idx))
         } else {
             Operand::Copy(Place::local(key_view).index(idx).field(0))

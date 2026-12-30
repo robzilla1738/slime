@@ -400,6 +400,10 @@ fn fmt_stmt(module: &Module, _func: &Function, stmt: &Statement) -> String {
             let prefix = dst.as_ref().map_or_else(String::new, |p| format!("{} = ", fmt_place(p)));
             format!("{prefix}table_swap_remove({}, {})", fmt_place(table), fmt_op(module, handle))
         }
+        Statement::TableTake { table, handle, swap, dst, .. } => {
+            let op = if *swap { "table_swap_take" } else { "table_take" };
+            format!("{} = {op}({}, {})", fmt_place(dst), fmt_place(table), fmt_op(module, handle))
+        }
         Statement::TableRetainMut { table, callback, extra_args, .. } => {
             let cb = module
                 .functions

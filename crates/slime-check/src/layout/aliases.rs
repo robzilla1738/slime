@@ -789,20 +789,38 @@ impl Checker<'_> {
     }
 
     fn check_escaping_table_handle(&mut self, expr: &HirExpr, ret_ty: &Ty) {
-        if !ty_contains_id(self.hir, ret_ty, &mut HashSet::new())
-            || ty_contains_table(self.hir, ret_ty, &mut HashSet::new())
-        {
+        if !ty_contains_id(self.hir, ret_ty, &mut HashSet::new()) {
             return;
         }
-        let mut sources: HashMap<LocalId, LocalId> = HashMap::new();
+        let mut sources: HashMap<LocalId, Vec<LocalId>> = HashMap::new();
+        let mut returned_arenas: HashMap<LocalId, Vec<LocalId>> = HashMap::new();
+        let mut arena_locals: HashSet<LocalId> = HashSet::new();
+        for (&lid, ty) in &self.local_types {
+            let resolved = self.tctx.zonk(ty, true);
+            if ty_contains_table(self.hir, &resolved, &mut HashSet::new()) {
+                arena_locals.insert(lid);
+            }
+        }
         if let Some(fid) = self.current_fn_id {
             if let Some(f) = self.hir.fns.get(&fid) {
                 if let Some(body) = &f.body {
-                    collect_block_handle_sources(body, &mut sources);
+                    collect_block_handle_sources(
+                        body,
+                        &arena_locals,
+                        &mut sources,
+                        &mut returned_arenas,
+                    );
                 }
             }
         }
-        if let Some(owner) = find_escaping_handle_owner(expr, &sources, &self.current_fn_params) {
+        let mut escaped = Vec::new();
+        collect_expr_handle_owners(expr, &arena_locals, &sources, &mut escaped);
+        let mut kept = HashSet::new();
+        collect_expr_returned_arenas(expr, &arena_locals, &returned_arenas, &mut kept);
+        for owner in escaped {
+            if self.current_fn_params.contains(&owner) || kept.contains(&owner) {
+                continue;
+            }
             let owner_name = self.hir.local(owner).map(|l| l.name.as_str()).unwrap_or("?");
             let owner_span = self.hir.local(owner).map(|l| l.span);
             let mut diag = Diagnostic::error(format!(
@@ -820,6 +838,7 @@ impl Checker<'_> {
                 "pass `mut arena: table<T>` from the caller or return the owning `table<T>` alongside the handle",
             );
             self.diagnostics.push(diag);
+            return;
         }
     }
 }
@@ -886,96 +905,207 @@ fn ty_matches_recursive(
     }
 }
 
-fn direct_insert_owner(expr: &HirExpr, sources: &HashMap<LocalId, LocalId>) -> Option<LocalId> {
+fn expr_root_local(expr: &HirExpr) -> Option<LocalId> {
     match &expr.kind {
-        HirExprKind::MethodCall { base, method, .. }
-            if matches!(method.as_str(), "insert" | "try_insert") =>
-        {
-            if let HirExprKind::Path { res: Resolution::Local(tbl), .. } = &base.kind {
-                Some(*tbl)
-            } else {
-                None
-            }
-        }
-        HirExprKind::Path { res: Resolution::Local(lid), .. } => sources.get(lid).copied(),
-        HirExprKind::Block(b) => b.tail.as_deref().and_then(|t| direct_insert_owner(t, sources)),
+        HirExprKind::Path { res: Resolution::Local(lid), .. } => Some(*lid),
+        HirExprKind::Field { base, .. } | HirExprKind::Index { base, .. } => expr_root_local(base),
         _ => None,
     }
 }
 
-fn collect_block_handle_sources(block: &HirBlock, sources: &mut HashMap<LocalId, LocalId>) {
-    for stmt in &block.stmts {
-        match &stmt.kind {
-            HirStmtKind::Let { pattern, init, .. } => {
-                if let HirPatternKind::Binding { local, .. } = &pattern.kind {
-                    if let Some(owner) = direct_insert_owner(init, sources) {
-                        sources.insert(*local, owner);
-                    }
-                }
-            }
-            HirStmtKind::Expr { expr: e, .. } => collect_expr_handle_sources(e, sources),
-            _ => {}
-        }
-    }
-    if let Some(tail) = &block.tail {
-        collect_expr_handle_sources(tail, sources);
+fn push_unique(out: &mut Vec<LocalId>, id: LocalId) {
+    if !out.contains(&id) {
+        out.push(id);
     }
 }
 
-fn collect_expr_handle_sources(expr: &HirExpr, sources: &mut HashMap<LocalId, LocalId>) {
+fn collect_expr_handle_owners(
+    expr: &HirExpr,
+    arena_locals: &HashSet<LocalId>,
+    sources: &HashMap<LocalId, Vec<LocalId>>,
+    out: &mut Vec<LocalId>,
+) {
     match &expr.kind {
-        HirExprKind::Block(b) => collect_block_handle_sources(b, sources),
+        HirExprKind::MethodCall { base, method, args, .. } => {
+            if let Some(root) = expr_root_local(base) {
+                if arena_locals.contains(&root)
+                    && !matches!(method.as_str(), "new" | "with_capacity" | "len" | "is_empty")
+                {
+                    push_unique(out, root);
+                }
+            }
+            collect_expr_handle_owners(base, arena_locals, sources, out);
+            for a in args {
+                collect_expr_handle_owners(&a.value, arena_locals, sources, out);
+            }
+        }
+        HirExprKind::Path { res: Resolution::Local(lid), .. } => {
+            if let Some(owners) = sources.get(lid) {
+                for &o in owners {
+                    push_unique(out, o);
+                }
+            }
+        }
+        HirExprKind::Call { args, .. } => {
+            for a in args {
+                collect_expr_handle_owners(&a.value, arena_locals, sources, out);
+            }
+        }
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            for e in es {
+                collect_expr_handle_owners(e, arena_locals, sources, out);
+            }
+        }
+        HirExprKind::StructLit { fields, rest, .. } => {
+            for (_, e, _) in fields {
+                collect_expr_handle_owners(e, arena_locals, sources, out);
+            }
+            if let Some(r) = rest {
+                collect_expr_handle_owners(r, arena_locals, sources, out);
+            }
+        }
+        HirExprKind::EnumShorthand { args: Some(args), .. } => {
+            for a in args {
+                collect_expr_handle_owners(&a.value, arena_locals, sources, out);
+            }
+        }
         HirExprKind::If { then_branch, else_branch, .. } => {
-            collect_block_handle_sources(then_branch, sources);
-            if let Some(other) = else_branch {
-                collect_expr_handle_sources(other, sources);
+            if let Some(t) = &then_branch.tail {
+                collect_expr_handle_owners(t, arena_locals, sources, out);
+            }
+            if let Some(e) = else_branch {
+                collect_expr_handle_owners(e, arena_locals, sources, out);
             }
         }
         HirExprKind::Match { arms, .. } => {
             for arm in arms {
-                collect_expr_handle_sources(&arm.body, sources);
+                collect_expr_handle_owners(&arm.body, arena_locals, sources, out);
+            }
+        }
+        HirExprKind::Block(b) => {
+            if let Some(t) = &b.tail {
+                collect_expr_handle_owners(t, arena_locals, sources, out);
+            }
+        }
+        HirExprKind::Field { base, .. } | HirExprKind::Try(base) | HirExprKind::TypeApply { expr: base, .. } => {
+            collect_expr_handle_owners(base, arena_locals, sources, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_expr_returned_arenas(
+    expr: &HirExpr,
+    arena_locals: &HashSet<LocalId>,
+    returned_arenas: &HashMap<LocalId, Vec<LocalId>>,
+    out: &mut HashSet<LocalId>,
+) {
+    match &expr.kind {
+        HirExprKind::Path { res: Resolution::Local(lid), .. } => {
+            if arena_locals.contains(lid) {
+                out.insert(*lid);
+            }
+            if let Some(list) = returned_arenas.get(lid) {
+                out.extend(list.iter().copied());
+            }
+        }
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            for e in es {
+                collect_expr_returned_arenas(e, arena_locals, returned_arenas, out);
+            }
+        }
+        HirExprKind::StructLit { fields, rest, .. } => {
+            for (_, e, _) in fields {
+                collect_expr_returned_arenas(e, arena_locals, returned_arenas, out);
+            }
+            if let Some(r) = rest {
+                collect_expr_returned_arenas(r, arena_locals, returned_arenas, out);
+            }
+        }
+        HirExprKind::Call { args, .. } => {
+            for a in args {
+                collect_expr_returned_arenas(&a.value, arena_locals, returned_arenas, out);
+            }
+        }
+        HirExprKind::EnumShorthand { args: Some(args), .. } => {
+            for a in args {
+                collect_expr_returned_arenas(&a.value, arena_locals, returned_arenas, out);
+            }
+        }
+        HirExprKind::Block(b) => {
+            if let Some(t) = &b.tail {
+                collect_expr_returned_arenas(t, arena_locals, returned_arenas, out);
+            }
+        }
+        HirExprKind::If { then_branch, else_branch, .. } => {
+            if let Some(t) = &then_branch.tail {
+                collect_expr_returned_arenas(t, arena_locals, returned_arenas, out);
+            }
+            if let Some(e) = else_branch {
+                collect_expr_returned_arenas(e, arena_locals, returned_arenas, out);
+            }
+        }
+        HirExprKind::Match { arms, .. } => {
+            for arm in arms {
+                collect_expr_returned_arenas(&arm.body, arena_locals, returned_arenas, out);
             }
         }
         _ => {}
     }
 }
 
-fn find_escaping_handle_owner(
-    expr: &HirExpr,
-    sources: &HashMap<LocalId, LocalId>,
-    params: &HashSet<LocalId>,
-) -> Option<LocalId> {
-    if let Some(owner) = direct_insert_owner(expr, sources) {
-        if !params.contains(&owner) {
-            return Some(owner);
+fn collect_block_handle_sources(
+    block: &HirBlock,
+    arena_locals: &HashSet<LocalId>,
+    sources: &mut HashMap<LocalId, Vec<LocalId>>,
+    returned_arenas: &mut HashMap<LocalId, Vec<LocalId>>,
+) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            HirStmtKind::Let { pattern, init, .. } => {
+                let mut owners = Vec::new();
+                collect_expr_handle_owners(init, arena_locals, sources, &mut owners);
+                let mut arenas = HashSet::new();
+                collect_expr_returned_arenas(init, arena_locals, returned_arenas, &mut arenas);
+                if let HirPatternKind::Binding { local, .. } = &pattern.kind {
+                    if !owners.is_empty() {
+                        sources.entry(*local).or_default().extend(owners);
+                    }
+                    if !arenas.is_empty() {
+                        returned_arenas.entry(*local).or_default().extend(arenas);
+                    }
+                }
+            }
+            HirStmtKind::Expr { expr: e, .. } => {
+                collect_nested_handle_sources(e, arena_locals, sources, returned_arenas);
+            }
+            _ => {}
         }
     }
+    if let Some(tail) = &block.tail {
+        collect_nested_handle_sources(tail, arena_locals, sources, returned_arenas);
+    }
+}
+
+fn collect_nested_handle_sources(
+    expr: &HirExpr,
+    arena_locals: &HashSet<LocalId>,
+    sources: &mut HashMap<LocalId, Vec<LocalId>>,
+    returned_arenas: &mut HashMap<LocalId, Vec<LocalId>>,
+) {
     match &expr.kind {
-        HirExprKind::Call { args, .. } => args
-            .iter()
-            .find_map(|a| find_escaping_handle_owner(&a.value, sources, params)),
-        HirExprKind::Tuple(es) | HirExprKind::Array(es) => es
-            .iter()
-            .find_map(|e| find_escaping_handle_owner(e, sources, params)),
-        HirExprKind::StructLit { fields, .. } => fields
-            .iter()
-            .find_map(|(_, e, _)| find_escaping_handle_owner(e, sources, params)),
-        HirExprKind::If { then_branch, else_branch, .. } => then_branch
-            .tail
-            .as_deref()
-            .and_then(|t| find_escaping_handle_owner(t, sources, params))
-            .or_else(|| {
-                else_branch
-                    .as_deref()
-                    .and_then(|e| find_escaping_handle_owner(e, sources, params))
-            }),
-        HirExprKind::Match { arms, .. } => arms
-            .iter()
-            .find_map(|arm| find_escaping_handle_owner(&arm.body, sources, params)),
-        HirExprKind::Block(b) => b
-            .tail
-            .as_deref()
-            .and_then(|t| find_escaping_handle_owner(t, sources, params)),
-        _ => None,
+        HirExprKind::Block(b) => collect_block_handle_sources(b, arena_locals, sources, returned_arenas),
+        HirExprKind::If { then_branch, else_branch, .. } => {
+            collect_block_handle_sources(then_branch, arena_locals, sources, returned_arenas);
+            if let Some(other) = else_branch {
+                collect_nested_handle_sources(other, arena_locals, sources, returned_arenas);
+            }
+        }
+        HirExprKind::Match { arms, .. } => {
+            for arm in arms {
+                collect_nested_handle_sources(&arm.body, arena_locals, sources, returned_arenas);
+            }
+        }
+        _ => {}
     }
 }

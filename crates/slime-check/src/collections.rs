@@ -48,6 +48,66 @@ fn is_supported_collection_key(hir: &HirModule, ty: &Ty, visited: &mut HashSet<D
 }
 
 impl Checker<'_> {
+    pub(super) fn validate_collection_keys_in_ty(&mut self, ty: &Ty, span: Span) {
+        let resolved = self.tctx.zonk(ty, true);
+        let std_generic = self
+            .current_fn_id
+            .and_then(|id| self.hir.fns.get(&id))
+            .is_some_and(|f| f.builtin_owner.is_some());
+        if std_generic {
+            return;
+        }
+        match resolved {
+            Ty::Map(k, v) => {
+                let rk = self.tctx.zonk(&k, true);
+                if !matches!(rk, Ty::Infer(_) | Ty::TypeParam(..) | Ty::Error)
+                    && !is_supported_collection_key(self.hir, &rk, &mut HashSet::new())
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error("unsupported collection key")
+                            .with_code("E0301")
+                            .with_primary(
+                                span,
+                                "use a hashable key (integer, bool, char, String, str, Id<T>, or tuple/array/Option/Result/struct/enum of hashable fields)",
+                            ),
+                    );
+                }
+                self.validate_collection_keys_in_ty(&v, span);
+            }
+            Ty::Set(k) => {
+                let rk = self.tctx.zonk(&k, true);
+                if !matches!(rk, Ty::Infer(_) | Ty::TypeParam(..) | Ty::Error)
+                    && !is_supported_collection_key(self.hir, &rk, &mut HashSet::new())
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error("unsupported collection key")
+                            .with_code("E0301")
+                            .with_primary(
+                                span,
+                                "use a hashable key (integer, bool, char, String, str, Id<T>, or tuple/array/Option/Result/struct/enum of hashable fields)",
+                            ),
+                    );
+                }
+            }
+            Ty::Option(t)
+            | Ty::VecList(t)
+            | Ty::Array(t, _)
+            | Ty::Box(t)
+            | Ty::Shared(t)
+            | Ty::Weak(t) => self.validate_collection_keys_in_ty(&t, span),
+            Ty::Result(a, b) => {
+                self.validate_collection_keys_in_ty(&a, span);
+                self.validate_collection_keys_in_ty(&b, span);
+            }
+            Ty::Tuple(ts) => {
+                for t in &ts {
+                    self.validate_collection_keys_in_ty(t, span);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn collection_method(
         &mut self,
         base: &HirExpr,
@@ -170,6 +230,7 @@ impl Checker<'_> {
                     Ty::Map(k, v) => Ty::Map(Box::new(infer(k)), Box::new(infer(v))),
                     _ => Ty::String,
                 };
+                self.validate_collection_keys_in_ty(&ty, base.span);
                 let params = match method {
                     "new" => vec![],
                     "with_capacity" => vec![index],

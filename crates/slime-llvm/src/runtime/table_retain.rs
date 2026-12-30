@@ -1042,6 +1042,11 @@ pub(crate) fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count
                         return all_dirty();
                     }
                 }
+                Statement::TableTake { table, handle, dst, .. } => {
+                    if table.local == row_local || !op_is_safe(handle) || dst.local == row_local {
+                        return all_dirty();
+                    }
+                }
                 Statement::TableRetainMut { table, extra_args, .. }
                 | Statement::TableForEachPairMut { table, extra_args, .. } => {
                     if table.local == row_local || !extra_args.iter().all(op_is_safe) {

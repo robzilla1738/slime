@@ -14,6 +14,7 @@ impl<'m> Vm<'m> {
         &mut self,
         intr: MirIntrinsic,
         mut args: Vec<Value>,
+        ret_is_ref: bool,
         span: Span,
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
@@ -73,7 +74,14 @@ impl<'m> Vm<'m> {
                         span,
                     ));
                 };
-                Ok(val.clone())
+                if ret_is_ref {
+                    Ok(Value::Ref(RefTarget::Shared {
+                        handle: h,
+                        steps: Vec::new(),
+                    }))
+                } else {
+                    Ok(val.clone())
+                }
             }
 
             MirIntrinsic::SharedRefCount { .. } => {

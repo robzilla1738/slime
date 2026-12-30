@@ -342,7 +342,8 @@ fn stmt_reads_conflict(stmt: &Statement, dst: &Place, state: &FlowState) -> bool
     };
     match stmt {
         Statement::TableRemove { table, handle, .. }
-        | Statement::TableSwapRemove { table, handle, .. } => {
+        | Statement::TableSwapRemove { table, handle, .. }
+        | Statement::TableTake { table, handle, .. } => {
             state.conflicts(table, dst) || op_hits(handle)
         }
         Statement::ColumnsPop { columns, .. } => state.conflicts(columns, dst),
@@ -993,6 +994,18 @@ pub(crate) fn check_stmt(
             if let Some(d) = dst {
                 finish_stmt_dst(module, func, b, si, stmt, d, Some(table), state, *span, diags, plan);
             }
+        }
+        Statement::TableTake {
+            table,
+            handle,
+            dst,
+            span,
+            ..
+        } => {
+            check_place_initialized(func, table, state, *span, diags);
+            check_write_exclusivity(module, func, table, state, *span, diags);
+            check_operand(module, func, handle, state, *span, diags);
+            finish_stmt_dst(module, func, b, si, stmt, dst, Some(table), state, *span, diags, plan);
         }
         Statement::TableRetainMut {
             table,

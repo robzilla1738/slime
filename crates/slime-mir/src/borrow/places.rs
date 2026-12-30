@@ -467,6 +467,7 @@ fn stmt_dst_mut(stmt: &mut Statement) -> Option<&mut Place> {
     match stmt {
         Statement::TableRemove { dst: Some(d), .. }
         | Statement::TableSwapRemove { dst: Some(d), .. }
+        | Statement::TableTake { dst: d, .. }
         | Statement::ColumnsPop { dst: Some(d), .. }
         | Statement::ColumnsRemove { dst: Some(d), .. }
         | Statement::ColumnsSwapRemove { dst: Some(d), .. }

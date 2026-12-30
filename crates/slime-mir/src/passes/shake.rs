@@ -479,7 +479,8 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                             visit_op(value);
                         }
                         Statement::TableRemove { handle, .. }
-                        | Statement::TableSwapRemove { handle, .. } => visit_op(handle),
+                        | Statement::TableSwapRemove { handle, .. }
+                        | Statement::TableTake { handle, .. } => visit_op(handle),
                         Statement::TableRetainMut {
                             callback,
                             extra_args,
@@ -1180,6 +1181,19 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                         } => Statement::TableSwapRemove {
                             table: table.clone(),
                             handle: remap_op(handle),
+                            dst: dst.clone(),
+                            span: *span,
+                        },
+                        Statement::TableTake {
+                            table,
+                            handle,
+                            swap,
+                            dst,
+                            span,
+                        } => Statement::TableTake {
+                            table: table.clone(),
+                            handle: remap_op(handle),
+                            swap: *swap,
                             dst: dst.clone(),
                             span: *span,
                         },

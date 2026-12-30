@@ -478,6 +478,7 @@ fn decode_value(cur: &mut Cursor<'_>) -> Result<Value, String> {
             let _ = Type::Unit;
             Value::Table(TableInstance {
                 table_id,
+                arena_id: table_id,
                 struct_id,
                 col_names: col_names.into(),
                 collection_id: None,

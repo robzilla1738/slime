@@ -257,7 +257,15 @@ impl<'a> MirLowerCtx<'a> {
                 self.module.add_function(f)
             }
             SharedOp::Get => {
-                let mut f = Function::new(format!("__shared_get_{}", sid.0), inner_ty.clone(), sp);
+                let ret_ty = if self.module.is_type_copy(inner_ty) {
+                    inner_ty.clone()
+                } else {
+                    Type::Ref {
+                        mutable: false,
+                        inner: Box::new(inner_ty.clone()),
+                    }
+                };
+                let mut f = Function::new(format!("__shared_get_{}", sid.0), ret_ty, sp);
                 f.add_param("s", s_ty, false, sp);
                 f.intrinsic = Some(MirIntrinsic::SharedGet {
                     inner_ty: inner_ty.clone(),
@@ -667,7 +675,30 @@ impl<'a> MirLowerCtx<'a> {
                 );
                 bc.fork(cond, body, done, span);
                 bc.cur_block = body;
-                self.emit_t10_drop_place(bc, Place::local(view).index(i_ml), &elem_ty, span);
+                if let Some(df) = self.ensure_t10_drop_fn(&elem_ty) {
+                    let ref_ty = Type::Ref {
+                        mutable: false,
+                        inner: Box::new(elem_ty.clone()),
+                    };
+                    let rtmp = bc.new_temp(ref_ty, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(rtmp),
+                        rvalue: Rvalue::Borrow {
+                            mutable: false,
+                            place: Place::local(view).index(i_ml),
+                        },
+                        span,
+                    });
+                    let call_next = bc.func.add_block();
+                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                        callee: Operand::FuncRef(df),
+                        args: vec![Operand::Move(Place::local(rtmp))],
+                        dst: None,
+                        next: call_next,
+                        span,
+                    });
+                    bc.cur_block = call_next;
+                }
                 let next = bc.value(
                     Type::U32,
                     Rvalue::BinaryOp {
@@ -1055,6 +1086,14 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
         }
+        let base_chk = match base_chk {
+            Ty::View(inner) | Ty::MutView(inner)
+                if matches!(inner.as_ref(), Ty::Box(_) | Ty::Shared(_) | Ty::Weak(_)) =>
+            {
+                *inner
+            }
+            other => other,
+        };
         match (&base_chk, method) {
             (Ty::TypeRef(inner), "new") if matches!(inner.as_ref(), Ty::Shared(_)) && args.len() == 1 => {
                 let val_op = self.lower_expr(bc, &args[0].value);
@@ -1172,7 +1211,7 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
             (Ty::Box(inner_chk), "into_inner") if args.is_empty() => {
-                let raw_place = self.materialize_place(bc, base, false, span);
+                let raw_place = self.materialize_place(bc, base, true, span);
                 let box_ty = self.place_ty(&bc.func, &raw_place);
                 let owned_tmp = bc.new_temp(box_ty, span);
                 bc.emit(Statement::Assign {
@@ -1189,23 +1228,16 @@ impl<'a> MirLowerCtx<'a> {
                     Type::Handle(tid),
                     Rvalue::TableHandleAt {
                         table: box_place.clone(),
-                        dense_index: idx0.clone(),
+                        dense_index: idx0,
                     },
                     span,
                 );
                 let out = bc.new_temp(inner_ty, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(out),
-                    rvalue: Rvalue::TableGetAt {
-                        table: box_place.clone(),
-                        dense_index: idx0,
-                    },
-                    span,
-                });
-                bc.emit(Statement::TableSwapRemove {
+                bc.emit(Statement::TableTake {
                     table: box_place,
                     handle,
-                    dst: None,
+                    swap: true,
+                    dst: Place::local(out),
                     span,
                 });
                 Some(Operand::Move(Place::local(out)))
@@ -1215,7 +1247,17 @@ impl<'a> MirLowerCtx<'a> {
                 let sid = self.ensure_shared_struct(inner_ty.clone());
                 let (op, ret_ty) = match method {
                     "clone" => (SharedOp::Clone, Type::Struct(sid)),
-                    "get" => (SharedOp::Get, inner_ty.clone()),
+                    "get" => {
+                        let rty = if self.module.is_type_copy(&inner_ty) {
+                            inner_ty.clone()
+                        } else {
+                            Type::Ref {
+                                mutable: false,
+                                inner: Box::new(inner_ty.clone()),
+                            }
+                        };
+                        (SharedOp::Get, rty)
+                    }
                     "downgrade" => {
                         let wid = self.ensure_weak_struct(inner_ty.clone());
                         (SharedOp::WeakDowngrade, Type::Struct(wid))

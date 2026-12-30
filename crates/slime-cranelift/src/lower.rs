@@ -912,7 +912,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
     ) -> Result<bool, String> {
         match stmt {
             stmt @ Statement::CapabilityCall { .. } => self.lower_capability_call_stmt(stmt),
-            stmt @ (Statement::ColumnsClear { .. } | Statement::ColumnsPop { .. } | Statement::ColumnsPush { .. } | Statement::ColumnsRemove { .. } | Statement::ColumnsReserve { .. } | Statement::ColumnsRetainMut { .. } | Statement::ColumnsSetAt { .. } | Statement::ColumnsSwapRemove { .. } | Statement::ColumnsWithAt { .. } | Statement::TableForEachPairMut { .. } | Statement::TablePairMut { .. } | Statement::TableRemove { .. } | Statement::TableReserve { .. } | Statement::TableRetainMut { .. } | Statement::TableSet { .. } | Statement::TableSetAt { .. } | Statement::TableSwapRemove { .. }) => self.lower_collection_stmt(block, stmt_idx, stmt),
+            stmt @ (Statement::ColumnsClear { .. } | Statement::ColumnsPop { .. } | Statement::ColumnsPush { .. } | Statement::ColumnsRemove { .. } | Statement::ColumnsReserve { .. } | Statement::ColumnsRetainMut { .. } | Statement::ColumnsSetAt { .. } | Statement::ColumnsSwapRemove { .. } | Statement::ColumnsWithAt { .. } | Statement::TableForEachPairMut { .. } | Statement::TablePairMut { .. } | Statement::TableRemove { .. } | Statement::TableReserve { .. } | Statement::TableRetainMut { .. } | Statement::TableSet { .. } | Statement::TableSetAt { .. } | Statement::TableSwapRemove { .. } | Statement::TableTake { .. }) => self.lower_collection_stmt(block, stmt_idx, stmt),
             stmt @ Statement::Print { .. } => self.lower_print_stmt(stmt),
             Statement::Nop { .. } => Ok(false),
             Statement::StorageLive { local, span } => {

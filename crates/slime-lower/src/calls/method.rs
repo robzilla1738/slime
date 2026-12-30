@@ -865,28 +865,12 @@ impl<'a> MirLowerCtx<'a> {
                         });
                         bc.cur_block = some_bb;
                         let val_tmp = bc.new_temp(elem, span);
-                        bc.emit(Statement::Assign {
-                            place: Place::local(val_tmp),
-                            rvalue: Rvalue::TableGet {
-                                table: place.clone(),
-                                handle: h.clone(),
-                            },
+                        bc.emit(Statement::TableTake {
+                            table: place,
+                            handle: h,
+                            swap: method == "swap_remove",
+                            dst: Place::local(val_tmp),
                             span,
-                        });
-                        bc.emit(if method == "swap_remove" {
-                            Statement::TableSwapRemove {
-                                table: place,
-                                handle: h,
-                                dst: None,
-                                span,
-                            }
-                        } else {
-                            Statement::TableRemove {
-                                table: place,
-                                handle: h,
-                                dst: None,
-                                span,
-                            }
                         });
                         let val_op = self.read_place_op(&bc.func, Place::local(val_tmp));
                         bc.emit(Statement::Assign {

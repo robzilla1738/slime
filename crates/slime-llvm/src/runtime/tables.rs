@@ -980,6 +980,22 @@ pub(crate) fn emit_table_helpers_for_type(
         buffer::emit(out, m, etid, target, layout.narrow_bits);
         return Ok(());
     }
+    if !out.contains("@__slime_next_table_id") {
+        let is_wasm = target == Target::Wasm32;
+        let _ = writeln!(out, "@__slime_next_table_id = weak global i32 1, align 4");
+        let _ = writeln!(out, "define linkonce_odr i32 @__slime_alloc_table_id() nounwind #0 {{");
+        let _ = writeln!(out, "entry:");
+        if is_wasm {
+            let _ = writeln!(out, "  %cur = load i32, ptr @__slime_next_table_id, align 4");
+            let _ = writeln!(out, "  %nxt = add i32 %cur, 1");
+            let _ = writeln!(out, "  store i32 %nxt, ptr @__slime_next_table_id, align 4");
+            let _ = writeln!(out, "  ret i32 %cur");
+        } else {
+            let _ = writeln!(out, "  %cur = atomicrmw add ptr @__slime_next_table_id, i32 1 monotonic, align 4");
+            let _ = writeln!(out, "  ret i32 %cur");
+        }
+        let _ = writeln!(out, "}}");
+    }
     let hdr_tbaa = tbaa.hdr_suffix();
     let cols_tbaa = tbaa.cols_suffix();
     let col_specs = table_storage_cols(m, etid, &tt.elem_ty, target, layouts);
@@ -1431,10 +1447,11 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "}}");
 
     let needs_drop = m.type_needs_drop(&tt.elem_ty);
-    // 7. remove_stable(ptr %t, %slime.Handle %h) -> i1
+    // 7. remove_stable(ptr %t, %slime.Handle %h[, i1 %do_drop]) -> i1
+    let drop_param = if needs_drop { ", i1 %do_drop" } else { "" };
     let _ = writeln!(
         out,
-        "define internal i1 @__slime_tbl{}_remove(ptr %t, %slime.Handle %h) nounwind #0 {{",
+        "define internal i1 @__slime_tbl{}_remove(ptr %t, %slime.Handle %h{drop_param}) nounwind #0 {{",
         etid
     );
     let _ = writeln!(out, "entry:");
@@ -1457,9 +1474,13 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %didx_p = getelementptr %slime.Slot, ptr %ep, i32 0, i32 1");
     let _ = writeln!(out, "  %didx = load i32, ptr %didx_p");
     if needs_drop {
+        let _ = writeln!(out, "  br i1 %do_drop, label %drop_rm, label %after_drop_rm");
+        let _ = writeln!(out, "drop_rm:");
         let _ = writeln!(out, "  %rm_val = call {row_ty} @__slime_tbl{etid}_read_at(ptr %t, i32 %didx)");
         let _ = writeln!(out, "  store {row_ty} %rm_val, ptr %rm_buf");
         let _ = writeln!(out, "  call void @__slime_drop_elem_tbl_{etid}(ptr %rm_buf)");
+        let _ = writeln!(out, "  br label %after_drop_rm");
+        let _ = writeln!(out, "after_drop_rm:");
     }
     let _ = writeln!(out, "  %len_p = getelementptr %slime.Table, ptr %t, i32 0, i32 1");
     let _ = writeln!(out, "  %len = load i32, ptr %len_p");
@@ -1523,10 +1544,10 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  unreachable");
     let _ = writeln!(out, "}}");
 
-    // 8. swap_remove(ptr %t, %slime.Handle %h) -> i1
+    // 8. swap_remove(ptr %t, %slime.Handle %h[, i1 %do_drop]) -> i1
     let _ = writeln!(
         out,
-        "define internal i1 @__slime_tbl{}_swap_remove(ptr %t, %slime.Handle %h) nounwind #0 {{",
+        "define internal i1 @__slime_tbl{}_swap_remove(ptr %t, %slime.Handle %h{drop_param}) nounwind #0 {{",
         etid
     );
     let _ = writeln!(out, "entry:");
@@ -1549,9 +1570,13 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %didx_p = getelementptr %slime.Slot, ptr %ep, i32 0, i32 1");
     let _ = writeln!(out, "  %didx = load i32, ptr %didx_p");
     if needs_drop {
+        let _ = writeln!(out, "  br i1 %do_drop, label %drop_rm, label %after_drop_rm");
+        let _ = writeln!(out, "drop_rm:");
         let _ = writeln!(out, "  %rm_val = call {row_ty} @__slime_tbl{etid}_read_at(ptr %t, i32 %didx)");
         let _ = writeln!(out, "  store {row_ty} %rm_val, ptr %rm_buf");
         let _ = writeln!(out, "  call void @__slime_drop_elem_tbl_{etid}(ptr %rm_buf)");
+        let _ = writeln!(out, "  br label %after_drop_rm");
+        let _ = writeln!(out, "after_drop_rm:");
     }
     let _ = writeln!(out, "  %len_p = getelementptr %slime.Table, ptr %t, i32 0, i32 1");
     let _ = writeln!(out, "  %len = load i32, ptr %len_p");

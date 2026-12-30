@@ -342,6 +342,14 @@ pub(crate) extern "C" fn rt_shared_get(
         let Some((_, _, Some(buf))) = cells.get(&handle) else {
             return TrapCode::StaleHandle as u32;
         };
+        if byte_len == u32::MAX {
+            let ptr_val = buf.as_bytes().as_ptr() as u64;
+            return if write_raw_u64(out_ptr, ptr_val) {
+                0
+            } else {
+                TrapCode::Panic as u32
+            };
+        }
         let n = byte_len as usize;
         if n == 0 {
             return 0;

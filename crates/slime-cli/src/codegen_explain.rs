@@ -713,6 +713,7 @@ fn collect_stmt_traps_and_allocs(
         Statement::TableSetAt { .. } => push_trap("OutOfBounds", "TableSetAt"),
         Statement::TableRemove { .. } => push_trap("StaleHandle", "TableRemove"),
         Statement::TableSwapRemove { .. } => push_trap("StaleHandle", "TableSwapRemove"),
+        Statement::TableTake { .. } => push_trap("StaleHandle", "TableTake"),
         Statement::ColumnsSetAt { .. } => push_trap("OutOfBounds", "ColumnsSetAt"),
         Statement::ColumnsRemove { .. } => push_trap("OutOfBounds", "ColumnsRemove"),
         Statement::ColumnsSwapRemove { .. } => push_trap("OutOfBounds", "ColumnsSwapRemove"),
@@ -808,6 +809,8 @@ fn format_stmt(mir: &MirModule, stmt: &Statement) -> String {
         Statement::TableSetAt { .. } => "TableSetAt".to_owned(),
         Statement::TableRemove { .. } => "TableRemove".to_owned(),
         Statement::TableSwapRemove { .. } => "TableSwapRemove".to_owned(),
+        Statement::TableTake { swap: false, .. } => "TableTake".to_owned(),
+        Statement::TableTake { swap: true, .. } => "TableSwapTake".to_owned(),
         Statement::TableRetainMut { callback, .. } => {
             format!("TableRetainMut({})", mir.functions[callback.index()].name)
         }

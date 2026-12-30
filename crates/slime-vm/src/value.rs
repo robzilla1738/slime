@@ -251,6 +251,42 @@ impl ColumnData {
         }
     }
 
+    pub fn remove_stable_take(&mut self, idx: usize) -> Value {
+        match self {
+            Self::Unit(v) => { v.remove(idx); Value::Unit }
+            Self::Bool(v) => Value::Bool(v.remove(idx)),
+            Self::I32(v) => Value::I32(v.remove(idx)),
+            Self::I64(v) => Value::I64(v.remove(idx)),
+            Self::U32(v) => Value::U32(v.remove(idx)),
+            Self::U64(v) => Value::U64(v.remove(idx)),
+            Self::F32(v) => Value::F32(v.remove(idx)),
+            Self::F64(v) => Value::F64(v.remove(idx)),
+            Self::Vec2(v) => Value::Vec2(v.remove(idx)),
+            Self::Vec3(v) => Value::Vec3(v.remove(idx)),
+            Self::Vec4(v) => Value::Vec4(v.remove(idx)),
+            Self::Mat4(v) => Value::Mat4(v.remove(idx)),
+            Self::Generic(v) => v.remove(idx),
+        }
+    }
+
+    pub fn swap_remove_take(&mut self, idx: usize) -> Value {
+        match self {
+            Self::Unit(v) => { v.swap_remove(idx); Value::Unit }
+            Self::Bool(v) => Value::Bool(v.swap_remove(idx)),
+            Self::I32(v) => Value::I32(v.swap_remove(idx)),
+            Self::I64(v) => Value::I64(v.swap_remove(idx)),
+            Self::U32(v) => Value::U32(v.swap_remove(idx)),
+            Self::U64(v) => Value::U64(v.swap_remove(idx)),
+            Self::F32(v) => Value::F32(v.swap_remove(idx)),
+            Self::F64(v) => Value::F64(v.swap_remove(idx)),
+            Self::Vec2(v) => Value::Vec2(v.swap_remove(idx)),
+            Self::Vec3(v) => Value::Vec3(v.swap_remove(idx)),
+            Self::Vec4(v) => Value::Vec4(v.swap_remove(idx)),
+            Self::Mat4(v) => Value::Mat4(v.swap_remove(idx)),
+            Self::Generic(v) => v.swap_remove(idx),
+        }
+    }
+
     pub fn pop(&mut self) -> Option<Value> {
         Some(match self {
             Self::Unit(v) => { v.pop()?; Value::Unit }
@@ -298,6 +334,7 @@ impl ColumnData {
 #[derive(Clone, Debug)]
 pub struct TableInstance {
     pub table_id: u32,
+    pub arena_id: u32,
     pub struct_id: Option<StructId>,
     pub col_names: Arc<[String]>,
     pub(crate) collection_id: Option<CollectionId>,
@@ -337,6 +374,7 @@ impl TableInstance {
         }
         Self {
             table_id,
+            arena_id: table_id,
             struct_id,
             col_names: col_names.into(),
             collection_id: None,
@@ -447,7 +485,7 @@ impl TableInstance {
         self.dense_to_slot.push(slot_idx);
         Ok((
             HandleValue {
-                table_id: self.table_id,
+                table_id: self.arena_id,
                 slot: slot_idx,
                 gen,
             },
@@ -488,14 +526,14 @@ impl TableInstance {
         };
         self.dense_to_slot.push(slot_idx);
         Ok(Some(HandleValue {
-            table_id: self.table_id,
+            table_id: self.arena_id,
             slot: slot_idx,
             gen,
         }))
     }
 
     pub fn resolve_handle(&self, h: HandleValue) -> Result<usize, TrapCode> {
-        if h.table_id != self.table_id {
+        if h.table_id != self.arena_id {
             return Err(TrapCode::WrongTable);
         }
         if h.gen == 0 {
@@ -511,7 +549,7 @@ impl TableInstance {
     }
 
     pub fn contains(&self, h: HandleValue) -> bool {
-        if h.table_id != self.table_id || h.gen == 0 {
+        if h.table_id != self.arena_id || h.gen == 0 {
             return false;
         }
         self.slots
@@ -549,7 +587,7 @@ impl TableInstance {
         };
         let entry = &self.slots[slot as usize];
         Ok(HandleValue {
-            table_id: self.table_id,
+            table_id: self.arena_id,
             slot,
             gen: entry.gen,
         })
@@ -567,10 +605,47 @@ impl TableInstance {
         }
     }
 
+    /// Move the live row at `h` out of the table without cloning or running element drops.
+    pub fn take_row(&mut self, h: HandleValue, swap: bool) -> Result<Value, TrapCode> {
+        let dense_idx = self.resolve_handle(h)?;
+        let parts: Vec<Value> = self
+            .columns
+            .iter_mut()
+            .map(|c| {
+                if swap {
+                    c.swap_remove_take(dense_idx)
+                } else {
+                    c.remove_stable_take(dense_idx)
+                }
+            })
+            .collect();
+        let slot = if swap {
+            self.dense_to_slot.swap_remove(dense_idx)
+        } else {
+            self.dense_to_slot.remove(dense_idx)
+        };
+        self.retire_slot(slot);
+        if swap {
+            if dense_idx < self.dense_to_slot.len() {
+                let moved_slot = self.dense_to_slot[dense_idx];
+                self.slots[moved_slot as usize].dense_idx = dense_idx as u32;
+            }
+        } else {
+            for (new_idx, &s) in self.dense_to_slot.iter().enumerate().skip(dense_idx) {
+                self.slots[s as usize].dense_idx = new_idx as u32;
+            }
+        }
+        Ok(if let Some(sid) = self.struct_id {
+            Value::Struct { id: sid, fields: parts }
+        } else {
+            parts.into_iter().next().unwrap_or(Value::Unit)
+        })
+    }
+
     /// Stable ordered removal (default Slime semantics). Returns `Ok(false)` if
     /// stale handle from the same table; traps `WrongTable` if table ID differs.
     pub fn remove_stable(&mut self, h: HandleValue) -> Result<bool, TrapCode> {
-        if h.table_id != self.table_id {
+        if h.table_id != self.arena_id {
             return Err(TrapCode::WrongTable);
         }
         if h.gen == 0 {
@@ -596,7 +671,7 @@ impl TableInstance {
 
     /// O(1) unordered swap removal.
     pub fn swap_remove(&mut self, h: HandleValue) -> Result<bool, TrapCode> {
-        if h.table_id != self.table_id {
+        if h.table_id != self.arena_id {
             return Err(TrapCode::WrongTable);
         }
         if h.gen == 0 {
@@ -926,6 +1001,7 @@ impl ColumnsInstance {
         }
         TableInstance {
             table_id,
+            arena_id: table_id,
             struct_id: self.struct_id,
             col_names: self.col_names,
             collection_id: self.collection_id,
@@ -963,6 +1039,10 @@ pub enum RefTarget {
     },
     Heap {
         alloc_id: u64,
+        steps: Vec<RefStep>,
+    },
+    Shared {
+        handle: u64,
         steps: Vec<RefStep>,
     },
     ColumnSlice {

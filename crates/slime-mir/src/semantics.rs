@@ -1599,6 +1599,18 @@ impl<'a> MirContractScan<'a> {
                     self.note_write(dst, *span);
                 }
             }
+            Statement::TableTake {
+                table,
+                handle,
+                dst,
+                span,
+                ..
+            } => {
+                self.note_read(table, *span);
+                self.note_write(table, *span);
+                self.note_operand(handle, *span);
+                self.note_write(dst, *span);
+            }
             Statement::TableRetainMut {
                 table,
                 extra_args,

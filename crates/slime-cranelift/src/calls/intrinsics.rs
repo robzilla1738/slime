@@ -58,7 +58,11 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
         }
 
         MirIntrinsic::SharedGet { inner_ty, .. } => {
-            let sz = type_size_abi(self.mir_module, inner_ty)?;
+            let sz = if matches!(self.mir_func.ret_ty, Type::Ref { .. }) {
+                u32::MAX
+            } else {
+                type_size_abi(self.mir_module, inner_ty)?
+            };
             let s_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
             let h = self.fb.ins().load(types::I64, MemFlagsData::new(), s_ptr, 0);
             let sz_v = self.fb.ins().iconst(types::I32, i64::from(sz));

@@ -908,6 +908,7 @@ fn classify(f: &slime_mir::Function, module: Option<&Module>) -> Result<Body, &'
                 | Statement::TableSetAt { .. }
                 | Statement::TableRemove { .. }
                 | Statement::TableSwapRemove { .. }
+                | Statement::TableTake { .. }
                 | Statement::Drop { .. }
                     if module.is_some() => {}
                 Statement::TableRetainMut { callback, .. }

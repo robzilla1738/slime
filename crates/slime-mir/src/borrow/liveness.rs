@@ -398,6 +398,17 @@ pub(crate) fn visit_stmt_uses_and_def<'a>(
                 }
             }
         }
+        Statement::TableTake {
+            table, handle, dst, ..
+        } => {
+            on_read(table);
+            visit_op_places(handle, &mut on_read);
+            if dst.is_plain_local() {
+                def = Some(dst.local);
+            } else {
+                on_read(dst);
+            }
+        }
         Statement::TableRetainMut {
             table, extra_args, ..
         }

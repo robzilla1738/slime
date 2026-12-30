@@ -439,6 +439,14 @@ impl<'m> Vm<'m> {
 
     /// True if a `LockWithGuard` sits at the given call-stack depth on the
     /// active task.
+    pub(crate) fn has_lock_guard_at(&self, depth_after_pop: usize) -> bool {
+        self.scheduler
+            .as_ref()
+            .and_then(|s| s.tasks.get(&s.active_task))
+            .and_then(|t| t.lock_guards.as_ref())
+            .is_some_and(|g| g.last().is_some_and(|x| x.frame_depth == depth_after_pop))
+    }
+
     pub(crate) fn maybe_pop_lock_guard(
         &mut self,
         depth_after_pop: usize,

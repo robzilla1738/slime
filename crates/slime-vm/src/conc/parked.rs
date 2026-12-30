@@ -107,6 +107,7 @@ fn approx_ref_heap_bytes(rt: &RefTarget) -> usize {
     match rt {
         RefTarget::Local { steps, .. }
         | RefTarget::Heap { steps, .. }
+        | RefTarget::Shared { steps, .. }
         | RefTarget::Temp { steps, .. } => steps.capacity() * std::mem::size_of::<RefStep>(),
         RefTarget::StaticBytes { steps, .. } => steps.capacity() * std::mem::size_of::<RefStep>(),
         RefTarget::TableRow { owner, row_steps, .. } => {

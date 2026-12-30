@@ -390,11 +390,18 @@ impl<'a> FnEmitter<'a> {
             Rvalue::TableNew { table_id, capacity } => {
                 let td = &self.m.tables[table_id.index()];
                 let (cap, _) = self.eval_operand(capacity)?;
+                let tid_arg = if self.m.table_types[td.elem_type.index()].buffer.is_none() {
+                    let tid = self.next_tmp();
+                    let _ = writeln!(self.out, "  {tid} = call i32 @__slime_alloc_table_id()");
+                    tid
+                } else {
+                    table_id.0.to_string()
+                };
                 let t = self.next_tmp();
                 let _ = writeln!(
                     self.out,
                     "  {} = call %slime.Table @__slime_tbl{}_new(i32 {}, i32 {})",
-                    t, td.elem_type.0, table_id.0, cap
+                    t, td.elem_type.0, tid_arg, cap
                 );
                 Ok(t)
             }
@@ -876,11 +883,18 @@ impl<'a> FnEmitter<'a> {
                 let (cptr, Type::Columns(etid)) = self.emit_place_ptr(columns)? else {
                     return Err(CodegenError::new("ColumnsIntoTable expects Columns"));
                 };
+                let tid_arg = if self.m.table_types[etid.index()].buffer.is_none() {
+                    let tid = self.next_tmp();
+                    let _ = writeln!(self.out, "  {tid} = call i32 @__slime_alloc_table_id()");
+                    tid
+                } else {
+                    table_id.0.to_string()
+                };
                 let res = self.next_tmp();
                 let _ = writeln!(
                     self.out,
-                    "  {res} = call %slime.Table @__slime_col{}_into_tbl(ptr {cptr}, i32 {})",
-                    etid.0, table_id.0
+                    "  {res} = call %slime.Table @__slime_col{}_into_tbl(ptr {cptr}, i32 {tid_arg})",
+                    etid.0
                 );
                 Ok(res)
             }

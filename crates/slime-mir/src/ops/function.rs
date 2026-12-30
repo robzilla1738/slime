@@ -812,6 +812,7 @@ impl Function {
                     | Statement::TableReserve { additional: value, .. }
                     | Statement::TableRemove { handle: value, .. }
                     | Statement::TableSwapRemove { handle: value, .. }
+                    | Statement::TableTake { handle: value, .. }
                     | Statement::ColumnsReserve { additional: value, .. }
                     | Statement::ColumnsPush { value, .. }
                     | Statement::ColumnsRemove { index: value, .. }
@@ -939,7 +940,8 @@ impl Function {
                         operand(value, &mut map)?;
                     }
                     Statement::TableRemove { handle, .. }
-                    | Statement::TableSwapRemove { handle, .. } => operand(handle, &mut map)?,
+                    | Statement::TableSwapRemove { handle, .. }
+                    | Statement::TableTake { handle, .. } => operand(handle, &mut map)?,
                     Statement::TableSetAt { dense_index, value, .. } => {
                         operand(dense_index, &mut map)?;
                         operand(value, &mut map)?;

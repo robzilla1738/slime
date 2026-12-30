@@ -1223,12 +1223,15 @@ pub(crate) extern "C" fn rt_columns_into_table(
         if can_st != 0 {
             return can_st;
         }
-        let tbl = cols.instance.into_table(table_id);
+        let mut tbl = cols.instance.into_table(table_id);
+        let id = host.next_table_handle;
+        host.next_table_handle += 1;
+        if !crate::iter::buffer::is_buffer(&module, table_id) {
+            tbl.arena_id = id as u32;
+        }
         if tbl.capacity.max(tbl.len()) > 0 {
             host.alloc_count += 1;
         }
-        let id = host.next_table_handle;
-        host.next_table_handle += 1;
         if !write_raw_u64(out_ptr, id) {
             return err_code(TrapCode::Panic);
         }

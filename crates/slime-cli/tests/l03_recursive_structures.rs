@@ -896,3 +896,278 @@ pub fn main() {
 "#;
     run_backends("tree_dom_proof", src, &["vm", "jit", "native"], "ok\n");
 }
+
+#[test]
+fn round2_cross_table_id_isolation_and_map_keys() {
+    let map_src = r#"
+@copy
+struct Ent { v: i32 }
+pub fn main() {
+    let mut a: table<Ent> = table.new()
+    let mut b: table<Ent> = table.new()
+    let ida = a.insert(Ent { v: 111 })
+    let idb = b.insert(Ent { v: 222 })
+    assert a.get(idb) == None
+    assert !a.set(idb, Ent { v: 999 })
+    match a.get(ida) {
+        Some(e) => assert e.v == 111
+        None => assert false
+    }
+    assert a.remove(idb) == None
+    match a.get(ida) {
+        Some(e) => assert e.v == 111
+        None => assert false
+    }
+    let mut m: Map<Id<Ent>, i32> = Map.new()
+    m.insert(ida, 1)
+    m.insert(idb, 2)
+    assert m.len() == 2usize
+    assert m.get(ida) == Some(1)
+    assert m.get(idb) == Some(2)
+    println("ok")
+}
+"#;
+    run_backends("r2_xtable_map", map_src, &["vm", "jit", "native"], "ok\n");
+}
+
+#[test]
+fn round2_table_remove_non_copy_row_no_uaf() {
+    let src = r#"
+struct Row { s: String, b: Box<i32> }
+pub fn main() {
+    let mut t: table<Row> = table.new()
+    let id1 = t.insert(Row { s: String.from("alpha-long-string-for-heap"), b: Box.new(42) })
+    let id2 = t.insert(Row { s: String.from("beta-long-string-for-heap"), b: Box.new(99) })
+    match t.remove(id1) {
+        Some(r) => {
+            assert r.s.as_str() == "alpha-long-string-for-heap"
+            assert r.b.get() == 42
+        }
+        None => assert false
+    }
+    match t.swap_remove(id2) {
+        Some(r) => {
+            assert r.s.as_str() == "beta-long-string-for-heap"
+            assert r.b.get() == 99
+        }
+        None => assert false
+    }
+    let bs = Box.new(String.from("boxed-string-value"))
+    let s = bs.into_inner()
+    assert s.as_str() == "boxed-string-value"
+    println("ok")
+}
+"#;
+    run_backends("r2_tbl_rm_noncopy", src, &["vm", "jit", "native"], "ok\n");
+}
+
+#[test]
+fn round2_shared_get_returns_view_for_non_copy() {
+    let src = r#"
+struct Payload { text: String, items: Vec<i32> }
+struct Tree { val: i32, child: Option<Box<Tree>>, back: Vec<Weak<Tree>> }
+
+fn sum(t: view Tree) -> i32 {
+    let mut total = t.val
+    match t.child {
+        Some(b) => { total += sum(b.get()) }
+        None => {}
+    }
+    total
+}
+
+pub fn main() {
+    let mut items: Vec<i32> = Vec.new()
+    items.push(1)
+    items.push(2)
+    let p = Shared.new(Payload { text: String.from("alive"), items: items })
+    assert p.get().text.len() == 5usize
+    assert p.get().items.len() == 2usize
+
+    let root = Shared.new(Tree {
+        val: 10,
+        child: Some(Box.new(Tree { val: 5, child: None, back: Vec.new() })),
+        back: Vec.new(),
+    })
+    let w = root.downgrade()
+    println(sum(root.get()))
+    match w.upgrade() {
+        Some(s) => println(s.get().val)
+        None => println(-1)
+    }
+    println(w.strong_count())
+}
+"#;
+    run_backends("r2_shared_view", src, &["vm", "jit", "native"], "15\n10\n1\n");
+}
+
+#[test]
+fn round2_escaping_table_handle_bypasses_rejected_e0409() {
+    let wrap_src = r#"
+@copy
+struct N { v: i32 }
+@copy
+struct Wrap { id: Id<N> }
+fn leak() -> Wrap {
+    let mut t: table<N> = table.new()
+    let w = Wrap { id: t.insert(N { v: 1 }) }
+    w
+}
+pub fn main() { let _ = leak() }
+"#;
+    assert_check_fails_with("r2_esc_wrap", wrap_src, "E0409");
+
+    let wrong_tbl_src = r#"
+@copy
+struct N { v: i32 }
+fn leak() -> (table<i32>, Id<N>) {
+    let mut t: table<N> = table.new()
+    let other: table<i32> = table.new()
+    (other, t.insert(N { v: 1 }))
+}
+pub fn main() { let _ = leak() }
+"#;
+    assert_check_fails_with("r2_esc_wrong_tbl", wrong_tbl_src, "E0409");
+
+    let graph_src = r#"
+use std.graph.{Graph, GNode}
+fn leak() -> Id<GNode> {
+    let mut g = Graph.new()
+    g.add_node(7)
+}
+pub fn main() { let _ = leak() }
+"#;
+    assert_check_fails_with("r2_esc_graph", graph_src, "E0409");
+
+    let ok_src = r#"
+use std.graph.{Graph, GNode}
+fn make_graph() -> (Graph, Id<GNode>) {
+    let mut g = Graph.new()
+    let n = g.add_node(7)
+    (g, n)
+}
+pub fn main() {
+    let (g, n) = make_graph()
+    assert g.reachable_count(n) == 1
+    println("ok")
+}
+"#;
+    run_backends("r2_esc_graph_ok", ok_src, &["vm", "jit", "native"], "ok\n");
+}
+
+#[test]
+fn round2_set_tuple_keys_on_all_backends() {
+    let src = r#"
+pub fn main() {
+    let mut s1: Set<(i32, i32)> = Set.new()
+    s1.insert((1, 2))
+    s1.insert((1, 3))
+    s1.insert((1, 2))
+    assert s1.len() == 2usize
+    assert s1.contains((1, 2))
+    assert !s1.contains((2, 1))
+    assert s1.remove((1, 2))
+    assert s1.len() == 1usize
+
+    let mut s2: Set<(Option<i32>, [i32; 2])> = Set.new()
+    s2.insert((Some(7), [1, 2]))
+    s2.insert((None, [1, 2]))
+    s2.insert((Some(7), [1, 2]))
+    assert s2.len() == 2usize
+    assert s2.contains((Some(7), [1, 2]))
+    assert s2.contains((None, [1, 2]))
+    assert !s2.contains((Some(8), [1, 2]))
+    println("ok")
+}
+"#;
+    run_backends("r2_set_tuple", src, &["vm", "jit", "native"], "ok\n");
+}
+
+#[test]
+fn round2_vm_return_deep_box_chain() {
+    let src = r#"
+enum Node {
+    Nil,
+    Cons(i32, Box<Node>),
+}
+fn build(d: i32) -> Box<Node> {
+    let mut cur = Box.new(Node.Nil)
+    let mut i = 0
+    while i < d {
+        cur = Box.new(Node.Cons(i, cur))
+        i += 1
+    }
+    cur
+}
+fn count(take root: Box<Node>) -> i32 {
+    let mut cur = root.into_inner()
+    let mut n = 0
+    loop {
+        match cur {
+            Node.Nil => break
+            Node.Cons(_, next) => {
+                n += 1
+                cur = next.into_inner()
+            }
+        }
+    }
+    n
+}
+pub fn main() {
+    let tree = build(2000)
+    println(count(tree))
+}
+"#;
+    run_backends("r2_vm_ret_box", src, &["vm", "jit", "native"], "2000\n");
+}
+
+#[test]
+fn round2_nested_box_into_inner_and_mut_box_params() {
+    let src = r#"
+struct Leaf { val: i32 }
+struct Branch { right: Box<Leaf> }
+struct Root { branch: Box<Branch> }
+struct Pair { left: Box<Leaf>, right: Box<Leaf> }
+
+fn bump_both(mut a: Leaf, mut b: Leaf) {
+    a.val += 10
+    b.val += 20
+}
+
+pub fn main() {
+    let mut r = Root { branch: Box.new(Branch { right: Box.new(Leaf { val: 7 }) }) }
+    let leaf = r.branch.right.into_inner()
+    assert leaf.val == 7
+
+    let mut p = Pair { left: Box.new(Leaf { val: 1 }), right: Box.new(Leaf { val: 2 }) }
+    bump_both(mut p.left, mut p.right)
+    assert p.left.val == 11
+    assert p.right.val == 22
+    println("ok")
+}
+"#;
+    run_backends("r2_nested_box", src, &["vm", "jit", "native"], "ok\n");
+}
+
+#[test]
+fn round2_unhashable_map_and_set_without_method_call_rejected_e0301() {
+    for (name, ty) in [
+        ("bad_float", "Map<Bad, i32>"),
+        ("bad_set", "Set<Bad>"),
+        ("bad_box", "Map<Box<i32>, i32>"),
+        ("bad_shared", "Map<Shared<i32>, i32>"),
+        ("bad_weak", "Map<Weak<i32>, i32>"),
+        ("bad_vec", "Map<Vec<i32>, i32>"),
+    ] {
+        let ctor = if ty.starts_with("Set") { "Set.new()" } else { "Map.new()" };
+        let src = format!(
+            r#"
+struct Bad {{ x: f64 }}
+pub fn main() {{
+    let mut m: {ty} = {ctor}
+}}
+"#
+        );
+        assert_check_fails_with(&format!("r2_unhashable_{name}"), &src, "E0301");
+    }
+}

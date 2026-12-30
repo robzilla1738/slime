@@ -269,7 +269,7 @@ pub(crate) fn collection_return_loan(
         | (Ty::String | Ty::Str, "trim" | "trim_start" | "trim_end" | "split_once" | "split" | "lines" | "bytes")
         | (Ty::Str | Ty::String, "as_bytes") => Some(false),
         (Ty::VecList(_), "get" | "first" | "last" | "find")
-        | (Ty::Box(_), "get")
+        | (Ty::Box(_) | Ty::Shared(_), "get")
         | (Ty::Map(..), "get")
             if ret_has_view =>
         {

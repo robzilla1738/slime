@@ -1925,6 +1925,7 @@ fn stmt_span_mut(s: &mut slime_mir::Statement) -> &mut MirSpan {
         | TableSet { span, .. }
         | TableRemove { span, .. }
         | TableSwapRemove { span, .. }
+        | TableTake { span, .. }
         | TableSetAt { span, .. }
         | TableRetainMut { span, .. }
         | TablePairMut { span, .. }

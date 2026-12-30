@@ -281,6 +281,7 @@ pub(crate) fn returns_only_declared_loans(module: &Module, func: &Function) -> b
                 }
                 Statement::TableRemove { table: columns, dst: Some(d), .. }
                 | Statement::TableSwapRemove { table: columns, dst: Some(d), .. }
+                | Statement::TableTake { table: columns, dst: d, .. }
                 | Statement::ColumnsPop { columns, dst: Some(d), .. }
                 | Statement::ColumnsRemove { columns, dst: Some(d), .. }
                 | Statement::ColumnsSwapRemove { columns, dst: Some(d), .. }

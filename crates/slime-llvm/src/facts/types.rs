@@ -37,6 +37,7 @@ pub(crate) fn module_uses_tables(m: &Module) -> bool {
                     | Statement::TableSetAt { .. }
                     | Statement::TableRemove { .. }
                     | Statement::TableSwapRemove { .. }
+                    | Statement::TableTake { .. }
                     | Statement::TableRetainMut { .. }
                     | Statement::TablePairMut { .. }
                     | Statement::TableForEachPairMut { .. } => return true,
@@ -232,6 +233,7 @@ pub(crate) fn collect_used_table_elem_types(
         | Statement::TableSetAt { table, .. }
         | Statement::TableRemove { table, .. }
         | Statement::TableSwapRemove { table, .. }
+        | Statement::TableTake { table, .. }
         | Statement::TableRetainMut { table, .. }
         | Statement::TablePairMut { table, .. }
         | Statement::TableForEachPairMut { table, .. } => push_place(table),
@@ -432,6 +434,7 @@ pub(crate) fn collect_funcrefs_in_stmt(stmt: &Statement, out: &mut std::collecti
         | Statement::ColumnsPush { value: op, .. }
         | Statement::TableRemove { handle: op, .. }
         | Statement::TableSwapRemove { handle: op, .. }
+        | Statement::TableTake { handle: op, .. }
         | Statement::ColumnsRemove { index: op, .. }
         | Statement::ColumnsSwapRemove { index: op, .. }
         | Statement::Assert { cond: op, .. } => collect_funcrefs_in_operand(op, out),
