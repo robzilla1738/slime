@@ -558,6 +558,10 @@ static void st_fiber_release(st_queue_t *worker, st_fiber_t *f) {
 
 #if ST_HAS_FIBERS
 static void st_fiber_yield(st_fiber_t *f) {
+    /* Flush per-thread recording events before a fiber can resume on another
+     * worker thread; otherwise a response event staged here could be written
+     * after a close event from the worker that resumes the fiber. */
+    SLIME_REC_TLS_FLUSH();
 #if defined(_WIN32)
     SwitchToFiber(f->worker_fiber);
 #else
