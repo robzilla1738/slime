@@ -49,6 +49,52 @@ static void discard(void *arg) {
     atomic_fetch_add(&p->finished, 1);
 }
 
+typedef struct {
+    slime_chan_t *gate;
+    slime_chan_t *open_buf;
+    slime_chan_t *closed_ch;
+} cancel_prec_t;
+
+static slime_task_poll_t check_cancel_precedence_fiber(slime_task_frame_t *frame, void *arg) {
+    cancel_prec_t *p = arg;
+    int got = 0;
+    assert(slime_chan_recv_wait_blocking(p->gate, UINT64_MAX, &got) == -3);
+    assert(frame->cancelled);
+
+    /* send_wait checks cancelled before closed and before free buffer capacity. */
+    int item = 77, rej = 0;
+    assert(slime_chan_send_wait_blocking(p->closed_ch, &item, UINT64_MAX, &rej) == -3 && rej == 77);
+    rej = 0;
+    assert(slime_chan_send_wait_blocking(p->open_buf, &item, UINT64_MAX, &rej) == -3 && rej == 77);
+
+    /* recv_wait observes buffered items before cancellation (docs/v0.0.10-runtime.md). */
+    assert(slime_chan_try_send_owned(p->open_buf, &item, NULL) == 1);
+    got = 0;
+    assert(slime_chan_recv_wait_blocking(p->open_buf, UINT64_MAX, &got) == 1 && got == 77);
+    return SLIME_POLL_CANCELLED;
+}
+
+static void check_cancel_precedence(void) {
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    cancel_prec_t p = {
+        slime_chan_create_rendezvous(pool, sizeof(int), "gate"),
+        slime_chan_create(pool, 1, sizeof(int), "open-buf"),
+        slime_chan_create(pool, 1, sizeof(int), "closed-ch"),
+    };
+    assert(pool && scope && p.gate && p.open_buf && p.closed_ch);
+    slime_chan_close(p.closed_ch, 0);
+    slime_task_id_t tid = slime_task_scope_spawn_fiber(scope, 0, "prec", check_cancel_precedence_fiber, &p);
+    assert(tid && slime_task_pool_step_specific(pool, tid));
+    slime_task_scope_cancel_all(scope);
+    assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    slime_task_scope_destroy(scope);
+    slime_chan_destroy(p.closed_ch);
+    slime_chan_destroy(p.open_buf);
+    slime_chan_destroy(p.gate);
+    slime_task_pool_destroy(pool);
+}
+
 static void check_discard(void) {
     slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
     slime_task_scope_t *scope = slime_task_scope_create_closed(pool);
@@ -69,6 +115,7 @@ static void check_discard(void) {
 
 int main(void) {
     check_discard();
+    check_cancel_precedence();
     alarm(10);
     slime_task_pool_t *pool = slime_task_pool_create(4, NULL, NULL);
     assert(pool);

@@ -860,7 +860,7 @@ impl RequestArchive {
 
         let mut prev_seq = 0u64;
         for ev in &self.events {
-            if ev.seq == 0 || ev.seq != prev_seq.saturating_add(1) {
+            if ev.seq == 0 || prev_seq.checked_add(1) != Some(ev.seq) {
                 gaps.push(format!(
                     "missing_observation:seq_gap:{}_to_{}",
                     prev_seq, ev.seq

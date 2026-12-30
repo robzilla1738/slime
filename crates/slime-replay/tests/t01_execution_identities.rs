@@ -726,13 +726,26 @@ fn round2_review_regressions_seq_independence_completeness_precision_and_schema(
         assert!(ResourceIdentity::new(ResourceFamily::File, LogicalHandle::new(1, 1).expect("h"), bad_res).is_err(), "accepted {bad_res}");
     }
 
-    // 7. SLMRUN02 seq gap, handle overflow/packed mismatch, malformed span, unknown fidelity.
+    // 7. SLMRUN02 seq gap (including u64::MAX saturation boundary), handle overflow/packed mismatch, malformed span, unknown fidelity.
     let mut gap_arch = RequestArchive::new(RequestHeader::default());
     gap_arch.events = vec![
         ev(1, RunEventKind::RequestStart, "A", None, Json::Null),
         ev(3, RunEventKind::ResponseSent, "A", None, Json::Null),
     ];
     assert!(!gap_arch.reconcile().complete);
+
+    let mut max_seq_arch = RequestArchive::new(RequestHeader::default());
+    max_seq_arch.events = vec![
+        ev(u64::MAX, RunEventKind::RequestStart, "A", None, Json::Null),
+        ev(u64::MAX, RunEventKind::ResponseSent, "A", None, Json::Null),
+    ];
+    let max_rep = max_seq_arch.reconcile();
+    assert!(!max_rep.complete, "duplicate u64::MAX seq must report a seq gap");
+    assert!(
+        max_rep.gaps.iter().any(|g| g.contains("seq_gap")),
+        "expected seq_gap in {:?}",
+        max_rep.gaps
+    );
 
     let bad_hdr_json = Json::obj([
         ("format_version", Json::Uint(u64::from(SLMRUN02_VERSION))),
@@ -809,11 +822,30 @@ fn round2_review_regressions_seq_independence_completeness_precision_and_schema(
 
     let inner_a = StructDef { id: StructId(1), name: "Inner".into(), fields: vec![mk_field("v", Type::I32)], is_copy: false, is_world: false, span: Span::new(0, 0, 1) };
     let inner_b = StructDef { id: StructId(1), name: "Inner".into(), fields: vec![mk_field("v", Type::I64)], is_copy: false, is_world: false, span: Span::new(0, 0, 1) };
-    let outer = StructDef { id: StructId(0), name: "Outer".into(), fields: vec![mk_field("inner", Type::Struct(StructId(1)))], is_copy: false, is_world: false, span: Span::new(0, 0, 1) };
-    assert_ne!(
-        struct_schema_hash_in_module(&outer, &[outer.clone(), inner_a]),
-        struct_schema_hash_in_module(&outer.clone(), &[outer, inner_b])
-    );
+    for wrapped in [
+        Type::Struct(StructId(1)),
+        Type::Array(Box::new(Type::Struct(StructId(1))), 4),
+        Type::Tuple(vec![Type::Bool, Type::Struct(StructId(1))]),
+        Type::Ref { mutable: false, inner: Box::new(Type::Struct(StructId(1))) },
+        Type::Slice { mutable: true, elem: Box::new(Type::Struct(StructId(1))) },
+        Type::Array(Box::new(Type::Tuple(vec![Type::Ref { mutable: true, inner: Box::new(Type::Struct(StructId(1))) }])), 2),
+    ] {
+        let outer = StructDef { id: StructId(0), name: "Outer".into(), fields: vec![mk_field("inner", wrapped.clone())], is_copy: false, is_world: false, span: Span::new(0, 0, 1) };
+        assert_ne!(
+            struct_schema_hash_in_module(&outer, &[outer.clone(), inner_a.clone()]),
+            struct_schema_hash_in_module(&outer, &[outer.clone(), inner_b.clone()]),
+            "nested structural hash must distinguish inner definitions inside {wrapped:?}"
+        );
+    }
+    let self_arr = StructDef {
+        id: StructId(0),
+        name: "SelfArr".into(),
+        fields: vec![mk_field("children", Type::Array(Box::new(Type::Struct(StructId(0))), 2))],
+        is_copy: false,
+        is_world: false,
+        span: Span::new(0, 0, 1),
+    };
+    let _ = struct_schema_hash_in_module(&self_arr, std::slice::from_ref(&self_arr));
 
     // 13. Ensure OperationKind::LocalStore is distinct from RunEventKind::AtomicStore.
     assert_ne!(OperationKind::LocalStore.as_str(), OperationKind::RunEvent(RunEventKind::AtomicStore).as_str());
