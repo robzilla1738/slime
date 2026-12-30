@@ -815,8 +815,10 @@ fn collect_target_field_spans(module: &slime_syntax::ast::Module) -> BTreeMap<St
     map
 }
 
+type PendingDerive = (String, String, Span, Span, u32, Vec<String>);
+
 #[inline(never)]
-fn sort_pending(pending: &mut [(String, String, Span, Span, u32, Vec<String>)]) {
+fn sort_pending(pending: &mut [PendingDerive]) {
     let mut i = 1;
     while i < pending.len() {
         let mut j = i;
