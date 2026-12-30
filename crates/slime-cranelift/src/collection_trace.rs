@@ -6,26 +6,26 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
-pub(super) struct ReleaseLog {
+pub(crate) struct ReleaseLog {
     created: u32,
     released: Vec<CollectionId>,
     incomplete: bool,
 }
 
-pub(super) struct CollectionTrace {
+pub(crate) struct CollectionTrace {
     owners: HashMap<CollectionHandle, CollectionId>,
     log: Arc<Mutex<ReleaseLog>>,
 }
 
 impl CollectionTrace {
-    pub(super) fn new(log: &Arc<Mutex<ReleaseLog>>) -> Box<Self> {
+    pub(crate) fn new(log: &Arc<Mutex<ReleaseLog>>) -> Box<Self> {
         Box::new(Self {
             owners: HashMap::new(),
             log: Arc::clone(log),
         })
     }
 
-    pub(super) fn create(&mut self, handle: CollectionHandle) {
+    pub(crate) fn create(&mut self, handle: CollectionHandle) {
         let Ok(mut log) = self.log.lock() else { return };
         if log.created as usize == MAX_COLLECTIONS {
             log.incomplete = true;
@@ -39,7 +39,7 @@ impl CollectionTrace {
         self.owners.insert(handle, id);
     }
 
-    pub(super) fn convert(&mut self, from: CollectionHandle, to: CollectionHandle) {
+    pub(crate) fn convert(&mut self, from: CollectionHandle, to: CollectionHandle) {
         if let Some(id) = self.owners.remove(&from) {
             self.owners.insert(to, id);
         } else if let Ok(mut log) = self.log.lock() {
@@ -47,7 +47,7 @@ impl CollectionTrace {
         }
     }
 
-    pub(super) fn release(&mut self, handle: CollectionHandle) {
+    pub(crate) fn release(&mut self, handle: CollectionHandle) {
         let Ok(mut log) = self.log.lock() else { return };
         match self.owners.remove(&handle) {
             Some(id) => log.released.push(id),
