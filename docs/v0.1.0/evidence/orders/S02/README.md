@@ -83,10 +83,16 @@ depend on `slime-tasks`, and zero `async` annotations were added to user code.
   (`S02: add failing baseline proof for VM parked waits`).
 - Integration merge commit (includes `T01`):
   `a86b31c6e48daf81c124f2becbbe499175a5c0db`.
-- S02 implementation and test commit:
-  `34d2510ba12899963bdf5f2e89f55105cebb40fd`.
-- Evidence commit adds only `docs/v0.1.0/evidence/orders/S02/README.md` on top
-  of `34d2510ba12899963bdf5f2e89f55105cebb40fd`.
+- S02 implementation and test commit (Round 1):
+  `34d2510ba12899963bdf5f2e89f55105cebb40fd`; Round 1 evidence commit
+  `c926b6dbf221761b36bf7648677dfdc00df2cc2a` (PR #69, returned in board #195).
+- Integration merges for Round 2: `origin/v0.1.0/integration` `438dbda7`
+  (`T08`) at `a634fd6f`, then `250534ebdc8f4b6430e7fb16041df12ec39e3906`
+  (PR #66).
+- Round 2 review-fix commit: `be702b78e4b7ca649e026998f5c56d2b6b7f7a36`
+  (`S02: fix review defects in nested frame save, on_cancel, Net.wait, fairness, and Socket bytes`).
+- Evidence commit updates only `docs/v0.1.0/evidence/orders/S02/README.md` on
+  top of `be702b78e4b7ca649e026998f5c56d2b6b7f7a36`.
 
 ## Machine and toolchain
 
@@ -138,9 +144,12 @@ them to `644 B` and `426 B` respectively (all well below `1,024 B`).
 
 Accounting note: `approx_parked_bytes()` sums `CompactTaskHeader` (`40 B`) +
 `CompactFrameBuf` bytes + cold heap (including nested `Vec`s in spilled
-values) + `WaitState` + `WaitOutcome` + `LockWithGuard` + `PendingStart`.
-It excludes Rust `VmTask` struct / `HashMap` table overhead; S04 owns the
-full million-task 1 GB RSS measurement across every engine.
+values) + `WaitState` + `WaitOutcome` + `SocketArgs::call_args` nested
+`Value` heap bytes (e.g. `socket_wait_bytes_with_128_u32_buf = 44,002 B` vs
+`21,504 B` array floor) + `LockWithGuard` + `PendingStart`. It excludes Rust
+`VmTask` struct, `BTreeMap` task/scope/timer entries, and `Chan::send_waiters`
+overhead; S04 owns the full million-task 1 GB RSS measurement across every
+engine.
 
 ### `slime-tasks` (Rust task pool reference)
 
@@ -308,6 +317,71 @@ Observed:
 
 - `check_docs_codeblocks.sh`: `OK: verified 71 slime code blocks (check=11, run=32, compile_fail=28, ignore=0, legacy_spec_fragments=0)`.
 - `swarm.py verify`: `Nothing was dropped or reworded since origin/v0.1.0/integration.` / `Valid plan with 177 work orders, 45 gates and 28 inherited tickets.` / `427 source items traced, none left over.`
+- `git diff --check`: clean.
+
+### 9. Round 2 review fixes (`be702b78`, addressing board #195)
+
+All 6 defects and 4 minor cleanups from independent review (`#195`) were fixed:
+
+1. `save_frames_between` (`scheduler.rs`): only splits/saves when
+   `self.frames.len() > base` (and `suspend_current` / quantum-yield check
+   `self.frames.len() > base`), preventing empty-slice overwrites of already
+   parked nested task frames.
+2. `complete_scope_joiners` (`scheduler.rs`): runs scope `@on_cancel` cleanups
+   when `(trap_rc != 0 || scope.cancelled) && !scope.cleanups_run`, so outer
+   traps execute nested scope cleanups even when inner `traps` is empty.
+3. `Net.wait` race loser re-registration (`scheduler.rs`): re-inserts `tid`
+   into `chan_net_waiters[nw.chan]` when `poll_net_wait_once` returns
+   `Ok(None)` with `nw.chan_open && nw.chan != 0`, and calls
+   `notify_chan_activity(chan_id)` in `promote_chan_sender`.
+4. `Net.wait` on rendezvous channel (`scheduler.rs`): calls
+   `notify_chan_activity(chan)` when `ChanSendWait` parks in `send_waiters`
+   (matching `ChanSend`/`ChanTrySendOwned`, which never park on `cap == 0`
+   and already notify on buffered push).
+5. Fairness after quantum yield (`scheduler.rs`): `VmScheduler::quantum_yielded`
+   rotates across all depths after a 256-step quantum yield so spinning nested
+   children cannot starve shallower senders, while preserving deepest-scope
+   priority and `TaskSchedule` histories when no task yields.
+6. `SocketArgs` nested buffer accounting (`parked.rs`): `WaitState::approx_heap_bytes`
+   recurses `approx_value_heap_bytes` over `args.call_args`.
+7. Minor cleanups: checked `u16::try_from` conversions in
+   `CompactFrameBuf::encode`, removed unused `WaitPayload::Timer` and its dead
+   match arm, looped past stale front waiters in `try_handoff_chan_recv`, and
+   checked buffered/rendezvous channel items before `cancelled` in `Net.wait`
+   (matching `docs/v0.0.10-runtime.md:221-223, 239-245` and `reference.rs:1404-1429`
+   per `#199`).
+
+Added 5 regression tests in `crates/slime-vm/tests/s02_parked_waits.rs`
+(`outer_trap_preserves_nested_parked_frame_and_runs_nested_on_cancel`,
+`net_wait_race_loser_stays_registered_for_second_send`,
+`net_wait_on_rendezvous_channel_pairs_with_send_wait`,
+`nested_spinning_child_does_not_starve_outer_sender`,
+`socket_wait_bytes_count_nested_write_buffer_vec`) and re-ran:
+
+```sh
+cargo test --locked -p slime-vm
+cargo test --locked -p slime-lower --test s02_vm_parity --test task_orders --test task_borrow_failure --test r09_capture_lifetime -- --nocapture
+cargo test --locked -p slime-cli --test s02_loopback_and_cli --test r09_task_admission -- --nocapture
+cargo clippy --locked -p slime-vm -p slime-lower -p slime-cli --all-targets -- -D warnings
+bash tools/check_docs_codeblocks.sh
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+git diff --check
+```
+
+Observed (prior to merging PR #66 `250534eb`, which touches zero S02 files):
+
+- `slime-vm`: `--lib` `6/6`, `gpu_oracle` `5/5`, `preflight` `1/1`,
+  `ref_table_model` `2/2`, `s02_parked_waits` `16/16` (`0.00s`,
+  `socket_wait_bytes_with_128_u32_buf = 44002 B (floor=21504 B)`),
+  `task_identity` `1/1`, `vm_tests` `5/5`.
+- `slime-lower`: `r09_capture_lifetime` `4/4`, `s02_vm_parity` `4/4`
+  (`ChanRecv=426 B`, `Lock=252 B`, `Join=239 B`), `task_borrow_failure` `8/8`,
+  `task_orders` `3/3`.
+- `slime-cli`: `r09_task_admission` `16/16`, `s02_loopback_and_cli` `2/2`.
+- `clippy -p slime-vm -p slime-lower -p slime-cli --all-targets -- -D warnings`:
+  exit `0`, zero warnings.
+- `check_docs_codeblocks.sh`: `OK: verified 71 slime code blocks (check=11, run=32, compile_fail=28, ignore=0, legacy_spec_fragments=0)`.
+- `swarm.py verify --against origin/v0.1.0/integration`: clean.
 - `git diff --check`: clean.
 
 ## Applicable scorecard rows
