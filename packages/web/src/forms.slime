@@ -280,8 +280,12 @@ fn parse_disposition(val: [u8]) -> Result<(String, String), WebError> {
                 name_opt = Some(clean)
             } else if eq_ci(val[ks..ke], "filename".as_bytes()) {
                 if file_opt.is_some() { return Err(.MalformedMultipart) }
-                let Some(safe_name) = sanitize_upload_filename(clean.as_str()) else { return Err(.InvalidFilename) }
-                file_opt = Some(safe_name)
+                if clean.len() == 0usize {
+                    file_opt = Some(String.new())
+                } else {
+                    let Some(safe_name) = sanitize_upload_filename(clean.as_str()) else { return Err(.InvalidFilename) }
+                    file_opt = Some(safe_name)
+                }
             }
         }
         pos = next + 1usize
@@ -292,6 +296,23 @@ fn parse_disposition(val: [u8]) -> Result<(String, String), WebError> {
         None => String.new(),
     }
     Ok((name, filename))
+}
+
+fn find_boundary_delim(body: [u8], delim: [u8], start: usize) -> Option<usize> {
+    let mut pos = start
+    while pos < body.len() {
+        let Some(hit) = find_bytes(body, delim, pos) else { return None }
+        let after = hit + delim.len()
+        if after + 2usize <= body.len() {
+            let a = body[after]
+            let b = body[after + 1usize]
+            if (a == 13u8 && b == 10u8) || (a == 45u8 && b == 45u8) {
+                return Some(hit)
+            }
+        }
+        pos = hit + 1usize
+    }
+    None
 }
 
 /// Strictly parses bounded RFC 7578 `multipart/form-data` request bodies.
@@ -371,7 +392,7 @@ pub fn parse_multipart_form(
         }
         let Some(part_name) = disp_name else { return Err(.MalformedMultipart) }
         let data_start = head_end + 4usize
-        let Some(next_delim) = find_bytes(body, delim.as_slice(), data_start) else {
+        let Some(next_delim) = find_boundary_delim(body, delim.as_slice(), data_start) else {
             return Err(.MalformedMultipart)
         }
         let data_len = next_delim - data_start

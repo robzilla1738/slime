@@ -29,9 +29,11 @@ const server = createServer((req, res) => {
     return;
   }
   if (url.pathname === "/api/quote" && req.method === "GET") {
-    const sku = Number(url.searchParams.get("sku") ?? "0");
-    const qty = Number(url.searchParams.get("qty") ?? "0");
-    if (!Number.isInteger(sku) || !Number.isInteger(qty) || sku <= 0 || qty <= 0) {
+    const skuRaw = url.searchParams.get("sku") ?? "";
+    const qtyRaw = url.searchParams.get("qty") ?? "";
+    const sku = /^[1-9][0-9]{0,9}$/.test(skuRaw) ? Number(skuRaw) : 0;
+    const qty = /^[1-9][0-9]{0,9}$/.test(qtyRaw) ? Number(qtyRaw) : 0;
+    if (!sku || !qty || sku > 4294967295 || qty > 4294967295) {
       res.writeHead(400, { ...sec, "Content-Type": "application/json" }).end('{"error":"invalid_params"}');
       return;
     }

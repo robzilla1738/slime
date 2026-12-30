@@ -139,17 +139,51 @@ pub fn parse_cookies(header: str, max_cookies: usize) -> Vec<KeyValue> {
     out
 }
 
-/// Returns cookie value only when uniquely present (defends against duplicate cookie shadowing).
+/// Returns cookie value only when uniquely present across the entire header
+/// (fails closed on overflow, invalid duplicate names, or shadowing past entry 64).
 pub fn get_cookie(header: str, name: str) -> Option<String> {
-    let cookies = parse_cookies(header, 64usize)
+    let b = header.as_bytes()
+    if b.len() == 0usize || b.len() > 8192usize || name.len() == 0usize { return None }
     let mut found: Option<String> = None
-    let mut i = 0usize
-    while i < cookies.len() {
-        if cookies[i].key.as_str() == name {
-            if found.is_some() { return None }
-            found = Some(cookies[i].value.clone())
+    let mut pos = 0usize
+    while pos < b.len() {
+        let mut end = pos
+        while end < b.len() && b[end] != 59u8 { end = end + 1usize }
+        let (ps, pe) = trim_ows(b, pos, end)
+        if pe > ps {
+            let mut eq = ps
+            while eq < pe && b[eq] != 61u8 { eq = eq + 1usize }
+            if eq > ps && eq < pe {
+                let (ns, ne) = trim_ows(b, ps, eq)
+                let (vs, ve) = trim_ows(b, eq + 1usize, pe)
+                let mut valid = ne > ns && ve >= vs
+                let mut ni = ns
+                while valid && ni < ne {
+                    if !is_cookie_token(b[ni]) { valid = false }
+                    ni = ni + 1usize
+                }
+                let mut vi = vs
+                while valid && vi < ve {
+                    if !is_cookie_value_byte(b[vi]) { valid = false }
+                    vi = vi + 1usize
+                }
+                if valid {
+                    match ascii_string(b[ns..ne]) {
+                        Some(key) => {
+                            if key.as_str() == name {
+                                if found.is_some() { return None }
+                                match ascii_string(b[vs..ve]) {
+                                    Some(value) => { found = Some(value) }
+                                    None => { return None }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
         }
-        i = i + 1usize
+        pos = end + 1usize
     }
     found
 }
@@ -343,6 +377,22 @@ pub fn cache_control_immutable(max_age_secs: u32) -> String {
     out
 }
 
+fn is_valid_csp_nonce(nonce: str) -> bool {
+    let b = nonce.as_bytes()
+    if b.len() == 0usize || b.len() > 128usize { return false }
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        let ok = (c >= 65u8 && c <= 90u8) ||
+            (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 43u8 || c == 47u8 || c == 61u8 || c == 45u8 || c == 95u8
+        if !ok { return false }
+        i = i + 1usize
+    }
+    true
+}
+
 pub fn security_response_headers(nonce: str, allow_wasm: bool) -> String {
     let mut out = String.from("X-Content-Type-Options: nosniff\r\n")
     out.push_str("X-Frame-Options: DENY\r\n")
@@ -352,7 +402,7 @@ pub fn security_response_headers(nonce: str, allow_wasm: bool) -> String {
     if allow_wasm {
         out.push_str(" 'wasm-unsafe-eval'")
     }
-    if nonce.len() > 0usize {
+    if is_valid_csp_nonce(nonce) {
         out.push_str(" 'nonce-")
         out.push_str(nonce)
         out.push_str("'")

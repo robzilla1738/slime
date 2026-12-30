@@ -214,6 +214,21 @@ fn y02_shop_web_ssr_security_realtime_and_tooling() {
         String::from_utf8_lossy(&bundle_out.stderr)
     );
 
+    // Round 2 regression: bundle --minify strips all `export ` keywords and gen-slime-types rejects unions.
+    let bundled_text = fs::read_to_string(&bundle_html).expect("read bundle");
+    assert!(!bundled_text.contains("export function ") && !bundled_text.contains("export const ") && !bundled_text.contains("export async "), "unstripped export in minified bundle");
+    let bad_dts = dir.join("mixed.d.mts");
+    fs::write(&bad_dts, "export type Mixed = string | number;\n").expect("write bad dts");
+    let bad_gen = Command::new("node")
+        .arg(root.join("tools/slime_web.mjs"))
+        .args(["gen-slime-types", "--dts"])
+        .arg(&bad_dts)
+        .arg("--out")
+        .arg(dir.join("mixed.slime"))
+        .output()
+        .expect("run bad gen-slime-types");
+    assert!(!bad_gen.status.success(), "gen-slime-types must reject union type");
+
     fs::copy(&wasm_path, static_dir.join("shop_web.wasm")).expect("copy wasm");
     fs::copy(root.join("runtime/slime-rt-web/slime_web.mjs"), static_dir.join("slime_web.mjs")).expect("copy rt");
     fs::copy(root.join("apps/slime_shop/web/static/boot.mjs"), static_dir.join("boot.mjs")).expect("copy boot");
@@ -289,6 +304,10 @@ fn y02_shop_web_ssr_security_realtime_and_tooling() {
         format!("POST /orders HTTP/1.1\r\nHost: {host}\r\nOrigin: null\r\nCookie: slime_sid={sid}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form_ok}", form_ok.len()),
         // Duplicate cookie shadowing
         format!("POST /orders HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nCookie: slime_sid={sid}; slime_sid=other\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form_ok}", form_ok.len()),
+        // Duplicate cookie shadowing past entry 64
+        format!("POST /orders HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nCookie: slime_sid={sid}; {}; slime_sid=other\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form_ok}", (0..66).map(|i| format!("f{i}=1")).collect::<Vec<_>>().join("; "), form_ok.len()),
+        // Duplicate Cookie header lines
+        format!("POST /orders HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nCookie: slime_sid={sid}\r\nCookie: slime_sid=other\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form_ok}", form_ok.len()),
     ];
     for (idx, req) in attacks.iter().enumerate() {
         let (ast, ahead, _) = raw_http(port, req.as_bytes());
@@ -417,6 +436,33 @@ fn y02_shop_web_ssr_security_realtime_and_tooling() {
         }
         assert!(acc.contains("event: order") && acc.contains("\"stock\":7"), "SSE missed event: {acc:?}");
         drop(sse); // abrupt disconnect must not hang server
+    }
+    // Round 2 regression: Last-Event-ID >= i64::MAX + 1 must not panic or kill server.
+    {
+        let (sst, _, _) = raw_http(
+            port,
+            format!("GET /events HTTP/1.1\r\nHost: {host}\r\nLast-Event-ID: 18446744073709551615\r\nConnection: close\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(sst, 200, "overflow Last-Event-ID must return 200, not crash");
+        let (hst, _, _) = raw_http(port, format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes());
+        assert_eq!(hst, 200, "server must stay alive after overflow Last-Event-ID");
+    }
+    // Round 2 regression: SSE cap (16) leaves /health responsive (200) instead of starving all 64 slots.
+    {
+        let mut sse_hold = Vec::new();
+        for _ in 0..16 {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect sse hold");
+            s.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+            s.write_all(format!("GET /events HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).expect("write sse hold");
+            let mut hdr_b = [0u8; 64];
+            let _ = s.read(&mut hdr_b);
+            sse_hold.push(s);
+        }
+        let (over_st, _, _) = raw_http(port, format!("GET /events HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes());
+        assert_eq!(over_st, 503, "17th concurrent SSE stream must be capped with 503");
+        let (h_st, _, _) = raw_http(port, format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes());
+        assert_eq!(h_st, 200, "/health must stay 200 under SSE saturation");
+        drop(sse_hold);
     }
 
     // 11. WebSocket CSWSH/auth rejection + valid upgrade, balance hello, ping/pong, echo, unmasked close!

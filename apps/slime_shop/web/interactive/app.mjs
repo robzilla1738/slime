@@ -10,6 +10,11 @@ const ERR_MSG = [
 ];
 
 const fmtUsd = (cents) => `$${(Number(cents) / 100).toFixed(2)}`;
+const parseU32Strict = (raw) => {
+  if (!/^[1-9][0-9]{0,9}$/.test(raw)) return null;
+  const n = Number(raw);
+  return n <= 4294967295 ? n : null;
+};
 
 const boot = async () => {
   const mod = await loadWasm(SLIME_WASM_BYTES);
@@ -29,11 +34,13 @@ const boot = async () => {
       api.probeWebGpu().then((r) => api.setText(api.$("#webgpu", el), r.available ? "yes" : "no"));
 
       const update = () => {
-        const id = Number(idEl.value || 0);
-        const sku = Number(skuEl.value || 0);
-        const qty = Number(qtyEl.value || 0);
-        const code = shop_validate_order_code(id >>> 0, sku >>> 0, qty >>> 0, stock >>> 0) >>> 0;
-        const cents = shop_quote_cents(sku >>> 0, qty >>> 0);
+        const idS = idEl.value, skuS = skuEl.value, qtyS = qtyEl.value;
+        const id = parseU32Strict(idS), sku = parseU32Strict(skuS), qty = parseU32Strict(qtyS);
+        const code = id === null ? (idS === "" ? 1 : 2)
+          : sku === null ? 3
+          : qty === null ? (qtyS === "" ? 4 : 5)
+          : shop_validate_order_code(id, sku, qty, stock >>> 0) >>> 0;
+        const cents = code === 0 ? shop_quote_cents(sku, qty) : 0n;
         if (code === 0) {
           errEl.hidden = true;
           api.setAttr(idEl, "aria-invalid", "false");

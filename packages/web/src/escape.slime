@@ -317,6 +317,14 @@ fn is_safe_tag_or_attr_name(name: str) -> bool {
     true
 }
 
+fn is_forbidden_attr(name: str) -> bool {
+    let nb = name.as_bytes()
+    if nb.len() >= 2usize && nb[0] == 111u8 && nb[1] == 110u8 {
+        return true
+    }
+    name == "srcdoc"
+}
+
 /// Escaping-by-default HTML builder for SSR templates and components.
 pub struct HtmlBuf {
     pub out: String,
@@ -343,10 +351,7 @@ impl HtmlBuf {
     }
 
     pub fn attr(mut self, name: str, untrusted_val: str) {
-        if !is_safe_tag_or_attr_name(name) { return }
-        // Refuse inline event handlers (`on*`) so templates cannot smuggle script.
-        let nb = name.as_bytes()
-        if nb.len() >= 2usize && nb[0] == 111u8 && nb[1] == 110u8 { return }
+        if !is_safe_tag_or_attr_name(name) || is_forbidden_attr(name) { return }
         self.out.push_str(" ")
         self.out.push_str(name)
         self.out.push_str("=\"")
@@ -356,13 +361,13 @@ impl HtmlBuf {
     }
 
     pub fn attr_bool(mut self, name: str, on: bool) {
-        if !on || !is_safe_tag_or_attr_name(name) { return }
+        if !on || !is_safe_tag_or_attr_name(name) || is_forbidden_attr(name) { return }
         self.out.push_str(" ")
         self.out.push_str(name)
     }
 
     pub fn attr_url(mut self, name: str, raw_url: str) {
-        if !is_safe_tag_or_attr_name(name) { return }
+        if !is_safe_tag_or_attr_name(name) || is_forbidden_attr(name) { return }
         match sanitize_url(raw_url) {
             Some(clean) => {
                 self.out.push_str(" ")

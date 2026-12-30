@@ -140,7 +140,8 @@ function cmdBundle(flags) {
   const appJs = flags.app ? readFileSync(flags.app, "utf8") : "";
   const css = flags.css ? readFileSync(flags.css, "utf8") : "";
   const shouldMinify = Boolean(flags.minify);
-  const rtJs = (shouldMinify ? minifyJs(rawRt) : rawRt).replace(/^export /gm, "");
+  const noExports = rawRt.replace(/^export\s+/gm, "");
+  const rtJs = shouldMinify ? minifyJs(noExports) : noExports;
   const bootJs = shouldMinify ? minifyJs(appJs) : appJs;
   const styleCss = shouldMinify ? minifyCss(css) : css;
 
@@ -336,7 +337,7 @@ function cmdGenClient(flags) {
 
   dts.push(`export interface ApiClient {\n${ifaceMethods.join("\n")}\n}`);
   dts.push(`export function createApiClient(opts?: ClientOptions): ApiClient;`);
-  mjs.push(`  };`, `}`, ``);
+  mjs.push(`  };`, `}`);
 
   mkdirSync(resolve(outDir), { recursive: true });
   writeFileSync(join(outDir, "client.d.mts"), dts.join("\n") + "\n", "utf8");
@@ -376,6 +377,12 @@ function cmdGenSlimeTypes(flags) {
   ];
   let structs = 0;
   let fns = 0;
+
+  for (const m of src.matchAll(/export\s+type\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;\n]+);/g)) {
+    const slimeTy = tsTypeToSlime(m[2]);
+    lines.push(`pub type ${m[1]} = ${slimeTy}`, ``);
+    structs++;
+  }
 
   for (const m of src.matchAll(/export\s+interface\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}/g)) {
     const name = m[1];
@@ -479,9 +486,11 @@ const server = createServer((req, res) => {
     return;
   }
   if (url.pathname === "/api/quote" && req.method === "GET") {
-    const sku = Number(url.searchParams.get("sku") ?? "0");
-    const qty = Number(url.searchParams.get("qty") ?? "0");
-    if (!Number.isInteger(sku) || !Number.isInteger(qty) || sku <= 0 || qty <= 0) {
+    const skuRaw = url.searchParams.get("sku") ?? "";
+    const qtyRaw = url.searchParams.get("qty") ?? "";
+    const sku = /^[1-9][0-9]{0,9}$/.test(skuRaw) ? Number(skuRaw) : 0;
+    const qty = /^[1-9][0-9]{0,9}$/.test(qtyRaw) ? Number(qtyRaw) : 0;
+    if (!sku || !qty || sku > 4294967295 || qty > 4294967295) {
       res.writeHead(400, { ...sec, "Content-Type": "application/json" }).end('{"error":"invalid_params"}');
       return;
     }
@@ -517,8 +526,10 @@ export default {
     if (url.pathname === "/health") return new Response('{"ok":true}', { headers: { ...SEC, "Content-Type": "application/json" } });
     if (url.pathname === "/openapi.json") return new Response(OPENAPI, { headers: { ...SEC, "Content-Type": "application/json", "Cache-Control": "public, max-age=60" } });
     if (url.pathname === "/api/quote") {
-      const sku = Number(url.searchParams.get("sku") ?? "0"), qty = Number(url.searchParams.get("qty") ?? "0");
-      if (!Number.isInteger(sku) || !Number.isInteger(qty) || sku <= 0 || qty <= 0) return new Response('{"error":"invalid_params"}', { status: 400, headers: { ...SEC, "Content-Type": "application/json" } });
+      const skuRaw = url.searchParams.get("sku") ?? "", qtyRaw = url.searchParams.get("qty") ?? "";
+      const sku = /^[1-9][0-9]{0,9}$/.test(skuRaw) ? Number(skuRaw) : 0;
+      const qty = /^[1-9][0-9]{0,9}$/.test(qtyRaw) ? Number(qtyRaw) : 0;
+      if (!sku || !qty || sku > 4294967295 || qty > 4294967295) return new Response('{"error":"invalid_params"}', { status: 400, headers: { ...SEC, "Content-Type": "application/json" } });
       const inst = await getInstance();
       const cents = inst.exports.shop_quote_cents?.(sku, qty) ?? 0n;
       return new Response(JSON.stringify({ sku, qty, cents: cents.toString() }), { status: cents > 0n ? 200 : 409, headers: { ...SEC, "Content-Type": "application/json" } });
@@ -539,8 +550,10 @@ Deno.serve((req: Request): Response => {
   if (url.pathname === "/health") return new Response('{"ok":true}', { headers: { ...SEC, "Content-Type": "application/json" } });
   if (url.pathname === "/openapi.json") return new Response(OPENAPI, { headers: { ...SEC, "Content-Type": "application/json" } });
   if (url.pathname === "/api/quote") {
-    const sku = Number(url.searchParams.get("sku") ?? "0"), qty = Number(url.searchParams.get("qty") ?? "0");
-    if (!Number.isInteger(sku) || !Number.isInteger(qty) || sku <= 0 || qty <= 0) return new Response('{"error":"invalid_params"}', { status: 400, headers: { ...SEC, "Content-Type": "application/json" } });
+    const skuRaw = url.searchParams.get("sku") ?? "", qtyRaw = url.searchParams.get("qty") ?? "";
+    const sku = /^[1-9][0-9]{0,9}$/.test(skuRaw) ? Number(skuRaw) : 0;
+    const qty = /^[1-9][0-9]{0,9}$/.test(qtyRaw) ? Number(qtyRaw) : 0;
+    if (!sku || !qty || sku > 4294967295 || qty > 4294967295) return new Response('{"error":"invalid_params"}', { status: 400, headers: { ...SEC, "Content-Type": "application/json" } });
     const fn = instance.exports.shop_quote_cents as ((s: number, q: number) => bigint) | undefined;
     const cents = fn ? fn(sku, qty) : 0n;
     return new Response(JSON.stringify({ sku, qty, cents: cents.toString() }), { status: cents > 0n ? 200 : 409, headers: { ...SEC, "Content-Type": "application/json" } });
@@ -549,17 +562,21 @@ Deno.serve((req: Request): Response => {
 });
 `, "utf8");
   } else if (target === "docker") {
-    writeFileSync(join(dir, "Dockerfile"), `FROM debian:bookworm-slim
+    writeFileSync(join(dir, "Dockerfile"), `# Required runtime env: -e SLIME_WEB_SECRET=<64-hex non-zero secret>
+# shop_web_server binds loopback (127.0.0.1:8080); run TLS proxy (e.g. Caddyfile) as a sidecar.
+FROM debian:bookworm-slim
 RUN useradd -m -u 10001 slime
 WORKDIR /app
 COPY shop_web_server /app/shop_web_server
 USER 10001
+ENV SLIME_GRANT_NET=loopback
+ENV SLIME_GRANT_DB=/data/shop.db
 ENV SLIME_GRANT_FS_ROOT=/data
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=2s CMD ["/bin/sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
-ENTRYPOINT ["/app/shop_web_server", "--db", "/data/shop.db", "--port", "8080"]
+ENTRYPOINT ["/app/shop_web_server", "--db", "/data/shop.db", "--port", "8080", "--secure-cookies"]
 `, "utf8");
-    writeFileSync(join(dir, "fly.toml"), `app = "${name}"\n[http_service]\n  internal_port = 8080\n  force_https = true\n  auto_stop_machines = "stop"\n`, "utf8");
+    writeFileSync(join(dir, "fly.toml"), `# Run TLS terminator in same network namespace since shop_web_server binds 127.0.0.1:8080.\napp = "${name}"\n[http_service]\n  internal_port = 8080\n  force_https = true\n  auto_stop_machines = "stop"\n`, "utf8");
     writeFileSync(join(dir, "Caddyfile"), `:443 {\n  encode zstd gzip\n  reverse_proxy 127.0.0.1:8080 {\n    flush_interval -1\n  }\n}\n`, "utf8");
   } else if (target === "static") {
     writeFileSync(join(dir, "app.wasm"), wasmBytes);

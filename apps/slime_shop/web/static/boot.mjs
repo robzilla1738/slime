@@ -12,6 +12,11 @@ const ERR_MSG = [
 ];
 
 const fmtUsd = (cents) => `$${(Number(cents) / 100).toFixed(2)}`;
+const parseU32Strict = (raw) => {
+  if (!/^[1-9][0-9]{0,9}$/.test(raw)) return null;
+  const n = Number(raw);
+  return n <= 4294967295 ? n : null;
+};
 let wasmMod = null;
 let liveStock = 10;
 const counter = { swaps: 0, events: 0 };
@@ -28,11 +33,13 @@ const mountIslands = () => {
       if (!idEl || !skuEl || !qtyEl || !wasmMod) return;
       const { shop_validate_order_code, shop_quote_cents, shop_remaining_stock } = wasmMod.exports;
       const refresh = () => {
-        const id = Number(idEl.value || 0);
-        const sku = Number(skuEl.value || 0);
-        const qty = Number(qtyEl.value || 0);
-        const code = shop_validate_order_code(id >>> 0, sku >>> 0, qty >>> 0, liveStock >>> 0) >>> 0;
-        const cents = shop_quote_cents(sku >>> 0, qty >>> 0);
+        const idS = idEl.value, skuS = skuEl.value, qtyS = qtyEl.value;
+        const id = parseU32Strict(idS), sku = parseU32Strict(skuS), qty = parseU32Strict(qtyS);
+        const code = id === null ? (idS === "" ? 1 : 2)
+          : sku === null ? 3
+          : qty === null ? (qtyS === "" ? 4 : 5)
+          : shop_validate_order_code(id, sku, qty, liveStock >>> 0) >>> 0;
+        const cents = code === 0 ? shop_quote_cents(sku, qty) : 0n;
         if (code === 0) {
           if (errEl) errEl.hidden = true;
           api.setAttr(idEl, "aria-invalid", "false");

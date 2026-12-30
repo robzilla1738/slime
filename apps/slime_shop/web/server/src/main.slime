@@ -34,6 +34,7 @@ const MAX_HEADER_BYTES: u32 = 16384u32
 const MAX_BODY_BYTES: u32 = 131072u32
 const MAX_UPLOAD_BYTES: usize = 65536usize
 const MAX_CONNECTIONS: u32 = 64u32
+const MAX_SSE_CONNECTIONS: usize = 16usize
 const READ_TIMEOUT_MS: u64 = 5000u64
 const WRITE_TIMEOUT_MS: u64 = 5000u64
 const DB_DEADLINE_NS: u64 = 3000000000u64
@@ -1037,11 +1038,25 @@ fn mime_for_static(path: str) -> str {
     "application/octet-stream"
 }
 
-fn handle_sse(mut stream: TcpStream, conn: DbConn, last_id_raw: str) uses { Net, Db, Clock, Process } {
-    let mut since_seq = match parse_u64_simple(last_id_raw) { Some(v) => v, None => 0u64 }
+fn handle_sse(mut stream: TcpStream, conn: DbConn, last_id_raw: str, sse_slots: Chan<u8>) uses { Net, Http, Db, Clock, Process } {
+    match sse_slots.recv_state() {
+        RecvState.Item(_) => {}
+        _ => {
+            let dl_busy = Clock.deadline_after_ns(WRITE_TIMEOUT_MS * 1000000u64)
+            send_err_json(mut stream, 503u32, "too many event streams", dl_busy)
+            return
+        }
+    }
+    let mut since_seq = match parse_u64_simple(last_id_raw) {
+        Some(v) => if v > 9223372036854775807u64 { 9223372036854775807u64 } else { v },
+        None => 0u64,
+    }
     let dl0 = Clock.deadline_after_ns(WRITE_TIMEOUT_MS * 1000000u64)
     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\nretry: 2000\n\n: connected\n\n"
-    if !write_all_tcp(mut stream, hdr.as_bytes(), dl0) { return }
+    if !write_all_tcp(mut stream, hdr.as_bytes(), dl0) {
+        let _ = sse_slots.try_send_owned(1u8)
+        return
+    }
     let idle: Chan<u8> = Chan.bounded(1usize)
     let mut ticks = 0u32
     while !Process.shutdown_requested() && ticks < 20u32 {
@@ -1081,11 +1096,13 @@ fn handle_sse(mut stream: TcpStream, conn: DbConn, last_id_raw: str) uses { Net,
         }
         if !write_ok {
             idle.close()
+            let _ = sse_slots.try_send_owned(1u8)
             return
         }
         if !wrote_event {
             if !write_all_tcp(mut stream, ": ping\n\n".as_bytes(), dl) {
                 idle.close()
+                let _ = sse_slots.try_send_owned(1u8)
                 return
             }
         }
@@ -1093,6 +1110,7 @@ fn handle_sse(mut stream: TcpStream, conn: DbConn, last_id_raw: str) uses { Net,
         ticks = ticks + 1u32
     }
     idle.close()
+    let _ = sse_slots.try_send_owned(1u8)
 }
 
 fn handle_ws(mut stream: TcpStream, conn: DbConn, req: ReqHead, secret: [u8; 32], secure: bool) uses { Net, Http, Ws, Db, Clock, Process } {
@@ -1207,6 +1225,48 @@ fn handle_ws(mut stream: TcpStream, conn: DbConn, req: ReqHead, secret: [u8; 32]
     }
 }
 
+fn collect_all_cookie_headers(raw_head: [u8]) -> Option<String> {
+    let mut out = String.new()
+    let mut pos = 0usize
+    while pos < raw_head.len() && raw_head[pos] != 10u8 { pos = pos + 1usize }
+    if pos < raw_head.len() { pos = pos + 1usize }
+    while pos < raw_head.len() {
+        let mut end = pos
+        while end < raw_head.len() && raw_head[end] != 10u8 { end = end + 1usize }
+        let line_end = if end > pos && raw_head[end - 1usize] == 13u8 { end - 1usize } else { end }
+        if line_end == pos { break }
+        let mut col = pos
+        while col < line_end && raw_head[col] != 58u8 { col = col + 1usize }
+        if col - pos == 6usize {
+            let k = raw_head[pos..col]
+            let is_cookie = (k[0] == 99u8 || k[0] == 67u8) &&
+                (k[1] == 111u8 || k[1] == 79u8) &&
+                (k[2] == 111u8 || k[2] == 79u8) &&
+                (k[3] == 107u8 || k[3] == 75u8) &&
+                (k[4] == 105u8 || k[4] == 73u8) &&
+                (k[5] == 101u8 || k[5] == 69u8)
+            if is_cookie && col < line_end {
+                let mut vs = col + 1usize
+                while vs < line_end && (raw_head[vs] == 32u8 || raw_head[vs] == 9u8) { vs = vs + 1usize }
+                let mut ve = line_end
+                while ve > vs && (raw_head[ve - 1usize] == 32u8 || raw_head[ve - 1usize] == 9u8) { ve = ve - 1usize }
+                if ve > vs {
+                    match str.from_utf8(raw_head[vs..ve]) {
+                        Ok(part) => {
+                            if out.len() > 0usize { out.push_str("; ") }
+                            out.push_str(part.as_str())
+                        }
+                        Err(_) => { return None }
+                    }
+                }
+            }
+        }
+        pos = end + 1usize
+    }
+    if out.len() > 8192usize { return None }
+    Some(out)
+}
+
 fn read_request(mut stream: TcpStream) -> Option<ReqHead> uses { Net, Http, Clock } {
     let dl = Clock.deadline_after_ns(READ_TIMEOUT_MS * 1000000u64)
     let mut buf: Vec<u8> = Vec.new()
@@ -1236,9 +1296,17 @@ fn read_request(mut stream: TcpStream) -> Option<ReqHead> uses { Net, Http, Cloc
                         let mut raw_head: Vec<u8> = Vec.with_capacity(hend)
                         let mut k = 0usize
                         while k < hend { raw_head.push(buf[k]); k = k + 1usize }
+                        let _ = cookie
+                        let cookie_final = match collect_all_cookie_headers(raw_head.as_slice()) {
+                            Some(c) => c,
+                            None => {
+                                send_err_json(mut stream, 400u32, "invalid or oversized cookie headers", dl)
+                                return None
+                            }
+                        }
                         return Some(ReqHead {
                             method, target, body, raw_head, host, origin, referer,
-                            cookie, content_type, if_none_match, last_event_id,
+                            cookie: cookie_final, content_type, if_none_match, last_event_id,
                             csrf_header, accept, upgrade, is_fragment,
                         })
                     }
@@ -1289,6 +1357,7 @@ fn dispatch(
     secure: bool,
     openapi_doc: str,
     stopping: bool,
+    sse_slots: Chan<u8>,
 ) uses { Net, Http, Ws, Db, Fs, Clock, Process } {
     let Some(req) = read_request(mut stream) else { return }
     let dl = Clock.deadline_after_ns(DB_DEADLINE_NS)
@@ -1321,7 +1390,7 @@ fn dispatch(
     }
     if match_route("/events", target).is_some() {
         if m != "GET" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
-        handle_sse(mut stream, conn, req.last_event_id.as_str())
+        handle_sse(mut stream, conn, req.last_event_id.as_str(), sse_slots)
         return
     }
     if match_route("/ws", target).is_some() {
@@ -1624,6 +1693,7 @@ fn dispatch(
             send_err_json(mut stream, 503u32, "upload storage failed", dl); return
         }
         let safe_ct = if part_ct.len() > 0usize { part_ct.as_str() } else { "application/octet-stream" }
+        let mut att_ok = false
         match conn.prepare("INSERT INTO attachments(order_id, orig_name, store_key, content_type, byte_len) VALUES (?, ?, ?, ?, ?)") {
             Ok(st) => {
                 if st.bind_i64(1i32, oid.to_u64().to_i64()).is_ok() &&
@@ -1632,11 +1702,15 @@ fn dispatch(
                     st.bind_text(4i32, safe_ct).is_ok() &&
                     st.bind_i64(5i32, parts[fi].data.len().to_u64().to_i64()).is_ok()
                 {
-                    let _ = st.exec(dl)
+                    match st.exec(dl) { Ok(n) => { att_ok = n == 1u64 }, Err(_) => {} }
                 }
                 let _ = st.finalize()
             }
             Err(_) => {}
+        }
+        if !att_ok {
+            send_err_json(mut stream, 503u32, "attachment metadata persist failed", dl)
+            return
         }
         let mut loc = String.from("/orders/")
         loc.push_u64_dec(oid.to_u64())
@@ -1763,6 +1837,12 @@ pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Ws, Db, Fs } {
     }
     let openapi_doc = build_openapi_spec()
     let done: Chan<u8> = Chan.bounded(MAX_CONNECTIONS.to_usize())
+    let sse_slots: Chan<u8> = Chan.bounded(MAX_SSE_CONNECTIONS)
+    let mut si = 0usize
+    while si < MAX_SSE_CONNECTIONS {
+        let _ = sse_slots.try_send_owned(1u8)
+        si = si + 1usize
+    }
     let mut active = 0u32
     tasks(max: MAX_CONNECTIONS) {
         while !Process.shutdown_requested() {
@@ -1792,7 +1872,7 @@ pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Ws, Db, Fs } {
                             let cdl = Clock.deadline_after_ns(DB_DEADLINE_NS)
                             match Db.open(db_v, cdl) {
                                 Ok(conn) => {
-                                    dispatch(mut stream, conn, secret_c, boot_seq, st_v, up_v, sec_c, oa_v, Process.shutdown_requested())
+                                    dispatch(mut stream, conn, secret_c, boot_seq, st_v, up_v, sec_c, oa_v, Process.shutdown_requested(), sse_slots)
                                     let _ = conn.close()
                                 }
                                 Err(_) => {
@@ -1812,6 +1892,7 @@ pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Ws, Db, Fs } {
         }
     }
     done.close()
+    sse_slots.close()
     let _ = listener.close()
     0i32
 }

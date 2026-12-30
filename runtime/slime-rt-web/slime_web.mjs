@@ -1,6 +1,6 @@
 // Zero-dependency progressive-enhancement runtime for Slime web apps.
-const UNSAFE_TAGS = new Set(["SCRIPT", "IFRAME", "OBJECT", "EMBED", "BASE", "META"]);
-const URL_ATTRS = new Set(["href", "src", "action", "formaction", "xlink:href"]);
+const UNSAFE_TAGS = new Set(["SCRIPT", "IFRAME", "OBJECT", "EMBED", "BASE", "META", "STYLE", "FOREIGNOBJECT", "ANIMATE", "SET"]);
+const URL_ATTRS = new Set(["href", "src", "action", "formaction", "xlink:href", "data"]);
 
 export const hasJspi = () =>
   typeof WebAssembly === "object" &&
@@ -48,7 +48,9 @@ export function isSafeAttrUrl(raw) {
 
 function sanitizeSubtree(root) {
   for (const el of Array.from(root.querySelectorAll("*"))) {
-    if (UNSAFE_TAGS.has(el.tagName)) { el.remove(); continue; }
+    const tag = el.tagName.toUpperCase();
+    if (UNSAFE_TAGS.has(tag)) { el.remove(); continue; }
+    if (tag === "TEMPLATE" && el.content) sanitizeSubtree(el.content);
     for (const attr of Array.from(el.attributes)) {
       const name = attr.name.toLowerCase();
       if (name.startsWith("on") || name === "srcdoc") {
@@ -243,8 +245,9 @@ export function createPageApi(opts = {}) {
     $: (sel, root = document) => root.querySelector(sel),
     setText: (el, v) => { if (el) el.textContent = String(v); },
     setAttr: (el, k, v) => {
-      if (!el || k.toLowerCase().startsWith("on")) return;
-      if (URL_ATTRS.has(k.toLowerCase()) && !isSafeAttrUrl(String(v))) return;
+      const low = k.toLowerCase();
+      if (!el || low.startsWith("on") || low === "srcdoc") return;
+      if (URL_ATTRS.has(low) && !isSafeAttrUrl(String(v))) return;
       el.setAttribute(k, String(v));
     },
     on: (el, ev, fn, o) => { el?.addEventListener(ev, fn, o); return () => el?.removeEventListener(ev, fn, o); },
@@ -292,8 +295,10 @@ export function enhance(opts = {}) {
       history.pushState({ url, scrollY: window.scrollY }, "", url);
     }
     if (url.includes("#")) {
-      const id = decodeURIComponent(url.slice(url.indexOf("#") + 1));
-      document.getElementById(id)?.focus?.({ preventScroll: false });
+      try {
+        const id = decodeURIComponent(url.slice(url.indexOf("#") + 1));
+        document.getElementById(id)?.focus?.({ preventScroll: false });
+      } catch {}
     } else if (resp.status >= 400) {
       target.querySelector('[aria-invalid="true"],[data-slime-focus]')?.focus?.();
     }
@@ -438,9 +443,9 @@ export function connectEvents(url, opts = {}) {
       });
     }
     es.onerror = () => {
-      es?.close();
       opts.onError?.();
-      if (!closed) {
+      if (!closed && es?.readyState === EventSource.CLOSED) {
+        es.close();
         timer = setTimeout(open, retryMs);
         retryMs = Math.min(maxMs, retryMs * 2);
       }

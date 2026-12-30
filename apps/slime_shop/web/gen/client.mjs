@@ -23,4 +23,3 @@ export function createApiClient(opts = {}) {
     openOrderSocket() { const u = new URL("/ws", base || location.href); u.protocol = u.protocol === "https:" ? "wss:" : "ws:"; if (opts.csrfToken) u.searchParams.set("csrf", opts.csrfToken); return new WebSocket(u.toString()); },
   };
 }
-

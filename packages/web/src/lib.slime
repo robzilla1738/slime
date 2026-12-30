@@ -53,6 +53,16 @@ test "html escaping, url sanitization, and redirect defense" {
     assert sanitize_redirect("/\\evil.example") == "/"
     assert sanitize_redirect("/orders/1\r\nSet-Cookie: a=b") == "/"
     assert sanitize_redirect("/orders/1?saved=1#order-form") == "/orders/1?saved=1#order-form"
+    let mut hb = HtmlBuf.new()
+    hb.open_raw("iframe")
+    hb.attr("srcdoc", "<script>alert(1)</script>")
+    hb.attr_url("onclick", "https://example.com")
+    hb.attr_bool("onclick", true)
+    hb.attr("id", "safe")
+    hb.finish_open()
+    hb.close("iframe")
+    let built = hb.finish()
+    assert !built.html.contains("srcdoc") && !built.html.contains("onclick") && built.html.contains("id=\"safe\"")
 }
 
 test "sse encoding blocks event injection" {
@@ -113,6 +123,20 @@ test "forms, multipart parsing, and upload filename safety" {
         }
         Err(_) => { assert false }
     }
+    // Round 2 regressions: empty file input & boundary prefix collision (`--B10` inside `--B1` part).
+    let blank_mp = "--B1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--B1--\r\n"
+    match parse_multipart_form(blank_mp.as_bytes(), "B1", 4usize, 512usize, 64usize) {
+        Ok(parts) => { assert parts.len() == 1usize && parts[0].filename == "" }
+        Err(_) => { assert false }
+    }
+    let pfx_mp = "--B1\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nline\r\n--B10\r\nstill-body\r\n--B1--\r\n"
+    match parse_multipart_form(pfx_mp.as_bytes(), "B1", 4usize, 512usize, 128usize) {
+        Ok(parts) => {
+            assert parts.len() == 1usize
+            assert parts[0].data.len() == 23usize
+        }
+        Err(_) => { assert false }
+    }
 }
 
 test "cookies, csrf, origin checks, and etag matching" {
@@ -148,4 +172,20 @@ test "cookies, csrf, origin checks, and etag matching" {
     assert if_none_match_hit(etag.as_str(), etag.as_str())
     assert if_none_match_hit("W/\"other\", \"sha256-2cf24dba5fb0a30e26e83b2ac5b9e29e\"", etag.as_str())
     assert !if_none_match_hit("\"different\"", etag.as_str())
+    // Round 2 regressions: >64 cookies duplicate shadowing + CSP nonce injection/CRLF defense.
+    let mut many = String.from("slime_sid=first")
+    let mut ci = 0u32
+    while ci < 70u32 {
+        many.push_str("; f")
+        many.push_u64_dec(ci.to_u64())
+        many.push_str("=1")
+        ci = ci + 1u32
+    }
+    many.push_str("; slime_sid=second")
+    assert get_cookie(many.as_str(), "slime_sid").is_none()
+    let csp_bad = security_response_headers("abc' 'unsafe-inline\r\nX-Evil: 1", true)
+    assert !csp_bad.contains("abc'") && !csp_bad.contains("X-Evil") && !csp_bad.contains("nonce-")
+    assert csp_bad.contains("script-src 'self' 'wasm-unsafe-eval';")
+    let csp_ok = security_response_headers("AbCd0123+/=_-", true)
+    assert csp_ok.contains("'nonce-AbCd0123+/=_-'")
 }

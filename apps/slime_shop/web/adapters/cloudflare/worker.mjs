@@ -15,8 +15,10 @@ export default {
     if (url.pathname === "/health") return new Response('{"ok":true}', { headers: { ...SEC, "Content-Type": "application/json" } });
     if (url.pathname === "/openapi.json") return new Response(OPENAPI, { headers: { ...SEC, "Content-Type": "application/json", "Cache-Control": "public, max-age=60" } });
     if (url.pathname === "/api/quote") {
-      const sku = Number(url.searchParams.get("sku") ?? "0"), qty = Number(url.searchParams.get("qty") ?? "0");
-      if (!Number.isInteger(sku) || !Number.isInteger(qty) || sku <= 0 || qty <= 0) return new Response('{"error":"invalid_params"}', { status: 400, headers: { ...SEC, "Content-Type": "application/json" } });
+      const skuRaw = url.searchParams.get("sku") ?? "", qtyRaw = url.searchParams.get("qty") ?? "";
+      const sku = /^[1-9][0-9]{0,9}$/.test(skuRaw) ? Number(skuRaw) : 0;
+      const qty = /^[1-9][0-9]{0,9}$/.test(qtyRaw) ? Number(qtyRaw) : 0;
+      if (!sku || !qty || sku > 4294967295 || qty > 4294967295) return new Response('{"error":"invalid_params"}', { status: 400, headers: { ...SEC, "Content-Type": "application/json" } });
       const inst = await getInstance();
       const cents = inst.exports.shop_quote_cents?.(sku, qty) ?? 0n;
       return new Response(JSON.stringify({ sku, qty, cents: cents.toString() }), { status: cents > 0n ? 200 : 409, headers: { ...SEC, "Content-Type": "application/json" } });
