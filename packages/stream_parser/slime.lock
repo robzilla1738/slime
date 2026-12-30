@@ -8,8 +8,8 @@ type_projection_version = 1
 [[package]]
 name = "json"
 version = "0.3.0"
-source = "sha256:47a6670ebed88516fa5b6e45f9070332434d2a97b6f6ba581e3e553e95a30b2f"
-sha256 = "47a6670ebed88516fa5b6e45f9070332434d2a97b6f6ba581e3e553e95a30b2f"
+source = "sha256:f0c32f371d1f3723b66e3a4e31c7ef23d5b8aff26b895c65657456e99e92a8fa"
+sha256 = "f0c32f371d1f3723b66e3a4e31c7ef23d5b8aff26b895c65657456e99e92a8fa"
 dependencies = []
 origin = "path"
 
