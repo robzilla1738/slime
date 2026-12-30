@@ -166,7 +166,7 @@ and macOS still run them instrumented.
 
 ### Windows failure ledger
 
-Every Windows test that failed in any pre-merge probe is recorded below with
+Every Windows test or job failure observed in any pre-merge probe or qualification attempt is recorded below with
 its cause and fixing commit. Intermediate probes are diagnostic; the final
 full probe above is the pre-merge control. The `dllimport` attempt
 `ecea37c6` was a regression on static CRT and was reverted by `95f332db`;
@@ -215,6 +215,7 @@ the size check remains a real trap-reporting growth check.
 | `deadlock_report_names_every_parked_task` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `decodes_20_real_world_json_replies_across_all_backends` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `default_deny_and_single_host_grant_parity_across_all_three_backends` | Windows accepted test streams inherited nonblocking mode | 3e4a5e14 |
+| `desktop-package (Windows GNU cross-compile)` | win32-compat headers staged for MinGW conflicted with MinGW CRT declarations | a4d6b31e |
 | `diagnostics_for_utf8_mut_addr_plus_length_and_alias_are_accurate` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `differential_arithmetic_and_traps_vm_native_wasm` | dllimport _write regression crashed static-CRT native trap tests | 95f332db |
 | `differential_fibonacci_and_size_under_15kb` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
@@ -503,6 +504,24 @@ the new regression test (1/1, 0.02 s). A focused local rerun on `71280ba1` also 
 Clippy clean, and `r19*.test.mjs` 10/10. Targeted Windows run
 [52647518406](https://github.com/robzilla1738/slime/actions/runs/52647518406) on `7bcb07a3`
 (merge of `71280ba1`) passed the new sync regression test 1/1 (0.03 s).
+
+Qualification attempt run [52648169536](https://github.com/robzilla1738/slime/actions/runs/52648169536)
+on accepted merge `279ba0ae` failed its `desktop-package` job (`162926568916`): the
+`x86_64-pc-windows-gnu` notes/dispatch cross-build staged `runtime/win32-compat/slime_win32.h`
+for MinGW, whose CRT declarations conflicted (`pid_t`, `mode_t`, `clock_gettime`, `nanosleep`).
+`a4d6b31e` limits the compat include and staging to MSVC targets (`_MSC_VER`), so MinGW uses
+its own headers. Locally with Homebrew MinGW GCC 16.2.0, `runtime/slime-rt-desktop/*.c`,
+`slime_cap_process.c`, `slime_cap_clock.c`, `slime_tasks.c` compile; `target/debug/slime build`
+produces valid PE executables for `apps/notes` and `apps/dispatch/desktop/linux` on
+`x86_64-pc-windows-gnu`; and `ticket24_cross_compile::cross_compile_all_available_targets`
+passes. R19 was reopened for this fix; the failed qualification attempt does not count.
+
+Qualification attempt run [52648169628](https://github.com/robzilla1738/slime/actions/runs/52648169628)
+(Linux performance comparison) still missed the inherited R18 frozen caps: dispatch.check_ms
+15.34 -> 24.48 ms (+59.6% > 2%), shop.check_ms 21.01 -> 37.335 ms (+77.7% > 2%),
+dispatch.release_build_ms +13.0%, shop.release_build_ms +13.0%; the 15% working guard also
+flagged candidate dispatch.release_build_ms (+15.6%/+19.3%), shop.release_build_ms
+(+16.5%/+16.8%) and shop.cache_bytes 98280 -> 114232 (+16.2%). The owner decision remains open.
 
 Remaining pre-merge facts and risks:
 
