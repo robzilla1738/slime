@@ -1337,6 +1337,99 @@ fn p07_round2_regressions_all_emitters() {
     let kt_nest_pkg = emit_kotlin_package(&kt_nested, &KotlinEmitOptions::default()).expect("kotlin nested struct");
     assert!(kt_nest_pkg.jni_c_src.contains("slime_jni_to_c_Inner"));
     assert!(kt_nest_pkg.jni_c_src.contains("slime_jni_from_c_Outer"));
+    assert!(kt_nest_pkg.jni_c_src.contains("DeleteLocalRef(env, ex)"));
+    assert!(kt_nest_pkg.jni_c_src.contains("JNI_TRUE : JNI_FALSE"));
+    assert!(kt_nest_pkg.jni_c_src.contains("JNI_FALSE ? 1u : 0u"));
+
+    let kt_str_mod = ExportModule {
+        name: "ktstr".to_owned(),
+        doc: None,
+        budget: BudgetDecl::default(),
+        c_name_spans: Default::default(),
+        structs: vec![],
+        enums: vec![],
+        handles: vec![],
+        functions: vec![AbiFunc {
+            name: "echo_len".to_owned(),
+            export_symbol: "ktstr_echo_len".to_owned(),
+            doc: None,
+            params: vec![AbiParam { name: "s".to_owned(), ty: AbiType::Str }],
+            ret: AbiType::I32,
+            no_alloc: true,
+        }],
+    };
+    let kt_str_pkg = emit_kotlin_package(&kt_str_mod, &KotlinEmitOptions::default()).expect("kotlin str");
+    assert!(kt_str_pkg.jni_c_src.contains("ExceptionCheck(env)"));
+    assert!(kt_str_pkg.jni_c_src.contains("if (_sarr_s && !_s_s && _sl_s > 0)"));
+
+    // Round 2 cpp_bind regressions: distinct scalars, strict view matching, overload/deleted/ptr/nontype/ns.
+    let r2_hpp = dir.0.join("r2_edge.hpp");
+    fs::write(
+        &r2_hpp,
+        r#"
+#pragma once
+#include <cstddef>
+#include <string_view>
+#include <vector>
+#if __cplusplus >= 202002L
+#include <span>
+#endif
+template <typename T> struct PtrBox { T v; PtrBox(T x) noexcept : v(x) {} };
+template struct PtrBox<int>;
+template struct PtrBox<int *>;
+template <typename T, int N> struct Arr { T data[N]; int size() const noexcept { return N; } };
+template struct Arr<int, 3>;
+namespace ns {
+struct Widget {
+    int x;
+    Widget(int v) noexcept : x(v) {}
+    int pick(int a) const noexcept { return x + a; }
+    int pick(int a, int b) const noexcept { return x + a + b; }
+    int gone(int a) = delete;
+};
+inline int helper(int v) noexcept { return v + 1; }
+}
+inline size_t vec_sv(const std::vector<std::string_view> &xs) noexcept { return xs.size(); }
+inline int sv_ptr(std::string_view *p) noexcept { return p ? (int)p->size() : -1; }
+inline int sv_mut(std::string_view &r) noexcept { return (int)r.size(); }
+inline long long vec_ll(const std::vector<long long> &xs) noexcept { return xs.empty() ? 0 : xs[0]; }
+#if __cplusplus >= 202002L
+inline size_t span_char(std::span<const char> s) noexcept { return s.size(); }
+inline long long span_ll(std::span<const long long> s) noexcept { return s.empty() ? 0 : s[0]; }
+inline int span_fix(std::span<const int, 4> s) noexcept { return s[0]; }
+inline int span_ptr(std::span<int> *p) noexcept { return p ? (int)p->size() : -1; }
+#endif
+"#,
+    )
+    .expect("write r2_edge.hpp");
+    let mut r2_opts = CppBindOptions::new(&r2_hpp, "r2_edge");
+    r2_opts.std = "c++20".to_owned();
+    let r2_bound = bind_cpp_header(&r2_opts).expect("bind r2_edge.hpp");
+    assert!(r2_bound.c_shim_cpp.contains("slime_r2_edge_PtrBox_int_new"));
+    assert!(r2_bound.c_shim_cpp.contains("slime_r2_edge_PtrBox_int_ptr_new"));
+    assert!(r2_bound.c_shim_cpp.contains("Arr<int, 3>"));
+    assert!(r2_bound.c_shim_cpp.contains("slime_r2_edge_ns_Widget_pick("));
+    assert!(r2_bound.c_shim_cpp.contains("slime_r2_edge_ns_Widget_pick_1("));
+    assert!(!r2_bound.c_shim_cpp.contains("Widget_gone"));
+    assert!(r2_bound.c_shim_cpp.contains("ns::helper("));
+    assert!(r2_bound.c_shim_cpp.contains("const char *arg0_ptr"));
+    assert!(r2_bound.c_shim_cpp.contains("const long long *arg0_ptr"));
+    assert!(r2_bound.c_shim_cpp.contains("std::span<const int32_t, 4>(arg0_ptr, 4u)"));
+    assert!(!slime_interop::is_zero_copy_cpp_container("const std::vector<int> &"));
+    assert!(!slime_interop::is_zero_copy_cpp_container("const std::vector<int> *"));
+    assert!(!slime_interop::is_zero_copy_cpp_container("const std::vector<std::string_view> &"));
+    assert!(!slime_interop::is_zero_copy_cpp_container("std::string_view *"));
+    let r2_cpp = dir.0.join("r2_edge_shim.cpp");
+    fs::write(&r2_cpp, &r2_bound.c_shim_cpp).expect("write r2_edge_shim.cpp");
+    let rt_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/slime-rt-abi");
+    run_cmd(
+        Command::new("clang++")
+            .args(["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
+            .arg(format!("-I{}", dir.0.display()))
+            .arg(format!("-I{}", rt_dir.display()))
+            .arg(&r2_cpp),
+        "compile r2_edge_shim.cpp c++20",
+    );
     let cs_pkg = emit_csharp_package(
         &core_module(),
         &CSharpEmitOptions { version: "1.0.0<beta>&1".to_owned(), ..CSharpEmitOptions::default() },
@@ -1556,7 +1649,9 @@ inline void free_bump(int &val) noexcept { val += 7; }
             && calc_bound.c_shim_cpp.contains("slime_calc_cpp_Calc_new")
             && calc_bound.c_shim_cpp.contains("slime_calc_cpp_Box_int_new")
             && calc_bound.c_shim_cpp.contains("slime_calc_cpp_Box_double_new")
-            && calc_bound.c_shim_cpp.contains("std::vector<int32_t>(arg0_ptr, arg0_ptr + arg0_len)"),
+            && calc_bound.c_shim_cpp.contains("slime_cpp_vec_from_slice<int32_t>(arg0_ptr, arg0_len)")
+            && calc_bound.c_shim_cpp.contains("if (!self) return SLIME_ABI_ERR_NULL_PTR;")
+            && calc_bound.c_shim_cpp.contains("if (!arg0) return SLIME_ABI_ERR_NULL_PTR;"),
         "unexpected c_shim_cpp:\n{}",
         calc_bound.c_shim_cpp
     );

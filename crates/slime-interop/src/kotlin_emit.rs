@@ -373,7 +373,10 @@ pub fn emit_kotlin_package(
     jni_c.push_str(
         "static void slime_jni_throw_iae(JNIEnv *env, const char *msg) {\n\
          \x20   jclass ex = (*env)->FindClass(env, \"java/lang/IllegalArgumentException\");\n\
-         \x20   if (ex) (*env)->ThrowNew(env, ex, msg);\n\
+         \x20   if (ex) {\n\
+         \x20       (*env)->ThrowNew(env, ex, msg);\n\
+         \x20       (*env)->DeleteLocalRef(env, ex);\n\
+         \x20   }\n\
          }\n\n",
     );
     if needs_utf8 {
@@ -381,11 +384,18 @@ pub fn emit_kotlin_package(
             "static jbyteArray slime_jni_utf8_bytes(JNIEnv *env, jstring s) {\n\
              \x20   if (!s) return NULL;\n\
              \x20   jclass sc = (*env)->FindClass(env, \"java/lang/String\");\n\
+             \x20   if (!sc) return NULL;\n\
              \x20   jmethodID mid = (*env)->GetMethodID(env, sc, \"getBytes\", \"(Ljava/lang/String;)[B\");\n\
+             \x20   if (!mid) { (*env)->DeleteLocalRef(env, sc); return NULL; }\n\
              \x20   jstring cs = (*env)->NewStringUTF(env, \"UTF-8\");\n\
+             \x20   if (!cs) { (*env)->DeleteLocalRef(env, sc); return NULL; }\n\
              \x20   jbyteArray arr = (jbyteArray)(*env)->CallObjectMethod(env, s, mid, cs);\n\
              \x20   (*env)->DeleteLocalRef(env, cs);\n\
              \x20   (*env)->DeleteLocalRef(env, sc);\n\
+             \x20   if ((*env)->ExceptionCheck(env)) {\n\
+             \x20       if (arr) (*env)->DeleteLocalRef(env, arr);\n\
+             \x20       return NULL;\n\
+             \x20   }\n\
              \x20   return arr;\n\
              }\n\n",
         );
@@ -427,7 +437,11 @@ pub fn emit_kotlin_package(
                     _ => {
                         let getter = jni_field_getter(&f.ty);
                         let c_ty = c_scalar_cast(&f.ty);
-                        let _ = writeln!(jni_c, "        out->{} = ({c_ty})(*env)->{getter}(env, obj, fid);", f.name);
+                        if matches!(f.ty, AbiType::Bool) {
+                            let _ = writeln!(jni_c, "        out->{} = (uint8_t)((*env)->{getter}(env, obj, fid) != JNI_FALSE ? 1u : 0u);", f.name);
+                        } else {
+                            let _ = writeln!(jni_c, "        out->{} = ({c_ty})(*env)->{getter}(env, obj, fid);", f.name);
+                        }
                     }
                 }
                 jni_c.push_str("    }\n");
@@ -459,7 +473,12 @@ pub fn emit_kotlin_package(
                     _ => {
                         let setter = jni_field_setter(&f.ty);
                         let j_ty = jni_c_type(&f.ty);
-                        let _ = writeln!(jni_c, "        (*env)->{setter}(env, obj, fid, ({j_ty})val.{});", f.name);
+                        let val_expr = if matches!(f.ty, AbiType::Bool) {
+                            format!("(jboolean)(val.{} ? JNI_TRUE : JNI_FALSE)", f.name)
+                        } else {
+                            format!("({j_ty})val.{}", f.name)
+                        };
+                        let _ = writeln!(jni_c, "        (*env)->{setter}(env, obj, fid, {val_expr});");
                     }
                 }
                 jni_c.push_str("    }\n");
@@ -521,9 +540,25 @@ pub fn emit_kotlin_package(
                 }
                 AbiType::Str => {
                     let _ = writeln!(jni_c, "    jbyteArray _sarr_{} = slime_jni_utf8_bytes(env, {name});", p.name, name = p.name);
+                    let _ = writeln!(jni_c, "    if (!_sarr_{} && (*env)->ExceptionCheck(env)) {{", p.name);
+                    for name in &str_cleanups {
+                        let _ = writeln!(jni_c, "        if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
+                        let _ = writeln!(jni_c, "        if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
+                    }
+                    let _ = writeln!(jni_c, "        return{default_ret};");
+                    jni_c.push_str("    }\n");
                     let _ = writeln!(jni_c, "    jsize _sl_{} = _sarr_{} ? (*env)->GetArrayLength(env, _sarr_{}) : 0;", p.name, p.name, p.name);
                     let _ = writeln!(jni_c, "    jbyte *_s_{} = _sarr_{} ? (*env)->GetByteArrayElements(env, _sarr_{}, NULL) : NULL;", p.name, p.name, p.name);
-                    call_args.push(format!("(SlimeStr){{ (const char *)_s_{}, (size_t)_sl_{} }}", p.name, p.name));
+                    let _ = writeln!(jni_c, "    if (_sarr_{} && !_s_{} && _sl_{} > 0) {{", p.name, p.name, p.name);
+                    let _ = writeln!(jni_c, "        (*env)->DeleteLocalRef(env, _sarr_{});", p.name);
+                    for name in &str_cleanups {
+                        let _ = writeln!(jni_c, "        if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
+                        let _ = writeln!(jni_c, "        if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
+                    }
+                    let _ = writeln!(jni_c, "        return{default_ret};");
+                    jni_c.push_str("    }\n");
+                    let _ = writeln!(jni_c, "    size_t _slen_{} = _s_{} ? (size_t)_sl_{} : 0u;", p.name, p.name, p.name);
+                    call_args.push(format!("(SlimeStr){{ (const char *)_s_{}, _slen_{} }}", p.name, p.name));
                     str_cleanups.push(p.name.clone());
                 }
                 _ => call_args.push(p.name.clone()),
