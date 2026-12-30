@@ -182,8 +182,10 @@ fn push_seed_prefix(mut buf: Vec<u8>, mode: u64) {
         buf.push(82u8); buf.push(73u8); buf.push(70u8); buf.push(70u8)
         buf.push(36u8); buf.push(0u8); buf.push(0u8); buf.push(0u8)
         buf.push(65u8); buf.push(86u8); buf.push(73u8); buf.push(32u8)
-    } else {
+    } else if mode == 12u64 {
         buf.push(60u8); buf.push(115u8); buf.push(118u8); buf.push(103u8); buf.push(32u8)
+    } else {
+        buf.push(0xffu8); buf.push(0xd8u8); buf.push(0xffu8); buf.push(0xc2u8)
     }
 }
 
@@ -201,7 +203,7 @@ fn run_fuzz(iters: u64, seed_in: u64) -> i32 uses { Console } {
     let mut ok_count = 0u64
     while i < iters {
         let len = (xorshift64(mut state) % 96u64).to_usize()
-        let mode = xorshift64(mut state) % 13u64
+        let mode = xorshift64(mut state) % 14u64
         let use_seed = (xorshift64(mut state) & 1u64) == 0u64
         let mut buf: Vec<u8> = Vec.with_capacity(len + 16usize)
         if use_seed {
@@ -237,10 +239,12 @@ fn run_fuzz(iters: u64, seed_in: u64) -> i32 uses { Console } {
             if let Ok(_) = probe_webm(sl, lim) { ok_count += 1u64 }
         } else if mode == 11u64 {
             if let Ok(_) = probe_avi(sl, lim) { ok_count += 1u64 }
-        } else {
+        } else if mode == 12u64 {
             if let Ok(s) = String.from_utf8(buf) {
                 if let Ok(_) = render_svg(s.as_str(), lim) { ok_count += 1u64 }
             }
+        } else {
+            if let Ok(_) = decode_jpeg(sl, lim) { ok_count += 1u64 }
         }
         i += 1u64
     }

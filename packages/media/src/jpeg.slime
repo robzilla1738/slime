@@ -1,8 +1,9 @@
-//! Baseline sequential (`SOF0`) and extended sequential (`SOF1`) JPEG decoder
-//! (ISO/IEC 10918-1). Supports 8-bit and 16-bit DQT, DHT, DRI/RST0-7 restart
-//! markers, byte stuffing, grayscale/YCbCr/RGB, arbitrary chroma subsampling
-//! (1x1, 2x1, 1x2, 2x2, up to 4x4), exact separable 8x8 IDCT, and strict
-//! dimension, component, MCU, and memory bounds.
+//! Baseline sequential (`SOF0`), extended sequential (`SOF1`), and progressive
+//! (`SOF2`) JPEG decoder (ISO/IEC 10918-1). Supports 8-bit and 16-bit DQT, DHT
+//! with 8-bit fast lookup tables, DRI/RST0-7 restart markers, byte stuffing,
+//! spectral selection, successive approximation, grayscale/YCbCr/Adobe RGB/CMYK,
+//! arbitrary chroma subsampling (up to 4x4), fast separable AAN 8x8 IDCT, and
+//! strict dimension, component, MCU, and memory bounds.
 
 use super.common.{
     MediaError, MediaLimits, ImageRgba, media_err,
@@ -31,9 +32,11 @@ struct JpegComp {
     dc_pred: i32,
 }
 
+/// Fast 8-bit MSB-first lookup entry: `(len << 8) | sym` (`0` = miss / len > 8).
 @copy
 struct HuffTable {
     valid: bool,
+    fast: [u32; 256],
     min_code: [i32; 17],
     max_code: [i32; 17],
     val_ptr: [usize; 17],
@@ -44,6 +47,7 @@ struct HuffTable {
 fn empty_huff() -> HuffTable {
     HuffTable {
         valid: false,
+        fast: [0u32; 256],
         min_code: [0i32; 17],
         max_code: [-1i32; 17],
         val_ptr: [0usize; 17],
@@ -62,9 +66,10 @@ fn empty_dqt() -> DqtTable {
     DqtTable { valid: false, vals: [0i32; 64] }
 }
 
+@copy
 struct JpegBitReader {
-    data: Vec<u8>,
     pos: usize,
+    end: usize,
     buf: u32,
     bits: u32,
     eof_hit: bool,
@@ -72,16 +77,10 @@ struct JpegBitReader {
 }
 
 impl JpegBitReader {
-    fn from_slice(src: [u8], start: usize) -> JpegBitReader {
-        let mut v: Vec<u8> = Vec.with_capacity(src.len())
-        let mut i = 0usize
-        while i < src.len() {
-            v.push(src[i])
-            i += 1usize
-        }
+    fn from_bounds(start: usize, end: usize) -> JpegBitReader {
         JpegBitReader {
-            data: v,
             pos: start,
+            end: end,
             buf: 0u32,
             bits: 0u32,
             eof_hit: false,
@@ -89,15 +88,15 @@ impl JpegBitReader {
         }
     }
 
-    fn fetch_byte(mut self) -> Result<u8, MediaError> {
+    fn fetch_byte(mut self, data: [u8]) -> Result<u8, MediaError> {
         if self.pending_marker != 0u8 || self.eof_hit {
             return Ok(0u8)
         }
-        if self.pos >= self.data.len() {
+        if self.pos >= self.end {
             self.eof_hit = true
             return Ok(0u8)
         }
-        let b = self.data[self.pos]
+        let b = data[self.pos]
         self.pos += 1usize
         if b != 0xffu8 {
             return Ok(b)
@@ -105,85 +104,135 @@ impl JpegBitReader {
         // Skip fill 0xFF bytes per ISO 10918-1 B.1.1.2.
         let mut next = 0xffu8
         while next == 0xffu8 {
-            if self.pos >= self.data.len() {
+            if self.pos >= self.end {
                 self.eof_hit = true
                 return Ok(0u8)
             }
-            next = self.data[self.pos]
+            next = data[self.pos]
             self.pos += 1usize
         }
         if next == 0x00u8 {
             return Ok(0xffu8)
         }
-        // Marker encountered inside entropy stream (e.g., RST0..7 or EOI).
         self.pending_marker = next
         Ok(0u8)
     }
 
-    fn ensure_bits(mut self, need: u32) -> Result<(), MediaError> {
+    fn refill_fast(mut self, data: [u8]) {
+        while self.bits <= 24u32 && self.pending_marker == 0u8 && !self.eof_hit && self.pos < self.end {
+            let b = data[self.pos]
+            if b != 0xffu8 {
+                self.buf = (self.buf << 8u32) | b.to_u32()
+                self.pos += 1usize
+                self.bits += 8u32
+            } else if self.pos + 1usize < self.end && data[self.pos + 1usize] == 0x00u8 {
+                self.buf = (self.buf << 8u32) | 0xffu32
+                self.pos += 2usize
+                self.bits += 8u32
+            } else {
+                break
+            }
+        }
+    }
+
+    fn ensure_bits(mut self, data: [u8], need: u32) -> Result<(), MediaError> {
         while self.bits < need {
-            let b = self.fetch_byte()?
+            let b = self.fetch_byte(data)?
             self.buf = (self.buf << 8u32) | b.to_u32()
             self.bits += 8u32
         }
         Ok(())
     }
 
-    fn read_bit(mut self) -> Result<u32, MediaError> {
-        self.ensure_bits(1u32)?
+    fn read_bit(mut self, data: [u8]) -> Result<u32, MediaError> {
+        if self.bits == 0u32 {
+            self.refill_fast(data)
+            if self.bits == 0u32 {
+                self.ensure_bits(data, 1u32)?
+            }
+        }
         self.bits -= 1u32
         Ok((self.buf >> self.bits) & 1u32)
     }
 
-    fn read_bits(mut self, count: u32) -> Result<u32, MediaError> {
+    fn read_bits(mut self, data: [u8], count: u32) -> Result<u32, MediaError> {
         if count == 0u32 {
             return Ok(0u32)
         }
         if count > 16u32 {
             return Err(media_err(.InvalidData, self.pos, 500u32))
         }
-        self.ensure_bits(count)?
+        if self.bits < count {
+            self.refill_fast(data)
+            if self.bits < count {
+                self.ensure_bits(data, count)?
+            }
+        }
         self.bits -= count
         let mask = (1u32 << count) - 1u32
         Ok((self.buf >> self.bits) & mask)
     }
 
-    fn align_and_consume_rst(mut self, expected_rst: u8) -> Result<(), MediaError> {
+    fn next_marker(mut self, data: [u8]) -> Result<(u8, usize), MediaError> {
+        if self.eof_hit {
+            return Err(media_err(.Truncated, self.pos, 579u32))
+        }
+        let mut m = self.pending_marker
+        let mut p = self.pos
+        if m == 0u8 {
+            while p < self.end && data[p] != 0xffu8 {
+                p += 1usize
+            }
+            while p < self.end && data[p] == 0xffu8 {
+                p += 1usize
+            }
+            if p >= self.end {
+                return Err(media_err(.Truncated, p, 580u32))
+            }
+            m = data[p]
+            p += 1usize
+            if m == 0x00u8 {
+                return Err(media_err(.InvalidData, p - 1usize, 581u32))
+            }
+        }
         self.buf = 0u32
         self.bits = 0u32
-        if self.pending_marker == 0u8 {
-            // Advance past padding/fill bytes to find marker.
-            while self.pos < self.data.len() && self.data[self.pos] != 0xffu8 {
-                self.pos += 1usize
-            }
-            while self.pos < self.data.len() && self.data[self.pos] == 0xffu8 {
-                self.pos += 1usize
-            }
-            if self.pos < self.data.len() {
-                let m = self.data[self.pos]
-                self.pos += 1usize
-                if m != 0x00u8 {
-                    self.pending_marker = m
-                }
-            }
-        }
+        self.pending_marker = 0u8
+        self.pos = p
+        Ok((m, p))
+    }
+
+    fn align_and_consume_rst(mut self, data: [u8], expected_rst: u8) -> Result<(), MediaError> {
+        let (m, _p) = self.next_marker(data)?
         let want = 0xd0u8 + (expected_rst & 7u8)
-        if self.pending_marker != want {
+        if m != want {
             return Err(media_err(.InvalidData, self.pos, 501u32))
         }
-        self.pending_marker = 0u8
         Ok(())
     }
 }
 
-fn decode_jpeg_huff(mut br: JpegBitReader, tbl: HuffTable) -> Result<u8, MediaError> {
-    if !tbl.valid {
-        return Err(media_err(.InvalidHeader, br.pos, 502u32))
+fn receive_extend(mut br: JpegBitReader, data: [u8], nbits: u32) -> Result<i32, MediaError> {
+    if nbits == 0u32 {
+        return Ok(0i32)
     }
+    if nbits > 15u32 {
+        return Err(media_err(.InvalidData, br.pos, 505u32))
+    }
+    let raw = br.read_bits(data, nbits)?.to_i32()
+    let half = 1i32 << (nbits - 1u32)
+    if raw < half {
+        Ok(raw - ((1i32 << nbits) - 1i32))
+    } else {
+        Ok(raw)
+    }
+}
+
+fn decode_huff_slow(mut br: JpegBitReader, data: [u8], tbl: HuffTable) -> Result<u8, MediaError> {
     let mut code = 0i32
     let mut len = 1usize
     while len <= 16usize {
-        code = (code << 1u32) | br.read_bit()?.to_i32()
+        code = (code << 1u32) | br.read_bit(data)?.to_i32()
         let max_c = tbl.max_code[len]
         if max_c >= 0i32 && code <= max_c {
             let idx = tbl.val_ptr[len] + (code - tbl.min_code[len]).to_usize()
@@ -197,24 +246,8 @@ fn decode_jpeg_huff(mut br: JpegBitReader, tbl: HuffTable) -> Result<u8, MediaEr
     Err(media_err(.InvalidData, br.pos, 504u32))
 }
 
-fn receive_extend(mut br: JpegBitReader, nbits: u32) -> Result<i32, MediaError> {
-    if nbits == 0u32 {
-        return Ok(0i32)
-    }
-    if nbits > 15u32 {
-        return Err(media_err(.InvalidData, br.pos, 505u32))
-    }
-    let raw = br.read_bits(nbits)?.to_i32()
-    let half = 1i32 << (nbits - 1u32)
-    if raw < half {
-        Ok(raw - ((1i32 << nbits) - 1i32))
-    } else {
-        Ok(raw)
-    }
-}
-
-fn zigzag_index(k: usize) -> usize {
-    let zz: [usize; 64] = [
+fn zigzag_table() -> [usize; 64] {
+    [
          0usize,  1usize,  8usize, 16usize,  9usize,  2usize,  3usize, 10usize,
         17usize, 24usize, 32usize, 25usize, 18usize, 11usize,  4usize,  5usize,
         12usize, 19usize, 26usize, 33usize, 40usize, 48usize, 41usize, 34usize,
@@ -224,84 +257,163 @@ fn zigzag_index(k: usize) -> usize {
         58usize, 59usize, 52usize, 45usize, 38usize, 31usize, 39usize, 46usize,
         53usize, 60usize, 61usize, 54usize, 47usize, 55usize, 62usize, 63usize,
     ]
-    zz[k]
 }
 
-fn make_idct_cos_table() -> [f32; 64] {
-    let mut cos_tbl: [f32; 64] = [0.0f32; 64]
-    let mut x = 0usize
-    while x < 8usize {
-        let mut u = 0usize
-        while u < 8usize {
-            let angle = (2usize * x + 1usize).to_f32() * u.to_f32() * 3.141592653589793f32 / 16.0f32
-            let cu = if u == 0usize { 0.7071067811865475f32 } else { 1.0f32 }
-            cos_tbl[x * 8usize + u] = cu * cos(angle) * 0.5f32
-            u += 1usize
+fn build_scaled_dqt(qt: DqtTable) -> [f32; 64] {
+    let aan: [f32; 8] = [
+        1.0f32, 1.387039845f32, 1.306562965f32, 1.175875602f32,
+        1.0f32, 0.785694958f32, 0.541196100f32, 0.275899379f32,
+    ]
+    let mut out: [f32; 64] = [0.0f32; 64]
+    let mut r = 0usize
+    while r < 8usize {
+        let mut c = 0usize
+        while c < 8usize {
+            let idx = r * 8usize + c
+            out[idx] = qt.vals[idx].to_f32() * aan[r] * aan[c] * 0.125f32
+            c += 1usize
         }
-        x += 1usize
-    }
-    cos_tbl
-}
-
-fn idct_8x8_fast(block: [i32; 64], cos_tbl: [f32; 64]) -> [u8; 64] {
-    let mut tmp: [f32; 64] = [0.0f32; 64]
-    // 1D IDCT along rows (skip zero AC coefficients)
-    let mut y = 0usize
-    while y < 8usize {
-        let r0 = block[y * 8usize].to_f32()
-        let r1 = block[y * 8usize + 1usize].to_f32()
-        let r2 = block[y * 8usize + 2usize].to_f32()
-        let r3 = block[y * 8usize + 3usize].to_f32()
-        let r4 = block[y * 8usize + 4usize].to_f32()
-        let r5 = block[y * 8usize + 5usize].to_f32()
-        let r6 = block[y * 8usize + 6usize].to_f32()
-        let r7 = block[y * 8usize + 7usize].to_f32()
-        if r1 == 0.0f32 && r2 == 0.0f32 && r3 == 0.0f32 && r4 == 0.0f32 && r5 == 0.0f32 && r6 == 0.0f32 && r7 == 0.0f32 {
-            let dc = r0 * 0.35355339f32
-            tmp[y * 8usize] = dc; tmp[y * 8usize + 1usize] = dc
-            tmp[y * 8usize + 2usize] = dc; tmp[y * 8usize + 3usize] = dc
-            tmp[y * 8usize + 4usize] = dc; tmp[y * 8usize + 5usize] = dc
-            tmp[y * 8usize + 6usize] = dc; tmp[y * 8usize + 7usize] = dc
-        } else {
-            let mut x = 0usize
-            while x < 8usize {
-                let c = x * 8usize
-                tmp[y * 8usize + x] =
-                    r0 * cos_tbl[c] +
-                    r1 * cos_tbl[c + 1usize] +
-                    r2 * cos_tbl[c + 2usize] +
-                    r3 * cos_tbl[c + 3usize] +
-                    r4 * cos_tbl[c + 4usize] +
-                    r5 * cos_tbl[c + 5usize] +
-                    r6 * cos_tbl[c + 6usize] +
-                    r7 * cos_tbl[c + 7usize]
-                x += 1usize
-            }
-        }
-        y += 1usize
-    }
-    let mut out: [u8; 64] = [0u8; 64]
-    let mut x = 0usize
-    while x < 8usize {
-        let t0 = tmp[x]; let t1 = tmp[8usize + x]; let t2 = tmp[16usize + x]; let t3 = tmp[24usize + x]
-        let t4 = tmp[32usize + x]; let t5 = tmp[40usize + x]; let t6 = tmp[48usize + x]; let t7 = tmp[56usize + x]
-        y = 0usize
-        while y < 8usize {
-            let c = y * 8usize
-            let sum = t0 * cos_tbl[c] + t1 * cos_tbl[c + 1usize] + t2 * cos_tbl[c + 2usize] + t3 * cos_tbl[c + 3usize] +
-                t4 * cos_tbl[c + 4usize] + t5 * cos_tbl[c + 5usize] + t6 * cos_tbl[c + 6usize] + t7 * cos_tbl[c + 7usize]
-            let val = (sum + 128.0f32).round().trunc_i32()
-            let cl = if val < 0i32 { 0i32 } else if val > 255i32 { 255i32 } else { val }
-            out[y * 8usize + x] = cl.to_u8()
-            y += 1usize
-        }
-        x += 1usize
+        r += 1usize
     }
     out
 }
 
 fn clamp_u8_i32(v: i32) -> u8 {
     if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
+}
+
+fn clamp_u8_f32(v: f32) -> u8 {
+    if !(v > 0.0f32) {
+        return 0u8
+    }
+    if v >= 255.0f32 {
+        return 255u8
+    }
+    (v + 0.5f32).trunc_i32().to_u8()
+}
+
+/// Fast separable AAN 8x8 IDCT writing directly into `plane` with DC-only & zero-row shortcuts.
+fn idct_8x8_aan_write(
+    coeffs: [i32; 64],
+    sqt: [f32; 64],
+    mut plane: Vec<u8>,
+    base_x: usize,
+    base_y: usize,
+    cw: usize,
+) {
+    let mut ws: [f32; 64] = [0.0f32; 64]
+    let mut any_non_dc_row = false
+    let mut r = 0usize
+    while r < 8usize {
+        let b = r * 8usize
+        let c1 = coeffs[b + 1usize]
+        let c2 = coeffs[b + 2usize]
+        let c3 = coeffs[b + 3usize]
+        let c4 = coeffs[b + 4usize]
+        let c5 = coeffs[b + 5usize]
+        let c6 = coeffs[b + 6usize]
+        let c7 = coeffs[b + 7usize]
+        let c0 = coeffs[b]
+        if c1 == 0i32 && c2 == 0i32 && c3 == 0i32 && c4 == 0i32 && c5 == 0i32 && c6 == 0i32 && c7 == 0i32 {
+            let dc = c0.to_f32() * sqt[b]
+            ws[b] = dc; ws[b + 1usize] = dc; ws[b + 2usize] = dc; ws[b + 3usize] = dc
+            ws[b + 4usize] = dc; ws[b + 5usize] = dc; ws[b + 6usize] = dc; ws[b + 7usize] = dc
+            if r > 0usize && c0 != 0i32 { any_non_dc_row = true }
+        } else {
+            if r > 0usize { any_non_dc_row = true }
+            let s0 = c0.to_f32() * sqt[b]
+            let s1 = c1.to_f32() * sqt[b + 1usize]
+            let s2 = c2.to_f32() * sqt[b + 2usize]
+            let s3 = c3.to_f32() * sqt[b + 3usize]
+            let s4 = c4.to_f32() * sqt[b + 4usize]
+            let s5 = c5.to_f32() * sqt[b + 5usize]
+            let s6 = c6.to_f32() * sqt[b + 6usize]
+            let s7 = c7.to_f32() * sqt[b + 7usize]
+            let t10 = s0 + s4
+            let t11 = s0 - s4
+            let t13 = s2 + s6
+            let t12 = (s2 - s6) * 1.414213562f32 - t13
+            let t0 = t10 + t13
+            let t3 = t10 - t13
+            let t1 = t11 + t12
+            let t2 = t11 - t12
+            let z13 = s5 + s3
+            let z10 = s5 - s3
+            let z11 = s1 + s7
+            let z12 = s1 - s7
+            let t7 = z11 + z13
+            let ot11 = (z11 - z13) * 1.414213562f32
+            let z5 = (z10 + z12) * 1.847759065f32
+            let ot10 = z5 - z12 * 1.082392200f32
+            let ot12 = z10 * -2.613125930f32 + z5
+            let t6 = ot12 - t7
+            let t5 = ot11 - t6
+            let t4 = ot10 - t5
+            ws[b] = t0 + t7
+            ws[b + 7usize] = t0 - t7
+            ws[b + 1usize] = t1 + t6
+            ws[b + 6usize] = t1 - t6
+            ws[b + 2usize] = t2 + t5
+            ws[b + 5usize] = t2 - t5
+            ws[b + 3usize] = t3 + t4
+            ws[b + 4usize] = t3 - t4
+        }
+        r += 1usize
+    }
+    if !any_non_dc_row {
+        let mut x = 0usize
+        while x < 8usize {
+            let v = clamp_u8_f32(ws[x] + 128.0f32)
+            let mut y = 0usize
+            while y < 8usize {
+                plane[(base_y + y) * cw + base_x + x] = v
+                y += 1usize
+            }
+            x += 1usize
+        }
+        return
+    }
+    let mut x = 0usize
+    while x < 8usize {
+        let s0 = ws[x]
+        let s1 = ws[8usize + x]
+        let s2 = ws[16usize + x]
+        let s3 = ws[24usize + x]
+        let s4 = ws[32usize + x]
+        let s5 = ws[40usize + x]
+        let s6 = ws[48usize + x]
+        let s7 = ws[56usize + x]
+        let t10 = s0 + s4
+        let t11 = s0 - s4
+        let t13 = s2 + s6
+        let t12 = (s2 - s6) * 1.414213562f32 - t13
+        let t0 = t10 + t13
+        let t3 = t10 - t13
+        let t1 = t11 + t12
+        let t2 = t11 - t12
+        let z13 = s5 + s3
+        let z10 = s5 - s3
+        let z11 = s1 + s7
+        let z12 = s1 - s7
+        let t7 = z11 + z13
+        let ot11 = (z11 - z13) * 1.414213562f32
+        let z5 = (z10 + z12) * 1.847759065f32
+        let ot10 = z5 - z12 * 1.082392200f32
+        let ot12 = z10 * -2.613125930f32 + z5
+        let t6 = ot12 - t7
+        let t5 = ot11 - t6
+        let t4 = ot10 - t5
+        let col = base_x + x
+        plane[base_y * cw + col] = clamp_u8_f32(t0 + t7 + 128.0f32)
+        plane[(base_y + 7usize) * cw + col] = clamp_u8_f32(t0 - t7 + 128.0f32)
+        plane[(base_y + 1usize) * cw + col] = clamp_u8_f32(t1 + t6 + 128.0f32)
+        plane[(base_y + 6usize) * cw + col] = clamp_u8_f32(t1 - t6 + 128.0f32)
+        plane[(base_y + 2usize) * cw + col] = clamp_u8_f32(t2 + t5 + 128.0f32)
+        plane[(base_y + 5usize) * cw + col] = clamp_u8_f32(t2 - t5 + 128.0f32)
+        plane[(base_y + 3usize) * cw + col] = clamp_u8_f32(t3 + t4 + 128.0f32)
+        plane[(base_y + 4usize) * cw + col] = clamp_u8_f32(t3 - t4 + 128.0f32)
+        x += 1usize
+    }
 }
 
 fn parse_dht(data: [u8], pos: usize, end: usize, mut dc: [HuffTable; 4], mut ac: [HuffTable; 4]) -> Result<(), MediaError> {
@@ -349,6 +461,30 @@ fn parse_dht(data: [u8], pos: usize, end: usize, mut dc: [HuffTable; 4], mut ac:
             tbl.vals[i] = data[p + i]
             i += 1usize
         }
+        // Populate MSB-first 8-bit fast decode table.
+        l = 1usize
+        while l <= 8usize {
+            let cnt = bits_len[l]
+            if cnt > 0usize {
+                let shift = (8usize - l).to_u32()
+                let base_c = tbl.min_code[l]
+                let vp = tbl.val_ptr[l]
+                let mut k = 0usize
+                while k < cnt {
+                    let c_cur = base_c + k.to_i32()
+                    let s_idx = (c_cur << shift).to_usize()
+                    let e_idx = ((c_cur + 1i32) << shift).to_usize()
+                    let entry = (l.to_u32() << 8u32) | tbl.vals[vp + k].to_u32()
+                    let mut fi = s_idx
+                    while fi < e_idx {
+                        tbl.fast[fi] = entry
+                        fi += 1usize
+                    }
+                    k += 1usize
+                }
+            }
+            l += 1usize
+        }
         tbl.val_count = total
         tbl.valid = true
         p += total
@@ -362,11 +498,9 @@ fn parse_dht(data: [u8], pos: usize, end: usize, mut dc: [HuffTable; 4], mut ac:
 }
 
 fn parse_dqt(data: [u8], pos: usize, end: usize, mut dqts: [DqtTable; 4]) -> Result<(), MediaError> {
+    let zz = zigzag_table()
     let mut p = pos
     while p < end {
-        if p >= end {
-            return Err(media_err(.Truncated, p, 520u32))
-        }
         let info = data[p]
         p += 1usize
         let pq = info.to_u32() >> 4u32
@@ -389,7 +523,7 @@ fn parse_dqt(data: [u8], pos: usize, end: usize, mut dqts: [DqtTable; 4]) -> Res
             if v == 0i32 {
                 return Err(media_err(.InvalidData, p, 523u32))
             }
-            tbl.vals[zigzag_index(k)] = v
+            tbl.vals[zz[k]] = v
             k += 1usize
         }
         tbl.valid = true
@@ -471,7 +605,491 @@ pub fn probe_jpeg(data: [u8], limits: MediaLimits) -> Result<JpegInfo, MediaErro
     Err(media_err(.Truncated, pos, 540u32))
 }
 
-/// Decodes a baseline (`SOF0`) or extended sequential (`SOF1`) JPEG image to RGBA8.
+fn alloc_zeroed_i32(len: usize) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec.with_capacity(len)
+    let mut i = 0usize
+    while i < len {
+        out.push(0i32)
+        i += 1usize
+    }
+    out
+}
+
+fn decode_progressive_scan(
+    data: [u8],
+    scan_start: usize,
+    nf: usize,
+    w: usize,
+    h: usize,
+    max_h: usize,
+    max_v: usize,
+    mcus_x: usize,
+    mcus_y: usize,
+    dri: usize,
+    mut comps: Vec<JpegComp>,
+    scan_comps: [usize; 4],
+    ns: usize,
+    ss: usize,
+    se: usize,
+    ah: u32,
+    al: u32,
+    dc_huff: [HuffTable; 4],
+    ac_huff: [HuffTable; 4],
+    mut coef_bufs: Vec<Vec<i32>>,
+) -> Result<(u8, usize), MediaError> {
+    let zz = zigzag_table()
+    let mut br = JpegBitReader.from_bounds(scan_start, data.len())
+    let mut eobrun = 0usize
+    let mut rst_num = 0u8
+    let mut block_or_mcu_idx = 0usize
+    let p1 = 1i32 << al
+    let m1 = 0i32.wrapping_sub(p1)
+    if ns == 1usize {
+        let c = scan_comps[0usize]
+        let hs = comps[c].h_samp.to_usize()
+        let vs = comps[c].v_samp.to_usize()
+        let bx_stride = mcus_x * hs
+        let comp_w = (w * hs + max_h - 1usize) / max_h
+        let comp_h = (h * vs + max_v - 1usize) / max_v
+        let scan_bx = (comp_w + 7usize) / 8usize
+        let scan_by = (comp_h + 7usize) / 8usize
+        let td = comps[c].td.to_usize()
+        let ta = comps[c].ta.to_usize()
+        comps[c].dc_pred = 0i32
+        let mut by = 0usize
+        while by < scan_by {
+            let mut bx = 0usize
+            while bx < scan_bx {
+                if dri > 0usize && block_or_mcu_idx > 0usize && (block_or_mcu_idx % dri) == 0usize {
+                    br.align_and_consume_rst(data, rst_num)?
+                    rst_num = (rst_num + 1u8) & 7u8
+                    comps[c].dc_pred = 0i32
+                    eobrun = 0usize
+                }
+                let base = (by * bx_stride + bx) * 64usize
+                if ss == 0usize {
+                    if ah == 0u32 {
+                        let mut dc_cat = 0u32
+                        let mut got = false
+                        if br.bits < 8u32 { br.refill_fast(data) }
+                        if br.bits > 0u32 {
+                            let peek = if br.bits >= 8u32 { (br.buf >> (br.bits - 8u32)) & 0xffu32 } else { (br.buf << (8u32 - br.bits)) & 0xffu32 }
+                            let entry = dc_huff[td].fast[peek.to_usize()]
+                            if entry != 0u32 {
+                                let elen = entry >> 8u32
+                                if br.bits >= elen {
+                                    br.bits -= elen
+                                    dc_cat = entry & 0xffu32
+                                    got = true
+                                }
+                            }
+                        }
+                        if !got { dc_cat = decode_huff_slow(mut br, data, dc_huff[td])?.to_u32() }
+                        if dc_cat > 11u32 {
+                            return Err(media_err(.InvalidData, br.pos, 582u32))
+                        }
+                        let diff = receive_extend(mut br, data, dc_cat)?
+                        comps[c].dc_pred = comps[c].dc_pred.wrapping_add(diff)
+                        coef_bufs[c][base] = comps[c].dc_pred.wrapping_mul(p1)
+                    } else {
+                        if br.read_bit(data)? != 0u32 {
+                            coef_bufs[c][base] = coef_bufs[c][base] | p1
+                        }
+                    }
+                } else if ah == 0u32 {
+                    if eobrun > 0usize {
+                        eobrun -= 1usize
+                    } else {
+                        let mut k = ss
+                        while k <= se {
+                            let mut sym = 0u32
+                            let mut got = false
+                            if br.bits < 8u32 { br.refill_fast(data) }
+                            if br.bits > 0u32 {
+                                let peek = if br.bits >= 8u32 { (br.buf >> (br.bits - 8u32)) & 0xffu32 } else { (br.buf << (8u32 - br.bits)) & 0xffu32 }
+                                let entry = ac_huff[ta].fast[peek.to_usize()]
+                                if entry != 0u32 {
+                                    let elen = entry >> 8u32
+                                    if br.bits >= elen {
+                                        br.bits -= elen
+                                        sym = entry & 0xffu32
+                                        got = true
+                                    }
+                                }
+                            }
+                            if !got { sym = decode_huff_slow(mut br, data, ac_huff[ta])?.to_u32() }
+                            let r = (sym >> 4u32).to_usize()
+                            let s = sym & 0x0fu32
+                            if s == 0u32 {
+                                if r < 15usize {
+                                    eobrun = 1usize << r.to_u32()
+                                    if r > 0usize {
+                                        eobrun += br.read_bits(data, r.to_u32())?.to_usize()
+                                    }
+                                    eobrun -= 1usize
+                                    break
+                                } else {
+                                    k += 16usize
+                                    if k > se + 1usize {
+                                        return Err(media_err(.InvalidData, br.pos, 584u32))
+                                    }
+                                }
+                            } else {
+                                if s > 10u32 {
+                                    return Err(media_err(.InvalidData, br.pos, 583u32))
+                                }
+                                k += r
+                                if k > se {
+                                    return Err(media_err(.InvalidData, br.pos, 584u32))
+                                }
+                                let val = receive_extend(mut br, data, s)?
+                                coef_bufs[c][base + zz[k]] = val.wrapping_mul(p1)
+                                k += 1usize
+                            }
+                        }
+                    }
+                } else {
+                    let mut k = ss
+                    if eobrun == 0usize {
+                        while k <= se {
+                            let mut sym = 0u32
+                            let mut got = false
+                            if br.bits < 8u32 { br.refill_fast(data) }
+                            if br.bits > 0u32 {
+                                let peek = if br.bits >= 8u32 { (br.buf >> (br.bits - 8u32)) & 0xffu32 } else { (br.buf << (8u32 - br.bits)) & 0xffu32 }
+                                let entry = ac_huff[ta].fast[peek.to_usize()]
+                                if entry != 0u32 {
+                                    let elen = entry >> 8u32
+                                    if br.bits >= elen {
+                                        br.bits -= elen
+                                        sym = entry & 0xffu32
+                                        got = true
+                                    }
+                                }
+                            }
+                            if !got { sym = decode_huff_slow(mut br, data, ac_huff[ta])?.to_u32() }
+                            let mut r = (sym >> 4u32).to_usize()
+                            let s = sym & 0x0fu32
+                            let is_zrl = s == 0u32 && r == 15usize
+                            let mut new_val = 0i32
+                            if s == 1u32 {
+                                let sign = br.read_bit(data)?
+                                new_val = if sign != 0u32 { p1 } else { m1 }
+                            } else if s == 0u32 {
+                                if r != 15usize {
+                                    eobrun = 1usize << r.to_u32()
+                                    if r > 0usize {
+                                        eobrun += br.read_bits(data, r.to_u32())?.to_usize()
+                                    }
+                                    break
+                                }
+                            } else {
+                                return Err(media_err(.InvalidData, br.pos, 585u32))
+                            }
+                            let mut placed = false
+                            while k <= se {
+                                let zi = zz[k]
+                                let cv = coef_bufs[c][base + zi]
+                                if cv != 0i32 {
+                                    if br.read_bit(data)? != 0u32 && (cv & p1) == 0i32 {
+                                        if cv >= 0i32 {
+                                            coef_bufs[c][base + zi] = cv.wrapping_add(p1)
+                                        } else {
+                                            coef_bufs[c][base + zi] = cv.wrapping_add(m1)
+                                        }
+                                    }
+                                } else {
+                                    if r == 0usize {
+                                        if s == 1u32 {
+                                            coef_bufs[c][base + zi] = new_val
+                                        }
+                                        k += 1usize
+                                        placed = true
+                                        break
+                                    }
+                                    r -= 1usize
+                                }
+                                k += 1usize
+                            }
+                            if (s == 1u32 || is_zrl) && !placed {
+                                return Err(media_err(.InvalidData, br.pos, 586u32))
+                            }
+                        }
+                    }
+                    if eobrun > 0usize {
+                        while k <= se {
+                            let zi = zz[k]
+                            let cv = coef_bufs[c][base + zi]
+                            if cv != 0i32 {
+                                if br.read_bit(data)? != 0u32 && (cv & p1) == 0i32 {
+                                    if cv >= 0i32 {
+                                        coef_bufs[c][base + zi] = cv.wrapping_add(p1)
+                                    } else {
+                                        coef_bufs[c][base + zi] = cv.wrapping_add(m1)
+                                    }
+                                }
+                            }
+                            k += 1usize
+                        }
+                        eobrun -= 1usize
+                    }
+                }
+                block_or_mcu_idx += 1usize
+                bx += 1usize
+            }
+            by += 1usize
+        }
+    } else {
+        // Interleaved progressive DC scan (ss == 0, se == 0).
+        let mut rc = 0usize
+        while rc < nf {
+            comps[rc].dc_pred = 0i32
+            rc += 1usize
+        }
+        let mut my = 0usize
+        while my < mcus_y {
+            let mut mx = 0usize
+            while mx < mcus_x {
+                if dri > 0usize && block_or_mcu_idx > 0usize && (block_or_mcu_idx % dri) == 0usize {
+                    br.align_and_consume_rst(data, rst_num)?
+                    rst_num = (rst_num + 1u8) & 7u8
+                    rc = 0usize
+                    while rc < nf {
+                        comps[rc].dc_pred = 0i32
+                        rc += 1usize
+                    }
+                }
+                let mut si = 0usize
+                while si < ns {
+                    let c = scan_comps[si]
+                    let hs = comps[c].h_samp.to_usize()
+                    let vs = comps[c].v_samp.to_usize()
+                    let bx_stride = mcus_x * hs
+                    let td = comps[c].td.to_usize()
+                    let mut by = 0usize
+                    while by < vs {
+                        let mut bx = 0usize
+                        while bx < hs {
+                            let base = ((my * vs + by) * bx_stride + (mx * hs + bx)) * 64usize
+                            if ah == 0u32 {
+                                let mut dc_cat = 0u32
+                                let mut got = false
+                                if br.bits < 8u32 { br.refill_fast(data) }
+                                if br.bits > 0u32 {
+                                    let peek = if br.bits >= 8u32 { (br.buf >> (br.bits - 8u32)) & 0xffu32 } else { (br.buf << (8u32 - br.bits)) & 0xffu32 }
+                                    let entry = dc_huff[td].fast[peek.to_usize()]
+                                    if entry != 0u32 {
+                                        let elen = entry >> 8u32
+                                        if br.bits >= elen {
+                                            br.bits -= elen
+                                            dc_cat = entry & 0xffu32
+                                            got = true
+                                        }
+                                    }
+                                }
+                                if !got { dc_cat = decode_huff_slow(mut br, data, dc_huff[td])?.to_u32() }
+                                if dc_cat > 11u32 {
+                                    return Err(media_err(.InvalidData, br.pos, 587u32))
+                                }
+                                let diff = receive_extend(mut br, data, dc_cat)?
+                                comps[c].dc_pred = comps[c].dc_pred.wrapping_add(diff)
+                                coef_bufs[c][base] = comps[c].dc_pred.wrapping_mul(p1)
+                            } else {
+                                if br.read_bit(data)? != 0u32 {
+                                    coef_bufs[c][base] = coef_bufs[c][base] | p1
+                                }
+                            }
+                            bx += 1usize
+                        }
+                        by += 1usize
+                    }
+                    si += 1usize
+                }
+                block_or_mcu_idx += 1usize
+                mx += 1usize
+            }
+            my += 1usize
+        }
+    }
+    br.next_marker(data)
+}
+
+fn convert_planes_to_rgba(
+    planes: [Vec<u8>],
+    comps: [JpegComp],
+    nf: usize,
+    w: usize,
+    h: usize,
+    mcus_x: usize,
+    max_h: usize,
+    max_v: usize,
+    is_adobe_rgb: bool,
+    out_bytes: usize,
+) -> Vec<u8> {
+    let mut rgba = alloc_zeroed_bytes(out_bytes)
+    if nf == 1usize {
+        let cw0 = mcus_x * comps[0usize].h_samp.to_usize() * 8usize
+        let mut y = 0usize
+        while y < h {
+            let row0 = y * cw0
+            let dst_row = y * w * 4usize
+            let mut x = 0usize
+            while x < w {
+                let g = planes[0usize][row0 + x]
+                let dst = dst_row + x * 4usize
+                rgba[dst] = g; rgba[dst + 1usize] = g; rgba[dst + 2usize] = g; rgba[dst + 3usize] = 255u8
+                x += 1usize
+            }
+            y += 1usize
+        }
+        return rgba
+    }
+    if nf == 3usize {
+        let h0 = comps[0usize].h_samp.to_usize()
+        let v0 = comps[0usize].v_samp.to_usize()
+        let h1 = comps[1usize].h_samp.to_usize()
+        let v1 = comps[1usize].v_samp.to_usize()
+        let h2 = comps[2usize].h_samp.to_usize()
+        let v2 = comps[2usize].v_samp.to_usize()
+        let cw0 = mcus_x * h0 * 8usize
+        let cw1 = mcus_x * h1 * 8usize
+        let cw2 = mcus_x * h2 * 8usize
+        let is_444 = !is_adobe_rgb && h0 == 1usize && v0 == 1usize && h1 == 1usize && v1 == 1usize && h2 == 1usize && v2 == 1usize
+        let is_420 = !is_adobe_rgb && h0 == 2usize && v0 == 2usize && h1 == 1usize && v1 == 1usize && h2 == 1usize && v2 == 1usize
+        let is_422 = !is_adobe_rgb && h0 == 2usize && v0 == 1usize && h1 == 1usize && v1 == 1usize && h2 == 1usize && v2 == 1usize
+        if is_444 {
+            let mut y = 0usize
+            while y < h {
+                let r0 = y * cw0
+                let dst_row = y * w * 4usize
+                let mut x = 0usize
+                while x < w {
+                    let y_v = planes[0usize][r0 + x].to_i32()
+                    let cb = planes[1usize][r0 + x].to_i32() - 128i32
+                    let cr = planes[2usize][r0 + x].to_i32() - 128i32
+                    let dst = dst_row + x * 4usize
+                    rgba[dst] = clamp_u8_i32(y_v + ((91881i32 * cr + 32768i32) >> 16u32))
+                    rgba[dst + 1usize] = clamp_u8_i32(y_v + ((-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32))
+                    rgba[dst + 2usize] = clamp_u8_i32(y_v + ((116130i32 * cb + 32768i32) >> 16u32))
+                    rgba[dst + 3usize] = 255u8
+                    x += 1usize
+                }
+                y += 1usize
+            }
+            return rgba
+        }
+        if is_420 {
+            let mut y = 0usize
+            while y < h {
+                let r0 = y * cw0
+                let cy = y >> 1u32
+                let r1 = cy * cw1
+                let r2 = cy * cw2
+                let dst_row = y * w * 4usize
+                let mut x = 0usize
+                while x < w {
+                    let cx = x >> 1u32
+                    let y_v = planes[0usize][r0 + x].to_i32()
+                    let cb = planes[1usize][r1 + cx].to_i32() - 128i32
+                    let cr = planes[2usize][r2 + cx].to_i32() - 128i32
+                    let dst = dst_row + x * 4usize
+                    rgba[dst] = clamp_u8_i32(y_v + ((91881i32 * cr + 32768i32) >> 16u32))
+                    rgba[dst + 1usize] = clamp_u8_i32(y_v + ((-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32))
+                    rgba[dst + 2usize] = clamp_u8_i32(y_v + ((116130i32 * cb + 32768i32) >> 16u32))
+                    rgba[dst + 3usize] = 255u8
+                    x += 1usize
+                }
+                y += 1usize
+            }
+            return rgba
+        }
+        if is_422 {
+            let mut y = 0usize
+            while y < h {
+                let r0 = y * cw0
+                let r1 = y * cw1
+                let r2 = y * cw2
+                let dst_row = y * w * 4usize
+                let mut x = 0usize
+                while x < w {
+                    let cx = x >> 1u32
+                    let y_v = planes[0usize][r0 + x].to_i32()
+                    let cb = planes[1usize][r1 + cx].to_i32() - 128i32
+                    let cr = planes[2usize][r2 + cx].to_i32() - 128i32
+                    let dst = dst_row + x * 4usize
+                    rgba[dst] = clamp_u8_i32(y_v + ((91881i32 * cr + 32768i32) >> 16u32))
+                    rgba[dst + 1usize] = clamp_u8_i32(y_v + ((-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32))
+                    rgba[dst + 2usize] = clamp_u8_i32(y_v + ((116130i32 * cb + 32768i32) >> 16u32))
+                    rgba[dst + 3usize] = 255u8
+                    x += 1usize
+                }
+                y += 1usize
+            }
+            return rgba
+        }
+        let mut y = 0usize
+        while y < h {
+            let sy0 = (y * v0) / max_v
+            let sy1 = (y * v1) / max_v
+            let sy2 = (y * v2) / max_v
+            let dst_row = y * w * 4usize
+            let mut x = 0usize
+            while x < w {
+                let sx0 = (x * h0) / max_h
+                let sx1 = (x * h1) / max_h
+                let sx2 = (x * h2) / max_h
+                let c0 = planes[0usize][sy0 * cw0 + sx0]
+                let c1 = planes[1usize][sy1 * cw1 + sx1]
+                let c2 = planes[2usize][sy2 * cw2 + sx2]
+                let dst = dst_row + x * 4usize
+                if is_adobe_rgb {
+                    rgba[dst] = c0; rgba[dst + 1usize] = c1; rgba[dst + 2usize] = c2
+                } else {
+                    let y_v = c0.to_i32()
+                    let cb = c1.to_i32() - 128i32
+                    let cr = c2.to_i32() - 128i32
+                    rgba[dst] = clamp_u8_i32(y_v + ((91881i32 * cr + 32768i32) >> 16u32))
+                    rgba[dst + 1usize] = clamp_u8_i32(y_v + ((-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32))
+                    rgba[dst + 2usize] = clamp_u8_i32(y_v + ((116130i32 * cb + 32768i32) >> 16u32))
+                }
+                rgba[dst + 3usize] = 255u8
+                x += 1usize
+            }
+            y += 1usize
+        }
+        return rgba
+    }
+    // 4-component CMYK (Adobe inverted convention: 255 = 0 ink).
+    let cw0 = mcus_x * comps[0usize].h_samp.to_usize() * 8usize
+    let cw1 = mcus_x * comps[1usize].h_samp.to_usize() * 8usize
+    let cw2 = mcus_x * comps[2usize].h_samp.to_usize() * 8usize
+    let cw3 = mcus_x * comps[3usize].h_samp.to_usize() * 8usize
+    let mut y = 0usize
+    while y < h {
+        let sy0 = y * comps[0usize].v_samp.to_usize() / max_v
+        let sy1 = y * comps[1usize].v_samp.to_usize() / max_v
+        let sy2 = y * comps[2usize].v_samp.to_usize() / max_v
+        let sy3 = y * comps[3usize].v_samp.to_usize() / max_v
+        let dst_row = y * w * 4usize
+        let mut x = 0usize
+        while x < w {
+            let c_v = planes[0usize][sy0 * cw0 + (x * comps[0usize].h_samp.to_usize() / max_h)].to_i32()
+            let m_v = planes[1usize][sy1 * cw1 + (x * comps[1usize].h_samp.to_usize() / max_h)].to_i32()
+            let y_v = planes[2usize][sy2 * cw2 + (x * comps[2usize].h_samp.to_usize() / max_h)].to_i32()
+            let k_v = planes[3usize][sy3 * cw3 + (x * comps[3usize].h_samp.to_usize() / max_h)].to_i32()
+            let dst = dst_row + x * 4usize
+            rgba[dst] = clamp_u8_i32((c_v * k_v) / 255i32)
+            rgba[dst + 1usize] = clamp_u8_i32((m_v * k_v) / 255i32)
+            rgba[dst + 2usize] = clamp_u8_i32((y_v * k_v) / 255i32)
+            rgba[dst + 3usize] = 255u8
+            x += 1usize
+        }
+        y += 1usize
+    }
+    rgba
+}
+
+/// Decodes a baseline (`SOF0`), extended sequential (`SOF1`), or progressive (`SOF2`) JPEG image to RGBA8.
 pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 550u32))
@@ -492,27 +1110,47 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
     let mut height = 0u32
     let mut nf = 0usize
     let mut saw_sof = false
+    let mut is_progressive = false
+    let mut saw_sos = false
+    let mut saw_eoi = false
     let mut dri = 0usize
     let mut is_adobe_rgb = false
+    let mut max_h = 1usize
+    let mut max_v = 1usize
+    let mut mcus_x = 0usize
+    let mut mcus_y = 0usize
+    let mut out_bytes = 0usize
+    let mut coef_bufs: Vec<Vec<i32>> = Vec.new()
     let mut pos = 2usize
     let mut chunks = 0usize
-    while pos < data.len() {
+    let mut pending_marker = 0u8
+    let mut baseline_scan_pos = 0usize
+    let mut baseline_ready = false
+    while pos < data.len() || pending_marker != 0u8 {
         chunks += 1usize
         if chunks > limits.max_chunks {
             return Err(media_err(.LimitExceeded, pos, 553u32))
         }
-        if data[pos] != 0xffu8 {
-            return Err(media_err(.InvalidData, pos, 554u32))
-        }
-        while pos < data.len() && data[pos] == 0xffu8 {
+        let mut marker = pending_marker
+        pending_marker = 0u8
+        if marker == 0u8 {
+            if data[pos] != 0xffu8 {
+                return Err(media_err(.InvalidData, pos, 554u32))
+            }
+            while pos < data.len() && data[pos] == 0xffu8 {
+                pos += 1usize
+            }
+            if pos >= data.len() {
+                return Err(media_err(.Truncated, pos, 555u32))
+            }
+            marker = data[pos]
             pos += 1usize
         }
-        if pos >= data.len() {
-            return Err(media_err(.Truncated, pos, 555u32))
-        }
-        let marker = data[pos]
-        pos += 1usize
         if marker == 0xd9u8 {
+            if saw_sof && is_progressive && saw_sos {
+                saw_eoi = true
+                break
+            }
             return Err(media_err(.InvalidData, pos - 1usize, 556u32))
         }
         if marker == 0xd8u8 || marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd7u8) {
@@ -549,7 +1187,7 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
                     return Err(media_err(.InvalidHeader, body + 11usize, 558u32))
                 }
             }
-        } else if marker == 0xc0u8 || marker == 0xc1u8 {
+        } else if marker == 0xc0u8 || marker == 0xc1u8 || marker == 0xc2u8 {
             if saw_sof || seg_len < 8usize {
                 return Err(media_err(.InvalidHeader, body, 559u32))
             }
@@ -560,21 +1198,23 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
             height = read_u16_be(data, body + 1usize)?.to_u32()
             width = read_u16_be(data, body + 3usize)?.to_u32()
             nf = data[body + 5usize].to_usize()
-            validate_image_rgba_bytes(width, height, limits, body)?
+            out_bytes = validate_image_rgba_bytes(width, height, limits, body)?
             if nf != 1usize && nf != 3usize && nf != 4usize {
                 return Err(media_err(.UnsupportedFeature, body + 5usize, 561u32))
             }
             if seg_len != 8usize + nf * 3usize {
                 return Err(media_err(.InvalidHeader, body + 5usize, 562u32))
             }
+            max_h = 1usize
+            max_v = 1usize
             let mut c = 0usize
             while c < nf {
                 let id = data[body + 6usize + c * 3usize].to_u32()
                 let hv = data[body + 7usize + c * 3usize]
                 let tq = data[body + 8usize + c * 3usize].to_u32()
-                let h = hv.to_u32() >> 4u32
-                let v = (hv & 0x0fu8).to_u32()
-                if h == 0u32 || h > 4u32 || v == 0u32 || v > 4u32 || tq > 3u32 {
+                let hv_h = hv.to_u32() >> 4u32
+                let hv_v = (hv & 0x0fu8).to_u32()
+                if hv_h == 0u32 || hv_h > 4u32 || hv_v == 0u32 || hv_v > 4u32 || tq > 3u32 {
                     return Err(media_err(.InvalidHeader, body + 7usize + c * 3usize, 563u32))
                 }
                 let mut dup_c = 0usize
@@ -584,21 +1224,63 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
                     }
                     dup_c += 1usize
                 }
-                comps[c] = JpegComp { id: id, h_samp: h, v_samp: v, tq: tq, td: 0u32, ta: 0u32, dc_pred: 0i32 }
+                if hv_h.to_usize() > max_h { max_h = hv_h.to_usize() }
+                if hv_v.to_usize() > max_v { max_v = hv_v.to_usize() }
+                comps[c] = JpegComp { id: id, h_samp: hv_h, v_samp: hv_v, tq: tq, td: 0u32, ta: 0u32, dc_pred: 0i32 }
                 c += 1usize
             }
+            let mcu_w = max_h * 8usize
+            let mcu_h = max_v * 8usize
+            mcus_x = (width.to_usize() + mcu_w - 1usize) / mcu_w
+            mcus_y = (height.to_usize() + mcu_h - 1usize) / mcu_h
+            let total_mcus = checked_mul_u64(mcus_x.to_u64(), mcus_y.to_u64(), body)?
+            if total_mcus > limits.max_pixels {
+                return Err(media_err(.LimitExceeded, body, 573u32))
+            }
+            let padded_w = checked_mul_u64(mcus_x.to_u64(), mcu_w.to_u64(), body)?
+            let padded_h = checked_mul_u64(mcus_y.to_u64(), mcu_h.to_u64(), body)?
+            let plane_bytes = checked_mul_u64(padded_w, padded_h, body)?
+            if checked_mul_u64(plane_bytes, nf.to_u64(), body)? > limits.max_output_bytes.to_u64() {
+                return Err(media_err(.LimitExceeded, body, 574u32))
+            }
+            is_progressive = marker == 0xc2u8
+            if is_progressive {
+                let mut total_coef_bytes = 0u64
+                c = 0usize
+                while c < nf {
+                    let cb = checked_mul_u64(
+                        checked_mul_u64((mcus_x * comps[c].h_samp.to_usize()).to_u64(), (mcus_y * comps[c].v_samp.to_usize()).to_u64(), body)?,
+                        256u64,
+                        body,
+                    )?
+                    if total_coef_bytes > limits.max_output_bytes.to_u64().saturating_sub(cb) {
+                        return Err(media_err(.LimitExceeded, body, 574u32))
+                    }
+                    total_coef_bytes += cb
+                    c += 1usize
+                }
+                coef_bufs = Vec.with_capacity(nf)
+                c = 0usize
+                while c < nf {
+                    let nblocks = (mcus_x * comps[c].h_samp.to_usize()) * (mcus_y * comps[c].v_samp.to_usize())
+                    coef_bufs.push(alloc_zeroed_i32(nblocks * 64usize))
+                    c += 1usize
+                }
+            }
             saw_sof = true
-        } else if marker == 0xc2u8 {
-            return Err(media_err(.UnsupportedFeature, pos - 1usize, 564u32))
         } else if marker == 0xdau8 {
             if !saw_sof {
                 return Err(media_err(.InvalidHeader, body, 565u32))
             }
             let ns = data[body].to_usize()
-            if ns != nf || seg_len != 6usize + ns * 2usize {
+            if ns == 0usize || ns > nf || seg_len != 6usize + ns * 2usize {
+                return Err(media_err(.InvalidHeader, body, 566u32))
+            }
+            if !is_progressive && ns != nf {
                 return Err(media_err(.UnsupportedFeature, body, 566u32))
             }
             let mut seen_scan_ids: [bool; 4] = [false; 4]
+            let mut scan_comps: [usize; 4] = [0usize; 4]
             let mut s = 0usize
             while s < ns {
                 let cid = data[body + 1usize + s * 2usize].to_u32()
@@ -616,6 +1298,7 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
                             return Err(media_err(.InvalidHeader, body + 1usize + s * 2usize, 568u32))
                         }
                         seen_scan_ids[c] = true
+                        scan_comps[s] = c
                         let mut cur = comps[c]
                         cur.td = td
                         cur.ta = ta
@@ -630,51 +1313,71 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
                 }
                 s += 1usize
             }
-            let ss = data[body + 1usize + ns * 2usize]
-            let se = data[body + 2usize + ns * 2usize]
+            let ss = data[body + 1usize + ns * 2usize].to_usize()
+            let se = data[body + 2usize + ns * 2usize].to_usize()
             let ah_al = data[body + 3usize + ns * 2usize]
-            if ss != 0u8 || se != 63u8 || ah_al != 0u8 {
+            let ah = (ah_al.to_u32() >> 4u32)
+            let al = (ah_al & 0x0fu8).to_u32()
+            if !is_progressive {
+                if ss != 0usize || se != 63usize || ah_al != 0u8 {
+                    return Err(media_err(.InvalidHeader, body + 1usize + ns * 2usize, 569u32))
+                }
+                baseline_scan_pos = end
+                baseline_ready = true
+                break
+            }
+            if ss > 63usize || se > 63usize || ss > se || ah > 13u32 || al > 13u32 {
                 return Err(media_err(.InvalidHeader, body + 1usize + ns * 2usize, 569u32))
             }
-            pos = end
-            break
+            if ah != 0u32 && ah != al + 1u32 {
+                return Err(media_err(.InvalidHeader, body + 1usize + ns * 2usize, 569u32))
+            }
+            if ss == 0usize && se != 0usize {
+                return Err(media_err(.InvalidHeader, body + 1usize + ns * 2usize, 569u32))
+            }
+            if ss > 0usize && ns != 1usize {
+                return Err(media_err(.InvalidHeader, body + 1usize + ns * 2usize, 569u32))
+            }
+            let mut si = 0usize
+            while si < ns {
+                let c = scan_comps[si]
+                if ss == 0usize && ah == 0u32 && !dc_huff[comps[c].td.to_usize()].valid {
+                    return Err(media_err(.InvalidHeader, end, 572u32))
+                }
+                if ss > 0usize && !ac_huff[comps[c].ta.to_usize()].valid {
+                    return Err(media_err(.InvalidHeader, end, 572u32))
+                }
+                si += 1usize
+            }
+            let (next_m, next_p) = decode_progressive_scan(
+                data, end, nf, width.to_usize(), height.to_usize(), max_h, max_v,
+                mcus_x, mcus_y, dri, mut comps, scan_comps, ns, ss, se, ah, al,
+                dc_huff, ac_huff, mut coef_bufs,
+            )?
+            saw_sos = true
+            pending_marker = next_m
+            pos = next_p
+            continue
         }
         pos = end
     }
     if !saw_sof {
         return Err(media_err(.InvalidHeader, pos, 570u32))
     }
-    // Validate tables referenced by components.
-    let mut max_h = 1usize
-    let mut max_v = 1usize
     let mut c = 0usize
     while c < nf {
         if !dqts[comps[c].tq.to_usize()].valid {
             return Err(media_err(.InvalidHeader, pos, 571u32))
         }
-        if !dc_huff[comps[c].td.to_usize()].valid || !ac_huff[comps[c].ta.to_usize()].valid {
-            return Err(media_err(.InvalidHeader, pos, 572u32))
-        }
-        if comps[c].h_samp.to_usize() > max_h { max_h = comps[c].h_samp.to_usize() }
-        if comps[c].v_samp.to_usize() > max_v { max_v = comps[c].v_samp.to_usize() }
         c += 1usize
     }
-    let mcu_w = max_h * 8usize
-    let mcu_h = max_v * 8usize
-    let w = width.to_usize()
-    let h = height.to_usize()
-    let mcus_x = (w + mcu_w - 1usize) / mcu_w
-    let mcus_y = (h + mcu_h - 1usize) / mcu_h
-    let total_mcus = checked_mul_u64(mcus_x.to_u64(), mcus_y.to_u64(), pos)?
-    if total_mcus > limits.max_pixels {
-        return Err(media_err(.LimitExceeded, pos, 573u32))
-    }
-    let out_bytes = validate_image_rgba_bytes(width, height, limits, pos)?
-    let padded_w = checked_mul_u64(mcus_x.to_u64(), mcu_w.to_u64(), pos)?
-    let padded_h = checked_mul_u64(mcus_y.to_u64(), mcu_h.to_u64(), pos)?
-    let plane_bytes = checked_mul_u64(padded_w, padded_h, pos)?
-    if checked_mul_u64(plane_bytes, nf.to_u64(), pos)? > limits.max_output_bytes.to_u64() {
-        return Err(media_err(.LimitExceeded, pos, 574u32))
+    let mut scaled_dqts: [[f32; 64]; 4] = [[0.0f32; 64]; 4]
+    let mut qt_i = 0usize
+    while qt_i < 4usize {
+        if dqts[qt_i].valid {
+            scaled_dqts[qt_i] = build_scaled_dqt(dqts[qt_i])
+        }
+        qt_i += 1usize
     }
     let mut planes: Vec<Vec<u8>> = Vec.with_capacity(nf)
     c = 0usize
@@ -684,18 +1387,56 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
         planes.push(alloc_zeroed_bytes(cw * ch))
         c += 1usize
     }
-    let cos_tbl = make_idct_cos_table()
-    let zz: [usize; 64] = [
-         0usize,  1usize,  8usize, 16usize,  9usize,  2usize,  3usize, 10usize,
-        17usize, 24usize, 32usize, 25usize, 18usize, 11usize,  4usize,  5usize,
-        12usize, 19usize, 26usize, 33usize, 40usize, 48usize, 41usize, 34usize,
-        27usize, 20usize, 13usize,  6usize,  7usize, 14usize, 21usize, 28usize,
-        35usize, 42usize, 49usize, 56usize, 57usize, 50usize, 43usize, 36usize,
-        29usize, 22usize, 15usize, 23usize, 30usize, 37usize, 44usize, 51usize,
-        58usize, 59usize, 52usize, 45usize, 38usize, 31usize, 39usize, 46usize,
-        53usize, 60usize, 61usize, 54usize, 47usize, 55usize, 62usize, 63usize,
-    ]
-    let mut br = JpegBitReader.from_slice(data, pos)
+    let w = width.to_usize()
+    let h = height.to_usize()
+    if is_progressive {
+        if !saw_sos {
+            return Err(media_err(.InvalidHeader, pos, 570u32))
+        }
+        if !saw_eoi {
+            return Err(media_err(.Truncated, pos, 580u32))
+        }
+        c = 0usize
+        while c < nf {
+            let hs = comps[c].h_samp.to_usize()
+            let vs = comps[c].v_samp.to_usize()
+            let bx_count = mcus_x * hs
+            let by_count = mcus_y * vs
+            let cw = bx_count * 8usize
+            let sqt = scaled_dqts[comps[c].tq.to_usize()]
+            let mut by = 0usize
+            while by < by_count {
+                let mut bx = 0usize
+                while bx < bx_count {
+                    let base = (by * bx_count + bx) * 64usize
+                    let mut coeffs: [i32; 64] = [0i32; 64]
+                    let mut k = 0usize
+                    while k < 64usize {
+                        coeffs[k] = coef_bufs[c][base + k]
+                        k += 1usize
+                    }
+                    idct_8x8_aan_write(coeffs, sqt, mut planes[c], bx * 8usize, by * 8usize, cw)
+                    bx += 1usize
+                }
+                by += 1usize
+            }
+            c += 1usize
+        }
+        let rgba = convert_planes_to_rgba(planes.as_slice(), comps.as_slice(), nf, w, h, mcus_x, max_h, max_v, is_adobe_rgb, out_bytes)
+        return Ok(ImageRgba { width: width, height: height, pixels: rgba })
+    }
+    if !baseline_ready {
+        return Err(media_err(.InvalidHeader, pos, 570u32))
+    }
+    c = 0usize
+    while c < nf {
+        if !dc_huff[comps[c].td.to_usize()].valid || !ac_huff[comps[c].ta.to_usize()].valid {
+            return Err(media_err(.InvalidHeader, pos, 572u32))
+        }
+        c += 1usize
+    }
+    let zz = zigzag_table()
+    let mut br = JpegBitReader.from_bounds(baseline_scan_pos, data.len())
     let mut mcu_idx = 0usize
     let mut rst_num = 0u8
     let mut my = 0usize
@@ -703,7 +1444,7 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
         let mut mx = 0usize
         while mx < mcus_x {
             if dri > 0usize && mcu_idx > 0usize && (mcu_idx % dri) == 0usize {
-                br.align_and_consume_rst(rst_num)?
+                br.align_and_consume_rst(data, rst_num)?
                 rst_num = (rst_num + 1u8) & 7u8
                 let mut rc = 0usize
                 while rc < nf {
@@ -716,35 +1457,77 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
                 let hs = comps[c].h_samp.to_usize()
                 let vs = comps[c].v_samp.to_usize()
                 let cw = mcus_x * hs * 8usize
-                let qt = dqts[comps[c].tq.to_usize()]
-                let dct = dc_huff[comps[c].td.to_usize()]
-                let act = ac_huff[comps[c].ta.to_usize()]
+                let td = comps[c].td.to_usize()
+                let ta = comps[c].ta.to_usize()
+                let tq = comps[c].tq.to_usize()
                 let mut by = 0usize
                 while by < vs {
                     let mut bx = 0usize
                     while bx < hs {
                         let mut coeffs: [i32; 64] = [0i32; 64]
-                        let dc_cat = decode_jpeg_huff(mut br, dct)?.to_u32()
+                        let mut dc_cat = 0u32
+                        let mut dc_ok = false
+                        if br.bits < 8u32 { br.refill_fast(data) }
+                        if br.bits > 0u32 {
+                            let peek = if br.bits >= 8u32 { (br.buf >> (br.bits - 8u32)) & 0xffu32 } else { (br.buf << (8u32 - br.bits)) & 0xffu32 }
+                            let entry = dc_huff[td].fast[peek.to_usize()]
+                            if entry != 0u32 {
+                                let elen = entry >> 8u32
+                                if br.bits >= elen {
+                                    br.bits -= elen
+                                    dc_cat = entry & 0xffu32
+                                    dc_ok = true
+                                }
+                            }
+                        }
+                        if !dc_ok { dc_cat = decode_huff_slow(mut br, data, dc_huff[td])?.to_u32() }
                         if dc_cat > 11u32 {
                             return Err(media_err(.InvalidData, br.pos, 575u32))
                         }
-                        let diff = receive_extend(mut br, dc_cat)?
+                        let diff = if dc_cat == 0u32 {
+                            0i32
+                        } else {
+                            if br.bits < dc_cat { br.refill_fast(data) }
+                            if br.bits >= dc_cat {
+                                br.bits -= dc_cat
+                                let raw = ((br.buf >> br.bits) & ((1u32 << dc_cat) - 1u32)).to_i32()
+                                let half = 1i32 << (dc_cat - 1u32)
+                                if raw < half { raw - ((1i32 << dc_cat) - 1i32) } else { raw }
+                            } else {
+                                receive_extend(mut br, data, dc_cat)?
+                            }
+                        }
                         comps[c].dc_pred = comps[c].dc_pred.wrapping_add(diff)
-                        coeffs[0usize] = comps[c].dc_pred.wrapping_mul(qt.vals[0usize])
+                        coeffs[0usize] = comps[c].dc_pred
                         let mut k = 1usize
                         while k < 64usize {
-                            let sym = decode_jpeg_huff(mut br, act)?.to_u32()
+                            let mut sym = 0u32
+                            let mut ac_ok = false
+                            if br.bits < 8u32 { br.refill_fast(data) }
+                            if br.bits > 0u32 {
+                                let peek = if br.bits >= 8u32 { (br.buf >> (br.bits - 8u32)) & 0xffu32 } else { (br.buf << (8u32 - br.bits)) & 0xffu32 }
+                                let entry = ac_huff[ta].fast[peek.to_usize()]
+                                if entry != 0u32 {
+                                    let elen = entry >> 8u32
+                                    if br.bits >= elen {
+                                        br.bits -= elen
+                                        sym = entry & 0xffu32
+                                        ac_ok = true
+                                    }
+                                }
+                            }
+                            if !ac_ok { sym = decode_huff_slow(mut br, data, ac_huff[ta])?.to_u32() }
                             if sym == 0u32 {
                                 break
                             }
-                            let run = (sym >> 4u32).to_usize()
-                            let cat = sym & 0x0fu32
                             if sym == 0xf0u32 {
                                 k += 16usize
                                 if k > 64usize {
                                     return Err(media_err(.InvalidData, br.pos, 576u32))
                                 }
                             } else {
+                                let run = (sym >> 4u32).to_usize()
+                                let cat = sym & 0x0fu32
                                 if cat == 0u32 || cat > 10u32 {
                                     return Err(media_err(.InvalidData, br.pos, 577u32))
                                 }
@@ -752,25 +1535,27 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
                                 if k >= 64usize {
                                     return Err(media_err(.InvalidData, br.pos, 578u32))
                                 }
-                                let val = receive_extend(mut br, cat)?
-                                let zi = zz[k]
-                                coeffs[zi] = val.wrapping_mul(qt.vals[zi])
+                                let val = if br.bits >= cat {
+                                    br.bits -= cat
+                                    let raw = ((br.buf >> br.bits) & ((1u32 << cat) - 1u32)).to_i32()
+                                    let half = 1i32 << (cat - 1u32)
+                                    if raw < half { raw - ((1i32 << cat) - 1i32) } else { raw }
+                                } else {
+                                    br.refill_fast(data)
+                                    if br.bits >= cat {
+                                        br.bits -= cat
+                                        let raw = ((br.buf >> br.bits) & ((1u32 << cat) - 1u32)).to_i32()
+                                        let half = 1i32 << (cat - 1u32)
+                                        if raw < half { raw - ((1i32 << cat) - 1i32) } else { raw }
+                                    } else {
+                                        receive_extend(mut br, data, cat)?
+                                    }
+                                }
+                                coeffs[zz[k]] = val
                                 k += 1usize
                             }
                         }
-                        let px = idct_8x8_fast(coeffs, cos_tbl)
-                        let base_x = (mx * hs + bx) * 8usize
-                        let base_y = (my * vs + by) * 8usize
-                        let mut yy = 0usize
-                        while yy < 8usize {
-                            let dst_row = (base_y + yy) * cw + base_x
-                            let mut xx = 0usize
-                            while xx < 8usize {
-                                planes[c][dst_row + xx] = px[yy * 8usize + xx]
-                                xx += 1usize
-                            }
-                            yy += 1usize
-                        }
+                        idct_8x8_aan_write(coeffs, scaled_dqts[tq], mut planes[c], (mx * hs + bx) * 8usize, (my * vs + by) * 8usize, cw)
                         bx += 1usize
                     }
                     by += 1usize
@@ -782,79 +1567,10 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
         }
         my += 1usize
     }
-    if br.eof_hit {
-        return Err(media_err(.Truncated, br.pos, 579u32))
-    }
-    if br.pending_marker == 0u8 {
-        while br.pos < br.data.len() && br.data[br.pos] != 0xffu8 {
-            br.pos += 1usize
-        }
-        while br.pos < br.data.len() && br.data[br.pos] == 0xffu8 {
-            br.pos += 1usize
-        }
-        if br.pos < br.data.len() {
-            br.pending_marker = br.data[br.pos]
-        }
-    }
-    if br.pending_marker != 0xd9u8 {
+    let (end_m, _end_p) = br.next_marker(data)?
+    if end_m != 0xd9u8 {
         return Err(media_err(.Truncated, br.pos, 580u32))
     }
-    let mut rgba = alloc_zeroed_bytes(out_bytes)
-    let mut y = 0usize
-    while y < h {
-        let mut x = 0usize
-        while x < w {
-            let dst = (y * w + x) * 4usize
-            if nf == 1usize {
-                let cw0 = mcus_x * comps[0usize].h_samp.to_usize() * 8usize
-                let g = planes[0usize][y * cw0 + x]
-                rgba[dst] = g; rgba[dst + 1usize] = g; rgba[dst + 2usize] = g; rgba[dst + 3usize] = 255u8
-            } else if nf == 3usize {
-                let cw0 = mcus_x * comps[0usize].h_samp.to_usize() * 8usize
-                let sx0 = (x * comps[0usize].h_samp.to_usize()) / max_h
-                let sy0 = (y * comps[0usize].v_samp.to_usize()) / max_v
-                let cw1 = mcus_x * comps[1usize].h_samp.to_usize() * 8usize
-                let sx1 = (x * comps[1usize].h_samp.to_usize()) / max_h
-                let sy1 = (y * comps[1usize].v_samp.to_usize()) / max_v
-                let cw2 = mcus_x * comps[2usize].h_samp.to_usize() * 8usize
-                let sx2 = (x * comps[2usize].h_samp.to_usize()) / max_h
-                let sy2 = (y * comps[2usize].v_samp.to_usize()) / max_v
-                let c0 = planes[0usize][sy0 * cw0 + sx0].to_f32()
-                let c1 = planes[1usize][sy1 * cw1 + sx1].to_f32()
-                let c2 = planes[2usize][sy2 * cw2 + sx2].to_f32()
-                if is_adobe_rgb {
-                    rgba[dst] = c0.trunc_i32().to_u8()
-                    rgba[dst + 1usize] = c1.trunc_i32().to_u8()
-                    rgba[dst + 2usize] = c2.trunc_i32().to_u8()
-                } else {
-                    let cb = c1 - 128.0f32
-                    let cr = c2 - 128.0f32
-                    let r = (c0 + 1.402f32 * cr).round().trunc_i32()
-                    let g = (c0 - 0.344136f32 * cb - 0.714136f32 * cr).round().trunc_i32()
-                    let b = (c0 + 1.772f32 * cb).round().trunc_i32()
-                    rgba[dst] = clamp_u8_i32(r)
-                    rgba[dst + 1usize] = clamp_u8_i32(g)
-                    rgba[dst + 2usize] = clamp_u8_i32(b)
-                }
-                rgba[dst + 3usize] = 255u8
-            } else {
-                // 4-component CMYK (Adobe inverted convention: 255 = 0 ink).
-                let cw0 = mcus_x * comps[0usize].h_samp.to_usize() * 8usize
-                let cw1 = mcus_x * comps[1usize].h_samp.to_usize() * 8usize
-                let cw2 = mcus_x * comps[2usize].h_samp.to_usize() * 8usize
-                let cw3 = mcus_x * comps[3usize].h_samp.to_usize() * 8usize
-                let c_v = planes[0usize][(y * comps[0usize].v_samp.to_usize() / max_v) * cw0 + (x * comps[0usize].h_samp.to_usize() / max_h)].to_i32()
-                let m_v = planes[1usize][(y * comps[1usize].v_samp.to_usize() / max_v) * cw1 + (x * comps[1usize].h_samp.to_usize() / max_h)].to_i32()
-                let y_v = planes[2usize][(y * comps[2usize].v_samp.to_usize() / max_v) * cw2 + (x * comps[2usize].h_samp.to_usize() / max_h)].to_i32()
-                let k_v = planes[3usize][(y * comps[3usize].v_samp.to_usize() / max_v) * cw3 + (x * comps[3usize].h_samp.to_usize() / max_h)].to_i32()
-                rgba[dst] = clamp_u8_i32((c_v * k_v) / 255i32)
-                rgba[dst + 1usize] = clamp_u8_i32((m_v * k_v) / 255i32)
-                rgba[dst + 2usize] = clamp_u8_i32((y_v * k_v) / 255i32)
-                rgba[dst + 3usize] = 255u8
-            }
-            x += 1usize
-        }
-        y += 1usize
-    }
+    let rgba = convert_planes_to_rgba(planes.as_slice(), comps.as_slice(), nf, w, h, mcus_x, max_h, max_v, is_adobe_rgb, out_bytes)
     Ok(ImageRgba { width: width, height: height, pixels: rgba })
 }

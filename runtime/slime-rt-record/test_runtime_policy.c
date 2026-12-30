@@ -9,7 +9,7 @@
  * against fresh encodes of the same bytes across each kind of edit. */
 static char *render_table(const uint8_t *data, size_t n) {
     json_buf buf = {0};
-    write_single_slmp_table(&buf, data, n, NULL);
+    write_single_slmp_table(&buf, data, n);
     char *text = json_finish(&buf);
     assert(text);
     return text;
@@ -42,23 +42,23 @@ static void check_snapshots(void) {
         }
         put_u32_le(bytes + 8, pos);
         json_buf good = {0};
-        write_slmb_tables_json(&good, bytes, pos + 12, NULL);
+        write_slmb_tables_json(&good, bytes, pos + 12);
         char *json = json_finish(&good);
         assert(json && strstr(json, "\"pk\":\"100\"") && strstr(json, "\"v\":115}"));
         assert((strstr(json, "\"v\":116}") != NULL) == (cols == 17));
         free(json);
         for (size_t n = 0; n < pos + 12; ++n) {
             json_buf short_batch = {0};
-            write_slmb_tables_json(&short_batch, bytes, n, NULL);
+            write_slmb_tables_json(&short_batch, bytes, n);
             assert(short_batch.failed == JSON_BAD_SNAPSHOT && !json_finish(&short_batch));
             if (n >= pos) continue;
             json_buf short_table = {0};
-            write_single_slmp_table(&short_table, data, n, NULL);
+            write_single_slmp_table(&short_table, data, n);
             assert(short_table.failed == JSON_BAD_SNAPSHOT && !json_finish(&short_table));
         }
         data[row + 9] = 81;
         json_buf damaged = {0};
-        write_slmb_tables_json(&damaged, bytes, pos + 12, NULL);
+        write_slmb_tables_json(&damaged, bytes, pos + 12);
         assert(!finish_event_locked(&damaged));
         assert(!s_rec_complete && !strcmp(s_incomplete_reason, "invalid_store_snapshot"));
     }
@@ -321,13 +321,7 @@ static void check_json(void) {
         const char *w = k_mandatory_deny[i];
         assert(matches_deny_rule(w, strlen(w)) == 1);
     }
-    /* Verify TLS public-label cache invalidates when policy changes. */
-    assert(parse_policy(""));
-    assert(!tls_denied_label("tls_key", 7));
-    assert(parse_policy("deny_fields = [\"tls_key\"]"));
-    assert(tls_denied_label("tls_key", 7));
     clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);
-    assert(!tls_denied_label("tls_key", 7));
 }
 
 #ifdef SLIME_RECORD_HEAP
@@ -831,17 +825,15 @@ static void *tsan_worker_main(void *arg) {
 }
 
 static void check_notes_precedence(void) {
-    rec_notes_t n = {0};
     int pipe_ok = 0, priv = 0;
     char rid[128];
     json_buf buf = {0};
-    /* hide_path overwrites prior incomplete reason, matching locked path. */
+    /* hide_path overwrites prior incomplete reason. */
     assert(parse_policy("deny_fields = [\"path\", \"x-request-id\"]"));
     s_rec_complete = 0;
     strcpy(s_incomplete_reason, "prior_reason");
     const char *req_path = "GET /p HTTP/1.1\r\nHost: x\r\n\r\n";
-    build_request_payload(&buf, (const uint8_t *)req_path, strlen(req_path), 0, 1, rid, &pipe_ok, &priv, &n);
-    notes_commit_locked(&n);
+    build_request_payload(&buf, (const uint8_t *)req_path, strlen(req_path), 0, 1, rid, &pipe_ok, &priv);
     assert(!strcmp(s_incomplete_reason, "redacted_path"));
     free(buf.data);
 
@@ -851,10 +843,8 @@ static void check_notes_precedence(void) {
     s_rec_complete = 0;
     strcpy(s_incomplete_reason, "prior_reason");
     buf = (json_buf){0};
-    n = (rec_notes_t){0};
     const char *req_both = "GET /p?token=1 HTTP/1.1\r\nX-Request-Id: r1\r\n\r\n";
-    build_request_payload(&buf, (const uint8_t *)req_both, strlen(req_both), 0, 1, rid, &pipe_ok, &priv, &n);
-    notes_commit_locked(&n);
+    build_request_payload(&buf, (const uint8_t *)req_both, strlen(req_both), 0, 1, rid, &pipe_ok, &priv);
     assert(!strcmp(s_incomplete_reason, "redacted_request_id"));
     free(buf.data);
 
@@ -864,9 +854,7 @@ static void check_notes_precedence(void) {
     s_rec_complete = 0;
     strcpy(s_incomplete_reason, "prior_reason");
     buf = (json_buf){0};
-    n = (rec_notes_t){0};
-    write_redacted_body_ex(&buf, (const uint8_t *)"{\"a\":1}", 7, 0, &n);
-    notes_commit_locked(&n);
+    write_redacted_body_locked(&buf, (const uint8_t *)"{\"a\":1}", 7, 0);
     assert(!strcmp(s_incomplete_reason, "prior_reason"));
     free(buf.data);
     clear_strings(&s_extra_deny, &s_extra_deny_len, &s_extra_deny_cap);

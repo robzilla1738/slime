@@ -398,10 +398,16 @@ def test_jpeg(cli: str, tmp: Path) -> None:
     mae_g = sum(abs(a - b) for a, b in zip(og.read_bytes(), pil_g)) / len(pil_g)
     assert mae_g < 1.5, f"JPEG gray MAE vs PIL too high: {mae_g}"
 
-    # Progressive JPEG cleanly rejected with UnsupportedFeature (not crash!)
-    jp = tmp / "j_prog.jpg"
-    img.save(jp, format="JPEG", progressive=True)
-    check_expect_err(cli, ["jpeg-decode", "j_prog.jpg", "x"], "UnsupportedFeature", "jpeg progressive", cwd=tmp)
+    # Progressive JPEG (SOF2) decoded and verified against PIL
+    for subsampling, label in [(0, "444"), (1, "422"), (2, "420")]:
+        jp = tmp / f"j_prog_{label}.jpg"
+        img.save(jp, format="JPEG", quality=92, subsampling=subsampling, progressive=True)
+        op = tmp / f"j_prog_{label}.rgba"
+        run_cli(cli, tmp, ["jpeg-decode", str(jp), str(op)])
+        got_p = op.read_bytes()
+        pil_p = Image.open(jp).convert("RGBA").tobytes()
+        mae_p = sum(abs(a - b) for a, b in zip(got_p, pil_p)) / len(got_p)
+        assert mae_p < 2.0, f"Progressive JPEG {label} MAE vs PIL too high: {mae_p}"
 
     # Odd 1x1 JPEG + zero-entry DQT rejection
     j1 = tmp / "j_1x1.jpg"
@@ -413,7 +419,7 @@ def test_jpeg(cli: str, tmp: Path) -> None:
     zdqt.write_bytes(b"\xff\xd8\xff\xdb\x00\x43\x00" + b"\x00" * 64 + b"\xff\xd9")
     check_expect_err(cli, ["jpeg-decode", "zdqt.jpg", "x"], "InvalidData", "jpeg zero dqt", cwd=tmp)
 
-    print("PASS jpeg (4:4:4, 4:2:2, 4:2:0, gray odd, 1x1 MAE < 2.0 vs PIL, zero-DQT & progressive rejected)")
+    print("PASS jpeg (baseline + progressive 4:4:4/4:2:2/4:2:0, gray odd, 1x1 MAE < 2.0 vs PIL, zero-DQT rejected)")
 
 
 def test_webp(cli: str, tmp: Path) -> None:
@@ -696,11 +702,19 @@ def test_fuzz_and_bench(cli: str, tmp: Path) -> None:
     print("PASS native fuzz:", rf.stdout.decode().strip())
 
     # Benchmark PNG & JPEG decode vs PIL (C libpng / libjpeg-turbo)
+    # Use a textured 512x512 image so PNG compression ratio stays below strict_default's 100x cap.
+    import random
     bw, bh = 512, 512
+    rng = random.Random(42)
     px = bytearray()
     for y in range(bh):
         for x in range(bw):
-            px += bytes([(x ^ y) & 0xFF, (x * 3 + y) & 0xFF, (y * 5) & 0xFF, 255])
+            px += bytes([
+                (x // 2 + rng.randrange(48)) & 0xFF,
+                (y // 2 + rng.randrange(48)) & 0xFF,
+                (((x + y) // 4) + rng.randrange(48)) & 0xFF,
+                255,
+            ])
     im = Image.frombytes("RGBA", (bw, bh), bytes(px))
     bp = tmp / "bench.png"
     im.save(bp)

@@ -13,6 +13,14 @@ static const char *s_sole_request;
 static int s_saw_http = 0;
 static uint64_t s_http_req_counter = 0u;
 
+#ifdef SLIME_RECORD_HEAP
+typedef struct {
+    int has_copy, has_heap;
+    uint64_t copy_ops, copy_bytes;
+    uint64_t count, bytes, peak, start, live_end, new_peak, new_live;
+} heap_snap_t;
+#endif
+
 typedef struct rec_conn {
     struct rec_conn *next;
     int pipeline_ok, pipelined, overlapping_tail;
@@ -41,8 +49,7 @@ typedef struct rec_conn {
     uint64_t copy_bytes_start_hi, copy_bytes_start_lo;
     int heap_overflow;
     int has_retired_snap;
-    uint64_t r_copy_ops, r_copy_bytes, r_count, r_bytes, r_peak, r_start, r_live_end, r_new_peak, r_new_live;
-    int r_has_copy, r_has_heap;
+    heap_snap_t retired_snap;
 #endif
 } rec_conn_t;
 
@@ -213,26 +220,18 @@ void slime_runtime_record_tls_flush(void) {
     }
 }
 
+static void rec_invalidate_heap(void) {
+    atomic_store_explicit(&slime_record_heap_active, 0, memory_order_release);
+    rec_enqueue(REC_OP_HEAP_INVALID, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
+}
+
 void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
     if (!atomic_load_explicit(&slime_record_heap_active, memory_order_relaxed)) return;
     uint64_t p = (uint64_t)(uintptr_t)ptr;
-    if (!p) {
-        atomic_store_explicit(&slime_record_heap_active, 0, memory_order_release);
-        rec_enqueue(REC_OP_HEAP_INVALID, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
-        return;
-    }
+    if (!p) { rec_invalidate_heap(); return; }
     uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
     rec_tls_t *t = rec_tls_ensure(epoch);
-    if (!t) {
-        atomic_store_explicit(&slime_record_heap_active, 0, memory_order_release);
-        rec_enqueue(REC_OP_HEAP_INVALID, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
-        return;
-    }
-    if (bytes > UINT64_MAX - t->local_live) {
-        atomic_store_explicit(&slime_record_heap_active, 0, memory_order_release);
-        rec_enqueue(REC_OP_HEAP_INVALID, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
-        return;
-    }
+    if (!t || bytes > UINT64_MAX - t->local_live) { rec_invalidate_heap(); return; }
     if (t->live_n >= REC_TLS_LIVE_MAX) {
         if (!t->raw || !rec_stage_heap_in_tls_extra(t, 0u)) {
             rec_enqueue(REC_OP_NONE, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
@@ -242,11 +241,7 @@ void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
     size_t mask = REC_TLS_LIVE_CAP - 1u;
     size_t i = rec_ptr_hash(p) & mask;
     while (t->live[i].ptr) {
-        if (t->live[i].ptr == p) {
-            atomic_store_explicit(&slime_record_heap_active, 0, memory_order_release);
-            rec_enqueue(REC_OP_HEAP_INVALID, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
-            return;
-        }
+        if (t->live[i].ptr == p) { rec_invalidate_heap(); return; }
         i = (i + 1u) & mask;
     }
     t->live[i] = (rec_live_slot_t){.ptr = p, .bytes = bytes};
