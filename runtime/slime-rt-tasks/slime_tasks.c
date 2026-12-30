@@ -333,6 +333,27 @@ struct slime_task_pool_t {
     _Atomic uint64_t max_wake_latency_ns;
     struct slime_task_pool_t *pool_prev;
     struct slime_task_pool_t *pool_next;
+#elif defined(_WIN32)
+    st_mutex_t io_mu;
+    bool io_started;
+    bool io_stop;
+    int io_driver;
+    HANDLE iocp;
+    SOCKET poll_wake_rd;
+    SOCKET poll_wake_wr;
+    st_thread_t io_thread;
+    struct st_iocp_op_t *io_ops_head;
+    struct st_iocp_op_t *io_ops_tail;
+    struct st_win_poll_wait_t *win_waits_head;
+    struct st_win_ev_wait_t *ev_waits_head;
+    struct st_win_timer_t **io_timers;
+    size_t io_timers_len;
+    size_t io_timers_cap;
+    _Atomic uint64_t reactor_wake_count;
+    _Atomic uint64_t last_wake_latency_ns;
+    _Atomic uint64_t max_wake_latency_ns;
+    struct slime_task_pool_t *pool_prev;
+    struct slime_task_pool_t *pool_next;
 #endif
     /* Shared admission budget + lazy bounded blocking helper pool. */
     st_mutex_t blk_mu;
@@ -1673,12 +1694,15 @@ static st_thread_ret_t ST_THREAD_CALL worker_main(void *arg) {
     return (st_thread_ret_t)0;
 }
 
-#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
-static st_mutex_t g_io_pools_mu =
+#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__) || defined(_WIN32))
 #ifdef _WIN32
-    {0};
+static SRWLOCK g_io_pools_mu = SRWLOCK_INIT;
+static void st_io_pools_lock(void) { AcquireSRWLockExclusive(&g_io_pools_mu); }
+static void st_io_pools_unlock(void) { ReleaseSRWLockExclusive(&g_io_pools_mu); }
 #else
-    PTHREAD_MUTEX_INITIALIZER;
+static st_mutex_t g_io_pools_mu = PTHREAD_MUTEX_INITIALIZER;
+static void st_io_pools_lock(void) { st_mutex_lock(&g_io_pools_mu); }
+static void st_io_pools_unlock(void) { st_mutex_unlock(&g_io_pools_mu); }
 #endif
 static slime_task_pool_t *g_io_pools_head = NULL;
 
@@ -1688,30 +1712,35 @@ static int st_parse_env_io_driver(void) {
     if (strcmp(raw, "io_uring") == 0) return SLIME_IO_DRIVER_IO_URING;
     if (strcmp(raw, "epoll") == 0) return SLIME_IO_DRIVER_EPOLL;
     if (strcmp(raw, "kqueue") == 0) return SLIME_IO_DRIVER_KQUEUE;
-    if (strcmp(raw, "poll") == 0) return SLIME_IO_DRIVER_POLL;
+    if (strcmp(raw, "poll") == 0 || strcmp(raw, "wsapoll") == 0) return SLIME_IO_DRIVER_POLL;
     if (strcmp(raw, "iocp") == 0) return SLIME_IO_DRIVER_IOCP;
     return SLIME_IO_DRIVER_AUTO;
 }
 
 static void st_io_pool_register(slime_task_pool_t *pool) {
-    st_mutex_lock(&g_io_pools_mu);
+    st_io_pools_lock();
     pool->pool_next = g_io_pools_head;
     if (g_io_pools_head) g_io_pools_head->pool_prev = pool;
     g_io_pools_head = pool;
-    st_mutex_unlock(&g_io_pools_mu);
+    st_io_pools_unlock();
 }
 
 static void st_io_pool_unregister(slime_task_pool_t *pool) {
-    st_mutex_lock(&g_io_pools_mu);
+    st_io_pools_lock();
     if (pool->pool_prev) pool->pool_prev->pool_next = pool->pool_next;
     else if (g_io_pools_head == pool) g_io_pools_head = pool->pool_next;
     if (pool->pool_next) pool->pool_next->pool_prev = pool->pool_prev;
     pool->pool_prev = NULL;
     pool->pool_next = NULL;
-    st_mutex_unlock(&g_io_pools_mu);
+    st_io_pools_unlock();
 }
 
+#ifdef _WIN32
+static void st_win_io_stop(slime_task_pool_t *pool);
+static void st_win_io_destroy(slime_task_pool_t *pool);
+#else
 static void st_io_uring_destroy(slime_task_pool_t *pool);
+#endif
 #endif
 
 static void st_blocking_pool_shutdown(slime_task_pool_t *pool);
@@ -1751,10 +1780,22 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
     if (!pool->deterministic) {
         st_io_pool_register(pool);
     }
+#elif ST_HAS_FIBERS && defined(_WIN32)
+    st_mutex_init(&pool->io_mu);
+    pool->io_driver = st_parse_env_io_driver();
+    pool->iocp = NULL;
+    pool->poll_wake_rd = INVALID_SOCKET;
+    pool->poll_wake_wr = INVALID_SOCKET;
+    atomic_init(&pool->reactor_wake_count, 0);
+    atomic_init(&pool->last_wake_latency_ns, 0);
+    atomic_init(&pool->max_wake_latency_ns, 0);
+    if (!pool->deterministic) {
+        st_io_pool_register(pool);
+    }
 #endif
     pool->queues = (st_queue_t *)calloc(pool->num_workers, sizeof(st_queue_t));
     if (!pool->queues) {
-#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
+#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__) || defined(_WIN32))
         if (!pool->deterministic) st_io_pool_unregister(pool);
         st_mutex_destroy(&pool->io_mu);
 #endif
@@ -1835,6 +1876,9 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
         io_interrupt(pool->io_wake_wr);
         st_thread_join(pool->io_thread);
     }
+#elif ST_HAS_FIBERS && defined(_WIN32)
+    if (!pool->deterministic) st_io_pool_unregister(pool);
+    st_win_io_stop(pool);
 #endif
     st_blocking_pool_shutdown(pool);
     if (pool->workers) {
@@ -1851,6 +1895,9 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
     if (pool->io_timer_fd >= 0) close(pool->io_timer_fd);
     free(pool->io_slots);
     free(pool->io_timers);
+    st_mutex_destroy(&pool->io_mu);
+#elif ST_HAS_FIBERS && defined(_WIN32)
+    st_win_io_destroy(pool);
     st_mutex_destroy(&pool->io_mu);
 #endif
     st_cond_destroy(&pool->blk_cv);
@@ -5883,7 +5930,7 @@ bool slime_task_pool_set_io_driver(slime_task_pool_t *pool, slime_io_driver_t dr
 
 void slime_task_cancel_fd(int fd) {
     if (fd < 0) return;
-    st_mutex_lock(&g_io_pools_mu);
+    st_io_pools_lock();
     for (slime_task_pool_t *pool = g_io_pools_head; pool; pool = pool->pool_next) {
         st_wakes_t wakes = {0};
         st_mutex_lock(&pool->io_mu);
@@ -5913,7 +5960,7 @@ void slime_task_cancel_fd(int fd) {
         st_mutex_unlock(&pool->io_mu);
         publish_wakes(&wakes, pool);
     }
-    st_mutex_unlock(&g_io_pools_mu);
+    st_io_pools_unlock();
 }
 
 int slime_task_wait_fd_closing(
@@ -6268,14 +6315,1263 @@ int slime_task_io_write_owned(
     return io_owned_rw(fd, true, (void *)src, len, deadline_ns, out_n, out_errno);
 }
 #else
+#ifdef _WIN32
+/* ---------------- Windows IOCP + WSAPoll cooperative reactor ---------------- */
+#define ST_IOCP_KEY_WAKE ((ULONG_PTR)1)
+#define ST_IOCP_KEY_SOCK ((ULONG_PTR)2)
+
+static INIT_ONCE g_win_wsa_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK win_wsa_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    WSADATA wsa;
+    (void)WSAStartup(MAKEWORD(2, 2), &wsa);
+    return TRUE;
+}
+static void win_wsa_ensure(void) {
+    InitOnceExecuteOnce(&g_win_wsa_once, win_wsa_init_cb, NULL, NULL);
+}
+
+static const char *st_win_io_driver_name(int d) {
+    switch (d) {
+        case SLIME_IO_DRIVER_AUTO: return "auto";
+        case SLIME_IO_DRIVER_IOCP: return "iocp";
+        case SLIME_IO_DRIVER_POLL: return "wsapoll";
+        default: return "none";
+    }
+}
+
+static void win_io_record_wake_latency(slime_task_pool_t *pool, uint64_t enqueued_ns) {
+    if (!enqueued_ns) return;
+    uint64_t now = slime_monotonic_now_ns();
+    uint64_t lat = now > enqueued_ns ? now - enqueued_ns : 0;
+    atomic_fetch_add_explicit(&pool->reactor_wake_count, 1, memory_order_relaxed);
+    atomic_store_explicit(&pool->last_wake_latency_ns, lat, memory_order_relaxed);
+    uint64_t prev = atomic_load_explicit(&pool->max_wake_latency_ns, memory_order_relaxed);
+    while (lat > prev &&
+           !atomic_compare_exchange_weak_explicit(
+               &pool->max_wake_latency_ns, &prev, lat, memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+/* Global (SOCKET -> owning IOCP pool) table so handle reuse and cross-pool
+ * sockets are always classified safely on ERROR_INVALID_PARAMETER. */
+typedef struct st_win_sock_entry_t {
+    SOCKET sock;
+    slime_task_pool_t *pool;
+    uint8_t used;
+} st_win_sock_entry_t;
+
+static SRWLOCK g_win_sock_mu = SRWLOCK_INIT;
+static st_win_sock_entry_t *g_win_sock_tab = NULL;
+static size_t g_win_sock_cap = 0;
+static size_t g_win_sock_len = 0;
+
+static size_t win_sock_hash(SOCKET s) {
+    uint64_t x = (uint64_t)(uintptr_t)s;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
+static void win_sock_set_owner(SOCKET sock, slime_task_pool_t *pool) {
+    AcquireSRWLockExclusive(&g_win_sock_mu);
+    if ((g_win_sock_len + 1u) * 2u >= g_win_sock_cap) {
+        size_t ncap = g_win_sock_cap ? g_win_sock_cap * 2u : 128u;
+        st_win_sock_entry_t *ntab = (st_win_sock_entry_t *)calloc(ncap, sizeof(*ntab));
+        if (ntab) {
+            for (size_t i = 0; i < g_win_sock_cap; i++) {
+                if (g_win_sock_tab[i].used == 1u) {
+                    size_t idx = win_sock_hash(g_win_sock_tab[i].sock) & (ncap - 1u);
+                    while (ntab[idx].used == 1u) idx = (idx + 1u) & (ncap - 1u);
+                    ntab[idx] = g_win_sock_tab[i];
+                }
+            }
+            free(g_win_sock_tab);
+            g_win_sock_tab = ntab;
+            g_win_sock_cap = ncap;
+        }
+    }
+    if (g_win_sock_cap > 0u) {
+        size_t idx = win_sock_hash(sock) & (g_win_sock_cap - 1u);
+        size_t first_tomb = g_win_sock_cap;
+        for (;;) {
+            st_win_sock_entry_t *e = &g_win_sock_tab[idx];
+            if (e->used == 1u && e->sock == sock) {
+                e->pool = pool;
+                ReleaseSRWLockExclusive(&g_win_sock_mu);
+                return;
+            }
+            if (e->used == 2u && first_tomb == g_win_sock_cap) first_tomb = idx;
+            if (e->used == 0u) {
+                size_t put = (first_tomb < g_win_sock_cap) ? first_tomb : idx;
+                if (g_win_sock_tab[put].used == 0u) g_win_sock_len++;
+                g_win_sock_tab[put].sock = sock;
+                g_win_sock_tab[put].pool = pool;
+                g_win_sock_tab[put].used = 1u;
+                break;
+            }
+            idx = (idx + 1u) & (g_win_sock_cap - 1u);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_win_sock_mu);
+}
+
+static bool win_sock_is_owner(SOCKET sock, slime_task_pool_t *pool) {
+    bool match = false;
+    AcquireSRWLockShared(&g_win_sock_mu);
+    if (g_win_sock_cap > 0u) {
+        size_t idx = win_sock_hash(sock) & (g_win_sock_cap - 1u);
+        for (;;) {
+            const st_win_sock_entry_t *e = &g_win_sock_tab[idx];
+            if (e->used == 0u) break;
+            if (e->used == 1u && e->sock == sock) {
+                match = (e->pool == pool);
+                break;
+            }
+            idx = (idx + 1u) & (g_win_sock_cap - 1u);
+        }
+    }
+    ReleaseSRWLockShared(&g_win_sock_mu);
+    return match;
+}
+
+static void win_sock_clear_pool(slime_task_pool_t *pool) {
+    AcquireSRWLockExclusive(&g_win_sock_mu);
+    for (size_t i = 0; i < g_win_sock_cap; i++) {
+        if (g_win_sock_tab[i].used == 1u && g_win_sock_tab[i].pool == pool) {
+            g_win_sock_tab[i].used = 2u;
+            g_win_sock_tab[i].pool = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_win_sock_mu);
+}
+
+static bool win_sock_bind_iocp(slime_task_pool_t *pool, SOCKET sock) {
+    if (!pool->iocp) return false;
+    if (CreateIoCompletionPort((HANDLE)sock, pool->iocp, ST_IOCP_KEY_SOCK, 0) != NULL) {
+        win_sock_set_owner(sock, pool);
+        return true;
+    }
+    if (GetLastError() == ERROR_INVALID_PARAMETER) {
+        return win_sock_is_owner(sock, pool);
+    }
+    return false;
+}
+
+typedef struct st_win_timer_t {
+    uint64_t deadline_ns;
+    size_t idx;
+    slime_task_id_t tid;
+    uint64_t wake_enqueued_ns;
+    _Atomic uint8_t fired;
+    void *wait_node; /* optional st_win_poll_wait_t * */
+} st_win_timer_t;
+
+typedef struct st_iocp_op_t {
+    OVERLAPPED ov; /* must remain first field */
+    _Atomic int refs;
+    _Atomic uint8_t done;
+    _Atomic uint8_t cancelled;
+    _Atomic uint8_t fd_cancelled;
+    bool is_wait_only;
+    SOCKET sock;
+    DWORD bytes;
+    LONG nt_status;
+    slime_task_id_t tid;
+    uint64_t wake_enqueued_ns;
+    slime_task_pool_t *pool;
+    struct st_iocp_op_t *prev;
+    struct st_iocp_op_t *next;
+    uint8_t data[];
+} st_iocp_op_t;
+
+typedef struct st_win_poll_wait_t {
+    const int *fds;
+    const short *events;
+    short *revents;
+    size_t count;
+    int result;
+    slime_task_id_t tid;
+    uint64_t wake_enqueued_ns;
+    struct st_win_poll_wait_t *prev;
+    struct st_win_poll_wait_t *next;
+} st_win_poll_wait_t;
+
+typedef struct st_win_ev_wait_t {
+    slime_task_pool_t *pool;
+    slime_task_id_t tid;
+    const SOCKET *socks;
+    size_t count;
+    WSAEVENT event;
+    _Atomic int ready;
+    _Atomic uint8_t fd_cancelled;
+    uint64_t wake_enqueued_ns;
+    struct st_win_ev_wait_t *prev;
+    struct st_win_ev_wait_t *next;
+} st_win_ev_wait_t;
+
+static void iocp_op_unref(st_iocp_op_t *op) {
+    if (atomic_fetch_sub_explicit(&op->refs, 1, memory_order_acq_rel) == 1) {
+        free(op);
+    }
+}
+
+static void win_op_link_locked(slime_task_pool_t *pool, st_iocp_op_t *op) {
+    op->prev = pool->io_ops_tail;
+    op->next = NULL;
+    if (pool->io_ops_tail) pool->io_ops_tail->next = op;
+    else pool->io_ops_head = op;
+    pool->io_ops_tail = op;
+}
+
+static void win_op_unlink_locked(slime_task_pool_t *pool, st_iocp_op_t *op) {
+    if (op->prev) op->prev->next = op->next;
+    else if (pool->io_ops_head == op) pool->io_ops_head = op->next;
+    if (op->next) op->next->prev = op->prev;
+    else if (pool->io_ops_tail == op) pool->io_ops_tail = op->prev;
+    op->prev = NULL;
+    op->next = NULL;
+}
+
+static bool win_timer_reserve_locked(slime_task_pool_t *pool, uint64_t deadline_ns) {
+    if (deadline_ns == UINT64_MAX || pool->io_timers_len < pool->io_timers_cap) return true;
+    size_t cap = pool->io_timers_cap ? pool->io_timers_cap * 2u : 64u;
+    st_win_timer_t **grown = (st_win_timer_t **)realloc(pool->io_timers, cap * sizeof(*grown));
+    if (!grown) return false;
+    pool->io_timers = grown;
+    pool->io_timers_cap = cap;
+    return true;
+}
+
+static void win_timer_place(slime_task_pool_t *pool, size_t i, st_win_timer_t *t) {
+    pool->io_timers[i] = t;
+    t->idx = i;
+}
+
+static void win_timer_fix_locked(slime_task_pool_t *pool, size_t i, st_win_timer_t *t) {
+    st_win_timer_t **timers = pool->io_timers;
+    while (i > 0 && t->deadline_ns < timers[(i - 1u) / 2u]->deadline_ns) {
+        win_timer_place(pool, i, timers[(i - 1u) / 2u]);
+        i = (i - 1u) / 2u;
+    }
+    while (2u * i + 1u < pool->io_timers_len) {
+        size_t child = 2u * i + 1u;
+        if (child + 1u < pool->io_timers_len &&
+            timers[child + 1u]->deadline_ns < timers[child]->deadline_ns) {
+            child++;
+        }
+        if (t->deadline_ns <= timers[child]->deadline_ns) break;
+        win_timer_place(pool, i, timers[child]);
+        i = child;
+    }
+    win_timer_place(pool, i, t);
+}
+
+static void win_timer_add_locked(slime_task_pool_t *pool, st_win_timer_t *t) {
+    win_timer_fix_locked(pool, pool->io_timers_len++, t);
+}
+
+static void win_timer_remove_locked(slime_task_pool_t *pool, st_win_timer_t *t) {
+    if (t->idx == SIZE_MAX) return;
+    size_t i = t->idx;
+    t->idx = SIZE_MAX;
+    size_t last = --pool->io_timers_len;
+    if (i < last) win_timer_fix_locked(pool, i, pool->io_timers[last]);
+}
+
+static void win_poll_wait_unlink_locked(slime_task_pool_t *pool, st_win_poll_wait_t *w) {
+    if (w->prev) w->prev->next = w->next;
+    else if (pool->win_waits_head == w) pool->win_waits_head = w->next;
+    if (w->next) w->next->prev = w->prev;
+    w->prev = NULL;
+    w->next = NULL;
+}
+
+static void win_ev_wait_unlink_locked(slime_task_pool_t *pool, st_win_ev_wait_t *w) {
+    if (w->prev) w->prev->next = w->next;
+    else if (pool->ev_waits_head == w) pool->ev_waits_head = w->next;
+    if (w->next) w->next->prev = w->prev;
+    w->prev = NULL;
+    w->next = NULL;
+}
+
+static void win_io_interrupt_locked(slime_task_pool_t *pool) {
+    if (pool->io_driver == SLIME_IO_DRIVER_IOCP && pool->iocp) {
+        (void)PostQueuedCompletionStatus(pool->iocp, 0, ST_IOCP_KEY_WAKE, NULL);
+    } else if (pool->io_driver == SLIME_IO_DRIVER_POLL && pool->poll_wake_wr != INVALID_SOCKET) {
+        char b = 1;
+        (void)send(pool->poll_wake_wr, &b, 1, 0);
+    }
+}
+
+static bool win_tcp_wake_pair(SOCKET *out_rd, SOCKET *out_wr) {
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls == INVALID_SOCKET) return false;
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    int slen = (int)sizeof(sin);
+    if (bind(ls, (struct sockaddr *)&sin, slen) != 0 ||
+        listen(ls, 1) != 0 ||
+        getsockname(ls, (struct sockaddr *)&sin, &slen) != 0) {
+        closesocket(ls);
+        return false;
+    }
+    SOCKET wr = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (wr == INVALID_SOCKET) { closesocket(ls); return false; }
+    if (connect(wr, (struct sockaddr *)&sin, slen) != 0) {
+        closesocket(wr);
+        closesocket(ls);
+        return false;
+    }
+    SOCKET rd = accept(ls, NULL, NULL);
+    closesocket(ls);
+    if (rd == INVALID_SOCKET) { closesocket(wr); return false; }
+    u_long nb = 1;
+    int one = 1;
+    (void)ioctlsocket(rd, FIONBIO, &nb);
+    (void)ioctlsocket(wr, FIONBIO, &nb);
+    (void)setsockopt(rd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (int)sizeof(one));
+    (void)setsockopt(wr, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (int)sizeof(one));
+    *out_rd = rd;
+    *out_wr = wr;
+    return true;
+}
+
+static DWORD win_next_timeout_ms_locked(slime_task_pool_t *pool, uint64_t now, uint64_t chan_dl) {
+    uint64_t next = pool->io_timers_len ? pool->io_timers[0]->deadline_ns : UINT64_MAX;
+    if (chan_dl < next) next = chan_dl;
+    if (next == UINT64_MAX) return INFINITE;
+    if (next <= now) return 0;
+    uint64_t ms = (next - now + 999999ULL) / 1000000ULL;
+    return (ms > 0x7fffffffULL) ? 0x7fffffffUL : (DWORD)ms;
+}
+
+static void win_stage_due_timers_locked(
+    slime_task_pool_t *pool, st_wakes_t *wakes, uint64_t now) {
+    while (pool->io_timers_len && pool->io_timers[0]->deadline_ns <= now) {
+        st_win_timer_t *t = pool->io_timers[0];
+        win_timer_remove_locked(pool, t);
+        atomic_store_explicit(&t->fired, 1, memory_order_release);
+        t->wake_enqueued_ns = now;
+        if (t->wait_node) {
+            st_win_poll_wait_t *pw = (st_win_poll_wait_t *)t->wait_node;
+            if (pw->result == 1) {
+                pw->result = -2;
+                pw->wake_enqueued_ns = now;
+                win_poll_wait_unlink_locked(pool, pw);
+            }
+        }
+        if (t->tid) {
+            st_mutex_lock(&pool->mu);
+            stage_wake_locked(wakes, pool, t->tid);
+            st_mutex_unlock(&pool->mu);
+        }
+    }
+}
+
+static uint64_t win_poll_channels(slime_task_pool_t *pool, uint64_t now) {
+    st_mutex_lock(&pool->mu);
+    uint64_t chan_dl = pool->earliest_timer_ns;
+    st_mutex_unlock(&pool->mu);
+    if (chan_dl != UINT64_MAX && now >= chan_dl) {
+        slime_task_pool_fire_expired_timers(pool, now);
+        st_mutex_lock(&pool->mu);
+        chan_dl = pool->earliest_timer_ns;
+        st_mutex_unlock(&pool->mu);
+    }
+    return chan_dl;
+}
+
+static st_thread_ret_t ST_THREAD_CALL iocp_poller_main(void *arg) {
+    slime_task_pool_t *pool = (slime_task_pool_t *)arg;
+    OVERLAPPED_ENTRY entries[64];
+    ULONGLONG drain_deadline = 0;
+    for (;;) {
+        uint64_t chan_dl = win_poll_channels(pool, slime_monotonic_now_ns());
+        st_mutex_lock(&pool->io_mu);
+        if (pool->io_stop) {
+            if (!pool->io_ops_head) {
+                st_mutex_unlock(&pool->io_mu);
+                return (st_thread_ret_t)0;
+            }
+            if (drain_deadline == 0) {
+                for (st_iocp_op_t *op = pool->io_ops_head; op; op = op->next) {
+                    atomic_store_explicit(&op->cancelled, 1, memory_order_release);
+                    (void)CancelIoEx((HANDLE)op->sock, &op->ov);
+                }
+                drain_deadline = GetTickCount64() + 250ULL;
+            } else if (GetTickCount64() >= drain_deadline) {
+                st_mutex_unlock(&pool->io_mu);
+                return (st_thread_ret_t)0;
+            }
+        }
+        uint64_t now = slime_monotonic_now_ns();
+        DWORD timeout_ms = pool->io_stop ? 10u : win_next_timeout_ms_locked(pool, now, chan_dl);
+        HANDLE iocp = pool->iocp;
+        st_mutex_unlock(&pool->io_mu);
+
+        ULONG removed = 0;
+        BOOL ok = GetQueuedCompletionStatusEx(iocp, entries, 64, &removed, timeout_ms, FALSE);
+        uint64_t wake_now = slime_monotonic_now_ns();
+        st_wakes_t wakes = {0};
+        st_iocp_op_t *unref_list[64];
+        ULONG unref_n = 0;
+
+        st_mutex_lock(&pool->io_mu);
+        if (ok) {
+            for (ULONG i = 0; i < removed; i++) {
+                if (entries[i].lpCompletionKey == ST_IOCP_KEY_SOCK && entries[i].lpOverlapped) {
+                    st_iocp_op_t *op = (st_iocp_op_t *)entries[i].lpOverlapped;
+                    win_op_unlink_locked(pool, op);
+                    op->bytes = entries[i].dwNumberOfBytesTransferred;
+                    op->nt_status = (LONG)entries[i].Internal;
+                    op->wake_enqueued_ns = wake_now;
+                    atomic_store_explicit(&op->done, 1, memory_order_release);
+                    if (!atomic_load_explicit(&op->cancelled, memory_order_acquire) && op->tid != 0) {
+                        st_mutex_lock(&pool->mu);
+                        stage_wake_locked(&wakes, pool, op->tid);
+                        st_mutex_unlock(&pool->mu);
+                    }
+                    unref_list[unref_n++] = op;
+                }
+            }
+        }
+        win_stage_due_timers_locked(pool, &wakes, wake_now);
+        st_mutex_unlock(&pool->io_mu);
+        publish_wakes(&wakes, pool);
+        for (ULONG i = 0; i < unref_n; i++) iocp_op_unref(unref_list[i]);
+    }
+}
+
+static st_thread_ret_t ST_THREAD_CALL wsapoll_poller_main(void *arg) {
+    slime_task_pool_t *pool = (slime_task_pool_t *)arg;
+    enum { STACK_PFDS = 128 };
+    WSAPOLLFD stack_pfds[STACK_PFDS];
+    st_win_poll_wait_t *stack_owner[STACK_PFDS];
+    size_t stack_arm[STACK_PFDS];
+    WSAPOLLFD *pfds = stack_pfds;
+    st_win_poll_wait_t **owners = stack_owner;
+    size_t *arm_idx = stack_arm;
+    size_t cap = STACK_PFDS;
+
+    for (;;) {
+        uint64_t chan_dl = win_poll_channels(pool, slime_monotonic_now_ns());
+        st_mutex_lock(&pool->io_mu);
+        if (pool->io_stop) {
+            st_mutex_unlock(&pool->io_mu);
+            break;
+        }
+        size_t total = 1u;
+        for (st_win_poll_wait_t *w = pool->win_waits_head; w; w = w->next) total += w->count;
+        if (total > cap) {
+            size_t ncap = cap;
+            while (ncap < total) ncap *= 2u;
+            WSAPOLLFD *np = (WSAPOLLFD *)malloc(ncap * sizeof(*np));
+            st_win_poll_wait_t **no = (st_win_poll_wait_t **)malloc(ncap * sizeof(*no));
+            size_t *na = (size_t *)malloc(ncap * sizeof(*na));
+            if (np && no && na) {
+                if (pfds != stack_pfds) free(pfds);
+                if (owners != stack_owner) free(owners);
+                if (arm_idx != stack_arm) free(arm_idx);
+                pfds = np; owners = no; arm_idx = na; cap = ncap;
+            } else {
+                free(np); free(no); free(na);
+                total = cap;
+            }
+        }
+        pfds[0].fd = pool->poll_wake_rd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        owners[0] = NULL;
+        arm_idx[0] = 0;
+        size_t m = 1u;
+        for (st_win_poll_wait_t *w = pool->win_waits_head; w && m < total; w = w->next) {
+            for (size_t i = 0; i < w->count && m < total; i++) {
+                pfds[m].fd = (SOCKET)(intptr_t)w->fds[i];
+                pfds[m].events = w->events[i];
+                pfds[m].revents = 0;
+                owners[m] = w;
+                arm_idx[m] = i;
+                m++;
+            }
+        }
+        uint64_t now = slime_monotonic_now_ns();
+        DWORD timeout_ms = win_next_timeout_ms_locked(pool, now, chan_dl);
+        int wait_ms = (timeout_ms == INFINITE) ? -1 : (int)timeout_ms;
+        st_mutex_unlock(&pool->io_mu);
+
+        int pr = WSAPoll(pfds, (ULONG)m, wait_ms);
+        uint64_t wake_now = slime_monotonic_now_ns();
+        st_wakes_t wakes = {0};
+
+        st_mutex_lock(&pool->io_mu);
+        if (pr > 0) {
+            if (pfds[0].revents & POLLIN) {
+                char drain[64];
+                while (recv(pool->poll_wake_rd, drain, (int)sizeof(drain), 0) > 0) {}
+            }
+            for (size_t i = 1u; i < m; i++) {
+                short rev = pfds[i].revents;
+                if (!rev) continue;
+                st_win_poll_wait_t *w = owners[i];
+                if (w->result == 1) {
+                    w->revents[arm_idx[i]] = rev;
+                }
+            }
+            for (size_t i = 1u; i < m; i++) {
+                if (!pfds[i].revents) continue;
+                st_win_poll_wait_t *w = owners[i];
+                if (w->result == 1) {
+                    w->result = 0;
+                    w->wake_enqueued_ns = wake_now;
+                    win_poll_wait_unlink_locked(pool, w);
+                    if (w->tid) {
+                        st_mutex_lock(&pool->mu);
+                        stage_wake_locked(&wakes, pool, w->tid);
+                        st_mutex_unlock(&pool->mu);
+                    }
+                }
+            }
+        }
+        win_stage_due_timers_locked(pool, &wakes, wake_now);
+        st_mutex_unlock(&pool->io_mu);
+        publish_wakes(&wakes, pool);
+    }
+
+    if (pfds != stack_pfds) free(pfds);
+    if (owners != stack_owner) free(owners);
+    if (arm_idx != stack_arm) free(arm_idx);
+    return (st_thread_ret_t)0;
+}
+
+static bool ensure_win_io_poller_locked(slime_task_pool_t *pool) {
+    if (pool->io_started) return true;
+    if (pool->io_stop) return false;
+    win_wsa_ensure();
+    int chosen = pool->io_driver;
+    if (chosen == SLIME_IO_DRIVER_AUTO) chosen = SLIME_IO_DRIVER_IOCP;
+    if (chosen == SLIME_IO_DRIVER_IOCP) {
+        pool->iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+        if (!pool->iocp) chosen = SLIME_IO_DRIVER_POLL;
+    }
+    if (chosen == SLIME_IO_DRIVER_POLL) {
+        if (!win_tcp_wake_pair(&pool->poll_wake_rd, &pool->poll_wake_wr)) return false;
+    } else if (chosen != SLIME_IO_DRIVER_IOCP) {
+        return false;
+    }
+    pool->io_driver = chosen;
+    st_thread_ret_t (ST_THREAD_CALL *fn)(void *) =
+        (chosen == SLIME_IO_DRIVER_IOCP) ? iocp_poller_main : wsapoll_poller_main;
+    if (!st_thread_start(&pool->io_thread, fn, pool)) {
+        if (pool->iocp) { CloseHandle(pool->iocp); pool->iocp = NULL; }
+        if (pool->poll_wake_rd != INVALID_SOCKET) { closesocket(pool->poll_wake_rd); pool->poll_wake_rd = INVALID_SOCKET; }
+        if (pool->poll_wake_wr != INVALID_SOCKET) { closesocket(pool->poll_wake_wr); pool->poll_wake_wr = INVALID_SOCKET; }
+        return false;
+    }
+    pool->io_started = true;
+    return true;
+}
+
+static void st_win_io_stop(slime_task_pool_t *pool) {
+    st_mutex_lock(&pool->io_mu);
+    pool->io_stop = true;
+    for (st_win_ev_wait_t *w = pool->ev_waits_head; w; w = w->next) {
+        atomic_store_explicit(&w->fd_cancelled, 1, memory_order_release);
+        (void)WSASetEvent(w->event);
+    }
+    bool started = pool->io_started;
+    if (started) win_io_interrupt_locked(pool);
+    st_mutex_unlock(&pool->io_mu);
+    if (started) st_thread_join(pool->io_thread);
+}
+
+static void st_win_io_destroy(slime_task_pool_t *pool) {
+    win_sock_clear_pool(pool);
+    if (pool->iocp) { CloseHandle(pool->iocp); pool->iocp = NULL; }
+    if (pool->poll_wake_rd != INVALID_SOCKET) { closesocket(pool->poll_wake_rd); pool->poll_wake_rd = INVALID_SOCKET; }
+    if (pool->poll_wake_wr != INVALID_SOCKET) { closesocket(pool->poll_wake_wr); pool->poll_wake_wr = INVALID_SOCKET; }
+    free(pool->io_timers);
+    pool->io_timers = NULL;
+    pool->io_timers_len = 0;
+    pool->io_timers_cap = 0;
+}
+
+static void st_io_notify_channel_deadline(slime_task_pool_t *pool) {
+    if (!pool || pool->deterministic) return;
+    st_mutex_lock(&pool->io_mu);
+    if (pool->io_started || ensure_win_io_poller_locked(pool)) {
+        win_io_interrupt_locked(pool);
+    }
+    st_mutex_unlock(&pool->io_mu);
+}
+
+const char *slime_task_pool_io_driver(slime_task_pool_t *pool) {
+    if (!pool || pool->deterministic) return "none";
+    st_mutex_lock(&pool->io_mu);
+    int d = pool->io_driver;
+    if (d == SLIME_IO_DRIVER_AUTO) {
+        if (ensure_win_io_poller_locked(pool)) d = pool->io_driver;
+    }
+    st_mutex_unlock(&pool->io_mu);
+    return st_win_io_driver_name(d);
+}
+
+bool slime_task_pool_set_io_driver(slime_task_pool_t *pool, slime_io_driver_t driver) {
+    if (!pool || pool->deterministic) return false;
+    if (driver != SLIME_IO_DRIVER_AUTO && driver != SLIME_IO_DRIVER_IOCP &&
+        driver != SLIME_IO_DRIVER_POLL) {
+        return false;
+    }
+    st_mutex_lock(&pool->io_mu);
+    bool ok = !pool->io_started;
+    if (ok) pool->io_driver = (int)driver;
+    st_mutex_unlock(&pool->io_mu);
+    return ok;
+}
+
+void slime_task_cancel_fd(int fd) {
+    if (fd < 0) return;
+    SOCKET sock = (SOCKET)(intptr_t)fd;
+    st_io_pools_lock();
+    for (slime_task_pool_t *pool = g_io_pools_head; pool; pool = pool->pool_next) {
+        st_wakes_t wakes = {0};
+        st_mutex_lock(&pool->io_mu);
+        for (st_iocp_op_t *op = pool->io_ops_head; op; op = op->next) {
+            if (op->sock == sock && !atomic_load_explicit(&op->cancelled, memory_order_acquire)) {
+                atomic_store_explicit(&op->fd_cancelled, 1, memory_order_release);
+                (void)CancelIoEx((HANDLE)sock, &op->ov);
+                if (op->tid) {
+                    st_mutex_lock(&pool->mu);
+                    stage_wake_locked(&wakes, pool, op->tid);
+                    st_mutex_unlock(&pool->mu);
+                }
+            }
+        }
+        for (st_win_poll_wait_t *pw = pool->win_waits_head; pw; ) {
+            st_win_poll_wait_t *next = pw->next;
+            bool match = false;
+            for (size_t i = 0; i < pw->count; i++) {
+                if ((SOCKET)(intptr_t)pw->fds[i] == sock) { match = true; break; }
+            }
+            if (match && pw->result == 1) {
+                pw->result = -3;
+                win_poll_wait_unlink_locked(pool, pw);
+                if (pw->tid) {
+                    st_mutex_lock(&pool->mu);
+                    stage_wake_locked(&wakes, pool, pw->tid);
+                    st_mutex_unlock(&pool->mu);
+                }
+            }
+            pw = next;
+        }
+        for (st_win_ev_wait_t *ew = pool->ev_waits_head; ew; ew = ew->next) {
+            for (size_t i = 0; i < ew->count; i++) {
+                if (ew->socks[i] == sock) {
+                    atomic_store_explicit(&ew->fd_cancelled, 1, memory_order_release);
+                    (void)WSASetEvent(ew->event);
+                    break;
+                }
+            }
+        }
+        st_mutex_unlock(&pool->io_mu);
+        publish_wakes(&wakes, pool);
+    }
+    st_io_pools_unlock();
+}
+
+static int win_nt_status_to_errno(LONG st) {
+    if (st == 0) return 0;
+    if (st == (LONG)0xC0000120L) return ECANCELED; /* STATUS_CANCELLED */
+    if (st == (LONG)0xC000020DL) return ECONNRESET; /* STATUS_CONNECTION_RESET */
+    if (st == (LONG)0xC0000241L) return ECONNABORTED; /* STATUS_CONNECTION_ABORTED */
+    if (st == (LONG)0xC0000011L) return 0; /* STATUS_END_OF_FILE */
+    return EIO;
+}
+
+static int win_wait_timer_only(slime_task_pool_t *pool, st_fiber_t *fib, uint64_t deadline_ns,
+                               const _Atomic uint8_t *closing) {
+    if (deadline_ns == UINT64_MAX) {
+        while (!fib->frame->cancelled && !(closing && atomic_load_explicit(closing, memory_order_acquire))) {
+            st_fiber_yield(fib);
+        }
+        return (closing && atomic_load_explicit(closing, memory_order_acquire)) ? -3 : -2;
+    }
+    st_win_timer_t t;
+    memset(&t, 0, sizeof(t));
+    t.deadline_ns = deadline_ns;
+    t.idx = SIZE_MAX;
+    t.tid = fib->tid;
+    atomic_init(&t.fired, 0);
+    st_mutex_lock(&pool->io_mu);
+    if (closing && atomic_load_explicit(closing, memory_order_acquire)) {
+        st_mutex_unlock(&pool->io_mu);
+        return -3;
+    }
+    if (!ensure_win_io_poller_locked(pool) || !win_timer_reserve_locked(pool, deadline_ns)) {
+        st_mutex_unlock(&pool->io_mu);
+        return -1;
+    }
+    bool earlier = !pool->io_timers_len || deadline_ns < pool->io_timers[0]->deadline_ns;
+    win_timer_add_locked(pool, &t);
+    if (earlier) win_io_interrupt_locked(pool);
+    while (!atomic_load_explicit(&t.fired, memory_order_acquire)) {
+        if (closing && atomic_load_explicit(closing, memory_order_acquire)) {
+            win_timer_remove_locked(pool, &t);
+            st_mutex_unlock(&pool->io_mu);
+            return -3;
+        }
+        if (fib->frame->cancelled || slime_monotonic_now_ns() >= deadline_ns) {
+            win_timer_remove_locked(pool, &t);
+            st_mutex_unlock(&pool->io_mu);
+            return -2;
+        }
+        st_mutex_unlock(&pool->io_mu);
+        st_fiber_yield(fib);
+        st_mutex_lock(&pool->io_mu);
+    }
+    uint64_t enq = t.wake_enqueued_ns;
+    st_mutex_unlock(&pool->io_mu);
+    win_io_record_wake_latency(pool, enq);
+    return -2;
+}
+
+static VOID CALLBACK win_ev_wait_cb(PVOID ctx, BOOLEAN timed_out) {
+    st_win_ev_wait_t *w = (st_win_ev_wait_t *)ctx;
+    w->wake_enqueued_ns = slime_monotonic_now_ns();
+    atomic_store_explicit(&w->ready, timed_out ? 2 : 1, memory_order_release);
+    wake_task(w->pool, w->tid);
+}
+
+static int win_wait_fds_event(slime_task_pool_t *pool, st_fiber_t *fib,
+                              const int *fds, const short *events, short *out_revents,
+                              size_t count, uint64_t deadline_ns, const _Atomic uint8_t *closing) {
+    enum { STACK_N = 64 };
+    WSAPOLLFD stack_p[STACK_N];
+    SOCKET stack_s[STACK_N];
+    WSAPOLLFD *pfds = count <= STACK_N ? stack_p : (WSAPOLLFD *)malloc(count * sizeof(*pfds));
+    SOCKET *socks = count <= STACK_N ? stack_s : (SOCKET *)malloc(count * sizeof(*socks));
+    if (!pfds || !socks) {
+        if (pfds != stack_p) free(pfds);
+        if (socks != stack_s) free(socks);
+        return -1;
+    }
+    for (size_t i = 0; i < count; i++) {
+        socks[i] = (SOCKET)(intptr_t)fds[i];
+        pfds[i].fd = socks[i];
+        pfds[i].events = events[i];
+        pfds[i].revents = 0;
+    }
+    int quick = WSAPoll(pfds, (ULONG)count, 0);
+    if (quick > 0) {
+        for (size_t i = 0; i < count; i++) out_revents[i] = pfds[i].revents;
+        if (pfds != stack_p) free(pfds);
+        if (socks != stack_s) free(socks);
+        return 0;
+    }
+    WSAEVENT ev = WSACreateEvent();
+    if (ev == WSA_INVALID_EVENT) {
+        if (pfds != stack_p) free(pfds);
+        if (socks != stack_s) free(socks);
+        return -1;
+    }
+    st_win_ev_wait_t ew;
+    memset(&ew, 0, sizeof(ew));
+    ew.pool = pool;
+    ew.tid = fib->tid;
+    ew.socks = socks;
+    ew.count = count;
+    ew.event = ev;
+    atomic_init(&ew.ready, 0);
+    atomic_init(&ew.fd_cancelled, 0);
+
+    st_mutex_lock(&pool->io_mu);
+    if (closing && atomic_load_explicit(closing, memory_order_acquire)) {
+        st_mutex_unlock(&pool->io_mu);
+        WSACloseEvent(ev);
+        if (pfds != stack_p) free(pfds);
+        if (socks != stack_s) free(socks);
+        return -3;
+    }
+    ew.next = pool->ev_waits_head;
+    if (pool->ev_waits_head) pool->ev_waits_head->prev = &ew;
+    pool->ev_waits_head = &ew;
+    st_mutex_unlock(&pool->io_mu);
+
+    size_t selected = 0;
+    int sel_rc = 0;
+    for (size_t i = 0; i < count; i++) {
+        long mask = 0;
+        if (events[i] & POLLIN) mask |= FD_READ | FD_ACCEPT | FD_CLOSE;
+        if (events[i] & POLLOUT) mask |= FD_WRITE | FD_CONNECT | FD_CLOSE;
+        if (WSAEventSelect(socks[i], ev, mask) == SOCKET_ERROR) {
+            int e = WSAGetLastError();
+            errno = (e == WSAENOTSOCK) ? EBADF : EINVAL;
+            sel_rc = -1;
+            break;
+        }
+        selected++;
+    }
+    int ret = -1;
+    if (sel_rc == 0) {
+        uint64_t now = slime_monotonic_now_ns();
+        DWORD timeout_ms = INFINITE;
+        if (deadline_ns != UINT64_MAX) {
+            if (now >= deadline_ns) { ret = -2; goto cleanup; }
+            uint64_t ms = (deadline_ns - now + 999999ULL) / 1000000ULL;
+            timeout_ms = (ms > 0x7fffffffULL) ? 0x7fffffffUL : (DWORD)ms;
+        }
+        /* Re-check after WSAEventSelect so readiness racing select cannot sleep. */
+        int recheck = WSAPoll(pfds, (ULONG)count, 0);
+        if (recheck > 0) {
+            for (size_t i = 0; i < count; i++) out_revents[i] = pfds[i].revents;
+            ret = 0;
+            goto cleanup;
+        }
+        HANDLE wh = NULL;
+        if (!RegisterWaitForSingleObject(&wh, ev, win_ev_wait_cb, &ew, timeout_ms, WT_EXECUTEONLYONCE)) {
+            ret = -1;
+            goto cleanup;
+        }
+        while (atomic_load_explicit(&ew.ready, memory_order_acquire) == 0 &&
+               !atomic_load_explicit(&ew.fd_cancelled, memory_order_acquire) &&
+               !fib->frame->cancelled) {
+            st_fiber_yield(fib);
+        }
+        (void)UnregisterWaitEx(wh, INVALID_HANDLE_VALUE);
+        win_io_record_wake_latency(pool, ew.wake_enqueued_ns);
+        st_mutex_lock(&pool->mu);
+        st_task_entry_t *e = slot_get_locked(pool, fib->tid);
+        if (e && e->status == ST_RUNNING) e->woken = 0;
+        st_mutex_unlock(&pool->mu);
+        if (atomic_load_explicit(&ew.fd_cancelled, memory_order_acquire) ||
+            (closing && atomic_load_explicit(closing, memory_order_acquire))) {
+            ret = -3;
+        } else if (fib->frame->cancelled || atomic_load_explicit(&ew.ready, memory_order_acquire) == 2) {
+            ret = -2;
+        } else {
+            for (size_t i = 0; i < count; i++) pfds[i].revents = 0;
+            int n = WSAPoll(pfds, (ULONG)count, 0);
+            if (n >= 0) {
+                for (size_t i = 0; i < count; i++) out_revents[i] = pfds[i].revents;
+                ret = 0;
+            }
+        }
+    }
+cleanup:
+    for (size_t i = 0; i < selected; i++) (void)WSAEventSelect(socks[i], NULL, 0);
+    st_mutex_lock(&pool->io_mu);
+    win_ev_wait_unlink_locked(pool, &ew);
+    st_mutex_unlock(&pool->io_mu);
+    WSACloseEvent(ev);
+    if (pfds != stack_p) free(pfds);
+    if (socks != stack_s) free(socks);
+    return ret;
+}
+
+static int win_wait_fd_iocp_pollin(slime_task_pool_t *pool, st_fiber_t *fib,
+                                   SOCKET sock, uint64_t deadline_ns,
+                                   short *out_revents, const _Atomic uint8_t *closing) {
+    st_iocp_op_t *op = (st_iocp_op_t *)calloc(1, sizeof(*op) + 1u);
+    if (!op) return -1;
+    atomic_init(&op->refs, 2);
+    atomic_init(&op->done, 0);
+    atomic_init(&op->cancelled, 0);
+    atomic_init(&op->fd_cancelled, 0);
+    op->is_wait_only = true;
+    op->sock = sock;
+    op->tid = fib->tid;
+    op->pool = pool;
+
+    st_win_timer_t t;
+    memset(&t, 0, sizeof(t));
+    t.deadline_ns = deadline_ns;
+    t.idx = SIZE_MAX;
+    t.tid = fib->tid;
+    atomic_init(&t.fired, 0);
+
+    st_mutex_lock(&pool->io_mu);
+    if (closing && atomic_load_explicit(closing, memory_order_acquire)) {
+        st_mutex_unlock(&pool->io_mu);
+        free(op);
+        return -3;
+    }
+    if (!ensure_win_io_poller_locked(pool) || !win_timer_reserve_locked(pool, deadline_ns)) {
+        st_mutex_unlock(&pool->io_mu);
+        free(op);
+        return -1;
+    }
+    if (!win_sock_bind_iocp(pool, sock)) {
+        st_mutex_unlock(&pool->io_mu);
+        free(op);
+        return 1; /* fall back to WSAEventSelect */
+    }
+    win_op_link_locked(pool, op);
+    WSABUF empty = { 0, NULL };
+    DWORD flags = 0, got = 0;
+    int wrc = WSARecv(sock, &empty, 1, &got, &flags, &op->ov, NULL);
+    if (wrc == SOCKET_ERROR) {
+        int e = WSAGetLastError();
+        if (e != WSA_IO_PENDING) {
+            win_op_unlink_locked(pool, op);
+            st_mutex_unlock(&pool->io_mu);
+            free(op);
+            if (e == WSAENOTCONN) return 1; /* fall back */
+            if (e == WSAECONNRESET || e == WSAESHUTDOWN || e == WSAECONNABORTED) {
+                if (out_revents) *out_revents = POLLIN | POLLERR | POLLHUP;
+                return 0;
+            }
+            errno = (e == WSAENOTSOCK) ? EBADF : EINVAL;
+            return -1;
+        }
+    }
+    if (deadline_ns != UINT64_MAX) {
+        bool earlier = !pool->io_timers_len || deadline_ns < pool->io_timers[0]->deadline_ns;
+        win_timer_add_locked(pool, &t);
+        if (earlier) win_io_interrupt_locked(pool);
+    }
+    while (!atomic_load_explicit(&op->done, memory_order_acquire)) {
+        if (atomic_load_explicit(&op->fd_cancelled, memory_order_acquire) ||
+            (closing && atomic_load_explicit(closing, memory_order_acquire)) ||
+            fib->frame->cancelled ||
+            atomic_load_explicit(&t.fired, memory_order_acquire) ||
+            (deadline_ns != UINT64_MAX && slime_monotonic_now_ns() >= deadline_ns)) {
+            int rc = (atomic_load_explicit(&op->fd_cancelled, memory_order_acquire) ||
+                      (closing && atomic_load_explicit(closing, memory_order_acquire))) ? -3 : -2;
+            atomic_store_explicit(&op->cancelled, 1, memory_order_release);
+            op->tid = 0;
+            win_timer_remove_locked(pool, &t);
+            (void)CancelIoEx((HANDLE)sock, &op->ov);
+            st_mutex_unlock(&pool->io_mu);
+            iocp_op_unref(op);
+            return rc;
+        }
+        st_mutex_unlock(&pool->io_mu);
+        st_fiber_yield(fib);
+        st_mutex_lock(&pool->io_mu);
+    }
+    win_timer_remove_locked(pool, &t);
+    LONG ntst = op->nt_status;
+    uint64_t enq = op->wake_enqueued_ns;
+    bool fdc = atomic_load_explicit(&op->fd_cancelled, memory_order_acquire) != 0;
+    st_mutex_unlock(&pool->io_mu);
+    win_io_record_wake_latency(pool, enq);
+    iocp_op_unref(op);
+    if (fdc || (closing && atomic_load_explicit(closing, memory_order_acquire))) return -3;
+    if (ntst == (LONG)0xC0000120L) return -2;
+    if (out_revents) *out_revents = (ntst == 0) ? POLLIN : (POLLIN | POLLERR | POLLHUP);
+    return 0;
+}
+
+static int win_wait_fds_wsapoll(slime_task_pool_t *pool, st_fiber_t *fib,
+                                const int *fds, const short *events, short *out_revents,
+                                size_t count, uint64_t deadline_ns, const _Atomic uint8_t *closing) {
+    st_win_poll_wait_t pw;
+    memset(&pw, 0, sizeof(pw));
+    pw.fds = fds;
+    pw.events = events;
+    pw.revents = out_revents;
+    pw.count = count;
+    pw.result = 1;
+    pw.tid = fib->tid;
+    st_win_timer_t t;
+    memset(&t, 0, sizeof(t));
+    t.deadline_ns = deadline_ns;
+    t.idx = SIZE_MAX;
+    t.tid = fib->tid;
+    t.wait_node = &pw;
+    atomic_init(&t.fired, 0);
+
+    st_mutex_lock(&pool->io_mu);
+    if (closing && atomic_load_explicit(closing, memory_order_acquire)) {
+        st_mutex_unlock(&pool->io_mu);
+        return -3;
+    }
+    if (!ensure_win_io_poller_locked(pool) || !win_timer_reserve_locked(pool, deadline_ns)) {
+        st_mutex_unlock(&pool->io_mu);
+        return -1;
+    }
+    pw.next = pool->win_waits_head;
+    if (pool->win_waits_head) pool->win_waits_head->prev = &pw;
+    pool->win_waits_head = &pw;
+    if (deadline_ns != UINT64_MAX) win_timer_add_locked(pool, &t);
+    win_io_interrupt_locked(pool);
+    while (pw.result == 1) {
+        if (closing && atomic_load_explicit(closing, memory_order_acquire)) {
+            pw.result = -3;
+            win_poll_wait_unlink_locked(pool, &pw);
+            break;
+        }
+        if (fib->frame->cancelled || (deadline_ns != UINT64_MAX && slime_monotonic_now_ns() >= deadline_ns)) {
+            pw.result = -2;
+            win_poll_wait_unlink_locked(pool, &pw);
+            break;
+        }
+        st_mutex_unlock(&pool->io_mu);
+        st_fiber_yield(fib);
+        st_mutex_lock(&pool->io_mu);
+    }
+    win_timer_remove_locked(pool, &t);
+    int res = pw.result;
+    uint64_t enq = pw.wake_enqueued_ns;
+    st_mutex_unlock(&pool->io_mu);
+    win_io_record_wake_latency(pool, enq);
+    return res;
+}
+
+int slime_task_wait_fd_closing(
+    int fd, short events, uint64_t deadline_ns, short *out_revents, const void *closing_ptr) {
+    const _Atomic uint8_t *closing = (const _Atomic uint8_t *)closing_ptr;
+    st_fiber_t *fib = st_get_cur_fiber();
+    if (!fib || !fib->pool || fib->pool->deterministic) return 1;
+    if (deadline_ns == 0) return 1;
+    if (closing && atomic_load_explicit(closing, memory_order_acquire)) return -3;
+    if (fib->frame->cancelled || (deadline_ns != UINT64_MAX && slime_monotonic_now_ns() >= deadline_ns)) return -2;
+    if (fd < 0 || !(events & (POLLIN | POLLOUT))) {
+        errno = fd < 0 ? EBADF : EINVAL;
+        return -1;
+    }
+    slime_task_pool_t *pool = fib->pool;
+    st_mutex_lock(&pool->io_mu);
+    bool started_ok = ensure_win_io_poller_locked(pool);
+    int drv = pool->io_driver;
+    st_mutex_unlock(&pool->io_mu);
+    if (!started_ok) return -1;
+
+    short rev = 0;
+    if (drv == SLIME_IO_DRIVER_POLL) {
+        int rc = win_wait_fds_wsapoll(pool, fib, &fd, &events, &rev, 1, deadline_ns, closing);
+        if (rc == 0 && out_revents) *out_revents = rev;
+        return rc;
+    }
+    SOCKET sock = (SOCKET)(intptr_t)fd;
+    if (events == POLLIN) {
+        int listening = 0;
+        int optlen = (int)sizeof(listening);
+        if (getsockopt(sock, SOL_SOCKET, SO_ACCEPTCONN, (char *)&listening, &optlen) == 0 && listening == 0) {
+            int rc = win_wait_fd_iocp_pollin(pool, fib, sock, deadline_ns, &rev, closing);
+            if (rc != 1) {
+                if (rc == 0 && out_revents) *out_revents = rev;
+                return rc;
+            }
+        }
+    }
+    int rc = win_wait_fds_event(pool, fib, &fd, &events, &rev, 1, deadline_ns, closing);
+    if (rc == 0 && out_revents) *out_revents = rev;
+    return rc;
+}
+
+int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
+    return slime_task_wait_fd_closing(fd, events, deadline_ns, out_revents, NULL);
+}
+
+int slime_task_wait_fds_closing(const int *fds, const short *events, short *out_revents,
+                                size_t count, uint64_t deadline_ns, const void *closing_ptr) {
+    const _Atomic uint8_t *closing = (const _Atomic uint8_t *)closing_ptr;
+    st_fiber_t *fib = st_get_cur_fiber();
+    if (!fib || !fib->pool || fib->pool->deterministic) return 1;
+    if (deadline_ns == 0) return 1;
+    if (closing && atomic_load_explicit(closing, memory_order_acquire)) return -3;
+    if (fib->frame->cancelled || (deadline_ns != UINT64_MAX && slime_monotonic_now_ns() >= deadline_ns)) return -2;
+    if (count == 0) return win_wait_timer_only(fib->pool, fib, deadline_ns, closing);
+    if (!fds || !events || !out_revents) { errno = EINVAL; return -1; }
+    for (size_t i = 0; i < count; i++) {
+        out_revents[i] = 0;
+        if (fds[i] < 0 || !(events[i] & (POLLIN | POLLOUT))) {
+            errno = fds[i] < 0 ? EBADF : EINVAL;
+            return -1;
+        }
+    }
+    if (count == 1) {
+        return slime_task_wait_fd_closing(fds[0], events[0], deadline_ns, &out_revents[0], closing_ptr);
+    }
+    slime_task_pool_t *pool = fib->pool;
+    st_mutex_lock(&pool->io_mu);
+    bool started_ok = ensure_win_io_poller_locked(pool);
+    int drv = pool->io_driver;
+    st_mutex_unlock(&pool->io_mu);
+    if (!started_ok) return -1;
+    if (drv == SLIME_IO_DRIVER_POLL) {
+        return win_wait_fds_wsapoll(pool, fib, fds, events, out_revents, count, deadline_ns, closing);
+    }
+    return win_wait_fds_event(pool, fib, fds, events, out_revents, count, deadline_ns, closing);
+}
+
+int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
+                        size_t count, uint64_t deadline_ns) {
+    return slime_task_wait_fds_closing(fds, events, out_revents, count, deadline_ns, NULL);
+}
+
+static int win_io_owned_rw_fallback(
+    SOCKET sock, bool is_write, uint8_t *op_buf, size_t len, uint64_t deadline_ns, size_t *out_n, int *out_errno) {
+    int fd = (int)(intptr_t)sock;
+    for (;;) {
+        int chunk = len > (size_t)INT_MAX ? INT_MAX : (int)len;
+        int n = is_write ? send(sock, (const char *)op_buf, chunk, 0)
+                         : recv(sock, (char *)op_buf, chunk, 0);
+        if (n >= 0) {
+            if (out_n) *out_n = (size_t)n;
+            return 0;
+        }
+        int e = WSAGetLastError();
+        if (e == WSAEINTR) continue;
+        if (e != WSAEWOULDBLOCK) {
+            if (out_errno) *out_errno = EIO;
+            return -1;
+        }
+        if (deadline_ns == 0) {
+            if (out_errno) *out_errno = EWOULDBLOCK;
+            return -1;
+        }
+        int w = slime_task_wait_fd(fd, is_write ? POLLOUT : POLLIN, deadline_ns, NULL);
+        if (w < 0) {
+            if (w == -1 && out_errno) *out_errno = errno;
+            return w;
+        }
+    }
+}
+
+static int win_io_owned_rw(
+    int fd, bool is_write, void *user_buf, size_t len, uint64_t deadline_ns, size_t *out_n, int *out_errno) {
+    if (out_n) *out_n = 0;
+    if (out_errno) *out_errno = 0;
+    if (fd < 0 || (len > 0 && !user_buf)) {
+        if (out_errno) *out_errno = fd < 0 ? EBADF : EINVAL;
+        return -1;
+    }
+    st_fiber_t *fib = st_get_cur_fiber();
+    if (!fib || !fib->pool || fib->pool->deterministic) return 1;
+    if (fib->frame->cancelled ||
+        (deadline_ns != 0 && deadline_ns != UINT64_MAX && slime_monotonic_now_ns() >= deadline_ns)) {
+        return -2;
+    }
+    SOCKET sock = (SOCKET)(intptr_t)fd;
+    st_iocp_op_t *op = (st_iocp_op_t *)calloc(1, sizeof(*op) + (len ? len : 1u));
+    if (!op) {
+        if (out_errno) *out_errno = ENOMEM;
+        return -1;
+    }
+    if (is_write && len > 0) memcpy(op->data, user_buf, len);
+    if (deadline_ns == 0) {
+        size_t got = 0;
+        int fb = win_io_owned_rw_fallback(sock, is_write, op->data, len, 0, &got, out_errno);
+        if (fb == 0) {
+            if (!is_write && got > 0) memcpy(user_buf, op->data, got);
+            if (out_n) *out_n = got;
+        }
+        free(op);
+        return fb;
+    }
+
+    slime_task_pool_t *pool = fib->pool;
+    st_mutex_lock(&pool->io_mu);
+    if (ensure_win_io_poller_locked(pool) && pool->io_driver == SLIME_IO_DRIVER_IOCP &&
+        win_sock_bind_iocp(pool, sock) && win_timer_reserve_locked(pool, deadline_ns)) {
+        atomic_init(&op->refs, 2);
+        op->sock = sock;
+        op->tid = fib->tid;
+        op->pool = pool;
+        win_op_link_locked(pool, op);
+
+        WSABUF wbuf;
+        wbuf.buf = (CHAR *)op->data;
+        wbuf.len = (ULONG)(len > (size_t)ULONG_MAX ? ULONG_MAX : len);
+        DWORD got = 0, flags = 0;
+        int wrc = is_write ? WSASend(sock, &wbuf, 1, &got, 0, &op->ov, NULL)
+                           : WSARecv(sock, &wbuf, 1, &got, &flags, &op->ov, NULL);
+        if (wrc == SOCKET_ERROR) {
+            int e = WSAGetLastError();
+            if (e != WSA_IO_PENDING) {
+                win_op_unlink_locked(pool, op);
+                st_mutex_unlock(&pool->io_mu);
+                if (e == WSAENOTSOCK || e == WSAEINVAL) {
+                    size_t n = 0;
+                    int fb = win_io_owned_rw_fallback(sock, is_write, op->data, len, deadline_ns, &n, out_errno);
+                    if (fb == 0) {
+                        if (!is_write && n > 0) memcpy(user_buf, op->data, n);
+                        if (out_n) *out_n = n;
+                    }
+                    free(op);
+                    return fb;
+                }
+                if (out_errno) *out_errno = (e == WSAECONNRESET) ? ECONNRESET : EIO;
+                free(op);
+                return -1;
+            }
+        }
+        st_win_timer_t t;
+        memset(&t, 0, sizeof(t));
+        t.deadline_ns = deadline_ns;
+        t.idx = SIZE_MAX;
+        t.tid = fib->tid;
+        atomic_init(&t.fired, 0);
+        if (deadline_ns != UINT64_MAX) {
+            bool earlier = !pool->io_timers_len || deadline_ns < pool->io_timers[0]->deadline_ns;
+            win_timer_add_locked(pool, &t);
+            if (earlier) win_io_interrupt_locked(pool);
+        }
+        while (!atomic_load_explicit(&op->done, memory_order_acquire)) {
+            if (fib->frame->cancelled ||
+                atomic_load_explicit(&op->fd_cancelled, memory_order_acquire) ||
+                atomic_load_explicit(&t.fired, memory_order_acquire) ||
+                (deadline_ns != UINT64_MAX && slime_monotonic_now_ns() >= deadline_ns)) {
+                int rc = atomic_load_explicit(&op->fd_cancelled, memory_order_acquire) ? -3 : -2;
+                atomic_store_explicit(&op->cancelled, 1, memory_order_release);
+                op->tid = 0;
+                win_timer_remove_locked(pool, &t);
+                (void)CancelIoEx((HANDLE)sock, &op->ov);
+                st_mutex_unlock(&pool->io_mu);
+                iocp_op_unref(op);
+                return rc;
+            }
+            st_mutex_unlock(&pool->io_mu);
+            st_fiber_yield(fib);
+            st_mutex_lock(&pool->io_mu);
+        }
+        win_timer_remove_locked(pool, &t);
+        DWORD xfer = op->bytes;
+        LONG ntst = op->nt_status;
+        uint64_t enq = op->wake_enqueued_ns;
+        st_mutex_unlock(&pool->io_mu);
+        win_io_record_wake_latency(pool, enq);
+        if (ntst == 0 || ntst == (LONG)0xC0000011L) {
+            size_t n = (ntst == 0) ? (size_t)xfer : 0u;
+            if (!is_write && n > 0) memcpy(user_buf, op->data, n);
+            if (out_n) *out_n = n;
+            iocp_op_unref(op);
+            return 0;
+        }
+        if (out_errno) *out_errno = win_nt_status_to_errno(ntst);
+        iocp_op_unref(op);
+        return -1;
+    }
+    st_mutex_unlock(&pool->io_mu);
+    size_t got = 0;
+    int fb = win_io_owned_rw_fallback(sock, is_write, op->data, len, deadline_ns, &got, out_errno);
+    if (fb == 0) {
+        if (!is_write && got > 0) memcpy(user_buf, op->data, got);
+        if (out_n) *out_n = got;
+    }
+    free(op);
+    return fb;
+}
+
+int slime_task_io_read_owned(
+    int fd, uint8_t *dst, size_t cap, uint64_t deadline_ns, size_t *out_n, int *out_errno) {
+    return win_io_owned_rw(fd, false, dst, cap, deadline_ns, out_n, out_errno);
+}
+
+int slime_task_io_write_owned(
+    int fd, const uint8_t *src, size_t len, uint64_t deadline_ns, size_t *out_n, int *out_errno) {
+    return win_io_owned_rw(fd, true, (void *)src, len, deadline_ns, out_n, out_errno);
+}
+#else
 static void st_io_notify_channel_deadline(slime_task_pool_t *pool) { (void)pool; }
 const char *slime_task_pool_io_driver(slime_task_pool_t *pool) {
     (void)pool;
-#ifdef _WIN32
-    return "wsapoll";
-#else
     return "none";
-#endif
 }
 bool slime_task_pool_set_io_driver(slime_task_pool_t *pool, slime_io_driver_t driver) {
     (void)pool;
@@ -6293,163 +7589,6 @@ int slime_task_io_write_owned(
     (void)fd; (void)src; (void)len; (void)deadline_ns; (void)out_n; (void)out_errno;
     return 1;
 }
-#ifdef _WIN32
-static int task_wait_fds_win(const int *fds, const short *events, short *out_revents,
-                             size_t count, uint64_t deadline_ns) {
-    st_fiber_t *fib = st_get_cur_fiber();
-    if (!fib || !fib->pool || fib->pool->deterministic) return 1;
-    if (deadline_ns == 0) return 1;
-    if (count && (!fds || !events || !out_revents)) return -1;
-    enum { ST_WAIT_STACK = 64 };
-    WSAPOLLFD stack[ST_WAIT_STACK];
-    WSAPOLLFD *pfds = count <= ST_WAIT_STACK ? stack : (WSAPOLLFD *)malloc(count * sizeof(*pfds));
-    if (!pfds) return -1;
-    for (;;) {
-        if (fib->frame->cancelled) { if (pfds != stack) free(pfds); return -2; }
-        uint64_t now = slime_monotonic_now_ns();
-        if (deadline_ns != UINT64_MAX && now >= deadline_ns) {
-            if (pfds != stack) free(pfds);
-            return -2;
-        }
-        for (size_t i = 0; i < count; i++) {
-            if (fds[i] < 0) { if (pfds != stack) free(pfds); return -1; }
-            pfds[i].fd = (SOCKET)(intptr_t)fds[i];
-            pfds[i].events = events[i];
-            pfds[i].revents = 0;
-        }
-        int n = count ? WSAPoll(pfds, (ULONG)count, 0) : 0;
-        if (n > 0) {
-            for (size_t i = 0; i < count; i++) out_revents[i] = pfds[i].revents;
-            if (pfds != stack) free(pfds);
-            return 0;
-        }
-        if (n == SOCKET_ERROR) {
-            int e = WSAGetLastError();
-            if (e == WSAEINTR) continue;
-            if (pfds != stack) free(pfds);
-            return -1;
-        }
-        Sleep(1);
-        wake_task(fib->pool, fib->tid);
-        st_fiber_yield(fib);
-    }
-}
-typedef struct st_win_fd_wait_t {
-    slime_task_pool_t *pool;
-    slime_task_id_t tid;
-    SOCKET sock;
-    WSAEVENT event;
-    _Atomic int ready;
-    _Atomic int revents;
-} st_win_fd_wait_t;
-
-static VOID CALLBACK st_win_fd_wait_cb(PVOID ctx, BOOLEAN timed_out) {
-    st_win_fd_wait_t *w = (st_win_fd_wait_t *)ctx;
-    if (timed_out) {
-        atomic_store_explicit(&w->ready, 2, memory_order_release);
-    } else {
-        WSANETWORKEVENTS ne;
-        memset(&ne, 0, sizeof(ne));
-        int rev = 0;
-        if (WSAEnumNetworkEvents(w->sock, w->event, &ne) == 0) {
-            if (ne.lNetworkEvents & (FD_READ | FD_ACCEPT | FD_CLOSE)) rev |= POLLIN;
-            if (ne.lNetworkEvents & (FD_WRITE | FD_CONNECT)) rev |= POLLOUT;
-            if (ne.lNetworkEvents & FD_CLOSE) rev |= POLLHUP;
-            for (size_t bit = 0; bit < sizeof(ne.iErrorCode) / sizeof(ne.iErrorCode[0]); bit++) {
-                if (ne.iErrorCode[bit] != 0) rev |= POLLERR;
-            }
-        }
-        atomic_store_explicit(&w->revents, rev, memory_order_relaxed);
-        atomic_store_explicit(&w->ready, 1, memory_order_release);
-    }
-    wake_task(w->pool, w->tid);
-}
-
-static int task_wait_fd_win(int fd, short events, uint64_t deadline_ns, short *out_revents) {
-    st_fiber_t *fib = st_get_cur_fiber();
-    if (!fib || !fib->pool || fib->pool->deterministic) return 1;
-    if (deadline_ns == 0) return 1;
-    if (fib->frame->cancelled) return -2;
-    uint64_t now = slime_monotonic_now_ns();
-    if (deadline_ns != UINT64_MAX && now >= deadline_ns) return -2;
-    if (fd < 0 || !(events & (POLLIN | POLLOUT))) {
-        errno = fd < 0 ? EBADF : EINVAL;
-        return -1;
-    }
-    SOCKET sock = (SOCKET)(intptr_t)fd;
-    WSAEVENT event = WSACreateEvent();
-    if (event == WSA_INVALID_EVENT) return -1;
-    long mask = 0;
-    if (events & POLLIN) mask |= FD_READ | FD_ACCEPT | FD_CLOSE;
-    if (events & POLLOUT) mask |= FD_WRITE | FD_CONNECT | FD_CLOSE;
-    if (WSAEventSelect(sock, event, mask) == SOCKET_ERROR) {
-        int e = WSAGetLastError();
-        errno = (e == WSAENOTSOCK) ? EBADF : EINVAL;
-        WSACloseEvent(event);
-        return -1;
-    }
-    st_win_fd_wait_t wait;
-    memset(&wait, 0, sizeof(wait));
-    wait.pool = fib->pool;
-    wait.tid = fib->tid;
-    wait.sock = sock;
-    wait.event = event;
-    atomic_init(&wait.ready, 0);
-    atomic_init(&wait.revents, 0);
-    DWORD timeout_ms = INFINITE;
-    if (deadline_ns != UINT64_MAX) {
-        uint64_t rem = deadline_ns - now;
-        uint64_t ms = (rem + 999999ULL) / 1000000ULL;
-        timeout_ms = (ms > 0x7fffffffULL) ? 0x7fffffffUL : (DWORD)ms;
-    }
-    HANDLE wait_handle = NULL;
-    if (!RegisterWaitForSingleObject(
-            &wait_handle, event, st_win_fd_wait_cb, &wait, timeout_ms, WT_EXECUTEONLYONCE)) {
-        (void)WSAEventSelect(sock, NULL, 0);
-        WSACloseEvent(event);
-        return -1;
-    }
-    while (atomic_load_explicit(&wait.ready, memory_order_acquire) == 0 &&
-           !fib->frame->cancelled) {
-        st_fiber_yield(fib);
-    }
-    (void)UnregisterWaitEx(wait_handle, INVALID_HANDLE_VALUE);
-    st_mutex_lock(&fib->pool->mu);
-    st_task_entry_t *e = slot_get_locked(fib->pool, fib->tid);
-    if (e && e->status == ST_RUNNING) e->woken = 0;
-    st_mutex_unlock(&fib->pool->mu);
-    (void)WSAEventSelect(sock, NULL, 0);
-    WSACloseEvent(event);
-    if (fib->frame->cancelled) return -2;
-    int status = atomic_load_explicit(&wait.ready, memory_order_acquire);
-    if (status == 2) return -2;
-    if (status == 1) {
-        if (out_revents) *out_revents = (short)atomic_load_explicit(&wait.revents, memory_order_relaxed);
-        return 0;
-    }
-    return -1;
-}
-
-int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
-    return task_wait_fd_win(fd, events, deadline_ns, out_revents);
-}
-int slime_task_wait_fd_closing(
-    int fd, short events, uint64_t deadline_ns, short *out_revents, const void *closing_ptr) {
-    const _Atomic uint8_t *closing = (const _Atomic uint8_t *)closing_ptr;
-    if (closing && atomic_load_explicit(closing, memory_order_acquire)) return -3;
-    return task_wait_fd_win(fd, events, deadline_ns, out_revents);
-}
-int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
-                        size_t count, uint64_t deadline_ns) {
-    return task_wait_fds_win(fds, events, out_revents, count, deadline_ns);
-}
-int slime_task_wait_fds_closing(const int *fds, const short *events, short *out_revents,
-                                size_t count, uint64_t deadline_ns, const void *closing_ptr) {
-    const _Atomic uint8_t *closing = (const _Atomic uint8_t *)closing_ptr;
-    if (closing && atomic_load_explicit(closing, memory_order_acquire)) return -3;
-    return task_wait_fds_win(fds, events, out_revents, count, deadline_ns);
-}
-#else
 int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
     (void)fd;
     (void)events;
@@ -6628,6 +7767,13 @@ void slime_task_pool_get_stats(slime_task_pool_t *pool, slime_task_pool_stats_t 
     st_mutex_lock(&pool->io_mu);
     out->io_driver = pool->deterministic ? "none" : st_io_driver_name(pool->io_driver);
     st_mutex_unlock(&pool->io_mu);
+#elif ST_HAS_FIBERS && defined(_WIN32)
+    out->reactor_wake_count = atomic_load_explicit(&pool->reactor_wake_count, memory_order_relaxed);
+    out->last_wake_latency_ns = atomic_load_explicit(&pool->last_wake_latency_ns, memory_order_relaxed);
+    out->max_wake_latency_ns = atomic_load_explicit(&pool->max_wake_latency_ns, memory_order_relaxed);
+    st_mutex_lock(&pool->io_mu);
+    out->io_driver = pool->deterministic ? "none" : st_win_io_driver_name(pool->io_driver);
+    st_mutex_unlock(&pool->io_mu);
 #else
     out->io_driver = slime_task_pool_io_driver(pool);
 #endif
@@ -6801,11 +7947,14 @@ int slime_task_run_blocking(
     return 0;
 }
 
-static st_mutex_t g_shared_blk_mu =
 #ifdef _WIN32
-    {0};
+static SRWLOCK g_shared_blk_mu = SRWLOCK_INIT;
+static void st_shared_blk_lock(void) { AcquireSRWLockExclusive(&g_shared_blk_mu); }
+static void st_shared_blk_unlock(void) { ReleaseSRWLockExclusive(&g_shared_blk_mu); }
 #else
-    PTHREAD_MUTEX_INITIALIZER;
+static st_mutex_t g_shared_blk_mu = PTHREAD_MUTEX_INITIALIZER;
+static void st_shared_blk_lock(void) { st_mutex_lock(&g_shared_blk_mu); }
+static void st_shared_blk_unlock(void) { st_mutex_unlock(&g_shared_blk_mu); }
 #endif
 static slime_task_pool_t *g_shared_blk_pool = NULL;
 
@@ -6816,7 +7965,7 @@ static void st_shared_blocking_pool_cleanup(void) {
 }
 
 static slime_task_pool_t *st_shared_blocking_pool(void) {
-    st_mutex_lock(&g_shared_blk_mu);
+    st_shared_blk_lock();
     slime_task_pool_t *p = g_shared_blk_pool;
     if (!p) {
         p = slime_task_pool_create(0, NULL, NULL);
@@ -6825,7 +7974,7 @@ static slime_task_pool_t *st_shared_blocking_pool(void) {
             (void)atexit(st_shared_blocking_pool_cleanup);
         }
     }
-    st_mutex_unlock(&g_shared_blk_mu);
+    st_shared_blk_unlock();
     return p;
 }
 

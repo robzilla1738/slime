@@ -1,0 +1,120 @@
+name: S03 Windows IOCP verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - v0.1.0/work/S03-windows-iocp
+    paths:
+      - 'runtime/slime-rt-tasks/**'
+      - 'runtime/slime-rt-io/**'
+      - 'runtime/win32-compat/**'
+      - '.github/workflows/s03-windows-iocp.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-iocp:
+    name: Windows x86-64 IOCP vs WSAPoll (MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Check amalgamations and build/run S03 IOCP suite
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python runtime/tools/amalgamate.py --check
+          $out = Join-Path $env:RUNNER_TEMP "s03_win"
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          $compat = Join-Path $out "win32-compat"
+          New-Item -ItemType Directory -Path "$compat\sys","$compat\netinet","$compat\arpa" -Force | Out-Null
+          Copy-Item runtime\win32-compat\slime_win32.h "$compat\slime_win32.h"
+          $shadow = "#include `"slime_win32.h`"`n"
+          foreach ($h in @(
+            "pthread.h","unistd.h","dirent.h","poll.h","netdb.h","strings.h","spawn.h",
+            "arpa/inet.h","netinet/in.h","netinet/tcp.h","sys/socket.h","sys/file.h",
+            "sys/time.h","sys/wait.h","sys/resource.h"
+          )) {
+            Set-Content -Path (Join-Path $compat $h) -Value $shadow -NoNewline
+          }
+
+          cl /nologo /O2 /std:c11 /experimental:c11atomics /W3 /Iruntime\slime-rt-tasks /Iruntime\slime-rt-io /DSLIME_HAS_TASKS /c runtime\slime-rt-tasks\slime_tasks.c /Fo"$out\slime_tasks.obj"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cl /nologo /O2 /std:c11 /experimental:c11atomics /W3 /I"$compat" /Iruntime\slime-rt-tasks /Iruntime\slime-rt-io /DSLIME_HAS_TASKS /c runtime\slime-rt-io\slime_net_v1.c /Fo"$out\slime_net_v1.obj"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cl /nologo /O2 /std:c11 /W3 /Iruntime\slime-rt-io /c runtime\slime-rt-io\slime_io.c /Fo"$out\slime_io.obj"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cl /nologo /O2 /std:c11 /experimental:c11atomics /W3 /Iruntime\slime-rt-tasks /Iruntime\slime-rt-io /DSLIME_HAS_TASKS runtime\slime-rt-io\tests\s03_coop_waits.c "$out\slime_tasks.obj" "$out\slime_net_v1.obj" ws2_32.lib /Fe"$out\s03_coop_waits.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & "$out\s03_coop_waits.exe" --bench
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:SLIME_IO_DRIVER = "poll"
+          & "$out\s03_coop_waits.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:SLIME_IO_DRIVER
+
+          cl /nologo /O2 /std:c11 /experimental:c11atomics /W3 /Iruntime\slime-rt-tasks runtime\slime-rt-tasks\tests\s03_cancel_blk_waiters.c "$out\slime_tasks.obj" ws2_32.lib /Fe"$out\s03_cancel_blk_waiters.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$out\s03_cancel_blk_waiters.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $smoke = @"
+          #include "slime_io.h"
+          #include <assert.h>
+          #include <stdio.h>
+          #include <string.h>
+          int main(void) {
+              slime_io_t os;
+              assert(slime_io_os_init(&os) == SLIME_IO_OK);
+              const char *name = slime_io_os_reactor_name(&os);
+              printf("Windows OS reactor: %s\n", name);
+              assert(strcmp(name, "iocp") == 0);
+              uint8_t ip[4] = {0};
+              assert(os.vt->net_dns_resolve(os.ctx, "localhost", ip) == SLIME_IO_OK);
+              assert(ip[0] == 127 && ip[1] == 0 && ip[2] == 0 && ip[3] == 1);
+              slime_sockaddr_t bind_addr = { {127,0,0,1}, 0 }, bound = { {0,0,0,0}, 0 };
+              uint64_t l = 0, c = 0, s = 0;
+              assert(os.vt->net_tcp_listen(os.ctx, bind_addr, &l, &bound) == SLIME_IO_OK);
+              assert(os.vt->reactor_watch_fd(os.ctx, l, SLIME_EV_READ, 777) == SLIME_IO_OK);
+              assert(os.vt->net_tcp_connect(os.ctx, bound, &c) == SLIME_IO_OK);
+              slime_reactor_event_t evs[4];
+              size_t got = 0;
+              assert(os.vt->reactor_poll(os.ctx, 500, evs, 4, &got) == SLIME_IO_OK);
+              assert(got >= 1 && evs[0].user_tag == 777 && (evs[0].events & SLIME_EV_READ));
+              assert(os.vt->net_tcp_accept(os.ctx, l, &s, NULL) == SLIME_IO_OK);
+              assert(os.vt->reactor_watch_fd(os.ctx, s, SLIME_EV_READ, 888) == SLIME_IO_OK);
+              size_t wn = 0, rn = 0;
+              assert(os.vt->net_tcp_write(os.ctx, c, (const uint8_t *)"ping", 4, &wn) == SLIME_IO_OK && wn == 4);
+              assert(os.vt->reactor_poll(os.ctx, 500, evs, 4, &got) == SLIME_IO_OK);
+              assert(got >= 1 && evs[0].user_tag == 888 && (evs[0].events & SLIME_EV_READ));
+              uint8_t buf[8] = {0};
+              assert(os.vt->net_tcp_read(os.ctx, s, buf, sizeof(buf), &rn) == SLIME_IO_OK && rn == 4 && memcmp(buf, "ping", 4) == 0);
+              uint64_t tid = os.vt->clock_timer_add(os.ctx, os.vt->clock_now_ns(os.ctx) + 5000000ULL);
+              assert(os.vt->reactor_poll(os.ctx, 500, evs, 4, &got) == SLIME_IO_OK);
+              assert(got >= 1 && (evs[0].events & SLIME_EV_TIMER) && evs[0].user_tag == tid);
+              os.vt->net_close_fd(os.ctx, c);
+              os.vt->net_close_fd(os.ctx, s);
+              os.vt->net_close_fd(os.ctx, l);
+              slime_io_destroy(&os);
+              puts("PASS s03_windows_iocp_smoke");
+              return 0;
+          }
+          "@
+          Set-Content -Path "$out\s03_win_smoke.c" -Value $smoke
+          cl /nologo /O2 /std:c11 /W3 /Iruntime\slime-rt-io "$out\s03_win_smoke.c" "$out\slime_io.obj" ws2_32.lib /Fe"$out\s03_win_smoke.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$out\s03_win_smoke.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
