@@ -494,7 +494,7 @@
    "returned": "6 verified defects violating V01.md: (1) called extern \"c\" without library passes slime check --target jit then fails JIT build; (2) dead helper calling unbacked extern \"c\" fails JIT build (collect_referenced_externs ignores entry_points reachability); (3) user pub fn with Vec<i32> passes slime check --target web [--release] then fails build with E0611; (4) par for i in 1u64..5u64 passes slime check --target web --release then fails wasm-ld with undefined symbol __multi3 (driver/wasm.rs:218 substring check misses mul nuw/nsw/i128); (5) multi-column struct TableGetMut passes check_module_backend_ops(LlvmNative) then fails emit_module with uncoded CodegenError (plus NetWait Partial on LlvmWasm32); (6) wildcard _ => fallthroughs remain in slime-vm/numeric/ops.rs & slime-cranelift/numeric/ops.rs so adding a Complex op does not fail backends at compile time, and table.rs test_ref names don't exist while v01_op_table_parity.rs skips Vec/Mat on LLVM/Wasm and has no trap tests.",
    "since": "2026-12-30T09:11:37Z",
    "submitted": "2026-12-30T09:41:27Z",
-   "until": "2026-12-30T21:48:07Z",
+   "until": "2026-12-30T21:49:12Z",
    "writes": [
     "conformance/SPEC_RULES.md",
     "conformance/TABLE.md",
@@ -511,6 +511,8 @@
     "crates/slime-cranelift/src/session/mod.rs",
     "crates/slime-cranelift/tests/v01_unused_extern_jit.rs",
     "crates/slime-llvm/src/ops",
+    "crates/slime-llvm/src/ops/rvalue.rs",
+    "crates/slime-llvm/src/runtime/driver/wasm.rs",
     "crates/slime-llvm/tests/v01_backend_check.rs",
     "crates/slime-lower/src/interop_lower.rs",
     "crates/slime-mir/src/ops/check.rs",
