@@ -90,7 +90,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 }
                 Ok(false)
             }
-        
+
             _ => unreachable!("statement routed to wrong operation group"),
         }
     }

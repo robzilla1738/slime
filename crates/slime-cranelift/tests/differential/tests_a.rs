@@ -838,4 +838,3 @@ fn live_hot_swap_latency_state_preservation_and_rollback() {
     let worst = latencies.last().copied().unwrap();
     assert!(worst < Duration::from_millis(20), "warm hot-swap exceeded 20 ms budget: {worst:?}");
 }
-

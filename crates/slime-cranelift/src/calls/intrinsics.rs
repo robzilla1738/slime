@@ -496,7 +496,7 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
                 self.fb.ins().store(MemFlagsData::new(), store_val, self.ret_ptr, 0);
             }
         }
-    
+
             _ => unreachable!("intrinsic routed to wrong operation group"),
         }
         Ok(())

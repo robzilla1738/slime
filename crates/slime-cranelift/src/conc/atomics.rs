@@ -198,4 +198,3 @@ pub(crate) extern "C" fn rt_atomic_bool_drop(ctx: *mut JitContext, handle: u64) 
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
-

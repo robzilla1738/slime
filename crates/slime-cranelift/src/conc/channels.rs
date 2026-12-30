@@ -661,4 +661,3 @@ pub(crate) extern "C" fn rt_chan_drop(ctx: *mut JitContext, handle: u64) -> u32 
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
-

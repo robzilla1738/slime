@@ -311,7 +311,7 @@ impl<'m> Vm<'m> {
             MirIntrinsic::ExternCall { extern_id, args: ext_modes } => {
                 self.exec_extern_call_intrinsic(extern_id, &ext_modes, args, span)
             }
-        
+
             _ => unreachable!("intrinsic routed to wrong operation group"),
         }
     }

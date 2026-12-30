@@ -743,4 +743,3 @@ pub(crate) extern "C" fn rt_par_for_reduce(
     }
     0
 }
-
