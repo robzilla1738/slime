@@ -595,6 +595,42 @@
     "std/zip.slime"
    ]
   },
+  "L13": {
+   "agent": "l13-builder",
+   "branch": "v0.1.0/work/L13-support-trusted-systems-primitives",
+   "commit": "cceda46d20c39132a053a7dafe6b80fda02b8593",
+   "evidence": "docs/v0.1.0/evidence/orders/L13/README.md",
+   "returned": "Round 1 blind review of cceda46d (PR #90) found verified defects across all 4 layers: (1) C11 primitives (UBSan null-ptr offset UB + forged 0x10 in slime_prim_bump_alloc_fast, TSan data race on non-atomic SlimeDmaDesc.state, intermediate parent prov_revoke bypassing pinned grandchild + root revoke leaking slots/OOM, dma_prepare overwriting in-flight descriptor & leaking pin, dma_reclaim unpinning foreign SlimePin, init_begin overwriting VALID, init_fail overwriting DROPPED, missing range_overflows in init_begin/union_init, SLIME_PRIM_DEBUG=1 missing checks in *_fast helpers & SLIME_PRIM_MUST(NULL,...) silent swallow, 19 header annotations vs 18 registered obligations); (2) slime-pkg trusted_policy.rs (workspace forbid_trusted/max_trusted not enforced in verify_package_permissions/slime check, non-virtual root workspace skips members, duplicate expr override + trailing comment bypassed, UTF-8 byte-as-char mojibake, prototype-only C & commented Slime witnesses accepted, atomic fence rejected, scan_expr misses Cast/Call/MethodCall/Capability/WorkgroupVar, comment-only @slime-obligation falsely prints proven); (3) slime-cli audit (misses nested src/ subdirs and compound Option<MutPtr<u8>> reporting raw_ptr_count=0/value_logged); (4) slime-mir verify/trust.rs (empty/'.' symbols, Direct param mismatch, Slice/ScalarRef targeting non-pointer extern params); plus raised-bar allocator (2.31x/2.77x) and macOS serial_mmio (1.71x) speed gap vs C.",
+   "since": "2026-12-30T11:45:31Z",
+   "submitted": "2026-12-30T12:04:18Z",
+   "until": "2026-12-31T00:09:37Z",
+   "writes": [
+    "crates/slime-cli/src/commands/audit/mod.rs",
+    "crates/slime-cli/src/commands/verify",
+    "crates/slime-cli/src/v05_cli.rs",
+    "crates/slime-cli/tests/golden/commands/audit/json.txt",
+    "crates/slime-cli/tests/golden/commands/bind/json.txt",
+    "crates/slime-cli/tests/golden/commands/verify",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-cli/tests/l13_trusted_primitives.rs",
+    "crates/slime-interop/src/audit.rs",
+    "crates/slime-interop/src/lib.rs",
+    "crates/slime-mir/src/passes/verify/mod.rs",
+    "crates/slime-mir/src/passes/verify/trust.rs",
+    "crates/slime-mir/tests/l13_verify_trust.rs",
+    "crates/slime-pkg/src/lib.rs",
+    "crates/slime-pkg/src/manifest.rs",
+    "crates/slime-pkg/src/trusted_policy.rs",
+    "crates/slime-pkg/tests/l13_workspace_policy.rs",
+    "docs/spec/02-memory-and-tables.md",
+    "docs/v0.1.0/evidence/orders/L13",
+    "runtime/slime-rt-c/bench_l13_systems.c",
+    "runtime/slime-rt-c/slime_primitives.c",
+    "runtime/slime-rt-c/slime_primitives.h",
+    "runtime/slime-rt-c/test_l13_primitives.c",
+    "runtime/slime-rt-c/test_l13_systems.c"
+   ]
+  },
   "S03": {
    "agent": "s03-builder",
    "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
@@ -687,40 +723,5 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {
-  "L13": {
-   "agent": "l13-builder",
-   "branch": "v0.1.0/work/L13-support-trusted-systems-primitives",
-   "commit": "cceda46d20c39132a053a7dafe6b80fda02b8593",
-   "evidence": "docs/v0.1.0/evidence/orders/L13/README.md",
-   "since": "2026-12-30T11:45:31Z",
-   "submitted": "2026-12-30T12:04:18Z",
-   "writes": [
-    "crates/slime-cli/src/commands/audit/mod.rs",
-    "crates/slime-cli/src/commands/verify",
-    "crates/slime-cli/src/v05_cli.rs",
-    "crates/slime-cli/tests/golden/commands/audit/json.txt",
-    "crates/slime-cli/tests/golden/commands/bind/json.txt",
-    "crates/slime-cli/tests/golden/commands/verify",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/l13_trusted_primitives.rs",
-    "crates/slime-interop/src/audit.rs",
-    "crates/slime-interop/src/lib.rs",
-    "crates/slime-mir/src/passes/verify/mod.rs",
-    "crates/slime-mir/src/passes/verify/trust.rs",
-    "crates/slime-mir/tests/l13_verify_trust.rs",
-    "crates/slime-pkg/src/lib.rs",
-    "crates/slime-pkg/src/manifest.rs",
-    "crates/slime-pkg/src/trusted_policy.rs",
-    "crates/slime-pkg/tests/l13_workspace_policy.rs",
-    "docs/spec/02-memory-and-tables.md",
-    "docs/v0.1.0/evidence/orders/L13",
-    "runtime/slime-rt-c/bench_l13_systems.c",
-    "runtime/slime-rt-c/slime_primitives.c",
-    "runtime/slime-rt-c/slime_primitives.h",
-    "runtime/slime-rt-c/test_l13_primitives.c",
-    "runtime/slime-rt-c/test_l13_systems.c"
-   ]
-  }
- }
+ "review": {}
 }
