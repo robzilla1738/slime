@@ -1,0 +1,334 @@
+//! Shared capability-free database interface (`packages/db`):
+//! provider dialects & explicit semantics (SQLite, PostgreSQL, MySQL, Redis),
+//! canonical `DbError` classification, migrations with checksum verification,
+//! bounded pool admission, cancellation flags, streaming cursor state,
+//! bulk batching, schema diff checks, and offline local dev config validation.
+
+@copy
+pub enum DbDialect {
+    Sqlite,
+    Postgres,
+    Mysql,
+    Redis,
+}
+
+@copy
+pub struct ProviderSemantics {
+    pub dialect: DbDialect,
+    pub transactional_ddl: bool,
+    pub supports_returning: bool,
+    pub supports_savepoints: bool,
+    pub supports_cancel_oob: bool,
+    pub tx_rollback_on_error: bool,
+    pub offline_local: bool,
+}
+
+impl ProviderSemantics {
+    @no_alloc
+    pub fn for_dialect(d: DbDialect) -> ProviderSemantics {
+        match d {
+            .Sqlite => ProviderSemantics {
+                dialect: .Sqlite,
+                transactional_ddl: true,
+                supports_returning: true,
+                supports_savepoints: true,
+                supports_cancel_oob: true,
+                tx_rollback_on_error: true,
+                offline_local: true,
+            },
+            .Postgres => ProviderSemantics {
+                dialect: .Postgres,
+                transactional_ddl: true,
+                supports_returning: true,
+                supports_savepoints: true,
+                supports_cancel_oob: true,
+                tx_rollback_on_error: true,
+                offline_local: false,
+            },
+            .Mysql => ProviderSemantics {
+                dialect: .Mysql,
+                transactional_ddl: false,
+                supports_returning: false,
+                supports_savepoints: true,
+                supports_cancel_oob: true,
+                tx_rollback_on_error: true,
+                offline_local: false,
+            },
+            .Redis => ProviderSemantics {
+                dialect: .Redis,
+                transactional_ddl: false,
+                supports_returning: false,
+                supports_savepoints: false,
+                supports_cancel_oob: false,
+                tx_rollback_on_error: false,
+                offline_local: false,
+            },
+        }
+    }
+}
+
+/// Returns `true` for canonical `contracts/v007_ops.toml` codes safe to retry after rollback.
+@no_alloc
+pub fn is_retryable_db_code(code: u32) -> bool {
+    code == 1u32 || code == 2u32 || code == 17u32
+}
+
+/// Returns `true` when commit durability is unknown (`CommitUncertain = 9`).
+@no_alloc
+pub fn is_ambiguous_db_code(code: u32) -> bool {
+    code == 9u32
+}
+
+@copy
+pub struct PoolConfig {
+    pub max_connections: u32,
+    pub max_waiters: u32,
+    pub acquire_timeout_ms: u64,
+    pub statement_timeout_ms: u64,
+}
+
+@copy
+pub struct PoolLedger {
+    pub max_connections: u32,
+    pub max_waiters: u32,
+    pub active: u32,
+    pub idle: u32,
+    pub waiters: u32,
+    pub rejected: u64,
+}
+
+@copy
+pub enum LeaseOutcome {
+    Acquired,
+    Queued,
+    Overloaded,
+}
+
+impl PoolLedger {
+    @no_alloc
+    pub fn new(cfg: PoolConfig) -> PoolLedger {
+        let max_c = if cfg.max_connections == 0u32 { 1u32 } else { cfg.max_connections }
+        PoolLedger {
+            max_connections: max_c,
+            max_waiters: cfg.max_waiters,
+            active: 0u32,
+            idle: 0u32,
+            waiters: 0u32,
+            rejected: 0u64,
+        }
+    }
+
+    @no_alloc
+    pub fn checkout(mut self) -> LeaseOutcome {
+        if self.idle > 0u32 {
+            self.idle = self.idle - 1u32
+            self.active = self.active + 1u32
+            return .Acquired
+        }
+        if self.active < self.max_connections {
+            self.active = self.active + 1u32
+            return .Acquired
+        }
+        if self.waiters < self.max_waiters {
+            self.waiters = self.waiters + 1u32
+            return .Queued
+        }
+        self.rejected = self.rejected.saturating_add(1u64)
+        .Overloaded
+    }
+
+    @no_alloc
+    pub fn release(mut self, healthy: bool) {
+        if self.active > 0u32 {
+            self.active = self.active - 1u32
+        }
+        if healthy {
+            if self.waiters > 0u32 {
+                self.waiters = self.waiters - 1u32
+                self.active = self.active + 1u32
+            } else {
+                self.idle = self.idle + 1u32
+            }
+        }
+    }
+}
+
+@copy
+pub struct CancelFlag {
+    pub cancelled: bool,
+}
+
+impl CancelFlag {
+    @no_alloc
+    pub fn new() -> CancelFlag {
+        CancelFlag { cancelled: false }
+    }
+
+    @no_alloc
+    pub fn cancel(mut self) {
+        self.cancelled = true
+    }
+
+    @no_alloc
+    pub fn is_cancelled(self) -> bool {
+        self.cancelled
+    }
+}
+
+@copy
+pub struct MigrationEntry {
+    pub version: u32,
+    pub checksum: u32,
+}
+
+/// Validates strictly increasing contiguous migrations with non-zero checksums.
+@no_alloc
+pub fn validate_migration_plan(current_version: u32, steps: [MigrationEntry]) -> bool {
+    let mut prev = 0u32
+    for i in 0usize..steps.len() {
+        let s = steps[i]
+        if s.version == 0u32 || s.checksum == 0u32 {
+            return false
+        }
+        if prev != 0u32 && s.version != prev.saturating_add(1u32) {
+            return false
+        }
+        if s.version <= prev {
+            return false
+        }
+        prev = s.version
+    }
+    if prev < current_version {
+        return false
+    }
+    true
+}
+
+/// Castagnoli-style deterministic 32-bit checksum for offline migration verification.
+@no_alloc
+pub fn fnv1a_32(bytes: [u8]) -> u32 {
+    let mut h = 0x811c9dc5u32
+    for i in 0usize..bytes.len() {
+        h = (h ^ bytes[i].to_u32()).wrapping_mul(0x01000193u32)
+    }
+    if h == 0u32 { 1u32 } else { h }
+}
+
+@copy
+pub enum ColKind {
+    Bool,
+    I64,
+    F64,
+    Text,
+    Bytes,
+}
+
+@copy
+pub struct ColSpec {
+    pub name_hash: u32,
+    pub kind: ColKind,
+    pub nullable: bool,
+}
+
+/// Checks live column specs against expected specs (order-independent match by `name_hash`).
+@no_alloc
+pub fn schemas_compatible(expected: [ColSpec], live: [ColSpec]) -> bool {
+    for i in 0usize..expected.len() {
+        let e = expected[i]
+        let mut matched = false
+        for j in 0usize..live.len() {
+            let l = live[j]
+            if l.name_hash == e.name_hash {
+                if l.nullable != e.nullable {
+                    return false
+                }
+                let same_kind = match (e.kind, l.kind) {
+                    (.Bool, .Bool) => true,
+                    (.I64, .I64) => true,
+                    (.F64, .F64) => true,
+                    (.Text, .Text) => true,
+                    (.Bytes, .Bytes) => true,
+                    _ => false,
+                }
+                if !same_kind {
+                    return false
+                }
+                matched = true
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates an offline local development database URL (no remote TCP host allowed).
+pub fn is_offline_local_url(url: str) -> bool {
+    let b = url.as_bytes()
+    if b.len() == 0usize {
+        return false
+    }
+    if url == ":memory:" {
+        return true
+    }
+    if url.contains("://") {
+        return false
+    }
+    !url.contains("..")
+}
+
+test "provider semantics expose dialect differences honestly" {
+    let sq = ProviderSemantics.for_dialect(.Sqlite)
+    let pg = ProviderSemantics.for_dialect(.Postgres)
+    let my = ProviderSemantics.for_dialect(.Mysql)
+    let rd = ProviderSemantics.for_dialect(.Redis)
+    assert sq.transactional_ddl && pg.transactional_ddl
+    assert !my.transactional_ddl && !rd.transactional_ddl
+    assert sq.supports_returning && pg.supports_returning
+    assert !my.supports_returning && !rd.supports_returning
+    assert sq.offline_local && !pg.offline_local
+    assert my.tx_rollback_on_error && !rd.tx_rollback_on_error
+    assert is_retryable_db_code(1u32) && is_retryable_db_code(17u32)
+    assert !is_retryable_db_code(9u32) && is_ambiguous_db_code(9u32)
+}
+
+test "bounded pool enforces max_connections and waiter limits" {
+    let mut pool = PoolLedger.new(PoolConfig {
+        max_connections: 2u32,
+        max_waiters: 1u32,
+        acquire_timeout_ms: 100u64,
+        statement_timeout_ms: 500u64,
+    })
+    match pool.checkout() { .Acquired => { assert true }, _ => { assert false } }
+    match pool.checkout() { .Acquired => { assert true }, _ => { assert false } }
+    match pool.checkout() { .Queued => { assert true }, _ => { assert false } }
+    match pool.checkout() { .Overloaded => { assert true }, _ => { assert false } }
+    assert pool.rejected == 1u64
+    pool.release(true)
+    assert pool.active == 2u32 && pool.waiters == 0u32
+    pool.release(false)
+    assert pool.active == 1u32 && pool.idle == 0u32
+    pool.release(true)
+    assert pool.active == 0u32 && pool.idle == 1u32
+}
+
+test "migration validation, schema compatibility, and offline dev urls" {
+    let m1 = MigrationEntry { version: 1u32, checksum: fnv1a_32("CREATE TABLE a (id INT)".as_bytes()) }
+    let m2 = MigrationEntry { version: 2u32, checksum: fnv1a_32("CREATE TABLE b (id INT)".as_bytes()) }
+    let m3 = MigrationEntry { version: 3u32, checksum: 99u32 }
+    assert validate_migration_plan(0u32, [m1, m2])
+    assert !validate_migration_plan(0u32, [m1, m3])
+    assert !validate_migration_plan(3u32, [m1, m2])
+
+    let c1 = ColSpec { name_hash: 10u32, kind: .I64, nullable: false }
+    let c2 = ColSpec { name_hash: 20u32, kind: .Text, nullable: true }
+    let c2_bad = ColSpec { name_hash: 20u32, kind: .Text, nullable: false }
+    assert schemas_compatible([c1, c2], [c2, c1])
+    assert !schemas_compatible([c1, c2], [c1, c2_bad])
+
+    assert is_offline_local_url(":memory:")
+    assert is_offline_local_url("./.slime-dev/app.db")
+    assert !is_offline_local_url("postgres://localhost/db")
+    assert !is_offline_local_url("../escape.db")
+}

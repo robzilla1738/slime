@@ -1,0 +1,164 @@
+//! Ordinary Slime SQLite adapter (`packages/db_sqlite`) over the capability-gated
+//! `Db` runtime (`libsqlite3` WAL + `synchronous=FULL`):
+//! prepared statements, streaming cursor iteration with cancellation, transactional
+//! migrations with rollback on failure, bulk batched insert, and product order tx.
+
+use db.{ProviderSemantics, CancelFlag}
+
+@no_alloc
+pub fn semantics() -> ProviderSemantics {
+    ProviderSemantics.for_dialect(.Sqlite)
+}
+
+const MAX_DL: u64 = 18446744073709551615u64
+
+/// Executes a single DDL/DML statement on an open connection.
+pub fn exec_sql(conn: DbConn, sql: str, dl: u64) -> Result<u64, DbError> uses { Db } {
+    let st = conn.prepare(sql)?
+    defer { let _ = st.finalize() }
+    st.exec(dl)
+}
+
+/// Applies one migration step inside an explicit transaction, rolling back on any failure.
+pub fn apply_step_tx(conn: DbConn, ddl: str, version: i64, dl: u64) -> Result<(), DbError> uses { Db } {
+    let tx = conn.begin_tx(dl)?
+    match exec_sql(conn, ddl, dl) {
+        Ok(_) => {},
+        Err(e) => {
+            let _ = tx.rollback()
+            return Err(e)
+        },
+    }
+    let meta = conn.prepare("CREATE TABLE IF NOT EXISTS _slime_schema_version (id INTEGER PRIMARY KEY, version INTEGER NOT NULL)")
+    match meta {
+        Ok(st) => {
+            let er = st.exec(dl)
+            let _ = st.finalize()
+            match er {
+                Ok(_) => {},
+                Err(e) => {
+                    let _ = tx.rollback()
+                    return Err(e)
+                },
+            }
+        },
+        Err(e) => {
+            let _ = tx.rollback()
+            return Err(e)
+        },
+    }
+    let up = conn.prepare("INSERT INTO _slime_schema_version (id, version) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version")
+    match up {
+        Ok(st) => {
+            let br = st.bind_i64(1i32, version)
+            let er: Result<u64, DbError> = match br {
+                Ok(_) => st.exec(dl),
+                Err(e) => Err(e),
+            }
+            let _ = st.finalize()
+            match er {
+                Ok(_) => {},
+                Err(e) => {
+                    let _ = tx.rollback()
+                    return Err(e)
+                },
+            }
+        },
+        Err(e) => {
+            let _ = tx.rollback()
+            return Err(e)
+        },
+    }
+    tx.commit()
+}
+
+/// Reads the current persisted migration version (`0` if uninitialized).
+pub fn read_schema_version(conn: DbConn, dl: u64) -> Result<i64, DbError> uses { Db } {
+    let st = conn.prepare("SELECT version FROM _slime_schema_version WHERE id = 1")?
+    defer { let _ = st.finalize() }
+    let mut out = 0i64
+    if let Ok(rows) = st.query(dl) {
+        if rows.row_count() >= 1u32 {
+            if let Ok(v) = rows.cell_i64(0u32, 0u32) {
+                out = v
+            }
+        }
+        let _ = rows.free()
+    }
+    Ok(out)
+}
+
+/// Runs the canonical product order transaction (debit stock + insert idempotent order) atomically.
+pub fn place_order_tx(
+    conn: DbConn,
+    order_id: i64,
+    sku: i64,
+    qty: i64,
+    idemp_key: str,
+    dl: u64,
+) -> Result<(), DbError> uses { Db } {
+    let tx = conn.begin_tx(dl)?
+    let st1 = match conn.prepare("UPDATE shop_stock SET available = available - ? WHERE sku = ? AND available >= ?") {
+        Ok(s) => s,
+        Err(e) => { let _ = tx.rollback(); return Err(e) },
+    }
+    let ok1 = st1.bind_i64(1i32, qty).is_ok()
+        && st1.bind_i64(2i32, sku).is_ok()
+        && st1.bind_i64(3i32, qty).is_ok()
+    let r1 = if ok1 { st1.exec(dl) } else { Err(DbError.InvalidSql) }
+    let _ = st1.finalize()
+    match r1 {
+        Ok(_) => {},
+        Err(e) => { let _ = tx.rollback(); return Err(e) },
+    }
+    let st2 = match conn.prepare("INSERT INTO shop_orders (id, sku, qty, idemp_key) VALUES (?, ?, ?, ?)") {
+        Ok(s) => s,
+        Err(e) => { let _ = tx.rollback(); return Err(e) },
+    }
+    let ok2 = st2.bind_i64(1i32, order_id).is_ok()
+        && st2.bind_i64(2i32, sku).is_ok()
+        && st2.bind_i64(3i32, qty).is_ok()
+        && st2.bind_text(4i32, idemp_key).is_ok()
+    let r2 = if ok2 { st2.exec(dl) } else { Err(DbError.InvalidSql) }
+    let _ = st2.finalize()
+    match r2 {
+        Ok(_) => {},
+        Err(e) => { let _ = tx.rollback(); return Err(e) },
+    }
+    tx.commit()
+}
+
+/// Counts rows from a query while honoring a cooperative `CancelFlag`.
+pub fn stream_count_with_cancel(
+    conn: DbConn,
+    sql: str,
+    cancel_after: u32,
+    mut flag: CancelFlag,
+    dl: u64,
+) -> Result<(u32, bool), DbError> uses { Db } {
+    let st = conn.prepare(sql)?
+    defer { let _ = st.finalize() }
+    let mut count = 0u32
+    let mut cancelled = false
+    if let Ok(rows) = st.query(dl) {
+        let total = rows.row_count()
+        for i in 0u32..total {
+            if cancel_after > 0u32 && i >= cancel_after {
+                flag.cancel()
+            }
+            if flag.is_cancelled() {
+                cancelled = true
+                break
+            }
+            count = count + 1u32
+        }
+        let _ = rows.free()
+    }
+    Ok((count, cancelled))
+}
+
+test "sqlite adapter exposes semantics and supports compile-checked offline helpers" {
+    let sem = semantics()
+    assert sem.transactional_ddl && sem.supports_returning && sem.offline_local
+    let _ = MAX_DL
+}

@@ -83,39 +83,79 @@ pub fn validate_embed_path(raw: &str, root: Option<&Path>) -> Result<std::path::
     Ok(canon_full)
 }
 
-/// Extracts referenced column and `:param` identifiers from simple SQL statements for T20 checking.
+/// Extracts referenced column and `:param` identifiers from SQL statements for T20 checking.
 pub(super) fn check_sql_columns(sql: &str, valid_cols: &[String]) -> Vec<String> {
     let mut referenced: Vec<String> = Vec::new();
-    let upper = sql.to_ascii_uppercase();
+    let cleaned = strip_sql_single_quoted(sql);
+    let upper = cleaned.to_ascii_uppercase();
+
+    // Multi-statement SQL tails are rejected during dev checking.
+    let trimmed = cleaned.trim().trim_end_matches(';').trim();
+    if trimmed.contains(';') {
+        referenced.push(";".to_owned());
+    }
 
     // SELECT <cols> FROM ...
     if let Some(sel_idx) = upper.find("SELECT ") {
-        let after = &sql[sel_idx + 7..];
+        let after = &cleaned[sel_idx + 7..];
         let after_u = &upper[sel_idx + 7..];
         let end = after_u.find(" FROM ").unwrap_or(after.len());
+        let mut seen_out = HashSet::new();
         for part in after[..end].split(',') {
-            let col = part.split_whitespace().next().unwrap_or("").trim();
-            if !col.is_empty() && col != "*" && col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            let trimmed_part = part.trim();
+            let mut ws = trimmed_part.split_whitespace();
+            let col = ws.next().unwrap_or("");
+            if !col.is_empty()
+                && col != "*"
+                && col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !matches!(
+                    col.to_ascii_uppercase().as_str(),
+                    "DISTINCT" | "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "COALESCE" | "NULL" | "TRUE" | "FALSE"
+                )
+            {
                 referenced.push(col.to_owned());
+            }
+            if let Some(alias) = ws.next().and_then(|kw| if kw.eq_ignore_ascii_case("AS") { ws.next() } else { None }) {
+                if !seen_out.insert(alias.to_owned()) {
+                    referenced.push(alias.to_owned());
+                }
             }
         }
     }
     // INSERT INTO tbl (col1, col2) ...
     if let Some(ins_idx) = upper.find("INSERT INTO ") {
-        let after = &sql[ins_idx + 12..];
+        let after = &cleaned[ins_idx + 12..];
         if let (Some(lp), Some(rp)) = (after.find('('), after.find(')')) {
             if rp > lp {
+                let mut seen_ins = HashSet::new();
                 for part in after[lp + 1..rp].split(',') {
                     let col = part.trim();
                     if !col.is_empty() && col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        if !seen_ins.insert(col.to_owned()) {
+                            referenced.push(format!("duplicate:{col}"));
+                        }
                         referenced.push(col.to_owned());
                     }
                 }
             }
         }
     }
-    // `:param` named parameters anywhere in SQL.
-    let bytes = sql.as_bytes();
+    // UPDATE tbl SET col = expr, ...
+    if let Some(set_idx) = upper.find(" SET ") {
+        let after = &cleaned[set_idx + 5..];
+        let after_u = &upper[set_idx + 5..];
+        let end = after_u.find(" WHERE ").unwrap_or(after.len());
+        for assign in after[..end].split(',') {
+            if let Some((lhs, _)) = assign.split_once('=') {
+                let col = lhs.trim();
+                if !col.is_empty() && col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    referenced.push(col.to_owned());
+                }
+            }
+        }
+    }
+    // `:param` named parameters anywhere outside single-quoted literals.
+    let bytes = cleaned.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b':' {
@@ -125,26 +165,31 @@ pub(super) fn check_sql_columns(sql: &str, valid_cols: &[String]) -> Vec<String>
                 end += 1;
             }
             if end > start {
-                referenced.push(sql[start..end].to_owned());
+                referenced.push(cleaned[start..end].to_owned());
             }
             i = end;
         } else {
             i += 1;
         }
     }
-    // WHERE <ident> <op> ... (strip single-quoted SQL literals before tokenizing).
+    // WHERE <ident> <op> ... (already stripped of single-quoted SQL literals).
     if let Some(w_idx) = upper.find(" WHERE ") {
-        let rest = strip_sql_single_quoted(&sql[w_idx + 7..]);
+        let rest = &cleaned[w_idx + 7..];
         let tokens: Vec<&str> = rest
-            .split(|c: char| c.is_whitespace() || matches!(c, '=' | '<' | '>' | '!' | ',' | ';'))
+            .split(|c: char| c.is_whitespace() || matches!(c, '=' | '<' | '>' | '!' | ',' | ';' | '(' | ')'))
             .filter(|t| !t.is_empty())
             .collect();
         for tok in tokens {
             let up = tok.to_ascii_uppercase();
-            if matches!(up.as_str(), "AND" | "OR" | "NOT" | "NULL" | "IS" | "IN" | "ORDER" | "BY" | "LIMIT" | "ASC" | "DESC" | "TRUE" | "FALSE") {
+            if matches!(
+                up.as_str(),
+                "AND" | "OR" | "NOT" | "NULL" | "IS" | "IN" | "ORDER" | "GROUP" | "HAVING"
+                    | "BY" | "LIMIT" | "OFFSET" | "ASC" | "DESC" | "TRUE" | "FALSE" | "LIKE"
+                    | "BETWEEN" | "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+            ) {
                 continue;
             }
-            if tok.starts_with(':') || tok.chars().all(|c| c.is_ascii_digit()) {
+            if tok.starts_with(':') || tok.starts_with('$') || tok.chars().all(|c| c.is_ascii_digit()) {
                 continue;
             }
             if tok == "?" {
@@ -158,7 +203,7 @@ pub(super) fn check_sql_columns(sql: &str, valid_cols: &[String]) -> Vec<String>
 
     referenced
         .into_iter()
-        .filter(|c| !valid_cols.iter().any(|v| v == c))
+        .filter(|c| c == ";" || c.starts_with("duplicate:") || !valid_cols.iter().any(|v| v == c))
         .collect()
 }
 
