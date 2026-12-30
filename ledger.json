@@ -226,6 +226,12 @@
   }
  },
  "active": {
+  "H09": {
+   "agent": "oak",
+   "branch": "v0.1.0/work/H09-split-lowering-and-mir",
+   "since": "2026-12-30T02:12:37Z",
+   "until": "2026-12-30T14:12:37Z"
+  },
   "H11": {
    "agent": "spruce",
    "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
