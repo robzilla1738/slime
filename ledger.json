@@ -232,6 +232,12 @@
    "since": "2026-12-30T02:09:50Z",
    "until": "2026-12-30T14:09:50Z"
   },
+  "H11": {
+   "agent": "spruce",
+   "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
+   "since": "2026-12-30T02:10:04Z",
+   "until": "2026-12-30T14:10:04Z"
+  },
   "H12": {
    "agent": "maple",
    "branch": "v0.1.0/work/H12-split-the-parser-and-name-resolution",
