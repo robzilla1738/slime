@@ -3,7 +3,7 @@
 - Author: `pine`
 - Branch: `v0.1.0/work/P01-make-dependency-resolution-reproducible`
 - Base: `v0.1.0/integration` at `3d0dca12b504af23994f5f674a8b4f2900856fd9`, merged into this branch at `b4871aa1` (previous bases `4cc90f0b` merged at `913851e4` and `277f87ad` merged at `2068593a`)
-- Tested code commit: `b4871aa1fc7f684c797a0fed5ce2d9cb29745858` (merge of `3d0dca12`, including previous merge `2068593a` and Windows CI fixes `9f7c6521`); P01 commits: `f8e428fa85a8ed1860a682534ef3a71131176201` (implementation), `0c2bf82c` (registry transfer guard, Slime registry fixture/smoke), `df2eb3eb` (tracked lockfiles rewritten to the canonical content-addressed format), `9f7c6521` (existing diagnostic codes and archived fixture); failing proof `3ac350bb`; this evidence file is added in the following documentation commit
+- Tested code commit: `85eb07b7a8e6309e66c602fee34e7bebe0a69489` (reviewer-return fixes on `b4871aa1`, the merge of `3d0dca12`); P01 commits: `f8e428fa85a8ed1860a682534ef3a71131176201` (implementation), `0c2bf82c` (registry transfer guard, Slime registry fixture/smoke), `df2eb3eb` (tracked lockfiles rewritten to the canonical content-addressed format), `9f7c6521` (existing diagnostic codes and archived fixture), `85eb07b7` (registry range signed-lock gate, range restore and exact release log sequence); failing proof `3ac350bb`; this evidence file is added in the following documentation commit
 - Host: macOS 27.3.1 ARM64, Apple M5 Max
 - Tools: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0f 2026-11-05)`, Homebrew `clang 23.1.8`, `node v26.15.1`, `Python 3.15.3`, `git 2.56.1`
 - PR: https://github.com/robzilla1738/slime/pull/50
@@ -124,6 +124,42 @@ validator passed; `slime-wasm` 10 passed; second-project offline vendoring/upgra
 tamper/missing-cache/ABI checks passed; standard lock invalidation passed; Slime registry
 server smoke passed.
 
+## Reviewer return fixes (sorrel)
+
+Two defects were returned against `de2deb50` and fixed in `85eb07b7`:
+
+1. **Unsigned registry version ranges bypassed the signed-lock gate.**
+   `compile_graph_inner` now adds both `DepSource::Registry` and
+   `DepSource::RegistryRange` to the registry set, so a range requires a
+   matching signed `slime.lock` entry and verifies its Ed25519 signature on
+   unlocked rebuilds; unsigned `.slime/vendor` bytes are rejected both unlocked
+   and with `--locked` given an unsigned lockfile. `restore_registry_package`
+   now handles ranges too, resolving the pinned version from the signed lock,
+   requiring it to satisfy the manifest range, and restoring the verified
+   cached or content-store bytes. Regression test:
+   `registry_version_ranges_require_signed_locks_and_restore` covers missing
+   lock (`E0220`), unsigned vendor bytes with an unsigned lockfile under both
+   `locked=false` and `locked=true` (`E0221`), signed range compile unlocked and
+   `--locked`, and range restore after deleting the vendor cache.
+2. **`PublishedRelease.log_seq` was off by one.** `publish_registry_package`
+   now returns the actual release entry sequence (owner claim is sequence 1 and
+   the first release is sequence 2; the next release is sequence 3). The
+   regression test parses `log/entries.jsonl` and asserts the release line
+   sequence equals `PublishedRelease.log_seq` for the first and second
+   publishes.
+
+Commands and results after the fixes on `85eb07b7`:
+
+```sh
+git diff --check 3d0dca12...HEAD
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p slime-pkg
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+Results: `git diff --check` clean; `p01_registry` 3 passed (including the new
+range signed-lock/restore and log-sequence assertions), `p01_resolution` 11
+passed, full `slime-pkg` suite passed, strict workspace Clippy clean.
+
 ## Raised-bar attacks and Slime tables server
 
 `p01_registry.rs` exercises:
@@ -175,7 +211,7 @@ Local full workspace/wasm/gate results:
 
 ## Costs and limits
 
-- Git diff at `b4871aa1` against `3d0dca12`: 5265 added / 318 removed lines over 36 files,
+- Git diff at `85eb07b7` against `3d0dca12`: 5675 added / 325 removed lines over 37 files,
   including 20 tracked lockfiles rewritten to the canonical format. New tests
   `p01_resolution.rs` (757 lines), `p01_registry.rs` (357 lines), `registry.rs`
   (1185 lines), Slime server `server.slime` (523 lines), fixture archive 1,302 B.
