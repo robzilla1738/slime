@@ -675,6 +675,19 @@
     "crates/slime-vm/src/lib.rs",
     "docs/v0.1.0/evidence/orders/T07"
    ]
+  },
+  "W05": {
+   "agent": "w05-builder",
+   "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
+   "since": "2026-12-30T17:49:04Z",
+   "until": "2026-12-31T05:49:04Z",
+   "writes": [
+    "crates/slime-replay/src/sim.rs",
+    "crates/slime-replay/src/world",
+    "crates/slime-replay/tests/w05_world_sim.rs",
+    "docs/v0.1.0/evidence/orders/W05",
+    "std/sim.slime"
+   ]
   }
  },
  "held": {},
