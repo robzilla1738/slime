@@ -402,6 +402,12 @@
    "since": "2026-12-30T08:21:15Z",
    "until": "2026-12-30T20:21:15Z"
   },
+  "L06": {
+   "agent": "l06-builder",
+   "branch": "v0.1.0/work/L06-make-resource-effects-composable",
+   "since": "2026-12-30T08:21:24Z",
+   "until": "2026-12-30T20:21:24Z"
+  },
   "L07": {
    "agent": "l07-builder",
    "branch": "v0.1.0/work/L07-close-the-value-and-numerics-model",
