@@ -576,26 +576,6 @@
     "runtime/gpu-tests"
    ]
   },
-  "P05": {
-   "agent": "p05-builder",
-   "branch": "v0.1.0/work/P05-replace-one-rust-module-with-slime",
-   "commit": "c2f214714f385634057d6e82264ee3ceae69ffd1",
-   "evidence": "docs/v0.1.0/evidence/orders/P05/README.md",
-   "returned": "Round 1 blind adversarial review at c2f21471 returned 14 verified defects (14/18 failed in p05_review_rust_emit_adversarial; 1/2 failed in p05_review_rust_bridge_e2e): (1) rust_emit.rs:1777,1832 silently drops non-direct slice fields to null/len=0/&[]; (2) rust_emit.rs:1772 casts shared .as_ptr() as *mut _ on mut slices (Stacked Borrows UB); (3) rust_emit.rs:1493 omits _to_ffi for Array<Handle,N> leaving E0425; (4) rs_ident omits non-C++ Rust 2021 keywords (abstract,become,box,final,macro,override,priv,typeof,unsized,yield); (5) param _out shadows generated MaybeUninit _out (E0599); (6) opaque handles auto-impl Send+Sync despite unsynchronized state; (7) mod ffi unconditional 'use super::*;' fails -D warnings; (8) Cargo.toml/build.rs unescaped link_lib_name/keyword crate name and rerun-if-changed ignores SLIME_*_LIB_DIR; (9) SlimeOwnedBuffer lacks safe Drop and field offset asserts, SlimeStr lacks layout assert; (10) rust_bind.rs @linear handles fail 'slime check' (E0301 MutPtr->Ptr and E_LINEAR_UNCONSUMED on close); (11) rust_bind.rs async shim discards return value (Ok(Some(_)) => null,0) and emits dangling externs for unsupported async/non-scalar Iterator plus Iterator out MutPtr<u8> vs *mut T mismatch; (12) rust_bind.rs flattens pub mod submodule paths (and uses underscore crate name in Cargo.toml deps); (13) rust_bind.rs drops tuple struct fields emitting empty struct; (14) rust_bind.rs emits missing-lifetime drop shim for struct Borrowed<'a>. Also replace hardcoded 7-string stub in p05_service_bridge_e2e.rs with a real streaming JSON parser for honest parity/perf comparison.",
-   "since": "2026-12-30T13:27:44Z",
-   "submitted": "2026-12-30T13:53:53Z",
-   "until": "2026-12-31T02:04:30Z",
-   "writes": [
-    "crates/slime-cli/src/cartridge.rs",
-    "crates/slime-cli/src/native_output/rust_wrapper.rs",
-    "crates/slime-cli/tests/rust_reuse.rs",
-    "crates/slime-interop/src/lib.rs",
-    "crates/slime-interop/src/rust_bind.rs",
-    "crates/slime-interop/src/rust_emit.rs",
-    "docs/v0.1.0/evidence/orders/P05",
-    "packages/stream_parser"
-   ]
-  },
   "P07": {
    "agent": "p07-builder",
    "branch": "v0.1.0/work/P07-make-slime-a-library-for-other-ecosystem",
@@ -803,6 +783,25 @@
     "crates/slime-vm/src/calls/invoke.rs",
     "crates/slime-vm/src/conc/scheduler.rs",
     "docs/v0.1.0/evidence/orders/D07"
+   ]
+  },
+  "P05": {
+   "agent": "p05-builder",
+   "branch": "v0.1.0/work/P05-replace-one-rust-module-with-slime",
+   "commit": "785f728795968f805f49396bfd607ee3e4858ef8",
+   "evidence": "docs/v0.1.0/evidence/orders/P05/README.md",
+   "returned": "Round 1 blind adversarial review at c2f21471 returned 14 verified defects (14/18 failed in p05_review_rust_emit_adversarial; 1/2 failed in p05_review_rust_bridge_e2e): (1) rust_emit.rs:1777,1832 silently drops non-direct slice fields to null/len=0/&[]; (2) rust_emit.rs:1772 casts shared .as_ptr() as *mut _ on mut slices (Stacked Borrows UB); (3) rust_emit.rs:1493 omits _to_ffi for Array<Handle,N> leaving E0425; (4) rs_ident omits non-C++ Rust 2021 keywords (abstract,become,box,final,macro,override,priv,typeof,unsized,yield); (5) param _out shadows generated MaybeUninit _out (E0599); (6) opaque handles auto-impl Send+Sync despite unsynchronized state; (7) mod ffi unconditional 'use super::*;' fails -D warnings; (8) Cargo.toml/build.rs unescaped link_lib_name/keyword crate name and rerun-if-changed ignores SLIME_*_LIB_DIR; (9) SlimeOwnedBuffer lacks safe Drop and field offset asserts, SlimeStr lacks layout assert; (10) rust_bind.rs @linear handles fail 'slime check' (E0301 MutPtr->Ptr and E_LINEAR_UNCONSUMED on close); (11) rust_bind.rs async shim discards return value (Ok(Some(_)) => null,0) and emits dangling externs for unsupported async/non-scalar Iterator plus Iterator out MutPtr<u8> vs *mut T mismatch; (12) rust_bind.rs flattens pub mod submodule paths (and uses underscore crate name in Cargo.toml deps); (13) rust_bind.rs drops tuple struct fields emitting empty struct; (14) rust_bind.rs emits missing-lifetime drop shim for struct Borrowed<'a>. Also replace hardcoded 7-string stub in p05_service_bridge_e2e.rs with a real streaming JSON parser for honest parity/perf comparison.",
+   "since": "2026-12-30T13:27:44Z",
+   "submitted": "2026-12-30T14:18:06Z",
+   "writes": [
+    "crates/slime-cli/src/cartridge.rs",
+    "crates/slime-cli/src/native_output/rust_wrapper.rs",
+    "crates/slime-cli/tests/rust_reuse.rs",
+    "crates/slime-interop/src/lib.rs",
+    "crates/slime-interop/src/rust_bind.rs",
+    "crates/slime-interop/src/rust_emit.rs",
+    "docs/v0.1.0/evidence/orders/P05",
+    "packages/stream_parser"
    ]
   },
   "S04": {
