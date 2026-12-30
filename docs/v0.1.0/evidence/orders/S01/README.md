@@ -10,8 +10,12 @@ runtimes:
 - `crates/slime-tasks/src/reference.rs`: bounded reference state machine
   (`MAX_TASKS=8`, `MAX_SCOPES=4`, `MAX_CHANNELS=4`, `MAX_LOCKS=2`,
   `MAX_CHANNEL_CAPACITY=3`, `MAX_TRACE=24`, default exploration caps 48
-  steps / 8,192 states) with exhaustive `explore`, `classify`, and
-  deterministic child-failure selection by lowest task id.
+  steps / 8,192 states) with exhaustive `explore`, `classify`,
+  deterministic child-failure selection by lowest task id, nested-join
+  cleanup retention on outer cancellation (`request_cancel` and
+  `Wait::Join`), re-entrant `Lock` trapping `Panic (5)` instead of
+  deadlocking, and symmetric `Wait::Send` re-parking when `poll_send_axis`
+  returns `None`.
 - `crates/slime-tasks/src/transfer.rs`: type-only `Send`/`Sync` classifier
   with field-path refusals, covering owned values, borrowed captures,
   erased closures, providers, foreign handles, device submissions, foreign
@@ -32,25 +36,39 @@ runtimes:
     (`Send`) and `Boundary::Scoped` (`Sync`), matching `RefTy::Shared` and
     `docs/v0.0.10-runtime.md`;
   - provider state checked `Send+Sync` when a `with` scope contains `spawn`
-    or `par for` (`BuiltinSym::FnParFor`);
+    or `par for` (`BuiltinSym::FnParFor`), walking all `HirStmtKind`
+    variants including `Assign` and `Let.else_branch`;
+  - recursive `linear_handle_reason` across structs, enums, tuples,
+    wrappers and generic args: `par for` rejects direct or wrapped
+    non-`Sync` linear handles (`E0422`), `spawn` checks `E0422` for
+    non-`Send` fields (e.g. `WsSession`), keeps `E0423` for direct `@linear`
+    user defs or sendable linear handles without `@on_cancel`, and rejects
+    sharing a sendable linear handle (direct or wrapped) across multiple
+    sibling `spawn`s (`E0422` naming the blocking field);
   - `tasks`/`par for` refused in GPU shaders and functions whose parameters
     hold `gpu_buf<T>` / `gpu_columns<T>` directly or nested inside user
     structs/enums (`E0331`);
   - synchronized interior-mutability handles (`Atomic*`, `Chan`, `Lock`,
     `Shared`) no longer falsely conflict with their own sibling task
     captures (e.g. `AtomicBool.swap`).
+  - Note: `ch.close()` on a parameter `ch: Chan<Top>` is left allowed only
+    as a payload-free control op; constructing or sending/receiving on
+    `Chan<Top>` is rejected by `check_boundary(Boundary::Transfer)`, so a
+    `Chan<Top>` cannot be constructed in safe Slime.
 - `docs/v0.0.10-runtime.md`: documents the normative task contract and
   notes its relation to the frozen H02 `slime.tasks` v1 wire contract
   (`docs/v0.1.0/contracts/08-task-runtime/README.md`), which models
   serialized single-trap traces with immediate sibling cancellation and
   empty-queue channel close.
 - Tests added/extended:
-  `crates/slime-tasks/tests/s01_reference.rs` (12),
+  `crates/slime-tasks/tests/s01_reference.rs` (14),
   `crates/slime-tasks/tests/s01_runtime.rs` (5),
   `crates/slime-tasks/tests/s01_transfer_matrix.rs` (4),
   `crates/slime-check/tests/s01_task_semantics.rs` (4; 211 type/pattern
   programs + 1,600 pair programs generated + `Shared<str>`, `Shared<File>`,
-  `with ... { par for ... }`, and struct-wrapped `gpu_buf<f32>` controls),
+  `with ... { par for ... }`, struct-wrapped `gpu_buf<f32>`, `Assign`/
+  `Let.else_branch` provider scans, `File`/wrapped `File` in `par for`,
+  and wrapped `File` across sibling `spawn`s with/without `@on_cancel`),
   `crates/slime-pkg/tests/s01_package_transfer.rs` (2 cross-package tests),
   `runtime/slime-rt-tasks/test_slime_tasks.c`
   (`test_deterministic_trap_selection`).
@@ -70,9 +88,16 @@ Revisions:
   `914c61356982d1c02992b7660842563d9a1d4d64`
   (`S01: note relationship to frozen H02 slime.tasks v1 trace contract`).
 - `git diff --stat fd5e7170..914c6135 -- crates/slime-tasks runtime/slime-rt-tasks`
-  is empty, so Linux x86-64 sanitizer runs measured at `fd5e7170` match the
-  final code commit byte-for-byte.
-- The evidence commit adds only this file on top of `914c6135`.
+  is empty; prior submission `c0ab23ab` (PR #59) was returned by
+  `s01-reviewer` with 4 defects.
+- Review-fix commit: `ce0fc903922391da2384943bba436a055b218c85`
+  (`S01: fix review defects in provider scan, linear captures, nested join cancel, and reentrant lock`).
+- `git diff --stat fd5e7170..ce0fc903 -- crates/slime-tasks/src/scheduler.rs crates/slime-tasks/src/transfer.rs runtime/slime-rt-tasks`
+  is empty, so all multi-threaded Rust/C runtime code measured under Linux
+  x86-64 sanitizers at `fd5e7170` is byte-identical at `ce0fc903` (only the
+  single-threaded deterministic `reference.rs` model and `t12.rs` changed;
+  `s01-reviewer` can re-run Linux Rust TSan on resubmission).
+- The evidence commit adds only this file on top of `ce0fc903`.
 
 ## Machine and tools
 
@@ -153,52 +178,51 @@ Assertion failed: (trap_id == low), function test_deterministic_trap_selection, 
 OLD C exit=134
 ```
 
-## Passing controls on `914c6135` (merged code)
+## Passing controls on `ce0fc903` (review-fixed merged code)
 
 ```sh
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
-python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
-python3 runtime/tools/amalgamate.py --check
-python3 runtime/contracts/check_contracts.py
-python3 docs/v0.1.0/contracts/join.py --only 08-task-runtime
 cargo test --locked --offline -p slime-tasks \
   --test s01_reference --test s01_runtime --test s01_transfer_matrix \
   --test tasks_suite --test chan_v007_stress --test timeout_order
 cargo test --locked --offline -p slime-check --test s01_task_semantics
 cargo test --locked --offline -p slime-check
 cargo test --locked --offline -p slime-pkg --test s01_package_transfer
-cargo clippy --locked --offline -p slime-tasks -p slime-check -p slime-pkg \
-  --all-targets -- -D warnings
-bash tools/check_docs_codeblocks.sh
-```
-
-Observed results on `914c6135`:
-
-- `swarm.py verify --against origin/v0.1.0/integration`: `Valid plan with 177 work orders, 45 gates and 28 inherited tickets. 427 source items traced, none left over.`
-- `amalgamate.py --check`: `runtime amalgamations fresh: 10 files`
-- `check_contracts.py`: `contracts OK: 598 exported functions across 11 services; ownership/errors/threads complete; C declarations compile; amalgamations and Slime binding fresh`
-- `join.py --only 08-task-runtime`: `PASS 08-task-runtime  slime.tasks v1 (json, oneway)  controls=11  first_join=ok` (`0.83s`)
-- `slime-tasks`: `chan_v007_stress` 5/5 (`0.79s`), `s01_reference` 12/12 (`0.01s`), `s01_runtime` 5/5 (`0.01s`), `s01_transfer_matrix` 4/4 (`0.01s`), `tasks_suite` 10/10 (`20.73s`), `timeout_order` 1/1 (`0.00s`)
-- `slime-check --test s01_task_semantics`: 4/4 (`0.29s`)
-- `slime-check` full suite: all test binaries passed (`0 failed`), including `borrowed_storage` 12/12, `call_scalar_last_use` 2/2, `call_scalar_place` 1/1, `h08_module_layout` 2/2, `h08_review_split_guard` 4/4, `t05_views` 31/31, `s01_task_semantics` 4/4
-- `slime-pkg --test s01_package_transfer`: 2/2 (`0.02s`)
-- `clippy -p slime-tasks -p slime-check -p slime-pkg --all-targets -- -D warnings`: clean (`0 warnings`)
-- `tools/check_docs_codeblocks.sh`: `OK: verified 71 slime code blocks (check=11, run=32, compile_fail=28, ignore=0, legacy_spec_fragments=0)`
-
-Additional lowering and CLI regressions run on `fd5e7170` (unchanged by `5fae826d` merge in task paths):
-
-```sh
-export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
 cargo test --locked --offline -p slime-lower \
   --test t11_t12_t13_t14_t20_t21_parity --test t12_parity_part2 \
   --test task_borrow_failure --test r09_capture_lifetime
+cargo clippy --locked --offline -p slime-tasks -p slime-check -p slime-pkg \
+  --all-targets -- -D warnings
+bash tools/check_docs_codeblocks.sh
+python3 docs/v0.1.0/contracts/join.py --only 08-task-runtime
+```
+
+Observed results on `ce0fc903`:
+
+- `slime-tasks`: `chan_v007_stress` 5/5 (`0.73s`), `s01_reference` 14/14 (`0.01s`), `s01_runtime` 5/5 (`0.01s`), `s01_transfer_matrix` 4/4 (`0.01s`), `tasks_suite` 10/10 (`22.31s`), `timeout_order` 1/1 (`0.00s`)
+- `slime-check --test s01_task_semantics`: 4/4 (`0.25s`)
+- `slime-check` full suite: all test binaries passed (`0 failed`), including `borrowed_storage` 12/12, `call_scalar_last_use` 2/2, `call_scalar_place` 1/1, `h08_module_layout` 2/2, `h08_review_split_guard` 4/4, `t05_views` 31/31, `s01_task_semantics` 4/4
+- `slime-pkg --test s01_package_transfer`: 2/2 (`0.49s`)
+- `slime-lower`: `r09_capture_lifetime` 4/4 (`0.05s`), `t11_t12_t13_t14_t20_t21_parity` 8/8 (`6.09s`), `t12_parity_part2` 24/24 (`13.78s`), `task_borrow_failure` 8/8 (`0.99s`)
+- `clippy -p slime-tasks -p slime-check -p slime-pkg --all-targets -- -D warnings`: clean (`0 warnings`)
+- `tools/check_docs_codeblocks.sh`: `OK: verified 71 slime code blocks (check=11, run=32, compile_fail=28, ignore=0, legacy_spec_fragments=0)`
+- `join.py --only 08-task-runtime`: `PASS 08-task-runtime  slime.tasks v1 (json, oneway)  controls=11  first_join=ok` (`0.69s`)
+
+Prior checks on `914c6135` / `fd5e7170` (unchanged in `ce0fc903`):
+
+```sh
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+python3 runtime/tools/amalgamate.py --check
+python3 runtime/contracts/check_contracts.py
 cargo test --locked --offline -p slime-cli --test r09_task_admission \
   -- --test-threads=1 failed_sibling_cancels_deadline_waiter_without_waiting_for_deadline
 cargo test --locked --offline -p slime-cli --test r09_task_graphs
 ```
 
 Observed:
-- `slime-lower`: `r09_capture_lifetime` 4/4, `t11_t12_t13_t14_t20_t21_parity` 8/8, `t12_parity_part2` 24/24, `task_borrow_failure` 8/8.
+- `swarm.py verify --against origin/v0.1.0/integration`: `Valid plan with 177 work orders, 45 gates and 28 inherited tickets. 427 source items traced, none left over.`
+- `amalgamate.py --check`: `runtime amalgamations fresh: 10 files`
+- `check_contracts.py`: `contracts OK: 598 exported functions across 11 services; ownership/errors/threads complete; C declarations compile; amalgamations and Slime binding fresh`
 - `slime-cli`: `r09_task_admission` 13/14 passed in parallel under concurrent multi-agent host CPU load (`failed_sibling_cancels_deadline_waiter_without_waiting_for_deadline` took `4.27s` JIT / `4.56s` native vs `<4s` wall limit; with `--test-threads=1` it passed in `2.49s` — `<4s` limit untouched); `r09_task_graphs` 1/1 (`34.74s`).
 
 Cross-package and refusal tests: `s01_package_transfer` compiles a temp
@@ -305,9 +329,10 @@ Observed (zero sanitizer reports across every binary):
 
 ## Gate rows (stricter inherited limits retained)
 
-Exact build for every row below: `914c61356982d1c02992b7660842563d9a1d4d64`
-(merged `5fae826d`; evidence commit adds no code/tests; `crates/slime-tasks`
-and `runtime/slime-rt-tasks` unchanged from `fd5e7170`).
+Exact build for every row below: `ce0fc903922391da2384943bba436a055b218c85`
+(merged `5fae826d` + review fixes; evidence commit adds no code/tests;
+`crates/slime-tasks/src/{scheduler,transfer}.rs` and
+`runtime/slime-rt-tasks` unchanged from `fd5e7170`).
 
 | Row | Applicability and measurement |
 | --- | --- |
