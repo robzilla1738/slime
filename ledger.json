@@ -682,6 +682,21 @@
     "docs/v0.1.0/evidence/orders/V04"
    ]
   },
+  "X03": {
+   "agent": "x03-builder",
+   "branch": "v0.1.0/work/X03-deliver-complete-desktop-installers",
+   "since": "2026-12-30T23:01:22Z",
+   "until": "2026-12-31T11:01:22Z",
+   "writes": [
+    "crates/slime-cli/src/package/dependencies.rs",
+    "crates/slime-cli/src/package/macos.rs",
+    "crates/slime-cli/src/package/symbols.rs",
+    "crates/slime-cli/tests/x03_desktop_installers.rs",
+    "docs/v0.1.0/evidence/orders/X03",
+    "tools/dist/desktop_installers.py",
+    "tools/dist/test_x03_desktop_installers.py"
+   ]
+  },
   "X04": {
    "agent": "x04-builder",
    "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
