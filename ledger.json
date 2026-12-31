@@ -659,22 +659,7 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {
-  "Q03": {
-   "agent": "helium-y10",
-   "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
-   "since": "2026-12-31T21:13:24Z",
-   "until": "2027-01-01T09:24:41Z",
-   "writes": [
-    "bench/rust",
-    "bench/v007",
-    "bench/v008/peers",
-    "bench/v010/speed_lab",
-    "bench/v03/run_3way.mjs",
-    "docs/v0.1.0/evidence/orders/Q03"
-   ]
-  }
- },
+ "active": {},
  "held": {},
  "provisional": {
   "B05": {
@@ -1296,6 +1281,22 @@
     "bench/v008/compute/tensor",
     "docs/v0.1.0/evidence/orders/G12",
     "packages/tensor"
+   ]
+  },
+  "Q03": {
+   "agent": "helium-y10",
+   "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
+   "commit": "a3ee06305628ac673a31f37403884edf3a36c922",
+   "evidence": "docs/v0.1.0/evidence/orders/Q03/README.md",
+   "since": "2026-12-31T21:13:24Z",
+   "submitted": "2026-12-31T21:24:46Z",
+   "writes": [
+    "bench/rust",
+    "bench/v007",
+    "bench/v008/peers",
+    "bench/v010/speed_lab",
+    "bench/v03/run_3way.mjs",
+    "docs/v0.1.0/evidence/orders/Q03"
    ]
   },
   "T05": {
