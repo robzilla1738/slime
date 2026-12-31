@@ -36,10 +36,13 @@ const BYPASS_ENV_VARS: &[&str] = &[
     "C_INCLUDE_PATH",
     "CPLUS_INCLUDE_PATH",
     "OBJC_INCLUDE_PATH",
+    "OBJCPLUS_INCLUDE_PATH",
     "CLANG_CONFIG_FILE_SYSTEM_DIR",
     "CLANG_CONFIG_FILE_USER_DIR",
+    "CLANG_NO_DEFAULT_CONFIG",
     "CCC_OVERRIDE_OPTIONS",
     "COMPILER_PATH",
+    "GCC_EXEC_PREFIX",
     "LIBRARY_PATH",
     "LD_PRELOAD",
     "DYLD_INSERT_LIBRARIES",
@@ -47,9 +50,12 @@ const BYPASS_ENV_VARS: &[&str] = &[
 
 /// Explicit environment allowlist of variables that can alter compiler/linker
 /// output without changing command-line flags or resolved toolchain binaries.
-/// `SOURCE_DATE_EPOCH`, `ZERO_AR_DATE`, `LC_ALL`, and `TZ` are overridden by
-/// `sanitize_env_for_repro()`. `PATH` is omitted because resolved tool binaries
-/// are hashed directly.
+/// Loader search paths (`LD_LIBRARY_PATH`, `DYLD_*`, `LD_RUN_PATH`, `TOOLCHAINS`)
+/// are hashed here rather than bypassed so caching stays active on hosts where
+/// they are permanently set (e.g., containers/conda/Nix) while any change
+/// invalidates the key. `SOURCE_DATE_EPOCH`, `ZERO_AR_DATE`, `LC_ALL`, and `TZ`
+/// are overridden by `sanitize_env_for_repro()`. `PATH` is omitted because
+/// resolved tool binaries are hashed directly.
 const SEMANTIC_ENV_VARS: &[&str] = &[
     "SDKROOT",
     "DEVELOPER_DIR",
@@ -57,6 +63,14 @@ const SEMANTIC_ENV_VARS: &[&str] = &[
     "IPHONEOS_DEPLOYMENT_TARGET",
     "TVOS_DEPLOYMENT_TARGET",
     "WATCHOS_DEPLOYMENT_TARGET",
+    "DRIVERKIT_DEPLOYMENT_TARGET",
+    "XROS_DEPLOYMENT_TARGET",
+    "LD_LIBRARY_PATH",
+    "LD_RUN_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "TOOLCHAINS",
 ];
 
 impl Key {
@@ -438,13 +452,14 @@ mod tests {
             .expect("key b");
         assert_eq!(a, b);
 
-        let with_target = key_for(&[("MACOSX_DEPLOYMENT_TARGET", "14.0")]).expect("key 14");
-        let with_other_target = key_for(&[("MACOSX_DEPLOYMENT_TARGET", "15.0")]).expect("key 15");
-        assert_ne!(a, with_target);
-        assert_ne!(with_target, with_other_target);
-
-        let with_sdk = key_for(&[("SDKROOT", "/nonexistent/sdk-a")]).expect("sdk a");
-        assert_ne!(a, with_sdk);
+        for name in SEMANTIC_ENV_VARS {
+            let val = if *name == "SDKROOT" { "/nonexistent/sdk-a" } else { "14.0" };
+            let other = if *name == "SDKROOT" { "/nonexistent/sdk-b" } else { "15.0" };
+            let k1 = key_for(&[(name, val)]).expect(name);
+            let k2 = key_for(&[(name, other)]).expect(name);
+            assert_ne!(a, k1, "{name} must affect compiler key");
+            assert_ne!(k1, k2, "{name} values must produce distinct keys");
+        }
     }
 
     #[test]

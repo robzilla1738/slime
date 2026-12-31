@@ -305,19 +305,40 @@ pub fn canonical_datalayout(target: Target, triple: &str) -> Option<&'static str
     if let Some(desc) = crate::targets::lookup_target(triple).filter(|d| d.tier.is_enabled()) {
         return Some(desc.data_layout);
     }
-    // Preserve layout lookup for unregistered vendor/OS-versioned triples (e.g. arm64-apple-macosx14.0).
+    // Preserve layout lookup for unregistered vendor/OS-versioned triples (e.g. arm64-apple-macosx14.0),
+    // but return None for distinct ABIs (x32, ILP32, Emscripten) and unsupported OS/arch pairs.
+    let abi = triple.rsplit('-').next().unwrap_or("");
+    if abi.ends_with("x32") || abi.contains("ilp32") || triple.contains("emscripten") {
+        return None;
+    }
     let canonical = match crate::targets::canonical_arch_os_env(triple) {
-        ("aarch64", "darwin" | "ios", _) => "arm64-apple-darwin",
-        ("aarch64", "linux" | "android" | "freebsd", _) => "aarch64-unknown-linux-gnu",
-        ("aarch64", "windows", _) => "aarch64-pc-windows-msvc",
-        ("x86_64", "darwin", _) => "x86_64-apple-darwin",
-        ("x86_64", "windows", _) => "x86_64-pc-windows-msvc",
-        ("x86_64", "linux" | "android" | "freebsd", _) => "x86_64-unknown-linux-gnu",
-        ("riscv64", _, _) => "riscv64-unknown-linux-gnu",
-        ("riscv32", _, _) => "riscv32-unknown-linux-gnu",
-        ("arm32" | "thumb", _, _) => "armv7-unknown-linux-gnueabihf",
-        ("wasm32", _, _) => "wasm32-unknown-unknown",
-        ("wasm64", _, _) => "wasm64-unknown-unknown",
+        ("aarch64", "darwin" | "ios", "apple") => "arm64-apple-darwin",
+        ("aarch64", "linux" | "android" | "freebsd", "gnu" | "musl" | "android" | "freebsd" | "") => {
+            "aarch64-unknown-linux-gnu"
+        }
+        ("aarch64", "windows", "msvc" | "gnu") => "aarch64-pc-windows-msvc",
+        ("x86_64", "darwin", "apple") => "x86_64-apple-darwin",
+        ("x86_64", "windows", "msvc" | "gnu") => "x86_64-pc-windows-msvc",
+        ("x86_64", "linux" | "android" | "freebsd", "gnu" | "musl" | "android" | "freebsd" | "") => {
+            "x86_64-unknown-linux-gnu"
+        }
+        (
+            "riscv64",
+            "linux" | "android" | "freebsd" | "none",
+            "gnu" | "musl" | "android" | "freebsd" | "elf" | "",
+        ) => "riscv64-unknown-linux-gnu",
+        (
+            "riscv32",
+            "linux" | "android" | "freebsd" | "none",
+            "gnu" | "musl" | "android" | "freebsd" | "elf" | "",
+        ) => "riscv32-unknown-linux-gnu",
+        (
+            "arm32" | "thumb",
+            "linux" | "android" | "freebsd" | "none",
+            "gnu" | "musl" | "android" | "freebsd" | "eabi" | "eabihf" | "elf" | "",
+        ) => "armv7-unknown-linux-gnueabihf",
+        ("wasm32", "" | "wasi", "unknown" | "wasip1" | "wasip2" | "") => "wasm32-unknown-unknown",
+        ("wasm64", "" | "wasi", "unknown" | "wasip1" | "wasip2" | "") => "wasm64-unknown-unknown",
         _ => return None,
     };
     crate::targets::lookup_target(canonical).map(|d| d.data_layout)

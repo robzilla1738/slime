@@ -96,11 +96,22 @@ fn canonical_datalayout_matches_facts_target_for_all_enabled_targets() {
         slime_llvm::target::canonical_datalayout(Target::Native, "x86_64-redhat-linux-gnu"),
         lookup_target("x86_64-unknown-linux-gnu").map(|d| d.data_layout),
     );
-    assert_eq!(slime_llvm::target::canonical_datalayout(Target::Native, ""), None);
-    assert_eq!(
-        slime_llvm::target::canonical_datalayout(Target::Native, "sparc64-unknown-solaris"),
-        None,
-    );
+    for unsupported in [
+        "",
+        "sparc64-unknown-solaris",
+        "armv7-apple-ios",
+        "armv7-pc-windows-msvc",
+        "wasm32-unknown-emscripten",
+        "x86_64-unknown-linux-gnux32",
+        "aarch64-unknown-linux-gnu_ilp32",
+        "riscv64-apple-darwin",
+    ] {
+        assert_eq!(
+            slime_llvm::target::canonical_datalayout(Target::Native, unsupported),
+            None,
+            "unsupported triple {unsupported:?} must return None",
+        );
+    }
     let wasm = lookup_target("wasm32-unknown-unknown").expect("wasm32");
     assert_eq!(
         wasm.data_layout,

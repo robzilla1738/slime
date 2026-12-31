@@ -107,8 +107,12 @@ fn generate_gzipped_embeds() {
 }
 
 /// Computes a host- and `.git`-independent SHA-256 over the compiler crates,
-/// runtime sources, and standard library so provenance and build-graph digests
-/// identify exact compiler content rather than only `CARGO_PKG_VERSION`.
+/// runtime sources, standard library, and embedded contract/skill/starter inputs
+/// so provenance and build-graph digests identify exact compiler content rather
+/// than only `CARGO_PKG_VERSION`.
+///
+/// `crates/slime-net/ffi/**` is intentionally excluded because it is compiled
+/// externally on demand for apps using `slime-net` rather than embedded in `slime`.
 fn emit_compiler_content_sha256() {
     assert_eq!(
         sha256_hex(b"abc"),
@@ -120,13 +124,21 @@ fn emit_compiler_content_sha256() {
         .and_then(Path::parent)
         .expect("crates/slime-cli has workspace root parent");
     let mut files = Vec::new();
-    for rel in ["Cargo.toml", "Cargo.lock"] {
+    for rel in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "contracts/v007_ops.toml",
+        "skills/slime/SKILL.md",
+        "apps/dispatch/example.files",
+    ] {
         let p = repo_root.join(rel);
         if p.is_file() {
             files.push((rel.to_owned(), p));
         }
     }
-    let mut crate_dirs: Vec<PathBuf> = fs::read_dir(repo_root.join("crates"))
+    let crates_root = repo_root.join("crates");
+    println!("cargo::rerun-if-changed={}", crates_root.display());
+    let mut crate_dirs: Vec<PathBuf> = fs::read_dir(&crates_root)
         .expect("read crates/")
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -137,6 +149,7 @@ fn emit_compiler_content_sha256() {
         let Some(name) = crate_dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        println!("cargo::rerun-if-changed={}", crate_dir.display());
         for rel in ["Cargo.toml", "build.rs"] {
             let p = crate_dir.join(rel);
             if p.is_file() {
@@ -148,7 +161,7 @@ fn emit_compiler_content_sha256() {
             collect_files(repo_root, &src_dir, false, &mut files);
         }
     }
-    for root in ["runtime", "std"] {
+    for root in ["runtime", "std", "onboarding/starters"] {
         let dir = repo_root.join(root);
         if dir.is_dir() {
             collect_files(repo_root, &dir, true, &mut files);
@@ -179,6 +192,8 @@ fn emit_compiler_content_sha256() {
 }
 
 fn collect_files(repo_root: &Path, dir: &Path, skip_tests: bool, out: &mut Vec<(String, PathBuf)>) {
+    // Watch every scanned directory so adding or removing a file triggers a fresh digest.
+    println!("cargo::rerun-if-changed={}", dir.display());
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
         .filter_map(|e| e.ok())

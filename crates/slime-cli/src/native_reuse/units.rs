@@ -100,8 +100,7 @@ impl Units {
             let dir_prefix = format!("-ffile-prefix-map={}=", dir.display());
             for arg in clang.get_args() {
                 if let Some(dst) = arg.to_str().and_then(|s| s.strip_prefix(&dir_prefix)) {
-                    "-ffile-prefix-map=".hash(&mut hash);
-                    dst.hash(&mut hash);
+                    format!("-ffile-prefix-map={dst}").hash(&mut hash);
                 } else {
                     arg.hash(&mut hash);
                 }
