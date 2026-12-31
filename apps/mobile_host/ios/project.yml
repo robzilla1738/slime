@@ -1,0 +1,31 @@
+name: SlimeMobileHost
+options:
+  bundleIdPrefix: com.slime
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+targets:
+  SlimeMobileHost:
+    type: application
+    platform: iOS
+    sources:
+      - path: SlimeMobileHost
+      - path: ../shared/mobile_bridge.c
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.slime.mobilehost
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGN_ENTITLEMENTS: Entitlements.plist
+        SWIFT_OBJC_BRIDGING_HEADER: Bridge.h
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/../shared
+          - $(SRCROOT)/.build
+        LIBRARY_SEARCH_PATHS:
+          - $(SRCROOT)/.build
+        OTHER_LDFLAGS:
+          - -lmobile_core
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ENABLE_BITCODE: NO
+    resources:
+      - path: PrivacyInfo.xcprivacy
