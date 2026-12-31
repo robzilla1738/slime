@@ -706,6 +706,16 @@
     "editors",
     "packages/slime_lints"
    ]
+  },
+  "Z05": {
+   "agent": "helium-x08",
+   "branch": "v0.1.0/work/Z05-move-a-whole-real-product",
+   "commit": "7873511bc19a8b3f4ba9e1c766d2edda30497e26",
+   "evidence": "docs/v0.1.0/evidence/orders/Z05/README.md",
+   "returned": "stage1_hybrid/src/slime_policy.rs:54-60 matches Z05_POLICY with _ => PolicyMode::Slime on every call; invalid/typo values like Z05_POLICY=shdow or RUST silently promote an unverified Slime cartridge (policy_slime_bad) to authoritative mode instead of failing closed (exit 2), accepting 10,-50 as HTTP 200 decisions:[1] total_cents:1 with z05_mode=slime z05_shadow_checks=0 z05_shadow_mismatches=0 (reproduced by review_maple_adversarial.py). Fix by validating Z05_POLICY once at startup (allowing unset/empty->slime, rust, shadow, slime; exit non-zero mentioning Z05_POLICY otherwise).",
+   "since": "2026-12-31T20:32:35Z",
+   "submitted": "2026-12-31T20:38:29Z",
+   "until": "2027-01-01T08:44:23Z"
   }
  },
  "held": {},
@@ -1289,14 +1299,6 @@
    "returned": "Review of 991b86a13515f8a254cc75d1c36edda85d6a902c (PR #504): all author checks reproduced cleanly and bit-identically (stage2.c==stage3.c ed91090f, stage2==stage3 binary d96592f0, self-check 0 diags, 12/12 negative controls, 5/5+25/25 diff tests, z03_stage_oracle 2665/2665 exact lex parity & 2632/2665 parse validity agree, swarm.py verify clean), but blind adversarial suite (compiler/tests/review_aspen_adversarial.sh, 6/14 passed, 8/14 failed) caught 7 concrete bugs across 8 failing cases: (1) backend_vm.slime:174-179 / mir.slime: eager evaluation of && and || breaks short-circuiting (x != 0 && 10/x > 1 traps 'divide by zero' in VM while Rust & native print 2/3); (2) backend_vm.slime:227-230: i32::MIN / -1 returns 2147483648 (rc=0) instead of trapping IntegerOverflow (Rust rc=1, native rc=101); (3) backend_vm.slime:170 + backend_c.slime / slime_selfhost_rt.c: unary -i32::MIN returns rc=0 in both VM (2147483648) and native instead of trapping IntegerOverflow (Rust rc=1); (4) backend_vm.slime:231-234 + slime_selfhost_rt.c:143: i32::MIN % -1 returns 0 (rc=0) in both VM and native instead of trapping IntegerOverflow (Rust rc=1); (5) backend_vm.slime:206-226: u8 overflow 255u8+1u8 returns 256 (rc=0) instead of trapping (only checks ty==i32; Rust rc=1, native rc=101); (6) main.slime:95-99: invalid --edition 9.9 silently downgrades to 0.4 (rc=0); (7) main.slime:231-245: slimec emit-c and build skip checked.diags and borrow_check_program (emit-c accepts let x: i32 = \"oops\" rc=0; build compiles E0401 use-after-move & E0402 immut-assign into native binaries rc=0).",
    "since": "2026-12-31T19:57:14Z",
    "submitted": "2026-12-31T20:40:08Z"
-  },
-  "Z05": {
-   "agent": "helium-x08",
-   "branch": "v0.1.0/work/Z05-move-a-whole-real-product",
-   "commit": "7873511bc19a8b3f4ba9e1c766d2edda30497e26",
-   "evidence": "docs/v0.1.0/evidence/orders/Z05/README.md",
-   "since": "2026-12-31T20:32:35Z",
-   "submitted": "2026-12-31T20:38:29Z"
   }
  }
 }
