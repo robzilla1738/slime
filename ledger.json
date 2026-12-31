@@ -700,20 +700,6 @@
     "docs/v0.1.0/evidence/orders/X06",
     "tools/bundle_web.mjs"
    ]
-  },
-  "Y06": {
-   "agent": "helium-k01",
-   "branch": "v0.1.0/work/Y06-make-data-exploration-productive",
-   "commit": "7d624c3639ed7d036a7e32f16d8604095c213d91",
-   "evidence": "docs/v0.1.0/evidence/orders/Y06/README.md",
-   "returned": "Blind adversarial native probe (4 controls passed, 22 findings) exposed crashes/traps, silent data loss, UTF-8 corruption, malformed-input acceptance, float truncation, stale slime.lock files, and notebook runner bugs in packages/dataframe (CSV unclosed quote/embedded NL/i64 overflow, NDJSON trailing garbage/trailing comma/dupkey stream/truncation OOB trap, Arrow neg bodyLength trap, Parquet multi-row-group silent row drop & dict misparse, UTF-8 push_scalar byte corruption in all 4 adapters + SVG + plan JSON, write_csv_frame 4-decimal float truncation, ops.slime GroupBy.Sum/RunningSum Utf8 OOB traps, chart.slime NaN IntegerOverflow trap, plan.slime unescaped ctrl char invalid JSON, slime_nb.py persist_preamble E0210 & script -- args).",
-   "since": "2026-12-31T21:29:58Z",
-   "submitted": "2026-12-31T21:39:36Z",
-   "until": "2027-01-01T09:46:10Z",
-   "writes": [
-    "docs/v0.1.0/evidence/orders/Y06",
-    "packages/dataframe"
-   ]
   }
  },
  "held": {},
@@ -1379,6 +1365,19 @@
     "bench/v010/x09",
     "docs/v0.1.0/evidence/orders/X09",
     "packages/edge_science"
+   ]
+  },
+  "Y06": {
+   "agent": "helium-k01",
+   "branch": "v0.1.0/work/Y06-make-data-exploration-productive",
+   "commit": "c0bd7476d93c6e7a69db8eb054ca7041be5ba214",
+   "evidence": "docs/v0.1.0/evidence/orders/Y06/README.md",
+   "returned": "Blind adversarial native probe (4 controls passed, 22 findings) exposed crashes/traps, silent data loss, UTF-8 corruption, malformed-input acceptance, float truncation, stale slime.lock files, and notebook runner bugs in packages/dataframe (CSV unclosed quote/embedded NL/i64 overflow, NDJSON trailing garbage/trailing comma/dupkey stream/truncation OOB trap, Arrow neg bodyLength trap, Parquet multi-row-group silent row drop & dict misparse, UTF-8 push_scalar byte corruption in all 4 adapters + SVG + plan JSON, write_csv_frame 4-decimal float truncation, ops.slime GroupBy.Sum/RunningSum Utf8 OOB traps, chart.slime NaN IntegerOverflow trap, plan.slime unescaped ctrl char invalid JSON, slime_nb.py persist_preamble E0210 & script -- args).",
+   "since": "2026-12-31T21:29:58Z",
+   "submitted": "2026-12-31T21:53:19Z",
+   "writes": [
+    "docs/v0.1.0/evidence/orders/Y06",
+    "packages/dataframe"
    ]
   }
  }
