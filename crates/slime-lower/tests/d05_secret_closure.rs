@@ -809,3 +809,316 @@ int main(void) {
     let _ = fs::remove_file(&bin.path);
     assert!(status.success(), "native d05 r3 binary failed: {status:?}");
 }
+
+#[test]
+fn secret_heap_string_and_vec_buffers_zero_on_drop_realloc_overwrite_and_plain_stays_clean() {
+    // 1. Plain non-secret String/Vec module must emit ZERO secret-buffer helpers or volatile memsets.
+    let plain_src = r#"
+pub fn plain_only(b: u8) -> u64 {
+    let mut v: Vec<u8> = Vec.new()
+    v.push(b)
+    v.push(b)
+    let s = String.from("ordinary-public-string")
+    v.len().to_u64() + s.len().to_u64()
+}
+"#;
+    let (p_hir, p_chk) =
+        compile_source_for_target_with_edition(plain_src, PointerWidth::W64, Edition::V05)
+            .expect("plain source must type-check");
+    let mut p_mir = lower_to_mir("d05_plain", &p_hir, &p_chk).expect("plain MIR");
+    slime_lower::verify_mir(&mut p_mir).expect("verify plain MIR");
+    let p_ir = emit_module(
+        &p_mir,
+        &CodegenOptions {
+            target: Target::Native,
+            opt_level: OptLevel::O3,
+            ..CodegenOptions::default()
+        },
+    )
+    .expect("plain LLVM IR");
+    assert!(!p_ir.llvm_ir.contains("__slime_secret_buf_wipe"));
+    assert!(!p_ir.llvm_ir.contains("__slime_secret_free_buf"));
+    assert!(!p_ir.llvm_ir.contains(", i1 true)"));
+
+    // 2. Mixed module: Secret<String> / Secret<Vec<u8>> / Creds / Vec<Secret<String>> / overwrite / realloc
+    //    alongside a plain Vec<u8> control holding 0xB3 that must NOT be wiped.
+    let src = r#"
+pub struct Creds {
+    token: Secret<String>,
+    tag: u8,
+}
+
+fn fill_vec(b: u8, n: u32) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec.with_capacity(8usize)
+    let mut i: u32 = 0u32
+    while i < n {
+        v.push(b)
+        i = i + 1u32
+    }
+    v
+}
+
+pub fn secret_vec_drop(b: u8) -> u64 {
+    let k: Secret<Vec<u8>> = Secret.new(fill_vec(b, 8u32))
+    k.expose_secret().len().to_u64()
+}
+
+pub fn secret_vec_grow_realloc(b: u8) -> u64 {
+    let mut k: Secret<Vec<u8>> = Secret.new(fill_vec(b, 8u32))
+    let mut v = k.expose_secret()
+    let mut i: u32 = 0u32
+    while i < 64u32 {
+        v.push(b)
+        i = i + 1u32
+    }
+    v.len().to_u64()
+}
+
+pub fn secret_vec_overwrite(a: u8, b: u8) -> u64 {
+    let mut k: Secret<Vec<u8>> = Secret.new(fill_vec(a, 8u32))
+    k = Secret.new(fill_vec(b, 8u32))
+    k.expose_secret().len().to_u64()
+}
+
+pub fn secret_string_drop() -> u64 {
+    let s = String.from("TOPSECRET_PASSWORD_SENTINEL_123456")
+    let k: Secret<String> = Secret.new(s)
+    k.expose_secret().len().to_u64()
+}
+
+pub fn nested_creds_and_vec_drop() -> u64 {
+    let c = Creds { token: Secret.new(String.from("CRED_SECRET_SENTINEL_ABCDEFGH")), tag: 7u8 }
+    let mut xs: Vec<Secret<String>> = Vec.new()
+    xs.push(Secret.new(String.from("LIST_SECRET_SENTINEL_ZYXWVUT")))
+    xs.len().to_u64() + c.tag.to_u64()
+}
+
+pub fn plain_vec_control(b: u8) -> u64 {
+    let v = fill_vec(b, 8u32)
+    v.len().to_u64()
+}
+"#;
+    let (hir, check) =
+        compile_source_for_target_with_edition(src, PointerWidth::W64, Edition::V05)
+            .expect("heap secret source must type-check");
+    let mut mir = lower_to_mir("d05_heap", &hir, &check).expect("heap secret MIR");
+    slime_lower::verify_mir(&mut mir).expect("verify heap secret MIR");
+    assert!(mir.contains_secrets, "module must be flagged contains_secrets");
+
+    // Verify LLVM IR (-O3 Native & Wasm32) emits secret wipe/free helpers & volatile memset.
+    for target in [Target::Native, Target::Wasm32] {
+        let emitted = emit_module(
+            &mir,
+            &CodegenOptions {
+                target,
+                opt_level: OptLevel::O3,
+                ..CodegenOptions::default()
+            },
+        )
+        .expect("emit LLVM IR");
+        assert!(emitted.llvm_ir.contains("@__slime_secret_buf_wipe("));
+        assert!(emitted.llvm_ir.contains("@__slime_secret_free_buf("));
+        assert!(emitted.llvm_ir.contains(", i1 true)"));
+    }
+
+    // Cranelift JIT parity across all functions.
+    let mut jit = LiveSession::new(mir.clone(), JitOptions::default()).expect("jit init");
+    assert_eq!(jit.call_by_name("secret_vec_drop", vec![Value::U32(0xa7)]).expect("jit"), Value::U64(8));
+    assert_eq!(jit.call_by_name("secret_vec_grow_realloc", vec![Value::U32(0xa7)]).expect("jit"), Value::U64(72));
+    assert_eq!(jit.call_by_name("secret_vec_overwrite", vec![Value::U32(0xa7), Value::U32(0xa8)]).expect("jit"), Value::U64(8));
+    assert_eq!(jit.call_by_name("secret_string_drop", vec![]).expect("jit"), Value::U64(34));
+    assert_eq!(jit.call_by_name("nested_creds_and_vec_drop", vec![]).expect("jit"), Value::U64(8));
+    assert_eq!(jit.call_by_name("plain_vec_control", vec![Value::U32(0xb3)]).expect("jit"), Value::U64(8));
+
+    // Native -O3 live spy verification: every allocation freed during secret tests must hold
+    // zero bytes of sentinel 0xA7/0xA8/"SECRET_SENTINEL"/"TOPSECRET", while plain_vec_control
+    // still frees a buffer containing 0xB3 (proving non-secret buffers are NOT zeroed).
+    let n_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        ..CodegenOptions::default()
+    };
+    let mut n_ir = emit_module(&mir, &n_opts).expect("native IR").llvm_ir;
+    n_ir = n_ir
+        .replace(
+            "declare ptr @malloc(i64)",
+            "declare ptr @slime_spy_malloc(i64)\ndeclare void @slime_spy_free(ptr)",
+        )
+        .replace("call ptr @malloc(i64 %sz)", "call ptr @slime_spy_malloc(i64 %sz)")
+        .replace("call void @free(ptr %p)", "call void @slime_spy_free(ptr %p)");
+    let c_harness = r#"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+extern uint64_t secret_vec_drop(uint8_t);
+extern uint64_t secret_vec_grow_realloc(uint8_t);
+extern uint64_t secret_vec_overwrite(uint8_t, uint8_t);
+extern uint64_t secret_string_drop(void);
+extern uint64_t nested_creds_and_vec_drop(void);
+extern uint64_t plain_vec_control(uint8_t);
+
+typedef struct { void *ptr; size_t sz; } AllocRec;
+static AllocRec recs[1024];
+static size_t rec_n = 0;
+static int spy_mode = 0;
+static int saw_plain_b3 = 0;
+static int secret_frees = 0;
+static int secret_leak = 0;
+
+void __slime_trap(uint32_t code) {
+    fprintf(stderr, "unexpected slime trap: %u\n", code);
+    abort();
+}
+
+void *slime_spy_malloc(size_t sz) {
+    void *p = malloc(sz);
+    if (p && rec_n < 1024) {
+        recs[rec_n].ptr = p;
+        recs[rec_n].sz = sz;
+        rec_n++;
+    }
+    return p;
+}
+
+void slime_spy_free(void *p) {
+    size_t sz = 0;
+    for (size_t i = 0; i < rec_n; i++) {
+        if (recs[i].ptr == p) {
+            sz = recs[i].sz;
+            recs[i].ptr = NULL;
+            break;
+        }
+    }
+    uint8_t *bytes = (uint8_t *)p;
+    if (spy_mode == 1) {
+        secret_frees++;
+        for (size_t i = 0; i < sz; i++) {
+            if (bytes[i] == 0xa7 || bytes[i] == 0xa8) { secret_leak = 1; break; }
+        }
+        if (sz >= 6 && memmem(bytes, sz, "SECRET", 6) != NULL) { secret_leak = 2; }
+    } else if (spy_mode == 2) {
+        for (size_t i = 0; i < sz; i++) {
+            if (bytes[i] == 0xb3) { saw_plain_b3 = 1; break; }
+        }
+    }
+    free(p);
+}
+
+int main(void) {
+    spy_mode = 1;
+    if (secret_vec_drop(0xa7) != 8) return 10;
+    if (secret_vec_grow_realloc(0xa7) != 72) return 11;
+    if (secret_vec_overwrite(0xa7, 0xa8) != 8) return 12;
+    if (secret_string_drop() != 34) return 13;
+    if (nested_creds_and_vec_drop() != 8) return 14;
+    if (secret_frees < 8) { fprintf(stderr, "too few secret frees: %d\n", secret_frees); return 15; }
+    if (secret_leak != 0) { fprintf(stderr, "SECRET LEAKED: %d\n", secret_leak); return 16; }
+
+    spy_mode = 2;
+    if (plain_vec_control(0xb3) != 8) return 20;
+    if (!saw_plain_b3) { fprintf(stderr, "plain control buffer was unexpectedly wiped!\n"); return 21; }
+
+    for (size_t i = 0; i < rec_n; i++) {
+        if (recs[i].ptr != NULL) { fprintf(stderr, "LEAK at alloc %zu\n", i); return 30; }
+    }
+    fprintf(stderr, "D05_HEAP_SPY_OK secret_frees=%d saw_plain_b3=%d allocs=%zu\n", secret_frees, saw_plain_b3, rec_n);
+    return 0;
+}
+"#;
+    let ll_path = std::env::temp_dir().join(format!("slime_d05_heap_{}.ll", std::process::id()));
+    let c_path = std::env::temp_dir().join(format!("slime_d05_heap_{}.c", std::process::id()));
+    let bin_path = std::env::temp_dir().join(format!("slime_d05_heap_bin_{}", std::process::id()));
+    fs::write(&ll_path, &n_ir).expect("write ll");
+    fs::write(&c_path, c_harness).expect("write c");
+    let st = Command::new("clang")
+        .args([
+            "-O3",
+            "-D_GNU_SOURCE",
+            "-fsanitize=address,undefined",
+            ll_path.to_str().expect("ll path"),
+            c_path.to_str().expect("c path"),
+            "-o",
+            bin_path.to_str().expect("bin path"),
+        ])
+        .status()
+        .expect("clang spy compile");
+    assert!(st.success(), "clang -O3 ASan spy compile failed");
+    let run = Command::new(&bin_path)
+        .env("ASAN_OPTIONS", "detect_leaks=1")
+        .status()
+        .expect("run spy binary");
+    let _ = fs::remove_file(&ll_path);
+    let _ = fs::remove_file(&c_path);
+    let _ = fs::remove_file(&bin_path);
+    assert!(run.success(), "heap secret spy/ASan binary failed: {run:?}");
+
+    // Wasm32 compile check (confirms volatile wipe helpers compile cleanly on freestanding Wasm32).
+    let w_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::O3,
+        ..CodegenOptions::default()
+    };
+    let w_ir = emit_module(&mir, &w_opts).expect("wasm IR");
+    let w_dir = std::env::temp_dir().join(format!("slime_d05_heap_wasm_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&w_dir);
+    fs::create_dir_all(&w_dir).expect("mkdir wasm");
+    let wasm = compile_wasm(&w_ir.llvm_ir, &w_dir.join("d05_heap.wasm"), &w_opts)
+        .expect("wasm compile with heap secret zeroing");
+    assert!(wasm.path.exists());
+    let _ = fs::remove_dir_all(&w_dir);
+}
+
+#[test]
+fn secret_task_failure_cleanup_wipes_heap_buffers() {
+    let src = r#"
+fn trap_on_zero(d: u32) -> u32 {
+    1u32 / d
+}
+
+pub fn task_fail_secret_heap(b: u8, d: u32) -> u64 {
+    let out = AtomicU64.new(0u64)
+    tasks {
+        spawn {
+            let mut v: Vec<u8> = Vec.with_capacity(8usize)
+            v.push(b)
+            let kv: Secret<Vec<u8>> = Secret.new(v)
+            let ks: Secret<String> = Secret.new(String.from("TASKFAIL_SECRET_SENTINEL"))
+            let x = trap_on_zero(d)
+            out.store(x.to_u64() + kv.expose_secret().len().to_u64() + ks.expose_secret().len().to_u64())
+        }
+    }
+    out.load()
+}
+"#;
+    let (hir, check) =
+        compile_source_for_target_with_edition(src, PointerWidth::W64, Edition::V05)
+            .expect("task failure secret source must type-check");
+    let mut mir = lower_to_mir("d05_task_fail", &hir, &check).expect("task failure MIR");
+    slime_lower::verify_mir(&mut mir).expect("verify task failure MIR");
+    assert!(mir.contains_secrets);
+    let emitted = emit_module(
+        &mir,
+        &CodegenOptions {
+            target: Target::Native,
+            opt_level: OptLevel::O3,
+            ..CodegenOptions::default()
+        },
+    )
+    .expect("emit task failure LLVM IR");
+    let ir = &emitted.llvm_ir;
+    let mut max_wipes = 0usize;
+    let mut found_wf = false;
+    for chunk in ir.split("load i32, ptr %worker_failed").skip(1) {
+        found_wf = true;
+        let end_pos = chunk.find("\nworker_continue_").unwrap_or(chunk.len());
+        let region = &chunk[..end_pos];
+        max_wipes = max_wipes.max(region.matches("call void @__slime_secret_free_buf(").count());
+    }
+    assert!(found_wf, "worker task cleanup must check %worker_failed");
+    assert!(
+        max_wipes >= 2,
+        "expected >=2 @__slime_secret_free_buf calls inside a %worker_failed cleanup block (Vec + String), got {max_wipes}"
+    );
+}

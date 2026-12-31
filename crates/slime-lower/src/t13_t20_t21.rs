@@ -338,7 +338,9 @@ impl<'a> MirLowerCtx<'a> {
         match (&base_chk, method) {
             (Ty::TypeRef(inner), "new") if matches!(inner.as_ref(), Ty::Secret(_)) && args.len() == 1 => {
                 self.module.contains_secrets = true;
-                Some(self.lower_expr(bc, &args[0].value))
+                let op = self.lower_expr(bc, &args[0].value);
+                let sp = MirSpan::new(args[0].span.file.0, args[0].span.start, args[0].span.end);
+                Some(self.mark_secret_buffers_in_op(bc, op, sp))
             }
             (Ty::TypeRef(inner), "declassify_ct_bit")
                 if matches!(inner.as_ref(), Ty::Secret(_)) && args.len() == 1 =>
@@ -368,6 +370,177 @@ impl<'a> MirLowerCtx<'a> {
                 Some(self.lower_expr(bc, base))
             }
             _ => None,
+        }
+    }
+
+    /// Marks any contiguous heap buffers (`String`, `Vec<T>`, `Box<T>`) held directly
+    /// or inside structs/tuples/arrays by `op` so free/realloc/remove paths volatile-zero
+    /// their backing storage without touching non-secret allocations.
+    pub(super) fn mark_secret_buffers_in_op(
+        &mut self,
+        bc: &mut BodyCtx,
+        op: Operand,
+        span: MirSpan,
+    ) -> Operand {
+        let ty = self.operand_ty(&bc.func, &op);
+        if !type_contains_buffer(&self.module, &ty, &mut std::collections::HashSet::new()) {
+            return op;
+        }
+        let tmp = match &op {
+            Operand::Move(p) | Operand::Copy(p)
+                if p.is_plain_local() && bc.func.locals[p.local.index()].is_temporary =>
+            {
+                p.local
+            }
+            _ => {
+                let l = bc.new_temp(ty.clone(), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(l),
+                    rvalue: Rvalue::Use(op),
+                    span,
+                });
+                l
+            }
+        };
+        self.emit_secret_mark_place(bc, Place::local(tmp), &ty, span);
+        Operand::Move(Place::local(tmp))
+    }
+
+    fn ensure_secret_mark_buf_stub(
+        &mut self,
+        etid: slime_mir::ElemTypeId,
+        span: MirSpan,
+    ) -> FuncId {
+        let name = format!("__slime_secret_mark_buf_{}", etid.0);
+        if let Some(f) = self.module.func_by_name(&name) {
+            return f.id;
+        }
+        let ref_ty = Type::Ref {
+            mutable: true,
+            inner: Box::new(Type::Table(etid)),
+        };
+        let mut f = Function::new(name, Type::Unit, span);
+        f.is_no_alloc = true;
+        f.add_param("buf", ref_ty, true, span);
+        f.intrinsic = Some(MirIntrinsic::SecretMarkBuf);
+        self.module.add_function(f)
+    }
+
+    fn emit_secret_mark_place(
+        &mut self,
+        bc: &mut BodyCtx,
+        place: Place,
+        ty: &Type,
+        span: MirSpan,
+    ) {
+        match ty {
+            Type::Table(etid)
+                if self
+                    .module
+                    .table_types
+                    .get(etid.index())
+                    .is_some_and(|tt| tt.buffer.is_some()) =>
+            {
+                let fid = self.ensure_secret_mark_buf_stub(*etid, span);
+                let ref_ty = Type::Ref {
+                    mutable: true,
+                    inner: Box::new(ty.clone()),
+                };
+                let ref_tmp = bc.new_temp(ref_ty, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(ref_tmp),
+                    rvalue: Rvalue::Borrow {
+                        mutable: true,
+                        place,
+                    },
+                    span,
+                });
+                let next_bb = bc.func.add_block();
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                    callee: Operand::FuncRef(fid),
+                    args: vec![Operand::Move(Place::local(ref_tmp))],
+                    dst: None,
+                    next: next_bb,
+                    span,
+                });
+                bc.cur_block = next_bb;
+            }
+            Type::Struct(sid) => {
+                let fields: Vec<(usize, Type)> = self.module.structs[sid.index()]
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (i, f.ty.clone()))
+                    .collect();
+                for (i, fty) in fields {
+                    if type_contains_buffer(&self.module, &fty, &mut std::collections::HashSet::new())
+                    {
+                        self.emit_secret_mark_place(bc, place.clone().field(i as u32), &fty, span);
+                    }
+                }
+            }
+            Type::Tuple(ts) => {
+                for (i, fty) in ts.iter().enumerate() {
+                    if type_contains_buffer(&self.module, fty, &mut std::collections::HashSet::new())
+                    {
+                        self.emit_secret_mark_place(bc, place.clone().field(i as u32), fty, span);
+                    }
+                }
+            }
+            Type::Array(elem, len)
+                if *len > 0
+                    && type_contains_buffer(
+                        &self.module,
+                        elem,
+                        &mut std::collections::HashSet::new(),
+                    ) =>
+            {
+                let idx_l = bc.new_temp(Type::U32, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(idx_l),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                    span,
+                });
+                let hdr = bc.func.add_block();
+                let body = bc.func.add_block();
+                let done = bc.func.add_block();
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(hdr));
+                bc.cur_block = hdr;
+                let cond = bc.value(
+                    Type::Bool,
+                    Rvalue::BinaryOp {
+                        op: slime_mir::BinOp::Lt,
+                        lhs: Operand::Copy(Place::local(idx_l)),
+                        rhs: Operand::Const(ConstValue::U32(*len)),
+                    },
+                    span,
+                );
+                bc.func.block_mut(hdr).set_term(Terminator::Branch {
+                    cond,
+                    then_block: body,
+                    else_block: done,
+                    span,
+                });
+                bc.cur_block = body;
+                self.emit_secret_mark_place(bc, place.index(idx_l), elem, span);
+                let next_i = bc.value(
+                    Type::U32,
+                    Rvalue::BinaryOp {
+                        op: slime_mir::BinOp::WrapAdd,
+                        lhs: Operand::Copy(Place::local(idx_l)),
+                        rhs: Operand::Const(ConstValue::U32(1)),
+                    },
+                    span,
+                );
+                bc.emit(Statement::Assign {
+                    place: Place::local(idx_l),
+                    rvalue: Rvalue::Use(next_i),
+                    span,
+                });
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(hdr));
+                bc.cur_block = done;
+            }
+            _ => {}
         }
     }
 
@@ -505,6 +678,34 @@ impl<'a> MirLowerCtx<'a> {
             bc.emit(Statement::StorageDead { local: ml, span });
         }
         saved
+    }
+}
+
+fn type_contains_buffer(
+    module: &slime_mir::Module,
+    ty: &Type,
+    visited: &mut std::collections::HashSet<slime_mir::StructId>,
+) -> bool {
+    match ty {
+        Type::Table(etid) => module
+            .table_types
+            .get(etid.index())
+            .is_some_and(|tt| tt.buffer.is_some()),
+        Type::Struct(sid) => {
+            if !visited.insert(*sid) {
+                return false;
+            }
+            let found = module.structs.get(sid.index()).is_some_and(|s| {
+                s.fields
+                    .iter()
+                    .any(|f| type_contains_buffer(module, &f.ty, visited))
+            });
+            visited.remove(sid);
+            found
+        }
+        Type::Tuple(ts) => ts.iter().any(|t| type_contains_buffer(module, t, visited)),
+        Type::Array(elem, len) => *len > 0 && type_contains_buffer(module, elem, visited),
+        _ => false,
     }
 }
 

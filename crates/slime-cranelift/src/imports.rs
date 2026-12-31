@@ -60,6 +60,7 @@ runtime_api! {
     F64Atan2 => f64_atan2(F64, F64) -> F64,
     Alloc => alloc(ptr, I32, I32, ptr) -> I32,
     DropTable => drop_table(ptr, I64) -> I32,
+    SecretMarkBuf => secret_mark_buf(ptr, I64) -> I32,
     DropHeapPtr => drop_heap_ptr(ptr, I64) -> I32,
     TableNew => table_new(ptr, I32, I32, ptr) -> I32,
     TableLen => table_len(ptr, I64, ptr) -> I32,

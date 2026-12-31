@@ -31,6 +31,15 @@ pub(crate) struct Buffer {
     pub(crate) shadow_id: u64,
     pub(crate) shadow_epoch: u64,
     pub(crate) charged_bytes: u64,
+    pub(crate) is_secret: bool,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if self.is_secret {
+            self.data.volatile_zero_if_unique();
+        }
+    }
 }
 
 impl Buffer {
@@ -54,6 +63,7 @@ impl Buffer {
             shadow_id: 0,
             shadow_epoch: 0,
             charged_bytes: 0,
+            is_secret: false,
         };
         if let Err(code) = buffer.reserve(capacity, shadow, module) {
             return Err(TrapCode::from_u32(code).unwrap_or(TrapCode::Panic));
@@ -75,6 +85,7 @@ impl Buffer {
             shadow_id: self.shadow_id,
             shadow_epoch: self.shadow_epoch,
             charged_bytes: 0,
+            is_secret: self.is_secret,
         }
     }
 
@@ -129,6 +140,9 @@ impl Buffer {
             true,
             true,
         );
+        if self.is_secret {
+            self.data.volatile_zero_if_unique();
+        }
         self.capacity = capacity;
         self.data = grown;
         self.shadow_id = sid;
@@ -186,7 +200,12 @@ impl Buffer {
                 write += 1;
             }
         }
+        let old_len = self.len as usize;
         self.len = write as u32;
+        if self.is_secret && write < old_len {
+            let stride = self.stride;
+            self.data.volatile_zero_range(write * stride, old_len * stride);
+        }
         self.sync_shadow_len(shadow);
         Ok(discarded)
     }
@@ -262,6 +281,11 @@ impl Buffer {
             return Err(TrapCode::StaleHandle);
         }
         self.len -= 1;
+        if self.is_secret {
+            let start = self.len as usize * self.stride;
+            let end = start + self.stride;
+            self.data.volatile_zero_range(start, end);
+        }
         self.sync_shadow_len(shadow);
         if !out.is_null() && !write_raw_u8(out, 1) {
             return Err(TrapCode::Panic);
@@ -294,6 +318,11 @@ impl Buffer {
             }
         }
         self.len -= 1;
+        if self.is_secret {
+            let start = self.len as usize * self.stride;
+            let end = start + self.stride;
+            self.data.volatile_zero_range(start, end);
+        }
         self.sync_shadow_len(shadow);
         if !out.is_null() && !write_raw_u8(out, 1) {
             return Err(TrapCode::Panic);
@@ -434,6 +463,19 @@ pub(crate) fn is_buffer(module: &Module, table_id: u32) -> bool {
         .get(table_id as usize)
         .and_then(|t| module.table_types.get(t.elem_type.index()))
         .is_some_and(|tt| tt.buffer.is_some())
+}
+
+pub(crate) extern "C" fn rt_secret_mark_buf(ctx: *mut JitContext, handle: u64) -> u32 {
+    if handle == 0 {
+        return ok();
+    }
+    with_host_mut(ctx, |host| {
+        if let Some(buf) = host.buffers.get_mut(&handle) {
+            buf.is_secret = true;
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
 
 pub(crate) extern "C" fn rt_buffer_view(ctx: *mut JitContext, handle: u64, mutable: u32, out: *mut u8) -> u32 {
@@ -702,5 +744,68 @@ mod tests {
         assert_eq!(host.alloc_count, 1);
         assert_eq!(host.next_table_handle, 2);
         assert_eq!(u64::from_ne_bytes(out), 1);
+    }
+
+    #[test]
+    fn secret_buffer_wipes_on_reserve_pop_remove_retain_and_drop_only_when_unique() {
+        let mut m = Module::new("sec_buf");
+        let tt = ElemTypeId(0);
+        m.table_types.push(TableTypeDef {
+            buffer: Some(BufferLayout { narrow_bits: None }),
+            id: tt,
+            name: "u32_buf".into(),
+            elem_ty: Type::U32,
+        });
+        let mut shadow = ShadowVerifier::new(false);
+        let mut buf = Buffer::new(&m, 0, Type::U32, 4, &mut shadow).expect("buf");
+        buf.is_secret = true;
+        for v in [0x5a5a_5a5au32, 0x5b5b_5b5bu32, 0x5c5c_5c5cu32, 0x5d5d_5d5du32] {
+            let mut h = [0u8; 12];
+            buf.push(v.to_ne_bytes().as_ptr(), 4, h.as_mut_ptr(), &mut shadow, &m)
+                .expect("push");
+        }
+        // Dropping a shared read-only clone must NOT wipe the live owner's bytes.
+        let shared = buf.share_for_scope();
+        assert!(shared.is_secret);
+        drop(shared);
+        assert_eq!(&buf.data.as_bytes()[..4], &0x5a5a_5a5au32.to_ne_bytes());
+
+        // Pop wipes the vacated slot.
+        let pop_h = HandleValue { table_id: 0, slot: 3, gen: 1 };
+        buf.pop(pop_h, std::ptr::null_mut(), &mut shadow).expect("pop");
+        assert_eq!(&buf.data.as_bytes()[12..16], &[0u8; 4]);
+
+        // Remove wipes the newly vacated trailing slot.
+        let rem_h = HandleValue { table_id: 0, slot: 0, gen: 1 };
+        buf.remove(rem_h, std::ptr::null_mut(), &mut shadow, false).expect("remove");
+        assert_eq!(&buf.data.as_bytes()[8..12], &[0u8; 4]);
+
+        // Retain wipes discarded tail slots.
+        buf.retain(&m, &[true, false], &mut shadow).expect("retain");
+        assert_eq!(&buf.data.as_bytes()[4..8], &[0u8; 4]);
+
+        // Reserve wipes the old backing buffer before dropping it.
+        let mut old_ref = buf.data.shared_clone();
+        buf.reserve(8, &mut shadow, &m).expect("reserve");
+        // Because `old_ref` kept a clone alive during reserve, `volatile_zero_if_unique`
+        // safely skipped wiping a shared allocation.
+        assert_eq!(&old_ref.as_bytes()[..4], &0x5b5b_5b5bu32.to_ne_bytes());
+        drop(buf);
+        // Now `old_ref` is unique; calling `volatile_zero_if_unique` clears every byte.
+        old_ref.volatile_zero_if_unique();
+        assert!(old_ref.as_bytes().iter().all(|&b| b == 0));
+
+        // Exclusive reserve wipes the old backing buffer immediately.
+        let mut sec = Buffer::new(&m, 0, Type::U32, 2, &mut shadow).expect("sec");
+        sec.is_secret = true;
+        let mut h = [0u8; 12];
+        sec.push(0x9988_7766u32.to_ne_bytes().as_ptr(), 4, h.as_mut_ptr(), &mut shadow, &m)
+            .expect("push");
+        let raw_ptr = sec.data.as_bytes().as_ptr();
+        let old_len = sec.data.byte_len();
+        assert!(old_len >= 8);
+        assert_eq!(sec.reserve(8, &mut shadow, &m), Ok(true));
+        assert_ne!(sec.data.as_bytes().as_ptr(), raw_ptr);
+        assert_eq!(&sec.data.as_bytes()[..4], &0x9988_7766u32.to_ne_bytes());
     }
 }

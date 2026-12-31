@@ -263,6 +263,7 @@ pub fn verify_pure_closure(
                 | MirIntrinsic::FAcosF32
                 | MirIntrinsic::FAsinF64
                 | MirIntrinsic::FAcosF64 => None,
+                MirIntrinsic::SecretMarkBuf => Some("secret buffer mark"),
                 MirIntrinsic::ExternCall { .. } => Some("extern FFI call"),
                 MirIntrinsic::NetWait { .. } => Some("network wait"),
                 MirIntrinsic::TaskScopeRun { .. }

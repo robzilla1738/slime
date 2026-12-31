@@ -59,9 +59,27 @@ impl<'a> FnEmitter<'a> {
             Type::Table(id) => {
                 let def = &self.m.table_types[id.index()];
                 if def.buffer.is_some() && !self.m.type_needs_drop(&def.elem_ty) {
-                    let data = self.next_tmp();
-                    let _ = writeln!(self.out, "  {data} = load ptr, ptr {ptr}");
-                    let _ = writeln!(self.out, "  call void @__slime_free(ptr {data})");
+                    if self.m.contains_secrets {
+                        let shape = self
+                            .m
+                            .buffer_narrow_shape(*id)
+                            .filter(|_| self.opts.target == Target::Native);
+                        let elem_sz = shaped_storage_layout(
+                            self.m,
+                            &def.elem_ty,
+                            self.opts.target,
+                            shape.as_ref(),
+                        )
+                        .0;
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__slime_secret_free_buf(ptr {ptr}, i64 {elem_sz})"
+                        );
+                    } else {
+                        let data = self.next_tmp();
+                        let _ = writeln!(self.out, "  {data} = load ptr, ptr {ptr}");
+                        let _ = writeln!(self.out, "  call void @__slime_free(ptr {data})");
+                    }
                     let _ = writeln!(self.out, "  store %slime.Table zeroinitializer, ptr {ptr}");
                     return;
                 }

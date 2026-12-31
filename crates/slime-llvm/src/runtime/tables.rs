@@ -317,9 +317,27 @@ pub(crate) fn emit_drop_helpers(
                 Type::Table(id) => {
                     let def = &self.m.table_types[id.index()];
                     if def.buffer.is_some() && !self.m.type_needs_drop(&def.elem_ty) {
-                        let data = self.nt();
-                        let _ = writeln!(self.out, "  {data} = load ptr, ptr {ptr}");
-                        let _ = writeln!(self.out, "  call void @__slime_free(ptr {data})");
+                        if self.m.contains_secrets {
+                            let shape = self
+                                .m
+                                .buffer_narrow_shape(*id)
+                                .filter(|_| self.target == Target::Native);
+                            let elem_sz = shaped_storage_layout(
+                                self.m,
+                                &def.elem_ty,
+                                self.target,
+                                shape.as_ref(),
+                            )
+                            .0;
+                            let _ = writeln!(
+                                self.out,
+                                "  call void @__slime_secret_free_buf(ptr {ptr}, i64 {elem_sz})"
+                            );
+                        } else {
+                            let data = self.nt();
+                            let _ = writeln!(self.out, "  {data} = load ptr, ptr {ptr}");
+                            let _ = writeln!(self.out, "  call void @__slime_free(ptr {data})");
+                        }
                         let _ = writeln!(self.out, "  store %slime.Table zeroinitializer, ptr {ptr}");
                         return;
                     }
@@ -553,8 +571,20 @@ pub(crate) fn emit_drop_helpers(
         let _ = writeln!(de.out, "  %next = add i32 %idx, 1");
         let _ = writeln!(de.out, "  br label %chk\ndone:");
         if !is_col && def.buffer.is_some() {
-            let _ = writeln!(de.out, "  %data = load ptr, ptr %t");
-            let _ = writeln!(de.out, "  call void @__slime_free(ptr %data)");
+            if m.contains_secrets {
+                let shape = m
+                    .buffer_narrow_shape(slime_mir::ElemTypeId(id))
+                    .filter(|_| target == Target::Native);
+                let elem_sz =
+                    shaped_storage_layout(m, &def.elem_ty, target, shape.as_ref()).0;
+                let _ = writeln!(
+                    de.out,
+                    "  call void @__slime_secret_free_buf(ptr %t, i64 {elem_sz})"
+                );
+            } else {
+                let _ = writeln!(de.out, "  %data = load ptr, ptr %t");
+                let _ = writeln!(de.out, "  call void @__slime_free(ptr %data)");
+            }
             let _ = writeln!(de.out, "  store %slime.Table zeroinitializer, ptr %t");
         } else if is_col {
             let _ = writeln!(de.out, "  call void @__slime_col_drop(ptr %t, i32 {cols})");
@@ -797,8 +827,20 @@ pub(crate) fn emit_drop_helpers(
             let _ = writeln!(out, "  br label %chk_{m_idx}");
             let _ = writeln!(out, "done_{m_idx}:");
             if !is_col && def.buffer.is_some() {
-                let _ = writeln!(out, "  %dp_{m_idx} = load ptr, ptr {hdr_ptr}");
-                let _ = writeln!(out, "  call void @__slime_free(ptr %dp_{m_idx})");
+                if m.contains_secrets {
+                    let shape = m
+                        .buffer_narrow_shape(slime_mir::ElemTypeId(id))
+                        .filter(|_| target == Target::Native);
+                    let elem_sz =
+                        shaped_storage_layout(m, &def.elem_ty, target, shape.as_ref()).0;
+                    let _ = writeln!(
+                        out,
+                        "  call void @__slime_secret_free_buf(ptr {hdr_ptr}, i64 {elem_sz})"
+                    );
+                } else {
+                    let _ = writeln!(out, "  %dp_{m_idx} = load ptr, ptr {hdr_ptr}");
+                    let _ = writeln!(out, "  call void @__slime_free(ptr %dp_{m_idx})");
+                }
             } else if is_col {
                 let _ = writeln!(out, "  call void @__slime_col_drop(ptr {hdr_ptr}, i32 {cols})");
             } else {

@@ -288,7 +288,8 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                     | MirIntrinsic::FAsinF32
                     | MirIntrinsic::FAcosF32
                     | MirIntrinsic::FAsinF64
-                    | MirIntrinsic::FAcosF64 => {}
+                    | MirIntrinsic::FAcosF64
+                    | MirIntrinsic::SecretMarkBuf => {}
                 }
             }
 
@@ -678,6 +679,7 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
     };
 
     let mut out = Module::new(module.name.clone());
+    out.contains_secrets = module.contains_secrets;
     out.adapted_slice_elements = module
         .adapted_slice_elements
         .iter()

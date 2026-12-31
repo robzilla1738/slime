@@ -959,6 +959,32 @@ impl AlignedBuf {
         }
     }
 
+    /// Volatile-zeroes logical bytes when this buffer holds the sole `Arc` reference.
+    /// Guard canaries outside `data_off..data_off + byte_len` stay untouched.
+    pub(crate) fn volatile_zero_if_unique(&mut self) {
+        self.volatile_zero_range(0, self.byte_len);
+    }
+
+    /// Volatile-zeroes `start..end` within the logical slice when this buffer holds
+    /// the sole `Arc` reference, without cloning shared backing storage.
+    pub(crate) fn volatile_zero_range(&mut self, start: usize, end: usize) {
+        let end = end.min(self.byte_len);
+        if start >= end {
+            return;
+        }
+        if let Some(words) = Arc::get_mut(&mut self.words) {
+            let base = words.as_mut_ptr().cast::<u8>();
+            // SAFETY: exclusive `Arc` owner and `data_off + end <= data_off + byte_len <= words.len() * 8`.
+            unsafe {
+                let ptr = base.add(self.data_off + start);
+                for i in 0..(end - start) {
+                    std::ptr::write_volatile(ptr.add(i), 0u8);
+                }
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Returns an immutable byte view over the initialized logical prefix.
     pub(crate) fn as_bytes(&self) -> &[u8] {
         // SAFETY: `self.words` holds `data_off + byte_len <= words.len() * 8`

@@ -195,6 +195,9 @@ pub enum MirIntrinsic {
     FAsinF64,
     /// T18: Correctly-rounded `acos(f64)` (`0 ULP` CORE-MATH; `llvm.acos.f64 fast` under `@fast_math`).
     FAcosF64,
+    /// D05: Mark a contiguous heap buffer (`&mut Table`) as carrying `Secret<T>` bytes
+    /// so backends volatile-zero its backing capacity before free, realloc, or slot removal.
+    SecretMarkBuf,
     /// Scoped single-call `extern "c"` invocation lending Slime slices/buffers or scalar places
     /// strictly for the duration of the call (with writeback for mutable arguments).
     ExternCall {
@@ -310,6 +313,7 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::FAcosF32
         | MirIntrinsic::FAsinF64
         | MirIntrinsic::FAcosF64
+        | MirIntrinsic::SecretMarkBuf
         | MirIntrinsic::ExternCall { .. } => {}
     }
 }
@@ -397,6 +401,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::FAcosF32
         | MirIntrinsic::FAsinF64
         | MirIntrinsic::FAcosF64
+        | MirIntrinsic::SecretMarkBuf
         | MirIntrinsic::ExternCall { .. } => {}
     }
     Some(())
