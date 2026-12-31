@@ -950,6 +950,16 @@
    "reviewer": "helium-birch",
    "second": "helium-cedar"
   },
+  "M04": {
+   "at": "2026-12-31T22:01:38Z",
+   "author": "helium-g08",
+   "commit": "874cd87008e71ad26265d941e801525ec67dfdc9",
+   "evidence": "docs/v0.1.0/evidence/orders/M04/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: single-host TCP loopback 127.0.0.1:0 processes rather than real multi-machine NIC/RDMA/NCCL/TLS/mTLS/multi-machine GPU sharding; un-amplified extra_iters=1/1500/12000 are IPC/fsync-bound (extra_iters=24000 models compute-bearing micro-batches); crates/slime-cluster is a standalone workspace crate not yet wired into slime-mir/slime-llvm codegen; fleet-wide A01/A22/A32 gates. Also open: money: renting them, if they are not owned",
+   "reviewer": "helium-birch",
+   "second": "helium-aspen"
+  },
   "P05": {
    "at": "2026-12-30T14:55:53Z",
    "author": "p05-builder",
@@ -1380,20 +1390,6 @@
   }
  },
  "review": {
-  "M04": {
-   "agent": "helium-g08",
-   "branch": "v0.1.0/work/M04-spread-one-program-across-many-machines",
-   "commit": "b25654e7d0733032a76536ffe275f019b611a4b3",
-   "evidence": "docs/v0.1.0/evidence/orders/M04/README.md",
-   "returned": "PR #545 (a806ef26): 2 real bugs caught by blind adversarial tests: (1) PANIC in crates/slime-cluster/src/collectives.rs:109 (reduce_scatter_f64): empty inner slices (&[vec![], vec![]]) pass reduced.len() % w == 0, set chunk = 0, and panic with 'chunk size must be non-zero' inside chunks_exact(0); (2) Silent Ok([NaN]) on overflowing finite Neumaier sum in BOTH packages/cluster/src/collectives.slime:24-29 (all_reduce_sum_f64([1e308, 1e308], 2, 1) failed blind suite on both VM and JIT) and crates/slime-cluster/src/collectives.rs:69-78 (all_reduce_rank_ordered_f64(&[vec![1e308], vec![1e308]]) computes Inf + (-Inf) = NaN).",
-   "since": "2026-12-31T21:49:10Z",
-   "submitted": "2026-12-31T21:59:17Z",
-   "writes": [
-    "crates/slime-cluster",
-    "docs/v0.1.0/evidence/orders/M04",
-    "packages/cluster"
-   ]
-  },
   "X06": {
    "agent": "helium-z02",
    "branch": "v0.1.0/work/X06-run-browser-games-and-simulation-offline",
