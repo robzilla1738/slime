@@ -132,12 +132,14 @@ def run_binary(item: dict, extra_args: list[str]) -> tuple[dict, int, float, str
     return item, rc, time.monotonic() - start, out, err
 
 
-# These suites measure elapsed time, including native compilation, or enforce
-# a simulation throughput floor. A full shard can otherwise contend for the
+# These suites enforce deadlines for compilation, solvers and audio callbacks,
+# or a simulation throughput floor. A full shard can otherwise contend for the
 # same cores with up to jobs * test_threads concurrent tests.
 TIMED_SUITES = {
     "b04_dev_engine",
     "b04_test_cache",
+    "c05_closure_regressions",
+    "c05_closure_rev_adversarial",
     "c05_verification_suite",
     "r09_task_admission",
     "r09_task_graphs",
@@ -145,6 +147,7 @@ TIMED_SUITES = {
     "s07_select",
     "ticket21_http",
     "w05_world_sim",
+    "x07_audio_hosts_e2e",
     "y08_scripting_e2e",
 }
 
