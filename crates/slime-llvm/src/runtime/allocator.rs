@@ -204,7 +204,7 @@ pub(crate) fn emit_native_allocator(out: &mut String, record: bool) {
         out.push_str("declare void @slime_runtime_record_alloc(ptr, i64)\n");
         out.push_str("declare void @slime_runtime_record_free_release(ptr)\n");
     }
-    let attrs = if record { "nounwind noinline" } else { "nounwind #0" };
+    let attrs = "nounwind #0";
     let _ = writeln!(out, "define internal ptr @__slime_alloc(i64 %bytes) {attrs} {{");
     let _ = writeln!(out, "  %too_big = icmp ugt i64 %bytes, 9223372036854775807");
     let _ = writeln!(out, "  br i1 %too_big, label %oom, label %try_m");
