@@ -736,6 +736,12 @@
     "editors",
     "packages/slime_lints"
    ]
+  },
+  "Z05": {
+   "agent": "helium-x08",
+   "branch": "v0.1.0/work/Z05-move-a-whole-real-product",
+   "since": "2026-12-31T20:32:35Z",
+   "until": "2027-01-01T08:32:35Z"
   }
  },
  "held": {},
