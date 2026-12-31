@@ -1,0 +1,104 @@
+fn parse_u32(s: str, fallback: u32) -> u32 {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return fallback }
+    let mut acc: u64 = 0u64
+    for ch in b {
+        if ch < 48u8 || ch > 57u8 { return fallback }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > 4294967295u64 { return fallback }
+    }
+    acc.to_u32()
+}
+
+fn heap_push(mut heap: Vec<u64>, val: u64) {
+    let mut i = heap.len()
+    heap.push(val)
+    while i > 0usize {
+        let p = (i - 1usize) / 2usize
+        if heap[i] < heap[p] {
+            let tmp = heap[i]
+            heap[i] = heap[p]
+            heap[p] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+fn heap_pop(mut heap: Vec<u64>) -> u64 {
+    let top = heap[0usize]
+    let last = heap.len() - 1usize
+    heap[0usize] = heap[last]
+    let _ = heap.pop()
+    let len = heap.len()
+    let mut i = 0usize
+    while true {
+        let l = i * 2usize + 1usize
+        if l >= len { break }
+        let r = l + 1usize
+        let best = if r < len && heap[r] < heap[l] { r } else { l }
+        if heap[best] < heap[i] {
+            let tmp = heap[i]
+            heap[i] = heap[best]
+            heap[best] = tmp
+            i = best
+        } else {
+            break
+        }
+    }
+    top
+}
+
+pub fn main() -> i32 uses { Process, Clock, Console } {
+    let n = if Process.arg_count() >= 2u32 { parse_u32(Process.arg(1u32).as_str(), 8000u32) } else { 8000u32 }
+    let nu = n.to_usize()
+    let t0 = Clock.now_ns()
+    // 4 outgoing edges per vertex (fixed CSR stride 4).
+    let mut to: Vec<u32> = Vec.with_capacity(nu * 4usize)
+    let mut wt: Vec<u32> = Vec.with_capacity(nu * 4usize)
+    let mut rng: u32 = 42424242u32
+    for i in 0u32..n {
+        for k in 0u32..4u32 {
+            rng = rng ^ rng.wrapping_shl(13u32); rng = rng ^ rng.wrapping_shr(17u32); rng = rng ^ rng.wrapping_shl(5u32)
+            let dst = if k == 0u32 { (i + 1u32) % n } else { rng % n }
+            let w = (rng & 63u32) + 1u32
+            to.push(dst)
+            wt.push(w)
+        }
+    }
+    let mut dist: Vec<u64> = Vec.with_capacity(nu)
+    let mut heap: Vec<u64> = Vec.with_capacity(nu * 2usize)
+    for _ in 0usize..nu { dist.push(1000000000u64) }
+    let t1 = Clock.now_ns()
+    let inf: u64 = 1000000000u64
+    let mut chk: u64 = 0u64
+    for run in 0u32..4u32 {
+        for i in 0usize..nu { dist[i] = inf }
+        heap.clear()
+        let src = (run * 97u32) % n
+        dist[src.to_usize()] = 0u64
+        heap_push(mut heap, src.to_u64())
+        while heap.len() > 0usize {
+            let entry = heap_pop(mut heap)
+            let d = entry >> 20u32
+            let u = (entry & 1048575u64).to_usize()
+            if d > dist[u] { continue }
+            let base = u * 4usize
+            for k in 0usize..4usize {
+                let v = to[base + k].to_usize()
+                let nd = d + wt[base + k].to_u64()
+                if nd < dist[v] {
+                    dist[v] = nd
+                    heap_push(mut heap, (nd << 20u32) | v.to_u64())
+                }
+            }
+        }
+        for i in 0usize..nu {
+            chk = chk.wrapping_mul(31u64).wrapping_add(dist[i])
+        }
+    }
+    let t2 = Clock.now_ns()
+    println("{chk},{t1 - t0},{t2 - t1}")
+    0
+}

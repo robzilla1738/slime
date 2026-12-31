@@ -1,0 +1,51 @@
+fn parse_u32(s: str, fallback: u32) -> u32 {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return fallback }
+    let mut acc: u64 = 0u64
+    for ch in b {
+        if ch < 48u8 || ch > 57u8 { return fallback }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > 4294967295u64 { return fallback }
+    }
+    acc.to_u32()
+}
+
+pub fn main() -> i32 uses { Process, Clock, Console } {
+    let n = if Process.arg_count() >= 2u32 { parse_u32(Process.arg(1u32).as_str(), 64000u32) } else { 64000u32 }
+    let t0 = Clock.now_ns()
+    let cap = n.to_usize()
+    let mut px: Vec<f32> = Vec.with_capacity(cap)
+    let mut py: Vec<f32> = Vec.with_capacity(cap)
+    let mut vx: Vec<f32> = Vec.with_capacity(cap)
+    let mut vy: Vec<f32> = Vec.with_capacity(cap)
+    let mut rng: u32 = 987654321u32
+    for _ in 0u32..n {
+        rng = rng ^ rng.wrapping_shl(13u32); rng = rng ^ rng.wrapping_shr(17u32); rng = rng ^ rng.wrapping_shl(5u32)
+        px.push((rng & 65535u32).to_f32() * 0.015625f32)
+        rng = rng ^ rng.wrapping_shl(13u32); rng = rng ^ rng.wrapping_shr(17u32); rng = rng ^ rng.wrapping_shl(5u32)
+        py.push((rng & 65535u32).to_f32() * 0.015625f32)
+        rng = rng ^ rng.wrapping_shl(13u32); rng = rng ^ rng.wrapping_shr(17u32); rng = rng ^ rng.wrapping_shl(5u32)
+        vx.push(((rng & 255u32).to_f32() - 128.0f32) * 0.0625f32)
+        rng = rng ^ rng.wrapping_shl(13u32); rng = rng ^ rng.wrapping_shr(17u32); rng = rng ^ rng.wrapping_shl(5u32)
+        vy.push(((rng & 255u32).to_f32() - 128.0f32) * 0.0625f32)
+    }
+    let t1 = Clock.now_ns()
+    let dt = 0.015625f32
+    let grav = -0.25f32
+    for _ in 0u32..16u32 {
+        for i in 0usize..cap {
+            vy[i] = vy[i] + grav * dt
+            px[i] = px[i] + vx[i] * dt
+            py[i] = py[i] + vy[i] * dt
+        }
+    }
+    let mut chk: i64 = 0i64
+    for i in 0usize..cap {
+        let qx = (px[i] * 16.0f32).to_f64().to_i64()
+        let qy = (py[i] * 16.0f32).to_f64().to_i64()
+        chk = chk.wrapping_mul(31i64).wrapping_add(qx).wrapping_add(qy)
+    }
+    let t2 = Clock.now_ns()
+    println("{chk},{t1 - t0},{t2 - t1}")
+    0
+}

@@ -1,0 +1,55 @@
+fn parse_u32(s: str, fallback: u32) -> u32 {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return fallback }
+    let mut acc: u64 = 0u64
+    for ch in b {
+        if ch < 48u8 || ch > 57u8 { return fallback }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > 4294967295u64 { return fallback }
+    }
+    acc.to_u32()
+}
+
+pub fn main() -> i32 uses { Process, Clock, Console } {
+    let n = if Process.arg_count() >= 2u32 { parse_u32(Process.arg(1u32).as_str(), 128000u32) } else { 128000u32 }
+    let nu = n.to_usize()
+    let t0 = Clock.now_ns()
+    let mut buf: Vec<u8> = Vec.with_capacity(nu)
+    let mut rng: u32 = 55667788u32
+    for i in 0usize..nu {
+        rng = rng ^ rng.wrapping_shl(13u32); rng = rng ^ rng.wrapping_shr(17u32); rng = rng ^ rng.wrapping_shl(5u32)
+        let b = if (i & 31usize) == 31usize {
+            10u8
+        } else if (i & 7usize) == 7usize {
+            44u8
+        } else {
+            48u8 + (rng % 10u32).to_u8()
+        }
+        buf.push(b)
+    }
+    let t1 = Clock.now_ns()
+    let data = buf.as_slice()
+    let mut chk: u64 = 0u64
+    for _ in 0u32..32u32 {
+        let mut cur: u64 = 0u64
+        let mut sum: u64 = 0u64
+        let mut lines: u64 = 0u64
+        for i in 0usize..data.len() {
+            let ch = data[i]
+            if ch >= 48u8 && ch <= 57u8 {
+                cur = cur.wrapping_mul(10u64).wrapping_add((ch - 48u8).to_u64())
+            } else {
+                sum = sum.wrapping_add(cur)
+                cur = 0u64
+                if ch == 10u8 {
+                    lines = lines + 1u64
+                }
+            }
+        }
+        sum = sum.wrapping_add(cur)
+        chk = chk.wrapping_mul(31u64).wrapping_add(sum).wrapping_add(lines)
+    }
+    let t2 = Clock.now_ns()
+    println("{chk},{t1 - t0},{t2 - t1}")
+    0
+}

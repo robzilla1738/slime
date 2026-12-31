@@ -1,0 +1,51 @@
+@copy
+struct Rec {
+    id: u32,
+    score: i64,
+    keep_flag: u32,
+}
+
+fn parse_u32(s: str, fallback: u32) -> u32 {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return fallback }
+    let mut acc: u64 = 0u64
+    for ch in b {
+        if ch < 48u8 || ch > 57u8 { return fallback }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > 4294967295u64 { return fallback }
+    }
+    acc.to_u32()
+}
+
+pub fn main() -> i32 uses { Process, Clock, Console } {
+    let n = if Process.arg_count() >= 2u32 { parse_u32(Process.arg(1u32).as_str(), 32000u32) } else { 32000u32 }
+    let t0 = Clock.now_ns()
+    let mut src: Vec<Rec> = Vec.with_capacity(n.to_usize())
+    let mut rng: u32 = 123456789u32
+    for i in 0u32..n {
+        rng = rng ^ rng.wrapping_shl(13u32)
+        rng = rng ^ rng.wrapping_shr(17u32)
+        rng = rng ^ rng.wrapping_shl(5u32)
+        let keep = if (rng % 10u32) < 5u32 { 1u32 } else { 0u32 }
+        src.push(Rec { id: i, score: (rng & 1023u32).to_i64(), keep_flag: keep })
+    }
+    let mut out: Vec<Rec> = Vec.with_capacity(n.to_usize())
+    let t1 = Clock.now_ns()
+    let mut acc: i64 = 0i64
+    for _ in 0u32..16u32 {
+        out.clear()
+        for i in 0usize..src.len() {
+            let r = src[i]
+            if r.keep_flag == 1u32 {
+                out.push(r)
+            }
+        }
+        for j in 0usize..out.len() {
+            let r = out[j]
+            acc = acc.wrapping_mul(31i64).wrapping_add(r.id.to_i64()).wrapping_add(r.score)
+        }
+    }
+    let t2 = Clock.now_ns()
+    println("{acc},{t1 - t0},{t2 - t1}")
+    0
+}

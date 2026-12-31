@@ -1,0 +1,64 @@
+@copy
+struct Order {
+    qty: i64,
+    unit_cents: i64,
+    tier: i64,
+    cancelled: u32,
+}
+
+fn parse_u32(s: str, fallback: u32) -> u32 {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return fallback }
+    let mut acc: u64 = 0u64
+    for ch in b {
+        if ch < 48u8 || ch > 57u8 { return fallback }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > 4294967295u64 { return fallback }
+    }
+    acc.to_u32()
+}
+
+fn eval_order(o: Order) -> i64 {
+    if o.cancelled != 0u32 || o.qty <= 0i64 || o.unit_cents <= 0i64 {
+        return 0i64
+    }
+    let sub = o.qty * o.unit_cents
+    let disc = if o.qty >= 100i64 {
+        sub / 20i64
+    } else if o.tier >= 2i64 {
+        sub / 40i64
+    } else {
+        0i64
+    }
+    let net = sub - disc
+    let fee = if net < 5000i64 { 150i64 } else { net / 50i64 }
+    let tax = (net * 7i64) / 100i64
+    let total = net + fee + tax
+    if total > 100000000i64 { -1i64 } else { total }
+}
+
+pub fn main() -> i32 uses { Process, Clock, Console } {
+    let n = if Process.arg_count() >= 2u32 { parse_u32(Process.arg(1u32).as_str(), 32000u32) } else { 32000u32 }
+    let t0 = Clock.now_ns()
+    let mut orders: Vec<Order> = Vec.with_capacity(n.to_usize())
+    let mut rng: u32 = 314159265u32
+    for _ in 0u32..n {
+        rng = rng ^ rng.wrapping_shl(13u32); rng = rng ^ rng.wrapping_shr(17u32); rng = rng ^ rng.wrapping_shl(5u32)
+        orders.push(Order {
+            qty: ((rng & 255u32) + 1u32).to_i64(),
+            unit_cents: (((rng >> 8u32) & 4095u32) + 50u32).to_i64(),
+            tier: ((rng >> 20u32) & 3u32).to_i64(),
+            cancelled: if (rng & 31u32) == 0u32 { 1u32 } else { 0u32 },
+        })
+    }
+    let t1 = Clock.now_ns()
+    let mut chk: i64 = 0i64
+    for _ in 0u32..32u32 {
+        for i in 0usize..orders.len() {
+            chk = chk.wrapping_mul(31i64).wrapping_add(eval_order(orders[i]))
+        }
+    }
+    let t2 = Clock.now_ns()
+    println("{chk},{t1 - t0},{t2 - t1}")
+    0
+}
