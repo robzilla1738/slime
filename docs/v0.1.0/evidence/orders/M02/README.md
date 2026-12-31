@@ -1,5 +1,68 @@
 # M02 · Gradients of any function
 
+## M02 cost update through #401
+
+**M02 remains open.** All 50 parity programs still pass on VM, JIT and native O3. Thirteen reverse step counts improved. The other 37 stayed unchanged. **40 of 50** meet the 3× whole-call VM step ceiling. The largest miss is now the bounded two-loop case at 717 reverse steps for 48 primal, or 14.938×.
+
+Tree `a07e39bc675dce284c1e0eef349074dcde1f9fb0` adds #400 (`96d50479`) to the #393 build below. It reduces literal guards using IEEE comparisons and keeps runtime Boolean operations. Tree `dbd1a167811aa09e91fe77c861b10a6194baaad7` adds #401 (`ce142de2`), retaining pure asin and acos calls while resolving their arguments before an overwrite. The latter tree passed 49 debug tests in 23 suites, 20 release tests in seven suites and focused strict Clippy. Independent f32 tests in `a2955ce8` match the bounded path bitwise across 315 VJPs with repeated inverse calls and literal powers. Their four-step primal required 17–25 reverse steps.
+
+| Changed case | Primal | Reverse #393 | Reverse #400 | Reverse #401 | #401 / primal | 3× |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `u11_abs` | 2 | 9 | 7 | 7 | 3.500× | Miss |
+| `u12_asin` | 2 | 16 | 16 | 8 | 4.000× | Miss |
+| `u13_acos` | 2 | 17 | 17 | 8 | 4.000× | Miss |
+| `b01_add` | 2 | 4 | 3 | 3 | 1.500× | Pass |
+| `b02_sub` | 2 | 4 | 3 | 3 | 1.500× | Pass |
+| `b03_mul` | 2 | 4 | 3 | 3 | 1.500× | Pass |
+| `b05_pow` | 2 | 31 | 11 | 11 | 5.500× | Miss |
+| `b07_frem` | 2 | 4 | 3 | 3 | 1.500× | Pass |
+| `b08_fmin` | 2 | 6 | 5 | 5 | 2.500× | Pass |
+| `b09_fmax` | 2 | 6 | 5 | 5 | 2.500× | Pass |
+| `ag01_struct` | 3 | 5 | 3 | 3 | 1.000× | Pass |
+| `ag02_tuple` | 3 | 5 | 3 | 3 | 1.000× | Pass |
+| `ag03_array_swap` | 6 | 5 | 3 | 3 | 0.500× | Pass |
+
+All five checkpointed misses in the [earlier 50-case table](#whole-call-vm-steps-through-390) also remain. Four scalar math cases in the table above miss the ceiling. The fifth scalar miss, `b06_atan2`, stayed at 2 primal steps and 14 reverse steps (7.000×) through all three builds. Compare integer counts before rounding.
+
+### Elapsed ratios through #401
+
+The timed workloads have the same step counts as [#390](#instrumented-workloads-through-390). These are separate wall-time measurements on the same shared machine. Part of the five-run series overlapped a build in a second worktree. The first release JIT result exceeded 3×, and all three VM projectile medians exceeded 3×.
+
+| Workload | Debug | Release first | Warm release median | Warm release worst |
+| --- | ---: | ---: | ---: | ---: |
+| VM polynomial, degree 6 | 1.76× | 2.33× | 2.37× | 2.48× |
+| VM projectile 50 | 2.99× | 3.09× | 3.11× | 3.16× |
+| VM projectile 100 | 3.59× | 3.17× | 3.16× | 3.41× |
+| Backend projectile 100, VM | 3.03× | 3.17× | 3.18× | 3.36× |
+| Backend projectile 100, JIT | 1.65× | 3.06× | 2.13× | 2.78× |
+| Backend projectile 100, native O3 | 2.165× | 2.211× | 2.141× | 2.198× |
+
+### Reproduction through #401
+
+Start from the [#393 verification tree](#m02-cost-update-through-393). Run the same [50-case step probe](#reproduction) after the debug build. To reproduce the intermediate #400 column, stop after the first merge and use the same debug command without the inverse intrinsic suite.
+
+```sh
+git merge --no-edit 96d50479
+git merge --no-edit ce142de2
+git rev-parse 'HEAD^{tree}'
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=2
+cargo clippy --locked --offline -p slime-mir -p slime-vm --lib --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_math --test m02_scalar_fields --test m02_constant_extrema --test m02_scalar_paths --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --no-deps -- -D warnings
+cargo test --locked --offline -p slime-lower -p slime-mir -p slime-vm --test c7_review_m02_tape --test c7_review_m02_cost --test c7_m02_budget --test c7_m02_triangular --test m02_saved_tape --test m02_counted_tape --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_math --test m02_scalar_fields --test m02_scalar_paths --test m02_constant_extrema --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --test m02_autodiff --test m02_review_adversarial --test m02_fifty_backend_parity --test m02_ad_alias_and_adj --no-fail-fast -- --test-threads=1 --nocapture
+cargo test --release --locked --offline -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_fields --test m02_static_series --test c7_review_mixed_tape -- --nocapture --test-threads=1
+for run in 1 2 3 4 5
+do
+  cargo test --release --locked --offline -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff -- --nocapture --test-threads=1 fifty_programs_match_richardson_fd reverse_pass_cost_ratio_report_and_budget
+done
+```
+
+To repeat the independent check on its original branch, start at the repository root.
+
+```sh
+git worktree add --detach ../m02-review-intrinsics a2955ce8
+cd ../m02-review-intrinsics
+cargo test --locked --offline -p slime-vm --test c7_review_intrinsic_powers -- --test-threads=1 --nocapture
+```
+
 ## M02 cost update through #393
 
 **M02 remains open.** The latest combined tree passes all 50 correctness cases across VM, JIT and native O3. **40 of 50** programs meet the 3× VM step limit. The five scalar math and five checkpointed loop misses in the full table below remain. Power is still the largest ratio at 15.5×.
