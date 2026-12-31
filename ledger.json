@@ -707,12 +707,6 @@
     "packages/test_prng"
    ]
   },
-  "W03": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/W03-try-ten-thousand-futures-at-once",
-   "since": "2026-12-31T20:26:09Z",
-   "until": "2027-01-01T08:26:09Z"
-  },
   "Z05": {
    "agent": "helium-x08",
    "branch": "v0.1.0/work/Z05-move-a-whole-real-product",
@@ -1238,6 +1232,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/K03/README.md",
    "since": "2026-12-31T20:26:36Z",
    "submitted": "2026-12-31T20:32:05Z"
+  },
+  "W03": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/W03-try-ten-thousand-futures-at-once",
+   "commit": "cbc7bfdee30a43f8d4b655970f90a4c60174d44b",
+   "evidence": "docs/v0.1.0/evidence/orders/W03/README.md",
+   "since": "2026-12-31T20:26:09Z",
+   "submitted": "2026-12-31T20:35:18Z"
   },
   "Y09": {
    "agent": "helium-y09",
