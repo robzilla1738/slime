@@ -35,7 +35,7 @@ pub fn run_task() -> i32 {
         .functions
         .iter_mut()
         .find(|f| f.name == "payload")
-        .unwrap();
+        .expect("lowered child payload");
     payload.add_local(
         "buffer",
         Type::Array(Box::new(Type::U32), (bytes / 4) as _),
@@ -51,7 +51,9 @@ fn task_grows_past_initial_stack_and_releases_each_frame() {
     let mut session = task_with_frame(DEFAULT_TASK_STACK_INITIAL_BYTES * 2);
     for _ in 0..3 {
         assert_eq!(
-            session.call_by_name("run_task", vec![]).unwrap(),
+            session
+                .call_by_name("run_task", vec![])
+                .expect("legal child frame"),
             Value::I32(73)
         );
     }
@@ -60,7 +62,9 @@ fn task_grows_past_initial_stack_and_releases_each_frame() {
 #[test]
 fn task_cannot_exceed_the_jit_stack_cap() {
     let mut session = task_with_frame(DEFAULT_MAX_STACK_BYTES as usize + 4096);
-    let error = session.call_by_name("run_task", vec![]).unwrap_err();
+    let error = session
+        .call_by_name("run_task", vec![])
+        .expect_err("frame must exceed the JIT cap");
     assert!(
         matches!(&error, CraneliftError::Trap { message, .. } if message.contains("OutOfMemory")),
         "{error:?}"
