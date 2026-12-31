@@ -1409,6 +1409,13 @@ fn w_sched(s: &PortableScheduler, out: &mut Vec<u8>) -> Result<(), SnapshotError
                         out.extend_from_slice(&sl.context.to_le_bytes());
                     }
                     PortableWaitPayload::Join => out.push(7),
+                    PortableWaitPayload::Select(chans) => {
+                        out.push(8);
+                        out.extend_from_slice(&(chans.len() as u32).to_le_bytes());
+                        for ch in chans {
+                            out.extend_from_slice(&ch.to_le_bytes());
+                        }
+                    }
                 }
             }
             None => out.push(0),
@@ -1459,6 +1466,10 @@ fn w_sched(s: &PortableScheduler, out: &mut Vec<u8>) -> Result<(), SnapshotError
                         out.extend_from_slice(&c.to_le_bytes());
                     }
                     PortableWaitOutcome::TimerFired => out.push(14),
+                    PortableWaitOutcome::ChanSelectReady(idx) => {
+                        out.push(15);
+                        out.extend_from_slice(&idx.to_le_bytes());
+                    }
                 }
             }
             None => out.push(0),
@@ -2251,6 +2262,17 @@ fn r_sched(cur: &mut Cur<'_>) -> Result<PortableScheduler, SnapshotError> {
                     context: cur.u64()?,
                 }),
                 7 => PortableWaitPayload::Join,
+                8 => {
+                    let count = cur.u32()? as usize;
+                    if count > cur.data.len().saturating_sub(cur.pos) / 8 {
+                        return Err(SnapshotError::InvalidData("truncated select channels".into()));
+                    }
+                    let mut chans = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        chans.push(cur.u64()?);
+                    }
+                    PortableWaitPayload::Select(chans)
+                }
                 other => {
                     return Err(SnapshotError::InvalidData(format!(
                         "unknown wait payload tag {other}"
@@ -2289,6 +2311,7 @@ fn r_sched(cur: &mut Cur<'_>) -> Result<PortableScheduler, SnapshotError> {
                 12 => PortableWaitOutcome::SocketDoneTrap(cur.u32()?),
                 13 => PortableWaitOutcome::NetWaitDone(cur.u32()?),
                 14 => PortableWaitOutcome::TimerFired,
+                15 => PortableWaitOutcome::ChanSelectReady(cur.u32()? as i32),
                 other => {
                     return Err(SnapshotError::InvalidData(format!(
                         "unknown wait outcome tag {other}"

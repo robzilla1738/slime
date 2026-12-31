@@ -302,6 +302,34 @@ impl<'m> Vm<'m> {
                 }))
             }
 
+            MirIntrinsic::ChanSelectWait => {
+                let Some(Value::Ref(chans_ref)) = args.first() else {
+                    return Err(VmError::Runtime("ChanSelectWait expects &[u64; N]".into()));
+                };
+                let count = arg_u64(&args, 1, "ChanSelectWait")? as usize;
+                let deadline_ns = arg_u64(&args, 2, "ChanSelectWait")?;
+                let arr = self.read_ref_target(chans_ref, span)?;
+                let mut chans = Vec::with_capacity(count);
+                match arr {
+                    Value::Array(elems) => {
+                        for e in elems.into_iter().take(count) {
+                            match e {
+                                Value::U64(h) => chans.push(h),
+                                _ => return Err(VmError::Runtime("ChanSelectWait channel slot must be u64".into())),
+                            }
+                        }
+                    }
+                    _ => return Err(VmError::Runtime("ChanSelectWait expects array reference".into())),
+                }
+                Ok(Err(ParkRequest::ChanSelectWait {
+                    chans,
+                    deadline_ns,
+                    dst: dst.cloned(),
+                    next,
+                    span,
+                }))
+            }
+
             MirIntrinsic::NetWait { .. } => {
                 let listener = arg_u64(&args, 0, "NetWait")?;
                 let Some(Value::Ref(conns_rt)) = args.get(1).cloned() else {

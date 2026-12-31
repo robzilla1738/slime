@@ -30,7 +30,7 @@ use slime_replay::snapshot::{
     ExternalEffectKind, ExternalEffectRequest, FileOpenMode, GpuBufferFormat, GpuBufferSnapshot,
     HeapObject, HeapReloc, IdRemap, PortableChan, PortableColumn, PortableFrame,
     PortableLock, PortableScheduler, PortableSlotEntry, PortableTable, PortableTask,
-    PortableCompactFrame, PortableValue, ProgramSnapshot, RebindPolicy, RelocTarget,
+    PortableCompactFrame, PortableValue, PortableWaitPayload, PortableWaitState, ProgramSnapshot, RebindPolicy, RelocTarget,
     RuntimeCounters, SnapshotCoordinator, SnapshotError, SnapshotHeader, TargetArch, FLAG_DELTA,
     FLAG_PORTABLE, FLAG_SECRETS_SCRUBBED, MAX_SNAPSHOT_PAGES, SNAPSHOT_PAGE_SIZE,
 };
@@ -1207,6 +1207,52 @@ fn round2_review_regressions_all_ten_defects() {
     orphan_waiter.chans.get_mut(&5).unwrap().recv_waiters.push(1);
     assert!(matches!(
         orphan_waiter.validate(),
+        Err(SnapshotError::DanglingReference(_))
+    ));
+}
+
+#[test]
+fn select_wait_snapshot_validates_remaps_chans_and_rejects_dangling_chan() {
+    let mut snap = sample_full_snapshot();
+    let sched = snap.scheduler.as_mut().unwrap();
+    let mut root = sched.tasks[&1].clone();
+    root.task_id = 0;
+    sched.root_task = 0;
+    sched.active_task = 0;
+    sched.tasks.insert(0, root);
+    let waiter = sched.tasks.get_mut(&1).unwrap();
+    waiter.wait_kind = 9;
+    waiter.wait = Some(PortableWaitState {
+        kind: 9,
+        target: 0,
+        deadline_ns: u64::MAX,
+        dst: Some(0),
+        dst_spill: None,
+        next: 1,
+        span_file: 0,
+        span_start: 0,
+        span_end: 0,
+        payload: PortableWaitPayload::Select(vec![5, 0]),
+    });
+    sched.timers.push((1000, 1, 9));
+    sched.ready = vec![0];
+    let bytes = encode_snapshot_bin(&snap).unwrap();
+    let decoded = decode_snapshot_bin(&bytes).unwrap();
+    decoded.validate().unwrap();
+
+    let mut remap = IdRemap::default();
+    remap.chans.insert(5, 50);
+    let rebased = decoded.rebase(&remap).unwrap();
+    rebased.validate().unwrap();
+    let w = rebased.scheduler.as_ref().unwrap().tasks[&1].wait.as_ref().unwrap();
+    assert_eq!(w.target, 0);
+    assert_eq!(w.payload, PortableWaitPayload::Select(vec![50, 0]));
+
+    let mut dangling = decoded;
+    dangling.scheduler.as_mut().unwrap().tasks.get_mut(&1).unwrap().wait.as_mut().unwrap().payload =
+        PortableWaitPayload::Select(vec![999]);
+    assert!(matches!(
+        dangling.validate(),
         Err(SnapshotError::DanglingReference(_))
     ));
 }

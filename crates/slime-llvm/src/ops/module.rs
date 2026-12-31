@@ -697,7 +697,7 @@ pub(crate) fn emit_module_inner(
     let mut specializations = std::collections::BTreeMap::new();
     let mut slice_checks = std::collections::BTreeSet::new();
     let mut pending_retain_fns = Vec::new();
-    conc::emit_task_decls(&mut out, m, options.target);
+    conc::emit_task_decls(&mut out, m, options);
     let workers = task_failure::Workers::emit(&mut out, m, options, &addr_taken_fns);
     conc::emit_conc_helpers(&mut out, m, options, &workers);
     // Resolve extra external roots on the post-shake/post-opt module `m` so

@@ -288,12 +288,24 @@ impl VmScheduler {
             WaitPayload::NetWait(nw) => Some(nw.chan),
             _ => None,
         };
+        let select_chans = match &wait.payload {
+            WaitPayload::Select(chans) => Some(chans.clone()),
+            _ => None,
+        };
         task.committed = Some(Box::new(outcome));
         task.wait = Some(wait);
         task.wait_kind = ParkedWaitKind::None;
         self.remove_timer(tid, dl);
         if matches!(kind, ParkedWaitKind::Socket | ParkedWaitKind::NetWait) {
             self.remove_net_waiter(tid, chan_opt);
+        } else if let Some(chans) = select_chans {
+            for ch in chans {
+                if ch != 0 {
+                    if let Some(list) = self.chan_net_waiters.get_mut(&ch) {
+                        list.retain(|&id| id != tid);
+                    }
+                }
+            }
         }
         if kind == ParkedWaitKind::Slot || kind == ParkedWaitKind::Join {
             if let Some(t) = self.tasks.get_mut(&tid) {
@@ -351,6 +363,18 @@ impl<'m> Vm<'m> {
         };
         if let Some(waiters) = sched.chan_net_waiters.remove(&chan) {
             for tid in waiters {
+                let select_idx = sched.tasks.get(&tid).and_then(|t| {
+                    if t.committed.is_some() || t.wait_kind != ParkedWaitKind::Select {
+                        return None;
+                    }
+                    let w = t.wait.as_ref()?;
+                    let WaitPayload::Select(chans) = &w.payload else { return None };
+                    chans.iter().position(|&c| c == chan).map(|i| i as i32)
+                });
+                if let Some(idx) = select_idx {
+                    sched.commit_outcome(tid, WaitOutcome::ChanSelectReady(idx));
+                    continue;
+                }
                 if let Some(t) = sched.tasks.get_mut(&tid) {
                     if t.committed.is_none() && t.wait_kind == ParkedWaitKind::NetWait {
                         t.polled_at_gen = 0;
@@ -772,7 +796,7 @@ impl<'m> Vm<'m> {
                         ParkedWaitKind::NetWait | ParkedWaitKind::Socket => {
                             wake_net.push(cid);
                         }
-                        ParkedWaitKind::Timer | ParkedWaitKind::Slot | ParkedWaitKind::Join => {
+                        ParkedWaitKind::Timer | ParkedWaitKind::Slot | ParkedWaitKind::Join | ParkedWaitKind::Select => {
                             wake_other.push((cid, kind));
                         }
                         ParkedWaitKind::None => {}
@@ -834,6 +858,9 @@ impl<'m> Vm<'m> {
                 }
                 ParkedWaitKind::Timer => {
                     sched.commit_outcome(cid, WaitOutcome::TimerFired);
+                }
+                ParkedWaitKind::Select => {
+                    sched.commit_outcome(cid, WaitOutcome::ChanSelectReady(-3));
                 }
                 ParkedWaitKind::Join => {
                     if let Some(t) = sched.tasks.get_mut(&cid) {
@@ -987,7 +1014,11 @@ impl<'m> Vm<'m> {
                     WaitPayload::NetWait(nw) => Some(nw.chan),
                     _ => None,
                 };
-                (w.kind, w.deadline_ns, chan_opt)
+                let select_chans = match &w.payload {
+                    WaitPayload::Select(chans) => Some(chans.clone()),
+                    _ => None,
+                };
+                (w.kind, w.deadline_ns, chan_opt, select_chans)
             });
             task.saved_frames = None;
             let discard = if !task.started {
@@ -1000,10 +1031,18 @@ impl<'m> Vm<'m> {
                 task.pending_trap = Some(rc);
             }
             let sid = task.scope_id;
-            if let Some((kind, dl, chan_opt)) = wait_cleanup {
+            if let Some((kind, dl, chan_opt, select_chans)) = wait_cleanup {
                 sched.remove_timer(tid, dl);
                 if matches!(kind, ParkedWaitKind::Socket | ParkedWaitKind::NetWait) {
                     sched.remove_net_waiter(tid, chan_opt);
+                } else if let Some(chans) = select_chans {
+                    for ch in chans {
+                        if ch != 0 {
+                            if let Some(list) = sched.chan_net_waiters.get_mut(&ch) {
+                                list.retain(|&id| id != tid);
+                            }
+                        }
+                    }
                 }
             }
             (sid, discard)
@@ -1239,6 +1278,63 @@ impl<'m> Vm<'m> {
                         WaitPayload::ChanRecv { out_ref },
                     ),
                 );
+                Ok(())
+            }
+            ParkRequest::ChanSelectWait { chans, deadline_ns, dst, next, span } => {
+                let mut open = 0usize;
+                let mut immediate = None;
+                let start = if chans.is_empty() { 0 } else { (tid as usize) % chans.len() };
+                for off in 0..chans.len() {
+                    let i = (start + off) % chans.len();
+                    let ch_id = chans[i];
+                    if ch_id == 0 {
+                        continue;
+                    }
+                    let Some(ch) = self.chans.get(&ch_id) else {
+                        return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, ch_id, 0, "Chan dropped", span));
+                    };
+                    if !ch.buf.is_empty() || !ch.send_waiters.is_empty() || ch.closed {
+                        immediate = Some(i as i32);
+                        break;
+                    }
+                    open += 1;
+                }
+                if immediate.is_none() {
+                    if open == 0 {
+                        immediate = Some(-1);
+                    } else if cancelled {
+                        immediate = Some(-3);
+                    } else if deadline_ns <= now {
+                        immediate = Some(-2);
+                    }
+                }
+                if let Some(idx) = immediate {
+                    self.finish_wait_resume(
+                        out_ref_dst(WaitPayload::Select(chans), dst, next, span),
+                        WaitOutcome::ChanSelectReady(idx),
+                        tracer,
+                    )?;
+                    return Ok(());
+                }
+                if let Some(sched) = self.scheduler.as_mut() {
+                    for &ch_id in &chans {
+                        if ch_id != 0 {
+                            let list = sched.chan_net_waiters.entry(ch_id).or_default();
+                            if !list.contains(&tid) {
+                                list.push(tid);
+                            }
+                        }
+                    }
+                }
+                self.suspend_current(WaitState::from_dst(
+                    ParkedWaitKind::Select,
+                    0,
+                    deadline_ns,
+                    dst,
+                    next,
+                    span,
+                    WaitPayload::Select(chans),
+                ));
                 Ok(())
             }
             ParkRequest::ChanSendWait { chan, value, deadline_ns, rej_ref, dst, next, span } => {
@@ -1863,6 +1959,7 @@ impl<'m> Vm<'m> {
                 Value::I32(rc)
             }
             (WaitPayload::Slot(_), WaitOutcome::SlotAdmitted(tid)) => Value::U64(tid),
+            (WaitPayload::Select(_), WaitOutcome::ChanSelectReady(idx)) => Value::I32(idx),
             (WaitPayload::Socket(args), WaitOutcome::SocketDone(res)) => {
                 let slice_target = args.slice_target.map(|(r, s, l)| (r.into_target(), s, l));
                 self.finish_socket_resume(slice_target, dst, span, res, tracer)?;
@@ -2546,6 +2643,11 @@ impl<'m> Vm<'m> {
                 ParkedWaitKind::Timer => {
                     if let Some(sched) = self.scheduler.as_mut() {
                         sched.commit_outcome(tid, WaitOutcome::TimerFired);
+                    }
+                }
+                ParkedWaitKind::Select => {
+                    if let Some(sched) = self.scheduler.as_mut() {
+                        sched.commit_outcome(tid, WaitOutcome::ChanSelectReady(-2));
                     }
                 }
                 ParkedWaitKind::Join => {

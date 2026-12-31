@@ -107,6 +107,7 @@ fn classify_intrinsic(func: &Function) -> Option<(ExecutionClass, &'static str)>
         MirIntrinsic::TaskScopeCancel => {
             Some((ExecutionClass::WorkerBlocking, "TaskScopeCancel"))
         }
+        MirIntrinsic::ChanSelectWait => Some((ExecutionClass::MayPark, "ChanSelectWait")),
         MirIntrinsic::TaskSpawn { .. } => Some((ExecutionClass::MayPark, "TaskSpawn")),
         MirIntrinsic::ParForReduce { .. } => Some((ExecutionClass::MayPark, "ParForReduce")),
         MirIntrinsic::LockAcquire => Some((ExecutionClass::WorkerBlocking, "LockAcquire")),

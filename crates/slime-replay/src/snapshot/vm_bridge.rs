@@ -794,6 +794,7 @@ fn wait_kind_from_u8(v: u8) -> Result<ParkedWaitKind, SnapshotError> {
         6 => ParkedWaitKind::NetWait,
         7 => ParkedWaitKind::Slot,
         8 => ParkedWaitKind::Join,
+        9 => ParkedWaitKind::Select,
         other => {
             return Err(SnapshotError::InvalidData(format!(
                 "invalid wait kind {other}"
@@ -893,6 +894,7 @@ fn sched_to_p(s: &VmSchedulerSnapshot, resume_active: bool, quantum_end: u64) ->
                                     })
                                 }
                                 VmWaitPayloadSnapshot::Join => PortableWaitPayload::Join,
+                                VmWaitPayloadSnapshot::Select(chans) => PortableWaitPayload::Select(chans.clone()),
                             },
                         }),
                         committed: t.committed.as_ref().map(|o| match o {
@@ -931,6 +933,7 @@ fn sched_to_p(s: &VmSchedulerSnapshot, resume_active: bool, quantum_end: u64) ->
                                 PortableWaitOutcome::NetWaitDone(*c)
                             }
                             VmWaitOutcomeSnapshot::TimerFired => PortableWaitOutcome::TimerFired,
+                            VmWaitOutcomeSnapshot::ChanSelectReady(idx) => PortableWaitOutcome::ChanSelectReady(*idx),
                         }),
                         pending_start: t.pending_start.as_ref().map(|p| PortablePendingStart {
                             func_id: p.func_id.0,
@@ -1068,6 +1071,7 @@ fn p_to_sched(s: &PortableScheduler) -> Result<VmSchedulerSnapshot, SnapshotErro
                         })
                     }
                     PortableWaitPayload::Join => VmWaitPayloadSnapshot::Join,
+                    PortableWaitPayload::Select(chans) => VmWaitPayloadSnapshot::Select(chans.clone()),
                 };
                 Some(VmWaitStateSnapshot {
                     kind: wait_kind_from_u8(w.kind)?,
@@ -1109,6 +1113,7 @@ fn p_to_sched(s: &PortableScheduler) -> Result<VmSchedulerSnapshot, SnapshotErro
                 }
                 PortableWaitOutcome::NetWaitDone(c) => VmWaitOutcomeSnapshot::NetWaitDone(*c),
                 PortableWaitOutcome::TimerFired => VmWaitOutcomeSnapshot::TimerFired,
+                PortableWaitOutcome::ChanSelectReady(idx) => VmWaitOutcomeSnapshot::ChanSelectReady(*idx),
             }),
             None => None,
         };

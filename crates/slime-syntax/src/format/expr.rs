@@ -261,6 +261,44 @@ impl Formatter {
                                         return;
                                     }
                                 }
+                                "__slime_select" => {
+                                    self.out.push_str("select {\n");
+                                    self.indent += 1;
+                                    for arg in args {
+                                        self.write_indent();
+                                        match arg.label.as_ref().map(|l| l.name.as_str()) {
+                                            Some("default") => {
+                                                self.out.push_str("default => ");
+                                                self.fmt_expr(&arg.value, ExprCtx::Normal);
+                                            }
+                                            Some("timeout") => {
+                                                if let ExprKind::Tuple(items) = &arg.value.kind {
+                                                    if items.len() == 2 {
+                                                        self.out.push_str("timeout(");
+                                                        self.fmt_expr(&items[0], ExprCtx::Normal);
+                                                        self.out.push_str(") => ");
+                                                        self.fmt_expr(&items[1], ExprCtx::Normal);
+                                                    }
+                                                }
+                                            }
+                                            _ => {
+                                                if let ExprKind::Tuple(items) = &arg.value.kind {
+                                                    if items.len() == 2 {
+                                                        self.fmt_expr(&items[0], ExprCtx::Normal);
+                                                        self.out.push_str(" => ");
+                                                        self.fmt_expr(&items[1], ExprCtx::Normal);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        self.out.push('\n');
+                                    }
+                                    self.indent -= 1;
+                                    self.write_indent();
+                                    self.out.push('}');
+                                    if wrap { self.out.push(')'); }
+                                    return;
+                                }
                                 "__slime_spawn" if args.len() == 1 => {
                                     if let ExprKind::Closure { body, .. } = &args[0].value.kind {
                                         if let ExprKind::Block(b) = &body.kind {

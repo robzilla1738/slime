@@ -181,6 +181,14 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, st);
         }
 
+        MirIntrinsic::ChanSelectWait => {
+            let chans_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+            let count = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 8);
+            let dl = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 16);
+            let st = self.call_helper(Helper::ChanSelectWait, &[self.ctx_ptr, chans_ptr, count, dl, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
         MirIntrinsic::NetWait { elem_ty } => {
             let sz = type_size_abi(self.mir_module, elem_ty)?;
             let listener = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);

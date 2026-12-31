@@ -728,4 +728,301 @@ impl<'a> MirLowerCtx<'a> {
             Operand::Const(ConstValue::Unit)
         }
     }
+
+    /// Lowers contextual `select { ch.recv() => |v| ..., timeout(dl) => ..., default => ... }`
+    /// onto `ChanRecvState` (non-blocking `default` fast path) or looping `ChanSelectWait`
+    /// + `ChanRecvState` (closing exhausted arms by zeroing their handle slot).
+    pub(crate) fn lower_select_expr(
+        &mut self,
+        bc: &mut BodyCtx,
+        args: &[HirCallArg],
+        call_hir_id: slime_hir::HirId,
+        span: MirSpan,
+    ) -> Operand {
+        struct RecvArm<'b> {
+            ch_local: LocalId,
+            elem_chk: Ty,
+            elem_ty: Type,
+            pat: Option<&'b slime_hir::HirPattern>,
+            body: &'b HirExpr,
+            recv_state_fid: FuncId,
+            arm_span: MirSpan,
+        }
+        let mut recv_arms = Vec::new();
+        let mut timeout_arm: Option<(LocalId, &HirExpr, MirSpan)> = None;
+        let mut default_arm: Option<(&HirExpr, MirSpan)> = None;
+        for arg in args {
+            let arm_span = Self::mir_span(arg.span);
+            match arg.label.as_deref() {
+                Some("recv") => {
+                    let HirExprKind::Tuple(items) = &arg.value.kind else { continue };
+                    if items.len() != 2 { continue; }
+                    let HirExprKind::MethodCall { base, .. } = &items[0].kind else { continue };
+                    let HirExprKind::Closure { params, body, .. } = &items[1].kind else { continue };
+                    let ch_chk = self
+                        .check
+                        .expr_types
+                        .get(&base.id)
+                        .cloned()
+                        .map(|t| slime_check::ty::subst_ty(&t, &self.type_args))
+                        .unwrap_or(Ty::Unit);
+                    let elem_chk = match ch_chk {
+                        Ty::Chan(el) => *el,
+                        _ => Ty::Unit,
+                    };
+                    let elem_ty = self.lower_checked_ty(&elem_chk);
+                    let ch_op = self.lower_expr(bc, base);
+                    let ch_local = bc.value_local(ch_op, Type::U64, arm_span);
+                    let suf = Self::chan_stub_suffix(&elem_ty);
+                    let ref_ty = Type::Ref { mutable: true, inner: Box::new(elem_ty.clone()) };
+                    let recv_state_fid = self.get_or_add_conc_stub(
+                        format!("__conc_chan_recv_state_{suf}"),
+                        vec![("h", Type::U64, false), ("o", ref_ty, true)],
+                        Type::I32,
+                        MirIntrinsic::ChanRecvState { elem_ty: elem_ty.clone() },
+                        arm_span,
+                    );
+                    recv_arms.push(RecvArm {
+                        ch_local,
+                        elem_chk,
+                        elem_ty,
+                        pat: params.first().map(|(_, p, _)| p),
+                        body: body.as_ref(),
+                        recv_state_fid,
+                        arm_span,
+                    });
+                }
+                Some("timeout") => {
+                    let HirExprKind::Tuple(items) = &arg.value.kind else { continue };
+                    if items.len() != 2 { continue; }
+                    let raw = self.lower_expr(bc, &items[0]);
+                    let dl_op = self.coerce_u64(bc, raw, arm_span);
+                    let dl_ml = bc.value_local(dl_op, Type::U64, arm_span);
+                    timeout_arm = Some((dl_ml, &items[1], arm_span));
+                }
+                Some("default") => {
+                    default_arm = Some((&arg.value, arm_span));
+                }
+                _ => {}
+            }
+        }
+        if recv_arms.is_empty() {
+            return Operand::Const(ConstValue::Unit);
+        }
+        let res_chk = self
+            .check
+            .expr_types
+            .get(&call_hir_id)
+            .cloned()
+            .map(|t| slime_check::ty::subst_ty(&t, &self.type_args))
+            .unwrap_or(Ty::Unit);
+        let res_ty = self.lower_checked_ty(&res_chk);
+        let has_res = res_ty != Type::Unit;
+        let res_slot = has_res.then(|| bc.new_temp(res_ty.clone(), span));
+        let done_bb = bc.func.add_block();
+
+        let emit_arm_body = |this: &mut Self, bc: &mut BodyCtx, body: &HirExpr, arm_sp: MirSpan| {
+            if has_res {
+                let v = this.lower_expr_coerced(bc, body, &res_ty, arm_sp);
+                if !bc.terminated {
+                    if let Some(rs) = res_slot {
+                        bc.emit(Statement::Assign { place: Place::local(rs), rvalue: Rvalue::Use(v), span: arm_sp });
+                    }
+                    bc.jumps(done_bb);
+                }
+            } else {
+                let _ = this.lower_expr(bc, body);
+                if !bc.terminated {
+                    bc.jumps(done_bb);
+                }
+            }
+        };
+
+        if let Some((def_body, def_sp)) = default_arm {
+            for arm in &recv_arms {
+                let slot = self.alloc_chan_slot(bc, &arm.elem_chk, &arm.elem_ty, arm.arm_span);
+                let ref_ty = Type::Ref { mutable: true, inner: Box::new(arm.elem_ty.clone()) };
+                let rp = bc.new_temp(ref_ty, arm.arm_span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(rp),
+                    rvalue: Rvalue::Borrow { mutable: true, place: Place::local(slot) },
+                    span: arm.arm_span,
+                });
+                let rc = self.call_stub(
+                    bc,
+                    arm.recv_state_fid,
+                    vec![Operand::copy_local(arm.ch_local), Operand::Move(Place::local(rp))],
+                    Type::I32,
+                    arm.arm_span,
+                );
+                let ready = bc.value(
+                    Type::Bool,
+                    Rvalue::BinaryOp { op: BinOp::Eq, lhs: rc, rhs: Operand::Const(ConstValue::I32(1)) },
+                    arm.arm_span,
+                );
+                let hit_bb = bc.func.add_block();
+                let next_bb = bc.func.add_block();
+                bc.fork(ready, hit_bb, next_bb, arm.arm_span);
+                bc.cur_block = hit_bb;
+                if let Some(pat) = arm.pat {
+                    self.bind_pattern_mir(bc, Place::local(slot), &arm.elem_ty, pat, arm.arm_span);
+                }
+                emit_arm_body(self, bc, arm.body, arm.arm_span);
+                bc.cur_block = next_bb;
+                bc.terminated = false;
+            }
+            emit_arm_body(self, bc, def_body, def_sp);
+            bc.cur_block = done_bb;
+            bc.terminated = false;
+            return res_slot.map_or(Operand::Const(ConstValue::Unit), |rs| self.read_place_op(&bc.func, Place::local(rs)));
+        }
+
+        let n = recv_arms.len() as u32;
+        let arr_ty = Type::Array(Box::new(Type::U64), n);
+        let ref_arr_ty = Type::Ref { mutable: false, inner: Box::new(arr_ty.clone()) };
+        let sel_fid = self.get_or_add_conc_stub(
+            format!("__conc_chan_select_wait_{n}"),
+            vec![("chans", ref_arr_ty.clone(), false), ("count", Type::U64, false), ("deadline", Type::U64, false)],
+            Type::I32,
+            MirIntrinsic::ChanSelectWait,
+            span,
+        );
+        let dl_op = timeout_arm
+            .as_ref()
+            .map_or(Operand::Const(ConstValue::U64(u64::MAX)), |(dl, _, _)| Operand::copy_local(*dl));
+
+        let loop_bb = bc.func.add_block();
+        bc.jumps(loop_bb);
+        bc.cur_block = loop_bb;
+        let chans_arr = bc.new_temp(arr_ty, span);
+        let arr_ops = recv_arms.iter().map(|a| Operand::copy_local(a.ch_local)).collect();
+        bc.emit(Statement::Assign {
+            place: Place::local(chans_arr),
+            rvalue: Rvalue::Aggregate { kind: AggregateKind::Array(Type::U64), operands: arr_ops },
+            span,
+        });
+        let arr_ref = bc.new_temp(ref_arr_ty, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(arr_ref),
+            rvalue: Rvalue::Borrow { mutable: false, place: Place::local(chans_arr) },
+            span,
+        });
+        let idx = self.call_stub(
+            bc,
+            sel_fid,
+            vec![Operand::Move(Place::local(arr_ref)), Operand::Const(ConstValue::U64(u64::from(n))), dl_op],
+            Type::I32,
+            span,
+        );
+        let idx_ml = bc.value_local(idx, Type::I32, span);
+
+        let is_to = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::copy_local(idx_ml), rhs: Operand::Const(ConstValue::I32(-2)) },
+            span,
+        );
+        let to_bb = bc.func.add_block();
+        let after_to_bb = bc.func.add_block();
+        bc.fork(is_to, to_bb, after_to_bb, span);
+        bc.cur_block = to_bb;
+        if let Some((_, to_body, to_sp)) = timeout_arm {
+            emit_arm_body(self, bc, to_body, to_sp);
+        } else {
+            self.emit_all_owned_drops(bc, span);
+            let fail = if bc.task_worker {
+                Terminator::Return { value: Operand::Const(ConstValue::I32(3)), span }
+            } else {
+                Terminator::Trap { code: slime_mir::TrapCode::Panic, span }
+            };
+            bc.func.block_mut(bc.cur_block).set_term(fail);
+        }
+
+        bc.cur_block = after_to_bb;
+        bc.terminated = false;
+        let is_neg = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(idx_ml), rhs: Operand::Const(ConstValue::I32(0)) },
+            span,
+        );
+        let fail_bb = bc.func.add_block();
+        let dispatch_bb = bc.func.add_block();
+        bc.fork(is_neg, fail_bb, dispatch_bb, span);
+        bc.cur_block = fail_bb;
+        self.emit_all_owned_drops(bc, span);
+        let fail = if bc.task_worker {
+            Terminator::Return { value: Operand::Const(ConstValue::I32(slime_mir::TrapCode::Panic as i32)), span }
+        } else {
+            Terminator::Trap { code: slime_mir::TrapCode::Panic, span }
+        };
+        bc.func.block_mut(bc.cur_block).set_term(fail);
+
+        bc.cur_block = dispatch_bb;
+        bc.terminated = false;
+        for (i, arm) in recv_arms.iter().enumerate() {
+            let match_i = bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::copy_local(idx_ml), rhs: Operand::Const(ConstValue::I32(i as i32)) },
+                arm.arm_span,
+            );
+            let arm_bb = bc.func.add_block();
+            let next_bb = bc.func.add_block();
+            bc.fork(match_i, arm_bb, next_bb, arm.arm_span);
+            bc.cur_block = arm_bb;
+            let slot = self.alloc_chan_slot(bc, &arm.elem_chk, &arm.elem_ty, arm.arm_span);
+            let ref_ty = Type::Ref { mutable: true, inner: Box::new(arm.elem_ty.clone()) };
+            let rp = bc.new_temp(ref_ty, arm.arm_span);
+            bc.emit(Statement::Assign {
+                place: Place::local(rp),
+                rvalue: Rvalue::Borrow { mutable: true, place: Place::local(slot) },
+                span: arm.arm_span,
+            });
+            let rc = self.call_stub(
+                bc,
+                arm.recv_state_fid,
+                vec![Operand::copy_local(arm.ch_local), Operand::Move(Place::local(rp))],
+                Type::I32,
+                arm.arm_span,
+            );
+            let rc_ml = bc.value_local(rc, Type::I32, arm.arm_span);
+            let got_item = bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::copy_local(rc_ml), rhs: Operand::Const(ConstValue::I32(1)) },
+                arm.arm_span,
+            );
+            let item_bb = bc.func.add_block();
+            let retry_or_close_bb = bc.func.add_block();
+            bc.fork(got_item, item_bb, retry_or_close_bb, arm.arm_span);
+
+            bc.cur_block = item_bb;
+            if let Some(pat) = arm.pat {
+                self.bind_pattern_mir(bc, Place::local(slot), &arm.elem_ty, pat, arm.arm_span);
+            }
+            emit_arm_body(self, bc, arm.body, arm.arm_span);
+
+            bc.cur_block = retry_or_close_bb;
+            bc.terminated = false;
+            let closed = bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::copy_local(rc_ml), rhs: Operand::Const(ConstValue::I32(-1)) },
+                arm.arm_span,
+            );
+            let close_bb = bc.func.add_block();
+            bc.fork(closed, close_bb, loop_bb, arm.arm_span);
+            bc.cur_block = close_bb;
+            bc.emit(Statement::Assign {
+                place: Place::local(arm.ch_local),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))),
+                span: arm.arm_span,
+            });
+            bc.jumps(loop_bb);
+
+            bc.cur_block = next_bb;
+            bc.terminated = false;
+        }
+        bc.jumps(loop_bb);
+
+        bc.cur_block = done_bb;
+        bc.terminated = false;
+        res_slot.map_or(Operand::Const(ConstValue::Unit), |rs| self.read_place_op(&bc.func, Place::local(rs)))
+    }
 }

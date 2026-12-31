@@ -22,6 +22,11 @@ use crate::sync::{
 static NEXT_SELECT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static NEXT_SELECT_START: AtomicUsize = AtomicUsize::new(0);
 
+/// Allocate a process-unique waiter token for [`Chan::attach_select_waiter`].
+pub fn next_select_token() -> u64 {
+    NEXT_SELECT_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Typed result slot returned by [`spawn_result`] for a task confined to a [`TaskScope`].
 pub struct ScopedHandle<T> {
     id: TaskId,
@@ -399,7 +404,7 @@ fn select_recv_inner<T: Send + 'static>(
     if chans.is_empty() {
         return SelectOutcome::AllClosed;
     }
-    let token = NEXT_SELECT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let token = next_select_token();
     let start = NEXT_SELECT_START.fetch_add(1, Ordering::Relaxed) % chans.len();
     let notify = SelectNotify::new();
     let _guard = SelectGuard { chans, cancel_tok, token };
@@ -533,7 +538,7 @@ impl<'a> SelectSet<'a> {
         if self.arms.is_empty() {
             return SelectResult::AllClosed;
         }
-        let token = NEXT_SELECT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let token = next_select_token();
         let start = NEXT_SELECT_START.fetch_add(1, Ordering::Relaxed) % self.arms.len();
         let notify = SelectNotify::new();
         struct DetachAll<'a> {

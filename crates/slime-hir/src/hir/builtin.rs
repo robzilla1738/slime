@@ -244,6 +244,8 @@ pub enum BuiltinSym {
     FnTasks,
     /// Contextual `race { ... }` first-to-finish cancellable task race.
     FnRace,
+    /// Contextual `select { ... }` multi-channel wait.
+    FnSelect,
     /// Contextual `spawn { ... }` child task inside `tasks { ... }`.
     FnSpawn,
     /// Contextual `par for ...` deterministic parallel reduction.
@@ -518,6 +520,7 @@ impl BuiltinSym {
             "sql_check" => Self::FnSqlCheck,
             "__slime_tasks" => Self::FnTasks,
             "__slime_race" => Self::FnRace,
+            "__slime_select" => Self::FnSelect,
             "__slime_spawn" => Self::FnSpawn,
             "__slime_par_for" => Self::FnParFor,
             "Tape" => Self::Tape,

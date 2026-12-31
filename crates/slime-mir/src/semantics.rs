@@ -1816,6 +1816,7 @@ fn intrinsic_may_suspend(intrinsic: &MirIntrinsic) -> bool {
             | MirIntrinsic::ChanSend { .. }
             | MirIntrinsic::ChanRecvWait { .. }
             | MirIntrinsic::ChanSendWait { .. }
+            | MirIntrinsic::ChanSelectWait
             | MirIntrinsic::NetWait { .. }
             | MirIntrinsic::LockAcquire
             | MirIntrinsic::LockWith { .. }
