@@ -697,6 +697,12 @@
     "packages/ui_kit"
    ]
   },
+  "Z02": {
+   "agent": "helium-z02",
+   "branch": "v0.1.0/work/Z02-move-over-from-blood-c-go-and-typescript",
+   "since": "2026-12-31T19:57:46Z",
+   "until": "2027-01-01T07:57:46Z"
+  },
   "Z03": {
    "agent": "helium-z03",
    "branch": "v0.1.0/work/Z03-write-slime-in-slime",
