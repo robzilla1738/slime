@@ -120,7 +120,8 @@ fn build_release_links_recorder_only_with_record_flag() {
         }
     }
 
-    // Effectful programs omit recorder symbols by default and link them with --record.
+    // T02 raised bar: effectful programs enable flight recording by default on native builds,
+    // while `--no-record` / `--record=off` opt out cleanly with zero recorder symbols.
     let eff_src = dir.path().join("app_eff.slime");
     fs::write(
         &eff_src,
@@ -128,8 +129,13 @@ fn build_release_links_recorder_only_with_record_flag() {
     )
     .expect("write eff_src");
     let eff_off = dir.path().join("eff_off");
+    let eff_off_eq = dir.path().join("eff_off_eq");
     let eff_on = dir.path().join("eff_on");
-    for (rec, out) in [(false, &eff_off), (true, &eff_on)] {
+    for (flag, out) in [
+        (Some("--no-record"), &eff_off),
+        (Some("--record=off"), &eff_off_eq),
+        (None, &eff_on),
+    ] {
         let mut cmd = Command::new(slime_bin());
         cmd.args([
             "build",
@@ -140,29 +146,32 @@ fn build_release_links_recorder_only_with_record_flag() {
             "--out",
             out.to_str().expect("utf8 eff out"),
         ]);
-        if rec {
-            cmd.arg("--record");
+        if let Some(f) = flag {
+            cmd.arg(f);
         }
         let st = cmd.output().expect("build eff");
         assert!(
             st.status.success(),
-            "build eff (record={rec}) failed:\n{}{}",
+            "build eff (flag={flag:?}) failed:\n{}{}",
             String::from_utf8_lossy(&st.stdout),
             String::from_utf8_lossy(&st.stderr)
         );
     }
     let eff_bin_off = eff_off.join(format!("app_eff{}", std::env::consts::EXE_SUFFIX));
+    let eff_bin_off_eq = eff_off_eq.join(format!("app_eff{}", std::env::consts::EXE_SUFFIX));
     let eff_bin_on = eff_on.join(format!("app_eff{}", std::env::consts::EXE_SUFFIX));
     #[cfg(not(target_os = "windows"))]
     {
-        let nm_off = Command::new("nm").arg(&eff_bin_off).output().expect("nm eff off");
-        assert!(nm_off.status.success());
-        let syms_off = String::from_utf8_lossy(&nm_off.stdout);
-        for forbidden in ["slime_record_", "slime_slimerun_", "slime_ckpt_"] {
-            assert!(
-                !syms_off.contains(forbidden),
-                "effectful --release unexpectedly linked `{forbidden}`:\n{syms_off}"
-            );
+        for (label, bin) in [("--no-record", &eff_bin_off), ("--record=off", &eff_bin_off_eq)] {
+            let nm_off = Command::new("nm").arg(bin).output().expect("nm eff off");
+            assert!(nm_off.status.success());
+            let syms_off = String::from_utf8_lossy(&nm_off.stdout);
+            for forbidden in ["slime_record_", "slime_slimerun_", "slime_ckpt_"] {
+                assert!(
+                    !syms_off.contains(forbidden),
+                    "effectful --release {label} unexpectedly linked `{forbidden}`:\n{syms_off}"
+                );
+            }
         }
         let nm_on = Command::new("nm").arg(&eff_bin_on).output().expect("nm eff on");
         assert!(nm_on.status.success());
@@ -170,22 +179,24 @@ fn build_release_links_recorder_only_with_record_flag() {
         for expected in ["slime_record_cap", "slime_ckpt_snapshot"] {
             assert!(
                 syms_on.contains(expected),
-                "effectful --release --record missing `{expected}`:\n{syms_on}"
+                "effectful --release (default flight recording) missing `{expected}`:\n{syms_on}"
             );
         }
     }
     #[cfg(target_os = "windows")]
     {
         let has = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
-        let off_bytes = fs::read(&eff_bin_off).expect("read eff off");
-        assert!(
-            !has(&off_bytes, b"slime: recording disabled"),
-            "effectful --release unexpectedly linked recorder runtime"
-        );
+        for (label, bin) in [("--no-record", &eff_bin_off), ("--record=off", &eff_bin_off_eq)] {
+            let off_bytes = fs::read(bin).expect("read eff off");
+            assert!(
+                !has(&off_bytes, b"slime: recording disabled"),
+                "effectful --release {label} unexpectedly linked recorder runtime"
+            );
+        }
         let on_bytes = fs::read(&eff_bin_on).expect("read eff on");
         assert!(
             has(&on_bytes, b"slime: recording disabled"),
-            "effectful --release --record missing recorder runtime"
+            "effectful --release (default flight recording) missing recorder runtime"
         );
     }
 
@@ -193,6 +204,7 @@ fn build_release_links_recorder_only_with_record_flag() {
     assert!(Command::new(&bin_off).status().expect("run off").success());
     assert!(Command::new(&bin_on).status().expect("run on").success());
     assert!(Command::new(&eff_bin_off).status().expect("run eff off").success());
+    assert!(Command::new(&eff_bin_off_eq).status().expect("run eff off_eq").success());
     assert!(Command::new(&eff_bin_on).status().expect("run eff on").success());
 
     // Non-native target rejects --record clearly.

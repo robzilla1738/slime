@@ -1,0 +1,10 @@
+[package]
+name = "game_sdk_tests"
+version = "0.1.0"
+edition = "2026"
+
+[lib]
+path = "y07_text3d_rayquery.slime"
+
+[dependencies]
+game_sdk = { path = "..", capabilities = [] }

@@ -549,6 +549,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
     let mut reused_ir = None;
     let mut c_header_sha256 = None;
     let mut debug_bytes = 0u64;
+    let mut record_linked = false;
     let profile_name = if req.debug && !req.release { "debug" } else { profile.as_str() };
     let opt = req.opt.unwrap_or(match (req.target, req.window, req.release, req.debug) {
         (_, _, false, true) => OptLevel::O0,
@@ -1258,7 +1259,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     String::from_utf8_lossy(&output.stderr)
                 ).into());
             }
-            if req.release && !req.debug && !req.record && !req.no_strip {
+            if req.release && !req.debug && !(req.record && slime_llvm::driver::should_enable_recording(&emitted.llvm_ir, None)) && !req.no_strip {
                 slime_llvm::driver::strip_native_binary(&bin_out, &opts.native_triple)
                     .map_err(|e| e.to_string())?;
             }
@@ -1439,7 +1440,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                         String::from_utf8_lossy(&output.stderr)
                     ).into());
                 }
-                if req.release && !req.debug && !req.record && !req.no_strip {
+                if req.release && !req.debug && !(req.record && slime_llvm::driver::should_enable_recording(&emitted.llvm_ir, None)) && !req.no_strip {
                     slime_llvm::driver::strip_native_binary(&bin_out, &opts.native_triple)
                         .map_err(|e| e.to_string())?;
                 }
@@ -1504,6 +1505,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 };
                 let record_active =
                     req.record && slime_llvm::driver::should_enable_recording(&ir_for_link, Some(&harness));
+                record_linked = record_active;
                 let harness = inject_native_runtime_init(harness, &ir_for_link, req.record);
                 let published = publication.as_ref().expect("native staging directory").root().join(&exe_name);
                 let compiled = slime_llvm::driver::compile_native_with_link_mode(
@@ -1704,7 +1706,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             .map(|f| format!("\"{}\"", json_escape(f)))
             .collect::<Vec<_>>()
             .join(",");
-        let record_json = if req.record { ",\"record\":true" } else { "" };
+        let record_json = if record_linked { ",\"record\":true" } else { "" };
         let pgo_json = if req.pgo_generate {
             ",\"pgo_mode\":\"generate\"".to_owned()
         } else if let Some(ref sha) = pgo_sha256 {
@@ -1749,7 +1751,7 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     let mut window = false;
     let mut release = false;
     let mut dev = false;
-    let mut record = false;
+    let mut record_opt: Option<bool> = None;
     let mut fault_inject = false;
     let mut pgo_generate = false;
     let mut pgo_use: Option<String> = None;
@@ -1805,7 +1807,16 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
             "--lib" => lib = true,
             "--window" => window = true,
             "--release" => release = true,
-            "--record" | "--record-runtime" => record = true,
+            "--record" | "--record-runtime" => record_opt = Some(true),
+            "--no-record" => record_opt = Some(false),
+            flag if flag.starts_with("--record=") => {
+                let val = &flag["--record=".len()..];
+                record_opt = Some(match val {
+                    "on" | "1" | "true" | "flight" | "auto" => true,
+                    "off" | "0" | "false" => false,
+                    _ => return Err(format!("invalid --record value `{val}` (expected on|off|auto|flight)")),
+                });
+            }
             "--fault-inject" => fault_inject = true,
             "--pgo-generate" => pgo_generate = true,
             "--pgo-use" => pgo_use = Some(next_arg(args, &mut i, "--pgo-use")?),
@@ -1976,9 +1987,10 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     } else if opt.is_some() && !release {
         return Err("--opt requires --release".into());
     }
-    if record && target != BuildTarget::Native {
+    if record_opt == Some(true) && target != BuildTarget::Native {
         return Err("--record requires --target native".into());
     }
+    let record = record_opt.unwrap_or(target == BuildTarget::Native);
     if no_strip && target != BuildTarget::Native {
         return Err("--no-strip requires --target native".into());
     }

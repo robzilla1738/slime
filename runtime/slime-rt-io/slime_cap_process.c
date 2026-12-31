@@ -45,46 +45,12 @@ static char **s_argv = NULL;
 
 #ifdef SLIME_STORE_RECORDING
 extern void slime_runtime_record_note_exit(int code);
-extern void slime_runtime_record_note_lifecycle(
-    const char *reason,
-    const char *signal,
-    int exit_code,
-    uint32_t signal_count,
-    uint32_t reload_count,
-    int timed_out,
-    uint64_t elapsed_ms,
-    uint64_t limit_ms,
-    uint64_t completed_tasks,
-    uint64_t cancelled_tasks);
-
-static void bridge_record_lifecycle(
-    const char *reason,
-    const char *signal,
-    int32_t exit_code,
-    uint32_t signal_count,
-    uint32_t reload_count,
-    uint8_t timed_out,
-    uint64_t elapsed_ms,
-    uint64_t limit_ms,
-    uint64_t completed_tasks,
-    uint64_t cancelled_tasks) {
-    slime_runtime_record_note_lifecycle(
-        reason, signal, (int)exit_code, signal_count, reload_count,
-        (int)timed_out, elapsed_ms, limit_ms, completed_tasks, cancelled_tasks);
+extern void slime_runtime_record_note_lifecycle(const char *reason, const char *signal, int exit_code, uint32_t signal_count, uint32_t reload_count, int timed_out, uint64_t elapsed_ms, uint64_t limit_ms, uint64_t completed_tasks, uint64_t cancelled_tasks);
+static void bridge_record_lifecycle(const char *reason, const char *signal, int32_t exit_code, uint32_t signal_count, uint32_t reload_count, uint8_t timed_out, uint64_t elapsed_ms, uint64_t limit_ms, uint64_t completed_tasks, uint64_t cancelled_tasks) {
+    slime_runtime_record_note_lifecycle(reason, signal, (int)exit_code, signal_count, reload_count, (int)timed_out, elapsed_ms, limit_ms, completed_tasks, cancelled_tasks);
 }
-
 static void note_record_lifecycle(const slime_shutdown_report_t *rep, int32_t exit_code) {
-    slime_runtime_record_note_lifecycle(
-        slime_lifecycle_reason_name(rep->reason),
-        slime_lifecycle_signal_name(rep->signal),
-        (int)exit_code,
-        rep->signal_count,
-        rep->reload_count,
-        (int)rep->timed_out,
-        rep->elapsed_ns / 1000000ULL,
-        rep->limit_ns / 1000000ULL,
-        rep->completed_tasks,
-        rep->cancelled_tasks);
+    slime_runtime_record_note_lifecycle(slime_lifecycle_reason_name(rep->reason), slime_lifecycle_signal_name(rep->signal), (int)exit_code, rep->signal_count, rep->reload_count, (int)rep->timed_out, rep->elapsed_ns / 1000000ULL, rep->limit_ns / 1000000ULL, rep->completed_tasks, rep->cancelled_tasks);
 }
 #endif
 
@@ -113,18 +79,21 @@ static void win_parse_utf8_args(void) {
         int need = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, NULL, 0, NULL, NULL);
         if (need <= 0) { ok = 0; break; }
         char *u = (char *)malloc((size_t)need);
-        if (!u || WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, u, need, NULL, NULL) <= 0) {
-            free(u);
-            ok = 0;
-            break;
-        }
+        if (!u || WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, u, need, NULL, NULL) <= 0) { free(u); ok = 0; break; }
         argv[i] = u;
     }
     LocalFree(wargv);
-    if (!ok) {
-        for (int i = 0; i < wargc; i++) free(argv[i]);
-        free(argv);
-        return;
+    if (!ok) { for (int i = 0; i < wargc; i++) free(argv[i]); free(argv); return; }
+    DWORD a0n = GetEnvironmentVariableW(L"SLIME_SCRIPT_ARGV0", NULL, 0);
+    if (a0n > 1u) {
+        LPWSTR w0 = (LPWSTR)malloc((size_t)a0n * sizeof(WCHAR));
+        if (w0 && GetEnvironmentVariableW(L"SLIME_SCRIPT_ARGV0", w0, a0n) > 0u) {
+            int n0 = WideCharToMultiByte(CP_UTF8, 0, w0, -1, NULL, 0, NULL, NULL);
+            char *u0 = n0 > 0 ? (char *)malloc((size_t)n0) : NULL;
+            if (u0 && WideCharToMultiByte(CP_UTF8, 0, w0, -1, u0, n0, NULL, NULL) > 0) { free(argv[0]); argv[0] = u0; } else free(u0);
+        }
+        free(w0);
+        SetEnvironmentVariableW(L"SLIME_SCRIPT_ARGV0", NULL);
     }
     s_argc = wargc;
     s_argv = argv;
@@ -467,98 +436,44 @@ uint32_t slime_cap_process_child_scope_open(uint64_t *out_h) {
     return 14u; /* LimitExceeded */
 }
 
-static uint32_t build_child_argv(
-    const uint8_t *cmd,
-    uint64_t cmd_len,
-    const uint8_t *args_nul,
-    uint64_t args_len,
-    char **out_prog,
-    char ***out_argv,
-    char **out_args_copy) {
-    if (!cmd || cmd_len == 0u || memchr(cmd, '\0', (size_t)cmd_len) != NULL || (args_len > 0u && !args_nul)) {
-        return SLIME_CHILD_ERR_INVALID;
-    }
+static uint32_t build_child_argv(const uint8_t *cmd, uint64_t cmd_len, const uint8_t *args_nul, uint64_t args_len, char **out_prog, char ***out_argv, char **out_args_copy) {
+    if (!cmd || cmd_len == 0u || memchr(cmd, '\0', (size_t)cmd_len) != NULL || (args_len > 0u && !args_nul)) return SLIME_CHILD_ERR_INVALID;
     char *prog = (char *)malloc((size_t)cmd_len + 1u);
     if (!prog) return SLIME_CHILD_ERR_IO;
-    memcpy(prog, cmd, (size_t)cmd_len);
-    prog[cmd_len] = '\0';
-
+    memcpy(prog, cmd, (size_t)cmd_len); prog[cmd_len] = '\0';
     size_t argc = 1u;
-    for (uint64_t i = 0u; i < args_len; i++) {
-        if (args_nul[i] == 0u) argc++;
-    }
+    for (uint64_t i = 0u; i < args_len; i++) if (args_nul[i] == 0u) argc++;
     char **argv = (char **)calloc(argc + 2u, sizeof(char *));
     char *args_copy = args_len > 0u ? (char *)malloc((size_t)args_len + 1u) : NULL;
-    if (!argv || (args_len > 0u && !args_copy)) {
-        free(prog);
-        free(argv);
-        free(args_copy);
-        return SLIME_CHILD_ERR_IO;
-    }
-    size_t ai = 0u;
-    argv[ai++] = prog;
+    if (!argv || (args_len > 0u && !args_copy)) { free(prog); free(argv); free(args_copy); return SLIME_CHILD_ERR_IO; }
+    size_t ai = 0u; argv[ai++] = prog;
     if (args_len > 0u) {
-        memcpy(args_copy, args_nul, (size_t)args_len);
-        args_copy[args_len] = '\0';
-        size_t pos = 0u;
-        while (pos < (size_t)args_len) {
-            size_t slen = strlen(args_copy + pos);
-            argv[ai++] = args_copy + pos;
-            pos += slen + 1u;
-        }
+        memcpy(args_copy, args_nul, (size_t)args_len); args_copy[args_len] = '\0';
+        for (size_t pos = 0u; pos < (size_t)args_len; pos += strlen(args_copy + pos) + 1u) argv[ai++] = args_copy + pos;
     }
-    argv[ai] = NULL;
-    *out_prog = prog;
-    *out_argv = argv;
-    *out_args_copy = args_copy;
+    argv[ai] = NULL; *out_prog = prog; *out_argv = argv; *out_args_copy = args_copy;
     return SLIME_CHILD_OK;
 }
-
-uint32_t slime_cap_process_child_spawn(
-    uint64_t scope_h,
-    const uint8_t *cmd,
-    uint64_t cmd_len,
-    const uint8_t *args_nul,
-    uint64_t args_len,
-    uint64_t *out_child_h) {
-    uint32_t idx = 0u;
-    slime_child_scope_t *sc = acquire_scope(scope_h, &idx);
-    if (!sc || !out_child_h) {
-        if (sc) release_scope(idx);
-        return SLIME_CHILD_ERR_INVALID;
-    }
-    char *prog = NULL;
-    char **argv = NULL;
-    char *args_copy = NULL;
+uint32_t slime_cap_process_child_spawn(uint64_t scope_h, const uint8_t *cmd, uint64_t cmd_len, const uint8_t *args_nul, uint64_t args_len, uint64_t *out_child_h) {
+    uint32_t idx = 0u; slime_child_scope_t *sc = acquire_scope(scope_h, &idx);
+    if (!sc || !out_child_h) { if (sc) release_scope(idx); return SLIME_CHILD_ERR_INVALID; }
+    char *prog = NULL, **argv = NULL, *args_copy = NULL;
     uint32_t rc = build_child_argv(cmd, cmd_len, args_nul, args_len, &prog, &argv, &args_copy);
-    if (rc == SLIME_CHILD_OK) {
-        rc = slime_child_scope_spawn(sc, argv, NULL, -1, -1, -1, out_child_h);
-    }
-    free(prog);
-    free(argv);
-    free(args_copy);
-    release_scope(idx);
+    if (rc == SLIME_CHILD_OK) rc = slime_child_scope_spawn(sc, argv, NULL, -1, -1, -1, out_child_h);
+    free(prog); free(argv); free(args_copy); release_scope(idx);
     return rc;
 }
-
-uint32_t slime_cap_process_child_wait(
-    uint64_t scope_h, uint64_t child_h, uint64_t timeout_ms, int32_t *out_code) {
-    uint32_t idx = 0u;
-    slime_child_scope_t *sc = acquire_scope(scope_h, &idx);
+uint32_t slime_cap_process_child_wait(uint64_t scope_h, uint64_t child_h, uint64_t timeout_ms, int32_t *out_code) {
+    uint32_t idx = 0u; slime_child_scope_t *sc = acquire_scope(scope_h, &idx);
     if (!sc) return SLIME_CHILD_ERR_NOT_FOUND;
     uint32_t rc = slime_child_scope_wait(sc, child_h, timeout_ms, out_code);
-    release_scope(idx);
-    return rc;
+    release_scope(idx); return rc;
 }
-
-uint32_t slime_cap_process_child_kill(
-    uint64_t scope_h, uint64_t child_h, uint64_t grace_ms) {
-    uint32_t idx = 0u;
-    slime_child_scope_t *sc = acquire_scope(scope_h, &idx);
+uint32_t slime_cap_process_child_kill(uint64_t scope_h, uint64_t child_h, uint64_t grace_ms) {
+    uint32_t idx = 0u; slime_child_scope_t *sc = acquire_scope(scope_h, &idx);
     if (!sc) return SLIME_CHILD_ERR_NOT_FOUND;
     uint32_t rc = slime_child_scope_kill(sc, child_h, grace_ms);
-    release_scope(idx);
-    return rc;
+    release_scope(idx); return rc;
 }
 
 uint32_t slime_cap_process_child_scope_close(uint64_t scope_h, uint64_t grace_ms) {
@@ -618,7 +533,6 @@ static atomic_flag s_pipes_lock = ATOMIC_FLAG_INIT;
 static void pipes_lock(void) { while (atomic_flag_test_and_set_explicit(&s_pipes_lock, memory_order_acquire)) {} }
 static void pipes_unlock(void) { atomic_flag_clear_explicit(&s_pipes_lock, memory_order_release); }
 
-#if !defined(_WIN32)
 static int append_pipe_bytes(uint8_t **buf, uint64_t *len, uint64_t *cap, const uint8_t *src, size_t n, uint64_t max_bytes) {
     if ((uint64_t)n > max_bytes || *len > max_bytes - (uint64_t)n) return 14;
     uint64_t need = *len + (uint64_t)n;
@@ -628,12 +542,39 @@ static int append_pipe_bytes(uint8_t **buf, uint64_t *len, uint64_t *cap, const 
         if (ncap > max_bytes) ncap = max_bytes;
         uint8_t *nb = (uint8_t *)realloc(*buf, (size_t)ncap);
         if (!nb) return SLIME_CHILD_ERR_IO;
-        *buf = nb;
-        *cap = ncap;
+        *buf = nb; *cap = ncap;
     }
-    memcpy(*buf + *len, src, n);
-    *len = need;
+    memcpy(*buf + *len, src, n); *len = need;
     return 0;
+}
+#if defined(_WIN32)
+static int win_wch(LPWSTR *b, size_t *l, size_t *c, WCHAR ch) {
+    if (*l + 1u >= *c) { size_t nc = *c ? (*c * 2u) : 128u; LPWSTR nb = (LPWSTR)realloc(*b, nc * sizeof(WCHAR)); if (!nb) return -1; *b = nb; *c = nc; }
+    (*b)[(*l)++] = ch; (*b)[*l] = L'\0'; return 0;
+}
+static LPWSTR win_build_cmdline(char *const argv[]) {
+    LPWSTR cl = NULL; size_t ln = 0u, cp = 0u;
+    for (size_t i = 0u; argv[i]; i++) {
+        int wn = MultiByteToWideChar(CP_UTF8, 0, argv[i], -1, NULL, 0);
+        LPWSTR w = wn > 0 ? (LPWSTR)malloc((size_t)wn * sizeof(WCHAR)) : NULL;
+        if (!w || MultiByteToWideChar(CP_UTF8, 0, argv[i], -1, w, wn) <= 0) { free(w); free(cl); return NULL; }
+        if (ln > 0u && win_wch(&cl, &ln, &cp, L' ') != 0) { free(w); free(cl); return NULL; }
+        int q = (w[0] == L'\0');
+        for (size_t k = 0u; w[k]; k++) if (w[k] == L' ' || w[k] == L'\t' || w[k] == L'\n' || w[k] == L'\v' || w[k] == L'"') { q = 1; break; }
+        if (!q) { for (size_t k = 0u; w[k]; k++) if (win_wch(&cl, &ln, &cp, w[k]) != 0) { free(w); free(cl); return NULL; } }
+        else {
+            size_t bs = 0u; if (win_wch(&cl, &ln, &cp, L'"') != 0) { free(w); free(cl); return NULL; }
+            for (size_t k = 0u; w[k]; k++) {
+                if (w[k] == L'\\') bs++;
+                else if (w[k] == L'"') { while (bs--) if (win_wch(&cl, &ln, &cp, L'\\') != 0 || win_wch(&cl, &ln, &cp, L'\\') != 0) { free(w); free(cl); return NULL; } bs = 0u; if (win_wch(&cl, &ln, &cp, L'\\') != 0 || win_wch(&cl, &ln, &cp, L'"') != 0) { free(w); free(cl); return NULL; } }
+                else { while (bs--) if (win_wch(&cl, &ln, &cp, L'\\') != 0) { free(w); free(cl); return NULL; } bs = 0u; if (win_wch(&cl, &ln, &cp, w[k]) != 0) { free(w); free(cl); return NULL; } }
+            }
+            while (bs--) if (win_wch(&cl, &ln, &cp, L'\\') != 0 || win_wch(&cl, &ln, &cp, L'\\') != 0) { free(w); free(cl); return NULL; }
+            if (win_wch(&cl, &ln, &cp, L'"') != 0) { free(w); free(cl); return NULL; }
+        }
+        free(w);
+    }
+    return cl;
 }
 #endif
 
@@ -668,9 +609,67 @@ uint32_t slime_cap_process_child_run_piped(
     if (!out_pipe_h) return SLIME_CHILD_ERR_INVALID;
     *out_pipe_h = 0u;
 #if defined(_WIN32)
-    (void)scope_h; (void)cmd; (void)cmd_len; (void)args_nul; (void)args_len;
-    (void)stdin_ptr; (void)stdin_len; (void)timeout_ms; (void)max_bytes;
-    return 10u; /* NotSupported on Win32 native */
+    if ((stdin_len > 0u && !stdin_ptr) || max_bytes == 0u) return SLIME_CHILD_ERR_INVALID;
+    uint32_t idx = 0u; slime_child_scope_t *sc = acquire_scope(scope_h, &idx);
+    if (!sc) return SLIME_CHILD_ERR_NOT_FOUND;
+    char *prog = NULL, **argv = NULL, *args_copy = NULL;
+    uint32_t rc = build_child_argv(cmd, cmd_len, args_nul, args_len, &prog, &argv, &args_copy);
+    if (rc != SLIME_CHILD_OK) { release_scope(idx); return rc; }
+    LPWSTR cl = win_build_cmdline(argv);
+    free(prog); free(argv); free(args_copy);
+    if (!cl) { release_scope(idx); return SLIME_CHILD_ERR_IO; }
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL, err_r = NULL, err_w = NULL;
+    if (!CreatePipe(&in_r, &in_w, &sa, 0) || !CreatePipe(&out_r, &out_w, &sa, 0) || !CreatePipe(&err_r, &err_w, &sa, 0)
+        || !SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0) || !SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0) || !SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0)) {
+        if (in_r) CloseHandle(in_r); if (in_w) CloseHandle(in_w); if (out_r) CloseHandle(out_r); if (out_w) CloseHandle(out_w); if (err_r) CloseHandle(err_r); if (err_w) CloseHandle(err_w);
+        free(cl); release_scope(idx); return SLIME_CHILD_ERR_IO;
+    }
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION ji; memset(&ji, 0, sizeof(ji)); ji.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    STARTUPINFOW si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof(si)); memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = in_r; si.hStdOutput = out_w; si.hStdError = err_w;
+    BOOL ok = job && SetInformationJobObject(job, JobObjectExtendedLimitInformation, &ji, sizeof(ji))
+        && CreateProcessW(NULL, cl, NULL, NULL, TRUE, CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP, NULL, NULL, &si, &pi);
+    free(cl); CloseHandle(in_r); CloseHandle(out_w); CloseHandle(err_w);
+    if (!ok || !AssignProcessToJobObject(job, pi.hProcess)) {
+        if (ok) { TerminateProcess(pi.hProcess, 137u); WaitForSingleObject(pi.hProcess, 2000u); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+        CloseHandle(in_w); CloseHandle(out_r); CloseHandle(err_r); if (job) CloseHandle(job); release_scope(idx); return SLIME_CHILD_ERR_IO;
+    }
+    ResumeThread(pi.hThread); CloseHandle(pi.hThread);
+    if (stdin_len == 0u) { CloseHandle(in_w); in_w = NULL; } else { DWORD md = PIPE_NOWAIT; SetNamedPipeHandleState(in_w, &md, NULL, NULL); }
+    uint64_t t0 = slime_child_scope_now_ms(), dl = (timeout_ms == UINT64_MAX || timeout_ms > UINT64_MAX - t0) ? UINT64_MAX : (t0 + timeout_ms);
+    uint8_t *ob = NULL, *eb = NULL, chunk[16384];
+    uint64_t ol = 0u, oc = 0u, el = 0u, ec = 0u, off = 0u;
+    int lim = 0, to = 0, ioe = 0;
+    while ((in_w || out_r || err_r) && !lim && !ioe) {
+        if (dl != UINT64_MAX && slime_child_scope_now_ms() >= dl) { to = 1; break; }
+        int prog_any = 0;
+        if (in_w) {
+            DWORD want = (stdin_len - off > 16384u) ? 16384u : (DWORD)(stdin_len - off), wr = 0u;
+            BOOL okw = WriteFile(in_w, stdin_ptr + off, want, &wr, NULL);
+            if (okw) { if (wr > 0u) { off += wr; prog_any = 1; if (off == stdin_len) { CloseHandle(in_w); in_w = NULL; } } }
+            else { DWORD e = GetLastError(); if (e != ERROR_NO_DATA && e != ERROR_IO_PENDING) { CloseHandle(in_w); in_w = NULL; } }
+        }
+        for (int k = 0; k < 2 && !lim; k++) {
+            HANDLE *hp = k == 0 ? &out_r : &err_r; if (!*hp) continue;
+            DWORD av = 0u, rd = 0u;
+            if (!PeekNamedPipe(*hp, NULL, 0u, NULL, &av, NULL)) { CloseHandle(*hp); *hp = NULL; prog_any = 1; continue; }
+            if (av > 0u) {
+                DWORD req = av > sizeof(chunk) ? (DWORD)sizeof(chunk) : av;
+                if (ReadFile(*hp, chunk, req, &rd, NULL) && rd > 0u) { prog_any = 1; if (append_pipe_bytes(k == 0 ? &ob : &eb, k == 0 ? &ol : &el, k == 0 ? &oc : &ec, chunk, rd, max_bytes) != 0) lim = 1; }
+                else { CloseHandle(*hp); *hp = NULL; prog_any = 1; }
+            }
+        }
+        if (!prog_any && !lim) Sleep(1u);
+    }
+    if (in_w) CloseHandle(in_w); if (out_r) CloseHandle(out_r); if (err_r) CloseHandle(err_r);
+    if (to || lim || ioe) { TerminateProcess(pi.hProcess, 137u); WaitForSingleObject(pi.hProcess, 2000u); CloseHandle(pi.hProcess); CloseHandle(job); free(ob); free(eb); release_scope(idx); return to ? SLIME_CHILD_ERR_TIMED_OUT : (lim ? 14u : SLIME_CHILD_ERR_IO); }
+    DWORD wms = INFINITE;
+    if (dl != UINT64_MAX) { uint64_t now = slime_child_scope_now_ms(); wms = now >= dl ? 0u : ((dl - now > 0xFFFFFFFEULL) ? 0xFFFFFFFEu : (DWORD)(dl - now)); }
+    if (WaitForSingleObject(pi.hProcess, wms) != WAIT_OBJECT_0) { TerminateProcess(pi.hProcess, 137u); WaitForSingleObject(pi.hProcess, 2000u); CloseHandle(pi.hProcess); CloseHandle(job); free(ob); free(eb); release_scope(idx); return SLIME_CHILD_ERR_TIMED_OUT; }
+    DWORD ecw = 0u; GetExitCodeProcess(pi.hProcess, &ecw); CloseHandle(pi.hProcess); CloseHandle(job); release_scope(idx);
+    return store_pipe_result((int32_t)ecw, ob, ol, eb, el, out_pipe_h);
 #else
     if ((stdin_len > 0u && !stdin_ptr) || max_bytes == 0u) return SLIME_CHILD_ERR_INVALID;
     uint32_t idx = 0u;
