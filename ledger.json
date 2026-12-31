@@ -1050,6 +1050,14 @@
    "reviewer": "x04-reviewer",
    "second": "x04-second-reviewer"
   },
+  "X05": {
+   "at": "2026-12-31T19:55:53Z",
+   "author": "vmfix",
+   "commit": "722391af7e417e3e586b758de127a7f2a9599934",
+   "evidence": "docs/v0.1.0/evidence/orders/X05/README.md",
+   "open": "hardware: a mid range graphics card, to run the scene and lose the device on purpose",
+   "reviewer": "hirfix"
+  },
   "X07": {
    "at": "2026-12-30T21:28:25Z",
    "author": "x07-builder",
@@ -1115,26 +1123,5 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {
-  "X05": {
-   "agent": "vmfix",
-   "branch": "v0.1.0/work/X05-build-a-real-asset-and-game-pipeline",
-   "commit": "0a89d7d434fdf1f8656821e2c641cf2987efb25c",
-   "evidence": "docs/v0.1.0/evidence/orders/X05/README.md",
-   "returned": "004bccba accepted an inward closed tetrahedron masked by the positive volume of another disconnected shell. Validate each shell independently and test rollback.",
-   "since": "2026-12-31T19:07:17Z",
-   "submitted": "2026-12-31T19:22:18Z",
-   "writes": [
-    "apps/apex_vela",
-    "apps/slime_importer",
-    "bench/asset_3d",
-    "bench/asset_3d/cable/src/main.slime",
-    "bench/asset_3d/harbor",
-    "bench/asset_3d/hinged_box/src/main.slime",
-    "packages/asset_3d",
-    "packages/geom_3d",
-    "packages/scene_3d"
-   ]
-  }
- }
+ "review": {}
 }
