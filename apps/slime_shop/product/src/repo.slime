@@ -88,8 +88,10 @@ pub fn token_sha256_hex(raw: str) -> String {
     bytes_to_hex(d.bytes[0usize..32usize])
 }
 
-pub fn hash_order_payload(sku: u32, qty: u32) -> String {
+pub fn hash_order_payload(order_id: u32, sku: u32, qty: u32) -> String {
     let mut s = String.new()
+    s.push_u64_dec(order_id.to_u64())
+    s.push_str(":")
     s.push_u64_dec(sku.to_u64())
     s.push_str(":")
     s.push_u64_dec(qty.to_u64())
@@ -249,7 +251,19 @@ fn apply_v2_in_tx(conn: DbConn, fail_migration: bool, dl: u64) -> bool uses { Db
 }
 
 fn upsert_principal(conn: DbConn, pid: str, tenant_id: str, role: str, raw_token: str, dl: u64) -> bool uses { Db } {
-    if raw_token.len() == 0usize { return true }
+    if raw_token.len() == 0usize {
+        let mut del_ok = false
+        match conn.prepare("DELETE FROM principals WHERE principal_id = ?") {
+            Ok(st) => {
+                if st.bind_text(1i32, pid).is_ok() {
+                    del_ok = st.exec(dl).is_ok()
+                }
+                let _ = st.finalize()
+            }
+            Err(_) => {}
+        }
+        return del_ok
+    }
     let digest = token_sha256_hex(raw_token)
     let mut ok = false
     match conn.prepare("INSERT INTO principals(principal_id, tenant_id, role, token_hash) VALUES (?, ?, ?, ?) ON CONFLICT(principal_id) DO UPDATE SET tenant_id = excluded.tenant_id, role = excluded.role, token_hash = excluded.token_hash") {
@@ -868,13 +882,13 @@ pub fn lookup_session(conn: DbConn, sid: str, dl: u64) -> Option<SessionRow> use
                         if rr.row_count() == 1u32 {
                             let s = read_cell_str(rr, 0u32, 0u32, "")
                             let c = read_cell_str(rr, 0u32, 1u32, "")
-                            let tid = read_cell_str(rr, 0u32, 2u32, "tenant-a")
-                            let role = read_cell_str(rr, 0u32, 3u32, "customer")
+                            let tid = read_cell_str(rr, 0u32, 2u32, "")
+                            let role = read_cell_str(rr, 0u32, 3u32, "")
                             let fc = match rr.cell_i64(0u32, 4u32) { Ok(v) => v, Err(_) => 0i64 }
                             let fi = read_cell_str(rr, 0u32, 5u32, "")
                             let fs = read_cell_str(rr, 0u32, 6u32, "")
                             let fq = read_cell_str(rr, 0u32, 7u32, "")
-                            if s.len() == 64usize && c.len() == 64usize {
+                            if s.len() == 64usize && c.len() == 64usize && tid.len() > 0usize && role.len() > 0usize {
                                 out = Some(SessionRow { sid: s, csrf: c, tenant_id: tid, role, is_new: false, flash_code: fc, flash_id: fi, flash_sku: fs, flash_qty: fq })
                             }
                         }

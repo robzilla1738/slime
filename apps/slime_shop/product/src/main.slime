@@ -436,12 +436,15 @@ fn create_session(conn: DbConn, secret: [u8; 32], boot_seq: u64, dl: u64) -> Opt
     let now_ns = Clock.now_ns()
     let sid = derive_session_id(secret, boot_seq, seq, now_ns)
     let csrf = derive_csrf_token(secret, sid.as_str())
+    let mut anon_tid = String.from("anon-")
+    anon_tid.push_str(sid.as_str())
     let mut ins_ok = false
-    match conn.prepare("INSERT INTO sessions(sid, csrf, tenant_id, role, flash_code, flash_id, flash_sku, flash_qty, created_ns) VALUES (?, ?, 'tenant-a', 'customer', 0, '', '', '', ?)") {
+    match conn.prepare("INSERT INTO sessions(sid, csrf, tenant_id, role, flash_code, flash_id, flash_sku, flash_qty, created_ns) VALUES (?, ?, ?, 'guest', 0, '', '', '', ?)") {
         Ok(st) => {
             if st.bind_text(1i32, sid.as_str()).is_ok()
                 && st.bind_text(2i32, csrf.as_str()).is_ok()
-                && st.bind_i64(3i32, now_ns.to_i64()).is_ok()
+                && st.bind_text(3i32, anon_tid.as_str()).is_ok()
+                && st.bind_i64(4i32, now_ns.to_i64()).is_ok()
             {
                 if let Ok(n) = st.exec(dl) { ins_ok = n == 1u64 }
             }
@@ -454,8 +457,8 @@ fn create_session(conn: DbConn, secret: [u8; 32], boot_seq: u64, dl: u64) -> Opt
     Some(SessionRow {
         sid,
         csrf,
-        tenant_id: String.from("tenant-a"),
-        role: String.from("customer"),
+        tenant_id: anon_tid,
+        role: String.from("guest"),
         is_new: true,
         flash_code: 0i64,
         flash_id: String.new(),
@@ -569,7 +572,7 @@ fn commit_order_tx(
         return (504u32, String.new(), 0i64, String.from("deadline_before_work"))
     }
 
-    let req_hash = hash_order_payload(sku, qty)
+    let req_hash = hash_order_payload(order_id, sku, qty)
     // 1. Check idempotency by order_id.
     let mut has_prior = false
     let mut prior_sku = 0i64
