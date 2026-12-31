@@ -1,6 +1,8 @@
 use super::*;
 use super::control_flow;
 
+mod liveness_dag;
+
 #[test]
 fn joins_propagate_new_loans_and_allocations_even_when_moves_are_stable() {
     let mut state = FlowState {
