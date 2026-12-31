@@ -93,7 +93,8 @@ impl MonoContext {
     }
 }
 
-pub(super) fn validate_cargo_features(features: &[&str]) -> Result<(), RustBindError> {
+/// Validates Cargo feature names against injection and duplicate entries.
+pub fn validate_cargo_features(features: &[&str]) -> Result<(), RustBindError> {
     let mut seen = BTreeSet::new();
     for feat in features {
         let valid_chars = !feat.is_empty()

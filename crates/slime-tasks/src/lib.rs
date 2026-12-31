@@ -9,6 +9,7 @@
 
 pub mod compose;
 pub mod containment;
+pub mod foreign_wake;
 pub mod frame;
 pub mod par_for;
 pub mod reference;
@@ -26,6 +27,7 @@ pub use containment::{
     run_isolated_task, CleanupCallback, CleanupTrapInfo, IsolatedHandle, IsolatedScope,
     IsolatedTaskCtx, LockPoisonInfo, TaskFailureError, TaskGuardState, TaskOutcome, TrapKind,
 };
+pub use foreign_wake::{foreign_wake_trampoline, ForeignWakeFn, ForeignWakeHook};
 pub use frame::{
     CancelEntry, CancelEvent, CancelFn, EventHook, FrameRef, ParkedWaitKind, RuntimeEvent,
     TaskError, TaskFrame, TaskId, TaskPoll, TaskPriority, TaskTrap, PARKED_FRAME_BUDGET_BYTES,

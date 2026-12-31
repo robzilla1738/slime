@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
+use crate::foreign_wake::ForeignWakeHook;
 use crate::frame::{
     EventHook, RuntimeEvent, TaskError, TaskFrame, TaskId, TaskPoll, TaskPriority, TaskTrap,
 };
@@ -718,6 +719,11 @@ impl TaskCtx {
         Arc::new(move |id| shared.enqueue_wake(id))
     }
 
+    /// Return a safe C-ABI wake hook mapping `rust_bind` async wakes onto this pool.
+    pub fn foreign_wake_hook(&self) -> ForeignWakeHook {
+        ForeignWakeHook::new(self.waker())
+    }
+
     /// Return the pool's wait-for graph for deadlock detection.
     pub fn wait_graph(&self) -> WaitGraph {
         self.shared.wait_graph.clone()
@@ -863,6 +869,11 @@ impl TaskPool {
     pub fn wake_callback(&self) -> WakeFn {
         let shared = Arc::clone(&self.shared);
         Arc::new(move |id| shared.enqueue_wake(id))
+    }
+
+    /// Return a safe C-ABI wake hook mapping `rust_bind` async wakes onto this pool.
+    pub fn foreign_wake_hook(&self) -> ForeignWakeHook {
+        ForeignWakeHook::new(self.wake_callback())
     }
 
     /// Schedule a task wake at an absolute monotonic deadline. Keep the guard

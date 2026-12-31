@@ -134,7 +134,7 @@ Commands:
                                                  Export OTLP/OpenMetrics/logs, profile 5 views, or verify isolation
   gpu cost <file|pkg> [--json]                   Estimate GPU pass costs, bottlenecks & savings
   bind <header.h> --out DIR [--name N] [--lib L] [--umbrella] [--json]
-    [--rust <crate|rustdoc.json> [--max-workers W] [--max-queue Q] [--allow-unsafe] [--no-default-features]]
+    [--rust <crate|rustdoc.json> [--max-workers W] [--max-queue Q] [--allow-unsafe] [--no-default-features] [--features LIST]]
                                                  Generate safe Slime FFI bindings from C11 header or Rust crate
   audit [<file|pkg>] [--trusted] [--json]        Audit `trusted` FFI packages, primitives, and replay fidelity
   add <source> [--path DIR] [--rev REV] [--registry DIR] [--pubkey HEX] [--cap C]... [--allow-trusted] [--json]
