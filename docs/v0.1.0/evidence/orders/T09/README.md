@@ -76,6 +76,18 @@ python3 -B bench/v008/agents/repair_loop.py repair --slime "$CARGO_TARGET_DIR/re
 - `trial_py_sha256`: `0492bfaa5507a6d324844296d7de72f2fe64dcbdae6612761a89d20a9db1cd1c`
 - `repair_loop_sha256`: recorded in `study_protocol.json` after the `next_step` cleanup edit.
 
+## Round 2 review fixes (returned by `helium-maple`)
+
+All 6 bugs and both non-blocking notes returned in review of `cd5f6d94` (PR #502) were fixed in `bench/v008/agents/repair_loop.py` (with regression controls added in `test_t09_study.py` and `repair_loop_sha256` updated in `study_protocol.json`):
+
+1. **Comment/string spoofing (`_strip_slime`):** strips `//` and nested `/* */` comments (and raw/quoted string & char literal bodies) before scanning `assert`, `pub fn`, `pub fn` signatures, and `uses { ... }`; strips comments before scanning `test "..."` names.
+2. **Fail-closed `oracle_sha256` (`grade_patch`, `check_tamper`):** rejects missing or malformed `oracle_sha256` with `missing_or_invalid_oracle_sha256` (`harmful_edit: true`); `self_test` computes and passes real SHA-256 digests for the 3 `first_use` kits.
+3. **Skipped/partial oracle runs (`grade_patch`):** counts expected `test "..."` blocks in the comment-stripped oracle and requires `skipped == 0`, `failed == 0`, and `executed >= expected_tests` (plus rejects empty oracles).
+4. **Path traversal guard (`grade_patch`):** requires `meta["id"]` to match `^[A-Za-z0-9_-]+$` and confirms `combined.resolve().parent == work.resolve()`.
+5. **`audit_family_results` strict validation:** rejects negative/bool/non-int `tokens`, `tool_calls`, and `elapsed_ms` (`ValueError`), refuses to pool distinct `provider` labels (`ValueError`), and treats `accepted && harmful_edit` as unaccepted + `false_accept` (blocking `raised_bar_95_and_fewer_tokens`).
+6. **Paired Rust baseline check (`audit_family_results`):** requires non-empty exact matching `task_id` multisets, valid non-negative int Rust `tokens`, and `accepted is True` on Rust baseline rows; updated `test_t09_study.py` fixture to include `task_id`, `provider`, and `accepted: True`.
+7. **Non-blocking hardening:** `verify_t09_manifest()` now rejects extra unlisted files under `repair_corpus/tasks/`, verifies `first_use/manifest.json` and `study_protocol.json` digests (and checks `approved=true` carries owner approval metadata), and `check_tamper` checks normalized `pub fn` parameter/return signatures for `required_pub_fns`.
+
 ## Applicable scorecard rows
 
 - **A01 (Correctness):** Zero false accepts across all 70 T09 decoy patches and 30 `v007/agent_bench` controls; `repair` fails closed on `inconclusive` recordings; anti-tamper rejects deleted tests, weakened asserts, missing exports, widened effects, and modified oracles.
