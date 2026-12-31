@@ -273,6 +273,7 @@ struct ScopeChild {
     wait_slot: Arc<TaskWaitSlot>,
     tid: AtomicU64,
     finished: AtomicBool,
+    trapped: AtomicBool,
 }
 
 struct ScopeInner {
@@ -281,8 +282,11 @@ struct ScopeInner {
     limit: Option<usize>,
     running_limit: Option<usize>,
     has_deadline: bool,
+    deadline_ns: Option<u64>,
     running_live: usize,
     live: usize,
+    completed: usize,
+    cancelled_count: usize,
     wait_gen: u64,
     waiters: Vec<TaskId>,
     joining: bool,

@@ -85,6 +85,8 @@ class X03DesktopInstallersTests(unittest.TestCase):
         self.assertEqual(notes_id, "dev-slime-notes")
         self.assertEqual(dispatch_id, "dev-slime-dispatch")
         self.assertNotEqual(notes_id, dispatch_id)
+        self.assertNotEqual(notes_id, di.sanitize_state_id("dev-slime-notes"))
+        self.assertNotEqual(notes_id, di.sanitize_state_id("dev.slime-notes"))
         long_a = f"dev.slime.{'a' * 40}.notes"
         long_b = f"dev.slime.{'a' * 40}.dispatch"
         sa, sb = di.sanitize_state_id(long_a), di.sanitize_state_id(long_b)
@@ -145,6 +147,36 @@ class X03DesktopInstallersTests(unittest.TestCase):
             res_mode = di.verify_deb(bad_mode, "dev.slime.notes", "notes", "0.1.0")
             self.assertFalse(res_mode["ok"])
             self.assertTrue(any("not executable" in e for e in res_mode["errors"]), res_mode)
+
+            # Reject .deb whose .desktop file omits SLIME_DESKTOP_APP_ID.
+            no_app_id = root / "no_app_id.deb"
+            ctrl_ok = b"Package: notes\nVersion: 0.1.0\nX-Slime-App-Id: dev.slime.notes\nArchitecture: amd64\n"
+            dt_no_id = b"[Desktop Entry]\nType=Application\nExec=env SLIME_DESKTOP_PROMPT=1 /usr/bin/notes\n"
+            no_app_id.write_bytes(
+                b"!<arch>\n"
+                + _ar_member("debian-binary", b"2.0\n")
+                + _ar_member("control.tar.gz", _tar_gz([("./control", ctrl_ok, 0o644)]))
+                + _ar_member("data.tar.gz", _tar_gz([
+                    ("./usr/bin/notes", b"#!/bin/sh\nexit 0\n", 0o755),
+                    ("./usr/lib/notes/libSDL3_ttf.so.0", b"ttf", 0o644),
+                    ("./usr/lib/notes/libharfbuzz.so.0", b"hb", 0o644),
+                    ("./usr/share/applications/dev.slime.notes.desktop", dt_no_id, 0o644),
+                    ("./usr/share/icons/hicolor/256x256/apps/notes.png", b"\x89PNG\r\n\x1a\n", 0o644),
+                    ("./usr/share/doc/notes/copyright", b"MIT\n", 0o644),
+                ]))
+            )
+            res_noid = di.verify_deb(no_app_id, "dev.slime.notes", "notes", "0.1.0")
+            self.assertFalse(res_noid["ok"])
+            self.assertTrue(any("SLIME_DESKTOP_APP_ID" in e for e in res_noid["errors"]), res_noid)
+
+            # System lib prefix parity accepts standard Linux system libs while still failing missing HarfBuzz.
+            self.assertEqual(
+                di.check_linux_dep_closure(
+                    {"libSDL3_ttf.so.0", "libharfbuzz.so.0"},
+                    {"notes": ["ld-musl-x86_64.so.1", "libresolv.so.2", "libXrender.so.1", "libsystemd.so.0"]},
+                ),
+                [],
+            )
 
     def test_upgrade_anti_downgrade_and_identity_guards(self) -> None:
         ok, msg = di.check_update_transition("dev.slime.notes", "0.1.0", "dev.slime.notes", "0.1.1")
@@ -325,6 +357,57 @@ class X03DesktopInstallersTests(unittest.TestCase):
                 "user_docs_intact",
             ):
                 self.assertTrue(res[key], (key, res))
+
+    def test_sanitize_state_id_and_verify_deb_exact_env(self) -> None:
+        base = di.sanitize_state_id("dev.slime.notes")
+        self.assertEqual(base, "dev-slime-notes")
+        for variant in (".dev.slime.notes", "dev..slime.notes", "dev.slime.notes.", "dev-slime.notes"):
+            s = di.sanitize_state_id(variant)
+            self.assertNotEqual(s, base, (variant, s))
+            self.assertRegex(s, r"^dev-slime-notes-[0-9a-f]{8}$")
+        self.assertEqual(di.sanitize_state_id("dev..slime.notes"), di.sanitize_state_id("dev..slime.notes"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            evil_deb = root / "evil.deb"
+            comment_deb = root / "comment.deb"
+            good_launcher_deb = root / "launcher.deb"
+            slug = "notes"
+            app_id = "dev.slime.notes"
+            ctrl = f"Package: {slug}\nVersion: 0.1.0\nX-Slime-App-Id: {app_id}\nArchitecture: amd64\n".encode("utf-8")
+            base_entries = [
+                (f"./usr/share/doc/{slug}/copyright", b"License\n", 0o644),
+                (f"./usr/share/icons/hicolor/256x256/apps/{slug}.png", b"\x89PNG", 0o644),
+            ]
+            for path, desktop_body, launcher_body, want_ok in [
+                (
+                    evil_deb,
+                    f"[Desktop Entry]\nExec=env SLIME_DESKTOP_PROMPT=1 SLIME_DESKTOP_APP_ID={base}-evil /usr/bin/{slug}\n",
+                    "#!/bin/sh\n",
+                    False,
+                ),
+                (
+                    comment_deb,
+                    f"[Desktop Entry]\nExec=env SLIME_DESKTOP_PROMPT=1 /usr/bin/{slug}\n# SLIME_DESKTOP_APP_ID={base}\n",
+                    f"#!/bin/sh\n# SLIME_DESKTOP_APP_ID={base}\n",
+                    False,
+                ),
+                (
+                    good_launcher_deb,
+                    f"[Desktop Entry]\nExec=env SLIME_DESKTOP_PROMPT=1 /usr/bin/{slug}\n",
+                    f'#!/bin/sh\nexport SLIME_DESKTOP_APP_ID="{base}"\n',
+                    True,
+                ),
+            ]:
+                entries = [
+                    (f"./usr/share/applications/{app_id}.desktop", desktop_body.encode("utf-8"), 0o644),
+                    (f"./usr/bin/{slug}", launcher_body.encode("utf-8"), 0o755),
+                    *base_entries,
+                ]
+                ar = b"!<arch>\n" + _ar_member("debian-binary", b"2.0\n") + _ar_member("control.tar.gz", _tar_gz([("./control", ctrl, 0o644)])) + _ar_member("data.tar.gz", _tar_gz(entries))
+                path.write_bytes(ar)
+                res = di.verify_deb(path, app_id, slug, "0.1.0")
+                self.assertEqual(res["ok"], want_ok, (path.name, res))
 
 
 if __name__ == "__main__":

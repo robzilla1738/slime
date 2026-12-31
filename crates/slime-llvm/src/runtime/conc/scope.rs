@@ -247,7 +247,16 @@ pub(super) fn emit_lock_scope_par(
             let _ = writeln!(out, "  call void @__slime_trap(i32 5)");
             let _ = writeln!(out, "  unreachable");
             let _ = writeln!(out, "ok:");
-            if !is_wasm {
+            if uses_wasm_sched {
+                let _ = writeln!(out, "  br i1 %p2, label %done, label %set_lim");
+                let _ = writeln!(out, "set_lim:");
+                let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
+                let _ = writeln!(out, "  %lim_p = getelementptr i8, ptr %s, i32 36");
+                let _ = writeln!(out, "  %lim32 = trunc i64 %p1 to i32");
+                let _ = writeln!(out, "  store i32 %lim32, ptr %lim_p, align 4");
+                let _ = writeln!(out, "  br label %done");
+                let _ = writeln!(out, "done:");
+            } else if !is_wasm {
                 if module_uses_task_deadlines(m) {
                     let _ = writeln!(out, "  %wrap = inttoptr i64 %p0 to ptr");
                     let _ = writeln!(out, "  %s = load ptr, ptr %wrap, align 8");
@@ -298,6 +307,7 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "fire_now:");
                 let _ = writeln!(out, "  store atomic i64 1, ptr %to_p release, align 8");
                 let _ = writeln!(out, "  %raw_s = load ptr, ptr %wrap, align 8");
+                let _ = writeln!(out, "  call void @slime_task_scope_set_dl(ptr %raw_s, i64 %p1, i1 true)");
                 let _ = writeln!(out, "  call void @slime_task_scope_cancel_all(ptr %raw_s)");
                 let _ = writeln!(out, "  br label %done");
                 let _ = writeln!(out, "arm:");
@@ -313,6 +323,8 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "  store ptr %ws, ptr %ws_p, align 8");
                 let _ = writeln!(out, "  %wc_p = getelementptr i8, ptr %wrap, i64 24");
                 let _ = writeln!(out, "  store ptr %wctx, ptr %wc_p, align 8");
+                let _ = writeln!(out, "  %raw_s_arm = load ptr, ptr %wrap, align 8");
+                let _ = writeln!(out, "  call void @slime_task_scope_set_dl(ptr %raw_s_arm, i64 %p1, i1 false)");
                 let _ = writeln!(out, "  %tid = call i64 @slime_task_scope_spawn_fiber(ptr %ws, i32 0, ptr @__slime_tlabel, ptr @__slime_scope_dl_watch, ptr %wctx)");
                 let _ = writeln!(out, "  %sp_ok = icmp ne i64 %tid, 0");
                 let _ = writeln!(out, "  br i1 %sp_ok, label %done, label %sp_fail");
@@ -347,6 +359,36 @@ pub(super) fn emit_lock_scope_par(
                 }
             }
             let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::TaskScopeStat => {
+            let _ = writeln!(out, "  %bad_f = icmp uge i64 %p1, 8");
+            let _ = writeln!(out, "  br i1 %bad_f, label %trap_bad, label %read");
+            let _ = writeln!(out, "trap_bad:");
+            let _ = writeln!(out, "  call void @__slime_trap(i32 5)");
+            let _ = writeln!(out, "  unreachable");
+            let _ = writeln!(out, "read:");
+            if uses_wasm_sched {
+                let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
+                let _ = writeln!(out, "  %v = call i64 @__slime_ws_scope_stat(ptr %s, i64 %p1)");
+                let _ = writeln!(out, "  ret i64 %v");
+            } else if is_wasm {
+                let _ = writeln!(out, "  ret i64 0");
+            } else if module_uses_task_deadlines(m) {
+                let _ = writeln!(out, "  %h = inttoptr i64 %p0 to ptr");
+                let _ = writeln!(out, "  %is_z = icmp eq ptr %h, null");
+                let _ = writeln!(out, "  br i1 %is_z, label %call_stat, label %unwrap");
+                let _ = writeln!(out, "unwrap:");
+                let _ = writeln!(out, "  %raw = load ptr, ptr %h, align 8");
+                let _ = writeln!(out, "  br label %call_stat");
+                let _ = writeln!(out, "call_stat:");
+                let _ = writeln!(out, "  %s = phi ptr [ null, %read ], [ %raw, %unwrap ]");
+                let _ = writeln!(out, "  %v = call i64 @slime_task_scope_stat(ptr %s, i64 %p1)");
+                let _ = writeln!(out, "  ret i64 %v");
+            } else {
+                let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
+                let _ = writeln!(out, "  %v = call i64 @slime_task_scope_stat(ptr %s, i64 %p1)");
+                let _ = writeln!(out, "  ret i64 %v");
+            }
         }
         MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
             if let Some(plan) = wasm_coro {
