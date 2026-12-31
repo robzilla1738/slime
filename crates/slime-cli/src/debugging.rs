@@ -100,7 +100,18 @@ pub fn split_symbols(
     path: &Path,
     artifacts: &mut Vec<String>,
 ) -> Result<u64, String> {
-    let sidecar = if cfg!(target_os = "macos") {
+    let sidecar = if cfg!(target_os = "windows") || is_pe_coff(path) {
+        // PE/COFF executables emit a sibling `.pdb` sidecar when linked with `/DEBUG`.
+        // Check before host-OS branches because neither macOS dsymutil nor ELF objcopy applies.
+        let symbols = path.with_extension("pdb");
+        if !symbols.is_file() {
+            return Err(format!(
+                "missing {}. On Windows PE/COFF use --debug with a linked CodeView/PDB executable",
+                symbols.display()
+            ));
+        }
+        symbols
+    } else if cfg!(target_os = "macos") {
         // Clang invokes dsymutil while its temporary object files still exist.
         let symbols = PathBuf::from(format!("{}.dSYM", path.display()));
         if !symbols.is_dir() {
@@ -112,17 +123,6 @@ pub fn split_symbols(
         relocate_bundle(&symbols, output)
             .map_err(|e| format!("cannot relocate {}: {e}", symbols.display()))?;
         run(Command::new("/usr/bin/strip").arg("-S").arg(path))?;
-        symbols
-    } else if cfg!(target_os = "windows") || is_pe_coff(path) {
-        // PE/COFF executables emit a sibling `.pdb` sidecar when linked with `/DEBUG`.
-        // ELF `llvm-objcopy --only-keep-debug` / `--add-gnu-debuglink` does not apply.
-        let symbols = path.with_extension("pdb");
-        if !symbols.is_file() {
-            return Err(format!(
-                "missing {}. On Windows PE/COFF use --debug with a linked CodeView/PDB executable",
-                symbols.display()
-            ));
-        }
         symbols
     } else {
         let symbols = PathBuf::from(format!("{}.debug", path.display()));
@@ -737,6 +737,7 @@ mod tests {
         assert!(err.contains("app.pdb"), "unexpected error: {err}");
         assert!(artifacts.is_empty(), "must not record fake artifact: {artifacts:?}");
         assert!(!output.path().join("app.exe.debug").exists());
+        assert!(!output.path().join("app.exe.dSYM").exists());
         assert_eq!(fs::read(&exe).expect("read exe"), pe_bytes);
 
         let pdb = output.path().join("app.pdb");
