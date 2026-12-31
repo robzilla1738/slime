@@ -52,6 +52,7 @@ test("timed suites run alone with their failures still counted", () => {
     const suites = [
       "r09_task_graphs", "ordinary", "w05_world_sim", "b04_test_cache", "b04_dev_engine",
       "c05_closure_regressions", "c05_closure_rev_adversarial", "x07_audio_hosts_e2e",
+      "ticket13_context_builtins",
     ];
     const items = suites.map((name) => {
       const args = name === "ordinary" ? 3 : 1;
@@ -73,7 +74,7 @@ exit ${name === "w05_world_sim" ? 101 : 0}
     assert.equal(res.status, 1);
     for (const { name } of items) assert.equal(res.stdout.split(`completed ${name}`).length, 2, res.stdout);
     assert.match(res.stderr, /FAILED \(101, .*\): w05_world_sim/);
-    assert.match(res.stdout, /7\/8 binaries ok, 1 failed/);
+    assert.match(res.stdout, /8\/9 binaries ok, 1 failed/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -88,6 +89,7 @@ test("parallel Cargo test runner partitions disjointly, preserves libtest output
       "slime_wasm",
       "s06_powercut_million",
       "ticket04_differential_fuzz",
+      "ticket13_context_builtins",
       "alpha_test",
       "beta_test",
       "gamma_test",
@@ -102,6 +104,8 @@ test("parallel Cargo test runner partitions disjointly, preserves libtest output
     });
     const manifest = path.join(dir, "bins.json");
     fs.writeFileSync(manifest, JSON.stringify(items));
+    const reverse = path.join(dir, "reverse.json");
+    fs.writeFileSync(reverse, JSON.stringify([...items].reverse()));
 
     const seen = new Set();
     for (const shard of ["1/2", "2/2"]) {
@@ -109,10 +113,18 @@ test("parallel Cargo test runner partitions disjointly, preserves libtest output
         encoding: "utf8",
       });
       assert.equal(res.status, 0, res.stderr);
+      const assigned = new Set();
       for (const m of res.stdout.matchAll(/^test (\S+)_ok \.\.\. ok$/gm)) {
         assert.ok(!seen.has(m[1]), `duplicate test across shards: ${m[1]}`);
         seen.add(m[1]);
+        assigned.add(m[1]);
       }
+      const replay = spawnSync(pythonBin, ["-B", runner, "--manifest-json", reverse, "--shard", shard, "--jobs", "1"], {
+        encoding: "utf8",
+      });
+      assert.equal(replay.status, 0, replay.stderr);
+      const repeated = [...replay.stdout.matchAll(/^test (\S+)_ok \.\.\. ok$/gm)].map(m => m[1]);
+      assert.deepEqual(repeated.sort(), [...assigned].sort(), "shard assignment depends on discovery order or job count");
       assert.ok(res.stdout.includes("slime_wasm_ok") !== res.stdout.includes("editor_identity_ok"));
     }
     assert.equal(seen.size, names.length, `expected all ${names.length} tests, got ${seen.size}`);
