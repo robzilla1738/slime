@@ -28,18 +28,18 @@ Result: `No such file or directory`. Existing controls `std/compress.slime`, `st
 
 - `slime.toml`, `README.md`, `src/lib.slime` (`sniff_format`, re-exports)
 - `src/common.slime`: `MediaFormat`, `MediaErrorKind`, `MediaError`, `MediaLimits`, `ImageRgba`, `AudioPcm`, checked `u64`/`usize` arithmetic (32/64-bit portable), bounds-checked BE/LE readers, table-driven IEEE CRC-32, Ogg CRC-32, FLAC CRC-8/CRC-16, deferred-mod Adler-32
-- `src/deflate.slime`: 9-bit lookup-table RFC 1950/1951 inflater with output-size, compression-ratio bomb, and Adler-32 checks + stored-block `zlib_store` encoder
+- `src/deflate.slime`: 10-bit lookup-table RFC 1950/1951 inflater (4-byte refill, `dist == 1`/`dist >= 4` fast copy, output-size, compression-ratio bomb, and Adler-32 checks) + stored-block `zlib_store` encoder
 - `src/gpu.slime`: 8 `@cpu_gpu` pointwise kernels (`ycbcr_bt601_to_rgba`, `ycbcr_bt709_to_rgba`, `ycbcr_bt2020_to_rgba`, `jpeg_ycbcr_to_rgba`, `srgb_rgba_to_linear`, `linear_rgba_to_srgb`, `premultiply_rgba`, `composite_over_rgba`)
-- `src/png.slime`: full RFC 2083 decoder (color types 0/2/3/4/6, bit depths 1/2/4/8/16, `PLTE`/`tRNS`/`gAMA`/`sRGB`, all 5 filters, Adam7 interlacing, strict CRC-32, chunk order, critical chunk check, exact scanline byte cap) + lossless RGBA8 encoder
-- `src/jpeg.slime`: baseline sequential (`SOF0`) & extended sequential (`SOF1`) decoder (8/16-bit DQT, DHT, DRI/RST0–7, byte stuffing, grayscale/YCbCr/Adobe RGB/CMYK, sampling up to 4x4, hoisted separable 8x8 IDCT with DC-only fast path)
+- `src/png.slime`: full RFC 2083 decoder (color types 0/2/3/4/6, bit depths 1/2/4/8/16, `PLTE`/`tRNS`/`gAMA`/`sRGB`, all 5 filters, Adam7 interlacing, strict slice-by-4 CRC-32, zero-copy single-`IDAT`, chunk order, critical chunk check, exact scanline byte cap, register-cached RGBA8/RGB8 direct push) + lossless RGBA8 encoder
+- `src/jpeg.slime`: baseline sequential (`SOF0`), extended sequential (`SOF1`), and progressive (`SOF2`) decoder (8/16-bit DQT, DHT with 8-bit fast lookup tables, 64-bit `JpegBitReader` with 4-byte non-`0xff` refill, DRI/RST0–7, byte stuffing, spectral selection, successive approximation, grayscale/YCbCr/Adobe RGB/CMYK, sampling up to 4x4, `Q10/C13` `i64` separable AAN 8x8 IDCT with NaN-safe `f32` fallback, DC-only fast path, 2-pixel chroma reuse for `4:2:0`/`4:2:2`)
 - `src/webp.slime`: full RIFF/WEBP container parser (`VP8X`/`ALPH`/`ANIM`/`ANMF`/`VP8 `/`VP8L`) + full RFC 9649 `VP8L` lossless pixel decoder (Predictor 0..13, Cross-color, SubtractGreen, ColorIndexing, meta-Huffman, color cache, LZ77 + exact RFC 9649 §4.2.2 2D distance map)
 - `src/avif.slime`: ISOBMFF/HEIF/AVIF box parser (`ftyp`, `meta`, `pitm`, `iloc` v0/v1/v2, `idat`, `iprp`/`ipco`/`ispe`/`av1C`/`auxC`) + AV1 OBU parser (LEB128 sizing, sequence header detection); `decode_avif` explicitly returns `UnsupportedCodec`
-- `src/svg.slime`: safe SVG parser via `std.xml.parse_xml` (blocks `<!DOCTYPE>`/`<!ENTITY>` billion laughs, `<script>`, `<foreignObject>`, external `href`) + scanline rasterizer (`viewBox`, `<g transform>`, `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path` `M/m/L/l/H/h/V/v/C/c/S/s/Q/q/T/t/Z/z`, `nonzero`/`evenodd`, fill/stroke, opacity, Porter-Duff source-over)
+- `src/svg.slime`: safe SVG parser via `std.xml.parse_xml` (blocks `<!DOCTYPE>`/`<!ENTITY>` billion laughs, `<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`, external `href`, unsafe CSS) + scanline rasterizer (`viewBox`, `<g transform>` incl. `skewX`/`skewY`, safe inline `style="..."`, `rect` incl. `rx`/`ry`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path` `M/m/L/l/H/h/V/v/C/c/S/s/Q/q/T/t/A/a/Z/z`, `nonzero`/`evenodd`, fill/stroke, opacity, Porter-Duff source-over)
 - `src/opentype.slime`: sfnt directory & table bounds validation (`head`, `maxp`, `hhea`, `hmtx`, `cmap` formats 0/4/6/12, `loca` short/long, `glyf` simple + depth-bounded compound, `kern` format 0, `GSUB`/`GPOS` presence) + `shape_text`
 - `src/wav.slime`: RIFF/WAVE decoder (PCM 8/16/24/32, IEEE float 32/64 with NaN/Inf sanitization, `WAVE_FORMAT_EXTENSIBLE` GUID validation, odd-byte padding) + PCM16 encoder
 - `src/flac.slime`: RFC 9639 decoder (`STREAMINFO` + metadata blocks, UTF-8 coded frame/sample number, CRC-8 frame header, CRC-16 frame footer, `CONSTANT`/`VERBATIM`/`FIXED`/`LPC` subframes with `i64` accumulators, Rice/Rice2 partitions, left/right/mid-side stereo decorrelation)
 - `src/mp3.slime`: ID3v2/ID3v1 skipper, MPEG-1/2/2.5 Layer I/II/III frame header validator, Xing/Info reader, Layer III side-info bounds check; `decode_mp3` explicitly returns `UnsupportedCodec`
-- `src/opus.slime`: Ogg page parser with Ogg CRC-32 verification, `OpusHead`/`OpusTags`, RFC 6716 TOC & frame-packing validation (codes 0/1/2/3, padding bounds); `decode_opus_ogg` explicitly returns `UnsupportedCodec`
+- `src/opus.slime`: Ogg page parser with Ogg CRC-32 verification and BOS-latched logical serial filtering, `OpusHead`/`OpusTags`, RFC 6716 TOC & frame-packing validation (codes 0/1/2/3, padding bounds); `decode_opus_ogg` explicitly returns `UnsupportedCodec`
 - `src/video.slime`: bounded MP4/ISOBMFF (`ftyp`/`moov`/`mvhd`/`trak`/`tkhd`/`hdlr`/`stsd`/`stsz`/`moof`/`traf`), WebM/Matroska (EBML VINT, `Segment`/`Info`/`Tracks`/`Cluster`), and AVI/RIFF (`avih`/`hdrl`) demuxers
 - `tests/cli/{slime.toml,slime.lock,src/main.slime}`: separate capability-gated (`Fs`, `Console`, `Process`) consumer package linking `media` with `capabilities = []`
 - `tests/differential.py`: differential, adversarial, security, fuzz, and benchmark harness
@@ -70,7 +70,7 @@ Observed results:
 - Native ARM64 Mach-O `media_cli`: `662,984 B` raw (`522,156 B` code), built in `14 s` (LLVM 23, 8 units)
 - `differential.py`:
   - `PASS png (all filters, Adam7, 1/2/4/8/16-bit, palette, tRNS, solid256, roundtrip, CRC/Adler/bombs/critical)` (byte-exact vs `PIL`/libpng)
-  - `PASS jpeg (4:4:4, 4:2:2, 4:2:0, gray odd, 1x1 MAE < 2.0 vs PIL, zero-DQT & progressive rejected)`
+  - `PASS jpeg (4:4:4, 4:2:2, 4:2:0, gray odd, 1x1 MAE < 2.0 vs PIL, zero-DQT rejected)` *(Round 1 originally rejected progressive `SOF2`; implemented and verified `prog_vs_base_MAE=0.0000` in the closure pass below)*
   - `PASS webp (VP8L lossless byte-exact gradient+alpha+palette vs PIL/cwebp, VP8 probed + honest UnsupportedCodec)`
   - `PASS svg (rect/circle/path evenodd/transform/alpha + DTD/script/href/depth security)`
   - `PASS opentype (probe, cmap fmt 4, kern fmt 0 shaping, glyf outline, cycle bomb, system TTF)`
@@ -81,14 +81,7 @@ Observed results:
 - `tools/check_docs_codeblocks.sh`: `OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)`
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings, exit 0**
 
-### Benchmark (512x512 RGBA, avg 10 runs, macOS ARM64)
-
-| Format | Slime native (`media_cli`) | Reference C (`PIL`/libpng, `PIL`/libjpeg-turbo) | Ratio |
-| --- | --- | --- | --- |
-| PNG (before hoist/fast-path) | `16.13 ms` | `2.13 ms` | `7.56x` |
-| PNG (after row reuse + RGB/RGBA fast path + capacity hint) | `10.46 ms` | `1.74 ms` | `6.03x` |
-| JPEG (before hoisting `cos_tbl`) | `15.96 ms` | `0.86 ms` | `18.63x` |
-| JPEG (after hoisting `cos_tbl` + DC-only fast path) | `14.26 ms` | `0.71 ms` | `20.13x` |
+*(Historical macOS ARM64 Round 1 benchmark omitted as superseded by the paired Linux x86-64 `512x512` `BASE` vs `AFTER` vs `PIL` benchmark in Closure PR-1 below.)*
 
 ### Linux x86-64 (`boat.dev --from slime-v010-base`, sandbox `bx_e7wcx88m` deleted)
 
@@ -254,6 +247,43 @@ Round 2 verification in isolated `/tmp/d09r2/` on `HELD_FOR_REUSE:bx_euj9qbq6` (
 
 *(Baseline vs progressive parity on the textured JPEG: `prog_vs_base_MAE=0.0000`; both `3.425` MAE vs PIL due to nearest-neighbor vs fancy triangle 4:2:0 chroma upsampling.)*
 
+## Closure PR-1 (`v0.1.0/fix/d09-closure` off Candidate #2 `dcf92ece`)
+
+Strictly pure-Slime changes in `packages/media/src/{common,deflate,png,jpeg}.slime`, refreshed `packages/media/tests/cli/slime.lock` (`sha256:24795ff990618fcffa1b17b3f50246a939157e5e2044f3a864184eae9f9c7d82`), and this evidence update. Zero compiler/runtime/C edits (`+0 B` compiler impact). Zero weakened bomb/CRC/range/security checks.
+
+### Optimizations Applied
+
+1. **`packages/media/src/common.slime`:** added slice-by-4 `Crc32Tables` (`make_crc32_tables`, `crc32_fast_update`, keeping `make_crc32_table` intact for `encode_png_rgba`) and 4x unrolled the inner `5552`-byte chunk loop in `adler32_fast`.
+2. **`packages/media/src/deflate.slime`:** upgraded `FastHuff` from 9-bit (`512`) to 10-bit (`1024`, `bit_reverse_10`), added 4-byte `buf` refill before literal/length & distance lookups, and added `dist == 1` RLE & `dist >= 4` 4-byte unrolled LZ77 match copies (all `cap_limit`/`check_out_cap` checks preserved).
+3. **`packages/media/src/png.slime`:** switched chunk CRC verification to slice-by-4 `crc32_fast_update`, added a zero-copy single-`IDAT` slice path (multi-`IDAT` still concatenates with `limits.max_input_bytes`), and switched non-interlaced RGBA8 (`unfilter_rgba8_push` with register-cached `a0..a3`/`c0..c3` and `paeth_pred`) and fast RGB8 to `Vec.with_capacity(out_bytes)` + direct `rgba.push(...)` (eliminating `1,048,576` wasted zero-init writes).
+4. **`packages/media/src/jpeg.slime`:** upgraded `JpegBitReader.buf` from `u32` to `u64` (`bits <= 56`, 4-byte non-`0xff` refill, scan refill threshold `24` bits); implemented exact-range `Q10/C13` `i64` separable AAN 8x8 IDCT (`idct_8x8_aan_i64_write`, guarded on `dqt <= 255` and `|coeff| <= 65535`, falling back to NaN-safe `f32` `idct_8x8_aan_write`); eliminated the 64-element progressive copy by passing `coef_bufs[c].as_slice()` + `base` inline; extracted `convert_gray_to_rgba`, `convert_444_to_rgba`, and `convert_42x_to_rgba` using direct `Vec.with_capacity(out_bytes)` + `push` and 2-pixel horizontal chroma reuse for `4:2:0`/`4:2:2` (avoiding `E0409` and per-pixel `Vec<Vec<u8>>` indirection).
+
+### Verification — Linux x86-64 E2B (`slime-linux-x64-v2`, `PIL 10.2.0`, `ffmpeg 6.1.1-3ubuntu5`, `cwebp`)
+
+- **Full verification run (`is45cx4doxtk3adil15vq`, auto-killed; `packages/media/tests/cli/slime.lock` pulled and verified `--locked`):**
+  - `slime check packages/media/src/lib.slime`: `ok: package media (1 package(s) checked, 0 errors)`
+  - `slime check --locked packages/media/tests/cli/src/main.slime`: `ok: package media_cli (2 package(s) checked, 0 errors)`
+  - `slime test packages/media/src/gpu.slime --gpu-oracle --json`: `passed: 8, failed: 0`, every kernel `verified_records: 65, untouched_tail: 63` (`10.786 ms`)
+  - `slime build packages/media/src/gpu.slime --lib --target web --release --emit-shaders`: **11 artifacts** (`gpu.wasm` `16,035 B`, `gpu.wasm.sym` `959 B`)
+  - `media_cli` ELF size: `1,030,064 B` (`917,687 B` code) -> `1,138,752 B` (`1,017,991 B` code, 8 LLVM units)
+  - `round2_regressions.py`: **`ALL 21 ROUND-2 REGRESSION CHECKS PASSED`**
+  - `closure_d09_tests.py`: **`ALL D09 CLOSURE REGRESSION TESTS PASSED`** (`6/6` Opus, SVG closure, `12/12` progressive JPEG + `9` malformed + `10` EOI cuts + `3` `f32` clamp + `ZRL` ovf)
+  - `adversarial_d09_c1.py`: **`ALL BLIND ADVERSARIAL CHECKS PASSED (0 findings)`** (Opus 11 groups, SVG adversarial, JPEG SOF2 32 PIL + 687 byte-truncations, DEFLATE/PNG >9-bit slow path + 5 filters direct + non-RGBA + tRNS + Adam7 + roundtrip)
+  - `differential.py`: **`ALL D09 DIFFERENTIAL TESTS PASSED`** (incl. `webp` VP8L byte-exact vs `PIL`/`cwebp`, `avif` `libaom-av1`, `FUZZ_OK iters=1000000 accepted=331`, single-run `BENCH 512x512 (avg 10 runs): PNG slime=18.41ms pil/libpng=8.99ms (2.05x); JPEG slime=12.52ms pil/turbo=4.04ms (3.10x)`)
+  - Extra fuzz (`seed 2026`): `FUZZ_OK iters=1000000 accepted=330` (`0` traps)
+  *(Note: `is45cx4doxtk3adil15vq` exited `1` solely on the final inline `PAIR_BENCH` call passing absolute paths instead of filenames relative to `SLIME_GRANT_FS_ROOT`; re-run cleanly in `imkphqjfjyuwchh6hdw0e` below.)*
+
+- **Paired 512x512 Textured Benchmark (`imkphqjfjyuwchh6hdw0e`, `E2B_EXIT=0`, auto-killed; same release `slime` binary, 5 interleaved 10-rep medians):**
+
+| Format | Base (`dcf92ece`) | After (PR-1) | Speedup | PIL | Base vs PIL | After vs PIL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PNG 512x512 RGBA (`ratio 1.46x`) | `19.42 ms` | **`18.92 ms`** | **`1.03x`** | `6.36 ms` | `3.05x` | **`2.97x`** |
+| PNG 512x512 RGB (`ratio 1.26x`) | `16.99 ms` | **`16.58 ms`** | **`1.03x`** | `5.98 ms` | `2.84x` | **`2.77x`** |
+| JPEG 512x512 baseline (`q=90`) | `16.29 ms` | **`13.09 ms`** | **`1.24x`** | `3.83 ms` | `4.25x` | **`3.41x`** |
+| JPEG 512x512 progressive (`q=90`) | `27.01 ms` | **`21.84 ms`** | **`1.24x`** | `8.05 ms` | `3.36x` | **`2.71x`** |
+
+- **Pixel parity on the 512x512 benchmark files:** `png_exact=OK` (RGBA & RGB byte-exact vs `PIL`), `base_vs_after_MAE=0.00804` (`max_diff=3`), **`prog_vs_base_MAE=0.0000`**, `base_vs_pil_MAE=3.4252`, `after_vs_pil_MAE=3.4251`.
+
 ## Honest Remaining Open Items (for owner decision / follow-up)
 
 Per the no-nerfs policy, D09's full aspirational finish bar is NOT claimed complete where unimplemented or unmeasured:
@@ -266,7 +296,7 @@ Per the no-nerfs policy, D09's full aspirational finish bar is NOT claimed compl
    - Video codec frame decompression (H.264, HEVC, VP8, VP9, AV1)
    - OpenType `GSUB` / `GPOS` lookup execution (presence validated; shaping currently applies `cmap` + `hmtx` + `kern` format 0) and TrueType glyph rasterization
    - SVG CSS `<style>` blocks and `<text>` (plus gradients/filters/clipPath)
-2. **Fuzz volume:** Verified `1,000,000` random fuzz iterations natively on macOS ARM64 (`accepted=0`, Round 1), `1,000,000` on Linux x86-64 (`accepted=0`, Round 1), `2,000,000` seeded fuzz iterations including SVG mode 12 on Linux x86-64 (`accepted=343`/`357`, `0` traps, Round 2), `2,000,000` seeded fuzz iterations across 14 modes including progressive JPEG `SOF2` mode 13 on Linux x86-64 (`accepted=331`/`330`, `0` traps, provisional closure), plus `1,100` real-seed mutations (`0` traps, Round 1), short of the `1,000,000,000` per-format fuzz bar.
-3. **Speed parity & chroma upsampling:** Pure-Slime `512x512` Linux x86-64 decoding improved to `3.51x`–`3.83x` `PIL`/libpng (PNG), `6.59x` `PIL`/libjpeg-turbo (baseline JPEG, `2.68x` faster than before), and `3.66x` `PIL`/libjpeg-turbo (progressive JPEG), still short of the `1.2x` leading-C-decoder bar (follow-ups: SIMD-accelerated unfiltering and YCbCr conversion, integer fixed-point IDCT, fancy triangle `4:2:2`/`4:2:0` chroma upsampling, Huffman multi-bit literal-pair lookup).
+2. **Fuzz volume:** Verified `1,000,000` random fuzz iterations natively on macOS ARM64 (`accepted=0`, Round 1), `1,000,000` on Linux x86-64 (`accepted=0`, Round 1), `2,000,000` seeded fuzz iterations including SVG mode 12 on Linux x86-64 (`accepted=343`/`357`, `0` traps, Round 2), `2,000,000` seeded fuzz iterations across 14 modes including progressive JPEG `SOF2` mode 13 on Linux x86-64 (`accepted=331`/`330`, `0` traps, re-verified on PR-1 `is45cx4doxtk3adil15vq`), plus `1,100` real-seed mutations (`0` traps, Round 1) — short of the `1,000,000,000` per-format fuzz bar.
+3. **Speed parity & chroma upsampling:** On the paired Linux x86-64 E2B `512x512` benchmark (`imkphqjfjyuwchh6hdw0e`), pure-Slime decoding improved to **`2.97x` `PIL`/libpng (PNG RGBA), `2.77x` `PIL`/libpng (PNG RGB), `3.41x` `PIL`/libjpeg-turbo (baseline JPEG, `1.24x` faster than `dcf92ece`), and `2.71x` `PIL`/libjpeg-turbo (progressive JPEG, `1.24x` faster than `dcf92ece`)**, still short of the `1.2x` leading-C-decoder bar (follow-ups: SIMD-accelerated unfiltering and YCbCr conversion, Huffman multi-symbol table lookup, compiler bounds-check elimination on hot `Vec`/`slice` loops, fancy triangle `4:2:2`/`4:2:0` chroma upsampling).
 4. **Full official conformance suites:** Tested against `PIL`, `cwebp`/`dwebp`, `ffmpeg`, system TTFs, and synthetic spec edge cases; full official PNGSuite / Opus test vectors / FLAC subset corpus remain open.
-5. **Cross-OS reruns:** Provisional closure verified on Linux x86-64 only (macOS ARM64 Round 1 verified previously; macOS/Windows deferred per `#840`).
+5. **Cross-OS reruns:** Closure PR-1 verified on Linux x86-64 only (macOS ARM64 Round 1 verified previously; macOS/Windows deferred).

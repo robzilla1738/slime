@@ -7,7 +7,7 @@ use super.common.{
     MediaError, MediaLimits, ImageRgba, media_err,
     checked_add_usize, checked_mul_u64, validate_image_rgba_bytes,
     read_u16_be, read_u32_be, push_u32_be, alloc_zeroed_bytes,
-    make_crc32_table, crc32_table_update,
+    make_crc32_table, crc32_table_update, make_crc32_tables, crc32_fast_update,
 }
 use super.deflate.{inflate_zlib_limited, zlib_store}
 
@@ -177,25 +177,40 @@ fn unfilter_row(filter: u8, row: [u8], prev: [u8], bpp: usize, mut dst: Vec<u8>,
     Err(media_err(.InvalidData, offset, 202u32))
 }
 
-fn unfilter_rgba8_direct(filter: u8, raw: [u8], raw_off: usize, mut rgba: Vec<u8>, dst_off: usize, has_prev: bool, rb: usize) -> Result<(), MediaError> {
+fn paeth_pred(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+fn unfilter_rgba8_push(filter: u8, raw: [u8], raw_off: usize, mut rgba: Vec<u8>, has_prev: bool, rb: usize) -> Result<(), MediaError> {
     if filter == 0u8 {
         let mut i = 0usize
         while i < rb {
-            rgba[dst_off + i] = raw[raw_off + i]
-            i += 1usize
+            rgba.push(raw[raw_off + i])
+            rgba.push(raw[raw_off + i + 1usize])
+            rgba.push(raw[raw_off + i + 2usize])
+            rgba.push(raw[raw_off + i + 3usize])
+            i += 4usize
         }
         return Ok(())
     }
     if filter == 1u8 {
-        let head = if 4usize < rb { 4usize } else { rb }
-        let mut i = 0usize
-        while i < head {
-            rgba[dst_off + i] = raw[raw_off + i]
-            i += 1usize
-        }
+        let mut a0 = raw[raw_off].to_u32()
+        let mut a1 = raw[raw_off + 1usize].to_u32()
+        let mut a2 = raw[raw_off + 2usize].to_u32()
+        let mut a3 = raw[raw_off + 3usize].to_u32()
+        rgba.push(a0.to_u8()); rgba.push(a1.to_u8()); rgba.push(a2.to_u8()); rgba.push(a3.to_u8())
+        let mut i = 4usize
         while i < rb {
-            rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + rgba[dst_off + i - 4usize].to_u32()) & 0xffu32).to_u8()
-            i += 1usize
+            a0 = (raw[raw_off + i].to_u32() + a0) & 0xffu32
+            a1 = (raw[raw_off + i + 1usize].to_u32() + a1) & 0xffu32
+            a2 = (raw[raw_off + i + 2usize].to_u32() + a2) & 0xffu32
+            a3 = (raw[raw_off + i + 3usize].to_u32() + a3) & 0xffu32
+            rgba.push(a0.to_u8()); rgba.push(a1.to_u8()); rgba.push(a2.to_u8()); rgba.push(a3.to_u8())
+            i += 4usize
         }
         return Ok(())
     }
@@ -203,77 +218,104 @@ fn unfilter_rgba8_direct(filter: u8, raw: [u8], raw_off: usize, mut rgba: Vec<u8
         if !has_prev {
             let mut i = 0usize
             while i < rb {
-                rgba[dst_off + i] = raw[raw_off + i]
-                i += 1usize
+                rgba.push(raw[raw_off + i])
+                rgba.push(raw[raw_off + i + 1usize])
+                rgba.push(raw[raw_off + i + 2usize])
+                rgba.push(raw[raw_off + i + 3usize])
+                i += 4usize
             }
         } else {
-            let prev_off = dst_off - rb
+            let prev_off = rgba.len() - rb
             let mut i = 0usize
             while i < rb {
-                rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + rgba[prev_off + i].to_u32()) & 0xffu32).to_u8()
-                i += 1usize
+                rgba.push(((raw[raw_off + i].to_u32() + rgba[prev_off + i].to_u32()) & 0xffu32).to_u8())
+                rgba.push(((raw[raw_off + i + 1usize].to_u32() + rgba[prev_off + i + 1usize].to_u32()) & 0xffu32).to_u8())
+                rgba.push(((raw[raw_off + i + 2usize].to_u32() + rgba[prev_off + i + 2usize].to_u32()) & 0xffu32).to_u8())
+                rgba.push(((raw[raw_off + i + 3usize].to_u32() + rgba[prev_off + i + 3usize].to_u32()) & 0xffu32).to_u8())
+                i += 4usize
             }
         }
         return Ok(())
     }
     if filter == 3u8 {
-        let head = if 4usize < rb { 4usize } else { rb }
         if !has_prev {
-            let mut i = 0usize
-            while i < head {
-                rgba[dst_off + i] = raw[raw_off + i]
-                i += 1usize
-            }
+            let mut a0 = raw[raw_off].to_u32()
+            let mut a1 = raw[raw_off + 1usize].to_u32()
+            let mut a2 = raw[raw_off + 2usize].to_u32()
+            let mut a3 = raw[raw_off + 3usize].to_u32()
+            rgba.push(a0.to_u8()); rgba.push(a1.to_u8()); rgba.push(a2.to_u8()); rgba.push(a3.to_u8())
+            let mut i = 4usize
             while i < rb {
-                rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + (rgba[dst_off + i - 4usize].to_u32() >> 1u32)) & 0xffu32).to_u8()
-                i += 1usize
+                a0 = (raw[raw_off + i].to_u32() + (a0 >> 1u32)) & 0xffu32
+                a1 = (raw[raw_off + i + 1usize].to_u32() + (a1 >> 1u32)) & 0xffu32
+                a2 = (raw[raw_off + i + 2usize].to_u32() + (a2 >> 1u32)) & 0xffu32
+                a3 = (raw[raw_off + i + 3usize].to_u32() + (a3 >> 1u32)) & 0xffu32
+                rgba.push(a0.to_u8()); rgba.push(a1.to_u8()); rgba.push(a2.to_u8()); rgba.push(a3.to_u8())
+                i += 4usize
             }
         } else {
-            let prev_off = dst_off - rb
-            let mut i = 0usize
-            while i < head {
-                rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + (rgba[prev_off + i].to_u32() >> 1u32)) & 0xffu32).to_u8()
-                i += 1usize
-            }
+            let prev_off = rgba.len() - rb
+            let mut a0 = (raw[raw_off].to_u32() + (rgba[prev_off].to_u32() >> 1u32)) & 0xffu32
+            let mut a1 = (raw[raw_off + 1usize].to_u32() + (rgba[prev_off + 1usize].to_u32() >> 1u32)) & 0xffu32
+            let mut a2 = (raw[raw_off + 2usize].to_u32() + (rgba[prev_off + 2usize].to_u32() >> 1u32)) & 0xffu32
+            let mut a3 = (raw[raw_off + 3usize].to_u32() + (rgba[prev_off + 3usize].to_u32() >> 1u32)) & 0xffu32
+            rgba.push(a0.to_u8()); rgba.push(a1.to_u8()); rgba.push(a2.to_u8()); rgba.push(a3.to_u8())
+            let mut i = 4usize
             while i < rb {
-                let a = rgba[dst_off + i - 4usize].to_u32()
-                let b = rgba[prev_off + i].to_u32()
-                rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + ((a + b) >> 1u32)) & 0xffu32).to_u8()
-                i += 1usize
+                let b0 = rgba[prev_off + i].to_u32()
+                let b1 = rgba[prev_off + i + 1usize].to_u32()
+                let b2 = rgba[prev_off + i + 2usize].to_u32()
+                let b3 = rgba[prev_off + i + 3usize].to_u32()
+                a0 = (raw[raw_off + i].to_u32() + ((a0 + b0) >> 1u32)) & 0xffu32
+                a1 = (raw[raw_off + i + 1usize].to_u32() + ((a1 + b1) >> 1u32)) & 0xffu32
+                a2 = (raw[raw_off + i + 2usize].to_u32() + ((a2 + b2) >> 1u32)) & 0xffu32
+                a3 = (raw[raw_off + i + 3usize].to_u32() + ((a3 + b3) >> 1u32)) & 0xffu32
+                rgba.push(a0.to_u8()); rgba.push(a1.to_u8()); rgba.push(a2.to_u8()); rgba.push(a3.to_u8())
+                i += 4usize
             }
         }
         return Ok(())
     }
     if filter == 4u8 {
-        let head = if 4usize < rb { 4usize } else { rb }
         if !has_prev {
-            let mut i = 0usize
-            while i < head {
-                rgba[dst_off + i] = raw[raw_off + i]
-                i += 1usize
-            }
+            let mut a0 = raw[raw_off].to_u32()
+            let mut a1 = raw[raw_off + 1usize].to_u32()
+            let mut a2 = raw[raw_off + 2usize].to_u32()
+            let mut a3 = raw[raw_off + 3usize].to_u32()
+            rgba.push(a0.to_u8()); rgba.push(a1.to_u8()); rgba.push(a2.to_u8()); rgba.push(a3.to_u8())
+            let mut i = 4usize
             while i < rb {
-                rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + rgba[dst_off + i - 4usize].to_u32()) & 0xffu32).to_u8()
-                i += 1usize
+                a0 = (raw[raw_off + i].to_u32() + a0) & 0xffu32
+                a1 = (raw[raw_off + i + 1usize].to_u32() + a1) & 0xffu32
+                a2 = (raw[raw_off + i + 2usize].to_u32() + a2) & 0xffu32
+                a3 = (raw[raw_off + i + 3usize].to_u32() + a3) & 0xffu32
+                rgba.push(a0.to_u8()); rgba.push(a1.to_u8()); rgba.push(a2.to_u8()); rgba.push(a3.to_u8())
+                i += 4usize
             }
         } else {
-            let prev_off = dst_off - rb
-            let mut i = 0usize
-            while i < head {
-                rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + rgba[prev_off + i].to_u32()) & 0xffu32).to_u8()
-                i += 1usize
-            }
+            let prev_off = rgba.len() - rb
+            let mut c0 = rgba[prev_off].to_i32()
+            let mut c1 = rgba[prev_off + 1usize].to_i32()
+            let mut c2 = rgba[prev_off + 2usize].to_i32()
+            let mut c3 = rgba[prev_off + 3usize].to_i32()
+            let mut a0 = (raw[raw_off].to_i32() + c0) & 0xffi32
+            let mut a1 = (raw[raw_off + 1usize].to_i32() + c1) & 0xffi32
+            let mut a2 = (raw[raw_off + 2usize].to_i32() + c2) & 0xffi32
+            let mut a3 = (raw[raw_off + 3usize].to_i32() + c3) & 0xffi32
+            rgba.push(a0.to_u8()); rgba.push(a1.to_u8()); rgba.push(a2.to_u8()); rgba.push(a3.to_u8())
+            let mut i = 4usize
             while i < rb {
-                let a = rgba[dst_off + i - 4usize].to_i32()
-                let b = rgba[prev_off + i].to_i32()
-                let c = rgba[prev_off + i - 4usize].to_i32()
-                let p = a + b - c
-                let pa = if p >= a { p - a } else { a - p }
-                let pb = if p >= b { p - b } else { b - p }
-                let pc = if p >= c { p - c } else { c - p }
-                let pr = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
-                rgba[dst_off + i] = ((raw[raw_off + i].to_i32() + pr) & 0xffi32).to_u8()
-                i += 1usize
+                let b0 = rgba[prev_off + i].to_i32()
+                let b1 = rgba[prev_off + i + 1usize].to_i32()
+                let b2 = rgba[prev_off + i + 2usize].to_i32()
+                let b3 = rgba[prev_off + i + 3usize].to_i32()
+                a0 = (raw[raw_off + i].to_i32() + paeth_pred(a0, b0, c0)) & 0xffi32
+                a1 = (raw[raw_off + i + 1usize].to_i32() + paeth_pred(a1, b1, c1)) & 0xffi32
+                a2 = (raw[raw_off + i + 2usize].to_i32() + paeth_pred(a2, b2, c2)) & 0xffi32
+                a3 = (raw[raw_off + i + 3usize].to_i32() + paeth_pred(a3, b3, c3)) & 0xffi32
+                rgba.push(a0.to_u8()); rgba.push(a1.to_u8()); rgba.push(a2.to_u8()); rgba.push(a3.to_u8())
+                c0 = b0; c1 = b1; c2 = b2; c3 = b3
+                i += 4usize
             }
         }
         return Ok(())
@@ -464,7 +506,7 @@ fn chunk_is_type(data: [u8], pos: usize, a: u8, b: u8, c: u8, d: u8) -> bool {
     data[pos] == a && data[pos + 1usize] == b && data[pos + 2usize] == c && data[pos + 3usize] == d
 }
 
-fn parse_png_chunks(data: [u8], limits: MediaLimits) -> Result<(PngInfo, Vec<u8>, Vec<u8>, Vec<u8>), MediaError> {
+fn parse_png_chunks(data: [u8], limits: MediaLimits) -> Result<(PngInfo, Vec<u8>, Vec<u8>, Vec<u8>, usize, usize, usize), MediaError> {
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 210u32))
     }
@@ -474,7 +516,7 @@ fn parse_png_chunks(data: [u8], limits: MediaLimits) -> Result<(PngInfo, Vec<u8>
     if !is_png_signature(data) {
         return Err(media_err(.InvalidMagic, 0usize, 212u32))
     }
-    let crc_tbl = make_crc32_table()
+    let crc_tbl = make_crc32_tables()
     let mut pos = 8usize
     let mut chunks = 0usize
     let mut saw_ihdr = false
@@ -501,6 +543,10 @@ fn parse_png_chunks(data: [u8], limits: MediaLimits) -> Result<(PngInfo, Vec<u8>
     let mut plte: Vec<u8> = Vec.new()
     let mut trns: Vec<u8> = Vec.new()
     let mut idat: Vec<u8> = Vec.new()
+    let mut idat_count = 0usize
+    let mut idat_start = 0usize
+    let mut idat_end = 0usize
+    let mut idat_total = 0usize
     while pos < data.len() {
         chunks += 1usize
         if chunks > limits.max_chunks {
@@ -520,7 +566,7 @@ fn parse_png_chunks(data: [u8], limits: MediaLimits) -> Result<(PngInfo, Vec<u8>
         }
         let crc_off = payload_off + length
         let want_crc = read_u32_be(data, crc_off)?
-        let got_crc = crc32_table_update(crc_tbl, 0u32, data[type_off..crc_off])
+        let got_crc = crc32_fast_update(crc_tbl, 0u32, data[type_off..crc_off])
         if got_crc != want_crc {
             return Err(media_err(.InvalidChecksum, crc_off, 217u32))
         }
@@ -615,13 +661,27 @@ fn parse_png_chunks(data: [u8], limits: MediaLimits) -> Result<(PngInfo, Vec<u8>
                 return Err(media_err(.InvalidHeader, type_off, 231u32))
             }
             saw_idat = true
-            if checked_add_usize(idat.len(), length, payload_off)? > limits.max_input_bytes {
+            idat_total = checked_add_usize(idat_total, length, payload_off)?
+            if idat_total > limits.max_input_bytes {
                 return Err(media_err(.LimitExceeded, payload_off, 232u32))
             }
-            let mut k = 0usize
-            while k < length {
-                idat.push(payload[k])
-                k += 1usize
+            idat_count += 1usize
+            if idat_count == 1usize {
+                idat_start = payload_off
+                idat_end = crc_off
+            } else {
+                if idat_count == 2usize {
+                    let mut k0 = idat_start
+                    while k0 < idat_end {
+                        idat.push(data[k0])
+                        k0 += 1usize
+                    }
+                }
+                let mut k = 0usize
+                while k < length {
+                    idat.push(payload[k])
+                    k += 1usize
+                }
             }
         } else if is_iend {
             if length != 0usize || !saw_idat {
@@ -647,18 +707,18 @@ fn parse_png_chunks(data: [u8], limits: MediaLimits) -> Result<(PngInfo, Vec<u8>
     if !saw_ihdr || !saw_iend || !saw_idat {
         return Err(media_err(.Truncated, pos, 236u32))
     }
-    Ok((info, plte, trns, idat))
+    Ok((info, plte, trns, idat, idat_count, idat_start, idat_end))
 }
 
 /// Probes PNG header and validates every chunk CRC and ordering rule without decoding pixels.
 pub fn probe_png(data: [u8], limits: MediaLimits) -> Result<PngInfo, MediaError> {
-    let (info, _plte, _trns, _idat) = parse_png_chunks(data, limits)?
+    let (info, _plte, _trns, _idat, _ic, _is, _ie) = parse_png_chunks(data, limits)?
     Ok(info)
 }
 
 /// Decodes a PNG image into straight RGBA8 pixels with strict memory & bomb limits.
 pub fn decode_png(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
-    let (info, plte, trns, idat) = parse_png_chunks(data, limits)?
+    let (info, plte, trns, idat, idat_count, idat_start, idat_end) = parse_png_chunks(data, limits)?
     let out_bytes = validate_image_rgba_bytes(info.width, info.height, limits, 8usize)?
     let raw_expected = expected_raw_bytes(info, 8usize)?
     let raw_cap = if raw_expected > limits.max_output_bytes.to_u64() {
@@ -670,13 +730,16 @@ pub fn decode_png(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaErr
     if raw_expected > limits.max_output_bytes.to_u64() {
         return Err(media_err(.DecompressionBomb, 8usize, 240u32))
     }
-    let raw = inflate_zlib_limited(idat.as_slice(), raw_cap, limits.max_compression_ratio)?
+    let idat_sl = if idat_count == 1usize { data[idat_start..idat_end] } else { idat.as_slice() }
+    let raw = inflate_zlib_limited(idat_sl, raw_cap, limits.max_compression_ratio)?
     if raw.len().to_u64() != raw_expected {
         return Err(media_err(.InvalidData, 8usize, 241u32))
     }
     let bpp_bits = channel_count(info.color_type) * info.bit_depth.to_u64()
     let f_bpp = filter_bpp_bytes(bpp_bits)
-    let mut rgba = alloc_zeroed_bytes(out_bytes)
+    let fast_rgba8 = info.interlace == 0u8 && info.color_type == 6u8 && info.bit_depth == 8u8
+    let fast_rgb8 = info.interlace == 0u8 && info.color_type == 2u8 && info.bit_depth == 8u8 && trns.len() == 0usize
+    let mut rgba = if fast_rgba8 || fast_rgb8 { Vec.with_capacity(out_bytes) } else { alloc_zeroed_bytes(out_bytes) }
     let w = info.width.to_usize()
     let h = info.height.to_usize()
     if info.interlace == 0u8 {
@@ -684,34 +747,32 @@ pub fn decode_png(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaErr
         let raw_sl = raw.as_slice()
         let mut off = 0usize
         let mut y = 0usize
-        if info.color_type == 6u8 && info.bit_depth == 8u8 {
+        if fast_rgba8 {
             while y < h {
-                unfilter_rgba8_direct(raw_sl[off], raw_sl, off + 1usize, mut rgba, y * rb, y > 0usize, rb)?
+                unfilter_rgba8_push(raw_sl[off], raw_sl, off + 1usize, mut rgba, y > 0usize, rb)?
                 off += 1usize + rb
                 y += 1usize
             }
         } else {
             let mut prev = alloc_zeroed_bytes(0usize)
             let mut cur = alloc_zeroed_bytes(rb)
-            let fast_rgb8 = info.color_type == 2u8 && info.bit_depth == 8u8 && trns.len() == 0usize
             while y < h {
                 let filter = raw_sl[off]
                 unfilter_row(filter, raw_sl[(off + 1usize)..(off + 1usize + rb)], prev.as_slice(), f_bpp, mut cur, 0usize, off)?
                 off += 1usize + rb
-                let row_base = y * w * 4usize
                 if fast_rgb8 {
                     let mut x = 0usize
                     let mut si = 0usize
                     while x < w {
-                        let di = row_base + x * 4usize
-                        rgba[di] = cur[si]
-                        rgba[di + 1usize] = cur[si + 1usize]
-                        rgba[di + 2usize] = cur[si + 2usize]
-                        rgba[di + 3usize] = 255u8
+                        rgba.push(cur[si])
+                        rgba.push(cur[si + 1usize])
+                        rgba.push(cur[si + 2usize])
+                        rgba.push(255u8)
                         si += 3usize
                         x += 1usize
                     }
                 } else {
+                    let row_base = y * w * 4usize
                     let mut x = 0usize
                     while x < w {
                         write_pixel_rgba(cur.as_slice(), x, row_base + x * 4usize, info, plte.as_slice(), trns.as_slice(), mut rgba, off)?
