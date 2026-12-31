@@ -138,7 +138,7 @@ python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 git diff --check
 ```
 
-- `web_compute` (Round 2): **3 passed, 1 pre-existing base failure** (`chrome_result_handles_launch_failures`, `reject_non_web_compute`, `explicit_simd_runs_vector_body_and_scalar_tail` PASS; all 445 lines of `web_workers.mjs` PASS in `5.58s`; `web_compute.mjs:200` fails identically on base `03bd65e1` because `Input` and `Output` both emit as `%struct.S1` in `maps.ll:173`).
+- `web_compute` (Round 2): **3 passed, 1 pre-existing base failure** (`chrome_result_handles_launch_failures`, `reject_non_web_compute`, `explicit_simd_runs_vector_body_and_scalar_tail` PASS; all 445 lines of `web_workers.mjs` PASS in `5.58s`; `web_compute.mjs:200` failed on base `03bd65e1` because `Input` and `Output` both emitted as `%struct.S1` — **subsequently fixed by `80c6c390` `share_generic_bodies_for_hir` and verified `4/4 PASS` below**).
 - `web_semantics` (Round 2): **9 passed, 0 failed** (re-run below).
 - `cargo clippy --locked --workspace --all-targets -- -D warnings` (zero Rust files touched): **exit 0** (0 crate warnings).
 - `bash tools/check_docs_codeblocks.sh`: **OK: verified 94 slime code blocks** (`check=11, run=46, compile_fail=37, ignore=0, legacy_spec_fragments=0`).
@@ -150,7 +150,20 @@ git diff --check
 - **Open (`--open` on accept):**
   - `hardware: an iPhone or a Mac for Safari` (`safaridriver -p 44449` refused connections because Safari Remote Automation is disabled on this host and system settings must not be modified; Playwright WebKit IPC module and `tsc` are not installed here).
 - **Disclosed pre-existing issues (outside G04 writes):**
-  - `crates/slime-cli/tests/web_compute.rs` (`compute_loader_is_opt_in_and_preserves_library_exports`) fails at `web_compute.mjs:200` because `struct Input { x: f32 }` and `struct Output { x: f32 }` both emit as `%struct.S1` on `origin/v0.1.0/integration` (`maps.ll:173`).
+  - `crates/slime-cli/tests/web_compute.rs` (`compute_loader_is_opt_in_and_preserves_library_exports`) — **CLOSED** (fixed by `80c6c390`, verified `4/4 PASS` on `dcf92ece` below).
   - Firefox Nightly 162 headless reports `navigator.gpu` present (`caps.webgpu: true`) but `requestAdapter()` returns `null` (`available: false`).
   - `runtime/slime-rt-web/test_mesh.mjs` and `test_gltf.mjs` depend on the optional external npm package `webgpu`.
+  - Full TypeScript type-checking of `slime_*.d.mts` requires `tsc` (absent locally and on E2B; export parity & delimiter balance verified by `test_g04_dts_and_safari.mjs`).
   - Downstream scorecard gates referenced by `G04.md` (`A10`, `A11`, `A12`, `A13`, `A14`, `A15`, `A19`) belong to their respective downstream orders (`Y02`/`X06`/`G07`).
+
+## Agent-Addressable Closure Follow-Up (off `dcf92ece`)
+
+- **Branch:** `v0.1.0/fix/g04-closure` (zero Rust/C changes).
+- **Changes:**
+  1. `runtime/slime-rt-web/slime_host.d.mts`: added missing `TrapReport` interface and `formatTrapReport` declaration matching `slime_host.mjs:206-265` (was the sole export mismatch across all 7 `slime_*.d.mts` modules).
+  2. `runtime/slime-rt-web/test_g04_browsers.mjs`: added opt-in W3C WebDriver Safari support (`--safari`, `--safaridriver <path>`, `--safaridriver-url <url>`, exported `runSafariWebDriverSession`) driving isolated + non-isolated HTTP runs with guaranteed `DELETE /session/:id` and driver teardown, plus an actionable error hint when Remote Automation is disabled. (Safari `file://` automation remains manual on physical Mac/iPhone hardware.)
+  3. `runtime/slime-rt-web/test_g04_dts_and_safari.mjs`: zero-dependency check verifying balanced delimiters and 1:1 runtime export parity across all 7 `slime_*.d.mts` files plus 3 mock W3C WebDriver lifecycle tests (happy path, disabled Remote Automation error, session deletion on timeout).
+- **Verified (zero Mac Cargo / `boat.dev`):**
+  - **Local macOS (`node v26.15.1`):** `test_g04_dts_and_safari.mjs` **PASS** (`7/7` `.d.mts`, `3/3` WebDriver mock); `test_g04_proof.mjs` **23/23 PASS**; `self_test.mjs` **PASS**.
+  - **E2B `slime-linux-x64-v2` (`ij8oz96n8nm7ief1hjazn`, `E2B_EXIT=0`, auto-killed):** `test_g04_dts_and_safari.mjs` **PASS**; `self_test.mjs` **PASS**; `test_app_bundle.mjs` **PASS** (`--release 72072 B / 20583 B gz` vs `--dev 84925 B`); `cargo test --locked -p slime-cli --test web_compute` **4/4 PASS** (confirming `80c6c390` resolved the `Input`/`Output` `%struct.S1` collision); `web_semantics` **9/9 PASS**. *(On E2B `node v22.24.0`, `test_g04_proof.mjs` ran `19/23` on `ig1rju0tbxc6ozc23qux0` with the 4 failures solely because Node 22 lacks WebAssembly JSPI, and `tsc` is absent on both macOS and E2B.)*
+- **Still external / unrun:** physical Mac/iPhone Safari execution (`safaridriver` requires user-enabled Remote Automation), `tsc` type-checking, and optional `webgpu` npm tests (`test_mesh.mjs`, `test_gltf.mjs`).

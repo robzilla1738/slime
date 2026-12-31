@@ -14,7 +14,7 @@
  * rejection, WebGPU detection/execution, and Firefox Nightly headless when present.
  *
  * Usage:
- *   node runtime/slime-rt-web/test_g04_browsers.mjs [--chrome <path>] [--firefox <path>] [--json]
+ *   node runtime/slime-rt-web/test_g04_browsers.mjs [--chrome <path>] [--firefox <path>] [--safari] [--safaridriver <path>] [--safaridriver-url <url>] [--json]
  */
 
 import assert from "node:assert/strict";
@@ -460,6 +460,113 @@ try {
   }
 }
 
+async function waitForWebDriver(baseUrl, proc, getStderr, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (proc && proc.exitCode !== null) {
+      throw new Error(`safaridriver exited early (${proc.exitCode})\n${getStderr()}`);
+    }
+    try {
+      const res = await fetch(`${baseUrl}/status`, { signal: AbortSignal.timeout(500) });
+      if (res.ok) return;
+    } catch {
+      // Retry until safaridriver starts listening.
+    }
+    await delay(100);
+  }
+  throw new Error(`safaridriver did not respond at ${baseUrl}/status within ${timeoutMs}ms\n${getStderr()}`);
+}
+
+async function freeLocalPort() {
+  const probe = createServer();
+  await new Promise((r, reject) => {
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", r);
+  });
+  const port = probe.address().port;
+  await new Promise((r) => probe.close(r));
+  return port;
+}
+
+/**
+ * Drives a single W3C WebDriver session (Safari by default) against `url` and
+ * races `resultPromise`, guaranteeing session deletion and spawned-driver teardown.
+ */
+export async function runSafariWebDriverSession(
+  url,
+  resultPromise,
+  {
+    executable = existsSync("/usr/bin/safaridriver") ? "/usr/bin/safaridriver" : "safaridriver",
+    driverUrl = null,
+    capabilities = { browserName: "safari" },
+    timeoutMs = 45000,
+    statusTimeoutMs = 5000,
+  } = {}
+) {
+  let proc = null;
+  let sessionId = null;
+  let timer = null;
+  let stderr = Buffer.alloc(0);
+  const getStderr = () => stderr.toString("utf8");
+  const baseUrl = (driverUrl ?? `http://127.0.0.1:${await freeLocalPort()}`).replace(/\/+$/, "");
+  try {
+    if (!driverUrl) {
+      const parsed = new URL(baseUrl);
+      proc = spawn(executable, ["--port", parsed.port], { stdio: ["ignore", "ignore", "pipe"] });
+      proc.stderr.on("data", (c) => { stderr = Buffer.concat([stderr, c]).subarray(-4096); });
+      proc.once("error", () => {});
+    }
+    await waitForWebDriver(baseUrl, proc, getStderr, statusTimeoutMs);
+    const created = await fetch(`${baseUrl}/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ capabilities: { alwaysMatch: capabilities } }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const createdBody = await created.json().catch(() => ({}));
+    sessionId = createdBody?.value?.sessionId ?? createdBody?.sessionId ?? null;
+    if (!created.ok || !sessionId) {
+      const msg = createdBody?.value?.message ?? created.statusText ?? "session creation failed";
+      const hint = /remote automation|allow remote|not enabled/i.test(msg)
+        ? " (enable once via Safari -> Settings -> Developer -> Allow Remote Automation or `sudo safaridriver --enable`)"
+        : "";
+      throw new Error(`Safari WebDriver session failed (${created.status}): ${msg}${hint}`);
+    }
+    const sessionPath = `${baseUrl}/session/${encodeURIComponent(sessionId)}`;
+    const nav = await fetch(`${sessionPath}/url`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!nav.ok) {
+      const navBody = await nav.json().catch(() => ({}));
+      throw new Error(`Safari WebDriver navigation failed (${nav.status}): ${navBody?.value?.message ?? nav.statusText}`);
+    }
+    const failure = new Promise((_, reject) => {
+      if (proc) {
+        proc.once("exit", (code, sig) => reject(new Error(`safaridriver exited before result (${sig ?? code})\n${getStderr()}`)));
+      }
+      timer = setTimeout(() => reject(new Error(`Safari WebDriver timed out after ${timeoutMs}ms\n${getStderr()}`)), timeoutMs);
+    });
+    return await Promise.race([resultPromise, failure]);
+  } finally {
+    clearTimeout(timer);
+    if (sessionId) {
+      await fetch(`${baseUrl}/session/${encodeURIComponent(sessionId)}`, {
+        method: "DELETE",
+        signal: AbortSignal.timeout(3000),
+      }).catch(() => {});
+    }
+    if (proc) {
+      const closed = new Promise((r) => proc.once("close", r));
+      proc.stderr?.destroy();
+      proc.kill();
+      await Promise.race([closed, delay(1000)]);
+    }
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const opt = (flag, fallback) => {
@@ -476,6 +583,9 @@ async function main() {
     "/Applications/Firefox.app/Contents/MacOS/firefox",
     "/usr/bin/firefox",
   ].find((p) => p && existsSync(p)));
+  const runSafari = args.includes("--safari") || args.includes("--safaridriver") || args.includes("--safaridriver-url");
+  const safaridriver = opt("--safaridriver", existsSync("/usr/bin/safaridriver") ? "/usr/bin/safaridriver" : "safaridriver");
+  const safaridriverUrl = opt("--safaridriver-url", null);
 
   const summary = { browsers: {} };
   if (chrome) {
@@ -507,10 +617,23 @@ async function main() {
       ], promise),
     });
   }
+  if (runSafari) {
+    const safariOpts = { executable: safaridriver, driverUrl: safaridriverUrl };
+    summary.browsers.safariIsolated = await runWithServer({
+      isolated: true,
+      launchFn: (url, _tmp, promise) => runSafariWebDriverSession(url, promise, safariOpts),
+    });
+    summary.browsers.safariNonIsolated = await runWithServer({
+      isolated: false,
+      launchFn: (url, _tmp, promise) => runSafariWebDriverSession(url, promise, safariOpts),
+    });
+  }
   console.log(JSON.stringify(summary, null, 2));
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
