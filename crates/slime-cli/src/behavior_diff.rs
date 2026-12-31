@@ -282,6 +282,11 @@ fn load(path: &str, target: TargetKind, context: &mut consumers::Context) -> Res
             .map_err(render)?;
         slime_lower::verify_mir(&mut mir).map_err(render)?;
         if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu) {
+            slime_lower::check_gpu_mir_for_target(
+                &mir,
+                slime_mir::GpuTargetProfile::portable_emulated_64(),
+            )
+            .map_err(render)?;
             context.gpu = Some(slime_lower::lower_to_gpu(&name, &hir, &check).map_err(render)?);
         }
         context.files.add_file("input.slime", text.clone());
