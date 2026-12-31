@@ -653,6 +653,27 @@
     "tools/traceability"
    ]
   },
+  "X05": {
+   "agent": "vmfix",
+   "branch": "v0.1.0/work/X05-build-a-real-asset-and-game-pipeline",
+   "commit": "004bccba5d912ceaa748f7870d723a2462892893",
+   "evidence": "docs/v0.1.0/evidence/orders/X05/README.md",
+   "returned": "004bccba accepted an inward closed tetrahedron masked by the positive volume of another disconnected shell. Validate each shell independently and test rollback.",
+   "since": "2026-12-31T19:07:17Z",
+   "submitted": "2026-12-31T19:18:45Z",
+   "until": "2027-01-01T07:21:30Z",
+   "writes": [
+    "apps/apex_vela",
+    "apps/slime_importer",
+    "bench/asset_3d",
+    "bench/asset_3d/cable/src/main.slime",
+    "bench/asset_3d/harbor",
+    "bench/asset_3d/hinged_box/src/main.slime",
+    "packages/asset_3d",
+    "packages/geom_3d",
+    "packages/scene_3d"
+   ]
+  },
   "Y03": {
    "agent": "codex-root",
    "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
@@ -1166,25 +1187,6 @@
     "docs/v0.1.0/evidence/orders/P10",
     "packages/bootstrap_tools",
     "tools/bootstrap"
-   ]
-  },
-  "X05": {
-   "agent": "vmfix",
-   "branch": "v0.1.0/work/X05-build-a-real-asset-and-game-pipeline",
-   "commit": "004bccba5d912ceaa748f7870d723a2462892893",
-   "evidence": "docs/v0.1.0/evidence/orders/X05/README.md",
-   "since": "2026-12-31T19:07:17Z",
-   "submitted": "2026-12-31T19:18:45Z",
-   "writes": [
-    "apps/apex_vela",
-    "apps/slime_importer",
-    "bench/asset_3d",
-    "bench/asset_3d/cable/src/main.slime",
-    "bench/asset_3d/harbor",
-    "bench/asset_3d/hinged_box/src/main.slime",
-    "packages/asset_3d",
-    "packages/geom_3d",
-    "packages/scene_3d"
    ]
   }
  }
