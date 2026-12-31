@@ -22,7 +22,7 @@ Tree `a07e39bc675dce284c1e0eef349074dcde1f9fb0` adds #400 (`96d50479`) to the #3
 | `ag02_tuple` | 3 | 5 | 3 | 3 | 1.000× | Pass |
 | `ag03_array_swap` | 6 | 5 | 3 | 3 | 0.500× | Pass |
 
-All five checkpointed misses in the [earlier 50-case table](#whole-call-vm-steps-through-390) also remain. The remaining five misses are the scalar math cases above. Compare integer counts before rounding.
+All five checkpointed misses in the [earlier 50-case table](#whole-call-vm-steps-through-390) also remain. Four scalar math cases in the table above miss the ceiling. The fifth scalar miss, `b06_atan2`, stayed at 2 primal steps and 14 reverse steps (7.000×) through all three builds. Compare integer counts before rounding.
 
 ### Elapsed ratios through #401
 
