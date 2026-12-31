@@ -1064,3 +1064,307 @@ fn fs(v: vec4) -> vec4 { vec4(0.2, 0.7, 1.0, v.w) }
         unfused.frames[&NodeId(3)].pixels
     );
 }
+
+#[test]
+fn r2_regressions_scatter_trap_node_ext_input_and_shard_overflow() {
+    let src = r#"
+fn div_k(x: i32) -> i32 { 100 / x }
+fn add_one_k(x: i32) -> i32 { x.wrapping_add(1) }
+"#;
+    let (hir, check) = compile_source(src).expect("check");
+    let mut mir = lower_to_mir("r2_reg", &hir, &check).expect("mir");
+    let f_div = find_fn(&mir, "div_k");
+    let f_add = find_fn(&mir, "add_one_k");
+
+    // 1. Scatter with KeepLast + Wrapping + empty allowed_traps still traps OutOfBounds, so
+    //    Map(div_k) -> Scatter must enable trap deferral and report (NodeId(0), 3, DivideByZero).
+    {
+        let n = 4u64;
+        let sh = BufferShape::Dense1D(n);
+        let mut g = ComputeGraph::new("scatter_defer");
+        let b_x = make_buf(&mut g, "x", Type::I32, sh.clone(), BufferLifetime::Input);
+        let b_idx = make_buf(&mut g, "idx", Type::I32, sh.clone(), BufferLifetime::Input);
+        let b_mid = make_buf(&mut g, "mid", Type::I32, sh.clone(), BufferLifetime::Transient);
+        let b_out = make_buf(
+            &mut g,
+            "out",
+            Type::I32,
+            BufferShape::Dense1D(2),
+            BufferLifetime::Output,
+        );
+        g.mark_input(b_x);
+        g.mark_input(b_idx);
+        g.mark_output(b_out);
+        let mut n0 = make_node(
+            "map_div",
+            0,
+            GraphOp::Map {
+                kernel: f_div,
+                input: b_x,
+                uniforms: Vec::new(),
+            },
+            vec![EdgeAccess::read(b_x, sp(1, 2))],
+            vec![EdgeAccess::write(b_mid, sp(2, 3))],
+            sh.clone(),
+            OrderingPolicy::Elementwise,
+        );
+        n0.numeric = wrap_numeric();
+        n0.traps = TrapPolicy {
+            mode: TrapMode::PropagateExact,
+            allowed_traps: vec![TrapCode::DivideByZero],
+        };
+        let mut n1 = make_node(
+            "scatter_keep_last",
+            0,
+            GraphOp::Scatter {
+                values: b_mid,
+                indices: b_idx,
+                target_len: 2,
+                conflict: ScatterConflict::KeepLast,
+                identity: None,
+            },
+            vec![
+                EdgeAccess::read(b_mid, sp(3, 4)),
+                EdgeAccess::read(b_idx, sp(4, 5)),
+            ],
+            vec![EdgeAccess::write(b_out, sp(5, 6))],
+            BufferShape::Dense1D(2),
+            OrderingPolicy::Deterministic,
+        );
+        n1.numeric = wrap_numeric();
+        n1.traps = TrapPolicy {
+            mode: TrapMode::PropagateExact,
+            allowed_traps: vec![TrapCode::DivideByZero],
+        };
+        g.add_node(n0);
+        g.add_node(n1);
+        let plan = plan_execution(&g, &mir, &ExecutionLimits::default(), &PlanOptions::default())
+            .expect("plan");
+        assert_eq!(plan.stages.len(), 1);
+        assert!(plan.stages[0].requires_trap_deferral);
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert(
+            b_x,
+            GraphBufferData {
+                shape: sh.clone(),
+                values: vec![Value::I32(1), Value::I32(2), Value::I32(3), Value::I32(0)],
+            },
+        );
+        inputs.insert(
+            b_idx,
+            GraphBufferData {
+                shape: sh,
+                values: vec![Value::I32(99), Value::I32(0), Value::I32(1), Value::I32(0)],
+            },
+        );
+        let unfused = execute_compute_graph(&g, &mir, inputs.clone(), &[DeviceCapabilities::scalar()])
+            .expect_err("unfused trap");
+        let fused = execute_planned_graph(&g, &mir, &plan, inputs).expect_err("fused trap");
+        match (unfused, fused) {
+            (
+                GraphExecError::Trap {
+                    node: un,
+                    element: ue,
+                    code: uc,
+                    ..
+                },
+                GraphExecError::Trap {
+                    node: fn_,
+                    element: fe,
+                    code: fc,
+                    ..
+                },
+            ) => {
+                assert_eq!((fn_, fe, fc), (un, ue, uc));
+                assert_eq!((fn_, fe, fc), (NodeId(0), 3, TrapCode::DivideByZero));
+            }
+            other => panic!("unexpected errors: {other:?}"),
+        }
+    }
+
+    // 2. Single trapping member inside a fused MIR elementwise stage attributes traps to NodeId(0).
+    {
+        let sh = BufferShape::Dense1D(2);
+        let mut g = ComputeGraph::new("single_trap_fused");
+        let b_x = make_buf(&mut g, "x", Type::I32, sh.clone(), BufferLifetime::Input);
+        let b_mid = make_buf(&mut g, "mid", Type::I32, sh.clone(), BufferLifetime::Transient);
+        let b_out = make_buf(&mut g, "out", Type::I32, sh.clone(), BufferLifetime::Output);
+        g.mark_input(b_x);
+        g.mark_output(b_out);
+        let mut n0 = make_node(
+            "map_div",
+            0,
+            GraphOp::Map {
+                kernel: f_div,
+                input: b_x,
+                uniforms: Vec::new(),
+            },
+            vec![EdgeAccess::read(b_x, sp(1, 2))],
+            vec![EdgeAccess::write(b_mid, sp(2, 3))],
+            sh.clone(),
+            OrderingPolicy::Elementwise,
+        );
+        n0.numeric = wrap_numeric();
+        n0.traps.mode = TrapMode::PropagateExact;
+        let mut n1 = make_node(
+            "map_add",
+            0,
+            GraphOp::Map {
+                kernel: f_add,
+                input: b_mid,
+                uniforms: Vec::new(),
+            },
+            vec![EdgeAccess::read(b_mid, sp(3, 4))],
+            vec![EdgeAccess::write(b_out, sp(4, 5))],
+            sh.clone(),
+            OrderingPolicy::Elementwise,
+        );
+        n1.numeric = wrap_numeric();
+        n1.traps.mode = TrapMode::PropagateExact;
+        g.add_node(n0);
+        g.add_node(n1);
+        let mut plan = plan_execution(&g, &mir, &ExecutionLimits::default(), &PlanOptions::default())
+            .expect("plan");
+        synthesize_fused_mir(&g, &mut mir, &mut plan);
+        assert!(plan.stages[0].fused_mir_fn.is_some());
+        assert!(!plan.stages[0].requires_trap_deferral);
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert(
+            b_x,
+            GraphBufferData {
+                shape: sh,
+                values: vec![Value::I32(2), Value::I32(0)],
+            },
+        );
+        let err = execute_planned_graph(&g, &mir, &plan, inputs).expect_err("must trap");
+        match err {
+            GraphExecError::Trap { node, element, code, .. } => {
+                assert_eq!((node, element, code), (NodeId(0), 1, TrapCode::DivideByZero));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    // 3. Extra shorter auxiliary node.inputs edge prevents fused MIR synthesis and never panics.
+    {
+        let sh = BufferShape::Dense1D(4);
+        let mut g = ComputeGraph::new("aux_input_fused");
+        let b_x = make_buf(&mut g, "x", Type::I32, sh.clone(), BufferLifetime::Input);
+        let b_aux = make_buf(
+            &mut g,
+            "aux",
+            Type::I32,
+            BufferShape::Dense1D(1),
+            BufferLifetime::Input,
+        );
+        let b_mid = make_buf(&mut g, "mid", Type::I32, sh.clone(), BufferLifetime::Transient);
+        let b_out = make_buf(&mut g, "out", Type::I32, sh.clone(), BufferLifetime::Output);
+        g.mark_input(b_x);
+        g.mark_input(b_aux);
+        g.mark_output(b_out);
+        let mut n0 = make_node(
+            "m0",
+            0,
+            GraphOp::Map {
+                kernel: f_add,
+                input: b_x,
+                uniforms: Vec::new(),
+            },
+            vec![EdgeAccess::read(b_x, sp(1, 2))],
+            vec![EdgeAccess::write(b_mid, sp(2, 3))],
+            sh.clone(),
+            OrderingPolicy::Elementwise,
+        );
+        n0.numeric = wrap_numeric();
+        let mut n1 = make_node(
+            "m1",
+            0,
+            GraphOp::Map {
+                kernel: f_add,
+                input: b_mid,
+                uniforms: Vec::new(),
+            },
+            vec![
+                EdgeAccess::read(b_mid, sp(3, 4)),
+                EdgeAccess::read(b_aux, sp(4, 5)),
+            ],
+            vec![EdgeAccess::write(b_out, sp(5, 6))],
+            sh.clone(),
+            OrderingPolicy::Elementwise,
+        );
+        n1.numeric = wrap_numeric();
+        g.add_node(n0);
+        g.add_node(n1);
+        let mut plan = plan_execution(&g, &mir, &ExecutionLimits::default(), &PlanOptions::default())
+            .expect("plan");
+        synthesize_fused_mir(&g, &mut mir, &mut plan);
+        assert!(plan.stages[0].fused_mir_fn.is_none());
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert(
+            b_x,
+            GraphBufferData {
+                shape: sh,
+                values: vec![Value::I32(1), Value::I32(2), Value::I32(3), Value::I32(4)],
+            },
+        );
+        inputs.insert(
+            b_aux,
+            GraphBufferData {
+                shape: BufferShape::Dense1D(1),
+                values: vec![Value::I32(99)],
+            },
+        );
+        let res = execute_planned_graph(&g, &mir, &plan, inputs).expect("no panic");
+        assert_eq!(
+            res.buffers[&b_out].values,
+            vec![Value::I32(3), Value::I32(4), Value::I32(5), Value::I32(6)]
+        );
+    }
+
+    // 4. PrefixScan with empty node.outputs still checks input elem_ty for trap deferral.
+    {
+        let sh = BufferShape::Dense1D(4);
+        let mut g = ComputeGraph::new("scan_empty_outputs");
+        let b_x = make_buf(&mut g, "x", Type::I32, sh.clone(), BufferLifetime::Input);
+        let b_mid = make_buf(&mut g, "mid", Type::I32, sh.clone(), BufferLifetime::Transient);
+        g.mark_input(b_x);
+        let mut n0 = make_node(
+            "m0",
+            0,
+            GraphOp::Map {
+                kernel: f_div,
+                input: b_x,
+                uniforms: Vec::new(),
+            },
+            vec![EdgeAccess::read(b_x, sp(1, 2))],
+            vec![EdgeAccess::write(b_mid, sp(2, 3))],
+            sh.clone(),
+            OrderingPolicy::Elementwise,
+        );
+        n0.traps.mode = TrapMode::PropagateExact;
+        let mut n1 = make_node(
+            "scan",
+            0,
+            GraphOp::PrefixScan {
+                input: b_mid,
+                op: ScanReduceOp::Add,
+                identity: BufferValue::I32(0),
+                exclusive: false,
+            },
+            vec![EdgeAccess::read(b_mid, sp(3, 4))],
+            Vec::new(),
+            sh,
+            OrderingPolicy::Deterministic,
+        );
+        n1.numeric.overflow = OverflowPolicy::CheckedTrap;
+        n1.traps.mode = TrapMode::PropagateExact;
+        g.add_node(n0);
+        g.add_node(n1);
+        let plan = plan_execution(&g, &mir, &ExecutionLimits::default(), &PlanOptions::default())
+            .expect("plan");
+        assert!(plan.stages[0].requires_trap_deferral);
+    }
+}

@@ -33,6 +33,45 @@ impl GpuResourceTracker {
         name: &str,
         bindings: &[SubmissionBinding],
     ) -> Result<Vec<GpuResourceHazard>, GpuError> {
+        self.encode_bindings(encoder, name, bindings, false)
+    }
+
+    /// Encode a direct resident render pass reading a `VERTEX` buffer at binding 0 and
+    /// writing a `STORAGE` render target at binding 1.
+    pub fn encode_render_pass(
+        &mut self,
+        encoder: EncoderId,
+        name: &str,
+        vertex_buffer: DeviceBufferHandle,
+        vertex_span: ByteSpan,
+        target_buffer: DeviceBufferHandle,
+    ) -> Result<Vec<GpuResourceHazard>, GpuError> {
+        let bindings = [
+            SubmissionBinding {
+                buffer: vertex_buffer,
+                span: SubresourceSpan::Bytes(vertex_span),
+                group: 0,
+                binding: 0,
+                access: GpuAccessMode::Read,
+            },
+            SubmissionBinding {
+                buffer: target_buffer,
+                span: SubresourceSpan::Whole,
+                group: 0,
+                binding: 1,
+                access: GpuAccessMode::ReadWrite,
+            },
+        ];
+        self.encode_bindings(encoder, name, &bindings, true)
+    }
+
+    fn encode_bindings(
+        &mut self,
+        encoder: EncoderId,
+        name: &str,
+        bindings: &[SubmissionBinding],
+        vertex_read_at_0: bool,
+    ) -> Result<Vec<GpuResourceHazard>, GpuError> {
         self.ensure_device_alive(name)?;
         self.validate_encoder(encoder, name)?;
 
@@ -40,6 +79,9 @@ impl GpuResourceTracker {
             let desc = self.validate_live_handle(b.buffer, name)?;
             b.span.validate_within(desc.byte_size, name)?;
             let legal_usage = match b.access {
+                GpuAccessMode::Read if vertex_read_at_0 && b.group == 0 && b.binding == 0 => {
+                    desc.usage.contains(BufferUsage::VERTEX)
+                }
                 GpuAccessMode::Read => {
                     desc.usage.contains(BufferUsage::STORAGE)
                         || desc.usage.contains(BufferUsage::UNIFORM)

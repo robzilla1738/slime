@@ -471,8 +471,13 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
         };
 
         let enc = self.tracker.begin_encoder(queue)?;
-        self.tracker
-            .encode_dispatch(enc, &info.entry_name, &all_bindings)?;
+        if let Err(err) = self
+            .tracker
+            .encode_dispatch(enc, &info.entry_name, &all_bindings)
+        {
+            let _ = self.tracker.cancel_encoder(enc);
+            return Err(err);
+        }
         let report = match self.tracker.submit(enc, wait_fences) {
             Ok(r) => r,
             Err(err) => {
@@ -590,25 +595,17 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
         let t_did = *self.driver_ids.get(&target_buffer).ok_or_else(|| {
             GpuError::new(GpuErrorKind::StaleHandle, "unknown driver render target handle")
         })?;
-        let bindings = [
-            SubmissionBinding {
-                buffer: vertex_buffer,
-                span: SubresourceSpan::Bytes(vertex_span),
-                group: 0,
-                binding: 0,
-                access: GpuAccessMode::Read,
-            },
-            SubmissionBinding {
-                buffer: target_buffer,
-                span: SubresourceSpan::Whole,
-                group: 0,
-                binding: 1,
-                access: GpuAccessMode::ReadWrite,
-            },
-        ];
         let enc = self.tracker.begin_encoder(queue)?;
-        self.tracker
-            .encode_dispatch(enc, &info.entry_name, &bindings)?;
+        if let Err(err) = self.tracker.encode_render_pass(
+            enc,
+            &info.entry_name,
+            vertex_buffer,
+            vertex_span,
+            target_buffer,
+        ) {
+            let _ = self.tracker.cancel_encoder(enc);
+            return Err(err);
+        }
         let report = match self.tracker.submit(enc, wait_fences) {
             Ok(r) => r,
             Err(err) => {

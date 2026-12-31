@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::ir::{Module, Operand, Projection, Rvalue, Statement, Terminator};
 use crate::ops::table::{binop_spec, cast_spec, intrinsic_spec, statement_spec, unop_spec};
 use crate::span::Span;
-use crate::types::{FuncId, TrapCode};
+use crate::types::FuncId;
 
 use super::plan_memory::{
     allocate_scratch, compute_buffer_bytes, compute_reused_only_peak, compute_tile_plan,
@@ -19,7 +19,7 @@ use super::plan_memory::{
 use super::{
     validate_compute_graph, BufferHandle, BufferLifetime, ComputeGraph, DeviceCapabilities,
     DeviceKind, GraphDiagnostic, GraphNode, GraphOp, NodeId, OverflowPolicy, PurityContract,
-    ScanReduceOp, ScatterConflict, StepId,
+    ScanReduceOp, StepId,
 };
 
 macro_rules! plan_id {
@@ -503,18 +503,15 @@ fn node_may_trap(graph: &ComputeGraph, module: &Module, node: &GraphNode) -> boo
     match &node.op {
         GraphOp::Map { .. } | GraphOp::Zip { .. } | GraphOp::Filter { .. }
         | GraphOp::RenderConsumer { .. } => false,
-        GraphOp::PrefixScan { op, .. } | GraphOp::Reduce { op, .. } => {
+        GraphOp::PrefixScan { input, op, .. } | GraphOp::Reduce { input, op, .. } => {
             matches!(op, ScanReduceOp::Add | ScanReduceOp::Mul)
                 && node.numeric.overflow == OverflowPolicy::CheckedTrap
-                && node.outputs.iter().any(|e| {
-                    graph.buffer(e.buffer.id).is_some_and(|d| d.elem_ty.is_int())
-                })
+                && (graph.buffer(input.id).is_some_and(|d| d.elem_ty.is_int())
+                    || node.outputs.iter().any(|e| {
+                        graph.buffer(e.buffer.id).is_some_and(|d| d.elem_ty.is_int())
+                    }))
         }
-        GraphOp::Scatter { conflict, .. } => {
-            matches!(conflict, ScatterConflict::ErrorOnDuplicate)
-                || node.numeric.overflow == OverflowPolicy::CheckedTrap
-                || node.traps.allowed_traps.contains(&TrapCode::OutOfBounds)
-        }
+        GraphOp::Scatter { .. } => true,
     }
 }
 
@@ -845,12 +842,21 @@ pub fn plan_execution(
     }
 
     // Liveness-based scratch allocation + apples-to-apples unfused/reused-only baselines.
-    let unfused_transient_bytes = compute_unfused_transient_bytes(graph, &sb_sources, &buffer_bytes);
+    let direct_render_bufs: BTreeSet<BufferHandle> =
+        direct_render_bindings.iter().map(|b| b.buffer).collect();
+    let unfused_transient_bytes = compute_unfused_transient_bytes(
+        graph,
+        &sb_sources,
+        &sb_dsts,
+        &direct_render_bufs,
+        &buffer_bytes,
+    );
     let reused_only_peak_bytes = compute_reused_only_peak(
         graph,
         &validated.order,
         &sb_sources,
         &sb_dsts,
+        &direct_render_bufs,
         &buffer_bytes,
         options.buffer_alignment.max(1),
     );

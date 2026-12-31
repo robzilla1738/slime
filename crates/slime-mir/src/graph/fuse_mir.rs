@@ -145,6 +145,24 @@ fn build_fused_elementwise_fn(
         }
     }
 
+    // Refuse synthesis if `external_inputs` carries extra non-op dependency edges
+    // whose element lengths are not validated as part of the elementwise `Map`/`Zip` loop.
+    let mut op_inputs = std::collections::HashSet::new();
+    for m in members {
+        match &graph.nodes[m.node.index()].op {
+            GraphOp::Map { input, .. } => {
+                op_inputs.insert(*input);
+            }
+            GraphOp::Zip { inputs, .. } => {
+                op_inputs.extend(inputs.iter().copied());
+            }
+            _ => return None,
+        }
+    }
+    if external_inputs.iter().any(|h| !op_inputs.contains(h)) {
+        return None;
+    }
+
     let last_node = &graph.nodes[members.last()?.node.index()];
     let last_cb = *last_node.op.callbacks().first()?;
     let ret_ty = module.functions.get(last_cb.index())?.ret_ty.clone();

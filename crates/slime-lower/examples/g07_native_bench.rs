@@ -292,15 +292,16 @@ static int cmp_u64(const void *a, const void *b) {{
 
 #define TRIALS 30
 
-static void report(const char *name, uint64_t unf[TRIALS], uint64_t fus[TRIALS], uint64_t hnd[TRIALS],
+static void report(const char *name, uint64_t unf[TRIALS], uint64_t fus[TRIALS], uint64_t hnd[TRIALS], uint64_t hnd_plain[TRIALS],
                    size_t unf_b, size_t reus_b, size_t fus_b, size_t hnd_b) {{
     qsort(unf, TRIALS, sizeof(uint64_t), cmp_u64);
     qsort(fus, TRIALS, sizeof(uint64_t), cmp_u64);
     qsort(hnd, TRIALS, sizeof(uint64_t), cmp_u64);
-    double mu = unf[TRIALS/2] / 1e6, mf = fus[TRIALS/2] / 1e6, mh = hnd[TRIALS/2] / 1e6;
+    qsort(hnd_plain, TRIALS, sizeof(uint64_t), cmp_u64);
+    double mu = unf[TRIALS/2] / 1e6, mf = fus[TRIALS/2] / 1e6, mh = hnd[TRIALS/2] / 1e6, mp = hnd_plain[TRIALS/2] / 1e6;
     double pf = fus[(TRIALS * 95) / 100] / 1e6;
-    printf("%s,unfused_ms=%.4f,fused_ms=%.4f,fused_p95_ms=%.4f,hand_ms=%.4f,fused_over_hand=%.4f,fused_over_unfused=%.4f,unfused_scratch=%zu,reused_scratch=%zu,fused_scratch=%zu,hand_scratch=%zu\n",
-           name, mu, mf, pf, mh, mf / mh, mf / mu, unf_b, reus_b, fus_b, hnd_b);
+    printf("%s,unfused_ms=%.4f,fused_ms=%.4f,fused_p95_ms=%.4f,hand_ms=%.4f,hand_plain_ms=%.4f,fused_over_hand=%.4f,fused_over_plain_hand=%.4f,fused_over_unfused=%.4f,unfused_scratch=%zu,reused_scratch=%zu,fused_scratch=%zu,hand_scratch=%zu\n",
+           name, mu, mf, pf, mh, mp, mf / mh, mf / mp, mf / mu, unf_b, reus_b, fus_b, hnd_b);
 }}
 
 static void check_eq(const char *name, const float *a, const float *b, size_t n) {{
@@ -319,14 +320,14 @@ int main(void) {{
     const size_t N = {n};
     float *x = malloc(N * 4), *y = malloc(N * 4);
     float *t1 = malloc(N * 4), *t2 = malloc(N * 4);
-    float *out_u = malloc(N * 4), *out_f = malloc(N * 4), *out_h = malloc(N * 4);
+    float *out_u = malloc(N * 4), *out_f = malloc(N * 4), *out_h = malloc(N * 4), *out_p = malloc(N * 4);
     for (size_t i = 0; i < N; i++) {{
         x[i] = (float)(i % 997) * 0.001f;
         y[i] = (float)((i * 7) % 991) * 0.001f;
         t1[i] = 0.0f; t2[i] = 0.0f;
-        out_u[i] = 0.0f; out_f[i] = 0.0f; out_h[i] = 0.0f;
+        out_u[i] = 0.0f; out_f[i] = 0.0f; out_h[i] = 0.0f; out_p[i] = 0.0f;
     }}
-    uint64_t unf[TRIALS], fus[TRIALS], hnd[TRIALS];
+    uint64_t unf[TRIALS], fus[TRIALS], hnd[TRIALS], hnd_plain[TRIALS];
 
     // 1. IMAGE
     for (int t = -3; t < TRIALS; t++) {{
@@ -343,11 +344,18 @@ int main(void) {{
             out_h[i] = slime_canon_f32(v * 0.7f + y[i] * 0.3f);
         }}
         uint64_t d = now_ns();
-        if (t >= 0) {{ unf[t] = b - a; fus[t] = c - b; hnd[t] = d - c; }}
+        for (size_t i = 0; i < N; i++) {{
+            float v = x[i] * 1.25f + 0.05f;
+            v = (v - 0.5f) * 1.1f + 0.5f;
+            out_p[i] = v * 0.7f + y[i] * 0.3f;
+        }}
+        uint64_t e = now_ns();
+        if (t >= 0) {{ unf[t] = b - a; fus[t] = c - b; hnd[t] = d - c; hnd_plain[t] = e - d; }}
     }}
     check_eq("image_uf", out_u, out_f, N);
     check_eq("image_fh", out_f, out_h, N);
-    report("image", unf, fus, hnd, {img_ub}, {img_rb}, {img_fb}, 0);
+    check_eq("image_fp", out_f, out_p, N);
+    report("image", unf, fus, hnd, hnd_plain, {img_ub}, {img_rb}, {img_fb}, 0);
 
     // 2. FLUID
     for (int t = -3; t < TRIALS; t++) {{
@@ -364,11 +372,18 @@ int main(void) {{
             out_h[i] = slime_canon_f32(v - y[i] * 0.25f);
         }}
         uint64_t d = now_ns();
-        if (t >= 0) {{ unf[t] = b - a; fus[t] = c - b; hnd[t] = d - c; }}
+        for (size_t i = 0; i < N; i++) {{
+            float v = x[i] + 0.016f * 9.81f;
+            v = v * 0.995f;
+            out_p[i] = v - y[i] * 0.25f;
+        }}
+        uint64_t e = now_ns();
+        if (t >= 0) {{ unf[t] = b - a; fus[t] = c - b; hnd[t] = d - c; hnd_plain[t] = e - d; }}
     }}
     check_eq("fluid_uf", out_u, out_f, N);
     check_eq("fluid_fh", out_f, out_h, N);
-    report("fluid", unf, fus, hnd, {fl_ub}, {fl_rb}, {fl_fb}, 0);
+    check_eq("fluid_fp", out_f, out_p, N);
+    report("fluid", unf, fus, hnd, hnd_plain, {fl_ub}, {fl_rb}, {fl_fb}, 0);
 
     // 3. PARTICLE
     for (int t = -3; t < TRIALS; t++) {{
@@ -385,11 +400,18 @@ int main(void) {{
             out_h[i] = slime_canon_f32(v - y[i]);
         }}
         uint64_t d = now_ns();
-        if (t >= 0) {{ unf[t] = b - a; fus[t] = c - b; hnd[t] = d - c; }}
+        for (size_t i = 0; i < N; i++) {{
+            float v = x[i] * 0.99f + 0.125f;
+            v = v * v + 0.5f;
+            out_p[i] = v - y[i];
+        }}
+        uint64_t e = now_ns();
+        if (t >= 0) {{ unf[t] = b - a; fus[t] = c - b; hnd[t] = d - c; hnd_plain[t] = e - d; }}
     }}
     check_eq("particle_uf", out_u, out_f, N);
     check_eq("particle_fh", out_f, out_h, N);
-    report("particle", unf, fus, hnd, {pt_ub}, {pt_rb}, {pt_fb}, 0);
+    check_eq("particle_fp", out_f, out_p, N);
+    report("particle", unf, fus, hnd, hnd_plain, {pt_ub}, {pt_rb}, {pt_fb}, 0);
 
     // 4. SEARCH
     for (int t = -3; t < TRIALS; t++) {{
@@ -406,13 +428,20 @@ int main(void) {{
             out_h[i] = slime_canon_f32(v * 1.5f - 0.1f);
         }}
         uint64_t d = now_ns();
-        if (t >= 0) {{ unf[t] = b - a; fus[t] = c - b; hnd[t] = d - c; }}
+        for (size_t i = 0; i < N; i++) {{
+            float d0 = x[i] - y[i];
+            float v = (d0 * d0) * 0.25f + 1.0f;
+            out_p[i] = v * 1.5f - 0.1f;
+        }}
+        uint64_t e = now_ns();
+        if (t >= 0) {{ unf[t] = b - a; fus[t] = c - b; hnd[t] = d - c; hnd_plain[t] = e - d; }}
     }}
     check_eq("search_uf", out_u, out_f, N);
     check_eq("search_fh", out_f, out_h, N);
-    report("search", unf, fus, hnd, {sr_ub}, {sr_rb}, {sr_fb}, 0);
+    check_eq("search_fp", out_f, out_p, N);
+    report("search", unf, fus, hnd, hnd_plain, {sr_ub}, {sr_rb}, {sr_fb}, 0);
 
-    free(x); free(y); free(t1); free(t2); free(out_u); free(out_f); free(out_h);
+    free(x); free(y); free(t1); free(t2); free(out_u); free(out_f); free(out_h); free(out_p);
     return 0;
 }}
 "#,

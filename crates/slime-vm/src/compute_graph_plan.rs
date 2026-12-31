@@ -552,7 +552,36 @@ fn run_stage(
             let tile_len = tile_step_for(stage, n);
             let mut out = Vec::with_capacity(n);
             let mut best_fail: Option<DeferredFailure> = None;
-            let use_fused_mir = stage.fused_mir_fn.filter(|_| !stage.requires_trap_deferral);
+            let exact_trap_members = members
+                .iter()
+                .filter(|m| {
+                    m.may_trap
+                        && graph.nodes[m.node.index()].traps.mode
+                            == slime_mir::graph::TrapMode::PropagateExact
+                })
+                .count();
+            let trap_members = members.iter().filter(|m| m.may_trap).count();
+            let use_fused_mir = stage
+                .fused_mir_fn
+                .filter(|_| !stage.requires_trap_deferral && (exact_trap_members == 0 || trap_members <= 1));
+            let fused_trap_node = members
+                .iter()
+                .find(|m| m.may_trap)
+                .unwrap_or_else(|| members.last().expect("nonempty"))
+                .node;
+            if use_fused_mir.is_some() {
+                for h in &stage.external_inputs {
+                    let actual = ext.get(h).map(|d| d.values.len());
+                    if actual != Some(n) {
+                        return Err(GraphExecError::ShapeMismatch {
+                            node: fused_trap_node,
+                            message: format!(
+                                "fused external input {h:?} length {actual:?} mismatches expected length {n}"
+                            ),
+                        });
+                    }
+                }
+            }
 
             let mut start = 0usize;
             while start < n || (n == 0 && start == 0) {
@@ -566,7 +595,7 @@ fn run_stage(
                         }
                         metrics.elements_evaluated += 1;
                         metrics.fused_mir_invocations += 1;
-                        let val = call_vm(vm, fid, args, members.last().expect("nonempty").node, i)?;
+                        let val = call_vm(vm, fid, args, fused_trap_node, i)?;
                         out.push(val);
                     } else if let Some(locals) = eval_producers_at(
                         graph,

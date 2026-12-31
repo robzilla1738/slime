@@ -428,3 +428,95 @@ fn resident_render_rejects_missing_vertex_usage_in_flight_write_and_unsupported_
         .expect("render consumes verts2");
     assert_eq!(sess2.transfer_stats().bytes_readback, 0);
 }
+
+#[test]
+fn pure_vertex_buffer_renders_and_failed_encode_cancels_encoder() {
+    let drv = RecordingDriver::new(true);
+    let mut sess = GpuExecutionSession::new(drv, 1024 * 1024, FeatureRequest::default())
+        .expect("open sess");
+    let cpipe = sess
+        .compile_pipeline("compute_main", [64, 1, 1], b"compute")
+        .expect("cpipe");
+    let rpipe = sess
+        .compile_pipeline("render_main", [1, 1, 1], b"render")
+        .expect("rpipe");
+    let pure_vertex = sess
+        .create_buffer(BufferDesc {
+            label: "pure_verts".into(),
+            byte_size: 256,
+            usage: BufferUsage::VERTEX.union(BufferUsage::HOST_WRITE),
+            memory: MemoryKind::DeviceLocal,
+        })
+        .expect("pure_vertex");
+    let target = sess
+        .create_buffer(BufferDesc {
+            label: "rt".into(),
+            byte_size: 256,
+            usage: BufferUsage::STORAGE,
+            memory: MemoryKind::DeviceLocal,
+        })
+        .expect("target");
+    sess.write_buffer(pure_vertex, 0, &[7u8; 64])
+        .expect("upload verts");
+
+    // Compute dispatch must still reject a pure VERTEX buffer (no STORAGE/UNIFORM).
+    let err = sess
+        .dispatch(
+            QueueId(0),
+            cpipe,
+            DispatchMode::Direct([1, 1, 1]),
+            &[SubmissionBinding {
+                buffer: pure_vertex,
+                span: SubresourceSpan::Whole,
+                group: 0,
+                binding: 0,
+                access: GpuAccessMode::Read,
+            }],
+            &[],
+            false,
+            false,
+        )
+        .expect_err("compute dispatch must reject pure VERTEX buffer");
+    assert_eq!(err.kind, GpuErrorKind::Validation);
+
+    // Direct resident render accepts a pure VERTEX buffer without STORAGE or UNIFORM.
+    sess.render_from_buffer(
+        QueueId(0),
+        rpipe,
+        pure_vertex,
+        ByteSpan::whole(256),
+        target,
+        &[],
+        false,
+        false,
+    )
+    .expect("pure VERTEX buffer must render cleanly");
+    assert_eq!(sess.transfer_stats().renders, 1);
+
+    // Verify `GpuResourceTracker::encode_render_pass` leaves zero active encoders when
+    // `render_from_buffer` / `encode_render_pass` fails validation.
+    let mut tracker = slime_gpu::resources::GpuResourceTracker::new(1024 * 1024);
+    let bad_vb = tracker
+        .allocate_buffer(BufferDesc {
+            label: "storage_only".into(),
+            byte_size: 128,
+            usage: BufferUsage::STORAGE,
+            memory: MemoryKind::DeviceLocal,
+        })
+        .expect("bad_vb");
+    let rt = tracker
+        .allocate_buffer(BufferDesc {
+            label: "rt".into(),
+            byte_size: 128,
+            usage: BufferUsage::STORAGE,
+            memory: MemoryKind::DeviceLocal,
+        })
+        .expect("rt");
+    let enc = tracker.begin_encoder(QueueId(0)).expect("enc");
+    let err = tracker
+        .encode_render_pass(enc, "render", bad_vb, ByteSpan::whole(128), rt)
+        .expect_err("storage-only vertex buffer must fail");
+    assert_eq!(err.kind, GpuErrorKind::Validation);
+    tracker.cancel_encoder(enc).expect("cancel");
+    assert_eq!(tracker.stats().active_encoders, 0);
+}

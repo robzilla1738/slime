@@ -861,22 +861,29 @@ fn compute_defer_canon_nan(m: &Module, f: &Function) -> bool {
 /// float constant untouched, which would alter signaling-NaN bit preservation).
 fn all_returns_are_arith_canonical(f: &Function) -> bool {
     let mut defs: HashMap<LocalId, Vec<&Rvalue>> = HashMap::new();
+    let mut non_arith_defs: HashSet<LocalId> = HashSet::new();
     for bb in &f.blocks {
         for stmt in &bb.stmts {
             if let Statement::Assign { place, rvalue, .. } = stmt {
                 if place.projections.is_empty() {
                     defs.entry(place.local).or_default().push(rvalue);
+                } else {
+                    non_arith_defs.insert(place.local);
                 }
             }
+        }
+        if let Terminator::Call { dst: Some(place), .. } = &bb.terminator {
+            non_arith_defs.insert(place.local);
         }
     }
     fn local_from_arith(
         lid: LocalId,
         param_count: usize,
         defs: &HashMap<LocalId, Vec<&Rvalue>>,
+        non_arith_defs: &HashSet<LocalId>,
         visiting: &mut HashSet<LocalId>,
     ) -> bool {
-        if lid.index() < param_count {
+        if lid.index() < param_count || non_arith_defs.contains(&lid) {
             return false;
         }
         if !visiting.insert(lid) {
@@ -893,7 +900,7 @@ fn all_returns_are_arith_canonical(f: &Function) -> bool {
                     BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FRem
                 ),
                 Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) if p.projections.is_empty() => {
-                    local_from_arith(p.local, param_count, defs, visiting)
+                    local_from_arith(p.local, param_count, defs, non_arith_defs, visiting)
                 }
                 _ => false,
             });
@@ -906,7 +913,13 @@ fn all_returns_are_arith_canonical(f: &Function) -> bool {
             saw_return = true;
             let ok = match value {
                 Operand::Copy(p) | Operand::Move(p) if p.projections.is_empty() => {
-                    local_from_arith(p.local, f.param_count, &defs, &mut HashSet::new())
+                    local_from_arith(
+                        p.local,
+                        f.param_count,
+                        &defs,
+                        &non_arith_defs,
+                        &mut HashSet::new(),
+                    )
                 }
                 _ => false,
             };

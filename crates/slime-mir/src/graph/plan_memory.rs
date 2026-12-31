@@ -268,8 +268,8 @@ fn build_shards(
             continue;
         }
         let tile_end = cursor + cnt;
-        let elem_start = (cursor * tile_elements).min(total_elems);
-        let elem_end = (tile_end * tile_elements).min(total_elems);
+        let elem_start = cursor.saturating_mul(tile_elements).min(total_elems);
+        let elem_end = tile_end.saturating_mul(tile_elements).min(total_elems);
         shards.push(DeviceShard {
             device_index: d,
             tile_start: cursor,
@@ -349,15 +349,14 @@ fn is_scratch_candidate(
 pub(super) fn compute_unfused_transient_bytes(
     graph: &ComputeGraph,
     sb_sources: &BTreeSet<BufferHandle>,
+    sb_dsts: &BTreeSet<BufferHandle>,
+    direct_render_bufs: &BTreeSet<BufferHandle>,
     buffer_bytes: &BTreeMap<BufferHandle, u64>,
 ) -> u64 {
     buffer_bytes
         .iter()
         .filter(|(&h, _)| {
-            graph.buffer(h.id).is_some_and(|d| d.lifetime == BufferLifetime::Transient)
-                && !graph.external_inputs.contains(&h)
-                && !graph.final_outputs.contains(&h)
-                && !sb_sources.contains(&h)
+            is_scratch_candidate(graph, h, sb_sources, sb_dsts, direct_render_bufs)
         })
         .map(|(_, &b)| b)
         .fold(0u64, u64::saturating_add)
@@ -368,15 +367,15 @@ pub(super) fn compute_reused_only_peak(
     order: &[NodeId],
     sb_sources: &BTreeSet<BufferHandle>,
     sb_dsts: &BTreeSet<BufferHandle>,
+    direct_render_bufs: &BTreeSet<BufferHandle>,
     buffer_bytes: &BTreeMap<BufferHandle, u64>,
     alignment: u64,
 ) -> u64 {
-    let empty_render = BTreeSet::new();
     let mut intervals: BTreeMap<BufferHandle, (usize, usize)> = BTreeMap::new();
     for (idx, &nid) in order.iter().enumerate() {
         let node = &graph.nodes[nid.index()];
         for out in &node.outputs {
-            if is_scratch_candidate(graph, out.buffer, sb_sources, sb_dsts, &empty_render) {
+            if is_scratch_candidate(graph, out.buffer, sb_sources, sb_dsts, direct_render_bufs) {
                 intervals
                     .entry(out.buffer)
                     .and_modify(|iv| iv.0 = iv.0.min(idx))
@@ -386,7 +385,7 @@ pub(super) fn compute_reused_only_peak(
         let mut ins: BTreeSet<BufferHandle> = node.inputs.iter().map(|e| e.buffer).collect();
         ins.extend(op_input_handles(&node.op));
         for h in ins {
-            if is_scratch_candidate(graph, h, sb_sources, sb_dsts, &empty_render) {
+            if is_scratch_candidate(graph, h, sb_sources, sb_dsts, direct_render_bufs) {
                 intervals
                     .entry(h)
                     .and_modify(|iv| iv.1 = iv.1.max(idx))
@@ -717,5 +716,22 @@ pub(super) fn emit_stage_barriers(
                 last_readers_slot.remove(&a.slot);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_shards;
+
+    #[test]
+    fn build_shards_saturates_near_u64_max() {
+        let total = u64::MAX - 5;
+        let tile = 1024u64;
+        let tc = total.div_ceil(tile);
+        let shards = build_shards(total, tc, tile, 2);
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0].elem_start, 0);
+        assert_eq!(shards[1].elem_start, shards[0].elem_end);
+        assert_eq!(shards[1].elem_end, total);
     }
 }
