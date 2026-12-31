@@ -5,6 +5,7 @@ pub(crate) mod cap_emit;
 pub(crate) mod cap_symbols;
 pub(crate) mod function;
 pub(crate) mod intrinsics;
+pub(crate) mod native_coro;
 pub(crate) mod native_memory;
 pub mod result_main;
 pub(crate) mod task_failure;

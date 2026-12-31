@@ -41,7 +41,7 @@ impl<'a> FnEmitter<'a> {
     // Copying padding, owned fields or narrowed values needs different handling.
     pub(super) fn bulk_record(&self, ty: &Type) -> bool {
         abi::is_win64(self.opts)
-            && !self.in_coro
+            && self.coro_mode.is_none()
             && self.outline_ctx.is_none()
             && !self.m.contains_secrets
             && matches!(ty, Type::Struct(_))
