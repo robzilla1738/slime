@@ -660,16 +660,6 @@
   }
  },
  "active": {
-  "Q08": {
-   "agent": "helium-k01",
-   "branch": "v0.1.0/work/Q08-run-change-to-result-trials",
-   "since": "2026-12-31T22:00:49Z",
-   "until": "2027-01-01T10:00:49Z",
-   "writes": [
-    "bench/v010/q08",
-    "docs/v0.1.0/evidence/orders/Q08"
-   ]
-  },
   "Y11": {
    "agent": "helium-k02",
    "branch": "v0.1.0/work/Y11-give-contributors-a-language-they-can-ex",
@@ -1419,6 +1409,18 @@
     "apps/plugin_editor_demo/native_bench/c_policy_host.c",
     "bench/v010/q04",
     "docs/v0.1.0/evidence/orders/Q04"
+   ]
+  },
+  "Q08": {
+   "agent": "helium-k01",
+   "branch": "v0.1.0/work/Q08-run-change-to-result-trials",
+   "commit": "b8226840bddbaca67a95d85fb41ebcd9f2c74e0b",
+   "evidence": "docs/v0.1.0/evidence/orders/Q08/README.md",
+   "since": "2026-12-31T22:00:49Z",
+   "submitted": "2026-12-31T22:17:08Z",
+   "writes": [
+    "bench/v010/q08",
+    "docs/v0.1.0/evidence/orders/Q08"
    ]
   }
  }
