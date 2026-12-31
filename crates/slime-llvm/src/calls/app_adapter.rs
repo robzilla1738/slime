@@ -73,6 +73,8 @@ fn world_pass_arg(m: &Module, param_ty: &Type, world_ty: &Type, options: &Codege
         ("ptr @__slime_app_world".to_string(), false)
     } else if let Some(prefix) = abi::indirect(m, world_ty, options) {
         (format!("{prefix} @__slime_app_world"), false)
+    } else if let Some(cty) = abi::coerced_param(m, world_ty, options) {
+        (cty.to_string(), true)
     } else {
         (llvm_type(m, world_ty), true)
     }
@@ -159,7 +161,7 @@ pub(crate) fn emit_app_adapter(
         );
         let (w_arg, need_load) = world_pass_arg(m, &rp_params[0].ty, &world_ty, options);
         let w_expr = if need_load {
-            let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", world_lty);
+            let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", w_arg);
             format!("{} %wv", w_arg)
         } else {
             w_arg
@@ -212,7 +214,7 @@ pub(crate) fn emit_app_adapter(
         }
         let (w_arg, need_load) = world_pass_arg(m, &dp[0].ty, &world_ty, options);
         let w_expr = if need_load {
-            let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", world_lty);
+            let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", w_arg);
             format!("{} %wv", w_arg)
         } else {
             w_arg
@@ -291,7 +293,7 @@ pub(crate) fn emit_app_adapter(
     let _ = writeln!(out, "do_step:");
     let (w_arg, need_load) = world_pass_arg(m, &step_params[0].ty, &world_ty, options);
     let w_expr = if need_load {
-        let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", world_lty);
+        let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", w_arg);
         format!("{} %wv", w_arg)
     } else {
         w_arg
@@ -353,7 +355,7 @@ pub(crate) fn emit_app_adapter(
         let _ = writeln!(out, "entry:");
         let (w_arg, need_load) = world_pass_arg(m, &op[0].ty, &world_ty, options);
         let w_expr = if need_load {
-            let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", world_lty);
+            let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", w_arg);
             format!("{} %wv", w_arg)
         } else {
             w_arg

@@ -585,6 +585,11 @@ pub(crate) fn emit_conc_intrinsic(
             } else {
                 let item_ptr = if abi::indirect(m, elem_ty, options).is_some() {
                     "%p1"
+                } else if let Some(cty) = abi::coerced_param(m, elem_ty, options) {
+                    let cal = abi::coerced_align(cty, al);
+                    let _ = writeln!(out, "  %is = alloca {cty}, align {cal}");
+                    let _ = writeln!(out, "  store {cty} %p1, ptr %is, align {cal}");
+                    "%is"
                 } else {
                     let _ = writeln!(out, "  %is = alloca {lty}, align {al}");
                     let _ = writeln!(out, "  store {lty} %p1, ptr %is, align {al}");
@@ -629,6 +634,11 @@ pub(crate) fn emit_conc_intrinsic(
             } else {
                 let item_ptr = if abi::indirect(m, elem_ty, options).is_some() {
                     "%p1"
+                } else if let Some(cty) = abi::coerced_param(m, elem_ty, options) {
+                    let cal = abi::coerced_align(cty, al);
+                    let _ = writeln!(out, "  %is = alloca {cty}, align {cal}");
+                    let _ = writeln!(out, "  store {cty} %p1, ptr %is, align {cal}");
+                    "%is"
                 } else {
                     let _ = writeln!(out, "  %is = alloca {lty}, align {al}");
                     let _ = writeln!(out, "  store {lty} %p1, ptr %is, align {al}");
@@ -703,6 +713,11 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %ch = inttoptr i64 %p0 to ptr");
                 let item_ptr = if abi::indirect(m, elem_ty, options).is_some() {
                     "%p1"
+                } else if let Some(cty) = abi::coerced_param(m, elem_ty, options) {
+                    let cal = abi::coerced_align(cty, al);
+                    let _ = writeln!(out, "  %is = alloca {cty}, align {cal}");
+                    let _ = writeln!(out, "  store {cty} %p1, ptr %is, align {cal}");
+                    "%is"
                 } else {
                     let _ = writeln!(out, "  %is = alloca {lty}, align {al}");
                     let _ = writeln!(out, "  store {lty} %p1, ptr %is, align {al}");
@@ -877,6 +892,12 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
                 if abi::indirect(m, elem_ty, options).is_some() {
                     let _ = writeln!(out, "  %val = load {lty}, ptr %p0, align {al}");
+                    let _ = writeln!(out, "  store {lty} %val, ptr %pay, align {al}");
+                } else if let Some(cty) = abi::coerced_param(m, elem_ty, options) {
+                    let cal = abi::coerced_align(cty, al);
+                    let _ = writeln!(out, "  %cs = alloca {cty}, align {cal}");
+                    let _ = writeln!(out, "  store {cty} %p0, ptr %cs, align {cal}");
+                    let _ = writeln!(out, "  %val = load {lty}, ptr %cs, align {al}");
                     let _ = writeln!(out, "  store {lty} %val, ptr %pay, align {al}");
                 } else {
                     let _ = writeln!(out, "  store {lty} %p0, ptr %pay, align {al}");
@@ -1112,6 +1133,12 @@ pub(crate) fn emit_conc_intrinsic(
             let _ = writeln!(out, "  %outp = alloca {lty}, align {al}");
             if is_indirect {
                 let _ = writeln!(out, "  %idv = load {lty}, ptr %p3, align {al}");
+                let _ = writeln!(out, "  store {lty} %idv, ptr %idp, align {al}");
+            } else if let Some(cty) = abi::coerced_param(m, elem_ty, options) {
+                let cal = abi::coerced_align(cty, al);
+                let _ = writeln!(out, "  %cs = alloca {cty}, align {cal}");
+                let _ = writeln!(out, "  store {cty} %p3, ptr %cs, align {cal}");
+                let _ = writeln!(out, "  %idv = load {lty}, ptr %cs, align {al}");
                 let _ = writeln!(out, "  store {lty} %idv, ptr %idp, align {al}");
             } else {
                 let _ = writeln!(out, "  store {lty} %p3, ptr %idp, align {al}");

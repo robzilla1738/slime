@@ -6,10 +6,10 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use slime_diagnostics::SourceMap;
-use slime_llvm::{emit_module, emit_module_with_sources, CodegenOptions, OptLevel, Target};
+use slime_llvm::{compile_native, emit_module, emit_module_with_sources, CodegenOptions, OptLevel, Target};
 use slime_mir::{
-    ConstValue, FieldDef, Function, MirIntrinsic, Module, Operand, Place, Rvalue, Span, Statement,
-    StructDef, Terminator, Type,
+    BinOp, ConstValue, FieldDef, Function, MirIntrinsic, Module, Operand, Place, Projection,
+    Rvalue, Span, Statement, StructDef, Terminator, Type,
 };
 
 fn sp() -> Span {
@@ -95,6 +95,9 @@ fn build_abi_module() -> Module {
     let s12 = add_struct(&mut m, "S12", vec![Type::F32; 3]);
     let s16 = add_struct(&mut m, "S16", vec![Type::I64; 2]);
     let s24 = add_struct(&mut m, "S24", vec![Type::I64; 3]);
+    let s4b = add_struct(&mut m, "S4b", vec![Type::Bool; 4]);
+    let s4f = add_struct(&mut m, "S4f", vec![Type::F32]);
+    let s8b = add_struct(&mut m, "S8b", vec![Type::I32, Type::I32]);
 
     let take_vec3 = add_take_fn(&mut m, "take_vec3", Type::Vec3);
     let _ = add_take_fn(&mut m, "take_vec4", Type::Vec4);
@@ -103,24 +106,83 @@ fn build_abi_module() -> Module {
     let _ = add_take_fn(&mut m, "take_s2", s2);
     let _ = add_take_fn(&mut m, "take_s3", s3);
     let _ = add_take_fn(&mut m, "take_s4", s4);
+    let _ = add_take_fn(&mut m, "take_s4b", s4b);
+    let _ = add_take_fn(&mut m, "take_s4f", s4f);
     let _ = add_take_fn(&mut m, "take_s5", s5);
     let _ = add_take_fn(&mut m, "take_s6", s6);
     let _ = add_take_fn(&mut m, "take_s7", s7);
     let _ = add_take_fn(&mut m, "take_s8", s8);
+    let _ = add_take_fn(&mut m, "take_s8b", s8b);
     let _ = add_take_fn(&mut m, "take_s12", s12);
     let _ = add_take_fn(&mut m, "take_s16", s16);
     let _ = add_take_fn(&mut m, "take_s24", s24);
 
+    let _ = add_take_fn(&mut m, "take_tup2", Type::Tuple(vec![Type::Bool; 2]));
     let _ = add_take_fn(&mut m, "take_tup3", Type::Tuple(vec![Type::Bool; 3]));
+    let _ = add_take_fn(&mut m, "take_tup8", Type::Tuple(vec![Type::I32; 2]));
     let _ = add_take_fn(&mut m, "take_tup12", Type::Tuple(vec![Type::F32; 3]));
     let _ = add_take_fn(&mut m, "take_tup16", Type::Tuple(vec![Type::I64; 2]));
 
+    let _ = add_take_fn(&mut m, "take_arr2", Type::Array(Box::new(Type::Bool), 2));
     let _ = add_take_fn(&mut m, "take_arr3", Type::Array(Box::new(Type::Bool), 3));
+    let _ = add_take_fn(&mut m, "take_arr4", Type::Array(Box::new(Type::Bool), 4));
     let _ = add_take_fn(&mut m, "take_arr5", Type::Array(Box::new(Type::Bool), 5));
     let _ = add_take_fn(&mut m, "take_arr6", Type::Array(Box::new(Type::Bool), 6));
     let _ = add_take_fn(&mut m, "take_arr7", Type::Array(Box::new(Type::Bool), 7));
+    let _ = add_take_fn(&mut m, "take_arr8", Type::Array(Box::new(Type::I32), 2));
     let _ = add_take_fn(&mut m, "take_arr12", Type::Array(Box::new(Type::F32), 3));
     let _ = add_take_fn(&mut m, "take_arr16", Type::Array(Box::new(Type::I64), 2));
+    let _ = add_take_fn(
+        &mut m,
+        "take_slice",
+        Type::Slice {
+            mutable: false,
+            elem: Box::new(Type::I32),
+        },
+    );
+
+    // SysV SSE exhaustion boundary: 7 floats leave 1 XMM, so Vec3 spills to byval stack.
+    let mut after7 = Function::new("vec3_after7", Type::F32, sp());
+    after7.is_pub = true;
+    for i in 0..7 {
+        after7.add_param(format!("f{i}"), Type::F32, false, sp());
+    }
+    let v7 = after7.add_param("v", Type::Vec3, false, sp());
+    let y7 = after7.add_local("y", Type::F32, false, sp());
+    let z7 = after7.add_local("z", Type::F32, false, sp());
+    let sum7 = after7.add_local("sum", Type::F32, false, sp());
+    let ab = after7.add_block();
+    after7.entry_block = ab;
+    after7.block_mut(ab).push(Statement::Assign {
+        place: Place::local(y7),
+        rvalue: Rvalue::Use(Operand::Copy(Place {
+            local: v7,
+            projections: vec![Projection::Field(1)],
+        })),
+        span: sp(),
+    });
+    after7.block_mut(ab).push(Statement::Assign {
+        place: Place::local(z7),
+        rvalue: Rvalue::Use(Operand::Copy(Place {
+            local: v7,
+            projections: vec![Projection::Field(2)],
+        })),
+        span: sp(),
+    });
+    after7.block_mut(ab).push(Statement::Assign {
+        place: Place::local(sum7),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::FAdd,
+            lhs: Operand::Copy(Place::local(y7)),
+            rhs: Operand::Copy(Place::local(z7)),
+        },
+        span: sp(),
+    });
+    after7.block_mut(ab).set_term(Terminator::Return {
+        value: Operand::Copy(Place::local(sum7)),
+        span: sp(),
+    });
+    m.add_function(after7);
 
     // Caller passing a constant Vec3 and forwarding a local Vec3 copy.
     let mut caller = Function::new("call_vec3", Type::Unit, sp());
@@ -229,6 +291,7 @@ fn win64_msvc_aggregates_uwtable_and_codeview_match_clang_abi() {
         "take_s3", "take_s5", "take_s6", "take_s7", "take_s12", "take_s16", "take_s24",
         "take_tup3", "take_tup12", "take_tup16",
         "take_arr3", "take_arr5", "take_arr6", "take_arr7", "take_arr12", "take_arr16",
+        "take_slice",
     ] {
         let sig = def_line(&ir, name);
         assert!(
@@ -238,17 +301,25 @@ fn win64_msvc_aggregates_uwtable_and_codeview_match_clang_abi() {
         assert!(!sig.contains("byval"), "Win64 must not emit byval for {name}: {sig}");
     }
 
-    // {1,2,4,8}-byte aggregates remain direct.
+    // {1,2,4,8}-byte aggregates coerce to single integer scalars matching Clang Win64.
     for (name, param_ty) in [
-        ("take_s1", "%struct.S0"),
-        ("take_s2", "%struct.S1"),
-        ("take_s4", "%struct.S3"),
-        ("take_s8", "%struct.S7"),
+        ("take_s1", "i8"),
+        ("take_s2", "i16"),
+        ("take_s4", "i32"),
+        ("take_s4b", "i32"),
+        ("take_s4f", "i32"),
+        ("take_s8", "i64"),
+        ("take_s8b", "i64"),
+        ("take_tup2", "i16"),
+        ("take_tup8", "i64"),
+        ("take_arr2", "i16"),
+        ("take_arr4", "i32"),
+        ("take_arr8", "i64"),
     ] {
         let sig = def_line(&ir, name);
         assert!(
             sig.contains(&format!(", {param_ty} %p1)")),
-            "expected direct {param_ty} for {name}, got: {sig}"
+            "expected Win64 coerced {param_ty} for {name}, got: {sig}"
         );
     }
 
@@ -305,7 +376,9 @@ fn sysv_linux_abi_and_dwarf_remain_unchanged() {
     let ir = emit_module(&m, &opts).expect("emit linux ir").llvm_ir;
     opt_verify(&ir, "x86_64-unknown-linux-gnu");
 
-    assert!(def_line(&ir, "take_vec3").contains(", [3 x float] %p1)"));
+    assert!(def_line(&ir, "take_vec3").contains(", { <2 x float>, float } %p1)"));
+    assert!(def_line(&ir, "vec3_after7").contains("ptr byval([3 x float]) align 8 %p7)"));
+    assert!(def_line(&ir, "take_slice").contains(", %slime.Slice %p1)"));
     assert!(def_line(&ir, "take_vec4").contains(", [4 x float] %p1)"));
     assert!(def_line(&ir, "take_s3").contains(", %struct.S2 %p1)"));
     assert!(def_line(&ir, "take_s12").contains(", %struct.S8 %p1)"));
@@ -321,4 +394,106 @@ fn sysv_linux_abi_and_dwarf_remain_unchanged() {
     opt_verify(&dbg_ir, "x86_64-unknown-linux-gnu debug");
     assert!(dbg_ir.contains("!\"Dwarf Version\", i32 4"));
     assert!(!dbg_ir.contains("!\"CodeView\""));
+}
+
+#[test]
+fn native_c_calls_vec3_after7_live() {
+    let m = build_abi_module();
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O2,
+        tree_shake: false,
+        ..CodegenOptions::default()
+    };
+    let ir = emit_module(&m, &opts).expect("emit native ir").llvm_ir;
+    let harness = r#"
+#include <stdio.h>
+typedef struct { float x, y, z; } vec3_t;
+extern float vec3_after7(float, float, float, float, float, float, float, vec3_t);
+int main(void) {
+    vec3_t v = {3.0f, 4.0f, 12.0f};
+    float r = vec3_after7(1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, v);
+    if (r != 16.0f) {
+        fprintf(stderr, "FAIL vec3_after7: got=%f exp=16.0\n", r);
+        return 1;
+    }
+    return 0;
+}
+"#;
+    let dir = std::env::temp_dir().join(format!("slime_abi_pr2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let exe = dir.join("abi_pr2_live");
+    compile_native(&ir, &exe, &opts, Some(harness)).expect("compile native");
+    let out = Command::new(&exe).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "vec3_after7 failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn win64_extern_c_caller_allocates_temp_copy() {
+    let mut m = Module::new("win64_extern_copy");
+    let eid = slime_mir::ExternFnId(0);
+    m.extern_fns.push(slime_mir::ExternFnDef {
+        id: eid,
+        symbol: "ext_take_vec3".to_owned(),
+        library: None,
+        params: vec![Type::Vec3],
+        param_is_mut_ptr: vec![false],
+        ret: Type::Unit,
+    });
+    let mut ext_stub = Function::new("ext_take_vec3", Type::Unit, sp());
+    ext_stub.add_param("v", Type::Vec3, false, sp());
+    ext_stub.extern_c = Some(eid);
+    let eb = ext_stub.add_block();
+    ext_stub.entry_block = eb;
+    ext_stub.block_mut(eb).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span: sp(),
+    });
+    let ext_fid = m.add_function(ext_stub);
+
+    let mut ext_caller = Function::new("call_ext_vec3", Type::Unit, sp());
+    ext_caller.is_pub = true;
+    let ev = ext_caller.add_param("v", Type::Vec3, false, sp());
+    let eb0 = ext_caller.add_block();
+    let eb1 = ext_caller.add_block();
+    ext_caller.entry_block = eb0;
+    ext_caller.block_mut(eb0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(ext_fid),
+        args: vec![Operand::Copy(Place::local(ev))],
+        dst: None,
+        next: eb1,
+        span: sp(),
+    });
+    ext_caller.block_mut(eb1).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span: sp(),
+    });
+    m.add_function(ext_caller);
+
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O0,
+        native_triple: "x86_64-pc-windows-msvc".to_owned(),
+        tree_shake: false,
+        ..CodegenOptions::default()
+    };
+    // Note: `ops/module.rs:276-281` still declares `extern_fns` with raw `llvm_type`
+    // (untouched here due to PR #230); this test verifies the caller-side temp copy
+    // emitted by `ops/term.rs` so Win64 `dead_on_return` C callees cannot overwrite `%l0`.
+    let ir = emit_module(&m, &opts).expect("emit win64 extern ir").llvm_ir;
+    let ext_call = ir
+        .lines()
+        .find(|l| l.contains("call void @ext_take_vec3("))
+        .unwrap_or_else(|| panic!("missing call to @ext_take_vec3 in:\n{ir}"));
+    assert!(
+        ext_call.contains("call void @ext_take_vec3(ptr ") && !ext_call.contains("ptr %l0"),
+        "Win64 extern_c caller must pass a fresh temp copy, not %l0: {ext_call}"
+    );
 }
