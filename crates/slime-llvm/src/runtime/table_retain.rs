@@ -9,6 +9,10 @@
 //!    `fl_tail`/`fl_len` in SSA registers across the entire loop (storing
 //!    `len`, `fl_tail`, and `fl_len` back once on exit).
 //!
+//! Batch and free-list cursor updates can be duplicated or omitted by
+//! target-specific lowering. Keep that arithmetic free of no-wrap promises
+//! so the optimization level cannot add new integer overflow assumptions.
+//!
 //! Preserves exact row order, single callback invocation per input row,
 //! `gen == u32::MAX` slot exhaustion (`flags = 2`), and RAII drops for
 //! ownership-bearing rows (`type_needs_drop`).
@@ -396,12 +400,12 @@ pub(crate) fn emit_table_retain_mut(
             let hit = em.next_tmp();
             let _ = writeln!(em.out, "  br i1 {z_fast}, label %{batches}, label %{l_ad_fb_hdr}");
             let _ = writeln!(em.out, "{batches}:");
-            let _ = writeln!(em.out, "  {last} = sub nuw i32 {z_slen}, 1");
+            let _ = writeln!(em.out, "  {last} = sub i32 {z_slen}, 1");
             let _ = writeln!(em.out, "  {end} = and i32 {last}, -4");
             let index = row_index(em, &end);
             let _ = writeln!(em.out, "  {tail} = getelementptr inbounds %slime.Slot, ptr {}, {index}", zm.slots);
             let _ = writeln!(em.out, "  {remainder} = and i32 {last}, 3");
-            let _ = writeln!(em.out, "  {count} = add nuw i32 {remainder}, 1");
+            let _ = writeln!(em.out, "  {count} = add i32 {remainder}, 1");
             let _ = writeln!(em.out, "  {hit} = call i1 @__slime_retire_slots4(ptr {}, i32 {end})", zm.slots);
             let _ = writeln!(em.out, "  br label %{l_ad_bulk_hdr}");
             (batches, tail, count, hit)
@@ -852,12 +856,12 @@ fn emit_inline_retire_named(
     let dst = em.next_tmp();
     let t1 = em.next_tmp();
     let nflen = em.next_tmp();
-    let _ = writeln!(em.out, "  {ngen} = add nuw i32 {gen}, 1");
+    let _ = writeln!(em.out, "  {ngen} = add i32 {gen}, 1");
     let _ = writeln!(em.out, "  store i32 {ngen}, ptr {gen_p}");
     let _ = writeln!(em.out, "  store i32 0, ptr {flg_p}");
     let _ = writeln!(em.out, "  {dst} = getelementptr inbounds i32, ptr {}, i32 {tail}", meta.fl);
     let _ = writeln!(em.out, "  store i32 {slot}, ptr {dst}");
-    let _ = writeln!(em.out, "  {t1} = add nuw i32 {tail}, 1");
+    let _ = writeln!(em.out, "  {t1} = add i32 {tail}, 1");
     let ntail = match tail_update {
         TailUpdate::Contiguous => t1,
         TailUpdate::Ring => {
@@ -868,7 +872,7 @@ fn emit_inline_retire_named(
             ntail
         }
     };
-    let _ = writeln!(em.out, "  {nflen} = add nuw i32 {flen}, 1");
+    let _ = writeln!(em.out, "  {nflen} = add i32 {flen}, 1");
     let _ = writeln!(em.out, "  br label %{join_lbl}");
 
     let _ = writeln!(em.out, "{join_lbl}:");

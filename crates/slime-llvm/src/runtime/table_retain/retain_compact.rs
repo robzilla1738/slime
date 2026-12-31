@@ -73,7 +73,7 @@ impl Compaction<'_> {
             "  {dense} = getelementptr inbounds %slime.Slot, ptr {slot}, i32 0, i32 1"
         );
         let _ = writeln!(em.out, "  store i32 {w}, ptr {dense}");
-        let _ = writeln!(em.out, "  {inc} = add nuw i32 {w}, 1");
+        let _ = writeln!(em.out, "  {inc} = add i32 {w}, 1");
         let _ = writeln!(em.out, "  br label %{latch}");
         let _ = writeln!(em.out, "{dead}:");
         if let Some(ty) = self.drop_ty {
@@ -96,7 +96,7 @@ impl Compaction<'_> {
             em.out,
             "  {nl} = phi i32 [ {len}, %{live} ], [ {f}, %{retired} ]"
         );
-        let _ = writeln!(em.out, "  {nr} = add nuw i32 {r}, 1");
+        let _ = writeln!(em.out, "  {nr} = add i32 {r}, 1");
     }
 
     fn select(&self, em: &mut FnEmitter<'_>, cursor: &Cursor, next: &Cursor) {
@@ -140,7 +140,7 @@ impl Compaction<'_> {
         let _ = writeln!(em.out, "  {inc} = zext i1 {push} to i32");
         let _ = writeln!(em.out, "  {dead} = select i1 {exhausted}, i32 2, i32 0");
         let _ = writeln!(em.out, "  {state} = select i1 {keep}, i32 1, i32 {dead}");
-        let _ = writeln!(em.out, "  {updated} = add nuw i32 {generation}, {inc}");
+        let _ = writeln!(em.out, "  {updated} = add i32 {generation}, {inc}");
         let _ = writeln!(em.out, "  store i32 {updated}, ptr {slot}");
         let _ = writeln!(em.out, "  store i32 {state}, ptr {flags}");
         // A live input always implies at least one unused queue cell.
@@ -151,13 +151,13 @@ impl Compaction<'_> {
             self.meta.fl
         );
         let _ = writeln!(em.out, "  store i32 {id}, ptr {dst}");
-        let _ = writeln!(em.out, "  {end} = add nuw i32 {tail}, {inc}");
+        let _ = writeln!(em.out, "  {end} = add i32 {tail}, {inc}");
         let _ = writeln!(em.out, "  {wrap} = icmp eq i32 {end}, {}", self.meta.scap);
         let _ = writeln!(em.out, "  {nt} = select i1 {wrap}, i32 0, i32 {end}");
-        let _ = writeln!(em.out, "  {nl} = add nuw i32 {len}, {inc}");
+        let _ = writeln!(em.out, "  {nl} = add i32 {len}, {inc}");
         let _ = writeln!(em.out, "  {accepted} = zext i1 {keep} to i32");
-        let _ = writeln!(em.out, "  {nw} = add nuw i32 {w}, {accepted}");
-        let _ = writeln!(em.out, "  {nr} = add nuw i32 {r}, 1");
+        let _ = writeln!(em.out, "  {nw} = add i32 {w}, {accepted}");
+        let _ = writeln!(em.out, "  {nr} = add i32 {r}, 1");
     }
 
     pub(crate) fn adaptive(
@@ -179,13 +179,13 @@ impl Compaction<'_> {
         let span = em.next_tmp();
         let large = em.next_tmp();
         let limit = em.next_tmp();
-        let _ = writeln!(em.out, "  {remaining} = sub nuw i32 {len}, {}", start[0]);
+        let _ = writeln!(em.out, "  {remaining} = sub i32 {len}, {}", start[0]);
         let _ = writeln!(em.out, "  {large} = icmp ugt i32 {remaining}, 2048");
         let _ = writeln!(
             em.out,
             "  {span} = select i1 {large}, i32 2048, i32 {remaining}"
         );
-        let _ = writeln!(em.out, "  {limit} = add nuw i32 {}, {span}", start[0]);
+        let _ = writeln!(em.out, "  {limit} = add i32 {}, {span}", start[0]);
         let _ = writeln!(em.out, "  {enough} = icmp uge i32 {remaining}, 256");
         let _ = writeln!(em.out, "  br i1 {enough}, label %{sample}, label %{choose}");
         let _ = writeln!(em.out, "{sample}:");
@@ -210,7 +210,7 @@ impl Compaction<'_> {
         let bounded = em.next_tmp();
         let _ = writeln!(
             em.out,
-            "  {space} = sub nuw i32 {}, {}",
+            "  {space} = sub i32 {}, {}",
             self.meta.scap, start[2]
         );
         let _ = writeln!(em.out, "  {fits} = icmp ule i32 {span}, {space}");
@@ -230,7 +230,7 @@ impl Compaction<'_> {
         } else {
             count
         };
-        let _ = writeln!(em.out, "  {bounded} = add nuw i32 {}, {count}", start[0]);
+        let _ = writeln!(em.out, "  {bounded} = add i32 {}, {count}", start[0]);
         // Near the end, repeated keep decisions could leave just one
         // cell available for every batch. Use the wrap-aware loop there.
         let edge = em.next_tmp();
