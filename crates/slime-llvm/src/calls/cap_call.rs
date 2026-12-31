@@ -676,6 +676,9 @@ impl<'a> FnEmitter<'a> {
                     let (dp, _) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.cap_fill_byte_table_direct(&dp, &dty, &out_p, &out_l)?;
                 }
+                let bp = self.next_tmp();
+                let _ = writeln!(self.out, "  {bp} = load ptr, ptr {out_p}");
+                let _ = writeln!(self.out, "  call void @slime_cap_process_free_buf(ptr {bp})");
             }
             ("Process", "child_pipe_free") => {
                 let (h, _) = self.eval_operand(&args[0])?;

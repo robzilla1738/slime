@@ -175,26 +175,19 @@ fn handle_meta(session: &mut ReplSession, cmd: &str, json: bool) -> Result<bool,
             }
         }
         ":grant" => {
-            let sub_args: Vec<&str> = rest.split_whitespace().collect();
-            match sub_args.as_slice() {
-                ["fs", dir] => {
-                    session.io_cfg.fs_root = Some((Path::new(dir).to_path_buf(), false));
-                    session.declared_caps.insert("Fs".to_owned());
-                }
-                ["fs", dir, "ro"] => {
-                    session.io_cfg.fs_root = Some((Path::new(dir).to_path_buf(), true));
-                    session.declared_caps.insert("Fs".to_owned());
-                }
-                ["net", spec] => {
-                    session.io_cfg.net_grant.push((*spec).to_owned());
-                    validate_io_config(&session.io_cfg)?;
-                    session.declared_caps.insert("Net".to_owned());
-                }
-                ["db", path] => {
-                    session.io_cfg.db_grant = Some((*path).to_owned());
-                    session.declared_caps.insert("Db".to_owned());
-                }
-                _ => return Err("usage: :grant fs <dir> [ro] | net <spec> | db <path>".into()),
+            if let Some(fs_rest) = rest.strip_prefix("fs ") {
+                let (dir, ro) = parse_grant_fs(fs_rest)?;
+                session.io_cfg.fs_root = Some((Path::new(&dir).to_path_buf(), ro));
+                session.declared_caps.insert("Fs".to_owned());
+            } else if let Some(spec) = rest.strip_prefix("net ").map(str::trim).filter(|s| !s.is_empty()) {
+                session.io_cfg.net_grant.push(spec.to_owned());
+                validate_io_config(&session.io_cfg)?;
+                session.declared_caps.insert("Net".to_owned());
+            } else if let Some(path) = rest.strip_prefix("db ").map(str::trim).filter(|s| !s.is_empty()) {
+                session.io_cfg.db_grant = Some(unquote_repl_arg(path)?);
+                session.declared_caps.insert("Db".to_owned());
+            } else {
+                return Err("usage: :grant fs <dir> [ro] | net <spec> | db <path>".into());
             }
             if json {
                 println!(
@@ -306,6 +299,46 @@ fn handle_meta(session: &mut ReplSession, cmd: &str, json: bool) -> Result<bool,
     Ok(false)
 }
 
+fn unquote_repl_arg(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if let Some(after_open) = t.strip_prefix('"') {
+        let inner = after_open
+            .strip_suffix('"')
+            .ok_or_else(|| "unclosed quote in REPL command".to_owned())?;
+        Ok(inner.to_owned())
+    } else {
+        Ok(t.to_owned())
+    }
+}
+
+fn parse_grant_fs(raw: &str) -> Result<(String, bool), String> {
+    let t = raw.trim();
+    if let Some(after_open) = t.strip_prefix('"') {
+        let end = after_open
+            .find('"')
+            .ok_or_else(|| "unclosed quote in :grant fs path".to_owned())?;
+        let dir = after_open[..end].to_owned();
+        let tail = after_open[end + 1..].trim();
+        let ro = match tail {
+            "" => false,
+            "ro" => true,
+            _ => return Err("usage: :grant fs <dir> [ro]".into()),
+        };
+        if dir.is_empty() {
+            return Err("usage: :grant fs <dir> [ro]".into());
+        }
+        return Ok((dir, ro));
+    }
+    let (dir, ro) = match t.strip_suffix(" ro") {
+        Some(before) => (before.trim(), true),
+        None => (t, false),
+    };
+    if dir.is_empty() {
+        return Err("usage: :grant fs <dir> [ro]".into());
+    }
+    Ok((dir.to_owned(), ro))
+}
+
 pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
     let args = parse_args(raw).map_err(CliError::usage)?;
     let mut session = ReplSession::new(args.io_cfg, args.caps);
@@ -327,6 +360,15 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
             .read_line(&mut line)
             .map_err(|e| CliError::runtime(format!("stdin read failed: {e}")))?;
         if n == 0 {
+            if !pending.trim().is_empty() {
+                had_error = true;
+                let msg = "unterminated input at EOF (unclosed delimiter)";
+                if args.json {
+                    println!(r#"{{"ok":false,"error":"{msg}"}}"#);
+                } else {
+                    eprintln!("error: {msg}");
+                }
+            }
             break;
         }
         let trimmed = line.trim();

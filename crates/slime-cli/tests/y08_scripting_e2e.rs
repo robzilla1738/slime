@@ -649,3 +649,156 @@ fn repl_warm_latency_and_shebang_error_line_and_bad_notebook_controls() {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&copy_dir);
 }
+
+#[test]
+fn r2_review_regressions_notebook_repl_arg0_and_orphan_grandchild() {
+    let dir = unique_dir("r2 regs");
+    let data_dir = dir.join("spaced root");
+    fs::create_dir_all(&data_dir).expect("create spaced dir");
+    fs::write(data_dir.join("a.txt"), "ok").expect("write fixture");
+    let dp = data_dir.to_str().expect("utf8");
+
+    // 1. Notebook: top-level helper fn outside main(), cell-defined fn, multi-let + trailing stmt,
+    //    inner block `let` (not exported), unrelated edit preserves ALL bindings + cell items.
+    let nb = dir.join("rich_nb.slime");
+    let orig_nb = r#"fn outer_mul(n: i32) -> i32 {
+    n * 2
+}
+
+pub fn main() uses { Console } {
+    // @cell id=setup title="Multi binding" view=value
+    let a = outer_mul(5)
+    let b = {
+        let shadow_tmp = 99
+        shadow_tmp - 96
+    }
+    fn cell_add(x: i32, y: i32) -> i32 { x + y }
+    println("setup-ran")
+    // @end-cell
+
+    // @cell id=indep title="Independent" view=value
+    let label = "v1"
+    // @end-cell
+
+    // @cell id=use_all title="Uses both lets and cell fn" view=value
+    let total = cell_add(a, b)
+    // @end-cell
+}
+"#;
+    fs::write(&nb, orig_nb).expect("write rich nb");
+    let np = nb.to_str().expect("utf8");
+    assert!(run_slime(&["check", np]).status.success(), "rich_nb must pass slime check");
+
+    let r1 = run_slime(&["notebook", "run", np, "--use", "Console", "--json"]);
+    assert!(r1.status.success(), "rich_nb run1 failed: {}", String::from_utf8_lossy(&r1.stderr));
+    let j1 = parse_stdout_json(&r1);
+    let cells1 = j1.get("cells").and_then(JsonValue::as_array).expect("cells1");
+    assert_eq!(cells1[2].get("value").and_then(JsonValue::as_str), Some("13"));
+
+    // Edit unrelated cell `indep` -> `setup` reused (still restores `a`, `b`, `cell_add`),
+    // `use_all` reused cleanly or recomputed with value 13!
+    let r2 = run_slime(&["notebook", "edit", np, "--use", "Console", "--cell", "indep", "--code", "let label = \"v2\"", "--json"]);
+    assert!(r2.status.success(), "rich_nb edit failed: {}", String::from_utf8_lossy(&r2.stderr));
+    let j2 = parse_stdout_json(&r2);
+    let cells2 = j2.get("cells").and_then(JsonValue::as_array).expect("cells2");
+    assert_eq!(cells2[0].get("rerun"), Some(&JsonValue::Bool(false)));
+    assert_eq!(cells2[1].get("rerun"), Some(&JsonValue::Bool(true)));
+    assert_eq!(cells2[2].get("value").and_then(JsonValue::as_str), Some("13"));
+
+    // Force-rerun `use_all` by editing it directly while `setup` stays cached from snapshot!
+    let r3 = run_slime(&["notebook", "edit", np, "--use", "Console", "--cell", "use_all", "--code", "let total = cell_add(a, b) + 7", "--json"]);
+    assert!(r3.status.success(), "rich_nb reuse edit failed: {}", String::from_utf8_lossy(&r3.stderr));
+    let j3 = parse_stdout_json(&r3);
+    let cells3 = j3.get("cells").and_then(JsonValue::as_array).expect("cells3");
+    assert_eq!(cells3[0].get("rerun"), Some(&JsonValue::Bool(false)));
+    assert_eq!(cells3[2].get("value").and_then(JsonValue::as_str), Some("20"));
+
+    // Failed edit (syntax error) and marker injection MUST NOT modify file on disk.
+    let before_bad = fs::read_to_string(&nb).expect("read nb");
+    assert!(!run_slime(&["notebook", "edit", np, "--cell", "indep", "--code", "let = broken"]).status.success());
+    assert_eq!(fs::read_to_string(&nb).expect("read after bad"), before_bad);
+    assert!(!run_slime(&["notebook", "edit", np, "--cell", "indep", "--code", "let z = 1\n// @end-cell\nlet y = 2"]).status.success());
+    assert_eq!(fs::read_to_string(&nb).expect("read after marker"), before_bad);
+
+    // 2. REPL: spaced `:grant fs ... ro`, char/block-comment delimiters, dynamic `str` slice,
+    //    `:save` exports valid `.slime` with bare non-unit expr, EOF unclosed `{` exits non-zero.
+    let exported = dir.join("exported.slime");
+    let repl_input = format!(
+        ":grant fs {dp} ro\nmatch Fs.read_bytes(\"a.txt\") {{ Ok(_) => \"R_OK\", Err(_) => \"R_ERR\" }}\n/* {{ */ let brace = '{{'\nlet dyn_own = \"hello\".to_string()\ndyn_own.as_str()\n42\n:save {}\n",
+        exported.display()
+    );
+    let rep = run_repl(&["--json"], &repl_input);
+    assert!(rep.status.success(), "repl r2 failed:\nstdout={}\nstderr={}", String::from_utf8_lossy(&rep.stdout), String::from_utf8_lossy(&rep.stderr));
+    let rtxt = String::from_utf8_lossy(&rep.stdout);
+    assert!(rtxt.contains("R_OK"), "spaced :grant fs ro failed: {rtxt}");
+    assert!(rtxt.contains("hello"), "dynamic str slice failed: {rtxt}");
+    assert!(exported.is_file(), "expected exported.slime");
+    let chk = run_slime(&["check", exported.to_str().expect("utf8")]);
+    assert!(chk.status.success(), "exported.slime failed slime check:\n{}\n{}", fs::read_to_string(&exported).unwrap_or_default(), String::from_utf8_lossy(&chk.stderr));
+
+    let eof_bad = run_repl(&["--strict"], "let x = {\n  1\n");
+    assert!(!eof_bad.status.success(), "unclosed delimiter at EOF must exit non-zero");
+
+    // 3. `ScriptBackend::Native` preserves `Process.arg(0)` as script path.
+    #[cfg(unix)]
+    {
+        let arg0_script = dir.join("arg0_check.slime");
+        fs::write(
+            &arg0_script,
+            "pub fn main() uses { Process, Console } {\n    println(\"{Process.arg(0u32)}\")\n}\n",
+        )
+        .expect("write arg0 script");
+        let ap = arg0_script.to_str().expect("utf8");
+        let vm_out = run_slime(&["script", "run", ap, "--backend", "vm"]);
+        let nat_out = run_slime(&["script", "run", ap, "--backend", "native"]);
+        assert!(vm_out.status.success() && nat_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&nat_out.stdout).trim(), ap);
+        assert_eq!(String::from_utf8_lossy(&vm_out.stdout).trim(), ap);
+
+        // 4. Child spawning background grandchild holding stdout/stderr with NO `; wait`
+        //    must return quickly on VM & native with zero leaked PID.
+        let pid_file = dir.join("orphan_gc.pid");
+        let orphan_script = dir.join("orphan_pipe.slime");
+        fs::write(
+            &orphan_script,
+            format!(
+                r#"pub fn main() -> i32 uses {{ Process }} {{
+    let sc = match Process.child_scope_open() {{
+        Ok(h) => h,
+        Err(_) => return 10,
+    }}
+    let args = "-c\u{{0}}sleep 30 & echo $! > '{}'".as_bytes()
+    let r = Process.child_run_piped(sc, "/bin/sh", args, "".as_bytes(), 250u64, 4096u64)
+    let _ = Process.child_scope_close(sc, 50u64)
+    match r {{
+        Ok(_) => 0,
+        Err(_) => 0,
+    }}
+}}
+"#,
+                pid_file.display()
+            ),
+        )
+        .expect("write orphan script");
+        let op = orphan_script.to_str().expect("utf8");
+        for mode in ["vm", "native"] {
+            let _ = fs::remove_file(&pid_file);
+            let t0 = Instant::now();
+            let out = run_slime(&["script", "run", op, "--backend", mode]);
+            assert!(
+                out.status.success() && t0.elapsed() < Duration::from_secs(5),
+                "orphan grandchild hung on {mode}: {:?} elapsed={:?}\nstderr={}",
+                out.status.code(),
+                t0.elapsed(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if let Ok(raw_pid) = fs::read_to_string(&pid_file) {
+                if let Ok(gpid) = raw_pid.trim().parse::<u32>() {
+                    std::thread::sleep(Duration::from_millis(150));
+                    assert!(!pid_alive(gpid), "orphan grandchild pid {gpid} leaked on {mode}");
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

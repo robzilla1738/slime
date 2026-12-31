@@ -67,6 +67,12 @@ void slime_child_scope_destroy(slime_child_scope_t *scope, uint64_t grace_ms);
 /* Return OS PID of the spawned grandchild/child (0 if invalid or reaped). */
 uint64_t slime_child_scope_pid(slime_child_scope_t *scope, uint64_t child_id);
 
+/* Return monotonic clock in milliseconds (0 if unsupported). */
+uint64_t slime_child_scope_now_ms(void);
+
+/* Create a cloexec pipe pair (optionally non-blocking on both ends). */
+int slime_child_scope_make_pipe(int fds[2], int nonblock);
+
 #ifdef __cplusplus
 }
 #endif

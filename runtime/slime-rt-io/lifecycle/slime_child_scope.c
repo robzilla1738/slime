@@ -142,6 +142,14 @@ uint32_t slime_child_scope_create(slime_child_scope_t **out_scope) {
     return SLIME_CHILD_OK;
 }
 
+uint64_t slime_child_scope_now_ms(void) { return (uint64_t)GetTickCount64(); }
+
+int slime_child_scope_make_pipe(int fds[2], int nonblock) {
+    (void)fds;
+    (void)nonblock;
+    return -1;
+}
+
 uint32_t slime_child_scope_spawn(
     slime_child_scope_t *scope,
     char *const argv[],
@@ -470,6 +478,12 @@ static int make_cloexec_pipe(int fds[2], int nonblock) {
     }
     return 0;
 #endif
+}
+
+uint64_t slime_child_scope_now_ms(void) { return posix_now_ns() / 1000000ULL; }
+
+int slime_child_scope_make_pipe(int fds[2], int nonblock) {
+    return make_cloexec_pipe(fds, nonblock);
 }
 
 static int make_death_socketpair(int fds[2]) {

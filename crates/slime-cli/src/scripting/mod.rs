@@ -833,14 +833,25 @@ pub(crate) fn run_script(
                         .into(),
                 );
             }
+            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
             let tmp_bin = std::env::temp_dir().join(format!(
-                "slime_script_run_{}_{}{}",
+                "slime_script_run_{}_{}_{seq}_{nanos}{}",
                 prepared.stem,
                 std::process::id(),
                 std::env::consts::EXE_SUFFIX
             ));
             let _ = prepare_native_binary(prepared, &tmp_bin, false, OptLevel::O2)?;
             let mut cmd = ProcessCommand::new(&tmp_bin);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.arg0(&prepared.path);
+            }
             cmd.args(script_args);
             io_cfg.apply_native_env(&mut cmd);
             let output_res = cmd.output();

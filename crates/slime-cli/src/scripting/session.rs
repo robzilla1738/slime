@@ -101,13 +101,6 @@ impl TypedVal {
                 }
                 Self::Array(out)
             }
-            (_, Value::Array(items)) => {
-                let mut out = Vec::with_capacity(items.len());
-                for iv in items {
-                    out.push(Self::from_vm(mir, &MirType::Unit, iv)?);
-                }
-                Self::Array(out)
-            }
             (MirType::Struct(sid), Value::Struct { fields, .. }) => {
                 let def = &mir.structs[sid.index()];
                 let mut out = Vec::with_capacity(fields.len());
@@ -450,7 +443,14 @@ impl TypedVal {
                 let n = jv
                     .get("v")
                     .and_then(|v| match v {
-                        JsonValue::Number(n) if n.is_finite() => Some(*n as i32),
+                        JsonValue::Number(n)
+                            if n.is_finite()
+                                && n.fract() == 0.0
+                                && *n >= f64::from(i32::MIN)
+                                && *n <= f64::from(i32::MAX) =>
+                        {
+                            Some(*n as i32)
+                        }
                         _ => None,
                     })
                     .ok_or_else(|| "invalid i32 snapshot value".to_owned())?;
@@ -697,10 +697,41 @@ pub(crate) struct CellBinding {
     pub digest: String,
 }
 
+impl CellBinding {
+    pub(crate) fn to_json(&self) -> String {
+        format!(
+            "{{\"name\":\"{}\",\"ty\":\"{}\",\"value\":{},\"digest\":\"{}\"}}",
+            json_escape(&self.name),
+            json_escape(&self.ty_src),
+            self.value.to_canonical_json(),
+            json_escape(&self.digest)
+        )
+    }
+
+    pub(crate) fn from_json(jv: &JsonValue) -> Result<Self, String> {
+        let str_req = |k: &str| {
+            jv.get(k)
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("cell binding missing `{k}`"))
+        };
+        Ok(Self {
+            name: str_req("name")?,
+            ty_src: str_req("ty")?,
+            value: TypedVal::from_json(
+                jv.get("value")
+                    .ok_or_else(|| "cell binding missing `value`".to_owned())?,
+            )?,
+            digest: str_req("digest")?,
+        })
+    }
+}
+
 /// Snapshot of session state before/after a cell executes (supports `:undo` / `step-back`).
 #[derive(Clone, Debug)]
 pub(crate) struct SessionSnapshot {
     pub source: String,
+    pub ty_src: String,
     pub items_len: usize,
     pub bindings: Vec<CellBinding>,
     pub value_text: String,
@@ -754,9 +785,10 @@ impl ReplSession {
         }
     }
 
-    fn push_snapshot(&mut self, source: &str, value_text: &str, digest: &str) {
+    fn push_snapshot(&mut self, source: &str, ty_src: &str, value_text: &str, digest: &str) {
         self.history.push(SessionSnapshot {
             source: source.to_owned(),
+            ty_src: ty_src.to_owned(),
             items_len: self.items.len(),
             bindings: self.bindings.clone(),
             value_text: value_text.to_owned(),
@@ -873,7 +905,7 @@ impl ReplSession {
             verify_mir(&mut mir).map_err(|diags| render_diags("<repl>", &src, &diags, false))?;
             self.items = candidate_items;
             let digest = digest_str(code);
-            self.push_snapshot(code, "defined", &digest);
+            self.push_snapshot(code, "item", "defined", &digest);
             return Ok(CellEvalOutput {
                 ty_src: "item".to_owned(),
                 value: TypedVal::Unit,
@@ -900,14 +932,24 @@ impl ReplSession {
             code.to_owned()
         };
         let (inferred_ty, _) = self.probe_type(&params, &body)?;
+        // Materialize `str` cells to owned `String` so non-static slices snapshot cleanly
+        // without changing the binding's Slime type (`str`).
+        let materialize_str = inferred_ty == "str";
         let fn_name = format!("__repl_cell_{cell_id}");
         let ret_clause = if inferred_ty == "()" || inferred_ty == "unit" || inferred_ty == "<error>" {
             String::new()
+        } else if materialize_str {
+            " -> String".to_owned()
         } else {
             format!(" -> {inferred_ty}")
         };
+        let eval_body = if materialize_str {
+            format!("let __repl_s = {{\n        {body}\n    }}\n    __repl_s.to_string()")
+        } else {
+            body
+        };
         let src = format!(
-            "{}\npub fn {fn_name}({}){ret_clause}{} {{\n    {body}\n}}\n",
+            "{}\npub fn {fn_name}({}){ret_clause}{} {{\n    {eval_body}\n}}\n",
             self.items.join("\n"),
             params.join(", "),
             self.uses_clause()
@@ -942,7 +984,11 @@ impl ReplSession {
         let raw_val = exec_res.map_err(|e| format!("{e}"))?;
         host_caps.flush_io_log(&self.io_cfg)?;
 
-        let ty_src = mir_type_to_slime(&mir, &ret_ty).unwrap_or_else(|_| format!("{ret_ty:?}"));
+        let ty_src = if materialize_str {
+            "str".to_owned()
+        } else {
+            mir_type_to_slime(&mir, &ret_ty).unwrap_or_else(|_| format!("{ret_ty:?}"))
+        };
         let value = TypedVal::from_vm(&mir, &ret_ty, &raw_val)?;
         let value_text = value.display();
         let digest = digest_str(&format!("{}\n{}", value.to_canonical_json(), stdout));
@@ -964,7 +1010,7 @@ impl ReplSession {
         } else {
             None
         };
-        self.push_snapshot(code, &value_text, &digest);
+        self.push_snapshot(code, &ty_src, &value_text, &digest);
         Ok(CellEvalOutput {
             ty_src,
             value,
@@ -991,10 +1037,23 @@ impl ReplSession {
                 continue;
             }
             out.push_str(&format!("    // @cell id=cell_{}\n", idx + 1));
-            for line in s.lines() {
-                out.push_str("    ");
-                out.push_str(line);
-                out.push('\n');
+            let is_stmt = s.starts_with("let ")
+                || s.starts_with("return ")
+                || matches!(snap.ty_src.as_str(), "()" | "unit" | "item");
+            if is_stmt {
+                for line in s.lines() {
+                    out.push_str("    ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            } else {
+                out.push_str("    let _ = {\n");
+                for line in s.lines() {
+                    out.push_str("        ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                out.push_str("    }\n");
             }
             out.push_str("    // @end-cell\n");
         }
@@ -1014,11 +1073,22 @@ pub(crate) fn is_top_level_item(code: &str) -> bool {
     PREFIXES.iter().any(|p| trimmed.starts_with(p))
 }
 
-/// Extracts `(name, is_mut)` from a simple `let [mut] <ident> [: <ty>] = <expr>` statement.
+/// Extracts `(name, is_mut)` from a single top-level `let [mut] <ident> [: <ty>] = <expr>` statement.
 pub(crate) fn parse_let_binding(code: &str) -> Option<(String, bool)> {
-    // Only treat single-statement `let` bindings as persistent REPL/cell variables.
-    if code.contains('\n') && code.lines().filter(|l| l.trim_start().starts_with("let ")).count() > 1 {
-        return None;
+    // Reject multi-statement snippets with more than one `let` at delimiter depth 0,
+    // while allowing nested block `let`s inside `let x = { let tmp = ...; tmp }`.
+    if code.contains('\n') {
+        let mut depth = 0i32;
+        let mut top_lets = 0usize;
+        for line in code.lines() {
+            if depth == 0 && line.trim_start().starts_with("let ") {
+                top_lets += 1;
+            }
+            depth += delimiter_balance(line);
+        }
+        if top_lets > 1 {
+            return None;
+        }
     }
     let rest = code.trim_start().strip_prefix("let ")?;
     let (is_mut, rest) = match rest.strip_prefix("mut ") {
@@ -1040,50 +1110,79 @@ pub(crate) fn parse_let_binding(code: &str) -> Option<(String, bool)> {
     None
 }
 
-/// Lexer-aware identifier collector (ignores `//` line comments, nested `/* */` comments, and strings).
+/// Extracts the declared item name from a top-level `fn`/`struct`/`enum`/`trait`/`type`/`const` item.
+pub(crate) fn parse_item_name(code: &str) -> Option<String> {
+    let mut rest = code.trim_start();
+    if let Some(after_pub) = rest.strip_prefix("pub ") {
+        rest = after_pub.trim_start();
+    }
+    for kw in ["fn ", "struct ", "enum ", "trait ", "type ", "const "] {
+        if let Some(after_kw) = rest.strip_prefix(kw) {
+            let after_kw = after_kw.trim_start();
+            let len = after_kw
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if len > 0 {
+                return Some(after_kw[..len].to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Advances `i` past a `//` line comment, nested `/* */` comment, or `"..."`/`'...'` literal.
+/// Returns `true` when trivia or a literal was consumed.
+fn skip_trivia_or_literal(bytes: &[u8], i: &mut usize) -> bool {
+    let start = *i;
+    if start + 1 < bytes.len() && bytes[start] == b'/' && bytes[start + 1] == b'/' {
+        while *i < bytes.len() && bytes[*i] != b'\n' {
+            *i += 1;
+        }
+        return true;
+    }
+    if start + 1 < bytes.len() && bytes[start] == b'/' && bytes[start + 1] == b'*' {
+        let mut depth = 1usize;
+        *i += 2;
+        while *i < bytes.len() && depth > 0 {
+            if *i + 1 < bytes.len() && bytes[*i] == b'/' && bytes[*i + 1] == b'*' {
+                depth += 1;
+                *i += 2;
+            } else if *i + 1 < bytes.len() && bytes[*i] == b'*' && bytes[*i + 1] == b'/' {
+                depth -= 1;
+                *i += 2;
+            } else {
+                *i += 1;
+            }
+        }
+        return true;
+    }
+    if bytes[start] == b'"' || bytes[start] == b'\'' {
+        let quote = bytes[start];
+        *i += 1;
+        while *i < bytes.len() {
+            if bytes[*i] == b'\\' {
+                *i = (*i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[*i] == quote {
+                *i += 1;
+                break;
+            }
+            *i += 1;
+        }
+        return true;
+    }
+    false
+}
+
+/// Lexer-aware identifier collector (ignores `//` line comments, nested `/* */` comments, and strings/chars).
 pub(crate) fn collect_identifiers(code: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let bytes = code.as_bytes();
     let mut i = 0usize;
-    let mut block_depth = 0usize;
     while i < bytes.len() {
-        if block_depth > 0 {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                block_depth += 1;
-                i += 2;
-            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            block_depth = 1;
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let quote = bytes[i];
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+        if skip_trivia_or_literal(bytes, &mut i) {
             continue;
         }
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
@@ -1108,31 +1207,13 @@ pub(crate) fn collect_identifiers(code: &str) -> BTreeSet<String> {
     out
 }
 
-/// Counts unmatched `{`, `(`, `[` delimiters outside comments/strings for multiline REPL input.
+/// Counts unmatched `{`, `(`, `[` delimiters outside comments/strings/char literals.
 pub(crate) fn delimiter_balance(code: &str) -> i32 {
     let bytes = code.as_bytes();
     let mut i = 0usize;
     let mut depth = 0i32;
     while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+        if skip_trivia_or_literal(bytes, &mut i) {
             continue;
         }
         match bytes[i] {

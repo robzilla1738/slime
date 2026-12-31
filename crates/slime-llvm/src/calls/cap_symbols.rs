@@ -222,7 +222,9 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
                             }
                             "slime_cap_process_read_bytes"
                             | "slime_cap_process_stdin_readline"
-                            | "slime_cap_process_current_dir" => {
+                            | "slime_cap_process_current_dir"
+                            | "slime_cap_process_child_pipe_stdout"
+                            | "slime_cap_process_child_pipe_stderr" => {
                                 syms.insert("slime_cap_process_free_buf");
                             }
                             "slime_cap_http_encode_response" => {

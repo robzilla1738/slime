@@ -17,7 +17,8 @@ use crate::cap_providers::RunIoConfig;
 use crate::commands::json_escape;
 use crate::scripting::digest_str;
 use crate::scripting::session::{
-    collect_identifiers, parse_let_binding, CellBinding, ReplSession, TypedVal,
+    collect_identifiers, delimiter_balance, is_top_level_item, parse_item_name,
+    parse_let_binding, CellBinding, CellEvalOutput, ReplSession, TypedVal,
 };
 
 /// Requested display view for a notebook cell.
@@ -72,6 +73,8 @@ pub(crate) struct CellSnapshot {
     pub input_hash: String,
     pub ty_src: String,
     pub bound_name: Option<String>,
+    pub bindings: Vec<CellBinding>,
+    pub items: Vec<String>,
     pub value: TypedVal,
     pub value_text: String,
     pub stdout: String,
@@ -95,12 +98,20 @@ impl CellSnapshot {
             o.map(|s| format!("\"{}\"", json_escape(s)))
                 .unwrap_or_else(|| "null".to_owned())
         };
+        let bindings_json: Vec<String> = self.bindings.iter().map(CellBinding::to_json).collect();
+        let items_json: Vec<String> = self
+            .items
+            .iter()
+            .map(|s| format!("\"{}\"", json_escape(s)))
+            .collect();
         format!(
-            "{{\"id\":\"{}\",\"code_hash\":\"{}\",\"input_hash\":\"{}\",\"ty\":\"{}\",\"bound_name\":{bname},\"value\":{},\"value_text\":\"{}\",\"stdout\":\"{}\",\"digest\":\"{}\",\"elapsed_ms\":{:.3},\"view\":\"{}\",\"table_text\":{},\"plot_ascii\":{},\"plot_svg\":{},\"rerun\":{}}}",
+            "{{\"id\":\"{}\",\"code_hash\":\"{}\",\"input_hash\":\"{}\",\"ty\":\"{}\",\"bound_name\":{bname},\"bindings\":[{}],\"items\":[{}],\"value\":{},\"value_text\":\"{}\",\"stdout\":\"{}\",\"digest\":\"{}\",\"elapsed_ms\":{:.3},\"view\":\"{}\",\"table_text\":{},\"plot_ascii\":{},\"plot_svg\":{},\"rerun\":{}}}",
             json_escape(&self.id),
             json_escape(&self.code_hash),
             json_escape(&self.input_hash),
             json_escape(&self.ty_src),
+            bindings_json.join(","),
+            items_json.join(","),
             self.value.to_canonical_json(),
             json_escape(&self.value_text),
             json_escape(&self.stdout),
@@ -132,12 +143,29 @@ impl CellSnapshot {
                 _ => None,
             })
             .unwrap_or(0.0);
+        let bindings = jv
+            .get("bindings")
+            .and_then(JsonValue::as_array)
+            .map(|arr| arr.iter().map(CellBinding::from_json).collect::<Result<Vec<_>, _>>())
+            .transpose()?
+            .unwrap_or_default();
+        let items = jv
+            .get("items")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             id: str_req("id")?,
             code_hash: str_req("code_hash")?,
             input_hash: str_req("input_hash")?,
             ty_src: str_req("ty")?,
             bound_name: jv.get("bound_name").and_then(JsonValue::as_str).map(str::to_owned),
+            bindings,
+            items,
             value,
             value_text: str_req("value_text")?,
             stdout: str_req("stdout")?,
@@ -155,6 +183,7 @@ impl CellSnapshot {
 /// Complete persisted notebook state including step-back history snapshots.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NotebookState {
+    pub preamble_hash: String,
     pub cells: Vec<CellSnapshot>,
     pub notebook_digest: String,
     pub history: Vec<Vec<CellSnapshot>>,
@@ -175,6 +204,11 @@ impl NotebookState {
             .map_err(|e| format!("failed to read notebook state `{}`: {e}", path.display()))?;
         let jv = parse_json(&raw).map_err(|e| format!("invalid notebook state JSON: {e:?}"))?;
         let cells = decode_cell_list(jv.get("cells"))?;
+        let preamble_hash = jv
+            .get("preamble_hash")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| digest_str(""));
         let digest = jv
             .get("notebook_digest")
             .and_then(JsonValue::as_str)
@@ -191,6 +225,7 @@ impl NotebookState {
             .transpose()?
             .unwrap_or_default();
         Ok(Self {
+            preamble_hash,
             cells,
             notebook_digest: digest,
             history,
@@ -213,7 +248,8 @@ impl NotebookState {
             })
             .collect();
         format!(
-            "{{\"schema_version\":1,\"notebook_digest\":\"{}\",\"cells\":[{}],\"history\":[{}]}}",
+            "{{\"schema_version\":1,\"preamble_hash\":\"{}\",\"notebook_digest\":\"{}\",\"cells\":[{}],\"history\":[{}]}}",
+            json_escape(&self.preamble_hash),
             json_escape(&self.notebook_digest),
             cells.join(","),
             hist.join(",")
@@ -265,15 +301,29 @@ fn parse_cell_header(header: &str, line_no: usize) -> Result<(String, Option<Str
 
 fn collect_cell_defines(body: &str) -> Vec<String> {
     let mut defs = Vec::new();
-    for line in body.lines() {
-        let t = line.trim();
-        if let Some((name, _)) = parse_let_binding(t) {
-            if !defs.contains(&name) {
-                defs.push(name);
+    for stmt in split_top_level_statements(body) {
+        let t = stmt.trim();
+        let name = parse_let_binding(t)
+            .map(|(n, _)| n)
+            .or_else(|| parse_item_name(t));
+        if let Some(n) = name {
+            if !defs.contains(&n) {
+                defs.push(n);
             }
         }
     }
     defs
+}
+
+fn is_main_fn_header(trimmed: &str) -> bool {
+    let rest = trimmed.strip_prefix("pub ").map_or(trimmed, str::trim_start);
+    let Some(after_fn) = rest.strip_prefix("fn ") else {
+        return false;
+    };
+    let after_fn = after_fn.trim_start();
+    after_fn
+        .strip_prefix("main")
+        .is_some_and(|tail| tail.starts_with('(') || tail.starts_with(char::is_whitespace))
 }
 
 struct PendingCell {
@@ -284,11 +334,15 @@ struct PendingCell {
     lines: Vec<String>,
 }
 
-/// Parses `// @cell ...` / `// @end-cell` regions from a normal `.slime` file and computes DAG deps.
-pub(crate) fn parse_notebook(source: &str) -> Result<Vec<NotebookCell>, String> {
+/// Parses file-level items outside `fn main()` together with `// @cell ...` / `// @end-cell` blocks.
+pub(crate) fn parse_notebook_with_items(source: &str) -> Result<(Vec<String>, Vec<NotebookCell>), String> {
+    let mut preamble_items = Vec::new();
     let mut cells = Vec::new();
     let mut cur: Option<PendingCell> = None;
     let mut seen_ids = BTreeSet::new();
+    let mut outside_depth = 0i32;
+    let mut active_item: Option<Vec<String>> = None;
+
     for (idx, line) in source.lines().enumerate() {
         let line_no = idx + 1;
         let trimmed = line.trim();
@@ -307,7 +361,9 @@ pub(crate) fn parse_notebook(source: &str) -> Result<Vec<NotebookCell>, String> 
                 start_line: line_no,
                 lines: Vec::new(),
             });
-        } else if trimmed == "// @end-cell" {
+            continue;
+        }
+        if trimmed == "// @end-cell" {
             let pending = cur
                 .take()
                 .ok_or_else(|| format!("line {line_no}: `// @end-cell` without matching `// @cell`"))?;
@@ -323,8 +379,29 @@ pub(crate) fn parse_notebook(source: &str) -> Result<Vec<NotebookCell>, String> 
                 start_line: pending.start_line,
                 end_line: line_no,
             });
-        } else if let Some(ref mut pending) = cur {
+            continue;
+        }
+        if let Some(ref mut pending) = cur {
             pending.lines.push(line.to_owned());
+            continue;
+        }
+        let depth_before = outside_depth;
+        if let Some(ref mut item_lines) = active_item {
+            item_lines.push(line.to_owned());
+        } else if depth_before == 0
+            && !trimmed.is_empty()
+            && !trimmed.starts_with("//")
+            && !is_main_fn_header(trimmed)
+            && is_top_level_item(trimmed)
+        {
+            active_item = Some(vec![line.to_owned()]);
+        }
+        outside_depth += delimiter_balance(line);
+        if outside_depth <= 0 {
+            outside_depth = 0;
+            if let Some(item_lines) = active_item.take() {
+                preamble_items.push(item_lines.join("\n"));
+            }
         }
     }
     if let Some(pending) = cur {
@@ -354,11 +431,22 @@ pub(crate) fn parse_notebook(source: &str) -> Result<Vec<NotebookCell>, String> 
             provider.insert(d.clone(), cell.id.clone());
         }
     }
-    Ok(cells)
+    Ok((preamble_items, cells))
 }
 
-/// Replaces the body of one cell inside the `.slime` file while leaving surrounding lines intact.
-pub(crate) fn update_cell_in_file(path: &Path, cell_id: &str, new_code: &str) -> Result<(), String> {
+/// Parses `// @cell ...` / `// @end-cell` regions from a normal `.slime` file and computes DAG deps.
+pub(crate) fn parse_notebook(source: &str) -> Result<Vec<NotebookCell>, String> {
+    parse_notebook_with_items(source).map(|(_, cells)| cells)
+}
+
+/// Computes updated notebook source in memory with one cell replaced, rejecting embedded markers.
+pub(crate) fn render_updated_cell(path: &Path, cell_id: &str, new_code: &str) -> Result<String, String> {
+    for line in new_code.lines() {
+        let t = line.trim();
+        if t.starts_with("// @cell ") || t == "// @cell" || t == "// @end-cell" {
+            return Err("cell code must not contain `// @cell` or `// @end-cell` markers".into());
+        }
+    }
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed to read notebook `{}`: {e}", path.display()))?;
     let cells = parse_notebook(&raw)?;
@@ -391,12 +479,10 @@ pub(crate) fn update_cell_in_file(path: &Path, cell_id: &str, new_code: &str) ->
             out.push('\n');
         }
     }
-    fs::write(path, out)
-        .map_err(|e| format!("failed to update notebook `{}`: {e}", path.display()))
+    Ok(out)
 }
 
-/// Executes a notebook selectively: unchanged cells whose dependency digests match load
-/// straight from snapshot, while changed cells and their transitive dependents re-execute.
+/// Executes a notebook file selectively, reusing unchanged snapshots and re-running dependents.
 pub(crate) fn run_notebook(
     path: &Path,
     previous: Option<&NotebookState>,
@@ -406,19 +492,32 @@ pub(crate) fn run_notebook(
 ) -> Result<(Vec<NotebookCell>, NotebookState), String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed to read notebook `{}`: {e}", path.display()))?;
-    let cells = parse_notebook(&raw)?;
+    run_notebook_source(&raw, previous, io_cfg, declared_caps, force_all)
+}
+
+/// Executes notebook source text selectively without mutating disk state on failure.
+pub(crate) fn run_notebook_source(
+    raw: &str,
+    previous: Option<&NotebookState>,
+    io_cfg: RunIoConfig,
+    declared_caps: BTreeSet<String>,
+    force_all: bool,
+) -> Result<(Vec<NotebookCell>, NotebookState), String> {
+    let (preamble_items, cells) = parse_notebook_with_items(raw)?;
+    let preamble_hash = digest_str(&preamble_items.join("\n\n"));
     let prev_map: BTreeMap<&str, &CellSnapshot> = previous
         .map(|s| s.cells.iter().map(|c| (c.id.as_str(), c)).collect())
         .unwrap_or_default();
 
     let mut session = ReplSession::new(io_cfg, declared_caps);
+    session.items = preamble_items;
     let mut out_cells: Vec<CellSnapshot> = Vec::with_capacity(cells.len());
     let mut digests_by_id: BTreeMap<String, String> = BTreeMap::new();
-    let mut overall_hash_input = String::new();
+    let mut overall_hash_input = format!("preamble:{preamble_hash}\n");
 
     for cell in &cells {
         let code_hash = digest_str(&cell.body);
-        let mut dep_parts = Vec::with_capacity(cell.deps.len());
+        let mut dep_parts = vec![format!("@preamble:{preamble_hash}")];
         for d in &cell.deps {
             let dig = digests_by_id.get(d).map(String::as_str).unwrap_or("");
             dep_parts.push(format!("{d}:{dig}"));
@@ -431,23 +530,31 @@ pub(crate) fn run_notebook(
             });
         let snap = if can_reuse {
             let prev = prev_map[cell.id.as_str()];
-            if let Some(ref bname) = prev.bound_name {
-                upsert_binding(
-                    &mut session.bindings,
-                    CellBinding {
-                        name: bname.clone(),
-                        ty_src: prev.ty_src.clone(),
-                        value: prev.value.clone(),
-                        digest: prev.digest.clone(),
-                    },
-                );
+            for item in &prev.items {
+                session.items.push(item.clone());
+            }
+            for b in &prev.bindings {
+                upsert_binding(&mut session.bindings, b.clone());
+            }
+            if prev.bindings.is_empty() {
+                if let Some(ref bname) = prev.bound_name {
+                    upsert_binding(
+                        &mut session.bindings,
+                        CellBinding {
+                            name: bname.clone(),
+                            ty_src: prev.ty_src.clone(),
+                            value: prev.value.clone(),
+                            digest: prev.digest.clone(),
+                        },
+                    );
+                }
             }
             CellSnapshot {
                 rerun: false,
                 ..prev.clone()
             }
         } else {
-            let res = eval_notebook_cell(&mut session, &cell.body)
+            let (res, produced_bindings, produced_items) = eval_notebook_cell(&mut session, &cell.body)
                 .map_err(|e| format!("cell `{}` failed:\n{e}", cell.id))?;
             let (table_text, plot_ascii, plot_svg) = render_cell_views(cell.view, &res.value);
             CellSnapshot {
@@ -456,6 +563,8 @@ pub(crate) fn run_notebook(
                 input_hash,
                 ty_src: res.ty_src,
                 bound_name: res.bound_name,
+                bindings: produced_bindings,
+                items: produced_items,
                 value: res.value,
                 value_text: res.value_text,
                 stdout: res.stdout,
@@ -484,6 +593,7 @@ pub(crate) fn run_notebook(
         }
     }
     let state = NotebookState {
+        preamble_hash,
         cells: out_cells,
         notebook_digest,
         history,
@@ -499,30 +609,47 @@ fn upsert_binding(bindings: &mut Vec<CellBinding>, incoming: CellBinding) {
     }
 }
 
-/// Evaluates a multi-line notebook cell statement-by-statement so multi-`let` cells bind
-/// every variable for downstream cells while rolling back cleanly if any statement fails.
+/// Evaluates a multi-line notebook cell statement-by-statement, returning every binding and
+/// top-level item produced so snapshot reuse restores the full cell environment.
 fn eval_notebook_cell(
     session: &mut ReplSession,
     body: &str,
-) -> Result<crate::scripting::session::CellEvalOutput, String> {
+) -> Result<(CellEvalOutput, Vec<CellBinding>, Vec<String>), String> {
     let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return session.eval("");
-    }
-    let stmts = split_top_level_statements(trimmed);
-    if stmts.len() <= 1 {
-        return session.eval(trimmed);
-    }
     let saved_items = session.items.clone();
+    let saved_items_len = session.items.len();
     let saved_bindings = session.bindings.clone();
     let saved_history_len = session.history.len();
+    let stmts = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        split_top_level_statements(trimmed)
+    };
+    if stmts.len() <= 1 {
+        let out = session.eval(trimmed)?;
+        let produced_bindings: Vec<CellBinding> = out
+            .bound_name
+            .as_deref()
+            .and_then(|name| session.bindings.iter().find(|b| b.name == name).cloned())
+            .into_iter()
+            .collect();
+        let produced_items = session.items[saved_items_len..].to_vec();
+        return Ok((out, produced_bindings, produced_items));
+    }
+
     let mut combined_stdout = String::new();
     let mut combined_effects = BTreeSet::new();
     let mut total_ms = 0.0;
+    let mut produced_bindings: Vec<CellBinding> = Vec::new();
     let mut last_out = None;
     for stmt in stmts {
         match session.eval(&stmt) {
             Ok(out) => {
+                if let Some(name) = out.bound_name.as_deref() {
+                    if let Some(b) = session.bindings.iter().find(|b| b.name == name).cloned() {
+                        upsert_binding(&mut produced_bindings, b);
+                    }
+                }
                 combined_stdout.push_str(&out.stdout);
                 combined_effects.extend(out.effects.iter().cloned());
                 total_ms += out.elapsed_ms;
@@ -540,12 +667,15 @@ fn eval_notebook_cell(
     final_out.stdout = combined_stdout;
     final_out.effects = combined_effects.into_iter().collect();
     final_out.elapsed_ms = total_ms;
+    let bindings_digest: Vec<String> = produced_bindings.iter().map(CellBinding::to_json).collect();
     final_out.digest = digest_str(&format!(
-        "{}\n{}",
+        "{}\n{}\n{}",
         final_out.value.to_canonical_json(),
-        final_out.stdout
+        final_out.stdout,
+        bindings_digest.join(",")
     ));
-    Ok(final_out)
+    let produced_items = session.items[saved_items_len..].to_vec();
+    Ok((final_out, produced_bindings, produced_items))
 }
 
 fn split_top_level_statements(body: &str) -> Vec<String> {
@@ -585,7 +715,7 @@ pub(crate) fn step_back(state: &mut NotebookState, steps: usize) -> Result<usize
         let Some(prev) = state.history.pop() else {
             break;
         };
-        let mut buf = String::new();
+        let mut buf = format!("preamble:{}\n", state.preamble_hash);
         for c in &prev {
             let _ = writeln!(buf, "{}:{}", c.id, c.digest);
         }
@@ -705,12 +835,31 @@ fn render_table(val: &TypedVal) -> Option<String> {
     Some(out)
 }
 
+fn finite_bounds(pts: &[f64]) -> Option<(f64, f64, f64)> {
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for &v in pts {
+        if v.is_finite() {
+            min = min.min(v);
+            max = max.max(v);
+        }
+    }
+    if !min.is_finite() || !max.is_finite() {
+        return None;
+    }
+    Some((min, max, (max - min).max(1e-12)))
+}
+
 fn render_ascii_plot(pts: &[f64]) -> String {
-    let min = pts.iter().copied().fold(f64::INFINITY, f64::min);
-    let max = pts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let span = (max - min).max(1e-12);
+    let Some((min, _max, span)) = finite_bounds(pts) else {
+        return "(no finite values to plot)".to_owned();
+    };
     let mut out = String::new();
     for (i, &v) in pts.iter().enumerate() {
+        if !v.is_finite() {
+            let _ = writeln!(out, "{i:>2} | {:<24} {v}", "?");
+            continue;
+        }
         let frac = ((v - min) / span).clamp(0.0, 1.0);
         let width = (frac * 24.0).round() as usize;
         let _ = writeln!(out, "{i:>2} | {bar:<24} {v:.2}", bar = "#".repeat(width.max(1)));
@@ -720,15 +869,20 @@ fn render_ascii_plot(pts: &[f64]) -> String {
 
 fn render_svg_plot(pts: &[f64]) -> String {
     let (w, h, pad) = (320.0_f64, 160.0_f64, 24.0_f64);
-    let min = pts.iter().copied().fold(f64::INFINITY, f64::min);
-    let max = pts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let span = (max - min).max(1e-12);
+    let Some((min, max, span)) = finite_bounds(pts) else {
+        return format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w:.0} {h:.0}" width="{w:.0}" height="{h:.0}"><rect width="{w:.0}" height="{h:.0}" fill="#FFFFFF"/><text x="{pad:.0}" y="80" font-size="10" fill="#333">no finite values</text></svg>"##
+        );
+    };
     let inner_w = w - 2.0 * pad;
     let inner_h = h - 2.0 * pad;
     let denom = (pts.len().saturating_sub(1)).max(1) as f64;
     let mut coords = Vec::with_capacity(pts.len());
     let mut circles = String::new();
     for (i, &v) in pts.iter().enumerate() {
+        if !v.is_finite() {
+            continue;
+        }
         let x = pad + inner_w * (i as f64 / denom);
         let y = pad + inner_h * (1.0 - ((v - min) / span).clamp(0.0, 1.0));
         coords.push(format!("{x:.2},{y:.2}"));

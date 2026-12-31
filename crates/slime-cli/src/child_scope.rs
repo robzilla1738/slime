@@ -106,10 +106,8 @@ fn parse_args_nul(args_nul: &[u8]) -> Result<Vec<String>, IoErrorKind> {
             .position(|&b| b == 0)
             .unwrap_or(args_nul.len() - pos);
         let slice = &args_nul[pos..pos + rel_end];
-        if !slice.is_empty() || pos + rel_end + 1 < args_nul.len() {
-            let s = std::str::from_utf8(slice).map_err(|_| IoErrorKind::InvalidInput)?;
-            out.push(s.to_owned());
-        }
+        let s = std::str::from_utf8(slice).map_err(|_| IoErrorKind::InvalidInput)?;
+        out.push(s.to_owned());
         pos += rel_end + 1;
     }
     Ok(out)
@@ -161,7 +159,9 @@ fn signal_group(pgid: u32, sig: &str) -> bool {
                 .stderr(Stdio::null())
                 .status()
             {
-                return status.success();
+                if status.success() {
+                    return true;
+                }
             }
         }
     }
@@ -169,11 +169,17 @@ fn signal_group(pgid: u32, sig: &str) -> bool {
 }
 
 fn terminate_child(entry: &mut ChildEntry, grace_ms: u64) {
-    if entry.exited.is_some() {
-        return;
+    if entry.exited.is_none() {
+        if let Ok(Some(st)) = entry.child.try_wait() {
+            entry.exited = Some(status_to_code(st));
+        }
     }
-    if let Ok(Some(st)) = entry.child.try_wait() {
-        entry.exited = Some(status_to_code(st));
+    if entry.exited.is_some() {
+        // Reaped parent may still have background grandchildren in its process group holding pipes.
+        #[cfg(unix)]
+        {
+            let _ = signal_group(entry.pgid, "-KILL");
+        }
         return;
     }
     if grace_ms > 0 {
@@ -393,38 +399,75 @@ pub(crate) fn child_run_piped(
         });
         let ov_out = Arc::clone(&overflowed);
         let st_out = Arc::clone(&stop);
-        let out_reader = s.spawn(move || read_bounded(stdout_pipe, max_len, &ov_out, &st_out));
+        let out_done = Arc::new(AtomicBool::new(false));
+        let od = Arc::clone(&out_done);
+        let out_reader = s.spawn(move || {
+            let res = read_bounded(stdout_pipe, max_len, &ov_out, &st_out);
+            od.store(true, Ordering::Release);
+            res
+        });
         let ov_err = Arc::clone(&overflowed);
         let st_err = Arc::clone(&stop);
-        let err_reader = s.spawn(move || read_bounded(stderr_pipe, max_len, &ov_err, &st_err));
+        let err_done = Arc::new(AtomicBool::new(false));
+        let ed = Arc::clone(&err_done);
+        let err_reader = s.spawn(move || {
+            let res = read_bounded(stderr_pipe, max_len, &ov_err, &st_err);
+            ed.store(true, Ordering::Release);
+            res
+        });
 
         let mut timed_out = false;
         let mut cancelled = false;
-        let code = loop {
+        let mut io_failed = false;
+        let mut exited_code: Option<i32> = None;
+        let mut pipe_drain_dl: Option<Instant> = None;
+        loop {
             if overflowed.load(Ordering::Acquire) {
-                break None;
+                break;
             }
             if scope_cancel.load(Ordering::Acquire) {
                 cancelled = true;
                 stop.store(true, Ordering::Release);
-                break None;
+                break;
             }
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(status_to_code(st)),
-                Ok(None) => {
-                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                        timed_out = true;
-                        stop.store(true, Ordering::Release);
-                        break None;
+            if exited_code.is_none() {
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        exited_code = Some(status_to_code(st));
+                        pipe_drain_dl = Some(Instant::now() + Duration::from_millis(50));
                     }
-                    std::thread::sleep(Duration::from_millis(2));
+                    Ok(None) => {}
+                    Err(_) => {
+                        io_failed = true;
+                        stop.store(true, Ordering::Release);
+                        break;
+                    }
                 }
-                Err(_) => break None,
             }
-        };
+            let pipes_closed =
+                out_done.load(Ordering::Acquire) && err_done.load(Ordering::Acquire);
+            if exited_code.is_some() && pipes_closed {
+                break;
+            }
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                timed_out = true;
+                stop.store(true, Ordering::Release);
+                break;
+            }
+            if exited_code.is_some() && pipe_drain_dl.is_some_and(|dl| Instant::now() >= dl) {
+                // Child exited but a descendant still holds stdout/stderr open; kill the group.
+                stop.store(true, Ordering::Release);
+                #[cfg(unix)]
+                {
+                    let _ = signal_group(pgid, "-KILL");
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let mut entry = ChildEntry {
             child,
-            exited: code,
+            exited: exited_code,
             #[cfg(unix)]
             pgid,
         };
@@ -437,11 +480,11 @@ pub(crate) fn child_run_piped(
         } else if cancelled {
             terminate_child(&mut entry, 50);
             Err(IoErrorKind::Cancelled)
-        } else if code.is_some() {
-            Ok(())
-        } else {
+        } else if io_failed || exited_code.is_none() {
             terminate_child(&mut entry, 50);
             Err(IoErrorKind::Io)
+        } else {
+            Ok(())
         };
         let _ = writer.join();
         let out = out_reader.join().ok().and_then(Result::ok).unwrap_or_default();
@@ -490,4 +533,18 @@ pub(crate) fn pipe_free(handle: u64) -> Result<(), IoErrorKind> {
         .remove(&handle)
         .map(|_| ())
         .ok_or(IoErrorKind::NotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args_nul;
+
+    #[test]
+    fn parse_args_nul_preserves_trailing_empty_args() {
+        assert_eq!(parse_args_nul(b"").expect("empty"), Vec::<String>::new());
+        assert_eq!(parse_args_nul(b"\0").expect("single empty"), vec![""]);
+        assert_eq!(parse_args_nul(b"a\0\0").expect("trailing empty"), vec!["a", ""]);
+        assert_eq!(parse_args_nul(b"a\0\0b").expect("middle empty"), vec!["a", "", "b"]);
+        assert_eq!(parse_args_nul(b"a\0b\0").expect("terminated"), vec!["a", "b"]);
+    }
 }

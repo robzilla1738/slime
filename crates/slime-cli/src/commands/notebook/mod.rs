@@ -9,7 +9,8 @@ use crate::cli::*;
 use crate::commands::json_escape;
 use crate::commands::shared::next_arg;
 use crate::scripting::notebook::{
-    parse_notebook, run_notebook, step_back, update_cell_in_file, NotebookState,
+    parse_notebook, render_updated_cell, run_notebook, run_notebook_source, step_back,
+    NotebookState,
 };
 use crate::scripting::{try_parse_grant_flag, validate_io_config};
 
@@ -253,9 +254,13 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
                 .as_deref()
                 .ok_or_else(|| CliError::usage("`notebook edit` requires --code <SRC>"))?;
             let prev = NotebookState::load(&state_path).ok();
-            update_cell_in_file(nb_path, cell, code).map_err(CliError::runtime)?;
-            let (_, state) = run_notebook(nb_path, prev.as_ref(), args.io_cfg, args.caps, false)
-                .map_err(CliError::runtime)?;
+            let updated_src = render_updated_cell(nb_path, cell, code).map_err(CliError::runtime)?;
+            let (_, state) =
+                run_notebook_source(&updated_src, prev.as_ref(), args.io_cfg, args.caps, false)
+                    .map_err(CliError::runtime)?;
+            std::fs::write(nb_path, updated_src).map_err(|e| {
+                CliError::runtime(format!("failed to update notebook `{}`: {e}", nb_path.display()))
+            })?;
             state.save(&state_path).map_err(CliError::runtime)?;
             render_state("edit", &args.file, &state, args.json);
             Ok(0)
