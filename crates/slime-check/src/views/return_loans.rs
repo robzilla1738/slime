@@ -1,4 +1,5 @@
 use super::*;
+use crate::ty::TypePath;
 
 /// Compact return-loan bitmasks for a function signature (bit `i` = parameter `i`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -87,19 +88,19 @@ pub fn infer_fn_return_loans(hir: &slime_hir::HirModule, f: &HirFn) -> ReturnLoa
 /// True when `ty` is or contains any borrowed view (`str`, `[T]`, `view T`, `mut T`, `columns` view,
 /// or a `view struct`). `Owned<V>` owns its backing storage and returns `false`.
 pub(crate) fn contains_return_view_in(hir: &slime_hir::HirModule, ty: &Ty) -> bool {
-    let mut visiting = HashSet::new();
+    let mut visiting = TypePath::default();
     contains_return_view_inner(Some(hir), ty, &mut visiting)
 }
 
 pub(crate) fn contains_return_view(ty: &Ty) -> bool {
-    let mut visiting = HashSet::new();
+    let mut visiting = TypePath::default();
     contains_return_view_inner(None, ty, &mut visiting)
 }
 
 pub(crate) fn contains_return_view_inner(
     hir: Option<&slime_hir::HirModule>,
     ty: &Ty,
-    visiting: &mut HashSet<DefId>,
+    visiting: &mut TypePath,
 ) -> bool {
     match ty {
         Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) | Ty::DynTrait(_) => true,
@@ -111,7 +112,7 @@ pub(crate) fn contains_return_view_inner(
                     if s.is_view {
                         return true;
                     }
-                    if visiting.insert(*id) {
+                    if visiting.enter(*id) {
                         let any = s.fields.iter().any(|f| {
                             let mut fty = resolve_hir_type(h, &f.ty);
                             if !fields.is_empty() {
@@ -119,14 +120,14 @@ pub(crate) fn contains_return_view_inner(
                             }
                             contains_return_view_inner(Some(h), &fty, visiting)
                         });
-                        visiting.remove(id);
+                        visiting.leave(*id);
                         if any {
                             return true;
                         }
                     }
                 }
                 if let Some(e) = h.enums.get(id) {
-                    if visiting.insert(*id) {
+                    if visiting.enter(*id) {
                         let any = e.variants.iter().any(|v| match &v.kind {
                             slime_hir::HirVariantKind::Unit => false,
                             slime_hir::HirVariantKind::Tuple(tys) => tys.iter().any(|t| {
@@ -144,7 +145,7 @@ pub(crate) fn contains_return_view_inner(
                                 contains_return_view_inner(Some(h), &fty, visiting)
                             }),
                         });
-                        visiting.remove(id);
+                        visiting.leave(*id);
                         if any {
                             return true;
                         }
@@ -174,19 +175,19 @@ pub(crate) fn contains_return_view_inner(
 
 /// True when `ty` is or contains an exclusive mutable view (`mut T`).
 pub(crate) fn contains_mut_view_in(hir: &slime_hir::HirModule, ty: &Ty) -> bool {
-    let mut visiting = HashSet::new();
+    let mut visiting = TypePath::default();
     contains_mut_view_inner(Some(hir), ty, &mut visiting)
 }
 
 pub(crate) fn contains_mut_view(ty: &Ty) -> bool {
-    let mut visiting = HashSet::new();
+    let mut visiting = TypePath::default();
     contains_mut_view_inner(None, ty, &mut visiting)
 }
 
 pub(crate) fn contains_mut_view_inner(
     hir: Option<&slime_hir::HirModule>,
     ty: &Ty,
-    visiting: &mut HashSet<DefId>,
+    visiting: &mut TypePath,
 ) -> bool {
     match ty {
         Ty::MutView(_) | Ty::MapEntry(..) => true,
@@ -195,7 +196,7 @@ pub(crate) fn contains_mut_view_inner(
         Ty::Named(id, fields) => {
             if let Some(h) = hir {
                 if let Some(s) = h.structs.get(id) {
-                    if visiting.insert(*id) {
+                    if visiting.enter(*id) {
                         let any = s.fields.iter().any(|f| {
                             let mut fty = resolve_hir_type(h, &f.ty);
                             if !fields.is_empty() {
@@ -203,14 +204,14 @@ pub(crate) fn contains_mut_view_inner(
                             }
                             contains_mut_view_inner(Some(h), &fty, visiting)
                         });
-                        visiting.remove(id);
+                        visiting.leave(*id);
                         if any {
                             return true;
                         }
                     }
                 }
                 if let Some(e) = h.enums.get(id) {
-                    if visiting.insert(*id) {
+                    if visiting.enter(*id) {
                         let any = e.variants.iter().any(|v| match &v.kind {
                             slime_hir::HirVariantKind::Unit => false,
                             slime_hir::HirVariantKind::Tuple(tys) => tys.iter().any(|t| {
@@ -228,7 +229,7 @@ pub(crate) fn contains_mut_view_inner(
                                 contains_mut_view_inner(Some(h), &fty, visiting)
                             }),
                         });
-                        visiting.remove(id);
+                        visiting.leave(*id);
                         if any {
                             return true;
                         }
@@ -261,17 +262,13 @@ pub(crate) fn contains_mut_view_inner(
 /// True when values of `ty` have storage slots that can keep borrowed views.
 /// Strings store bytes, not descriptors, so `String` and owned values do not.
 pub(crate) fn type_stores_view_loans(hir: &slime_hir::HirModule, ty: &Ty) -> bool {
-    let mut visiting = HashSet::new();
-    type_stores_view_loans_inner(hir, ty, &mut visiting)
-}
-
-fn type_stores_view_loans_inner(
-    hir: &slime_hir::HirModule,
-    ty: &Ty,
-    visiting: &mut HashSet<DefId>,
-) -> bool {
-    match ty {
-        Ty::View(inner) | Ty::MutView(inner) => type_stores_view_loans_inner(hir, inner, visiting),
+    // Only peel wrappers here. The field queries below each manage their
+    // own cycle detection when following named definitions.
+    let mut storage = ty;
+    while let Ty::View(inner) | Ty::MutView(inner) = storage {
+        storage = inner;
+    }
+    match storage {
         Ty::VecList(elem) | Ty::Set(elem) | Ty::Table(elem) | Ty::Columns(elem) => {
             contains_return_view_in(hir, elem)
         }
@@ -286,10 +283,7 @@ fn type_stores_view_loans_inner(
         }
         Ty::Result(a, b) => contains_return_view_in(hir, a) || contains_return_view_in(hir, b),
         Ty::Named(id, args) => {
-            if !visiting.insert(*id) {
-                return false;
-            }
-            let stores = hir.structs.get(id).is_some_and(|s| {
+            hir.structs.get(id).is_some_and(|s| {
                 s.fields.iter().any(|f| {
                     let mut fty = resolve_hir_type(hir, &f.ty);
                     if !args.is_empty() {
@@ -315,9 +309,7 @@ fn type_stores_view_loans_inner(
                         contains_return_view_in(hir, &fty)
                     }),
                 })
-            });
-            visiting.remove(id);
-            stores
+            })
         }
         _ => false,
     }
@@ -489,14 +481,14 @@ pub(crate) fn type_is_view_alias(ty: &Ty) -> bool {
 
 
 pub(crate) fn all_views_are_mut_in(hir: &slime_hir::HirModule, ty: &Ty) -> bool {
-    let mut visiting = HashSet::new();
+    let mut visiting = TypePath::default();
     all_views_are_mut_inner(Some(hir), ty, &mut visiting)
 }
 
 fn all_views_are_mut_inner(
     hir: Option<&slime_hir::HirModule>,
     ty: &Ty,
-    visiting: &mut HashSet<DefId>,
+    visiting: &mut TypePath,
 ) -> bool {
     let has_view = |t: &Ty| match hir {
         Some(h) => contains_return_view_in(h, t),
@@ -512,7 +504,7 @@ fn all_views_are_mut_inner(
         Ty::Named(id, fields) => {
             if let Some(h) = hir {
                 if let Some(s) = h.structs.get(id) {
-                    if visiting.insert(*id) {
+                    if visiting.enter(*id) {
                         let ok = s.fields.iter().all(|f| {
                             let mut fty = resolve_hir_type(h, &f.ty);
                             if !fields.is_empty() {
@@ -521,14 +513,14 @@ fn all_views_are_mut_inner(
                             !contains_return_view_in(h, &fty)
                                 || all_views_are_mut_inner(Some(h), &fty, visiting)
                         });
-                        visiting.remove(id);
+                        visiting.leave(*id);
                         if !ok {
                             return false;
                         }
                     }
                 }
                 if let Some(e) = h.enums.get(id) {
-                    if visiting.insert(*id) {
+                    if visiting.enter(*id) {
                         let ok = e.variants.iter().all(|v| match &v.kind {
                             slime_hir::HirVariantKind::Unit => true,
                             slime_hir::HirVariantKind::Tuple(tys) => tys.iter().all(|t| {
@@ -548,7 +540,7 @@ fn all_views_are_mut_inner(
                                     || all_views_are_mut_inner(Some(h), &fty, visiting)
                             }),
                         });
-                        visiting.remove(id);
+                        visiting.leave(*id);
                         if !ok {
                             return false;
                         }
