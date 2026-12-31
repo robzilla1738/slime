@@ -389,7 +389,7 @@ impl<'a> MirLowerCtx<'a> {
         span: MirSpan,
     ) -> Operand {
         let ty = self.operand_ty(&bc.func, &op);
-        if !type_contains_buffer(&self.module, &ty, &mut std::collections::HashSet::new()) {
+        if !has_secret_buffer(&self.module, &ty) {
             return op;
         }
         let tmp = match &op {
@@ -479,27 +479,71 @@ impl<'a> MirLowerCtx<'a> {
                     .map(|(i, f)| (i, f.ty.clone()))
                     .collect();
                 for (i, fty) in fields {
-                    if type_contains_buffer(&self.module, &fty, &mut std::collections::HashSet::new())
-                    {
+                    if has_secret_buffer(&self.module, &fty) {
                         self.emit_secret_mark_place(bc, place.clone().field(i as u32), &fty, span);
                     }
                 }
             }
             Type::Tuple(ts) => {
                 for (i, fty) in ts.iter().enumerate() {
-                    if type_contains_buffer(&self.module, fty, &mut std::collections::HashSet::new())
-                    {
+                    if has_secret_buffer(&self.module, fty) {
                         self.emit_secret_mark_place(bc, place.clone().field(i as u32), fty, span);
                     }
                 }
             }
+            Type::Enum(eid) => {
+                let variants: Vec<(u32, Vec<(u32, Type)>)> = self
+                    .module
+                    .enums
+                    .get(eid.index())
+                    .map(|e| {
+                        e.variants
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(vi, v)| {
+                                let fields: Vec<(u32, Type)> = v
+                                    .payload
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, fty)| has_secret_buffer(&self.module, fty))
+                                    .map(|(fi, fty)| (fi as u32, fty.clone()))
+                                    .collect();
+                                (!fields.is_empty()).then_some((vi as u32, fields))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if variants.is_empty() {
+                    return;
+                }
+                let tag = bc.value(Type::U32, Rvalue::EnumTag(place.clone()), span);
+                let dispatch = bc.cur_block;
+                let done = bc.func.add_block();
+                let mut targets = Vec::with_capacity(variants.len());
+                for (vi, fields) in variants {
+                    let arm = bc.func.add_block();
+                    targets.push((u64::from(vi), arm));
+                    bc.cur_block = arm;
+                    for (fi, fty) in fields {
+                        self.emit_secret_mark_place(
+                            bc,
+                            place.clone().downcast(vi).field(fi),
+                            &fty,
+                            span,
+                        );
+                    }
+                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(done));
+                }
+                bc.func.block_mut(dispatch).set_term(Terminator::SwitchInt {
+                    discr: tag,
+                    targets,
+                    otherwise: done,
+                    span,
+                });
+                bc.cur_block = done;
+            }
             Type::Array(elem, len)
-                if *len > 0
-                    && type_contains_buffer(
-                        &self.module,
-                        elem,
-                        &mut std::collections::HashSet::new(),
-                    ) =>
+                if *len > 0 && has_secret_buffer(&self.module, elem) =>
             {
                 let idx_l = bc.new_temp(Type::U32, span);
                 bc.emit(Statement::Assign {
@@ -687,10 +731,20 @@ impl<'a> MirLowerCtx<'a> {
     }
 }
 
+fn has_secret_buffer(module: &slime_mir::Module, ty: &Type) -> bool {
+    type_contains_buffer(
+        module,
+        ty,
+        &mut std::collections::HashSet::new(),
+        &mut std::collections::HashSet::new(),
+    )
+}
+
 fn type_contains_buffer(
     module: &slime_mir::Module,
     ty: &Type,
-    visited: &mut std::collections::HashSet<slime_mir::StructId>,
+    visited_structs: &mut std::collections::HashSet<slime_mir::StructId>,
+    visited_enums: &mut std::collections::HashSet<slime_mir::EnumId>,
 ) -> bool {
     match ty {
         Type::Table(etid) => module
@@ -698,19 +752,37 @@ fn type_contains_buffer(
             .get(etid.index())
             .is_some_and(|tt| tt.buffer.is_some()),
         Type::Struct(sid) => {
-            if !visited.insert(*sid) {
+            if !visited_structs.insert(*sid) {
                 return false;
             }
             let found = module.structs.get(sid.index()).is_some_and(|s| {
                 s.fields
                     .iter()
-                    .any(|f| type_contains_buffer(module, &f.ty, visited))
+                    .any(|f| type_contains_buffer(module, &f.ty, visited_structs, visited_enums))
             });
-            visited.remove(sid);
+            visited_structs.remove(sid);
             found
         }
-        Type::Tuple(ts) => ts.iter().any(|t| type_contains_buffer(module, t, visited)),
-        Type::Array(elem, len) => *len > 0 && type_contains_buffer(module, elem, visited),
+        Type::Enum(eid) => {
+            if !visited_enums.insert(*eid) {
+                return false;
+            }
+            let found = module.enums.get(eid.index()).is_some_and(|e| {
+                e.variants.iter().any(|v| {
+                    v.payload
+                        .iter()
+                        .any(|fty| type_contains_buffer(module, fty, visited_structs, visited_enums))
+                })
+            });
+            visited_enums.remove(eid);
+            found
+        }
+        Type::Tuple(ts) => ts
+            .iter()
+            .any(|t| type_contains_buffer(module, t, visited_structs, visited_enums)),
+        Type::Array(elem, len) => {
+            *len > 0 && type_contains_buffer(module, elem, visited_structs, visited_enums)
+        }
         _ => false,
     }
 }

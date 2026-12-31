@@ -1274,6 +1274,29 @@ fn emit_buffer_retain_mut(
     let _ = writeln!(em.out, "  {more} = icmp ult i32 {r_next}, {orig_len}");
     let _ = writeln!(em.out, "  br i1 {more}, label %{l_hdr}, label %{l_commit}");
     let _ = writeln!(em.out, "{l_commit}:");
+    if em.m.contains_secrets {
+        let elem_sz = shaped_storage_layout(em.m, elem_ty, em.opts.target, shape.as_ref()).0;
+        if elem_sz > 0 {
+            let tail_cnt = em.next_tmp();
+            let has_tail = em.next_tmp();
+            let l_wipe = em.next_lbl("bret_wipe");
+            let l_store_len = em.next_lbl("bret_store_len");
+            let _ = writeln!(em.out, "  {tail_cnt} = sub i32 {orig_len}, {w_next}");
+            let _ = writeln!(em.out, "  {has_tail} = icmp ne i32 {tail_cnt}, 0");
+            let _ = writeln!(em.out, "  br i1 {has_tail}, label %{l_wipe}, label %{l_store_len}");
+            let _ = writeln!(em.out, "{l_wipe}:");
+            let wt64 = em.next_tmp();
+            let tail_ptr = em.next_tmp();
+            let _ = writeln!(em.out, "  {wt64} = zext i32 {w_next} to i64");
+            let _ = writeln!(em.out, "  {tail_ptr} = getelementptr {stored}, ptr {data}, i64 {wt64}");
+            let _ = writeln!(
+                em.out,
+                "  call void @__slime_secret_buf_wipe(ptr {tptr}, ptr {tail_ptr}, i32 {tail_cnt}, i64 {elem_sz})"
+            );
+            let _ = writeln!(em.out, "  br label %{l_store_len}");
+            let _ = writeln!(em.out, "{l_store_len}:");
+        }
+    }
     let _ = writeln!(em.out, "  store i32 {w_next}, ptr {len_p}");
     let _ = writeln!(em.out, "  br label %{l_done}");
     let _ = writeln!(em.out, "{l_done}:");
