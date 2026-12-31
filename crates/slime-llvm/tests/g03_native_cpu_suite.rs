@@ -692,8 +692,9 @@ fn round1_module(map: &Function, triple: &str, cpu: &ResolvedCpu) -> String {
         ll.push_str(&d);
         ll.push('\n');
     }
-    ll.push_str("!1 = distinct !{!1, !{!\"llvm.loop.vectorize.enable\", i1 false}, !{!\"llvm.loop.unroll.disable\"}}\n");
-    ll.push_str(&format!("attributes #0 = {{ \"target-cpu\"=\"{}\" }}\n", cpu.cpu));
+    // A guest may expose a CPU model while masking part of its native ISA.
+    // Constrain LLVM's own instruction selection as well as the lane count.
+    ll.push_str(&llvm_footer(cpu));
     ll
 }
 
@@ -921,6 +922,6 @@ int main(void) {
         .expect("compile r1");
     assert!(c.status.success(), "clang failed: {}", String::from_utf8_lossy(&c.stderr));
     let r = Command::new(&exe).output().expect("run r1");
-    assert!(r.status.success(), "r1 failed: {}", String::from_utf8_lossy(&r.stderr));
+    assert!(r.status.success(), "r1 failed ({}): {}", r.status, String::from_utf8_lossy(&r.stderr));
     let _ = fs::remove_dir_all(&dir);
 }
