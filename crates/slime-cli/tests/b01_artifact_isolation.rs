@@ -15,11 +15,20 @@ fn unique_dir(tag: &str) -> PathBuf {
     d
 }
 
+fn bash_bin() -> &'static str {
+    let git_bash = r"C:\Program Files\Git\bin\bash.exe";
+    if cfg!(windows) && std::path::Path::new(git_bash).is_file() {
+        git_bash
+    } else {
+        "bash"
+    }
+}
+
 #[test]
 fn stage_runtime_supports_selective_core_features_and_rejects_unknown() {
     let root = repo_root();
     let dir = unique_dir("stage_core");
-    let out = Command::new("bash")
+    let out = Command::new(bash_bin())
         .current_dir(&root)
         .args(["tools/dist/stage-runtime.sh", "--features", "core"])
         .arg(&dir)
@@ -50,7 +59,7 @@ fn stage_runtime_supports_selective_core_features_and_rejects_unknown() {
 
     for bad in ["", ",", "core,", ",core", "core,,io", "nonexistent_feature", "core,bogus"] {
         let bad_dir = unique_dir("stage_bad");
-        let bad_res = Command::new("bash")
+        let bad_res = Command::new(bash_bin())
             .current_dir(&root)
             .args(["tools/dist/stage-runtime.sh", "--features", bad])
             .arg(&bad_dir)
@@ -61,7 +70,7 @@ fn stage_runtime_supports_selective_core_features_and_rejects_unknown() {
     }
 
     let desk_dir = unique_dir("stage_desktop");
-    let desk = Command::new("bash")
+    let desk = Command::new(bash_bin())
         .current_dir(&root)
         .args(["tools/dist/stage-runtime.sh", "--features", "desktop"])
         .arg(&desk_dir)

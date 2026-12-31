@@ -17,7 +17,12 @@ fn slime_bin() -> PathBuf {
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace = manifest.parent().and_then(Path::parent).expect("workspace root");
-    for rel in ["target/release/slime", "target/debug/slime"] {
+    let rels: &[&str] = if cfg!(windows) {
+        &["target/release/slime.exe", "target/debug/slime.exe"]
+    } else {
+        &["target/release/slime", "target/debug/slime"]
+    };
+    for rel in rels {
         let cand = workspace.join(rel);
         if cand.is_file() {
             return cand;

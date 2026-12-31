@@ -15,11 +15,20 @@ fn unique_dir(tag: &str) -> PathBuf {
     d
 }
 
+fn bash_bin() -> &'static str {
+    let git_bash = r"C:\Program Files\Git\bin\bash.exe";
+    if cfg!(windows) && std::path::Path::new(git_bash).is_file() {
+        git_bash
+    } else {
+        "bash"
+    }
+}
+
 #[test]
 fn stage_runtime_desktop_profile_is_self_contained_for_c_headers() {
     let root = repo_root();
     let dir = unique_dir("stage_desktop");
-    let st = Command::new("bash")
+    let st = Command::new(bash_bin())
         .current_dir(&root)
         .args(["tools/dist/stage-runtime.sh", "--features", "desktop"])
         .arg(&dir)
@@ -51,7 +60,7 @@ fn stage_runtime_rejects_malformed_feature_lists_and_handles_spaces() {
     let root = repo_root();
     for bad in ["", ",", "core,", "bogus", "core,bogus", "core,,io"] {
         let dir = unique_dir("stage_malformed");
-        let out = Command::new("bash")
+        let out = Command::new(bash_bin())
             .current_dir(&root)
             .args(["tools/dist/stage-runtime.sh", "--features", bad])
             .arg(&dir)
@@ -65,7 +74,7 @@ fn stage_runtime_rejects_malformed_feature_lists_and_handles_spaces() {
     }
 
     let spaced = unique_dir("spaces").join("stage dir with spaces");
-    let ok = Command::new("bash")
+    let ok = Command::new(bash_bin())
         .current_dir(&root)
         .args(["tools/dist/stage-runtime.sh", "--features", "core"])
         .arg(&spaced)

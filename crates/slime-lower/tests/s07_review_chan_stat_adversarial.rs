@@ -253,21 +253,26 @@ pub fn check_multi_and_rdv_waiters() -> i32 {
         fs::create_dir_all(&dir).expect("mkdir");
         let ll = dir.join("mod.ll");
         let mc = dir.join("main.c");
-        let bin = dir.join("bin");
+        let bin = dir.join(if cfg!(windows) { "bin.exe" } else { "bin" });
         fs::write(&ll, &ir.llvm_ir).expect("write ll");
         fs::write(&mc, &san_harness).expect("write c");
         let rt = support::rt_tasks_dir();
-        let b = Command::new("clang")
-            .args(["-O1", "-g", "-Wno-override-module", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
-            .arg(&ll)
+        let mut cmd = Command::new("clang");
+        // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+        // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same harness
+        // uninstrumented on Windows so the waiter assertions still execute.
+        cmd.args(["-O1", "-g", "-Wno-override-module"]);
+        #[cfg(not(target_os = "windows"))]
+        cmd.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+        cmd.arg(&ll)
             .arg(&mc)
             .args(["-std=c11", "-I"])
             .arg(&rt)
-            .arg(rt.join("slime_tasks.c"))
-            .args(["-lpthread", "-lm", "-o"])
-            .arg(&bin)
-            .output()
-            .expect("clang asan");
+            .arg(rt.join("slime_tasks.c"));
+        if !cfg!(windows) {
+            cmd.args(["-lpthread", "-lm"]);
+        }
+        let b = cmd.arg("-o").arg(&bin).output().expect("clang asan");
         assert!(b.status.success(), "ASan build failed:\n{}", String::from_utf8_lossy(&b.stderr));
         let r = Command::new(&bin)
             .env("ASAN_OPTIONS", "halt_on_error=1:detect_leaks=1")
@@ -483,7 +488,7 @@ fn chan_stat_runtime_traps_executed_on_all_4_backends() {
     fs::create_dir_all(&dir).expect("mkdir");
     let ll = dir.join("mod.ll");
     let mc = dir.join("main.c");
-    let bin = dir.join("bin");
+    let bin = dir.join(if cfg!(windows) { "bin.exe" } else { "bin" });
     fs::write(&ll, &n_ir.llvm_ir).expect("write ll");
     let harness = r#"#include <stdint.h>
 #include <stdlib.h>
@@ -506,17 +511,17 @@ int main(int argc, char **argv) {
 "#;
     fs::write(&mc, harness).expect("write c");
     let rt = support::rt_tasks_dir();
-    let b = Command::new("clang")
-        .args(["-O0", "-g", "-Wno-override-module"])
+    let mut cmd = Command::new("clang");
+    cmd.args(["-O0", "-g", "-Wno-override-module"])
         .arg(&ll)
         .arg(&mc)
         .args(["-std=c11", "-I"])
         .arg(&rt)
-        .arg(rt.join("slime_tasks.c"))
-        .args(["-lpthread", "-lm", "-o"])
-        .arg(&bin)
-        .output()
-        .expect("clang native traps");
+        .arg(rt.join("slime_tasks.c"));
+    if !cfg!(windows) {
+        cmd.args(["-lpthread", "-lm"]);
+    }
+    let b = cmd.arg("-o").arg(&bin).output().expect("clang native traps");
     assert!(b.status.success(), "native traps build failed:\n{}", String::from_utf8_lossy(&b.stderr));
     for (name, want_code) in cases {
         let r = Command::new(&bin).arg(name).output().expect("run native trap");

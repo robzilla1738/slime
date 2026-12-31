@@ -495,7 +495,13 @@ fn zero_shipped_bytes_for_interactive_runtime_and_shell_completions() {
             assert!(text.contains(cmd), "{shell} completion missing `{cmd}`");
         }
         if shell == "bash" {
-            let mut sh = Command::new("bash")
+            let git_bash = r"C:\Program Files\Git\bin\bash.exe";
+            let bash = if cfg!(windows) && std::path::Path::new(git_bash).is_file() {
+                git_bash
+            } else {
+                "bash"
+            };
+            let mut sh = Command::new(bash)
                 .args(["-n"])
                 .stdin(Stdio::piped())
                 .spawn()
