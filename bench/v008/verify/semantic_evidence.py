@@ -71,7 +71,7 @@ def audit(report):
             result("host/file", backend, mode, -6 if mode == "mutated" else 123)
         expected = {
             "vm": 'error: vm error: unresolved extern "c" symbol `toupper`',
-            "jit": 'error: cranelift error: extern "c" symbol `toupper` requires a shared library path for Cranelift JIT',
+            "jit": 'error: cranelift error: E_JIT_SHARED_LIBRARY: extern "c" symbol `toupper` requires a shared library path for Cranelift JIT',
         }
         require(take("host/ffi", backend, "libc")["refusal"] == expected[backend], backend)
     result("host/ffi", "native", "libc", 65)
