@@ -248,7 +248,13 @@ done:
     );
 }
 
-pub(crate) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenOptions, workers: &crate::emit::task_failure::Workers) {
+pub(crate) fn emit_conc_helpers(
+    out: &mut String,
+    m: &Module,
+    options: &CodegenOptions,
+    workers: &crate::emit::task_failure::Workers,
+    native_coro: Option<&crate::emit::wasm_coro::CoroPlan>,
+) {
     let target = options.target;
     let is_wasm = target == Target::Wasm32;
     if !is_wasm && module_uses_task_deadlines(m) {
@@ -281,28 +287,32 @@ done:
         match intr {
             MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
                 if !is_wasm {
-                    let _ = writeln!(
-                        out,
-                        "define internal i32 @__slime_task_wrap_{}(ptr %frame, ptr %ctx_p) nounwind #0 {{",
-                        f.id.0
-                    );
-                    if let Some(cf) = on_cancel {
+                    let is_ncoro = discard.is_none()
+                        && native_coro.is_some_and(|p| p.is_native_root(*task_fn));
+                    if !is_ncoro {
                         let _ = writeln!(
                             out,
-                            "  call i1 @slime_frame_register_on_cancel(ptr %frame, i32 0, ptr @__slime_tlabel, ptr @__slime_cancel_wrap_{}, ptr %ctx_p)",
+                            "define internal i32 @__slime_task_wrap_{}(ptr %frame, ptr %ctx_p) nounwind #0 {{",
                             f.id.0
                         );
-                        let _ = cf;
+                        if let Some(cf) = on_cancel {
+                            let _ = writeln!(
+                                out,
+                                "  call i1 @slime_frame_register_on_cancel(ptr %frame, i32 0, ptr @__slime_tlabel, ptr @__slime_cancel_wrap_{}, ptr %ctx_p)",
+                                f.id.0
+                            );
+                            let _ = cf;
+                        }
+                        let _ = writeln!(out, "  %arg = ptrtoint ptr %ctx_p to i64");
+                        workers.invoke(out, &m.functions[task_fn.index()], "%arg");
+                        let _ = writeln!(out, "  %bad = icmp ne i32 %rc, 0");
+                        let _ = writeln!(out, "  br i1 %bad, label %trapped, label %ok");
+                        let _ = writeln!(out, "trapped:");
+                        let _ = writeln!(out, "  ret i32 4");
+                        let _ = writeln!(out, "ok:");
+                        let _ = writeln!(out, "  ret i32 2");
+                        let _ = writeln!(out, "}}");
                     }
-                    let _ = writeln!(out, "  %arg = ptrtoint ptr %ctx_p to i64");
-                    workers.invoke(out, &m.functions[task_fn.index()], "%arg");
-                    let _ = writeln!(out, "  %bad = icmp ne i32 %rc, 0");
-                    let _ = writeln!(out, "  br i1 %bad, label %trapped, label %ok");
-                    let _ = writeln!(out, "trapped:");
-                    let _ = writeln!(out, "  ret i32 4");
-                    let _ = writeln!(out, "ok:");
-                    let _ = writeln!(out, "  ret i32 2");
-                    let _ = writeln!(out, "}}");
                     if let Some(df) = discard {
                         let name = &m.functions[df.index()].name;
                         let _ = writeln!(out, "define internal void @__slime_discard_{}(ptr %ctx) nounwind #0 {{", f.id.0);
@@ -327,26 +337,28 @@ done:
             }
             MirIntrinsic::TaskScopeRun { tasks, on_cancel } if !is_wasm => {
                 for (i, &tf) in tasks.iter().enumerate() {
-                    let _ = writeln!(
-                        out,
-                        "define internal i32 @__slime_srun_{}_{i}(ptr %frame, ptr %ctx_p) nounwind #0 {{",
-                        f.id.0
-                    );
-                    let _ = writeln!(out, "  %slot = getelementptr i8, ptr %ctx_p, i64 0");
-                    let _ = writeln!(out, "  %uarg = load i64, ptr %slot, align 8");
-                    let _ = writeln!(out, "  %trap_p = getelementptr i8, ptr %ctx_p, i64 8");
-                    workers.invoke(out, &m.functions[tf.index()], "%uarg");
-                    let _ = writeln!(out, "  %bad = icmp ne i32 %rc, 0");
-                    let _ = writeln!(out, "  br i1 %bad, label %trapped, label %ok");
-                    let _ = writeln!(out, "trapped:");
-                    let _ = writeln!(
-                        out,
-                        "  %old = cmpxchg ptr %trap_p, i32 0, i32 %rc acq_rel acquire, align 4"
-                    );
-                    let _ = writeln!(out, "  ret i32 4");
-                    let _ = writeln!(out, "ok:");
-                    let _ = writeln!(out, "  ret i32 2");
-                    let _ = writeln!(out, "}}");
+                    if !native_coro.is_some_and(|p| p.is_native_root(tf)) {
+                        let _ = writeln!(
+                            out,
+                            "define internal i32 @__slime_srun_{}_{i}(ptr %frame, ptr %ctx_p) nounwind #0 {{",
+                            f.id.0
+                        );
+                        let _ = writeln!(out, "  %slot = getelementptr i8, ptr %ctx_p, i64 0");
+                        let _ = writeln!(out, "  %uarg = load i64, ptr %slot, align 8");
+                        let _ = writeln!(out, "  %trap_p = getelementptr i8, ptr %ctx_p, i64 8");
+                        workers.invoke(out, &m.functions[tf.index()], "%uarg");
+                        let _ = writeln!(out, "  %bad = icmp ne i32 %rc, 0");
+                        let _ = writeln!(out, "  br i1 %bad, label %trapped, label %ok");
+                        let _ = writeln!(out, "trapped:");
+                        let _ = writeln!(
+                            out,
+                            "  %old = cmpxchg ptr %trap_p, i32 0, i32 %rc acq_rel acquire, align 4"
+                        );
+                        let _ = writeln!(out, "  ret i32 4");
+                        let _ = writeln!(out, "ok:");
+                        let _ = writeln!(out, "  ret i32 2");
+                        let _ = writeln!(out, "}}");
+                    }
                     if let Some(&cf) = on_cancel.get(i) {
                         let cf_name = &m.functions[cf.index()].name;
                         let _ = writeln!(
