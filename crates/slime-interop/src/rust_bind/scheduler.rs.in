@@ -1,0 +1,94 @@
+struct BridgeState {
+    q: VecDeque<BridgeJob>,
+    reserved: usize,
+    closed: bool,
+    running: u64,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+type BridgePool = Arc<(Mutex<BridgeState>, Condvar)>;
+static POOL: OnceLock<BridgePool> = OnceLock::new();
+
+fn bridge_worker(pair: BridgePool, index: usize) {
+    // Bind options limit the pool to 64 workers. Mark a worker busy before
+    // releasing the lock so shutdown never joins a thread running host code.
+    let bit = 1u64 << index;
+    let (lock, cv) = &*pair;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !state.closed {
+        let Some(job) = state.q.pop_front() else {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            continue;
+        };
+        state.running |= bit;
+        drop(state);
+        match job {
+            BridgeJob::Closure(f) => {
+                let _ = catch_unwind(AssertUnwindSafe(f));
+            }
+            BridgeJob::Task(t) => run_async_task(t),
+        }
+        state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.running &= !bit;
+    }
+}
+
+// On Unix, let idle workers release thread-local storage before process
+// teardown. Joining under the Windows DLL loader lock would be unsafe.
+#[cfg(unix)]
+extern "C" fn close_bridge_pool() {
+    let Some(pool) = POOL.get() else { return };
+    let (lock, cv) = &**pool;
+    let (running, workers) = {
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        (state.running, std::mem::take(&mut state.workers))
+    };
+    cv.notify_all();
+    for (index, worker) in workers.into_iter().enumerate() {
+        if running & (1u64 << index) == 0 {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn scheduler() -> &'static BridgePool {
+    POOL.get_or_init(|| {
+        let state = BridgeState {
+            q: VecDeque::with_capacity(BRIDGE_QUEUE.min(64)),
+            reserved: 0,
+            closed: false,
+            running: 0,
+            workers: Vec::with_capacity(BRIDGE_WORKERS),
+        };
+        let pair = Arc::new((Mutex::new(state), Condvar::new()));
+        let mut state = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn atexit(callback: extern "C" fn()) -> i32;
+            }
+            // Register before spawning. On failure reject submissions instead
+            // of accepting work in a pool with no shutdown path.
+            if unsafe { atexit(close_bridge_pool) } != 0 {
+                state.closed = true;
+            }
+        }
+        while !state.closed && state.workers.len() < BRIDGE_WORKERS {
+            let index = state.workers.len();
+            let worker = Arc::clone(&pair);
+            match thread::Builder::new()
+                .name(format!("slime-rust-bridge-{index}"))
+                .spawn(move || bridge_worker(worker, index))
+            {
+                Ok(handle) => state.workers.push(handle),
+                Err(_) => {
+                    state.closed = state.workers.is_empty();
+                    break;
+                }
+            }
+        }
+        drop(state);
+        pair
+    })
+}
