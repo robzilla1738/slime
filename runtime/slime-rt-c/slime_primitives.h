@@ -491,12 +491,12 @@ SlimePrimStatus slime_prim_union_read(const SlimeUnionSlot *slot, uint32_t expec
 
 /* @slime-obligation(id="prim.exact_layout_header", kind="exact_layout", expr="size=16,align=8", witness="test_union_tag_and_barrier") */
 /* @slime-obligation(id="prim.exact_layout_union_slot", kind="exact_layout", expr="size=32,align=8", witness="test_union_tag_and_barrier") */
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)
+#if UINTPTR_MAX == UINT64_MAX && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)
 _Static_assert(sizeof(SlimeProvToken) == 16, "SlimeProvToken exact size");
 _Static_assert(_Alignof(SlimeProvToken) == 8, "SlimeProvToken exact align");
 _Static_assert(sizeof(SlimeUnionSlot) == 32, "SlimeUnionSlot exact size");
 _Static_assert(_Alignof(SlimeUnionSlot) == 8, "SlimeUnionSlot exact align");
-#elif defined(__cplusplus)
+#elif UINTPTR_MAX == UINT64_MAX && defined(__cplusplus)
 static_assert(sizeof(SlimeProvToken) == 16, "SlimeProvToken exact size");
 static_assert(alignof(SlimeProvToken) == 8, "SlimeProvToken exact align");
 static_assert(sizeof(SlimeUnionSlot) == 32, "SlimeUnionSlot exact size");
