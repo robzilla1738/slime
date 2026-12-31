@@ -197,62 +197,14 @@ jobs:
   controls:
     name: Control shard ${{ matrix.shard }}/8
     needs: qualify
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
     strategy:
       fail-fast: true
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Verify the pinned candidate
-        run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
-      - name: Install Python benchmark dependencies
-        run: python3 -m pip install psutil==7.2.2
-      - uses: actions/download-artifact@v4
-        with:
-          name: recording-inputs-${{ github.sha }}-${{ github.run_attempt }}
-          path: target/recording-inputs
-      - name: Run 5 whole control rounds (fails immediately on CPU mismatch)
-        run: |
-          set -euo pipefail
-          chmod +x target/recording-inputs/w5-default/main target/recording-inputs/shop-default/main
-          node tools/ci_result.mjs run --job controls-${{ matrix.shard }} --label controls -- python3 -B bench/v008/cases/record_perf_controls.py shard \
-            target/controls-shard-${{ matrix.shard }} \
-            --shard "${{ matrix.shard }}" \
-            --shards 8 \
-            --pilots target/recording-inputs/controls-pilots \
-            --expected-inputs target/recording-inputs/inputs.json \
-            --w5 target/recording-inputs/w5-default/main \
-            --shop target/recording-inputs/shop-default/main
-      - uses: actions/upload-artifact@v4
-        with:
-          name: controls-shard-${{ matrix.shard }}-${{ github.sha }}-${{ github.run_attempt }}
-          retention-days: 1
-          if-no-files-found: error
-          path: target/controls-shard-${{ matrix.shard }}/
-      - name: Record job result
-        if: always()
-        env:
-          JOB_STATUS: ${{ job.status }}
-        run: node tools/ci_result.mjs record --job controls-${{ matrix.shard }} --name "Control shard ${{ matrix.shard }}/8" --out target/ci-results/controls-${{ matrix.shard }}.json
-      - name: Upload job result
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-job-controls-${{ matrix.shard }}
-          path: target/ci-results/controls-${{ matrix.shard }}.json
-          if-no-files-found: error
-          retention-days: 14
+    uses: ./.github/workflows/linux-control-shard.yml
+    with:
+      shard: ${{ matrix.shard }}
+      candidate: ${{ inputs.candidate || github.sha }}
 
   finalize:
     name: Aggregate controls and verify verdicts
@@ -310,7 +262,7 @@ jobs:
             --out target/ci-result/ci-result.json \
             --summary "$GITHUB_STEP_SUMMARY"
       - name: Fail if control shards did not all succeed
-        if: "!cancelled() && needs.qualify.result == 'success' && needs.controls.result == 'success'"
+        if: "!cancelled() && needs.qualify.result == 'success' && needs.controls.result != 'success'"
         run: |
           if [[ "${{ needs.controls.result }}" != "success" ]]; then
             echo "::error::Control shards failed (${{ needs.controls.result }}); refusing to accept uncalibrated recording matrix." >&2
@@ -329,6 +281,7 @@ jobs:
           merge_rc=0
           python3 -B bench/v008/cases/record_perf_controls.py merge \
             target/linux-recording/controls \
+            --shards 8 \
             --pilots target/linux-recording/controls-pilots \
             --expected-inputs target/linux-recording/inputs.json \
             --w5 target/linux-recording/w5-default/main \
