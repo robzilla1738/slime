@@ -1012,13 +1012,11 @@ pub(crate) fn split_generator_cfg(
             rvalue: Rvalue::Use(remap_op(&site.value)),
             span: site.span,
         });
-        for &lid in &live_in[site.resume_bb.index()] {
-            if field_of.contains_key(&lid) && func.secret_locals.contains(&lid) {
-                next_fn.block_mut(ybb).stmts.push(Statement::StorageDead {
-                    local: shift(lid),
-                    span: site.span,
-                });
-            }
+        for &lid in &func.secret_locals {
+            next_fn.block_mut(ybb).stmts.push(Statement::StorageDead {
+                local: shift(lid),
+                span: site.span,
+            });
         }
         let val_copy = module.is_type_copy(elem_ty);
         next_fn.block_mut(ybb).stmts.push(Statement::Assign {
@@ -1286,7 +1284,9 @@ impl<'a> MirLowerCtx<'a> {
         let yield_defers = std::mem::take(&mut bc.yield_defers);
         let artifacts = split_generator_cfg(&mut self.module, &bc.func, yield_stub, &elem_ty, opt_eid);
         let gen_struct = artifacts.gen_struct;
-        self.module.functions[fid.index()] = artifacts.init_fn;
+        let mut init_fn = artifacts.init_fn;
+        init_fn.id = fid;
+        self.module.functions[fid.index()] = init_fn;
         let next_fid = self.module.add_function(artifacts.next_fn);
         let drop_fid = if yield_defers.is_empty() && artifacts.secret_slots.is_empty() {
             None

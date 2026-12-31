@@ -156,7 +156,10 @@ impl MirLowerCtx<'_> {
         for (a, (pty, _)) in args.iter().zip(fparams.iter().skip(1)) {
             call_args.push(self.lower_expr_coerced(bc, &a.value, pty, span));
         }
-        let secret_temps = self.collect_secret_arg_temps(bc, &call_args[arg_ops_start..], args);
+        let mut secret_temps = self.collect_secret_arg_temps(bc, &call_args[arg_ops_start..], args);
+        if arg_ops_start == 1 {
+            self.note_secret_arg_temp(bc, &call_args[0], base.id, &mut secret_temps);
+        }
         let dst = (fret != Type::Unit).then(|| bc.new_temp(fret, span));
         let next = bc.func.add_block();
         bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {

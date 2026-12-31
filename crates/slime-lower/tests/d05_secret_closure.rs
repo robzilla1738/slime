@@ -542,6 +542,28 @@ pub fn call_temp_arg_new(b: u8) -> u8 {
 }
 
 @no_alloc
+fn gen_dead_secret(b: u8) -> Iter<u8> {
+    let dead_tmp = Secret.new([b; 32])
+    let bit = Secret.declassify_ct_bit(dead_tmp.expose_secret()[0usize])
+    yield bit
+    yield 2u8
+}
+
+@no_alloc
+pub fn run_gen_dead_break(b: u8) -> u8 {
+    let mut acc: u8 = 0u8
+    let mut step: u32 = 0u32
+    for v in gen_dead_secret(b) {
+        acc = acc ^ v
+        if step == 0u32 {
+            break
+        }
+        step = step + 1u32
+    }
+    acc
+}
+
+@no_alloc
 pub fn call_temp_arg_ret(b: u8) -> u8 {
     consume_secret(make_secret(b))
 }
@@ -590,7 +612,7 @@ pub fn call_temp_arg_ret(b: u8) -> u8 {
         }),
         "__gen_drop_ must swap & volatile-zero secret slots"
     );
-    for caller in ["run_gen_full", "run_gen_break"] {
+    for caller in ["run_gen_full", "run_gen_break", "run_gen_dead_break"] {
         let cf = mir.func_by_name(caller).expect(caller);
         let gen_lid = cf
             .locals
@@ -599,6 +621,33 @@ pub fn call_temp_arg_ret(b: u8) -> u8 {
             .expect("__gen_state")
             .id;
         assert!(cf.secret_locals.contains(&gen_lid), "{caller}: __gen_state must be secret");
+    }
+    let gen_dead_next = mir
+        .functions
+        .iter()
+        .find(|f| f.name.starts_with("__gen_next_gen_dead_secret"))
+        .expect("__gen_next_gen_dead_secret");
+    let dead_lid = gen_dead_next
+        .locals
+        .iter()
+        .find(|l| l.name == "dead_tmp")
+        .expect("dead_tmp")
+        .id;
+    assert!(gen_dead_next.secret_locals.contains(&dead_lid), "dead_tmp must be secret");
+    let dead_ret_blocks: Vec<_> = gen_dead_next
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.terminator, Terminator::Return { .. }))
+        .collect();
+    assert!(dead_ret_blocks.len() >= 3, "expected >=2 yield returns + exhausted return");
+    for rb in dead_ret_blocks {
+        assert!(
+            rb.stmts
+                .iter()
+                .any(|s| matches!(s, Statement::StorageDead { local, .. } if *local == dead_lid)),
+            "__gen_next_gen_dead_secret bb{} must zero dead_tmp ({dead_lid:?}) on every return",
+            rb.id.0
+        );
     }
 
     // 2. EnumShorthand `.Some(k)` / `.Ok(k)` / `.Err(k)` must track and zero `k`.
@@ -705,6 +754,7 @@ pub fn call_temp_arg_ret(b: u8) -> u8 {
     let cases = [
         ("run_gen_full", vec![Value::U32(0x55)], Value::U32(0)),
         ("run_gen_break", vec![Value::U32(0x55)], Value::U32(1)),
+        ("run_gen_dead_break", vec![Value::U32(0x55)], Value::U32(1)),
         ("match_shorthand_some", vec![Value::U32(0x2a)], Value::U32(0x2a)),
         ("match_shorthand_ok", vec![Value::U32(0x3b)], Value::U32(0x3b)),
         ("match_shorthand_err", vec![Value::U32(0x4c)], Value::U32(0x4c)),
@@ -728,6 +778,7 @@ pub fn call_temp_arg_ret(b: u8) -> u8 {
 #include <stdint.h>
 extern uint8_t run_gen_full(uint8_t);
 extern uint8_t run_gen_break(uint8_t);
+extern uint8_t run_gen_dead_break(uint8_t);
 extern uint8_t match_shorthand_some(uint8_t);
 extern uint8_t match_shorthand_ok(uint8_t);
 extern uint8_t match_shorthand_err(uint8_t);
@@ -739,6 +790,7 @@ extern uint8_t call_temp_arg_ret(uint8_t);
 int main(void) {
     if (run_gen_full(0x55) != 0) return 1;
     if (run_gen_break(0x55) != 1) return 2;
+    if (run_gen_dead_break(0x55) != 1) return 11;
     if (match_shorthand_some(0x2a) != 0x2a) return 3;
     if (match_shorthand_ok(0x3b) != 0x3b) return 4;
     if (match_shorthand_err(0x4c) != 0x4c) return 5;
