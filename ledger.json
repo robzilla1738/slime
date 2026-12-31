@@ -692,11 +692,19 @@
    "agent": "helium-k01",
    "branch": "v0.1.0/work/Q06-build-the-ecosystem-starter-set",
    "since": "2026-12-31T20:33:24Z",
-   "until": "2027-01-01T08:33:24Z",
+   "until": "2027-01-01T08:33:59Z",
    "writes": [
     "bench/v008/packages",
     "crates/slime-pkg",
-    "docs/v0.1.0/evidence/orders/Q06"
+    "docs/v0.1.0/evidence/orders/Q06",
+    "packages/base32_rfc4648",
+    "packages/bit_set",
+    "packages/bloom_filter",
+    "packages/cron_field",
+    "packages/fixed_q16",
+    "packages/ip_cidr",
+    "packages/stats_online",
+    "packages/test_prng"
    ]
   },
   "W03": {
