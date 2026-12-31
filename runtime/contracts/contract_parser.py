@@ -26,6 +26,8 @@ SERVICE_HEADERS = {
         "runtime/slime-rt-io/slime_io.h",
         "runtime/slime-rt-io/slime_io_v1.h",
         "runtime/slime-rt-io/slime_http_v1.h",
+        "runtime/slime-rt-io/lifecycle/slime_lifecycle.h",
+        "runtime/slime-rt-io/lifecycle/slime_child_scope.h",
     ],
     "slime-rt-store": ["runtime/slime-rt-store/slime_store.h"],
     "slime-rt-record": ["runtime/slime-rt-record/slime_record.h"],
@@ -259,7 +261,7 @@ def _service_for_runtime_path(path: pathlib.Path, runtime: pathlib.Path) -> str 
         return None
     if len(parts) > 1 and parts[1] in ("parts", "tests"):
         return None
-    if path.name.startswith("test_") or "test" in path.name:
+    if path.name.startswith(("test_", "bench_")) or "test" in path.name:
         return None
     if path.name == 'slime_window.h' and parts[0] == 'slime-rt-native':
         return 'slime-rt-desktop'
@@ -298,7 +300,7 @@ def _parse_decls(path: pathlib.Path) -> list[str]:
             continue
         if any(x in pre for x in ("=", "->", "typedef")):
             continue
-        if re.search(r"\b(static|inline)\b", pre):
+        if re.search(r"\b(static|inline|SLIME_PRIM_INLINE|return|__asm__|__asm)\b", pre):
             continue
         names.append(name)
     return names

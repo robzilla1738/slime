@@ -328,6 +328,9 @@ def validate(
         return errors
 
     exported = scan_exported_functions(root)
+    prim_text = (root / "runtime/slime-rt-c/slime_primitives.h").read_text(encoding="utf-8")
+    prim_syms = {p["symbol"] for p in gen_trusted_wrappers.parse_prim_decls(prim_text)}
+    exported["slime-rt-c"] = exported.get("slime-rt-c", set()) - prim_syms
     contract_keys = seen
     for service in SERVICES:
         for sym in sorted(exported.get(service, set()) - {k[1] for k in contract_keys if k[0] == service}):

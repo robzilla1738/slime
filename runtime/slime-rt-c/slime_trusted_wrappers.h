@@ -2,7 +2,7 @@
  * Do not edit by hand; regenerate after changing slime_rt.h,
  * slime_primitives.h, or runtime/slime_runtime_contracts.h.
  *
- * Wraps 112 slime-rt-c functions (56 runtime + 56 primitives)
+ * Wraps 113 slime-rt-c functions (57 runtime + 56 primitives)
  * with deterministic non-null, bounds, size-overflow, alignment, and
  * postcondition checks (C11 / C++17 / freestanding clean).
  */
@@ -288,6 +288,13 @@ SLIME_WRAP_INLINE void * slime_wrap_res_realloc(const SlimeMemResource *res, voi
 SLIME_WRAP_INLINE void slime_wrap_reset_alloc_stats(void) {
     slime_reset_alloc_stats();
 }
+
+#ifndef SLIME_FREESTANDING
+void slime_rt_swap_frame_tls(void **save_to, void **load_from);
+SLIME_WRAP_INLINE void slime_wrap_rt_swap_frame_tls(void **save_to, void **load_from) {
+    slime_rt_swap_frame_tls(save_to, load_from);
+}
+#endif
 
 SLIME_WRAP_INLINE void slime_wrap_set_trap_handler(SlimeTrapFn fn) {
     slime_set_trap_handler(fn);

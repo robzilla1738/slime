@@ -67,6 +67,8 @@ pub struct slime_audio_ring_t {}
 pub struct slime_chan_stats_t {}
 // opaque C struct slime_chan_t
 pub struct slime_chan_t {}
+// opaque C struct slime_child_scope_t
+pub struct slime_child_scope_t {}
 @copy
 pub struct slime_ckpt_loc_t {
     file: Ptr<u8>
@@ -124,6 +126,10 @@ pub struct slime_rgba_t {
 pub struct slime_rng_t {}
 // opaque C struct slime_run_event_t
 pub struct slime_run_event_t {}
+// opaque C struct slime_shutdown_hooks_t
+pub struct slime_shutdown_hooks_t {}
+// opaque C struct slime_shutdown_report_t
+pub struct slime_shutdown_report_t {}
 // opaque C struct slime_slimerun_header_t
 pub struct slime_slimerun_header_t {}
 @copy
@@ -137,6 +143,8 @@ pub struct slime_sqlite_db_t {}
 pub struct slime_sqlite_stmt_t {}
 // opaque C struct slime_task_frame_t
 pub struct slime_task_frame_t {}
+// opaque C struct slime_task_pool_stats_t
+pub struct slime_task_pool_stats_t {}
 // opaque C struct slime_task_pool_t
 pub struct slime_task_pool_t {}
 // opaque C struct slime_task_ring_t
@@ -380,6 +388,10 @@ extern "c" {
     // errors: noreturn; reports SLIME_TRAP_* code and exits process with 100+code (or invokes installed handler); no recovery
     // threads: any thread terminating trap; reads process-global handler/frame state
     pub fn slime_trap_site(code: i32, site_id: u32, val0: u64, val1: u64)
+    // ownership: save_to=borrowed_mut (nullable slot updated with heap-saved SlimeFrameSave or freed when depth==0); load_from=borrowed_mut (nullable slot restored into TLS frame stack; freed without saving when save_to==NULL)
+    // errors: no error return; OOM leaves previous slot untouched; never unwinds
+    // threads: any thread (swaps current thread TLS frame state with per-fiber storage)
+    pub fn slime_rt_swap_frame_tls(save_to: MutPtr<MutPtr<u8>>, load_from: MutPtr<MutPtr<u8>>)
 }
 
 // ===== service: slime-rt-tasks =====
@@ -616,6 +628,50 @@ extern "c" {
     // errors: returns 0 ready, -2 timed out/cancelled, -1 error, 1 caller not on a threaded fiber; invalid args -1; never unwinds
     // threads: any thread (task runtime synchronizes shared state internally)
     pub fn slime_task_wait_fds(fds: Ptr<i32>, events: Ptr<i16>, out_revents: MutPtr<i16>, count: usize, deadline_ns: u64) -> i32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: no error return; wakes all fibers parked on fd with result -3; never unwinds
+    // threads: any thread (synchronized via reactor lock)
+    pub fn slime_task_cancel_fd(fd: i32)
+    // ownership: dst=borrowed_out (caller-owned buffer filled by read on helper/worker); out_n=borrowed_out (optional byte count written); out_errno=borrowed_out (optional errno written on error)
+    // errors: returns 0 ok, -2 timed out/cancelled, -3 descriptor cancelled, -1 error (*out_errno set), 1 caller not on a threaded fiber
+    // threads: owning task/fiber thread only (uses active fiber pool)
+    pub fn slime_task_io_read_owned(fd: i32, dst: MutPtr<u8>, cap: usize, deadline_ns: u64, out_n: MutPtr<usize>, out_errno: MutPtr<i32>) -> i32
+    // ownership: src=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out_n=borrowed_out (optional byte count written); out_errno=borrowed_out (optional errno written on error)
+    // errors: returns 0 ok, -2 timed out/cancelled, -3 descriptor cancelled, -1 error (*out_errno set), 1 caller not on a threaded fiber
+    // threads: owning task/fiber thread only (uses active fiber pool)
+    pub fn slime_task_io_write_owned(fd: i32, src: Ptr<u8>, len: usize, deadline_ns: u64, out_n: MutPtr<usize>, out_errno: MutPtr<i32>) -> i32
+    // ownership: pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free)
+    // errors: returns true on success, false on NULL pool or invalid/locked configuration; never unwinds
+    // threads: single thread before workers run (or caller serializes pool setup)
+    pub fn slime_task_pool_configure_admission(pool: MutPtr<slime_task_pool_t>, max_admission: usize, max_helpers: usize, max_queue: usize) -> bool
+    // ownership: pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free); out=borrowed_out (caller-owned stats struct written for this call)
+    // errors: no error return; NULL args no-op; never unwinds
+    // threads: any thread (reads atomic/locked pool counters)
+    pub fn slime_task_pool_get_stats(pool: MutPtr<slime_task_pool_t>, out: MutPtr<slime_task_pool_stats_t>)
+    // ownership: return=borrowed_static (static driver name string); pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free)
+    // errors: returns static driver name string (never NULL for valid driver); never unwinds
+    // threads: any thread (reads configured driver tag)
+    pub fn slime_task_pool_io_driver(pool: MutPtr<slime_task_pool_t>) -> Ptr<u8>
+    // ownership: pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free)
+    // errors: returns true when driver selected, false on NULL pool or unsupported driver; never unwinds
+    // threads: single thread before pool starts
+    pub fn slime_task_pool_set_io_driver(pool: MutPtr<slime_task_pool_t>, driver: i32) -> bool
+    // ownership: pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free); fn=callback (invoked on blocking helper thread); ctx=owned_to_callback_on_admission (released via destroy after fn returns); destroy=callback (optional cleanup called after fn completes or on rejection); out_rc=borrowed_out (optional fn return code)
+    // errors: returns 0 ok, -2 timed out/cancelled, -3 queue full, -1 error; never unwinds
+    // threads: any thread with pool handle (may park calling fiber)
+    pub fn slime_task_run_blocking(pool: MutPtr<slime_task_pool_t>, fn_: Ptr<u8>, ctx: MutPtr<u8>, destroy: Ptr<u8>, deadline_ns: u64, out_rc: MutPtr<i32>) -> i32
+    // ownership: fn=callback (invoked on blocking helper thread); ctx=owned_to_callback_on_admission (released via destroy after fn returns); destroy=callback (optional cleanup called after fn completes or on rejection); out_rc=borrowed_out (optional fn return code)
+    // errors: returns 0 ok, -2 timed out/cancelled, -3 queue full, -1 error; never unwinds
+    // threads: owning task/fiber thread only (uses current active pool)
+    pub fn slime_task_run_blocking_current(fn_: Ptr<u8>, ctx: MutPtr<u8>, destroy: Ptr<u8>, deadline_ns: u64, out_rc: MutPtr<i32>) -> i32
+    // ownership: out_revents=borrowed_out (optional poll revents written on readiness); closing=borrowed_in (optional atomic flag checked under reactor lock against concurrent close)
+    // errors: returns 0 ready, -2 timed out/cancelled, -3 cancelled via slime_task_cancel_fd or closing!=0, -1 error, 1 caller not on a fiber
+    // threads: owning task/fiber thread only (checks *closing under reactor lock)
+    pub fn slime_task_wait_fd_closing(fd: i32, events: i16, deadline_ns: u64, out_revents: MutPtr<i16>, closing: Ptr<u8>) -> i32
+    // ownership: fds=borrowed_in (caller-owned array of count descriptors); events=borrowed_in (caller-owned array of count event masks); out_revents=borrowed_out (caller-owned array of count revents); closing=borrowed_in (optional atomic flag checked under reactor lock against concurrent close)
+    // errors: returns 0 ready, -2 timed out/cancelled, -3 cancelled via slime_task_cancel_fd or closing!=0, -1 error, 1 caller not on a fiber
+    // threads: owning task/fiber thread only (checks *closing under reactor lock)
+    pub fn slime_task_wait_fds_closing(fds: Ptr<i32>, events: Ptr<i16>, out_revents: MutPtr<i16>, count: usize, deadline_ns: u64, closing: Ptr<u8>) -> i32
 }
 
 // ===== service: slime-rt-io =====
@@ -1220,6 +1276,222 @@ extern "c" {
     // errors: returns SLIME_HTTP_V1_OK(0) or negative code (-1 INCOMPLETE,-2 MALFORMED,-3 HEADER_LIMIT,-4 BODY_LIMIT,-5 DEADLINE,-6 BUFFER_SMALL,-7 INVALID_ARG,-8 STALE_HANDLE,-9 PROTOCOL,-10 INVALID_UTF8,-11 LIMIT,-255 PANIC); never unwinds
     // threads: any thread unless sharing provider/context; see pointer ownership
     pub fn slime_ws_v1_verify_client_upgrade(resp_ptr: Ptr<u8>, resp_len: usize, key_ptr: Ptr<u8>, key_len: usize, max_header_bytes: usize, out_consumed: MutPtr<usize>) -> i32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_* (NOT_FOUND/INVALID/IO/TIMED_OUT); never unwinds
+    // threads: any thread (synchronized via scope table lock)
+    pub fn slime_cap_process_child_kill(scope_h: u64, child_h: u64, grace_ms: u64) -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_NOT_FOUND(1); terminates all children before closing; never unwinds
+    // threads: any thread (synchronized via scope table lock)
+    pub fn slime_cap_process_child_scope_close(scope_h: u64, grace_ms: u64) -> u32
+    // ownership: out_h=borrowed_out (caller-owned generational scope handle output)
+    // errors: returns SLIME_CHILD_OK(0), SLIME_CHILD_ERR_INVALID(9) on NULL, or 14 (LimitExceeded); never unwinds
+    // threads: any thread (synchronized via scope table lock)
+    pub fn slime_cap_process_child_scope_open(out_h: MutPtr<u64>) -> u32
+    // ownership: cmd=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); args_nul=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out_child_h=borrowed_out (caller-owned 1-based child ID output)
+    // errors: returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_INVALID(9)/IO(8)/NOT_FOUND(1)/CLOSED(15); rejects NUL in cmd; never unwinds
+    // threads: any thread (synchronized via scope table lock)
+    pub fn slime_cap_process_child_spawn(scope_h: u64, cmd: Ptr<u8>, cmd_len: u64, args_nul: Ptr<u8>, args_len: u64, out_child_h: MutPtr<u64>) -> u32
+    // ownership: out_code=borrowed_out (caller-owned exit code output)
+    // errors: returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_NOT_FOUND(1)/TIMED_OUT(11)/INVALID(9)/IO(8); never unwinds
+    // threads: any thread (synchronized via scope table lock)
+    pub fn slime_cap_process_child_wait(scope_h: u64, child_h: u64, timeout_ms: u64, out_code: MutPtr<i32>) -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: no error return; installs lifecycle handlers and optional net/record hooks; never unwinds
+    // threads: process startup/main thread recommended (delegates to slime_lifecycle_install)
+    pub fn slime_cap_process_install_signals(opts: u32)
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: no error return; records final shutdown state; never unwinds
+    // threads: any thread (delegates to slime_lifecycle_mark_stopped)
+    pub fn slime_cap_process_mark_stopped(reason: u32, exit_code: i32, timed_out: u8, completed: u64, cancelled: u64)
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns typed slime_signal_kind_t or SLIME_SIG_NONE(0); no error path
+    // threads: any thread (lock-free/synchronized lifecycle queue)
+    pub fn slime_cap_process_poll_signal() -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: no error return; updates phase atomic; never unwinds
+    // threads: any thread (atomic lifecycle phase)
+    pub fn slime_cap_process_set_shutdown_phase(phase: u32)
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns count of shutdown signals observed; no error path
+    // threads: any thread (atomic lifecycle counter)
+    pub fn slime_cap_process_shutdown_count() -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns 1 if shutdown escalated by repeated signal, 0 otherwise; no error path
+    // threads: any thread (atomic lifecycle state)
+    pub fn slime_cap_process_shutdown_escalated() -> u8
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns current slime_shutdown_phase_t; no error path
+    // threads: any thread (atomic lifecycle state)
+    pub fn slime_cap_process_shutdown_phase() -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns current slime_exit_reason_t with timed_out=0; no error path
+    // threads: any thread (atomic lifecycle state)
+    pub fn slime_cap_process_shutdown_reason() -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns count of observed signals matching sig (0 if unknown); no error path
+    // threads: any thread (atomic lifecycle counter)
+    pub fn slime_cap_process_signal_count(sig: u32) -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns non-blocking wake fd or -1 when unavailable; never unwinds
+    // threads: any thread (atomic wake fd read)
+    pub fn slime_cap_process_signal_wake_fd() -> i32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns typed slime_signal_kind_t or SLIME_SIG_NONE(0) on timeout; never unwinds
+    // threads: any thread (blocks on lifecycle wake pipe/event)
+    pub fn slime_cap_process_wait_signal(timeout_ms: u64) -> u32
+    // ownership: scope=borrowed_opaque (caller-owned slime_child_scope_t borrowed for this call; callee does not free)
+    // errors: no error return; NULL scope no-op; never unwinds
+    // threads: any thread (internally synchronized scope)
+    pub fn slime_child_scope_cancel_all(scope: MutPtr<slime_child_scope_t>, grace_ms: u64)
+    // ownership: out_scope=owned_out_transfer (callee writes newly allocated scope released via slime_child_scope_destroy)
+    // errors: returns SLIME_CHILD_OK(0), SLIME_CHILD_ERR_INVALID(9) on NULL, or SLIME_CHILD_ERR_IO(8); never unwinds
+    // threads: any thread (returns fresh isolated scope)
+    pub fn slime_child_scope_create(out_scope: MutPtr<MutPtr<slime_child_scope_t>>) -> u32
+    // ownership: scope=owned_consumed (terminates live children and frees scope; NULL safe)
+    // errors: no error return; NULL safe; never unwinds
+    // threads: single thread after all other callers stop using scope
+    pub fn slime_child_scope_destroy(scope: MutPtr<slime_child_scope_t>, grace_ms: u64)
+    // ownership: scope=borrowed_opaque (caller-owned slime_child_scope_t borrowed for this call; callee does not free)
+    // errors: returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_INVALID(9)/NOT_FOUND(1)/IO(8)/TIMED_OUT(11); never unwinds
+    // threads: any thread (internally synchronized scope)
+    pub fn slime_child_scope_kill(scope: MutPtr<slime_child_scope_t>, child_id: u64, grace_ms: u64) -> u32
+    // ownership: scope=borrowed_opaque (caller-owned slime_child_scope_t borrowed for this call; callee does not free)
+    // errors: returns OS PID or 0 if invalid/reaped; never unwinds
+    // threads: any thread (internally synchronized scope)
+    pub fn slime_child_scope_pid(scope: MutPtr<slime_child_scope_t>, child_id: u64) -> u64
+    // ownership: scope=borrowed_opaque (caller-owned slime_child_scope_t borrowed for this call; callee does not free); argv=borrowed_in (NULL-terminated array of NUL-terminated UTF-8 strings); envp=borrowed_in (optional NULL-terminated environment array); out_child_id=borrowed_out (caller-owned 1-based child ID output)
+    // errors: returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_INVALID(9)/CLOSED(15)/IO(8); never unwinds
+    // threads: any thread (internally synchronized scope)
+    pub fn slime_child_scope_spawn(scope: MutPtr<slime_child_scope_t>, arg1: Ptr<MutPtr<u8>>, arg2: Ptr<MutPtr<u8>>, in_fd: i32, out_fd: i32, err_fd: i32, out_child_id: MutPtr<u64>) -> u32
+    // ownership: scope=borrowed_opaque (caller-owned slime_child_scope_t borrowed for this call; callee does not free); out_exit_code=borrowed_out (caller-owned exit status or 128+sig output)
+    // errors: returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_INVALID(9)/NOT_FOUND(1)/TIMED_OUT(11)/IO(8); never unwinds
+    // threads: any thread (internally synchronized scope)
+    pub fn slime_child_scope_wait(scope: MutPtr<slime_child_scope_t>, child_id: u64, timeout_ms: u64, out_exit_code: MutPtr<i32>) -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: no error return; drains self-pipe/event; never unwinds
+    // threads: any thread
+    pub fn slime_lifecycle_drain_wake()
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns process exit code (0/124/137/128+sig); no error path
+    // threads: any thread (pure mapping)
+    pub fn slime_lifecycle_exit_code(reason: u32, graceful_zero: i32) -> i32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns slime_exit_reason_t derived from observed signals and timed_out; no error path
+    // threads: any thread (atomic state)
+    pub fn slime_lifecycle_exit_reason(timed_out: u8) -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns first shutdown slime_signal_kind_t or SLIME_SIG_NONE(0); no error path
+    // threads: any thread (atomic state)
+    pub fn slime_lifecycle_first_shutdown_signal() -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns 1 if a wake signal is pending, 0 otherwise; no error path
+    // threads: any thread (atomic state)
+    pub fn slime_lifecycle_has_wake_signal() -> u8
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns 0 on success or negative errno/status on self-pipe/handler failure; never unwinds
+    // threads: process startup/main thread only
+    pub fn slime_lifecycle_install(opts: u32) -> i32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: no error return; records stop report and unblocks close waiters; never unwinds
+    // threads: any thread
+    pub fn slime_lifecycle_mark_stopped(reason: u32, exit_code: i32, timed_out: u8, completed_tasks: u64, cancelled_tasks: u64)
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: no error return; records signal and wakes self-pipe; never unwinds
+    // threads: any thread (async-signal-safe path)
+    pub fn slime_lifecycle_notify(sig: u32)
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns monotonic timestamp in nanoseconds (0 on clock failure); never unwinds
+    // threads: any thread
+    pub fn slime_lifecycle_now_ns() -> u64
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns current slime_shutdown_phase_t; no error path
+    // threads: any thread (atomic state)
+    pub fn slime_lifecycle_phase() -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns next queued slime_signal_kind_t or SLIME_SIG_NONE(0); no error path
+    // threads: any thread
+    pub fn slime_lifecycle_poll_signal() -> u32
+    // ownership: return=borrowed_static (canonical static C string name)
+    // errors: returns non-NULL static reason name; never unwinds
+    // threads: any thread (pure lookup)
+    pub fn slime_lifecycle_reason_name(reason: u32) -> Ptr<u8>
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: no error return; restores handlers and clears state; never unwinds
+    // threads: test-only single thread
+    pub fn slime_lifecycle_reset()
+    // ownership: hooks=borrowed_in (optional shutdown callback table; borrowed for duration of call); out_report=borrowed_out (optional report written on completion)
+    // errors: returns final process exit code (0/124/137/128+sig); never unwinds
+    // threads: main thread / shutdown coordinator only
+    pub fn slime_lifecycle_run_shutdown(limit_ns: u64, graceful_zero: i32, hooks: Ptr<slime_shutdown_hooks_t>, out_report: MutPtr<slime_shutdown_report_t>) -> i32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: no error return; stores Windows console close wait budget; never unwinds
+    // threads: process startup / any thread
+    pub fn slime_lifecycle_set_console_close_budget_ms(ms: u32)
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: no error return; stores phase atomic; never unwinds
+    // threads: any thread
+    pub fn slime_lifecycle_set_phase(phase: u32)
+    // ownership: fn=callback (optional process-global recorder hook stored atomically; NULL clears)
+    // errors: no error return; never unwinds
+    // threads: process startup / any thread (atomic store)
+    pub fn slime_lifecycle_set_record_hook(fn_: Ptr<u8>)
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns count of shutdown signals received; no error path
+    // threads: any thread (atomic state)
+    pub fn slime_lifecycle_shutdown_count() -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns 1 if escalated by repeated signal, 0 otherwise; no error path
+    // threads: any thread (atomic state)
+    pub fn slime_lifecycle_shutdown_escalated() -> u8
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns 1 if shutdown requested, 0 otherwise; no error path
+    // threads: any thread (atomic state)
+    pub fn slime_lifecycle_shutdown_requested() -> u8
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns count of signals observed for sig (0 if unknown); no error path
+    // threads: any thread (atomic state)
+    pub fn slime_lifecycle_signal_count(sig: u32) -> u32
+    // ownership: return=borrowed_static (canonical static C string name)
+    // errors: returns non-NULL static signal name; never unwinds
+    // threads: any thread (pure lookup)
+    pub fn slime_lifecycle_signal_name(sig: u32) -> Ptr<u8>
+    // ownership: out_report=borrowed_out (caller-owned report struct populated from atomic state)
+    // errors: no error return; NULL out_report no-op; never unwinds
+    // threads: any thread
+    pub fn slime_lifecycle_snapshot(out_report: MutPtr<slime_shutdown_report_t>, graceful_zero: i32)
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns typed slime_signal_kind_t or SLIME_SIG_NONE(0) on timeout; never unwinds
+    // threads: any thread
+    pub fn slime_lifecycle_wait_signal(timeout_ms: u64) -> u32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: returns non-blocking POSIX self-pipe read fd or -1 when unavailable; never unwinds
+    // threads: any thread
+    pub fn slime_lifecycle_wake_fd() -> i32
+    // ownership: hook=callback (optional process-global blocking adapter hook; NULL clears)
+    // errors: no error return; never unwinds
+    // threads: process startup / any thread (atomic store)
+    pub fn slime_net_v1_set_blocking_hook(hook: Ptr<u8>)
+    // ownership: hook=callback (optional process-global fd-cancel hook; NULL clears)
+    // errors: no error return; never unwinds
+    // threads: process startup / any thread (atomic store)
+    pub fn slime_net_v1_set_cancel_fd_hook(hook: Ptr<u8>)
+    // ownership: hook=callback (optional process-global async DNS hook; NULL clears)
+    // errors: no error return; never unwinds
+    // threads: process startup / any thread (atomic store)
+    pub fn slime_net_v1_set_dns_hook(hook: Ptr<u8>)
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: no error return; stores fd (-1 clears); never unwinds
+    // threads: process startup / any thread (atomic store)
+    pub fn slime_net_v1_set_signal_wake_fd(fd: i32)
+    // ownership: hook=callback (optional process-global close-safe wait hook; NULL clears)
+    // errors: no error return; never unwinds
+    // threads: process startup / any thread (atomic store)
+    pub fn slime_net_v1_set_wait_closing_hook(hook: Ptr<u8>)
+    // ownership: hook=callback (optional process-global close-safe multi-fd wait hook; NULL clears)
+    // errors: no error return; never unwinds
+    // threads: process startup / any thread (atomic store)
+    pub fn slime_net_v1_set_wait_many_closing_hook(hook: Ptr<u8>)
 }
 
 // ===== service: slime-rt-store =====
@@ -1744,6 +2016,10 @@ extern "c" {
     // errors: returns 1 on success, 0 on invalid args/allocation failure/malformed input; never unwinds
     // threads: single thread per ring (caller initializes before publishing)
     pub fn slime_task_ring_init(r: MutPtr<slime_task_ring_t>, task_id: u32, word_cap: usize) -> i32
+    // ownership: reason=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); signal=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership)
+    // errors: no error return; NULL strings safely replaced/clamped; never unwinds
+    // threads: any thread (synchronized via internal shutdown mutex)
+    pub fn slime_runtime_record_note_lifecycle(reason: Ptr<u8>, signal: Ptr<u8>, exit_code: i32, signal_count: u32, reload_count: u32, timed_out: i32, elapsed_ms: u64, limit_ms: u64, completed_tasks: u64, cancelled_tasks: u64)
 }
 
 // ===== service: slime-rt-checkpoint =====
@@ -2428,6 +2704,10 @@ extern "c" {
     // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
     // threads: any thread; rotate synchronized by server context rwlock
     pub fn slime_tls_server_ctx_rotate(ctx: MutPtr<slime_tls_server_ctx_t>, cert_pem_path: Ptr<u8>, key_pem_path: Ptr<u8>) -> i32
+    // ownership: hook=callback (optional process-global cooperative fd wait hook; NULL clears)
+    // errors: no error return; never unwinds
+    // threads: process startup / any thread (atomic store)
+    pub fn slime_tls_set_wait_hook(hook: Ptr<u8>)
 }
 
 // ===== service: slime-rt-native =====

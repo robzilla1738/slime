@@ -37,6 +37,7 @@ OPTIONAL_PTR_PARAMS: dict[str, set[str]] = {
     "slime_res_alloc": {"out_status"},
     "slime_res_free": {"ptr"},
     "slime_res_realloc": {"ptr", "out_status"},
+    "slime_rt_swap_frame_tls": {"save_to", "load_from"},
     "slime_set_trap_handler": {"fn"},
     "slime_set_trap_table_json": {"json"},
     "slime_try_realloc": {"ptr"},
@@ -91,7 +92,10 @@ STRICT_NZ_ALIGN_FUNCS = {
     "slime_prim_prov_register",
     "slime_prim_prov_sub",
 }
-FREESTANDING_EXCLUDED = {"slime_default_allocator"}
+FREESTANDING_EXCLUDED = {"slime_default_allocator", "slime_rt_swap_frame_tls"}
+FORWARD_DECLS: dict[str, str] = {
+    "slime_rt_swap_frame_tls": "void slime_rt_swap_frame_tls(void **save_to, void **load_from);",
+}
 
 
 def _split_params(params: str) -> list[str]:
@@ -196,6 +200,8 @@ def _emit_wrapper_c(entry: dict) -> list[str]:
     lines: list[str] = []
     if sym in FREESTANDING_EXCLUDED:
         lines.append("#ifndef SLIME_FREESTANDING")
+    if sym in FORWARD_DECLS:
+        lines.append(FORWARD_DECLS[sym])
     lines.append(f"{noreturn}SLIME_WRAP_INLINE {ret} {wrap_name}({sig_params}) {{")
 
     # 1. Non-null checks for every required pointer parameter.
