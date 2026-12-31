@@ -282,13 +282,15 @@ export function enhance(opts = {}) {
   let ctrl = null;
   let navSeq = 0;
 
-  const swapFromResponse = async (resp, url, push) => {
+  const swapFromResponse = async (resp, url, push, mySeq) => {
+    if (mySeq !== navSeq) return false;
     const redir = resp.headers.get("x-slime-redirect");
     if (redir) {
       if (!isSafeRelativeUrl(redir)) throw new Error("Unsafe redirect blocked");
       return navigate(redir, push);
     }
     const html = await resp.text();
+    if (mySeq !== navSeq) return false;
     const target = getTarget();
     morph(target, html);
     if (push && isSafeRelativeUrl(url)) {
@@ -303,6 +305,7 @@ export function enhance(opts = {}) {
       target.querySelector('[aria-invalid="true"],[data-slime-focus]')?.focus?.();
     }
     opts.onSwap?.({ url, status: resp.status });
+    return true;
   };
 
   const navigate = async (rawUrl, push = true) => {
@@ -323,8 +326,7 @@ export function enhance(opts = {}) {
         signal: myCtrl.signal,
       });
       if (mySeq !== navSeq) return false;
-      await swapFromResponse(resp, rel, push);
-      return true;
+      return await swapFromResponse(resp, rel, push, mySeq);
     } finally {
       if (mySeq === navSeq) getTarget().removeAttribute("aria-busy");
     }
@@ -362,13 +364,17 @@ export function enhance(opts = {}) {
     if (u.origin !== location.origin) return;
     e.preventDefault();
     if (form.getAttribute("aria-busy") === "true") return;
+    ctrl?.abort();
+    const myCtrl = new AbortController();
+    ctrl = myCtrl;
+    const mySeq = ++navSeq;
     const target = getTarget();
     form.setAttribute("aria-busy", "true");
     target.setAttribute("aria-busy", "true");
     const method = (form.getAttribute("method") || "GET").toUpperCase();
     const isMultipart = (form.getAttribute("enctype") || "").toLowerCase().includes("multipart/form-data");
     const fd = new FormData(form);
-    const reqInit = { method, headers: { "X-Slime-Fragment": "1" }, credentials: "same-origin" };
+    const reqInit = { method, headers: { "X-Slime-Fragment": "1" }, credentials: "same-origin", signal: myCtrl.signal };
     let reqUrl = u.pathname + u.search;
     if (method === "GET") {
       const sp = new URLSearchParams();
@@ -384,23 +390,26 @@ export function enhance(opts = {}) {
     }
     fetch(reqUrl, reqInit)
       .then(async (resp) => {
-        if (resp.ok) {
+        if (mySeq !== navSeq) return;
+        const finalUrl = resp.redirected ? new URL(resp.url).pathname + new URL(resp.url).search : reqUrl;
+        const swapped = await swapFromResponse(resp, finalUrl, method === "GET" || resp.redirected, mySeq);
+        if (swapped && resp.ok) {
           for (const inp of form.querySelectorAll("[data-slime-dirty]")) delete inp.dataset.slimeDirty;
         }
-        const finalUrl = resp.redirected ? new URL(resp.url).pathname + new URL(resp.url).search : reqUrl;
-        await swapFromResponse(resp, finalUrl, method === "GET" || resp.redirected);
       })
-      .catch((err) => opts.onError?.(err))
+      .catch((err) => {
+        if (err?.name !== "AbortError") opts.onError?.(err);
+      })
       .finally(() => {
         form.removeAttribute("aria-busy");
-        getTarget().removeAttribute("aria-busy");
+        if (mySeq === navSeq) getTarget().removeAttribute("aria-busy");
       });
   };
 
   const onPop = (e) => {
     const dest = e.state?.url || (location.pathname + location.search + location.hash);
     navigate(dest, false)
-      .then(() => { if (typeof e.state?.scrollY === "number") window.scrollTo({ top: e.state.scrollY }); })
+      .then((ok) => { if (ok && typeof e.state?.scrollY === "number") window.scrollTo({ top: e.state.scrollY }); })
       .catch((err) => { if (err?.name !== "AbortError") opts.onError?.(err); });
   };
 
