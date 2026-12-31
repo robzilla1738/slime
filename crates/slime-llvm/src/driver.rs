@@ -1115,7 +1115,11 @@ pub fn compile_native_with_link_mode(
         vec!["-fprofile-instr-generate".to_owned()]
     } else if matches!(options.pgo, crate::profile::PgoMode::Use(_)) && !is_cross && cross_gcc.is_none() {
         if let Some(ref profdata) = options.pgo_c_profile {
+            // `-O3 -fprofile-instr-use` aggressively inlines hot C runtime helpers
+            // (+3.4..3.7% binary bloat, zero fsync-bound speedup); `-Os` keeps
+            // profile-guided layout while preventing C-runtime code-size bloat.
             vec![
+                "-Os".to_owned(),
                 format!("-fprofile-instr-use={}", profdata.display()),
                 "-Wno-profile-instr-unprofiled".to_owned(),
                 "-Wno-profile-instr-out-of-date".to_owned(),
@@ -1126,25 +1130,10 @@ pub fn compile_native_with_link_mode(
     } else {
         Vec::new()
     };
-    let pgo_order_path = if let crate::profile::PgoMode::Use(ref prof) = options.pgo {
-        if !is_cross && (is_apple || (release && linux && command_exists("ld.lld"))) {
-            let syms = crate::profile::pgo::linker_order_symbols(&staged_ir, prof, is_apple);
-            if !syms.is_empty() {
-                let path = tmp.join("pgo.order");
-                let content = format!("{}\n", syms.join("\n"));
-                fs::write(&path, content.as_bytes()).map_err(|e| {
-                    CodegenError::new(format!("failed to write pgo.order: {e}"))
-                })?;
-                Some(path)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let pgo_order_enabled = matches!(options.pgo, crate::profile::PgoMode::Use(_))
+        && !is_cross
+        && cross_gcc.is_none()
+        && (is_apple || (release && linux && command_exists("ld.lld")));
 
     let needs_libm = ir_needs_libm(&staged_ir, &ir_syms, &cr_objs, harness_c)
         || uses_cap_db
@@ -1315,6 +1304,36 @@ pub fn compile_native_with_link_mode(
         } else {
             cmd.args(["-x", "ir"]).arg(&ll_path);
         }
+        let pgo_order_path = if pgo_order_enabled {
+            if let crate::profile::PgoMode::Use(ref prof) = options.pgo {
+                let renames = fs::read_to_string(tmp.join("cgu.renames"))
+                    .map(|text| {
+                        text.lines()
+                            .filter_map(|line| {
+                                let (orig, mangled) = line.split_once('\t')?;
+                                Some((orig.to_owned(), mangled.to_owned()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let syms = crate::profile::pgo::linker_order_symbols_with_renames(
+                    &staged_ir, prof, &renames, is_apple,
+                );
+                if !syms.is_empty() {
+                    let path = tmp.join("pgo.order");
+                    fs::write(&path, format!("{}\n", syms.join("\n")).as_bytes()).map_err(|e| {
+                        CodegenError::new(format!("failed to write pgo.order: {e}"))
+                    })?;
+                    Some(path)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if !cr_objs.is_empty() {
             cmd.arg("-x").arg("none");
             for obj in &cr_objs {

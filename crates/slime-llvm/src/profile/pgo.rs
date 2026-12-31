@@ -222,12 +222,20 @@ pub(crate) fn sorted_fn_indices(
 }
 
 /// Returns linker symbol names ordered hottest-first for `-order_file` /
-/// `--symbol-ordering-file`. Only safe ASCII identifier symbols are emitted.
-pub(crate) fn linker_order_symbols(
+/// `--symbol-ordering-file`, rewriting promoted internal symbols through
+/// the exact CGU `orig -> mangled` rename map (`__slime_cgu_*`).
+/// Only safe ASCII identifier symbols are emitted.
+pub(crate) fn linker_order_symbols_with_renames(
     llvm_ir: &str,
     profile: &ProfileData,
+    renames: &BTreeMap<String, String>,
     is_apple: bool,
 ) -> Vec<String> {
+    let is_safe_sym = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
+    };
     let mut defined: BTreeSet<&str> = BTreeSet::new();
     for line in llvm_ir.lines() {
         let trimmed = line.trim_start();
@@ -262,10 +270,14 @@ pub(crate) fn linker_order_symbols(
     let mut seen = BTreeMap::<String, ()>::new();
     let mut out = Vec::with_capacity(ranked.len());
     for (sym, _) in ranked {
+        let link_sym = renames.get(sym).map_or(sym, String::as_str);
+        if !is_safe_sym(link_sym) {
+            continue;
+        }
         let entry = if is_apple {
-            format!("_{sym}")
+            format!("_{link_sym}")
         } else {
-            sym.to_owned()
+            link_sym.to_owned()
         };
         if seen.insert(entry.clone(), ()).is_none() {
             out.push(entry);
@@ -281,4 +293,80 @@ pub(crate) fn is_value_profile_scalar(ty: &Type) -> bool {
         ty,
         Type::Bool | Type::I32 | Type::I64 | Type::U32 | Type::U64 | Type::F32 | Type::F64
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linker_order_rewrites_cgu_promoted_and_collision_symbols() {
+        let ir = "\
+target triple = \"x86_64-pc-linux-gnu\"
+define internal i32 @__pkg_a__send(i32 %x) {
+  ret i32 %x
+}
+define internal i32 @__slime_cgu___pkg_a__send(i32 %x) {
+  ret i32 %x
+}
+define internal i32 @__pkg_a__send__pgo_val_0(i32 %x) {
+  ret i32 %x
+}
+define internal i32 @__pkg_b__caller(i32 %x) {
+  %a = call i32 @__pkg_a__send(i32 %x)
+  %b = call i32 @__slime_cgu___pkg_a__send(i32 %a)
+  %c = call i32 @__pkg_a__send__pgo_val_0(i32 %b)
+  ret i32 %c
+}
+define i32 @main() {
+  %r = call i32 @__pkg_b__caller(i32 1)
+  ret i32 %r
+}
+";
+        let (_units, renames) = (2usize..=5usize)
+            .find_map(|n| {
+                let p = crate::cgu::partition_module_ir_with_renames(ir, n, false)
+                    .expect("partition ok")?;
+                p.renames.contains_key("__pkg_a__send").then_some((p.units, p.renames))
+            })
+            .expect("expected cross-unit promotion of __pkg_a__send");
+        let mut prof = ProfileData::new("x86_64-pc-linux-gnu", "test");
+        prof.record_func("__pkg_a__send", 100);
+        prof.record_func("__slime_cgu___pkg_a__send", 50);
+        prof.record_func("__pkg_b__caller", 25);
+        prof.record_func("main", 1);
+
+        let linux = linker_order_symbols_with_renames(ir, &prof, &renames, false);
+        let mangled_send = &renames["__pkg_a__send"];
+        assert!(mangled_send.starts_with("__slime_cgu_"), "{mangled_send}");
+        assert_eq!(
+            linux,
+            vec![
+                mangled_send.clone(),
+                renames["__pkg_a__send__pgo_val_0"].clone(),
+                renames
+                    .get("__slime_cgu___pkg_a__send")
+                    .cloned()
+                    .unwrap_or_else(|| "__slime_cgu___pkg_a__send".into()),
+                renames
+                    .get("__pkg_b__caller")
+                    .cloned()
+                    .unwrap_or_else(|| "__pkg_b__caller".into()),
+                "main".into(),
+            ]
+        );
+        let apple = linker_order_symbols_with_renames(ir, &prof, &renames, true);
+        assert_eq!(apple.len(), linux.len());
+        assert!(apple.iter().zip(&linux).all(|(a, l)| a == &format!("_{l}")));
+    }
+
+    #[test]
+    fn linker_order_skips_unsafe_renamed_symbols() {
+        let ir = "define internal i32 @ok() {\n  ret i32 0\n}\n";
+        let mut prof = ProfileData::new("x86_64-pc-linux-gnu", "test");
+        prof.record_func("ok", 10);
+        let mut bad = BTreeMap::new();
+        bad.insert("ok".to_owned(), "bad\nname".to_owned());
+        assert!(linker_order_symbols_with_renames(ir, &prof, &bad, false).is_empty());
+    }
 }
