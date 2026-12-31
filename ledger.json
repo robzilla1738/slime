@@ -777,12 +777,6 @@
     "packages/slime_lints"
    ]
   },
-  "Z02": {
-   "agent": "helium-z02",
-   "branch": "v0.1.0/work/Z02-move-over-from-blood-c-go-and-typescript",
-   "since": "2026-12-31T19:57:46Z",
-   "until": "2027-01-01T07:57:46Z"
-  },
   "Z03": {
    "agent": "helium-z03",
    "branch": "v0.1.0/work/Z03-write-slime-in-slime",
@@ -1240,6 +1234,14 @@
     "docs/v0.1.0/traceability",
     "tools/traceability"
    ]
+  },
+  "Z02": {
+   "agent": "helium-z02",
+   "branch": "v0.1.0/work/Z02-move-over-from-blood-c-go-and-typescript",
+   "commit": "afbc235ace8e2dca199f4ce7b8d7df718d6e65f9",
+   "evidence": "docs/v0.1.0/evidence/orders/Z02/README.md",
+   "since": "2026-12-31T19:57:46Z",
+   "submitted": "2026-12-31T20:20:34Z"
   }
  }
 }
