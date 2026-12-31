@@ -2312,3 +2312,345 @@ fn closure_regressions_terminator_shadow_and_budget_frames() {
         assert_eq!(e.code, "E_AD_BUDGET_EXCEEDED", "{label}");
     }
 }
+
+#[test]
+fn immutable_overlapping_aliases_and_reassigned_borrow_adjoints() {
+    // 1. Simultaneously live immutable aliases of the same local (`#1951` item 1):
+    //    `r1 = &x; r2 = &x; t = *r1 + *r2; y = asin(*r1); ret t + y`
+    verify_scalar_1d_f64(
+        "imm_two_overlapping_aliases_same_block",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "imm_ov", &[("x", Type::F64)], Type::F64);
+            let rty = Type::Ref { mutable: false, inner: Box::new(Type::F64) };
+            let r1 = local(m, fid, "r1", rty.clone());
+            let r2 = local(m, fid, "r2", rty);
+            let t = local(m, fid, "t", Type::F64);
+            let y = local(m, fid, "y", Type::F64);
+            let out = local(m, fid, "out", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, r1, Rvalue::Borrow { mutable: false, place: Place::local(LocalId(0)) });
+            push_assign(m, fid, b, r2, Rvalue::Borrow { mutable: false, place: Place::local(LocalId(0)) });
+            push_assign(m, fid, b, t, Rvalue::BinaryOp {
+                op: BinOp::FAdd,
+                lhs: Operand::Copy(Place::local(r1).deref()),
+                rhs: Operand::Copy(Place::local(r2).deref()),
+            });
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(r1).deref())],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            push_assign(m, fid, b2, out, Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(t), rhs: Operand::copy_local(y) });
+            set_ret(m, fid, b2, Operand::copy_local(out));
+            fid
+        },
+        0.35,
+        1e-9,
+        1e-9,
+    );
+
+    // 2. Reassigned mutable borrow local (`#1951` item 2):
+    //    `r = &mut x; t = *r * 3.0; r = &mut w; y = asin(*r); ret t + y`
+    verify_scalar_2d_f64(
+        "reassigned_mut_borrow_distinct_targets",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "rb", &[("x", Type::F64), ("w", Type::F64)], Type::F64);
+            let r = local(m, fid, "r", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+            let t = local(m, fid, "t", Type::F64);
+            let y = local(m, fid, "y", Type::F64);
+            let out = local(m, fid, "out", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(0)) });
+            push_assign(m, fid, b, t, Rvalue::BinaryOp {
+                op: BinOp::FMul,
+                lhs: Operand::Copy(Place::local(r).deref()),
+                rhs: Operand::Const(ConstValue::F64(3.0)),
+            });
+            push_assign(m, fid, b, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(1)) });
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(r).deref())],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            push_assign(m, fid, b2, out, Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(t), rhs: Operand::copy_local(y) });
+            set_ret(m, fid, b2, Operand::copy_local(out));
+            fid
+        },
+        0.7,
+        0.4,
+        1e-9,
+        1e-9,
+    );
+
+    // 3. Reassigned mutable borrow back to the same target `x`.
+    verify_scalar_1d_f64(
+        "reassigned_mut_borrow_same_target",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "rbs", &[("x", Type::F64)], Type::F64);
+            let r = local(m, fid, "r", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+            let t = local(m, fid, "t", Type::F64);
+            let y = local(m, fid, "y", Type::F64);
+            let out = local(m, fid, "out", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(0)) });
+            push_assign(m, fid, b, t, Rvalue::BinaryOp {
+                op: BinOp::FMul,
+                lhs: Operand::Copy(Place::local(r).deref()),
+                rhs: Operand::Const(ConstValue::F64(3.0)),
+            });
+            push_assign(m, fid, b, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(0)) });
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(r).deref())],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            push_assign(m, fid, b2, out, Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(t), rhs: Operand::copy_local(y) });
+            set_ret(m, fid, b2, Operand::copy_local(out));
+            fid
+        },
+        0.4,
+        1e-9,
+        1e-9,
+    );
+
+    // 4. Copy before reassign: `r = &mut x; r2 = r; r = &mut w; t = *r2 * 3.0; y = asin(*r)`.
+    verify_scalar_2d_f64(
+        "copy_before_reassign_mut_borrow",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "cbr", &[("x", Type::F64), ("w", Type::F64)], Type::F64);
+            let rty = Type::Ref { mutable: true, inner: Box::new(Type::F64) };
+            let r = local(m, fid, "r", rty.clone());
+            let r2 = local(m, fid, "r2", rty);
+            let t = local(m, fid, "t", Type::F64);
+            let y = local(m, fid, "y", Type::F64);
+            let out = local(m, fid, "out", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(0)) });
+            push_assign(m, fid, b, r2, Rvalue::Use(Operand::Move(Place::local(r))));
+            push_assign(m, fid, b, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(1)) });
+            push_assign(m, fid, b, t, Rvalue::BinaryOp {
+                op: BinOp::FMul,
+                lhs: Operand::Copy(Place::local(r2).deref()),
+                rhs: Operand::Const(ConstValue::F64(3.0)),
+            });
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(r).deref())],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            push_assign(m, fid, b2, out, Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(t), rhs: Operand::copy_local(y) });
+            set_ret(m, fid, b2, Operand::copy_local(out));
+            fid
+        },
+        0.65,
+        0.3,
+        1e-9,
+        1e-9,
+    );
+
+    // 5. Immutable overlapping array-index aliases with index overwritten + reborrow chain.
+    verify_scalar_1d_f64(
+        "imm_index_aliases_overwritten_and_reborrow",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "iia", &[("x", Type::F64)], Type::F64);
+            let arr = local(m, fid, "arr", Type::Array(Box::new(Type::F64), 2));
+            let i = local(m, fid, "i", Type::U64);
+            let rty = Type::Ref { mutable: false, inner: Box::new(Type::F64) };
+            let r1 = local(m, fid, "r1", rty.clone());
+            let r2 = local(m, fid, "r2", rty.clone());
+            let r3 = local(m, fid, "r3", rty);
+            let t = local(m, fid, "t", Type::F64);
+            let u = local(m, fid, "u", Type::F64);
+            let y = local(m, fid, "y", Type::F64);
+            let out = local(m, fid, "out", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, arr, Rvalue::Aggregate {
+                kind: AggregateKind::Array(Type::F64),
+                operands: vec![Operand::copy_local(LocalId(0)), Operand::Const(ConstValue::F64(0.2))],
+            });
+            push_assign(m, fid, b, i, Rvalue::Use(Operand::Const(ConstValue::U64(0))));
+            push_assign(m, fid, b, r1, Rvalue::Borrow { mutable: false, place: Place::local(arr).index(i) });
+            push_assign(m, fid, b, r2, Rvalue::Borrow { mutable: false, place: Place::local(arr).index(i) });
+            push_assign(m, fid, b, r3, Rvalue::Borrow { mutable: false, place: Place::local(r1).deref() });
+            push_assign(m, fid, b, i, Rvalue::Use(Operand::Const(ConstValue::U64(1))));
+            push_assign(m, fid, b, t, Rvalue::BinaryOp {
+                op: BinOp::FAdd,
+                lhs: Operand::Copy(Place::local(r1).deref()),
+                rhs: Operand::Copy(Place::local(r2).deref()),
+            });
+            push_assign(m, fid, b, u, Rvalue::BinaryOp {
+                op: BinOp::FMul,
+                lhs: Operand::Copy(Place::local(r3).deref()),
+                rhs: Operand::Const(ConstValue::F64(2.5)),
+            });
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(r2).deref())],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            let tu = local(m, fid, "tu", Type::F64);
+            push_assign(m, fid, b2, tu, Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(t), rhs: Operand::copy_local(u) });
+            push_assign(m, fid, b2, out, Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(tu), rhs: Operand::copy_local(y) });
+            set_ret(m, fid, b2, Operand::copy_local(out));
+            fid
+        },
+        0.32,
+        1e-9,
+        1e-9,
+    );
+
+    // 6. Mutable borrow reborrowed immutably, then reassigned to a different local.
+    verify_scalar_2d_f64(
+        "mut_to_imm_reborrow_then_reassign",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "mir", &[("x", Type::F64), ("w", Type::F64)], Type::F64);
+            let r1 = local(m, fid, "r1", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+            let r2 = local(m, fid, "r2", Type::Ref { mutable: false, inner: Box::new(Type::F64) });
+            let t = local(m, fid, "t", Type::F64);
+            let y = local(m, fid, "y", Type::F64);
+            let out = local(m, fid, "out", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, r1, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(0)) });
+            push_assign(m, fid, b, r2, Rvalue::Borrow { mutable: false, place: Place::local(r1).deref() });
+            push_assign(m, fid, b, t, Rvalue::BinaryOp {
+                op: BinOp::FMul,
+                lhs: Operand::Copy(Place::local(r2).deref()),
+                rhs: Operand::Const(ConstValue::F64(4.0)),
+            });
+            push_assign(m, fid, b, r1, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(1)) });
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(r1).deref())],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            push_assign(m, fid, b2, out, Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(t), rhs: Operand::copy_local(y) });
+            set_ret(m, fid, b2, Operand::copy_local(out));
+            fid
+        },
+        0.5,
+        0.25,
+        1e-9,
+        1e-9,
+    );
+
+    // 7. Cross-block reassigned mutable borrow with distinct targets.
+    verify_scalar_2d_f64(
+        "cross_block_reassigned_mut_borrow",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b0) = new_fn(m, "xb", &[("x", Type::F64), ("w", Type::F64)], Type::F64);
+            let r = local(m, fid, "r", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+            let t = local(m, fid, "t", Type::F64);
+            let y = local(m, fid, "y", Type::F64);
+            let out = local(m, fid, "out", Type::F64);
+            let b1 = m.functions[fid.index()].add_block();
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b0, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(0)) });
+            push_assign(m, fid, b0, t, Rvalue::BinaryOp {
+                op: BinOp::FMul,
+                lhs: Operand::Copy(Place::local(r).deref()),
+                rhs: Operand::Const(ConstValue::F64(3.0)),
+            });
+            m.functions[fid.index()].blocks[b0.index()].set_term(Terminator::Goto(b1));
+            push_assign(m, fid, b1, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(1)) });
+            m.functions[fid.index()].blocks[b1.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(r).deref())],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            push_assign(m, fid, b2, out, Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(t), rhs: Operand::copy_local(y) });
+            set_ret(m, fid, b2, Operand::copy_local(out));
+            fid
+        },
+        0.7,
+        0.4,
+        1e-9,
+        1e-9,
+    );
+
+    // 8. Branch-merged reassigned borrow read after join fails honestly with E_AD_ALIASED_VIEW.
+    {
+        let mut m = Module::new("branch_merged_borrow");
+        let (fid, entry) = new_fn(&mut m, "bm", &[("x", Type::F64), ("w", Type::F64), ("c", Type::Bool)], Type::F64);
+        let r = local(&mut m, fid, "r", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+        let out = local(&mut m, fid, "out", Type::F64);
+        let bt = m.functions[fid.index()].add_block();
+        let bf = m.functions[fid.index()].add_block();
+        let bm = m.functions[fid.index()].add_block();
+        m.functions[fid.index()].blocks[entry.index()].set_term(Terminator::Branch {
+            cond: Operand::copy_local(LocalId(2)),
+            then_block: bt,
+            else_block: bf,
+            span: sp(),
+        });
+        push_assign(&mut m, fid, bt, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(0)) });
+        m.functions[fid.index()].blocks[bt.index()].set_term(Terminator::Goto(bm));
+        push_assign(&mut m, fid, bf, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(1)) });
+        m.functions[fid.index()].blocks[bf.index()].set_term(Terminator::Goto(bm));
+        push_assign(&mut m, fid, bm, out, Rvalue::BinaryOp {
+            op: BinOp::FMul,
+            lhs: Operand::Copy(Place::local(r).deref()),
+            rhs: Operand::Const(ConstValue::F64(2.0)),
+        });
+        set_ret(&mut m, fid, bm, Operand::copy_local(out));
+        let err = build_reverse_grad(&mut m, fid, &AutodiffOptions::default())
+            .expect_err("ambiguous branch-merged borrow must fail honestly");
+        assert_eq!(err.code, "E_AD_ALIASED_VIEW");
+    }
+
+    // 9. Branch-merged borrow overwritten before use succeeds cleanly.
+    {
+        let mut m = Module::new("branch_merged_dead_borrow");
+        let (fid, entry) = new_fn(&mut m, "bmd", &[("x", Type::F64), ("w", Type::F64), ("c", Type::Bool)], Type::F64);
+        let r = local(&mut m, fid, "r", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+        let out = local(&mut m, fid, "out", Type::F64);
+        let bt = m.functions[fid.index()].add_block();
+        let bf = m.functions[fid.index()].add_block();
+        let bm = m.functions[fid.index()].add_block();
+        m.functions[fid.index()].blocks[entry.index()].set_term(Terminator::Branch {
+            cond: Operand::copy_local(LocalId(2)),
+            then_block: bt,
+            else_block: bf,
+            span: sp(),
+        });
+        push_assign(&mut m, fid, bt, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(0)) });
+        m.functions[fid.index()].blocks[bt.index()].set_term(Terminator::Goto(bm));
+        push_assign(&mut m, fid, bf, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(1)) });
+        m.functions[fid.index()].blocks[bf.index()].set_term(Terminator::Goto(bm));
+        push_assign(&mut m, fid, bm, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(0)) });
+        push_assign(&mut m, fid, bm, out, Rvalue::BinaryOp {
+            op: BinOp::FMul,
+            lhs: Operand::Copy(Place::local(r).deref()),
+            rhs: Operand::Const(ConstValue::F64(2.0)),
+        });
+        set_ret(&mut m, fid, bm, Operand::copy_local(out));
+        let rev = build_reverse_grad(&mut m, fid, &AutodiffOptions::default()).expect("overwritten dead merge succeeds");
+        verify_all(&mut m).expect("verify dead merge");
+        let (rv, _) = run_vm(&m, &rev.func_name, vec![Value::F64(1.5), Value::F64(2.5), Value::Bool(false)]);
+        let (y, grads) = as_pair(rv);
+        let Value::Tuple(gs) = grads else { panic!("expected 2-tuple grads") };
+        assert_close("dead_merge_y", as_f64(&y), 3.0, 1e-12, 1e-12);
+        assert_close("dead_merge_dx", as_f64(&gs[0]), 2.0, 1e-12, 1e-12);
+        assert_close("dead_merge_dw", as_f64(&gs[1]), 0.0, 1e-12, 1e-12);
+    }
+}
