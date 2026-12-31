@@ -32,13 +32,20 @@ pub(crate) struct LiveDapArgs {
 pub(crate) fn compile_for_debug(
     file: &str,
 ) -> Result<(slime_mir::Module, SourceMap, Option<slime_gpu::GpuModule>), String> {
+    compile_for_debug_with_profile(file, BuildProfile::Dev)
+}
+
+fn compile_for_debug_with_profile(
+    file: &str,
+    profile: BuildProfile,
+) -> Result<(slime_mir::Module, SourceMap, Option<slime_gpu::GpuModule>), String> {
     let mut sources = SourceMap::new();
     if let Some(pkg_dir) = resolve_package_dir(file) {
         let pkg = compile_package_with_sources(
             &pkg_dir,
             &CompilePkgOptions {
                 target: TargetKind::Native,
-                profile: BuildProfile::Dev,
+                profile,
                 locked: false,
                 offline: false,
                 ..Default::default()
@@ -52,6 +59,7 @@ pub(crate) fn compile_for_debug(
                 .collect::<Vec<_>>()
                 .join("; ")
         })?;
+        slime_hir::register_std_sources(&mut sources);
         Ok((pkg.mir, sources, None))
     } else {
         let source = read_source(file)?;
@@ -122,12 +130,23 @@ pub(crate) fn cmd_dap_live(args: &LiveDapArgs) -> Result<i32, String> {
                 if args.is_optimized { "release" } else { "dev" },
                 args.is_optimized,
             )?;
-            // Reconcile DWARF entries against declared MIR user locals (skipping runtime helpers)
-            // using `(canonical_fn, var_name)` occurrence counts so shadowed locals and
-            // distinct packages with identical short names never mask missing variables.
+            // Reconcile DWARF entries against declared MIR user locals matching the
+            // audited build profile (tree-shaking dev-only tests and unreachable std
+            // helpers on `--optimized`, mirroring `slime-llvm/src/ops/module.rs:70-83`).
+            let (audit_mir_owned, audit_sources_owned);
+            let (audit_mir, audit_sources) = if args.is_optimized {
+                let (rel_mir, rel_sources, _) =
+                    compile_for_debug_with_profile(&args.file, BuildProfile::Release)?;
+                let rel_roots = slime_mir::release_roots(&rel_mir, &[]);
+                audit_mir_owned = slime_mir::tree_shake(&rel_mir, &rel_roots).0;
+                audit_sources_owned = rel_sources;
+                (&audit_mir_owned, &audit_sources_owned)
+            } else {
+                (&mir, &sources)
+            };
             let mir_vis = slime_debug::audit_module_visibility(
-                &mir,
-                &sources,
+                audit_mir,
+                audit_sources,
                 &dw.profile,
                 false,
             );
