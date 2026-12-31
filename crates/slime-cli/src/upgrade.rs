@@ -2,6 +2,9 @@
 //! - Two-path contract diff: `slime upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]`
 //! - Single-path v0.4 readiness audit: `slime upgrade-diff <path> [--baseline OLD.wasm] [--json]`
 
+mod history;
+mod replay;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,7 +16,7 @@ use slime_interop::diff_size_reports;
 use slime_llvm::{emit_module, CodegenOptions, OptLevel, Target};
 use slime_lower::{compile_to_mir_for_target_with_edition, BuildProfile};
 use slime_pkg::{
-    compare_upgrade_with_repin, compile_package_with_sources, CompilePkgOptions, Manifest,
+    compare_upgrade_with_checks, compile_package_with_sources, CompilePkgOptions, Manifest,
     TargetKind, UpgradeReport,
 };
 use slime_syntax::ast::{
@@ -33,6 +36,7 @@ pub(crate) enum UpgradeArgs {
         old: PathBuf,
         new: PathBuf,
         consumers: Vec<PathBuf>,
+        history: Option<PathBuf>,
         repin: bool,
         json: bool,
     },
@@ -82,11 +86,16 @@ impl UpgradeArgs {
         let mut paths = Vec::new();
         let mut consumers = Vec::new();
         let mut baseline = None;
+        let mut history = None;
         let mut repin = false;
         let mut json = false;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--repin" => repin = true,
+                "--history" if history.is_none() => {
+                    history = Some(PathBuf::from(args.next().filter(|s| !s.starts_with('-'))
+                        .ok_or("expected JSONL path after --history")?));
+                }
                 "--json" => json = true,
                 "--consumer" => {
                     let path = args
@@ -110,9 +119,9 @@ impl UpgradeArgs {
         }
         match paths.len() {
             1 => {
-                if repin || !consumers.is_empty() {
+                if history.is_some() || repin || !consumers.is_empty() {
                     return Err(
-                        "`--consumer` and `--repin` require two paths: upgrade-diff OLD NEW"
+                        "consumer replay requires two paths: upgrade-diff OLD NEW"
                             .to_owned(),
                     );
                 }
@@ -134,6 +143,7 @@ impl UpgradeArgs {
                     old,
                     new,
                     consumers,
+                    history,
                     repin,
                     json,
                 })
@@ -151,9 +161,10 @@ impl UpgradeArgs {
                 old,
                 new,
                 consumers,
+                history,
                 repin,
                 json,
-            } => run_contract_diff(&old, &new, &consumers, repin, json),
+            } => run_contract_diff(&old, &new, &consumers, history.as_deref(), repin, json),
             Self::Audit {
                 path,
                 baseline,
@@ -167,14 +178,21 @@ fn run_contract_diff(
     old: &Path,
     new: &Path,
     consumers: &[PathBuf],
+    history: Option<&Path>,
     repin: bool,
     json: bool,
 ) -> Result<i32, String> {
-    let report = compare_upgrade_with_repin(old, new, consumers, repin)?;
+    let dependency = Manifest::load(&old.join("slime.toml"))?.package.ok_or("expected package")?.name;
+    let mut checks=replay::Checks::new(history)?;
+    let report = compare_upgrade_with_checks(old,new,consumers,repin, |a,b| {
+        checks.check(a,b,&dependency,false)
+    })?;
+    let proof=checks.finish()?.to_compact();
     if json {
-        println!("{}", as_json(&report));
+        println!("{}", as_json(&report,&proof));
     } else {
         println!("{} {} → {}", report.name, report.from, report.to);
+        println!("  replay {proof}");
         let source_delta = report.source_bytes_after as i64 - report.source_bytes_before as i64;
         println!(
             "  size (source bytes): {} → {} ({source_delta:+} B)",
@@ -1057,7 +1075,7 @@ fn quote(value: &str) -> String {
     format!("\"{}\"", json_escape(value))
 }
 
-fn as_json(report: &UpgradeReport) -> String {
+fn as_json(report: &UpgradeReport, proof:&str) -> String {
     let optional = |s: &Option<String>| s.as_deref().map(quote).unwrap_or_else(|| "null".into());
     let changes = report
         .changes
@@ -1101,7 +1119,7 @@ fn as_json(report: &UpgradeReport) -> String {
     let source_delta = report.source_bytes_after as i64 - report.source_bytes_before as i64;
     let native_delta = report.native_bytes_after as i64 - report.native_bytes_before as i64;
     format!(
-        r#"{{"schema_version":1,"name":{},"from":{},"to":{},"breaking":{},"size_delta":{{"source_bytes_before":{},"source_bytes_after":{},"source_bytes_delta":{source_delta},"native_bytes_before":{},"native_bytes_after":{},"native_bytes_delta":{native_delta}}},"license_before":{},"license_after":{},"host_tools_before":[{}],"host_tools_after":[{}],"links_before":[{}],"links_after":[{}],"changes":[{}],"consumers":[{}]}}"#,
+        r#"{{"schema_version":1,"name":{},"from":{},"to":{},"breaking":{},"size_delta":{{"source_bytes_before":{},"source_bytes_after":{},"source_bytes_delta":{source_delta},"native_bytes_before":{},"native_bytes_after":{},"native_bytes_delta":{native_delta}}},"license_before":{},"license_after":{},"host_tools_before":[{}],"host_tools_after":[{}],"links_before":[{}],"links_after":[{}],"changes":[{}],"consumers":[{}],"replay":{proof}}}"#,
         quote(&report.name),
         quote(&report.from),
         quote(&report.to),

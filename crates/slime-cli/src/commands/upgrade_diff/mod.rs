@@ -8,13 +8,14 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     help: &[
         HelpBlock { order: 31, text: r##"  upgrade-diff <path> [--baseline OLD.wasm] [--json]
                                                  Audit v0.2/v0.3 compatibility and v0.4 upgrades"## },
-        HelpBlock { order: 33, text: r##"  upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
+        HelpBlock { order: 33, text: r##"  upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--history FILE] [--json]
                                                  Check package changes and consumers (exit 3 on breakage)"## },
     ],
     options: &[
         OptionSpec { flags: &[r##"--baseline"##], value: Some(r##"OLD.wasm"##), help: r##"Baseline artifact for single-path audit"## },
         OptionSpec { flags: &[r##"--consumer"##], value: Some(r##"DIR"##), help: r##"Consumer package to recheck (repeatable)"## },
-        OptionSpec { flags: &[r##"--repin"##], value: None, help: r##"Update consumer pins"## },
+        OptionSpec { flags: &["--history"], value: Some("FILE"), help: "Replay typed invocation records from JSONL offline" },
+        OptionSpec { flags: &[r##"--repin"##], value: None, help: r##"Preview exact vendor pin updates"## },
         OptionSpec { flags: &[r##"--json"##], value: None, help: r##"Emit JSON report"## },
     ],
     json: JsonSpec::Flag { flag: "--json", schema: "schema_version,mode,path|old/new,compatible,diagnostics,findings,size_delta|breaking,changes" },
