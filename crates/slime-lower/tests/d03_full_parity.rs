@@ -74,12 +74,17 @@ fn verify_four_backends_i32(label: &str, src: &str, fn_name: &str, expected: i32
         let opts = CodegenOptions { target: Target::Native, opt_level: opt, ..Default::default() };
         let out = emit_module(&mir, &opts).unwrap_or_else(|e| panic!("{label} llvm emit {opt:?}: {e:?}"));
         let ll_path = dir.join(format!("{label}_{opt:?}.ll"));
-        let bin_path = dir.join(format!("{label}_{opt:?}.bin"));
+        let bin_path = dir.join(format!(
+            "{label}_{opt:?}{}",
+            if cfg!(windows) { ".exe" } else { ".bin" }
+        ));
         fs::write(&ll_path, &out.llvm_ir).expect("write ll");
         let mut cmd = Command::new("clang");
         cmd.arg(if matches!(opt, OptLevel::O0) { "-O0" } else { "-O3" });
         cmd.arg("-Wno-override-module");
         if matches!(opt, OptLevel::O0) {
+            // Windows MSVC CI's clang lacks the dynamic ASan runtime DLL (0xC0000135).
+            #[cfg(not(target_os = "windows"))]
             cmd.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
         }
         cmd.arg(&ll_path).arg(&driver_c).arg("-o").arg(&bin_path);
