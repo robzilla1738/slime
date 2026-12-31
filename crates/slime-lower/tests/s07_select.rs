@@ -105,22 +105,30 @@ fn run_native_i32_clock(label: &str, src: &str, fn_name: &str) -> Result<i32, St
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
     let ll = dir.join("mod.ll");
     let mc = dir.join("main.c");
-    let bin = dir.join("bin");
+    let bin = dir.join(format!("bin{}", std::env::consts::EXE_SUFFIX));
     std::fs::write(&ll, &ir.llvm_ir).map_err(|e| format!("write ll: {e}"))?;
     let harness = format!(
         "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\nvoid __slime_trap(int32_t code) {{ exit(code ? code : 1); }}\nextern int32_t {fn_name}(void);\nint main(void) {{ printf(\"%d\\n\", {fn_name}()); return 0; }}\n"
     );
     std::fs::write(&mc, harness).map_err(|e| format!("write c: {e}"))?;
     let rt = support::rt_tasks_dir();
-    let b = std::process::Command::new("clang")
-        .args(["-O1", "-std=c11", "-Wno-override-module"])
+    let mut cc = std::process::Command::new("clang");
+    cc.args(["-O1", "-std=c11", "-Wno-override-module"])
         .arg(&ll)
         .arg(&mc)
         .arg("-I")
         .arg(&rt)
         .arg(rt.join("slime_tasks.c"))
-        .arg(rt.join("../slime-rt-io/slime_cap_clock.c"))
-        .args(["-lpthread", "-lm", "-o"])
+        .arg(rt.join("../slime-rt-io/slime_cap_clock.c"));
+    if cfg!(windows) {
+        cc.arg("-D_CRT_SECURE_NO_WARNINGS")
+            .arg("-I")
+            .arg(rt.join("../win32-compat"));
+    } else {
+        cc.args(["-lpthread", "-lm"]);
+    }
+    let b = cc
+        .arg("-o")
         .arg(&bin)
         .output()
         .map_err(|e| format!("clang: {e}"))?;

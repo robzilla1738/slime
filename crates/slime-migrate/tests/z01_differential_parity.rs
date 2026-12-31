@@ -196,13 +196,14 @@ fn main() {
         .arg(&sl_out_dir)
         .output()
         .expect("slime build");
+    let want_ext = if cfg!(windows) { Some("exe") } else { None };
     let sl_exe = fs::read_dir(&sl_out_dir)
         .ok()
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .find(|p| p.is_file() && p.extension().is_none())
+        .find(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == want_ext)
         .unwrap_or_else(|| {
             panic!(
                 "slime build failed or binary missing: status={} stdout={} stderr={}\nemitted:\n{}",
