@@ -705,6 +705,16 @@
     "crates/slime-gpu",
     "docs/v0.1.0/evidence/orders/T05"
    ]
+  },
+  "Y06": {
+   "agent": "helium-k01",
+   "branch": "v0.1.0/work/Y06-make-data-exploration-productive",
+   "since": "2026-12-31T21:29:58Z",
+   "until": "2027-01-01T09:29:58Z",
+   "writes": [
+    "docs/v0.1.0/evidence/orders/Y06",
+    "packages/dataframe"
+   ]
   }
  },
  "held": {},
