@@ -43,7 +43,7 @@ jobs:
           sudo apt-get install -y \
             binutils build-essential curl gnupg lsb-release \
             libgtk-3-dev libx11-dev xvfb at-spi2-core dbus-daemon \
-            sqlite3 libsqlite3-dev pkg-config spirv-tools openssl libssl-dev libdeflate-dev
+            sqlite3 libsqlite3-dev pkg-config spirv-tools openssl libssl-dev libdeflate-dev xz-utils
           CODENAME="$(lsb_release -cs)"
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm-23.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-23.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
@@ -63,15 +63,15 @@ jobs:
           bash tools/dist/package-kit.sh | tee "$log"
           python3 -B bench/v06/w8/check-kit.py "$(tail -1 "$log")" > target/wasm-determinism/offline-kit.json
           SLIME_DIST_OUT=dist/toolchain bash tools/dist/package_toolchain.sh --verify
-          ls -lh dist/slime-*.tar.gz* dist/toolchain/slime-*.tar.gz*
+          ls -lh dist/slime-*.tar.xz* dist/toolchain/slime-*.tar.gz*
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-x86-64
           retention-days: 7
           if-no-files-found: error
           path: |
-            dist/slime-*.tar.gz
-            dist/slime-*.tar.gz.sha256
+            dist/slime-*.tar.xz
+            dist/slime-*.tar.xz.sha256
             dist/toolchain/slime-*.tar.gz
             dist/toolchain/slime-*.tar.gz.sha256
 
@@ -111,15 +111,15 @@ jobs:
           bash tools/dist/package-kit.sh | tee "$log"
           python3 -B bench/v06/w8/check-kit.py "$(tail -1 "$log")" > target/wasm-determinism/offline-kit.json
           SLIME_DIST_OUT=dist/toolchain bash tools/dist/package_toolchain.sh --verify
-          ls -lh dist/slime-*.tar.gz* dist/toolchain/slime-*.tar.gz*
+          ls -lh dist/slime-*.tar.xz* dist/toolchain/slime-*.tar.gz*
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-arm64
           retention-days: 7
           if-no-files-found: error
           path: |
-            dist/slime-*.tar.gz
-            dist/slime-*.tar.gz.sha256
+            dist/slime-*.tar.xz
+            dist/slime-*.tar.xz.sha256
             dist/toolchain/slime-*.tar.gz
             dist/toolchain/slime-*.tar.gz.sha256
 
@@ -148,17 +148,20 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          cp release-staging/linux/slime-*.tar.gz* release-assets/
+          cp release-staging/linux/slime-*.tar.xz* release-assets/
           cp release-staging/linux/toolchain/slime-*.tar.gz* release-assets/
-          cp release-staging/macos/slime-*.tar.gz* release-assets/
+          cp release-staging/macos/slime-*.tar.xz* release-assets/
           cp release-staging/macos/toolchain/slime-*.tar.gz* release-assets/
           cp tools/dist/install.sh tools/dist/install.ps1 release-assets/
 
           cd release-assets
-          for sidecar in slime-*.tar.gz.sha256; do
-            sha256sum -c "$sidecar"
+          archives=(slime-*.tar.gz slime-*.tar.xz)
+          sbom_args=()
+          for archive in "${archives[@]}"; do
+            sha256sum -c "$archive.sha256"
+            sbom_args+=(--artifact "$archive")
           done
-          sha256sum slime-*.tar.gz install.sh install.ps1 > SHA256SUMS
+          sha256sum "${archives[@]}" install.sh install.ps1 > SHA256SUMS
           sha256sum -c SHA256SUMS
 
           version="$(python3 -c 'import tomllib; print(tomllib.loads(open("../Cargo.toml","rb").read().decode())["workspace"]["package"]["version"])')"
@@ -174,11 +177,11 @@ jobs:
           python3 -B ../tools/redteam/sbom.py \
             --repo .. \
             --out slime-sbom.cdx.json \
-            --artifact slime-*.tar.gz
+            "${sbom_args[@]}"
           python3 -B ../tools/redteam/sign_release.py manifest \
             --tag "$tag" \
             --out release-manifest.json \
-            SHA256SUMS slime-sbom.cdx.json slime-*.tar.gz install.sh install.ps1
+            SHA256SUMS slime-sbom.cdx.json "${archives[@]}" install.sh install.ps1
           if [[ -n "${SLIME_RELEASE_SIGNING_KEY:-}" ]]; then
             key_tmp="$(mktemp)"
             trap 'rm -f "$key_tmp"' EXIT

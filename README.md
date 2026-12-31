@@ -63,7 +63,9 @@ For browser games, [export WebGL2 vertex and fragment shaders](docs/v0.0.8-webgl
 
 For the unpublished 0.0.10 preview, [build from this checkout](#try-slime-from-source) or [create a local toolchain archive](HANDOFF.md#0010-development-preview).
 
-For a published version, download the tested kit archive for your platform (`slime-*-linux-x86_64.tar.gz` or `slime-*-macos-arm64.tar.gz`) and `SHA256SUMS` from the [GitHub releases](https://github.com/robzilla1738/slime/releases) page. Running and checking Slime programs requires **no Rust and no LLVM**.
+For a published version, download the tested toolchain archive for your platform (`slime-*-linux-x86_64.tar.gz` or `slime-*-macos-arm64.tar.gz`) and `SHA256SUMS` from the [GitHub releases](https://github.com/robzilla1738/slime/releases) page. Running and checking Slime programs requires **no Rust and no LLVM**.
+
+For the full [offline SDK](tools/dist/README.md), choose the revisioned `.tar.xz` archive and use `tar -xJf slime-*.tar.xz` after verifying its checksum. Linux users need `xz-utils`. The installer and smaller toolchain use gzip.
 
 ```sh
 # 1. Verify the checksum (use `shasum -a 256 -c` on macOS)
