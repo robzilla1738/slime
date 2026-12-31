@@ -101,6 +101,11 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Process", "child_wait") => "slime_cap_process_child_wait",
         ("Process", "child_kill") => "slime_cap_process_child_kill",
         ("Process", "child_scope_close") => "slime_cap_process_child_scope_close",
+        ("Process", "child_run_piped") => "slime_cap_process_child_run_piped",
+        ("Process", "child_pipe_exit_code") => "slime_cap_process_child_pipe_exit_code",
+        ("Process", "child_pipe_stdout") => "slime_cap_process_child_pipe_stdout",
+        ("Process", "child_pipe_stderr") => "slime_cap_process_child_pipe_stderr",
+        ("Process", "child_pipe_free") => "slime_cap_process_child_pipe_free",
         ("Process", "stdin_readline") => "slime_cap_process_stdin_readline",
         ("Process", "exit") => "slime_cap_process_exit",
 
@@ -358,6 +363,19 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             }
             "slime_cap_process_child_scope_close" => {
                 format!("declare i32 @{sym}(i64, i64) nounwind")
+            }
+            "slime_cap_process_child_run_piped" => {
+                format!("declare i32 @{sym}(i64, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr) nounwind")
+            }
+            "slime_cap_process_child_pipe_exit_code" => {
+                format!("declare i32 @{sym}(i64) nounwind")
+            }
+            "slime_cap_process_child_pipe_stdout"
+            | "slime_cap_process_child_pipe_stderr" => {
+                format!("declare void @{sym}(i64, ptr, ptr) nounwind")
+            }
+            "slime_cap_process_child_pipe_free" => {
+                format!("declare i32 @{sym}(i64) nounwind")
             }
             "slime_cap_process_stdin_readline" | "slime_cap_process_current_dir" => {
                 format!("declare i32 @{sym}(ptr, ptr) nounwind")

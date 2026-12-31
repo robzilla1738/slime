@@ -48,6 +48,8 @@ pub(crate) struct RunIoConfig {
     pub replay_io: Option<PathBuf>,
     /// Route `Net` and `Tls` through the C11 OpenSSL RPC helper when a VM/JIT run uses `Tls`.
     pub use_native_net_tls: bool,
+    /// Script argv exposed through `Process.arg_count`/`Process.arg` on VM/JIT.
+    pub process_args: Option<Vec<String>>,
 }
 
 impl RunIoConfig {
@@ -618,6 +620,7 @@ pub(crate) struct OsProviders {
     input: ScriptedInput,
     window: VirtualWindow,
     audio: CaptureAudio,
+    process_args: Option<Vec<String>>,
     // Keep the actual provider that refused the operation. Fs and Net share
     // an IoError code, and the return value alone cannot distinguish them.
     denied: std::collections::BTreeSet<(u32, &'static str)>,
@@ -668,6 +671,7 @@ impl HostCapabilities {
                 input: ScriptedInput::default(),
                 window: VirtualWindow::default(),
                 audio: CaptureAudio::default(),
+                process_args: None,
                 denied: Default::default(),
             }),
             trace: Vec::new(),
@@ -712,6 +716,7 @@ impl HostCapabilities {
                         input: ScriptedInput::default(),
                         window: VirtualWindow::default(),
                         audio: CaptureAudio::default(),
+                        process_args: cfg.process_args.clone(),
                         denied: Default::default(),
                     }),
                     trace: Vec::new(),
@@ -959,7 +964,7 @@ impl CapabilityProvider for HostCapabilities {
                 },
             },
             Self::RealOs { providers, io_log, .. } => {
-                let OsProviders { fs, net, clock, rng, env, args: os_args, db, http, net_tls, desktop, input, window, audio, .. } = providers.as_mut();
+                let OsProviders { fs, net, clock, rng, env, args: os_args, db, http, net_tls, desktop, input, window, audio, process_args, .. } = providers.as_mut();
                 match cap {
                     "Fs" => call_fs_handle(fs, method, args),
                     "Desktop" => desktop.call(method, args),
@@ -983,7 +988,7 @@ impl CapabilityProvider for HostCapabilities {
                     "Args" => call_args(os_args, method),
                     "Console" => call_console_os(method, args),
                     "Stdio" => call_stdio(method, args, true),
-                    "Process" => call_process_os(method, args),
+                    "Process" => call_process_os(method, args, process_args.as_deref()),
                     "Input" => input.call(method, args),
                     "Window" => window.call(method, args),
                     "Audio" => audio.call(method, args),
@@ -2232,14 +2237,77 @@ fn call_stdio(method: &str, args: &[Value], os: bool) -> Result<Value, TrapCode>
     })
 }
 
-fn call_process_os(method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+fn call_process_os(method: &str, args: &[Value], argv_override: Option<&[String]>) -> Result<Value, TrapCode> {
     match method {
-        "arg_count" => Ok(Value::U32(std::env::args().count() as u32)),
+        "arg_count" => Ok(Value::U32(
+            argv_override.map_or_else(|| std::env::args().count(), <[String]>::len) as u32,
+        )),
         "arg" => {
             let idx = val_to_u64(args.first())? as usize;
-            let s = std::env::args().nth(idx).unwrap_or_default();
+            let s = match argv_override {
+                Some(list) => list.get(idx).cloned().unwrap_or_default(),
+                None => std::env::args().nth(idx).unwrap_or_default(),
+            };
             Ok(bytes_to_val(s.as_bytes()))
         }
+        "child_scope_open" => Ok(match crate::child_scope::scope_open() {
+            Ok(h) => res_ok(Value::U64(h)),
+            Err(e) => res_err(e),
+        }),
+        "child_spawn" => {
+            let sc = val_to_u64(args.first())?;
+            let cmd = val_to_string(args.get(1))?;
+            let raw_args = val_to_bytes(args.get(2))?;
+            Ok(match crate::child_scope::child_spawn(sc, &cmd, &raw_args) {
+                Ok(h) => res_ok(Value::U64(h)),
+                Err(e) => res_err(e),
+            })
+        }
+        "child_wait" => {
+            let sc = val_to_u64(args.first())?;
+            let ch = val_to_u64(args.get(1))?;
+            let ms = val_to_u64(args.get(2))?;
+            Ok(match crate::child_scope::child_wait(sc, ch, ms) {
+                Ok(code) => res_ok(Value::I32(code)),
+                Err(e) => res_err(e),
+            })
+        }
+        "child_kill" => {
+            let sc = val_to_u64(args.first())?;
+            let ch = val_to_u64(args.get(1))?;
+            let ms = val_to_u64(args.get(2))?;
+            Ok(match crate::child_scope::child_kill(sc, ch, ms) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e),
+            })
+        }
+        "child_scope_close" => {
+            let sc = val_to_u64(args.first())?;
+            let ms = val_to_u64(args.get(1))?;
+            Ok(match crate::child_scope::scope_close(sc, ms) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e),
+            })
+        }
+        "child_run_piped" => {
+            let sc = val_to_u64(args.first())?;
+            let cmd = val_to_string(args.get(1))?;
+            let raw_args = val_to_bytes(args.get(2))?;
+            let stdin_data = val_to_bytes(args.get(3))?;
+            let ms = val_to_u64(args.get(4))?;
+            let max_b = val_to_u64(args.get(5))?;
+            Ok(match crate::child_scope::child_run_piped(sc, &cmd, &raw_args, &stdin_data, ms, max_b) {
+                Ok(h) => res_ok(Value::U64(h)),
+                Err(e) => res_err(e),
+            })
+        }
+        "child_pipe_exit_code" => Ok(Value::I32(crate::child_scope::pipe_exit_code(val_to_u64(args.first())?))),
+        "child_pipe_stdout" => Ok(bytes_to_val(&crate::child_scope::pipe_stdout(val_to_u64(args.first())?))),
+        "child_pipe_stderr" => Ok(bytes_to_val(&crate::child_scope::pipe_stderr(val_to_u64(args.first())?))),
+        "child_pipe_free" => Ok(match crate::child_scope::pipe_free(val_to_u64(args.first())?) {
+            Ok(()) => res_ok(Value::Unit),
+            Err(e) => res_err(e),
+        }),
         "env" => {
             let name = val_to_string(args.first())?;
             Ok(match std::env::var(&name) {
@@ -2311,6 +2379,10 @@ fn call_process_mem(args_cap: &MemArgs, env_cap: &MemEnv, method: &str, args: &[
         "poll_signal" | "wait_signal" | "signal_count" | "shutdown_count" | "shutdown_reason"
         | "shutdown_phase" => Ok(Value::U32(0)),
         "stdin_readline" => Ok(opt_none()),
+        "child_scope_open" | "child_spawn" | "child_wait" | "child_kill" | "child_scope_close"
+        | "child_run_piped" | "child_pipe_free" => Ok(res_err(IoErrorKind::PermissionDenied)),
+        "child_pipe_exit_code" => Ok(Value::I32(-1)),
+        "child_pipe_stdout" | "child_pipe_stderr" => Ok(bytes_to_val(&[])),
         "exit" => Err(TrapCode::Panic),
         _ => Err(TrapCode::MissingCapability),
     }

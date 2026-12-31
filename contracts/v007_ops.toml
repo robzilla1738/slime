@@ -6570,7 +6570,7 @@ signature = "Process.child_scope_open() -> Result<u64, IoError>"
 params = []
 returns = "Result<U64, IoError>"
 example = "pub fn main() uses { Process } { match Process.child_scope_open() { Ok(h) => { let _ = Process.child_scope_close(h, 0u64) }, Err(_) => { assert false } } }"
-targets = ["native"]
+targets = ["vm", "jit", "native"]
 doc = "Opens a child process scope that terminates all descendants on close or parent death."
 
 [[builtins]]
@@ -6582,7 +6582,7 @@ signature = "Process.child_spawn(scope: u64, cmd: str, args_nul: [u8]) -> Result
 params = ["U64", "Str", "[u8]"]
 returns = "Result<U64, IoError>"
 example = "pub fn main() uses { Process } { if false { let _ = Process.child_spawn(0u64, \"/bin/true\", \"\".as_bytes()) } }"
-targets = ["native"]
+targets = ["vm", "jit", "native"]
 doc = "Spawns a child process bound to the given scope handle."
 
 [[builtins]]
@@ -6594,7 +6594,7 @@ signature = "Process.child_wait(scope: u64, child: u64, timeout_ms: u64) -> Resu
 params = ["U64", "U64", "U64"]
 returns = "Result<I32, IoError>"
 example = "pub fn main() uses { Process } { if false { let _ = Process.child_wait(0u64, 0u64, 100u64) } }"
-targets = ["native"]
+targets = ["vm", "jit", "native"]
 doc = "Waits up to timeout_ms for a scoped child process to exit."
 
 [[builtins]]
@@ -6606,7 +6606,7 @@ signature = "Process.child_kill(scope: u64, child: u64, grace_ms: u64) -> Result
 params = ["U64", "U64", "U64"]
 returns = "Result<Unit, IoError>"
 example = "pub fn main() uses { Process } { if false { let _ = Process.child_kill(0u64, 0u64, 100u64) } }"
-targets = ["native"]
+targets = ["vm", "jit", "native"]
 doc = "Terminates a scoped child process tree within grace_ms."
 
 [[builtins]]
@@ -6618,8 +6618,68 @@ signature = "Process.child_scope_close(scope: u64, grace_ms: u64) -> Result<(), 
 params = ["U64", "U64"]
 returns = "Result<Unit, IoError>"
 example = "pub fn main() uses { Process } { if false { let _ = Process.child_scope_close(0u64, 100u64) } }"
-targets = ["native"]
+targets = ["vm", "jit", "native"]
 doc = "Terminates all remaining children in the scope and releases its handle."
+
+[[builtins]]
+receiver = "Process"
+method = "child_run_piped"
+kind = "cap"
+cap = "Process"
+signature = "Process.child_run_piped(scope: u64, cmd: str, args_nul: [u8], stdin: [u8], timeout_ms: u64, max_bytes: u64) -> Result<u64, IoError>"
+params = ["U64", "Str", "[u8]", "[u8]", "U64", "U64"]
+returns = "Result<U64, IoError>"
+example = "pub fn main() uses { Process } { if false { let _ = Process.child_run_piped(0u64, \"/bin/true\", \"\".as_bytes(), \"\".as_bytes(), 1000u64, 4096u64) } }"
+targets = ["vm", "jit", "native"]
+doc = "Runs a scoped child process with concurrent deadlock-free stdin/stdout/stderr pipes, timeout, and output cap."
+
+[[builtins]]
+receiver = "Process"
+method = "child_pipe_exit_code"
+kind = "cap"
+cap = "Process"
+signature = "Process.child_pipe_exit_code(pipe: u64) -> i32"
+params = ["U64"]
+returns = "I32"
+example = "pub fn main() uses { Process } { if false { let _ = Process.child_pipe_exit_code(0u64) } }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the exit code (or 128 + signal) from a completed piped child result handle."
+
+[[builtins]]
+receiver = "Process"
+method = "child_pipe_stdout"
+kind = "cap"
+cap = "Process"
+signature = "Process.child_pipe_stdout(pipe: u64) -> String"
+params = ["U64"]
+returns = "String"
+example = "pub fn main() uses { Process } { if false { let _ = Process.child_pipe_stdout(0u64) } }"
+targets = ["vm", "jit", "native"]
+doc = "Copies captured stdout bytes from a completed piped child result handle."
+
+[[builtins]]
+receiver = "Process"
+method = "child_pipe_stderr"
+kind = "cap"
+cap = "Process"
+signature = "Process.child_pipe_stderr(pipe: u64) -> String"
+params = ["U64"]
+returns = "String"
+example = "pub fn main() uses { Process } { if false { let _ = Process.child_pipe_stderr(0u64) } }"
+targets = ["vm", "jit", "native"]
+doc = "Copies captured stderr bytes from a completed piped child result handle."
+
+[[builtins]]
+receiver = "Process"
+method = "child_pipe_free"
+kind = "cap"
+cap = "Process"
+signature = "Process.child_pipe_free(pipe: u64) -> Result<(), IoError>"
+params = ["U64"]
+returns = "Result<Unit, IoError>"
+example = "pub fn main() uses { Process } { if false { let _ = Process.child_pipe_free(0u64) } }"
+targets = ["vm", "jit", "native"]
+doc = "Releases captured buffers belonging to a piped child result handle."
 
 [[builtins]]
 receiver = "Process"

@@ -1,0 +1,1 @@
+{"ok":true,"type":"i32","value":"5","stdout":"","effects":[],"grants":{"io_mode":"os","fs":null,"net":[],"db":null},"digest":"4ffc5acb6698fc9035b11070e612f4fdb111af2e4d08aa0b34720cad0c9a7068","elapsed_ms":0}

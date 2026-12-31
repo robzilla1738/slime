@@ -85,9 +85,9 @@ Commands:
                                                  --reuse verifies local native, C, Rust or Wasm backend results
                                                  --emit-compute adds WebGPU/Wasm map bindings for --lib --target web
                                                  --emit-compute --simd128 adds native f32 maps for --lib --target native|c|windows-x86_64-msvc
-  size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
-                [--budget-kib N] [--gzip-budget-kib N] [--json]
-                                                 Inspect decimal bytes, ledger, or build diff
+  size <binary> [--ledger [--source FILE|PKG] [--target-triple TRIPLE] [--features LIST]] [--diff OLD]
+                [--budget-bytes N] [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
+                                                 Inspect decimal bytes, ledger, condition attribution, or build diff
   size --asset FILE|- [--budget-bytes N] [--gzip-budget-bytes N] [--json]
                                                  Measure complete files using portable level-9 gzip
   size <binary> --why [--source FILE] [--target native|web] [--json]
@@ -146,3 +146,17 @@ Commands:
   upgrade [<dir>] [--advisories FILE] [--advisory-sig FILE] [--advisory-pubkey HEX] [--min-seq N] [--check] [--json]
                                                  Check compiler and slime.lock against a security advisory feed
   lsp                                            Run Slime LSP 3.17 server over stdio
+  repl [--use CAP]... [--grant-fs DIR [--grant-fs-ro]] [--grant-net SPEC] [--grant-db PATH]
+       [--io-mode os|memory|recorded|failing] [--strict] [--json]
+                                                 Checked interactive prompt with snapshots and grants
+  script <run|check|compile|lock|effects> <file.slime> [--backend vm|jit|native]
+         [--locked] [--offline] [--release|--dev] [--opt size|speed] [-o PATH]
+         [--grant-fs DIR [--grant-fs-ro]] [--grant-net SPEC] [--grant-db PATH]
+         [--io-mode os|memory|recorded|failing] [--json] [-- <args>...]
+                                                 Single-file script runner, lockfile, and native compiler
+  notebook <run|replay|inspect|edit|step-back> <file.slime> [--state PATH] [--cell ID]
+           [--code SRC] [--steps N] [--expect-digest HEX] [--use CAP]...
+           [--grant-fs DIR [--grant-fs-ro]] [--grant-net SPEC] [--grant-db PATH]
+           [--io-mode os|memory|recorded|failing] [--json]
+                                                 Snapshot notebook stored as a normal Slime file
+  completions <bash|zsh|fish|powershell>         Generate shell completion script

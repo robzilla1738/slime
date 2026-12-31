@@ -1,0 +1,1 @@
+{"ok":true,"action":"check","file":"hello.slime","effects":{"direct_caps":[],"dependency_caps":[],"required_grants":[]},"lockfile":null}

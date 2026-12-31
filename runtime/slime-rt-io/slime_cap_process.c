@@ -17,6 +17,9 @@
 #include "lifecycle/slime_child_scope.h"
 #include <stdatomic.h>
 #if !defined(_WIN32)
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <time.h>
 #endif
 #endif
@@ -464,28 +467,19 @@ uint32_t slime_cap_process_child_scope_open(uint64_t *out_h) {
     return 14u; /* LimitExceeded */
 }
 
-uint32_t slime_cap_process_child_spawn(
-    uint64_t scope_h,
+static uint32_t build_child_argv(
     const uint8_t *cmd,
     uint64_t cmd_len,
     const uint8_t *args_nul,
     uint64_t args_len,
-    uint64_t *out_child_h) {
-    uint32_t idx = 0u;
-    slime_child_scope_t *sc = acquire_scope(scope_h, &idx);
-    if (!sc || !cmd || cmd_len == 0u || !out_child_h) {
-        if (sc) release_scope(idx);
-        return SLIME_CHILD_ERR_INVALID;
-    }
-    if (memchr(cmd, '\0', (size_t)cmd_len) != NULL || (args_len > 0u && !args_nul)) {
-        release_scope(idx);
+    char **out_prog,
+    char ***out_argv,
+    char **out_args_copy) {
+    if (!cmd || cmd_len == 0u || memchr(cmd, '\0', (size_t)cmd_len) != NULL || (args_len > 0u && !args_nul)) {
         return SLIME_CHILD_ERR_INVALID;
     }
     char *prog = (char *)malloc((size_t)cmd_len + 1u);
-    if (!prog) {
-        release_scope(idx);
-        return SLIME_CHILD_ERR_IO;
-    }
+    if (!prog) return SLIME_CHILD_ERR_IO;
     memcpy(prog, cmd, (size_t)cmd_len);
     prog[cmd_len] = '\0';
 
@@ -499,7 +493,6 @@ uint32_t slime_cap_process_child_spawn(
         free(prog);
         free(argv);
         free(args_copy);
-        release_scope(idx);
         return SLIME_CHILD_ERR_IO;
     }
     size_t ai = 0u;
@@ -517,7 +510,32 @@ uint32_t slime_cap_process_child_spawn(
         }
     }
     argv[ai] = NULL;
-    uint32_t rc = slime_child_scope_spawn(sc, argv, NULL, -1, -1, -1, out_child_h);
+    *out_prog = prog;
+    *out_argv = argv;
+    *out_args_copy = args_copy;
+    return SLIME_CHILD_OK;
+}
+
+uint32_t slime_cap_process_child_spawn(
+    uint64_t scope_h,
+    const uint8_t *cmd,
+    uint64_t cmd_len,
+    const uint8_t *args_nul,
+    uint64_t args_len,
+    uint64_t *out_child_h) {
+    uint32_t idx = 0u;
+    slime_child_scope_t *sc = acquire_scope(scope_h, &idx);
+    if (!sc || !out_child_h) {
+        if (sc) release_scope(idx);
+        return SLIME_CHILD_ERR_INVALID;
+    }
+    char *prog = NULL;
+    char **argv = NULL;
+    char *args_copy = NULL;
+    uint32_t rc = build_child_argv(cmd, cmd_len, args_nul, args_len, &prog, &argv, &args_copy);
+    if (rc == SLIME_CHILD_OK) {
+        rc = slime_child_scope_spawn(sc, argv, NULL, -1, -1, -1, out_child_h);
+    }
     free(prog);
     free(argv);
     free(args_copy);
@@ -582,6 +600,307 @@ uint32_t slime_cap_process_child_scope_close(uint64_t scope_h, uint64_t grace_ms
     s->closing = 0u;
     scopes_unlock();
     if (to_free) slime_child_scope_destroy(to_free, 0u);
+    return SLIME_CHILD_OK;
+}
+
+#define SLIME_MAX_CHILD_PIPES 256u
+
+typedef struct {
+    uint8_t used;
+    uint32_t gen;
+    int32_t exit_code;
+    uint8_t *stdout_buf;
+    uint64_t stdout_len;
+    uint8_t *stderr_buf;
+    uint64_t stderr_len;
+} pipe_slot_t;
+
+static pipe_slot_t s_pipes[SLIME_MAX_CHILD_PIPES];
+static atomic_flag s_pipes_lock = ATOMIC_FLAG_INIT;
+
+static void pipes_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&s_pipes_lock, memory_order_acquire)) {}
+}
+
+static void pipes_unlock(void) {
+    atomic_flag_clear_explicit(&s_pipes_lock, memory_order_release);
+}
+
+#if !defined(_WIN32)
+static uint64_t pipe_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int make_pipe_pair(int p[2]) {
+    if (pipe(p) != 0) return -1;
+    (void)fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    return 0;
+}
+
+static int append_pipe_bytes(uint8_t **buf, uint64_t *len, uint64_t *cap, const uint8_t *src, size_t n, uint64_t max_bytes) {
+    if ((uint64_t)n > max_bytes || *len > max_bytes - (uint64_t)n) return 14;
+    uint64_t need = *len + (uint64_t)n;
+    if (need > *cap) {
+        uint64_t ncap = (*cap == 0u) ? 4096u : (*cap * 2u);
+        if (ncap < need) ncap = need;
+        if (ncap > max_bytes) ncap = max_bytes;
+        uint8_t *nb = (uint8_t *)realloc(*buf, (size_t)ncap);
+        if (!nb) return SLIME_CHILD_ERR_IO;
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, src, n);
+    *len = need;
+    return 0;
+}
+#endif
+
+static uint32_t store_pipe_result(int32_t code, uint8_t *ob, uint64_t ol, uint8_t *eb, uint64_t el, uint64_t *out_h) {
+    pipes_lock();
+    for (uint32_t i = 0u; i < SLIME_MAX_CHILD_PIPES; i++) {
+        if (!s_pipes[i].used) {
+            uint32_t gen = s_pipes[i].gen + 1u;
+            if (gen == 0u) gen = 1u;
+            s_pipes[i].used = 1u;
+            s_pipes[i].gen = gen;
+            s_pipes[i].exit_code = code;
+            s_pipes[i].stdout_buf = ob;
+            s_pipes[i].stdout_len = ol;
+            s_pipes[i].stderr_buf = eb;
+            s_pipes[i].stderr_len = el;
+            *out_h = pack_scope_h(i + 1u, gen);
+            pipes_unlock();
+            return SLIME_CHILD_OK;
+        }
+    }
+    pipes_unlock();
+    free(ob);
+    free(eb);
+    return 14u;
+}
+
+uint32_t slime_cap_process_child_run_piped(
+    uint64_t scope_h,
+    const uint8_t *cmd,
+    uint64_t cmd_len,
+    const uint8_t *args_nul,
+    uint64_t args_len,
+    const uint8_t *stdin_ptr,
+    uint64_t stdin_len,
+    uint64_t timeout_ms,
+    uint64_t max_bytes,
+    uint64_t *out_pipe_h) {
+    if (!out_pipe_h) return SLIME_CHILD_ERR_INVALID;
+    *out_pipe_h = 0u;
+#if defined(_WIN32)
+    (void)scope_h; (void)cmd; (void)cmd_len; (void)args_nul; (void)args_len;
+    (void)stdin_ptr; (void)stdin_len; (void)timeout_ms; (void)max_bytes;
+    return 10u; /* NotSupported */
+#else
+    if ((stdin_len > 0u && !stdin_ptr) || max_bytes == 0u) return SLIME_CHILD_ERR_INVALID;
+    uint32_t idx = 0u;
+    slime_child_scope_t *sc = acquire_scope(scope_h, &idx);
+    if (!sc) return SLIME_CHILD_ERR_NOT_FOUND;
+    char *prog = NULL;
+    char **argv = NULL;
+    char *args_copy = NULL;
+    uint32_t rc = build_child_argv(cmd, cmd_len, args_nul, args_len, &prog, &argv, &args_copy);
+    if (rc != SLIME_CHILD_OK) {
+        release_scope(idx);
+        return rc;
+    }
+    int in_p[2] = { -1, -1 }, out_p[2] = { -1, -1 }, err_p[2] = { -1, -1 };
+    if (make_pipe_pair(in_p) != 0 || make_pipe_pair(out_p) != 0 || make_pipe_pair(err_p) != 0) {
+        if (in_p[0] >= 0) { close(in_p[0]); close(in_p[1]); }
+        if (out_p[0] >= 0) { close(out_p[0]); close(out_p[1]); }
+        if (err_p[0] >= 0) { close(err_p[0]); close(err_p[1]); }
+        free(prog); free(argv); free(args_copy);
+        release_scope(idx);
+        return SLIME_CHILD_ERR_IO;
+    }
+    uint64_t child_h = 0u;
+    rc = slime_child_scope_spawn(sc, argv, NULL, in_p[0], out_p[1], err_p[1], &child_h);
+    close(in_p[0]); close(out_p[1]); close(err_p[1]);
+    free(prog); free(argv); free(args_copy);
+    if (rc != SLIME_CHILD_OK) {
+        close(in_p[1]); close(out_p[0]); close(err_p[0]);
+        release_scope(idx);
+        return rc;
+    }
+    int fd_in = (stdin_len > 0u) ? in_p[1] : -1;
+    if (fd_in < 0) close(in_p[1]);
+    int fd_out = out_p[0], fd_err = err_p[0];
+    if (fd_in >= 0) (void)fcntl(fd_in, F_SETFL, fcntl(fd_in, F_GETFL, 0) | O_NONBLOCK);
+    (void)fcntl(fd_out, F_SETFL, fcntl(fd_out, F_GETFL, 0) | O_NONBLOCK);
+    (void)fcntl(fd_err, F_SETFL, fcntl(fd_err, F_GETFL, 0) | O_NONBLOCK);
+
+    sigset_t pipe_set, old_set;
+    sigemptyset(&pipe_set);
+    sigaddset(&pipe_set, SIGPIPE);
+    (void)pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set);
+    int had_sigpipe = sigismember(&old_set, SIGPIPE);
+
+    uint64_t start_ms = pipe_now_ms();
+    uint64_t dl_ms = (timeout_ms == UINT64_MAX || timeout_ms > UINT64_MAX - start_ms) ? UINT64_MAX : (start_ms + timeout_ms);
+    uint8_t *ob = NULL, *eb = NULL;
+    uint64_t ol = 0u, oc = 0u, el = 0u, ec = 0u, in_off = 0u;
+    int saw_epipe = 0, limit_hit = 0, timed_out = 0;
+    uint8_t chunk[16384];
+
+    while (fd_in >= 0 || fd_out >= 0 || fd_err >= 0) {
+        int wait_ms = -1;
+        if (dl_ms != UINT64_MAX) {
+            uint64_t now = pipe_now_ms();
+            if (now >= dl_ms) { timed_out = 1; break; }
+            uint64_t rem = dl_ms - now;
+            wait_ms = (rem > 2147483647ULL) ? 2147483647 : (int)rem;
+        }
+        struct pollfd fds[3];
+        int kinds[3], nf = 0;
+        if (fd_in >= 0) { fds[nf].fd = fd_in; fds[nf].events = POLLOUT; fds[nf].revents = 0; kinds[nf++] = 0; }
+        if (fd_out >= 0) { fds[nf].fd = fd_out; fds[nf].events = POLLIN; fds[nf].revents = 0; kinds[nf++] = 1; }
+        if (fd_err >= 0) { fds[nf].fd = fd_err; fds[nf].events = POLLIN; fds[nf].revents = 0; kinds[nf++] = 2; }
+        int pr = poll(fds, (nfds_t)nf, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) { timed_out = 1; break; }
+        for (int i = 0; i < nf; i++) {
+            short re = fds[i].revents;
+            if (!re) continue;
+            if (kinds[i] == 0) {
+                size_t left = (size_t)(stdin_len - in_off);
+                ssize_t w = write(fd_in, stdin_ptr + in_off, left);
+                if (w > 0) {
+                    in_off += (uint64_t)w;
+                    if (in_off == stdin_len) { close(fd_in); fd_in = -1; }
+                } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                    continue;
+                } else {
+                    if (w < 0 && errno == EPIPE) saw_epipe = 1;
+                    close(fd_in); fd_in = -1;
+                }
+            } else {
+                int *fdp = (kinds[i] == 1) ? &fd_out : &fd_err;
+                uint8_t **bp = (kinds[i] == 1) ? &ob : &eb;
+                uint64_t *lp = (kinds[i] == 1) ? &ol : &el;
+                uint64_t *cp = (kinds[i] == 1) ? &oc : &ec;
+                for (;;) {
+                    ssize_t r = read(*fdp, chunk, sizeof(chunk));
+                    if (r > 0) {
+                        if (append_pipe_bytes(bp, lp, cp, chunk, (size_t)r, max_bytes) != 0) {
+                            limit_hit = 1;
+                            break;
+                        }
+                    } else if (r == 0) {
+                        close(*fdp); *fdp = -1; break;
+                    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    } else if (errno != EINTR) {
+                        close(*fdp); *fdp = -1; break;
+                    }
+                }
+                if (limit_hit) break;
+            }
+        }
+        if (limit_hit) break;
+    }
+    if (saw_epipe && !had_sigpipe) {
+#if defined(__linux__)
+        struct timespec zero = { 0, 0 };
+        (void)sigtimedwait(&pipe_set, NULL, &zero);
+#else
+        sigset_t pend;
+        if (sigpending(&pend) == 0 && sigismember(&pend, SIGPIPE)) {
+            int sig = 0;
+            (void)sigwait(&pipe_set, &sig);
+        }
+#endif
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &old_set, NULL);
+    if (fd_in >= 0) close(fd_in);
+    if (fd_out >= 0) close(fd_out);
+    if (fd_err >= 0) close(fd_err);
+
+    if (timed_out || limit_hit) {
+        (void)slime_child_scope_kill(sc, child_h, 50u);
+        free(ob); free(eb);
+        release_scope(idx);
+        return timed_out ? SLIME_CHILD_ERR_TIMED_OUT : 14u;
+    }
+    uint64_t rem_ms = UINT64_MAX;
+    if (dl_ms != UINT64_MAX) {
+        uint64_t now = pipe_now_ms();
+        rem_ms = (now >= dl_ms) ? 0u : (dl_ms - now);
+    }
+    int32_t exit_code = 0;
+    rc = slime_child_scope_wait(sc, child_h, rem_ms, &exit_code);
+    if (rc != SLIME_CHILD_OK) {
+        (void)slime_child_scope_kill(sc, child_h, 50u);
+        free(ob); free(eb);
+        release_scope(idx);
+        return rc;
+    }
+    release_scope(idx);
+    return store_pipe_result(exit_code, ob, ol, eb, el, out_pipe_h);
+#endif
+}
+
+static pipe_slot_t *find_pipe(uint64_t h) {
+    uint32_t slot = (uint32_t)(h & 0xffffffffu);
+    uint32_t gen = (uint32_t)(h >> 32);
+    if (slot == 0u || slot > SLIME_MAX_CHILD_PIPES || gen == 0u) return NULL;
+    pipe_slot_t *p = &s_pipes[slot - 1u];
+    return (p->used && p->gen == gen) ? p : NULL;
+}
+
+int32_t slime_cap_process_child_pipe_exit_code(uint64_t h) {
+    pipes_lock();
+    pipe_slot_t *p = find_pipe(h);
+    int32_t code = p ? p->exit_code : -1;
+    pipes_unlock();
+    return code;
+}
+
+void slime_cap_process_child_pipe_stdout(uint64_t h, const uint8_t **out_ptr, uint64_t *out_len) {
+    if (!out_ptr || !out_len) return;
+    pipes_lock();
+    pipe_slot_t *p = find_pipe(h);
+    *out_ptr = (p && p->stdout_buf) ? p->stdout_buf : NULL;
+    *out_len = p ? p->stdout_len : 0u;
+    pipes_unlock();
+}
+
+void slime_cap_process_child_pipe_stderr(uint64_t h, const uint8_t **out_ptr, uint64_t *out_len) {
+    if (!out_ptr || !out_len) return;
+    pipes_lock();
+    pipe_slot_t *p = find_pipe(h);
+    *out_ptr = (p && p->stderr_buf) ? p->stderr_buf : NULL;
+    *out_len = p ? p->stderr_len : 0u;
+    pipes_unlock();
+}
+
+uint32_t slime_cap_process_child_pipe_free(uint64_t h) {
+    pipes_lock();
+    pipe_slot_t *p = find_pipe(h);
+    if (!p) {
+        pipes_unlock();
+        return SLIME_CHILD_ERR_NOT_FOUND;
+    }
+    uint8_t *ob = p->stdout_buf;
+    uint8_t *eb = p->stderr_buf;
+    p->stdout_buf = NULL;
+    p->stderr_buf = NULL;
+    p->stdout_len = 0u;
+    p->stderr_len = 0u;
+    p->used = 0u;
+    pipes_unlock();
+    free(ob);
+    free(eb);
     return SLIME_CHILD_OK;
 }
 #endif
