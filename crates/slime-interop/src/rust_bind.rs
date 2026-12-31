@@ -811,6 +811,8 @@ fn referenced_external_reexport_crates(doc: &CrateDoc) -> BTreeSet<String> {
                 && visited.insert(id.clone())
             {
                 queue.push_back(id);
+            } else if let Some(s) = child.get("inner").and_then(|i| i.get("struct")) {
+                mono_ext::collect_eq_hash_default_ext_crates(doc, s, &mut deps);
             }
         }
     }

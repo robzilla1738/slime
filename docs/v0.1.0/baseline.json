@@ -692,7 +692,7 @@
       "ci-self-check-macos-arm64": { "tests_passed": 24 },
       "ci-self-check-macos-intel": { "tests_passed": 24 },
       "ci-self-check-windows": { "tests_passed": 24 },
-      "p05-rustdoc": { "tests_passed": 58 }
+      "p05-rustdoc": { "tests_passed": 73 }
     },
     "expected_skips": [
       {
