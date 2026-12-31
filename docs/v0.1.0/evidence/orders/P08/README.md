@@ -159,9 +159,9 @@ Measured on E2B `slime-linux-x64-v2` (`iowngtmr11sp5tn4oa7rd`, `E2B_EXIT=0`, aut
 | `share/runtime/DejaVuSans` (`DejaVuSans.ttf` + license) | `763,579` | `384,031` | `2.7%` |
 | `share/runtime/slime-rt-clap` | `311,808` | `82,709` | `0.6%` |
 | `share/lens` (`lens-embed.tar.gz` `61,343 B` + scripts; Linux-only) | `87,092` | `72,963` | `0.5%` |
-| `share/runtime/{web,tasks,io,record,desktop,store,c,native,tls,checkpoint,app}` | `1,859,886` | `391,171` | `2.8%` |
-| `share/{apps,contracts,packages,tools,examples,onboarding,bench,skills}` | `703,803` | `148,805` | `1.1%` |
-| Top-level docs + `bin/slime-*` + `LICENSE` + `revision` | `66,764` | `30,447` | `0.2%` |
+| `share/runtime/{web,tasks,io,record,desktop,store,c,native,tls,checkpoint,app}` | `1,754,792` | `383,193` | `2.7%` |
+| `share/{apps,contracts,packages,tools,examples,onboarding,bench,skills}` | `705,477` | `148,805` | `1.1%` |
+| Top-level docs + `bin/slime-*` + `LICENSE` + `revision` | `60,184` | `28,425` | `0.2%` |
 
 ### Stripped `bin/slime` ELF Sections
 
