@@ -1248,6 +1248,16 @@
    "open": "MISSED TARGET: 85% unedited translation target missed across the 80 external open packages (met on repo Blood trio 60/60=100.00%): Blood parsed 23/247 files (267/267 clean among parsed; 224 newer Blood syntax errors), C parsed 116/147 (186/725=25.66% clean; open20_c_summary.json predates per-function union tainting), Go parsed 224/259 (971/1559=62.28% clean), TS parsed 1088/3582 (231/318=72.64% clean); whole-package slime check and execution of every translated test in the 80 open packages not achieved (slime_check_ok=0); sizeof still emits 0usize with M_C_SIZEOF; Linux/Windows runs not yet executed",
    "reviewer": "helium-birch",
    "second": "helium-aspen"
+  },
+  "Z03": {
+   "at": "2026-12-31T20:45:54Z",
+   "author": "helium-z03",
+   "commit": "fd0e36d4f9e2bbd13a3142cd0eb1a85f9e4eb623",
+   "evidence": "docs/v0.1.0/evidence/orders/Z03/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Self-hosted compiler/ (12,039 lines) is not yet a full port of the 285,371-line Rust core compiler (Rust remains reference until Z04): 34/2991 corpus parse validity mismatches on merged base (33 pre-merge + verify_contracts/fixtures/ok.slime); full std/packages/examples check coverage incomplete (std 4/56, packages 27/64, examples 0/8); Cranelift JIT, LLVM native, Wasm32, GPU, LSP, and incremental DB (A17 100k-line edit latency) not yet self-hosted; verified on macOS arm64 only (Linux/Windows bootstrap open)",
+   "reviewer": "helium-aspen",
+   "second": "helium-spruce"
   }
  },
  "review": {
@@ -1291,15 +1301,6 @@
    "returned": "Blind adversarial tests (w03_review_spruce_adversarial.rs) caught 3 real bugs: (1) gpu.rs:37-40 fgt/flt/fle/fge use native Metal float comparisons under fast-math (options:nil), flushing subnormals to zero so run_physics_metal_gpu skips integration/collision for inv_mass=0x00000001 (world 10 body 0 px: cpu=2.9788103 0x403ea4d4 vs gpu=1.25 0x3fa00000); (2) gpu.rs:56-58,124-126,178-180: fmul_rn checks xa==0||xb==0 before Inf/NaN (0.0*Inf and 0.0*NaN return +-0.0 instead of NaN), and fadd_rn/fmul_rn/fdiv_rn fall back to native fast-math float ops for 0/Inf/NaN (100/1849*5 corner mismatches: fdiv(0,subnormal)->NaN, fdiv(subnormal,0)->NaN, fmul(subnormal,Inf)->NaN, fdiv(Inf,2^127)->NaN); (3) physics.rs:195-199 build_physics_forks(count,true) is not a bijection for odd count>=3 (count=3 produces src_idx [0,1,1], duplicating 0.0 and dropping +3.0).",
    "since": "2026-12-31T20:26:09Z",
    "submitted": "2026-12-31T20:44:43Z"
-  },
-  "Z03": {
-   "agent": "helium-z03",
-   "branch": "v0.1.0/work/Z03-write-slime-in-slime",
-   "commit": "5654ded47e66df944edd49d723d17e869b5d1440",
-   "evidence": "docs/v0.1.0/evidence/orders/Z03/README.md",
-   "returned": "Review of 991b86a13515f8a254cc75d1c36edda85d6a902c (PR #504): all author checks reproduced cleanly and bit-identically (stage2.c==stage3.c ed91090f, stage2==stage3 binary d96592f0, self-check 0 diags, 12/12 negative controls, 5/5+25/25 diff tests, z03_stage_oracle 2665/2665 exact lex parity & 2632/2665 parse validity agree, swarm.py verify clean), but blind adversarial suite (compiler/tests/review_aspen_adversarial.sh, 6/14 passed, 8/14 failed) caught 7 concrete bugs across 8 failing cases: (1) backend_vm.slime:174-179 / mir.slime: eager evaluation of && and || breaks short-circuiting (x != 0 && 10/x > 1 traps 'divide by zero' in VM while Rust & native print 2/3); (2) backend_vm.slime:227-230: i32::MIN / -1 returns 2147483648 (rc=0) instead of trapping IntegerOverflow (Rust rc=1, native rc=101); (3) backend_vm.slime:170 + backend_c.slime / slime_selfhost_rt.c: unary -i32::MIN returns rc=0 in both VM (2147483648) and native instead of trapping IntegerOverflow (Rust rc=1); (4) backend_vm.slime:231-234 + slime_selfhost_rt.c:143: i32::MIN % -1 returns 0 (rc=0) in both VM and native instead of trapping IntegerOverflow (Rust rc=1); (5) backend_vm.slime:206-226: u8 overflow 255u8+1u8 returns 256 (rc=0) instead of trapping (only checks ty==i32; Rust rc=1, native rc=101); (6) main.slime:95-99: invalid --edition 9.9 silently downgrades to 0.4 (rc=0); (7) main.slime:231-245: slimec emit-c and build skip checked.diags and borrow_check_program (emit-c accepts let x: i32 = \"oops\" rc=0; build compiles E0401 use-after-move & E0402 immut-assign into native binaries rc=0).",
-   "since": "2026-12-31T19:57:14Z",
-   "submitted": "2026-12-31T20:40:08Z"
   }
  }
 }
