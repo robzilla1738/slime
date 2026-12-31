@@ -2573,6 +2573,51 @@ SLIME_RT_CONTRACT(
 )
 SLIME_RT_CONTRACT(
     "slime-rt-io",
+    int32_t,
+    slime_cap_process_child_pipe_exit_code,
+    (uint64_t h),
+    "no pointer parameters or return; all values passed by value",
+    "returns child exit code or -1 if pipe handle is invalid/freed; never unwinds",
+    "any thread (synchronized via pipe table lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_child_pipe_free,
+    (uint64_t h),
+    "no pointer parameters or return; all values passed by value",
+    "returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_NOT_FOUND(1); never unwinds",
+    "any thread (synchronized via pipe table lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_cap_process_child_pipe_stderr,
+    (uint64_t h, const uint8_t **out_ptr, uint64_t *out_len),
+    "out_ptr=owned_out_transfer (callee mallocs copy of stderr bytes or sets NULL; release with slime_cap_process_free_buf); out_len=borrowed_out (caller-owned byte count output)",
+    "no error return; NULL out_ptr/out_len no-op, invalid handle writes NULL/0; never unwinds",
+    "any thread (synchronized via pipe table lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_cap_process_child_pipe_stdout,
+    (uint64_t h, const uint8_t **out_ptr, uint64_t *out_len),
+    "out_ptr=owned_out_transfer (callee mallocs copy of stdout bytes or sets NULL; release with slime_cap_process_free_buf); out_len=borrowed_out (caller-owned byte count output)",
+    "no error return; NULL out_ptr/out_len no-op, invalid handle writes NULL/0; never unwinds",
+    "any thread (synchronized via pipe table lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_child_run_piped,
+    (uint64_t scope_h, const uint8_t *cmd, uint64_t cmd_len, const uint8_t *args_nul, uint64_t args_len, const uint8_t *stdin_ptr, uint64_t stdin_len, uint64_t timeout_ms, uint64_t max_bytes, uint64_t *out_pipe_h),
+    "cmd=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); args_nul=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); stdin_ptr=borrowed_bytes_in (optional read-only bytes valid for this call when stdin_len > 0); out_pipe_h=borrowed_out (caller-owned generational pipe handle output)",
+    "returns SLIME_CHILD_OK(0), 10 (NotSupported on Win32), 14 (LimitExceeded), or SLIME_CHILD_ERR_INVALID(9)/NOT_FOUND(1)/TIMED_OUT(11)/IO(8); never unwinds",
+    "any thread (synchronized via scope and pipe table locks)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
     uint32_t,
     slime_cap_process_child_wait,
     (uint64_t scope_h, uint64_t child_h, uint64_t timeout_ms, int32_t *out_code),
@@ -2714,6 +2759,24 @@ SLIME_RT_CONTRACT(
     "scope=borrowed_opaque (caller-owned slime_child_scope_t borrowed for this call; callee does not free)",
     "returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_INVALID(9)/NOT_FOUND(1)/IO(8)/TIMED_OUT(11); never unwinds",
     "any thread (internally synchronized scope)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    int,
+    slime_child_scope_make_pipe,
+    (int fds[2], int nonblock),
+    "fds=borrowed_out (caller-owned two-element fd pair output; caller closes both descriptors on success)",
+    "returns 0 on success or -1 on OS pipe failure; never unwinds",
+    "any thread (process-global pipe creation)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint64_t,
+    slime_child_scope_now_ms,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns monotonic clock in milliseconds or 0 if unsupported; never unwinds",
+    "any thread"
 )
 SLIME_RT_CONTRACT(
     "slime-rt-io",

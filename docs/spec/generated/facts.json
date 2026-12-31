@@ -657,6 +657,12 @@
       "name": "compare"
     },
     {
+      "about": "Generate shell completions for bash, zsh, fish, or powershell",
+      "json_mode": "None",
+      "mcp_tool": null,
+      "name": "completions"
+    },
+    {
       "about": "Emit token-budgeted semantic context slice",
       "json_mode": "Flag",
       "mcp_tool": "slime_context",
@@ -753,6 +759,12 @@
       "name": "new"
     },
     {
+      "about": "Run, replay, inspect, edit, or step back a snapshot-backed `.slime` notebook",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "notebook"
+    },
+    {
       "about": "Export traces/logs/metrics, profile 5 views, and verify telemetry isolation",
       "json_mode": "Flag",
       "mcp_tool": null,
@@ -789,6 +801,12 @@
       "name": "query"
     },
     {
+      "about": "Run a checked interactive Slime prompt with explicit effects and snapshots",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "repl"
+    },
+    {
       "about": "Replay a recorded `.tape` and inspect tick N",
       "json_mode": "Flag",
       "mcp_tool": null,
@@ -811,6 +829,12 @@
       "json_mode": "Flag",
       "mcp_tool": null,
       "name": "run"
+    },
+    {
+      "about": "Run, check, lock, inspect effects, or compile a single-file Slime script",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "script"
     },
     {
       "about": "Inspect decimal bytes, ledger, or build diff",
@@ -858,27 +882,27 @@
   "conformance": {
     "backends": {
       "jit": {
-        "refused": 53,
-        "works": 995
+        "refused": 60,
+        "works": 1022
       },
       "native": {
-        "refused": 28,
-        "works": 1020
+        "refused": 39,
+        "works": 1043
       },
       "vm": {
-        "refused": 53,
-        "works": 995
+        "refused": 60,
+        "works": 1022
       },
       "wasm": {
-        "refused": 198,
-        "works": 850
+        "refused": 225,
+        "works": 857
       }
     },
-    "feature_rows": 70,
+    "feature_rows": 77,
     "gap_count": 5,
-    "library_rows": 978,
+    "library_rows": 1005,
     "schema": "slime-conformance-table/1",
-    "total_rows": 1048
+    "total_rows": 1082
   },
   "core_slime_rules": [
     {
@@ -3099,6 +3123,19 @@
       "links": [],
       "manifest": "packages/media/slime.toml",
       "name": "media",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/mobile_core/slime.toml",
+      "name": "mobile_core",
       "raw_edition": "2026",
       "targets": [
         "native",
