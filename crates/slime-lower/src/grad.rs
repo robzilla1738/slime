@@ -122,21 +122,53 @@ impl<'a> MirLowerCtx<'a> {
         let pending = std::mem::take(&mut self.pending_grads);
         let stub_set: std::collections::BTreeSet<FuncId> =
             pending.iter().map(|(stub_fid, _, _)| *stub_fid).collect();
-        for (stub_fid, primal_fid, call_span) in pending {
+        let deps: std::collections::BTreeMap<FuncId, std::collections::BTreeSet<FuncId>> = pending
+            .iter()
+            .map(|(stub_fid, primal_fid, _)| {
+                (*stub_fid, reachable_grad_stubs(&self.module, *primal_fid, &stub_set))
+            })
+            .collect();
+        let by_stub: std::collections::BTreeMap<FuncId, (FuncId, MirSpan)> = pending
+            .iter()
+            .map(|(stub_fid, primal_fid, span)| (*stub_fid, (*primal_fid, *span)))
+            .collect();
+        // Differentiate nested `grad(...)` targets bottom-up (callees before callers);
+        // reject only recursive/mutually recursive `grad(...)` cycles.
+        let mut ordered = Vec::with_capacity(pending.len());
+        let mut remaining: std::collections::BTreeSet<FuncId> = stub_set.clone();
+        while !remaining.is_empty() {
+            let next = remaining
+                .iter()
+                .copied()
+                .find(|sf| deps.get(sf).map_or(true, |ds| ds.iter().all(|d| !remaining.contains(d))));
+            let Some(sf) = next else {
+                for sf in remaining {
+                    let (primal_fid, call_span) = by_stub[&sf];
+                    let primal_name = self.module.functions[primal_fid.index()].name.clone();
+                    let src = SrcSpan::new(
+                        slime_diagnostics::FileId(call_span.file),
+                        call_span.start,
+                        call_span.end,
+                    );
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "recursive nested `grad(...)` cycle involving `{primal_name}` is not supported"
+                        ))
+                        .with_code("E_AD_UNSUPPORTED_OP")
+                        .with_primary(src, "break recursive `grad(...)` cycle"),
+                    );
+                }
+                break;
+            };
+            remaining.remove(&sf);
+            let (primal_fid, call_span) = by_stub[&sf];
+            ordered.push((sf, primal_fid, call_span));
+        }
+        let mut failed_stubs = std::collections::BTreeSet::new();
+        for (stub_fid, primal_fid, call_span) in ordered {
             let primal_name = self.module.functions[primal_fid.index()].name.clone();
-            if calls_any_grad_stub(&self.module, primal_fid, &stub_set) {
-                let src = SrcSpan::new(
-                    slime_diagnostics::FileId(call_span.file),
-                    call_span.start,
-                    call_span.end,
-                );
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "nested `grad(...)` inside `{primal_name}` is not yet supported"
-                    ))
-                    .with_code("E_AD_UNSUPPORTED_OP")
-                    .with_primary(src, "remove nested `grad(...)` call from differentiated target"),
-                );
+            if deps.get(&stub_fid).is_some_and(|ds| ds.iter().any(|d| failed_stubs.contains(d))) {
+                failed_stubs.insert(stub_fid);
                 continue;
             }
             let opts = slime_mir::autodiff::AutodiffOptions {
@@ -187,6 +219,7 @@ impl<'a> MirLowerCtx<'a> {
                     }
                 }
                 Err(err) => {
+                    failed_stubs.insert(stub_fid);
                     let mir_span = if err.span.is_synthetic() { call_span } else { err.span };
                     let src = SrcSpan::new(
                         slime_diagnostics::FileId(mir_span.file),
@@ -372,11 +405,12 @@ fn aggregate(
     Operand::Move(Place::local(out))
 }
 
-fn calls_any_grad_stub(
+fn reachable_grad_stubs(
     module: &Module,
     root: FuncId,
     stubs: &std::collections::BTreeSet<FuncId>,
-) -> bool {
+) -> std::collections::BTreeSet<FuncId> {
+    let mut found = std::collections::BTreeSet::new();
     let mut visited = std::collections::BTreeSet::new();
     let mut stack = vec![root];
     while let Some(fid) = stack.pop() {
@@ -389,11 +423,12 @@ fn calls_any_grad_stub(
         for block in &func.blocks {
             if let Terminator::Call { callee: Operand::FuncRef(callee), .. } = &block.terminator {
                 if stubs.contains(callee) {
-                    return true;
+                    found.insert(*callee);
+                } else {
+                    stack.push(*callee);
                 }
-                stack.push(*callee);
             }
         }
     }
-    false
+    found
 }
