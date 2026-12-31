@@ -229,3 +229,89 @@ int slime_slimerun_verify_checksum(const uint8_t *buf, size_t len) {
     for (int i = 0; i < 8; i++) want |= (uint64_t)buf[len - 8 + i] << (i * 8);
     return fnv1a64(buf + 8, body_len) == want;
 }
+
+_Static_assert(sizeof(slime_mcr_record_t) == 64u, "slime_mcr_record_t must be 64 bytes");
+
+int slime_mcr_init(slime_mcr_t *m, uint32_t core_count, size_t cap_per_core) {
+    if (!m || core_count == 0u || core_count > SLIME_MCR_MAX_CORES) return 0;
+    if (cap_per_core > (size_t)UINT32_MAX || cap_per_core > SIZE_MAX / sizeof(slime_mcr_record_t)) return 0;
+    if ((size_t)core_count > (SIZE_MAX - 63u) / sizeof(slime_mcr_core_t)) return 0;
+    memset(m, 0, sizeof(*m));
+    /* calloc guarantees only max_align_t; over-allocate to keep _Alignas(64) UB-free in ISO C11/MSVC. */
+    m->cores_raw = calloc((size_t)core_count * sizeof(slime_mcr_core_t) + 63u, 1u);
+    if (!m->cores_raw) return 0;
+    m->cores = (slime_mcr_core_t *)(((uintptr_t)m->cores_raw + 63u) & ~(uintptr_t)63u);
+    m->core_count = core_count;
+    atomic_init(&m->dropped_overflow, 0);
+    for (uint32_t i = 0; i < core_count; i++) {
+        m->cores[i].core_id = i;
+        m->cores[i].next_seq = 1u;
+        m->cores[i].cap = cap_per_core;
+        if (cap_per_core > 0u) {
+            m->cores[i].records = (slime_mcr_record_t *)calloc(cap_per_core, sizeof(slime_mcr_record_t));
+            if (!m->cores[i].records) { slime_mcr_destroy(m); return 0; }
+        }
+    }
+    return 1;
+}
+
+void slime_mcr_destroy(slime_mcr_t *m) {
+    if (!m) return;
+    if (m->cores) {
+        for (uint32_t i = 0; i < m->core_count; i++) free(m->cores[i].records);
+    }
+    free(m->cores_raw);
+    memset(m, 0, sizeof(*m));
+}
+
+void slime_mcr_record(slime_mcr_t *m, uint32_t core_id, uint64_t resource_seq, uint32_t task_id,
+    uint32_t resource_id, uint8_t kind, uint8_t outcome_tag, uint64_t outcome_data,
+    uint64_t msg_id, uint64_t value, int has_dep, uint32_t dep_core, uint64_t dep_seq,
+    uint32_t trusted_sym_id, uint64_t *out_core_seq) {
+    if (out_core_seq) *out_core_seq = 0u;
+    if (!m || !m->cores) return;
+    if (core_id >= m->core_count) { atomic_fetch_add_explicit(&m->dropped_overflow, 1u, memory_order_relaxed); return; }
+    slime_mcr_core_t *c = &m->cores[core_id];
+    if (c->len >= c->cap) { c->dropped++; return; }
+    uint64_t seq = c->next_seq++;
+    slime_mcr_record_t *r = &c->records[c->len++];
+    r->core_seq = seq; r->resource_seq = resource_seq; r->msg_id = msg_id;
+    r->value = value; r->outcome_data = outcome_data; r->dep_seq = has_dep ? dep_seq : 0u;
+    r->dep_core = has_dep ? dep_core : 0u; r->resource_id = resource_id; r->task_id = task_id;
+    r->meta = (trusted_sym_id & 0xffffu) | ((uint32_t)kind << 16)
+        | ((uint32_t)(outcome_tag & 0x7fu) << 24) | ((has_dep ? 1u : 0u) << 31);
+    if (out_core_seq) *out_core_seq = seq;
+}
+
+int slime_mcr_encode_raw(const slime_mcr_t *m, uint8_t **out_buf, size_t *out_len) {
+    if (!m || !m->cores || !out_buf || !out_len) return 0;
+    size_t total = 8u + 2u + 4u + 8u;
+    for (uint32_t i = 0; i < m->core_count; i++) {
+        size_t n = m->cores[i].len;
+        if (n > (SIZE_MAX - total - 16u) / 64u) return 0;
+        total += 16u + n * 64u;
+    }
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) return 0;
+    memcpy(buf, SLIME_MCR_RAW_MAGIC, 8);
+    uint8_t *p = buf + 8;
+    put_u16(&p, 1u);
+    put_u32(&p, m->core_count);
+    put_u64(&p, atomic_load_explicit(&m->dropped_overflow, memory_order_relaxed));
+    for (uint32_t i = 0; i < m->core_count; i++) {
+        const slime_mcr_core_t *c = &m->cores[i];
+        put_u32(&p, c->core_id);
+        put_u64(&p, c->dropped);
+        put_u32(&p, (uint32_t)c->len);
+        for (size_t j = 0; j < c->len; j++) {
+            const slime_mcr_record_t *r = &c->records[j];
+            put_u64(&p, r->core_seq); put_u64(&p, r->resource_seq); put_u64(&p, r->msg_id);
+            put_u64(&p, r->value); put_u64(&p, r->outcome_data); put_u64(&p, r->dep_seq);
+            put_u32(&p, r->dep_core); put_u32(&p, r->resource_id); put_u32(&p, r->task_id);
+            put_u32(&p, r->meta);
+        }
+    }
+    *out_buf = buf;
+    *out_len = total;
+    return 1;
+}

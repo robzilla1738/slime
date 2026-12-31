@@ -77,6 +77,7 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
     pool->fiber_stack_explicit = false;
     pool->hook = hook;
     pool->hook_ctx = hook_ctx;
+    st_mutex_init(&pool->mcr_ext_mu);
     st_mutex_init(&pool->mu);
     st_cond_init(&pool->cv);
     st_cond_init(&pool->join_cv);
@@ -127,6 +128,7 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
         st_cond_destroy(&pool->join_cv);
         st_cond_destroy(&pool->cv);
         st_mutex_destroy(&pool->mu);
+        st_mutex_destroy(&pool->mcr_ext_mu);
         free(pool);
         return NULL;
     }
@@ -258,7 +260,17 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
     st_cond_destroy(&pool->join_cv);
     st_cond_destroy(&pool->cv);
     st_mutex_destroy(&pool->mu);
+    st_mutex_destroy(&pool->mcr_ext_mu);
     free(pool);
+}
+
+bool slime_task_pool_set_mcr(slime_task_pool_t *pool, slime_mcr_fn fn, void *ctx) {
+    if (!pool) return false;
+    st_mutex_lock(&pool->mu);
+    bool ok = (pool->next_task_id == 0u && pool->next_sync_id == 0u);
+    if (ok) { pool->mcr_fn = fn; pool->mcr_ctx = ctx; }
+    st_mutex_unlock(&pool->mu);
+    return ok;
 }
 
 size_t slime_task_pool_parked_count(slime_task_pool_t *pool) {
@@ -549,6 +561,8 @@ static slime_task_id_t task_scope_spawn_internal(
         return 0;
     }
     slime_task_id_t id = e->id;
+    mcr_emit(pool, &pool->mcr_task_seq, &pool->mcr_task_lc, &pool->mcr_task_ls,
+        (uint32_t)id, 0u, 18u, 1u, 0u, 0u, 0u);
     scope->remaining++;
     atomic_fetch_add_explicit(&pool->ready_count, 1, memory_order_relaxed);
     qidx = pool->next_worker++ % pool->num_workers;
