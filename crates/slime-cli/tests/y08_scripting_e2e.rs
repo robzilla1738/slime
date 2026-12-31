@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use slime_lsp::json::{parse_json, JsonValue};
@@ -62,6 +63,7 @@ fn parse_stdout_json(out: &Output) -> JsonValue {
     })
 }
 
+#[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
