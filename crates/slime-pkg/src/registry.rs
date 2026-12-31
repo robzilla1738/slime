@@ -236,7 +236,7 @@ fn render_index(name: &str, entries: &[IndexEntry]) -> String {
     out
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -623,7 +623,18 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
                 let pk = entry
                     .ed25519_pubkey
                     .clone()
-                    .ok_or("owner entry missing public key")?;
+                    .ok_or("owner entry missing public key")?
+                    .to_ascii_lowercase();
+                decode_hex_exact::<32>(&pk)?;
+                let norm = normalized_name(&entry.name);
+                for existing in owners.keys() {
+                    if existing != &entry.name && normalized_name(existing) == norm {
+                        return Err(format!(
+                            "look-alike package names `{existing}` and `{}` in registry log",
+                            entry.name
+                        ));
+                    }
+                }
                 if owners.insert(entry.name.clone(), pk).is_some() {
                     return Err(format!(
                         "registry log claims owner twice for `{}`",
@@ -640,7 +651,8 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
                 let new_pk = entry
                     .ed25519_pubkey
                     .clone()
-                    .ok_or("owner change missing new public key")?;
+                    .ok_or("owner change missing new public key")?
+                    .to_ascii_lowercase();
                 let sig = entry
                     .ed25519_sig
                     .clone()
@@ -671,7 +683,8 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
                 let sha = entry
                     .sha256
                     .clone()
-                    .ok_or("release entry missing sha256")?;
+                    .ok_or("release entry missing sha256")?
+                    .to_ascii_lowercase();
                 let path = entry
                     .path
                     .clone()
@@ -679,7 +692,8 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
                 let pk = entry
                     .ed25519_pubkey
                     .clone()
-                    .ok_or("release entry missing public key")?;
+                    .ok_or("release entry missing public key")?
+                    .to_ascii_lowercase();
                 let sig = entry
                     .ed25519_sig
                     .clone()
@@ -728,12 +742,13 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
                 let pk = entry
                     .ed25519_pubkey
                     .clone()
-                    .ok_or("yank entry missing signer public key")?;
+                    .ok_or("yank entry missing signer public key")?
+                    .to_ascii_lowercase();
                 let sig = entry
                     .ed25519_sig
                     .clone()
                     .ok_or("yank entry missing signature")?;
-                let is_log_key = pk == marker_key;
+                let is_log_key = pk == marker_key.to_ascii_lowercase();
                 let is_owner = owners.get(&entry.name) == Some(&pk)
                     && !revoked.contains(&(entry.name.clone(), pk.clone()));
                 if !is_log_key && !is_owner {
@@ -764,7 +779,9 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
                 let pk = entry
                     .ed25519_pubkey
                     .clone()
-                    .ok_or("revoke entry missing public key")?;
+                    .ok_or("revoke entry missing public key")?
+                    .to_ascii_lowercase();
+                decode_hex_exact::<32>(&pk)?;
                 revoked.insert((entry.name.clone(), pk));
                 names.insert(entry.name.clone());
             }
@@ -969,6 +986,84 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
         entries,
         revoked,
         yanked,
+    })
+}
+
+/// Verified registry release metadata exposed to the local catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RegistryReleaseInfo {
+    pub(crate) version: String,
+    pub(crate) sha256: String,
+    pub(crate) native_inputs_sha256: Option<String>,
+    pub(crate) signer_pubkey: String,
+    pub(crate) log_seq: u64,
+    pub(crate) yanked: bool,
+    pub(crate) content_path: PathBuf,
+}
+
+/// Verified snapshot of a hardened local registry for catalog discovery.
+#[derive(Clone, Debug)]
+pub(crate) struct RegistryCatalogSnapshot {
+    pub(crate) seq: u64,
+    pub(crate) head_hash: String,
+    pub(crate) log_pubkey: String,
+    pub(crate) owners: BTreeMap<String, String>,
+    pub(crate) revoked: BTreeSet<(String, String)>,
+    pub(crate) yanked_count: usize,
+    pub(crate) release_count: usize,
+    pub(crate) releases: BTreeMap<String, Vec<RegistryReleaseInfo>>,
+}
+
+/// Verifies a hardened registry and extracts release, owner, yank, and revocation facts.
+pub(crate) fn inspect_registry_catalog(registry: &Path) -> Result<RegistryCatalogSnapshot, String> {
+    let verified = verify_log_internal(registry)?;
+    let mut releases: BTreeMap<String, Vec<RegistryReleaseInfo>> = BTreeMap::new();
+    let mut release_count = 0usize;
+    for entry in &verified.entries {
+        if entry.kind != "release" {
+            continue;
+        }
+        let Some(version) = &entry.version else { continue };
+        let Some(sha) = &entry.sha256 else { continue };
+        let sha_lower = sha.to_ascii_lowercase();
+        let signer = entry
+            .ed25519_pubkey
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let yanked = verified
+            .yanked
+            .contains(&(entry.name.clone(), version.clone()));
+        releases.entry(entry.name.clone()).or_default().push(RegistryReleaseInfo {
+            version: version.clone(),
+            sha256: sha_lower.clone(),
+            native_inputs_sha256: entry
+                .native_inputs_sha256
+                .as_deref()
+                .map(str::to_ascii_lowercase),
+            signer_pubkey: signer,
+            log_seq: entry.seq,
+            yanked,
+            content_path: registry.join("content/sha256").join(sha_lower),
+        });
+        release_count += 1;
+    }
+    for list in releases.values_mut() {
+        list.sort_by(|a, b| {
+            let av = a.version.parse::<semver::Version>().ok();
+            let bv = b.version.parse::<semver::Version>().ok();
+            av.cmp(&bv).then_with(|| a.version.cmp(&b.version))
+        });
+    }
+    Ok(RegistryCatalogSnapshot {
+        seq: verified.status.seq,
+        head_hash: verified.status.head_hash,
+        log_pubkey: verified.status.log_pubkey,
+        owners: verified.status.owners,
+        revoked: verified.revoked,
+        yanked_count: verified.yanked.len(),
+        release_count,
+        releases,
     })
 }
 

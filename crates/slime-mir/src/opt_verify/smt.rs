@@ -164,6 +164,34 @@ pub struct SymArena {
     intern: HashMap<SymExpr, SymId>,
 }
 
+fn cmp_definitely_false(op: BinOp, l: Interval, r: Interval) -> bool {
+    match op {
+        BinOp::Lt => l.lo >= r.hi,
+        BinOp::Le => l.lo > r.hi,
+        BinOp::Gt => l.hi <= r.lo,
+        BinOp::Ge => l.hi < r.lo,
+        BinOp::Eq => l.hi < r.lo || l.lo > r.hi,
+        BinOp::Ne => l.lo == l.hi && r.lo == r.hi && l.lo == r.lo,
+        _ => false,
+    }
+}
+
+fn flip_ordered_cmp(op: BinOp) -> Option<BinOp> {
+    match op {
+        BinOp::Lt => Some(BinOp::Ge),
+        BinOp::Le => Some(BinOp::Gt),
+        BinOp::Gt => Some(BinOp::Le),
+        BinOp::Ge => Some(BinOp::Lt),
+        BinOp::Eq => Some(BinOp::Ne),
+        BinOp::Ne => Some(BinOp::Eq),
+        _ => None,
+    }
+}
+
+fn is_int_ty_key(ty_key: &str) -> bool {
+    matches!(ty_key, "i32" | "u32" | "i64" | "u64")
+}
+
 impl SymArena {
     pub fn new() -> Self {
         Self::default()
@@ -609,6 +637,46 @@ impl SymArena {
                     Interval::for_type_key(ty_key),
                 ) {
                     return iv.lo > bounds.lo;
+                }
+                false
+            }
+            SymExpr::Bin { op, ty_key, lhs, rhs } if is_int_ty_key(ty_key) => {
+                if let (Some(li), Some(ri)) = (
+                    self.eval_interval(*lhs, &iv_env),
+                    self.eval_interval(*rhs, &iv_env),
+                ) {
+                    return cmp_definitely_false(*op, li, ri);
+                }
+                false
+            }
+            SymExpr::Un { op: UnOp::Not, operand, .. } => {
+                if let SymExpr::Bin { op, ty_key, lhs, rhs } = self.get(*operand) {
+                    if is_int_ty_key(ty_key) {
+                        if let Some(fop) = flip_ordered_cmp(*op) {
+                            if let (Some(li), Some(ri)) = (
+                                self.eval_interval(*lhs, &iv_env),
+                                self.eval_interval(*rhs, &iv_env),
+                            ) {
+                                if cmp_definitely_false(fop, li, ri) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut stack = vec![path];
+                let mut seen = BTreeSet::new();
+                while let Some(cur) = stack.pop() {
+                    if !seen.insert(cur) {
+                        continue;
+                    }
+                    if *operand == cur {
+                        return true;
+                    }
+                    if let SymExpr::Bin { op: BinOp::And, lhs, rhs, .. } = self.get(cur) {
+                        stack.push(*lhs);
+                        stack.push(*rhs);
+                    }
                 }
                 false
             }
