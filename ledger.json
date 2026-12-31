@@ -993,6 +993,14 @@
    "reviewer": "helium-spruce",
    "second": "helium-birch"
   },
+  "Q04": {
+   "at": "2026-12-31T22:20:57Z",
+   "author": "helium-z02",
+   "commit": "6e8113617e45e3270af52015fddf6691617b737a",
+   "evidence": "docs/v0.1.0/evidence/orders/Q04/README.md",
+   "open": "hardware: every device in the platform table",
+   "reviewer": "helium-cedar"
+  },
   "Q05": {
    "at": "2026-12-31T22:11:20Z",
    "author": "helium-k02",
@@ -1398,20 +1406,5 @@
    "second": "helium-birch"
   }
  },
- "review": {
-  "Q04": {
-   "agent": "helium-z02",
-   "branch": "v0.1.0/work/Q04-qualify-installations-and-devices",
-   "commit": "26ec0344b230683c4055207f9efb68a7a2abba30",
-   "evidence": "docs/v0.1.0/evidence/orders/Q04/README.md",
-   "returned": "Blind test test_review_cedar_q04_adversarial.py caught 3 fail-closed bugs in bench/v010/q04/receipts.py: (1) line 142 verify_receipt_bundle uses p.is_file() (follows symlinks) instead of rejecting symlinks/non-regular entries; (2) lines 154-166 never verify inventory_sha256 matches canonical_sha256(inventory.json) (tampered inventory.json passes silently); (3) lines 126-128 validate_receipt accepts whitespace-only emulator string for passed_in_emulator.",
-   "since": "2026-12-31T22:07:18Z",
-   "submitted": "2026-12-31T22:19:32Z",
-   "writes": [
-    "apps/plugin_editor_demo/native_bench/c_policy_host.c",
-    "bench/v010/q04",
-    "docs/v0.1.0/evidence/orders/Q04"
-   ]
-  }
- }
+ "review": {}
 }
