@@ -2,7 +2,7 @@
 //! for every differentiable MIR `BinOp`, `UnOp`, `CastKind`, and math `MirIntrinsic`.
 
 use crate::ir::{
-    AggregateKind, BinOp, CastKind, ConstValue, Function, MirIntrinsic, Operand, Place, Rvalue,
+    AggregateKind, BinOp, CastKind, ConstValue, Function, MirIntrinsic, Operand, Place, Projection, Rvalue,
     Statement, Terminator, UnOp,
 };
 use crate::span::Span;
@@ -513,6 +513,34 @@ pub fn emit_forward_binop(
     Some(Operand::copy_local(res))
 }
 
+fn sqrt_derivative(ctx: &mut EmitCtx<'_>, ty: &Type, seed: Operand, result: Operand) -> LocalId {
+    let d = ctx.ensure_local(seed, ty);
+    // The saved result in an iteration frame is a direct struct field.
+    // No writes intervene before its single use. Materialize other
+    // projections eagerly so the zero branch cannot mask an index trap.
+    let y = match &result {
+        Operand::Copy(p)
+            if matches!(p.projections.as_slice(), [Projection::Field(_)])
+                && matches!(ctx.func.locals[p.local.index()].ty, Type::Struct(_)) => result,
+        _ => Operand::copy_local(ctx.ensure_local(result, ty)),
+    };
+    let zero = ctx.binop(BinOp::Eq, Type::Bool, Operand::copy_local(d), fzero(ty));
+    let dst = ctx.func.add_local("__ad_sel", ty.clone(), true, ctx.span);
+    ctx.branch_if(
+        Operand::copy_local(zero),
+        |c| c.assign(Place::local(dst), Rvalue::Use(fzero(ty))),
+        |c| {
+            let two_y = c.binop(BinOp::FMul, ty.clone(), fconst(ty, 2.0), y);
+            c.assign(Place::local(dst), Rvalue::BinaryOp {
+                op: BinOp::FDiv,
+                lhs: Operand::copy_local(d),
+                rhs: Operand::copy_local(two_y),
+            });
+        },
+    );
+    dst
+}
+
 /// Emits the forward-mode tangent for `UnOp(x) = primal_out`.
 pub fn emit_forward_unop(
     ctx: &mut EmitCtx<'_>,
@@ -552,20 +580,7 @@ pub fn emit_forward_unop(
             let sec2 = ctx.binop(BinOp::FAdd, out_ty.clone(), fconst(out_ty, 1.0), Operand::copy_local(y2));
             ctx.binop(BinOp::FMul, out_ty.clone(), Operand::copy_local(sec2), d)
         }
-        UnOp::FSqrt => {
-            let dl = ctx.ensure_local(d, out_ty);
-            let yl = ctx.ensure_local(primal_out, out_ty);
-            let d_zero = ctx.binop(BinOp::Eq, Type::Bool, Operand::copy_local(dl), fzero(out_ty));
-            ctx.select_val(
-                Operand::copy_local(d_zero),
-                out_ty.clone(),
-                |_| fzero(out_ty),
-                |c| {
-                    let two_y = c.binop(BinOp::FMul, out_ty.clone(), fconst(out_ty, 2.0), Operand::copy_local(yl));
-                    Operand::copy_local(c.binop(BinOp::FDiv, out_ty.clone(), Operand::copy_local(dl), Operand::copy_local(two_y)))
-                },
-            )
-        }
+        UnOp::FSqrt => sqrt_derivative(ctx, out_ty, d, primal_out),
         UnOp::FAbs => {
             let xl = ctx.ensure_local(x, out_ty);
             let dl = ctx.ensure_local(d, out_ty);
