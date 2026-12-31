@@ -109,7 +109,7 @@ pub(crate) fn emit_function(
         ""
     };
     let annotation = match &mut debug {
-        Some(info) => info.begin_function(f)?,
+        Some(info) => info.begin_function(m, f)?,
         None => String::new(),
     };
     let default_small = !is_exported
@@ -212,7 +212,7 @@ pub(crate) fn emit_function(
             let _ = writeln!(em.out, "  %l{} = alloca {}, align {}", l.id.0, lty, al.max(1));
         }
     }
-    if let Some(info) = &mut debug { info.declare_locals(f, &mut em.out); }
+    if let Some(info) = &mut debug { info.declare_locals(m, f, &em.view_shapes, &mut em.out); }
     let mut params = abi::Parameters::new(m, options, &f.ret_ty);
     for (i, local) in f.param_locals().iter().enumerate() {
         let lty = llvm_type(m, &local.ty);
