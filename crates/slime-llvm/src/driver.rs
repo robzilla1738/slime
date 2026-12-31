@@ -115,7 +115,7 @@ fn compile_cr_math_objects_with_cc(
 /// plus their own stack use. A module with no guards returns `None`.
 pub fn windows_stack_reserve(llvm_ir: &str) -> Option<u64> {
     let (_, largest) = ir_scan::guarded_ir_frames(llvm_ir);
-    if largest == 0 && !llvm_ir.contains("%__slime_saved_depth =") {
+    if largest == 0 && !ir_scan::has_depth_guard(llvm_ir) {
         return None;
     }
     // The native stack includes runtime headroom above the 6 MiB limit.
