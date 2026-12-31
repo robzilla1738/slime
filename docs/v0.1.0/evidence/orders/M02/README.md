@@ -1,5 +1,72 @@
 # M02 · Gradients of any function
 
+## M02 cost update through #416
+
+**M02 remains open.** All 50 programs still agree with the correctness oracle on VM, JIT and native O3. **43 of 50** now satisfy the 3× whole-call VM step target. All primal counts are unchanged. The table shows all three changes from [#407](#m02-cost-update-through-407).
+
+| Case | Primal | Reverse #407 | Reverse #412 | Reverse #416 | Latest ratio | 3× |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `ag05_borrow_loop_cp` | 41 | 469 | 109 | 109 | 2.659× | Pass |
+| `lp02_proj15_cp512` | 329 | 2,070 | 2,070 | 1,906 | 5.793× | Miss |
+| `lp03_proj30_cp1024` | 644 | 3,891 | 3,891 | 3,552 | 5.516× | Miss |
+
+The remaining five misses are `u11_abs` (2→7), `u12_asin` and `u13_acos` (2→8 each), `b05_pow` (2→11) and `b06_atan2` (2→14), now the largest ratio at 7.000×.
+
+- #412 (`12c78fcb`) resolves plain local references only inside the block where the borrow was created. The f32 control from `883be372` improved from 543 to 128 reverse steps against 48 primal. Independent `8b43b593` passed 42 seeded combinations, including an intervening write. This extra workload takes 112 steps for 36 primal (3.111×) with 763 bytes charged. It remains over target outside the 50-program matrix.
+- #416 (`b96406f5`) computes checkpoint indices from uniform stride after compaction, keeps slot zero pinned and computes the lower window bound once on reverse entry. It preserves the checked arithmetic, replay arrays and memory limits. The generated loop bodies stay shared. Independent `1950dbb3` covered 80 f32 seeded derivatives with one to five checkpoint slots and runtime limits from −1 to 65.
+
+The separate 73-trip series compared with `6090999c` exercises zero trips and boundaries around the checkpoint capacity and replay window.
+
+| Checkpoint slots | Window | Reverse steps before | Reverse steps after | MIR blocks before | MIR blocks after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 63,763 | 62,679 | 60 | 54 |
+| 3 | 7 | 8,781 | 7,825 | 66 | 60 |
+| 4 | 9 | 7,921 | 7,033 | 66 | 60 |
+
+### Elapsed ratios through #416
+
+The #412 combined tree `f0bf6f3143aa5c10679b80ef3134d2d39db1554d` passed 53 debug checks across 25 suites. Tree `f7cebd28a48e2f04088d83229e00281a9fc941d1` through #416 passed 56 debug checks across 26 suites and 31 release checks across 11 suites. Both passed strict focused Clippy. These shared-machine measurements include five warm repetitions and use the same workloads as #407. All three VM projectile medians exceeded 3×. The JIT median met the limit but its worst run exceeded 3×.
+
+| Workload | Debug | Release first | Warm release median | Warm release worst |
+| --- | ---: | ---: | ---: | ---: |
+| VM polynomial, degree 6 | 2.83× | 2.98× | 2.47× | 2.61× |
+| VM projectile 50 | 2.93× | 3.31× | 3.08× | 3.35× |
+| VM projectile 100 | 3.31× | 3.32× | 3.12× | 3.28× |
+| Backend projectile 100, VM | 2.78× | 3.07× | 3.12× | 3.25× |
+| Backend projectile 100, JIT | 1.83× | 2.29× | 2.27× | 3.11× |
+| Backend projectile 100, native O3 | 2.556× | 2.141× | 2.180× | 2.445× |
+
+### Reproduction through #416
+
+Use the same host and pinned toolchain. Start in the repository root. Run the [50-case step probe](#reproduction) after the debug build. To check #412 separately, omit the last merge and the `m02_checkpoint_lookup` test in the debug commands.
+
+```sh
+git worktree add --detach ../m02-verify-replay d917908b
+cd ../m02-verify-replay
+for revision in 8ba261ab 2d6413b3 e1b54115 c0dcfb13 c0644575 da23c883 e5b6110b 960a40f7 1c472957 9da574d7 72874ac2 7a2cf088 ab7031fc 53acdff9 96d50479 ce142de2 452a6944 12c78fcb b96406f5
+do
+  git merge --no-edit "$revision" || exit 1
+done
+git rev-parse 'HEAD^{tree}'
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=2
+cargo clippy --locked --offline -p slime-mir -p slime-vm -p slime-lower --lib --test m02_checkpoint_lookup --test m02_borrow_schedule --test m02_checkpoint_schedule --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_math --test m02_scalar_fields --test m02_constant_extrema --test m02_scalar_paths --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --no-deps -- -D warnings
+cargo test --locked --offline -p slime-lower -p slime-mir -p slime-vm --test c7_review_m02_tape --test c7_review_m02_cost --test c7_m02_budget --test c7_m02_triangular --test m02_saved_tape --test m02_counted_tape --test m02_checkpoint_lookup --test m02_borrow_schedule --test m02_checkpoint_schedule --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_math --test m02_scalar_fields --test m02_scalar_paths --test m02_constant_extrema --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --test m02_autodiff --test m02_review_adversarial --test m02_fifty_backend_parity --test m02_ad_alias_and_adj --no-fail-fast -- --test-threads=1 --nocapture
+cargo test --release --locked --offline -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff --test m02_checkpoint_lookup --test m02_borrow_schedule --test m02_checkpoint_schedule --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_fields --test m02_static_series --test c7_review_mixed_tape --test m02_review_adversarial -- --nocapture --test-threads=1
+for run in 1 2 3 4 5
+do
+  cargo test --release --locked --offline -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff -- --nocapture --test-threads=1 fifty_programs_match_richardson_fd reverse_pass_cost_ratio_report_and_budget
+done
+```
+
+Run the independent controls starting from the repository root.
+
+```sh
+git worktree add --detach ../m02-review-reference 8b43b593
+git worktree add --detach ../m02-review-window 1950dbb3
+(cd ../m02-review-reference && cargo test --locked --offline -p slime-vm --test c7_review_repeated_references -- --test-threads=1 --nocapture)
+(cd ../m02-review-window && cargo test --locked --offline -p slime-vm --test c7_review_window_boundaries -- --test-threads=1 --nocapture)
+```
+
 ## M02 cost update through #407
 
 **M02 remains open.** The combined tree passes all 50 correctness cases on VM, JIT and native O3. **42 of 50** now meet the whole-call 3× VM step limit. No primal count changed. The table lists every changed reverse count since #401.
