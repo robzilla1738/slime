@@ -1,0 +1,622 @@
+//! Compile-time shape-checked static arrays/matrices and runtime shape-, stride-,
+//! bounds-, broadcast-, and alias-checked dynamic tensor views (rank 1..=4).
+
+use super.error.{TensorError, tensor_err, checked_add_usize, checked_mul_usize}
+
+/// Compile-time length-checked vector (`N >= 1`).
+@copy
+pub struct StaticVec<const N: usize> {
+    pub vals: [f64; N],
+}
+
+impl<const N: usize> StaticVec<N> {
+    @no_alloc
+    pub fn from_array(vals: [f64; N]) -> StaticVec<N> {
+        StaticVec { vals: vals }
+    }
+
+    @no_alloc
+    pub fn zeros() -> StaticVec<N> {
+        StaticVec { vals: [0.0f64; N] }
+    }
+
+    @no_alloc
+    pub fn add(self, other: StaticVec<N>) -> StaticVec<N> {
+        let mut out = [0.0f64; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.vals[i] + other.vals[i]
+            i += 1usize
+        }
+        StaticVec { vals: out }
+    }
+
+    @no_alloc
+    pub fn dot(self, other: StaticVec<N>) -> f64 {
+        // Neumaier compensated dot product for strict numerical stability.
+        let mut sum = 0.0f64
+        let mut c = 0.0f64
+        let mut i = 0usize
+        while i < N {
+            let x = self.vals[i] * other.vals[i]
+            let t = sum + x
+            if abs(sum) >= abs(x) {
+                c = c + ((sum - t) + x)
+            } else {
+                c = c + ((x - t) + sum)
+            }
+            sum = t
+            i += 1usize
+        }
+        sum + c
+    }
+}
+
+/// Compile-time row/column-checked row-major matrix (`R x C`).
+@copy
+pub struct StaticMat<const R: usize, const C: usize> {
+    pub rows: [[f64; C]; R],
+}
+
+impl<const R: usize, const C: usize> StaticMat<R, C> {
+    @no_alloc
+    pub fn from_rows(rows: [[f64; C]; R]) -> StaticMat<R, C> {
+        StaticMat { rows: rows }
+    }
+
+    @no_alloc
+    pub fn zeros() -> StaticMat<R, C> {
+        StaticMat { rows: [[0.0f64; C]; R] }
+    }
+
+    @no_alloc
+    pub fn get(self, r: usize, c: usize) -> f64 {
+        self.rows[r][c]
+    }
+
+    @no_alloc
+    pub fn transpose(self) -> StaticMat<C, R> {
+        let mut out = [[0.0f64; R]; C]
+        let mut r = 0usize
+        while r < R {
+            let mut c = 0usize
+            while c < C {
+                out[c][r] = self.rows[r][c]
+                c += 1usize
+            }
+            r += 1usize
+        }
+        StaticMat { rows: out }
+    }
+
+    @no_alloc
+    pub fn matvec(self, x: StaticVec<C>) -> StaticVec<R> {
+        let mut out = [0.0f64; R]
+        let mut r = 0usize
+        while r < R {
+            let mut sum = 0.0f64
+            let mut comp = 0.0f64
+            let mut c = 0usize
+            while c < C {
+                let p = self.rows[r][c] * x.vals[c]
+                let t = sum + p
+                if abs(sum) >= abs(p) {
+                    comp = comp + ((sum - t) + p)
+                } else {
+                    comp = comp + ((p - t) + sum)
+                }
+                sum = t
+                c += 1usize
+            }
+            out[r] = sum + comp
+            r += 1usize
+        }
+        StaticVec { vals: out }
+    }
+}
+
+/// Compile-time dimension-checked matrix multiplication (`(M x K) * (K x N) -> (M x N)`).
+@no_alloc
+pub fn static_matmul<const M: usize, const K: usize, const N: usize>(
+    a: StaticMat<M, K>,
+    b: StaticMat<K, N>,
+) -> StaticMat<M, N> {
+    let mut out = [[0.0f64; N]; M]
+    let mut m = 0usize
+    while m < M {
+        let mut n = 0usize
+        while n < N {
+            let mut sum = 0.0f64
+            let mut comp = 0.0f64
+            let mut k = 0usize
+            while k < K {
+                let p = a.rows[m][k] * b.rows[k][n]
+                let t = sum + p
+                if abs(sum) >= abs(p) {
+                    comp = comp + ((sum - t) + p)
+                } else {
+                    comp = comp + ((p - t) + sum)
+                }
+                sum = t
+                k += 1usize
+            }
+            out[m][n] = sum + comp
+            n += 1usize
+        }
+        m += 1usize
+    }
+    StaticMat { rows: out }
+}
+
+/// Checked rank-1..=4 layout with non-negative strides, offset, and backing capacity.
+@copy
+pub struct TensorLayout {
+    pub rank: usize,
+    pub dims: [usize; 4],
+    pub strides: [usize; 4],
+    pub offset: usize,
+    pub storage_len: usize,
+}
+
+impl TensorLayout {
+    @no_alloc
+    pub fn validate(self) -> Result<TensorLayout, TensorError> {
+        if self.rank == 0usize || self.rank > 4usize {
+            return Err(tensor_err(.InvalidRank, self.rank, 1u32))
+        }
+        let mut max_off = self.offset
+        let mut d = 0usize
+        while d < self.rank {
+            if self.dims[d] == 0usize {
+                return Err(tensor_err(.EmptyDimension, d, 2u32))
+            }
+            let span = checked_mul_usize(self.dims[d] - 1usize, self.strides[d], d)?
+            max_off = checked_add_usize(max_off, span, d)?
+            d += 1usize
+        }
+        if max_off >= self.storage_len {
+            return Err(tensor_err(.OutOfBounds, max_off, 3u32))
+        }
+        Ok(self)
+    }
+
+    @no_alloc
+    pub fn contiguous_1d(d0: usize) -> Result<TensorLayout, TensorError> {
+        if d0 == 0usize {
+            return Err(tensor_err(.EmptyDimension, 0usize, 10u32))
+        }
+        TensorLayout {
+            rank: 1usize,
+            dims: [d0, 1usize, 1usize, 1usize],
+            strides: [1usize, 0usize, 0usize, 0usize],
+            offset: 0usize,
+            storage_len: d0,
+        }.validate()
+    }
+
+    @no_alloc
+    pub fn contiguous_2d(d0: usize, d1: usize) -> Result<TensorLayout, TensorError> {
+        if d0 == 0usize || d1 == 0usize {
+            return Err(tensor_err(.EmptyDimension, 0usize, 11u32))
+        }
+        let total = checked_mul_usize(d0, d1, 1usize)?
+        TensorLayout {
+            rank: 2usize,
+            dims: [d0, d1, 1usize, 1usize],
+            strides: [d1, 1usize, 0usize, 0usize],
+            offset: 0usize,
+            storage_len: total,
+        }.validate()
+    }
+
+    @no_alloc
+    pub fn contiguous_3d(d0: usize, d1: usize, d2: usize) -> Result<TensorLayout, TensorError> {
+        if d0 == 0usize || d1 == 0usize || d2 == 0usize {
+            return Err(tensor_err(.EmptyDimension, 0usize, 12u32))
+        }
+        let s1 = d2
+        let s0 = checked_mul_usize(d1, d2, 1usize)?
+        let total = checked_mul_usize(d0, s0, 2usize)?
+        TensorLayout {
+            rank: 3usize,
+            dims: [d0, d1, d2, 1usize],
+            strides: [s0, s1, 1usize, 0usize],
+            offset: 0usize,
+            storage_len: total,
+        }.validate()
+    }
+
+    @no_alloc
+    pub fn contiguous_4d(d0: usize, d1: usize, d2: usize, d3: usize) -> Result<TensorLayout, TensorError> {
+        if d0 == 0usize || d1 == 0usize || d2 == 0usize || d3 == 0usize {
+            return Err(tensor_err(.EmptyDimension, 0usize, 13u32))
+        }
+        let s2 = d3
+        let s1 = checked_mul_usize(d2, d3, 1usize)?
+        let s0 = checked_mul_usize(d1, s1, 2usize)?
+        let total = checked_mul_usize(d0, s0, 3usize)?
+        TensorLayout {
+            rank: 4usize,
+            dims: [d0, d1, d2, d3],
+            strides: [s0, s1, s2, 1usize],
+            offset: 0usize,
+            storage_len: total,
+        }.validate()
+    }
+
+    @no_alloc
+    pub fn numel(self) -> Result<usize, TensorError> {
+        let mut prod = 1usize
+        let mut d = 0usize
+        while d < self.rank {
+            prod = checked_mul_usize(prod, self.dims[d], d)?
+            d += 1usize
+        }
+        Ok(prod)
+    }
+
+    @no_alloc
+    pub fn is_contiguous(self) -> bool {
+        let mut expected = 1usize
+        let mut d = self.rank
+        while d > 0usize {
+            d -= 1usize
+            if self.dims[d] > 1usize && self.strides[d] != expected {
+                return false
+            }
+            expected = expected * self.dims[d]
+        }
+        true
+    }
+
+    @no_alloc
+    pub fn same_shape(self, other: TensorLayout) -> bool {
+        if self.rank != other.rank {
+            return false
+        }
+        let mut d = 0usize
+        while d < self.rank {
+            if self.dims[d] != other.dims[d] {
+                return false
+            }
+            d += 1usize
+        }
+        true
+    }
+
+    @no_alloc
+    pub fn max_offset(self) -> Result<usize, TensorError> {
+        let mut off = self.offset
+        let mut d = 0usize
+        while d < self.rank {
+            let span = checked_mul_usize(self.dims[d] - 1usize, self.strides[d], d)?
+            off = checked_add_usize(off, span, d)?
+            d += 1usize
+        }
+        Ok(off)
+    }
+
+    /// Conservative storage-interval overlap check (rejects overlapping writes).
+    @no_alloc
+    pub fn may_alias(self, other: TensorLayout) -> Result<bool, TensorError> {
+        let a_hi = self.max_offset()?
+        let b_hi = other.max_offset()?
+        Ok(!(a_hi < other.offset || b_hi < self.offset))
+    }
+
+    @no_alloc
+    pub fn offset_1d(self, i0: usize) -> Result<usize, TensorError> {
+        if self.rank != 1usize {
+            return Err(tensor_err(.RankMismatch, self.rank, 20u32))
+        }
+        if i0 >= self.dims[0usize] {
+            return Err(tensor_err(.OutOfBounds, i0, 21u32))
+        }
+        let step = checked_mul_usize(i0, self.strides[0usize], 0usize)?
+        checked_add_usize(self.offset, step, 0usize)
+    }
+
+    @no_alloc
+    pub fn offset_2d(self, i0: usize, i1: usize) -> Result<usize, TensorError> {
+        if self.rank != 2usize {
+            return Err(tensor_err(.RankMismatch, self.rank, 22u32))
+        }
+        if i0 >= self.dims[0usize] || i1 >= self.dims[1usize] {
+            return Err(tensor_err(.OutOfBounds, i0, 23u32))
+        }
+        let s0 = checked_mul_usize(i0, self.strides[0usize], 0usize)?
+        let s1 = checked_mul_usize(i1, self.strides[1usize], 1usize)?
+        let p = checked_add_usize(self.offset, s0, 0usize)?
+        checked_add_usize(p, s1, 1usize)
+    }
+
+    @no_alloc
+    pub fn offset_3d(self, i0: usize, i1: usize, i2: usize) -> Result<usize, TensorError> {
+        if self.rank != 3usize {
+            return Err(tensor_err(.RankMismatch, self.rank, 24u32))
+        }
+        if i0 >= self.dims[0usize] || i1 >= self.dims[1usize] || i2 >= self.dims[2usize] {
+            return Err(tensor_err(.OutOfBounds, i0, 25u32))
+        }
+        let s0 = checked_mul_usize(i0, self.strides[0usize], 0usize)?
+        let s1 = checked_mul_usize(i1, self.strides[1usize], 1usize)?
+        let s2 = checked_mul_usize(i2, self.strides[2usize], 2usize)?
+        let p0 = checked_add_usize(self.offset, s0, 0usize)?
+        let p1 = checked_add_usize(p0, s1, 1usize)?
+        checked_add_usize(p1, s2, 2usize)
+    }
+
+    @no_alloc
+    pub fn offset_4d(self, i0: usize, i1: usize, i2: usize, i3: usize) -> Result<usize, TensorError> {
+        if self.rank != 4usize {
+            return Err(tensor_err(.RankMismatch, self.rank, 26u32))
+        }
+        if i0 >= self.dims[0usize] || i1 >= self.dims[1usize] || i2 >= self.dims[2usize] || i3 >= self.dims[3usize] {
+            return Err(tensor_err(.OutOfBounds, i0, 27u32))
+        }
+        let s0 = checked_mul_usize(i0, self.strides[0usize], 0usize)?
+        let s1 = checked_mul_usize(i1, self.strides[1usize], 1usize)?
+        let s2 = checked_mul_usize(i2, self.strides[2usize], 2usize)?
+        let s3 = checked_mul_usize(i3, self.strides[3usize], 3usize)?
+        let p0 = checked_add_usize(self.offset, s0, 0usize)?
+        let p1 = checked_add_usize(p0, s1, 1usize)?
+        let p2 = checked_add_usize(p1, s2, 2usize)?
+        checked_add_usize(p2, s3, 3usize)
+    }
+
+    @no_alloc
+    pub fn transpose_last2(self) -> Result<TensorLayout, TensorError> {
+        if self.rank < 2usize {
+            return Err(tensor_err(.RankMismatch, self.rank, 30u32))
+        }
+        let a = self.rank - 2usize
+        let b = self.rank - 1usize
+        let mut dims = self.dims
+        let mut strides = self.strides
+        let td = dims[a]
+        dims[a] = dims[b]
+        dims[b] = td
+        let ts = strides[a]
+        strides[a] = strides[b]
+        strides[b] = ts
+        TensorLayout {
+            rank: self.rank,
+            dims: dims,
+            strides: strides,
+            offset: self.offset,
+            storage_len: self.storage_len,
+        }.validate()
+    }
+
+    @no_alloc
+    pub fn slice_axis(self, axis: usize, start: usize, len: usize, step: usize) -> Result<TensorLayout, TensorError> {
+        if axis >= self.rank {
+            return Err(tensor_err(.RankMismatch, axis, 31u32))
+        }
+        if len == 0usize || step == 0usize {
+            return Err(tensor_err(.EmptyDimension, axis, 32u32))
+        }
+        if start >= self.dims[axis] {
+            return Err(tensor_err(.OutOfBounds, start, 33u32))
+        }
+        let span = checked_mul_usize(len - 1usize, step, axis)?
+        let last = checked_add_usize(start, span, axis)?
+        if last >= self.dims[axis] {
+            return Err(tensor_err(.OutOfBounds, last, 34u32))
+        }
+        let off_add = checked_mul_usize(start, self.strides[axis], axis)?
+        let new_off = checked_add_usize(self.offset, off_add, axis)?
+        let new_stride = checked_mul_usize(self.strides[axis], step, axis)?
+        let mut dims = self.dims
+        let mut strides = self.strides
+        dims[axis] = len
+        strides[axis] = new_stride
+        TensorLayout {
+            rank: self.rank,
+            dims: dims,
+            strides: strides,
+            offset: new_off,
+            storage_len: self.storage_len,
+        }.validate()
+    }
+
+    @no_alloc
+    pub fn broadcast_to(self, target_rank: usize, target_dims: [usize; 4]) -> Result<TensorLayout, TensorError> {
+        if target_rank == 0usize || target_rank > 4usize || target_rank < self.rank {
+            return Err(tensor_err(.RankMismatch, target_rank, 35u32))
+        }
+        let pad = target_rank - self.rank
+        let mut out_dims = [1usize, 1usize, 1usize, 1usize]
+        let mut out_strides = [0usize, 0usize, 0usize, 0usize]
+        let mut i = 0usize
+        while i < target_rank {
+            let td = target_dims[i]
+            if td == 0usize {
+                return Err(tensor_err(.EmptyDimension, i, 36u32))
+            }
+            out_dims[i] = td
+            if i >= pad {
+                let sd = self.dims[i - pad]
+                let ss = self.strides[i - pad]
+                if sd == td {
+                    out_strides[i] = ss
+                } else if sd == 1usize {
+                    out_strides[i] = 0usize
+                } else {
+                    return Err(tensor_err(.ShapeMismatch, i, 37u32))
+                }
+            } else {
+                out_strides[i] = 0usize
+            }
+            i += 1usize
+        }
+        TensorLayout {
+            rank: target_rank,
+            dims: out_dims,
+            strides: out_strides,
+            offset: self.offset,
+            storage_len: self.storage_len,
+        }.validate()
+    }
+}
+
+pub struct TensorF32 {
+    pub layout: TensorLayout,
+    pub data: Vec<f32>,
+}
+
+impl TensorF32 {
+    pub fn from_vec(layout: TensorLayout, take data: Vec<f32>) -> Result<TensorF32, TensorError> {
+        let mut checked = layout
+        if checked.storage_len != data.len() {
+            return Err(tensor_err(.StrideMismatch, data.len(), 40u32))
+        }
+        checked = checked.validate()?
+        Ok(TensorF32 { layout: checked, data: data })
+    }
+
+    pub fn zeros_1d(d0: usize) -> Result<TensorF32, TensorError> {
+        let layout = TensorLayout.contiguous_1d(d0)?
+        let mut data = Vec.with_capacity(d0)
+        let mut i = 0usize
+        while i < d0 {
+            data.push(0.0f32)
+            i += 1usize
+        }
+        Ok(TensorF32 { layout: layout, data: data })
+    }
+
+    pub fn zeros_2d(d0: usize, d1: usize) -> Result<TensorF32, TensorError> {
+        let layout = TensorLayout.contiguous_2d(d0, d1)?
+        let n = layout.numel()?
+        let mut data = Vec.with_capacity(n)
+        let mut i = 0usize
+        while i < n {
+            data.push(0.0f32)
+            i += 1usize
+        }
+        Ok(TensorF32 { layout: layout, data: data })
+    }
+
+    pub fn zeros_3d(d0: usize, d1: usize, d2: usize) -> Result<TensorF32, TensorError> {
+        let layout = TensorLayout.contiguous_3d(d0, d1, d2)?
+        let n = layout.numel()?
+        let mut data = Vec.with_capacity(n)
+        let mut i = 0usize
+        while i < n {
+            data.push(0.0f32)
+            i += 1usize
+        }
+        Ok(TensorF32 { layout: layout, data: data })
+    }
+
+    pub fn zeros_4d(d0: usize, d1: usize, d2: usize, d3: usize) -> Result<TensorF32, TensorError> {
+        let layout = TensorLayout.contiguous_4d(d0, d1, d2, d3)?
+        let n = layout.numel()?
+        let mut data = Vec.with_capacity(n)
+        let mut i = 0usize
+        while i < n {
+            data.push(0.0f32)
+            i += 1usize
+        }
+        Ok(TensorF32 { layout: layout, data: data })
+    }
+
+    @no_alloc
+    pub fn get_1d(self, i0: usize) -> Result<f32, TensorError> {
+        let off = self.layout.offset_1d(i0)?
+        Ok(self.data[off])
+    }
+
+    @no_alloc
+    pub fn get_2d(self, i0: usize, i1: usize) -> Result<f32, TensorError> {
+        let off = self.layout.offset_2d(i0, i1)?
+        Ok(self.data[off])
+    }
+
+    @no_alloc
+    pub fn get_3d(self, i0: usize, i1: usize, i2: usize) -> Result<f32, TensorError> {
+        let off = self.layout.offset_3d(i0, i1, i2)?
+        Ok(self.data[off])
+    }
+
+    @no_alloc
+    pub fn get_4d(self, i0: usize, i1: usize, i2: usize, i3: usize) -> Result<f32, TensorError> {
+        let off = self.layout.offset_4d(i0, i1, i2, i3)?
+        Ok(self.data[off])
+    }
+
+    @no_alloc
+    pub fn set_2d(mut self, i0: usize, i1: usize, v: f32) -> Result<(), TensorError> {
+        let off = self.layout.offset_2d(i0, i1)?
+        self.data[off] = v
+        Ok(())
+    }
+
+    @no_alloc
+    pub fn transpose_last2(self) -> Result<TensorLayout, TensorError> {
+        self.layout.transpose_last2()
+    }
+}
+
+pub struct TensorF64 {
+    pub layout: TensorLayout,
+    pub data: Vec<f64>,
+}
+
+impl TensorF64 {
+    pub fn from_vec(layout: TensorLayout, take data: Vec<f64>) -> Result<TensorF64, TensorError> {
+        if layout.storage_len != data.len() {
+            return Err(tensor_err(.StrideMismatch, data.len(), 41u32))
+        }
+        let checked = layout.validate()?
+        Ok(TensorF64 { layout: checked, data: data })
+    }
+
+    pub fn zeros_1d(d0: usize) -> Result<TensorF64, TensorError> {
+        let layout = TensorLayout.contiguous_1d(d0)?
+        let mut data = Vec.with_capacity(d0)
+        let mut i = 0usize
+        while i < d0 {
+            data.push(0.0f64)
+            i += 1usize
+        }
+        Ok(TensorF64 { layout: layout, data: data })
+    }
+
+    pub fn zeros_2d(d0: usize, d1: usize) -> Result<TensorF64, TensorError> {
+        let layout = TensorLayout.contiguous_2d(d0, d1)?
+        let n = layout.numel()?
+        let mut data = Vec.with_capacity(n)
+        let mut i = 0usize
+        while i < n {
+            data.push(0.0f64)
+            i += 1usize
+        }
+        Ok(TensorF64 { layout: layout, data: data })
+    }
+
+    @no_alloc
+    pub fn get_1d(self, i0: usize) -> Result<f64, TensorError> {
+        let off = self.layout.offset_1d(i0)?
+        Ok(self.data[off])
+    }
+
+    @no_alloc
+    pub fn get_2d(self, i0: usize, i1: usize) -> Result<f64, TensorError> {
+        let off = self.layout.offset_2d(i0, i1)?
+        Ok(self.data[off])
+    }
+
+    @no_alloc
+    pub fn get_3d(self, i0: usize, i1: usize, i2: usize) -> Result<f64, TensorError> {
+        let off = self.layout.offset_3d(i0, i1, i2)?
+        Ok(self.data[off])
+    }
+
+    @no_alloc
+    pub fn get_4d(self, i0: usize, i1: usize, i2: usize, i3: usize) -> Result<f64, TensorError> {
+        let off = self.layout.offset_4d(i0, i1, i2, i3)?
+        Ok(self.data[off])
+    }
+}

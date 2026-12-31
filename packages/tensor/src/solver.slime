@@ -1,0 +1,269 @@
+//! Dense and sparse linear solvers: triangular, LU with partial pivoting,
+//! Cholesky (SPD), and Conjugate Gradient (CSR).
+
+use super.error.{TensorError, tensor_err}
+use super.layout.TensorF64
+use super.ops.{dot_f64, l2_norm_f64}
+use super.sparse.CsrF64
+
+pub fn solve_tri_lower_f64(l: TensorF64, b: [f64]) -> Result<Vec<f64>, TensorError> {
+    let n = l.layout.dims[0usize]
+    if l.layout.rank != 2usize || l.layout.dims[1usize] != n || b.len() != n {
+        return Err(tensor_err(.ShapeMismatch, n, 1u32))
+    }
+    let mut x = Vec.with_capacity(n)
+    let mut i = 0usize
+    while i < n {
+        let diag = l.get_2d(i, i)?
+        if abs(diag) <= 1.0e-15f64 {
+            return Err(tensor_err(.SingularMatrix, i, 2u32))
+        }
+        let mut sum = b[i]
+        let mut comp = 0.0f64
+        let mut j = 0usize
+        while j < i {
+            let p = -(l.get_2d(i, j)? * x[j])
+            let t = sum + p
+            if abs(sum) >= abs(p) {
+                comp = comp + ((sum - t) + p)
+            } else {
+                comp = comp + ((p - t) + sum)
+            }
+            sum = t
+            j += 1usize
+        }
+        x.push((sum + comp) / diag)
+        i += 1usize
+    }
+    Ok(x)
+}
+
+pub fn solve_tri_upper_f64(u: TensorF64, b: [f64]) -> Result<Vec<f64>, TensorError> {
+    let n = u.layout.dims[0usize]
+    if u.layout.rank != 2usize || u.layout.dims[1usize] != n || b.len() != n {
+        return Err(tensor_err(.ShapeMismatch, n, 3u32))
+    }
+    let mut x = Vec.with_capacity(n)
+    let mut z = 0usize
+    while z < n {
+        x.push(0.0f64)
+        z += 1usize
+    }
+    let mut i = n
+    while i > 0usize {
+        i -= 1usize
+        let diag = u.get_2d(i, i)?
+        if abs(diag) <= 1.0e-15f64 {
+            return Err(tensor_err(.SingularMatrix, i, 4u32))
+        }
+        let mut sum = b[i]
+        let mut comp = 0.0f64
+        let mut j = i + 1usize
+        while j < n {
+            let p = -(u.get_2d(i, j)? * x[j])
+            let t = sum + p
+            if abs(sum) >= abs(p) {
+                comp = comp + ((sum - t) + p)
+            } else {
+                comp = comp + ((p - t) + sum)
+            }
+            sum = t
+            j += 1usize
+        }
+        x[i] = (sum + comp) / diag
+    }
+    Ok(x)
+}
+
+/// Solves dense `A * x = b` via Gaussian elimination with partial pivoting.
+pub fn solve_lu_f64(a: TensorF64, b: [f64]) -> Result<Vec<f64>, TensorError> {
+    let n = a.layout.dims[0usize]
+    if a.layout.rank != 2usize || a.layout.dims[1usize] != n || b.len() != n {
+        return Err(tensor_err(.ShapeMismatch, n, 10u32))
+    }
+    let mut m = Vec.with_capacity(n * n)
+    let mut rhs = Vec.with_capacity(n)
+    let mut r = 0usize
+    while r < n {
+        let mut c = 0usize
+        while c < n {
+            m.push(a.get_2d(r, c)?)
+            c += 1usize
+        }
+        rhs.push(b[r])
+        r += 1usize
+    }
+    let mut k = 0usize
+    while k < n {
+        let mut piv_row = k
+        let mut piv_abs = abs(m[k * n + k])
+        let mut i = k + 1usize
+        while i < n {
+            let cand = abs(m[i * n + k])
+            if cand > piv_abs {
+                piv_abs = cand
+                piv_row = i
+            }
+            i += 1usize
+        }
+        if piv_abs <= 1.0e-14f64 {
+            return Err(tensor_err(.SingularMatrix, k, 11u32))
+        }
+        if piv_row != k {
+            let mut j = k
+            while j < n {
+                let tmp = m[k * n + j]
+                m[k * n + j] = m[piv_row * n + j]
+                m[piv_row * n + j] = tmp
+                j += 1usize
+            }
+            let rt = rhs[k]
+            rhs[k] = rhs[piv_row]
+            rhs[piv_row] = rt
+        }
+        let piv = m[k * n + k]
+        let mut i2 = k + 1usize
+        while i2 < n {
+            let factor = m[i2 * n + k] / piv
+            m[i2 * n + k] = 0.0f64
+            let mut j2 = k + 1usize
+            while j2 < n {
+                m[i2 * n + j2] = m[i2 * n + j2] - factor * m[k * n + j2]
+                j2 += 1usize
+            }
+            rhs[i2] = rhs[i2] - factor * rhs[k]
+            i2 += 1usize
+        }
+        k += 1usize
+    }
+    let mut x = Vec.with_capacity(n)
+    let mut z = 0usize
+    while z < n {
+        x.push(0.0f64)
+        z += 1usize
+    }
+    let mut row = n
+    while row > 0usize {
+        row -= 1usize
+        let mut sum = rhs[row]
+        let mut j = row + 1usize
+        while j < n {
+            sum = sum - m[row * n + j] * x[j]
+            j += 1usize
+        }
+        x[row] = sum / m[row * n + row]
+    }
+    Ok(x)
+}
+
+/// Cholesky factorization `A = L * L^T` + solve for symmetric positive-definite matrices.
+pub fn solve_cholesky_f64(a: TensorF64, b: [f64]) -> Result<Vec<f64>, TensorError> {
+    let n = a.layout.dims[0usize]
+    if a.layout.rank != 2usize || a.layout.dims[1usize] != n || b.len() != n {
+        return Err(tensor_err(.ShapeMismatch, n, 20u32))
+    }
+    let mut l = TensorF64.zeros_2d(n, n)?
+    let mut i = 0usize
+    while i < n {
+        let mut j = 0usize
+        while j <= i {
+            let aij = a.get_2d(i, j)?
+            let aji = a.get_2d(j, i)?
+            if abs(aij - aji) > 1.0e-10f64 * (1.0f64 + abs(aij)) {
+                return Err(tensor_err(.NotPositiveDefinite, i, 21u32))
+            }
+            let mut sum = aij
+            let mut k = 0usize
+            while k < j {
+                sum = sum - l.data[i * n + k] * l.data[j * n + k]
+                k += 1usize
+            }
+            if i == j {
+                if sum <= 0.0f64 {
+                    return Err(tensor_err(.NotPositiveDefinite, i, 22u32))
+                }
+                l.data[i * n + j] = sqrt(sum)
+            } else {
+                l.data[i * n + j] = sum / l.data[j * n + j]
+            }
+            j += 1usize
+        }
+        i += 1usize
+    }
+    let y = solve_tri_lower_f64(l, b)?
+    let mut lt = TensorF64.zeros_2d(n, n)?
+    let mut r = 0usize
+    while r < n {
+        let mut c = 0usize
+        while c < n {
+            lt.data[c * n + r] = l.data[r * n + c]
+            c += 1usize
+        }
+        r += 1usize
+    }
+    solve_tri_upper_f64(lt, y.as_slice())
+}
+
+pub struct CgResult {
+    pub x: Vec<f64>,
+    pub iterations: usize,
+    pub residual_norm: f64,
+}
+
+/// Conjugate Gradient solver for SPD sparse CSR systems `A * x = b`.
+pub fn solve_cg_csr_f64(
+    a: CsrF64,
+    b: [f64],
+    tol: f64,
+    max_iters: usize,
+) -> Result<CgResult, TensorError> {
+    if a.rows != a.cols || b.len() != a.rows {
+        return Err(tensor_err(.ShapeMismatch, a.rows, 30u32))
+    }
+    let n = a.rows
+    let mut x = Vec.with_capacity(n)
+    let mut r = Vec.with_capacity(n)
+    let mut p = Vec.with_capacity(n)
+    let mut i = 0usize
+    while i < n {
+        x.push(0.0f64)
+        r.push(b[i])
+        p.push(b[i])
+        i += 1usize
+    }
+    let b_norm = l2_norm_f64(b)
+    let target = tol * (if b_norm > 0.0f64 { b_norm } else { 1.0f64 })
+    let mut rs_old = dot_f64(r.as_slice(), r.as_slice())?
+    if sqrt(rs_old) <= target {
+        return Ok(CgResult { x: x, iterations: 0usize, residual_norm: sqrt(rs_old) })
+    }
+    let mut iter = 0usize
+    while iter < max_iters {
+        let ap = a.spmv(p.as_slice())?
+        let pap = dot_f64(p.as_slice(), ap.as_slice())?
+        if pap <= 0.0f64 {
+            return Err(tensor_err(.NotPositiveDefinite, iter, 31u32))
+        }
+        let alpha = rs_old / pap
+        let mut j = 0usize
+        while j < n {
+            x[j] = x[j] + alpha * p[j]
+            r[j] = r[j] - alpha * ap[j]
+            j += 1usize
+        }
+        let rs_new = dot_f64(r.as_slice(), r.as_slice())?
+        let res = sqrt(rs_new)
+        iter += 1usize
+        if res <= target {
+            return Ok(CgResult { x: x, iterations: iter, residual_norm: res })
+        }
+        let beta = rs_new / rs_old
+        let mut j2 = 0usize
+        while j2 < n {
+            p[j2] = r[j2] + beta * p[j2]
+            j2 += 1usize
+        }
+        rs_old = rs_new
+    }
+    Err(tensor_err(.NotConverged, iter, 32u32))
+}

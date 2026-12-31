@@ -1,0 +1,26 @@
+//! Safe, shape- and stride-checked scientific and tensor compute package.
+//! Zero unsafe code, zero implicit capabilities, deterministic numeric policies.
+
+pub mod error
+pub mod units
+pub mod layout
+pub mod ops
+pub mod sparse
+pub mod transform
+pub mod solver
+pub mod gpu
+pub mod graph
+
+pub use error.{
+    TensorErrorKind, TensorError, PrecisionKind, PrecisionPolicy,
+    TensorRoute, BoundaryMode, ErrorReport, DataMovementReport,
+}
+pub use units.{
+    Dim, Meters, Seconds, Kilograms, MetersPerSec, MetersPerSecSq,
+    Newtons, Joules, Radians, UnitF64,
+}
+pub use layout.{
+    TensorLayout, TensorF32, TensorF64, StaticVec, StaticMat,
+}
+pub use sparse.{CsrF32, CsrF64}
+pub use graph.{TensorGraphOp, TensorGraphNode, TensorGraphPlan}
