@@ -1,0 +1,184 @@
+name: Linux control shard
+
+on:
+  workflow_call:
+    inputs:
+      shard:
+        required: true
+        type: number
+      candidate:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  TESTED_COMMIT: ${{ inputs.candidate }}
+
+# Hosted Linux machines have different CPU models. Each allocation either
+# measures the entire shard once or yields to a new host before sampling.
+# An input, measurement or upload error fails the shard without retrying.
+jobs:
+  runner1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs: &allocation
+      state: ${{ steps.cpu.outputs.state }}
+    steps: &measure
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify the pinned candidate
+        run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
+      - name: Install Python benchmark dependencies
+        run: python3 -m pip install psutil==7.2.2
+      - uses: actions/download-artifact@v4
+        with:
+          name: recording-inputs-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/recording-inputs
+      - name: Check CPU identity before starting any control round
+        id: cpu
+        run: |
+          set -euo pipefail
+          state=$(python3 -B bench/v008/cases/record_perf_controls.py probe target/recording-inputs)
+          case "$state" in
+            matched) ;;
+            different)
+              if [[ "${FINAL_ALLOCATION:-}" == true ]]; then
+                echo "::error::No matching CPU after 12 allocations for this shard"
+                exit 1
+              fi ;;
+            *) exit 1 ;;
+          esac
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+      - name: Run 5 whole control rounds with strict CPU and input checks
+        if: steps.cpu.outputs.state == 'matched'
+        run: |
+          set -euo pipefail
+          chmod +x target/recording-inputs/w5-default/main target/recording-inputs/shop-default/main
+          node tools/ci_result.mjs run --job controls-${{ inputs.shard }} --label controls -- python3 -B bench/v008/cases/record_perf_controls.py shard \
+            target/controls-shard-${{ inputs.shard }} \
+            --shard "${{ inputs.shard }}" \
+            --shards 8 \
+            --pilots target/recording-inputs/controls-pilots \
+            --expected-inputs target/recording-inputs/inputs.json \
+            --w5 target/recording-inputs/w5-default/main \
+            --shop target/recording-inputs/shop-default/main
+      - uses: actions/upload-artifact@v4
+        if: steps.cpu.outputs.state == 'matched'
+        with:
+          name: controls-shard-${{ inputs.shard }}-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: target/controls-shard-${{ inputs.shard }}/
+      - name: Record job result
+        if: always() && steps.cpu.outputs.state == 'matched'
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node tools/ci_result.mjs record --job controls-${{ inputs.shard }} --name "Control shard ${{ inputs.shard }}/8" --out target/ci-results/controls-${{ inputs.shard }}.json
+      - name: Upload job result
+        if: always() && steps.cpu.outputs.state == 'matched'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-job-controls-${{ inputs.shard }}
+          path: target/ci-results/controls-${{ inputs.shard }}.json
+          if-no-files-found: error
+          retention-days: 14
+
+  runner2:
+    needs: runner1
+    if: needs.runner1.outputs.state == 'different'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs: *allocation
+    steps: *measure
+
+  runner3:
+    needs: runner2
+    if: needs.runner2.outputs.state == 'different'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs: *allocation
+    steps: *measure
+
+  runner4:
+    needs: runner3
+    if: needs.runner3.outputs.state == 'different'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs: *allocation
+    steps: *measure
+
+  runner5:
+    needs: runner4
+    if: needs.runner4.outputs.state == 'different'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs: *allocation
+    steps: *measure
+
+  runner6:
+    needs: runner5
+    if: needs.runner5.outputs.state == 'different'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs: *allocation
+    steps: *measure
+
+  runner7:
+    needs: runner6
+    if: needs.runner6.outputs.state == 'different'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs: *allocation
+    steps: *measure
+
+  runner8:
+    needs: runner7
+    if: needs.runner7.outputs.state == 'different'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs: *allocation
+    steps: *measure
+
+  runner9:
+    needs: runner8
+    if: needs.runner8.outputs.state == 'different'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs: *allocation
+    steps: *measure
+
+  runner10:
+    needs: runner9
+    if: needs.runner9.outputs.state == 'different'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs: *allocation
+    steps: *measure
+
+  runner11:
+    needs: runner10
+    if: needs.runner10.outputs.state == 'different'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs: *allocation
+    steps: *measure
+
+  runner12:
+    env:
+      FINAL_ALLOCATION: "true"
+    needs: runner11
+    if: needs.runner11.outputs.state == 'different'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs: *allocation
+    steps: *measure
