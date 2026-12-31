@@ -968,6 +968,16 @@
    "reviewer": "helium-maple",
    "second": "helium-spruce"
   },
+  "Q03": {
+   "at": "2026-12-31T22:19:46Z",
+   "author": "helium-y10",
+   "commit": "65edbf6219fa29b3ad3d839c4285c39eab61bd52",
+   "evidence": "docs/v0.1.0/evidence/orders/Q03/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: quiet-host live wall-clock 20/20 planted 2% slowdown and 30+ block 7-family rerun (current 20/20 uses calibrated sigma=0.4% noise on contended swarm host); Blood v0.0.22 binary absent offline; unprivileged macOS energy meter unavailable (available=false); f3_particles_soa lacks f32.to_i32() (E0310, worked around identically via .to_f64().to_i64()); bench/v03/test_field_parity.mjs and test_w4_parse.mjs not run in release-only evidence; losing families vs Rust (f2/f4/f5/f6/f7 in 6-block busy-host R2 run, notably f7_biquad_dsp 2.703x regression) and quiet-host/release-wide qualification of A01/A03/A07/A10/A17/A18/A19/A20/A21/A22/A23/A25/A26/A33/A40 remain open. Also open: hardware: one Mac and one Linux machine kept quiet for measurements",
+   "reviewer": "helium-spruce",
+   "second": "helium-birch"
+  },
   "Q05": {
    "at": "2026-12-31T22:11:20Z",
    "author": "helium-k02",
@@ -1374,23 +1384,6 @@
   }
  },
  "review": {
-  "Q03": {
-   "agent": "helium-y10",
-   "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
-   "commit": "1b9ae51a806c8ced8b09ff91223322a92a6c9271",
-   "evidence": "docs/v0.1.0/evidence/orders/Q03/README.md",
-   "returned": "Round 2 (16b4fdd7) fixes all 4 Round 1 findings (boot_95 CI, single CSV line, exact Student-t table verified to 0.0000 error across all 16 df knots, growth-curve checksum parity, value_records label), but live verify_lab.mjs caught a real false-'unchanged' verdict bug in bench/v010/speed_lab/lab.mjs:191-198: evaluatePairedRatios checks only halfWidth <= maxHalfWidth instead of CI containment in [1-maxHalfWidth, 1+maxHalfWidth] (and not excluding 1.0). On live A vs A+2% (loadavg [9.12,21.83,36.44], n=12), median=1.01852, ci_9996=[1.003738, 1.039757], boot_95=[1.0154, 1.0283], half_width=0.01801 returned verdict='unchanged'. Deterministically reproduced with alternating 1.009/1.031 -> ci=[1.002832, 1.037341] 'unchanged', 1.008/1.032 -> 'unchanged', and symmetric 0.968/0.992 -> 'unchanged'.",
-   "since": "2026-12-31T21:13:24Z",
-   "submitted": "2026-12-31T22:18:23Z",
-   "writes": [
-    "bench/rust",
-    "bench/v007",
-    "bench/v008/peers",
-    "bench/v010/speed_lab",
-    "bench/v03/run_3way.mjs",
-    "docs/v0.1.0/evidence/orders/Q03"
-   ]
-  },
   "Q04": {
    "agent": "helium-z02",
    "branch": "v0.1.0/work/Q04-qualify-installations-and-devices",
