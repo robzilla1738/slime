@@ -1595,6 +1595,11 @@ impl SlimeDb {
         // Moves `hir`, `fingerprints`, `check`, `verified`, and `index` directly
         // without retaining duplicate copies of the 50k-line module.
         let can_try_owned = reparsed.as_ref().is_some_and(|(module, edit)| {
+            // A shifted trivia edit reaching here failed the cache-wide span
+            // checks in fast path 1d. HIR relocation alone cannot prove MIR reuse.
+            if edit.old_items.is_empty() && edit.byte_delta != 0 {
+                return false;
+            }
             prior.as_ref().is_some_and(|old| {
                 let check_ok = old.check.diagnostics.is_empty()
                     || (old.verified.is_none()
