@@ -1,41 +1,41 @@
-G08 30x10 matrix summary (threads=18, gpu=Apple M5 Max, verify_cells=900, mismatches=0, trials=9, cores_setup_ns=124166, gpu_setup_ns=55207084)
+G08 30x10 matrix summary (threads=18, gpu=Apple M5 Max, verify_cells=900, mismatches=0, trials=9, cores_setup_ns=146917, gpu_setup_ns=356016583)
 
-profile=fast_gpu_resident best_fixed=simd within10_vs_fixed=100.0% worst_vs_fixed=1.068x geomean_vs_fixed=0.594x within10_vs_oracle=92.3% worst_vs_oracle=1.275x geomean_vs_oracle=1.017x
-  burst calls=   1 temp=cold agg_ratio=0.184 upper95=0.333 max_cell=1.148
-  burst calls=   1 temp=warm agg_ratio=0.047 upper95=0.088 max_cell=1.148
-  burst calls=   8 temp=cold agg_ratio=0.130 upper95=0.201 max_cell=1.148
-  burst calls=   8 temp=warm agg_ratio=0.047 upper95=0.088 max_cell=1.148
-  burst calls=  38 temp=cold agg_ratio=0.067 upper95=0.110 max_cell=1.148
-  burst calls=  38 temp=warm agg_ratio=0.047 upper95=0.088 max_cell=1.148
-  burst calls=1000 temp=cold agg_ratio=1.006 upper95=1.017 max_cell=1.148
-  burst calls=1000 temp=warm agg_ratio=1.010 upper95=1.024 max_cell=1.275
+profile=fast_gpu_resident best_fixed=simd within10_vs_fixed=98.1% worst_vs_fixed=1.178x geomean_vs_fixed=0.616x within10_vs_oracle=86.5% worst_vs_oracle=2.142x geomean_vs_oracle=1.067x
+  burst calls=   1 temp=cold agg_ratio=0.196 upper95=0.354 max_cell=1.225
+  burst calls=   1 temp=warm agg_ratio=0.053 upper95=0.100 max_cell=1.175
+  burst calls=   8 temp=cold agg_ratio=0.179 upper95=0.333 max_cell=1.175
+  burst calls=   8 temp=warm agg_ratio=0.053 upper95=0.100 max_cell=1.175
+  burst calls=  38 temp=cold agg_ratio=0.132 upper95=0.204 max_cell=1.175
+  burst calls=  38 temp=warm agg_ratio=0.053 upper95=0.100 max_cell=1.175
+  burst calls=1000 temp=cold agg_ratio=1.000 upper95=1.001 max_cell=1.178
+  burst calls=1000 temp=warm agg_ratio=1.192 upper95=1.360 max_cell=2.142
 
-profile=fast_gpu_host best_fixed=simd within10_vs_fixed=100.0% worst_vs_fixed=1.068x geomean_vs_fixed=0.670x within10_vs_oracle=96.2% worst_vs_oracle=1.148x geomean_vs_oracle=1.008x
-  burst calls=   1 temp=cold agg_ratio=0.184 upper95=0.333 max_cell=1.148
-  burst calls=   1 temp=warm agg_ratio=0.176 upper95=0.322 max_cell=1.148
-  burst calls=   8 temp=cold agg_ratio=0.177 upper95=0.323 max_cell=1.148
-  burst calls=   8 temp=warm agg_ratio=0.176 upper95=0.322 max_cell=1.148
-  burst calls=  38 temp=cold agg_ratio=0.176 upper95=0.322 max_cell=1.148
-  burst calls=  38 temp=warm agg_ratio=0.176 upper95=0.322 max_cell=1.148
-  burst calls=1000 temp=cold agg_ratio=1.000 upper95=1.001 max_cell=1.148
-  burst calls=1000 temp=warm agg_ratio=1.000 upper95=1.001 max_cell=1.148
+profile=fast_gpu_host best_fixed=simd within10_vs_fixed=98.1% worst_vs_fixed=1.178x geomean_vs_fixed=0.654x within10_vs_oracle=96.2% worst_vs_oracle=1.178x geomean_vs_oracle=1.007x
+  burst calls=   1 temp=cold agg_ratio=0.196 upper95=0.354 max_cell=1.225
+  burst calls=   1 temp=warm agg_ratio=0.178 upper95=0.331 max_cell=1.175
+  burst calls=   8 temp=cold agg_ratio=0.179 upper95=0.333 max_cell=1.175
+  burst calls=   8 temp=warm agg_ratio=0.178 upper95=0.331 max_cell=1.175
+  burst calls=  38 temp=cold agg_ratio=0.178 upper95=0.331 max_cell=1.175
+  burst calls=  38 temp=warm agg_ratio=0.178 upper95=0.331 max_cell=1.175
+  burst calls=1000 temp=cold agg_ratio=1.000 upper95=1.000 max_cell=1.178
+  burst calls=1000 temp=warm agg_ratio=1.000 upper95=1.000 max_cell=1.178
 
-profile=slow_gpu_simulated best_fixed=simd within10_vs_fixed=100.0% worst_vs_fixed=1.068x geomean_vs_fixed=0.670x within10_vs_oracle=96.2% worst_vs_oracle=1.148x geomean_vs_oracle=1.009x
-  burst calls=   1 temp=cold agg_ratio=0.184 upper95=0.333 max_cell=1.148
-  burst calls=   1 temp=warm agg_ratio=0.176 upper95=0.322 max_cell=1.148
-  burst calls=   8 temp=cold agg_ratio=0.177 upper95=0.323 max_cell=1.148
-  burst calls=   8 temp=warm agg_ratio=0.176 upper95=0.322 max_cell=1.148
-  burst calls=  38 temp=cold agg_ratio=0.176 upper95=0.322 max_cell=1.148
-  burst calls=  38 temp=warm agg_ratio=0.176 upper95=0.322 max_cell=1.148
-  burst calls=1000 temp=cold agg_ratio=1.023 upper95=1.042 max_cell=1.148
-  burst calls=1000 temp=warm agg_ratio=1.026 upper95=1.047 max_cell=1.148
+profile=slow_gpu_simulated best_fixed=simd within10_vs_fixed=98.1% worst_vs_fixed=1.178x geomean_vs_fixed=0.654x within10_vs_oracle=94.2% worst_vs_oracle=1.178x geomean_vs_oracle=1.010x
+  burst calls=   1 temp=cold agg_ratio=0.196 upper95=0.354 max_cell=1.225
+  burst calls=   1 temp=warm agg_ratio=0.178 upper95=0.331 max_cell=1.175
+  burst calls=   8 temp=cold agg_ratio=0.179 upper95=0.333 max_cell=1.175
+  burst calls=   8 temp=warm agg_ratio=0.178 upper95=0.331 max_cell=1.175
+  burst calls=  38 temp=cold agg_ratio=0.178 upper95=0.331 max_cell=1.175
+  burst calls=  38 temp=warm agg_ratio=0.178 upper95=0.331 max_cell=1.175
+  burst calls=1000 temp=cold agg_ratio=1.059 upper95=1.105 max_cell=1.178
+  burst calls=1000 temp=warm agg_ratio=1.070 upper95=1.126 max_cell=1.178
 
-profile=no_gpu best_fixed=simd within10_vs_fixed=100.0% worst_vs_fixed=1.068x geomean_vs_fixed=0.670x within10_vs_oracle=96.2% worst_vs_oracle=1.148x geomean_vs_oracle=1.008x
-  burst calls=   1 temp=cold agg_ratio=0.184 upper95=0.333 max_cell=1.148
-  burst calls=   1 temp=warm agg_ratio=0.176 upper95=0.322 max_cell=1.148
-  burst calls=   8 temp=cold agg_ratio=0.177 upper95=0.323 max_cell=1.148
-  burst calls=   8 temp=warm agg_ratio=0.176 upper95=0.322 max_cell=1.148
-  burst calls=  38 temp=cold agg_ratio=0.176 upper95=0.322 max_cell=1.148
-  burst calls=  38 temp=warm agg_ratio=0.176 upper95=0.322 max_cell=1.148
-  burst calls=1000 temp=cold agg_ratio=1.000 upper95=1.001 max_cell=1.148
-  burst calls=1000 temp=warm agg_ratio=1.000 upper95=1.001 max_cell=1.148
+profile=no_gpu best_fixed=simd within10_vs_fixed=98.1% worst_vs_fixed=1.178x geomean_vs_fixed=0.654x within10_vs_oracle=96.2% worst_vs_oracle=1.178x geomean_vs_oracle=1.007x
+  burst calls=   1 temp=cold agg_ratio=0.196 upper95=0.354 max_cell=1.225
+  burst calls=   1 temp=warm agg_ratio=0.178 upper95=0.331 max_cell=1.175
+  burst calls=   8 temp=cold agg_ratio=0.179 upper95=0.333 max_cell=1.175
+  burst calls=   8 temp=warm agg_ratio=0.178 upper95=0.331 max_cell=1.175
+  burst calls=  38 temp=cold agg_ratio=0.178 upper95=0.331 max_cell=1.175
+  burst calls=  38 temp=warm agg_ratio=0.178 upper95=0.331 max_cell=1.175
+  burst calls=1000 temp=cold agg_ratio=1.000 upper95=1.000 max_cell=1.178
+  burst calls=1000 temp=warm agg_ratio=1.000 upper95=1.000 max_cell=1.178

@@ -294,13 +294,16 @@ impl KernelFeatures {
     }
 }
 
+/// Memory-bound anchor curve `(pattern_group, sorted (elements, median_ns) anchors, tail_slope)`.
+pub type MemCurve = (AccessPattern, Vec<(u64, u64)>, f64);
+
 /// Fitted Roofline curve for one backend: `sync_ns(n) + max(floor, max(t_mem(n, pattern), bias + n * ops * alu_ns_per_op))`.
 /// Fitted strictly from calibration observations across size regimes so launch/RPC sync overhead,
 /// DRAM bandwidth slope, and compute throughput remain decoupled.
 #[derive(Clone, Debug, Default)]
 pub struct RooflineModel {
     /// Per pattern group: sorted `(elements, median_ns)` anchors for memory-bound workloads.
-    pub mem_curves: Vec<(AccessPattern, Vec<(u64, u64)>, f64)>,
+    pub mem_curves: Vec<MemCurve>,
     /// Optional sorted `(elements, median_sync_ns)` anchors when host sync/RPC is measured disjointly.
     pub sync_curve: Vec<(u64, u64)>,
     /// Marginal nanoseconds per `(element * op)` on compute-bound kernels.

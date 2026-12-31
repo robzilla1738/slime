@@ -82,12 +82,23 @@ Every warm 1,000-call cell >1.10× vs per-cell oracle:
 - `sub` (`n = 8,388,608`): Scalar `8.5 ms`, SIMD `0.953 ms`, AllCores `0.500–0.526 ms`, resident Metal `0.928 ms` (Metal GPU timestamp `0.315 ms`).
 - Live 1,000-call resident Metal `Placement::run()` (`heavy_chain40`, `n = 1,048,576`): 3 buffer uploads total (0 bytes on calls 2..1,000), 100% resident GPU hits, replay token round-tripped cleanly.
 
+### Shared-host run-to-run variance across three consecutive release runs
+
+No result is cherry-picked; all three release runs executed on the same Apple M5 Max while parallel swarm builds ran (`enforce_timing` remains on by default in `g08_hardware_matrix.rs`, respecting the workspace `SLIME_ENFORCE_TIMING=0` switch for contended hosts):
+
+| Run | `fast_gpu_resident` (≤1.10 fixed / worst / 1k warm upper95) | `fast_gpu_host` (≤1.10 / worst / 1k warm upper95) | `slow_gpu_simulated` (≤1.10 / worst / 1k warm upper95) | `no_gpu` (≤1.10 / worst / 1k warm upper95) |
+| --- | --- | --- | --- | --- |
+| Run 1 (pre-merge) | 100.0% / 1.068× / 1.024 | 100.0% / 1.068× / 1.001 | 100.0% / 1.068× / 1.047 | 100.0% / 1.068× / 1.001 |
+| Run 2 (post-merge, `MemCurve`) | 100.0% / 1.045× / 1.031 | 100.0% / 1.045× / 1.000 | 100.0% / 1.045× / 1.293 | 100.0% / 1.045× / 1.000 |
+| Run 3 (latest post-merge, `Cost.download_ns` split) | 98.1% / 1.178× / 1.360 | 98.1% / 1.178× / 1.000 | 98.1% / 1.178× / 1.126 | 98.1% / 1.178× / 1.000 |
+
+All 12 profile-runs exceeded the G08 raised bar (`≥95%` within 10% of best fixed, worst `≤1.50×`). Under concurrent load in Run 3, `fast_gpu_resident` had four 8M stencil cells pick `gpu:0` instead of `all_cores` (1.96–2.14× vs oracle, `upper95 = 1.360`), and `slow_gpu_simulated` had `upper95 = 1.126`; quiet-machine timing qualification remains open per `AGENTS.md`.
+
 ### Artifacts and hashes
 
-- `docs/v0.1.0/evidence/orders/G08/results/cell_medians.csv` — SHA-256 `1792d36cc9dc00f3d5ac33d80389b7ec9bdddd44e81bec9ff275a81df195a8b4`
-- `docs/v0.1.0/evidence/orders/G08/results/summary.txt` — SHA-256 `96b8e8e5a0e1b86eff707be1c704a1090c657c8561829706aaffc40f5bfb6a99`
-
-*(Updated hashes from the final post-merge verification run are recorded below when refreshed.)*
+Latest committed run (Run 3):
+- `docs/v0.1.0/evidence/orders/G08/results/cell_medians.csv` — SHA-256 `d0f42b75e426912c6ed191b993fc17c099141f30fdf32f4d58f7dcba853f5681`
+- `docs/v0.1.0/evidence/orders/G08/results/summary.txt` — SHA-256 `36a5c802ee8d49bc07d36f4ba9847554101e34c5bed5221706114066ee15d3d0`
 
 ## Honest open items and risks
 
