@@ -6,12 +6,12 @@ use crate::ir::{AggregateKind, BinOp, ConstValue, Function, Module, Operand, Pla
 use crate::types::{BlockId, LocalId, Type};
 
 use super::super::budget::{plan_loop_budget, tape_bytes};
-use super::super::cfg::{loop_entry_live_locals, CfgInfo};
+use super::super::cfg::{record_stmt_defs, record_term_defs, replay_live_locals, CfgInfo};
 use super::super::derivatives::EmitCtx;
 use super::super::effects::DiffPlan;
 use super::super::types::{emit_zero_value, scalar_one, TangentMap};
 use super::super::{AutodiffError, AutodiffOptions, AutodiffReport, AutodiffStats, MemoryBudget};
-use super::analysis::{analyze_rev_block_info, collect_saved_needs};
+use super::analysis::{analyze_rev_block_info, collect_indirectly_mutated_locals, collect_saved_needs};
 use super::emit::{
     can_reach, dispatch_acyclic_preds, emit_acyclic_block_stmts, emit_acyclic_fwd_block,
     emit_loop_body_forward, emit_pack_return, emit_rev_block_body, emit_reverse_iter_frame,
@@ -173,7 +173,17 @@ pub(super) fn build_checkpointed_reverse(
     }
 
     let needs = collect_saved_needs(module, work, cfg, active_locals, true);
-    let live_state = loop_entry_live_locals(work, lp);
+    // A loop-invariant input can be overwritten on the path to return.
+    // Include such values in the real checkpoint layout before budgeting.
+    let mut modified = collect_indirectly_mutated_locals(work);
+    for &b in &post_blocks {
+        let bb = &work.blocks[b.index()];
+        for stmt in &bb.stmts {
+            record_stmt_defs(stmt, &mut modified);
+        }
+        record_term_defs(&bb.terminator, &mut modified);
+    }
+    let live_state = replay_live_locals(work, lp, modified);
 
     // Build checkpoint state struct `{ iter: u32, s0, s1, ... }`.
     let mut cp_field_tys = vec![Type::U32];
