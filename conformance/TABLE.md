@@ -6,7 +6,7 @@ Do not edit by hand. Each cell names a runnable program under
 (`E<code>` compiler diagnostic or `TRAP_<n>` standardized runtime trap code).
 
 - Rows: 1090 (77 features, 1013 library operations)
-- Cells: 4360 (3982 works, 378 refused)
+- Cells: 4360 (3984 works, 376 refused)
 - Backends: vm, jit, native, wasm
 - Spec rules linked: 99
 - Recorded gaps: 5
@@ -1914,7 +1914,7 @@ Contract: `contracts/v007_ops.toml#ops[408]`.
 | vm | `works` | `conformance/cases/op/408_chan_recv_wait.slime` |
 | jit | `works` | `conformance/cases/op/408_chan_recv_wait.slime` |
 | native | `works` | `conformance/cases/op/408_chan_recv_wait.slime` |
-| wasm | `refused:E0426` | `conformance/cases/op/408_chan_recv_wait.slime` |
+| wasm | `works` | `conformance/cases/op/408_chan_recv_wait.slime` |
 
 ### `library.op.409` — Chan<T>.send_wait(self, take value: T, deadline_ns: u64) -> SendWaitResult<T>
 
@@ -1928,7 +1928,7 @@ Contract: `contracts/v007_ops.toml#ops[409]`.
 | vm | `works` | `conformance/cases/op/409_chan_send_wait.slime` |
 | jit | `works` | `conformance/cases/op/409_chan_send_wait.slime` |
 | native | `works` | `conformance/cases/op/409_chan_send_wait.slime` |
-| wasm | `refused:E0426` | `conformance/cases/op/409_chan_send_wait.slime` |
+| wasm | `works` | `conformance/cases/op/409_chan_send_wait.slime` |
 
 ### `library.op.410` — Chan.rendezvous<T: Send>() -> Chan<T>
 

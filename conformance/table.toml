@@ -2810,7 +2810,7 @@ program = "conformance/cases/op/408_chan_recv_wait.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/op/408_chan_recv_wait.slime"
-status = "refused:E0426"
+status = "works"
 
 [[rows]]
 id = "library.op.409"
@@ -2831,7 +2831,7 @@ program = "conformance/cases/op/409_chan_send_wait.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/op/409_chan_send_wait.slime"
-status = "refused:E0426"
+status = "works"
 
 [[rows]]
 id = "library.op.410"
