@@ -236,6 +236,8 @@ pub enum BuiltinSym {
     AtomicU64,
     /// `AtomicBool` sequentially-consistent atomic flag.
     AtomicBool,
+    /// Static `TaskScope` inspection namespace for the enclosing structured task scope.
+    TaskScope,
     /// `embed("relative/path")` compile-time byte-slice embedding.
     FnEmbed,
     /// `sql_check.<T>("SELECT ...")` comptime SQL schema validation.
@@ -518,6 +520,7 @@ impl BuiltinSym {
             "Lock" => Self::Lock,
             "AtomicU64" => Self::AtomicU64,
             "AtomicBool" => Self::AtomicBool,
+            "TaskScope" => Self::TaskScope,
             "embed" => Self::FnEmbed,
             "sql_check" => Self::FnSqlCheck,
             "__slime_tasks" => Self::FnTasks,

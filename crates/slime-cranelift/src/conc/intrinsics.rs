@@ -316,6 +316,13 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, st);
         }
 
+        MirIntrinsic::TaskScopeStat => {
+            let sid = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
+            let field = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 8);
+            let st = self.call_helper(Helper::TaskScopeStat, &[self.ctx_ptr, sid, field, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
         MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
             let sid = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
             let c_arg = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 8);

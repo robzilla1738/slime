@@ -275,6 +275,8 @@ slime_task_id_t slime_task_scope_spawn_fiber_guarded(
     void *task_ctx,
     void (*discard)(void *));
 void slime_task_scope_cancel_all(slime_task_scope_t *scope);
+void slime_task_scope_set_dl(slime_task_scope_t *scope, uint64_t dl, bool to);
+uint64_t slime_task_scope_stat(slime_task_scope_t *scope, uint64_t field);
 /* In deterministic mode SLIME_SCOPE_ERR can mean pending external input.
  * Resume or cancel those tasks and join again before destroying their scope. */
 slime_scope_status_t slime_task_scope_join_all(
