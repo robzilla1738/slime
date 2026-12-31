@@ -632,22 +632,6 @@
   }
  },
  "active": {
-  "G07": {
-   "agent": "g07-builder",
-   "branch": "v0.1.0/work/G07-fuse-stages-and-reuse-resident-memory",
-   "since": "2026-12-31T00:03:30Z",
-   "until": "2026-12-31T12:26:34Z",
-   "writes": [
-    "bench/v008/compute",
-    "crates/slime-gpu",
-    "crates/slime-llvm/src/compute.rs",
-    "crates/slime-llvm/src/facts/proved.rs",
-    "crates/slime-llvm/src/ops/term.rs",
-    "crates/slime-lower/examples/g07_native_bench.rs",
-    "crates/slime-lower/tests/g07_fusion_and_memory.rs",
-    "crates/slime-mir/src"
-   ]
-  },
   "L12": {
    "agent": "l12-builder",
    "branch": "v0.1.0/work/L12-freeze-the-language-users-actually-learn",
