@@ -1,6 +1,6 @@
 # Slime Quick Reference
 
-Use `slime explain <code>` (or the browser playground Diagnostics pane, or VS Code `Slime: Explain Error Code or Topic`) for exact offline recovery guidance on the 149 cataloged compiler error codes and language/stdlib topics (14 additional compiler error codes are tracked separately as uncataloged).
+Use `slime explain <code>` (or the browser playground Diagnostics pane, or VS Code `Slime: Explain Error Code or Topic`) for exact offline recovery guidance on the 253 cataloged compiler error codes and language/stdlib topics.
 
 ## Core language
 
@@ -53,6 +53,6 @@ test "edition 0.5 formatting" {
 
 ## Standard library modules (`std.*`)
 
-`std.a11y`, `std.assets`, `std.audio`, `std.cli`, `std.collections`, `std.color`, `std.csv`, `std.http`, `std.io`, `std.iter`, `std.json`, `std.map`, `std.math`, `std.option`, `std.physics2d`, `std.rand`, `std.render`, `std.result`, `std.rpc`, `std.serde`, `std.set`, `std.sim`, `std.sql`, `std.store`, `std.str`, `std.ui`, `std.utf8`, `std.vec`, `std.verify`, `std.wire`, `std.ws`.
+`std.a11y`, `std.arrow`, `std.assets`, `std.audio`, `std.bitset`, `std.cli`, `std.collections`, `std.color`, `std.compress`, `std.csv`, `std.grad`, `std.graph`, `std.hash`, `std.http`, `std.interner`, `std.io`, `std.io_stream`, `std.iter`, `std.json`, `std.map`, `std.math`, `std.msgpack`, `std.option`, `std.ordered_map`, `std.parquet`, `std.path`, `std.physics2d`, `std.protobuf`, `std.rand`, `std.render`, `std.result`, `std.ring`, `std.rpc`, `std.serde`, `std.set`, `std.sim`, `std.simd`, `std.slotmap`, `std.smallvec`, `std.sql`, `std.store`, `std.str`, `std.stream`, `std.tar`, `std.term`, `std.time`, `std.toml`, `std.ui`, `std.utf8`, `std.vec`, `std.verify`, `std.wire`, `std.ws`, `std.xml`, `std.yaml`, `std.zip`.
 
 See also: `docs/spec/` (full language specification) and `skills/slime/SKILL.md` (agent guide).
