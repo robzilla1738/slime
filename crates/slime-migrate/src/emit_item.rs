@@ -488,16 +488,7 @@ impl Emitter {
         } else {
             format!("{lookup_root}.{path_part}")
         };
-        let mut best_match: Option<(&str, &str)> = None;
-        for (k, v) in &self.crate_use_rewrites {
-            let matched = lookup_path == k.as_str()
-                || lookup_path
-                    .strip_prefix(k.as_str())
-                    .is_some_and(|t| t.starts_with('.'));
-            if matched && !matches!(best_match, Some((bk, _)) if k.len() <= bk.len()) {
-                best_match = Some((k.as_str(), v.as_str()));
-            }
-        }
+        let best_match = crate::lookup_crate_use_rewrite(&lookup_path, &self.crate_use_rewrites);
         if let Some((key, target)) = best_match {
             let tail = lookup_path.strip_prefix(key).and_then(|t| t.strip_prefix('.'));
             return match (tail, alias) {

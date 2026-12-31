@@ -51,6 +51,8 @@ pub struct CrateIndex {
     ambiguous_structs: BTreeSet<String>,
     /// Set of struct/enum type names declared with lifetime params or borrowed fields.
     pub view_types: BTreeSet<String>,
+    /// Type name -> unambiguously `#[derive(Copy)]` with no lifetimes, borrows, raw pointers, or `Box`.
+    pub copy_types: BTreeMap<String, Option<bool>>,
 }
 
 impl CrateIndex {
@@ -146,11 +148,16 @@ impl CrateIndex {
                 }
                 Item::Struct(is) => {
                     let sname = escape_ident(&is.ident.to_string());
-                    if crate::lifetimes::has_lifetime_params(&is.generics)
-                        || is.fields.iter().any(|f| crate::lifetimes::is_borrowed_type(&f.ty))
-                    {
+                    let is_view = crate::lifetimes::has_lifetime_params(&is.generics)
+                        || is.fields.iter().any(|f| crate::lifetimes::is_borrowed_type(&f.ty));
+                    if is_view {
                         self.view_types.insert(sname.clone());
                     }
+                    let safe_copy = has_derive_copy(&is.attrs)
+                        && !is_view
+                        && is.generics.params.is_empty()
+                        && is.fields.iter().all(|f| !type_has_ptr_or_box(&f.ty));
+                    insert_unambiguous_val(&mut self.copy_types, sname.clone(), safe_copy);
                     match &is.fields {
                         Fields::Named(named) => {
                             let fields: Vec<(String, String)> = named
@@ -206,6 +213,21 @@ impl CrateIndex {
                 }
                 Item::Enum(ie) => {
                     let ename = escape_ident(&ie.ident.to_string());
+                    let is_view = crate::lifetimes::has_lifetime_params(&ie.generics)
+                        || ie
+                            .variants
+                            .iter()
+                            .flat_map(|v| v.fields.iter())
+                            .any(|f| crate::lifetimes::is_borrowed_type(&f.ty));
+                    let safe_copy = has_derive_copy(&ie.attrs)
+                        && !is_view
+                        && ie.generics.params.is_empty()
+                        && ie
+                            .variants
+                            .iter()
+                            .flat_map(|v| v.fields.iter())
+                            .all(|f| !type_has_ptr_or_box(&f.ty));
+                    insert_unambiguous_val(&mut self.copy_types, ename.clone(), safe_copy);
                     for v in &ie.variants {
                         let vname = escape_ident(&v.ident.to_string());
                         match &v.fields {
@@ -477,6 +499,15 @@ impl CrateIndex {
         )
     }
 
+    /// Returns true when `ty` is an unambiguous non-generic, non-view `#[derive(Copy)]` type
+    /// with no raw pointers, borrows, or `Box` fields.
+    pub fn is_known_copy_type(&self, ty: &str) -> bool {
+        if ty.contains('<') || self.view_types.contains(ty) {
+            return false;
+        }
+        self.copy_types.get(ty).copied() == Some(Some(true))
+    }
+
     /// Conservatively merges declarations from a dependency `CrateIndex`.
     /// Any cross-crate collision with differing signatures degrades to `None` (ambiguous).
     pub fn merge_from(&mut self, other: &Self) {
@@ -498,6 +529,7 @@ impl CrateIndex {
         merge_opt_map(&mut self.mod_fn_rets, &other.mod_fn_rets);
         merge_opt_map(&mut self.mod_fn_ret_ref_depths, &other.mod_fn_ret_ref_depths);
         merge_opt_map(&mut self.type_aliases, &other.type_aliases);
+        merge_opt_map(&mut self.copy_types, &other.copy_types);
         for s in &other.ambiguous_structs {
             self.struct_fields.remove(s);
             self.ambiguous_structs.insert(s.clone());
@@ -563,6 +595,26 @@ fn return_type_name(output: &ReturnType, self_ty: Option<&str>) -> String {
         ReturnType::Default => "()".to_owned(),
         ReturnType::Type(_, ty) => translate_type(ty, self_ty).text,
     }
+}
+
+fn has_derive_copy(attrs: &[syn::Attribute]) -> bool {
+    let mut found = false;
+    for attr in attrs {
+        if attr.path().is_ident("derive") {
+            let _ = attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("Copy") {
+                    found = true;
+                }
+                Ok(())
+            });
+        }
+    }
+    found
+}
+
+fn type_has_ptr_or_box(ty: &syn::Type) -> bool {
+    let text = translate_type(ty, None).text;
+    text.contains("Ptr<") || text.contains("MutPtr<") || text.contains("Box<")
 }
 
 fn return_safe_ref_depth(output: &ReturnType) -> usize {
