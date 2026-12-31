@@ -50,6 +50,13 @@ pub(crate) fn parse_from_with_edition(
 }
 
 
+/// Grammar rules need the kind and the precise span, including synthetic
+/// closing angles. The lexer retains ownership of the token and its trivia.
+pub(crate) struct Consumed<'a> {
+    pub(crate) kind: &'a TokenKind,
+    pub(crate) span: Span,
+}
+
 pub(crate) struct Parser<'a> {
     pub(crate) file: FileId,
     pub(crate) source: &'a str,
@@ -102,7 +109,7 @@ impl<'a> Parser<'a> {
     }
 
     #[inline]
-    pub(crate) fn cur(&self) -> &Token {
+    pub(crate) fn cur(&self) -> &'a Token {
         self.tokens
             .get(self.pos)
             .or_else(|| self.tokens.last())
@@ -168,25 +175,20 @@ impl<'a> Parser<'a> {
     }
 
     #[inline]
-    pub(crate) fn bump(&mut self) -> Token {
+    pub(crate) fn bump(&mut self) -> Consumed<'a> {
         if let Some(span) = self.pending_gt.take() {
             self.last_ended_stmt = false;
-            return Token {
-                kind: TokenKind::Gt,
-                span,
-                leading_trivia: Vec::new(),
-                has_newline_before: false,
-            };
+            return Consumed { kind: &TokenKind::Gt, span };
         }
-        let tok = self.cur().clone();
+        let tok = self.cur();
         if !matches!(tok.kind, TokenKind::Eof) {
             self.last_ended_stmt = tok.kind.ends_stmt();
             self.pos += 1;
         }
-        tok
+        Consumed { kind: &tok.kind, span: tok.span }
     }
 
-    pub(crate) fn eat(&mut self, expected: &TokenKind) -> Option<Token> {
+    pub(crate) fn eat(&mut self, expected: &TokenKind) -> Option<Consumed<'a>> {
         if self.check(expected) {
             Some(self.bump())
         } else {
@@ -194,7 +196,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(crate) fn expect(&mut self, expected: &TokenKind, context: &str) -> Option<Token> {
+    pub(crate) fn expect(&mut self, expected: &TokenKind, context: &str) -> Option<Consumed<'a>> {
         if self.check(expected) {
             return Some(self.bump());
         }
