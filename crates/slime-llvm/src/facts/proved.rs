@@ -203,9 +203,6 @@ impl FnFacts {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ModuleFacts {
     pub(crate) fns: HashMap<FuncId, FnFacts>,
-    /// Intersection of `FnFacts::attr_tokens()` across every emitted function,
-    /// factored into `attributes #0`.
-    pub(crate) common_attrs: Vec<&'static str>,
 }
 
 impl ModuleFacts {
@@ -213,8 +210,9 @@ impl ModuleFacts {
         self.fns.get(&id)
     }
 
-    /// Formats attribute group `#0` and extra attribute groups `#1..#K` for
-    /// all functions in the module, returning `(fn_id -> group_id, attr_lines)`.
+    /// Formats attribute group `#0` (base target attributes only, shared by
+    /// runtime/SIMD/trap helpers) and extra groups `#1..#K` for user functions,
+    /// returning `(fn_id -> group_id, attr_lines)`.
     pub(crate) fn assign_attr_groups(
         &self,
         m: &Module,
@@ -233,8 +231,10 @@ impl ModuleFacts {
             buf.push_str(&format!("attributes #{id} = {{ {parts} }}\n"));
         };
 
-        push_group(0, &self.common_attrs, &mut out);
-        group_map.insert(self.common_attrs.clone(), 0);
+        // Keep `#0` free of proved effect attributes because runtime, trap,
+        // allocator, and SIMD adapter functions reference `#0` directly.
+        push_group(0, &[], &mut out);
+        group_map.insert(Vec::new(), 0);
         let mut next_id = 1usize;
 
         for f in &m.functions {
@@ -523,7 +523,18 @@ fn scan_direct(f: &Function, callees_out: &mut Vec<FuncId>) -> DirectSummary {
             }
         }
         match &bb.terminator {
-            Terminator::Call { callee, args, .. } => {
+            Terminator::Call { callee, args, dst, .. } => {
+                if let Some(d) = dst {
+                    if d.projections
+                        .iter()
+                        .any(|pr| matches!(pr, Projection::Index(_) | Projection::Downcast(_)))
+                    {
+                        s.has_trap = true;
+                    }
+                    if place_touches_indirection(f, d) {
+                        s.has_arg_write = true;
+                    }
+                }
                 match callee {
                     Operand::FuncRef(cid) => callees_out.push(*cid),
                     _ => {
@@ -707,6 +718,13 @@ fn param_is_written(f: &Function, lid: LocalId) -> bool {
                     return true;
                 }
                 _ => {}
+            }
+        }
+        if let Terminator::Call { dst: Some(d), .. } = &bb.terminator {
+            if d.local == lid
+                && d.projections.iter().any(|pr| matches!(pr, Projection::Deref))
+            {
+                return true;
             }
         }
     }
@@ -1176,7 +1194,6 @@ pub(crate) fn analyze_module(
     addr_taken.extend(m.user_drops.struct_drops.values().copied());
     addr_taken.extend(m.user_drops.enum_drops.values().copied());
     let mut fns = HashMap::with_capacity(n);
-    let mut common_attrs: Option<Vec<&'static str>> = None;
 
     for (fi, f) in m.functions.iter().enumerate() {
         let sum = closure[fi];
@@ -1280,18 +1297,10 @@ pub(crate) fn analyze_module(
             alias_params,
             defer_canon_nan: compute_defer_canon_nan(m, f),
         };
-        let toks = ff.attr_tokens();
-        common_attrs = Some(match common_attrs {
-            None => toks,
-            Some(prev) => prev.into_iter().filter(|t| toks.contains(t)).collect(),
-        });
         fns.insert(f.id, ff);
     }
 
-    ModuleFacts {
-        fns,
-        common_attrs: common_attrs.unwrap_or_default(),
-    }
+    ModuleFacts { fns }
 }
 
 #[cfg(test)]
@@ -1424,5 +1433,110 @@ mod tests {
             let got_t: Vec<_> = got_cl.iter().map(summary_tuple).collect();
             assert_eq!(got_t, exp_t, "case {case} closure mismatch");
         }
+    }
+
+    #[test]
+    fn call_dst_effects_and_clean_group_zero() {
+        let sp = slime_mir::Span::synthetic();
+        let mut m = Module::new("proved_call_dst");
+
+        let mut id_fn = Function::new("id_i32", Type::I32, sp);
+        let id_x = id_fn.add_param("x", Type::I32, false, sp);
+        let ib = id_fn.add_block();
+        id_fn.entry_block = ib;
+        id_fn.block_mut(ib).set_term(Terminator::Return {
+            value: Operand::copy_local(id_x),
+            span: sp,
+        });
+        let id_fid = m.add_function(id_fn);
+
+        // *out = id_i32(x) must be ArgMemReadWrite (not ArgMemRead).
+        let mut out_fn = Function::new("write_out_via_call", Type::Unit, sp);
+        out_fn.is_pub = true;
+        let out_p = out_fn.add_param(
+            "out",
+            Type::Ref {
+                inner: Box::new(Type::I32),
+                mutable: true,
+            },
+            false,
+            sp,
+        );
+        let out_x = out_fn.add_param("x", Type::I32, false, sp);
+        let ob0 = out_fn.add_block();
+        let ob1 = out_fn.add_block();
+        out_fn.entry_block = ob0;
+        out_fn.block_mut(ob0).set_term(Terminator::Call {
+            callee: Operand::FuncRef(id_fid),
+            args: vec![Operand::copy_local(out_x)],
+            dst: Some(Place {
+                local: out_p,
+                projections: vec![Projection::Deref],
+            }),
+            next: ob1,
+            span: sp,
+        });
+        out_fn.block_mut(ob1).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span: sp,
+        });
+        let out_fid = m.add_function(out_fn);
+
+        // s[i] = id_i32(x) can trap on bounds check so memory effect must stay Unknown.
+        let mut slice_fn = Function::new("write_slice_via_call", Type::Unit, sp);
+        slice_fn.is_pub = true;
+        let s_p = slice_fn.add_param(
+            "s",
+            Type::Slice {
+                elem: Box::new(Type::I32),
+                mutable: true,
+            },
+            false,
+            sp,
+        );
+        let s_i = slice_fn.add_param("i", Type::U64, false, sp);
+        let s_x = slice_fn.add_param("x", Type::I32, false, sp);
+        let sb0 = slice_fn.add_block();
+        let sb1 = slice_fn.add_block();
+        slice_fn.entry_block = sb0;
+        slice_fn.block_mut(sb0).set_term(Terminator::Call {
+            callee: Operand::FuncRef(id_fid),
+            args: vec![Operand::copy_local(s_x)],
+            dst: Some(Place {
+                local: s_p,
+                projections: vec![Projection::Index(s_i)],
+            }),
+            next: sb1,
+            span: sp,
+        });
+        slice_fn.block_mut(sb1).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span: sp,
+        });
+        let slice_fid = m.add_function(slice_fn);
+
+        let facts = analyze_module(&m, Target::Native, &[]);
+        assert_eq!(facts.fns[&out_fid].memory, MemoryEffect::ArgMemReadWrite);
+        assert!(facts.fns[&out_fid].willreturn);
+        assert_eq!(facts.fns[&slice_fid].memory, MemoryEffect::Unknown);
+        assert!(!facts.fns[&slice_fid].willreturn);
+
+        // Even when every MIR function is pure, attributes #0 must remain effect-free.
+        let mut pure_mod = Module::new("pure_only");
+        let mut pf = Function::new("pure_id", Type::I32, sp);
+        let px = pf.add_param("x", Type::I32, false, sp);
+        let pb = pf.add_block();
+        pf.entry_block = pb;
+        pf.block_mut(pb).set_term(Terminator::Return {
+            value: Operand::copy_local(px),
+            span: sp,
+        });
+        let pfid = pure_mod.add_function(pf);
+        let pure_facts = analyze_module(&pure_mod, Target::Native, &[]);
+        let (groups, ir) = pure_facts.assign_attr_groups(&pure_mod, "\"target-cpu\"=\"x86-64\"");
+        assert_eq!(ir.lines().next(), Some("attributes #0 = { \"target-cpu\"=\"x86-64\" }"));
+        let gid = groups[&pfid];
+        assert_ne!(gid, 0);
+        assert!(ir.contains(&format!("attributes #{gid} = {{ \"target-cpu\"=\"x86-64\" memory(none)")));
     }
 }
