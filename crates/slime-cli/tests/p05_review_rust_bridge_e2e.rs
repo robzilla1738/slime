@@ -175,8 +175,31 @@ fn main() {
 
 #[test]
 fn rust_bind_generated_package_passes_slime_check_and_forbid_trusted() {
-    let probe = Command::new("rustdoc").args(["+nightly", "--version"]).output();
-    if !probe.is_ok_and(|o| o.status.success()) {
+    let has_nightly = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["toolchain", "list"])
+        .output()
+        .is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout).lines().any(|l| {
+                    l.split_whitespace()
+                        .next()
+                        .is_some_and(|t| t == "nightly" || t.starts_with("nightly-"))
+                })
+        });
+    let ok_rustdoc = has_nightly
+        && Command::new("rustdoc")
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .args(["+nightly", "--version"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    let ok_cargo = ok_rustdoc
+        && Command::new("cargo")
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .args(["+nightly", "--version"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if !ok_cargo {
         eprintln!("skip: nightly rustdoc unavailable");
         return;
     }

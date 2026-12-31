@@ -35,7 +35,22 @@ impl Drop for TmpDir {
 }
 
 fn nightly_bin(tool: &str) -> Option<PathBuf> {
+    let list = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["toolchain", "list"])
+        .output()
+        .ok()?;
+    if !list.status.success()
+        || !String::from_utf8_lossy(&list.stdout).lines().any(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|t| t == "nightly" || t.starts_with("nightly-"))
+        })
+    {
+        return None;
+    }
     let out = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
         .args(["which", "--toolchain", "nightly", tool])
         .output()
         .ok()?;
@@ -43,7 +58,15 @@ fn nightly_bin(tool: &str) -> Option<PathBuf> {
         return None;
     }
     let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    p.is_file().then_some(p)
+    if !p.is_file() {
+        return None;
+    }
+    let ok = Command::new(&p)
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    ok.then_some(p)
 }
 
 fn rustc_bin() -> PathBuf {
@@ -434,7 +457,7 @@ fn doc_hidden_skipped_and_missing_reexports_emit_per_item_codes() {
 
 #[test]
 fn discover_dep_rustdoc_jsons_resolves_offline_cargo_graph() {
-    if nightly_bin("rustdoc").is_none() {
+    if nightly_bin("rustdoc").is_none() || nightly_bin("cargo").is_none() {
         eprintln!("SKIP: nightly rustdoc not installed");
         return;
     }

@@ -36,7 +36,22 @@ impl Drop for TmpDir {
 }
 
 fn nightly_rustdoc() -> Option<String> {
+    let list = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["toolchain", "list"])
+        .output()
+        .ok()?;
+    if !list.status.success()
+        || !String::from_utf8_lossy(&list.stdout).lines().any(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|t| t == "nightly" || t.starts_with("nightly-"))
+        })
+    {
+        return None;
+    }
     let out = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
         .args(["which", "--toolchain", "nightly", "rustdoc"])
         .output()
         .ok()?;
@@ -44,7 +59,20 @@ fn nightly_rustdoc() -> Option<String> {
         return None;
     }
     let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    PathBuf::from(&p).is_file().then_some(p)
+    if !PathBuf::from(&p).is_file() {
+        return None;
+    }
+    let ok_rustdoc = Command::new("rustdoc")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let ok_cargo = Command::new("cargo")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    (ok_rustdoc && ok_cargo).then_some(p)
 }
 
 fn run_rustdoc_json(
@@ -700,13 +728,7 @@ fn doc_hidden_items_in_json_must_not_leak_in_mono_ext_dep_or_prim_traits() {
 
 #[test]
 fn discover_dep_rustdoc_jsons_with_features_forwards_flags_and_rejects_injection() {
-    let Some(rustdoc_bin) = Command::new("rustup")
-        .args(["which", "--toolchain", "nightly", "rustdoc"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-    else {
+    let Some(rustdoc_bin) = nightly_rustdoc() else {
         eprintln!("SKIP: nightly rustdoc not installed");
         return;
     };

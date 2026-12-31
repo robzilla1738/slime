@@ -35,7 +35,22 @@ impl Drop for TmpDir {
 }
 
 fn nightly_rustdoc() -> Option<String> {
+    let list = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["toolchain", "list"])
+        .output()
+        .ok()?;
+    if !list.status.success()
+        || !String::from_utf8_lossy(&list.stdout).lines().any(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|t| t == "nightly" || t.starts_with("nightly-"))
+        })
+    {
+        return None;
+    }
     let out = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
         .args(["which", "--toolchain", "nightly", "rustdoc"])
         .output()
         .ok()?;
@@ -43,7 +58,20 @@ fn nightly_rustdoc() -> Option<String> {
         return None;
     }
     let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    PathBuf::from(&p).is_file().then_some(p)
+    if !PathBuf::from(&p).is_file() {
+        return None;
+    }
+    let ok_rustdoc = Command::new("rustdoc")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let ok_cargo = Command::new("cargo")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    (ok_rustdoc && ok_cargo).then_some(p)
 }
 
 #[test]
