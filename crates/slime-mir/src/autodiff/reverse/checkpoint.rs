@@ -19,10 +19,78 @@ use super::emit::{
 };
 use super::{add_frame_struct, build_return_type, setup_reverse_params_and_adjoints, RevSetup};
 
-// Slot zero stays pinned at iteration zero. For larger buffers,
-// compaction keeps even slots and doubles the stride. Rechecking
-// alignment before insertion preserves slot k = iteration k * stride,
-// including odd capacities. Every replay request precedes loop exit.
+// Write checked arithmetic straight into the counter. The old value is
+// read before the assignment and a failed operation still traps.
+pub(super) fn update_counter(ctx: &mut EmitCtx<'_>, id: LocalId, op: BinOp, amount: u32) {
+    ctx.assign(Place::local(id), Rvalue::BinaryOp {
+        op,
+        lhs: Operand::copy_local(id),
+        rhs: Operand::Const(ConstValue::U32(amount)),
+    });
+}
+
+// A full buffer holds iterations 0, stride, ..., (slots-1)*stride. The
+// next aligned iteration is slots*stride. Keep indices 0, 2, 4, ...,
+// double the stride, and append this iteration only for even capacities.
+// An odd capacity leaves it exactly halfway to the next checkpoint.
+pub(super) fn insert_checkpoint(
+    ctx: &mut EmitCtx<'_>,
+    iter: LocalId,
+    buffer: LocalId,
+    len: LocalId,
+    stride: LocalId,
+    slots: usize,
+    snapshot: Rvalue,
+) {
+    let append = |c: &mut EmitCtx<'_>| {
+        c.assign(Place::local(buffer).index(len), snapshot);
+        update_counter(c, len, BinOp::CheckedAdd, 1);
+    };
+    let zero = Operand::Const(ConstValue::U32(0));
+    if slots == 1 {
+        let empty = ctx.binop(BinOp::Eq, Type::Bool, Operand::copy_local(len), zero);
+        ctx.branch_if(Operand::copy_local(empty), append, |_| {});
+        return;
+    }
+    let rem = ctx.binop(BinOp::CheckedRem, Type::U32, Operand::copy_local(iter), Operand::copy_local(stride));
+    let aligned = ctx.binop(BinOp::Eq, Type::Bool, Operand::copy_local(rem), zero);
+    ctx.branch_if(Operand::copy_local(aligned), |c| {
+        let capacity = Operand::Const(ConstValue::U32(slots as u32));
+        let full = c.binop(BinOp::Ge, Type::Bool, Operand::copy_local(len), capacity.clone());
+        let compact = |c: &mut EmitCtx<'_>| compact_buffer(c, buffer, len, stride, capacity);
+        if slots % 2 == 0 {
+            c.branch_if(Operand::copy_local(full), compact, |_| {});
+            append(c);
+        } else {
+            c.branch_if(Operand::copy_local(full), compact, append);
+        }
+    }, |_| {});
+}
+
+fn compact_buffer(c: &mut EmitCtx<'_>, buffer: LocalId, len: LocalId, stride: LocalId, capacity: Operand) {
+    let j = c.assign_new("__ad_cj", Type::U32, Rvalue::Use(Operand::Const(ConstValue::U32(1))));
+    let header = c.func.add_block();
+    let body = c.func.add_block();
+    let done = c.func.add_block();
+    c.func.blocks[c.cur_bb.index()].set_term(Terminator::Goto(header));
+    c.cur_bb = header;
+    let src = c.binop(BinOp::CheckedMul, Type::U32, Operand::copy_local(j), Operand::Const(ConstValue::U32(2)));
+    let more = c.binop(BinOp::Lt, Type::Bool, Operand::copy_local(src), capacity);
+    c.func.blocks[header.index()].set_term(Terminator::Branch {
+        cond: Operand::copy_local(more), then_block: body, else_block: done, span: c.span,
+    });
+    c.cur_bb = body;
+    let entry = Operand::Copy(Place::local(buffer).index(src));
+    c.assign(Place::local(buffer).index(j), Rvalue::Use(entry));
+    update_counter(c, j, BinOp::CheckedAdd, 1);
+    c.func.blocks[body.index()].set_term(Terminator::Goto(header));
+    c.cur_bb = done;
+    c.assign(Place::local(len), Rvalue::Use(Operand::copy_local(j)));
+    update_counter(c, stride, BinOp::CheckedMul, 2);
+}
+
+// Every replay request precedes loop exit. Checkpoint k holds iteration
+// k * stride, except a single pinned checkpoint always serves slot zero.
 pub(super) fn checkpoint_slot(ctx: &mut EmitCtx<'_>, iter: LocalId, stride: LocalId, slots: usize) -> LocalId {
     if slots == 1 {
         ctx.assign_new("__ad_bk", Type::U32, Rvalue::Use(Operand::Const(ConstValue::U32(0))))
@@ -298,69 +366,11 @@ pub(super) fn build_checkpointed_reverse(
     // Emit forward loop header with online checkpoint compaction.
     {
         let mut ctx = EmitCtx::new(&mut out, fwd_loop_hdr, span);
-        // Save checkpoint if `cur_iter % cp_stride == 0` (always save iter=0 into cp_buf[0]).
-        let rem = ctx.binop(BinOp::CheckedRem, Type::U32, Operand::copy_local(cur_iter), Operand::copy_local(cp_stride));
-        let should_cp = ctx.binop(BinOp::Eq, Type::Bool, Operand::copy_local(rem), Operand::Const(ConstValue::U32(0)));
-        let allow_more = if checkpoint_slots == 1 {
-            ctx.binop(BinOp::Eq, Type::Bool, Operand::copy_local(cp_len), Operand::Const(ConstValue::U32(0)))
-        } else {
-            ctx.assign_new("__ad_am", Type::Bool, Rvalue::Use(Operand::Const(ConstValue::Bool(true))))
-        };
-        let do_cp = ctx.binop(BinOp::And, Type::Bool, Operand::copy_local(should_cp), Operand::copy_local(allow_more));
-        ctx.branch_if(
-            Operand::copy_local(do_cp),
-            |c| {
-                if checkpoint_slots > 1 {
-                    let is_full = c.binop(BinOp::Ge, Type::Bool, Operand::copy_local(cp_len), Operand::Const(ConstValue::U32(checkpoint_slots as u32)));
-                    c.branch_if(
-                        Operand::copy_local(is_full),
-                        |c2| {
-                            // Keep slot 0 pinned at iter 0; compact slots 2, 4, ... -> 1, 2, ...
-                            let j = c2.assign_new("__ad_cj", Type::U32, Rvalue::Use(Operand::Const(ConstValue::U32(1))));
-                            let chdr = c2.func.add_block();
-                            let cbody = c2.func.add_block();
-                            let cend = c2.func.add_block();
-                            let prev = c2.cur_bb;
-                            c2.func.blocks[prev.index()].set_term(Terminator::Goto(chdr));
-                            let mut hc = EmitCtx::new(c2.func, chdr, span);
-                            let src_i = hc.binop(BinOp::CheckedMul, Type::U32, Operand::copy_local(j), Operand::Const(ConstValue::U32(2)));
-                            let cont = hc.binop(BinOp::Lt, Type::Bool, Operand::copy_local(src_i), Operand::Const(ConstValue::U32(checkpoint_slots as u32)));
-                            let hcur = hc.cur_bb;
-                            hc.func.blocks[hcur.index()].set_term(Terminator::Branch { cond: Operand::copy_local(cont), then_block: cbody, else_block: cend, span });
-                            let mut bc = EmitCtx::new(c2.func, cbody, span);
-                            let val = Operand::Copy(Place::local(cp_buf).index(src_i));
-                            bc.assign(Place::local(cp_buf).index(j), Rvalue::Use(val));
-                            let jnext = bc.binop(BinOp::CheckedAdd, Type::U32, Operand::copy_local(j), Operand::Const(ConstValue::U32(1)));
-                            bc.assign(Place::local(j), Rvalue::Use(Operand::copy_local(jnext)));
-                            let bcur = bc.cur_bb;
-                            bc.func.blocks[bcur.index()].set_term(Terminator::Goto(chdr));
-                            c2.cur_bb = cend;
-                            c2.assign(Place::local(cp_len), Rvalue::Use(Operand::copy_local(j)));
-                            let st2 = c2.binop(BinOp::CheckedMul, Type::U32, Operand::copy_local(cp_stride), Operand::Const(ConstValue::U32(2)));
-                            c2.assign(Place::local(cp_stride), Rvalue::Use(Operand::copy_local(st2)));
-                        },
-                        |_| {},
-                    );
-                }
-                // Re-check stride alignment after doubling so odd `checkpoint_slots` keep uniform 2^k spacing.
-                let rem2 = c.binop(BinOp::CheckedRem, Type::U32, Operand::copy_local(cur_iter), Operand::copy_local(cp_stride));
-                let still_aligned = c.binop(BinOp::Eq, Type::Bool, Operand::copy_local(rem2), Operand::Const(ConstValue::U32(0)));
-                c.branch_if(
-                    Operand::copy_local(still_aligned),
-                    |wc| {
-                        let mut ops = vec![Operand::copy_local(cur_iter)];
-                        for &ll in &live_state {
-                            ops.push(Operand::copy_local(map_local(ll)));
-                        }
-                        let snap = wc.assign_new("__ad_snap", Type::Struct(cp_sid), Rvalue::Aggregate { kind: AggregateKind::Struct(cp_sid), operands: ops });
-                        wc.assign(Place::local(cp_buf).index(cp_len), Rvalue::Use(Operand::copy_local(snap)));
-                        let nl = wc.binop(BinOp::CheckedAdd, Type::U32, Operand::copy_local(cp_len), Operand::Const(ConstValue::U32(1)));
-                        wc.assign(Place::local(cp_len), Rvalue::Use(Operand::copy_local(nl)));
-                    },
-                    |_| {},
-                );
-            },
-            |_| {},
+        let mut operands = vec![Operand::copy_local(cur_iter)];
+        operands.extend(live_state.iter().map(|&ll| Operand::copy_local(map_local(ll))));
+        insert_checkpoint(
+            &mut ctx, cur_iter, cp_buf, cp_len, cp_stride, checkpoint_slots,
+            Rvalue::Aggregate { kind: AggregateKind::Struct(cp_sid), operands },
         );
         // Zero `iter_frame` bools before running one body iteration.
         let z_fr = emit_zero_struct(module, ctx.func, ctx.cur_bb, iter_sid, span);
@@ -377,8 +387,7 @@ pub(super) fn build_checkpointed_reverse(
             &mut |c, _from| {
                 let slot = c.binop(BinOp::CheckedRem, Type::U32, Operand::copy_local(cur_iter), Operand::Const(ConstValue::U32(window_iters as u32)));
                 c.assign(Place::local(win_buf).index(slot), Rvalue::Use(Operand::copy_local(iter_frame)));
-                let ni = c.binop(BinOp::CheckedAdd, Type::U32, Operand::copy_local(cur_iter), Operand::Const(ConstValue::U32(1)));
-                c.assign(Place::local(cur_iter), Rvalue::Use(Operand::copy_local(ni)));
+                update_counter(c, cur_iter, BinOp::CheckedAdd, 1);
                 fwd_loop_hdr
             },
             &|c, target, from| {
@@ -485,8 +494,7 @@ pub(super) fn build_checkpointed_reverse(
         });
 
         let mut sctx = EmitCtx::new(&mut out, step_bb, span);
-        let ri1 = sctx.binop(BinOp::CheckedSub, Type::U32, Operand::copy_local(rev_iter), Operand::Const(ConstValue::U32(1)));
-        sctx.assign(Place::local(rev_iter), Rvalue::Use(Operand::copy_local(ri1)));
+        update_counter(&mut sctx, rev_iter, BinOp::CheckedSub, 1);
 
         // Reverse indices strictly decrease, starting below total_iters.
         // Each refill ends just past the current index, so only the lower
@@ -538,8 +546,7 @@ pub(super) fn build_checkpointed_reverse(
                             },
                             |_| {},
                         );
-                        let ri_n = c.binop(BinOp::CheckedAdd, Type::U32, Operand::copy_local(replay_iter), Operand::Const(ConstValue::U32(1)));
-                        c.assign(Place::local(replay_iter), Rvalue::Use(Operand::copy_local(ri_n)));
+                        update_counter(c, replay_iter, BinOp::CheckedAdd, 1);
                         rhdr
                     },
                     &|_, _, _| rdone,
