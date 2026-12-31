@@ -180,7 +180,6 @@ fn add_case(
     tol: f64,
     budget: MemoryBudget,
 ) {
-    let fname = m.functions[fid.index()].name.clone();
     let rev = build_reverse_grad(
         m,
         fid,
@@ -208,7 +207,6 @@ fn add_case(
     wrap_proj(m, &ry, rev.func_id, rty.clone(), vec![Projection::Field(0)], None);
     wrap_proj(m, &rd, rev.func_id, rty, vec![Projection::Field(1)], None);
     wrap_proj(m, &fd, fwd.func_id, fty, vec![Projection::Field(1)], Some(1.0));
-    let _ = fname;
     cases.push((name.to_owned(), x, tol, 0.0, ry, rd, fd));
 }
 

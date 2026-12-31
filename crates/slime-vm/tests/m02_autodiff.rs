@@ -2291,6 +2291,79 @@ fn closure_regressions_terminator_shadow_and_budget_frames() {
         assert_eq!(as_f64(&by).to_bits(), as_f64(&uy).to_bits());
         assert_close("borrow_loop_bounded", as_f64(&bd), as_f64(&ud), 1e-12, 1e-12);
     }
+    // 4c. Pre-loop cross-block `&mut` borrows fail closed cleanly with `E_AD_BUDGET_EXCEEDED`
+    //     (zero `E_USE_UNINIT`), and straight-line chained `&mut` reborrows verify & match `Unlimited`.
+    for (name, use_in_b0) in [("preloop_xblk_mut", false), ("preloop_xblk_both", true)] {
+        let mut m = Module::new(name);
+        let (fid, b0) = new_fn(&mut m, name, &[("x", Type::F64)], Type::F64);
+        let a = local(&mut m, fid, "a", Type::F64);
+        let rm = local(&mut m, fid, "rm", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+        let t = local(&mut m, fid, "t", Type::F64);
+        let i = local(&mut m, fid, "i", Type::I32);
+        let c = local(&mut m, fid, "c", Type::Bool);
+        let b1 = m.functions[fid.index()].add_block();
+        let hdr = m.functions[fid.index()].add_block();
+        let body = m.functions[fid.index()].add_block();
+        let exit = m.functions[fid.index()].add_block();
+        push_assign(&mut m, fid, b0, a, Rvalue::Use(Operand::copy_local(LocalId(0))));
+        push_assign(&mut m, fid, b0, rm, Rvalue::Borrow { mutable: true, place: Place::local(a) });
+        if use_in_b0 {
+            push_assign(&mut m, fid, b0, t, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::Copy(Place::local(rm).deref()), rhs: Operand::Const(ConstValue::F64(2.0)) });
+            m.functions[fid.index()].blocks[b0.index()].push(Statement::Assign { place: Place::local(rm).deref(), rvalue: Rvalue::Use(Operand::copy_local(t)), span: sp() });
+        }
+        m.functions[fid.index()].blocks[b0.index()].set_term(Terminator::Goto(b1));
+        push_assign(&mut m, fid, b1, t, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::Copy(Place::local(rm).deref()), rhs: Operand::Const(ConstValue::F64(3.0)) });
+        m.functions[fid.index()].blocks[b1.index()].push(Statement::Assign { place: Place::local(rm).deref(), rvalue: Rvalue::Use(Operand::copy_local(t)), span: sp() });
+        push_assign(&mut m, fid, b1, i, Rvalue::Use(Operand::Const(ConstValue::I32(0))));
+        m.functions[fid.index()].blocks[b1.index()].set_term(Terminator::Goto(hdr));
+        push_assign(&mut m, fid, hdr, c, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(3)) });
+        m.functions[fid.index()].blocks[hdr.index()].set_term(Terminator::Branch { cond: Operand::copy_local(c), then_block: body, else_block: exit, span: sp() });
+        push_assign(&mut m, fid, body, a, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(a), rhs: Operand::copy_local(LocalId(0)) });
+        push_assign(&mut m, fid, body, i, Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(1)) });
+        m.functions[fid.index()].blocks[body.index()].set_term(Terminator::Goto(hdr));
+        set_ret(&mut m, fid, exit, Operand::copy_local(a));
+
+        let err = build_reverse_grad(&mut m, fid, &AutodiffOptions { memory_budget: MemoryBudget::Bytes(1024), ..Default::default() })
+            .expect_err("cross-block pre-loop borrow must fail closed");
+        assert_eq!(err.code, "E_AD_BUDGET_EXCEEDED", "{name}");
+    }
+    {
+        let mut m = Module::new("preloop_chained_mut_borrow");
+        let (fid, b0) = new_fn(&mut m, "chloop", &[("x", Type::F64)], Type::F64);
+        let a = local(&mut m, fid, "a", Type::F64);
+        let rty = Type::Ref { mutable: true, inner: Box::new(Type::F64) };
+        let rm1 = local(&mut m, fid, "rm1", rty.clone());
+        let rm2 = local(&mut m, fid, "rm2", rty);
+        let t = local(&mut m, fid, "t", Type::F64);
+        let i = local(&mut m, fid, "i", Type::I32);
+        let c = local(&mut m, fid, "c", Type::Bool);
+        let hdr = m.functions[fid.index()].add_block();
+        let body = m.functions[fid.index()].add_block();
+        let exit = m.functions[fid.index()].add_block();
+        push_assign(&mut m, fid, b0, a, Rvalue::Use(Operand::copy_local(LocalId(0))));
+        push_assign(&mut m, fid, b0, rm1, Rvalue::Borrow { mutable: true, place: Place::local(a) });
+        push_assign(&mut m, fid, b0, rm2, Rvalue::Borrow { mutable: true, place: Place::local(rm1).deref() });
+        push_assign(&mut m, fid, b0, t, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::Copy(Place::local(rm2).deref()), rhs: Operand::Const(ConstValue::F64(3.0)) });
+        m.functions[fid.index()].blocks[b0.index()].push(Statement::Assign { place: Place::local(rm2).deref(), rvalue: Rvalue::Use(Operand::copy_local(t)), span: sp() });
+        push_assign(&mut m, fid, b0, i, Rvalue::Use(Operand::Const(ConstValue::I32(0))));
+        m.functions[fid.index()].blocks[b0.index()].set_term(Terminator::Goto(hdr));
+        push_assign(&mut m, fid, hdr, c, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(4)) });
+        m.functions[fid.index()].blocks[hdr.index()].set_term(Terminator::Branch { cond: Operand::copy_local(c), then_block: body, else_block: exit, span: sp() });
+        push_assign(&mut m, fid, body, a, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(a), rhs: Operand::copy_local(LocalId(0)) });
+        push_assign(&mut m, fid, body, i, Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(1)) });
+        m.functions[fid.index()].blocks[body.index()].set_term(Terminator::Goto(hdr));
+        set_ret(&mut m, fid, exit, Operand::copy_local(a));
+
+        let unlim = build_reverse_grad(&mut m, fid, &AutodiffOptions { generated_name: Some("ch_u".into()), ..Default::default() }).expect("unlim chloop");
+        let bounded = build_reverse_grad(&mut m, fid, &AutodiffOptions { memory_budget: MemoryBudget::Bytes(1024), generated_name: Some("ch_b".into()), ..Default::default() }).expect("bounded chloop");
+        verify_all(&mut m).expect("verify chloop");
+        assert_eq!(bounded.stats.checkpointed_loops, 1);
+        assert!(bounded.stats.estimated_tape_bytes <= 1024);
+        let (uy, ud) = as_pair(run_vm(&m, &unlim.func_name, vec![Value::F64(1.15)]).0);
+        let (by, bd) = as_pair(run_vm(&m, &bounded.func_name, vec![Value::F64(1.15)]).0);
+        assert_eq!(as_f64(&by).to_bits(), as_f64(&uy).to_bits());
+        assert_close("preloop_chained_mut_borrow", as_f64(&bd), as_f64(&ud), 1e-12, 1e-12);
+    }
 
     // 5. Overwritten borrow index before terminator use: `arr=[x,0.2]; i=0; r=&mut arr[i]; i=1; y=asin(*r)`.
     verify_scalar_1d_f64(

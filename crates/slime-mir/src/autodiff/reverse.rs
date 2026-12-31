@@ -590,11 +590,10 @@ fn loop_mutates_borrowed_state(func: &Function, lp: &NaturalLoop) -> bool {
             }
             if args.iter().any(|a| {
                 matches!(a, Operand::Copy(p) | Operand::Move(p)
-                    if !local_borrows.contains(&(b, p.local))
-                        && matches!(func.locals[p.local.index()].ty,
-                            Type::Ref { mutable: true, .. }
-                            | Type::Slice { mutable: true, .. }
-                            | Type::ColumnsView { mutable: true, .. }))
+                    if matches!(func.locals[p.local.index()].ty,
+                        Type::Ref { mutable: true, .. }
+                        | Type::Slice { mutable: true, .. }
+                        | Type::ColumnsView { mutable: true, .. }))
             }) {
                 return true;
             }

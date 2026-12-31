@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ir::{Function, Module, Operand, Place, Projection, Rvalue, Statement};
 use crate::types::{BlockId, LocalId, Type};
 
-use super::super::cfg::CfgInfo;
+use super::super::cfg::{record_term_defs, CfgInfo};
 use super::super::derivatives::EmitCtx;
 use super::super::types::{emit_accum_into, emit_zero_value, TangentMap};
 use super::super::AutodiffError;
@@ -62,6 +62,11 @@ pub(super) fn collect_borrow_ctx(
                 block_uses.entry(u).or_default().insert(bb.id);
             }
         }
+        let mut tdefs = BTreeSet::new();
+        record_term_defs(&bb.terminator, &mut tdefs);
+        for l in tdefs {
+            block_uses.entry(l).or_default().insert(bb.id);
+        }
         let mut tr = Vec::new();
         record_term_reads(&bb.terminator, &mut tr);
         for u in tr {
@@ -96,33 +101,32 @@ pub(super) fn collect_borrow_ctx(
                             Rvalue::Subslice { .. } => {
                                 return Err(AutodiffError::new(
                                     "E_AD_ALIASED_VIEW",
-                                    "subslice created inside a checkpointed loop cannot be safely reversed",
+                                    "subslice cannot be safely reversed under MemoryBudget::Bytes",
                                     &orig.name,
                                     stmt.span(),
                                 ));
                             }
                             Rvalue::Borrow { mutable, place: src } => {
-                                let in_loop = cfg.in_loop.contains(&bb.id);
-                                if in_loop {
-                                    let single_block = block_uses
-                                        .get(&place.local)
-                                        .is_none_or(|bs| bs.len() <= 1);
-                                    if !single_block {
-                                        return Err(AutodiffError::new(
-                                            "E_AD_BUDGET_EXCEEDED",
-                                            "cross-block borrow escaping inside a loop cannot be checkpointed under MemoryBudget::Bytes",
-                                            &orig.name,
-                                            stmt.span(),
-                                        ));
-                                    }
-                                    if src.projections.iter().any(|pr| matches!(pr, Projection::Index(_))) {
-                                        return Err(AutodiffError::new(
-                                            "E_AD_BUDGET_EXCEEDED",
-                                            "loop-internal borrow with dynamic index projection cannot be checkpointed under MemoryBudget::Bytes",
-                                            &orig.name,
-                                            stmt.span(),
-                                        ));
-                                    }
+                                let single_block = block_uses
+                                    .get(&place.local)
+                                    .is_none_or(|bs| bs.len() <= 1);
+                                if !single_block {
+                                    return Err(AutodiffError::new(
+                                        "E_AD_BUDGET_EXCEEDED",
+                                        "cross-block borrow cannot be checkpointed under MemoryBudget::Bytes",
+                                        &orig.name,
+                                        stmt.span(),
+                                    ));
+                                }
+                                if cfg.in_loop.contains(&bb.id)
+                                    && src.projections.iter().any(|pr| matches!(pr, Projection::Index(_)))
+                                {
+                                    return Err(AutodiffError::new(
+                                        "E_AD_BUDGET_EXCEEDED",
+                                        "loop-internal borrow with dynamic index projection cannot be checkpointed under MemoryBudget::Bytes",
+                                        &orig.name,
+                                        stmt.span(),
+                                    ));
                                 }
                                 let src_adj = resolve_src_adj(src.local, &env, &resolved_sites, adj_local, &orig.name, stmt.span())?;
                                 if let Some(d_src) = src_adj {
@@ -152,36 +156,38 @@ pub(super) fn collect_borrow_ctx(
                                         ));
                                     }
                                     let parent_aid = shadow_aid_set.contains(&d_src.local).then_some(d_src.local);
+                                    let imm_inner_dty = if !*mutable {
+                                        if let Type::Ref { mutable: false, inner } = &pty {
+                                            tmap.value_tangent_type(module, inner)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
                                     if !*mutable {
-                                        let Type::Ref { inner, .. } = &pty else {
-                                            return Err(AutodiffError::new(
-                                                "E_AD_INTERNAL",
-                                                "expected Ref type on immutable borrow",
-                                                &orig.name,
+                                        if let Some(d_inner) = imm_inner_dty {
+                                            let aid = out.add_local(
+                                                format!("adj_imm_{}_{}", place.local.0, si),
+                                                d_inner.clone(),
+                                                true,
                                                 stmt.span(),
-                                            ));
-                                        };
-                                        let d_inner = tmap.value_tangent_type(module, inner).unwrap_or_else(|| (**inner).clone());
-                                        let aid = out.add_local(
-                                            format!("adj_imm_{}_{}", place.local.0, si),
-                                            d_inner.clone(),
-                                            true,
-                                            stmt.span(),
-                                        );
-                                        imm_flush_locals.push(aid);
-                                        imm_flushes.insert(
-                                            (bb.id, si),
-                                            ImmFlush {
-                                                aid,
-                                                ty: d_inner,
-                                                dst: Place { local: d_src.local, projections: projs },
-                                                parent_aid,
-                                            },
-                                        );
-                                        resolved_sites.insert(
-                                            (bb.id, si),
-                                            BorrowAdj { local: aid, is_owned_value: true },
-                                        );
+                                            );
+                                            imm_flush_locals.push(aid);
+                                            imm_flushes.insert(
+                                                (bb.id, si),
+                                                ImmFlush {
+                                                    aid,
+                                                    ty: d_inner,
+                                                    dst: Place { local: d_src.local, projections: projs },
+                                                    parent_aid,
+                                                },
+                                            );
+                                            resolved_sites.insert(
+                                                (bb.id, si),
+                                                BorrowAdj { local: aid, is_owned_value: true },
+                                            );
+                                        }
                                     } else {
                                         let dty = out.locals[d_src.local.index()].ty.clone();
                                         let target_ty = tmap.value_tangent_type(module, &pty).unwrap_or(Type::Ref {
@@ -260,6 +266,32 @@ pub(super) fn collect_borrow_ctx(
                     .entry((b, pid))
                     .and_modify(|prev| *prev = (*prev).max(si))
                     .or_insert(si);
+            }
+        }
+    }
+    // Propagate `last_use` and `used_in_term` from child `ShadowBind`s to their `parent_aid`
+    // so parent refs are emitted before child reborrows in reverse order.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for sb in &shadow_binds {
+            let Some(pa) = sb.parent_aid else {
+                continue;
+            };
+            if !shadow_aid_set.contains(&pa) {
+                continue;
+            }
+            if used_in_term.contains(&(sb.def_bb, sb.aid))
+                && used_in_term.insert((sb.def_bb, pa))
+            {
+                changed = true;
+            }
+            if let Some(&csi) = last_use.get(&(sb.def_bb, sb.aid)) {
+                let slot = last_use.entry((sb.def_bb, pa)).or_insert(csi);
+                if csi > *slot {
+                    *slot = csi;
+                    changed = true;
+                }
             }
         }
     }
