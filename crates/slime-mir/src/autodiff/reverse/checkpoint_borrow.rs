@@ -238,6 +238,49 @@ pub(super) fn collect_borrow_ctx(
         }
     }
 
+    // Fail closed if any local borrow adjoint (including `Rvalue::Use` move/copy aliases)
+    // escapes its defining block; checkpointed reverse mode only emits block-local borrows.
+    let mut def_bb_of: BTreeMap<LocalId, BlockId> = shadow_binds
+        .iter()
+        .map(|sb| (sb.aid, sb.def_bb))
+        .collect();
+    for (&(b, _), fl) in &imm_flushes {
+        def_bb_of.insert(fl.aid, b);
+    }
+    let check_local_aid = |b: BlockId, aid: LocalId| -> Result<(), AutodiffError> {
+        if let Some(&db) = def_bb_of.get(&aid) {
+            if b != db {
+                return Err(AutodiffError::new(
+                    "E_AD_BUDGET_EXCEEDED",
+                    "cross-block borrow alias cannot be checkpointed under MemoryBudget::Bytes",
+                    &orig.name,
+                    orig.span,
+                ));
+            }
+        }
+        Ok(())
+    };
+    for (&(b, _), env) in &stmt_borrow_env {
+        for ba in env.values() {
+            check_local_aid(b, ba.local)?;
+        }
+    }
+    for (&b, env) in &term_borrow_env {
+        for ba in env.values() {
+            check_local_aid(b, ba.local)?;
+        }
+    }
+    for (&(b, _), fl) in &imm_flushes {
+        if let Some(pid) = fl.parent_aid {
+            check_local_aid(b, pid)?;
+        }
+    }
+    for sb in &shadow_binds {
+        if let Some(pid) = sb.parent_aid {
+            check_local_aid(sb.def_bb, pid)?;
+        }
+    }
+
     // Schedule each shadow bind immediately before its last reverse use within the block
     // (or before the block terminator if used only there).
     let mut last_use: BTreeMap<(BlockId, LocalId), usize> = BTreeMap::new();

@@ -2364,6 +2364,73 @@ fn closure_regressions_terminator_shadow_and_budget_frames() {
         assert_eq!(as_f64(&by).to_bits(), as_f64(&uy).to_bits());
         assert_close("preloop_chained_mut_borrow", as_f64(&bd), as_f64(&ud), 1e-12, 1e-12);
     }
+    // 4d. Move/copy aliases escaping their defining block must also fail closed with `E_AD_BUDGET_EXCEEDED`.
+    for (name, is_mut) in [("move_alias_escape_mut", true), ("move_alias_escape_imm", false)] {
+        let mut m = Module::new(name);
+        let (fid, b0) = new_fn(&mut m, name, &[("x", Type::F64)], Type::F64);
+        let a = local(&mut m, fid, "a", Type::F64);
+        let rty = Type::Ref { mutable: is_mut, inner: Box::new(Type::F64) };
+        let r1 = local(&mut m, fid, "r1", rty.clone());
+        let r2 = local(&mut m, fid, "r2", rty);
+        let t = local(&mut m, fid, "t", Type::F64);
+        let i = local(&mut m, fid, "i", Type::I32);
+        let c = local(&mut m, fid, "c", Type::Bool);
+        let b1 = m.functions[fid.index()].add_block();
+        let hdr = m.functions[fid.index()].add_block();
+        let body = m.functions[fid.index()].add_block();
+        let exit = m.functions[fid.index()].add_block();
+        push_assign(&mut m, fid, b0, a, Rvalue::Use(Operand::copy_local(LocalId(0))));
+        push_assign(&mut m, fid, b0, r1, Rvalue::Borrow { mutable: is_mut, place: Place::local(a) });
+        push_assign(&mut m, fid, b0, r2, Rvalue::Use(Operand::Move(Place::local(r1))));
+        m.functions[fid.index()].blocks[b0.index()].set_term(Terminator::Goto(b1));
+        push_assign(&mut m, fid, b1, t, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::Copy(Place::local(r2).deref()), rhs: Operand::Const(ConstValue::F64(3.0)) });
+        if is_mut {
+            m.functions[fid.index()].blocks[b1.index()].push(Statement::Assign { place: Place::local(r2).deref(), rvalue: Rvalue::Use(Operand::copy_local(t)), span: sp() });
+        } else {
+            push_assign(&mut m, fid, b1, a, Rvalue::Use(Operand::copy_local(t)));
+        }
+        push_assign(&mut m, fid, b1, i, Rvalue::Use(Operand::Const(ConstValue::I32(0))));
+        m.functions[fid.index()].blocks[b1.index()].set_term(Terminator::Goto(hdr));
+        push_assign(&mut m, fid, hdr, c, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(3)) });
+        m.functions[fid.index()].blocks[hdr.index()].set_term(Terminator::Branch { cond: Operand::copy_local(c), then_block: body, else_block: exit, span: sp() });
+        push_assign(&mut m, fid, body, a, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(a), rhs: Operand::copy_local(LocalId(0)) });
+        push_assign(&mut m, fid, body, i, Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(1)) });
+        m.functions[fid.index()].blocks[body.index()].set_term(Terminator::Goto(hdr));
+        set_ret(&mut m, fid, exit, Operand::copy_local(a));
+
+        let err = build_reverse_grad(&mut m, fid, &AutodiffOptions { memory_budget: MemoryBudget::Bytes(1024), ..Default::default() })
+            .expect_err("move-alias cross-block escape must fail closed");
+        assert_eq!(err.code, "E_AD_BUDGET_EXCEEDED", "{name}");
+    }
+    {
+        // In-loop move-alias escaping across loop exit: `hdr -> body(r1=&mut a; r2=move r1; exit) -> exit(*r2)`.
+        let mut m = Module::new("move_alias_escape_in_loop");
+        let (fid, entry) = new_fn(&mut m, "loop_esc", &[("x", Type::F64)], Type::F64);
+        let a = local(&mut m, fid, "a", Type::F64);
+        let rty = Type::Ref { mutable: true, inner: Box::new(Type::F64) };
+        let r1 = local(&mut m, fid, "r1", rty.clone());
+        let r2 = local(&mut m, fid, "r2", rty);
+        let t = local(&mut m, fid, "t", Type::F64);
+        let i = local(&mut m, fid, "i", Type::I32);
+        let c = local(&mut m, fid, "c", Type::Bool);
+        let hdr = m.functions[fid.index()].add_block();
+        let body = m.functions[fid.index()].add_block();
+        let exit = m.functions[fid.index()].add_block();
+        push_assign(&mut m, fid, entry, a, Rvalue::Use(Operand::copy_local(LocalId(0))));
+        push_assign(&mut m, fid, entry, i, Rvalue::Use(Operand::Const(ConstValue::I32(0))));
+        m.functions[fid.index()].blocks[entry.index()].set_term(Terminator::Goto(hdr));
+        push_assign(&mut m, fid, hdr, c, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(1)) });
+        m.functions[fid.index()].blocks[hdr.index()].set_term(Terminator::Branch { cond: Operand::copy_local(c), then_block: body, else_block: exit, span: sp() });
+        push_assign(&mut m, fid, body, r1, Rvalue::Borrow { mutable: true, place: Place::local(a) });
+        push_assign(&mut m, fid, body, r2, Rvalue::Use(Operand::Move(Place::local(r1))));
+        push_assign(&mut m, fid, body, i, Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(1)) });
+        m.functions[fid.index()].blocks[body.index()].set_term(Terminator::Branch { cond: Operand::copy_local(c), then_block: exit, else_block: hdr, span: sp() });
+        push_assign(&mut m, fid, exit, t, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::Copy(Place::local(r2).deref()), rhs: Operand::Const(ConstValue::F64(3.0)) });
+        set_ret(&mut m, fid, exit, Operand::copy_local(t));
+        let err = build_reverse_grad(&mut m, fid, &AutodiffOptions { memory_budget: MemoryBudget::Bytes(1024), ..Default::default() })
+            .expect_err("in-loop move-alias escape must fail closed");
+        assert_eq!(err.code, "E_AD_BUDGET_EXCEEDED", "move_alias_escape_in_loop");
+    }
 
     // 5. Overwritten borrow index before terminator use: `arr=[x,0.2]; i=0; r=&mut arr[i]; i=1; y=asin(*r)`.
     verify_scalar_1d_f64(
