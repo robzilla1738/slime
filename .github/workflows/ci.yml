@@ -492,11 +492,12 @@ jobs:
           PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" pkg-config --modversion sdl3 | grep '^3\.4\.22$'
           echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
           echo "DYLD_LIBRARY_PATH=$prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      - name: Fetch locked Cargo dependencies
+        run: cargo fetch --locked
       - name: Qualify the complete offline development kit
         if: env.SLIME_SOURCE_CAMPAIGN == 'full' && matrix.arch == 'ARM64'
         run: |
           set -euo pipefail
-          cargo fetch --locked
           mkdir -p target/wasm-determinism
           log=target/wasm-determinism/offline-kit.log
           bash tools/dist/package-kit.sh | tee "$log"
@@ -613,10 +614,18 @@ jobs:
           target/release/slime test apps/relay/relay.slime
           target/release/slime test apps/slime_editor/highlight.slime
       - name: Workspace tests including native AppKit and web parity
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.arch == 'ARM64' }}
         env:
           SLIME_ENFORCE_TIMING: "0"
-        run: node tools/ci_result.mjs run --job ${{ matrix.id }} --label workspace-tests -- cargo test --workspace --no-fail-fast
+        run: |
+          node tools/ci_result.mjs run --job ${{ matrix.id }} --label workspace-tests -- bash -c '
+            set -uo pipefail
+            cargo build --locked -p slime-cli --bin slime || exit $?
+            rc=0
+            python3 -B tools/run_cargo_tests_parallel.py --locked --workspace || rc=1
+            cargo test --locked --workspace --doc --no-fail-fast || rc=1
+            exit "$rc"
+          '
       - name: Check slime-wasm and wasm32 lowering
         if: ${{ !cancelled() }}
         run: |
@@ -625,7 +634,7 @@ jobs:
           cargo check --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
       - name: Test slime-wasm
         if: ${{ !cancelled() }}
-        run: node tools/ci_result.mjs run --job ${{ matrix.id }} --label wasm-tests -- cargo test --manifest-path crates/slime-wasm/Cargo.toml
+        run: node tools/ci_result.mjs run --job ${{ matrix.arch == 'Intel' && 'macos-intel-build' || matrix.id }} --label wasm-tests -- cargo test --manifest-path crates/slime-wasm/Cargo.toml
       - name: Verify docs code blocks
         if: ${{ !cancelled() }}
         run: bash tools/check_docs_codeblocks.sh
@@ -674,6 +683,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
+          cargo build --locked -p slime-cli --bin slime
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
           mkdir -p "$tmp/pkg_a" "$tmp/pkg_b" target/wasm-determinism
@@ -725,18 +735,245 @@ jobs:
             dist/toolchain/slime-*.tar.gz*
           if-no-files-found: error
       - name: Record job result
-        if: always()
+        if: always() && matrix.arch == 'ARM64'
         env:
           JOB_STATUS: ${{ job.status }}
         run: node tools/ci_result.mjs record --job ${{ matrix.id }} --name "macOS ${{ matrix.arch }} (tests + wasm + docs + perf gate)" --out target/ci-results/${{ matrix.id }}.json
       - name: Upload job result
-        if: always()
+        if: always() && matrix.arch == 'ARM64'
         uses: actions/upload-artifact@v4
         with:
           name: ci-job-${{ matrix.id }}
           path: target/ci-results/${{ matrix.id }}.json
           if-no-files-found: error
           retention-days: 14
+      - name: Record macOS Intel build result
+        if: always() && matrix.arch == 'Intel'
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node tools/ci_result.mjs record --job macos-intel-build --name "macOS Intel build (apps + wasm + docs + perf gate)" --out target/ci-results/macos-intel-build.json
+      - name: Upload macOS Intel build evidence
+        if: always() && matrix.arch == 'Intel'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-intel-build-ci
+          path: target/ci-results/
+          if-no-files-found: warn
+          retention-days: 14
+
+  macos-intel-tests:
+    name: macOS Intel workspace tests shard ${{ matrix.shard }}/2
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python codec test dependencies
+        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify checked-out commit
+        run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
+      - name: Install LLVM 23, LLD and OpenSSL 3
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/slime-tools"
+          mkdir -p "$tool_root"
+          curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xvj -C "$tool_root" bin/micromamba
+          MAMBA_ROOT_PREFIX="$tool_root/root" "$tool_root/bin/micromamba" create -y -q \
+            -p "$tool_root/env" -c conda-forge \
+            llvmdev=23.1.7 clangxx=23.1.7 lld=23.1.7 openssl pkg-config
+          lenv="$tool_root/env"
+          echo "PKG_CONFIG_PATH=$lenv/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+          if [ ! -f /usr/local/opt/openssl@3/include/openssl/ssl.h ]; then
+            sudo mkdir -p /usr/local/opt
+            sudo ln -sfn "$lenv" /usr/local/opt/openssl@3
+          fi
+          printf '%s\n' "$lenv/bin" >> "$GITHUB_PATH"
+          "$lenv/bin/llc" --version | head -n 2
+          "$lenv/bin/wasm-ld" --version
+      - name: Install SDL3 3.4.22 for the native window suite
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/SDL3-3.4.22.tar.gz"
+          source="$RUNNER_TEMP/slime-sdl3-source"
+          build="$RUNNER_TEMP/slime-sdl3-build"
+          prefix="$RUNNER_TEMP/slime-sdl3"
+          curl -fsSL -o "$archive" https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz
+          echo "60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427  $archive" | shasum -a 256 -c
+          mkdir -p "$source"
+          tar -xzf "$archive" -C "$source" --strip-components=1
+          cmake -S "$source" -B "$build" \
+            -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build "$build" --parallel 4
+          cmake --install "$build"
+          PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" pkg-config --modversion sdl3 | grep '^3\.4\.22$'
+          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=$prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      - name: Fetch locked Cargo dependencies and build CLI
+        run: |
+          cargo fetch --locked
+          cargo build --locked -p slime-cli --bin slime
+      - name: Workspace tests shard ${{ matrix.shard }}/2
+        env:
+          SLIME_ENFORCE_TIMING: "0"
+        run: node tools/ci_result.mjs run --job macos-intel-shard-${{ matrix.shard }} --label workspace-tests -- python3 -B tools/run_cargo_tests_parallel.py --shard ${{ matrix.shard }}/2 --locked --workspace
+      - name: Workspace doc-tests (shard 1 only)
+        if: ${{ !cancelled() && matrix.shard == 1 }}
+        env:
+          SLIME_ENFORCE_TIMING: "0"
+        run: node tools/ci_result.mjs run --job macos-intel-shard-1 --label doc-tests -- cargo test --locked --workspace --doc --no-fail-fast
+      - name: Record shard result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: node tools/ci_result.mjs record --job macos-intel-shard-${{ matrix.shard }} --name "macOS Intel workspace tests shard ${{ matrix.shard }}/2" --out target/ci-results/macos-intel-shard-${{ matrix.shard }}.json
+      - name: Upload shard evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-intel-shard-${{ matrix.shard }}-ci
+          path: target/ci-results/
+          if-no-files-found: warn
+          retention-days: 14
+
+  macos-intel:
+    name: macOS Intel (merged tests + build result)
+    needs: [changes, macos, macos-intel-tests]
+    if: always() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Download macOS Intel build and shard artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: macos-intel-*-ci
+          path: target/intel-merge
+          merge-multiple: true
+      - name: Merge macOS Intel build and shard evidence
+        id: merge
+        env:
+          TESTS_RESULT: ${{ needs.macos-intel-tests.result }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          src = pathlib.Path("target/intel-merge")
+          dst_logs = pathlib.Path("target/ci-results/logs/macos-intel")
+          dst_steps = pathlib.Path("target/ci-results/steps")
+          dst_logs.mkdir(parents=True, exist_ok=True)
+          dst_steps.mkdir(parents=True, exist_ok=True)
+
+          def read_steps(job_id):
+              p = src / "steps" / f"{job_id}.jsonl"
+              if not p.is_file():
+                  return []
+              return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+          def read_status(job_id):
+              p = src / f"{job_id}.json"
+              if not p.is_file():
+                  return "missing"
+              return json.loads(p.read_text(encoding="utf-8")).get("status", "unknown")
+
+          def merge_step(label, entries):
+              if not entries:
+                  return {"label": label, "command": ["missing"], "exit_code": 1, "signal": None, "error": "missing shard step", "started_at": "", "duration_ms": 0}
+              bad = next((e for e in entries if e.get("exit_code") != 0 or e.get("signal")), None)
+              pick = bad or entries[0]
+              return {
+                  "label": label,
+                  "command": pick.get("command", []),
+                  "exit_code": pick.get("exit_code", 1),
+                  "signal": pick.get("signal"),
+                  "error": pick.get("error"),
+                  "started_at": entries[0].get("started_at", ""),
+                  "duration_ms": sum(int(e.get("duration_ms", 0)) for e in entries),
+              }
+
+          ws_chunks = []
+          ws_steps = []
+          for rel, job_id, label in [
+              ("logs/macos-intel-shard-1/workspace-tests.log", "macos-intel-shard-1", "workspace-tests"),
+              ("logs/macos-intel-shard-2/workspace-tests.log", "macos-intel-shard-2", "workspace-tests"),
+              ("logs/macos-intel-shard-1/doc-tests.log", "macos-intel-shard-1", "doc-tests"),
+          ]:
+              lp = src / rel
+              if lp.is_file():
+                  ws_chunks.append(lp.read_text(encoding="utf-8", errors="replace"))
+              matched = [s for s in read_steps(job_id) if s.get("label") == label]
+              if matched:
+                  ws_steps.append(matched[-1])
+              else:
+                  ws_steps.append({"label": label, "exit_code": 1, "signal": None, "error": f"missing {job_id}/{label}"})
+          (dst_logs / "workspace-tests.log").write_text("\n".join(ws_chunks), encoding="utf-8")
+
+          wasm_log = src / "logs/macos-intel-build/wasm-tests.log"
+          (dst_logs / "wasm-tests.log").write_text(
+              wasm_log.read_text(encoding="utf-8", errors="replace") if wasm_log.is_file() else "",
+              encoding="utf-8",
+          )
+          wasm_steps = [s for s in read_steps("macos-intel-build") if s.get("label") == "wasm-tests"]
+
+          merged = [merge_step("workspace-tests", ws_steps), merge_step("wasm-tests", wasm_steps)]
+          (dst_steps / "macos-intel.jsonl").write_text(
+              "\n".join(json.dumps(s) for s in merged) + "\n",
+              encoding="utf-8",
+          )
+          statuses = [
+              read_status("macos-intel-build"),
+              read_status("macos-intel-shard-1"),
+              read_status("macos-intel-shard-2"),
+              os.environ.get("TESTS_RESULT", "unknown"),
+          ]
+          ok = all(s == "success" for s in statuses) and all(
+              m["exit_code"] == 0 and not m.get("signal") for m in merged
+          )
+          print(f"merged statuses={statuses} ok={ok}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"job_status={'success' if ok else 'failure'}\n")
+          PY
+      - name: Record merged macOS Intel result
+        if: always()
+        env:
+          JOB_STATUS: ${{ steps.merge.outputs.job_status || 'failure' }}
+        run: node tools/ci_result.mjs record --job macos-intel --name "macOS Intel (tests + wasm + docs + perf gate)" --out target/ci-results/macos-intel.json
+      - name: Upload merged macOS Intel result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-job-macos-intel
+          path: target/ci-results/macos-intel.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Fail if merged macOS Intel result is not green
+        if: steps.merge.outputs.job_status != 'success'
+        run: exit 1
 
   wasm-determinism:
     name: Cross-OS deterministic .wasm SHA-256 check
@@ -1014,6 +1251,8 @@ jobs:
             if (-not (Test-Path (Join-Path $root $file))) { throw "SDL3 MSVC kit missing $file" }
           }
           Add-Content -Path $env:GITHUB_ENV -Value "SLIME_WINDOWS_SDL3_DIR=$root"
+      - name: Fetch locked Cargo dependencies
+        run: cargo fetch --locked
       - name: Strict workspace clippy
         if: ${{ !cancelled() }}
         run: node tools/ci_result.mjs run --job windows-msvc --label workspace-clippy -- cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -1558,7 +1797,7 @@ jobs:
   promotion:
     name: CI result (promotion gate)
     if: always() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true'))
-    needs: [changes, linux, macos, wasm-determinism, windows-msvc, cross-targets, desktop-package, windows-installer-verify, ci-self-check, p05-rustdoc]
+    needs: [changes, linux, macos, macos-intel, wasm-determinism, windows-msvc, cross-targets, desktop-package, windows-installer-verify, ci-self-check, p05-rustdoc]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

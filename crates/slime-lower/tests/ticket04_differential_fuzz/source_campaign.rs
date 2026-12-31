@@ -76,10 +76,6 @@ impl Step {
 
 #[test]
 fn mixed_source_programs() {
-    let mut bodies = HashSet::new();
-    let mut shapes = [0usize; 4];
-    let mut ops = [0usize; OPS.len()];
-    let mut total = 0;
     // Ordinary CI exercises the first shard. The full run is explicit and always
     // includes that shard. No candidate is discarded or regenerated.
     let shards = match std::env::var("SLIME_SOURCE_CAMPAIGN").as_deref() {
@@ -87,46 +83,87 @@ fn mixed_source_programs() {
         Ok("smoke") | Err(std::env::VarError::NotPresent) => 1,
         _ => panic!("SLIME_SOURCE_CAMPAIGN must be full, smoke or unset"),
     };
-    for shard in 0..shards {
-        let mut seed = SEED + shard as u32;
-        let mut source = String::from(TYPES);
-        let mut names = Vec::new();
-        let mut cases = Vec::new();
-        for idx in 0..WIDTH {
-            let name = format!("p{idx}");
-            let n = 2 + next(&mut seed) as usize % 5;
-            let steps: Vec<_> = (0..n).map(|_| Step::draw(&mut seed)).collect();
-            let mut body = String::from("let v0 = x\n");
-            for (i, step) in steps.iter().enumerate() {
-                shapes[step.shape as usize] += 1;
-                ops[step.op] += 1;
-                step.emit(&mut body, i);
-            }
-            writeln!(body, "v{n}").expect("write generated source");
-            assert!(bodies.insert(body.clone()), "duplicate body {shard}/{idx}");
-            writeln!(source, "pub fn {name}(x: i32) -> i32 {{\n{body}}}")
-                .expect("write generated source");
-            names.push(name);
-            for x in [i32::MIN, -1, 0, 1, i32::MAX, next(&mut seed) as i32] {
-                let expected = steps.iter().fold(x, |y, step| step.apply(x, y));
-                cases.push((idx, x, expected));
-            }
+    let workers = if shards > 1 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 4))
+            .unwrap_or(1)
+            .min(shards)
+    } else {
+        1
+    };
+    let chunk = shards.div_ceil(workers);
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|w| {
+                let start = w * chunk;
+                let end = (start + chunk).min(shards);
+                scope.spawn(move || {
+                    let mut bodies = HashSet::new();
+                    let mut shapes = [0usize; 4];
+                    let mut ops = [0usize; OPS.len()];
+                    let mut total = 0usize;
+                    for shard in start..end {
+                        let mut seed = SEED + shard as u32;
+                        let mut source = String::from(TYPES);
+                        let mut names = Vec::new();
+                        let mut cases = Vec::new();
+                        for idx in 0..WIDTH {
+                            let name = format!("p{idx}");
+                            let n = 2 + next(&mut seed) as usize % 5;
+                            let steps: Vec<_> = (0..n).map(|_| Step::draw(&mut seed)).collect();
+                            let mut body = String::from("let v0 = x\n");
+                            for (i, step) in steps.iter().enumerate() {
+                                shapes[step.shape as usize] += 1;
+                                ops[step.op] += 1;
+                                step.emit(&mut body, i);
+                            }
+                            writeln!(body, "v{n}").expect("write generated source");
+                            assert!(bodies.insert(body.clone()), "duplicate body {shard}/{idx}");
+                            writeln!(source, "pub fn {name}(x: i32) -> i32 {{\n{body}}}")
+                                .expect("write generated source");
+                            names.push(name);
+                            for x in [i32::MIN, -1, 0, 1, i32::MAX, next(&mut seed) as i32] {
+                                let expected = steps.iter().fold(x, |y, step| step.apply(x, y));
+                                cases.push((idx, x, expected));
+                            }
+                        }
+                        total += cases.len();
+                        let label = format!("mixed-{shard}");
+                        let mut module = compile_to_mir(&label, &source)
+                            .unwrap_or_else(|err| panic!("shard {shard}: {err:?}"));
+                        slime_mir::verify_all(&mut module)
+                            .unwrap_or_else(|err| panic!("MIR verification in shard {shard}: {err:?}"));
+                        if let Err(err) = compare(&label, module, names, cases, 0) {
+                            panic!(
+                                "shard {shard}: {err}\n{}",
+                                source
+                                    .split("pub fn ")
+                                    .nth(err.program + 1)
+                                    .expect("failed program")
+                            );
+                        }
+                    }
+                    (bodies, shapes, ops, total)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("source campaign worker")).collect()
+    });
+    let mut bodies = HashSet::new();
+    let mut shapes = [0usize; 4];
+    let mut ops = [0usize; OPS.len()];
+    let mut total = 0usize;
+    for (part_bodies, part_shapes, part_ops, part_total) in results {
+        for body in part_bodies {
+            assert!(bodies.insert(body), "duplicate body across workers");
         }
-        total += cases.len();
-        let label = format!("mixed-{shard}");
-        let mut module =
-            compile_to_mir(&label, &source).unwrap_or_else(|err| panic!("shard {shard}: {err:?}"));
-        slime_mir::verify_all(&mut module)
-            .unwrap_or_else(|err| panic!("MIR verification in shard {shard}: {err:?}"));
-        if let Err(err) = compare(&label, module, names, cases, 0) {
-            panic!(
-                "shard {shard}: {err}\n{}",
-                source
-                    .split("pub fn ")
-                    .nth(err.program + 1)
-                    .expect("failed program")
-            );
+        for (dst, src) in shapes.iter_mut().zip(part_shapes) {
+            *dst += src;
         }
+        for (dst, src) in ops.iter_mut().zip(part_ops) {
+            *dst += src;
+        }
+        total += part_total;
     }
     assert_eq!(bodies.len(), WIDTH * shards);
     assert_eq!(total, 6 * bodies.len());

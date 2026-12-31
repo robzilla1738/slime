@@ -466,7 +466,7 @@ function gate(flags) {
     const reasons = [];
     const jobName = result.job_name || id;
     if (needs) {
-      const parent = id.replace(/^(macos|ci-self-check|controls)-.+$/, '$1');
+      const parent = id === 'macos-intel' ? 'macos-intel' : id.replace(/^(macos|ci-self-check|controls)-.+$/, '$1');
       const outcome = needs[parent]?.result;
       if (!outcome) reasons.push(`invalid NEEDS_JSON or missing GitHub result for ${parent}`);
       else if (outcome !== 'success') reasons.push(`github job result: ${outcome}`);
