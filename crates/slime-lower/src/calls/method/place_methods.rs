@@ -31,6 +31,10 @@ impl<'a> MirLowerCtx<'a> {
                     self.lower_slice_sort_by(bc, place, *elem.clone(), args, span);
                     return Some(Operand::Const(ConstValue::Unit));
                 }
+                if method == "sort_by_key" {
+                    self.lower_slice_sort_by_key(bc, place, *elem.clone(), args, span);
+                    return Some(Operand::Const(ConstValue::Unit));
+                }
             }
             if method == "as_bytes" && matches!(self.check.expr_types.get(&base.id), Some(Ty::Str)) {
                 return Some(Operand::Copy(place));

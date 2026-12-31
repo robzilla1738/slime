@@ -33,6 +33,30 @@ fn all_error_codes(src: &str) -> Vec<(Option<&'static str>, String)> {
         .collect()
 }
 
+#[test]
+fn sort_by_key_checks_array_and_slice_access_and_keys() {
+    assert_has_code(
+        "array_read_only",
+        "pub fn main() { let a = [3, 1]; a.sort_by_key(|x| x) }",
+        "E0405",
+    );
+    assert_has_code(
+        "slice_shared_despite_mutable_binding",
+        "pub fn main() { let mut a = [3, 1]; let mut s = a[0usize..2usize]; s.sort_by_key(|x| x) }",
+        "E0405",
+    );
+    assert_has_code(
+        "slice_effectful_key",
+        "pub fn main() { let mut a = [3, 1]; let mut s = a.as_mut_slice(); s.sort_by_key(|x| { println(x.to_string()); x }) }",
+        "E0315",
+    );
+    assert_has_code(
+        "array_non_ord",
+        "struct Key { x: i32 }\npub fn main() { let mut a = [3, 1]; a.sort_by_key(|x| Key { x: x }) }",
+        "E0301",
+    );
+}
+
 fn assert_ok(label: &str, src: &str) {
     let errs = all_error_codes(src);
     assert!(errs.is_empty(), "{label} expected OK, got: {errs:?}\nsrc:\n{src}");

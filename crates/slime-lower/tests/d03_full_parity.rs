@@ -304,6 +304,23 @@ pub fn run() -> i32 {
 }
 
 #[test]
+fn sort_by_key_is_stable_for_arrays_and_slice_windows() {
+    let src = r#"
+fn descending(mut window: [i32]) {
+    window.sort_by_key(|x| -x)
+}
+pub fn run() -> i32 {
+    let mut a = [22, 11, 21, 12]
+    a.sort_by_key(|x| x / 10)
+    assert a[0] == 11 && a[1] == 12 && a[2] == 22 && a[3] == 21
+    descending(mut a[1usize..3usize])
+    a[0] * 1000000 + a[1] * 10000 + a[2] * 100 + a[3]
+}
+"#;
+    verify_four_backends_i32("array_slice_key", src, "run", 11_221_221, false);
+}
+
+#[test]
 fn d03_round2_review_regressions_four_backends() {
     // #1: 2+ String-capturing Box<Fn> closures must emit unique __t10_env_drop_N symbols.
     let src_two_drops = r#"
