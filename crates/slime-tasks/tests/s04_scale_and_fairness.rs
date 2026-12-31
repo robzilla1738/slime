@@ -158,8 +158,13 @@ fn linux_proc_kib(field: &str) -> Option<u64> {
 }
 
 fn proc_status_kib(status: &str, field: &str) -> Option<u64> {
-    let line = status.lines().find(|l| l.starts_with(field))?;
-    line.split_whitespace().nth(1)?.parse::<u64>().ok()
+    let mut readings = status.lines().filter_map(|line| line.strip_prefix(field));
+    let mut parts = readings.next()?.split_ascii_whitespace();
+    let kib = parts.next()?.parse::<u64>().ok()?;
+    // Linux reports KiB as "kB". A zero or ambiguous reading cannot prove
+    // the memory bound for a running process.
+    (kib > 0 && parts.next() == Some("kB") && parts.next().is_none() && readings.next().is_none())
+        .then_some(kib)
 }
 
 #[test]
@@ -169,11 +174,22 @@ fn proc_memory_readings_require_positive_kib() {
         let expected = if field == "VmRSS:" { 42 } else { 96 };
         assert_eq!(proc_status_kib(status, field), Some(expected));
         assert_eq!(proc_status_kib("Name:\ttask\n", field), None);
+        assert_eq!(proc_status_kib(&status.repeat(2), field), None);
         for invalid in [
-            "0 kB", "-1 kB", "bad kB", "42", "42 MB", "42 kB extra", "18446744073709551616 kB",
+            "0 kB",
+            "-1 kB",
+            "bad kB",
+            "42",
+            "42 MB",
+            "42 kB extra",
+            "18446744073709551616 kB",
         ] {
             let invalid_line = format!("{field}\t{invalid}\n");
-            assert_eq!(proc_status_kib(&invalid_line, field), None, "{invalid_line}");
+            assert_eq!(
+                proc_status_kib(&invalid_line, field),
+                None,
+                "{invalid_line}"
+            );
         }
     }
 }
@@ -182,7 +198,8 @@ fn proc_memory_readings_require_positive_kib() {
 fn one_million_parked_tasks_under_1gb() {
     const N: usize = 1_000_000;
     #[cfg(target_os = "linux")]
-    let rss_before_kib = linux_proc_kib("VmRSS:").unwrap_or(0);
+    let rss_before_kib =
+        linux_proc_kib("VmRSS:").expect("positive VmRSS in /proc/self/status before parking");
     let started = std::time::Instant::now();
     let pool = TaskPool::new(ScheduleMode::Deterministic, None);
     let ch: Arc<Chan<u64>> =
@@ -207,8 +224,10 @@ fn one_million_parked_tasks_under_1gb() {
     let approx = pool.approx_task_bytes();
     #[cfg(target_os = "linux")]
     {
-        let rss_after_kib = linux_proc_kib("VmRSS:").unwrap_or(0);
-        let hwm_kib = linux_proc_kib("VmHWM:").unwrap_or(0);
+        let rss_after_kib =
+            linux_proc_kib("VmRSS:").expect("positive VmRSS in /proc/self/status after parking");
+        let hwm_kib =
+            linux_proc_kib("VmHWM:").expect("positive VmHWM in /proc/self/status after parking");
         let rss_delta_kib = rss_after_kib.saturating_sub(rss_before_kib);
         let rss_delta_mib = rss_delta_kib as f64 / 1024.0;
         eprintln!(
@@ -219,8 +238,8 @@ fn one_million_parked_tasks_under_1gb() {
             hwm_kib as f64 / 1024.0
         );
         assert!(
-            rss_before_kib > 0 && rss_after_kib > 0,
-            "failed to read /proc/self/status VmRSS"
+            rss_before_kib > 0 && rss_after_kib > 0 && hwm_kib > 0,
+            "expected positive VmRSS and VmHWM in /proc/self/status"
         );
         assert!(
             rss_delta_kib < 1024 * 1024,
