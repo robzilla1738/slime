@@ -176,10 +176,7 @@ fn unsound_dead_divmod(x: u64, people: u64) -> Vec<u64>
     );
     let prog_dead = lower_source(dead_src, "unsound_dead_divmod", PointerBits::W64, Some(&ov_d))
         .expect("lowers dead_src");
-    let cfg = SmtConfig {
-        timeout_ms: 20_000,
-        ..Default::default()
-    };
+    let cfg = SmtConfig::default();
     let out_dead = verify_with_smt(&prog_dead, &cfg);
     eprintln!("ATTACK dead_divmod outcome = {out_dead:?}");
     assert!(
@@ -223,8 +220,7 @@ fn unsound_split_p0(a: u64, b: u64, total: u64, people: u64) -> Vec<u64>
 // ============================================================================
 #[test]
 fn attack_split_cents_and_slice_sum_mutations() {
-    let mut cfg = LadderConfig::default();
-    cfg.smt.timeout_ms = 20_000;
+    let cfg = LadderConfig::default();
 
     let inv_ov = |invs: &[&str], dec: &str| {
         let mut ov = ContractOverride::default();
