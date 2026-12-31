@@ -33,6 +33,7 @@ mod checkpoint_borrow;
 mod checkpoint_multi;
 mod emit;
 mod general;
+mod scalar;
 
 use self::analysis::{record_stmt_reads, record_term_reads};
 use self::checkpoint::build_checkpointed_reverse;
