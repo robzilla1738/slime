@@ -425,6 +425,33 @@ pub fn run(x: i32) -> f32 { let g = apply\ng(timed, x) }";
         &source.replace(" uses { Clock }", ""),
         Some(("E0301", "timed")),
     );
+    // Public HOF aliases must not emit a duplicate E0315 alongside E0301 for named callbacks.
+    expect(
+        &source
+            .replace("fn apply<T>", "pub fn apply<T>")
+            .replace(" uses { Clock }", ""),
+        Some(("E0301", "timed")),
+    );
+    expect(
+        &source.replace("fn apply<T>", "pub fn apply<T>"),
+        Some(("E0301", "timed")),
+    );
+    // Closures still emit E0315 even when a return-type E0301 occurs at the same span.
+    let closure_src = "pub fn pure_hof(cb: fn() -> i32) -> i32 { cb() }
+pub fn caller() -> i32 uses { Clock } { pure_hof(|| Clock.delta_secs()) }";
+    let parsed = slime_syntax::parse(slime_diagnostics::FileId(0), closure_src);
+    let hir = slime_hir::lower_module(slime_hir::ModuleId(0), &parsed.module);
+    let codes: Vec<_> = slime_check::check_module(&hir)
+        .diagnostics
+        .into_vec()
+        .into_iter()
+        .filter(|d| d.is_error())
+        .map(|d| d.code.map(|c| c.as_str()))
+        .collect();
+    assert!(
+        codes.contains(&Some("E0315")),
+        "closure using Clock must still emit E0315 alongside return-type E0301, got {codes:?}"
+    );
     let granted = source
         .replace("f32,", "f32 uses { Clock },")
         .replace("-> f32 {", "-> f32 uses { Clock } {");
