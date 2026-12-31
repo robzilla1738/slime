@@ -584,7 +584,7 @@ fn vendor_installs_only_declared_source_and_rejects_changed_releases() {
         "[package]\nname = \"math\"\nversion = \"1.0.0\"\n",
     ).expect("manifest");
     fs::write(source.join("lib.slime"), "pub fn answer() -> i32 { 42 }\n").expect("library");
-    fs::write(source.join("install.sh"), "exit 1\n").expect("unrelated file");
+    fs::write(source.join("install.sh"), "exit 1\n").expect("install hook");
     fs::write(
         client.join("slime.toml"),
         "[package]\nname = \"client\"\n[dependencies]\nmath = { vendor = \"1.0.0\" }\n",
@@ -596,12 +596,22 @@ fn vendor_installs_only_declared_source_and_rejects_changed_releases() {
     let install = || run_slime(&["vendor", "library", "--into", "consumer"], Some(&ws));
     let check = || run_slime(&["check", "consumer", "--offline"], Some(&ws));
     assert!(!check().status.success());
+    let cached = client.join(".slime/vendor/math/1.0.0");
+    // P02 rejects the entire package before staging if an install hook exists.
+    let rejected = install();
+    assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(error.contains("undeclared install action") && error.contains("install.sh"), "{error}");
+    assert!(!cached.exists());
+
+    fs::remove_file(source.join("install.sh")).expect("remove fixture hook");
+    fs::write(source.join("notes.txt"), "not a source file").expect("unrelated file");
     for _ in 0..2 {
         let out = install();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
-    let cached = client.join(".slime/vendor/math/1.0.0");
     assert!(!cached.join("install.sh").exists());
+    assert!(!cached.join("notes.txt").exists());
     let out = check();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     fs::write(source.join("lib.slime"), "pub fn answer() -> i32 { 11 }\n").expect("edit");
