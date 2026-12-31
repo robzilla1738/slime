@@ -680,18 +680,6 @@
     "bench/v010/q08",
     "docs/v0.1.0/evidence/orders/Q08"
    ]
-  },
-  "Y11": {
-   "agent": "helium-k02",
-   "branch": "v0.1.0/work/Y11-give-contributors-a-language-they-can-ex",
-   "since": "2026-12-31T22:12:28Z",
-   "until": "2027-01-01T10:12:28Z",
-   "writes": [
-    "docs/contributing",
-    "docs/rfcs",
-    "docs/v0.1.0/evidence/orders/Y11",
-    "tools/y11"
-   ]
   }
  },
  "held": {},
@@ -1413,6 +1401,20 @@
     "bench/v010/speed_lab",
     "bench/v03/run_3way.mjs",
     "docs/v0.1.0/evidence/orders/Q03"
+   ]
+  },
+  "Y11": {
+   "agent": "helium-k02",
+   "branch": "v0.1.0/work/Y11-give-contributors-a-language-they-can-ex",
+   "commit": "00dfb73cc66073d0b2c35cdf456802539fd28753",
+   "evidence": "docs/v0.1.0/evidence/orders/Y11/README.md",
+   "since": "2026-12-31T22:12:28Z",
+   "submitted": "2026-12-31T22:15:44Z",
+   "writes": [
+    "docs/contributing",
+    "docs/rfcs",
+    "docs/v0.1.0/evidence/orders/Y11",
+    "tools/y11"
    ]
   }
  }
