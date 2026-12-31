@@ -659,18 +659,7 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {
-  "Y12": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/Y12-earn-the-switch-from-blood-and-rust",
-   "since": "2026-12-31T22:25:17Z",
-   "until": "2027-01-01T10:25:17Z",
-   "writes": [
-    "bench/v010/y12",
-    "docs/v0.1.0/evidence/orders/Y12"
-   ]
-  }
- },
+ "active": {},
  "held": {},
  "provisional": {
   "B05": {
@@ -1412,5 +1401,18 @@
    "second": "helium-birch"
   }
  },
- "review": {}
+ "review": {
+  "Y12": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/Y12-earn-the-switch-from-blood-and-rust",
+   "commit": "40a87f65c3af901539313365dd06c5965014bef8",
+   "evidence": "docs/v0.1.0/evidence/orders/Y12/README.md",
+   "since": "2026-12-31T22:25:17Z",
+   "submitted": "2026-12-31T22:33:14Z",
+   "writes": [
+    "bench/v010/y12",
+    "docs/v0.1.0/evidence/orders/Y12"
+   ]
+  }
+ }
 }
