@@ -809,3 +809,223 @@ int main(void) {
     let _ = fs::remove_file(&bin.path);
     assert!(status.success(), "native d05 r3 binary failed: {status:?}");
 }
+
+#[test]
+fn secret_r4_expose_temp_receiver_zeroes_at_o3() {
+    let src = r#"
+@no_alloc
+fn make_secret(b: u8) -> Secret<[u8; 32]> {
+    Secret.new([b; 32])
+}
+
+@no_alloc
+pub fn expose_temp_ret(b: u8) -> u8 {
+    make_secret(b).expose_secret()[0usize]
+}
+
+@no_alloc
+pub fn expose_temp_new(b: u8) -> u8 {
+    Secret.new([b; 32]).expose_secret()[0usize]
+}
+
+@no_alloc
+fn expose_tail_arr(b: u8) -> [u8; 32] {
+    make_secret(b).expose_secret()
+}
+
+@no_alloc
+pub fn expose_temp_tail(b: u8) -> u8 {
+    let out = expose_tail_arr(b)
+    out[0usize] ^ out[31usize]
+}
+
+@no_alloc
+pub fn expose_temp_early_return(flag: bool, b: u8) -> u8 {
+    let first = make_secret(b).expose_secret()[0usize]
+    if flag {
+        return first
+    }
+    first ^ 1u8
+}
+
+@no_alloc
+pub fn expose_temp_loop(b: u8) -> u8 {
+    let mut acc: u8 = 0u8
+    let mut i: u32 = 0u32
+    while i < 3u32 {
+        acc = acc ^ make_secret(b).expose_secret()[0usize]
+        i = i + 1u32
+    }
+    acc
+}
+
+@no_alloc
+pub fn expose_temp_wildcard(b: u8) -> u8 {
+    let _ = make_secret(b).expose_secret()
+    7u8
+}
+
+@no_alloc
+pub fn expose_named_stays_live(b: u8) -> u8 {
+    let k = make_secret(b)
+    let a = k.expose_secret()[0usize]
+    let c = k.expose_secret()[1usize]
+    a ^ c
+}
+"#;
+    let (hir, check) =
+        compile_source_for_target_with_edition(src, PointerWidth::W64, Edition::V05)
+            .expect("R4 source must type-check");
+    let mir = lower_to_mir("d05_r4", &hir, &check).expect("R4 MIR lowering must succeed");
+
+    for fn_name in [
+        "expose_temp_ret",
+        "expose_temp_new",
+        "expose_tail_arr",
+        "expose_temp_early_return",
+        "expose_temp_loop",
+    ] {
+        let f = mir.func_by_name(fn_name).expect(fn_name);
+        let temp_dead = f.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+            matches!(
+                s,
+                Statement::StorageDead { local, .. }
+                    if f.locals[local.index()].is_temporary && f.secret_locals.contains(local)
+            )
+        });
+        assert!(
+            temp_dead,
+            "{fn_name}: expected StorageDead for unnamed temporary Secret receiver (secret_locals={:?})",
+            f.secret_locals
+        );
+    }
+
+    // Early return must zero the tracked receiver temp on BOTH return paths.
+    let early = mir.func_by_name("expose_temp_early_return").expect("early");
+    let early_temp = *early
+        .secret_locals
+        .iter()
+        .find(|l| early.locals[l.index()].is_temporary)
+        .expect("early temp in secret_locals");
+    let early_rets: Vec<_> = early
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.terminator, Terminator::Return { .. }))
+        .collect();
+    assert!(early_rets.len() >= 2, "expected early + normal return blocks");
+    for rb in early_rets {
+        assert!(
+            rb.stmts
+                .iter()
+                .any(|s| matches!(s, Statement::StorageDead { local, .. } if *local == early_temp)),
+            "expose_temp_early_return bb{} must zero receiver temp {early_temp:?}",
+            rb.id.0
+        );
+    }
+
+    // Wildcard `let _ = make_secret(b).expose_secret()` promotes the temp to `_` and still zeroes it.
+    let wild = mir.func_by_name("expose_temp_wildcard").expect("wild");
+    let wild_dead = wild.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+        matches!(s, Statement::StorageDead { local, .. } if wild.secret_locals.contains(local))
+    });
+    assert!(wild_dead, "expose_temp_wildcard must zero secret receiver slot");
+
+    // Verify LLVM IR (-O3 Native & Wasm32) keeps @no_alloc + volatile memset (`i1 true`),
+    // and `clang -O3` preserves volatile zeroing specifically inside `@expose_temp_ret`.
+    for target in [Target::Native, Target::Wasm32] {
+        let emitted = emit_module(
+            &mir,
+            &CodegenOptions {
+                target,
+                opt_level: OptLevel::O3,
+                ..CodegenOptions::default()
+            },
+        )
+        .expect("emit LLVM IR");
+        assert!(!emitted.uses_allocator, "{target:?}: @no_alloc must hold");
+        assert!(emitted.llvm_ir.contains(", i1 true)"), "{target:?}: missing volatile memset");
+    }
+    let n_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        ..CodegenOptions::default()
+    };
+    let n_ir = emit_module(&mir, &n_opts).expect("native IR");
+    let ll_path = std::env::temp_dir().join(format!("slime_d05_r4_{}.ll", std::process::id()));
+    let opt_ll = std::env::temp_dir().join(format!("slime_d05_r4_{}_opt.ll", std::process::id()));
+    fs::write(&ll_path, &n_ir.llvm_ir).expect("write ll");
+    let clang_st = Command::new("clang")
+        .args([
+            "-x",
+            "ir",
+            "-O3",
+            "-S",
+            "-emit-llvm",
+            ll_path.to_str().expect("ll path utf8"),
+            "-o",
+            opt_ll.to_str().expect("opt ll path utf8"),
+        ])
+        .status()
+        .expect("clang -O3");
+    assert!(clang_st.success(), "clang -O3 failed");
+    let opt_ir = fs::read_to_string(&opt_ll).expect("read opt ll");
+    let _ = fs::remove_file(&ll_path);
+    let _ = fs::remove_file(&opt_ll);
+    let ret_body = opt_ir
+        .split("define ")
+        .find(|chunk| chunk.contains("@expose_temp_ret("))
+        .expect("expose_temp_ret in opt IR");
+    assert!(
+        ret_body.contains("store volatile") || ret_body.contains(", i1 true)"),
+        "clang -O3 must preserve volatile zeroing inside @expose_temp_ret:\n{ret_body}"
+    );
+
+    // Live execution parity across VM, Cranelift JIT, and Native -O3.
+    let cases = [
+        ("expose_temp_ret", vec![Value::U32(0x5a)], Value::U32(0x5a)),
+        ("expose_temp_new", vec![Value::U32(0x6b)], Value::U32(0x6b)),
+        ("expose_temp_tail", vec![Value::U32(0x42)], Value::U32(0)),
+        ("expose_temp_early_return", vec![Value::Bool(true), Value::U32(0x3c)], Value::U32(0x3c)),
+        ("expose_temp_early_return", vec![Value::Bool(false), Value::U32(0x3c)], Value::U32(0x3d)),
+        ("expose_temp_loop", vec![Value::U32(0x25)], Value::U32(0x25)),
+        ("expose_temp_wildcard", vec![Value::U32(0x11)], Value::U32(7)),
+        ("expose_named_stays_live", vec![Value::U32(0x7e)], Value::U32(0)),
+    ];
+    {
+        let mut vm = Vm::new(&mir);
+        for (name, args, want) in &cases {
+            assert_eq!(vm.call_by_name(name, args.clone()).expect("vm"), *want, "vm {name}");
+        }
+    }
+    let mut jit = LiveSession::new(mir, JitOptions::default()).expect("jit init");
+    for (name, args, want) in &cases {
+        assert_eq!(jit.call_by_name(name, args.clone()).expect("jit"), *want, "jit {name}");
+    }
+    let c_harness = r#"
+#include <stdint.h>
+extern uint8_t expose_temp_ret(uint8_t);
+extern uint8_t expose_temp_new(uint8_t);
+extern uint8_t expose_temp_tail(uint8_t);
+extern uint8_t expose_temp_early_return(uint8_t, uint8_t);
+extern uint8_t expose_temp_loop(uint8_t);
+extern uint8_t expose_temp_wildcard(uint8_t);
+extern uint8_t expose_named_stays_live(uint8_t);
+int main(void) {
+    if (expose_temp_ret(0x5a) != 0x5a) return 1;
+    if (expose_temp_new(0x6b) != 0x6b) return 2;
+    if (expose_temp_tail(0x42) != 0) return 3;
+    if (expose_temp_early_return(1, 0x3c) != 0x3c) return 4;
+    if (expose_temp_early_return(0, 0x3c) != 0x3d) return 5;
+    if (expose_temp_loop(0x25) != 0x25) return 6;
+    if (expose_temp_wildcard(0x11) != 7) return 7;
+    if (expose_named_stays_live(0x7e) != 0) return 8;
+    return 0;
+}
+"#;
+    let out_bin = std::env::temp_dir().join(format!("slime_d05_r4_bin_{}", std::process::id()));
+    let bin = compile_native(&n_ir.llvm_ir, &out_bin, &n_opts, Some(c_harness))
+        .expect("native compile");
+    let status = Command::new(&bin.path).status().expect("run native binary");
+    let _ = fs::remove_file(&bin.path);
+    assert!(status.success(), "native d05 r4 binary failed: {status:?}");
+}

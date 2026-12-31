@@ -365,7 +365,13 @@ impl<'a> MirLowerCtx<'a> {
             }
             (Ty::Secret(_), "expose_secret") if args.is_empty() => {
                 self.module.contains_secrets = true;
-                Some(self.lower_expr(bc, base))
+                let op = self.lower_expr(bc, base);
+                if let Operand::Move(p) | Operand::Copy(p) = &op {
+                    if p.projections.is_empty() && bc.func.locals[p.local.index()].is_temporary {
+                        self.track_secret_local(bc, p.local, &base_chk);
+                    }
+                }
+                Some(op)
             }
             _ => None,
         }
