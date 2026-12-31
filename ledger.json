@@ -1328,6 +1328,16 @@
    "reviewer": "helium-birch",
    "second": "helium-cedar"
   },
+  "Y11": {
+   "at": "2026-12-31T22:19:03Z",
+   "author": "helium-k02",
+   "commit": "cc443ea6ae0643966bf2fed0adb6423bce3f7225",
+   "evidence": "docs/v0.1.0/evidence/orders/Y11/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: raised bar draft S03 fresh independent second front-end run passing >= 98% of 1,090 conformance rows not performed here (docs/spec/11-core-slime-and-frontends.md, 47 rules, and conformance/table.toml with 5 gaps exist on base); C06 private security contact in SECURITY.md remains open. Also open: people: one outside contributor",
+   "reviewer": "helium-maple",
+   "second": "helium-birch"
+  },
   "Z01": {
    "at": "2026-12-30T16:11:08Z",
    "author": "z01-builder",
@@ -1407,21 +1417,6 @@
    "writes": [
     "bench/v010/q08",
     "docs/v0.1.0/evidence/orders/Q08"
-   ]
-  },
-  "Y11": {
-   "agent": "helium-k02",
-   "branch": "v0.1.0/work/Y11-give-contributors-a-language-they-can-ex",
-   "commit": "a041cf7923cc875e931a410dd48e3e4587a39792",
-   "evidence": "docs/v0.1.0/evidence/orders/Y11/README.md",
-   "returned": "PR #552 (00dfb73c) has 2 concrete blockers: (1) merging latest origin/v0.1.0/integration (2a263c8f, PR #549 adding slime catalog) bumps facts.json cli_commands 49->50, which makes docs/contributing/architecture.md:3 and docs/contributing/governance.md:61 stale and breaks verify_y11.py:62; (2) tools/y11/sample_ext/custom_diag/check_rule.py strips comments/strings line-by-line, causing false-positive Y11_NO_UNSAFE inside /* ... */ block comments (caught by blind test) and multiline strings, plus unhandled traceback on missing files.",
-   "since": "2026-12-31T22:12:28Z",
-   "submitted": "2026-12-31T22:17:37Z",
-   "writes": [
-    "docs/contributing",
-    "docs/rfcs",
-    "docs/v0.1.0/evidence/orders/Y11",
-    "tools/y11"
    ]
   }
  }
