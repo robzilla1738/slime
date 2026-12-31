@@ -642,8 +642,9 @@
    "agent": "x03-builder",
    "branch": "v0.1.0/work/X03-deliver-complete-desktop-installers",
    "since": "2026-12-31T00:15:28Z",
-   "until": "2026-12-31T12:15:28Z",
+   "until": "2026-12-31T12:16:56Z",
    "writes": [
+    "crates/slime-cli/src/package.rs",
     "crates/slime-cli/src/package/dependencies.rs",
     "crates/slime-cli/src/package/macos.rs",
     "crates/slime-cli/src/package/symbols.rs",
