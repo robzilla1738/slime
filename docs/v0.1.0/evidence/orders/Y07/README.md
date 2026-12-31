@@ -126,3 +126,26 @@ All five rendered scene PNGs (`scene-platformer.png`, `scene-racer.png`, `scene-
 - **Adoption/study scorecard items (A23, A24, A25, A26):** 20-developer first-use study, independent second-team registry packages, matched peer runtime/workflow benchmarks, and live multi-upgrade maintenance drills are outside a single-agent build and remain open.
 - **Editor browser integration:** `apps/slime_editor/inspector.mjs` is served, CSP-compatible, HTML-escaped, and tested in Node; end-to-end headless browser loading against a live `slime_editor` LSP session was not re-run here because `diagnostics.test.mjs` requires `target/slime_editor` highlight Wasm built separately.
 - **Baseline size/perf:** This order adds new packages (`packages/game_sdk`, `apps/game_starters`, `bench/game_sdk`) and does not modify `crates/` or existing guarded compiler binaries/programs.
+
+## Addendum — 3D SDF/MSDF Text & BVH Ray Queries (`v0.1.0/fix/y07-t02-y08-missing-functionality`)
+
+- **Added pure-Slime modules & exports (`packages/game_sdk`):**
+  - `src/text3d.slime`: `@within(4)` `median3`, `msdf_coverage`, `sdf_coverage`, `point_segment_signed`, `msdf_generate_impl`, `sdf_generate_impl`, `msdf_sample_impl`, `billboard_corner_3d`, `billboard_project_impl`.
+  - `src/rayquery.slime`: WGSL/Metal-compatible 32-byte flat-buffer BVH (`node_aabb`, `node_meta`), NaN/zero-dir-safe `ray_aabb_slab`, `ray_triangle_mt` (optional backface culling), deterministic iterative `bvh_build_impl` / `bvh_trace_impl` (`(t, prim_id)` tie-break, `any_hit` shadow early exit), and `bvh_brute_closest_impl` oracle.
+  - `src/lib.slime`: exports `game_msdf_generate`, `game_sdf_generate`, `game_msdf_sample`, `game_bvh_build`, `game_bvh_trace`, `game_bvh_brute_closest`; refreshed `packages/game_sdk/slime.lock`.
+  - `tests/slime.toml` + `tests/y07_text3d_rayquery.slime`: covers sharp-corner median rejection, negative dimension/buffer controls, interior vs exterior coverage, 3D billboard projection, parallel-ray slab safety, backface culling, deterministic tie-breaking vs brute oracle, shadow `any_hit`, and miss cases.
+- **Verification (`Darwin arm64`, `rustc 1.100.1`, LLVM/Clang `23.1.8`, Node `v26.15.1`):**
+
+```sh
+slime build packages/game_sdk --target web --lib --release --host-allocator --emit-shaders --offline --out "$OUT/game_sdk_web"
+slime check packages/game_sdk --offline --locked
+slime test packages/game_sdk/tests --backend vm
+slime test packages/game_sdk/tests --backend jit
+GAME_SDK_WASM="$OUT/game_sdk_web/game_sdk.wasm" node --test packages/game_sdk/tests/review_birch_adversarial.mjs
+```
+
+  - `game_sdk.wasm`: `35,099 B` raw / `11,843 B` gzip (`34,220 B` code, 12 web/shader artifacts built cleanly).
+  - `slime check packages/game_sdk --offline --locked`: `0 errors`.
+  - `slime test packages/game_sdk/tests`: **3/3 VM** (`25.61 ms`), **3/3 JIT** (`122.38 ms; compile 112.69 ms, run 0.22 ms`).
+  - `review_birch_adversarial.mjs`: **7/7 pass** (`192.22 ms`).
+- **Still open:** hardware-accelerated ray-query shader lowering on chips that expose RT pipelines, mid-range discrete GPU 1M-instance run, and multi-host 1M-tick lockstep (`plan.json` external hardware item).

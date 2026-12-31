@@ -1,0 +1,253 @@
+//! Pure-Slime 3D SDF/MSDF text rendering:
+//! - Multi-channel RGB signed distance field (MSDF) & single-channel SDF generation from vector edges
+//! - Exact median-of-3 distance evaluator shared by CPU/Wasm exports and `@gpu` shaders
+//! - World-space 3D quad & camera-facing billboard projection
+//! - Screen-space anti-aliased edge coverage sampling
+
+fn min_f(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn max_f(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn clamp_f(v: f32, lo: f32, hi: f32) -> f32 { max_f(lo, min_f(v, hi)) }
+
+/// Exact median-of-3 MSDF distance evaluator (shared by CPU and GPU).
+@within(4)
+pub fn median3(r: f32, g: f32, b: f32) -> f32 {
+    max_f(min_f(r, g), min_f(max_f(r, g), b))
+}
+
+/// Converts normalized MSDF/SDF RGB values (`0.5` = contour edge) into anti-aliased coverage `[0, 1]`.
+@within(4)
+pub fn msdf_coverage(r: f32, g: f32, b: f32, screen_px_range: f32) -> f32 {
+    let sd = median3(r, g, b)
+    let eff = max_f(screen_px_range, 1.0)
+    clamp_f((sd - 0.5) * eff + 0.5, 0.0, 1.0)
+}
+
+/// Computes single-channel SDF coverage `[0, 1]` from a distance sample (`0.5` = edge).
+@within(4)
+pub fn sdf_coverage(d: f32, screen_px_range: f32) -> f32 {
+    let eff = max_f(screen_px_range, 1.0)
+    clamp_f((d - 0.5) * eff + 0.5, 0.0, 1.0)
+}
+
+/// Signed distance from point `(px, py)` to directed segment `(ax, ay) -> (bx, by)`.
+/// Returns `(abs_dist, sign)` where `sign` is `+1.0` on the left (interior for CCW contours)
+/// and `-1.0` on the right, and `orthogonality` to break ties cleanly at shared endpoints.
+fn point_segment_signed(
+    px: f32, py: f32,
+    ax: f32, ay: f32, bx: f32, by: f32,
+) -> (f32, f32, f32) {
+    let ex = bx - ax
+    let ey = by - ay
+    let apx = px - ax
+    let apy = py - ay
+    let len2 = ex * ex + ey * ey
+    if len2 <= 1e-12 {
+        return (1e9, -1.0, 0.0)
+    }
+    let t = clamp_f((apx * ex + apy * ey) / len2, 0.0, 1.0)
+    let cx = ax + ex * t
+    let cy = ay + ey * t
+    let dx = px - cx
+    let dy = py - cy
+    let dist = (dx * dx + dy * dy).sqrt()
+    let cross = ex * apy - ey * apx
+    let sign = if cross >= 0.0 { 1.0 } else { -1.0 }
+    let inv_el = 1.0 / len2.sqrt()
+    let nx = ex * inv_el
+    let ny = ey * inv_el
+    let ortho = if dist > 1e-7 {
+        let v = (nx * dy - ny * dx) / dist
+        if v < 0.0 { -v } else { v }
+    } else {
+        1.0
+    }
+    (dist, sign, ortho)
+}
+
+fn update_best(
+    cand_d: f32, cand_s: f32, cand_o: f32,
+    best_d: f32, best_s: f32, best_o: f32,
+) -> (f32, f32, f32) {
+    let eps = 1e-5
+    if cand_d + eps < best_d || (cand_d <= best_d + eps && cand_o > best_o) {
+        (cand_d, cand_s, cand_o)
+    } else {
+        (best_d, best_s, best_o)
+    }
+}
+
+/// Generates an MSDF RGB atlas into `out_rgb` (length >= `w * h * 3`).
+/// Each edge occupies 5 floats in `edges`: `[ax, ay, bx, by, chan_mask]` where bits
+/// `1 = R`, `2 = G`, `4 = B`. `px_range` is the normalized distance span mapped to `[0, 1]`.
+/// Returns `1` on success, `0` on invalid dimensions or short buffers.
+pub fn msdf_generate_impl(
+    edges: [f32], edge_count: u32,
+    w: u32, h: u32, px_range: f32,
+    mut out_rgb: [f32],
+) -> u32 {
+    if w == 0u32 || h == 0u32 || edge_count == 0u32 || px_range <= 0.0 {
+        return 0u32
+    }
+    let e_need = edge_count.to_usize() * 5usize
+    let p_need = w.to_usize() * h.to_usize() * 3usize
+    if edges.len() < e_need || out_rgb.len() < p_need {
+        return 0u32
+    }
+    let wf = w.to_i32().to_f32()
+    let hf = h.to_i32().to_f32()
+    let inv_range = 1.0 / px_range
+    let mut y = 0u32
+    while y < h {
+        let py = (y.to_i32().to_f32() + 0.5) / hf
+        let mut x = 0u32
+        while x < w {
+            let px = (x.to_i32().to_f32() + 0.5) / wf
+            let mut rd = 1e9
+            let mut rs = -1.0
+            let mut ro = -1.0
+            let mut gd = 1e9
+            let mut gs = -1.0
+            let mut go = -1.0
+            let mut bd = 1e9
+            let mut bs = -1.0
+            let mut bo = -1.0
+            let mut ei = 0u32
+            while ei < edge_count {
+                let b = ei.to_usize() * 5usize
+                let ax = edges[b]
+                let ay = edges[b + 1usize]
+                let bx = edges[b + 2usize]
+                let by = edges[b + 3usize]
+                let mask = edges[b + 4usize].trunc_i32()
+                let (d, s, o) = point_segment_signed(px, py, ax, ay, bx, by)
+                if d < 1e8 {
+                    if (mask & 1) != 0 {
+                        let (nd, ns, no) = update_best(d, s, o, rd, rs, ro)
+                        rd = nd
+                        rs = ns
+                        ro = no
+                    }
+                    if (mask & 2) != 0 {
+                        let (nd, ns, no) = update_best(d, s, o, gd, gs, go)
+                        gd = nd
+                        gs = ns
+                        go = no
+                    }
+                    if (mask & 4) != 0 {
+                        let (nd, ns, no) = update_best(d, s, o, bd, bs, bo)
+                        bd = nd
+                        bs = ns
+                        bo = no
+                    }
+                }
+                ei += 1u32
+            }
+            let r_val = if rd < 1e8 { clamp_f(0.5 + (rd * rs) * inv_range, 0.0, 1.0) } else { 0.0 }
+            let g_val = if gd < 1e8 { clamp_f(0.5 + (gd * gs) * inv_range, 0.0, 1.0) } else { 0.0 }
+            let b_val = if bd < 1e8 { clamp_f(0.5 + (bd * bs) * inv_range, 0.0, 1.0) } else { 0.0 }
+            let oidx = (y.to_usize() * w.to_usize() + x.to_usize()) * 3usize
+            out_rgb[oidx] = r_val
+            out_rgb[oidx + 1usize] = g_val
+            out_rgb[oidx + 2usize] = b_val
+            x += 1u32
+        }
+        y += 1u32
+    }
+    1u32
+}
+
+/// Generates a single-channel SDF into `out_d` (length >= `w * h`) using `edges` (stride 5).
+pub fn sdf_generate_impl(
+    edges: [f32], edge_count: u32,
+    w: u32, h: u32, px_range: f32,
+    mut out_d: [f32],
+) -> u32 {
+    if w == 0u32 || h == 0u32 || edge_count == 0u32 || px_range <= 0.0 {
+        return 0u32
+    }
+    let e_need = edge_count.to_usize() * 5usize
+    let p_need = w.to_usize() * h.to_usize()
+    if edges.len() < e_need || out_d.len() < p_need {
+        return 0u32
+    }
+    let wf = w.to_i32().to_f32()
+    let hf = h.to_i32().to_f32()
+    let inv_range = 1.0 / px_range
+    let mut y = 0u32
+    while y < h {
+        let py = (y.to_i32().to_f32() + 0.5) / hf
+        let mut x = 0u32
+        while x < w {
+            let px = (x.to_i32().to_f32() + 0.5) / wf
+            let mut bd = 1e9
+            let mut bs = -1.0
+            let mut bo = -1.0
+            let mut ei = 0u32
+            while ei < edge_count {
+                let b = ei.to_usize() * 5usize
+                let (d, s, o) = point_segment_signed(
+                    px, py, edges[b], edges[b + 1usize], edges[b + 2usize], edges[b + 3usize],
+                )
+                if d < 1e8 {
+                    let (nd, ns, no) = update_best(d, s, o, bd, bs, bo)
+                    bd = nd
+                    bs = ns
+                    bo = no
+                }
+                ei += 1u32
+            }
+            let val = if bd < 1e8 { clamp_f(0.5 + (bd * bs) * inv_range, 0.0, 1.0) } else { 0.0 }
+            out_d[y.to_usize() * w.to_usize() + x.to_usize()] = val
+            x += 1u32
+        }
+        y += 1u32
+    }
+    1u32
+}
+
+/// Bilinearly samples a packed RGB MSDF atlas (`w x h x 3`) and returns anti-aliased coverage.
+pub fn msdf_sample_impl(
+    atlas: [f32], w: u32, h: u32, u: f32, v: f32, screen_px_range: f32,
+) -> f32 {
+    if w == 0u32 || h == 0u32 || atlas.len() < w.to_usize() * h.to_usize() * 3usize {
+        return 0.0
+    }
+    let wf = (w.to_i32().to_f32()) - 1.0
+    let hf = (h.to_i32().to_f32()) - 1.0
+    let fx = clamp_f(u * wf, 0.0, max_f(wf, 0.0))
+    let fy = clamp_f(v * hf, 0.0, max_f(hf, 0.0))
+    let x0 = fx.trunc_i32().to_u32()
+    let y0 = fy.trunc_i32().to_u32()
+    let x1 = if x0 + 1u32 < w { x0 + 1u32 } else { x0 }
+    let y1 = if y0 + 1u32 < h { y0 + 1u32 } else { y0 }
+    let tx = fx - x0.to_i32().to_f32()
+    let ty = fy - y0.to_i32().to_f32()
+    let i00 = (y0.to_usize() * w.to_usize() + x0.to_usize()) * 3usize
+    let i10 = (y0.to_usize() * w.to_usize() + x1.to_usize()) * 3usize
+    let i01 = (y1.to_usize() * w.to_usize() + x0.to_usize()) * 3usize
+    let i11 = (y1.to_usize() * w.to_usize() + x1.to_usize()) * 3usize
+    let r = (atlas[i00] * (1.0 - tx) + atlas[i10] * tx) * (1.0 - ty)
+        + (atlas[i01] * (1.0 - tx) + atlas[i11] * tx) * ty
+    let g = (atlas[i00 + 1usize] * (1.0 - tx) + atlas[i10 + 1usize] * tx) * (1.0 - ty)
+        + (atlas[i01 + 1usize] * (1.0 - tx) + atlas[i11 + 1usize] * tx) * ty
+    let b = (atlas[i00 + 2usize] * (1.0 - tx) + atlas[i10 + 2usize] * tx) * (1.0 - ty)
+        + (atlas[i01 + 2usize] * (1.0 - tx) + atlas[i11 + 2usize] * tx) * ty
+    msdf_coverage(r, g, b, screen_px_range)
+}
+
+/// Computes a 3D billboard glyph corner in world space from anchor, camera basis, and glyph offset.
+pub fn billboard_corner_3d(
+    anchor: vec3, cam_right: vec3, cam_up: vec3,
+    offset_x: f32, offset_y: f32, scale: f32,
+) -> vec3 {
+    anchor + cam_right * (offset_x * scale) + cam_up * (offset_y * scale)
+}
+
+/// Projects a 3D billboard corner into clip space using `view_proj` (shared by CPU & GPU).
+pub fn billboard_project_impl(
+    view_proj: mat4, anchor: vec3, cam_right: vec3, cam_up: vec3,
+    offset_x: f32, offset_y: f32, scale: f32,
+) -> vec4 {
+    let w = billboard_corner_3d(anchor, cam_right, cam_up, offset_x, offset_y, scale)
+    view_proj * vec4(w, 1.0)
+}
