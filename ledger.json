@@ -653,12 +653,6 @@
   }
  },
  "active": {
-  "K02": {
-   "agent": "helium-k02",
-   "branch": "v0.1.0/work/K02-prove-time-and-memory-limits",
-   "since": "2026-12-31T19:58:17Z",
-   "until": "2027-01-01T07:58:17Z"
-  },
   "Q02": {
    "agent": "helium-q07",
    "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
@@ -1219,6 +1213,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/K01/README.md",
    "since": "2026-12-31T19:57:19Z",
    "submitted": "2026-12-31T20:11:33Z"
+  },
+  "K02": {
+   "agent": "helium-k02",
+   "branch": "v0.1.0/work/K02-prove-time-and-memory-limits",
+   "commit": "012ad1dd6432743ad619fbab0a1e3f4ec5789191",
+   "evidence": "docs/v0.1.0/evidence/orders/K02/README.md",
+   "since": "2026-12-31T19:58:17Z",
+   "submitted": "2026-12-31T20:15:12Z"
   },
   "X08": {
    "agent": "helium-x08",
