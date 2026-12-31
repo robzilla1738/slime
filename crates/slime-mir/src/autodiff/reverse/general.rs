@@ -987,7 +987,7 @@ pub(super) fn build_general_reverse(
         span,
     });
 
-    if single_block_fast && options.memory_budget == super::MemoryBudget::Unlimited {
+    if !has_loops && options.memory_budget == super::MemoryBudget::Unlimited {
         if let Some(compact) = super::scalar::compact(&out) {
             // Compaction emits only SSA computations and the result tuple.
             // The saved primal values still feed their adjoints, but they
