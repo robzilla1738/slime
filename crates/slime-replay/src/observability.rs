@@ -279,13 +279,33 @@ fn extract_header_str(payload: &Json, header_name: &str) -> Option<String> {
     None
 }
 
+fn extract_nonredacted_str(payload: &Json, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(v) = payload.get(key).and_then(Json::as_str) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && trimmed != REDACTED_MARKER {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn extract_trace_ref(payload: &Json) -> Option<String> {
-    extract_str_field(payload, &["traceparent", "trace_id"])
+    extract_nonredacted_str(payload, &["traceparent", "trace_id"])
         .or_else(|| extract_header_str(payload, "traceparent"))
 }
 
 fn extract_tenant_ref(payload: &Json) -> Option<String> {
-    extract_str_field(payload, &["tenant_id", "tenant"])
+    if ["tenant_id", "tenant"].iter().any(|k| {
+        payload
+            .get(k)
+            .and_then(Json::as_str)
+            .is_some_and(|s| s.trim() == REDACTED_MARKER)
+    }) {
+        return None;
+    }
+    extract_nonredacted_str(payload, &["tenant_id", "tenant"])
         .or_else(|| extract_header_str(payload, "x-tenant-id"))
 }
 

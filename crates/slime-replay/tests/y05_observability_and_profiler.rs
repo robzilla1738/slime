@@ -540,6 +540,25 @@ fn observability_extracts_traceparent_and_tenant_from_native_http_headers() {
                 ),
             ]),
         ),
+        ev(
+            6,
+            RunEventKind::RequestStart,
+            "ord-top-redacted",
+            30_000_000,
+            Json::obj([
+                ("method", Json::s("GET")),
+                ("path", Json::s("/orders/2")),
+                ("tenant_id", Json::s("<REDACTED>")),
+                ("traceparent", Json::s("<REDACTED>")),
+                (
+                    "headers",
+                    Json::obj([
+                        ("traceparent", Json::s(tp_ok)),
+                        ("x-tenant-id", Json::s("epsilon-uk")),
+                    ]),
+                ),
+            ]),
+        ),
     ];
 
     let cfg = ObservabilityConfig {
@@ -577,11 +596,21 @@ fn observability_extracts_traceparent_and_tenant_from_native_http_headers() {
     assert!(red_root.parent_span_id.is_empty());
     assert_eq!(red_root.tenant_id, None);
 
+    let top_red_root = tel
+        .spans
+        .iter()
+        .find(|s| s.kind == "SERVER" && s.request_id == "ord-top-redacted")
+        .expect("ord-top-redacted root span");
+    assert_eq!(top_red_root.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(top_red_root.parent_span_id, "00f067aa0ba902b7");
+    assert_eq!(top_red_root.tenant_id, None);
+
     let metrics = tel.to_openmetrics();
     assert!(metrics.contains("slime_tenant_requests_total{service=\"slime-order\",tenant=\"alpha\"} 1"));
     assert!(metrics.contains("slime_tenant_requests_total{service=\"slime-order\",tenant=\"bravo\"} 1"));
     assert!(metrics.contains("slime_tenant_errors_total{service=\"slime-order\",tenant=\"bravo\"} 1"));
     assert!(!metrics.contains("<REDACTED>"));
+    assert!(!tel.metrics.per_tenant_requests.contains_key("<REDACTED>"));
 
     let iso = verify_telemetry_isolation(&tel, &[], &[secret.to_owned(), cookie.to_owned()]);
     assert!(iso.ok, "unexpected leaks: {:?}", iso);
