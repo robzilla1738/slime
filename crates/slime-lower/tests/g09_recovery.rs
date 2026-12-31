@@ -1,3 +1,4 @@
+//! Typed graph recovery at loss boundaries, including a live Metal submission.
 use slime_lower::{compile_source, lower_to_mir};
 use slime_mir::graph::*;
 use slime_mir::{FuncId, Module, Span, Type};
@@ -5,6 +6,10 @@ use slime_vm::compute_graph::{GraphBufferData, GraphExecError};
 use slime_vm::compute_recovery::{Checkpoint, Event, RecoveryError, RecoveryPolicy};
 use slime_vm::Value;
 use std::collections::BTreeMap;
+
+#[cfg(target_os = "macos")]
+#[path = "g09/metal.rs"]
+mod metal;
 
 struct Fixture {
     graph: ComputeGraph,
@@ -192,4 +197,101 @@ fn impure_work_is_rejected_before_launch_and_empty_work_can_publish() {
         .is_empty());
     f.graph.nodes[0].purity = PurityContract::GpuDraw;
     assert!(f.begin(false, usize::MAX).is_err());
+}
+
+#[test]
+fn malformed_launches_do_not_reach_a_backend() {
+    let mut f = fixture(&[1, 2]);
+    f.inputs.values_mut().next().expect("source").shape = BufferShape::Dense2D { rows: 2, cols: 1 };
+    assert!(f.begin(false, usize::MAX).is_err());
+    let mut f = fixture(&[1, 2]);
+    if let GraphOp::Map { uniforms, .. } = &mut f.graph.nodes[0].op {
+        uniforms.push(BufferValue::Bool(false));
+    }
+    assert!(f.begin(false, usize::MAX).is_err());
+    let mut f = fixture(&[1, 2]);
+    f.devices[0] = DeviceCapabilities::webgpu_baseline();
+    assert!(matches!(
+        f.begin(true, usize::MAX),
+        Err(RecoveryError::NoDevice)
+    ));
+    assert_eq!(
+        f.begin(false, usize::MAX).expect("legal CPU").device().kind,
+        DeviceKind::Scalar
+    );
+}
+
+#[test]
+fn pinned_loss_after_completion_and_non_loss_errors_are_terminal() {
+    let f = fixture(&[1]);
+    let mut job = f.begin(true, usize::MAX).expect("pinned");
+    let token = job.issue().expect("issue").expect("only tile");
+    assert!(matches!(job.issue(), Err(RecoveryError::Busy)));
+    job.complete(&token, &[Value::I32(3)]).expect("ready");
+    assert_eq!(
+        job.device_lost(&job.generation()),
+        Err(RecoveryError::PinnedLoss)
+    );
+    assert_eq!(job.publish(), Err(RecoveryError::Closed));
+
+    let mut job = f.begin(false, usize::MAX).expect("auto");
+    let token = job.issue().expect("issue").expect("only tile");
+    let bad =
+        slime_gpu::GpuError::new(slime_gpu::GpuErrorKind::ShaderInvalid, "unsupported layout");
+    assert!(matches!(
+        job.failed(&token, bad),
+        Err(RecoveryError::Device(
+            slime_gpu::GpuErrorKind::ShaderInvalid,
+            _
+        ))
+    ));
+    assert_eq!(job.publish(), Err(RecoveryError::Closed));
+}
+
+#[test]
+fn checked_zip_with_uniform_skips_illegal_devices_and_honors_a_tight_budget() {
+    let mut f = fixture(&[3, 4, 5]);
+    let (hir, checked) =
+        compile_source("fn mix(a: i32, b: i32, offset: i32) -> i32 { a - b + offset }")
+            .expect("check");
+    f.mir = lower_to_mir("mix", &hir, &checked).expect("lower");
+    let input = f.graph.nodes[0].inputs[0].buffer;
+    let mut rhs = f.graph.buffers[0].clone();
+    rhs.name = "right".into();
+    let b = BufferHandle::new(f.graph.add_buffer(rhs), 0);
+    f.graph.mark_input(b);
+    f.graph.nodes[0].op = GraphOp::Zip {
+        kernel: FuncId(0),
+        inputs: vec![input, b],
+        uniforms: vec![BufferValue::I32(7)],
+    };
+    f.graph.nodes[0]
+        .inputs
+        .push(EdgeAccess::read(b, Span::synthetic()));
+    f.inputs.insert(
+        b,
+        GraphBufferData {
+            shape: BufferShape::Dense1D(3),
+            values: [2, 5, 8].map(Value::I32).to_vec(),
+        },
+    );
+    f.devices.insert(1, DeviceCapabilities::webgpu_baseline());
+    let budget = 9 * size_of::<Value>() + size_of::<BufferValue>();
+    assert!(matches!(
+        f.begin(false, budget - 1),
+        Err(RecoveryError::Budget { .. })
+    ));
+    let mut job = f.begin(false, budget).expect("exact budget");
+    let first = job.issue().expect("issue").expect("two lanes");
+    assert_eq!(job.columns(&first).expect("source").count(), 2);
+    job.complete(&first, &[Value::I32(8), Value::I32(6)])
+        .expect("prefix");
+    assert!(job.columns(&first).is_none());
+    job.device_lost(&job.generation()).expect("recover");
+    assert_eq!(job.device().kind, DeviceKind::Scalar);
+    job.finish_scalar().expect("finish");
+    assert_eq!(
+        job.publish().expect("result").values,
+        [8, 6, 4].map(Value::I32)
+    );
 }
