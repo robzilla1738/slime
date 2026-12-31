@@ -399,15 +399,22 @@ impl FnEmitter<'_> {
         }
         for &local in locals {
             let place = Place::local(local);
-            let ty = &self.f.locals[local.index()].ty;
+            let ty = self.f.locals[local.index()].ty.clone();
             if matches!(ty, Type::Ref { .. }) {
                 // This is the failure edge only. Do not consume the emitter's
                 // allocation flag for the success path.
                 let ptr = self.load_local(local);
+                self.emit_secret_ref_wipe(local.index(), &ptr);
                 let _ = writeln!(self.out, "  call void @__slime_free(ptr {ptr})");
             } else {
                 let ptr = self.emit_place_ptr(&place)?.0;
-                self.emit_table_drops(&ptr, ty);
+                self.emit_table_drops(&ptr, &ty);
+                if self.f.secret_locals.contains(&local) {
+                    let shape = self.view_shapes[local.index()].clone();
+                    if shaped_storage_type(self.m, &ty, shape.as_ref()) != "{}" {
+                        self.emit_zero_type_volatile(&ptr, &ty, shape.as_ref());
+                    }
+                }
             }
         }
         // Preserve the original trap code already stored in %worker_failed by the callee.

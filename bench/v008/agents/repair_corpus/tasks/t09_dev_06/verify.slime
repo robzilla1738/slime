@@ -1,0 +1,6 @@
+test "t09_dev_06" {
+    assert dispatch_groups_6(0u32, 1024u32) == 0u32
+    assert dispatch_groups_6(32u32, 1024u32) == 1u32
+    assert dispatch_groups_6(65u32, 2080u32) == 3u32
+    assert dispatch_groups_6(65u32, 2079u32) == 0u32
+}

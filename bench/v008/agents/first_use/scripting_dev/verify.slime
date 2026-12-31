@@ -1,0 +1,5 @@
+test "scripting_dev average_positive handles empty and mixed slices" {
+    assert average_positive([]) == None
+    assert average_positive([-5i64, 0i64, -1i64]) == None
+    assert average_positive([-2i64, 10i64, 0i64, 20i64, 30i64]) == Some(20i64)
+}

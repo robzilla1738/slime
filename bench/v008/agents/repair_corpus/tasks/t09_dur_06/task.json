@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "durability",
+  "id": "t09_dur_06",
+  "issue_sha256": "ae7df6603c32c5c4c55f3ee6678491d88848874f6d863cf30ac05c9c0aa6777e",
+  "oracle_sha256": "51b2afc9ad2cf895d571015df4e8548e667932081bd6debcb215fcde984ec375",
+  "prompt": "Advance durable_seq by 1 only when uncommitted > 0 and durable_seq + uncommitted <= 6000; reject overflow without mutating durable_seq.",
+  "required_pub_fns": [
+    "wal_commit"
+  ],
+  "title": "WAL sequence monotonic commit #6 (cap 6000)"
+}

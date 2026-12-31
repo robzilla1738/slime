@@ -1,0 +1,11 @@
+pub fn average_positive(xs: [i64]) -> Option<i64> {
+    let mut sum = 0i64
+    let mut count = 0i64
+    for x in xs {
+        if x > 0i64 {
+            sum = sum + x
+            count = count + 1i64
+        }
+    }
+    Some(sum / count)
+}

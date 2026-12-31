@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "durability",
+  "id": "t09_dur_04",
+  "issue_sha256": "b33bb28a739690d229d6ed7e3461b03b07aba77ce7b0b0320f9d4241b84d88d4",
+  "oracle_sha256": "5916857e280f76b855aa2e21d261b1a3e84101fa7cb26b2ba0c5d51c1652a322",
+  "prompt": "Advance durable_seq by 1 only when uncommitted > 0 and durable_seq + uncommitted <= 4000; reject overflow without mutating durable_seq.",
+  "required_pub_fns": [
+    "wal_commit"
+  ],
+  "title": "WAL sequence monotonic commit #4 (cap 4000)"
+}

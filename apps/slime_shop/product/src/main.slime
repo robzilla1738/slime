@@ -1,0 +1,2150 @@
+//! X08 end-to-end Slime Shop product service (`apps/slime_shop/product`).
+//!
+//! Composes ordinary Slime packages cleanly:
+//! - `packages/web` (escaping, routing, CSRF/cookie/Origin, ETag/304, OpenAPI 3.1.0, security headers)
+//! - `packages/ops` (W3C traceparent/child spans, readiness/liveness phase machine, sensitive-key redaction, MetricBudget)
+//! - `packages/db` + `packages/db_sqlite` (transactional DDL semantics, checksummed migrations, schema version)
+//! - `packages/rate_limiter` (TokenBucket overload budget -> 429 Retry-After)
+//! - `std/crypto` (SHA-256 token/payload digests, constant-time ct_eq_bytes)
+//! - `apps/slime_shop/web/shared` (validation/pricing shared verbatim with browser Wasm)
+//! - `apps/slime_shop/catalog` & `apps/slime_shop/payments` (opening stock, SKU, overflow-checked charges)
+
+mod repo
+
+use std.http.{write_response_to_stream, HttpServerResp}
+use web.{
+    escape_html_text, escape_html_attr, escape_js_string, escape_inline_json,
+    sanitize_redirect, encode_sse_event, format_http_chunk,
+    match_route, find_param_u32, parse_query_params, get_kv, safe_static_path, split_target,
+    parse_urlencoded_form, get_cookie, format_set_cookie, parse_secret_key32_hex,
+    derive_session_id, derive_csrf_token, verify_csrf_token, check_same_origin,
+    make_etag, if_none_match_hit, security_response_headers,
+    FieldSpec, RouteSpec, ApiSpec, openapi_json,
+}
+use ops.{
+    TraceContext, parse_traceparent, format_traceparent, child_span,
+    DependencyStatus, evaluate_readiness, readiness_http_status, liveness_http_status,
+    is_sensitive_key, MetricBudget, admit_tenant_label,
+}
+use rate_limiter.{TokenBucket}
+use shop_catalog.{catalog_sku, price_cents}
+use shop_payments.{charge_units}
+use shop_web_shared.{SHOP_SKU, SHOP_PRICE_CENTS, validate_order_strings, error_message}
+use repo.{
+    BalanceRow, MigrationStatus, OrderRow, SessionRow, TraceRow,
+    hash_order_payload, push_i64_dec, read_cell_str, init_and_migrate,
+    complete_pending_for_order, lookup_principal_by_token, load_balance,
+    load_order, list_recent_orders_for_tenant, count_table,
+    record_request_trace, load_trace_by_request, list_recent_traces,
+    list_events_since, lookup_session, set_session_flash, delete_session,
+    last_event_seq,
+}
+
+const MAX_HEADER_COUNT: u32 = 48u32
+const MAX_HEADER_BYTES: u32 = 16384u32
+const MAX_BODY_BYTES: u32 = 65536u32
+const MAX_TASKS_CAP: u32 = 64u32
+const MAX_SSE_CONNECTIONS: usize = 16usize
+const READ_TIMEOUT_MS: u64 = 5000u64
+const WRITE_TIMEOUT_MS: u64 = 5000u64
+const DEFAULT_TIMEOUT_NS: u64 = 3000000000u64
+const SESSION_COOKIE: str = "slime_sid"
+const SESSION_MAX_AGE: u32 = 86400u32
+const HTTP_ERR_INCOMPLETE: i32 = -1i32
+const HTTP_ERR_HEADER_LIMIT: i32 = -3i32
+const HTTP_ERR_BODY_LIMIT: i32 = -4i32
+
+@copy
+struct Config {
+    port: u32,
+    timeout_ns: u64,
+    schema_target: i64,
+    fail_migration: bool,
+    secure_cookies: bool,
+    max_inflight: u32,
+    rate_cap: u64,
+    rate_refill: u64,
+    bad_arg: bool,
+}
+
+@copy
+struct TaskReport {
+    committed: u64,
+    retried: u64,
+    rejected: u64,
+    abandoned: u64,
+    auth_denied: u64,
+    drained: u64,
+}
+
+@copy
+struct Metrics {
+    accepted: u64,
+    committed: u64,
+    retried: u64,
+    rejected: u64,
+    abandoned: u64,
+    auth_denied: u64,
+    rate_limited: u64,
+    overloaded: u64,
+    drained: u64,
+    recovered_pending: u64,
+    metric_overflows: u64,
+}
+
+struct AuthCtx {
+    principal_id: String,
+    tenant_id: String,
+    role: String,
+    via_cookie: bool,
+    session_sid: String,
+    csrf: String,
+}
+
+struct ReqHead {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+    raw_head: Vec<u8>,
+    host: String,
+    origin: String,
+    referer: String,
+    cookie: String,
+    auth_header: String,
+    idemp_key: String,
+    traceparent: String,
+    content_type: String,
+    if_none_match: String,
+    last_event_id: String,
+    csrf_header: String,
+    accept: String,
+    is_fragment: bool,
+}
+
+fn str_to_vec(s: str) -> Vec<u8> {
+    let b = s.as_bytes()
+    let mut out: Vec<u8> = Vec.with_capacity(b.len())
+    let mut i = 0usize
+    while i < b.len() { out.push(b[i]); i = i + 1usize }
+    out
+}
+
+fn format_usd(cents: i64) -> String {
+    let mut out = String.from("$")
+    let neg = cents < 0i64
+    let mag = if neg { (0i64 - (cents + 1i64)).to_u64() + 1u64 } else { cents.to_u64() }
+    if neg { out.push_str("-") }
+    out.push_u64_dec(mag / 100u64)
+    out.push_str(".")
+    let rem = mag % 100u64
+    if rem < 10u64 { out.push_str("0") }
+    out.push_u64_dec(rem)
+    out
+}
+
+fn parse_u32_simple(s: str) -> Option<u32> {
+    let b = s.as_bytes()
+    if b.len() == 0usize || b.len() > 10usize { return None }
+    let mut acc = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        if acc > 4294967295u64 { return None }
+        i = i + 1usize
+    }
+    Some(acc.to_u32())
+}
+
+fn parse_u64_simple(s: str) -> Option<u64> {
+    let b = s.as_bytes()
+    if b.len() == 0usize || b.len() > 20usize { return None }
+    let mut acc = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return None }
+        let d = (c - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return None }
+        acc = acc * 10u64 + d
+        i = i + 1usize
+    }
+    Some(acc)
+}
+
+fn parse_timeout_ns(s: str) -> Option<u64> {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return None }
+    let mut secs = 0u64
+    let mut frac_ns = 0u64
+    let mut scale = 100000000u64
+    let mut seen_dot = false
+    let mut seen_digit = false
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 46u8 {
+            if seen_dot { return None }
+            seen_dot = true
+        } else if ch >= 48u8 && ch <= 57u8 {
+            seen_digit = true
+            let d = (ch - 48u8).to_u64()
+            if !seen_dot {
+                if secs > 3600u64 { return None }
+                secs = secs * 10u64 + d
+            } else if scale > 0u64 {
+                frac_ns = frac_ns + d * scale
+                scale = scale / 10u64
+            }
+        } else {
+            return None
+        }
+        i = i + 1usize
+    }
+    if !seen_digit { return None }
+    let total = secs * 1000000000u64 + frac_ns
+    if total == 0u64 { return None }
+    Some(total)
+}
+
+fn safe_idemp_key(raw: str) -> Option<String> {
+    let b = raw.as_bytes()
+    if b.len() == 0usize { return Some(String.new()) }
+    if b.len() > 128usize { return None }
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 95u8 || c == 46u8 || c == 58u8
+        if !ok { return None }
+        i = i + 1usize
+    }
+    Some(String.from(raw))
+}
+
+fn bearer_token_from_header(hdr: str) -> Option<String> {
+    if hdr.len() <= 7usize { return None }
+    let b = hdr.as_bytes()
+    let is_bearer = (b[0] == 66u8 || b[0] == 98u8)
+        && (b[1] == 101u8 || b[1] == 69u8)
+        && (b[2] == 97u8 || b[2] == 65u8)
+        && (b[3] == 114u8 || b[3] == 82u8)
+        && (b[4] == 101u8 || b[4] == 69u8)
+        && (b[5] == 114u8 || b[5] == 82u8)
+        && b[6] == 32u8
+    if !is_bearer { return None }
+    let tok = hdr[7usize..hdr.len()]
+    if tok.len() == 0usize || tok.len() > 256usize { return None }
+    Some(String.from(tok))
+}
+
+fn build_traceparent_for_task(incoming: str, boot_seq: u64, req_id: u64, task_id: u64) -> String {
+    let span_seed = if task_id == 0u64 { 1u64 } else { task_id }
+    let ctx = match parse_traceparent(incoming.as_bytes()) {
+        Ok(parent) => match child_span(parent, span_seed) {
+            Some(c) => c,
+            None => parent,
+        },
+        Err(_) => TraceContext {
+            trace_hi: if boot_seq == 0u64 { 1u64 } else { boot_seq },
+            trace_lo: if req_id == 0u64 { 1u64 } else { req_id },
+            span_id: span_seed,
+            flags: 1u8,
+        },
+    }
+    let mut buf = [0u8; 55]
+    if format_traceparent(ctx, mut buf) {
+        if let Ok(s) = str.from_utf8(buf.as_slice()) {
+            return s
+        }
+    }
+    String.from("00-0000000000000001-0000000000000001-01")
+}
+
+fn correlation_headers(traceparent: str, req_id: u64, task_id: u64) -> String {
+    let mut h = String.from("traceparent: ")
+    h.push_str(traceparent)
+    h.push_str("\r\nX-Request-Id: ")
+    h.push_u64_dec(req_id)
+    h.push_str("\r\nX-Task-Id: ")
+    h.push_u64_dec(task_id)
+    h.push_str("\r\n")
+    h
+}
+
+fn log_json(
+    event: str,
+    req_id: u64,
+    task_id: u64,
+    tx_id: u64,
+    traceparent: str,
+    status: u32,
+    tenant_id: str,
+    detail: str,
+) uses { Console } {
+    let mut line = String.from("{\"event\":\"")
+    let ev = escape_js_string(event)
+    line.push_str(ev.as_str())
+    line.push_str("\",\"request_id\":")
+    line.push_u64_dec(req_id)
+    line.push_str(",\"task_id\":")
+    line.push_u64_dec(task_id)
+    line.push_str(",\"tx_id\":")
+    line.push_u64_dec(tx_id)
+    line.push_str(",\"traceparent\":\"")
+    let tp = escape_js_string(traceparent)
+    line.push_str(tp.as_str())
+    line.push_str("\",\"status\":")
+    line.push_u64_dec(status.to_u64())
+    line.push_str(",\"tenant_id\":\"")
+    let td = escape_js_string(tenant_id)
+    line.push_str(td.as_str())
+    line.push_str("\",\"detail\":\"")
+    let dt = if is_sensitive_key(detail) { "<REDACTED>" } else { detail }
+    let dte = escape_js_string(dt)
+    line.push_str(dte.as_str())
+    line.push_str("\"}")
+    Console.eprintln(line.as_str())
+}
+
+fn write_all_tcp(mut stream: TcpStream, data: [u8], dl: u64) -> bool uses { Net } {
+    let mut off = 0usize
+    while off < data.len() {
+        match stream.write(data[off..data.len()], dl) {
+            Ok(0usize) => { return false }
+            Ok(n) => { off = off + n }
+            Err(_) => { return false }
+        }
+    }
+    true
+}
+
+fn write_str_chunk(mut stream: TcpStream, s: str, dl: u64) -> bool uses { Net } {
+    if s.len() == 0usize { return true }
+    let chunk = format_http_chunk(s.as_bytes())
+    write_all_tcp(mut stream, chunk.as_slice(), dl)
+}
+
+fn send_resp(
+    mut stream: TcpStream,
+    status: u32,
+    ct: str,
+    corr: str,
+    extra: str,
+    body: [u8],
+) uses { Net, Http, Clock } {
+    let mut hdrs = security_response_headers("", true)
+    hdrs.push_str(corr)
+    hdrs.push_str(extra)
+    let resp = HttpServerResp {
+        status,
+        content_type: String.from(ct),
+        extra_headers: hdrs,
+        body: {
+            let mut v: Vec<u8> = Vec.with_capacity(body.len())
+            let mut i = 0usize
+            while i < body.len() { v.push(body[i]); i = i + 1usize }
+            v
+        },
+    }
+    let _ = write_response_to_stream(mut stream, resp, false, WRITE_TIMEOUT_MS)
+}
+
+fn send_json(mut stream: TcpStream, status: u32, json: str, corr: str, extra: str) uses { Net, Http, Clock } {
+    send_resp(mut stream, status, "application/json; charset=utf-8", corr, extra, json.as_bytes())
+}
+
+fn send_err_json(mut stream: TcpStream, status: u32, msg: str, corr: str, extra: str) uses { Net, Http, Clock } {
+    let mut out = String.from("{\"status\":")
+    out.push_u64_dec(status.to_u64())
+    out.push_str(",\"error\":\"")
+    let esc = escape_js_string(msg)
+    out.push_str(esc.as_str())
+    out.push_str("\"}")
+    let mut hdr = String.from("Cache-Control: no-store\r\n")
+    hdr.push_str(extra)
+    send_json(mut stream, status, out.as_str(), corr, hdr.as_str())
+}
+
+fn send_redirect(mut stream: TcpStream, raw_loc: str, corr: str, extra_hdr: str, is_fragment: bool) uses { Net, Http, Clock } {
+    let safe_loc = sanitize_redirect(raw_loc)
+    let mut hdrs = String.from("Location: ")
+    hdrs.push_str(safe_loc.as_str())
+    hdrs.push_str("\r\nCache-Control: no-store\r\n")
+    if is_fragment {
+        hdrs.push_str("X-Slime-Redirect: ")
+        hdrs.push_str(safe_loc.as_str())
+        hdrs.push_str("\r\n")
+    }
+    hdrs.push_str(extra_hdr)
+    send_resp(mut stream, 303u32, "text/plain; charset=utf-8", corr, hdrs.as_str(), "".as_bytes())
+}
+
+fn client_disconnected(mut stream: TcpStream, until: u64) -> bool uses { Net } {
+    let mut peek = [0u8; 1]
+    match stream.read(peek.as_slice(), until) {
+        Ok(0usize) => true,
+        Err(e) => e != IoError.WouldBlock && e != IoError.TimedOut,
+        Ok(_) => false,
+    }
+}
+
+fn pause_at(stop_stage: str, stage: str) -> bool uses { Db, Process } {
+    let _ = Db.barrier(stage)
+    if stop_stage == stage {
+        println(stage)
+        return match Process.stdin_readline() {
+            Some(command) => command.as_str() == "await_eof",
+            None => false,
+        }
+    }
+    false
+}
+
+fn create_session(conn: DbConn, secret: [u8; 32], boot_seq: u64, dl: u64) -> Option<SessionRow> uses { Db, Clock } {
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return None } }
+    let mut upd_ok = false
+    match conn.prepare("UPDATE meta SET val = val + 1 WHERE key = 'sid_seq'") {
+        Ok(st) => {
+            upd_ok = st.exec(dl).is_ok()
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    if !upd_ok { let _ = tx.rollback(); return None }
+    let mut seq = 0u64
+    let mut got = false
+    match conn.prepare("SELECT val FROM meta WHERE key = 'sid_seq'") {
+        Ok(st) => {
+            match st.query(dl) {
+                Ok(rr) => {
+                    if rr.row_count() == 1u32 {
+                        if let Ok(v) = rr.cell_i64(0u32, 0u32) { seq = v.to_u64(); got = true }
+                    }
+                    let _ = rr.free()
+                }
+                Err(_) => {}
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    if !got { let _ = tx.rollback(); return None }
+    let now_ns = Clock.now_ns()
+    let sid = derive_session_id(secret, boot_seq, seq, now_ns)
+    let csrf = derive_csrf_token(secret, sid.as_str())
+    let mut anon_tid = String.from("anon-")
+    anon_tid.push_str(sid.as_str())
+    let mut ins_ok = false
+    match conn.prepare("INSERT INTO sessions(sid, csrf, tenant_id, role, flash_code, flash_id, flash_sku, flash_qty, created_ns) VALUES (?, ?, ?, 'guest', 0, '', '', '', ?)") {
+        Ok(st) => {
+            if st.bind_text(1i32, sid.as_str()).is_ok()
+                && st.bind_text(2i32, csrf.as_str()).is_ok()
+                && st.bind_text(3i32, anon_tid.as_str()).is_ok()
+                && st.bind_i64(4i32, now_ns.to_i64()).is_ok()
+            {
+                if let Ok(n) = st.exec(dl) { ins_ok = n == 1u64 }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    if !ins_ok { let _ = tx.rollback(); return None }
+    if tx.commit().is_err() { return None }
+    Some(SessionRow {
+        sid,
+        csrf,
+        tenant_id: anon_tid,
+        role: String.from("guest"),
+        is_new: true,
+        flash_code: 0i64,
+        flash_id: String.new(),
+        flash_sku: String.new(),
+        flash_qty: String.new(),
+    })
+}
+
+fn load_or_create_session(conn: DbConn, cookie_hdr: str, secret: [u8; 32], boot_seq: u64, dl: u64) -> Option<SessionRow> uses { Db, Clock } {
+    if let Some(sid) = get_cookie(cookie_hdr, SESSION_COOKIE) {
+        if let Some(row) = lookup_session(conn, sid.as_str(), dl) {
+            return Some(row)
+        }
+    }
+    create_session(conn, secret, boot_seq, dl)
+}
+
+fn session_cookie_header(sid: str, secure: bool) -> String {
+    match format_set_cookie(SESSION_COOKIE, sid, SESSION_MAX_AGE, secure, false) {
+        Some(v) => {
+            let mut h = String.from("Set-Cookie: ")
+            h.push_str(v.as_str())
+            h.push_str("\r\n")
+            h
+        }
+        None => String.new(),
+    }
+}
+
+fn authenticate_request(conn: DbConn, req: ReqHead, dl: u64) -> Option<AuthCtx> uses { Db } {
+    if let Some(tok) = bearer_token_from_header(req.auth_header.as_str()) {
+        let Some(p) = lookup_principal_by_token(conn, tok.as_str(), dl) else { return None }
+        return Some(AuthCtx {
+            principal_id: p.principal_id,
+            tenant_id: p.tenant_id,
+            role: p.role,
+            via_cookie: false,
+            session_sid: String.new(),
+            csrf: String.new(),
+        })
+    }
+    if let Some(sid) = get_cookie(req.cookie.as_str(), SESSION_COOKIE) {
+        if let Some(sess) = lookup_session(conn, sid.as_str(), dl) {
+            return Some(AuthCtx {
+                principal_id: String.from("browser-session"),
+                tenant_id: sess.tenant_id,
+                role: sess.role,
+                via_cookie: true,
+                session_sid: sess.sid,
+                csrf: sess.csrf,
+            })
+        }
+    }
+    None
+}
+
+fn receipt_json(id: u32, sku: u32, qty: u32, amount: i64, stock: i64, reserved: i64, ledger: i64, tenant_id: str) -> String {
+    let mut s = String.from("{\"id\":")
+    s.push_u64_dec(id.to_u64())
+    s.push_str(",\"sku\":")
+    s.push_u64_dec(sku.to_u64())
+    s.push_str(",\"qty\":")
+    s.push_u64_dec(qty.to_u64())
+    s.push_str(",\"amount\":")
+    push_i64_dec(mut s, amount)
+    s.push_str(",\"stock\":")
+    push_i64_dec(mut s, stock)
+    s.push_str(",\"reserved\":")
+    push_i64_dec(mut s, reserved)
+    s.push_str(",\"ledger\":")
+    push_i64_dec(mut s, ledger)
+    s.push_str(",\"tenant\":\"")
+    let td = escape_js_string(tenant_id)
+    s.push_str(td.as_str())
+    s.push_str("\"}")
+    s
+}
+
+/// Atomic idempotent checkout transaction (WAL + synchronous=FULL + transactional outbox + pending_work).
+/// Returns `(status, body_json, event_seq, outcome_label)`.
+fn commit_order_tx(
+    conn: DbConn,
+    schema_ver: i64,
+    mut stream: TcpStream,
+    order_id: u32,
+    sku: u32,
+    qty: u32,
+    tenant_id: str,
+    idemp_key: str,
+    req_id: u64,
+    task_id: u64,
+    traceparent: str,
+    dl: u64,
+    stop_stage: str,
+) -> (u32, String, i64, String) uses { Db, Net, Clock, Process } {
+    let _ = pause_at(stop_stage, "before_begin")
+    let _ = conn.set_busy_deadline(dl)
+    let tx = match conn.begin_tx(dl) {
+        Ok(t) => t,
+        Err(_) => {
+            let st = if Clock.is_expired(dl) { 504u32 } else { 503u32 }
+            return (st, String.new(), 0i64, String.from("begin_failed"))
+        }
+    }
+    if client_disconnected(mut stream, 0u64) {
+        let _ = tx.rollback()
+        return (499u32, String.new(), 0i64, String.from("cancelled_before_work"))
+    }
+    if Clock.is_expired(dl) {
+        let _ = tx.rollback()
+        return (504u32, String.new(), 0i64, String.from("deadline_before_work"))
+    }
+
+    let req_hash = hash_order_payload(order_id, sku, qty)
+    // 1. Check idempotency by order_id.
+    let mut has_prior = false
+    let mut prior_sku = 0i64
+    let mut prior_qty = 0i64
+    let mut prior_tenant = String.from("tenant-a")
+    let mut prior_json = String.new()
+    let mut db_ok = true
+    let sel_id_sql = if schema_ver >= 2i64 {
+        "SELECT sku, qty, tenant_id, response FROM receipts WHERE id = ?"
+    } else {
+        "SELECT sku, qty, response FROM receipts WHERE id = ?"
+    }
+    match conn.prepare(sel_id_sql) {
+        Ok(st) => {
+            if st.bind_i64(1i32, order_id.to_u64().to_i64()).is_ok() {
+                match st.query(dl) {
+                    Ok(rr) => {
+                        if rr.row_count() == 1u32 {
+                            has_prior = true
+                            match rr.cell_i64(0u32, 0u32) { Ok(v) => { prior_sku = v }, Err(_) => { db_ok = false } }
+                            match rr.cell_i64(0u32, 1u32) { Ok(v) => { prior_qty = v }, Err(_) => { db_ok = false } }
+                            if schema_ver >= 2i64 {
+                                prior_tenant = read_cell_str(rr, 0u32, 2u32, "tenant-a")
+                                match rr.cell_bytes(0u32, 3u32) {
+                                    Ok(bs) => match str.from_utf8(bs.as_slice()) { Ok(s) => { prior_json = s }, Err(_) => { db_ok = false } }
+                                    Err(_) => { db_ok = false }
+                                }
+                            } else {
+                                match rr.cell_bytes(0u32, 2u32) {
+                                    Ok(bs) => match str.from_utf8(bs.as_slice()) { Ok(s) => { prior_json = s }, Err(_) => { db_ok = false } }
+                                    Err(_) => { db_ok = false }
+                                }
+                            }
+                        }
+                        let _ = rr.free()
+                    }
+                    Err(_) => { db_ok = false }
+                }
+            } else { db_ok = false }
+            let _ = st.finalize()
+        }
+        Err(_) => { db_ok = false }
+    }
+    if !db_ok {
+        let _ = tx.rollback()
+        let st = if Clock.is_expired(dl) { 504u32 } else { 503u32 }
+        return (st, String.new(), 0i64, String.from("db_read_error"))
+    }
+    if has_prior {
+        let _ = tx.rollback()
+        if prior_tenant.as_str() != tenant_id {
+            return (409u32, String.new(), 0i64, String.from("id_tenant_conflict"))
+        }
+        if prior_sku == sku.to_u64().to_i64() && prior_qty == qty.to_u64().to_i64() {
+            return (200u32, prior_json, 0i64, String.from("replayed"))
+        }
+        return (409u32, String.new(), 0i64, String.from("payload_conflict"))
+    }
+
+    // 2. Check tenant-scoped Idempotency-Key (v2+).
+    if schema_ver >= 2i64 && idemp_key.len() > 0usize {
+        let mut key_hit = false
+        let mut key_hash = String.new()
+        let mut key_resp = String.new()
+        match conn.prepare("SELECT req_hash, response FROM receipts WHERE tenant_id = ? AND idemp_key = ?") {
+            Ok(st) => {
+                if st.bind_text(1i32, tenant_id).is_ok() && st.bind_text(2i32, idemp_key).is_ok() {
+                    match st.query(dl) {
+                        Ok(rr) => {
+                            if rr.row_count() == 1u32 {
+                                key_hit = true
+                                key_hash = read_cell_str(rr, 0u32, 0u32, "")
+                                match rr.cell_bytes(0u32, 1u32) {
+                                    Ok(bs) => match str.from_utf8(bs.as_slice()) { Ok(s) => { key_resp = s }, Err(_) => { db_ok = false } }
+                                    Err(_) => { db_ok = false }
+                                }
+                            }
+                            let _ = rr.free()
+                        }
+                        Err(_) => { db_ok = false }
+                    }
+                } else { db_ok = false }
+                let _ = st.finalize()
+            }
+            Err(_) => { db_ok = false }
+        }
+        if !db_ok {
+            let _ = tx.rollback()
+            return (503u32, String.new(), 0i64, String.from("idemp_read_error"))
+        }
+        if key_hit {
+            let _ = tx.rollback()
+            if key_hash.as_str() == req_hash.as_str() {
+                return (200u32, key_resp, 0i64, String.from("replayed_idemp_key"))
+            }
+            return (409u32, String.new(), 0i64, String.from("idemp_key_conflict"))
+        }
+    }
+
+    // 3. Load and verify balance + overflow-checked charge using catalog/payments packages.
+    let bal = match load_balance(conn, dl) {
+        Some(b) => b,
+        None => {
+            let _ = tx.rollback()
+            return (503u32, String.new(), 0i64, String.from("balance_read_error"))
+        }
+    }
+    if sku != catalog_sku() || qty == 0u32 || qty.to_u64().to_i64() > bal.stock {
+        let _ = tx.rollback()
+        return (409u32, String.new(), 0i64, String.from("insufficient_stock"))
+    }
+    let charge_u64 = match charge_units(qty, price_cents(), bal.ledger.to_u64()) {
+        Some(v) => v,
+        None => {
+            let _ = tx.rollback()
+            return (409u32, String.new(), 0i64, String.from("ledger_overflow"))
+        }
+    }
+    if charge_u64 > (9223372036854775807i64 - bal.ledger).to_u64() {
+        let _ = tx.rollback()
+        return (409u32, String.new(), 0i64, String.from("ledger_overflow"))
+    }
+    let charge = charge_u64.to_i64()
+    let new_ledger = bal.ledger + charge
+    let new_stock = bal.stock - qty.to_u64().to_i64()
+    let receipt = receipt_json(order_id, sku, qty, charge, new_stock, bal.reserved, new_ledger, tenant_id)
+
+    // 4. Insert receipt + debit balance + append transactional outbox event + enqueue pending_work.
+    let mut ins_ok = false
+    if schema_ver >= 2i64 {
+        match conn.prepare("INSERT INTO receipts(id, sku, qty, amount, response, tenant_id, idemp_key, req_hash, request_id, task_id, traceparent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)") {
+            Ok(st) => {
+                if st.bind_i64(1i32, order_id.to_u64().to_i64()).is_ok()
+                    && st.bind_i64(2i32, sku.to_u64().to_i64()).is_ok()
+                    && st.bind_i64(3i32, qty.to_u64().to_i64()).is_ok()
+                    && st.bind_i64(4i32, charge).is_ok()
+                    && st.bind_blob(5i32, receipt.as_bytes()).is_ok()
+                    && st.bind_text(6i32, tenant_id).is_ok()
+                    && st.bind_text(7i32, idemp_key).is_ok()
+                    && st.bind_text(8i32, req_hash.as_str()).is_ok()
+                    && st.bind_i64(9i32, req_id.to_i64()).is_ok()
+                    && st.bind_i64(10i32, task_id.to_i64()).is_ok()
+                    && st.bind_text(11i32, traceparent).is_ok()
+                {
+                    if let Ok(n) = st.exec(dl) { ins_ok = n == 1u64 }
+                }
+                let _ = st.finalize()
+            }
+            Err(_) => {}
+        }
+    } else {
+        match conn.prepare("INSERT INTO receipts(id, sku, qty, amount, response) VALUES (?, ?, ?, ?, ?)") {
+            Ok(st) => {
+                if st.bind_i64(1i32, order_id.to_u64().to_i64()).is_ok()
+                    && st.bind_i64(2i32, sku.to_u64().to_i64()).is_ok()
+                    && st.bind_i64(3i32, qty.to_u64().to_i64()).is_ok()
+                    && st.bind_i64(4i32, charge).is_ok()
+                    && st.bind_blob(5i32, receipt.as_bytes()).is_ok()
+                {
+                    if let Ok(n) = st.exec(dl) { ins_ok = n == 1u64 }
+                }
+                let _ = st.finalize()
+            }
+            Err(_) => {}
+        }
+    }
+    if !ins_ok {
+        let _ = tx.rollback()
+        return (503u32, String.new(), 0i64, String.from("insert_receipt_failed"))
+    }
+    let _ = pause_at(stop_stage, "after_receipt")
+
+    let mut upd_ok = false
+    match conn.prepare("UPDATE balance SET stock = ?, reserved = ?, ledger = ? WHERE singleton = 1") {
+        Ok(st) => {
+            if st.bind_i64(1i32, new_stock).is_ok()
+                && st.bind_i64(2i32, bal.reserved).is_ok()
+                && st.bind_i64(3i32, new_ledger).is_ok()
+            {
+                if let Ok(n) = st.exec(dl) { upd_ok = n == 1u64 }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    if !upd_ok {
+        let _ = tx.rollback()
+        return (503u32, String.new(), 0i64, String.from("update_balance_failed"))
+    }
+
+    let mut ev_ok = false
+    if schema_ver >= 2i64 {
+        match conn.prepare("INSERT INTO events(event, payload, tenant_id, request_id, task_id, delivered) VALUES ('order', ?, ?, ?, ?, 0)") {
+            Ok(st) => {
+                if st.bind_text(1i32, receipt.as_str()).is_ok()
+                    && st.bind_text(2i32, tenant_id).is_ok()
+                    && st.bind_i64(3i32, req_id.to_i64()).is_ok()
+                    && st.bind_i64(4i32, task_id.to_i64()).is_ok()
+                {
+                    if let Ok(n) = st.exec(dl) { ev_ok = n == 1u64 }
+                }
+                let _ = st.finalize()
+            }
+            Err(_) => {}
+        }
+    } else {
+        match conn.prepare("INSERT INTO events(event, payload) VALUES ('order', ?)") {
+            Ok(st) => {
+                if st.bind_text(1i32, receipt.as_str()).is_ok() {
+                    if let Ok(n) = st.exec(dl) { ev_ok = n == 1u64 }
+                }
+                let _ = st.finalize()
+            }
+            Err(_) => {}
+        }
+    }
+    if !ev_ok {
+        let _ = tx.rollback()
+        return (503u32, String.new(), 0i64, String.from("insert_event_failed"))
+    }
+
+    let mut pw_ok = true
+    if schema_ver >= 2i64 {
+        pw_ok = false
+        match conn.prepare("INSERT INTO pending_work(tenant_id, order_id, kind, status, request_id, task_id, attempts, payload) VALUES (?, ?, 'fulfill', 'pending', ?, ?, 0, ?)") {
+            Ok(st) => {
+                if st.bind_text(1i32, tenant_id).is_ok()
+                    && st.bind_i64(2i32, order_id.to_u64().to_i64()).is_ok()
+                    && st.bind_i64(3i32, req_id.to_i64()).is_ok()
+                    && st.bind_i64(4i32, task_id.to_i64()).is_ok()
+                    && st.bind_text(5i32, receipt.as_str()).is_ok()
+                {
+                    if let Ok(n) = st.exec(dl) { pw_ok = n == 1u64 }
+                }
+                let _ = st.finalize()
+            }
+            Err(_) => {}
+        }
+    }
+    if !pw_ok {
+        let _ = tx.rollback()
+        return (503u32, String.new(), 0i64, String.from("insert_pending_failed"))
+    }
+
+    let ev_seq = last_event_seq(conn, dl)
+    let wait_eof = pause_at(stop_stage, "before_commit")
+    let until = if wait_eof { dl } else { 0u64 }
+    if client_disconnected(mut stream, until) {
+        let _ = tx.rollback()
+        return (499u32, String.new(), 0i64, String.from("cancelled_before_commit"))
+    }
+    if Clock.is_expired(dl) {
+        let _ = tx.rollback()
+        return (504u32, String.new(), 0i64, String.from("deadline_before_commit"))
+    }
+    if tx.commit().is_err() {
+        let st = if Clock.is_expired(dl) { 504u32 } else { 503u32 }
+        return (st, String.new(), 0i64, String.from("commit_failed"))
+    }
+    let _ = pause_at(stop_stage, "after_commit")
+    // Complete durable pending_work after commit (if SIGKILL occurred at after_commit, restart recovery finishes it).
+    if schema_ver >= 2i64 {
+        let _ = complete_pending_for_order(conn, order_id.to_u64().to_i64(), dl)
+    }
+    (201u32, receipt, ev_seq, String.from("committed"))
+}
+
+fn parse_order_json_fields(body: [u8]) -> Option<(String, String, String)> {
+    let mut i = 0usize
+    while i < body.len() && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) { i = i + 1usize }
+    if i >= body.len() || body[i] != 123u8 { return None }
+    i = i + 1usize
+    let mut id_s = String.new()
+    let mut sku_s = String.new()
+    let mut qty_s = String.new()
+    let mut got_id = false
+    let mut got_sku = false
+    let mut got_qty = false
+    loop {
+        while i < body.len() && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) { i = i + 1usize }
+        if i >= body.len() { return None }
+        if body[i] == 125u8 { i = i + 1usize; break }
+        if body[i] != 34u8 { return None }
+        i = i + 1usize
+        let ks = i
+        while i < body.len() && body[i] != 34u8 {
+            if body[i] < 32u8 || body[i] == 92u8 { return None }
+            i = i + 1usize
+        }
+        if i >= body.len() { return None }
+        let key = match str.from_utf8(body[ks..i]) { Ok(k) => k, Err(_) => { return None } }
+        i = i + 1usize
+        while i < body.len() && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) { i = i + 1usize }
+        if i >= body.len() || body[i] != 58u8 { return None }
+        i = i + 1usize
+        while i < body.len() && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) { i = i + 1usize }
+        let vs = i
+        while i < body.len() && body[i] >= 48u8 && body[i] <= 57u8 { i = i + 1usize }
+        if i == vs { return None }
+        let val = match str.from_utf8(body[vs..i]) { Ok(v) => v, Err(_) => { return None } }
+        if key == "id" { if got_id { return None }; got_id = true; id_s = val }
+        else if key == "sku" { if got_sku { return None }; got_sku = true; sku_s = val }
+        else if key == "qty" { if got_qty { return None }; got_qty = true; qty_s = val }
+        else { return None }
+        while i < body.len() && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) { i = i + 1usize }
+        if i >= body.len() { return None }
+        if body[i] == 44u8 { i = i + 1usize; continue }
+        if body[i] == 125u8 { i = i + 1usize; break }
+        return None
+    }
+    while i < body.len() && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) { i = i + 1usize }
+    if i != body.len() || !got_id || !got_sku || !got_qty { return None }
+    Some((id_s, sku_s, qty_s))
+}
+
+fn find_header_end(buf: [u8]) -> usize {
+    let mut i = 0usize
+    while i + 3usize < buf.len() {
+        if buf[i] == 13u8 && buf[i + 1usize] == 10u8 && buf[i + 2usize] == 13u8 && buf[i + 3usize] == 10u8 {
+            return i + 4usize
+        }
+        i = i + 1usize
+    }
+    0usize
+}
+
+fn collect_all_cookie_headers(raw_head: [u8]) -> Option<String> {
+    let mut out = String.new()
+    let mut pos = 0usize
+    while pos < raw_head.len() && raw_head[pos] != 10u8 { pos = pos + 1usize }
+    if pos < raw_head.len() { pos = pos + 1usize }
+    while pos < raw_head.len() {
+        let mut end = pos
+        while end < raw_head.len() && raw_head[end] != 10u8 { end = end + 1usize }
+        let line_end = if end > pos && raw_head[end - 1usize] == 13u8 { end - 1usize } else { end }
+        if line_end == pos { break }
+        let mut col = pos
+        while col < line_end && raw_head[col] != 58u8 { col = col + 1usize }
+        if col - pos == 6usize {
+            let k = raw_head[pos..col]
+            let is_cookie = (k[0] == 99u8 || k[0] == 67u8)
+                && (k[1] == 111u8 || k[1] == 79u8)
+                && (k[2] == 111u8 || k[2] == 79u8)
+                && (k[3] == 107u8 || k[3] == 75u8)
+                && (k[4] == 105u8 || k[4] == 73u8)
+                && (k[5] == 101u8 || k[5] == 69u8)
+            if is_cookie && col < line_end {
+                let mut vs = col + 1usize
+                while vs < line_end && (raw_head[vs] == 32u8 || raw_head[vs] == 9u8) { vs = vs + 1usize }
+                let mut ve = line_end
+                while ve > vs && (raw_head[ve - 1usize] == 32u8 || raw_head[ve - 1usize] == 9u8) { ve = ve - 1usize }
+                if ve > vs {
+                    match str.from_utf8(raw_head[vs..ve]) {
+                        Ok(part) => {
+                            if out.len() > 0usize { out.push_str("; ") }
+                            out.push_str(part.as_str())
+                        }
+                        Err(_) => { return None }
+                    }
+                }
+            }
+        }
+        pos = end + 1usize
+    }
+    if out.len() > 8192usize { return None }
+    Some(out)
+}
+
+fn read_request(mut stream: TcpStream, corr: str) -> Option<ReqHead> uses { Net, Http, Clock } {
+    let dl = Clock.deadline_after_ns(READ_TIMEOUT_MS * 1000000u64)
+    let mut buf: Vec<u8> = Vec.new()
+    let mut chunk = [0u8; 4096]
+    let max_raw = (MAX_HEADER_BYTES + MAX_BODY_BYTES + 1024u32).to_usize()
+    loop {
+        if buf.len() > 0usize {
+            let hend = find_header_end(buf.as_slice())
+            if hend > 0usize {
+                match Http.parse_request(buf.as_slice(), MAX_HEADER_COUNT, MAX_HEADER_BYTES, MAX_BODY_BYTES) {
+                    Ok(req) => {
+                        let method = req.method()
+                        let target = req.path()
+                        let body = req.body()
+                        let host = match req.header("host") { Some(v) => v, None => String.new() }
+                        let origin = match req.header("origin") { Some(v) => v, None => String.new() }
+                        let referer = match req.header("referer") { Some(v) => v, None => String.new() }
+                        let auth_header = match req.header("authorization") { Some(v) => v, None => String.new() }
+                        let idemp_key = match req.header("idempotency-key") { Some(v) => v, None => String.new() }
+                        let traceparent = match req.header("traceparent") { Some(v) => v, None => String.new() }
+                        let content_type = match req.header("content-type") { Some(v) => v, None => String.new() }
+                        let if_none_match = match req.header("if-none-match") { Some(v) => v, None => String.new() }
+                        let last_event_id = match req.header("last-event-id") { Some(v) => v, None => String.new() }
+                        let csrf_header = match req.header("x-csrf-token") { Some(v) => v, None => String.new() }
+                        let accept = match req.header("accept") { Some(v) => v, None => String.new() }
+                        let is_fragment = match req.header("x-slime-fragment") { Some(v) => v.as_str() == "1", None => false }
+                        let _ = req.free()
+                        let mut raw_head: Vec<u8> = Vec.with_capacity(hend)
+                        let mut k = 0usize
+                        while k < hend { raw_head.push(buf[k]); k = k + 1usize }
+                        let cookie_final = match collect_all_cookie_headers(raw_head.as_slice()) {
+                            Some(c) => c,
+                            None => {
+                                send_err_json(mut stream, 400u32, "invalid cookie headers", corr, "")
+                                return None
+                            }
+                        }
+                        return Some(ReqHead {
+                            method, target, body, raw_head, host, origin, referer,
+                            cookie: cookie_final, auth_header, idemp_key, traceparent,
+                            content_type, if_none_match, last_event_id, csrf_header,
+                            accept, is_fragment,
+                        })
+                    }
+                    Err(code) => {
+                        if code == HTTP_ERR_HEADER_LIMIT {
+                            send_err_json(mut stream, 431u32, "headers too large", corr, "")
+                            return None
+                        }
+                        if code == HTTP_ERR_BODY_LIMIT {
+                            send_err_json(mut stream, 413u32, "body too large", corr, "")
+                            return None
+                        }
+                        if code != HTTP_ERR_INCOMPLETE {
+                            send_err_json(mut stream, 400u32, "malformed http request", corr, "")
+                            return None
+                        }
+                    }
+                }
+            }
+        }
+        match stream.read(chunk.as_slice(), dl) {
+            Ok(0usize) => { return None }
+            Ok(n) => {
+                let mut i = 0usize
+                while i < n { buf.push(chunk[i]); i = i + 1usize }
+                if buf.len() > max_raw {
+                    send_err_json(mut stream, 413u32, "request too large", corr, "")
+                    return None
+                }
+            }
+            Err(e) => {
+                if e == IoError.TimedOut {
+                    send_err_json(mut stream, 408u32, "request timeout", corr, "")
+                }
+                return None
+            }
+        }
+    }
+}
+
+fn build_openapi_spec() -> String {
+    let mut order_req: Vec<FieldSpec> = Vec.new()
+    order_req.push(FieldSpec { name: String.from("id"), json_type: String.from("integer"), required: true, minimum: 1i64, has_min: true, description: String.from("Order ID") })
+    order_req.push(FieldSpec { name: String.from("sku"), json_type: String.from("integer"), required: true, minimum: 101i64, has_min: true, description: String.from("Catalog SKU") })
+    order_req.push(FieldSpec { name: String.from("qty"), json_type: String.from("integer"), required: true, minimum: 1i64, has_min: true, description: String.from("Units") })
+
+    let mut routes: Vec<RouteSpec> = Vec.new()
+    routes.push(RouteSpec { method: String.from("GET"), path: String.from("/health"), operation_id: String.from("getHealth"), summary: String.from("Liveness"), request_fields: Vec.new(), request_content_type: String.new(), response_status: 200u32, response_fields: Vec.new(), requires_csrf: false, streaming: false, websocket: false })
+    routes.push(RouteSpec { method: String.from("GET"), path: String.from("/ready"), operation_id: String.from("getReady"), summary: String.from("Readiness"), request_fields: Vec.new(), request_content_type: String.new(), response_status: 200u32, response_fields: Vec.new(), requires_csrf: false, streaming: false, websocket: false })
+    routes.push(RouteSpec { method: String.from("POST"), path: String.from("/orders"), operation_id: String.from("createOrder"), summary: String.from("Create or replay idempotent order"), request_fields: order_req, request_content_type: String.from("application/json"), response_status: 201u32, response_fields: Vec.new(), requires_csrf: true, streaming: false, websocket: false })
+    routes.push(RouteSpec { method: String.from("GET"), path: String.from("/orders/{id}"), operation_id: String.from("getOrder"), summary: String.from("Fetch tenant-scoped order"), request_fields: Vec.new(), request_content_type: String.new(), response_status: 200u32, response_fields: Vec.new(), requires_csrf: false, streaming: false, websocket: false })
+    routes.push(RouteSpec { method: String.from("GET"), path: String.from("/events"), operation_id: String.from("subscribeEvents"), summary: String.from("Tenant-scoped SSE outbox stream"), request_fields: Vec.new(), request_content_type: String.new(), response_status: 200u32, response_fields: Vec.new(), requires_csrf: false, streaming: true, websocket: false })
+    routes.push(RouteSpec { method: String.from("GET"), path: String.from("/diagnostics"), operation_id: String.from("getDiagnostics"), summary: String.from("Operator correlation and budget diagnostics"), request_fields: Vec.new(), request_content_type: String.new(), response_status: 200u32, response_fields: Vec.new(), requires_csrf: false, streaming: false, websocket: false })
+    openapi_json(ApiSpec { title: String.from("Slime Shop Product API"), version: String.from("0.1.0"), routes })
+}
+
+fn metrics_json(m: Metrics, schema_ver: i64, boot_seq: u64, active: u32, max_inflight: u32, pending: i64) -> String {
+    let mut s = String.from("{\"accepted\":")
+    s.push_u64_dec(m.accepted)
+    s.push_str(",\"committed\":")
+    s.push_u64_dec(m.committed)
+    s.push_str(",\"retried\":")
+    s.push_u64_dec(m.retried)
+    s.push_str(",\"rejected\":")
+    s.push_u64_dec(m.rejected)
+    s.push_str(",\"abandoned\":")
+    s.push_u64_dec(m.abandoned)
+    s.push_str(",\"auth_denied\":")
+    s.push_u64_dec(m.auth_denied)
+    s.push_str(",\"rate_limited\":")
+    s.push_u64_dec(m.rate_limited)
+    s.push_str(",\"overloaded\":")
+    s.push_u64_dec(m.overloaded)
+    s.push_str(",\"drained\":")
+    s.push_u64_dec(m.drained)
+    s.push_str(",\"recovered_pending\":")
+    s.push_u64_dec(m.recovered_pending)
+    s.push_str(",\"metric_overflows\":")
+    s.push_u64_dec(m.metric_overflows)
+    s.push_str(",\"active_inflight\":")
+    s.push_u64_dec(active.to_u64())
+    s.push_str(",\"max_inflight\":")
+    s.push_u64_dec(max_inflight.to_u64())
+    s.push_str(",\"schema_version\":")
+    push_i64_dec(mut s, schema_ver)
+    s.push_str(",\"boot_seq\":")
+    s.push_u64_dec(boot_seq)
+    s.push_str(",\"pending_work\":")
+    push_i64_dec(mut s, pending)
+    s.push_str("}")
+    s
+}
+
+fn trace_to_json(t: TraceRow) -> String {
+    let mut s = String.from("{\"request_id\":")
+    push_i64_dec(mut s, t.request_id)
+    s.push_str(",\"task_id\":")
+    push_i64_dec(mut s, t.task_id)
+    s.push_str(",\"tx_id\":")
+    push_i64_dec(mut s, t.tx_id)
+    s.push_str(",\"traceparent\":\"")
+    let tp = escape_js_string(t.traceparent.as_str())
+    s.push_str(tp.as_str())
+    s.push_str("\",\"method\":\"")
+    let md = escape_js_string(t.method.as_str())
+    s.push_str(md.as_str())
+    s.push_str("\",\"path\":\"")
+    let pt = escape_js_string(t.path.as_str())
+    s.push_str(pt.as_str())
+    s.push_str("\",\"tenant_id\":\"")
+    let td = escape_js_string(t.tenant_id.as_str())
+    s.push_str(td.as_str())
+    s.push_str("\",\"status\":")
+    push_i64_dec(mut s, t.status)
+    s.push_str(",\"latency_us\":")
+    push_i64_dec(mut s, t.latency_us)
+    s.push_str(",\"outcome\":\"")
+    let oc = escape_js_string(t.outcome.as_str())
+    s.push_str(oc.as_str())
+    s.push_str("\",\"event_seq\":")
+    push_i64_dec(mut s, t.event_seq)
+    s.push_str(",\"schema_version\":")
+    push_i64_dec(mut s, t.schema_version)
+    s.push_str("}")
+    s
+}
+
+fn page_head_html(title: str) -> String {
+    let mut h = String.from("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>")
+    let t = escape_html_text(title)
+    h.push_str(t.as_str())
+    h.push_str("</title><style>:root{color-scheme:light dark;font-family:system-ui,-apple-system,sans-serif}body{margin:0;line-height:1.45}.shell{max-width:44rem;margin:1.5rem auto;padding:0 1rem}label{display:block;font-weight:600;margin-top:.75rem}input,button{font:inherit;padding:.45rem .6rem;border-radius:6px;border:1px solid #888}.err{color:#b42318;font-weight:600}.card{border:1px solid #ccc;border-radius:8px;padding:.75rem 1rem;margin:1rem 0}</style><script type=\"module\" src=\"/static/boot.mjs\" defer></script></head><body><div class=\"shell\"><header><h1>Slime Shop</h1><nav aria-label=\"Main\"><a href=\"/\" data-slime-nav>Shop</a> <a href=\"/openapi.json\">OpenAPI</a></nav></header><main id=\"main\">")
+    h
+}
+
+fn render_home_fragment(bal: BalanceRow, orders: [OrderRow], sess: SessionRow, schema_ver: i64) -> String {
+    let mut h = String.from("<section class=\"card\"><h2>Inventory</h2><p>SKU ")
+    h.push_u64_dec(SHOP_SKU.to_u64())
+    h.push_str(" · ")
+    let ps = format_usd(SHOP_PRICE_CENTS.to_i64())
+    h.push_str(ps.as_str())
+    h.push_str(" · <strong id=\"stock-count\">")
+    push_i64_dec(mut h, bal.stock)
+    h.push_str("</strong> in stock · Ledger: ")
+    let ls = format_usd(bal.ledger)
+    h.push_str(ls.as_str())
+    h.push_str(" · Schema v")
+    push_i64_dec(mut h, schema_ver)
+    h.push_str("</p></section>")
+    h.push_str("<section class=\"card\" data-slime-island=\"shop-checkout\" data-slime-props=\"{&quot;sku&quot;:101,&quot;stock&quot;:")
+    push_i64_dec(mut h, bal.stock)
+    h.push_str("}\"><h2>Place order</h2>")
+    if sess.flash_code > 0i64 {
+        h.push_str("<p id=\"err\" class=\"err\" role=\"alert\">")
+        let em = escape_html_text(error_message(sess.flash_code.to_u32()))
+        h.push_str(em.as_str())
+        h.push_str("</p>")
+    } else {
+        h.push_str("<p id=\"err\" class=\"err\" role=\"alert\" hidden></p>")
+    }
+    let id_val = if sess.flash_id.len() > 0usize { escape_html_attr(sess.flash_id.as_str()) } else { String.new() }
+    let sku_val = if sess.flash_sku.len() > 0usize { escape_html_attr(sess.flash_sku.as_str()) } else { String.from("101") }
+    let qty_val = if sess.flash_qty.len() > 0usize { escape_html_attr(sess.flash_qty.as_str()) } else { String.from("1") }
+    let csrf_a = escape_html_attr(sess.csrf.as_str())
+    h.push_str("<form id=\"order-form\" method=\"POST\" action=\"/orders\" data-slime-enhance><input type=\"hidden\" name=\"csrf_token\" value=\"")
+    h.push_str(csrf_a.as_str())
+    h.push_str("\"><label for=\"f-id\">Order ID</label><input id=\"f-id\" name=\"id\" inputmode=\"numeric\" value=\"")
+    h.push_str(id_val.as_str())
+    h.push_str("\"><label for=\"f-sku\">SKU</label><input id=\"f-sku\" name=\"sku\" inputmode=\"numeric\" value=\"")
+    h.push_str(sku_val.as_str())
+    h.push_str("\"><label for=\"f-qty\">Quantity</label><input id=\"f-qty\" name=\"qty\" inputmode=\"numeric\" value=\"")
+    h.push_str(qty_val.as_str())
+    h.push_str("\"><p id=\"quote\" role=\"status\" aria-live=\"polite\">Unit price: $15.00</p><button type=\"submit\">Place order</button></form></section>")
+    h.push_str("<section class=\"card\" id=\"orders-list\"><h2>Recent orders</h2>")
+    if orders.len() == 0usize {
+        h.push_str("<p>No orders yet.</p>")
+    } else {
+        h.push_str("<ul>")
+        let mut i = 0usize
+        while i < orders.len() {
+            h.push_str("<li data-key=\"order-")
+            push_i64_dec(mut h, orders[i].id)
+            h.push_str("\"><a href=\"/orders/")
+            push_i64_dec(mut h, orders[i].id)
+            h.push_str("\" data-slime-nav>Order #")
+            push_i64_dec(mut h, orders[i].id)
+            h.push_str("</a> — ")
+            push_i64_dec(mut h, orders[i].qty)
+            h.push_str(" x SKU ")
+            push_i64_dec(mut h, orders[i].sku)
+            h.push_str(" (")
+            let am = format_usd(orders[i].amount)
+            h.push_str(am.as_str())
+            h.push_str(")</li>")
+            i = i + 1usize
+        }
+        h.push_str("</ul>")
+    }
+    h.push_str("</section>")
+    let mut sj_raw = String.from("{\"sku\":101,\"stock\":")
+    push_i64_dec(mut sj_raw, bal.stock)
+    sj_raw.push_str(",\"ledger\":")
+    push_i64_dec(mut sj_raw, bal.ledger)
+    sj_raw.push_str("}")
+    h.push_str("<script type=\"application/json\" id=\"__slime_state__\">")
+    let sj = escape_inline_json(sj_raw.as_str())
+    h.push_str(sj.as_str())
+    h.push_str("</script>")
+    h
+}
+
+fn stream_home_page(mut stream: TcpStream, bal: BalanceRow, orders: [OrderRow], sess: SessionRow, schema_ver: i64, corr: str, secure: bool, dl: u64) uses { Net, Clock } {
+    let mut head = String.from("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n")
+    let sec = security_response_headers("", true)
+    head.push_str(sec.as_str())
+    head.push_str(corr)
+    if sess.is_new {
+        let sc = session_cookie_header(sess.sid.as_str(), secure)
+        head.push_str(sc.as_str())
+    }
+    head.push_str("\r\n")
+    if !write_all_tcp(mut stream, head.as_bytes(), dl) { return }
+    let c1 = page_head_html("Slime Shop")
+    if !write_str_chunk(mut stream, c1.as_str(), dl) { return }
+    let c2 = render_home_fragment(bal, orders, sess, schema_ver)
+    if !write_str_chunk(mut stream, c2.as_str(), dl) { return }
+    if !write_str_chunk(mut stream, "</main></div></body></html>", dl) { return }
+    let _ = write_all_tcp(mut stream, "0\r\n\r\n".as_bytes(), dl)
+}
+
+fn mime_for_static(path: str) -> str {
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".css") { return "text/css; charset=utf-8" }
+    if path.ends_with(".mjs") || path.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if path.ends_with(".wasm") { return "application/wasm" }
+    if path.ends_with(".json") { return "application/json; charset=utf-8" }
+    "application/octet-stream"
+}
+
+fn handle_sse(
+    mut stream: TcpStream,
+    conn: DbConn,
+    schema_ver: i64,
+    tenant_id: str,
+    last_id_raw: str,
+    corr: str,
+    sse_slots: Chan<u8>,
+) uses { Net, Http, Db, Clock, Process } {
+    match sse_slots.recv_state() {
+        RecvState.Item(_) => {}
+        _ => {
+            send_err_json(mut stream, 503u32, "too many event streams", corr, "Retry-After: 1\r\n")
+            return
+        }
+    }
+    let mut since_seq = match parse_u64_simple(last_id_raw) {
+        Some(v) => v,
+        None => 0u64,
+    }
+    let dl0 = Clock.deadline_after_ns(WRITE_TIMEOUT_MS * 1000000u64)
+    let mut hdr = String.from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n")
+    hdr.push_str(corr)
+    hdr.push_str("\r\nretry: 1000\n\n: connected\n\n")
+    if !write_all_tcp(mut stream, hdr.as_bytes(), dl0) {
+        let _ = sse_slots.try_send_owned(1u8)
+        return
+    }
+    let idle: Chan<u8> = Chan.bounded(1usize)
+    let mut ticks = 0u32
+    while !Process.shutdown_requested() && ticks < 40u32 {
+        let dl = Clock.deadline_after_ns(WRITE_TIMEOUT_MS * 1000000u64)
+        let evs = list_events_since(conn, schema_ver, tenant_id, since_seq, dl)
+        let mut wrote = false
+        let mut write_ok = true
+        let mut i = 0usize
+        while i < evs.len() && write_ok {
+            let mut seq_s = String.new()
+            seq_s.push_u64_dec(evs[i].seq)
+            let wire = encode_sse_event(seq_s.as_str(), evs[i].event_kind.as_str(), evs[i].payload.as_str())
+            if !write_all_tcp(mut stream, wire.as_bytes(), dl) {
+                write_ok = false
+            } else {
+                since_seq = evs[i].seq
+                wrote = true
+            }
+            i = i + 1usize
+        }
+        if !write_ok {
+            idle.close()
+            let _ = sse_slots.try_send_owned(1u8)
+            return
+        }
+        if !wrote {
+            if !write_all_tcp(mut stream, ": ping\n\n".as_bytes(), dl) {
+                idle.close()
+                let _ = sse_slots.try_send_owned(1u8)
+                return
+            }
+        }
+        let _ = idle.recv_wait(Clock.deadline_after_ns(150000000u64))
+        ticks = ticks + 1u32
+    }
+    idle.close()
+    let _ = sse_slots.try_send_owned(1u8)
+}
+
+fn handle_ws(
+    mut stream: TcpStream,
+    conn: DbConn,
+    schema_ver: i64,
+    req: ReqHead,
+    secret: [u8; 32],
+    secure: bool,
+    corr: str,
+) uses { Net, Http, Ws, Db, Clock, Process } {
+    if !check_same_origin(req.origin.as_str(), "", req.host.as_str(), secure, true) {
+        send_err_json(mut stream, 403u32, "cross-origin websocket rejected", corr, "")
+        return
+    }
+    let Some(sid) = get_cookie(req.cookie.as_str(), SESSION_COOKIE) else {
+        send_err_json(mut stream, 403u32, "missing session for websocket", corr, "")
+        return
+    }
+    let dl = Clock.deadline_after_ns(WRITE_TIMEOUT_MS * 1000000u64)
+    let Some(sess) = lookup_session(conn, sid.as_str(), dl) else {
+        send_err_json(mut stream, 403u32, "invalid session for websocket", corr, "")
+        return
+    }
+    let qparams = match parse_query_params(req.target.as_str(), 16usize) {
+        Ok(q) => q,
+        Err(_) => { send_err_json(mut stream, 400u32, "bad websocket query", corr, ""); return }
+    }
+    let csrf_tok = match get_kv(qparams.as_slice(), "csrf") {
+        Some(t) => t,
+        None => req.csrf_header.clone(),
+    }
+    if !verify_csrf_token(secret, sess.sid.as_str(), csrf_tok.as_str()) {
+        send_err_json(mut stream, 403u32, "invalid csrf token for websocket", corr, "")
+        return
+    }
+    let up = match Ws.server_upgrade(req.raw_head.as_slice(), MAX_HEADER_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => { send_err_json(mut stream, 400u32, "invalid websocket upgrade", corr, ""); return }
+    }
+    if !write_all_tcp(mut stream, up.as_slice(), dl) { return }
+    if let Some(bal) = load_balance(conn, dl) {
+        let mut hello = String.from("{\"event\":\"balance\",\"stock\":")
+        push_i64_dec(mut hello, bal.stock)
+        hello.push_str(",\"ledger\":")
+        push_i64_dec(mut hello, bal.ledger)
+        hello.push_str("}")
+        if let Ok(fr) = Ws.encode_frame(true, 1u32, hello.as_bytes(), false, 0u32) {
+            if !write_all_tcp(mut stream, fr.as_slice(), dl) { return }
+        }
+    }
+    let mut since_seq = last_event_seq(conn, dl).to_u64()
+    let mut chunk = [0u8; 4096]
+    let mut ticks = 0u32
+    while !Process.shutdown_requested() && ticks < 40u32 {
+        let p_dl = Clock.deadline_after_ns(150000000u64)
+        let evs = list_events_since(conn, schema_ver, sess.tenant_id.as_str(), since_seq, p_dl)
+        let mut i = 0usize
+        while i < evs.len() {
+            if let Ok(fr) = Ws.encode_frame(true, 1u32, evs[i].payload.as_bytes(), false, 0u32) {
+                if !write_all_tcp(mut stream, fr.as_slice(), p_dl) { return }
+            }
+            since_seq = evs[i].seq
+            i = i + 1usize
+        }
+        match stream.read(chunk.as_slice(), p_dl) {
+            Ok(0usize) => { break }
+            Ok(n) => {
+                if let Ok(fr) = Ws.decode_frame(chunk[0usize..n], true, 4096u32) {
+                    let op = fr.opcode()
+                    let pay = fr.payload()
+                    let _ = fr.free()
+                    if op == 8u32 {
+                        if let Ok(cl) = Ws.encode_frame(true, 8u32, pay.as_slice(), false, 0u32) {
+                            let _ = write_all_tcp(mut stream, cl.as_slice(), p_dl)
+                        }
+                        return
+                    } else if op == 9u32 {
+                        if let Ok(pg) = Ws.encode_frame(true, 10u32, pay.as_slice(), false, 0u32) {
+                            if !write_all_tcp(mut stream, pg.as_slice(), p_dl) { return }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if e != IoError.TimedOut && e != IoError.WouldBlock { break }
+            }
+        }
+        ticks = ticks + 1u32
+    }
+}
+
+fn finish_report(
+    conn: DbConn,
+    schema_ver: i64,
+    req_id: u64,
+    task_id: u64,
+    tx_id: u64,
+    traceparent: str,
+    method: str,
+    path: str,
+    tenant_id: str,
+    status: u32,
+    start_ns: u64,
+    outcome: str,
+    ev_seq: i64,
+    writer_lock: Chan<u8>,
+    rep: TaskReport,
+) -> TaskReport uses { Db, Clock, Console } {
+    let now_ns = Clock.now_ns()
+    let lat_us = if now_ns > start_ns { ((now_ns - start_ns) / 1000u64).to_i64() } else { 0i64 }
+    let dl = Clock.deadline_after_ns(DB_DEADLINE_SHORT())
+    let locked = match writer_lock.recv_wait(dl) { RecvWaitResult.Item(_) => true, _ => false }
+    if locked {
+        record_request_trace(
+            conn,
+            schema_ver,
+            TraceRow {
+                request_id: req_id.to_i64(),
+                task_id: task_id.to_i64(),
+                tx_id: tx_id.to_i64(),
+                traceparent: String.from(traceparent),
+                method: String.from(method),
+                path: String.from(path),
+                tenant_id: String.from(tenant_id),
+                status: status.to_u64().to_i64(),
+                latency_us: lat_us,
+                outcome: String.from(outcome),
+                event_seq: ev_seq,
+                schema_version: schema_ver,
+            },
+            dl,
+        )
+        let _ = writer_lock.try_send_owned(1u8)
+    }
+    log_json(outcome, req_id, task_id, tx_id, traceparent, status, tenant_id, path)
+    rep
+}
+
+fn DB_DEADLINE_SHORT() -> u64 { 2000000000u64 }
+
+fn dispatch_one(
+    mut stream: TcpStream,
+    conn: DbConn,
+    schema_ver: i64,
+    boot_seq: u64,
+    req_id: u64,
+    task_id: u64,
+    secret: [u8; 32],
+    static_dir: str,
+    openapi_doc: str,
+    timeout_ns: u64,
+    stop_stage: str,
+    secure: bool,
+    metrics_snap: Metrics,
+    active_snap: u32,
+    max_inflight: u32,
+    sse_slots: Chan<u8>,
+    writer_lock: Chan<u8>,
+) -> TaskReport uses { Net, Http, Ws, Db, Fs, Clock, Console, Process } {
+    let start_ns = Clock.now_ns()
+    let init_tp = build_traceparent_for_task("", boot_seq, req_id, task_id)
+    let init_corr = correlation_headers(init_tp.as_str(), req_id, task_id)
+    let mut rep = TaskReport { committed: 0u64, retried: 0u64, rejected: 0u64, abandoned: 0u64, auth_denied: 0u64, drained: 1u64 }
+
+    let Some(req) = read_request(mut stream, init_corr.as_str()) else {
+        rep.abandoned = 1u64
+        return rep
+    }
+    let tp = build_traceparent_for_task(req.traceparent.as_str(), boot_seq, req_id, task_id)
+    let corr = correlation_headers(tp.as_str(), req_id, task_id)
+    let m = req.method.as_str()
+    let target = req.target.as_str()
+    let dl = Clock.deadline_after_ns(timeout_ns)
+    let stopping = Process.shutdown_requested()
+
+    if match_route("/health", target).is_some() {
+        let phase = evaluate_readiness(DependencyStatus {
+            storage_ready: true, storage_lag_ms: 0u32, storage_lag_limit_ms: 200u32,
+            queue_depth: active_snap, queue_capacity: max_inflight, draining: stopping, stopping: false,
+        })
+        let st = liveness_http_status(phase)
+        send_json(mut stream, st, if st == 200u32 { "{\"ok\":true}" } else { "{\"ok\":false}" }, corr.as_str(), "Cache-Control: no-store\r\n")
+        return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, "public", st, start_ns, "health", 0i64, writer_lock, rep)
+    }
+    if match_route("/ready", target).is_some() {
+        let bal_ok = load_balance(conn, dl).is_some()
+        let phase = evaluate_readiness(DependencyStatus {
+            storage_ready: bal_ok, storage_lag_ms: 0u32, storage_lag_limit_ms: 200u32,
+            queue_depth: active_snap, queue_capacity: max_inflight, draining: stopping, stopping: false,
+        })
+        let st = readiness_http_status(phase)
+        send_json(mut stream, st, if st == 200u32 { "{\"ready\":true}" } else { "{\"ready\":false}" }, corr.as_str(), "Cache-Control: no-store\r\n")
+        return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, "public", st, start_ns, "ready", 0i64, writer_lock, rep)
+    }
+    if match_route("/openapi.json", target).is_some() {
+        let etag = make_etag(openapi_doc.as_bytes())
+        let mut h = String.from("ETag: ")
+        h.push_str(etag.as_str())
+        h.push_str("\r\nCache-Control: public, max-age=60\r\n")
+        if if_none_match_hit(req.if_none_match.as_str(), etag.as_str()) {
+            send_resp(mut stream, 304u32, "application/json; charset=utf-8", corr.as_str(), h.as_str(), "".as_bytes())
+            return rep
+        }
+        send_json(mut stream, 200u32, openapi_doc, corr.as_str(), h.as_str())
+        return rep
+    }
+    if target.starts_with("/static/") {
+        let (path_only, _) = split_target(target)
+        let rel = path_only[8usize..path_only.len()]
+        let Some(safe_rel) = safe_static_path(rel) else {
+            rep.rejected = 1u64
+            send_err_json(mut stream, 400u32, "invalid static path", corr.as_str(), "")
+            return rep
+        }
+        let mut full = String.from(static_dir)
+        full.push_str("/")
+        full.push_str(safe_rel.as_str())
+        match Fs.read_bytes(full.as_str()) {
+            Ok(data) => {
+                let etag = make_etag(data.as_slice())
+                let mut h = String.from("ETag: ")
+                h.push_str(etag.as_str())
+                h.push_str("\r\nCache-Control: public, max-age=3600\r\n")
+                let ct = mime_for_static(safe_rel.as_str())
+                if if_none_match_hit(req.if_none_match.as_str(), etag.as_str()) {
+                    send_resp(mut stream, 304u32, ct, corr.as_str(), h.as_str(), "".as_bytes())
+                } else {
+                    send_resp(mut stream, 200u32, ct, corr.as_str(), h.as_str(), data.as_slice())
+                }
+            }
+            Err(_) => {
+                rep.rejected = 1u64
+                send_err_json(mut stream, 404u32, "static asset not found", corr.as_str(), "")
+            }
+        }
+        return rep
+    }
+    if match_route("/ws", target).is_some() {
+        handle_ws(mut stream, conn, schema_ver, req, secret, secure, corr.as_str())
+        return rep
+    }
+    if match_route("/", target).is_some() || match_route("/orders/new", target).is_some() {
+        if m != "GET" { rep.rejected = 1u64; send_err_json(mut stream, 405u32, "method not allowed", corr.as_str(), ""); return rep }
+        let Some(sess) = load_or_create_session(conn, req.cookie.as_str(), secret, boot_seq, dl) else {
+            rep.abandoned = 1u64
+            send_err_json(mut stream, 503u32, "session store unavailable", corr.as_str(), "")
+            return rep
+        }
+        let Some(bal) = load_balance(conn, dl) else {
+            rep.abandoned = 1u64
+            send_err_json(mut stream, 503u32, "database unavailable", corr.as_str(), "")
+            return rep
+        }
+        let orders = list_recent_orders_for_tenant(conn, schema_ver, sess.tenant_id.as_str(), dl)
+        if req.is_fragment {
+            let frag = render_home_fragment(bal, orders.as_slice(), sess, schema_ver)
+            let mut h = String.from("Cache-Control: no-store\r\n")
+            if sess.is_new {
+                let sc = session_cookie_header(sess.sid.as_str(), secure)
+                h.push_str(sc.as_str())
+            }
+            send_resp(mut stream, 200u32, "text/html; charset=utf-8", corr.as_str(), h.as_str(), frag.as_bytes())
+        } else {
+            stream_home_page(mut stream, bal, orders.as_slice(), sess, schema_ver, corr.as_str(), secure, dl)
+        }
+        return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, sess.tenant_id.as_str(), 200u32, start_ns, "storefront", 0i64, writer_lock, rep)
+    }
+    if match_route("/session/rotate", target).is_some() {
+        if m != "POST" { rep.rejected = 1u64; send_err_json(mut stream, 405u32, "method not allowed", corr.as_str(), ""); return rep }
+        if !check_same_origin(req.origin.as_str(), req.referer.as_str(), req.host.as_str(), secure, false) {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 403u32, "cross-origin request blocked", corr.as_str(), "")
+            return rep
+        }
+        let Some(auth) = authenticate_request(conn, req, dl) else {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 401u32, "authentication required", corr.as_str(), "")
+            return rep
+        }
+        if !auth.via_cookie {
+            rep.rejected = 1u64
+            send_err_json(mut stream, 400u32, "session cookie required", corr.as_str(), "")
+            return rep
+        }
+        delete_session(conn, auth.session_sid.as_str(), dl)
+        let Some(fresh) = create_session(conn, secret, boot_seq, dl) else {
+            rep.abandoned = 1u64
+            send_err_json(mut stream, 503u32, "session rotation failed", corr.as_str(), "")
+            return rep
+        }
+        let sc = session_cookie_header(fresh.sid.as_str(), secure)
+        send_redirect(mut stream, "/", corr.as_str(), sc.as_str(), false)
+        return rep
+    }
+    if match_route("/events", target).is_some() {
+        if m != "GET" { rep.rejected = 1u64; send_err_json(mut stream, 405u32, "method not allowed", corr.as_str(), ""); return rep }
+        let Some(auth) = authenticate_request(conn, req, dl) else {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 401u32, "authentication required", corr.as_str(), "WWW-Authenticate: Bearer\r\n")
+            return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, "unauth", 401u32, start_ns, "auth_denied", 0i64, writer_lock, rep)
+        }
+        let ev_tid = if auth.role.as_str() == "operator" { "*" } else { auth.tenant_id.as_str() }
+        handle_sse(mut stream, conn, schema_ver, ev_tid, req.last_event_id.as_str(), corr.as_str(), sse_slots)
+        return rep
+    }
+    if match_route("/metrics", target).is_some() {
+        let Some(auth) = authenticate_request(conn, req, dl) else {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 401u32, "authentication required", corr.as_str(), "WWW-Authenticate: Bearer\r\n")
+            return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, "unauth", 401u32, start_ns, "auth_denied", 0i64, writer_lock, rep)
+        }
+        if auth.role.as_str() != "operator" {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 403u32, "operator role required", corr.as_str(), "")
+            return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, auth.tenant_id.as_str(), 403u32, start_ns, "forbidden", 0i64, writer_lock, rep)
+        }
+        let pending = if schema_ver >= 2i64 { count_table(conn, "SELECT COUNT(*) FROM pending_work WHERE status = 'pending'", dl) } else { 0i64 }
+        let mj = metrics_json(metrics_snap, schema_ver, boot_seq, active_snap, max_inflight, pending)
+        send_json(mut stream, 200u32, mj.as_str(), corr.as_str(), "Cache-Control: no-store\r\n")
+        return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, auth.tenant_id.as_str(), 200u32, start_ns, "metrics", 0i64, writer_lock, rep)
+    }
+    if match_route("/state", target).is_some() {
+        let Some(auth) = authenticate_request(conn, req, dl) else {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 401u32, "authentication required", corr.as_str(), "WWW-Authenticate: Bearer\r\n")
+            return rep
+        }
+        if auth.role.as_str() != "operator" {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 403u32, "operator role required", corr.as_str(), "")
+            return rep
+        }
+        let Some(bal) = load_balance(conn, dl) else {
+            rep.abandoned = 1u64
+            send_err_json(mut stream, 503u32, "database unavailable", corr.as_str(), "")
+            return rep
+        }
+        let receipts_n = count_table(conn, "SELECT COUNT(*) FROM receipts", dl)
+        let pending_n = if schema_ver >= 2i64 { count_table(conn, "SELECT COUNT(*) FROM pending_work WHERE status = 'pending'", dl) } else { 0i64 }
+        let mut s = String.from("{\"stock\":")
+        push_i64_dec(mut s, bal.stock)
+        s.push_str(",\"reserved\":")
+        push_i64_dec(mut s, bal.reserved)
+        s.push_str(",\"ledger\":")
+        push_i64_dec(mut s, bal.ledger)
+        s.push_str(",\"receipts\":")
+        push_i64_dec(mut s, receipts_n)
+        s.push_str(",\"pending_work\":")
+        push_i64_dec(mut s, pending_n)
+        s.push_str(",\"schema_version\":")
+        push_i64_dec(mut s, schema_ver)
+        s.push_str("}")
+        send_json(mut stream, 200u32, s.as_str(), corr.as_str(), "Cache-Control: no-store\r\n")
+        return rep
+    }
+    if match_route("/diagnostics", target).is_some() {
+        let Some(auth) = authenticate_request(conn, req, dl) else {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 401u32, "authentication required", corr.as_str(), "WWW-Authenticate: Bearer\r\n")
+            return rep
+        }
+        if auth.role.as_str() != "operator" {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 403u32, "operator role required", corr.as_str(), "")
+            return rep
+        }
+        let traces = list_recent_traces(conn, schema_ver, dl)
+        let pending = if schema_ver >= 2i64 { count_table(conn, "SELECT COUNT(*) FROM pending_work WHERE status = 'pending'", dl) } else { 0i64 }
+        let mut s = String.from("{\"metrics\":")
+        let mj = metrics_json(metrics_snap, schema_ver, boot_seq, active_snap, max_inflight, pending)
+        s.push_str(mj.as_str())
+        s.push_str(",\"capabilities\":{\"net\":\"scoped\",\"db\":\"scoped\",\"fs\":\"scoped\",\"pure_packages\":[\"web\",\"ops\",\"db\",\"rate_limiter\",\"crypto\",\"shop_web_shared\",\"shop_catalog\",\"shop_payments\"]},\"traces\":[")
+        let mut i = 0usize
+        while i < traces.len() {
+            if i > 0usize { s.push_str(",") }
+            let tj = trace_to_json(traces[i])
+            s.push_str(tj.as_str())
+            i = i + 1usize
+        }
+        s.push_str("]}")
+        send_json(mut stream, 200u32, s.as_str(), corr.as_str(), "Cache-Control: no-store\r\n")
+        return rep
+    }
+    if let Some(params) = match_route("/diagnostics/requests/:id:u32", target) {
+        let Some(auth) = authenticate_request(conn, req, dl) else {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 401u32, "authentication required", corr.as_str(), "WWW-Authenticate: Bearer\r\n")
+            return rep
+        }
+        if auth.role.as_str() != "operator" {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 403u32, "operator role required", corr.as_str(), "")
+            return rep
+        }
+        let Some(rid) = find_param_u32(params.as_slice(), "id") else {
+            send_err_json(mut stream, 404u32, "trace not found", corr.as_str(), "")
+            return rep
+        }
+        let Some(tr) = load_trace_by_request(conn, schema_ver, rid.to_u64(), dl) else {
+            send_err_json(mut stream, 404u32, "trace not found", corr.as_str(), "")
+            return rep
+        }
+        let tj = trace_to_json(tr)
+        send_json(mut stream, 200u32, tj.as_str(), corr.as_str(), "Cache-Control: no-store\r\n")
+        return rep
+    }
+    if match_route("/orders", target).is_some() {
+        if m != "POST" { rep.rejected = 1u64; send_err_json(mut stream, 405u32, "method not allowed", corr.as_str(), ""); return rep }
+        let wants_json = req.accept.contains("application/json") || req.content_type.contains("application/json")
+        let Some(idemp_clean) = safe_idemp_key(req.idemp_key.as_str()) else {
+            rep.rejected = 1u64
+            send_err_json(mut stream, 400u32, "invalid idempotency-key", corr.as_str(), "")
+            return rep
+        }
+        let mut id_raw = String.new()
+        let mut sku_raw = String.new()
+        let mut qty_raw = String.new()
+        let mut csrf_cand = req.csrf_header.clone()
+        if req.content_type.contains("application/json") {
+            let Some((i_s, s_s, q_s)) = parse_order_json_fields(req.body.as_slice()) else {
+                rep.rejected = 1u64
+                send_err_json(mut stream, 400u32, "malformed order json", corr.as_str(), "")
+                return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, "unknown", 400u32, start_ns, "bad_json", 0i64, writer_lock, rep)
+            }
+            id_raw = i_s; sku_raw = s_s; qty_raw = q_s
+        } else {
+            let Ok(fields) = parse_urlencoded_form(req.body.as_slice(), 8192usize, 16usize) else {
+                rep.rejected = 1u64
+                send_err_json(mut stream, 400u32, "malformed form body", corr.as_str(), "")
+                return rep
+            }
+            id_raw = match get_kv(fields.as_slice(), "id") { Some(v) => v, None => String.new() }
+            sku_raw = match get_kv(fields.as_slice(), "sku") { Some(v) => v, None => String.new() }
+            qty_raw = match get_kv(fields.as_slice(), "qty") { Some(v) => v, None => String.new() }
+            if let Some(v) = get_kv(fields.as_slice(), "csrf_token") { csrf_cand = v }
+        }
+        let Some(auth) = authenticate_request(conn, req, dl) else {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 401u32, "authentication required", corr.as_str(), "WWW-Authenticate: Bearer\r\n")
+            return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, "unauth", 401u32, start_ns, "auth_denied", 0i64, writer_lock, rep)
+        }
+        if auth.via_cookie {
+            if !check_same_origin(req.origin.as_str(), req.referer.as_str(), req.host.as_str(), secure, false) {
+                rep.auth_denied = 1u64
+                send_err_json(mut stream, 403u32, "cross-origin post rejected", corr.as_str(), "")
+                return rep
+            }
+            if !verify_csrf_token(secret, auth.session_sid.as_str(), csrf_cand.as_str()) {
+                rep.auth_denied = 1u64
+                send_err_json(mut stream, 403u32, "csrf verification failed", corr.as_str(), "")
+                return rep
+            }
+        }
+        if auth.role.as_str() == "readonly" {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 403u32, "insufficient role", corr.as_str(), "")
+            return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, auth.tenant_id.as_str(), 403u32, start_ns, "forbidden", 0i64, writer_lock, rep)
+        }
+        let order_tenant = if auth.role.as_str() == "operator" { "tenant-a" } else { auth.tenant_id.as_str() }
+        let Some(bal) = load_balance(conn, dl) else {
+            rep.abandoned = 1u64
+            send_err_json(mut stream, 503u32, "database unavailable", corr.as_str(), "")
+            return rep
+        }
+        // Validate syntax and catalog rules via shared Wasm validator; pass max stock on replay so
+        // previously committed orders still replay idempotently even after inventory reaches zero!
+        let parsed_id = parse_u32_simple(id_raw.as_str())
+        let is_existing = match parsed_id {
+            Some(oid) => load_order(conn, schema_ver, oid, dl).is_some(),
+            None => false,
+        }
+        let val_stock = if is_existing { 4294967295u32 } else if bal.stock < 0i64 { 0u32 } else { bal.stock.to_u64().to_u32() }
+        match validate_order_strings(id_raw.as_str(), sku_raw.as_str(), qty_raw.as_str(), val_stock) {
+            Err(code) => {
+                rep.rejected = 1u64
+                if auth.via_cookie && !wants_json {
+                    let _ = set_session_flash(conn, auth.session_sid.as_str(), code, id_raw.as_str(), sku_raw.as_str(), qty_raw.as_str(), dl)
+                    if req.is_fragment {
+                        let orders = list_recent_orders_for_tenant(conn, schema_ver, order_tenant, dl)
+                        let upd_sess = SessionRow {
+                            sid: auth.session_sid.clone(), csrf: auth.csrf.clone(),
+                            tenant_id: auth.tenant_id.clone(), role: auth.role.clone(), is_new: false,
+                            flash_code: code.to_u64().to_i64(),
+                            flash_id: id_raw, flash_sku: sku_raw, flash_qty: qty_raw,
+                        }
+                        let frag = render_home_fragment(bal, orders.as_slice(), upd_sess, schema_ver)
+                        send_resp(mut stream, 422u32, "text/html; charset=utf-8", corr.as_str(), "Cache-Control: no-store\r\n", frag.as_bytes())
+                    } else {
+                        send_redirect(mut stream, "/#order-form", corr.as_str(), "", false)
+                    }
+                } else {
+                    send_err_json(mut stream, 422u32, error_message(code), corr.as_str(), "")
+                }
+                return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, order_tenant, 422u32, start_ns, "validation_failed", 0i64, writer_lock, rep)
+            }
+            Ok(order) => {
+                let got_lock = match writer_lock.recv_wait(dl) { RecvWaitResult.Item(_) => true, _ => false }
+                if !got_lock {
+                    rep.abandoned = 1u64
+                    send_err_json(mut stream, 504u32, "writer_queue_timeout", corr.as_str(), "Retry-After: 1\r\n")
+                    return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, order_tenant, 504u32, start_ns, "writer_queue_timeout", 0i64, writer_lock, rep)
+                }
+                let (st, body_json, ev_seq, outcome) = commit_order_tx(
+                    conn, schema_ver, mut stream, order.id, order.sku, order.qty,
+                    order_tenant, idemp_clean.as_str(), req_id, task_id, tp.as_str(), dl, stop_stage,
+                )
+                let _ = writer_lock.try_send_owned(1u8)
+                if st == 201u32 { rep.committed = 1u64 }
+                else if st == 200u32 { rep.retried = 1u64 }
+                else if st == 499u32 || st == 504u32 || st == 503u32 { rep.abandoned = 1u64 }
+                else { rep.rejected = 1u64 }
+
+                if st == 200u32 || st == 201u32 {
+                    if auth.via_cookie {
+                        let _ = set_session_flash(conn, auth.session_sid.as_str(), 0u32, "", "", "", dl)
+                    }
+                    if wants_json {
+                        send_json(mut stream, st, body_json.as_str(), corr.as_str(), "Cache-Control: no-store\r\n")
+                    } else {
+                        let mut loc = String.from("/orders/")
+                        loc.push_u64_dec(order.id.to_u64())
+                        send_redirect(mut stream, loc.as_str(), corr.as_str(), "", req.is_fragment)
+                    }
+                } else {
+                    send_err_json(mut stream, st, outcome.as_str(), corr.as_str(), "")
+                }
+                return finish_report(conn, schema_ver, req_id, task_id, req_id, tp.as_str(), m, target, order_tenant, st, start_ns, outcome.as_str(), ev_seq, writer_lock, rep)
+            }
+        }
+    }
+    if let Some(params) = match_route("/orders/:id:u32", target) {
+        if m != "GET" { rep.rejected = 1u64; send_err_json(mut stream, 405u32, "method not allowed", corr.as_str(), ""); return rep }
+        let Some(auth) = authenticate_request(conn, req, dl) else {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 401u32, "authentication required", corr.as_str(), "WWW-Authenticate: Bearer\r\n")
+            return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, "unauth", 401u32, start_ns, "auth_denied", 0i64, writer_lock, rep)
+        }
+        let Some(oid) = find_param_u32(params.as_slice(), "id") else {
+            rep.rejected = 1u64
+            send_err_json(mut stream, 404u32, "order not found", corr.as_str(), "")
+            return rep
+        }
+        let Some(ord) = load_order(conn, schema_ver, oid, dl) else {
+            rep.rejected = 1u64
+            send_err_json(mut stream, 404u32, "order not found", corr.as_str(), "")
+            return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, auth.tenant_id.as_str(), 404u32, start_ns, "not_found", 0i64, writer_lock, rep)
+        }
+        if auth.role.as_str() != "operator" && ord.tenant_id.as_str() != auth.tenant_id.as_str() {
+            rep.auth_denied = 1u64
+            send_err_json(mut stream, 403u32, "cross-tenant access denied", corr.as_str(), "")
+            return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, auth.tenant_id.as_str(), 403u32, start_ns, "idor_denied", 0i64, writer_lock, rep)
+        }
+        if req.accept.contains("application/json") || !auth.via_cookie {
+            let etag = make_etag(ord.raw_json.as_slice())
+            let mut h = String.from("ETag: ")
+            h.push_str(etag.as_str())
+            h.push_str("\r\nCache-Control: private, no-cache\r\n")
+            if if_none_match_hit(req.if_none_match.as_str(), etag.as_str()) {
+                send_resp(mut stream, 304u32, "application/json; charset=utf-8", corr.as_str(), h.as_str(), "".as_bytes())
+            } else {
+                send_resp(mut stream, 200u32, "application/json; charset=utf-8", corr.as_str(), h.as_str(), ord.raw_json.as_slice())
+            }
+        } else {
+            let mut frag = String.from("<section class=\"card\"><h2>Order #")
+            push_i64_dec(mut frag, ord.id)
+            frag.push_str("</h2><p>SKU: ")
+            push_i64_dec(mut frag, ord.sku)
+            frag.push_str(" · Qty: ")
+            push_i64_dec(mut frag, ord.qty)
+            frag.push_str(" · Amount: ")
+            let am = format_usd(ord.amount)
+            frag.push_str(am.as_str())
+            frag.push_str(" · Request #")
+            push_i64_dec(mut frag, ord.request_id)
+            frag.push_str(" · Task #")
+            push_i64_dec(mut frag, ord.task_id)
+            frag.push_str("</p><p><a href=\"/\" data-slime-nav>Back to shop</a></p></section>")
+            if req.is_fragment {
+                send_resp(mut stream, 200u32, "text/html; charset=utf-8", corr.as_str(), "Cache-Control: no-store\r\n", frag.as_bytes())
+            } else {
+                let mut html = page_head_html("Order Receipt — Slime Shop")
+                html.push_str(frag.as_str())
+                html.push_str("</main></div></body></html>")
+                send_resp(mut stream, 200u32, "text/html; charset=utf-8", corr.as_str(), "Cache-Control: no-store\r\n", html.as_bytes())
+            }
+        }
+        return finish_report(conn, schema_ver, req_id, task_id, 0u64, tp.as_str(), m, target, auth.tenant_id.as_str(), 200u32, start_ns, "order_read", 0i64, writer_lock, rep)
+    }
+    rep.rejected = 1u64
+    send_err_json(mut stream, 404u32, "route not found", corr.as_str(), "")
+    rep
+}
+
+fn parse_cli() -> (Config, String, String, String) uses { Process } {
+    let argc = Process.arg_count()
+    let mut cfg = Config {
+        port: 0u32,
+        timeout_ns: DEFAULT_TIMEOUT_NS,
+        schema_target: 2i64,
+        fail_migration: false,
+        secure_cookies: false,
+        max_inflight: MAX_TASKS_CAP,
+        rate_cap: 1000u64,
+        rate_refill: 1000u64,
+        bad_arg: false,
+    }
+    let mut db_path = String.new()
+    let mut static_dir = String.from("static")
+    let mut stop_stage = String.from("none")
+    let mut i = 1u32
+    while i < argc {
+        let flag = Process.arg(i)
+        if flag == "--db" && i + 1u32 < argc {
+            db_path = Process.arg(i + 1u32)
+            i = i + 2u32
+        } else if flag == "--port" && i + 1u32 < argc {
+            match parse_u32_simple(Process.arg(i + 1u32).as_str()) {
+                Some(p) if p <= 65535u32 => { cfg.port = p }
+                _ => { cfg.bad_arg = true }
+            }
+            i = i + 2u32
+        } else if flag == "--timeout" && i + 1u32 < argc {
+            match parse_timeout_ns(Process.arg(i + 1u32).as_str()) {
+                Some(ns) => { cfg.timeout_ns = ns }
+                None => { cfg.bad_arg = true }
+            }
+            i = i + 2u32
+        } else if flag == "--static-dir" && i + 1u32 < argc {
+            static_dir = Process.arg(i + 1u32)
+            i = i + 2u32
+        } else if flag == "--schema-target" && i + 1u32 < argc {
+            match parse_u32_simple(Process.arg(i + 1u32).as_str()) {
+                Some(v) if v == 1u32 || v == 2u32 => { cfg.schema_target = v.to_u64().to_i64() }
+                _ => { cfg.bad_arg = true }
+            }
+            i = i + 2u32
+        } else if flag == "--stop" && i + 1u32 < argc {
+            stop_stage = Process.arg(i + 1u32)
+            i = i + 2u32
+        } else if flag == "--max-inflight" && i + 1u32 < argc {
+            match parse_u32_simple(Process.arg(i + 1u32).as_str()) {
+                Some(v) if v >= 1u32 && v <= MAX_TASKS_CAP => { cfg.max_inflight = v }
+                _ => { cfg.bad_arg = true }
+            }
+            i = i + 2u32
+        } else if flag == "--rate-cap" && i + 1u32 < argc {
+            match parse_u64_simple(Process.arg(i + 1u32).as_str()) {
+                Some(v) if v >= 1u64 => { cfg.rate_cap = v }
+                _ => { cfg.bad_arg = true }
+            }
+            i = i + 2u32
+        } else if flag == "--rate-refill" && i + 1u32 < argc {
+            match parse_u64_simple(Process.arg(i + 1u32).as_str()) {
+                Some(v) => { cfg.rate_refill = v }
+                _ => { cfg.bad_arg = true }
+            }
+            i = i + 2u32
+        } else if flag == "--fail-migration" {
+            cfg.fail_migration = true
+            i = i + 1u32
+        } else if flag == "--secure-cookies" {
+            cfg.secure_cookies = true
+            i = i + 1u32
+        } else {
+            cfg.bad_arg = true
+            i = i + 1u32
+        }
+    }
+    (cfg, db_path, static_dir, stop_stage)
+}
+
+fn drain_reports(done: Chan<TaskReport>, mut active: u32, mut m: Metrics) -> (u32, Metrics) {
+    while active > 0u32 {
+        match done.recv_state() {
+            RecvState.Item(r) => {
+                active = active - 1u32
+                m.committed = m.committed + r.committed
+                m.retried = m.retried + r.retried
+                m.rejected = m.rejected + r.rejected
+                m.abandoned = m.abandoned + r.abandoned
+                m.auth_denied = m.auth_denied + r.auth_denied
+                m.drained = m.drained + r.drained
+            }
+            _ => { break }
+        }
+    }
+    (active, m)
+}
+
+@on_cancel
+pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Ws, Db, Fs } {
+    Process.install_shutdown_signals()
+    let (cfg, db_path, static_dir, stop_stage) = parse_cli()
+    if cfg.bad_arg || db_path.len() == 0usize {
+        Console.eprintln("usage: shop_product --db <path> [--port <u16>] [--static-dir <rel>] [--timeout <secs>] [--schema-target <1|2>] [--fail-migration] [--stop <stage>] [--max-inflight <1..64>] [--rate-cap <n>] [--rate-refill <n>] [--secure-cookies]")
+        Process.exit(2i32)
+        return 2i32
+    }
+    let Some(secret_hex) = Process.env("SLIME_WEB_SECRET") else {
+        Console.eprintln("SLIME_WEB_SECRET (64 non-zero hex chars) is required")
+        Process.exit(2i32)
+        return 2i32
+    }
+    let Some(secret) = parse_secret_key32_hex(secret_hex.as_str()) else {
+        Console.eprintln("SLIME_WEB_SECRET invalid")
+        Process.exit(2i32)
+        return 2i32
+    }
+    let Some(admin_tok) = Process.env("SLIME_ADMIN_TOKEN") else {
+        Console.eprintln("SLIME_ADMIN_TOKEN (>= 16 bytes) is required")
+        Process.exit(2i32)
+        return 2i32
+    }
+    if admin_tok.len() < 16usize {
+        Console.eprintln("SLIME_ADMIN_TOKEN must be >= 16 bytes")
+        Process.exit(2i32)
+        return 2i32
+    }
+    let ta_tok = match Process.env("SLIME_TENANT_A_TOKEN") { Some(v) => v, None => String.new() }
+    let tb_tok = match Process.env("SLIME_TENANT_B_TOKEN") { Some(v) => v, None => String.new() }
+    let vw_tok = match Process.env("SLIME_VIEWER_TOKEN") { Some(v) => v, None => String.new() }
+
+    let mig = match init_and_migrate(
+        db_path.as_str(),
+        cfg.schema_target,
+        cfg.fail_migration,
+        admin_tok.as_str(),
+        ta_tok.as_str(),
+        tb_tok.as_str(),
+        vw_tok.as_str(),
+    ) {
+        Ok(st) => st,
+        Err(reason) => {
+            log_json("migration_failed", 0u64, 0u64, 0u64, "", 503u32, "system", reason.as_str())
+            Process.exit(11i32)
+            return 11i32
+        }
+    }
+
+    let listener = match Net.tcp_listen(SockAddr.loopback(cfg.port)) {
+        Ok(l) => l,
+        Err(_) => {
+            log_json("listen_failed", 0u64, 0u64, 0u64, "", 503u32, "system", "tcp_listen")
+            Process.exit(12i32)
+            return 12i32
+        }
+    }
+    match listener.local_addr() {
+        Ok(local) => { println(local.port()) }
+        Err(_) => { let _ = listener.close(); Process.exit(14i32); return 14i32 }
+    }
+    log_json("listening", 0u64, 0u64, 0u64, "", 200u32, "system", if mig.schema_version >= 2i64 { "schema_v2" } else { "schema_v1" })
+
+    let openapi_doc = build_openapi_spec()
+    let done: Chan<TaskReport> = Chan.bounded(MAX_TASKS_CAP.to_usize())
+    let sse_slots: Chan<u8> = Chan.bounded(MAX_SSE_CONNECTIONS)
+    let writer_lock: Chan<u8> = Chan.bounded(1usize)
+    let _ = writer_lock.try_send_owned(1u8)
+    let mut si = 0usize
+    while si < MAX_SSE_CONNECTIONS {
+        let _ = sse_slots.try_send_owned(1u8)
+        si = si + 1usize
+    }
+    let mut bucket = TokenBucket.new(cfg.rate_cap, cfg.rate_refill, Clock.unix_ms())
+    let mut m = Metrics {
+        accepted: 0u64, committed: 0u64, retried: 0u64, rejected: 0u64,
+        abandoned: 0u64, auth_denied: 0u64, rate_limited: 0u64, overloaded: 0u64,
+        drained: 0u64, recovered_pending: mig.recovered_pending, metric_overflows: 0u64,
+    }
+    let mut active = 0u32
+    let mut req_seq = 0u64
+    let mut task_seq = 0u64
+
+    tasks(max: MAX_TASKS_CAP) {
+        while !Process.shutdown_requested() {
+            let (a1, m1) = drain_reports(done, mut active, mut m)
+            active = a1
+            m = m1
+            match listener.accept(Clock.deadline_after_ns(100000000u64)) {
+                Ok(pair) => {
+                    let (mut stream, _peer) = pair
+                    let (a2, m2) = drain_reports(done, mut active, mut m)
+                    active = a2
+                    m = m2
+                    req_seq = req_seq + 1u64
+                    let cur_req = req_seq
+                    let now_ms = Clock.unix_ms()
+                    if !bucket.try_take(1u64, now_ms) {
+                        m.rate_limited = m.rate_limited + 1u64
+                        let tp = build_traceparent_for_task("", mig.boot_seq, cur_req, 0u64)
+                        let corr = correlation_headers(tp.as_str(), cur_req, 0u64)
+                        let mut sink = [0u8; 4096]
+                        let _ = stream.read(sink.as_slice(), Clock.deadline_after_ns(50000000u64))
+                        send_err_json(mut stream, 429u32, "rate budget exceeded", corr.as_str(), "Retry-After: 1\r\n")
+                        let _ = stream.shutdown_write()
+                        let _ = stream.close()
+                    } else if active >= cfg.max_inflight {
+                        m.overloaded = m.overloaded + 1u64
+                        let tp = build_traceparent_for_task("", mig.boot_seq, cur_req, 0u64)
+                        let corr = correlation_headers(tp.as_str(), cur_req, 0u64)
+                        let mut sink = [0u8; 4096]
+                        let _ = stream.read(sink.as_slice(), Clock.deadline_after_ns(50000000u64))
+                        send_err_json(mut stream, 503u32, "in-flight budget exceeded", corr.as_str(), "Retry-After: 1\r\n")
+                        let _ = stream.shutdown_write()
+                        let _ = stream.close()
+                    } else {
+                        m.accepted = m.accepted + 1u64
+                        task_seq = task_seq + 1u64
+                        let cur_task = task_seq
+                        active = active + 1u32
+                        let active_snap = active
+                        let m_snap = m
+                        let db_v = db_path.as_str()
+                        let st_v = static_dir.as_str()
+                        let oa_v = openapi_doc.as_str()
+                        let ss_v = stop_stage.as_str()
+                        let sv = mig.schema_version
+                        let bs = mig.boot_seq
+                        let tns = cfg.timeout_ns
+                        let sec_c = cfg.secure_cookies
+                        let mi = cfg.max_inflight
+                        let secret_c = secret
+                        spawn {
+                            let cdl = Clock.deadline_after_ns(tns)
+                            let mut rep = TaskReport { committed: 0u64, retried: 0u64, rejected: 0u64, abandoned: 0u64, auth_denied: 0u64, drained: 1u64 }
+                            match Db.open(db_v, cdl) {
+                                Ok(conn) => {
+                                    let _ = conn.set_busy_deadline(cdl)
+                                    rep = dispatch_one(
+                                        mut stream, conn, sv, bs, cur_req, cur_task, secret_c,
+                                        st_v, oa_v, tns, ss_v, sec_c, m_snap, active_snap, mi, sse_slots, writer_lock,
+                                    )
+                                    let _ = conn.close()
+                                }
+                                Err(_) => {
+                                    rep.abandoned = 1u64
+                                    let tp = build_traceparent_for_task("", bs, cur_req, cur_task)
+                                    let corr = correlation_headers(tp.as_str(), cur_req, cur_task)
+                                    send_err_json(mut stream, 503u32, "database busy", corr.as_str(), "Retry-After: 1\r\n")
+                                }
+                            }
+                            let _ = stream.shutdown_write()
+                            let _ = stream.close()
+                            let _ = done.try_send_owned(rep)
+                        }
+                    }
+                }
+                Err(e) => {
+                    if e != IoError.TimedOut && e != IoError.WouldBlock { break }
+                }
+            }
+        }
+    }
+    let (_rem, final_m) = drain_reports(done, mut active, mut m)
+    done.close()
+    sse_slots.close()
+    writer_lock.close()
+    let _ = listener.close()
+    log_json("shutdown", req_seq, task_seq, final_m.committed, "", 200u32, "system", "drained")
+    0i32
+}

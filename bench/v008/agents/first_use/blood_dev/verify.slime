@@ -1,0 +1,3 @@
+test "blood_dev lexical Clock.Fixed restores outer delta" {
+    assert sample_pair() == 1.25f32
+}

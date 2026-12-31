@@ -1,0 +1,4 @@
+@no_alloc
+pub fn cache_hit_3(entry_ver: u32, cur_ver: u32, entry_layout: u32, cur_layout: u32, stored_ms: u64, now_ms: u64) -> bool {
+    entry_ver == cur_ver && entry_layout == cur_layout && now_ms >= stored_ms && now_ms - stored_ms < 150u64
+}

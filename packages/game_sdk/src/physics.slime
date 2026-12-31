@@ -1,0 +1,208 @@
+//! Bit-exact 2D and 3D integer-millimetre physics, AABB collision + MTV separation,
+//! controller stepping for Platformer (mode 0), Racer (mode 1), and 4-Player Arena (mode 2).
+use super.ecs.{
+    world_valid, ent_base, word_to_i32, i32_to_word, update_checksum,
+    H_CTRL0, H_SFX, H_CAP, H_MODE, H_CONTACTS, H_SCORE, H_CAM_X, H_CAM_Y, H_CAM_Z,
+    H_PLUGIN_ID, H_TICK, EF_DYNAMIC, EF_GROUNDED, EF_COLLECTIBLE, EF_BOOST, EF_HAZARD,
+    EF_SOLID, EK_PLAYER, EK_RIVAL, IN_LEFT, IN_RIGHT, IN_UP, IN_DOWN, IN_JUMP, IN_ACTION,
+    SFX_JUMP, SFX_LAND, SFX_COIN, SFX_HIT, SFX_BOOST,
+}
+
+fn abs_i(v: i32) -> i32 { if v < 0 { -v } else { v } }
+fn clamp_i(v: i32, lo: i32, hi: i32) -> i32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+fn abs_i64(v: i64) -> i64 { if v < 0i64 { -v } else { v } }
+
+fn clamp_ov(v: i64) -> i32 {
+    if v <= 0i64 { 0 } else if v > 2147483647i64 { 2147483647 } else { v.to_i32() }
+}
+
+fn aabb_overlap_3d(
+    ax: i32, ay: i32, az: i32, ahw: u32, ahh: u32, ahd: u32,
+    bx: i32, by: i32, bz: i32, bhw: u32, bhh: u32, bhd: u32,
+) -> (i32, i32, i32) {
+    let ox = (ahw.to_i64() + bhw.to_i64()) - abs_i64(ax.to_i64() - bx.to_i64())
+    let oy = (ahh.to_i64() + bhh.to_i64()) - abs_i64(ay.to_i64() - by.to_i64())
+    let oz = (ahd.to_i64() + bhd.to_i64()) - abs_i64(az.to_i64() - bz.to_i64())
+    if ox > 0i64 && oy > 0i64 && oz > 0i64 { (clamp_ov(ox), clamp_ov(oy), clamp_ov(oz)) } else { (0, 0, 0) }
+}
+
+pub fn step_world_impl(mut s: [u32], p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
+    if !world_valid(s) { return 0u32 }
+    s[H_CTRL0] = p0
+    s[H_CTRL0 + 1usize] = p1
+    s[H_CTRL0 + 2usize] = p2
+    s[H_CTRL0 + 3usize] = p3
+    s[H_SFX] = 0u32
+
+    let cap = s[H_CAP]
+    let mode = s[H_MODE]
+    let mut sfx = 0u32
+    let mut contacts = s[H_CONTACTS]
+    let mut score = s[H_SCORE]
+    let mut cam_x = word_to_i32(s[H_CAM_X])
+    let mut cam_y = word_to_i32(s[H_CAM_Y])
+    let mut cam_z = word_to_i32(s[H_CAM_Z])
+    let mut has_p0 = false
+
+    // Stage 1-2: INPUT + PHYSICS integration on dynamic entities.
+    let mut i = 0u32
+    while i < cap {
+        let b = ent_base(i)
+        if s[b] != 0u32 && (s[b + 3usize] & EF_DYNAMIC) != 0u32 {
+            let kind = s[b + 2usize]
+            let mut flags = s[b + 3usize]
+            let mut x = word_to_i32(s[b + 4usize])
+            let mut y = word_to_i32(s[b + 5usize])
+            let mut z = word_to_i32(s[b + 6usize])
+            let mut vx = word_to_i32(s[b + 7usize])
+            let mut vy = word_to_i32(s[b + 8usize])
+            let mut vz = word_to_i32(s[b + 9usize])
+            let mut yaw = word_to_i32(s[b + 13usize])
+            let mask = if i == 0u32 { p0 } else if i == 1u32 { p1 } else if i == 2u32 { p2 } else if i == 3u32 { p3 } else { 0u32 }
+
+            if kind == EK_PLAYER || kind == EK_RIVAL {
+                if mode == 0u32 {
+                    let ax = (if (mask & IN_RIGHT) != 0u32 { 1 } else { 0 }) - (if (mask & IN_LEFT) != 0u32 { 1 } else { 0 })
+                    if ax == 0 { vx = (vx * 3) / 4 } else { vx = clamp_i(vx + ax * 18, -140, 140) }
+                    let grounded = (flags & EF_GROUNDED) != 0u32
+                    if (mask & IN_JUMP) != 0u32 && grounded {
+                        vy = 260
+                        flags = flags & (0xffffffffu32 ^ EF_GROUNDED)
+                        sfx = sfx | SFX_JUMP
+                    }
+                    vy = clamp_i(vy - 18, -320, 320)
+                } else if mode == 1u32 {
+                    let throttle = (if (mask & IN_UP) != 0u32 { 1 } else { 0 }) - (if (mask & IN_DOWN) != 0u32 { 1 } else { 0 })
+                    let steer = (if (mask & IN_RIGHT) != 0u32 { 1 } else { 0 }) - (if (mask & IN_LEFT) != 0u32 { 1 } else { 0 })
+                    let boost = if (mask & IN_ACTION) != 0u32 { 20 } else { 0 }
+                    if boost > 0 { sfx = sfx | SFX_BOOST }
+                    vz = if throttle == 0 && boost == 0 { (vz * 15) / 16 } else { clamp_i(vz + throttle * 16 + boost, -120, 360) }
+                    vx = if steer == 0 { (vx * 3) / 4 } else { clamp_i(vx + steer * 14, -120, 120) }
+                    yaw = clamp_i(vx * 3, -450, 450)
+                } else {
+                    let ax = (if (mask & IN_RIGHT) != 0u32 { 1 } else { 0 }) - (if (mask & IN_LEFT) != 0u32 { 1 } else { 0 })
+                    let az = (if (mask & IN_DOWN) != 0u32 { 1 } else { 0 }) - (if (mask & IN_UP) != 0u32 { 1 } else { 0 })
+                    let dash = if (mask & IN_ACTION) != 0u32 { 2 } else { 1 }
+                    vx = if ax == 0 { (vx * 7) / 8 } else { clamp_i(vx + ax * 16 * dash, -180, 180) }
+                    vz = if az == 0 { (vz * 7) / 8 } else { clamp_i(vz + az * 16 * dash, -180, 180) }
+                }
+            }
+            if s[H_PLUGIN_ID] != 0u32 && (mask & IN_ACTION) != 0u32 {
+                score = score.wrapping_add(1u32)
+            }
+            x = clamp_i(x + vx, -20000, 20000)
+            y = clamp_i(y + vy, -20000, 20000)
+            z = clamp_i(z + vz, -200000, 200000)
+
+            s[b + 4usize] = i32_to_word(x)
+            s[b + 5usize] = i32_to_word(y)
+            s[b + 6usize] = i32_to_word(z)
+            s[b + 7usize] = i32_to_word(vx)
+            s[b + 8usize] = i32_to_word(vy)
+            s[b + 9usize] = i32_to_word(vz)
+            s[b + 13usize] = i32_to_word(yaw)
+            s[b + 3usize] = flags & (0xffffffffu32 ^ EF_GROUNDED)
+            let speed = abs_i(vx) + abs_i(vz)
+            if speed > 0 { s[b + 14usize] = (s[b + 14usize] + 1u32) % 8u32 } else { s[b + 14usize] = 0u32 }
+        }
+        i = i + 1u32
+    }
+
+    // Stage 3: COLLISION resolution (AABB MTV separation, collectibles, boosts, hazards).
+    i = 0u32
+    while i < cap {
+        let ba = ent_base(i)
+        if s[ba] != 0u32 && (s[ba + 3usize] & EF_DYNAMIC) != 0u32 {
+            let mut ax = word_to_i32(s[ba + 4usize])
+            let mut ay = word_to_i32(s[ba + 5usize])
+            let mut az = word_to_i32(s[ba + 6usize])
+            let mut avx = word_to_i32(s[ba + 7usize])
+            let mut avy = word_to_i32(s[ba + 8usize])
+            let mut avz = word_to_i32(s[ba + 9usize])
+            let ahw = s[ba + 10usize]
+            let ahh = s[ba + 11usize]
+            let ahd = s[ba + 12usize]
+            let mut aflags = s[ba + 3usize]
+
+            let mut j = 0u32
+            while j < cap {
+                if i != j {
+                    let bb = ent_base(j)
+                    if s[bb] != 0u32 {
+                        let bflags = s[bb + 3usize]
+                        let bx = word_to_i32(s[bb + 4usize])
+                        let by = word_to_i32(s[bb + 5usize])
+                        let bz = word_to_i32(s[bb + 6usize])
+                        let bhw = s[bb + 10usize]
+                        let bhh = s[bb + 11usize]
+                        let bhd = s[bb + 12usize]
+                        let (ox, oy, oz) = aabb_overlap_3d(ax, ay, az, ahw, ahh, ahd, bx, by, bz, bhw, bhh, bhd)
+                        if ox > 0 && oy > 0 && oz > 0 {
+                            if (bflags & EF_COLLECTIBLE) != 0u32 {
+                                s[bb] = 0u32
+                                let next_gen = s[bb + 1usize].wrapping_add(1u32)
+                                s[bb + 1usize] = if next_gen == 0u32 { 1u32 } else { next_gen }
+                                score = score.wrapping_add(10u32)
+                                sfx = sfx | SFX_COIN
+                            } else if (bflags & EF_BOOST) != 0u32 {
+                                avz = clamp_i(avz + 60, -120, 420)
+                                sfx = sfx | SFX_BOOST
+                            } else if (bflags & EF_HAZARD) != 0u32 {
+                                avx = if ax < bx { -100 } else { 100 }
+                                sfx = sfx | SFX_HIT
+                                contacts = contacts.wrapping_add(1u32)
+                            } else if (bflags & EF_SOLID) != 0u32 {
+                                contacts = contacts.wrapping_add(1u32)
+                                if oy <= ox && oy <= oz {
+                                    if ay >= by {
+                                        ay = ay + oy
+                                        if avy < -40 { sfx = sfx | SFX_LAND }
+                                        if avy < 0 { avy = 0 }
+                                        aflags = aflags | EF_GROUNDED
+                                    } else {
+                                        ay = ay - oy
+                                        if avy > 0 { avy = 0 }
+                                    }
+                                } else if ox <= oz {
+                                    if ax >= bx { ax = ax + ox } else { ax = ax - ox }
+                                    avx = 0
+                                } else {
+                                    if az >= bz { az = az + oz } else { az = az - oz }
+                                    avz = 0
+                                }
+                            }
+                        }
+                    }
+                }
+                j = j + 1u32
+            }
+            s[ba + 4usize] = i32_to_word(ax)
+            s[ba + 5usize] = i32_to_word(ay)
+            s[ba + 6usize] = i32_to_word(az)
+            s[ba + 7usize] = i32_to_word(avx)
+            s[ba + 8usize] = i32_to_word(avy)
+            s[ba + 9usize] = i32_to_word(avz)
+            s[ba + 3usize] = aflags
+            if i == 0u32 {
+                cam_x = cam_x + (ax - cam_x) / 4
+                cam_y = cam_y + (ay + 600 - cam_y) / 4
+                cam_z = cam_z + (az - cam_z) / 4
+                has_p0 = true
+            }
+        }
+        i = i + 1u32
+    }
+
+    s[H_CONTACTS] = contacts
+    s[H_SCORE] = score
+    s[H_SFX] = sfx
+    if has_p0 {
+        s[H_CAM_X] = i32_to_word(cam_x)
+        s[H_CAM_Y] = i32_to_word(cam_y)
+        s[H_CAM_Z] = i32_to_word(cam_z)
+    }
+    s[H_TICK] = s[H_TICK].wrapping_add(1u32)
+    update_checksum(mut s)
+    1u32
+}

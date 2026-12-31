@@ -1,0 +1,14 @@
+@copy
+pub struct Ledger { pub stock: u32, pub ledger: u64, pub last_req_id: u64 }
+@no_alloc
+pub fn debit_once(mut l: Ledger, req_id: u64, qty: u32) -> u64 {
+    if qty == 0u32 || qty > l.stock || req_id == l.last_req_id {
+        l.last_req_id = req_id
+        return 525u64
+    }
+    l.stock = l.stock - qty
+    let amt = qty.to_u64() * 525u64
+    l.ledger = l.ledger + amt
+    l.last_req_id = req_id
+    amt
+}
