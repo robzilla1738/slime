@@ -434,3 +434,57 @@ gh run view 53004488812 --job 164118717997 --log
 gh api repos/robzilla1738/slime/actions/jobs/164112482252/logs --allow-escape-sequences | shasum -a 256
 gh api repos/robzilla1738/slime/actions/jobs/164118717997/logs --allow-escape-sequences | shasum -a 256
 ```
+
+## Candidates 13 and 14 on Linux
+
+[Candidate 14](https://github.com/robzilla1738/slime/actions/runs/53010905431/job/164140207574)
+passed the frozen and paired limits.
+[Candidate 13](https://github.com/robzilla1738/slime/actions/runs/53007167812/job/164127657045)
+passed the paired limits and missed two frozen checks. The CPU models
+differed between hosts. Use each run's paired results to compare with
+the audit and retain both frozen verdicts. Both jobs used rustc 1.100.1
+and Ubuntu Clang 23.1.8.
+
+| Metric | Candidate 13 | Candidate 14 |
+| --- | --- | --- |
+| Commit | `a076a1efc54cbc8beffeb595359ca6f4b95d16f1` | `cb9873aea6c90ad4df6caf8625637e6858e5e5f0` |
+| Intel Xeon | Platinum 8370C | 6975P-C |
+| Per-trial checks | 10/10 | 10/10 |
+| Ownership ratio, median / peak | 4.2909525 / 4.474645 | 4.469777 / 4.509272 |
+| Compiler bytes | 39,005,104 | 38,996,592 |
+| Compiler SHA-256 | `664a3145c82527f76a425c82cd99bf862d59ba2b0e275135890eebe2aa6005c3` | `53e853e00f4c72b777d7e1db146b67df07a37682382f757887ca9763bc4f2105` |
+| Job log SHA-256 | `17dd2da6cc2357e2c2e7f69ebff2ffcef03badbf015f8c5baeabdbb85de59a35` | `c571a6fd4f101a387c5309157cef3d8500ac331e74e0f8839284adb76fb2cbb4` |
+
+Each timing cell shows the audit and candidate medians in milliseconds,
+in that order. Both candidates produced the same maximum workload sizes.
+
+| Workload | Check 13 | Build 13 | Check 14 | Build 14 | Cache (B) | Binary (B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hello | 1.810 / 1.690 | 117.165 / 104.735 | 1.315 / 1.330 | 90.975 / 83.370 | 0 | 4,600 |
+| Dispatch | 26.840 / 16.225 | 1,861.855 / 1,233.470 | 19.360 / 11.370 | 1,391.080 / 905.350 | 35,789 | 122,696 |
+| Shop | 53.300 / 22.810 | 2,035.135 / 1,377.305 | 39.675 / 15.720 | 1,507.010 / 1,004.665 | 56,927 | 153,240 |
+| Order service | 54.070 / 49.320 | 5,588.975 / 5,053.940 | 38.940 / 34.735 | 4,083.460 / 3,650.555 | 139,452 | 350,672 |
+
+The frozen misses were Dispatch (+5.8%) and Shop (+8.6%) against 15.34 ms
+and 21.01 ms. The release guard still limits time growth to 2% and size
+growth to 1%. Repeat qualification on the revision proposed for promotion.
+
+Reproduce the measurements and hashes while GitHub retains these jobs.
+
+```sh
+python3 - <<'PY'
+import hashlib, json, re, statistics, subprocess
+for job in [164127657045, 164140207574]:
+    raw = subprocess.check_output(["gh", "api", f"repos/robzilla1738/slime/actions/jobs/{job}/logs", "--allow-escape-sequences"])
+    log = raw.decode("utf-8-sig", "replace")
+    print(job, hashlib.sha256(raw).hexdigest())
+    rows = re.findall(r"\dZ (\d) candidate (\{[^\n]+\})", log)
+    assert sorted(n for n, _ in rows) == list("0123456789")
+    ratios = [json.loads(data)["ratio"] for _, data in rows]
+    assert len(re.findall(r"\dZ candidate \d \[\]", log)) == 10
+    print("ownership", statistics.median(ratios), max(ratios))
+    for line in log.splitlines():
+        if re.search(r"\dZ (?:release limits|paired timing reference|(?:paired|frozen) reference verdict|[a-f0-9]{64}  target/release/slime)", line):
+            print(line)
+PY
+```
