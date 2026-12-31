@@ -643,26 +643,6 @@
     "docs/v0.1.0/evidence/orders/G08"
    ]
   },
-  "G09": {
-   "agent": "codex-root",
-   "branch": "v0.1.0/work/G09-recover-without-repeating-effects",
-   "commit": "b191c061695d8088e40d786a40c7054b75e900a8",
-   "evidence": "docs/v0.1.0/evidence/orders/G09/README.md",
-   "returned": "At b191c061, independent 244feb40 shows Dynamic1D accepts an equal-count 2D matrix and admits a device with a 3-byte max buffer for i32 values. Check shape compatibility and per-device limits against actual dynamic input and output sizes.",
-   "since": "2026-12-31T19:03:20Z",
-   "submitted": "2026-12-31T19:09:57Z",
-   "until": "2027-01-01T07:19:30Z",
-   "writes": [
-    "bench/v008/compute",
-    "crates/slime-gpu/src/backend.rs",
-    "crates/slime-gpu/src/lib.rs",
-    "crates/slime-gpu/src/recovery",
-    "crates/slime-gpu/src/recovery.rs",
-    "crates/slime-vm/src/compute_graph_plan.rs",
-    "crates/slime-vm/src/compute_recovery.rs",
-    "crates/slime-vm/src/lib.rs"
-   ]
-  },
   "Q07": {
    "agent": "hirfix",
    "branch": "v0.1.0/work/Q07-reconcile-every-inherited-promise",
@@ -1097,6 +1077,25 @@
   }
  },
  "review": {
+  "G09": {
+   "agent": "codex-root",
+   "branch": "v0.1.0/work/G09-recover-without-repeating-effects",
+   "commit": "a02fc57a24c5c950aaae6edaa5755a12c4432189",
+   "evidence": "docs/v0.1.0/evidence/orders/G09/README.md",
+   "returned": "At b191c061, independent 244feb40 shows Dynamic1D accepts an equal-count 2D matrix and admits a device with a 3-byte max buffer for i32 values. Check shape compatibility and per-device limits against actual dynamic input and output sizes.",
+   "since": "2026-12-31T19:03:20Z",
+   "submitted": "2026-12-31T19:20:55Z",
+   "writes": [
+    "bench/v008/compute",
+    "crates/slime-gpu/src/backend.rs",
+    "crates/slime-gpu/src/lib.rs",
+    "crates/slime-gpu/src/recovery",
+    "crates/slime-gpu/src/recovery.rs",
+    "crates/slime-vm/src/compute_graph_plan.rs",
+    "crates/slime-vm/src/compute_recovery.rs",
+    "crates/slime-vm/src/lib.rs"
+   ]
+  },
   "P03": {
    "agent": "hirfix",
    "branch": "v0.1.0/work/P03-offer-compatibility-checks-before-an-upg",
