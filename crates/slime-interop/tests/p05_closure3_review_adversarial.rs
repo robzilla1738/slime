@@ -138,19 +138,21 @@ fn with_features_injection_and_edge_cases() {
     let bound = bind_rust_crate_from_json_with_features(
         json,
         &opts,
-        &["dep:foo", "bar/baz", "rt"],
+        &["bar/baz", "rt"],
     )
-    .expect("valid dep:/slash features");
+    .expect("valid slash/plain features");
     assert!(
         bound.shim_cargo_toml.contains(
-            r#"feat_demo = { package = "feat-demo-pkg", version = "=1.2.3", default-features = false, features = ["dep:foo", "bar/baz", "rt"] }"#
+            r#"feat_demo = { package = "feat-demo-pkg", version = "=1.2.3", default-features = false, features = ["bar/baz", "rt"] }"#
         ),
         "unexpected Cargo.toml:\n{}",
         bound.shim_cargo_toml
     );
 
-    // Round 2: duplicates and leading non-alnum / `..` / empty segments must be rejected.
+    // Round 2: duplicates, `dep:` (invalid in `[dependencies] features` / `--features`),
+    // leading non-alnum, `..`, and empty segments must be rejected.
     for bad2 in [
+        &["dep:foo"][..],
         &["rt", "rt"][..],
         &["--bad"][..],
         &["../evil"][..],
