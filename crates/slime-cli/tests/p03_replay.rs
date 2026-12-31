@@ -191,3 +191,52 @@ fn apply_requires_downstream_evidence_and_refuses_regressions() -> io::Result<()
     assert_eq!(fs::read(&manifest)?, before);
     Ok(())
 }
+
+#[test]
+fn downstream_clock_tapes_and_release_guards_are_enforced() -> io::Result<()> {
+    let pair = Pair::create("fixture", FUNC)?;
+    let test = r#"use counter.count
+test "one" uses { Clock } replay "clock-v1|0,now_ns,,u64:9" releases "v1:0:" {
+    assert Clock.now_ns() == 9u64
+    assert count(1u32) == 1u32
+}
+"#;
+    let path = pair.0.join("app/lib.slime");
+    let args = ["old", "new", "--consumer", "app", "--plan"];
+    fs::write(&path, test)?;
+    pair.run(&args, 0)?;
+    for invalid in [
+        test.replace("v1:0:", "v1:1:t1"),
+        test.replace("0,now_ns", "1,now_ns"),
+    ] {
+        fs::write(&path, invalid)?;
+        pair.run(&args, 1)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn quantified_tests_require_concrete_inputs_and_check_them() -> io::Result<()> {
+    let pair = Pair::create("property", FUNC)?;
+    fs::write(
+        pair.0.join("app/lib.slime"),
+        r#"use counter.count
+test "ok" (forall n:u32) { assert count(n) == n }
+"#,
+    )?;
+    let mut args = vec!["old", "new", "--consumer", "app", "--plan"];
+    pair.run(&args, 1)?;
+    fs::write(
+        pair.0.join("prop.jsonl"),
+        r#"{"id":"q1","package":"client","function":"__test_0_ok","args":["u32:7"],"expect":"unit"}"#,
+    )?;
+    args.extend(["--history", "prop.jsonl"]);
+    pair.run(&args, 0)?;
+    fs::write(
+        pair.0.join("new/lib.slime"),
+        "pub fn count(x:u32)->u32 { if x==7u32 { 6u32 } else { x } }",
+    )?;
+    let result = pair.run(&args, 3)?;
+    assert!(result.contains("trap") && result.contains("q1"), "{result}");
+    Ok(())
+}

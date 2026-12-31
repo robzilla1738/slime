@@ -59,7 +59,23 @@ fn run(image: &VmImage<'_>, case: &Record) -> Result<Observation, String> {
         calls: &case.calls,
         missing: None,
     };
-    let result = vm.call(f.id, case.args.clone(), &mut caps, None);
+    let releases = image
+        .module()
+        .release_tests
+        .get(&case.function)
+        .map(|text| slime_replay::releases::ReleaseGuard::decode(text))
+        .transpose()?;
+    if releases.is_some() {
+        vm.trace_collections();
+    }
+    let result = if let Some(clock) = crate::jit_tests::fixture(image.module(), &case.function)? {
+        let mut provider = clock.replay();
+        let result = vm.call(f.id, case.args.clone(), &mut provider, None);
+        provider.finish()?;
+        result
+    } else {
+        vm.call(f.id, case.args.clone(), &mut caps, None)
+    };
     if let Some(call) = caps.missing {
         return Err(format!("unrecorded input {call}"));
     }
@@ -69,6 +85,9 @@ fn run(image: &VmImage<'_>, case: &Record) -> Result<Observation, String> {
     })?;
     if !caps.calls.is_empty() {
         return Err("unused recorded inputs".into());
+    }
+    if let Some(guard) = releases {
+        guard.check(vm.collection_releases())?;
     }
     Ok(Observation {
         value,
@@ -127,7 +146,7 @@ fn compare(
         if a.stdout != b.stdout {
             note("stdout".into(), false);
         }
-        if b.peak > case.max_peak.unwrap_or(a.peak) {
+        if b.peak > a.peak {
             note(format!("peak memory {} -> {} bytes", a.peak, b.peak), false);
         }
         if case.max_steps.is_some_and(|n| b.steps > n) {
@@ -168,9 +187,15 @@ impl Checks {
                 .iter()
                 .filter(|f| f.name.starts_with("__test_"))
             {
+                // Concrete invocations in the history run below with the recorded
+                // arguments and inputs, including for quantified tests.
+                if records.iter().any(|r| r.function == f.name) {
+                    continue;
+                }
                 if old.mir.forall_tests.contains_key(&f.name) {
                     return Err(format!(
-                        "{name}: property tests require a concrete recording"
+                        "{name}: property test {} requires a concrete recording",
+                        f.name
                     ));
                 }
                 tests.push(Record {

@@ -22,6 +22,7 @@ pub(super) struct Record {
 
 #[derive(Debug)]
 pub(super) struct Call {
+    task: u32,
     capability: String,
     method: String,
     args: Vec<Value>,
@@ -35,8 +36,19 @@ pub(super) struct Playback<'a> {
 
 impl CapabilityProvider for Playback<'_> {
     fn call(&mut self, cap: &str, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+        self.call_in_task(0, cap, method, args)
+    }
+
+    fn call_in_task(
+        &mut self,
+        task: u32,
+        cap: &str,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, TrapCode> {
         if let Some((next, rest)) = self.calls.split_first() {
-            if next.capability == cap
+            if next.task == task
+                && next.capability == cap
                 && next.method == method
                 && next.args.len() == args.len()
                 && next.args.iter().zip(args).all(|(a, b)| a.bit_eq(b))
@@ -45,7 +57,7 @@ impl CapabilityProvider for Playback<'_> {
                 return Ok(next.result.clone());
             }
         }
-        self.missing = Some(format!("{cap}.{method}"));
+        self.missing = Some(format!("{cap}.{method} in task {task}"));
         Err(TrapCode::MissingCapability)
     }
 }
@@ -108,8 +120,17 @@ fn record(value: Json) -> Result<(String, Record), String> {
     let mut calls = vec![];
     if let Some(list) = value.get("calls") {
         for call in list.as_arr().ok_or("expected calls array")? {
-            keys(call, &["cap", "method", "args", "result"])?;
+            keys(call, &["cap", "method", "args", "result", "task"])?;
             calls.push(Call {
+                task: call
+                    .get("task")
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or("invalid task id")
+                    })
+                    .transpose()?
+                    .unwrap_or(0),
                 capability: name(call, "cap")?,
                 method: name(call, "method")?,
                 args: args(call)?,
