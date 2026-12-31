@@ -198,20 +198,22 @@ static void test_zero_byte_coalesce_overflow_and_oom(void) {
     rec_drain_encoder();
     check_heap_clean("coalesce + break", 0u, 0u);
 
-    /* > REC_TLS_FREE_CAP (256) deferred FREE_GEN frees auto-flush cleanly. */
-    int sizes[3] = {120, 120, 60};
-    for (int b = 0; b < 3; b++) {
+    /* > REC_TLS_FREE_CAP deferred FREE_GEN frees auto-flush cleanly. */
+    unsigned rem = REC_TLS_FREE_CAP + 44u;
+    while (rem > 0u) {
+        unsigned batch_n = rem > 120u ? 120u : rem;
         void *batch[120];
-        for (int i = 0; i < sizes[b]; i++) {
+        for (unsigned i = 0u; i < batch_n; i++) {
             batch[i] = malloc(32u); assert(batch[i]);
             slime_runtime_record_alloc(batch[i], 32u);
         }
         slime_runtime_record_net_read(1u, (const uint8_t *)"b", 1u);
-        for (int i = 0; i < sizes[b]; i++) slime_runtime_record_free_release(batch[i]);
+        for (unsigned i = 0u; i < batch_n; i++) slime_runtime_record_free_release(batch[i]);
+        rem -= batch_n;
     }
-    CHECK(s_tls_ptr->free_n == 44u, "expected 300 - 256 == 44 remaining in free_q, got %u", s_tls_ptr->free_n);
+    CHECK(s_tls_ptr->free_n == 44u, "expected 44 remaining in free_q after overflow, got %u", s_tls_ptr->free_n);
     rec_drain_encoder();
-    check_heap_clean("free_q 300 overflow", 0u, 0u);
+    check_heap_clean("free_q overflow", 0u, 0u);
 
     /* OOM-safe t->raw == NULL path on REC_OP_NET_READ forces flush_heap = 1. */
     void *o = malloc(128u); assert(o);
@@ -321,10 +323,50 @@ static void test_free_commits_before_return(void) {
     unlink(path);
 }
 
+static void test_append_live_frames_oversized_ordering(void) {
+    char path[] = "/tmp/rp_hm_live_XXXXXX";
+    int fd = mkstemp(path); assert(fd >= 0);
+    size_t big_len = REC_LIVE_BUF_BYTES + 1024u;
+    char *big = (char *)malloc(big_len + 1u); assert(big);
+    memset(big, 'B', big_len); big[big_len] = '\0';
+    rec_frame_t saved_arr[3] = {
+        {.len = 9u, .seq = 1u, .kind = 1u, .json = "{\"a\":1}\n "},
+        {.len = big_len, .seq = 2u, .kind = 2u, .json = big},
+        {.len = 9u, .seq = 3u, .kind = 3u, .json = "{\"c\":3}\n "},
+    };
+    rec_frame_t *old_frames = s_frames;
+    size_t old_len = s_frames_len, old_written = s_live_frames_written;
+    int old_fd = s_live_fd;
+    s_frames = saved_arr; s_frames_len = 3u; s_live_frames_written = 0u; s_live_fd = fd;
+    append_live_frames_enc();
+    CHECK(s_live_frames_written == 3u && s_live_fd == fd, "expected all 3 live frames written");
+    s_frames = old_frames; s_frames_len = old_len; s_live_frames_written = old_written; s_live_fd = old_fd;
+    CHECK(lseek(fd, 0, SEEK_SET) == 0, "seek live file");
+    for (uint64_t want_seq = 1u; want_seq <= 3u; want_seq++) {
+        uint8_t fhdr[22];
+        CHECK(read(fd, fhdr, sizeof(fhdr)) == (ssize_t)sizeof(fhdr), "read frame hdr %llu", (unsigned long long)want_seq);
+        uint32_t flen = (uint32_t)fhdr[0] | ((uint32_t)fhdr[1] << 8) | ((uint32_t)fhdr[2] << 16) | ((uint32_t)fhdr[3] << 24);
+        uint64_t fseq = 0u; for (int i = 0; i < 8; i++) fseq |= (uint64_t)fhdr[4 + i] << (8 * i);
+        uint64_t fsum = 0u; for (int i = 0; i < 8; i++) fsum |= (uint64_t)fhdr[14 + i] << (8 * i);
+        size_t want_len = want_seq == 2u ? big_len : 9u;
+        CHECK(fseq == want_seq && flen == want_len, "frame order/len mismatch got seq=%llu len=%u", (unsigned long long)fseq, flen);
+        uint8_t *body = (uint8_t *)malloc(flen); assert(body);
+        size_t got = 0u;
+        while (got < flen) { ssize_t r = read(fd, body + got, flen - got); assert(r > 0); got += (size_t)r; }
+        uint64_t calc = fnv1a64_update(fnv1a64(fhdr + 4, 10), body, flen);
+        CHECK(calc == fsum, "checksum mismatch seq=%llu", (unsigned long long)want_seq);
+        free(body);
+    }
+    close(fd);
+    free(big);
+    unlink(path);
+}
+
 int main(void) {
     test_overlapping_windows_and_peak();
     test_zero_byte_coalesce_overflow_and_oom();
     test_free_commits_before_return();
+    test_append_live_frames_oversized_ordering();
     run_slab_swap_case(2u, "slab_swap_max2");
     run_slab_swap_case(256u, "slab_swap_max256");
     test_multi_session_reset();

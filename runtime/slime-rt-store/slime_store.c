@@ -1495,12 +1495,11 @@ static int record_scan(v1_conn_t *conn, const char *table, record_scan_t **out) 
 }
 
 static int serialize_table_slmp(
-    v1_conn_t *conn, const char *table, const char *ddl, size_t ddl_len,
+    v1_conn_t *conn, const char *table, record_scan_t *scan, const char *ddl, size_t ddl_len,
     uint64_t schema_ver, uint64_t user_ver, byte_buf_t *out_buf, uint32_t *out_rows) {
     *out_rows = 0u;
-    record_scan_t *scan;
-    int prc = record_scan(conn, table, &scan);
-    if (prc != SQLITE_OK) return prc;
+    int prc;
+    if (!scan && (prc = record_scan(conn, table, &scan)) != SQLITE_OK) return prc;
     sqlite3_stmt *ds = scan->stmt;
     bool prestate = out_buf->len == 0;
     bool delta = scan->rowids && !conn->queries.stale && !conn->active_tx->reconcile &&
@@ -1726,7 +1725,7 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
     }
     uint32_t row_count = 0u;
     int ser_rc = serialize_table_slmp(
-        conn, table, ddl, ddl_len, schema_ver, user_ver, &buf, &row_count);
+        conn, table, cached, ddl, ddl_len, schema_ver, user_ver, &buf, &row_count);
     /* Populate cached DDL on the scan slot after first successful read. */
     if (ser_rc == SQLITE_OK && !using_cached_ddl && ddl && !conn->queries.stale && !tx->reconcile) {
         size_t sidx = 0;
@@ -1810,7 +1809,7 @@ static int write_commit_batch(v1_conn_t *conn, const v1_tx_t *tx, byte_buf_t *ba
         size_t pos = batch->len;
         if (!buf_push_le(batch, 0, 4)) { rc = batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM; break; }
         uint32_t rows;
-        rc = serialize_table_slmp(conn, t, NULL, 0, schema_ver, user_ver, batch, &rows);
+        rc = serialize_table_slmp(conn, t, NULL, NULL, 0, schema_ver, user_ver, batch, &rows);
         if (rc != SQLITE_OK) break;
         size_t len = batch->len - pos - 4;
         if (len > UINT32_MAX) { rc = SQLITE_TOOBIG; break; }
