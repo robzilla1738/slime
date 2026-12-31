@@ -5,7 +5,7 @@
  * Features exercised on physical Apple Silicon / Metal hardware:
  *   - Device probe (name, vendor, family/arch, driver version, limits, features)
  *   - Multi-queue command execution (`SLIME_GPU_MAX_QUEUES`) with `MTLEvent` fences
- *   - Buffer allocation with deferred release via `addCompletedHandler:`
+ *   - Deferred buffer release via retained Metal command references
  *   - Direct MSL compilation with strict error propagation (zero CPU fallback)
  *   - Direct & indirect compute dispatch (`dispatchThreadgroupsWithIndirectBuffer:`)
  *   - Async fence polling (`POLL`) and blocking wait (`WAIT`)
@@ -41,27 +41,14 @@ typedef struct {
     uint32_t tg_count;
     uint32_t tg_indices[16];
     NSUInteger tg_sizes[16];
-    char entry[128];
     id<MTLComputePipelineState> pso;
 } PipeSlot;
-
-@interface SlimeFenceState : NSObject {
-@public
-    int completed;
-    int faulted;
-    uint64_t gpu_ns;
-    char error[256];
-}
-@end
-
-@implementation SlimeFenceState
-@end
 
 typedef struct {
     int active;
     uint32_t qidx;
     uint64_t fence_id;
-    SlimeFenceState *state;
+    uint64_t gpu_ns;
     id<MTLCommandBuffer> cb;
 } FenceSlot;
 
@@ -81,18 +68,41 @@ static TexSlot *find_tex(uint32_t id) { SLIME_GPU_FIND_ID(g_texs, SLIME_GPU_MAX_
 static PipeSlot *find_pipe(uint32_t id) { SLIME_GPU_FIND_ID(g_pipes, SLIME_GPU_MAX_PIPELINES, alive, id, id); }
 static FenceSlot *find_fence(uint64_t f) { SLIME_GPU_FIND_ID(g_fences, SLIME_GPU_MAX_FENCES, active, fence_id, f); }
 
-static uint64_t mtl_gpu_ns(id<MTLCommandBuffer> cb) {
-    double dt = cb.GPUEndTime - cb.GPUStartTime;
-    return dt > 0.0 ? (uint64_t)(dt * 1.0e9) : 0;
+// The RPC thread owns every slot. Metal already tracks completion and errors,
+// so no asynchronous callback has to retain or mutate a second fence state.
+static bool fence_pending(const FenceSlot *fs) {
+    if (!fs->cb) return false;
+    MTLCommandBufferStatus status = fs->cb.status;
+    return status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError;
+}
+
+static bool reply_fence(FenceSlot *fs, bool poll) {
+    if (poll && fence_pending(fs)) {
+        puts("OK {\"done\":false}");
+    } else {
+        id<MTLCommandBuffer> cb = fs->cb;
+        if (cb) {
+            if (!poll) [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) {
+                slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, cb.error.localizedDescription.UTF8String ?: "Metal fault");
+                return false;
+            }
+            double dt = cb.GPUEndTime - cb.GPUStartTime;
+            fs->gpu_ns = dt > 0.0 ? (uint64_t)(dt * 1.0e9) : 0;
+            fs->cb = nil;
+        }
+        if (poll) printf("OK {\"done\":true,\"gpu_ns\":%" PRIu64 "}\n", fs->gpu_ns);
+        else printf("OK {\"fence\":%" PRIu64 ",\"gpu_ns\":%" PRIu64 "}\n", fs->fence_id, fs->gpu_ns);
+    }
+    fflush(stdout);
+    return true;
 }
 
 static void reset_resources(void) {
     for (int i = 0; i < SLIME_GPU_MAX_BUFFERS; i++) { g_bufs[i].alive = 0; g_bufs[i].buf = nil; }
     for (int i = 0; i < SLIME_GPU_MAX_TEXTURES; i++) { g_texs[i].alive = 0; g_texs[i].tex = nil; }
     for (int i = 0; i < SLIME_GPU_MAX_PIPELINES; i++) { g_pipes[i].alive = 0; g_pipes[i].pso = nil; }
-    for (int i = 0; i < SLIME_GPU_MAX_FENCES; i++) {
-        g_fences[i].active = 0; g_fences[i].cb = nil; g_fences[i].state = nil;
-    }
+    for (int i = 0; i < SLIME_GPU_MAX_FENCES; i++) g_fences[i] = (FenceSlot){0};
 }
 
 static int init_queues(void) {
@@ -164,7 +174,7 @@ static void handle_dispatch(const char *args) {
 
     for (uint32_t i = 0; i < d.nwaits; i++) {
         FenceSlot *fs = find_fence(d.wait_fences[i]);
-        if (fs && fs->state && !__atomic_load_n(&fs->state->completed, __ATOMIC_ACQUIRE)) {
+        if (fs && fence_pending(fs)) {
             [cb encodeWaitForEvent:g_events[fs->qidx] value:d.wait_fences[i]];
         }
     }
@@ -217,46 +227,43 @@ static void handle_dispatch(const char *args) {
     SLIME_GPU_FIND_FREE(g_fences, SLIME_GPU_MAX_FENCES, active, fslot);
     if (fslot < 0) {
         for (int i = 0; i < SLIME_GPU_MAX_FENCES; i++) {
-            if (g_fences[i].state && __atomic_load_n(&g_fences[i].state->completed, __ATOMIC_ACQUIRE)) {
-                fslot = i; g_fences[i].cb = nil; g_fences[i].state = nil; break;
+            if (!fence_pending(&g_fences[i])) {
+                fslot = i;
+                break;
             }
         }
     }
     if (fslot < 0) { slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "fence table full"); return; }
 
     uint64_t fence = g_next_fence++;
-    SlimeFenceState *st = [[SlimeFenceState alloc] init];
-    g_fences[fslot] = (FenceSlot){1, d.qidx, fence, st, cb};
+    FenceSlot *fs = &g_fences[fslot];
+    *fs = (FenceSlot){ .active = 1, .qidx = d.qidx, .fence_id = fence, .cb = cb };
     [cb encodeSignalEvent:g_events[d.qidx] value:fence];
+    [cb commit];
     if (d.async_mode) {
-        // Capture heap-allocated `st` so slot reuse or RECOVER can never race the callback.
-        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            if (done.status == MTLCommandBufferStatusError) {
-                const char *msg = done.error ? done.error.localizedDescription.UTF8String : "Metal execution error";
-                strncpy(st->error, msg, sizeof(st->error) - 1);
-                __atomic_store_n(&st->faulted, 1, __ATOMIC_RELEASE);
-            }
-            uint64_t ns = mtl_gpu_ns(done);
-            if (ns) st->gpu_ns = ns;
-            __atomic_store_n(&st->completed, 1, __ATOMIC_RELEASE);
-        }];
-        [cb commit];
         printf("OK {\"fence\":%" PRIu64 "}\n", fence);
-    } else {
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status == MTLCommandBufferStatusError) {
-            const char *emsg = cb.error ? cb.error.localizedDescription.UTF8String : "Metal queue error";
-            g_fences[fslot].active = 0; g_fences[fslot].cb = nil; g_fences[fslot].state = nil;
-            slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, emsg);
-            return;
-        }
-        st->gpu_ns = mtl_gpu_ns(cb);
-        __atomic_store_n(&st->completed, 1, __ATOMIC_RELEASE);
-        g_fences[fslot].cb = nil;
-        printf("OK {\"fence\":%" PRIu64 ",\"gpu_ns\":%" PRIu64 "}\n", fence, st->gpu_ns);
+        fflush(stdout);
+    } else if (!reply_fence(fs, false)) {
+        *fs = (FenceSlot){0};
     }
-    fflush(stdout);
+}
+
+static NSString *read_text(uint32_t length) {
+    char *bytes = slime_gpu_read_cstr(length);
+    if (!bytes) return nil;
+    return [[NSString alloc] initWithBytesNoCopy:bytes length:length encoding:NSUTF8StringEncoding freeWhenDone:YES];
+}
+
+static id<MTLLibrary> read_library(uint32_t length, bool valid_entries) {
+    NSString *source = read_text(length);
+    if (!source || !valid_entries) {
+        slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "short or invalid UTF-8 shader payload");
+        return nil;
+    }
+    NSError *err = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:nil error:&err];
+    if (!lib) slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, err.localizedDescription.UTF8String ?: "MSL compile failed");
+    return lib;
 }
 
 static void handle_compile(const char *line) {
@@ -264,49 +271,33 @@ static void handle_compile(const char *line) {
     if (sscanf(line, "%*s %u %u %u %u %u %u", &pid, &tx, &ty, &tz, &elen, &slen) != 6) {
         slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "bad COMPILE syntax"); return;
     }
-    char *entry = slime_gpu_read_cstr(elen);
-    char *src = slime_gpu_read_cstr(slen);
-    if (!entry || !src) {
-        free(entry); free(src); slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "short payload in COMPILE"); return;
-    }
-    NSString *ns_src = [[NSString alloc] initWithBytes:src length:slen encoding:NSUTF8StringEncoding];
-    NSString *ns_entry = [[NSString alloc] initWithBytes:entry length:elen encoding:NSUTF8StringEncoding];
-    free(src);
+    NSString *entry = read_text(elen);
+    id<MTLLibrary> lib = read_library(slen, entry != nil);
+    if (!lib) return;
+    id<MTLFunction> fn = [lib newFunctionWithName:entry];
+    if (!fn) { slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "MSL entry function not found"); return; }
     NSError *err = nil;
-    id<MTLLibrary> lib = [g_dev newLibraryWithSource:ns_src options:nil error:&err];
-    if (!lib) {
-        free(entry);
-        slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, err ? err.localizedDescription.UTF8String : "MSL compile failed");
-        return;
-    }
-    id<MTLFunction> fn = [lib newFunctionWithName:ns_entry];
-    if (!fn) { free(entry); slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "MSL entry function not found"); return; }
     MTLComputePipelineReflection *refl = nil;
     id<MTLComputePipelineState> pso = [g_dev newComputePipelineStateWithFunction:fn options:MTLPipelineOptionBindingInfo reflection:&refl error:&err];
     if (!pso) {
-        free(entry);
         slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, err ? err.localizedDescription.UTF8String : "PSO creation failed");
         return;
     }
     int slot;
     SLIME_GPU_FIND_FREE(g_pipes, SLIME_GPU_MAX_PIPELINES, alive, slot);
-    if (slot < 0) { free(entry); slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "pipeline table full"); return; }
+    if (slot < 0) { slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "pipeline table full"); return; }
     g_pipes[slot] = (PipeSlot){ .alive = 1, .id = pid, .tx = tx, .ty = ty, .tz = tz, .pso = pso };
-    if (refl) {
-        for (id<MTLBinding> b in refl.bindings) {
-            if (b.type != MTLBindingTypeThreadgroupMemory || g_pipes[slot].tg_count >= 16) continue;
-            id<MTLThreadgroupBinding> tb = (id<MTLThreadgroupBinding>)b;
-            NSUInteger align = tb.threadgroupMemoryAlignment > 0 ? tb.threadgroupMemoryAlignment : 16;
-            NSUInteger sz = tb.threadgroupMemoryDataSize > 0 ? tb.threadgroupMemoryDataSize : 16;
-            sz = ((sz + align - 1) / align) * align;
-            if (sz < 16) sz = 16;
-            uint32_t idx = g_pipes[slot].tg_count++;
-            g_pipes[slot].tg_indices[idx] = (uint32_t)tb.index;
-            g_pipes[slot].tg_sizes[idx] = sz;
-        }
+    for (id<MTLBinding> b in refl.bindings) {
+        if (b.type != MTLBindingTypeThreadgroupMemory || g_pipes[slot].tg_count >= 16) continue;
+        id<MTLThreadgroupBinding> tb = (id<MTLThreadgroupBinding>)b;
+        NSUInteger align = tb.threadgroupMemoryAlignment > 0 ? tb.threadgroupMemoryAlignment : 16;
+        NSUInteger sz = tb.threadgroupMemoryDataSize > 0 ? tb.threadgroupMemoryDataSize : 16;
+        sz = ((sz + align - 1) / align) * align;
+        if (sz < 16) sz = 16;
+        uint32_t idx = g_pipes[slot].tg_count++;
+        g_pipes[slot].tg_indices[idx] = (uint32_t)tb.index;
+        g_pipes[slot].tg_sizes[idx] = sz;
     }
-    strncpy(g_pipes[slot].entry, entry, sizeof(g_pipes[slot].entry) - 1);
-    free(entry);
     printf("OK {\"pipeline_id\":%u,\"max_threads\":%lu}\n", pid, (unsigned long)pso.maxTotalThreadsPerThreadgroup);
     fflush(stdout);
 }
@@ -333,29 +324,19 @@ static void handle_render_quad(const char *line) {
     if (sscanf(line, "%*s %u %u %u %u %u", &w, &h, &vlen, &flen, &slen) != 5 || w == 0 || h == 0) {
         slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "bad RENDER_QUAD syntax"); return;
     }
-    char *vs = slime_gpu_read_cstr(vlen);
-    char *fs = slime_gpu_read_cstr(flen);
-    char *src = slime_gpu_read_cstr(slen);
-    if (!vs || !fs || !src) {
-        free(vs); free(fs); free(src); slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "short payload in RENDER_QUAD"); return;
-    }
-    NSError *err = nil;
-    id<MTLLibrary> lib = [g_dev newLibraryWithSource:[[NSString alloc] initWithBytes:src length:slen encoding:NSUTF8StringEncoding] options:nil error:&err];
-    free(src);
-    if (!lib) {
-        free(vs); free(fs);
-        slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, err ? err.localizedDescription.UTF8String : "MSL render compile failed");
-        return;
-    }
-    id<MTLFunction> vfn = [lib newFunctionWithName:[[NSString alloc] initWithBytes:vs length:vlen encoding:NSUTF8StringEncoding]];
-    id<MTLFunction> ffn = [lib newFunctionWithName:[[NSString alloc] initWithBytes:fs length:flen encoding:NSUTF8StringEncoding]];
-    free(vs); free(fs);
+    NSString *vs = read_text(vlen);
+    NSString *fs = read_text(flen);
+    id<MTLLibrary> lib = read_library(slen, vs && fs);
+    if (!lib) return;
+    id<MTLFunction> vfn = [lib newFunctionWithName:vs];
+    id<MTLFunction> ffn = [lib newFunctionWithName:fs];
     if (!vfn || !ffn) { slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "render entry point not found"); return; }
 
     MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
     rpd.vertexFunction = vfn;
     rpd.fragmentFunction = ffn;
     rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    NSError *err = nil;
     id<MTLRenderPipelineState> rps = [g_dev newRenderPipelineStateWithDescriptor:rpd error:&err];
     if (!rps) { slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, err ? err.localizedDescription.UTF8String : "render PSO failed"); return; }
 
@@ -386,7 +367,7 @@ int main(void) {
 
         char line[SLIME_GPU_CMD_LINE_CAP], cmd[64];
         int rc;
-        while ((rc = slime_gpu_read_cmd(line, sizeof(line), cmd)) != 0) {
+        while ((rc = slime_gpu_read_cmd(line, sizeof(line), cmd)) != 0) @autoreleasepool {
             if (rc < 0) continue;
             if (strcmp(cmd, "QUIT") == 0) { reset_resources(); puts("OK bye"); fflush(stdout); return 0; }
             if (strcmp(cmd, "PROBE") == 0) { handle_probe(); continue; }
@@ -483,9 +464,7 @@ int main(void) {
                 uint32_t id = 0; sscanf(line, "%*s %u", &id);
                 TexSlot *t = find_tex(id);
                 if (!t) { slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "unknown texture id"); continue; }
-                @autoreleasepool {
-                    reply_texture([g_queues[0] commandBuffer], t->tex);
-                }
+                reply_texture([g_queues[0] commandBuffer], t->tex);
                 continue;
             }
             if (strcmp(cmd, "COMPILE") == 0) { handle_compile(line); continue; }
@@ -493,37 +472,12 @@ int main(void) {
             if (strcmp(cmd, "POLL") == 0 || strcmp(cmd, "WAIT") == 0) {
                 uint64_t f = 0; sscanf(line, "%*s %" SCNu64, &f);
                 FenceSlot *fs = find_fence(f);
-                if (!fs || !fs->state) { slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "unknown fence"); continue; }
-                if (cmd[0] == 'P') {
-                    if (!__atomic_load_n(&fs->state->completed, __ATOMIC_ACQUIRE)) puts("OK {\"done\":false}");
-                    else if (__atomic_load_n(&fs->state->faulted, __ATOMIC_ACQUIRE)) {
-                        slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, fs->state->error[0] ? fs->state->error : "Metal fault"); continue;
-                    } else printf("OK {\"done\":true,\"gpu_ns\":%" PRIu64 "}\n", fs->state->gpu_ns);
-                } else {
-                    id<MTLCommandBuffer> cb = fs->cb;
-                    if (cb) [cb waitUntilCompleted];
-                    if ((cb && cb.status == MTLCommandBufferStatusError) ||
-                        __atomic_load_n(&fs->state->faulted, __ATOMIC_ACQUIRE)) {
-                        const char *emsg = fs->state->error[0] ? fs->state->error
-                            : (cb && cb.error ? cb.error.localizedDescription.UTF8String : "Metal fault");
-                        fs->cb = nil;
-                        slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, emsg); continue;
-                    }
-                    if (cb) {
-                        uint64_t ns = mtl_gpu_ns(cb);
-                        if (ns) fs->state->gpu_ns = ns;
-                        fs->cb = nil;
-                    }
-                    __atomic_store_n(&fs->state->completed, 1, __ATOMIC_RELEASE);
-                    printf("OK {\"fence\":%" PRIu64 ",\"gpu_ns\":%" PRIu64 "}\n", f, fs->state->gpu_ns);
-                }
-                fflush(stdout);
+                if (fs) reply_fence(fs, cmd[0] == 'P');
+                else slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "unknown fence");
                 continue;
             }
             if (strcmp(cmd, "RENDER_QUAD") == 0) {
-                @autoreleasepool {
-                    handle_render_quad(line);
-                }
+                handle_render_quad(line);
                 continue;
             }
             slime_gpu_reply_err(SLIME_GPU_ERR_UNSUPPORTED, "unknown runtime command");
