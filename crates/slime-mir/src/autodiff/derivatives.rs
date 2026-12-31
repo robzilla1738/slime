@@ -2,7 +2,7 @@
 //! for every differentiable MIR `BinOp`, `UnOp`, `CastKind`, and math `MirIntrinsic`.
 
 use crate::ir::{
-    AggregateKind, BinOp, CastKind, ConstValue, Function, MirIntrinsic, Operand, Place, Rvalue,
+    AggregateKind, BinOp, CastKind, ConstValue, Function, MirIntrinsic, Operand, Place, Projection, Rvalue,
     Statement, Terminator, UnOp,
 };
 use crate::span::Span;
@@ -163,6 +163,17 @@ fn is_neg_zero(ctx: &mut EmitCtx<'_>, x: Operand, ty: &Type) -> LocalId {
             let bits = ctx.cast(CastKind::F64ToBits, Type::U64, x);
             ctx.binop(BinOp::Eq, Type::Bool, Operand::copy_local(bits), Operand::Const(ConstValue::U64(0x8000_0000_0000_0000)))
         }
+    }
+}
+
+/// A nonzero numeric literal rules out opposite signed-zero ties and
+/// double NaN. The active value wins an ordered comparison, including
+/// equality only on the left. A dynamic NaN always loses to the literal.
+fn ordered_nonzero_literal(value: &Operand) -> bool {
+    match value {
+        Operand::Const(ConstValue::F32(c)) => *c != 0.0 && !c.is_nan(),
+        Operand::Const(ConstValue::F64(c)) => *c != 0.0 && !c.is_nan(),
+        _ => false,
     }
 }
 
@@ -513,6 +524,66 @@ pub fn emit_forward_binop(
     Some(Operand::copy_local(res))
 }
 
+// Only a completed read of the same element in this block proves its
+// index safe. Stop at any move, indirect write or change of either local.
+// A second checked load can then stay on the nonzero tangent branch.
+fn checked_result_field(ctx: &EmitCtx<'_>, value: &Operand) -> bool {
+    let Operand::Copy(p) = value else { return false };
+    let ty = &ctx.func.locals[p.local.index()].ty;
+    let [Projection::Index(index), Projection::Field(_)] = p.projections.as_slice() else {
+        return matches!(p.projections.as_slice(), [Projection::Field(_)])
+            && matches!(ty, Type::Struct(_));
+    };
+    if !matches!(ty, Type::Array(elem, _) if matches!(elem.as_ref(), Type::Struct(_))) {
+        return false;
+    }
+    let pure = |op: &Operand| matches!(op, Operand::Copy(_) | Operand::Const(_));
+    for stmt in ctx.func.blocks[ctx.cur_bb.index()].stmts.iter().rev() {
+        let Statement::Assign { place, rvalue, .. } = stmt else { return false };
+        if !place.is_plain_local() || place.local == *index || place.local == p.local {
+            return false;
+        }
+        match rvalue {
+            Rvalue::BinaryOp { lhs, rhs, .. } if pure(lhs) && pure(rhs) => {
+                if lhs == value || rhs == value {
+                    return true;
+                }
+            }
+            Rvalue::Use(op) | Rvalue::UnaryOp { operand: op, .. } if pure(op) => {
+                if op == value {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn sqrt_derivative(ctx: &mut EmitCtx<'_>, ty: &Type, seed: Operand, result: Operand) -> LocalId {
+    let d = ctx.ensure_local(seed, ty);
+    let y = if checked_result_field(ctx, &result) {
+        result
+    } else {
+        Operand::copy_local(ctx.ensure_local(result, ty))
+    };
+    let zero = ctx.binop(BinOp::Eq, Type::Bool, Operand::copy_local(d), fzero(ty));
+    let dst = ctx.func.add_local("__ad_sel", ty.clone(), true, ctx.span);
+    ctx.branch_if(
+        Operand::copy_local(zero),
+        |c| c.assign(Place::local(dst), Rvalue::Use(fzero(ty))),
+        |c| {
+            let two_y = c.binop(BinOp::FMul, ty.clone(), fconst(ty, 2.0), y);
+            c.assign(Place::local(dst), Rvalue::BinaryOp {
+                op: BinOp::FDiv,
+                lhs: Operand::copy_local(d),
+                rhs: Operand::copy_local(two_y),
+            });
+        },
+    );
+    dst
+}
+
 /// Emits the forward-mode tangent for `UnOp(x) = primal_out`.
 pub fn emit_forward_unop(
     ctx: &mut EmitCtx<'_>,
@@ -552,20 +623,7 @@ pub fn emit_forward_unop(
             let sec2 = ctx.binop(BinOp::FAdd, out_ty.clone(), fconst(out_ty, 1.0), Operand::copy_local(y2));
             ctx.binop(BinOp::FMul, out_ty.clone(), Operand::copy_local(sec2), d)
         }
-        UnOp::FSqrt => {
-            let dl = ctx.ensure_local(d, out_ty);
-            let yl = ctx.ensure_local(primal_out, out_ty);
-            let d_zero = ctx.binop(BinOp::Eq, Type::Bool, Operand::copy_local(dl), fzero(out_ty));
-            ctx.select_val(
-                Operand::copy_local(d_zero),
-                out_ty.clone(),
-                |_| fzero(out_ty),
-                |c| {
-                    let two_y = c.binop(BinOp::FMul, out_ty.clone(), fconst(out_ty, 2.0), Operand::copy_local(yl));
-                    Operand::copy_local(c.binop(BinOp::FDiv, out_ty.clone(), Operand::copy_local(dl), Operand::copy_local(two_y)))
-                },
-            )
-        }
+        UnOp::FSqrt => sqrt_derivative(ctx, out_ty, d, primal_out),
         UnOp::FAbs => {
             let xl = ctx.ensure_local(x, out_ty);
             let dl = ctx.ensure_local(d, out_ty);
@@ -728,6 +786,28 @@ pub fn emit_reverse_binop(
             (da, db)
         }
         BinOp::FMin | BinOp::FMax => {
+            let selector = match (want_lhs, want_rhs) {
+                (true, false) if ordered_nonzero_literal(&rhs) => {
+                    Some(if op == BinOp::FMax { BinOp::Ge } else { BinOp::Le })
+                }
+                (false, true) if ordered_nonzero_literal(&lhs) => {
+                    Some(if op == BinOp::FMax { BinOp::Lt } else { BinOp::Gt })
+                }
+                _ => None,
+            };
+            if let Some(compare) = selector {
+                let selected = ctx.binop(compare, Type::Bool, lhs, rhs);
+                let partial = ctx.select_val(
+                    Operand::copy_local(selected),
+                    out_ty.clone(),
+                    |_| Operand::copy_local(gl),
+                    |_| fzero(out_ty),
+                );
+                return (
+                    want_lhs.then(|| Operand::copy_local(partial)),
+                    want_rhs.then(|| Operand::copy_local(partial)),
+                );
+            }
             let (pick_b, both_nan) = extrema_selector(ctx, lhs, rhs, out_ty, op == BinOp::FMax);
             let da = want_lhs.then(|| {
                 let r = ctx.select_val(

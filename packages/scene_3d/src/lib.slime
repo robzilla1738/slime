@@ -1,0 +1,120 @@
+//! Fixed-step motion in integer millimetres. The host owns storage, never
+//! advances a counter or infers simulation identity from a draw index.
+pub struct Entity {
+    pub offset: i32,
+    pub velocity: i32,
+    pub clock: u32,
+    pub contacts: u32,
+}
+
+@no_alloc @export("advance")
+pub fn advance(mut body: Entity, axis: i32, left: i32, right: i32) {
+    let mut speed = body.velocity
+    if axis == 0 { speed = speed * 7 / 8 }
+    else { speed += axis * 6 }
+    if speed > 42 { speed = 42 }
+    if speed < -42 { speed = -42 }
+    let mut next = body.offset + speed
+    if next < left || next > right {
+        next = if next < left { left } else { right }
+        speed = 0
+        if body.contacts < 4294967295u32 { body.contacts += 1u32 }
+    }
+    body.offset = next
+    body.velocity = speed
+    body.clock = if body.clock == 4294967295u32 { 0u32 } else { body.clock + 1u32 }
+}
+
+@no_alloc @export("frame")
+pub fn frame(body: Entity, period: u32, count: u32) -> u32 {
+    (body.clock / period) % count
+}
+
+@copy
+struct Camera {
+    view: mat4,
+    sun_view: mat4,
+    sun: vec4,
+    lamp: vec4,
+}
+
+@copy
+struct Surface {
+    @builtin(position) clip: vec4,
+    @location(0) world: vec3,
+    @location(1) normal: vec3,
+    @location(2) coat: vec4,
+}
+
+@copy
+struct Pixel { @builtin(position) clip: vec4, @location(0) uv: vec2 }
+
+// RGB albedo + emissive fraction. Both exports use this same material.
+@within(4)
+fn finish(coat: vec4, light: f32) -> vec3 {
+    let reflected = coat.xyz * (vec3(0.29, 0.35, 0.45) + vec3(0.89, 0.8, 0.63) * light)
+    reflected * (1.0 - coat.w) + coat.xyz * coat.w
+}
+
+@within(4) @export("channel")
+pub fn channel(r: f32, g: f32, b: f32, emit: f32, light: f32, index: u32) -> f32 {
+    let c = finish(vec4(r, g, b, emit), light)
+    if index == 0u32 { c.x } else if index == 1u32 { c.y } else { c.z }
+}
+
+@gpu(vertex)
+@within(4)
+pub fn shadow(@location(0) p: vec3, @location(2) t: vec3, @location(3) s: vec3,
+    @binding(0, 0) @uniform camera: Camera) -> @builtin(position) vec4 {
+    camera.sun_view * vec4(p * s + t, 1.0)
+}
+
+@gpu(vertex)
+@within(4)
+pub fn geometry(@location(0) p: vec3, @location(1) n: vec3,
+    @location(2) t: vec3, @location(3) s: vec3, @location(4) coat: vec4,
+    @binding(0, 0) @uniform camera: Camera) -> Surface {
+    let w = p * s + t
+    Surface { clip: camera.view * vec4(w, 1.0), world: w, normal: (n / s).normalize(), coat: coat }
+}
+
+@gpu(fragment)
+@within(4)
+pub fn lit(i: Surface, @binding(0, 0) @uniform camera: Camera,
+    @binding(1, 0) sun_depth: depth_texture2d,
+    @binding(2, 0) sun_sampler: comparison_sampler) -> @location(0) vec4 {
+    let n = i.normal.normalize()
+    let q = camera.sun_view * vec4(i.world + n * 0.012, 1.0)
+    let uv = vec2(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5)
+    let visibility = sun_depth.compare(sun_sampler, uv, q.z - 0.0003)
+    let delta = camera.lamp.xyz - i.world
+    let distance2 = dot(delta, delta) + 0.01
+    let local = max(dot(delta, n), 0.0) / sqrt(distance2) * camera.lamp.w / (1.0 + distance2)
+    let light = visibility * max(dot(n, camera.sun.xyz), 0.0) * camera.sun.w + local
+    vec4(finish(i.coat, light), 1.0)
+}
+
+@gpu(vertex)
+@within(4)
+pub fn screen(@builtin(vertex_index) i: u32) -> Pixel {
+    let x = if i == 1u32 { 3.0 } else { -1.0 }
+    let y = if i == 2u32 { -3.0 } else { 1.0 }
+    Pixel { clip: vec4(x, y, 0.0, 1.0), uv: vec2(x * 0.5 + 0.5, 0.5 - y * 0.5) }
+}
+
+@gpu(fragment)
+@within(4)
+pub fn grade(i: Pixel, @binding(1, 0) image: texture2d<f32>,
+    @binding(2, 0) edge: sampler) -> @location(0) vec4 {
+    let c = image.sample_level(edge, i.uv, 0.0).xyz
+    let p = i.uv - vec2(0.5, 0.5)
+    let film = c * 1.18 / (vec3(1.0, 1.0, 1.0) + c * 0.4)
+    vec4(sqrt(film) * (1.0 - dot(p, p) * 0.28), 1.0)
+}
+
+// Probe uses interpolation-free instance data and the same shading function.
+@gpu(fragment)
+@within(4)
+pub fn sample_coat(i: Surface) -> @location(0) vec4 {
+    vec4(finish(i.coat, i.world.z), 1.0)
+}

@@ -9,7 +9,7 @@ use crate::ir::{
 use crate::span::Span;
 use crate::types::{BlockId, LocalId, Type};
 
-use super::super::budget::storage_bytes;
+use super::super::budget::{storage_bytes, tape_bytes};
 use super::super::cfg::{record_stmt_defs, record_term_defs, CfgInfo};
 use super::super::derivatives::EmitCtx;
 use super::super::effects::DiffPlan;
@@ -24,8 +24,9 @@ use super::borrow::{
     project_borrow_place, reachable_rpo, resolve_src_adj, snapshot_borrow_env, step_slot_binding,
     BorrowAdj, ImmFlush, ShadowBind, ShadowEntry,
 };
+use super::counted::CountedTape;
 use super::emit::{
-    copy_saved_operand, emit_pack_return, emit_rev_intrinsic_call, emit_reverse_stmt,
+    copy_saved_operand, emit_pack_return, emit_rev_intrinsic_call, emit_reverse_stmt, emit_zero_struct,
     map_operand, map_place, remap_stmt_basic,
 };
 use super::{
@@ -270,6 +271,7 @@ pub(super) fn build_general_reverse(
     let mut block_tape: BTreeMap<BlockId, BlockTape> = BTreeMap::new();
     let mut tapes_to_drop: Vec<LocalId> = Vec::new();
     let mut tape_bytes_est = 0usize;
+    let mut counted = None;
 
     for (&bid, bmap) in &needs {
         if has_loops && cfg.in_loop.contains(&bid) {
@@ -278,20 +280,27 @@ pub(super) fn build_general_reverse(
             for need in bmap.values() {
                 for (slot_id, ty, _) in &need.slots {
                     slot_to_field.insert(*slot_id, field_tys.len() as u32);
-                    tape_bytes_est += storage_bytes(module, ty);
                     field_tys.push(ty.clone());
                 }
             }
             let sid = add_frame_struct(module, format!("__ad_fr_{}_{}_{}", orig.id.0, bid.0, module.structs.len()), &field_tys, span);
-            let etid = add_columns_type(module, &format!("__ad_tp_{}_{}_{}", orig.id.0, bid.0, module.table_types.len()), Type::Struct(sid));
-            let tape_l = out.add_local(format!("__ad_tape_{}", bid.0), Type::Columns(etid), true, span);
-            tapes_to_drop.push(tape_l);
+            let tape_l = if let Some(plan) = CountedTape::plan(module, work, cfg, bid, sid, &mut out) {
+                counted = Some(plan);
+                let ty = Type::Array(Box::new(Type::Struct(sid)), plan.len);
+                tape_bytes_est += storage_bytes(module, &ty);
+                out.add_local(format!("__ad_tape_{}", bid.0), ty, true, span)
+            } else {
+                tape_bytes_est += storage_bytes(module, &Type::Struct(sid));
+                let etid = add_columns_type(module, &format!("__ad_tp_{}_{}_{}", orig.id.0, bid.0, module.table_types.len()), Type::Struct(sid));
+                let tape = out.add_local(format!("__ad_tape_{}", bid.0), Type::Columns(etid), true, span);
+                tapes_to_drop.push(tape);
+                tape
+            };
             block_tape.insert(bid, (tape_l, sid, slot_to_field, field_tys));
         } else {
             for need in bmap.values() {
                 for (slot_id, ty, _) in &need.slots {
                     let lid = out.add_local(format!("__ad_sv_{slot_id}"), ty.clone(), true, span);
-                    tape_bytes_est += storage_bytes(module, ty);
                     scalar_saved.insert(*slot_id, lid);
                 }
             }
@@ -319,7 +328,7 @@ pub(super) fn build_general_reverse(
         } else {
             rpred_cnt >= 2
         };
-        if needs_tag {
+        if needs_tag && !counted.is_some_and(|c| c.header == bb.id) {
             multi_pred_blocks.insert(bb.id);
             if !has_loops {
                 let pl = out.add_local(format!("__ad_pred_{}", bb.id.0), Type::U32, true, span);
@@ -333,6 +342,11 @@ pub(super) fn build_general_reverse(
         tapes_to_drop.push(pt);
         pred_tape = Some(pt);
     }
+
+    let retained = scalar_saved.values().chain(pred_local.values()).chain(shadow_capture_locals.iter());
+    let fixed = tape_bytes(module, orig, retained.map(|id| &out.locals[id.index()].ty))?;
+    options.memory_budget.reserve(fixed, &orig.name, span)?;
+    tape_bytes_est = tape_bytes_est.saturating_add(fixed);
 
     // Compute per-block reverse analysis (block-local adjoints + def/use counts).
     let rev_info = analyze_rev_block_info(work, cfg, ret_local, active_locals, &adj_local);
@@ -359,8 +373,16 @@ pub(super) fn build_general_reverse(
     // Entry init block: allocate any Columns tapes, initialize scalar saved locals, and zero value adjoints.
     let init_bb = out.add_block();
     out.entry_block = init_bb;
-    for (&_bid, &(tape_l, _, _, _)) in &block_tape {
-        if let Type::Columns(etid) = out.locals[tape_l.index()].ty {
+    for (&bid, &(tape_l, sid, _, _)) in &block_tape {
+        if let Some(plan) = counted.filter(|c| c.body == bid) {
+            let zero = emit_zero_struct(module, &mut out, init_bb, sid, span);
+            let mut ctx = EmitCtx::new(&mut out, init_bb, span);
+            ctx.assign(Place::local(tape_l), Rvalue::Aggregate {
+                kind: AggregateKind::Array(Type::Struct(sid)),
+                operands: vec![zero; plan.len as usize],
+            });
+            ctx.assign(Place::local(plan.cursor), Rvalue::Use(Operand::Const(ConstValue::U32(plan.len))));
+        } else if let Type::Columns(etid) = out.locals[tape_l.index()].ty {
             out.blocks[init_bb.index()].push(Statement::Assign {
                 place: Place::local(tape_l),
                 rvalue: Rvalue::ColumnsNew { elem_type: etid, capacity: Operand::Const(ConstValue::U32(16)) },
@@ -448,14 +470,14 @@ pub(super) fn build_general_reverse(
             *slot = (*slot).max(si);
         }
     }
-    let def_bb_of: BTreeMap<LocalId, BlockId> = shadow_binds.iter().map(|sb| (sb.aid, sb.def_bb)).collect();
+    let def_site_of: BTreeMap<LocalId, (BlockId, usize)> = shadow_binds.iter().map(|sb| (sb.aid, (sb.def_bb, sb.def_si))).collect();
     let mut force_fwd: BTreeSet<LocalId> = BTreeSet::new();
     let is_local_shadow = |aid: LocalId, blocks: &BTreeMap<LocalId, BTreeSet<BlockId>>, fwd: &BTreeSet<LocalId>| {
-        !has_loops
-            && !fwd.contains(&aid)
-            && def_bb_of
-                .get(&aid)
-                .is_some_and(|db| blocks.get(&aid).is_some_and(|bs| bs.len() == 1 && bs.contains(db)))
+        !fwd.contains(&aid)
+            && def_site_of.get(&aid).is_some_and(|&(db, dsi)| {
+                !(has_loops && cfg.in_loop.contains(&db) && shadow_captures.contains_key(&(db, dsi)))
+                    && blocks.get(&aid).is_some_and(|bs| bs.len() == 1 && bs.contains(&db))
+            })
     };
     let mut changed = true;
     while changed {
@@ -533,13 +555,19 @@ pub(super) fn build_general_reverse(
         let b_needs = needs.get(&bb.id);
         let b_tape = block_tape.get(&bb.id);
         let mut frame_ops: BTreeMap<usize, Operand> = BTreeMap::new();
+        // Once the last needed value exists, pack the frame before any
+        // later writes or the final induction step. The proven induction
+        // value itself is the forward index. No second counter is needed.
+        let indexed = counted.filter(|c| c.body == bb.id);
+        let pack_end = indexed.and_then(|_| b_needs?.last_key_value().map(|(&si, _)| si + 1))
+            .unwrap_or(bb.stmts.len());
         let mut written_after_cache: BTreeMap<(usize, LocalId), bool> = BTreeMap::new();
         let mut check_written_after = |si: usize, l: LocalId| -> bool {
             *written_after_cache.entry((si, l)).or_insert_with(|| {
                 if indirectly_mutated.contains(&l) {
                     return true;
                 }
-                let in_stmts = bb.stmts.iter().skip(si).any(|s| {
+                let in_stmts = bb.stmts.iter().take(pack_end).skip(si).any(|s| {
                     let mut defs = BTreeSet::new();
                     record_stmt_defs(s, &mut defs);
                     defs.contains(&l)
@@ -621,6 +649,11 @@ pub(super) fn build_general_reverse(
                     }
                 }
             }
+            if let Some(plan) = indexed.filter(|_| si + 1 == pack_end) {
+                let tape = b_tape.expect("counted loop has a frame");
+                let dst = Place::local(tape.0).index(map_local(plan.induction));
+                ctx.assign(dst, pack_frame(tape, &frame_ops));
+            }
             cur_bb = ctx.cur_bb;
         }
 
@@ -679,22 +712,13 @@ pub(super) fn build_general_reverse(
             cur_bb = ctx.cur_bb;
         }
 
-        // Flush bundled frame once per block right before leaving block.
-        if let Some(&(tape_l, sid, ref slot_to_field, ref field_tys)) = b_tape {
+        // Growable tapes can also have captures at the terminator.
+        if let Some(tape) = b_tape.filter(|_| indexed.is_none()) {
             let mut ctx = EmitCtx::new(&mut out, cur_bb, bb.terminator.span());
-            let mut ops = vec![Operand::Const(ConstValue::Unit); field_tys.len()];
-            for (&slot_id, &fidx) in slot_to_field {
-                if let Some(op) = frame_ops.get(&slot_id) {
-                    ops[fidx as usize] = op.clone();
-                }
-            }
-            let frame_v = ctx.assign_new(
-                "__ad_frv",
-                Type::Struct(sid),
-                Rvalue::Aggregate { kind: AggregateKind::Struct(sid), operands: ops },
-            );
+            let frame = pack_frame(tape, &frame_ops);
+            let frame_v = ctx.assign_new("__ad_frv", Type::Struct(tape.1), frame);
             ctx.push(Statement::ColumnsPush {
-                columns: Place::local(tape_l),
+                columns: Place::local(tape.0),
                 value: Operand::copy_local(frame_v),
                 span: bb.terminator.span(),
             });
@@ -775,11 +799,15 @@ pub(super) fn build_general_reverse(
         if let Some(&(tape_l, sid, ref slot_to_field, _)) = block_tape.get(&bb.id) {
             let mut ctx = EmitCtx::new(&mut out, cur_bb, bb.terminator.span());
             let fl = ctx.func.add_local("__ad_pop", Type::Struct(sid), true, bb.terminator.span());
-            ctx.push(Statement::ColumnsPop {
-                columns: Place::local(tape_l),
-                dst: Some(Place::local(fl)),
-                span: bb.terminator.span(),
-            });
+            if let Some(plan) = counted.filter(|c| c.body == bb.id) {
+                plan.pop(&mut ctx, tape_l, fl);
+            } else {
+                ctx.push(Statement::ColumnsPop {
+                    columns: Place::local(tape_l),
+                    dst: Some(Place::local(fl)),
+                    span: bb.terminator.span(),
+                });
+            }
             frame_local = Some((fl, slot_to_field));
             cur_bb = ctx.cur_bb;
         }
@@ -882,7 +910,16 @@ pub(super) fn build_general_reverse(
             .copied()
             .filter(|p| cfg.reachable[p.index()])
             .collect();
-        if bb.id == work.entry_block && !entry_has_loop_back {
+        if let Some(plan) = counted.filter(|c| c.header == bb.id) {
+            // The only incoming edges are entry and the unconditional latch.
+            // Each unconsumed frame corresponds to exactly one latch edge.
+            out.blocks[cur_bb.index()].set_term(Terminator::SwitchInt {
+                discr: Operand::copy_local(plan.cursor),
+                targets: vec![(0, rev_blocks[work.entry_block.index()])],
+                otherwise: rev_blocks[plan.body.index()],
+                span,
+            });
+        } else if bb.id == work.entry_block && !entry_has_loop_back {
             out.blocks[cur_bb.index()].set_term(Terminator::Goto(epilogue_bb));
         } else if bb.id == work.entry_block {
             let prev_id = out.add_local("__ad_pp_e", Type::U32, true, span);
@@ -939,6 +976,7 @@ pub(super) fn build_general_reverse(
 
     // Epilogue: drop all Columns tapes and return `(ret_val, grads)`.
     let mut ctx = EmitCtx::new(&mut out, epilogue_bb, span);
+    let tape_is_stack_only = tapes_to_drop.is_empty();
     for tape_l in tapes_to_drop {
         ctx.push(Statement::Drop { place: Place::local(tape_l), span });
     }
@@ -949,6 +987,16 @@ pub(super) fn build_general_reverse(
         span,
     });
 
+    if !has_loops && options.memory_budget == super::MemoryBudget::Unlimited {
+        if let Some(compact) = super::scalar::compact(module, &out) {
+            // Compaction emits only SSA computations and the result tuple.
+            // The saved primal values still feed their adjoints, but they
+            // no longer have separate snapshot slots. Keep stored_values
+            // as the logical count and charge only dedicated tape storage.
+            out = compact;
+            tape_bytes_est = 0;
+        }
+    }
     let func_id = module.add_function(out);
     Ok(AutodiffReport {
         func_id,
@@ -966,7 +1014,18 @@ pub(super) fn build_general_reverse(
             recomputed_locals: 0,
             stored_values,
             active_params: plan.active_params.clone(),
-            tape_is_stack_only: !has_loops,
+            tape_is_stack_only,
         },
     })
+}
+
+fn pack_frame(tape: &BlockTape, values: &BTreeMap<usize, Operand>) -> Rvalue {
+    let (_, sid, slot_to_field, field_tys) = tape;
+    let mut operands = vec![Operand::Const(ConstValue::Unit); field_tys.len()];
+    for (&slot, &field) in slot_to_field {
+        if let Some(op) = values.get(&slot) {
+            operands[field as usize] = op.clone();
+        }
+    }
+    Rvalue::Aggregate { kind: AggregateKind::Struct(*sid), operands }
 }

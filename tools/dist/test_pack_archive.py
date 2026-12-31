@@ -1,6 +1,7 @@
 """The archive must contain exactly the files covered by its manifest."""
 import hashlib
 import json
+import lzma
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,67 @@ from compiler_path import compiler_path
 
 
 class Pack(unittest.TestCase):
+    def test_x86_calls_are_filtered_only_in_linux_kits(self):
+        pack = Path(__file__).with_name("pack_archive.py")
+        with tempfile.TemporaryDirectory() as work:
+            for platform in ["linux-x86_64", "macos-arm64"]:
+                with self.subTest(platform=platform):
+                    root = Path(work) / f"slime-test-{platform}"
+                    (root / "bin").mkdir(parents=True)
+                    calls = b"".join(b"\xe8" + (50000 - off).to_bytes(4, "little")
+                                     for off in range(0, 50000, 5))
+                    (root / "bin/slime").write_bytes(calls)
+                    archive = root.with_suffix(".tar.xz")
+                    subprocess.run([sys.executable, pack, "sdk", root, "42", archive], check=True)
+                    raw = archive.with_suffix("").read_bytes()
+                    plain = lzma.compress(raw, preset=9)
+                    if platform == "linux-x86_64":
+                        self.assertLess(archive.stat().st_size, len(plain))
+                    else:
+                        self.assertEqual(archive.read_bytes(), plain)
+                    with tarfile.open(archive, "r:xz") as tar:
+                        self.assertEqual(tar.extractfile(f"{root.name}/bin/slime").read(), calls)
+
+    def test_sdk_checker_keeps_legacy_gzip_and_checks_the_declared_codec(self):
+        repo = Path(__file__).resolve().parents[2]
+        checker = repo / "bench/v06/w8/check-kit.py"
+        revision = "a" * 40
+        with tempfile.TemporaryDirectory() as work:
+            home = Path(work)
+            root = home / f"slime-test-{revision[:12]}-macos-arm64"
+            (root / "bin").mkdir(parents=True)
+            (root / "bin/slime").write_bytes(b"test compiler")
+            (root / "revision").write_text(revision + "\n")
+            clap = repo / "runtime/slime-rt-clap"
+            for source in [
+                *(clap / "include").rglob("*.h"), clap / "slime_clap_shim.c",
+                clap / "slime_clap_hotswap.h", clap / "LICENSE.clap",
+                repo / "skills/slime/SKILL.md", repo / "runtime/slime-rt-web/slime_compute.d.mts",
+                repo / "examples/dsp_cartridge/src/main.slime",
+            ]:
+                staged = root / "share/slime" / source.relative_to(repo)
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                staged.write_bytes(source.read_bytes())
+            legacy = home / f"{root.name}.tar.gz"
+            current = home / f"{root.name}.tar.xz"
+            pack = [sys.executable, Path(__file__).with_name("pack_archive.py"), "sdk", root, "42"]
+            subprocess.run([*pack, legacy], check=True)
+            original = legacy.with_suffix("").read_bytes()
+            subprocess.run([*pack, current], check=True)
+            payload = current.read_bytes()
+            self.assertEqual(lzma.decompress(payload, format=lzma.FORMAT_XZ), original)
+            digest = hashlib.sha256(payload).hexdigest()
+            results = subprocess.check_output([sys.executable, checker, legacy, current], text=True)
+            old, new = map(json.loads, results.splitlines())
+            self.assertEqual(old["manifest"], new["manifest"])
+            self.assertEqual(new["sha256"], digest)
+
+            # A matching sidecar must not excuse a misleading filename.
+            legacy.write_bytes(payload)
+            Path(f"{legacy}.sha256").write_text(f"{digest}  {legacy.name}\n")
+            result = subprocess.run([sys.executable, checker, legacy], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+
     def test_current_compiler_only(self):
         manifest = Path(__file__).resolve().parents[2] / "crates/slime-cli/Cargo.toml"
         with tempfile.TemporaryDirectory() as work:
@@ -44,9 +106,14 @@ class Pack(unittest.TestCase):
             binary = root / "bin/slime"
             binary.write_bytes(b"tool")
             (root / "LICENSE").write_bytes(b"license")
-            for kind, name in (("toolchain", "SHA256SUMS"), ("sdk", "files.sha256")):
-                with self.subTest(kind=kind):
-                    target = home / (kind + ".tar.gz")
+            for kind, name, suffix in [
+                ("toolchain", "SHA256SUMS", ".tar.gz"),
+                ("sdk", "files.sha256", ".tar.gz"),
+                ("sdk", "files.sha256", ".tar.xz"),
+                ("symbols", "symbols.sha256", ".tar.gz"),
+            ]:
+                with self.subTest(kind=kind, suffix=suffix):
+                    target = home / (kind + suffix)
                     cmd = [sys.executable, Path(__file__).with_name("pack_archive.py"),
                            kind, root, "42", target]
                     binary.chmod(0o700)

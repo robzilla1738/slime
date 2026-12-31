@@ -5,6 +5,7 @@ pub mod caps;
 pub mod compute_graph;
 pub mod compute_placement;
 pub mod compute_graph_plan;
+pub mod compute_recovery;
 pub mod containment;
 pub mod debugger;
 pub mod embed;

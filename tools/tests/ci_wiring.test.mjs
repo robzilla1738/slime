@@ -17,6 +17,18 @@ function jobBlock(yaml, key) {
   return match ? rest.slice(0, match.index) : rest;
 }
 
+test('Linux standalone builds leave the compiler source tree fresh', () => {
+  const linux = jobBlock(read('.github/workflows/ci.yml'), 'linux');
+  assert.ok(linux.includes('SLIME_STANDALONE_TARGET_DIR: ${{ github.workspace }}/target/standalone'));
+  assert.ok(linux.includes("PYTHONDONTWRITEBYTECODE: '1'"));
+  assert.ok(linux.includes('--target-dir "$SLIME_STANDALONE_TARGET_DIR/slime-wasm"'));
+  const suite = read('tools/ci.sh');
+  assert.ok(suite.includes('standalone+=(--target-dir "$SLIME_STANDALONE_TARGET_DIR/${crate_dir##*/}")'));
+  for (const command of ['test', 'clippy']) {
+    assert.ok(suite.includes(`cargo ${command} "\${standalone[@]}"`));
+  }
+});
+
 test('CI triggers on v*/integration and release/** and runs Linux, both macOS architectures and Windows', () => {
   const ci = read('.github/workflows/ci.yml');
   matches(ci, /branches:/);

@@ -19,6 +19,7 @@
 
 #ifdef _WIN32
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -68,6 +69,12 @@ static void disable_sigpipe(int fd) {
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <poll.h>
+#elif !defined(_MSC_VER)
+static int poll(struct pollfd *fds, ULONG count, int timeout_ms) {
+    int rc = WSAPoll(fds, count, timeout_ms);
+    if (rc == SOCKET_ERROR) errno = WSAGetLastError() == WSAEINTR ? EINTR : EIO;
+    return rc;
+}
 #endif
 #include <stdatomic.h>
 #include <sys/time.h>
@@ -80,13 +87,9 @@ void slime_tls_set_wait_hook(slime_tls_wait_fn hook) {
 }
 
 static uint64_t tls_now_ns(void) {
-#if defined(_WIN32)
-    return 0;
-#else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-#endif
 }
 
 static uint64_t tls_deadline_from_ms(uint32_t timeout_ms) {
@@ -97,7 +100,6 @@ static uint64_t tls_deadline_from_ms(uint32_t timeout_ms) {
 }
 
 static int tls_wait_events(int fd, short events, uint64_t deadline_ns) {
-#if !defined(_WIN32)
     slime_tls_wait_fn hook = atomic_load_explicit(&g_tls_wait_hook, memory_order_acquire);
     if (hook) {
         int hrc = hook(fd, events, deadline_ns, NULL);
@@ -123,19 +125,10 @@ static int tls_wait_events(int fd, short events, uint64_t deadline_ns) {
         }
         return 0;
     }
-#else
-    (void)fd; (void)events; (void)deadline_ns;
-    return -1;
-#endif
 }
 
 static int tls_wait_io(int fd, int ssl_err, uint64_t deadline_ns) {
-#if !defined(_WIN32)
     return tls_wait_events(fd, (ssl_err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT, deadline_ns);
-#else
-    (void)fd; (void)ssl_err; (void)deadline_ns;
-    return -1;
-#endif
 }
 
 struct slime_tls_server_ctx {
@@ -494,7 +487,6 @@ int slime_tls_conn_set_timeouts(slime_tls_conn_t *conn, uint32_t read_timeout_ms
 }
 
 int slime_tls_conn_poll_ready(slime_tls_conn_t *conn, uint32_t interest, uint64_t deadline_ns, uint32_t *out_events) {
-#if !defined(_WIN32)
     if (!conn || !conn->ssl || !out_events || conn->fd < 0 || interest == 0u || (interest & ~15u) != 0u) return SLIME_TLS_ERR_INVAL;
     *out_events = 0u;
     int want_r = (interest & (1u | 4u | 8u)) != 0u, want_w = (interest & 2u) != 0u;
@@ -504,19 +496,30 @@ int slime_tls_conn_poll_ready(slime_tls_conn_t *conn, uint32_t interest, uint64_
         if (want_r) {
             if (SSL_pending(conn->ssl) > 0) ev |= 1u;
             else {
+#ifdef _WIN32
+                /* Task sockets are already nonblocking. Only the standalone
+                 * bridge restores blocking mode before handing us a socket. */
+                bool flipped = !atomic_load_explicit(&g_tls_wait_hook, memory_order_acquire);
+                if (flipped && !BIO_socket_nbio(conn->fd, 1)) return SLIME_TLS_ERR_IO;
+#else
                 int flags = fcntl(conn->fd, F_GETFL, 0), flipped = 0;
                 if (flags < 0) return SLIME_TLS_ERR_IO;
                 if (!(flags & O_NONBLOCK)) {
                     if (fcntl(conn->fd, F_SETFL, flags | O_NONBLOCK) != 0) return SLIME_TLS_ERR_IO;
                     flipped = 1;
                 }
+#endif
                 uint8_t b = 0u;
                 errno = 0;
                 ERR_clear_error();
                 int n = SSL_peek(conn->ssl, &b, 1), saved_errno = errno;
                 int ssl_err = (n > 0) ? SSL_ERROR_NONE : SSL_get_error(conn->ssl, n);
                 unsigned long ossl_err = (ssl_err == SSL_ERROR_SSL || ssl_err == SSL_ERROR_SYSCALL) ? ERR_peek_last_error() : 0ul;
+#ifdef _WIN32
+                if (flipped && !BIO_socket_nbio(conn->fd, 0)) return SLIME_TLS_ERR_IO;
+#else
                 if (flipped) (void)fcntl(conn->fd, F_SETFL, flags);
+#endif
                 if (n > 0) ev |= 1u;
                 else if (ssl_err == SSL_ERROR_ZERO_RETURN
                     || (ssl_err == SSL_ERROR_SYSCALL && saved_errno == 0 && ossl_err == 0ul)
@@ -548,10 +551,6 @@ int slime_tls_conn_poll_ready(slime_tls_conn_t *conn, uint32_t interest, uint64_
         if (w < 0) return SLIME_TLS_ERR_IO;
         if (++spins >= 64u) return SLIME_TLS_ERR_IO;
     }
-#else
-    (void)conn; (void)interest; (void)deadline_ns; (void)out_events;
-    return SLIME_TLS_ERR_UNSUPPORTED;
-#endif
 }
 
 static int tls_conn_io(

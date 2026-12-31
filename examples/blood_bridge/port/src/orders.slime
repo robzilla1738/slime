@@ -1,0 +1,76 @@
+//! One worker, at most 64 orders per batch. Cancel before the indexed
+//! order is priced. The caller retains both buffers, including every
+//! untouched output slot. Release an admitted request on every path.
+
+@copy
+pub struct BatchReport {
+    pub written: u32,
+    pub released: u32,
+    pub status: u32,
+}
+
+@linear
+struct Ticket {
+    quantity: u32,
+}
+
+@copy
+enum Failure {
+    Cancelled,
+    InvalidQuantity,
+}
+
+impl Ticket {
+    @no_alloc
+    fn settle(take self, cancelled: bool, mut report: BatchReport) -> Result<u32, Failure> {
+        let Ticket { quantity } = self
+        report.released = report.released + 1u32
+        if cancelled { return Err(.Cancelled) }
+        if quantity == 0u32 || quantity > 10000u32 { return Err(.InvalidQuantity) }
+        Ok(quantity * 125u32)
+    }
+}
+
+@export
+@no_alloc
+pub fn quote_batch(orders: [u32], mut prices: [u32], cancel_at: u32) -> BatchReport {
+    let mut report = BatchReport { written: 0u32, released: 0u32, status: 0u32 }
+    if orders.len() > 64usize {
+        report.status = 1u32
+        return report
+    }
+    if prices.len() < orders.len() {
+        report.status = 4u32
+        return report
+    }
+    for i in 0usize..orders.len() {
+        let ticket = Ticket { quantity: orders[i] }
+        let cancelled = report.written == cancel_at
+        match ticket.settle(cancelled, mut report) {
+            Ok(cents) => {
+                prices[i] = cents
+                report.written = report.written + 1u32
+            },
+            Err(.Cancelled) => {
+                report.status = 2u32
+                return report
+            },
+            Err(.InvalidQuantity) => {
+                report.status = 3u32
+                return report
+            },
+        }
+    }
+    report
+}
+
+test "admitted orders close exactly once" (forall qty: u8, cancel: bool) {
+    let mut report = BatchReport { written: 0u32, released: 0u32, status: 0u32 }
+    let ticket = Ticket { quantity: qty.to_u32() }
+    match ticket.settle(cancel, mut report) {
+        Ok(cents) => { assert !cancel && qty != 0u8 && cents == qty.to_u32() * 125u32 },
+        Err(.Cancelled) => { assert cancel },
+        Err(.InvalidQuantity) => { assert !cancel && qty == 0u8 },
+    }
+    assert report.released == 1u32
+}

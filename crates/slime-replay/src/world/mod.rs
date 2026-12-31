@@ -66,9 +66,13 @@ impl WorldDigest {
 
     pub fn record_bytes(&mut self, tag: u32, bytes: &[u8]) {
         self.record_u64(tag, bytes.len() as u64);
-        for chunk in bytes.chunks(8) {
+        let (words, tail) = bytes.as_chunks::<8>();
+        for &word in words {
+            self.hash = (self.hash ^ u64::from_le_bytes(word)).wrapping_mul(Self::PRIME);
+        }
+        if !tail.is_empty() {
             let mut word = [0u8; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
+            word[..tail.len()].copy_from_slice(tail);
             self.hash = (self.hash ^ u64::from_le_bytes(word)).wrapping_mul(Self::PRIME);
         }
     }
@@ -84,9 +88,22 @@ impl WorldDigest {
 
 /// Deterministic FNV-1a 32-bit frame checksum shared by simulated wire & WAL formats.
 pub fn fnv1a_u32(bytes: &[u8]) -> u32 {
+    #[inline(always)]
+    fn step(hash: u64, byte: u8) -> u64 {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    }
+
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3u64);
+    // Keep FNV's byte order, with one iterator advance per full block.
+    let (blocks, tail) = bytes.as_chunks::<8>();
+    for &[a, b, c, d, e, f, g, last] in blocks {
+        h = step(step(h, a), b);
+        h = step(step(h, c), d);
+        h = step(step(h, e), f);
+        h = step(step(h, g), last);
+    }
+    for &byte in tail {
+        h = step(h, byte);
     }
     ((h >> 32) ^ h) as u32
 }

@@ -161,6 +161,27 @@ fn unknown_clang_config_env_bypasses_reuse() {
     }
 }
 
+#[test]
+fn single_unit_build_never_opens_the_partition_cache() {
+    let f = Fixture::new(
+        "single-unit",
+        "fn twice(x: i32) -> i32 { x + x }\npub fn main() -> i32 { twice(21) }\n",
+    );
+    let cache = f.0.join("single");
+    let result = f.build(
+        &cache,
+        &[],
+        &["--target", "native", "--release", "--opt", "size"],
+    );
+    // Auto mode reports partition counts only for split builds.
+    assert!(result.get("codegen_units").is_none());
+    assert!(result.get("reused_units").is_none());
+    assert!(!cache.join("llvm-units-v2").exists());
+    let out = Command::new(f.0.join("out/case")).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"42\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn units_cache_rejects_symlink_and_isolates_record_slot() {

@@ -1303,9 +1303,16 @@ fn run_asan_ubsan(dir: &Path, tag: &str, ir: &str, harness: &str, expected: &str
     let c = dir.join(format!("{tag}_asan.c"));
     let exe = dir.join(format!("{tag}_asan{}", if cfg!(windows) { ".exe" } else { "" }));
     fs::write(&ll, ir).expect("write ir");
-    let shim = format!(
-        "#include <stdlib.h>\n#include <stdint.h>\nvoid __slime_trap(int32_t code) {{ _Exit(100 + code); }}\n{harness}"
-    );
+    // Match compile_native's binary stdout when invoking Clang directly.
+    let shim = format!(r#"#include <stdlib.h>
+#include <stdint.h>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+static void __attribute__((constructor)) binary_stdout(void) {{ if (_setmode(1, _O_BINARY) < 0) _Exit(98); }}
+#endif
+void __slime_trap(int32_t code) {{ _Exit(100 + code); }}
+{harness}"#);
     fs::write(&c, shim).expect("write shim");
     let mut cc = Command::new("clang");
     cc.args(["-O3", "-g", "-fno-omit-frame-pointer", "-Wno-override-module"]);

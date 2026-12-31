@@ -2,6 +2,11 @@
 //! - Two-path contract diff: `slime upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]`
 //! - Single-path v0.4 readiness audit: `slime upgrade-diff <path> [--baseline OLD.wasm] [--json]`
 
+mod history;
+mod journal;
+mod proposal;
+mod replay;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,7 +18,7 @@ use slime_interop::diff_size_reports;
 use slime_llvm::{emit_module, CodegenOptions, OptLevel, Target};
 use slime_lower::{compile_to_mir_for_target_with_edition, BuildProfile};
 use slime_pkg::{
-    compare_upgrade_with_repin, compile_package_with_sources, CompilePkgOptions, Manifest,
+    compare_upgrade_with_checks, compile_package_with_sources, CompilePkgOptions, Manifest,
     TargetKind, UpgradeReport,
 };
 use slime_syntax::ast::{
@@ -29,10 +34,17 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub(crate) enum UpgradeArgs {
+    Restore {
+        path: PathBuf,
+        id: String,
+        json: bool,
+    },
     Diff {
         old: PathBuf,
         new: PathBuf,
         consumers: Vec<PathBuf>,
+        history: Option<PathBuf>,
+        action: proposal::Action,
         repin: bool,
         json: bool,
     },
@@ -82,11 +94,32 @@ impl UpgradeArgs {
         let mut paths = Vec::new();
         let mut consumers = Vec::new();
         let mut baseline = None;
+        let mut history = None;
+        let mut action = proposal::Action::default();
+        let mut restore = None;
         let mut repin = false;
         let mut json = false;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--repin" => repin = true,
+                "--plan" => action.plan = true,
+                "--apply" => action.apply = true,
+                "--edition" if !action.migrate => {
+                    if args.next().map(String::as_str) != Some("0.5") {
+                        return Err("expected --edition 0.5".into());
+                    }
+                    action.migrate = true;
+                }
+                "--restore" if restore.is_none() => {
+                    restore = Some(args.next().ok_or("expected a restore digest")?.clone());
+                }
+                "--history" if history.is_none() => {
+                    history = Some(PathBuf::from(
+                        args.next()
+                            .filter(|s| !s.starts_with('-'))
+                            .ok_or("expected JSONL path after --history")?,
+                    ));
+                }
                 "--json" => json = true,
                 "--consumer" => {
                     let path = args
@@ -108,11 +141,32 @@ impl UpgradeArgs {
                 path => paths.push(PathBuf::from(path)),
             }
         }
+        if let Some(id) = restore {
+            if paths.len() != 1
+                || action.requested()
+                || history.is_some()
+                || baseline.is_some()
+                || repin
+                || !consumers.is_empty()
+            {
+                return Err("expected upgrade-diff CONSUMER --restore DIGEST [--json]".into());
+            }
+            return Ok(Self::Restore {
+                path: paths.remove(0),
+                id,
+                json,
+            });
+        }
+        if action.requested()
+            && (paths.len() != 2 || consumers.len() != 1 || repin || (action.apply && action.plan))
+        {
+            return Err("preview or apply one direct path upgrade with OLD NEW --consumer DIR [--plan | --apply] [--edition 0.5]".into());
+        }
         match paths.len() {
             1 => {
-                if repin || !consumers.is_empty() {
+                if history.is_some() || repin || !consumers.is_empty() {
                     return Err(
-                        "`--consumer` and `--repin` require two paths: upgrade-diff OLD NEW"
+                        "consumer replay requires two paths: upgrade-diff OLD NEW"
                             .to_owned(),
                     );
                 }
@@ -134,6 +188,8 @@ impl UpgradeArgs {
                     old,
                     new,
                     consumers,
+                    history,
+                    action,
                     repin,
                     json,
                 })
@@ -147,13 +203,24 @@ impl UpgradeArgs {
 
     pub(crate) fn run(self) -> Result<i32, String> {
         match self {
+            Self::Restore { path, id, json } => journal::restore(&path, &id, json),
             Self::Diff {
                 old,
                 new,
                 consumers,
+                history,
+                action,
                 repin,
                 json,
-            } => run_contract_diff(&old, &new, &consumers, repin, json),
+            } => run_contract_diff(
+                &old,
+                &new,
+                &consumers,
+                history.as_deref(),
+                action,
+                repin,
+                json,
+            ),
             Self::Audit {
                 path,
                 baseline,
@@ -167,14 +234,37 @@ fn run_contract_diff(
     old: &Path,
     new: &Path,
     consumers: &[PathBuf],
+    history: Option<&Path>,
+    action: proposal::Action,
     repin: bool,
     json: bool,
 ) -> Result<i32, String> {
-    let report = compare_upgrade_with_repin(old, new, consumers, repin)?;
+    let dependency = Manifest::load(&old.join("slime.toml"))?
+        .package
+        .ok_or("expected package")?
+        .name;
+    let mut checks = replay::Checks::new(history)?;
+    let mut plan = proposal::Proposal::default();
+    let report = compare_upgrade_with_checks(old, new, consumers, repin, |a, b| {
+        if action.requested() && a.graph.root_name != dependency {
+            let proposed = plan.preview(a, b, &dependency, action.migrate)?;
+            checks.check(a, &proposed, &dependency, true)
+        } else {
+            checks.check(a, b, &dependency, false)
+        }
+    })?;
+    let proof = checks.finish()?.to_compact();
+    let proposal = plan
+        .finish(action.apply && !report.breaking())?
+        .to_compact();
     if json {
-        println!("{}", as_json(&report));
+        println!("{}", as_json(&report, &proof, &proposal));
     } else {
         println!("{} {} → {}", report.name, report.from, report.to);
+        println!("  replay {proof}");
+        if action.requested() {
+            println!("  upgrade {proposal}");
+        }
         let source_delta = report.source_bytes_after as i64 - report.source_bytes_before as i64;
         println!(
             "  size (source bytes): {} → {} ({source_delta:+} B)",
@@ -267,7 +357,12 @@ fn run_single_audit(path: &Path, baseline: Option<&Path>, json: bool) -> Result<
         let source = fs::read_to_string(file)
             .map_err(|e| format!("failed to read `{}`: {e}", file.display()))?;
         let label = file.to_string_lossy().replace('\\', "/");
-        audit_source_ast(&label, &source, Manifest::source_edition(file)?, &mut findings);
+        audit_source_ast(
+            &label,
+            &source,
+            Manifest::source_edition(file)?,
+            &mut findings,
+        );
     }
 
     let size_delta = match (baseline, mir_opt.as_ref()) {
@@ -397,7 +492,10 @@ fn check_compatibility(
     }
 }
 
-fn collect_error_diags(sources: &SourceMap, diags: &[slime_diagnostics::Diagnostic]) -> Vec<AuditDiag> {
+fn collect_error_diags(
+    sources: &SourceMap,
+    diags: &[slime_diagnostics::Diagnostic],
+) -> Vec<AuditDiag> {
     diags
         .iter()
         .filter(|d| d.severity == Severity::Error)
@@ -429,7 +527,12 @@ struct AstAuditState {
     private_exports: Vec<String>,
 }
 
-fn audit_source_ast(file_label: &str, source: &str, edition: Edition, findings: &mut Vec<AuditFinding>) {
+fn audit_source_ast(
+    file_label: &str,
+    source: &str,
+    edition: Edition,
+    findings: &mut Vec<AuditFinding>,
+) {
     let parsed = parse_with_edition(FileId(0), source, edition);
     let mut state = AstAuditState::default();
     let mut unknown_attrs = Vec::new();
@@ -455,7 +558,9 @@ fn audit_source_ast(file_label: &str, source: &str, edition: Edition, findings: 
             kind: "legacy-syntax",
             location: file_label.to_owned(),
             message: format!("{code}: {msg}"),
-            suggestion: "Replace `::` with `.` for module paths, associated functions, and enum variants.".to_owned(),
+            suggestion:
+                "Replace `::` with `.` for module paths, associated functions, and enum variants."
+                    .to_owned(),
         });
     }
 
@@ -465,7 +570,8 @@ fn audit_source_ast(file_label: &str, source: &str, edition: Edition, findings: 
             kind: "unknown-attr",
             location: file_label.to_owned(),
             message: format!("unrecognized attribute `@{attr}`"),
-            suggestion: "Remove or update deprecated attributes (see `slime explain E0209`).".to_owned(),
+            suggestion: "Remove or update deprecated attributes (see `slime explain E0209`)."
+                .to_owned(),
         });
     }
 
@@ -496,7 +602,9 @@ fn audit_source_ast(file_label: &str, source: &str, edition: Edition, findings: 
             kind: "cartridge-targets",
             location: file_label.to_owned(),
             message: "Exports detected: eligible for v0.4 multi-host engine cartridges.".to_owned(),
-            suggestion: "Build with `slime build --lib --target web|c|swift|rust|windows-x86_64-msvc`.".to_owned(),
+            suggestion:
+                "Build with `slime build --lib --target web|c|swift|rust|windows-x86_64-msvc`."
+                    .to_owned(),
         });
     }
     if state.has_no_alloc_export && !state.has_host_io_needs {
@@ -511,8 +619,22 @@ fn audit_source_ast(file_label: &str, source: &str, edition: Edition, findings: 
 }
 
 const KNOWN_ATTRS: &[&str] = &[
-    "copy", "world", "step", "render", "params", "no_alloc", "binding", "uniform", "gpu",
-    "export", "location", "builtin", "storage", "workgroup_size", "budget", "derive",
+    "copy",
+    "world",
+    "step",
+    "render",
+    "params",
+    "no_alloc",
+    "binding",
+    "uniform",
+    "gpu",
+    "export",
+    "location",
+    "builtin",
+    "storage",
+    "workgroup_size",
+    "budget",
+    "derive",
 ];
 
 fn visit_item(item: &Item, state: &mut AstAuditState, unknown_attrs: &mut Vec<String>) {
@@ -761,7 +883,9 @@ fn visit_expr(expr: &Expr, state: &mut AstAuditState) {
                 }
             }
         }
-        ExprKind::MethodCall { base, method, args, .. } => {
+        ExprKind::MethodCall {
+            base, method, args, ..
+        } => {
             if matches!(
                 method.name.as_str(),
                 "try_insert" | "pair_mut" | "for_each_pair_id_mut" | "retain_id_mut"
@@ -780,7 +904,9 @@ fn visit_expr(expr: &Expr, state: &mut AstAuditState) {
                 visit_expr(&a.value, state);
             }
         }
-        ExprKind::EnumShorthand { args: Some(args), .. } => {
+        ExprKind::EnumShorthand {
+            args: Some(args), ..
+        } => {
             for a in args {
                 visit_expr(&a.value, state);
             }
@@ -911,7 +1037,10 @@ fn visit_expr(expr: &Expr, state: &mut AstAuditState) {
                 visit_expr(other, state);
             }
         }
-        ExprKind::Literal(_) | ExprKind::EnumShorthand { args: None, .. } | ExprKind::Continue { .. } | ExprKind::Error => {}
+        ExprKind::Literal(_)
+        | ExprKind::EnumShorthand { args: None, .. }
+        | ExprKind::Continue { .. }
+        | ExprKind::Error => {}
     }
 }
 
@@ -978,7 +1107,10 @@ fn audit_as_human(report: &AuditReport) -> String {
         report.findings.len()
     );
     for d in &report.diagnostics {
-        out.push_str(&format!("  [error] {} ({}) {}\n", d.code, d.location, d.message));
+        out.push_str(&format!(
+            "  [error] {} ({}) {}\n",
+            d.code, d.location, d.message
+        ));
     }
     for f in &report.findings {
         out.push_str(&format!(
@@ -1030,8 +1162,10 @@ fn audit_as_json(report: &AuditReport) -> String {
         .join(",");
     let size_json = match &report.size_delta {
         Some(sd) => {
-            let opt_u64 = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or_else(|| "null".into());
-            let opt_i64 = |v: Option<i64>| v.map(|n| n.to_string()).unwrap_or_else(|| "null".into());
+            let opt_u64 =
+                |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or_else(|| "null".into());
+            let opt_i64 =
+                |v: Option<i64>| v.map(|n| n.to_string()).unwrap_or_else(|| "null".into());
             format!(
                 r#"{{"baseline":{},"before_raw_bytes":{},"after_raw_bytes":{},"delta_raw_bytes":{},"before_gzip_bytes":{},"after_gzip_bytes":{},"delta_gzip_bytes":{}}}"#,
                 quote(&sd.baseline_path),
@@ -1057,7 +1191,7 @@ fn quote(value: &str) -> String {
     format!("\"{}\"", json_escape(value))
 }
 
-fn as_json(report: &UpgradeReport) -> String {
+fn as_json(report: &UpgradeReport, proof: &str, proposal: &str) -> String {
     let optional = |s: &Option<String>| s.as_deref().map(quote).unwrap_or_else(|| "null".into());
     let changes = report
         .changes
@@ -1091,17 +1225,11 @@ fn as_json(report: &UpgradeReport) -> String {
             )
         })
         .collect::<Vec<_>>();
-    let list_json = |items: &[String]| {
-        items
-            .iter()
-            .map(|s| quote(s))
-            .collect::<Vec<_>>()
-            .join(",")
-    };
+    let list_json = |items: &[String]| items.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
     let source_delta = report.source_bytes_after as i64 - report.source_bytes_before as i64;
     let native_delta = report.native_bytes_after as i64 - report.native_bytes_before as i64;
     format!(
-        r#"{{"schema_version":1,"name":{},"from":{},"to":{},"breaking":{},"size_delta":{{"source_bytes_before":{},"source_bytes_after":{},"source_bytes_delta":{source_delta},"native_bytes_before":{},"native_bytes_after":{},"native_bytes_delta":{native_delta}}},"license_before":{},"license_after":{},"host_tools_before":[{}],"host_tools_after":[{}],"links_before":[{}],"links_after":[{}],"changes":[{}],"consumers":[{}]}}"#,
+        r#"{{"schema_version":1,"name":{},"from":{},"to":{},"breaking":{},"size_delta":{{"source_bytes_before":{},"source_bytes_after":{},"source_bytes_delta":{source_delta},"native_bytes_before":{},"native_bytes_after":{},"native_bytes_delta":{native_delta}}},"license_before":{},"license_after":{},"host_tools_before":[{}],"host_tools_after":[{}],"links_before":[{}],"links_after":[{}],"changes":[{}],"consumers":[{}],"replay":{proof},"proposal":{proposal}}}"#,
         quote(&report.name),
         quote(&report.from),
         quote(&report.to),

@@ -1,4 +1,9 @@
 /* Tests for runtime/slime-rt-io (live kqueue/OS + deterministic memory + RNG parity). */
+#if defined(__linux__)
+#define _POSIX_C_SOURCE 200809L
+#include <signal.h>
+#include <sys/time.h>
+#endif
 #include "slime_io.h"
 
 #include <assert.h>
@@ -7,6 +12,26 @@
 #include <string.h>
 
 #include "tests/memory_provider.inc"
+
+#if defined(__linux__)
+static volatile sig_atomic_t poll_interrupted;
+
+static void on_alarm(int signo) {
+    (void)signo;
+    poll_interrupted = 1;
+}
+
+/* Exercise a real EINTR while waiting for either a timer or the caller's timeout. */
+static void interrupt_poll(void) {
+    struct sigaction action = {0};
+    action.sa_handler = on_alarm;
+    assert(sigemptyset(&action.sa_mask) == 0);
+    assert(sigaction(SIGALRM, &action, NULL) == 0);
+    struct itimerval alarm = { .it_value = {0, 1000} };
+    poll_interrupted = 0;
+    assert(setitimer(ITIMER_REAL, &alarm, NULL) == 0);
+}
+#endif
 
 typedef struct {
     size_t count;
@@ -178,16 +203,26 @@ int main(void) {
     run_shared_fs_workload(&os, dir);
     run_shared_net_workload(&os, 1);
 
-    /* Live kqueue EVFILT_TIMER test */
+    /* Live OS timer, including interruption of a pending epoll wait. */
+#if defined(__linux__)
+    interrupt_poll();
+#endif
     uint64_t otid = os.vt->clock_timer_add(os.ctx, os.vt->clock_now_ns(os.ctx) + 5000000ULL);
     slime_reactor_event_t tevs[4];
     size_t tgot = 0;
     assert(os.vt->reactor_poll(os.ctx, 500, tevs, 4, &tgot) == SLIME_IO_OK);
     assert(tgot >= 1 && (tevs[0].events & SLIME_EV_TIMER) && tevs[0].user_tag == otid);
     assert(os.vt->clock_timer_add(os.ctx, UINT64_MAX) != 0);
+#if defined(__linux__)
+    assert(poll_interrupted);
+    interrupt_poll();
+#endif
     uint64_t t0 = os.vt->clock_now_ns(os.ctx);
     assert(os.vt->reactor_poll(os.ctx, 40, tevs, 4, &tgot) == SLIME_IO_OK);
     assert(tgot == 0 && (os.vt->clock_now_ns(os.ctx) - t0) >= 20000000ULL);
+#if defined(__linux__)
+    assert(poll_interrupted);
+#endif
     (void)os.vt->fs_remove(os.ctx, "/tmp/slime_rt_io_test_dir/in.txt");
     (void)os.vt->fs_remove(os.ctx, "/tmp/slime_rt_io_test_dir/out.txt");
     (void)os.vt->fs_remove(os.ctx, dir);

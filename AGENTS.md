@@ -2,7 +2,7 @@
 
 This file is for every agent that works in this repository. Slime v0.1.0 is built by many agents at once, so these rules keep the work safe and moving.
 
-**Start here:** [the start page](docs/v0.1.0/START-HERE.md). The coordinator also reads [the roadmap](docs/v0.1.0/ROADMAP.md). If you build one order, its brief and the scorecard rows it names are enough. Work is handed out by `docs/v0.1.0/swarm.py`. Never pick work by hand.
+Read the [current handoff](docs/v0.1.0/HANDOFF.md) and [start page](docs/v0.1.0/START-HERE.md) first. The coordinator also reads [the roadmap](docs/v0.1.0/ROADMAP.md). If you build one order, its brief and the scorecard rows it names are enough. Work is handed out by `docs/v0.1.0/swarm.py`. Never pick work by hand.
 
 ## No nerfs
 
@@ -29,12 +29,13 @@ This is the project owner's first rule. It has no exceptions.
 
 | Branch | What it is |
 | --- | --- |
+| `v0.1.0/development` | Combined implementation and current handoff. Swarm still assigns each order its official base. |
 | `v0.1.0/integration` | The one line that becomes v0.1.0. Repairs land here first |
 | `v0.1.0/next` | Work that may run beside the repairs. It joins integration when R19 is accepted |
 | `v0.1.0/work/ID-name` | One order. `swarm.py claim` prints the exact name and its base |
 | `v0.1.0/ledger` | Who is doing what. Only `swarm.py` writes it |
 
-`swarm.py init` creates the shared branches once. Use your own clone or worktree for each order, with its own `target` folder. The default branch is `main` and doesn't hold this plan, so clone with `git clone -b v0.1.0/integration https://github.com/robzilla1738/slime`.
+The shared branches and ledger already exist. Keep the coordinator on `v0.1.0/development`. Use a separate worktree and target directory per active order under the same repository. Reuse the branch and existing progress after interruptions. Follow the [restart commands](docs/v0.1.0/HANDOFF.md#resume-these-three-in-parallel) when the default batch is empty.
 
 **Disk and processor.** Set `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_INCREMENTAL=0`. One full test build then takes about 6 GB instead of 33 GB. Keep 15 GB free for each builder and delete your own `target` folder once the order is submitted. A full disk shows up as `ld terminated with signal 7`, not as a disk error. Run about one builder for every four processor cores.
 
@@ -43,16 +44,16 @@ This is the project owner's first rule. It has no exceptions.
 1. **Claim.** `python3 docs/v0.1.0/swarm.py claim next --agent YOUR-NAME`. Keep one fixed name. `claim next` first gives back an order you already hold. If you will change files outside the listed ones, name them all with `--writes`. The tool refuses work that would overlap. Found out later that you need another file? `swarm.py renew ID --agent YOUR-NAME --writes PATH` adds it when nobody else holds it.
 2. **Read** the brief in `docs/v0.1.0/work/ID.md`, the scorecard rows it names and the code it points to.
 3. **Prove the problem first.** Commit a failing test or an independent expected answer, and a control that passes.
-4. **Build it** on the work branch. Fix the cause. Stay inside the files you claimed. `submit` checks this. New test files are fine anywhere, and so are a few lines in shared lists such as `Cargo.toml`, `Cargo.lock`, `lib.rs` and `mod.rs`.
-5. **Check it.** Run the commands below that touch your change, then the whole gate. Renew the claim during long work.
-6. **Write the evidence** in `docs/v0.1.0/evidence/orders/ID/README.md`: commit, machine, tool versions, exact commands, results before and after, cost in time and size, and what is still not true. Keep big logs out of Git and record their hash.
-7. **Open a pull request** to the base branch the tool printed, using the template. Never to `main`.
+4. **Build it** on the work branch. Fix the cause. Stay inside the files you claimed. `submit` checks this. New files under a `tests` directory are allowed outside the claim, as are a few lines in shared lists such as `Cargo.toml`, `Cargo.lock`, `lib.rs` and `mod.rs`.
+5. **Check it.** Run the focused checks below that prove your change. Run the whole gate on major integration milestones and during final stabilization. Keep all original acceptance targets. Renew the claim during long work.
+6. **Write the evidence** in `docs/v0.1.0/evidence/orders/ID/README.md`: commit, machine, tool versions, exact commands in fenced code blocks, results before and after, cost in time and size, and what is still not true. Keep big logs out of Git and record their hash.
+7. **Commit your work**, fetch and merge the newest assigned base into your branch, and resolve any conflicts before pushing. **Open a pull request** to the base branch the tool printed, using the template. Never to `main`.
 8. **Submit.** Push first. `swarm.py submit ID --agent YOUR-NAME --commit HEAD --evidence docs/v0.1.0/evidence/orders/ID/README.md`. It refuses work without a new pushed commit, work without real evidence and any change that makes the plan or its rules weaker. Then take the next order.
 
 ## Review
 
 - The reviewer didn't write any of it and says so with a different name.
-- Rerun the proof from a clean clone. Read the change for lost behavior, hidden copies, silent fallback and weakened checks. Try to break it with at least one case the author didn't have, written before you read their tests. Keep that case to yourself until you decide, then add it to the suite as a new test file.
+- Pull the submitted branch before review. Rerun the proof from a clean worktree. Read the change for lost behavior, hidden copies, silent fallback and weakened checks. Try to break it with at least one case the author didn't have, written before you read their tests. Keep that case to yourself until you decide, then add it only as a new file inside a `tests` directory. Return any other required changes to the author.
 - Return it with a reason, or merge it into the base branch with a normal merge, never a squash, and then `accept` it with the merge commit itself. The merge may hold the submitted work and your new test files, nothing else. If it conflicts or needs a fix, return it. The author merges the base branch into the work branch and submits again.
 - One change merges at a time. Update it from its base, wait for the checks on the merged result, then land it. Order H01 replaces this by hand queue with a real one.
 - When a repair lands on integration, merge integration into next. When R19 is accepted, merge next into integration, run the whole gate and continue there.

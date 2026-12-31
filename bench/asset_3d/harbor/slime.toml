@@ -1,0 +1,9 @@
+[package]
+name = "harbor"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.slime"
+
+[dependencies]
+asset_3d = { path = "../../../packages/asset_3d", capabilities = [] }
+geom_3d = { path = "../../../packages/geom_3d", capabilities = [] }

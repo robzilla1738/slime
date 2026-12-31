@@ -1,6 +1,41 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+/// Slime emits unquoted local names for its guards. Anchor the instruction
+/// at the assignment so comments, strings and metadata cannot create guards.
+fn assignments(llvm_ir: &str) -> impl Iterator<Item = (&str, &str)> {
+    llvm_ir.lines().filter_map(|line| {
+        let (name, op) = line.trim_start().strip_prefix('%')?.split_once(" = ")?;
+        let valid = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'-'));
+        valid.then_some((name, op))
+    })
+}
+
+pub(super) fn has_depth_guard(llvm_ir: &str) -> bool {
+    assignments(llvm_ir).any(|(name, op)| {
+        name == "__slime_saved_depth"
+            && (op.starts_with("load i32, ptr @__slime_depth,")
+                || op.starts_with("load i32, ptr %__slime_task_depth,")
+                || op.starts_with("call i32 @__slime_frame_push(i32 "))
+    })
+}
+
+/// Sum and largest frame in the emitted stack guards, before LLVM can
+/// optimize out dead allocas. Debug metadata may follow the call.
+pub(super) fn guarded_ir_frames(llvm_ir: &str) -> (u64, u64) {
+    const CALL: &str =
+        "call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %__slime_saved_stack, i64 ";
+    assignments(llvm_ir)
+        .filter_map(|(_, op)| op.strip_prefix(CALL))
+        .filter_map(|rest| rest.split_once(')')?.0.parse::<u64>().ok())
+        .fold((0u64, 0u64), |(sum, max), frame| {
+            (sum.saturating_add(frame), max.max(frame))
+        })
+}
+
 /// Collects external `@symbol` identifiers referenced in LLVM IR bodies,
 /// skipping comments, quoted string literals, `declare` lines, and symbols
 /// defined within the module itself.

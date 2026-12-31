@@ -1,0 +1,13 @@
+{
+  "tag": "v0.0.22",
+  "repository": "https://github.com/anomalyco/blood",
+  "commit": "0d07ddcf89721ce27cff19f8a346029fc0f28937",
+  "banner": "blood 0.0.22 (#609f4152, store vintage #97d9c993)",
+  "archives": {
+    "Darwin-arm64": {
+      "file": "blood-0.0.22-macos-arm64.tar.gz",
+      "sha256": "c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4",
+      "executable_sha256": "ebe937efe9b4639d2767c8978a81a69ca41f9a3b7ffab14624a953df24d551c4"
+    }
+  }
+}

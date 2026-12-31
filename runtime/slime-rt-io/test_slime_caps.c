@@ -13,6 +13,7 @@
 #include <assert.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -242,9 +243,9 @@ static void check_ssrf_blocklist_and_mixed_addrs(void) {
     slime_net_v1_destroy(n);
 }
 
-static int g_phased_dns_calls = 0;
+static _Atomic int g_phased_dns_calls = 0;
 static int g_phased_wait_called = 0;
-static uint64_t g_phased_after_dns_ns = 0;
+static _Atomic uint64_t g_phased_after_dns_ns = 0;
 static uint64_t g_phased_captured_conn_dl = 0;
 
 static uint64_t test_mono_ns(void) {
@@ -264,8 +265,16 @@ static int phased_slow_dns_hook(
     *a = make_ip_ss("192.0.2.1", port);
     *out_addrs = a;
     *out_count = 1u;
-    g_phased_after_dns_ns = test_mono_ns();
     return 0;
+}
+
+/* The timed-out job may still be running. Only the second job supplies the
+ * completion timestamp used to check its own connect deadline. */
+static int phased_measured_dns_hook(
+    const char *host, uint16_t port, struct sockaddr_storage **out_addrs, size_t *out_count) {
+    int rc = phased_slow_dns_hook(host, port, out_addrs, out_count);
+    g_phased_after_dns_ns = test_mono_ns();
+    return rc;
 }
 
 static int phased_capture_wait_hook(int fd, short events, uint64_t deadline_ns, short *out_revents) {
@@ -300,6 +309,7 @@ static void check_peer_addr_and_phased_dns(void) {
                n, "phased.example", 14u, 443u, test_mono_ns() + 50000000ULL, 250000000ULL, &out_s)
            == SLIME_IO_ERR_TIMED_OUT);
     /* Slow DNS (120 ms) under 500 ms DNS deadline completes; connect gets fresh 250 ms budget. */
+    slime_net_v1_set_dns_hook(phased_measured_dns_hook);
     slime_io_err_t prc = slime_net_v1_tcp_connect_host_phased(
         n, "phased.example", 14u, 443u, test_mono_ns() + 500000000ULL, 250000000ULL, &out_s);
     assert(g_phased_after_dns_ns > 0u);

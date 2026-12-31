@@ -1,0 +1,27 @@
+//! A bounded channel carries one owned value. The parent inspects the
+//! total only after every child has exited, including the deadline path.
+pub fn main() uses { Clock } {
+    let prices: Chan<u64> = Chan.bounded(1usize)
+    let total = AtomicU64.new(0u64)
+    let deadline = Clock.deadline_after_ns(1000000000u64)
+    tasks(max: 2u32) {
+        spawn {
+            let mut quantities: Vec<u64> = Vec.new()
+            quantities.push(2u64)
+            quantities.push(3u64)
+            let mut cents = 0u64
+            for i in 0usize..quantities.len() {
+                cents = cents + quantities[i] * 125u64
+            }
+            let _ = prices.send(cents)
+        }
+        spawn {
+            match prices.recv_wait(deadline) {
+                RecvWaitResult.Item(cents) => { let _ = total.fetch_add(cents) },
+                _ => {},
+            }
+        }
+    }
+    assert total.load() == 625u64
+    println(total.load())
+}

@@ -10,9 +10,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
-import threading
 import time
 
 # Measured ARM64 seconds used purely for LPT scheduling order and shard balance
@@ -52,7 +52,14 @@ def parse_shard(spec: str) -> tuple[int, int]:
 
 
 def discover_binaries(cargo_args: list[str]) -> list[dict]:
-    cmd = ["cargo", "test", "--no-run", "--message-format=json", *cargo_args]
+    # Use precisely the same executable for discovery and nested Cargo calls.
+    # Keep the rustup proxy name intact even if the child restricts PATH.
+    selected = os.environ.get("CARGO") or "cargo"
+    located = shutil.which(selected)
+    if not located:
+        raise SystemExit(f"error: Cargo executable not found: {selected}")
+    cargo = os.path.abspath(located)
+    cmd = [cargo, "test", "--no-run", "--message-format=json", *cargo_args]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=None, text=True)
     bins: dict[str, dict] = {}
     assert proc.stdout is not None
@@ -73,6 +80,7 @@ def discover_binaries(cargo_args: list[str]) -> list[dict]:
         name = target.get("name") or Path(exe).stem
         manifest = msg.get("manifest_path") or ""
         bins[exe] = {
+            "cargo": cargo,
             "executable": exe,
             "name": name,
             "kind": ",".join(target.get("kind") or []),
@@ -101,8 +109,10 @@ def assign_shards(bins: list[dict], shard_idx: int, shard_total: int) -> list[di
 
 def run_binary(item: dict, extra_args: list[str]) -> tuple[dict, int, float, str, str]:
     env = os.environ.copy()
+    if item.get("cargo"):
+        env["CARGO"] = item["cargo"]
     if item.get("manifest_path"):
-        env.setdefault("CARGO_MANIFEST_DIR", item["cwd"])
+        env["CARGO_MANIFEST_DIR"] = item["cwd"]
     start = time.monotonic()
     try:
         proc = subprocess.run(
@@ -122,8 +132,43 @@ def run_binary(item: dict, extra_args: list[str]) -> tuple[dict, int, float, str
     return item, rc, time.monotonic() - start, out, err
 
 
+# These suites enforce deadlines for CLI startup, compilation, solvers and audio callbacks,
+# or a simulation throughput floor. A full shard can otherwise contend for the
+# same cores with up to jobs * test_threads concurrent tests.
+TIMED_SUITES = {
+    "b04_dev_engine",
+    "b04_test_cache",
+    "c05_closure_regressions",
+    "c05_closure_rev_adversarial",
+    "c05_verification_suite",
+    "r09_task_admission",
+    "r09_task_graphs",
+    "s07_deadline_race",
+    "s07_select",
+    "s07_task_composition",
+    "ticket13_context_builtins",
+    "ticket21_http",
+    "w05_world_sim",
+    "x07_audio_hosts_e2e",
+    "y08_scripting_e2e",
+}
+
+
+def run_shard(selected: list[dict], jobs: int, extra_args: list[str]):
+    parallel = []
+    for item in selected:
+        if item["name"] in TIMED_SUITES:
+            yield run_binary(item, ["--test-threads=1"])
+        else:
+            parallel.append(item)
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        futures = [pool.submit(run_binary, item, extra_args) for item in parallel]
+        for future in as_completed(futures):
+            yield future.result()
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--shard", type=parse_shard, default=(1, 1))
     ap.add_argument("--jobs", type=int, default=max(1, os.cpu_count() or 2))
     ap.add_argument("--test-threads", type=int, default=2)
@@ -158,29 +203,23 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
 
-    lock = threading.Lock()
     failures: list[tuple[str, int, float]] = []
     started_all = time.monotonic()
-    # Submit heaviest binaries first so they start at t=0.
-    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        futs = [pool.submit(run_binary, item, extra_args) for item in selected]
-        for fut in as_completed(futs):
-            item, rc, secs, out, err = fut.result()
-            with lock:
-                print(f"     Running {item['src_path']} ({item['executable']}) [{secs:.1f}s]")
-                if out:
-                    sys.stdout.write(out)
-                    if not out.endswith("\n"):
-                        sys.stdout.write("\n")
-                if err:
-                    sys.stderr.write(err)
-                    if not err.endswith("\n"):
-                        sys.stderr.write("\n")
-                if rc != 0:
-                    failures.append((f"{item['name']} ({item['src_path']})", rc, secs))
-                    print(f"error: test failed ({rc}), {item['name']} ({item['src_path']})")
-                sys.stdout.flush()
-                sys.stderr.flush()
+    for item, rc, secs, out, err in run_shard(selected, args.jobs, extra_args):
+        print(f"     Running {item['src_path']} ({item['executable']}) [{secs:.1f}s]")
+        if out:
+            sys.stdout.write(out)
+            if not out.endswith("\n"):
+                sys.stdout.write("\n")
+        if err:
+            sys.stderr.write(err)
+            if not err.endswith("\n"):
+                sys.stderr.write("\n")
+        if rc != 0:
+            failures.append((f"{item['name']} ({item['src_path']})", rc, secs))
+            print(f"error: test failed ({rc}), {item['name']} ({item['src_path']})")
+        sys.stdout.flush()
+        sys.stderr.flush()
 
     elapsed = time.monotonic() - started_all
     print(

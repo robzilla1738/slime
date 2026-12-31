@@ -81,7 +81,7 @@ pub(crate) fn callee_resolution(mut callee: &HirExpr) -> Option<&Resolution> {
 pub(crate) struct StoragePlaceCtx<'a> {
     hir: &'a slime_hir::HirModule,
     expr_types: &'a crate::checker::HirIdMap<Ty>,
-    fn_sigs: &'a HashMap<DefId, FnSigInfo>,
+    fn_sigs: &'a HashMap<DefId, SharedSignature>,
     call_trait_ids: &'a crate::checker::HirIdMap<DefId>,
     views: &'a HashMap<LocalId, BorrowedViewInfo>,
 }
@@ -346,7 +346,7 @@ pub(crate) fn storage_place_paths(
     hir: &slime_hir::HirModule,
     expr: &HirExpr,
     expr_types: &crate::checker::HirIdMap<Ty>,
-    fn_sigs: &HashMap<DefId, FnSigInfo>,
+    fn_sigs: &HashMap<DefId, SharedSignature>,
     call_trait_ids: &crate::checker::HirIdMap<DefId>,
     views: &HashMap<LocalId, BorrowedViewInfo>,
 ) -> Vec<PlacePath> {

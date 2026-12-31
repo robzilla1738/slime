@@ -837,6 +837,7 @@ dependencies = [
  "slime-math",
  "slime-mir",
  "slime-tasks",
+ "slime-test-allocator",
  "slime-vm",
 ]
 
@@ -1035,6 +1036,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "slime-test-allocator"
+version = "0.0.10"
+
+[[package]]
 name = "slime-verify"
 version = "0.0.10"
 dependencies = [
@@ -1049,6 +1054,7 @@ dependencies = [
  "slime-gpu",
  "slime-math",
  "slime-mir",
+ "slime-test-allocator",
 ]
 
 [[package]]

@@ -4,19 +4,22 @@
 //! declare at least one `@linear` struct or enum. Modules without `@linear`
 //! types skip this pass in O(1).
 
+#[path = "linear/patterns.rs"]
+mod patterns;
+
 use std::collections::{HashMap, HashSet};
 
 use crate::HirIdMap;
 
 use slime_diagnostics::{Diagnostic, DiagnosticBag, Span};
 use slime_hir::{
-    DefId, HirBlock, HirEnumPatPayload, HirExpr, HirExprKind, HirFn, HirId,
-    HirModule, HirPattern, HirPatternKind, HirStmt, HirStmtKind, HirTest, HirType, LocalId,
+    DefId, HirBlock, HirExpr, HirExprKind, HirFn, HirId,
+    HirModule, HirPattern, HirStmt, HirStmtKind, HirTest, HirType, LocalId,
     Resolution,
 };
 use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, ParamMode};
 
-use crate::checker::{resolve_hir_type, FnSigInfo};
+use crate::checker::{resolve_hir_type, SharedSignature};
 use super::linear_state::*;
 use crate::ty::{subst_ty, Ty, TypeCtx};
 
@@ -24,7 +27,7 @@ struct LinearChecker<'a, 'b> {
     hir: &'a HirModule,
     local_types: &'a HashMap<LocalId, Ty>,
     expr_types: &'a HirIdMap<Ty>,
-    fn_sigs: &'a HashMap<DefId, FnSigInfo>,
+    fn_sigs: &'a HashMap<DefId, SharedSignature>,
     call_type_args: &'a HirIdMap<Vec<Ty>>,
     tctx: &'a TypeCtx,
     pointer_width: slime_hir::PointerWidth,
@@ -38,13 +41,14 @@ struct LinearChecker<'a, 'b> {
     reported_msgs: HashSet<(Span, String)>,
     closure_outer_locals: Option<HashSet<LocalId>>,
     borrowed_linear_params: HashSet<LocalId>,
+    named_linear: HashMap<DefId, bool>,
 }
 #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_fn(
     hir: &HirModule,
     local_types: &HashMap<LocalId, Ty>,
     expr_types: &HirIdMap<Ty>,
-    fn_sigs: &HashMap<DefId, FnSigInfo>,
+    fn_sigs: &HashMap<DefId, SharedSignature>,
     call_type_args: &HirIdMap<Vec<Ty>>,
     tctx: &TypeCtx,
     pointer_width: slime_hir::PointerWidth,
@@ -78,6 +82,7 @@ struct LinearChecker<'a, 'b> {
         reported_msgs: HashSet::new(),
         closure_outer_locals: None,
         borrowed_linear_params: HashSet::new(),
+        named_linear: HashMap::new(),
     };
     let mut flow = Flow::new();
     for p in &f.params {
@@ -100,7 +105,7 @@ pub(crate) fn check_test(
     hir: &HirModule,
     local_types: &HashMap<LocalId, Ty>,
     expr_types: &HirIdMap<Ty>,
-    fn_sigs: &HashMap<DefId, FnSigInfo>,
+    fn_sigs: &HashMap<DefId, SharedSignature>,
     call_type_args: &HirIdMap<Vec<Ty>>,
     tctx: &TypeCtx,
     pointer_width: slime_hir::PointerWidth,
@@ -125,6 +130,7 @@ pub(crate) fn check_test(
         reported_msgs: HashSet::new(),
         closure_outer_locals: None,
         borrowed_linear_params: HashSet::new(),
+        named_linear: HashMap::new(),
     };
     let mut flow = Flow::new();
     let _ = lc.check_block(&t.body, &mut flow, UseMode::Discard);
@@ -145,11 +151,22 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
             .unwrap_or(Ty::Error)
     }
 
-    fn is_ty_linear(&self, ty: &Ty) -> bool {
+    fn is_ty_linear(&mut self, ty: &Ty) -> bool {
+        // A named type without arguments has the same fields at every use.
+        // Cache only the complete query, never a partial recursive visit.
+        if let Ty::Named(id, args) = ty {
+            if args.is_empty() {
+                return *self.named_linear.entry(*id).or_insert_with(|| ty.is_linear(self.hir));
+            }
+        }
         self.zonk_ty(ty).is_linear(self.hir)
     }
 
-    fn is_local_linear(&self, lid: LocalId) -> bool {
+    fn is_expr_linear(&mut self, id: HirId) -> bool {
+        self.expr_types.get(&id).is_some_and(|ty| self.is_ty_linear(ty))
+    }
+
+    fn is_local_linear(&mut self, lid: LocalId) -> bool {
         self.local_types
             .get(&lid)
             .is_some_and(|t| self.is_ty_linear(t))
@@ -538,8 +555,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                         }
                     }
                 }
-                let target_ty = self.expr_ty(target.id);
-                if self.is_ty_linear(&target_ty) {
+                if self.is_expr_linear(target.id) {
                     self.err_unconsumed(
                         "cannot overwrite a `@linear` field or element without consuming it first",
                         target.span,
@@ -562,167 +578,6 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
             | HirStmtKind::Item
             | HirStmtKind::Defer { .. }
             | HirStmtKind::ErrDefer { .. } => {}
-        }
-    }
-
-    fn bind_pattern(&mut self, pat: &HirPattern, ty: &Ty, flow: &mut Flow, allow_borrow_discard: bool) {
-        let resolved = self.zonk_ty(ty);
-        match &pat.kind {
-            HirPatternKind::Wildcard => {
-                if !allow_borrow_discard && self.is_ty_linear(&resolved) {
-                    self.err_unconsumed(
-                        format!(
-                            "wildcard pattern `_` discards `@linear` value of type `{}`",
-                            resolved.display(self.hir)
-                        ),
-                        pat.span,
-                        "bind the value and consume it explicitly",
-                    );
-                }
-            }
-            HirPatternKind::Binding {
-                local, subpattern, ..
-            } => {
-                if self.is_local_linear(*local) {
-                    flow.set(*local, ValState::Live(pat.span));
-                }
-                if let Some(sub) = subpattern {
-                    let mut inner_locals = Vec::new();
-                    collect_pat_locals(sub, &mut inner_locals);
-                    if self.is_local_linear(*local)
-                        && inner_locals.iter().any(|l| self.is_local_linear(*l))
-                    {
-                        self.err_unconsumed(
-                            "cannot bind a `@linear` value and also move its `@linear` subfield in an `@` pattern",
-                            sub.span,
-                            "destructure without the outer `@` binding",
-                        );
-                    }
-                    self.bind_pattern(sub, &resolved, flow, allow_borrow_discard);
-                }
-            }
-            HirPatternKind::Tuple(elems) => {
-                if let Ty::Tuple(ts) = resolved {
-                    for (p, t) in elems.iter().zip(&ts) {
-                        self.bind_pattern(p, t, flow, allow_borrow_discard);
-                    }
-                }
-            }
-            HirPatternKind::Slice(elems) => {
-                if let Ty::Array(elem, _) | Ty::Slice(elem) = resolved {
-                    for p in elems {
-                        self.bind_pattern(p, &elem, flow, allow_borrow_discard);
-                    }
-                }
-            }
-            HirPatternKind::Struct {
-                res,
-                fields,
-                has_rest,
-                ..
-            } => {
-                self.bind_struct_or_variant_pat(
-                    pat.span,
-                    res,
-                    None,
-                    &resolved,
-                    fields,
-                    *has_rest,
-                    flow,
-                    allow_borrow_discard,
-                );
-            }
-            HirPatternKind::EnumShorthand { name, payload } => match payload {
-                HirEnumPatPayload::Unit => {}
-                HirEnumPatPayload::Tuple(elems) => {
-                    if let Some(pts) = variant_tuple_types(self.hir, self.tctx, &resolved, name) {
-                        for (p, t) in elems.iter().zip(&pts) {
-                            self.bind_pattern(p, t, flow, allow_borrow_discard);
-                        }
-                    }
-                }
-                HirEnumPatPayload::Struct { fields, has_rest } => {
-                    self.bind_struct_or_variant_pat(
-                        pat.span,
-                        &Resolution::Error,
-                        Some(name.as_str()),
-                        &resolved,
-                        fields,
-                        *has_rest,
-                        flow,
-                        allow_borrow_discard,
-                    );
-                }
-            },
-            HirPatternKind::TupleStruct { res, fields, .. } => {
-                if let Some(pts) = tuple_struct_or_variant_types(self.hir, self.tctx, &resolved, res) {
-                    for (p, t) in fields.iter().zip(&pts) {
-                        self.bind_pattern(p, t, flow, allow_borrow_discard);
-                    }
-                }
-            }
-            HirPatternKind::Or(alts) => {
-                let base = flow.clone();
-                let mut joined = base.clone();
-                joined.reachable = false;
-                for alt in alts {
-                    let mut alt_flow = base.clone();
-                    self.bind_pattern(alt, &resolved, &mut alt_flow, allow_borrow_discard);
-                    joined.join_from(&alt_flow);
-                }
-                if joined.reachable {
-                    *flow = joined;
-                }
-            }
-            HirPatternKind::Range { .. }
-            | HirPatternKind::Literal { .. }
-            | HirPatternKind::Path(..)
-            | HirPatternKind::Error => {}
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn bind_struct_or_variant_pat(
-        &mut self,
-        pat_span: Span,
-        res: &Resolution,
-        shorthand_name: Option<&str>,
-        ty: &Ty,
-        fields: &[slime_hir::HirStructPatField],
-        has_rest: bool,
-        flow: &mut Flow,
-        allow_borrow_discard: bool,
-    ) {
-        let Some(field_types) = named_fields_for_pat(self.hir, self.tctx, res, shorthand_name, ty) else {
-            return;
-        };
-        let mut seen = HashSet::new();
-        for f in fields {
-            seen.insert(f.name.as_str());
-            let Some((_, fty)) = field_types.iter().find(|(n, _)| n == &f.name) else {
-                continue;
-            };
-            if let Some(lid) = f.shorthand_local {
-                if self.is_local_linear(lid) {
-                    flow.set(lid, ValState::Live(f.span));
-                }
-            } else if let Some(ref inner) = f.pattern {
-                self.bind_pattern(inner, fty, flow, allow_borrow_discard);
-            }
-        }
-        if has_rest && !allow_borrow_discard {
-            for (fname, fty) in &field_types {
-                if !seen.contains(fname.as_str()) && self.is_ty_linear(fty) {
-                    self.err_unconsumed(
-                        format!(
-                            "pattern `..` omits `@linear` field `{fname}` of type `{}`",
-                            fty.display(self.hir)
-                        ),
-                        pat_span,
-                        "match the field explicitly and consume it",
-                    );
-                }
-            }
         }
     }
 
@@ -772,8 +627,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
     }
 
     fn check_expr(&mut self, expr: &'b HirExpr, flow: &mut Flow, mode: UseMode) -> bool {
-        let expr_ty = self.expr_ty(expr.id);
-        let is_lin = self.is_ty_linear(&expr_ty);
+        let is_lin = self.is_expr_linear(expr.id);
 
         let produced = match &expr.kind {
             HirExprKind::Path {
@@ -895,7 +749,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
             }
             HirExprKind::ArrayRepeat { value, count, .. } => {
                 self.check_discard(count, flow, "array repeat count discards a `@linear` value");
-                let val_lin = self.is_ty_linear(&self.expr_ty(value.id));
+                let val_lin = self.is_expr_linear(value.id);
                 let _ = self.check_expr(value, flow, UseMode::Consume);
                 if val_lin {
                     is_lin
@@ -954,7 +808,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 is_lin
             }
             HirExprKind::Field { base, .. } | HirExprKind::FieldProject { base, .. } => {
-                let base_lin = self.is_ty_linear(&self.expr_ty(base.id));
+                let base_lin = self.is_expr_linear(base.id);
                 if is_lin && mode == UseMode::Consume {
                     self.err_unconsumed(
                         "cannot move a `@linear` field out without destructuring the enclosing value",
@@ -976,7 +830,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 }
             }
             HirExprKind::Index { base, index } => {
-                let base_lin = self.is_ty_linear(&self.expr_ty(base.id));
+                let base_lin = self.is_expr_linear(base.id);
                 self.check_discard(index, flow, "index expression discards a `@linear` value");
                 if is_lin && mode == UseMode::Consume {
                     self.err_unconsumed(
@@ -1309,7 +1163,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 self.check_discard(callee, flow, "callee expression discards a `@linear` value");
                 for (i, arg) in args.iter().enumerate() {
                     let consumes = arg.mode == ArgMode::Take || param_modes.is_take(i);
-                    let arg_lin = self.is_ty_linear(&self.expr_ty(arg.value.id));
+                    let arg_lin = self.is_expr_linear(arg.value.id);
                     let arg_mode = if consumes {
                         UseMode::Consume
                     } else {
@@ -1373,7 +1227,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 }
                 for (i, arg) in args.iter().enumerate() {
                     let consumes = arg.mode == ArgMode::Take || param_modes.is_take(i);
-                    let arg_lin = self.is_ty_linear(&self.expr_ty(arg.value.id));
+                    let arg_lin = self.is_expr_linear(arg.value.id);
                     let tmp_lin = self.check_expr(
                         &arg.value,
                         flow,

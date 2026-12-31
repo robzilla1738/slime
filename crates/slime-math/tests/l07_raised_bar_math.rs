@@ -294,6 +294,8 @@ int main(int argc, char **argv) {
         .arg(&cr_dir)
         .arg(&harness_c)
         .args(&c_sources)
+        // The half-precision reference calls sqrt with builtins disabled.
+        .args(if cfg!(target_os = "linux") { &["-lm"][..] } else { &[] })
         .arg("-o")
         .arg(&native_bin)
         .status()

@@ -78,4 +78,7 @@ pub use registry::{
 };
 pub use manifest::{BinTarget, DepSource, DepSpec, Edition, EntryKind, FeatureSpec, LibTarget, Manifest, PackageMeta, TargetKind, TestTarget};
 pub use toml::{parse_toml, TomlValue};
-pub use upgrade::{compare_upgrade, compare_upgrade_with_repin, ConsumerImpact, ContractChange, UpgradeReport};
+pub use upgrade::{
+    compare_upgrade, compare_upgrade_with_checks, compare_upgrade_with_repin, ConsumerImpact,
+    ContractChange, UpgradeReport,
+};

@@ -8,6 +8,7 @@ mod limits;
 pub mod cgu;
 pub mod driver;
 pub mod emit;
+pub mod freestanding;
 pub mod runtime_embeds;
 pub mod targets;
 mod wasm_math;

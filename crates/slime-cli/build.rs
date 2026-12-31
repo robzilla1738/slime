@@ -136,12 +136,13 @@ fn emit_compiler_content_sha256() {
             files.push((rel.to_owned(), p));
         }
     }
+    // Watch for new siblings and optional build.rs files as well as edits to
+    // existing inputs. CI keeps independent Cargo targets outside this tree.
     let crates_root = repo_root.join("crates");
     println!("cargo::rerun-if-changed={}", crates_root.display());
     let mut crate_dirs: Vec<PathBuf> = fs::read_dir(&crates_root)
         .expect("read crates/")
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
+        .map(|entry| entry.expect("read crate entry").path())
         .filter(|p| p.is_dir())
         .collect();
     crate_dirs.sort();
@@ -149,7 +150,6 @@ fn emit_compiler_content_sha256() {
         let Some(name) = crate_dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        println!("cargo::rerun-if-changed={}", crate_dir.display());
         for rel in ["Cargo.toml", "build.rs"] {
             let p = crate_dir.join(rel);
             if p.is_file() {
@@ -196,15 +196,14 @@ fn collect_files(repo_root: &Path, dir: &Path, skip_tests: bool, out: &mut Vec<(
     println!("cargo::rerun-if-changed={}", dir.display());
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
+        .map(|entry| entry.unwrap_or_else(|e| panic!("read entry in {}: {e}", dir.display())).path())
         .collect();
     entries.sort();
     for path in entries {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with('.') || name == "target" {
+        if name.starts_with('.') || matches!(name, "target" | "__pycache__") {
             continue;
         }
         if skip_tests && matches!(name, "tests" | "golden") && path.is_dir() {

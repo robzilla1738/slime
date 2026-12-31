@@ -454,9 +454,19 @@ fn round2_regressions_parallel_auto_deadlines_cancel_drops_and_fair_select() {
         let items: Vec<u64> = (0..4096u64).collect();
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
+        let first = AtomicBool::new(true);
         let out = par_map(0, &items, 0, |_, &v| {
             let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
             peak.fetch_max(cur, Ordering::AcqRel);
+            // A short chunk may finish before another worker is scheduled.
+            // Hold the first callback open until a distinct worker enters.
+            if first.swap(false, Ordering::AcqRel) {
+                let start = Instant::now();
+                while peak.load(Ordering::Acquire) < 2 {
+                    assert!(start.elapsed() < Duration::from_secs(5), "no concurrent par_map worker");
+                    std::thread::yield_now();
+                }
+            }
             let mut x = v;
             for _ in 0..256 {
                 x = x.wrapping_mul(6364136223846793005).wrapping_add(1);

@@ -6,14 +6,26 @@ use slime_interop::{AbiType as Abi, ExportModule};
 use slime_mir::{Module, Type};
 use std::fmt::Write as _;
 
+// Native LLVM uses i64 for lengths, strides and projection indices on
+// every CPU. Only the public header uses target-width size_t.
+pub(super) const SLICE: &str = r#"
+typedef struct { const void *ptr; uint64_t len; } __slime_slice;
+_Static_assert(offsetof(__slime_slice, len) == 8, "native slice layout");
+_Static_assert(sizeof(__slime_slice) == 16, "native slice size");
+"#;
+
 const DECLARATION: &str = r#"
 typedef struct __slime_view {
     const void *ptr;
-    size_t len, stride, alignment_mask;
+    uint64_t len, stride, alignment_mask;
     void (*load)(const void *, unsigned char *);
     void (*store)(void *, const unsigned char *);
-    void (*project)(const void *, const size_t *, size_t, struct __slime_view *);
+    void (*project)(const void *, const uint64_t *, uint64_t, struct __slime_view *);
+#if UINTPTR_MAX == UINT32_MAX
+    uint8_t padding[12];
+#endif
 } __slime_view;
+_Static_assert(sizeof(__slime_view) == 56, "native view size");
 "#;
 
 pub fn constructor(api: &ExportModule, abi: &Abi) -> String {
@@ -22,7 +34,7 @@ pub fn constructor(api: &ExportModule, abi: &Abi) -> String {
 
 /// Emit one constructor per reachable public descriptor. Prototypes allow
 /// element loaders to expand nested views regardless of declaration order.
-pub fn adapters(api: &ExportModule, mir: &mut Module) -> Result<String, String> {
+pub fn adapters(api: &ExportModule, mir: &mut Module, native32: bool) -> Result<String, String> {
     let slices = crate::native_values::register_views(api, mir);
     if mir.adapted_slice_elements.is_empty() {
         return Ok(String::new());
@@ -45,6 +57,7 @@ pub fn adapters(api: &ExportModule, mir: &mut Module) -> Result<String, String> 
             api,
             mir,
             mutable,
+            native32,
             layouts: Default::default(),
         };
         let layout = view.layout(&mut helpers, &name, elem, &storage)?;
@@ -61,6 +74,7 @@ struct View<'a> {
     api: &'a ExportModule,
     mir: &'a Module,
     mutable: bool,
+    native32: bool,
     layouts: std::collections::BTreeMap<String, String>,
 }
 
@@ -87,6 +101,7 @@ impl View<'_> {
                 api: self.api,
                 mir: self.mir,
                 encode,
+                native32: self.native32,
             }
             .transfer(abi, ty, "(*item)", "bytes")
         };
@@ -117,7 +132,7 @@ impl View<'_> {
             "0".into()
         } else {
             let _ = writeln!(helpers,
-                "static void {name}_project(const void *src, const size_t *path, size_t depth, __slime_view *out) {{
+                "static void {name}_project(const void *src, const uint64_t *path, uint64_t depth, __slime_view *out) {{
                     const {item} *item = src;
                     {project}
                     __slime_trap(13);

@@ -2,6 +2,11 @@
 //! cartridges across CLAP 1.2, browser AudioWorklet, and standalone C11 hosts,
 //! plus negative ABI checks for malformed effect signatures.
 
+#[path = "support/x07_host.rs"]
+mod x07_host;
+#[path = "support/x07_standalone.rs"]
+mod x07_standalone;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -128,16 +133,7 @@ fn synth_and_effect_build_and_match_across_three_hosts() {
         assert!(tst.status.success(), "test failed for {pkg}:\n{}\n{}", String::from_utf8_lossy(&tst.stdout), String::from_utf8_lossy(&tst.stderr));
     }
 
-    let cc_clap = Command::new("clang")
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread"])
-        .arg(format!("-I{}", root.join("runtime/slime-rt-clap").display()))
-        .arg(format!("-I{}", root.join("runtime/slime-rt-clap/include").display()))
-        .arg(root.join("tools/audio/x07_clap_host.c"))
-        .args(["-ldl", "-lm", "-o"])
-        .arg(tmp.0.join("x07_clap_host"))
-        .output()
-        .expect("compile x07_clap_host");
-    assert!(cc_clap.status.success(), "x07_clap_host compile failed:\n{}", String::from_utf8_lossy(&cc_clap.stderr));
+    let clap_host = x07_host::build_clap_host(&root, &root.join("tools/audio/x07_clap_host.c"), &tmp.0);
 
     for (kind, stem, expect_in) in [
         ("synth", "slime_audio_synth", false),
@@ -155,7 +151,7 @@ fn synth_and_effect_build_and_match_across_three_hosts() {
         fs::copy(src_pkg.join("src/main.slime"), pkg.join("src/main.slime"))
             .expect("copy staged main.slime");
         let clap_dir = tmp.0.join(format!("{stem}_clap"));
-        let wkl_dir = tmp.0.join(format!("{stem}_wkl"));
+        let wkl_dir = tmp.0.join(format!("{stem} worklet #1"));
         let c_dir = tmp.0.join(format!("{stem}_c"));
 
         for (target, dir, extra) in [
@@ -191,7 +187,7 @@ fn synth_and_effect_build_and_match_across_three_hosts() {
         let wkl_pcm = tmp.0.join(format!("{stem}_wkl.pcm"));
         let sa_pcm = tmp.0.join(format!("{stem}_sa.pcm"));
 
-        let run_clap = Command::new(tmp.0.join("x07_clap_host"))
+        let run_clap = Command::new(&clap_host)
             .args(["--kind", kind, "--frames", "64", "--blocks", "4000", "--unload-cycles", "10", "--report-only"])
             .arg("--out-pcm")
             .arg(&clap_pcm)
@@ -213,27 +209,9 @@ fn synth_and_effect_build_and_match_across_three_hosts() {
         assert!(run_wkl.status.success(), "x07_worklet_verify {kind} failed:\n{}\n{}", String::from_utf8_lossy(&run_wkl.stdout), String::from_utf8_lossy(&run_wkl.stderr));
 
         // Compile standalone C11 host directly against generated C header + LLVM IR + cr math.
-        let mode_flag = if expect_in { "-DX07_HOST_EFFECT" } else { "-DX07_HOST_SYNTH" };
-        let sa_bin = tmp.0.join(format!("x07_sa_{kind}"));
-        let cr_dir = root.join("crates/slime-llvm/src/wasm_math/cr");
-        let cc_sa = Command::new("clang")
-            .args(["-std=c11", "-O2", "-Wno-override-module", "-pthread", mode_flag])
-            .arg(format!("-I{}", c_dir.display()))
-            .arg(format!("-I{}", cr_dir.display()))
-            .arg(root.join("tools/audio/x07_standalone_host.c"))
-            .arg(c_dir.join(format!("{stem}.ll")))
-            .arg(cr_dir.join("slime_math_f32.c"))
-            .arg(cr_dir.join("slime_math_f64.c"))
-            .arg(cr_dir.join("slime_math_bf.c"))
-            .arg(cr_dir.join("slime_math_fma.c"))
-            .arg(cr_dir.join("slime_math_fmod.c"))
-            .arg(cr_dir.join("slime_math_half.c"))
-            .args(["-lm", "-o"])
-            .arg(&sa_bin)
-            .output()
-            .expect("compile standalone host");
-        assert!(cc_sa.status.success(), "standalone compile {kind} failed:\n{}", String::from_utf8_lossy(&cc_sa.stderr));
-
+        let sa_bin = x07_standalone::build_standalone(
+            &root, &root.join("tools/audio/x07_standalone_host.c"), &c_dir, stem, expect_in,
+        );
         let run_sa = Command::new(&sa_bin)
             .args(["--frames", "64", "--blocks", "4000", "--report-only", "--out-pcm"])
             .arg(&sa_pcm)

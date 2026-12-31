@@ -11,14 +11,20 @@ pub(crate) fn stage_call_results(module: &mut Module, fi: usize) {
         let Terminator::Call { dst: Some(dst), next, span, .. } = term else {
             continue;
         };
-        let Ok((ty, _)) = place_type(module, f, dst) else { continue };
-        let mut reads_dst = false;
-        visit_term_uses_and_def(term, |p| {
-            reads_dst |= place_mentions_local(p, dst.local);
-        });
-        if dst.is_plain_local() && (!module.type_needs_drop(&ty) || !reads_dst) {
-            continue;
+        if dst.is_plain_local() {
+            let Some(local) = f.locals.get(dst.local.index()) else { continue };
+            if !module.type_needs_drop(&local.ty) {
+                continue;
+            }
+            let mut reads_dst = false;
+            visit_term_uses_and_def(term, |p| {
+                reads_dst |= place_mentions_local(p, dst.local);
+            });
+            if !reads_dst {
+                continue;
+            }
         }
+        let Ok((ty, _)) = place_type(module, f, dst) else { continue };
         let (place, next, span) = (dst.clone(), *next, *span);
         let f = &mut module.functions[fi];
         let tmp = f.add_local("call_result", ty, false, span);
@@ -91,6 +97,7 @@ pub fn check_and_insert_drops_reusing(
     }
 }
 
+#[derive(Default)]
 pub(crate) struct DropPlan {
     /// (block, statement) -> (old destination sub-places, optional RHS staging type).
     pub(crate) before_stmt: BTreeMap<(usize, usize), (Vec<Place>, Option<Type>)>,
@@ -344,6 +351,14 @@ pub(crate) fn entry_states<'a>(
                 continue;
             }
             dirty[b] = false;
+            // This pass only propagates facts to successors. The final pass
+            // still checks every reachable exit and emits its exact drops.
+            if matches!(
+                func.blocks[b].terminator,
+                Terminator::Return { .. } | Terminator::Trap { .. } | Terminator::Unreachable { .. }
+            ) {
+                continue;
+            }
             let Some(mut state) = in_states[b].clone() else {
                 continue;
             };
@@ -434,6 +449,23 @@ pub(crate) fn analyze_function(module: &Module, func: &Function) -> Analysis {
 
     let (rpo, in_cycle) = control_flow::order_and_cycles(func);
     let liveness = compute_liveness(func, &rpo, &in_cycle);
+    // In a forward chain each destination has exactly one reachable
+    // predecessor. There are no joins or edge drops, and block order is
+    // already diagnostic order. Carry the state through each call once.
+    if rpo.windows(2).all(|pair| pair[0] < pair[1])
+        && rpo.iter().all(|&b| !in_cycle[b] && !matches!(
+            func.blocks[b].terminator, Terminator::Branch { .. } | Terminator::SwitchInt { .. }
+        ))
+    {
+        let mut state = FlowState::entry_for(func, &liveness.indices, &liveness.single_def);
+        let mut plan = DropPlan::default();
+        for b in rpo {
+            prune_dead_borrows(&mut state, &liveness.live_in[b]);
+            transfer_block(module, func, b, &mut state, &liveness, &mut diags, Some(&mut plan));
+        }
+        let plan = diags.is_empty().then_some(plan);
+        return (diags, plan);
+    }
     let in_states = entry_states(module, func, &rpo, &liveness);
     let n = func.blocks.len();
 
@@ -443,11 +475,7 @@ pub(crate) fn analyze_function(module: &Module, func: &Function) -> Analysis {
     let has_drop_types = func.locals.iter().any(|local| module.type_needs_drop(&local.ty));
 
     // Final pass: collect exact diagnostics and drop insertion plan.
-    let mut plan = DropPlan {
-        before_stmt: BTreeMap::new(),
-        before_term: Vec::new(),
-        on_edge: Vec::new(),
-    };
+    let mut plan = DropPlan::default();
 
     for b in 0..n {
         let Some(mut state) = in_states[b].clone() else {

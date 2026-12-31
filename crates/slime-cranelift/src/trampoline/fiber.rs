@@ -20,7 +20,6 @@ mod imp {
     const SC_PAGESIZE: i32 = 29;
     #[cfg(target_os = "linux")]
     const SC_PAGESIZE: i32 = 30;
-    const STACK_BYTES: usize = 256 * 1024;
     const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 
     extern "C" {
@@ -257,7 +256,9 @@ mod imp {
             unsafe {
                 let ps = sysconf(SC_PAGESIZE);
                 let guard = if ps > 0 { ps as usize } else { 4096 };
-                let total = guard + STACK_BYTES;
+                // The worker's pthread bounds do not describe this stack. Back the
+                // full JIT budget with demand-paged memory and keep a hard guard.
+                let total = guard + slime_mir::DEFAULT_TASK_STACK_MAX_BYTES;
                 let base = mmap(ptr::null_mut(), total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
                 if base == MAP_FAILED {
                     return None;
@@ -340,7 +341,6 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    const STACK_BYTES: usize = 256 * 1024;
     const FIBER_FLAG_FLOAT_SWITCH: u32 = 1;
 
     #[link(name = "kernel32")]
@@ -430,8 +430,18 @@ mod imp {
                 done: false,
                 entry: Some(entry),
             });
+            // Reserve the full task range. A zero commit size lets Windows
+            // grow it on demand as the JIT probes each page. The initial 256 KiB
+            // alone would leave no space after the runtime safety margin.
+            // SAFETY: the boxed fiber stays pinned until DeleteFiber.
             fiber.fiber = unsafe {
-                CreateFiberEx(0, STACK_BYTES, FIBER_FLAG_FLOAT_SWITCH, fiber_trampoline, (&mut *fiber as *mut Self).cast())
+                CreateFiberEx(
+                    0,
+                    slime_mir::DEFAULT_TASK_STACK_MAX_BYTES,
+                    FIBER_FLAG_FLOAT_SWITCH,
+                    fiber_trampoline,
+                    (&mut *fiber as *mut Self).cast(),
+                )
             };
             (!fiber.fiber.is_null()).then_some(fiber)
         }

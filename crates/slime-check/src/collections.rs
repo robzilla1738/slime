@@ -270,6 +270,15 @@ impl Checker<'_> {
                 (vec![], Ty::Unit, true)
             }
             Ty::VecList(_) | Ty::String if method == "reserve" => (vec![index], Ty::Unit, true),
+            Ty::Array(t, _) | Ty::Slice(t) | Ty::VecList(t) if method == "sort_by_key" => (
+                vec![Ty::Fn {
+                    params: vec![(ParamMode::Read, (**t).clone())],
+                    ret: Box::new(self.tctx.fresh(crate::ty::InferKind::General)),
+                    needs: Vec::new(),
+                }],
+                Ty::Unit,
+                true,
+            ),
             Ty::VecList(t) => match method {
                 "as_slice" | "as_mut_slice" => {
                     (vec![], Ty::Slice(t.clone()), method == "as_mut_slice")
@@ -317,15 +326,6 @@ impl Checker<'_> {
                             (ParamMode::Read, (**t).clone()),
                         ],
                         ret: Box::new(Ty::Bool),
-                        needs: Vec::new(),
-                    }],
-                    Ty::Unit,
-                    true,
-                ),
-                "sort_by_key" => (
-                    vec![Ty::Fn {
-                        params: vec![(ParamMode::Read, (**t).clone())],
-                        ret: Box::new(self.tctx.fresh(crate::ty::InferKind::General)),
                         needs: Vec::new(),
                     }],
                     Ty::Unit,
@@ -488,6 +488,7 @@ impl Checker<'_> {
                     .get(id)
                     .is_some_and(|t| matches!(self.tctx.resolve(t), Ty::MutView(_)));
                 !is_read_only_view
+                    && !(matches!(inner_receiver, Ty::Array(..) | Ty::Slice(_)) && self.is_shared_view(base))
                     && self
                         .hir
                         .local(*id)

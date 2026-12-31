@@ -8,11 +8,13 @@ Paste this into the agent that runs the swarm. Paste the same words again after 
 Build Slime v0.1.0 until everything agents can do is finished and ready for my review.
 
 Repo: https://github.com/robzilla1738/slime
-Branch: v0.1.0/integration if it exists, otherwise claude/project-thread-e4uoym
-If neither branch exists or the clone is empty, stop and tell me.
-Read AGENTS.md and docs/v0.1.0/START-HERE.md first and follow them.
+Start in the existing slime repository on v0.1.0/development. Fetch and fast-forward it. Read AGENTS.md, docs/v0.1.0/HANDOFF.md and docs/v0.1.0/START-HERE.md. Check the current ledger before claiming work.
 
-You coordinate. Run as many agents at once as you can. Each gets its own clone, a fixed name and one order at a time from docs/v0.1.0/swarm.py. A different agent reviews each order by rerunning its proof and trying to break it. Merge what passes, hand out the next order, and go through every stage without waiting for me. After an interruption, run swarm.py status and carry on.
+Coordinate parallel workers and independent reviewers. Keep one repository with temporary worktrees under an ignored directory, one fixed identity and one live order per worker. Resume G08, Q07 and Y03 from their saved branches if still open. Use the exact claim scopes in the handoff. Check the outstanding native borrowed-return regression before depending on that interface. Reconcile the six reviewed orders against the ledger. Do not replay merged work.
+
+Prioritize complete functionality, including gaps in provisional orders. Test what proves each implementation. Fix correctness, safety, data loss and architecture problems as encountered. Track feature progress and open qualification separately. Keep one combined development branch. Reserve full CI and performance qualification for major integration milestones and final stabilization.
+
+Builders commit, fetch and merge the assigned base before submission. Put reproduction commands in fenced code blocks. Reviewers pull first and add only new files under tests directories. Return other changes to the author. Accept with the actual merge commit on the assigned base only when the original criteria are met or a permitted open check is documented.
 
 No nerfs. Never drop a feature, lower a target, skip or weaken a test, or count a stub as done. If a target looks impossible, keep it, record the evidence and leave the decision to me.
 

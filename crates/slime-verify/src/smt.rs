@@ -11,6 +11,11 @@ use crate::ir::{AssignTarget, VBinOp, VExpr, VExprKind, VFunction, VPattern, VPr
 use crate::smt_int::verify_with_smt_int;
 use crate::types::{FailureKind, PointerBits, Ty, Value};
 
+mod entry;
+
+#[cfg(test)]
+mod entry_tests;
+
 /// Configuration for the SMT solver rung (rung 4).
 #[derive(Clone, Debug)]
 pub struct SmtConfig {
@@ -41,7 +46,7 @@ pub enum SmtOutcome {
         /// Exact SMT-LIB2 query emitted.
         query: String,
     },
-    /// Solver found a satisfying counterexample assignment for a failing VC.
+    /// Solver found a failing VC or checked every input of a concrete failure.
     Counterexample {
         /// Exact failure category of the violated VC.
         kind: FailureKind,
@@ -80,6 +85,10 @@ pub enum SmtOutcome {
 
 /// Verifies `program.target` across all inputs using Z3 over exact bit-vectors and arrays.
 pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
+    verify_with_step_limit(program, cfg, crate::LadderConfig::default().max_eval_steps)
+}
+
+pub(crate) fn verify_with_step_limit(program: &VProgram, cfg: &SmtConfig, max_steps: usize) -> SmtOutcome {
     let z3 = resolve_z3_bin(cfg.z3_bin.as_deref());
     let Some(z3_path) = z3 else {
         return SmtOutcome::Unavailable {
@@ -115,17 +124,15 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
         }
     }
 
-    // Multi-loop quantified functions with slice-mutating `if` branches explode when merged into
-    // one monolithic `(ite ...)` array query; split into `ite`-free straight-line paths directly.
+    // Separate loop paths before solving a large quantified function.
+    // Guarded stores can still share the proof of the following loops.
     if has_quantified_multi_loop(&program.target) {
         let budget = rem_ms();
         if budget > 0 {
             if let Some(outcome) =
-                verify_with_branch_splits(program, &z3_path, budget, cfg.timeout_ms)
+                verify_with_branch_splits(program, &z3_path, budget, cfg.timeout_ms, max_steps)
             {
-                if matches!(outcome, SmtOutcome::Proved { .. } | SmtOutcome::Timeout { .. }) {
-                    return outcome;
-                }
+                return outcome;
             }
         }
     }
@@ -247,7 +254,7 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
         Z3Run::Timeout => {
             let fb_budget = rem_ms();
             if fb_budget > 0 {
-                if let Some(outcome) = verify_with_branch_splits(program, &z3_path, fb_budget, cfg.timeout_ms) {
+                if let Some(outcome) = verify_with_branch_splits(program, &z3_path, fb_budget, cfg.timeout_ms, max_steps) {
                     return outcome;
                 }
             }
@@ -295,6 +302,7 @@ fn verify_with_branch_splits(
     z3_path: &str,
     budget_ms: u64,
     limit_ms: u64,
+    max_steps: usize,
 ) -> Option<SmtOutcome> {
     let deadline = Instant::now() + Duration::from_millis(budget_ms);
     let rem_ms = || deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
@@ -504,6 +512,7 @@ fn verify_with_branch_splits(
     // threads stall at tier barriers.
     let qfi_fallback: std::sync::Mutex<Vec<ScopeJob>> = std::sync::Mutex::new(Vec::new());
     let qfi_retry_t1: std::sync::Mutex<Vec<QfBatchJob>> = std::sync::Mutex::new(Vec::new());
+    let saw_sat = std::sync::atomic::AtomicBool::new(false);
     if !qf_group_jobs.is_empty() || !qfi_scopes.is_empty() {
         enum P1Item<'a> {
             Qfg(&'a QfBatchJob),
@@ -550,6 +559,7 @@ fn verify_with_branch_splits(
         );
         thread::scope(|s| {
             for bucket in buckets {
+                let saw_sat = &saw_sat;
                 s.spawn(move || {
                     let b = rem_ms_ref();
                     if b == 0 {
@@ -573,9 +583,7 @@ fn verify_with_branch_splits(
                                     Some((lia, _)) => lia,
                                     None => sc.clone(),
                                 };
-                                combined.push_str("(set-option :timeout 450)\n");
-                                combined.push_str(&q);
-                                combined.push_str(&format!("\n(echo \"__SLIME_QEND_{idx}__\")\n(reset)\n"));
+                                append_isolated_check(&mut combined, idx, &q, 450);
                                 metas.push(Meta::Qfg(*li, *dl, *al, vcs));
                             }
                             P1Item::Qfi((li, dl, al, prefix, cases)) => {
@@ -631,6 +639,9 @@ fn verify_with_branch_splits(
                         if v == ResetVerdict::Unsat {
                             continue;
                         }
+                        if v == ResetVerdict::Sat {
+                            saw_sat.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         match meta {
                             Meta::Qfg(li, dl, al, vcs) => {
                                 if let Some(inst_qfg) = leaves_ref[li].render_check_qf_group_inst(vcs, dl, al, &caches_ref[li]) {
@@ -663,6 +674,13 @@ fn verify_with_branch_splits(
             }
         });
     }
+    // A relaxed SAT result can be spurious. Before issuing the expensive
+    // retries, check whether a reachable input violates the original contract.
+    if saw_sat.into_inner() {
+        if let Some(witness) = entry::search(&leaves[0], z3_path, rem_ms(), max_steps) {
+            return Some(witness);
+        }
+    }
     enum WorkItem {
         Qf {
             script: String,
@@ -674,10 +692,41 @@ fn verify_with_branch_splits(
             cap_ms: u64,
         },
         QfBatch(Vec<QfBatchJob>),
+        AllBatch(Vec<ScopeJob>),
         All {
             script: String,
             meta: Option<ScopeMeta>,
         },
+    }
+    fn all_budget(meta: &Option<ScopeMeta>, remaining: u64) -> u64 {
+        match meta {
+            Some((_, _, _, g)) if g.len() >= 10 => remaining.min(100),
+            Some((_, _, _, g)) if g.len() > 1 => remaining.min(1_200),
+            Some((_, _, _, g))
+                if g[0].formula.contains("probe_dist0") || g[0].formula.contains("(exists ") =>
+            {
+                remaining.min(600)
+            }
+            _ => remaining,
+        }
+    }
+    // Singleton checks do not need models. Share process startup across a
+    // handful of them, with independent solver contexts and unchanged caps.
+    fn singleton_jobs(jobs: Vec<ScopeJob>, workers: usize) -> Vec<WorkItem> {
+        let size = jobs.len().div_ceil(workers).clamp(1, 6);
+        let mut items = Vec::new();
+        let mut jobs = jobs.into_iter();
+        while let Some((script, meta)) = jobs.next() {
+            if size == 1 || jobs.len() == 0 {
+                items.push(WorkItem::All { script, meta });
+            } else {
+                let mut chunk = Vec::with_capacity(size);
+                chunk.push((script, meta));
+                chunk.extend(jobs.by_ref().take(size - 1));
+                items.push(WorkItem::AllBatch(chunk));
+            }
+        }
+        items
     }
     struct QueueState {
         items: std::collections::VecDeque<WorkItem>,
@@ -720,13 +769,17 @@ fn verify_with_branch_splits(
             }
         }
     }
+    let mut singles = Vec::new();
     for (script, meta) in job_scripts {
         if meta.is_none() {
             initial_items.push_front(WorkItem::All { script, meta });
+        } else if matches!(&meta, Some((_, _, _, g)) if g.len() == 1) {
+            singles.push((script, meta));
         } else {
             initial_items.push_back(WorkItem::All { script, meta });
         }
     }
+    initial_items.extend(singleton_jobs(singles, max_workers));
     let total_init = initial_items.len();
     let qstate = std::sync::Mutex::new(QueueState {
         items: initial_items,
@@ -777,13 +830,11 @@ fn verify_with_branch_splits(
                             // falls back to standalone `WorkItem::Qf` (and then `WorkItem::All`).
                             let mut combined = String::new();
                             for (idx, job) in bucket.iter().enumerate() {
-                                let q = match qf_aufbv_to_auflia(&job.0) {
+                                let q = match render_auflia(&job.0, AufliaCheck::Retry) {
                                     Some((lia, _)) => lia,
                                     None => job.0.clone(),
                                 };
-                                combined.push_str("(set-option :timeout 700)\n");
-                                combined.push_str(&q);
-                                combined.push_str(&format!("\n(echo \"__SLIME_QEND_{idx}__\")\n(reset)\n"));
+                                append_isolated_check(&mut combined, idx, &q, 700);
                             }
                             let verdicts = run_z3_sentinel_script(z3_path, &combined, bucket.len(), b);
                             for ((script, li, dl, al, vcs), v) in bucket.into_iter().zip(verdicts) {
@@ -848,18 +899,27 @@ fn verify_with_branch_splits(
                                 }
                             }
                         },
-                        WorkItem::All { script, meta } => {
-                            let batch_b = match &meta {
-                                Some((_, _, _, g)) if g.len() >= 10 => b.min(100),
-                                Some((_, _, _, g)) if g.len() > 1 => b.min(1_200),
-                                Some((_, _, _, g))
-                                    if g[0].formula.contains("probe_dist0")
-                                        || g[0].formula.contains("(exists ") =>
-                                {
-                                    b.min(600)
+                        WorkItem::AllBatch(jobs) => {
+                            let mut combined = String::new();
+                            for (idx, (script, meta)) in jobs.iter().enumerate() {
+                                append_isolated_check(&mut combined, idx, script, all_budget(meta, b));
+                            }
+                            let results = run_z3_sentinel_script(z3_path, &combined, jobs.len(), b);
+                            // These items have already passed exact script deduplication.
+                            // All inconclusive results use the original standalone path.
+                            if let Ok(mut st) = qstate.lock() {
+                                st.inflight = st.inflight.saturating_sub(1);
+                                for ((script, meta), v) in jobs.into_iter().zip(results).rev() {
+                                    if v != ResetVerdict::Unsat {
+                                        st.items.push_front(WorkItem::All { script, meta });
+                                    }
                                 }
-                                _ => b,
-                            };
+                            }
+                            qcv.notify_all();
+                            continue;
+                        }
+                        WorkItem::All { script, meta } => {
+                            let batch_b = all_budget(&meta, b);
                             match run_z3(z3_path, &script, batch_b) {
                                 Z3Run::Unsat => {}
                                 Z3Run::Timeout | Z3Run::Unknown(_) => {
@@ -868,6 +928,7 @@ fn verify_with_branch_splits(
                                             // Fan out timed-out multi-VC `ALL` batches onto the
                                             // work-stealing queue so all workers share the load.
                                             let leaf = &leaves[*li];
+                                            let mut singles = Vec::with_capacity(group.len());
                                             let has_pd0_ax = leaf.axioms.iter().take(*al).any(|a| a.contains("probe_dist0"));
                                             for vc in group {
                                                 let s_vc = if has_pd0_ax
@@ -879,19 +940,13 @@ fn verify_with_branch_splits(
                                                 } else {
                                                     leaf.render_check_prefix(std::slice::from_ref(vc), false, *dl, *al)
                                                 };
-                                                spawned.push(WorkItem::All {
-                                                    script: s_vc,
-                                                    meta: Some((*li, *dl, *al, vec![vc.clone()])),
-                                                });
+                                                singles.push((s_vc, Some((*li, *dl, *al, vec![vc.clone()]))));
                                             }
                                             if let Ok(mut st) = qstate.lock() {
                                                 st.inflight = st.inflight.saturating_sub(1);
-                                                for next in spawned.into_iter().rev() {
-                                                    if let WorkItem::All { script, .. } = &next {
-                                                        if st.seen.insert(script.clone()) {
-                                                            st.items.push_front(next);
-                                                        }
-                                                    }
+                                                singles.retain(|(script, _)| st.seen.insert(script.clone()));
+                                                for next in singleton_jobs(singles, workers).into_iter().rev() {
+                                                    st.items.push_front(next);
                                                 }
                                             }
                                             qcv.notify_all();
@@ -950,7 +1005,7 @@ fn verify_with_branch_splits(
                                         st.items.push_front(next);
                                     }
                                 }
-                                WorkItem::Qf { .. } | WorkItem::QfBatch(_) => st.items.push_front(next),
+                                _ => st.items.push_front(next),
                             }
                         }
                     }
@@ -1156,7 +1211,13 @@ pub(crate) enum Z3RawStatus {
 }
 
 pub(crate) fn run_z3_raw(z3_path: &str, script: &str, timeout_ms: u64) -> Z3RawStatus {
-    match run_z3(z3_path, script, timeout_ms) {
+    // Integer queries share a single proof deadline. Do not add the normal
+    // process-exit grace period to their remaining time.
+    if timeout_ms == 0 {
+        return Z3RawStatus::Timeout;
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    match run_z3_with_deadline(z3_path, script, timeout_ms, Some(deadline)) {
         Z3Run::Unsat => Z3RawStatus::Unsat,
         Z3Run::Sat(_) => Z3RawStatus::Sat,
         Z3Run::Unknown(s) => Z3RawStatus::Unknown(s),
@@ -1171,11 +1232,25 @@ enum Z3Run {
     Timeout,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+fn append_isolated_check(stream: &mut String, idx: usize, script: &str, cap_ms: u64) {
+    stream.push_str(&format!("(set-option :timeout {cap_ms})\n"));
+    stream.push_str(script);
+    stream.push_str(&format!("\n(echo \"__SLIME_QEND_{idx}__\")\n(reset)\n"));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResetVerdict {
     Unsat,
     Sat,
     Other,
+}
+
+fn read_solver_output(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<std::io::Result<String>> {
+    thread::spawn(move || {
+        let mut buf = String::new();
+        pipe.read_to_string(&mut buf)?;
+        Ok(buf)
+    })
 }
 
 fn run_z3_sentinel_script(
@@ -1184,7 +1259,7 @@ fn run_z3_sentinel_script(
     count: usize,
     total_budget_ms: u64,
 ) -> Vec<ResetVerdict> {
-    let mut results = vec![ResetVerdict::Other; count];
+    let results = vec![ResetVerdict::Other; count];
     if count == 0 {
         return results;
     }
@@ -1198,36 +1273,22 @@ fn run_z3_sentinel_script(
         Ok(c) => c,
         Err(_) => return results,
     };
-    if let Some(mut stdin) = child.stdin.take() {
+    let input = child.stdin.take().map(|mut stdin| {
         let payload = combined.as_bytes().to_vec();
-        thread::spawn(move || {
-            let _ = stdin.write_all(&payload);
-        });
-    }
-    let out_handle = child.stdout.take().map(|mut out| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = out.read_to_string(&mut buf);
-            buf
-        })
+        thread::spawn(move || stdin.write_all(&payload))
     });
-    let err_handle = child.stderr.take().map(|mut err| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = err.read_to_string(&mut buf);
-            buf
-        })
-    });
+    let out_handle = child.stdout.take().map(read_solver_output);
+    let err_handle = child.stderr.take().map(read_solver_output);
     let deadline = Instant::now() + Duration::from_millis(total_budget_ms.max(1));
     let mut polls = 0u32;
-    loop {
+    let succeeded = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break;
+                    break false;
                 }
                 thread::sleep(Duration::from_millis(if polls < 25 { 1 } else { 5 }));
                 polls = polls.saturating_add(1);
@@ -1235,40 +1296,50 @@ fn run_z3_sentinel_script(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break;
+                break false;
             }
         }
+    };
+    let sent = input.and_then(|h| h.join().ok());
+    let received = out_handle.and_then(|h| h.join().ok());
+    let diagnostics = err_handle.and_then(|h| h.join().ok());
+    let (Some(Ok(())), Some(Ok(stdout)), Some(Ok(stderr))) = (sent, received, diagnostics) else {
+        return results;
+    };
+    // Require a clean process and an exact stream of answer/marker pairs.
+    // A diagnostic can belong to a shared scope, so discard the entire
+    // stream on any framing or process failure. Retry jobs independently.
+    if !succeeded || !stderr.is_empty() {
+        return results;
     }
-    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let _ = err_handle.and_then(|h| h.join().ok());
-    let mut last_verdict: Option<&str> = None;
-    let mut saw_error = false;
-    for raw in stdout.lines() {
-        let line = raw.trim();
-        if let Some(rest) = line.strip_prefix("\"__SLIME_QEND_").and_then(|s| s.strip_suffix("__\""))
-            .or_else(|| line.strip_prefix("__SLIME_QEND_").and_then(|s| s.strip_suffix("__")))
-        {
-            if let Ok(idx) = rest.parse::<usize>() {
-                if idx < results.len() && !saw_error {
-                    results[idx] = match last_verdict {
-                        Some("unsat") => ResetVerdict::Unsat,
-                        Some("sat") => ResetVerdict::Sat,
-                        _ => ResetVerdict::Other,
-                    };
-                }
-            }
-            last_verdict = None;
-            saw_error = false;
-        } else if line.starts_with("(error") {
-            saw_error = true;
-        } else if matches!(line, "unsat" | "sat" | "unknown") {
-            last_verdict = Some(line);
+    let mut lines = stdout.lines().map(str::trim).filter(|s| !s.is_empty());
+    let mut answers = Vec::with_capacity(count);
+    for idx in 0..count {
+        answers.push(match lines.next() {
+            Some("unsat") => ResetVerdict::Unsat,
+            Some("sat") => ResetVerdict::Sat,
+            Some("unknown") => ResetVerdict::Other,
+            _ => return results,
+        });
+        let Some(line) = lines.next() else {
+            return results;
+        };
+        let marker = line.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(line);
+        if marker != format!("__SLIME_QEND_{idx}__") {
+            return results;
         }
     }
-    results
+    if lines.next().is_some() {
+        return results;
+    }
+    answers
 }
 
 fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
+    run_z3_with_deadline(z3_path, script, timeout_ms, None)
+}
+
+fn run_z3_with_deadline(z3_path: &str, script: &str, timeout_ms: u64, deadline: Option<Instant>) -> Z3Run {
     let z3_secs = timeout_ms.div_ceil(1000).max(1);
     let mut child = match Command::new(z3_path)
         .args(["-in", "-smt2", &format!("-T:{z3_secs}")])
@@ -1281,38 +1352,30 @@ fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
         Err(e) => return Z3Run::Unknown(format!("failed to spawn z3: {e}")),
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let timeout_hdr = format!("(set-option :timeout {timeout_ms})\n");
-        if stdin.write_all(timeout_hdr.as_bytes()).is_err()
-            || stdin.write_all(script.as_bytes()).is_err()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Z3Run::Unknown("failed writing query to z3 stdin".to_owned());
-        }
+    // Drain both pipes before sending the query. A malformed script can
+    // emit diagnostics before the solver finishes reading stdin.
+    let out_handle = child.stdout.take().map(read_solver_output);
+    let err_handle = child.stderr.take().map(read_solver_output);
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Z3Run::Unknown("missing z3 stdin".to_owned());
+    };
+    let timeout_hdr = format!("(set-option :timeout {timeout_ms})\n");
+    if stdin.write_all(timeout_hdr.as_bytes()).is_err() || stdin.write_all(script.as_bytes()).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Z3Run::Unknown("failed writing query to z3 stdin".to_owned());
     }
+    drop(stdin);
 
-    // Drain stdout and stderr concurrently so large Z3 models (>64 KiB) never deadlock the pipe.
-    let out_handle = child.stdout.take().map(|mut out| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = out.read_to_string(&mut buf);
-            buf
-        })
+    let deadline = deadline.unwrap_or_else(|| {
+        Instant::now() + Duration::from_millis(timeout_ms.saturating_add(250))
     });
-    let err_handle = child.stderr.take().map(|mut err| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = err.read_to_string(&mut buf);
-            buf
-        })
-    });
-
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.saturating_add(250));
     let mut polls = 0u32;
-    loop {
+    let succeeded = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
@@ -1334,10 +1397,25 @@ fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
                 return Z3Run::Unknown(format!("error waiting for z3: {e}"));
             }
         }
-    }
+    };
 
-    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let out = out_handle.and_then(|h| h.join().ok());
+    let err = err_handle.and_then(|h| h.join().ok());
+    let (Some(Ok(stdout)), Some(Ok(stderr))) = (out, err) else {
+        return Z3Run::Unknown("failed reading z3 output".to_owned());
+    };
+    // A model-free standalone retry must meet the same standard as a batch.
+    // Model requests have a distinct protocol below: Z3 can report an
+    // unavailable model after UNSAT when a script ends in (get-model).
+    if !script.trim_end().ends_with("(get-model)") {
+        return match stdout.trim() {
+            "unsat" if succeeded && stderr.is_empty() => Z3Run::Unsat,
+            "sat" if succeeded && stderr.is_empty() => Z3Run::Sat(stdout),
+            "timeout" => Z3Run::Timeout,
+            "unknown" => Z3Run::Unknown("z3 returned unknown".to_owned()),
+            _ => Z3Run::Unknown(format!("invalid z3 reply: {} {}", stdout.trim(), stderr.trim())),
+        };
+    }
     let first = stdout.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     match first {
         "unsat" => Z3Run::Unsat,
@@ -1425,6 +1503,20 @@ struct Vc {
     axiom_len: usize,
 }
 
+impl Vc {
+    // An unconditional invariant has no outer path predicate. Its universal
+    // conclusion can use the same instantiation as (=> true (forall ...)).
+    fn guarded_goal(&self) -> Option<(Sexp, Sexp)> {
+        let [form]: [Sexp; 1] = parse_sexps(&self.formula).try_into().ok()?;
+        let Sexp::List(parts) = form else { return None };
+        if matches!(parts.first(), Some(Sexp::Atom(op)) if op == "forall") {
+            return Some((Sexp::Atom("true".to_owned()), Sexp::List(parts)));
+        }
+        let [head, guard, goal]: [Sexp; 3] = parts.try_into().ok()?;
+        matches!(head, Sexp::Atom(op) if op == "=>").then_some((guard, goal))
+    }
+}
+
 #[derive(Clone)]
 struct ParamSym {
     name: String,
@@ -1497,13 +1589,10 @@ impl<'a> EncodedQuery<'a> {
         if self.decls.iter().take(decl_len).any(|d| d.contains("__slime_sk_") || d.contains("__slime_esk_")) {
             return false;
         }
-        let Some(Sexp::List(imp)) = parse_sexps(&vc.formula).into_iter().next() else {
+        let Some((_, goal)) = vc.guarded_goal() else {
             return false;
         };
-        if imp.len() != 3 || !matches!(&imp[0], Sexp::Atom(op) if op == "=>") {
-            return false;
-        }
-        let (binders, _, _) = peel_forall_guards(&imp[2], 2);
+        let (binders, _, _) = peel_forall_guards(&goal, 2);
         !binders.is_empty()
     }
 
@@ -1581,7 +1670,7 @@ impl<'a> EncodedQuery<'a> {
             collect_selected_base_arrays(&full, &vars[0].0, &arr_alias, &arr_indices, &mut terms);
             let mut conj = Vec::new();
             for term in terms {
-                let s = sexp_subst(&full, &vars[0].0, &term).to_smt();
+                let s = full.substituted_smt(&vars[0].0, &term);
                 if !needs_logic_all(&s) && !conj.contains(&s) {
                     conj.push(s);
                 }
@@ -1659,15 +1748,8 @@ impl<'a> EncodedQuery<'a> {
         axiom_len: usize,
         cache: &ParsedLeafCache,
     ) -> Option<String> {
-        let vc_sexp = parse_sexps(&vc.formula).into_iter().next()?;
-        let Sexp::List(imp_parts) = vc_sexp else {
-            return None;
-        };
-        if imp_parts.len() != 3 || !matches!(&imp_parts[0], Sexp::Atom(op) if op == "=>") {
-            return None;
-        }
-        let hyp = &imp_parts[1];
-        let (sk_binders, sk_guards, cur) = peel_forall_guards(&imp_parts[2], 2);
+        let (hyp, goal) = vc.guarded_goal()?;
+        let (sk_binders, sk_guards, cur) = peel_forall_guards(&goal, 2);
         if sk_binders.is_empty() {
             return None;
         }
@@ -1736,7 +1818,7 @@ impl<'a> EncodedQuery<'a> {
                 let mut conj = Vec::new();
                 for (_, st, sk) in &sk_binders {
                     if &vars[0].1 == st {
-                        let s = sexp_subst(&full, &vars[0].0, sk).to_smt();
+                        let s = full.substituted_smt(&vars[0].0, sk);
                         if !needs_logic_all(&s) && !conj.contains(&s) {
                             conj.push(s);
                         }
@@ -1784,13 +1866,13 @@ impl<'a> EncodedQuery<'a> {
                 hyps.push(sg.to_owned());
             }
             for g in guards {
-                let gs = sexp_subst(&g, &vars[0].0, sk0).to_smt();
+                let gs = g.substituted_smt(&vars[0].0, sk0);
                 if needs_logic_all(&gs) {
                     return;
                 }
                 hyps.push(gs);
             }
-            let bs = sexp_subst(&sexp_subst(ebody, &vars[0].0, sk0), &ev, &esk).to_smt();
+            let bs = sexp_subst(ebody, &vars[0].0, sk0).substituted_smt(&ev, &esk);
             if needs_logic_all(&bs) {
                 return;
             }
@@ -1943,15 +2025,8 @@ impl<'a> EncodedQuery<'a> {
         // `forall x. G1(x) => forall y. G2(x, y) => R` and `forall x. G(x) => exists y. B(x, y)`):
         // Skolemize outer `forall` binder(s) to `__slime_sk_0`, `__slime_sk_1`, assert their guards,
         // and apply universal instantiation (`∀x. P(x) ⊢ P(c)`) to matching antecedent `forall`s.
-        let vc_sexp = parse_sexps(&vc.formula).into_iter().next()?;
-        let Sexp::List(imp_parts) = vc_sexp else {
-            return None;
-        };
-        if imp_parts.len() != 3 || !matches!(&imp_parts[0], Sexp::Atom(op) if op == "=>") {
-            return None;
-        }
-        let hyp = &imp_parts[1];
-        let (sk_binders, sk_guards, cur) = peel_forall_guards(&imp_parts[2], 2);
+        let (hyp, goal) = vc.guarded_goal()?;
+        let (sk_binders, sk_guards, cur) = peel_forall_guards(&goal, 2);
         if sk_binders.is_empty() {
             return None;
         }
@@ -2033,7 +2108,7 @@ impl<'a> EncodedQuery<'a> {
                         {
                             for (_, _, sk) in &sk_binders {
                                 for (a, b) in [(sk.as_str(), term.as_str()), (term.as_str(), sk.as_str())] {
-                                    let s = sexp_subst(&sexp_subst(&full, &vars[0].0, a), &vars[1].0, b).to_smt();
+                                    let s = sexp_subst(&full, &vars[0].0, a).substituted_smt(&vars[1].0, b);
                                     if !needs_logic_all(&s) && !conj.contains(&s) {
                                         conj.push(s);
                                     }
@@ -2049,7 +2124,7 @@ impl<'a> EncodedQuery<'a> {
                         collect_bvult_hi_minus_one(&full, &vars[0].0, ptr_bits, &mut extra_terms);
                     }
                     for term in extra_terms {
-                        let s = sexp_subst(&full, &vars[0].0, &term).to_smt();
+                        let s = full.substituted_smt(&vars[0].0, &term);
                         if !needs_logic_all(&s) && !conj.contains(&s) {
                             conj.push(s);
                         }
@@ -2065,7 +2140,7 @@ impl<'a> EncodedQuery<'a> {
                 let mut conj = Vec::new();
                 for (_, st, sk) in &sk_binders {
                     if &vars[0].1 == st {
-                        let s = sexp_subst(&full, &vars[0].0, sk).to_smt();
+                        let s = full.substituted_smt(&vars[0].0, sk);
                         if !needs_logic_all(&s) && !conj.contains(&s) {
                             conj.push(s);
                         }
@@ -2078,7 +2153,7 @@ impl<'a> EncodedQuery<'a> {
                         collect_bvult_hi_minus_one(&full, &vars[0].0, ptr_bits, &mut extra_terms);
                     }
                     for term in extra_terms {
-                        let s = sexp_subst(&full, &vars[0].0, &term).to_smt();
+                        let s = full.substituted_smt(&vars[0].0, &term);
                         if !needs_logic_all(&s) && !conj.contains(&s) {
                             conj.push(s);
                         }
@@ -2107,7 +2182,7 @@ impl<'a> EncodedQuery<'a> {
                         continue;
                     }
                     for (a, b) in [(sk0.as_str(), term.as_str()), (term.as_str(), sk0.as_str())] {
-                        let s = sexp_subst(&sexp_subst(&full, &vars[0].0, a), &vars[1].0, b).to_smt();
+                        let s = sexp_subst(&full, &vars[0].0, a).substituted_smt(&vars[1].0, b);
                         if !needs_logic_all(&s) && !conj.contains(&s) {
                             conj.push(s);
                         }
@@ -2155,13 +2230,13 @@ impl<'a> EncodedQuery<'a> {
                 hyps.push(sg.to_owned());
             }
             for g in guards {
-                let gs = sexp_subst(&g, &vars[0].0, sk0).to_smt();
+                let gs = g.substituted_smt(&vars[0].0, sk0);
                 if needs_logic_all(&gs) {
                     return;
                 }
                 hyps.push(gs);
             }
-            let bs = sexp_subst(&sexp_subst(ebody, &vars[0].0, sk0), &ev, &esk).to_smt();
+            let bs = sexp_subst(ebody, &vars[0].0, sk0).substituted_smt(&ev, &esk);
             if needs_logic_all(&bs) {
                 return;
             }
@@ -2547,14 +2622,12 @@ impl<'a> EncodedQuery<'a> {
         out
     }
 
-    /// Soundly witnesses satisfiability of `self.preconds` when the full vacuity query returns
-    /// `unknown` (e.g. quantified slice preconditions). Includes all axioms emitted while encoding
+    /// Entry conditions for both vacuity checks and witness generation.
+    /// Includes all axioms emitted while encoding
     /// `requires` (`..self.pre_axiom_len`), any transitive `(= sym rhs)` / `(=> sym rhs)` axiom
     /// definitions referenced by `self.preconds`, and any referenced `probe_dist0` / `dec_val`
-    /// axioms. Only returns `true` on an explicit `sat` result from Z3 with `mbqi=true`; pinning
-    /// `*_len_*` to a small size only strengthens the query, so `sat` still proves non-vacuity
-    /// while `unsat`/`unknown` never falsely flag vacuity.
-    fn try_prove_preconds_sat(&self, z3_path: &str, rem_ms: &dyn Fn() -> u64) -> bool {
+    /// axioms. A witness must also bind inputs unused by the preconditions.
+    fn precondition_query(&self, bind_inputs: bool) -> (String, Vec<String>) {
         let pre_len = self.pre_axiom_len.min(self.axioms.len());
         let mut need: BTreeSet<&str> = BTreeSet::new();
         let mut stack: Vec<&str> = Vec::new();
@@ -2614,6 +2687,18 @@ impl<'a> EncodedQuery<'a> {
                 }
             }
         }
+        if bind_inputs {
+            for param in &self.params {
+                match &param.sym {
+                    SymVal::Scalar(name) => { need.insert(name); }
+                    SymVal::Slice { arrays, len } => {
+                        need.insert(len);
+                        need.extend(arrays.iter().map(String::as_str));
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut base = String::from("(set-option :smt.mbqi true)\n(set-logic ALL)\n");
         let mut len_consts: Vec<String> = Vec::new();
         for d in &self.decls {
@@ -2647,6 +2732,13 @@ impl<'a> EncodedQuery<'a> {
             base.push_str(p);
             base.push_str(")\n");
         }
+        (base, len_consts)
+    }
+
+    /// Pinning lengths can witness non-vacuity only on explicit SAT.
+    /// UNSAT or unknown on these stronger queries says nothing about vacuity.
+    fn try_prove_preconds_sat(&self, z3_path: &str, rem_ms: &dyn Fn() -> u64) -> bool {
+        let (base, len_consts) = self.precondition_query(false);
         let pin_sizes: &[u64] = if len_consts.is_empty() { &[0] } else { &[2, 4] };
         let b = rem_ms().min(600);
         if b == 0 {
@@ -2698,6 +2790,7 @@ struct Encoder<'a> {
     all_loops_terminate: bool,
     inline_stack: Vec<String>,
     split_choices: Option<Vec<bool>>,
+    share_guarded_stores: bool,
     split_in_loop: bool,
     branch_idx: usize,
     first_unsplit_branch: Option<usize>,
@@ -2718,6 +2811,7 @@ impl<'a> Encoder<'a> {
             all_loops_terminate: true,
             inline_stack: Vec::new(),
             split_choices: None,
+            share_guarded_stores: false,
             split_in_loop: false,
             branch_idx: 0,
             first_unsplit_branch: None,
@@ -2727,6 +2821,12 @@ impl<'a> Encoder<'a> {
     fn new_split(prog: &'a VProgram, choices: Vec<bool>) -> Self {
         let mut s = Self::new(prog);
         s.split_choices = Some(choices);
+        // Only share if a loop-bearing conditional independently requires
+        // a split. Keep the original branch fallback on all other programs.
+        s.share_guarded_stores = prog.target.body.iter().any(|stmt| {
+            matches!(stmt, VStmt::If { then_body, else_body, .. }
+                if stmts_have_loop(then_body) || stmts_have_loop(else_body))
+        });
         s
     }
 
@@ -3204,7 +3304,15 @@ impl<'a> Encoder<'a> {
                 let c = self.bind_bool(c_raw, "cond");
                 let pre_active = self.bind_bool(state.active.clone(), "act");
 
+                // A straight-line store before a loop should not double
+                // every subsequent loop obligation. Encode both guards
+                // and join the written values using the exact ITE below.
+                let share = self.share_guarded_stores && !in_loop
+                    && then_body.iter().chain(else_body).all(|stmt| {
+                        matches!(stmt, VStmt::Let { .. } | VStmt::Assign { .. })
+                    });
                 let should_split = self.split_choices.is_some()
+                    && !share
                     && (!in_loop || self.split_in_loop)
                     && (stmts_mutate_slice(then_body, &state.var_tys)
                         || stmts_mutate_slice(else_body, &state.var_tys)
@@ -5204,13 +5312,21 @@ fn peel_forall_guards(
     (binders, guards, tail)
 }
 
-fn store_root_array(s: &Sexp) -> Option<&str> {
+// Find a common base for choosing universal instantiations. This does not
+// equate the arrays or replace their contents. Preserve the original
+// select/store equations even when both arms have the same underlying array.
+fn store_root_array<'a>(s: &'a Sexp, aliases: &'a BTreeMap<String, String>) -> Option<&'a str> {
     match s {
-        Sexp::Atom(name) => Some(name.as_str()),
-        Sexp::List(parts) if parts.len() == 4 && matches!(&parts[0], Sexp::Atom(op) if op == "store") => {
-            store_root_array(&parts[1])
-        }
-        _ => None,
+        Sexp::Atom(name) => Some(aliases.get(name).unwrap_or(name)),
+        Sexp::List(parts) => match parts.as_slice() {
+            [Sexp::Atom(op), array, _, _] if op == "store" => store_root_array(array, aliases),
+            [Sexp::Atom(op), _, yes, no] if op == "ite" => {
+                let left = store_root_array(yes, aliases)?;
+                let right = store_root_array(no, aliases)?;
+                (left == right).then_some(left)
+            }
+            _ => None,
+        },
     }
 }
 
@@ -5228,13 +5344,9 @@ fn collect_array_index_terms(
         for s in parse_sexps(a) {
             if let Sexp::List(parts) = &s {
                 if parts.len() == 3 && matches!(&parts[0], Sexp::Atom(op) if op == "=") {
-                    if let (Sexp::Atom(sym), Some(root)) = (&parts[1], store_root_array(&parts[2])) {
-                        if matches!(&parts[2], Sexp::List(_)) {
-                            let mut canon = root.to_owned();
-                            while let Some(next) = alias.get(&canon) {
-                                canon = next.clone();
-                            }
-                            alias.insert(sym.clone(), canon);
+                    if let (Sexp::Atom(sym), Sexp::List(_)) = (&parts[1], &parts[2]) {
+                        if let Some(root) = store_root_array(&parts[2], &alias) {
+                            alias.insert(sym.clone(), root.to_owned());
                         }
                     }
                 }
@@ -5242,26 +5354,16 @@ fn collect_array_index_terms(
             qf_sexps.push(s);
         }
     }
-    let canon = |name: &str| -> String {
-        let mut cur = name.to_owned();
-        for _ in 0..8 {
-            match alias.get(&cur) {
-                Some(next) => cur = next.clone(),
-                None => break,
-            }
-        }
-        cur
-    };
     let mut indices: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    fn walk(s: &Sexp, canon: &dyn Fn(&str) -> String, indices: &mut BTreeMap<String, Vec<String>>) {
+    fn walk(s: &Sexp, alias: &BTreeMap<String, String>, indices: &mut BTreeMap<String, Vec<String>>) {
         if let Sexp::List(parts) = s {
             if (parts.len() == 3 && matches!(&parts[0], Sexp::Atom(op) if op == "select"))
                 || (parts.len() == 4 && matches!(&parts[0], Sexp::Atom(op) if op == "store"))
             {
-                if let Some(root) = store_root_array(&parts[1]) {
+                if let Some(root) = store_root_array(&parts[1], alias) {
                     let idx_s = parts[2].to_smt();
                     if !idx_s.contains("q_") && !needs_logic_all(&idx_s) {
-                        let list = indices.entry(canon(root)).or_default();
+                        let list = indices.entry(root.to_owned()).or_default();
                         if list.len() < 4 && !list.contains(&idx_s) {
                             list.push(idx_s);
                         }
@@ -5269,7 +5371,7 @@ fn collect_array_index_terms(
                 }
             }
             for p in parts {
-                walk(p, canon, indices);
+                walk(p, alias, indices);
             }
         }
     }
@@ -5278,10 +5380,10 @@ fn collect_array_index_terms(
         sk_tail = sexp_subst(&sk_tail, v, sk);
     }
     if !needs_logic_all(&sk_tail.to_smt()) {
-        walk(&sk_tail, &canon, &mut indices);
+        walk(&sk_tail, &alias, &mut indices);
     }
     for s in qf_sexps.iter().rev() {
-        walk(s, &canon, &mut indices);
+        walk(s, &alias, &mut indices);
     }
     (alias, indices)
 }
@@ -5339,15 +5441,8 @@ fn collect_selected_base_arrays(
             && matches!(&parts[0], Sexp::Atom(op) if op == "select")
             && matches!(&parts[2], Sexp::Atom(v) if v == bound_var)
         {
-            if let Some(root) = store_root_array(&parts[1]) {
-                let mut key = root.to_owned();
-                for _ in 0..8 {
-                    match alias.get(&key) {
-                        Some(next) => key = next.clone(),
-                        None => break,
-                    }
-                }
-                if let Some(list) = indices.get(&key) {
+            if let Some(root) = store_root_array(&parts[1], alias) {
+                if let Some(list) = indices.get(root) {
                     for t in list {
                         if out.len() >= 4 {
                             break;
@@ -5920,11 +6015,43 @@ fn fmt_bvand_bound(uf: &str, a: &str, b: &str, pow2_cap: Option<&str>) -> String
     )
 }
 
+// Expose the assumptions of a negated implication to the solver before it
+// searches the consequent. Every term belongs to the goal. If conversion of
+// any guard fails, the entire query must stay in the original BV logic.
+fn append_auflia_goal(ctx: &mut AufliaCtx, goal: &Sexp, out: &mut String) -> Option<()> {
+    let Some([inner]) = goal.arguments("not") else {
+        let (term, AufliaSort::Bool) = ctx.conv_expr(goal)? else { return None };
+        out.push_str(&format!("(assert {term})\n"));
+        return Some(());
+    };
+    let mut tail = inner;
+    while let Some([guard, next]) = tail.arguments("=>") {
+        let guards = guard.arguments("and").unwrap_or_else(|| std::slice::from_ref(guard));
+        for condition in guards {
+            let (term, AufliaSort::Bool) = ctx.conv_expr(condition)? else { return None };
+            out.push_str(&format!("(assert {term})\n"));
+        }
+        tail = next;
+    }
+    let (term, AufliaSort::Bool) = ctx.conv_expr(tail)? else { return None };
+    out.push_str(&format!("(assert (not {term}))\n"));
+    Some(())
+}
+
 /// Exact integer translation of `QF_AUFBV` arithmetic and array queries into `QF_AUFLIA`
 /// (with `[0, 2^w)` bounds on every scalar BV variable and `select` term).
 /// Unsupported positive top-level conjuncts (e.g. `bvand`) are soundly dropped and flagged via
 /// the returned `dropped` boolean so callers can fall back to `QF_AUFBV` when non-`unsat`.
 fn qf_aufbv_to_auflia(script: &str) -> Option<(String, bool)> {
+    render_auflia(script, AufliaCheck::Default)
+}
+
+enum AufliaCheck {
+    Default,
+    Retry,
+}
+
+fn render_auflia(script: &str, check: AufliaCheck) -> Option<(String, bool)> {
     let forms = parse_sexps(script);
     let mut ctx = AufliaCtx::new();
     let mut out = String::from("(set-logic QF_AUFLIA)\n");
@@ -5982,10 +6109,7 @@ fn qf_aufbv_to_auflia(script: &str) -> Option<(String, bool)> {
     let mut body = String::new();
     for (idx, &a) in asserts.iter().enumerate() {
         if idx == last_idx {
-            let (s, AufliaSort::Bool) = ctx.conv_expr(a)? else {
-                return None;
-            };
-            body.push_str(&format!("(assert {s})\n"));
+            append_auflia_goal(&mut ctx, a, &mut body)?;
             continue;
         }
         let conj_parts: Vec<&Sexp> = match a {
@@ -6017,7 +6141,18 @@ fn qf_aufbv_to_auflia(script: &str) -> Option<(String, bool)> {
         out.push_str(&fmt_bvand_bound(&uf, &a, &b, pow2_cap.as_deref()));
     }
     out.push_str(&body);
-    out.push_str("(check-sat)\n");
+    out.push_str(match check {
+        AufliaCheck::Default => "(check-sat)\n",
+        // Wraparound arithmetic creates nested conditionals inside array
+        // indices. For a retry, simplify the guards, lift term ITEs, then
+        // propagate the resulting equations before the same SMT check.
+        // Only UNSAT retires a retry. All other outcomes take the original
+        // standalone path, including exact bitvector fallback.
+        AufliaCheck::Retry => concat!(
+            "(check-sat-using (then simplify propagate-values solve-eqs ",
+            "elim-term-ite simplify propagate-values solve-eqs smt))\n"
+        ),
+    });
     Some((out, dropped || ctx.approx))
 }
 
@@ -6669,36 +6804,65 @@ enum Sexp {
 }
 
 impl Sexp {
+    fn arguments(&self, operator: &str) -> Option<&[Sexp]> {
+        let Self::List(items) = self else { return None };
+        match items.as_slice() {
+            [Self::Atom(op), args @ ..] if op == operator => Some(args),
+            _ => None,
+        }
+    }
+
     fn to_smt(&self) -> String {
+        let mut out = String::new();
+        self.write_smt(&mut out, None);
+        out
+    }
+
+    // Render the final substitution directly. Earlier substitutions must
+    // still run in order because their replacements may contain a later name.
+    fn substituted_smt(&self, var: &str, replacement: &str) -> String {
+        let mut out = String::new();
+        self.write_smt(&mut out, Some((var, replacement)));
+        out
+    }
+
+    fn write_smt(&self, out: &mut String, substitution: Option<(&str, &str)>) {
         match self {
-            Self::Atom(s) => s.clone(),
+            Self::Atom(s) => match substitution {
+                Some((var, value)) if s == var => out.push_str(value),
+                _ => out.push_str(s),
+            },
             Self::List(items) => {
-                let parts: Vec<String> = items.iter().map(Self::to_smt).collect();
-                format!("({})", parts.join(" "))
+                let active = substitution.filter(|(var, _)| !shadows(items, var));
+                out.push('(');
+                for (i, item) in items.iter().enumerate() {
+                    if i != 0 {
+                        out.push(' ');
+                    }
+                    item.write_smt(out, active);
+                }
+                out.push(')');
             }
         }
     }
+}
+
+fn shadows(items: &[Sexp], var: &str) -> bool {
+    let [Sexp::Atom(kw), Sexp::List(binders), _] = items else {
+        return false;
+    };
+    matches!(kw.as_str(), "forall" | "exists")
+        && binders.iter().any(|binder| {
+            matches!(binder, Sexp::List(pair) if matches!(pair.first(), Some(Sexp::Atom(n)) if n == var))
+        })
 }
 
 fn sexp_subst(s: &Sexp, var: &str, repl: &str) -> Sexp {
     match s {
         Sexp::Atom(a) if a == var => Sexp::Atom(repl.to_owned()),
         Sexp::Atom(_) => s.clone(),
-        Sexp::List(items) => {
-            if items.len() == 3 {
-                if let (Sexp::Atom(kw), Sexp::List(bs)) = (&items[0], &items[1]) {
-                    if kw == "forall" || kw == "exists" {
-                        let shadowed = bs.iter().any(|b| {
-                            matches!(b, Sexp::List(pair) if matches!(pair.first(), Some(Sexp::Atom(n)) if n == var))
-                        });
-                        if shadowed {
-                            return s.clone();
-                        }
-                    }
-                }
-            }
-            Sexp::List(items.iter().map(|e| sexp_subst(e, var, repl)).collect())
-        }
+        Sexp::List(items) if shadows(items, var) => s.clone(),
+        Sexp::List(items) => Sexp::List(items.iter().map(|e| sexp_subst(e, var, repl)).collect()),
     }
 }
 
@@ -7042,6 +7206,9 @@ fn eval_array_select(expr: &Sexp, idx: u128) -> Option<u128> {
 }
 
 #[cfg(test)]
+mod guarded_store_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -7216,3 +7383,12 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod quantifier_tests;
+
+#[cfg(test)]
+mod render_tests;
+
+#[cfg(test)]
+mod batch_tests;

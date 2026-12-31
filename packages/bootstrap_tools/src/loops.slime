@@ -1,0 +1,137 @@
+//! An independent natural-loop analysis. Each row describes one block.
+//! Columns carry predecessor (1), dominator (2), latch (4), member (8)
+//! and exit (16) bits. A diagonal also stores reachable (32), safe
+//! checkpoint (64), a traversal mark (128) and nesting depth (bits 8+).
+
+// A reachable block d dominates b iff deleting d makes b unreachable.
+// Mark each block on push so a work list of exactly n elements suffices.
+@no_alloc
+fn visit(off: [u32], edge: [u32], entry: usize, removed: usize, mut cells: [u32], mut stack: [u32]) {
+    let n = off.len() - 1usize
+    let mut top = 0usize
+    if entry != removed {
+        cells[entry * n + entry] |= 128u32
+        stack[0] = entry.to_u32()
+        top = 1usize
+    }
+    while top > 0usize {
+        top -= 1usize
+        let b = stack[top].to_usize()
+        for i in off[b].to_usize()..off[b + 1usize].to_usize() {
+            let dst = edge[i].to_usize()
+            let at = dst * n + dst
+            if dst != removed && (cells[at] & 128u32) == 0u32 {
+                cells[at] |= 128u32
+                stack[top] = edge[i]
+                top += 1usize
+            }
+        }
+    }
+    for b in 0usize..n {
+        let at = b * n + b
+        if (cells[at] & 128u32) != 0u32 {
+            cells[at] -= 128u32
+            if removed == n { cells[at] |= 32u32 }
+        } else if removed < n && (cells[at] & 32u32) != 0u32 {
+            cells[b * n + removed] |= 2u32
+        }
+    }
+}
+
+// Grow the natural loop backwards, stopping at the header. A header may
+// have several incoming back edges, including a self-edge.
+@no_alloc
+fn natural(off: [u32], edge: [u32], h: usize, mut cells: [u32], mut stack: [u32]) {
+    let n = off.len() - 1usize
+    let row = h * n
+    let mut latches = 0usize
+    let mut top = 0usize
+    for b in 0usize..n {
+        if (cells[row + b] & 1u32) != 0u32 && (cells[b * n + h] & 2u32) != 0u32 {
+            cells[row + b] |= 12u32
+            latches += 1usize
+            if b != h {
+                stack[top] = b.to_u32()
+                top += 1usize
+            }
+        }
+    }
+    if latches == 0usize { return }
+    cells[row + h] |= 8u32
+    while top > 0usize {
+        top -= 1usize
+        let b = stack[top].to_usize()
+        for p in 0usize..n {
+            if (cells[b * n + p] & 1u32) != 0u32 &&
+                (cells[p * n + p] & 32u32) != 0u32 &&
+                (cells[row + p] & 8u32) == 0u32 {
+                cells[row + p] |= 8u32
+                stack[top] = p.to_u32()
+                top += 1usize
+            }
+        }
+    }
+    for b in 0usize..n {
+        if (cells[row + b] & 8u32) != 0u32 {
+            for i in off[b].to_usize()..off[b + 1usize].to_usize() {
+                if (cells[row + edge[i].to_usize()] & 8u32) == 0u32 {
+                    cells[row + b] |= 16u32
+                }
+            }
+        }
+    }
+    // The backwards closure contains all reachable predecessors of each
+    // nonheader member. Only single-latch outer loops can checkpoint.
+    if latches == 1usize { cells[row + h] |= 64u32 }
+}
+
+@no_alloc
+fn nested(cells: [u32], n: usize, inner: usize, outer: usize) -> bool {
+    let mut proper = false
+    for i in 0usize..n {
+        let a = cells[inner * n + i] & 8u32
+        let b = cells[outer * n + i] & 8u32
+        if a > b { return false }
+        if a < b { proper = true }
+    }
+    proper
+}
+
+@no_alloc
+pub fn analyze(off: [u32], edge: [u32], entry: usize, mut cells: [u32], mut stack: [u32]) -> u32 {
+    if off.len() < 2usize || entry >= off.len() - 1usize { return 1u32 }
+    let n = off.len() - 1usize
+    if off[0] != 0u32 || off[n].to_usize() != edge.len() { return 2u32 }
+    for b in 0usize..n {
+        if off[b] > off[b + 1usize] { return 2u32 }
+    }
+    for i in 0usize..edge.len() {
+        if edge[i].to_usize() >= n { return 3u32 }
+    }
+    if cells.len() / n < n || stack.len() < n || n > 16777215usize { return 4u32 }
+    for i in 0usize..n * n { cells[i] = 0u32 }
+    for b in 0usize..n {
+        for i in off[b].to_usize()..off[b + 1usize].to_usize() {
+            cells[edge[i].to_usize() * n + b] = 1u32
+        }
+    }
+    visit(off, edge, entry, n, mut cells, mut stack)
+    for d in 0usize..n {
+        if (cells[d * n + d] & 32u32) != 0u32 {
+            visit(off, edge, entry, d, mut cells, mut stack)
+        }
+    }
+    for h in 0usize..n { natural(off, edge, h, mut cells, mut stack) }
+    for h in 0usize..n {
+        let at = h * n + h
+        if (cells[at] & 8u32) != 0u32 {
+            for other in 0usize..n {
+                if other != h && (cells[h + other * n] & 8u32) != 0u32 && nested(cells, n, h, other) {
+                    cells[at] += 256u32
+                    if (cells[at] & 64u32) != 0u32 { cells[at] -= 64u32 }
+                }
+            }
+        }
+    }
+    0u32
+}
