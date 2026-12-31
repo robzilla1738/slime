@@ -233,6 +233,105 @@ pub fn ir_referenced_symbols(llvm_ir: &str) -> BTreeSet<&str> {
     refs
 }
 
+/// Returns `true` when the linked LLVM IR, CR math objects, or C harness can
+/// require `libm` symbols so pure integer binaries omit `-lm` (`libm.so.6`).
+fn ir_has_frem(llvm_ir: &str) -> bool {
+    for line in llvm_ir.lines() {
+        let bytes = line.as_bytes();
+        let mut in_str = false;
+        let mut start = None;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'"' {
+                in_str = !in_str;
+                if let Some(s) = start.take() {
+                    if &bytes[s..idx] == b"frem" {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            if in_str {
+                continue;
+            }
+            if b == b';' {
+                if let Some(s) = start.take() {
+                    if &bytes[s..idx] == b"frem" {
+                        return true;
+                    }
+                }
+                break;
+            }
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b'%') {
+                start.get_or_insert(idx);
+            } else if let Some(s) = start.take() {
+                if &bytes[s..idx] == b"frem" && b != b':' {
+                    return true;
+                }
+            }
+        }
+        if !in_str && start.is_some_and(|s| &bytes[s..] == b"frem") {
+            return true;
+        }
+    }
+    false
+}
+
+fn ir_needs_libm(
+    llvm_ir: &str,
+    ir_syms: &BTreeSet<&str>,
+    cr_objs: &[PathBuf],
+    harness_c: Option<&str>,
+) -> bool {
+    if !cr_objs.is_empty()
+        || harness_c.is_some_and(|h| h.contains("<math.h>"))
+        || ir_has_frem(llvm_ir)
+    {
+        return true;
+    }
+    const LLVM_PREFIXES: &[&str] = &[
+        "llvm.sqrt.", "llvm.sin.", "llvm.cos.", "llvm.tan.",
+        "llvm.asin.", "llvm.acos.", "llvm.atan.", "llvm.atan2.",
+        "llvm.sinh.", "llvm.cosh.", "llvm.tanh.", "llvm.sincos.",
+        "llvm.pow.", "llvm.powi.", "llvm.ldexp.", "llvm.frexp.",
+        "llvm.exp.", "llvm.exp2.", "llvm.exp10.", "llvm.log.", "llvm.log2.",
+        "llvm.log10.", "llvm.fma.", "llvm.fmuladd.", "llvm.floor.", "llvm.ceil.",
+        "llvm.trunc.", "llvm.round.", "llvm.roundeven.", "llvm.rint.",
+        "llvm.nearbyint.", "llvm.copysign.", "llvm.fabs.", "llvm.minnum.",
+        "llvm.maxnum.", "llvm.minimum.", "llvm.maximum.",
+    ];
+    const LIBM_SYMS: &[&str] = &[
+        "sin", "sinf", "sinl", "cos", "cosf", "cosl", "tan", "tanf", "tanl",
+        "asin", "asinf", "asinl", "acos", "acosf", "acosl", "atan", "atanf", "atanl",
+        "atan2", "atan2f", "atan2l", "sinh", "sinhf", "sinhl", "cosh", "coshf", "coshl",
+        "tanh", "tanhf", "tanhl", "asinh", "asinhf", "asinhl", "acosh", "acoshf", "acoshl",
+        "atanh", "atanhf", "atanhl", "exp", "expf", "expl", "exp2", "exp2f", "exp2l",
+        "expm1", "expm1f", "expm1l", "log", "logf", "logl", "log2", "log2f", "log2l",
+        "log10", "log10f", "log10l", "log1p", "log1pf", "log1pl", "pow", "powf", "powl",
+        "sqrt", "sqrtf", "sqrtl", "cbrt", "cbrtf", "cbrtl", "hypot", "hypotf", "hypotl",
+        "ceil", "ceilf", "ceill", "floor", "floorf", "floorl", "trunc", "truncf", "truncl",
+        "round", "roundf", "roundl", "roundeven", "roundevenf", "roundevenl",
+        "rint", "rintf", "rintl", "nearbyint", "nearbyintf", "nearbyintl",
+        "lrint", "lrintf", "lrintl", "llrint", "llrintf", "llrintl",
+        "lround", "lroundf", "lroundl", "llround", "llroundf", "llroundl",
+        "fma", "fmaf", "fmal", "fmod", "fmodf", "fmodl",
+        "remainder", "remainderf", "remainderl", "remquo", "remquof", "remquol",
+        "copysign", "copysignf", "copysignl", "fabs", "fabsf", "fabsl",
+        "fmin", "fminf", "fminl", "fmax", "fmaxf", "fmaxl", "fdim", "fdimf", "fdiml",
+        "frexp", "frexpf", "frexpl", "ldexp", "ldexpf", "ldexpl", "modf", "modff", "modfl",
+        "scalbn", "scalbnf", "scalbnl", "scalbln", "scalblnf", "scalblnl",
+        "ilogb", "ilogbf", "ilogbl", "logb", "logbf", "logbl",
+        "nextafter", "nextafterf", "nextafterl", "nexttoward", "nexttowardf", "nexttowardl",
+        "nan", "nanf", "nanl", "erf", "erff", "erfl", "erfc", "erfcf", "erfcl",
+        "lgamma", "lgammaf", "lgammal", "tgamma", "tgammaf", "tgammal",
+        "j0", "j0f", "j1", "j1f", "jn", "jnf", "y0", "y0f", "y1", "y1f", "yn", "ynf",
+    ];
+    ir_syms.iter().any(|sym| {
+        sym.starts_with("__slime_cr_")
+            || LLVM_PREFIXES.iter().any(|p| sym.starts_with(p))
+            || LIBM_SYMS.contains(sym)
+    })
+}
+
 /// Returns `true` iff `llvm_ir` references a recordable effect capability,
 /// task/sync primitive, or recorder hook.
 pub fn ir_uses_recordable_effect(llvm_ir: &str) -> bool {
@@ -1027,6 +1126,9 @@ pub fn compile_native_with_link_mode(
         None
     };
 
+    let needs_libm = ir_needs_libm(&staged_ir, &ir_syms, &cr_objs, harness_c)
+        || uses_cap_db
+        || uses_cap_desktop;
     let has_cap_c = !cap_c_srcs.is_empty();
     let output = if let Some((gcc, gcc_has_pthread)) = cross_gcc {
         if !is_win {
@@ -1097,7 +1199,7 @@ pub fn compile_native_with_link_mode(
             }
         }
         cmd.arg("-o").arg(out_path);
-        if !is_win {
+        if !is_win && needs_libm {
             cmd.arg("-lm");
         }
         if let Some(desc) = target_desc {
@@ -1196,7 +1298,7 @@ pub fn compile_native_with_link_mode(
             cmd.arg("-x").arg("none");
         }
         cmd.arg("-o").arg(out_path);
-        if !is_msvc {
+        if !is_msvc && needs_libm {
             cmd.arg("-lm");
         }
         if let Some(desc) = target_desc {
