@@ -10,9 +10,9 @@
 | Field | Value |
 | --- | --- |
 | Frozen candidate SHA (`origin/v0.1.0/integration`) | `6788a5b27a52cc5809d277e7c8baacfcb5461771` (**Candidate #6**: 10 PRs `#303–#312`, 0 glue, atop Cand #5 `ed61c669`) |
-| Ledger tip (`origin/v0.1.0/ledger`) | `25ee7605f7ac` (unchanged pending Cand #6 CI & owner-authorized reconciliation) |
+| Ledger tip (`origin/v0.1.0/ledger`) | `25ee7605f7ac` (unchanged pending a green revision and evidence review) |
 | Dashboard branch | `v0.1.0/stabilization-dashboard` (draft [PR #190](https://github.com/robzilla1738/slime/pull/190); worktree `slime-v100-stab-dash`; **not merged during freeze**) |
-| Audit timestamp | `2026-12-31T14:33Z` (`2026-12-31T08:33-06:00`) |
+| Audit timestamp | `2026-12-31T14:51Z` (`2026-12-31T08:51-06:00`) |
 | Candidate #6 verified invariants | `CORE=4,151 / 8,000`, `FULL=46,397 / 46,397`, `703` bound exports (`gen_slime_binding` fresh), `unlisted_tests: []`, `REVIEWED_WORKFLOW=4d5aaefb53e0f5487010955ba8d97449ee578b3ac0e97286514c70dc0235e919`, `PROFRAW_LEAKS=0`, workspace `clippy --all-targets -- -D warnings` **0w/0e**, `spec_facts.py --check` **OK**, `amalgamate` **10 fresh**, `gen_trusted_wrappers` fresh, `check-snapshots` **PASS**, `conformance --validate-only` **0 error(s)**, `test_verdicts` **8/8**, `docs_codeblocks` **99/99**, `validate_editor` **PASS**, `node --test` **44/44**, `test_audit` **8/8**, `h09_split_guard` **3/3**, `h10_split_layout` **1/1**, **`p05_*` `91/91` (18 suites, `RUSTUP_AUTO_INSTALL=0`)** |
 | Safety / compute policy | Zero `boat.dev` calls (ban active), zero ungranted Mac Cargo builds, zero edits to `tools/ci_perf_baseline.json`, zero `SLIME_PERF_OVERRIDE`, zero `strip = "symbols"` / sidecars |
 
@@ -20,7 +20,7 @@
 
 ## 1. Honest Progress Counts (Provisional ≠ Finished)
 
-Provisional acceptances with open checks or missed targets are **never** counted as finished. All 44 provisional orders remain open in the ledger until live Candidate #6 CI completes and owner-authorized reconciliation runs.
+All 44 provisional orders remain open pending evidence against their original requirements, independent review and green checks on the combined revision.
 
 | Category | Count | Share of 177 | Notes |
 | --- | ---: | ---: | --- |
@@ -36,11 +36,11 @@ Provisional acceptances with open checks or missed targets are **never** counted
 
 ## 2. Candidate 6 results and candidate 7 verification
 
-Integration remains frozen at `6788a5b2`. The [verification branch](https://github.com/robzilla1738/slime/tree/v0.1.0/candidate/7-check) at [931cf8e0](https://github.com/robzilla1738/slime/commit/931cf8e095f8c45e3dc43cca1ba72573652c9b76) combines 32 proposed changes for testing. It does not advance the ledger. No provisional orders have closed.
+Integration remains frozen at `6788a5b2`. [Candidate 7](https://github.com/robzilla1738/slime/tree/v0.1.0/candidate/7-check) at [505e61a0](https://github.com/robzilla1738/slime/commit/505e61a07aa4ad8b0563323b126a8a2ae8771973) combines 37 proposed changes for testing. No provisional orders have closed.
 
-| Candidate 6 run | Result at 14:33 UTC on December 31 |
+| Candidate 6 run | Final result |
 | --- | --- |
-| [Full CI](https://github.com/robzilla1738/slime/actions/runs/52966968345) | Still running with failures. Windows and both Intel Mac workspace shards failed. The Intel app check stopped at LLVM version validation before it could measure sizes. The Dispatch viewer failed when drawing the map. Linux and Apple Silicon failed the offline kit check. |
+| [Full CI](https://github.com/robzilla1738/slime/actions/runs/52966968345) | Failed. Linux timed out after workspace failures. Windows, Apple Silicon and Intel Mac workspace tests failed. The Linux kit measured 14,136,708 bytes and the Apple Silicon kit measured 11,789,446 bytes. Both exceeded 10,000,000 bytes. |
 | [Linux performance](https://github.com/robzilla1738/slime/actions/runs/52966968203) | Failed the frozen comparison. The paired comparison passed. Both must pass. |
 | [Linux qualification](https://github.com/robzilla1738/slime/actions/runs/52966967053) | Primary job passed. Control shard 6 received a different processor and qualification failed. [PR #332](https://github.com/robzilla1738/slime/pull/332) retries allocation before sampling and keeps the full measurement requirements. |
 | [Plan verification](https://github.com/robzilla1738/slime/actions/runs/52966968233) | Passed. All 177 orders, 45 gates and 28 inherited tickets remain in the plan. |
@@ -48,9 +48,11 @@ Integration remains frozen at `6788a5b2`. The [verification branch](https://gith
 ### Verification checkpoints
 
 - At `2884ef5e`, strict workspace Clippy passed. A focused rerun passed 76 tests in 19 binaries, including checks for archive recovery, Win64 slice layout, duplicate wakeups and replicated state.
-- At `931cf8e0`, all 52 CI self-tests and strict workspace Clippy passed on Apple Silicon. The trusted runtime check failed at **46,439 lines against the 46,397 ceiling**. The Metal readback change must recover the excess before promotion.
+- At `931cf8e0`, 52 CI self-tests passed but the runtime exceeded its ceiling by 42 lines. At `505e61a0`, strict workspace Clippy, the plan check, spec facts and full runtime contracts passed locally. The runtime now measures **4,151 core and 46,387 total lines** against ceilings of 8,000 and 46,397. All 705 functions, 11 services and 10 generated amalgamations passed.
+- [Candidate 7 CI](https://github.com/robzilla1738/slime/actions/runs/52983421106) is running. Cross-target compilation, rustdoc and Windows Clippy passed. The Linux offline kit failed. A [separate kit run](https://github.com/robzilla1738/slime/actions/runs/52984972704) tests xz compression at `c8148e5e` on Linux and macOS with the original byte limit.
+- Independent reviews of #354 through #359 are complete. Their changes are combined locally at `c0020e51` for the next verification round. The full 100,000-edit replay is still running.
 - [S04](https://github.com/robzilla1738/slime/pull/345) supersedes #314. Missing or invalid peak memory readings now fail the check. Fresh Linux execution is pending.
-- Hold [S07](https://github.com/robzilla1738/slime/pull/315) for the proposed ceiling increase and [V04](https://github.com/robzilla1738/slime/pull/316) for missing target identity when the driver uses the default host. [M02](https://github.com/robzilla1738/slime/pull/317) still needs independent review.
+- [V04](https://github.com/robzilla1738/slime/pull/353) supersedes #316 to include the default host in target identity. Hold [S07](https://github.com/robzilla1738/slime/pull/315) for the proposed ceiling increase. [M02](https://github.com/robzilla1738/slime/pull/317) still needs independent review.
 - Promotion requires green checks on the combined revision, performance and size evidence, and individual independent acceptance. Keep the 10,000,000-byte kit limit and the existing runtime ceiling.
 
 ### Reproduce the local checks
@@ -71,7 +73,7 @@ cargo test --locked --offline --no-fail-fast \
   -p slime-check --test expression_stack \
   -p slime-lower --test c7_lock_cb_siblings \
   -p slime-replay --test c7_review_store_retention --test c7_snapshot_oracle --test w05_world_sim -- --test-threads=1
-python3 -B runtime/contracts/check_contracts.py --trusted-only
+python3 -B runtime/contracts/check_contracts.py
 ```
 
 
