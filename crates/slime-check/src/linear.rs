@@ -38,6 +38,7 @@ struct LinearChecker<'a, 'b> {
     reported_msgs: HashSet<(Span, String)>,
     closure_outer_locals: Option<HashSet<LocalId>>,
     borrowed_linear_params: HashSet<LocalId>,
+    named_linear: HashMap<DefId, bool>,
 }
 #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_fn(
@@ -78,6 +79,7 @@ struct LinearChecker<'a, 'b> {
         reported_msgs: HashSet::new(),
         closure_outer_locals: None,
         borrowed_linear_params: HashSet::new(),
+        named_linear: HashMap::new(),
     };
     let mut flow = Flow::new();
     for p in &f.params {
@@ -125,6 +127,7 @@ pub(crate) fn check_test(
         reported_msgs: HashSet::new(),
         closure_outer_locals: None,
         borrowed_linear_params: HashSet::new(),
+        named_linear: HashMap::new(),
     };
     let mut flow = Flow::new();
     let _ = lc.check_block(&t.body, &mut flow, UseMode::Discard);
@@ -145,11 +148,22 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
             .unwrap_or(Ty::Error)
     }
 
-    fn is_ty_linear(&self, ty: &Ty) -> bool {
+    fn is_ty_linear(&mut self, ty: &Ty) -> bool {
+        // A named type without arguments has the same fields at every use.
+        // Cache only the complete query, never a partial recursive visit.
+        if let Ty::Named(id, args) = ty {
+            if args.is_empty() {
+                return *self.named_linear.entry(*id).or_insert_with(|| ty.is_linear(self.hir));
+            }
+        }
         self.zonk_ty(ty).is_linear(self.hir)
     }
 
-    fn is_local_linear(&self, lid: LocalId) -> bool {
+    fn is_expr_linear(&mut self, id: HirId) -> bool {
+        self.expr_types.get(&id).is_some_and(|ty| self.is_ty_linear(ty))
+    }
+
+    fn is_local_linear(&mut self, lid: LocalId) -> bool {
         self.local_types
             .get(&lid)
             .is_some_and(|t| self.is_ty_linear(t))
@@ -538,8 +552,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                         }
                     }
                 }
-                let target_ty = self.expr_ty(target.id);
-                if self.is_ty_linear(&target_ty) {
+                if self.is_expr_linear(target.id) {
                     self.err_unconsumed(
                         "cannot overwrite a `@linear` field or element without consuming it first",
                         target.span,
@@ -772,8 +785,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
     }
 
     fn check_expr(&mut self, expr: &'b HirExpr, flow: &mut Flow, mode: UseMode) -> bool {
-        let expr_ty = self.expr_ty(expr.id);
-        let is_lin = self.is_ty_linear(&expr_ty);
+        let is_lin = self.is_expr_linear(expr.id);
 
         let produced = match &expr.kind {
             HirExprKind::Path {
@@ -895,7 +907,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
             }
             HirExprKind::ArrayRepeat { value, count, .. } => {
                 self.check_discard(count, flow, "array repeat count discards a `@linear` value");
-                let val_lin = self.is_ty_linear(&self.expr_ty(value.id));
+                let val_lin = self.is_expr_linear(value.id);
                 let _ = self.check_expr(value, flow, UseMode::Consume);
                 if val_lin {
                     is_lin
@@ -954,7 +966,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 is_lin
             }
             HirExprKind::Field { base, .. } | HirExprKind::FieldProject { base, .. } => {
-                let base_lin = self.is_ty_linear(&self.expr_ty(base.id));
+                let base_lin = self.is_expr_linear(base.id);
                 if is_lin && mode == UseMode::Consume {
                     self.err_unconsumed(
                         "cannot move a `@linear` field out without destructuring the enclosing value",
@@ -976,7 +988,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 }
             }
             HirExprKind::Index { base, index } => {
-                let base_lin = self.is_ty_linear(&self.expr_ty(base.id));
+                let base_lin = self.is_expr_linear(base.id);
                 self.check_discard(index, flow, "index expression discards a `@linear` value");
                 if is_lin && mode == UseMode::Consume {
                     self.err_unconsumed(
@@ -1309,7 +1321,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 self.check_discard(callee, flow, "callee expression discards a `@linear` value");
                 for (i, arg) in args.iter().enumerate() {
                     let consumes = arg.mode == ArgMode::Take || param_modes.is_take(i);
-                    let arg_lin = self.is_ty_linear(&self.expr_ty(arg.value.id));
+                    let arg_lin = self.is_expr_linear(arg.value.id);
                     let arg_mode = if consumes {
                         UseMode::Consume
                     } else {
@@ -1373,7 +1385,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 }
                 for (i, arg) in args.iter().enumerate() {
                     let consumes = arg.mode == ArgMode::Take || param_modes.is_take(i);
-                    let arg_lin = self.is_ty_linear(&self.expr_ty(arg.value.id));
+                    let arg_lin = self.is_expr_linear(arg.value.id);
                     let tmp_lin = self.check_expr(
                         &arg.value,
                         flow,
