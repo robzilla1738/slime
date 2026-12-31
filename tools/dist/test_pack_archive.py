@@ -35,12 +35,13 @@ class Pack(unittest.TestCase):
                 staged.write_bytes(source.read_bytes())
             legacy = home / f"{root.name}.tar.gz"
             current = home / f"{root.name}.tar.xz"
-            subprocess.run([sys.executable, Path(__file__).with_name("pack_archive.py"),
-                            "sdk", root, "42", legacy], check=True)
-            payload = lzma.compress(legacy.with_suffix("").read_bytes())
-            current.write_bytes(payload)
+            pack = [sys.executable, Path(__file__).with_name("pack_archive.py"), "sdk", root, "42"]
+            subprocess.run([*pack, legacy], check=True)
+            original = legacy.with_suffix("").read_bytes()
+            subprocess.run([*pack, current], check=True)
+            payload = current.read_bytes()
+            self.assertEqual(lzma.decompress(payload, format=lzma.FORMAT_XZ), original)
             digest = hashlib.sha256(payload).hexdigest()
-            Path(f"{current}.sha256").write_text(f"{digest}  {current.name}\n")
             results = subprocess.check_output([sys.executable, checker, legacy, current], text=True)
             old, new = map(json.loads, results.splitlines())
             self.assertEqual(old["manifest"], new["manifest"])
@@ -84,9 +85,14 @@ class Pack(unittest.TestCase):
             binary = root / "bin/slime"
             binary.write_bytes(b"tool")
             (root / "LICENSE").write_bytes(b"license")
-            for kind, name in (("toolchain", "SHA256SUMS"), ("sdk", "files.sha256")):
-                with self.subTest(kind=kind):
-                    target = home / (kind + ".tar.gz")
+            for kind, name, suffix in [
+                ("toolchain", "SHA256SUMS", ".tar.gz"),
+                ("sdk", "files.sha256", ".tar.gz"),
+                ("sdk", "files.sha256", ".tar.xz"),
+                ("symbols", "symbols.sha256", ".tar.gz"),
+            ]:
+                with self.subTest(kind=kind, suffix=suffix):
+                    target = home / (kind + suffix)
                     cmd = [sys.executable, Path(__file__).with_name("pack_archive.py"),
                            kind, root, "42", target]
                     binary.chmod(0o700)

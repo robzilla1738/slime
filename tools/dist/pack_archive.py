@@ -1,4 +1,4 @@
-"""Create a sorted gzip archive without extended attributes or build-host identities."""
+"""Create a sorted tar archive without extended attributes or build-host identities."""
 import argparse
 import gzip
 import hashlib
@@ -15,6 +15,13 @@ parser.add_argument("archive_path", type=pathlib.Path)
 parser.add_argument("encoder", nargs="?", default="")
 args = parser.parse_args()
 root, epoch, archive_path = args.root, args.epoch, args.archive_path
+xz = archive_path.name.endswith(".tar.xz")
+if xz:
+    if args.kind != "sdk" or args.encoder:
+        parser.error("XZ is for offline SDKs and cannot use an external gzip encoder")
+    import lzma
+elif not archive_path.name.endswith(".tar.gz"):
+    parser.error("expected a .tar.gz archive or a .tar.xz SDK")
 prefix = root.name
 manifest = root / {"sdk": "files.sha256", "toolchain": "SHA256SUMS", "symbols": "symbols.sha256"}[args.kind]
 files = []
@@ -60,19 +67,23 @@ with tarfile.open(tar_path, mode="w", format=tarfile.GNU_FORMAT) as tf:
     add_path(root, prefix)
     for p in all_entries:
         add_path(p, f"{prefix}/{p.relative_to(root).as_posix()}")
-encoder = args.encoder
-if encoder:
-    subprocess.run([encoder, tar_path, archive_path], check=True)
+if xz:
+    # Use standard LZMA2 on both hosts. No CPU-specific decoder is required.
+    with tar_path.open("rb") as src, lzma.open(archive_path, "wb", format=lzma.FORMAT_XZ, preset=9) as dst:
+        shutil.copyfileobj(src, dst)
+elif args.encoder:
+    subprocess.run([args.encoder, tar_path, archive_path], check=True)
 else:
     with tar_path.open("rb") as src, archive_path.open("wb") as raw:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as gz:
             shutil.copyfileobj(src, gz)
 
-with tar_path.open("rb") as src, gzip.open(archive_path, "rb") as gz:
+decode = lzma.open if xz else gzip.open
+with tar_path.open("rb") as src, decode(archive_path, "rb") as decoded:
     while True:
         block = src.read(1 << 20)
-        if gz.read(1 << 20) != block:
-            raise SystemExit("archive failed gzip round trip")
+        if decoded.read(1 << 20) != block:
+            raise SystemExit(f"archive failed {archive_path.suffix} round trip")
         if not block:
             break
 

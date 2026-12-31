@@ -18,8 +18,9 @@ host. Neither script publishes a release.
   LLD 23 (`clang`, `clang++`, `wasm-ld`, `llvm-split`) are used for
   WebAssembly builds (`wasm-ld`), parallel native `--codegen-units`
   (`llvm-split`), and deterministic cross-OS release builds. Have Bash, Git,
-  tar/gzip, a SHA-256 utility, `ar` and `strip`. Use Node 24 for the checks
-  and Python 3 for kit packaging and smoke tests.
+  tar with gzip and XZ support, a SHA-256 utility, `ar` and `strip`. Use Node 24
+  for the checks and Python 3 with `lzma` for kit packaging and smoke tests.
+  On Debian and Ubuntu install `xz-utils` for GNU tar.
 - On Debian or Ubuntu Linux, provide `build-essential` and `binutils` for
   the native tools and libc/C++ headers. The LLVM packages used by CI are
   `llvm-23`, `clang-23`, `lld-23` and `libclang-rt-23-dev`. Put
@@ -31,17 +32,17 @@ host. Neither script publishes a release.
   [Linux x86-64](linux-x86-kit.toml) and [macOS ARM64](macos-kit.toml)
   profiles optimize the CLI, support crates and dependencies for size while
   keeping the VM, numeric kernels and scheduler at release speed. Slime program
-  optimization levels stay unchanged. On Linux, install `libdeflate-dev` for the gzip
-  encoder built with `cc -std=c11` and `-ldeflate` (round-trip verified
-  before extraction). Both platforms group identical files in the tar stream
-  for compression and keep independent copies with their own manifest entries.
+  optimization levels stay unchanged. Both platforms compress the complete
+  sorted tar stream once using XZ preset 9 and verify a byte-for-byte round
+  trip before extraction. Identical sources remain independent files with
+  their own manifest entries.
 - On macOS, install the Xcode Command Line Tools for the SDK, Apple Clang
   (sufficient for native macOS builds and Metal shaders), system linker,
   `strip` and `codesign`. For WebAssembly (`wasm-ld`), parallel
   `--codegen-units` (`llvm-split`), or matching CI's deterministic release
   builds, install Homebrew `llvm@23` and `lld` and put them before the Xcode
-  tools on `PATH` (CI checks both major versions). The Mac kit uses Python
-  gzip and ad hoc signing (no `libdeflate` required).
+  tools on `PATH` (CI checks both major versions). The Mac kit uses ad hoc
+  signing. The system tar can extract XZ archives.
 
 ## Build and check
 
@@ -112,11 +113,13 @@ dependencies. It checks the extracted kit outside the checkout, including
 its manifest, generated C client, bundled browser output, offline
 dependencies and upgrades. After delivery, verify the archive digest
 from a trusted channel before extraction, then run the installed
-`bin/slime-verify` and `bin/slime-smoke`.
+`bin/slime-verify` and `bin/slime-smoke`. The SDK filename includes the
+revision and ends in `.tar.xz`. Extract it with `tar -xJf`. The checker and
+offline example suite also accept legacy `.tar.gz` SDKs.
 
 ## Debug symbols and offline checks
 
-Each retained kit has a matching archive under `symbols/` with its own
+Each retained kit has a matching `.tar.gz` archive under `symbols/` with its own
 SHA-256 sidecar. The compiler download stays stripped. The companion
 contains Rust line tables for crash reports. Verify both digests and
 extract both archives into the same directory to debug. macOS matches
@@ -133,7 +136,7 @@ respective web, compute, audio and native targets. Both kits must build
 Dispatch and pass the offline upgrade and rollback exercises.
 
 ```fish
-bash tools/dist/check-examples.sh dist/slime-*.tar.gz
+bash tools/dist/check-examples.sh dist/slime-*.tar.xz
 bash tools/dist/check-examples.sh dist/toolchain/slime-*.tar.gz
 ```
 
