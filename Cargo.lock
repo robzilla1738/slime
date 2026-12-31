@@ -822,6 +822,7 @@ dependencies = [
  "slime-pkg",
  "slime-replay",
  "slime-syntax",
+ "slime-verify",
  "slime-vm",
  "spirv",
 ]

@@ -1,0 +1,12 @@
+//! K02 control loop 09: 10-step accumulator with runtime unsigned division.
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    let mut sum = state
+    let div = (sample & 7u32).wrapping_add(3u32)
+    let mut i = 0u32
+    while i < 10u32 {
+        sum = sum.wrapping_add(i.wrapping_mul(div))
+        i = i.wrapping_add(1u32)
+    }
+    sum / div
+}

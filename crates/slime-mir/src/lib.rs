@@ -3,6 +3,7 @@
 
 pub mod autodiff;
 pub mod borrow;
+pub mod bounds;
 pub mod cleanup;
 pub mod containment;
 pub mod limits;

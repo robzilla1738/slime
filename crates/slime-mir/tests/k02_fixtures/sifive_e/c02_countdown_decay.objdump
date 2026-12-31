@@ -1,0 +1,28 @@
+2040039a <step>:
+2040039a: 952e         	add	a0, a0, a1
+2040039c: 00355593     	srli	a1, a0, 0x3
+204003a0: 8d0d         	sub	a0, a0, a1
+204003a2: 00355593     	srli	a1, a0, 0x3
+204003a6: 8d0d         	sub	a0, a0, a1
+204003a8: 00355593     	srli	a1, a0, 0x3
+204003ac: 8d0d         	sub	a0, a0, a1
+204003ae: 00355593     	srli	a1, a0, 0x3
+204003b2: 8d0d         	sub	a0, a0, a1
+204003b4: 00355593     	srli	a1, a0, 0x3
+204003b8: 8d0d         	sub	a0, a0, a1
+204003ba: 00355593     	srli	a1, a0, 0x3
+204003be: 8d0d         	sub	a0, a0, a1
+204003c0: 00355593     	srli	a1, a0, 0x3
+204003c4: 8d0d         	sub	a0, a0, a1
+204003c6: 00355593     	srli	a1, a0, 0x3
+204003ca: 8d0d         	sub	a0, a0, a1
+204003cc: 00355593     	srli	a1, a0, 0x3
+204003d0: 8d0d         	sub	a0, a0, a1
+204003d2: 00355593     	srli	a1, a0, 0x3
+204003d6: 8d0d         	sub	a0, a0, a1
+204003d8: 00355593     	srli	a1, a0, 0x3
+204003dc: 8d0d         	sub	a0, a0, a1
+204003de: 00355593     	srli	a1, a0, 0x3
+204003e2: 8d0d         	sub	a0, a0, a1
+204003e4: 8082         	ret
+204003e6: 0000         	unimp

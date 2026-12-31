@@ -1,0 +1,22 @@
+//! K02 control loop 20: two-stage sequential control pipeline (8 + 8 iters) with helper.
+@no_alloc
+fn mix_u32(acc: u32, val: u32) -> u32 {
+    let t = acc ^ val
+    t.wrapping_mul(33u32).wrapping_add(val >> 1u32)
+}
+
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    let mut acc = state
+    let mut i = 0u32
+    while i < 8u32 {
+        acc = mix_u32(acc, sample.wrapping_add(i))
+        i = i.wrapping_add(1u32)
+    }
+    let mut j = 0u32
+    while j < 8u32 {
+        acc = mix_u32(acc, acc ^ j)
+        j = j.wrapping_add(1u32)
+    }
+    acc
+}

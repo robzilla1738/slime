@@ -1,0 +1,14 @@
+2040039a <step>:
+2040039a: 4601         	li	a2, 0x0
+2040039c: 05950693     	addi	a3, a0, 0x59
+204003a0: 03f5f713     	andi	a4, a1, 0x3f
+204003a4: 0705         	addi	a4, a4, 0x1
+204003a6: 4599         	li	a1, 0x6
+204003a8: 853a         	mv	a0, a4
+204003aa: 00c5e763     	bltu	a1, a2, 0x204003b8 <step+0x1e>
+204003ae: 02a6f733     	remu	a4, a3, a0
+204003b2: 0605         	addi	a2, a2, 0x1
+204003b4: 86aa         	mv	a3, a0
+204003b6: fb6d         	bnez	a4, 0x204003a8 <step+0xe>
+204003b8: 8082         	ret
+204003ba: 0000         	unimp
