@@ -953,6 +953,11 @@ pub(super) fn build_general_reverse(
         span,
     });
 
+    if single_block_fast && options.memory_budget == super::MemoryBudget::Unlimited {
+        if let Some(compact) = super::scalar::compact(&out) {
+            out = compact;
+        }
+    }
     let func_id = module.add_function(out);
     Ok(AutodiffReport {
         func_id,
