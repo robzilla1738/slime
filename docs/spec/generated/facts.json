@@ -882,20 +882,20 @@
   "conformance": {
     "backends": {
       "jit": {
-        "refused": 53,
-        "works": 1037
+        "refused": 51,
+        "works": 1039
       },
       "native": {
-        "refused": 39,
-        "works": 1051
+        "refused": 37,
+        "works": 1053
       },
       "vm": {
-        "refused": 53,
-        "works": 1037
+        "refused": 51,
+        "works": 1039
       },
       "wasm": {
-        "refused": 231,
-        "works": 859
+        "refused": 229,
+        "works": 861
       }
     },
     "feature_rows": 77,
