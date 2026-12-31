@@ -40,9 +40,10 @@ pub use cost::{
 };
 pub use error::{GpuError, GpuErrorKind};
 pub use exact::{
-    validate_precision_flow, ChipExactnessProfile, ChipProofCertificate, ExactnessOp,
-    FloatPrecision, OpStartupResult, OpStrategy, PrecisionAnnotations, ProofScope,
-    SoftwareGpuModel, StartupTestReport,
+    build_startup_probe_module, run_live_startup_probe, validate_precision_flow,
+    ChipExactnessProfile, ChipProofCertificate, ExactnessOp, FloatPrecision,
+    GpuMathModeProvenance, LiveStartupProbeResult, OpStartupResult, OpStrategy,
+    PrecisionAnnotations, ProofScope, SoftwareGpuModel, StartupTestReport,
 };
 pub use exclusivity::{
     validate_entry_access, DirtyMask, GpuAccessMode, GpuBindingExclusivity, GpuDispatchPlan,
