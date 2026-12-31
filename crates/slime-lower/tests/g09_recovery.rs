@@ -295,3 +295,25 @@ fn checked_zip_with_uniform_skips_illegal_devices_and_honors_a_tight_budget() {
         [8, 6, 4].map(Value::I32)
     );
 }
+
+#[test]
+fn dispatch_tiles_cannot_mask_short_bindings_or_output_capacity() {
+    let mut f = fixture(&[0, 1, 2, 3, 4, 5]);
+    let shape = BufferShape::Dynamic1D { max_len: Some(10) };
+    f.graph.nodes[0].shape = shape.clone();
+    for binding in &mut f.graph.buffers {
+        binding.shape = shape.clone();
+    }
+    f.devices[0].max_buffer_bytes = 23;
+    assert!(matches!(
+        f.begin(true, usize::MAX),
+        Err(RecoveryError::NoDevice)
+    ));
+    f.devices[0].max_buffer_bytes = 24;
+    assert!(f.begin(true, usize::MAX).is_ok());
+    f.graph.buffers[1].byte_capacity = Some(23);
+    assert!(matches!(
+        f.begin(false, usize::MAX),
+        Err(RecoveryError::InvalidInput)
+    ));
+}

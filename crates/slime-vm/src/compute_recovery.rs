@@ -15,7 +15,7 @@ use slime_mir::graph::{
     select_device, validate_compute_graph, BufferHandle, BufferShape, BufferValue, ComputeGraph,
     DeviceCapabilities, DeviceKind, GraphOp, NodeId, PurityContract,
 };
-use slime_mir::{FuncId, Module, Type};
+use slime_mir::{layout::type_size_align, types::LayoutRule, FuncId, Module, Type};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -210,8 +210,7 @@ impl<'a> Checkpoint<'a> {
             if param.ty != decl.elem_ty
                 || !stage.inputs.iter().any(|edge| edge.buffer == h)
                 || data.values.len() != len
-                || (decl.shape != data.shape
-                    && !matches!(decl.shape, BufferShape::Dynamic1D { .. }))
+                || !data.shape.compatible_with(&decl.shape)
                 || !valid_len(&data.shape)
                 || !valid_len(&decl.shape)
                 || !data.values.iter().all(|v| flat_value(v, &decl.elem_ty))
@@ -220,11 +219,39 @@ impl<'a> Checkpoint<'a> {
             }
             inputs.push(data.values.as_slice());
         }
+        // The graph-wide selector only knows static extents. Account for
+        // every materialized binding (including the output) before pinning
+        // or choosing a fallback. Dispatch tiling does not shrink a binding.
+        let mut largest = 0;
+        for handle in sources.iter().copied().chain([stage.outputs[0].buffer]) {
+            let decl = declaration(handle)?;
+            let rule = decl.layout.to_storage_layout_kind().rule();
+            // Scalar-only types such as i64 have no portable shader layout.
+            // Preserve the CPU route and charge their actual native width.
+            let (size, align) = type_size_align(mir, &decl.elem_ty, rule)
+                .or_else(|| type_size_align(mir, &decl.elem_ty, LayoutRule::Abi))
+                .ok_or(InvalidInput)?;
+            let align = if rule == LayoutRule::Std140 {
+                align.max(16)
+            } else {
+                align
+            };
+            let stride = u64::from(size.max(1)).next_multiple_of(u64::from(align));
+            let required = stride.checked_mul(len as u64).ok_or(InvalidInput)?;
+            if decl
+                .byte_capacity
+                .is_some_and(|capacity| required > capacity)
+            {
+                return Err(InvalidInput);
+            }
+            largest = largest.max(required);
+        }
         let devices = candidates
             .iter()
             .take(if policy.pinned { 1 } else { candidates.len() })
             .filter(|dev| {
                 dev.max_dispatch_elements != 0
+                    && dev.max_buffer_bytes >= largest
                     && select_device(graph, mir, std::slice::from_ref(*dev)).is_ok()
             })
             .collect::<Vec<_>>();
