@@ -710,9 +710,13 @@ int main() {
     fs::write(dir.join("cppadv.hpp"), hpp).expect("write");
     fs::write(dir.join("main.cpp"), main_cpp).expect("write");
     for std_flag in ["-std=c++17", "-std=c++20"] {
-        let bin = dir.join(format!("bin_{}", &std_flag[5..]));
-        let c = Command::new("clang++")
-            .args([std_flag, "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
+        let bin = dir.join(format!("bin_{}{}", &std_flag[5..], if cfg!(windows) { ".exe" } else { "" }));
+        let mut cc = Command::new("clang++");
+        cc.args([std_flag, "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic"]);
+        if !cfg!(windows) {
+            cc.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]);
+        }
+        let c = cc
             .arg(dir.join("main.cpp"))
             .arg("-o")
             .arg(&bin)

@@ -1323,20 +1323,29 @@ int main(int argc, char **argv) {
 "#;
     let drv_path = dir.0.join("driver.cpp");
     let abi_o = dir.0.join("slime_abi_v1.o");
-    let bin = dir.0.join("adv_cpp_bin");
+    let bin = dir.0.join(if cfg!(windows) { "adv_cpp_bin.exe" } else { "adv_cpp_bin" });
     fs::write(&drv_path, driver).expect("write driver.cpp");
+    let mut abi_cc = Command::new("clang");
+    abi_cc.args(["-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror"]);
+    if !cfg!(windows) {
+        abi_cc.arg("-fsanitize=address,undefined");
+    }
     run_ok(
-        Command::new("clang")
-            .args(["-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-c"])
+        abi_cc
+            .arg("-c")
             .arg(format!("-I{}", rt_dir.display()))
             .arg(rt_dir.join("slime_abi_v1.c"))
             .arg("-o")
             .arg(&abi_o),
         "compile slime_abi_v1.c",
     );
+    let mut cpp_cc = Command::new("clang++");
+    cpp_cc.args(["-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror"]);
+    if !cfg!(windows) {
+        cpp_cc.arg("-fsanitize=address,undefined");
+    }
     run_ok(
-        Command::new("clang++")
-            .args(["-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"])
+        cpp_cc
             .arg(format!("-I{}", dir.0.display()))
             .arg(format!("-I{}", rt_dir.display()))
             .arg(&drv_path)

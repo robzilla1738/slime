@@ -409,7 +409,15 @@ public class RunKtRich {
         .expect("javac");
     assert!(st.success(), "javac failed");
 
-    let run = Command::new("java")
+    let mut java_cmd = Command::new("java");
+    if cfg!(windows) {
+        let mut paths = vec![dir.clone()];
+        if let Some(cur) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&cur));
+        }
+        java_cmd.env("PATH", std::env::join_paths(paths).expect("join PATH"));
+    }
+    let run = java_cmd
         .args(["-Xcheck:jni", "-cp"])
         .arg(&dir)
         .arg("RunKtRich")
@@ -805,9 +813,14 @@ int main(void) {
     fs::write(dir.join("ktsafe.h"), c_hdr).expect("write ktsafe.h");
     fs::write(dir.join("ktsafe_jni.c"), stripped).expect("write ktsafe_jni.c");
     fs::write(dir.join("harness.c"), harness).expect("write harness.c");
-    let bin = dir.join("harness");
-    let cc = Command::new("clang")
-        .args(["-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-I"])
+    let bin = dir.join(if cfg!(windows) { "harness.exe" } else { "harness" });
+    let mut cc_cmd = Command::new("clang");
+    cc_cmd.args(["-std=c11", "-O1", "-Wall", "-Wextra", "-Werror"]);
+    if !cfg!(windows) {
+        cc_cmd.arg("-fsanitize=address,undefined");
+    }
+    let cc = cc_cmd
+        .arg("-I")
         .arg(&dir)
         .arg(dir.join("ktsafe_jni.c"))
         .arg(dir.join("harness.c"))
