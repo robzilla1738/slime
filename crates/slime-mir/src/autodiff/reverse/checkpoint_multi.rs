@@ -11,7 +11,7 @@ use crate::ir::{
 use crate::span::Span;
 use crate::types::{BlockId, LocalId, StructId, Type};
 
-use super::super::budget::{plan_multi_loop_budget, storage_bytes, LoopStrategy};
+use super::super::budget::{plan_multi_loop_budget, tape_bytes, LoopStrategy};
 use super::super::cfg::{
     is_structured_loop, loop_entry_live_locals, record_stmt_defs, record_term_defs, CfgInfo,
     NaturalLoop,
@@ -921,7 +921,7 @@ pub(super) fn build_multi_checkpointed_reverse(
             cp_tys.push(work.locals[ll.index()].ty.clone());
         }
         cp_sids[i] = add_frame_struct(module, format!("__ad_mcp_{}_{}_{}", orig.id.0, i, module.structs.len()), &cp_tys, span);
-        state_bytes[i] = storage_bytes(module, &Type::Struct(cp_sids[i]));
+        state_bytes[i] = tape_bytes(module, orig, [&Type::Struct(cp_sids[i])])?;
 
         let mut iter_tys = Vec::new();
         for &n in &loop_topo[i] {
@@ -948,7 +948,7 @@ pub(super) fn build_multi_checkpointed_reverse(
             }
         }
         iter_sids[i] = add_frame_struct(module, format!("__ad_mif_{}_{}_{}", orig.id.0, i, module.structs.len()), &iter_tys, span);
-        frame_bytes[i] = storage_bytes(module, &Type::Struct(iter_sids[i]));
+        frame_bytes[i] = tape_bytes(module, orig, [&Type::Struct(iter_sids[i])])?;
     }
 
     let budget_specs: Vec<(usize, usize, usize)> = (0..n_loops)
@@ -957,8 +957,6 @@ pub(super) fn build_multi_checkpointed_reverse(
             (frame_bytes[i], state_bytes[i], entry_es)
         })
         .collect();
-    let cp_plans = plan_multi_loop_budget(options.memory_budget, &budget_specs, &orig.name, span)?;
-
     // 5. Build output function, verify exact ABI peak bytes <= budget_limit.
     let (combined_ret, grad_tys) = build_return_type(module, work, plan, tmap);
     let mut out = Function::new(gen_name.to_owned(), combined_ret, span);
@@ -968,7 +966,35 @@ pub(super) fn build_multi_checkpointed_reverse(
         setup_reverse_params_and_adjoints(module, work, options, plan, tmap, &mut out, active_locals);
     let borrow = collect_borrow_ctx(module, orig, work, cfg, active_locals, &adj_local, &col_view_adjs, &mut out, tmap, local_offset)?;
 
-    let mut total_actual_bytes = 0usize;
+    let mut scalar_saved = BTreeMap::new();
+    for &b in &root_own {
+        if let Some(bm) = needs.get(&b) {
+            for need in bm.values() {
+                for (sid, ty, _) in &need.slots {
+                    scalar_saved.insert(*sid, out.add_local(format!("__ad_sv_{sid}"), ty.clone(), true, span));
+                    stored_values += 1;
+                }
+            }
+        }
+    }
+    let top_took_block: BTreeMap<BlockId, LocalId> = root_own
+        .iter()
+        .map(|&b| (b, out.add_local(format!("__ad_tb_{}", b.0), Type::Bool, true, span)))
+        .collect();
+    let top_took_loop: BTreeMap<usize, LocalId> = top_loops
+        .iter()
+        .map(|&i| (i, out.add_local(format!("__ad_tl_{i}"), Type::Bool, true, span)))
+        .collect();
+    let saved_ret = out.add_local("__ad_ret_sv", work.ret_ty.clone(), true, span);
+    let retained = scalar_saved.values()
+        .chain(top_took_block.values())
+        .chain(top_took_loop.values())
+        .chain([&saved_ret]);
+    let fixed = tape_bytes(module, orig, retained.map(|id| &out.locals[id.index()].ty))?;
+    let remaining = options.memory_budget.reserve(fixed, &orig.name, span)?;
+    let cp_plans = plan_multi_loop_budget(remaining, &budget_specs, &orig.name, span)?;
+
+    let mut total_actual_bytes = fixed;
     let mut loop_plans = Vec::with_capacity(n_loops);
     let mut total_cp_slots = 0usize;
     let mut max_win_iters = 0usize;
@@ -980,12 +1006,10 @@ pub(super) fn build_multi_checkpointed_reverse(
         let cp_arr_ty = Type::Array(Box::new(Type::Struct(cp_sids[i])), checkpoint_slots as u32);
         let win_arr_ty = Type::Array(Box::new(Type::Struct(iter_sids[i])), window_iters as u32);
         let iter_fr_ty = Type::Struct(iter_sids[i]);
-        let entry_bytes = if parent[i].is_none() { storage_bytes(module, &Type::Struct(cp_sids[i])) } else { 0 };
-        let loop_bytes = storage_bytes(module, &cp_arr_ty)
-            .checked_add(storage_bytes(module, &win_arr_ty))
-            .and_then(|v| v.checked_add(storage_bytes(module, &iter_fr_ty).saturating_mul(2)))
-            .and_then(|v| v.checked_add(entry_bytes))
-            .ok_or_else(|| AutodiffError::new("E_AD_BUDGET_EXCEEDED", "multi-loop ABI peak bytes overflow usize", &orig.name, span))?;
+        let cp_ty = Type::Struct(cp_sids[i]);
+        let entry = parent[i].is_none().then_some(&cp_ty);
+        let buffers = [&cp_arr_ty, &win_arr_ty, &iter_fr_ty, &iter_fr_ty];
+        let loop_bytes = tape_bytes(module, orig, buffers.into_iter().chain(entry))?;
         total_actual_bytes = total_actual_bytes
             .checked_add(loop_bytes)
             .ok_or_else(|| AutodiffError::new("E_AD_BUDGET_EXCEEDED", "multi-loop ABI peak bytes overflow usize", &orig.name, span))?;
@@ -1025,32 +1049,12 @@ pub(super) fn build_multi_checkpointed_reverse(
     if total_actual_bytes > budget_limit {
         return Err(AutodiffError::new(
             "E_AD_BUDGET_EXCEEDED",
-            format!("actual multi-loop ABI checkpoint + window + scalar frames ({total_actual_bytes} B across {n_loops} loops) exceed budget {budget_limit} B"),
+            format!("actual multi-loop ABI checkpoint + window + fixed tape ({total_actual_bytes} B across {n_loops} loops) exceed budget {budget_limit} B"),
             &orig.name,
             span,
         ));
     }
 
-    let mut scalar_saved = BTreeMap::new();
-    for &b in &root_own {
-        if let Some(bm) = needs.get(&b) {
-            for need in bm.values() {
-                for (sid, ty, _) in &need.slots {
-                    scalar_saved.insert(*sid, out.add_local(format!("__ad_sv_{sid}"), ty.clone(), true, span));
-                    stored_values += 1;
-                }
-            }
-        }
-    }
-    let top_took_block: BTreeMap<BlockId, LocalId> = root_own
-        .iter()
-        .map(|&b| (b, out.add_local(format!("__ad_tb_{}", b.0), Type::Bool, true, span)))
-        .collect();
-    let top_took_loop: BTreeMap<usize, LocalId> = top_loops
-        .iter()
-        .map(|&i| (i, out.add_local(format!("__ad_tl_{i}"), Type::Bool, true, span)))
-        .collect();
-    let saved_ret = out.add_local("__ad_ret_sv", work.ret_ty.clone(), true, span);
     let rev_info = analyze_rev_block_info(work, cfg, ret_local, active_locals, &adj_local);
     let mctx = MultiCtx {
         module,

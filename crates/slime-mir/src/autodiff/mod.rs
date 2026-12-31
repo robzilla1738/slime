@@ -43,7 +43,10 @@ pub enum DiffMode {
 pub enum MemoryBudget {
     /// Store all overwritten non-linear primal values and branch tags directly in typed tapes.
     Unlimited,
-    /// Bound tape and checkpoint storage to at most `usize` bytes using checkpointing + recomputation.
+    /// Bound tape and checkpoint storage in bytes. This covers operands and
+    /// branch tags retained for the reverse pass, replay snapshots, iteration
+    /// frames and buffers. Primal and adjoint locals and loop counters are
+    /// separate working storage.
     Bytes(usize),
 }
 

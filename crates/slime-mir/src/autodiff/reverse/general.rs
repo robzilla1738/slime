@@ -9,7 +9,7 @@ use crate::ir::{
 use crate::span::Span;
 use crate::types::{BlockId, LocalId, Type};
 
-use super::super::budget::storage_bytes;
+use super::super::budget::{storage_bytes, tape_bytes};
 use super::super::cfg::{record_stmt_defs, record_term_defs, CfgInfo};
 use super::super::derivatives::EmitCtx;
 use super::super::effects::DiffPlan;
@@ -291,7 +291,6 @@ pub(super) fn build_general_reverse(
             for need in bmap.values() {
                 for (slot_id, ty, _) in &need.slots {
                     let lid = out.add_local(format!("__ad_sv_{slot_id}"), ty.clone(), true, span);
-                    tape_bytes_est += storage_bytes(module, ty);
                     scalar_saved.insert(*slot_id, lid);
                 }
             }
@@ -333,6 +332,11 @@ pub(super) fn build_general_reverse(
         tapes_to_drop.push(pt);
         pred_tape = Some(pt);
     }
+
+    let retained = scalar_saved.values().chain(pred_local.values()).chain(shadow_capture_locals.iter());
+    let fixed = tape_bytes(module, orig, retained.map(|id| &out.locals[id.index()].ty))?;
+    options.memory_budget.reserve(fixed, &orig.name, span)?;
+    tape_bytes_est = tape_bytes_est.saturating_add(fixed);
 
     // Compute per-block reverse analysis (block-local adjoints + def/use counts).
     let rev_info = analyze_rev_block_info(work, cfg, ret_local, active_locals, &adj_local);
