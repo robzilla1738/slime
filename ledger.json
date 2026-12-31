@@ -653,6 +653,12 @@
   }
  },
  "active": {
+  "G10": {
+   "agent": "helium-g08",
+   "branch": "v0.1.0/work/G10-make-performance-explainable-at-the-sour",
+   "since": "2026-12-31T20:27:00Z",
+   "until": "2027-01-01T08:27:00Z"
+  },
   "K02": {
    "agent": "helium-k02",
    "branch": "v0.1.0/work/K02-prove-time-and-memory-limits",
