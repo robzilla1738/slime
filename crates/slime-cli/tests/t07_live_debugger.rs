@@ -855,6 +855,43 @@ fn t07_package_release_debug_registers_std_sources() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn assert_composite_pdb(out_dir: &std::path::Path) {
+    assert!(out_dir.join("comp.exe").is_file(), "missing MSVC executable");
+    let pdb = out_dir.join("comp.pdb");
+    let output = Command::new("llvm-pdbutil")
+        .args(["dump", "-types"])
+        .arg(&pdb)
+        .output()
+        .expect("inspect CodeView types with llvm-pdbutil");
+    assert!(
+        output.status.success(),
+        "cannot inspect {}: {}",
+        pdb.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let dump = String::from_utf8_lossy(&output.stdout);
+    for (kind, name) in [
+        ("LF_STRUCTURE", "Point"),
+        ("LF_ENUM", "KindTag"),
+        ("LF_UNION", "KindPayload"),
+    ] {
+        let prefix = format!("{kind} ");
+        let label = format!("`{name}`");
+        assert!(
+            dump.split("| ").skip(1).any(|record| {
+                let header = record.lines().next().unwrap_or_default();
+                header.starts_with(&prefix) && header.contains(&label)
+                    && !record.contains("forward ref")
+            }),
+            "missing complete {kind} for {name} in PDB:\n{dump}"
+        );
+    }
+    assert!(
+        dump.split("| ").any(|record| record.starts_with("LF_ARRAY ") && record.contains("size: 12,")),
+        "missing [i32; 3] in PDB:\n{dump}"
+    );
+}
+
 #[test]
 fn t07_native_dwarf_emits_composite_types() {
     let dir = std::env::temp_dir().join(format!("slime_t07_comp_dw_{}", std::process::id()));
@@ -884,12 +921,16 @@ fn t07_native_dwarf_emits_composite_types() {
     assert!(ir.contains("DW_TAG_enumeration_type") && ir.contains("\"KindTag\""), "missing KindTag DI enum");
     assert!(ir.contains("DW_TAG_union_type") && ir.contains("\"KindPayload\""), "missing KindPayload DI union");
     assert!(ir.contains("DW_TAG_array_type"), "missing array DI type");
-    let obj = if cfg!(target_os = "macos") {
-        out_dir.join("comp.dSYM/Contents/Resources/DWARF/comp")
+    if cfg!(all(windows, target_env = "msvc")) {
+        assert_composite_pdb(&out_dir);
     } else {
-        out_dir.join("comp")
-    };
-    if let Ok(dd) = Command::new("llvm-dwarfdump").arg("--debug-info").arg(&obj).output() {
+        let obj = if cfg!(target_os = "macos") {
+            out_dir.join("comp.dSYM/Contents/Resources/DWARF/comp")
+        } else {
+            out_dir.join("comp")
+        };
+        let dd = Command::new("llvm-dwarfdump").arg("--debug-info").arg(&obj).output()
+            .expect("inspect DWARF types with llvm-dwarfdump");
         assert!(dd.status.success(), "llvm-dwarfdump failed: {}", String::from_utf8_lossy(&dd.stderr));
         let dump = String::from_utf8_lossy(&dd.stdout);
         assert!(dump.contains("DW_TAG_structure_type") && dump.contains("\"Point\""), "DWARF missing Point:\n{dump}");
