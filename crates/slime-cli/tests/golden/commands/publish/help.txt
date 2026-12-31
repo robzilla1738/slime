@@ -1,2 +1,5 @@
-slime publish [<pkg_dir>] --dry-run [--baseline OLD] [--json]
-                                                 Run pre-publish check, Trust Card & semver diff
+slime publish [<pkg_dir>] --dry-run|--rehearse [--baseline OLD] [--consumer DIR]...
+          [--stage-registry DIR] [--owner-key-file PATH] [--log-key-file PATH]
+          [--target native|web] [--require-docs] [--require-license]
+          [--require-slime-compat] [--offline] [--json]
+                                                 Run pre-publish check, Trust Card, docs/compat checks & staged rehearsal

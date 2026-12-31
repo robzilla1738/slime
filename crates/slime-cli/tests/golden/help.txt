@@ -19,6 +19,10 @@ Commands:
                   [--target-cpu generic|x86-64-v3|apple-m1|native]
                   [--simd128|--no-simd128] [--json]
                                                  Explain MIR, traps, allocs, SIMD, bytes, and GPU bindings
+  explain perf <file|pkg|recording.slimerun|trace.json> [--fn NAME] [--view all|time|alloc|cache|lock|gpu]
+               [--trace FILE] [--compare AFTER] [--expect-cause CAUSE] [--budget KEY=LIMIT]...
+               [--independent-counters FILE] [--artifact FILE] [--run] [--json]
+                                                 Explain performance, transfers, readbacks, and slow spots
   check <file|pkg> [--locked] [--offline] [--watch [--stdin]] [--json]
       --watch --json --stdin emits startup, then one report per check line. EOF exits.
                                                  Parse, resolve, and type-check source or package
@@ -156,14 +160,21 @@ Commands:
                                                  Add pinned Git or signed registry package + Trust Card
   verify [<file|pkg>] [--strict] [--forbid-trusted] [--json]
                                                  Verify trusted obligations and workspace bans
-  publish [<pkg_dir>] --dry-run [--baseline OLD] [--json]
-                                                 Run pre-publish check, Trust Card & semver diff
+  publish [<pkg_dir>] --dry-run|--rehearse [--baseline OLD] [--consumer DIR]...
+          [--stage-registry DIR] [--owner-key-file PATH] [--log-key-file PATH]
+          [--target native|web] [--require-docs] [--require-license]
+          [--require-slime-compat] [--offline] [--json]
+                                                 Run pre-publish check, Trust Card, docs/compat checks & staged rehearsal
   verify-contracts check <file.slime> [--fn NAME] [--emit-test PATH] [--timeout-ms N]
                                        [--max-random N] [--small-bound N] [--no-solver]
                                        [--allow-bounded] [--json]
                                                  Prove or refute function contracts across all ladder steps
   verify-contracts targets [--repo DIR] [--emit-tests DIR] [--timeout-ms N] [--dump-smt ID] [--json]
                                                  Run all built-in C05 repository proofs and controls
+  catalog <list|search|info|trust|audit> [QUERY|PKG] [--root DIR]... [--registry DIR]
+          [--advisories FILE] [--target native|web] [--grant CAP]... [--allow-trusted]
+          [--grant-free] [--exclude-trusted] [--exclude-yanked] [--offline] [--json]
+                                                 Search, inspect, trust-check & audit offline packages
   upgrade [<dir>] [--advisories FILE] [--advisory-sig FILE] [--advisory-pubkey HEX] [--min-seq N] [--check] [--json]
                                                  Check compiler and slime.lock against a security advisory feed
   lsp                                            Run Slime LSP 3.17 server over stdio
