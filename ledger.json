@@ -680,21 +680,6 @@
     "packages/ui_kit"
    ]
   },
-  "Y07": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/Y07-make-games-and-tools-extensible",
-   "since": "2026-12-31T20:07:50Z",
-   "until": "2027-01-01T08:08:34Z",
-   "writes": [
-    "apps/apex_vela",
-    "apps/game_starters",
-    "apps/slime_editor",
-    "apps/slime_studio",
-    "bench/game_sdk",
-    "packages/game_sdk",
-    "packages/geom_3d"
-   ]
-  },
   "Y09": {
    "agent": "helium-y09",
    "branch": "v0.1.0/work/Y09-make-a-large-codebase-pleasant-to-change",
@@ -1228,6 +1213,23 @@
    "evidence": "docs/v0.1.0/evidence/orders/X08/README.md",
    "since": "2026-12-31T19:57:25Z",
    "submitted": "2026-12-31T20:10:39Z"
+  },
+  "Y07": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/Y07-make-games-and-tools-extensible",
+   "commit": "fb4874ef5d468cb9a8477ee17bce73ec3963eb62",
+   "evidence": "docs/v0.1.0/evidence/orders/Y07/README.md",
+   "since": "2026-12-31T20:07:50Z",
+   "submitted": "2026-12-31T20:16:46Z",
+   "writes": [
+    "apps/apex_vela",
+    "apps/game_starters",
+    "apps/slime_editor",
+    "apps/slime_studio",
+    "bench/game_sdk",
+    "packages/game_sdk",
+    "packages/geom_3d"
+   ]
   }
  }
 }
