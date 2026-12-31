@@ -249,6 +249,9 @@ pub fn onnx_load_initializer_f32(data: [u8], name: [u8]) -> Result<(Vec<u64>, Ve
                             let (dt, q2) = onnx_varint(data, q1, te)?
                             dtype = dt.to_u32(); q = q2
                         } else if tf == 4u64 && tw == 5u64 {
+                            if te - q1 < 4usize {
+                                return Err(import_err(.Truncated, q1, 86u32))
+                            }
                             fvals.push(read_f32_le(data, q1)?)
                             q = q1 + 4usize
                         } else if tf == 4u64 && tw == 2u64 {
@@ -318,7 +321,7 @@ pub fn imported_linear_relu_forward(
     apply_relu: bool,
 ) -> Result<Vec<f32>, ImportError> {
     if in_dim == 0usize || out_dim == 0usize || x.len() != in_dim || b.len() != out_dim ||
-        w.len() != out_dim * in_dim
+        (w.len() % out_dim) != 0usize || (w.len() / out_dim) != in_dim
     {
         return Err(import_err(.InvalidHeader, w.len(), 90u32))
     }
@@ -337,6 +340,9 @@ pub fn imported_linear_relu_forward(
             k += 1usize
         }
         let mut v = acc.to_f32()
+        if !is_finite_f32(v) {
+            return Err(import_err(.InvalidHeader, o, 93u32))
+        }
         if apply_relu && v < 0.0f32 { v = 0.0f32 }
         y.push(v)
         o += 1usize

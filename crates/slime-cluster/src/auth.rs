@@ -1,8 +1,8 @@
 //! Authenticated & encrypted `SLMCLST2` session framing (zero unsafe, zero deps):
-//! RFC 2104 HMAC-SHA256 + SHA-256 CTR keystream Encrypt-then-MAC using a unique
-//! per-frame `(epoch, rank, seq)` nonce, constant-time tag verification, and
-//! mutual peer-identity challenge proofs. Rejects plaintext downgrade, wrong key,
-//! tampered header/ciphertext/tag, and replay.
+//! RFC 2104 HMAC-SHA256 + SHA-256 CTR keystream Encrypt-then-MAC using direction-
+//! separated subkeys (`dir=0` coord->worker, `dir=1` worker->coord), unique
+//! `(dir, frame_type, epoch, rank, seq)` nonces, per-session derived keys,
+//! constant-time tag verification, and mutual peer-identity challenge proofs.
 
 use crate::sha256::sha256_bytes;
 use crate::wire::{Frame, FrameType, LinkAccounting, WireError, HEADER_LEN, MAX_FRAME_BYTES, TRAILER_LEN};
@@ -10,6 +10,8 @@ use std::io::{Read, Write};
 
 pub const MAGIC_V2: &[u8; 8] = b"SLMCLST2";
 pub const WIRE_VERSION_V2: u8 = 2;
+pub const DIR_C2W: u8 = 0;
+pub const DIR_W2C: u8 = 1;
 
 #[derive(Clone)]
 pub struct SessionKey(pub [u8; 32]);
@@ -30,12 +32,25 @@ impl SessionKey {
         Ok(Self(out))
     }
 
-    pub fn enc_subkey(&self) -> [u8; 32] {
-        hmac_sha256(&self.0, b"slime-cluster-v2-enc")
+    pub fn enc_subkey(&self, dir: u8) -> [u8; 32] {
+        let label = if dir == DIR_W2C {
+            b"slime-cluster-v2-enc-w2c"
+        } else {
+            b"slime-cluster-v2-enc-c2w"
+        };
+        hmac_sha256(&self.0, label)
     }
 
     pub fn mac_subkey(&self) -> [u8; 32] {
         hmac_sha256(&self.0, b"slime-cluster-v2-mac")
+    }
+
+    /// Derives a fresh per-session key from the master key and handshake challenge nonce.
+    pub fn derive_session(&self, challenge: &[u8; 16]) -> Self {
+        let mut msg = [0u8; 40];
+        msg[0..24].copy_from_slice(b"slime-cluster-v2-session");
+        msg[24..40].copy_from_slice(challenge);
+        Self(hmac_sha256(&self.0, &msg))
     }
 }
 
@@ -45,6 +60,14 @@ fn hex_nibble(c: u8) -> Result<u8, String> {
         b'a'..=b'f' => Ok(c - b'a' + 10),
         b'A'..=b'F' => Ok(c - b'A' + 10),
         _ => Err("E_AUTH_KEY: invalid hex character".to_string()),
+    }
+}
+
+#[inline]
+fn default_dir(ft: FrameType) -> u8 {
+    match ft {
+        FrameType::GradFixedI128 => DIR_W2C,
+        _ => DIR_C2W,
     }
 }
 
@@ -109,16 +132,48 @@ pub fn verify_peer_auth_proof(
     Ok(())
 }
 
-fn xor_sha256_ctr(enc_key: &[u8; 32], epoch: u64, rank: u32, seq: u64, data: &mut [u8]) {
+/// Generates a fresh 16-byte per-session challenge using OS-seeded RandomState + time + pid + rank.
+pub fn fresh_session_challenge(rank: u32, extra_salt: u64) -> [u8; 16] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let rs1 = RandomState::new().build_hasher().finish();
+    let rs2 = RandomState::new().build_hasher().finish();
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut material = [0u8; 44];
+    material[0..8].copy_from_slice(&rs1.to_le_bytes());
+    material[8..16].copy_from_slice(&rs2.to_le_bytes());
+    material[16..32].copy_from_slice(&ns.to_le_bytes());
+    material[32..36].copy_from_slice(&std::process::id().to_le_bytes());
+    material[36..40].copy_from_slice(&rank.to_le_bytes());
+    material[40..44].copy_from_slice(&(extra_salt as u32).to_le_bytes());
+    let h = sha256_bytes(&material);
+    h[0..16].try_into().unwrap()
+}
+
+fn xor_sha256_ctr(
+    enc_key: &[u8; 32],
+    dir: u8,
+    frame_type: u8,
+    epoch: u64,
+    rank: u32,
+    seq: u64,
+    data: &mut [u8],
+) {
     let mut block_idx = 0u64;
     let mut pos = 0usize;
-    let mut seed = [0u8; 32 + 8 + 4 + 8 + 8];
+    let mut seed = [0u8; 32 + 2 + 8 + 4 + 8 + 8];
     seed[0..32].copy_from_slice(enc_key);
-    seed[32..40].copy_from_slice(&epoch.to_le_bytes());
-    seed[40..44].copy_from_slice(&rank.to_le_bytes());
-    seed[44..52].copy_from_slice(&seq.to_le_bytes());
+    seed[32] = dir;
+    seed[33] = frame_type;
+    seed[34..42].copy_from_slice(&epoch.to_le_bytes());
+    seed[42..46].copy_from_slice(&rank.to_le_bytes());
+    seed[46..54].copy_from_slice(&seq.to_le_bytes());
     while pos < data.len() {
-        seed[52..60].copy_from_slice(&block_idx.to_le_bytes());
+        seed[54..62].copy_from_slice(&block_idx.to_le_bytes());
         let ks = sha256_bytes(&seed);
         let take = (data.len() - pos).min(32);
         for i in 0..take {
@@ -129,21 +184,25 @@ fn xor_sha256_ctr(enc_key: &[u8; 32], epoch: u64, rank: u32, seq: u64, data: &mu
     }
 }
 
-/// Encrypts and authenticates a `Frame` as `SLMCLST2` (Encrypt-then-MAC).
-pub fn seal_frame_v2(frame: &Frame, key: &SessionKey) -> Result<Vec<u8>, WireError> {
+/// Encrypts and authenticates a `Frame` as `SLMCLST2` with explicit direction byte (`DIR_C2W` / `DIR_W2C`).
+pub fn seal_frame_v2_dir(frame: &Frame, key: &SessionKey, dir: u8) -> Result<Vec<u8>, WireError> {
+    if dir > 1 {
+        return Err(WireError::UnsupportedVersion(dir));
+    }
     if frame.payload.len() > MAX_FRAME_BYTES {
         return Err(WireError::FrameTooLarge(frame.payload.len()));
     }
-    let ek = key.enc_subkey();
+    let ek = key.enc_subkey(dir);
     let mk = key.mac_subkey();
     let mut ct = frame.payload.clone();
-    xor_sha256_ctr(&ek, frame.epoch, frame.rank, frame.seq, &mut ct);
+    xor_sha256_ctr(&ek, dir, frame.frame_type as u8, frame.epoch, frame.rank, frame.seq, &mut ct);
 
     let mut out = Vec::with_capacity(HEADER_LEN + ct.len() + TRAILER_LEN);
     out.extend_from_slice(MAGIC_V2);
     out.push(WIRE_VERSION_V2);
     out.push(frame.frame_type as u8);
-    out.extend_from_slice(&0u16.to_le_bytes());
+    out.push(dir); // authenticated direction byte (0=c2w, 1=w2c)
+    out.push(0u8); // reserved flag byte must be 0
     out.extend_from_slice(&frame.epoch.to_le_bytes());
     out.extend_from_slice(&frame.rank.to_le_bytes());
     out.extend_from_slice(&frame.seq.to_le_bytes());
@@ -154,9 +213,17 @@ pub fn seal_frame_v2(frame: &Frame, key: &SessionKey) -> Result<Vec<u8>, WireErr
     Ok(out)
 }
 
-/// Verifies `SLMCLST2` magic/version/type/HMAC-SHA256 tag (rejecting plaintext `SLMCLST1`
-/// downgrade!), then decrypts the payload.
-pub fn open_frame_v2(raw: &[u8], key: &SessionKey) -> Result<Frame, WireError> {
+pub fn seal_frame_v2(frame: &Frame, key: &SessionKey) -> Result<Vec<u8>, WireError> {
+    seal_frame_v2_dir(frame, key, default_dir(frame.frame_type))
+}
+
+/// Verifies `SLMCLST2` magic/version/type/direction/HMAC-SHA256 tag (rejecting plaintext
+/// `SLMCLST1` downgrade!), then decrypts the payload.
+pub fn open_frame_v2_expected_dir(
+    raw: &[u8],
+    key: &SessionKey,
+    expected_dir: Option<u8>,
+) -> Result<Frame, WireError> {
     if raw.len() < HEADER_LEN + TRAILER_LEN {
         return Err(WireError::Truncated);
     }
@@ -167,8 +234,14 @@ pub fn open_frame_v2(raw: &[u8], key: &SessionKey) -> Result<Frame, WireError> {
         return Err(WireError::UnsupportedVersion(raw[8]));
     }
     let frame_type = FrameType::from_u8(raw[9])?;
-    if raw[10] != 0 || raw[11] != 0 {
+    let dir = raw[10];
+    if dir > 1 || raw[11] != 0 {
         return Err(WireError::UnsupportedVersion(raw[8]));
+    }
+    if let Some(exp) = expected_dir {
+        if dir != exp {
+            return Err(WireError::ChecksumMismatch);
+        }
     }
     let epoch = u64::from_le_bytes(raw[12..20].try_into().unwrap());
     let rank = u32::from_le_bytes(raw[20..24].try_into().unwrap());
@@ -191,9 +264,9 @@ pub fn open_frame_v2(raw: &[u8], key: &SessionKey) -> Result<Frame, WireError> {
     if !ct_eq32(tag_got, &tag_exp) {
         return Err(WireError::ChecksumMismatch);
     }
-    let ek = key.enc_subkey();
+    let ek = key.enc_subkey(dir);
     let mut pt = raw[HEADER_LEN..HEADER_LEN + ct_len].to_vec();
-    xor_sha256_ctr(&ek, epoch, rank, seq, &mut pt);
+    xor_sha256_ctr(&ek, dir, frame_type as u8, epoch, rank, seq, &mut pt);
     Ok(Frame {
         frame_type,
         epoch,
@@ -203,19 +276,36 @@ pub fn open_frame_v2(raw: &[u8], key: &SessionKey) -> Result<Frame, WireError> {
     })
 }
 
-pub fn write_frame_v2<W: Write>(
+pub fn open_frame_v2(raw: &[u8], key: &SessionKey) -> Result<Frame, WireError> {
+    open_frame_v2_expected_dir(raw, key, None)
+}
+
+pub fn write_frame_v2_dir<W: Write>(
     w: &mut W,
     frame: &Frame,
     key: &SessionKey,
+    dir: u8,
 ) -> Result<usize, WireError> {
-    let bytes = seal_frame_v2(frame, key)?;
+    let bytes = seal_frame_v2_dir(frame, key, dir)?;
     w.write_all(&bytes)
         .map_err(|e| WireError::Io(e.to_string()))?;
     w.flush().map_err(|e| WireError::Io(e.to_string()))?;
     Ok(bytes.len())
 }
 
-pub fn read_frame_v2<R: Read>(r: &mut R, key: &SessionKey) -> Result<(Frame, usize), WireError> {
+pub fn write_frame_v2<W: Write>(
+    w: &mut W,
+    frame: &Frame,
+    key: &SessionKey,
+) -> Result<usize, WireError> {
+    write_frame_v2_dir(w, frame, key, default_dir(frame.frame_type))
+}
+
+pub fn read_frame_v2_expected_dir<R: Read>(
+    r: &mut R,
+    key: &SessionKey,
+    expected_dir: Option<u8>,
+) -> Result<(Frame, usize), WireError> {
     let mut hdr = [0u8; HEADER_LEN];
     r.read_exact(&mut hdr).map_err(|e| {
         if e.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -231,7 +321,7 @@ pub fn read_frame_v2<R: Read>(r: &mut R, key: &SessionKey) -> Result<(Frame, usi
         return Err(WireError::UnsupportedVersion(hdr[8]));
     }
     let _ = FrameType::from_u8(hdr[9])?;
-    if hdr[10] != 0 || hdr[11] != 0 {
+    if hdr[10] > 1 || hdr[11] != 0 {
         return Err(WireError::UnsupportedVersion(hdr[8]));
     }
     let ct_len = u32::from_le_bytes(hdr[32..36].try_into().unwrap()) as usize;
@@ -250,8 +340,12 @@ pub fn read_frame_v2<R: Read>(r: &mut R, key: &SessionKey) -> Result<(Frame, usi
     })?;
     full.extend_from_slice(&rest);
     let n = full.len();
-    let frame = open_frame_v2(&full, key)?;
+    let frame = open_frame_v2_expected_dir(&full, key, expected_dir)?;
     Ok((frame, n))
+}
+
+pub fn read_frame_v2<R: Read>(r: &mut R, key: &SessionKey) -> Result<(Frame, usize), WireError> {
+    read_frame_v2_expected_dir(r, key, None)
 }
 
 /// Checks epoch/rank/seq fencing for authenticated v2 frames identically to v1.

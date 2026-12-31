@@ -272,4 +272,21 @@ test "end-to-end forward inference on imported SafeTensors, GGUF F32/Q4_0/Q8_0, 
     let (_odims, ow) = onnx_load_initializer_f32(om.as_slice(), "W".as_bytes()).unwrap()
     let oy = imported_linear_relu_forward(ow.as_slice(), [0.25f32].as_slice(), [3.0f32, 4.0f32].as_slice(), 2usize, 1usize, false).unwrap()
     assert(abs(oy[0usize] - 2.25f32) <= 1.0e-5f32)
+
+    // Round 2 regressions: f32 overflow rejected; ONNX TensorProto fixed32 overrun rejected.
+    assert(imported_linear_relu_forward([3.0e38f32].as_slice(), [0.0f32].as_slice(), [2.0f32].as_slice(), 1usize, 1usize, false).is_err())
+    let mut bad_ot = Vec.new()
+    build_varint(mut bad_ot, 8u64); build_varint(mut bad_ot, 1u64)
+    build_varint(mut bad_ot, 16u64); build_varint(mut bad_ot, 1u64)
+    build_varint(mut bad_ot, 66u64); build_varint(mut bad_ot, 1u64); bad_ot.push(87u8)
+    build_varint(mut bad_ot, 37u64) // field 4 (float_data), wire 5 (fixed32)
+    bad_ot.push(0x00u8); bad_ot.push(0x00u8) // truncated 2 bytes inside TensorProto
+    let mut bad_og = Vec.new()
+    build_varint(mut bad_og, 42u64); build_varint(mut bad_og, bad_ot.len().to_u64()); push_bytes(mut bad_og, bad_ot.as_slice())
+    // Outer bytes that would decode as 0.5f32 (0x3f000000) if reader overran te:
+    bad_og.push(0x00u8); bad_og.push(0x3fu8)
+    let mut bad_om = Vec.new()
+    build_varint(mut bad_om, 8u64); build_varint(mut bad_om, 9u64)
+    build_varint(mut bad_om, 58u64); build_varint(mut bad_om, bad_og.len().to_u64()); push_bytes(mut bad_om, bad_og.as_slice())
+    assert(onnx_load_initializer_f32(bad_om.as_slice(), "W".as_bytes()).is_err())
 }

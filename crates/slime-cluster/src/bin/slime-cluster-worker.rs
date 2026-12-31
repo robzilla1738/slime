@@ -5,35 +5,48 @@
 #![forbid(unsafe_code)]
 
 use slime_cluster::{
-    auth::{read_frame_v2, verify_peer_auth_proof, write_frame_v2, SessionKey},
+    auth::{
+        fence_frame_v2, peer_auth_proof, read_frame_v2_expected_dir, verify_peer_auth_proof,
+        write_frame_v2_dir, SessionKey, DIR_C2W, DIR_W2C,
+    },
     batch_micro_gradients_i128,
     text_model::{decode_shard_request, encode_grad_response},
-    wire::{read_frame, write_frame, Frame, FrameType},
+    wire::{read_frame, write_frame, Frame, FrameType, LinkAccounting},
 };
 use std::net::{TcpListener, TcpStream};
 
 fn serve_stream(mut stream: TcpStream, rank: u32, auth: Option<SessionKey>) {
     stream.set_nodelay(true).expect("nodelay");
-    // Optional mutual peer authentication handshake in SLMCLST2 mode.
-    if let Some(ref key) = auth {
-        let (hs, _) = match read_frame_v2(&mut stream, key) {
+    let mut accounting = LinkAccounting::default();
+    let mut min_epoch = 1u64;
+    let session_key: Option<SessionKey> = if let Some(ref master_key) = auth {
+        let (hs, _) = match read_frame_v2_expected_dir(&mut stream, master_key, Some(DIR_C2W)) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("auth handshake rejected: {e}");
                 std::process::exit(4);
             }
         };
-        if hs.frame_type != FrameType::Ack || hs.payload.len() != 48 {
-            eprintln!("auth handshake invalid payload");
+        if hs.frame_type != FrameType::Ack
+            || hs.payload.len() != 48
+            || hs.rank != rank
+            || hs.epoch < min_epoch
+        {
+            eprintln!("auth handshake invalid header or payload");
             std::process::exit(4);
         }
+        if let Err(e) = fence_frame_v2(&mut accounting, &hs, min_epoch, rank + 1) {
+            eprintln!("auth handshake fence rejected: {e}");
+            std::process::exit(4);
+        }
+        min_epoch = hs.epoch;
         let challenge: [u8; 16] = hs.payload[0..16].try_into().unwrap();
         let proof = &hs.payload[16..48];
-        if verify_peer_auth_proof(key, &format!("coord->rank-{rank}"), &challenge, proof).is_err() {
+        if verify_peer_auth_proof(master_key, &format!("coord->rank-{rank}"), &challenge, proof).is_err() {
             eprintln!("auth handshake coordinator identity mismatch");
             std::process::exit(4);
         }
-        let wproof = slime_cluster::auth::peer_auth_proof(key, &format!("rank-{rank}->coord"), &challenge);
+        let wproof = peer_auth_proof(master_key, &format!("rank-{rank}->coord"), &challenge);
         let ack = Frame {
             frame_type: FrameType::Ack,
             epoch: hs.epoch,
@@ -41,14 +54,17 @@ fn serve_stream(mut stream: TcpStream, rank: u32, auth: Option<SessionKey>) {
             seq: hs.seq,
             payload: wproof.to_vec(),
         };
-        if write_frame_v2(&mut stream, &ack, key).is_err() {
+        if write_frame_v2_dir(&mut stream, &ack, master_key, DIR_W2C).is_err() {
             return;
         }
-    }
+        Some(master_key.derive_session(&challenge))
+    } else {
+        None
+    };
 
     loop {
-        let (frame, _) = match auth {
-            Some(ref key) => match read_frame_v2(&mut stream, key) {
+        let (frame, _) = match session_key {
+            Some(ref key) => match read_frame_v2_expected_dir(&mut stream, key, Some(DIR_C2W)) {
                 Ok(v) => v,
                 Err(_) => return,
             },
@@ -57,6 +73,16 @@ fn serve_stream(mut stream: TcpStream, rank: u32, auth: Option<SessionKey>) {
                 Err(_) => return,
             },
         };
+        if session_key.is_some() {
+            if frame.rank != rank || frame.epoch < min_epoch {
+                eprintln!("worker rejected unauthorized rank/epoch frame");
+                std::process::exit(4);
+            }
+            if fence_frame_v2(&mut accounting, &frame, min_epoch, rank + 1).is_err() {
+                eprintln!("worker rejected replayed or stale frame");
+                std::process::exit(4);
+            }
+        }
         match frame.frame_type {
             FrameType::Shutdown => return,
             FrameType::AssignShard => {
@@ -71,8 +97,8 @@ fn serve_stream(mut stream: TcpStream, rank: u32, auth: Option<SessionKey>) {
                     seq: frame.seq,
                     payload: encode_grad_response(loss_sum, &grad_i128),
                 };
-                let wr = match auth {
-                    Some(ref key) => write_frame_v2(&mut stream, &resp, key),
+                let wr = match session_key {
+                    Some(ref key) => write_frame_v2_dir(&mut stream, &resp, key, DIR_W2C),
                     None => write_frame(&mut stream, &resp),
                 };
                 if wr.is_err() {

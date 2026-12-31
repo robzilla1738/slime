@@ -639,7 +639,10 @@ pub fn run_cluster_training_with_auth(
     auth_key_hex: &str,
     cfg: &TrainClusterConfig,
 ) -> Result<TrainClusterResult, String> {
-    use crate::auth::{peer_auth_proof, read_frame_v2, verify_peer_auth_proof, write_frame_v2, SessionKey};
+    use crate::auth::{
+        fresh_session_challenge, peer_auth_proof, read_frame_v2_expected_dir,
+        verify_peer_auth_proof, write_frame_v2_dir, SessionKey, DIR_C2W, DIR_W2C,
+    };
     if cfg.steps == 0
         || !cfg.lr.is_finite()
         || cfg.lr <= 0.0
@@ -649,7 +652,7 @@ pub fn run_cluster_training_with_auth(
     {
         return Err("E_INVALID_SHARD: invalid steps/lr or total_batch not divisible by world_size".to_string());
     }
-    let key = SessionKey::from_hex(auth_key_hex)?;
+    let master_key = SessionKey::from_hex(auth_key_hex)?;
     let shard = cfg.total_batch / cfg.world_size;
 
     let mut children: Vec<Child> = Vec::new();
@@ -692,14 +695,12 @@ pub fn run_cluster_training_with_auth(
     let mut pool = WorkerPool { children, streams };
     let epoch = 1u64;
     let mut accounting = LinkAccounting::default();
+    let mut session_keys: Vec<SessionKey> = Vec::with_capacity(cfg.world_size);
 
-    // Mutual peer authentication challenge handshake (SLMCLST2).
+    // Mutual peer authentication challenge handshake (SLMCLST2) with per-session derived keys.
     for (r, st) in pool.streams.iter_mut().enumerate() {
-        let mut challenge = [0u8; 16];
-        challenge[0..8].copy_from_slice(&cfg.seed.to_le_bytes());
-        challenge[8..12].copy_from_slice(&(r as u32).to_le_bytes());
-        challenge[12..16].copy_from_slice(&0x534c_4d32u32.to_le_bytes());
-        let proof = peer_auth_proof(&key, &format!("coord->rank-{r}"), &challenge);
+        let challenge = fresh_session_challenge(r as u32, cfg.seed);
+        let proof = peer_auth_proof(&master_key, &format!("coord->rank-{r}"), &challenge);
         let mut payload = Vec::with_capacity(48);
         payload.extend_from_slice(&challenge);
         payload.extend_from_slice(&proof);
@@ -710,15 +711,16 @@ pub fn run_cluster_training_with_auth(
             seq: 0,
             payload,
         };
-        let n = write_frame_v2(st, &hs, &key).map_err(|e| e.to_string())?;
+        let n = write_frame_v2_dir(st, &hs, &master_key, DIR_C2W).map_err(|e| e.to_string())?;
         accounting.record_tx("coord", &format!("rank-{r}"), n);
-        let (ack, nr) = read_frame_v2(st, &key).map_err(|e| e.to_string())?;
-        if ack.frame_type != FrameType::Ack || ack.rank != r as u32 {
-            return Err("E_AUTH_HANDSHAKE: bad worker ack".to_string());
+        let (ack, nr) = read_frame_v2_expected_dir(st, &master_key, Some(DIR_W2C)).map_err(|e| e.to_string())?;
+        if ack.frame_type != FrameType::Ack || ack.rank != r as u32 || ack.epoch != epoch || ack.seq != hs.seq {
+            return Err("E_AUTH_HANDSHAKE: bad worker ack header".to_string());
         }
-        verify_peer_auth_proof(&key, &format!("rank-{r}->coord"), &challenge, &ack.payload)
+        verify_peer_auth_proof(&master_key, &format!("rank-{r}->coord"), &challenge, &ack.payload)
             .map_err(|e| format!("E_AUTH_HANDSHAKE: {e}"))?;
         accounting.record_rx(&format!("rank-{r}"), "coord", nr);
+        session_keys.push(master_key.derive_session(&challenge));
     }
 
     let mut params = init_m03_text_model(cfg.seed).flat;
@@ -744,13 +746,13 @@ pub fn run_cluster_training_with_auth(
                     &params,
                 ),
             };
-            let n = write_frame_v2(st, &req, &key).map_err(|e| e.to_string())?;
+            let n = write_frame_v2_dir(st, &req, &session_keys[r], DIR_C2W).map_err(|e| e.to_string())?;
             accounting.record_tx("coord", &format!("rank-{r}"), n);
         }
         let mut rank_grads = Vec::with_capacity(cfg.world_size);
         let mut step_loss_sum = 0.0;
         for (r, st) in pool.streams.iter_mut().enumerate().take(cfg.world_size) {
-            let (resp, nr) = read_frame_v2(st, &key).map_err(|e| e.to_string())?;
+            let (resp, nr) = read_frame_v2_expected_dir(st, &session_keys[r], Some(DIR_W2C)).map_err(|e| e.to_string())?;
             accounting.fence_frame(&resp, epoch, cfg.world_size as u32).map_err(|e| e.to_string())?;
             if resp.frame_type != FrameType::GradFixedI128 || resp.rank != r as u32 || resp.seq != seq {
                 return Err("E_PROTOCOL_MISMATCH: auth response mismatch".to_string());
@@ -780,7 +782,7 @@ pub fn run_cluster_training_with_auth(
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     for (r, st) in pool.streams.iter_mut().enumerate() {
-        let _ = write_frame_v2(
+        let _ = write_frame_v2_dir(
             st,
             &Frame {
                 frame_type: FrameType::Shutdown,
@@ -789,7 +791,8 @@ pub fn run_cluster_training_with_auth(
                 seq: u64::MAX,
                 payload: Vec::new(),
             },
-            &key,
+            &session_keys[r],
+            DIR_C2W,
         );
     }
     for c in &mut pool.children {
