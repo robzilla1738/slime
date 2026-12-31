@@ -684,12 +684,6 @@
    "submitted": "2026-12-31T20:15:12Z",
    "until": "2027-01-01T08:20:07Z"
   },
-  "K03": {
-   "agent": "helium-k01",
-   "branch": "v0.1.0/work/K03-write-a-kernel-and-a-linux-module",
-   "since": "2026-12-31T20:26:36Z",
-   "until": "2027-01-01T08:26:36Z"
-  },
   "Q02": {
    "agent": "helium-q07",
    "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
@@ -1228,6 +1222,14 @@
   }
  },
  "review": {
+  "K03": {
+   "agent": "helium-k01",
+   "branch": "v0.1.0/work/K03-write-a-kernel-and-a-linux-module",
+   "commit": "928d1665432ae2e56ce098a16636807137642fdb",
+   "evidence": "docs/v0.1.0/evidence/orders/K03/README.md",
+   "since": "2026-12-31T20:26:36Z",
+   "submitted": "2026-12-31T20:32:05Z"
+  },
   "T09": {
    "agent": "helium-x08",
    "branch": "v0.1.0/work/T09-measure-changes-by-agents-and-new-users",
