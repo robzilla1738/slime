@@ -16,15 +16,9 @@ void slime_runtime_record_note_lifecycle(
     pthread_mutex_lock(&s_shutdown_mu);
     if (reason && reason[0]) snprintf(s_shutdown.reason, sizeof(s_shutdown.reason), "%s", reason);
     if (signal && signal[0]) snprintf(s_shutdown.signal, sizeof(s_shutdown.signal), "%s", signal);
-    s_shutdown.exit_code = exit_code;
-    s_shutdown.signal_count = signal_count;
-    s_shutdown.reload_count = reload_count;
-    s_shutdown.timed_out = timed_out ? 1u : 0u;
-    s_shutdown.elapsed_ms = elapsed_ms;
-    s_shutdown.limit_ms = limit_ms;
-    s_shutdown.completed = completed_tasks;
-    s_shutdown.cancelled = cancelled_tasks;
-    s_shutdown.noted = 1u;
+    s_shutdown.exit_code = exit_code; s_shutdown.signal_count = signal_count; s_shutdown.reload_count = reload_count;
+    s_shutdown.timed_out = timed_out ? 1u : 0u; s_shutdown.elapsed_ms = elapsed_ms; s_shutdown.limit_ms = limit_ms;
+    s_shutdown.completed = completed_tasks; s_shutdown.cancelled = cancelled_tasks; s_shutdown.noted = 1u;
     pthread_mutex_unlock(&s_shutdown_mu);
     if (timed_out || (reason && strstr(reason, "_twice")))
         atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
@@ -106,31 +100,18 @@ void slime_runtime_record_init(int argc, char **argv) {
     memcpy(s_out_path, out, strlen(out) + 1u);
     s_rec_enabled = 1;
 #ifdef SLIME_RECORD_HEAP
-    s_heap_epoch = s_heap_live = 0;
-    s_global_alloc_count = 0u;
-    s_global_alloc_bytes = (rec_u128_t){0u, 0u};
-    s_global_copy_ops = (rec_u128_t){0u, 0u};
-    s_global_copy_bytes = (rec_u128_t){0u, 0u};
+    s_heap_epoch = s_heap_live = s_global_alloc_count = s_window_count = 0u;
+    s_global_alloc_bytes = s_global_copy_ops = s_global_copy_bytes = (rec_u128_t){0u, 0u};
     s_heap_invalid = 0;
-    s_window_count = 0;
 #endif
-    s_rec_flushed = 0;
-    s_rec_failed = 0;
-    s_rec_complete = 1;
-    s_rec_dropped_events = 0u;
-    s_rec_dropped_bytes = 0u;
-    s_rec_bytes = 0u;
-    s_incomplete_reason[0] = '\0';
+    s_rec_flushed = s_rec_failed = s_saw_http = 0; s_rec_complete = 1;
+    s_rec_dropped_events = s_rec_dropped_bytes = s_rec_bytes = s_active_requests = s_http_req_counter = 0u;
+    s_incomplete_reason[0] = '\0'; s_sole_request = NULL;
     pthread_mutex_lock(&s_shutdown_mu);
     s_shutdown = (rec_shutdown_t){"normal", "none", 0, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     pthread_mutex_unlock(&s_shutdown_mu);
-    s_active_requests = 0;
     sync_active_requests_locked();
-    s_sole_request = NULL;
-    s_saw_http = 0;
-    s_http_req_counter = 0u;
-    memset(s_conns, 0, sizeof(s_conns));
-    memset(s_pending, 0, sizeof(s_pending));
+    memset(s_conns, 0, sizeof(s_conns)); memset(s_pending, 0, sizeof(s_pending));
 
     rec_sync_queue_limits(s_frame_budget);
     size_t out_len = strlen(out);
@@ -144,15 +125,9 @@ void slime_runtime_record_init(int argc, char **argv) {
     }
     pthread_mutex_lock(&s_q_mu);
     if (s_mm_base) s_q_watermark_bytes = REC_SLAB_BYTES;
-    s_q_free = NULL;
-    s_q_cur = NULL;
-    s_q_head = s_q_tail = NULL;
-    s_q_alloc_slabs = 0u;
-    s_q_queued_bytes = 0u;
-    s_q_woken = 0;
-    s_q_stop = 0;
-    s_q_flush_req = s_q_flush_done = 0u;
-    s_q_active = 1;
+    s_q_free = s_q_cur = s_q_head = s_q_tail = NULL;
+    s_q_alloc_slabs = s_q_queued_bytes = s_q_flush_req = s_q_flush_done = 0u;
+    s_q_woken = s_q_stop = 0; s_q_active = 1;
     atomic_fetch_add_explicit(&s_q_epoch, 1u, memory_order_release);
     init_live_archive_locked();
     if (pthread_create(&s_enc_thread, NULL, encoder_main, NULL) != 0) {

@@ -77,13 +77,8 @@ static __attribute__((noinline, cold)) int json_grow(json_buf *b, size_t n) {
      * Spill into private storage without modifying earlier frames. */
     char *data = b->borrowed ? malloc(cap) : realloc(b->data, cap);
     if (!data) { b->failed = JSON_OOM; return 0; }
-    if (b->borrowed) {
-        memcpy(data, b->data, b->len);
-        b->borrowed = 0;
-    }
-    b->data = data;
-    b->cap = cap;
-    return 1;
+    if (b->borrowed) { memcpy(data, b->data, b->len); b->borrowed = 0; }
+    b->data = data; b->cap = cap; return 1;
 }
 
 static inline int json_reserve(json_buf *b, size_t n) {
@@ -105,20 +100,10 @@ static void json_uint(json_buf *b, uint64_t x) {
         "4041424344454647484950515253545556575859"
         "6061626364656667686970717273747576777879"
         "8081828384858687888990919293949596979899";
-    if (x < 10) {
-        json_char(b, (char)('0' + x));
-        return;
-    }
-    while (x >= 100) {
-        p -= 2;
-        memcpy(p, pairs + 2 * (x % 100), 2);
-        x /= 100;
-    }
+    if (x < 10) { json_char(b, (char)('0' + x)); return; }
+    while (x >= 100) { p -= 2; memcpy(p, pairs + 2 * (x % 100), 2); x /= 100; }
     if (x < 10) *--p = (char)('0' + x);
-    else {
-        p -= 2;
-        memcpy(p, pairs + 2 * x, 2);
-    }
+    else { p -= 2; memcpy(p, pairs + 2 * x, 2); }
     json_bytes(b, p, (size_t)(end - p));
 }
 
@@ -150,9 +135,7 @@ static uint64_t fnv1a64_update(uint64_t h, const uint8_t *data, size_t len) {
     return h;
 }
 
-static uint64_t fnv1a64(const uint8_t *data, size_t len) {
-    return fnv1a64_update(0xcbf29ce484222325ULL, data, len);
-}
+static uint64_t fnv1a64(const uint8_t *data, size_t len) { return fnv1a64_update(0xcbf29ce484222325ULL, data, len); }
 
 static uint64_t rd_u64_le(const uint8_t *p) { uint64_t v = 0u; for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8)); return v; }
 #ifdef SLIME_CAP_DB_ACTIVE
@@ -227,6 +210,9 @@ enum {
     REC_OP_FINISH = 9u,
     REC_OP_HEAP_INVALID = 10u,
     REC_OP_FREE = 11u,
+    REC_OP_HEAP_MARK = 12u,
+    REC_OP_FREE_GEN = 13u,
+    REC_OP_HEAP_PIN = 14u,
 };
 
 typedef struct {
@@ -234,28 +220,13 @@ typedef struct {
 } rec_u128_t;
 
 #ifdef SLIME_RECORD_HEAP
-static inline rec_u128_t u128_add(rec_u128_t a, uint64_t b) {
-    uint64_t lo = a.lo + b;
-    return (rec_u128_t){a.hi + (lo < a.lo ? 1u : 0u), lo};
-}
-
-static inline rec_u128_t u128_add128(rec_u128_t a, rec_u128_t b) {
-    uint64_t lo = a.lo + b.lo;
-    uint64_t carry = lo < a.lo ? 1u : 0u;
-    return (rec_u128_t){a.hi + b.hi + carry, lo};
-}
-
+static inline rec_u128_t u128_add(rec_u128_t a, uint64_t b) { uint64_t lo = a.lo + b; return (rec_u128_t){a.hi + (lo < a.lo), lo}; }
+static inline rec_u128_t u128_add128(rec_u128_t a, rec_u128_t b) { uint64_t lo = a.lo + b.lo; return (rec_u128_t){a.hi + b.hi + (lo < a.lo), lo}; }
 static inline int u128_delta_u64(rec_u128_t now, rec_u128_t start, uint64_t *out) {
-    uint64_t borrow = now.lo < start.lo ? 1u : 0u;
-    if (now.hi - start.hi - borrow != 0u) return 0;
-    *out = now.lo - start.lo;
-    return 1;
+    if (now.hi - start.hi - (now.lo < start.lo) != 0u) return 0;
+    *out = now.lo - start.lo; return 1;
 }
-
-static inline size_t rec_ptr_hash(uint64_t ptr) {
-    uint64_t k = ptr >> 3;
-    return (size_t)(k ^ (k >> 16) ^ (k >> 32));
-}
+static inline size_t rec_ptr_hash(uint64_t ptr) { uint64_t k = ptr >> 3; return (size_t)(k ^ (k >> 16) ^ (k >> 32)); }
 #endif
 
 #define REC_TLS_LIVE_CAP 256u
@@ -263,33 +234,32 @@ static inline size_t rec_ptr_hash(uint64_t ptr) {
 #define REC_TLS_FREE_CAP 256u
 #define REC_TLS_DROP_BATCH 64u
 
-typedef struct {
-    uint64_t peak_over_entry;
-    uint64_t transient_allocs;
-    uint64_t transient_bytes_hi;
-    uint64_t transient_bytes_lo;
-} rec_heap_summary_t;
+typedef struct { uint64_t peak_over_entry, transient_allocs, transient_bytes_hi, transient_bytes_lo; } rec_heap_summary_t;
+typedef struct { uint64_t ptr, bytes; } rec_live_slot_t;
+typedef struct { uint64_t tid, gen, peak, live, allocs, bytes_hi, bytes_lo, cnt; } rec_heap_mark_t;
+typedef struct { uint64_t tid, gen, bytes, cnt; } rec_free_gen_t;
+typedef struct { uint64_t ptr, bytes, gen; } rec_pin_slot_t;
 
-typedef struct {
-    uint64_t ptr;
-    uint64_t bytes;
-} rec_live_slot_t;
+typedef struct rec_slab {
+    struct rec_slab *next;
+    size_t used;
+    size_t cap;
+    int oversized;
+    _Alignas(8) uint8_t data[];
+} rec_slab_t;
 
 /* Per-thread live-set cancels same-thread alloc+free pairs before libc free()
  * can hand the address to another thread. Missed frees batch in free_q[] and
- * flush REC_OP_FREE strictly before calling libc free() outside s_q_mu. */
+ * flush REC_OP_FREE/REC_OP_FREE_GEN strictly before calling libc free() outside s_q_mu. */
 typedef struct {
-    uint64_t epoch;
-    size_t raw_used;
-    uint8_t *raw;
-    uint64_t drop_ev;
-    uint64_t drop_by;
-    uint32_t live_n;
-    uint64_t local_live;
-    uint64_t local_peak;
-    uint64_t transient_allocs;
+    uint64_t epoch, drop_ev, drop_by, local_live, local_peak, transient_allocs;
+    size_t raw_used, last_fg_off;
+    uint64_t last_fg_gen;
+    rec_slab_t *raw;
+    uint32_t live_n, cur_cnt;
     rec_u128_t transient_bytes;
 #ifdef SLIME_RECORD_HEAP
+    uint64_t tid, sync_gen, live_gen[REC_TLS_LIVE_CAP];
     uint32_t free_n;
     void *free_q[REC_TLS_FREE_CAP];
 #endif
@@ -300,123 +270,86 @@ typedef struct {
 static inline int rec_tls_has_heap(const rec_tls_t *t) {
     return t && (t->live_n != 0u || t->transient_allocs != 0u || t->local_peak != 0u);
 }
-
 static inline int rec_tls_has_free_q(const rec_tls_t *t) {
 #ifdef SLIME_RECORD_HEAP
     return t && t->free_n != 0u;
 #else
-    (void)t;
-    return 0;
+    (void)t; return 0;
 #endif
 }
-
 static inline int rec_tls_has_any(const rec_tls_t *t) {
     return t && (t->raw_used != 0u || rec_tls_has_heap(t) || rec_tls_has_free_q(t));
 }
-
 static inline void rec_flush_drops_tls(rec_tls_t *t) {
     if (!t || (!t->drop_ev && !t->drop_by)) return;
     atomic_fetch_add_explicit(&s_rec_dropped_events, t->drop_ev, memory_order_relaxed);
     atomic_fetch_add_explicit(&s_rec_dropped_bytes, t->drop_by, memory_order_relaxed);
-    t->drop_ev = 0u;
-    t->drop_by = 0u;
+    t->drop_ev = t->drop_by = 0u;
 }
-
 static inline void rec_release_ptrs(void **ptrs, uint32_t n) {
     for (uint32_t i = 0u; i < n; i++) free(ptrs[i]);
 }
-
 static void rec_tls_reset_heap(rec_tls_t *t) {
-    if (t->live_n) {
-        for (size_t wi = 0u; wi < 4u; wi++) {
-            uint64_t w = t->live_mask[wi];
-            while (w) {
-                unsigned bit = (unsigned)__builtin_ctzll(w);
-                w &= w - 1u;
-                t->live[(wi << 6) | bit].ptr = 0u;
-            }
-            t->live_mask[wi] = 0u;
-        }
+    for (size_t wi = 0u; t->live_n && wi < 4u; wi++) {
+        for (uint64_t w = t->live_mask[wi]; w; w &= w - 1u)
+            t->live[(wi << 6) | (unsigned)__builtin_ctzll(w)].ptr = 0u;
+        t->live_mask[wi] = 0u;
     }
-    t->live_n = 0u;
-    t->local_live = 0u;
-    t->local_peak = 0u;
-    t->transient_allocs = 0u;
+    t->live_n = t->cur_cnt = 0u;
+    t->local_live = t->local_peak = t->transient_allocs = 0u;
     t->transient_bytes = (rec_u128_t){0u, 0u};
+    t->last_fg_off = SIZE_MAX;
+#ifdef SLIME_RECORD_HEAP
+    t->sync_gen++;
+#endif
 }
 
 #ifdef SLIME_RECORD_HEAP
-static inline size_t rec_pack_live_slots(rec_tls_t *t, uint8_t *dst) {
-    if (t->live_n == 0u) return 0u;
-    size_t cnt = 0u;
-    for (size_t wi = 0u; wi < 4u; wi++) {
-        uint64_t w = t->live_mask[wi];
-        while (w && cnt < REC_TLS_LIVE_MAX) {
-            unsigned bit = (unsigned)__builtin_ctzll(w);
-            w &= w - 1u;
-            size_t idx = (wi << 6) | bit;
-            memcpy(dst + cnt * sizeof(rec_live_slot_t), &t->live[idx], sizeof(rec_live_slot_t));
+static _Atomic uint64_t s_q_next_tid = 0u;
+static inline size_t rec_pack_live_split(rec_tls_t *t, rec_live_slot_t *batch, rec_pin_slot_t *pin, size_t *out_pin) {
+    size_t bn = 0u, pn = 0u;
+    for (size_t wi = 0u; t->live_n && wi < 4u; wi++) {
+        for (uint64_t w = t->live_mask[wi]; w; w &= w - 1u) {
+            size_t idx = (wi << 6) | (unsigned)__builtin_ctzll(w);
+            if (t->live_gen[idx] == t->sync_gen) batch[bn++] = t->live[idx];
+            else pin[pn++] = (rec_pin_slot_t){t->live[idx].ptr, t->live[idx].bytes, t->live_gen[idx]};
             t->live[idx].ptr = 0u;
-            cnt++;
         }
         t->live_mask[wi] = 0u;
     }
     t->live_n = 0u;
-    return cnt;
+    *out_pin = pn;
+    return bn;
 }
 #endif
 
-typedef struct rec_slab {
-    struct rec_slab *next;
-    size_t used;
-    size_t cap;
-    int oversized;
-    _Alignas(8) uint8_t data[];
-} rec_slab_t;
-
 typedef struct {
-    uint8_t op;
-    uint8_t flags;
+    uint8_t op, flags;
     uint16_t event_kind;
-    uint32_t len1;
-    uint32_t len2;
-    uint32_t pad;
-    uint64_t handle;
-    uint64_t ns;
+    uint32_t len1, len2, pad;
+    uint64_t handle, ns;
 } rec_ev_hdr_t;
 
-typedef struct {
-    uint64_t conn, tx, stmt, changes, schema_version, user_version;
-    int32_t db_err, sqlite_ext_err;
-    uint32_t line, col;
-    const char *file, *func;
-} rec_store_meta_t;
-
+typedef struct { uint64_t conn, tx, stmt, changes, schema_version, user_version; int32_t db_err, sqlite_ext_err; uint32_t line, col; const char *file, *func; } rec_store_meta_t;
 static pthread_mutex_t s_q_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t s_q_not_empty = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t s_q_not_full = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t s_q_flush_cv = PTHREAD_COND_INITIALIZER;
-static rec_slab_t *s_q_free = NULL;
-static rec_slab_t *s_q_cur = NULL;
-static rec_slab_t *s_q_head = NULL;
-static rec_slab_t *s_q_tail = NULL;
-static size_t s_q_max_slabs = REC_SLAB_MAX_CAP;
-static size_t s_q_alloc_slabs = 0u;
-static size_t s_q_queued_bytes = 0u;
-static size_t s_q_watermark_bytes = 8u * 1024u * 1024u;
-static int s_q_woken = 0;
-static int s_q_active = 0;
-static int s_q_stop = 0;
-static uint64_t s_q_flush_req = 0u;
-static uint64_t s_q_flush_done = 0u;
+static pthread_cond_t s_q_not_empty = PTHREAD_COND_INITIALIZER, s_q_not_full = PTHREAD_COND_INITIALIZER, s_q_flush_cv = PTHREAD_COND_INITIALIZER;
+static rec_slab_t *s_q_free = NULL, *s_q_cur = NULL, *s_q_head = NULL, *s_q_tail = NULL;
+static size_t s_q_max_slabs = REC_SLAB_MAX_CAP, s_q_alloc_slabs = 0u, s_q_queued_bytes = 0u, s_q_watermark_bytes = 8u * 1024u * 1024u;
+static int s_q_woken = 0, s_q_active = 0, s_q_stop = 0, s_enc_running = 0;
+static uint64_t s_q_flush_req = 0u, s_q_flush_done = 0u;
 static _Atomic uint64_t s_q_epoch = 0u;
 static pthread_t s_enc_thread;
-static int s_enc_running = 0;
 static pthread_once_t s_atexit_once = PTHREAD_ONCE_INIT;
 static _Thread_local rec_tls_t *s_tls_ptr = NULL;
 
-static void rec_flush_tls_locked(rec_tls_t *t, void **out_free, uint32_t *out_free_n);
+static inline rec_slab_t *rec_tls_alloc_slab(void) {
+    rec_slab_t *s = (rec_slab_t *)malloc(sizeof(rec_slab_t) + REC_TLS_RAW_BYTES);
+    if (s) { s->next = NULL; s->used = 0u; s->cap = REC_TLS_RAW_BYTES; s->oversized = 0; }
+    return s;
+}
+static void rec_flush_tls_locked(rec_tls_t *t, void **out_free, uint32_t *out_free_n, int flush_heap);
 static int rec_stage_heap_in_tls_extra(rec_tls_t *t, size_t extra);
+static int rec_stage_heap_mark_extra(rec_tls_t *t, size_t extra);
 static void rec_sync_queue_limits(size_t budget) {
     size_t cap_bytes = budget < (16u * 1024u * 1024u) ? budget : (16u * 1024u * 1024u);
     size_t max_slabs = (cap_bytes + REC_SLAB_BYTES - 1u) / REC_SLAB_BYTES;
@@ -448,7 +381,7 @@ static void rec_tls_destroy(void *arg) {
     uint32_t free_n = 0u;
     if (rec_tls_has_any(t)) {
         pthread_mutex_lock(&s_q_mu);
-        rec_flush_tls_locked(t, to_free, &free_n);
+        rec_flush_tls_locked(t, to_free, &free_n, 1);
         pthread_mutex_unlock(&s_q_mu);
         rec_release_ptrs(to_free, free_n);
     }
@@ -479,6 +412,10 @@ static __attribute__((noinline, cold)) rec_tls_t *rec_tls_ensure_slow(uint64_t e
     t = (rec_tls_t *)calloc(1u, sizeof(rec_tls_t));
     if (!t) return NULL;
     t->epoch = epoch;
+    t->last_fg_off = SIZE_MAX;
+#ifdef SLIME_RECORD_HEAP
+    t->tid = atomic_fetch_add_explicit(&s_q_next_tid, 1u, memory_order_relaxed) + 1u;
+#endif
     s_tls_ptr = t;
     (void)pthread_setspecific(s_tls_key, t);
     return t;
@@ -671,11 +608,39 @@ static int heap_grow_locked(void) {
     return 1;
 }
 
+typedef struct { uint64_t tid, gen, epoch, cnt; } heap_gen_t;
+static heap_gen_t *s_gen_map;
+static size_t s_gen_len, s_gen_cap;
+
 static void heap_clear_locked(void) {
-    free(s_heap_tab);
-    s_heap_tab = NULL;
-    s_heap_cap = 0u;
-    s_heap_used = 0u;
+    free(s_heap_tab); s_heap_tab = NULL; s_heap_cap = s_heap_used = 0u;
+    free(s_gen_map); s_gen_map = NULL; s_gen_len = s_gen_cap = 0u;
+}
+static int gen_map_add(uint64_t tid, uint64_t gen, uint64_t epoch, uint64_t cnt) {
+    for (size_t i = 0u; i < s_gen_len; i++) {
+        if (s_gen_map[i].tid == tid && s_gen_map[i].gen == gen) {
+            if (s_gen_map[i].epoch != epoch) return 0;
+            s_gen_map[i].cnt += cnt; return 1;
+        }
+    }
+    if (s_gen_len == s_gen_cap) {
+        size_t nc = s_gen_cap ? s_gen_cap * 2u : 16u;
+        heap_gen_t *nm = (heap_gen_t *)realloc(s_gen_map, nc * sizeof(*nm));
+        if (!nm) return 0;
+        s_gen_map = nm; s_gen_cap = nc;
+    }
+    s_gen_map[s_gen_len++] = (heap_gen_t){tid, gen, epoch, cnt};
+    return 1;
+}
+static uint64_t gen_map_take(uint64_t tid, uint64_t gen, uint64_t cnt) {
+    for (size_t i = 0u; i < s_gen_len; i++) {
+        if (s_gen_map[i].tid != tid || s_gen_map[i].gen != gen) continue;
+        if (s_gen_map[i].cnt < cnt) return UINT64_MAX;
+        uint64_t ep = s_gen_map[i].epoch;
+        if ((s_gen_map[i].cnt -= cnt) == 0u) s_gen_map[i] = s_gen_map[--s_gen_len];
+        return ep;
+    }
+    return UINT64_MAX;
 }
 
 static void enc_heap_invalidate_locked(void) {
@@ -698,9 +663,8 @@ static void heap_update_windows_locked(uint64_t delta, uint64_t live_or_peak, ui
     }
 }
 
-static void enc_alloc(const void *ptr, uint64_t bytes) {
-    if (!s_rec_enabled || recording_full() || s_heap_invalid) return;
-    if (!ptr || bytes > UINT64_MAX - s_heap_live) { enc_heap_invalidate_locked(); return; }
+static void enc_insert_slot(const void *ptr, uint64_t bytes, uint64_t birth_epoch) {
+    if (!ptr) { enc_heap_invalidate_locked(); return; }
     if (!s_heap_tab || (s_heap_used + 1u) * 2u > s_heap_cap) {
         if (!heap_grow_locked()) { enc_heap_invalidate_locked(); return; }
     }
@@ -709,12 +673,16 @@ static void enc_alloc(const void *ptr, uint64_t bytes) {
         if (s_heap_tab[i].ptr == ptr) { enc_heap_invalidate_locked(); return; }
         i = (i + 1u) & mask;
     }
-    s_heap_tab[i] = (heap_slot_t){ptr, bytes, s_heap_epoch};
+    s_heap_tab[i] = (heap_slot_t){ptr, bytes, birth_epoch};
     s_heap_used++;
-    s_heap_live += bytes;
-    s_global_alloc_count++;
-    s_global_alloc_bytes = u128_add(s_global_alloc_bytes, bytes);
-    heap_update_windows_locked(bytes, s_heap_live, 1u);
+}
+static void enc_heap_apply_delta(uint64_t peak, uint64_t live, uint64_t allocs, rec_u128_t bytes) {
+    if (peak > UINT64_MAX - s_heap_live) { enc_heap_invalidate_locked(); return; }
+    heap_update_windows_locked(peak, s_heap_live + peak, 0u);
+    s_global_alloc_count += allocs;
+    s_global_alloc_bytes = u128_add128(s_global_alloc_bytes, bytes);
+    s_heap_live += live;
+    for (size_t k = s_window_count; k > 0u; --k) s_win_state[k - 1u].new_live += live;
 }
 
 static void enc_free(const void *ptr) {
@@ -743,13 +711,36 @@ static void enc_http_copy_batch(uint64_t ops, uint64_t bytes) {
 
 static void enc_heap_batch(const rec_heap_summary_t *sum, const rec_live_slot_t *live, size_t cnt) {
     if (!s_rec_enabled || recording_full() || s_heap_invalid) return;
-    if (sum->peak_over_entry > UINT64_MAX - s_heap_live) { enc_heap_invalidate_locked(); return; }
-    heap_update_windows_locked(sum->peak_over_entry, s_heap_live + sum->peak_over_entry, 0u);
-    s_global_alloc_count += sum->transient_allocs;
-    s_global_alloc_bytes = u128_add128(
-        s_global_alloc_bytes,
-        (rec_u128_t){sum->transient_bytes_hi, sum->transient_bytes_lo});
-    for (size_t i = 0u; i < cnt; i++) enc_alloc((const void *)(uintptr_t)live[i].ptr, live[i].bytes);
+    uint64_t live_bytes = 0u;
+    for (size_t i = 0u; i < cnt; i++) {
+        if (live[i].bytes > UINT64_MAX - live_bytes) { enc_heap_invalidate_locked(); return; }
+        live_bytes += live[i].bytes;
+    }
+    enc_heap_apply_delta(sum->peak_over_entry, live_bytes, sum->transient_allocs,
+                         (rec_u128_t){sum->transient_bytes_hi, sum->transient_bytes_lo});
+    for (size_t i = 0u; !s_heap_invalid && i < cnt; i++)
+        enc_insert_slot((const void *)(uintptr_t)live[i].ptr, live[i].bytes, s_heap_epoch);
+}
+static void enc_heap_mark(const rec_heap_mark_t *m) {
+    if (!s_rec_enabled || recording_full() || s_heap_invalid) return;
+    if (m->cnt && !gen_map_add(m->tid, m->gen, s_heap_epoch, m->cnt)) { enc_heap_invalidate_locked(); return; }
+    enc_heap_apply_delta(m->peak, m->live, m->allocs, (rec_u128_t){m->bytes_hi, m->bytes_lo});
+}
+static void enc_free_gen(const rec_free_gen_t *fg) {
+    if (!s_rec_enabled || recording_full() || s_heap_invalid) return;
+    uint64_t ep = gen_map_take(fg->tid, fg->gen, fg->cnt);
+    if (ep == UINT64_MAX || fg->bytes > s_heap_live) { enc_heap_invalidate_locked(); return; }
+    s_heap_live -= fg->bytes;
+    for (size_t k = s_window_count; k > 0u; --k)
+        if (ep >= s_win_state[k - 1u].start_epoch) s_win_state[k - 1u].new_live -= fg->bytes;
+}
+static void enc_heap_pin(uint64_t tid, const rec_pin_slot_t *pins, size_t cnt) {
+    if (!s_rec_enabled || recording_full() || s_heap_invalid) return;
+    for (size_t i = 0u; !s_heap_invalid && i < cnt; i++) {
+        uint64_t ep = gen_map_take(tid, pins[i].gen, 1u);
+        if (ep == UINT64_MAX) { enc_heap_invalidate_locked(); return; }
+        enc_insert_slot((const void *)(uintptr_t)pins[i].ptr, pins[i].bytes, ep);
+    }
 }
 
 void slime_runtime_record_tls_flush(void) {
@@ -785,10 +776,13 @@ void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
         i = (i + 1u) & mask;
     }
     t->live[i] = (rec_live_slot_t){.ptr = p, .bytes = bytes};
+    t->live_gen[i] = t->sync_gen;
     t->live_mask[i >> 6] |= (1ULL << (i & 63u));
-    t->live_n++;
+    t->live_n++; t->cur_cnt++;
     t->local_live += bytes;
     if (t->local_peak < t->local_live) t->local_peak = t->local_live;
+    t->transient_allocs++;
+    t->transient_bytes = u128_add(t->transient_bytes, bytes);
 }
 
 static inline int rec_tls_cancel_free(rec_tls_t *t, uint64_t epoch, uint64_t p) {
@@ -796,19 +790,45 @@ static inline int rec_tls_cancel_free(rec_tls_t *t, uint64_t epoch, uint64_t p) 
     size_t mask = REC_TLS_LIVE_CAP - 1u, i = rec_ptr_hash(p) & mask;
     while (t->live[i].ptr && t->live[i].ptr != p) i = (i + 1u) & mask;
     if (t->live[i].ptr != p) return 0;
-    uint64_t bytes = t->live[i].bytes;
+    uint64_t bytes = t->live[i].bytes, bgen = t->live_gen[i];
     size_t hole = i;
+    if (bgen != t->sync_gen) {
+        if (t->free_n >= REC_TLS_FREE_CAP || (!t->raw && !(t->raw = rec_tls_alloc_slab()))) return 0;
+        if ((t->cur_cnt || t->transient_allocs || t->local_peak) &&
+            !rec_stage_heap_mark_extra(t, sizeof(rec_ev_hdr_t) + sizeof(rec_free_gen_t))) return 0;
+        uint8_t *rd = t->raw->data;
+        if (t->last_fg_off != SIZE_MAX && t->last_fg_gen == bgen) {
+            rec_free_gen_t fg;
+            memcpy(&fg, rd + t->last_fg_off + sizeof(rec_ev_hdr_t), sizeof(fg));
+            if (bytes <= UINT64_MAX - fg.bytes) {
+                fg.bytes += bytes; fg.cnt++;
+                memcpy(rd + t->last_fg_off + sizeof(rec_ev_hdr_t), &fg, sizeof(fg));
+                goto cancel_slot;
+            }
+        }
+        size_t need = sizeof(rec_ev_hdr_t) + sizeof(rec_free_gen_t);
+        if (need > REC_TLS_RAW_BYTES - t->raw_used) return 0;
+        rec_ev_hdr_t h = {.op = REC_OP_FREE_GEN, .len1 = (uint32_t)sizeof(rec_free_gen_t)};
+        rec_free_gen_t fg = {t->tid, bgen, bytes, 1u};
+        t->last_fg_off = t->raw_used; t->last_fg_gen = bgen;
+        memcpy(rd + t->raw_used, &h, sizeof(h));
+        memcpy(rd + t->raw_used + sizeof(h), &fg, sizeof(fg));
+        t->raw_used += need;
+    } else {
+        t->cur_cnt--;
+        t->local_live -= bytes;
+    }
+cancel_slot:
     for (size_t j = (hole + 1u) & mask; t->live[j].ptr; j = (j + 1u) & mask) {
         size_t ideal = rec_ptr_hash(t->live[j].ptr) & mask;
-        if (((j - ideal) & mask) >= ((j - hole) & mask)) { t->live[hole] = t->live[j]; hole = j; }
+        if (((j - ideal) & mask) >= ((j - hole) & mask)) {
+            t->live[hole] = t->live[j]; t->live_gen[hole] = t->live_gen[j]; hole = j;
+        }
     }
     t->live[hole].ptr = 0u;
     t->live_mask[hole >> 6] &= ~(1ULL << (hole & 63u));
     t->live_n--;
-    t->local_live -= bytes;
-    t->transient_allocs++;
-    t->transient_bytes = u128_add(t->transient_bytes, bytes);
-    return 1;
+    return bgen != t->sync_gen ? 2 : 1;
 }
 
 void slime_runtime_record_free_release(void *ptr) {
@@ -816,14 +836,23 @@ void slime_runtime_record_free_release(void *ptr) {
     if (!atomic_load_explicit(&slime_record_heap_active, memory_order_relaxed)) { free(ptr); return; }
     uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
     uint64_t p = (uint64_t)(uintptr_t)ptr;
-    if (rec_tls_cancel_free(s_tls_ptr, epoch, p)) { free(ptr); return; }
+    int rc = rec_tls_cancel_free(s_tls_ptr, epoch, p);
+    if (rc == 1) { free(ptr); return; }
     rec_tls_t *t = rec_tls_ensure(epoch);
-    if (t && !t->raw) t->raw = (uint8_t *)malloc(REC_TLS_RAW_BYTES);
+    if (rc == 2) {
+        /* Defer libc free() until FREE_GEN is committed to s_q_head. */
+        t->free_q[t->free_n++] = ptr;
+        if (t->free_n == REC_TLS_FREE_CAP)
+            rec_enqueue(REC_OP_NONE, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
+        return;
+    }
+    if (t && !t->raw) t->raw = rec_tls_alloc_slab();
     /* Stage REC_OP_FREE before libc free() can reuse the address across threads. */
     if (t && t->raw && t->free_n < REC_TLS_FREE_CAP &&
         rec_stage_heap_in_tls_extra(t, sizeof(rec_ev_hdr_t))) {
         rec_ev_hdr_t h = {.op = REC_OP_FREE, .handle = p};
-        memcpy(t->raw + t->raw_used, &h, sizeof(h));
+        t->last_fg_off = SIZE_MAX;
+        memcpy(t->raw->data + t->raw_used, &h, sizeof(h));
         t->raw_used += sizeof(h);
         t->free_q[t->free_n++] = ptr;
         if (t->free_n == REC_TLS_FREE_CAP)
@@ -838,8 +867,9 @@ void slime_runtime_record_free(const void *ptr) {
     if (!ptr || !atomic_load_explicit(&slime_record_heap_active, memory_order_relaxed)) return;
     uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
     uint64_t p = (uint64_t)(uintptr_t)ptr;
-    if (rec_tls_cancel_free(s_tls_ptr, epoch, p)) return;
-    rec_enqueue(REC_OP_FREE, 0u, 0u, p, 0u, NULL, NULL, 0u, NULL, 0u);
+    int rc = rec_tls_cancel_free(s_tls_ptr, epoch, p);
+    if (rc == 1) return;
+    rec_enqueue(rc == 2 ? REC_OP_NONE : REC_OP_FREE, 0u, 0u, p, 0u, NULL, NULL, 0u, NULL, 0u);
 }
 
 /* Only successful, nonempty copies into Http.parse_request owned fields.
@@ -2133,93 +2163,111 @@ static rec_slab_t *rec_ensure_cur_locked(size_t need) {
     }
 }
 
-static void rec_write_ev_bytes(
-    uint8_t *dst, uint8_t op, uint8_t flags, uint16_t event_kind,
-    uint64_t handle, uint64_t ns,
-    const rec_store_meta_t *meta, const void *p1, size_t len1, const void *p2, size_t len2) {
-    rec_ev_hdr_t h = {
-        .op = op, .flags = flags, .event_kind = event_kind,
-        .len1 = (uint32_t)len1, .len2 = (uint32_t)len2, .pad = 0u,
-        .handle = handle, .ns = ns,
-    };
-    memcpy(dst, &h, sizeof(h));
-    size_t off = sizeof(h);
-    if (meta) {
-        memcpy(dst + off, meta, sizeof(*meta));
-        off += sizeof(*meta);
-    }
-    if (len1 && p1) {
-        memcpy(dst + off, p1, len1);
-        off += len1;
-    }
-    if (len2 && p2) {
-        memcpy(dst + off, p2, len2);
-    }
+static void rec_write_ev_bytes(uint8_t *dst, uint8_t op, uint8_t flags, uint16_t event_kind,
+                               uint64_t handle, uint64_t ns, const rec_store_meta_t *meta,
+                               const void *p1, size_t len1, const void *p2, size_t len2) {
+    rec_ev_hdr_t h = {op, flags, event_kind, (uint32_t)len1, (uint32_t)len2, 0u, handle, ns};
+    memcpy(dst, &h, sizeof(h)); size_t off = sizeof(h);
+    if (meta) { memcpy(dst + off, meta, sizeof(*meta)); off += sizeof(*meta); }
+    if (len1 && p1) { memcpy(dst + off, p1, len1); off += len1; }
+    if (len2 && p2) memcpy(dst + off, p2, len2);
 }
 
 #ifdef SLIME_RECORD_HEAP
 static size_t rec_heap_batch_need(const rec_tls_t *t) {
-    size_t payload2 = (size_t)t->live_n * sizeof(rec_live_slot_t);
-    return (sizeof(rec_ev_hdr_t) + sizeof(rec_heap_summary_t) + payload2 + 7u) & ~(size_t)7u;
+    return (sizeof(rec_ev_hdr_t) * 2u + sizeof(rec_heap_summary_t)
+            + (size_t)t->live_n * sizeof(rec_pin_slot_t) + 7u) & ~(size_t)7u;
 }
-
 static size_t rec_encode_heap_batch(rec_tls_t *t, uint8_t *dst) {
-    rec_heap_summary_t sum = {
-        .peak_over_entry = t->local_peak,
-        .transient_allocs = t->transient_allocs,
-        .transient_bytes_hi = t->transient_bytes.hi,
-        .transient_bytes_lo = t->transient_bytes.lo,
-    };
-    rec_ev_hdr_t h = {
-        .op = REC_OP_HEAP_BATCH, .len1 = (uint32_t)sizeof(sum),
-    };
-    memcpy(dst + sizeof(h), &sum, sizeof(sum));
-    size_t cnt = rec_pack_live_slots(t, dst + sizeof(h) + sizeof(sum));
-    h.len2 = (uint32_t)(cnt * sizeof(rec_live_slot_t));
-    memcpy(dst, &h, sizeof(h));
-    t->local_live = 0u;
-    t->local_peak = 0u;
-    t->transient_allocs = 0u;
-    t->transient_bytes = (rec_u128_t){0u, 0u};
-    return (sizeof(h) + sizeof(sum) + h.len2 + 7u) & ~(size_t)7u;
+    rec_live_slot_t batch[REC_TLS_LIVE_MAX];
+    rec_pin_slot_t pin[REC_TLS_LIVE_MAX];
+    size_t pn = 0u, bn = rec_pack_live_split(t, batch, pin, &pn), used = 0u;
+    if (bn || t->transient_allocs || t->local_peak) {
+        rec_heap_summary_t sum = {t->local_peak, t->transient_allocs, t->transient_bytes.hi, t->transient_bytes.lo};
+        rec_ev_hdr_t h = {.op = REC_OP_HEAP_BATCH, .len1 = (uint32_t)sizeof(sum), .len2 = (uint32_t)(bn * sizeof(batch[0]))};
+        memcpy(dst, &h, sizeof(h));
+        memcpy(dst + sizeof(h), &sum, sizeof(sum));
+        if (bn) memcpy(dst + sizeof(h) + sizeof(sum), batch, h.len2);
+        used = (sizeof(h) + sizeof(sum) + h.len2 + 7u) & ~(size_t)7u;
+    }
+    if (pn) {
+        rec_ev_hdr_t hp = {.op = REC_OP_HEAP_PIN, .len1 = (uint32_t)(pn * sizeof(pin[0])), .handle = t->tid};
+        memcpy(dst + used, &hp, sizeof(hp));
+        memcpy(dst + used + sizeof(hp), pin, hp.len1);
+        used += (sizeof(hp) + hp.len1 + 7u) & ~(size_t)7u;
+    }
+    t->cur_cnt = 0u; t->local_live = t->local_peak = t->transient_allocs = 0u;
+    t->transient_bytes = (rec_u128_t){0u, 0u}; t->last_fg_off = SIZE_MAX; t->sync_gen++;
+    return used;
 }
 #endif
 
-/* Flush any staged TLS raw events, pending TLS heap batch, and deferred frees
+static int rec_stage_heap_mark_extra(rec_tls_t *t, size_t extra) {
+#ifdef SLIME_RECORD_HEAP
+    size_t avail = REC_TLS_RAW_BYTES - t->raw_used;
+    if (!t->cur_cnt && !t->transient_allocs && !t->local_peak) return extra <= avail;
+    size_t need = sizeof(rec_ev_hdr_t) + sizeof(rec_heap_mark_t);
+    if (need > avail || extra > avail - need) return 0;
+    rec_ev_hdr_t h = {.op = REC_OP_HEAP_MARK, .len1 = (uint32_t)sizeof(rec_heap_mark_t)};
+    rec_heap_mark_t m = {t->tid, t->sync_gen, t->local_peak, t->local_live, t->transient_allocs,
+                         t->transient_bytes.hi, t->transient_bytes.lo, t->cur_cnt};
+    memcpy(t->raw->data + t->raw_used, &h, sizeof(h));
+    memcpy(t->raw->data + t->raw_used + sizeof(h), &m, sizeof(m));
+    t->raw_used += need; t->last_fg_off = SIZE_MAX;
+    if (t->cur_cnt) t->sync_gen++;
+    t->cur_cnt = 0u; t->local_live = t->local_peak = t->transient_allocs = 0u;
+    t->transient_bytes = (rec_u128_t){0u, 0u};
+    return 1;
+#else
+    return extra <= REC_TLS_RAW_BYTES - t->raw_used;
+#endif
+}
+
+/* Flush any staged TLS raw events, optional TLS heap batch, and deferred frees
  * into the global FIFO queue in exact causal order. Caller holds s_q_mu and
  * must free out_free[0..*out_free_n-1] strictly after unlocking s_q_mu. */
-static void rec_flush_tls_locked(rec_tls_t *t, void **out_free, uint32_t *out_free_n) {
+static void rec_flush_tls_locked(rec_tls_t *t, void **out_free, uint32_t *out_free_n, int flush_heap) {
     *out_free_n = 0u;
-    if (!rec_tls_has_any(t)) return;
+    if (!t || (!t->raw_used && !(flush_heap && rec_tls_has_heap(t)) && !rec_tls_has_free_q(t))) return;
 #ifdef SLIME_RECORD_HEAP
     uint32_t fn = t->free_n;
-    if (fn != 0u) {
-        memcpy(out_free, t->free_q, (size_t)fn * sizeof(void *));
-        t->free_n = 0u;
-        *out_free_n = fn;
-    }
+    if (fn != 0u) { memcpy(out_free, t->free_q, (size_t)fn * sizeof(void *)); t->free_n = 0u; *out_free_n = fn; }
 #else
     (void)out_free;
 #endif
     if (!s_q_active || t->epoch != atomic_load_explicit(&s_q_epoch, memory_order_relaxed)) {
-        t->raw_used = 0u;
-        rec_tls_reset_heap(t);
+        t->raw_used = 0u; t->last_fg_off = SIZE_MAX;
+        if (flush_heap) rec_tls_reset_heap(t);
         return;
     }
     if (t->raw_used != 0u) {
-        rec_slab_t *cur = rec_ensure_cur_locked(t->raw_used);
-        if (cur) {
-            memcpy(cur->data + cur->used, t->raw, t->raw_used);
-            cur->used += t->raw_used;
+        if (t->raw_used >= REC_SLAB_BYTES / 2u && (!s_q_cur || s_q_cur->cap - s_q_cur->used < t->raw_used)) {
+            rec_slab_t *rep = (s_q_free && s_q_free->cap == REC_TLS_RAW_BYTES) ? s_q_free
+                : (s_q_alloc_slabs < s_q_max_slabs ? rec_tls_alloc_slab() : NULL);
+            if (rep) {
+                if (rep == s_q_free) s_q_free = rep->next;
+                else s_q_alloc_slabs++;
+                if (s_q_cur && s_q_cur->used > 0u) { rec_push_slab_locked(s_q_cur); s_q_cur = NULL; }
+                rep->next = NULL; rep->used = 0u;
+                t->raw->used = t->raw_used; t->raw->next = NULL; t->raw->oversized = 0;
+                rec_push_slab_locked(t->raw);
+                t->raw = rep; t->raw_used = 0u; t->last_fg_off = SIZE_MAX;
+                goto maybe_heap;
+            }
         }
-        t->raw_used = 0u;
+        rec_slab_t *cur = rec_ensure_cur_locked(t->raw_used);
+        if (cur) { memcpy(cur->data + cur->used, t->raw->data, t->raw_used); cur->used += t->raw_used; }
+        t->raw_used = 0u; t->last_fg_off = SIZE_MAX;
     }
+maybe_heap:
 #ifdef SLIME_RECORD_HEAP
-    if (rec_tls_has_heap(t)) {
+    if (flush_heap && rec_tls_has_heap(t)) {
         rec_slab_t *cur = rec_ensure_cur_locked(rec_heap_batch_need(t));
         if (cur) cur->used += rec_encode_heap_batch(t, cur->data + cur->used);
         else rec_tls_reset_heap(t);
     }
+#else
+    (void)flush_heap;
 #endif
 }
 
@@ -2231,7 +2279,7 @@ static int rec_stage_heap_in_tls_extra(rec_tls_t *t, size_t extra) {
     if (!rec_tls_has_heap(t)) return extra <= avail;
     size_t need = rec_heap_batch_need(t);
     if (need > avail || extra > avail - need) return 0;
-    t->raw_used += rec_encode_heap_batch(t, t->raw + t->raw_used);
+    t->raw_used += rec_encode_heap_batch(t, t->raw->data + t->raw_used);
     return 1;
 #else
     return extra <= REC_TLS_RAW_BYTES - t->raw_used;
@@ -2266,14 +2314,15 @@ static void rec_enqueue(
                        op == REC_OP_HEAP_INVALID || need > REC_TLS_RAW_BYTES ||
                        (op == REC_OP_STORE && event_kind == SLIME_EV_HANDLE_CLOSE &&
                         meta && meta->stmt == 0u && meta->tx == 0u));
-    int need_heap_flush = (op == REC_OP_NET_READ || op == REC_OP_NET_WRITE);
+    int need_heap_mark = (op == REC_OP_NET_READ || op == REC_OP_NET_WRITE);
     if (!force_flush) {
         uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
         rec_tls_t *t = rec_tls_ensure(epoch);
-        if (t && !t->raw) t->raw = (uint8_t *)malloc(REC_TLS_RAW_BYTES);
-        if (t && t->raw && (!need_heap_flush ? (need <= REC_TLS_RAW_BYTES - t->raw_used)
-                                              : rec_stage_heap_in_tls_extra(t, need))) {
-            rec_write_ev_bytes(t->raw + t->raw_used, op, flags, event_kind, handle, ns, meta, p1, len1, p2, len2);
+        if (t && !t->raw) t->raw = rec_tls_alloc_slab();
+        if (t && t->raw && (!need_heap_mark ? (need <= REC_TLS_RAW_BYTES - t->raw_used)
+                                            : rec_stage_heap_mark_extra(t, need))) {
+            t->last_fg_off = SIZE_MAX;
+            rec_write_ev_bytes(t->raw->data + t->raw_used, op, flags, event_kind, handle, ns, meta, p1, len1, p2, len2);
             t->raw_used += need;
             return;
         }
@@ -2293,10 +2342,15 @@ static void rec_enqueue(
         rec_write_ev_bytes(big->data, op, flags, event_kind, handle, ns, meta, p1, len1, p2, len2);
     }
     rec_tls_t *t = s_tls_ptr;
+    int flush_heap = force_flush;
+    if (flush_heap && t && t->raw && t->epoch == atomic_load_explicit(&s_q_epoch, memory_order_relaxed))
+        (void)rec_stage_heap_in_tls_extra(t, 0u);
+    else if (!flush_heap && need_heap_mark && t && t->epoch == atomic_load_explicit(&s_q_epoch, memory_order_relaxed))
+        if (!t->raw || !rec_stage_heap_mark_extra(t, 0u)) flush_heap = 1;
     void *to_free[REC_TLS_FREE_CAP];
     uint32_t free_n = 0u;
     pthread_mutex_lock(&s_q_mu);
-    rec_flush_tls_locked(t, to_free, &free_n);
+    rec_flush_tls_locked(t, to_free, &free_n, flush_heap);
     if (!s_q_active) {
         pthread_mutex_unlock(&s_q_mu);
         rec_release_ptrs(to_free, free_n);
@@ -2363,6 +2417,15 @@ static void enc_process_slab(const rec_slab_t *s) {
                 enc_heap_batch(&sum, live, cnt);
                 break;
             }
+            case REC_OP_HEAP_MARK: {
+                rec_heap_mark_t m; memcpy(&m, p, sizeof(m)); enc_heap_mark(&m); break;
+            }
+            case REC_OP_FREE_GEN: {
+                rec_free_gen_t fg; memcpy(&fg, p, sizeof(fg)); enc_free_gen(&fg); break;
+            }
+            case REC_OP_HEAP_PIN:
+                enc_heap_pin(h.handle, (const rec_pin_slot_t *)p, h.len1 / sizeof(rec_pin_slot_t));
+                break;
             case REC_OP_FREE:
                 enc_free((const void *)(uintptr_t)h.handle);
                 break;
@@ -2470,27 +2533,10 @@ static void *encoder_main(void *arg) {
             }
             continue;
         }
-        if (s_q_flush_done < s_q_flush_req) {
-            if (s_q_cur && s_q_cur->used > 0u) {
-                rec_push_slab_locked(s_q_cur);
-                s_q_cur = NULL;
-                pthread_mutex_unlock(&s_q_mu);
-                continue;
-            }
-            s_q_flush_done = s_q_flush_req;
-            pthread_cond_broadcast(&s_q_flush_cv);
-            pthread_mutex_unlock(&s_q_mu);
-            continue;
-        }
-        if (s_q_stop) {
-            if (s_q_cur && s_q_cur->used > 0u) {
-                rec_push_slab_locked(s_q_cur);
-                s_q_cur = NULL;
-                pthread_mutex_unlock(&s_q_mu);
-                continue;
-            }
-            pthread_mutex_unlock(&s_q_mu);
-            break;
+        if (s_q_flush_done < s_q_flush_req || s_q_stop) {
+            if (s_q_cur && s_q_cur->used > 0u) { rec_push_slab_locked(s_q_cur); s_q_cur = NULL; pthread_mutex_unlock(&s_q_mu); continue; }
+            if (s_q_flush_done < s_q_flush_req) { s_q_flush_done = s_q_flush_req; pthread_cond_broadcast(&s_q_flush_cv); pthread_mutex_unlock(&s_q_mu); continue; }
+            pthread_mutex_unlock(&s_q_mu); break;
         }
         pthread_mutex_unlock(&s_q_mu);
     }
@@ -2498,13 +2544,7 @@ static void *encoder_main(void *arg) {
     return NULL;
 }
 
-static void free_slab_list(rec_slab_t *s) {
-    while (s) {
-        rec_slab_t *next = s->next;
-        free(s);
-        s = next;
-    }
-}
+static void free_slab_list(rec_slab_t *s) { while (s) { rec_slab_t *n = s->next; free(s); s = n; } }
 
 static void on_exit_flush(void) {
     pthread_mutex_lock(&s_life_mu);
@@ -2518,28 +2558,18 @@ static void on_exit_flush(void) {
     rec_tls_t *t = s_tls_ptr;
     rec_flush_drops_tls(t);
     if (s_enc_running) {
-        void *to_free[REC_TLS_FREE_CAP];
-        uint32_t free_n = 0u;
+        void *to_free[REC_TLS_FREE_CAP]; uint32_t free_n = 0u;
         pthread_mutex_lock(&s_q_mu);
-        rec_flush_tls_locked(t, to_free, &free_n);
-        s_q_active = 0;
-        s_q_stop = 1;
-        s_q_woken = 1;
-        pthread_cond_broadcast(&s_q_not_empty);
-        pthread_cond_broadcast(&s_q_not_full);
-        pthread_cond_broadcast(&s_q_flush_cv);
+        rec_flush_tls_locked(t, to_free, &free_n, 1);
+        s_q_active = 0; s_q_stop = 1; s_q_woken = 1;
+        pthread_cond_broadcast(&s_q_not_empty); pthread_cond_broadcast(&s_q_not_full); pthread_cond_broadcast(&s_q_flush_cv);
         pthread_mutex_unlock(&s_q_mu);
         rec_release_ptrs(to_free, free_n);
-
-        (void)pthread_join(s_enc_thread, NULL);
-        s_enc_running = 0;
+        (void)pthread_join(s_enc_thread, NULL); s_enc_running = 0;
     } else {
         if (rec_tls_has_free_q(t)) {
-            void *to_free[REC_TLS_FREE_CAP];
-            uint32_t free_n = 0u;
-            pthread_mutex_lock(&s_q_mu);
-            rec_flush_tls_locked(t, to_free, &free_n);
-            pthread_mutex_unlock(&s_q_mu);
+            void *to_free[REC_TLS_FREE_CAP]; uint32_t free_n = 0u;
+            pthread_mutex_lock(&s_q_mu); rec_flush_tls_locked(t, to_free, &free_n, 1); pthread_mutex_unlock(&s_q_mu);
             rec_release_ptrs(to_free, free_n);
         }
         flush_archive_locked();
@@ -2561,26 +2591,14 @@ static void on_exit_flush(void) {
 #ifdef SLIME_CAP_DB_ACTIVE
     clear_prefixes_locked();
 #endif
-    free(s_frames);
-    s_frames = NULL;
-    s_frames_len = 0u;
-    s_frames_cap = 0u;
-    for (size_t i = 0; i < SLIME_REC_MAX_CONNS; i++) {
-        free(s_conns[i].rx);
-        free(s_conns[i].tx);
-        memset(&s_conns[i], 0, sizeof(s_conns[i]));
-    }
+    free(s_frames); s_frames = NULL; s_frames_len = s_frames_cap = 0u;
+    for (size_t i = 0; i < SLIME_REC_MAX_CONNS; i++) { free(s_conns[i].rx); free(s_conns[i].tx); memset(&s_conns[i], 0, sizeof(s_conns[i])); }
 #ifdef SLIME_RECORD_HEAP
-    s_window_count = 0;
-    heap_clear_locked();
+    s_window_count = 0; heap_clear_locked();
 #endif
-    free_slab_list(s_q_free); s_q_free = NULL;
-    free_slab_list(s_q_cur);  s_q_cur = NULL;
-    free_slab_list(s_q_head); s_q_head = s_q_tail = NULL;
-    s_q_alloc_slabs = 0u;
-    s_q_queued_bytes = 0u;
-    s_q_woken = 0;
-    s_rec_enabled = 0;
+    free_slab_list(s_q_free); free_slab_list(s_q_cur); free_slab_list(s_q_head);
+    s_q_free = s_q_cur = s_q_head = s_q_tail = NULL;
+    s_q_alloc_slabs = s_q_queued_bytes = 0u; s_q_woken = s_rec_enabled = 0;
     mm_ring_close();
     close_live_archive(0);
     pthread_mutex_unlock(&s_life_mu);
@@ -2607,15 +2625,9 @@ void slime_runtime_record_note_lifecycle(
     pthread_mutex_lock(&s_shutdown_mu);
     if (reason && reason[0]) snprintf(s_shutdown.reason, sizeof(s_shutdown.reason), "%s", reason);
     if (signal && signal[0]) snprintf(s_shutdown.signal, sizeof(s_shutdown.signal), "%s", signal);
-    s_shutdown.exit_code = exit_code;
-    s_shutdown.signal_count = signal_count;
-    s_shutdown.reload_count = reload_count;
-    s_shutdown.timed_out = timed_out ? 1u : 0u;
-    s_shutdown.elapsed_ms = elapsed_ms;
-    s_shutdown.limit_ms = limit_ms;
-    s_shutdown.completed = completed_tasks;
-    s_shutdown.cancelled = cancelled_tasks;
-    s_shutdown.noted = 1u;
+    s_shutdown.exit_code = exit_code; s_shutdown.signal_count = signal_count; s_shutdown.reload_count = reload_count;
+    s_shutdown.timed_out = timed_out ? 1u : 0u; s_shutdown.elapsed_ms = elapsed_ms; s_shutdown.limit_ms = limit_ms;
+    s_shutdown.completed = completed_tasks; s_shutdown.cancelled = cancelled_tasks; s_shutdown.noted = 1u;
     pthread_mutex_unlock(&s_shutdown_mu);
     if (timed_out || (reason && strstr(reason, "_twice")))
         atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
@@ -2697,31 +2709,18 @@ void slime_runtime_record_init(int argc, char **argv) {
     memcpy(s_out_path, out, strlen(out) + 1u);
     s_rec_enabled = 1;
 #ifdef SLIME_RECORD_HEAP
-    s_heap_epoch = s_heap_live = 0;
-    s_global_alloc_count = 0u;
-    s_global_alloc_bytes = (rec_u128_t){0u, 0u};
-    s_global_copy_ops = (rec_u128_t){0u, 0u};
-    s_global_copy_bytes = (rec_u128_t){0u, 0u};
+    s_heap_epoch = s_heap_live = s_global_alloc_count = s_window_count = 0u;
+    s_global_alloc_bytes = s_global_copy_ops = s_global_copy_bytes = (rec_u128_t){0u, 0u};
     s_heap_invalid = 0;
-    s_window_count = 0;
 #endif
-    s_rec_flushed = 0;
-    s_rec_failed = 0;
-    s_rec_complete = 1;
-    s_rec_dropped_events = 0u;
-    s_rec_dropped_bytes = 0u;
-    s_rec_bytes = 0u;
-    s_incomplete_reason[0] = '\0';
+    s_rec_flushed = s_rec_failed = s_saw_http = 0; s_rec_complete = 1;
+    s_rec_dropped_events = s_rec_dropped_bytes = s_rec_bytes = s_active_requests = s_http_req_counter = 0u;
+    s_incomplete_reason[0] = '\0'; s_sole_request = NULL;
     pthread_mutex_lock(&s_shutdown_mu);
     s_shutdown = (rec_shutdown_t){"normal", "none", 0, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     pthread_mutex_unlock(&s_shutdown_mu);
-    s_active_requests = 0;
     sync_active_requests_locked();
-    s_sole_request = NULL;
-    s_saw_http = 0;
-    s_http_req_counter = 0u;
-    memset(s_conns, 0, sizeof(s_conns));
-    memset(s_pending, 0, sizeof(s_pending));
+    memset(s_conns, 0, sizeof(s_conns)); memset(s_pending, 0, sizeof(s_pending));
 
     rec_sync_queue_limits(s_frame_budget);
     size_t out_len = strlen(out);
@@ -2735,15 +2734,9 @@ void slime_runtime_record_init(int argc, char **argv) {
     }
     pthread_mutex_lock(&s_q_mu);
     if (s_mm_base) s_q_watermark_bytes = REC_SLAB_BYTES;
-    s_q_free = NULL;
-    s_q_cur = NULL;
-    s_q_head = s_q_tail = NULL;
-    s_q_alloc_slabs = 0u;
-    s_q_queued_bytes = 0u;
-    s_q_woken = 0;
-    s_q_stop = 0;
-    s_q_flush_req = s_q_flush_done = 0u;
-    s_q_active = 1;
+    s_q_free = s_q_cur = s_q_head = s_q_tail = NULL;
+    s_q_alloc_slabs = s_q_queued_bytes = s_q_flush_req = s_q_flush_done = 0u;
+    s_q_woken = s_q_stop = 0; s_q_active = 1;
     atomic_fetch_add_explicit(&s_q_epoch, 1u, memory_order_release);
     init_live_archive_locked();
     if (pthread_create(&s_enc_thread, NULL, encoder_main, NULL) != 0) {
