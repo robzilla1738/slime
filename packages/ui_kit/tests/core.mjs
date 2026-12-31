@@ -98,7 +98,8 @@ for (const [name, id, minRatio] of [
 const rt = core.createRichText(4096, 64, 32);
 rt.insert('Cafe\u0301 '); // combining acute accent on 'e'
 assert.equal(rt.text, 'Cafe\u0301 ');
-rt.toggleStyle(0, 5, STYLE.BOLD);
+rt.toggleStyle(0, 6, STYLE.BOLD);
+assert.equal(rt.validate(), true);
 assert.equal(rt.spans.length, 1);
 assert.equal(rt.spans[0].flags, STYLE.BOLD);
 rt.insert('مرحبا'); // Arabic RTL inside LTR-led text keeps base LTR direction
@@ -209,6 +210,74 @@ const j3 = core.createReplay(1, 64, 0x12345678, 0x9abcdef0);
 j3.push(0, REPLAY_EVENT.SELECT, 1, 99999, 0, 0, 0);
 j3.push(8, REPLAY_EVENT.EDIT, 1, 888, 0, 0, 0);
 assert.equal(j1.compare(j3), 2);
+
+// 10. Regression controls for review findings (PR #494):
+// (a) max_undo=1 roundtrip preserves 'A' on redo.
+const rtOne = core.createRichText(64, 4, 1);
+assert.equal(rtOne.insert('A'), true);
+assert.equal(rtOne.undo(), true);
+assert.equal(rtOne.committedText, '');
+assert.equal(rtOne.redo(), true);
+assert.equal(rtOne.committedText, 'A');
+assert.equal(rtOne.insert('B'), true);
+assert.equal(rtOne.undo(), true);
+assert.equal(rtOne.committedText, 'A');
+assert.equal(rtOne.redo(), true);
+assert.equal(rtOne.committedText, 'AB');
+
+// (b) failed commitPreedit/insert/setPreedit preserves active preedit.
+const rtSmall = core.createRichText(4, 2, 4);
+assert.equal(rtSmall.insert('ab'), true);
+assert.equal(rtSmall.setPreedit('日本語', 3), true);
+const preLen = rtSmall.preeditLen;
+assert.ok(preLen > 0);
+assert.equal(rtSmall.commitPreedit('toolong'), false);
+assert.equal(rtSmall.preeditLen, preLen);
+assert.equal(rtSmall.displayText, 'ab日本語');
+assert.equal(rtSmall.insert('toolong'), false);
+assert.equal(rtSmall.displayText, 'ab日本語');
+
+// (c) NaN row_h/viewport_h rejected in virtualWindow.
+assert.deepEqual(core.virtualWindow(100, NaN, 0, 500, 2), {first: 0, count: 0});
+assert.deepEqual(core.virtualWindow(100, 40, 0, NaN, 2), {first: 0, count: 0});
+
+// (d) Closing modal via setNode restores focus, nested modal restores outer modal/focus,
+//     and widgets.restore rejects wrong-length snapshots.
+const wm = core.createWidgets(16);
+wm.setNode(0, {id: 1, parent: 0, role: WIDGET_ROLE.Button, tab: 1});
+wm.setNode(1, {id: 2, parent: 0, role: WIDGET_ROLE.Button, tab: 2});
+wm.setFocus(1);
+wm.setNode(2, {id: 10, parent: 0, role: WIDGET_ROLE.Dialog, flags: WIDGET_FLAG.MODAL, value: 1, tab: 0});
+wm.setNode(3, {id: 11, parent: 10, role: WIDGET_ROLE.Button, tab: 1});
+wm.setFocus(11);
+wm.setNode(4, {id: 20, parent: 10, role: WIDGET_ROLE.Dialog, flags: WIDGET_FLAG.MODAL, value: 1, tab: 0});
+wm.setNode(5, {id: 21, parent: 20, role: WIDGET_ROLE.Button, tab: 1});
+wm.setFocus(21);
+wm.setNode(4, {id: 20, parent: 10, role: WIDGET_ROLE.Dialog, flags: 0, value: 0, tab: 0});
+assert.equal(wm.activeModalId, 10);
+assert.equal(wm.focusedId, 11);
+wm.setNode(2, {id: 10, parent: 0, role: WIDGET_ROLE.Dialog, flags: 0, value: 0, tab: 0});
+assert.equal(wm.activeModalId, 0);
+assert.equal(wm.focusedId, 1);
+assert.throws(() => wm.restore(new Uint32Array(4)));
+
+// (e) Skin-tone modifier & regional indicator flag pairs stay intact as single grapheme clusters.
+const rtEmoji = core.createRichText(128, 4, 8);
+assert.equal(rtEmoji.insert('👋🏽🇺🇸🇯🇵'), true);
+rtEmoji.moveCursorTo(0);
+rtEmoji.move(1);
+assert.equal(rtEmoji.cursor, 8); // full wave + medium skin tone
+rtEmoji.move(1);
+assert.equal(rtEmoji.cursor, 16); // full US flag pair
+rtEmoji.move(1);
+assert.equal(rtEmoji.cursor, 24); // full JP flag pair
+rtEmoji.move(0);
+assert.equal(rtEmoji.cursor, 16);
+rtEmoji.move(0);
+assert.equal(rtEmoji.cursor, 8);
+rtEmoji.move(0);
+assert.equal(rtEmoji.cursor, 0);
+assert.equal(rtEmoji.validate(), true);
 
 console.log({
   status: 'ok',

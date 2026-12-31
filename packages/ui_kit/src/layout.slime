@@ -44,7 +44,7 @@ pub fn virtual_window_impl(
     mut out_pair: [u32],
 ) -> u32 {
     if out_pair.len() < 2usize { return 0u32 }
-    if total == 0u32 || row_h <= 0.0f32 || viewport_h <= 0.0f32 {
+    if total == 0u32 || row_h != row_h || row_h <= 0.0f32 || viewport_h != viewport_h || viewport_h <= 0.0f32 {
         out_pair[0] = 0u32
         out_pair[1] = 0u32
         return 0u32

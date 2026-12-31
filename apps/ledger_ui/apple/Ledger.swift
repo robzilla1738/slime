@@ -36,16 +36,41 @@ final class Ledger: ObservableObject {
     var canUndo: Bool { readField(5) != 0 }
     var canRedo: Bool { readField(6) != 0 }
 
+    /// Normalize Arabic-Indic (U+0660..0669) and Persian (U+06F0..06F9) digits to ASCII.
+    static func normalizeDigits(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        for s in text.unicodeScalars {
+            let v = s.value
+            if v >= 0x0660 && v <= 0x0669 {
+                out.append(Character(UnicodeScalar(0x30 + (v - 0x0660))!))
+            } else if v >= 0x06F0 && v <= 0x06F9 {
+                out.append(Character(UnicodeScalar(0x30 + (v - 0x06F0))!))
+            } else {
+                out.unicodeScalars.append(s)
+            }
+        }
+        return out
+    }
+
+    var seedDigest: (lo: UInt32, hi: UInt32) {
+        storage.withUnsafeBufferPointer { buf in
+            let s = SlimeSlice_U32(ptr: buf.baseAddress, len: min(buf.count, 512))
+            return (uikit_fnv_u32_lo(s), uikit_fnv_u32_hi(s))
+        }
+    }
+
     func row(_ index: Int) -> Int { readField(3, UInt32(exactly: index) ?? .max) }
     func quantity(_ id: Int) -> Int { readField(4, UInt32(exactly: id) ?? .max) }
     func search(_ query: String, group: Int) {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = Ledger.normalizeDigits(query.trimmingCharacters(in: .whitespacesAndNewlines))
         let id = q.isEmpty ? 0 : UInt32(q) ?? .max
         _ = send(1, id == 0 && !q.isEmpty ? .max : id, UInt32(exactly: group) ?? .max)
     }
     func select(_ index: Int) -> Bool { send(2, UInt32(exactly: index) ?? .max) }
     func edit(_ text: String) -> Bool {
-        guard let value = UInt32(text) else { return false }
+        let norm = Ledger.normalizeDigits(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard let value = UInt32(norm) else { return false }
         return send(3, value)
     }
     func undo() -> Bool { send(4) }

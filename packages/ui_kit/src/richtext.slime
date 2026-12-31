@@ -29,12 +29,16 @@ fn undo_slot_words(text_cap: u32, max_spans: u32) -> usize {
     4usize + max_spans.to_usize() * SPAN_STRIDE + packed_text_words(text_cap)
 }
 
+fn undo_ring_slots(max_undo: u32) -> u32 {
+    if max_undo == 0u32 { 0u32 } else { max_undo + 1u32 }
+}
+
 pub fn rt_meta_words_impl(text_cap: u32, max_spans: u32, max_undo: u32) -> u32 {
     if text_cap == 0u32 || text_cap > 65536u32 || max_spans > 1024u32 || max_undo > 128u32 {
         return 0u32
     }
     let spans = max_spans.to_usize() * SPAN_STRIDE
-    let undos = max_undo.to_usize() * undo_slot_words(text_cap, max_spans)
+    let undos = undo_ring_slots(max_undo).to_usize() * undo_slot_words(text_cap, max_spans)
     (HDR + spans + undos).to_u32()
 }
 
@@ -120,7 +124,22 @@ fn is_combining(cp: u32) -> bool {
     cp == 0x0670u32 ||
     (cp >= 0x1ab0u32 && cp <= 0x1affu32) ||
     (cp >= 0x1dc0u32 && cp <= 0x1dffu32) ||
-    (cp >= 0xfe00u32 && cp <= 0xfe0fu32)
+    (cp >= 0xfe00u32 && cp <= 0xfe0fu32) ||
+    (cp >= 0x1f3fbu32 && cp <= 0x1f3ffu32)
+}
+
+fn is_ri(cp: u32) -> bool { cp >= 0x1f1e6u32 && cp <= 0x1f1ffu32 }
+
+fn count_preceding_ri(buf: [u8], len: usize, pos: usize) -> u32 {
+    let mut count = 0u32
+    let mut p = clamp_scalar(buf, len, pos)
+    while p > 0usize {
+        let prev = prev_scalar(buf, len, p)
+        if !is_ri(decode_cp(buf, len, prev)) { break }
+        count = count + 1u32
+        p = prev
+    }
+    count
 }
 
 fn is_zwj(cp: u32) -> bool { cp == 0x200du32 }
@@ -158,11 +177,19 @@ fn prev_cluster(buf: [u8], len: usize, pos: usize) -> usize {
             }
         }
     }
+    if i > 0usize && is_ri(decode_cp(buf, len, i)) && (count_preceding_ri(buf, len, i) % 2u32) == 1u32 {
+        i = prev_scalar(buf, len, i)
+    }
     i
 }
 
 fn next_cluster(buf: [u8], len: usize, pos: usize) -> usize {
-    let mut i = next_scalar(buf, len, pos)
+    let start = clamp_scalar(buf, len, pos)
+    let mut i = next_scalar(buf, len, start)
+    if start < len && is_ri(decode_cp(buf, len, start)) && i < len &&
+       is_ri(decode_cp(buf, len, i)) && (count_preceding_ri(buf, len, start) % 2u32) == 0u32 {
+        i = next_scalar(buf, len, i)
+    }
     while i < len {
         let cp = decode_cp(buf, len, i)
         if is_combining(cp) {
@@ -192,7 +219,8 @@ fn rt_valid_meta(text: [u8], meta: [u32]) -> bool {
     if tlen > cap || meta[H_CURSOR] > tlen || meta[H_ANCHOR] > tlen { return false }
     if meta[H_SPAN_CNT] > max_s { return false }
     if max_u > 0u32 {
-        if meta[H_U_START] >= max_u || meta[H_U_CUR] > meta[H_U_LEN] || meta[H_U_LEN] > max_u {
+        let slots = undo_ring_slots(max_u)
+        if meta[H_U_START] >= slots || meta[H_U_CUR] > meta[H_U_LEN] || meta[H_U_LEN] > max_u {
             return false
         }
     }
@@ -204,8 +232,8 @@ fn spans_base() -> usize { HDR }
 fn undo_base(meta: [u32], offset: u32) -> usize {
     let cap = meta[H_CAP]
     let max_s = meta[H_MAX_SPANS]
-    let max_u = meta[H_MAX_UNDO]
-    let slot = (meta[H_U_START] + offset) % max_u
+    let slots = undo_ring_slots(meta[H_MAX_UNDO])
+    let slot = (meta[H_U_START] + offset) % slots
     HDR + max_s.to_usize() * SPAN_STRIDE + slot.to_usize() * undo_slot_words(cap, max_s)
 }
 
@@ -269,17 +297,11 @@ fn load_undo_at(mut text: [u8], mut meta: [u32], slot_off: u32) {
 fn push_undo(text: [u8], mut meta: [u32]) {
     let max_u = meta[H_MAX_UNDO]
     if max_u == 0u32 { return }
-    // Reserve one top slot when redoing so current state survives undo/redo roundtrip.
-    if max_u == 1u32 {
-        save_undo_at(text, mut meta, 0u32)
-        meta[H_U_CUR] = 1u32
-        meta[H_U_LEN] = 1u32
-        return
-    }
-    let keep = max_u - 1u32
-    if meta[H_U_CUR] >= keep {
-        meta[H_U_START] = (meta[H_U_START] + 1u32) % max_u
-        meta[H_U_CUR] = keep - 1u32
+    // Ring holds `max_u` undo slots plus 1 reserved top slot for the live state on undo/redo.
+    let slots = undo_ring_slots(max_u)
+    if meta[H_U_CUR] >= max_u {
+        meta[H_U_START] = (meta[H_U_START] + 1u32) % slots
+        meta[H_U_CUR] = max_u - 1u32
     }
     let cur = meta[H_U_CUR]
     save_undo_at(text, mut meta, cur)
@@ -425,12 +447,17 @@ pub fn rt_validate_impl(text: [u8], meta: [u32]) -> u32 {
     if !utf8_valid_slice(text, len) { return 0u32 }
     if clamp_scalar(text, len, meta[H_CURSOR].to_usize()) != meta[H_CURSOR].to_usize() { return 0u32 }
     if clamp_scalar(text, len, meta[H_ANCHOR].to_usize()) != meta[H_ANCHOR].to_usize() { return 0u32 }
+    if meta[H_PRE_CUR] > meta[H_PRE_LEN] { return 0u32 }
     let sc = meta[H_SPAN_CNT]
     let sb = spans_base()
     let mut i = 0u32
     while i < sc {
         let r = sb + i.to_usize() * SPAN_STRIDE
-        if meta[r] >= meta[r + 1usize] || meta[r + 1usize] > meta[H_LEN] { return 0u32 }
+        let s = meta[r]
+        let e = meta[r + 1usize]
+        if s >= e || e > meta[H_LEN] { return 0u32 }
+        if clamp_scalar(text, len, s.to_usize()) != s.to_usize() { return 0u32 }
+        if clamp_scalar(text, len, e.to_usize()) != e.to_usize() { return 0u32 }
         i = i + 1u32
     }
     1u32
@@ -612,9 +639,12 @@ pub fn rt_cancel_preedit_impl(mut meta: [u32]) -> u32 {
 
 pub fn rt_commit_preedit_impl(mut text: [u8], mut meta: [u32], committed: [u8]) -> u32 {
     if !rt_valid_meta(text, meta) { return 0u32 }
-    meta[H_PRE_LEN] = 0u32
-    meta[H_PRE_CUR] = 0u32
-    rt_insert_impl(mut text, mut meta, committed)
+    let ok = rt_insert_impl(mut text, mut meta, committed)
+    if ok != 0u32 {
+        meta[H_PRE_LEN] = 0u32
+        meta[H_PRE_CUR] = 0u32
+    }
+    ok
 }
 
 pub fn rt_toggle_style_impl(mut meta: [u32], start: u32, end: u32, flag: u32, link_id: u32) -> u32 {
@@ -668,8 +698,9 @@ pub fn rt_undo_impl(mut text: [u8], mut meta: [u32]) -> u32 {
     let max_u = meta[H_MAX_UNDO]
     let cur = meta[H_U_CUR]
     if max_u == 0u32 || cur == 0u32 { return 0u32 }
-    // Save live state in slot `cur` when first stepping backward so redo restores it.
-    if cur == meta[H_U_LEN] && cur < max_u {
+    // Save live state in slot `cur` (guaranteed < undo_ring_slots(max_u)) when first stepping backward.
+    let slots = undo_ring_slots(max_u)
+    if cur == meta[H_U_LEN] && cur < slots {
         save_undo_at(text, mut meta, cur)
     }
     let next_cur = cur - 1u32

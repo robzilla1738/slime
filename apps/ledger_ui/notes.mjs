@@ -31,6 +31,27 @@ function loadDoc(idx) {
   sync();
 }
 
+function activeRange() {
+  const inp = byId('rt-input');
+  const start = encoder.encode(inp.value.slice(0, inp.selectionStart || 0)).length;
+  const end = encoder.encode(inp.value.slice(0, inp.selectionEnd || 0)).length;
+  const lo = Math.min(start, end);
+  const hi = Math.max(start, end);
+  if (lo !== hi) return [lo, hi];
+  return [0, Math.min(encoder.encode(rt.committedText).length, 12)];
+}
+
+function syncStyleButtons() {
+  const [lo, hi] = activeRange();
+  let flags = 0;
+  for (const s of rt.spans) {
+    if (s.start < hi && s.end > lo) flags |= s.flags;
+  }
+  document.querySelectorAll('[data-style]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String((flags & Number(btn.dataset.style)) !== 0));
+  });
+}
+
 function sync(updateInput = true) {
   if (updateInput) byId('rt-input').value = rt.committedText;
   byId('rt-input').dir = rt.direction;
@@ -39,6 +60,7 @@ function sync(updateInput = true) {
   byId('rt-undo').disabled = rt.undoDepth === 0;
   byId('rt-redo').disabled = rt.redoDepth === 0;
   docs[activeIdx].text = rt.committedText;
+  syncStyleButtons();
   renderDocs();
 }
 
@@ -84,6 +106,8 @@ input.addEventListener('compositionend', e => {
 input.addEventListener('input', e => {
   if (!e.isComposing) replaceFromTextarea(input.value);
 });
+input.addEventListener('keyup', syncStyleButtons);
+input.addEventListener('mouseup', syncStyleButtons);
 
 function toggleStyle(flag) {
   const textBytes = encoder.encode(input.value.slice(0, input.selectionStart)).length;

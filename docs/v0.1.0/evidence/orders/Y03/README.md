@@ -110,23 +110,34 @@ xcrun simctl shutdown "$SIM"
 
 | Artifact | Before (`070a28a9`) | After (Y03) | Note |
 | --- | --- | --- | --- |
-| `ui_kit.wasm` | 4,233 B raw / 1,768 B gzip | 51,030 B raw / 17,680 B gzip (`sha256: 973a97306dd71416...`) | Full widget, layout, rich text, form, chart, spring, search & replay kit; < 50 KB gzip A15 combined JS+Wasm target |
-| `libui_kit.a` | 6,520 B raw / 3,051 B gzip | 95,504 B raw / 33,237 B gzip (`sha256: 116caa4034949718...`) | Static arm64 C ABI archive linked directly by Swift & JNI |
+| `ui_kit.wasm` | 4,233 B raw / 1,768 B gzip | 54,242 B raw / 18,623 B gzip-9 (`sha256: 106cded39c0faaa8...`) | Full widget, layout, rich text, form, chart, spring, search & replay kit; < 50 KB gzip A15 combined JS+Wasm target |
+| `libui_kit.a` | 6,520 B raw / 3,051 B gzip | 99,296 B raw (`sha256: 7c990c887b4bb69a...`) | Static arm64 C ABI archive linked directly by Swift & JNI |
 | Ledger storage (100k / 1M rows) | 401,568 B / 4,001,568 B | 401,568 B / 4,001,568 B | Unchanged (0% growth) |
 
 Browser viewport-bounded scroll & edit probes (60 steps, Chrome 159.0.8154.113 headless, DPR=2):
 
 | Workload | `maxRows` / `bound` | Sync Slime+DOM median / p95 | `rAF` median / p95 | JS heap |
 | --- | --- | --- | --- | --- |
-| Inventory 100k (`390×844`) | `8 / 8` | `0.3 ms / 0.4 ms` | `16.7 ms / 16.8 ms` | `3,996,374 B` |
-| Inventory 1M (`1280×800`) | `10 / 10` | `1.1 ms / 1.2 ms` | `16.7 ms / 16.8 ms` | `7,314,804 B` |
-| Reader 1M (`1280×800`) | `10 / 11` | `0.3 ms / 0.4 ms` | `16.7 ms / 16.7 ms` | `3,620,815 B` |
-| Edit-to-paint (1M inventory, Arabic-Indic input) | — | — | `6.9–7.8 ms` (`< 8.33 ms`) | — |
+| Inventory 100k (`390×844`) | `8 / 8` | `0.3 ms / 0.4 ms` | `16.7 ms / 16.8 ms` | `3,654,291 B` |
+| Inventory 1M (`1280×800`) | `10 / 10` | `1.2 ms / 1.4 ms` | `16.7 ms / 16.8 ms` | `7,306,293 B` |
+| Reader 1M (`1280×800`) | `10 / 11` | `0.3 ms / 0.5 ms` | `16.7 ms / 16.8 ms` | `3,067,159 B` |
+| Edit-to-paint (1M inventory, Arabic-Indic input) | — | — | `6.9–7.8 ms` (quiet), `14.4–17.6 ms` (concurrent swarm load) | — |
 
 ## Open / unverified items (honest gaps)
 
 - **Open external check (`OWNER-LIST.md`):** `hardware: one iPhone and one Android phone`. Physical iPhone signing/execution and physical Android device execution (plus Android SDK/NDK/Gradle APK packaging, absent on this host) remain open.
 - **Open external check (`OWNER-LIST.md`):** `hardware: screen readers on each system`. Automated ARIA snapshots, roles, labels, live regions, forced-colors, WCAG contrast, modal focus traps, SwiftUI accessibility traits, and Android `AccessibilityNodeInfo` / live regions are verified; physical VoiceOver, TalkBack, NVDA, and Orca listening sessions remain open.
 - **120 fps qualification:** Synchronous Slime+DOM scroll updates measure `0.3–1.2 ms` p95 and edit-to-paint measures `6.9–7.8 ms`, but headless Chrome clamps `requestAnimationFrame` to `16.7 ms` (60 Hz). Sustained 120 fps scrolling on a physical 120 Hz display is **unverified**.
-- **Wasm raw size note:** `ui_kit.wasm` is `51,030 B` raw (`17,680 B` gzip) because it bundles all eight reusable UI subsystems (`layout`, `widgets`, `richtext`, `form`, `chart`, `animation`, `search`, `replay`) alongside the 100k/1M ledger; splitting per-subsystem builds is optional follow-up if a `< 35 KB` raw single-widget target is needed.
-- **Visual inspection defects caught & fixed during Y03:** Canvas 2D ignored CSS `light-dark(...)` tokens (fixed by consuming Slime `uikit_theme_rgba` tokens directly in `chart_view.mjs` / `settings.mjs`), `core.mjs` read an unused header slot for `wordCount` (fixed to call `uikit_rt_word_count`), and `.uk-stack { display: flex }` overrode `[hidden]` (fixed with `[hidden] { display: none !important; }` in `kit.css`).
+- **Wasm raw size note:** `ui_kit.wasm` is `54,242 B` raw (`18,623 B` gzip-9) because it bundles all eight reusable UI subsystems (`layout`, `widgets`, `richtext`, `form`, `chart`, `animation`, `search`, `replay`) alongside the 100k/1M ledger; splitting per-subsystem builds is optional follow-up if a `< 35 KB` raw single-widget target is needed.
+- **Review findings fixed (`PR #494` return):**
+  1. `richtext.slime`: undo ring now allocates `max_undo + 1` slots (`undo_ring_slots`) so `max_undo=1` preserves live state across undo/redo (`'' <-> 'A' <-> 'AB'`).
+  2. `richtext.slime` + `core.mjs`: `commitPreedit` clears preedit only after `rt_insert_impl` succeeds; `core.mjs` updates `preeditString` only on successful Slime return values.
+  3. `layout.slime`: `virtual_window_impl` rejects `NaN` `row_h`/`viewport_h` explicitly (`!=`).
+  4. `widgets.slime` + `core.mjs`: closing a modal via `widgets_set_impl` restores focus and handles nested modals using per-dialog saved focus slot `b + 11`; `widgets.restore` validates snapshot length.
+  5. `richtext.slime`: `prev_cluster`/`next_cluster` keep skin-tone modifiers (`U+1F3FB..U+1F3FF`) and regional indicator flag pairs (`U+1F1E6..U+1F1FF`, GB12/GB13 parity) intact.
+  6. `apps/ledger_ui/tasks.mjs` + `seven_apps.cjs`: `#td-close` included in the Slime modal Tab trap (`#td-advance` -> `#td-cancel` -> `#td-close` -> `#td-advance`).
+  7. `apps/ledger_ui/reader.mjs` + `seven_apps.cjs`: severity filter matches full 1/3 groups (`{1,4}`, `{2,5}`, `{3,6}`) -> `333,334` INFO / `333,333` WARN / `333,333` ERROR of 1,000,000 lines, preserving 1/6 exact template search.
+  8. `apps/ledger_ui/apple/{Ledger,Fieldwork}.swift` + `Host.swift`: Arabic-Indic/Persian digit normalization in `Ledger.edit`/`search` matching `uikit_validate_int`; `Fieldwork` seeds `ReplayJournal` with ledger FNV-1a64 digest on appear.
+  9. `apps/ledger_ui/notes.mjs`: keeps toolbar `aria-pressed` synced with active formatting spans.
+  10. `richtext.slime` (`rt_validate_impl`): validates `H_PRE_CUR <= H_PRE_LEN` and UTF-8 scalar boundaries on spans — which caught and fixed an existing mid-codepoint test span `0..5` -> `0..6` on `"Cafe\u0301"` in `core.mjs`, `Host.swift`, and `UiKitHostCheck.java`.
+- **Visual inspection defects caught & fixed during initial Y03:** Canvas 2D ignored CSS `light-dark(...)` tokens (fixed by consuming Slime `uikit_theme_rgba` tokens directly in `chart_view.mjs` / `settings.mjs`), `core.mjs` read an unused header slot for `wordCount` (fixed to call `uikit_rt_word_count`), and `.uk-stack { display: flex }` overrode `[hidden]` (fixed with `[hidden] { display: none !important; }` in `kit.css`).

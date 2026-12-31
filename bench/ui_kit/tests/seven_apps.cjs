@@ -246,6 +246,8 @@ async function measureList(page, rows) {
       await page.keyboard.press('Tab');
       assert.equal(await page.locator('#td-cancel').evaluate(el => document.activeElement === el), true);
       await page.keyboard.press('Tab');
+      assert.equal(await page.locator('#td-close').evaluate(el => document.activeElement === el), true);
+      await page.keyboard.press('Tab');
       assert.equal(await page.locator('#td-advance').evaluate(el => document.activeElement === el), true);
       await page.keyboard.press('Escape');
       assert.equal(await page.locator('#task-dialog').isHidden(), true);
@@ -288,6 +290,12 @@ async function measureList(page, rows) {
       await page.locator('#r-query').fill('reset');
       assert.equal(await page.evaluate(() => window.__y03.model.count), 166667);
       await page.locator('#r-query').fill('');
+      await page.locator('#r-sev').selectOption('1');
+      assert.match(await page.locator('#r-total').innerText(), /333,334 lines/);
+      await page.locator('#r-sev').selectOption('2');
+      assert.match(await page.locator('#r-total').innerText(), /333,333 lines/);
+      await page.locator('#r-sev').selectOption('0');
+      assert.match(await page.locator('#r-total').innerText(), /1,000,000 lines/);
       await page.locator('#list').focus();
       await page.keyboard.press('End');
       await page.keyboard.press('b');

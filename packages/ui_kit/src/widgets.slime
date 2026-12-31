@@ -73,6 +73,52 @@ fn is_in_modal(buf: [u32], index: u32, modal_id: u32) -> bool {
     false
 }
 
+fn find_outer_modal(buf: [u32], closing_id: u32) -> u32 {
+    let idx = find_index_by_id(buf, closing_id)
+    if idx != 0xffffffffu32 {
+        let mut p = buf[base_of(idx) + 1usize]
+        let mut steps = 0u32
+        while p != 0u32 && steps < 32u32 {
+            let pidx = find_index_by_id(buf, p)
+            if pidx == 0xffffffffu32 { break }
+            let pb = base_of(pidx)
+            if buf[pb + 2usize] == ROLE_DIALOG && (buf[pb + 3usize] & FLAG_MODAL) != 0u32 && buf[pb + 4usize] != 0u32 {
+                return p
+            }
+            p = buf[pb + 1usize]
+            steps = steps + 1u32
+        }
+    }
+    let mut i = buf[H_COUNT]
+    while i > 0u32 {
+        i = i - 1u32
+        let b = base_of(i)
+        if buf[b] != closing_id && buf[b + 2usize] == ROLE_DIALOG && (buf[b + 3usize] & FLAG_MODAL) != 0u32 && buf[b + 4usize] != 0u32 {
+            return buf[b]
+        }
+    }
+    0u32
+}
+
+fn close_modal_id(mut buf: [u32], modal_id: u32) {
+    let idx = find_index_by_id(buf, modal_id)
+    let saved_focus = if idx != 0xffffffffu32 { buf[base_of(idx) + 11usize] } else { buf[H_PREV_FOCUS] }
+    if idx != 0xffffffffu32 {
+        let b = base_of(idx)
+        buf[b + 3usize] = buf[b + 3usize] & (0xffffffffu32 ^ FLAG_MODAL)
+        buf[b + 4usize] = 0u32
+        buf[b + 11usize] = 0u32
+    }
+    let outer = find_outer_modal(buf, modal_id)
+    if outer != 0u32 {
+        buf[H_MODAL] = outer
+        buf[H_FOCUS] = saved_focus
+    } else {
+        buf[H_MODAL] = 0u32
+        buf[H_FOCUS] = if saved_focus != 0u32 { saved_focus } else { buf[H_PREV_FOCUS] }
+    }
+}
+
 pub fn widgets_set_impl(
     mut buf: [u32],
     index: u32,
@@ -98,11 +144,14 @@ pub fn widgets_set_impl(
     if index + 1u32 > buf[H_COUNT] { buf[H_COUNT] = index + 1u32 }
     if role == ROLE_DIALOG && (flags & FLAG_MODAL) != 0u32 && value != 0u32 {
         if buf[H_MODAL] != id {
-            buf[H_PREV_FOCUS] = buf[H_FOCUS]
+            if buf[H_MODAL] == 0u32 {
+                buf[H_PREV_FOCUS] = buf[H_FOCUS]
+            }
+            buf[b + 11usize] = buf[H_FOCUS]
             buf[H_MODAL] = id
         }
     } else if buf[H_MODAL] == id {
-        buf[H_MODAL] = 0u32
+        close_modal_id(mut buf, id)
     }
     1u32
 }
@@ -213,14 +262,7 @@ pub fn widgets_escape_modal_impl(mut buf: [u32]) -> u32 {
     if !w_valid(buf) { return 0u32 }
     let modal_id = buf[H_MODAL]
     if modal_id == 0u32 { return 0u32 }
-    let idx = find_index_by_id(buf, modal_id)
-    if idx != 0xffffffffu32 {
-        let b = base_of(idx)
-        buf[b + 3usize] = buf[b + 3usize] & (0xffffffffu32 ^ FLAG_MODAL)
-        buf[b + 4usize] = 0u32
-    }
-    buf[H_MODAL] = 0u32
-    buf[H_FOCUS] = buf[H_PREV_FOCUS]
+    close_modal_id(mut buf, modal_id)
     modal_id
 }
 

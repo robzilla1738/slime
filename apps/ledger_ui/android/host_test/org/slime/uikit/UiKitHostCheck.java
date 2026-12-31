@@ -76,7 +76,7 @@ public final class UiKitHostCheck {
         int[] rtMeta = new int[UiKitNative.rtMetaWords(4096, 64, 32)];
         check(UiKitNative.rtInit(rtText, rtMeta, 64, 32), "rtInit");
         check(UiKitNative.rtInsert(rtText, rtMeta, "Cafe\u0301 ".getBytes(StandardCharsets.UTF_8)), "rtInsert");
-        check(UiKitNative.rtToggleStyle(rtMeta, 0, 5, 1, 0), "rtToggleStyle");
+        check(UiKitNative.rtToggleStyle(rtMeta, 0, 6, 1, 0), "rtToggleStyle");
         check(UiKitNative.rtSetPreedit(rtMeta, 15, 9), "rtSetPreedit");
         check(UiKitNative.rtGet(rtMeta, 6) == 1, "preedit polluted undo");
         check(UiKitNative.rtCancelPreedit(rtMeta), "rtCancelPreedit");

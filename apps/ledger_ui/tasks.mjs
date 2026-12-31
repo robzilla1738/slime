@@ -74,7 +74,8 @@ function openModal() {
   widgets.setNode(3, {id: 10, parent: 0, role: WIDGET_ROLE.Dialog, flags: WIDGET_FLAG.MODAL, value: 1, tab: 0});
   widgets.setNode(4, {id: 11, parent: 10, role: WIDGET_ROLE.Button, tab: 1});
   widgets.setNode(5, {id: 12, parent: 10, role: WIDGET_ROLE.Button, tab: 2});
-  widgets.setFocus(11);
+  widgets.setNode(6, {id: 13, parent: 10, role: WIDGET_ROLE.Button, tab: 3});
+  widgets.setFocus(12);
   byId('td-title').textContent = titleOf(model.selected);
   byId('td-body').textContent = `Current lane: ${LANES[laneOf(model.selected)]}. Focus is trapped inside this dialog until closed with Escape or Cancel.`;
   byId('task-backdrop').hidden = false;
@@ -110,7 +111,8 @@ byId('task-backdrop').addEventListener('keydown', e => {
   if (e.key === 'Tab') {
     e.preventDefault();
     const next = widgets.tabNext(e.shiftKey);
-    (next === 11 ? byId('td-advance') : byId('td-cancel')).focus();
+    const target = next === 11 ? byId('td-close') : next === 12 ? byId('td-advance') : byId('td-cancel');
+    target.focus();
   }
 });
 

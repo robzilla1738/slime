@@ -17,6 +17,7 @@ private struct Inventory: View {
     @State private var note = ""
     @State private var invalid = false
     @State private var replay = UiKitCore.ReplayJournal(appId: 1, maxEvents: 512, initLo: 0, initHi: 0)
+    @State private var replaySeeded = false
     @State private var replayOk = true
     @FocusState private var editing: Bool
     @Environment(\.colorSchemeContrast) private var contrast
@@ -129,7 +130,14 @@ private struct Inventory: View {
                 .textFieldStyle(.roundedBorder)
         }
         .padding()
-        .onAppear(perform: sync)
+        .onAppear {
+            if !replaySeeded {
+                let seed = model.seedDigest
+                replay = UiKitCore.ReplayJournal(appId: 1, maxEvents: 512, initLo: seed.lo, initHi: seed.hi)
+                replaySeeded = true
+            }
+            sync()
+        }
         .onChange(of: query) { model.search(query, group: group) }
         .onChange(of: group) { model.search(query, group: group) }
     }

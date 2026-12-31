@@ -395,6 +395,9 @@ export class UiKitCore {
       nodeField(index, field) { return api.uikit_widgets_get(slice.data, slice.len, index, field) >>> 0; },
       save() { return view().slice(); },
       restore(snapshot) {
+        if (!(snapshot instanceof Uint32Array) || snapshot.length !== slice.len) {
+          throw new Error('Invalid widget snapshot length');
+        }
         const prev = view().slice();
         view().set(snapshot);
         if (!api.uikit_widgets_validate(slice.data, slice.len)) {
@@ -456,32 +459,59 @@ export class UiKitCore {
       insert(str) {
         return core.#withScratch(a => {
           const b = a.tempU8(encoder.encode(str));
-          preeditString = '';
-          return api.uikit_rt_insert(textSlice.desc, metaSlice.desc, b.ptr, b.len) === 1;
+          const ok = api.uikit_rt_insert(textSlice.desc, metaSlice.desc, b.ptr, b.len) === 1;
+          if (ok) preeditString = '';
+          return ok;
         });
       },
-      deleteSelection() { preeditString = ''; return api.uikit_rt_delete_selection(textSlice.desc, metaSlice.desc) === 1; },
-      backspace() { preeditString = ''; return api.uikit_rt_backspace(textSlice.desc, metaSlice.desc) === 1; },
-      deleteForward() { preeditString = ''; return api.uikit_rt_delete_forward(textSlice.desc, metaSlice.desc) === 1; },
+      deleteSelection() {
+        const ok = api.uikit_rt_delete_selection(textSlice.desc, metaSlice.desc) === 1;
+        if (ok) preeditString = '';
+        return ok;
+      },
+      backspace() {
+        const ok = api.uikit_rt_backspace(textSlice.desc, metaSlice.desc) === 1;
+        if (ok) preeditString = '';
+        return ok;
+      },
+      deleteForward() {
+        const ok = api.uikit_rt_delete_forward(textSlice.desc, metaSlice.desc) === 1;
+        if (ok) preeditString = '';
+        return ok;
+      },
       move(op, extend = false) { return api.uikit_rt_move(textSlice.data, textSlice.len, metaSlice.desc, op, extend ? 1 : 0) === 1; },
       moveCursorTo(pos, extend = false) { return api.uikit_rt_set_cursor(textSlice.data, textSlice.len, metaSlice.desc, pos, extend ? 1 : 0) === 1; },
       setPreedit(str, cursorBytes = encoder.encode(str).length) {
-        preeditString = str;
-        return api.uikit_rt_set_preedit(metaSlice.desc, encoder.encode(str).length, cursorBytes) === 1;
+        const ok = api.uikit_rt_set_preedit(metaSlice.desc, encoder.encode(str).length, cursorBytes) === 1;
+        if (ok) preeditString = str;
+        return ok;
       },
-      cancelPreedit() { preeditString = ''; return api.uikit_rt_cancel_preedit(metaSlice.desc) === 1; },
+      cancelPreedit() {
+        const ok = api.uikit_rt_cancel_preedit(metaSlice.desc) === 1;
+        if (ok || get(3) === 0) preeditString = '';
+        return ok;
+      },
       commitPreedit(str) {
         return core.#withScratch(a => {
-          preeditString = '';
           const b = a.tempU8(encoder.encode(str));
-          return api.uikit_rt_commit_preedit(textSlice.desc, metaSlice.desc, b.ptr, b.len) === 1;
+          const ok = api.uikit_rt_commit_preedit(textSlice.desc, metaSlice.desc, b.ptr, b.len) === 1;
+          if (ok) preeditString = '';
+          return ok;
         });
       },
       toggleStyle(start, end, flag, linkId = 0) {
         return api.uikit_rt_toggle_style(metaSlice.desc, start, end, flag, linkId) === 1;
       },
-      undo() { preeditString = ''; return api.uikit_rt_undo(textSlice.desc, metaSlice.desc) === 1; },
-      redo() { preeditString = ''; return api.uikit_rt_redo(textSlice.desc, metaSlice.desc) === 1; },
+      undo() {
+        const ok = api.uikit_rt_undo(textSlice.desc, metaSlice.desc) === 1;
+        if (ok) preeditString = '';
+        return ok;
+      },
+      redo() {
+        const ok = api.uikit_rt_redo(textSlice.desc, metaSlice.desc) === 1;
+        if (ok) preeditString = '';
+        return ok;
+      },
       find(needle, fromPos = 0) {
         return core.#withScratch(a => {
           const b = a.tempU8(encoder.encode(needle));

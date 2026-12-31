@@ -47,7 +47,7 @@ struct HostTest {
         // Rich text + combining cluster + RTL + IME preedit/cancel/commit + undo/redo
         let rt = UiKitCore.RichText()
         precondition(rt.insert("Cafe\u{0301} "))
-        precondition(rt.toggleStyle(start: 0, end: 5, flag: 1))
+        precondition(rt.toggleStyle(start: 0, end: 6, flag: 1))
         precondition(rt.setPreedit(15, cursor: 9))
         precondition(rt.undoDepth == 1)
         precondition(rt.cancelPreedit())
@@ -62,6 +62,10 @@ struct HostTest {
         // Form validation (Arabic-Indic/Persian digits), charts, spring, search
         precondition(UiKitCore.validateInt("٤٢", min: 0, max: 9999) == 0)
         precondition(UiKitCore.validateInt("۱۰۰۰۰", min: 0, max: 9999) == 6)
+        let arabicLedger = Ledger(size: 100)
+        precondition(arabicLedger.edit("٤٢") && arabicLedger.quantity(1) == 42)
+        arabicLedger.search("١٣", group: 0)
+        precondition(arabicLedger.count == 1 && arabicLedger.row(0) == 13)
         precondition(UiKitCore.validateEmail("author@slime.dev") == 0)
         precondition(UiKitCore.validateEmail("bad..x@y.com") == 7)
         precondition(UiKitCore.validateSlug("field-note-01") == 0)

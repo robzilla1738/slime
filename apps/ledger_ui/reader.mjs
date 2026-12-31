@@ -70,10 +70,52 @@ function toggleBookmark() {
   viewport.paint();
 }
 
+let activeSev = 0;
+let activeLineFilter = 0;
+let activeTemplateGrp = 0;
+
+function sevCount(sev) {
+  if (activeLineFilter > 0) {
+    if (activeLineFilter > size) return 0;
+    if (sev > 0 && ((activeLineFilter - 1) % 3) + 1 !== sev) return 0;
+    return 1;
+  }
+  if (activeTemplateGrp > 0) {
+    if (sev > 0 && ((activeTemplateGrp - 1) % 3) + 1 !== sev) return 0;
+    return model.count;
+  }
+  if (sev === 0) return model.count;
+  return size >= sev ? Math.floor((size - sev) / 3) + 1 : 0;
+}
+
+const readerView = {
+  get count() { return sevCount(activeSev); },
+  get selected() { return model.selected; },
+  page(first, n) {
+    if (activeSev === 0 || activeLineFilter > 0 || activeTemplateGrp > 0) {
+      if (activeSev > 0 && activeLineFilter > 0 && sevCount(activeSev) === 0) return [];
+      if (activeSev > 0 && activeTemplateGrp > 0 && sevCount(activeSev) === 0) return [];
+      return model.page(first, n);
+    }
+    const total = sevCount(activeSev);
+    const take = Math.max(0, Math.min(n, total - first));
+    return Array.from({length: take}, (_, k) => {
+      const idx = first + k;
+      const id = idx * 3 + activeSev;
+      return {index: idx, id, value: model.value(id)};
+    });
+  },
+};
+
 const viewport = virtualList({
-  list: byId('list'), track: byId('track'), window: byId('window'), model, render,
+  list: byId('list'), track: byId('track'), window: byId('window'), model: readerView, render,
   choose(idx) {
-    if (!model.select(idx)) return false;
+    if (activeSev > 0 && activeLineFilter === 0 && activeTemplateGrp === 0) {
+      const id = idx * 3 + activeSev;
+      if (id < 1 || id > size || !model.select(id - 1)) return false;
+    } else if (!model.select(idx)) {
+      return false;
+    }
     record(REPLAY_EVENT.SELECT, 1, idx, 0);
     syncDetail();
     return true;
@@ -84,18 +126,24 @@ const viewport = virtualList({
 
 function applyFilter() {
   const raw = normalizeDigits(byId('r-query').value).replace(/^#/, '');
-  let id = 0, grp = Number(byId('r-sev').value);
+  activeSev = Number(byId('r-sev').value);
+  activeLineFilter = 0;
+  activeTemplateGrp = 0;
+  let id = 0, grp = 0;
   if (raw) {
-    if (/^\d+$/.test(raw)) id = +raw > 0 && +raw <= size ? +raw : size + 1;
-    else {
+    if (/^\d+$/.test(raw)) {
+      id = +raw > 0 && +raw <= size ? +raw : size + 1;
+      activeLineFilter = id;
+    } else {
       const hits = core.searchRecords(TEMPLATES.slice(1), raw, false);
-      if (hits.length) grp = hits[0] + 1;
-      else id = size + 1;
+      if (hits.length) { grp = hits[0] + 1; activeTemplateGrp = grp; }
+      else { id = size + 1; activeLineFilter = id; }
     }
   }
-  model.search(id, grp);
-  record(REPLAY_EVENT.FILTER, 0, id, grp);
-  byId('r-total').textContent = `${model.count.toLocaleString()} lines`;
+  const mismatch = activeSev > 0 && activeTemplateGrp > 0 && ((activeTemplateGrp - 1) % 3) + 1 !== activeSev;
+  model.search(mismatch ? size + 1 : id, mismatch ? 0 : grp);
+  record(REPLAY_EVENT.FILTER, 0, id, activeSev || grp);
+  byId('r-total').textContent = `${readerView.count.toLocaleString()} lines`;
   viewport.layout(true);
 }
 
