@@ -457,7 +457,7 @@ fn doc_hidden_skipped_and_missing_reexports_emit_per_item_codes() {
 
 #[test]
 fn discover_dep_rustdoc_jsons_resolves_offline_cargo_graph() {
-    if nightly_bin("rustdoc").is_none() {
+    if nightly_bin("rustdoc").is_none() || nightly_bin("cargo").is_none() {
         eprintln!("SKIP: nightly rustdoc not installed");
         return;
     }
