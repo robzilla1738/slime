@@ -49,13 +49,22 @@ clang -std=c11 -Wall -Wextra -Werror -pedantic -O2 -fsanitize=thread -pthread \
 python3 -B packages/kernel/os/build_and_boot.py
 ```
 
-## Observed Results
+## Round 2 Review Fixes (`#130`, `helium-maple`)
 
-- **`kernel_core` (`slime test`):** **3/3 ok** (`12.19 ms`): Sv32 W^X/alignment/write-only, DMA overflow/stale-seq/double-submit, scheduler/syscall-guard/RFC 1071/TCP/HTTP.
-- **`linux_mod` ASan + UBSan (100,000 ops, 4 threads):** `kmod_stress_ok: pushed=100064 popped=100000 drops=1 dma_epoch=202 dma_recoveries=201 last_fnv32=0xe20bdd89` (0 sanitizer errors, 0 leaks, 0 lock imbalances).
-- **`linux_mod` TSan (100,000 ops, 4 threads):** `kmod_stress_ok: pushed=100064 popped=100000 drops=1 dma_epoch=202 dma_recoveries=201 last_fnv32=0xe20bdd89` (0 data races).
+All 4 blocking defects and key non-blocking notes returned on PR #506 were fixed and re-verified:
+
+1. **`packages/kernel/core/src/lib.slime` (`sk_http_route_bytes` / `sk_http_route_target`):** `sk_http_route_bytes` no longer guesses `/health` from `b5 == 'h'` (returns `404` for non-`/` 6-byte prefixes). Added `@export("sk_http_route_target")` inspecting all 12 bytes + `plen`, requiring exact `GET / ` (`200`) or `GET /health ` (`201`), returning `404` for `GET /hack` or `/healthx`, and `400` for malformed/short requests (`plen < 6`).
+2. **`packages/kernel/os/kernel.c` (HTTP `400 Bad Request` + TCP state guard):** handles `plen > 0U` when `prev` is `TCP_SYN_RCVD` or `TCP_ESTABLISHED`, calls `sk_http_route_target`, explicitly emits `HTTP/1.1 400 Bad Request` for `route == 400U` (live `BADREQ\r\n\r\n` no longer returns `404`), and sets `g_tcp_state = TCP_SYN_RCVD` on `SYN`.
+3. **`packages/kernel/os/kernel.c` (VirtIO-net RX bounds check):** validates `id < QSZ` before indexing `g_net_rx_bufs[id]` or reposting `net_post_rx`, and validates `len > 12U && len <= 2048U` before calling `handle_frame(g_net_rx_bufs[id] + 12U, len - 12U)`.
+4. **`packages/kernel/linux_mod/slime_kmod.c` (64-bit `ioctl` truncation + alignment + safe read):** added `slime_kmod_ioctl_u32_arg` / `slime_kmod_dma_ioctl_locked` rejecting `arg > UINT32_MAX` with `-EINVAL` (tested with `0x100000040UL` and `0x100000000UL | epoch` in `check_kmod_host.c`); aligned `dma_buf` with `_Alignas(16)` and passed its real runtime alignment offset into `sk_dma_can_submit`; split `slime_kmod_peek_locked` / `slime_kmod_drop_head_locked` so `slime_dev_read` does not drop the head message on `copy_to_user` `-EFAULT`.
+
+## Observed Results (Round 2)
+
+- **`kernel_core` (`slime test`):** **3/3 ok** (`9.30 ms`, native Mach-O code `1,508 B`): Sv32 W^X/alignment/write-only, DMA overflow/stale-seq/double-submit, scheduler/syscall-guard/RFC 1071/TCP/HTTP (including `/hack`, `/healthx`, and short malformed requests).
+- **`linux_mod` ASan + UBSan (100,000 ops, 4 threads):** `kmod_stress_ok: pushed=100065 popped=100001 drops=1 dma_epoch=202 dma_recoveries=201 last_fnv32=0x5a5f8d52` (0 sanitizer errors, 0 leaks, 0 lock imbalances, 64-bit `ioctl` overflow rejected, `dma_buf` 16-byte aligned, peek/drop-head verified).
+- **`linux_mod` TSan (100,000 ops, 4 threads):** `kmod_stress_ok: pushed=100065 popped=100001 drops=1 dma_epoch=202 dma_recoveries=201 last_fnv32=0xe24a75bc` (0 data races).
 - **QEMU `riscv32 -M virt` OS kernel (`build_and_boot.py`):**
-  - ELF: `33,296 B` (`sha256: aa15e96a8aca9a5b630b36d66e71eb550949c6cf9538783cf777e4e802102a8c`), flat bin: `4,198,400 B` (sparse gap to user VA `0x80400000`, `sha256: 4ae148e6216545f05449967d6c5077640e67fc436fc2b83da8a210404921eaf6`).
+  - ELF: `33,340 B` (`sha256: e4df74261c6fdc2a7eae7bdfbb62ed1ad6e248a57d46aa01e73767cf7e37f6c7`), flat bin: `4,198,400 B` (sparse gap to user VA `0x80400000`, `sha256: a7a94b75ec5688533af6015a1cd120bde9b46316aff5b5f75196cf4074ea2673`).
   - Zero unresolved symbols, zero allocator/scheduler imports from `kernel_core`.
   - UART milestones:
     - `[OK] Sv32 paging enabled ptes=1027 W^X=enforced`
@@ -65,7 +74,9 @@ python3 -B packages/kernel/os/build_and_boot.py
   - Real host TCP HTTP responses:
     - `GET /` -> `HTTP/1.1 200 OK`, body: `<!doctype html><html><body><h1>Slime K03 Kernel</h1><p>sv32=on ptes=1027 page_faults_recovered=1 priv_denied=1 procs=2 dma_recoveries=1 rx=4 tx=2 http_served=1</p></body></html>`
     - `GET /health` -> `HTTP/1.1 200 OK`, body: `{"ok":true}`
+    - `GET /hack` -> `HTTP/1.1 404 Not Found`
     - `GET /missing` -> `HTTP/1.1 404 Not Found`
+    - `BADREQ\r\n\r\n` -> `HTTP/1.1 400 Bad Request`
   - Host disk image verification after QEMU exit: sector 1 matches `fnv1=0xba9dd1c5`, sector 2 (post-reset recovery) matches `fnv2=0x3e6e3dc5`.
 
 ## Before / After & Failing Control
@@ -81,6 +92,6 @@ python3 -B packages/kernel/os/build_and_boot.py
 ## Still Open
 
 - **External hardware check (`OWNER-LIST.md`):** `hardware: one real machine that may be wiped to boot the kernel. An emulator covers the rest`.
-- **Live Linux kernel checker run:** Docker daemon is stopped and Linux kernel headers are absent on this macOS host, so live Linux `kbuild` / `insmod` / `rmmod` / `KASAN` / `lockdep` / `kmemleak` / `sparse` (`C=2`) remain unrun here (ready-to-build `Kbuild` + `Makefile` are shipped in `packages/kernel/linux_mod/`).
+- **Live Linux kernel checker run (missed target on macOS host, needs `--missed` + `--second` at acceptance):** Docker daemon is stopped and Linux kernel headers are absent on this macOS host, so live Linux `kbuild` / `insmod` / `rmmod` / `KASAN` / `lockdep` / `kmemleak` / `sparse` (`C=2`) remain unrun here (ready-to-build `Kbuild` + `Makefile` are shipped in `packages/kernel/linux_mod/`). Note: `linux_mod/Kbuild` expects `kernel_core.o` compiled from `packages/kernel/core` via `slime build --lib --emit-llvm` for the target Linux arch.
 - **Broader OS scope:** single-connection sequential HTTP handling, polling VirtIO (vs PLIC IRQ-driven), and RISC-V `virt` target only (`x86_64`/`aarch64` bare-metal bring-up not yet added).
 - **Scorecard campaign scope:** `A01` and `A21` remain open at the repository campaign level.

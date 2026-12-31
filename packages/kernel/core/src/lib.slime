@@ -236,18 +236,40 @@ pub fn sk_tcp_next_state(cur: u32, flags: u32, payload_len: u32) -> u32 {
     cur
 }
 
-/// Classify HTTP/1.x GET request path bytes: returns 200 for `/`, 201 for `/health`, 404 otherwise, 400 malformed.
+/// Classify HTTP/1.x GET request path bytes: returns 200 for exact `/`, 404 for other paths, 400 malformed.
 @no_alloc
 @export("sk_http_route_bytes")
 pub fn sk_http_route_bytes(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8) -> u32 {
-    // Check "GET / "
     if b0 != 0x47u8 || b1 != 0x45u8 || b2 != 0x54u8 || b3 != 0x20u8 || b4 != 0x2Fu8 {
         return 400u32
     }
-    // GET / HTTP/...
     if b5 == 0x20u8 { return 200u32 }
-    // GET /h... -> /health
-    if b5 == 0x68u8 { return 201u32 }
+    404u32
+}
+
+/// Classify HTTP/1.x GET request target across 12 bytes: 200 for `GET / `, 201 for `GET /health `, 404 other `GET /`, 400 malformed.
+@no_alloc
+@export("sk_http_route_target")
+pub fn sk_http_route_target(
+    b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8,
+    b6: u8, b7: u8, b8: u8, b9: u8, b10: u8, b11: u8,
+    plen: u32,
+) -> u32 {
+    if plen < 6u32 {
+        return 400u32
+    }
+    if b0 != 0x47u8 || b1 != 0x45u8 || b2 != 0x54u8 || b3 != 0x20u8 || b4 != 0x2Fu8 {
+        return 400u32
+    }
+    if b5 == 0x20u8 {
+        return 200u32
+    }
+    if plen >= 12u32
+        && b5 == 0x68u8 && b6 == 0x65u8 && b7 == 0x61u8
+        && b8 == 0x6Cu8 && b9 == 0x74u8 && b10 == 0x68u8 && b11 == 0x20u8
+    {
+        return 201u32
+    }
     404u32
 }
 
@@ -336,6 +358,23 @@ test "scheduler, syscall guard, rfc1071 checksum, tcp, and http" {
     assert sk_tcp_next_state(TCP_SYN_RCVD, TCP_FLAG_ACK, 0u32) == TCP_ESTABLISHED
     assert sk_tcp_next_state(TCP_ESTABLISHED, TCP_FLAG_FIN, 0u32) == TCP_CLOSE_WAIT
     assert sk_http_route_bytes(0x47u8, 0x45u8, 0x54u8, 0x20u8, 0x2Fu8, 0x20u8) == 200u32
+    assert sk_http_route_bytes(0x47u8, 0x45u8, 0x54u8, 0x20u8, 0x2Fu8, 0x68u8) == 404u32
     assert sk_http_route_bytes(0x47u8, 0x45u8, 0x54u8, 0x20u8, 0x2Fu8, 0x78u8) == 404u32
     assert sk_http_route_bytes(0x50u8, 0x4Fu8, 0x53u8, 0x54u8, 0x20u8, 0x2Fu8) == 400u32
+    assert sk_http_route_target(
+        0x47u8, 0x45u8, 0x54u8, 0x20u8, 0x2Fu8, 0x68u8,
+        0x65u8, 0x61u8, 0x6Cu8, 0x74u8, 0x68u8, 0x20u8, 12u32,
+    ) == 201u32
+    assert sk_http_route_target(
+        0x47u8, 0x45u8, 0x54u8, 0x20u8, 0x2Fu8, 0x68u8,
+        0x61u8, 0x63u8, 0x6Bu8, 0x20u8, 0x48u8, 0x54u8, 12u32,
+    ) == 404u32
+    assert sk_http_route_target(
+        0x47u8, 0x45u8, 0x54u8, 0x20u8, 0x2Fu8, 0x68u8,
+        0x65u8, 0x61u8, 0x6Cu8, 0x74u8, 0x68u8, 0x78u8, 12u32,
+    ) == 404u32
+    assert sk_http_route_target(
+        0x42u8, 0x41u8, 0x44u8, 0x0Du8, 0x0Au8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u32,
+    ) == 400u32
 }

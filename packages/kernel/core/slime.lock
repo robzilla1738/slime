@@ -8,7 +8,7 @@ type_projection_version = 1
 [[package]]
 name = "kernel_core"
 version = "0.1.0"
-source = "sha256:2a4ad58b2eb9be02a8c92181018498c65fb7617eb6d325056d6f6bceeeb8f45d"
-sha256 = "2a4ad58b2eb9be02a8c92181018498c65fb7617eb6d325056d6f6bceeeb8f45d"
+source = "sha256:c6ab7cf2289eff07cc070ad144ec198c6b0fe9495c805e092c797d09382f2587"
+sha256 = "c6ab7cf2289eff07cc070ad144ec198c6b0fe9495c805e092c797d09382f2587"
 dependencies = []
 origin = "path"

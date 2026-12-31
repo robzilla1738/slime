@@ -540,15 +540,23 @@ static void handle_frame(const uint8_t *f, uint32_t len) {
         return;
     }
     if ((flags & 0x02U) != 0U) { /* SYN */
+        g_tcp_state = 2U; /* TCP_SYN_RCVD */
         g_srv_seq += 1024U;
         g_cli_ack = cseq + 1U;
         send_tcp_packet(f + 6U, ip + 12U, 80U, src_port, g_srv_seq, g_cli_ack, 0x12U, NULL, 0U); /* SYN+ACK */
         g_srv_seq += 1U;
         return;
     }
-    if (plen >= 6U) {
+    if (plen > 0U && (prev == 2U || prev == 3U)) {
         g_cli_ack = cseq + plen;
-        uint32_t route = sk_http_route_bytes(pay[0], pay[1], pay[2], pay[3], pay[4], pay[5]);
+        uint8_t h[12];
+        memset(h, 0, sizeof(h));
+        uint32_t copy_n = plen < 12U ? plen : 12U;
+        memcpy(h, pay, copy_n);
+        uint32_t route = sk_http_route_target(
+            h[0], h[1], h[2], h[3], h[4], h[5],
+            h[6], h[7], h[8], h[9], h[10], h[11], plen
+        );
         uint8_t resp[768];
         uint8_t body[512];
         uint32_t bl = 0U, rl = 0U;
@@ -582,6 +590,12 @@ static void handle_frame(const uint8_t *f, uint32_t len) {
             rl = append_str(resp, rl, "\r\n\r\n");
             memcpy(resp + rl, body, bl); rl += bl;
             g_http_served++;
+        } else if (route == 400U) {
+            bl = append_str(body, bl, "bad request\n");
+            rl = append_str(resp, rl, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: ");
+            rl = append_u32(resp, rl, bl);
+            rl = append_str(resp, rl, "\r\n\r\n");
+            memcpy(resp + rl, body, bl); rl += bl;
         } else {
             bl = append_str(body, bl, "not found\n");
             rl = append_str(resp, rl, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: ");
@@ -647,8 +661,12 @@ void kmain(void) {
             uint32_t len = g_net_rx_q.used_ring[slot].len;
             g_rx_used++;
             mmio_w32(g_net_base + VIO_INT_ACK, mmio_r32(g_net_base + VIO_INT_STATUS));
-            if (len > 12U) handle_frame(g_net_rx_bufs[id] + 12U, len - 12U);
-            net_post_rx((uint16_t)id);
+            if (id < QSZ) {
+                if (len > 12U && len <= 2048U) {
+                    handle_frame(g_net_rx_bufs[id] + 12U, len - 12U);
+                }
+                net_post_rx((uint16_t)id);
+            }
         }
     }
 }

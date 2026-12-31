@@ -18,6 +18,7 @@
 #include <linux/errno.h>
 #else
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 #endif
 
@@ -36,7 +37,7 @@ struct slime_kmod_state {
     uint32_t dma_recoveries;
     uint32_t last_fnv32;
     struct slime_kmod_msg ring[SLIME_KMOD_RING_CAP];
-    uint8_t  dma_buf[SLIME_KMOD_MAX_PAYLOAD];
+    _Alignas(16) uint8_t dma_buf[SLIME_KMOD_MAX_PAYLOAD];
 };
 
 static uint32_t compute_fnv32(const uint8_t *buf, uint32_t len) {
@@ -101,9 +102,9 @@ static int slime_kmod_pop_locked(struct slime_kmod_state *st, uint8_t *dst, uint
 }
 
 static int slime_kmod_dma_submit_locked(struct slime_kmod_state *st, uint32_t len) {
-    /* Aligned DMA buffer address (16-byte alignment verified cleanly without exposing ptr). */
-    uint32_t dummy_aligned_addr = 0x80020000U;
-    int32_t rc = sk_dma_can_submit(st->dma_state, dummy_aligned_addr, len, SLIME_KMOD_MAX_PAYLOAD, 16U);
+    /* Preserve real runtime alignment modulo 4 KiB without risking 32-bit wraparound on 64-bit pointers. */
+    uint32_t buf_align_addr = 0x1000U + (uint32_t)((uintptr_t)st->dma_buf & 0xFFU);
+    int32_t rc = sk_dma_can_submit(st->dma_state, buf_align_addr, len, SLIME_KMOD_MAX_PAYLOAD, 16U);
     if (rc == SK_ERR_DMA_BUSY) return -EBUSY;
     if (rc != SK_ERR_OK) return -EINVAL;
     st->dma_state = SK_DMA_SUBMITTED;
@@ -141,6 +142,59 @@ static void slime_kmod_reset_recover_locked(struct slime_kmod_state *st) {
     st->head = 0U;
     st->tail = 0U;
     st->count = 0U;
+}
+
+static int slime_kmod_ioctl_u32_arg(unsigned long arg, uint32_t *out) {
+    if (arg > (unsigned long)UINT32_MAX) {
+        return -EINVAL;
+    }
+    *out = (uint32_t)arg;
+    return 0;
+}
+
+static int slime_kmod_peek_locked(const struct slime_kmod_state *st, uint8_t *dst, uint32_t cap, uint32_t *out_fnv) {
+    int32_t rc = sk_kmod_ring_can_pop(st->count, SLIME_KMOD_RING_CAP);
+    if (rc != SK_ERR_OK) {
+        return -EAGAIN;
+    }
+    const struct slime_kmod_msg *slot = &st->ring[st->head];
+    if (cap < slot->len) {
+        return -EINVAL;
+    }
+    uint32_t len = slot->len;
+    uint32_t check = compute_fnv32(slot->data, len);
+    if (check != slot->fnv32) {
+        return -EIO;
+    }
+    memcpy(dst, slot->data, len);
+    if (out_fnv) *out_fnv = check;
+    return (int)len;
+}
+
+static void slime_kmod_drop_head_locked(struct slime_kmod_state *st) {
+    struct slime_kmod_msg *slot = &st->ring[st->head];
+    slot->len = 0U;
+    slot->fnv32 = 0U;
+    st->head = (st->head + 1U) % SLIME_KMOD_RING_CAP;
+    st->count--;
+    st->popped_total++;
+}
+
+static int slime_kmod_dma_ioctl_locked(struct slime_kmod_state *st, unsigned int cmd, unsigned long arg) {
+    uint32_t val = 0U;
+    if (slime_kmod_ioctl_u32_arg(arg, &val) != 0) {
+        return -EINVAL;
+    }
+    switch (cmd) {
+    case SLIME_KMOD_IOCTL_DMA_SUBMIT:
+        return slime_kmod_dma_submit_locked(st, val);
+    case SLIME_KMOD_IOCTL_DMA_COMPLETE:
+        return slime_kmod_dma_complete_locked(st, val);
+    case SLIME_KMOD_IOCTL_DMA_RECLAIM:
+        return slime_kmod_dma_reclaim_locked(st, val);
+    default:
+        return -ENOTTY;
+    }
 }
 
 static void slime_kmod_get_stats_locked(const struct slime_kmod_state *st, struct slime_kmod_stats *out) {
@@ -189,11 +243,15 @@ static ssize_t slime_dev_read(struct file *filp, char __user *ubuf, size_t len, 
         len = SLIME_KMOD_MAX_PAYLOAD;
     }
     mutex_lock(&g_slime_lock);
-    ret = slime_kmod_pop_locked(g_slime_state, kbuf, (uint32_t)len, NULL);
-    mutex_unlock(&g_slime_lock);
-    if (ret > 0 && copy_to_user(ubuf, kbuf, (size_t)ret)) {
-        ret = -EFAULT;
+    ret = slime_kmod_peek_locked(g_slime_state, kbuf, (uint32_t)len, NULL);
+    if (ret > 0) {
+        if (copy_to_user(ubuf, kbuf, (size_t)ret)) {
+            ret = -EFAULT;
+        } else {
+            slime_kmod_drop_head_locked(g_slime_state);
+        }
     }
+    mutex_unlock(&g_slime_lock);
     memzero_explicit(kbuf, sizeof(kbuf));
     return ret;
 }
@@ -214,13 +272,9 @@ static long slime_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long a
         }
         break;
     case SLIME_KMOD_IOCTL_DMA_SUBMIT:
-        ret = slime_kmod_dma_submit_locked(g_slime_state, (uint32_t)arg);
-        break;
     case SLIME_KMOD_IOCTL_DMA_COMPLETE:
-        ret = slime_kmod_dma_complete_locked(g_slime_state, (uint32_t)arg);
-        break;
     case SLIME_KMOD_IOCTL_DMA_RECLAIM:
-        ret = slime_kmod_dma_reclaim_locked(g_slime_state, (uint32_t)arg);
+        ret = slime_kmod_dma_ioctl_locked(g_slime_state, cmd, arg);
         break;
     default:
         ret = -ENOTTY;

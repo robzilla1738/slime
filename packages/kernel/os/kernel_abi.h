@@ -87,6 +87,11 @@ uint32_t sk_eth_classify(uint32_t frame_len, uint8_t etype_hi, uint8_t etype_lo)
 int32_t  sk_ipv4_header_valid(uint8_t ver_ihl, uint32_t total_len, uint32_t avail_len);
 uint32_t sk_tcp_next_state(uint32_t cur, uint32_t flags, uint32_t payload_len);
 uint32_t sk_http_route_bytes(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5);
+uint32_t sk_http_route_target(
+    uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5,
+    uint8_t b6, uint8_t b7, uint8_t b8, uint8_t b9, uint8_t b10, uint8_t b11,
+    uint32_t plen
+);
 
 uint32_t sk_fnv1a32_init(void);
 uint32_t sk_fnv1a32_step(uint32_t hash, uint8_t byte);

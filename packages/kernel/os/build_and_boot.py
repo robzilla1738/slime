@@ -48,10 +48,10 @@ def pick_free_port() -> int:
         return s.getsockname()[1]
 
 
-def http_get(port: int, path: str, timeout: float = 5.0) -> bytes:
+def http_raw(port: int, payload: bytes, timeout: float = 5.0) -> bytes:
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
         sock.settimeout(timeout)
-        sock.sendall(f"GET {path} HTTP/1.1\r\nHost: slime-k03\r\nConnection: close\r\n\r\n".encode())
+        sock.sendall(payload)
         chunks = []
         while True:
             try:
@@ -62,6 +62,10 @@ def http_get(port: int, path: str, timeout: float = 5.0) -> bytes:
                 break
             chunks.append(data)
         return b"".join(chunks)
+
+
+def http_get(port: int, path: str, timeout: float = 5.0) -> bytes:
+    return http_raw(port, f"GET {path} HTTP/1.1\r\nHost: slime-k03\r\nConnection: close\r\n\r\n".encode(), timeout)
 
 
 def main() -> int:
@@ -145,7 +149,9 @@ def main() -> int:
             time.sleep(0.3)
             resp_root = http_get(port, "/").decode("utf-8", errors="replace")
             resp_health = http_get(port, "/health").decode("utf-8", errors="replace")
+            resp_hack = http_get(port, "/hack").decode("utf-8", errors="replace")
             resp_404 = http_get(port, "/missing").decode("utf-8", errors="replace")
+            resp_400 = http_raw(port, b"BADREQ\r\n\r\n").decode("utf-8", errors="replace")
         finally:
             proc.terminate()
             proc.wait(timeout=5)
@@ -171,8 +177,12 @@ def main() -> int:
             raise AssertionError(f"missing live kernel telemetry in HTML:\n{resp_root}")
         if "HTTP/1.1 200 OK" not in resp_health or '{"ok":true}' not in resp_health:
             raise AssertionError(f"bad GET /health response:\n{resp_health}")
+        if "HTTP/1.1 404 Not Found" not in resp_hack:
+            raise AssertionError(f"GET /hack spoofed /health:\n{resp_hack}")
         if "HTTP/1.1 404 Not Found" not in resp_404:
             raise AssertionError(f"bad GET /missing response:\n{resp_404}")
+        if "HTTP/1.1 400 Bad Request" not in resp_400:
+            raise AssertionError(f"bad malformed HTTP response:\n{resp_400}")
 
         # Verify raw disk image bytes persisted by QEMU virtio-blk match expected FNV-1a32.
         disk_bytes = disk.read_bytes()
@@ -194,7 +204,9 @@ def main() -> int:
             "uart_milestones": uart_lines,
             "http_root_status": resp_root.splitlines()[0],
             "http_health_status": resp_health.splitlines()[0],
+            "http_hack_status": resp_hack.splitlines()[0],
             "http_404_status": resp_404.splitlines()[0],
+            "http_400_status": resp_400.splitlines()[0],
             "http_root_body": resp_root.split("\r\n\r\n", 1)[1].strip(),
         }, indent=2))
     return 0

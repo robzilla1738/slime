@@ -83,16 +83,31 @@ int main(void) {
     assert(slime_kmod_push_locked(g_st, &extra, 1U) == -ENOSPC);
     assert(g_st->drops == 1U);
 
-    /* DMA double-submit, premature reclaim, and reset epoch checks. */
+    /* DMA double-submit, premature reclaim, 64-bit ioctl truncation, and reset epoch checks. */
+    assert((((uintptr_t)g_st->dma_buf) & 15U) == 0U);
     uint32_t e0 = g_st->dma_epoch;
-    assert(slime_kmod_dma_submit_locked(g_st, 64U) == 0);
+    assert(slime_kmod_dma_ioctl_locked(g_st, SLIME_KMOD_IOCTL_DMA_SUBMIT, 0x100000040UL) == -EINVAL);
+    assert(slime_kmod_dma_ioctl_locked(g_st, SLIME_KMOD_IOCTL_DMA_SUBMIT, 64UL) == 0);
     assert(slime_kmod_dma_submit_locked(g_st, 64U) == -EBUSY);
     assert(slime_kmod_dma_reclaim_locked(g_st, e0) == -EBUSY);
+    assert(slime_kmod_dma_ioctl_locked(g_st, SLIME_KMOD_IOCTL_DMA_COMPLETE, 0x100000000UL | (unsigned long)e0) == -EINVAL);
+    assert(slime_kmod_dma_ioctl_locked(g_st, SLIME_KMOD_IOCTL_DMA_RECLAIM, 0x100000000UL | (unsigned long)e0) == -EINVAL);
     assert(slime_kmod_dma_complete_locked(g_st, e0 + 1U) == -ESTALE);
     slime_kmod_reset_recover_locked(g_st);
     assert(g_st->dma_recoveries == 1U);
     assert(g_st->dma_epoch != e0);
     assert(slime_kmod_dma_complete_locked(g_st, e0) == -ESTALE);
+
+    /* Peek + drop-head contract preserves head message when caller copy fails. */
+    uint8_t keep_msg[4] = {0xDE, 0xAD, 0xBE, 0xEF};
+    uint8_t peek_buf[8] = {0};
+    uint32_t peek_fnv = 0;
+    assert(slime_kmod_push_locked(g_st, keep_msg, 4U) == 4);
+    assert(slime_kmod_peek_locked(g_st, peek_buf, sizeof(peek_buf), &peek_fnv) == 4);
+    assert(g_st->count == 1U);
+    assert(peek_fnv == compute_fnv32(keep_msg, 4U));
+    slime_kmod_drop_head_locked(g_st);
+    assert(g_st->count == 0U);
 
     /* 4 threads x 25,000 = 100,000 sustained ops under lock/FNV/DMA invariants. */
     pthread_t th[4];
