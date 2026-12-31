@@ -1,4 +1,4 @@
-// Encode the complete SDK tar as one gzip member with no filename or timestamp.
+// Encode the complete toolchain tar as one gzip member with no filename or timestamp.
 #define _POSIX_C_SOURCE 200809L
 #include <libdeflate.h>
 #include <stdint.h>
