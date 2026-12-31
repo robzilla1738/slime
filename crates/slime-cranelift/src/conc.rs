@@ -280,6 +280,7 @@ struct ScopeInner {
     items: Vec<Arc<ScopeChild>>,
     limit: Option<usize>,
     running_limit: Option<usize>,
+    has_deadline: bool,
     running_live: usize,
     live: usize,
     wait_gen: u64,

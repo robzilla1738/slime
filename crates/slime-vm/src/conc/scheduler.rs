@@ -1567,7 +1567,7 @@ impl<'m> Vm<'m> {
                     let sc = sched.scopes.get_mut(&sid).expect("scope");
                     let dl = sc.deadline_ns;
                     let expired = dl.is_some_and(|d| now >= d);
-                    if expired && (sc.live > 0 || !sc.pending_admission.is_empty()) {
+                    if expired {
                         sc.timed_out = true;
                     }
                     let imm = if sc.live == 0 && sc.pending_admission.is_empty() {

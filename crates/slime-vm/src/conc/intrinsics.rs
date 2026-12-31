@@ -526,7 +526,10 @@ impl<'m> Vm<'m> {
                 let Some(entry) = self.task_scopes.get_mut(&sid) else {
                     return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope closed", span));
                 };
-                entry.deadline_ns = Some(entry.deadline_ns.map_or(dl, |cur| cur.min(dl)));
+                if entry.deadline_ns.is_some() {
+                    return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, sid, 0, "TaskScope deadline already set", span));
+                }
+                entry.deadline_ns = Some(dl);
                 if let Some(sc) = self.scheduler.as_mut().and_then(|s| s.scopes.get_mut(&sid)) {
                     sc.deadline_ns = entry.deadline_ns;
                 }

@@ -180,10 +180,12 @@ pub fn race_cancel_loser() -> i32 {
                 _ => 0i32,
             }
         }
-        spawn { 42i32 }
+        spawn {
+            while ch.recv_waiters() == 0usize {}
+            42i32
+        }
     }
-    let _ = cancelled.load()
-    v
+    if cancelled.load() { v } else { 0i32 }
 }
 
 pub fn race_string() -> i32 {
@@ -264,7 +266,7 @@ pub fn chan_string_and_nested() -> i32 {
 
 #[test]
 fn tasks_deadline_cancels_expired_and_finishes_promptly_before_far_deadline() {
-    // 1. Expired deadline (0ns) cancels parked child and returns non-zero / traps on all 3 parking backends.
+    // 1. Expired deadline (0ns) cancels parked child and empty scope consistently across VM/JIT/Native.
     let expired_src = r#"
 pub fn expired_scope() -> i32 {
     let ch: Chan<i32> = Chan.bounded(1usize)
@@ -273,6 +275,11 @@ pub fn expired_scope() -> i32 {
             let _ = ch.recv_wait(18446744073709551615u64)
         }
     }
+    1i32
+}
+
+pub fn expired_empty_scope() -> i32 {
+    tasks(deadline: 0u64) {}
     1i32
 }
 
@@ -291,13 +298,16 @@ pub fn expired_race() -> i32 {
     let emir = support::compile_mir_opts("s07_dl_exp", expired_src, PointerWidth::W64, Edition::V05, None, false);
     let mut evm = Vm::new(&emir);
     assert!(evm.call_by_name("expired_scope", vec![]).is_err(), "VM expired_scope must trap");
+    assert!(evm.call_by_name("expired_empty_scope", vec![]).is_err(), "VM expired_empty_scope must trap");
     assert!(evm.call_by_name("expired_race", vec![]).is_err(), "VM expired_race must trap");
 
     let mut ejit = LiveSession::new(emir, JitOptions::default()).expect("jit exp");
     assert!(ejit.call_by_name("expired_scope", vec![]).is_err(), "JIT expired_scope must trap");
+    assert!(ejit.call_by_name("expired_empty_scope", vec![]).is_err(), "JIT expired_empty_scope must trap");
     assert!(ejit.call_by_name("expired_race", vec![]).is_err(), "JIT expired_race must trap");
 
     assert!(run_native_i32("s07_dl_exp_scope", expired_src, "expired_scope").is_err(), "native expired_scope must fail");
+    assert!(run_native_i32("s07_dl_exp_empty", expired_src, "expired_empty_scope").is_err(), "native expired_empty_scope must fail");
     assert!(run_native_i32("s07_dl_exp_race", expired_src, "expired_race").is_err(), "native expired_race must fail");
 
     // 2. Far future deadline exits immediately once children finish (watcher is woken promptly, no 60s sleep).
@@ -369,6 +379,91 @@ pub fn short_deadline_cancels() -> i32 uses { Clock } {
     let ts2 = Instant::now();
     assert!(run_native_i32_clock("s07_dl_short_nat", short_src, "short_deadline_cancels").is_err(), "native short deadline must fail");
     assert!(ts2.elapsed() < Duration::from_secs(5), "native short deadline hung: {:?}", ts2.elapsed());
+}
+
+#[test]
+fn double_deadline_traps_across_vm_jit_native() {
+    use slime_mir::{
+        ConstValue, Function, MirIntrinsic, Module, Operand, Place, Span, Terminator, Type,
+    };
+    let sp = Span::synthetic();
+    let mut m = Module::new("s07_double_dl");
+    let mut f_new = Function::new("__new", Type::U64, sp);
+    f_new.intrinsic = Some(MirIntrinsic::TaskScopeNew);
+    let new_id = m.add_function(f_new);
+    let mut f_dl = Function::new("__dl", Type::Unit, sp);
+    f_dl.add_param("s", Type::U64, false, sp);
+    f_dl.add_param("d", Type::U64, false, sp);
+    f_dl.intrinsic = Some(MirIntrinsic::TaskScopeSetDeadline);
+    let dl_id = m.add_function(f_dl);
+    let mut f_join = Function::new("__join", Type::I32, sp);
+    f_join.add_param("s", Type::U64, false, sp);
+    f_join.intrinsic = Some(MirIntrinsic::TaskScopeJoin);
+    let join_id = m.add_function(f_join);
+
+    let mut main_f = Function::new("double_dl", Type::I32, sp);
+    let b0 = main_f.add_block();
+    let b1 = main_f.add_block();
+    let b2 = main_f.add_block();
+    let b3 = main_f.add_block();
+    let b4 = main_f.add_block();
+    main_f.entry_block = b0;
+    let sc = main_f.add_local("sc", Type::U64, false, sp);
+    let rc = main_f.add_local("rc", Type::I32, false, sp);
+    main_f.block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(new_id),
+        args: Vec::new(),
+        dst: Some(Place::local(sc)),
+        next: b1,
+        span: sp,
+    });
+    main_f.block_mut(b1).set_term(Terminator::Call {
+        callee: Operand::FuncRef(dl_id),
+        args: vec![Operand::copy_local(sc), Operand::Const(ConstValue::U64(u64::MAX - 1))],
+        dst: None,
+        next: b2,
+        span: sp,
+    });
+    main_f.block_mut(b2).set_term(Terminator::Call {
+        callee: Operand::FuncRef(dl_id),
+        args: vec![Operand::copy_local(sc), Operand::Const(ConstValue::U64(u64::MAX - 1))],
+        dst: None,
+        next: b3,
+        span: sp,
+    });
+    main_f.block_mut(b3).set_term(Terminator::Call {
+        callee: Operand::FuncRef(join_id),
+        args: vec![Operand::copy_local(sc)],
+        dst: Some(Place::local(rc)),
+        next: b4,
+        span: sp,
+    });
+    main_f.block_mut(b4).set_term(Terminator::Return {
+        value: Operand::copy_local(rc),
+        span: sp,
+    });
+    let main_id = m.add_function(main_f);
+    m.entry_points.push(main_id);
+
+    let mut vm = Vm::new(&m);
+    assert!(vm.call_by_name("double_dl", vec![]).is_err(), "VM double deadline must trap");
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("jit double dl");
+    assert!(jit.call_by_name("double_dl", vec![]).is_err(), "JIT double deadline must trap");
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O0, ..Default::default() };
+    let ir = emit_module(&m, &opts).expect("emit double dl");
+    let harness = "#include <stdint.h>\n#include <stdio.h>\nextern int32_t double_dl(void);\nint main(void) { printf(\"%d\\n\", double_dl()); return 0; }\n";
+    let out_bin = std::env::temp_dir().join(format!("s07_double_dl_{}", std::process::id()));
+    let bin = compile_native(&ir.llvm_ir, &out_bin, &opts, Some(harness)).expect("compile double dl");
+    let run = std::process::Command::new(&bin.path).output().expect("run double dl");
+    let _ = std::fs::remove_file(&bin.path);
+    assert!(!run.status.success(), "native double deadline must fail");
+
+    let wasm_err = emit_module(
+        &m,
+        &CodegenOptions { target: Target::Wasm32, opt_level: OptLevel::O0, ..Default::default() },
+    )
+    .expect_err("wasm deadline must be rejected with E0426");
+    assert!(wasm_err.message.contains("E0426"), "expected E0426, got {wasm_err:?}");
 }
 
 #[test]

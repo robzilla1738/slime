@@ -746,8 +746,12 @@ pub(crate) extern "C" fn rt_chan_send_wait(
 ) -> u32 {
     let Some((entry, fiber, tid, scope_failure, item, wait_slot)) = with_host_mut(ctx, |host| {
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        let item = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec())
-            .map(|bytes| detach_chan_item(host, elem_ty_fid, bytes));
+        let item = if entry.is_some() {
+            with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec())
+                .map(|bytes| detach_chan_item(host, elem_ty_fid, bytes))
+        } else {
+            None
+        };
         let fiber = host.parking_fiber().cloned();
         let tid = host.task_id();
         let wait_slot = host.wait_slot_for(tid);

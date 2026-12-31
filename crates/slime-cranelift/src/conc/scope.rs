@@ -18,6 +18,7 @@ pub(crate) extern "C" fn rt_task_scope_new(ctx: *mut JitContext, out: *mut u8) -
                 items: Vec::new(),
                 limit: None,
                 running_limit: None,
+                has_deadline: false,
                 running_live: 0,
                 live: 0,
                 wait_gen: 0,
@@ -86,14 +87,18 @@ pub(crate) extern "C" fn rt_task_scope_set_deadline(ctx: *mut JitContext, scope_
         let Some(scope) = scope else {
             return TrapCode::StaleHandle as u32;
         };
-        let inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(task_scope) = inner.scope.as_ref() else {
-            return TrapCode::StaleHandle as u32;
-        };
+        let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.joining {
             return TrapCode::StaleHandle as u32;
         }
-        task_scope.set_deadline(deadline_ns);
+        if inner.has_deadline {
+            return TrapCode::Panic as u32;
+        }
+        if inner.scope.is_none() {
+            return TrapCode::StaleHandle as u32;
+        }
+        inner.has_deadline = true;
+        inner.scope.as_ref().expect("live scope").set_deadline(deadline_ns);
         0
     })
     .unwrap_or(TrapCode::Panic as u32)

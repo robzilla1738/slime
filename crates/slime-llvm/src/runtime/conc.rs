@@ -166,7 +166,8 @@ pub(crate) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenO
     let is_wasm = target == Target::Wasm32;
     if !is_wasm && module_uses_task_deadlines(m) {
         out.push_str(
-            r#"define internal i32 @__slime_scope_dl_watch(ptr %frame, ptr %ctx_p) nounwind #0 {
+            r#"declare i64 @slime_monotonic_now_ns()
+define internal i32 @__slime_scope_dl_watch(ptr %frame, ptr %ctx_p) nounwind #0 {
   %wrap = load ptr, ptr %ctx_p, align 8
   %dl_p = getelementptr i8, ptr %ctx_p, i64 8
   %dl = load i64, ptr %dl_p, align 8
@@ -1048,7 +1049,10 @@ pub(crate) fn emit_conc_intrinsic(
             let _ = writeln!(out, "  ret void");
         }
         MirIntrinsic::TaskScopeSetDeadline => {
-            if !is_wasm {
+            if is_wasm {
+                let _ = writeln!(out, "  call void @__slime_trap(i32 5)");
+                let _ = writeln!(out, "  unreachable");
+            } else {
                 let _ = writeln!(out, "  %wrap = inttoptr i64 %p0 to ptr");
                 let _ = writeln!(out, "  %is_null = icmp eq ptr %wrap, null");
                 let _ = writeln!(out, "  br i1 %is_null, label %trap_stale, label %chk_dup");
@@ -1058,11 +1062,24 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "chk_dup:");
                 let _ = writeln!(out, "  %ws_p = getelementptr i8, ptr %wrap, i64 16");
                 let _ = writeln!(out, "  %prev_ws = load ptr, ptr %ws_p, align 8");
+                let _ = writeln!(out, "  %to_p = getelementptr i8, ptr %wrap, i64 32");
+                let _ = writeln!(out, "  %prev_to = load atomic i64, ptr %to_p acquire, align 8");
                 let _ = writeln!(out, "  %has_ws = icmp ne ptr %prev_ws, null");
-                let _ = writeln!(out, "  br i1 %has_ws, label %trap_dup, label %arm");
+                let _ = writeln!(out, "  %has_to = icmp ne i64 %prev_to, 0");
+                let _ = writeln!(out, "  %is_dup = or i1 %has_ws, %has_to");
+                let _ = writeln!(out, "  br i1 %is_dup, label %trap_dup, label %chk_now");
                 let _ = writeln!(out, "trap_dup:");
                 let _ = writeln!(out, "  call void @__slime_trap(i32 5)");
                 let _ = writeln!(out, "  unreachable");
+                let _ = writeln!(out, "chk_now:");
+                let _ = writeln!(out, "  %now = call i64 @slime_monotonic_now_ns()");
+                let _ = writeln!(out, "  %expired = icmp ule i64 %p1, %now");
+                let _ = writeln!(out, "  br i1 %expired, label %fire_now, label %arm");
+                let _ = writeln!(out, "fire_now:");
+                let _ = writeln!(out, "  store atomic i64 1, ptr %to_p release, align 8");
+                let _ = writeln!(out, "  %raw_s = load ptr, ptr %wrap, align 8");
+                let _ = writeln!(out, "  call void @slime_task_scope_cancel_all(ptr %raw_s)");
+                let _ = writeln!(out, "  br label %done");
                 let _ = writeln!(out, "arm:");
                 let _ = writeln!(out, "  %pool = call ptr @__slime_default_pool()");
                 let _ = writeln!(out, "  %ch = call ptr @slime_chan_create_rendezvous(ptr %pool, i64 8, ptr @__slime_tlabel)");
