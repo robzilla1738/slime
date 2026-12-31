@@ -185,7 +185,7 @@ declare i1 @slime_par_for_reduce(i64, i64, i64, i64, ptr, ptr, ptr, ptr, ptr)
   { i32, ptr, ptr } { i32 65535, ptr @__slime_destroy_default_pool, ptr null }
 ]
 
-define internal void @__slime_destroy_default_pool() nounwind {
+define internal void @__slime_destroy_default_pool() nounwind #0 {
 entry:
   %pool = atomicrmw xchg ptr @__slime_tpool, ptr null acq_rel, align 8
   %live = icmp ne ptr %pool, null
