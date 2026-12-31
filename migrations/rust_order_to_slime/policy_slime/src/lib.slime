@@ -1,0 +1,210 @@
+//! Pure Slime replacement for rust_order's request-ID validator, strict CSV
+//! parser, and order decision/total-overflow policy (`bench/v007/w5/contract.json`).
+
+@export("z05_policy_version")
+@no_alloc
+pub fn z05_policy_version() -> u32 {
+    1u32
+}
+
+@no_alloc
+fn is_req_id_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+/// Returns 1 if `bytes` is a valid W5 request ID (1..=64 ASCII [A-Za-z0-9_-]), else 0.
+@export("z05_is_valid_req_id")
+@no_alloc
+pub fn z05_is_valid_req_id(bytes: [u8]) -> u32 {
+    let n = bytes.len()
+    if n == 0usize || n > 64usize {
+        return 0u32
+    }
+    let mut i = 0usize
+    while i < n {
+        if !is_req_id_byte(bytes[i]) {
+            return 0u32
+        }
+        i = i + 1usize
+    }
+    1u32
+}
+
+@no_alloc
+fn parse_u64_span(bytes: [u8], start: usize, end: usize) -> Result<u64, u32> {
+    if start >= end {
+        return Err(1u32)
+    }
+    let mut acc = 0u64
+    let mut i = start
+    while i < end {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return Err(1u32)
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > 1844674407370955161u64 {
+            return Err(2u32)
+        }
+        let shifted = acc * 10u64
+        if d > 18446744073709551615u64 - shifted {
+            return Err(2u32)
+        }
+        acc = shifted + d
+        i = i + 1usize
+    }
+    Ok(acc)
+}
+
+@no_alloc
+fn parse_i64_span(bytes: [u8], start: usize, end: usize) -> Result<i64, u32> {
+    if start >= end {
+        return Err(1u32)
+    }
+    let mut neg = false
+    let mut pos = start
+    if bytes[pos] == 45u8 {
+        neg = true
+        pos = pos + 1usize
+        if pos >= end {
+            return Err(1u32)
+        }
+    }
+    let mag = parse_u64_span(bytes, pos, end)?
+    if neg {
+        if mag > 9223372036854775808u64 {
+            return Err(2u32)
+        }
+        if mag == 9223372036854775808u64 {
+            return Ok(-9223372036854775807i64 - 1i64)
+        }
+        return Ok(0i64 - mag.to_i64())
+    }
+    if mag > 9223372036854775807u64 {
+        return Err(2u32)
+    }
+    Ok(mag.to_i64())
+}
+
+/// Strictly parse one W5 CSV line (`<u64_id>,<i64_cents>` with optional trailing CR,
+/// length <= 64 before LF). Writes parsed outputs into `out_id[0]` and `out_cents[0]`.
+/// Returns 1 on success, 0 on invalid input.
+@export("z05_parse_csv_line")
+@no_alloc
+pub fn z05_parse_csv_line(bytes: [u8], mut out_id: [u64], mut out_cents: [i64]) -> u32 {
+    if out_id.len() == 0usize || out_cents.len() == 0usize {
+        return 0u32
+    }
+    let mut n = bytes.len()
+    if n == 0usize || n > 64usize {
+        return 0u32
+    }
+    if bytes[n - 1usize] == 13u8 {
+        n = n - 1usize
+    }
+    if n == 0usize {
+        return 0u32
+    }
+    let mut comma = n
+    let mut i = 0usize
+    while i < n {
+        if bytes[i] == 44u8 {
+            if comma != n {
+                return 0u32
+            }
+            comma = i
+        }
+        i = i + 1usize
+    }
+    if comma == 0usize || comma + 1usize >= n {
+        return 0u32
+    }
+    let id = match parse_u64_span(bytes, 0usize, comma) {
+        Ok(v) => v,
+        Err(_) => { return 0u32 }
+    }
+    let cents = match parse_i64_span(bytes, comma + 1usize, n) {
+        Ok(v) => v,
+        Err(_) => { return 0u32 }
+    }
+    out_id[0usize] = id
+    out_cents[0usize] = cents
+    1u32
+}
+
+/// W5 row decision policy:
+///   1 = insert (`out_next_total[0] = total + cents`)
+///   2 = unchanged (existing order has identical cents)
+///   3 = negative cents rejected
+///   4 = conflict (existing order has different cents)
+///   5 = total overflow (HTTP 422)
+@export("z05_decide_row")
+@no_alloc
+pub fn z05_decide_row(
+    cents: i64,
+    present: u32,
+    existing_cents: i64,
+    total: i64,
+    mut out_next_total: [i64],
+) -> u32 {
+    if out_next_total.len() == 0usize {
+        return 5u32
+    }
+    out_next_total[0usize] = total
+    if cents < 0i64 {
+        return 3u32
+    }
+    if present != 0u32 {
+        if existing_cents == cents {
+            return 2u32
+        }
+        return 4u32
+    }
+    if total > 9223372036854775807i64 - cents {
+        return 5u32
+    }
+    out_next_total[0usize] = total + cents
+    1u32
+}
+
+test "policy version v1" {
+    assert z05_policy_version() == 1u32
+}
+
+test "req_id validation" {
+    assert z05_is_valid_req_id("example_01-ok".as_bytes()) == 1u32
+    assert z05_is_valid_req_id("".as_bytes()) == 0u32
+    assert z05_is_valid_req_id("bad/id".as_bytes()) == 0u32
+    assert z05_is_valid_req_id("bad id".as_bytes()) == 0u32
+}
+
+test "csv line parsing and boundaries" {
+    let mut id = [0u64; 1]
+    let mut c = [0i64; 1]
+    assert z05_parse_csv_line("0070,500\r".as_bytes(), mut id, mut c) == 1u32
+    assert id[0usize] == 70u64 && c[0usize] == 500i64
+    assert z05_parse_csv_line("73,-50".as_bytes(), mut id, mut c) == 1u32
+    assert id[0usize] == 73u64 && c[0usize] == -50i64
+    assert z05_parse_csv_line("18446744073709551615,-9223372036854775808".as_bytes(), mut id, mut c) == 1u32
+    assert id[0usize] == 18446744073709551615u64 && c[0usize] == -9223372036854775807i64 - 1i64
+    assert z05_parse_csv_line("18446744073709551616,1".as_bytes(), mut id, mut c) == 0u32
+    assert z05_parse_csv_line("1,2,3".as_bytes(), mut id, mut c) == 0u32
+    assert z05_parse_csv_line("1,+5".as_bytes(), mut id, mut c) == 0u32
+    assert z05_parse_csv_line("1,-0".as_bytes(), mut id, mut c) == 1u32
+    assert c[0usize] == 0i64
+}
+
+test "decide row and overflow" {
+    let mut nxt = [0i64; 1]
+    assert z05_decide_row(500i64, 0u32, 0i64, 100i64, mut nxt) == 1u32
+    assert nxt[0usize] == 600i64
+    assert z05_decide_row(500i64, 1u32, 500i64, 600i64, mut nxt) == 2u32
+    assert z05_decide_row(-1i64, 0u32, 0i64, 600i64, mut nxt) == 3u32
+    assert z05_decide_row(501i64, 1u32, 500i64, 600i64, mut nxt) == 4u32
+    assert z05_decide_row(10i64, 0u32, 0i64, 9223372036854775805i64, mut nxt) == 5u32
+    assert nxt[0usize] == 9223372036854775805i64
+}
