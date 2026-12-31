@@ -1,4 +1,4 @@
-# Slime v0.1.0 Stabilization Dashboard — Candidate 13 verification
+# Slime v0.1.0 Stabilization Dashboard — Candidate 14 verification
 
 > **Hard merge freeze active on `v0.1.0/integration` at Candidate #6 `6788a5b27a52cc5809d277e7c8baacfcb5461771`.**
 > Candidate #6 fast-forwarded `ed61c669 -> 6788a5b2` with **10 `--no-ff` merges (`#303–#312`) — zero conflicts, zero glue needed, zero C lines changed** (**`126` total stabilization PRs** across Cand #2 `26` + Cand #3 `46` + Cand #4 `27` + Cand #5 `17` + Cand #6 `10`!). Do **not** merge to `v0.1.0/integration`, push to `v0.1.0/integration`, or cancel any Candidate #6 run until the coordinator lifts the freeze.
@@ -12,7 +12,7 @@
 | Frozen candidate SHA (`origin/v0.1.0/integration`) | `6788a5b27a52cc5809d277e7c8baacfcb5461771` (**Candidate #6**: 10 PRs `#303–#312`, 0 glue, atop Cand #5 `ed61c669`) |
 | Ledger tip (`origin/v0.1.0/ledger`) | `25ee7605f7ac` (unchanged pending a green revision and evidence review) |
 | Dashboard branch | `v0.1.0/stabilization-dashboard` (draft [PR #190](https://github.com/robzilla1738/slime/pull/190); worktree `slime-v100-stab-dash`; **not merged during freeze**) |
-| Audit timestamp | `2026-12-31T17:20Z` (`2026-12-31T11:20-06:00`) |
+| Audit timestamp | `2026-12-31T17:46Z` (`2026-12-31T11:46-06:00`) |
 | Candidate #6 verified invariants | `CORE=4,151 / 8,000`, `FULL=46,397 / 46,397`, `703` bound exports (`gen_slime_binding` fresh), `unlisted_tests: []`, `REVIEWED_WORKFLOW=4d5aaefb53e0f5487010955ba8d97449ee578b3ac0e97286514c70dc0235e919`, `PROFRAW_LEAKS=0`, workspace `clippy --all-targets -- -D warnings` **0w/0e**, `spec_facts.py --check` **OK**, `amalgamate` **10 fresh**, `gen_trusted_wrappers` fresh, `check-snapshots` **PASS**, `conformance --validate-only` **0 error(s)**, `test_verdicts` **8/8**, `docs_codeblocks` **99/99**, `validate_editor` **PASS**, `node --test` **44/44**, `test_audit` **8/8**, `h09_split_guard` **3/3**, `h10_split_layout` **1/1**, **`p05_*` `91/91` (18 suites, `RUSTUP_AUTO_INSTALL=0`)** |
 | Safety / compute policy | Zero `boat.dev` calls (ban active), zero ungranted Mac Cargo builds, zero edits to `tools/ci_perf_baseline.json`, zero `SLIME_PERF_OVERRIDE`, zero `strip = "symbols"` / sidecars |
 
@@ -94,10 +94,17 @@ Integration remains frozen at `6788a5b2`. [Candidate 7](https://github.com/robzi
 - [Candidate 12](https://github.com/robzilla1738/slime/commit/9d9f13c78c0343b0dd1c409eeffdc1e24f88958f) combines 117 proposed repairs. The [hosted plan](https://github.com/robzilla1738/slime/actions/runs/53004492689) passed. [Full CI](https://github.com/robzilla1738/slime/actions/runs/53004485246) remains open. [Linux performance](https://github.com/robzilla1738/slime/actions/runs/53004488812) passed both the paired and frozen comparisons. Local checks passed all 29 tests in 15 suites, 54 tooling tests, five evidence collector tests, three PDB controls, all 705 runtime contracts, strict workspace Clippy and generated spec facts.
 - The [Candidate 12 measurements](https://github.com/robzilla1738/slime/pull/442) include ten successful ownership runs (median 4.4264105×, peak 4.522922×). Dispatch checked in 12.965 ms and Shop in 18.265 ms. The audit reproduced Shop cache growth to 113,208 bytes. The candidate used 56,927 bytes. The host changed from an EPYC 7763 to a 9V74 between Candidates 11 and 12. Compare paired timings within each host.
 - [Post-loop replay](https://github.com/robzilla1738/slime/pull/428) now restores a value modified after loop exit and charges it to the byte budget. [AST parsing](https://github.com/robzilla1738/slime/pull/431) preserved recovered nodes, diagnostics and spans for 2,630 files in both editions. [VM image scanning](https://github.com/robzilla1738/slime/pull/432) kept static bytes valid across cache reuse. Hosted timings remain decisive.
-- [Candidate 7 failure reconciliation](https://github.com/robzilla1738/slime/pull/438) matched 30 failed executions and two Windows process crashes in four job logs. The [Metal probe](https://github.com/robzilla1738/slime/pull/435) was added after Candidate 12. It distinguishes actual driver support from the reported Apple family. Hosted hardware replay remains open.
+- [Candidate 7 failure reconciliation](https://github.com/robzilla1738/slime/pull/452) matched 40 failed executions and two Windows process crashes in all five workspace logs, including ten failures on Apple Silicon. The [Metal probe](https://github.com/robzilla1738/slime/pull/435) was added after Candidate 12. It distinguishes actual driver support from the reported Apple family. Hosted hardware replay remains open.
 
-- [Candidate 13](https://github.com/robzilla1738/slime/commit/a076a1efc54cbc8beffeb595359ca6f4b95d16f1) combines 127 proposals. The [hosted plan](https://github.com/robzilla1738/slime/actions/runs/53007171074) passed. [Full CI](https://github.com/robzilla1738/slime/actions/runs/53007164314) and [Linux performance](https://github.com/robzilla1738/slime/actions/runs/53007167812) are pending. Local checks passed all 88 tests in 20 suites, 54 tooling tests, three PDB controls, five collector tests, strict workspace Clippy, the plan, generated spec facts and 705 runtime contracts.
+- [Candidate 13](https://github.com/robzilla1738/slime/commit/a076a1efc54cbc8beffeb595359ca6f4b95d16f1) combines 127 proposals. The [hosted plan](https://github.com/robzilla1738/slime/actions/runs/53007171074) passed. [Full CI](https://github.com/robzilla1738/slime/actions/runs/53007164314) is pending. [Linux performance](https://github.com/robzilla1738/slime/actions/runs/53007167812) passed the paired comparison but failed the frozen check limit on Xeon Platinum 8370C. Dispatch took 16.225 ms (+5.8%) and Shop took 22.81 ms (+8.6%). The ownership ratio peaked at 4.474645×. Local checks passed all 88 tests in 20 suites, 54 tooling tests, three PDB controls, five collector tests, strict workspace Clippy, the plan, generated spec facts and 705 runtime contracts.
 - Five live Metal tests passed at `a076a1ef` on an M5 Max (report SHA-256 `4699a252009bbe6e3df8303686620bfabd4cf43a888ab5951f4e3a818a5b4ac1`). This result covers physical Metal only. The [liveness change](https://github.com/robzilla1738/slime/pull/441) preserved the old solver's answers on 128 diamonds and an extended temporary. The [pinned checkpoint](https://github.com/robzilla1738/slime/pull/440) covers proven trip counts inside two replay windows. M02 still needs its full cost proof.
+
+- The [Candidate 9 Windows run](https://github.com/robzilla1738/slime/actions/runs/52990782436/job/164072578837) timed out after 2,632 passes, seven failed tests and two crashes. The 100,000-edit replay passed in 3,501.94 s. [Linux](https://github.com/robzilla1738/slime/actions/runs/52990782436/job/164072578786) timed out with 4,392 passes and three failed tests. These jobs predate [shared source indexing](https://github.com/robzilla1738/slime/pull/404). The [Windows trap fix](https://github.com/robzilla1738/slime/pull/453) still needs hosted confirmation.
+- [R13 recovery](https://github.com/robzilla1738/slime/pull/445) fixes the diagnostic count mismatch at edit 68,325 on Candidate 13. The same seed and complete 2,632-file corpus passed all 100,000 edits in 125.68 s on the local release build at `e8083a1c`. Both the debug build and hosted replay remain required.
+
+- [Candidate 14](https://github.com/robzilla1738/slime/commit/cb9873aea6c90ad4df6caf8625637e6858e5e5f0) combines 138 proposals. The [hosted plan](https://github.com/robzilla1738/slime/actions/runs/53010909559) passed. [Full CI](https://github.com/robzilla1738/slime/actions/runs/53010901050) and [Linux performance](https://github.com/robzilla1738/slime/actions/runs/53010905431) remain open.
+- Local verification passed 55 Rust tests in 25 suites, 55 Node tests, 34 Python tooling tests, three PDB tests, five collector tests, strict workspace Clippy, the plan, generated spec facts and all 705 runtime contracts. Five live Metal tests passed on the M5 Max (report SHA-256 `965ce8434e3afa74235420a32d2e77a26ae4e664f99cb372c0911e55d1a48fa0`). Independent COFF disassembly confirmed both archive orders with the default handler and with the strong host handler. Native Windows proof is still required.
+- [Watcher replacement](https://github.com/robzilla1738/slime/pull/451) and [task composition scheduling](https://github.com/robzilla1738/slime/pull/446) need hosted replay. [B04 tiered allocations](https://github.com/robzilla1738/slime/pull/450) and [VM writes](https://github.com/robzilla1738/slime/pull/455) are outside this candidate pending stronger performance proof.
 
 - Promotion requires green checks on the combined revision, performance and size evidence, and individual independent acceptance. Keep the 10,000,000-byte kit limit and the existing runtime ceiling.
 
@@ -240,6 +247,39 @@ python3 -B docs/v0.1.0/evidence/orders/G06/metal_report.py > target/c11-metal-pr
 shasum -a 256 target/c11-metal-proof.json
 gh run view 53002660939
 gh run view 53002657418
+```
+
+### Candidate 14 reproduction
+
+Use `cb9873ae` and the toolchain setup below. The live Metal report requires a physical device. Put LLVM 23 and LLD 23 on the executable search path.
+
+```sh
+git diff --check 6788a5b2..HEAD
+python3 -B crates/slime-cli/tests/test_t07_codeview_records.py -v
+python3 -B -m unittest discover -s docs/v0.1.0/evidence/orders/G06/tests
+python3 -B -m unittest discover -s tools/tests -p 'test_*.py'
+python3 -B docs/v0.1.0/swarm.py verify --against 6788a5b2
+python3 -B tools/spec_facts.py --check
+python3 -B runtime/contracts/check_contracts.py
+node --test --test-reporter=tap tools/tests/*.test.mjs
+cargo clippy --locked --offline --keep-going --workspace --all-targets -- -D warnings
+mkdir -p target
+python3 -B docs/v0.1.0/evidence/orders/G06/metal_report.py >target/c14-final-metal.json
+shasum -a 256 target/c14-final-metal.json
+cargo test --locked --offline --no-fail-fast \
+  -p slime-check --test c7_review_sig_cache --test r18_signature_sharing \
+  -p slime-hir --test r18_binding_ast --test c7_review_std_sources \
+  -p slime-pkg --test c7_review_glob_alias \
+  -p slime-db --test r13_split_method --test c7_recovery_tail \
+  -p slime-syntax --test c7_review_early_eof --test r13_recovery_end --test c7_recovery_fences --test c7_review_boundary_edits --test incremental \
+  -p slime-vm --test c7_review_owner_read --test c7_vm_place_read \
+  -p slime-lower --test c7_review_active_header --test m02_checkpoint_latch --test m02_fifty_backend_parity --test m02_literal_abs --test c7_review_const_scale \
+  -p slime-cli --test c7_review_vnode_replace --test coff_trap_link --test native_handles --test c7_coff_repro \
+  -p slime-llvm --test c7_cross_export_abi -- --test-threads=1
+python3 -B crates/slime-cli/tests/c7_review_coff_trap.py target/debug/slime
+gh run view 53010901050
+gh run view 53010905431
+gh run view 53010909559
 ```
 
 ### Candidate 13 reproduction
