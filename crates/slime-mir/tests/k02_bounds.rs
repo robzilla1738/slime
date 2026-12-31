@@ -841,3 +841,171 @@ fn transitive_no_alloc_mutual_recursion_dowhile_and_nested_asm_loops() {
     let err = analyze_machine_wcet(ind_m4, "step", &m4, &BTreeMap::new()).expect_err("indirect bx");
     assert_eq!(err.code, "E_BOUND_INDIRECT_CALL");
 }
+
+#[test]
+fn spruce_review_round2_soundness_regressions() {
+    let m4 = ChipModel::cortex_m4_25mhz();
+
+    // 1. Single-block `cmp` before `inc` is pre-tested (10 back-edges, NOT 9!).
+    let mut cm = Module::new("cmp_before_inc");
+    let mut cf = Function::new("cmp_before_inc", Type::U32, SP);
+    let i = cf.add_local("i", Type::U32, true, SP);
+    let c = cf.add_local("c", Type::Bool, false, SP);
+    let e = cf.add_block();
+    let blk = cf.add_block();
+    let exit = cf.add_block();
+    cf.entry_block = e;
+    cf.block_mut(e).push(Statement::Assign { place: Place::local(i), rvalue: Rvalue::Use(c_u32(0)), span: SP });
+    cf.block_mut(e).set_term(Terminator::Goto(blk));
+    cf.block_mut(blk).push(Statement::Assign {
+        place: Place::local(c),
+        rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: copy_l(i), rhs: c_u32(10) },
+        span: SP,
+    });
+    cf.block_mut(blk).push(Statement::Assign {
+        place: Place::local(i),
+        rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: copy_l(i), rhs: c_u32(1) },
+        span: SP,
+    });
+    cf.block_mut(blk).set_term(Terminator::Branch { cond: copy_l(c), then_block: blk, else_block: exit, span: SP });
+    cf.block_mut(exit).set_term(Terminator::Return { value: copy_l(i), span: SP });
+    let cfid = cm.add_function(cf);
+    let crep = analyze_function(&cm, cfid, &BoundConfig::for_chip(m4)).expect("cmp before inc");
+    assert_eq!(crep.loops[0].max_back_edges, 10);
+    let (out, measured) = eval_steps(&cm, cfid, &[]);
+    assert_eq!(out, 11);
+    assert!(crep.steps >= measured, "static {} < measured {}", crep.steps, measured);
+
+    // 2. Triangular nested loop where outer IV increments BEFORE entering inner loop must NOT
+    //    apply the `0..n-1` triangular tightening (fails closed as unbounded instead of `6 < 10`).
+    let mut tm = Module::new("tri_inc_before_inner");
+    let mut tf = Function::new("tri_inc_before_inner", Type::U32, SP);
+    let oi = tf.add_local("i", Type::U32, true, SP);
+    let oj = tf.add_local("j", Type::U32, true, SP);
+    let oc = tf.add_local("ci", Type::Bool, false, SP);
+    let ic = tf.add_local("cj", Type::Bool, false, SP);
+    let te = tf.add_block();
+    let o_hdr = tf.add_block();
+    let o_body = tf.add_block();
+    let i_hdr = tf.add_block();
+    let i_body = tf.add_block();
+    let texit = tf.add_block();
+    tf.entry_block = te;
+    tf.block_mut(te).push(Statement::Assign { place: Place::local(oi), rvalue: Rvalue::Use(c_u32(0)), span: SP });
+    tf.block_mut(te).set_term(Terminator::Goto(o_hdr));
+    tf.block_mut(o_hdr).push(Statement::Assign {
+        place: Place::local(oc),
+        rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: copy_l(oi), rhs: c_u32(4) },
+        span: SP,
+    });
+    tf.block_mut(o_hdr).set_term(Terminator::Branch { cond: copy_l(oc), then_block: o_body, else_block: texit, span: SP });
+    tf.block_mut(o_body).push(Statement::Assign {
+        place: Place::local(oi),
+        rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: copy_l(oi), rhs: c_u32(1) },
+        span: SP,
+    });
+    tf.block_mut(o_body).push(Statement::Assign { place: Place::local(oj), rvalue: Rvalue::Use(c_u32(0)), span: SP });
+    tf.block_mut(o_body).set_term(Terminator::Goto(i_hdr));
+    tf.block_mut(i_hdr).push(Statement::Assign {
+        place: Place::local(ic),
+        rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: copy_l(oj), rhs: copy_l(oi) },
+        span: SP,
+    });
+    tf.block_mut(i_hdr).set_term(Terminator::Branch { cond: copy_l(ic), then_block: i_body, else_block: o_hdr, span: SP });
+    tf.block_mut(i_body).push(Statement::Assign {
+        place: Place::local(oj),
+        rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: copy_l(oj), rhs: c_u32(1) },
+        span: SP,
+    });
+    tf.block_mut(i_body).set_term(Terminator::Goto(i_hdr));
+    tf.block_mut(texit).set_term(Terminator::Return { value: copy_l(oi), span: SP });
+    let tfid = tm.add_function(tf);
+    let trep = analyze_function(&tm, tfid, &BoundConfig::for_chip(m4))
+        .expect("inc-before-inner computes conservative non-triangular bound");
+    let t_inner = trep.loops.iter().find(|l| l.header == i_hdr).expect("inner loop");
+    assert_eq!(t_inner.triangular_total_back_edges, None);
+    assert!(t_inner.max_back_edges >= 4, "{t_inner:?}");
+    let (tout, tmeas) = eval_steps(&tm, tfid, &[]);
+    assert_eq!(tout, 4);
+    assert!(trep.steps >= tmeas, "static {} < measured {}", trep.steps, tmeas);
+
+    // 2b. Triangular nested loop with post-tested outer loop must NOT apply `n*(n-1)/2`.
+    let mut pm = Module::new("tri_post_outer");
+    let mut pf = Function::new("tri_post_outer", Type::U32, SP);
+    let pi = pf.add_local("i", Type::U32, true, SP);
+    let pj = pf.add_local("j", Type::U32, true, SP);
+    let pci = pf.add_local("ci", Type::Bool, false, SP);
+    let pcj = pf.add_local("cj", Type::Bool, false, SP);
+    let pe = pf.add_block();
+    let po_hdr = pf.add_block();
+    let pi_hdr = pf.add_block();
+    let pi_body = pf.add_block();
+    let po_latch = pf.add_block();
+    let pexit = pf.add_block();
+    pf.entry_block = pe;
+    pf.block_mut(pe).push(Statement::Assign { place: Place::local(pi), rvalue: Rvalue::Use(c_u32(0)), span: SP });
+    pf.block_mut(pe).set_term(Terminator::Goto(po_hdr));
+    pf.block_mut(po_hdr).push(Statement::Assign { place: Place::local(pj), rvalue: Rvalue::Use(c_u32(0)), span: SP });
+    pf.block_mut(po_hdr).set_term(Terminator::Goto(pi_hdr));
+    pf.block_mut(pi_hdr).push(Statement::Assign {
+        place: Place::local(pcj),
+        rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: copy_l(pj), rhs: copy_l(pi) },
+        span: SP,
+    });
+    pf.block_mut(pi_hdr).set_term(Terminator::Branch { cond: copy_l(pcj), then_block: pi_body, else_block: po_latch, span: SP });
+    pf.block_mut(pi_body).push(Statement::Assign {
+        place: Place::local(pj),
+        rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: copy_l(pj), rhs: c_u32(1) },
+        span: SP,
+    });
+    pf.block_mut(pi_body).set_term(Terminator::Goto(pi_hdr));
+    pf.block_mut(po_latch).push(Statement::Assign {
+        place: Place::local(pi),
+        rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: copy_l(pi), rhs: c_u32(1) },
+        span: SP,
+    });
+    pf.block_mut(po_latch).push(Statement::Assign {
+        place: Place::local(pci),
+        rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: copy_l(pi), rhs: c_u32(4) },
+        span: SP,
+    });
+    pf.block_mut(po_latch).set_term(Terminator::Branch { cond: copy_l(pci), then_block: po_hdr, else_block: pexit, span: SP });
+    pf.block_mut(pexit).set_term(Terminator::Return { value: copy_l(pi), span: SP });
+    let pfid = pm.add_function(pf);
+    match analyze_function(&pm, pfid, &BoundConfig::for_chip(m4)) {
+        Err(perrs) => assert!(perrs.iter().any(|d| d.code == "E_BOUND_UNBOUNDED_LOOP"), "{perrs:?}"),
+        Ok(prep) => {
+            let p_inner = prep.loops.iter().find(|l| l.header == pi_hdr).expect("inner loop");
+            assert_eq!(p_inner.triangular_total_back_edges, None);
+            let (_, pmeas) = eval_steps(&pm, pfid, &[]);
+            assert!(prep.steps >= pmeas, "static {} < measured {}", prep.steps, pmeas);
+        }
+    }
+
+    // 3. Thumb-2 indirect `pc` writes fail closed.
+    for asm in [
+        "00000100 <step>:\n     100: 4687         \tmov\tpc, r0\n",
+        "00000100 <step>:\n     100: f85d fb04    \tldr\tpc, [sp], #4\n",
+        "00000100 <step>:\n     100: 4487         \tadd\tpc, r0\n",
+        "00000100 <step>:\n     100: e8bd 8010    \tldmia\tsp!, {r4, pc}\n",
+    ] {
+        let err = analyze_machine_wcet(asm, "step", &m4, &BTreeMap::new())
+            .expect_err("must fail closed on pc write");
+        assert_eq!(err.code, "E_BOUND_INDIRECT_CALL", "{asm}");
+    }
+
+    // 4. `push {r4-r7, lr}` / `pop {r4-r7, pc}` expands register ranges (5 regs each => 6 + 8 = 14 cycles).
+    let range_m4 = "\
+00000100 <step>:
+     100: b5f0         \tpush\t{r4-r7, lr}
+     102: bdf0         \tpop\t{r4-r7, pc}
+";
+    let rrep = analyze_machine_wcet(range_m4, "step", &m4, &BTreeMap::new()).expect("reg range");
+    assert_eq!(rrep.instructions, 2);
+    assert_eq!(rrep.cycles, 14);
+
+    // Malformed register range fails closed.
+    let bad_range = "00000100 <step>:\n     100: b5f0         \tpush\t{r7-r4, lr}\n     102: 4770         \tbx\tlr\n";
+    let rerr = analyze_machine_wcet(bad_range, "step", &m4, &BTreeMap::new()).expect_err("bad range");
+    assert_eq!(rerr.code, "E_BOUND_UNKNOWN_INSN");
+}

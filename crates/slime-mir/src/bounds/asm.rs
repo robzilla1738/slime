@@ -163,15 +163,87 @@ fn strip_thumb_cond(mnem: &str) -> (&str, bool) {
     (base, false)
 }
 
-fn count_reg_list(operands: &str) -> u64 {
-    let Some(start) = operands.find('{') else { return 1 };
-    let Some(end) = operands.find('}') else { return 1 };
+fn thumb_reg_num(tok: &str) -> Option<u8> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "r0" => Some(0),
+        "r1" => Some(1),
+        "r2" => Some(2),
+        "r3" => Some(3),
+        "r4" => Some(4),
+        "r5" => Some(5),
+        "r6" => Some(6),
+        "r7" => Some(7),
+        "r8" => Some(8),
+        "r9" | "sb" => Some(9),
+        "r10" | "sl" => Some(10),
+        "r11" | "fp" => Some(11),
+        "r12" | "ip" => Some(12),
+        "r13" | "sp" => Some(13),
+        "r14" | "lr" => Some(14),
+        "r15" | "pc" => Some(15),
+        _ => None,
+    }
+}
+
+fn reg_list_regs(operands: &str) -> Option<Vec<u8>> {
+    let start = operands.find('{')?;
+    let end = operands[start + 1..].find('}')? + start + 1;
     let inside = &operands[start + 1..end];
-    inside.split(',').filter(|s| !s.trim().is_empty()).count() as u64
+    let mut regs = Vec::new();
+    for item in inside.split(',') {
+        let tok = item.trim();
+        if tok.is_empty() {
+            return None;
+        }
+        if let Some((lo_s, hi_s)) = tok.split_once('-') {
+            let lo = thumb_reg_num(lo_s)?;
+            let hi = thumb_reg_num(hi_s)?;
+            if lo > hi {
+                return None;
+            }
+            regs.extend(lo..=hi);
+        } else {
+            regs.push(thumb_reg_num(tok)?);
+        }
+    }
+    if regs.is_empty() {
+        None
+    } else {
+        Some(regs)
+    }
+}
+
+fn reg_list_contains_pc(operands: &str) -> bool {
+    reg_list_regs(operands).is_some_and(|regs| regs.contains(&15))
+}
+
+fn count_reg_list(insn: &MachineInsn) -> Result<u64, AsmDiag> {
+    let regs = reg_list_regs(&insn.operands).ok_or_else(|| {
+        Box::new(MirDiagnostic::error(
+            "E_BOUND_UNKNOWN_INSN",
+            format!(
+                "unparseable register list `{}` for `{}` at 0x{:x}",
+                insn.operands, insn.mnemonic, insn.addr
+            ),
+            Span::synthetic(),
+        ))
+    })?;
+    Ok(regs.len() as u64)
+}
+
+fn first_operand_is_pc(operands: &str) -> bool {
+    let first = operands
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('!');
+    first.eq_ignore_ascii_case("pc") || first.eq_ignore_ascii_case("r15")
 }
 
 fn thumb_branch_kind(insn: &MachineInsn) -> BranchKind {
     let raw = strip_width_suffix(&insn.mnemonic);
+    let (stem, is_cond) = strip_thumb_cond(raw);
     if raw == "b" {
         return parse_target_addr(&insn.operands).map_or(BranchKind::Indirect, BranchKind::Uncond);
     }
@@ -188,7 +260,6 @@ fn thumb_branch_kind(insn: &MachineInsn) -> BranchKind {
         }
         return BranchKind::Indirect;
     }
-    let (stem, is_cond) = strip_thumb_cond(raw);
     if is_cond && stem == "bx" {
         return if insn.operands.trim().eq_ignore_ascii_case("lr") {
             BranchKind::None
@@ -196,10 +267,25 @@ fn thumb_branch_kind(insn: &MachineInsn) -> BranchKind {
             BranchKind::Indirect
         };
     }
-    if raw == "pop" && insn.operands.contains("pc") {
-        return BranchKind::Return;
+    if raw == "pop" {
+        return match reg_list_regs(&insn.operands) {
+            Some(regs) if regs.contains(&15) => BranchKind::Return,
+            Some(_) => BranchKind::None,
+            None => BranchKind::Indirect,
+        };
     }
-    if raw == "bl" || raw == "blx" || raw == "tbb" || raw == "tbh" {
+    if stem.starts_with("ldm") {
+        return match reg_list_regs(&insn.operands) {
+            Some(regs) if regs.contains(&15) => BranchKind::Indirect,
+            Some(_) => BranchKind::None,
+            None => BranchKind::Indirect,
+        };
+    }
+    if raw == "bl" || raw == "blx" || raw == "tbb" || raw == "tbh" || stem.starts_with("rfe") {
+        return BranchKind::Indirect;
+    }
+    // Fail closed on any instruction writing `pc` directly (`mov pc, r0`, `ldr pc, ...`, `add pc, ...`, etc.).
+    if first_operand_is_pc(&insn.operands) {
         return BranchKind::Indirect;
     }
     BranchKind::None
@@ -266,10 +352,10 @@ fn thumb_insn_cycles(insn: &MachineInsn, branch_taken: bool) -> Result<u64, AsmD
         "udiv" | "sdiv" => 12,
         "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "str" | "strb" | "strh" => 2,
         "ldrd" | "strd" => 3,
-        "push" => 1 + count_reg_list(&insn.operands),
+        "push" => 1 + count_reg_list(insn)?,
         "pop" => {
-            let n = count_reg_list(&insn.operands);
-            if insn.operands.contains("pc") {
+            let n = count_reg_list(insn)?;
+            if reg_list_contains_pc(&insn.operands) {
                 1 + n + 2
             } else {
                 1 + n
@@ -498,7 +584,9 @@ fn solve_asm_dag(
             let is_last = idx + 1 == blk.insns.len();
             let taken = is_last
                 && match blk.branch_kind {
-                    BranchKind::Cond(_) => target.is_some_and(|t| t != u + 1),
+                    BranchKind::Cond(addr) => {
+                        target.is_some_and(|t| t != u + 1 || addr == blocks[t].start_addr)
+                    }
                     BranchKind::Uncond(_) | BranchKind::Return => true,
                     _ => false,
                 };

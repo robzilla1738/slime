@@ -92,3 +92,24 @@ Measured on the same machine (`CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, d
 - Automatic machine-code loop-bound extraction (matching compiler-unrolled/transformed loop counters back to MIR loop bounds without supplying header addresses) is left as follow-up; `analyze_machine_wcet` requires explicit header-address bounds for loops that remain in assembly and fails closed otherwise.
 - `crates/slime-mir/src/bounds/` is not yet wired to a `slime` CLI subcommand or `tools/freestanding/build.py` (outside K02's owned directory).
 - Scorecard rows A01 and A14: K02 contributes static sound worst-case bounds and fail-closed rejections; full workspace qualification, physical audio-interface runs, and hardware timing runs remain open.
+
+## Round 2 fixes (addressing independent review `#63`)
+
+1. **`crates/slime-mir/src/bounds/loops.rs` (single-block `cmp` before `inc`):** `extract_iv_step` now returns `(step, wraps, def_bi, def_stmt_idx)`, and `find_cmp_stmt_idx` locates the exit comparison inside `test_bi`. When `def_bi == test_bi`, `is_post_tested` is true only when `def_stmt_idx < cmp_stmt_idx` (so single-block `cmp` before `inc` keeps `max_back_edges = 10`, not `9`).
+2. **`crates/slime-mir/src/bounds/loops.rs` (triangular nested loop soundness):** added `is_post_tested` and `def_bi` to `InductionInfo` and gated triangular tightening on `!p_ind.is_post_tested` and `!can_reach_before_target(func, idx_of, p_lp, p_ind.def_bi, lp.header)`. When the outer IV increments before the inner loop header (or the outer loop is post-tested), triangular tightening is skipped so the analyzer computes a conservative upper bound (`max_back_edges = 4`, `triangular_total_back_edges = None`) or fails closed (`E_BOUND_UNBOUNDED_LOOP`).
+3. **`crates/slime-mir/src/bounds/asm.rs` (Thumb-2 indirect `pc` writes):** `thumb_branch_kind` now rejects `ldm*` with `pc` in the register list, `rfe*`, and any instruction whose first operand targets `pc`/`r15` (`mov pc, r0`, `ldr pc, [sp], #4`, `add pc, r0`, etc.) as `BranchKind::Indirect` (`E_BOUND_INDIRECT_CALL`).
+4. **`crates/slime-mir/src/bounds/asm.rs` (register list ranges & token check):** `reg_list_regs` expands `rA-rB` ranges (supporting `r0..=r15`, `sb`, `sl`, `fp`, `ip`, `sp`, `lr`, `pc`) and fails closed (`E_BOUND_UNKNOWN_INSN`) on malformed/inverted tokens; `push {r4-r7, lr}` / `pop {r4-r7, pc}` counts 5 registers each (`6 + 8 = 14` cycles). Replaced substring `"pc"` checks with exact token membership.
+5. **Non-blocking notes from `#63`:** `asm.rs` charges taken branch cycles on `target != u + 1` or when `BranchKind::Cond(addr)` explicitly targets `blocks[t].start_addr`; `analyze.rs` records `call_cleanup` drop functions only in `max_callee_stack` because MIR `call_cleanup` runs on unwinding/trap cleanup paths rather than normal return paths.
+
+### Round 2 verification
+
+```sh
+cargo test --locked --offline -p slime-mir --test k02_bounds --test k02_boards --test g11_proof_realtime --test l06_suspension_proof -- --test-threads=1
+cargo clippy --locked --offline -p slime-mir --all-targets -- -D warnings
+```
+
+- `k02_bounds`: 9/9 passed (`0.00s`, incl. `spruce_review_round2_soundness_regressions` covering all 4 fixes).
+- `k02_boards`: 40/40 passed (`0.01s`).
+- `g11_proof_realtime`: 5/5 passed (`0.00s`).
+- `l06_suspension_proof`: 4/4 passed (`0.00s`).
+- `cargo clippy --locked --offline -p slime-mir --all-targets -- -D warnings`: exit 0, 0 warnings.

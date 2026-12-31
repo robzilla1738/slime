@@ -285,6 +285,8 @@ struct InductionInfo {
     step: i128,
     wraps: bool,
     limit_is_exact: bool,
+    is_post_tested: bool,
+    def_bi: usize,
 }
 
 /// Convert a MIR integer constant operand to `i128`.
@@ -734,12 +736,12 @@ fn extract_loop_invariant_init(
 
 /// Find the unique constant delta `iv = iv +/- step` executed on every back-edge path.
 /// Returns `(step, is_wrapping, def_block_idx)` or `None` if `iv` is modified inconsistently or aliased.
-fn extract_iv_step(func: &Function, lp: &NaturalLoop, iv: LocalId) -> Option<(i128, bool, usize)> {
+fn extract_iv_step(func: &Function, lp: &NaturalLoop, iv: LocalId) -> Option<(i128, bool, usize, usize)> {
     // Reject if `iv` is mutably borrowed, swapped, or written by a call/effect inside the loop.
-    let mut defs: Vec<(usize, &Rvalue)> = Vec::new();
+    let mut defs: Vec<(usize, usize, &Rvalue)> = Vec::new();
     for &bi in &lp.blocks {
         let bb = &func.blocks[bi];
-        for stmt in &bb.stmts {
+        for (si, stmt) in bb.stmts.iter().enumerate() {
             match stmt {
                 Statement::Assign { place, rvalue, .. } => {
                     if let Rvalue::Borrow { mutable: true, place: src } = rvalue {
@@ -751,7 +753,7 @@ fn extract_iv_step(func: &Function, lp: &NaturalLoop, iv: LocalId) -> Option<(i1
                         if !place.projections.is_empty() {
                             return None;
                         }
-                        defs.push((bi, rvalue));
+                        defs.push((bi, si, rvalue));
                     }
                 }
                 Statement::Swap { a, b, .. } if a.local == iv || b.local == iv => return None,
@@ -779,7 +781,7 @@ fn extract_iv_step(func: &Function, lp: &NaturalLoop, iv: LocalId) -> Option<(i1
     if defs.len() != 1 {
         return None;
     }
-    let (def_bi, rvalue) = defs[0];
+    let (def_bi, def_stmt_idx, rvalue) = defs[0];
     // Every back-edge tail must be reachable only through `def_bi` — require `def_bi`
     // to be strictly inside the loop on a single-update linear chain (dominates every latch).
     let mut cur_rvalue = rvalue;
@@ -823,13 +825,56 @@ fn extract_iv_step(func: &Function, lp: &NaturalLoop, iv: LocalId) -> Option<(i1
                 if !lp.back_edges.iter().all(|&(tail, _)| block_always_passed(func, lp, def_bi, tail)) {
                     return None;
                 }
-                return Some((step, wraps, def_bi));
+                return Some((step, wraps, def_bi, def_stmt_idx));
             }
             _ => return None,
         }
         cur_bi = def_bi;
     }
     None
+}
+
+fn can_reach_before_target(
+    func: &Function,
+    idx_of: &BTreeMap<BlockId, usize>,
+    outer: &NaturalLoop,
+    needle: usize,
+    stop: usize,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![outer.header];
+    while let Some(u) = stack.pop() {
+        if u == stop || !visited.insert(u) {
+            continue;
+        }
+        if u == needle {
+            return true;
+        }
+        for succ in func.blocks[u].terminator.successors() {
+            if let Some(&si) = idx_of.get(&succ) {
+                if outer.blocks.contains(&si) && si != outer.header {
+                    stack.push(si);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn find_cmp_stmt_idx(bb: &crate::ir::BasicBlock, cond_local: LocalId) -> Option<usize> {
+    bb.stmts.iter().rposition(|stmt| {
+        matches!(
+            stmt,
+            Statement::Assign {
+                place,
+                rvalue: Rvalue::BinaryOp {
+                    op: BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne,
+                    ..
+                },
+                ..
+            } if place.local == cond_local && place.projections.is_empty()
+        )
+    })
 }
 
 fn block_always_passed(func: &Function, lp: &NaturalLoop, target: usize, tail: usize) -> bool {
@@ -1064,7 +1109,7 @@ pub fn resolve_mir_loop_bounds(
                                         _ => continue,
                                     }
                                 };
-                                found = Some((cand, stay_op, lhs.clone(), rhs.clone()));
+                                found = Some((cand, find_cmp_stmt_idx(&func.blocks[cand], cond_local), stay_op, lhs.clone(), rhs.clone()));
                                 break;
                             }
                         }
@@ -1076,7 +1121,7 @@ pub fn resolve_mir_loop_bounds(
 
         let mut inferred: Option<(u64, Option<u64>, bool, Option<InductionInfo>)> = None;
 
-        if let Some((test_bi, stay_op, lhs, rhs)) = exit_branch {
+        if let Some((test_bi, cmp_stmt_idx, stay_op, lhs, rhs)) = exit_branch {
             let iv_limit = if let Some(l) = plain_local(&lhs) {
                 Some((l, stay_op, rhs.clone()))
             } else if let Some(r) = plain_local(&rhs) {
@@ -1109,7 +1154,7 @@ pub fn resolve_mir_loop_bounds(
             }
 
             for (iv, op, lim_op) in candidates {
-                let Some((step, wraps, def_bi)) = extract_iv_step(func, lp, iv) else {
+                let Some((step, wraps, def_bi, def_stmt_idx)) = extract_iv_step(func, lp, iv) else {
                     continue;
                 };
                 let Some(init) = extract_loop_invariant_init(func, idx_of, forest, lp, &pre_envs, iv, param_bounds) else {
@@ -1117,11 +1162,18 @@ pub fn resolve_mir_loop_bounds(
                 };
                 let iv_bounds = func.locals.get(iv.index()).and_then(|l| IntRange::for_mir_type(&l.ty));
                 // Check triangular inner loop against enclosing induction variable first.
+                // Only valid when the outer loop is pre-tested and its IV is NOT modified
+                // on any path from the outer header to the inner header.
                 let mut triangular_total = None;
                 let mut limit_range = eval_op_range(&lim_op, &pre_envs[lp.header]);
                 if let (Some(parent_idx), Some(lim_local)) = (lp.parent, plain_local(&lim_op)) {
                     if let (Some(p_ind), Some(p_res)) = (inductions[parent_idx], &resolved[parent_idx]) {
+                        let p_lp = &forest.loops[parent_idx];
+                        let outer_unmodified =
+                            !can_reach_before_target(func, idx_of, p_lp, p_ind.def_bi, lp.header);
                         if lim_local == p_ind.iv
+                            && !p_ind.is_post_tested
+                            && outer_unmodified
                             && p_ind.step == 1
                             && !p_ind.wraps
                             && p_ind.init.exact_value() == Some(0)
@@ -1158,7 +1210,13 @@ pub fn resolve_mir_loop_bounds(
                 let Some((raw_iters, exact_cmp)) = compute_back_edges(op, init, lim_range, step, wraps, iv_bounds) else {
                     continue;
                 };
-                let is_post_tested = test_bi != lp.header || def_bi == test_bi;
+                // When `def_bi == test_bi`, the loop is post-tested only if `iv` is updated
+                // strictly before the exit comparison statement.
+                let is_post_tested = if def_bi == test_bi {
+                    cmp_stmt_idx.is_some_and(|cmp_si| def_stmt_idx < cmp_si)
+                } else {
+                    test_bi != lp.header && block_always_passed(func, lp, def_bi, test_bi)
+                };
                 // A post-tested (do-while) loop takes at most `iters - 1` back-edges (0 if iters <= 1).
                 let max_back = if is_post_tested { raw_iters.saturating_sub(1) } else { raw_iters };
                 let no_early_exit = !loop_has_early_exit(func, lp, test_bi, idx_of);
@@ -1168,6 +1226,8 @@ pub fn resolve_mir_loop_bounds(
                     step,
                     wraps,
                     limit_is_exact: lim_range.exact_value().is_some(),
+                    is_post_tested,
+                    def_bi,
                 };
                 inferred = Some((max_back, triangular_total, exact_cmp && no_early_exit && info.limit_is_exact, Some(info)));
                 break;
