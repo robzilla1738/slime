@@ -1,0 +1,82 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const runner = path.join(root, "tools", "run_cargo_tests_parallel.py");
+const pythonBin = process.platform === "win32" ? "python" : "python3";
+
+function writeScript(dir, name, code) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, code, { mode: 0o755 });
+  return file;
+}
+
+test("parallel Cargo test runner partitions disjointly, preserves libtest output, and propagates failures", () => {
+  if (process.platform === "win32") return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slime-par-runner-"));
+  try {
+    const names = [
+      "editor_identity",
+      "slime_wasm",
+      "s06_powercut_million",
+      "ticket04_differential_fuzz",
+      "alpha_test",
+      "beta_test",
+      "gamma_test",
+    ];
+    const items = names.map((name) => {
+      const exe = writeScript(
+        dir,
+        `${name}.sh`,
+        `#!/bin/sh\necho "running 1 test"\necho "test ${name}_ok ... ok"\necho "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"\n`,
+      );
+      return { name, executable: exe, src_path: `${name}.rs`, manifest_path: path.join(dir, "Cargo.toml"), cwd: dir };
+    });
+    const manifest = path.join(dir, "bins.json");
+    fs.writeFileSync(manifest, JSON.stringify(items));
+
+    const seen = new Set();
+    for (const shard of ["1/2", "2/2"]) {
+      const res = spawnSync(pythonBin, ["-B", runner, "--manifest-json", manifest, "--shard", shard, "--jobs", "2"], {
+        encoding: "utf8",
+      });
+      assert.equal(res.status, 0, res.stderr);
+      for (const m of res.stdout.matchAll(/^test (\S+)_ok \.\.\. ok$/gm)) {
+        assert.ok(!seen.has(m[1]), `duplicate test across shards: ${m[1]}`);
+        seen.add(m[1]);
+      }
+      assert.ok(res.stdout.includes("slime_wasm_ok") !== res.stdout.includes("editor_identity_ok"));
+    }
+    assert.equal(seen.size, names.length, `expected all ${names.length} tests, got ${seen.size}`);
+
+    const bad = writeScript(
+      dir,
+      "bad.sh",
+      `#!/bin/sh\necho "running 1 test"\necho "test bad_one ... FAILED"\necho "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"\nexit 101\n`,
+    );
+    const badManifest = path.join(dir, "bad.json");
+    fs.writeFileSync(badManifest, JSON.stringify([...items.slice(0, 2), { ...items[0], name: "bad", executable: bad }]));
+    const badRes = spawnSync(pythonBin, ["-B", runner, "--manifest-json", badManifest, "--jobs", "2"], {
+      encoding: "utf8",
+    });
+    assert.equal(badRes.status, 1);
+    assert.match(badRes.stdout, /test bad_one \.\.\. FAILED/);
+    assert.match(badRes.stdout, /test editor_identity_ok \.\.\. ok/);
+    assert.match(badRes.stdout, /test slime_wasm_ok \.\.\. ok/);
+
+    // Verify unknown cargo flags like `--locked --workspace` pass through without `--`.
+    const passRes = spawnSync(
+      pythonBin,
+      ["-B", runner, "--shard", "1/2", "--manifest-json", manifest, "--jobs", "2", "--locked", "-p", "slime-syntax"],
+      { encoding: "utf8" },
+    );
+    assert.equal(passRes.status, 0, passRes.stderr);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
