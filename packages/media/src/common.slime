@@ -345,6 +345,58 @@ pub fn crc32_table_update(tbl: [u32; 256], crc_in: u32, data: [u8]) -> u32 {
     c ^ 0xffffffffu32
 }
 
+/// Four 256-entry reflected IEEE CRC-32 tables for slice-by-4 hashing.
+pub struct Crc32Tables {
+    t0: [u32; 256],
+    t1: [u32; 256],
+    t2: [u32; 256],
+    t3: [u32; 256],
+}
+
+/// Builds slice-by-4 reflected IEEE CRC-32 tables (polynomial `0xEDB88320`).
+pub fn make_crc32_tables() -> Crc32Tables {
+    let t0 = make_crc32_table()
+    let mut t1: [u32; 256] = [0u32; 256]
+    let mut t2: [u32; 256] = [0u32; 256]
+    let mut t3: [u32; 256] = [0u32; 256]
+    let mut i = 0usize
+    while i < 256usize {
+        let c1 = t0[(t0[i] & 0xffu32).to_usize()] ^ (t0[i] >> 8u32)
+        let c2 = t0[(c1 & 0xffu32).to_usize()] ^ (c1 >> 8u32)
+        let c3 = t0[(c2 & 0xffu32).to_usize()] ^ (c2 >> 8u32)
+        t1[i] = c1
+        t2[i] = c2
+        t3[i] = c3
+        i += 1usize
+    }
+    Crc32Tables { t0: t0, t1: t1, t2: t2, t3: t3 }
+}
+
+/// Slice-by-4 IEEE CRC-32 update (`start = 0u32`).
+pub fn crc32_fast_update(tbl: Crc32Tables, crc_in: u32, data: [u8]) -> u32 {
+    let mut c = crc_in ^ 0xffffffffu32
+    let mut i = 0usize
+    let n = data.len()
+    while i + 4usize <= n {
+        let w = data[i].to_u32() |
+            (data[i + 1usize].to_u32() << 8u32) |
+            (data[i + 2usize].to_u32() << 16u32) |
+            (data[i + 3usize].to_u32() << 24u32)
+        c = c ^ w
+        c = tbl.t3[(c & 0xffu32).to_usize()] ^
+            tbl.t2[((c >> 8u32) & 0xffu32).to_usize()] ^
+            tbl.t1[((c >> 16u32) & 0xffu32).to_usize()] ^
+            tbl.t0[((c >> 24u32) & 0xffu32).to_usize()]
+        i += 4usize
+    }
+    while i < n {
+        let idx = ((c ^ data[i].to_u32()) & 0xffu32).to_usize()
+        c = tbl.t0[idx] ^ (c >> 8u32)
+        i += 1usize
+    }
+    c ^ 0xffffffffu32
+}
+
 pub fn crc32_fast(data: [u8]) -> u32 {
     let tbl = make_crc32_table()
     crc32_table_update(tbl, 0u32, data)
@@ -435,6 +487,13 @@ pub fn adler32_fast(data: [u8]) -> u32 {
             chunk = 5552usize
         }
         let end = i + chunk
+        while i + 4usize <= end {
+            s1 += data[i].to_u32(); s2 += s1
+            s1 += data[i + 1usize].to_u32(); s2 += s1
+            s1 += data[i + 2usize].to_u32(); s2 += s1
+            s1 += data[i + 3usize].to_u32(); s2 += s1
+            i += 4usize
+        }
         while i < end {
             s1 += data[i].to_u32()
             s2 += s1
