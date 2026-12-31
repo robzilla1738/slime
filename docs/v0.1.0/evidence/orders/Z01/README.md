@@ -355,3 +355,14 @@ Consistent with `E09`'s fallback finding and `AGENTS.md`'s no-nerfs rule, Z01 ke
 - **3-kernel parity (`wrap_mix`, `fib_iter`, `collatz`):** not re-run in Wave 4 because `try_emit_guarded_branchless_while` and all compiler/runtime codegen paths are untouched.
 - **Note on `E2B_EXIT=1`:** same post-python runner quirk seen in Wave 3 after `TEST_RC=0`, passing `anomalies=[]`, and writing/pulling all 3 JSON outputs cleanly; sandbox auto-killed.
 - **Remaining honest gaps (Z01 stays provisional until met!):** `SLIME-26` (`71.21%`) and `OPEN-100` (`68.37%`) remain below `>= 90%` strict non-`unsafe` M-clean; whole-package `slime check` remains `0/26` and `0/100` (`E0202`/`E0203` external deps, `E0211` std/core traits, remaining `E0212` cycles such as `borrow -> borrow.checks -> borrow`, `E0321`/`E0324`/`E0316`, and `OPEN-100`'s `15` unique `E01xx`). Windows and Linux ARM64 remain unrun.
+
+## Wave 5 (Merged) & Wave 1J Fix Addendum
+
+- **Merged Wave 5 on `v0.1.0/integration` (prior to Wave 1J):** commits `7a58d3d7` (module re-export/cycle/`#[path]` fixes and sound inference), `02a59c55` (transitive fail-closed `copy_types` and private `pub(self)`), and blind review tests `ccaac220` (`crates/slime-migrate/tests/z01_closure5_regressions.rs` + `z01_review_cedar_wave5_adversarial.rs`). *(Note: Wave 5 summary JSONs were not committed in those PRs; no unmeasured corpus percentages are fabricated here.)*
+- **Wave 1J (`v0.1.0/feat/w1j-z01-z02-z03`, base `9d753c4b`):**
+  - Fixed `crates/slime-migrate/src/verify.rs` `count_json_diagnostics`: clean package JSON objects such as `{"ok":true,"package":"demo","packages":1}` (with neither `"severity"` nor `"code"` and no `"error":`) now return `0` instead of `1`, while error-severity arrays, `"code"` diagnostics, and contradictory/failure JSON objects still count strictly.
+  - Added unit test `verify::tests::count_json_diagnostics_handles_clean_pkg_objects_and_errors`.
+- **Verified (exit 0, macOS `arm64`, `SLIME_BIN` release binary):**
+  - `cargo test --locked --offline -p slime-migrate --no-fail-fast`: **98 / 98 passed** (1 unit test + `z01_closure2_regressions` 5/5 + `z01_closure2_rev_adversarial` 6/6 + `z01_closure3_regressions` 9/9 + `z01_closure4_regressions` 4/4 + `z01_closure5_regressions` 6/6 + `z01_closure_regressions` 5/5 + `z01_closure_rev_adversarial` 5/5 + `z01_differential_parity` 3/3 + `z01_review_adversarial` 16/16 + `z01_review_cedar_wave5_adversarial` 4/4 + `z01_review_round2` 11/11 + `z01_round2_regressions` 7/7 + `z01_translate_unit` 10/10 + `z01_w3_review_adversarial` 6/6).
+  - `cargo clippy --locked --offline --no-deps -p slime-migrate -p slime-port --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+- **Still open:** `SLIME-26`/`OPEN-100` whole-package `slime check` (`0/26`, `0/100`), `>= 90%` strict M-clean, Wave 5 corpus JSON rerun, and Linux/Windows parity reruns.

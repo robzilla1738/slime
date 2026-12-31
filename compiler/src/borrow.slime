@@ -542,11 +542,16 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                                 _ => view_owner.len() > 0usize,
                             }
                         } else { is_copy_type_name(prog, ty_name.as_str()) }
+                        let is_idx_copy = match init_k {
+                            .Index => copy_flag && ty_name.as_str() != "unknown" && ty_name.as_str() != "str" && !ty_name.starts_with("["),
+                            _ => false,
+                        }
+                        let final_view_of = if is_idx_copy { String.new() } else { view_owner }
                         let lu = lookup_last_use(use_pos, pnm.as_str())
                         ctx.locals.push(LocalState {
                             name: pnm, is_mut: s_mut, is_copy: copy_flag, moved: false,
                             scope_depth: ctx.scope_depth, loop_depth: ctx.loop_depth,
-                            view_of: view_owner, last_use_pos: lu,
+                            view_of: final_view_of, last_use_pos: lu,
                         })
                     }
                     _ => {}

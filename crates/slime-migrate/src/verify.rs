@@ -223,10 +223,22 @@ fn count_json_diagnostics(stdout: &str) -> usize {
     let errors = trimmed.matches("\"severity\":\"error\"").count()
         + trimmed.matches("\"severity\": \"error\"").count();
     if trimmed.contains("\"severity\"") {
-        errors
-    } else {
-        trimmed.matches("\"code\"").count().max(1)
+        return errors;
     }
+    let codes = trimmed.matches("\"code\"").count();
+    if codes > 0 {
+        return codes;
+    }
+    // `slime check <pkg> --json` emits `{"ok":true,"package":"...","packages":N}`
+    // on clean package checks with neither `severity` nor `code` fields.
+    if trimmed.starts_with('{')
+        && (trimmed.contains("\"ok\":true") || trimmed.contains("\"ok\": true"))
+        && !trimmed.contains("\"error\":")
+        && !trimmed.contains("\"error\" :")
+    {
+        return 0;
+    }
+    1
 }
 
 fn parse_slime_test_counts(output: &str) -> (usize, usize) {
@@ -254,4 +266,45 @@ fn first_line_nonempty(a: &str, b: &str) -> String {
         .find(|l| !l.is_empty())
         .unwrap_or("")
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_json_diagnostics;
+
+    #[test]
+    fn count_json_diagnostics_handles_clean_pkg_objects_and_errors() {
+        assert_eq!(count_json_diagnostics(""), 0);
+        assert_eq!(count_json_diagnostics("[]"), 0);
+        assert_eq!(
+            count_json_diagnostics(r#"{"ok":true,"package":"demo","packages":1}"#),
+            0
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"{ "ok": true, "package": "demo", "packages": 2 }"#),
+            0
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"[{"severity":"warning","code":"W0001"}]"#),
+            0
+        );
+        assert_eq!(
+            count_json_diagnostics(
+                r#"[{"severity":"error","code":"E0301"},{"severity":"warning","code":"W0001"}]"#
+            ),
+            1
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"[{"code":"E0202"},{"code":"E0212"}]"#),
+            2
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"{"ok":false,"error":"parse failed"}"#),
+            1
+        );
+        assert_eq!(
+            count_json_diagnostics(r#"{"ok":true,"error":"contradictory"}"#),
+            1
+        );
+    }
 }
