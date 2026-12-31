@@ -152,9 +152,11 @@ impl MirLowerCtx<'_> {
             };
             call_args.push(self_op);
         }
+        let arg_ops_start = call_args.len();
         for (a, (pty, _)) in args.iter().zip(fparams.iter().skip(1)) {
             call_args.push(self.lower_expr_coerced(bc, &a.value, pty, span));
         }
+        let secret_temps = self.collect_secret_arg_temps(bc, &call_args[arg_ops_start..], args);
         let dst = (fret != Type::Unit).then(|| bc.new_temp(fret, span));
         let next = bc.func.add_block();
         bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
@@ -165,6 +167,7 @@ impl MirLowerCtx<'_> {
             span,
         });
         bc.cur_block = next;
+        Self::emit_secret_temp_dead(bc, secret_temps, span);
         Some(
             dst.map(|d| self.read_place_op(&bc.func, Place::local(d)))
                 .unwrap_or(Operand::Const(ConstValue::Unit)),

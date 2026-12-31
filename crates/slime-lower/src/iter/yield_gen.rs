@@ -23,12 +23,47 @@ use slime_mir::{
 
 use super::super::default_const_for_type;
 
+/// Describes a generator struct field carrying `Secret<T>` bytes to wipe on exit/resume/drop.
+pub(crate) struct SecretSlot {
+    field_idx: u32,
+    field_ty: Type,
+    slot_enum: Option<EnumId>,
+}
+
 /// Result of transforming a `yield` function into a zero-allocation state machine.
 pub(crate) struct GeneratorArtifacts {
     pub(crate) gen_struct: StructId,
     pub(crate) init_fn: Function,
     pub(crate) next_fn: Function,
     pub(crate) yield_states: Vec<(BlockId, u32)>,
+    pub(crate) secret_slots: Vec<SecretSlot>,
+}
+
+fn emit_wipe_secret_slot(
+    func: &mut Function,
+    bb: BlockId,
+    self_ml: LocalId,
+    slot: &SecretSlot,
+    tag: &str,
+    span: MirSpan,
+) {
+    let wipe = func.add_local(format!("__wipe_{tag}"), slot.field_ty.clone(), true, span);
+    func.secret_locals.insert(wipe);
+    let init_rv = match slot.slot_enum {
+        Some(slot_eid) => Rvalue::Aggregate {
+            kind: AggregateKind::Enum { enum_id: slot_eid, variant: 0 },
+            operands: Vec::new(),
+        },
+        None => Rvalue::Use(default_const_for_type(&slot.field_ty)),
+    };
+    let stmts = &mut func.block_mut(bb).stmts;
+    stmts.push(Statement::Assign { place: Place::local(wipe), rvalue: init_rv, span });
+    stmts.push(Statement::Swap {
+        a: Place::local(self_ml).deref().field(slot.field_idx),
+        b: Place::local(wipe),
+        span,
+    });
+    stmts.push(Statement::StorageDead { local: wipe, span });
 }
 
 #[derive(Clone)]
@@ -430,6 +465,7 @@ pub(crate) fn split_generator_cfg(
         let orig_ty = func.locals[lid.index()].ty.clone();
         let need_wrap = if is_param {
             !module.is_type_copy(&orig_ty)
+                || (func.secret_locals.contains(&lid) && !has_scalar_default(&orig_ty))
         } else {
             !has_scalar_default(&orig_ty)
         };
@@ -449,6 +485,20 @@ pub(crate) fn split_generator_cfg(
             default_value: None,
         });
     }
+
+    let secret_slots: Vec<SecretSlot> = saved_locals
+        .iter()
+        .filter(|lid| func.secret_locals.contains(lid))
+        .map(|lid| {
+            let field_idx = field_of[lid];
+            let field_ty = fields[field_idx as usize].ty.clone();
+            SecretSlot {
+                field_idx,
+                field_ty,
+                slot_enum: wrapped_opt.get(lid).copied(),
+            }
+        })
+        .collect();
 
     let gen_struct = module.add_struct(StructDef {
         id: StructId(0),
@@ -474,7 +524,13 @@ pub(crate) fn split_generator_cfg(
     }
     let init_bb = init_fn.add_block();
     init_fn.entry_block = init_bb;
+    let mut init_secret_dead = Vec::new();
     for (i, (p, p_id)) in func.locals.iter().take(func.param_count).zip(param_ids).enumerate() {
+        let is_secret = func.secret_locals.contains(&LocalId(i as u32));
+        if is_secret {
+            init_fn.secret_locals.insert(p_id);
+            init_secret_dead.push(p_id);
+        }
         let p_op = if module.is_type_copy(&p.ty) {
             Operand::Copy(Place::local(p_id))
         } else {
@@ -482,6 +538,10 @@ pub(crate) fn split_generator_cfg(
         };
         if let Some(&slot_eid) = wrapped_opt.get(&LocalId(i as u32)) {
             let tmp = init_fn.add_local(format!("__init_p{i}"), Type::Enum(slot_eid), false, span);
+            if is_secret {
+                init_fn.secret_locals.insert(tmp);
+                init_secret_dead.push(tmp);
+            }
             init_fn.block_mut(init_bb).stmts.push(Statement::Assign {
                 place: Place::local(tmp),
                 rvalue: Rvalue::Aggregate {
@@ -524,6 +584,9 @@ pub(crate) fn split_generator_cfg(
         },
         span,
     });
+    for local in init_secret_dead {
+        init_fn.block_mut(init_bb).stmts.push(Statement::StorageDead { local, span });
+    }
     init_fn.block_mut(init_bb).set_term(Terminator::Return {
         value: if all_copy {
             Operand::Copy(Place::local(out_ml))
@@ -547,10 +610,13 @@ pub(crate) fn split_generator_cfg(
         true,
         span,
     );
-    // Clone every original local into `next_fn` with a +1 index shift.
+    // Clone every original local into `next_fn` with a +1 index shift and propagate secret locals.
     let shift = |lid: LocalId| LocalId(lid.0 + 1);
     for l in &func.locals {
         let _ = next_fn.add_local(l.name.clone(), l.ty.clone(), true, l.span);
+    }
+    for &lid in &func.secret_locals {
+        next_fn.secret_locals.insert(shift(lid));
     }
     let orig_entry_shift = |bb: BlockId| BlockId(bb.0 + 1);
     let dispatch_bb = next_fn.add_block();
@@ -621,6 +687,22 @@ pub(crate) fn split_generator_cfg(
         rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(u32::MAX))),
         span,
     });
+    for &lid in &func.secret_locals {
+        next_fn
+            .block_mut(ret_none_bb)
+            .stmts
+            .push(Statement::StorageDead { local: shift(lid), span });
+    }
+    for slot in &secret_slots {
+        emit_wipe_secret_slot(
+            &mut next_fn,
+            ret_none_bb,
+            self_ml,
+            slot,
+            &format!("ret_f{}", slot.field_idx),
+            span,
+        );
+    }
     next_fn.block_mut(ret_none_bb).stmts.push(Statement::Assign {
         place: Place::local(none_tmp),
         rvalue: Rvalue::Aggregate {
@@ -840,6 +922,10 @@ pub(crate) fn split_generator_cfg(
         let fi = field_of[&lid];
         if let Some(&slot_eid) = wrapped_opt.get(&lid) {
             let slot_tmp = next_fn.add_local(format!("__take_p{i}"), Type::Enum(slot_eid), true, span);
+            let is_secret = func.secret_locals.contains(&lid);
+            if is_secret {
+                next_fn.secret_locals.insert(slot_tmp);
+            }
             next_fn.block_mut(entry_load_bb).stmts.push(Statement::Assign {
                 place: Place::local(slot_tmp),
                 rvalue: Rvalue::Aggregate {
@@ -858,6 +944,12 @@ pub(crate) fn split_generator_cfg(
                 rvalue: Rvalue::Use(Operand::Move(Place::local(slot_tmp).downcast(1).field(0))),
                 span,
             });
+            if is_secret {
+                next_fn
+                    .block_mut(entry_load_bb)
+                    .stmts
+                    .push(Statement::StorageDead { local: slot_tmp, span });
+            }
         } else {
             let copy = module.is_type_copy(&local.ty);
             let src = Place::local(self_ml).deref().field(fi);
@@ -866,6 +958,20 @@ pub(crate) fn split_generator_cfg(
                 rvalue: Rvalue::Use(if copy { Operand::Copy(src) } else { Operand::Move(src) }),
                 span,
             });
+            if func.secret_locals.contains(&lid) {
+                emit_wipe_secret_slot(
+                    &mut next_fn,
+                    entry_load_bb,
+                    self_ml,
+                    &SecretSlot {
+                        field_idx: fi,
+                        field_ty: local.ty.clone(),
+                        slot_enum: None,
+                    },
+                    &format!("ep{i}"),
+                    span,
+                );
+            }
         }
     }
     next_fn.block_mut(entry_load_bb).set_term(Terminator::Goto(orig_entry_shift(func.entry_block)));
@@ -906,6 +1012,14 @@ pub(crate) fn split_generator_cfg(
             rvalue: Rvalue::Use(remap_op(&site.value)),
             span: site.span,
         });
+        for &lid in &live_in[site.resume_bb.index()] {
+            if field_of.contains_key(&lid) && func.secret_locals.contains(&lid) {
+                next_fn.block_mut(ybb).stmts.push(Statement::StorageDead {
+                    local: shift(lid),
+                    span: site.span,
+                });
+            }
+        }
         let val_copy = module.is_type_copy(elem_ty);
         next_fn.block_mut(ybb).stmts.push(Statement::Assign {
             place: Place::local(some_tmp),
@@ -931,7 +1045,9 @@ pub(crate) fn split_generator_cfg(
         let resume_load_bb = next_fn.add_block();
         for &lid in &live_in[site.resume_bb.index()] {
             if let Some(&fi) = field_of.get(&lid) {
-                let copy = module.is_type_copy(&func.locals[lid.index()].ty);
+                let is_secret = func.secret_locals.contains(&lid);
+                let orig_ty = func.locals[lid.index()].ty.clone();
+                let copy = module.is_type_copy(&orig_ty);
                 if wrapped_opt.contains_key(&lid) {
                     let slot_eid = wrapped_opt[&lid];
                     if copy {
@@ -941,6 +1057,20 @@ pub(crate) fn split_generator_cfg(
                             rvalue: Rvalue::Use(Operand::Copy(src)),
                             span: site.span,
                         });
+                        if is_secret {
+                            emit_wipe_secret_slot(
+                                &mut next_fn,
+                                resume_load_bb,
+                                self_ml,
+                                &SecretSlot {
+                                    field_idx: fi,
+                                    field_ty: Type::Enum(slot_eid),
+                                    slot_enum: Some(slot_eid),
+                                },
+                                &format!("rc{}_l{}", site.state_id, lid.0),
+                                site.span,
+                            );
+                        }
                     } else {
                         let slot_tmp = next_fn.add_local(
                             format!("__take_r{}_l{}", site.state_id, lid.0),
@@ -948,6 +1078,9 @@ pub(crate) fn split_generator_cfg(
                             true,
                             site.span,
                         );
+                        if is_secret {
+                            next_fn.secret_locals.insert(slot_tmp);
+                        }
                         next_fn.block_mut(resume_load_bb).stmts.push(Statement::Assign {
                             place: Place::local(slot_tmp),
                             rvalue: Rvalue::Aggregate {
@@ -966,6 +1099,12 @@ pub(crate) fn split_generator_cfg(
                             rvalue: Rvalue::Use(Operand::Move(Place::local(slot_tmp).downcast(1).field(0))),
                             span: site.span,
                         });
+                        if is_secret {
+                            next_fn.block_mut(resume_load_bb).stmts.push(Statement::StorageDead {
+                                local: slot_tmp,
+                                span: site.span,
+                            });
+                        }
                     }
                 } else {
                     let src = Place::local(self_ml).deref().field(fi);
@@ -974,6 +1113,20 @@ pub(crate) fn split_generator_cfg(
                         rvalue: Rvalue::Use(if copy { Operand::Copy(src) } else { Operand::Move(src) }),
                         span: site.span,
                     });
+                    if is_secret {
+                        emit_wipe_secret_slot(
+                            &mut next_fn,
+                            resume_load_bb,
+                            self_ml,
+                            &SecretSlot {
+                                field_idx: fi,
+                                field_ty: orig_ty.clone(),
+                                slot_enum: None,
+                            },
+                            &format!("ru{}_l{}", site.state_id, lid.0),
+                            site.span,
+                        );
+                    }
                 }
             }
         }
@@ -995,7 +1148,7 @@ pub(crate) fn split_generator_cfg(
     });
 
     let yield_states = sites.iter().map(|s| (s.block, s.state_id)).collect();
-    GeneratorArtifacts { gen_struct, init_fn, next_fn, yield_states }
+    GeneratorArtifacts { gen_struct, init_fn, next_fn, yield_states, secret_slots }
 }
 
 pub(crate) fn hir_block_contains_yield(block: &HirBlock) -> bool {
@@ -1101,6 +1254,12 @@ impl<'a> MirLowerCtx<'a> {
             bc.locals.insert(p.local, ml);
             if matches!(bc.func.locals[i].ty, Type::Ref { .. }) {
                 bc.is_ref_param.insert(ml, true);
+            } else if let Some(pty) = p.ty.as_ref() {
+                let chk_ty = slime_check::resolve_hir_type(self.hir, pty);
+                if slime_check::ty_contains_secret(self.hir, &chk_ty) {
+                    self.module.contains_secrets = true;
+                }
+                self.mark_secret_local(&mut bc, ml, &chk_ty);
             }
         }
         let elem_ty = self.lower_checked_ty(elem_chk);
@@ -1129,7 +1288,7 @@ impl<'a> MirLowerCtx<'a> {
         let gen_struct = artifacts.gen_struct;
         self.module.functions[fid.index()] = artifacts.init_fn;
         let next_fid = self.module.add_function(artifacts.next_fn);
-        let drop_fid = if yield_defers.is_empty() {
+        let drop_fid = if yield_defers.is_empty() && artifacts.secret_slots.is_empty() {
             None
         } else {
             let gen_ty = Type::Struct(gen_struct);
@@ -1177,6 +1336,16 @@ impl<'a> MirLowerCtx<'a> {
             });
             dbc.cur_block = done_bb;
             dbc.terminated = false;
+            for slot in &artifacts.secret_slots {
+                emit_wipe_secret_slot(
+                    &mut dbc.func,
+                    done_bb,
+                    self_ml,
+                    slot,
+                    &format!("drop_f{}", slot.field_idx),
+                    span,
+                );
+            }
             dbc.func.block_mut(done_bb).set_term(Terminator::Return {
                 value: Operand::Const(ConstValue::Unit),
                 span,
@@ -1226,7 +1395,9 @@ impl<'a> MirLowerCtx<'a> {
             .map(|l| l.ty.clone())
             .collect();
         let call_args = self.lower_function_arguments(bc, &param_tys, args, span);
+        let secret_temps = self.collect_secret_arg_temps(bc, &call_args, args);
         let gen_ty = Type::Struct(gen_struct);
+        let gen_has_secrets = !self.module.functions[next_fid.index()].secret_locals.is_empty();
         let g_needs_drop = self.module.type_needs_drop(&gen_ty);
         let g_ml = bc.func.add_local("__gen_state".to_owned(), gen_ty, true, span);
         let after_init = bc.func.add_block();
@@ -1239,6 +1410,15 @@ impl<'a> MirLowerCtx<'a> {
         });
         bc.cur_block = after_init;
         bc.terminated = false;
+        Self::emit_secret_temp_dead(bc, secret_temps, span);
+        if gen_has_secrets {
+            bc.func.secret_locals.insert(g_ml);
+            if let Some((_, drops)) = bc.scope_drop_locals.last_mut() {
+                if !drops.contains(&g_ml) {
+                    drops.push(g_ml);
+                }
+            }
+        }
         if g_needs_drop {
             if let Some(scope) = bc.owned_scopes.last_mut() {
                 scope.push(g_ml);
@@ -1312,6 +1492,9 @@ impl<'a> MirLowerCtx<'a> {
             if let Some(scope) = bc.owned_scopes.last_mut() {
                 scope.retain(|&l| l != g_ml);
             }
+        }
+        if gen_has_secrets {
+            bc.emit(Statement::StorageDead { local: g_ml, span });
         }
         true
     }

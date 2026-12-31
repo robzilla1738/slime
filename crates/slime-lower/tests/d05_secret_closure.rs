@@ -438,3 +438,322 @@ pub fn call_generics(b: u8) -> u8 {
         assert_eq!(jit.call_by_name(name, args).expect("jit"), want, "jit {name}");
     }
 }
+
+#[test]
+fn secret_r3_generators_enum_shorthand_reassign_and_temp_args_zero_at_o3() {
+    let src = r#"
+pub struct KeyWrap {
+    raw: Secret<[u8; 32]>,
+    tag: u8,
+}
+
+@no_alloc
+fn secret_gen(take k: Secret<[u8; 32]>) -> Iter<u8> {
+    let lk = Secret.new([k.expose_secret()[0usize]; 32])
+    yield Secret.declassify_ct_bit(k.expose_secret()[0usize])
+    yield Secret.declassify_ct_bit(lk.expose_secret()[1usize])
+}
+
+@no_alloc
+pub fn run_gen_full(b: u8) -> u8 {
+    let mut acc: u8 = 0u8
+    for v in secret_gen(Secret.new([b; 32])) {
+        acc = acc ^ v
+    }
+    acc
+}
+
+@no_alloc
+pub fn run_gen_break(b: u8) -> u8 {
+    let mut acc: u8 = 0u8
+    let mut step: u32 = 0u32
+    for v in secret_gen(Secret.new([b; 32])) {
+        acc = acc ^ v
+        if step == 0u32 {
+            break
+        }
+        step = step + 1u32
+    }
+    acc
+}
+
+@no_alloc
+pub fn match_shorthand_some(b: u8) -> u8 {
+    let opt: Option<Secret<[u8; 32]>> = Some(Secret.new([b; 32]))
+    match opt {
+        .Some(k) => k.expose_secret()[0usize],
+        .None => 0u8,
+    }
+}
+
+@no_alloc
+pub fn match_shorthand_ok(b: u8) -> u8 {
+    let res: Result<Secret<[u8; 32]>, u8> = Ok(Secret.new([b; 32]))
+    match res {
+        .Ok(k) => k.expose_secret()[0usize],
+        .Err(e) => e,
+    }
+}
+
+@no_alloc
+pub fn match_shorthand_err(b: u8) -> u8 {
+    let res: Result<u8, Secret<[u8; 32]>> = Err(Secret.new([b; 32]))
+    match res {
+        .Ok(v) => v,
+        .Err(k) => k.expose_secret()[0usize],
+    }
+}
+
+@no_alloc
+pub fn reassign_secret_local(a: u8, b: u8) -> u8 {
+    let mut k = Secret.new([a; 32])
+    k = Secret.new([b; 32])
+    k.expose_secret()[0usize]
+}
+
+@no_alloc
+pub fn reassign_secret_self_read(a: u8) -> u8 {
+    let mut k = Secret.new([a; 32])
+    k = k
+    k = Secret.new(k.expose_secret())
+    k.expose_secret()[0usize]
+}
+
+@no_alloc
+pub fn reassign_secret_field(a: u8, b: u8) -> u8 {
+    let mut w = KeyWrap { raw: Secret.new([a; 32]), tag: 1u8 }
+    w.raw = Secret.new([b; 32])
+    w.raw.expose_secret()[0usize] ^ w.tag
+}
+
+@no_alloc
+fn consume_secret(take k: Secret<[u8; 32]>) -> u8 {
+    k.expose_secret()[0usize]
+}
+
+@no_alloc
+fn make_secret(b: u8) -> Secret<[u8; 32]> {
+    Secret.new([b; 32])
+}
+
+@no_alloc
+pub fn call_temp_arg_new(b: u8) -> u8 {
+    consume_secret(Secret.new([b; 32]))
+}
+
+@no_alloc
+pub fn call_temp_arg_ret(b: u8) -> u8 {
+    consume_secret(make_secret(b))
+}
+"#;
+    let (hir, check) =
+        compile_source_for_target_with_edition(src, PointerWidth::W64, Edition::V05)
+            .expect("R3 source must type-check");
+    let mir = lower_to_mir("d05_r3", &hir, &check).expect("R3 MIR lowering must succeed");
+
+    // 1. Generator init, next, drop, and caller `__gen_state` must all track and zero secret slots.
+    let gen_init = mir.func_by_name("secret_gen").expect("secret_gen init");
+    assert!(!gen_init.secret_locals.is_empty(), "secret_gen init must track secret param");
+    assert!(
+        gen_init.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+            matches!(s, Statement::StorageDead { local, .. } if gen_init.secret_locals.contains(local))
+        }),
+        "secret_gen init must emit StorageDead on secret param/temp"
+    );
+    let gen_next = mir
+        .functions
+        .iter()
+        .find(|f| f.name.starts_with("__gen_next_secret_gen"))
+        .expect("__gen_next_secret_gen");
+    assert!(
+        gen_next.secret_locals.contains(&slime_mir::LocalId(1)),
+        "__gen_next_secret_gen must propagate shifted param %l1 into secret_locals: {:?}",
+        gen_next.secret_locals
+    );
+    let next_dead = gen_next
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .filter(|s| matches!(s, Statement::StorageDead { local, .. } if gen_next.secret_locals.contains(local)))
+        .count();
+    assert!(next_dead >= 4, "expected yield/load/ret/wipe StorageDeads in next_fn, got {next_dead}");
+    let gen_drop = mir
+        .functions
+        .iter()
+        .find(|f| f.name.starts_with("__gen_drop_"))
+        .expect("__gen_drop_ must be generated for secret generator");
+    assert!(
+        gen_drop.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+            matches!(s, Statement::Swap { .. })
+        }) && gen_drop.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+            matches!(s, Statement::StorageDead { local, .. } if gen_drop.secret_locals.contains(local))
+        }),
+        "__gen_drop_ must swap & volatile-zero secret slots"
+    );
+    for caller in ["run_gen_full", "run_gen_break"] {
+        let cf = mir.func_by_name(caller).expect(caller);
+        let gen_lid = cf
+            .locals
+            .iter()
+            .find(|l| l.name == "__gen_state")
+            .expect("__gen_state")
+            .id;
+        assert!(cf.secret_locals.contains(&gen_lid), "{caller}: __gen_state must be secret");
+    }
+
+    // 2. EnumShorthand `.Some(k)` / `.Ok(k)` / `.Err(k)` must track and zero `k`.
+    for fn_name in ["match_shorthand_some", "match_shorthand_ok", "match_shorthand_err"] {
+        let f = mir.func_by_name(fn_name).expect(fn_name);
+        let kid = f
+            .locals
+            .iter()
+            .find(|l| l.name == "k")
+            .unwrap_or_else(|| panic!("{fn_name}: missing local k"))
+            .id;
+        assert!(f.secret_locals.contains(&kid), "{fn_name}::k missing from secret_locals");
+        assert!(
+            f.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+                matches!(s, Statement::StorageDead { local, .. } if *local == kid)
+            }),
+            "{fn_name}::k missing StorageDead"
+        );
+    }
+
+    // 3. Pre-overwrite reassignment zeroing (plain local + struct field).
+    let rf = mir.func_by_name("reassign_secret_local").expect("reassign_secret_local");
+    let k_id = rf.locals.iter().find(|l| l.name == "k").expect("k").id;
+    let stmts: Vec<_> = rf.blocks.iter().flat_map(|b| &b.stmts).collect();
+    let assign_idxs: Vec<_> = stmts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            matches!(s, Statement::Assign { place, .. } if place.is_plain_local() && place.local == k_id)
+                .then_some(i)
+        })
+        .collect();
+    assert!(assign_idxs.len() >= 2, "expected >=2 assigns to k, got {assign_idxs:?}");
+    let zero_before_second = stmts[assign_idxs[0] + 1..assign_idxs[1]].iter().any(|s| {
+        matches!(s, Statement::StorageDead { local, .. } if *local == k_id)
+    });
+    assert!(zero_before_second, "reassign_secret_local must emit StorageDead(k) before overwriting k");
+
+    let rff = mir.func_by_name("reassign_secret_field").expect("reassign_secret_field");
+    assert!(
+        rff.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(s, Statement::Swap { .. }))
+            && rff.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+                matches!(s, Statement::StorageDead { local, .. } if rff.locals[local.index()].name == "__secret_swap")
+            }),
+        "reassign_secret_field must swap old field into __secret_swap and StorageDead it"
+    );
+
+    // 4. Unnamed temporary `Secret<T>` call arguments must be zeroed right after call return.
+    for fn_name in ["call_temp_arg_new", "call_temp_arg_ret", "run_gen_full"] {
+        let f = mir.func_by_name(fn_name).expect(fn_name);
+        let temp_dead = f.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+            matches!(s, Statement::StorageDead { local, .. } if f.locals[local.index()].is_temporary && f.secret_locals.contains(local))
+        });
+        assert!(temp_dead, "{fn_name}: expected StorageDead for unnamed temporary secret arg");
+    }
+
+    // 5. LLVM IR (-O3 Native & Wasm32) keeps @no_alloc + volatile memset (`i1 true`),
+    //    and `clang -O3` preserves volatile zeroing stores.
+    for target in [Target::Native, Target::Wasm32] {
+        let emitted = emit_module(
+            &mir,
+            &CodegenOptions {
+                target,
+                opt_level: OptLevel::O3,
+                ..CodegenOptions::default()
+            },
+        )
+        .expect("emit LLVM IR");
+        assert!(!emitted.uses_allocator, "{target:?}: @no_alloc must hold");
+        assert!(emitted.llvm_ir.contains(", i1 true)"), "{target:?}: missing volatile memset");
+    }
+    let n_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        ..CodegenOptions::default()
+    };
+    let n_ir = emit_module(&mir, &n_opts).expect("native IR");
+    let ll_path = std::env::temp_dir().join(format!("slime_d05_r3_{}.ll", std::process::id()));
+    let opt_ll = std::env::temp_dir().join(format!("slime_d05_r3_{}_opt.ll", std::process::id()));
+    fs::write(&ll_path, &n_ir.llvm_ir).expect("write ll");
+    let clang_st = Command::new("clang")
+        .args([
+            "-x",
+            "ir",
+            "-O3",
+            "-S",
+            "-emit-llvm",
+            ll_path.to_str().expect("ll path utf8"),
+            "-o",
+            opt_ll.to_str().expect("opt ll path utf8"),
+        ])
+        .status()
+        .expect("clang -O3");
+    assert!(clang_st.success(), "clang -O3 failed");
+    let opt_ir = fs::read_to_string(&opt_ll).expect("read opt ll");
+    let _ = fs::remove_file(&ll_path);
+    let _ = fs::remove_file(&opt_ll);
+    assert!(
+        opt_ir.contains("store volatile") || opt_ir.contains(", i1 true)"),
+        "clang -O3 must preserve volatile zeroing stores in optimized IR"
+    );
+
+    // 6. Live execution parity across VM, Cranelift JIT, and Native -O3.
+    let cases = [
+        ("run_gen_full", vec![Value::U32(0x55)], Value::U32(0)),
+        ("run_gen_break", vec![Value::U32(0x55)], Value::U32(1)),
+        ("match_shorthand_some", vec![Value::U32(0x2a)], Value::U32(0x2a)),
+        ("match_shorthand_ok", vec![Value::U32(0x3b)], Value::U32(0x3b)),
+        ("match_shorthand_err", vec![Value::U32(0x4c)], Value::U32(0x4c)),
+        ("reassign_secret_local", vec![Value::U32(0x11), Value::U32(0x22)], Value::U32(0x22)),
+        ("reassign_secret_self_read", vec![Value::U32(0x77)], Value::U32(0x77)),
+        ("reassign_secret_field", vec![Value::U32(0x10), Value::U32(0x61)], Value::U32(0x60)),
+        ("call_temp_arg_new", vec![Value::U32(0x33)], Value::U32(0x33)),
+        ("call_temp_arg_ret", vec![Value::U32(0x44)], Value::U32(0x44)),
+    ];
+    {
+        let mut vm = Vm::new(&mir);
+        for (name, args, want) in &cases {
+            assert_eq!(vm.call_by_name(name, args.clone()).expect("vm"), *want, "vm {name}");
+        }
+    }
+    let mut jit = LiveSession::new(mir, JitOptions::default()).expect("jit init");
+    for (name, args, want) in &cases {
+        assert_eq!(jit.call_by_name(name, args.clone()).expect("jit"), *want, "jit {name}");
+    }
+    let c_harness = r#"
+#include <stdint.h>
+extern uint8_t run_gen_full(uint8_t);
+extern uint8_t run_gen_break(uint8_t);
+extern uint8_t match_shorthand_some(uint8_t);
+extern uint8_t match_shorthand_ok(uint8_t);
+extern uint8_t match_shorthand_err(uint8_t);
+extern uint8_t reassign_secret_local(uint8_t, uint8_t);
+extern uint8_t reassign_secret_self_read(uint8_t);
+extern uint8_t reassign_secret_field(uint8_t, uint8_t);
+extern uint8_t call_temp_arg_new(uint8_t);
+extern uint8_t call_temp_arg_ret(uint8_t);
+int main(void) {
+    if (run_gen_full(0x55) != 0) return 1;
+    if (run_gen_break(0x55) != 1) return 2;
+    if (match_shorthand_some(0x2a) != 0x2a) return 3;
+    if (match_shorthand_ok(0x3b) != 0x3b) return 4;
+    if (match_shorthand_err(0x4c) != 0x4c) return 5;
+    if (reassign_secret_local(0x11, 0x22) != 0x22) return 6;
+    if (reassign_secret_self_read(0x77) != 0x77) return 7;
+    if (reassign_secret_field(0x10, 0x61) != 0x60) return 8;
+    if (call_temp_arg_new(0x33) != 0x33) return 9;
+    if (call_temp_arg_ret(0x44) != 0x44) return 10;
+    return 0;
+}
+"#;
+    let out_bin = std::env::temp_dir().join(format!("slime_d05_r3_bin_{}", std::process::id()));
+    let bin = compile_native(&n_ir.llvm_ir, &out_bin, &n_opts, Some(c_harness))
+        .expect("native compile");
+    let status = Command::new(&bin.path).status().expect("run native binary");
+    let _ = fs::remove_file(&bin.path);
+    assert!(status.success(), "native d05 r3 binary failed: {status:?}");
+}
