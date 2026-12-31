@@ -92,7 +92,13 @@ fn run_native_i32(label: &str, src: &str, fn_name: &str) -> Result<i32, String> 
         .map_err(|e| format!("parse: {e}"))
 }
 
-fn run_native_i32_clock(label: &str, src: &str, fn_name: &str) -> Result<i32, String> {
+// Match the VM and JIT by compiling one module for each source. Run each
+// entry point in a separate process so no clock or worker state can leak.
+fn run_native_i32_clock<const N: usize>(
+    label: &str,
+    src: &str,
+    names: [&str; N],
+) -> Result<[i32; N], String> {
     let mir = support::compile_mir_opts(label, src, PointerWidth::W64, Edition::V05, None, false);
     let opts = CodegenOptions {
         target: Target::Native,
@@ -107,9 +113,19 @@ fn run_native_i32_clock(label: &str, src: &str, fn_name: &str) -> Result<i32, St
     let mc = dir.join("main.c");
     let bin = dir.join(format!("bin{}", std::env::consts::EXE_SUFFIX));
     std::fs::write(&ll, &ir.llvm_ir).map_err(|e| format!("write ll: {e}"))?;
-    let harness = format!(
-        "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\nvoid __slime_trap(int32_t code) {{ exit(code ? code : 1); }}\nextern int32_t {fn_name}(void);\nint main(void) {{ printf(\"%d\\n\", {fn_name}()); return 0; }}\n"
+    let mut harness = String::from(
+        "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\
+         void __slime_trap(int32_t code) { exit(code ? code : 1); }\n\
+         int main(int argc, char **argv) {\n  if (argc != 2) return 2;\n"
     );
+    for name in names {
+        harness.push_str(&format!(
+            "  if (strcmp(argv[1], \"{name}\") == 0) {{\n\
+             extern int32_t {name}(void);\n\
+             printf(\"%d\\n\", {name}());\n  return 0;\n  }}\n"
+        ));
+    }
+    harness.push_str("  return 3;\n}\n");
     std::fs::write(&mc, harness).map_err(|e| format!("write c: {e}"))?;
     let rt = support::rt_tasks_dir();
     let mut cc = std::process::Command::new("clang");
@@ -136,17 +152,23 @@ fn run_native_i32_clock(label: &str, src: &str, fn_name: &str) -> Result<i32, St
         let _ = std::fs::remove_dir_all(&dir);
         return Err(format!("clang failed: {}", String::from_utf8_lossy(&b.stderr)));
     }
-    let run = std::process::Command::new(&bin)
-        .output()
-        .map_err(|e| format!("run: {e}"))?;
+    let mut values = [0; N];
+    let result = names.iter().zip(&mut values).try_for_each(|(name, value)| {
+        let run = std::process::Command::new(&bin)
+            .arg(name)
+            .output()
+            .map_err(|e| format!("run {name}: {e}"))?;
+        if !run.status.success() {
+            return Err(format!("{name} exited {}: {}", run.status, String::from_utf8_lossy(&run.stderr)));
+        }
+        *value = String::from_utf8_lossy(&run.stdout)
+            .trim()
+            .parse::<i32>()
+            .map_err(|e| format!("parse {name}: {e}"))?;
+        Ok(())
+    });
     let _ = std::fs::remove_dir_all(&dir);
-    if !run.status.success() {
-        return Err(format!("exit {:?}: {}", run.status, String::from_utf8_lossy(&run.stderr)));
-    }
-    String::from_utf8_lossy(&run.stdout)
-        .trim()
-        .parse::<i32>()
-        .map_err(|e| format!("parse: {e}"))
+    result.map(|()| values)
 }
 
 #[test]
@@ -316,9 +338,14 @@ pub fn select_far_timeout_wakes() -> i32 uses { Clock } {
     assert!(t1.elapsed() < Duration::from_secs(5), "JIT hung: {:?}", t1.elapsed());
 
     let t2 = Instant::now();
-    assert_eq!(run_native_i32_clock("s07_sel_to_nat", src, "select_timeout_short").expect("nat to"), 99);
-    assert_eq!(run_native_i32_clock("s07_sel_tot_nat", src, "select_timeout_short_in_task").expect("nat to task"), 55);
-    assert_eq!(run_native_i32_clock("s07_sel_far_nat", src, "select_far_timeout_wakes").expect("nat far"), 33);
+    let [short, in_task, far] = run_native_i32_clock(
+        "s07_sel_to_nat",
+        src,
+        ["select_timeout_short", "select_timeout_short_in_task", "select_far_timeout_wakes"],
+    ).expect("native clock probes");
+    assert_eq!(short, 99);
+    assert_eq!(in_task, 55);
+    assert_eq!(far, 33);
     assert!(t2.elapsed() < Duration::from_secs(5), "native hung: {:?}", t2.elapsed());
 }
 
@@ -353,7 +380,7 @@ pub fn select_in_deadline_scope() -> i32 uses { Clock } {
     let mut rc = RealClock;
     assert_eq!(support::as_i32(jit.call_by_name_with_caps("select_in_deadline_scope", vec![], &mut rc).expect("jit")), 64);
 
-    assert_eq!(run_native_i32_clock("s07_sel_dl_nat", src, "select_in_deadline_scope").expect("native"), 64);
+    assert_eq!(run_native_i32_clock("s07_sel_dl_nat", src, ["select_in_deadline_scope"]).expect("native"), [64]);
 }
 
 #[test]
