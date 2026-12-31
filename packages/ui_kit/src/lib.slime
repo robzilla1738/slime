@@ -1,0 +1,170 @@
+//! Retained list reducer. The caller owns the storage. No host pointers,
+//! clocks, external state or allocations in a transition. Stable IDs start at 1.
+//! Header followed by 128 triples (row, previous, next), then one word per row.
+const MAGIC: u32 = 0x55493031u32
+const SIZE: usize = 1usize
+const CURRENT: usize = 2usize
+const QUERY: usize = 3usize
+const GROUP: usize = 4usize
+const START: usize = 5usize
+const CURSOR: usize = 6usize
+const LENGTH: usize = 7usize
+const VALUES: usize = 392usize
+const HISTORY: u32 = 128u32
+const CATEGORIES: u32 = 6u32
+
+@export
+pub fn ui_words(size: u32) -> u32 {
+    if size == 0u32 || size > 1000000u32 { return 0u32 }
+    VALUES.to_u32() + size
+}
+
+@export
+pub fn ui_init(mut state: [u32], size: u32) -> u32 {
+    let words = ui_words(size)
+    if words == 0u32 || state.len() != words.to_usize() { return 0u32 }
+    let mut i = 0usize
+    while i < VALUES {
+        state[i] = 0u32
+        i = i + 1usize
+    }
+    state[0] = MAGIC
+    state[SIZE] = size
+    state[CURRENT] = 1u32
+    while i < state.len() {
+        state[i] = (i.to_u32() * 37u32 + 53u32) % 211u32
+        i = i + 1usize
+    }
+    1u32
+}
+
+fn valid(s: [u32]) -> bool {
+    s.len() > VALUES && s[0] == MAGIC && s.len() == ui_words(s[SIZE]).to_usize() &&
+    s[CURRENT] > 0u32 && s[CURRENT] <= s[SIZE] && s[GROUP] <= CATEGORIES &&
+    s[START] < HISTORY && s[CURSOR] <= s[LENGTH] && s[LENGTH] <= HISTORY
+}
+
+fn slot(s: [u32], offset: u32) -> usize {
+    8usize + ((s[START] + offset) % HISTORY).to_usize() * 3usize
+}
+
+fn row(s: [u32], index: u32) -> u32 {
+    let group = s[GROUP]
+    let id = s[QUERY]
+    if index >= s[SIZE] { return 0u32 }
+    if id > 0u32 {
+        if index > 0u32 || id > s[SIZE] { return 0u32 }
+        if group != 0u32 && (id - 1u32) % CATEGORIES + 1u32 != group { return 0u32 }
+        return id
+    }
+    if group == 0u32 { return index + 1u32 }
+    let item = index * CATEGORIES + group
+    if item > s[SIZE] { return 0u32 }
+    item
+}
+
+fn count(s: [u32]) -> u32 {
+    if row(s, 0u32) == 0u32 { return 0u32 }
+    if s[QUERY] != 0u32 { return 1u32 }
+    if s[GROUP] == 0u32 { return s[SIZE] }
+    (s[SIZE] - s[GROUP]) / CATEGORIES + 1u32
+}
+
+// Snapshot validation is deliberately separate from the O(1) hot path.
+@export
+pub fn ui_validate(s: [u32]) -> u32 {
+    if !valid(s) { return 0u32 }
+    let mut i = 0u32
+    while i < s[LENGTH] {
+        let p = slot(s, i)
+        if s[p] == 0u32 || s[p] > s[SIZE] || s[p + 1usize] > 9999u32 ||
+           s[p + 2usize] > 9999u32 { return 0u32 }
+        i = i + 1u32
+    }
+    let mut j = VALUES
+    while j < s.len() {
+        if s[j] > 9999u32 { return 0u32 }
+        j = j + 1usize
+    }
+    1u32
+}
+
+@export
+pub fn ui_get(s: [u32], field: u32, arg: u32) -> u32 {
+    if !valid(s) { return 0u32 }
+    if field == 1u32 { return count(s) }
+    if field == 2u32 { return s[CURRENT] }
+    if field == 3u32 { return row(s, arg) }
+    if field == 4u32 && arg > 0u32 && arg <= s[SIZE] {
+        return s[VALUES + arg.to_usize() - 1usize]
+    }
+    if field == 5u32 { return s[CURSOR] }
+    if field == 6u32 { return s[LENGTH] - s[CURSOR] }
+    if field == 7u32 { return s[QUERY] }
+    if field == 8u32 { return s[GROUP] }
+    if field == 9u32 && arg < count(s) { return count(s) - arg }
+    0u32
+}
+
+fn edit(mut s: [u32], value: u32) -> u32 {
+    if value > 9999u32 { return 0u32 }
+    let id = s[CURRENT]
+    let index = VALUES + id.to_usize() - 1usize
+    if s[index] == value { return 1u32 }
+    if s[CURSOR] == HISTORY {
+        s[START] = (s[START] + 1u32) % HISTORY
+        s[CURSOR] = HISTORY - 1u32
+    }
+    let p = slot(s, s[CURSOR])
+    s[p] = id
+    s[p + 1usize] = s[index]
+    s[p + 2usize] = value
+    s[CURSOR] = s[CURSOR] + 1u32
+    s[LENGTH] = s[CURSOR]
+    s[index] = value
+    1u32
+}
+
+fn replay(mut s: [u32], redo: bool) -> u32 {
+    if redo && s[CURSOR] == s[LENGTH] { return 0u32 }
+    if !redo && s[CURSOR] == 0u32 { return 0u32 }
+    let offset = if redo { s[CURSOR] } else { s[CURSOR] - 1u32 }
+    let p = slot(s, offset)
+    let id = s[p]
+    if id == 0u32 || id > s[SIZE] { return 0u32 }
+    let index = VALUES + id.to_usize() - 1usize
+    let before = s[p + 1usize]
+    let after = s[p + 2usize]
+    if before > 9999u32 || after > 9999u32 { return 0u32 }
+    if redo {
+        if s[index] != before { return 0u32 }
+        s[index] = after
+        s[CURSOR] = offset + 1u32
+    } else {
+        if s[index] != after { return 0u32 }
+        s[index] = before
+        s[CURSOR] = offset
+    }
+    1u32
+}
+
+// Message 1 filters by ID and category, 2 selects by visible index,
+// 3 edits the stable selection, 4 undoes and 5 redoes a value change.
+@export
+pub fn ui_send(mut s: [u32], message: u32, a: u32, b: u32) -> u32 {
+    if !valid(s) { return 0u32 }
+    if message == 1u32 && b <= CATEGORIES {
+        s[QUERY] = a
+        s[GROUP] = b
+        return 1u32
+    }
+    if message == 2u32 {
+        let id = row(s, a)
+        if id == 0u32 { return 0u32 }
+        s[CURRENT] = id
+        return 1u32
+    }
+    if message == 3u32 { return edit(mut s, a) }
+    if message == 4u32 || message == 5u32 { return replay(mut s, message == 5u32) }
+    0u32
+}
