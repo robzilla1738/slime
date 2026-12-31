@@ -734,6 +734,17 @@
     "packages/slime_lints"
    ]
   },
+  "Y10": {
+   "agent": "helium-y10",
+   "branch": "v0.1.0/work/Y10-make-package-discovery-trustworthy",
+   "since": "2026-12-31T20:54:23Z",
+   "until": "2027-01-01T08:54:23Z",
+   "writes": [
+    "crates/slime-cli/src/guide.rs",
+    "crates/slime-pkg/src",
+    "docs/v0.1.0/evidence/orders/Y10"
+   ]
+  },
   "Z04": {
    "agent": "helium-z03",
    "branch": "v0.1.0/work/Z04-prove-the-compiler-built-itself-honestly",
