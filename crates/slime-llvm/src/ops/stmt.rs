@@ -46,6 +46,9 @@ impl<'a> FnEmitter<'a> {
             && !self.m.contains_secrets
             && matches!(ty, Type::Struct(_))
             && is_large_copy_type(self.m, ty, self.opts.target)
+            // Numeric storage can still own a resource through user-defined
+            // drop metadata. Moves must clear both direct and nested owners.
+            && !self.m.type_needs_drop(ty)
             && numeric_bytes(self.m, ty) == Some(llvm_type_size_align(self.m, ty, self.opts.target).0)
     }
 
