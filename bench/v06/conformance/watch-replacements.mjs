@@ -15,13 +15,13 @@ const root = mkdtempSync(join(tmpdir(), "slime-replacements-"));
 const live = join(root, "live");
 const opts = cwd => ({cwd, env:{...process.env, SLIME_CACHE_DIR:cwd + "-cache"}});
 const app = "src/lib.slime", east = "src/east.slime", west = "src/west.slime", rates = "rates/src/lib.slime";
-const manifest = provider => `[package]\nname = "shop"\n[dependencies]\nrates = "${provider}"\n`;
+const manifest = provider => `[package]\nname = "shop"\nedition = "0.4"\n[dependencies]\nrates = "${provider}"\n`;
 const moduleFor = name => `mod ${name}\npub fn base() -> i32 { 2i32 }\n`;
 const route = value => `use rates.{price}\npub fn total() -> i32 { price(${value}) }\n`;
 const rate = fee => `pub fn price(amount: i32) -> i32 { amount + ${fee} }\n`;
 const files = new Map([
   ["slime.toml", manifest("rates")],
-  ...["rates", "other"].map(dir => [dir + "/slime.toml", '[package]\nname = "rates"\n']),
+  ...["rates", "other"].map(dir => [dir + "/slime.toml", '[package]\nname = "rates"\nedition = "0.4"\n']),
   ["other/src/lib.slime", rate("true")],
   [app, moduleFor("east")], [east, route("1i32")], [west, route("true")], [rates, rate("2i32")],
 ]);
