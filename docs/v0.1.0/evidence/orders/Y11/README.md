@@ -11,7 +11,7 @@ Published complete contributor governance, RFC process, up-to-date subsystem arc
 1. **Contributor & governance guides (`docs/contributing/`):**
    - `README.md`: first-contribution walkthrough and exact single-targeted-proof commands.
    - `governance.md`: defines all 9 policies (edition compatibility, RFC review, feature experiments, deterministic `git bisect`, backport policy, package ownership, stability matrix synced to `facts.json`, incident response citing `SECURITY.md`, deprecation diagnostics).
-   - `architecture.md`: verified pipeline and crate map covering all `32` workspace crates (`compiler 0.0.10`, LLVM `23`, `49` CLI commands, `57` stdlib modules, `274` diagnostics).
+   - `architecture.md`: verified pipeline and crate map covering all `32` workspace crates (`compiler 0.0.10`, LLVM `23`, `50` CLI commands, `57` stdlib modules, `274` diagnostics).
    - `outside-contributor-protocol.md`: 6-task rubric and anonymous log template for the **external outside contributor** (honestly open).
 2. **RFC framework (`docs/rfcs/`):**
    - `TEMPLATE.md`: standard Slime RFC template tied to `SL-*` rule IDs and Core Slime rules.
@@ -49,9 +49,9 @@ python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 ```text
 docs: verified 57 repo paths and all 32 workspace crates + facts.json matrix
 ext: cap_meter + platform_adapter passed VM and JIT
-ext: custom_diag flagged bad.slime (Y11_NO_UNSAFE line 2) and passed good.slime
+ext: custom_diag flagged bad.slime (Y11_NO_UNSAFE line 2), ignored comments/strings, rejected missing file
 ext: dep_graph v1 -> v2 -> v1 reversible migration + negative control passed
-spec_facts: OK: spec facts verified (compiler=0.0.10, keywords=36, stdlib=57, packages=58, cli=49, mcp=16, targets=29, diagnostics=274)
+spec_facts: OK: spec facts verified (compiler=0.0.10, keywords=36, stdlib=57, packages=58, cli=50, mcp=16, targets=29, diagnostics=274)
 codeblocks: OK: verified 106 slime code blocks (check=11, run=52, pkg=1, compile_fail=42, ignore=0, legacy_spec_fragments=0)
 Y11 verify OK
 ```

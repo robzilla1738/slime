@@ -92,10 +92,18 @@ def verify_sample_extensions(slime_bin: Path) -> None:
         assert dj["diagnostics"][0]["code"] == "Y11_NO_UNSAFE" and dj["diagnostics"][0]["line"] == 2
 
         good = tdir / "good.slime"
-        good.write_text('// unsafe in comment\npub fn f() -> str { "TODO(ignored)" }\n', encoding="utf-8")
+        good.write_text(
+            '// unsafe in comment\n'
+            '/*\n * outer /* nested unsafe { x } */\n * still block comment TODO(x)\n */\n'
+            'pub fn f() -> str {\n    "line1\nunsafe line2\nTODO(ignored)"\n}\n',
+            encoding="utf-8",
+        )
         r_good = run([sys.executable, "-B", str(diag_py), str(good)], check=False)
         assert r_good.returncode == 0 and json.loads(r_good.stdout)["diagnostics"] == []
-    print("ext: custom_diag flagged bad.slime (Y11_NO_UNSAFE line 2) and passed good.slime")
+
+        r_miss = run([sys.executable, "-B", str(diag_py), str(tdir / "missing.slime")], check=False)
+        assert r_miss.returncode == 2 and "Traceback" not in r_miss.stderr
+    print("ext: custom_diag flagged bad.slime (Y11_NO_UNSAFE line 2), ignored comments/strings, rejected missing file")
 
     # 3. Single dependency graph: old consumer (v1), upgrade to v2 (old + new pass), rollback v2 -> v1, negative control
     v1_dir = SAMPLE / "dep_graph" / "ext_lib_v1"

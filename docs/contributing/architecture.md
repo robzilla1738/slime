@@ -1,6 +1,6 @@
 # Slime Subsystem Architecture
 
-This map reflects the real workspace layout in `Cargo.toml` (`32` workspace crates; compiler `0.0.10`, LLVM `23`, `49` CLI commands, `57` stdlib modules, `274` cataloged diagnostics). It supersedes older snapshots referencing LLVM 18 or 15 CLI commands.
+This map reflects the real workspace layout in `Cargo.toml` (`32` workspace crates; compiler `0.0.10`, LLVM `23`, `50` CLI commands, `57` stdlib modules, `274` cataloged diagnostics). It supersedes older snapshots referencing LLVM 18 or 15 CLI commands.
 
 ## Compilation and execution pipeline
 
