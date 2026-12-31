@@ -653,12 +653,6 @@
   }
  },
  "active": {
-  "K01": {
-   "agent": "helium-k01",
-   "branch": "v0.1.0/work/K01-drivers-and-boards",
-   "since": "2026-12-31T19:57:19Z",
-   "until": "2027-01-01T07:57:19Z"
-  },
   "K02": {
    "agent": "helium-k02",
    "branch": "v0.1.0/work/K02-prove-time-and-memory-limits",
@@ -1196,6 +1190,14 @@
     "crates/slime-vm/src/compute_placement.rs",
     "docs/v0.1.0/evidence/orders/G08"
    ]
+  },
+  "K01": {
+   "agent": "helium-k01",
+   "branch": "v0.1.0/work/K01-drivers-and-boards",
+   "commit": "aae0d16f78fb73a81979fa695de994cba6ad1d91",
+   "evidence": "docs/v0.1.0/evidence/orders/K01/README.md",
+   "since": "2026-12-31T19:57:19Z",
+   "submitted": "2026-12-31T20:11:33Z"
   },
   "X08": {
    "agent": "helium-x08",
