@@ -647,7 +647,8 @@ uint32_t slime_cap_process_child_run_piped(
         int prog_any = 0;
         if (in_w) {
             DWORD want = (stdin_len - off > 16384u) ? 16384u : (DWORD)(stdin_len - off), wr = 0u;
-            if (WriteFile(in_w, stdin_ptr + off, want, &wr, NULL) && wr > 0u) { off += wr; prog_any = 1; if (off == stdin_len) { CloseHandle(in_w); in_w = NULL; } }
+            BOOL okw = WriteFile(in_w, stdin_ptr + off, want, &wr, NULL);
+            if (okw) { if (wr > 0u) { off += wr; prog_any = 1; if (off == stdin_len) { CloseHandle(in_w); in_w = NULL; } } }
             else { DWORD e = GetLastError(); if (e != ERROR_NO_DATA && e != ERROR_IO_PENDING) { CloseHandle(in_w); in_w = NULL; } }
         }
         for (int k = 0; k < 2 && !lim; k++) {
@@ -664,7 +665,8 @@ uint32_t slime_cap_process_child_run_piped(
     }
     if (in_w) CloseHandle(in_w); if (out_r) CloseHandle(out_r); if (err_r) CloseHandle(err_r);
     if (to || lim || ioe) { TerminateProcess(pi.hProcess, 137u); WaitForSingleObject(pi.hProcess, 2000u); CloseHandle(pi.hProcess); CloseHandle(job); free(ob); free(eb); release_scope(idx); return to ? SLIME_CHILD_ERR_TIMED_OUT : (lim ? 14u : SLIME_CHILD_ERR_IO); }
-    DWORD wms = dl == UINT64_MAX ? INFINITE : (slime_child_scope_now_ms() >= dl ? 0u : (DWORD)(dl - slime_child_scope_now_ms()));
+    DWORD wms = INFINITE;
+    if (dl != UINT64_MAX) { uint64_t now = slime_child_scope_now_ms(); wms = now >= dl ? 0u : ((dl - now > 0xFFFFFFFEULL) ? 0xFFFFFFFEu : (DWORD)(dl - now)); }
     if (WaitForSingleObject(pi.hProcess, wms) != WAIT_OBJECT_0) { TerminateProcess(pi.hProcess, 137u); WaitForSingleObject(pi.hProcess, 2000u); CloseHandle(pi.hProcess); CloseHandle(job); free(ob); free(eb); release_scope(idx); return SLIME_CHILD_ERR_TIMED_OUT; }
     DWORD ecw = 0u; GetExitCodeProcess(pi.hProcess, &ecw); CloseHandle(pi.hProcess); CloseHandle(job); release_scope(idx);
     return store_pipe_result((int32_t)ecw, ob, ol, eb, el, out_pipe_h);

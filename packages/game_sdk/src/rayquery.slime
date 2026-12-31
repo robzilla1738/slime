@@ -10,8 +10,10 @@ fn max_f(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
 fn abs_f(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
 
 fn slab_axis(o: f32, d: f32, lo: f32, hi: f32, cur_min: f32, cur_max: f32) -> (bool, f32, f32) {
-    if abs_f(d) <= 1e-12 {
-        if o < lo || o > hi { (false, cur_min, cur_max) } else { (true, cur_min, cur_max) }
+    if !(o == o && d == d && lo == lo && hi == hi && cur_min == cur_min && cur_max == cur_max) {
+        (false, cur_min, cur_max)
+    } else if abs_f(d) <= 1e-12 {
+        if !(o >= lo && o <= hi) { (false, cur_min, cur_max) } else { (true, cur_min, cur_max) }
     } else {
         let inv = 1.0 / d
         let mut t0 = (lo - o) * inv
@@ -166,21 +168,23 @@ pub fn bvh_build_impl(
         while i < count {
             let pid = prim_order[(start + i).to_usize()]
             let (lx, ly, lz, hx, hy, hz) = tri_bounds(tris, pid)
-            bx0 = min_f(bx0, lx)
-            by0 = min_f(by0, ly)
-            bz0 = min_f(bz0, lz)
-            bx1 = max_f(bx1, hx)
-            by1 = max_f(by1, hy)
-            bz1 = max_f(bz1, hz)
-            let cx = tri_centroid_axis(tris, pid, 0u32)
-            let cy = tri_centroid_axis(tris, pid, 1u32)
-            let cz = tri_centroid_axis(tris, pid, 2u32)
-            cx0 = min_f(cx0, cx)
-            cy0 = min_f(cy0, cy)
-            cz0 = min_f(cz0, cz)
-            cx1 = max_f(cx1, cx)
-            cy1 = max_f(cy1, cy)
-            cz1 = max_f(cz1, cz)
+            if lx == lx && ly == ly && lz == lz && hx == hx && hy == hy && hz == hz {
+                bx0 = min_f(bx0, lx)
+                by0 = min_f(by0, ly)
+                bz0 = min_f(bz0, lz)
+                bx1 = max_f(bx1, hx)
+                by1 = max_f(by1, hy)
+                bz1 = max_f(bz1, hz)
+                let cx = tri_centroid_axis(tris, pid, 0u32)
+                let cy = tri_centroid_axis(tris, pid, 1u32)
+                let cz = tri_centroid_axis(tris, pid, 2u32)
+                cx0 = min_f(cx0, cx)
+                cy0 = min_f(cy0, cy)
+                cz0 = min_f(cz0, cz)
+                cx1 = max_f(cx1, cx)
+                cy1 = max_f(cy1, cy)
+                cz1 = max_f(cz1, cz)
+            }
             i += 1u32
         }
         let ab = ni.to_usize() * 6usize
@@ -289,8 +293,9 @@ pub fn bvh_trace_impl(
         let ni = stack[sp]
         if ni >= node_count { continue }
         let ab = ni.to_usize() * 6usize
+        let nqmax = if has_hit { min_f(tmax, best_t + 1e-6) } else { tmax }
         let (box_hit, _te) = ray_aabb_slab(
-            ox, oy, oz, dx, dy, dz, tmin, best_t,
+            ox, oy, oz, dx, dy, dz, tmin, nqmax,
             node_aabb[ab], node_aabb[ab + 1usize], node_aabb[ab + 2usize],
             node_aabb[ab + 3usize], node_aabb[ab + 4usize], node_aabb[ab + 5usize],
         )
@@ -306,8 +311,9 @@ pub fn bvh_trace_impl(
                     let pid = prim_order[idx]
                     let tb = pid.to_usize() * 9usize
                     if tb + 8usize < tris.len() {
+                        let qmax = if has_hit { min_f(tmax, best_t + 1e-6) } else { tmax }
                         let (hit, t, u, v) = ray_triangle_mt(
-                            ox, oy, oz, dx, dy, dz, tmin, best_t,
+                            ox, oy, oz, dx, dy, dz, tmin, qmax,
                             tris[tb], tris[tb + 1usize], tris[tb + 2usize],
                             tris[tb + 3usize], tris[tb + 4usize], tris[tb + 5usize],
                             tris[tb + 6usize], tris[tb + 7usize], tris[tb + 8usize],
@@ -376,8 +382,9 @@ pub fn bvh_brute_closest_impl(
     let mut pid = 0u32
     while pid < tri_count {
         let tb = pid.to_usize() * 9usize
+        let qmax = if has_hit { min_f(tmax, best_t + 1e-6) } else { tmax }
         let (hit, t, u, v) = ray_triangle_mt(
-            ox, oy, oz, dx, dy, dz, tmin, best_t,
+            ox, oy, oz, dx, dy, dz, tmin, qmax,
             tris[tb], tris[tb + 1usize], tris[tb + 2usize],
             tris[tb + 3usize], tris[tb + 4usize], tris[tb + 5usize],
             tris[tb + 6usize], tris[tb + 7usize], tris[tb + 8usize],

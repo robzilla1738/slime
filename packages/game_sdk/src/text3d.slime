@@ -85,7 +85,7 @@ pub fn msdf_generate_impl(
     w: u32, h: u32, px_range: f32,
     mut out_rgb: [f32],
 ) -> u32 {
-    if w == 0u32 || h == 0u32 || edge_count == 0u32 || px_range <= 0.0 {
+    if w == 0u32 || h == 0u32 || edge_count == 0u32 || !(px_range > 0.0) || !(px_range < 1e30) {
         return 0u32
     }
     let e_need = edge_count.to_usize() * 5usize
@@ -162,7 +162,7 @@ pub fn sdf_generate_impl(
     w: u32, h: u32, px_range: f32,
     mut out_d: [f32],
 ) -> u32 {
-    if w == 0u32 || h == 0u32 || edge_count == 0u32 || px_range <= 0.0 {
+    if w == 0u32 || h == 0u32 || edge_count == 0u32 || !(px_range > 0.0) || !(px_range < 1e30) {
         return 0u32
     }
     let e_need = edge_count.to_usize() * 5usize

@@ -32,6 +32,10 @@ test "msdf median3, generation, corner fidelity, sampling, and negative controls
     // Negative controls: zero dimensions and short output buffers fail cleanly.
     assert(msdf_generate_impl(edges, 4u32, 0u32, 8u32, 0.5, mut atlas) == 0u32)
     assert(msdf_generate_impl(edges, 4u32, 8u32, 8u32, 0.0, mut atlas) == 0u32)
+    let nan = 0.0 / 0.0
+    assert(msdf_generate_impl(edges, 4u32, 8u32, 8u32, nan, mut atlas) == 0u32)
+    assert(sdf_generate_impl(edges, 4u32, 8u32, 8u32, nan, mut sdf) == 0u32)
+    assert(msdf_generate_impl(edges, 4u32, 8u32, 8u32, 1.0 / 0.0, mut atlas) == 0u32)
     let mut tiny = [0.0; 4]
     assert(msdf_generate_impl(edges, 4u32, 8u32, 8u32, 0.5, mut tiny) == 0u32)
     assert(sdf_generate_impl(edges, 4u32, 8u32, 8u32, 0.5, mut tiny) == 0u32)
@@ -61,6 +65,10 @@ test "ray_aabb_slab handles parallel rays and misses without NaN" {
     assert(!h2)
     let (h3, _t3) = ray_aabb_slab(0.5, 0.5, -2.0, 0.0, 0.0, -1.0, 0.0, 10.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
     assert(!h3)
+    // NaN origin with zero axis direction must miss (regression for R1 review bug #1).
+    let nan = 0.0 / 0.0
+    let (h4, _t4) = ray_aabb_slab(nan, 0.5, -2.0, 0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    assert(!h4)
 }
 
 test "ray_triangle_mt, bvh parity vs brute oracle, tie-break, shadow any_hit, and negative controls" {
@@ -108,4 +116,26 @@ test "ray_triangle_mt, bvh parity vs brute oracle, tie-break, shadow any_hit, an
     assert(bvh_trace_impl(tris, aabb, meta, n, order, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.5, false, true, mut bh) == 0u32)
     // Ray 4: miss off to the side.
     assert(bvh_trace_impl(tris, aabb, meta, n, order, 10.0, 10.0, 0.0, 0.0, 0.0, 1.0, 0.0, 20.0, false, false, mut bh) == 0u32)
+
+    // Order-independent (t, prim_id) tie-breaking within eps=1e-6 (regression for R1 review bug #2):
+    // pid 0 sits at z=1.0, pid 1 sits at z=0.9999995 (5e-7 closer, within tie eps) -> pid 0 must win in both orders.
+    let tie_tris: [f32; 18] = [
+        -1.0, -1.0, 1.0,        0.0, 1.0, 1.0,        1.0, -1.0, 1.0,
+        -1.0, -1.0, 0.9999995,  0.0, 1.0, 0.9999995,  1.0, -1.0, 0.9999995,
+    ]
+    let mut tie_aabb = [0.0; 48]
+    let mut tie_meta = [0u32; 16]
+    let mut tie_ord = [0u32; 2]
+    let tn = bvh_build_impl(tie_tris, 2u32, mut tie_aabb, mut tie_meta, 8u32, mut tie_ord)
+    assert(tn >= 1u32)
+    let mut out_fwd = [0u32; 5]
+    let mut out_rev = [0u32; 5]
+    let mut out_bru = [0u32; 5]
+    let ord_fwd: [u32; 2] = [0u32, 1u32]
+    let ord_rev: [u32; 2] = [1u32, 0u32]
+    assert(bvh_trace_impl(tie_tris, tie_aabb, tie_meta, tn, ord_fwd, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, false, false, mut out_fwd) == 1u32)
+    assert(bvh_trace_impl(tie_tris, tie_aabb, tie_meta, tn, ord_rev, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, false, false, mut out_rev) == 1u32)
+    assert(bvh_brute_closest_impl(tie_tris, 2u32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, false, mut out_bru) == 1u32)
+    assert(out_fwd[1] == 0u32 && out_rev[1] == 0u32 && out_bru[1] == 0u32)
+    assert(out_fwd[2] == out_rev[2] && out_fwd[2] == out_bru[2])
 }

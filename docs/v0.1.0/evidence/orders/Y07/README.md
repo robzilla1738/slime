@@ -144,8 +144,8 @@ slime test packages/game_sdk/tests --backend jit
 GAME_SDK_WASM="$OUT/game_sdk_web/game_sdk.wasm" node --test packages/game_sdk/tests/review_birch_adversarial.mjs
 ```
 
-  - `game_sdk.wasm`: `35,099 B` raw / `11,843 B` gzip (`34,220 B` code, 12 web/shader artifacts built cleanly).
+  - `game_sdk.wasm`: `35,374 B` raw / `11,985 B` gzip (`34,495 B` code, 12 web/shader artifacts built cleanly; R2 fixes from PR #548 review).
   - `slime check packages/game_sdk --offline --locked`: `0 errors`.
-  - `slime test packages/game_sdk/tests`: **3/3 VM** (`25.61 ms`), **3/3 JIT** (`122.38 ms; compile 112.69 ms, run 0.22 ms`).
-  - `review_birch_adversarial.mjs`: **7/7 pass** (`192.22 ms`).
+  - `slime test packages/game_sdk/tests`: **3/3 VM** (`18.85 ms`), **3/3 JIT** (`162.52 ms; compile 150.92 ms, run 0.34 ms`), including R2 regressions (`NaN` ray origin with zero axis direction, `NaN`/`Inf` `px_range`, `NaN`-triangle AABB isolation, and order-independent `(t, prim_id)` tie-break within `1e-6` across BVH node/triangle bounds and brute oracle).
+  - `review_birch_adversarial.mjs`: **7/7 pass** (`118.82 ms`).
 - **Still open:** hardware-accelerated ray-query shader lowering on chips that expose RT pipelines, mid-range discrete GPU 1M-instance run, and multi-host 1M-tick lockstep (`plan.json` external hardware item).
