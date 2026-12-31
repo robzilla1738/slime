@@ -2,7 +2,7 @@ _slime_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local cmd="${COMP_WORDS[1]}"
   if [[ $COMP_CWORD -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "add audit bind branch build check ci compare completions context dap dev diff expand explain fix fmt gpu guide inspect keep lsp map mcp new notebook observe open package prove publish query repl replay restore rewind run script size test upgrade upgrade-diff vendor verify yank --help --version" -- "$cur") )
+    COMPREPLY=( $(compgen -W "add audit bind branch build check ci compare completions context dap dev diff expand explain fix fmt gpu guide inspect keep lsp map mcp new notebook observe open package prove publish query repl replay restore rewind run script size test upgrade upgrade-diff vendor verify verify-contracts yank --help --version" -- "$cur") )
     return 0
   fi
   case "$cmd" in
@@ -128,6 +128,9 @@ _slime_completions() {
       ;;
     verify)
       COMPREPLY=( $(compgen -W "--strict --forbid-trusted --json" -- "$cur") )
+      ;;
+    verify-contracts)
+      COMPREPLY=( $(compgen -W "--fn --emit-test --repo --emit-tests --timeout-ms --max-random --small-bound --no-solver --allow-bounded --dump-smt --json" -- "$cur") )
       ;;
     yank)
       COMPREPLY=( $(compgen -W "--registry" -- "$cur") )

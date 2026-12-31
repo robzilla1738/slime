@@ -1,0 +1,35 @@
+00000284 <step>:
+     284: 4048         	eors	r0, r1
+     286: f000 0101    	and	r1, r0, #0x1
+     28a: f3c0 0240    	ubfx	r2, r0, #0x1, #0x1
+     28e: 4411         	add	r1, r2
+     290: f3c0 0280    	ubfx	r2, r0, #0x2, #0x1
+     294: 4411         	add	r1, r2
+     296: f3c0 02c0    	ubfx	r2, r0, #0x3, #0x1
+     29a: 4411         	add	r1, r2
+     29c: f3c0 1200    	ubfx	r2, r0, #0x4, #0x1
+     2a0: 4411         	add	r1, r2
+     2a2: f3c0 1240    	ubfx	r2, r0, #0x5, #0x1
+     2a6: 4411         	add	r1, r2
+     2a8: f3c0 1280    	ubfx	r2, r0, #0x6, #0x1
+     2ac: 4411         	add	r1, r2
+     2ae: f3c0 12c0    	ubfx	r2, r0, #0x7, #0x1
+     2b2: 4411         	add	r1, r2
+     2b4: f3c0 2200    	ubfx	r2, r0, #0x8, #0x1
+     2b8: 4411         	add	r1, r2
+     2ba: f3c0 2240    	ubfx	r2, r0, #0x9, #0x1
+     2be: 4411         	add	r1, r2
+     2c0: f3c0 2280    	ubfx	r2, r0, #0xa, #0x1
+     2c4: 4411         	add	r1, r2
+     2c6: f3c0 22c0    	ubfx	r2, r0, #0xb, #0x1
+     2ca: 4411         	add	r1, r2
+     2cc: f3c0 3200    	ubfx	r2, r0, #0xc, #0x1
+     2d0: 4411         	add	r1, r2
+     2d2: f3c0 3240    	ubfx	r2, r0, #0xd, #0x1
+     2d6: 4411         	add	r1, r2
+     2d8: f3c0 3280    	ubfx	r2, r0, #0xe, #0x1
+     2dc: 4411         	add	r1, r2
+     2de: f3c0 30c0    	ubfx	r0, r0, #0xf, #0x1
+     2e2: 4408         	add	r0, r1
+     2e4: 4770         	bx	lr
+     2e6: d4d4         	bmi	0x292 <step+0xe>        @ imm = #-0x58

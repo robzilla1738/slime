@@ -253,8 +253,8 @@ fn grad_surface_syntax_emits_clear_diagnostics_for_invalid_uses() {
             "E_AD_RECURSION",
         ),
         (
-            "struct_param",
-            "@copy struct P { x: f64 }\nfn f(p: P) -> f64 { p.x * p.x }\npub fn main() -> i32 { let _ = grad(f)(P { x: 2.0 })\n 0 }\n",
+            "struct_param_enum_field",
+            "enum Mode { A, B }\n@copy struct P { x: f64, m: Mode }\nfn f(p: P) -> f64 { p.x * p.x }\npub fn main() -> i32 { let _ = grad(f)(P { x: 2.0, m: Mode.A })\n 0 }\n",
             "E_AD_UNSUPPORTED_TYPE",
         ),
         (

@@ -1,0 +1,15 @@
+//! K02 control loop 12: triangular nested loop (outer 6, inner j < i => 15 total inner steps).
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    let mut acc = state
+    let mut i = 0u32
+    while i < 6u32 {
+        let mut j = 0u32
+        while j < i {
+            acc = acc.wrapping_add((sample ^ i).wrapping_add(j))
+            j = j.wrapping_add(1u32)
+        }
+        i = i.wrapping_add(1u32)
+    }
+    acc
+}
