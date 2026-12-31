@@ -3328,6 +3328,7 @@ impl BindCtx<'_> {
                 turbofish = tf;
             } else {
                 if !is_trait_method
+                    && !is_async
                     && owner.is_none()
                     && self.try_emit_generic_free_fn_shims(crate_idx, name, f, mod_path) > 0
                 {

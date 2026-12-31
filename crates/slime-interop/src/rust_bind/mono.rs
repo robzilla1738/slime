@@ -5,7 +5,7 @@
 use super::traits::{STD_CLONE, STD_DEBUG, STD_DEFAULT, STD_DISPLAY, STD_ORD, STD_PARTIAL_EQ, STD_SEND, STD_SIZED, STD_SYNC, STD_UNPIN};
 use super::*;
 
-const STD_COPY: &[&[&str]] = &[&["core", "marker", "Copy"], &["std", "marker", "Copy"]];
+pub(super) const STD_COPY: &[&[&str]] = &[&["core", "marker", "Copy"], &["std", "marker", "Copy"]];
 pub(super) const STD_EQ: &[&[&str]] = &[&["core", "cmp", "Eq"], &["std", "cmp", "Eq"]];
 pub(super) const STD_PARTIAL_ORD: &[&[&str]] = &[
     &["core", "cmp", "PartialOrd"],

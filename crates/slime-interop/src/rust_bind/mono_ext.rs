@@ -9,9 +9,9 @@
 
 use super::mono::{
     is_allowed_scalar_bound, is_assoc_item_of, is_generic_param, is_marker_bound, is_sized_bound,
-    STD_EQ, STD_HASH,
+    STD_COPY, STD_EQ, STD_HASH,
 };
-use super::traits::{STD_CLONE, STD_DEBUG, STD_DEFAULT, STD_PARTIAL_EQ, STD_SIZED};
+use super::traits::{STD_CLONE, STD_DEFAULT, STD_PARTIAL_EQ, STD_SIZED};
 use super::*;
 
 const STD_INTO_ITERATOR: &[&[&str]] = &[
@@ -22,6 +22,7 @@ const STD_INTO_ITERATOR: &[&[&str]] = &[
 ];
 const STD_ALLOCATOR: &[&[&str]] = &[
     &["core", "alloc", "Allocator"],
+    &["alloc", "alloc", "Allocator"],
     &["std", "alloc", "Allocator"],
 ];
 const STD_BUILD_HASHER: &[&[&str]] = &[
@@ -58,7 +59,7 @@ pub(super) struct MapSetMonoSpec {
     pub rust_call_path: String,
     pub key_param: String,
     pub val_param: Option<String>,
-    pub defaulted_params: BTreeSet<String>,
+    pub default_types: Vec<(String, Json)>,
     pub key_is_string: bool,
 }
 
@@ -68,9 +69,224 @@ pub(super) struct MapSetMonoContext {
     pub slime_name: String,
     pub key_param: String,
     pub val_param: Option<String>,
+    pub default_types: Vec<(String, Json)>,
+    pub impl_default_slots: Vec<Option<String>>,
+}
+
+#[derive(Clone, Copy)]
+enum MapSetBoundKind {
+    KeyString,
+    CopyValue,
+    DefaultParam,
+}
+
+fn has_no_trait_args(tr: &Json) -> bool {
+    let Some(args) = tr.get("args") else {
+        return true;
+    };
+    if matches!(args, Json::Null) {
+        return true;
+    }
+    let Some(ab) = args.get("angle_bracketed") else {
+        return false;
+    };
+    ab.get("args")
+        .and_then(Json::as_array)
+        .map_or(true, Vec::is_empty)
+        && ab
+            .get("constraints")
+            .and_then(Json::as_array)
+            .map_or(true, Vec::is_empty)
+}
+
+fn is_plain_trait_bound(tb: &Json) -> bool {
+    tb.get("generic_params")
+        .and_then(Json::as_array)
+        .map_or(true, Vec::is_empty)
+        && tb
+            .get("modifier")
+            .and_then(Json::as_str)
+            .map_or(true, |m| m == "none")
+}
+
+fn is_maybe_sized_bound(b: &Json) -> bool {
+    let Some(tb) = b.get("trait_bound") else {
+        return false;
+    };
+    is_sized_bound(b)
+        && tb
+            .get("generic_params")
+            .and_then(Json::as_array)
+            .map_or(true, Vec::is_empty)
+        && tb.get("modifier").and_then(Json::as_str) == Some("maybe")
+}
+
+fn json_eq_exact(a: &Json, b: &Json) -> bool {
+    match (a, b) {
+        (Json::Null, Json::Null) => true,
+        (Json::Bool(x), Json::Bool(y)) => x == y,
+        (Json::Num(x), Json::Num(y)) => x == y,
+        (Json::Str(x), Json::Str(y)) => x == y,
+        (Json::Arr(x), Json::Arr(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_eq_exact(p, q))
+        }
+        (Json::Obj(x), Json::Obj(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| json_eq_exact(v, w)))
+        }
+        _ => false,
+    }
+}
+
+fn rustdoc_args_eq(a: Option<&Json>, b: Option<&Json>) -> bool {
+    fn norm(opt: Option<&Json>) -> Option<(&[Json], &[Json])> {
+        let Some(v) = opt else {
+            return Some((&[], &[]));
+        };
+        if matches!(v, Json::Null) {
+            return Some((&[], &[]));
+        }
+        let ab = v.get("angle_bracketed")?;
+        let args = ab.get("args").and_then(Json::as_array).map(Vec::as_slice).unwrap_or(&[]);
+        let csts = ab
+            .get("constraints")
+            .and_then(Json::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        Some((args, csts))
+    }
+    let (Some((aa, ac)), Some((ba, bc))) = (norm(a), norm(b)) else {
+        return false;
+    };
+    if aa.len() != ba.len() || ac.len() != bc.len() {
+        return false;
+    }
+    let args_ok = aa.iter().zip(ba).all(|(x, y)| match (x.get("type"), y.get("type")) {
+        (Some(xt), Some(yt)) => rustdoc_ty_eq(xt, yt),
+        (None, None) => json_eq_exact(x, y),
+        _ => false,
+    });
+    args_ok && ac.iter().zip(bc).all(|(x, y)| json_eq_exact(x, y))
+}
+
+fn rustdoc_ty_eq(a: &Json, b: &Json) -> bool {
+    if let (Some(ar), Some(br)) = (a.get("resolved_path"), b.get("resolved_path")) {
+        return ar.get("id").and_then(Json::as_id) == br.get("id").and_then(Json::as_id)
+            && ar.get("id").is_some()
+            && rustdoc_args_eq(ar.get("args"), br.get("args"));
+    }
+    if let (Some(ap), Some(bp)) = (a.get("primitive").and_then(Json::as_str), b.get("primitive").and_then(Json::as_str)) {
+        return ap == bp;
+    }
+    if let (Some(ag), Some(bg)) = (a.get("generic").and_then(Json::as_str), b.get("generic").and_then(Json::as_str)) {
+        return ag == bg;
+    }
+    if let (Some(at), Some(bt)) = (a.get("tuple").and_then(Json::as_array), b.get("tuple").and_then(Json::as_array)) {
+        return at.len() == bt.len() && at.iter().zip(bt).all(|(x, y)| rustdoc_ty_eq(x, y));
+    }
+    if let (Some(as_), Some(bs)) = (a.get("slice"), b.get("slice")) {
+        return rustdoc_ty_eq(as_, bs);
+    }
+    if let (Some(aa), Some(ba)) = (a.get("array"), b.get("array")) {
+        return aa
+            .get("len")
+            .zip(ba.get("len"))
+            .is_some_and(|(x, y)| json_eq_exact(x, y))
+            && aa
+                .get("type")
+                .zip(ba.get("type"))
+                .is_some_and(|(x, y)| rustdoc_ty_eq(x, y));
+    }
+    false
+}
+
+fn ty_contains_generic(ty: &Json, name: &str) -> bool {
+    match ty {
+        Json::Obj(m) => {
+            if m.get("generic").and_then(Json::as_str) == Some(name) {
+                return true;
+            }
+            m.values().any(|v| ty_contains_generic(v, name))
+        }
+        Json::Arr(a) => a.iter().any(|v| ty_contains_generic(v, name)),
+        _ => false,
+    }
+}
+
+fn is_shared_ref_to_generic(ty: &Json, name: &str) -> bool {
+    let Some(br) = ty.get("borrowed_ref") else {
+        return false;
+    };
+    !br.get("is_mutable").and_then(Json::as_bool).unwrap_or(false)
+        && br.get("type").is_some_and(|t| is_generic_param(t, name))
 }
 
 impl MapSetMonoContext {
+    fn match_for_type(
+        &self,
+        crate_idx: usize,
+        rp: &Json,
+        imp_generics: Option<&Json>,
+    ) -> Option<Vec<Option<String>>> {
+        let id = rp.get("id").and_then(Json::as_id)?;
+        if crate_idx != self.orig_key.crate_idx || id != self.orig_key.id {
+            return None;
+        }
+        let args = rp
+            .get("args")
+            .and_then(|a| a.get("angle_bracketed"))
+            .and_then(|ab| ab.get("args"))
+            .and_then(Json::as_array)?;
+        let expected_req = if self.val_param.is_some() { 2 } else { 1 };
+        if args.len() < expected_req || args.len() > expected_req + self.default_types.len() {
+            return None;
+        }
+        if args[0].get("type")?.get("generic").and_then(Json::as_str)? != self.key_param {
+            return None;
+        }
+        if let Some(vp) = &self.val_param {
+            if args[1].get("type")?.get("generic").and_then(Json::as_str)? != vp {
+                return None;
+            }
+        }
+        let mut declared_defaults = BTreeSet::new();
+        if let Some(params) = imp_generics.and_then(|g| g.get("params")).and_then(Json::as_array) {
+            for p in params {
+                let kind = p.get("kind")?;
+                if kind.get("lifetime").is_some() || kind.get("const").is_some() {
+                    return None;
+                }
+                let Some(tp) = kind.get("type") else {
+                    continue;
+                };
+                if tp.get("is_synthetic").and_then(Json::as_bool).unwrap_or(false) {
+                    continue;
+                }
+                let pname = p.get("name")?.as_str()?;
+                if pname != self.key_param && self.val_param.as_deref() != Some(pname) {
+                    declared_defaults.insert(pname.to_owned());
+                }
+            }
+        }
+        let mut seen_default_params = BTreeSet::new();
+        let mut slots = vec![None; self.default_types.len()];
+        for (idx, arg) in args[expected_req..].iter().enumerate() {
+            let arg_ty = arg.get("type")?;
+            if let Some(g) = arg_ty.get("generic").and_then(Json::as_str) {
+                if declared_defaults.contains(g) && seen_default_params.insert(g.to_owned()) {
+                    slots[idx] = Some(g.to_owned());
+                    continue;
+                }
+                return None;
+            }
+            if !rustdoc_ty_eq(arg_ty, &self.default_types[idx].1) {
+                return None;
+            }
+        }
+        Some(slots)
+    }
+
     pub(super) fn resolve_self_struct(&self, crate_idx: usize, rp: &Json) -> Option<MappedType> {
         let id = rp.get("id").and_then(Json::as_id)?;
         if crate_idx != self.orig_key.crate_idx || id != self.orig_key.id {
@@ -82,7 +298,7 @@ impl MapSetMonoContext {
             .and_then(|ab| ab.get("args"))
             .and_then(Json::as_array)?;
         let expected_req = if self.val_param.is_some() { 2 } else { 1 };
-        if args.len() < expected_req {
+        if args.len() < expected_req || args.len() > expected_req + self.default_types.len() {
             return None;
         }
         if args[0].get("type")?.get("generic").and_then(Json::as_str)? != self.key_param {
@@ -93,6 +309,17 @@ impl MapSetMonoContext {
                 return None;
             }
         }
+        for (idx, arg) in args[expected_req..].iter().enumerate() {
+            let arg_ty = arg.get("type")?;
+            let matches_slot = self
+                .impl_default_slots
+                .get(idx)
+                .and_then(Option::as_deref)
+                .is_some_and(|p| is_generic_param(arg_ty, p));
+            if !matches_slot && !rustdoc_ty_eq(arg_ty, &self.default_types[idx].1) {
+                return None;
+            }
+        }
         Some(MappedType::Handle {
             slime: self.slime_name.clone(),
             key: Some(self.synth_key.clone()),
@@ -100,12 +327,17 @@ impl MapSetMonoContext {
     }
 }
 
-/// Partition non-synthetic generic params of a struct into `(required, defaulted)`.
+struct StructTypeParams {
+    required: Vec<String>,
+    defaulted: Vec<(String, Json)>,
+}
+
+/// Partition non-synthetic generic params of a struct into required and defaulted type params.
 /// Rejects lifetimes and const generics so `S::<K, V>` / `S::<K>` syntax stays exact.
-fn struct_type_params_with_defaults(generics: Option<&Json>) -> Option<(Vec<String>, BTreeSet<String>)> {
+fn struct_type_params_with_defaults(generics: Option<&Json>) -> Option<StructTypeParams> {
     let params = generics?.get("params")?.as_array()?;
     let mut required = Vec::new();
-    let mut defaulted = BTreeSet::new();
+    let mut defaulted = Vec::new();
     for p in params {
         let kind = p.get("kind")?;
         if kind.get("lifetime").is_some() || kind.get("const").is_some() {
@@ -118,13 +350,16 @@ fn struct_type_params_with_defaults(generics: Option<&Json>) -> Option<(Vec<Stri
             continue;
         }
         let name = p.get("name")?.as_str()?.to_owned();
-        if tp.get("default").is_some_and(|d| !matches!(d, Json::Null)) {
-            defaulted.insert(name);
+        if let Some(def_ty) = tp.get("default").filter(|d| !matches!(d, Json::Null)) {
+            defaulted.push((name, def_ty.clone()));
         } else {
+            if !defaulted.is_empty() {
+                return None;
+            }
             required.push(name);
         }
     }
-    Some((required, defaulted))
+    Some(StructTypeParams { required, defaulted })
 }
 
 fn collect_param_bounds(generics: Option<&Json>, pname: &str) -> Option<Vec<Json>> {
@@ -182,8 +417,8 @@ fn is_allocator_bound(doc: &CrateDoc, tid: &str) -> bool {
     };
     let is_ext_alloc = entry
         .get("crate_id")
-        .and_then(Json::as_u64)
-        .and_then(|cid| doc.external_crates.get(&cid.to_string()))
+        .and_then(Json::as_id)
+        .and_then(|cid| doc.external_crates.get(&cid))
         .is_some_and(|n| n == "allocator_api2");
     if !is_ext_alloc {
         return false;
@@ -193,7 +428,11 @@ fn is_allocator_bound(doc: &CrateDoc, tid: &str) -> bool {
         .and_then(Json::as_array)
         .is_some_and(|segs| {
             let names: Vec<&str> = segs.iter().filter_map(Json::as_str).collect();
-            names == ["allocator_api2", "alloc", "Allocator"]
+            matches!(
+                names.as_slice(),
+                ["allocator_api2", "alloc", "Allocator"]
+                    | ["allocator_api2", "stable", "alloc", "Allocator"]
+            )
         })
 }
 
@@ -204,8 +443,8 @@ fn is_equivalent_trait(doc: &CrateDoc, tr: &Json) -> bool {
             if let Some(entry) = doc.paths.as_ref().and_then(|pm| pm.get(&id)) {
                 let is_eq_crate = entry
                     .get("crate_id")
-                    .and_then(Json::as_u64)
-                    .and_then(|cid| doc.external_crates.get(&cid.to_string()))
+                    .and_then(Json::as_id)
+                    .and_then(|cid| doc.external_crates.get(&cid))
                     .is_some_and(|n| n == "equivalent");
                 if is_eq_crate {
                     return true;
@@ -221,12 +460,13 @@ fn impl_requires_eq_and_hash(doc: &CrateDoc, s: &Json, key_param: &str) -> bool 
         return false;
     };
     for iid in impls {
-        let Some(imp) = iid
-            .as_id()
-            .and_then(|id| doc.index.get(&id))
-            .and_then(|it| it.get("inner"))
-            .and_then(|i| i.get("impl"))
-        else {
+        let Some(imp_item) = iid.as_id().and_then(|id| doc.index.get(&id)) else {
+            continue;
+        };
+        if is_doc_hidden(imp_item) {
+            continue;
+        }
+        let Some(imp) = imp_item.get("inner").and_then(|i| i.get("impl")) else {
             continue;
         };
         if imp.get("trait").is_some_and(|t| !matches!(t, Json::Null))
@@ -263,8 +503,24 @@ fn check_map_set_impl_predicates(
     generics: Option<&Json>,
     key_param: &str,
     val_param: Option<&str>,
-    defaulted: &BTreeSet<String>,
+    key_is_string: bool,
+    impl_default_params: &BTreeSet<String>,
 ) -> bool {
+    let bound_kind_for = |pname: &str| -> Option<MapSetBoundKind> {
+        if pname == key_param {
+            Some(if key_is_string {
+                MapSetBoundKind::KeyString
+            } else {
+                MapSetBoundKind::CopyValue
+            })
+        } else if val_param == Some(pname) {
+            Some(MapSetBoundKind::CopyValue)
+        } else if impl_default_params.contains(pname) {
+            Some(MapSetBoundKind::DefaultParam)
+        } else {
+            None
+        }
+    };
     let Some(g) = generics else { return true };
     if let Some(params) = g.get("params").and_then(Json::as_array) {
         for p in params {
@@ -279,14 +535,12 @@ fn check_map_set_impl_predicates(
             let Some(pname) = p.get("name").and_then(Json::as_str) else {
                 return false;
             };
-            let is_kv = pname == key_param || val_param == Some(pname);
-            let is_def = defaulted.contains(pname);
-            if !is_kv && !is_def {
+            let Some(bkind) = bound_kind_for(pname) else {
                 return false;
-            }
+            };
             let bs = tp.get("bounds").and_then(Json::as_array).map(Vec::as_slice).unwrap_or(&[]);
             for b in bs {
-                if !map_set_bound_ok(doc, b, is_def) {
+                if !map_set_bound_ok(doc, b, bkind) {
                     return false;
                 }
             }
@@ -307,15 +561,13 @@ fn check_map_set_impl_predicates(
             let Some(pname) = bp.get("type").and_then(|t| t.get("generic")).and_then(Json::as_str) else {
                 return false;
             };
-            let is_kv = pname == key_param || val_param == Some(pname);
-            let is_def = defaulted.contains(pname);
-            if !is_kv && !is_def {
+            let Some(bkind) = bound_kind_for(pname) else {
                 return false;
-            }
+            };
             let Some(bs) = bp.get("bounds").and_then(Json::as_array) else {
                 return false;
             };
-            if !bs.iter().all(|b| map_set_bound_ok(doc, b, is_def)) {
+            if !bs.iter().all(|b| map_set_bound_ok(doc, b, bkind)) {
                 return false;
             }
         }
@@ -323,52 +575,54 @@ fn check_map_set_impl_predicates(
     true
 }
 
-fn map_set_bound_ok(doc: &CrateDoc, b: &Json, allow_default_bounds: bool) -> bool {
+fn map_set_bound_ok(doc: &CrateDoc, b: &Json, kind: MapSetBoundKind) -> bool {
     if let Some(outlives) = b.get("outlives").and_then(Json::as_str) {
         return outlives == "'static";
     }
     let Some(tb) = b.get("trait_bound") else {
         return false;
     };
-    if tb
-        .get("generic_params")
-        .and_then(Json::as_array)
-        .is_some_and(|gp| !gp.is_empty())
-    {
+    if !is_plain_trait_bound(tb) {
         return false;
     }
     let Some(tr) = tb.get("trait") else {
         return false;
     };
+    if !has_no_trait_args(tr) {
+        return false;
+    }
     let Some(tid) = tr.get("id").and_then(Json::as_id) else {
         return false;
     };
-    if is_allowed_scalar_bound(doc, &tid)
-        || is_std_item(doc, &tid, STD_CLONE)
-        || is_std_item(doc, &tid, STD_DEBUG)
-        || is_std_item(doc, &tid, STD_DEFAULT)
-    {
-        return true;
+    let is_copy = is_std_item(doc, &tid, STD_COPY);
+    match kind {
+        MapSetBoundKind::KeyString => !is_copy && is_allowed_scalar_bound(doc, &tid),
+        MapSetBoundKind::CopyValue => is_allowed_scalar_bound(doc, &tid),
+        MapSetBoundKind::DefaultParam => {
+            (!is_copy && is_allowed_scalar_bound(doc, &tid))
+                || is_build_hasher_bound(doc, &tid)
+                || is_allocator_bound(doc, &tid)
+                || is_marker_bound(doc, &tid)
+        }
     }
-    if allow_default_bounds {
-        return is_build_hasher_bound(doc, &tid)
-            || is_allocator_bound(doc, &tid)
-            || is_marker_bound(doc, &tid);
-    }
-    false
 }
 
 /// Checks if a method's generic params represent at most one lookup param `Q`
-/// bounded by `Equivalent<K>` or `K: Borrow<Q>`, returning `Some(Some("Q"))` for lookup methods,
-/// `Some(None)` for non-generic methods, or `None` if unsupported.
+/// bounded by `Equivalent<K>` or `K: Borrow<Q>` (and `?Sized` when substituting `str`),
+/// used strictly as shared `&Q` input(s) and never in output position.
 fn map_set_method_query_param(
     doc: &CrateDoc,
     generics: Option<&Json>,
+    sig: &Json,
     key_param: &str,
-    defaulted: &BTreeSet<String>,
+    key_is_string: bool,
+    impl_default_params: &BTreeSet<String>,
 ) -> Option<Option<String>> {
     let Some(g) = generics else { return Some(None) };
     let mut query_param: Option<String> = None;
+    let mut has_lookup_link = false;
+    let mut has_maybe_sized = false;
+    let mut has_explicit_sized = false;
     if let Some(params) = g.get("params").and_then(Json::as_array) {
         for p in params {
             let kind = p.get("kind")?;
@@ -387,8 +641,18 @@ fn map_set_method_query_param(
                 return None;
             }
             if let Some(bs) = tp.get("bounds").and_then(Json::as_array) {
-                if !bs.iter().all(|b| is_query_bound_ok(doc, b, key_param)) {
-                    return None;
+                for b in bs {
+                    if !check_query_bound(
+                        doc,
+                        b,
+                        key_param,
+                        key_is_string,
+                        &mut has_lookup_link,
+                        &mut has_maybe_sized,
+                        &mut has_explicit_sized,
+                    ) {
+                        return None;
+                    }
                 }
             }
             query_param = Some(pname);
@@ -407,37 +671,51 @@ fn map_set_method_query_param(
             let pname = bp.get("type")?.get("generic")?.as_str()?;
             let bs = bp.get("bounds")?.as_array()?;
             if Some(pname) == query_param.as_deref() {
-                if !bs.iter().all(|b| is_query_bound_ok(doc, b, key_param)) {
-                    return None;
+                for b in bs {
+                    if !check_query_bound(
+                        doc,
+                        b,
+                        key_param,
+                        key_is_string,
+                        &mut has_lookup_link,
+                        &mut has_maybe_sized,
+                        &mut has_explicit_sized,
+                    ) {
+                        return None;
+                    }
                 }
             } else if pname == key_param {
                 let q = query_param.as_deref()?;
-                let borrow_ok = bs.iter().all(|b| {
-                    let Some(tr) = b.get("trait_bound").and_then(|tb| tb.get("trait")) else {
-                        return false;
-                    };
-                    let Some(tid) = tr.get("id").and_then(Json::as_id) else {
-                        return false;
-                    };
-                    if is_allowed_scalar_bound(doc, &tid) {
-                        return true;
+                let key_kind = if key_is_string {
+                    MapSetBoundKind::KeyString
+                } else {
+                    MapSetBoundKind::CopyValue
+                };
+                for b in bs {
+                    let tb = b.get("trait_bound")?;
+                    if !is_plain_trait_bound(tb) {
+                        return None;
                     }
-                    is_std_item(doc, &tid, STD_BORROW)
-                        && tr
+                    let tr = tb.get("trait")?;
+                    let tid = tr.get("id").and_then(Json::as_id)?;
+                    if is_std_item(doc, &tid, STD_BORROW) {
+                        let args = tr
                             .get("args")
                             .and_then(|a| a.get("angle_bracketed"))
                             .and_then(|ab| ab.get("args"))
-                            .and_then(Json::as_array)
-                            .is_some_and(|args| {
-                                args.len() == 1
-                                    && args[0].get("type").is_some_and(|t| is_generic_param(t, q))
-                            })
-                });
-                if !borrow_ok {
-                    return None;
+                            .and_then(Json::as_array)?;
+                        if args.len() != 1
+                            || !args[0].get("type").is_some_and(|t| is_generic_param(t, q))
+                        {
+                            return None;
+                        }
+                        has_lookup_link = true;
+                    } else if !map_set_bound_ok(doc, b, key_kind) {
+                        return None;
+                    }
                 }
-            } else if defaulted.contains(pname) {
-                if !bs.iter().all(|b| map_set_bound_ok(doc, b, true)) {
+            } else if impl_default_params.contains(pname) {
+                if !bs.iter().all(|b| map_set_bound_ok(doc, b, MapSetBoundKind::DefaultParam)) {
                     return None;
                 }
             } else {
@@ -445,22 +723,55 @@ fn map_set_method_query_param(
             }
         }
     }
+    if let Some(q) = query_param.as_deref() {
+        if !has_lookup_link {
+            return None;
+        }
+        if key_is_string && (!has_maybe_sized || has_explicit_sized) {
+            return None;
+        }
+        let inputs = sig.get("inputs").and_then(Json::as_array)?;
+        let mut used_as_shared_ref = false;
+        for entry in inputs {
+            let ty = entry.as_array().and_then(|p| p.get(1))?;
+            if is_shared_ref_to_generic(ty, q) {
+                used_as_shared_ref = true;
+            } else if ty_contains_generic(ty, q) {
+                return None;
+            }
+        }
+        if !used_as_shared_ref {
+            return None;
+        }
+        if sig.get("output").is_some_and(|o| ty_contains_generic(o, q)) {
+            return None;
+        }
+    }
     Some(query_param)
 }
 
-fn is_query_bound_ok(doc: &CrateDoc, b: &Json, key_param: &str) -> bool {
+fn check_query_bound(
+    doc: &CrateDoc,
+    b: &Json,
+    key_param: &str,
+    key_is_string: bool,
+    has_lookup_link: &mut bool,
+    has_maybe_sized: &mut bool,
+    has_explicit_sized: &mut bool,
+) -> bool {
+    if is_maybe_sized_bound(b) {
+        *has_maybe_sized = true;
+        return true;
+    }
     let Some(tb) = b.get("trait_bound") else {
         return false;
     };
-    if tb
-        .get("generic_params")
-        .and_then(Json::as_array)
-        .is_some_and(|gp| !gp.is_empty())
-    {
+    if !is_plain_trait_bound(tb) {
         return false;
     }
     if is_sized_bound(b) {
-        return true;
+        *has_explicit_sized = true;
+        return !key_is_string;
     }
     let Some(tr) = tb.get("trait") else {
         return false;
@@ -468,11 +779,8 @@ fn is_query_bound_ok(doc: &CrateDoc, b: &Json, key_param: &str) -> bool {
     let Some(tid) = tr.get("id").and_then(Json::as_id) else {
         return false;
     };
-    if is_allowed_scalar_bound(doc, &tid) {
-        return true;
-    }
-    is_equivalent_trait(doc, tr)
-        && tr
+    if is_equivalent_trait(doc, tr) {
+        let ok = tr
             .get("args")
             .and_then(|a| a.get("angle_bracketed"))
             .and_then(|ab| ab.get("args"))
@@ -482,7 +790,23 @@ fn is_query_bound_ok(doc: &CrateDoc, b: &Json, key_param: &str) -> bool {
                     && args[0]
                         .get("type")
                         .is_some_and(|t| is_generic_param(t, key_param))
-            })
+            });
+        if ok {
+            *has_lookup_link = true;
+        }
+        return ok;
+    }
+    if !has_no_trait_args(tr) {
+        return false;
+    }
+    if key_is_string
+        && (is_std_item(doc, &tid, STD_COPY)
+            || is_std_item(doc, &tid, STD_CLONE)
+            || is_std_item(doc, &tid, STD_DEFAULT))
+    {
+        return false;
+    }
+    is_allowed_scalar_bound(doc, &tid)
 }
 
 /// Returns concrete primitive names (`"u8"`, `"u32"`, `"i64"`, ...) proven to implement
@@ -500,12 +824,13 @@ fn trait_scalar_impls(doc: &CrateDoc, trait_id: &str) -> BTreeSet<String> {
         return out;
     };
     for iid in impls {
-        let Some(imp) = iid
-            .as_id()
-            .and_then(|id| doc.index.get(&id))
-            .and_then(|it| it.get("inner"))
-            .and_then(|i| i.get("impl"))
-        else {
+        let Some(imp_item) = iid.as_id().and_then(|id| doc.index.get(&id)) else {
+            continue;
+        };
+        if is_doc_hidden(imp_item) {
+            continue;
+        }
+        let Some(imp) = imp_item.get("inner").and_then(|i| i.get("impl")) else {
             continue;
         };
         if imp.get("is_negative").and_then(Json::as_bool).unwrap_or(false)
@@ -668,7 +993,9 @@ impl BindCtx<'_> {
             if is_unsized_struct(&doc.index, s) {
                 continue;
             }
-            let Some((req, defaulted)) = struct_type_params_with_defaults(s.get("generics")) else {
+            let Some(StructTypeParams { required: req, defaulted: default_types }) =
+                struct_type_params_with_defaults(s.get("generics"))
+            else {
                 continue;
             };
             if !(req.len() == 1 || req.len() == 2) {
@@ -712,7 +1039,7 @@ impl BindCtx<'_> {
                     rust_call_path,
                     key_param: key_param.clone(),
                     val_param: val_param.clone(),
-                    defaulted_params: defaulted.clone(),
+                    default_types: default_types.clone(),
                     key_is_string,
                 });
             }
@@ -723,59 +1050,6 @@ impl BindCtx<'_> {
         let specs = std::mem::take(&mut self.map_set_mono_structs);
         let prefix = sanitize_ident(&self.crate_name);
         for spec in specs {
-            let tag = if spec.val_param.is_some() {
-                if spec.key_is_string { "String_i64" } else { "i64_i64" }
-            } else if spec.key_is_string {
-                "String"
-            } else {
-                "i64"
-            };
-            let owner_export = format!("{}_{tag}", spec.export_name);
-            let drop_sym = self.alloc_c_sym(sym_with_mod(&prefix, &spec.mod_path, Some(&owner_export), "drop"));
-            let mut def = format!(
-                "// Concrete monomorphization of `{}` as `{}`\n",
-                spec.export_name, spec.rust_ty_path
-            );
-            let _ = writeln!(def, "extern \"c\" fn {drop_sym}(ptr: MutPtr<u8>)");
-            let _ = writeln!(def, "@linear\npub struct {} {{ raw: MutPtr<u8> }}", spec.slime_name);
-            let _ = writeln!(def, "impl {} {{", spec.slime_name);
-            let _ = writeln!(def, "    pub fn as_ptr(self) -> MutPtr<u8> {{ self.raw }}");
-            let _ = writeln!(def, "    pub fn close(take self) {{");
-            let _ = writeln!(def, "        let {} {{ raw }} = self", spec.slime_name);
-            let _ = writeln!(def, "        {drop_sym}(raw)");
-            let _ = writeln!(def, "    }}");
-            let _ = writeln!(def, "}}");
-            self.emitted_struct_defs.push(def);
-            self.emitted_shims.push(format!(
-                "#[no_mangle] pub extern \"C\" fn {drop_sym}(ptr: *mut core::ffi::c_void) {{\n    if !ptr.is_null() {{ let _ = catch_unwind(AssertUnwindSafe(|| unsafe {{ drop(Box::from_raw(ptr as *mut {})); }})); }}\n}}",
-                spec.rust_ty_path
-            ));
-            self.audit_symbols.push(AuditSymbol {
-                name: drop_sym,
-                params: vec![AuditParam {
-                    name: "ptr".to_owned(),
-                    ty: "MutPtr<u8>".to_owned(),
-                    pointer_kind: Some(PointerKind::MutPtr),
-                }],
-                ret_ty: "()".to_owned(),
-                ret_pointer_kind: None,
-                raw_ptr_count: 1,
-                has_mut_ptr: true,
-                has_callback: false,
-                capability: Some("RustFfi".to_owned()),
-                fidelity: AuditFidelity::BoundaryTainted,
-                reason: "drops monomorphized Eq+Hash collection handle via MutPtr".to_owned(),
-            });
-            self.report.wrapped_handles += 1;
-
-            self.map_set_active = Some(MapSetMonoContext {
-                orig_key: spec.orig_key.clone(),
-                synth_key: spec.synth_key.clone(),
-                slime_name: spec.slime_name.clone(),
-                key_param: spec.key_param.clone(),
-                val_param: spec.val_param.clone(),
-            });
-
             let impls = self.crates[spec.orig_key.crate_idx]
                 .index
                 .get(&spec.orig_key.id)
@@ -801,6 +1075,7 @@ impl BindCtx<'_> {
                 key: Some(spec.synth_key.clone()),
             };
             let mut seen_methods = BTreeSet::new();
+            let mut pending_methods = Vec::new();
 
             for iid in impls {
                 let doc = &self.crates[spec.orig_key.crate_idx];
@@ -820,26 +1095,40 @@ impl BindCtx<'_> {
                 {
                     continue;
                 }
-                let for_matches = imp
+                let probe_ctx = MapSetMonoContext {
+                    orig_key: spec.orig_key.clone(),
+                    synth_key: spec.synth_key.clone(),
+                    slime_name: spec.slime_name.clone(),
+                    key_param: spec.key_param.clone(),
+                    val_param: spec.val_param.clone(),
+                    default_types: spec.default_types.clone(),
+                    impl_default_slots: Vec::new(),
+                };
+                let Some(impl_default_slots) = imp
                     .get("for")
                     .and_then(|f| f.get("resolved_path"))
-                    .is_some_and(|rp| {
-                        self.map_set_active
-                            .as_ref()
-                            .and_then(|mc| mc.resolve_self_struct(spec.orig_key.crate_idx, rp))
-                            .is_some()
-                    });
-                if !for_matches
-                    || !check_map_set_impl_predicates(
-                        &self.crates[spec.orig_key.crate_idx],
-                        imp.get("generics"),
-                        &spec.key_param,
-                        spec.val_param.as_deref(),
-                        &spec.defaulted_params,
-                    )
-                {
+                    .and_then(|rp| probe_ctx.match_for_type(spec.orig_key.crate_idx, rp, imp.get("generics")))
+                else {
+                    continue;
+                };
+                let impl_default_params: BTreeSet<String> = impl_default_slots
+                    .iter()
+                    .filter_map(|s| s.clone())
+                    .collect();
+                if !check_map_set_impl_predicates(
+                    &self.crates[spec.orig_key.crate_idx],
+                    imp.get("generics"),
+                    &spec.key_param,
+                    spec.val_param.as_deref(),
+                    spec.key_is_string,
+                    &impl_default_params,
+                ) {
                     continue;
                 }
+                self.map_set_active = Some(MapSetMonoContext {
+                    impl_default_slots,
+                    ..probe_ctx
+                });
                 let items = imp.get("items").and_then(Json::as_array).cloned().unwrap_or_default();
                 for mid in items {
                     let doc = &self.crates[spec.orig_key.crate_idx];
@@ -863,18 +1152,20 @@ impl BindCtx<'_> {
                     {
                         continue;
                     }
-                    let Some(query_param) = map_set_method_query_param(
-                        doc,
-                        f.get("generics"),
-                        &spec.key_param,
-                        &spec.defaulted_params,
-                    ) else {
-                        continue;
-                    };
                     let Some(sig) = f.get("sig") else { continue };
                     if sig.get("is_c_variadic").and_then(Json::as_bool).unwrap_or(false) {
                         continue;
                     }
+                    let Some(query_param) = map_set_method_query_param(
+                        doc,
+                        f.get("generics"),
+                        sig,
+                        &spec.key_param,
+                        spec.key_is_string,
+                        &impl_default_params,
+                    ) else {
+                        continue;
+                    };
                     let Some(inputs) = sig.get("inputs").and_then(Json::as_array) else {
                         continue;
                     };
@@ -938,30 +1229,84 @@ impl BindCtx<'_> {
                     let Ok(built) = self.build_shim_call(&target, &params, &ret, false, false) else {
                         continue;
                     };
-                    let sym = self.alloc_c_sym(sym_with_mod(&prefix, &spec.mod_path, Some(&owner_export), &mname));
-                    let slime_params = built
-                        .c_params
-                        .iter()
-                        .map(|p| format!("{}: {}", p.name, p.slime_ty))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    self.emitted_fns
-                        .push(format!("extern \"c\" fn {sym}({slime_params}) -> {}\n", built.slime_ret));
-                    self.emitted_shims.push(built.rust_code.replace("__SYM__", &sym));
-                    for h in &built.free_helpers {
-                        self.used_free_helpers.insert(h.clone());
-                    }
-                    self.report.wrapped_methods += 1;
-                    self.record_audit_symbol(
-                        sym,
-                        &built,
-                        false,
-                        "monomorphized Eq+Hash collection method shim with catch_unwind",
-                    );
-                    seen_methods.insert(mname);
+                    seen_methods.insert(mname.clone());
+                    pending_methods.push((mname, built));
                 }
+                self.map_set_active = None;
             }
-            self.map_set_active = None;
+            if pending_methods.is_empty() {
+                self.handle_ids.remove(&spec.synth_key);
+                self.item_rust_paths.remove(&spec.synth_key);
+                self.handles.remove(&spec.slime_name);
+                continue;
+            }
+            let tag = if spec.val_param.is_some() {
+                if spec.key_is_string { "String_i64" } else { "i64_i64" }
+            } else if spec.key_is_string {
+                "String"
+            } else {
+                "i64"
+            };
+            let owner_export = format!("{}_{tag}", spec.export_name);
+            let drop_sym = self.alloc_c_sym(sym_with_mod(&prefix, &spec.mod_path, Some(&owner_export), "drop"));
+            let mut def = format!(
+                "// Concrete monomorphization of `{}` as `{}`\n",
+                spec.export_name, spec.rust_ty_path
+            );
+            let _ = writeln!(def, "extern \"c\" fn {drop_sym}(ptr: MutPtr<u8>)");
+            let _ = writeln!(def, "@linear\npub struct {} {{ raw: MutPtr<u8> }}", spec.slime_name);
+            let _ = writeln!(def, "impl {} {{", spec.slime_name);
+            let _ = writeln!(def, "    pub fn as_ptr(self) -> MutPtr<u8> {{ self.raw }}");
+            let _ = writeln!(def, "    pub fn close(take self) {{");
+            let _ = writeln!(def, "        let {} {{ raw }} = self", spec.slime_name);
+            let _ = writeln!(def, "        {drop_sym}(raw)");
+            let _ = writeln!(def, "    }}");
+            let _ = writeln!(def, "}}");
+            self.emitted_struct_defs.push(def);
+            self.emitted_shims.push(format!(
+                "#[no_mangle] pub extern \"C\" fn {drop_sym}(ptr: *mut core::ffi::c_void) {{\n    if !ptr.is_null() {{ let _ = catch_unwind(AssertUnwindSafe(|| unsafe {{ drop(Box::from_raw(ptr as *mut {})); }})); }}\n}}",
+                spec.rust_ty_path
+            ));
+            self.audit_symbols.push(AuditSymbol {
+                name: drop_sym,
+                params: vec![AuditParam {
+                    name: "ptr".to_owned(),
+                    ty: "MutPtr<u8>".to_owned(),
+                    pointer_kind: Some(PointerKind::MutPtr),
+                }],
+                ret_ty: "()".to_owned(),
+                ret_pointer_kind: None,
+                raw_ptr_count: 1,
+                has_mut_ptr: true,
+                has_callback: false,
+                capability: Some("RustFfi".to_owned()),
+                fidelity: AuditFidelity::BoundaryTainted,
+                reason: "drops monomorphized Eq+Hash collection handle via MutPtr".to_owned(),
+            });
+            self.report.wrapped_handles += 1;
+
+            for (mname, built) in pending_methods {
+                let sym = self.alloc_c_sym(sym_with_mod(&prefix, &spec.mod_path, Some(&owner_export), &mname));
+                let slime_params = built
+                    .c_params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.slime_ty))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.emitted_fns
+                    .push(format!("extern \"c\" fn {sym}({slime_params}) -> {}\n", built.slime_ret));
+                self.emitted_shims.push(built.rust_code.replace("__SYM__", &sym));
+                for h in &built.free_helpers {
+                    self.used_free_helpers.insert(h.clone());
+                }
+                self.report.wrapped_methods += 1;
+                self.record_audit_symbol(
+                    sym,
+                    &built,
+                    false,
+                    "monomorphized Eq+Hash collection method shim with catch_unwind",
+                );
+            }
         }
     }
 
@@ -974,7 +1319,9 @@ impl BindCtx<'_> {
         f: &Json,
         mod_path: &[String],
     ) -> usize {
-        if has_hrtb(f.get("generics")) {
+        if f.get("header").and_then(|h| h.get("is_async")).and_then(Json::as_bool).unwrap_or(false)
+            || has_hrtb(f.get("generics"))
+        {
             return 0;
         }
         let Some(tparams) = collect_fn_type_params(f.get("generics")) else {
@@ -1095,6 +1442,57 @@ impl BindCtx<'_> {
         emitted
     }
 
+    fn is_into_iter_bound_for_vec_i64(doc: &CrateDoc, b: &Json) -> bool {
+        let Some(tb) = b.get("trait_bound") else {
+            return false;
+        };
+        if !is_plain_trait_bound(tb) {
+            return false;
+        }
+        let Some(tr) = tb.get("trait") else {
+            return false;
+        };
+        let Some(tid) = tr.get("id").and_then(Json::as_id) else {
+            return false;
+        };
+        if !is_std_item(doc, &tid, STD_INTO_ITERATOR) {
+            return false;
+        }
+        let Some(args) = tr.get("args") else {
+            return true;
+        };
+        if matches!(args, Json::Null) {
+            return true;
+        }
+        let Some(ab) = args.get("angle_bracketed") else {
+            return false;
+        };
+        if ab
+            .get("args")
+            .and_then(Json::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            return false;
+        }
+        let Some(csts) = ab.get("constraints").and_then(Json::as_array) else {
+            return true;
+        };
+        csts.iter().all(|c| {
+            c.get("name").and_then(Json::as_str) == Some("Item")
+                && c.get("args")
+                    .and_then(|a| a.get("angle_bracketed"))
+                    .and_then(|ab| ab.get("args"))
+                    .and_then(Json::as_array)
+                    .map_or(true, Vec::is_empty)
+                && c.get("binding")
+                    .and_then(|b| b.get("equality"))
+                    .and_then(|eq| eq.get("type"))
+                    .and_then(|t| t.get("primitive"))
+                    .and_then(Json::as_str)
+                    == Some("i64")
+        })
+    }
+
     fn try_emit_into_iter_generic_fn(
         &mut self,
         crate_idx: usize,
@@ -1114,15 +1512,17 @@ impl BindCtx<'_> {
             };
             let mut has_into_iter = false;
             for b in bs {
-                if let Some(tid) = b
-                    .get("trait_bound")
-                    .and_then(|tb| tb.get("trait"))
-                    .and_then(|t| t.get("id"))
-                    .and_then(Json::as_id)
-                {
-                    if is_std_item(doc, &tid, STD_INTO_ITERATOR) {
-                        has_into_iter = true;
-                    } else if !is_marker_bound(doc, &tid) {
+                if Self::is_into_iter_bound_for_vec_i64(doc, &b) {
+                    has_into_iter = true;
+                } else if let Some(tb) = b.get("trait_bound") {
+                    let Some(tid) = tb
+                        .get("trait")
+                        .and_then(|t| t.get("id"))
+                        .and_then(Json::as_id)
+                    else {
+                        return 0;
+                    };
+                    if !is_plain_trait_bound(tb) || !is_marker_bound(doc, &tid) {
                         return 0;
                     }
                 } else {
@@ -1159,19 +1559,41 @@ impl BindCtx<'_> {
                     return 0;
                 };
                 for b in bs {
-                    let Some(tr) = b.get("trait_bound").and_then(|tb| tb.get("trait")) else {
+                    if is_tp {
+                        if Self::is_into_iter_bound_for_vec_i64(doc, b) {
+                            continue;
+                        }
+                        let Some(tb) = b.get("trait_bound") else {
+                            return 0;
+                        };
+                        let Some(tid) = tb
+                            .get("trait")
+                            .and_then(|t| t.get("id"))
+                            .and_then(Json::as_id)
+                        else {
+                            return 0;
+                        };
+                        if !is_plain_trait_bound(tb) || !is_marker_bound(doc, &tid) {
+                            return 0;
+                        }
+                        continue;
+                    }
+                    let Some(tb) = b.get("trait_bound") else {
+                        return 0;
+                    };
+                    if !is_plain_trait_bound(tb) {
+                        return 0;
+                    }
+                    let Some(tr) = tb.get("trait") else {
                         return 0;
                     };
                     let Some(tid) = tr.get("id").and_then(Json::as_id) else {
                         return 0;
                     };
-                    if is_tp {
-                        if !is_std_item(doc, &tid, STD_INTO_ITERATOR) && !is_marker_bound(doc, &tid) {
-                            return 0;
-                        }
-                    } else if !is_allowed_scalar_bound(doc, &tid) {
+                    if !is_allowed_scalar_bound(doc, &tid) {
                         return 0;
-                    } else if is_std_item(doc, &tid, STD_PARTIAL_EQ) {
+                    }
+                    if is_std_item(doc, &tid, STD_PARTIAL_EQ) {
                         let ok_arg = tr
                             .get("args")
                             .and_then(|a| a.get("angle_bracketed"))
@@ -1276,6 +1698,12 @@ impl BindCtx<'_> {
         t: &Json,
         mod_path: &[String],
     ) -> usize {
+        if has_any_non_synthetic_generic_params(t.get("generics"))
+            || has_hrtb(t.get("generics"))
+            || has_const_generic_params(t.get("generics"))
+        {
+            return 0;
+        }
         let Some(trait_rust_path) = self.item_rust_paths.get(trait_key).cloned() else {
             return 0;
         };
