@@ -689,23 +689,6 @@
     "docs/v0.1.0/evidence/orders/Q03"
    ]
   },
-  "T05": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/T05-replay-accelerated-work-honestly",
-   "commit": "34a525e396b04d3541bf4a1ade667adf6a57a89e",
-   "evidence": "docs/v0.1.0/evidence/orders/T05/README.md",
-   "returned": "PR #534 (34a525e3) has 6 real fail-closed/honesty defects caught by blind adversarial tests: (1) decode_json accepts unauthenticated extra keys in envelope/record without invalidating payload_sha256; (2) validate_structural skips reject_host_path on 7+ string fields (fence_outcomes.detail, backend.device_name/driver_version, precision.math_mode, plan.stages.entry_name/buffer_bindings, resident_buffers.label); (3) verify_device_replay returns ReplayVerdict::Passed with certifies_device_timing=false for DeviceTiming when zero gpu_ns timestamps exist (must be Inconclusive); (4) ToleranceBased fails open on max_abs_err=f64::NAN; (5) slice_first_divergence hardcodes is_odd_tile_tail=false on truncated checkpoint length mismatch; (6) apps/dispatch/compute/device-replay-check.mjs accepts unknown backend.kind (reporting isRealGpu:true), non-zero extra_* when capture_enabled=false, and trailing non-hex garbage in bytes_hex.",
-   "since": "2026-12-31T21:13:31Z",
-   "submitted": "2026-12-31T21:23:33Z",
-   "until": "2027-01-01T09:27:48Z",
-   "writes": [
-    "apps/dispatch/compute",
-    "crates/slime-cli/src/portable_case",
-    "crates/slime-cli/src/portable_case.rs",
-    "crates/slime-gpu",
-    "docs/v0.1.0/evidence/orders/T05"
-   ]
-  },
   "Y06": {
    "agent": "helium-k01",
    "branch": "v0.1.0/work/Y06-make-data-exploration-productive",
@@ -1336,5 +1319,22 @@
    "second": "helium-birch"
   }
  },
- "review": {}
+ "review": {
+  "T05": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/T05-replay-accelerated-work-honestly",
+   "commit": "7e9e64136f5c2d890504da8d521fb677ad8cb5f4",
+   "evidence": "docs/v0.1.0/evidence/orders/T05/README.md",
+   "returned": "PR #534 (34a525e3) has 6 real fail-closed/honesty defects caught by blind adversarial tests: (1) decode_json accepts unauthenticated extra keys in envelope/record without invalidating payload_sha256; (2) validate_structural skips reject_host_path on 7+ string fields (fence_outcomes.detail, backend.device_name/driver_version, precision.math_mode, plan.stages.entry_name/buffer_bindings, resident_buffers.label); (3) verify_device_replay returns ReplayVerdict::Passed with certifies_device_timing=false for DeviceTiming when zero gpu_ns timestamps exist (must be Inconclusive); (4) ToleranceBased fails open on max_abs_err=f64::NAN; (5) slice_first_divergence hardcodes is_odd_tile_tail=false on truncated checkpoint length mismatch; (6) apps/dispatch/compute/device-replay-check.mjs accepts unknown backend.kind (reporting isRealGpu:true), non-zero extra_* when capture_enabled=false, and trailing non-hex garbage in bytes_hex.",
+   "since": "2026-12-31T21:13:31Z",
+   "submitted": "2026-12-31T21:33:11Z",
+   "writes": [
+    "apps/dispatch/compute",
+    "crates/slime-cli/src/portable_case",
+    "crates/slime-cli/src/portable_case.rs",
+    "crates/slime-gpu",
+    "docs/v0.1.0/evidence/orders/T05"
+   ]
+  }
+ }
 }
