@@ -3,7 +3,7 @@
 //! so a later overwrite cannot invalidate an earlier operand.
 use crate::ir::{
     AggregateKind, BinOp, CastKind, ConstValue, Function, Operand, Place, Rvalue, Statement,
-    Terminator,
+    Terminator, UnOp,
 };
 use crate::ops::table::{
     binop_spec, binop_type_rule, unop_spec, unop_type_rule, BinOpTypeRule, UnOpTypeRule,
@@ -192,22 +192,16 @@ fn compact_statement(
         Rvalue::BinaryOp { op: bin, lhs, rhs }
             if matches!(
                 binop_type_rule(*bin),
-                BinOpTypeRule::EqComparable | BinOpTypeRule::OrderedScalar
-            ) =>
+                BinOpTypeRule::EqComparable
+                    | BinOpTypeRule::OrderedScalar
+                    | BinOpTypeRule::BoolBool
+            ) && binop_spec(*bin).effects.is_pure() =>
         {
-            let (lhs, rhs) = (op(lhs)?, op(rhs)?);
-            // The guard for a zero cotangent (e.g. at sqrt(0)) can
-            // be known for grad, but not for a runtime VJP seed.
-            if *bin == BinOp::Eq {
-                if let Some(equal) = float_equal(&lhs, &rhs) {
-                    values.bind(
-                        dst.id,
-                        Value::Scalar(Operand::Const(ConstValue::Bool(equal))),
-                    );
-                    return Some(());
-                }
+            Rvalue::BinaryOp {
+                op: *bin,
+                lhs: op(lhs)?,
+                rhs: op(rhs)?,
             }
-            Rvalue::BinaryOp { op: *bin, lhs, rhs }
         }
         Rvalue::BinaryOp { op: bin, lhs, rhs }
             if binop_type_rule(*bin) == BinOpTypeRule::MatchingFloat
@@ -240,6 +234,11 @@ fn compact_statement(
         _ => return None,
     };
 
+    if let Some(literal) = fold_literal(&expr) {
+        values.bind(dst.id, Value::Scalar(Operand::Const(literal)));
+        return Some(());
+    }
+
     // Both inputs of a product may be the same local. Only reuse an
     // identical ordered expression, never reassociate the two adds
     // or replace them with a multiply by two.
@@ -264,10 +263,48 @@ fn compact_statement(
     Some(())
 }
 
-fn float_equal(lhs: &Operand, rhs: &Operand) -> Option<bool> {
-    match (lhs, rhs) {
-        (Operand::Const(ConstValue::F32(a)), Operand::Const(ConstValue::F32(b))) => Some(a == b),
-        (Operand::Const(ConstValue::F64(a)), Operand::Const(ConstValue::F64(b))) => Some(a == b),
+// Use the source floating-point comparisons. Structural equality for
+// ConstValue compares bits and would equate matching NaNs, and distinguish
+// +0 from -0. Keep all runtime seed and exceptional-value guards.
+fn compare<T: PartialOrd>(op: BinOp, a: T, b: T) -> Option<ConstValue> {
+    Some(ConstValue::Bool(match op {
+        BinOp::Eq => a == b,
+        BinOp::Ne => a != b,
+        BinOp::Lt => a < b,
+        BinOp::Le => a <= b,
+        BinOp::Gt => a > b,
+        BinOp::Ge => a >= b,
+        _ => return None,
+    }))
+}
+
+fn fold_literal(expr: &Rvalue) -> Option<ConstValue> {
+    use ConstValue::{Bool, F32, F64};
+    use Operand::Const;
+    match expr {
+        Rvalue::UnaryOp {
+            op: UnOp::FNeg,
+            operand: Const(F32(x)),
+        } if x.is_finite() => Some(F32(-x)),
+        Rvalue::UnaryOp {
+            op: UnOp::FNeg,
+            operand: Const(F64(x)),
+        } if x.is_finite() => Some(F64(-x)),
+        Rvalue::BinaryOp {
+            op,
+            lhs: Const(a),
+            rhs: Const(b),
+        } => match (*op, a, b) {
+            (BinOp::And, Bool(x), Bool(y)) => Some(Bool(*x && *y)),
+            (BinOp::Or, Bool(x), Bool(y)) => Some(Bool(*x || *y)),
+            // Adding the first literal contribution to a zero adjoint
+            // still has to perform the addition to get the sign of zero.
+            (BinOp::FAdd, F32(x), F32(y)) if *x == 0.0 && y.is_finite() => Some(F32(x + y)),
+            (BinOp::FAdd, F64(x), F64(y)) if *x == 0.0 && y.is_finite() => Some(F64(x + y)),
+            (op, F32(x), F32(y)) => compare(op, x, y),
+            (op, F64(x), F64(y)) => compare(op, x, y),
+            _ => None,
+        },
         _ => None,
     }
 }
