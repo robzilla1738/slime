@@ -291,11 +291,7 @@ pub fn compile_native_with_link_mode(
     let is_win = is_windows_triple(triple);
     // An implicit native build inherits both host OS and host ABI. Use the
     // same decision for header staging, include flags, debug info and TLS.
-    let is_msvc = is_win && if triple.is_empty() {
-        cfg!(target_env = "msvc")
-    } else {
-        triple.contains("msvc")
-    };
+    let is_msvc = discovery::uses_msvc_abi(triple, cfg!(all(windows, target_env = "msvc")));
     let mut compat_include: Option<PathBuf> = None;
     if is_msvc {
         let compat_dir = tmp.join("win32-compat");
