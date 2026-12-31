@@ -1,6 +1,8 @@
 //! Lean zero-GC immediate-mode GPU UI layout engine emitting flat `table<UiQuad>`
 //! instances for a single instanced `@gpu` draw call.
 
+use std.utf8.{GraphemeSegmenter, Utf8Policy}
+
 @copy
 pub struct Rect {
     pub x: f32,
@@ -755,15 +757,218 @@ fn line_end_at(s: str, pos: usize) -> usize {
     n
 }
 
-fn scalar_count_between(s: str, start: usize, end: usize) -> usize {
-    let mut i = utf8_clamp_boundary(s, start)
-    let lim = utf8_clamp_boundary(s, end)
+fn is_ascii_simple_byte(b: u8) -> bool {
+    b < 128u8 && b != 13u8 && b != 10u8
+}
+
+fn line_grapheme_bounds(s: str, start: usize, end: usize) -> Vec<usize> {
+    let mut bounds: Vec<usize> = Vec.new()
+    bounds.push(start)
+    if start >= end {
+        return bounds
+    }
+    let bytes = s.as_bytes()
+    let mut seg = GraphemeSegmenter.new(Utf8Policy.Replace)
+    let mut i = start
+    while i < end {
+        let mut ev = seg.feed_byte(bytes[i])
+        loop {
+            match ev {
+                .Cluster(sp) => { bounds.push(start + sp.byte_end) },
+                _ => {},
+            }
+            if !seg.has_pending() { break }
+            ev = seg.drain_pending()
+        }
+        i = i + 1usize
+    }
+    loop {
+        match seg.finish() {
+            .Cluster(sp) => { bounds.push(start + sp.byte_end) },
+            _ => break,
+        }
+    }
+    bounds
+}
+
+fn is_ascii_simple_span(s: str, lo: usize, hi: usize) -> bool {
+    let n = s.len()
+    if hi < n && !is_ascii_simple_byte(s[hi]) && s[hi] != 10u8 && s[hi] != 13u8 {
+        return false
+    }
+    let mut k = lo
+    while k < hi {
+        if !is_ascii_simple_byte(s[k]) {
+            return false
+        }
+        k = k + 1usize
+    }
+    true
+}
+
+fn grapheme_clamp_boundary(s: str, pos: usize) -> usize {
+    let n = s.len()
+    let p = min(pos, n)
+    if p == 0usize || p == n {
+        return p
+    }
+    if s[p - 1usize] == 13u8 && s[p] == 10u8 {
+        return p - 1usize
+    }
+    if s[p - 1usize] == 10u8 || (s[p] == 10u8 && s[p - 1usize] != 13u8) {
+        return p
+    }
+    if is_ascii_simple_byte(s[p - 1usize]) && is_ascii_simple_byte(s[p]) {
+        return p
+    }
+    let ls = line_start_at(s, p)
+    let le = line_end_at(s, p)
+    let bounds = line_grapheme_bounds(s, ls, le)
+    let mut best = ls
+    let mut i = 0usize
+    while i < bounds.len() {
+        if bounds[i] <= p {
+            best = bounds[i]
+        } else {
+            break
+        }
+        i = i + 1usize
+    }
+    best
+}
+
+fn grapheme_prev_boundary(s: str, pos: usize) -> usize {
+    let n = s.len()
+    let p = grapheme_clamp_boundary(s, pos)
+    if p == 0usize {
+        return 0usize
+    }
+    if s[p - 1usize] == 10u8 {
+        if p >= 2usize && s[p - 2usize] == 13u8 {
+            return p - 2usize
+        }
+        return p - 1usize
+    }
+    if is_ascii_simple_byte(s[p - 1usize]) &&
+        (p == 1usize || is_ascii_simple_byte(s[p - 2usize])) &&
+        (p >= n || is_ascii_simple_byte(s[p]) || s[p] == 10u8 || s[p] == 13u8) {
+        return p - 1usize
+    }
+    let ls = line_start_at(s, p - 1usize)
+    let le = line_end_at(s, p - 1usize)
+    let bounds = line_grapheme_bounds(s, ls, le)
+    let mut prev = ls
+    let mut i = 0usize
+    while i < bounds.len() {
+        if bounds[i] < p {
+            prev = bounds[i]
+        } else {
+            break
+        }
+        i = i + 1usize
+    }
+    prev
+}
+
+fn grapheme_next_boundary(s: str, pos: usize) -> usize {
+    let n = s.len()
+    let p = grapheme_clamp_boundary(s, pos)
+    if p >= n {
+        return n
+    }
+    if s[p] == 10u8 {
+        return p + 1usize
+    }
+    if s[p] == 13u8 {
+        if p + 1usize < n && s[p + 1usize] == 10u8 {
+            return p + 2usize
+        }
+        return p + 1usize
+    }
+    if is_ascii_simple_byte(s[p]) &&
+        (p + 1usize >= n || is_ascii_simple_byte(s[p + 1usize]) || s[p + 1usize] == 10u8 || s[p + 1usize] == 13u8) {
+        return p + 1usize
+    }
+    let ls = line_start_at(s, p)
+    let le = line_end_at(s, p)
+    let bounds = line_grapheme_bounds(s, ls, le)
+    let mut i = 0usize
+    while i < bounds.len() {
+        if bounds[i] > p {
+            return bounds[i]
+        }
+        i = i + 1usize
+    }
+    le
+}
+
+fn grapheme_count_between(s: str, start: usize, end: usize) -> usize {
+    let lo = grapheme_clamp_boundary(s, start)
+    let hi = grapheme_clamp_boundary(s, end)
+    if lo >= hi {
+        return 0usize
+    }
+    if is_ascii_simple_span(s, lo, hi) {
+        return hi - lo
+    }
+    let ls = line_start_at(s, lo)
+    let le = line_end_at(s, lo)
+    if hi <= le {
+        let bounds = line_grapheme_bounds(s, ls, le)
+        let mut count = 0usize
+        let mut i = 0usize
+        while i < bounds.len() {
+            let b = bounds[i]
+            if b > lo && b <= hi {
+                count = count + 1usize
+            }
+            i = i + 1usize
+        }
+        return count
+    }
+    let mut cur = lo
     let mut count = 0usize
-    while i < lim {
+    while cur < hi {
+        let next = grapheme_next_boundary(s, cur)
+        if next <= cur { break }
+        cur = next
         count = count + 1usize
-        i = utf8_next_boundary(s, i)
     }
     count
+}
+
+fn advance_graphemes(s: str, start: usize, end: usize, count: usize) -> usize {
+    let lo = grapheme_clamp_boundary(s, start)
+    let lim = grapheme_clamp_boundary(s, end)
+    if count == 0usize || lo >= lim {
+        return lo
+    }
+    if is_ascii_simple_span(s, lo, lim) {
+        return min(lo + count, lim)
+    }
+    let ls = line_start_at(s, lo)
+    let le = line_end_at(s, lo)
+    if lim <= le {
+        let bounds = line_grapheme_bounds(s, ls, le)
+        let mut i = 0usize
+        while i < bounds.len() && bounds[i] < lo {
+            i = i + 1usize
+        }
+        let target_idx = i + count
+        if target_idx < bounds.len() {
+            return min(bounds[target_idx], lim)
+        }
+        return lim
+    }
+    let mut cur = lo
+    let mut left = count
+    while left > 0usize && cur < lim {
+        let next = grapheme_next_boundary(s, cur)
+        if next <= cur { break }
+        cur = min(next, lim)
+        left = left - 1usize
+    }
+    cur
 }
 
 fn advance_scalars(s: str, start: usize, end: usize, count: usize) -> usize {
@@ -821,8 +1026,8 @@ impl TextBoxState {
     }
 
     pub fn selection_range(self) -> (usize, usize) {
-        let a = utf8_clamp_boundary(self.text.as_str(), self.anchor)
-        let b = utf8_clamp_boundary(self.text.as_str(), self.cursor)
+        let a = grapheme_clamp_boundary(self.text.as_str(), self.anchor)
+        let b = grapheme_clamp_boundary(self.text.as_str(), self.cursor)
         if a <= b { (a, b) } else { (b, a) }
     }
 
@@ -875,7 +1080,7 @@ impl TextBoxState {
     }
 
     pub fn apply_cursor(mut self, next: usize, extend: bool) {
-        let clamped = utf8_clamp_boundary(self.text.as_str(), next)
+        let clamped = grapheme_clamp_boundary(self.text.as_str(), next)
         self.cursor = clamped
         if !extend {
             self.anchor = clamped
@@ -888,8 +1093,8 @@ impl TextBoxState {
 
     pub fn delete_range(mut self, lo: usize, hi: usize) -> bool {
         let s = self.text.as_str()
-        let a = utf8_clamp_boundary(s, lo)
-        let b = utf8_clamp_boundary(s, hi)
+        let a = grapheme_clamp_boundary(s, lo)
+        let b = grapheme_clamp_boundary(s, hi)
         if a >= b {
             return false
         }
@@ -924,7 +1129,7 @@ impl TextBoxState {
             self.apply_cursor(lo, false)
             return
         }
-        let prev = utf8_prev_boundary(self.text.as_str(), self.cursor)
+        let prev = grapheme_prev_boundary(self.text.as_str(), self.cursor)
         self.apply_cursor(prev, extend)
     }
 
@@ -934,7 +1139,7 @@ impl TextBoxState {
             self.apply_cursor(hi, false)
             return
         }
-        let next = utf8_next_boundary(self.text.as_str(), self.cursor)
+        let next = grapheme_next_boundary(self.text.as_str(), self.cursor)
         self.apply_cursor(next, extend)
     }
 
@@ -980,10 +1185,10 @@ impl TextBoxState {
             self.apply_cursor(0usize, extend)
             return
         }
-        let col = scalar_count_between(s, cur_start, self.cursor)
+        let col = grapheme_count_between(s, cur_start, self.cursor)
         let prev_end = cur_start - 1usize
         let prev_start = line_start_at(s, prev_end)
-        let target = advance_scalars(s, prev_start, prev_end, col)
+        let target = advance_graphemes(s, prev_start, prev_end, col)
         self.apply_cursor(target, extend)
     }
 
@@ -999,10 +1204,10 @@ impl TextBoxState {
             self.apply_cursor(total, extend)
             return
         }
-        let col = scalar_count_between(s, cur_start, self.cursor)
+        let col = grapheme_count_between(s, cur_start, self.cursor)
         let next_start = cur_end + 1usize
         let next_end = line_end_at(s, next_start)
-        let target = advance_scalars(s, next_start, next_end, col)
+        let target = advance_graphemes(s, next_start, next_end, col)
         self.apply_cursor(target, extend)
     }
 
@@ -1066,11 +1271,11 @@ impl TextBoxState {
             self.replace_range(lo, hi, "")
             return true
         }
-        let cur = utf8_clamp_boundary(self.text.as_str(), self.cursor)
+        let cur = grapheme_clamp_boundary(self.text.as_str(), self.cursor)
         if cur == 0usize {
             return false
         }
-        let prev = utf8_prev_boundary(self.text.as_str(), cur)
+        let prev = grapheme_prev_boundary(self.text.as_str(), cur)
         self.record_undo()
         self.replace_range(prev, cur, "")
         true
@@ -1083,11 +1288,11 @@ impl TextBoxState {
             self.replace_range(lo, hi, "")
             return true
         }
-        let cur = utf8_clamp_boundary(self.text.as_str(), self.cursor)
+        let cur = grapheme_clamp_boundary(self.text.as_str(), self.cursor)
         if cur >= self.text.len() {
             return false
         }
-        let next = utf8_next_boundary(self.text.as_str(), cur)
+        let next = grapheme_next_boundary(self.text.as_str(), cur)
         self.record_undo()
         self.replace_range(cur, next, "")
         true
@@ -2465,4 +2670,40 @@ test "confirm dialog offers Save, Discard and Cancel choices" {
     let third = frame.confirm_dialog(60u32, viewport, mut state)
     let is_cancel = match third { ConfirmChoice.Cancel => true, _ => false }
     assert is_cancel && !state.open
+}
+
+test "TextBoxState edits and navigates extended grapheme clusters intact" {
+    // Combining acute mark, skin-tone emoji, adjacent regional indicator flags, ZWJ family emoji.
+    let mut tb = TextBoxState.from_text("e\u{0301}👋🏽🇺🇸🇯🇵👨\u{200d}👩\u{200d}👧\u{200d}👦", false)
+    assert tb.backspace()
+    assert tb.text.as_str() == "e\u{0301}👋🏽🇺🇸🇯🇵"
+    tb.move_prev(false)
+    assert tb.cursor == 19usize // before JP flag (3 + 8 + 8)
+    tb.move_prev(true)
+    assert tb.selected_text().as_str() == "🇺🇸"
+    assert tb.delete_forward()
+    assert tb.text.as_str() == "e\u{0301}👋🏽🇯🇵"
+    tb.set_cursor_at(5usize, false) // inside skin-tone modifier (bytes 3..11)
+    assert tb.cursor == 3usize
+    tb.move_next(false)
+    assert tb.cursor == 11usize // after full 👋🏽 cluster
+    tb.set_cursor_at(0usize, false)
+    assert tb.delete_forward()
+    assert tb.text.as_str() == "👋🏽🇯🇵"
+
+    // Multiline column motion counts graphemes rather than UTF-8 scalars.
+    let mut ml = TextBoxState.from_text("e\u{0301}b\n🇺🇸x", true)
+    ml.set_cursor_at(3usize, false) // after e\u{0301} (grapheme col 1)
+    ml.move_down(false)
+    assert ml.cursor == 13usize // after full 🇺🇸 (bytes 5..13), col 1 on line 2
+    ml.move_up(false)
+    assert ml.cursor == 3usize
+
+    // RTL Arabic cluster navigation: Left advances logically, Right moves back.
+    let mut rtl = TextBoxState.from_text("مَ", false)
+    rtl.set_cursor_at(0usize, false)
+    rtl.move_left(false)
+    assert rtl.cursor == 4usize // full meem + fatha cluster
+    rtl.move_right(false)
+    assert rtl.cursor == 0usize
 }

@@ -247,6 +247,26 @@ pub fn touch(mut tb: TextBoxState) {
     );
     assert!(!transitive.diagnostics.has_errors(), "{:?}", transitive.diagnostics);
     assert!(transitive.embedded_fn("map", "erase_index").is_some());
+    assert!(transitive
+        .structs
+        .values()
+        .any(|s| s.name == "GraphemeSegmenter" || s.name.ends_with("__GraphemeSegmenter")));
+
+    // Importing only `std.ui.{Rect}` must not pull transitive `std.utf8` items.
+    let rect_only = lower(
+        r#"
+use std.ui.{Rect}
+pub fn unit() -> Rect {
+    Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+}
+"#,
+        Edition::V04,
+    );
+    assert!(!rect_only.diagnostics.has_errors(), "{:?}", rect_only.diagnostics);
+    assert!(!rect_only
+        .structs
+        .values()
+        .any(|s| s.name == "GraphemeSegmenter" || s.name.ends_with("__GraphemeSegmenter")));
 
     // Incremental edit introducing a previously-pruned method on a std struct must
     // fall back to full lowering rather than silently losing the method.
