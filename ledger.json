@@ -660,6 +660,29 @@
   }
  },
  "active": {
+  "Q06": {
+   "agent": "helium-k01",
+   "branch": "v0.1.0/work/Q06-build-the-ecosystem-starter-set",
+   "commit": "dd558d107aff52c468d3c983771e4f393a022985",
+   "evidence": "docs/v0.1.0/evidence/orders/Q06/README.md",
+   "returned": "Independent blind adversarial review (helium-cedar, bench/v008/packages/tests/test_review_cedar_adversarial.py) caught 5 concrete bugs (while test_ecosystem_audit.py 4/4, verify.py, swarm.py verify, and the other 7 new packages' consumer edge probes passed): (1) packages/cron_field/src/lib.slime:67 (runtime IntegerOverflow trap): 'if cur > hi - step' underflows u32 when step > hi (valid call CronField.minute().add_step(0u32, 5u32, 10u32) or add_wildcard(100u32) traps 'error: vm trap IntegerOverflow (1): 5 - 10 overflowed u32 at cron_field/src/lib.slime:67:22'). Fix to 'if step > hi - cur { break }'. (2) bench/v008/packages/ecosystem_audit.py:210-224 (fail-open on slime verify): when 'slime verify --json' exits non-zero or emits invalid JSON, lines 215-223 swallow the error, leaving trusted=False, extern_c_count=0, raw_ptr_count=0, grant_free=True, and exit 0; fail closed (record verify_ok=False / error and non-zero exit). (3) ecosystem_audit.py:230-245 (fail-open on non-JSON slime test): when 'slime test --json' exits 0 with non-JSON/truncated stdout, line 240 leaves test_ok=True and exit 0; fail closed (test_ok=False). (4) ecosystem_audit.py:103,258 (trusted_self_verified bypass): scanning raw lines lets a comment-only '// @slime-obligation(fake)' satisfy 'or (all_obligations > 0)' even when test_ok is False (tests_failed=1); reject failing tests and avoid counting line-comment stubs as verified obligations. (5) ecosystem_audit.py:187-191 (missed capabilities list form): manifest_grants only handles dict .keys(), so 'capabilities = [\"Net\"]' in [package] or manifest root is misclassified grant_free=True; inspect list forms as well (and include remaining effect tokens such as Http/Ws/Audio/Gpu/Console if present in uses {}).",
+   "since": "2026-12-31T20:33:24Z",
+   "submitted": "2026-12-31T20:41:56Z",
+   "until": "2027-01-01T08:44:54Z",
+   "writes": [
+    "bench/v008/packages",
+    "crates/slime-pkg",
+    "docs/v0.1.0/evidence/orders/Q06",
+    "packages/base32_rfc4648",
+    "packages/bit_set",
+    "packages/bloom_filter",
+    "packages/cron_field",
+    "packages/fixed_q16",
+    "packages/ip_cidr",
+    "packages/stats_online",
+    "packages/test_prng"
+   ]
+  },
   "Y09": {
    "agent": "helium-y09",
    "branch": "v0.1.0/work/Y09-make-a-large-codebase-pleasant-to-change",
@@ -1258,27 +1281,6 @@
     "crates/slime-mir/src/borrow/liveness.rs",
     "crates/slime-mir/tests",
     "tools/check_jit_asan.sh"
-   ]
-  },
-  "Q06": {
-   "agent": "helium-k01",
-   "branch": "v0.1.0/work/Q06-build-the-ecosystem-starter-set",
-   "commit": "dd558d107aff52c468d3c983771e4f393a022985",
-   "evidence": "docs/v0.1.0/evidence/orders/Q06/README.md",
-   "since": "2026-12-31T20:33:24Z",
-   "submitted": "2026-12-31T20:41:56Z",
-   "writes": [
-    "bench/v008/packages",
-    "crates/slime-pkg",
-    "docs/v0.1.0/evidence/orders/Q06",
-    "packages/base32_rfc4648",
-    "packages/bit_set",
-    "packages/bloom_filter",
-    "packages/cron_field",
-    "packages/fixed_q16",
-    "packages/ip_cidr",
-    "packages/stats_online",
-    "packages/test_prng"
    ]
   },
   "W03": {
