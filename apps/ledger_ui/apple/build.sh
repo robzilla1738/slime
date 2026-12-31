@@ -11,7 +11,7 @@ compile() {
     bin="$3"
     shift 3
     xcrun swiftc -parse-as-library -warnings-as-errors -import-objc-header "$out/apple/ui_kit.h" \
-        "$src/Ledger.swift" "$src/$main.swift" "$lib/$slice/libui_kit.a" "$@" -o "$out/$bin"
+        "$src/Ledger.swift" "$src/UiKitCore.swift" "$src/$main.swift" "$lib/$slice/libui_kit.a" "$@" -o "$out/$bin"
 }
 compile macos-arm64 tests/Host Host
 "$out/Host"

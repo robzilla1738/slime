@@ -3,46 +3,61 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Fieldwork · Inventory</title>
-<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%2307684d' d='M1 9 16 1l15 8-15 8zM1 14l15 8 15-8v5l-15 8-15-8z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="kit.css">
 <body>
-<header>
-  <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M1 9 16 1l15 8-15 8zM1 14l15 8 15-8v5l-15 8-15-8z"/></svg>Fieldwork</div>
-  <nav aria-label="Preferences">
-    <select id="language" aria-label="Language"><option value="en">English</option><option value="ar">العربية</option></select>
-    <select id="theme" aria-label="Theme"><option data-t="system" value="system">System</option><option data-t="light" value="light">Light</option><option data-t="dark" value="dark">Dark</option></select>
-  </nav>
-</header>
-<main>
-  <div class="title"><h1 data-t="inventory">Inventory</h1><output id="total" for="query category"></output></div>
-  <div class="split">
-    <section aria-labelledby="items">
-      <div class="filters">
-        <label class="search"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
-        <input type="search" id="query" inputmode="numeric" aria-label="Search item number" placeholder="Search item number"></label>
+<main id="main" class="uk-main">
+  <div class="uk-title-row">
+    <h1 data-t="inventory">Inventory</h1>
+    <output id="total" class="uk-muted uk-num" for="query category"></output>
+  </div>
+  <div class="uk-grid-2">
+    <section class="uk-card" aria-labelledby="items-heading">
+      <div class="uk-pad uk-row">
+        <input type="search" id="query" style="flex:1;min-width:11rem" aria-label="Search item number or category name" placeholder="Search #id or name (e.g. ink, دفتر)">
         <select id="category" aria-label="Category"></select>
+        <select id="dataset" aria-label="Dataset size">
+          <option value="100000">100,000 rows</option>
+          <option value="1000000">1,000,000 rows</option>
+        </select>
       </div>
-      <div class="columns labels" aria-hidden="true"><span id="items" data-t="item">Item</span><span data-t="bin">Bin</span><span data-t="quantity">On hand</span></div>
-      <div id="list" tabindex="0" role="listbox" aria-label="Inventory" aria-describedby="instructions">
-        <div id="track"><div id="window"></div></div>
+      <div class="uk-muted" id="items-heading" style="display:grid;grid-template-columns:1fr 20% 21%;padding:0.45rem 0.9rem;border-top:1px solid var(--line);background:var(--surface-alt)" aria-hidden="true">
+        <span data-t="item">Item</span><span data-t="bin">Bin</span><span data-t="quantity" style="text-align:end">On hand</span>
       </div>
-      <p id="empty" data-t="empty" hidden>No matching items</p>
-      <div class="legend"><span id="instructions" data-t="hint">↑ ↓ to select · Enter to edit</span><span id="position"></span></div>
+      <div id="list" class="uk-listbox" tabindex="0" role="listbox" aria-label="Inventory" aria-describedby="instructions">
+        <div id="track" class="uk-track"><div id="window" class="uk-window"></div></div>
+      </div>
+      <p id="empty" class="uk-muted uk-pad" data-t="empty" hidden>No matching items</p>
+      <div class="uk-row uk-muted" style="justify-content:space-between;padding:0.55rem 0.9rem">
+        <span id="instructions" data-t="hint">↑ ↓ to select · Enter to edit</span>
+        <span id="position" class="uk-num"></span>
+      </div>
     </section>
-    <aside aria-labelledby="name">
-      <div class="detail">
-        <div class="eyebrow" data-t="editing">Selected item</div>
-        <h2 id="name"></h2><div id="sku"></div>
-        <form novalidate>
+
+    <aside class="uk-stack" aria-labelledby="name">
+      <div class="uk-card uk-pad uk-stack">
+        <span class="uk-muted" data-t="editing">Selected item</span>
+        <div>
+          <h2 id="name"></h2>
+          <div id="sku" class="uk-muted uk-num" dir="ltr"></div>
+        </div>
+        <form id="edit-form" novalidate class="uk-stack">
           <label for="units" data-t="quantity">On hand</label>
-          <div class="action"><input id="units" type="text" inputmode="numeric" maxlength="8" required aria-describedby="error"><button data-t="save">Save</button></div>
-          <span id="error" role="alert"></span>
+          <div class="uk-row">
+            <input id="units" type="text" inputmode="numeric" maxlength="8" required aria-describedby="error" style="flex:1">
+            <button type="submit" class="primary" data-t="save">Save</button>
+          </div>
+          <span id="error" class="uk-error" role="alert"></span>
         </form>
-        <div class="history"><button id="undo" data-t="undo">Undo</button><button id="redo" data-t="redo">Redo</button></div>
-        <output id="status"></output>
+        <div class="uk-row">
+          <button type="button" id="undo" style="flex:1" data-t="undo">Undo</button>
+          <button type="button" id="redo" style="flex:1" data-t="redo">Redo</button>
+        </div>
+        <output id="status" class="uk-status" role="status"></output>
       </div>
-      <figure>
-        <figcaption data-t="compare">Nearby items · units</figcaption>
-        <svg id="chart" viewBox="0 0 270 118" role="img"></svg>
+      <figure class="uk-card uk-pad uk-stack">
+        <figcaption class="uk-muted" data-t="compare">Nearby items · units</figcaption>
+        <div class="uk-canvas-wrap"><canvas id="chart"></canvas></div>
       </figure>
     </aside>
   </div>

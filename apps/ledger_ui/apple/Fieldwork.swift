@@ -14,8 +14,12 @@ private struct Inventory: View {
     @State private var query = ""
     @State private var group = 0
     @State private var amount = ""
+    @State private var note = ""
     @State private var invalid = false
+    @State private var replay = UiKitCore.ReplayJournal(appId: 1, maxEvents: 512, initLo: 0, initHi: 0)
+    @State private var replayOk = true
     @FocusState private var editing: Bool
+    @Environment(\.colorSchemeContrast) private var contrast
     private let products: [LocalizedStringKey] = [
         "All categories", "Field notebook", "Graph pad", "Pencil set",
         "Ink bottle", "Brush pen", "Sketchbook"
@@ -27,8 +31,15 @@ private struct Inventory: View {
     }
 
     private func save() {
-        invalid = !model.edit(amount)
+        let code = UiKitCore.validateInt(amount, min: 0, max: 9999, required: true)
+        invalid = code != 0 || !model.edit(amount)
         if invalid { editing = true }
+        else { replay.push(tickMs: replay.eventCount * 8, kind: 4, target: 1, a: UInt32(model.quantity(model.selected))) }
+    }
+
+    private func nearbyValues() -> [Float] {
+        let start = max(1, min(model.size - 5, model.selected - 2))
+        return (0..<6).map { Float(model.quantity(start + $0)) }
     }
 
     @ViewBuilder
@@ -81,11 +92,41 @@ private struct Inventory: View {
             }
             if invalid { Text("Enter a whole number from 0 to 9,999.").foregroundStyle(.red) }
             HStack {
-                Button("Undo") { if model.undo() { sync() } }
+                Button("Undo") {
+                    if model.undo() {
+                        replay.push(tickMs: replay.eventCount * 8, kind: 5, target: 1)
+                        sync()
+                    }
+                }
                     .disabled(!model.canUndo)
-                Button("Redo") { if model.redo() { sync() } }
+                Button("Redo") {
+                    if model.redo() {
+                        replay.push(tickMs: replay.eventCount * 8, kind: 6, target: 1)
+                        sync()
+                    }
+                }
                     .disabled(!model.canRedo)
+                Spacer()
+                Button("Verify replay") { replayOk = replay.validate() }
             }
+            Text("Replay \(replay.checksumHex) · \(replayOk ? "OK" : "Mismatch") · \(contrast == .increased ? "High Contrast" : "Standard")")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+            Canvas { ctx, size in
+                let vals = nearbyValues()
+                let start = max(1, min(model.size - 5, model.selected - 2))
+                let active = UInt32(max(0, model.selected - start))
+                let rects = UiKitCore.chartBars(values: vals, width: Float(size.width), height: Float(size.height), pad: 6, rtl: false, activeIdx: active)
+                for i in 0..<6 {
+                    let b = i * 6
+                    let r = CGRect(x: CGFloat(rects[b]), y: CGFloat(rects[b + 1]), width: CGFloat(rects[b + 2]), height: max(1, CGFloat(rects[b + 3])))
+                    ctx.fill(Path(r), with: .color(rects[b + 5] > 0.5 ? .accentColor : .secondary.opacity(0.35)))
+                }
+            }
+            .frame(height: 64)
+            .accessibilityLabel("Nearby item quantities chart")
+            TextField("Field note (IME / RTL)", text: $note)
+                .textFieldStyle(.roundedBorder)
         }
         .padding()
         .onAppear(perform: sync)

@@ -1,0 +1,253 @@
+//! Flexible layout, safe-area insets, RTL mirroring, DPI snapping, hit-testing,
+//! and O(1) viewport-bounded virtualization for 100k–1M+ row lists.
+
+fn clamp_f(v: f32, lo: f32, hi: f32) -> f32 {
+    if v != v { return lo }
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+fn max_f(a: f32, b: f32) -> f32 { if a >= b { a } else { b } }
+fn min_f(a: f32, b: f32) -> f32 { if a <= b { a } else { b } }
+
+fn floor_u32(v: f32) -> u32 {
+    if v <= 0.0f32 || v != v { return 0u32 }
+    if v >= 4294967040.0f32 { return 4294967040u32 }
+    v.trunc_i32().to_u32()
+}
+
+fn ceil_u32(v: f32) -> u32 {
+    if v <= 0.0f32 || v != v { return 0u32 }
+    if v >= 4294967040.0f32 { return 4294967040u32 }
+    let t = v.trunc_i32()
+    if t.to_f32() < v { (t + 1i32).to_u32() } else { t.to_u32() }
+}
+
+fn snap_px(v: f32, scale: f32) -> f32 {
+    let s = if scale > 0.0f32 { scale } else { 1.0f32 }
+    let scaled = v * s
+    let rounded = if scaled >= 0.0f32 {
+        (scaled + 0.5f32).trunc_i32().to_f32()
+    } else {
+        (scaled - 0.5f32).trunc_i32().to_f32()
+    }
+    rounded / s
+}
+
+pub fn virtual_window_impl(
+    total: u32,
+    row_h: f32,
+    scroll_y: f32,
+    viewport_h: f32,
+    overscan: u32,
+    mut out_pair: [u32],
+) -> u32 {
+    if out_pair.len() < 2usize { return 0u32 }
+    if total == 0u32 || row_h <= 0.0f32 || viewport_h <= 0.0f32 {
+        out_pair[0] = 0u32
+        out_pair[1] = 0u32
+        return 0u32
+    }
+    let content_h = total.to_f32() * row_h
+    let max_scroll = max_f(0.0f32, content_h - viewport_h)
+    let sy = clamp_f(scroll_y, 0.0f32, max_scroll)
+    let raw_first = min_f((total - 1u32).to_f32(), max_f(0.0f32, sy / row_h))
+    let first_u = floor_u32(raw_first)
+    let start = if first_u > overscan { first_u - overscan } else { 0u32 }
+    let visible = ceil_u32(viewport_h / row_h) + 1u32
+    let want = visible + overscan * 2u32
+    let avail = total - start
+    let count = if want < avail { want } else { avail }
+    out_pair[0] = start
+    out_pair[1] = count
+    count
+}
+
+pub fn layout_box_impl(
+    mut out: [f32],
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pad_t: f32,
+    pad_r: f32,
+    pad_b: f32,
+    pad_l: f32,
+    safe_t: f32,
+    safe_r: f32,
+    safe_b: f32,
+    safe_l: f32,
+    dpi_scale: f32,
+    rtl: u32,
+) -> u32 {
+    if out.len() < 8usize { return 0u32 }
+    let start_in = if rtl != 0u32 { pad_r + safe_r } else { pad_l + safe_l }
+    let end_in = if rtl != 0u32 { pad_l + safe_l } else { pad_r + safe_r }
+    let top_in = max_f(0.0f32, pad_t + safe_t)
+    let bot_in = max_f(0.0f32, pad_b + safe_b)
+    let ix = x + max_f(0.0f32, start_in)
+    let iy = y + top_in
+    let iw = max_f(0.0f32, w - max_f(0.0f32, start_in) - max_f(0.0f32, end_in))
+    let ih = max_f(0.0f32, h - top_in - bot_in)
+    out[0] = ix
+    out[1] = iy
+    out[2] = iw
+    out[3] = ih
+    out[4] = snap_px(ix, dpi_scale)
+    out[5] = snap_px(iy, dpi_scale)
+    out[6] = snap_px(iw, dpi_scale)
+    out[7] = snap_px(ih, dpi_scale)
+    1u32
+}
+
+pub fn layout_flex_impl(
+    sizes: [f32],
+    grows: [f32],
+    mins: [f32],
+    maxs: [f32],
+    mut out_rects: [f32],
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    ch: f32,
+    gap: f32,
+    dir: u32,
+    align: u32,
+    justify: u32,
+    rtl: u32,
+    dpi_scale: f32,
+) -> u32 {
+    let n = sizes.len()
+    if n == 0usize || grows.len() < n || mins.len() < n || maxs.len() < n || out_rects.len() < n * 4usize {
+        return 0u32
+    }
+    let is_row = dir == 0u32
+    let main_avail = max_f(0.0f32, if is_row { cw } else { ch })
+    let cross_avail = max_f(0.0f32, if is_row { ch } else { cw })
+    let gap_clean = max_f(0.0f32, gap)
+    let total_gap = if n > 1usize { gap_clean * (n - 1usize).to_f32() } else { 0.0f32 }
+
+    let mut base_sum = 0.0f32
+    let mut grow_sum = 0.0f32
+    let mut i = 0usize
+    while i < n {
+        let b = clamp_f(sizes[i], max_f(0.0f32, mins[i]), max_f(mins[i], maxs[i]))
+        out_rects[i * 4usize] = b
+        base_sum = base_sum + b
+        if grows[i] > 0.0f32 {
+            grow_sum = grow_sum + grows[i]
+        }
+        i = i + 1usize
+    }
+
+    let extra = max_f(0.0f32, main_avail - total_gap - base_sum)
+    let mut used = total_gap
+    i = 0usize
+    while i < n {
+        let mut sz = out_rects[i * 4usize]
+        if extra > 0.0f32 && grow_sum > 0.0f32 && grows[i] > 0.0f32 {
+            sz = clamp_f(sz + extra * (grows[i] / grow_sum), max_f(0.0f32, mins[i]), max_f(mins[i], maxs[i]))
+        }
+        out_rects[i * 4usize] = sz
+        used = used + sz
+        i = i + 1usize
+    }
+
+    let leftover = max_f(0.0f32, main_avail - used)
+    let mut pos = 0.0f32
+    let mut step_gap = gap_clean
+    if justify == 1u32 {
+        pos = leftover * 0.5f32
+    } else if justify == 2u32 {
+        pos = leftover
+    } else if justify == 3u32 && n > 1usize {
+        step_gap = gap_clean + leftover / (n - 1usize).to_f32()
+    }
+
+    i = 0usize
+    while i < n {
+        let main_sz = out_rects[i * 4usize]
+        let cross_sz = if align == 3u32 { cross_avail } else { min_f(cross_avail, main_sz) }
+        let cross_off = if align == 1u32 {
+            (cross_avail - cross_sz) * 0.5f32
+        } else if align == 2u32 {
+            cross_avail - cross_sz
+        } else {
+            0.0f32
+        }
+        let mut rx = 0.0f32
+        let mut ry = 0.0f32
+        let mut rw = 0.0f32
+        let mut rh = 0.0f32
+        if is_row {
+            rx = if rtl != 0u32 { cx + cw - pos - main_sz } else { cx + pos }
+            ry = cy + cross_off
+            rw = main_sz
+            rh = cross_sz
+        } else {
+            rx = cx + cross_off
+            ry = cy + pos
+            rw = cross_sz
+            rh = main_sz
+        }
+        out_rects[i * 4usize] = snap_px(rx, dpi_scale)
+        out_rects[i * 4usize + 1usize] = snap_px(ry, dpi_scale)
+        out_rects[i * 4usize + 2usize] = snap_px(rw, dpi_scale)
+        out_rects[i * 4usize + 3usize] = snap_px(rh, dpi_scale)
+        pos = pos + main_sz + step_gap
+        i = i + 1usize
+    }
+    n.to_u32()
+}
+
+pub fn layout_grid_impl(
+    mut out_rects: [f32],
+    count: u32,
+    cols: u32,
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    row_h: f32,
+    col_gap: f32,
+    row_gap: f32,
+    rtl: u32,
+    dpi_scale: f32,
+) -> u32 {
+    let n = count.to_usize()
+    if n == 0usize || cols == 0u32 || out_rects.len() < n * 4usize { return 0u32 }
+    let cg = max_f(0.0f32, col_gap)
+    let rg = max_f(0.0f32, row_gap)
+    let cell_w = max_f(0.0f32, (cw - cg * (cols - 1u32).to_f32()) / cols.to_f32())
+    let ch = max_f(0.0f32, row_h)
+    let mut i = 0u32
+    while i < count {
+        let r = i / cols
+        let c = i % cols
+        let draw_c = if rtl != 0u32 { cols - 1u32 - c } else { c }
+        let idx = i.to_usize() * 4usize
+        out_rects[idx] = snap_px(cx + draw_c.to_f32() * (cell_w + cg), dpi_scale)
+        out_rects[idx + 1usize] = snap_px(cy + r.to_f32() * (ch + rg), dpi_scale)
+        out_rects[idx + 2usize] = snap_px(cell_w, dpi_scale)
+        out_rects[idx + 3usize] = snap_px(ch, dpi_scale)
+        i = i + 1u32
+    }
+    count
+}
+
+pub fn hit_test_impl(rects: [f32], count: u32, px: f32, py: f32) -> u32 {
+    if rects.len() < count.to_usize() * 4usize { return 0u32 }
+    let mut i = count
+    while i > 0u32 {
+        i = i - 1u32
+        let base = i.to_usize() * 4usize
+        let x = rects[base]
+        let y = rects[base + 1usize]
+        let w = rects[base + 2usize]
+        let h = rects[base + 3usize]
+        if px >= x && px <= x + w && py >= y && py <= y + h {
+            return i + 1u32
+        }
+    }
+    0u32
+}

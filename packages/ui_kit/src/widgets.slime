@@ -1,0 +1,286 @@
+//! Retained widget tree, accessibility semantics, modal focus trapping,
+//! Tab/Shift+Tab navigation, and WCAG-checked theme color tokens.
+
+const WIDGET_MAGIC: u32 = 0x57494431u32
+const HDR: usize = 8usize
+const STRIDE: usize = 12usize
+
+// Header indices
+const H_CAP: usize = 1usize
+const H_COUNT: usize = 2usize
+const H_FOCUS: usize = 3usize
+const H_PREV_FOCUS: usize = 4usize
+const H_MODAL: usize = 5usize
+const H_THEME: usize = 6usize
+
+// Flags
+const FLAG_DISABLED: u32 = 2u32
+const FLAG_MODAL: u32 = 128u32
+const ROLE_DIALOG: u32 = 13u32
+
+pub fn widgets_words_impl(cap: u32) -> u32 {
+    if cap == 0u32 || cap > 65536u32 { return 0u32 }
+    HDR.to_u32() + cap * STRIDE.to_u32()
+}
+
+pub fn widgets_init_impl(mut buf: [u32], cap: u32) -> u32 {
+    let need = widgets_words_impl(cap)
+    if need == 0u32 || buf.len() < need.to_usize() { return 0u32 }
+    let mut i = 0usize
+    let lim = need.to_usize()
+    while i < lim {
+        buf[i] = 0u32
+        i = i + 1usize
+    }
+    buf[0] = WIDGET_MAGIC
+    buf[H_CAP] = cap
+    1u32
+}
+
+fn w_valid(buf: [u32]) -> bool {
+    if buf.len() < HDR || buf[0] != WIDGET_MAGIC { return false }
+    let cap = buf[H_CAP]
+    let need = widgets_words_impl(cap)
+    need != 0u32 && buf.len() >= need.to_usize() && buf[H_COUNT] <= cap
+}
+
+fn base_of(index: u32) -> usize {
+    HDR + index.to_usize() * STRIDE
+}
+
+fn find_index_by_id(buf: [u32], id: u32) -> u32 {
+    if id == 0u32 { return 0xffffffffu32 }
+    let count = buf[H_COUNT]
+    let mut i = 0u32
+    while i < count {
+        if buf[base_of(i)] == id { return i }
+        i = i + 1u32
+    }
+    0xffffffffu32
+}
+
+fn is_in_modal(buf: [u32], index: u32, modal_id: u32) -> bool {
+    if modal_id == 0u32 { return true }
+    let mut cur = buf[base_of(index) + 1usize]
+    let mut steps = 0u32
+    while cur != 0u32 && steps < 32u32 {
+        if cur == modal_id { return true }
+        let p_idx = find_index_by_id(buf, cur)
+        if p_idx == 0xffffffffu32 { return false }
+        cur = buf[base_of(p_idx) + 1usize]
+        steps = steps + 1u32
+    }
+    false
+}
+
+pub fn widgets_set_impl(
+    mut buf: [u32],
+    index: u32,
+    id: u32,
+    parent_id: u32,
+    role: u32,
+    flags: u32,
+    value: u32,
+    min_val: u32,
+    max_val: u32,
+    tab_index: u32,
+) -> u32 {
+    if !w_valid(buf) || index >= buf[H_CAP] { return 0u32 }
+    let b = base_of(index)
+    buf[b] = id
+    buf[b + 1usize] = parent_id
+    buf[b + 2usize] = role
+    buf[b + 3usize] = flags
+    buf[b + 4usize] = value
+    buf[b + 5usize] = min_val
+    buf[b + 6usize] = max_val
+    buf[b + 7usize] = tab_index
+    if index + 1u32 > buf[H_COUNT] { buf[H_COUNT] = index + 1u32 }
+    if role == ROLE_DIALOG && (flags & FLAG_MODAL) != 0u32 && value != 0u32 {
+        if buf[H_MODAL] != id {
+            buf[H_PREV_FOCUS] = buf[H_FOCUS]
+            buf[H_MODAL] = id
+        }
+    } else if buf[H_MODAL] == id {
+        buf[H_MODAL] = 0u32
+    }
+    1u32
+}
+
+pub fn widgets_set_pos_impl(
+    mut buf: [u32],
+    index: u32,
+    posinset: u32,
+    setsize: u32,
+    error_code: u32,
+) -> u32 {
+    if !w_valid(buf) || index >= buf[H_COUNT] { return 0u32 }
+    let b = base_of(index)
+    buf[b + 8usize] = posinset
+    buf[b + 9usize] = setsize
+    buf[b + 10usize] = error_code
+    1u32
+}
+
+pub fn widgets_get_impl(buf: [u32], index: u32, field: u32) -> u32 {
+    if !w_valid(buf) { return 0u32 }
+    if index == 0xffffffffu32 {
+        if field < HDR.to_u32() { return buf[field.to_usize()] }
+        return 0u32
+    }
+    if index >= buf[H_COUNT] || field >= STRIDE.to_u32() { return 0u32 }
+    buf[base_of(index) + field.to_usize()]
+}
+
+pub fn widgets_set_focus_impl(mut buf: [u32], id: u32) -> u32 {
+    if !w_valid(buf) { return 0u32 }
+    let idx = find_index_by_id(buf, id)
+    if idx == 0xffffffffu32 { return 0u32 }
+    let b = base_of(idx)
+    if (buf[b + 3usize] & FLAG_DISABLED) != 0u32 || buf[b + 7usize] == 0u32 {
+        return 0u32
+    }
+    if buf[H_MODAL] != 0u32 && !is_in_modal(buf, idx, buf[H_MODAL]) {
+        return 0u32
+    }
+    buf[H_FOCUS] = id
+    1u32
+}
+
+pub fn widgets_tab_impl(mut buf: [u32], reverse: u32) -> u32 {
+    if !w_valid(buf) { return 0u32 }
+    let count = buf[H_COUNT]
+    let modal_id = buf[H_MODAL]
+    let cur_id = buf[H_FOCUS]
+    let mut cur_tab = 0u32
+    let mut has_cur = false
+    let mut i = 0u32
+    while i < count {
+        let b = base_of(i)
+        let id = buf[b]
+        let tab = buf[b + 7usize]
+        if id == cur_id && tab > 0u32 && (buf[b + 3usize] & FLAG_DISABLED) == 0u32 && is_in_modal(buf, i, modal_id) {
+            cur_tab = tab
+            has_cur = true
+        }
+        i = i + 1u32
+    }
+
+    let mut best_id = 0u32
+    let mut best_tab = if reverse != 0u32 { 0u32 } else { 0xffffffffu32 }
+    let mut wrap_id = 0u32
+    let mut wrap_tab = if reverse != 0u32 { 0u32 } else { 0xffffffffu32 }
+
+    i = 0u32
+    while i < count {
+        let b = base_of(i)
+        let id = buf[b]
+        let tab = buf[b + 7usize]
+        let disabled = (buf[b + 3usize] & FLAG_DISABLED) != 0u32
+        if id != 0u32 && tab > 0u32 && !disabled && is_in_modal(buf, i, modal_id) {
+            if reverse != 0u32 {
+                if tab > wrap_tab || (tab == wrap_tab && id > wrap_id) {
+                    wrap_tab = tab
+                    wrap_id = id
+                }
+                if has_cur && (tab < cur_tab || (tab == cur_tab && id < cur_id)) {
+                    if tab > best_tab || (tab == best_tab && id > best_id) {
+                        best_tab = tab
+                        best_id = id
+                    }
+                }
+            } else {
+                if tab < wrap_tab || (tab == wrap_tab && id < wrap_id) {
+                    wrap_tab = tab
+                    wrap_id = id
+                }
+                if has_cur && (tab > cur_tab || (tab == cur_tab && id > cur_id)) {
+                    if tab < best_tab || (tab == best_tab && id < best_id) {
+                        best_tab = tab
+                        best_id = id
+                    }
+                }
+            }
+        }
+        i = i + 1u32
+    }
+    let next_id = if best_id != 0u32 { best_id } else { wrap_id }
+    if next_id != 0u32 { buf[H_FOCUS] = next_id }
+    next_id
+}
+
+pub fn widgets_escape_modal_impl(mut buf: [u32]) -> u32 {
+    if !w_valid(buf) { return 0u32 }
+    let modal_id = buf[H_MODAL]
+    if modal_id == 0u32 { return 0u32 }
+    let idx = find_index_by_id(buf, modal_id)
+    if idx != 0xffffffffu32 {
+        let b = base_of(idx)
+        buf[b + 3usize] = buf[b + 3usize] & (0xffffffffu32 ^ FLAG_MODAL)
+        buf[b + 4usize] = 0u32
+    }
+    buf[H_MODAL] = 0u32
+    buf[H_FOCUS] = buf[H_PREV_FOCUS]
+    modal_id
+}
+
+pub fn widgets_validate_impl(buf: [u32]) -> u32 {
+    if !w_valid(buf) { return 0u32 }
+    let modal_id = buf[H_MODAL]
+    if modal_id != 0u32 {
+        let idx = find_index_by_id(buf, modal_id)
+        if idx == 0xffffffffu32 { return 0u32 }
+    }
+    1u32
+}
+
+// Theme IDs: 0=Light, 1=Dark, 2=HighContrastLight, 3=HighContrastDark
+// Token IDs: 0=bg, 1=ink, 2=paper, 3=line, 4=accent, 5=soft, 6=focus, 7=error, 8=muted, 9=accent_ink
+pub fn theme_rgba_impl(theme_id: u32, token_id: u32) -> u32 {
+    if theme_id == 1u32 {
+        if token_id == 0u32 { return 0x0f1714ffu32 }
+        if token_id == 1u32 { return 0xedf4f1ffu32 }
+        if token_id == 2u32 { return 0x18231fffu32 }
+        if token_id == 3u32 { return 0x39453effu32 }
+        if token_id == 4u32 { return 0x88e0bbffu32 }
+        if token_id == 5u32 { return 0x263e35ffu32 }
+        if token_id == 6u32 { return 0x80b8ffffu32 }
+        if token_id == 7u32 { return 0xffa891ffu32 }
+        if token_id == 8u32 { return 0xb0c2bbffu32 }
+        return 0x0f1714ffu32
+    }
+    if theme_id == 2u32 {
+        if token_id == 0u32 { return 0xffffffffu32 }
+        if token_id == 1u32 { return 0x000000ffu32 }
+        if token_id == 2u32 { return 0xffffffffu32 }
+        if token_id == 3u32 { return 0x000000ffu32 }
+        if token_id == 4u32 { return 0x003d2bffu32 }
+        if token_id == 5u32 { return 0xe6f2eeffu32 }
+        if token_id == 6u32 { return 0x0033ccffu32 }
+        if token_id == 7u32 { return 0x8a0000ffu32 }
+        if token_id == 8u32 { return 0x222222ffu32 }
+        return 0xffffffffu32
+    }
+    if theme_id == 3u32 {
+        if token_id == 0u32 { return 0x000000ffu32 }
+        if token_id == 1u32 { return 0xffffffffu32 }
+        if token_id == 2u32 { return 0x0a0a0affu32 }
+        if token_id == 3u32 { return 0xffffffffu32 }
+        if token_id == 4u32 { return 0x7effc6ffu32 }
+        if token_id == 5u32 { return 0x0f3328ffu32 }
+        if token_id == 6u32 { return 0xffff00ffu32 }
+        if token_id == 7u32 { return 0xff9e9effu32 }
+        if token_id == 8u32 { return 0xe0e0e0ffu32 }
+        return 0x000000ffu32
+    }
+    if token_id == 0u32 { return 0xf5f6f3ffu32 }
+    if token_id == 1u32 { return 0x1b2a26ffu32 }
+    if token_id == 2u32 { return 0xffffffffu32 }
+    if token_id == 3u32 { return 0xdce2dcffu32 }
+    if token_id == 4u32 { return 0x07684dffu32 }
+    if token_id == 5u32 { return 0xe2f3e9ffu32 }
+    if token_id == 6u32 { return 0x0058ceffu32 }
+    if token_id == 7u32 { return 0xac2906ffu32 }
+    if token_id == 8u32 { return 0x52635dffu32 }
+    0xffffffffu32
+}

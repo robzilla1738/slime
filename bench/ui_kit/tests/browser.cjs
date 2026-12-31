@@ -1,6 +1,6 @@
 // Run against the built static directory. Pass a URL and an artifact directory.
 const assert = require('node:assert/strict');
-const {chromium} = require('playwright');
+const {chromium} = (() => { try { return require('playwright'); } catch { return require('playwright-core'); } })();
 const {join} = require('node:path');
 
 async function exercise(browser, rows, width, height) {
@@ -40,14 +40,14 @@ async function exercise(browser, rows, width, height) {
   assert.equal(await units.inputValue(),'777');
   await query.fill('4000001');
   assert.equal(await list.getByRole('option').count(),0);
-  await page.locator('#language').selectOption('ar');
+  await page.locator('#uk-lang').selectOption('ar');
   await query.fill('١٣');
   assert.equal(await list.getByRole('option').count(),1);
   await list.focus();
   await page.keyboard.press('Home');
   assert.equal(await item.getAttribute('aria-posinset'),'1');
   assert.equal(await page.locator('html').getAttribute('dir'),'rtl');
-  await page.locator('#theme').selectOption('dark');
+  await page.locator('#uk-theme').selectOption('dark');
   await capture('rtl');
   await page.emulateMedia({forcedColors:'active'});
   assert.equal(await item.evaluate(el => getComputedStyle(el).outlineStyle),'solid');
