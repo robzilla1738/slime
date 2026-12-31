@@ -742,12 +742,6 @@
     "editors",
     "packages/slime_lints"
    ]
-  },
-  "Z03": {
-   "agent": "helium-z03",
-   "branch": "v0.1.0/work/Z03-write-slime-in-slime",
-   "since": "2026-12-31T19:57:14Z",
-   "until": "2027-01-01T07:57:14Z"
   }
  },
  "held": {},
@@ -1254,6 +1248,14 @@
    "returned": "PR #501 (afbc235a) failed blind adversarial test: (1) c/emit.rs:196 records M_C_UNION only at module scope and lowers union Bits to @copy pub struct Bits, falsely marking functions that declare/use union Bits (e.g. sneaky_union) as clean=true with diag_codes=[] (inflating C clean_prod_pct); (2) c/parse.rs fails on valid C11 function-local anonymous union { int i; float f; } u; (expected identifier, got Sym(\"{\")).",
    "since": "2026-12-31T19:57:46Z",
    "submitted": "2026-12-31T20:28:49Z"
+  },
+  "Z03": {
+   "agent": "helium-z03",
+   "branch": "v0.1.0/work/Z03-write-slime-in-slime",
+   "commit": "991b86a13515f8a254cc75d1c36edda85d6a902c",
+   "evidence": "docs/v0.1.0/evidence/orders/Z03/README.md",
+   "since": "2026-12-31T19:57:14Z",
+   "submitted": "2026-12-31T20:30:59Z"
   }
  }
 }
