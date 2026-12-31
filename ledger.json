@@ -672,21 +672,6 @@
     "docs/v0.1.0/evidence/orders/F03"
    ]
   },
-  "M03": {
-   "agent": "helium-g08",
-   "branch": "v0.1.0/work/M03-train-and-run-models-in-slime",
-   "commit": "743a2f2311b195a423de8a30ded8f03bceb42afb",
-   "evidence": "docs/v0.1.0/evidence/orders/M03/README.md",
-   "returned": "PR #537 (743a2f23): (1) slime test packages/ml/tests fails on both VM and JIT with E0221 undeclared native input [bench/ml_runner.cpp] requires trusted=true / allow_trusted=true (contradicts M03/README.md); (2) packages/model_import blind suite 5/13 passed, 8 failed: safetensors accepts duplicate tensor names, unclosed outer/inner braces, and trailing garbage; gguf accepts OOB offset 999999999, unaligned offset 1, and dims product overflow [u64::MAX, u64::MAX]; families::validate_vit_onnx ignores spec.patch_size for patch_embed.weight dims[2]/[3]; (3) packages/ml blind suite (with bench/ omitted) 2/6 passed, 4 failed: QuantInt8 and QuantQ4Block accept +/-Inf instead of Err(.NonFiniteValue) producing scale=Inf; MultiHeadAttention.backward omits seq==0 and q/k/v length checks and panics OutOfBounds; LayerNorm.init accepts eps=+Inf.",
-   "since": "2026-12-31T21:29:46Z",
-   "submitted": "2026-12-31T21:35:18Z",
-   "until": "2027-01-01T09:39:06Z",
-   "writes": [
-    "docs/v0.1.0/evidence/orders/M03",
-    "packages/ml",
-    "packages/model_import"
-   ]
-  },
   "Q03": {
    "agent": "helium-y10",
    "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
@@ -1357,6 +1342,20 @@
   }
  },
  "review": {
+  "M03": {
+   "agent": "helium-g08",
+   "branch": "v0.1.0/work/M03-train-and-run-models-in-slime",
+   "commit": "135b62cd3cf8aef3d3cf7f70cdb7d39c60fd4506",
+   "evidence": "docs/v0.1.0/evidence/orders/M03/README.md",
+   "returned": "PR #537 (743a2f23): (1) slime test packages/ml/tests fails on both VM and JIT with E0221 undeclared native input [bench/ml_runner.cpp] requires trusted=true / allow_trusted=true (contradicts M03/README.md); (2) packages/model_import blind suite 5/13 passed, 8 failed: safetensors accepts duplicate tensor names, unclosed outer/inner braces, and trailing garbage; gguf accepts OOB offset 999999999, unaligned offset 1, and dims product overflow [u64::MAX, u64::MAX]; families::validate_vit_onnx ignores spec.patch_size for patch_embed.weight dims[2]/[3]; (3) packages/ml blind suite (with bench/ omitted) 2/6 passed, 4 failed: QuantInt8 and QuantQ4Block accept +/-Inf instead of Err(.NonFiniteValue) producing scale=Inf; MultiHeadAttention.backward omits seq==0 and q/k/v length checks and panics OutOfBounds; LayerNorm.init accepts eps=+Inf.",
+   "since": "2026-12-31T21:29:46Z",
+   "submitted": "2026-12-31T21:44:38Z",
+   "writes": [
+    "docs/v0.1.0/evidence/orders/M03",
+    "packages/ml",
+    "packages/model_import"
+   ]
+  },
   "Y06": {
    "agent": "helium-k01",
    "branch": "v0.1.0/work/Y06-make-data-exploration-productive",
