@@ -125,7 +125,7 @@ pub fn emit_swift_wrapper(
         module.name
     );
     let _ = writeln!(out, "import Foundation");
-    let _ = writeln!(out, "#if canImport(Darwin)\nimport Darwin\n#elseif canImport(Glibc)\nimport Glibc\n#endif");
+    let _ = writeln!(out, "#if os(Windows)\nimport WinSDK\n#elseif canImport(Darwin)\nimport Darwin\n#elseif canImport(Glibc)\nimport Glibc\n#endif");
     let _ = writeln!(out, "import {cmod}");
     let _ = writeln!(out);
 
@@ -716,7 +716,9 @@ fn emit_lifecycle_support(out: &mut String, module: &ExportModule, cmod: &str) {
          \x20       self.ownerToken = SlimeThreadAffinity.currentToken()\n\
          \x20   }}\n\
          \x20   public static func currentToken() -> UInt64 {{\n\
-         \x20       #if canImport(Darwin)\n\
+         \x20       #if os(Windows)\n\
+         \x20       return UInt64(WinSDK.GetCurrentThreadId())\n\
+         \x20       #elseif canImport(Darwin)\n\
          \x20       return UInt64(bitPattern: Int64(Int(bitPattern: pthread_self())))\n\
          \x20       #elseif canImport(Glibc)\n\
          \x20       return UInt64(pthread_self())\n\
