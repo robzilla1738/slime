@@ -39,7 +39,9 @@ def link_plan(command, work):
     args = commands[0]
     program = Path(args[0])
     tools = {Path(__file__), program}
-    if sys.platform == "darwin" and program.name == "ld" and "Apple clang" in raw:
+    # Homebrew and conda-forge Clang print "clang version ..." while still driving Apple ld.
+    # apple_inputs() verifies the exact "\x00@(#)PROGRAM:ld " trace header fail-closed.
+    if sys.platform == "darwin" and program.name == "ld" and ("Apple clang" in raw or "clang version" in raw):
         kind = "apple"
     elif sys.platform == "linux" and program.name == "collect2":
         ld = subprocess.check_output([command[0], "-print-prog-name=ld"], cwd=work, text=True).strip()
