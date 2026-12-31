@@ -1,0 +1,48 @@
+00000284 <step>:
+     284: b2c9         	uxtb	r1, r1
+     286: b282         	uxth	r2, r0
+     288: 0109         	lsls	r1, r1, #0x4
+     28a: eba1 0292    	sub.w	r2, r1, r2, lsr #2
+     28e: 0852         	lsrs	r2, r2, #0x1
+     290: fa12 f280    	uxtah	r2, r2, r0
+     294: f5b2 5f80    	cmp.w	r2, #0x1000
+     298: f44f 5080    	mov.w	r0, #0x1000
+     29c: bf28         	it	hs
+     29e: 4602         	movhs	r2, r0
+     2a0: eba1 0392    	sub.w	r3, r1, r2, lsr #2
+     2a4: eb02 0253    	add.w	r2, r2, r3, lsr #1
+     2a8: f5b2 5f80    	cmp.w	r2, #0x1000
+     2ac: bf28         	it	hs
+     2ae: 4602         	movhs	r2, r0
+     2b0: eba1 0392    	sub.w	r3, r1, r2, lsr #2
+     2b4: eb02 0253    	add.w	r2, r2, r3, lsr #1
+     2b8: f5b2 5f80    	cmp.w	r2, #0x1000
+     2bc: bf28         	it	hs
+     2be: 4602         	movhs	r2, r0
+     2c0: eba1 0392    	sub.w	r3, r1, r2, lsr #2
+     2c4: eb02 0253    	add.w	r2, r2, r3, lsr #1
+     2c8: f5b2 5f80    	cmp.w	r2, #0x1000
+     2cc: bf28         	it	hs
+     2ce: 4602         	movhs	r2, r0
+     2d0: eba1 0392    	sub.w	r3, r1, r2, lsr #2
+     2d4: eb02 0253    	add.w	r2, r2, r3, lsr #1
+     2d8: f5b2 5f80    	cmp.w	r2, #0x1000
+     2dc: bf28         	it	hs
+     2de: 4602         	movhs	r2, r0
+     2e0: eba1 0392    	sub.w	r3, r1, r2, lsr #2
+     2e4: eb02 0253    	add.w	r2, r2, r3, lsr #1
+     2e8: f5b2 5f80    	cmp.w	r2, #0x1000
+     2ec: bf28         	it	hs
+     2ee: 4602         	movhs	r2, r0
+     2f0: eba1 0392    	sub.w	r3, r1, r2, lsr #2
+     2f4: eb02 0253    	add.w	r2, r2, r3, lsr #1
+     2f8: f5b2 5f80    	cmp.w	r2, #0x1000
+     2fc: bf28         	it	hs
+     2fe: 4602         	movhs	r2, r0
+     300: eba1 0192    	sub.w	r1, r1, r2, lsr #2
+     304: eb02 0151    	add.w	r1, r2, r1, lsr #1
+     308: f5b1 5f80    	cmp.w	r1, #0x1000
+     30c: bf38         	it	lo
+     30e: 4608         	movlo	r0, r1
+     310: 4770         	bx	lr
+     312: d4d4         	bmi	0x2be <step+0x3a>       @ imm = #-0x58

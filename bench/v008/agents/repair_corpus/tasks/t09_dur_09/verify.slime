@@ -1,0 +1,10 @@
+test "t09_dur_09" {
+    let mut l = Ledger { stock: 14u32, ledger: 0u64, last_req_id: 0u64 }
+    let a = debit_once(mut l, 9u64, 1u32)
+    assert a == 925u64
+    assert l.stock == 13u32 && l.ledger == 925u64
+    let r = debit_once(mut l, 9u64, 1u32)
+    assert r == 0u64 && l.stock == 13u32 && l.ledger == 925u64
+    let over = debit_once(mut l, 109u64, 19u32)
+    assert over == 0u64 && l.stock == 13u32
+}

@@ -1,0 +1,31 @@
+@linear
+pub struct JobToken {
+    pub id: u32,
+}
+
+@copy
+pub enum JobError {
+    TooLarge,
+}
+
+impl JobToken {
+    @no_alloc
+    pub fn finish(take self) -> u32 {
+        let JobToken { id } = self
+        id
+    }
+
+    @no_alloc
+    pub fn abort(take self) -> u32 {
+        let JobToken { id: _ } = self
+        0u32
+    }
+}
+
+@no_alloc
+pub fn process_job(take tok: JobToken, bytes: u32, max_bytes: u32) -> Result<u32, JobError> {
+    if bytes > max_bytes {
+        return Err(JobError.TooLarge)
+    }
+    Ok(tok.finish())
+}

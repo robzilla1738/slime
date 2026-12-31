@@ -1,0 +1,4 @@
+@no_alloc
+pub fn compat_2(cand_maj: u32, cand_min: u32, cand_patch: u32, req_patch: u32) -> bool {
+    cand_maj == 2u32 && cand_min >= 2u32 && cand_patch >= req_patch
+}
