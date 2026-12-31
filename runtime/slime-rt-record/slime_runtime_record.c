@@ -1901,7 +1901,7 @@ static int cb_skip(const char **pp, const char *end, int depth) {
     return 1;
 }
 static int cb_key(cb_ctx_t *c, const char **pp, const char *end, char *kbuf, size_t kcap) {
-    cb_ws(pp, end); if (!cb_str(c, pp, end) || c->str.len >= kcap) return 0;
+    cb_ws(pp, end); if (!cb_str(c, pp, end) || c->str.len >= kcap || (c->str.len && memchr(c->str.data, 0, c->str.len))) return 0;
     memcpy(kbuf, c->str.data, c->str.len); kbuf[c->str.len] = '\0';
     cb_ws(pp, end); if (*pp >= end || *(*pp)++ != ':') return 0;
     cb_ws(pp, end); return 1;
@@ -1991,7 +1991,7 @@ emit_obj:
         if (ok) {
             uint32_t nsid = cb_intern_sch(c, kids, n); if (!nsid) { ok = 0; goto obj_done; }
             json_char(&c->ev, 10); cb_uv(&c->ev, nsid);
-            for (uint32_t k = 0u; k < n && ok; k++) { const char *vp = kvs[k].vs; ok = cb_enc_val(c, &vp, kvs[k].ve, nsid, k, depth + 1); }
+            for (uint32_t k = 0u; k < n && ok; k++) { const char *vp = kvs[k].vs; ok = cb_enc_val(c, &vp, kvs[k].ve, nsid, k, depth + 1); cb_ws(&vp, kvs[k].ve); if (vp != kvs[k].ve) ok = 0; }
         }
 obj_done:
         if (kvs != local) { free(kvs); free(kids); }
@@ -2065,7 +2065,7 @@ static int cb_enc_event(cb_ctx_t *c, uint16_t kind, uint64_t seq, const char *js
         } else return 0;
         cb_ws(&p, end); if (p >= end) return 0; if (*p == '}') { p++; break; } if (*p++ != ',') return 0;
     }
-    if (!has_p) return 0;
+    cb_ws(&p, end); if (!has_p || p != end) return 0;
     uint64_t ds = seq - c->pseq; c->pseq = seq;
     uint8_t fl = (uint8_t)((ds == 1u) | (has_ns ? 2u : 0u) | (has_h ? 4u : 0u) | (task ? 8u : 0u)
         | (req == c->preq ? 16u : 0u) | (span == c->pspan ? 32u : 0u) | (nc ? 64u : 0u));
@@ -2077,7 +2077,8 @@ static int cb_enc_event(cb_ctx_t *c, uint16_t kind, uint64_t seq, const char *js
     if (!(fl & 16u)) { cb_uv(&c->ev, req); c->preq = req; }
     if (!(fl & 32u)) { cb_uv(&c->ev, span); c->pspan = span; }
     if (nc) { cb_uv(&c->ev, nc); for (uint32_t i = 0u; i < nc; i++) cb_uv(&c->ev, cids[i]); }
-    return cb_enc_val(c, &ps, pe, 0u, 0u, 0);
+    if (!cb_enc_val(c, &ps, pe, 0u, 0u, 0)) return 0;
+    cb_ws(&ps, pe); return ps == pe;
 }
 static int mm_encode_batch_v1(const uint8_t *jb, size_t jlen, uint64_t base_ns) {
     cb_ctx_t *c = &s_mm_cb;

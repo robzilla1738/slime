@@ -55,6 +55,17 @@ int main(void) {
     jb.len = 0u;
     append_ent(&jb, 4u, 1u, "{\"kind\":4,\"payload\":{},\"span\":{\"line\":0,\"col\":0,\"file\":\"\",\"func\":\"\"}}");
     assert(mm_encode_batch_v1((const uint8_t *)jb.data, jb.len, 0u) == 1);
+    /* Verify trailing garbage and NUL-in-key cleanly fall back (return 0). */
+    const char *bad[] = {
+        "{\"kind\":4,\"payload\":nulljunk}",
+        "{\"kind\":4,\"payload\":{\"k\":truejunk}}",
+        "{\"kind\":4,\"payload\":{}}junk",
+        "{\"kind\":4,\"payload\\u0000x\":{}}",
+    };
+    for (size_t i = 0u; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        jb.len = 0u; append_ent(&jb, 4u, 1u, bad[i]);
+        assert(mm_encode_batch_v1((const uint8_t *)jb.data, jb.len, 0u) == 0);
+    }
     free(jb.data);
     mm_cb_free();
     printf("t02_compact_batch_test: ALL PASS\n");
