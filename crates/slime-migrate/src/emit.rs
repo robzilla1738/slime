@@ -78,10 +78,16 @@ pub struct Emitter {
     pub only_items: Option<BTreeSet<usize>>,
     /// True when emitting inside an `unsafe` block/fn (keeps `M_DEREF` active).
     pub in_unsafe: bool,
-    /// Set to `true` when `emit_file` emits a `pub mod _crate_root` stub header.
+    /// Set to `true` when `emit_file` emits a `mod _crate_root` stub header.
     pub extra_root_mod: bool,
+    /// Set to `true` when `_crate_root` must be `pub mod _crate_root` (no private items leaked).
+    pub extra_root_mod_pub: bool,
     /// Full Slime module path of the extracted `_crate_root` module (defaults to `crate._crate_root`).
     pub extra_root_mod_path: String,
+    /// Additional extracted sibling shared module declarations `(is_pub, mod_name)`.
+    pub extra_sibling_mods: Vec<(bool, String)>,
+    /// Additional `use <path>` lines emitted right after module declarations (for sibling cycle breaks).
+    pub extra_header_uses: Vec<String>,
     /// Items re-exported from `_crate_root` when extracted from `lib.rs`.
     pub extra_root_reexports: Vec<String>,
     /// Private items re-exported from `_crate_root` when extracted from `lib.rs`.
@@ -128,7 +134,10 @@ impl Emitter {
             only_items: None,
             in_unsafe: false,
             extra_root_mod: false,
+            extra_root_mod_pub: false,
             extra_root_mod_path: "crate._crate_root".to_owned(),
+            extra_sibling_mods: Vec::new(),
+            extra_header_uses: Vec::new(),
             extra_root_reexports: Vec::new(),
             extra_root_priv_reexports: Vec::new(),
             extra_root_mods: Vec::new(),

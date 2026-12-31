@@ -268,13 +268,18 @@ impl Emitter {
                 None
             }
             Expr::Field(ef) => {
-                let Member::Named(id) = &ef.member else {
-                    return None;
-                };
                 let base_ty = self.infer_simple_expr_type(&ef.base)?;
-                self.index
-                    .field_type(&base_ty, &escape_ident(&id.to_string()))
-                    .map(str::to_owned)
+                let resolved = self.index.resolve_type_alias(&base_ty);
+                match &ef.member {
+                    Member::Named(id) => self
+                        .index
+                        .field_type(resolved, &escape_ident(&id.to_string()))
+                        .map(str::to_owned),
+                    Member::Unnamed(idx) => self
+                        .index
+                        .tuple_field_type(resolved, idx.index as usize)
+                        .map(str::to_owned),
+                }
             }
             Expr::Index(ei) => {
                 let base_ty = self.infer_simple_expr_type(&ei.expr)?;
@@ -347,6 +352,19 @@ impl Emitter {
                         if ep.path.segments.len() == 2 {
                             let first = ep.path.segments[0].ident.to_string();
                             let second = escape_ident(&ep.path.segments[1].ident.to_string());
+                            if first == "String" && matches!(second.as_str(), "from" | "new") {
+                                return Some("String".to_owned());
+                            }
+                            if matches!(first.as_str(), "HashSet" | "BTreeSet" | "IndexSet" | "FxHashSet")
+                                && matches!(second.as_str(), "new" | "default" | "with_capacity")
+                            {
+                                return Some("Set<unknown>".to_owned());
+                            }
+                            if matches!(first.as_str(), "HashMap" | "BTreeMap" | "IndexMap" | "FxHashMap")
+                                && matches!(second.as_str(), "new" | "default" | "with_capacity")
+                            {
+                                return Some("Map<unknown, unknown>".to_owned());
+                            }
                             if (is_concrete_int_ty(&first) || matches!(first.as_str(), "f32" | "f64"))
                                 && matches!(
                                     second.as_str(),
@@ -363,6 +381,7 @@ impl Emitter {
                             };
                             return owner
                                 .and_then(|o| self.index.method_ret(o, &second))
+                                .or_else(|| self.index.mod_fn_ret(&escape_ident(&first), &second))
                                 .map(str::to_owned);
                         }
                         let n = ep.path.segments.len();
@@ -375,15 +394,68 @@ impl Emitter {
                         {
                             return Some("usize".to_owned());
                         }
+                        if n >= 3 {
+                            let mod_leaf = escape_ident(&ep.path.segments[n - 2].ident.to_string());
+                            let fn_name = escape_ident(&ep.path.segments[n - 1].ident.to_string());
+                            if mod_leaf == "String" && matches!(fn_name.as_str(), "from" | "new") {
+                                return Some("String".to_owned());
+                            }
+                            if let Some(ret) = self
+                                .index
+                                .method_ret(&ep.path.segments[n - 2].ident.to_string(), &fn_name)
+                                .or_else(|| self.index.mod_fn_ret(&mod_leaf, &fn_name))
+                            {
+                                return Some(ret.to_owned());
+                            }
+                        }
                     }
                 }
                 None
             }
             Expr::MethodCall(mc) => {
                 let m = mc.method.to_string();
-                if let Some(recv_ty) = self.infer_simple_expr_type(&mc.receiver) {
+                if let Some(raw_recv_ty) = self.infer_simple_expr_type(&mc.receiver) {
+                    let recv_ty = self.index.resolve_type_alias(&raw_recv_ty).to_owned();
                     if let Some(ret) = self.index.method_ret(&recv_ty, &escape_ident(&m)) {
                         return Some(ret.to_owned());
+                    }
+                    if recv_ty.starts_with("Set<") && matches!(m.as_str(), "insert" | "remove") && mc.args.len() == 1 {
+                        return Some("bool".to_owned());
+                    }
+                    if recv_ty.starts_with("Map<") && m == "insert" && mc.args.len() == 2 {
+                        return extract_map_val_type(&recv_ty).map(|v| format!("Option<{v}>"));
+                    }
+                    if recv_ty.starts_with("Map<")
+                        && matches!(m.as_str(), "get" | "get_mut")
+                        && mc.args.len() == 1
+                    {
+                        return extract_map_val_type(&recv_ty).map(|v| format!("Option<{v}>"));
+                    }
+                    if matches!(recv_ty.as_str(), "str" | "String") {
+                        if matches!(
+                            m.as_str(),
+                            "trim_matches" | "trim_start_matches" | "trim_end_matches"
+                        ) && mc.args.len() == 1
+                        {
+                            return Some("str".to_owned());
+                        }
+                        if (matches!(m.as_str(), "to_lowercase" | "to_uppercase" | "to_owned")
+                            && mc.args.is_empty())
+                            || (m == "replace" && mc.args.len() == 2)
+                            || (m == "replacen" && mc.args.len() == 3)
+                            || (m == "repeat" && mc.args.len() == 1)
+                        {
+                            return Some("String".to_owned());
+                        }
+                    }
+                    if m == "pop" && mc.args.is_empty() && recv_ty.starts_with("Vec<") {
+                        return extract_elem_type(&recv_ty).map(|t| format!("Option<{t}>"));
+                    }
+                    if matches!(m.as_str(), "as_ref" | "as_mut")
+                        && mc.args.is_empty()
+                        && (recv_ty.starts_with("Option<") || recv_ty.starts_with("Result<"))
+                    {
+                        return Some(recv_ty);
                     }
                     if is_int_ty_name(&recv_ty)
                         && matches!(
@@ -494,15 +566,17 @@ impl Emitter {
                     } else {
                         None
                     }
-                } else if matches!(m.as_str(), "get" | "first" | "last") {
+                } else if matches!(m.as_str(), "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut") {
                     let recv_ty = self.infer_simple_expr_type(&mc.receiver)?;
-                    if m == "get" && mc.args.len() != 1 {
+                    if matches!(m.as_str(), "get" | "get_mut") && mc.args.len() != 1 {
                         return None;
                     }
-                    if m != "get" && !mc.args.is_empty() {
+                    if !matches!(m.as_str(), "get" | "get_mut") && !mc.args.is_empty() {
                         return None;
                     }
                     extract_elem_type(&recv_ty).map(|t| format!("Option<{t}>"))
+                } else if m == "count" && mc.args.is_empty() && self.is_known_iterator_expr(&mc.receiver) {
+                    Some("usize".to_owned())
                 } else if m == "unwrap_or" && mc.args.len() == 1 {
                     self.infer_simple_expr_type(&mc.receiver)
                         .and_then(|t| extract_option_or_result_ok(&t).map(str::to_owned))
@@ -591,9 +665,12 @@ impl Emitter {
     }
 
     fn classify_not_operand(&self, expr: &Expr) -> NotKind {
-        match self.infer_simple_expr_type(expr).as_deref() {
-            Some("bool") => NotKind::Bool,
-            Some(t) if is_int_ty_name(t) => NotKind::Int,
+        let Some(ty) = self.infer_simple_expr_type(expr) else {
+            return NotKind::Unknown;
+        };
+        match self.index.resolve_type_alias(&ty) {
+            "bool" => NotKind::Bool,
+            t if is_int_ty_name(t) => NotKind::Int,
             _ => NotKind::Unknown,
         }
     }
@@ -922,27 +999,8 @@ impl Emitter {
                 let pat = self.render_pat(&ef.pat);
                 let iter = self.render_for_iter(&ef.expr);
                 self.push_type_scope();
-                let elem_ty = self.infer_for_iter_elem_type(&ef.expr);
-                let iter_safe_ref = !self.in_unsafe
-                    && self.is_proven_safe_iter_ref(&ef.expr)
-                    && !matches!(
-                        elem_ty.as_deref(),
-                        Some(t) if t.contains("Box<") || t.contains("Ptr<")
-                    );
-                if let (Pat::Ident(pi), Some(et)) = (ef.pat.as_ref(), elem_ty.as_deref()) {
-                    let depth = if iter_safe_ref && pi.mutability.is_none() { 1 } else { 0 };
-                    self.bind_local_info(escape_ident(&pi.ident.to_string()), et.to_owned(), depth);
-                } else if let (Pat::Reference(pr), Some(et)) = (ef.pat.as_ref(), elem_ty.as_deref()) {
-                    if let Pat::Ident(pi) = pr.pat.as_ref() {
-                        self.bind_local_info(escape_ident(&pi.ident.to_string()), et.to_owned(), 0);
-                    } else {
-                        self.bind_pat_shadow_types(&ef.pat);
-                    }
-                } else if iter_safe_ref {
-                    self.bind_pat_safe_refs(&ef.pat, true);
-                } else {
-                    self.bind_pat_shadow_types(&ef.pat);
-                }
+                let info = self.infer_for_iter_info(&ef.expr);
+                self.bind_for_pat(&ef.pat, &info);
                 let blk = self.render_block_isolated(&ef.body);
                 self.pop_type_scope();
                 format!("{label}for {pat} in {iter} {blk}")
@@ -1045,11 +1103,9 @@ impl Emitter {
     fn bind_let_cond_shadows(&mut self, cond: &Expr) {
         match cond {
             Expr::Let(el) => {
-                if !self.in_unsafe && self.is_proven_safe_ref_scrutinee(&el.expr) {
-                    self.bind_pat_safe_refs(&el.pat, true);
-                } else {
-                    self.bind_pat_safe_refs(&el.pat, false);
-                }
+                let scrut_ty = self.infer_simple_expr_type(&el.expr);
+                let safe_ref = !self.in_unsafe && self.is_proven_safe_ref_scrutinee(&el.expr);
+                self.bind_pat_safe_refs_typed(&el.pat, safe_ref, scrut_ty.as_deref());
             }
             Expr::Binary(eb) if matches!(eb.op, BinOp::And(_)) => {
                 self.bind_let_cond_shadows(&eb.left);
@@ -1061,7 +1117,12 @@ impl Emitter {
         }
     }
 
-    fn bind_pat_safe_refs(&mut self, pat: &Pat, scrut_is_safe_ref: bool) {
+    fn bind_pat_safe_refs_typed(
+        &mut self,
+        pat: &Pat,
+        scrut_is_safe_ref: bool,
+        scrut_ty: Option<&str>,
+    ) {
         match pat {
             Pat::Type(pt) => {
                 if let Pat::Ident(pi) = pt.pat.as_ref() {
@@ -1075,35 +1136,57 @@ impl Emitter {
                     };
                     self.bind_local_info(escape_ident(&pi.ident.to_string()), ty, depth);
                 } else {
-                    self.bind_pat_safe_refs(&pt.pat, scrut_is_safe_ref);
+                    self.bind_pat_safe_refs_typed(&pt.pat, scrut_is_safe_ref, scrut_ty);
                 }
             }
             Pat::Ident(pi) => {
                 let name = escape_ident(&pi.ident.to_string());
                 if name != "_" {
+                    let ty = scrut_ty.unwrap_or("unknown");
+                    let ty_safe = !ty.contains("Ptr<") && !ty.contains("Box<");
                     let depth = if !self.in_unsafe
                         && pi.mutability.is_none()
+                        && ty_safe
                         && (scrut_is_safe_ref || pi.by_ref.is_some())
                     {
                         1
                     } else {
                         0
                     };
-                    self.bind_local_info(name, "unknown", depth);
+                    self.bind_local_info(name, ty.to_owned(), depth);
                 }
                 if let Some((_, sub)) = &pi.subpat {
-                    self.bind_pat_safe_refs(sub, scrut_is_safe_ref);
+                    self.bind_pat_safe_refs_typed(sub, scrut_is_safe_ref, scrut_ty);
                 }
             }
             Pat::Tuple(pt) => {
-                for e in &pt.elems {
-                    self.bind_pat_safe_refs(e, scrut_is_safe_ref);
+                let elem_tys = scrut_ty.and_then(split_tuple_types);
+                for (i, e) in pt.elems.iter().enumerate() {
+                    let ety = elem_tys.as_ref().and_then(|v| v.get(i).copied());
+                    self.bind_pat_safe_refs_typed(e, scrut_is_safe_ref, ety);
                 }
             }
             Pat::TupleStruct(pts) => {
-                let variant_owner = if pts.path.segments.len() == 2 {
-                    let first = pts.path.segments[0].ident.to_string();
-                    let second = escape_ident(&pts.path.segments[1].ident.to_string());
+                let segs = pts.path.segments.len();
+                let last_seg = pts.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
+                let prev_seg = (segs >= 2).then(|| pts.path.segments[segs - 2].ident.to_string());
+                let is_opt_or_res_ok = pts.elems.len() == 1
+                    && ((last_seg == "Some" && matches!(prev_seg.as_deref(), None | Some("Option")))
+                        || (last_seg == "Ok" && matches!(prev_seg.as_deref(), None | Some("Result"))));
+                if is_opt_or_res_ok {
+                    let payload_ty = scrut_ty.and_then(extract_option_or_result_ok);
+                    let payload_safe = !payload_ty
+                        .is_some_and(|t| t.contains("Ptr<") || t.contains("Box<"));
+                    self.bind_pat_safe_refs_typed(
+                        &pts.elems[0],
+                        scrut_is_safe_ref && payload_safe,
+                        payload_ty,
+                    );
+                    return;
+                }
+                let variant_owner = if segs >= 2 {
+                    let first = pts.path.segments[segs - 2].ident.to_string();
+                    let second = escape_ident(&pts.path.segments[segs - 1].ident.to_string());
                     let owner = if first == "Self" {
                         self.self_ty_name.clone()
                     } else {
@@ -1116,34 +1199,41 @@ impl Emitter {
                 for (i, e) in pts.elems.iter().enumerate() {
                     let fty = variant_owner
                         .as_ref()
-                        .and_then(|(o, v)| self.index.enum_variant_field(o, v, i));
-                    if let (Pat::Ident(pi), Some(ty)) = (e, fty) {
+                        .and_then(|(o, v)| self.index.enum_variant_field(o, v, i))
+                        .map(str::to_owned);
+                    let fdepth = variant_owner
+                        .as_ref()
+                        .map_or(0, |(o, v)| self.index.enum_variant_ref_depth(o, v, i));
+                    if let (Pat::Ident(pi), Some(ty)) = (e, fty.as_deref()) {
                         let name = escape_ident(&pi.ident.to_string());
                         if name != "_" {
                             let depth = if !self.in_unsafe
                                 && pi.mutability.is_none()
                                 && !ty.contains("Ptr<")
                                 && !ty.contains("Box<")
-                                && (scrut_is_safe_ref || pi.by_ref.is_some())
                             {
-                                1
+                                if scrut_is_safe_ref || pi.by_ref.is_some() {
+                                    1.max(fdepth)
+                                } else {
+                                    fdepth
+                                }
                             } else {
                                 0
                             };
                             self.bind_local_info(name, ty.to_owned(), depth);
                             if let Some((_, sub)) = &pi.subpat {
-                                self.bind_pat_safe_refs(sub, scrut_is_safe_ref && depth > 0);
+                                self.bind_pat_safe_refs_typed(sub, scrut_is_safe_ref && depth > 0, Some(ty));
                             }
                             continue;
                         }
                     }
-                    self.bind_pat_safe_refs(e, false);
+                    self.bind_pat_safe_refs_typed(e, false, fty.as_deref());
                 }
             }
             Pat::Struct(ps) => {
                 let segs = ps.path.segments.len();
                 for f in &ps.fields {
-                    let fty = match &f.member {
+                    let (fty, fdepth): (Option<String>, usize) = match &f.member {
                         Member::Named(id) => {
                             let fname = escape_ident(&id.to_string());
                             if segs >= 2 {
@@ -1154,16 +1244,19 @@ impl Emitter {
                                 } else {
                                     Some(prev.as_str())
                                 };
-                                let enum_ty = owner
-                                    .and_then(|o| self.index.enum_struct_field(o, &last, &fname));
-                                enum_ty.or_else(|| {
+                                if let Some(ety) = owner.and_then(|o| self.index.enum_struct_field(o, &last, &fname)) {
+                                    let d = owner.map_or(0, |o| self.index.enum_struct_ref_depth(o, &last, &fname));
+                                    (Some(ety.to_owned()), d)
+                                } else {
                                     let sowner = if last == "Self" {
                                         self.self_ty_name.as_deref()
                                     } else {
                                         Some(last.as_str())
                                     };
-                                    sowner.and_then(|o| self.index.field_type(o, &fname))
-                                })
+                                    let sty = sowner.and_then(|o| self.index.field_type(o, &fname)).map(str::to_owned);
+                                    let d = sowner.map_or(0, |o| self.index.field_ref_depth(o, &fname));
+                                    (sty, d)
+                                }
                             } else if segs == 1 {
                                 let first = ps.path.segments[0].ident.to_string();
                                 let owner = if first == "Self" {
@@ -1171,53 +1264,62 @@ impl Emitter {
                                 } else {
                                     Some(first.as_str())
                                 };
-                                owner.and_then(|o| self.index.field_type(o, &fname))
+                                let sty = owner.and_then(|o| self.index.field_type(o, &fname)).map(str::to_owned);
+                                let d = owner.map_or(0, |o| self.index.field_ref_depth(o, &fname));
+                                (sty, d)
                             } else {
-                                None
+                                (None, 0)
                             }
                         }
-                        Member::Unnamed(_) => None,
+                        Member::Unnamed(_) => (None, 0),
                     };
-                    if let (Pat::Ident(pi), Some(ty)) = (f.pat.as_ref(), fty) {
+                    if let (Pat::Ident(pi), Some(ty)) = (f.pat.as_ref(), fty.as_deref()) {
                         let name = escape_ident(&pi.ident.to_string());
                         if name != "_" {
                             let depth = if !self.in_unsafe
                                 && pi.mutability.is_none()
                                 && !ty.contains("Ptr<")
                                 && !ty.contains("Box<")
-                                && (scrut_is_safe_ref || pi.by_ref.is_some())
                             {
-                                1
+                                if scrut_is_safe_ref || pi.by_ref.is_some() {
+                                    1.max(fdepth)
+                                } else {
+                                    fdepth
+                                }
                             } else {
                                 0
                             };
                             self.bind_local_info(name, ty.to_owned(), depth);
                             if let Some((_, sub)) = &pi.subpat {
-                                self.bind_pat_safe_refs(sub, scrut_is_safe_ref && depth > 0);
+                                self.bind_pat_safe_refs_typed(sub, scrut_is_safe_ref && depth > 0, Some(ty));
                             }
                             continue;
                         }
                     }
-                    self.bind_pat_safe_refs(&f.pat, false);
+                    self.bind_pat_safe_refs_typed(&f.pat, false, fty.as_deref());
                 }
             }
             Pat::Slice(ps) => {
+                let elem_ty = scrut_ty.and_then(extract_elem_type);
                 for e in &ps.elems {
-                    self.bind_pat_safe_refs(e, scrut_is_safe_ref);
+                    self.bind_pat_safe_refs_typed(e, scrut_is_safe_ref, elem_ty);
                 }
             }
             Pat::Or(po) => {
                 for c in &po.cases {
-                    self.bind_pat_safe_refs(c, scrut_is_safe_ref);
+                    self.bind_pat_safe_refs_typed(c, scrut_is_safe_ref, scrut_ty);
                 }
             }
-            Pat::Reference(pr) => self.bind_pat_safe_refs(&pr.pat, false),
-            Pat::Paren(pp) => self.bind_pat_safe_refs(&pp.pat, scrut_is_safe_ref),
+            Pat::Reference(pr) => self.bind_pat_safe_refs_typed(&pr.pat, false, scrut_ty),
+            Pat::Paren(pp) => self.bind_pat_safe_refs_typed(&pp.pat, scrut_is_safe_ref, scrut_ty),
             _ => {}
         }
     }
 
     fn is_proven_safe_ref_scrutinee(&self, expr: &Expr) -> bool {
+        if self.in_unsafe {
+            return false;
+        }
         match unwrap_parens(expr) {
             Expr::Reference(er) => self.is_positively_non_raw(&er.expr),
             Expr::Path(ep) if ep.qself.is_none() && ep.path.segments.len() == 1 => {
@@ -1227,112 +1329,81 @@ impl Emitter {
                 })
             }
             Expr::Field(ef) => {
-                let Member::Named(id) = &ef.member else {
-                    return false;
-                };
                 let Some(base_ty) = self.infer_simple_expr_type(&ef.base) else {
                     return false;
                 };
-                if base_ty == "unknown" || base_ty.contains("Ptr<") {
+                let resolved = self.index.resolve_type_alias(&base_ty);
+                if resolved == "unknown" || resolved.contains("Ptr<") {
                     return false;
                 }
-                let fname = escape_ident(&id.to_string());
-                if self.index.field_ref_depth(&base_ty, &fname) > 0 {
-                    return true;
+                match &ef.member {
+                    Member::Named(id) => {
+                        let fname = escape_ident(&id.to_string());
+                        if self.index.field_ref_depth(resolved, &fname) > 0 {
+                            return true;
+                        }
+                        self.safe_ref_depth_of_expr(&ef.base) > 0
+                            && self
+                                .index
+                                .field_type(resolved, &fname)
+                                .is_some_and(|t| t != "unknown" && !t.contains("Ptr<") && !t.contains("Box<"))
+                    }
+                    Member::Unnamed(idx) => {
+                        if self.index.tuple_field_ref_depth(resolved, idx.index as usize) > 0 {
+                            return true;
+                        }
+                        self.safe_ref_depth_of_expr(&ef.base) > 0
+                            && self
+                                .index
+                                .tuple_field_type(resolved, idx.index as usize)
+                                .is_some_and(|t| t != "unknown" && !t.contains("Ptr<") && !t.contains("Box<"))
+                    }
                 }
-                self.safe_ref_depth_of_expr(&ef.base) > 0
-                    && self
-                        .index
-                        .field_type(&base_ty, &fname)
-                        .is_some_and(|t| t != "unknown" && !t.contains("Ptr<") && !t.contains("Box<"))
+            }
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                let Some(raw_recv) = self.infer_simple_expr_type(&mc.receiver) else {
+                    return false;
+                };
+                let recv = self.index.resolve_type_alias(&raw_recv);
+                if matches!(m.as_str(), "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut")
+                    && is_known_safe_container(recv)
+                {
+                    let elem = extract_map_val_type(recv).or_else(|| extract_elem_type(recv));
+                    return elem.is_some_and(|e| e != "unknown" && !e.contains("Ptr<") && !e.contains("Box<"));
+                }
+                if matches!(m.as_str(), "as_ref" | "as_mut")
+                    && mc.args.is_empty()
+                    && (recv.starts_with("Option<") || recv.starts_with("Result<"))
+                {
+                    let inner = extract_option_or_result_ok(recv);
+                    return inner.is_some_and(|e| e != "unknown" && !e.contains("Ptr<") && !e.contains("Box<"));
+                }
+                false
             }
             _ => false,
         }
     }
 
-    fn infer_iter_closure_hint(&self, expr: &Expr) -> Option<(Option<String>, bool)> {
+    fn infer_iter_closure_hint(&self, expr: &Expr) -> Option<ForIterInfo> {
         if self.in_unsafe {
             return None;
         }
-        match unwrap_parens(expr) {
-            Expr::Reference(er) => self.infer_iter_closure_hint(&er.expr),
-            Expr::MethodCall(mc) => {
-                let m = mc.method.to_string();
-                match m.as_str() {
-                    "as_bytes" | "bytes" if mc.args.is_empty() => Some((Some("u8".to_owned()), false)),
-                    "chars" if mc.args.is_empty() => Some((Some("char".to_owned()), false)),
-                    "copied" | "cloned" if mc.args.is_empty() => {
-                        self.infer_iter_closure_hint(&mc.receiver)
-                            .map(|(ty, _)| (ty, false))
-                    }
-                    "filter" | "take" | "skip" | "rev" | "peekable" | "take_while" | "skip_while" => {
-                        self.infer_iter_closure_hint(&mc.receiver)
-                    }
-                    "as_slice" if mc.args.is_empty() => self.infer_iter_closure_hint(&mc.receiver),
-                    "iter" | "iter_mut" if mc.args.is_empty() => {
-                        let recv = self.infer_simple_expr_type(&mc.receiver)?;
-                        if !is_known_safe_container(&recv) {
-                            return None;
-                        }
-                        let elem = extract_elem_type(&recv)
-                            .or_else(|| extract_option_or_result_ok(&recv))
-                            .map(str::to_owned);
-                        let is_ref = !matches!(
-                            elem.as_deref(),
-                            Some(t) if t.contains("Ptr<") || t.contains("Box<")
-                        );
-                        Some((elem, is_ref))
-                    }
-                    "into_iter" if mc.args.is_empty() => {
-                        let recv = self.infer_simple_expr_type(&mc.receiver)?;
-                        if !is_known_safe_container(&recv) {
-                            return None;
-                        }
-                        let elem = extract_elem_type(&recv)
-                            .or_else(|| extract_option_or_result_ok(&recv))
-                            .map(str::to_owned);
-                        Some((elem, false))
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
+        let info = self.infer_for_iter_info(expr);
+        (!matches!(info, ForIterInfo::Unknown)).then_some(info)
     }
 
     fn render_closure_with_hint(
         &mut self,
         ec: &syn::ExprClosure,
-        param_hint: Option<(Option<String>, bool)>,
+        param_hint: Option<ForIterInfo>,
     ) -> String {
         self.push_type_scope();
         for (idx, p) in ec.inputs.iter().enumerate() {
-            if idx == 0 {
-                if let Some((ref elem_ty, is_ref)) = param_hint {
-                    if ec.inputs.len() == 1 {
-                        match p {
-                            Pat::Ident(pi) if self.is_plain_binding_ident(pi) => {
-                                let name = escape_ident(&pi.ident.to_string());
-                                if name != "_" {
-                                    let depth = if is_ref && pi.mutability.is_none() { 1 } else { 0 };
-                                    let ty = elem_ty.clone().unwrap_or_else(|| "unknown".to_owned());
-                                    self.bind_local_info(name, ty, depth);
-                                    continue;
-                                }
-                            }
-                            Pat::Reference(pr) => {
-                                if let Pat::Ident(pi) = pr.pat.as_ref() {
-                                    let name = escape_ident(&pi.ident.to_string());
-                                    if name != "_" {
-                                        let ty = elem_ty.clone().unwrap_or_else(|| "unknown".to_owned());
-                                        self.bind_local_info(name, ty, 0);
-                                        continue;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+            if idx == 0 && ec.inputs.len() == 1 {
+                if let Some(ref hint) = param_hint {
+                    self.bind_for_pat(p, hint);
+                    continue;
                 }
             }
             self.bind_pat_shadow_types(p);
@@ -1367,18 +1438,6 @@ impl Emitter {
             format!("||{ret} {body}")
         } else {
             format!("|{}|{ret} {body}", params.join(", "))
-        }
-    }
-
-    fn is_proven_safe_iter_ref(&self, expr: &Expr) -> bool {
-        match unwrap_parens(expr) {
-            Expr::Reference(er) => self
-                .infer_simple_expr_type(&er.expr)
-                .is_some_and(|t| is_known_safe_container(&t) && !t.contains("Box<")),
-            Expr::MethodCall(mc) if mc.args.is_empty() && mc.method == "iter" => self
-                .infer_simple_expr_type(&mc.receiver)
-                .is_some_and(|t| is_known_safe_container(&t) && !t.contains("Box<")),
-            _ => false,
         }
     }
 
@@ -1434,6 +1493,51 @@ impl Emitter {
                 self.pending_obligations = saved_pending;
                 self.pending_obligations.extend(leaked);
                 return format!("{{ let mut {res} = None; {then_chain}; match {res} {{ Some({val_name}) => {val_name}, None => {else_s} }} }}");
+            }
+        }
+        if let Expr::Let(el) = unwrap_parens(&ei.cond) {
+            if pat_has_slice(&el.pat) && can_lower_slice_arm_pat(&el.pat) {
+                let else_expr = match &ei.else_branch {
+                    Some((_, eb)) => (**eb).clone(),
+                    None => syn::parse_quote!(()),
+                };
+                let then_block = ei.then_branch.clone();
+                let synth_match = ExprMatch {
+                    attrs: Vec::new(),
+                    match_token: syn::Token![match](ei.if_token.span),
+                    expr: el.expr.clone(),
+                    brace_token: syn::token::Brace(ei.then_branch.brace_token.span.join()),
+                    arms: vec![
+                        syn::Arm {
+                            attrs: Vec::new(),
+                            pat: (*el.pat).clone(),
+                            guard: None,
+                            fat_arrow_token: syn::Token![=>](ei.if_token.span),
+                            body: Box::new(Expr::Block(syn::ExprBlock {
+                                attrs: Vec::new(),
+                                label: None,
+                                block: then_block,
+                            })),
+                            comma: Some(syn::Token![,](ei.if_token.span)),
+                        },
+                        syn::Arm {
+                            attrs: Vec::new(),
+                            pat: Pat::Wild(syn::PatWild {
+                                attrs: Vec::new(),
+                                underscore_token: syn::Token![_](ei.if_token.span),
+                            }),
+                            guard: None,
+                            fat_arrow_token: syn::Token![=>](ei.if_token.span),
+                            body: Box::new(else_expr),
+                            comma: None,
+                        },
+                    ],
+                };
+                if let Some(rendered) =
+                    self.try_render_slice_match_expr(&synth_match, ei.else_branch.is_none())
+                {
+                    return rendered;
+                }
             }
         }
         let cond = self.render_no_struct_cond(&ei.cond);
@@ -1495,6 +1599,7 @@ impl Emitter {
         if let Some(rendered) = self.try_render_slice_match_expr(em, false) {
             return rendered;
         }
+        let scrut_ty = self.infer_simple_expr_type(&em.expr);
         let scrut_safe_ref = !self.in_unsafe && self.is_proven_safe_ref_scrutinee(&em.expr);
         let scrut = self.render_no_struct_cond(&em.expr);
         let mut s = format!("match {scrut} {{\n");
@@ -1508,7 +1613,7 @@ impl Emitter {
             s.push_str(&self.indent_str());
             s.push_str(&self.render_pat(&arm.pat));
             self.push_type_scope();
-            self.bind_pat_safe_refs(&arm.pat, scrut_safe_ref);
+            self.bind_pat_safe_refs_typed(&arm.pat, scrut_safe_ref, scrut_ty.as_deref());
             let saved_pending = std::mem::take(&mut self.pending_obligations);
             if let Some((_, guard)) = &arm.guard {
                 s.push_str(" if ");
@@ -1736,7 +1841,10 @@ impl Emitter {
             inner
         };
         let target = translate_type(ty, self.self_ty_name.as_deref()).text;
-        let src_ty = self.infer_simple_expr_type(expr);
+        let raw_src_ty = self.infer_simple_expr_type(expr);
+        let src_ty = raw_src_ty
+            .as_deref()
+            .map(|s| self.index.resolve_type_alias(s).to_owned());
         match target.as_str() {
             "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
             | "u128" | "usize" | "f32" | "f64" | "char" => {
@@ -1896,6 +2004,39 @@ impl Emitter {
             }
             "matches" => {
                 if let Ok(m) = syn::parse2::<MatchesArgs>(mac.tokens.clone()) {
+                    if pat_has_slice(&m.pat) && can_lower_slice_arm_pat(&m.pat) {
+                        let synth_span = mac.bang_token.span;
+                        let synth_match = ExprMatch {
+                            attrs: Vec::new(),
+                            match_token: syn::Token![match](synth_span),
+                            expr: Box::new(m.expr.clone()),
+                            brace_token: syn::token::Brace(synth_span),
+                            arms: vec![
+                                syn::Arm {
+                                    attrs: Vec::new(),
+                                    pat: m.pat.clone(),
+                                    guard: m.guard.clone().map(|g| (syn::Token![if](synth_span), Box::new(g))),
+                                    fat_arrow_token: syn::Token![=>](synth_span),
+                                    body: Box::new(syn::parse_quote!(true)),
+                                    comma: Some(syn::Token![,](synth_span)),
+                                },
+                                syn::Arm {
+                                    attrs: Vec::new(),
+                                    pat: Pat::Wild(syn::PatWild {
+                                        attrs: Vec::new(),
+                                        underscore_token: syn::Token![_](synth_span),
+                                    }),
+                                    guard: None,
+                                    fat_arrow_token: syn::Token![=>](synth_span),
+                                    body: Box::new(syn::parse_quote!(false)),
+                                    comma: None,
+                                },
+                            ],
+                        };
+                        if let Some(rendered) = self.try_render_slice_match_expr(&synth_match, false) {
+                            return rendered;
+                        }
+                    }
                     let expr_s = self.render_no_struct_cond(&m.expr);
                     let pat_s = self.render_pat(&m.pat);
                     let guard_s = m
@@ -2319,10 +2460,16 @@ fn unwrap_pat_wrappers(mut pat: &Pat) -> &Pat {
     }
 }
 
+struct SubIfLet {
+    pat: String,
+    access: String,
+    binds: Vec<(bool, String)>,
+}
+
 struct SliceChecks {
     conds: Vec<String>,
     bindings: Vec<(bool, String, String)>,
-    sub_if_lets: Vec<(String, String)>,
+    sub_if_lets: Vec<SubIfLet>,
 }
 
 struct SliceSplit<'a> {
@@ -2379,18 +2526,35 @@ fn split_slice_elems<'a>(elems: &'a [Pat]) -> Option<SliceSplit<'a>> {
     }
 }
 
+fn is_supported_sub_pat_leaf(pat: &Pat) -> bool {
+    match unwrap_pat_wrappers(pat) {
+        Pat::Wild(_) | Pat::Rest(_) | Pat::Lit(_) | Pat::Path(_) => true,
+        Pat::Ident(pi) => pi.subpat.is_none(),
+        _ => false,
+    }
+}
+
+fn is_supported_struct_or_tuple_struct_pat(pat: &Pat) -> bool {
+    match unwrap_pat_wrappers(pat) {
+        Pat::TupleStruct(pts) => {
+            !pts.elems.iter().any(pat_has_slice) && pts.elems.iter().all(is_supported_sub_pat_leaf)
+        }
+        Pat::Struct(ps) => {
+            !ps.fields.iter().any(|f| pat_has_slice(&f.pat))
+                && ps.fields.iter().all(|f| is_supported_sub_pat_leaf(&f.pat))
+        }
+        _ => false,
+    }
+}
+
 fn is_supported_slice_elem(pat: &Pat) -> bool {
     match unwrap_pat_wrappers(pat) {
         Pat::Wild(_) | Pat::Lit(_) | Pat::Path(_) => true,
-        Pat::Ident(pi) => pi.subpat.is_none(),
-        Pat::TupleStruct(pts) => {
-            !pts.elems.iter().any(pat_has_slice)
-                && pts.elems.iter().all(|e| match unwrap_pat_wrappers(e) {
-                    Pat::Wild(_) | Pat::Rest(_) | Pat::Lit(_) => true,
-                    Pat::Ident(pi) => pi.subpat.is_none(),
-                    _ => false,
-                })
-        }
+        Pat::Ident(pi) => match &pi.subpat {
+            None => true,
+            Some((_, sub)) => is_supported_struct_or_tuple_struct_pat(sub),
+        },
+        Pat::TupleStruct(_) | Pat::Struct(_) => is_supported_struct_or_tuple_struct_pat(pat),
         _ => false,
     }
 }
@@ -2408,6 +2572,13 @@ fn can_lower_slice_arm_pat(pat: &Pat) -> bool {
             matches!(unwrap_pat_wrappers(&pts.elems[0]), Pat::Slice(_))
                 && can_lower_slice_arm_pat(&pts.elems[0])
         }
+        Pat::Tuple(pt) if pat_has_slice(pat) => pt.elems.iter().all(|el| {
+            if pat_has_slice(el) {
+                matches!(unwrap_pat_wrappers(el), Pat::Slice(_)) && can_lower_slice_arm_pat(el)
+            } else {
+                true
+            }
+        }),
         other if pat_has_slice(other) => false,
         _ => true,
     }
@@ -2425,6 +2596,7 @@ fn pat_has_duplicate_bindings(pat: &Pat) -> bool {
             }
             Pat::Slice(ps) => ps.elems.iter().any(|e| walk(e, seen)),
             Pat::TupleStruct(pts) => pts.elems.iter().any(|e| walk(e, seen)),
+            Pat::Struct(ps) => ps.fields.iter().any(|f| walk(&f.pat, seen)),
             Pat::Tuple(pt) => pt.elems.iter().any(|e| walk(e, seen)),
             _ => false,
         }
@@ -2483,9 +2655,49 @@ impl Emitter {
                     Self::collect_pat_bound_names(e, out);
                 }
             }
+            Pat::Struct(ps) => {
+                for f in &ps.fields {
+                    Self::collect_pat_bound_names(&f.pat, out);
+                }
+            }
             Pat::Tuple(pt) => {
                 for e in &pt.elems {
                     Self::collect_pat_bound_names(e, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_pat_bound_ident_mut(pat: &Pat, out: &mut Vec<(bool, String)>) {
+        match unwrap_pat_wrappers(pat) {
+            Pat::Ident(pi) => {
+                let name = escape_ident(&pi.ident.to_string());
+                if name != "_" {
+                    out.push((pi.mutability.is_some(), name));
+                }
+                if let Some((_, sub)) = &pi.subpat {
+                    Self::collect_pat_bound_ident_mut(sub, out);
+                }
+            }
+            Pat::Slice(ps) => {
+                for e in &ps.elems {
+                    Self::collect_pat_bound_ident_mut(e, out);
+                }
+            }
+            Pat::TupleStruct(pts) => {
+                for e in &pts.elems {
+                    Self::collect_pat_bound_ident_mut(e, out);
+                }
+            }
+            Pat::Struct(ps) => {
+                for f in &ps.fields {
+                    Self::collect_pat_bound_ident_mut(&f.pat, out);
+                }
+            }
+            Pat::Tuple(pt) => {
+                for e in &pt.elems {
+                    Self::collect_pat_bound_ident_mut(e, out);
                 }
             }
             _ => {}
@@ -2520,7 +2732,7 @@ impl Emitter {
             Pat::Lit(pl) => conds.push(format!("{access} == {}", this.render_lit(&pl.lit))),
             Pat::Path(pp) => {
                 let p = translate_expr_path(&pp.path, this.self_ty_name.as_deref()).0;
-                conds.push(format!("{access} == {p}"));
+                conds.push(format!("match {access} {{ {p} => true, _ => false }}"));
             }
             Pat::Ident(pi) if this.is_plain_binding_ident(pi) => {
                 let name = escape_ident(&pi.ident.to_string());
@@ -2528,9 +2740,36 @@ impl Emitter {
                     bindings.push((pi.mutability.is_some(), name, access));
                 }
             }
-            Pat::Ident(_) | Pat::TupleStruct(_) => {
+            Pat::Ident(pi) if pi.subpat.is_some() => {
+                let name = escape_ident(&pi.ident.to_string());
+                let (_, sub) = pi.subpat.as_ref().expect("checked is_some");
+                let p = this.render_pat(sub);
+                let mut sub_binds = Vec::new();
+                Self::collect_pat_bound_ident_mut(sub, &mut sub_binds);
+                if name != "_" {
+                    bindings.push((pi.mutability.is_some(), name.clone(), access));
+                    sub_if_lets.push(SubIfLet {
+                        pat: p,
+                        access: name,
+                        binds: sub_binds,
+                    });
+                } else {
+                    sub_if_lets.push(SubIfLet {
+                        pat: p,
+                        access,
+                        binds: sub_binds,
+                    });
+                }
+            }
+            Pat::Ident(_) | Pat::TupleStruct(_) | Pat::Struct(_) => {
                 let p = this.render_pat(elem);
-                sub_if_lets.push((p, access));
+                let mut sub_binds = Vec::new();
+                Self::collect_pat_bound_ident_mut(elem, &mut sub_binds);
+                sub_if_lets.push(SubIfLet {
+                    pat: p,
+                    access,
+                    binds: sub_binds,
+                });
             }
             _ => {}
         };
@@ -2588,11 +2827,10 @@ impl Emitter {
         let Some(checks) = self.build_slice_checks(&scrut_tmp, slice_pat) else {
             return false;
         };
-        if !checks.sub_if_lets.is_empty() {
-            return false;
-        }
         let SliceChecks {
-            conds, bindings, ..
+            conds,
+            bindings,
+            sub_if_lets,
         } = checks;
         let saved_pending = std::mem::take(&mut self.pending_obligations);
         let val = self.render_expr(&init.expr);
@@ -2633,6 +2871,36 @@ impl Emitter {
             let mut_kw = if is_mut { "mut " } else { "" };
             self.write_indent();
             self.out.push_str(&format!("let {mut_kw}{name} = {expr_s}\n"));
+        }
+        for sub in sub_if_lets {
+            let SubIfLet {
+                pat: sub_pat,
+                access,
+                binds: sub_binds,
+            } = sub;
+            self.write_indent();
+            if sub_binds.is_empty() {
+                self.out.push_str(&format!(
+                    "match {access} {{ {sub_pat} => (), _ => {div_s} }}\n"
+                ));
+            } else if sub_binds.len() == 1 {
+                let (is_mut, bname) = &sub_binds[0];
+                let mk = if *is_mut { "mut " } else { "" };
+                self.out.push_str(&format!(
+                    "let {mk}{bname} = match {access} {{ {sub_pat} => {bname}, _ => {div_s} }}\n"
+                ));
+            } else {
+                let lhs_parts: Vec<String> = sub_binds
+                    .iter()
+                    .map(|(m, n)| if *m { format!("mut {n}") } else { n.clone() })
+                    .collect();
+                let rhs_parts: Vec<&str> = sub_binds.iter().map(|(_, n)| n.as_str()).collect();
+                self.out.push_str(&format!(
+                    "let ({}) = match {access} {{ {sub_pat} => ({}), _ => {div_s} }}\n",
+                    lhs_parts.join(", "),
+                    rhs_parts.join(", ")
+                ));
+            }
         }
         self.bind_pat_shadow_types(&local.pat);
         true
@@ -2712,7 +2980,11 @@ impl Emitter {
             let saved_pending = std::mem::take(&mut self.pending_obligations);
             let action = if needs_res && !expr_is_diverging(&arm.body) {
                 let body = self.render_expr(&arm.body);
-                format!("{res_tmp} = Some({body}); {done_tmp} = true")
+                if is_void_like_stmt(&arm.body) || needs_block_in_match_arm(&arm.body, &body) {
+                    format!("{body}; {res_tmp} = Some(()); {done_tmp} = true")
+                } else {
+                    format!("{res_tmp} = Some({body}); {done_tmp} = true")
+                }
             } else {
                 let body = self.render_expr(&arm.body);
                 if expr_is_diverging(&arm.body) {
@@ -2735,8 +3007,8 @@ impl Emitter {
                         sub_if_lets,
                     } = self.build_slice_checks(&scrut_tmp, ps)?;
                     let mut inner = guarded_action;
-                    for (sub_pat, access) in sub_if_lets.into_iter().rev() {
-                        inner = format!("if let {sub_pat} = {access} {{ {inner} }}");
+                    for sub in sub_if_lets.into_iter().rev() {
+                        inner = format!("if let {} = {} {{ {inner} }}", sub.pat, sub.access);
                     }
                     let mut bind_str = String::new();
                     for (is_mut, name, access) in bindings {
@@ -2762,8 +3034,8 @@ impl Emitter {
                         sub_if_lets,
                     } = self.build_slice_checks(&inner_tmp, ps)?;
                     let mut inner = guarded_action;
-                    for (sub_pat, access) in sub_if_lets.into_iter().rev() {
-                        inner = format!("if let {sub_pat} = {access} {{ {inner} }}");
+                    for sub in sub_if_lets.into_iter().rev() {
+                        inner = format!("if let {} = {} {{ {inner} }}", sub.pat, sub.access);
                     }
                     let mut bind_str = String::new();
                     for (is_mut, name, access) in bindings {
@@ -2776,6 +3048,52 @@ impl Emitter {
                         format!("if {} {{ {bind_str}{inner} }}", conds.join(" && "))
                     };
                     format!("if let {ctor}({inner_tmp}) = {scrut_tmp} {{ {check} }}")
+                }
+                Pat::Tuple(pt) if pat_has_slice(&arm.pat) => {
+                    let mut conds = Vec::new();
+                    let mut bindings = Vec::new();
+                    let mut sub_if_lets = Vec::new();
+                    for (k, el) in pt.elems.iter().enumerate() {
+                        let access = format!("{scrut_tmp}.{k}");
+                        match unwrap_pat_wrappers(el) {
+                            Pat::Wild(_) => {}
+                            Pat::Slice(ps) => {
+                                let sc = self.build_slice_checks(&access, ps)?;
+                                conds.extend(sc.conds);
+                                bindings.extend(sc.bindings);
+                                sub_if_lets.extend(sc.sub_if_lets);
+                            }
+                            Pat::Ident(pi) if self.is_plain_binding_ident(pi) => {
+                                let nm = escape_ident(&pi.ident.to_string());
+                                if nm != "_" {
+                                    bindings.push((pi.mutability.is_some(), nm, access));
+                                }
+                            }
+                            _ => {
+                                let p = self.render_pat(el);
+                                sub_if_lets.push(SubIfLet {
+                                    pat: p,
+                                    access,
+                                    binds: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    let mut inner = guarded_action;
+                    for sub in sub_if_lets.into_iter().rev() {
+                        inner = format!("if let {} = {} {{ {inner} }}", sub.pat, sub.access);
+                    }
+                    let mut bind_str = String::new();
+                    for (is_mut, name, access) in bindings {
+                        let mk = if is_mut { "mut " } else { "" };
+                        bind_str.push_str(&format!("let {mk}{name} = {access}; "));
+                    }
+                    let body_with_binds = format!("{bind_str}{inner}");
+                    if conds.is_empty() {
+                        body_with_binds
+                    } else {
+                        format!("if {} {{ {body_with_binds} }}", conds.join(" && "))
+                    }
                 }
                 Pat::Wild(_) => format!("{{ {guarded_action} }}"),
                 Pat::Ident(pi) if self.is_plain_binding_ident(pi) => {
@@ -2903,7 +3221,7 @@ fn flatten_and_conjuncts<'a>(cond: &'a Expr, out: &mut Vec<&'a Expr>) {
 }
 
 fn is_known_safe_container(ty: &str) -> bool {
-    if ty.contains("Ptr<") {
+    if ty.contains("Ptr<") || ty.contains("unknown") {
         return false;
     }
     ty.starts_with("Vec<")
@@ -2912,6 +3230,61 @@ fn is_known_safe_container(ty: &str) -> bool {
         || ty.starts_with("Set<")
         || ty.starts_with("Option<")
         || ty.starts_with("Result<")
+}
+
+#[derive(Clone, Debug)]
+enum ForIterInfo {
+    Scalar { ty: Option<String>, safe_ref: bool },
+    Tuple(Vec<ForIterInfo>),
+    Unknown,
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(s[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn extract_map_kv_types(ty: &str) -> Option<(&str, &str)> {
+    let inner = ty.strip_prefix("Map<")?.strip_suffix('>')?;
+    let parts = split_top_level_commas(inner);
+    if parts.len() == 2 {
+        Some((parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+fn extract_map_val_type(ty: &str) -> Option<&str> {
+    extract_map_kv_types(ty).map(|(_, v)| v)
+}
+
+fn split_tuple_types(ty: &str) -> Option<Vec<&str>> {
+    let inner = ty.strip_prefix('(')?.strip_suffix(')')?;
+    if inner.trim().is_empty() {
+        return None;
+    }
+    Some(split_top_level_commas(inner))
+}
+
+fn safe_elem_is_ref(ty: &str) -> bool {
+    ty != "unknown" && !ty.contains("Ptr<") && !ty.contains("Box<")
 }
 
 fn is_plain_ident_or_field(expr: &Expr) -> bool {
@@ -2961,50 +3334,78 @@ impl Emitter {
                 }
             }
             Expr::Field(ef) => {
-                let Member::Named(id) = &ef.member else {
-                    return 0;
-                };
                 let Some(base_ty) = self.infer_simple_expr_type(&ef.base) else {
                     return 0;
                 };
-                if base_ty == "unknown" || base_ty.contains("Ptr<") {
+                let resolved = self.index.resolve_type_alias(&base_ty);
+                if resolved == "unknown" || resolved.contains("Ptr<") {
                     return 0;
                 }
-                self.index.field_ref_depth(&base_ty, &escape_ident(&id.to_string()))
+                match &ef.member {
+                    Member::Named(id) => self
+                        .index
+                        .field_ref_depth(resolved, &escape_ident(&id.to_string())),
+                    Member::Unnamed(idx) => self
+                        .index
+                        .tuple_field_ref_depth(resolved, idx.index as usize),
+                }
             }
             Expr::Call(ec) => {
                 if let Expr::Path(ep) = ec.func.as_ref() {
                     if ep.qself.is_none() {
-                        if ep.path.segments.len() == 1 {
+                        let n = ep.path.segments.len();
+                        if n == 1 {
                             let name = escape_ident(&ep.path.segments[0].ident.to_string());
                             if self.lookup_local_info(&name).is_some() {
                                 return 0;
                             }
                             return self.index.fn_ret_ref_depth(&name);
                         }
-                        if ep.path.segments.len() == 2 {
-                            let first = ep.path.segments[0].ident.to_string();
-                            let second = escape_ident(&ep.path.segments[1].ident.to_string());
-                            let owner = if first == "Self" {
+                        if n >= 2 {
+                            let first = ep.path.segments[n - 2].ident.to_string();
+                            let second = escape_ident(&ep.path.segments[n - 1].ident.to_string());
+                            let owner = if n == 2 && first == "Self" {
                                 self.self_ty_name.as_deref()
                             } else {
                                 Some(first.as_str())
                             };
-                            return owner.map_or(0, |o| self.index.method_ret_ref_depth(o, &second));
+                            let m_depth = owner.map_or(0, |o| self.index.method_ret_ref_depth(o, &second));
+                            if m_depth > 0 {
+                                return m_depth;
+                            }
+                            return self.index.mod_fn_ret_ref_depth(&escape_ident(&first), &second);
                         }
                     }
                 }
                 0
             }
             Expr::MethodCall(mc) => {
-                let Some(recv_ty) = self.infer_simple_expr_type(&mc.receiver) else {
+                let m = mc.method.to_string();
+                if matches!(
+                    m.as_str(),
+                    "or_insert" | "or_insert_with" | "or_insert_with_key" | "or_default"
+                ) {
+                    if let Expr::MethodCall(entry_mc) = unwrap_parens(&mc.receiver) {
+                        if entry_mc.method == "entry" && entry_mc.args.len() == 1 {
+                            if let Some(raw_map_ty) = self.infer_simple_expr_type(&entry_mc.receiver) {
+                                let map_ty = self.index.resolve_type_alias(&raw_map_ty);
+                                if is_known_safe_container(map_ty)
+                                    && extract_map_val_type(map_ty).is_some_and(safe_elem_is_ref)
+                                {
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let Some(raw_recv_ty) = self.infer_simple_expr_type(&mc.receiver) else {
                     return 0;
                 };
+                let recv_ty = self.index.resolve_type_alias(&raw_recv_ty);
                 if recv_ty == "unknown" || recv_ty.contains("Ptr<") {
                     return 0;
                 }
-                let m = escape_ident(&mc.method.to_string());
-                self.index.method_ret_ref_depth(&recv_ty, &m)
+                self.index.method_ret_ref_depth(recv_ty, &escape_ident(&m))
             }
             Expr::Unary(eu) if matches!(eu.op, UnOp::Deref(_)) => {
                 self.safe_ref_depth_of_expr(&eu.expr).saturating_sub(1)
@@ -3030,33 +3431,249 @@ impl Emitter {
         depth > 0 && self.safe_ref_depth_of_expr(cur) >= depth
     }
 
-    fn infer_for_iter_elem_type(&self, expr: &Expr) -> Option<String> {
+    fn is_known_iterator_expr(&self, expr: &Expr) -> bool {
+        match unwrap_parens(expr) {
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                match m.as_str() {
+                    "chars" | "bytes" | "lines" | "split_whitespace" | "split_ascii_whitespace"
+                    | "split" | "rsplit" | "split_terminator" | "split_inclusive"
+                        if self
+                            .infer_simple_expr_type(&mc.receiver)
+                            .is_some_and(|t| matches!(self.index.resolve_type_alias(&t), "str" | "String")) =>
+                    {
+                        true
+                    }
+                    "iter" | "iter_mut" | "into_iter" | "keys" | "values" | "values_mut" => self
+                        .infer_simple_expr_type(&mc.receiver)
+                        .is_some_and(|t| is_known_safe_container(self.index.resolve_type_alias(&t))),
+                    "filter" | "map" | "filter_map" | "flat_map" | "take" | "skip" | "rev"
+                    | "peekable" | "step_by" | "take_while" | "skip_while" | "enumerate"
+                    | "copied" | "cloned" => self.is_known_iterator_expr(&mc.receiver),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn infer_for_iter_info(&self, expr: &Expr) -> ForIterInfo {
         if let Some(t) = self.infer_range_elem_type(expr) {
-            return Some(t);
+            return ForIterInfo::Scalar {
+                ty: Some(t),
+                safe_ref: false,
+            };
         }
         match unwrap_parens(expr) {
-            Expr::Reference(er) => self.infer_for_iter_elem_type(&er.expr),
-            Expr::MethodCall(mc) if mc.args.is_empty() => match mc.method.to_string().as_str() {
-                "as_bytes" | "bytes" => Some("u8".to_owned()),
-                "chars" => Some("char".to_owned()),
-                "iter" | "iter_mut" | "into_iter" => {
-                    let recv = self.infer_simple_expr_type(&mc.receiver)?;
-                    if recv.contains("Ptr<") {
-                        return None;
-                    }
-                    extract_elem_type(&recv)
-                        .or_else(|| extract_option_or_result_ok(&recv))
-                        .map(str::to_owned)
+            Expr::Reference(er) => match self.infer_for_iter_info(&er.expr) {
+                ForIterInfo::Scalar { ty, .. } => {
+                    let safe_ref = !self.in_unsafe && ty.as_deref().is_some_and(safe_elem_is_ref);
+                    ForIterInfo::Scalar { ty, safe_ref }
                 }
-                _ => None,
+                ForIterInfo::Tuple(items) => ForIterInfo::Tuple(
+                    items
+                        .into_iter()
+                        .map(|it| match it {
+                            ForIterInfo::Scalar { ty, .. } => {
+                                let safe_ref =
+                                    !self.in_unsafe && ty.as_deref().is_some_and(safe_elem_is_ref);
+                                ForIterInfo::Scalar { ty, safe_ref }
+                            }
+                            other => other,
+                        })
+                        .collect(),
+                ),
+                ForIterInfo::Unknown => ForIterInfo::Unknown,
             },
-            other => {
-                let ty = self.infer_simple_expr_type(other)?;
-                if ty.contains("Ptr<") {
-                    return None;
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                match m.as_str() {
+                    "as_bytes" | "bytes" if mc.args.is_empty() => ForIterInfo::Scalar {
+                        ty: Some("u8".to_owned()),
+                        safe_ref: false,
+                    },
+                    "chars" if mc.args.is_empty() => ForIterInfo::Scalar {
+                        ty: Some("char".to_owned()),
+                        safe_ref: false,
+                    },
+                    "lines" | "split_whitespace" | "split_ascii_whitespace"
+                    | "split" | "rsplit" | "split_terminator" | "split_inclusive"
+                        if self
+                            .infer_simple_expr_type(&mc.receiver)
+                            .is_some_and(|t| matches!(self.index.resolve_type_alias(&t), "str" | "String")) =>
+                    {
+                        ForIterInfo::Scalar {
+                            ty: Some("str".to_owned()),
+                            safe_ref: false,
+                        }
+                    }
+                    "copied" | "cloned" if mc.args.is_empty() => match self.infer_for_iter_info(&mc.receiver) {
+                        ForIterInfo::Scalar { ty, .. } => ForIterInfo::Scalar { ty, safe_ref: false },
+                        other => other,
+                    },
+                    "filter" | "take" | "skip" | "rev" | "peekable" | "step_by"
+                    | "take_while" | "skip_while" | "as_slice" => self.infer_for_iter_info(&mc.receiver),
+                    "enumerate" if mc.args.is_empty() => {
+                        let inner = self.infer_for_iter_info(&mc.receiver);
+                        ForIterInfo::Tuple(vec![
+                            ForIterInfo::Scalar {
+                                ty: Some("usize".to_owned()),
+                                safe_ref: false,
+                            },
+                            inner,
+                        ])
+                    }
+                    "keys" if mc.args.is_empty() => {
+                        let Some(raw) = self.infer_simple_expr_type(&mc.receiver) else {
+                            return ForIterInfo::Unknown;
+                        };
+                        let recv = self.index.resolve_type_alias(&raw);
+                        if !is_known_safe_container(recv) {
+                            return ForIterInfo::Unknown;
+                        }
+                        let Some((k, _)) = extract_map_kv_types(recv) else {
+                            return ForIterInfo::Unknown;
+                        };
+                        ForIterInfo::Scalar {
+                            ty: Some(k.to_owned()),
+                            safe_ref: !self.in_unsafe && safe_elem_is_ref(k),
+                        }
+                    }
+                    "values" | "values_mut" if mc.args.is_empty() => {
+                        let Some(raw) = self.infer_simple_expr_type(&mc.receiver) else {
+                            return ForIterInfo::Unknown;
+                        };
+                        let recv = self.index.resolve_type_alias(&raw);
+                        if !is_known_safe_container(recv) {
+                            return ForIterInfo::Unknown;
+                        }
+                        let Some((_, v)) = extract_map_kv_types(recv) else {
+                            return ForIterInfo::Unknown;
+                        };
+                        ForIterInfo::Scalar {
+                            ty: Some(v.to_owned()),
+                            safe_ref: !self.in_unsafe && safe_elem_is_ref(v),
+                        }
+                    }
+                    "iter" | "iter_mut" | "into_iter" if mc.args.is_empty() => {
+                        let Some(raw) = self.infer_simple_expr_type(&mc.receiver) else {
+                            return ForIterInfo::Unknown;
+                        };
+                        let recv = self.index.resolve_type_alias(&raw);
+                        if !is_known_safe_container(recv) {
+                            return ForIterInfo::Unknown;
+                        }
+                        let by_ref = m != "into_iter" && !self.in_unsafe;
+                        if let Some((k, v)) = extract_map_kv_types(recv) {
+                            return ForIterInfo::Tuple(vec![
+                                ForIterInfo::Scalar {
+                                    ty: Some(k.to_owned()),
+                                    safe_ref: by_ref && safe_elem_is_ref(k),
+                                },
+                                ForIterInfo::Scalar {
+                                    ty: Some(v.to_owned()),
+                                    safe_ref: by_ref && safe_elem_is_ref(v),
+                                },
+                            ]);
+                        }
+                        let elem = extract_elem_type(recv).or_else(|| extract_option_or_result_ok(recv));
+                        match elem {
+                            Some(e) => ForIterInfo::Scalar {
+                                ty: Some(e.to_owned()),
+                                safe_ref: by_ref && safe_elem_is_ref(e),
+                            },
+                            None => ForIterInfo::Unknown,
+                        }
+                    }
+                    _ => ForIterInfo::Unknown,
                 }
-                extract_elem_type(&ty).map(str::to_owned)
             }
+            other => {
+                let Some(raw) = self.infer_simple_expr_type(other) else {
+                    return ForIterInfo::Unknown;
+                };
+                let ty = self.index.resolve_type_alias(&raw);
+                if ty.contains("Ptr<") || ty.contains("unknown") {
+                    return ForIterInfo::Unknown;
+                }
+                if let Some((k, v)) = extract_map_kv_types(ty) {
+                    return ForIterInfo::Tuple(vec![
+                        ForIterInfo::Scalar {
+                            ty: Some(k.to_owned()),
+                            safe_ref: false,
+                        },
+                        ForIterInfo::Scalar {
+                            ty: Some(v.to_owned()),
+                            safe_ref: false,
+                        },
+                    ]);
+                }
+                match extract_elem_type(ty) {
+                    Some(e) => ForIterInfo::Scalar {
+                        ty: Some(e.to_owned()),
+                        safe_ref: false,
+                    },
+                    None => ForIterInfo::Unknown,
+                }
+            }
+        }
+    }
+
+    fn bind_for_pat(&mut self, pat: &Pat, info: &ForIterInfo) {
+        match (pat, info) {
+            (Pat::Paren(pp), _) => self.bind_for_pat(&pp.pat, info),
+            (Pat::Reference(pr), ForIterInfo::Scalar { ty, .. }) => {
+                let inner = ForIterInfo::Scalar {
+                    ty: ty.clone(),
+                    safe_ref: false,
+                };
+                self.bind_for_pat(&pr.pat, &inner);
+            }
+            (Pat::Reference(pr), ForIterInfo::Tuple(items)) => {
+                let inner = ForIterInfo::Tuple(
+                    items
+                        .iter()
+                        .map(|it| match it {
+                            ForIterInfo::Scalar { ty, .. } => ForIterInfo::Scalar {
+                                ty: ty.clone(),
+                                safe_ref: false,
+                            },
+                            other => other.clone(),
+                        })
+                        .collect(),
+                );
+                self.bind_for_pat(&pr.pat, &inner);
+            }
+            (Pat::Tuple(pt), ForIterInfo::Tuple(items)) => {
+                for (el, item_info) in pt.elems.iter().zip(items.iter()) {
+                    self.bind_for_pat(el, item_info);
+                }
+                for el in pt.elems.iter().skip(items.len()) {
+                    self.bind_pat_shadow_types(el);
+                }
+            }
+            (Pat::Ident(pi), ForIterInfo::Scalar { ty, safe_ref })
+                if self.is_plain_binding_ident(pi) =>
+            {
+                let name = escape_ident(&pi.ident.to_string());
+                if name != "_" {
+                    let ty_s = ty.clone().unwrap_or_else(|| "unknown".to_owned());
+                    let depth = if !self.in_unsafe
+                        && *safe_ref
+                        && pi.mutability.is_none()
+                        && safe_elem_is_ref(&ty_s)
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    self.bind_local_info(name, ty_s, depth);
+                }
+            }
+            (_, ForIterInfo::Scalar { ty, safe_ref }) => {
+                self.bind_pat_safe_refs_typed(pat, *safe_ref, ty.as_deref());
+            }
+            _ => self.bind_pat_shadow_types(pat),
         }
     }
 

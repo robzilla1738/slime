@@ -505,13 +505,45 @@ pub fn bad_nested_subpat(s: &[Option<i32>]) -> i32 {
 "#;
     let bm = translate_source(bad_rs, "src/bad_slices.rs", &MigrateOptions::default()).expect("translate");
     let bby = fn_map(&bm);
-    for must_flag in ["bad_if_let", "bad_tuple_slice", "bad_subpat_in_slice", "bad_dup_binding"] {
+    for must_flag in ["bad_subpat_in_slice", "bad_dup_binding"] {
         assert!(
             bby[must_flag].diag_codes.contains(&"M_UNSUPPORTED_PAT".to_owned()),
             "{must_flag} must flag M_UNSUPPORTED_PAT: {:?}",
             bby[must_flag]
         );
     }
+    // Wave 4 genuinely lowers `if let [a, b] = s` and `match (a, s) { (1, [x, ..]) => x, _ => 0 }`.
+    for now_lowered in ["bad_if_let", "bad_tuple_slice"] {
+        assert!(
+            !bby[now_lowered].diag_codes.contains(&"M_UNSUPPORTED_PAT".to_owned()),
+            "{now_lowered} should lower cleanly in Wave 4: {:?}",
+            bby[now_lowered]
+        );
+    }
+    let lowered_rs = r#"
+pub fn lowered_if_let(s: &[i32]) -> i32 {
+    if let [a, b] = s { a + b } else { 0i32 }
+}
+pub fn lowered_tuple_slice(a: i32, s: &[i32]) -> i32 {
+    match (a, s) {
+        (1i32, [x, ..]) => x,
+        _ => 0i32,
+    }
+}
+"#;
+    let lm = translate_source(lowered_rs, "src/lowered_slices.rs", &MigrateOptions::default()).expect("translate");
+    let prog = format!(
+        "{}\nfn main() {{\n\
+           let two = [3i32, 4i32]\n\
+           let one = [9i32]\n\
+           println(\"{{lowered_if_let(two.as_slice())}}\")\n\
+           println(\"{{lowered_if_let(one.as_slice())}}\")\n\
+           println(\"{{lowered_tuple_slice(1i32, two.as_slice())}}\")\n\
+           println(\"{{lowered_tuple_slice(2i32, two.as_slice())}}\")\n\
+         }}\n",
+        lm.slime_source
+    );
+    assert_eq!(run_slime_ok(&prog, "w4_lowered_slices").lines().collect::<Vec<_>>(), vec!["7", "0", "3", "0"]);
     eprintln!("BLIND_NESTED_SUBPAT={:?}\n{}", bby["bad_nested_subpat"], bm.slime_source);
     assert!(
         bby["bad_nested_subpat"].diag_codes.contains(&"M_UNSUPPORTED_PAT".to_owned()),
