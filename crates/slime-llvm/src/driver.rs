@@ -972,7 +972,7 @@ pub fn compile_native_with_link_mode(
         clang_cmd.args(["-target", triple]);
     }
     if debug {
-        clang_cmd.arg("-g");
+        clang_cmd.arg("-gdwarf-4");
         if out_path != published_path {
             clang_cmd.arg(format!(
                 "-fdebug-prefix-map={}={}",
@@ -1057,7 +1057,7 @@ pub fn compile_native_with_link_mode(
         cmd.envs(sanitize_env_for_repro());
         cmd.args(repro_c_flags(&tmp, debug));
         if debug {
-            cmd.arg("-g");
+            cmd.arg("-gdwarf-4");
         }
         cmd.arg("-ffp-contract=off").arg(options.opt_level.as_flag());
         if options.profile == slime_mir::BuildProfile::Release {

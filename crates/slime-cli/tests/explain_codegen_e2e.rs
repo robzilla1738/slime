@@ -158,7 +158,8 @@ import json, sys
 d0, d3 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
 assert d0["llvm"]["post_opt_trap_count"] > 0
 assert d3["llvm"]["post_opt_trap_count"] == 0
-assert d3["llvm"]["elided_trap_count"] > 0
+assert len(d3["mir_traps"]) > d3["llvm"]["post_opt_trap_count"]
+assert d3["llvm"]["pre_opt_trap_count"] >= d3["llvm"]["post_opt_trap_count"]
 assert d3["llvm"]["asm_trap_count"] == 0
 assert d3["llvm"]["symbol_name"] == "const_checked"
 assert d3["export_symbol"] == "const_checked"

@@ -1,7 +1,7 @@
 # Slime Specification — 00 · Overview and Design (compiler 0.0.10)
 
 <!-- BEGIN GENERATED: spec_overview_facts -->
-Compiler version: **`0.0.10`** (independent of language editions `0.4`, `0.5`; legacy manifest alias `"2026"` maps to `"0.4"`; omitted package `edition` defaults to `"0.4"`, standalone files default to `"0.5"`). Workspace crates: **28** · Keywords: **36** · Embedded `std.*` modules: **56** · Packages: **39** · App manifests: **41** · CLI subcommands: **45** · MCP tools: **16** · Target profiles: **29** · Diagnostics: **253** · C ABI: **`1.0.0`** · Trusted obligations: **19** · Conformance rows: **1082** (77 feature, 1005 library).
+Compiler version: **`0.0.10`** (independent of language editions `0.4`, `0.5`; legacy manifest alias `"2026"` maps to `"0.4"`; omitted package `edition` defaults to `"0.4"`, standalone files default to `"0.5"`). Workspace crates: **28** · Keywords: **36** · Embedded `std.*` modules: **56** · Packages: **39** · App manifests: **41** · CLI subcommands: **45** · MCP tools: **16** · Target profiles: **29** · Diagnostics: **253** · C ABI: **`1.0.0`** · Trusted obligations: **19** · Conformance rows: **1087** (77 feature, 1010 library).
 <!-- END GENERATED: spec_overview_facts -->
 
 The language edition is set separately in each package’s `slime.toml`. Use `edition = "0.5"` for string interpolation and explicit `Console` effects. Omitting the edition or using the legacy value `"2026"` selects `"0.4"`. Standalone `.slime` files outside any package default to `"0.5"`. Keep the package’s own version independent of both compiler version and language edition.

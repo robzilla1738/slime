@@ -883,26 +883,26 @@
     "backends": {
       "jit": {
         "refused": 60,
-        "works": 1022
+        "works": 1027
       },
       "native": {
         "refused": 39,
-        "works": 1043
+        "works": 1048
       },
       "vm": {
         "refused": 60,
-        "works": 1022
+        "works": 1027
       },
       "wasm": {
-        "refused": 225,
+        "refused": 230,
         "works": 857
       }
     },
     "feature_rows": 77,
     "gap_count": 5,
-    "library_rows": 1005,
+    "library_rows": 1010,
     "schema": "slime-conformance-table/1",
-    "total_rows": 1082
+    "total_rows": 1087
   },
   "core_slime_rules": [
     {

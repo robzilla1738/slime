@@ -151,10 +151,12 @@ fn f64_call_dst_copy_chain_and_pure_arith_preserve_exact_nan_bits() -> Result<()
         .find("\n}\n")
         .ok_or_else(|| "missing pure_arith_f64 end".to_string())?;
     let body = &ir[start..start + end];
-    let checks = body.matches("9218868437227405312").count();
-    if checks != 1 {
+    // V02 PR A (#205) emits FP-domain `fcmp uno` + quiet NaN `9221120237041090560` (0x7ff8_0000_0000_0000).
+    let checks = body.matches("9221120237041090560").count();
+    let uno_checks = body.matches("fcmp uno double").count();
+    if checks != 1 || uno_checks != 1 {
         return Err(format!(
-            "expected 1 deferred canonicalization check in pure_arith_f64, got {checks}:\n{body}"
+            "expected 1 deferred canonicalization check in pure_arith_f64, got checks={checks} uno={uno_checks}:\n{body}"
         ));
     }
 

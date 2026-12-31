@@ -5,8 +5,8 @@ Do not edit by hand. Each cell names a runnable program under
 `conformance/cases/` and is either `works` or `refused:<error code>`
 (`E<code>` compiler diagnostic or `TRAP_<n>` standardized runtime trap code).
 
-- Rows: 1082 (77 features, 1005 library operations)
-- Cells: 4328 (3944 works, 384 refused)
+- Rows: 1087 (77 features, 1010 library operations)
+- Cells: 4348 (3959 works, 389 refused)
 - Backends: vm, jit, native, wasm
 - Spec rules linked: 99
 - Recorded gaps: 5
@@ -14851,6 +14851,76 @@ Contract: `contracts/v007_ops.toml#builtins.Process.child_wait.cap`.
 | jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_wait.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Process.child_wait.cap.slime` |
 | wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_wait.cap.slime` |
+
+### `library.builtin.Process.child_pipe_exit_code.cap` — Process.child_pipe_exit_code(pipe: u64) -> i32
+
+Returns the exit code (or 128 + signal) from a completed piped child result handle.
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.child_pipe_exit_code.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.child_pipe_exit_code.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.child_pipe_exit_code.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.child_pipe_exit_code.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_pipe_exit_code.cap.slime` |
+
+### `library.builtin.Process.child_pipe_free.cap` — Process.child_pipe_free(pipe: u64) -> Result<(), IoError>
+
+Releases captured buffers belonging to a piped child result handle.
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.child_pipe_free.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.child_pipe_free.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.child_pipe_free.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.child_pipe_free.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_pipe_free.cap.slime` |
+
+### `library.builtin.Process.child_pipe_stderr.cap` — Process.child_pipe_stderr(pipe: u64) -> String
+
+Copies captured stderr bytes from a completed piped child result handle into an owned String.
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.child_pipe_stderr.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.child_pipe_stderr.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.child_pipe_stderr.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.child_pipe_stderr.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_pipe_stderr.cap.slime` |
+
+### `library.builtin.Process.child_pipe_stdout.cap` — Process.child_pipe_stdout(pipe: u64) -> String
+
+Copies captured stdout bytes from a completed piped child result handle into an owned String.
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.child_pipe_stdout.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.child_pipe_stdout.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.child_pipe_stdout.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.child_pipe_stdout.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_pipe_stdout.cap.slime` |
+
+### `library.builtin.Process.child_run_piped.cap` — Process.child_run_piped(scope: u64, cmd: str, args_nul: [u8], stdin: [u8], timeout_ms: u64, max_bytes: u64) -> Result<u64, IoError>
+
+Runs a scoped child process with concurrent deadlock-free stdin/stdout/stderr pipes, timeout, and output cap (POSIX native; Windows native returns NotSupported (10)).
+
+Spec: `04#runtime-grants`, `06#4`.
+Contract: `contracts/v007_ops.toml#builtins.Process.child_run_piped.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Process.child_run_piped.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.child_run_piped.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Process.child_run_piped.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_run_piped.cap.slime` |
 
 ### `library.builtin.Process.install_signals.cap` — Process.install_signals(opts: u32)
 
