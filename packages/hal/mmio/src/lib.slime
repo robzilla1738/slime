@@ -1,0 +1,20 @@
+//! Single minimal audited `trusted = true` volatile MMIO boundary for real hardware.
+//!
+//! No sensor, radio, or display driver imports `extern "c"` or declares `trusted = true`.
+//! All drivers consume safe `hal_core` traits and `@linear` tokens; board startup code
+//! wires this single shim to the generated SVD register addresses on physical targets.
+//! Note: raw `extern "c"` volatile accesses are intentionally kept outside `@no_alloc`
+//! because foreign declarations have no compiler-verified allocation summary.
+
+extern "c" {
+    fn slime_hal_mmio_read_u32(addr: u32) -> u32
+    fn slime_hal_mmio_write_u32(addr: u32, value: u32)
+}
+
+pub fn volatile_read_u32(addr: u32) -> u32 {
+    slime_hal_mmio_read_u32(addr)
+}
+
+pub fn volatile_write_u32(addr: u32, value: u32) {
+    slime_hal_mmio_write_u32(addr, value)
+}

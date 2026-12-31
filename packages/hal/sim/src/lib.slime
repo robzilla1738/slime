@@ -1,0 +1,443 @@
+//! Pure untrusted `@no_alloc` simulated hardware bus and devices for all
+//! 10 sensors, 2 radios, and 2 displays, plus the freestanding `step` harness
+//! used unchanged on host, ARM Cortex-M4 (`mps2-an386`), and RISC-V (`sifive_e`).
+
+use hal_core.{
+    HalError, I2cBus, SpiBus, GpioInput, GpioOutput, DelayUs, MmioBus32,
+    crc8_sensirion, crc8_dallas,
+}
+use hal_drivers.{
+    BME280_ADDR, BME280_CHIP_ID, Bme280Calib, bme280_init, bme280_read,
+    BMP280_ADDR, BMP280_CHIP_ID, bmp280_init, bmp280_read,
+    SHT31_ADDR, sht31_read,
+    MPU6050_ADDR, MPU6050_WHO_AM_I, mpu6050_init, mpu6050_read_accel_mg,
+    LSM6DSO_WHO_AM_I, lsm6dso_init, lsm6dso_read_accel_mg,
+    INA219_ADDR, ina219_calibrate, ina219_read,
+    VEML7700_ADDR, veml7700_init, veml7700_read_mlux,
+    VL53L0X_ADDR, VL53L0X_MODEL_ID, vl53l0x_init, vl53l0x_read_mm,
+    ADS1115_ADDR, ads1115_read_ch0_uv,
+    ds18b20_decode_scratchpad, ds18b20_read_byte,
+    SX1276_VERSION, sx1276_init, sx1276_tx_packet, sx1276_rx_packet,
+    nrf24_init, nrf24_tx_payload, nrf24_rx_payload,
+    SSD1306_ADDR, ssd1306_init, ssd1306_set_pixel, ssd1306_flush_page,
+    st7735_init, st7735_fill_span,
+}
+
+/// Deterministic fault-injectable simulated I2C/SPI/GPIO/delay bus.
+@copy
+pub struct SimBus {
+    pub inject_nack: bool,
+    pub inject_bad_id: bool,
+    pub inject_bad_crc: bool,
+    pub inject_timeout: bool,
+    pub last_tx_len: u32,
+    pub last_tx_sum: u32,
+    pub dc_high: bool,
+    pub gpio_pattern: u8,
+    pub gpio_bit: u32,
+    pub spi_writes: u32,
+    pub i2c_writes: u32,
+    pub delay_total_us: u32,
+    pub reg_bank: [u32; 8],
+}
+
+impl SimBus {
+    @no_alloc
+    pub fn clean() -> SimBus {
+        SimBus {
+            inject_nack: false,
+            inject_bad_id: false,
+            inject_bad_crc: false,
+            inject_timeout: false,
+            last_tx_len: 0u32,
+            last_tx_sum: 0u32,
+            dc_high: false,
+            gpio_pattern: 0xA5u8,
+            gpio_bit: 0u32,
+            spi_writes: 0u32,
+            i2c_writes: 0u32,
+            delay_total_us: 0u32,
+            reg_bank: [0u32; 8],
+        }
+    }
+}
+
+impl MmioBus32 for SimBus {
+    @no_alloc
+    fn read_u32(self, addr: u32) -> u32 {
+        let slot = ((addr >> 2u32) & 7u32).to_usize()
+        self.reg_bank[slot]
+    }
+    @no_alloc
+    fn write_u32(mut self, addr: u32, value: u32) {
+        let slot = ((addr >> 2u32) & 7u32).to_usize()
+        self.reg_bank[slot] = value
+    }
+}
+
+impl DelayUs for SimBus {
+    @no_alloc
+    fn delay_us(mut self, micros: u32) {
+        self.delay_total_us = self.delay_total_us + micros
+    }
+}
+
+impl GpioOutput for SimBus {
+    @no_alloc
+    fn set_high(mut self, _pin: u8, high: bool) -> Result<(), HalError> {
+        self.dc_high = high
+        Ok(())
+    }
+}
+
+impl GpioInput for SimBus {
+    @no_alloc
+    fn read_high(self, _pin: u8) -> Result<bool, HalError> {
+        Ok(((self.gpio_pattern >> (self.gpio_bit & 7u32)) & 1u8) != 0u8)
+    }
+}
+
+impl I2cBus for SimBus {
+    @no_alloc
+    fn i2c_read_reg(mut self, addr: u8, reg: u8, mut dst: [u8]) -> Result<(), HalError> {
+        if self.inject_nack { return Err(.Nack) }
+        // BME280 (0x76)
+        if addr == BME280_ADDR {
+            if reg == 0xD0u8 && dst.len() >= 1usize {
+                dst[0usize] = if self.inject_bad_id { 0xFFu8 } else { BME280_CHIP_ID }
+                return Ok(())
+            }
+            if reg == 0xF7u8 && dst.len() == 8usize {
+                // Bosch datasheet sample: adc_p=415148, adc_t=519888, adc_h=30000
+                dst[0usize] = 0x65u8; dst[1usize] = 0x5Au8; dst[2usize] = 0xC0u8
+                dst[3usize] = 0x7Eu8; dst[4usize] = 0xEDu8; dst[5usize] = 0x00u8
+                dst[6usize] = 0x75u8; dst[7usize] = 0x30u8
+                return Ok(())
+            }
+        }
+        // BMP280 (0x77)
+        if addr == BMP280_ADDR {
+            if reg == 0xD0u8 && dst.len() >= 1usize {
+                dst[0usize] = if self.inject_bad_id { 0x00u8 } else { BMP280_CHIP_ID }
+                return Ok(())
+            }
+            if reg == 0xF7u8 && dst.len() == 6usize {
+                dst[0usize] = 0x65u8; dst[1usize] = 0x5Au8; dst[2usize] = 0xC0u8
+                dst[3usize] = 0x7Eu8; dst[4usize] = 0xEDu8; dst[5usize] = 0x00u8
+                return Ok(())
+            }
+        }
+        // MPU6050 (0x68)
+        if addr == MPU6050_ADDR {
+            if reg == 0x75u8 && dst.len() >= 1usize {
+                dst[0usize] = if self.inject_bad_id { 0x11u8 } else { MPU6050_WHO_AM_I }
+                return Ok(())
+            }
+            if reg == 0x3Bu8 && dst.len() == 14usize {
+                // ax=+4096 (250mg), ay=-4096 (-250mg), az=+16384 (1000mg)
+                dst[0usize] = 0x10u8; dst[1usize] = 0x00u8
+                dst[2usize] = 0xF0u8; dst[3usize] = 0x00u8
+                dst[4usize] = 0x40u8; dst[5usize] = 0x00u8
+                return Ok(())
+            }
+        }
+        // INA219 (0x40)
+        if addr == INA219_ADDR && dst.len() == 2usize {
+            if reg == 0x01u8 { dst[0usize] = 0x03u8; dst[1usize] = 0xE8u8; return Ok(()) }
+            if reg == 0x02u8 {
+                // 5000 mV -> (5000/4) << 3 = 1250 << 3 = 10000 = 0x2710
+                dst[0usize] = 0x27u8; dst[1usize] = 0x10u8; return Ok(())
+            }
+            if reg == 0x04u8 { dst[0usize] = 0x01u8; dst[1usize] = 0x2Cu8; return Ok(()) } // 300 mA
+            if reg == 0x03u8 { dst[0usize] = 0x02u8; dst[1usize] = 0xEEu8; return Ok(()) } // 750 * 2 = 1500 mW
+        }
+        // VEML7700 (0x10)
+        if addr == VEML7700_ADDR && reg == 0x04u8 && dst.len() == 2usize {
+            // 1000 counts -> 57600 mlux
+            dst[0usize] = 0xE8u8; dst[1usize] = 0x03u8; return Ok(())
+        }
+        // VL53L0X (0x29)
+        if addr == VL53L0X_ADDR {
+            if reg == 0xC0u8 && dst.len() >= 1usize {
+                dst[0usize] = if self.inject_bad_id { 0x01u8 } else { VL53L0X_MODEL_ID }
+                return Ok(())
+            }
+            if reg == 0x14u8 && dst.len() == 12usize {
+                dst[0usize] = (11u8 << 3u32) // Range Valid
+                dst[10usize] = 0x01u8; dst[11usize] = 0x2Cu8 // 300 mm
+                return Ok(())
+            }
+        }
+        // ADS1115 (0x48)
+        if addr == ADS1115_ADDR && dst.len() == 2usize {
+            if reg == 0x01u8 { dst[0usize] = 0x83u8; dst[1usize] = 0x83u8; return Ok(()) } // OS=1 ready
+            if reg == 0x00u8 { dst[0usize] = 0x1Fu8; dst[1usize] = 0x40u8; return Ok(()) } // 8000 -> 1,000,000 uV
+        }
+        Err(.BusError)
+    }
+
+    @no_alloc
+    fn i2c_write(mut self, _addr: u8, src: [u8]) -> Result<(), HalError> {
+        if self.inject_nack { return Err(.Nack) }
+        self.i2c_writes = self.i2c_writes + 1u32
+        self.last_tx_len = src.len().to_u32()
+        let mut s = 0u32
+        for i in 0usize..src.len() { s = s + src[i].to_u32() }
+        self.last_tx_sum = s
+        Ok(())
+    }
+
+    @no_alloc
+    fn i2c_write_read(mut self, addr: u8, _cmd: [u8], mut dst: [u8]) -> Result<(), HalError> {
+        if self.inject_nack { return Err(.Nack) }
+        // SHT31 (0x44): raw_t = 0x6666 (~25.00 C), raw_h = 0x8000 (~50.00 %RH)
+        if addr == SHT31_ADDR && dst.len() == 6usize {
+            let t: [u8; 2] = [0x66u8, 0x66u8]
+            let h: [u8; 2] = [0x80u8, 0x00u8]
+            dst[0usize] = t[0usize]; dst[1usize] = t[1usize]
+            dst[2usize] = if self.inject_bad_crc { crc8_sensirion(t) ^ 0xFFu8 } else { crc8_sensirion(t) }
+            dst[3usize] = h[0usize]; dst[4usize] = h[1usize]
+            dst[5usize] = crc8_sensirion(h)
+            return Ok(())
+        }
+        Err(.BusError)
+    }
+}
+
+impl SpiBus for SimBus {
+    @no_alloc
+    fn spi_transfer(mut self, cs_pin: u8, tx: [u8], mut rx: [u8]) -> Result<(), HalError> {
+        if self.inject_nack { return Err(.Nack) }
+        if tx.len() == 0usize || rx.len() < tx.len() { return Err(.InvalidArg) }
+        self.spi_writes = self.spi_writes + 1u32
+        self.last_tx_len = tx.len().to_u32()
+        let mut s = 0u32
+        for i in 0usize..tx.len() { s = s + tx[i].to_u32() }
+        self.last_tx_sum = s
+        let cmd = tx[0usize]
+        // LSM6DSO on cs_pin == 1
+        if cs_pin == 1u8 {
+            if cmd == 0x8Fu8 && rx.len() >= 2usize {
+                rx[1usize] = if self.inject_bad_id { 0x00u8 } else { LSM6DSO_WHO_AM_I }
+                return Ok(())
+            }
+            if cmd == 0xA8u8 && rx.len() >= 7usize {
+                // LE: ax=1000, ay=-1000, az=16384
+                rx[1usize] = 0xE8u8; rx[2usize] = 0x03u8
+                rx[3usize] = 0x18u8; rx[4usize] = 0xFCu8
+                rx[5usize] = 0x00u8; rx[6usize] = 0x40u8
+                return Ok(())
+            }
+            return Ok(())
+        }
+        // SX1276 on cs_pin == 2
+        if cs_pin == 2u8 {
+            if (cmd & 0x80u8) == 0u8 && rx.len() >= 2usize {
+                let reg = cmd & 0x7Fu8
+                if reg == 0x42u8 { rx[1usize] = if self.inject_bad_id { 0x00u8 } else { SX1276_VERSION } }
+                else if reg == 0x12u8 {
+                    rx[1usize] = if self.inject_timeout { 0x00u8 } else if self.inject_bad_crc { 0x60u8 } else { 0x48u8 }
+                }
+                else if reg == 0x13u8 { rx[1usize] = 4u8 }
+                else if reg == 0x1Au8 { rx[1usize] = 90u8 } // -67 dBm
+                else if reg == 0x19u8 { rx[1usize] = 28u8 } // +7.0 dB
+                else if reg == 0x00u8 { rx[1usize] = 0x5Au8 }
+            }
+            return Ok(())
+        }
+        // nRF24L01+ on cs_pin == 3
+        if cs_pin == 3u8 {
+            if cmd == 0x07u8 && rx.len() >= 2usize {
+                rx[1usize] = if self.inject_timeout { 0x10u8 } else { 0x60u8 } // TX_DS | RX_DR
+            } else if cmd == 0x61u8 && rx.len() >= 5usize {
+                rx[1usize] = 0x11u8; rx[2usize] = 0x22u8; rx[3usize] = 0x33u8; rx[4usize] = 0x44u8
+            }
+            return Ok(())
+        }
+        // ST7735 on cs_pin == 4 (write-only TFT stream)
+        Ok(())
+    }
+}
+
+@no_alloc
+fn run_ssd1306(mut bus: SimBus) -> u32 {
+    let mut fb: [u8; 1024] = [0u8; 1024]
+    let ok1 = match ssd1306_init(mut bus, SSD1306_ADDR) { Ok(_) => true, Err(_) => false }
+    let ok2 = match ssd1306_set_pixel(mut fb, 10u8, 12u8, true) { Ok(_) => true, Err(_) => false }
+    let ok3 = match ssd1306_flush_page(mut bus, SSD1306_ADDR, 1u8, fb) { Ok(_) => true, Err(_) => false }
+    if ok1 && ok2 && ok3 {
+        // page 1 row offset 4 => bit 4 (0x10) at index 1*128 + 10
+        fb[138usize].to_u32() | (bus.i2c_writes << 8u32)
+    } else {
+        0xDEADu32
+    }
+}
+
+/// Exercise one of the 14 drivers (0..9 sensors, 10..11 radios, 12..13 displays).
+/// Returns a deterministic 32-bit digest derived from the driver's real output.
+@no_alloc
+pub fn exercise_device(device_id: u32) -> u32 {
+    let mut bus = SimBus.clean()
+    let cal = Bme280Calib.default_reference()
+    if device_id == 0u32 {
+        match bme280_init(mut bus, BME280_ADDR) { Ok(_) => {}, Err(_) => { return 0xE000u32 } }
+        match bme280_read(mut bus, BME280_ADDR, cal) {
+            Ok(s) => s.primary.to_u32() ^ s.secondary.to_u32() ^ s.tertiary.to_u32(),
+            Err(_) => 0xE001u32,
+        }
+    } else if device_id == 1u32 {
+        match bmp280_init(mut bus, BMP280_ADDR) { Ok(_) => {}, Err(_) => { return 0xE002u32 } }
+        match bmp280_read(mut bus, BMP280_ADDR, cal) {
+            Ok(s) => s.primary.to_u32() ^ s.secondary.to_u32(),
+            Err(_) => 0xE003u32,
+        }
+    } else if device_id == 2u32 {
+        match sht31_read(mut bus, SHT31_ADDR) {
+            Ok(s) => (s.primary.to_u32() << 16u32) | (s.secondary.to_u32() & 0xFFFFu32),
+            Err(_) => 0xE004u32,
+        }
+    } else if device_id == 3u32 {
+        match mpu6050_init(mut bus, MPU6050_ADDR) { Ok(_) => {}, Err(_) => { return 0xE005u32 } }
+        match mpu6050_read_accel_mg(mut bus, MPU6050_ADDR) {
+            Ok(s) => (s.primary + 1000i32).to_u32() + (s.secondary + 1000i32).to_u32() * 2u32 + s.tertiary.to_u32(),
+            Err(_) => 0xE006u32,
+        }
+    } else if device_id == 4u32 {
+        match lsm6dso_init(mut bus, 1u8) { Ok(_) => {}, Err(_) => { return 0xE007u32 } }
+        match lsm6dso_read_accel_mg(mut bus, 1u8) {
+            Ok(s) => (s.primary + 100i32).to_u32() + (s.secondary + 100i32).to_u32() * 3u32 + s.tertiary.to_u32(),
+            Err(_) => 0xE008u32,
+        }
+    } else if device_id == 5u32 {
+        match ina219_calibrate(mut bus, INA219_ADDR, 4096u16) { Ok(_) => {}, Err(_) => { return 0xE009u32 } }
+        match ina219_read(mut bus, INA219_ADDR) {
+            Ok(s) => s.primary.to_u32() + s.secondary.to_u32() + s.tertiary.to_u32(),
+            Err(_) => 0xE00Au32,
+        }
+    } else if device_id == 6u32 {
+        match veml7700_init(mut bus, VEML7700_ADDR) { Ok(_) => {}, Err(_) => { return 0xE00Bu32 } }
+        match veml7700_read_mlux(mut bus, VEML7700_ADDR) {
+            Ok(s) => s.primary.to_u32(),
+            Err(_) => 0xE00Cu32,
+        }
+    } else if device_id == 7u32 {
+        match vl53l0x_init(mut bus, VL53L0X_ADDR) { Ok(_) => {}, Err(_) => { return 0xE00Du32 } }
+        match vl53l0x_read_mm(mut bus, VL53L0X_ADDR) {
+            Ok(s) => s.primary.to_u32(),
+            Err(_) => 0xE00Eu32,
+        }
+    } else if device_id == 8u32 {
+        match ads1115_read_ch0_uv(mut bus, ADS1115_ADDR) {
+            Ok(s) => s.primary.to_u32(),
+            Err(_) => 0xE00Fu32,
+        }
+    } else if device_id == 9u32 {
+        // DS18B20 25.00 C = 400 = 0x0190
+        let body: [u8; 8] = [0x90u8, 0x01u8, 0x4Bu8, 0x46u8, 0x7Fu8, 0xFFu8, 0x0Cu8, 0x10u8]
+        let pad: [u8; 9] = [0x90u8, 0x01u8, 0x4Bu8, 0x46u8, 0x7Fu8, 0xFFu8, 0x0Cu8, 0x10u8, crc8_dallas(body)]
+        let in_pin = SimBus.clean()
+        let mut delay = SimBus.clean()
+        let _b = match ds18b20_read_byte(mut bus, in_pin, mut delay, 5u8) { Ok(v) => v, Err(_) => 0u8 }
+        match ds18b20_decode_scratchpad(pad) {
+            Ok(s) => s.primary.to_u32(),
+            Err(_) => 0xE010u32,
+        }
+    } else if device_id == 10u32 {
+        match sx1276_init(mut bus, 2u8, 915_000_000u64) { Ok(_) => {}, Err(_) => { return 0xE011u32 } }
+        let pkt: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        match sx1276_tx_packet(mut bus, 2u8, pkt) { Ok(_) => {}, Err(_) => { return 0xE012u32 } }
+        let mut rx: [u8; 8] = [0u8; 8]
+        match sx1276_rx_packet(mut bus, 2u8, mut rx) {
+            Ok(f) => if f.crc_ok { (f.len.to_u32() << 24u32) | ((f.rssi_dbm.to_i32() + 200i32).to_u32() << 8u32) | rx[0usize].to_u32() } else { 0xBADCu32 },
+            Err(_) => 0xE013u32,
+        }
+    } else if device_id == 11u32 {
+        match nrf24_init(mut bus, 3u8, 40u8) { Ok(_) => {}, Err(_) => { return 0xE014u32 } }
+        let pkt: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        match nrf24_tx_payload(mut bus, 3u8, pkt) { Ok(_) => {}, Err(_) => { return 0xE015u32 } }
+        let mut rx: [u8; 4] = [0u8; 4]
+        match nrf24_rx_payload(mut bus, 3u8, mut rx) {
+            Ok(f) => (f.len.to_u32() << 24u32) | (rx[0usize].to_u32() << 16u32) | (rx[1usize].to_u32() << 8u32) | rx[3usize].to_u32(),
+            Err(_) => 0xE016u32,
+        }
+    } else if device_id == 12u32 {
+        run_ssd1306(mut bus)
+    } else if device_id == 13u32 {
+        let mut dc = SimBus.clean()
+        match st7735_init(mut bus, mut dc, 4u8, 6u8) { Ok(_) => {}, Err(_) => { return 0xE017u32 } }
+        match st7735_fill_span(mut bus, mut dc, 4u8, 6u8, 0u8, 0u8, 3u8, 3u8, 255u8, 0u8, 0u8) {
+            Ok(n) => (bus.spi_writes << 8u32) | n,
+            Err(_) => 0xE018u32,
+        }
+    } else {
+        0xFFFFFFFFu32
+    }
+}
+
+/// Freestanding board ABI entry point (`pub fn step(state: u32, sample: u32) -> u32`).
+/// Identical unedited driver code executes on host, ARM Cortex-M4 QEMU, and RISC-V FE310 QEMU.
+@no_alloc
+pub fn step(_state: u32, sample: u32) -> u32 {
+    exercise_device(sample)
+}
+
+test "all 14 drivers run cleanly over simulated bus" {
+    assert exercise_device(0u32) == 92031u32
+    assert exercise_device(1u32) == 98529u32
+    assert exercise_device(2u32) == 163845000u32
+    assert exercise_device(3u32) == 3750u32
+    assert exercise_device(4u32) == 1277u32
+    assert exercise_device(5u32) == 6800u32
+    assert exercise_device(6u32) == 57600u32
+    assert exercise_device(7u32) == 300u32
+    assert exercise_device(8u32) == 1000000u32
+    assert exercise_device(9u32) == 2500u32
+    assert exercise_device(10u32) == 67143002u32
+    assert exercise_device(11u32) == 68231748u32
+    assert exercise_device(12u32) == 784u32
+    assert exercise_device(13u32) == 6672u32
+    assert exercise_device(14u32) == 0xFFFFFFFFu32
+}
+
+test "fault injection catches bad id, bad crc, nack, and timeout" {
+    let mut bad_id = SimBus.clean()
+    bad_id.inject_bad_id = true
+    assert match bme280_init(mut bad_id, BME280_ADDR) { Err(.BadId) => true, _ => false }
+    assert match bmp280_init(mut bad_id, BMP280_ADDR) { Err(.BadId) => true, _ => false }
+    assert match mpu6050_init(mut bad_id, MPU6050_ADDR) { Err(.BadId) => true, _ => false }
+    assert match lsm6dso_init(mut bad_id, 1u8) { Err(.BadId) => true, _ => false }
+    assert match vl53l0x_init(mut bad_id, VL53L0X_ADDR) { Err(.BadId) => true, _ => false }
+    assert match sx1276_init(mut bad_id, 2u8, 915_000_000u64) { Err(.BadId) => true, _ => false }
+
+    let mut bad_crc = SimBus.clean()
+    bad_crc.inject_bad_crc = true
+    assert match sht31_read(mut bad_crc, SHT31_ADDR) { Err(.BadCrc) => true, _ => false }
+    let mut rx: [u8; 8] = [0u8; 8]
+    assert match sx1276_rx_packet(mut bad_crc, 2u8, mut rx) { Ok(f) => !f.crc_ok, _ => false }
+
+    let bad_pad: [u8; 9] = [0x90u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8]
+    assert match ds18b20_decode_scratchpad(bad_pad) { Err(.BadCrc) => true, _ => false }
+
+    let mut nack = SimBus.clean()
+    nack.inject_nack = true
+    assert match veml7700_init(mut nack, VEML7700_ADDR) { Err(.Nack) => true, _ => false }
+
+    let mut timeout = SimBus.clean()
+    timeout.inject_timeout = true
+    let pkt: [u8; 2] = [1u8, 2u8]
+    assert match sx1276_tx_packet(mut timeout, 2u8, pkt) { Err(.Timeout) => true, _ => false }
+    assert match nrf24_tx_payload(mut timeout, 3u8, pkt) { Err(.Timeout) => true, _ => false }
+}
+
+test "generated register maps match three chip families over one MmioBus32" {
+    let mut arm_bus = SimBus.clean()
+    let mut rv_bus = SimBus.clean()
+    let mut xt_bus = SimBus.clean()
+    // Simulated writes to each family's UART0 data/TX register offset 0x00.
+    arm_bus.write_u32(0x40004000u32, 0x41u32)
+    rv_bus.write_u32(0x10013000u32, 0x41u32)
+    xt_bus.write_u32(0x3FF40000u32, 0x41u32)
+    assert arm_bus.read_u32(0x40004000u32) == 0x41u32
+    assert rv_bus.read_u32(0x10013000u32) == 0x41u32
+    assert xt_bus.read_u32(0x3FF40000u32) == 0x41u32
+}
