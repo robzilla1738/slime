@@ -1,0 +1,11 @@
+{
+  "schema": "slime.y12.manifest.v1",
+  "files": {
+    "SWITCHING-PROTOCOL.md": "1bded72962efa0c1f9694ebb13d865c6adb6fd0fd84b78a0e2196a2862d519d1",
+    "protocol.py": "9c01d39d2e0e6e940f164f8e77427042b3af7855ab574c630603030753578c14",
+    "results-macos-arm64.json": "d13e1fd04215941d62194920bc2615945a4b11bdcc11912a9e4a06dfd9f1f9f7",
+    "run_y12.py": "2405de1d5ace9cc97025641f9a213755e270860bf10ba18dd38f91c245c225ff",
+    "test_y12.py": "e2fac9aac2ffeaaa2ed17887f4503edca3a856b80d9da4746c4ec3b659cf7629",
+    "verify_y12.py": "f2c6cade5bfd73ef73930ef6f02496ffdba278063474582af0cedfe4e7843a87"
+  }
+}
