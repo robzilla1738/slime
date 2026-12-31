@@ -260,7 +260,7 @@ fn z03_oracle_smoke_and_corpus_dump() {
     };
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let list_out = std::process::Command::new("git")
-        .args(["-C", root.to_str().unwrap(), "ls-files", "*.slime"])
+        .args(["-C", root.to_str().expect("utf8 root"), "ls-files", "*.slime"])
         .output()
         .expect("git ls-files");
     assert!(list_out.status.success());
