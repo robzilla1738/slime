@@ -738,10 +738,16 @@ fn w07_1000_updates_under_concurrent_load_zero_loss_and_sub_5ms_pause() {
     } else {
         // Under unoptimized debug builds or SLIME_ENFORCE_TIMING=0 on shared CI VMs,
         // single-sample outliers reflect OS preemption rather than Phase 4 work.
+        // Full strict < 5 ms max/violations enforcement runs via tools/perf_gate.sh.
         assert!(
             metrics.swap_pauses.p95_us < 5_000,
             "swap p95 {} us exceeded 5 ms",
             metrics.swap_pauses.p95_us
+        );
+        assert!(
+            metrics.rollback_pauses.p95_us < 5_000,
+            "rollback p95 {} us exceeded 5 ms",
+            metrics.rollback_pauses.p95_us
         );
     }
     assert!(updater.retained_slot_count().expect("slots") <= 2);

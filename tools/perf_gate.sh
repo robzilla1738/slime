@@ -116,6 +116,10 @@ run_perf_step "slime-lsp: full_lsp_session_over_stdio_framing_on_golden_examples
   cargo test --locked --release -p slime-lsp --test lsp_e2e \
   full_lsp_session_over_stdio_framing_on_golden_examples -- --exact --nocapture
 
+run_perf_step "slime-live: w07_1000_updates_under_concurrent_load_zero_loss_and_sub_5ms_pause (release)" \
+  cargo test --locked --release -p slime-live --test w07_live_update \
+  w07_1000_updates_under_concurrent_load_zero_loss_and_sub_5ms_pause -- --exact --nocapture
+
 run_perf_step "order_service: memory-plateau.test.mjs" \
   bash -c '
     set -euo pipefail
