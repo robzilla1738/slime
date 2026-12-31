@@ -10,7 +10,7 @@ Compiler version: `0.0.10` · CLI subcommands: **45** · MCP tools: **16**
 | :--- | :--- | :--- | :--- |
 | `add` | `Flag` | — | Add pinned Git or signed registry package + Trust Card |
 | `audit` | `Flag` | `slime_audit` | Audit trusted FFI packages and replay fidelity |
-| `bind` | `Flag` | — | Generate safe Slime FFI bindings from a C11 header or Rust crate |
+| `bind` | `Flag` | — | Generate safe Slime FFI bindings from a C11/C++ header or Rust crate |
 | `branch` | `Flag` | — | Branch from tick N onto edited code & trace diff |
 | `build` | `Flag` | — | Build native (AppKit/X11), Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge |
 | `check` | `Flag` | `slime_check` | Parse, resolve, and type-check source or package |

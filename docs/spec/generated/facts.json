@@ -621,7 +621,7 @@
       "name": "audit"
     },
     {
-      "about": "Generate safe Slime FFI bindings from a C11 header or Rust crate",
+      "about": "Generate safe Slime FFI bindings from a C11/C++ header or Rust crate",
       "json_mode": "Flag",
       "mcp_tool": null,
       "name": "bind"
@@ -882,27 +882,27 @@
   "conformance": {
     "backends": {
       "jit": {
-        "refused": 60,
-        "works": 1027
+        "refused": 53,
+        "works": 1037
       },
       "native": {
         "refused": 39,
-        "works": 1048
+        "works": 1051
       },
       "vm": {
-        "refused": 60,
-        "works": 1027
+        "refused": 53,
+        "works": 1037
       },
       "wasm": {
-        "refused": 230,
-        "works": 857
+        "refused": 231,
+        "works": 859
       }
     },
     "feature_rows": 77,
     "gap_count": 5,
-    "library_rows": 1010,
+    "library_rows": 1013,
     "schema": "slime-conformance-table/1",
-    "total_rows": 1087
+    "total_rows": 1090
   },
   "core_slime_rules": [
     {
