@@ -12,9 +12,9 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from contract_parser import (  # noqa: E402
     SERVICES,
-    SERVICE_FLAGS,
     SERVICE_HEADERS,
     parse_contracts,
+    service_probe_flags,
     service_probe_source,
 )
 
@@ -71,13 +71,7 @@ def _collect_ast(root: pathlib.Path, service: str, entries: list[dict]) -> dict:
     with tempfile.TemporaryDirectory(prefix="slime-contract-ast-") as td:
         src = pathlib.Path(td) / "api.c"
         src.write_text(service_probe_source(root, service, entries), encoding="utf-8")
-        flags = list(SERVICE_FLAGS.get(service, []))
-        if service in ("slime-rt-io", "slime-rt-desktop"):
-            flags.append("-I" + str(root / "runtime/win32-compat"))
-        if service == "slime-rt-desktop":
-            flags.extend(
-                subprocess.check_output(["pkg-config", "--cflags", "sdl3"], text=True).split()
-            )
+        flags = service_probe_flags(root, service)
         cmd = [
             "clang", "-Xclang", "-ast-dump=json", "-fsyntax-only", "-std=c11",
             "-Wno-everything", *flags, str(src),
