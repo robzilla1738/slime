@@ -42,6 +42,13 @@ pub struct HostCallRecord {
     pub tainted: bool,
 }
 
+#[derive(Clone, Debug)]
+struct StageFilter {
+    excluded: InstanceId,
+    other_dropped: u64,
+    other_tainted: bool,
+}
+
 /// Bounded FIFO recording buffer capturing all plugin activity across a host.
 #[derive(Clone, Debug)]
 pub struct PluginRecording {
@@ -50,6 +57,7 @@ pub struct PluginRecording {
     events: VecDeque<HostCallRecord>,
     dropped: u64,
     tainted: bool,
+    stage_filter: Option<StageFilter>,
 }
 
 impl Default for PluginRecording {
@@ -67,6 +75,24 @@ impl PluginRecording {
             events: VecDeque::new(),
             dropped: 0,
             tainted: false,
+            stage_filter: None,
+        }
+    }
+
+    /// Creates a staging recording that tracks evicted/tainted events for
+    /// instances other than `excluded` so rollback never drops neighbor losses.
+    pub(crate) fn new_staged(max_events: usize, excluded: InstanceId) -> Self {
+        Self {
+            max_events,
+            next_seq: 1,
+            events: VecDeque::new(),
+            dropped: 0,
+            tainted: false,
+            stage_filter: Some(StageFilter {
+                excluded,
+                other_dropped: 0,
+                other_tainted: false,
+            }),
         }
     }
 
@@ -91,10 +117,23 @@ impl PluginRecording {
         }
         if self.max_events == 0 {
             self.dropped += 1;
+            if let Some(filter) = &mut self.stage_filter {
+                if instance != filter.excluded {
+                    filter.other_dropped = filter.other_dropped.saturating_add(1);
+                    filter.other_tainted |= tainted;
+                }
+            }
             return seq;
         }
         if self.events.len() >= self.max_events {
-            self.events.pop_front();
+            if let Some(evicted) = self.events.pop_front() {
+                if let Some(filter) = &mut self.stage_filter {
+                    if evicted.instance != filter.excluded {
+                        filter.other_dropped = filter.other_dropped.saturating_add(1);
+                        filter.other_tainted |= evicted.tainted;
+                    }
+                }
+            }
             self.dropped += 1;
         }
         self.events.push_back(HostCallRecord {
@@ -154,8 +193,25 @@ impl PluginRecording {
     }
 
     /// Appends staged records into `self`, assigning contiguous sequence numbers.
-    pub(crate) fn absorb(&mut self, mut staged: PluginRecording) {
+    pub(crate) fn absorb(&mut self, staged: PluginRecording) {
+        let dropped = staged.dropped;
+        let tainted = staged.tainted;
+        self.absorb_excluding(staged, None);
+        self.dropped = self.dropped.saturating_add(dropped);
+        self.tainted |= tainted;
+    }
+
+    /// Appends staged records belonging to instances other than `excluded`,
+    /// preserving neighbor/native records, evictions, and taint across rollback.
+    pub(crate) fn absorb_excluding(
+        &mut self,
+        mut staged: PluginRecording,
+        excluded: Option<InstanceId>,
+    ) {
         for r in staged.events.drain(..) {
+            if Some(r.instance) == excluded {
+                continue;
+            }
             self.push(
                 r.instance,
                 r.generation,
@@ -168,8 +224,12 @@ impl PluginRecording {
                 r.tainted,
             );
         }
-        self.dropped = self.dropped.saturating_add(staged.dropped);
-        self.tainted |= staged.tainted;
+        if let (Some(ex), Some(filter)) = (excluded, staged.stage_filter) {
+            if filter.excluded == ex {
+                self.dropped = self.dropped.saturating_add(filter.other_dropped);
+                self.tainted |= filter.other_tainted;
+            }
+        }
     }
 
     /// Deterministic line-oriented digest format for offline parity checks.
@@ -340,4 +400,44 @@ fn truncate_str(mut s: String, max_chars: usize) -> String {
     s.truncate(cutoff);
     s.push_str("...");
     s
+}
+
+#[cfg(test)]
+mod stage_filter_tests {
+    use super::*;
+
+    #[test]
+    fn staged_rollback_tracks_only_non_excluded_drops_and_taint() {
+        let cand = InstanceId(1);
+        let neighbor = InstanceId(2);
+
+        let mut host = PluginRecording::new(16);
+        let mut staged = PluginRecording::new_staged(1, cand);
+        staged.push(cand, 2, 0, CallRecordKind::Capability, "c", vec![], "ok", 1, true);
+        staged.push(neighbor, 1, 1, CallRecordKind::GuestEntry, "n", vec![], "ok", 1, false);
+        host.absorb_excluding(staged, Some(cand));
+        assert!(!host.is_tainted(), "excluded candidate taint must not leak");
+        assert_eq!(host.dropped(), 0, "excluded candidate drop must not leak");
+        assert_eq!(host.records_for(neighbor).len(), 1);
+
+        let mut staged2 = PluginRecording::new_staged(1, cand);
+        staged2.push(neighbor, 1, 1, CallRecordKind::GuestEntry, "n", vec![], "ok", 1, true);
+        staged2.push(cand, 2, 0, CallRecordKind::Capability, "c", vec![], "ok", 1, false);
+        host.absorb_excluding(staged2, Some(cand));
+        assert!(host.is_tainted(), "evicted neighbor taint must be preserved");
+        assert_eq!(host.dropped(), 1, "evicted neighbor drop must be preserved");
+
+        let mut host_zero = PluginRecording::new(16);
+        let mut staged_zero = PluginRecording::new_staged(0, cand);
+        staged_zero.push(cand, 2, 0, CallRecordKind::Capability, "c", vec![], "ok", 1, true);
+        host_zero.absorb_excluding(staged_zero, Some(cand));
+        assert!(!host_zero.is_tainted());
+        assert_eq!(host_zero.dropped(), 0);
+
+        let mut staged_zero2 = PluginRecording::new_staged(0, cand);
+        staged_zero2.push(neighbor, 1, 1, CallRecordKind::GuestEntry, "n", vec![], "ok", 1, true);
+        host_zero.absorb_excluding(staged_zero2, Some(cand));
+        assert!(host_zero.is_tainted());
+        assert_eq!(host_zero.dropped(), 1);
+    }
 }
