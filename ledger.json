@@ -651,17 +651,6 @@
     "tools/spec_facts.py",
     "tools/tests/test_spec_facts.py"
    ]
-  },
-  "X04": {
-   "agent": "x04-builder",
-   "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
-   "since": "2026-12-30T21:31:31Z",
-   "until": "2026-12-31T09:31:31Z",
-   "writes": [
-    "apps/mobile_host",
-    "docs/v0.1.0/evidence/orders/X04",
-    "packages/mobile_core"
-   ]
   }
  },
  "held": {},
@@ -1065,6 +1054,19 @@
     "docs/v0.1.0/evidence/orders/X03",
     "tools/dist/desktop_installers.py",
     "tools/dist/test_x03_desktop_installers.py"
+   ]
+  },
+  "X04": {
+   "agent": "x04-builder",
+   "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
+   "commit": "20cc658afe1b3de1e4afdc2b71caea4333514ec7",
+   "evidence": "docs/v0.1.0/evidence/orders/X04/README.md",
+   "since": "2026-12-30T21:31:31Z",
+   "submitted": "2026-12-31T00:44:42Z",
+   "writes": [
+    "apps/mobile_host",
+    "docs/v0.1.0/evidence/orders/X04",
+    "packages/mobile_core"
    ]
   },
   "Y08": {
