@@ -20,6 +20,36 @@ fn repo_root() -> &'static Path {
         .expect("workspace root")
 }
 
+fn inline_file_mods(file_path: &Path, src: &str) -> String {
+    let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) else {
+        return src.to_owned();
+    };
+    let Some(parent) = file_path.parent() else {
+        return src.to_owned();
+    };
+    let sub_dir = parent.join(stem);
+    let mut out = String::with_capacity(src.len());
+    for line in src.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let mod_name = trimmed
+            .strip_prefix("pub mod ")
+            .or_else(|| trimmed.strip_prefix("mod "))
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        if let Some(name) = mod_name {
+            let mod_path = sub_dir.join(format!("{name}.slime"));
+            if let Ok(mod_src) = fs::read_to_string(&mod_path) {
+                let vis = if trimmed.starts_with("pub ") { "pub " } else { "" };
+                let body = inline_file_mods(&mod_path, &mod_src);
+                out.push_str(&format!("{vis}mod {name} {{\n{body}\n}}\n"));
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 #[test]
 fn audit_real_app_proof_methods_and_hidden_fallbacks() {
     let apps = [
@@ -43,7 +73,9 @@ fn audit_real_app_proof_methods_and_hidden_fallbacks() {
     let mut hidden_fallbacks: Vec<(String, String, String)> = Vec::new();
 
     for rel in apps {
-        let src = fs::read_to_string(repo_root().join(rel)).unwrap();
+        let full_path = repo_root().join(rel);
+        let raw_src = fs::read_to_string(&full_path).unwrap();
+        let src = inline_file_mods(&full_path, &raw_src);
         let mut mir = compile_to_mir_with_profile(rel, &src, BuildProfile::Dev).unwrap();
         verify_mir(&mut mir).unwrap();
         let report = run_pipeline_checked(&mut mir, &OptMode::Speed, &cfg).unwrap();
