@@ -678,6 +678,16 @@
     "docs/v0.1.0/evidence/orders/Q03"
    ]
   },
+  "Q04": {
+   "agent": "helium-z02",
+   "branch": "v0.1.0/work/Q04-qualify-installations-and-devices",
+   "since": "2026-12-31T22:07:18Z",
+   "until": "2027-01-01T10:07:18Z",
+   "writes": [
+    "bench/v010/q04",
+    "docs/v0.1.0/evidence/orders/Q04"
+   ]
+  },
   "Q08": {
    "agent": "helium-k01",
    "branch": "v0.1.0/work/Q08-run-change-to-result-trials",
