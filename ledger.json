@@ -660,21 +660,6 @@
   }
  },
  "active": {
-  "M04": {
-   "agent": "helium-g08",
-   "branch": "v0.1.0/work/M04-spread-one-program-across-many-machines",
-   "commit": "a806ef26b9340460b5f9f3b86021a2b9a7f6c20a",
-   "evidence": "docs/v0.1.0/evidence/orders/M04/README.md",
-   "returned": "PR #545 (a806ef26): 2 real bugs caught by blind adversarial tests: (1) PANIC in crates/slime-cluster/src/collectives.rs:109 (reduce_scatter_f64): empty inner slices (&[vec![], vec![]]) pass reduced.len() % w == 0, set chunk = 0, and panic with 'chunk size must be non-zero' inside chunks_exact(0); (2) Silent Ok([NaN]) on overflowing finite Neumaier sum in BOTH packages/cluster/src/collectives.slime:24-29 (all_reduce_sum_f64([1e308, 1e308], 2, 1) failed blind suite on both VM and JIT) and crates/slime-cluster/src/collectives.rs:69-78 (all_reduce_rank_ordered_f64(&[vec![1e308], vec![1e308]]) computes Inf + (-Inf) = NaN).",
-   "since": "2026-12-31T21:49:10Z",
-   "submitted": "2026-12-31T21:55:32Z",
-   "until": "2027-01-01T09:57:15Z",
-   "writes": [
-    "crates/slime-cluster",
-    "docs/v0.1.0/evidence/orders/M04",
-    "packages/cluster"
-   ]
-  },
   "Q03": {
    "agent": "helium-y10",
    "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
@@ -1365,6 +1350,20 @@
     "apps/dispatch/web",
     "bench/v010/f03",
     "docs/v0.1.0/evidence/orders/F03"
+   ]
+  },
+  "M04": {
+   "agent": "helium-g08",
+   "branch": "v0.1.0/work/M04-spread-one-program-across-many-machines",
+   "commit": "b25654e7d0733032a76536ffe275f019b611a4b3",
+   "evidence": "docs/v0.1.0/evidence/orders/M04/README.md",
+   "returned": "PR #545 (a806ef26): 2 real bugs caught by blind adversarial tests: (1) PANIC in crates/slime-cluster/src/collectives.rs:109 (reduce_scatter_f64): empty inner slices (&[vec![], vec![]]) pass reduced.len() % w == 0, set chunk = 0, and panic with 'chunk size must be non-zero' inside chunks_exact(0); (2) Silent Ok([NaN]) on overflowing finite Neumaier sum in BOTH packages/cluster/src/collectives.slime:24-29 (all_reduce_sum_f64([1e308, 1e308], 2, 1) failed blind suite on both VM and JIT) and crates/slime-cluster/src/collectives.rs:69-78 (all_reduce_rank_ordered_f64(&[vec![1e308], vec![1e308]]) computes Inf + (-Inf) = NaN).",
+   "since": "2026-12-31T21:49:10Z",
+   "submitted": "2026-12-31T21:59:17Z",
+   "writes": [
+    "crates/slime-cluster",
+    "docs/v0.1.0/evidence/orders/M04",
+    "packages/cluster"
    ]
   },
   "X06": {
