@@ -13,10 +13,24 @@
 #define SLIME_OWN_STATE_LIVE     1u
 #define SLIME_OWN_STATE_CONSUMED 2u
 
-static void set_err(SlimeAbiError *out_err, int32_t code, const char *msg, size_t len) {
+static int32_t set_err(SlimeAbiError *out_err, int32_t code, const char *msg, size_t len) {
     if (out_err) {
         *out_err = slime_abi_error_make(code, 0, 1u, 0u, msg, len);
     }
+    return code;
+}
+
+static int32_t set_ok(SlimeAbiError *out_err) {
+    if (out_err) {
+        *out_err = slime_abi_error_ok();
+    }
+    return SLIME_ABI_OK;
+}
+
+static int32_t fail_violation(
+    SlimeOwnerTracker *tracker, SlimeAbiError *out_err, int32_t code, const char *msg, size_t len) {
+    tracker->violation_count++;
+    return set_err(out_err, code, msg, len);
 }
 
 static void zero_bytes(void *ptr, size_t n) {
@@ -52,22 +66,19 @@ static int32_t grow_records(SlimeOwnerTracker *tracker, SlimeAbiError *out_err) 
     size_t new_cap = tracker->cap == 0 ? 16u : 0u;
     if (tracker->cap != 0) {
         if (!checked_mul_size(tracker->cap, 2u, &new_cap)) {
-            set_err(out_err, SLIME_ABI_ERR_OVERFLOW, "owner tracker capacity overflow", 31);
-            return SLIME_ABI_ERR_OVERFLOW;
+            return set_err(out_err, SLIME_ABI_ERR_OVERFLOW, "owner tracker capacity overflow", 31);
         }
     }
     size_t new_bytes = 0u;
     size_t old_bytes = 0u;
     if (!checked_mul_size(new_cap, sizeof(SlimeOwnerRecord), &new_bytes) ||
         !checked_mul_size(tracker->cap, sizeof(SlimeOwnerRecord), &old_bytes)) {
-        set_err(out_err, SLIME_ABI_ERR_OVERFLOW, "owner tracker byte size overflow", 32);
-        return SLIME_ABI_ERR_OVERFLOW;
+        return set_err(out_err, SLIME_ABI_ERR_OVERFLOW, "owner tracker byte size overflow", 32);
     }
     SlimeOwnerRecord *next = (SlimeOwnerRecord *)tracker->backing.vtable->alloc(
         tracker->backing.ctx, new_bytes, SLIME_ABI_ALIGNOF(SlimeOwnerRecord));
     if (!next) {
-        set_err(out_err, SLIME_ABI_ERR_OOM, "owner tracker allocation failed", 31);
-        return SLIME_ABI_ERR_OOM;
+        return set_err(out_err, SLIME_ABI_ERR_OOM, "owner tracker allocation failed", 31);
     }
     zero_bytes(next, new_bytes);
     for (size_t i = 0; i < tracker->cap; i++) {
@@ -107,30 +118,24 @@ int32_t slime_owner_tracker_init(
     size_t initial_cap,
     SlimeAbiError *out_err) {
     if (!tracker || !valid_backing(&backing)) {
-        set_err(out_err, SLIME_ABI_ERR_NULL_PTR, "null tracker or backing allocator", 33);
-        return SLIME_ABI_ERR_NULL_PTR;
+        return set_err(out_err, SLIME_ABI_ERR_NULL_PTR, "null tracker or backing allocator", 33);
     }
     zero_bytes(tracker, sizeof(*tracker));
     tracker->backing = backing;
     size_t cap = initial_cap == 0u ? 16u : initial_cap;
     size_t bytes = 0u;
     if (!checked_mul_size(cap, sizeof(SlimeOwnerRecord), &bytes)) {
-        set_err(out_err, SLIME_ABI_ERR_OVERFLOW, "owner tracker initial cap overflow", 34);
-        return SLIME_ABI_ERR_OVERFLOW;
+        return set_err(out_err, SLIME_ABI_ERR_OVERFLOW, "owner tracker initial cap overflow", 34);
     }
     SlimeOwnerRecord *recs = (SlimeOwnerRecord *)backing.vtable->alloc(
         backing.ctx, bytes, SLIME_ABI_ALIGNOF(SlimeOwnerRecord));
     if (!recs) {
-        set_err(out_err, SLIME_ABI_ERR_OOM, "owner tracker alloc failed", 26);
-        return SLIME_ABI_ERR_OOM;
+        return set_err(out_err, SLIME_ABI_ERR_OOM, "owner tracker alloc failed", 26);
     }
     zero_bytes(recs, bytes);
     tracker->records = recs;
     tracker->cap = cap;
-    if (out_err) {
-        *out_err = slime_abi_error_ok();
-    }
-    return SLIME_ABI_OK;
+    return set_ok(out_err);
 }
 
 int32_t slime_owner_tracker_set_thread_affinity(
@@ -138,15 +143,11 @@ int32_t slime_owner_tracker_set_thread_affinity(
     uint64_t thread_id,
     SlimeAbiError *out_err) {
     if (!tracker || tracker->destroyed) {
-        set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, "tracker not active", 18);
-        return SLIME_ABI_ERR_STALE_HANDLE;
+        return set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, "tracker not active", 18);
     }
     tracker->affinity_thread = thread_id;
     tracker->has_affinity = 1u;
-    if (out_err) {
-        *out_err = slime_abi_error_ok();
-    }
-    return SLIME_ABI_OK;
+    return set_ok(out_err);
 }
 
 int32_t slime_owner_tracker_check_thread(
@@ -154,17 +155,12 @@ int32_t slime_owner_tracker_check_thread(
     uint64_t current_thread_id,
     SlimeAbiError *out_err) {
     if (!tracker || tracker->destroyed) {
-        set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, "tracker not active", 18);
-        return SLIME_ABI_ERR_STALE_HANDLE;
+        return set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, "tracker not active", 18);
     }
     if (tracker->has_affinity && tracker->affinity_thread != current_thread_id) {
-        set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, "thread affinity violation", 25);
-        return SLIME_ABI_ERR_INVALID_ARG;
+        return set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, "thread affinity violation", 25);
     }
-    if (out_err) {
-        *out_err = slime_abi_error_ok();
-    }
-    return SLIME_ABI_OK;
+    return set_ok(out_err);
 }
 
 static int32_t check_live_tracker_and_thread(
@@ -172,13 +168,10 @@ static int32_t check_live_tracker_and_thread(
     uint64_t thread_id,
     SlimeAbiError *out_err) {
     if (!tracker || tracker->destroyed) {
-        set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, "tracker not active", 18);
-        return SLIME_ABI_ERR_STALE_HANDLE;
+        return set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, "tracker not active", 18);
     }
     if (tracker->has_affinity && tracker->affinity_thread != thread_id) {
-        tracker->violation_count++;
-        set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, "thread affinity violation", 25);
-        return SLIME_ABI_ERR_INVALID_ARG;
+        return fail_violation(tracker, out_err, SLIME_ABI_ERR_INVALID_ARG, "thread affinity violation", 25);
     }
     return SLIME_ABI_OK;
 }
@@ -190,59 +183,38 @@ int32_t slime_owner_acquire(
     uint64_t thread_id,
     SlimeAbiError *out_err) {
     int32_t rc = check_live_tracker_and_thread(tracker, thread_id, out_err);
-    if (rc != SLIME_ABI_OK) {
-        return rc;
-    }
+    if (rc != SLIME_ABI_OK) return rc;
     if (!ptr) {
-        tracker->violation_count++;
-        set_err(out_err, SLIME_ABI_ERR_NULL_PTR, "null owned pointer transfer", 27);
-        return SLIME_ABI_ERR_NULL_PTR;
+        return fail_violation(tracker, out_err, SLIME_ABI_ERR_NULL_PTR, "null owned pointer transfer", 27);
     }
-    SlimeOwnerRecord *existing = find_record(tracker, ptr);
-    if (existing) {
-        if (existing->state == SLIME_OWN_STATE_LIVE) {
-            tracker->violation_count++;
-            set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, "duplicate live ownership", 24);
-            return SLIME_ABI_ERR_INVALID_ARG;
+    SlimeOwnerRecord *slot = find_record(tracker, ptr);
+    if (slot) {
+        if (slot->state == SLIME_OWN_STATE_LIVE) {
+            return fail_violation(tracker, out_err, SLIME_ABI_ERR_INVALID_ARG, "duplicate live ownership", 24);
         }
         /* Re-acquisition of a previously consumed address (allocator reuse). */
-        existing->type_tag = type_tag;
-        existing->state = SLIME_OWN_STATE_LIVE;
-        existing->borrow_count = 0u;
-        existing->mut_borrowed = 0u;
-        existing->owner_thread = thread_id;
-        tracker->live_owned++;
-        if (out_err) {
-            *out_err = slime_abi_error_ok();
+    } else {
+        for (size_t i = 0; i < tracker->cap; i++) {
+            if (tracker->records[i].state == SLIME_OWN_STATE_EMPTY) {
+                slot = &tracker->records[i];
+                break;
+            }
         }
-        return SLIME_ABI_OK;
-    }
-    SlimeOwnerRecord *slot = NULL;
-    for (size_t i = 0; i < tracker->cap; i++) {
-        if (tracker->records[i].state == SLIME_OWN_STATE_EMPTY) {
-            slot = &tracker->records[i];
-            break;
+        if (!slot) {
+            size_t old_cap = tracker->cap;
+            rc = grow_records(tracker, out_err);
+            if (rc != SLIME_ABI_OK) return rc;
+            slot = &tracker->records[old_cap];
         }
+        slot->ptr = ptr;
     }
-    if (!slot) {
-        size_t old_cap = tracker->cap;
-        rc = grow_records(tracker, out_err);
-        if (rc != SLIME_ABI_OK) {
-            return rc;
-        }
-        slot = &tracker->records[old_cap];
-    }
-    slot->ptr = ptr;
     slot->type_tag = type_tag;
     slot->state = SLIME_OWN_STATE_LIVE;
     slot->borrow_count = 0u;
     slot->mut_borrowed = 0u;
     slot->owner_thread = thread_id;
     tracker->live_owned++;
-    if (out_err) {
-        *out_err = slime_abi_error_ok();
-    }
-    return SLIME_ABI_OK;
+    return set_ok(out_err);
 }
 
 int32_t slime_owner_borrow_begin(
@@ -254,62 +226,37 @@ int32_t slime_owner_borrow_begin(
     uint64_t thread_id,
     SlimeAbiError *out_err) {
     int32_t rc = check_live_tracker_and_thread(tracker, thread_id, out_err);
-    if (rc != SLIME_ABI_OK) {
-        return rc;
-    }
+    if (rc != SLIME_ABI_OK) return rc;
     if (!ptr) {
-        if (allow_null) {
-            if (out_err) {
-                *out_err = slime_abi_error_ok();
-            }
-            return SLIME_ABI_OK;
-        }
-        tracker->violation_count++;
-        set_err(out_err, SLIME_ABI_ERR_NULL_PTR, "null borrowed pointer", 21);
-        return SLIME_ABI_ERR_NULL_PTR;
+        if (allow_null) return set_ok(out_err);
+        return fail_violation(tracker, out_err, SLIME_ABI_ERR_NULL_PTR, "null borrowed pointer", 21);
     }
     SlimeOwnerRecord *rec = find_record(tracker, ptr);
     if (!rec) {
         /* Foreign caller-owned pointer not tracked as owned: permitted borrow. */
-        if (out_err) {
-            *out_err = slime_abi_error_ok();
-        }
-        return SLIME_ABI_OK;
+        return set_ok(out_err);
     }
     if (rec->state == SLIME_OWN_STATE_CONSUMED) {
-        tracker->violation_count++;
-        set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, "use-after-consume borrow", 24);
-        return SLIME_ABI_ERR_STALE_HANDLE;
+        return fail_violation(tracker, out_err, SLIME_ABI_ERR_STALE_HANDLE, "use-after-consume borrow", 24);
     }
     if (type_tag != 0u && rec->type_tag != type_tag) {
-        tracker->violation_count++;
-        set_err(out_err, SLIME_ABI_ERR_WRONG_HANDLE_TYPE, "borrowed handle type mismatch", 29);
-        return SLIME_ABI_ERR_WRONG_HANDLE_TYPE;
+        return fail_violation(tracker, out_err, SLIME_ABI_ERR_WRONG_HANDLE_TYPE, "borrowed handle type mismatch", 29);
     }
     if (mutable_borrow) {
         if (rec->borrow_count > 0u || rec->mut_borrowed) {
-            tracker->violation_count++;
-            set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, "mutable borrow conflicts with active borrow", 43);
-            return SLIME_ABI_ERR_INVALID_ARG;
+            return fail_violation(tracker, out_err, SLIME_ABI_ERR_INVALID_ARG, "mutable borrow conflicts with active borrow", 43);
         }
         rec->mut_borrowed = 1u;
     } else {
         if (rec->mut_borrowed) {
-            tracker->violation_count++;
-            set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, "shared borrow conflicts with mutable borrow", 43);
-            return SLIME_ABI_ERR_INVALID_ARG;
+            return fail_violation(tracker, out_err, SLIME_ABI_ERR_INVALID_ARG, "shared borrow conflicts with mutable borrow", 43);
         }
         if (rec->borrow_count == UINT32_MAX) {
-            tracker->violation_count++;
-            set_err(out_err, SLIME_ABI_ERR_OVERFLOW, "borrow count overflow", 21);
-            return SLIME_ABI_ERR_OVERFLOW;
+            return fail_violation(tracker, out_err, SLIME_ABI_ERR_OVERFLOW, "borrow count overflow", 21);
         }
         rec->borrow_count++;
     }
-    if (out_err) {
-        *out_err = slime_abi_error_ok();
-    }
-    return SLIME_ABI_OK;
+    return set_ok(out_err);
 }
 
 int32_t slime_owner_borrow_end(
@@ -319,41 +266,22 @@ int32_t slime_owner_borrow_end(
     uint64_t thread_id,
     SlimeAbiError *out_err) {
     int32_t rc = check_live_tracker_and_thread(tracker, thread_id, out_err);
-    if (rc != SLIME_ABI_OK) {
-        return rc;
-    }
-    if (!ptr) {
-        if (out_err) {
-            *out_err = slime_abi_error_ok();
-        }
-        return SLIME_ABI_OK;
-    }
+    if (rc != SLIME_ABI_OK) return rc;
+    if (!ptr) return set_ok(out_err);
     SlimeOwnerRecord *rec = find_record(tracker, ptr);
-    if (!rec) {
-        if (out_err) {
-            *out_err = slime_abi_error_ok();
-        }
-        return SLIME_ABI_OK;
-    }
+    if (!rec) return set_ok(out_err);
     if (mutable_borrow) {
         if (!rec->mut_borrowed) {
-            tracker->violation_count++;
-            set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, "mismatched mutable borrow end", 29);
-            return SLIME_ABI_ERR_INVALID_ARG;
+            return fail_violation(tracker, out_err, SLIME_ABI_ERR_INVALID_ARG, "mismatched mutable borrow end", 29);
         }
         rec->mut_borrowed = 0u;
     } else {
         if (rec->borrow_count == 0u) {
-            tracker->violation_count++;
-            set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, "mismatched shared borrow end", 28);
-            return SLIME_ABI_ERR_INVALID_ARG;
+            return fail_violation(tracker, out_err, SLIME_ABI_ERR_INVALID_ARG, "mismatched shared borrow end", 28);
         }
         rec->borrow_count--;
     }
-    if (out_err) {
-        *out_err = slime_abi_error_ok();
-    }
-    return SLIME_ABI_OK;
+    return set_ok(out_err);
 }
 
 int32_t slime_owner_consume(
@@ -363,41 +291,26 @@ int32_t slime_owner_consume(
     uint64_t thread_id,
     SlimeAbiError *out_err) {
     int32_t rc = check_live_tracker_and_thread(tracker, thread_id, out_err);
-    if (rc != SLIME_ABI_OK) {
-        return rc;
-    }
+    if (rc != SLIME_ABI_OK) return rc;
     if (!ptr) {
-        tracker->violation_count++;
-        set_err(out_err, SLIME_ABI_ERR_NULL_PTR, "null consume pointer", 20);
-        return SLIME_ABI_ERR_NULL_PTR;
+        return fail_violation(tracker, out_err, SLIME_ABI_ERR_NULL_PTR, "null consume pointer", 20);
     }
     SlimeOwnerRecord *rec = find_record(tracker, ptr);
     if (!rec) {
-        tracker->violation_count++;
-        set_err(out_err, SLIME_ABI_ERR_ALLOC_MISMATCH, "consuming untracked or borrowed pointer", 39);
-        return SLIME_ABI_ERR_ALLOC_MISMATCH;
+        return fail_violation(tracker, out_err, SLIME_ABI_ERR_ALLOC_MISMATCH, "consuming untracked or borrowed pointer", 39);
     }
     if (rec->state == SLIME_OWN_STATE_CONSUMED) {
-        tracker->violation_count++;
-        set_err(out_err, SLIME_ABI_ERR_DOUBLE_FREE, "double consume of owned pointer", 31);
-        return SLIME_ABI_ERR_DOUBLE_FREE;
+        return fail_violation(tracker, out_err, SLIME_ABI_ERR_DOUBLE_FREE, "double consume of owned pointer", 31);
     }
     if (type_tag != 0u && rec->type_tag != type_tag) {
-        tracker->violation_count++;
-        set_err(out_err, SLIME_ABI_ERR_WRONG_HANDLE_TYPE, "consume handle type mismatch", 28);
-        return SLIME_ABI_ERR_WRONG_HANDLE_TYPE;
+        return fail_violation(tracker, out_err, SLIME_ABI_ERR_WRONG_HANDLE_TYPE, "consume handle type mismatch", 28);
     }
     if (rec->borrow_count > 0u || rec->mut_borrowed) {
-        tracker->violation_count++;
-        set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, "cannot consume actively borrowed pointer", 40);
-        return SLIME_ABI_ERR_INVALID_ARG;
+        return fail_violation(tracker, out_err, SLIME_ABI_ERR_INVALID_ARG, "cannot consume actively borrowed pointer", 40);
     }
     rec->state = SLIME_OWN_STATE_CONSUMED;
     tracker->live_owned--;
-    if (out_err) {
-        *out_err = slime_abi_error_ok();
-    }
-    return SLIME_ABI_OK;
+    return set_ok(out_err);
 }
 
 int32_t slime_owner_tracker_destroy(
@@ -405,15 +318,11 @@ int32_t slime_owner_tracker_destroy(
     size_t *out_leaks,
     SlimeAbiError *out_err) {
     if (!tracker) {
-        set_err(out_err, SLIME_ABI_ERR_NULL_PTR, "null tracker", 12);
-        return SLIME_ABI_ERR_NULL_PTR;
+        return set_err(out_err, SLIME_ABI_ERR_NULL_PTR, "null tracker", 12);
     }
     if (tracker->destroyed) {
-        if (out_leaks) {
-            *out_leaks = tracker->leak_count;
-        }
-        set_err(out_err, SLIME_ABI_ERR_DOUBLE_FREE, "tracker already destroyed", 25);
-        return SLIME_ABI_ERR_DOUBLE_FREE;
+        if (out_leaks) *out_leaks = tracker->leak_count;
+        return set_err(out_err, SLIME_ABI_ERR_DOUBLE_FREE, "tracker already destroyed", 25);
     }
     size_t leaks = tracker->live_owned;
     tracker->leak_count = leaks;
@@ -428,15 +337,9 @@ int32_t slime_owner_tracker_destroy(
         tracker->records = NULL;
         tracker->cap = 0u;
     }
-    if (out_leaks) {
-        *out_leaks = leaks;
-    }
+    if (out_leaks) *out_leaks = leaks;
     if (leaks > 0u) {
-        set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, "owned pointers leaked at scope exit", 35);
-        return SLIME_ABI_ERR_INVALID_ARG;
+        return set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, "owned pointers leaked at scope exit", 35);
     }
-    if (out_err) {
-        *out_err = slime_abi_error_ok();
-    }
-    return SLIME_ABI_OK;
+    return set_ok(out_err);
 }
