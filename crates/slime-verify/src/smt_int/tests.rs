@@ -91,3 +91,22 @@ fn joint_and_individual_proofs_agree_on_vacuity() {
         }
     }
 }
+
+#[test]
+fn exhausted_contract_budget_never_starts_a_solver() {
+    let z3 = "unreachable-expired-z3";
+    for source in [
+        "fn sample(n: u8) -> u8 requires n > 0u8 ensures |out| out == n { n }",
+        "fn sample(n: u8) -> u8 requires 1u8 / n > 0u8 ensures |out| out == n { n }",
+    ] {
+        let p = lower_source(source, "sample", PointerBits::W64, None).expect("lower contract");
+        let outcome = super::verify_with_smt_int(&p, z3, 0);
+        assert!(
+            matches!(
+                outcome,
+                Some(super::SmtOutcome::Timeout { limit_ms: 0, .. })
+            ),
+            "{outcome:?}"
+        );
+    }
+}
