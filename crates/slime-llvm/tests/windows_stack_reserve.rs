@@ -100,3 +100,31 @@ fn embedding_reserve_accounts_for_largest_prologue_once() {
         Some(base + 2 * u64::from(FRAME))
     );
 }
+
+#[test]
+fn only_emitted_guard_instructions_request_a_reserve() {
+    use slime_llvm::driver::windows_stack_reserve;
+
+    let depth = "%__slime_saved_depth = load i32, ptr @__slime_depth, align 4";
+    let base = windows_stack_reserve(depth).expect("depth guard");
+    for guard in [
+        depth,
+        "%__slime_saved_depth = load i32, ptr %__slime_task_depth, align 4",
+        "%__slime_saved_depth = call i32 @__slime_frame_push(i32 4)",
+    ] {
+        assert_eq!(
+            windows_stack_reserve(&format!("  {guard}, !dbg !9 ; debug\r\n")),
+            Some(base)
+        );
+    }
+    for ir in [
+        r#"@message = private constant [22 x i8] c"%__slime_saved_depth =""#,
+        "; %__slime_saved_depth = load i32, ptr @__slime_depth, align 4",
+        "%__slime_saved_depth = add i32 %arg, 1",
+        "%__slime_saved_depth = load i32, ptr @__slime_depth_extra, align 4",
+        "  %sum = add i32 %arg, 7 ; @llvm.uadd.with.overflow.i64(i64 %__slime_saved_stack, i64 65536)",
+        r#"  %sum = add i32 %arg, 7 ; %next = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %__slime_saved_stack, i64 65536)"#,
+    ] {
+        assert_eq!(windows_stack_reserve(ir), None, "{ir}");
+    }
+}
