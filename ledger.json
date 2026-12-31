@@ -944,6 +944,16 @@
    "open": "hardware: chips with AVX-512, SVE and RISC-V vectors for the final check. Emulators cover the rest",
    "reviewer": "v03-reviewer"
   },
+  "V04": {
+   "at": "2026-12-31T00:11:18Z",
+   "author": "v04-builder",
+   "commit": "0952e0103abc0e88cade45e440a77950d9e5f84e",
+   "evidence": "docs/v0.1.0/evidence/orders/V04/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: >= 10% speedup on both Order service and Shop not yet met (SQLite FULL durability unchanged, 100% HTTP+SQLite identical): macOS ARM64 R1 (20cfed04) measured order_service +1.89%..+4.49% wall (+2.51%..+6.67% CPU) and shop -3.73%..-4.65% wall (+1.47%..-9.35% CPU); Linux x86-64 R2 (34716231, E2B slime-linux-x64-v2) measured shop -0.48% wall (p50 0.220->0.215 ms, CPU 0.0% at SC_CLK_TCK=100 10 ms tick granularity) and order_service -1.74% wall (p50 1.529->1.547 ms, CPU 0.0%); kernel fsync and unprofiled C runtime objects (slime_store.c, slime_cap_db.c, slime_cap_http.c, slime_net_v1.c, libsqlite3) dominate wall time (Clang PGO on C runtime not wired); binary size growth exceeds A16 <=2% Shop cap (shop +16,416 B / +9.5% Mach-O R1, +26,832 B / +17.5% ELF R2; order_service +23,440 B / +7.0% ELF R2); SLMRUN02 RequestHeader lacks target_triple (real SLMRUN02/recovered SLMRNG01 inherit default_target_triple instead of cross-target rejection); extract_slmrun01 validates checksum/header only (zero counts extracted); shop_workload issues 10 fresh orders plus count-10 idempotent replays; A07 (1/4/16/32-client 1/4-core Rust comparison) and A33 (60-kernel Rust comparison, inherited from V02) remain open; macOS ARM64 R2 re-run, Windows x86-64, and Linux ARM64 unrun here; PR #182 Linux performance comparison CI check pending; pre-existing unrelated cli_command_goldens expand memory_bytes mismatch (25192 vs 10084, same as #1525)",
+   "reviewer": "v04-reviewer",
+   "second": "v04-second-reviewer"
+  },
   "W01": {
    "at": "2026-12-30T19:31:48Z",
    "author": "w01-builder",
@@ -1019,35 +1029,5 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {
-  "V04": {
-   "agent": "v04-builder",
-   "branch": "v0.1.0/work/V04-tune-releases-with-real-runs",
-   "commit": "34716231b2ae570219ec3608d07669406d422dc2",
-   "evidence": "docs/v0.1.0/evidence/orders/V04/README.md",
-   "returned": "R1 static adversarial review (20cfed04): P0 miscompilation in specialize.rs::propagate_and_fold (stale consts across Borrow/Swap/CapabilityCall/Table*/Columns* writes); P0 f32 signaling NaN quietening via fmt_f32 (v as f64) on specialized const; P0 ARM64 memory_order_relaxed CAS failure order in SLIME_PGO_RT_C::__slime_pgo_record_val; P1 hot __pgo_val_ clones demoted to FnTemp::Unknown + non-folding copy bloat; P1 non-atomic remove+rename and unchecked rename/OOM drop in slime_pgo_rt.c; P1 unvalidated SLMRUN02/SLMRNG01 headers/completeness/cross-target fallback + summarize_slmrun02 missing seq/size checks + transitive wildcard merge_profiles([local,arm64,x86_64]); P1 i64 overflow in function_entry_count; P1 versioned fast loops skip PGO block/edge increments; P1 run_v04_proof.py ru_before/ru_after skew and missing A01/A07/A33 table in README.",
-   "since": "2026-12-30T22:52:12Z",
-   "submitted": "2026-12-31T00:05:56Z",
-   "writes": [
-    "bench/v04_pgo",
-    "crates/slime-cli/src/commands/build/mod.rs",
-    "crates/slime-cli/src/commands/shared.rs",
-    "crates/slime-cli/src/native_reuse/units.rs",
-    "crates/slime-cli/src/package.rs",
-    "crates/slime-cli/tests/golden/commands/build/help.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/v04_pgo_cli.rs",
-    "crates/slime-llvm/src/calls/function.rs",
-    "crates/slime-llvm/src/driver.rs",
-    "crates/slime-llvm/src/emit.rs",
-    "crates/slime-llvm/src/facts/tbaa.rs",
-    "crates/slime-llvm/src/ops/emitter.rs",
-    "crates/slime-llvm/src/ops/module.rs",
-    "crates/slime-llvm/src/ops/term.rs",
-    "crates/slime-llvm/src/profile",
-    "crates/slime-llvm/tests/v04_pgo.rs",
-    "docs/v0.1.0/evidence/orders/V04"
-   ]
-  }
- }
+ "review": {}
 }
