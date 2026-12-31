@@ -23,7 +23,7 @@ use slime_mir::{
     LocalDecl, Module, Operand, Place, Projection, Rvalue, Span, Statement, TableDef, TableId,
     TableTypeDef, Terminator, TrapCode, TrapTable, Type, VariantDef,
 };
-use slime_vm::{NullCapabilities, Vm, VmConfig, VmError};
+use slime_vm::{NullCapabilities, Value, Vm, VmConfig, VmError};
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
@@ -1136,4 +1136,56 @@ fn order_policy_release_wasm_keeps_zero_byte_overhead_and_writes_sidecar() {
         artifact.bytes
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn byte_array_subslice_reports_exact_bounds_trap() {
+    let source = r#"
+struct Packet { bytes: [u8; 3] }
+
+pub fn local_oob(declared: u32) -> u32 {
+    let payload = [65u8, 66u8, 67u8]
+    let n = declared.to_usize()
+    let body = payload[0usize..n]
+    body.len().to_u32()
+}
+
+pub fn local_reversed() -> u32 {
+    let payload = [65u8, 66u8, 67u8]
+    let body = payload[2usize..1usize]
+    body.len().to_u32()
+}
+
+pub fn field_oob(declared: u32) -> u32 {
+    let p = Packet { bytes: [65u8, 66u8, 67u8] }
+    let n = declared.to_usize()
+    let body = p.bytes[0usize..n]
+    body.len().to_u32()
+}
+
+pub fn utf8_oob(declared: u32) -> u32 {
+    let label = "café!"
+    let n = declared.to_usize()
+    let body = label[0usize..n]
+    body.len().to_u32()
+}
+"#;
+    let module = compile_to_mir("byte_array_subslice", source).expect("lower fixture");
+    for (name, args, expected) in [
+        ("local_oob", vec![Value::U32(5)], "index 5 >= len 3"),
+        ("local_reversed", vec![], "range start 2 > end 1"),
+        ("field_oob", vec![Value::U32(5)], "index 5 >= len 3"),
+        ("utf8_oob", vec![Value::U32(9)], "index out of bounds"),
+    ] {
+        let mut vm = Vm::new(&module);
+        let fid = module.func_by_name(name).expect("fixture function").id;
+        match vm.call(fid, args, &mut NullCapabilities, None) {
+            Err(VmError::Trap {
+                code: TrapCode::OutOfBounds,
+                message,
+                ..
+            }) => assert_eq!(message, expected, "{name}"),
+            other => panic!("expected OutOfBounds trap for {name}, got {other:?}"),
+        }
+    }
 }

@@ -3,7 +3,14 @@ from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
-from qualify import HERE, compare, read_capture, release_reference, schedule_reference
+from qualify import (
+    HERE,
+    compare,
+    read_capture,
+    release_reference,
+    schedule_reference,
+    trap_location_reference,
+)
 
 
 class QualificationTest(unittest.TestCase):
@@ -42,6 +49,25 @@ class QualificationTest(unittest.TestCase):
         with patch("qualify.digest", return_value="changed"):
             with self.assertRaises(AssertionError):
                 schedule_reference(self.reference)
+
+    def test_trap_location_expectations_remain_pinned(self):
+        expected = trap_location_reference(self.reference)
+        with self.assertRaises(AssertionError):
+            compare(expected, self.reference)
+        for case, backend, bad in (
+            ("inline", "vm", "error: vm trap DivideByZero (2): 10 / 0 at original.slime:2:19 (saved .slimerun: failure.slimerun)"),
+            ("inline", "jit", "error: trap DivideByZero (2): 10 / 0 at file#0:52..67"),
+            ("worker", "vm", "error: vm trap Panic (5): panic after child task trapped with DivideByZero (2) (saved .slimerun: failure.slimerun)"),
+            ("worker", "jit", "error: trap Panic (5): panic after child task trapped with DivideByZero (2) at original.slime:3:9"),
+        ):
+            changed = deepcopy(expected)
+            row = next(r for r in changed["limits"][1:] if r["case"] == case and r.get("backend") == backend)
+            row["error"] = bad
+            with self.assertRaises(AssertionError):
+                compare(expected, changed)
+        with patch("qualify.digest", return_value="changed"):
+            with self.assertRaises(AssertionError):
+                trap_location_reference(self.reference)
 
     def test_equal_regressions_on_both_hosts_do_not_match_reference(self):
         for fault in ("missing", "verdict", "history", "guard", "source"):
