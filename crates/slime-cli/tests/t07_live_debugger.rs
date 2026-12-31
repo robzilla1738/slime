@@ -887,7 +887,12 @@ fn assert_composite_pdb(out_dir: &std::path::Path) {
         );
     }
     assert!(
-        dump.split("| ").any(|record| record.starts_with("LF_ARRAY ") && record.contains("size: 12,")),
+        dump.split("| ").any(|record| {
+            // CodeView T_INT4 (0x0074) distinguishes [i32; 3] from other 12-byte arrays.
+            record.starts_with("LF_ARRAY ")
+                && record.contains("size: 12,")
+                && record.contains("element type: 0x0074 ")
+        }),
         "missing [i32; 3] in PDB:\n{dump}"
     );
 }
