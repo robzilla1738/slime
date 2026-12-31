@@ -442,13 +442,18 @@ fn verify_with_branch_splits(
                 })
                 .collect();
             let mut merged = Vec::with_capacity(scope_entries.len());
+            let mut scope_panicked = false;
             for h in handles {
-                if let Ok(mut part) = h.join() {
-                    merged.append(&mut part);
+                match h.join() {
+                    Ok(mut part) => merged.append(&mut part),
+                    Err(_) => scope_panicked = true,
                 }
             }
-            merged
-        })
+            if scope_panicked {
+                return None;
+            }
+            Some(merged)
+        })?
     };
     let mut qfi_scopes: Vec<QfiScopeGroup> = Vec::new();
     let mut seen_qfi_cases: BTreeSet<String> = BTreeSet::new();
@@ -1344,6 +1349,7 @@ struct EncodedQuery<'a> {
     ptr_bits: PointerBits,
     decls: Vec<String>,
     axioms: Vec<String>,
+    pre_axiom_len: usize,
     preconds: Vec<String>,
     pre_traps: Vec<Vc>,
     vcs: Vec<Vc>,
@@ -2421,28 +2427,81 @@ impl<'a> EncodedQuery<'a> {
     }
 
     /// Soundly witnesses satisfiability of `self.preconds` when the full vacuity query returns
-    /// `unknown` (e.g. quantified slice preconditions). Only returns `true` on an explicit `sat`
-    /// result from Z3 with `mbqi=true` over all preconditions (plus any referenced `probe_dist0` /
-    /// `dec_val` axioms); pinning `*_len_*` to a small size only strengthens the query, so `sat`
-    /// still proves non-vacuity while `unsat`/`unknown` never falsely flag vacuity.
+    /// `unknown` (e.g. quantified slice preconditions). Includes all axioms emitted while encoding
+    /// `requires` (`..self.pre_axiom_len`), any transitive `(= sym rhs)` / `(=> sym rhs)` axiom
+    /// definitions referenced by `self.preconds`, and any referenced `probe_dist0` / `dec_val`
+    /// axioms. Only returns `true` on an explicit `sat` result from Z3 with `mbqi=true`; pinning
+    /// `*_len_*` to a small size only strengthens the query, so `sat` still proves non-vacuity
+    /// while `unsat`/`unknown` never falsely flag vacuity.
     fn try_prove_preconds_sat(&self, z3_path: &str, rem_ms: &dyn Fn() -> u64) -> bool {
-        let pre_uses_pd0 = self.preconds.iter().any(|p| p.contains("probe_dist0"));
-        let pre_uses_dec = self.preconds.iter().any(|p| p.contains("dec_val"));
-        let mut pre_idents: BTreeSet<&str> = BTreeSet::new();
-        for p in &self.preconds {
-            for_each_smt_ident(p, |id| {
-                pre_idents.insert(id);
+        let pre_len = self.pre_axiom_len.min(self.axioms.len());
+        let mut need: BTreeSet<&str> = BTreeSet::new();
+        let mut stack: Vec<&str> = Vec::new();
+        let mut keep_ax: Vec<bool> = vec![false; self.axioms.len()];
+        fn add_idents<'s>(s: &'s str, need: &mut BTreeSet<&'s str>, stack: &mut Vec<&'s str>) {
+            for_each_smt_ident(s, |id| {
+                if need.insert(id) {
+                    stack.push(id);
+                }
             });
+        }
+        for p in &self.preconds {
+            add_idents(p, &mut need, &mut stack);
+        }
+        for (i, a) in self.axioms.iter().enumerate().take(pre_len) {
+            keep_ax[i] = true;
+            add_idents(a, &mut need, &mut stack);
+        }
+        let mut defs: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, a) in self.axioms.iter().enumerate().skip(pre_len) {
+            if let Some(sym) = a
+                .strip_prefix("(= ")
+                .or_else(|| a.strip_prefix("(=> "))
+                .and_then(|r| r.split_once(' '))
+                .map(|(s, _)| s)
+            {
+                defs.entry(sym).or_default().push(i);
+            }
+        }
+        let mut kept_pd0 = false;
+        let mut kept_dec = false;
+        while let Some(sym) = stack.pop() {
+            if !kept_pd0 && sym.contains("probe_dist0") {
+                kept_pd0 = true;
+                for (i, a) in self.axioms.iter().enumerate().skip(pre_len) {
+                    if !keep_ax[i] && a.contains("probe_dist0") {
+                        keep_ax[i] = true;
+                        add_idents(a, &mut need, &mut stack);
+                    }
+                }
+            }
+            if !kept_dec && sym.contains("dec_val") {
+                kept_dec = true;
+                for (i, a) in self.axioms.iter().enumerate().skip(pre_len) {
+                    if !keep_ax[i] && a.contains("dec_val") {
+                        keep_ax[i] = true;
+                        add_idents(a, &mut need, &mut stack);
+                    }
+                }
+            }
+            if let Some(idxs) = defs.get(sym) {
+                for &i in idxs {
+                    if !keep_ax[i] {
+                        keep_ax[i] = true;
+                        add_idents(&self.axioms[i], &mut need, &mut stack);
+                    }
+                }
+            }
         }
         let mut base = String::from("(set-option :smt.mbqi true)\n(set-logic ALL)\n");
         let mut len_consts: Vec<String> = Vec::new();
         for d in &self.decls {
-            let keep = (pre_uses_pd0 && d.contains("probe_dist0"))
-                || (pre_uses_dec && d.contains("dec_val"))
+            let keep = (kept_pd0 && d.contains("probe_dist0"))
+                || (kept_dec && d.contains("dec_val"))
                 || d.strip_prefix("(declare-const ")
                     .and_then(|r| r.split_once(' '))
                     .is_some_and(|(name, rest)| {
-                        if !pre_idents.contains(name) {
+                        if !need.contains(name) {
                             return false;
                         }
                         if name.contains("_len_") && rest.starts_with("(_ BitVec 64)") {
@@ -2455,10 +2514,8 @@ impl<'a> EncodedQuery<'a> {
                 base.push('\n');
             }
         }
-        for a in &self.axioms {
-            if (pre_uses_pd0 && a.contains("probe_dist0"))
-                || (pre_uses_dec && a.contains("dec_val"))
-            {
+        for (i, a) in self.axioms.iter().enumerate() {
+            if keep_ax[i] {
                 base.push_str("(assert ");
                 base.push_str(a);
                 base.push_str(")\n");
@@ -2761,6 +2818,7 @@ impl<'a> Encoder<'a> {
             self.preconds.push(b.clone());
             acc_pre = if acc_pre == "true" { b } else { format!("(and {acc_pre} {b})") };
         }
+        let pre_axiom_len = self.axioms.len();
 
         // Execute body symbolically with explicit path condition and early returns.
         let mut state = ExecState {
@@ -2821,6 +2879,7 @@ impl<'a> Encoder<'a> {
             ptr_bits: self.prog.ptr_bits,
             decls: std::mem::take(&mut self.decls),
             axioms: std::mem::take(&mut self.axioms),
+            pre_axiom_len,
             preconds: std::mem::take(&mut self.preconds),
             pre_traps: std::mem::take(&mut self.pre_traps),
             vcs: std::mem::take(&mut self.vcs),
@@ -4742,6 +4801,9 @@ fn peel_forall_guards_raw(
         let Sexp::Atom(v) = &bp[0] else {
             break;
         };
+        if vars.iter().any(|(prev, _)| prev == v) {
+            break;
+        }
         vars.push((v.clone(), bp[1].to_smt()));
         node = &parts[2];
         if vars.len() < max_depth {
@@ -4751,10 +4813,24 @@ fn peel_forall_guards_raw(
                 if imp.len() == 3 && matches!(&imp[0], Sexp::Atom(op) if op == "=>") {
                     pending.push(imp[1].clone());
                     probe = &imp[2];
-                    if matches!(probe, Sexp::List(next) if next.len() == 3 && matches!(&next[0], Sexp::Atom(op) if op == "forall")) {
-                        guards.extend(pending);
-                        node = probe;
-                        break;
+                    if let Sexp::List(next) = probe {
+                        if next.len() == 3 && matches!(&next[0], Sexp::Atom(op) if op == "forall") {
+                            let shadows = matches!(
+                                &next[1],
+                                Sexp::List(nbs) if matches!(
+                                    nbs.as_slice(),
+                                    [Sexp::List(nbp)] if matches!(
+                                        nbp.as_slice(),
+                                        [Sexp::Atom(nv), _] if vars.iter().any(|(prev, _)| prev == nv)
+                                    )
+                                )
+                            );
+                            if !shadows {
+                                guards.extend(pending);
+                                node = probe;
+                            }
+                            break;
+                        }
                     }
                 } else {
                     break;
@@ -6567,5 +6643,64 @@ mod tests {
                 Z3Run::Sat(_)
             ));
         }
+    }
+
+    #[test]
+    fn peel_forall_guards_raw_stops_on_shadowed_binder() {
+        let formula = "(=> true (forall ((x (_ BitVec 64))) (=> (= x (_ bv0 64)) (forall ((x (_ BitVec 64))) (=> (= x (_ bv1 64)) false)))))";
+        let sexp = parse_sexps(formula).into_iter().next().expect("parses");
+        let Sexp::List(parts) = sexp else {
+            panic!("expected imp list");
+        };
+        let (vars, guards, tail) = peel_forall_guards_raw(&parts[2], 2);
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0].0, "x");
+        assert!(guards.is_empty());
+        assert!(tail.to_smt().contains("(forall ((x (_ BitVec 64)))"));
+    }
+
+    #[test]
+    fn try_prove_preconds_sat_keeps_referenced_let_axioms() {
+        let Some(z3) = resolve_z3_bin(None) else {
+            return;
+        };
+        let prog = VProgram {
+            ptr_bits: PointerBits::W64,
+            target: VFunction {
+                name: "f".to_owned(),
+                params: Vec::new(),
+                ret_ty: Ty::Bool,
+                ret_is_size: false,
+                body: Vec::new(),
+                tail: None,
+                contract: crate::ir::VContract::default(),
+            },
+            helpers: BTreeMap::new(),
+            enums: BTreeMap::new(),
+            structs: BTreeMap::new(),
+        };
+        let enc_contradiction = EncodedQuery {
+            prog: &prog,
+            ptr_bits: PointerBits::W64,
+            decls: vec!["(declare-const let_0 (_ BitVec 64))".to_owned()],
+            axioms: vec!["(= let_0 (_ bv1 64))".to_owned()],
+            pre_axiom_len: 0,
+            preconds: vec!["(= let_0 (_ bv99 64))".to_owned()],
+            pre_traps: Vec::new(),
+            vcs: Vec::new(),
+            params: Vec::new(),
+            all_loops_terminate: true,
+        };
+        assert!(!enc_contradiction.try_prove_preconds_sat(&z3, &|| 2_000));
+        let enc_pre_len = EncodedQuery {
+            pre_axiom_len: 1,
+            ..enc_contradiction
+        };
+        assert!(!enc_pre_len.try_prove_preconds_sat(&z3, &|| 2_000));
+        let enc_sat = EncodedQuery {
+            preconds: vec!["(= let_0 (_ bv1 64))".to_owned()],
+            ..enc_pre_len
+        };
+        assert!(enc_sat.try_prove_preconds_sat(&z3, &|| 2_000));
     }
 }
