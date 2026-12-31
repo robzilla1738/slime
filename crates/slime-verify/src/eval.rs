@@ -30,6 +30,22 @@ pub enum EvalOutcome {
 
 /// Evaluates `program.target` on `args` with exact fixed-width overflow/trap semantics.
 pub fn eval_call(program: &VProgram, args: &[Value], max_steps: usize) -> EvalOutcome {
+    evaluate(program, args, max_steps, None)
+}
+
+// Only symbolic replay may observe a length without concrete storage.
+// Capture operands at the first trapping instruction, after checking requires.
+#[derive(Default)]
+struct SymbolicTrace {
+    operation: Option<(Value, VBinOp, Value)>,
+}
+
+fn evaluate(
+    program: &VProgram,
+    args: &[Value],
+    max_steps: usize,
+    trace: Option<&mut SymbolicTrace>,
+) -> EvalOutcome {
     let f = &program.target;
     if args.len() != f.params.len() {
         return EvalOutcome::Failed(EvalFailure {
@@ -49,6 +65,7 @@ pub fn eval_call(program: &VProgram, args: &[Value], max_steps: usize) -> EvalOu
         old_env: &old_env,
         steps: 0,
         max_steps,
+        trace,
     };
 
     // 1. Check `requires` preconditions (trap inside requires is a ContractTrap!).
@@ -142,6 +159,7 @@ enum Flow {
 struct Evaluator<'a> {
     prog: &'a VProgram,
     old_env: &'a BTreeMap<String, Value>,
+    trace: Option<&'a mut SymbolicTrace>,
     steps: usize,
     max_steps: usize,
 }
@@ -482,7 +500,17 @@ impl<'a> Evaluator<'a> {
                 }
                 let lv = self.eval_expr(lhs, env)?;
                 let rv = self.eval_expr(rhs, env)?;
-                eval_binary(*op, &lv, &rv)
+                if self.trace.is_some() && (value_has_symbolic(&lv) || value_has_symbolic(&rv)) {
+                    return Err(Flow::Trap(EvalFailure {
+                        kind: FailureKind::ContractTrap,
+                        detail: "cannot compare unknown slice contents".to_owned(),
+                    }));
+                }
+                let result = eval_binary(*op, &lv, &rv);
+                if let (Err(Flow::Trap(_)), Some(trace)) = (&result, &mut self.trace) {
+                    trace.operation = Some((lv, *op, rv));
+                }
+                result
             }
             VExprKind::Unary { op, expr: inner } => {
                 let v = self.eval_expr(inner, env)?;
@@ -525,50 +553,33 @@ impl<'a> Evaluator<'a> {
                 let vv = self.eval_expr(value, env)?;
                 set_index(bv, &iv, vv)
             }
-            VExprKind::Len(base) => {
-                let len = if let VExprKind::Var(name) = &base.kind {
-                    let Some(Value::Slice(items)) = env.get(name) else {
-                        return Err(Flow::Trap(EvalFailure {
-                            kind: FailureKind::ContractTrap,
-                            detail: "len() on non-slice".to_owned(),
-                        }));
-                    };
-                    items.len()
+            VExprKind::Len(base) | VExprKind::IsEmpty(base) => {
+                let computed;
+                let slice = if let VExprKind::Var(name) = &base.kind {
+                    env.get(name)
                 } else {
-                    let Value::Slice(items) = self.eval_expr(base, env)? else {
-                        return Err(Flow::Trap(EvalFailure {
-                            kind: FailureKind::ContractTrap,
-                            detail: "len() on non-slice".to_owned(),
-                        }));
-                    };
-                    items.len()
+                    computed = self.eval_expr(base, env)?;
+                    Some(&computed)
                 };
+                let bits = self.prog.ptr_bits.bits();
+                let len = match slice {
+                    Some(Value::Slice(items)) => items.len() as u128,
+                    Some(Value::SymbolicSlice { len, .. })
+                        if self.trace.is_some() && *len < (1u128 << bits) => *len,
+                    _ => return Err(Flow::Trap(EvalFailure {
+                        kind: FailureKind::ContractTrap,
+                        detail: "invalid slice length".to_owned(),
+                    })),
+                };
+                if matches!(expr.kind, VExprKind::IsEmpty(_)) {
+                    return Ok(Value::Bool(len == 0));
+                }
                 Ok(Value::Int {
                     signed: false,
-                    bits: self.prog.ptr_bits.bits(),
+                    bits,
                     val: len as i128,
                     is_size: true,
                 })
-            }
-            VExprKind::IsEmpty(base) => {
-                let empty = if let VExprKind::Var(name) = &base.kind {
-                    let Some(Value::Slice(items)) = env.get(name) else {
-                        return Err(Flow::Trap(EvalFailure {
-                            kind: FailureKind::ContractTrap,
-                            detail: "is_empty() on non-slice".to_owned(),
-                        }));
-                    };
-                    items.is_empty()
-                } else {
-                    let Value::Slice(items) = self.eval_expr(base, env)? else {
-                        return Err(Flow::Trap(EvalFailure {
-                            kind: FailureKind::ContractTrap,
-                            detail: "is_empty() on non-slice".to_owned(),
-                        }));
-                    };
-                    items.is_empty()
-                };
-                Ok(Value::Bool(empty))
             }
             VExprKind::Sum(base) => {
                 let Value::Slice(items) = self.eval_expr(base, env)? else {
@@ -2014,7 +2025,66 @@ fn shrink_value(val: &Value) -> Vec<Value> {
     }
 }
 
-/// Emits a runnable `.slime` regression test reproducing `witness` for `prog.target`.
+fn symbolic_overflow(prog: &VProgram, witness: &[(String, Value)]) -> Option<String> {
+    let args: Vec<_> = witness.iter().map(|(_, v)| v.clone()).collect();
+    let mut trace = SymbolicTrace::default();
+    let steps = crate::ladder::LadderConfig::default().max_eval_steps;
+    let EvalOutcome::Failed(EvalFailure {
+        kind: FailureKind::Overflow,
+        ..
+    }) = evaluate(prog, &args, steps, Some(&mut trace))
+    else {
+        return None;
+    };
+    let (lhs, op, rhs) = trace.operation?;
+    let symbol = match op {
+        VBinOp::Add => "+",
+        VBinOp::Sub => "-",
+        VBinOp::Mul => "*",
+        VBinOp::Div => "/",
+        VBinOp::Rem => "%",
+        _ => return None,
+    };
+    Some(format!(
+        "    let lhs = {}\n    let rhs = {}\n    let _out = lhs {symbol} rhs\n",
+        lhs.to_slime_literal(),
+        rhs.to_slime_literal(),
+    ))
+}
+
+// A successful Result may carry a linear token. Consume scalar-field records
+// structurally in the no-trap branch without invoking application code.
+fn consume_result(prog: &VProgram, out: &mut String) {
+    let Ty::Result(ok, _) = &prog.target.ret_ty else {
+        return;
+    };
+    let Ty::Struct(name) = ok.as_ref() else {
+        return;
+    };
+    let Some(def) = prog.structs.get(name) else {
+        return;
+    };
+    if def.fields.is_empty()
+        || !def
+            .fields
+            .iter()
+            .all(|(_, ty)| matches!(ty, Ty::Bool | Ty::Int { .. }))
+    {
+        return;
+    }
+    let fields = def
+        .fields
+        .iter()
+        .map(|(field, _)| format!("{field}: _"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    out.push_str(&format!(
+        "    match _out {{\n        Ok(token) => {{ let {name} {{ {fields} }} = token }},\n        Err(_) => {{}},\n    }}\n"
+    ));
+}
+
+/// Emits a `.slime` regression test. Symbolic storage permits at most a
+/// checked arithmetic projection. Unsupported symbolic paths emit comments only.
 pub fn render_slime_test(
     prog: &VProgram,
     witness: &[(String, Value)],
@@ -2034,7 +2104,16 @@ pub fn render_slime_test(
     let mut setup = String::new();
     let mut call_args = Vec::new();
     let mut param_exprs = BTreeMap::new();
-    let has_symbolic = witness.iter().any(|(_, v)| value_has_symbolic(v));
+    if witness.iter().any(|(_, v)| value_has_symbolic(v)) {
+        out.push_str("// Symbolic storage exceeds concrete RAM. Full input replay unavailable.\n");
+        if kind == FailureKind::Overflow {
+            if let Some(operation) = symbolic_overflow(prog, witness) {
+                out.push_str("// Checked arithmetic only, traced using the symbolic length.\n");
+                out.push_str(&format!("test \"{short_name}_counterexample_overflow\" {{\n{operation}}}\n"));
+            }
+        }
+        return out;
+    }
     let is_method = f.name.contains("::");
     for (idx, (p, (_, v))) in f.params.iter().zip(witness).enumerate() {
         let is_receiver = is_method && idx == 0;
@@ -2049,11 +2128,6 @@ pub fn render_slime_test(
                 for item in items {
                     setup.push_str(&format!("    {var_name}.push({})\n", item.to_slime_literal()));
                 }
-            } else if let Value::SymbolicSlice { len, elem_ty } = v {
-                setup.push_str(&format!(
-                    "    // symbolic Vec<{elem_ty}> of len {len} (cannot allocate concretely on {}-bit hardware)\n",
-                    ptr_bits.bits()
-                ));
             }
             let prefix = if p.is_mut {
                 "mut "
@@ -2099,7 +2173,7 @@ pub fn render_slime_test(
 
     let mut pre_old = String::new();
     let mut post_checks = String::new();
-    if kind == FailureKind::PostconditionViolated && !has_symbolic && !f.contract.ensures.is_empty() {
+    if kind == FailureKind::PostconditionViolated && !f.contract.ensures.is_empty() {
         let mut next_id = 0usize;
         let mut all_rendered = true;
         let mut rendered_pre = String::new();
@@ -2154,17 +2228,12 @@ pub fn render_slime_test(
     if kind == FailureKind::PostconditionViolated {
         if !post_checks.is_empty() {
             out.push_str(&post_checks);
-        } else if has_symbolic {
-            out.push_str("    // Postcondition failed on this witness (symbolic slice exceeds concrete RAM; cannot evaluate assertion concretely).\n");
-            out.push_str("    assert(false, \"slime-verify: postcondition violated on symbolic slice witness (exceeds concrete RAM)\")\n");
         } else {
             out.push_str("    // Postcondition failed on this witness (contract expression not yet renderable as runnable Slime assertion).\n");
             out.push_str("    assert(false, \"slime-verify: postcondition violated (contract expression not yet renderable as runnable Slime)\")\n");
         }
-    } else {
-        out.push_str("    // Runtime trap occurred on this witness under the stated requires:\n");
-        out.push_str("    assert true\n");
     }
+    consume_result(prog, &mut out);
     out.push_str("}\n");
     out
 }

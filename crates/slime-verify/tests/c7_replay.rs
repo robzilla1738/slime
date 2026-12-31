@@ -37,8 +37,9 @@ fn symbolic_length_projects_the_executed_operation_without_a_fake_buffer() {
 #[test]
 fn unknown_elements_and_unreachable_arithmetic_cannot_fabricate_a_replay() {
     for source in [
-        "fn scale(xs: [u8]) -> usize { if xs[0usize] == 0u8 { return xs.len() * 2usize } 0usize }",
-        "fn scale(xs: [u8]) -> usize { if xs.len() == 0usize { return xs.len() - 1usize } 0usize }",
+        "fn scale(xs: [u8]) -> usize requires xs.len() == 0usize { xs.len() * 2usize }",
+        "fn scale(xs: [u8]) -> usize { if xs[0usize] == 0u8 { return xs.len() * 2usize }\n0usize }",
+        "fn scale(xs: [u8]) -> usize { if xs.len() == 0usize { return xs.len() - 1usize }\n0usize }",
     ] {
         let snippet = symbolic_overflow(source);
         assert!(
