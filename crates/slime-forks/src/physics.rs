@@ -193,9 +193,9 @@ pub fn build_physics_forks(count: usize, interleaved: bool) -> Vec<PhysicsWorld>
     let mut out = Vec::with_capacity(count);
     for w in 0..count {
         let src_idx = if interleaved && count > 1 {
-            // Permute with a coprime stride so neighbouring copies diverge sharply.
-            let half = count / 2;
-            if w % 2 == 0 { w / 2 } else { (half + w / 2).min(count - 1) }
+            // Permute bijectively for both even and odd counts so neighbouring copies diverge sharply.
+            let half = count.div_ceil(2);
+            if w % 2 == 0 { w / 2 } else { half + w / 2 }
         } else {
             w
         };

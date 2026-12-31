@@ -114,6 +114,20 @@ fn physics_grouping_and_1000_pullout_match_bit_exact() {
         hash_physics_batch(&packed_inter_ungrouped),
         hash_physics_batch(&packed_inter_grouped)
     );
+    // Interleaved fork builder must be a bijection for every even and odd count.
+    for c in 0..=17 {
+        let mut sorted_gx: Vec<u32> = build_physics_forks(c, false)
+            .into_iter()
+            .map(|w| w.gravity_x.to_bits())
+            .collect();
+        let mut inter_gx: Vec<u32> = build_physics_forks(c, true)
+            .into_iter()
+            .map(|w| w.gravity_x.to_bits())
+            .collect();
+        sorted_gx.sort_unstable();
+        inter_gx.sort_unstable();
+        assert_eq!(inter_gx, sorted_gx, "interleaved bijection broken for count={c}");
+    }
     // Grouping interleaved paths reduces active pair vectors (E07 insight + bounce skip).
     assert!(
         stats_inter_g.pair_vectors_active < stats_inter_ug.pair_vectors_active,
@@ -186,11 +200,45 @@ fn metal_gpu_10k_futures_parity_and_error_handling() {
         return;
     };
 
-    // 1. Explicit error propagation (zero silent CPU fallback) on invalid shader.
+    // 1. Explicit error propagation (zero silent CPU fallback) on invalid shader
+    //    (both non-empty and empty batches).
     let small = build_physics_forks(4, false);
     assert!(
         run_physics_metal_gpu(&rt, &small, 1, "bad_entry", "kernel void x() { BROKEN }").is_err(),
         "invalid MSL must fail without CPU fallback"
+    );
+    assert!(
+        run_physics_metal_gpu(&rt, &[], 1, "bad_entry", "kernel void x() { BROKEN }").is_err(),
+        "invalid MSL must fail even for empty batch"
+    );
+
+    // 1b. Subnormal inv_mass collision parity end-to-end on real Metal GPU.
+    let mut sub_world = build_physics_forks(1, false)[0];
+    sub_world.bodies[0].px = 1.25;
+    sub_world.bodies[0].py = 0.0;
+    sub_world.bodies[0].vx = 0.0;
+    sub_world.bodies[0].vy = 0.0;
+    sub_world.bodies[0].radius = 1.0;
+    sub_world.bodies[0].inv_mass = f32::from_bits(0x0000_0001);
+    sub_world.bodies[1].px = 2.0;
+    sub_world.bodies[1].py = 0.0;
+    sub_world.bodies[1].vx = 0.0;
+    sub_world.bodies[1].vy = 0.0;
+    sub_world.bodies[1].radius = 1.0;
+    sub_world.bodies[1].inv_mass = 0.0;
+    let sub_cpu = run_physics_scalar(&[sub_world], 1);
+    let sub_gpu = run_physics_metal_gpu(
+        &rt,
+        &[sub_world],
+        1,
+        "slime_forks_physics",
+        PHYSICS_MSL_SOURCE,
+    )
+    .expect("subnormal Metal GPU run");
+    let (sub_mismatches, sub_first) = sub_cpu[0].diff_bits(&sub_gpu.worlds[0]);
+    assert_eq!(
+        sub_mismatches, 0,
+        "subnormal collision diverged on GPU: {sub_mismatches} fields, first={sub_first:?}"
     );
 
     // 2. FMA-mutant shader negative control on real Metal GPU.
@@ -292,4 +340,149 @@ fn metal_gpu_10k_futures_parity_and_error_handling() {
         gpu100k.total_wall_ns as f64 / 1_000_000.0,
         gpu100k.transfer_bytes
     );
+}
+
+#[test]
+fn metal_ieee_helpers_corner_matrix_exact() {
+    use slime_gpu::{
+        BufferDesc, BufferUsage, DispatchMode, GpuBackendDriver, MemoryKind, NativeGpuDriver,
+        QueueId,
+    };
+
+    let Some(rt) = metal_runtime_path() else {
+        eprintln!("SKIP metal_ieee_helpers_corner_matrix_exact: slime_gpu_metal absent");
+        return;
+    };
+
+    // Reuse the exact shipped helper definitions from PHYSICS_MSL_SOURCE.
+    let helpers = PHYSICS_MSL_SOURCE
+        .split("kernel void slime_forks_physics(")
+        .next()
+        .expect("PHYSICS_MSL_SOURCE header");
+    assert!(
+        !helpers.contains("as_type<float>"),
+        "PHYSICS_MSL_SOURCE helpers must not escape to native float ops"
+    );
+    let msl = format!(
+        r#"{helpers}
+kernel void test_ieee_matrix(
+    device const uint *vals [[buffer(0)]],
+    device uint *out [[buffer(1)]],
+    constant uint4 *params [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {{
+    uint n = params[0].x;
+    uint total = n * n;
+    if (gid >= total) return;
+    uint a = vals[gid / n];
+    uint b = vals[gid % n];
+    uint base = gid * 9u;
+    out[base + 0u] = fadd_rn(a, b);
+    out[base + 1u] = fsub_rn(a, b);
+    out[base + 2u] = fmul_rn(a, b);
+    out[base + 3u] = fdiv_rn(a, b);
+    out[base + 4u] = fsqrt_rn(a);
+    out[base + 5u] = fgt(a, b) ? 1u : 0u;
+    out[base + 6u] = flt(a, b) ? 1u : 0u;
+    out[base + 7u] = fle(a, b) ? 1u : 0u;
+    out[base + 8u] = fge(a, b) ? 1u : 0u;
+}}
+"#
+    );
+
+    let vals: Vec<u32> = vec![
+        0x0000_0000, 0x8000_0000, // +0.0, -0.0
+        0x0000_0001, 0x8000_0001, // ±min subnormal
+        0x0000_0002, 0x8000_0002,
+        0x007f_ffff, 0x807f_ffff, // ±max subnormal
+        0x0080_0000, 0x8080_0000, // ±min normal
+        0x0080_0001, 0x8080_0001,
+        0x3e80_0000, 0xbe80_0000, // ±0.25
+        0x3f00_0000, 0xbf00_0000, // ±0.5
+        0x3f80_0000, 0xbf80_0000, // ±1.0
+        0x3f80_0001, 0xbf80_0001, // ±(1+ulp)
+        0x4000_0000, 0xc000_0000, // ±2.0
+        0x4040_0000, 0xc040_0000, // ±3.0
+        0x7f00_0000, 0xff00_0000, // ±2^127
+        0x7f7f_ffff, 0xff7f_ffff, // ±f32::MAX
+        0x7f7f_fffe, 0xff7f_fffe,
+        0x7f80_0000, 0xff80_0000, // ±Inf
+        0x7fc0_0000, 0xffc0_0000, // ±qNaN
+        0x7f80_0001, 0xff80_0001, // ±sNaN
+        0x3c88_8889, 0x3f7e_b852, // DT, DAMP
+        0xc11c_cccd, 0x3380_0000, // GRAVITY_Y, 2^-24
+        0x4b80_0000, 0x4b7f_ffff, // 2^24, 2^24 - 1
+        0x2f80_0000,              // 2^-32
+    ];
+    let n = vals.len();
+    let total = n * n;
+    let in_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out_size = (total * 9 * 4) as u64;
+    let mut params = [0u8; 16];
+    params[0..4].copy_from_slice(&(n as u32).to_le_bytes());
+
+    let mut driver = NativeGpuDriver::spawn(&rt).expect("spawn Metal driver");
+    let usage = BufferUsage::STORAGE.union(BufferUsage::COPY_DST).union(BufferUsage::COPY_SRC);
+    driver
+        .alloc_buffer(1, &BufferDesc { label: "v".into(), byte_size: in_bytes.len() as u64, usage, memory: MemoryKind::DeviceLocal })
+        .expect("alloc in");
+    driver
+        .alloc_buffer(2, &BufferDesc { label: "o".into(), byte_size: out_size, usage, memory: MemoryKind::DeviceLocal })
+        .expect("alloc out");
+    driver
+        .alloc_buffer(3, &BufferDesc { label: "p".into(), byte_size: 16, usage: BufferUsage::UNIFORM.union(BufferUsage::COPY_DST), memory: MemoryKind::DeviceLocal })
+        .expect("alloc params");
+    driver
+        .compile_pipeline(1, "test_ieee_matrix", [64, 1, 1], msl.as_bytes())
+        .expect("compile ieee matrix shader");
+    driver.write_buffer(1, 0, &in_bytes).expect("write in");
+    driver.write_buffer(3, 0, &params).expect("write params");
+    let groups = (total as u32).div_ceil(64);
+    driver
+        .submit_dispatch(QueueId(0), 1, DispatchMode::Direct([groups, 1, 1]), &[(1, 0), (2, 0), (3, 0)], &[], true, false)
+        .expect("dispatch");
+    let raw = driver.read_buffer(2, 0, out_size).expect("read out");
+    let _ = driver.release_buffer(1);
+    let _ = driver.release_buffer(2);
+    let _ = driver.release_buffer(3);
+
+    let mut mismatches = 0usize;
+    let mut first = None;
+    for i in 0..n {
+        for j in 0..n {
+            let ab = vals[i];
+            let bb = vals[j];
+            let a = f32::from_bits(ab);
+            let b = f32::from_bits(bb);
+            let gid = i * n + j;
+            let expected: [(&str, u32, bool); 9] = [
+                ("fadd", (a + b).to_bits(), (a + b).is_nan()),
+                ("fsub", (a - b).to_bits(), (a - b).is_nan()),
+                ("fmul", (a * b).to_bits(), (a * b).is_nan()),
+                ("fdiv", (a / b).to_bits(), (a / b).is_nan()),
+                ("fsqrt", a.sqrt().to_bits(), a.sqrt().is_nan()),
+                ("fgt", u32::from(a > b), false),
+                ("flt", u32::from(a < b), false),
+                ("fle", u32::from(a <= b), false),
+                ("fge", u32::from(a >= b), false),
+            ];
+            for (k, (op, exp_bits, exp_nan)) in expected.into_iter().enumerate() {
+                let off = (gid * 9 + k) * 4;
+                let got_bits = u32::from_le_bytes(raw[off..off + 4].try_into().expect("4-byte word"));
+                let ok = if exp_nan {
+                    f32::from_bits(got_bits).is_nan()
+                } else {
+                    got_bits == exp_bits
+                };
+                if !ok {
+                    mismatches += 1;
+                    if first.is_none() {
+                        first = Some((op, format!("{ab:#010x}"), format!("{bb:#010x}"), format!("{exp_bits:#010x}"), format!("{got_bits:#010x}")));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(mismatches, 0, "IEEE matrix mismatches={mismatches}, first={first:?}");
+    println!("metal_ieee_matrix n={n} pairs={total} ops={} mismatches=0", total * 9);
 }

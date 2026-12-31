@@ -34,10 +34,15 @@ constant uint ONE_BITS = 0x3f800000u;
 constant uint NEG_ONE_BITS = 0xbf800000u;
 
 static inline uint fneg(uint a) { return a ^ 0x80000000u; }
-static inline bool fgt(uint a, uint b) { return as_type<float>(a) > as_type<float>(b); }
-static inline bool flt(uint a, uint b) { return as_type<float>(a) < as_type<float>(b); }
-static inline bool fle(uint a, uint b) { return as_type<float>(a) <= as_type<float>(b); }
-static inline bool fge(uint a, uint b) { return as_type<float>(a) >= as_type<float>(b); }
+static inline bool fisnan(uint a) { return (a & 0x7fffffffu) > 0x7f800000u; }
+static inline uint fkey(uint a) {
+    if ((a & 0x7fffffffu) == 0u) return 0x80000000u;
+    return ((a & 0x80000000u) != 0u) ? ~a : (a | 0x80000000u);
+}
+static inline bool fgt(uint a, uint b) { return !fisnan(a) && !fisnan(b) && fkey(a) > fkey(b); }
+static inline bool flt(uint a, uint b) { return !fisnan(a) && !fisnan(b) && fkey(a) < fkey(b); }
+static inline bool fle(uint a, uint b) { return !fisnan(a) && !fisnan(b) && fkey(a) <= fkey(b); }
+static inline bool fge(uint a, uint b) { return !fisnan(a) && !fisnan(b) && fkey(a) >= fkey(b); }
 
 static inline uint clamp_b(uint x, uint lo, uint hi) {
     if (flt(x, lo)) return lo;
@@ -50,12 +55,14 @@ static inline uint fadd_rn(uint a, uint b) {
     uint sb = b & 0x80000000u;
     uint xa = a & 0x7fffffffu;
     uint xb = b & 0x7fffffffu;
+    if (xa > 0x7f800000u || xb > 0x7f800000u) return 0x7fc00000u;
+    if (xa == 0x7f800000u || xb == 0x7f800000u) {
+        if (xa == 0x7f800000u && xb == 0x7f800000u && sa != sb) return 0x7fc00000u;
+        return (xa == 0x7f800000u) ? a : b;
+    }
     if (xa == 0u && xb == 0u) return sa & sb;
     if (xa == 0u) return b;
     if (xb == 0u) return a;
-    if (xa >= 0x7f800000u || xb >= 0x7f800000u) {
-        return as_type<uint>(as_type<float>(a) + as_type<float>(b));
-    }
     if (xb > xa) {
         uint tx = xa; xa = xb; xb = tx;
         uint ts = sa; sa = sb; sb = ts;
@@ -121,10 +128,10 @@ static inline uint fmul_rn(uint a, uint b) {
     uint sign = (a ^ b) & 0x80000000u;
     uint xa = a & 0x7fffffffu;
     uint xb = b & 0x7fffffffu;
-    if (xa == 0u || xb == 0u || xa >= 0x7f800000u || xb >= 0x7f800000u) {
-        if (xa == 0u || xb == 0u) return sign;
-        return as_type<uint>(as_type<float>(a) * as_type<float>(b));
-    }
+    if (xa > 0x7f800000u || xb > 0x7f800000u) return 0x7fc00000u;
+    if ((xa == 0x7f800000u && xb == 0u) || (xb == 0x7f800000u && xa == 0u)) return 0x7fc00000u;
+    if (xa == 0x7f800000u || xb == 0x7f800000u) return sign | 0x7f800000u;
+    if (xa == 0u || xb == 0u) return sign;
     int ea = int(xa >> 23u);
     int eb = int(xb >> 23u);
     uint ma = xa & 0x7fffffu;
@@ -175,9 +182,10 @@ static inline uint fdiv_rn(uint a, uint b) {
     uint sign = (a ^ b) & 0x80000000u;
     uint xa = a & 0x7fffffffu;
     uint xb = b & 0x7fffffffu;
-    if (xa == 0u || xb == 0u || xa >= 0x7f800000u || xb >= 0x7f800000u) {
-        return as_type<uint>(as_type<float>(a) / as_type<float>(b));
-    }
+    if (xa > 0x7f800000u || xb > 0x7f800000u) return 0x7fc00000u;
+    if ((xa == 0x7f800000u && xb == 0x7f800000u) || (xa == 0u && xb == 0u)) return 0x7fc00000u;
+    if (xa == 0x7f800000u || xb == 0u) return sign | 0x7f800000u;
+    if (xa == 0u || xb == 0x7f800000u) return sign;
     int ea = int(xa >> 23u);
     int eb = int(xb >> 23u);
     uint ma = xa & 0x7fffffu;
@@ -215,10 +223,10 @@ static inline uint fdiv_rn(uint a, uint b) {
 }
 
 static inline uint fsqrt_rn(uint a) {
-    if (a == 0u || (a & 0x80000000u) != 0u) {
-        return (a == 0x80000000u || a == 0u) ? a : 0x7fc00000u;
-    }
-    if ((a & 0x7fffffffu) >= 0x7f800000u) return a;
+    if (a == 0u || a == 0x80000000u) return a;
+    if ((a & 0x7fffffffu) > 0x7f800000u) return 0x7fc00000u;
+    if ((a & 0x80000000u) != 0u) return 0x7fc00000u;
+    if (a == 0x7f800000u) return a;
     int e = int(a >> 23u);
     uint m = a & 0x7fffffu;
     if (e == 0) { uint lz = clz(m) - 8u; m <<= lz; e = 1 - int(lz); } else { m |= 0x800000u; }
@@ -451,6 +459,13 @@ pub fn run_physics_metal_gpu(
     let mut driver = NativeGpuDriver::spawn(runtime_binary)?;
     let device = driver.device_info().clone();
     let count = worlds.len();
+    let count_u32 = u32::try_from(count).map_err(|_| {
+        GpuError::new(
+            slime_gpu::GpuErrorKind::Validation,
+            format!("fork count {count} exceeds u32::MAX"),
+        )
+    })?;
+    driver.compile_pipeline(1, entry_name, [256, 1, 1], shader_source.as_bytes())?;
     if count == 0 {
         return Ok(GpuForkRun {
             device,
@@ -470,7 +485,7 @@ pub fn run_physics_metal_gpu(
         .and_then(|w| w.checked_mul(4))
         .ok_or_else(|| GpuError::new(slime_gpu::GpuErrorKind::Validation, "fork buffer size overflow"))?) as u64;
     let mut param_bytes = [0u8; 16];
-    param_bytes[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+    param_bytes[0..4].copy_from_slice(&count_u32.to_le_bytes());
     param_bytes[4..8].copy_from_slice(&ticks.to_le_bytes());
 
     let usage = BufferUsage::STORAGE
@@ -503,12 +518,11 @@ pub fn run_physics_metal_gpu(
             memory: MemoryKind::DeviceLocal,
         },
     )?;
-    driver.compile_pipeline(1, entry_name, [256, 1, 1], shader_source.as_bytes())?;
 
     let wall_start = Instant::now();
     driver.write_buffer(1, 0, &in_bytes)?;
     driver.write_buffer(3, 0, &param_bytes)?;
-    let groups = (count as u32).div_ceil(256);
+    let groups = count_u32.div_ceil(256);
     let (_fence, gpu_kernel_ns) = driver.submit_dispatch(
         QueueId(0),
         1,
