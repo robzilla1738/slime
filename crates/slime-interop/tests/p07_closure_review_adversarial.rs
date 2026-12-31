@@ -819,20 +819,14 @@ int main(void) {
     fs::write(dir.0.join("kt_adv.h"), &c_hdr).expect("write kt_adv.h");
     fs::write(dir.0.join("kt_adv_jni.c"), &kt_pkg.jni_c_src).expect("write kt_adv_jni.c");
     fs::write(dir.0.join("harness.c"), harness).expect("write harness.c");
-    let bin = dir.0.join("mock_jni");
+    let bin = dir.0.join(if cfg!(windows) { "mock_jni.exe" } else { "mock_jni" });
+    let mut cc = Command::new("clang");
+    cc.args(["-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function"]);
+    if !cfg!(windows) {
+        cc.arg("-fsanitize=address,undefined");
+    }
     run_ok(
-        Command::new("clang")
-            .args([
-                "-std=c11",
-                "-O1",
-                "-g",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-Wno-unused-function",
-                "-fsanitize=address,undefined",
-            ])
-            .arg(format!("-I{}", dir.0.display()))
+        cc.arg(format!("-I{}", dir.0.display()))
             .arg(dir.0.join("harness.c"))
             .arg("-o")
             .arg(&bin),
@@ -841,7 +835,8 @@ int main(void) {
     let out = run_raw(&mut Command::new(&bin));
     assert!(
         out.status.success(),
-        "DEFECT: mock JNI leak/NULL-str audit failed:\nstdout:\n{}\nstderr:\n{}",
+        "DEFECT: mock JNI leak/NULL-str audit failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
