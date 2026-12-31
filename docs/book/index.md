@@ -21,6 +21,16 @@ Every code example in this book is verified by the Slime compiler in CI (`bash t
 - [4. Collections, `table<T>`, `columns<T>`, and `@no_alloc`](04-collections-and-no-alloc.md)
 - [5. Capabilities, recording, rewind, and offline proof](05-capabilities-and-rewind.md)
 - [6. Unified CPU+GPU shaders and shipping small binaries](06-gpu-and-shipping.md)
+- [7. Tour of working applications in this repository](07-working-apps-tour.md)
+- [8. Edition guide, capability flow, and memory diagrams](08-editions-and-diagrams.md)
+- [9. Deployment, debugging, recovery drills, and measured limits](09-deploy-debug-and-limits.md)
+- [10. Five-user pilot kit and offline verification](10-pilot-user-kit.md)
+
+## Generated references & offline help
+
+- [Searchable offline help (single-file HTML, mobile-ready)](offline-help.html)
+- [Generated API, CLI, diagnostics, and target catalogs](../spec/generated/stdlib-and-packages.md)
+- [Agent guide (`skills/slime/SKILL.md`)](../../skills/slime/SKILL.md)
 
 ## Same starters everywhere
 
