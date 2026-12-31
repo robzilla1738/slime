@@ -5,8 +5,8 @@ Do not edit by hand. Each cell names a runnable program under
 `conformance/cases/` and is either `works` or `refused:<error code>`
 (`E<code>` compiler diagnostic or `TRAP_<n>` standardized runtime trap code).
 
-- Rows: 1087 (77 features, 1010 library operations)
-- Cells: 4348 (3975 works, 373 refused)
+- Rows: 1090 (77 features, 1013 library operations)
+- Cells: 4360 (3982 works, 378 refused)
 - Backends: vm, jit, native, wasm
 - Spec rules linked: 99
 - Recorded gaps: 5
@@ -12948,6 +12948,34 @@ Contract: `contracts/v007_ops.toml#builtins.Net.tcp_connect_host.cap`.
 | native | `works` | `conformance/cases/library/builtin__Net.tcp_connect_host.cap.slime` |
 | wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Net.tcp_connect_host.cap.slime` |
 
+### `library.builtin.Net.tcp_connect_host_phased.cap` — Net.tcp_connect_host_phased(host: str, port: u32, dns_deadline_ns: u64, connect_timeout_ns: u64) -> Result<TcpStream, IoError>
+
+Resolves a granted hostname under dns_deadline_ns, blocks private/non-global IPs, then connects with a fresh relative connect_timeout_ns budget.
+
+Spec: `04#1`.
+Contract: `contracts/v007_ops.toml#builtins.Net.tcp_connect_host_phased.cap`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__Net.tcp_connect_host_phased.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Net.tcp_connect_host_phased.cap.slime` |
+| native | `works` | `conformance/cases/library/builtin__Net.tcp_connect_host_phased.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Net.tcp_connect_host_phased.cap.slime` |
+
+### `library.builtin.TcpStream.peer_addr.handle` — TcpStream.peer_addr(self) -> Result<SockAddr, IoError>
+
+Returns the remote peer address of a connected TCP stream.
+
+Spec: `04#1`.
+Contract: `contracts/v007_ops.toml#builtins.TcpStream.peer_addr.handle`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/library/builtin__TcpStream.peer_addr.handle.slime` |
+| jit | `works` | `conformance/cases/library/builtin__TcpStream.peer_addr.handle.slime` |
+| native | `works` | `conformance/cases/library/builtin__TcpStream.peer_addr.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TcpStream.peer_addr.handle.slime` |
+
 ### `library.builtin.Net.wait.cap` — Net.wait(listener: TcpListener, conns: Vec<TcpStream>, replies: Chan<T>, deadline_ns: u64) -> WaitEvent<T>
 
 Sleeps until a connection arrives, a tracked socket is ready, a channel message arrives, or deadline_ns expires.
@@ -13745,6 +13773,20 @@ Contract: `contracts/v007_ops.toml#builtins.TlsStream.alpn.handle`.
 | jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.alpn.handle.slime` |
 | native | `works` | `conformance/cases/library/builtin__TlsStream.alpn.handle.slime` |
 | wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.alpn.handle.slime` |
+
+### `library.builtin.TlsStream.poll_ready.handle` — TlsStream.poll_ready(mut self, interest: u32, deadline_ns: u64) -> Result<u32, i32>
+
+Waits until a TLS stream is ready for the requested I/O interest or deadline_ns expires.
+
+Spec: `05#3`.
+Contract: `contracts/v007_ops.toml#builtins.TlsStream.poll_ready.handle`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.poll_ready.handle.slime` |
+| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.poll_ready.handle.slime` |
+| native | `works` | `conformance/cases/library/builtin__TlsStream.poll_ready.handle.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__TlsStream.poll_ready.handle.slime` |
 
 ### `library.builtin.DesktopWindow.close.handle` — DesktopWindow.close(take self) -> Result<(), IoError>
 

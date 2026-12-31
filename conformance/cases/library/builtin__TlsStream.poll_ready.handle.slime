@@ -1,0 +1,60 @@
+fn preflight() -> bool uses { Tls } {
+    match Tls.client_ctx("cert.pem", false, 0x0304u32, "http/1.1") {
+        Ok(c) => { let _ = c.free(); true },
+        Err(_) => false,
+    }
+}
+pub fn main() uses { Net, Tls } {
+    assert preflight()
+    let port = AtomicU64.new(0u64)
+    let ok = AtomicU64.new(0u64)
+    let dl = 18446744073709551615u64
+    tasks {
+        spawn {
+            let listener = match Net.tcp_listen(SockAddr.loopback(0u32)) { Ok(v) => v, Err(_) => { return } }
+            let addr = match listener.local_addr() { Ok(v) => v, Err(_) => { let _ = listener.close(); return } }
+            let _ = port.store(addr.port().to_u64())
+            let pair = match listener.accept(dl) { Ok(v) => v, Err(_) => { let _ = listener.close(); return } }
+            let (tcp, _peer) = pair
+            let ctx = match Tls.server_ctx("cert.pem", "key.pem", 0x0304u32, "http/1.1") { Ok(v) => v, Err(_) => { let _ = tcp.close(); let _ = listener.close(); return } }
+            let ts_result = ctx.accept(tcp, 5000u32)
+            let ts = match ts_result {
+                Ok(v) => v,
+                Err(_) => { let _ = ctx.free(); let _ = listener.close(); return }
+            }
+            let mut ts = ts
+            let ready = match ts.poll_ready(1u32, dl) {
+                Ok(ev) => (ev & 1u32) != 0u32,
+                Err(_) => false,
+            }
+            if ready {
+                let mut buf = [0u8; 8]
+                match ts.read(buf.as_mut_slice()) {
+                    Ok(n) => { if n == 2usize && buf[0] == 104u8 && buf[1] == 105u8 { let _ = ok.store(1u64) } },
+                    Err(_) => (),
+                }
+            }
+            let _ = ts.close()
+            let _ = ctx.free()
+            let _ = listener.close()
+        }
+        spawn {
+            while port.load() == 0u64 {}
+            let addr = SockAddr.loopback(port.load().to_u32())
+            let tcp = match Net.tcp_connect(addr, dl) { Ok(v) => v, Err(_) => { return } }
+            let ctx = match Tls.client_ctx("cert.pem", false, 0x0304u32, "http/1.1") { Ok(v) => v, Err(_) => { let _ = tcp.close(); return } }
+            let ts_result = ctx.connect(tcp, "localhost", 5000u32)
+            let ts = match ts_result {
+                Ok(v) => v,
+                Err(_) => { let _ = ctx.free(); return }
+            }
+            let mut ts = ts
+            let _ = ts.write("hi".as_bytes())
+            let _ = ts.shutdown()
+            while ok.load() == 0u64 {}
+            let _ = ts.close()
+            let _ = ctx.free()
+        }
+    }
+    assert ok.load() == 1u64
+}
