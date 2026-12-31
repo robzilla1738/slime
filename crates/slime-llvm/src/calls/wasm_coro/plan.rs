@@ -22,7 +22,12 @@ pub(crate) struct FrameLayout {
     pub(crate) send_buf_off: Option<u32>,
     pub(crate) lock_blk_off: Option<u32>,
     pub(crate) lock_extra_off: Option<u32>,
+    pub(crate) wait_chan_off: Option<u32>,
+    pub(crate) wait_out_off: Option<u32>,
+    pub(crate) wait_dl_off: Option<u32>,
 }
+
+pub(crate) const NATIVE_FRAME_HDR_BYTES: u32 = 24;
 
 #[derive(Default)]
 pub(crate) struct CoroPlan {
@@ -31,6 +36,13 @@ pub(crate) struct CoroPlan {
     indirect_candidates: BTreeMap<FuncSigId, Vec<FuncId>>,
     pub(crate) layouts: BTreeMap<FuncId, FrameLayout>,
     task_wraps: BTreeSet<FuncId>,
+    pub(crate) native_roots: BTreeSet<FuncId>,
+    pub(crate) needs_child_free: BTreeSet<FuncId>,
+    pub(crate) needs_unlock_cb: bool,
+    pub(crate) uses_chan_recv_wait: bool,
+    pub(crate) uses_chan_send_wait: bool,
+    pub(crate) uses_lock_poll: bool,
+    pub(crate) uses_lock_with_coro: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,7 +51,7 @@ enum Node {
     Ind(FuncSigId),
 }
 
-pub(super) enum SuspendKind {
+pub(crate) enum SuspendKind {
     ChanRecvWait { elem_ty: Type },
     ChanSendWait { elem_ty: Type },
     LockAcquire,
@@ -175,10 +187,230 @@ impl CoroPlan {
         // Compute compact heap-frame layouts for all coro functions.
         let fids: Vec<FuncId> = plan.coro_fns.iter().copied().collect();
         for fid in fids {
-            let layout = compute_frame_layout(m, &m.functions[fid.index()], &plan);
+            let layout = compute_frame_layout(m, &m.functions[fid.index()], &plan, Target::Wasm32, FRAME_HDR_BYTES);
             plan.layouts.insert(fid, layout);
         }
         plan
+    }
+
+    /// Analyzes statically pollable native `TaskSpawn` (`discard: None`) and `TaskScopeRun`
+    /// roots that transitively suspend on `ChanRecvWait`, `ChanSendWait`, `LockAcquire`, or
+    /// `LockWith`. Non-pollable roots stay on the OS fiber path untouched.
+    pub(crate) fn analyze_native(
+        m: &Module,
+        options: &CodegenOptions,
+        depth_plan: &slime_mir::CallDepthPlan,
+        track_stack: &[bool],
+    ) -> Self {
+        let mut plan = Self::default();
+        let mut candidates = BTreeSet::new();
+        for f in &m.functions {
+            match &f.intrinsic {
+                Some(MirIntrinsic::TaskSpawn { task_fn, discard: None, .. }) => {
+                    candidates.insert(*task_fn);
+                }
+                Some(MirIntrinsic::TaskScopeRun { tasks, .. }) => {
+                    candidates.extend(tasks.iter().copied());
+                }
+                _ => {}
+            }
+        }
+        if candidates.is_empty() {
+            return plan;
+        }
+
+        let mut callers: BTreeMap<FuncId, Vec<FuncId>> = BTreeMap::new();
+        let mut seeds: Vec<FuncId> = Vec::new();
+        let mut eligible_fns: BTreeSet<FuncId> = BTreeSet::new();
+        let mut root_subgraphs: BTreeMap<FuncId, BTreeSet<FuncId>> = BTreeMap::new();
+
+        for &root in &candidates {
+            let mut visited = BTreeSet::new();
+            let mut stack = vec![root];
+            let mut pollable = true;
+            let mut has_suspend = false;
+            let mut local_callers: Vec<(FuncId, FuncId)> = Vec::new();
+            let mut local_seeds: Vec<FuncId> = Vec::new();
+
+            while let Some(fid) = stack.pop() {
+                if !visited.insert(fid) {
+                    continue;
+                }
+                let f = &m.functions[fid.index()];
+                if f.extern_c.is_some() {
+                    pollable = false;
+                    break;
+                }
+                if let Some(intr) = &f.intrinsic {
+                    match intr {
+                        MirIntrinsic::ChanRecvWait { .. }
+                        | MirIntrinsic::ChanSendWait { .. }
+                        | MirIntrinsic::LockAcquire => {
+                            has_suspend = true;
+                            local_seeds.push(fid);
+                        }
+                        MirIntrinsic::LockWith { callback, .. } => {
+                            has_suspend = true;
+                            local_seeds.push(fid);
+                            local_callers.push((*callback, fid));
+                            stack.push(*callback);
+                        }
+                        MirIntrinsic::ChanSelectWait
+                        | MirIntrinsic::NetWait { .. }
+                        | MirIntrinsic::TaskScopeJoin
+                        | MirIntrinsic::TaskScopeRun { .. }
+                        | MirIntrinsic::TaskSpawn { .. }
+                        | MirIntrinsic::ParForReduce { .. }
+                        | MirIntrinsic::FatPtrCall { .. } => {
+                            pollable = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if depth_plan.needs_check(fid) || track_stack.get(fid.index()).copied().unwrap_or(false) {
+                    pollable = false;
+                    break;
+                }
+                for b in &f.blocks {
+                    if b.stmts.iter().any(|s| matches!(s, Statement::CapabilityCall { .. })) {
+                        pollable = false;
+                        break;
+                    }
+                    match &b.terminator {
+                        Terminator::Call { callee: Operand::FuncRef(cid), .. } => {
+                            local_callers.push((*cid, fid));
+                            stack.push(*cid);
+                        }
+                        Terminator::Call { .. } => {
+                            pollable = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if !pollable {
+                    break;
+                }
+            }
+
+            if pollable && has_suspend {
+                plan.native_roots.insert(root);
+                eligible_fns.extend(visited.iter().copied());
+                for (callee, caller) in local_callers {
+                    callers.entry(callee).or_default().push(caller);
+                }
+                seeds.extend(local_seeds);
+                root_subgraphs.insert(root, visited);
+            }
+        }
+
+        if plan.native_roots.is_empty() {
+            return plan;
+        }
+
+        let mut visited_seeds = BTreeSet::new();
+        while let Some(fid) = seeds.pop() {
+            if !visited_seeds.insert(fid) {
+                continue;
+            }
+            let f = &m.functions[fid.index()];
+            if f.intrinsic.is_none() && eligible_fns.contains(&fid) {
+                plan.coro_fns.insert(fid);
+            }
+            if let Some(parents) = callers.get(&fid) {
+                for &p in parents {
+                    if !visited_seeds.contains(&p) {
+                        seeds.push(p);
+                    }
+                }
+            }
+        }
+
+        // Reject any root whose synchronous LockWith callback requires sret/coerced return ABI.
+        let bad_roots: Vec<FuncId> = root_subgraphs
+            .iter()
+            .filter(|(_, sub)| {
+                sub.iter().any(|&fid| {
+                    let Some(MirIntrinsic::LockWith { callback, .. }) = &m.functions[fid.index()].intrinsic else {
+                        return false;
+                    };
+                    if plan.coro_fns.contains(callback) {
+                        return false;
+                    }
+                    let cb_fn = &m.functions[callback.index()];
+                    !matches!(abi::return_abi(m, &cb_fn.ret_ty, options), abi::ReturnAbi::Direct)
+                })
+            })
+            .map(|(&r, _)| r)
+            .collect();
+        for r in bad_roots {
+            plan.native_roots.remove(&r);
+            root_subgraphs.remove(&r);
+        }
+        if plan.native_roots.is_empty() {
+            plan.coro_fns.clear();
+            return plan;
+        }
+
+        let live_fns: BTreeSet<FuncId> = root_subgraphs.values().flatten().copied().collect();
+        plan.coro_fns.retain(|fid| live_fns.contains(fid));
+        for &fid in &live_fns {
+            match &m.functions[fid.index()].intrinsic {
+                Some(MirIntrinsic::ChanRecvWait { .. }) => plan.uses_chan_recv_wait = true,
+                Some(MirIntrinsic::ChanSendWait { .. }) => plan.uses_chan_send_wait = true,
+                Some(MirIntrinsic::LockAcquire) => plan.uses_lock_poll = true,
+                Some(MirIntrinsic::LockWith { callback, .. }) => {
+                    plan.uses_lock_poll = true;
+                    if plan.coro_fns.contains(callback) {
+                        plan.uses_lock_with_coro = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (&root, sub) in &root_subgraphs {
+            let needs_free = sub.iter().any(|&fid| {
+                let f = &m.functions[fid.index()];
+                plan.coro_fns.contains(&fid)
+                    && f.blocks.iter().any(|b| match &b.terminator {
+                        Terminator::Call { callee: Operand::FuncRef(cid), .. } => {
+                            plan.coro_fns.contains(cid)
+                                || matches!(
+                                    &m.functions[cid.index()].intrinsic,
+                                    Some(MirIntrinsic::LockWith { callback, .. }) if plan.coro_fns.contains(callback)
+                                )
+                        }
+                        _ => false,
+                    })
+            });
+            if needs_free {
+                plan.needs_child_free.insert(root);
+            }
+        }
+        plan.needs_unlock_cb = plan.uses_lock_with_coro;
+
+        let fids: Vec<FuncId> = plan.coro_fns.iter().copied().collect();
+        for fid in fids {
+            let layout = compute_frame_layout(
+                m,
+                &m.functions[fid.index()],
+                &plan,
+                Target::Native,
+                NATIVE_FRAME_HDR_BYTES,
+            );
+            plan.layouts.insert(fid, layout);
+        }
+        plan
+    }
+
+    pub(crate) fn is_native_root(&self, fid: FuncId) -> bool {
+        self.native_roots.contains(&fid)
+    }
+
+    pub(crate) fn root_frame_bytes(&self, fid: FuncId) -> Option<u32> {
+        self.native_roots.contains(&fid).then(|| self.layouts[&fid].total_bytes)
     }
 
     pub(crate) fn is_coro(&self, fid: FuncId) -> bool {
@@ -189,7 +421,7 @@ impl CoroPlan {
         self.layouts.get(&fid)
     }
 
-    pub(super) fn classify_call(&self, m: &Module, f: &Function, callee: &Operand) -> Option<SuspendKind> {
+    pub(crate) fn classify_call(&self, m: &Module, f: &Function, callee: &Operand) -> Option<SuspendKind> {
         match callee {
             Operand::FuncRef(fid) => {
                 let target = &m.functions[fid.index()];
@@ -589,7 +821,13 @@ fn term_succs(term: &Terminator) -> Vec<u32> {
     }
 }
 
-fn compute_frame_layout(m: &Module, f: &Function, plan: &CoroPlan) -> FrameLayout {
+fn compute_frame_layout(
+    m: &Module,
+    f: &Function,
+    plan: &CoroPlan,
+    target: Target,
+    hdr_bytes: u32,
+) -> FrameLayout {
     let mut spilled: BTreeSet<LocalId> = BTreeSet::new();
     let mut addr_taken: BTreeSet<LocalId> = BTreeSet::new();
     for p in f.param_locals() {
@@ -605,6 +843,9 @@ fn compute_frame_layout(m: &Module, f: &Function, plan: &CoroPlan) -> FrameLayou
     let mut max_send_buf: Option<(u32, u32)> = None;
     let mut need_lock_blk = false;
     let mut need_lock_extra = false;
+    let mut need_wait_chan = false;
+    let mut need_wait_out = false;
+    let mut need_wait_dl = false;
 
     for (bi, b) in f.blocks.iter().enumerate() {
         let mut uses = BTreeSet::new();
@@ -629,33 +870,42 @@ fn compute_frame_layout(m: &Module, f: &Function, plan: &CoroPlan) -> FrameLayou
                     }
                     match kind {
                         SuspendKind::ChanRecvWait { .. } => {
-                            let (sz, al) = llvm_type_size_align(m, &Type::I32, Target::Wasm32);
+                            let (sz, al) = llvm_type_size_align(m, &Type::I32, target);
                             bump_max(&mut max_child_ret, sz, al);
+                            if target == Target::Native {
+                                need_wait_chan = true;
+                                need_wait_out = true;
+                                need_wait_dl = true;
+                            }
                         }
                         SuspendKind::ChanSendWait { elem_ty } => {
-                            let (sz, al) = llvm_type_size_align(m, &elem_ty, Target::Wasm32);
+                            let (sz, al) = llvm_type_size_align(m, &elem_ty, target);
                             bump_max(&mut max_send_buf, sz.max(1), al.max(1));
+                            if target == Target::Native {
+                                need_wait_chan = true;
+                                need_wait_out = true;
+                            }
                         }
                         SuspendKind::LockWith { callback, .. } => {
                             need_lock_blk = true;
                             need_lock_extra = true;
                             let cb_ret = &m.functions[callback.index()].ret_ty;
                             if !matches!(cb_ret, Type::Unit) {
-                                let (sz, al) = llvm_type_size_align(m, cb_ret, Target::Wasm32);
+                                let (sz, al) = llvm_type_size_align(m, cb_ret, target);
                                 bump_max(&mut max_child_ret, sz, al);
                             }
                         }
                         SuspendKind::CoroCall(fid) => {
                             let rty = &m.functions[fid.index()].ret_ty;
                             if !matches!(rty, Type::Unit) {
-                                let (sz, al) = llvm_type_size_align(m, rty, Target::Wasm32);
+                                let (sz, al) = llvm_type_size_align(m, rty, target);
                                 bump_max(&mut max_child_ret, sz, al);
                             }
                         }
                         SuspendKind::IndirectCall(sid) => {
                             let rty = &m.func_sigs[sid.index()].ret;
                             if !matches!(rty, Type::Unit) {
-                                let (sz, al) = llvm_type_size_align(m, rty, Target::Wasm32);
+                                let (sz, al) = llvm_type_size_align(m, rty, target);
                                 bump_max(&mut max_child_ret, sz, al);
                             }
                         }
@@ -723,15 +973,15 @@ fn compute_frame_layout(m: &Module, f: &Function, plan: &CoroPlan) -> FrameLayou
         }
     }
 
-    let shapes = view_shapes(f, Target::Wasm32);
-    let mut off = FRAME_HDR_BYTES;
+    let shapes = view_shapes(f, target);
+    let mut off = hdr_bytes;
     let mut local_offsets = BTreeMap::new();
     for l in &f.locals {
         if !spilled.contains(&l.id) {
             continue;
         }
         let shape = shapes[l.id.index()].as_ref();
-        let (sz, al) = shaped_storage_layout(m, &l.ty, Target::Wasm32, shape);
+        let (sz, al) = shaped_storage_layout(m, &l.ty, target, shape);
         if sz == 0 {
             continue;
         }
@@ -752,10 +1002,11 @@ fn compute_frame_layout(m: &Module, f: &Function, plan: &CoroPlan) -> FrameLayou
         off += sz;
         slot
     });
+    let ptr_sz = if target == Target::Wasm32 { 4 } else { 8 };
     let lock_blk_off = need_lock_blk.then(|| {
-        off = align_up(off, 4);
+        off = align_up(off, ptr_sz);
         let slot = off;
-        off += 4;
+        off += ptr_sz;
         slot
     });
     let lock_extra_off = need_lock_extra.then(|| {
@@ -764,14 +1015,35 @@ fn compute_frame_layout(m: &Module, f: &Function, plan: &CoroPlan) -> FrameLayou
         off += 8;
         slot
     });
+    let wait_chan_off = need_wait_chan.then(|| {
+        off = align_up(off, 8);
+        let slot = off;
+        off += 8;
+        slot
+    });
+    let wait_out_off = need_wait_out.then(|| {
+        off = align_up(off, 8);
+        let slot = off;
+        off += 8;
+        slot
+    });
+    let wait_dl_off = need_wait_dl.then(|| {
+        off = align_up(off, 8);
+        let slot = off;
+        off += 8;
+        slot
+    });
 
     FrameLayout {
-        total_bytes: align_up(off, 8).max(FRAME_HDR_BYTES),
+        total_bytes: align_up(off, 8).max(hdr_bytes),
         local_offsets,
         child_ret_off,
         send_buf_off,
         lock_blk_off,
         lock_extra_off,
+        wait_chan_off,
+        wait_out_off,
+        wait_dl_off,
     }
 }
 

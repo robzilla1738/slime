@@ -91,7 +91,7 @@ impl<'a> FnEmitter<'a> {
             record_files: None,
             pgo_gen: None,
             pgo_use: None,
-            in_coro: false,
+            coro_mode: None,
         }
     }
 

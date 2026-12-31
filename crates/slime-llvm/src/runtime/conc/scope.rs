@@ -147,6 +147,7 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "  call void @__slime_task_pop_lock(ptr %blk)");
                 let _ = writeln!(out, "  %lk = load ptr, ptr %blk, align 8");
                 let _ = writeln!(out, "  %tid = load i64, ptr %tp, align 8");
+                let _ = writeln!(out, "  store atomic i64 0, ptr %tp release, align 8");
                 let _ = writeln!(out, "  call i1 @slime_lock_release(ptr %lk, i64 %tid)");
             }
             let _ = writeln!(out, "  ret void");
@@ -388,12 +389,24 @@ pub(super) fn emit_lock_scope_par(
                     let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
                 }
                 let _ = writeln!(out, "  %cp = inttoptr i64 %p1 to ptr");
-                let guard = discard.map_or_else(|| "null".to_string(), |_| format!("@__slime_discard_{}", f.id.0));
-                let _ = writeln!(
-                    out,
-                    "  %tid = call i64 @slime_task_scope_spawn_fiber_guarded(ptr %s, i32 0, ptr @__slime_tlabel, ptr @__slime_task_wrap_{}, ptr %cp, ptr {guard})",
-                    f.id.0
-                );
+                let native_bytes = discard
+                    .is_none()
+                    .then(|| workers.coro.and_then(|p| p.root_frame_bytes(*task_fn)))
+                    .flatten();
+                if let Some(frame_bytes) = native_bytes {
+                    let _ = writeln!(
+                        out,
+                        "  %tid = call i64 @slime_task_scope_spawn(ptr %s, i32 {frame_bytes}, ptr @__slime_tlabel, ptr @__slime_ntask_wrap_{}, ptr %cp)",
+                        f.id.0
+                    );
+                } else {
+                    let guard = discard.map_or_else(|| "null".to_string(), |_| format!("@__slime_discard_{}", f.id.0));
+                    let _ = writeln!(
+                        out,
+                        "  %tid = call i64 @slime_task_scope_spawn_fiber_guarded(ptr %s, i32 0, ptr @__slime_tlabel, ptr @__slime_task_wrap_{}, ptr %cp, ptr {guard})",
+                        f.id.0
+                    );
+                }
                 let _ = writeln!(out, "  ret i64 %tid");
             }
         }
@@ -476,12 +489,20 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "  store i32 0, ptr %tp, align 4");
                 let _ = writeln!(out, "  %pool = call ptr @__slime_default_pool()");
                 let _ = writeln!(out, "  %s = call ptr @slime_task_scope_create_closed(ptr %pool)");
-                for i in 0..tasks.len() {
-                    let _ = writeln!(
-                        out,
-                        "  call i64 @slime_task_scope_spawn_fiber(ptr %s, i32 0, ptr @__slime_tlabel, ptr @__slime_srun_{}_{i}, ptr %sctx)",
-                        f.id.0
-                    );
+                for (i, &tf) in tasks.iter().enumerate() {
+                    if let Some(frame_bytes) = workers.coro.and_then(|p| p.root_frame_bytes(tf)) {
+                        let _ = writeln!(
+                            out,
+                            "  call i64 @slime_task_scope_spawn(ptr %s, i32 {frame_bytes}, ptr @__slime_tlabel, ptr @__slime_nsrun_{}_{i}, ptr %sctx)",
+                            f.id.0
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  call i64 @slime_task_scope_spawn_fiber(ptr %s, i32 0, ptr @__slime_tlabel, ptr @__slime_srun_{}_{i}, ptr %sctx)",
+                            f.id.0
+                        );
+                    }
                 }
                 let _ = writeln!(out, "  %tt = alloca i64, align 8");
                 let _ = writeln!(out, "  %tm = alloca ptr, align 8");

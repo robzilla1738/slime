@@ -28,8 +28,7 @@ use crate::runtime::wasm_sched::{
     FRAME_HDR_BYTES, LOCK_HDR_BYTES, TASK_OFF_TRAP_CODE, TASK_OFF_WAIT_RC,
 };
 
-pub(crate) use plan::{CoroPlan, FrameLayout};
-use plan::SuspendKind;
+pub(crate) use plan::{CoroPlan, FrameLayout, SuspendKind, NATIVE_FRAME_HDR_BYTES};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_coro_and_wrapper(
@@ -78,7 +77,7 @@ pub(crate) fn emit_coro_and_wrapper(
         trap_sources,
         trap_msgs,
     );
-    em.in_coro = true;
+    em.coro_mode = Some(crate::emit::CoroMode::Wasm);
     em.fault_inject = fault_inject;
     em.record_files = record_files;
 

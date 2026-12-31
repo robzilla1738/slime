@@ -35,6 +35,11 @@ impl<'a> FnEmitter<'a> {
     }
 
     pub(crate) fn emit_coro_trap(&mut self, code: TrapCode) {
+        if self.coro_mode == Some(CoroMode::Native) {
+            let _ = writeln!(self.out, "  store i32 {}, ptr %worker_failed, align 4", code as u32);
+            let _ = writeln!(self.out, "  ret i32 0");
+            return;
+        }
         let tc = self.next_tmp();
         let _ = writeln!(self.out, "  {tc} = getelementptr i8, ptr %__slime_task, i32 {}", wasm_sched::TASK_OFF_TRAP_CODE);
         let _ = writeln!(self.out, "  store i32 {}, ptr {tc}, align 4", code as u32);
@@ -57,7 +62,7 @@ impl<'a> FnEmitter<'a> {
             self.worker_failure(code);
             return;
         }
-        if self.in_coro {
+        if self.coro_mode.is_some() {
             self.emit_coro_trap(code);
             return;
         }
@@ -79,7 +84,7 @@ impl<'a> FnEmitter<'a> {
             self.worker_failure(code);
             return;
         }
-        if self.in_coro {
+        if self.coro_mode.is_some() {
             self.emit_coro_trap(code);
             return;
         }
