@@ -8,15 +8,17 @@ type_projection_version = 1
 [[package]]
 name = "json"
 version = "0.3.0"
-source = "sha256:861750c4826666d0bf47423c379d4151b9597b553b5581f176111a03b9945687"
-sha256 = "861750c4826666d0bf47423c379d4151b9597b553b5581f176111a03b9945687"
+source = "sha256:44e8cea9d73e0647711ff15637e91d6a6c85294bbcd71518cf4d943a9319770c"
+sha256 = "44e8cea9d73e0647711ff15637e91d6a6c85294bbcd71518cf4d943a9319770c"
 dependencies = []
 origin = "path"
 
 [[package]]
 name = "scan"
 version = "0.1.0"
-source = "sha256:9449d369a9e3891df4e11316e579eefed996b6357b33797c45e9a4a7df71d6b6"
-sha256 = "9449d369a9e3891df4e11316e579eefed996b6357b33797c45e9a4a7df71d6b6"
+source = "sha256:37c1d61ae2a1b0fa9e4a0748705476d54f8dd831e94eed5c4023805e45ad6d8b"
+sha256 = "37c1d61ae2a1b0fa9e4a0748705476d54f8dd831e94eed5c4023805e45ad6d8b"
 dependencies = ["json"]
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"

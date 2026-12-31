@@ -8,23 +8,29 @@ type_projection_version = 1
 [[package]]
 name = "hal_core"
 version = "0.1.0"
-source = "sha256:e91abf6e7403e69c64422b81f254391c5df350d11566173a93498022e673c102"
-sha256 = "e91abf6e7403e69c64422b81f254391c5df350d11566173a93498022e673c102"
+source = "sha256:3a75add49adbbc5ea5c671314d36f290fb8f17a5452e7c1b58a4338baed9335d"
+sha256 = "3a75add49adbbc5ea5c671314d36f290fb8f17a5452e7c1b58a4338baed9335d"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
 
 [[package]]
 name = "hal_drivers"
 version = "0.1.0"
-source = "sha256:d185c72db11ecde0e261fb1bcf916bc907285d8859110f5dd9e54e90c52e3cbf"
-sha256 = "d185c72db11ecde0e261fb1bcf916bc907285d8859110f5dd9e54e90c52e3cbf"
+source = "sha256:26b4453bd81fca946b52a7d3609831b5b08d49a7c3a6e71660fbe6f7d243b81f"
+sha256 = "26b4453bd81fca946b52a7d3609831b5b08d49a7c3a6e71660fbe6f7d243b81f"
 dependencies = ["hal_core"]
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
 
 [[package]]
 name = "hal_sim"
 version = "0.1.0"
-source = "sha256:37fa68216ca26df64785bd354505eed512eef2e41c6beb55e362c2deb955def2"
-sha256 = "37fa68216ca26df64785bd354505eed512eef2e41c6beb55e362c2deb955def2"
+source = "sha256:a53b07c69ce270dc91a4aa64562959a62bd595e66058cee370bb44a3589bab7d"
+sha256 = "a53b07c69ce270dc91a4aa64562959a62bd595e66058cee370bb44a3589bab7d"
 dependencies = ["hal_core", "hal_drivers"]
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
