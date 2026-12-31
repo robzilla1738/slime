@@ -341,8 +341,11 @@ impl VmImageCache {
             if step.is_none() && function.is_step {
                 step = Some(function.id);
             }
-            for stmt in function.blocks.iter().flat_map(|b| &b.stmts) {
-                if let Statement::Assign { rvalue: Rvalue::StaticBytes(bytes), .. } = stmt {
+            for block in &function.blocks {
+                for stmt in &block.stmts {
+                    let Statement::Assign { rvalue: Rvalue::StaticBytes(bytes), .. } = stmt else {
+                        continue;
+                    };
                     if !pool.contains(bytes.as_slice()) {
                         pool.insert(Arc::from(bytes.as_slice()));
                     }
