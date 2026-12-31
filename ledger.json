@@ -738,16 +738,6 @@
     "packages/slime_lints"
    ]
   },
-  "Z02": {
-   "agent": "helium-z02",
-   "branch": "v0.1.0/work/Z02-move-over-from-blood-c-go-and-typescript",
-   "commit": "afbc235ace8e2dca199f4ce7b8d7df718d6e65f9",
-   "evidence": "docs/v0.1.0/evidence/orders/Z02/README.md",
-   "returned": "PR #501 (afbc235a) failed blind adversarial test: (1) c/emit.rs:196 records M_C_UNION only at module scope and lowers union Bits to @copy pub struct Bits, falsely marking functions that declare/use union Bits (e.g. sneaky_union) as clean=true with diag_codes=[] (inflating C clean_prod_pct); (2) c/parse.rs fails on valid C11 function-local anonymous union { int i; float f; } u; (expected identifier, got Sym(\"{\")).",
-   "since": "2026-12-31T19:57:46Z",
-   "submitted": "2026-12-31T20:20:34Z",
-   "until": "2027-01-01T08:24:24Z"
-  },
   "Z03": {
    "agent": "helium-z03",
    "branch": "v0.1.0/work/Z03-write-slime-in-slime",
@@ -1262,6 +1252,15 @@
     "packages/game_sdk",
     "packages/geom_3d"
    ]
+  },
+  "Z02": {
+   "agent": "helium-z02",
+   "branch": "v0.1.0/work/Z02-move-over-from-blood-c-go-and-typescript",
+   "commit": "d155717ad4cd54cf363f1ef099c6c599021c1d38",
+   "evidence": "docs/v0.1.0/evidence/orders/Z02/README.md",
+   "returned": "PR #501 (afbc235a) failed blind adversarial test: (1) c/emit.rs:196 records M_C_UNION only at module scope and lowers union Bits to @copy pub struct Bits, falsely marking functions that declare/use union Bits (e.g. sneaky_union) as clean=true with diag_codes=[] (inflating C clean_prod_pct); (2) c/parse.rs fails on valid C11 function-local anonymous union { int i; float f; } u; (expected identifier, got Sym(\"{\")).",
+   "since": "2026-12-31T19:57:46Z",
+   "submitted": "2026-12-31T20:28:49Z"
   }
  }
 }
