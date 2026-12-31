@@ -2366,11 +2366,12 @@ pub struct StoreNodeView {
     pub applied_log: Vec<LogEntry>,
 }
 
-/// Shared observer wrapper letting `StoreOracle` read honest per-node flags without modifying `World`.
+/// Each service callback publishes its complete post-event state. The oracle
+/// retains cluster-wide history, so unchanged peers need not be resubmitted.
 #[derive(Clone)]
 struct ObservedStoreNode {
     inner: ReplicatedStoreNode,
-    obs: std::rc::Rc<std::cell::RefCell<Vec<StoreNodeView>>>,
+    transitions: std::rc::Rc<std::cell::RefCell<Vec<StoreNodeView>>>,
 }
 
 impl SimService for ObservedStoreNode {
@@ -2409,23 +2410,19 @@ impl SimService for ObservedStoreNode {
 
 impl ObservedStoreNode {
     fn sync_view(&mut self, restarted: bool) {
-        let mut views = self.obs.borrow_mut();
-        if let Some(slot) = views.get_mut(self.inner.node_id as usize) {
-            slot.term = self.inner.term;
-            slot.base_index = self.inner.base_index;
-            slot.commit_index = self.inner.commit_index;
-            slot.last_index = self.inner.last_index();
-            slot.recovery_blocked = self.inner.recovery_blocked;
-            slot.needs_snapshot_repair = self.inner.needs_snapshot_repair;
-            if restarted {
-                slot.just_restarted = true;
-            }
-            slot.last_vote_cast = self.inner.last_vote_cast;
-            slot.last_elected_leader_term = self.inner.last_elected_leader_term;
-            if !self.inner.applied_log.is_empty() {
-                slot.applied_log.append(&mut self.inner.applied_log);
-            }
-        }
+        self.transitions.borrow_mut().push(StoreNodeView {
+            node_id: self.inner.node_id,
+            term: self.inner.term,
+            base_index: self.inner.base_index,
+            commit_index: self.inner.commit_index,
+            last_index: self.inner.last_index(),
+            recovery_blocked: self.inner.recovery_blocked,
+            needs_snapshot_repair: self.inner.needs_snapshot_repair,
+            just_restarted: restarted,
+            last_vote_cast: self.inner.last_vote_cast,
+            last_elected_leader_term: self.inner.last_elected_leader_term,
+            applied_log: std::mem::take(&mut self.inner.applied_log),
+        });
     }
 }
 
@@ -2487,29 +2484,12 @@ pub fn run_store_world(cfg: &StoreConfig) -> Result<StoreRunOutcome, WorldError>
     wcfg.scripted_faults = cfg.scripted_faults.clone();
     wcfg.use_only_script = cfg.use_only_script;
 
-    let obs = std::rc::Rc::new(std::cell::RefCell::new(
-        (0..cfg.node_count as NodeId)
-            .map(|id| StoreNodeView {
-                node_id: id,
-                term: 0,
-                base_index: 0,
-                commit_index: 0,
-                last_index: 0,
-                recovery_blocked: false,
-                needs_snapshot_repair: false,
-                just_restarted: false,
-                last_vote_cast: None,
-                last_elected_leader_term: None,
-                applied_log: Vec::new(),
-            })
-            .collect::<Vec<_>>(),
-    ));
-
+    let transitions = std::rc::Rc::new(std::cell::RefCell::new(Vec::with_capacity(1)));
     let services: Vec<Box<dyn SimService>> = (0..cfg.node_count as NodeId)
         .map(|id| {
             Box::new(ObservedStoreNode {
                 inner: ReplicatedStoreNode::new(id, cfg.node_count, cfg.bug, cfg.snapshot_every),
-                obs: std::rc::Rc::clone(&obs),
+                transitions: std::rc::Rc::clone(&transitions),
             }) as Box<dyn SimService>
         })
         .collect();
@@ -2592,7 +2572,6 @@ pub fn run_store_world(cfg: &StoreConfig) -> Result<StoreRunOutcome, WorldError>
     let oracle_ack = std::rc::Rc::clone(&oracle);
     let hint_ack = std::rc::Rc::clone(&leader_hint);
     let oracle_chk = std::rc::Rc::clone(&oracle);
-    let obs_chk = std::rc::Rc::clone(&obs);
     let mut on_ack = |node: NodeId, req_id: u64, resp: &[u8], w: &World<'_>| {
         if let Some(ClientResp::NotLeader { hint: Some(h), .. }) = ClientResp::decode(resp) {
             hint_ack.set(h);
@@ -2600,8 +2579,11 @@ pub fn run_store_world(cfg: &StoreConfig) -> Result<StoreRunOutcome, WorldError>
         oracle_ack.borrow_mut().on_ack(node, req_id, resp, w);
     };
     let mut check = |w: &World<'_>| -> Option<(String, String)> {
-        let mut views = obs_chk.borrow_mut();
-        oracle_chk.borrow_mut().check_world(w, &mut views)
+        // Even events with no node transition can raise an acknowledgement violation.
+        let mut views = transitions.borrow_mut();
+        let failure = oracle_chk.borrow_mut().check_world(w, &mut views);
+        views.clear();
+        failure
     };
 
     let failure = world.run_with_hooks(&mut on_client_tick, &mut on_ack, &mut check);
