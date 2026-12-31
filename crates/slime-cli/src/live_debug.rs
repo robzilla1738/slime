@@ -210,12 +210,17 @@ pub(crate) fn cmd_dap_live(args: &LiveDapArgs) -> Result<i32, String> {
         external_visibility,
         eval_step_limit: 50_000,
     };
+    let swap_source_name = sources
+        .files()
+        .next()
+        .map(|f| f.name().to_owned())
+        .unwrap_or_else(|| args.file.clone());
     let mut session = LiveDapSession::new(mir, sources, cfg)?;
     let file_for_swap = args.file.clone();
     session = session.with_hot_swap_compiler(Box::new(move |new_source: &str| {
         let next_mir = compile_verified_mir(&file_for_swap, new_source)?;
         let mut sm = SourceMap::new();
-        sm.add_file(&file_for_swap, new_source.to_owned());
+        sm.add_file(&swap_source_name, new_source.to_owned());
         slime_hir::register_std_sources(&mut sm);
         Ok((next_mir, sm))
     }));
