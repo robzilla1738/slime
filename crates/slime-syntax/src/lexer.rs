@@ -166,13 +166,12 @@ impl<'a> Lexer<'a> {
                     text,
                 });
             } else if ch.is_whitespace() {
-                while let Some(ws) = self.peek() {
-                    if ws == '\n' || ws == '\r' || !ws.is_whitespace() {
-                        break;
-                    }
-                    let _ = self.bump();
-                }
-                let text = self.source.get(start..self.pos).unwrap_or("").to_owned();
+                let rest = self.rest();
+                let len = rest
+                    .find(|c: char| c == '\n' || c == '\r' || !c.is_whitespace())
+                    .unwrap_or(rest.len());
+                self.pos += len;
+                let text = rest[..len].to_owned();
                 trivia.push(Trivia {
                     kind: TriviaKind::Whitespace,
                     span: self.span_from(start),
@@ -186,13 +185,10 @@ impl<'a> Lexer<'a> {
                     Some('!') => TriviaKind::InnerDocComment,
                     _ => TriviaKind::LineComment,
                 };
-                while let Some(c) = self.peek() {
-                    if c == '\n' || c == '\r' {
-                        break;
-                    }
-                    let _ = self.bump();
-                }
-                let text = self.source.get(start..self.pos).unwrap_or("").to_owned();
+                let rest = self.rest();
+                let len = rest.find(['\n', '\r']).unwrap_or(rest.len());
+                self.pos += len;
+                let text = rest[..len].to_owned();
                 trivia.push(Trivia {
                     kind,
                     span: self.span_from(start),
@@ -253,7 +249,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if is_ident_start(ch) {
-            return self.scan_ident_or_keyword(start);
+            return self.scan_ident_or_keyword();
         }
         if ch.is_ascii_digit() {
             return self.scan_number(start);
@@ -425,16 +421,13 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn scan_ident_or_keyword(&mut self, start: usize) -> TokenKind {
-        let _ = self.bump();
-        while let Some(ch) = self.peek() {
-            if is_ident_continue(ch) {
-                let _ = self.bump();
-            } else {
-                break;
-            }
-        }
-        let word = self.source.get(start..self.pos).unwrap_or("");
+    fn scan_ident_or_keyword(&mut self) -> TokenKind {
+        // Identifiers are ASCII. The first non-ASCII byte always begins
+        // a new scalar, so the next token still starts on a UTF-8 boundary.
+        let rest = self.rest();
+        let len = rest.bytes().position(|b| !is_ident_continue(char::from(b))).unwrap_or(rest.len());
+        self.pos += len;
+        let word = &rest[..len];
         if word == "_" {
             TokenKind::Underscore
         } else if let Some(kw) = TokenKind::keyword(word) {
