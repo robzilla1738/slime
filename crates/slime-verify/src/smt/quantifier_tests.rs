@@ -77,3 +77,13 @@ fn negated_implication_exposes_all_guards_without_losing_counterexamples() {
         }
     }
 }
+
+#[test]
+fn unsupported_implication_guard_requires_the_original_bitvector_query() {
+    let script = "(set-logic QF_AUFBV)
+(declare-const divisor (_ BitVec 32))
+(assert (not (=> (and true (= (bvudiv (_ bv1 32) divisor) (_ bv1 32))) false)))
+(check-sat)";
+    assert!(qf_aufbv_to_auflia(script).is_none());
+    assert!(matches!(status(script), Z3RawStatus::Sat));
+}
