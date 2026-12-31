@@ -631,7 +631,19 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {},
+ "active": {
+  "Y03": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
+   "since": "2026-12-31T19:50:35Z",
+   "until": "2027-01-01T07:50:35Z",
+   "writes": [
+    "apps/ledger_ui",
+    "bench/ui_kit",
+    "packages/ui_kit"
+   ]
+  }
+ },
  "held": {},
  "provisional": {
   "B05": {
