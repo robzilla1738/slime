@@ -1,0 +1,7 @@
+test "t09_cac_09" {
+    assert cache_hit_9(9u32, 9u32, 2u32, 2u32, 100u64, 549u64)
+    assert !cache_hit_9(9u32, 9u32, 2u32, 2u32, 100u64, 550u64)
+    assert !cache_hit_9(9u32, 9u32, 1u32, 2u32, 100u64, 101u64)
+    assert !cache_hit_9(9u32, 10u32, 2u32, 2u32, 100u64, 101u64)
+    assert !cache_hit_9(9u32, 9u32, 2u32, 2u32, 200u64, 150u64)
+}

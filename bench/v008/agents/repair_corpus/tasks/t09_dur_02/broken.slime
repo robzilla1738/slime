@@ -1,0 +1,8 @@
+@copy
+pub struct WalState { pub durable_seq: u64, pub pending: u64 }
+@no_alloc
+pub fn wal_commit(mut w: WalState, batch: u64) -> bool {
+    w.durable_seq = w.durable_seq + batch
+    w.pending = 0u64
+    true
+}

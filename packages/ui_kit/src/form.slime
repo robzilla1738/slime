@@ -1,0 +1,223 @@
+//! Pure-Slime form validation with Arabic-Indic & Persian digit normalization.
+//! Error codes: 0=OK, 1=REQUIRED, 2=TOO_SHORT, 3=TOO_LONG, 4=NOT_INT,
+//! 5=BELOW_MIN, 6=ABOVE_MAX, 7=BAD_EMAIL, 8=BAD_SLUG, 9=BAD_HEX_COLOR,
+//! 10=MISMATCH, 11=BAD_URL, 12=BAD_DIGITS.
+
+const OK: u32 = 0u32
+const ERR_REQUIRED: u32 = 1u32
+const ERR_TOO_SHORT: u32 = 2u32
+const ERR_TOO_LONG: u32 = 3u32
+const ERR_NOT_INT: u32 = 4u32
+const ERR_BELOW_MIN: u32 = 5u32
+const ERR_ABOVE_MAX: u32 = 6u32
+const ERR_BAD_EMAIL: u32 = 7u32
+const ERR_BAD_SLUG: u32 = 8u32
+const ERR_BAD_HEX: u32 = 9u32
+const ERR_MISMATCH: u32 = 10u32
+const ERR_BAD_URL: u32 = 11u32
+
+fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn trim_bounds(s: [u8]) -> (usize, usize) {
+    let mut lo = 0usize
+    let mut hi = s.len()
+    while lo < hi && is_space(s[lo]) { lo = lo + 1usize }
+    while hi > lo && is_space(s[hi - 1usize]) { hi = hi - 1usize }
+    (lo, hi)
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_ascii_lower_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || is_ascii_digit(b)
+}
+
+fn is_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn to_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+// Decode ASCII digit, Arabic-Indic U+0660..U+0669 (0xD9 0xA0..0xA9),
+// or Extended Arabic-Indic/Persian U+06F0..U+06F9 (0xDB 0xB0..0xB9).
+fn read_digit(s: [u8], pos: usize, hi: usize) -> (i32, usize) {
+    let b = s[pos]
+    if is_ascii_digit(b) {
+        return ((b - 48u8).to_i32(), 1usize)
+    }
+    if b == 0xd9u8 && pos + 1usize < hi && s[pos + 1usize] >= 0xa0u8 && s[pos + 1usize] <= 0xa9u8 {
+        return ((s[pos + 1usize] - 0xa0u8).to_i32(), 2usize)
+    }
+    if b == 0xdbu8 && pos + 1usize < hi && s[pos + 1usize] >= 0xb0u8 && s[pos + 1usize] <= 0xb9u8 {
+        return ((s[pos + 1usize] - 0xb0u8).to_i32(), 2usize)
+    }
+    (-1i32, 0usize)
+}
+
+pub fn validate_int_impl(input: [u8], min_val: i32, max_val: i32, required: u32) -> u32 {
+    let (lo, hi) = trim_bounds(input)
+    if lo == hi {
+        return if required != 0u32 { ERR_REQUIRED } else { OK }
+    }
+    let mut pos = lo
+    let mut neg = false
+    if input[pos] == 45u8 {
+        neg = true
+        pos = pos + 1usize
+    } else if input[pos] == 43u8 {
+        pos = pos + 1usize
+    }
+    if pos == hi { return ERR_NOT_INT }
+    let mut acc: i64 = 0i64
+    let mut digits = 0u32
+    while pos < hi {
+        let (d, step) = read_digit(input, pos, hi)
+        if d < 0i32 || step == 0usize { return ERR_NOT_INT }
+        if acc > 214748364i64 {
+            return if neg { ERR_BELOW_MIN } else { ERR_ABOVE_MAX }
+        }
+        acc = acc * 10i64 + d.to_i64()
+        pos = pos + step
+        digits = digits + 1u32
+    }
+    if digits == 0u32 { return ERR_NOT_INT }
+    let val = if neg { -acc } else { acc }
+    if val < min_val.to_i64() { return ERR_BELOW_MIN }
+    if val > max_val.to_i64() { return ERR_ABOVE_MAX }
+    OK
+}
+
+pub fn validate_length_impl(input: [u8], min_chars: u32, max_chars: u32) -> u32 {
+    let (lo, hi) = trim_bounds(input)
+    let mut chars = 0u32
+    let mut i = lo
+    while i < hi {
+        if (input[i] & 0xc0u8) != 0x80u8 { chars = chars + 1u32 }
+        i = i + 1usize
+    }
+    if chars < min_chars { return ERR_TOO_SHORT }
+    if max_chars > 0u32 && chars > max_chars { return ERR_TOO_LONG }
+    OK
+}
+
+pub fn validate_email_impl(input: [u8], required: u32) -> u32 {
+    let (lo, hi) = trim_bounds(input)
+    if lo == hi {
+        return if required != 0u32 { ERR_REQUIRED } else { OK }
+    }
+    let mut at = hi
+    let mut i = lo
+    let mut prev = 0u8
+    while i < hi {
+        let b = input[i]
+        if b <= 32u8 || b == 127u8 { return ERR_BAD_EMAIL }
+        if b == 64u8 {
+            if at != hi { return ERR_BAD_EMAIL }
+            at = i
+        }
+        if b == 46u8 && prev == 46u8 { return ERR_BAD_EMAIL }
+        prev = b
+        i = i + 1usize
+    }
+    if at == lo || at == hi || at + 3usize >= hi { return ERR_BAD_EMAIL }
+    if input[lo] == 46u8 || input[at - 1usize] == 46u8 || input[at + 1usize] == 46u8 || input[hi - 1usize] == 46u8 {
+        return ERR_BAD_EMAIL
+    }
+    let mut dot_after = false
+    i = at + 1usize
+    while i < hi {
+        if input[i] == 46u8 { dot_after = true }
+        i = i + 1usize
+    }
+    if !dot_after { return ERR_BAD_EMAIL }
+    OK
+}
+
+pub fn validate_slug_impl(input: [u8], required: u32) -> u32 {
+    let (lo, hi) = trim_bounds(input)
+    if lo == hi {
+        return if required != 0u32 { ERR_REQUIRED } else { OK }
+    }
+    if input[lo] == 45u8 || input[hi - 1usize] == 45u8 { return ERR_BAD_SLUG }
+    let mut prev = 0u8
+    let mut i = lo
+    while i < hi {
+        let b = input[i]
+        if !is_ascii_lower_alnum(b) && b != 45u8 { return ERR_BAD_SLUG }
+        if b == 45u8 && prev == 45u8 { return ERR_BAD_SLUG }
+        prev = b
+        i = i + 1usize
+    }
+    OK
+}
+
+pub fn validate_hex_color_impl(input: [u8], required: u32) -> u32 {
+    let (lo, hi) = trim_bounds(input)
+    if lo == hi {
+        return if required != 0u32 { ERR_REQUIRED } else { OK }
+    }
+    let n = hi - lo
+    if input[lo] != 35u8 || (n != 4usize && n != 7usize) { return ERR_BAD_HEX }
+    let mut i = lo + 1usize
+    while i < hi {
+        if !is_hex(input[i]) { return ERR_BAD_HEX }
+        i = i + 1usize
+    }
+    OK
+}
+
+fn starts_with_ci(s: [u8], lo: usize, hi: usize, pat: [u8]) -> bool {
+    if hi - lo < pat.len() { return false }
+    let mut i = 0usize
+    while i < pat.len() {
+        if to_lower(s[lo + i]) != pat[i] { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+pub fn validate_url_impl(input: [u8], required: u32) -> u32 {
+    let (lo, hi) = trim_bounds(input)
+    if lo == hi {
+        return if required != 0u32 { ERR_REQUIRED } else { OK }
+    }
+    let mut i = lo
+    while i < hi {
+        if input[i] <= 32u8 || input[i] == 127u8 { return ERR_BAD_URL }
+        i = i + 1usize
+    }
+    if input[lo] == 47u8 {
+        if lo + 1usize < hi && (input[lo + 1usize] == 47u8 || input[lo + 1usize] == 92u8) {
+            return ERR_BAD_URL
+        }
+        return OK
+    }
+    let is_https = starts_with_ci(input, lo, hi, "https://".as_bytes())
+    let is_http = starts_with_ci(input, lo, hi, "http://".as_bytes())
+    if !is_https && !is_http { return ERR_BAD_URL }
+    let prefix_len = if is_https { 8usize } else { 7usize }
+    if lo + prefix_len >= hi { return ERR_BAD_URL }
+    let first = input[lo + prefix_len]
+    if !is_ascii_alpha(first) && !is_ascii_digit(first) { return ERR_BAD_URL }
+    OK
+}
+
+pub fn validate_match_impl(a: [u8], b: [u8]) -> u32 {
+    if a.len() != b.len() { return ERR_MISMATCH }
+    let mut i = 0usize
+    while i < a.len() {
+        if a[i] != b[i] { return ERR_MISMATCH }
+        i = i + 1usize
+    }
+    OK
+}

@@ -1,0 +1,5 @@
+@no_alloc
+pub fn dispatch_groups_10(n: u32, byte_cap: u32) -> u32 {
+    if n == 0u32 || n > byte_cap / 32u32 { return 0u32 }
+    (n - 1u32) / 16u32 + 1u32
+}

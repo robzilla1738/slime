@@ -1,0 +1,24 @@
+{
+  "external_status": "open: people (developers for the new user half of the study)",
+  "files": {
+    "SURVEY_TEMPLATE.md": "187a78ebcae6c5a8b3f5ea280efd9fce4ec46d1aba3618f273ba45bb3477fefe",
+    "blood_dev/TASK.md": "a7605aaee19717873465659cc385f99ce6506b5042150ce6ce1739f46e0faea0",
+    "blood_dev/broken.slime": "1f1f6e932c4345ed59131584fa361a3a8e5926393bdb58460c427149a0f0a282",
+    "blood_dev/fixed.slime": "a70f1a00c6716cb2e7167a9cfc02adf38531a0c83ec50af23fd005a3e791356b",
+    "blood_dev/verify.slime": "c7b63a8b1882832532779c3045e230fc210e52661f6b73fa743e9b6fc98ce31d",
+    "rust_dev/TASK.md": "1eb320d2daeda1d0e6344753d4b949110c14b81dc55fe65a009516ad2b9c9b3b",
+    "rust_dev/broken.slime": "20e98866b7b856048ebf4eba4b1ae3b09043e9454cfaff3355dba8c3bec9166a",
+    "rust_dev/fixed.slime": "117b176aa299ca05eb86f16550467cbddd0ba26c070d0ef50d739536536f899d",
+    "rust_dev/verify.slime": "fea5449389ee265ac8d3208abfd20efdd080db09a3dd33872bd5ac0ea5e02cdb",
+    "scripting_dev/TASK.md": "e10e2751b76742fe0bee31870c295e0982455bf87ce2b4681eca61b96776f2a8",
+    "scripting_dev/broken.slime": "5c7096d91378cb7f5c7665bd067e8e56fcfc1e10f89917dce0050470a9471f5a",
+    "scripting_dev/fixed.slime": "272f0e9b5859b600c3a45749eadb579f46a2bd25cf257ea221443b6c17b8c7c5",
+    "scripting_dev/verify.slime": "df359f40dd96378a656ee1e323044b21da1ceab66bbcb5a86fd7a0726b05b4f8"
+  },
+  "tracks": [
+    "rust_dev",
+    "blood_dev",
+    "scripting_dev"
+  ],
+  "version": 1
+}

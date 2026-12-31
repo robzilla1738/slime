@@ -1,0 +1,67 @@
+//! Deterministic fixed-step spring & cubic easing evaluators with reduced-motion snap.
+
+fn abs_f(v: f32) -> f32 { if v < 0.0f32 { -v } else { v } }
+
+fn clamp01(t: f32) -> f32 {
+    if t != t || t < 0.0f32 { return 0.0f32 }
+    if t > 1.0f32 { return 1.0f32 }
+    t
+}
+
+pub fn spring_step_impl(
+    pos: f32,
+    vel: f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    dt_us: u32,
+    reduced_motion: u32,
+    mut out: [f32],
+) -> u32 {
+    if out.len() < 3usize { return 0u32 }
+    if reduced_motion != 0u32 {
+        out[0] = target
+        out[1] = 0.0f32
+        out[2] = 1.0f32
+        return 1u32
+    }
+    let dt_clamped = if dt_us > 50000u32 { 50000u32 } else { dt_us }
+    let dt = dt_clamped.to_f32() / 1000000.0f32
+    let mut p = pos
+    let mut v = vel
+    let sub_steps = 4u32
+    let h = dt / sub_steps.to_f32()
+    let mut s = 0u32
+    while s < sub_steps {
+        let force = (target - p) * stiffness - v * damping
+        v = v + force * h
+        p = p + v * h
+        s = s + 1u32
+    }
+    let settled = abs_f(target - p) < 0.05f32 && abs_f(v) < 0.05f32
+    if settled {
+        out[0] = target
+        out[1] = 0.0f32
+        out[2] = 1.0f32
+    } else {
+        out[0] = p
+        out[1] = v
+        out[2] = 0.0f32
+    }
+    1u32
+}
+
+pub fn ease_out_cubic_impl(t: f32) -> f32 {
+    let x = 1.0f32 - clamp01(t)
+    1.0f32 - x * x * x
+}
+
+pub fn ease_in_out_cubic_impl(t: f32) -> f32 {
+    let x = clamp01(t)
+    if x < 0.5f32 {
+        4.0f32 * x * x * x
+    } else {
+        let k = -2.0f32 * x + 2.0f32
+        1.0f32 - (k * k * k) * 0.5f32
+    }
+}

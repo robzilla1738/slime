@@ -1,0 +1,6 @@
+@no_alloc
+pub fn compat_8(cand_maj: u32, cand_min: u32, cand_patch: u32, req_patch: u32) -> bool {
+    if cand_maj != 8u32 { return false }
+    if cand_min > 0u32 { return true }
+    cand_min == 0u32 && cand_patch >= req_patch
+}

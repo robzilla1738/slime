@@ -1,0 +1,73 @@
+//! Zero-allocation substring and fuzzy subsequence search over packed UTF-8 records.
+//! ASCII matching is case-insensitive; non-ASCII UTF-8 bytes match verbatim.
+
+fn lower_b(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn contains_ci(hay: [u8], lo: usize, hi: usize, needle: [u8]) -> bool {
+    let m = needle.len()
+    if m == 0usize { return true }
+    if hi < lo || hi - lo < m { return false }
+    let last = hi - m
+    let mut i = lo
+    while i <= last {
+        let mut ok = true
+        let mut j = 0usize
+        while j < m {
+            if lower_b(hay[i + j]) != lower_b(needle[j]) {
+                ok = false
+                break
+            }
+            j = j + 1usize
+        }
+        if ok { return true }
+        i = i + 1usize
+    }
+    false
+}
+
+fn fuzzy_ci(hay: [u8], lo: usize, hi: usize, needle: [u8]) -> bool {
+    let m = needle.len()
+    if m == 0usize { return true }
+    let mut j = 0usize
+    let mut i = lo
+    while i < hi && j < m {
+        if lower_b(hay[i]) == lower_b(needle[j]) {
+            j = j + 1usize
+        }
+        i = i + 1usize
+    }
+    j == m
+}
+
+pub fn search_packed_impl(
+    haystack: [u8],
+    offsets: [u32],
+    count: u32,
+    needle: [u8],
+    fuzzy: u32,
+    mut out_indices: [u32],
+) -> u32 {
+    if offsets.len() < count.to_usize() + 1usize { return 0u32 }
+    let max_out = out_indices.len()
+    let mut hits = 0usize
+    let mut i = 0u32
+    while i < count && hits < max_out {
+        let lo = offsets[i.to_usize()].to_usize()
+        let hi = offsets[i.to_usize() + 1usize].to_usize()
+        if lo <= hi && hi <= haystack.len() {
+            let matched = if fuzzy != 0u32 {
+                fuzzy_ci(haystack, lo, hi, needle)
+            } else {
+                contains_ci(haystack, lo, hi, needle)
+            }
+            if matched {
+                out_indices[hits] = i
+                hits = hits + 1usize
+            }
+        }
+        i = i + 1u32
+    }
+    hits.to_u32()
+}

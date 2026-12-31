@@ -7,6 +7,7 @@
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/editor.css">
 <script type="module" src="/app.mjs"></script>
+<script type="module" src="/inspector.mjs"></script>
 </head>
 <body>
 <svg class="icons" aria-hidden="true">
@@ -64,6 +65,10 @@
     <section id="problems" aria-label="Diagnostics">
       <div class="bar"><h2 id="diagnostics">Diagnostics</h2><span id="elapsed"></span></div>
       <div id="results" role="status"></div>
+    </section>
+    <section id="game-inspector" aria-label="Game frame, physics and resource inspector">
+      <div class="bar"><h2>Game Inspector</h2><span id="inspector-schema">slime.game_inspector.v1</span><input id="inspector-file" type="file" accept=".json,application/json" aria-label="Load game inspector snapshot JSON"></div>
+      <div id="inspector-body" role="status">Load a snapshot JSON from packages/game_sdk to inspect frame pacing, physics contacts, overlaps, assets, and replay checksums.</div>
     </section>
   </main>
 </div>
