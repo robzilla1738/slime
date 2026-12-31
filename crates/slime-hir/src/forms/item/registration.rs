@@ -351,14 +351,16 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         mod_name: &str,
         span: Span,
-        missing_diag: bool,
+        requested: Option<&BTreeSet<String>>,
         parsed_std: &mut std::collections::BTreeMap<String, Option<ParsedStd>>,
     ) -> bool {
         if let Some(entry) = parsed_std.get(mod_name) {
             return entry.is_some();
         }
-        let Some(parsed) = crate::std_imports::resolve_std_module(mod_name, span.file) else {
-            if missing_diag {
+        let implicit = BTreeSet::new();
+        let roots = requested.unwrap_or(&implicit);
+        let Some(parsed) = crate::std_imports::resolve_std_import(mod_name, roots, None) else {
+            if requested.is_some() {
                 self.diagnostics.push(
                     Diagnostic::error(format!(
                         "cannot find standard library module `std.{mod_name}`"
@@ -388,6 +390,20 @@ impl<'a> LowerCtx<'a> {
             std::collections::BTreeMap::new();
         let mut pending_bindings: Vec<PendingStdBinding> = Vec::new();
 
+        // Repeated imports and aliases must see the union of requested roots
+        // before parsing any of the library bodies.
+        let mut roots: std::collections::BTreeMap<String, BTreeSet<String>> = std::collections::BTreeMap::new();
+        for (target, _) in &pending {
+            match target {
+                crate::std_imports::StdUseTarget::Glob { module } => {
+                    roots.entry(module.clone()).or_default().insert("*".to_owned());
+                }
+                crate::std_imports::StdUseTarget::Items { module, entries } => {
+                    roots.entry(module.clone()).or_default().extend(entries.iter().map(|(name, _)| name.clone()));
+                }
+            }
+        }
+
         // Phase 1: parse explicit `use std.<m>...` once and validate against
         // unpruned public exports so missing/private diagnostics remain exact.
         for (target, span) in pending {
@@ -395,7 +411,7 @@ impl<'a> LowerCtx<'a> {
                 crate::std_imports::StdUseTarget::Glob { module }
                 | crate::std_imports::StdUseTarget::Items { module, .. } => module.clone(),
             };
-            if !self.parse_std_cached(&mod_name, span, true, &mut parsed_std) {
+            if !self.parse_std_cached(&mod_name, span, roots.get(&mod_name), &mut parsed_std) {
                 continue;
             }
             let Some(Some(entry)) = parsed_std.get(&mod_name) else {
@@ -469,7 +485,7 @@ impl<'a> LowerCtx<'a> {
                     {
                         continue;
                     }
-                    if self.parse_std_cached(mod_name, implicit_span, false, &mut parsed_std)
+                    if self.parse_std_cached(mod_name, implicit_span, None, &mut parsed_std)
                         && !requests.contains_key(mod_name)
                     {
                         requests.insert(mod_name.to_owned(), StdRequest::default());
