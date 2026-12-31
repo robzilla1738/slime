@@ -37,7 +37,7 @@ def tokens(text):
 
 
 def functions(stream):
-    """Find named declarations and balance nested bodies, including needs sets."""
+    """Find named declarations and balance bodies after capability and error sets."""
     for start, (word, line) in enumerate(stream):
         if word != "fn" or start + 1 == len(stream):
             continue
@@ -52,7 +52,7 @@ def functions(stream):
                 break
             if token == "{":
                 if depth == 0:
-                    effects = stream[index - 1][0] in ("needs", "uses")
+                    effects = stream[index - 1][0] in ("needs", "uses", "fails")
                 depth += 1
             elif token == "}" and depth:
                 depth -= 1

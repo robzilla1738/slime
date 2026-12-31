@@ -84,6 +84,8 @@ For C, use the generated prototypes and separate pointer/length fields. For Go, 
 
 ### Reproduce and reverse the switch
 
+The lock verifies the executable digest and version banner on macOS arm64. On hosts without a recorded executable digest, the tool checks the exact version banner and reports `binary_hash_verified: false`. Verify the official archive separately before using such a host. A version banner alone cannot establish artifact identity.
+
 Use the [pinned build and replay commands](../v0.1.0/evidence/orders/P06/README.md). The comparison builds one paired process per module and links the two real libraries there. It checks the generated layouts and Blood trap record before accepting results. W2, W3 and W4 compare the matched public workloads, including invalid CSV and overflow coordinates. The bounded service also has an independent price and cleanup oracle. Each run leaves the original inputs intact and puts its private database, native objects, headers and JSON results in a new output directory.
 
 Keep the old implementation callable behind the original host request boundary. Compare it with the new implementation only on isolated copies or read-only inputs. Select one writer for live effects. To reverse the migration, stop admission, drain the bounded queue, release outstanding requests, restore the previous library and resume from the last committed request. Never replay an already committed write. A resumable handler or a service without an established module ABI needs an explicit adapter and separate proof before switching.

@@ -37,6 +37,14 @@ The W2 and W3 native checks cover three storage implementations each. W4 checks 
 
 ## Manual decisions and remaining proof
 
+Independent review returned the inventory at `dfa39b5b`. The W1 source has a braced error set after a braced capability set. Changing the broken-pipe policy incorrectly reported eight unchanged functions. Reviewer control `c49c0b79` now counts seven, as required. The reviewer also checked all 4,225 combinations of the first invalid order and the cancellation index for full batches. Use the service build directory from a successful replay as `SERVICE`.
+
+```sh
+python3 -B -m unittest discover -s tools/blood/tests
+clang -std=c11 -Wall -Wextra -Werror -I "$SERVICE" tools/blood/tests/review_orders.c "$SERVICE/original.a" "$SERVICE/liborders.o" -lm -lpthread -ldl -o "$SERVICE/review-orders"
+"$SERVICE/review-orders"
+```
+
 Retain W2 stable order and W3 exact checksums through Slime tables. Map W4 spans and accumulator flags field by field. The host retains separate input and output buffers. Use the native boundary because both compilers emit validated headers for these pairs. The quote port consumes linear tickets, makes cancellation precede validation, maps typed failures to stable status values, and keeps clocks outside the pure kernel. The original package and Slime manifest use no third-party dependencies. Resumable handlers require explicit migration review. The inspector does not translate or certify source. No live service was switched.
 
 This is focused implementation evidence. Independent review and release-wide A01, A02, A03, A15, A16, A19, A21, A24, A25, A26 and A42 qualification remain separate. Other operating systems, all-engine matrices, hardware trials and public package translations are unverified.
