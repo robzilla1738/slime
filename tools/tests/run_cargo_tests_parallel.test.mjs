@@ -43,6 +43,36 @@ if [ "$1" = --version ]; then echo selected-toolchain; else echo '${JSON.stringi
   }
 });
 
+test("timed suites run alone with their failures still counted", () => {
+  if (process.platform === "win32") return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slime-timed-"));
+  try {
+    const items = ["r09_task_graphs", "ordinary", "w05_world_sim"].map((name) => {
+      const args = name === "ordinary" ? 3 : 1;
+      const executable = writeScript(dir, name, `#!/bin/sh
+set -eu
+test "$1" = --test-threads=${args}
+mkdir active
+sleep 0.1
+rmdir active
+echo "completed ${name}"
+exit ${name === "w05_world_sim" ? 101 : 0}
+`);
+      return { name, executable, cwd: dir };
+    });
+    const manifest = path.join(dir, "suites.json");
+    fs.writeFileSync(manifest, JSON.stringify(items));
+    const res = spawnSync(pythonBin, ["-B", runner, "--jobs", "3", "--test-threads", "3",
+      "--manifest-json", manifest], { encoding: "utf8" });
+    assert.equal(res.status, 1);
+    for (const { name } of items) assert.equal(res.stdout.split(`completed ${name}`).length, 2, res.stdout);
+    assert.match(res.stderr, /FAILED \(101, .*\): w05_world_sim/);
+    assert.match(res.stdout, /2\/3 binaries ok, 1 failed/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("parallel Cargo test runner partitions disjointly, preserves libtest output, and propagates failures", () => {
   if (process.platform === "win32") return;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slime-par-runner-"));
