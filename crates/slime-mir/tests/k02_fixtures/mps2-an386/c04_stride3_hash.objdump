@@ -1,0 +1,8 @@
+00000284 <step>:
+     284: 4048         	eors	r0, r1
+     286: f24e 6165    	movw	r1, #0xe665
+     28a: f640 720d    	movw	r2, #0xf0d
+     28e: f2cc 3184    	movt	r1, #0xc384
+     292: f6c0 72fa    	movt	r2, #0xffa
+     296: fb00 1002    	mla	r0, r0, r2, r1
+     29a: 4770         	bx	lr

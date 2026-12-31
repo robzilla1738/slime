@@ -1,0 +1,64 @@
+00000284 <step>:
+     284: f36f 301f    	bfc	r0, #12, #20
+     288: eb01 1101    	add.w	r1, r1, r1, lsl #4
+     28c: 4408         	add	r0, r1
+     28e: f100 0110    	add.w	r1, r0, #0x10
+     292: 2001         	movs	r0, #0x1
+     294: eb00 0251    	add.w	r2, r0, r1, lsr #1
+     298: fbb1 f3f2    	udiv	r3, r1, r2
+     29c: 441a         	add	r2, r3
+     29e: 0853         	lsrs	r3, r2, #0x1
+     2a0: 2b01         	cmp	r3, #0x1
+     2a2: f04f 0301    	mov.w	r3, #0x1
+     2a6: bf88         	it	hi
+     2a8: 0853         	lsrhi	r3, r2, #0x1
+     2aa: fbb1 f2f3    	udiv	r2, r1, r3
+     2ae: 441a         	add	r2, r3
+     2b0: 0853         	lsrs	r3, r2, #0x1
+     2b2: 2b01         	cmp	r3, #0x1
+     2b4: f04f 0301    	mov.w	r3, #0x1
+     2b8: bf88         	it	hi
+     2ba: 0853         	lsrhi	r3, r2, #0x1
+     2bc: fbb1 f2f3    	udiv	r2, r1, r3
+     2c0: 441a         	add	r2, r3
+     2c2: 0853         	lsrs	r3, r2, #0x1
+     2c4: 2b01         	cmp	r3, #0x1
+     2c6: f04f 0301    	mov.w	r3, #0x1
+     2ca: bf88         	it	hi
+     2cc: 0853         	lsrhi	r3, r2, #0x1
+     2ce: fbb1 f2f3    	udiv	r2, r1, r3
+     2d2: 441a         	add	r2, r3
+     2d4: 0853         	lsrs	r3, r2, #0x1
+     2d6: 2b01         	cmp	r3, #0x1
+     2d8: f04f 0301    	mov.w	r3, #0x1
+     2dc: bf88         	it	hi
+     2de: 0853         	lsrhi	r3, r2, #0x1
+     2e0: fbb1 f2f3    	udiv	r2, r1, r3
+     2e4: 441a         	add	r2, r3
+     2e6: 0853         	lsrs	r3, r2, #0x1
+     2e8: 2b01         	cmp	r3, #0x1
+     2ea: f04f 0301    	mov.w	r3, #0x1
+     2ee: bf88         	it	hi
+     2f0: 0853         	lsrhi	r3, r2, #0x1
+     2f2: fbb1 f2f3    	udiv	r2, r1, r3
+     2f6: 441a         	add	r2, r3
+     2f8: 0853         	lsrs	r3, r2, #0x1
+     2fa: 2b01         	cmp	r3, #0x1
+     2fc: f04f 0301    	mov.w	r3, #0x1
+     300: bf88         	it	hi
+     302: 0853         	lsrhi	r3, r2, #0x1
+     304: fbb1 f2f3    	udiv	r2, r1, r3
+     308: 441a         	add	r2, r3
+     30a: 0853         	lsrs	r3, r2, #0x1
+     30c: 2b01         	cmp	r3, #0x1
+     30e: f04f 0301    	mov.w	r3, #0x1
+     312: bf88         	it	hi
+     314: 0853         	lsrhi	r3, r2, #0x1
+     316: fbb1 f1f3    	udiv	r1, r1, r3
+     31a: 4419         	add	r1, r3
+     31c: 084a         	lsrs	r2, r1, #0x1
+     31e: 2a01         	cmp	r2, #0x1
+     320: bf88         	it	hi
+     322: 0848         	lsrhi	r0, r1, #0x1
+     324: 4770         	bx	lr
+     326: d4d4         	bmi	0x2d2 <step+0x4e>       @ imm = #-0x58

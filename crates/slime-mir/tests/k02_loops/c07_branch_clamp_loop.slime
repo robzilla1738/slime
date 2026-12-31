@@ -1,0 +1,17 @@
+//! K02 control loop 07: 12-iteration saturating ramp with [16, 240] clamp.
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    let mut v = state & 0xffu32
+    let delta = sample & 0x1fu32
+    let mut i = 0u32
+    while i < 12u32 {
+        v = v.wrapping_add(delta)
+        if v > 240u32 {
+            v = 240u32
+        } else if v < 16u32 {
+            v = 16u32
+        }
+        i = i.wrapping_add(1u32)
+    }
+    v
+}

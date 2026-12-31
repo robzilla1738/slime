@@ -1,0 +1,152 @@
+2040039a <step>:
+2040039a: 0ff57613     	zext.b	a2, a0
+2040039e: 0ff5f693     	zext.b	a3, a1
+204003a2: 9636         	add	a2, a2, a3
+204003a4: 0ff63693     	sltiu	a3, a2, 0xff
+204003a8: 16fd         	addi	a3, a3, -0x1
+204003aa: 0542         	slli	a0, a0, 0x10
+204003ac: f016f693     	andi	a3, a3, -0xff
+204003b0: 8161         	srli	a0, a0, 0x18
+204003b2: 9636         	add	a2, a2, a3
+204003b4: 00d58693     	addi	a3, a1, 0xd
+204003b8: 9532         	add	a0, a0, a2
+204003ba: 0ff6f693     	zext.b	a3, a3
+204003be: 0ff53713     	sltiu	a4, a0, 0xff
+204003c2: 9636         	add	a2, a2, a3
+204003c4: 177d         	addi	a4, a4, -0x1
+204003c6: 0ff63693     	sltiu	a3, a2, 0xff
+204003ca: f0177713     	andi	a4, a4, -0xff
+204003ce: 16fd         	addi	a3, a3, -0x1
+204003d0: 953a         	add	a0, a0, a4
+204003d2: 01a58713     	addi	a4, a1, 0x1a
+204003d6: f016f693     	andi	a3, a3, -0xff
+204003da: 9636         	add	a2, a2, a3
+204003dc: 0ff77693     	zext.b	a3, a4
+204003e0: 9532         	add	a0, a0, a2
+204003e2: 9636         	add	a2, a2, a3
+204003e4: 0ff53693     	sltiu	a3, a0, 0xff
+204003e8: 0ff63713     	sltiu	a4, a2, 0xff
+204003ec: 16fd         	addi	a3, a3, -0x1
+204003ee: 177d         	addi	a4, a4, -0x1
+204003f0: f016f693     	andi	a3, a3, -0xff
+204003f4: f0177713     	andi	a4, a4, -0xff
+204003f8: 9536         	add	a0, a0, a3
+204003fa: 02758693     	addi	a3, a1, 0x27
+204003fe: 963a         	add	a2, a2, a4
+20400400: 0ff6f693     	zext.b	a3, a3
+20400404: 9532         	add	a0, a0, a2
+20400406: 9636         	add	a2, a2, a3
+20400408: 0ff53693     	sltiu	a3, a0, 0xff
+2040040c: 0ff63713     	sltiu	a4, a2, 0xff
+20400410: 16fd         	addi	a3, a3, -0x1
+20400412: 177d         	addi	a4, a4, -0x1
+20400414: f016f693     	andi	a3, a3, -0xff
+20400418: f0177713     	andi	a4, a4, -0xff
+2040041c: 9536         	add	a0, a0, a3
+2040041e: 963a         	add	a2, a2, a4
+20400420: 9532         	add	a0, a0, a2
+20400422: 03458693     	addi	a3, a1, 0x34
+20400426: 0ff53713     	sltiu	a4, a0, 0xff
+2040042a: 0ff6f693     	zext.b	a3, a3
+2040042e: 177d         	addi	a4, a4, -0x1
+20400430: 9636         	add	a2, a2, a3
+20400432: f0177693     	andi	a3, a4, -0xff
+20400436: 0ff63713     	sltiu	a4, a2, 0xff
+2040043a: 9536         	add	a0, a0, a3
+2040043c: 177d         	addi	a4, a4, -0x1
+2040043e: f0177693     	andi	a3, a4, -0xff
+20400442: 04158713     	addi	a4, a1, 0x41
+20400446: 9636         	add	a2, a2, a3
+20400448: 0ff77693     	zext.b	a3, a4
+2040044c: 9532         	add	a0, a0, a2
+2040044e: 9636         	add	a2, a2, a3
+20400450: 0ff53693     	sltiu	a3, a0, 0xff
+20400454: 0ff63713     	sltiu	a4, a2, 0xff
+20400458: 16fd         	addi	a3, a3, -0x1
+2040045a: 177d         	addi	a4, a4, -0x1
+2040045c: f016f693     	andi	a3, a3, -0xff
+20400460: f0177713     	andi	a4, a4, -0xff
+20400464: 9536         	add	a0, a0, a3
+20400466: 963a         	add	a2, a2, a4
+20400468: 9532         	add	a0, a0, a2
+2040046a: 04e58693     	addi	a3, a1, 0x4e
+2040046e: 0ff53713     	sltiu	a4, a0, 0xff
+20400472: 0ff6f693     	zext.b	a3, a3
+20400476: 177d         	addi	a4, a4, -0x1
+20400478: 9636         	add	a2, a2, a3
+2040047a: f0177693     	andi	a3, a4, -0xff
+2040047e: 0ff63713     	sltiu	a4, a2, 0xff
+20400482: 9536         	add	a0, a0, a3
+20400484: 177d         	addi	a4, a4, -0x1
+20400486: f0177693     	andi	a3, a4, -0xff
+2040048a: 05b58713     	addi	a4, a1, 0x5b
+2040048e: 9636         	add	a2, a2, a3
+20400490: 0ff77693     	zext.b	a3, a4
+20400494: 9532         	add	a0, a0, a2
+20400496: 9636         	add	a2, a2, a3
+20400498: 0ff53693     	sltiu	a3, a0, 0xff
+2040049c: 0ff63713     	sltiu	a4, a2, 0xff
+204004a0: 16fd         	addi	a3, a3, -0x1
+204004a2: 177d         	addi	a4, a4, -0x1
+204004a4: f016f693     	andi	a3, a3, -0xff
+204004a8: f0177713     	andi	a4, a4, -0xff
+204004ac: 9536         	add	a0, a0, a3
+204004ae: 963a         	add	a2, a2, a4
+204004b0: 9532         	add	a0, a0, a2
+204004b2: 06858693     	addi	a3, a1, 0x68
+204004b6: 0ff53713     	sltiu	a4, a0, 0xff
+204004ba: 0ff6f693     	zext.b	a3, a3
+204004be: 177d         	addi	a4, a4, -0x1
+204004c0: 9636         	add	a2, a2, a3
+204004c2: f0177693     	andi	a3, a4, -0xff
+204004c6: 0ff63713     	sltiu	a4, a2, 0xff
+204004ca: 9536         	add	a0, a0, a3
+204004cc: 177d         	addi	a4, a4, -0x1
+204004ce: f0177693     	andi	a3, a4, -0xff
+204004d2: 07558713     	addi	a4, a1, 0x75
+204004d6: 9636         	add	a2, a2, a3
+204004d8: 0ff77693     	zext.b	a3, a4
+204004dc: 9532         	add	a0, a0, a2
+204004de: 9636         	add	a2, a2, a3
+204004e0: 0ff53693     	sltiu	a3, a0, 0xff
+204004e4: 0ff63713     	sltiu	a4, a2, 0xff
+204004e8: 16fd         	addi	a3, a3, -0x1
+204004ea: 177d         	addi	a4, a4, -0x1
+204004ec: f016f693     	andi	a3, a3, -0xff
+204004f0: f0177713     	andi	a4, a4, -0xff
+204004f4: 9536         	add	a0, a0, a3
+204004f6: 963a         	add	a2, a2, a4
+204004f8: 9532         	add	a0, a0, a2
+204004fa: 08258693     	addi	a3, a1, 0x82
+204004fe: 0ff53713     	sltiu	a4, a0, 0xff
+20400502: 0ff6f693     	zext.b	a3, a3
+20400506: 177d         	addi	a4, a4, -0x1
+20400508: 9636         	add	a2, a2, a3
+2040050a: f0177693     	andi	a3, a4, -0xff
+2040050e: 0ff63713     	sltiu	a4, a2, 0xff
+20400512: 9536         	add	a0, a0, a3
+20400514: 177d         	addi	a4, a4, -0x1
+20400516: f0177693     	andi	a3, a4, -0xff
+2040051a: 08f58593     	addi	a1, a1, 0x8f
+2040051e: 9636         	add	a2, a2, a3
+20400520: 0ff5f593     	zext.b	a1, a1
+20400524: 9532         	add	a0, a0, a2
+20400526: 95b2         	add	a1, a1, a2
+20400528: 0ff53613     	sltiu	a2, a0, 0xff
+2040052c: 0ff5b693     	sltiu	a3, a1, 0xff
+20400530: 167d         	addi	a2, a2, -0x1
+20400532: 16fd         	addi	a3, a3, -0x1
+20400534: f0167613     	andi	a2, a2, -0xff
+20400538: f016f693     	andi	a3, a3, -0xff
+2040053c: 9532         	add	a0, a0, a2
+2040053e: 95b6         	add	a1, a1, a3
+20400540: 952e         	add	a0, a0, a1
+20400542: 0ff53613     	sltiu	a2, a0, 0xff
+20400546: 76c1         	lui	a3, 0xffff0
+20400548: 167d         	addi	a2, a2, -0x1
+2040054a: 10068693     	addi	a3, a3, 0x100
+2040054e: 0522         	slli	a0, a0, 0x8
+20400550: 8e75         	and	a2, a2, a3
+20400552: 9532         	add	a0, a0, a2
+20400554: 8d4d         	or	a0, a0, a1
+20400556: 8082         	ret

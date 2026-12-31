@@ -1,0 +1,11 @@
+//! K02 control loop 04: stride-3 linear congruential hash loop (9 iterations).
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    let mut h = state ^ sample
+    let mut i = 0u32
+    while i < 27u32 {
+        h = h.wrapping_mul(1103515245u32).wrapping_add(12345u32 ^ i)
+        i = i.wrapping_add(3u32)
+    }
+    h
+}
