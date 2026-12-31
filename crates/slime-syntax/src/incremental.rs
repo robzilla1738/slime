@@ -262,8 +262,15 @@ fn reparse_module_inner(
     let parsed = parse_from_with_edition(module.span.file, &source[..end], start, module.edition);
     let mut fragment = parsed.module;
     let diags = parsed.diagnostics.into_vec();
-    if !diags.is_empty() && (!allow_recovery || !recovery_is_local(&parsed.tokens, &diags)) {
-        return None;
+    if !diags.is_empty() {
+        // Even with balanced delimiters, recovery can consume a closing
+        // brace in a different role. A diagnostic at the fragment's EOF
+        // then depends on the next token (or the true end of the file).
+        let hit_fence = end < source.len()
+            && diags.iter().any(|d| d.primary_span().is_some_and(|s| s.start as usize == end));
+        if !allow_recovery || hit_fence || !recovery_is_local(&parsed.tokens, &diags) {
+            return None;
+        }
     }
     let ends_cleanly = fragment
         .items
