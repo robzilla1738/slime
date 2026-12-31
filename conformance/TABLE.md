@@ -6,7 +6,7 @@ Do not edit by hand. Each cell names a runnable program under
 (`E<code>` compiler diagnostic or `TRAP_<n>` standardized runtime trap code).
 
 - Rows: 1090 (77 features, 1013 library operations)
-- Cells: 4360 (3984 works, 376 refused)
+- Cells: 4360 (3992 works, 368 refused)
 - Backends: vm, jit, native, wasm
 - Spec rules linked: 99
 - Recorded gaps: 5
@@ -12796,7 +12796,7 @@ Contract: `contracts/v007_ops.toml#builtins.Secret.new.static`.
 
 ### `library.builtin.Secret.expose_secret.method` — Secret<T>.expose_secret(self) -> T
 
-Explicitly unwraps a Secret<T> value.
+Unwraps a Secret<T> value. The result remains sensitive. Only declassify a constant-time verdict before branching or asserting.
 
 Spec: `04#4.1`.
 Contract: `contracts/v007_ops.toml#builtins.Secret.expose_secret.method`.
@@ -14763,10 +14763,10 @@ Contract: `contracts/v007_ops.toml#builtins.Array.sort_by_key.method`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:E0310` | `conformance/cases/library/builtin__Array.sort_by_key.method.slime` |
-| jit | `refused:E0310` | `conformance/cases/library/builtin__Array.sort_by_key.method.slime` |
-| native | `refused:E0310` | `conformance/cases/library/builtin__Array.sort_by_key.method.slime` |
-| wasm | `refused:E0310` | `conformance/cases/library/builtin__Array.sort_by_key.method.slime` |
+| vm | `works` | `conformance/cases/library/builtin__Array.sort_by_key.method.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Array.sort_by_key.method.slime` |
+| native | `works` | `conformance/cases/library/builtin__Array.sort_by_key.method.slime` |
+| wasm | `works` | `conformance/cases/library/builtin__Array.sort_by_key.method.slime` |
 
 ### `library.builtin.Audio.buffered.cap` — Audio.buffered() -> u64
 
@@ -15113,10 +15113,10 @@ Contract: `contracts/v007_ops.toml#builtins.Slice.sort_by_key.method`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:E0310` | `conformance/cases/library/builtin__Slice.sort_by_key.method.slime` |
-| jit | `refused:E0310` | `conformance/cases/library/builtin__Slice.sort_by_key.method.slime` |
-| native | `refused:E0310` | `conformance/cases/library/builtin__Slice.sort_by_key.method.slime` |
-| wasm | `refused:E0310` | `conformance/cases/library/builtin__Slice.sort_by_key.method.slime` |
+| vm | `works` | `conformance/cases/library/builtin__Slice.sort_by_key.method.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Slice.sort_by_key.method.slime` |
+| native | `works` | `conformance/cases/library/builtin__Slice.sort_by_key.method.slime` |
+| wasm | `works` | `conformance/cases/library/builtin__Slice.sort_by_key.method.slime` |
 
 ### `library.builtin.Vec.sort_by_key.method` — Vec<T>.sort_by_key(mut self, key: Fn(T) -> K)
 
