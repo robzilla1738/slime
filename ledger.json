@@ -1166,6 +1166,16 @@
    "open": "hardware: a slow phone and an iPhone with Safari",
    "reviewer": "y02-reviewer"
   },
+  "Y03": {
+   "at": "2026-12-31T20:31:11Z",
+   "author": "helium-y03",
+   "commit": "7ac4d1a6af29066dc3fd927d5859e6e2bb9990b8",
+   "evidence": "docs/v0.1.0/evidence/orders/Y03/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Y03 raised bar physical 120 Hz display qualification (120 fps scroll and <=8.33 ms 1-frame typing unverified; headless Chrome clamps rAF to 16.7 ms; sync scroll 0.3-1.2 ms p95, edit-to-paint 6.9-7.8 ms quiet / 14.4-17.6 ms concurrent load); Android SDK/NDK/Gradle APK packaging absent on host (host-JNI C11+Java21 verified); ui_kit.wasm 54,225 B raw / 18,628 B gzip-9 (bundles all 8 UI subsystems). Also open: hardware: one iPhone and one Android phone; hardware: screen readers on each system",
+   "reviewer": "helium-spruce",
+   "second": "helium-cedar"
+  },
   "Y05": {
    "at": "2026-12-30T22:50:51Z",
    "author": "y05-builder",
@@ -1225,20 +1235,6 @@
    "returned": "Blind adversarial review (apps/slime_shop/product/tests/review_cedar_adversarial.py, written before reading author tests; 3/6 FAIL, 3 controls PASS: concurrent no-oversell 10/40, idempotency/tenancy/validation controls, static traversal) found 3 authorization/idempotency defects in apps/slime_shop/product: (1) Unauthenticated access to tenant-a data: create_session (main.slime:440,457) gives every anonymous GET / visitor a 'tenant-a' 'customer' session; authenticate_request (main.slime:500-510) accepts that cookie, so an anonymous visitor reads tenant-a bearer-placed orders (GET /orders/700 with the fresh storefront cookie -> 200 with full receipt), sees them listed on GET / (list_recent_orders_for_tenant), can POST orders as tenant-a and subscribe to tenant-a SSE. Anonymous sessions need their own principal/tenant scope (or must require login) so the claimed 401/403/IDOR isolation holds for all tenants. (2) Idempotency-Key replay across different order ids (main.slime:572,633-669; repo.slime:91 hash_order_payload hashes only sku+qty): POST {id:501,sku:101,qty:1} with the key used for order 500 returns 200 with order 500's receipt while no order 501 exists; the request fingerprint must include id (IETF httpapi idempotency-key draft: differing payload under a reused key is an error, 409/422). Author test verify_x08_e2e.py:273-279 asserts the opposite and must be corrected with explanation. (3) Credential revocation: upsert_principal (repo.slime:251-252) returns early when a token env var is empty and never deletes the stored principal, so restarting without SLIME_TENANT_B_TOKEN still accepts the old tenant-b token (GET /orders/800 -> 200). Removing a token from the environment must revoke it (delete or disable the principal row). Separately, when resubmitting note A07 W5 parity (0.681x/0.336x goodput, 3.12x/5.60x CPU/req) is a non-external proof target ('Meet Shop and W5 budgets'), so acceptance will need --missed with a second reviewer unless met.",
    "since": "2026-12-31T19:57:25Z",
    "submitted": "2026-12-31T20:27:41Z"
-  },
-  "Y03": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
-   "commit": "e1dcaac8d39bf64b0b93a07c6b6cfb37b0f52a09",
-   "evidence": "docs/v0.1.0/evidence/orders/Y03/README.md",
-   "returned": "Round 2 review of e48b6c38 (PR #494) verified ALL 8 prior fixes + all 4 non-blocking notes (nanRow/nanVp={first:0,count:0}, nestedModal {20->10->0, focus 11->1}, adjacent flags {8,16,8}, max_undo=1 roundtrip, failed commitPreedit preserves preedit, setNode close restores focus, tasks #td-close in Tab trap, reader full 1/3 severity filter, notes aria-pressed, Fieldwork/Ledger Arabic-Indic+seedDigest, 7/7 seven_apps, 10/10 golden 0.0000%, browser.cjs, Android JNI & Apple Host all fdb702125159c6ba). One remaining blind-test trap (previously masked by NaN bug above it): packages/ui_kit/src/layout.slime:59 'let want = visible + overscan * 2u32' overflows u32 and traps Wasm RuntimeError: unreachable for overscan=0x80000000 or 0xffffffff (and visible + overscan*2 can overflow for 0x7fffffff). Use overflow-free clamping against avail = total - start before multiplying/adding.",
-   "since": "2026-12-31T19:50:35Z",
-   "submitted": "2026-12-31T20:25:14Z",
-   "writes": [
-    "apps/ledger_ui",
-    "bench/ui_kit",
-    "packages/ui_kit"
-   ]
   },
   "Z02": {
    "agent": "helium-z02",
