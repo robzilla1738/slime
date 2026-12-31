@@ -97,6 +97,24 @@ fn find_func(m: MirModule, name: str) -> Option<usize> {
     None
 }
 
+fn check_int_bounds(ty: str, val: i64, op_name: str) -> Option<String> {
+    let mut bad = false
+    if ty == "i8" { bad = val < -128i64 || val > 127i64 }
+    else if ty == "u8" { bad = val < 0i64 || val > 255i64 }
+    else if ty == "i16" { bad = val < -32768i64 || val > 32767i64 }
+    else if ty == "u16" { bad = val < 0i64 || val > 65535i64 }
+    else if ty == "i32" { bad = val < -2147483648i64 || val > 2147483647i64 }
+    else if ty == "u32" { bad = val < 0i64 || val > 4294967295i64 }
+    if bad {
+        let mut msg = String.from(ty)
+        msg.push_str(" ")
+        msg.push_str(op_name)
+        msg.push_str(" overflow")
+        return Some(msg)
+    }
+    None
+}
+
 fn val_to_string(v: Val) -> String {
     match v.kind {
         .Str => v.s.clone(),
@@ -107,6 +125,8 @@ fn val_to_string(v: Val) -> String {
             o
         }
         .Int => {
+            let i64_min = -9223372036854775807i64 - 1i64
+            if v.i == i64_min { return String.from("-9223372036854775808") }
             let mut o = String.new()
             if v.i < 0i64 {
                 o.push_str("-")
@@ -167,7 +187,19 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                         }
                         .Unary => {
                             let a = eval_op(m, fi, os, locals.as_slice())
-                            if oc == 0u32 { out_v = val_int(0i64 - a.i) }
+                            if oc == 0u32 {
+                                let i64_min = -9223372036854775807i64 - 1i64
+                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+                                if a.i == i64_min {
+                                    return (false, val_unit(), String.from("i64 neg overflow"))
+                                }
+                                let r = 0i64 - a.i
+                                match check_int_bounds(dst_ty.as_str(), r, "neg") {
+                                    Some(msg) => return (false, val_unit(), msg),
+                                    None => {}
+                                }
+                                out_v = val_int(r)
+                            }
                             else if oc == 1u32 { out_v = val_bool(!a.b) }
                             else { out_v = val_int(~a.i) }
                         }
@@ -204,32 +236,52 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                             else if oc == 11u32 { out_v = val_int(a.i << b.i.to_u32()) }
                             else if oc == 12u32 { out_v = val_int(a.i >> b.i.to_u32()) }
                             else if oc == 13u32 {
+                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
                                 let r = a.i + b.i
-                                if m.funcs[fi].locals[dst].ty.as_str() == "i32" && (r < -2147483648i64 || r > 2147483647i64) {
-                                    return (false, val_unit(), String.from("i32 add overflow"))
+                                match check_int_bounds(dst_ty.as_str(), r, "add") {
+                                    Some(msg) => return (false, val_unit(), msg),
+                                    None => {}
                                 }
                                 out_v = val_int(r)
                             }
                             else if oc == 14u32 {
+                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
                                 let r = a.i - b.i
-                                if m.funcs[fi].locals[dst].ty.as_str() == "i32" && (r < -2147483648i64 || r > 2147483647i64) {
-                                    return (false, val_unit(), String.from("i32 sub overflow"))
+                                match check_int_bounds(dst_ty.as_str(), r, "sub") {
+                                    Some(msg) => return (false, val_unit(), msg),
+                                    None => {}
                                 }
                                 out_v = val_int(r)
                             }
                             else if oc == 15u32 {
+                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
                                 let r = a.i * b.i
-                                if m.funcs[fi].locals[dst].ty.as_str() == "i32" && (r < -2147483648i64 || r > 2147483647i64) {
-                                    return (false, val_unit(), String.from("i32 mul overflow"))
+                                match check_int_bounds(dst_ty.as_str(), r, "mul") {
+                                    Some(msg) => return (false, val_unit(), msg),
+                                    None => {}
                                 }
                                 out_v = val_int(r)
                             }
                             else if oc == 16u32 {
                                 if b.i == 0i64 { return (false, val_unit(), String.from("divide by zero")) }
-                                out_v = val_int(a.i / b.i)
+                                let i64_min = -9223372036854775807i64 - 1i64
+                                if a.i == i64_min && b.i == -1i64 { return (false, val_unit(), String.from("i64 div overflow")) }
+                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+                                let r = a.i / b.i
+                                match check_int_bounds(dst_ty.as_str(), r, "div") {
+                                    Some(msg) => return (false, val_unit(), msg),
+                                    None => {}
+                                }
+                                out_v = val_int(r)
                             }
                             else if oc == 17u32 {
                                 if b.i == 0i64 { return (false, val_unit(), String.from("remainder by zero")) }
+                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+                                let i64_min = -9223372036854775807i64 - 1i64
+                                if a.i == i64_min && b.i == -1i64 { return (false, val_unit(), String.from("i64 rem overflow")) }
+                                if dst_ty.as_str() == "i32" && a.i == -2147483648i64 && b.i == -1i64 { return (false, val_unit(), String.from("i32 rem overflow")) }
+                                if dst_ty.as_str() == "i16" && a.i == -32768i64 && b.i == -1i64 { return (false, val_unit(), String.from("i16 rem overflow")) }
+                                if dst_ty.as_str() == "i8" && a.i == -128i64 && b.i == -1i64 { return (false, val_unit(), String.from("i8 rem overflow")) }
                                 out_v = val_int(a.i % b.i)
                             }
                         }

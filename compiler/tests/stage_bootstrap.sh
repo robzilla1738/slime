@@ -110,6 +110,50 @@ expect_diag "immut_assign" check "E0402" 'fn main() { let x = 1; x = 2 }'
 expect_diag "live_view" check "E0403" 'fn main() { let mut s = String.from("hi"); let v = s.as_str(); s = String.from("yo"); println(v) }'
 expect_diag "loop_move" check "E0404" 'struct Boxed { v: i32 } fn take_it(take b: Boxed) {} fn main() { let b = Boxed { v: 1 }; let mut i = 0; while i < 2 { take_it(take b); i += 1 } }'
 expect_diag "dup_mut_alias" check "E0405" 'struct Boxed { v: i32 } fn f(mut a: Boxed, mut b: Boxed) {} fn main() { let mut x = Boxed { v: 1 }; f(mut x, mut x) }'
+expect_diag "emit_c_type_err" emit-c "E0301" 'pub fn main() { let x: i32 = "oops" }'
+expect_diag "build_use_after_move" build "E0401" 'struct Boxed { v: i32 } pub fn main() { let a = Boxed { v: 1 }; let b = a; let c = a.v }'
+expect_diag "build_immut_assign" build "E0402" 'pub fn main() { let x = 1; x = 2 }'
+
+set +e
+ed_out="$("$S2" lex --edition 9.9 "$WORK/neg/type_mismatch.slime" 2>&1)"
+ed_rc=$?
+set -e
+if [ "$ed_rc" -eq 0 ]; then
+    echo "FAIL negative control invalid_edition: expected non-zero exit" >&2
+    exit 1
+fi
+echo "  PASS invalid_edition -> rc=$ed_rc ($ed_out)"
+
+expect_trap() {
+    local name="$1" src="$2"
+    local path="$WORK/neg/$name.slime"
+    printf '%s\n' "$src" > "$path"
+    set +e
+    local vm_out
+    vm_out="$("$S2" run "$path" 2>&1)"
+    local vm_rc=$?
+    set -e
+    if [ "$vm_rc" -eq 0 ]; then
+        echo "FAIL trap $name (vm): expected non-zero trap, got 0 ($vm_out)" >&2
+        exit 1
+    fi
+    "$S2" build "$path" --rt compiler/rt/slime_selfhost_rt.c -o "$WORK/neg/${name}_bin"
+    set +e
+    local nat_out
+    nat_out="$("$WORK/neg/${name}_bin" 2>&1)"
+    local nat_rc=$?
+    set -e
+    if [ "$nat_rc" -eq 0 ]; then
+        echo "FAIL trap $name (native): expected non-zero trap, got 0 ($nat_out)" >&2
+        exit 1
+    fi
+    echo "  PASS trap $name -> vm_rc=$vm_rc nat_rc=$nat_rc"
+}
+
+expect_trap "i32_min_div_neg1" $'pub fn main() {\n    let x: i32 = -2147483647i32 - 1i32\n    let y: i32 = x / -1i32\n    println(y)\n}'
+expect_trap "i32_min_rem_neg1" $'pub fn main() {\n    let x: i32 = -2147483647i32 - 1i32\n    let y: i32 = x % -1i32\n    println(y)\n}'
+expect_trap "i32_min_neg" $'pub fn main() {\n    let x: i32 = -2147483647i32 - 1i32\n    let y: i32 = -x\n    println(y)\n}'
+expect_trap "u8_overflow" $'pub fn main() {\n    let x: u8 = 255u8\n    let y: u8 = x + 1u8\n    println(y)\n}'
 
 # Runtime checked-overflow trap check (must trap non-zero on both Rust & self-hosted native).
 cat > "$WORK/neg/overflow.slime" <<'EOF'
@@ -155,6 +199,8 @@ run_diff "fib" $'fn fib(n: i32) -> i32 {\n    if n <= 1 { return n }\n    fib(n 
 run_diff "gcd" $'fn gcd(a0: i32, b0: i32) -> i32 {\n    let mut a = a0\n    let mut b = b0\n    while b != 0 {\n        let t = a % b\n        a = b\n        b = t\n    }\n    a\n}\npub fn main() {\n    println(gcd(1071, 462))\n    println(gcd(270, 192))\n}'
 run_diff "bits" $'pub fn main() {\n    let x = 0x55i32\n    let y = 0x0fi32\n    println(x & y)\n    println(x | y)\n    println(x ^ y)\n    println(y << 3)\n    println(x >> 2)\n}'
 run_diff "strings" $'pub fn main() {\n    let s = "slime"\n    println(s)\n    if s == "slime" { println(1) } else { println(0) }\n    if s != "other" { println(2) } else { println(0) }\n}'
+run_diff "short_circuit" $'pub fn main() {\n    let x: i32 = 0i32\n    if x != 0i32 && (10i32 / x > 1i32) { println(1) } else { println(2) }\n    if x == 0i32 || (10i32 / x > 1i32) { println(3) } else { println(4) }\n}'
+run_diff "i64_min_fmt" $'pub fn main() {\n    let x: i64 = -9223372036854775807i64 - 1i64\n    println(x)\n}'
 
 # Deterministic generator: 25 pseudo-random expression & loop programs
 echo "=== [6/6] Generated differential corpus (25 programs) ==="

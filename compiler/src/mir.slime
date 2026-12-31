@@ -722,6 +722,50 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             })
         }
         .Binary => {
+            if eu32 == 0u32 || eu32 == 1u32 {
+                // Short-circuit lowering for `||` (0) and `&&` (1).
+                let is_and = eu32 == 1u32
+                let lhs = lower_expr(ast, checked, off, mut c, ea)
+                let res_lid = new_temp(mut c, "bool")
+                let rhs_bb = new_block(mut c)
+                let short_bb = new_block(mut c)
+                let join_bb = new_block(mut c)
+                let start_bb = c.cur_bb
+                let br_true = if is_and { rhs_bb } else { short_bb }
+                let br_false = if is_and { short_bb } else { rhs_bb }
+                set_term(mut c, start_bb, MirTerm {
+                    kind: .Branch, cond_op: lhs, target_a: br_true, target_b: br_false, msg: String.new(),
+                })
+                c.cur_bb = short_bb
+                let sc_op = op_bool(mut c, !is_and)
+                let sc_rv = push_rval(mut c, MirRval {
+                    kind: .Use, op_code: 0u32, name: String.new(),
+                    ops_start: sc_op, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+                })
+                push_stmt(mut c, short_bb, MirStmt {
+                    kind: .Assign, dst: res_lid, idx_op: NO_NODE, field: String.new(), rval: sc_rv,
+                })
+                set_term(mut c, short_bb, MirTerm {
+                    kind: .Goto, cond_op: NO_NODE, target_a: join_bb, target_b: 0u32, msg: String.new(),
+                })
+                c.cur_bb = rhs_bb
+                let rhs = lower_expr(ast, checked, off, mut c, eb)
+                let rhs_end_bb = c.cur_bb
+                if !bb_terminated(c, rhs_end_bb) {
+                    let r_rv = push_rval(mut c, MirRval {
+                        kind: .Use, op_code: 0u32, name: String.new(),
+                        ops_start: rhs, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
+                    })
+                    push_stmt(mut c, rhs_end_bb, MirStmt {
+                        kind: .Assign, dst: res_lid, idx_op: NO_NODE, field: String.new(), rval: r_rv,
+                    })
+                    set_term(mut c, rhs_end_bb, MirTerm {
+                        kind: .Goto, cond_op: NO_NODE, target_a: join_bb, target_b: 0u32, msg: String.new(),
+                    })
+                }
+                c.cur_bb = join_bb
+                return op_local(mut c, res_lid)
+            }
             let lhs = lower_expr(ast, checked, off, mut c, ea)
             let rhs = lower_expr(ast, checked, off, mut c, eb)
             let os = c.f.ops.len().to_u32()

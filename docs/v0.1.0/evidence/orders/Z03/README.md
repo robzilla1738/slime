@@ -4,7 +4,7 @@
 - **Branch:** `v0.1.0/work/Z03-write-slime-in-slime`
 - **Assigned base:** `v0.1.0/integration` (`706a95cc2dcc63e234681e77aa4a4ed1f7420807`, merged with `origin/v0.1.0/integration` `d096c975`)
 - **Agent / Ledger identity:** `helium-z03`
-- **Status:** Real pure-Slime self-hosting compiler (`compiler/`, 12,039 lines) passes A41 (`stage2 == stage3` byte-for-byte for both generated C11 and Mach-O arm64 executable), 2,646/2,646 exact lexer parity against Rust `slime-syntax`, 2,613/2,646 (98.75%) parser validity parity, 12/12 negative controls, and 30/30 differential execution checks (VM vs native vs Rust, including checked overflow traps). **Full parity with the 285k-line Rust compiler and non-C backends remains honestly open** (see *Gaps and Open Targets*).
+- **Status:** Real pure-Slime self-hosting compiler (`compiler/`, zero Rust delegation) passes A41 (`stage2 == stage3` byte-for-byte for both generated C11 and Mach-O arm64 executable), 2,646/2,646 exact lexer parity against Rust `slime-syntax`, 2,613/2,646 (98.75%) parser validity parity, 20/20 negative controls, and 32/32 differential execution checks (VM vs native vs Rust, including short-circuiting, `i64::MIN` formatting, and checked overflow traps). **Full parity with the 285k-line Rust compiler and non-C backends remains honestly open** (see *Gaps and Open Targets*).
 
 ## Machine and Tool Versions
 
@@ -57,17 +57,24 @@ Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec" cargo test --locked --offline --re
    - `backend_vm.slime` used unchecked `i64` arithmetic instead of trapping `i32` overflow on `gen_17`, caught by the 25-program generated differential suite (`traps=3`).
    - `backend_c.slime` spilled non-`mut` call-site arguments passed to `mut` params (note: Slime's `borrow` enforces `E0406` at call sites).
 
+7. **Round 2 adversarial review fixes (`#135`):**
+   - Lowered `&&` and `||` in `mir.slime` to short-circuiting CFG branches (`Branch` → `short_bb` / `rhs_bb` → `join_bb`).
+   - Added checked negation (`slime_neg_i8`/`i16`/`i32`/`i64`) and checked `i8`/`i16`/`u16` arithmetic in `slime_selfhost_rt.c` + `backend_c.slime`, and changed `slime_rem_i32`/`i64` to trap on `INT_MIN % -1` (matching Rust).
+   - Added all-width integer bounds checking (`i8`/`u8`/`i16`/`u16`/`i32`/`u32` + `i64` min/`-1`) across `neg`/`add`/`sub`/`mul`/`div`/`rem` in `backend_vm.slime`, plus safe `i64::MIN` formatting in `val_to_string`.
+   - Made `--edition` strictly reject values other than `0.4`/`0.5` (`rc=2`) and gated `emit-c` and `build` on both `check_program` and `borrow_check_program` diagnostics.
+   - Freed pipe stdout/stderr buffers in `slime_process_child_pipe_free`.
+
 ## Results (Before → After)
 
 | Check | Before | After |
 | --- | --- | --- |
-| `stage2.c` == `stage3.c` (SHA-256) | Failed `clang` (20 errors) | **IDENTICAL** (`ed91090f2fe53995556edaf09d1d513472bef6175236c79517af1eb2bcf4813d`) |
-| `stage2` == `stage3` binary (SHA-256, `s2/slimec` vs `s3/slimec`) | Not built | **IDENTICAL** (`d96592f062e6b2e155fd08a91080ad1d54349421985bebdcd537394811d5e11a`) |
+| `stage2.c` == `stage3.c` (SHA-256) | Failed `clang` (20 errors) | **IDENTICAL** (`9d45f31925b5f90870dc61bee33e082a3c922c04cf2750724c9b56792befd4be`) |
+| `stage2` == `stage3` binary (SHA-256, `s2/slimec` vs `s3/slimec`) | Not built | **IDENTICAL** (`552011f643c61e53ef3460d9c4bfde844335dad14116a3ee7909bbfbbaae6fff`) |
 | `stage2 check compiler/src/main.slime` | 46 false positives (`E0301`/`E0309`/`E0401`) | `{"modules":11,"diags":[]}` (`rc=0`) |
-| Corpus lexer parity (`z03_stage_oracle`) | Hung on `apps/apex_vela/shade/src/lib.slime` | **2,646 / 2,646 exact JSON match (0 failures)** |
-| Corpus parser validity agreement (`z03_stage_oracle`) | 2,486 / 2,646 (93.95%, 160 mismatches) | **2,613 / 2,646 (98.75%, 33 mismatches)** |
-| Negative controls (`stage_bootstrap.sh`) | Not run | **12 / 12 pass** (`E0003`, `E0101`, `E0202`, `E0301`, `E0302`, `E0309`, `E0401`–`E0405`, `overflow_trap` `rc=101`) |
-| Differential VM vs native vs Rust (`stage_bootstrap.sh`) | `bits` hex mismatch; `gen_17` missed `i32` overflow trap | **5 / 5 hand-crafted + 25 / 25 generated pass (3 traps matched)** |
+| Corpus lexer parity (`z03_stage_oracle`) | Hung on `apps/apex_vela/shade/src/lib.slime` | **2,646 / 2,646 exact JSON match (0 failures)** (Round 1; `lexer.slime` unchanged in Round 2) |
+| Corpus parser validity agreement (`z03_stage_oracle`) | 2,486 / 2,646 (93.95%, 160 mismatches) | **2,613 / 2,646 (98.75%, 33 mismatches)** (Round 1; `parser.slime` unchanged in Round 2) |
+| Negative controls (`stage_bootstrap.sh`) | Not run | **20 / 20 pass** (`E0003`, `E0101`, `E0202`, `E0301`, `E0302`, `E0309`, `E0401`–`E0405`, `emit-c`/`build` gating, invalid `--edition`, `i32_min` neg/div/rem traps, `u8` overflow trap, `i32` add overflow trap) |
+| Differential VM vs native vs Rust (`stage_bootstrap.sh`) | `bits` hex mismatch; `gen_17` missed `i32` overflow trap; 7 review findings | **7 / 7 hand-crafted (incl. `short_circuit`, `i64_min_fmt`) + 25 / 25 generated pass (3 traps matched)** |
 
 ### Front-End Sweep on `std/`, `packages/`, and `examples/` (`stage2`)
 
@@ -81,9 +88,9 @@ Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec" cargo test --locked --offline --re
 
 | Metric | Rust seed (`release/slime`) | Stage 1 (Rust→LLVM) | Stage 2 / Stage 3 (`slimec`, C11→clang `-O2`) |
 | --- | ---: | ---: | ---: |
-| Binary size | `31,639,728 B` (30.17 MiB) | `1,079,256 B` (1.03 MiB) | `356,440 B` (348.1 KiB) |
-| Generated C11 size | — | — | `889,086 B` (868.2 KiB) |
-| Full self-build time | — | `4.525 s` (seed→Stage 1) | `2.379 s` (S1→S2), `2.378 s` (S2→S3) |
+| Binary size | `31,639,728 B` (30.17 MiB) | `1,095,768 B` (1.04 MiB) | `356,552 B` (348.2 KiB) |
+| Generated C11 size | — | — | `905,562 B` (884.3 KiB) |
+| Full self-build time | — | `4.945 s` (seed→Stage 1) | `2.245 s` (S1→S2), `2.250 s` (S2→S3) |
 | `check compiler/src/main.slime` | `0.1249 s` | — | `0.0601 s` |
 | `mir compiler/src/main.slime` | — | — | `0.0299 s` |
 | `lex compiler/src/main.slime` | N/A (`rc=2`, no `lex` CLI cmd) | — | `0.0073 s` |

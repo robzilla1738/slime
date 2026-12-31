@@ -95,7 +95,15 @@ pub fn main() uses { Process, Fs, Console } {
         if a.as_str() == "--edition" && idx + 1u32 < argc {
             idx += 1u32
             let ev = Process.arg(idx)
-            edition = if ev.as_str() == "0.5" { Edition.V05 } else { Edition.V04 }
+            if ev.as_str() == "0.4" {
+                edition = Edition.V04
+            } else if ev.as_str() == "0.5" {
+                edition = Edition.V05
+            } else {
+                Console.eprintln("invalid edition (expected 0.4 or 0.5)")
+                Process.exit(2)
+                return
+            }
         } else if a.as_str() == "-o" && idx + 1u32 < argc {
             idx += 1u32
             out_path = Process.arg(idx)
@@ -190,6 +198,23 @@ pub fn main() uses { Process, Fs, Console } {
     if cs == "mir" {
         let res = resolve_entry(file_path.as_str(), edition)
         let checked = check_program(res)
+        let bdiags = borrow_check_program(res, checked)
+        if checked.diags.len() > 0usize || bdiags.len() > 0usize {
+            let mut all: Vec<Diag> = Vec.new()
+            let mut di = 0usize
+            while di < checked.diags.len() {
+                all.push(Diag { code: checked.diags[di].code.clone(), message: checked.diags[di].message.clone(), start: checked.diags[di].start, end: checked.diags[di].end })
+                di += 1usize
+            }
+            di = 0usize
+            while di < bdiags.len() {
+                all.push(Diag { code: bdiags[di].code.clone(), message: bdiags[di].message.clone(), start: bdiags[di].start, end: bdiags[di].end })
+                di += 1usize
+            }
+            Console.eprintln(print_diags_json(all.as_slice()).as_str())
+            Process.exit(1)
+            return
+        }
         let mm = lower_to_mir(res, checked)
         let vdiags = verify_mir(mm)
         println(format_mir(mm).as_str())
@@ -236,6 +261,23 @@ pub fn main() uses { Process, Fs, Console } {
             return
         }
         let checked = check_program(res)
+        let bdiags = borrow_check_program(res, checked)
+        if checked.diags.len() > 0usize || bdiags.len() > 0usize {
+            let mut all: Vec<Diag> = Vec.new()
+            let mut di = 0usize
+            while di < checked.diags.len() {
+                all.push(Diag { code: checked.diags[di].code.clone(), message: checked.diags[di].message.clone(), start: checked.diags[di].start, end: checked.diags[di].end })
+                di += 1usize
+            }
+            di = 0usize
+            while di < bdiags.len() {
+                all.push(Diag { code: bdiags[di].code.clone(), message: bdiags[di].message.clone(), start: bdiags[di].start, end: bdiags[di].end })
+                di += 1usize
+            }
+            Console.eprintln(print_diags_json(all.as_slice()).as_str())
+            Process.exit(1)
+            return
+        }
         let mm = lower_to_mir(res, checked)
         let vdiags = verify_mir(mm)
         if vdiags.len() > 0usize {

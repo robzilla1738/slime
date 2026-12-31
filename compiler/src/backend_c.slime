@@ -1478,30 +1478,30 @@ fn emit_bin_op_c(op: u32, l: str, r: str, lt: str, rt: str) -> String {
     if op == 11u32 { let mut o = String.from("("); o.push_str(l); o.push_str(" << "); o.push_str(r); o.push_str(")"); return o }
     if op == 12u32 { let mut o = String.from("("); o.push_str(l); o.push_str(" >> "); o.push_str(r); o.push_str(")"); return o }
     if op == 13u32 {
-        if ty == "i32" || ty == "i64" || ty == "u8" || ty == "u32" || ty == "u64" || ty == "usize" {
+        if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" {
             let mut o = String.from("slime_add_"); o.push_str(ty); o.push_str("("); o.push_str(l); o.push_str(", "); o.push_str(r); o.push_str(")"); return o
         }
         let mut o = String.from("("); o.push_str(l); o.push_str(" + "); o.push_str(r); o.push_str(")"); return o
     }
     if op == 14u32 {
-        if ty == "i32" || ty == "i64" || ty == "u8" || ty == "u32" || ty == "u64" || ty == "usize" {
+        if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" {
             let mut o = String.from("slime_sub_"); o.push_str(ty); o.push_str("("); o.push_str(l); o.push_str(", "); o.push_str(r); o.push_str(")"); return o
         }
         let mut o = String.from("("); o.push_str(l); o.push_str(" - "); o.push_str(r); o.push_str(")"); return o
     }
     if op == 15u32 {
-        if ty == "i32" || ty == "i64" || ty == "u8" || ty == "u32" || ty == "u64" || ty == "usize" {
+        if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" {
             let mut o = String.from("slime_mul_"); o.push_str(ty); o.push_str("("); o.push_str(l); o.push_str(", "); o.push_str(r); o.push_str(")"); return o
         }
         let mut o = String.from("("); o.push_str(l); o.push_str(" * "); o.push_str(r); o.push_str(")"); return o
     }
     if op == 16u32 {
-        if ty == "i32" || ty == "i64" {
+        if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" {
             let mut o = String.from("slime_div_"); o.push_str(ty); o.push_str("("); o.push_str(l); o.push_str(", "); o.push_str(r); o.push_str(")"); return o
         }
         let mut o = String.from("("); o.push_str(l); o.push_str(" / "); o.push_str(r); o.push_str(")"); return o
     }
-    if ty == "i32" || ty == "i64" {
+    if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" {
         let mut o = String.from("slime_rem_"); o.push_str(ty); o.push_str("("); o.push_str(l); o.push_str(", "); o.push_str(r); o.push_str(")"); return o
     }
     let mut o = String.from("("); o.push_str(l); o.push_str(" % "); o.push_str(r); o.push_str(")"); o
@@ -1587,8 +1587,19 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             o
         }
         .Unary => {
-            let inner = emit_expr(prog, ast, mut cg, ea, expected)
-            if eu32 == 0u32 { let mut o = String.from("(-("); o.push_str(inner.as_str()); o.push_str("))"); return o }
+            let ut = infer_ty(prog, ast, cg, ea, expected)
+            let inner = emit_expr(prog, ast, mut cg, ea, ut.as_str())
+            if eu32 == 0u32 {
+                if ut == "i8" || ut == "i16" || ut == "i32" || ut == "i64" {
+                    let mut o = String.from("slime_neg_")
+                    o.push_str(ut.as_str())
+                    o.push_str("(")
+                    o.push_str(inner.as_str())
+                    o.push_str(")")
+                    return o
+                }
+                let mut o = String.from("(-("); o.push_str(inner.as_str()); o.push_str("))"); return o
+            }
             if eu32 == 1u32 { let mut o = String.from("(!("); o.push_str(inner.as_str()); o.push_str("))"); return o }
             let mut o = String.from("(~("); o.push_str(inner.as_str()); o.push_str("))"); o
         }

@@ -124,6 +124,10 @@ static void *slime_xrealloc(void *ptr, size_t n) {
 }
 
 /* Checked arithmetic traps (overflow checks preserved matching Slime contract). */
+static inline int32_t slime_neg_i32(int32_t a) {
+    if (a == INT32_MIN) slime_trap("i32 neg overflow");
+    return -a;
+}
 static inline int32_t slime_add_i32(int32_t a, int32_t b) {
     int32_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("i32 add overflow"); return r;
 }
@@ -140,8 +144,12 @@ static inline int32_t slime_div_i32(int32_t a, int32_t b) {
 }
 static inline int32_t slime_rem_i32(int32_t a, int32_t b) {
     if (b == 0) slime_trap("i32 rem by zero");
-    if (a == INT32_MIN && b == -1) return 0;
+    if (a == INT32_MIN && b == -1) slime_trap("i32 rem overflow");
     return a % b;
+}
+static inline int64_t slime_neg_i64(int64_t a) {
+    if (a == INT64_MIN) slime_trap("i64 neg overflow");
+    return -a;
 }
 static inline int64_t slime_add_i64(int64_t a, int64_t b) {
     int64_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("i64 add overflow"); return r;
@@ -159,8 +167,63 @@ static inline int64_t slime_div_i64(int64_t a, int64_t b) {
 }
 static inline int64_t slime_rem_i64(int64_t a, int64_t b) {
     if (b == 0) slime_trap("i64 rem by zero");
-    if (a == INT64_MIN && b == -1) return 0;
+    if (a == INT64_MIN && b == -1) slime_trap("i64 rem overflow");
     return a % b;
+}
+static inline int8_t slime_neg_i8(int8_t a) {
+    if (a == INT8_MIN) slime_trap("i8 neg overflow");
+    return (int8_t)(-a);
+}
+static inline int8_t slime_add_i8(int8_t a, int8_t b) {
+    int8_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("i8 add overflow"); return r;
+}
+static inline int8_t slime_sub_i8(int8_t a, int8_t b) {
+    int8_t r; if (__builtin_sub_overflow(a, b, &r)) slime_trap("i8 sub overflow"); return r;
+}
+static inline int8_t slime_mul_i8(int8_t a, int8_t b) {
+    int8_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("i8 mul overflow"); return r;
+}
+static inline int8_t slime_div_i8(int8_t a, int8_t b) {
+    if (b == 0) slime_trap("i8 divide by zero");
+    if (a == INT8_MIN && b == -1) slime_trap("i8 div overflow");
+    return (int8_t)(a / b);
+}
+static inline int8_t slime_rem_i8(int8_t a, int8_t b) {
+    if (b == 0) slime_trap("i8 rem by zero");
+    if (a == INT8_MIN && b == -1) slime_trap("i8 rem overflow");
+    return (int8_t)(a % b);
+}
+static inline int16_t slime_neg_i16(int16_t a) {
+    if (a == INT16_MIN) slime_trap("i16 neg overflow");
+    return (int16_t)(-a);
+}
+static inline int16_t slime_add_i16(int16_t a, int16_t b) {
+    int16_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("i16 add overflow"); return r;
+}
+static inline int16_t slime_sub_i16(int16_t a, int16_t b) {
+    int16_t r; if (__builtin_sub_overflow(a, b, &r)) slime_trap("i16 sub overflow"); return r;
+}
+static inline int16_t slime_mul_i16(int16_t a, int16_t b) {
+    int16_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("i16 mul overflow"); return r;
+}
+static inline int16_t slime_div_i16(int16_t a, int16_t b) {
+    if (b == 0) slime_trap("i16 divide by zero");
+    if (a == INT16_MIN && b == -1) slime_trap("i16 div overflow");
+    return (int16_t)(a / b);
+}
+static inline int16_t slime_rem_i16(int16_t a, int16_t b) {
+    if (b == 0) slime_trap("i16 rem by zero");
+    if (a == INT16_MIN && b == -1) slime_trap("i16 rem overflow");
+    return (int16_t)(a % b);
+}
+static inline uint16_t slime_add_u16(uint16_t a, uint16_t b) {
+    uint16_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("u16 add overflow"); return r;
+}
+static inline uint16_t slime_sub_u16(uint16_t a, uint16_t b) {
+    uint16_t r; if (__builtin_sub_overflow(a, b, &r)) slime_trap("u16 sub overflow"); return r;
+}
+static inline uint16_t slime_mul_u16(uint16_t a, uint16_t b) {
+    uint16_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("u16 mul overflow"); return r;
 }
 static inline uint8_t slime_add_u8(uint8_t a, uint8_t b) {
     uint8_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("u8 add overflow"); return r;
@@ -529,7 +592,10 @@ static inline slime_string slime_process_child_pipe_stderr(uint64_t h) {
     return slime_string_clone(&g_pipes[h - 1].err);
 }
 static inline slime_res_unit slime_process_child_pipe_free(uint64_t h) {
-    (void)h;
+    if (h > 0 && h <= g_pipes_len) {
+        free(g_pipes[h - 1].out.ptr); g_pipes[h - 1].out.ptr = NULL; g_pipes[h - 1].out.len = 0; g_pipes[h - 1].out.cap = 0;
+        free(g_pipes[h - 1].err.ptr); g_pipes[h - 1].err.ptr = NULL; g_pipes[h - 1].err.len = 0; g_pipes[h - 1].err.cap = 0;
+    }
     slime_res_unit r = { 0, 0 };
     return r;
 }
