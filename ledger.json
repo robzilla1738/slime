@@ -659,18 +659,7 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {
-  "Z06": {
-   "agent": "helium-g08",
-   "branch": "v0.1.0/work/Z06-drive-every-stretch-target",
-   "since": "2026-12-31T22:45:22Z",
-   "until": "2027-01-01T10:45:22Z",
-   "writes": [
-    "bench/v010/moonshot",
-    "docs/v0.1.0/evidence/orders/Z06"
-   ]
-  }
- },
+ "active": {},
  "held": {},
  "provisional": {
   "B05": {
@@ -1422,5 +1411,18 @@
    "second": "helium-birch"
   }
  },
- "review": {}
+ "review": {
+  "Z06": {
+   "agent": "helium-g08",
+   "branch": "v0.1.0/work/Z06-drive-every-stretch-target",
+   "commit": "470bd5569d03f69949513a0a0828be0c416066ba",
+   "evidence": "docs/v0.1.0/evidence/orders/Z06/README.md",
+   "since": "2026-12-31T22:45:22Z",
+   "submitted": "2026-12-31T22:50:21Z",
+   "writes": [
+    "bench/v010/moonshot",
+    "docs/v0.1.0/evidence/orders/Z06"
+   ]
+  }
+ }
 }
