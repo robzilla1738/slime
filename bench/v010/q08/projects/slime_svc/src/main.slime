@@ -1,0 +1,15 @@
+mod service
+use service.{
+    max_total_cents, make_order, evaluate_order, format_summary, format_banner,
+}
+
+pub fn main() uses { Console } {
+    println(format_banner().as_str())
+    let lim = max_total_cents()
+    let o1 = make_order(1i64, 1500i64, 2i64, 2000i64, 1i64, 500i64, false)
+    let o2 = make_order(2i64, 12000i64, 1i64, 0i64, 0i64, 1000i64, true)
+    let o3 = make_order(3i64, 200000i64, 3i64, 0i64, 0i64, 0i64, false)
+    println(format_summary(evaluate_order(take o1, lim)).as_str())
+    println(format_summary(evaluate_order(take o2, lim)).as_str())
+    println(format_summary(evaluate_order(take o3, lim)).as_str())
+}

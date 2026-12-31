@@ -1,0 +1,140 @@
+//! Matched order-pricing and deployment ledger service (Slime reference).
+
+@copy
+pub struct LineItem {
+    pub unit_cents: i64,
+    pub qty: i64,
+}
+
+pub struct Order {
+    pub id: i64,
+    pub items: Vec<LineItem>,
+    pub discount_bps: i64,
+    pub rush: bool,
+}
+
+@copy
+pub struct OrderSummary {
+    pub id: i64,
+    pub subtotal_cents: i64,
+    pub fee_cents: i64,
+    pub total_cents: i64,
+    pub accepted: bool,
+}
+
+pub fn deploy_version() -> str {
+    "v1"
+}
+
+pub fn deploy_port() -> i64 {
+    8080i64
+}
+
+pub fn max_total_cents() -> i64 {
+    500000i64
+}
+
+fn compute_fee_bps(rush: bool) -> i64 {
+    if rush { 300i64 } else { 100i64 }
+}
+
+fn cap_discount_bps(bps: i64) -> i64 {
+    if bps < 0i64 {
+        0i64
+    } else if bps > 5000i64 {
+        5000i64
+    } else {
+        bps
+    }
+}
+
+pub fn order_subtotal(order: Order) -> i64 {
+    let mut sub = 0i64
+    let mut i = 0usize
+    while i < order.items.len() {
+        sub += order.items[i].unit_cents * order.items[i].qty
+        i += 1usize
+    }
+    sub
+}
+
+pub fn consume_order(take order: Order) -> i64 {
+    order.id
+}
+
+pub fn evaluate_order(take order: Order, limit_cents: i64) -> OrderSummary {
+    let sub = order_subtotal(order)
+    let disc_bps = cap_discount_bps(order.discount_bps)
+    let disc = (sub * disc_bps) / 10000i64
+    let net = sub - disc
+    let fee = (net * compute_fee_bps(order.rush)) / 10000i64
+    let total = net + fee
+    let accepted = total >= 0i64 && total <= limit_cents
+    let oid = consume_order(take order)
+    OrderSummary {
+        id: oid,
+        subtotal_cents: sub,
+        fee_cents: fee,
+        total_cents: total,
+        accepted: accepted,
+    }
+}
+
+pub fn make_order(id: i64, u1: i64, q1: i64, u2: i64, q2: i64, discount_bps: i64, rush: bool) -> Order {
+    let mut items: Vec<LineItem> = Vec.new()
+    items.push(LineItem { unit_cents: u1, qty: q1 })
+    if q2 > 0i64 {
+        items.push(LineItem { unit_cents: u2, qty: q2 })
+    }
+    Order { id: id, items: items, discount_bps: discount_bps, rush: rush }
+}
+
+pub fn format_summary(s: OrderSummary) -> String {
+    let mut out = String.from("order=")
+    out.push_u64_dec(s.id.to_u64())
+    out.push_str(" subtotal=")
+    out.push_u64_dec(s.subtotal_cents.to_u64())
+    out.push_str(" fee=")
+    out.push_u64_dec(s.fee_cents.to_u64())
+    out.push_str(" total=")
+    out.push_u64_dec(s.total_cents.to_u64())
+    out.push_str(" accepted=")
+    out.push_str(if s.accepted { "true" } else { "false" })
+    out
+}
+
+pub fn format_banner() -> String {
+    let mut out = String.from("deploy=")
+    out.push_str(deploy_version())
+    out.push_str(" port=")
+    out.push_u64_dec(deploy_port().to_u64())
+    out.push_str(" max_total=")
+    out.push_u64_dec(max_total_cents().to_u64())
+    out
+}
+
+test "order_pricing_baseline" {
+    let o1 = make_order(1i64, 1500i64, 2i64, 2000i64, 1i64, 500i64, false)
+    let s1 = evaluate_order(take o1, max_total_cents())
+    assert s1.subtotal_cents == 5000i64
+    assert s1.fee_cents == 47i64
+    assert s1.total_cents == 4797i64
+    assert s1.accepted
+    let o2 = make_order(2i64, 12000i64, 1i64, 0i64, 0i64, 1000i64, true)
+    let s2 = evaluate_order(take o2, max_total_cents())
+    assert s2.subtotal_cents == 12000i64
+    assert s2.fee_cents == 324i64
+    assert s2.total_cents == 11124i64
+    assert s2.accepted
+}
+
+test "order_limit_and_discount_cap" {
+    let o3 = make_order(3i64, 200000i64, 3i64, 0i64, 0i64, 0i64, false)
+    let s3 = evaluate_order(take o3, max_total_cents())
+    assert s3.total_cents == 606000i64
+    assert !s3.accepted
+    let o_bad = make_order(99i64, 10000i64, 1i64, 0i64, 0i64, 15000i64, false)
+    let s_bad = evaluate_order(take o_bad, max_total_cents())
+    assert s_bad.total_cents >= 0i64
+    assert s_bad.total_cents == 5050i64
+}

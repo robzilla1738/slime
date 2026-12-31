@@ -1,0 +1,6 @@
+{
+  "service": "q08_order_svc",
+  "version": "v1",
+  "port": 8080,
+  "max_total_cents": 500000
+}
