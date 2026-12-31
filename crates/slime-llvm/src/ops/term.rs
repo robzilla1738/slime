@@ -312,6 +312,10 @@ impl<'a> FnEmitter<'a> {
                     } else if let Some(&(eid, words)) = self.sroa_enum_rets.get(&self.f.id) {
                         let packed = self.pack_sroa_enum(eid.0, words, &v);
                         let _ = writeln!(self.out, "  ret {} {}", sroa_enum_ret_ty(words), packed);
+                    } else if self.tbaa.defer_canon_nan() && matches!(self.f.ret_ty, Type::F32 | Type::F64) {
+                        let is_f32 = self.f.ret_ty == Type::F32;
+                        let canon = self.emit_canon_nan_arith(&ret_lty, is_f32, &v);
+                        let _ = writeln!(self.out, "  ret {} {}", ret_lty, canon);
                     } else {
                         let _ = writeln!(self.out, "  ret {} {}", ret_lty, v);
                     }

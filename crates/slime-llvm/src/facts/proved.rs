@@ -776,7 +776,10 @@ fn compute_defer_canon_nan(m: &Module, f: &Function) -> bool {
     }
     let has_float = |ty: &Type| type_contains_float(m, ty, &mut HashSet::new());
     if has_float(&f.ret_ty) {
-        return false;
+        let scalar_float_ret = matches!(f.ret_ty, Type::F32 | Type::F64);
+        if !scalar_float_ret || !all_returns_are_arith_canonical(f) {
+            return false;
+        }
     }
     let escapes_mem = |p: &Place| {
         p.projections
@@ -851,6 +854,81 @@ fn compute_defer_canon_nan(m: &Module, f: &Function) -> bool {
         }
     }
     true
+}
+
+/// True when every `Terminator::Return` produces a value flowing exclusively from
+/// canonicalizing scalar float arithmetic ops (never returning a raw parameter or
+/// float constant untouched, which would alter signaling-NaN bit preservation).
+fn all_returns_are_arith_canonical(f: &Function) -> bool {
+    let mut defs: HashMap<LocalId, Vec<&Rvalue>> = HashMap::new();
+    let mut non_arith_defs: HashSet<LocalId> = HashSet::new();
+    for bb in &f.blocks {
+        for stmt in &bb.stmts {
+            if let Statement::Assign { place, rvalue, .. } = stmt {
+                if place.projections.is_empty() {
+                    defs.entry(place.local).or_default().push(rvalue);
+                } else {
+                    non_arith_defs.insert(place.local);
+                }
+            }
+        }
+        if let Terminator::Call { dst: Some(place), .. } = &bb.terminator {
+            non_arith_defs.insert(place.local);
+        }
+    }
+    fn local_from_arith(
+        lid: LocalId,
+        param_count: usize,
+        defs: &HashMap<LocalId, Vec<&Rvalue>>,
+        non_arith_defs: &HashSet<LocalId>,
+        visiting: &mut HashSet<LocalId>,
+    ) -> bool {
+        if lid.index() < param_count || non_arith_defs.contains(&lid) {
+            return false;
+        }
+        if !visiting.insert(lid) {
+            return false;
+        }
+        let Some(rvals) = defs.get(&lid) else {
+            visiting.remove(&lid);
+            return false;
+        };
+        let ok = !rvals.is_empty()
+            && rvals.iter().all(|rv| match rv {
+                Rvalue::BinaryOp { op, .. } => matches!(
+                    op,
+                    BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FRem
+                ),
+                Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) if p.projections.is_empty() => {
+                    local_from_arith(p.local, param_count, defs, non_arith_defs, visiting)
+                }
+                _ => false,
+            });
+        visiting.remove(&lid);
+        ok
+    }
+    let mut saw_return = false;
+    for bb in &f.blocks {
+        if let Terminator::Return { value, .. } = &bb.terminator {
+            saw_return = true;
+            let ok = match value {
+                Operand::Copy(p) | Operand::Move(p) if p.projections.is_empty() => {
+                    local_from_arith(
+                        p.local,
+                        f.param_count,
+                        &defs,
+                        &non_arith_defs,
+                        &mut HashSet::new(),
+                    )
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    saw_return
 }
 
 fn const_int_bits(c: &ConstValue) -> Option<(i128, u32)> {
