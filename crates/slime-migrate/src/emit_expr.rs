@@ -1143,7 +1143,7 @@ impl Emitter {
                 let name = escape_ident(&pi.ident.to_string());
                 if name != "_" {
                     let ty = scrut_ty.unwrap_or("unknown");
-                    let ty_safe = !ty.contains("Ptr<") && !ty.contains("Box<");
+                    let ty_safe = self.is_safe_non_ptr_ty(ty);
                     let depth = if !self.in_unsafe
                         && pi.mutability.is_none()
                         && ty_safe
@@ -1160,9 +1160,12 @@ impl Emitter {
                 }
             }
             Pat::Tuple(pt) => {
-                let elem_tys = scrut_ty.and_then(split_tuple_types);
+                let elem_tys: Option<Vec<String>> = scrut_ty
+                    .map(|t| self.index.resolve_type_alias(t))
+                    .and_then(split_tuple_types)
+                    .map(|v| v.into_iter().map(str::to_owned).collect());
                 for (i, e) in pt.elems.iter().enumerate() {
-                    let ety = elem_tys.as_ref().and_then(|v| v.get(i).copied());
+                    let ety = elem_tys.as_ref().and_then(|v| v.get(i).map(String::as_str));
                     self.bind_pat_safe_refs_typed(e, scrut_is_safe_ref, ety);
                 }
             }
@@ -1170,17 +1173,26 @@ impl Emitter {
                 let segs = pts.path.segments.len();
                 let last_seg = pts.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
                 let prev_seg = (segs >= 2).then(|| pts.path.segments[segs - 2].ident.to_string());
+                let resolved_scrut = scrut_ty.map(|t| self.index.resolve_type_alias(t).to_owned());
                 let is_opt_or_res_ok = pts.elems.len() == 1
-                    && ((last_seg == "Some" && matches!(prev_seg.as_deref(), None | Some("Option")))
-                        || (last_seg == "Ok" && matches!(prev_seg.as_deref(), None | Some("Result"))));
+                    && ((last_seg == "Some"
+                        && matches!(prev_seg.as_deref(), None | Some("Option"))
+                        && resolved_scrut.as_deref().is_some_and(|t| t.starts_with("Option<")))
+                        || (last_seg == "Ok"
+                            && matches!(prev_seg.as_deref(), None | Some("Result"))
+                            && resolved_scrut.as_deref().is_some_and(|t| t.starts_with("Result<"))));
                 if is_opt_or_res_ok {
-                    let payload_ty = scrut_ty.and_then(extract_option_or_result_ok);
-                    let payload_safe = !payload_ty
-                        .is_some_and(|t| t.contains("Ptr<") || t.contains("Box<"));
+                    let payload_ty = resolved_scrut
+                        .as_deref()
+                        .and_then(extract_option_or_result_ok)
+                        .map(str::to_owned);
+                    let payload_safe = payload_ty
+                        .as_deref()
+                        .is_some_and(|t| self.is_safe_non_ptr_ty(t));
                     self.bind_pat_safe_refs_typed(
                         &pts.elems[0],
                         scrut_is_safe_ref && payload_safe,
-                        payload_ty,
+                        payload_ty.as_deref(),
                     );
                     return;
                 }
@@ -1209,8 +1221,7 @@ impl Emitter {
                         if name != "_" {
                             let depth = if !self.in_unsafe
                                 && pi.mutability.is_none()
-                                && !ty.contains("Ptr<")
-                                && !ty.contains("Box<")
+                                && self.is_safe_non_ptr_ty(ty)
                             {
                                 if scrut_is_safe_ref || pi.by_ref.is_some() {
                                     1.max(fdepth)
@@ -1278,8 +1289,7 @@ impl Emitter {
                         if name != "_" {
                             let depth = if !self.in_unsafe
                                 && pi.mutability.is_none()
-                                && !ty.contains("Ptr<")
-                                && !ty.contains("Box<")
+                                && self.is_safe_non_ptr_ty(ty)
                             {
                                 if scrut_is_safe_ref || pi.by_ref.is_some() {
                                     1.max(fdepth)
@@ -1300,9 +1310,12 @@ impl Emitter {
                 }
             }
             Pat::Slice(ps) => {
-                let elem_ty = scrut_ty.and_then(extract_elem_type);
+                let elem_ty = scrut_ty
+                    .map(|t| self.index.resolve_type_alias(t))
+                    .and_then(extract_elem_type)
+                    .map(str::to_owned);
                 for e in &ps.elems {
-                    self.bind_pat_safe_refs_typed(e, scrut_is_safe_ref, elem_ty);
+                    self.bind_pat_safe_refs_typed(e, scrut_is_safe_ref, elem_ty.as_deref());
                 }
             }
             Pat::Or(po) => {
@@ -1324,16 +1337,15 @@ impl Emitter {
             Expr::Reference(er) => self.is_positively_non_raw(&er.expr),
             Expr::Path(ep) if ep.qself.is_none() && ep.path.segments.len() == 1 => {
                 let name = escape_ident(&ep.path.segments[0].ident.to_string());
-                self.lookup_local_info(&name).is_some_and(|i| {
-                    i.safe_ref_depth > 0 && !i.ty.contains("Ptr<") && !i.ty.contains("Box<")
-                })
+                self.lookup_local_info(&name)
+                    .is_some_and(|i| i.safe_ref_depth > 0 && self.is_safe_non_ptr_ty(&i.ty))
             }
             Expr::Field(ef) => {
                 let Some(base_ty) = self.infer_simple_expr_type(&ef.base) else {
                     return false;
                 };
                 let resolved = self.index.resolve_type_alias(&base_ty);
-                if resolved == "unknown" || resolved.contains("Ptr<") {
+                if !self.is_safe_non_ptr_ty(resolved) {
                     return false;
                 }
                 match &ef.member {
@@ -1346,7 +1358,7 @@ impl Emitter {
                             && self
                                 .index
                                 .field_type(resolved, &fname)
-                                .is_some_and(|t| t != "unknown" && !t.contains("Ptr<") && !t.contains("Box<"))
+                                .is_some_and(|t| self.is_safe_non_ptr_ty(t))
                     }
                     Member::Unnamed(idx) => {
                         if self.index.tuple_field_ref_depth(resolved, idx.index as usize) > 0 {
@@ -1356,7 +1368,7 @@ impl Emitter {
                             && self
                                 .index
                                 .tuple_field_type(resolved, idx.index as usize)
-                                .is_some_and(|t| t != "unknown" && !t.contains("Ptr<") && !t.contains("Box<"))
+                                .is_some_and(|t| self.is_safe_non_ptr_ty(t))
                     }
                 }
             }
@@ -1370,14 +1382,14 @@ impl Emitter {
                     && is_known_safe_container(recv)
                 {
                     let elem = extract_map_val_type(recv).or_else(|| extract_elem_type(recv));
-                    return elem.is_some_and(|e| e != "unknown" && !e.contains("Ptr<") && !e.contains("Box<"));
+                    return elem.is_some_and(|e| self.is_safe_non_ptr_ty(e));
                 }
                 if matches!(m.as_str(), "as_ref" | "as_mut")
                     && mc.args.is_empty()
                     && (recv.starts_with("Option<") || recv.starts_with("Result<"))
                 {
                     let inner = extract_option_or_result_ok(recv);
-                    return inner.is_some_and(|e| e != "unknown" && !e.contains("Ptr<") && !e.contains("Box<"));
+                    return inner.is_some_and(|e| self.is_safe_non_ptr_ty(e));
                 }
                 false
             }
@@ -1445,10 +1457,7 @@ impl Emitter {
         let Some(ty) = self.infer_simple_expr_type(expr) else {
             return false;
         };
-        ty != "unknown"
-            && !ty.starts_with("Ptr<")
-            && !ty.starts_with("MutPtr<")
-            && !ty.contains("Ptr<")
+        self.is_safe_non_ptr_ty(&ty)
     }
 
     fn render_if_expr(&mut self, ei: &ExprIf) -> String {
@@ -3283,15 +3292,55 @@ fn split_tuple_types(ty: &str) -> Option<Vec<&str>> {
     Some(split_top_level_commas(inner))
 }
 
-fn safe_elem_is_ref(ty: &str) -> bool {
-    ty != "unknown" && !ty.contains("Ptr<") && !ty.contains("Box<")
-}
-
 fn is_plain_ident_or_field(expr: &Expr) -> bool {
     matches!(expr, Expr::Path(_) | Expr::Field(_))
 }
 
 impl Emitter {
+    /// Returns `true` only when `ty` and all identifier type tokens inside it resolve
+    /// (following unambiguous `type` aliases) without naming `unknown`, `Ptr<`, `MutPtr<`,
+    /// or `Box<`. Fails closed on aliases to raw pointers, boxes, or generic ptr aliases.
+    fn is_safe_non_ptr_ty(&self, ty: &str) -> bool {
+        let resolved = self.index.resolve_type_alias(ty);
+        if resolved == "unknown"
+            || resolved.contains("Ptr<")
+            || resolved.contains("MutPtr<")
+            || resolved.contains("Box<")
+        {
+            return false;
+        }
+        let mut start = None;
+        for (i, b) in resolved.bytes().enumerate() {
+            let is_ident = b.is_ascii_alphanumeric() || b == b'_';
+            match (start, is_ident) {
+                (None, true) => start = Some(i),
+                (Some(s), false) => {
+                    let target = self.index.resolve_type_alias(&resolved[s..i]);
+                    if target == "unknown"
+                        || target.contains("Ptr<")
+                        || target.contains("MutPtr<")
+                        || target.contains("Box<")
+                    {
+                        return false;
+                    }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = start {
+            let target = self.index.resolve_type_alias(&resolved[s..]);
+            if target == "unknown"
+                || target.contains("Ptr<")
+                || target.contains("MutPtr<")
+                || target.contains("Box<")
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn safe_ref_depth_of_expr(&self, expr: &Expr) -> usize {
         if self.in_unsafe {
             return 0;
@@ -3302,9 +3351,7 @@ impl Emitter {
             Expr::Reference(er) => {
                 // Only prove a reference safe when its referent is positively known non-raw.
                 let inner_ty = self.infer_simple_expr_type(&er.expr);
-                if matches!(inner_ty.as_deref(), None | Some("unknown"))
-                    || inner_ty.as_deref().is_some_and(|t| t.contains("Ptr<"))
-                {
+                if !inner_ty.as_deref().is_some_and(|t| self.is_safe_non_ptr_ty(t)) {
                     return 0;
                 }
                 1 + self.safe_ref_depth_of_expr(&er.expr)
@@ -3313,7 +3360,7 @@ impl Emitter {
                 if ep.path.segments.len() == 1 {
                     let name = escape_ident(&ep.path.segments[0].ident.to_string());
                     if let Some(info) = self.lookup_local_info(&name) {
-                        return if info.ty.contains("Ptr<") {
+                        return if !self.is_safe_non_ptr_ty(&info.ty) {
                             0
                         } else {
                             info.safe_ref_depth
@@ -3338,7 +3385,7 @@ impl Emitter {
                     return 0;
                 };
                 let resolved = self.index.resolve_type_alias(&base_ty);
-                if resolved == "unknown" || resolved.contains("Ptr<") {
+                if !self.is_safe_non_ptr_ty(resolved) {
                     return 0;
                 }
                 match &ef.member {
@@ -3390,7 +3437,7 @@ impl Emitter {
                             if let Some(raw_map_ty) = self.infer_simple_expr_type(&entry_mc.receiver) {
                                 let map_ty = self.index.resolve_type_alias(&raw_map_ty);
                                 if is_known_safe_container(map_ty)
-                                    && extract_map_val_type(map_ty).is_some_and(safe_elem_is_ref)
+                                    && extract_map_val_type(map_ty).is_some_and(|v| self.is_safe_non_ptr_ty(v))
                                 {
                                     return 1;
                                 }
@@ -3402,7 +3449,7 @@ impl Emitter {
                     return 0;
                 };
                 let recv_ty = self.index.resolve_type_alias(&raw_recv_ty);
-                if recv_ty == "unknown" || recv_ty.contains("Ptr<") {
+                if !self.is_safe_non_ptr_ty(recv_ty) {
                     return 0;
                 }
                 self.index.method_ret_ref_depth(recv_ty, &escape_ident(&m))
@@ -3467,7 +3514,8 @@ impl Emitter {
         match unwrap_parens(expr) {
             Expr::Reference(er) => match self.infer_for_iter_info(&er.expr) {
                 ForIterInfo::Scalar { ty, .. } => {
-                    let safe_ref = !self.in_unsafe && ty.as_deref().is_some_and(safe_elem_is_ref);
+                    let safe_ref =
+                        !self.in_unsafe && ty.as_deref().is_some_and(|t| self.is_safe_non_ptr_ty(t));
                     ForIterInfo::Scalar { ty, safe_ref }
                 }
                 ForIterInfo::Tuple(items) => ForIterInfo::Tuple(
@@ -3475,8 +3523,8 @@ impl Emitter {
                         .into_iter()
                         .map(|it| match it {
                             ForIterInfo::Scalar { ty, .. } => {
-                                let safe_ref =
-                                    !self.in_unsafe && ty.as_deref().is_some_and(safe_elem_is_ref);
+                                let safe_ref = !self.in_unsafe
+                                    && ty.as_deref().is_some_and(|t| self.is_safe_non_ptr_ty(t));
                                 ForIterInfo::Scalar { ty, safe_ref }
                             }
                             other => other,
@@ -3536,7 +3584,7 @@ impl Emitter {
                         };
                         ForIterInfo::Scalar {
                             ty: Some(k.to_owned()),
-                            safe_ref: !self.in_unsafe && safe_elem_is_ref(k),
+                            safe_ref: !self.in_unsafe && self.is_safe_non_ptr_ty(k),
                         }
                     }
                     "values" | "values_mut" if mc.args.is_empty() => {
@@ -3552,7 +3600,7 @@ impl Emitter {
                         };
                         ForIterInfo::Scalar {
                             ty: Some(v.to_owned()),
-                            safe_ref: !self.in_unsafe && safe_elem_is_ref(v),
+                            safe_ref: !self.in_unsafe && self.is_safe_non_ptr_ty(v),
                         }
                     }
                     "iter" | "iter_mut" | "into_iter" if mc.args.is_empty() => {
@@ -3568,11 +3616,11 @@ impl Emitter {
                             return ForIterInfo::Tuple(vec![
                                 ForIterInfo::Scalar {
                                     ty: Some(k.to_owned()),
-                                    safe_ref: by_ref && safe_elem_is_ref(k),
+                                    safe_ref: by_ref && self.is_safe_non_ptr_ty(k),
                                 },
                                 ForIterInfo::Scalar {
                                     ty: Some(v.to_owned()),
-                                    safe_ref: by_ref && safe_elem_is_ref(v),
+                                    safe_ref: by_ref && self.is_safe_non_ptr_ty(v),
                                 },
                             ]);
                         }
@@ -3580,7 +3628,7 @@ impl Emitter {
                         match elem {
                             Some(e) => ForIterInfo::Scalar {
                                 ty: Some(e.to_owned()),
-                                safe_ref: by_ref && safe_elem_is_ref(e),
+                                safe_ref: by_ref && self.is_safe_non_ptr_ty(e),
                             },
                             None => ForIterInfo::Unknown,
                         }
@@ -3593,7 +3641,7 @@ impl Emitter {
                     return ForIterInfo::Unknown;
                 };
                 let ty = self.index.resolve_type_alias(&raw);
-                if ty.contains("Ptr<") || ty.contains("unknown") {
+                if !self.is_safe_non_ptr_ty(ty) {
                     return ForIterInfo::Unknown;
                 }
                 if let Some((k, v)) = extract_map_kv_types(ty) {
@@ -3661,7 +3709,7 @@ impl Emitter {
                     let depth = if !self.in_unsafe
                         && *safe_ref
                         && pi.mutability.is_none()
-                        && safe_elem_is_ref(&ty_s)
+                        && self.is_safe_non_ptr_ty(&ty_s)
                     {
                         1
                     } else {

@@ -478,3 +478,133 @@ pub fn bytes_to_owned_stays_flagged(b: &[u8]) -> Vec<u8> {
         by_name["bytes_to_owned_stays_flagged"]
     );
 }
+
+#[test]
+fn wave4_r2_alias_raw_ptr_box_and_custom_some_ok_keep_m_deref() {
+    let rs = r#"
+use std::collections::BTreeMap;
+
+pub type RawPtr = *const u8;
+pub type MyBox = Box<u8>;
+pub type GenericRawPtr<T> = *const T;
+pub type Hop1 = Hop2;
+pub type Hop2 = Hop3;
+pub type Hop3 = Hop4;
+pub type Hop4 = Hop5;
+pub type Hop5 = *const u8;
+pub type MyOptRaw = Option<RawPtr>;
+
+pub enum MyOpt {
+    Some(*const u8),
+    None,
+}
+
+pub enum MyRes {
+    Ok(*const u8),
+    Err(u8),
+}
+
+pub fn vec_raw_alias(v: Vec<RawPtr>) -> u8 {
+    for p in &v {
+        return *p;
+    }
+    0u8
+}
+
+pub fn opt_raw_alias(o: Option<RawPtr>) -> u8 {
+    if let Some(p) = o.as_ref() {
+        *p
+    } else {
+        0u8
+    }
+}
+
+pub fn map_get_raw_alias(m: BTreeMap<u32, RawPtr>, k: u32) -> u8 {
+    if let Some(p) = m.get(&k) {
+        *p
+    } else {
+        0u8
+    }
+}
+
+pub fn map_entry_raw_alias(mut m: BTreeMap<u32, RawPtr>, k: u32, x: RawPtr) -> u8 {
+    *m.entry(k).or_insert(x)
+}
+
+pub fn vec_box_alias(v: Vec<MyBox>) -> u8 {
+    for p in &v {
+        return *p;
+    }
+    0u8
+}
+
+pub fn vec_generic_raw_alias(v: Vec<GenericRawPtr<u8>>) -> u8 {
+    for p in &v {
+        return *p;
+    }
+    0u8
+}
+
+pub fn deep_alias_raw(o: Option<Hop1>) -> u8 {
+    if let Some(p) = o.as_ref() {
+        *p
+    } else {
+        0u8
+    }
+}
+
+pub fn opt_alias_raw(o: &MyOptRaw) -> u8 {
+    match o {
+        Some(p) => *p,
+        None => 0u8,
+    }
+}
+
+pub fn match_custom_some(o: &MyOpt) -> u8 {
+    match o {
+        Some(p) => *p,
+        _ => 0u8,
+    }
+}
+
+pub fn match_custom_ok(r: &MyRes) -> u8 {
+    match r {
+        Ok(p) => *p,
+        _ => 0u8,
+    }
+}
+
+pub fn std_option_safe_still_clean(o: &Option<i32>) -> i32 {
+    match o {
+        Some(x) => *x,
+        None => 0i32,
+    }
+}
+"#;
+    let m = translate_source(rs, "src/infer_w4_r2.rs", &MigrateOptions::default()).expect("translate");
+    let by_name: BTreeMap<_, _> = m.functions.iter().map(|f| (f.name.as_str(), f)).collect();
+    for must_flag in [
+        "vec_raw_alias",
+        "opt_raw_alias",
+        "map_get_raw_alias",
+        "map_entry_raw_alias",
+        "vec_box_alias",
+        "vec_generic_raw_alias",
+        "deep_alias_raw",
+        "opt_alias_raw",
+        "match_custom_some",
+        "match_custom_ok",
+    ] {
+        assert!(
+            by_name[must_flag].diag_codes.contains(&"M_DEREF".to_owned()),
+            "{must_flag} must keep M_DEREF flagged: {:?}\n{}",
+            by_name[must_flag],
+            m.slime_source
+        );
+    }
+    assert!(
+        by_name["std_option_safe_still_clean"].clean,
+        "std Option<i32> safe ref match should stay clean: {:?}",
+        by_name["std_option_safe_still_clean"]
+    );
+}

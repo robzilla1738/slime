@@ -406,10 +406,10 @@ impl CrateIndex {
             .unwrap_or(0)
     }
 
-    /// Follows unambiguous `type Alias = Target;` aliases up to 4 hops with cycle guard.
+    /// Follows unambiguous `type Alias = Target;` aliases up to 16 hops with cycle guard.
     pub fn resolve_type_alias<'a>(&'a self, ty: &'a str) -> &'a str {
         let mut cur = ty;
-        for _ in 0..4 {
+        for _ in 0..16 {
             let bare = crate::types::strip_generic_args(cur);
             if bare != cur {
                 break;
@@ -417,7 +417,7 @@ impl CrateIndex {
             let Some(Some(next)) = self.type_aliases.get(bare) else {
                 break;
             };
-            if next == cur {
+            if next == cur || next == ty {
                 break;
             }
             cur = next.as_str();
