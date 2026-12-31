@@ -8,6 +8,7 @@
 @property unsigned attempts;
 @property bool denyMatrix;
 @property bool denyAll;
+@property bool denyPipeline;
 @end
 
 @implementation FamilyBlindDevice
@@ -28,6 +29,11 @@
     }
     return [self.hardware newLibraryWithSource:source options:options error:error];
 }
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function
+                                                            error:(NSError **)error {
+    if (self.denyPipeline) return nil;
+    return [self.hardware newComputePipelineStateWithFunction:function error:error];
+}
 @end
 
 int main(void) {
@@ -41,6 +47,10 @@ int main(void) {
         device.denyMatrix = true;
         handle_probe();
         device.denyAll = true;
+        handle_probe();
+        device.denyAll = false;
+        device.denyMatrix = false;
+        device.denyPipeline = true;
         handle_probe();
         printf("attempted=%d\n", device.attempts > 0);
         return 0;

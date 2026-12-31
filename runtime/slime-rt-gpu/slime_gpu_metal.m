@@ -114,19 +114,43 @@ static int init_queues(void) {
     return 1;
 }
 
+// A GPU outside the Apple families can still expose native SIMD operations.
+// Require the driver to build a pipeline, not just accept the shader source.
+static uint32_t pipeline_width(NSString *kernel) {
+    NSString *source = [@"#include <metal_stdlib>\nusing namespace metal;\n"
+        stringByAppendingString:kernel];
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:nil error:NULL];
+    id<MTLFunction> fn = [lib newFunctionWithName:@"probe"];
+    if (!fn) return 0;
+    id<MTLComputePipelineState> pipeline = [g_dev newComputePipelineStateWithFunction:fn error:NULL];
+    return (uint32_t)pipeline.threadExecutionWidth;
+}
+
 static void handle_probe(void) {
     const char *arch = [g_dev supportsFamily:MTLGPUFamilyApple9] ? "apple9"
                      : [g_dev supportsFamily:MTLGPUFamilyApple8] ? "apple8"
                      : [g_dev supportsFamily:MTLGPUFamilyApple7] ? "apple7"
                      : "metal";
     NSOperatingSystemVersion osver = [[NSProcessInfo processInfo] operatingSystemVersion];
-    int has_simd = [g_dev supportsFamily:MTLGPUFamilyApple7];
+    bool apple7 = [g_dev supportsFamily:MTLGPUFamilyApple7];
+    uint32_t width = apple7 ? 32 : pipeline_width(
+        @"kernel void probe(device uint *p [[buffer(0)]], uint i [[thread_position_in_grid]]) {"
+         "  uint x = p[i];"
+         "  uint mask = uint(uint64_t(simd_ballot(x != 0)));"
+         "  p[i] = simd_prefix_inclusive_sum(x) + simd_sum(x) + simd_shuffle_xor(x, 1) + mask;"
+         "}");
+    bool matrix = apple7 || pipeline_width(
+        @"kernel void probe(device float *p [[buffer(0)]]) {"
+         "  simdgroup_float8x8 a, b, c, d;"
+         "  simdgroup_load(a, p, 8); simdgroup_load(b, p+64, 8); simdgroup_load(c, p+128, 8);"
+         "  simdgroup_multiply_accumulate(d, a, b, c); simdgroup_store(d, p+192, 8);"
+         "}") != 0;
     char features[256];
     snprintf(features, sizeof(features),
              "\"storage_atomics_u32\",\"storage_atomics_i32\",\"half_float\","
              "\"storage_textures\",\"indirect_dispatch\",\"async_readback\",\"timestamp_query\",\"multi_queue\"%s%s",
-             has_simd ? ",\"subgroups\",\"subgroup_ballot\",\"subgroup_arithmetic\",\"subgroup_shuffle\"" : "",
-             has_simd ? ",\"matrix_units\"" : "");
+             width ? ",\"subgroups\",\"subgroup_ballot\",\"subgroup_arithmetic\",\"subgroup_shuffle\"" : "",
+             matrix ? ",\"matrix_units\"" : "");
     SlimeGpuProbe p = {
         .backend = "metal",
         .device_name = g_dev.name ? g_dev.name.UTF8String : "Apple Metal Device",
@@ -143,7 +167,7 @@ static void handle_probe(void) {
         .max_workgroup_y = (uint64_t)g_dev.maxThreadsPerThreadgroup.height,
         .max_workgroup_z = (uint64_t)g_dev.maxThreadsPerThreadgroup.depth,
         .max_queues = SLIME_GPU_MAX_QUEUES,
-        .subgroup_size = has_simd ? 32 : 0,
+        .subgroup_size = width,
         .features_json = features,
     };
     slime_gpu_print_probe_json(&p);

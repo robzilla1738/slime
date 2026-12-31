@@ -22,8 +22,9 @@ fn driver_checks_unknown_families_and_refuses_unavailable_operations() {
     assert!(result.status.success(), "{:?}", result.status);
     let stdout = String::from_utf8(result.stdout).expect("probe reports");
     let lines: Vec<_> = stdout.lines().collect();
-    assert_eq!(lines.len(), 5, "{stdout}");
-    assert_eq!(lines[4], "attempted=1", "{stdout}");
+    assert_eq!(lines.len(), 6, "{stdout}");
+    assert_eq!(lines[5], "attempted=1", "{stdout}");
+    assert_eq!(lines[4], lines[3], "pipeline rejection must fail closed");
     let (available, restricted, refused) = (lines[1], lines[2], lines[3]);
     for record in [available, restricted, refused] {
         assert!(record.starts_with("OK {"), "{record}");
