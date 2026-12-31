@@ -1201,6 +1201,16 @@
    "reviewer": "y08-reviewer",
    "second": "y08-second-reviewer"
   },
+  "Y09": {
+   "at": "2026-12-31T21:13:47Z",
+   "author": "helium-y09",
+   "commit": "bfe09a4cbb14b94b7dca89a69b382515a03afc3c",
+   "evidence": "docs/v0.1.0/evidence/orders/Y09/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: 1M-line completion_ms measured 53.63 ms under concurrent swarm load (3.63 ms over the 50 ms target); GUI editor apps (VS Code desktop, Zed, JetBrains IDE, Emacs GUI) not installed on macOS host (Neovim v0.13.0 run natively, vscode-slime/src/extension.js exercised live in Node with vscode API shim against slime lsp); macOS ARM64 only (Linux x86-64 and Windows x86-64 CI/measurements open); full 20-developer trials and peer-language workflow benchmarks (A23/A25/A26) deferred to downstream qualification (T09/Q10)",
+   "reviewer": "helium-cedar",
+   "second": "helium-spruce"
+  },
   "Z01": {
    "at": "2026-12-30T16:11:08Z",
    "author": "z01-builder",
@@ -1259,42 +1269,6 @@
     "crates/slime-mir/src/cleanup/mod.rs",
     "crates/slime-mir/tests",
     "tools/check_jit_asan.sh"
-   ]
-  },
-  "Y09": {
-   "agent": "helium-y09",
-   "branch": "v0.1.0/work/Y09-make-a-large-codebase-pleasant-to-change",
-   "commit": "6acec4497ea0283a04881cfcf1b00f5d029a1f9c",
-   "evidence": "docs/v0.1.0/evidence/orders/Y09/README.md",
-   "returned": "Independent review (helium-cedar) found 1 semantic wrong-result bug in plan_inline plus 1 merge conflict against origin/v0.1.0/integration (78d5e6c7, post-C05 PR #505): (1) crates/slime-db/src/refactor.rs:1076-1127 (plan_inline Case 1 inline-local): inlining 'let t = v + 1' in 'fn g() -> i32 { let mut v = 1; let t = v + 1; v = 10; t }' silently produces 'let mut v = 1; v = 10; (v + 1)', changing the return value from 2 to 11. Must refuse (Err) whenever any free variable referenced by init_expr is mutated/reassigned or shadowed between let_stmt and any use, or when init_expr may have side effects even for uses.len() == 1 (reordering effects across statements). (2) Merge conflict against origin/v0.1.0/integration (78d5e6c7): crates/slime-cli/tests/golden/commands/completions/output.txt has a content conflict from C05 PR #505; merge latest origin/v0.1.0/integration, resolve cleanly (keeping both verify-contracts and Y09 commands), and verify completion golden passes. Non-blocking notes: plan_inline Case 2 wraps only Binary args at line 1189 (missing Range/If) and remove_def uses remaining.len() <= 2 without guarding pub/multiple refs; commands/fmt/mod.rs:106 drops thread join() Err silently; also note honest busy-host completion_ms (53.63 ms vs 50 ms), GUI editor absence, and macOS-only run will need --missed + --second at acceptance.",
-   "since": "2026-12-31T19:58:41Z",
-   "submitted": "2026-12-31T20:57:04Z",
-   "writes": [
-    "bench/v010/y09",
-    "crates/slime-cli/src/commands/doc",
-    "crates/slime-cli/src/commands/fmt",
-    "crates/slime-cli/src/commands/lint",
-    "crates/slime-cli/src/commands/lsp",
-    "crates/slime-cli/src/commands/query",
-    "crates/slime-cli/src/commands/refactor",
-    "crates/slime-cli/src/doc_gen.rs",
-    "crates/slime-cli/src/fix.rs",
-    "crates/slime-cli/src/lint.rs",
-    "crates/slime-cli/src/mcp.rs",
-    "crates/slime-cli/src/refactor.rs",
-    "crates/slime-cli/tests/golden/commands/completions",
-    "crates/slime-cli/tests/golden/commands/doc",
-    "crates/slime-cli/tests/golden/commands/lint",
-    "crates/slime-cli/tests/golden/commands/lsp",
-    "crates/slime-cli/tests/golden/commands/mcp",
-    "crates/slime-cli/tests/golden/commands/query",
-    "crates/slime-cli/tests/golden/commands/refactor",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-db",
-    "crates/slime-lsp",
-    "docs/v0.1.0/evidence/orders/Y09",
-    "editors",
-    "packages/slime_lints"
    ]
   },
   "Y10": {
