@@ -100,11 +100,12 @@ fn unused_features_add_zero_web_bytes_and_reachable_trap_keeps_message() {
         "@export\npub fn answer(x: i32) -> i32 { x + 1 }\npub fn main() -> i32 { answer(41) }\n",
     ).expect("write min src");
 
+    let lens_raw = lens.display().to_string();
+    let lens_toml = lens_raw.strip_prefix(r"\\?\").unwrap_or(&lens_raw).replace('\\', "/");
     fs::write(
         full.join("slime.toml"),
         format!(
-            "[package]\nname = \"pure\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[lib]\npath = \"src/lib.slime\"\n[dependencies]\nlens_core = {{ path = \"{}\" }}\n",
-            lens.display()
+            "[package]\nname = \"pure\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[lib]\npath = \"src/lib.slime\"\n[dependencies]\nlens_core = {{ path = \"{lens_toml}\" }}\n"
         ),
     ).expect("write full toml");
     fs::write(

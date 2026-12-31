@@ -49,6 +49,8 @@ impl Units {
         let root = env::var_os("SLIME_CACHE_DIR")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/slime")))
+            .or_else(|| env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("slime/cache")))
+            .or_else(|| env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".cache/slime")))
             .ok_or(io::ErrorKind::NotFound)?
             .join("llvm-units-v2");
         let key = Key::compiler("slime-units-v2")?;

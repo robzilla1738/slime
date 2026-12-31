@@ -168,8 +168,12 @@ fn build_shared_core(dir: &Path, module: &ExportModule) -> PathBuf {
     fs::write(dir.join("slime_p07_conformance.h"), emit_conformance_c_header()).expect("write conf h");
     fs::write(dir.join("p07core.c"), core_c_impl()).expect("write p07core.c");
     let lib = dir.join(dylib_name("p07core"));
-    let out = Command::new("clang")
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
+    let mut cc = Command::new("clang");
+    cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
+    if !cfg!(windows) {
+        cc.arg("-fPIC");
+    }
+    let out = cc
         .arg(dir.join("p07core.c"))
         .arg("-o")
         .arg(&lib)
@@ -351,7 +355,7 @@ print("PYTHON_OK")
         let node_test = format!(
             r#"
 import assert from "node:assert/strict";
-import {{ loadP07core, createCancelToken, retainBuffer, checkThreadAffinity, threadAffinityOwner }} from "{node_dir}/p07core.mjs";
+import {{ loadP07core, createCancelToken, retainBuffer, checkThreadAffinity, threadAffinityOwner }} from "./p07core.mjs";
 
 function lebU(n) {{
   const out = [];
@@ -550,7 +554,6 @@ checkThreadAffinity(threadAffinityOwner);
 assert.throws(() => checkThreadAffinity(Symbol("other")), /affinity/);
 console.log("NODE_OK");
 "#,
-            node_dir = node_dir.display(),
         );
         fs::write(node_dir.join("run.mjs"), node_test).expect("p07 test");
         let out = run_cmd(
@@ -781,7 +784,11 @@ class Program {{
         if has_jni_headers {
             let mut jni_cc = Command::new("clang");
             jni_cc
-                .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
+                .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
+            if !cfg!(windows) {
+                jni_cc.arg("-fPIC");
+            }
+            jni_cc
                 .arg(format!("-I{}", inc1.display()));
             if inc2.exists() {
                 jni_cc.arg(format!("-I{}", inc2.display()));
@@ -1013,10 +1020,9 @@ fn p07_abi_v1_ts_envelopes_compile_and_run_in_node() {
 
     // Compile a real minimal WebAssembly module with exported memory and echo functions
     // and exercise OwnedBuffer, AbiError (UTF-8 message), Callback, and AsyncCompletion live.
-    let run_mjs = format!(
-        r#"
+    let run_mjs = r#"
 import assert from "node:assert/strict";
-import {{ loadCbmod }} from "{dir}/cbmod.mjs";
+import { loadCbmod } from "./cbmod.mjs";
 
 // Minimal valid WASM binary exporting:
 // - memory (1 page)
@@ -1059,9 +1065,9 @@ const wasmBytes = new Uint8Array([
 ]);
 
 const mod = await loadCbmod(wasmBytes);
-const owned = mod.echo_owned({{
+const owned = mod.echo_owned({
   ptr: 0x100, len: 12, cap: 32, align: 8, flags: 1, ownerId: 0x0102030405060708n, freed: true, vtable: 0x200, ctx: 0x300,
-}});
+});
 assert.equal(owned.ptr, 0x100);
 assert.equal(owned.len, 12);
 assert.equal(owned.cap, 32);
@@ -1072,7 +1078,7 @@ assert.equal(owned.ownerId, 0x0102030405060708n);
 assert.equal(owned.vtable, 0x200);
 assert.equal(owned.ctx, 0x300);
 
-const err = mod.echo_err({{ code: -7, trapCode: 3, domain: 2, requiredLen: 99n, message: "érror-ok" }});
+const err = mod.echo_err({ code: -7, trapCode: 3, domain: 2, requiredLen: 99n, message: "érror-ok" });
 assert.equal(err.code, -7);
 assert.equal(err.trapCode, 3);
 assert.equal(err.domain, 2);
@@ -1083,9 +1089,9 @@ let syncDropped = 0;
 let asyncDropped = 0;
 let asyncPayload = null;
 const rc = mod.run_cb(
-  {{ fn: () => 7, dropCtx: () => {{ syncDropped++; }}, threadSafe: true, reentrant: false }},
-  {{ onComplete: (_e, bytes) => {{ asyncPayload = bytes; }}, dropCtx: () => {{ asyncDropped++; }} }},
-  {{ ptr: 0, cap: 0, len: 0, align: 1 }},
+  { fn: () => 7, dropCtx: () => { syncDropped++; }, threadSafe: true, reentrant: false },
+  { onComplete: (_e, bytes) => { asyncPayload = bytes; }, dropCtx: () => { asyncDropped++; } },
+  { ptr: 0, cap: 0, len: 0, align: 1 },
   owned,
   err,
 );
@@ -1100,9 +1106,7 @@ assert.deepEqual(asyncPayload, new Uint8Array([9, 8]));
 assert.equal(asyncDropped, 1, "async completion drops once after invoke");
 assert.throws(() => mod.callbacks.invoke(doneId, null, new Uint8Array()), /already dropped|unknown callback/);
 console.log("TS_ABI_V1_OK");
-"#,
-        dir = dir.0.display()
-    );
+"#;
     fs::write(dir.0.join("run_cb.mjs"), run_mjs).expect("write run_cb.mjs");
     let out = run_cmd(Command::new("node").arg(dir.0.join("run_cb.mjs")), "node cbmod e2e");
     assert!(out.contains("TS_ABI_V1_OK"), "stdout={out}");
@@ -1675,9 +1679,14 @@ inline void free_bump(int &val) noexcept { val += 7; }
     let abi_o = dir.0.join("slime_abi_v1.o");
     let calc_lib = dir.0.join(dylib_name("calc_cpp"));
     fs::write(&calc_cpp, &calc_bound.c_shim_cpp).expect("write calc_shim.cpp");
+    let mut calc_cc = Command::new("clang++");
+    calc_cc.args(["-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror"]);
+    if !cfg!(windows) {
+        calc_cc.arg("-fPIC");
+    }
     run_cmd(
-        Command::new("clang++")
-            .args(["-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-c"])
+        calc_cc
+            .arg("-c")
             .arg(format!("-I{}", dir.0.display()))
             .arg(format!("-I{}", rt_dir.display()))
             .arg(&calc_cpp)
@@ -1685,9 +1694,14 @@ inline void free_bump(int &val) noexcept { val += 7; }
             .arg(&calc_cpp_o),
         "compile calc_shim.cpp",
     );
+    let mut abi_cc = Command::new("clang");
+    abi_cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]);
+    if !cfg!(windows) {
+        abi_cc.arg("-fPIC");
+    }
     run_cmd(
-        Command::new("clang")
-            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-c"])
+        abi_cc
+            .arg("-c")
             .arg(format!("-I{}", rt_dir.display()))
             .arg(rt_dir.join("slime_abi_v1.c"))
             .arg("-o")
@@ -2029,9 +2043,13 @@ void reg_logger(int (*cb)(const char *fmt, ...)) { (void)cb; }
 
     fs::write(dir.0.join("vmath_tramp.c"), &tramp_c).expect("write tramp");
     let lib = dir.0.join(dylib_name("vmath"));
+    let mut vmath_cc = Command::new("clang");
+    vmath_cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
+    if !cfg!(windows) {
+        vmath_cc.arg("-fPIC");
+    }
     run_cmd(
-        Command::new("clang")
-            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
+        vmath_cc
             .arg(format!("-I{}", dir.0.display()))
             .arg(&src)
             .arg(dir.0.join("vmath_tramp.c"))
@@ -2217,9 +2235,13 @@ void i06_complete_once(SlimeAsyncCompletion_U64 ac, uint64_t val) {
 "#;
     fs::write(dir.0.join("i06rich.c"), c_impl).expect("write c");
     let lib = dir.0.join(dylib_name("i06rich"));
+    let mut rich_cc = Command::new("clang");
+    rich_cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
+    if !cfg!(windows) {
+        rich_cc.arg("-fPIC");
+    }
     run_cmd(
-        Command::new("clang")
-            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
+        rich_cc
             .arg(dir.0.join("i06rich.c"))
             .arg("-o")
             .arg(&lib),
@@ -2467,8 +2489,11 @@ Console.WriteLine("I06_CS_OK");
             fs::write(jdir.join("i06rich_jni.c"), &kt.jni_c_src).expect("jni c");
             let jni_lib = jdir.join(dylib_name("i06rich_jni"));
             let mut cc = Command::new("clang");
-            cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
-                .arg(format!("-I{}", inc1.display()));
+            cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
+            if !cfg!(windows) {
+                cc.arg("-fPIC");
+            }
+            cc.arg(format!("-I{}", inc1.display()));
             if inc2.exists() { cc.arg(format!("-I{}", inc2.display())); }
             cc.arg(jdir.join("i06rich_jni.c"))
                 .arg(&lib)
