@@ -21,9 +21,17 @@ export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
 if [[ "$platform" == macos-* ]]; then
   export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed
 fi
-build=(cargo build --locked --release -p slime-cli --bin slime)
+args=(--locked --release -p slime-cli --bin slime --message-format=json-render-diagnostics)
+build=(cargo build "${args[@]}")
 case "$profile" in
-  standard) ;;
+  standard)
+    if [[ "$platform" == linux-x86_64 ]]; then
+      # Group similar functions within DEFLATE's 32 KiB window. Restrict
+      # section ordering to the final link of the installer executable.
+      build=(cargo rustc "${args[@]}" --
+        '-Clink-arg=-Wl,--bp-compression-sort-section=.text.*')
+    fi
+    ;;
   compact)
     export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
     build+=(--offline --config tools/dist/linux-kit.toml)
@@ -39,4 +47,4 @@ case "$profile" in
     ;;
   *) echo "Unknown compiler profile $profile" >&2; exit 2 ;;
 esac
-"${build[@]}" --message-format=json-render-diagnostics | python3 -B tools/dist/compiler_path.py
+"${build[@]}" | python3 -B tools/dist/compiler_path.py

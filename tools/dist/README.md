@@ -28,6 +28,10 @@ host. Neither script publishes a release.
   `llvm-23`, `clang-23`, `lld-23` and `libclang-rt-23-dev`. Put
   `/usr/lib/llvm-23/bin` first on `PATH` so the unversioned tools resolve
   to that installation.
+- The standard Linux x86-64 installer keeps the workspace release profile.
+  Its final link uses LLD to group similar functions for gzip compression.
+  A separate `standard` directory under the Cargo target directory keeps
+  this installer executable separate from the release CLI used for timing.
 - For the offline SDK kit (Linux and macOS), `package-kit.sh` enables fat
   LTO and one codegen unit for the Rust release compiler while retaining
   unwinding and the compiler backends. [Kit overrides](linux-kit.toml),
