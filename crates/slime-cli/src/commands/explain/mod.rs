@@ -12,16 +12,28 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
                   [--target-cpu generic|x86-64-v3|apple-m1|native]
                   [--simd128|--no-simd128] [--json]
                                                  Explain MIR, traps, allocs, SIMD, bytes, and GPU bindings"## },
+        HelpBlock { order: 18, text: r##"  explain perf <file|pkg|recording.slimerun|trace.json> [--fn NAME] [--view all|time|alloc|cache|lock|gpu]
+               [--trace FILE] [--compare AFTER] [--expect-cause CAUSE] [--budget KEY=LIMIT]...
+               [--independent-counters FILE] [--artifact FILE] [--run] [--json]
+                                                 Explain performance, transfers, readbacks, and slow spots"## },
     ],
     options: &[
         OptionSpec { flags: &[r##"--list"##], value: None, help: r##"List all error codes and documentation topics"## },
         OptionSpec { flags: &[r##"--json"##], value: None, help: r##"Emit JSON output"## },
-        OptionSpec { flags: &[r##"--fn"##], value: Some(r##"NAME"##), help: r##"Function for codegen explanation"## },
-        OptionSpec { flags: &[r##"--target"##], value: Some(r##"TARGET"##), help: r##"Codegen target native|web|gpu"## },
+        OptionSpec { flags: &[r##"--fn"##], value: Some(r##"NAME"##), help: r##"Function for codegen or perf explanation"## },
+        OptionSpec { flags: &[r##"--target"##], value: Some(r##"TARGET"##), help: r##"Codegen or perf target native|web|gpu"## },
         OptionSpec { flags: &[r##"--opt"##], value: Some(r##"LEVEL"##), help: r##"Optimization speed|size|none"## },
-        OptionSpec { flags: &[r##"--target-cpu"##], value: Some(r##"CPU"##), help: r##"Target CPU for codegen explanation"## },
-        OptionSpec { flags: &[r##"--simd128"##], value: None, help: r##"Enable SIMD128 in codegen explanation"## },
-        OptionSpec { flags: &[r##"--no-simd128"##], value: None, help: r##"Disable SIMD128 in codegen explanation"## },
+        OptionSpec { flags: &[r##"--target-cpu"##], value: Some(r##"CPU"##), help: r##"Target CPU for codegen or perf explanation"## },
+        OptionSpec { flags: &[r##"--simd128"##], value: None, help: r##"Enable SIMD128 in codegen or perf explanation"## },
+        OptionSpec { flags: &[r##"--no-simd128"##], value: None, help: r##"Disable SIMD128 in codegen or perf explanation"## },
+        OptionSpec { flags: &[r##"--view"##], value: Some(r##"VIEW"##), help: r##"Perf view all|time|alloc|cache|lock|gpu"## },
+        OptionSpec { flags: &[r##"--trace"##], value: Some(r##"FILE"##), help: r##"Perf trace or recording file"## },
+        OptionSpec { flags: &[r##"--compare"##], value: Some(r##"AFTER"##), help: r##"Compare perf against a candidate file or recording"## },
+        OptionSpec { flags: &[r##"--expect-cause"##], value: Some(r##"CAUSE"##), help: r##"Assert the top ranked perf cause"## },
+        OptionSpec { flags: &[r##"--budget"##], value: Some(r##"KEY=LIMIT"##), help: r##"Enforce a perf budget"## },
+        OptionSpec { flags: &[r##"--independent-counters"##], value: Some(r##"FILE"##), help: r##"Cross-check transfers against independent counters JSON"## },
+        OptionSpec { flags: &[r##"--artifact"##], value: Some(r##"FILE"##), help: r##"Built artifact path to inspect in perf explanation"## },
+        OptionSpec { flags: &[r##"--run"##], value: None, help: r##"Execute the target program to collect measured perf counters"## },
     ],
     json: JsonSpec::Flag { flag: "--json", schema: "schema_version,kind,code|topic,summary,fix,failing,fixed|body" },
     agent: Some(AgentToolSpec {

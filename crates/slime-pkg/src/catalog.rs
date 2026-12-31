@@ -807,6 +807,139 @@ impl PackageCatalog {
     }
 }
 
+impl CatalogEntry {
+    /// Formats deterministic, path-sanitized JSON for a single catalog entry.
+    pub fn to_json(&self) -> String {
+        entry_to_json(self)
+    }
+
+    /// Formats a detailed human-readable package summary.
+    pub fn to_human(&self) -> String {
+        let mut out = String::new();
+        let targets: Vec<&str> = self.targets.iter().map(|t| t.as_str()).collect();
+        let _ = writeln!(out, "{}@{} [{}]", self.name, self.version, targets.join(", "));
+        if let Some(summary) = &self.maintenance.readme_summary {
+            let _ = writeln!(out, "  summary: {summary}");
+        }
+        let _ = writeln!(
+            out,
+            "  size: {} B source, {} non-blank loc, {} file(s)",
+            self.size.source_bytes, self.size.non_blank_loc, self.size.file_count
+        );
+        let caps = if self.transitive_capabilities.is_empty() {
+            "none (grant-free)".to_owned()
+        } else {
+            self.transitive_capabilities.join(", ")
+        };
+        let _ = writeln!(out, "  capabilities: {caps}");
+        let _ = writeln!(
+            out,
+            "  trust: foreign={} trusted_modules=[{}] links=[{}] host_tools=[{}]",
+            self.is_foreign(),
+            self.trusted_modules.join(", "),
+            self.transitive_links.join(", "),
+            self.transitive_host_tools.join(", ")
+        );
+        if let Some(reg) = &self.registry {
+            let owner_revoked = reg
+                .owner_pubkey
+                .as_deref()
+                .is_some_and(|k| reg.revoked_keys.iter().any(|r| r == k));
+            let _ = writeln!(
+                out,
+                "  registry: owner={} owner_revoked={} revoked_keys={} versions={}",
+                reg.owner_pubkey.as_deref().unwrap_or("none"),
+                owner_revoked,
+                reg.revoked_keys.len(),
+                reg.versions.len()
+            );
+        }
+        if !self.advisories.is_empty() {
+            let ids: Vec<&str> = self.advisories.iter().map(|a| a.advisory.id.as_str()).collect();
+            let _ = writeln!(out, "  advisories: [{}]", ids.join(", "));
+        }
+        let _ = writeln!(out, "  symbols ({}):", self.symbols.len());
+        for sym in &self.symbols {
+            let doc = sym.doc.as_deref().unwrap_or("");
+            if doc.is_empty() {
+                let _ = writeln!(out, "    {}", sym.signature);
+            } else {
+                let _ = writeln!(out, "    {}  // {doc}", sym.signature);
+            }
+        }
+        if !self.examples.is_empty() {
+            let _ = writeln!(out, "  examples ({}):", self.examples.len());
+            for ex in &self.examples {
+                let _ = writeln!(out, "    {}", ex.path);
+            }
+        }
+        out
+    }
+}
+
+impl CatalogSearchHit {
+    /// Formats deterministic JSON for a ranked catalog search hit.
+    pub fn to_json(&self) -> String {
+        format!(
+            r#"{{"name":"{}","version":"{}","score":{},"supported_on_target":{},"reasons":[{}],"matched_symbols":[{}]}}"#,
+            json_escape(&self.name),
+            json_escape(&self.version),
+            self.score,
+            self.supported_on_target,
+            json_str_list(&self.reasons),
+            json_str_list(&self.matched_symbols),
+        )
+    }
+}
+
+impl InstallPreflight {
+    /// Formats deterministic JSON for an install trust/preflight decision.
+    pub fn to_json(&self) -> String {
+        let fmt_paths = |map: &BTreeMap<String, Vec<String>>| -> String {
+            let items: Vec<String> = map
+                .iter()
+                .map(|(k, path)| format!(r#""{}":[{}]"#, json_escape(k), json_str_list(path)))
+                .collect();
+            format!("{{{}}}", items.join(","))
+        };
+        format!(
+            r#"{{"package":"{}","version":"{}","host_target":"{}","allowed":{},"supported_target":{},"yanked":{},"owner_revoked":{},"blocking_advisories":[{}],"missing_capabilities":{},"requires_trusted":[{}],"missing_host_tools":{},"missing_links":{},"install_actions":[{}],"symlinks":[{}],"reasons":[{}]}}"#,
+            json_escape(&self.package),
+            json_escape(&self.version),
+            self.host_target.as_str(),
+            self.allowed,
+            self.supported_target,
+            self.yanked,
+            self.owner_revoked,
+            json_str_list(&self.blocking_advisories),
+            fmt_paths(&self.missing_capabilities),
+            json_str_list(&self.requires_trusted),
+            fmt_paths(&self.missing_host_tools),
+            fmt_paths(&self.missing_links),
+            json_str_list(&self.install_actions),
+            json_str_list(&self.symlinks),
+            json_str_list(&self.reasons),
+        )
+    }
+
+    /// Formats a human-readable pre-install trust decision.
+    pub fn to_human(&self) -> String {
+        let mut out = String::new();
+        let verdict = if self.allowed { "ALLOWED" } else { "BLOCKED" };
+        let _ = writeln!(
+            out,
+            "trust {}@{} ({}): {verdict}",
+            self.package,
+            self.version,
+            self.host_target.as_str()
+        );
+        for reason in &self.reasons {
+            let _ = writeln!(out, "  - {reason}");
+        }
+        out
+    }
+}
+
 fn is_version_yanked(entry: &CatalogEntry, version: &str) -> bool {
     entry
         .registry

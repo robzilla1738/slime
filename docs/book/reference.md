@@ -1,6 +1,6 @@
 # Slime Quick Reference
 
-Use `slime explain <code>` (or the browser playground Diagnostics pane, or VS Code `Slime: Explain Error Code or Topic`) for exact offline recovery guidance on the 253 cataloged compiler error codes and language/stdlib topics.
+Use `slime explain <code>` (or `docs/book/offline-help.html`, or VS Code `Slime: Explain Error Code or Topic`) for exact offline recovery guidance across every cataloged compiler error code and language/stdlib topic in [the generated diagnostics catalog](../spec/generated/diagnostics.md).
 
 ## Core language
 
@@ -51,8 +51,14 @@ test "edition 0.5 formatting" {
 | `E_ALLOC_IN_NO_ALLOC` | Allocation inside `@no_alloc` | Use `try_push`, `try_insert`, or fixed arrays |
 | `E_LINEAR_UNCONSUMED` | `@linear` handle not consumed | Consume via `take self` on every branch |
 
-## Standard library modules (`std.*`)
+## Generated catalogs (single source of truth)
 
-`std.a11y`, `std.arrow`, `std.assets`, `std.audio`, `std.bitset`, `std.cli`, `std.collections`, `std.color`, `std.compress`, `std.csv`, `std.grad`, `std.graph`, `std.hash`, `std.http`, `std.interner`, `std.io`, `std.io_stream`, `std.iter`, `std.json`, `std.map`, `std.math`, `std.msgpack`, `std.option`, `std.ordered_map`, `std.parquet`, `std.path`, `std.physics2d`, `std.protobuf`, `std.rand`, `std.render`, `std.result`, `std.ring`, `std.rpc`, `std.serde`, `std.set`, `std.sim`, `std.simd`, `std.slotmap`, `std.smallvec`, `std.sql`, `std.store`, `std.str`, `std.stream`, `std.tar`, `std.term`, `std.time`, `std.toml`, `std.ui`, `std.utf8`, `std.vec`, `std.verify`, `std.wire`, `std.ws`, `std.xml`, `std.yaml`, `std.zip`.
+Counts, versions, CLI commands, targets, diagnostics, and standard-library/package inventories are generated directly from compiler and workspace sources (`python3 tools/spec_facts.py --check`):
 
-See also: `docs/spec/` (full language specification) and `skills/slime/SKILL.md` (agent guide).
+- [Standard library and packages catalog](../spec/generated/stdlib-and-packages.md)
+- [CLI and MCP catalog](../spec/generated/cli-and-mcp.md)
+- [Diagnostics catalog](../spec/generated/diagnostics.md)
+- [Targets catalog](../spec/generated/targets.md)
+- [Trap codes and ABI catalog](../spec/generated/trap-codes-and-abi.md)
+- [Full language specification](../spec/00-overview.md) and [agent guide](../../skills/slime/SKILL.md)
+- [Searchable offline manual](offline-help.html) (rebuild with `python3 tools/q05/build_offline_help.py --write`)
