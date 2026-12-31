@@ -1350,6 +1350,16 @@
    "reviewer": "helium-maple",
    "second": "helium-birch"
   },
+  "Y12": {
+   "at": "2026-12-31T22:41:08Z",
+   "author": "helium-y03",
+   "commit": "c0dd7eca48c5c3cf84fe0f8c5941c8eca104c70b",
+   "evidence": "docs/v0.1.0/evidence/orders/Y12/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: adoption_gate_passed=false (blood_passed=false, rust_passed=false, external_switch_teams_completed=0, external_upgrade_teams_completed=0, A23/A25/A26 external studies open): single busy macOS host only (no Linux/Windows run; no quiet-host A25 >=20% intervals, slime/rust compile_ms 1.2456x slower), blood 0.0.19 used vs 0.0.22 register pin (blood_version_skew=true), and A42 remains constrained by Z01's 0/26 SLIME-26 / 0/100 OPEN-100 baseline; 9 owned losses recorded.. Also open: people: two outside teams that keep the moved part through an upgrade",
+   "reviewer": "helium-birch",
+   "second": "helium-aspen"
+  },
   "Z01": {
    "at": "2026-12-30T16:11:08Z",
    "author": "z01-builder",
@@ -1401,19 +1411,5 @@
    "second": "helium-birch"
   }
  },
- "review": {
-  "Y12": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/Y12-earn-the-switch-from-blood-and-rust",
-   "commit": "d0929abec47aa5ca1240edd5eaf775cfa7900a32",
-   "evidence": "docs/v0.1.0/evidence/orders/Y12/README.md",
-   "returned": "PR #556 (40a87f65): Blind adversarial test test_review_birch_y12_adversarial.py caught 3 fail-closed bugs: (1) verify_y12.py:29-35 never checks expected_stdout == stdouts['slime'], peers[k].stdout_sha256, peer timing/size finiteness/positivity (-1/0/NaN/Inf accepted), or ratios_slime_over_peer; (2) verify_y12.py:44-59 checks len==18/12 instead of exact PREREQ_ORDERS/JOURNEY_PATHS keysets (replacing Y01 with FAKE_ORDER passes) and does not reject symlinks, .., or absolute paths on info['path']; (3) protocol.py:242 checks ext_switch==0 but omits ext_upgrade==0 (external_switch_teams_completed=1, external_upgrade_teams_completed=0, per_peer_gates.rust.gate_passed=true passes evaluate_report) and protocol.py:169 does not reject bool for team counts.",
-   "since": "2026-12-31T22:25:17Z",
-   "submitted": "2026-12-31T22:36:35Z",
-   "writes": [
-    "bench/v010/y12",
-    "docs/v0.1.0/evidence/orders/Y12"
-   ]
-  }
- }
+ "review": {}
 }
