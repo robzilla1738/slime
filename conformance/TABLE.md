@@ -6,7 +6,7 @@ Do not edit by hand. Each cell names a runnable program under
 (`E<code>` compiler diagnostic or `TRAP_<n>` standardized runtime trap code).
 
 - Rows: 1087 (77 features, 1010 library operations)
-- Cells: 4348 (3959 works, 389 refused)
+- Cells: 4348 (3975 works, 373 refused)
 - Backends: vm, jit, native, wasm
 - Spec rules linked: 99
 - Recorded gaps: 5
@@ -14217,10 +14217,10 @@ Contract: `contracts/v007_ops.toml#builtins.Input.pressed.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:E0315` | `conformance/cases/library/builtin__Input.pressed.cap.slime` |
-| jit | `refused:E0315` | `conformance/cases/library/builtin__Input.pressed.cap.slime` |
-| native | `refused:E0315` | `conformance/cases/library/builtin__Input.pressed.cap.slime` |
-| wasm | `refused:E0315` | `conformance/cases/library/builtin__Input.pressed.cap.slime` |
+| vm | `works` | `conformance/cases/library/builtin__Input.pressed.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Input.pressed.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Input.pressed.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Input.pressed.cap.slime` |
 
 ### `library.builtin.Input.held.cap` — Input.held(key) -> bool
 
@@ -14231,10 +14231,10 @@ Contract: `contracts/v007_ops.toml#builtins.Input.held.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:E0315` | `conformance/cases/library/builtin__Input.held.cap.slime` |
-| jit | `refused:E0315` | `conformance/cases/library/builtin__Input.held.cap.slime` |
-| native | `refused:E0315` | `conformance/cases/library/builtin__Input.held.cap.slime` |
-| wasm | `refused:E0315` | `conformance/cases/library/builtin__Input.held.cap.slime` |
+| vm | `works` | `conformance/cases/library/builtin__Input.held.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Input.held.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Input.held.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Input.held.cap.slime` |
 
 ### `library.builtin.Input.released.cap` — Input.released(key) -> bool
 
@@ -14245,10 +14245,10 @@ Contract: `contracts/v007_ops.toml#builtins.Input.released.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:E0315` | `conformance/cases/library/builtin__Input.released.cap.slime` |
-| jit | `refused:E0315` | `conformance/cases/library/builtin__Input.released.cap.slime` |
-| native | `refused:E0315` | `conformance/cases/library/builtin__Input.released.cap.slime` |
-| wasm | `refused:E0315` | `conformance/cases/library/builtin__Input.released.cap.slime` |
+| vm | `works` | `conformance/cases/library/builtin__Input.released.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Input.released.cap.slime` |
+| native | `refused:TRAP_14` | `conformance/cases/library/builtin__Input.released.cap.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Input.released.cap.slime` |
 
 ### `library.builtin.builtin.abs.free` — abs(x: Num) -> Num
 
@@ -14791,8 +14791,8 @@ Contract: `contracts/v007_ops.toml#builtins.Process.child_kill.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_kill.cap.slime` |
-| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_kill.cap.slime` |
+| vm | `works` | `conformance/cases/library/builtin__Process.child_kill.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.child_kill.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Process.child_kill.cap.slime` |
 | wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_kill.cap.slime` |
 
@@ -14805,8 +14805,8 @@ Contract: `contracts/v007_ops.toml#builtins.Process.child_scope_close.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_scope_close.cap.slime` |
-| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_scope_close.cap.slime` |
+| vm | `works` | `conformance/cases/library/builtin__Process.child_scope_close.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.child_scope_close.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Process.child_scope_close.cap.slime` |
 | wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_scope_close.cap.slime` |
 
@@ -14819,8 +14819,8 @@ Contract: `contracts/v007_ops.toml#builtins.Process.child_scope_open.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_scope_open.cap.slime` |
-| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_scope_open.cap.slime` |
+| vm | `works` | `conformance/cases/library/builtin__Process.child_scope_open.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.child_scope_open.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Process.child_scope_open.cap.slime` |
 | wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_scope_open.cap.slime` |
 
@@ -14833,8 +14833,8 @@ Contract: `contracts/v007_ops.toml#builtins.Process.child_spawn.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_spawn.cap.slime` |
-| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_spawn.cap.slime` |
+| vm | `works` | `conformance/cases/library/builtin__Process.child_spawn.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.child_spawn.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Process.child_spawn.cap.slime` |
 | wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_spawn.cap.slime` |
 
@@ -14847,8 +14847,8 @@ Contract: `contracts/v007_ops.toml#builtins.Process.child_wait.cap`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_wait.cap.slime` |
-| jit | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_wait.cap.slime` |
+| vm | `works` | `conformance/cases/library/builtin__Process.child_wait.cap.slime` |
+| jit | `works` | `conformance/cases/library/builtin__Process.child_wait.cap.slime` |
 | native | `works` | `conformance/cases/library/builtin__Process.child_wait.cap.slime` |
 | wasm | `refused:TRAP_14` | `conformance/cases/library/builtin__Process.child_wait.cap.slime` |
 

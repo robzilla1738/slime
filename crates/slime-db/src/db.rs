@@ -1496,10 +1496,15 @@ impl SlimeDb {
                     .as_slice()
                     .iter()
                     .all(|d| can_shift_diagnostic(d, &edit.old_range, delta));
-                let mir_ok = old
-                    .verified
-                    .as_ref()
-                    .map_or(true, |m| can_shift_mir_spans_from(m, fid, old_end, delta));
+                // Embedded std and compiler float_fmt items share `fid` in MIR
+                // without a `from_std` flag, so never shift MIR spans in place
+                // when either is present.
+                let mir_ok = old.verified.as_ref().map_or(true, |m| {
+                    !old.hir.defs.iter().any(|d| d.from_std)
+                        && !old.hir.fns.values().any(|f| f.from_std)
+                        && !m.functions.iter().any(|f| f.name.starts_with("__slime.float_fmt."))
+                        && can_shift_mir_spans_from(m, fid, old_end, delta)
+                });
                 diags_ok
                     && mir_ok
                     && old.index.can_shift_spans_from(fid, old_end, delta)

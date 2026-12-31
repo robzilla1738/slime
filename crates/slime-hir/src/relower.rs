@@ -104,6 +104,9 @@ pub fn relower_module(
         return Err(RelowerFallback);
     }
     if edit.old_items.is_empty() && edit.new_item_count == 0 {
+        if edit.byte_delta != 0 {
+            return Err(RelowerFallback);
+        }
         return Ok((
             hir,
             RelowerSummary {
