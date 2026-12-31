@@ -1,4 +1,6 @@
 //! Compare checked source contracts and replay known consumers without touching their locks.
+mod semantic;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -135,6 +137,19 @@ pub fn compare_upgrade_with_repin(
     consumers: &[PathBuf],
     repin: bool,
 ) -> Result<UpgradeReport, String> {
+    compare_upgrade_with_checks(old, new, consumers, repin, |_, _| Ok(Vec::new()))
+}
+
+/// Check the exact package graphs used in the comparison. Called once for
+/// each common target, then for every successfully substituted consumer.
+/// The caller can replay against both verified images before changing any pins.
+pub fn compare_upgrade_with_checks(
+    old: &Path,
+    new: &Path,
+    consumers: &[PathBuf],
+    repin: bool,
+    mut observe: impl FnMut(&CompiledPackage, &CompiledPackage) -> Result<Vec<ContractChange>, String>,
+) -> Result<UpgradeReport, String> {
     let baseline = metadata(old)?;
     let candidate = metadata(new)?;
     if baseline.name != candidate.name {
@@ -183,6 +198,10 @@ pub fn compare_upgrade_with_repin(
             digests.insert(target, pkg.graph.packages[&report.name].sha256.clone());
         }
         if let (Some(old), Some(new)) = (&before, &after) {
+            semantic::compare(
+                target, &old.interfaces[&report.name], &new.interfaces[&report.name], &mut report.changes,
+            );
+            report.changes.extend(observe(old, new)?);
             let previous = contracts(old)?;
             let current = contracts(new)?;
             let keys: BTreeSet<_> = previous.keys().chain(current.keys()).collect();
@@ -276,6 +295,9 @@ pub fn compare_upgrade_with_repin(
             };
             let result = resolve_with_replacement(root, target, Some(edge), &mut sources)
                 .and_then(|(graph, linked)| compile_graph(graph, linked, &options, &sources));
+            if let Ok(candidate) = &result {
+                report.changes.extend(observe(&original, candidate)?);
+            }
             report.consumers.push(ConsumerImpact {
                 name: consumer.name.clone(),
                 target,
