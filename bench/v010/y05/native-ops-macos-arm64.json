@@ -1,0 +1,206 @@
+{
+  "schema_version": 1,
+  "workload": "y05_native_ops",
+  "host": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "python": "3.15.3"
+  },
+  "binaries": {
+    "slime_order_default_bytes": 308040,
+    "slime_order_record_bytes": 463320,
+    "relay_server_default_bytes": 171832,
+    "relay_server_record_bytes": 279416,
+    "relay_wasm_raw_bytes": 1107,
+    "relay_wasm_gzip9_bytes": 635
+  },
+  "two_service_native_trace": {
+    "recording_bytes": 35705,
+    "archive_complete": true,
+    "correlated_hops": 4,
+    "failed_refs": [
+      "ord-bad-1",
+      "ord-miss-1"
+    ],
+    "native_startup_ref_reason": "slow",
+    "redacted_keys": [
+      "body",
+      "headers.authorization",
+      "headers.cookie"
+    ],
+    "tenant_requests": {
+      "alpha": 2,
+      "bravo": 2
+    },
+    "tenant_errors": {
+      "bravo": 2
+    },
+    "isolation_ok": true,
+    "note": "Startup DB initialization events use request_id='native' before HTTP traffic begins."
+  },
+  "relay_native_record_trace": {
+    "recording_bytes": 2074,
+    "archive_complete": false,
+    "incomplete_reason": "ambiguous_response_framing (slime_runtime_record.c does not decode RFC 6455 frames after HTTP 101)",
+    "trace_id": "55555555555555556666666666666666",
+    "parent_span_id": "7777777788888888",
+    "spans_total": 6
+  },
+  "paired_recording_overhead_busy_host": {
+    "load1_before": 17.27,
+    "load1_after": 17.27,
+    "pairs": 5,
+    "warmup": 40,
+    "measured": 200,
+    "quiet_host_under_1pct_qualified": false,
+    "qualification_note": "Shared busy host; quiet-host <1% native recording overhead requires an idle machine (T02).",
+    "results": {
+      "c1": {
+        "pairs": [
+          {
+            "record": {
+              "rps": 1409.33,
+              "p99_ms": 3.232,
+              "elapsed_ms": 141.91,
+              "recording_bytes": 2163276
+            },
+            "default": {
+              "rps": 1942.36,
+              "p99_ms": 0.724,
+              "elapsed_ms": 102.97
+            }
+          },
+          {
+            "default": {
+              "rps": 1864.73,
+              "p99_ms": 1.367,
+              "elapsed_ms": 107.25
+            },
+            "record": {
+              "rps": 1792.09,
+              "p99_ms": 0.814,
+              "elapsed_ms": 111.6,
+              "recording_bytes": 2163276
+            }
+          },
+          {
+            "record": {
+              "rps": 1774.21,
+              "p99_ms": 1.359,
+              "elapsed_ms": 112.73,
+              "recording_bytes": 2163276
+            },
+            "default": {
+              "rps": 1880.29,
+              "p99_ms": 2.073,
+              "elapsed_ms": 106.37
+            }
+          },
+          {
+            "default": {
+              "rps": 1895.86,
+              "p99_ms": 2.818,
+              "elapsed_ms": 105.49
+            },
+            "record": {
+              "rps": 2091.15,
+              "p99_ms": 0.759,
+              "elapsed_ms": 95.64,
+              "recording_bytes": 2163276
+            }
+          },
+          {
+            "record": {
+              "rps": 2153.43,
+              "p99_ms": 0.742,
+              "elapsed_ms": 92.88,
+              "recording_bytes": 2163276
+            },
+            "default": {
+              "rps": 2165.35,
+              "p99_ms": 0.647,
+              "elapsed_ms": 92.36
+            }
+          }
+        ],
+        "median_default_rps": 1895.86,
+        "median_record_rps": 1792.09,
+        "median_rps_overhead_pct": 3.9,
+        "median_p99_overhead_pct": -34.44
+      },
+      "c4": {
+        "pairs": [
+          {
+            "default": {
+              "rps": 4089.3,
+              "p99_ms": 1.382,
+              "elapsed_ms": 48.91
+            },
+            "record": {
+              "rps": 4023.0,
+              "p99_ms": 1.717,
+              "elapsed_ms": 49.71,
+              "recording_bytes": 1807427
+            }
+          },
+          {
+            "record": {
+              "rps": 3866.3,
+              "p99_ms": 1.868,
+              "elapsed_ms": 51.73,
+              "recording_bytes": 1808136
+            },
+            "default": {
+              "rps": 3518.64,
+              "p99_ms": 2.818,
+              "elapsed_ms": 56.84
+            }
+          },
+          {
+            "default": {
+              "rps": 3600.73,
+              "p99_ms": 2.655,
+              "elapsed_ms": 55.54
+            },
+            "record": {
+              "rps": 3783.0,
+              "p99_ms": 2.757,
+              "elapsed_ms": 52.87,
+              "recording_bytes": 1799226
+            }
+          },
+          {
+            "record": {
+              "rps": 3658.98,
+              "p99_ms": 2.156,
+              "elapsed_ms": 54.66,
+              "recording_bytes": 1804832
+            },
+            "default": {
+              "rps": 3974.71,
+              "p99_ms": 1.423,
+              "elapsed_ms": 50.32
+            }
+          },
+          {
+            "default": {
+              "rps": 4213.34,
+              "p99_ms": 1.272,
+              "elapsed_ms": 47.47
+            },
+            "record": {
+              "rps": 3639.42,
+              "p99_ms": 2.161,
+              "elapsed_ms": 54.95,
+              "recording_bytes": 1810690
+            }
+          }
+        ],
+        "median_default_rps": 3974.71,
+        "median_record_rps": 3783.0,
+        "median_rps_overhead_pct": 1.62,
+        "median_p99_overhead_pct": 24.24
+      }
+    }
+  }
+}
