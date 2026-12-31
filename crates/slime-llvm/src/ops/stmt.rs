@@ -135,6 +135,42 @@ impl<'a> FnEmitter<'a> {
         );
     }
 
+    pub(crate) fn ensure_alloc_bytes_slot(&mut self, idx: usize) -> String {
+        if let Some(slot) = &self.alloc_bytes[idx] {
+            return slot.clone();
+        }
+        let slot = format!("%alloc_sz_{idx}");
+        let _ = writeln!(self.scratch, "  {slot} = alloca i64, align 8");
+        let _ = writeln!(self.scratch, "  store i64 0, ptr {slot}, align 8");
+        self.alloc_bytes[idx] = Some(slot.clone());
+        slot
+    }
+
+    pub(crate) fn emit_secret_ref_wipe(&mut self, idx: usize, ptr: &str) {
+        if !self.m.contains_secrets {
+            return;
+        }
+        let slot = self.ensure_alloc_bytes_slot(idx);
+        let bytes = self.next_tmp();
+        let ptr_nz = self.next_tmp();
+        let bytes_nz = self.next_tmp();
+        let do_wipe = self.next_tmp();
+        let wipe_lbl = self.next_lbl("ref_wipe");
+        let done_lbl = self.next_lbl("ref_wipe_done");
+        let _ = writeln!(self.out, "  {bytes} = load i64, ptr {slot}, align 8");
+        let _ = writeln!(self.out, "  {ptr_nz} = icmp ne ptr {ptr}, null");
+        let _ = writeln!(self.out, "  {bytes_nz} = icmp ne i64 {bytes}, 0");
+        let _ = writeln!(self.out, "  {do_wipe} = and i1 {ptr_nz}, {bytes_nz}");
+        let _ = writeln!(self.out, "  br i1 {do_wipe}, label %{wipe_lbl}, label %{done_lbl}");
+        let _ = writeln!(self.out, "{wipe_lbl}:");
+        let _ = writeln!(
+            self.out,
+            "  call void @llvm.memset.p0.p0.i64(ptr {ptr}, i8 0, i64 {bytes}, i1 true)"
+        );
+        let _ = writeln!(self.out, "  br label %{done_lbl}");
+        let _ = writeln!(self.out, "{done_lbl}:");
+    }
+
     // Only follow owned fields. References always leave destruction to the owner.
     // Delegate Table/Columns drops to named helper functions so recursive
     // heap-backed types (Vec<Rec<T>>, table<Rec<T>>, columns<Rec<T>>) emit
@@ -332,11 +368,17 @@ impl<'a> FnEmitter<'a> {
                         self.borrow_shapes.insert(place.local, self.place_narrow_shape(source));
                     }
                 }
+                self.last_alloc_bytes = None;
                 let val = self.emit_rvalue(rvalue, &lhs_ty)?;
                 let (lhs_ptr, actual_ty) = self.place_address(place, view::Access::Write)?;
                 if let Rvalue::Alloc { .. } = rvalue {
                     if place.is_plain_local() {
-                        self.alloc_locals[place.local.index()] = true;
+                        let idx = place.local.index();
+                        self.alloc_locals[idx] = true;
+                        if let Some(bytes) = self.last_alloc_bytes.take() {
+                            let slot = self.ensure_alloc_bytes_slot(idx);
+                            let _ = writeln!(self.out, "  store i64 {bytes}, ptr {slot}, align 8");
+                        }
                     }
                 }
                 self.store_place(place, &lhs_ptr, &actual_ty, &val);
@@ -1109,6 +1151,9 @@ impl<'a> FnEmitter<'a> {
                     {
                         let p = self.next_tmp();
                         let _ = writeln!(self.out, "  {} = load ptr, ptr {}", p, ptr);
+                        if self.m.contains_secrets {
+                            self.emit_secret_ref_wipe(place.local.index(), &p);
+                        }
                         let _ = writeln!(self.out, "  call void @__slime_free(ptr {})", p);
                         let _ = writeln!(self.out, "  store ptr null, ptr {}", ptr);
                         self.alloc_locals[place.local.index()] = false;

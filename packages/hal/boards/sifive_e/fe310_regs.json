@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "device": "FE310",
+  "version": "1.0",
+  "chip_family": "riscv32",
+  "target_triple": "riscv32-unknown-none-elf",
+  "usize_rule": "slime-usize-w32-v1",
+  "backend_status": "tier3",
+  "word_aligned_mmio_only": false,
+  "backend_plan_doc": null,
+  "svd_sha256": "821995e4e9b6299e803458e7b55f9e6781cc3e0ae09cab48be4c3e5df4e5903f",
+  "peripherals": [
+    {
+      "name": "CLINT",
+      "base_address": "0x02000000",
+      "interrupts": [
+      ],
+      "registers": [
+        { "name": "MSIP", "offset": "0x0", "addr": "0x02000000", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xfffffffe", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "MTIMECMP_LO", "offset": "0x4000", "addr": "0x02004000", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0x0", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "MTIMECMP_HI", "offset": "0x4004", "addr": "0x02004004", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0x0", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "MTIME_LO", "offset": "0xbff8", "addr": "0x0200bff8", "bits": 32, "access": "read-only", "reset": "0x0", "reserved_mask": "0x0", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "MTIME_HI", "offset": "0xbffc", "addr": "0x0200bffc", "bits": 32, "access": "read-only", "reset": "0x0", "reserved_mask": "0x0", "w1c_mask": "0x0", "fields": 1 }
+      ]
+    },
+    {
+      "name": "GPIO0",
+      "base_address": "0x10012000",
+      "interrupts": [
+      ],
+      "registers": [
+        { "name": "INPUT_VAL", "offset": "0x0", "addr": "0x10012000", "bits": 32, "access": "read-only", "reset": "0x0", "reserved_mask": "0x0", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "INPUT_EN", "offset": "0x4", "addr": "0x10012004", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0x0", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "OUTPUT_EN", "offset": "0x8", "addr": "0x10012008", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0x0", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "OUTPUT_VAL", "offset": "0xc", "addr": "0x1001200c", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0x0", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "IOF_EN", "offset": "0x38", "addr": "0x10012038", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0x0", "w1c_mask": "0x0", "fields": 1 }
+      ]
+    },
+    {
+      "name": "UART0",
+      "base_address": "0x10013000",
+      "interrupts": [
+        { "name": "UART0", "value": 3 }
+      ],
+      "registers": [
+        { "name": "TXDATA", "offset": "0x0", "addr": "0x10013000", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0x7fffff00", "w1c_mask": "0x0", "fields": 2 },
+        { "name": "RXDATA", "offset": "0x4", "addr": "0x10013004", "bits": 32, "access": "read-only", "reset": "0x0", "reserved_mask": "0x7fffff00", "w1c_mask": "0x0", "fields": 2 },
+        { "name": "TXCTRL", "offset": "0x8", "addr": "0x10013008", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xfffffffc", "w1c_mask": "0x0", "fields": 2 },
+        { "name": "RXCTRL", "offset": "0xc", "addr": "0x1001300c", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xfffffffe", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "DIV", "offset": "0x18", "addr": "0x10013018", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xffff0000", "w1c_mask": "0x0", "fields": 1 }
+      ]
+    },
+    {
+      "name": "I2C0",
+      "base_address": "0x10016000",
+      "interrupts": [
+      ],
+      "registers": [
+        { "name": "PRESCALE_LO", "offset": "0x0", "addr": "0x10016000", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xffffff00", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "PRESCALE_HI", "offset": "0x4", "addr": "0x10016004", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xffffff00", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "CTRL", "offset": "0x8", "addr": "0x10016008", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xffffff3f", "w1c_mask": "0x0", "fields": 2 },
+        { "name": "DATA", "offset": "0xc", "addr": "0x1001600c", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xffffff00", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "CMD_STATUS", "offset": "0x10", "addr": "0x10016010", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xffffff04", "w1c_mask": "0x1", "fields": 7 }
+      ]
+    },
+    {
+      "name": "QSPI1",
+      "base_address": "0x10024000",
+      "interrupts": [
+      ],
+      "registers": [
+        { "name": "SCKDIV", "offset": "0x0", "addr": "0x10024000", "bits": 32, "access": "read-write", "reset": "0x3", "reserved_mask": "0xfffff000", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "SCKMODE", "offset": "0x4", "addr": "0x10024004", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xfffffffc", "w1c_mask": "0x0", "fields": 2 },
+        { "name": "TXDATA", "offset": "0x48", "addr": "0x10024048", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0x7fffff00", "w1c_mask": "0x0", "fields": 2 },
+        { "name": "RXDATA", "offset": "0x4c", "addr": "0x1002404c", "bits": 32, "access": "read-only", "reset": "0x0", "reserved_mask": "0x7fffff00", "w1c_mask": "0x0", "fields": 2 }
+      ]
+    }
+  ]
+}
