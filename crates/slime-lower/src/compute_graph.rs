@@ -145,6 +145,7 @@ pub fn lower_explicit_pipeline(
             &mut current_step,
             &mut last_node_in_step,
             &mut visiting,
+            false,
         )
     });
 
@@ -177,22 +178,38 @@ fn lower_pipeline_block(
     step: &mut StepId,
     prev_node: &mut Option<NodeId>,
     visiting: &mut HashSet<DefId>,
+    strict: bool,
 ) -> Option<BufferHandle> {
     for stmt in &block.stmts {
         match &stmt.kind {
             HirStmtKind::Let { pattern, init, .. } => {
-                if let Some(handle) = lower_pipeline_expr(
-                    hir, mir, init, graph, env, step, prev_node, visiting,
-                ) {
-                    if let slime_hir::HirPatternKind::Binding { name, .. } = &pattern.kind {
-                        env.insert(name.clone(), handle);
+                let Some(handle) =
+                    lower_pipeline_expr(hir, mir, init, graph, env, step, prev_node, visiting)
+                else {
+                    if strict {
+                        return None;
                     }
+                    continue;
+                };
+                if let slime_hir::HirPatternKind::Binding { name, .. } = &pattern.kind {
+                    env.insert(name.clone(), handle);
+                } else if strict {
+                    return None;
                 }
             }
             HirStmtKind::Expr { expr, .. } => {
-                let _ = lower_pipeline_expr(hir, mir, expr, graph, env, step, prev_node, visiting);
+                if lower_pipeline_expr(hir, mir, expr, graph, env, step, prev_node, visiting)
+                    .is_none()
+                    && strict
+                {
+                    return None;
+                }
             }
-            _ => {}
+            _ => {
+                if strict {
+                    return None;
+                }
+            }
         }
     }
     block
@@ -728,6 +745,14 @@ fn lower_ordinary_call(
     if callee_fn.params.len() != args.len() || args.is_empty() {
         return None;
     }
+    let saved_graph = graph.clone();
+    let saved_step = *step;
+    let saved_prev = *prev_node;
+    let restore = |graph: &mut ComputeGraph, step: &mut StepId, prev_node: &mut Option<NodeId>| {
+        *graph = saved_graph;
+        *step = saved_step;
+        *prev_node = saved_prev;
+    };
     if callee_fn.attrs.is_cpu_gpu || callee_fn.attrs.gpu_stage.is_some() {
         let mut buf_args = Vec::new();
         let mut uniforms = Vec::new();
@@ -739,17 +764,30 @@ fn lower_ordinary_call(
                     uniforms.push(u);
                     continue;
                 }
-                let h = resolve_or_lower_buf_expr(
+                let Some(h) = resolve_or_lower_buf_expr(
                     hir, mir, &arg.value, graph, env, step, prev_node, visiting,
-                )?;
+                ) else {
+                    restore(graph, step, prev_node);
+                    return None;
+                };
                 buf_args.push(h);
             } else {
-                uniforms.push(parse_buffer_value_literal(&arg.value)?);
+                let Some(u) = parse_buffer_value_literal(&arg.value) else {
+                    restore(graph, step, prev_node);
+                    return None;
+                };
+                uniforms.push(u);
             }
         }
-        let kernel = find_mir_fn(mir, &callee_fn.name)?;
+        let Some(kernel) = find_mir_fn(mir, &callee_fn.name) else {
+            restore(graph, step, prev_node);
+            return None;
+        };
         return match buf_args.len() {
-            0 => None,
+            0 => {
+                restore(graph, step, prev_node);
+                None
+            }
             1 => Some(emit_map_node(graph, mir, kernel, buf_args[0], uniforms, step, prev_node, span)),
             _ => Some(emit_zip_node(graph, mir, kernel, buf_args, uniforms, step, prev_node, span)),
         };
@@ -760,18 +798,27 @@ fn lower_ordinary_call(
     }
     let mut child_env = HashMap::new();
     for (param, arg) in callee_fn.params.iter().zip(args.iter()) {
-        let h = resolve_or_lower_buf_expr(
+        let Some(h) = resolve_or_lower_buf_expr(
             hir, mir, &arg.value, graph, env, step, prev_node, visiting,
-        )?;
+        ) else {
+            restore(graph, step, prev_node);
+            return None;
+        };
         child_env.insert(param.name.clone(), h);
     }
     let nodes_before = graph.nodes.len();
     visiting.insert(did);
     let out = lower_pipeline_block(
-        hir, mir, callee_fn, body, graph, &mut child_env, step, prev_node, visiting,
+        hir, mir, callee_fn, body, graph, &mut child_env, step, prev_node, visiting, true,
     );
     visiting.remove(&did);
-    (graph.nodes.len() > nodes_before).then_some(out).flatten()
+    if graph.nodes.len() > nodes_before {
+        if let Some(h) = out {
+            return Some(h);
+        }
+    }
+    restore(graph, step, prev_node);
+    None
 }
 
 fn parse_uniform_literals(args: &[slime_hir::HirCallArg]) -> Option<Vec<BufferValue>> {

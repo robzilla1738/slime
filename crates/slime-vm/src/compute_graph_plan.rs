@@ -114,41 +114,61 @@ impl BackingStore {
         out
     }
 
+    fn value_elem_bytes(fallback: Option<&Value>) -> u64 {
+        match fallback {
+            Some(Value::Bool(_)) => 1,
+            Some(Value::I64(_) | Value::U64(_) | Value::F64(_)) => 8,
+            Some(Value::Vec2(_)) => 8,
+            Some(Value::Vec3(_)) => 12,
+            Some(Value::Vec4(_)) => 16,
+            _ => 4,
+        }
+    }
+
+    fn buffer_elem_bytes(graph: &ComputeGraph, mir: &Module, h: BufferHandle, fallback: Option<&Value>) -> u64 {
+        if let Some(decl) = graph.buffer(h.id) {
+            if let Some((sz, _)) = slime_mir::layout::type_size_align(
+                mir,
+                &decl.elem_ty,
+                slime_mir::LayoutRule::Std430,
+            ) {
+                return u64::from(sz.max(1));
+            }
+        }
+        Self::value_elem_bytes(fallback)
+    }
+
+    fn copy_bytes(graph: &ComputeGraph, mir: &Module, plan: &ExecutionPlan, src: BufferHandle, data: &GraphBufferData) -> u64 {
+        if matches!(
+            graph.buffer(src.id).map(|d| &d.shape),
+            Some(slime_mir::graph::BufferShape::Dynamic1D { max_len: None })
+        ) {
+            let eb = Self::buffer_elem_bytes(graph, mir, src, data.values.first());
+            return (data.values.len() as u64).saturating_mul(eb);
+        }
+        plan.buffer_bytes
+            .get(&src)
+            .copied()
+            .unwrap_or_else(|| {
+                let eb = Self::buffer_elem_bytes(graph, mir, src, data.values.first());
+                (data.values.len() as u64).saturating_mul(eb)
+            })
+    }
+
     fn live_bytes(&self, graph: &ComputeGraph, mir: &Module) -> u64 {
-        let elem_bytes = |h: BufferHandle, fallback: Option<&Value>| -> u64 {
-            if let Some(decl) = graph.buffer(h.id) {
-                if let Some((sz, _)) = slime_mir::layout::type_size_align(
-                    mir,
-                    &decl.elem_ty,
-                    slime_mir::LayoutRule::Std430,
-                ) {
-                    return u64::from(sz.max(1));
-                }
-            }
-            match fallback {
-                Some(Value::Bool(_)) => 1,
-                Some(Value::I64(_) | Value::U64(_) | Value::F64(_)) => 8,
-                Some(Value::Vec2(_)) => 8,
-                Some(Value::Vec3(_)) => 12,
-                Some(Value::Vec4(_)) => 16,
-                _ => 4,
-            }
-        };
         let mut total = 0u64;
         for (&h, data) in &self.resident {
-            let eb = elem_bytes(h, data.values.first());
+            let eb = Self::buffer_elem_bytes(graph, mir, h, data.values.first());
             total = total.saturating_add((data.values.len() as u64).saturating_mul(eb));
         }
         for (slot_id, data) in &self.scratch_slots {
             if data.values.is_empty() {
                 continue;
             }
-            let eb = self
-                .slot_owner
-                .get(slot_id)
-                .map_or_else(|| elem_bytes(BufferHandle::new(slime_mir::graph::BufferId(0), 0), data.values.first()), |&h| {
-                    elem_bytes(h, data.values.first())
-                });
+            let eb = self.slot_owner.get(slot_id).map_or_else(
+                || Self::value_elem_bytes(data.values.first()),
+                |&h| Self::buffer_elem_bytes(graph, mir, h, data.values.first()),
+            );
             total = total.saturating_add((data.values.len() as u64).saturating_mul(eb));
         }
         total
@@ -211,11 +231,7 @@ pub fn execute_planned_graph(
                     for &(src, dst) in &sb.carried {
                         let data = store.read(plan, src)?;
                         if src != dst {
-                            let bytes = plan
-                                .buffer_bytes
-                                .get(&src)
-                                .copied()
-                                .unwrap_or(data.values.len() as u64 * 4);
+                            let bytes = BackingStore::copy_bytes(graph, mir, plan, src, &data);
                             metrics.device_copy_bytes =
                                 metrics.device_copy_bytes.saturating_add(bytes);
                         }
@@ -352,12 +368,9 @@ impl<'a> ResidentLoopSession<'a> {
                         for &(src, dst) in &sb.carried {
                             let data = self.store.read(self.plan, src)?;
                             if src != dst {
-                                let bytes = self
-                                    .plan
-                                    .buffer_bytes
-                                    .get(&src)
-                                    .copied()
-                                    .unwrap_or(data.values.len() as u64 * 4);
+                                let bytes = BackingStore::copy_bytes(
+                                    self.graph, self.mir, self.plan, src, &data,
+                                );
                                 self.metrics.device_copy_bytes =
                                     self.metrics.device_copy_bytes.saturating_add(bytes);
                             }

@@ -388,3 +388,64 @@ fn pipeline(xs: f32) -> f32 uses { Net } {
         "expected E_GPU_EFFECT diagnostic, got {err:?}"
     );
 }
+
+#[test]
+fn inlined_helpers_fail_closed_and_rollback_partial_lowering() {
+    let assert_helper = r#"
+@cpu_gpu
+fn inc(x: f32) -> f32 { x + 1.0f32 }
+
+fn side_effect_helper(x: f32) -> f32 {
+    assert x > 0.0f32
+    inc(x)
+}
+
+fn pipeline(xs: f32) -> f32 {
+    side_effect_helper(xs)
+}
+"#;
+    let c1 = compile_pipeline_from_source("assert_helper", assert_helper, "pipeline", &BTreeMap::new())
+        .expect("compiles as scalar fallback without graph capture");
+    assert!(c1.graph.nodes.is_empty(), "expected 0 graph nodes, got {}", c1.graph.nodes.len());
+    assert_eq!(c1.graph.buffers.len(), 1, "expected zero leaked buffers");
+
+    let partial_helper = r#"
+@cpu_gpu
+fn inc(x: f32) -> f32 { x + 1.0f32 }
+
+fn partial_side_effect(x: f32) -> f32 {
+    let a = inc(x)
+    assert a > 0.0f32
+    inc(a)
+}
+
+fn pipeline(xs: f32) -> f32 {
+    partial_side_effect(xs)
+}
+"#;
+    let c2 = compile_pipeline_from_source("partial_helper", partial_helper, "pipeline", &BTreeMap::new())
+        .expect("compiles without partial graph mutation");
+    assert!(c2.graph.nodes.is_empty(), "expected rollback to 0 nodes, got {}", c2.graph.nodes.len());
+    assert_eq!(c2.graph.buffers.len(), 1, "expected rollback to 1 input buffer, got {}", c2.graph.buffers.len());
+
+    let partial_zip = r#"
+@cpu_gpu
+fn inc(x: f32) -> f32 { x + 1.0f32 }
+
+@cpu_gpu
+fn combine(a: f32, b: f32) -> f32 { a + b }
+
+fn unlowerable(x: f32) -> f32 {
+    assert x > 0.0f32
+    x
+}
+
+fn pipeline(xs: f32) -> f32 {
+    combine(inc(xs), unlowerable(xs))
+}
+"#;
+    let c3 = compile_pipeline_from_source("partial_zip", partial_zip, "pipeline", &BTreeMap::new())
+        .expect("compiles without partial zip graph mutation");
+    assert!(c3.graph.nodes.is_empty(), "expected rollback to 0 nodes, got {}", c3.graph.nodes.len());
+    assert_eq!(c3.graph.buffers.len(), 1, "expected rollback to 1 input buffer, got {}", c3.graph.buffers.len());
+}
