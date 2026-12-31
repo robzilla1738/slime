@@ -341,8 +341,15 @@ impl SimdIsa {
 
     /// Formats the complete LLVM `attributes #<id> = { ... }` line for this tier.
     pub fn llvm_target_attr_group(self, triple: &str, attr_id: usize) -> String {
+        // Windows longjmp unwinds through the throwing lane and its dispatcher.
+        // Match the native emitter even though the IR functions are nounwind.
+        let uwtable = if triple.contains("windows") {
+            " uwtable(sync)"
+        } else {
+            ""
+        };
         format!(
-            "attributes #{attr_id} = {{ \"target-cpu\"=\"{}\" \"target-features\"=\"{}\"{} }}",
+            "attributes #{attr_id} = {{ \"target-cpu\"=\"{}\" \"target-features\"=\"{}\"{}{uwtable} }}",
             self.llvm_target_cpu(triple),
             self.llvm_target_features(triple),
             self.llvm_extra_attrs()

@@ -2,8 +2,9 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,10 +33,16 @@ fn run_slime(args: &[&str]) -> Output {
 }
 
 fn py_assert(json: &str, script: &str) {
-    let out = Command::new("python3")
-        .args(["-c", script, json])
-        .output()
+    // The full compiler catalog exceeds the Windows command line limit.
+    let mut child = Command::new("python3")
+        .args(["-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("run python3");
+    child.stdin.take().expect("stdin").write_all(json.as_bytes()).expect("write JSON");
+    let out = child.wait_with_output().expect("collect python assertions");
     assert!(
         out.status.success(),
         "python assertion failed\nstdout: {}\nstderr: {}\njson: {json}",
@@ -95,7 +102,7 @@ test \"step works\" {
         &stdout,
         r#"
 import json, sys
-data = json.loads(sys.argv[1])
+data = json.load(sys.stdin.buffer)
 assert data["schema_version"] == 1
 assert data["show_sig"] is True
 assert [p["name"] for p in data["packages"]] == ["demo_pkg"]
@@ -139,7 +146,7 @@ assert by_name["step works"]["kind"] == "test"
         &fjson,
         r#"
 import json, sys
-data = json.loads(sys.argv[1])
+data = json.load(sys.stdin.buffer)
 assert [f["path"] for f in data["files"]] == ["demo_pkg/src/lib.slime"]
 "#,
     );
@@ -232,7 +239,7 @@ fn slime_explain_covers_all_compiler_codes_and_topics() {
         &format!(
             r#"
 import json, sys
-data = json.loads(sys.argv[1])
+data = json.load(sys.stdin.buffer)
 assert data["schema_version"] == 1
 listed = {{e["code"] for e in data["errors"]}}
 expected = {{{expected_codes}}}
@@ -252,7 +259,7 @@ for required in ["columns", "table", "ownership", "exclusivity", "no_alloc", "gp
         &String::from_utf8(e404.stdout).expect("utf8"),
         r#"
 import json, sys
-d = json.loads(sys.argv[1])
+d = json.load(sys.stdin.buffer)
 assert d["kind"] == "error" and d["code"] == "E0404"
 assert "Exclusivity" in d["summary"]
 "#,
@@ -272,7 +279,7 @@ assert "Exclusivity" in d["summary"]
             &format!(
                 r#"
 import json, sys
-d = json.loads(sys.argv[1])
+d = json.load(sys.stdin.buffer)
 assert d["kind"] == "topic" and d["topic"] == "{expected}"
 assert d["body"].strip()
 "#
@@ -287,7 +294,7 @@ assert d["body"].strip()
         &String::from_utf8(verify_out.stdout).expect("utf8"),
         r#"
 import json, sys
-d = json.loads(sys.argv[1])
+d = json.load(sys.stdin.buffer)
 assert d["kind"] == "topic" and d["topic"] == "std.verify"
 body = d["body"]
 for needle in [
@@ -385,7 +392,7 @@ pub fn step_scalar(x: f32, dt: f32) -> f32 {
         &String::from_utf8(audit.stdout).expect("utf8"),
         r#"
 import json, sys
-d = json.loads(sys.argv[1])
+d = json.load(sys.stdin.buffer)
 assert d["mode"] == "audit"
 assert d["compatible"] is True
 kinds = {f["kind"] for f in d["findings"]}
@@ -423,7 +430,7 @@ pub fn run(mut t: table<P>) -> Option<Id<P>> {
         &String::from_utf8(id_audit.stdout).expect("utf8"),
         r#"
 import json, sys
-d = json.loads(sys.argv[1])
+d = json.load(sys.stdin.buffer)
 kinds = {f["kind"] for f in d["findings"]}
 assert "columns-candidate" not in kinds, kinds
 "#,
@@ -438,7 +445,7 @@ assert "columns-candidate" not in kinds, kinds
         &String::from_utf8(leg_audit.stdout).expect("utf8"),
         r#"
 import json, sys
-d = json.loads(sys.argv[1])
+d = json.load(sys.stdin.buffer)
 assert d["compatible"] is False
 assert any(diag["code"] == "E0008" for diag in d["diagnostics"])
 assert any(f["kind"] == "legacy-syntax" for f in d["findings"])

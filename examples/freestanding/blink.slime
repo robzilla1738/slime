@@ -1,0 +1,7 @@
+//! Use --input tick. Bit zero drives the LED, upper bits count timer interrupts.
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    let ticks = (state >> 1u32) + sample
+    let light = state & 1u32
+    if ticks >= 50u32 { light ^ 1u32 } else { (ticks << 1u32) | light }
+}

@@ -20,20 +20,27 @@ function cSources(dir) {
 
 test('Windows MSVC targets alone receive the Win32 compatibility layer', () => {
   const driver = read('crates/slime-llvm/src/driver.rs');
-  const stageStart = driver.indexOf('let windows_target = is_windows_triple(&options.native_triple);');
+  const discovery = read('crates/slime-llvm/src/runtime/driver/discovery.rs');
+  assert.match(
+    discovery,
+    /fn uses_msvc_abi\(triple: &str, host_msvc: bool\) -> bool \{\s*if triple\.is_empty\(\) \{\s*host_msvc\s*\} else \{\s*is_windows_triple\(triple\) && triple\.contains\("msvc"\)\s*\}\s*\}/,
+  );
+  const stageStart = driver.indexOf('let triple = options.native_triple.as_str();');
   const stageEnd = driver.indexOf('let mut shim = String::new();', stageStart);
   assert.ok(stageStart >= 0 && stageEnd > stageStart, 'driver staging block missing');
   const staging = driver.slice(stageStart, stageEnd);
-  assert.match(staging, /let windows_msvc = windows_target && options\.native_triple\.contains\("msvc"\);/);
-  assert.match(staging, /\bif windows_msvc \{/);
-  assert.doesNotMatch(staging, /\bif windows_target \{/);
+  assert.match(staging, /let is_win = is_windows_triple\(triple\);/);
+  assert.match(staging, /let is_msvc = discovery::uses_msvc_abi\(triple, cfg!\(all\(windows, target_env = "msvc"\)\)\);/);
+  assert.match(staging, /\bif is_msvc \{/);
+  assert.doesNotMatch(staging, /\bif is_win \{/);
   assert.match(staging, /stage\("slime_win32\.h"/);
   assert.match(staging, /compat_include = Some\(compat_dir\);/);
 
-  const flagsStart = driver.indexOf('let is_win = is_windows_triple(triple);');
+  const flagsStart = driver.indexOf('let mut cap_cflags', stageEnd);
   const flagsEnd = driver.indexOf('let uses_threads =', flagsStart);
   assert.ok(flagsStart >= 0 && flagsEnd > flagsStart, 'driver flags block missing');
   const flags = driver.slice(flagsStart, flagsEnd);
+  assert.doesNotMatch(driver.slice(stageEnd, flagsEnd), /\blet is_msvc\b/, 'reuse the staging ABI for flags');
   assert.match(
     flags,
     /if is_msvc \{\s*cap_cflags\.push\("-D_CRT_SECURE_NO_WARNINGS"\.to_owned\(\)\);\s*if let Some\(dir\) = &compat_include \{\s*cap_cflags\.push\(format!\("-I\{\}", dir\.display\(\)\)\);\s*\}\s*\}/,

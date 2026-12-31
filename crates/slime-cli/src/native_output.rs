@@ -16,6 +16,18 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Apple ar silently discards COFF and ELF members. Keep its native Mach-O
+/// handling for Apple slices and use LLVM for foreign objects and Windows.
+pub(crate) fn archiver(triple: &str) -> &'static str {
+    let (_, os, _) = slime_llvm::targets::canonical_arch_os_env(triple);
+    let apple_slice = cfg!(target_os = "macos") && matches!(os, "darwin" | "ios");
+    if cfg!(windows) || (!apple_slice && slime_llvm::driver::is_cross_triple(triple)) {
+        "llvm-ar"
+    } else {
+        "ar"
+    }
+}
+
 /// Do not let the archive index or its members inherit the build clock,
 /// uid or gid. Apple ar rejects the GNU D modifier, and older releases still
 /// write the caller's uid/gid under ZERO_AR_DATE, so normalize `ar rcs` output.
@@ -23,17 +35,12 @@ pub(crate) fn archive(
     output: &Path,
     object: &Path,
     math: &[PathBuf],
+    tool: &str,
 ) -> io::Result<std::process::Output> {
-    // Windows runners install LLVM rather than GNU binutils; `llvm-ar`
-    // creates the same deterministic archive format that clang and lld-link
-    // consume. Keep the host `ar` elsewhere so Swift slices and Unix archives
-    // keep their existing toolchain behavior.
-    let (tool, mode) = if cfg!(windows) {
-        ("llvm-ar", "rcsD")
-    } else if cfg!(target_os = "linux") {
-        ("ar", "rcsD")
+    let mode = if tool == "llvm-ar" || cfg!(target_os = "linux") {
+        "rcsD"
     } else {
-        ("ar", "rcs")
+        "rcs"
     };
     let res = std::process::Command::new(tool)
         .envs(slime_llvm::targets::sanitize_env_for_repro())

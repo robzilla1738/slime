@@ -48,6 +48,51 @@ const LIMIT: u64 = 8 * 1024 * 1024;
 // the full path digest so another project always gets a cold miss.
 const SLOTS: u8 = 64;
 
+static BUILD: std::sync::OnceLock<blake3::Hash> = std::sync::OnceLock::new();
+
+#[cfg(any(unix, windows))]
+mod image;
+
+fn hash_executable() -> io::Result<blake3::Hash> {
+    let mut file = File::open(std::env::current_exe()?)?;
+    #[cfg(any(unix, windows))]
+    {
+        let size = file.metadata()?.len();
+        if size >= 16 * 1024 * 1024 && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
+            if let Ok(digest) = image::parallel_prefix(&file, size) {
+                if file.metadata()?.len() == size {
+                    return Ok(digest);
+                }
+            }
+            // Retry the whole file on a worker failure or a concurrent
+            // resize. Windows positioned reads can change the cursor.
+            file.rewind()?;
+        }
+    }
+    Ok(blake3::Hasher::new().update_reader(file)?.finalize())
+}
+
+fn compiler_digest() -> io::Result<blake3::Hash> {
+    if let Some(build) = BUILD.get() {
+        return Ok(*build);
+    }
+    let digest = hash_executable()?;
+    Ok(*BUILD.get_or_init(|| digest))
+}
+
+/// Hash the complete executable while compiling the test program. Keep
+/// the verdict lock and invalidation after successful compilation. On a
+/// spawn or I/O failure the normal synchronous open retries the digest.
+pub(crate) fn prepare<T>(enabled: bool, compile: impl FnOnce() -> T) -> T {
+    if !enabled || BUILD.get().is_some() {
+        return compile();
+    }
+    std::thread::scope(|scope| {
+        let _worker = std::thread::Builder::new().spawn_scoped(scope, compiler_digest);
+        compile()
+    })
+}
+
 impl Plan {
     pub fn open(path: &str, seed: u64, cases: usize) -> io::Result<Self> {
         Self::open_for_backend(path, seed, cases, "vm-v2")
@@ -104,14 +149,7 @@ impl Plan {
         // writes fail the BLAKE3 checksum on read and fall back to cold runs.
         store.set_len(0)?;
         store.rewind()?;
-        static BUILD: std::sync::OnceLock<blake3::Hash> = std::sync::OnceLock::new();
-        let build = if let Some(build) = BUILD.get() {
-            *build
-        } else {
-            let mut compiler = blake3::Hasher::new();
-            compiler.update_reader(File::open(std::env::current_exe()?)?)?;
-            *BUILD.get_or_init(|| compiler.finalize())
-        };
+        let build = compiler_digest()?;
         let settings = blake3::hash(format!("{seed} {cases}").as_bytes());
         let context = format!("{backend_tag} {digest} {build} {settings}");
         let (previous, miss) = match decode(&data, &context) {

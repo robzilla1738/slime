@@ -8,6 +8,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
 import { parseArgs } from "node:util";
 import { Worker } from "node:worker_threads";
@@ -40,8 +41,8 @@ const workletPath = path.join(workletDir, `${values.stem}.worklet.mjs`);
 const wasmPath = path.join(workletDir, `${values.stem}.wasm`);
 const ringModPath = path.join(workletDir, "slime_worklet.mjs");
 
-const { SlimeSpscRing } = await import(ringModPath);
-const workletMod = await import(workletPath);
+const { SlimeSpscRing } = await import(pathToFileURL(ringModPath));
+const workletMod = await import(pathToFileURL(workletPath));
 const wasmBytes = fs.readFileSync(wasmPath);
 const wasmModule = new WebAssembly.Module(wasmBytes);
 const procKey = Object.keys(workletMod).find((k) => k.startsWith("Slime") && k.endsWith("Processor"));

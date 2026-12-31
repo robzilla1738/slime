@@ -2,7 +2,8 @@
 
 use slime_diagnostics::{Diagnostic, DiagnosticBag, FileId, Span};
 
-use crate::ast::*;use crate::lexer::lex_from_with_edition;
+use crate::ast::*;
+use crate::lexer::{lex_for_parser, TriviaMode};
 use crate::token::{Token, TokenKind, TriviaKind};
 
 const MAX_PARSE_DEPTH: usize = 96;
@@ -32,23 +33,50 @@ pub fn parse_with_edition(file: FileId, source: &str, edition: crate::Edition) -
     parse_from_with_edition(file, source, 0, edition)
 }
 
+/// Parsed syntax and diagnostics for clients that do not retain a token stream.
+#[derive(Clone, Debug)]
+pub struct AstResult {
+    /// Recovered syntax tree, including inner and outer documentation.
+    pub module: crate::ast::Module,
+    /// Combined lexer and parser diagnostics.
+    pub diagnostics: DiagnosticBag,
+}
+
+/// Parse a complete file without copying non-documentation trivia into tokens.
+/// Use [`parse_with_edition`] for formatting, lossless tooling and token inspection.
+pub fn parse_ast_with_edition(file: FileId, source: &str, edition: crate::Edition) -> AstResult {
+    parse_source(file, source, 0, edition, TriviaMode::DocsOnly).0
+}
+
 pub(crate) fn parse_from_with_edition(
     file: FileId,
     source: &str,
     start: usize,
     edition: crate::Edition,
 ) -> ParseResult {
-    let lex_result = lex_from_with_edition(file, source, start, edition);
-    let mut parser = Parser::new(file, source, &lex_result.tokens, lex_result.diagnostics, edition);
-    let module = parser.parse_module();
-    let diagnostics = parser.diagnostics;
-    ParseResult {
-        module,
-        tokens: lex_result.tokens,
-        diagnostics,
-    }
+    let (ast, tokens) = parse_source(file, source, start, edition, TriviaMode::All);
+    ParseResult { module: ast.module, tokens, diagnostics: ast.diagnostics }
 }
 
+fn parse_source(
+    file: FileId,
+    source: &str,
+    start: usize,
+    edition: crate::Edition,
+    mode: TriviaMode,
+) -> (AstResult, Vec<Token>) {
+    let lexed = lex_for_parser(file, source, start, edition, mode);
+    let mut parser = Parser::new(file, source, &lexed.tokens, lexed.diagnostics, edition);
+    let module = parser.parse_module();
+    (AstResult { module, diagnostics: parser.diagnostics }, lexed.tokens)
+}
+
+/// Grammar rules need the kind and the precise span, including synthetic
+/// closing angles. The lexer retains ownership of the token and its trivia.
+pub(crate) struct Consumed<'a> {
+    pub(crate) kind: &'a TokenKind,
+    pub(crate) span: Span,
+}
 
 pub(crate) struct Parser<'a> {
     pub(crate) file: FileId,
@@ -102,7 +130,7 @@ impl<'a> Parser<'a> {
     }
 
     #[inline]
-    pub(crate) fn cur(&self) -> &Token {
+    pub(crate) fn cur(&self) -> &'a Token {
         self.tokens
             .get(self.pos)
             .or_else(|| self.tokens.last())
@@ -168,25 +196,20 @@ impl<'a> Parser<'a> {
     }
 
     #[inline]
-    pub(crate) fn bump(&mut self) -> Token {
+    pub(crate) fn bump(&mut self) -> Consumed<'a> {
         if let Some(span) = self.pending_gt.take() {
             self.last_ended_stmt = false;
-            return Token {
-                kind: TokenKind::Gt,
-                span,
-                leading_trivia: Vec::new(),
-                has_newline_before: false,
-            };
+            return Consumed { kind: &TokenKind::Gt, span };
         }
-        let tok = self.cur().clone();
+        let tok = self.cur();
         if !matches!(tok.kind, TokenKind::Eof) {
             self.last_ended_stmt = tok.kind.ends_stmt();
             self.pos += 1;
         }
-        tok
+        Consumed { kind: &tok.kind, span: tok.span }
     }
 
-    pub(crate) fn eat(&mut self, expected: &TokenKind) -> Option<Token> {
+    pub(crate) fn eat(&mut self, expected: &TokenKind) -> Option<Consumed<'a>> {
         if self.check(expected) {
             Some(self.bump())
         } else {
@@ -194,7 +217,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(crate) fn expect(&mut self, expected: &TokenKind, context: &str) -> Option<Token> {
+    pub(crate) fn expect(&mut self, expected: &TokenKind, context: &str) -> Option<Consumed<'a>> {
         if self.check(expected) {
             return Some(self.bump());
         }
@@ -578,3 +601,6 @@ impl<'a> Parser<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

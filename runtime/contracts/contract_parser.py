@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
+import shlex
+import subprocess
 
 SERVICES = (
     "slime-rt-c",
@@ -371,6 +374,24 @@ def pointer_params(params: str) -> list[str]:
         if "*" in before:
             names.append(name)
     return names
+
+
+def service_probe_flags(root: pathlib.Path, service: str) -> list[str]:
+    """Use the same headers for declaration checks and generated bindings."""
+    flags = list(SERVICE_FLAGS.get(service, []))
+    if service in ("slime-rt-io", "slime-rt-desktop"):
+        flags.append("-I" + str(root / "runtime/win32-compat"))
+    if service == "slime-rt-desktop":
+        sdk = os.environ.get("SLIME_WINDOWS_SDL3_DIR")
+        if sdk:
+            include = pathlib.Path(sdk) / "include"
+            if not (include / "SDL3/SDL.h").is_file():
+                raise FileNotFoundError(f"missing SDL3/SDL.h under {include}")
+            flags.append("-I" + str(include))
+        else:
+            output = subprocess.check_output(["pkg-config", "--cflags", "sdl3"], text=True)
+            flags.extend(shlex.split(output))
+    return flags
 
 
 def service_probe_source(root: pathlib.Path, service: str, entries: list[dict]) -> str:

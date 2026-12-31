@@ -54,7 +54,7 @@ fn luhn_valid(s: &str) -> bool {
         }
         sum += v;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 fn uuid_v4_valid(s: &str) -> bool {

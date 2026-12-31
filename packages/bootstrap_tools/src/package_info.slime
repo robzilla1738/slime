@@ -1,0 +1,85 @@
+//! Package policy fields needed before a tool can parse source. Resolve
+//! names, defaults and target masks from the typed manifest tree. No
+//! dependency resolution, version selection or source loading occurs here.
+
+@no_alloc
+fn matches(pool: [u8], start: u32, len: u32, word: str) -> bool {
+    let bytes = word.as_bytes()
+    if len.to_usize() != bytes.len() { return false }
+    for i in 0usize..bytes.len() {
+        if pool[start.to_usize() + i] != bytes[i] { return false }
+    }
+    true
+}
+
+@no_alloc
+fn key(nodes: [u32], pool: [u8], parent: usize, word: str) -> usize {
+    let mut row = nodes[parent + 7usize].to_usize()
+    while row > 0usize {
+        if matches(pool, nodes[row + 2usize], nodes[row + 3usize], word) { return row }
+        row = nodes[row + 6usize].to_usize()
+    }
+    0usize
+}
+
+@no_alloc
+fn value_is(nodes: [u32], pool: [u8], row: usize, word: str) -> bool {
+    nodes[row] == 3u32 && matches(pool, nodes[row + 4usize], nodes[row + 5usize], word)
+}
+
+@no_alloc
+fn valid_name(pool: [u8], start: usize, len: usize) -> bool {
+    for i in 0usize..len {
+        let c = pool[start + i]
+        if c == 95u8 || (i > 0usize && c >= 48u8 && c <= 57u8) { continue }
+        if (c < 65u8 || c > 90u8) && (c < 97u8 || c > 122u8) { return false }
+    }
+    len > 0usize
+}
+
+@no_alloc
+pub fn policy(nodes: [u32], pool: [u8], mut out: [u32]) -> u32 {
+    if out.len() < 5usize { return 1u32 }
+    let pkg = key(nodes, pool, 2usize, "package")
+    out[0] = 0u32
+    if pkg == 0usize { return 0u32 }
+    if nodes[pkg] != 1u32 { return 12u32 }
+    let name = key(nodes, pool, pkg, "name")
+    if name == 0usize || nodes[name] != 3u32 ||
+        !valid_name(pool, nodes[name + 4usize].to_usize(), nodes[name + 5usize].to_usize()) {
+        return 13u32
+    }
+    out[0] = name.to_u32()
+    let version = key(nodes, pool, pkg, "version")
+    if version != 0usize && nodes[version] != 3u32 { return 14u32 }
+    out[1] = version.to_u32()
+    let edition = key(nodes, pool, pkg, "edition")
+    if edition == 0usize || value_is(nodes, pool, edition, "0.4") || value_is(nodes, pool, edition, "2026") {
+        out[2] = 4u32
+    } else if value_is(nodes, pool, edition, "0.5") {
+        out[2] = 5u32
+    } else {
+        return 15u32
+    }
+    let targets = key(nodes, pool, pkg, "targets")
+    let mut mask = 3u32
+    if targets != 0usize {
+        if nodes[targets] != 2u32 { return 16u32 }
+        mask = 0u32
+        let mut item = nodes[targets + 7usize].to_usize()
+        while item != 0usize {
+            let mut flag = 0u32
+            if value_is(nodes, pool, item, "native") { flag = 1u32 }
+            if value_is(nodes, pool, item, "web") { flag = 2u32 }
+            if flag == 0u32 || (mask & flag) != 0u32 { return 16u32 }
+            mask |= flag
+            item = nodes[item + 6usize].to_usize()
+        }
+        if mask == 0u32 { return 16u32 }
+    }
+    out[3] = mask
+    let trusted = key(nodes, pool, pkg, "trusted")
+    if trusted != 0usize && nodes[trusted] != 5u32 && nodes[trusted] != 6u32 { return 17u32 }
+    out[4] = if trusted != 0usize && nodes[trusted] == 6u32 { 1u32 } else { 0u32 }
+    0u32
+}

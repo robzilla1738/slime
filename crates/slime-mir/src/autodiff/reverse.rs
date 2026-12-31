@@ -17,9 +17,8 @@ use crate::ir::{
 use crate::span::Span;
 use crate::types::{BlockId, ElemTypeId, FieldDef, FuncId, LocalId, StructDef, StructId, Type};
 
-use super::budget::{plan_loop_budget, struct_abi_bytes};
 use super::cfg::{
-    analyze_cfg, inline_direct_callees, is_checkpointable_loop, loop_entry_live_locals,
+    analyze_cfg, inline_direct_callees, is_checkpointable_loop,
     normalize_single_exit, record_stmt_defs, record_term_defs, CfgInfo, NaturalLoop,
 };
 use super::derivatives::{emit_reverse_intrinsic, fzero, EmitCtx};
@@ -30,12 +29,18 @@ use super::{AutodiffError, AutodiffOptions, AutodiffReport, AutodiffStats, DiffM
 mod analysis;
 mod borrow;
 mod checkpoint;
+mod checkpoint_borrow;
+mod checkpoint_multi;
+mod control;
+mod counted;
+mod join;
 mod emit;
 mod general;
+mod scalar;
 
-use self::analysis::{collect_saved_needs, record_stmt_reads};
+use self::analysis::{record_stmt_reads, record_term_reads};
 use self::checkpoint::build_checkpointed_reverse;
-use self::emit::topo_sort_subset;
+use self::checkpoint_multi::build_multi_checkpointed_reverse;
 use self::general::build_general_reverse;
 
 /// What primal values a single active statement needs preserved for its reverse rule.
@@ -128,6 +133,7 @@ struct SaveCtx<'a> {
     cfg: &'a CfgInfo,
     written_in_block: &'a [BTreeSet<LocalId>],
     written_anywhere: &'a BTreeSet<LocalId>,
+    entry_scalars: &'a BTreeSet<LocalId>,
     indirectly_mutated: &'a BTreeSet<LocalId>,
     always_tape_loops: bool,
 }
@@ -141,7 +147,7 @@ impl<'a> SaveCtx<'a> {
             return false;
         }
         if self.always_tape_loops && self.cfg.in_loop.contains(&bid) {
-            return true;
+            return !self.entry_scalars.contains(&local);
         }
         let bb = &self.work.blocks[bid.index()];
         for s in &bb.stmts[stmt_idx..] {
@@ -277,6 +283,10 @@ pub fn build_reverse(
     // arbitrary call graphs without cross-call tape plumbing.
     let mut work = orig.clone();
     inline_direct_callees(module, &mut work)?;
+    if options.memory_budget == MemoryBudget::Unlimited {
+        counted::flatten_short(&mut work);
+        control::flatten_series(&mut work);
+    }
     let (ret_local, exit_bb) = normalize_single_exit(&mut work);
     let cfg = analyze_cfg(&work);
 
@@ -286,97 +296,42 @@ pub fn build_reverse(
     let activity = compute_activity(module, &work, &param_active, &tmap);
     let active_locals = &activity.active_locals;
 
-    // Decide whether bounded checkpointing applies to a single checkpointable loop.
-    let has_loops = !cfg.loops.is_empty();
-    let mut cp_plan_opt = None;
-    let mut use_checkpoint = false;
-    if has_loops {
-        if let MemoryBudget::Bytes(limit) = options.memory_budget {
-            let has_col_or_borrow_alias = plan.active_params.iter().any(|&i| {
-                matches!(work.locals[i].ty, Type::ColumnsView { .. })
-            }) || work.blocks.iter().any(|bb| {
-                cfg.reachable[bb.id.index()]
-                    && bb.stmts.iter().any(|s| {
-                        matches!(
-                            s,
-                            Statement::Assign {
-                                place,
-                                rvalue: Rvalue::Borrow { .. } | Rvalue::Subslice { .. } | Rvalue::ColumnsViewField { .. },
-                                ..
-                            } if active_locals.contains(&place.local)
-                        )
-                    })
-            });
-            if has_col_or_borrow_alias {
-                return Err(AutodiffError::new(
-                    "E_AD_BUDGET_EXCEEDED",
-                    "bounded checkpointing requires value loop state without ColumnsView/Borrow/Subslice aliases",
-                    &orig.name,
-                    orig.span,
-                ));
-            }
-            if cfg.loops.len() == 1 && is_checkpointable_loop(&cfg, &cfg.loops[0]) {
-                let lp = &cfg.loops[0];
-                if !loop_mutates_borrowed_state(&work, lp) {
-                    let body_needs = collect_saved_needs(module, &work, &cfg, active_locals, true);
-                    let (frame_bytes, state_bytes) = loop_frame_and_state_bytes(module, &work, lp, &body_needs);
-                    let cp = plan_loop_budget(
-                        options.memory_budget,
-                        frame_bytes,
-                        state_bytes,
-                        true,
-                        &orig.name,
-                        orig.span,
-                    )?;
-                    if cp.peak_bytes > limit {
-                        return Err(AutodiffError::new(
-                            "E_AD_BUDGET_EXCEEDED",
-                            format!("ABI-padded checkpoint + window ({} B) exceeds budget {limit} B", cp.peak_bytes),
-                            &orig.name,
-                            orig.span,
-                        ));
-                    }
-                    cp_plan_opt = Some(cp);
-                    use_checkpoint = true;
-                } else {
-                    return Err(AutodiffError::new(
-                        "E_AD_BUDGET_EXCEEDED",
-                        "loop mutates borrowed Ref/Slice state; bounded checkpointing requires value loop state",
-                        &orig.name,
-                        orig.span,
-                    ));
-                }
-            } else {
-                // Multi-loop/nested/irreducible CFG cannot guarantee bounded tape under strict budget.
-                // Report honest ABI frame + state + scalar `iter_frame`/`exit_frame` accounting across loops.
-                let needs = collect_saved_needs(module, &work, &cfg, active_locals, true);
-                let mut total_frame_bytes = 0usize;
-                let mut total_state_bytes = 0usize;
-                for lp in &cfg.loops {
-                    let (fb, sb) = loop_frame_and_state_bytes(module, &work, lp, &needs);
-                    total_frame_bytes = total_frame_bytes.saturating_add(fb.max(4));
-                    total_state_bytes = total_state_bytes.saturating_add(sb.max(4));
-                }
-                let min_multi_bytes = total_state_bytes.saturating_add(total_frame_bytes.saturating_mul(3));
-                return Err(AutodiffError::new(
-                    "E_AD_BUDGET_EXCEEDED",
-                    format!(
-                        "nested or multi-loop CFG ({} loops) requires unbounded tape (per-iter frames={total_frame_bytes} B, state={total_state_bytes} B, min checkpointed={min_multi_bytes} B incl. scalar iter_frame/exit_frame) under budget {:?}",
-                        cfg.loops.len(),
-                        options.memory_budget
-                    ),
-                    &orig.name,
-                    orig.span,
-                ));
-            }
+    // Decide whether bounded checkpointing applies: single value-state loop uses the
+    // dedicated fast path; multi-loop, nested-loop, immutable `ColumnsView`, and
+    // non-escaping single-block local borrow loops use `build_multi_checkpointed_reverse`.
+    if !cfg.loops.is_empty() && matches!(options.memory_budget, MemoryBudget::Bytes(_)) {
+        if let Some(lp) = cfg.loops.iter().find(|lp| loop_mutates_borrowed_state(&work, lp)) {
+            return Err(AutodiffError::new(
+                "E_AD_BUDGET_EXCEEDED",
+                format!(
+                    "loop at block {} mutates borrowed Ref/Slice state; bounded checkpointing requires value loop state",
+                    lp.header.0
+                ),
+                &orig.name,
+                orig.span,
+            ));
         }
-    }
-
-    if use_checkpoint {
-        let cp = cp_plan_opt.ok_or_else(|| {
-            AutodiffError::new("E_AD_INTERNAL", "missing checkpoint plan", &orig.name, orig.span)
-        })?;
-        return build_checkpointed_reverse(
+        let has_col_or_borrow_alias = plan.active_params.iter().any(|&i| {
+            matches!(work.locals[i].ty, Type::ColumnsView { .. })
+        }) || work.blocks.iter().any(|bb| {
+            cfg.reachable[bb.id.index()]
+                && bb.stmts.iter().any(|s| {
+                    matches!(
+                        s,
+                        Statement::Assign {
+                            place,
+                            rvalue: Rvalue::Borrow { .. } | Rvalue::Subslice { .. } | Rvalue::ColumnsViewField { .. },
+                            ..
+                        } if active_locals.contains(&place.local)
+                    )
+                })
+        });
+        let emit = if !has_col_or_borrow_alias && cfg.loops.len() == 1 && is_checkpointable_loop(&cfg, &cfg.loops[0]) {
+            build_checkpointed_reverse
+        } else {
+            build_multi_checkpointed_reverse
+        };
+        return emit(
             module,
             &orig,
             &work,
@@ -387,7 +342,6 @@ pub fn build_reverse(
             &gen_name,
             options,
             plan,
-            &cp,
             &mut tmap,
         );
     }
@@ -480,46 +434,80 @@ fn build_intrinsic_reverse(
     })
 }
 
-fn loop_frame_and_state_bytes(
-    module: &Module,
-    work: &Function,
-    lp: &NaturalLoop,
-    needs: &BTreeMap<BlockId, BTreeMap<usize, SavedNeed>>,
-) -> (usize, usize) {
-    let mut iter_field_tys = Vec::new();
-    for b in topo_sort_subset(work, &lp.body, lp.header) {
-        iter_field_tys.push(Type::Bool);
-        for need in needs.get(&b).into_iter().flat_map(|m| m.values()) {
-            for (_, ty, _) in &need.slots {
-                iter_field_tys.push(ty.clone());
+fn block_local_value_borrows(func: &Function, lp: &NaturalLoop) -> BTreeSet<(BlockId, LocalId)> {
+    // Locals assigned inside `b` exclusively from `Rvalue::Borrow { mutable: true, place: src }`
+    // of a non-borrow value local with no dynamic index projection, and never used outside `b`.
+    let mut defs_in_blk: BTreeMap<(BlockId, LocalId), usize> = BTreeMap::new();
+    let mut valid_def: BTreeSet<(BlockId, LocalId)> = BTreeSet::new();
+    let mut used_blocks: BTreeMap<LocalId, BTreeSet<BlockId>> = BTreeMap::new();
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            let mut reads = Vec::new();
+            record_stmt_reads(stmt, &mut reads);
+            for l in reads {
+                used_blocks.entry(l).or_default().insert(bb.id);
+            }
+            if let Statement::Assign { place, rvalue, .. } = stmt {
+                used_blocks.entry(place.local).or_default().insert(bb.id);
+                if place.is_plain_local() && lp.body.contains(&bb.id) {
+                    *defs_in_blk.entry((bb.id, place.local)).or_default() += 1;
+                    if let Rvalue::Borrow { mutable: true, place: src } = rvalue {
+                        let sty = &func.locals[src.local.index()].ty;
+                        if !sty.is_scoped_borrow()
+                            && !matches!(sty, Type::Table(_) | Type::Columns(_))
+                            && !src.projections.iter().any(|p| matches!(p, crate::ir::Projection::Index(_)))
+                        {
+                            valid_def.insert((bb.id, place.local));
+                        }
+                    }
+                }
             }
         }
+        let mut tdefs = BTreeSet::new();
+        record_term_defs(&bb.terminator, &mut tdefs);
+        for l in tdefs {
+            used_blocks.entry(l).or_default().insert(bb.id);
+        }
+        let mut treads = Vec::new();
+        record_term_reads(&bb.terminator, &mut treads);
+        for l in treads {
+            used_blocks.entry(l).or_default().insert(bb.id);
+        }
     }
-    let frame_bytes = struct_abi_bytes(module, &iter_field_tys);
-    let live = loop_entry_live_locals(work, lp);
-    let mut cp_field_tys = vec![Type::U32];
-    for l in live {
-        cp_field_tys.push(work.locals[l.index()].ty.clone());
-    }
-    (frame_bytes, struct_abi_bytes(module, &cp_field_tys))
+    valid_def
+        .into_iter()
+        .filter(|&(b, l)| {
+            defs_in_blk.get(&(b, l)).copied() == Some(1)
+                && used_blocks.get(&l).is_none_or(|bs| bs.len() <= 1 && bs.iter().all(|&ub| ub == b))
+        })
+        .collect()
 }
 
 fn loop_mutates_borrowed_state(func: &Function, lp: &NaturalLoop) -> bool {
+    let local_borrows = block_local_value_borrows(func, lp);
     for &b in &lp.body {
         let bb = &func.blocks[b.index()];
         for stmt in &bb.stmts {
             match stmt {
                 Statement::Assign { place, .. } => {
                     let ty = &func.locals[place.local.index()].ty;
-                    if ty.is_scoped_borrow() && !place.projections.is_empty() {
+                    if ty.is_scoped_borrow()
+                        && !place.projections.is_empty()
+                        && !local_borrows.contains(&(b, place.local))
+                    {
                         return true;
                     }
                 }
-                Statement::Swap { a, b, .. }
-                    if (func.locals[a.local.index()].ty.is_scoped_borrow() && !a.projections.is_empty())
-                        || (func.locals[b.local.index()].ty.is_scoped_borrow() && !b.projections.is_empty()) =>
-                {
-                    return true;
+                Statement::Swap { a, b: bp, .. } => {
+                    let a_bad = func.locals[a.local.index()].ty.is_scoped_borrow()
+                        && !a.projections.is_empty()
+                        && !local_borrows.contains(&(b, a.local));
+                    let b_bad = func.locals[bp.local.index()].ty.is_scoped_borrow()
+                        && !bp.projections.is_empty()
+                        && !local_borrows.contains(&(b, bp.local));
+                    if a_bad || b_bad {
+                        return true;
+                    }
                 }
                 _ => {}
             }
@@ -527,7 +515,10 @@ fn loop_mutates_borrowed_state(func: &Function, lp: &NaturalLoop) -> bool {
         if let Terminator::Call { args, dst, .. } = &bb.terminator {
             if let Some(d) = dst {
                 let ty = &func.locals[d.local.index()].ty;
-                if ty.is_scoped_borrow() && !d.projections.is_empty() {
+                if ty.is_scoped_borrow()
+                    && !d.projections.is_empty()
+                    && !local_borrows.contains(&(b, d.local))
+                {
                     return true;
                 }
             }

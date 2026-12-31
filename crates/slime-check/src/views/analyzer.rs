@@ -1,10 +1,10 @@
 use super::*;
 
 impl<'a> LoanAnalyzer<'a> {
-    pub(crate) fn register_pat_names(&mut self, pat: &HirPattern) {
+    pub(crate) fn register_pat_names(&mut self, pat: &'a HirPattern) {
         match &pat.kind {
             HirPatternKind::Binding { local, name, subpattern, .. } => {
-                self.name_to_local.insert(name.clone(), *local);
+                self.name_to_local.insert(name, *local);
                 if let Some(sub) = subpattern {
                     self.register_pat_names(sub);
                 }
@@ -25,7 +25,7 @@ impl<'a> LoanAnalyzer<'a> {
                     for f in fields {
                         if let Some(lid) = f.shorthand_local {
                             if let Some(loc) = self.hir.local(lid) {
-                                self.name_to_local.insert(loc.name.clone(), lid);
+                                self.name_to_local.insert(&loc.name, lid);
                             }
                         }
                         if let Some(p) = &f.pattern {
@@ -38,7 +38,7 @@ impl<'a> LoanAnalyzer<'a> {
                 for f in fields {
                     if let Some(lid) = f.shorthand_local {
                         if let Some(loc) = self.hir.local(lid) {
-                            self.name_to_local.insert(loc.name.clone(), lid);
+                            self.name_to_local.insert(&loc.name, lid);
                         }
                     }
                     if let Some(p) = &f.pattern {
@@ -477,7 +477,7 @@ impl<'a> LoanAnalyzer<'a> {
         }
     }
 
-    pub(crate) fn collect_block(&mut self, block: &HirBlock) {
+    pub(crate) fn collect_block(&mut self, block: &'a HirBlock) {
         for stmt in &block.stmts {
             match &stmt.kind {
                 HirStmtKind::Let {
@@ -523,7 +523,7 @@ impl<'a> LoanAnalyzer<'a> {
                             }
                             self.from_constraints.insert(*local, allowed);
                         }
-                        self.name_to_local.insert(name.clone(), *local);
+                        self.name_to_local.insert(name, *local);
                     }
                     if let Some(eb) = else_branch {
                         let outer = std::mem::replace(&mut self.conditional_writes, true);
@@ -611,7 +611,7 @@ impl<'a> LoanAnalyzer<'a> {
         }
     }
 
-    pub(crate) fn collect_expr(&mut self, expr: &HirExpr) {
+    pub(crate) fn collect_expr(&mut self, expr: &'a HirExpr) {
         let outer = self.conditional_writes;
         self.conditional_writes |= may_skip_or_repeat(expr);
         let outer_loop = self.loops.begin(expr);

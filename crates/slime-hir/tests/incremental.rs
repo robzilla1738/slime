@@ -82,6 +82,38 @@ fn leaf(units: i32) -> i32 {
 }
 
 #[test]
+fn trivia_edits_preserve_node_ranges_and_relocate_only_the_suffix() {
+    let source = "fn first() -> i32 { 1 }\n\
+                  pub fn next(x: i32) -> i32 { let y = first()\n x + y }\n\
+                  test \"sum\" { assert next(1) == 2 }\n";
+    let offsets = [0, source.find("pub fn").unwrap(), source.find("test").unwrap(), source.len()];
+    for (index, offset) in offsets.into_iter().enumerate() {
+        let mut longer = source.to_owned();
+        longer.insert_str(offset, "// 生 🍃\n");
+        for (before, after) in [(source, longer.as_str()), (longer.as_str(), source)] {
+            let mut module = parse(FileId(9), before).module;
+            let width = PointerWidth::W64;
+            let old = lower_module_for_target(ModuleId(0), &module, width);
+            let edit = reparse_module_range(&mut module, before, after).unwrap();
+            assert_eq!(edit.old_items, index..index);
+            let (updated, summary) = relower_module(old, &module, edit, width).unwrap();
+            let cold = lower_module_for_target(ModuleId(0), &parse(FileId(9), after).module, width);
+            assert_hir_eq(&updated, &cold, "trivia");
+            assert!(summary.same_bindings);
+            assert!(summary.changed_defs.is_empty());
+            assert_eq!(summary.byte_delta, after.len() as i64 - before.len() as i64);
+            assert_eq!(summary.suffix_first_item, index);
+            let suffix = module.items.get(index).map_or(module.span.end, |i| i.span.start);
+            assert_eq!(summary.suffix_new_start, suffix);
+            assert_eq!(summary.unchanged_ranges.len(), 3);
+            for (_, old, new) in summary.unchanged_ranges {
+                assert_eq!(old, new);
+            }
+        }
+    }
+}
+
+#[test]
 fn relower_falls_back_on_referenced_delete_shadowing_insert_and_type_edit() {
     let referenced = "fn helper() -> i32 { 1 }\nfn sep() -> i32 { 2 }\nfn caller() -> i32 { helper() }\n";
     let removed = "fn sep() -> i32 { 2 }\nfn caller() -> i32 { helper() }\n";

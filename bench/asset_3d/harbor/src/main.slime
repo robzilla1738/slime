@@ -1,0 +1,39 @@
+//! A reusable metre-scale kit. Authored geometry stays in Slime.
+use asset_3d.{AssetScene, Transform3, scene_new, add_cuboid_part, part_from_indexed, emit_asset_json, validate_scene}
+
+fn pyramid(mut scene: AssetScene, id: str, sides: u32) {
+    let mut points: Vec<vec3> = Vec.new()
+    let mut indices: Vec<u32> = Vec.new()
+    points.push(vec3(0.0f32, 1.0f32, 0.0f32))
+    points.push(vec3(0.0f32, 0.0f32, 0.0f32))
+    for i in 0u32..sides {
+        let a = (i.to_f32() + 0.5f32) * 6.2831853f32 / sides.to_f32()
+        points.push(vec3(cos(a), 0.0f32, sin(a)))
+        let j = (i + 1u32) % sides + 2u32
+        indices.push(0u32)
+        indices.push(j)
+        indices.push(i + 2u32)
+        indices.push(1u32)
+        indices.push(i + 2u32)
+        indices.push(j)
+    }
+    scene.parts.push(part_from_indexed(id, "canopy", take points, take indices, 1u32, 0u32, true))
+}
+
+pub fn main() uses { Console } {
+    let mut scene = scene_new("harbor", "m", 4u32)
+    add_cuboid_part(mut scene, "block", "size", vec3(-0.5f32,0.0f32,-0.5f32),
+        vec3(0.5f32,1.0f32,0.5f32), Transform3.identity(), 0u32, 0u32, -1)
+    pyramid(mut scene, "roof", 4u32)
+    pyramid(mut scene, "pine", 7u32)
+    let rise = [0.0f32, 0.09f32, 0.0f32, -0.09f32]
+    for f in 0u32..4u32 {
+        let t = Transform3.translate(vec3(0.0f32, rise[f.to_usize()], 0.0f32))
+        add_cuboid_part(mut scene, "float", "tide", vec3(-0.5f32,0.0f32,-0.5f32),
+            vec3(0.5f32,1.0f32,0.5f32), t, 1u32, f, -1)
+    }
+    match validate_scene(scene) {
+        Ok(_) => println(emit_asset_json(scene)),
+        Err(_) => println("invalid scene"),
+    }
+}

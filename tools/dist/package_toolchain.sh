@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Package stripped release `slime` binary + runtime headers/C shims + SKILL.md + SHA256SUMS
-# into a < 15 MB offline toolchain tarball, optionally smoke-testing in an isolated temp dir.
+# into a < 15 MiB offline toolchain tarball, optionally smoke-testing in an isolated temp dir.
 set -euo pipefail
 
 dist_out=${SLIME_DIST_OUT:-}
@@ -42,6 +42,10 @@ if [[ "$profile" == compact ]]; then
   # Keep the normal release compiler intact, even with a shared Cargo cache.
   compiler="$(CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/compact" \
     bash tools/dist/build-compiler.sh compact "$target")"
+elif [[ "$target" == linux-x86_64 ]]; then
+  # Installer layout must never replace the regular release compiler.
+  compiler="$(CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/standard" \
+    bash tools/dist/build-compiler.sh standard "$target")"
 else
   compiler="$(bash tools/dist/build-compiler.sh standard "$target")"
 fi
@@ -68,7 +72,7 @@ python3 -B tools/dist/target_descriptors.py emit --out "${data}/targets.json"
 
 tarball="${out_dir}/${name}.tar.gz"
 encoder=
-if [[ "$profile" == compact && "$target" == linux-x86_64 ]]; then
+if [[ "$target" == linux-x86_64 ]]; then
   encoder="$work/kit-gzip"
   cc -std=c11 -Wall -Wextra -Werror -O2 tools/dist/kit-gzip.c -ldeflate -o "$encoder"
 fi

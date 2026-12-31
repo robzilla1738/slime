@@ -313,6 +313,10 @@ impl loan_flow::Join for BorrowedViewInfo {
     }
 }
 
+// Recursive argument checks retain the signature while mutating the
+// checker. Sharing keeps CheckSigCache thread-safe across revisions.
+type SharedSignature = std::sync::Arc<FnSigInfo>;
+
 #[derive(Clone)]
 struct FnSigInfo {
     params: Vec<(String, ParamMode, Ty, bool /* has_default */, Option<HirExpr>)>,
@@ -345,7 +349,7 @@ struct Checker<'a> {
     transfers: TransferFacts,
     call_trait_ids: HirIdMap<DefId>,
     local_types: HashMap<LocalId, Ty>,
-    fn_sigs: HashMap<DefId, FnSigInfo>,
+    fn_sigs: HashMap<DefId, SharedSignature>,
     const_types: HashMap<DefId, Ty>,
     /// Current enclosing function return type (for `return` and `?`).
     cur_ret_ty: Option<Ty>,

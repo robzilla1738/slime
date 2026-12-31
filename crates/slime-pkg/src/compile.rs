@@ -373,6 +373,10 @@ impl PackageGraph {
         let entry = self.packages.get_mut(&self.root_name).expect("resolved root");
         entry.entry_source.push('\n');
         entry.entry_source.push_str(test);
+        self.recheck_overlay(AbiExports::ExplicitOnly).map(|pkg| pkg.mir)
+    }
+
+    pub(crate) fn recheck_overlay(mut self, abi_exports: AbiExports) -> Result<CompiledPackage, Vec<Diagnostic>> {
         for pkg in self.packages.values_mut() {
             pkg.public_items.clear();
             pkg.private_items.clear();
@@ -389,9 +393,9 @@ impl PackageGraph {
             profile: BuildProfile::Dev,
             locked: false,
             offline: true,
-            abi_exports: AbiExports::ExplicitOnly,
+            abi_exports,
         };
-        compile_graph(self, linked, &options, &sources).map(|pkg| pkg.mir)
+        compile_graph(self, linked, &options, &sources)
     }
 }
 

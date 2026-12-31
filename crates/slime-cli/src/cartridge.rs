@@ -69,7 +69,11 @@ pub(crate) fn cmd_why(
 pub(crate) fn rewrite_weak_trap_ir(llvm_ir: &str) -> String {
     let mut out = String::with_capacity(llvm_ir.len() + 128);
     let mut replaced = false;
+    let mut coff = false;
     for line in llvm_ir.split_inclusive('\n') {
+        if let Some(triple) = line.strip_prefix("target triple = \"") {
+            coff = slime_llvm::driver::is_windows_triple(triple);
+        }
         if !replaced && line.starts_with("declare void @__slime_trap(i32)") {
             out.push_str("declare void @_exit(i32) noreturn nounwind\n");
             replaced = true;
@@ -80,9 +84,21 @@ pub(crate) fn rewrite_weak_trap_ir(llvm_ir: &str) -> String {
     if replaced {
         // LLVM permits forward calls. Keep the small fallback after the code
         // it serves so the first aligned function needs no padding after it.
+        if coff {
+            // COFF weak definitions give each object a different default
+            // symbol. LLD rejects two aliases with different defaults. A
+            // shared COMDAT keeps the fallback unique while the public
+            // weak alias still yields to a strong definition from the host.
+            out.push_str(
+                "\n$__slime.trap.fallback = comdat any\n\
+                 @__slime_trap = weak alias void (i32), ptr @__slime.trap.fallback\n\
+                 define weak_odr void @__slime.trap.fallback(i32 %code) noreturn nounwind comdat {\n",
+            );
+        } else {
+            out.push_str("\ndefine weak void @__slime_trap(i32 %code) noreturn nounwind {\n");
+        }
         out.push_str(
-            "\ndefine weak void @__slime_trap(i32 %code) noreturn nounwind {\n\
-             entry:\n\
+            "entry:\n\
                call void @_exit(i32 %code)\n\
                unreachable\n\
              }\n",
@@ -439,7 +455,8 @@ pub(crate) fn build_swift_cartridge(
             )
             .map_err(|e| e.to_string())?;
             let lib_path = sdir.join(format!("lib{stem}.a"));
-            let ar = crate::native_output::archive(&lib_path, &obj, &cr_objs)
+            let archiver = crate::native_output::archiver(slice.triple);
+            let ar = crate::native_output::archive(&lib_path, &obj, &cr_objs, archiver)
                 .map_err(|e| format!("failed to invoke ar for {}: {e}", slice.name))?;
             if !ar.status.success() {
                 return Err(format!(

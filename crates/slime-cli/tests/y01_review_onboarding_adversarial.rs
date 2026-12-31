@@ -265,9 +265,11 @@ fn blank_host_create_change_debug_test_and_standalone_package() {
         out_text(&ran_standalone)
     );
 
-    // Package via platform-native format (`app` on macOS, `appdir` on Linux).
+    // Package the native binary using a format that accepts its executable type.
     let pkg_fmt = if cfg!(target_os = "macos") {
         "app"
+    } else if cfg!(windows) {
+        "nsis"
     } else {
         "appdir"
     };
@@ -291,6 +293,9 @@ fn blank_host_create_change_debug_test_and_standalone_package() {
         "expected artifacts JSON: {}",
         out_text(&packaged)
     );
+    if cfg!(windows) {
+        assert!(String::from_utf8_lossy(&packaged.stdout).contains("-setup.exe"));
+    }
 }
 
 #[test]

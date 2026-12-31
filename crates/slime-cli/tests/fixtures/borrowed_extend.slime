@@ -1,0 +1,12 @@
+pub fn main() {
+    let owner = String.from("café")
+    let mut names: Vec<str> = ["first"]
+    let mut extra: Vec<str> = Vec.new()
+    extra.push(owner.as_str())
+    extra.push("last")
+    names.extend(extra)
+    println(names[0])
+    println(names[1])
+    println(names[1].len())
+    println(names[2])
+}

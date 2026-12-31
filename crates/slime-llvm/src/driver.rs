@@ -2,8 +2,12 @@
 mod discovery;
 #[path = "runtime/driver/ir_scan.rs"]
 mod ir_scan;
+#[path = "runtime/driver/linkage.rs"]
+mod linkage;
 #[path = "runtime/driver/runtime_objects.rs"]
 mod runtime_objects;
+#[path = "runtime/driver/task_header.rs"]
+mod task_header;
 #[path = "runtime/driver/wasm.rs"]
 mod wasm;
 
@@ -33,6 +37,7 @@ pub use discovery::{
     find_native_accesskit, find_openssl_libs, find_openssl_prefix, find_sqlite_dir,
     is_cross_triple, is_windows_triple,
 };
+pub use linkage::{compile_native_run, compile_native_with_link_mode, compile_native_with_units};
 pub use ir_scan::{ir_referenced_symbols, ir_uses_recordable_effect, should_enable_recording};
 pub use wasm::{
     compile_wasm, compile_wasm_for_inspection, compile_wasm_with_map, compile_wasm_with_simd,
@@ -108,6 +113,25 @@ fn compile_cr_math_objects_with_cc(
     Ok(cr_objs)
 }
 
+/// Windows stack reservation in bytes for a module with stack or depth guards.
+/// The PE header supplies this reserve for the executable's main thread and
+/// threads using the process default. A library cannot resize a caller's stack.
+/// Hosts should provision this much available stack on each calling thread,
+/// plus their own stack use. A module with no guards returns `None`.
+pub fn windows_stack_reserve(llvm_ir: &str) -> Option<u64> {
+    let (_, largest) = ir_scan::guarded_ir_frames(llvm_ir);
+    if largest == 0 && !ir_scan::has_depth_guard(llvm_ir) {
+        return None;
+    }
+    // The native stack includes runtime headroom above the 6 MiB limit.
+    // Small, untracked frames can coexist with the tracked frames. Windows
+    // probes one more frame before the first IR instruction can check it.
+    let small_frames = u64::from(slime_mir::DEFAULT_MAX_CALL_DEPTH)
+        * crate::limits::LLVM_STACK_FRAME_TRACK_THRESHOLD_BYTES;
+    let reserve = slime_mir::DEFAULT_TASK_STACK_MAX_BYTES as u64 + small_frames;
+    Some(reserve.saturating_add(largest))
+}
+
 /// Compiles emitted LLVM IR to a native executable linked against a minimal trap shim
 /// and an optional C driver `harness_c` (which can define `main` and call exported Slime functions).
 ///
@@ -170,47 +194,27 @@ pub trait NativeUnits {
     fn compile(&self, clang: &Command, ir: &Path, dir: &Path) -> Result<Vec<PathBuf>, CodegenError>;
 }
 
-/// Like [`compile_native_staged`], with optional parallel LLVM code generation.
-#[allow(clippy::too_many_arguments)]
-pub fn compile_native_with_units(
-    llvm_ir: &str,
-    out_path: &Path,
-    options: &CodegenOptions,
-    harness_c: Option<&str>,
-    record_enabled: bool,
-    extra_link_libs: &[String],
-    published_path: &Path,
-    units: Option<&dyn NativeUnits>,
-) -> Result<CompileArtifact, CodegenError> {
-    let default_link_mode = lookup_target(&options.native_triple)
-        .map_or(LinkMode::Dynamic, |desc| desc.default_link_mode);
-    compile_native_with_link_mode(
-        llvm_ir,
-        out_path,
-        options,
-        harness_c,
-        record_enabled,
-        extra_link_libs,
-        published_path,
-        units,
-        default_link_mode,
-    )
+enum Harness<'a> {
+    Host(Option<&'a str>),
+    Run(&'a str),
 }
 
-/// Like [`compile_native_with_units`], explicitly selecting static or dynamic linking
-/// and validating against Slime's target descriptor matrix.
 #[allow(clippy::too_many_arguments)]
-pub fn compile_native_with_link_mode(
+fn compile_native_inner(
     llvm_ir: &str,
     out_path: &Path,
     options: &CodegenOptions,
-    harness_c: Option<&str>,
+    harness: Harness<'_>,
     record_enabled: bool,
     extra_link_libs: &[String],
     published_path: &Path,
     units: Option<&dyn NativeUnits>,
     link_mode: LinkMode,
 ) -> Result<CompileArtifact, CodegenError> {
+    let (harness_c, standalone) = match harness {
+        Harness::Host(source) => (source, false),
+        Harness::Run(source) => (Some(source), true),
+    };
     if options.target != Target::Native {
         return Err(CodegenError::new("compile_native requires Target::Native"));
     }
@@ -287,10 +291,13 @@ pub fn compile_native_with_link_mode(
     fs::write(&ll_path, staged_ir.as_bytes())
         .map_err(|e| CodegenError::new(format!("failed to write {}: {}", ll_path.display(), e)))?;
 
-    let windows_target = is_windows_triple(&options.native_triple);
-    let windows_msvc = windows_target && options.native_triple.contains("msvc");
+    let triple = options.native_triple.as_str();
+    let is_win = is_windows_triple(triple);
+    // An implicit native build inherits both host OS and host ABI. Use the
+    // same decision for header staging, include flags, debug info and TLS.
+    let is_msvc = discovery::uses_msvc_abi(triple, cfg!(all(windows, target_env = "msvc")));
     let mut compat_include: Option<PathBuf> = None;
-    if windows_msvc {
+    if is_msvc {
         let compat_dir = tmp.join("win32-compat");
         fs::create_dir_all(compat_dir.join("sys"))
             .and_then(|_| fs::create_dir_all(compat_dir.join("netinet")))
@@ -312,7 +319,7 @@ pub fn compile_native_with_link_mode(
         compat_include = Some(compat_dir);
     }
     let mut shim = String::new();
-    if windows_target {
+    if is_win {
         // Windows C runtime stdio defaults to text mode and rewrites newlines.
         // Set the standard streams to binary before any generated or harness
         // code runs so native output stays byte-identical to VM/JIT/Wasm.
@@ -369,7 +376,7 @@ pub fn compile_native_with_link_mode(
             )
             .map_err(|e| CodegenError::new(format!("failed to stage slime_rt.c: {e}")))?;
         }
-        fs::write(&shim_path, shim).map_err(|e| {
+        fs::write(&shim_path, &shim).map_err(|e| {
             CodegenError::new(format!("failed to write {}: {}", shim_path.display(), e))
         })?;
     }
@@ -382,6 +389,22 @@ pub fn compile_native_with_link_mode(
     let mut cap_cflags: Vec<String> = Vec::new();
     if record_enabled || uses_cap_desktop {
         cap_cflags.push(concat!("-DSLIME_COMPILER_VERSION=\"", env!("CARGO_PKG_VERSION"), "\"").to_owned());
+    }
+    if record_enabled {
+        // An empty request compiles for this host. Record that identity now,
+        // before an archive can be replayed on a different host.
+        let rt_triple = if options.native_triple.is_empty() {
+            crate::emit::host_triple()
+        } else {
+            options.native_triple.as_str()
+        };
+        if !rt_triple.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(CodegenError::new(format!(
+                "unsafe character in target triple `{rt_triple}`"
+            )));
+        }
+        cap_cflags.push(format!("-DSLIME_TARGET_TRIPLE=\"{rt_triple}\""));
     }
     let mut cap_link_args: Vec<String> = Vec::new();
     let mut stage_c = |name: &str, content: &[u8]| -> Result<PathBuf, CodegenError> {
@@ -530,7 +553,6 @@ pub fn compile_native_with_link_mode(
             stage_c("slime_cap_tls.c", &gunzip_bytes(blobs::SLIME_CAP_TLS_C_GZ))?;
         }
     }
-    let triple = options.native_triple.as_str();
     let is_cross = is_cross_triple(triple);
     let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
     if uses_cap_desktop {
@@ -596,9 +618,14 @@ pub fn compile_native_with_link_mode(
             cap_cflags.push("-DSLIME_HAS_MACOS_MENU".to_owned());
         }
     }
-    let is_win = is_windows_triple(triple);
-    let is_msvc = is_win && triple.contains("msvc");
     if is_win {
+        if let Some(bytes) = windows_stack_reserve(&staged_ir) {
+            cap_link_args.push(if is_msvc {
+                format!("-Wl,/STACK:{bytes}")
+            } else {
+                format!("-Wl,--stack,{bytes}")
+            });
+        }
         if is_msvc {
             cap_cflags.push("-D_CRT_SECURE_NO_WARNINGS".to_owned());
             if let Some(dir) = &compat_include {
@@ -836,11 +863,22 @@ pub fn compile_native_with_link_mode(
         .map_err(|e| CodegenError::new(format!("failed to stage slime_checkpoint.c: {e}")))?;
     }
     if uses_tasks {
-        fs::write(
-            tmp.join("slime_tasks.h"),
-            gunzip_bytes(blobs::SLIME_TASKS_H_GZ),
-        )
-        .map_err(|e| CodegenError::new(format!("failed to stage slime_tasks.h: {e}")))?;
+        let mut header = gunzip_bytes(blobs::SLIME_TASKS_H_GZ);
+        // No other C translation unit, dynamic code or foreign library may
+        // consume the private task API. Preserve all other linkage contracts.
+        if standalone
+            && !debug
+            && !uses_trap_site
+            && cap_c_srcs.is_empty()
+            && cap_objc_srcs.is_empty()
+            && cap_cflags.is_empty()
+            && cap_link_args.is_empty()
+            && task_header::closed_run(options, link_mode, llvm_ir, &shim)
+        {
+            header = task_header::for_run(header, &ir_syms, &shim);
+        }
+        fs::write(tmp.join("slime_tasks.h"), header)
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_tasks.h: {e}")))?;
         fs::write(
             &tasks_c_path,
             gunzip_bytes(blobs::SLIME_TASKS_C_GZ),
@@ -1034,8 +1072,20 @@ pub fn compile_native_with_link_mode(
         cmd.output()
             .map_err(|e| CodegenError::new(format!("failed to invoke {gcc}: {e}")))?
     } else {
-        let use_pgo_c_objs = !pgo_c_flags.is_empty();
-        let bridges = if !use_pgo_c_objs && release && !is_cross && (linux || is_apple) && cap_c_srcs.len() > 1 {
+        // Native task runs compile the large task runtime on every invocation.
+        // Schedule it with the generated IR and harness when all three can
+        // share the same host flags. Keep specialized codegen paths separate.
+        let split_task_ir = uses_tasks
+            && !release
+            && !debug
+            && !is_cross
+            && (linux || is_apple)
+            && units.is_none()
+            && cap_objc_srcs.is_empty()
+            && link_mode == LinkMode::Dynamic
+            && matches!(options.pgo, crate::profile::PgoMode::Off);
+        let compile_runtime = split_task_ir || !pgo_c_flags.is_empty();
+        let bridges = if !compile_runtime && release && !is_cross && (linux || is_apple) && cap_c_srcs.len() > 1 {
             Some(runtime_objects::compile(
                 &clang_cmd, &tmp, &cap_c_srcs, &cap_cflags, &[], uses_threads, record_enabled,
             ).inspect_err(|_| {
@@ -1044,8 +1094,12 @@ pub fn compile_native_with_link_mode(
         } else {
             None
         };
-        let pgo_c_objs = if use_pgo_c_objs {
+        let mut task_ir_object = None;
+        let runtime_objs = if compile_runtime {
             let mut srcs = Vec::new();
+            if split_task_ir {
+                srcs.push(ll_path.clone());
+            }
             if has_shim && uses_trap_site {
                 srcs.push(rt_c_path.clone());
             }
@@ -1066,6 +1120,10 @@ pub fn compile_native_with_link_mode(
             ).inspect_err(|_| {
                 let _ = fs::remove_dir_all(&tmp);
             })?;
+            if split_task_ir {
+                // Preserve module, correctly rounded math, and runtime link order.
+                task_ir_object = Some(objs.remove(0));
+            }
             if pgo_gen_enabled {
                 let pgo_rt_dir = tmp.join("pgo_rt");
                 fs::create_dir_all(&pgo_rt_dir)
@@ -1087,7 +1145,9 @@ pub fn compile_native_with_link_mode(
         {
             cmd.arg("-fuse-ld=lld");
         }
-        if let Some(units) = units {
+        if let Some(object) = task_ir_object {
+            cmd.args(["-x", "none"]).arg(object);
+        } else if let Some(units) = units {
             let objects = units.compile(&cmd, &ll_path, &tmp).inspect_err(|_| {
                 let _ = fs::remove_dir_all(&tmp);
             })?;
@@ -1135,7 +1195,7 @@ pub fn compile_native_with_link_mode(
                 cmd.arg(obj);
             }
         }
-        if let Some(objs) = pgo_c_objs {
+        if let Some(objs) = runtime_objs {
             cmd.args(["-x", "none"]).args(objs);
             if !cap_objc_srcs.is_empty() {
                 cmd.args(["-x", "objective-c", "-fobjc-arc"]);
@@ -1373,28 +1433,26 @@ pub fn link_c_entries_for_cpu(
     let result = (|| {
         fs::write(&ll, ir).and_then(|_| fs::write(&c, source))
             .map_err(|e| CodegenError::new(format!("cannot stage C exports: {e}")))?;
-        let mut bc_cmd = Command::new("clang");
-        bc_cmd
-            .envs(sanitize_env_for_repro())
-            .args(repro_c_flags(&tmp, false));
-        if let Some(flag) = &cpu_flag {
-            bc_cmd.arg(flag);
-        }
-        if !is_windows_triple(triple) {
-            bc_cmd.arg("-fPIC");
-        }
-        run(bc_cmd.args(["-x", "ir", "-emit-llvm", "-c"]).arg(&ll).arg("-o").arg(&bc))?;
-        let mut c_cmd = Command::new("clang");
-        c_cmd
-            .current_dir(&tmp)
-            .envs(sanitize_env_for_repro())
-            .args(repro_c_flags(&tmp, false));
-        if let Some(flag) = &cpu_flag {
-            c_cmd.arg(flag);
-        }
-        if !is_windows_triple(triple) {
-            c_cmd.arg("-fPIC");
-        }
+        // Clang chooses the aggregate calling convention when it lowers the C
+        // wrapper. Changing only the final object's target is already too late.
+        let compiler = || {
+            let mut cmd = Command::new("clang");
+            cmd.envs(sanitize_env_for_repro())
+                .args(repro_c_flags(&tmp, false));
+            if is_cross_triple(triple) {
+                cmd.args(["-target", triple]);
+            }
+            if let Some(flag) = &cpu_flag {
+                cmd.arg(flag);
+            }
+            if !is_windows_triple(triple) {
+                cmd.arg("-fPIC");
+            }
+            cmd
+        };
+        run(compiler().args(["-x", "ir", "-emit-llvm", "-c"]).arg(&ll).arg("-o").arg(&bc))?;
+        let mut c_cmd = compiler();
+        c_cmd.current_dir(&tmp);
         let linked = run(c_cmd.args([
             "-std=c11", "-S", "-emit-llvm", "-O1", "-Xclang", "-disable-llvm-passes",
             "-Xclang", "-mlink-bitcode-file", "-Xclang", "module.bc", "exports.c", "-o", "-",

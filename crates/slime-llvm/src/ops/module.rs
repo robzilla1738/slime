@@ -11,7 +11,8 @@ pub(crate) fn emit_module_inner(
 ) -> Result<EmittedModule, CodegenError> {
     let record_files = record_files.filter(|_| options.target == Target::Native);
     let trap_sources = trap_sources.or(sources);
-    let emit_trap_reports = options.target == Target::Native
+    let device = crate::freestanding::is_device(options);
+    let emit_trap_reports = options.target == Target::Native && !device
         && options.trap_mode == TrapMode::TrapCode;
     let mut trap_msgs = TrapMsgs::default();
     let mut explicit_roots: Vec<_> = options
@@ -83,6 +84,27 @@ pub(crate) fn emit_module_inner(
     } else {
         None
     };
+    // Private functions use bare names in LLVM IR. On MSVC a task module
+    // also needs the CRT's atexit. Calls use FuncId, so only the emitter's
+    // own copy needs a distinct spelling for a private helper.
+    if options.target == Target::Native && options.native_triple.contains("windows-msvc") {
+        let current = m_owned.as_ref().unwrap_or(module);
+        if conc::module_uses_tasks(current) {
+            let helper = current.func_by_name("atexit");
+            if helper.is_some_and(|f| f.is_pub || current.entry_points.contains(&f.id))
+                || current.extern_fns.iter().any(|f| f.symbol == "atexit")
+                || options.export_aliases.iter().any(|(name, alias)| name == "atexit" || alias == "atexit")
+            {
+                return Err(CodegenError::new(
+                    "external symbol `atexit` is reserved by the MSVC task runtime",
+                ));
+            }
+            if let Some(id) = helper.map(|f| f.id) {
+                let owned = m_owned.get_or_insert_with(|| module.clone());
+                owned.functions[id.index()].name = format!("__slime.local.atexit.{}", id.0);
+            }
+        }
+    }
     let pgo_profile_opt = match &options.pgo {
         profile::PgoMode::Use(p) if options.target == Target::Native => {
             profile::validate_profile_for_target(p, &options.native_triple)
@@ -91,6 +113,9 @@ pub(crate) fn emit_module_inner(
         }
         _ => None,
     };
+    if device {
+        crate::freestanding::validate(m_owned.as_ref().unwrap_or(module))?;
+    }
     let mut guard_hints: Vec<profile::specialize::GuardHint> = Vec::new();
     let run_proved = sources.is_none()
         && options.trap_mode != TrapMode::TrapSite
@@ -217,14 +242,14 @@ pub(crate) fn emit_module_inner(
     let _ = writeln!(out);
 
     // Emit target-specific slice ABI type:
-    // - Native 64-bit: `{ ptr, i64 }` (16 B, align 8 — matches Cranelift & C11/C++17 `size_t`)
+    // - Native: `{ ptr, i64 }` (16 B, align 8). C adapters widen 32-bit lengths.
     // - Wasm32:        `{ ptr, i32 }` (8 B, align 4  — matches slime-interop WASM32 & slime_host.mjs)
     if uses_slices {
         match options.target {
             Target::Native => {
                 let _ = writeln!(out, "%slime.Slice = type {{ ptr, i64 }}");
                 if !m.adapted_slice_elements.is_empty() {
-                    let _ = writeln!(out, "%slime.View = type {{ ptr, i64, i64, i64, ptr, ptr, ptr }}");
+                    let _ = writeln!(out, "{}", view::declaration(options));
                 }
             }
             Target::Wasm32 => {
@@ -763,7 +788,15 @@ entry:
         wasm_sched::emit_scheduler_ir(&mut out, m, options.target);
     }
     let coro_plan = uses_wasm_sched.then(|| wasm_coro::CoroPlan::analyze(m, &addr_taken_fns));
-    let workers = task_failure::Workers::emit(&mut out, m, options, &addr_taken_fns, &extra_exports);
+    let workers = task_failure::Workers::emit(
+        &mut out,
+        m,
+        options,
+        &addr_taken_fns,
+        &extra_exports,
+        &depth_plan,
+        &func_track_stack,
+    );
     conc::emit_conc_helpers(&mut out, m, options, &workers);
     let mut module_facts = crate::facts::proved::analyze_module(
         m,

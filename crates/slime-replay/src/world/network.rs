@@ -354,7 +354,8 @@ impl SimNetwork {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
 
-        let mut push_copy = |base_at: u64, is_dup: bool, buf: &[u8]| {
+        out.scheduled.reserve_exact(needed_slots);
+        let mut push_copy = |base_at: u64, is_dup: bool, buf: std::borrow::Cow<'_, [u8]>| {
             if frag > 0 && buf.len() > frag {
                 let mut offset = 0usize;
                 let mut part = 0u64;
@@ -391,7 +392,7 @@ impl SimNetwork {
                         port,
                         sent_at_ns: now_ns,
                         deliver_at_ns: base_at,
-                        payload: buf.to_vec(),
+                        payload: buf.into_owned(),
                         corrupted,
                         duplicated: is_dup,
                     }),
@@ -399,12 +400,14 @@ impl SimNetwork {
             }
         };
 
-        push_copy(deliver_at, false, &body);
         if do_dup {
+            push_copy(deliver_at, false, std::borrow::Cow::Borrowed(&body));
             let dup_extra = 1_000_000 + rng.gen_range_u64(15_000_000);
             let dup_at = deliver_at.saturating_add(dup_extra);
             out.duplicated = 1;
-            push_copy(dup_at, true, &body);
+            push_copy(dup_at, true, std::borrow::Cow::Owned(body));
+        } else {
+            push_copy(deliver_at, false, std::borrow::Cow::Owned(body));
         }
 
         Ok(out)

@@ -7,6 +7,9 @@
 //! - Exercises `slime audit --trusted` (pure, allocating, capability, extern,
 //!   and package targets) and negative mutations against `check_contracts.py`.
 
+#[path = "support/trap_harness.rs"]
+mod trap_harness;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -54,8 +57,10 @@ const C01_HARNESS_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 static uint64_t rng_state = 0x9e3779b97f4a7c15ULL;
 
@@ -68,6 +73,10 @@ static uint64_t next_u64(void) {
     return x * 0x2545f4914f6cdd1dULL;
 }
 
+#ifdef _WIN32
+#include "trap_child.h"
+#define expect_trap(fn, code) EXPECT_CHILD(fn, code)
+#else
 static int expect_trap(void (*fn)(void), int expected_exit) {
     pid_t pid = fork();
     if (pid < 0) {
@@ -88,6 +97,7 @@ static int expect_trap(void (*fn)(void), int expected_exit) {
     }
     return WIFEXITED(status) && WEXITSTATUS(status) == expected_exit;
 }
+#endif
 
 static void check(int cond, const char *msg) {
     if (!cond) {
@@ -545,7 +555,22 @@ static void witness_dma_concurrency_races(void) {
     check(slime_prim_prov_revoke(&tbl, root) == SLIME_PRIM_OK, "race2 revoke succeeds with zero pin leak");
 }
 
+#ifdef _WIN32
+int main(int argc, char **argv) {
+    if (argc == 2) {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        TRAP_PROBE(trap_wrap_bump_null);
+        TRAP_PROBE(trap_wrap_bump_bad_align);
+        TRAP_PROBE(trap_wrap_bump_overflow_init);
+        TRAP_PROBE(trap_wrap_alloc_bad_align);
+        TRAP_PROBE(trap_wrap_load_trap_table_null);
+        TRAP_PROBE(trap_site_with_table);
+        TRAP_PROBE(trap_panic_direct);
+        return 98;
+    }
+#else
 int main(void) {
+#endif
     witness_untested_rt_and_wrappers();
     witness_untested_primitives();
     witness_wrapper_contract_parity_and_inlines();
@@ -561,10 +586,10 @@ fn c01_wrappers_untested_exports_and_fuzz_pass_asan_ubsan() {
     let root = repo_root();
     let td = TempDir::new("asan");
     let src = td.0.join("c01_harness.c");
-    let bin = td.0.join("c01_harness");
+    let bin = td.0.join(format!("c01_harness{}", std::env::consts::EXE_SUFFIX));
     fs::write(&src, C01_HARNESS_C).expect("write harness");
     let rt_dir = root.join("runtime/slime-rt-c");
-    let out = Command::new("clang")
+    let out = trap_harness::compiler()
         .args([
             "-std=c11",
             "-O1",
@@ -606,8 +631,8 @@ fn c01_wrappers_untested_exports_and_fuzz_pass_asan_ubsan() {
     assert!(String::from_utf8_lossy(&run.stdout).contains("C01_FENCE_OK"));
 
     // Also run the same harness under TSan.
-    let tsan_bin = td.0.join("c01_harness_tsan");
-    let tsan_cc = Command::new("clang")
+    let tsan_bin = td.0.join(format!("c01_harness_tsan{}", std::env::consts::EXE_SUFFIX));
+    let tsan_cc = trap_harness::compiler()
         .args([
             "-std=c11",
             "-O1",
@@ -618,7 +643,6 @@ fn c01_wrappers_untested_exports_and_fuzz_pass_asan_ubsan() {
             "-pedantic",
             "-fno-omit-frame-pointer",
             "-fsanitize=thread",
-            "-pthread",
             "-I",
             rt_dir.to_str().expect("utf-8 path"),
             src.to_str().expect("utf-8 path"),

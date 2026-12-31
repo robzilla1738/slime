@@ -9,7 +9,7 @@ Slime is a systems programming language for small native and WebAssembly program
 
 **[Open the playground](https://robzilla1738.github.io/slime/playground.html)** · [Install a release kit](#install) · [Build from source](#try-slime-from-source) · [Language reference](docs/spec/00-overview.md)
 
-**Building v0.1.0** · The [roadmap](docs/v0.1.0/ROADMAP.md) splits the next version into 177 work orders that many agents can build side by side. Read [AGENTS.md](AGENTS.md) and [start here](docs/v0.1.0/START-HERE.md). The 0.0.10 repairs are its first stage.
+**Building v0.1.0** · Read [AGENTS.md](AGENTS.md) and the [current handoff](docs/v0.1.0/HANDOFF.md) before claiming work. The [feature tracker](docs/v0.1.0/FEATURES.md) covers all 177 [roadmap](docs/v0.1.0/ROADMAP.md) orders. The [qualification backlog](docs/v0.1.0/QUALIFICATION-BACKLOG.md) records what still needs proof.
 
 **New in 0.0.10** · A native task waiting for a TCP read can give its worker to another client. Keep writing ordinary functions with `tasks` and `spawn`. [Try nested tasks](docs/v0.0.10-runtime.md) or [run the TCP server with 4,095 waiting readers](bench/v010/README.md).
 
@@ -63,7 +63,9 @@ For browser games, [export WebGL2 vertex and fragment shaders](docs/v0.0.8-webgl
 
 For the unpublished 0.0.10 preview, [build from this checkout](#try-slime-from-source) or [create a local toolchain archive](HANDOFF.md#0010-development-preview).
 
-For a published version, download the tested kit archive for your platform (`slime-*-linux-x86_64.tar.gz` or `slime-*-macos-arm64.tar.gz`) and `SHA256SUMS` from the [GitHub releases](https://github.com/robzilla1738/slime/releases) page. Running and checking Slime programs requires **no Rust and no LLVM**.
+For a published version, download the tested toolchain archive for your platform (`slime-*-linux-x86_64.tar.gz` or `slime-*-macos-arm64.tar.gz`) and `SHA256SUMS` from the [GitHub releases](https://github.com/robzilla1738/slime/releases) page. Running and checking Slime programs requires **no Rust and no LLVM**.
+
+For the full [offline SDK](tools/dist/README.md), choose the revisioned `.tar.xz` archive and use `tar -xJf slime-*.tar.xz` after verifying its checksum. Linux users need `xz-utils`. The installer and smaller toolchain use gzip.
 
 ```sh
 # 1. Verify the checksum (use `shasum -a 256 -c` on macOS)

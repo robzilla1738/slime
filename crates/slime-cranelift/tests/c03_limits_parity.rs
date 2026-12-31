@@ -638,11 +638,14 @@ fn round2_table_insert_columns_push_reserve_rollback_drop_and_snapshot_budget() 
     assert!(col_used > 0 && col_used <= 128);
     jit_col.leave_memory_scope(ctok);
 
-    // Failed TableNew(u32::MAX) must roll back budget on both VM and Cranelift.
+    // Overcommit may accept the 32 GiB column. Force its reservation to fail
+    // after the scope charge, leaving the unbudgeted parity case unmodified.
     let mut vm = Vm::with_config(&m, VmConfig::default());
     let vtok = vm.enter_memory_scope(u64::MAX - 1);
     assert!(matches!(
-        vm.call_by_name("alloc_drop_table", vec![Value::U32(u32::MAX)]),
+        slime_test_allocator::fail_reservation::<u64, _>(u32::MAX as usize, || {
+            vm.call_by_name("alloc_drop_table", vec![Value::U32(u32::MAX)])
+        }),
         Err(VmError::Trap { code: TrapCode::OutOfMemory, .. })
     ));
     assert_eq!(vm.memory_budget_stats().used_bytes, 0);
@@ -652,7 +655,9 @@ fn round2_table_insert_columns_push_reserve_rollback_drop_and_snapshot_budget() 
     let mut jit_dt = LiveSession::new(m.clone(), JitOptions::default()).expect("jit_dt");
     let jtok = jit_dt.enter_memory_scope(u64::MAX - 1);
     assert!(matches!(
-        jit_dt.call_by_name("alloc_drop_table", vec![Value::U32(u32::MAX)]),
+        slime_test_allocator::fail_reservation::<u64, _>(u32::MAX as usize, || {
+            jit_dt.call_by_name("alloc_drop_table", vec![Value::U32(u32::MAX)])
+        }),
         Err(CraneliftError::Trap { code: TrapCode::OutOfMemory, .. })
     ));
     assert_eq!(jit_dt.memory_budget_stats().used_bytes, 0);

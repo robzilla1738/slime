@@ -677,6 +677,56 @@ fn emit_module_with_compute_handles_checked_i32_and_f64_and_wide_v3() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn round1_module(map: &Function, triple: &str, cpu: &ResolvedCpu) -> String {
+    let k_rp = emit_native_map_kernel(map, "rp", triple, cpu, None, 1).expect("rp map");
+    let k_red = emit_native_reduce_kernel("rl", ReduceOp::FAdd, CpuElemTy::F64, triple, cpu, None, 1).expect("rl red");
+    let mut decls = BTreeSet::new();
+    decls.extend(k_rp.decls.iter().cloned());
+    decls.extend(k_red.decls.iter().cloned());
+    let mut ll = format!(
+        "target triple = \"{triple}\"\n\
+         declare void @__slime_trap(i32)\n{}\n{}\n",
+        k_rp.ir, k_red.ir
+    );
+    for d in decls {
+        ll.push_str(&d);
+        ll.push('\n');
+    }
+    // A guest may expose a CPU model while masking part of its native ISA.
+    // Constrain LLVM's own instruction selection as well as the lane count.
+    ll.push_str(&llvm_footer(cpu));
+    ll
+}
+
+#[test]
+fn round1_module_respects_masked_avx512_on_a_capable_cpu() {
+    let triple = "x86_64-unknown-linux-gnu";
+    let cpu = ResolvedCpu::with_features(
+        "native",
+        "znver4",
+        vec!["+sse2".into(), "+avx2".into(), "-avx512f".into()],
+    );
+    let map = make_map_fn("add", Type::F32, 2, |f, bb, p| {
+        bin_stmt(f, bb, "r", Type::F32, BinOp::FAdd, Operand::copy_local(p[0]), Operand::copy_local(p[1]))
+    });
+    let ir = round1_module(&map, triple, &cpu);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("masked_g03");
+    fs::create_dir_all(&dir).expect("masked fixture directory");
+    let ll = dir.join("masked.ll");
+    fs::write(&ll, &ir).expect("write masked IR");
+    let asm = Command::new("clang")
+        .args(["-target", triple, "-O2", "-ffp-contract=off", "-S", "-x", "ir"])
+        .arg(ll)
+        .args(["-o", "-"])
+        .output()
+        .expect("compile masked IR");
+    assert!(asm.status.success(), "{}", String::from_utf8_lossy(&asm.stderr));
+    let text = String::from_utf8(asm.stdout).expect("assembly");
+    assert!(text.contains("%ymm"), "expected AVX2 code");
+    assert!(!text.contains("%zmm"), "masked AVX-512 re-enabled in machine code");
+    assert!(ir.contains(&format!("\"target-features\"=\"{}\"", cpu.llvm_features_attr())));
+}
+
 #[test]
 fn round1_review_defects_all_fixed() {
     // Defect #5: +avx512f,-avx2 must NOT advertise 256-bit AVX2.
@@ -798,22 +848,7 @@ fn round1_review_defects_all_fixed() {
 
     // Defects #1, #2, #4: native execution of param reassignment, chunk negative bounds, and leaf_cb i64 range trap.
     let cpu = resolve_target_cpu(Target::Native, TargetCpu::Native, triple, true);
-    let k_rp = emit_native_map_kernel(&f_reassign, "rp", triple, &cpu, None, 1).expect("rp map");
-    let k_red = emit_native_reduce_kernel("rl", ReduceOp::FAdd, CpuElemTy::F64, triple, &cpu, None, 1).expect("rl red");
-    let mut decls = BTreeSet::new();
-    decls.extend(k_rp.decls.iter().cloned());
-    decls.extend(k_red.decls.iter().cloned());
-    let mut ll = format!(
-        "target triple = \"{triple}\"\n\
-         declare void @__slime_trap(i32)\n{}\n{}\n",
-        k_rp.ir, k_red.ir
-    );
-    for d in decls {
-        ll.push_str(&d);
-        ll.push('\n');
-    }
-    ll.push_str("!1 = distinct !{!1, !{!\"llvm.loop.vectorize.enable\", i1 false}, !{!\"llvm.loop.unroll.disable\"}}\n");
-    ll.push_str(&format!("attributes #0 = {{ \"target-cpu\"=\"{}\" }}\n", cpu.cpu));
+    let ll = round1_module(&f_reassign, triple, &cpu);
     let ll_path = dir.join("r1.ll");
     fs::write(&ll_path, ll).expect("write r1 ll");
     let c_src = r#"
@@ -887,6 +922,6 @@ int main(void) {
         .expect("compile r1");
     assert!(c.status.success(), "clang failed: {}", String::from_utf8_lossy(&c.stderr));
     let r = Command::new(&exe).output().expect("run r1");
-    assert!(r.status.success(), "r1 failed: {}", String::from_utf8_lossy(&r.stderr));
+    assert!(r.status.success(), "r1 failed ({}): {}", r.status, String::from_utf8_lossy(&r.stderr));
     let _ = fs::remove_dir_all(&dir);
 }

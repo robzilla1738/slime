@@ -1,0 +1,5 @@
+//! Convert ASCII letters to upper case and pass other bytes through.
+@no_alloc
+pub fn step(_state: u32, sample: u32) -> u32 {
+    if sample >= 97u32 && sample <= 122u32 { sample - 32u32 } else { sample }
+}

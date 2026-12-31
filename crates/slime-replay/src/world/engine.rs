@@ -656,8 +656,8 @@ impl<'svc> World<'svc> {
         feats
     }
 
-    fn drain_effects(&mut self, from: NodeId, boot_gen: u64, effects: PendingEffects, on_ack: AckFn<'_, 'svc>) {
-        for (to, port, payload) in effects.outbound {
+    fn drain_effects(&mut self, from: NodeId, boot_gen: u64, effects: &mut PendingEffects, on_ack: AckFn<'_, 'svc>) {
+        for (to, port, payload) in effects.outbound.drain(..) {
             self.metrics.packets_sent = self.metrics.packets_sent.saturating_add(1);
             self.digest.record_u64(10, (u64::from(from) << 32) | u64::from(to));
             if let Ok(outcome) = self.network.send(
@@ -678,11 +678,11 @@ impl<'svc> World<'svc> {
                 }
             }
         }
-        for (delay_ns, timer_id) in effects.timers {
+        for (delay_ns, timer_id) in effects.timers.drain(..) {
             let at = self.virtual_now_ns.saturating_add(delay_ns.max(1));
             self.schedule(at, EventPayload::Timer { node: from, boot_gen, timer_id });
         }
-        for (req_id, resp) in effects.acks {
+        for (req_id, resp) in effects.acks.drain(..) {
             self.metrics.client_acks = self.metrics.client_acks.saturating_add(1);
             self.digest.record_bytes(20, &resp);
             on_ack(from, req_id, &resp, self);
@@ -838,7 +838,7 @@ impl<'svc> World<'svc> {
                     self.edge_coverage.merge(&edges);
                     self.metrics.restarts = self.metrics.restarts.saturating_add(1);
                     let mut noop_ack = |_: NodeId, _: u64, _: &[u8], _: &World<'svc>| {};
-                    self.drain_effects(node, bgen, effects, &mut noop_ack);
+                    self.drain_effects(node, bgen, &mut effects, &mut noop_ack);
                 }
             }
             WorldFaultKind::WakeupReorder { window_ns } => {
@@ -1004,6 +1004,9 @@ impl<'svc> World<'svc> {
         check_invariant: &mut dyn FnMut(&World<'svc>) -> Option<(String, String)>,
     ) -> Option<WorldFailure> {
         let t0 = Instant::now();
+        // Each event drains all three effect queues before another service
+        // runs, so the next event can reuse their backing storage.
+        let mut effects = PendingEffects::default();
         while let Some(ev) = self.queue.pop() {
             if ev.at_ns > self.config.max_virtual_ns
                 || self.metrics.events_processed >= self.config.max_events as u64
@@ -1021,7 +1024,6 @@ impl<'svc> World<'svc> {
                 EventPayload::Start { node, boot_gen } => {
                     let idx = node as usize;
                     if self.alive[idx] && self.boot_gen[idx] == boot_gen {
-                        let mut effects = PendingEffects::default();
                         let mut ctx = ServiceContext {
                             node_id: node,
                             virtual_now_ns: self.virtual_now_ns,
@@ -1034,7 +1036,7 @@ impl<'svc> World<'svc> {
                         self.services[idx].on_start(&mut ctx);
                         let edges = self.services[idx].take_branch_edges();
                         self.edge_coverage.merge(&edges);
-                        self.drain_effects(node, boot_gen, effects, on_ack);
+                        self.drain_effects(node, boot_gen, &mut effects, on_ack);
                     }
                 }
                 EventPayload::Net { to, event } => {
@@ -1051,7 +1053,6 @@ impl<'svc> World<'svc> {
                     self.network.note_delivered();
                     self.metrics.packets_delivered = self.metrics.packets_delivered.saturating_add(1);
                     let bgen = self.boot_gen[idx];
-                    let mut effects = PendingEffects::default();
                     let mut ctx = ServiceContext {
                         node_id: to,
                         virtual_now_ns: self.virtual_now_ns,
@@ -1064,7 +1065,7 @@ impl<'svc> World<'svc> {
                     self.services[idx].on_net_event(event, &mut ctx);
                     let edges = self.services[idx].take_branch_edges();
                     self.edge_coverage.merge(&edges);
-                    self.drain_effects(to, bgen, effects, on_ack);
+                    self.drain_effects(to, bgen, &mut effects, on_ack);
                 }
                 EventPayload::Timer { node, boot_gen, timer_id } => {
                     let idx = node as usize;
@@ -1076,7 +1077,6 @@ impl<'svc> World<'svc> {
                         self.schedule(resume, EventPayload::Timer { node, boot_gen, timer_id });
                         continue;
                     }
-                    let mut effects = PendingEffects::default();
                     let mut ctx = ServiceContext {
                         node_id: node,
                         virtual_now_ns: self.virtual_now_ns,
@@ -1089,7 +1089,7 @@ impl<'svc> World<'svc> {
                     self.services[idx].on_timer(timer_id, &mut ctx);
                     let edges = self.services[idx].take_branch_edges();
                     self.edge_coverage.merge(&edges);
-                    self.drain_effects(node, boot_gen, effects, on_ack);
+                    self.drain_effects(node, boot_gen, &mut effects, on_ack);
                 }
                 EventPayload::ClientReq { node, req_id, payload } => {
                     let idx = node as usize;
@@ -1102,7 +1102,6 @@ impl<'svc> World<'svc> {
                         continue;
                     }
                     let bgen = self.boot_gen[idx];
-                    let mut effects = PendingEffects::default();
                     let mut ctx = ServiceContext {
                         node_id: node,
                         virtual_now_ns: self.virtual_now_ns,
@@ -1115,7 +1114,7 @@ impl<'svc> World<'svc> {
                     self.services[idx].on_client_request(req_id, payload, &mut ctx);
                     let edges = self.services[idx].take_branch_edges();
                     self.edge_coverage.merge(&edges);
-                    self.drain_effects(node, bgen, effects, on_ack);
+                    self.drain_effects(node, bgen, &mut effects, on_ack);
                 }
                 EventPayload::Fault(kind) => {
                     self.apply_fault(kind);

@@ -51,6 +51,25 @@ def cpu_identity():
     return info
 
 
+def runner_matches(directory):
+    """Only an incompatible host may request another runner, before sampling."""
+    matrix = read(directory / "inputs.json")["cpu"]
+    pilots = read(directory / "controls-pilots" / "inputs.json")["cpu"]
+    _check_cpu_match(matrix, pilots, "matrix vs pilots")
+    host = cpu_identity()
+    for cpu in (matrix, host):
+        require(type(cpu.get("logical_cpus")) is int and cpu["logical_cpus"] > 0,
+                "missing logical CPU count")
+        for name in ("vendor_id", "cpu_family", "model", "model_name", "stepping"):
+            require(isinstance(cpu.get(name), str) and cpu[name].strip(), f"missing CPU {name}")
+        for name in ("cpu_family", "model", "stepping"):
+            require(cpu[name].isascii() and cpu[name].isdecimal(), f"invalid CPU {name}")
+    if canonical(host) != canonical(matrix):
+        print(f"Runner CPU {host!r} differs from the campaign CPU {matrix!r}", file=sys.stderr)
+        return False
+    return True
+
+
 def shard_rounds(shard, shards=SHARD_COUNT):
     """Assign whole (run, control) rounds across shards with balanced null/delay order."""
     if shards < 1 or not (0 <= shard < shards):
@@ -498,19 +517,25 @@ def calibrate(root, binaries, measure, client="c"):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["run", "verify", "pilots", "shard", "merge"])
+    parser.add_argument("action", choices=["run", "verify", "pilots", "probe", "shard", "merge"])
     parser.add_argument("directory", type=Path)
     parser.add_argument("--client", choices=("c", "python"), default="c")
     parser.add_argument("--pilots", type=Path, help="pilot directory produced by the pilots action")
     parser.add_argument("--shard", type=int, help="0-based shard index")
-    parser.add_argument("--shards", type=int, default=SHARD_COUNT, help="total shard count (default 8)")
+    parser.add_argument("--shards", type=int, help="total shard count (default 8 for shard)")
     parser.add_argument("--shard-dir", action="append", dest="shard_dirs", type=Path,
                         help="shard output directory for merge (repeatable)")
     parser.add_argument("--expected-inputs", type=Path,
                         help="matrix inputs.json used to enforce matching CPU identity")
     for service in SOURCES:
-        parser.add_argument(f"--{service}", required=True, type=Path, help="unrecorded native executable")
+        parser.add_argument(f"--{service}", type=Path, help="unrecorded native executable")
     args = parser.parse_args()
+    if args.action == "probe":
+        print("matched" if runner_matches(args.directory) else "different")
+        return 0
+    for service in SOURCES:
+        if getattr(args, service) is None:
+            parser.error(f"{args.action} requires --{service}")
     binaries = {s: getattr(args, s).resolve() for s in SOURCES}
     root = args.directory.resolve()
     if args.action == "pilots":
@@ -518,6 +543,8 @@ def main():
         print(json.dumps(dict(delays_ns=delays), allow_nan=False))
         return 0
     if args.action == "shard":
+        if args.shards is None:
+            args.shards = SHARD_COUNT
         if args.pilots is None or args.shard is None:
             parser.error("shard requires --pilots and --shard")
         cells = run_shard(root, binaries, args.pilots.resolve(), args.shard, args.shards,
@@ -528,6 +555,8 @@ def main():
     if args.action == "merge":
         if args.pilots is None or not args.shard_dirs:
             parser.error("merge requires --pilots and --shard-dir")
+        if args.shards is not None and len(args.shard_dirs) != args.shards:
+            parser.error(f"expected {args.shards} shard directories, received {len(args.shard_dirs)}")
         expected_cpu = read(args.expected_inputs.resolve()).get("cpu") if args.expected_inputs else None
         summary = merge_shards(root, binaries, args.pilots.resolve(),
                                [p.resolve() for p in args.shard_dirs],

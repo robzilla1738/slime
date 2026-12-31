@@ -2,6 +2,9 @@
 use std::fs;
 use std::process::Command;
 
+// Native Slime functions pass and return narrow integer scalars as i32/u32.
+// Keep the independent C reference math at the source width. Win64 does not
+// guarantee extension of arguments declared as char or short.
 use slime_cranelift::{CraneliftError, JitOptions, LiveSession};
 use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
 use slime_lower::compile_to_mir;
@@ -74,14 +77,14 @@ pub fn bf16_to_f16_b(a: u16) -> u16 { bf16.from_bits(a).to_f16().to_bits() }
 #include <string.h>
 #include <math.h>
 #include <stdio.h>
-extern uint32_t f16_to_f32_bits(uint16_t), bf16_to_f32_bits(uint16_t);
-extern uint64_t f16_to_f64_bits(uint16_t), bf16_to_f64_bits(uint16_t);
-extern uint16_t f32_to_f16_bits(uint32_t), f64_to_f16_bits(uint64_t);
-extern uint16_t f32_to_bf16_bits(uint32_t), f64_to_bf16_bits(uint64_t);
-extern uint16_t f16_add_b(uint16_t,uint16_t), f16_sub_b(uint16_t,uint16_t), f16_mul_b(uint16_t,uint16_t), f16_div_b(uint16_t,uint16_t), f16_rem_b(uint16_t,uint16_t), f16_sqrt_b(uint16_t), f16_neg_b(uint16_t), f16_abs_b(uint16_t);
-extern uint16_t f16_min_b(uint16_t,uint16_t), f16_max_b(uint16_t,uint16_t);
-extern uint16_t bf16_add_b(uint16_t,uint16_t), bf16_sub_b(uint16_t,uint16_t), bf16_mul_b(uint16_t,uint16_t), bf16_div_b(uint16_t,uint16_t), bf16_sqrt_b(uint16_t), bf16_neg_b(uint16_t);
-extern uint16_t f16_to_bf16_b(uint16_t), bf16_to_f16_b(uint16_t);
+extern uint32_t f16_to_f32_bits(uint32_t), bf16_to_f32_bits(uint32_t);
+extern uint64_t f16_to_f64_bits(uint32_t), bf16_to_f64_bits(uint32_t);
+extern uint32_t f32_to_f16_bits(uint32_t), f64_to_f16_bits(uint64_t);
+extern uint32_t f32_to_bf16_bits(uint32_t), f64_to_bf16_bits(uint64_t);
+extern uint32_t f16_add_b(uint32_t,uint32_t), f16_sub_b(uint32_t,uint32_t), f16_mul_b(uint32_t,uint32_t), f16_div_b(uint32_t,uint32_t), f16_rem_b(uint32_t,uint32_t), f16_sqrt_b(uint32_t), f16_neg_b(uint32_t), f16_abs_b(uint32_t);
+extern uint32_t f16_min_b(uint32_t,uint32_t), f16_max_b(uint32_t,uint32_t);
+extern uint32_t bf16_add_b(uint32_t,uint32_t), bf16_sub_b(uint32_t,uint32_t), bf16_mul_b(uint32_t,uint32_t), bf16_div_b(uint32_t,uint32_t), bf16_sqrt_b(uint32_t), bf16_neg_b(uint32_t);
+extern uint32_t f16_to_bf16_b(uint32_t), bf16_to_f16_b(uint32_t);
 
 static uint32_t ref_f16_to_f32(uint16_t h) {
     uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
@@ -286,12 +289,12 @@ pub fn w128_wrap_check() -> bool {
     fs::create_dir_all(&dir).expect("scratch");
     let harness = r#"
 #include <stdint.h>
-extern int8_t wadd_i8(int8_t,int8_t), wsub_i8(int8_t,int8_t), wmul_i8(int8_t,int8_t), wneg_i8(int8_t);
-extern int8_t sadd_i8(int8_t,int8_t), ssub_i8(int8_t,int8_t), smul_i8(int8_t,int8_t), sneg_i8(int8_t);
-extern uint8_t sadd_u8(uint8_t,uint8_t), ssub_u8(uint8_t,uint8_t), sneg_u8(uint8_t);
+extern int32_t wadd_i8(int32_t,int32_t), wsub_i8(int32_t,int32_t), wmul_i8(int32_t,int32_t), wneg_i8(int32_t);
+extern int32_t sadd_i8(int32_t,int32_t), ssub_i8(int32_t,int32_t), smul_i8(int32_t,int32_t), sneg_i8(int32_t);
+extern uint32_t sadd_u8(uint32_t,uint32_t), ssub_u8(uint32_t,uint32_t), sneg_u8(uint32_t);
 extern int32_t w_compound(void);
-extern uint8_t s_compound(void);
-extern uint8_t w128_wrap_check(void);
+extern uint32_t s_compound(void);
+extern _Bool w128_wrap_check(void);
 static int8_t ci8(int32_t x) { return x < -128 ? -128 : (x > 127 ? 127 : (int8_t)x); }
 static uint8_t cu8(int32_t x) { return x < 0 ? 0 : (x > 255 ? 255 : (uint8_t)x); }
 int main(void) {
@@ -323,7 +326,8 @@ int main(void) {
     let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
     let ir = emit_module(&m, &opts).expect("native ir");
     let bin = compile_native(&ir.llvm_ir, &dir.join("ws"), &opts, Some(harness)).expect("link");
-    assert!(Command::new(&bin.path).status().expect("run").success());
+    let status = Command::new(&bin.path).status().expect("run");
+    assert!(status.success(), "native numeric check failed: {status}");
 
     let wasm_js = r#"
 const assert = require('node:assert/strict');
@@ -493,7 +497,7 @@ pub fn bigint_div0_trap() -> i64 {
     fs::create_dir_all(&dir).expect("scratch");
     let harness = r#"
 #include <stdint.h>
-extern uint8_t i128_suite(void), decimal_suite(void), bigint_suite(void);
+extern _Bool i128_suite(void), decimal_suite(void), bigint_suite(void);
 int main(void) {
     if (!i128_suite()) return 1;
     if (!decimal_suite()) return 2;
@@ -504,7 +508,8 @@ int main(void) {
     let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
     let ir = emit_module(&m, &opts).expect("native ir");
     let bin = compile_native(&ir.llvm_ir, &dir.join("wide"), &opts, Some(harness)).expect("link");
-    assert!(Command::new(&bin.path).status().expect("run").success());
+    let status = Command::new(&bin.path).status().expect("run");
+    assert!(status.success(), "native numeric check failed: {status}");
 
     for (fn_name, ret_ty) in [
         ("i128_overflow_trap", "void"),

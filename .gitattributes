@@ -4,3 +4,5 @@ slime.lock text eol=lf
 std/** text eol=lf
 skills/slime/SKILL.md text eol=lf
 .github/workflows/*.yml text eol=lf
+crates/slime-mir/src/trusted/inventory.tsv text eol=lf
+crates/slime-mir/src/trusted/inventory.tsv.gz binary

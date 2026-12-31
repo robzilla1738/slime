@@ -587,10 +587,52 @@ class ShardingAndSummaryTests(unittest.TestCase):
         self.assertTrue(any(a.startswith("::error::") and "w5 c=32" in a for a in annotations))
         self.assertTrue(any(a.startswith("::error::") and "shop c=32" in a for a in annotations))
 
+    def test_runner_probe_only_reallocates_a_different_cpu(self):
+        intel = dict(logical_cpus=4, vendor_id="GenuineIntel", cpu_family="6", model="173",
+                     model_name="Intel(R) Xeon(R) 6975P-C", stepping="1")
+        amd = dict(logical_cpus=4, vendor_id="AuthenticAMD", cpu_family="26", model="2",
+                   model_name="AMD EPYC 9V45 96-Core Processor", stepping="1")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pilots = root / "controls-pilots"
+            pilots.mkdir()
+            matrix = root / "inputs.json"
+            pilot = pilots / "inputs.json"
+            matrix.write_text(json.dumps({"cpu": intel}))
+            pilot.write_text(matrix.read_text())
+            with patch.object(controls, "cpu_identity", return_value=intel):
+                self.assertTrue(controls.runner_matches(root))
+            with patch.object(controls, "cpu_identity", return_value=amd), redirect_stderr(io.StringIO()):
+                self.assertFalse(controls.runner_matches(root))
+            with patch.object(controls, "cpu_identity", return_value={"logical_cpus": 4}):
+                with self.assertRaisesRegex(ValueError, "missing CPU"):
+                    controls.runner_matches(root)
+            for field, value in (("model", "-1"), ("cpu_family", "unknown"), ("stepping", "１")):
+                malformed = {**intel, field: value}
+                with patch.object(controls, "cpu_identity", return_value=malformed):
+                    with self.assertRaisesRegex(ValueError, f"invalid CPU {field}"):
+                        controls.runner_matches(root)
+            pilot.write_text(json.dumps({"cpu": amd}))
+            with self.assertRaisesRegex(ValueError, "matrix vs pilots"):
+                controls.runner_matches(root)
+            matrix.write_text(json.dumps({"cpu": {}}))
+            pilot.write_text(matrix.read_text())
+            with self.assertRaisesRegex(ValueError, "logical CPU count"):
+                controls.runner_matches(root)
+
     def test_qualify_workflow_splits_controls_into_8_shards(self):
         wf = Path(__file__).resolve().parents[3] / ".github/workflows/qualify-linux.yml"
         text = wf.read_text()
         self.assertIn("shard: [0, 1, 2, 3, 4, 5, 6, 7]", text)
+        self.assertIn("uses: ./.github/workflows/linux-control-shard.yml", text)
+        worker = wf.with_name("linux-control-shard.yml").read_text()
+        self.assertIn("--shards 8", worker)
+        self.assertIn("--expected-inputs target/recording-inputs/inputs.json", worker)
+        self.assertIn("if: steps.cpu.outputs.state == 'matched'", worker)
+        self.assertIn('FINAL_ALLOCATION: "true"', worker)
+        self.assertEqual(worker.count("steps: *measure"), 11)
+        for n in range(1, 12):
+            self.assertIn(f"needs: runner{n}\n    if: needs.runner{n}.outputs.state == 'different'", worker)
         self.assertIn("--shards 8", text)
         self.assertIn("record_matrix.py summary", text)
         self.assertIn("GITHUB_STEP_SUMMARY", text)

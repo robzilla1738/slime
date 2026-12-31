@@ -561,54 +561,88 @@ pub(crate) struct Liveness {
     pub(crate) extended: BTreeSet<(usize, usize)>,
 }
 
-pub(crate) fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]) -> Liveness {
-    let n = func.blocks.len();
-    let num_locals = func.locals.len();
-    let mut live_in = vec![LivePlaces::with_locals(num_locals); n];
+fn before_terminator<'a>(
+    block: &'a BasicBlock,
+    live_in: &[LivePlaces],
+    cur: &mut LivePlaces,
+    reads: &mut Vec<&'a Place>,
+) -> Option<LocalId> {
+    cur.clear();
+    for_each_successor(&block.terminator, |succ| {
+        cur.merge(&live_in[succ.index()]);
+    });
+    reads.clear();
+    let def = visit_term_uses_and_def(&block.terminator, |p| reads.push(p));
+    if let Some(d) = def {
+        cur.remove(&d);
+    }
+    for place in reads {
+        cur.add_place_read(place);
+    }
+    def
+}
 
-    // Seed reachable blocks in reverse-RPO (postorder) so acyclic paths settle in one pop.
+fn block_entry<'a>(
+    block: &'a BasicBlock,
+    live_in: &[LivePlaces],
+    cur: &mut LivePlaces,
+    reads: &mut Vec<&'a Place>,
+) {
+    before_terminator(block, live_in, cur, reads);
+    for stmt in block.stmts.iter().rev() {
+        cur.before_stmt(stmt, reads, None);
+    }
+}
+
+fn solve_live_in<'a>(
+    func: &'a Function,
+    rpo: &[usize],
+    live_in: &mut [LivePlaces],
+    cur: &mut LivePlaces,
+    reads: &mut Vec<&'a Place>,
+) {
+    let n = func.blocks.len();
+    // The initial worklist is already sorted. Keep its unvisited prefix
+    // implicit and use the heap only for blocks that need another visit.
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut in_queue = vec![false; n];
-    let mut worklist = BinaryHeap::with_capacity(rpo.len());
+    let mut revisits = BinaryHeap::new();
     for (pos, &b) in rpo.iter().enumerate() {
         in_queue[b] = true;
-        worklist.push(pos);
         for_each_successor(&func.blocks[b].terminator, |succ| {
             preds[succ.index()].push(pos);
         });
     }
 
-    let mut cur = LivePlaces::with_locals(num_locals);
-    let mut reads: Vec<&Place> = Vec::new();
-    while let Some(pos) = worklist.pop() {
+    let mut initial = (0..rpo.len()).rev();
+    while let Some(pos) = revisits.pop().or_else(|| initial.next()) {
         let b = rpo[pos];
         in_queue[b] = false;
-        cur.clear();
-        for_each_successor(&func.blocks[b].terminator, |succ| {
-            cur.merge(&live_in[succ.index()]);
-        });
-        let block = &func.blocks[b];
-        reads.clear();
-        let t_def = visit_term_uses_and_def(&block.terminator, |p| reads.push(p));
-        if let Some(d) = t_def {
-            cur.remove(&d);
-        }
-        for place in &reads {
-            cur.add_place_read(place);
-        }
-        for stmt in block.stmts.iter().rev() {
-            cur.before_stmt(stmt, &mut reads, None);
-        }
-        if cur != live_in[b] {
-            std::mem::swap(&mut live_in[b], &mut cur);
+        block_entry(&func.blocks[b], live_in, cur, reads);
+        if *cur != live_in[b] {
+            std::mem::swap(&mut live_in[b], cur);
             for &pred_pos in &preds[b] {
                 let pred = rpo[pred_pos];
                 if !in_queue[pred] {
                     in_queue[pred] = true;
-                    worklist.push(pred_pos);
+                    revisits.push(pred_pos);
                 }
             }
         }
+    }
+}
+
+pub(crate) fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]) -> Liveness {
+    let n = func.blocks.len();
+    let num_locals = func.locals.len();
+    let mut live_in = vec![LivePlaces::with_locals(num_locals); n];
+    let mut cur = LivePlaces::with_locals(num_locals);
+    let mut reads = Vec::new();
+    // In a fully reachable DAG every successor is final by the time we
+    // record loan ends in postorder. Only the general case needs a worklist.
+    let dag = rpo.len() == n && !in_cycle.contains(&true);
+    if !dag {
+        solve_live_in(func, rpo, &mut live_in, &mut cur, &mut reads);
     }
 
     let mut indices = vec![IndexFact::Unseen; num_locals];
@@ -616,23 +650,16 @@ pub(crate) fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]
     let mut aliased_or_swapped = vec![false; num_locals];
     indices[..func.param_count].fill(IndexFact::Dynamic);
     def_counts[..func.param_count].fill(1);
-    let mut loan_ends = Vec::with_capacity(n);
+    let mut loan_ends: Vec<_> = (0..n).map(|_| Vec::new()).collect();
     let mut dependents = None;
     let mut extended = BTreeSet::new();
-    for (b, block) in func.blocks.iter().enumerate() {
-        cur.clear();
-        for_each_successor(&block.terminator, |succ| {
-            cur.merge(&live_in[succ.index()]);
-        });
-        reads.clear();
-        let t_def = visit_term_uses_and_def(&block.terminator, |p| reads.push(p));
-        if let Some(d) = t_def {
+    for pos in 0..n {
+        let b = if dag { rpo[n - 1 - pos] } else { pos };
+        let block = &func.blocks[b];
+        let old_extensions = extended.len();
+        if let Some(d) = before_terminator(block, &live_in, &mut cur, &mut reads) {
             def_counts[d.index()] += 1;
             indices[d.index()] = IndexFact::Dynamic;
-            cur.remove(&d);
-        }
-        for place in &reads {
-            cur.add_place_read(place);
         }
 
         let stmts = &block.stmts;
@@ -665,7 +692,15 @@ pub(crate) fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]
             }
         }
         ends.reverse();
-        loan_ends.push(ends);
+        loan_ends[b] = ends;
+        if dag {
+            // A lifetime extension affects loan ends within this block. The
+            // entry facts sent to predecessors still honor every StorageDead.
+            if extended.len() != old_extensions {
+                block_entry(block, &live_in, &mut cur, &mut reads);
+            }
+            std::mem::swap(&mut cur, &mut live_in[b]);
+        }
     }
 
     let single_def: Vec<bool> = def_counts

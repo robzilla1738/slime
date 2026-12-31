@@ -1,6 +1,7 @@
 //! Work-stealing and deterministic pin-free resumable task scheduler with structured scopes.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -257,6 +258,65 @@ enum Timer {
     Wake(TaskId),
 }
 
+/// Keep callback ownership separate from deadline ordering. Cancelling
+/// releases the callback immediately, even when it was scheduled far ahead.
+/// The heap root is always live, with at most one stale key per live timer.
+#[derive(Default)]
+struct TimerQueue {
+    deadlines: BinaryHeap<Reverse<(u64, u64)>>,
+    live: HashMap<u64, Timer>,
+}
+
+impl TimerQueue {
+    fn next_deadline(&self) -> Option<u64> {
+        self.deadlines.peek().map(|&Reverse((deadline, _))| deadline)
+    }
+
+    fn insert(&mut self, id: u64, deadline: u64, timer: Timer) -> bool {
+        let earlier = self.next_deadline().map_or(true, |next| deadline < next);
+        self.live.insert(id, timer);
+        self.deadlines.push(Reverse((deadline, id)));
+        earlier
+    }
+
+    fn cancel(&mut self, id: u64) -> Option<Timer> {
+        let timer = self.live.remove(&id)?;
+        self.prune();
+        Some(timer)
+    }
+
+    fn take_due(&mut self, now: u64) -> Vec<Timer> {
+        let mut due = Vec::new();
+        while let Some(&Reverse((deadline, id))) = self.deadlines.peek() {
+            if deadline > now {
+                break;
+            }
+            self.deadlines.pop();
+            if let Some(timer) = self.live.remove(&id) {
+                due.push(timer);
+            }
+        }
+        self.prune();
+        due
+    }
+
+    fn prune(&mut self) {
+        if self.deadlines.len() == self.live.len() {
+            return;
+        }
+        if self.deadlines.len() - self.live.len() > self.live.len() {
+            self.deadlines.retain(|&Reverse((_, id))| self.live.contains_key(&id));
+            return;
+        }
+        while let Some(&Reverse((_, id))) = self.deadlines.peek() {
+            if self.live.contains_key(&id) {
+                break;
+            }
+            self.deadlines.pop();
+        }
+    }
+}
+
 struct PoolShared {
     next_task_id: AtomicU64,
     next_scope_id: AtomicU64,
@@ -268,8 +328,7 @@ struct PoolShared {
     next_worker: AtomicU64,
     tasks: Vec<Mutex<HashMap<u64, TaskEntry>>>,
     scopes: Mutex<BTreeMap<u64, ScopeState>>,
-    timers: Mutex<BTreeMap<(u64, u64), Timer>>,
-    timer_index: Mutex<HashMap<u64, u64>>,
+    timers: Mutex<TimerQueue>,
     ready_count: AtomicUsize,
     parked_count: AtomicUsize,
     running_count: AtomicUsize,
@@ -332,14 +391,7 @@ impl PoolShared {
 
     fn register_timer(&self, deadline_ns: u64, timer: Timer) -> u64 {
         let id = self.next_timer_id.fetch_add(1, Ordering::Relaxed);
-        let earlier = {
-            let mut idx = self.timer_index.lock().unwrap_or_else(|e| e.into_inner());
-            let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
-            let earlier = timers.first_key_value().map_or(true, |(&(dl, _), _)| deadline_ns < dl);
-            timers.insert((deadline_ns, id), timer);
-            idx.insert(id, deadline_ns);
-            earlier
-        };
+        let earlier = self.timers.lock().unwrap_or_else(|e| e.into_inner()).insert(id, deadline_ns, timer);
         if earlier {
             self.wake_all();
         }
@@ -347,29 +399,13 @@ impl PoolShared {
     }
 
     fn cancel_timer(&self, id: u64) {
-        let mut idx = self.timer_index.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(deadline_ns) = idx.remove(&id) {
-            let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
-            timers.remove(&(deadline_ns, id));
-        }
+        // A callback may own resources whose destructor re-enters the pool.
+        let removed = self.timers.lock().unwrap_or_else(|e| e.into_inner()).cancel(id);
+        drop(removed);
     }
 
     fn fire_expired_timers(&self, now_ns: u64) -> usize {
-        let due = {
-            let mut idx = self.timer_index.lock().unwrap_or_else(|e| e.into_inner());
-            let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
-            let mut due = Vec::new();
-            while let Some((&(dl, id), _)) = timers.first_key_value() {
-                if dl > now_ns {
-                    break;
-                }
-                if let Some(timer) = timers.remove(&(dl, id)) {
-                    idx.remove(&id);
-                    due.push(timer);
-                }
-            }
-            due
-        };
+        let due = self.timers.lock().unwrap_or_else(|e| e.into_inner()).take_due(now_ns);
         let count = due.len();
         for timer in due {
             match timer {
@@ -385,7 +421,7 @@ impl PoolShared {
     fn next_wait_duration(&self) -> Option<std::time::Duration> {
         let next_dl = {
             let timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
-            timers.first_key_value().map(|(&(dl, _), _)| dl)
+            timers.next_deadline()
         }?;
         let now = monotonic_now_ns();
         if next_dl <= now {
@@ -781,8 +817,7 @@ impl TaskPool {
             next_worker: AtomicU64::new(0),
             tasks,
             scopes: Mutex::new(BTreeMap::new()),
-            timers: Mutex::new(BTreeMap::new()),
-            timer_index: Mutex::new(HashMap::new()),
+            timers: Mutex::new(TimerQueue::default()),
             ready_count: AtomicUsize::new(0),
             parked_count: AtomicUsize::new(0),
             running_count: AtomicUsize::new(0),

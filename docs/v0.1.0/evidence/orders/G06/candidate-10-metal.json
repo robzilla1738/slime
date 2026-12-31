@@ -1,0 +1,124 @@
+{
+  "arch": "arm64",
+  "commit": "64e8f34b7e6faf6ec5c0c06581b2a7fdfec4dad1",
+  "device": {
+    "architecture": "apple9",
+    "backend": "metal",
+    "device_class": "INTEGRATED_GPU",
+    "device_id": 0,
+    "device_name": "Apple M5 Max",
+    "driver_version": "Metal 4",
+    "epoch": 1,
+    "features": [
+      "storage_atomics_u32",
+      "storage_atomics_i32",
+      "half_float",
+      "storage_textures",
+      "indirect_dispatch",
+      "async_readback",
+      "timestamp_query",
+      "multi_queue",
+      "subgroups",
+      "subgroup_ballot",
+      "subgroup_arithmetic",
+      "subgroup_shuffle",
+      "matrix_units"
+    ],
+    "max_buffer_bytes": 86586540032,
+    "max_queues": 4,
+    "max_workgroup_storage_bytes": 32768,
+    "max_workgroup_x": 1024,
+    "max_workgroup_y": 1024,
+    "max_workgroup_z": 1024,
+    "subgroup_size": 32,
+    "vendor": "Apple",
+    "vendor_id": 4203
+  },
+  "kernels": [
+    {
+      "layout_sha256": "7693df6ef217372eba1dd0619cf8f8b0cbc0df45e1fdce0585ffb3c7cc16279e",
+      "module": "prefix_sum_portable",
+      "msl_sha256": "c556b2e2375ce06b405e9e0a8a2e630469e1cb7602821b2d771ed6bd125399c9"
+    },
+    {
+      "layout_sha256": "a29bc9447b5f1e767b983664d275e25a9261d3249e41ebe9b4e9ff8cfd150d86",
+      "module": "subgroup_ops",
+      "msl_sha256": "49e62462c137fb0b752d01628405eacb3412cdd241b1bc5a7e0c3d6d76cea13b"
+    },
+    {
+      "layout_sha256": "ddb3f23e94cfbb0d6da3fbf87f5f2cff48a7e6a5930745e0cf6405616445cc60",
+      "module": "atomic_ops",
+      "msl_sha256": "e7e046a15cf470b7223c8d16ef3d2b0002200edcefbb30a8c3713295fa4e5147"
+    },
+    {
+      "layout_sha256": "ec2384d2ed90fcde59d9d11ca64c10c17b1859b8f6f05cbe47e0e105d40fb990",
+      "module": "hash_map_insert",
+      "msl_sha256": "0cd3c4e1efa7336b12fcde74d8542c5d062cdcd5267aaaca702d17bf7e90dda1"
+    },
+    {
+      "layout_sha256": "db055021d92353cc2bdd6b560276a536d61c53140e6839c21263d7f199675473",
+      "module": "bitonic_sort_step",
+      "msl_sha256": "c09c8e889ae3c750ba6278f050e2b07227e72e250b43bcd9622d90e25c6c14be"
+    },
+    {
+      "layout_sha256": "145d6f837919e67d42ab2f1157887962624d0ebc9219440707f2e93f5af3af2a",
+      "module": "ray_cast",
+      "msl_sha256": "e8f75cf474479cf0fd89552c24ac0f87a5dd705d24df82cc8bd1094117023f5b"
+    },
+    {
+      "layout_sha256": "b1f97a9602a690a2b8153fb26307a5c8ed74f8b157b3da6b771d48a8a4a8616d",
+      "module": "storage_tex_fill",
+      "msl_sha256": "7899475ef55c5efb863cf951e91ee63eb708a5a78364c46a2ce7cc76b866035c"
+    },
+    {
+      "layout_sha256": "05c48fb6b1ddc02021bccc2f09fa70c9f7ccfeec2aa5d25c654deb2dd0d0cb7e",
+      "module": "indirect_args_writer",
+      "msl_sha256": "678c8e5ae4e7fef36799c014e2d5ec35822d17f0ad144490b2de044bf98a1300"
+    },
+    {
+      "layout_sha256": "b2920c6452fc2f2a21910f9cb3df0a91a15acca825deaa4a109b12706aa8c1cb",
+      "module": "f16_ops",
+      "msl_sha256": "bdff705b7c70975fec6ec488a228ca154b751107fd24edf4b08b449c07e54c93"
+    },
+    {
+      "layout_sha256": "9dbfeb955b4c4e1a8bb4bab2e9ad17e78262c3ed341067f3c9559580ea214860",
+      "module": "matrix_unit_matmul",
+      "msl_sha256": "9efbc54a143f0d379bbe375d85d384ec014f763b5ab814e0a23d3ac0a9c02d6e"
+    },
+    {
+      "layout_sha256": "f2de149433376941f0cdb2fc4da582e47ed46ee16829ab5e0f7d05ed1873c6b5",
+      "module": "scan_local",
+      "msl_sha256": "268b04bc71b9149a61b537c2f5652fa51bc81caace8799041f23bd0178370423"
+    },
+    {
+      "layout_sha256": "a7bd6b5d7dac45c98785f0a5255317464945c67827c0264fcf428245b128a4b7",
+      "module": "add_block_sums",
+      "msl_sha256": "06d345b5b122893d69e5fd93466c17b8d61acf77a14eadd5a7e3bb8926a12cfc"
+    },
+    {
+      "layout_sha256": "01f69e780a46dc49142c257490f7921b1a45cf79dbfdd1599982171e05bfebbd",
+      "module": "radix_hist",
+      "msl_sha256": "c7573c7cbd60a1a785834bf25f83199da040dd185907b82cafcf4831365f11eb"
+    },
+    {
+      "layout_sha256": "9d35ef0395802cf00683173baf97195dddf393408cbfb89c0d29a0f678a68ae0",
+      "module": "radix_scatter",
+      "msl_sha256": "290d99f2ce7f971ba3e8ae8ad9385a039b982b44d170ae8ac31e586d03e67d39"
+    },
+    {
+      "layout_sha256": "6ef0f6df94f1942dfd1466d29a47e3ac5245a9315fbd165950414622a6a6c441",
+      "module": "graphics_quad",
+      "msl_sha256": "7bbd0b768acff4e366825dec535667beaabf080943e19e15d7cc78c9bebbfd56"
+    }
+  ],
+  "macos": "27.3.1",
+  "passed": [
+    "g06_metal_binding_limit_error_and_rapid_sync_recover",
+    "g06_metal_fast_scan_and_radix_sort_exact",
+    "g06_metal_faults_device_loss_recovery_oom_and_invalid_shader",
+    "g06_metal_indirect_multiqueue_async_texture_and_render_quad",
+    "g06_metal_probe_and_core_kernels_lane_exact"
+  ],
+  "runtime_sha256": "3fb4a2ade3c42b3354910efb3d93ff89d61b22f0e9f61ee7a837ba8c8a301c89",
+  "test_source_sha256": "9c8207cad0aeab9a2cd6c72332f1ef6f12dacce3d82e9411a0769f59253b0ad8"
+}

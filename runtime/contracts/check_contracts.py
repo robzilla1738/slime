@@ -17,11 +17,11 @@ sys.path.insert(0, str(HERE))
 from contract_parser import (  # noqa: E402
     ALLOWED_OWNERSHIP,
     SERVICES,
-    SERVICE_FLAGS,
     THREAD_MARKERS,
     parse_contracts,
     pointer_params,
     scan_exported_functions,
+    service_probe_flags,
     service_probe_source,
 )
 import gen_slime_binding  # noqa: E402
@@ -254,13 +254,7 @@ def _clang_errors(root: pathlib.Path, entries: list[dict]) -> list[str]:
     for service in SERVICES:
         if service not in by_service:
             continue
-        flags = list(SERVICE_FLAGS.get(service, []))
-        if service in ("slime-rt-io", "slime-rt-desktop"):
-            flags.append("-I" + str(root / "runtime/win32-compat"))
-        if service == "slime-rt-desktop":
-            flags.extend(
-                subprocess.check_output(["pkg-config", "--cflags", "sdl3"], text=True).split()
-            )
+        flags = service_probe_flags(root, service)
         with tempfile.TemporaryDirectory(prefix="slime-contract-check-") as td:
             src = pathlib.Path(td) / "check.c"
             src.write_text(service_probe_source(root, service, by_service[service]), encoding="utf-8")

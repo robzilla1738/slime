@@ -13,3 +13,8 @@ slime-syntax = { path = "../slime-syntax" }
 
 [lints]
 workspace = true
+
+[build-dependencies]
+slime-diagnostics = { path = "../slime-diagnostics" }
+slime-stdlib = { path = "../slime-stdlib" }
+slime-syntax = { path = "../slime-syntax" }

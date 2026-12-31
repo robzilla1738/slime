@@ -128,6 +128,10 @@ done:
 "#,
         );
     }
+    let msvc = options.native_triple.contains("windows-msvc");
+    if msvc {
+        out.push_str("declare i32 @atexit(ptr) nounwind\n");
+    }
     out.push_str(
         r#"
 declare ptr @slime_task_pool_create_default()
@@ -179,6 +183,24 @@ declare i1 @slime_par_for_reduce(i64, i64, i64, i64, ptr, ptr, ptr, ptr, ptr)
 @__slime_tpool = internal global ptr null, align 8
 @__slime_tlabel = private unnamed_addr constant [5 x i8] c"slm\00\00", align 1
 
+; Join the published workers when the owning native module is unloaded.
+; Never initialize a pool just to tear it down.
+@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] [
+  { i32, ptr, ptr } { i32 65535, ptr @__slime_destroy_default_pool, ptr null }
+]
+
+define internal void @__slime_destroy_default_pool() nounwind #0 {
+entry:
+  %pool = atomicrmw xchg ptr @__slime_tpool, ptr null acq_rel, align 8
+  %live = icmp ne ptr %pool, null
+  br i1 %live, label %destroy, label %done
+destroy:
+  call void @slime_task_pool_destroy(ptr %pool)
+  br label %done
+done:
+  ret void
+}
+
 define internal ptr @__slime_default_pool() nounwind #0 {
 entry:
   %p = load atomic ptr, ptr @__slime_tpool acquire, align 8
@@ -190,7 +212,28 @@ init:
   %won = extractvalue { ptr, i1 } %res, 1
   br i1 %won, label %won_blk, label %lost_blk
 won_blk:
-  ret ptr %np
+"#,
+    );
+    if msvc {
+        // MSVC runs .CRT$XTX after closing the C streams. Register just the
+        // published pool for earlier cleanup, while callbacks can still use
+        // stdio. The atomic exchange makes the module finalizer idempotent.
+        out.push_str(
+            r#"  %created = icmp ne ptr %np, null
+  br i1 %created, label %register, label %ready
+register:
+  %rc = call i32 @atexit(ptr @__slime_destroy_default_pool)
+  %registered = icmp eq i32 %rc, 0
+  br i1 %registered, label %ready, label %failed
+failed:
+  call void @__slime_trap(i32 5)
+  unreachable
+ready:
+"#,
+        );
+    }
+    out.push_str(
+        r#"  ret ptr %np
 lost_blk:
   %old = extractvalue { ptr, i1 } %res, 0
   call void @slime_task_pool_destroy(ptr %np)
@@ -363,8 +406,7 @@ done:
                         let _ = writeln!(out, "  %uctx = load i64, ptr %uctx_p, align 8");
                         if workers.contains(*map_leaf) {
                             let _ = writeln!(out, "  %err_p = getelementptr i8, ptr %uctx_p, i64 8");
-                            let _ = writeln!(out, "  %lerr = alloca i32, align 4");
-                            let _ = writeln!(out, "  store i32 0, ptr %lerr, align 4");
+                            crate::limits::emit_worker_state(out, "%lerr");
                             let _ = writeln!(out, "  call void @__slime.worker.{}(i64 %lo, i64 %hi, ptr %acc, i64 %uctx, ptr %lerr)", map_leaf.0);
                             let _ = writeln!(out, "  %ec = load i32, ptr %lerr, align 4");
                             let _ = writeln!(out, "  %bad = icmp ne i32 %ec, 0");
@@ -393,8 +435,7 @@ done:
                         let _ = writeln!(out, "  %uctx = load i64, ptr %uctx_p, align 8");
                         if workers.contains(*merge) {
                             let _ = writeln!(out, "  %err_p = getelementptr i8, ptr %uctx_p, i64 8");
-                            let _ = writeln!(out, "  %lerr = alloca i32, align 4");
-                            let _ = writeln!(out, "  store i32 0, ptr %lerr, align 4");
+                            crate::limits::emit_worker_state(out, "%lerr");
                             let _ = writeln!(out, "  call void @__slime.worker.{}(ptr %lp, ptr %rp, ptr %op, i64 %uctx, ptr %lerr)", merge.0);
                             let _ = writeln!(out, "  %ec = load i32, ptr %lerr, align 4");
                             let _ = writeln!(out, "  %bad = icmp ne i32 %ec, 0");
