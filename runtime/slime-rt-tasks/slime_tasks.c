@@ -2609,9 +2609,7 @@ bool slime_task_pool_configure_fiber_cache(slime_task_pool_t *pool, size_t max_p
 }
 
 void slime_task_scope_set_limit(slime_task_scope_t *scope, size_t max_in_flight) {
-    if (!scope || !scope->pool) {
-        return;
-    }
+    if (!scope || !scope->pool) return;
     st_mutex_lock(&scope->pool->mu);
     scope->max_in_flight = max_in_flight;
     scope_wake_waiters_locked(scope);
@@ -2620,24 +2618,15 @@ void slime_task_scope_set_limit(slime_task_scope_t *scope, size_t max_in_flight)
 }
 
 void slime_task_scope_destroy(slime_task_scope_t *scope) {
-    if (!scope) {
-        return;
-    }
+    if (!scope) return;
     free(scope->trap_bytes);
     free(scope);
 }
 
 static slime_task_id_t task_scope_spawn_internal(
-    slime_task_scope_t *scope,
-    uint32_t frame_bytes,
-    const char *call_site,
-    slime_task_step_fn step,
-    void *task_ctx,
-    bool use_fiber,
-    void (*discard)(void *)) {
-    if (!scope || !scope->pool) {
-        return 0;
-    }
+    slime_task_scope_t *scope, uint32_t frame_bytes, const char *call_site,
+    slime_task_step_fn step, void *task_ctx, bool use_fiber, void (*discard)(void *)) {
+    if (!scope || !scope->pool) return 0;
     slime_task_pool_t *pool = scope->pool;
     st_task_entry_t *e = (st_task_entry_t *)calloc(1, sizeof(st_task_entry_t));
     if (!e) {
@@ -2723,38 +2712,17 @@ static slime_task_id_t task_scope_spawn_internal(
     return id;
 }
 
-slime_task_id_t slime_task_scope_spawn(
-    slime_task_scope_t *scope,
-    uint32_t frame_bytes,
-    const char *call_site,
-    slime_task_step_fn step,
-    void *task_ctx) {
+slime_task_id_t slime_task_scope_spawn(slime_task_scope_t *scope, uint32_t frame_bytes, const char *call_site, slime_task_step_fn step, void *task_ctx) {
     return task_scope_spawn_internal(scope, frame_bytes, call_site, step, task_ctx, false, NULL);
 }
-
-slime_task_id_t slime_task_scope_spawn_fiber_guarded(
-    slime_task_scope_t *scope,
-    uint32_t frame_bytes,
-    const char *call_site,
-    slime_task_step_fn step,
-    void *task_ctx,
-    void (*discard)(void *)) {
+slime_task_id_t slime_task_scope_spawn_fiber_guarded(slime_task_scope_t *scope, uint32_t frame_bytes, const char *call_site, slime_task_step_fn step, void *task_ctx, void (*discard)(void *)) {
     return task_scope_spawn_internal(scope, frame_bytes, call_site, step, task_ctx, true, discard);
 }
-
-slime_task_id_t slime_task_scope_spawn_fiber(
-    slime_task_scope_t *scope,
-    uint32_t frame_bytes,
-    const char *call_site,
-    slime_task_step_fn step,
-    void *task_ctx) {
+slime_task_id_t slime_task_scope_spawn_fiber(slime_task_scope_t *scope, uint32_t frame_bytes, const char *call_site, slime_task_step_fn step, void *task_ctx) {
     return task_scope_spawn_internal(scope, frame_bytes, call_site, step, task_ctx, true, NULL);
 }
-
 void slime_task_scope_cancel_all(slime_task_scope_t *scope) {
-    if (scope && scope->pool) {
-        cancel_scope_tasks(scope->pool, scope);
-    }
+    if (scope && scope->pool) cancel_scope_tasks(scope->pool, scope);
 }
 
 void slime_task_scope_set_dl(slime_task_scope_t *s, uint64_t dl, bool to) {

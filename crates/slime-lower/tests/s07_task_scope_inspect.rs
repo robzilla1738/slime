@@ -170,6 +170,7 @@ pub fn inspect_bounded_deadline_and_race_cancel() -> i32 {
             }
         }
         spawn {
+            while TaskScope.parked() == 0usize {}
             1i32
         }
     }
@@ -262,6 +263,7 @@ pub fn inspect_wasm_scope() -> i32 {
             }
         }
         spawn {
+            while TaskScope.parked() == 0usize {}
             1i32
         }
     }
