@@ -24,7 +24,8 @@ nav{pointer-events:auto;flex-wrap:wrap}
 button{height:42px;min-width:60px;background:#0d1220e8;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:0 15px;cursor:pointer}
 .group{gap:0}
 .group button:first-child{border-radius:8px 0 0 8px}
-.group button+button{border-radius:0 8px 8px 0;border-left:0}
+.group button+button{border-radius:0;border-left:0}
+.group button:last-child{border-radius:0 8px 8px 0}
 button[aria-pressed=true]{background:var(--key);color:#101407}
 button:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
 button:hover:not(:disabled){box-shadow:inset 0 0 0 1px var(--ink)}
@@ -45,7 +46,7 @@ button:disabled{cursor:default;color:#838999}
 </header>
 <footer>
 <nav aria-label="Simulation controls">
-<div class="group" role="group" aria-label="Compute backend"><button id="cpu">CPU</button><button id="gpu">GPU</button></div>
+<div class="group" role="group" aria-label="Compute backend"><button id="cpu">CPU</button><button id="webgl2">WebGL2</button><button id="gpu">GPU</button></div>
 <button id="pause">Pause</button><button id="reset">Reset</button><button id="compare">Compare</button>
 </nav>
 <p role="status" id="status">Preparing simulation…</p>

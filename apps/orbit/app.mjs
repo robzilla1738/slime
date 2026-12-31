@@ -121,8 +121,8 @@ function renderer() {
 
 function choose(name) {
   active = name;
-  for (const id of ["cpu","gpu"]) $(id).setAttribute("aria-pressed",String(id===name));
-  report(name === "gpu" ? "WebGPU · Slime kernel" : "CPU · WebAssembly");
+  for (const id of ["cpu","webgl2","gpu"]) $(id).setAttribute("aria-pressed",String(id===name));
+  report(name === "gpu" ? "WebGPU · Slime kernel" : name === "webgl2" ? "WebGL2 · WebAssembly" : "CPU · WebAssembly");
   $("step").textContent = "—";
 }
 function pause() {
@@ -146,12 +146,34 @@ async function cpuStep(forces) {
 }
 
 async function start() {
+  const rawProfile = new URLSearchParams(location.search).get("profile");
+  const normalizedProfile = rawProfile === "webgpu" ? "gpu" : rawProfile;
+  if (normalizedProfile !== null && !["cpu","webgl2","gpu"].includes(normalizedProfile)) {
+    throw Error("Unknown profile: " + rawProfile);
+  }
   engines.cpu = await loadCompute("advance",{...assets,backend:"cpu"});
   // current is the last shared state. Only completed CPU steps or successful
   // downloads replace it. This bounded log covers the intervening GPU steps.
   const log = new Float32Array(4096 * input.length);
-  let used = 0, uploaded = false, lost = false, retry = false;
-  let gpu, draw, resized = false, recovering = false;
+  let used = 0, uploaded = false, lost = false, retry = false, profileRequest = null;
+  let gpu, draw, resized = false, recovering = false, logicalStep = 0;
+
+  async function disconnectGpu() {
+    if (used) {
+      await gpu.download();
+      used = 0;
+    }
+    const old = engines.gpu;
+    engines.gpu = gpu = null;
+    old?.destroy();
+    if (!draw) {
+      replaceSurface();
+      draw = renderer();
+    }
+    $("compare").disabled = true;
+    uploaded = false;
+    resized = true;
+  }
 
   async function connect() {
     const kernel = await loadCompute("advance",{...assets,backend:"auto"});
@@ -181,7 +203,7 @@ async function start() {
     const failedReplacement = recovering;
     recovering = true;
     retry = comparePending = lost = uploaded = false;
-    $("cpu").disabled = $("gpu").disabled = $("compare").disabled = true;
+    $("cpu").disabled = $("webgl2").disabled = $("gpu").disabled = $("compare").disabled = true;
     report("Restoring simulation…");
     engines.gpu?.destroy();
     engines.gpu = gpu = null;
@@ -217,18 +239,41 @@ async function start() {
       used = 0;
       report("CPU · "+reason+" · Select GPU to retry");
     }
-    $("cpu").disabled = $("gpu").disabled = false;
+    $("cpu").disabled = $("webgl2").disabled = $("gpu").disabled = false;
     resized = true;
   }
 
-  const reason = await connect();
-  choose(gpu || lost ? "gpu" : "cpu");
-  if (!gpu && !lost) {
+  const webGpuAvailable = typeof navigator.gpu?.requestAdapter === "function";
+  const reason = normalizedProfile === "webgl2" ? "WebGL2 profile selected" : await connect();
+  if (normalizedProfile === "webgl2") {
+    choose("webgl2");
     draw = renderer();
-    $("gpu").disabled = $("compare").disabled = true;
-    report("CPU · " + reason);
+    $("gpu").disabled = !webGpuAvailable;
+    $("compare").disabled = true;
+    report("WebGL2 · WebAssembly");
+  } else if (normalizedProfile === "cpu") {
+    choose("cpu");
+    if (!gpu && !lost) {
+      draw = renderer();
+      $("gpu").disabled = $("compare").disabled = true;
+      report("CPU · " + reason);
+    }
+  } else {
+    choose(gpu || lost ? "gpu" : "cpu");
+    if (!gpu && !lost) {
+      draw = renderer();
+      $("gpu").disabled = $("compare").disabled = true;
+      report("CPU · " + reason);
+    }
   }
+  const setProfile = name => {
+    const target = name === "webgpu" ? "gpu" : name;
+    if (!["cpu","webgl2","gpu"].includes(target)) throw Error("Unknown profile: " + name);
+    profileRequest = target;
+  };
+  globalThis.orbitSetProfile = setProfile;
   $("cpu").onclick = () => choose("cpu");
+  $("webgl2").onclick = () => { profileRequest = "webgl2"; };
   $("gpu").onclick = () => { if (gpu) choose("gpu"); else retry = true; };
   $("pause").onclick = () => { paused = !paused; pause(); };
   $("reset").onclick = () => { resetPending = true; };
@@ -243,6 +288,10 @@ async function start() {
     const s = gpu?.stats ?? {dispatches:0,allocations:0,bytesUploaded:0,bytesReadBack:0,syncs:0,extraCopies:0};
     return {
       activeParticles: count, workgroupSize: 64, lastWorkgroupLanes: count % 64 || 64,
+      profile: active === "gpu" ? "webgpu" : active,
+      computeBackend: active === "gpu" ? "gpu" : "cpu",
+      renderBackend: gpu ? "webgpu" : "webgl2",
+      simClockDt: 1/120, logicalStep, assetBudgetGzip: 50000,
       backend: active, hasGpu: !!gpu, fallbackReason, paused,
       loggedSteps: used / input.length, cpuDispatches,
       dispatches: s.dispatches, allocations: s.allocations,
@@ -258,7 +307,23 @@ async function start() {
       seed();
       uploaded = resetPending = false;
       used = 0;
+      logicalStep = 0;
       resized = true;
+    }
+    if (profileRequest) {
+      const target = profileRequest;
+      profileRequest = null;
+      if (target === "webgl2") {
+        comparePending = retry = false;
+        if (gpu) await disconnectGpu();
+        choose("webgl2");
+        $("gpu").disabled = !webGpuAvailable;
+      } else if (target === "cpu") {
+        choose("cpu");
+      } else if (target === "gpu") {
+        if (gpu) choose("gpu");
+        else retry = true;
+      }
     }
     if (lost || retry) await recover();
     if (lost) return;
@@ -271,17 +336,20 @@ async function start() {
       await gpu.download();
       used = 0;
     }
-    if (comparePending) { comparePending = false; await compare(); }
+    if (comparePending && gpu) { comparePending = false; await compare(); }
+    else comparePending = false;
     if (advance || redraw) {
       if (advance && !useGPU) {
         await cpuStep(input);
         cpuDispatches++;
+        logicalStep++;
         uploaded = false;
       }
       if (gpu) {
         if (advance && useGPU) {
           log.set(input,used);
           used += input.length;
+          logicalStep++;
         }
         await gpu.draw(!uploaded,advance && useGPU);
         uploaded = true;
