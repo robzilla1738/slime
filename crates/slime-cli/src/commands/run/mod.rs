@@ -466,7 +466,24 @@ pub fn cmd_run(
             } else {
                 build_native_harness(entry_sym, &param_tys, &ret_ty, &vals, has_print, split_result, false)?
             };
-            let harness = inject_native_runtime_init(harness, &ir_owned, false);
+            let explicit_record = matches!(
+                explicit_record_mode,
+                Some(slime_replay::policy::RecordMode::All | slime_replay::policy::RecordMode::Failed)
+            );
+            let mcr_out_opt = explicit_record
+                .then_some(record_out_opt)
+                .flatten()
+                .filter(|p| p.ends_with(".slmmcrr"));
+            if mcr_out_opt.is_some() && !slime_llvm::driver::ir_uses_tasks(&ir_owned) {
+                return Err(
+                    "E_INCONCLUSIVE_UNSUPPORTED_EFFECT: `--record-out` `.slmmcrr` requires a native program using tasks, channels, or locks"
+                        .to_owned(),
+                );
+            }
+            let native_record = explicit_record
+                && (mcr_out_opt.is_some()
+                    || std::env::var_os("SLIME_MCR_OUT").is_some_and(|v| !v.is_empty()));
+            let harness = inject_native_runtime_init(harness, &ir_owned, native_record);
             let bin = std::env::temp_dir().join(format!(
                 "slime_run_{}_{}",
                 module_stem(file),
@@ -477,11 +494,11 @@ pub fn cmd_run(
                 module_stem(file),
                 std::process::id()
             ));
-            if mir.extern_fns.is_empty() && native_links.is_empty() {
+            if !native_record && mir.extern_fns.is_empty() && native_links.is_empty() {
                 slime_llvm::driver::compile_native_run(&ir_owned, &bin, &opts, &harness)
             } else {
                 slime_llvm::driver::compile_native_with_links(
-                    &ir_owned, &bin, &opts, Some(&harness), false, &native_links,
+                    &ir_owned, &bin, &opts, Some(&harness), native_record, &native_links,
                 )
             }
             .map_err(|e| e.to_string())?;
@@ -491,6 +508,9 @@ pub fn cmd_run(
                 proc.stdout(std::process::Stdio::inherit());
             }
             io_cfg.apply_native_env(&mut proc);
+            if let Some(mcr_out) = mcr_out_opt {
+                proc.env("SLIME_MCR_OUT", mcr_out);
+            }
             if split_result {
                 proc.arg(&res_file);
             }
@@ -533,6 +553,15 @@ pub fn cmd_run(
             if !out.stderr.is_empty() {
                 let _ = std::io::Write::write_all(&mut std::io::stderr(), &out.stderr);
             }
+            if let Some(mcr_out) = mcr_out_opt {
+                if explicit_record_mode == Some(slime_replay::policy::RecordMode::Failed) {
+                    let _ = fs::remove_file(mcr_out);
+                } else if !std::path::Path::new(mcr_out).is_file() {
+                    return Err(format!(
+                        "MCR recording `{mcr_out}` was not written (program may not have initialized the task pool)"
+                    ));
+                }
+            }
             let raw = String::from_utf8_lossy(&out.stdout).into_owned();
             if use_result_wrapper {
                 if !raw.is_empty() {
@@ -565,7 +594,21 @@ pub fn cmd_run(
         }
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let recorded_path = if let Some((mode, mir)) = recording {
+    let recorded_path = if matches!(backend, RunBackend::Native)
+        && explicit_record_mode
+            .is_some_and(|m| m != slime_replay::policy::RecordMode::Off)
+        && (record_out_opt.is_some_and(|p| p.ends_with(".slmmcrr"))
+            || std::env::var_os("SLIME_MCR_OUT").is_some_and(|v| !v.is_empty()))
+    {
+        if explicit_record_mode == Some(slime_replay::policy::RecordMode::All) {
+            record_out_opt
+                .filter(|p| p.ends_with(".slmmcrr"))
+                .map(str::to_owned)
+                .or_else(|| std::env::var("SLIME_MCR_OUT").ok().filter(|v| !v.is_empty()))
+        } else {
+            None
+        }
+    } else if let Some((mode, mir)) = recording {
         let handler_fn = if mir.func_by_name("handle_request").is_some() {
             "handle_request"
         } else {
