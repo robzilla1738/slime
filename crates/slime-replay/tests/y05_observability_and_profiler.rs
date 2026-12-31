@@ -148,8 +148,12 @@ fn load_recording_archive_supports_slmrng01_ring() {
     assert_eq!(tel.metrics.requests_total, 1);
 }
 
+// Unit coverage of all 14 `CauseKind` scoring formulas, JSON schema (incl. hardware PMU
+// `CacheThrashing` reserved for `G10`), and `verify_change` regression detection.
+// For the 20 real compiled/executed `.slime` programs, see
+// `crates/slime-cli/tests/y05_observe_cli.rs::profiler_identifies_20_real_compiled_slime_programs_and_verifies_fix`.
 #[test]
-fn profiler_is_exact_deterministic_and_identifies_20_planted_slow_spots() {
+fn profiler_scoring_formulas_cover_all_14_causes_deterministically() {
     let cases: Vec<(ProfileTrace, CauseKind)> = vec![
         // 1-2: CPU hotspots
         (ProfileTrace {
@@ -322,6 +326,20 @@ fn profiler_is_exact_deterministic_and_identifies_20_planted_slow_spots() {
     let reg = verify_change(&before_with_time, &regressed_after, CauseKind::LockContention);
     assert_eq!(reg.verdict, "regressed");
     assert!(reg.regressed_views.iter().any(|v| v == "time"));
+
+    // Exact tie between texture_ns and memory_ns matches `slime-gpu/src/cost.rs:399` (TextureBound).
+    let tie = GpuEntry {
+        pass: "blur".into(),
+        stage: "fragment".into(),
+        invocations: 65_536,
+        memory_ns: 26_215,
+        compute_ns: 1_000,
+        texture_ns: 26_215,
+        transfer_ns: 0,
+        occupancy: 1.0,
+        estimated: true,
+    };
+    assert_eq!(tie.dominant_cause(), CauseKind::GpuTextureBound);
 }
 
 #[test]
