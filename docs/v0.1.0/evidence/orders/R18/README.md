@@ -387,3 +387,50 @@ gh run view 52990782268 --job 164072585681 --log
 gh run view 52995161633 --job 164087371755 --log
 gh workflow run r18-performance.yml --ref v0.1.0/candidate/10-check
 ```
+
+## Linux comparison on Candidates 11 and 12
+
+Both runs used Ubuntu x86-64 with four virtual CPUs, rustc 1.100.1,
+Clang 23.1.8 and audit revision `8a355dd6a4b15ddf00e624c189879a71a59dd175`.
+Each run alternated ten pairs with networking disabled. Both candidates
+passed the ten individual checks and the paired comparison. They had
+different host CPUs, so the difference between the two runs cannot be
+attributed to a particular change.
+
+| Result | [Candidate 11](https://github.com/robzilla1738/slime/actions/runs/53002657418/job/164112482252) | [Candidate 12](https://github.com/robzilla1738/slime/actions/runs/53004488812/job/164118717997) |
+| --- | --- | --- |
+| Revision | `8f0476a7015e894fef905fe89edb8263892976a0` | `9d9f13c78c0343b0dd1c409eeffdc1e24f88958f` |
+| AMD EPYC model | 7763 | 9V74 |
+| Ownership passes | 10/10 | 10/10 |
+| Ownership ratio, median / peak | 4.370703 / 4.434096 | 4.4264105 / 4.522922 |
+| Frozen comparison | Failed Dispatch (+19.0%) and Shop (+22.5%) | Passed every metric |
+| Compiler bytes | 38,998,696 | 38,998,792 |
+| Compiler SHA-256 | `0fa17a090c9a4ff3d9ca233a5c9d2219ee7f39f43b12fe07bfd8c0a7286a7a55` | `a4f5ad58d5eea57d3c22f72b7a6c1c5240d962f4bcffb669b2838bf002e27838` |
+| Raw job log SHA-256 | `8a75e377d83d0c6de1860c91456dd8eec04b01c02b25f44a652d1a8cc1080be1` | `bf834bfbffc19903733bf3e978f1f782dbb0773ff12cc365e6c3f6c14a97a013` |
+
+Times are medians in milliseconds. Each pair of times lists the audit and
+candidate on that host, in that order. Maximum candidate sizes were the
+same in both jobs.
+
+| Workload | Check 11 | Build 11 | Check 12 | Build 12 | Cache (B) | Binary (B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hello | 2.085 / 2.055 | 132.715 / 120.785 | 1.600 / 1.605 | 102.115 / 93.680 | 0 | 4,600 |
+| Dispatch | 28.905 / 18.255 | 2,085.680 / 1,386.780 | 21.220 / 12.965 | 1,492.895 / 978.145 | 35,789 | 122,696 |
+| Shop | 56.270 / 25.740 | 2,279.010 / 1,543.100 | 41.995 / 18.265 | 1,631.450 / 1,086.220 | 56,927 | 153,240 |
+| Order service | 56.330 / 53.685 | 6,082.750 / 5,500.715 | 42.255 / 39.035 | 4,260.890 / 3,798.140 | 139,452 | 350,672 |
+
+The audit reproduced Shop cache growth from 98,280 to 113,208 bytes
+(+15.2%, limit 15%). Both candidates used 56,927 bytes. The frozen
+Dispatch and Shop check references remain 15.34 and 21.01 ms. The
+release comparison still permits 2% time and 1% size growth. Candidate 12
+passed this workflow. Independent review and complete qualification of
+the revision proposed for integration are still required.
+
+Inspect both runs and reproduce the hashes while the logs are available.
+
+```sh
+gh run view 53002657418 --job 164112482252 --log
+gh run view 53004488812 --job 164118717997 --log
+gh api repos/robzilla1738/slime/actions/jobs/164112482252/logs --allow-escape-sequences | shasum -a 256
+gh api repos/robzilla1738/slime/actions/jobs/164118717997/logs --allow-escape-sequences | shasum -a 256
+```
