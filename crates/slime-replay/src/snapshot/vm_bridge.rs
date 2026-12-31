@@ -264,6 +264,7 @@ pub fn restore_vm<'m>(
                     VmTaskScopeSnapshot {
                         limit,
                         running_limit,
+                        deadline_ns: None,
                         failed: sc.failed,
                     },
                 ))
@@ -1191,6 +1192,8 @@ fn p_to_sched(s: &PortableScheduler) -> Result<VmSchedulerSnapshot, SnapshotErro
                     owner_task: sc.owner_task,
                     limit,
                     running_limit,
+                    deadline_ns: None,
+                    timed_out: false,
                     live: sc.live as usize,
                     admitted: sc.admitted,
                     cancelled: sc.cancelled,

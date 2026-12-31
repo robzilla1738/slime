@@ -156,7 +156,24 @@ impl Drop for BlockingNetGuard {
     }
 }
 
-type ChanEntry = (Arc<Chan<Vec<u8>>>, Arc<WaitNotify>);
+pub(crate) enum DetachedCollection {
+    Buffer(crate::iter::buffer::Buffer),
+    Table(crate::runtime::HostTable),
+    Columns(crate::iter::columns::HostColumns),
+}
+
+pub(crate) struct ChanTransfer {
+    pub(crate) elem_ty: slime_mir::Type,
+    pub(crate) entries: HashMap<crate::layout::CollectionHandle, DetachedCollection>,
+}
+
+/// Channel payload paired with any owned collection trees detached from the sender host.
+pub(crate) struct ChanItem {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) transfer: Option<Box<ChanTransfer>>,
+}
+
+type ChanEntry = (Arc<Chan<ChanItem>>, Arc<WaitNotify>);
 type SharedLock = Arc<Lock<Vec<u8>>>;
 type LockEntry = (SharedLock, Arc<WaitNotify>);
 
@@ -263,6 +280,7 @@ struct ScopeInner {
     items: Vec<Arc<ScopeChild>>,
     limit: Option<usize>,
     running_limit: Option<usize>,
+    has_deadline: bool,
     running_live: usize,
     live: usize,
     wait_gen: u64,

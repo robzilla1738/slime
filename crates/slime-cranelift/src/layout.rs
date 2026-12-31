@@ -225,6 +225,36 @@ impl CollectionSlot {
         }
         Ok(())
     }
+
+    pub(crate) fn rewrite(
+        &self,
+        row: &mut [u8],
+        remap: &std::collections::HashMap<CollectionHandle, u64>,
+    ) -> Result<(), TrapCode> {
+        match self {
+            Self::Table(offset) | Self::Columns(offset) => {
+                let off = *offset as usize;
+                let id = read_u64(row, off)?;
+                if id == 0 {
+                    return Ok(());
+                }
+                let key = if matches!(self, Self::Table(_)) {
+                    CollectionHandle::Table(id)
+                } else {
+                    CollectionHandle::Columns(id)
+                };
+                let new_id = remap.get(&key).copied().ok_or(TrapCode::StaleHandle)?;
+                write_slice(row, off, &new_id.to_ne_bytes()).map_err(|_| TrapCode::Panic)
+            }
+            Self::Variant(offset, variants) => {
+                let tag = read_u32(row, *offset as usize)?;
+                for slot in variants.get(tag as usize).ok_or(TrapCode::InvalidEnumTag)? {
+                    slot.rewrite(row, remap)?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Recursively collects byte offsets of all `Type::Table` handles embedded in non-enum `ty`.

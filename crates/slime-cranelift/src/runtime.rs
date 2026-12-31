@@ -832,6 +832,8 @@ impl JitHostState {
             ("slime_rt_lock_drop", crate::conc::rt_lock_drop as *const u8),
             ("slime_rt_task_scope_new", crate::conc::rt_task_scope_new as *const u8),
             ("slime_rt_task_scope_set_limit", crate::conc::rt_task_scope_set_limit as *const u8),
+            ("slime_rt_task_scope_set_deadline", crate::conc::rt_task_scope_set_deadline as *const u8),
+            ("slime_rt_task_scope_cancel", crate::conc::rt_task_scope_cancel as *const u8),
             ("slime_rt_task_spawn", crate::conc::rt_task_spawn as *const u8),
             ("slime_rt_task_scope_join", crate::conc::rt_task_scope_join as *const u8),
             ("slime_rt_par_for_reduce", crate::conc::rt_par_for_reduce as *const u8),

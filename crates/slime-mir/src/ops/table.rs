@@ -567,6 +567,8 @@ complex_ops!(
         (51, MirIntrinsic::WeakWeakCount { .. }, "intrinsic.weak_weak_count", "(Weak<T>) -> U64", &[TrapCode::StaleHandle], EFF_TRAP, "Acquire load of live weak refcount excluding implicit strong ref.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
         (52, MirIntrinsic::WeakDrop { .. }, "intrinsic.weak_drop", "(Weak<T>) -> ()", &[TrapCode::StaleHandle], EFF_WRITE, "Decrement weak refcount; frees control block at 0.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
         (53, MirIntrinsic::ChanStat, "intrinsic.chan_stat", "(U64, U64) -> U64", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_TRAP, "Read channel snapshot field (len/cap/closed/send_waiters/recv_waiters).", BackendSupportMatrix::ALL, "s07_chan_inspect"),
+        (54, MirIntrinsic::TaskScopeSetDeadline, "intrinsic.task_scope_set_deadline", "(U64, U64) -> ()", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_WRITE, "Attach absolute monotonic deadline (ns) to dynamic task scope (unavailable on freestanding wasm32).", NO_WASM_PARKED_WAIT, "s07_deadline_race"),
+        (55, MirIntrinsic::TaskScopeCancel, "intrinsic.task_scope_cancel", "(U64) -> ()", &[TrapCode::StaleHandle], EFF_WRITE, "Cancel all child tasks in a dynamic task scope.", BackendSupportMatrix::ALL, "s07_deadline_race"),
     ]
 );
 
