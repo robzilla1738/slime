@@ -1527,6 +1527,10 @@ jobs:
               --test p05_reexport_review_adversarial \
               --test p05_review_rust_emit_adversarial \
               --test p05_rust_bridge \
+              --test p05_substantive_45 \
+              --test p05_pr195_review_features \
+              --test p05_pr200_review_mono_ext \
+              --test p05_pr206_review_dep_features \
               -- --nocapture 2>&1 | tee "$log"
             if grep -qiE "skip:[[:space:]]*nightly rustdoc" "$log"; then
               echo "ERROR: p05-rustdoc test unexpectedly skipped nightly rustdoc" >&2

@@ -428,3 +428,190 @@ pub fn keep_compile<S: BuildHasher>(_s: &S) {}
         s
     );
 }
+
+#[test]
+fn default_type_bounds_reject_unproven_local_and_external_defaults() {
+    let Some(rustdoc) = nightly_rustdoc() else {
+        eprintln!("SKIP: nightly rustdoc not installed");
+        return;
+    };
+    let tmp = TmpDir::new("ext_def_bounds");
+    let ext_dir = tmp.0.join("ext_hasher");
+    let main_dir = tmp.0.join("def_demo");
+    fs::create_dir_all(ext_dir.join("src")).expect("mkdir ext");
+    fs::create_dir_all(main_dir.join("src")).expect("mkdir main");
+    fs::write(
+        ext_dir.join("Cargo.toml"),
+        "[package]\nname = \"ext_hasher\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write ext Cargo.toml");
+    fs::write(
+        ext_dir.join("src/lib.rs"),
+        r#"
+use std::collections::hash_map::DefaultHasher;
+use std::hash::BuildHasher;
+
+pub struct ExtNotHasher;
+#[derive(Clone, Default)]
+pub struct ExtGoodHasher;
+impl BuildHasher for ExtGoodHasher {
+    type Hasher = DefaultHasher;
+    fn build_hasher(&self) -> DefaultHasher { DefaultHasher::new() }
+}
+pub struct ExtWrapper<T = ExtNotHasher>(pub std::marker::PhantomData<T>);
+impl BuildHasher for ExtWrapper<ExtGoodHasher> {
+    type Hasher = DefaultHasher;
+    fn build_hasher(&self) -> DefaultHasher { DefaultHasher::new() }
+}
+"#,
+    )
+    .expect("write ext lib.rs");
+    fs::write(
+        main_dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"def_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\next_hasher = {{ path = \"{}\" }}\n",
+            ext_dir.display()
+        ),
+    )
+    .expect("write main Cargo.toml");
+    fs::write(
+        main_dir.join("src/lib.rs"),
+        r#"
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash};
+use std::marker::PhantomData;
+
+pub struct LocalNotHasher;
+pub struct LocalGoodHasher;
+impl BuildHasher for LocalGoodHasher {
+    type Hasher = DefaultHasher;
+    fn build_hasher(&self) -> DefaultHasher { DefaultHasher::new() }
+}
+pub type BadAlias = ext_hasher::ExtNotHasher;
+
+pub struct LocalBad<K, V, S = LocalNotHasher>(PhantomData<(K, V, S)>);
+impl<K: Eq + Hash, V, S: BuildHasher> LocalBad<K, V, S> {
+    pub fn bad_len(&self) -> usize { 0 }
+}
+
+pub struct LocalGood<K, V, S = LocalGoodHasher>(HashMap<K, V, S>);
+impl<K: Eq + Hash, V, S: BuildHasher> LocalGood<K, V, S> {
+    pub fn ok_len(&self) -> usize { self.0.len() }
+    pub fn needs_default(&self) -> usize where S: Default { 0 }
+}
+
+pub struct ExtBad<K, V, S = ext_hasher::ExtNotHasher>(PhantomData<(K, V, S)>);
+impl<K: Eq + Hash, V, S: BuildHasher> ExtBad<K, V, S> {
+    pub fn ext_bad_len(&self) -> usize { 0 }
+}
+
+pub struct AliasBad<K, V, S = BadAlias>(PhantomData<(K, V, S)>);
+impl<K: Eq + Hash, V, S: BuildHasher> AliasBad<K, V, S> {
+    pub fn alias_bad_len(&self) -> usize { 0 }
+}
+
+pub struct ExtGood<K, V, S = ext_hasher::ExtGoodHasher>(HashMap<K, V, S>);
+impl<K: Eq + Hash, V, S: BuildHasher> ExtGood<K, V, S> {
+    pub fn ext_ok_len(&self) -> usize { self.0.len() }
+}
+
+pub struct LocalWrapper<T = LocalNotHasher>(pub PhantomData<T>);
+impl BuildHasher for LocalWrapper<LocalGoodHasher> {
+    type Hasher = DefaultHasher;
+    fn build_hasher(&self) -> DefaultHasher { DefaultHasher::new() }
+}
+pub struct LocalWrapBad<K, V, S = LocalWrapper>(PhantomData<(K, V, S)>);
+impl<K: Eq + Hash, V, S: BuildHasher> LocalWrapBad<K, V, S> {
+    pub fn local_wrap_len(&self) -> usize { 0 }
+}
+
+pub struct ExtWrapBad<K, V, S = ext_hasher::ExtWrapper>(PhantomData<(K, V, S)>);
+impl<K: Eq + Hash, V, S: BuildHasher> ExtWrapBad<K, V, S> {
+    pub fn ext_wrap_len(&self) -> usize { 0 }
+}
+
+pub struct GenericDst<T: ?Sized = [u8]>(PhantomData<()>, T);
+pub struct GenDstBad<K, V, S: ?Sized = GenericDst>(PhantomData<(K, V)>, S);
+impl<K: Eq + Hash, V, S: Sized> GenDstBad<K, V, S> {
+    pub fn gendst_sized_len(&self) -> usize { 0 }
+}
+"#,
+    )
+    .expect("write main lib.rs");
+
+    let tdir = tmp.0.join("doc_target");
+    let st_ext = Command::new(&rustdoc)
+        .args(["--edition=2021", "--crate-type=lib", "--crate-name=ext_hasher"])
+        .arg(ext_dir.join("src/lib.rs"))
+        .args(["-Z", "unstable-options", "--output-format", "json", "-o"])
+        .arg(tdir.join("doc"))
+        .status()
+        .expect("rustdoc ext");
+    assert!(st_ext.success(), "ext rustdoc failed");
+    let st_main = Command::new("cargo")
+        .args(["+nightly", "rustdoc", "--offline", "--manifest-path"])
+        .arg(main_dir.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&tdir)
+        .args(["-p", "def_demo", "--lib", "--", "-Z", "unstable-options", "--output-format", "json"])
+        .status()
+        .expect("rustdoc main");
+    assert!(st_main.success(), "main rustdoc failed");
+
+    let ext_json = fs::read_to_string(tdir.join("doc/ext_hasher.json")).expect("read ext json");
+    let main_json = fs::read_to_string(tdir.join("doc/def_demo.json")).expect("read main json");
+
+    // Without dep JSON: external defaults (even valid ExtGoodHasher) must fail closed.
+    let no_deps = bind_rust_crate_from_json(&main_json, &RustBindOptions::default()).expect("bind no deps");
+    let sn = &no_deps.shim_lib_rs;
+    assert!(sn.contains("localgood_string_i64_ok_len"), "local proven default missing:\n{sn}");
+    assert!(!sn.contains("needs_default"), "method-level unproven S: Default leaked:\n{sn}");
+    assert!(!sn.contains("localbad_"), "unproven local default leaked:\n{sn}");
+    assert!(!sn.contains("extbad_"), "unproven ext default leaked:\n{sn}");
+    assert!(!sn.contains("aliasbad_"), "alias to unproven ext default leaked:\n{sn}");
+    assert!(!sn.contains("extgood_"), "unloaded ext default must fail closed:\n{sn}");
+    assert!(!sn.contains("local_wrap_len"), "generic local wrapper default leaked:\n{sn}");
+    assert!(!sn.contains("ext_wrap_len"), "generic ext wrapper default leaked:\n{sn}");
+    assert!(!sn.contains("gendst_sized_len"), "generic ?Sized default leaked:\n{sn}");
+
+    // With ext_hasher JSON: ExtGoodHasher is proven and admitted; ExtNotHasher stays rejected.
+    let opts = RustBindOptions {
+        dep_jsons: std::collections::BTreeMap::from([("ext_hasher".to_owned(), ext_json)]),
+        ..Default::default()
+    };
+    let with_deps = bind_rust_crate_from_json(&main_json, &opts).expect("bind with deps");
+    let sw = &with_deps.shim_lib_rs;
+    assert!(sw.contains("localgood_string_i64_ok_len"), "local proven default missing:\n{sw}");
+    assert!(sw.contains("extgood_string_i64_ext_ok_len"), "proven ext default missing:\n{sw}");
+    assert!(!sw.contains("needs_default"), "method-level unproven S: Default leaked:\n{sw}");
+    assert!(!sw.contains("localbad_"), "unproven local default leaked:\n{sw}");
+    assert!(!sw.contains("extbad_"), "unproven ext default leaked:\n{sw}");
+    assert!(!sw.contains("aliasbad_"), "alias to unproven ext default leaked:\n{sw}");
+    assert!(!sw.contains("local_wrap_len"), "generic local wrapper default leaked:\n{sw}");
+    assert!(!sw.contains("ext_wrap_len"), "generic ext wrapper default leaked:\n{sw}");
+    assert!(!sw.contains("gendst_sized_len"), "generic ?Sized default leaked:\n{sw}");
+
+    let shim_dir = tmp.0.join("shim");
+    fs::create_dir_all(shim_dir.join("src")).expect("mkdir shim");
+    let cargo_toml = with_deps.shim_cargo_toml.replace(
+        "def_demo = \"=0.1.0\"",
+        &format!("def_demo = {{ path = \"{}\" }}", main_dir.display()),
+    );
+    fs::write(shim_dir.join("Cargo.toml"), cargo_toml).expect("write shim Cargo.toml");
+    fs::write(shim_dir.join("src/lib.rs"), sw).expect("write shim lib.rs");
+    let bst = Command::new("cargo")
+        .args(["+nightly", "build", "--offline", "--manifest-path"])
+        .arg(shim_dir.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(tmp.0.join("shim_target"))
+        .output()
+        .expect("build shim");
+    assert!(
+        bst.status.success(),
+        "def_demo shim build failed:\nstdout={}\nstderr={}\n---shim---\n{}",
+        String::from_utf8_lossy(&bst.stdout),
+        String::from_utf8_lossy(&bst.stderr),
+        sw
+    );
+}

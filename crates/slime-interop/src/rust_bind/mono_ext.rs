@@ -80,6 +80,451 @@ enum MapSetBoundKind {
     DefaultParam,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefaultBound {
+    Static,
+    Sized,
+    Send,
+    Sync,
+    Unpin,
+    Copy,
+    Clone,
+    Debug,
+    Display,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    BuildHasher,
+    Allocator,
+}
+
+impl DefaultBound {
+    fn is_auto(self) -> bool {
+        matches!(self, Self::Send | Self::Sync | Self::Unpin)
+    }
+
+    fn is_std_random_state_bound(self) -> bool {
+        matches!(
+            self,
+            Self::Static
+                | Self::Sized
+                | Self::Send
+                | Self::Sync
+                | Self::Unpin
+                | Self::Clone
+                | Self::Debug
+                | Self::Default
+                | Self::BuildHasher
+        )
+    }
+
+    fn is_std_global_bound(self) -> bool {
+        matches!(
+            self,
+            Self::Static
+                | Self::Sized
+                | Self::Send
+                | Self::Sync
+                | Self::Unpin
+                | Self::Copy
+                | Self::Clone
+                | Self::Debug
+                | Self::Default
+                | Self::Allocator
+        )
+    }
+}
+
+fn classify_trait_id(doc: &CrateDoc, tid: &str) -> Option<DefaultBound> {
+    if is_std_item(doc, tid, STD_SIZED) {
+        Some(DefaultBound::Sized)
+    } else if is_std_item(doc, tid, super::traits::STD_SEND) {
+        Some(DefaultBound::Send)
+    } else if is_std_item(doc, tid, super::traits::STD_SYNC) {
+        Some(DefaultBound::Sync)
+    } else if is_std_item(doc, tid, super::traits::STD_UNPIN) {
+        Some(DefaultBound::Unpin)
+    } else if is_std_item(doc, tid, STD_COPY) {
+        Some(DefaultBound::Copy)
+    } else if is_std_item(doc, tid, STD_CLONE) {
+        Some(DefaultBound::Clone)
+    } else if is_std_item(doc, tid, super::traits::STD_DEBUG) {
+        Some(DefaultBound::Debug)
+    } else if is_std_item(doc, tid, super::traits::STD_DISPLAY) {
+        Some(DefaultBound::Display)
+    } else if is_std_item(doc, tid, STD_DEFAULT) {
+        Some(DefaultBound::Default)
+    } else if is_std_item(doc, tid, STD_PARTIAL_EQ) {
+        Some(DefaultBound::PartialEq)
+    } else if is_std_item(doc, tid, STD_EQ) {
+        Some(DefaultBound::Eq)
+    } else if is_std_item(doc, tid, super::mono::STD_PARTIAL_ORD) {
+        Some(DefaultBound::PartialOrd)
+    } else if is_std_item(doc, tid, super::traits::STD_ORD) {
+        Some(DefaultBound::Ord)
+    } else if is_std_item(doc, tid, STD_HASH) {
+        Some(DefaultBound::Hash)
+    } else if is_build_hasher_bound(doc, tid) {
+        Some(DefaultBound::BuildHasher)
+    } else if is_allocator_bound(doc, tid) {
+        Some(DefaultBound::Allocator)
+    } else {
+        None
+    }
+}
+
+fn classify_default_bound(doc: &CrateDoc, b: &Json) -> Option<DefaultBound> {
+    if let Some(outlives) = b.get("outlives").and_then(Json::as_str) {
+        return (outlives == "'static").then_some(DefaultBound::Static);
+    }
+    let tb = b.get("trait_bound")?;
+    if !is_plain_trait_bound(tb) {
+        return None;
+    }
+    let tr = tb.get("trait")?;
+    if !has_no_trait_args(tr) {
+        return None;
+    }
+    let tid = tr.get("id").and_then(Json::as_id)?;
+    classify_trait_id(doc, &tid)
+}
+
+fn doc_path_segments<'a>(doc: &'a CrateDoc, id: &str) -> Option<(&'a str, Vec<&'a str>)> {
+    let entry = doc.paths.as_ref()?.get(id)?;
+    let cid = entry.get("crate_id").and_then(Json::as_id)?;
+    let ext = doc.external_crates.get(&cid)?.as_str();
+    let segs = entry
+        .get("path")?
+        .as_array()?
+        .iter()
+        .filter_map(Json::as_str)
+        .collect::<Vec<_>>();
+    (!segs.is_empty()).then_some((ext, segs))
+}
+
+fn known_std_default_satisfies(doc: &CrateDoc, id: &str, bound: DefaultBound) -> bool {
+    let Some((ext, segs)) = doc_path_segments(doc, id) else {
+        return false;
+    };
+    if !matches!(ext, "core" | "alloc" | "std") {
+        return false;
+    }
+    match segs.as_slice() {
+        ["std", "collections", "hash_map", "RandomState"]
+        | ["std", "hash", "RandomState"]
+        | ["std", "hash", "random", "RandomState"] => bound.is_std_random_state_bound(),
+        ["core", "alloc", "Global"]
+        | ["alloc", "alloc", "Global"]
+        | ["std", "alloc", "Global"] => bound.is_std_global_bound(),
+        _ => false,
+    }
+}
+
+fn chase_use_id(doc: &CrateDoc, start: String) -> Option<&str> {
+    let mut tid = start;
+    let mut seen = BTreeSet::new();
+    while let Some(it) = doc.index.get(&tid) {
+        if !seen.insert(tid.clone()) {
+            return None;
+        }
+        if let Some(next) = it
+            .get("inner")
+            .and_then(|i| i.get("use"))
+            .and_then(|u| u.get("id"))
+            .and_then(Json::as_id)
+        {
+            tid = next;
+            continue;
+        }
+        break;
+    }
+    doc.index.get_key_value(&tid).map(|(k, _)| k.as_str())
+}
+
+fn find_child_in_module<'a>(
+    doc: &'a CrateDoc,
+    mod_id: &str,
+    seg: &str,
+    visited: &mut BTreeSet<String>,
+) -> Option<&'a str> {
+    if !visited.insert(mod_id.to_owned()) {
+        return None;
+    }
+    let items = doc
+        .index
+        .get(mod_id)?
+        .get("inner")?
+        .get("module")?
+        .get("items")?
+        .as_array()?;
+    let mut glob_mods = Vec::new();
+    for id_val in items {
+        let Some(cid) = id_val.as_id() else { continue };
+        let Some(child) = doc.index.get(&cid) else { continue };
+        if !is_public(child) || is_doc_hidden(child) {
+            continue;
+        }
+        if child.get("name").and_then(Json::as_str) == Some(seg) {
+            return chase_use_id(doc, cid);
+        }
+        if let Some(use_obj) = child.get("inner").and_then(|i| i.get("use")) {
+            if use_obj.get("is_glob").and_then(Json::as_bool).unwrap_or(false) {
+                if let Some(gid) = use_obj.get("id").and_then(Json::as_id) {
+                    glob_mods.push(gid);
+                }
+            } else if use_obj.get("name").and_then(Json::as_str) == Some(seg) {
+                if let Some(tid) = use_obj.get("id").and_then(Json::as_id) {
+                    return chase_use_id(doc, tid);
+                }
+            }
+        }
+    }
+    for gid in glob_mods {
+        let Some(target_mod_id) = chase_use_id(doc, gid) else { continue };
+        if let Some(found) = find_child_in_module(doc, target_mod_id, seg, visited) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_item_by_def_path<'a>(doc: &'a CrateDoc, segs: &[&str]) -> Option<(&'a str, &'a Json)> {
+    let paths = doc.paths.as_ref()?;
+    for (id, entry) in paths {
+        if entry.get("crate_id").and_then(Json::as_id).as_deref() != Some("0") {
+            continue;
+        }
+        let matches = entry
+            .get("path")
+            .and_then(Json::as_array)
+            .is_some_and(|ps| {
+                ps.len() == segs.len()
+                    && ps.iter().zip(segs).all(|(p, &s)| p.as_str() == Some(s))
+            });
+        if matches {
+            if let Some((k, v)) = doc.index.get_key_value(id) {
+                return Some((k.as_str(), v));
+            }
+        }
+    }
+    None
+}
+
+fn find_item_by_mod_path<'a>(doc: &'a CrateDoc, segs: &[&str]) -> Option<(&'a str, &'a Json)> {
+    let mut cur_id = doc.root_id.as_str();
+    for &seg in segs.iter().skip(1) {
+        let mut visited = BTreeSet::new();
+        cur_id = find_child_in_module(doc, cur_id, seg, &mut visited)?;
+    }
+    doc.index.get_key_value(cur_id).map(|(k, v)| (k.as_str(), v))
+}
+
+fn has_no_lifetime_params(generics: Option<&Json>) -> bool {
+    generics
+        .and_then(|g| g.get("params"))
+        .and_then(Json::as_array)
+        .map_or(true, |ps| {
+            !ps.iter()
+                .any(|p| p.get("kind").and_then(|k| k.get("lifetime")).is_some())
+        })
+}
+
+fn item_satisfies_default_bound(
+    doc: &CrateDoc,
+    item: &Json,
+    bound: DefaultBound,
+) -> bool {
+    let inner = match item.get("inner") {
+        Some(i) => i,
+        None => return false,
+    };
+    let (kind_obj, is_struct) = if let Some(s) = inner.get("struct") {
+        (s, true)
+    } else if let Some(e) = inner.get("enum") {
+        (e, false)
+    } else if let Some(u) = inner.get("union") {
+        (u, false)
+    } else {
+        return false;
+    };
+    if bound == DefaultBound::Static {
+        return has_no_lifetime_params(kind_obj.get("generics"));
+    }
+    let has_generic_params = kind_obj
+        .get("generics")
+        .and_then(|g| g.get("params"))
+        .and_then(Json::as_array)
+        .is_some_and(|ps| {
+            ps.iter().any(|p| {
+                !p.get("kind")
+                    .and_then(|k| k.get("type"))
+                    .and_then(|t| t.get("is_synthetic"))
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false)
+            })
+        });
+    if has_generic_params {
+        return false;
+    }
+    if bound == DefaultBound::Sized {
+        return !is_struct || !is_unsized_struct(&doc.index, kind_obj);
+    }
+    let Some(impls) = kind_obj.get("impls").and_then(Json::as_array) else {
+        return false;
+    };
+    for iid in impls {
+        let Some(imp_item) = iid.as_id().and_then(|id| doc.index.get(&id)) else {
+            continue;
+        };
+        if is_doc_hidden(imp_item) {
+            continue;
+        }
+        let Some(imp) = imp_item.get("inner").and_then(|i| i.get("impl")) else {
+            continue;
+        };
+        if imp.get("is_negative").and_then(Json::as_bool).unwrap_or(false)
+            || imp.get("blanket_impl").is_some_and(|v| !matches!(v, Json::Null))
+        {
+            continue;
+        }
+        if imp.get("is_synthetic").and_then(Json::as_bool).unwrap_or(false) && !bound.is_auto() {
+            continue;
+        }
+        let has_extra_bounds = imp
+            .get("generics")
+            .and_then(|g| g.get("params"))
+            .and_then(Json::as_array)
+            .is_some_and(|ps| !ps.is_empty())
+            || imp
+                .get("generics")
+                .and_then(|g| g.get("where_predicates"))
+                .and_then(Json::as_array)
+                .is_some_and(|ws| !ws.is_empty());
+        if has_extra_bounds {
+            continue;
+        }
+        let for_has_args = imp
+            .get("for")
+            .and_then(|f| f.get("resolved_path"))
+            .and_then(|rp| rp.get("args"))
+            .and_then(|a| a.get("angle_bracketed"))
+            .and_then(|ab| ab.get("args"))
+            .and_then(Json::as_array)
+            .is_some_and(|args| !args.is_empty());
+        if for_has_args {
+            continue;
+        }
+        let Some(tid) = imp
+            .get("trait")
+            .and_then(|t| t.get("id"))
+            .and_then(Json::as_id)
+        else {
+            continue;
+        };
+        if classify_trait_id(doc, &tid) == Some(bound) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Statically proves that a struct's concrete default type argument satisfies `bound`.
+/// Follows local and loaded-dependency `type_alias` definitions (bounded depth) and fails
+/// closed whenever the default type lives outside `doc.index` / loaded `crates` and is not
+/// a canonical `std`/`core`/`alloc` default type.
+fn default_ty_satisfies_bound(
+    doc: &CrateDoc,
+    crates: &[CrateDoc],
+    dep_by_name: &HashMap<String, usize>,
+    default_ty: &Json,
+    bound: DefaultBound,
+    depth: usize,
+) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let Some(rp) = default_ty.get("resolved_path") else {
+        return false;
+    };
+    let has_args = rp
+        .get("args")
+        .and_then(|a| a.get("angle_bracketed"))
+        .is_some_and(|ab| {
+            ab.get("args").and_then(Json::as_array).is_some_and(|a| !a.is_empty())
+                || ab
+                    .get("constraints")
+                    .and_then(Json::as_array)
+                    .is_some_and(|c| !c.is_empty())
+        });
+    if has_args {
+        return false;
+    }
+    let Some(id) = rp.get("id").and_then(Json::as_id) else {
+        return false;
+    };
+    if let Some(item) = doc.index.get(&id) {
+        if let Some(alias_ty) = item
+            .get("inner")
+            .and_then(|i| i.get("type_alias"))
+            .and_then(|ta| ta.get("type"))
+        {
+            return default_ty_satisfies_bound(doc, crates, dep_by_name, alias_ty, bound, depth + 1);
+        }
+        return item_satisfies_default_bound(doc, item, bound);
+    }
+    if known_std_default_satisfies(doc, &id, bound) {
+        return true;
+    }
+    let Some((ext, segs)) = doc_path_segments(doc, &id) else {
+        return false;
+    };
+    let Some(&dep_idx) = dep_by_name.get(&sanitize_crate_key(ext)) else {
+        return false;
+    };
+    let dep_doc = &crates[dep_idx];
+    let Some((_, dep_item)) = find_item_by_def_path(dep_doc, &segs)
+        .or_else(|| find_item_by_mod_path(dep_doc, &segs))
+    else {
+        return false;
+    };
+    if let Some(alias_ty) = dep_item
+        .get("inner")
+        .and_then(|i| i.get("type_alias"))
+        .and_then(|ta| ta.get("type"))
+    {
+        return default_ty_satisfies_bound(
+            dep_doc,
+            crates,
+            dep_by_name,
+            alias_ty,
+            bound,
+            depth + 1,
+        );
+    }
+    item_satisfies_default_bound(dep_doc, dep_item, bound)
+}
+
+pub(super) fn collect_eq_hash_default_ext_crates(doc: &CrateDoc, s: &Json, out: &mut BTreeSet<String>) {
+    let Some(StructTypeParams { required, defaulted }) = struct_type_params_with_defaults(s.get("generics")) else {
+        return;
+    };
+    if !(required.len() == 1 || required.len() == 2) || !impl_requires_eq_and_hash(doc, s, &required[0]) {
+        return;
+    }
+    for (_, def_ty) in defaulted {
+        if let Some(id) = def_ty.get("resolved_path").and_then(|rp| rp.get("id")).and_then(Json::as_id) {
+            if let Some((ext, _)) = doc_path_segments(doc, &id) {
+                if !is_stdlib_crate(ext) {
+                    out.insert(ext.to_owned());
+                }
+            }
+        }
+    }
+}
+
 fn has_no_trait_args(tr: &Json) -> bool {
     let Some(args) = tr.get("args") else {
         return true;
@@ -418,8 +863,13 @@ fn is_allocator_bound(doc: &CrateDoc, tid: &str) -> bool {
     let is_ext_alloc = entry
         .get("crate_id")
         .and_then(Json::as_id)
-        .and_then(|cid| doc.external_crates.get(&cid))
-        .is_some_and(|n| n == "allocator_api2");
+        .is_some_and(|cid| {
+            (cid == "0" && doc.name == "allocator_api2")
+                || doc
+                    .external_crates
+                    .get(&cid)
+                    .is_some_and(|n| n == "allocator_api2")
+        });
     if !is_ext_alloc {
         return false;
     }
@@ -498,14 +948,22 @@ fn impl_requires_eq_and_hash(doc: &CrateDoc, s: &Json, key_param: &str) -> bool 
     false
 }
 
+#[derive(Clone, Copy)]
+struct DefaultTypeEnv<'a> {
+    doc: &'a CrateDoc,
+    crates: &'a [CrateDoc],
+    dep_by_name: &'a HashMap<String, usize>,
+}
+
 fn check_map_set_impl_predicates(
-    doc: &CrateDoc,
+    env: DefaultTypeEnv<'_>,
     generics: Option<&Json>,
     key_param: &str,
     val_param: Option<&str>,
     key_is_string: bool,
-    impl_default_params: &BTreeSet<String>,
+    impl_default_tys: &BTreeMap<String, Json>,
 ) -> bool {
+    let doc = env.doc;
     let bound_kind_for = |pname: &str| -> Option<MapSetBoundKind> {
         if pname == key_param {
             Some(if key_is_string {
@@ -515,11 +973,26 @@ fn check_map_set_impl_predicates(
             })
         } else if val_param == Some(pname) {
             Some(MapSetBoundKind::CopyValue)
-        } else if impl_default_params.contains(pname) {
+        } else if impl_default_tys.contains_key(pname) {
             Some(MapSetBoundKind::DefaultParam)
         } else {
             None
         }
+    };
+    let bound_ok = |pname: &str, b: &Json, bkind: MapSetBoundKind| -> bool {
+        if !map_set_bound_ok(doc, b, bkind) {
+            return false;
+        }
+        if matches!(bkind, MapSetBoundKind::DefaultParam) {
+            let Some(bound) = classify_default_bound(doc, b) else {
+                return false;
+            };
+            let Some(def_ty) = impl_default_tys.get(pname) else {
+                return false;
+            };
+            return default_ty_satisfies_bound(doc, env.crates, env.dep_by_name, def_ty, bound, 0);
+        }
+        true
     };
     let Some(g) = generics else { return true };
     if let Some(params) = g.get("params").and_then(Json::as_array) {
@@ -540,7 +1013,7 @@ fn check_map_set_impl_predicates(
             };
             let bs = tp.get("bounds").and_then(Json::as_array).map(Vec::as_slice).unwrap_or(&[]);
             for b in bs {
-                if !map_set_bound_ok(doc, b, bkind) {
+                if !bound_ok(pname, b, bkind) {
                     return false;
                 }
             }
@@ -567,7 +1040,7 @@ fn check_map_set_impl_predicates(
             let Some(bs) = bp.get("bounds").and_then(Json::as_array) else {
                 return false;
             };
-            if !bs.iter().all(|b| map_set_bound_ok(doc, b, bkind)) {
+            if !bs.iter().all(|b| bound_ok(pname, b, bkind)) {
                 return false;
             }
         }
@@ -611,13 +1084,14 @@ fn map_set_bound_ok(doc: &CrateDoc, b: &Json, kind: MapSetBoundKind) -> bool {
 /// bounded by `Equivalent<K>` or `K: Borrow<Q>` (and `?Sized` when substituting `str`),
 /// used strictly as shared `&Q` input(s) and never in output position.
 fn map_set_method_query_param(
-    doc: &CrateDoc,
+    env: DefaultTypeEnv<'_>,
     generics: Option<&Json>,
     sig: &Json,
     key_param: &str,
     key_is_string: bool,
-    impl_default_params: &BTreeSet<String>,
+    impl_default_tys: &BTreeMap<String, Json>,
 ) -> Option<Option<String>> {
+    let doc = env.doc;
     let Some(g) = generics else { return Some(None) };
     let mut query_param: Option<String> = None;
     let mut has_lookup_link = false;
@@ -714,12 +1188,16 @@ fn map_set_method_query_param(
                         return None;
                     }
                 }
-            } else if impl_default_params.contains(pname) {
-                if !bs.iter().all(|b| map_set_bound_ok(doc, b, MapSetBoundKind::DefaultParam)) {
+            } else {
+                let def_ty = impl_default_tys.get(pname)?;
+                if !bs.iter().all(|b| {
+                    map_set_bound_ok(doc, b, MapSetBoundKind::DefaultParam)
+                        && classify_default_bound(doc, b).is_some_and(|bound| {
+                            default_ty_satisfies_bound(doc, env.crates, env.dep_by_name, def_ty, bound, 0)
+                        })
+                }) {
                     return None;
                 }
-            } else {
-                return None;
             }
         }
     }
@@ -1111,17 +1589,26 @@ impl BindCtx<'_> {
                 else {
                     continue;
                 };
-                let impl_default_params: BTreeSet<String> = impl_default_slots
+                let impl_default_tys: BTreeMap<String, Json> = impl_default_slots
                     .iter()
-                    .filter_map(|s| s.clone())
+                    .enumerate()
+                    .filter_map(|(idx, slot)| {
+                        slot.as_ref()
+                            .map(|pname| (pname.clone(), spec.default_types[idx].1.clone()))
+                    })
                     .collect();
+                let env = DefaultTypeEnv {
+                    doc: &self.crates[spec.orig_key.crate_idx],
+                    crates: self.crates,
+                    dep_by_name: self.dep_by_name,
+                };
                 if !check_map_set_impl_predicates(
-                    &self.crates[spec.orig_key.crate_idx],
+                    env,
                     imp.get("generics"),
                     &spec.key_param,
                     spec.val_param.as_deref(),
                     spec.key_is_string,
-                    &impl_default_params,
+                    &impl_default_tys,
                 ) {
                     continue;
                 }
@@ -1156,13 +1643,18 @@ impl BindCtx<'_> {
                     if sig.get("is_c_variadic").and_then(Json::as_bool).unwrap_or(false) {
                         continue;
                     }
-                    let Some(query_param) = map_set_method_query_param(
+                    let method_env = DefaultTypeEnv {
                         doc,
+                        crates: self.crates,
+                        dep_by_name: self.dep_by_name,
+                    };
+                    let Some(query_param) = map_set_method_query_param(
+                        method_env,
                         f.get("generics"),
                         sig,
                         &spec.key_param,
                         spec.key_is_string,
-                        &impl_default_params,
+                        &impl_default_tys,
                     ) else {
                         continue;
                     };
