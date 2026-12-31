@@ -94,3 +94,38 @@ Addressed all 9 blocking defects and non-blocking notes from Round 1 review:
 - **Parallel / SIMD / GPU relational execution:** `columns<OrderRow>` layouts are verified at check time, but relational filter/join/group/window execution runs single-threaded on CPU (no all-core or GPU dispatch yet).
 - **Parquet scope:** adapter supports uncompressed Parquet v1 (`PLAIN` + hybrid `RLE` definition levels, multi-row-group and multi-page); compressed codecs (`Snappy`, `Zstd`, `GZIP`), dictionary encoding, and streaming row-group Parquet reads remain open.
 - **Platform & campaign gates:** verified on macOS ARM64 only; Linux x86-64, Windows x86-64, and downstream developer trials (`A23`/`A25`/`A26`) remain open.
+
+## Wave 1F Addendum — Compressed, Dictionary-Encoded & Streaming Row-Group Parquet
+
+Added in `packages/dataframe/src/{io,lib}.slime`, `packages/dataframe/tests/cli/src/main.slime`, and `packages/dataframe/tests/prove_y06.py` (strictly pure Slime, zero `crates/` or `runtime/` edits, zero personal paths):
+
+- **Raw Snappy block decompressor (`snappy_decompress`):** varint uncompressed length, literal & copy-1/2/4 opcodes with strict bounds, offset-0, overlap, and `max_out` (256 MiB) checks.
+- **GZIP Parquet codec:** reuses `std.compress.gzip_decompress_limited` via `parquet_decompress_page`.
+- **Dictionary encoding (`PLAIN_DICTIONARY` / `RLE_DICTIONARY`):** generalized `decode_rle_hybrid_u32` (0..=32 bits), reads `ColumnMetaData` field 11 (`dictionary_page_offset`), parses `DICTIONARY_PAGE` (`page_type == 2`, `DictionaryPageHeader` field 7) and compressed dict/data pages, and maps indices with bounds checks (`read_parquet`). `read_parquet_uncompressed` remains strictly uncompressed/non-dictionary (`allow_compressed: false`) so existing negative controls keep rejecting Snappy and dictionary files.
+- **Streaming row-group Parquet (`stream_parquet_group_sum`):** decodes one row group at a time with column projection pushdown (only `key_col` and `val_col`, skipping unprojected columns) and enforces `rg_bytes <= max_rg_bytes` with `Err(.MemoryLimit)`.
+- **Refreshed lockfiles:** regenerated `packages/dataframe/tests/cli/slime.lock`, `examples/orders_service/slime.lock`, and `examples/pyhost_lib/slime.lock`; all three built cleanly with `--locked --offline`.
+
+### Wave 1F Commands & Observed Output (macOS ARM64, dev unoptimized build)
+
+```sh
+slime check packages/dataframe --offline
+slime check packages/dataframe/examples/orders_pkg --offline
+slime build packages/dataframe/tests/cli --out "$OUT/cli" --target native --offline
+slime build packages/dataframe/examples/orders_service --out "$OUT/svc" --target native --offline
+slime build packages/dataframe/examples/pyhost_lib --lib --target native --offline --out "$OUT/lib"
+clang -shared -o "$OUT/lib/libdf_pyhost.dylib" "$OUT/lib/libdf_pyhost.o"
+slime build packages/dataframe/tests/cli --out "$OUT/cli_locked" --target native --offline --locked
+slime build packages/dataframe/examples/orders_service --out "$OUT/svc_locked" --target native --offline --locked
+slime build packages/dataframe/examples/pyhost_lib --lib --target native --offline --locked --out "$OUT/lib_locked"
+python3 -B packages/dataframe/tests/prove_y06.py "$SLIME" "$OUT/cli/dataframe_cli" "$OUT/svc/orders_service" "$OUT/lib/libdf_pyhost.dylib"
+```
+
+- `slime check packages/dataframe --offline`: `ok: package dataframe (4 package(s) checked, 0 errors)`
+- `slime check packages/dataframe/examples/orders_pkg --offline`: `ok: package orders_pkg (5 package(s) checked, 0 errors)`
+- `prove_y06.py` (now covering `dict_none`, `snappy_plain`, `snappy_dict`, `gzip_plain`, `gzip_dict` multi-RG bidirectional `pyarrow 26.0.1` parity, `parquet-read` still rejecting Snappy & dictionary, 2,000-row 4-RG Snappy+dict `stream-parquet` == SQLite, `MemoryLimit` rejection at `max_rg_bytes=16`, and corrupt Snappy/GZIP page rejection with zero traps): **`ALL Y06 PROOFS PASSED`**
+- Artifacts (dev unoptimized ARM64 Mach-O): `dataframe_cli` `615,344 B` raw (`471,532 B` code), `orders_service` `257,376 B` raw (`168,620 B` code), `libdf_pyhost.o` `5,456 B` raw (`2,872 B` code).
+- Streaming 20,000-row CSV timing on busy parallel build host: `slime_csv_cli=73.26ms`, `sqlite_mem=4.14ms`, `pyarrow=120.47ms` (prior quiet-moment run in same session before parallel media compile: `slime_csv_cli=28.26ms`, `sqlite_mem=3.88ms`, `pyarrow=23.91ms`).
+
+### Still Open
+
+- `Zstd` Parquet compression codec, `DATA_PAGE_V2`, 1 GB / 100 GB order-history benchmarks, parallel/SIMD/GPU relational execution, release-mode quiet-host dataframe benchmarks, and Linux/Windows reruns.

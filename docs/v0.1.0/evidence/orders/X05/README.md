@@ -91,3 +91,23 @@ all five exact image digests, material checks and 260 states.
 node --test packages/scene_3d/tests/*.mjs
 env WEBGPU="$WEBGPU" node bench/asset_3d/harbor/preview.mjs
 ```
+
+## Wave 1F Addendum — Unit Quaternions, Rigid-Body Integration & LBS Skinning
+
+Added deterministic, `@no_alloc` 3D math and animation transforms in `packages/scene_3d/src/lib.slime` (`Vec3f`, `Quat`, `JointTransform`, `RigidBody`, `quat_identity`, `quat_norm`, `quat_normalize`, `quat_conjugate`, `quat_mul`, `quat_from_axis_angle`, `quat_rotate_vec3`, `step_rigid_body` exponential-map integration, `lbs_skin_point` 4-bone linear-blend skinning, and inline `test`) plus strict JS parity mirror `packages/scene_3d/transforms.mjs`, `transforms.d.mts`, and `packages/scene_3d/tests/transforms.test.mjs`. Legacy `scene.mjs` rejection of unsupported node `rotation` / `matrix` / `transform` (`kind: "transform"`) is preserved unchanged for existing import/recovery tests.
+
+```sh
+slime check packages/scene_3d --offline
+slime test packages/scene_3d
+slime build packages/scene_3d --lib --target web --host-allocator --out target/harbor --offline
+slime run bench/asset_3d/harbor > target/harbor/kit.json
+node --test packages/scene_3d/tests/*.mjs
+slime check --locked packages/scene_3d --offline
+```
+
+Observed results (macOS ARM64, dev profile):
+
+- `slime test packages/scene_3d`: `test unit quaternion rotation, rigid body integration, and lbs skinning ... ok (6.57 ms)` (`1 passed; 0 failed`)
+- `target/harbor/scene_3d.wasm`: **`752 B`** raw (`530 B` gzip, `605 B` code — unchanged size, zero bloat)
+- `node --test packages/scene_3d/tests/*.mjs`: **`12/12` passed** (`210.15 ms`, including the 3 new quaternion / rigid-body / LBS parity & validation tests and all 9 existing import/recovery/ray/shell tests)
+- `slime check --locked packages/scene_3d --offline`: `ok: package scene_3d (1 package(s) checked, 0 errors)` (`packages/scene_3d/slime.lock` updated)
