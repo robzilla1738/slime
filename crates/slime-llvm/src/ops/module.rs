@@ -83,6 +83,27 @@ pub(crate) fn emit_module_inner(
     } else {
         None
     };
+    // Private functions use bare names in LLVM IR. On MSVC a task module
+    // also needs the CRT's atexit. Calls use FuncId, so only the emitter's
+    // own copy needs a distinct spelling for a private helper.
+    if options.target == Target::Native && options.native_triple.contains("windows-msvc") {
+        let current = m_owned.as_ref().unwrap_or(module);
+        if conc::module_uses_tasks(current) {
+            let helper = current.func_by_name("atexit");
+            if helper.is_some_and(|f| f.is_pub || current.entry_points.contains(&f.id))
+                || current.extern_fns.iter().any(|f| f.symbol == "atexit")
+                || options.export_aliases.iter().any(|(name, alias)| name == "atexit" || alias == "atexit")
+            {
+                return Err(CodegenError::new(
+                    "external symbol `atexit` is reserved by the MSVC task runtime",
+                ));
+            }
+            if let Some(id) = helper.map(|f| f.id) {
+                let owned = m_owned.get_or_insert_with(|| module.clone());
+                owned.functions[id.index()].name = format!("__slime.local.atexit.{}", id.0);
+            }
+        }
+    }
     let pgo_profile_opt = match &options.pgo {
         profile::PgoMode::Use(p) if options.target == Target::Native => {
             profile::validate_profile_for_target(p, &options.native_triple)
