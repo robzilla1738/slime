@@ -131,7 +131,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
 
 fn run_rust(a: &BindArgs) -> Result<i32, String> {
     use slime_interop::rust_bind::{
-        bind_rust_crate_from_json_with_features, discover_dep_rustdoc_jsons_detailed,
+        bind_rust_crate_from_json_with_features, discover_dep_rustdoc_jsons_with_features,
         validate_cargo_features, RustBindOptions,
     };
     let feat_refs: Vec<&str> = a.features.iter().map(String::as_str).collect();
@@ -214,8 +214,14 @@ fn run_rust(a: &BindArgs) -> Result<i32, String> {
         let json_path = target_dir.join("doc").join(format!("{lib_ident}.json"));
         let root = fs::read_to_string(&json_path)
             .map_err(|e| format!("failed to read `{}`: {e}", json_path.display()))?;
-        let disc = discover_dep_rustdoc_jsons_detailed(&root, &manifest, &target_dir)
-            .map_err(|e| e.to_string())?;
+        let disc = discover_dep_rustdoc_jsons_with_features(
+            &root,
+            &manifest,
+            &target_dir,
+            a.default_features,
+            &feat_refs,
+        )
+        .map_err(|e| e.to_string())?;
         dep_jsons = disc.jsons;
         dep_warnings = disc.warnings;
         root
