@@ -666,6 +666,12 @@
     "crates/slime-pkg/src/upgrade",
     "crates/slime-pkg/src/upgrade.rs"
    ]
+  },
+  "X05": {
+   "agent": "vmfix",
+   "branch": "v0.1.0/work/X05-build-a-real-asset-and-game-pipeline",
+   "since": "2026-12-31T19:07:17Z",
+   "until": "2027-01-01T07:07:17Z"
   }
  },
  "held": {},
