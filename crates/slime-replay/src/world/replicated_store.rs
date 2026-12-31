@@ -602,76 +602,67 @@ fn encode_snapshot(
     b
 }
 
-type DecodedSnapshot = (
-    u64,
-    u64,
-    [u64; NUM_KEYS],
-    u64,
-    BTreeMap<u64, u64>,
-    BTreeMap<u64, (u64, u64, u64)>,
-    bool,
-);
+/// Validate the complete snapshot before exposing any part of it. Only node
+/// recovery needs owned maps; durability checks can query the serialized records.
+struct SnapshotView<'a> {
+    base_index: u64,
+    base_term: u64,
+    kv: &'a [u8],
+    dedup_max: u64,
+    ranges: &'a [u8],
+    replies: &'a [u8],
+}
 
-fn decode_snapshot(bytes: &[u8], verify_crc: bool) -> Option<DecodedSnapshot> {
-    let min_len = 4 + 16 + NUM_KEYS * 8 + 12 + 4;
-    if bytes.len() < min_len {
+impl SnapshotView<'_> {
+    fn intervals(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.ranges.chunks_exact(16).filter_map(|record| {
+            let lo = read_u64_le(record);
+            let hi = read_u64_le(&record[8..]);
+            (lo <= hi).then_some((lo, hi))
+        })
+    }
+
+    fn contains_request(&self, req_id: u64) -> bool {
+        // Match BTreeMap's predecessor lookup, including last-wins duplicate keys.
+        req_id <= self.dedup_max
+            || self
+                .intervals()
+                .filter(|&(lo, _)| lo <= req_id)
+                .max_by_key(|&(lo, _)| lo)
+                .is_some_and(|(_, hi)| req_id <= hi)
+    }
+}
+
+fn decode_snapshot(bytes: &[u8], verify_crc: bool) -> Option<SnapshotView<'_>> {
+    const KV_END: usize = 20 + NUM_KEYS * 8;
+    let (body, checksum) = bytes.split_at_checked(bytes.len().checked_sub(4)?)?;
+    let (header, rest) = body.split_at_checked(KV_END + 12)?;
+    if verify_crc && (!header.starts_with(SNAP_MAGIC) || fnv1a_u32(body) != read_u32_le(checksum)) {
         return None;
     }
-    let body = &bytes[..bytes.len() - 4];
-    let crc_ok = &bytes[0..4] == SNAP_MAGIC
-        && fnv1a_u32(body) == u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().ok()?);
-    if verify_crc && !crc_ok {
+    let range_count = read_u32_le(&header[KV_END + 8..]) as usize;
+    if range_count > 65_536 {
         return None;
     }
-    let mut pos = 4usize;
-    let base_index = u64::from_le_bytes(body.get(pos..pos + 8)?.try_into().ok()?);
-    pos += 8;
-    let base_term = u64::from_le_bytes(body.get(pos..pos + 8)?.try_into().ok()?);
-    pos += 8;
-    let mut kv = [0u64; NUM_KEYS];
-    for slot in &mut kv {
-        *slot = u64::from_le_bytes(body.get(pos..pos + 8)?.try_into().ok()?);
-        pos += 8;
-    }
-    let dedup_max = u64::from_le_bytes(body.get(pos..pos + 8)?.try_into().ok()?);
-    pos += 8;
-    let dlen = u32::from_le_bytes(body.get(pos..pos + 4)?.try_into().ok()?) as usize;
-    pos += 4;
-    let rem = body.len().saturating_sub(pos);
-    if dlen > 65_536 || dlen.saturating_mul(16) > rem {
-        return None;
-    }
-    let mut ranges = BTreeMap::new();
-    for _ in 0..dlen {
-        if let Some(sl) = body.get(pos..pos + 16) {
-            let lo = u64::from_le_bytes(sl[..8].try_into().ok()?);
-            let hi = u64::from_le_bytes(sl[8..16].try_into().ok()?);
-            if lo <= hi {
-                ranges.insert(lo, hi);
-            }
-            pos += 16;
-        }
-    }
-    let mut reply_cache = BTreeMap::new();
-    if let Some(rlen_bytes) = body.get(pos..pos + 4) {
-        let rlen = u32::from_le_bytes(rlen_bytes.try_into().ok()?) as usize;
-        pos += 4;
-        let rrem = body.len().saturating_sub(pos);
-        if rlen > MAX_REPLY_CACHE || rlen.saturating_mul(32) > rrem {
+    let (ranges, tail) = rest.split_at_checked(range_count * 16)?;
+    // Older snapshots end after the deduplication ranges.
+    let replies = if let Some((count, records)) = tail.split_at_checked(4) {
+        let len = read_u32_le(count) as usize;
+        if len > MAX_REPLY_CACHE {
             return None;
         }
-        for _ in 0..rlen {
-            if let Some(sl) = body.get(pos..pos + 32) {
-                let rid = read_u64_le(&sl[0..8]);
-                let idx = read_u64_le(&sl[8..16]);
-                let term = read_u64_le(&sl[16..24]);
-                let val = read_u64_le(&sl[24..32]);
-                reply_cache.insert(rid, (idx, term, val));
-                pos += 32;
-            }
-        }
-    }
-    Some((base_index, base_term, kv, dedup_max, ranges, reply_cache, !crc_ok))
+        records.get(..len * 32)?
+    } else {
+        &[]
+    };
+    Some(SnapshotView {
+        base_index: read_u64_le(&header[4..]),
+        base_term: read_u64_le(&header[12..]),
+        kv: &header[20..KV_END],
+        dedup_max: read_u64_le(&header[KV_END..]),
+        ranges,
+        replies,
+    })
 }
 
 fn check_disk_durable_req(disk: &SimDisk, req_id: u64) -> bool {
@@ -689,14 +680,9 @@ fn check_disk_durable_req(disk: &SimDisk, req_id: u64) -> bool {
             }
         }
     }
-    if let Some(sb) = disk.oracle_durable_bytes("snap.bin") {
-        if let Some((_, _, _, dmax, ranges, _, corrupt)) = decode_snapshot(sb, true) {
-            if !corrupt && dedup_contains(dmax, &ranges, req_id) {
-                return true;
-            }
-        }
-    }
-    false
+    disk.oracle_durable_bytes("snap.bin")
+        .and_then(|bytes| decode_snapshot(bytes, true))
+        .is_some_and(|snap| snap.contains_request(req_id))
 }
 
 /// Configuration for running a replicated KV store simulation.
@@ -1519,15 +1505,23 @@ impl ReplicatedStoreNode {
         let check_snap_crc = self.bug != Some(StoreBug::NonAtomicSnapshotNoSyncDir);
         match disk.read_all("snap.bin") {
             Ok(sbytes) => {
-                if let Some((bi, bt, kv, dmax, ranges, reply_cache, _corrupt)) = decode_snapshot(&sbytes, check_snap_crc) {
-                    self.base_index = bi;
-                    self.base_term = bt;
-                    self.kv = kv;
-                    self.dedup_max = dmax;
-                    self.dedup_ranges = ranges;
-                    self.reply_cache = reply_cache;
-                    self.commit_index = bi;
-                    self.last_applied = bi;
+                if let Some(snap) = decode_snapshot(&sbytes, check_snap_crc) {
+                    self.base_index = snap.base_index;
+                    self.base_term = snap.base_term;
+                    for (slot, bytes) in self.kv.iter_mut().zip(snap.kv.chunks_exact(8)) {
+                        *slot = read_u64_le(bytes);
+                    }
+                    self.dedup_max = snap.dedup_max;
+                    self.dedup_ranges.extend(snap.intervals());
+                    for record in snap.replies.chunks_exact(32) {
+                        let req_id = read_u64_le(record);
+                        let index = read_u64_le(&record[8..]);
+                        let term = read_u64_le(&record[16..]);
+                        let value = read_u64_le(&record[24..]);
+                        self.reply_cache.insert(req_id, (index, term, value));
+                    }
+                    self.commit_index = snap.base_index;
+                    self.last_applied = snap.base_index;
                 } else if check_snap_crc && !sbytes.is_empty() {
                     self.needs_snapshot_repair = true;
                 }
@@ -2224,7 +2218,7 @@ impl StoreOracle {
                         let snap_ok = disk
                             .oracle_durable_bytes("snap.bin")
                             .and_then(|sb| decode_snapshot(sb, true))
-                            .is_some_and(|(bi, _, _, _, _, _, corrupt)| !corrupt && bi >= nv.base_index);
+                            .is_some_and(|snap| snap.base_index >= nv.base_index);
                         if !snap_ok {
                             return Some((
                                 "atomic_snapshot_recovery".to_owned(),
