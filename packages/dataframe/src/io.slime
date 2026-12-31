@@ -5,6 +5,7 @@
 
 use csv_table.{CsvCursor, next_field}
 use ring_stats.{Welford}
+use std.compress.{gzip_decompress_limited}
 use super.frame.{
     ColType, DfError, Column, DataFrame, df_err, bit_is_set, bit_set,
     bytes_to_utf8, push_i64_dec, push_f64_fixed4,
@@ -1575,8 +1576,146 @@ pub fn write_parquet_uncompressed(df: DataFrame) -> Vec<u8> {
     out
 }
 
-fn decode_rle_hybrid_bits(buf: [u8], count: usize) -> Result<Vec<u8>, DfError> {
-    let mut out: Vec<u8> = Vec.new()
+fn snappy_decompress(src: [u8], max_out: usize) -> Result<Vec<u8>, DfError> {
+    let mut sp = 0usize
+    let mut out_len_u = 0u64
+    let mut shift = 0u32
+    loop {
+        if sp >= src.len() || shift >= 64u32 {
+            return Err(df_err(.InvalidData, "bad snappy length varint"))
+        }
+        let byte = src[sp]
+        sp += 1usize
+        if shift == 63u32 && byte > 1u8 {
+            return Err(df_err(.InvalidData, "snappy length varint overflow"))
+        }
+        out_len_u = out_len_u | ((byte & 0x7fu8).to_u64() << shift)
+        if (byte & 0x80u8) == 0u8 { break }
+        shift += 7u32
+    }
+    if out_len_u > max_out.to_u64() {
+        return Err(df_err(.InvalidData, "snappy output exceeds expected page size"))
+    }
+    let out_len = out_len_u.to_usize()
+    let mut out: Vec<u8> = Vec.with_capacity(out_len)
+    while sp < src.len() {
+        let tag = src[sp]
+        sp += 1usize
+        let kind = tag & 3u8
+        if kind == 0u8 {
+            let len_m1 = (tag >> 2u32).to_usize()
+            let lit_len = if len_m1 < 60usize {
+                len_m1 + 1usize
+            } else {
+                let extra = len_m1 - 59usize
+                if extra > src.len() - sp {
+                    return Err(df_err(.InvalidData, "truncated snappy literal length"))
+                }
+                let mut lval = 0usize
+                let mut ei = 0usize
+                while ei < extra {
+                    lval = lval | (src[sp + ei].to_usize() << (ei * 8usize).to_u32())
+                    ei += 1usize
+                }
+                sp += extra
+                if lval >= out_len { return Err(df_err(.InvalidData, "snappy literal length overflow")) }
+                lval + 1usize
+            }
+            if lit_len > src.len() - sp || lit_len > out_len - out.len() {
+                return Err(df_err(.InvalidData, "truncated or oversized snappy literal"))
+            }
+            let mut k = 0usize
+            while k < lit_len {
+                out.push(src[sp + k])
+                k += 1usize
+            }
+            sp += lit_len
+        } else {
+            let mut copy_len = 0usize
+            let mut off = 0usize
+            if kind == 1u8 {
+                if sp >= src.len() { return Err(df_err(.InvalidData, "truncated snappy copy-1")) }
+                copy_len = ((tag >> 2u32) & 7u8).to_usize() + 4usize
+                off = (((tag >> 5u32) & 7u8).to_usize() << 8u32) | src[sp].to_usize()
+                sp += 1usize
+            } else if kind == 2u8 {
+                if src.len() - sp < 2usize { return Err(df_err(.InvalidData, "truncated snappy copy-2")) }
+                copy_len = (tag >> 2u32).to_usize() + 1usize
+                off = read_u16_le(src, sp)?.to_usize()
+                sp += 2usize
+            } else {
+                if src.len() - sp < 4usize { return Err(df_err(.InvalidData, "truncated snappy copy-4")) }
+                copy_len = (tag >> 2u32).to_usize() + 1usize
+                off = read_u32_le(src, sp)?.to_usize()
+                sp += 4usize
+            }
+            if off == 0usize || off > out.len() || copy_len > out_len - out.len() {
+                return Err(df_err(.InvalidData, "invalid snappy copy offset or length"))
+            }
+            let mut k = 0usize
+            while k < copy_len {
+                let b = out[out.len() - off]
+                out.push(b)
+                k += 1usize
+            }
+        }
+    }
+    if out.len() != out_len {
+        return Err(df_err(.InvalidData, "snappy output length mismatch"))
+    }
+    Ok(out)
+}
+
+fn parquet_decompress_page(comp: [u8], codec: i64, uncomp_len: usize, allow_compressed: bool) -> Result<Vec<u8>, DfError> {
+    if uncomp_len > 268435456usize {
+        return Err(df_err(.MemoryLimit, "parquet page exceeds 256 MiB safety cap"))
+    }
+    if codec == 0i64 {
+        if comp.len() != uncomp_len {
+            return Err(df_err(.InvalidData, "uncompressed parquet page size mismatch"))
+        }
+        let mut out: Vec<u8> = Vec.with_capacity(uncomp_len)
+        let mut i = 0usize
+        while i < comp.len() { out.push(comp[i]); i += 1usize }
+        return Ok(out)
+    }
+    if !allow_compressed {
+        return Err(df_err(.UnsupportedFeature, "compressed parquet requires uncompressed adapter"))
+    }
+    if codec == 1i64 {
+        let out = snappy_decompress(comp, uncomp_len)?
+        if out.len() != uncomp_len {
+            return Err(df_err(.InvalidData, "snappy parquet page size mismatch"))
+        }
+        return Ok(out)
+    }
+    if codec == 2i64 {
+        match gzip_decompress_limited(comp, uncomp_len) {
+            Ok(out) => {
+                if out.len() != uncomp_len {
+                    return Err(df_err(.InvalidData, "gzip parquet page size mismatch"))
+                }
+                Ok(out)
+            }
+            Err(_) => Err(df_err(.InvalidData, "invalid gzip parquet page")),
+        }
+    } else {
+        Err(df_err(.UnsupportedFeature, "unsupported parquet compression codec"))
+    }
+}
+
+fn decode_rle_hybrid_u32(buf: [u8], count: usize, bit_width: usize) -> Result<Vec<u32>, DfError> {
+    let mut out: Vec<u32> = Vec.with_capacity(count)
+    if bit_width == 0usize {
+        let mut i = 0usize
+        while i < count { out.push(0u32); i += 1usize }
+        return Ok(out)
+    }
+    if bit_width > 32usize {
+        return Err(df_err(.InvalidData, "parquet rle bit_width exceeds 32"))
+    }
+    let byte_w = (bit_width + 7usize) / 8usize
+    let mask = if bit_width == 32usize { 0xffffffffu32 } else { (1u32 << bit_width.to_u32()) - 1u32 }
     let mut p = 0usize
     let mut emitted = 0usize
     while emitted < count {
@@ -1585,26 +1724,39 @@ fn decode_rle_hybrid_bits(buf: [u8], count: usize) -> Result<Vec<u8>, DfError> {
         if (hdr & 1u64) == 1u64 {
             let groups = (hdr >> 1u32).to_usize()
             if groups == 0usize { return Err(df_err(.InvalidData, "zero-length parquet bitpack run")) }
-            if groups > buf.len() - p { return Err(df_err(.InvalidData, "truncated parquet bitpack run")) }
+            if groups > (buf.len() - p) / bit_width { return Err(df_err(.InvalidData, "truncated parquet bitpack run")) }
             let total = groups * 8usize
             let mut gi = 0usize
             while gi < total && emitted < count {
-                let b = buf[p + (gi >> 3u32)]
-                let bit = (b >> (gi & 7usize).to_u32()) & 1u8
-                bit_set(mut out, emitted, bit != 0u8)
+                let mut val = 0u32
+                let mut bi = 0usize
+                while bi < bit_width {
+                    let abs_bit = gi * bit_width + bi
+                    let b = buf[p + (abs_bit >> 3u32)]
+                    let bit = ((b >> (abs_bit & 7usize).to_u32()) & 1u8).to_u32()
+                    val = val | (bit << bi.to_u32())
+                    bi += 1usize
+                }
+                out.push(val)
                 emitted += 1usize
                 gi += 1usize
             }
-            p += groups
+            p += groups * bit_width
         } else {
             let run = (hdr >> 1u32).to_usize()
             if run == 0usize { return Err(df_err(.InvalidData, "zero-length parquet rle run")) }
-            if p >= buf.len() { return Err(df_err(.InvalidData, "truncated parquet rle run")) }
-            let v = (buf[p] & 1u8) != 0u8
-            p += 1usize
+            if byte_w > buf.len() - p { return Err(df_err(.InvalidData, "truncated parquet rle run")) }
+            let mut v = 0u32
+            let mut k = 0usize
+            while k < byte_w {
+                v = v | (buf[p + k].to_u32() << (k * 8usize).to_u32())
+                k += 1usize
+            }
+            v = v & mask
+            p += byte_w
             let mut ri = 0usize
             while ri < run && emitted < count {
-                bit_set(mut out, emitted, v)
+                out.push(v)
                 emitted += 1usize
                 ri += 1usize
             }
@@ -1613,8 +1765,71 @@ fn decode_rle_hybrid_bits(buf: [u8], count: usize) -> Result<Vec<u8>, DfError> {
     Ok(out)
 }
 
-/// Decodes an uncompressed Apache Parquet v1 file (`PAR1`, `PLAIN` + `RLE` def levels).
-pub fn read_parquet_uncompressed(data: [u8]) -> Result<DataFrame, DfError> {
+fn decode_rle_hybrid_bits(buf: [u8], count: usize) -> Result<Vec<u8>, DfError> {
+    let vals = decode_rle_hybrid_u32(buf, count, 1usize)?
+    let mut out: Vec<u8> = Vec.new()
+    let mut i = 0usize
+    while i < vals.len() {
+        bit_set(mut out, i, vals[i] != 0u32)
+        i += 1usize
+    }
+    Ok(out)
+}
+
+struct PqDict {
+    i64_vals: Vec<i64>,
+    f64_vals: Vec<f64>,
+    str_vals: Vec<String>,
+    len: usize,
+}
+
+fn decode_parquet_plain_dict(body: [u8], ty: ColType, num_vals: usize) -> Result<PqDict, DfError> {
+    let mut i64s: Vec<i64> = Vec.new()
+    let mut f64s: Vec<f64> = Vec.new()
+    let mut strs: Vec<String> = Vec.new()
+    let mut vp = 0usize
+    let mut k = 0usize
+    while k < num_vals {
+        match ty {
+            .Int64 | .TimestampMs => {
+                if body.len() - vp < 8usize { return Err(df_err(.InvalidData, "truncated parquet dict i64")) }
+                i64s.push(read_i64_le(body, vp)?); vp += 8usize
+            }
+            .Float64 => {
+                if body.len() - vp < 8usize { return Err(df_err(.InvalidData, "truncated parquet dict f64")) }
+                f64s.push(read_f64_le(body, vp)?); vp += 8usize
+            }
+            .Utf8 => {
+                if body.len() - vp < 4usize { return Err(df_err(.InvalidData, "truncated parquet dict string len")) }
+                let sl = read_u32_le(body, vp)?.to_usize()
+                vp += 4usize
+                if sl > body.len() - vp { return Err(df_err(.InvalidData, "truncated parquet dict string")) }
+                strs.push(bytes_to_utf8(body[vp..(vp + sl)])?)
+                vp += sl
+            }
+            .Bool => { return Err(df_err(.UnsupportedFeature, "boolean parquet dictionary unsupported")) }
+        }
+        k += 1usize
+    }
+    Ok(PqDict { i64_vals: i64s, f64_vals: f64s, str_vals: strs, len: num_vals })
+}
+
+struct PqChunkMeta {
+    codec: i64,
+    data_off: usize,
+    has_dict_off: bool,
+    dict_off: usize,
+    comp_size: usize,
+}
+
+struct PqFooter {
+    names: Vec<String>,
+    types: Vec<ColType>,
+    rg_chunks: Vec<Vec<PqChunkMeta>>,
+    rg_rows: Vec<usize>,
+}
+
+fn parse_parquet_footer(data: [u8], allow_compressed: bool) -> Result<PqFooter, DfError> {
     if data.len() < 12usize { return Err(df_err(.InvalidData, "parquet file too short")) }
     if data[0usize] != 80u8 || data[1usize] != 65u8 || data[2usize] != 82u8 || data[3usize] != 49u8 {
         return Err(df_err(.InvalidData, "bad parquet header magic"))
@@ -1627,9 +1842,10 @@ pub fn read_parquet_uncompressed(data: [u8]) -> Result<DataFrame, DfError> {
     if ft_len > n - 12usize { return Err(df_err(.InvalidData, "invalid parquet footer length")) }
     let ft = data[(n - 8usize - ft_len)..(n - 8usize)]
 
-    let mut cols: Vec<Column> = Vec.new()
-    let mut rg_chunk_offs: Vec<Vec<usize>> = Vec.new()
-    let mut rg_row_counts: Vec<usize> = Vec.new()
+    let mut names: Vec<String> = Vec.new()
+    let mut types: Vec<ColType> = Vec.new()
+    let mut rg_chunks: Vec<Vec<PqChunkMeta>> = Vec.new()
+    let mut rg_rows_out: Vec<usize> = Vec.new()
     let mut p = 0usize
     let mut prev = 0i32
     loop {
@@ -1670,7 +1886,8 @@ pub fn read_parquet_uncompressed(data: [u8]) -> Result<DataFrame, DfError> {
                     else if ptype == 5i32 { .Float64 }
                     else if ptype == 6i32 { .Utf8 }
                     else { return Err(df_err(.UnsupportedFeature, "unsupported parquet column type")) }
-                    cols.push(Column.new_empty(sname.as_str(), ty))
+                    names.push(sname)
+                    types.push(ty)
                 }
                 si += 1usize
             }
@@ -1680,7 +1897,7 @@ pub fn read_parquet_uncompressed(data: [u8]) -> Result<DataFrame, DfError> {
             let mut rgi = 0usize
             while rgi < rgcnt {
                 let mut rgp = 0i32
-                let mut rg_offs: Vec<usize> = Vec.new()
+                let mut metas: Vec<PqChunkMeta> = Vec.new()
                 let mut rg_rows = 0usize
                 let mut has_rg_rows = false
                 loop {
@@ -1697,6 +1914,10 @@ pub fn read_parquet_uncompressed(data: [u8]) -> Result<DataFrame, DfError> {
                             let mut data_off = 0usize
                             let mut has_data_off = false
                             let mut file_off = 0usize
+                            let mut dict_off = 0usize
+                            let mut has_dict_off = false
+                            let mut codec = 0i64
+                            let mut comp_size = 0usize
                             loop {
                                 let (cf, ct, cn) = tc_read_hdr(ft, p, ccp)?
                                 p = cn
@@ -1716,13 +1937,30 @@ pub fn read_parquet_uncompressed(data: [u8]) -> Result<DataFrame, DfError> {
                                         mp = mf
                                         if mf == 4i32 && mt == 5u8 {
                                             let (cod, np) = tc_read_zigzag(ft, p)?
-                                            if cod != 0i64 { return Err(df_err(.UnsupportedFeature, "compressed parquet requires uncompressed adapter")) }
+                                            if cod != 0i64 && !allow_compressed {
+                                                return Err(df_err(.UnsupportedFeature, "compressed parquet requires uncompressed adapter"))
+                                            }
+                                            if cod != 0i64 && cod != 1i64 && cod != 2i64 {
+                                                return Err(df_err(.UnsupportedFeature, "unsupported parquet compression codec"))
+                                            }
+                                            codec = cod
+                                            p = np
+                                        } else if mf == 7i32 && mt == 6u8 {
+                                            let (sz, np) = tc_read_zigzag(ft, p)?
+                                            if sz < 0i64 { return Err(df_err(.InvalidData, "negative parquet compressed size")) }
+                                            comp_size = sz.to_usize()
                                             p = np
                                         } else if mf == 9i32 && mt == 6u8 {
                                             let (ov, np) = tc_read_zigzag(ft, p)?
                                             if ov < 0i64 { return Err(df_err(.InvalidData, "negative parquet data_page_offset")) }
                                             data_off = ov.to_usize()
                                             has_data_off = true
+                                            p = np
+                                        } else if mf == 11i32 && mt == 6u8 {
+                                            let (dv, np) = tc_read_zigzag(ft, p)?
+                                            if dv < 0i64 { return Err(df_err(.InvalidData, "negative parquet dictionary_page_offset")) }
+                                            dict_off = dv.to_usize()
+                                            has_dict_off = true
                                             p = np
                                         } else {
                                             p = tc_skip_value(ft, p, mt)?
@@ -1732,7 +1970,13 @@ pub fn read_parquet_uncompressed(data: [u8]) -> Result<DataFrame, DfError> {
                                     p = tc_skip_value(ft, p, ct)?
                                 }
                             }
-                            rg_offs.push(if has_data_off { data_off } else { file_off })
+                            metas.push(PqChunkMeta {
+                                codec: codec,
+                                data_off: if has_data_off { data_off } else { file_off },
+                                has_dict_off: has_dict_off,
+                                dict_off: dict_off,
+                                comp_size: comp_size,
+                            })
                             ci += 1usize
                         }
                     } else if rf == 3i32 && rt == 6u8 {
@@ -1746,148 +1990,356 @@ pub fn read_parquet_uncompressed(data: [u8]) -> Result<DataFrame, DfError> {
                     }
                 }
                 if !has_rg_rows { return Err(df_err(.InvalidData, "missing parquet row group num_rows")) }
-                rg_chunk_offs.push(rg_offs)
-                rg_row_counts.push(rg_rows)
+                rg_chunks.push(metas)
+                rg_rows_out.push(rg_rows)
                 rgi += 1usize
             }
         } else {
             p = tc_skip_value(ft, p, fty)?
         }
     }
+    Ok(PqFooter { names: names, types: types, rg_chunks: rg_chunks, rg_rows: rg_rows_out })
+}
 
+fn read_parquet_column_chunk(
+    data: [u8],
+    mut col: Column,
+    ty: ColType,
+    meta: PqChunkMeta,
+    target_rows: usize,
+    allow_compressed: bool,
+    max_chunk_bytes: usize,
+) -> Result<usize, DfError> {
+    let mut dict = PqDict { i64_vals: Vec.new(), f64_vals: Vec.new(), str_vals: Vec.new(), len: 0usize }
+    let mut has_dict = false
+    let mut actual_comp = 0usize
+    if meta.has_dict_off {
+        let mut dp0 = meta.dict_off
+        let mut php = 0i32
+        let mut pt_val = -1i64
+        let mut uncomp_sz = 0usize
+        let mut comp_sz = 0usize
+        let mut has_dict_hdr = false
+        let mut d_num = 0usize
+        let mut d_enc = -1i64
+        loop {
+            let (pf, pt, pn) = tc_read_hdr(data, dp0, php)?
+            dp0 = pn
+            if pt == 0u8 { break }
+            php = pf
+            if pf == 1i32 && pt == 5u8 {
+                let (v, np) = tc_read_zigzag(data, dp0)?; pt_val = v; dp0 = np
+            } else if pf == 2i32 && pt == 5u8 {
+                let (v, np) = tc_read_zigzag(data, dp0)?
+                if v < 0i64 { return Err(df_err(.InvalidData, "negative parquet dict uncompressed size")) }
+                uncomp_sz = v.to_usize(); dp0 = np
+            } else if pf == 3i32 && pt == 5u8 {
+                let (v, np) = tc_read_zigzag(data, dp0)?
+                if v < 0i64 { return Err(df_err(.InvalidData, "negative parquet dict compressed size")) }
+                comp_sz = v.to_usize(); dp0 = np
+            } else if pf == 7i32 && pt == 12u8 {
+                has_dict_hdr = true
+                let mut dhp = 0i32
+                loop {
+                    let (df, dt, dn) = tc_read_hdr(data, dp0, dhp)?
+                    dp0 = dn
+                    if dt == 0u8 { break }
+                    dhp = df
+                    if df == 1i32 && dt == 5u8 {
+                        let (v, np) = tc_read_zigzag(data, dp0)?
+                        if v < 0i64 { return Err(df_err(.InvalidData, "negative parquet dict num_values")) }
+                        d_num = v.to_usize(); dp0 = np
+                    } else if df == 2i32 && dt == 5u8 {
+                        let (v, np) = tc_read_zigzag(data, dp0)?; d_enc = v; dp0 = np
+                    } else {
+                        dp0 = tc_skip_value(data, dp0, dt)?
+                    }
+                }
+            } else {
+                dp0 = tc_skip_value(data, dp0, pt)?
+            }
+        }
+        if pt_val != 2i64 || !has_dict_hdr {
+            return Err(df_err(.InvalidData, "invalid parquet DICTIONARY_PAGE header"))
+        }
+        if d_enc != 0i64 && d_enc != 2i64 {
+            return Err(df_err(.UnsupportedFeature, "unsupported parquet dictionary encoding"))
+        }
+        if comp_sz > data.len() - dp0 {
+            return Err(df_err(.InvalidData, "truncated parquet dictionary page"))
+        }
+        if max_chunk_bytes > 0usize && (comp_sz > max_chunk_bytes - actual_comp || uncomp_sz > max_chunk_bytes) {
+            return Err(df_err(.MemoryLimit, "parquet dictionary page exceeded memory limit"))
+        }
+        actual_comp += comp_sz
+        let dbody = parquet_decompress_page(data[dp0..(dp0 + comp_sz)], meta.codec, uncomp_sz, allow_compressed)?
+        dict = decode_parquet_plain_dict(dbody.as_slice(), ty, d_num)?
+        has_dict = true
+    }
+
+    let mut dp = meta.data_off
+    let mut rows_read = 0usize
+    while rows_read < target_rows {
+        let mut php = 0i32
+        let mut page_type = -1i64
+        let mut pg_uncomp = 0usize
+        let mut pg_comp = 0usize
+        let mut pg_rows = 0usize
+        let mut has_dph = false
+        let mut encoding = -1i64
+        let mut def_enc = -1i64
+        let mut rep_enc = -1i64
+        loop {
+            let (pf, pt, pn) = tc_read_hdr(data, dp, php)?
+            dp = pn
+            if pt == 0u8 { break }
+            php = pf
+            if pf == 1i32 && pt == 5u8 {
+                let (v, np) = tc_read_zigzag(data, dp)?; page_type = v; dp = np
+            } else if pf == 2i32 && pt == 5u8 {
+                let (v, np) = tc_read_zigzag(data, dp)?
+                if v < 0i64 { return Err(df_err(.InvalidData, "negative parquet uncompressed page size")) }
+                pg_uncomp = v.to_usize(); dp = np
+            } else if pf == 3i32 && pt == 5u8 {
+                let (v, np) = tc_read_zigzag(data, dp)?
+                if v < 0i64 { return Err(df_err(.InvalidData, "negative parquet page size")) }
+                pg_comp = v.to_usize(); dp = np
+            } else if pf == 5i32 && pt == 12u8 {
+                has_dph = true
+                let mut dhp = 0i32
+                loop {
+                    let (df, dt, dn) = tc_read_hdr(data, dp, dhp)?
+                    dp = dn
+                    if dt == 0u8 { break }
+                    dhp = df
+                    if df == 1i32 && dt == 5u8 {
+                        let (v, np) = tc_read_zigzag(data, dp)?
+                        if v < 0i64 { return Err(df_err(.InvalidData, "negative parquet page rows")) }
+                        pg_rows = v.to_usize(); dp = np
+                    } else if df == 2i32 && dt == 5u8 {
+                        let (v, np) = tc_read_zigzag(data, dp)?; encoding = v; dp = np
+                    } else if df == 3i32 && dt == 5u8 {
+                        let (v, np) = tc_read_zigzag(data, dp)?; def_enc = v; dp = np
+                    } else if df == 4i32 && dt == 5u8 {
+                        let (v, np) = tc_read_zigzag(data, dp)?; rep_enc = v; dp = np
+                    } else {
+                        dp = tc_skip_value(data, dp, dt)?
+                    }
+                }
+            } else {
+                dp = tc_skip_value(data, dp, pt)?
+            }
+        }
+        if page_type != 0i64 {
+            return Err(df_err(.UnsupportedFeature, "unsupported parquet page type (only DATA_PAGE supported)"))
+        }
+        if !has_dph {
+            return Err(df_err(.InvalidData, "missing parquet DataPageHeader"))
+        }
+        let is_dict = encoding == 2i64 || encoding == 8i64
+        if encoding != 0i64 && !is_dict {
+            return Err(df_err(.UnsupportedFeature, "unsupported parquet encoding (only PLAIN/DICTIONARY supported)"))
+        }
+        if is_dict && (!allow_compressed || !has_dict) {
+            return Err(df_err(.UnsupportedFeature, "unsupported parquet encoding (dictionary requires read_parquet + DICTIONARY_PAGE)"))
+        }
+        if def_enc != 3i64 || rep_enc != 3i64 {
+            return Err(df_err(.UnsupportedFeature, "unsupported parquet level encoding (only RLE supported)"))
+        }
+        if pg_rows == 0usize {
+            return Err(df_err(.InvalidData, "empty parquet data page"))
+        }
+        if pg_rows > target_rows - rows_read {
+            return Err(df_err(.InvalidData, "parquet data page exceeds row group num_rows"))
+        }
+        if pg_comp > data.len() - dp { return Err(df_err(.InvalidData, "truncated parquet page")) }
+        if max_chunk_bytes > 0usize && (pg_comp > max_chunk_bytes - actual_comp || pg_uncomp > max_chunk_bytes) {
+            return Err(df_err(.MemoryLimit, "parquet data page exceeded memory limit"))
+        }
+        actual_comp += pg_comp
+        let pbody = parquet_decompress_page(data[dp..(dp + pg_comp)], meta.codec, pg_uncomp, allow_compressed)?
+        let pb = pbody.as_slice()
+        if pb.len() < 4usize { return Err(df_err(.InvalidData, "truncated parquet def length")) }
+        let def_len = read_u32_le(pb, 0usize)?.to_usize()
+        if def_len > pb.len() - 4usize { return Err(df_err(.InvalidData, "truncated parquet def levels")) }
+        let valid_bits = decode_rle_hybrid_bits(pb[4usize..(4usize + def_len)], pg_rows)?
+        let mut vp = 4usize + def_len
+        if is_dict {
+            let mut nn_count = 0usize
+            let mut rr = 0usize
+            while rr < pg_rows {
+                if bit_is_set(valid_bits.as_slice(), rr) { nn_count += 1usize }
+                rr += 1usize
+            }
+            let mut idxs: Vec<u32> = Vec.new()
+            if nn_count > 0usize {
+                if vp >= pb.len() { return Err(df_err(.InvalidData, "truncated parquet dict bit_width")) }
+                let bw = pb[vp].to_usize()
+                vp += 1usize
+                idxs = decode_rle_hybrid_u32(pb[vp..pb.len()], nn_count, bw)?
+            }
+            let mut di = 0usize
+            let mut r = 0usize
+            while r < pg_rows {
+                if !bit_is_set(valid_bits.as_slice(), r) {
+                    col.push_null()
+                } else {
+                    let idx = idxs[di].to_usize()
+                    di += 1usize
+                    if idx >= dict.len { return Err(df_err(.InvalidData, "parquet dictionary index out of bounds")) }
+                    match ty {
+                        .Int64 | .TimestampMs => { col.push_i64(dict.i64_vals[idx]) }
+                        .Float64 => { col.push_f64(dict.f64_vals[idx]) }
+                        .Utf8 => { col.push_str(dict.str_vals[idx].as_str()) }
+                        .Bool => { return Err(df_err(.UnsupportedFeature, "boolean parquet dictionary unsupported")) }
+                    }
+                }
+                r += 1usize
+            }
+        } else {
+            let mut bpos = 0usize
+            let mut r = 0usize
+            while r < pg_rows {
+                if !bit_is_set(valid_bits.as_slice(), r) {
+                    col.push_null()
+                } else {
+                    match ty {
+                        .Int64 | .TimestampMs => {
+                            if pb.len() - vp < 8usize { return Err(df_err(.InvalidData, "truncated parquet i64")) }
+                            col.push_i64(read_i64_le(pb, vp)?); vp += 8usize
+                        }
+                        .Float64 => {
+                            if pb.len() - vp < 8usize { return Err(df_err(.InvalidData, "truncated parquet f64")) }
+                            col.push_f64(read_f64_le(pb, vp)?); vp += 8usize
+                        }
+                        .Bool => {
+                            let bi = bpos >> 3u32
+                            if bi >= pb.len() - vp { return Err(df_err(.InvalidData, "truncated parquet bool")) }
+                            let byte = pb[vp + bi]
+                            col.push_bool(((byte >> (bpos & 7usize).to_u32()) & 1u8) != 0u8)
+                            bpos += 1usize
+                        }
+                        .Utf8 => {
+                            if pb.len() - vp < 4usize { return Err(df_err(.InvalidData, "truncated parquet string len")) }
+                            let sl = read_u32_le(pb, vp)?.to_usize()
+                            vp += 4usize
+                            if sl > pb.len() - vp { return Err(df_err(.InvalidData, "truncated parquet string")) }
+                            let s = bytes_to_utf8(pb[vp..(vp + sl)])?
+                            vp += sl
+                            col.push_str(s.as_str())
+                        }
+                    }
+                }
+                r += 1usize
+            }
+        }
+        dp += pg_comp
+        rows_read += pg_rows
+    }
+    Ok(actual_comp)
+}
+
+fn read_parquet_inner(data: [u8], allow_compressed: bool) -> Result<DataFrame, DfError> {
+    let ft = parse_parquet_footer(data, allow_compressed)?
+    let mut cols: Vec<Column> = Vec.with_capacity(ft.names.len())
+    let mut c = 0usize
+    while c < ft.names.len() {
+        cols.push(Column.new_empty(ft.names[c].as_str(), ft.types[c]))
+        c += 1usize
+    }
     let mut rgi = 0usize
-    while rgi < rg_chunk_offs.len() {
-        let target_rows = rg_row_counts[rgi]
-        if rg_chunk_offs[rgi].len() != cols.len() {
+    while rgi < ft.rg_chunks.len() {
+        let target_rows = ft.rg_rows[rgi]
+        if ft.rg_chunks[rgi].len() != cols.len() {
             return Err(df_err(.InvalidData, "parquet row group column count mismatch"))
         }
-        let mut c = 0usize
+        c = 0usize
         while c < cols.len() {
-            let mut dp = rg_chunk_offs[rgi][c]
-            let mut rows_read = 0usize
-            while rows_read < target_rows {
-                let mut php = 0i32
-                let mut page_type = -1i64
-                let mut pg_comp = 0usize
-                let mut pg_rows = 0usize
-                let mut has_dph = false
-                let mut encoding = -1i64
-                let mut def_enc = -1i64
-                let mut rep_enc = -1i64
-                loop {
-                    let (pf, pt, pn) = tc_read_hdr(data, dp, php)?
-                    dp = pn
-                    if pt == 0u8 { break }
-                    php = pf
-                    if pf == 1i32 && pt == 5u8 {
-                        let (v, np) = tc_read_zigzag(data, dp)?
-                        page_type = v
-                        dp = np
-                    } else if pf == 3i32 && pt == 5u8 {
-                        let (v, np) = tc_read_zigzag(data, dp)?
-                        if v < 0i64 { return Err(df_err(.InvalidData, "negative parquet page size")) }
-                        pg_comp = v.to_usize()
-                        dp = np
-                    } else if pf == 5i32 && pt == 12u8 {
-                        has_dph = true
-                        let mut dhp = 0i32
-                        loop {
-                            let (df, dt, dn) = tc_read_hdr(data, dp, dhp)?
-                            dp = dn
-                            if dt == 0u8 { break }
-                            dhp = df
-                            if df == 1i32 && dt == 5u8 {
-                                let (v, np) = tc_read_zigzag(data, dp)?
-                                if v < 0i64 { return Err(df_err(.InvalidData, "negative parquet page rows")) }
-                                pg_rows = v.to_usize()
-                                dp = np
-                            } else if df == 2i32 && dt == 5u8 {
-                                let (v, np) = tc_read_zigzag(data, dp)?
-                                encoding = v
-                                dp = np
-                            } else if df == 3i32 && dt == 5u8 {
-                                let (v, np) = tc_read_zigzag(data, dp)?
-                                def_enc = v
-                                dp = np
-                            } else if df == 4i32 && dt == 5u8 {
-                                let (v, np) = tc_read_zigzag(data, dp)?
-                                rep_enc = v
-                                dp = np
-                            } else {
-                                dp = tc_skip_value(data, dp, dt)?
-                            }
-                        }
-                    } else {
-                        dp = tc_skip_value(data, dp, pt)?
-                    }
-                }
-                if page_type != 0i64 {
-                    return Err(df_err(.UnsupportedFeature, "unsupported parquet page type (only DATA_PAGE supported)"))
-                }
-                if !has_dph {
-                    return Err(df_err(.InvalidData, "missing parquet DataPageHeader"))
-                }
-                if encoding != 0i64 {
-                    return Err(df_err(.UnsupportedFeature, "unsupported parquet encoding (only PLAIN supported)"))
-                }
-                if def_enc != 3i64 || rep_enc != 3i64 {
-                    return Err(df_err(.UnsupportedFeature, "unsupported parquet level encoding (only RLE supported)"))
-                }
-                if pg_rows == 0usize {
-                    return Err(df_err(.InvalidData, "empty parquet data page"))
-                }
-                if pg_comp > data.len() - dp { return Err(df_err(.InvalidData, "truncated parquet page")) }
-                let pg_end = dp + pg_comp
-                if pg_end - dp < 4usize { return Err(df_err(.InvalidData, "truncated parquet def length")) }
-                let def_len = read_u32_le(data, dp)?.to_usize()
-                let def_start = dp + 4usize
-                if def_len > pg_end - def_start { return Err(df_err(.InvalidData, "truncated parquet def levels")) }
-                let def_slice = data[def_start..(def_start + def_len)]
-                let valid_bits = decode_rle_hybrid_bits(def_slice, pg_rows)?
-                let mut vp = def_start + def_len
-                let mut bpos = 0usize
-                let mut r = 0usize
-                while r < pg_rows {
-                    if !bit_is_set(valid_bits.as_slice(), r) {
-                        cols[c].push_null()
-                    } else {
-                        match cols[c].ty {
-                            .Int64 | .TimestampMs => {
-                                if pg_end - vp < 8usize { return Err(df_err(.InvalidData, "truncated parquet i64")) }
-                                cols[c].push_i64(read_i64_le(data, vp)?); vp += 8usize
-                            }
-                            .Float64 => {
-                                if pg_end - vp < 8usize { return Err(df_err(.InvalidData, "truncated parquet f64")) }
-                                cols[c].push_f64(read_f64_le(data, vp)?); vp += 8usize
-                            }
-                            .Bool => {
-                                let bi = bpos >> 3u32
-                                if bi >= pg_end - vp { return Err(df_err(.InvalidData, "truncated parquet bool")) }
-                                let byte = data[vp + bi]
-                                cols[c].push_bool(((byte >> (bpos & 7usize).to_u32()) & 1u8) != 0u8)
-                                bpos += 1usize
-                            }
-                            .Utf8 => {
-                                if pg_end - vp < 4usize { return Err(df_err(.InvalidData, "truncated parquet string len")) }
-                                let sl = read_u32_le(data, vp)?.to_usize()
-                                vp += 4usize
-                                if sl > pg_end - vp { return Err(df_err(.InvalidData, "truncated parquet string")) }
-                                let s = bytes_to_utf8(data[vp..(vp + sl)])?
-                                vp += sl
-                                cols[c].push_str(s.as_str())
-                            }
-                        }
-                    }
-                    r += 1usize
-                }
-                dp = pg_end
-                rows_read += pg_rows
-            }
+            let _ = read_parquet_column_chunk(data, mut cols[c], ft.types[c], ft.rg_chunks[rgi][c], target_rows, allow_compressed, 0usize)?
             c += 1usize
         }
         rgi += 1usize
     }
     DataFrame.from_columns(cols)
+}
+
+/// Decodes an uncompressed Apache Parquet v1 file (`PAR1`, `PLAIN` + `RLE` def levels).
+pub fn read_parquet_uncompressed(data: [u8]) -> Result<DataFrame, DfError> {
+    read_parquet_inner(data, false)
+}
+
+/// Decodes an Apache Parquet v1 file supporting `UNCOMPRESSED`, `SNAPPY`, and `GZIP`
+/// compression, `PLAIN` / `PLAIN_DICTIONARY` / `RLE_DICTIONARY` encodings, and
+/// multiple row groups / pages.
+pub fn read_parquet(data: [u8]) -> Result<DataFrame, DfError> {
+    read_parquet_inner(data, true)
+}
+
+/// Streams a Parquet v1 file one row group at a time with column projection pushdown
+/// (decoding only `key_col` and `val_col`), failing closed with `MemoryLimit` if a row
+/// group's projected compressed size exceeds `max_rg_bytes`.
+pub fn stream_parquet_group_sum(
+    data: [u8],
+    key_col: str,
+    val_col: str,
+    max_rg_bytes: usize,
+) -> Result<StreamGroupResult, DfError> {
+    let ft = parse_parquet_footer(data, true)?
+    let mut ki = ft.names.len()
+    let mut vi = ft.names.len()
+    let mut i = 0usize
+    while i < ft.names.len() {
+        if ft.names[i].as_str() == key_col { ki = i }
+        if ft.names[i].as_str() == val_col { vi = i }
+        i += 1usize
+    }
+    if ki >= ft.names.len() || vi >= ft.names.len() {
+        return Err(df_err(.ColumnNotFound, "streaming parquet column missing"))
+    }
+    match ft.types[ki] {
+        .Utf8 => {}
+        _ => { return Err(df_err(.TypeMismatch, "streaming parquet key column must be utf8")) }
+    }
+    match ft.types[vi] {
+        .Int64 | .TimestampMs => {}
+        _ => { return Err(df_err(.TypeMismatch, "streaming parquet value column must be int64")) }
+    }
+    let mut groups: Vec<StreamGroup> = Vec.new()
+    let mut total_rows = 0usize
+    let mut chunks = 0usize
+    let mut peak = 0usize
+    let mut rgi = 0usize
+    while rgi < ft.rg_chunks.len() {
+        if ft.rg_chunks[rgi].len() != ft.names.len() {
+            return Err(df_err(.InvalidData, "parquet row group column count mismatch"))
+        }
+        let ck = ft.rg_chunks[rgi][ki].comp_size
+        let cv = ft.rg_chunks[rgi][vi].comp_size
+        if max_rg_bytes > 0usize && (ck > max_rg_bytes || cv > max_rg_bytes - ck) {
+            return Err(df_err(.MemoryLimit, "parquet row group exceeded memory limit"))
+        }
+        let target_rows = ft.rg_rows[rgi]
+        let mut kcol = Column.new_empty(key_col, ft.types[ki])
+        let mut vcol = Column.new_empty(val_col, ft.types[vi])
+        let used_k = read_parquet_column_chunk(data, mut kcol, ft.types[ki], ft.rg_chunks[rgi][ki], target_rows, true, max_rg_bytes)?
+        let rem_v = if max_rg_bytes > 0usize { max_rg_bytes - used_k } else { 0usize }
+        let used_v = read_parquet_column_chunk(data, mut vcol, ft.types[vi], ft.rg_chunks[rgi][vi], target_rows, true, rem_v)?
+        let rg_bytes = used_k + used_v
+        let mut r = 0usize
+        while r < target_rows {
+            let k_null = !kcol.is_valid(r)
+            let v_null = !vcol.is_valid(r)
+            let v = if v_null { 0i64 } else { vcol.i64_vals[r] }
+            let kstr = if k_null { "" } else { kcol.str_vals[r].as_str() }
+            stream_update_group(mut groups, k_null, kstr, v_null, v)
+            r += 1usize
+        }
+        total_rows += target_rows
+        chunks += 1usize
+        if rg_bytes > peak { peak = rg_bytes }
+        rgi += 1usize
+    }
+    Ok(StreamGroupResult { groups: groups, total_rows: total_rows, chunks_processed: chunks, peak_chunk_bytes: peak })
 }
 
 // ---------- Bounded-memory chunked streaming group aggregator ----------

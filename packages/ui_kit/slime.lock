@@ -8,7 +8,9 @@ type_projection_version = 1
 [[package]]
 name = "ui_kit"
 version = "0.1.0"
-source = "sha256:9104c789a874082f3abcb5edd3b88f9c83e7b0521409a2b2b0225e33caff0ff6"
-sha256 = "9104c789a874082f3abcb5edd3b88f9c83e7b0521409a2b2b0225e33caff0ff6"
+source = "sha256:3689ba67ed3e01507e9500797d283d67aa44a901880a7b1fc4688b52a4d82d49"
+sha256 = "3689ba67ed3e01507e9500797d283d67aa44a901880a7b1fc4688b52a4d82d49"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"

@@ -127,3 +127,9 @@ git diff --check c9441bbd..HEAD
 - **Hot-swap timing & editor wiring:** `raised_bar_25_random_inplace_function_edits_match_fresh_builds` validates correctness on 25 seeded random edits while paused; `Q08` owns the 50 ms budget, and `apps/slime_editor` UI integration is not yet wired to `slime dap --live`.
 - **Multi-platform verification:** macOS ARM64 (Mach-O `.dSYM` inspection) was deferred per `#840`; Windows x86-64, Linux ARM64, and macOS x86-64 were not run.
 - **Scorecard campaigns & pre-existing goldens:** full `A01`/`A03`/`A04`/`A07`/`A09`/`A17`/`A18`/`A20`/`A22`/`A23`/`A26` campaigns and release `ci_perf_guard.py` measurements remain for downstream qualification. Pre-existing `cli_command_goldens` drift (`expand`, `bind --umbrella`, `upgrade --advisories`) is untouched and outside T07.
+
+## Addendum — Wave 1D (`v0.1.0/feat/w1d-backend-m02-v04-t07-v02-b05`)
+
+- **Optimized `-O2`/`-O3` DWARF value tracking (`crates/slime-llvm/src/debug.rs`):** tracks `local_vars` and emits `call void @llvm.dbg.value(metadata <ty> <val>, metadata !<var>, metadata !DIExpression())` after scalar/pointer stores into declared user locals when `self.native && self.optimized` (without disabling optimizations or adding `optnone`), plus `declare void @llvm.dbg.value(metadata, metadata, metadata)`.
+- **Verified (`Darwin arm64`):** `t07_dwarf_composites` **1/1** (`0.21s`), `t07_w1d_dbg_value` **1/1** (`0.07s`, confirming `@llvm.dbg.value` + `OrderedMap`/`BitSet`/`Task` `DICompositeType` emission), `clippy --no-deps -p slime-llvm --lib --test t07_w1d_dbg_value -- -D warnings` **0w/0e**.
+- **Still open:** `>= 90%` release DWARF recovery across 100 programs with real LLDB/GDB runs on every OS.
