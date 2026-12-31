@@ -1,0 +1,1 @@
+{"schema_version":1,"files":1,"function_count":1,"example_count":0,"failed_examples":0,"broken_links":0,"output_dir":null,"functions":[{"file":"ok.slime","name":"ok","pub":true,"signature":"fn ok() -> i32","effects":[],"growth":"O(1)","allocs":0,"traps":0,"no_alloc":false,"gpu_stage":null,"broken_links":[]}],"examples":[]}
