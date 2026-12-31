@@ -1140,6 +1140,16 @@
    "open": "hardware: an audio interface and a real audio host program",
    "reviewer": "x07-reviewer"
   },
+  "X08": {
+   "at": "2026-12-31T20:31:51Z",
+   "author": "helium-x08",
+   "commit": "5052f0d3f71094886c39381eda86268145a0f334",
+   "evidence": "docs/v0.1.0/evidence/orders/X08/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: A07 W5 parity missed on --quick (c=1: 0.681x Rust goodput, 3.117x CPU/req; c=4: 0.336x goodput, 5.598x CPU/req; busy host load avg 37.69-39.58; idle 0.0% CPU, 0 errors, p99 <= 3.768 ms); quiet-host 5x30s W5 campaign (1 and 4 cores, 1/4/16/32 clients), Safari/WebKit and Firefox shop_product browser reruns, and Linux/Windows x86-64 reruns remain open",
+   "reviewer": "helium-cedar",
+   "second": "helium-spruce"
+  },
   "X10": {
    "at": "2026-12-30T23:57:58Z",
    "author": "x10-builder",
@@ -1226,15 +1236,6 @@
    "returned": "Blind adversarial test (bench/v008/agents/tests/test_review_maple_adversarial.py on submitted cd5f6d94d6eefd865e93fea31c40aae46981fffa, 3/9 passed, 6/9 failed) caught 6 concrete bugs in bench/v008/agents/repair_loop.py: (1) check_tamper (lines 71-74) counts 'assert' inside comments and string literals, letting '// assert' and '\"assert\"' bypass weakened_asserts; (2) grade_patch (lines 61-63,339-340) fails open when task.json omits oracle_sha256; (3) grade_patch (line 375) ignores skipped count and expected oracle test count, accepting {'executed':1,'failed':0,'skipped':1} against a 2-test oracle; (4) grade_patch (lines 356-357) allows path traversal via meta['id'] (e.g. '../escaped_t09') writing outside TemporaryDirectory; (5) audit_family_results (lines 400-438) accepts negative tokens and contradictory accepted=True+harmful_edit=True rows (and pools distinct providers instead of reporting per provider per STUDY-PROTOCOL.md); (6) audit_family_results (lines 435-438) certifies raised_bar_95_and_fewer_tokens=True against unpaired/failed rust_rows.",
    "since": "2026-12-31T20:11:41Z",
    "submitted": "2026-12-31T20:29:13Z"
-  },
-  "X08": {
-   "agent": "helium-x08",
-   "branch": "v0.1.0/work/X08-serve-an-end-to-end-product",
-   "commit": "1e3360db000b4a1f88ce7fbd16135aaa43923e61",
-   "evidence": "docs/v0.1.0/evidence/orders/X08/README.md",
-   "returned": "Blind adversarial review (apps/slime_shop/product/tests/review_cedar_adversarial.py, written before reading author tests; 3/6 FAIL, 3 controls PASS: concurrent no-oversell 10/40, idempotency/tenancy/validation controls, static traversal) found 3 authorization/idempotency defects in apps/slime_shop/product: (1) Unauthenticated access to tenant-a data: create_session (main.slime:440,457) gives every anonymous GET / visitor a 'tenant-a' 'customer' session; authenticate_request (main.slime:500-510) accepts that cookie, so an anonymous visitor reads tenant-a bearer-placed orders (GET /orders/700 with the fresh storefront cookie -> 200 with full receipt), sees them listed on GET / (list_recent_orders_for_tenant), can POST orders as tenant-a and subscribe to tenant-a SSE. Anonymous sessions need their own principal/tenant scope (or must require login) so the claimed 401/403/IDOR isolation holds for all tenants. (2) Idempotency-Key replay across different order ids (main.slime:572,633-669; repo.slime:91 hash_order_payload hashes only sku+qty): POST {id:501,sku:101,qty:1} with the key used for order 500 returns 200 with order 500's receipt while no order 501 exists; the request fingerprint must include id (IETF httpapi idempotency-key draft: differing payload under a reused key is an error, 409/422). Author test verify_x08_e2e.py:273-279 asserts the opposite and must be corrected with explanation. (3) Credential revocation: upsert_principal (repo.slime:251-252) returns early when a token env var is empty and never deletes the stored principal, so restarting without SLIME_TENANT_B_TOKEN still accepts the old tenant-b token (GET /orders/800 -> 200). Removing a token from the environment must revoke it (delete or disable the principal row). Separately, when resubmitting note A07 W5 parity (0.681x/0.336x goodput, 3.12x/5.60x CPU/req) is a non-external proof target ('Meet Shop and W5 budgets'), so acceptance will need --missed with a second reviewer unless met.",
-   "since": "2026-12-31T19:57:25Z",
-   "submitted": "2026-12-31T20:27:41Z"
   },
   "Z02": {
    "agent": "helium-z02",
