@@ -297,7 +297,7 @@ pub(crate) fn verify_with_smt_int(
         }
     }
     let main_cap = if uses_sum(&program.target) {
-        timeout_ms.min(800)
+        timeout_ms.min(400)
     } else {
         timeout_ms
     };
@@ -406,6 +406,7 @@ fn verify_vcs_individually(
     // contradicting negative divisors or negative dividends).
     let orig_qf_axioms = qf_axioms.clone();
     let mut replaced_divmod: BTreeSet<String> = BTreeSet::new();
+    let mut divmod_pairs: Vec<(String, String, String, String)> = Vec::new();
     for (qn, ae, be) in &divs {
         for (rn, ae2, be2) in &mods {
             if ae == ae2 && be == be2 {
@@ -414,6 +415,7 @@ fn verify_vcs_individually(
                 ));
                 replaced_divmod.insert(qn.clone());
                 replaced_divmod.insert(rn.clone());
+                divmod_pairs.push((ae.clone(), be.clone(), qn.clone(), rn.clone()));
             }
         }
     }
@@ -436,6 +438,7 @@ fn verify_vcs_individually(
         }
     }
     let mut proved_sum_eqs: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut proved_qf: BTreeSet<String> = BTreeSet::new();
     let mut pending_sum_ovf: Vec<(usize, String, String, String, String)> = Vec::new();
 
     for (idx, (_, _, formula)) in q.vcs.iter().enumerate() {
@@ -465,8 +468,14 @@ fn verify_vcs_individually(
                 && !weak_form.contains("forall")
                 && !weak_form.contains("exists")
             {
-                let qf_script = render_custom(&qf_decls, &qf_axioms_clean, &qf_pres, &weak_form);
+                let mut axioms_with_mono = qf_axioms_clean.clone();
+                axioms_with_mono.extend(mul_monotone_lemmas(&divmod_pairs, &weak_form));
+                let qf_script = render_custom(&qf_decls, &axioms_with_mono, &qf_pres, &weak_form);
+                if proved_qf.contains(&qf_script) {
+                    continue;
+                }
                 if matches!(run_z3_raw(z3_path, &qf_script, budget.min(6_000)), Z3RawStatus::Unsat) {
+                    proved_qf.insert(qf_script);
                     continue;
                 }
             }
@@ -506,8 +515,14 @@ fn verify_vcs_individually(
             });
         }
         if let Some(weak_form) = weaken_imp_qf(&subst) {
-            let qf_script = render_custom(&qf_decls, &qf_axioms_clean, &qf_pres, &weak_form);
+            let mut axioms_with_mono = qf_axioms_clean.clone();
+            axioms_with_mono.extend(mul_monotone_lemmas(&divmod_pairs, &weak_form));
+            let qf_script = render_custom(&qf_decls, &axioms_with_mono, &qf_pres, &weak_form);
+            if proved_qf.contains(&qf_script) {
+                continue;
+            }
             if matches!(run_z3_raw(z3_path, &qf_script, budget.min(6_000)), Z3RawStatus::Unsat) {
+                proved_qf.insert(qf_script);
                 continue;
             }
         }
@@ -767,6 +782,61 @@ fn hyp_contains_all(sup: &str, sub: &str) -> bool {
     flatten_and(sup, &mut sup_parts);
     flatten_and(sub, &mut sub_parts);
     sub_parts.iter().all(|sp| sup_parts.contains(sp))
+}
+
+fn mul_monotone_lemmas(
+    divmod_pairs: &[(String, String, String, String)],
+    formula: &str,
+) -> Vec<String> {
+    if divmod_pairs.is_empty() || !formula.contains("(* ") {
+        return Vec::new();
+    }
+    let mut muls: Vec<(String, String)> = Vec::new();
+    fn walk_muls(s: &str, out: &mut Vec<(String, String)>) {
+        let Some(inner) = s.trim().strip_prefix('(').and_then(|x| x.strip_suffix(')')) else {
+            return;
+        };
+        let parts = split_top_sexps(inner);
+        if parts.len() == 3 && parts[0] == "*" {
+            out.push((parts[1].clone(), parts[2].clone()));
+        }
+        for p in parts.into_iter().skip(1) {
+            walk_muls(&p, out);
+        }
+    }
+    walk_muls(formula, &mut muls);
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (ae, be, qn, rn) in divmod_pairs {
+        let mut added_nonneg = false;
+        for (a, b) in &muls {
+            let other = if b == qn {
+                a
+            } else if a == qn {
+                b
+            } else {
+                continue;
+            };
+            if !added_nonneg {
+                // Pure Int tautology: 0 <= ae = be * qn + rn with be > 0 and rn < be implies qn >= 0.
+                let nn = format!(
+                    "(=> (and (>= {ae} 0) (> {be} 0) (= {ae} (+ (* {be} {qn}) {rn})) (>= {rn} 0) (< {rn} {be})) (>= {qn} 0))"
+                );
+                if seen.insert(nn.clone()) {
+                    out.push(nn);
+                }
+                added_nonneg = true;
+            }
+            // Pure Int tautology: 0 <= other <= be and qn >= 0 implies 0 <= other * qn <= be * qn.
+            let mono = format!(
+                "(=> (and (>= {other} 0) (<= {other} {be}) (>= {qn} 0)) (and (>= (* {other} {qn}) 0) (<= (* {other} {qn}) (* {be} {qn}))))"
+            );
+            if seen.insert(mono.clone()) {
+                out.push(mono);
+            }
+        }
+    }
+    out
 }
 
 fn weaken_imp_qf(formula: &str) -> Option<String> {

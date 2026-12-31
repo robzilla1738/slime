@@ -41,8 +41,7 @@ fn all_repository_targets_and_controls_finish_within_10_seconds() {
                         vacuous_precondition: false,
                         termination_proved: true
                     }
-                ) || (spec.id == "map.erase_index"
-                    && matches!(report.verdict, Verdict::Timeout { .. })),
+                ),
                 "expected non-vacuous total proof for `{}`, got {:?}",
                 spec.id,
                 report.verdict

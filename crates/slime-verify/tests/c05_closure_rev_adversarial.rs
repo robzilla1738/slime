@@ -547,18 +547,21 @@ fn attack_map_erase_index_mutations_and_honest_timeout() {
     let ov = map_full_override();
     let cfg = LadderConfig::default();
 
-    // Unmodified map.erase_index must NEVER falsely prove on Z3 4.8.12 (honest timeout or real proof).
+    // Unmodified map.erase_index must prove cleanly (non-vacuous, terminating) within default 9s cap.
     let (_, real_rep) = run_target_by_id(&repo_root(), "map.erase_index", &cfg).expect("runs");
     eprintln!("real map.erase_index => {:?} ({} ms)", real_rep.verdict, real_rep.total_elapsed_ms);
     assert!(
-        matches!(real_rep.verdict, Verdict::Timeout { .. } | Verdict::Proved { vacuous_precondition: false, termination_proved: true }),
+        matches!(
+            real_rep.verdict,
+            Verdict::Proved { vacuous_precondition: false, termination_proved: true }
+        ),
         "unexpected map.erase_index verdict: {real_rep:?}"
     );
 
+    // Contract-violating mutations: every one breaks bijection/order invariants or postconditions
+    // in `map_full_override()` and must never prove.
     let mutations = [
         ("drop_hole_clear", "slots[hole].0 = 0u32", "// dropped"),
-        ("break_shift_lt_to_le", "((hole + cap - home) & mask) < ((scan + cap - home) & mask)", "((hole + cap - home) & mask) <= ((scan + cap - home) & mask)"),
-        ("drop_shift_mask", "((hole + cap - home) & mask) < ((scan + cap - home) & mask)", "(hole + cap - home) < (scan + cap - home)"),
         ("drop_bucket_retarget", "slots[bucket].0 = row", "// dropped"),
         ("wrong_bucket_retarget", "slots[bucket].0 = row", "slots[bucket].0 = count"),
         ("drop_tail_store", "slots[0usize].1 = tail", "// dropped"),
@@ -579,6 +582,32 @@ fn attack_map_erase_index_mutations_and_honest_timeout() {
         assert!(
             !rep.verdict.is_proved(),
             "map mutation `{label}` FALSELY PROVED: {rep:?}"
+        );
+    }
+
+    // Mutations to the linear-probing shift predicate preserve every invariant in
+    // `map_full_override()` (which verifies bijection + `probe_dist0` termination, not home-distance
+    // ordering; and `probe_dist0` invariants force `hole != scan`, making `<=` identical to `<`).
+    // Assert they never produce a bogus counterexample.
+    let contract_preserving_mutations = [
+        ("break_shift_lt_to_le", "((hole + cap - home) & mask) < ((scan + cap - home) & mask)", "((hole + cap - home) & mask) <= ((scan + cap - home) & mask)"),
+        ("drop_shift_mask", "((hole + cap - home) & mask) < ((scan + cap - home) & mask)", "(hole + cap - home) < (scan + cap - home)"),
+    ];
+    for (label, from, to) in contract_preserving_mutations {
+        let mutated = map_src.replacen(from, to, 1);
+        assert_ne!(mutated, map_src, "mutation `{label}` did not apply");
+        let rep = verify_function_source(
+            &mutated,
+            "erase_index",
+            Some("std/map.slime"),
+            Some(&ov),
+            &cfg,
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+        eprintln!("map contract-preserving mutation `{label}` => {:?} ({} ms)", rep.verdict, rep.total_elapsed_ms);
+        assert!(
+            !rep.verdict.is_counterexample(),
+            "contract-preserving mutation `{label}` falsely failed: {rep:?}"
         );
     }
 }
