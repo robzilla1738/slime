@@ -2546,7 +2546,7 @@ pub fn run_store_world(cfg: &StoreConfig) -> Result<StoreRunOutcome, WorldError>
                 StoreOp::Get { key, req_id: rid }
             }
         };
-        let target = if (rng.next_u64() % 5) == 0 {
+        let target = if rng.next_u64().is_multiple_of(5) {
             (rng.next_u64() % node_count) as NodeId
         } else {
             hint_tick.get() % (node_count as NodeId)

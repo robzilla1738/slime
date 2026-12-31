@@ -412,10 +412,8 @@ fn scan_declassifications_in_source(label: &str, src: &str, out: &mut Vec<String
                         in_str = false;
                     }
                 }
-                '}' => {
-                    if chars.peek() == Some(&'}') {
-                        chars.next();
-                    }
+                '}' if chars.peek() == Some(&'}') => {
+                    chars.next();
                 }
                 _ => {}
             }
