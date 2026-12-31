@@ -678,16 +678,6 @@
     "crates/slime-mir/tests",
     "tools/check_jit_asan.sh"
    ]
-  },
-  "Z04": {
-   "agent": "helium-z03",
-   "branch": "v0.1.0/work/Z04-prove-the-compiler-built-itself-honestly",
-   "commit": "8de0e9f88dc36f10e785beefa92fdb89517da166",
-   "evidence": "docs/v0.1.0/evidence/orders/Z04/README.md",
-   "returned": "Two fail-closed bugs in tools/bootstrap/ddc_verify.py caught by blind test: (1) verify_ddc (:165-172) and run_trojan_test (:296-303) only check work_rel.is_absolute() instead of verifying resolved path is strictly inside ROOT.resolve(), so --work ../probe creates/rmtree()s outside ROOT (and --work . would rmtree(ROOT)); (2) run_trojan_test (:290-294) omits the missing/duplicate --cc check present in verify_ddc (:161-163), so trojan-test --cc <valid> --cc /nonexistent/clang exits 0.",
-   "since": "2026-12-31T20:47:40Z",
-   "submitted": "2026-12-31T20:54:43Z",
-   "until": "2027-01-01T09:08:08Z"
   }
  },
  "held": {},
@@ -1315,6 +1305,15 @@
     "crates/slime-pkg/src",
     "docs/v0.1.0/evidence/orders/Y10"
    ]
+  },
+  "Z04": {
+   "agent": "helium-z03",
+   "branch": "v0.1.0/work/Z04-prove-the-compiler-built-itself-honestly",
+   "commit": "bb71648dec20d70bb66bd5107c4b4d21b68d7ca5",
+   "evidence": "docs/v0.1.0/evidence/orders/Z04/README.md",
+   "returned": "Two fail-closed bugs in tools/bootstrap/ddc_verify.py caught by blind test: (1) verify_ddc (:165-172) and run_trojan_test (:296-303) only check work_rel.is_absolute() instead of verifying resolved path is strictly inside ROOT.resolve(), so --work ../probe creates/rmtree()s outside ROOT (and --work . would rmtree(ROOT)); (2) run_trojan_test (:290-294) omits the missing/duplicate --cc check present in verify_ddc (:161-163), so trojan-test --cc <valid> --cc /nonexistent/clang exits 0.",
+   "since": "2026-12-31T20:47:40Z",
+   "submitted": "2026-12-31T21:11:00Z"
   }
  }
 }
