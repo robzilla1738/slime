@@ -793,6 +793,16 @@
    "reviewer": "helium-birch",
    "second": "helium-aspen"
   },
+  "F04": {
+   "at": "2026-12-31T22:10:22Z",
+   "author": "helium-y03",
+   "commit": "3c68820dceba56443eb91c5ed0b56e2bfa56602f",
+   "evidence": "docs/v0.1.0/evidence/orders/F04/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: raw/device_replay_sample.json is an honest cpu_oracle SLMDEVR1 sample (isRealGpu=false; real Metal 4 lives in F03); demo.html runs standalone offline JS without a live Metal/WebGPU queue; verified on macOS arm64 only (no Linux/Windows run yet). Also open: hardware: a second machine with a real GPU",
+   "reviewer": "helium-birch",
+   "second": "helium-aspen"
+  },
   "G01": {
    "at": "2026-12-30T11:55:09Z",
    "author": "g01-builder",
@@ -1385,20 +1395,6 @@
   }
  },
  "review": {
-  "F04": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/F04-make-the-demonstration-independently-rep",
-   "commit": "25643a781b442bb6102e72f9e3f6a456c1684d11",
-   "evidence": "docs/v0.1.0/evidence/orders/F04/README.md",
-   "returned": "PR #550 (5120d880): Blind test review_birch_f04_adversarial.mjs (4/5 passed, 1 failed) caught symlink escape in generated verify.mjs (tools/demo/build_f04_kit.mjs:464-483): listKitFiles() and manifest verification use statSync/readFileSync which follow symlinks instead of rejecting symlinks via lstatSync().isSymbolicLink(). Replacing WALKTHROUGH.md with a symlink pointing outside the kit to identical content passes verify.mjs silently.",
-   "since": "2026-12-31T22:01:14Z",
-   "submitted": "2026-12-31T22:08:22Z",
-   "writes": [
-    "bench/v010/f04",
-    "docs/v0.1.0/evidence/orders/F04",
-    "tools/demo"
-   ]
-  },
   "Q05": {
    "agent": "helium-k02",
    "branch": "v0.1.0/work/Q05-teach-from-working-applications",
