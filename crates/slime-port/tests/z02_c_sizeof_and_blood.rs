@@ -157,19 +157,47 @@ pub fn pick(x: i32) -> i32 {
         _ => 0,
     }
 }
+
+pub fn pick_opt(v: Option<Vec<i32>>, w: Option<i32>) -> i32 {
+    let a = if let Some(xs) = v {
+        xs.len() as i32
+    } else if let Some(y) = w {
+        y
+    } else {
+        0
+    };
+    let b = if false {
+        1
+    } else if let Some(z) = w {
+        z
+    } else {
+        0
+    };
+    let _c = make<Vec<i32>>();
+    a + b
+}
 "#;
     let m = port_source(SourceLang::Blood, src, "v027.blood", false).expect("parse blood v027");
     assert!(m.slime_source.contains("struct Matrix<T>"));
     assert!(m.slime_source.contains("fn count"));
     assert!(m.slime_source.contains("fn pick"));
+    assert!(m.slime_source.contains("fn pick_opt"));
     assert!(
         m.diagnostics.iter().any(|d| d.code == "M_BLOOD_UNSUPPORTED"),
         "trait/effect must remain flagged honestly: {:?}",
         m.diagnostics
     );
 
-    // Negative control: malformed syntax must still fail closed.
+    // Negative controls: malformed syntax and malformed `if let` must still fail closed.
     let err = port_source(SourceLang::Blood, "pub(crate) fn bad( { }", "bad.blood", false)
         .expect_err("malformed Blood must still be rejected");
     assert!(err.to_string().contains("blood"));
+    let err2 = port_source(
+        SourceLang::Blood,
+        "pub fn bad_if_let() -> i32 { let a = if let Some(x) = v { x } else 0; a }",
+        "bad_if_let.blood",
+        false,
+    )
+    .expect_err("malformed else after if let must fail closed");
+    assert!(err2.to_string().contains("blood"));
 }

@@ -870,30 +870,8 @@ impl<'a> Parser<'a> {
                 line,
             });
         }
-        if self.check_kw("if")
-            && self
-                .peek(1)
-                .is_some_and(|t| matches!(&t.kind, TokKind::Ident(s) if s == "let"))
-        {
-            self.pos += 2;
-            let _pat = self.parse_pattern()?;
-            self.expect_sym("=")?;
-            let scrut = self.parse_expr(false)?;
-            let body = self.parse_block()?;
-            if self.eat_kw("else") {
-                if self.check_sym("{") {
-                    let _ = self.parse_block()?;
-                } else {
-                    let _ = self.parse_stmt()?;
-                }
-            }
-            return Ok(Stmt::Expr(
-                Expr::SpecialBlock {
-                    kind: "if_let".to_owned(),
-                    body: [vec![Stmt::Expr(scrut)], body].concat(),
-                    line,
-                },
-            ));
+        if self.is_if_let() {
+            return Ok(Stmt::Expr(self.parse_if_let_expr(line, false)?));
         }
         if self.eat_kw("while") {
             let cond = if self.eat_kw("let") {
@@ -1202,6 +1180,18 @@ impl<'a> Parser<'a> {
                         );
                     }
                 }
+                TokKind::Sym(">>") => {
+                    if depth < 2 {
+                        return false;
+                    }
+                    depth -= 2;
+                    if depth == 0 {
+                        return matches!(
+                            self.toks.get(i + 1).map(|t| &t.kind),
+                            Some(TokKind::Sym("("))
+                        );
+                    }
+                }
                 TokKind::Sym(";") | TokKind::Sym("{") | TokKind::Sym("}") | TokKind::Eof => {
                     return false;
                 }
@@ -1241,8 +1231,41 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
+    fn is_if_let(&self) -> bool {
+        self.check_kw("if")
+            && self
+                .peek(1)
+                .is_some_and(|t| matches!(&t.kind, TokKind::Ident(s) if s == "let"))
+    }
+
+    fn parse_if_let_expr(&mut self, line: usize, allow_struct: bool) -> Result<Expr, ParseErr> {
+        self.pos += 2;
+        let _pat = self.parse_pattern()?;
+        self.expect_sym("=")?;
+        let scrut = self.parse_expr(false)?;
+        let mut body = vec![Stmt::Expr(scrut)];
+        body.extend(self.parse_block()?);
+        if self.eat_kw("else") {
+            if self.check_sym("{") {
+                let _ = self.parse_block()?;
+            } else if self.check_kw("if") {
+                let _ = self.parse_primary(allow_struct)?;
+            } else {
+                return Err((self.line(), "expected `{` or `if` after `else`".to_owned()));
+            }
+        }
+        Ok(Expr::SpecialBlock {
+            kind: "if_let".to_owned(),
+            body,
+            line,
+        })
+    }
+
     fn parse_primary(&mut self, allow_struct: bool) -> Result<Expr, (usize, String)> {
         let line = self.line();
+        if self.is_if_let() {
+            return self.parse_if_let_expr(line, allow_struct);
+        }
         if self.eat_kw("if") {
             let cond = self.parse_expr(false)?;
             let then_body = self.parse_block()?;
