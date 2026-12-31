@@ -505,3 +505,119 @@ Follow-on PR-3 stacked on approved PR #200 R2 (`dd691ea1`, hold merge per `#1655
 - **Per-crate substantive gains:** `indexmap` `0 -> 110` real (`126` ext), `hashbrown` `0 -> 62` real (`75` ext), `num-traits` `0 -> 21` real (`1,081` ext), `ahash` `4 -> 12` real (`28` ext), `bytemuck` `0 -> 8` real (`19` ext), `itertools` `0 -> 2` real (`8` ext), `zerocopy` `trait_shims: 7 -> 11` (`4` safe `IntoBytes::as_bytes`, `15` ext).
 - **Verified (`i19m71fy40om631vy39so`, `ip7m706036snqlumfmkrg` auto-killed):** `cargo clippy --locked -p slime-interop -p slime-cli --all-targets -- -D warnings` **0w/0e**, `p05_closure3_review_adversarial` **6/6**, `p05_reexports` **7/7**, `p05_substantive_45` **2/2**, `p05_service_bridge_e2e` **3/3**.
 - **Remaining open items (external / CI / scorecard only):** nightly `rustdoc` CI lane (`PR #189`), quiet-host `ci_perf_guard.py`, cross-OS matrix (`Windows MSVC`, `Linux ARM64`, macOS `reqwest` default features), external non-workspace `-p <dep>` feature forwarding (Cargo CLI limit) / external default-type bound proofs (`Weird<K, V, S = NotBuildHasher>`), and scorecard campaigns (`A01`–`A03`, `A15`, `A16`, `A19`, `A21`, `A24`–`A26`, `A42`).
+
+## Nightly Rust bridge verification on 31 December 2026
+
+The nightly CI lane passed on all three candidates. The Linux jobs used
+Ubuntu 24.04 on x86-64, Rust 1.101.0, rustdoc 1.103.0-nightly
+(`528ecff3e`, 30 December) and Clang 23.1.8. Each checked its exact
+commit before exercising the Rust bridge and its sanitizer harnesses.
+
+| Candidate | Commit | GitHub Actions job | Interop tests |
+| --- | --- | --- | --- |
+| 7 | `505e61a0` | [164047921275](https://github.com/robzilla1738/slime/actions/runs/52983421106/job/164047921275) | 73 passed across 12 suites |
+| 9 | `1e5fb730` | [164072578856](https://github.com/robzilla1738/slime/actions/runs/52990782436/job/164072578856) | 73 passed across 12 suites |
+| 10 | `64e8f34b` | [164087968631](https://github.com/robzilla1738/slime/actions/runs/52995336146/job/164087968631) | 73 passed across 12 suites |
+
+The hosted jobs exercised Serde 1.0.230, reporting 12 wrapped items and
+15 exported C functions. Every job ran the nightly rustdoc and locked
+Serde cases. The same test also probes Clap 4.6.7 and Futures 0.3.34
+when their sources are available. Both were absent from the hosted Cargo
+cache. The hosted results cover only the Serde case in this
+three-crate probe.
+
+The hosted test commands below require stable and nightly rustup toolchains
+and LLVM 23 with the sanitizer runtime. Run them from the chosen checkout
+with the LLVM tools first on the executable search path.
+
+```bash
+set -euo pipefail
+export CC=clang CXX=clang++ ASAN_OPTIONS=detect_leaks=1:halt_on_error=1
+rustc +nightly --version
+rustdoc +nightly --version
+test -n "$(rustup which --toolchain nightly rustdoc)"
+cargo fetch --locked
+cargo build --locked -p slime-cli
+log="${RUNNER_TEMP:-/tmp}/p05-rustdoc.log"
+cargo test --locked -p slime-interop \
+  --test p05_closure2_traits_async \
+  --test p05_closure2_review_adversarial \
+  --test p05_closure3_hit45 \
+  --test p05_closure3_review_adversarial \
+  --test p05_reexports \
+  --test p05_reexport_review_adversarial \
+  --test p05_review_rust_emit_adversarial \
+  --test p05_rust_bridge \
+  --test p05_substantive_45 \
+  --test p05_pr195_review_features \
+  --test p05_pr200_review_mono_ext \
+  --test p05_pr206_review_dep_features \
+  -- --nocapture 2>&1 | tee "$log"
+if grep -qiE "skip:[[:space:]]*nightly rustdoc|SKIP:[[:space:]]*(serde@|none of serde/clap/futures)" "$log"; then
+  exit 1
+fi
+```
+
+### Offline macOS check
+
+At `0650ce9a` the Apple silicon host had all three facade crates cached,
+Rust 1.100.1, rustdoc 1.102.0-nightly (`781473635`, 17 December) and
+Clang 23.1.8. The local command includes CLI end-to-end tests and all
+interop suites with a P05 prefix. The default Apple symbolizer stalled
+on a leak report, so both results below use LLVM's symbolizer with leak
+detection enabled.
+
+Run the commands once at `0650ce9a`, then again in a separate checkout
+with [the worker repair](https://github.com/robzilla1738/slime/pull/406)
+merged. These commands create the second source tree.
+
+```sh
+git worktree add --detach ../p05-repaired 0650ce9a
+cd ../p05-repaired
+git merge --no-ff --no-commit 07d11598
+git write-tree
+```
+
+Use each checkout as the working directory for this offline proof.
+
+```bash
+export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
+export RUSTUP_AUTO_INSTALL=0 CARGO_NET_OFFLINE=true
+export ASAN_SYMBOLIZER_PATH="$(command -v llvm-symbolizer)"
+export UBSAN_SYMBOLIZER_PATH="$ASAN_SYMBOLIZER_PATH"
+export LSAN_SYMBOLIZER_PATH="$ASAN_SYMBOLIZER_PATH"
+export TSAN_OPTIONS="external_symbolizer_path=$ASAN_SYMBOLIZER_PATH"
+cargo +nightly --version
+rustdoc +nightly --version
+cargo build --locked --offline -p slime-cli
+cargo test --locked --offline --no-fail-fast -p slime-cli -p slime-interop \
+  --test "p05_*" -- --nocapture --test-threads=1
+```
+
+At `0650ce9a`, 84 tests passed and three failed across 16 suites.
+LeakSanitizer reported 512 bytes in each four-worker case and 128 bytes
+in the one-worker case. The affected suites were
+`p05_closure2_review_adversarial` and `p05_closure2_traits_async`.
+The generated bridge discarded every worker's join handle. The repair
+closes the queue and joins idle workers at Unix process exit without
+waiting for arbitrary host callbacks.
+
+The repaired tree `685033dcf346b5c2b8663453c3511cb568ed0f97`
+passed all 88 tests across 17 suites with no nightly or facade skips.
+The additional test exercises thread-local cleanup, a parked host
+callback and a callback that exits the process. All three hosted
+results above predate this repair.
+
+Both local runs exercised all three cached crates. The reports count
+wrapped items separately from exported C functions.
+
+| Crate | Wrapped items | Exported C functions |
+| --- | ---: | ---: |
+| Serde 1.0.230 | 12 | 15 |
+| Clap 4.6.7 | 329 | 327 |
+| Futures 0.3.34 | 76 | 77 |
+
+These checks address the nightly lane and the specific Rust bridge cases
+listed here. They do not rerun the top-50 audit, establish performance
+on a quiet host or complete the outstanding cross-platform matrix.
