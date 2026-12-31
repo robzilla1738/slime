@@ -357,9 +357,13 @@ impl FnEmitter<'_> {
         );
         let ty = match self.sroa_enum_rets.get(&self.f.id) {
             Some(&(_, words)) => sroa_enum_ret_ty(words).to_owned(),
-            None => llvm_type(self.m, &self.f.ret_ty),
+            None => {
+                let raw = llvm_type(self.m, &self.f.ret_ty);
+                let ret_abi = abi::return_abi(self.m, &self.f.ret_ty, self.opts);
+                abi::return_header(&ret_abi, &raw).to_owned()
+            }
         };
-        if ty == "{}" {
+        if ty == "void" {
             let _ = writeln!(self.out, "  ret void");
         } else {
             let _ = writeln!(self.out, "  ret {ty} zeroinitializer");

@@ -1283,3 +1283,106 @@ fn win64_sret_and_indirect_relax_proved_memory_effects() {
         "SysV byval read_big_x must not carry memory(none): {rbx_body}"
     );
 }
+
+#[test]
+fn win64_worker_failure_respects_sret_and_coerced_return_abi() {
+    let mut m = Module::new("win64_worker_abi");
+    let add_trapping_fn = |m: &mut Module, name: &str, ret_ty: Type| {
+        let mut f = Function::new(name, ret_ty.clone(), sp());
+        f.is_pub = true;
+        let cond = f.add_param("cond", Type::Bool, false, sp());
+        let val = f.add_param("val", ret_ty, false, sp());
+        let entry = f.add_block();
+        let ok = f.add_block();
+        let fail = f.add_block();
+        f.entry_block = entry;
+        f.block_mut(entry).set_term(Terminator::Branch {
+            cond: Operand::Copy(Place::local(cond)),
+            then_block: fail,
+            else_block: ok,
+            span: sp(),
+        });
+        f.block_mut(ok).set_term(Terminator::Return {
+            value: Operand::Copy(Place::local(val)),
+            span: sp(),
+        });
+        f.block_mut(fail).set_term(Terminator::Trap {
+            code: slime_mir::TrapCode::Panic,
+            span: sp(),
+        });
+        m.add_function(f)
+    };
+    let sret_id = add_trapping_fn(&mut m, "sret_helper", Type::Vec3);
+    let coerced_id = add_trapping_fn(&mut m, "coerced_helper", Type::Vec2);
+
+    let mut worker = Function::new("task_entry", Type::I32, sp());
+    let _ctx = worker.add_param("ctx", Type::U64, false, sp());
+    let wcond = worker.add_local("cond", Type::Bool, false, sp());
+    let wv3 = worker.add_local("v3", Type::Vec3, false, sp());
+    let wv2 = worker.add_local("v2", Type::Vec2, false, sp());
+    let wr3 = worker.add_local("r3", Type::Vec3, false, sp());
+    let wr2 = worker.add_local("r2", Type::Vec2, false, sp());
+    let wb0 = worker.add_block();
+    let wb1 = worker.add_block();
+    let wb2 = worker.add_block();
+    worker.entry_block = wb0;
+    worker.block_mut(wb0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(sret_id),
+        args: vec![Operand::Copy(Place::local(wcond)), Operand::Copy(Place::local(wv3))],
+        dst: Some(Place::local(wr3)),
+        next: wb1,
+        span: sp(),
+    });
+    worker.block_mut(wb1).set_term(Terminator::Call {
+        callee: Operand::FuncRef(coerced_id),
+        args: vec![Operand::Copy(Place::local(wcond)), Operand::Copy(Place::local(wv2))],
+        dst: Some(Place::local(wr2)),
+        next: wb2,
+        span: sp(),
+    });
+    worker.block_mut(wb2).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(0)),
+        span: sp(),
+    });
+    let worker_id = m.add_function(worker);
+
+    let mut spawn = Function::new("spawn_worker", Type::U64, sp());
+    spawn.is_pub = true;
+    spawn.add_param("scope", Type::U64, false, sp());
+    spawn.add_param("ctx", Type::U64, false, sp());
+    spawn.intrinsic = Some(MirIntrinsic::TaskSpawn {
+        task_fn: worker_id,
+        on_cancel: None,
+        discard: None,
+    });
+    let sb = spawn.add_block();
+    spawn.entry_block = sb;
+    spawn.block_mut(sb).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::U64(0)),
+        span: sp(),
+    });
+    m.add_function(spawn);
+
+    let win_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O0,
+        native_triple: "x86_64-pc-windows-msvc".to_owned(),
+        tree_shake: false,
+        ..CodegenOptions::default()
+    };
+    let win_ir = emit_module(&m, &win_opts).expect("emit win64 worker abi").llvm_ir;
+    opt_verify(&win_ir, "win64 worker failure abi");
+
+    let sret_worker = format!("__slime.worker.{sret_id}");
+    let sret_def = def_line(&win_ir, &sret_worker);
+    assert!(sret_def.starts_with("define internal void @"), "expected void sret worker: {sret_def}");
+    let sret_body = win_ir.split(sret_def).nth(1).and_then(|s| s.split("\n}").next()).expect("sret body");
+    assert!(sret_body.contains("  ret void"), "sret worker must return void:\n{sret_body}");
+    assert!(!sret_body.contains("zeroinitializer"), "sret worker must not emit aggregate ret:\n{sret_body}");
+
+    let coerced_worker = format!("__slime.worker.{coerced_id}");
+    let coerced_def = def_line(&win_ir, &coerced_worker);
+    assert!(coerced_def.starts_with("define internal i64 @"), "expected i64 coerced worker: {coerced_def}");
+    let coerced_body = win_ir.split(coerced_def).nth(1).and_then(|s| s.split("\n}").next()).expect("coerced body");
+    assert!(coerced_body.contains("  ret i64 zeroinitializer"), "coerced worker must return i64 zeroinitializer:\n{coerced_body}");
+}
