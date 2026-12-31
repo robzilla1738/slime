@@ -359,6 +359,10 @@ pub(crate) struct FnEmitter<'a> {
     lbl: u32,
     /// Tracks locals that came from `Alloc` so `Drop` frees them (vs non-owning borrows).
     alloc_locals: Vec<bool>,
+    /// Entry-block `i64` byte-size slots for `Alloc` locals in modules containing `Secret<T>`.
+    alloc_bytes: Vec<Option<String>>,
+    /// Byte count produced by the most recent `Rvalue::Alloc` when `m.contains_secrets` is true.
+    last_alloc_bytes: Option<String>,
     view_shapes: Vec<Option<NarrowShape>>,
     direct_writes: Vec<view::Writeback>,
     borrow_writes: Vec<view::Writeback>,
