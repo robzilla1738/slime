@@ -701,7 +701,9 @@ fn v04_triple_brace_rewrites_to_raw_and_escaped_double_brace_refuses_atomically(
     let idem_out = String::from_utf8_lossy(&idem.stdout);
     assert!(idem_out.contains("\"changed\":false") && idem_out.contains("\"edition_edits\":0"), "{idem_out}");
 
-    // Escape + double-brace string in a 0.4 package must refuse atomically without mutating sibling files.
+    // Escape + double-brace string in a 0.4 package refuses atomically on single-file
+    // invocation (no manifest bump), while package migration doubles non-escape braces,
+    // bumps slime.toml, preserves exact output, and stays idempotent.
     fs::write(
         root.join("esc_pkg/slime.toml"),
         "[package]\nname = \"esc_pkg\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[lib]\npath = \"src/lib.slime\"\n",
@@ -712,15 +714,37 @@ fn v04_triple_brace_rewrites_to_raw_and_escaped_double_brace_refuses_atomically(
     fs::write(root.join("esc_pkg/src/lib.slime"), "pub mod a\npub mod b\n").expect("write esc lib");
     fs::write(root.join("esc_pkg/src/a.slime"), a_orig).expect("write a");
     fs::write(root.join("esc_pkg/src/b.slime"), b_orig).expect("write b");
-    let refused = Command::new(slime_bin())
-        .args(["fix", root.join("esc_pkg").to_str().expect("esc utf8"), "--edition", "0.5"])
+    let single_refused = Command::new(slime_bin())
+        .args(["fix", root.join("esc_pkg/src/b.slime").to_str().expect("b utf8"), "--edition", "0.5"])
         .output()
-        .expect("refuse esc_pkg");
-    assert!(!refused.status.success(), "expected refusal for escaped double-brace string");
-    let err = String::from_utf8_lossy(&refused.stderr);
+        .expect("refuse single esc file");
+    assert!(!single_refused.status.success(), "expected refusal for single-file escaped double-brace string");
+    let err = String::from_utf8_lossy(&single_refused.stderr);
     assert!(err.contains("ambiguous edition upgrade"), "unexpected stderr: {err}");
     assert_eq!(fs::read_to_string(root.join("esc_pkg/src/a.slime")).expect("read a"), a_orig);
     assert_eq!(fs::read_to_string(root.join("esc_pkg/src/b.slime")).expect("read b"), b_orig);
+
+    let pkg_migrated = Command::new(slime_bin())
+        .args(["fix", root.join("esc_pkg").to_str().expect("esc utf8"), "--edition", "0.5"])
+        .output()
+        .expect("migrate esc_pkg");
+    assert!(pkg_migrated.status.success(), "stderr: {}", String::from_utf8_lossy(&pkg_migrated.stderr));
+    assert_eq!(
+        fs::read_to_string(root.join("esc_pkg/src/a.slime")).expect("read a after"),
+        "pub fn a() -> str { \"hi {{x}}\" }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("esc_pkg/src/b.slime")).expect("read b after"),
+        "pub fn b() -> str { \"line\\n{{{{two}}}}\" }\n"
+    );
+    assert!(fs::read_to_string(root.join("esc_pkg/slime.toml")).expect("read m").contains("edition = \"0.5\""));
+    let esc_idem = Command::new(slime_bin())
+        .args(["fix", root.join("esc_pkg").to_str().expect("esc utf8"), "--edition", "0.5", "--json"])
+        .output()
+        .expect("idem esc_pkg");
+    assert!(esc_idem.status.success());
+    let esc_idem_out = String::from_utf8_lossy(&esc_idem.stdout);
+    assert!(!esc_idem_out.contains("\"changed\":true") && !esc_idem_out.contains("\"edition_edits\":1"), "{esc_idem_out}");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -770,6 +794,308 @@ fn v05_to_v04_pkg_downgrade_is_atomic_and_ignores_unicode_escape() {
     assert!(
         !stderr.contains("string interpolation"),
         "unicode escape `\\u{{7b}}` falsely reported as interpolation:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn edition_05_package_fix_bumps_manifest_preserves_comments_and_covers_tests_dir() {
+    let root = temp_dir("bump_and_tests");
+    for (name, manifest_in, expected_marker) in [
+        (
+            "commented",
+            "# top comment\r\n[package]\r\nname = \"c04\"\r\nversion = \"0.1.0\"\r\nedition = \"0.4\" # keep me\r\n\r\n[[bin]]\r\nname = \"c04\"\r\npath = \"src/main.slime\"\r\n",
+            "edition = \"0.5\" # keep me\r\n",
+        ),
+        (
+            "legacy26",
+            "[package]\nname = \"l26\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[[bin]]\nname = \"l26\"\npath = \"src/main.slime\"\n",
+            "edition = \"0.5\"\n",
+        ),
+        (
+            "omitted",
+            "[package]\nname = \"om04\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"om04\"\npath = \"src/main.slime\"\n",
+            "edition = \"0.5\"\n",
+        ),
+    ] {
+        let pkg = root.join(name);
+        fs::create_dir_all(pkg.join("src")).expect("mkdir src");
+        fs::create_dir_all(pkg.join("tests/nested_fixture/src")).expect("mkdir nested");
+        fs::write(pkg.join("slime.toml"), manifest_in).expect("write manifest");
+        fs::write(
+            pkg.join("src/main.slime"),
+            "pub fn main() -> i32 {\n    let s = \"{lit}\"\n    assert s == \"{lit}\"\n    0\n}\n",
+        )
+        .expect("write main");
+        fs::write(
+            pkg.join("tests/check_extra.slime"),
+            "test \"brace\" {\n    let t = \"{t}\"\n    assert t == \"{t}\"\n}\n",
+        )
+        .expect("write standalone test");
+        let nested_manifest = "[package]\nname = \"nested_fixture\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[lib]\npath = \"src/lib.slime\"\n";
+        let nested_lib = "pub fn keep04() -> str { \"{stay}\" }\n";
+        fs::write(pkg.join("tests/nested_fixture/slime.toml"), nested_manifest).expect("write nested manifest");
+        fs::write(pkg.join("tests/nested_fixture/src/lib.slime"), nested_lib).expect("write nested lib");
+
+        // --plan must preview manifest bump without writing disk.
+        let plan = Command::new(slime_bin())
+            .args(["fix", pkg.to_str().expect("pkg utf8"), "--plan", "--edition", "0.5", "--json"])
+            .output()
+            .expect("plan fix");
+        assert!(plan.status.success(), "{name} plan stderr: {}", String::from_utf8_lossy(&plan.stderr));
+        let plan_json = String::from_utf8_lossy(&plan.stdout);
+        assert!(plan_json.contains("slime.toml"), "{name} plan omitted slime.toml:\n{plan_json}");
+        assert_eq!(fs::read_to_string(pkg.join("slime.toml")).expect("read m"), manifest_in);
+
+        // Apply must bump slime.toml, migrate src/ and tests/*.slime, and skip nested fixture package.
+        let apply = Command::new(slime_bin())
+            .args(["fix", pkg.to_str().expect("pkg utf8"), "--edition", "0.5"])
+            .output()
+            .expect("apply fix");
+        assert!(
+            apply.status.success(),
+            "{name} apply failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&apply.stdout),
+            String::from_utf8_lossy(&apply.stderr)
+        );
+        let m_after = fs::read_to_string(pkg.join("slime.toml")).expect("read manifest after");
+        assert!(m_after.contains(expected_marker), "{name} manifest:\n{m_after:?}");
+        if name == "commented" {
+            assert!(m_after.starts_with("# top comment\r\n"), "lost comment/CRLF:\n{m_after:?}");
+        }
+        assert!(
+            fs::read_to_string(pkg.join("src/main.slime")).expect("read main").contains("\"{{lit}}\""),
+            "{name} main not migrated"
+        );
+        assert!(
+            fs::read_to_string(pkg.join("tests/check_extra.slime")).expect("read test").contains("\"{{t}}\""),
+            "{name} tests/*.slime not migrated"
+        );
+        assert_eq!(
+            fs::read_to_string(pkg.join("tests/nested_fixture/slime.toml")).expect("read nested m"),
+            nested_manifest,
+            "nested fixture package manifest must not be touched"
+        );
+        assert_eq!(
+            fs::read_to_string(pkg.join("tests/nested_fixture/src/lib.slime")).expect("read nested lib"),
+            nested_lib,
+            "nested fixture package source must not be touched"
+        );
+
+        let check = Command::new(slime_bin())
+            .args(["check", pkg.to_str().expect("pkg utf8")])
+            .output()
+            .expect("check migrated");
+        assert!(check.status.success(), "{name} check: {}", String::from_utf8_lossy(&check.stderr));
+
+        // Second run must be strictly idempotent.
+        let rerun = Command::new(slime_bin())
+            .args(["fix", pkg.to_str().expect("pkg utf8"), "--edition", "0.5", "--json"])
+            .output()
+            .expect("rerun fix");
+        assert!(rerun.status.success());
+        let rerun_json = String::from_utf8_lossy(&rerun.stdout);
+        assert!(
+            !rerun_json.contains("\"changed\":true") && !rerun_json.contains("\"edition_edits\":1"),
+            "{name} non-idempotent:\n{rerun_json}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn edition_05_rewrites_inline_mod_and_when_pub_fn_console_uses() {
+    let root = temp_dir("mod_when_console");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    fs::write(
+        root.join("slime.toml"),
+        "[package]\nname = \"mw_console\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .expect("write manifest");
+    fs::write(
+        root.join("src/lib.slime"),
+        concat!(
+            "mod inner {\n",
+            "    pub fn say_inner() {\n",
+            "        println(\"inner\")\n",
+            "    }\n",
+            "}\n",
+            "@when(target.os == \"linux\")\n",
+            "pub fn say_linux() {\n",
+            "    println(\"linux\")\n",
+            "}\n",
+            "@when(target.os == \"windows\")\n",
+            "mod win_mod {\n",
+            "    pub fn say_win() {\n",
+            "        println(\"win\")\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write lib");
+
+    let fix = Command::new(slime_bin())
+        .args(["fix", root.to_str().expect("root utf8"), "--edition", "0.5"])
+        .output()
+        .expect("fix mw_console");
+    assert!(
+        fix.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fix.stdout),
+        String::from_utf8_lossy(&fix.stderr)
+    );
+    let after = fs::read_to_string(root.join("src/lib.slime")).expect("read after");
+    assert!(after.contains("pub fn say_inner() uses { Console }"), "got:\n{after}");
+    assert!(after.contains("pub fn say_linux() uses { Console }"), "got:\n{after}");
+    assert!(after.contains("pub fn say_win() uses { Console }"), "got:\n{after}");
+    assert!(fs::read_to_string(root.join("slime.toml")).expect("read m").contains("edition = \"0.5\""));
+
+    let check = Command::new(slime_bin())
+        .args(["check", root.to_str().expect("root utf8")])
+        .output()
+        .expect("check mw_console");
+    assert!(check.status.success(), "stderr: {}", String::from_utf8_lossy(&check.stderr));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn edition_05_pkg_with_sibling_error_refuses_partial_brace_writes() {
+    let root = temp_dir("atomic_sibling_err");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    let manifest_in = "[package]\nname = \"sib_err\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[lib]\npath = \"src/lib.slime\"\n";
+    let good_in = "pub fn msg() -> str { \"line\\n{{hi}}\" }\n";
+    fs::write(root.join("slime.toml"), manifest_in).expect("write manifest");
+    fs::write(root.join("src/lib.slime"), "pub mod good\npub mod broken\n").expect("write lib");
+    fs::write(root.join("src/good.slime"), good_in).expect("write good");
+    fs::write(root.join("src/broken.slime"), "pub fn oops( { }\n").expect("write broken");
+
+    let run1 = Command::new(slime_bin())
+        .args(["fix", root.to_str().expect("utf8"), "--edition", "0.5"])
+        .output()
+        .expect("run1");
+    assert!(!run1.status.success(), "expected refusal on sibling error");
+    assert_eq!(fs::read_to_string(root.join("src/good.slime")).expect("read good"), good_in);
+    assert_eq!(fs::read_to_string(root.join("slime.toml")).expect("read m"), manifest_in);
+
+    // Fix the sibling error and rerun: good.slime must be doubled exactly once and manifest bumped.
+    fs::write(root.join("src/broken.slime"), "pub fn fixed() -> i32 { 1 }\n").expect("fix broken");
+    let run2 = Command::new(slime_bin())
+        .args(["fix", root.to_str().expect("utf8"), "--edition", "0.5"])
+        .output()
+        .expect("run2");
+    assert!(run2.status.success(), "stderr: {}", String::from_utf8_lossy(&run2.stderr));
+    assert_eq!(
+        fs::read_to_string(root.join("src/good.slime")).expect("read good2"),
+        "pub fn msg() -> str { \"line\\n{{{{hi}}}}\" }\n"
+    );
+    assert!(fs::read_to_string(root.join("slime.toml")).expect("read m2").contains("edition = \"0.5\""));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn edition_05_pkg_migrates_escaped_double_braces_and_runs_unicode_escapes() {
+    let root = temp_dir("esc_dbl_and_unicode");
+    fs::create_dir_all(root.join("esc_pkg/src")).expect("mkdir esc_pkg");
+    fs::create_dir_all(root.join("uni_pkg/src")).expect("mkdir uni_pkg");
+
+    fs::write(
+        root.join("esc_pkg/slime.toml"),
+        "[package]\nname = \"esc_dbl\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n\n[[bin]]\nname = \"esc_dbl\"\npath = \"src/main.slime\"\n",
+    )
+    .expect("write esc manifest");
+    fs::write(
+        root.join("esc_pkg/src/main.slime"),
+        "pub fn main() -> i32 {\n    println(\"line\\n{{two}}\")\n    println(\"{\\\"a\\\":\\\"{{x}}\\\"}\")\n    println(\"\\u{7b}{v}\")\n    0\n}\n",
+    )
+    .expect("write esc main");
+
+    let before = Command::new(slime_bin())
+        .args(["run", root.join("esc_pkg").to_str().expect("utf8"), "--backend", "vm", "--no-record"])
+        .output()
+        .expect("run 0.4 esc");
+    assert!(before.status.success(), "stderr: {}", String::from_utf8_lossy(&before.stderr));
+
+    // Single-file --edition 0.5 without bumping slime.toml must still refuse atomically.
+    let single_file = root.join("esc_pkg/src/main.slime");
+    let orig_main = fs::read_to_string(&single_file).expect("read orig");
+    let single_refuse = Command::new(slime_bin())
+        .args(["fix", single_file.to_str().expect("utf8"), "--edition", "0.5"])
+        .output()
+        .expect("single refuse");
+    assert!(!single_refuse.status.success(), "single-file call without manifest bump must refuse");
+    assert_eq!(fs::read_to_string(&single_file).expect("read after refuse"), orig_main);
+
+    // Package --edition 0.5 rewrites safely, bumps slime.toml, matches 0.4 output, and is idempotent.
+    let pkg_fix = Command::new(slime_bin())
+        .args(["fix", root.join("esc_pkg").to_str().expect("utf8"), "--edition", "0.5"])
+        .output()
+        .expect("pkg fix");
+    assert!(
+        pkg_fix.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pkg_fix.stdout),
+        String::from_utf8_lossy(&pkg_fix.stderr)
+    );
+    let rewritten = fs::read_to_string(&single_file).expect("read rewritten");
+    assert!(rewritten.contains("\"line\\n{{{{two}}}}\""), "got:\n{rewritten}");
+    assert!(rewritten.contains("\"{{\\\"a\\\":\\\"{{{{x}}}}\\\"}}\""), "got:\n{rewritten}");
+    assert!(rewritten.contains("\"\\u{7b}{{v}}\""), "got:\n{rewritten}");
+    assert!(fs::read_to_string(root.join("esc_pkg/slime.toml")).expect("read m").contains("edition = \"0.5\""));
+
+    let after = Command::new(slime_bin())
+        .args(["run", root.join("esc_pkg").to_str().expect("utf8"), "--backend", "vm", "--no-record"])
+        .output()
+        .expect("run 0.5 esc");
+    assert!(after.status.success(), "stderr: {}", String::from_utf8_lossy(&after.stderr));
+    assert_eq!(after.stdout, before.stdout, "stdout drifted across escaped double-brace migration");
+
+    let idem = Command::new(slime_bin())
+        .args(["fix", root.join("esc_pkg").to_str().expect("utf8"), "--edition", "0.5", "--json"])
+        .output()
+        .expect("idem esc");
+    assert!(idem.status.success());
+    let idem_json = String::from_utf8_lossy(&idem.stdout);
+    assert!(
+        !idem_json.contains("\"changed\":true") && !idem_json.contains("\"edition_edits\":1"),
+        "expected idempotent rerun, got:\n{idem_json}"
+    );
+
+    // End-to-end Edition 0.5 `\u{7b}` / `\u{7d}` / `\x7b` / `\x7d` runtime verification + negative control.
+    fs::write(
+        root.join("uni_pkg/slime.toml"),
+        "[package]\nname = \"uni05\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[[bin]]\nname = \"uni05\"\npath = \"src/main.slime\"\n",
+    )
+    .expect("write uni manifest");
+    fs::write(
+        root.join("uni_pkg/src/main.slime"),
+        concat!(
+            "fn id(s: str) -> str { s }\n",
+            "pub fn main() -> i32 {\n",
+            "    let x = 7i32\n",
+            "    assert \"\\u{7b}\" == \"{{\"\n",
+            "    assert \"\\u{7d}\" == \"}}\"\n",
+            "    assert \"\\x7b\" == \"{{\"\n",
+            "    assert \"\\x7d\" == \"}}\"\n",
+            "    assert \"\\u{7b}x\\u{7d}\" == \"{{x}}\"\n",
+            "    assert \"\\u{7b}{x}\\u{7d}\" == \"{{7}}\"\n",
+            "    assert \"{id(\"\\u{7b}\")}\" == \"{{\"\n",
+            "    let matched = match \"\\u{7b}\" { \"\\u{7b}\" => 1i32, _ => 0i32 }\n",
+            "    assert matched == 1i32\n",
+            "    assert \"{x}\" == \"7\"\n",
+            "    0\n",
+            "}\n",
+        ),
+    )
+    .expect("write uni main");
+    let uni_run = Command::new(slime_bin())
+        .args(["run", root.join("uni_pkg").to_str().expect("utf8"), "--backend", "vm", "--no-record"])
+        .output()
+        .expect("run uni_pkg");
+    assert!(
+        uni_run.status.success(),
+        "uni05 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&uni_run.stdout),
+        String::from_utf8_lossy(&uni_run.stderr)
     );
     let _ = fs::remove_dir_all(&root);
 }

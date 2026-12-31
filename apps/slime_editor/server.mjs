@@ -15,7 +15,7 @@ const here = import.meta.dirname;
 const build = resolve(here, "../../target/slime_editor");
 // Only the trusted local launcher can supply this private inherited channel.
 const offers = process.argv[3] === "--offer-fd3";
-const slime = offers ? resolve(process.argv[4]) : resolve(here, "../../target/release/slime");
+const slime = offers ? resolve(process.argv[4]) : process.env.SLIME_BIN ? resolve(process.env.SLIME_BIN) : resolve(here, "../../target/release/slime");
 const transport = offers ? createRequire(import.meta.url)(join(build, "descriptor.node")) : null;
 const limit = 256 * 1024;
 const utf8 = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true});
@@ -31,6 +31,7 @@ function client() {
   add(here,"editor.css","text/css");
   add(here,"app.mjs","text/javascript");
   add(here,"inspector.mjs","text/javascript");
+  add(here,"debug.mjs","text/javascript");
   add(build,"highlight.wasm","application/wasm");
   add(build,"highlight.mjs","text/javascript");
   const runtime = files.get("/highlight.mjs").bytes.toString().match(/slime_host\.[a-f0-9]+\.mjs/);
@@ -188,6 +189,11 @@ function frame(message) {
   return "Content-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body;
 }
 
+function dapFrame(message) {
+  const body = JSON.stringify(message);
+  return "Content-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body;
+}
+
 const maxReply = 4 << 20;
 
 // The transport may split UTF-8, headers or bodies across arbitrary chunks.
@@ -313,14 +319,277 @@ async function body(req) {
   catch { throw new Problem(400,"Invalid request."); }
 }
 
+const DEBUG_ACTIONS = new Set(["continue","next","stepIn","stepOut","stepBack","reverseContinue","pause"]);
+const DEBUG_STOP_ACTIONS = new Set(["configurationDone",...DEBUG_ACTIONS]);
+const DEBUG_SCOPES = ["Parameters","Locals","Globals","Write History"];
+const FN_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+// Manages one live `slime dap --live` child process per editor server.
+// Only integer file indexes and validated DAP arguments cross the HTTP boundary.
+function debugFor(root, paths) {
+  let active = null;
+  let queue = Promise.resolve();
+
+  function relSource(p) {
+    if (typeof p !== "string" || !p) return "";
+    if (p.startsWith(root + "/")) return p.slice(root.length + 1);
+    if (p === root) return basename(root);
+    return p.startsWith("/") ? basename(p) : p;
+  }
+
+  function sanitizeFrames(frames) {
+    return (frames ?? []).map(f => ({
+      id: f.id,
+      name: f.name,
+      line: f.line,
+      column: f.column,
+      source: {path: relSource(f.source?.path)},
+    }));
+  }
+
+  function sanitizeException(exc) {
+    if (!exc) return null;
+    if (!exc.details) return {exceptionId: exc.exceptionId, description: exc.description};
+    return {
+      exceptionId: exc.exceptionId,
+      description: exc.description,
+      details: {
+        message: exc.details.message,
+        line: exc.details.line,
+        column: exc.details.column,
+        source: {path: relSource(exc.details.source?.path)},
+        beforeWriteTarget: exc.details.beforeWriteTarget,
+        beforeWriteValue: exc.details.beforeWriteValue,
+      },
+    };
+  }
+
+  function killActive() {
+    if (!active) return;
+    const old = active;
+    active = null;
+    try { old.child.kill(); } catch {}
+  }
+
+  process.once("exit", killActive);
+
+  function spawnSession(fileId, path, fnName) {
+    killActive();
+    const args = ["dap","--live",path,"--capture"];
+    if (fnName) args.push("--fn",fnName);
+    const child = spawn(slime,args,{cwd:root,stdio:["pipe","pipe","ignore"]});
+    child.on("error",error => child.stdout.destroy(error));
+    child.stdin.on("error",() => child.kill());
+    active = {child, fileId, path, seq:0, reason:"entry", threadId:0, generation:0,
+      breakpoints:[], loadedPaths:[], messages:replies(child.stdout)};
+    return active;
+  }
+
+  function resolveDapPath(fileId) {
+    const rel = paths[fileId];
+    if (!active || !rel) return active?.path ?? "";
+    const exact = active.loadedPaths.find(p => p === rel);
+    if (exact) return exact;
+    const matches = active.loadedPaths.filter(p => p.endsWith("/" + rel));
+    return matches.length === 1 ? matches[0] : active.path;
+  }
+
+  async function send(command, args) {
+    const sess = active;
+    if (!sess || sess.child.exitCode !== null || sess.child.signalCode) {
+      throw new Problem(409,"No active debug session.");
+    }
+    const seq = ++sess.seq;
+    const expectStop = DEBUG_STOP_ACTIONS.has(command);
+    const timeout = setTimeout(() => sess.child.kill("SIGKILL"),10000);
+    try {
+      sess.child.stdin.write(dapFrame({seq,type:"request",command,...(args ? {arguments:args} : {})}));
+      let response = null;
+      let stopped = null;
+      while (!response || (expectStop && !stopped)) {
+        const next = await sess.messages.next();
+        if (next.done) throw Error("Debugger exited");
+        const msg = next.value.message;
+        if (msg.type === "event") {
+          if (msg.event === "stopped") {
+            stopped = msg.body ?? {};
+            sess.reason = stopped.reason ?? sess.reason;
+            if (Number.isInteger(stopped.threadId)) sess.threadId = stopped.threadId;
+          } else if (msg.event === "terminated" && expectStop) {
+            stopped = {reason:"exit",threadId:sess.threadId};
+          }
+          continue;
+        }
+        if (msg.type === "response" && msg.request_seq === seq) response = msg;
+      }
+      if (!response.success) throw new Problem(422, response.message || `DAP ${command} failed.`);
+      return {body:response.body ?? {}, stopped};
+    } catch (err) {
+      if (err instanceof Problem) throw err;
+      killActive();
+      throw new Problem(503,"The Slime debugger stopped. Restart the debug session.");
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async function loadFrame(frameId) {
+    const scopes = (await send("scopes",{frameId})).body.scopes ?? [];
+    const variables = {};
+    for (const s of scopes) {
+      if (!DEBUG_SCOPES.includes(s.name) || !(s.variablesReference > 0)) continue;
+      const res = await send("variables",{variablesReference:s.variablesReference,start:0,count:64});
+      variables[s.name] = res.body.variables ?? [];
+    }
+    return {scopes, variables};
+  }
+
+  async function snapshot() {
+    if (!active) return {active:false};
+    const threads = (await send("threads")).body.threads ?? [];
+    const tid = Number.isInteger(active.threadId) ? active.threadId : (threads[0]?.id ?? 0);
+    const frames = sanitizeFrames((await send("stackTrace",{threadId:tid})).body.stackFrames);
+    const top = frames[0];
+    const {scopes, variables} = top ? await loadFrame(top.id) : {scopes:[], variables:{}};
+    const exception = sanitizeException((await send("exceptionInfo")).body);
+    const tasks = (await send("slime/taskWaitChain")).body;
+    const heap = (await send("slime/heapView")).body;
+    const device = (await send("slime/deviceView")).body;
+    const visibility = (await send("slime/optVisibility")).body;
+    return {
+      active:true,
+      fileId:active.fileId,
+      reason:active.reason,
+      threadId:tid,
+      generation:active.generation,
+      breakpoints:active.breakpoints,
+      threads,
+      frames,
+      scopes,
+      variables,
+      exception,
+      tasks,
+      heap,
+      device,
+      visibility:{
+        profile:visibility.profile,
+        total:visibility.total ?? 0,
+        recoverable:visibility.recoverable ?? 0,
+        explained_out:visibility.explained_out ?? 0,
+      },
+    };
+  }
+
+  function cleanLines(raw) {
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw) || raw.length > 128) throw new Problem(400,"Invalid breakpoints.");
+    return raw.map(n => {
+      if (!Number.isInteger(n) || n < 1 || n > 1_000_000) throw new Problem(400,"Invalid breakpoint line.");
+      return n;
+    });
+  }
+
+  async function handle(route, data) {
+    if (route === "/debug/state") return snapshot();
+    if (route === "/debug/stop") {
+      if (active) {
+        try { await send("disconnect"); } catch {}
+        killActive();
+      }
+      return {active:false};
+    }
+    if (route === "/debug/start") {
+      if (!Number.isInteger(data?.id) || !paths[data.id]) throw new Problem(400,"Select a project file.");
+      const path = join(root,paths[data.id]);
+      if (realpathSync(path) !== path) throw new Problem(409,"The path changed. Start a new session.");
+      if (data.fn !== undefined && (typeof data.fn !== "string" || !FN_NAME_RE.test(data.fn))) {
+        throw new Problem(400,"Invalid function name.");
+      }
+      const lines = cleanLines(data.lines);
+      const sess = spawnSession(data.id,path,data.fn);
+      await send("initialize",{adapterID:"slime-editor"});
+      await send("launch");
+      const loaded = await send("loadedSources");
+      sess.loadedPaths = (loaded.body.sources ?? []).map(s => s.path).filter(p => typeof p === "string");
+      if (lines.length) {
+        const bpPath = resolveDapPath(data.id);
+        const bpRes = await send("setBreakpoints",{source:{path:bpPath},breakpoints:lines.map(line => ({line}))});
+        sess.breakpoints = bpRes.body.breakpoints ?? [];
+      }
+      await send("configurationDone");
+      return snapshot();
+    }
+    if (route === "/debug/step") {
+      if (!DEBUG_ACTIONS.has(data?.action)) throw new Problem(400,"Unknown debug action.");
+      await send(data.action);
+      return snapshot();
+    }
+    if (route === "/debug/breakpoints") {
+      if (!Number.isInteger(data?.id) || !paths[data.id]) throw new Problem(400,"Select a project file.");
+      const lines = cleanLines(data.lines);
+      if (!active || active.fileId !== data.id) throw new Problem(409,"Start debugging this file first.");
+      const bpPath = resolveDapPath(data.id);
+      const bpRes = await send("setBreakpoints",{source:{path:bpPath},breakpoints:lines.map(line => ({line}))});
+      active.breakpoints = bpRes.body.breakpoints ?? [];
+      return {breakpoints:active.breakpoints};
+    }
+    if (route === "/debug/frame") {
+      if (!Number.isInteger(data?.frameId) || data.frameId < 1) throw new Problem(400,"Invalid frame.");
+      return loadFrame(data.frameId);
+    }
+    if (route === "/debug/variables") {
+      if (!Number.isInteger(data?.variablesReference) || data.variablesReference < 1) {
+        throw new Problem(400,"Invalid variablesReference.");
+      }
+      const start = Number.isInteger(data.start) && data.start >= 0 ? data.start : 0;
+      const count = Number.isInteger(data.count) && data.count > 0 && data.count <= 128 ? data.count : 64;
+      const res = await send("variables",{variablesReference:data.variablesReference,start,count});
+      return {variables:res.body.variables ?? []};
+    }
+    if (route === "/debug/eval") {
+      if (typeof data?.expression !== "string" || !data.expression.trim() || Buffer.byteLength(data.expression) > 512) {
+        throw new Problem(400,"Enter a short expression to evaluate.");
+      }
+      const args = {expression:data.expression.trim()};
+      if (Number.isInteger(data.frameId) && data.frameId >= 1) args.frameId = data.frameId;
+      const res = await send("evaluate",args);
+      return {
+        result:res.body.result ?? "",
+        type:res.body.type ?? "",
+        variablesReference:res.body.variablesReference ?? 0,
+      };
+    }
+    if (route === "/debug/hot-swap") {
+      if (typeof data?.text !== "string" || !data.text.isWellFormed() || data.text.includes("\r")) {
+        throw new Problem(400,"Use UTF-8 source text.");
+      }
+      if (Buffer.byteLength(data.text) > limit) throw new Problem(413,"Buffer exceeds the 256 KiB limit.");
+      const swap = (await send("slime/hotSwap",{source:data.text})).body;
+      if (swap.status === "committed" && Number.isInteger(swap.to_gen) && active) {
+        active.generation = swap.to_gen;
+      }
+      return {swap, snapshot:await snapshot()};
+    }
+    throw new Problem(404,"Unknown debug operation.");
+  }
+
+  return (route, data) => {
+    const result = queue.then(() => handle(route,data));
+    queue = result.catch(() => {});
+    return result;
+  };
+}
+
 function workspace(root) {
   const manifest = join(root,"slime.toml");
   if (realpathSync(manifest) !== manifest || !statSync(manifest).isFile()) throw Error("Choose a Slime project");
   const paths = list(root).sort();
   const diagnose = diagnosticsFor(root);
+  const debug = debugFor(root,paths);
   const first = Math.max(0,paths.findIndex(p => /^src\/(main|lib)\.slime$/.test(p)));
   return async (route, data) => {
     if (route === "/project") return {name:basename(root),paths,first,limit};
+    if (route.startsWith("/debug/")) return debug(route,data);
     if (!Number.isInteger(data?.id) || !paths[data.id]) throw new Problem(400,"Select a project file.");
     const path = join(root,paths[data.id]);
     if (route === "/open") {

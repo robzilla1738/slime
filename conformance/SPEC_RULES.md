@@ -105,3 +105,23 @@ least one conformance row or strictly validated non-Slime evidence entry.
 | `07#3` | 3. Borrowing, Owned Escape, Limits, and Locations | `feature.codec_limits_and_borrowing` |
 | `07#4` | 4. Supported Formats and Honest Scope | `feature.codec_limits_and_borrowing` |
 | `07#5` | 5. Quick Example | `feature.streaming_codecs_example` |
+| `08#1` | 1. Execution Model (`SL-CON-001`) | `feature.tasks_borrow_until_join` |
+| `08#2` | 2. Capture, Transfer, and Data-Race Freedom (`SL-CON-002`) | `feature.tasks_generic_transfer` |
+| `08#3` | 3. Synchronization Primitives (`SL-CON-003`) | `feature.tasks_bounded_channel` |
+| `08#4` | 4. Cleanup, Cancellation, and Failure Propagation (`SL-CON-004`) | `feature.linear_consume` |
+| `08#5` | 5. Deterministic Scheduling and Replay (`SL-CON-005`) | `feature.tasks_borrow_until_join` |
+| `09#1` | 1. Calling Convention and Value Layout ABI (`SL-ABI-001`) | `feature.tooling_extern_c` |
+| `09#2` | 2. ABI Versioning, Integrity, and Error Containment (`SL-ABI-002`) | non-Slime (c_header): `runtime/slime-rt-abi/slime_abi_v1.h`, `runtime/slime-rt-abi/tests/test_p04_abi_v1.c` — ABI version/digest/pointer-width checks, SlimeAbiStatus 0..=18 containment, opaque handles, and buffer provenance verified by C ABI tests. |
+| `09#3` | 3. Foreign Imports and Trust Boundaries (`SL-ABI-003`) | non-Slime (rust_api): `crates/slime-pkg/tests/l13_workspace_policy.rs`, `crates/slime-pkg/tests/c06_security_proof.rs` — Explicit trusted opt-in, workspace forbid_trusted/max_trusted caps, and @slime-obligation checks verified by slime-pkg tests. |
+| `09#4` | 4. Stability Tiers (`SL-STB-001`) | `feature.lex_string_char_bool` |
+| `09#5` | 5. Safety-Auditor Evidence Map (`SL-STB-002`) | non-Slime (cli): `crates/slime-check/tests/ownership_matrix.rs`, `runtime/contracts/check_contracts.py`, `runtime/contracts/run_sanitizers.py`, `formal/ownership/Ownership.lean` — Safety-auditor evidence map spanning ownership, @no_alloc, capability/trust checks, C ABI sanitizers, and Lean proof. |
+| `10#1` | 1. Compiler Version vs. Language Edition vs. Package Version (`SL-EDI-001`) | non-Slime (cli): `crates/slime-cli/tests/l12_edition_migration.rs` — Compiler version, minimum compiler requirement, language edition (0.4/0.5/legacy 2026), and package version independence verified by CLI tests. |
+| `10#2` | 2. Mixed-Edition Workspaces and Cross-Edition Linking (`SL-EDI-002`) | non-Slime (cli): `crates/slime-cli/tests/l12_edition_migration.rs`, `crates/slime-cli/tests/r06_http_imports.rs` — Mixed 0.4/2026/0.5 workspaces retain per-file source_editions and cross-edition linking verified by CLI tests. |
+| `10#3` | 3. Edition Differences (`0.4` → `0.5`) (`SL-EDI-003`) | `feature.lex_string_char_bool` |
+| `10#4` | 4. Automated Migration (`slime fix --edition`) (`SL-EDI-004`) | non-Slime (cli): `crates/slime-cli/tests/l12_edition_migration.rs`, `crates/slime-cli/tests/fix_cli.rs` — Previewable, stale-checked, verified, idempotent, manifest-bumping slime fix --edition migration verified by CLI tests. |
+| `10#5` | 5. Intentional Incompatibilities (vs. Rust, C, Blood, and Prior Slime) (`SL-CMP-001`) | `feature.lex_operators_precedence` |
+| `10#known-migration-gaps-disclosed-honestly` | Known Migration Gaps (Disclosed Honestly) | non-Slime (cli): `crates/slime-cli/tests/l12_edition_migration.rs` — Single-file refusal and clean-package manifest bump boundaries verified by CLI tests. |
+| `11#1` | 1. Authoritative Specification Map (`SL-FES-001`) | non-Slime (rust_api): `formal/semantics/tests/test_features.py`, `formal/semantics/tests/test_library.py` — Authoritative ordered reading map for clean-room independent front ends (Y11) aligned with formal semantics tests. |
+| `11#2` | 2. Core Slime v1 Rule Correspondence (`SL-FES-002`) | non-Slime (rust_api): `formal/semantics/tests/test_features.py`, `formal/semantics/tests/test_h07.py` — Core Slime v1 R1-R11 correspondence to concrete spec sections and diagnostic families verified by formal semantics tests. |
+| `11#3` | 3. Minimal Pipeline for a Second Front End (`SL-FES-003`) | `feature.grammar_items` |
+| `11#4` | 4. Known Spec-vs-Core-Slime Gaps (`SL-FES-004`) | non-Slime (rust_api): `formal/semantics/tests/test_features.py`, `formal/semantics/tests/test_library.py` — Disclosed spec-vs-Core-Slime gaps for Y11 verified against formal semantics test coverage. |
