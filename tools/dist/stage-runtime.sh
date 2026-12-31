@@ -10,6 +10,10 @@ if [[ "${1:-}" == "--features" ]]; then
   shift 2
 fi
 data="${1:?expected share/slime directory}"
+if [[ ${SLIME_STANDALONE_TARGET_DIR-/} != /* ]]; then
+  echo "SLIME_STANDALONE_TARGET_DIR must be absolute" >&2
+  exit 2
+fi
 
 stage_io=0 stage_net=0 stage_http=0 stage_tasks=0 stage_record=0
 stage_store=0 stage_app=0 stage_tls=0 stage_desktop=0 stage_clap=0 stage_examples=0
@@ -119,14 +123,18 @@ fi
 if (( stage_http )); then
   # Native HTTP and WebSocket programs link this host archive offline.
   ffi=crates/slime-net/ffi
-  cargo build --offline --locked --release --manifest-path "$ffi/Cargo.toml" --target-dir "$ffi/target"
+  target="$ffi/target"
+  if [[ -n "${SLIME_STANDALONE_TARGET_DIR:-}" ]]; then
+    target="$SLIME_STANDALONE_TARGET_DIR/slime-net-ffi"
+  fi
+  cargo build --offline --locked --release --manifest-path "$ffi/Cargo.toml" --target-dir "$target"
   mkdir -p "$data/lib"
   archive=libslime_net_ffi.a
   if [[ "$(uname -s)" == Darwin ]]; then
     # Darwin strip rewrites ar member dates and owner IDs on each invocation.
     # Keep identical runtime payloads byte-comparable across compiler profiles.
-    ZERO_AR_DATE=1 /usr/bin/strip -S -x -o "$data/lib/$archive" "$ffi/target/release/$archive"
+    ZERO_AR_DATE=1 /usr/bin/strip -S -x -o "$data/lib/$archive" "$target/release/$archive"
   else
-    strip --strip-debug --discard-locals -o "$data/lib/$archive" "$ffi/target/release/$archive"
+    strip --strip-debug --discard-locals -o "$data/lib/$archive" "$target/release/$archive"
   fi
 fi
