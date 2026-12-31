@@ -2,8 +2,8 @@
 //! scalar derivatives. A value gets a new local at each arithmetic operation,
 //! so a later overwrite cannot invalidate an earlier operand.
 use crate::ir::{
-    AggregateKind, BinOp, CastKind, ConstValue, Function, Operand, Place, Rvalue, Statement,
-    Terminator, UnOp,
+    AggregateKind, BinOp, CastKind, ConstValue, Function, MirIntrinsic, Module, Operand, Place,
+    Rvalue, Statement, Terminator, UnOp,
 };
 use crate::ops::table::{
     binop_spec, binop_type_rule, unop_spec, unop_type_rule, BinOpTypeRule, UnOpTypeRule,
@@ -14,7 +14,7 @@ use super::analysis::{record_stmt_reads, record_term_reads};
 mod values;
 use values::{Bindings, Value};
 
-pub(super) fn compact(f: &Function) -> Option<Function> {
+pub(super) fn compact(module: &Module, f: &Function) -> Option<Function> {
     let Type::Tuple(fields) = &f.ret_ty else {
         return None;
     };
@@ -28,7 +28,7 @@ pub(super) fn compact(f: &Function) -> Option<Function> {
     for p in f.param_locals() {
         values.bind(p.id, Value::Scalar(Operand::copy_local(p.id)));
     }
-    out.entry_block = compact_path(f, &mut out, values, f.entry_block)?;
+    out.entry_block = compact_path(module, f, &mut out, values, f.entry_block)?;
     discard_unused(&mut out);
     Some(out)
 }
@@ -37,6 +37,7 @@ pub(super) fn compact(f: &Function) -> Option<Function> {
 // predecessor tag is now a literal, so the reverse switch disappears.
 // Share the selector and its checks and bound duplicated suffixes.
 fn compact_path(
+    module: &Module,
     f: &Function,
     out: &mut Function,
     mut values: Bindings,
@@ -56,7 +57,7 @@ fn compact_path(
         for stmt in &bb.stmts {
             compact_statement(f, out, block, first_local, &mut values, stmt)?;
         }
-        let mut arm = |next| compact_path(f, out, values.clone(), next);
+        let mut arm = |next| compact_path(module, f, out, values.clone(), next);
         let term = match &bb.terminator {
             Terminator::Goto(next) => {
                 current = *next;
@@ -104,6 +105,43 @@ fn compact_path(
                         .map(|(key, next)| Some((*key, arm(*next)?)))
                         .collect::<Option<_>>()?,
                     otherwise: arm(*otherwise)?,
+                    span: *span,
+                }
+            }
+            // A direct scalar intrinsic has one argument and no alias or
+            // cleanup effects. Resolve the old argument before assigning
+            // the destination, even when both are the same source local.
+            Terminator::Call {
+                callee: Operand::FuncRef(target),
+                args,
+                dst: Some(dst),
+                next,
+                span,
+            } if dst.is_plain_local() && f.call_cleanup.is_empty() && f.trap_cleanup.is_empty() => {
+                let callee = module.functions.get(target.index())?;
+                if !matches!(
+                    callee.intrinsic,
+                    Some(
+                        MirIntrinsic::FAsinF32
+                            | MirIntrinsic::FAsinF64
+                            | MirIntrinsic::FAcosF32
+                            | MirIntrinsic::FAcosF64
+                    )
+                ) {
+                    return None;
+                }
+                let [arg] = args.as_slice() else {
+                    return None;
+                };
+                let arg = values.scalar(arg)?;
+                let local = &f.locals[dst.local.index()];
+                let result = out.add_local(local.name.clone(), local.ty.clone(), false, *span);
+                values.bind(local.id, Value::Scalar(Operand::copy_local(result)));
+                Terminator::Call {
+                    callee: Operand::FuncRef(*target),
+                    args: vec![arg],
+                    dst: Some(Place::local(result)),
+                    next: compact_path(module, f, out, values, *next)?,
                     span: *span,
                 }
             }

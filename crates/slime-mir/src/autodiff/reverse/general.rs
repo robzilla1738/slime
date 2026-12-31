@@ -954,7 +954,7 @@ pub(super) fn build_general_reverse(
     });
 
     if !has_loops && options.memory_budget == super::MemoryBudget::Unlimited {
-        if let Some(compact) = super::scalar::compact(&out) {
+        if let Some(compact) = super::scalar::compact(module, &out) {
             // Compaction emits only SSA computations and the result tuple.
             // The saved primal values still feed their adjoints, but they
             // no longer have separate snapshot slots. Keep stored_values
