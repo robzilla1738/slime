@@ -1,0 +1,38 @@
+//! Bootstrap tools. All buffers belong to the caller.
+mod loops
+
+/// Analyze a control-flow graph in compressed row form. Returns 0 on success.
+@no_alloc
+@export
+pub fn analyze_cfg(offset: [u32], edge: [u32], entry: usize, mut matrix: [u32], mut stack: [u32]) -> u32 {
+    loops.analyze(offset, edge, entry, mut matrix, mut stack)
+}
+
+mod layout
+
+/// Format code into a byte buffer and report layout lints at byte offsets.
+@no_alloc
+@export
+pub fn format_bytes(src: [u8], interpolate: bool, mut out: [u8], mut stack: [u8], mut lint: [u32]) -> usize {
+    layout.layout(src, interpolate, mut out, mut stack, mut lint)
+}
+
+mod manifest
+
+/// Decode a Slime package manifest to typed nodes and a compact byte pool.
+@no_alloc
+@export
+pub fn read_manifest(s: [u8], mut nodes: [u32], mut pool: [u8]) -> u32 {
+    manifest.read(s, mut nodes, mut pool)
+}
+
+mod package_info
+
+/// Resolve package identity, edition, enabled targets and trust declaration.
+@no_alloc
+@export
+pub fn package_profile(s: [u8], mut nodes: [u32], mut pool: [u8], mut info: [u32]) -> u32 {
+    let code = manifest.read(s, mut nodes, mut pool)
+    if code != 0u32 { return code }
+    package_info.policy(nodes, pool, mut info)
+}
