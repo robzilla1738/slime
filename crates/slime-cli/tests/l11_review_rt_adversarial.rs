@@ -1,6 +1,9 @@
 //! Independent blind adversarial tests for L11 C11 runtime memory resources,
 //! arena scopes/pins/destruction, pool pin safety, fixed-buffer alignment,
 //! fault-injection preservation, multithreaded isolation, and freestanding linkage.
+#[path = "support/trap_harness.rs"]
+mod trap_harness;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,8 +17,10 @@ const BLIND_C_HARNESS: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 static int g_failures = 0;
 
@@ -26,6 +31,10 @@ static int g_failures = 0;
     } \
 } while (0)
 
+#ifdef _WIN32
+#include "trap_child.h"
+#define expect_trap_exit(fn, code) EXPECT_CHILD(fn, code)
+#else
 static int expect_trap_exit(void (*fn)(void), int expected_code) {
     pid_t pid = fork();
     if (pid < 0) return 0;
@@ -38,6 +47,7 @@ static int expect_trap_exit(void (*fn)(void), int expected_code) {
     if (waitpid(pid, &status, 0) < 0) return 0;
     return WIFEXITED(status) && WEXITSTATUS(status) == expected_code;
 }
+#endif
 
 static void trap_bump_reset_past_offset(void) {
     uint8_t backing[128];
@@ -123,7 +133,17 @@ static void *thread_worker(void *arg) {
     return 0;
 }
 
+#ifdef _WIN32
+int main(int argc, char **argv) {
+    if (argc == 2) {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        TRAP_PROBE(trap_bump_reset_past_offset);
+        TRAP_PROBE(trap_realloc_zst_bad_align);
+        return 98;
+    }
+#else
 int main(void) {
+#endif
     SlimeBump b;
     slime_bump_init(&b, NULL, 0);
     void *z1 = slime_bump_alloc(&b, 0, 64);
@@ -276,12 +296,12 @@ fn l11_c_runtime_adversarial_and_freestanding_clean() {
     fs::create_dir_all(&dir).expect("temp dir");
     let rt_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/slime-rt-c");
     let c_path = dir.join("blind.c");
-    let bin_path = dir.join("blind_asan");
+    let bin_path = dir.join(format!("blind_asan{}", std::env::consts::EXE_SUFFIX));
     let fs_obj = dir.join("slime_rt_fs.o");
     fs::write(&c_path, BLIND_C_HARNESS).expect("write blind.c");
 
     let rt_c = rt_dir.join("slime_rt.c");
-    let compile = Command::new("clang")
+    let compile = trap_harness::compiler()
         .args([
             "-std=c11",
             "-O1",
@@ -296,7 +316,6 @@ fn l11_c_runtime_adversarial_and_freestanding_clean() {
         .arg(&rt_dir)
         .arg(&rt_c)
         .arg(&c_path)
-        .arg("-pthread")
         .arg("-o")
         .arg(&bin_path)
         .output()
