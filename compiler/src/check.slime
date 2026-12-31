@@ -140,10 +140,33 @@ fn split_top_comma(s: str) -> Vec<String> {
     parts
 }
 
+fn is_vec_ty(t: str) -> bool {
+    t == "vec2" || t == "vec3" || t == "vec4" || t == "vec2u" || t == "vec3u" || t == "vec4u" || t == "vec2i" || t == "vec3i" || t == "vec4i"
+}
+
+fn array_elem_ty(t: str) -> String {
+    if !t.starts_with("[") || !t.ends_with("]") { return String.from("unknown") }
+    let inner = t[1usize..t.len() - 1usize]
+    let bs = inner.as_bytes()
+    let mut k = 0usize
+    while k < bs.len() {
+        if bs[k] == 59u8 { return String.from(inner[0usize..k]) }
+        k += 1usize
+    }
+    String.from(inner)
+}
+
 fn tys_compatible(expected: str, got: str) -> bool {
     if expected == got { return true }
     if expected == "unknown" || got == "unknown" || got == "never" || expected == "never" { return true }
     if expected == "str" && got == "String" { return true }
+    if expected.starts_with("[") && got.starts_with("[") {
+        let e_fixed = expected.contains(";")
+        let g_fixed = got.contains(";")
+        if !e_fixed || !g_fixed {
+            return tys_compatible(array_elem_ty(expected).as_str(), array_elem_ty(got).as_str())
+        }
+    }
     if expected.starts_with("[") && !expected.contains(";") && got.starts_with("Vec<") {
         let elem_e = expected[1usize..expected.len() - 1usize]
         let elem_g = unwrap_generic_arg(got, "Vec<")
@@ -156,6 +179,9 @@ fn tys_compatible(expected: str, got: str) -> bool {
         return tys_compatible(unwrap_generic_arg(expected, "Vec<").as_str(), unwrap_generic_arg(got, "Vec<").as_str())
     }
     if is_int_ty(expected) && got == "int" { return true }
+    if is_float_ty(expected) && got == "float" { return true }
+    if is_int_ty(got) && expected == "int" { return true }
+    if is_float_ty(got) && expected == "float" { return true }
     false
 }
 
@@ -208,7 +234,31 @@ fn strip_generics(t: str) -> String {
     String.from(t)
 }
 
-fn lookup_fn_sig(prog: ResolvedProgram, name: str, cur_mod: str) -> Option<(String, u32)> {
+fn subst_fn_ret_ty(ast: Ast, iu: usize, ret: str, arg_tys: [String]) -> String {
+    let tp0 = ast.items[iu].ty_params_start.to_usize()
+    let tpl = ast.items[iu].ty_params_len.to_usize()
+    if tpl == 0usize { return String.from(ret) }
+    let mut is_tp = false
+    let mut ti = 0usize
+    while ti < tpl {
+        if ast.strs[tp0 + ti].as_str() == ret { is_tp = true; break }
+        ti += 1usize
+    }
+    if !is_tp { return String.from(ret) }
+    let p0 = ast.items[iu].params_start.to_usize()
+    let pl = ast.items[iu].params_len.to_usize()
+    let mut pi = 0usize
+    while pi < pl && pi < arg_tys.len() {
+        let pty = ty_to_str(ast, ast.params[p0 + pi].ty)
+        if pty.as_str() == ret && arg_tys[pi].as_str() != "unknown" {
+            return arg_tys[pi].clone()
+        }
+        pi += 1usize
+    }
+    String.from("unknown")
+}
+
+fn lookup_fn_sig_args(prog: ResolvedProgram, name: str, cur_mod: str, arg_tys: [String]) -> Option<(String, u32)> {
     let mut i = 0usize
     while i < prog.syms.len() {
         let is_fn = match prog.syms[i].kind { .Fn => true, .ExternFn => true, _ => false }
@@ -217,8 +267,9 @@ fn lookup_fn_sig(prog: ResolvedProgram, name: str, cur_mod: str) -> Option<(Stri
                 Some(mi) => {
                     let iu = prog.syms[i].item_id.to_usize()
                     let rt = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty)
+                    let sub = subst_fn_ret_ty(prog.mods[mi].ast, iu, rt.as_str(), arg_tys)
                     let pl = prog.mods[mi].ast.items[iu].params_len
-                    return Some((rt, pl))
+                    return Some((sub, pl))
                 }
                 None => {}
             }
@@ -233,8 +284,9 @@ fn lookup_fn_sig(prog: ResolvedProgram, name: str, cur_mod: str) -> Option<(Stri
                 Some(mi) => {
                     let iu = prog.syms[i].item_id.to_usize()
                     let rt = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty)
+                    let sub = subst_fn_ret_ty(prog.mods[mi].ast, iu, rt.as_str(), arg_tys)
                     let pl = prog.mods[mi].ast.items[iu].params_len
-                    return Some((rt, pl))
+                    return Some((sub, pl))
                 }
                 None => {}
             }
@@ -242,6 +294,11 @@ fn lookup_fn_sig(prog: ResolvedProgram, name: str, cur_mod: str) -> Option<(Stri
         i += 1usize
     }
     None
+}
+
+fn lookup_fn_sig(prog: ResolvedProgram, name: str, cur_mod: str) -> Option<(String, u32)> {
+    let empty: Vec<String> = Vec.new()
+    lookup_fn_sig_args(prog, name, cur_mod, empty.as_slice())
 }
 
 fn lookup_method_sig(prog: ResolvedProgram, owner: str, method: str) -> Option<String> {
@@ -296,6 +353,16 @@ fn is_enum_name(prog: ResolvedProgram, name: str) -> bool {
     while i < prog.syms.len() {
         let is_en = match prog.syms[i].kind { .Enum => true, _ => false }
         if is_en && prog.syms[i].name.as_str() == name { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn is_struct_name(prog: ResolvedProgram, name: str) -> bool {
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        let is_st = match prog.syms[i].kind { .Struct => true, _ => false }
+        if is_st && prog.syms[i].name.as_str() == name { return true }
         i += 1usize
     }
     false
@@ -549,7 +616,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             ty = if esuf.len() > 0usize { esuf } else if is_int_ty(expected) { String.from(expected) } else { String.from("i32") }
         }
         .Float => {
-            ty = if esuf.len() > 0usize { esuf } else if is_float_ty(expected) { String.from(expected) } else { String.from("f64") }
+            ty = if esuf.len() > 0usize { esuf } else if is_float_ty(expected) { String.from(expected) } else { String.from("float") }
         }
         .Str => { ty = String.from("str") }
         .RawStr => { ty = String.from("str") }
@@ -566,7 +633,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     None => match is_const_name(prog, ns) {
                         Some(ct) => { ty = ct }
                         None => {
-                            if is_enum_name(prog, ns) || ns == "Fs" || ns == "Process" || ns == "Console" || ns == "Stdio" || ns == "Vec" || ns == "Map" || ns == "Set" || ns == "String" || ns == "Some" || ns == "Ok" || ns == "Err" || ns == "IoError" {
+                            if is_enum_name(prog, ns) || is_struct_name(prog, ns) || ns == "Fs" || ns == "Process" || ns == "Console" || ns == "Stdio" || ns == "Clock" || ns == "Net" || ns == "SockAddr" || ns == "TcpListener" || ns == "TcpStream" || ns == "Tape" || ns == "Gpu" || ns == "Audio" || ns == "Http" || ns == "Db" || ns == "Vec" || ns == "Map" || ns == "Set" || ns == "String" || ns == "Some" || ns == "Ok" || ns == "Err" || ns == "IoError" || ns == "table" || ns == "columns" || ns == "mat4" || ns == "vec2" || ns == "vec3" || ns == "vec4" || ns == "vec2u" || ns == "vec3u" || ns == "vec4u" {
                                 ty = etext.clone()
                             } else {
                                 match lookup_fn_sig(prog, ns, ctx.cur_mod.as_str()) {
@@ -609,12 +676,23 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 ty = if lt.as_str() != "unknown" { lt } else { rt }
             }
             else {
-                if !tys_compatible(lt.as_str(), rt.as_str()) && lt.as_str() != "unknown" && rt.as_str() != "unknown" {
-                    let mut msg = String.from("incompatible operand types `")
-                    msg.push_str(lt.as_str()); msg.push_str("` and `"); msg.push_str(rt.as_str()); msg.push_str("`")
-                    ctx.diags.push(diag_new("E0301", msg.as_str(), est, een))
+                let vec_l = is_vec_ty(lt.as_str())
+                let vec_r = is_vec_ty(rt.as_str())
+                let num_l = is_num_ty(lt.as_str()) || lt.as_str() == "float" || lt.as_str() == "int"
+                let num_r = is_num_ty(rt.as_str()) || rt.as_str() == "float" || rt.as_str() == "int"
+                if vec_l && num_r { ty = lt }
+                else if num_l && vec_r { ty = rt }
+                else if lt.as_str() == "mat4" && rt.as_str() == "vec4" { ty = rt }
+                else {
+                    if !tys_compatible(lt.as_str(), rt.as_str()) && lt.as_str() != "unknown" && rt.as_str() != "unknown" {
+                        let mut msg = String.from("incompatible operand types `")
+                        msg.push_str(lt.as_str()); msg.push_str("` and `"); msg.push_str(rt.as_str()); msg.push_str("`")
+                        ctx.diags.push(diag_new("E0301", msg.as_str(), est, een))
+                    }
+                    if lt.as_str() == "float" && is_float_ty(rt.as_str()) { ty = rt }
+                    else if lt.as_str() == "int" && is_int_ty(rt.as_str()) { ty = rt }
+                    else { ty = if lt.as_str() != "unknown" { lt } else { rt } }
                 }
-                ty = if lt.as_str() != "unknown" { lt } else { rt }
             }
         }
         .Range => {
@@ -644,7 +722,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     } else if fn_name == "Ok" || fn_name == "Err" {
                         ty = String.from(expected)
                     } else {
-                        match lookup_fn_sig(prog, fn_name, ctx.cur_mod.as_str()) {
+                        match lookup_fn_sig_args(prog, fn_name, ctx.cur_mod.as_str(), arg_tys.as_slice()) {
                             Some((ret, arity)) => {
                                 if ell != arity {
                                     let mut msg = String.from("function `")
@@ -835,12 +913,19 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
         }
         .Array => {
+            let hint_elem = if expected.starts_with("[") && expected.ends_with("]") {
+                array_elem_ty(expected)
+            } else if expected.starts_with("Vec<") {
+                unwrap_generic_arg(expected, "Vec<")
+            } else {
+                String.from("unknown")
+            }
             if ebool {
-                let et = check_expr(prog, ast, mut ctx, ea, "unknown")
+                let et = check_expr(prog, ast, mut ctx, ea, hint_elem.as_str())
                 let _ = check_expr(prog, ast, mut ctx, eb, "usize")
                 let mut out = String.from("["); out.push_str(et.as_str()); out.push_str("]"); ty = out
             } else {
-                let mut elem_ty = String.from("unknown")
+                let mut elem_ty = hint_elem
                 let mut i = 0u32
                 while i < ell {
                     let child = ast.expr_ids[(els + i).to_usize()]
@@ -866,7 +951,18 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
             ty = etext
         }
-        .Closure => { let _ = check_expr(prog, ast, mut ctx, ea, "unknown"); ty = String.from("fn") }
+        .Closure => {
+            push_scope(mut ctx)
+            let mut pi = 0u32
+            while pi < ell {
+                let pnm = ast.strs[(els + pi).to_usize()].clone()
+                bind_var(mut ctx, pnm.as_str(), "unknown", false)
+                pi += 1u32
+            }
+            let _ = check_expr(prog, ast, mut ctx, ea, "unknown")
+            pop_scope(mut ctx)
+            ty = String.from("fn")
+        }
         .TypeApply => { ty = check_expr(prog, ast, mut ctx, ea, expected) }
         .Error => { ty = String.from("unknown") }
     }

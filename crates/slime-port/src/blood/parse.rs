@@ -12,11 +12,16 @@ type CallArg = (bool, bool, Expr);
 struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
+    pending_gt: bool,
 }
 
 /// Parses a Blood token stream into a `BloodFile`.
 pub fn parse(toks: &[Token]) -> Result<BloodFile, (usize, String)> {
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        pending_gt: false,
+    };
     let mut file = BloodFile::default();
     while !p.is_eof() {
         if p.eat_sym(";") {
@@ -54,10 +59,27 @@ impl<'a> Parser<'a> {
     }
 
     fn check_sym(&self, s: &str) -> bool {
+        if s == ">" && self.pending_gt {
+            return true;
+        }
+        if s == ">" && matches!(&self.cur().kind, TokKind::Sym(">>")) {
+            return true;
+        }
         matches!(&self.cur().kind, TokKind::Sym(k) if *k == s)
     }
 
     fn eat_sym(&mut self, s: &str) -> bool {
+        if s == ">" {
+            if self.pending_gt {
+                self.pending_gt = false;
+                return true;
+            }
+            if matches!(&self.cur().kind, TokKind::Sym(">>")) {
+                self.pos += 1;
+                self.pending_gt = true;
+                return true;
+            }
+        }
         if self.check_sym(s) {
             self.pos += 1;
             true
@@ -100,61 +122,108 @@ impl<'a> Parser<'a> {
 
     fn parse_attrs(&mut self) -> Result<Vec<Attr>, (usize, String)> {
         let mut attrs = Vec::new();
-        while self.eat_sym("@") {
-            let name = self.expect_ident()?;
-            let mut args = Vec::new();
-            if self.eat_sym("(") {
-                let mut depth = 1usize;
-                let mut cur_arg = String::new();
-                while !self.is_eof() && depth > 0 {
-                    if self.check_sym("(") {
-                        depth += 1;
-                        cur_arg.push('(');
-                        self.pos += 1;
-                    } else if self.check_sym(")") {
-                        depth -= 1;
-                        self.pos += 1;
-                        if depth == 0 {
+        loop {
+            if self.eat_sym("@") {
+                let name = self.expect_ident()?;
+                let mut args = Vec::new();
+                if self.eat_sym("(") {
+                    let mut depth = 1usize;
+                    let mut cur_arg = String::new();
+                    while !self.is_eof() && depth > 0 {
+                        if self.check_sym("(") {
+                            depth += 1;
+                            cur_arg.push('(');
+                            self.pos += 1;
+                        } else if self.check_sym(")") {
+                            depth -= 1;
+                            self.pos += 1;
+                            if depth == 0 {
+                                let t = cur_arg.trim();
+                                if !t.is_empty() {
+                                    args.push(t.to_owned());
+                                }
+                                break;
+                            }
+                            cur_arg.push(')');
+                        } else if depth == 1 && self.eat_sym(",") {
                             let t = cur_arg.trim();
                             if !t.is_empty() {
                                 args.push(t.to_owned());
                             }
-                            break;
-                        }
-                        cur_arg.push(')');
-                    } else if depth == 1 && self.eat_sym(",") {
-                        let t = cur_arg.trim();
-                        if !t.is_empty() {
-                            args.push(t.to_owned());
-                        }
-                        cur_arg.clear();
-                    } else {
-                        match &self.cur().kind {
-                            TokKind::Ident(s) | TokKind::Int(s) | TokKind::Float(s) | TokKind::Char(s) => {
-                                cur_arg.push_str(s);
+                            cur_arg.clear();
+                        } else {
+                            match &self.cur().kind {
+                                TokKind::Ident(s) | TokKind::Int(s) | TokKind::Float(s) | TokKind::Char(s) => {
+                                    cur_arg.push_str(s);
+                                }
+                                TokKind::Str(s) => cur_arg.push_str(s),
+                                TokKind::Sym(s) => cur_arg.push_str(s),
+                                TokKind::Eof => break,
                             }
-                            TokKind::Str(s) => cur_arg.push_str(s),
-                            TokKind::Sym(s) => cur_arg.push_str(s),
-                            TokKind::Eof => break,
+                            self.pos += 1;
                         }
+                    }
+                }
+                attrs.push(Attr { name, args });
+            } else if self.eat_sym("#") {
+                let _ = self.eat_sym("!");
+                if self.eat_sym("[") {
+                    let mut depth = 1usize;
+                    while !self.is_eof() && depth > 0 {
+                        if self.eat_sym("[") {
+                            depth += 1;
+                        } else if self.eat_sym("]") {
+                            depth -= 1;
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                }
+                attrs.push(Attr {
+                    name: "attr".to_owned(),
+                    args: Vec::new(),
+                });
+            } else {
+                break;
+            }
+        }
+        Ok(attrs)
+    }
+
+    fn eat_visibility(&mut self) -> bool {
+        if self.eat_kw("pub") {
+            if self.eat_sym("(") {
+                let mut depth = 1usize;
+                while !self.is_eof() && depth > 0 {
+                    if self.eat_sym("(") {
+                        depth += 1;
+                    } else if self.eat_sym(")") {
+                        depth -= 1;
+                    } else {
                         self.pos += 1;
                     }
                 }
             }
-            attrs.push(Attr { name, args });
+            true
+        } else {
+            self.eat_kw("priv");
+            false
         }
-        Ok(attrs)
+    }
+
+    fn skip_where_clause(&mut self) {
+        if !self.eat_kw("where") {
+            return;
+        }
+        while !self.is_eof() && !self.check_sym("{") && !self.check_sym(";") {
+            self.pos += 1;
+        }
     }
 
     fn parse_item(&mut self) -> Result<Item, (usize, String)> {
         let attrs = self.parse_attrs()?;
         let line = self.line();
-        let is_pub = if self.eat_kw("pub") {
-            true
-        } else {
-            self.eat_kw("priv");
-            false
-        };
+        let is_pub = self.eat_visibility();
 
         if self.eat_kw("struct") {
             return Ok(Item::Struct(self.parse_struct(attrs, is_pub, line)?));
@@ -187,7 +256,24 @@ impl<'a> Parser<'a> {
                     path.push("*".to_owned());
                     break;
                 }
+                if self.eat_sym("{") {
+                    let mut depth = 1usize;
+                    while !self.is_eof() && depth > 0 {
+                        if self.eat_sym("{") {
+                            depth += 1;
+                        } else if self.eat_sym("}") {
+                            depth -= 1;
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                    path.push("{...}".to_owned());
+                    break;
+                }
                 path.push(self.expect_ident()?);
+            }
+            if self.eat_kw("as") {
+                let _ = self.expect_ident()?;
             }
             self.eat_sym(";");
             return Ok(Item::Use(path, line));
@@ -215,6 +301,7 @@ impl<'a> Parser<'a> {
             }));
         }
         if self.eat_kw("impl") {
+            let _impl_gens = self.parse_generics()?;
             let first = self.parse_type()?;
             let (trait_name, target) = if self.eat_kw("for") {
                 let t = self.parse_type()?;
@@ -226,6 +313,7 @@ impl<'a> Parser<'a> {
             } else {
                 (None, first)
             };
+            self.skip_where_clause();
             self.expect_sym("{")?;
             let mut methods = Vec::new();
             while !self.is_eof() && !self.check_sym("}") {
@@ -234,12 +322,7 @@ impl<'a> Parser<'a> {
                 }
                 let mattrs = self.parse_attrs()?;
                 let mline = self.line();
-                let mpub = if self.eat_kw("pub") {
-                    true
-                } else {
-                    self.eat_kw("priv");
-                    false
-                };
+                let mpub = self.eat_visibility();
                 if self.eat_kw("fn") {
                     methods.push(self.parse_fn(mattrs, mpub, mline)?);
                 } else {
@@ -365,27 +448,46 @@ impl<'a> Parser<'a> {
     ) -> Result<StructDecl, (usize, String)> {
         let name = self.expect_ident()?;
         let generics = self.parse_generics()?;
-        self.expect_sym("{")?;
+        self.skip_where_clause();
         let mut fields = Vec::new();
-        while !self.is_eof() && !self.check_sym("}") {
-            let fpub = if self.eat_kw("pub") {
-                true
-            } else {
-                self.eat_kw("priv");
-                false
-            };
-            let fname = self.expect_ident()?;
-            self.expect_sym(":")?;
-            let ty = self.parse_type()?;
-            fields.push(FieldDecl {
-                is_pub: fpub,
-                name: fname,
-                ty,
-            });
-            self.eat_sym(",");
+        if self.eat_sym("(") {
+            let mut idx = 0usize;
+            while !self.is_eof() && !self.check_sym(")") {
+                let _fattrs = self.parse_attrs()?;
+                let fpub = self.eat_visibility();
+                let ty = self.parse_type()?;
+                fields.push(FieldDecl {
+                    is_pub: fpub,
+                    name: format!("f{idx}"),
+                    ty,
+                });
+                idx += 1;
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
             self.eat_sym(";");
+        } else if self.eat_sym(";") || !self.check_sym("{") {
+            let _ = self.eat_sym(";");
+        } else {
+            self.expect_sym("{")?;
+            while !self.is_eof() && !self.check_sym("}") {
+                let _fattrs = self.parse_attrs()?;
+                let fpub = self.eat_visibility();
+                let fname = self.expect_ident()?;
+                self.expect_sym(":")?;
+                let ty = self.parse_type()?;
+                fields.push(FieldDecl {
+                    is_pub: fpub,
+                    name: fname,
+                    ty,
+                });
+                self.eat_sym(",");
+                self.eat_sym(";");
+            }
+            self.expect_sym("}")?;
         }
-        self.expect_sym("}")?;
         Ok(StructDecl {
             attrs,
             is_pub,
@@ -404,9 +506,11 @@ impl<'a> Parser<'a> {
     ) -> Result<EnumDecl, (usize, String)> {
         let name = self.expect_ident()?;
         let generics = self.parse_generics()?;
+        self.skip_where_clause();
         self.expect_sym("{")?;
         let mut variants = Vec::new();
         while !self.is_eof() && !self.check_sym("}") {
+            let _vattrs = self.parse_attrs()?;
             let vname = self.expect_ident()?;
             let mut tuple_fields = Vec::new();
             let mut struct_fields = Vec::new();
@@ -467,8 +571,10 @@ impl<'a> Parser<'a> {
         self.expect_sym("(")?;
         let mut params = Vec::new();
         while !self.is_eof() && !self.check_sym(")") {
+            let _pattrs = self.parse_attrs()?;
+            let _is_ref = self.eat_sym("&") || self.eat_kw("ref");
             let is_mut = self.eat_kw("mut");
-            let is_take = self.eat_kw("take");
+            let is_take = self.eat_kw("take") || self.eat_kw("move");
             let pname = self.expect_ident()?;
             let ty = if self.eat_sym(":") {
                 Some(self.parse_type()?)
@@ -496,6 +602,18 @@ impl<'a> Parser<'a> {
                 needs.extend(self.parse_cap_clause("needs")?);
             } else if self.check_kw("fails") {
                 fails.extend(self.parse_cap_clause("fails")?);
+            } else if self.eat_sym("/") {
+                if self.eat_sym("{") {
+                    while !self.is_eof() && !self.check_sym("}") {
+                        needs.push(self.parse_dotted_name()?);
+                        self.eat_sym(",");
+                    }
+                    self.expect_sym("}")?;
+                } else {
+                    needs.push(self.parse_dotted_name()?);
+                }
+            } else if self.check_kw("where") {
+                self.skip_where_clause();
             } else {
                 break;
             }
@@ -547,6 +665,30 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, (usize, String)> {
+        if self.eat_sym("&") {
+            let _ = self.eat_kw("mut");
+            return self.parse_type();
+        }
+        if self.eat_sym("*") {
+            let _ = self.eat_kw("const") || self.eat_kw("mut");
+            return self.parse_type();
+        }
+        if self.eat_sym("!") {
+            return Ok(TypeExpr::Path {
+                segments: vec!["never".to_owned()],
+                args: Vec::new(),
+            });
+        }
+        if self.eat_sym("?") {
+            let inner = self.parse_type()?;
+            return Ok(TypeExpr::Path {
+                segments: vec!["Option".to_owned()],
+                args: vec![inner],
+            });
+        }
+        if self.eat_kw("dyn") || self.eat_kw("impl") {
+            return self.parse_type();
+        }
         if self.eat_sym("[") {
             let elem = self.parse_type()?;
             if self.eat_sym(";") {
@@ -577,7 +719,7 @@ impl<'a> Parser<'a> {
             });
         }
         let mut segments = vec![self.expect_ident()?];
-        while self.eat_sym(".") {
+        while self.eat_sym(".") || self.eat_sym("::") {
             segments.push(self.expect_ident()?);
         }
         let mut args = Vec::new();
@@ -590,7 +732,30 @@ impl<'a> Parser<'a> {
             }
             self.expect_sym(">")?;
         }
-        Ok(TypeExpr::Path { segments, args })
+        // Blood v0.0.27 function type syntax `fn(A, B) -> R` (and `/ { Eff }`).
+        if segments.len() == 1 && segments[0] == "fn" && self.eat_sym("(") {
+            let mut depth = 1usize;
+            while !self.is_eof() && depth > 0 {
+                if self.eat_sym("(") {
+                    depth += 1;
+                } else if self.eat_sym(")") {
+                    depth -= 1;
+                } else {
+                    self.pos += 1;
+                }
+            }
+            if self.eat_sym("->") {
+                let _ = self.parse_type()?;
+            }
+        }
+        let mut ty = TypeExpr::Path { segments, args };
+        if self.eat_sym("?") {
+            ty = TypeExpr::Path {
+                segments: vec!["Option".to_owned()],
+                args: vec![ty],
+            };
+        }
+        Ok(ty)
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, (usize, String)> {
@@ -641,6 +806,11 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Fail(expr, line));
         }
         if self.eat_kw("break") {
+            let _ = if !self.check_sym(";") && !self.check_sym("}") && self.cur().line == line {
+                Some(self.parse_expr(true)?)
+            } else {
+                None
+            };
             self.eat_sym(";");
             return Ok(Stmt::Break(line));
         }
@@ -692,8 +862,25 @@ impl<'a> Parser<'a> {
                 line,
             });
         }
+        if self.eat_kw("loop") {
+            let body = self.parse_block()?;
+            return Ok(Stmt::While {
+                cond: Expr::Bool(true, line),
+                body,
+                line,
+            });
+        }
+        if self.is_if_let() {
+            return Ok(Stmt::Expr(self.parse_if_let_expr(line, false)?));
+        }
         if self.eat_kw("while") {
-            let cond = self.parse_expr(false)?;
+            let cond = if self.eat_kw("let") {
+                let _pat = self.parse_pattern()?;
+                self.expect_sym("=")?;
+                self.parse_expr(false)?
+            } else {
+                self.parse_expr(false)?
+            };
             let body = self.parse_block()?;
             return Ok(Stmt::While { cond, body, line });
         }
@@ -837,6 +1024,10 @@ impl<'a> Parser<'a> {
                 lhs = Expr::Is(Box::new(lhs), Box::new(pat), line);
                 continue;
             }
+            if min_prec <= 13 && self.eat_kw("as") {
+                let _ty = self.parse_type()?;
+                continue;
+            }
             let Some((op, prec)) = self.peek_binop() else {
                 break;
             };
@@ -876,6 +1067,16 @@ impl<'a> Parser<'a> {
         let line = self.line();
         if self.eat_sym("-") {
             return Ok(Expr::Unary("-", Box::new(self.parse_unary(allow_struct)?), line));
+        }
+        if self.eat_sym("&") {
+            let _ = self.eat_kw("mut");
+            return self.parse_unary(allow_struct);
+        }
+        if self.eat_sym("*") {
+            return self.parse_unary(allow_struct);
+        }
+        if self.eat_sym("..") || self.eat_sym("..=") {
+            return self.parse_unary(allow_struct);
         }
         if self.eat_sym("!") {
             return Ok(Expr::Unary("!", Box::new(self.parse_unary(allow_struct)?), line));
@@ -979,6 +1180,18 @@ impl<'a> Parser<'a> {
                         );
                     }
                 }
+                TokKind::Sym(">>") => {
+                    if depth < 2 {
+                        return false;
+                    }
+                    depth -= 2;
+                    if depth == 0 {
+                        return matches!(
+                            self.toks.get(i + 1).map(|t| &t.kind),
+                            Some(TokKind::Sym("("))
+                        );
+                    }
+                }
                 TokKind::Sym(";") | TokKind::Sym("{") | TokKind::Sym("}") | TokKind::Eof => {
                     return false;
                 }
@@ -1018,8 +1231,41 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
+    fn is_if_let(&self) -> bool {
+        self.check_kw("if")
+            && self
+                .peek(1)
+                .is_some_and(|t| matches!(&t.kind, TokKind::Ident(s) if s == "let"))
+    }
+
+    fn parse_if_let_expr(&mut self, line: usize, allow_struct: bool) -> Result<Expr, ParseErr> {
+        self.pos += 2;
+        let _pat = self.parse_pattern()?;
+        self.expect_sym("=")?;
+        let scrut = self.parse_expr(false)?;
+        let mut body = vec![Stmt::Expr(scrut)];
+        body.extend(self.parse_block()?);
+        if self.eat_kw("else") {
+            if self.check_sym("{") {
+                let _ = self.parse_block()?;
+            } else if self.check_kw("if") {
+                let _ = self.parse_primary(allow_struct)?;
+            } else {
+                return Err((self.line(), "expected `{` or `if` after `else`".to_owned()));
+            }
+        }
+        Ok(Expr::SpecialBlock {
+            kind: "if_let".to_owned(),
+            body,
+            line,
+        })
+    }
+
     fn parse_primary(&mut self, allow_struct: bool) -> Result<Expr, (usize, String)> {
         let line = self.line();
+        if self.is_if_let() {
+            return self.parse_if_let_expr(line, allow_struct);
+        }
         if self.eat_kw("if") {
             let cond = self.parse_expr(false)?;
             let then_body = self.parse_block()?;
@@ -1048,7 +1294,40 @@ impl<'a> Parser<'a> {
                 line,
             });
         }
-        for kw in ["handler", "resume", "unsafe", "comptime"] {
+        if self.check_sym("||") || self.check_sym("|") || (self.check_kw("move") && self.peek(1).is_some_and(|t| matches!(t.kind, TokKind::Sym("|") | TokKind::Sym("||")))) {
+            let _ = self.eat_kw("move");
+            let mut body_stmts = Vec::new();
+            if self.eat_sym("||") {
+                // zero-arg closure
+            } else {
+                self.expect_sym("|")?;
+                while !self.is_eof() && !self.check_sym("|") {
+                    let _ = self.eat_kw("mut");
+                    let _ = self.parse_pattern()?;
+                    if self.eat_sym(":") {
+                        let _ = self.parse_type()?;
+                    }
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym("|")?;
+            }
+            if self.eat_sym("->") {
+                let _ = self.parse_type()?;
+            }
+            if self.check_sym("{") {
+                body_stmts = self.parse_block()?;
+            } else {
+                body_stmts.push(Stmt::Expr(self.parse_expr(allow_struct)?));
+            }
+            return Ok(Expr::SpecialBlock {
+                kind: "closure".to_owned(),
+                body: body_stmts,
+                line,
+            });
+        }
+        for kw in ["handler", "resume", "unsafe", "comptime", "perform"] {
             if self.eat_kw(kw) {
                 let body = if self.check_sym("{") {
                     self.parse_block()?
@@ -1163,6 +1442,11 @@ impl<'a> Parser<'a> {
         self.expect_sym("{")?;
         let mut fields = Vec::new();
         while !self.is_eof() && !self.check_sym("}") {
+            if self.eat_sym("..") {
+                let _ = self.parse_expr(true)?;
+                self.eat_sym(",");
+                break;
+            }
             let fname = self.expect_ident()?;
             let val = if self.eat_sym(":") {
                 self.parse_expr(true)?
@@ -1184,6 +1468,9 @@ impl<'a> Parser<'a> {
             // Consume Blood or-pattern alternatives (`'P' | 'X' | '^' => ...`).
             while self.eat_sym("|") {
                 let _ = self.parse_pattern()?;
+            }
+            if self.eat_kw("if") {
+                let _guard = self.parse_expr(false)?;
             }
             self.expect_sym("=>")?;
             let line = self.line();
