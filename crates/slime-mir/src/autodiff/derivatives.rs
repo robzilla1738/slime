@@ -166,6 +166,17 @@ fn is_neg_zero(ctx: &mut EmitCtx<'_>, x: Operand, ty: &Type) -> LocalId {
     }
 }
 
+/// A nonzero numeric literal rules out opposite signed-zero ties and
+/// double NaN. The active value wins an ordered comparison, including
+/// equality only on the left. A dynamic NaN always loses to the literal.
+fn ordered_nonzero_literal(value: &Operand) -> bool {
+    match value {
+        Operand::Const(ConstValue::F32(c)) => *c != 0.0 && !c.is_nan(),
+        Operand::Const(ConstValue::F64(c)) => *c != 0.0 && !c.is_nan(),
+        _ => false,
+    }
+}
+
 /// Returns `(pick_b, both_nan)` matching `slime_mir::semantics::min_f32/max_f32/min_f64/max_f64`.
 fn extrema_selector(
     ctx: &mut EmitCtx<'_>,
@@ -728,6 +739,28 @@ pub fn emit_reverse_binop(
             (da, db)
         }
         BinOp::FMin | BinOp::FMax => {
+            let selector = match (want_lhs, want_rhs) {
+                (true, false) if ordered_nonzero_literal(&rhs) => {
+                    Some(if op == BinOp::FMax { BinOp::Ge } else { BinOp::Le })
+                }
+                (false, true) if ordered_nonzero_literal(&lhs) => {
+                    Some(if op == BinOp::FMax { BinOp::Lt } else { BinOp::Gt })
+                }
+                _ => None,
+            };
+            if let Some(compare) = selector {
+                let selected = ctx.binop(compare, Type::Bool, lhs, rhs);
+                let partial = ctx.select_val(
+                    Operand::copy_local(selected),
+                    out_ty.clone(),
+                    |_| Operand::copy_local(gl),
+                    |_| fzero(out_ty),
+                );
+                return (
+                    want_lhs.then(|| Operand::copy_local(partial)),
+                    want_rhs.then(|| Operand::copy_local(partial)),
+                );
+            }
             let (pick_b, both_nan) = extrema_selector(ctx, lhs, rhs, out_ty, op == BinOp::FMax);
             let da = want_lhs.then(|| {
                 let r = ctx.select_val(
