@@ -1247,7 +1247,7 @@ fn fifty_diverse_mir_programs_match_finite_differences() {
     );
     verified += 1;
 
-    // p40: Immutable Ref parameter in forward + reverse.
+    // p40: Immutable Ref parameter in forward + reverse, executed in VM.
     {
         let mut m = Module::new("p40_ref_param");
         let (fid, b) = new_fn(&mut m, "sq_ref", &[("p", Type::Ref { mutable: false, inner: Box::new(Type::F64) })], Type::F64);
@@ -1256,13 +1256,62 @@ fn fifty_diverse_mir_programs_match_finite_differences() {
         set_ret(&mut m, fid, b, Operand::copy_local(y));
         let fwd = build_forward_jvp(&mut m, fid, &AutodiffOptions::default()).expect("fwd");
         let rev = build_reverse_grad(&mut m, fid, &AutodiffOptions::default()).expect("rev");
+        assert_eq!(m.functions[fwd.func_id.index()].param_count, 2);
+        assert_eq!(m.functions[rev.func_id.index()].param_count, 2);
+
+        let f_ref_ty = Type::Ref { mutable: false, inner: Box::new(Type::F64) };
+        let m_ref_ty = Type::Ref { mutable: true, inner: Box::new(Type::F64) };
+        let (w_fwd, wb) = new_fn(&mut m, "run_p40_fwd", &[("x", Type::F64), ("dx", Type::F64)], Type::Tuple(vec![Type::F64, Type::F64]));
+        let pr = local(&mut m, w_fwd, "pr", f_ref_ty.clone());
+        let dpr = local(&mut m, w_fwd, "dpr", f_ref_ty.clone());
+        let fout = local(&mut m, w_fwd, "fout", Type::Tuple(vec![Type::F64, Type::F64]));
+        let wb2 = m.functions[w_fwd.index()].add_block();
+        push_assign(&mut m, w_fwd, wb, pr, Rvalue::Borrow { mutable: false, place: Place::local(LocalId(0)) });
+        push_assign(&mut m, w_fwd, wb, dpr, Rvalue::Borrow { mutable: false, place: Place::local(LocalId(1)) });
+        m.functions[w_fwd.index()].blocks[wb.index()].set_term(Terminator::Call {
+            callee: Operand::FuncRef(fwd.func_id),
+            args: vec![Operand::copy_local(pr), Operand::copy_local(dpr)],
+            dst: Some(Place::local(fout)),
+            next: wb2,
+            span: sp(),
+        });
+        set_ret(&mut m, w_fwd, wb2, Operand::copy_local(fout));
+
+        let (w_rev, rb) = new_fn(&mut m, "run_p40_rev", &[("x", Type::F64)], Type::Tuple(vec![Type::F64, Type::F64]));
+        let dx_slot = local(&mut m, w_rev, "dx_slot", Type::F64);
+        let r_pr = local(&mut m, w_rev, "r_pr", f_ref_ty);
+        let r_adj = local(&mut m, w_rev, "r_adj", m_ref_ty);
+        let rout = local(&mut m, w_rev, "rout", Type::Tuple(vec![Type::F64, Type::Unit]));
+        let rpair = local(&mut m, w_rev, "rpair", Type::Tuple(vec![Type::F64, Type::F64]));
+        let rb2 = m.functions[w_rev.index()].add_block();
+        push_assign(&mut m, w_rev, rb, dx_slot, Rvalue::Use(Operand::Const(ConstValue::F64(0.0))));
+        push_assign(&mut m, w_rev, rb, r_pr, Rvalue::Borrow { mutable: false, place: Place::local(LocalId(0)) });
+        push_assign(&mut m, w_rev, rb, r_adj, Rvalue::Borrow { mutable: true, place: Place::local(dx_slot) });
+        m.functions[w_rev.index()].blocks[rb.index()].set_term(Terminator::Call {
+            callee: Operand::FuncRef(rev.func_id),
+            args: vec![Operand::copy_local(r_pr), Operand::Move(Place::local(r_adj))],
+            dst: Some(Place::local(rout)),
+            next: rb2,
+            span: sp(),
+        });
+        push_assign(&mut m, w_rev, rb2, rpair, Rvalue::Aggregate {
+            kind: AggregateKind::Tuple,
+            operands: vec![Operand::Copy(Place::local(rout).field(0)), Operand::copy_local(dx_slot)],
+        });
+        set_ret(&mut m, w_rev, rb2, Operand::copy_local(rpair));
+
         verify_all(&mut m).expect("verify ref param");
-        assert!(m.functions[fwd.func_id.index()].param_count == 2);
-        assert!(m.functions[rev.func_id.index()].param_count == 2);
+        let x = 2.75_f64;
+        let (fy, fdy) = as_pair(run_vm(&m, "run_p40_fwd", vec![Value::F64(x), Value::F64(1.0)]).0);
+        let (ry, rdx) = as_pair(run_vm(&m, "run_p40_rev", vec![Value::F64(x)]).0);
+        assert_eq!(as_f64(&fy).to_bits(), (x * x).to_bits());
+        assert_eq!(as_f64(&ry).to_bits(), (x * x).to_bits());
+        assert_close("p40_ref_param[fwd]", as_f64(&fdy), 2.0 * x, 1e-12, 1e-12);
+        assert_close("p40_ref_param[rev]", as_f64(&rdx), 2.0 * x, 1e-12, 1e-12);
         verified += 1;
     }
 
-    // p41: Immutable ColumnsView projection parameter verified by both forward and reverse.
+    // p41: Immutable ColumnsView projection parameter verified in VM for both forward and reverse.
     {
         let mut m = Module::new("p41_columns_view");
         let row = m.add_struct(StructDef {
@@ -1278,7 +1327,7 @@ fn fifty_diverse_mir_programs_match_finite_differences() {
         });
         let etid = m.add_table_type("Particle", Type::Struct(row));
         let cv_ty = Type::ColumnsView { mutable: false, elem_type: etid, fields: vec![0] };
-        let (fid, b) = new_fn(&mut m, "cv_fn", &[("view", cv_ty)], Type::F64);
+        let (fid, b) = new_fn(&mut m, "cv_fn", &[("view", cv_ty.clone())], Type::F64);
         let col = local(&mut m, fid, "col", Type::Slice { mutable: false, elem: Box::new(Type::F64) });
         let i0 = local(&mut m, fid, "i0", Type::U32);
         let y = local(&mut m, fid, "y", Type::F64);
@@ -1290,9 +1339,76 @@ fn fifty_diverse_mir_programs_match_finite_differences() {
             rhs: Operand::Copy(Place::local(col).index(i0)),
         });
         set_ret(&mut m, fid, b, Operand::copy_local(y));
-        let _fwd = build_forward_jvp(&mut m, fid, &AutodiffOptions::default()).expect("fwd cv");
-        let _rev = build_reverse_grad(&mut m, fid, &AutodiffOptions::default()).expect("rev cv");
+        let fwd = build_forward_jvp(&mut m, fid, &AutodiffOptions::default()).expect("fwd cv");
+        let rev = build_reverse_grad(&mut m, fid, &AutodiffOptions::default()).expect("rev cv");
+
+        let f_slice_ty = Type::Slice { mutable: false, elem: Box::new(Type::F64) };
+        let m_slice_ty = Type::Slice { mutable: true, elem: Box::new(Type::F64) };
+        let arr1_ty = Type::Array(Box::new(Type::F64), 1);
+
+        let (w_fwd, wb) = new_fn(&mut m, "run_p41_fwd", &[("x0", Type::F64), ("dx0", Type::F64)], Type::Tuple(vec![Type::F64, Type::F64]));
+        let cols_f = local(&mut m, w_fwd, "cols", Type::Columns(etid));
+        let pt_f = local(&mut m, w_fwd, "pt", Type::Struct(row));
+        let view_f = local(&mut m, w_fwd, "view", cv_ty.clone());
+        let darr_f = local(&mut m, w_fwd, "darr", arr1_ty.clone());
+        let dsl_f = local(&mut m, w_fwd, "dsl", f_slice_ty);
+        let fout = local(&mut m, w_fwd, "fout", Type::Tuple(vec![Type::F64, Type::F64]));
+        let wb2 = m.functions[w_fwd.index()].add_block();
+        push_assign(&mut m, w_fwd, wb, cols_f, Rvalue::ColumnsNew { elem_type: etid, capacity: Operand::Const(ConstValue::U32(1)) });
+        push_assign(&mut m, w_fwd, wb, pt_f, Rvalue::Aggregate { kind: AggregateKind::Struct(row), operands: vec![Operand::copy_local(LocalId(0)), Operand::Const(ConstValue::U32(7))] });
+        m.functions[w_fwd.index()].blocks[wb.index()].push(Statement::ColumnsPush { columns: Place::local(cols_f), value: Operand::copy_local(pt_f), span: sp() });
+        push_assign(&mut m, w_fwd, wb, view_f, Rvalue::ColumnsProject { columns: Place::local(cols_f), fields: vec![0], mutable: false });
+        push_assign(&mut m, w_fwd, wb, darr_f, Rvalue::Aggregate { kind: AggregateKind::Array(Type::F64), operands: vec![Operand::copy_local(LocalId(1))] });
+        push_assign(&mut m, w_fwd, wb, dsl_f, Rvalue::Subslice { place: Place::local(darr_f), start: Operand::Const(ConstValue::U64(0)), end: Operand::Const(ConstValue::U64(1)), mutable: false });
+        m.functions[w_fwd.index()].blocks[wb.index()].set_term(Terminator::Call {
+            callee: Operand::FuncRef(fwd.func_id),
+            args: vec![Operand::copy_local(view_f), Operand::copy_local(dsl_f)],
+            dst: Some(Place::local(fout)),
+            next: wb2,
+            span: sp(),
+        });
+        m.functions[w_fwd.index()].blocks[wb2.index()].push(Statement::Drop { place: Place::local(cols_f), span: sp() });
+        set_ret(&mut m, w_fwd, wb2, Operand::copy_local(fout));
+
+        let (w_rev, rb) = new_fn(&mut m, "run_p41_rev", &[("x0", Type::F64)], Type::Tuple(vec![Type::F64, Type::F64]));
+        let cols_r = local(&mut m, w_rev, "cols", Type::Columns(etid));
+        let pt_r = local(&mut m, w_rev, "pt", Type::Struct(row));
+        let view_r = local(&mut m, w_rev, "view", cv_ty);
+        let darr_r = local(&mut m, w_rev, "darr", arr1_ty);
+        let dsl_r = local(&mut m, w_rev, "dsl", m_slice_ty);
+        let ri0 = local(&mut m, w_rev, "i0", Type::U32);
+        let rout = local(&mut m, w_rev, "rout", Type::Tuple(vec![Type::F64, Type::Unit]));
+        let rpair = local(&mut m, w_rev, "rpair", Type::Tuple(vec![Type::F64, Type::F64]));
+        let rb2 = m.functions[w_rev.index()].add_block();
+        push_assign(&mut m, w_rev, rb, cols_r, Rvalue::ColumnsNew { elem_type: etid, capacity: Operand::Const(ConstValue::U32(1)) });
+        push_assign(&mut m, w_rev, rb, pt_r, Rvalue::Aggregate { kind: AggregateKind::Struct(row), operands: vec![Operand::copy_local(LocalId(0)), Operand::Const(ConstValue::U32(7))] });
+        m.functions[w_rev.index()].blocks[rb.index()].push(Statement::ColumnsPush { columns: Place::local(cols_r), value: Operand::copy_local(pt_r), span: sp() });
+        push_assign(&mut m, w_rev, rb, view_r, Rvalue::ColumnsProject { columns: Place::local(cols_r), fields: vec![0], mutable: false });
+        push_assign(&mut m, w_rev, rb, darr_r, Rvalue::Aggregate { kind: AggregateKind::Array(Type::F64), operands: vec![Operand::Const(ConstValue::F64(0.0))] });
+        push_assign(&mut m, w_rev, rb, dsl_r, Rvalue::Subslice { place: Place::local(darr_r), start: Operand::Const(ConstValue::U64(0)), end: Operand::Const(ConstValue::U64(1)), mutable: true });
+        m.functions[w_rev.index()].blocks[rb.index()].set_term(Terminator::Call {
+            callee: Operand::FuncRef(rev.func_id),
+            args: vec![Operand::copy_local(view_r), Operand::Move(Place::local(dsl_r))],
+            dst: Some(Place::local(rout)),
+            next: rb2,
+            span: sp(),
+        });
+        push_assign(&mut m, w_rev, rb2, ri0, Rvalue::Use(Operand::Const(ConstValue::U32(0))));
+        push_assign(&mut m, w_rev, rb2, rpair, Rvalue::Aggregate {
+            kind: AggregateKind::Tuple,
+            operands: vec![Operand::Copy(Place::local(rout).field(0)), Operand::Copy(Place::local(darr_r).index(ri0))],
+        });
+        m.functions[w_rev.index()].blocks[rb2.index()].push(Statement::Drop { place: Place::local(cols_r), span: sp() });
+        set_ret(&mut m, w_rev, rb2, Operand::copy_local(rpair));
+
         verify_all(&mut m).expect("verify cv");
+        let x0 = 3.25_f64;
+        let (fy, fdy) = as_pair(run_vm(&m, "run_p41_fwd", vec![Value::F64(x0), Value::F64(1.0)]).0);
+        let (ry, rdx) = as_pair(run_vm(&m, "run_p41_rev", vec![Value::F64(x0)]).0);
+        assert_eq!(as_f64(&fy).to_bits(), (x0 * x0).to_bits());
+        assert_eq!(as_f64(&ry).to_bits(), (x0 * x0).to_bits());
+        assert_close("p41_columns_view[fwd]", as_f64(&fdy), 2.0 * x0, 1e-12, 1e-12);
+        assert_close("p41_columns_view[rev]", as_f64(&rdx), 2.0 * x0, 1e-12, 1e-12);
         verified += 1;
     }
 
@@ -1639,11 +1755,23 @@ fn memory_budget_checkpointing_matches_unlimited_exactly() {
             verify_all(&mut bm).expect("verify checkpointed");
             assert_eq!(bounded.stats.checkpointed_loops, 1);
             assert!(bounded.stats.tape_is_stack_only);
+            let f = &bm.functions[bounded.func_id.index()];
+            let actual_locals_bytes: usize = ["__ad_cp_buf", "__ad_win_buf", "__ad_cur_fr", "__ad_exit_fr"]
+                .into_iter()
+                .map(|nm| {
+                    let l = f.locals.iter().find(|l| l.name == nm).expect(nm);
+                    slime_mir::layout::type_size_align(&bm, &l.ty, slime_mir::LayoutRule::Abi)
+                        .expect("layout")
+                        .0 as usize
+                })
+                .sum();
+            assert_eq!(
+                bounded.stats.estimated_tape_bytes, actual_locals_bytes,
+                "steps={steps} budget={budget}: estimated_tape_bytes must include cp_buf + win_buf + iter_frame + exit_frame"
+            );
             assert!(
-                bounded.stats.estimated_tape_bytes <= budget,
-                "estimated {} > budget {}",
-                bounded.stats.estimated_tape_bytes,
-                budget
+                actual_locals_bytes <= budget,
+                "actual {actual_locals_bytes} > budget {budget}"
             );
             let (bv, _) = run_vm(&bm, &bounded.func_name, vec![Value::F64(0.68)]);
             let (by, bdx) = as_pair(bv);
@@ -1688,6 +1816,7 @@ fn reverse_pass_cost_ratio_report_and_budget() {
             fid
         }), 1.3),
         ("projectile_50", Box::new(|m| build_projectile(m, 50)), 0.72),
+        ("projectile_100", Box::new(|m| build_projectile(m, 100)), 0.72),
     ];
 
     for (name, builder, x) in cases {
@@ -1939,5 +2068,247 @@ fn r2_review_defect_regressions() {
         let fwd = build_forward_jvp(&mut m, root, &AutodiffOptions::default()).expect("fwd multicol cv");
         assert_eq!(m.functions[fwd.func_id.index()].param_count, 3);
         verify_all(&mut m).expect("verify multicol cv callee");
+    }
+}
+
+#[test]
+fn closure_regressions_terminator_shadow_and_budget_frames() {
+    // 1. Live single-block borrow whose ONLY use is in `bb.terminator` (`asin(*r)`).
+    verify_scalar_1d_f64(
+        "term_only_borrow_shadow",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "asin_ref", &[("x", Type::F64)], Type::F64);
+            let r = local(m, fid, "r", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+            let y = local(m, fid, "y", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, r, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(0)) });
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(r).deref())],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            set_ret(m, fid, b2, Operand::copy_local(y));
+            fid
+        },
+        0.35,
+        1e-9,
+        1e-9,
+    );
+
+    // 2. Chained reborrow whose last use is in `bb.terminator`: `r1 = &mut x; r2 = &mut *r1; asin(*r2)`.
+    verify_scalar_1d_f64(
+        "term_chained_reborrow_shadow",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "asin_reref", &[("x", Type::F64)], Type::F64);
+            let rty = Type::Ref { mutable: true, inner: Box::new(Type::F64) };
+            let r1 = local(m, fid, "r1", rty.clone());
+            let r2 = local(m, fid, "r2", rty);
+            let y = local(m, fid, "y", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, r1, Rvalue::Borrow { mutable: true, place: Place::local(LocalId(0)) });
+            push_assign(m, fid, b, r2, Rvalue::Borrow { mutable: true, place: Place::local(r1).deref() });
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(r2).deref())],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            set_ret(m, fid, b2, Operand::copy_local(y));
+            fid
+        },
+        0.45,
+        1e-9,
+        1e-9,
+    );
+
+    // 3. `plan_loop_budget` reserves 2 * frame_bytes for scalar `iter_frame` + `exit_frame`.
+    let err = slime_mir::autodiff::budget::plan_loop_budget(
+        MemoryBudget::Bytes(10 + 16 * 3 - 1),
+        16,
+        10,
+        true,
+        "tiny",
+        sp(),
+    )
+    .expect_err("budget must include iter_frame + exit_frame");
+    assert_eq!(err.code, "E_AD_BUDGET_EXCEEDED");
+    let ok = slime_mir::autodiff::budget::plan_loop_budget(
+        MemoryBudget::Bytes(10 + 16 * 3),
+        16,
+        10,
+        true,
+        "exact_min",
+        sp(),
+    )
+    .expect("exact minimum budget fits");
+    assert_eq!(ok.checkpoint_slots, 1);
+    assert_eq!(ok.window_iters, 1);
+    assert_eq!(ok.peak_bytes, 10 + 16 * 3);
+
+    // 4. Multi-loop CFG under `MemoryBudget::Bytes` reports honest per-loop ABI frame/state bytes.
+    {
+        let mut m = Module::new("multi_loop_budget");
+        let (fid, entry) = new_fn(&mut m, "two_loops", &[("x", Type::F64)], Type::F64);
+        let acc = local(&mut m, fid, "acc", Type::F64);
+        let i = local(&mut m, fid, "i", Type::I32);
+        let c = local(&mut m, fid, "c", Type::Bool);
+        let h1 = m.functions[fid.index()].add_block();
+        let b1 = m.functions[fid.index()].add_block();
+        let h2 = m.functions[fid.index()].add_block();
+        let b2 = m.functions[fid.index()].add_block();
+        let exit = m.functions[fid.index()].add_block();
+        push_assign(&mut m, fid, entry, acc, Rvalue::Use(Operand::copy_local(LocalId(0))));
+        push_assign(&mut m, fid, entry, i, Rvalue::Use(Operand::Const(ConstValue::I32(0))));
+        m.functions[fid.index()].blocks[entry.index()].set_term(Terminator::Goto(h1));
+        push_assign(&mut m, fid, h1, c, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(4)) });
+        m.functions[fid.index()].blocks[h1.index()].set_term(Terminator::Branch { cond: Operand::copy_local(c), then_block: b1, else_block: h2, span: sp() });
+        push_assign(&mut m, fid, b1, acc, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(acc), rhs: Operand::copy_local(LocalId(0)) });
+        push_assign(&mut m, fid, b1, i, Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(1)) });
+        m.functions[fid.index()].blocks[b1.index()].set_term(Terminator::Goto(h1));
+        push_assign(&mut m, fid, h2, c, Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(8)) });
+        m.functions[fid.index()].blocks[h2.index()].set_term(Terminator::Branch { cond: Operand::copy_local(c), then_block: b2, else_block: exit, span: sp() });
+        push_assign(&mut m, fid, b2, acc, Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(acc), rhs: Operand::copy_local(LocalId(0)) });
+        push_assign(&mut m, fid, b2, i, Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::I32(1)) });
+        m.functions[fid.index()].blocks[b2.index()].set_term(Terminator::Goto(h2));
+        set_ret(&mut m, fid, exit, Operand::copy_local(acc));
+
+        let err = build_reverse_grad(
+            &mut m,
+            fid,
+            &AutodiffOptions { memory_budget: MemoryBudget::Bytes(1024), ..Default::default() },
+        )
+        .expect_err("multi-loop budget exceeded");
+        assert_eq!(err.code, "E_AD_BUDGET_EXCEEDED");
+        assert!(err.message.contains("2 loops"), "unexpected message: {}", err.message);
+        assert!(err.message.contains("iter_frame/exit_frame"), "unexpected message: {}", err.message);
+        assert!(!err.message.contains("state=0 B"), "state bytes must be nonzero: {}", err.message);
+    }
+
+    // 5. Overwritten borrow index before terminator use: `arr=[x,0.2]; i=0; r=&mut arr[i]; i=1; y=asin(*r)`.
+    verify_scalar_1d_f64(
+        "term_borrow_index_overwritten",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "idx_ov", &[("x", Type::F64)], Type::F64);
+            let arr = local(m, fid, "arr", Type::Array(Box::new(Type::F64), 2));
+            let i = local(m, fid, "i", Type::U64);
+            let r = local(m, fid, "r", Type::Ref { mutable: true, inner: Box::new(Type::F64) });
+            let y = local(m, fid, "y", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, arr, Rvalue::Aggregate { kind: AggregateKind::Array(Type::F64), operands: vec![Operand::copy_local(LocalId(0)), Operand::Const(ConstValue::F64(0.2))] });
+            push_assign(m, fid, b, i, Rvalue::Use(Operand::Const(ConstValue::U64(0))));
+            push_assign(m, fid, b, r, Rvalue::Borrow { mutable: true, place: Place::local(arr).index(i) });
+            push_assign(m, fid, b, i, Rvalue::Use(Operand::Const(ConstValue::U64(1))));
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(r).deref())],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            set_ret(m, fid, b2, Operand::copy_local(y));
+            fid
+        },
+        0.4,
+        1e-9,
+        1e-9,
+    );
+
+    // 6. Overwritten subslice start before terminator use: `arr=[x,0.2,0.3]; s0=0; s=arr[s0..3]; s0=1; y=asin(s[0])`.
+    verify_scalar_1d_f64(
+        "term_subslice_start_overwritten",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "sub_ov", &[("x", Type::F64)], Type::F64);
+            let arr = local(m, fid, "arr", Type::Array(Box::new(Type::F64), 3));
+            let s0 = local(m, fid, "s0", Type::U64);
+            let i0 = local(m, fid, "i0", Type::U64);
+            let s = local(m, fid, "s", Type::Slice { mutable: true, elem: Box::new(Type::F64) });
+            let y = local(m, fid, "y", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, arr, Rvalue::Aggregate { kind: AggregateKind::Array(Type::F64), operands: vec![Operand::copy_local(LocalId(0)), Operand::Const(ConstValue::F64(0.2)), Operand::Const(ConstValue::F64(0.3))] });
+            push_assign(m, fid, b, s0, Rvalue::Use(Operand::Const(ConstValue::U64(0))));
+            push_assign(m, fid, b, i0, Rvalue::Use(Operand::Const(ConstValue::U64(0))));
+            push_assign(m, fid, b, s, Rvalue::Subslice { place: Place::local(arr), start: Operand::copy_local(s0), end: Operand::Const(ConstValue::U64(3)), mutable: true });
+            push_assign(m, fid, b, s0, Rvalue::Use(Operand::Const(ConstValue::U64(1))));
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(s).index(i0))],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            set_ret(m, fid, b2, Operand::copy_local(y));
+            fid
+        },
+        0.35,
+        1e-9,
+        1e-9,
+    );
+
+    // 7. Local immutable `&T` borrows must upgrade their reverse shadow adjoint ref to `mutable: true`.
+    verify_scalar_1d_f64(
+        "term_two_imm_aliases",
+        |m| {
+            let stub = add_intrinsic_stub(m, "__asin_f64", Type::F64, MirIntrinsic::FAsinF64);
+            let (fid, b) = new_fn(m, "imm_refs", &[("x", Type::F64)], Type::F64);
+            let rty = Type::Ref { mutable: false, inner: Box::new(Type::F64) };
+            let r1 = local(m, fid, "r1", rty.clone());
+            let r2 = local(m, fid, "r2", rty);
+            let y = local(m, fid, "y", Type::F64);
+            let z = local(m, fid, "z", Type::F64);
+            let b2 = m.functions[fid.index()].add_block();
+            push_assign(m, fid, b, r1, Rvalue::Borrow { mutable: false, place: Place::local(LocalId(0)) });
+            push_assign(m, fid, b, r2, Rvalue::Borrow { mutable: false, place: Place::local(LocalId(0)) });
+            m.functions[fid.index()].blocks[b.index()].set_term(Terminator::Call {
+                callee: Operand::FuncRef(stub),
+                args: vec![Operand::Copy(Place::local(r1).deref())],
+                dst: Some(Place::local(y)),
+                next: b2,
+                span: sp(),
+            });
+            push_assign(m, fid, b2, z, Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(y), rhs: Operand::Copy(Place::local(r2).deref()) });
+            set_ret(m, fid, b2, Operand::copy_local(z));
+            fid
+        },
+        0.3,
+        1e-9,
+        1e-9,
+    );
+
+    // 8. `plan_loop_budget` handles `usize::MAX` without overflow or underflow.
+    let huge = slime_mir::autodiff::budget::plan_loop_budget(
+        MemoryBudget::Bytes(usize::MAX),
+        16,
+        16,
+        true,
+        "huge_limit",
+        sp(),
+    )
+    .expect("usize::MAX budget with small frames succeeds without overflow");
+    assert_eq!(huge.checkpoint_slots, 16);
+    assert_eq!(huge.window_iters, 256);
+    assert_eq!(huge.peak_bytes, 16 * 16 + 256 * 16 + 32);
+
+    for (label, frame, state) in [
+        ("huge_frame_half", usize::MAX / 2, 16usize),
+        ("huge_state_max", 16usize, usize::MAX),
+        ("huge_frame_max", usize::MAX, 16usize),
+    ] {
+        let e = slime_mir::autodiff::budget::plan_loop_budget(
+            MemoryBudget::Bytes(usize::MAX),
+            frame,
+            state,
+            true,
+            label,
+            sp(),
+        )
+        .expect_err("overflowing min_required must fail with E_AD_BUDGET_EXCEEDED");
+        assert_eq!(e.code, "E_AD_BUDGET_EXCEEDED", "{label}");
     }
 }
