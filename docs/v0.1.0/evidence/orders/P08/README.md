@@ -183,3 +183,52 @@ Measured on E2B `slime-linux-x64-v2` (`iowngtmr11sp5tn4oa7rd`, `E2B_EXIT=0`, aut
 - Even `xz -9e` (non-gzip) is `10,659,840 B` (`+660 KB` over `10.00 MB`).
 - Even `panic="abort"` (which violates `tools/dist/package-kit.sh:42`'s unwind contract) removes at most `~1.44 MB` `gzip -9` (`13.71 -> ~12.27 MB` Linux; `11.40 -> ~9.96 MB` `macos-arm64`).
 - Decision required: raise the compact SDK decimal budget (e.g. `15 MB` matching `standard`'s `15 MiB` in `tools/dist/compare_toolchains.py:13`) or split backends (`cranelift`/`naga`/etc.) into optional downloads.
+
+## Addendum — Real Multi-Node `slime.graph.json` Execution & Shared Warm Cache
+
+**Base:** `v0.1.0/integration` (`4f53d7fa530bb4370cc6019ffc4c313c5e7d0684`, merged with latest `origin/v0.1.0/integration` before PR). **Host:** macOS `arm64` (`Darwin arm64`), `rustc 1.100.1 (20ddd0171 2026-11-25)`, LLVM/Clang `23.1.8`, Python `3.15.3`, Node `v26.15.1`.
+
+### Changes
+
+- **`crates/slime-cli/src/native_output/build_graph.rs`:** upgraded `slime.graph.json` from validate/digest-only to real topological execution via `execute_graph` and `cmd_build_graph`, honoring `SLIME_BUILD_CACHE` or `<workspace>/.slime-cache/graph-v1`:
+  - Verifies declared `input_sha256` against deterministic tree SHA-256 (`workspace_node_sha256`) before running any node.
+  - Rejects path-traversal `node.id` values (`validate_node_id`), unsafe `rel_path`, cycles, missing deps, non-additive features, and unsupported target/link-mode combinations.
+  - Executes `foreign_lib` (compiles all `.c` files in the node dir with sanitized reproducible env and deterministic archiver), `package` (dispatches `current_exe() build` with target triple, profile, link mode, expanded features, `--offline`/`--locked`, and restores/cleans any auto-generated `slime.lock` so declared source trees remain read-only across repeated builds), `test` (dispatches `current_exe() test`), and `bundle` (writes deterministic JSON manifest of dependency cache keys, SHA-256 digests, and byte sizes).
+  - Resolves `default_artifact_name` from `TargetDescriptor::os` (`Os::Browser | Os::Wasi` -> `.wasm`, `Os::Windows` -> `.exe`) so `wasm32-unknown-unknown` packages emit `<id>.wasm`.
+  - Validates cached `payload` bytes against stored `sha256` on every hit and fails closed on corruption.
+- **`crates/slime-cli/src/commands/build/mod.rs`:** dispatches `slime build <dir>/slime.graph.json [--out DIR] [--json] [--offline] [--locked]` to `cmd_build_graph` without modifying `COMMAND.help`, `COMMAND.options`, or `crates/slime-cli/tests/golden/`.
+- **`crates/slime-cli/tests/p08_d06_graph_and_solver.rs`:** end-to-end 5-node workspace test (`codec`, `sibling`, `demo-app` wasm32, `demo-test`, `demo-bundle`) proving cold build (`0/5` hits), clean second checkout warm cache (`5/5` hits, byte-identical `.wasm` and bundle manifest), stale `input_sha256` rejection, single-input invalidation (`sibling` hit, 4 dependents rebuilt), cycle rejection, and deterministic active-entry cache-payload tamper rejection.
+
+### Measured Commands & Results
+
+```sh
+cargo test --locked --offline -p slime-cli --bin slime -- build_graph
+# 2 passed; 0 failed (0.00s)
+
+cargo test --locked --offline -p slime-cli --test p08_d06_graph_and_solver
+# 2 passed; 0 failed (6.36s incl. D06 active mod/when_expr ledger test)
+
+cargo test --locked --offline -p slime-cli --test p08_review_adversarial
+# 6 passed; 0 failed (41.53s)
+
+cargo test --locked --offline -p slime-llvm --test p08_targets --test p08_review_adversarial --no-fail-fast
+# p08_review_adversarial: 4 passed; 0 failed (1.27s); p08_targets: 5 passed; 0 failed (0.00s)
+
+cargo test --locked --offline -p slime-cli --test cli_command_goldens
+# 2 passed; 0 failed (6.89s)
+
+cargo clippy --locked --offline --no-deps -p slime-cli --bin slime --test p08_d06_graph_and_solver --test d06_cli_and_size_ledger --test p08_review_adversarial --test d06_review_adversarial -- -D warnings
+# 0 warnings, 0 errors (zero runtime/ or golden/ edits)
+```
+
+5-node `slime build slime.graph.json --json` timings (`graph_digest=89dee154996f41a4c0886242fd57b2d7b401e1d8c71a40c0618c8f913544f212`, `codec=728 B`, `demo-app=141 B`, `demo-test=81 B`, `sibling=736 B`, `demo-bundle=1,012 B`):
+
+| Run | Cache Hits / Misses | Total Time | Notes |
+| --- | --- | ---: | --- |
+| Cold (`ws1`) | `0 / 5` | `392 ms` | Builds all 5 nodes from scratch |
+| Warm clean checkout (`ws2`) | `5 / 5` | `23 ms` | Byte-identical `sha256` & `cache_key` for every node |
+| Warm repeat (`ws1`) | `5 / 5` | `6 ms` | Proves `slime.lock` restore preserves `input_sha256` |
+
+### Still Open
+
+- Cross-OS native linking/execution across non-macOS hosts, bundled cross-sysroots, cross-machine remote cache sharing, and owner Mac/Windows signing identities remain open as recorded above.

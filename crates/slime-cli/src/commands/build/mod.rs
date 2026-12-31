@@ -107,6 +107,22 @@ pub(crate) fn build_for_package(req: BuildRequest<'_>) -> Result<PathBuf, String
 }
 
 fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), CompileError> {
+    if matches!(mode, BuildMode::Command)
+        && Path::new(req.file)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "slime.graph.json")
+    {
+        let out_dir = PathBuf::from(req.out.unwrap_or("dist"));
+        let code = crate::native_output::build_graph::cmd_build_graph(
+            Path::new(req.file),
+            &out_dir,
+            req.json,
+            req.offline,
+            req.locked,
+        )?;
+        return Ok((code, out_dir));
+    }
     let profile = if req.release {
         BuildProfile::Release
     } else {

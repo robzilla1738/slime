@@ -119,3 +119,47 @@ cargo clippy --locked -p slime-syntax -p slime-hir -p slime-check -p slime-pkg -
   - Full workspace `cargo test` was not run in this D06 closure pass (targeted suites listed above ran).
   - Conditional compilation syntax is explicitly documented as proposed syntax in `docs/target-conditions.md`.
 - **Clean-up:** `/tmp/d06-work1.tgz` deleted and all E2B sandboxes (`d06-verify1`, `d06-verify2`, `d06-verify3`) auto-killed.
+
+## Addendum — DPLL/Tseitin CNF Feature Solver (`<= 64`) & Non-Null `ByteLedger` Attribution
+
+**Base:** `v0.1.0/integration` (`4f53d7fa530bb4370cc6019ffc4c313c5e7d0684`, merged with latest `origin/v0.1.0/integration` before PR). **Host:** macOS `arm64` (`Darwin arm64`), `rustc 1.100.1 (20ddd0171 2026-11-25)`, LLVM/Clang `23.1.8`, Python `3.15.3`, Node `v26.15.1`.
+
+### Changes
+
+- **`crates/slime-syntax/src/forms/targets/solver.rs`:** replaced `2^n` brute-force enumeration (`MAX_SOLVER_FEATURES = 12`) with Tseitin CNF encoding + DPLL solver (unit propagation, pure-literal elimination, MSRV-1.80-compatible clause selection, trying `false` first for minimal witnesses, `MAX_SOLVER_STEPS = 65_536`). Raised `MAX_SOLVER_FEATURES` to `64` while keeping `MAX_SOLVER_FEATURES + 1` fail-closed (`d06_review_adversarial::solver_fails_closed_above_max_solver_features` passes unchanged). Added `expand_relevant_features` for transitive `enables` closure and replaced `2^n` monotonicity checking with a two-copy DPLL query (`S <= T`, `cond(S) && !cond(T)`).
+- **`crates/slime-cli/src/commands/size/conditions.rs`:** replaced `linked_bytes: None` on active inline `when_expr` and active `mod`/`trait`/`type`/`test`/file-level `module` entries with real `ByteLedger` byte sums (keeping `0` when inactive or erased). Added exact length-prefixed mangled module-symbol matching (`matches_mangled_module_tail` for `__module_<len>_<seg>...`) so active `mod` members resolve real binary sizes without suffix aliasing. Threaded `ledger` into `StmtKind::Item`.
+- **`crates/slime-cli/tests/d06_cli_and_size_ledger.rs`:** updated lines 294–305, which previously asserted `"linked_bytes":null` for active `when_expr`, to assert non-null `"linked_bytes":` and absence of `"linked_bytes":null` — directly reflecting the removal of the old `None` placeholder while preserving all inactive `0`-byte checks.
+- **New tests:** `d06_target_conditions::dpll_solver_handles_24_and_64_features_with_transitive_enables_and_conflicts` and `p08_d06_graph_and_solver::size_ledger_attributes_non_null_bytes_for_active_mod_and_when_expr`.
+
+### Measured Commands & Results
+
+```sh
+cargo test --locked --offline -p slime-syntax --test d06_target_conditions --test d06_review_adversarial --no-fail-fast
+# d06_review_adversarial: 3 passed; 0 failed (0.00s)
+# d06_target_conditions: 6 passed; 0 failed (0.01s, incl. 24- and 64-feature DPLL queries)
+
+cargo test --locked --offline -p slime-pkg --test d06_multi_target_and_features --test d06_review_adversarial --no-fail-fast
+# d06_multi_target_and_features: 11 passed; 0 failed (0.58s)
+# d06_review_adversarial: 6 passed; 0 failed (0.15s)
+
+cargo test --locked --offline -p slime-cli --test d06_cli_and_size_ledger --test d06_review_adversarial --test p08_d06_graph_and_solver --no-fail-fast
+# d06_cli_and_size_ledger: 2 passed; 0 failed (5.41s)
+# d06_review_adversarial: 2 passed; 0 failed (0.45s)
+# p08_d06_graph_and_solver: 2 passed; 0 failed
+
+cargo clippy --locked --offline --no-deps -p slime-syntax --lib --test d06_target_conditions --test d06_review_adversarial -- -D warnings
+cargo clippy --locked --offline --no-deps -p slime-cli --bin slime --test p08_d06_graph_and_solver --test d06_cli_and_size_ledger --test d06_review_adversarial -- -D warnings
+# 0 warnings, 0 errors
+```
+
+Real `slime size mod_bytes.wasm --ledger --source <pkg> --target-triple wasm32-unknown-unknown --json` attribution (`raw_bytes: 262`, `gzip_bytes: 198`):
+- `web_mod` (`mod`, `active: true`): `linked_bytes: 32` (matches `__module_9_mod_bytes_7_web_mod_10_web_helper`: `32 B`).
+- `web_helper` (`fn`, `active: true`): `linked_bytes: 32`.
+- `main` (`when_expr`, `active: true`): `linked_bytes: 32`.
+- `WebTrait` (`trait`, `active: true`), `WebInt` (`type`, `active: true`): `linked_bytes: 0` (erased types, zero code bytes).
+- `dead_mod` (`mod`, `active: false`), `dead_helper` (`fn`, `active: false`): `linked_bytes: 0`.
+
+### Honest Finding / Still Open
+
+- While capturing `mod_bytes.wasm`, `ByteLedger` reported `__module_9_mod_bytes_8_dead_mod_11_dead_helper` (`33 B`) inside the compiled Wasm module even though `dead_mod` carries `@when(target.os == "none")`. Top-level `@when(target.os == "none") pub fn` still emits `0 B` (`d06_cli_and_size_ledger` passes); pruning items inside inactive inline `@when(...) mod { ... }` blocks is a separate pre-existing lowering bug left out of this PR and reported for follow-up.
+- Cross-OS native linking/execution across non-macOS targets and hardware remains open as recorded above.
