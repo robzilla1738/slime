@@ -513,7 +513,7 @@ mod tests {
             .functions
             .iter_mut()
             .find(|func| func.name == "__slime_record_pick_mut")
-            .unwrap();
+            .expect("wrapper function");
         w.return_loan_mut_mask = 0;
         let errs = slime_mir::verify_module(&tampered).expect_err("clearing mut mask must fail");
         assert!(errs.iter().any(|d| d.code == "E_BORROW_ESCAPE"), "{errs:?}");

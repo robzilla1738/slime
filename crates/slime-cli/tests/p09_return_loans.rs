@@ -2,7 +2,7 @@
 use std::{fs, process::Command};
 
 fn run(cmd: &mut Command) {
-    let output = cmd.output().unwrap();
+    let output = cmd.output().expect("run command");
     assert!(
         output.status.success(),
         "{cmd:?} failed: {}\n{}",
@@ -15,7 +15,7 @@ fn run(cmd: &mut Command) {
 fn native_caller_gets_the_original_text_and_projected_tail() {
     let root = std::env::temp_dir().join(format!("return-loans-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&root).expect("create temp dir");
     fs::write(
         root.join("loan.slime"),
         r#"
@@ -52,7 +52,7 @@ pub fn row_text(data: [(u16, str)], fallback: str) -> str from data, fallback {
 pub fn pair_text(a: str, b: str) -> (str, str) from a, b { (a, b) }
 "#,
     )
-    .unwrap();
+    .expect("write file");
     run(Command::new(env!("CARGO_BIN_EXE_slime"))
         .current_dir(&root)
         .args([
@@ -103,7 +103,7 @@ int main(void) {
 }
 "#,
     )
-    .unwrap();
+    .expect("write file");
     let mut cc = Command::new(if cfg!(windows) { "clang" } else { "cc" });
     if cfg!(windows) {
         cc.args(["-target", slime_llvm::emit::host_triple()]);
@@ -113,14 +113,14 @@ int main(void) {
         .current_dir(&root)
         .args(["-std=c11", "-Werror", "call.c", "libloan.a", "-o", exe]));
     run(&mut Command::new(root.join(exe)));
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).expect("remove temp dir");
 }
 
 #[test]
 fn vm_jit_and_native_agree_on_borrowed_returns() {
     let root = std::env::temp_dir().join(format!("return-loans-engines-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&root).expect("create temp dir");
     let src = root.join("engines.slime");
     fs::write(
         &src,
@@ -188,13 +188,13 @@ pub fn main() -> i32 {
 }
 "#,
     )
-    .unwrap();
+    .expect("write file");
     for backend in ["vm", "jit"] {
         run(Command::new(env!("CARGO_BIN_EXE_slime"))
             .current_dir(&root)
             .args([
                 "run",
-                src.to_str().unwrap(),
+                src.to_str().expect("utf8 path"),
                 "--backend",
                 backend,
                 "--no-record",
@@ -207,12 +207,12 @@ pub fn main() -> i32 {
         .current_dir(&root)
         .args([
             "build",
-            src.to_str().unwrap(),
+            src.to_str().expect("utf8 path"),
             "--target",
             "native",
             "--release",
             "--out",
-            out_dir.to_str().unwrap(),
+            out_dir.to_str().expect("utf8 path"),
         ]));
     let exe = if cfg!(windows) {
         out_dir.join("engines.exe")
@@ -220,14 +220,14 @@ pub fn main() -> i32 {
         out_dir.join("engines")
     };
     run(&mut Command::new(exe));
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).expect("remove temp dir");
 }
 
 #[test]
 fn adapter_never_invents_a_borrow_source() {
     let root = std::env::temp_dir().join(format!("return-loans-reject-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&root).expect("create temp dir");
     for (source, code) in [
         ("@export pub fn pick(a:str, b:str) -> str { b }", "E0409"),
         ("@export pub fn pick(a:str, b:str) -> str from a { b }", "E0409"),
@@ -237,7 +237,7 @@ fn adapter_never_invents_a_borrow_source() {
         ("@export pub fn pick(a:[u8], b:[u8]) -> mut [u8] from a { a }", "E0409"),
         ("@export pub fn pick(a:[u8]) -> [u8] from a { let buf: [u8; 2] = [65u8, 66u8]\n let _ = a\n buf[0usize..2usize] }", "E0409"),
     ] {
-        fs::write(root.join("bad.slime"), source).unwrap();
+        fs::write(root.join("bad.slime"), source).expect("write negative case");
         let out = Command::new(env!("CARGO_BIN_EXE_slime"))
             .current_dir(&root)
             .args([
@@ -250,10 +250,10 @@ fn adapter_never_invents_a_borrow_source() {
                 ".",
             ])
             .output()
-            .unwrap();
+            .expect("run slime build");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && err.contains(code), "{source}\n{err}");
         assert!(!root.join("libbad.a").exists());
     }
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).expect("remove temp dir");
 }
