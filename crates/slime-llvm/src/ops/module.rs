@@ -11,7 +11,8 @@ pub(crate) fn emit_module_inner(
 ) -> Result<EmittedModule, CodegenError> {
     let record_files = record_files.filter(|_| options.target == Target::Native);
     let trap_sources = trap_sources.or(sources);
-    let emit_trap_reports = options.target == Target::Native
+    let device = crate::freestanding::is_device(options);
+    let emit_trap_reports = options.target == Target::Native && !device
         && options.trap_mode == TrapMode::TrapCode;
     let mut trap_msgs = TrapMsgs::default();
     let mut explicit_roots: Vec<_> = options
@@ -112,6 +113,9 @@ pub(crate) fn emit_module_inner(
         }
         _ => None,
     };
+    if device {
+        crate::freestanding::validate(m_owned.as_ref().unwrap_or(module))?;
+    }
     let mut guard_hints: Vec<profile::specialize::GuardHint> = Vec::new();
     let run_proved = sources.is_none()
         && options.trap_mode != TrapMode::TrapSite
