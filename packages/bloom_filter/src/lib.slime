@@ -1,0 +1,87 @@
+//! Deterministic 256-bit `@no_alloc` Bloom filter (zero grants, no `trusted`).
+
+@copy
+pub struct Bloom256 {
+    pub w0: u64,
+    pub w1: u64,
+    pub w2: u64,
+    pub w3: u64,
+    pub items: u32,
+}
+
+@no_alloc
+fn mix64(x: u64) -> u64 {
+    let mut h = x
+    h = (h ^ (h >> 30u32)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    h = (h ^ (h >> 27u32)).wrapping_mul(0x94d049bb133111ebu64)
+    h ^ (h >> 31u32)
+}
+
+impl Bloom256 {
+    @no_alloc
+    pub fn new() -> Bloom256 {
+        Bloom256 { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, items: 0u32 }
+    }
+
+    @no_alloc
+    pub fn set_bit(mut self, idx: u64) {
+        let bit = idx & 255u64
+        let mask = 1u64 << (bit & 63u64).to_u32()
+        let word = bit >> 6u32
+        if word == 0u64 { self.w0 = self.w0 | mask }
+        else if word == 1u64 { self.w1 = self.w1 | mask }
+        else if word == 2u64 { self.w2 = self.w2 | mask }
+        else { self.w3 = self.w3 | mask }
+    }
+
+    @no_alloc
+    pub fn get_bit(self, idx: u64) -> bool {
+        let bit = idx & 255u64
+        let mask = 1u64 << (bit & 63u64).to_u32()
+        let word = bit >> 6u32
+        if word == 0u64 { (self.w0 & mask) != 0u64 }
+        else if word == 1u64 { (self.w1 & mask) != 0u64 }
+        else if word == 2u64 { (self.w2 & mask) != 0u64 }
+        else { (self.w3 & mask) != 0u64 }
+    }
+
+    @no_alloc
+    pub fn insert(mut self, key: u64) {
+        let h1 = mix64(key)
+        let h2 = mix64(key ^ 0x9e3779b97f4a7c15u64) | 1u64
+        self.set_bit(h1)
+        self.set_bit(h1.wrapping_add(h2))
+        self.set_bit(h1.wrapping_add(h2.wrapping_mul(2u64)))
+        self.items = self.items.wrapping_add(1u32)
+    }
+
+    @no_alloc
+    pub fn contains(self, key: u64) -> bool {
+        let h1 = mix64(key)
+        let h2 = mix64(key ^ 0x9e3779b97f4a7c15u64) | 1u64
+        self.get_bit(h1) && self.get_bit(h1.wrapping_add(h2)) && self.get_bit(h1.wrapping_add(h2.wrapping_mul(2u64)))
+    }
+
+    @no_alloc
+    pub fn union_with(self, other: Bloom256) -> Bloom256 {
+        Bloom256 {
+            w0: self.w0 | other.w0,
+            w1: self.w1 | other.w1,
+            w2: self.w2 | other.w2,
+            w3: self.w3 | other.w3,
+            items: self.items.wrapping_add(other.items),
+        }
+    }
+}
+
+test "bloom filter has zero false negatives and supports union" {
+    let mut a = Bloom256.new()
+    let mut b = Bloom256.new()
+    for i in 0u64..16u64 { a.insert(i * 13u64) }
+    for i in 16u64..32u64 { b.insert(i * 13u64) }
+    let u = a.union_with(b)
+    for i in 0u64..32u64 {
+        assert u.contains(i * 13u64)
+    }
+    assert !Bloom256.new().contains(999u64)
+}

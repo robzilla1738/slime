@@ -1,0 +1,569 @@
+//! Flat-arena AST representation for Slime.
+//! Uses integer indices (`u32`, `NO_NODE = u32::MAX`) instead of recursive
+//! heap boxes so AST traversal and serialization stay fast and self-hostable.
+
+use crate.token.{IntBase, Span, push_json_str}
+
+pub const NO_NODE: u32 = 0xffffffffu32
+
+@copy
+pub enum BinaryOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Shl,
+    Shr,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+impl BinaryOp {
+    pub fn name(self) -> str {
+        match self {
+            .Or => "Or",
+            .And => "And",
+            .Eq => "Eq",
+            .Ne => "Ne",
+            .Lt => "Lt",
+            .Le => "Le",
+            .Gt => "Gt",
+            .Ge => "Ge",
+            .BitOr => "BitOr",
+            .BitXor => "BitXor",
+            .BitAnd => "BitAnd",
+            .Shl => "Shl",
+            .Shr => "Shr",
+            .Add => "Add",
+            .Sub => "Sub",
+            .Mul => "Mul",
+            .Div => "Div",
+            .Rem => "Rem",
+        }
+    }
+
+    pub fn l_bp(self) -> u8 {
+        match self {
+            .Or => 1u8,
+            .And => 3u8,
+            .Eq => 5u8,
+            .Ne => 5u8,
+            .Lt => 5u8,
+            .Le => 5u8,
+            .Gt => 5u8,
+            .Ge => 5u8,
+            .BitOr => 9u8,
+            .BitXor => 11u8,
+            .BitAnd => 13u8,
+            .Shl => 15u8,
+            .Shr => 15u8,
+            .Add => 17u8,
+            .Sub => 17u8,
+            .Mul => 19u8,
+            .Div => 19u8,
+            .Rem => 19u8,
+        }
+    }
+
+    pub fn is_cmp(self) -> bool {
+        match self {
+            .Eq => true,
+            .Ne => true,
+            .Lt => true,
+            .Le => true,
+            .Gt => true,
+            .Ge => true,
+            _ => false,
+        }
+    }
+}
+
+@copy
+pub enum UnaryOp {
+    Neg,
+    Not,
+    BitNot,
+}
+
+impl UnaryOp {
+    pub fn name(self) -> str {
+        match self {
+            .Neg => "Neg",
+            .Not => "Not",
+            .BitNot => "BitNot",
+        }
+    }
+}
+
+@copy
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    RemAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
+}
+
+impl AssignOp {
+    pub fn name(self) -> str {
+        match self {
+            .Assign => "Assign",
+            .AddAssign => "AddAssign",
+            .SubAssign => "SubAssign",
+            .MulAssign => "MulAssign",
+            .DivAssign => "DivAssign",
+            .RemAssign => "RemAssign",
+            .BitAndAssign => "BitAndAssign",
+            .BitOrAssign => "BitOrAssign",
+            .BitXorAssign => "BitXorAssign",
+            .ShlAssign => "ShlAssign",
+            .ShrAssign => "ShrAssign",
+        }
+    }
+}
+
+@copy
+pub enum ParamMode {
+    Read,
+    Mut,
+    Take,
+}
+
+impl ParamMode {
+    pub fn name(self) -> str {
+        match self {
+            .Read => "Read",
+            .Mut => "Mut",
+            .Take => "Take",
+        }
+    }
+}
+
+@copy
+pub enum TyKind {
+    Named,
+    Slice,
+    Array,
+    Tuple,
+    View,
+    MutView,
+    FnTy,
+    Infer,
+    Error,
+}
+
+pub struct TyNode {
+    pub kind: TyKind,
+    pub name: String,        // dotted path for Named
+    pub args_start: u32,     // child TyNode indices in ast.ty_ids (generics, tuple elems, fn params)
+    pub args_len: u32,
+    pub inner: u32,          // elem ty / fn ret ty
+    pub array_len: String,   // raw const length expr text for Array
+    pub start: u32,
+    pub end: u32,
+}
+
+@copy
+pub enum PatKind {
+    Wild,
+    Ident,
+    Int,
+    Str,
+    Char,
+    Bool,
+    Path,
+    Variant,
+    Tuple,
+    StructPat,
+    SlicePat,
+    OrPat,
+    RangePat,
+    Error,
+}
+
+pub struct PatNode {
+    pub kind: PatKind,
+    pub name: String,
+    pub is_mut: bool,
+    pub kids_start: u32, // indices into ast.pat_ids
+    pub kids_len: u32,
+    pub field_names_start: u32, // indices into ast.strs for StructPat
+    pub start: u32,
+    pub end: u32,
+}
+
+@copy
+pub enum ExprKind {
+    Int,
+    Float,
+    Str,
+    RawStr,
+    Char,
+    Bool,
+    Path,
+    EnumShort,
+    Unary,
+    Binary,
+    Range,
+    Call,
+    MethodCall,
+    Field,
+    Index,
+    Try,
+    If,
+    Match,
+    Block,
+    Loop,
+    While,
+    For,
+    Return,
+    Break,
+    Continue,
+    Assert,
+    Tuple,
+    Array,
+    StructLit,
+    Closure,
+    TypeApply,
+    Error,
+}
+
+pub struct CallArg {
+    pub label: String,
+    pub mode: ParamMode,
+    pub value: u32, // ExprId
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct MatchArm {
+    pub pat: u32,   // PatId
+    pub guard: u32, // ExprId or NO_NODE
+    pub body: u32,  // ExprId
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct FieldInit {
+    pub name: String,
+    pub value: u32, // ExprId
+}
+
+pub struct ExprNode {
+    pub kind: ExprKind,
+    pub text: String,       // ident/path/literal text/label/field/method
+    pub suffix: String,     // numeric suffix
+    pub base: IntBase,
+    pub bool_val: bool,     // Bool, Range inclusive, is_let condition
+    pub u32_val: u32,       // char_code, raw_hashes, op discriminant, pattern id for if-let/while-let/for
+    pub a: u32,             // lhs / callee / base / cond / scrutinee / block / iter / inner / expr
+    pub b: u32,             // rhs / index / then_expr / body
+    pub c: u32,             // else_expr (NO_NODE if absent)
+    pub list_start: u32,    // expr_ids / arg_ids / arm_ids / field_init_ids / pat_ids
+    pub list_len: u32,
+    pub ty_start: u32,      // turbofish ty_ids
+    pub ty_len: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+@copy
+pub enum StmtKind {
+    Empty,
+    Let,
+    Assign,
+    Expr,
+    Defer,
+    ErrDefer,
+    Item,
+}
+
+pub struct StmtNode {
+    pub kind: StmtKind,
+    pub is_mut: bool,
+    pub has_semi: bool,
+    pub op: AssignOp,
+    pub pat: u32,     // PatId for Let
+    pub ty: u32,      // TyId or NO_NODE
+    pub expr: u32,    // init / target / expr / defer expr / item_id
+    pub value: u32,   // rhs for Assign
+    pub else_blk: u32,// BlockId for let ... else
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct BlockNode {
+    pub stmts_start: u32,
+    pub stmts_len: u32,
+    pub tail: u32, // ExprId or NO_NODE
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct Param {
+    pub mode: ParamMode,
+    pub name: String,
+    pub ty: u32, // TyId (NO_NODE for untyped self)
+    pub is_self: bool,
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct FieldDef {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: u32, // TyId
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct VariantDef {
+    pub name: String,
+    pub fields_start: u32, // indices into ast.fields (named or unnamed)
+    pub fields_len: u32,
+    pub is_struct: bool,
+    pub is_tuple: bool,
+    pub start: u32,
+    pub end: u32,
+}
+
+@copy
+pub enum ItemKind {
+    Fn,
+    Struct,
+    Enum,
+    Trait,
+    Impl,
+    Mod,
+    Use,
+    TypeAlias,
+    Const,
+    ExternFn,
+    Capability,
+    Test,
+    Error,
+}
+
+pub struct ItemNode {
+    pub kind: ItemKind,
+    pub is_pub: bool,
+    pub is_copy: bool,
+    pub is_no_alloc: bool,
+    pub is_trusted: bool,
+    pub name: String,
+    pub extra: String,       // trait name for impl Trait for T; abi for extern; use path; test name
+    pub ty_params_start: u32,// indices into ast.strs
+    pub ty_params_len: u32,
+    pub params_start: u32,   // indices into ast.params
+    pub params_len: u32,
+    pub fields_start: u32,   // indices into ast.fields or ast.variants
+    pub fields_len: u32,
+    pub items_start: u32,    // child item_ids (impl methods, trait methods, inline mod)
+    pub items_len: u32,
+    pub uses_start: u32,     // capability names in ast.strs
+    pub uses_len: u32,
+    pub ret_ty: u32,         // TyId or NO_NODE
+    pub body: u32,           // BlockId or ExprId or NO_NODE
+    pub from_hint: String,   // optional `from x` return provenance
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct Ast {
+    pub items: Vec<ItemNode>,
+    pub top_items: Vec<u32>,
+    pub params: Vec<Param>,
+    pub fields: Vec<FieldDef>,
+    pub variants: Vec<VariantDef>,
+    pub blocks: Vec<BlockNode>,
+    pub stmts: Vec<StmtNode>,
+    pub exprs: Vec<ExprNode>,
+    pub pats: Vec<PatNode>,
+    pub tys: Vec<TyNode>,
+    pub call_args: Vec<CallArg>,
+    pub match_arms: Vec<MatchArm>,
+    pub field_inits: Vec<FieldInit>,
+    pub expr_ids: Vec<u32>,
+    pub stmt_ids: Vec<u32>,
+    pub pat_ids: Vec<u32>,
+    pub ty_ids: Vec<u32>,
+    pub item_ids: Vec<u32>,
+    pub strs: Vec<String>,
+    pub is_v05: bool,
+}
+
+pub fn ast_new(is_v05: bool) -> Ast {
+    Ast {
+        items: Vec.new(),
+        top_items: Vec.new(),
+        params: Vec.new(),
+        fields: Vec.new(),
+        variants: Vec.new(),
+        blocks: Vec.new(),
+        stmts: Vec.new(),
+        exprs: Vec.new(),
+        pats: Vec.new(),
+        tys: Vec.new(),
+        call_args: Vec.new(),
+        match_arms: Vec.new(),
+        field_inits: Vec.new(),
+        expr_ids: Vec.new(),
+        stmt_ids: Vec.new(),
+        pat_ids: Vec.new(),
+        ty_ids: Vec.new(),
+        item_ids: Vec.new(),
+        strs: Vec.new(),
+        is_v05: is_v05,
+    }
+}
+
+pub fn bin_op_name_from_u32(v: u32) -> str {
+    match v {
+        0u32 => "Or",
+        1u32 => "And",
+        2u32 => "Eq",
+        3u32 => "Ne",
+        4u32 => "Lt",
+        5u32 => "Le",
+        6u32 => "Gt",
+        7u32 => "Ge",
+        8u32 => "BitOr",
+        9u32 => "BitXor",
+        10u32 => "BitAnd",
+        11u32 => "Shl",
+        12u32 => "Shr",
+        13u32 => "Add",
+        14u32 => "Sub",
+        15u32 => "Mul",
+        16u32 => "Div",
+        _ => "Rem",
+    }
+}
+
+pub fn bin_op_to_u32(op: BinaryOp) -> u32 {
+    match op {
+        .Or => 0u32,
+        .And => 1u32,
+        .Eq => 2u32,
+        .Ne => 3u32,
+        .Lt => 4u32,
+        .Le => 5u32,
+        .Gt => 6u32,
+        .Ge => 7u32,
+        .BitOr => 8u32,
+        .BitXor => 9u32,
+        .BitAnd => 10u32,
+        .Shl => 11u32,
+        .Shr => 12u32,
+        .Add => 13u32,
+        .Sub => 14u32,
+        .Mul => 15u32,
+        .Div => 16u32,
+        .Rem => 17u32,
+    }
+}
+
+pub fn unary_op_to_u32(op: UnaryOp) -> u32 {
+    match op {
+        .Neg => 0u32,
+        .Not => 1u32,
+        .BitNot => 2u32,
+    }
+}
+
+pub fn unary_op_name_from_u32(v: u32) -> str {
+    match v {
+        0u32 => "Neg",
+        1u32 => "Not",
+        _ => "BitNot",
+    }
+}
+
+pub fn item_kind_name(k: ItemKind) -> str {
+    match k {
+        .Fn => "Fn",
+        .Struct => "Struct",
+        .Enum => "Enum",
+        .Trait => "Trait",
+        .Impl => "Impl",
+        .Mod => "Mod",
+        .Use => "Use",
+        .TypeAlias => "TypeAlias",
+        .Const => "Const",
+        .ExternFn => "ExternFn",
+        .Capability => "Capability",
+        .Test => "Test",
+        .Error => "Error",
+    }
+}
+
+/// Renders a deterministic canonical JSON summary of parsed top-level items.
+pub fn format_ast_json(ast: Ast) -> String {
+    let mut out = String.with_capacity(ast.items.len() * 64usize + 32usize)
+    out.push_str("{\"items\":[")
+    let mut i = 0usize
+    while i < ast.top_items.len() {
+        if i > 0usize { out.push_str(",") }
+        let idx = ast.top_items[i].to_usize()
+        out.push_str("{\"kind\":")
+        push_json_str(mut out, item_kind_name(ast.items[idx].kind))
+        out.push_str(",\"pub\":")
+        if ast.items[idx].is_pub { out.push_str("true") } else { out.push_str("false") }
+        out.push_str(",\"name\":")
+        push_json_str(mut out, ast.items[idx].name.as_str())
+        if ast.items[idx].extra.len() > 0usize {
+            out.push_str(",\"extra\":")
+            push_json_str(mut out, ast.items[idx].extra.as_str())
+        }
+        if ast.items[idx].items_len > 0u32 {
+            out.push_str(",\"sub_items\":")
+            out.push_u64_dec(ast.items[idx].items_len.to_u64())
+        }
+        out.push_str(",\"s\":")
+        out.push_u64_dec(ast.items[idx].start.to_u64())
+        out.push_str(",\"e\":")
+        out.push_u64_dec(ast.items[idx].end.to_u64())
+        out.push_str("}")
+        i += 1usize
+    }
+    out.push_str("]}")
+    out
+}
+
+pub fn format_ast_summary_counts(ast: Ast) -> (u32, u32, u32, u32, u32) {
+    let mut fns = 0u32
+    let mut structs = 0u32
+    let mut enums = 0u32
+    let mut impls = 0u32
+    let mut tests = 0u32
+    let mut i = 0usize
+    while i < ast.top_items.len() {
+        let idx = ast.top_items[i].to_usize()
+        match ast.items[idx].kind {
+            .Fn => { fns += 1u32 }
+            .Struct => { structs += 1u32 }
+            .Enum => { enums += 1u32 }
+            .Impl => { impls += 1u32 }
+            .Test => { tests += 1u32 }
+            _ => {}
+        }
+        i += 1usize
+    }
+    (fns, structs, enums, impls, tests)
+}
