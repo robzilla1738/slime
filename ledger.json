@@ -664,6 +664,12 @@
     "docs/v0.1.0/evidence/orders/G08"
    ]
   },
+  "K01": {
+   "agent": "helium-k01",
+   "branch": "v0.1.0/work/K01-drivers-and-boards",
+   "since": "2026-12-31T19:57:19Z",
+   "until": "2027-01-01T07:57:19Z"
+  },
   "Q07": {
    "agent": "helium-q07",
    "branch": "v0.1.0/work/Q07-reconcile-every-inherited-promise",
