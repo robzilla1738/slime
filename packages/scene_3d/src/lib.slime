@@ -152,23 +152,74 @@ pub struct RigidBody {
 }
 
 @no_alloc
+fn is_finite_f32(v: f32) -> bool {
+    v == v && abs(v) <= 3.4028234e38f32
+}
+
+@no_alloc
+fn vec3_max_abs(v: Vec3f) -> f32 {
+    let ax = abs(v.x)
+    let ay = abs(v.y)
+    let az = abs(v.z)
+    let mxy = if ax > ay { ax } else { ay }
+    if mxy > az { mxy } else { az }
+}
+
+@no_alloc
+fn vec3_norm(v: Vec3f) -> f32 {
+    if !is_finite_f32(v.x) || !is_finite_f32(v.y) || !is_finite_f32(v.z) {
+        return 0.0f32
+    }
+    let m = vec3_max_abs(v)
+    if m == 0.0f32 {
+        return 0.0f32
+    }
+    let nx = v.x / m
+    let ny = v.y / m
+    let nz = v.z / m
+    m * sqrt(nx * nx + ny * ny + nz * nz)
+}
+
+@no_alloc
 pub fn quat_identity() -> Quat {
     Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
 }
 
 @no_alloc
 pub fn quat_norm(q: Quat) -> f32 {
-    sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if !is_finite_f32(q.x) || !is_finite_f32(q.y) || !is_finite_f32(q.z) || !is_finite_f32(q.w) {
+        return 0.0f32
+    }
+    let ax = abs(q.x); let ay = abs(q.y); let az = abs(q.z); let aw = abs(q.w)
+    let m1 = if ax > ay { ax } else { ay }
+    let m2 = if az > aw { az } else { aw }
+    let m = if m1 > m2 { m1 } else { m2 }
+    if m == 0.0f32 {
+        return 0.0f32
+    }
+    let nx = q.x / m; let ny = q.y / m; let nz = q.z / m; let nw = q.w / m
+    m * sqrt(nx * nx + ny * ny + nz * nz + nw * nw)
 }
 
 @no_alloc
 pub fn quat_normalize(q: Quat) -> Quat {
-    let n = quat_norm(q)
-    if n <= 0.0000001f32 || n != n {
+    if !is_finite_f32(q.x) || !is_finite_f32(q.y) || !is_finite_f32(q.z) || !is_finite_f32(q.w) {
         return quat_identity()
     }
-    let inv = 1.0f32 / n
-    Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+    let ax = abs(q.x); let ay = abs(q.y); let az = abs(q.z); let aw = abs(q.w)
+    let m1 = if ax > ay { ax } else { ay }
+    let m2 = if az > aw { az } else { aw }
+    let m = if m1 > m2 { m1 } else { m2 }
+    if m <= 0.0000001f32 {
+        return quat_identity()
+    }
+    let nx = q.x / m; let ny = q.y / m; let nz = q.z / m; let nw = q.w / m
+    let nlen = sqrt(nx * nx + ny * ny + nz * nz + nw * nw)
+    if nlen <= 0.0f32 || nlen != nlen {
+        return quat_identity()
+    }
+    let inv = 1.0f32 / nlen
+    Quat { x: nx * inv, y: ny * inv, z: nz * inv, w: nw * inv }
 }
 
 @no_alloc
@@ -188,13 +239,23 @@ pub fn quat_mul(a: Quat, b: Quat) -> Quat {
 
 @no_alloc
 pub fn quat_from_axis_angle(axis: Vec3f, angle: f32) -> Quat {
-    let len = sqrt(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z)
-    if len <= 0.0000001f32 || len != len || angle != angle {
+    if !is_finite_f32(axis.x) || !is_finite_f32(axis.y) || !is_finite_f32(axis.z) || !is_finite_f32(angle) {
+        return quat_identity()
+    }
+    let m = vec3_max_abs(axis)
+    if m <= 0.0f32 {
+        return quat_identity()
+    }
+    let nx = axis.x / m
+    let ny = axis.y / m
+    let nz = axis.z / m
+    let nlen = sqrt(nx * nx + ny * ny + nz * nz)
+    if m * nlen <= 0.0000001f32 || nlen != nlen {
         return quat_identity()
     }
     let half = angle * 0.5f32
-    let s = sin(half) / len
-    Quat { x: axis.x * s, y: axis.y * s, z: axis.z * s, w: cos(half) }
+    let s = sin(half) / nlen
+    Quat { x: nx * s, y: ny * s, z: nz * s, w: cos(half) }
 }
 
 @no_alloc
@@ -213,7 +274,7 @@ pub fn quat_rotate_vec3(q_in: Quat, v: Vec3f) -> Vec3f {
 /// Integrates linear and angular velocity via exact exponential-map unit quaternion step.
 @no_alloc
 pub fn step_rigid_body(mut body: RigidBody, dt: f32) {
-    if dt <= 0.0f32 || dt != dt {
+    if !is_finite_f32(dt) || dt <= 0.0f32 {
         return
     }
     body.pos = Vec3f {
@@ -221,11 +282,7 @@ pub fn step_rigid_body(mut body: RigidBody, dt: f32) {
         y: body.pos.y + body.vel.y * dt,
         z: body.pos.z + body.vel.z * dt,
     }
-    let omega = sqrt(
-        body.ang_vel.x * body.ang_vel.x +
-        body.ang_vel.y * body.ang_vel.y +
-        body.ang_vel.z * body.ang_vel.z
-    )
+    let omega = vec3_norm(body.ang_vel)
     let dq = if omega > 0.0000001f32 {
         quat_from_axis_angle(body.ang_vel, omega * dt)
     } else {
@@ -244,7 +301,7 @@ fn apply_joint(j: JointTransform, p: Vec3f) -> Vec3f {
     }
 }
 
-/// Deterministic 4-bone linear-blend skinning transform (`w0 + w1 + w2 + w3 == 1`).
+/// Deterministic 4-bone linear-blend skinning transform with strict weight and scale validation.
 @no_alloc
 pub fn lbs_skin_point(
     p: Vec3f,
@@ -256,16 +313,32 @@ pub fn lbs_skin_point(
     w1: f32,
     w2: f32,
     w3: f32,
-) -> Vec3f {
+) -> Result<Vec3f, str> {
+    if !is_finite_f32(w0) || !is_finite_f32(w1) || !is_finite_f32(w2) || !is_finite_f32(w3) ||
+        w0 < 0.0f32 || w1 < 0.0f32 || w2 < 0.0f32 || w3 < 0.0f32
+    {
+        return Err("bone weights must be finite and non-negative")
+    }
+    let wsum = w0 + w1 + w2 + w3
+    if abs(wsum - 1.0f32) > 0.0001f32 {
+        return Err("bone weights must sum to 1")
+    }
+    if !is_finite_f32(j0.scale) || j0.scale <= 0.0f32 ||
+        !is_finite_f32(j1.scale) || j1.scale <= 0.0f32 ||
+        !is_finite_f32(j2.scale) || j2.scale <= 0.0f32 ||
+        !is_finite_f32(j3.scale) || j3.scale <= 0.0f32
+    {
+        return Err("joint scale must be positive and finite")
+    }
     let p0 = apply_joint(j0, p)
     let p1 = apply_joint(j1, p)
     let p2 = apply_joint(j2, p)
     let p3 = apply_joint(j3, p)
-    Vec3f {
+    Ok(Vec3f {
         x: p0.x * w0 + p1.x * w1 + p2.x * w2 + p3.x * w3,
         y: p0.y * w0 + p1.y * w1 + p2.y * w2 + p3.y * w3,
         z: p0.z * w0 + p1.z * w1 + p2.z * w2 + p3.z * w3,
-    }
+    })
 }
 
 test "unit quaternion rotation, rigid body integration, and lbs skinning" {
@@ -274,6 +347,10 @@ test "unit quaternion rotation, rigid body integration, and lbs skinning" {
     assert abs(rx.x) < 0.001f32 && abs(rx.y - 1.0f32) < 0.001f32 && abs(rx.z) < 0.001f32
     let inv = quat_mul(qz, quat_conjugate(qz))
     assert abs(inv.w - 1.0f32) < 0.001f32 && abs(inv.x) < 0.001f32
+
+    // Overflow-safe hypot-scaled axis-angle matching JS Math.hypot
+    let q_huge = quat_from_axis_angle(Vec3f { x: 1.0e20f32, y: 0.0f32, z: 0.0f32 }, 1.0f32)
+    assert abs(q_huge.x - sin(0.5f32)) < 0.0001f32 && abs(q_huge.w - cos(0.5f32)) < 0.0001f32
 
     let mut body = RigidBody {
         pos: Vec3f { x: 0.0f32, y: 0.0f32, z: 0.0f32 },
@@ -293,10 +370,22 @@ test "unit quaternion rotation, rigid body integration, and lbs skinning" {
 
     let j_id = JointTransform { rot: quat_identity(), pos: Vec3f { x: 0.0f32, y: 0.0f32, z: 0.0f32 }, scale: 1.0f32 }
     let j_rot = JointTransform { rot: qz, pos: Vec3f { x: 2.0f32, y: 0.0f32, z: 0.0f32 }, scale: 1.0f32 }
-    let skinned = lbs_skin_point(
+    let skinned = match lbs_skin_point(
         Vec3f { x: 1.0f32, y: 0.0f32, z: 0.0f32 },
         j_id, j_rot, j_id, j_id,
         0.5f32, 0.5f32, 0.0f32, 0.0f32,
-    )
+    ) {
+        Ok(v) => v,
+        Err(_) => { assert false; return }
+    }
     assert abs(skinned.x - 1.5f32) < 0.001f32 && abs(skinned.y - 0.5f32) < 0.001f32 && abs(skinned.z) < 0.001f32
+    // Negative & unnormalized weights rejected
+    match lbs_skin_point(Vec3f { x: 1.0f32, y: 0.0f32, z: 0.0f32 }, j_id, j_id, j_id, j_id, 2.0f32, 2.0f32, 0.0f32, 0.0f32) {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+    match lbs_skin_point(Vec3f { x: 1.0f32, y: 0.0f32, z: 0.0f32 }, j_id, j_id, j_id, j_id, -0.5f32, 1.5f32, 0.0f32, 0.0f32) {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
 }

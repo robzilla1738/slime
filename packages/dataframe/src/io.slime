@@ -1586,6 +1586,9 @@ fn snappy_decompress(src: [u8], max_out: usize) -> Result<Vec<u8>, DfError> {
         }
         let byte = src[sp]
         sp += 1usize
+        if shift == 63u32 && byte > 1u8 {
+            return Err(df_err(.InvalidData, "snappy length varint overflow"))
+        }
         out_len_u = out_len_u | ((byte & 0x7fu8).to_u64() << shift)
         if (byte & 0x80u8) == 0u8 { break }
         shift += 7u32
@@ -2005,9 +2008,11 @@ fn read_parquet_column_chunk(
     meta: PqChunkMeta,
     target_rows: usize,
     allow_compressed: bool,
-) -> Result<(), DfError> {
+    max_chunk_bytes: usize,
+) -> Result<usize, DfError> {
     let mut dict = PqDict { i64_vals: Vec.new(), f64_vals: Vec.new(), str_vals: Vec.new(), len: 0usize }
     let mut has_dict = false
+    let mut actual_comp = 0usize
     if meta.has_dict_off {
         let mut dp0 = meta.dict_off
         let mut php = 0i32
@@ -2063,6 +2068,10 @@ fn read_parquet_column_chunk(
         if comp_sz > data.len() - dp0 {
             return Err(df_err(.InvalidData, "truncated parquet dictionary page"))
         }
+        if max_chunk_bytes > 0usize && (comp_sz > max_chunk_bytes - actual_comp || uncomp_sz > max_chunk_bytes) {
+            return Err(df_err(.MemoryLimit, "parquet dictionary page exceeded memory limit"))
+        }
+        actual_comp += comp_sz
         let dbody = parquet_decompress_page(data[dp0..(dp0 + comp_sz)], meta.codec, uncomp_sz, allow_compressed)?
         dict = decode_parquet_plain_dict(dbody.as_slice(), ty, d_num)?
         has_dict = true
@@ -2140,7 +2149,14 @@ fn read_parquet_column_chunk(
         if pg_rows == 0usize {
             return Err(df_err(.InvalidData, "empty parquet data page"))
         }
+        if pg_rows > target_rows - rows_read {
+            return Err(df_err(.InvalidData, "parquet data page exceeds row group num_rows"))
+        }
         if pg_comp > data.len() - dp { return Err(df_err(.InvalidData, "truncated parquet page")) }
+        if max_chunk_bytes > 0usize && (pg_comp > max_chunk_bytes - actual_comp || pg_uncomp > max_chunk_bytes) {
+            return Err(df_err(.MemoryLimit, "parquet data page exceeded memory limit"))
+        }
+        actual_comp += pg_comp
         let pbody = parquet_decompress_page(data[dp..(dp + pg_comp)], meta.codec, pg_uncomp, allow_compressed)?
         let pb = pbody.as_slice()
         if pb.len() < 4usize { return Err(df_err(.InvalidData, "truncated parquet def length")) }
@@ -2220,7 +2236,7 @@ fn read_parquet_column_chunk(
         dp += pg_comp
         rows_read += pg_rows
     }
-    Ok(())
+    Ok(actual_comp)
 }
 
 fn read_parquet_inner(data: [u8], allow_compressed: bool) -> Result<DataFrame, DfError> {
@@ -2239,7 +2255,7 @@ fn read_parquet_inner(data: [u8], allow_compressed: bool) -> Result<DataFrame, D
         }
         c = 0usize
         while c < cols.len() {
-            read_parquet_column_chunk(data, mut cols[c], ft.types[c], ft.rg_chunks[rgi][c], target_rows, allow_compressed)?
+            let _ = read_parquet_column_chunk(data, mut cols[c], ft.types[c], ft.rg_chunks[rgi][c], target_rows, allow_compressed, 0usize)?
             c += 1usize
         }
         rgi += 1usize
@@ -2297,15 +2313,18 @@ pub fn stream_parquet_group_sum(
         if ft.rg_chunks[rgi].len() != ft.names.len() {
             return Err(df_err(.InvalidData, "parquet row group column count mismatch"))
         }
-        let rg_bytes = ft.rg_chunks[rgi][ki].comp_size + ft.rg_chunks[rgi][vi].comp_size
-        if max_rg_bytes > 0usize && rg_bytes > max_rg_bytes {
+        let ck = ft.rg_chunks[rgi][ki].comp_size
+        let cv = ft.rg_chunks[rgi][vi].comp_size
+        if max_rg_bytes > 0usize && (ck > max_rg_bytes || cv > max_rg_bytes - ck) {
             return Err(df_err(.MemoryLimit, "parquet row group exceeded memory limit"))
         }
         let target_rows = ft.rg_rows[rgi]
         let mut kcol = Column.new_empty(key_col, ft.types[ki])
         let mut vcol = Column.new_empty(val_col, ft.types[vi])
-        read_parquet_column_chunk(data, mut kcol, ft.types[ki], ft.rg_chunks[rgi][ki], target_rows, true)?
-        read_parquet_column_chunk(data, mut vcol, ft.types[vi], ft.rg_chunks[rgi][vi], target_rows, true)?
+        let used_k = read_parquet_column_chunk(data, mut kcol, ft.types[ki], ft.rg_chunks[rgi][ki], target_rows, true, max_rg_bytes)?
+        let rem_v = if max_rg_bytes > 0usize { max_rg_bytes - used_k } else { 0usize }
+        let used_v = read_parquet_column_chunk(data, mut vcol, ft.types[vi], ft.rg_chunks[rgi][vi], target_rows, true, rem_v)?
+        let rg_bytes = used_k + used_v
         let mut r = 0usize
         while r < target_rows {
             let k_null = !kcol.is_valid(r)

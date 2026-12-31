@@ -972,7 +972,8 @@ fn flush_layer(
     let clip_y2 = if has_clip { clips[ci].y + clips[ci].h } else { 0.0f32 }
     let clip_cx = if has_clip { clips[ci].cx } else { 0.0f32 }
     let clip_cy = if has_clip { clips[ci].cy } else { 0.0f32 }
-    let clip_r2 = if has_clip { clips[ci].r * clips[ci].r } else { 0.0f32 }
+    let clip_r = if has_clip { clips[ci].r } else { 0.0f32 }
+    let clip_r2 = clip_r * clip_r
     let mut y = 0usize
     while y < h {
         let py = y.to_f32() + 0.5f32
@@ -987,9 +988,9 @@ fn flush_layer(
                     if clip_circle {
                         let dx = px - clip_cx
                         let dy = py - clip_cy
-                        inside = dx * dx + dy * dy <= clip_r2
+                        inside = clip_r > 0.0f32 && dx * dx + dy * dy <= clip_r2
                     } else {
-                        inside = px >= clip_x && px <= clip_x2 && py >= clip_y && py <= clip_y2
+                        inside = clip_x2 > clip_x && clip_y2 > clip_y && px >= clip_x && px <= clip_x2 && py >= clip_y && py <= clip_y2
                     }
                 }
                 if inside {
@@ -1917,14 +1918,17 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                     if tag == "fegaussianblur" {
                         if let Some(sd) = find_attr_ci(attrs.as_slice(), "stddeviation") {
                             let (v0, p1) = parse_float_at(sd.as_str().as_bytes(), 0usize)?
+                            if !(v0 >= 0.0f32 && v0 <= 64.0f32) {
+                                return Err(media_err(.InvalidData, i, 860u32))
+                            }
                             let mut sv = v0
                             let rest_i = skip_ws(sd.as_str().as_bytes(), p1)
                             if rest_i < sd.as_str().as_bytes().len() {
                                 let (v1, _) = parse_float_at(sd.as_str().as_bytes(), rest_i)?
+                                if !(v1 >= 0.0f32 && v1 <= 64.0f32) {
+                                    return Err(media_err(.InvalidData, i, 860u32))
+                                }
                                 if v1 > sv { sv = v1 }
-                            }
-                            if !(sv >= 0.0f32 && sv <= 64.0f32) {
-                                return Err(media_err(.InvalidData, i, 860u32))
                             }
                             filters[fi].blur_std = sv
                         }
@@ -1937,7 +1941,10 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                             let mut sv = 1.0f32
                             if let Some(vv) = find_attr_ci(attrs.as_slice(), "values") {
                                 let (v0, _) = parse_float_at(vv.as_str().as_bytes(), 0usize)?
-                                if v0 >= 0.0f32 { sv = v0 }
+                                if !(v0 >= 0.0f32) {
+                                    return Err(media_err(.InvalidData, i, 862u32))
+                                }
+                                sv = v0
                             }
                             filters[fi].has_saturate = true
                             filters[fi].saturate = sv
@@ -1946,16 +1953,25 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                 } else if cur_clip >= 0i32 && (tag == "rect" || tag == "circle") {
                     let ci = cur_clip.to_usize()
                     if tag == "rect" {
+                        let cw = if let Some(v) = find_attr(attrs.as_slice(), "width") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let ch = if let Some(v) = find_attr(attrs.as_slice(), "height") { parse_length(v.as_str())? } else { 0.0f32 }
+                        if !(cw >= 0.0f32 && ch >= 0.0f32) {
+                            return Err(media_err(.InvalidData, i, 861u32))
+                        }
                         clips[ci].is_circle = false
                         clips[ci].x = if let Some(v) = find_attr(attrs.as_slice(), "x") { parse_length(v.as_str())? } else { 0.0f32 }
                         clips[ci].y = if let Some(v) = find_attr(attrs.as_slice(), "y") { parse_length(v.as_str())? } else { 0.0f32 }
-                        clips[ci].w = if let Some(v) = find_attr(attrs.as_slice(), "width") { parse_length(v.as_str())? } else { 0.0f32 }
-                        clips[ci].h = if let Some(v) = find_attr(attrs.as_slice(), "height") { parse_length(v.as_str())? } else { 0.0f32 }
+                        clips[ci].w = cw
+                        clips[ci].h = ch
                     } else {
+                        let cr = if let Some(v) = find_attr(attrs.as_slice(), "r") { parse_length(v.as_str())? } else { 0.0f32 }
+                        if !(cr >= 0.0f32) {
+                            return Err(media_err(.InvalidData, i, 861u32))
+                        }
                         clips[ci].is_circle = true
                         clips[ci].cx = if let Some(v) = find_attr(attrs.as_slice(), "cx") { parse_length(v.as_str())? } else { 0.0f32 }
                         clips[ci].cy = if let Some(v) = find_attr(attrs.as_slice(), "cy") { parse_length(v.as_str())? } else { 0.0f32 }
-                        clips[ci].r = if let Some(v) = find_attr(attrs.as_slice(), "r") { parse_length(v.as_str())? } else { 0.0f32 }
+                        clips[ci].r = cr
                     }
                 } else if tag == "lineargradient" || tag == "radialgradient" {
                     let is_radial = tag == "radialgradient"

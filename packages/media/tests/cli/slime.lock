@@ -8,8 +8,8 @@ type_projection_version = 1
 [[package]]
 name = "media"
 version = "0.1.0"
-source = "sha256:60aaaa170193caa33d9abad6ebd0630543c5bc72267e3050cd1defa18a1fd28a"
-sha256 = "60aaaa170193caa33d9abad6ebd0630543c5bc72267e3050cd1defa18a1fd28a"
+source = "sha256:f6843446dcfb1dd0eefe16092d56499e0f94d624f2208cc62e366de59506f7d5"
+sha256 = "f6843446dcfb1dd0eefe16092d56499e0f94d624f2208cc62e366de59506f7d5"
 dependencies = []
 origin = "path"
 
