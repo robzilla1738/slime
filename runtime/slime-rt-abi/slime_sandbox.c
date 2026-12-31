@@ -43,10 +43,18 @@ typedef struct SandboxFrameHdr {
     uint32_t len;
 } SandboxFrameHdr;
 
-static void set_sb_err(SlimeAbiError *out_err, int32_t code, uint64_t req_len, const char *msg) {
+static int32_t set_sb_err(SlimeAbiError *out_err, int32_t code, uint64_t req_len, const char *msg) {
     if (out_err) {
         *out_err = slime_abi_error_make(code, 0, 2u, req_len, msg, strlen(msg));
     }
+    return code;
+}
+
+static int32_t set_sb_ok(SlimeAbiError *out_err) {
+    if (out_err) {
+        *out_err = slime_abi_error_ok();
+    }
+    return SLIME_ABI_OK;
 }
 
 static uint64_t now_ms(void) {
@@ -341,11 +349,7 @@ static void child_loop(
             break;
         }
         if (hdr.len > max_frame) {
-            SandboxFrameHdr out_hdr;
-            out_hdr.op = hdr.op;
-            out_hdr.seq = hdr.seq;
-            out_hdr.status = SLIME_ABI_ERR_BUFFER_TOO_SMALL;
-            out_hdr.len = 0u;
+            SandboxFrameHdr out_hdr = { hdr.op, hdr.seq, SLIME_ABI_ERR_BUFFER_TOO_SMALL, 0u };
             (void)write_all(fd, &out_hdr, sizeof(out_hdr), 1);
             break;
         }
@@ -361,11 +365,7 @@ static void child_loop(
             status = SLIME_ABI_ERR_BUFFER_TOO_SMALL;
             resp_len = 0u;
         }
-        SandboxFrameHdr out_hdr;
-        out_hdr.op = hdr.op;
-        out_hdr.seq = hdr.seq;
-        out_hdr.status = status;
-        out_hdr.len = (uint32_t)resp_len;
+        SandboxFrameHdr out_hdr = { hdr.op, hdr.seq, status, (uint32_t)resp_len };
         if (write_all(fd, &out_hdr, sizeof(out_hdr), 1) != 0) {
             break;
         }
@@ -379,20 +379,31 @@ static void child_loop(
     _exit(0);
 }
 
+static void kill_group_and_reap(pid_t pid) {
+    if (kill(-pid, SIGKILL) != 0 && errno == ESRCH) {
+        (void)kill(pid, SIGKILL);
+    }
+    int wstatus = 0;
+    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
+    }
+}
+
 static void kill_and_reap(SlimeSandbox *sb) {
     if (sb->child_pid > 0) {
-        if (kill(-sb->child_pid, SIGKILL) != 0 && errno == ESRCH) {
-            (void)kill(sb->child_pid, SIGKILL);
-        }
-        int wstatus = 0;
-        while (waitpid(sb->child_pid, &wstatus, 0) < 0 && errno == EINTR) {
-        }
+        kill_group_and_reap(sb->child_pid);
         sb->child_pid = -1;
     }
     if (sb->fd >= 0) {
         close(sb->fd);
         sb->fd = -1;
     }
+}
+
+static int32_t fail_sandbox(
+    SlimeSandbox *sb, SlimeAbiError *out_err, int32_t code, uint64_t req_len, const char *msg) {
+    sb->child_crashed = 1u;
+    kill_and_reap(sb);
+    return set_sb_err(out_err, code, req_len, msg);
 }
 
 int32_t slime_sandbox_spawn(
@@ -402,8 +413,7 @@ int32_t slime_sandbox_spawn(
     void *handler_ctx,
     SlimeAbiError *out_err) {
     if (!sb || !handler) {
-        set_sb_err(out_err, SLIME_ABI_ERR_NULL_PTR, 0u, "null sandbox or handler");
-        return SLIME_ABI_ERR_NULL_PTR;
+        return set_sb_err(out_err, SLIME_ABI_ERR_NULL_PTR, 0u, "null sandbox or handler");
     }
     memset(sb, 0, sizeof(*sb));
     sb->fd = -1;
@@ -412,8 +422,7 @@ int32_t slime_sandbox_spawn(
         ? limits->max_frame_bytes
         : SLIME_SANDBOX_MAX_FRAME_BYTES;
     if (max_frame > SLIME_SANDBOX_MAX_FRAME_BYTES) {
-        set_sb_err(out_err, SLIME_ABI_ERR_INVALID_ARG, max_frame, "max_frame_bytes exceeds cap");
-        return SLIME_ABI_ERR_INVALID_ARG;
+        return set_sb_err(out_err, SLIME_ABI_ERR_INVALID_ARG, max_frame, "max_frame_bytes exceeds cap");
     }
     uint32_t timeout_ms = (limits && limits->call_timeout_ms > 0u)
         ? limits->call_timeout_ms
@@ -421,15 +430,13 @@ int32_t slime_sandbox_spawn(
 
     int fds[2] = { -1, -1 };
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
-        set_sb_err(out_err, SLIME_ABI_ERR_OOM, 0u, "socketpair failed");
-        return SLIME_ABI_ERR_OOM;
+        return set_sb_err(out_err, SLIME_ABI_ERR_OOM, 0u, "socketpair failed");
     }
     pid_t pid = fork();
     if (pid < 0) {
         close(fds[0]);
         close(fds[1]);
-        set_sb_err(out_err, SLIME_ABI_ERR_OOM, 0u, "fork failed");
-        return SLIME_ABI_ERR_OOM;
+        return set_sb_err(out_err, SLIME_ABI_ERR_OOM, 0u, "fork failed");
     }
     if (pid == 0) {
         close(fds[0]);
@@ -450,22 +457,13 @@ int32_t slime_sandbox_spawn(
     uint32_t ack[2] = { 0u, 0u };
     int ack_rc = read_all_deadline(sb->fd, ack, sizeof(ack), now_ms() + (uint64_t)timeout_ms, 1, NULL, 0);
     if (ack_rc != 0) {
-        sb->child_crashed = 1u;
-        kill_and_reap(sb);
-        set_sb_err(out_err, SLIME_ABI_ERR_PANIC, 0u, "sandbox child failed during startup");
-        return SLIME_ABI_ERR_PANIC;
+        return fail_sandbox(sb, out_err, SLIME_ABI_ERR_PANIC, 0u, "sandbox child failed during startup");
     }
     sb->applied_confinement = ack[0];
     if (limits && (limits->confine_flags & SLIME_SANDBOX_CONFINE_STRICT) && ack[1] == 0u) {
-        sb->child_crashed = 1u;
-        kill_and_reap(sb);
-        set_sb_err(out_err, SLIME_ABI_ERR_INVALID_ARG, 0u, "OS sandbox confinement unavailable");
-        return SLIME_ABI_ERR_INVALID_ARG;
+        return fail_sandbox(sb, out_err, SLIME_ABI_ERR_INVALID_ARG, 0u, "OS sandbox confinement unavailable");
     }
-    if (out_err) {
-        *out_err = slime_abi_error_ok();
-    }
-    return SLIME_ABI_OK;
+    return set_sb_ok(out_err);
 }
 
 int32_t slime_sandbox_call(
@@ -478,71 +476,44 @@ int32_t slime_sandbox_call(
     size_t *out_resp_len,
     const SlimeCancelToken *cancel,
     SlimeAbiError *out_err) {
-    if (out_resp_len) {
-        *out_resp_len = 0u;
-    }
+    if (out_resp_len) *out_resp_len = 0u;
     if (!sb || sb->closed || sb->child_crashed || sb->fd < 0) {
-        set_sb_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, 0u, "sandbox not running");
-        return SLIME_ABI_ERR_STALE_HANDLE;
+        return set_sb_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, 0u, "sandbox not running");
     }
     if (op == SLIME_SANDBOX_OP_SHUTDOWN) {
-        set_sb_err(out_err, SLIME_ABI_ERR_INVALID_ARG, 0u, "reserved shutdown opcode");
-        return SLIME_ABI_ERR_INVALID_ARG;
+        return set_sb_err(out_err, SLIME_ABI_ERR_INVALID_ARG, 0u, "reserved shutdown opcode");
     }
     if (cancel && slime_cancel_token_is_cancelled(cancel)) {
-        set_sb_err(out_err, SLIME_ABI_ERR_CANCELLED, 0u, "sandbox call cancelled");
-        return SLIME_ABI_ERR_CANCELLED;
+        return set_sb_err(out_err, SLIME_ABI_ERR_CANCELLED, 0u, "sandbox call cancelled");
     }
     if (req_len > 0u && !req_ptr) {
-        set_sb_err(out_err, SLIME_ABI_ERR_NULL_PTR, 0u, "null request buffer");
-        return SLIME_ABI_ERR_NULL_PTR;
+        return set_sb_err(out_err, SLIME_ABI_ERR_NULL_PTR, 0u, "null request buffer");
     }
     if (resp_cap > 0u && !resp_buf) {
-        set_sb_err(out_err, SLIME_ABI_ERR_NULL_PTR, 0u, "null response buffer");
-        return SLIME_ABI_ERR_NULL_PTR;
+        return set_sb_err(out_err, SLIME_ABI_ERR_NULL_PTR, 0u, "null response buffer");
     }
     if (req_len > sb->max_frame_bytes) {
-        set_sb_err(out_err, SLIME_ABI_ERR_BUFFER_TOO_SMALL, req_len, "request exceeds max frame");
-        return SLIME_ABI_ERR_BUFFER_TOO_SMALL;
+        return set_sb_err(out_err, SLIME_ABI_ERR_BUFFER_TOO_SMALL, req_len, "request exceeds max frame");
     }
-    SandboxFrameHdr hdr;
-    hdr.op = op;
-    hdr.seq = sb->next_seq++;
-    hdr.status = 0;
-    hdr.len = (uint32_t)req_len;
+    SandboxFrameHdr hdr = { op, sb->next_seq++, 0, (uint32_t)req_len };
     if (write_all(sb->fd, &hdr, sizeof(hdr), 0) != 0 ||
         (req_len > 0u && write_all(sb->fd, req_ptr, req_len, 0) != 0)) {
-        sb->child_crashed = 1u;
-        kill_and_reap(sb);
-        set_sb_err(out_err, SLIME_ABI_ERR_PANIC, 0u, "sandbox worker crashed on send");
-        return SLIME_ABI_ERR_PANIC;
+        return fail_sandbox(sb, out_err, SLIME_ABI_ERR_PANIC, 0u, "sandbox worker crashed on send");
     }
     uint64_t deadline = now_ms() + (uint64_t)sb->call_timeout_ms;
     SandboxFrameHdr resp_hdr;
     int rc = read_all_deadline(sb->fd, &resp_hdr, sizeof(resp_hdr), deadline, 1, cancel, 0);
     if (rc == -2) {
-        sb->child_crashed = 1u;
-        kill_and_reap(sb);
-        set_sb_err(out_err, SLIME_ABI_ERR_CANCELLED, 0u, "sandbox call timed out");
-        return SLIME_ABI_ERR_CANCELLED;
+        return fail_sandbox(sb, out_err, SLIME_ABI_ERR_CANCELLED, 0u, "sandbox call timed out");
     }
     if (rc == -3) {
-        sb->child_crashed = 1u;
-        kill_and_reap(sb);
-        set_sb_err(out_err, SLIME_ABI_ERR_CANCELLED, 0u, "sandbox call cancelled");
-        return SLIME_ABI_ERR_CANCELLED;
+        return fail_sandbox(sb, out_err, SLIME_ABI_ERR_CANCELLED, 0u, "sandbox call cancelled");
     }
     if (rc != 0 || resp_hdr.seq != hdr.seq) {
-        sb->child_crashed = 1u;
-        kill_and_reap(sb);
-        set_sb_err(out_err, SLIME_ABI_ERR_PANIC, 0u, "sandbox worker crashed or desynced");
-        return SLIME_ABI_ERR_PANIC;
+        return fail_sandbox(sb, out_err, SLIME_ABI_ERR_PANIC, 0u, "sandbox worker crashed or desynced");
     }
     if (resp_hdr.len > sb->max_frame_bytes) {
-        sb->child_crashed = 1u;
-        kill_and_reap(sb);
-        set_sb_err(out_err, SLIME_ABI_ERR_OVERFLOW, resp_hdr.len, "sandbox response exceeded max frame");
-        return SLIME_ABI_ERR_OVERFLOW;
+        return fail_sandbox(sb, out_err, SLIME_ABI_ERR_OVERFLOW, resp_hdr.len, "sandbox response exceeded max frame");
     }
     if (resp_hdr.len > resp_cap) {
         /* Drain oversized payload safely so caller can keep or destroy cleanly. */
@@ -557,53 +528,32 @@ int32_t slime_sandbox_call(
             }
             rem -= chunk;
         }
-        set_sb_err(out_err, SLIME_ABI_ERR_BUFFER_TOO_SMALL, resp_hdr.len, "response buffer too small");
-        return SLIME_ABI_ERR_BUFFER_TOO_SMALL;
+        return set_sb_err(out_err, SLIME_ABI_ERR_BUFFER_TOO_SMALL, resp_hdr.len, "response buffer too small");
     }
     if (resp_hdr.len > 0u) {
         rc = read_all_deadline(sb->fd, resp_buf, resp_hdr.len, deadline, 1, cancel, 0);
         if (rc != 0) {
-            sb->child_crashed = 1u;
-            kill_and_reap(sb);
-            set_sb_err(
-                out_err,
-                rc == -1 ? SLIME_ABI_ERR_PANIC : SLIME_ABI_ERR_CANCELLED,
-                0u,
+            return fail_sandbox(
+                sb, out_err,
+                rc == -1 ? SLIME_ABI_ERR_PANIC : SLIME_ABI_ERR_CANCELLED, 0u,
                 rc == -1 ? "sandbox crashed mid-response" : "sandbox response timed out or cancelled");
-            return rc == -1 ? SLIME_ABI_ERR_PANIC : SLIME_ABI_ERR_CANCELLED;
         }
     }
-    if (out_resp_len) {
-        *out_resp_len = resp_hdr.len;
-    }
+    if (out_resp_len) *out_resp_len = resp_hdr.len;
     if (resp_hdr.status != SLIME_ABI_OK) {
-        set_sb_err(out_err, resp_hdr.status, 0u, slime_abi_status_name(resp_hdr.status));
-        return resp_hdr.status;
+        return set_sb_err(out_err, resp_hdr.status, 0u, slime_abi_status_name(resp_hdr.status));
     }
-    if (out_err) {
-        *out_err = slime_abi_error_ok();
-    }
-    return SLIME_ABI_OK;
+    return set_sb_ok(out_err);
 }
 
 int32_t slime_sandbox_destroy(SlimeSandbox *sb, SlimeAbiError *out_err) {
     if (!sb) {
-        set_sb_err(out_err, SLIME_ABI_ERR_NULL_PTR, 0u, "null sandbox");
-        return SLIME_ABI_ERR_NULL_PTR;
+        return set_sb_err(out_err, SLIME_ABI_ERR_NULL_PTR, 0u, "null sandbox");
     }
-    if (sb->closed) {
-        if (out_err) {
-            *out_err = slime_abi_error_ok();
-        }
-        return SLIME_ABI_OK;
-    }
+    if (sb->closed) return set_sb_ok(out_err);
     sb->closed = 1u;
     if (!sb->child_crashed && sb->fd >= 0) {
-        SandboxFrameHdr shut;
-        shut.op = SLIME_SANDBOX_OP_SHUTDOWN;
-        shut.seq = sb->next_seq++;
-        shut.status = 0;
-        shut.len = 0u;
+        SandboxFrameHdr shut = { SLIME_SANDBOX_OP_SHUTDOWN, sb->next_seq++, 0, 0u };
         (void)write_all(sb->fd, &shut, sizeof(shut), 0);
         close(sb->fd);
         sb->fd = -1;
@@ -619,22 +569,13 @@ int32_t slime_sandbox_destroy(SlimeSandbox *sb, SlimeAbiError *out_err) {
                 struct timespec ts = { 0, 5000000L };
                 nanosleep(&ts, NULL);
             }
-            if (!waited) {
-                if (kill(-sb->child_pid, SIGKILL) != 0 && errno == ESRCH) {
-                    (void)kill(sb->child_pid, SIGKILL);
-                }
-                while (waitpid(sb->child_pid, &wstatus, 0) < 0 && errno == EINTR) {
-                }
-            }
+            if (!waited) kill_group_and_reap(sb->child_pid);
             sb->child_pid = -1;
         }
     } else {
         kill_and_reap(sb);
     }
-    if (out_err) {
-        *out_err = slime_abi_error_ok();
-    }
-    return SLIME_ABI_OK;
+    return set_sb_ok(out_err);
 }
 
 #else

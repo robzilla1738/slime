@@ -631,6 +631,19 @@ typedef struct {
     int32_t child_pid;
 } ready_msg_t;
 
+_Noreturn static void guardian_fail(int ready_wr, int death_rd, int err) {
+    ready_msg_t msg = { err ? err : EIO, -1 };
+    (void)write_full(ready_wr, &msg, sizeof(msg));
+    close(ready_wr);
+    close(death_rd);
+    _exit(127);
+}
+
+static void close_fd_pair(int fds[2]) {
+    close(fds[0]);
+    close(fds[1]);
+}
+
 /* Runs in the forked guardian process: strictly async-signal-safe syscalls only. */
 static void guardian_main(
     int death_rd,
@@ -654,13 +667,7 @@ static void guardian_main(
     close_inherited_fds(death_rd, ready_wr, in_fd, out_fd, err_fd);
 
     int sig_pipe[2] = { -1, -1 };
-    if (make_cloexec_pipe(sig_pipe, 1) != 0) {
-        ready_msg_t msg = { errno ? errno : EIO, -1 };
-        (void)write_full(ready_wr, &msg, sizeof(msg));
-        close(ready_wr);
-        close(death_rd);
-        _exit(127);
-    }
+    if (make_cloexec_pipe(sig_pipe, 1) != 0) guardian_fail(ready_wr, death_rd, errno);
     g_sigchld_wr = (sig_atomic_t)sig_pipe[1];
     struct sigaction sa_chld;
     memset(&sa_chld, 0, sizeof(sa_chld));
@@ -670,24 +677,14 @@ static void guardian_main(
     (void)sigaction(SIGCHLD, &sa_chld, NULL);
 
     int exec_pipe[2] = { -1, -1 };
-    if (make_cloexec_pipe(exec_pipe, 0) != 0) {
-        ready_msg_t msg = { errno ? errno : EIO, -1 };
-        (void)write_full(ready_wr, &msg, sizeof(msg));
-        close(ready_wr);
-        close(death_rd);
-        _exit(127);
-    }
+    if (make_cloexec_pipe(exec_pipe, 0) != 0) guardian_fail(ready_wr, death_rd, errno);
 
     pid_t guardian_pid = getpid();
     pid_t child = fork();
     if (child < 0) {
-        ready_msg_t msg = { errno ? errno : EAGAIN, -1 };
-        (void)write_full(ready_wr, &msg, sizeof(msg));
-        close(exec_pipe[0]);
-        close(exec_pipe[1]);
-        close(ready_wr);
-        close(death_rd);
-        _exit(127);
+        int e = errno ? errno : EAGAIN;
+        close_fd_pair(exec_pipe);
+        guardian_fail(ready_wr, death_rd, e);
     }
     if (child == 0) {
         /* Grandchild: own process group + kill-on-guardian-death (Linux). */
@@ -715,11 +712,7 @@ static void guardian_main(
     if (rn == (ssize_t)sizeof(exec_err)) {
         int st = 0;
         while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
-        ready_msg_t msg = { exec_err, -1 };
-        (void)write_full(ready_wr, &msg, sizeof(msg));
-        close(ready_wr);
-        close(death_rd);
-        _exit(127);
+        guardian_fail(ready_wr, death_rd, exec_err);
     }
 
     ready_msg_t msg = { 0, (int32_t)child };
@@ -866,18 +859,15 @@ uint32_t slime_child_scope_spawn(
         return SLIME_CHILD_ERR_IO;
     }
     if (make_cloexec_pipe(ready_pipe, 0) != 0) {
-        close(death_pipe[0]);
-        close(death_pipe[1]);
+        close_fd_pair(death_pipe);
         free(prog_path);
         return SLIME_CHILD_ERR_IO;
     }
 
     pid_t gpid = fork();
     if (gpid < 0) {
-        close(death_pipe[0]);
-        close(death_pipe[1]);
-        close(ready_pipe[0]);
-        close(ready_pipe[1]);
+        close_fd_pair(death_pipe);
+        close_fd_pair(ready_pipe);
         free(prog_path);
         return SLIME_CHILD_ERR_IO;
     }
@@ -931,6 +921,17 @@ uint32_t slime_child_scope_spawn(
     return SLIME_CHILD_OK;
 }
 
+static void finish_child_locked(slime_child_scope_t *scope, child_entry_t *e, const int32_t *new_code) {
+    int wfd = e->death_wr;
+    e->death_wr = -1;
+    if (new_code) e->exit_code = *new_code;
+    e->alive = 0;
+    pthread_cond_broadcast(&scope->cv);
+    pthread_mutex_unlock(&scope->mu);
+    if (wfd >= 0) close(wfd);
+    pthread_mutex_lock(&scope->mu);
+}
+
 static uint32_t wait_child_locked(
     slime_child_scope_t *scope,
     uint64_t child_id,
@@ -966,27 +967,14 @@ static uint32_t wait_child_locked(
         if (!e) return SLIME_CHILD_ERR_NOT_FOUND;
         e->reaping = 0;
         if (wp == gpid) {
-            int wfd = e->death_wr;
-            e->death_wr = -1;
-            e->exit_code = status_to_code(st);
-            e->alive = 0;
-            int32_t code = e->exit_code;
-            pthread_cond_broadcast(&scope->cv);
-            pthread_mutex_unlock(&scope->mu);
-            if (wfd >= 0) close(wfd);
-            pthread_mutex_lock(&scope->mu);
+            int32_t code = status_to_code(st);
+            finish_child_locked(scope, e, &code);
             if (out_exit_code) *out_exit_code = code;
             return SLIME_CHILD_OK;
         }
         if (wp < 0) {
             if (saved_err == EINTR) continue;
-            int wfd = e->death_wr;
-            e->death_wr = -1;
-            e->alive = 0;
-            pthread_cond_broadcast(&scope->cv);
-            pthread_mutex_unlock(&scope->mu);
-            if (wfd >= 0) close(wfd);
-            pthread_mutex_lock(&scope->mu);
+            finish_child_locked(scope, e, NULL);
             return SLIME_CHILD_ERR_IO;
         }
         pthread_cond_broadcast(&scope->cv);
