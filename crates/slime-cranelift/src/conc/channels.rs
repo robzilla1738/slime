@@ -649,6 +649,24 @@ pub(crate) extern "C" fn rt_chan_close(ctx: *mut JitContext, handle: u64) -> u32
     .unwrap_or(TrapCode::Panic as u32)
 }
 
+pub(crate) extern "C" fn rt_chan_stat(ctx: *mut JitContext, handle: u64, field: u64, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some((ch, _)) = entry else { return TrapCode::StaleHandle as u32 };
+        let st = ch.stats();
+        let val = match field {
+            0 => st.len as u64,
+            1 => st.cap as u64,
+            2 => u64::from(st.closed),
+            3 => st.send_waiters as u64,
+            4 => st.recv_waiters as u64,
+            _ => return TrapCode::Panic as u32,
+        };
+        if write_raw_u64(out, val) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
 pub(crate) extern "C" fn rt_chan_drop(ctx: *mut JitContext, handle: u64) -> u32 {
     with_host_mut(ctx, |host| {
         let Some((_, notify)) = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle) else {

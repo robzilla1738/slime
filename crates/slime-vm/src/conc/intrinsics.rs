@@ -351,6 +351,23 @@ impl<'m> Vm<'m> {
                 Ok(Ok(Value::Unit))
             }
 
+            MirIntrinsic::ChanStat => {
+                let h = arg_u64(&args, 0, "ChanStat")?;
+                let field = arg_u64(&args, 1, "ChanStat")?;
+                let Some(ch) = self.chans.get(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
+                };
+                let val = match field {
+                    0 => ch.buf.len() as u64,
+                    1 => ch.cap as u64,
+                    2 => u64::from(ch.closed),
+                    3 => ch.send_waiters.len() as u64,
+                    4 => ch.recv_waiters.len() as u64,
+                    _ => return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, field, 0, "invalid ChanStat field", span)),
+                };
+                Ok(Ok(Value::U64(val)))
+            }
+
             MirIntrinsic::ChanDrop => {
                 let h = arg_u64(&args, 0, "ChanDrop")?;
                 if self.chans.remove(&h).is_none() {

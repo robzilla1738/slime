@@ -550,6 +550,7 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
             | crate::ir::MirIntrinsic::ChanSendWait { .. }
             | crate::ir::MirIntrinsic::NetWait { .. }
             | crate::ir::MirIntrinsic::ChanClose
+            | crate::ir::MirIntrinsic::ChanStat
             | crate::ir::MirIntrinsic::ChanDrop
             | crate::ir::MirIntrinsic::LockNew { .. }
             | crate::ir::MirIntrinsic::LockAcquire

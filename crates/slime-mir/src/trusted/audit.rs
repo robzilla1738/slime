@@ -311,6 +311,7 @@ fn record_intrinsic(
             add("slime_chan_recv", format!("fn:{fn_name} -> ChanRecv"));
         }
         MirIntrinsic::ChanClose => add("slime_chan_close", format!("fn:{fn_name} -> ChanClose")),
+        MirIntrinsic::ChanStat => add("slime_chan_get_stats", format!("fn:{fn_name} -> ChanStat")),
         MirIntrinsic::ChanDrop => add("slime_chan_destroy", format!("fn:{fn_name} -> ChanDrop")),
         MirIntrinsic::LockNew { .. } => add("slime_lock_create", format!("fn:{fn_name} -> LockNew")),
         MirIntrinsic::LockAcquire => add("slime_lock_acquire", format!("fn:{fn_name} -> LockAcquire")),

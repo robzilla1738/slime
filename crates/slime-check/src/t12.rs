@@ -425,6 +425,10 @@ impl Checker<'_> {
                 Some(Ty::SendWaitResult(elem.clone()))
             }
             (Ty::Chan(_), "close") if args.is_empty() => Some(Ty::Unit),
+            (Ty::Chan(_), "len" | "cap" | "send_waiters" | "recv_waiters") if args.is_empty() => {
+                Some(Ty::Int(IntTy::Usize))
+            }
+            (Ty::Chan(_), "is_closed") if args.is_empty() => Some(Ty::Bool),
             (Ty::Lock(elem), "with") if args.len() == 1 => {
                 let cb_ty = Ty::Fn {
                     params: vec![(ParamMode::Mut, (**elem).clone())],

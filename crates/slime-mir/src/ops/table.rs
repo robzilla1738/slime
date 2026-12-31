@@ -566,6 +566,7 @@ complex_ops!(
         (50, MirIntrinsic::WeakStrongCount { .. }, "intrinsic.weak_strong_count", "(Weak<T>) -> U64", &[TrapCode::StaleHandle], EFF_TRAP, "Acquire load of live strong refcount.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
         (51, MirIntrinsic::WeakWeakCount { .. }, "intrinsic.weak_weak_count", "(Weak<T>) -> U64", &[TrapCode::StaleHandle], EFF_TRAP, "Acquire load of live weak refcount excluding implicit strong ref.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
         (52, MirIntrinsic::WeakDrop { .. }, "intrinsic.weak_drop", "(Weak<T>) -> ()", &[TrapCode::StaleHandle], EFF_WRITE, "Decrement weak refcount; frees control block at 0.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
+        (53, MirIntrinsic::ChanStat, "intrinsic.chan_stat", "(U64, U64) -> U64", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_TRAP, "Read channel snapshot field (len/cap/closed/send_waiters/recv_waiters).", BackendSupportMatrix::ALL, "s07_chan_inspect"),
     ]
 );
 
