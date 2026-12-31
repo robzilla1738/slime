@@ -27,6 +27,30 @@
 - `crates/slime-cli/tests/x03_desktop_installers.rs`: Rust integration tests verifying `.deb` identity/notices via `desktop_installers.py verify-origin deb` and canonicalized Homebrew Cellar license selection in macOS `.app` bundles.
 - `tools/dist/desktop_installers.py` & `tools/dist/test_x03_desktop_installers.py`: end-to-end Notes (`dev.slime.notes`) & Dispatch (`dev.slime.dispatch`) packager, macOS `.dmg`/`.pkg`, `--debug-symbols` / `--no-strip` symbol companion archives, Slime MIT + transitive third-party notices, platform-standard origin verifier, relative `SHA256SUMS` + optional OpenSSL Ed25519 manifest signing, anti-downgrade check, separated byte breakdown, and disposable local lifecycle walk; 7 unit/adversarial tests.
 
+## Commands (before and after)
+
+Before (base commit `caa3d2ef`):
+- `crates/slime-cli/src/package/dependencies.rs` skipped transitive ELF deps (`libharfbuzz.so.0` unresolved) and did not `fs::canonicalize()` symlinked Homebrew libraries (picking `/opt/homebrew/LICENSE.txt` instead of formula Cellar notices).
+- `crates/slime-cli/src/package.rs` wrote uncompressed stored-deflate `.deb` archives (`gzip_stored`), omitted `SLIME_DESKTOP_APP_ID`, Debian `Depends:`/`X-Slime-App-Id`/`StartupWMClass`/`X-AppImage-Version`, NSIS `InstallDirRegKey`/`VIProductVersion`/`EstimatedSize`/`PreviousVersion`, macOS `codesign --verify --deep --strict`, and split debug symbols.
+- `tools/dist/desktop_installers.py` `write_sha256sums` emitted bare filenames that failed `shasum -a 256 -c SHA256SUMS` on Slot #37.
+
+After (reproducible verification commands):
+
+```sh
+# Linux x86-64 (E2B Ubuntu 24.04, rustc 1.101.0, clippy 0.1.101, dpkg-deb, llvm-objcopy, readelf)
+cargo clippy --locked -p slime-cli --no-deps --all-targets -- -D warnings
+cargo test --locked -p slime-cli --bin slime package:: -- --nocapture
+cargo test --locked -p slime-cli --test ticket28_package --test x03_desktop_installers -- --nocapture
+python3 -B -m unittest -v tools/dist/test_x03_desktop_installers.py tools/dist/test_p08_dist.py
+python3 -B tools/dist/desktop_installers.py verify-origin deb /tmp/x03_e2e/out/notes_0.1.0_amd64.deb --app notes --version 0.1.0
+python3 -B tools/dist/desktop_installers.py verify-origin appdir /tmp/x03_e2e/out/notes.AppDir --app notes --version 0.1.0
+
+# macOS ARM64 (Slots #36/#37, rustc 1.100.1, Homebrew clang 23.1.8, codesign, hdiutil, pkgbuild)
+cargo test --locked --offline -p slime-cli --bin slime package:: -- --nocapture
+cargo test --locked --offline -p slime-cli --test x03_desktop_installers --test ticket28_package -- --nocapture
+python3 -B tools/dist/desktop_installers.py package --slime target/debug/slime --out /tmp/x03_out --no-strip --rehearse
+```
+
 ## Verified results
 
 ### Linux x86-64 (E2B `slime-linux-x64`, Ubuntu 24.04, `rustc 1.101.0`, `clippy 0.1.101`, `dpkg-deb`, `llvm-objcopy`, `readelf`)
