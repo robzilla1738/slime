@@ -1,0 +1,853 @@
+{
+  "base_commit": "6788a5b27a52cc5809d277e7c8baacfcb5461771",
+  "candidate_commit": "706a95cc2dcc63e234681e77aa4a4ed1f7420807",
+  "canonical_report_sha256": "42074e25acaa1c4fd3ff2b5cd814a9c5ce3885335b2704283e5373b3a28496e8",
+  "catalog_sha256": "a9bf08f3acc8d54f7eca91e543fb3940fd54503f59a3e494b8534eab895f6bde",
+  "issues_audit": {
+    "claims": 73,
+    "issues": 6,
+    "live": [
+      {
+        "body_sha256": "55d1b2f5cd1b734225e31ad69a70a97815922eb397d69e306a5ec422d99bf357",
+        "matched": true,
+        "number": 2,
+        "state": "open",
+        "updated_at": "2026-12-27T15:53:31Z"
+      },
+      {
+        "body_sha256": "ef1d2dd0d0a2d01f812590e95d3231a1f80825d72b92a28e296309aa38d835c7",
+        "matched": true,
+        "number": 3,
+        "state": "open",
+        "updated_at": "2026-12-27T17:12:47Z"
+      },
+      {
+        "body_sha256": "5341934f0b4fc70da992d4d81b980b7c7dc556a1769a8a9e483314e94fd6a291",
+        "matched": true,
+        "number": 5,
+        "state": "open",
+        "updated_at": "2026-12-27T19:39:16Z"
+      },
+      {
+        "body_sha256": "b932c671a97c40f2091cb94dcebb93962d4fd09a0c2b15c745b73fc8ca0ea89c",
+        "matched": true,
+        "number": 6,
+        "state": "open",
+        "updated_at": "2026-12-27T23:12:29Z"
+      },
+      {
+        "body_sha256": "3f42c132f769a512abeeedfc6b62d1dcdbc9f894d9cf86f5f5a6376b97a7f130",
+        "matched": true,
+        "number": 7,
+        "state": "open",
+        "updated_at": "2026-12-28T03:07:40Z"
+      },
+      {
+        "body_sha256": "90127fdbfd1e423b8d243598411b9d05caed2a4b7384c807223608636f592941",
+        "matched": true,
+        "number": 8,
+        "state": "open",
+        "updated_at": "2026-12-28T05:22:04Z"
+      }
+    ],
+    "live_checked": true
+  },
+  "ledger_commit": "90d918a852323330e9482e392c556931aacedf29",
+  "ledger_ref": "90d918a852323330e9482e392c556931aacedf29",
+  "publication_authorized": false,
+  "release_decision": "hold",
+  "schema": "slime.q07.traceability.v1",
+  "summary": {
+    "by_ledger_state": {
+      "all_accepted": 353,
+      "gate_or_doc_only": 86,
+      "in_progress": 93,
+      "provisional_external": 711,
+      "provisional_missed": 591,
+      "unclaimed": 181
+    },
+    "by_prefix": {
+      "baseline": 8,
+      "budget": 9,
+      "capability": 377,
+      "ci": 23,
+      "corpus": 19,
+      "coverage": 427,
+      "distribution": 1,
+      "evaluation": 17,
+      "everyday": 40,
+      "external": 59,
+      "gate": 45,
+      "host-job": 15,
+      "ignored": 11,
+      "interop": 10,
+      "issue": 73,
+      "language": 26,
+      "linux": 24,
+      "mac": 21,
+      "mac-ignore": 10,
+      "missing": 21,
+      "order": 177,
+      "ownership": 1,
+      "platform": 9,
+      "qualification": 87,
+      "recheck": 19,
+      "safety": 9,
+      "target": 29,
+      "ticket": 28,
+      "trial": 28,
+      "v008": 66,
+      "v008-gap": 6,
+      "v008-result": 8,
+      "windows": 312
+    },
+    "by_status": {
+      "historical-failure": 57,
+      "historical-gap": 6,
+      "historical-repair": 312,
+      "ignored": 21,
+      "in-progress": 78,
+      "ledger-accepted-needs-candidate-run": 351,
+      "missing-original": 21,
+      "needs-hardware": 40,
+      "needs-money": 4,
+      "needs-people": 15,
+      "provisional-external": 282,
+      "provisional-missed": 176,
+      "requires-host": 267,
+      "trial-pending": 34,
+      "unauthorized": 1,
+      "unclaimed": 125,
+      "unmeasured": 86,
+      "unsupported": 139
+    },
+    "candidate_r19_notes": {
+      "docs/v0.1.0/evidence/orders/R19/candidate-10-windows.md": true,
+      "docs/v0.1.0/evidence/orders/R19/candidate-15-hosts.md": true,
+      "docs/v0.1.0/evidence/orders/R19/candidate-6-failures.md": true,
+      "docs/v0.1.0/evidence/orders/R19/candidate-7-failures.md": true
+    },
+    "control_drift": {
+      "modified": 4,
+      "none": 1777,
+      "unchanged": 234
+    },
+    "control_drifts": [
+      {
+        "base_oid": "ca0d25dd99528e839b1380be5622af4087ea2eb1",
+        "candidate_oid": "760fdbdd2ece1775538b84a0670d7793ef46a3ca",
+        "id": "ticket/06",
+        "path": "crates/slime-math/tests/l07_raised_bar_math.rs",
+        "status": "modified"
+      },
+      {
+        "base_oid": "87904f1864310cbcdb1cddd5dadf2efcb8dd9217",
+        "candidate_oid": "65215f3df376e34c2ddec0fcbad8eb768832323c",
+        "id": "ticket/07",
+        "path": "bench/v008/qualify.sh",
+        "status": "modified"
+      },
+      {
+        "base_oid": "236de41e0048f8f499a0b5123860f65acd5a4095",
+        "candidate_oid": "442ff9ab75a006125252d1670e1ac4952f7412fa",
+        "id": "ticket/09",
+        "path": "tools/dist/check-kits.sh",
+        "status": "modified"
+      },
+      {
+        "base_oid": "954fccb2d8f6fd6257ed2ff38b04b5781c17ab29",
+        "candidate_oid": "a46723ae81673466d5ef6d8245ae6fef68def111",
+        "id": "ticket/11",
+        "path": "crates/slime-cli/tests/b02_reuse_soundness.rs",
+        "status": "modified"
+      }
+    ],
+    "missing_originals": [
+      {
+        "id": "missing/everyday/01",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 01"
+      },
+      {
+        "id": "missing/everyday/02",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 02"
+      },
+      {
+        "id": "missing/everyday/03",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 03"
+      },
+      {
+        "id": "missing/everyday/04",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 04"
+      },
+      {
+        "id": "missing/everyday/05",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 05"
+      },
+      {
+        "id": "missing/everyday/06",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 06"
+      },
+      {
+        "id": "missing/everyday/07",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 07"
+      },
+      {
+        "id": "missing/everyday/08",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 08"
+      },
+      {
+        "id": "missing/everyday/09",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 09"
+      },
+      {
+        "id": "missing/everyday/10",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 10"
+      },
+      {
+        "id": "missing/everyday/11",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 11"
+      },
+      {
+        "id": "missing/everyday/12",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 12"
+      },
+      {
+        "id": "missing/everyday/13",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 13"
+      },
+      {
+        "id": "missing/everyday/14",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 14"
+      },
+      {
+        "id": "missing/everyday/15",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 15"
+      },
+      {
+        "id": "missing/everyday/16",
+        "owners": [
+          "R02",
+          "A04"
+        ],
+        "status": "missing-original",
+        "title": "Original everyday input 16"
+      },
+      {
+        "id": "missing/linux-ownership-campaign/original-1167/missed-other-transfers",
+        "owners": [
+          "R02",
+          "L02"
+        ],
+        "status": "missing-original",
+        "title": "unsafe other-transfer programs accepted on the Linux campaign baseline"
+      },
+      {
+        "id": "missing/linux-ownership-campaign/original-1167/missed-stored-views",
+        "owners": [
+          "R02",
+          "L02"
+        ],
+        "status": "missing-original",
+        "title": "unsafe stored-view programs accepted on the Linux campaign baseline"
+      },
+      {
+        "id": "missing/linux-ownership-campaign/original-1167/rejected",
+        "owners": [
+          "R02",
+          "L02"
+        ],
+        "status": "missing-original",
+        "title": "unsafe ownership programs rejected on the Linux campaign baseline"
+      },
+      {
+        "id": "missing/linux-programs",
+        "owners": [
+          "R02",
+          "R19"
+        ],
+        "status": "missing-original",
+        "title": "12 of 257 Linux test programs failed without names"
+      },
+      {
+        "id": "missing/linux-verdicts",
+        "owners": [
+          "R02",
+          "Q07"
+        ],
+        "status": "missing-original",
+        "title": "16 passed, 10 incomplete and two failed without ticket IDs"
+      }
+    ],
+    "packaging_rehearsals": [
+      {
+        "id": "ticket/09",
+        "ledger_summary": "provisional_missed",
+        "status": "provisional-missed"
+      },
+      {
+        "id": "order/B05",
+        "ledger_summary": "provisional_missed",
+        "status": "provisional-missed"
+      },
+      {
+        "id": "order/P08",
+        "ledger_summary": "provisional_missed",
+        "status": "provisional-missed"
+      },
+      {
+        "id": "order/Q09",
+        "ledger_summary": "unclaimed",
+        "status": "unclaimed"
+      }
+    ],
+    "passed_count": 0,
+    "publication_gate": {
+      "authorized": false,
+      "id": "distribution/public",
+      "status": "unauthorized"
+    },
+    "q07_applicable_gates": [
+      {
+        "id": "gate/A01",
+        "metric": "Correctness",
+        "required": "Zero known unresolved defects, wrong results, unexpected traps, data loss, hangs, leaks, incorrect diagnostics or flaky required checks. Account for every historical failure and skip.",
+        "status": "unmeasured",
+        "stretch": "A new compiler defect arrives with a minimized executable regression and an independent verdict."
+      },
+      {
+        "id": "gate/A03",
+        "metric": "Language conformance",
+        "required": "100,000 unique accepted programs and 10,000 intended rejections plus every historical case. Run all legal engines, verify expected traps, optimized code, incremental builds and diagnostics. Zero unresolved differences.",
+        "status": "unmeasured",
+        "stretch": "One million rotating distinct cases with independent oracles, shrinking and replay across hosts."
+      },
+      {
+        "id": "gate/A07",
+        "metric": "Durable service W5",
+        "required": "For each 1, 4, 16, 32-client load on one and four cores, match Rust goodput, CPU per success ≤1.20× Rust and p99 ≤100 ms with no tail regression. At 100 idle clients use <0.5% of one core. Zero incorrect responses. Match SQLite FULL durability, schema, flush policy and workload.",
+        "status": "unmeasured",
+        "stretch": "≥1.5× matched Rust goodput without a loss at another load. Reduce CPU per correct request and retain p99 under recording."
+      },
+      {
+        "id": "gate/A10",
+        "metric": "Resident Dispatch",
+        "required": "Keep the 100,003-point workload. On each named real GPU, 1,000 measured exact queries, p99 ≤16.67 ms and ≤64 B result readback per query. CPU-only has zero GPU transfers. Count initial upload separately.",
+        "status": "unmeasured",
+        "stretch": "p99 ≤8.33 ms. ≥25% fewer calibrated joules per correct query than the best eligible fixed plan at matched quality, throughput and latency."
+      },
+      {
+        "id": "gate/A17",
+        "metric": "Compiler feedback",
+        "required": "100k-line F100 warm p95 in ms. Comment save ≤20, private diagnostics ≤30, signature with 10–50 callers ≤150, private edit through tests ≤250, fresh CLI with warm daemon ≤100. Resident ≤2 GiB and growth <10% across 10,000 edits. Ownership fixture ≤0.5 s, scaling ≤5× for 4× input.",
+        "status": "unmeasured",
+        "stretch": "5, 5, 30, 100 and 30 ms respectively. Hold the original F100 response budgets on one million lines with measured fanout."
+      },
+      {
+        "id": "gate/A18",
+        "metric": "Edit through result",
+        "required": "W7 native consumer p95 ≤2 s, Studio first correct frame ≤150 ms, eligible application change through verified CI ≤90 s after runner readiness. Clean rebuild equals incremental result after each edit.",
+        "status": "unmeasured",
+        "stretch": "≤500 ms, ≤50 ms and ≤30 s respectively. Upper time ratio ≤0.50 against both peers on both primary hosts. Reduce weighted CI runner minutes by ≥35%, then 70%."
+      },
+      {
+        "id": "gate/A19",
+        "metric": "Rust and Blood",
+        "required": "Per peer and primary host, upper 95% time ratio bound ≤1.15 on the equally weighted seven-family geometric mean and ≤1.50 in each family. Require a measured advantage of ≥20% with interval excluding parity on at least two whole-application metrics without a protected regression.",
+        "status": "unmeasured",
+        "stretch": "Upper time ratio bound ≤1.00 in every family on both hosts. Win verified edit time, shipped bytes and memory on two complete matched applications."
+      },
+      {
+        "id": "gate/A20",
+        "metric": "Agent effectiveness",
+        "required": "60 hidden tasks × 2 independent providers × 5 repeats × 2 arms. No false acceptance and no reduction in independently accepted repair rate. Publish raw outcomes and costs. Cost approval precedes paid trials.",
+        "status": "unmeasured",
+        "stretch": "≥2× independently accepted repairs per hour for each provider. Lower cost per correct change. Publish confidence by task and provider."
+      },
+      {
+        "id": "gate/A21",
+        "metric": "Portability and adoption",
+        "required": "All required target profiles verified on physical equipment. Two independent clean installs. Working reversible Rust module replacement, Blood service port, five independently maintained external consumers and at least 50 packages with consumer tests.",
+        "status": "unmeasured",
+        "stretch": "Two independent teams keep the migrated component through an upgrade. An external maintainer ports a new target or execution provider through documented interfaces."
+      },
+      {
+        "id": "gate/A22",
+        "metric": "Recovery",
+        "required": "A durable run for 7,200 s after warmup exercises 429, 503 and disconnect handling, recovery and 20,000 receipts sampled throughout. Independently reconcile totals. Zero leaks and <10% retained RSS growth after equivalent windows.",
+        "status": "unmeasured",
+        "stretch": "Run load, upgrade, device loss and process restart together. Preserve acknowledged work, deadlines and bounded resource use without manual repair."
+      },
+      {
+        "id": "gate/A23",
+        "metric": "First-use success",
+        "required": "At least 20 first-time developers across Rust, Blood, scripting and early-career backgrounds. ≥90% independently complete creation, one meaningful edit, a test, a diagnostic repair and packaging from public docs. Every browser export rebuilds offline.",
+        "status": "unmeasured",
+        "stretch": "Every participant succeeds. Fewer manual toolchain steps and lower median time to first verified working product than both matched peers."
+      },
+      {
+        "id": "gate/A25",
+        "metric": "Reason to switch",
+        "required": "Against each peer separately, win ≥20% on a registered runtime or resource outcome and ≥20% on a verified developer workflow on two different complete products. Intervals exclude parity. Hold protected results and the seven-family floor. Each migration is reversible and survives an upgrade.",
+        "status": "unmeasured",
+        "stretch": "Win runtime, resource cost and time to verified changes across all three common products, with lower or equal recurring maintenance work over two upgrades."
+      },
+      {
+        "id": "gate/A26",
+        "metric": "Maintenance and trust",
+        "required": "One independent team diagnoses an incident, upgrades a dependency, migrates a public API and rolls back on every reference application using published tooling. All exposed unsafe boundaries, capability changes and unsupported targets are visible in the review.",
+        "status": "unmeasured",
+        "stretch": "Retain the entire adoption suite under a new compiler and target without application-specific patches. External users resolve a documented issue from a portable case alone."
+      }
+    ],
+    "source_drift": {
+      "external": 73,
+      "modified": 424,
+      "unchanged": 1518
+    },
+    "source_drift_files": {
+      "AGENTS.md": 1,
+      "bench/v008/qualify.sh": 87,
+      "docs/v0.1.0/evidence/orders/R19/README.md": 313,
+      "tools/ci.sh": 23
+    },
+    "supplemental_by_status": {
+      "historical-failure": 12,
+      "historical-gap": 1,
+      "ignored": 1,
+      "ledger-accepted-needs-candidate-run": 81
+    },
+    "supplemental_count": 95,
+    "tickets": [
+      {
+        "control": "crates/slime-lower/tests/print_parity.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/01",
+        "ledger_summary": "all_accepted",
+        "owners": [
+          "R11",
+          "R14",
+          "L07"
+        ],
+        "status": "ledger-accepted-needs-candidate-run",
+        "title": "Printing never erases"
+      },
+      {
+        "control": "crates/slime-cli/tests/fix_cli.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/02",
+        "ledger_summary": "all_accepted",
+        "owners": [
+          "R14",
+          "T06"
+        ],
+        "status": "ledger-accepted-needs-candidate-run",
+        "title": "Safe automatic fixes"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket03_no_silent_programs.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/03",
+        "ledger_summary": "all_accepted",
+        "owners": [
+          "R17"
+        ],
+        "status": "ledger-accepted-needs-candidate-run",
+        "title": "No silent programs"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket04_editions.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/04",
+        "ledger_summary": "provisional_missed",
+        "owners": [
+          "R11",
+          "L12",
+          "Q05"
+        ],
+        "status": "provisional-missed",
+        "title": "New projects"
+      },
+      {
+        "control": "crates/slime-lower/tests/s07_par_disjoint_writes.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/05",
+        "ledger_summary": "provisional_missed",
+        "owners": [
+          "S01",
+          "S07",
+          "G03"
+        ],
+        "status": "provisional-missed",
+        "title": "Parallel loops"
+      },
+      {
+        "control": "crates/slime-math/tests/l07_raised_bar_math.rs",
+        "control_drift": "modified",
+        "id": "ticket/06",
+        "ledger_summary": "all_accepted",
+        "owners": [
+          "R14",
+          "L07",
+          "B03"
+        ],
+        "status": "ledger-accepted-needs-candidate-run",
+        "title": "Math and linking"
+      },
+      {
+        "control": "bench/v008/qualify.sh",
+        "control_drift": "modified",
+        "id": "ticket/07",
+        "ledger_summary": "in_progress",
+        "owners": [
+          "R01",
+          "Q07",
+          "Q09"
+        ],
+        "status": "in-progress",
+        "title": "Prior release checks"
+      },
+      {
+        "control": "crates/slime-cli/tests/t02_recording_e2e.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/08",
+        "ledger_summary": "provisional_missed",
+        "owners": [
+          "T02",
+          "T03",
+          "A09"
+        ],
+        "status": "provisional-missed",
+        "title": "Recording cost"
+      },
+      {
+        "control": "tools/dist/check-kits.sh",
+        "control_drift": "modified",
+        "id": "ticket/09",
+        "ledger_summary": "provisional_missed",
+        "owners": [
+          "P08",
+          "Q09"
+        ],
+        "status": "provisional-missed",
+        "title": "Downloads"
+      },
+      {
+        "control": "crates/slime-mir/tests/passes.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/10",
+        "ledger_summary": "provisional_missed",
+        "owners": [
+          "R18",
+          "L02",
+          "A17"
+        ],
+        "status": "provisional-missed",
+        "title": "Ownership speed"
+      },
+      {
+        "control": "crates/slime-cli/tests/b02_reuse_soundness.rs",
+        "control_drift": "modified",
+        "id": "ticket/11",
+        "ledger_summary": "provisional_missed",
+        "owners": [
+          "R18",
+          "B02",
+          "B05"
+        ],
+        "status": "provisional-missed",
+        "title": "Build speed"
+      },
+      {
+        "control": "crates/slime-cli/tests/builtins_table_verify.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/12",
+        "ledger_summary": "all_accepted",
+        "owners": [
+          "R14",
+          "L09"
+        ],
+        "status": "ledger-accepted-needs-candidate-run",
+        "title": "Built-ins"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket13_context_builtins.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/13",
+        "ledger_summary": "all_accepted",
+        "owners": [
+          "R13",
+          "T06"
+        ],
+        "status": "ledger-accepted-needs-candidate-run",
+        "title": "Ask the compiler"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket14_std_builtin_impls.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/14",
+        "ledger_summary": "all_accepted",
+        "owners": [
+          "L09",
+          "B01",
+          "P10",
+          "A16"
+        ],
+        "status": "ledger-accepted-needs-candidate-run",
+        "title": "Library in Slime"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket15_everyday_ops.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/15",
+        "ledger_summary": "all_accepted",
+        "owners": [
+          "L09",
+          "A04"
+        ],
+        "status": "ledger-accepted-needs-candidate-run",
+        "title": "Everyday operations"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket16_loop_any_list.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/16",
+        "ledger_summary": "all_accepted",
+        "owners": [
+          "R04",
+          "L02",
+          "L09"
+        ],
+        "status": "ledger-accepted-needs-candidate-run",
+        "title": "Loop over any list"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket17_multifile_abi.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/17",
+        "ledger_summary": "all_accepted",
+        "owners": [
+          "R06",
+          "L04",
+          "P01"
+        ],
+        "status": "ledger-accepted-needs-candidate-run",
+        "title": "Split into files"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket18_language_gaps.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/18",
+        "ledger_summary": "all_accepted",
+        "owners": [
+          "L03",
+          "L07"
+        ],
+        "status": "ledger-accepted-needs-candidate-run",
+        "title": "Language gaps"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket19_diagnostics_and_fuzz.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/19",
+        "ledger_summary": "all_accepted",
+        "owners": [
+          "L05"
+        ],
+        "status": "ledger-accepted-needs-candidate-run",
+        "title": "Errors"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket20_net_security.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/20",
+        "ledger_summary": "provisional_missed",
+        "owners": [
+          "R08",
+          "S03",
+          "S05"
+        ],
+        "status": "provisional-missed",
+        "title": "Networking"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket21_http.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/21",
+        "ledger_summary": "provisional_missed",
+        "owners": [
+          "R06",
+          "R10",
+          "S05"
+        ],
+        "status": "provisional-missed",
+        "title": "HTTP"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket22_real_json.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/22",
+        "ledger_summary": "all_accepted",
+        "owners": [
+          "R15",
+          "L10"
+        ],
+        "status": "ledger-accepted-needs-candidate-run",
+        "title": "JSON"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket23_c_interop.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/23",
+        "ledger_summary": "provisional_missed",
+        "owners": [
+          "P04",
+          "P05"
+        ],
+        "status": "provisional-missed",
+        "title": "C libraries"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket24_cross_compile.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/24",
+        "ledger_summary": "provisional_missed",
+        "owners": [
+          "P08",
+          "P09",
+          "Q04"
+        ],
+        "status": "provisional-missed",
+        "title": "Cross-compilation"
+      },
+      {
+        "control": "bench/asset_3d/verify.mjs",
+        "control_drift": "unchanged",
+        "id": "ticket/25",
+        "ledger_summary": "provisional_external",
+        "owners": [
+          "X05"
+        ],
+        "status": "provisional-external",
+        "title": "3D assets"
+      },
+      {
+        "control": "bench/v010/failure-corpus/check_everyday.py",
+        "control_drift": "unchanged",
+        "id": "ticket/26",
+        "ledger_summary": "provisional_external",
+        "owners": [
+          "R02",
+          "L09",
+          "A04"
+        ],
+        "status": "provisional-external",
+        "title": "Everyday exam"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket27_net_wait.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/27",
+        "ledger_summary": "provisional_external",
+        "owners": [
+          "R08",
+          "R10",
+          "S06",
+          "A07",
+          "A22"
+        ],
+        "status": "provisional-external",
+        "title": "Rust-class servers"
+      },
+      {
+        "control": "crates/slime-cli/tests/ticket28_package.rs",
+        "control_drift": "unchanged",
+        "id": "ticket/28",
+        "ledger_summary": "provisional_missed",
+        "owners": [
+          "R12",
+          "X02",
+          "X03"
+        ],
+        "status": "provisional-missed",
+        "title": "Desktop windows"
+      }
+    ],
+    "total_obligations": 2015,
+    "unresolved_count": 2015
+  }
+}
