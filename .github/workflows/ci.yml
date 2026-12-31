@@ -125,6 +125,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install Python codec test dependencies
+        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
       - uses: ./.github/actions/workspace-tools
       - uses: actions/setup-node@v4
         with:
@@ -427,6 +429,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install Python codec test dependencies
+        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
       - uses: ./.github/actions/workspace-tools
       - uses: actions/setup-node@v4
         with:
@@ -781,6 +785,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install Python codec test dependencies
+        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
       - uses: ./.github/actions/workspace-tools
       - uses: actions/setup-node@v4
         with:
@@ -1158,6 +1164,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install Python codec test dependencies
+        shell: pwsh
+        run: python -m pip install --quiet pyarrow==27.0.0 pyyaml==6.0.5
       - uses: ./.github/actions/workspace-tools
       - uses: actions/setup-node@v4
         with:
