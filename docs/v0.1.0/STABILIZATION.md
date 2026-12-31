@@ -1,4 +1,4 @@
-# Slime v0.1.0 Stabilization Dashboard — Candidate 9 verification
+# Slime v0.1.0 Stabilization Dashboard — Candidate 10 verification
 
 > **Hard merge freeze active on `v0.1.0/integration` at Candidate #6 `6788a5b27a52cc5809d277e7c8baacfcb5461771`.**
 > Candidate #6 fast-forwarded `ed61c669 -> 6788a5b2` with **10 `--no-ff` merges (`#303–#312`) — zero conflicts, zero glue needed, zero C lines changed** (**`126` total stabilization PRs** across Cand #2 `26` + Cand #3 `46` + Cand #4 `27` + Cand #5 `17` + Cand #6 `10`!). Do **not** merge to `v0.1.0/integration`, push to `v0.1.0/integration`, or cancel any Candidate #6 run until the coordinator lifts the freeze.
@@ -12,7 +12,7 @@
 | Frozen candidate SHA (`origin/v0.1.0/integration`) | `6788a5b27a52cc5809d277e7c8baacfcb5461771` (**Candidate #6**: 10 PRs `#303–#312`, 0 glue, atop Cand #5 `ed61c669`) |
 | Ledger tip (`origin/v0.1.0/ledger`) | `25ee7605f7ac` (unchanged pending a green revision and evidence review) |
 | Dashboard branch | `v0.1.0/stabilization-dashboard` (draft [PR #190](https://github.com/robzilla1738/slime/pull/190); worktree `slime-v100-stab-dash`; **not merged during freeze**) |
-| Audit timestamp | `2026-12-31T15:39Z` (`2026-12-31T09:39-06:00`) |
+| Audit timestamp | `2026-12-31T16:02Z` (`2026-12-31T10:02-06:00`) |
 | Candidate #6 verified invariants | `CORE=4,151 / 8,000`, `FULL=46,397 / 46,397`, `703` bound exports (`gen_slime_binding` fresh), `unlisted_tests: []`, `REVIEWED_WORKFLOW=4d5aaefb53e0f5487010955ba8d97449ee578b3ac0e97286514c70dc0235e919`, `PROFRAW_LEAKS=0`, workspace `clippy --all-targets -- -D warnings` **0w/0e**, `spec_facts.py --check` **OK**, `amalgamate` **10 fresh**, `gen_trusted_wrappers` fresh, `check-snapshots` **PASS**, `conformance --validate-only` **0 error(s)**, `test_verdicts` **8/8**, `docs_codeblocks` **99/99**, `validate_editor` **PASS**, `node --test` **44/44**, `test_audit` **8/8**, `h09_split_guard` **3/3**, `h10_split_layout` **1/1**, **`p05_*` `91/91` (18 suites, `RUSTUP_AUTO_INSTALL=0`)** |
 | Safety / compute policy | Zero `boat.dev` calls (ban active), zero ungranted Mac Cargo builds, zero edits to `tools/ci_perf_baseline.json`, zero `SLIME_PERF_OVERRIDE`, zero `strip = "symbols"` / sidecars |
 
@@ -54,14 +54,22 @@ Integration remains frozen at `6788a5b2`. [Candidate 7](https://github.com/robzi
 - Contract validation, the plan and generated spec facts passed at this revision. The runtime measures 4,151 core and **46,386 total C lines**. Five Metal tests passed on physical Apple Silicon. The hosted virtual GPU lacks required features, so the hosted hardware check remains open.
 - [Conformance](https://github.com/robzilla1738/slime/pull/366) now requires eight previously refused array and slice sorting cells to execute successfully. All 30 conformance unit tests and 20 focused cells passed locally. The full 4,360 cells still need a fresh run.
 - [S07](https://github.com/robzilla1738/slime/pull/368) replaces #315 without increasing the C ceiling. Linux x86-64 under emulation passed 22 sanitizer checks during development. The final atomic PID change passed the fork and nested reduction controls under ASan and UBSan. macOS LeakSanitizer still hangs in a standalone fork control. No alarm was extended.
-- [S04](https://github.com/robzilla1738/slime/pull/345) supersedes #314. [V04](https://github.com/robzilla1738/slime/pull/353) supersedes #316. The first editor replay failed at edit 93,430. [PR #386](https://github.com/robzilla1738/slime/pull/386) now uses lexer tokens for malformed calls and fixes CR-only comment boundaries. All 50 focused checks passed at `c78e2f3a`. A new full replay is in progress.
+- [S04](https://github.com/robzilla1738/slime/pull/345) supersedes #314. [V04](https://github.com/robzilla1738/slime/pull/353) supersedes #316. The first editor replay failed at edit 93,430. [PR #386](https://github.com/robzilla1738/slime/pull/386) now uses lexer tokens for malformed calls and fixes CR-only comment boundaries. All 50 focused checks passed at `c78e2f3a`. [Both full replays](https://github.com/robzilla1738/slime/pull/397) passed all 100,000 edits. The original 2,630-file tree took 380.41 seconds. The combined 2,631-file tree took 356.16 seconds. Independent review confirmed all three tree IDs, edit 93,430 and log hashes.
 - The [hosted Mac build](https://github.com/robzilla1738/slime/actions/runs/52984972704/job/164053130847) at `c8148e5e` passed with a 9,180,908-byte SDK and a 14,074,759-byte toolchain. The [hosted Linux build](https://github.com/robzilla1738/slime/actions/runs/52988203107/job/164063888305) at `de05bb6e` passed the SDK checks at 9,591,872 bytes. Its separate 16,012,198-byte standard toolchain exceeded 15 MiB by 283,558 bytes. [PR #389](https://github.com/robzilla1738/slime/pull/389) changes the Linux gzip encoder. An independent check confirmed the extracted tar is unchanged.
 - [M02 evidence](https://github.com/robzilla1738/slime/pull/377) covers 50 programs across VM, JIT and native O3. All 50 agree with the numerical reference. The number over the 3× step limit fell from 45 to 33. The five-run VM median for the 100-step projectile remains above budget at 3.11×.
 - [Build tracking](https://github.com/robzilla1738/slime/pull/369) at `461a7c2e` preserves source watches and isolates standalone outputs. The stale incremental compiler reproducer at `980ab276` now passes.
 - The Candidate 9 rehearsal at `2fb0cfb8` passed 15 suites covering build inputs, bridge scheduling, numerical behavior and tape storage. [PR #378](https://github.com/robzilla1738/slime/pull/378) also passed an independent Linux test for repeated interrupts and simultaneous timer and file descriptor readiness. The test failed at `6788a5b2`.
 
-- [Candidate 9](https://github.com/robzilla1738/slime/commit/1e5fb730cfd88acf96289f1d13180010ce933bad) combines 64 proposed changes. All 45 focused tests in 20 suites, 53 CI self-tests, strict workspace Clippy, generated spec facts, the [plan](https://github.com/robzilla1738/slime/actions/runs/52990782401) and 705 runtime contracts passed. The runtime has 4,151 core and 46,352 total C lines. All five Metal tests passed on a physical M5 Max. [Full CI](https://github.com/robzilla1738/slime/actions/runs/52990782436) and [performance](https://github.com/robzilla1738/slime/actions/runs/52990782268) still require terminal results.
+- [Candidate 9](https://github.com/robzilla1738/slime/commit/1e5fb730cfd88acf96289f1d13180010ce933bad) combines 64 proposed changes. All 45 focused tests in 20 suites, 53 CI self-tests, strict workspace Clippy, generated spec facts, the [plan](https://github.com/robzilla1738/slime/actions/runs/52990782401) and 705 runtime contracts passed. The runtime has 4,151 core and 46,352 total C lines. All five Metal tests passed on a physical M5 Max. [Full CI](https://github.com/robzilla1738/slime/actions/runs/52990782436) remains open. The hosted Linux development kit, strict lint, conformance and Wasm tests passed. [Performance](https://github.com/robzilla1738/slime/actions/runs/52990782268) failed despite passing all frozen limits. Shop checked in 20.68 ms. Hello built in 110.165 ms against a paired 107.26 ms (+2.7% against the 2% cap). Sample five took 275.62 ms, above the separate 15% guard.
 - [R19 failure ledger](https://github.com/robzilla1738/slime/pull/388) records 146 failed executions across 84 distinct workspace tests on Candidate 6. An independent check matched all host and source rows. Each fix still needs qualification.
+
+- [The standard Linux installer](https://github.com/robzilla1738/slime/pull/389) dropped from 16,012,414 to 15,528,911 bytes with an identical decompressed archive. The isolated compute check, checksum checks, examples, Dispatch and rollback passed. Recheck the combined package on the hosted runner.
+- [R18](https://github.com/robzilla1738/slime/pull/395) eliminates per-unit cache setup when a build stays in one unit. All 16 local diagnostic builds produced identical bytes. [B04](https://github.com/robzilla1738/slime/pull/396) checks the package while hashing the complete compiler. Ten combined reuse and planning tests passed at `0650ce9a`. Hosted timing remains required.
+- [C05](https://github.com/robzilla1738/slime/pull/398) exposes quantified goals to the solver. The combined proof took 3,696 ms at `54302776`. A new independent control proves the guarded bound at 10 and replays a counterexample at 9. [The integer solver](https://github.com/robzilla1738/slime/pull/392) now shares a proof clock across retries. A delayed solver that previously returned a proof after exceeding its budget now returns a timeout.
+- The hosted Intel [first shard](https://github.com/robzilla1738/slime/actions/runs/52983421106/job/164047921246) on Candidate 7 reported seven failures. B04, R09 and C05 have targeted repairs. Four G06 tests require subgroup operations absent from the Apple Paravirtual device. The physical Mac result is separate. Keep the full hardware checks required.
+
+- [Candidate 10](https://github.com/robzilla1738/slime/commit/64e8f34b7e6faf6ec5c0c06581b2a7fdfec4dad1) combines 84 proposals. Strict workspace Clippy, spec facts, 705 runtime contracts, 53 CI self-tests and the [hosted plan](https://github.com/robzilla1738/slime/actions/runs/52995166079) passed. The workflow hash matches the reviewed digest. [Full CI](https://github.com/robzilla1738/slime/actions/runs/52995336146) and [performance](https://github.com/robzilla1738/slime/actions/runs/52995161633) are running.
+- [R09](https://github.com/robzilla1738/slime/pull/399) compiles generated IR alongside the task runtime. The unmodified 48-case sweep passed locally. On emulated x86-64 Linux, a cold build took 4.725 seconds compared with 8.157 previously, with byte-identical ELF output. Building two jobs simultaneously on the same two emulated CPUs still exceeded five seconds.
 
 - Promotion requires green checks on the combined revision, performance and size evidence, and individual independent acceptance. Keep the 10,000,000-byte kit limit and the existing runtime ceiling.
 
@@ -115,6 +123,50 @@ cargo test --offline --locked --no-fail-fast \
   -p slime-pkg --test r18_std_second_root -- --test-threads=1
 ```
 
+
+### Candidate 10 checks
+
+All 66 tests in these 35 suites passed at `faed6d13`, including the complete 50-program derivative comparison.
+
+```sh
+cargo test --offline --locked --no-fail-fast \
+  -p slime-cli --test cli_build_inputs \
+  -p slime-llvm --test c7_review_nan_branch --test c7_tuple_nan --test r18_bridge_independent --test r18_bridge_schedule \
+  -p slime-lower --test c7_m02_budget --test c7_m02_triangular --test m02_fifty_backend_parity --test m02_saved_tape \
+  -p slime-mir --test c7_review_m02_tape \
+  -p slime-vm --test c7_review_m02_cost --test c7_review_mixed_tape --test c7_review_scalar_bits --test m02_autodiff \
+  --test m02_counted_tape \
+  -p slime-db \
+  -p slime-syntax --test c7_recovery_tail --test c7_recovery_fences --test c7_review_boundary_edits --test c7_review_compact_tape \
+  --test m02_scalar_storage --test c7_review_extrema_seed --test c7_review_math_seed --test c7_review_scalar_control --test c7_review_scalar_seed \
+  --test c7_review_trip_boundaries --test m02_constant_extrema --test m02_scalar_math --test m02_scalar_paths --test m02_short_loop \
+  --test c7_review_field_versions --test c7_review_scalar_fields --test m02_scalar_fields --test c7_review_static_series --test m02_static_series \
+  -p slime-verify --test c7_review_input_scope -- --test-threads=1
+```
+
+At `54302776` the solver passed 14 tests across four suites, including all seven adversarial closure tests. Several deliberately damaged maps timed out under the original budget. No such map was reported as proved.
+
+```sh
+cargo test --offline --locked \
+  -p slime-verify --test c7_review_input_scope --test c7_review_quantified_path --test c05_closure_rev_adversarial --test c05_verification_suite --no-fail-fast -- --test-threads=1 --nocapture
+```
+
+All 10 cache and package tests passed at `0650ce9a`.
+
+```sh
+cargo test --locked --offline --no-fail-fast \
+  -p slime-cli --test b02_reuse_soundness --test c7_review_units_lazy --test b04_test_cache --test b04_compile_identity \
+  --test c7_review_package_planning -- --test-threads=1
+```
+
+On a physical M5 Max at `64e8f34b` all five Metal tests and both native task linkage checks passed. Two R09 deadlines expired in the same invocation. The JIT missed the six-second single-permit deadline with three children. The native all-receivers graph missed the deadline with four slots. The unchanged admission binary then passed all 16 tests in 17.97 seconds and the graph sweep passed in 23.81 seconds. All 128 isolated JIT calls returned 42, with a maximum of 130.5 ms. Keep both timing failures open for cross-host verification.
+
+```sh
+cargo test --offline --locked --no-fail-fast \
+  -p slime-llvm --test c7_review_task_link --test r09_native_task_units \
+  -p slime-cli --test r09_task_graphs --test r09_task_admission \
+  -p slime-gpu --test g06_metal_execution -- --test-threads=1
+```
 
 ### Candidate #5 Final Scorecard (`ed61c669`, Superseded by Cand #6)
 - **`Linux` (`163950853860`):** **FIRST-EVER `conformance` `100% SUCCESS` on `v0.1.0/integration` (`4,360` cells + `30/30` Python checks, `#2398`)** AND Step 16 dropped **`74 -> 62 -> 42 -> 28` FAILED (`#2426`; `7` already fixed in Cand #6: `#305` `no_owned_crate_file_exceeds_1500_lines` + `#310` `6` `aggregate_drop` -> heading toward `~21`!)**. Step 12 offline kit failed (`> 10 MB`, owner #3); cancelled post-Step 16 on Cand #6 supersede.
@@ -171,17 +223,17 @@ The owner decision of `2026-12-30T18:24:19-06:00` covers these orders. The ledge
 | --- | --- | --- | --- |
 | **B05** | `#168,#227,#273,#309` | `-lm` gated, `hello 4,600 B / 93 B`, `b05 6/6`, Win `.exe` (`#309` `b01`/`b02`). Left: ICF/cold/shared/on-demand opts, PR cause-diff CI job, showcase HTML rebuild, stripped `.text`, first-run manifest, post-#227 `ci_perf.json`, cross-OS. | `ENG/VER/LED/EXT` |
 | **C01** | `#191,#207,#211,#212,#220–#238,#261,#295` | `-948L` pure C cut, 42/42 C tests wired (`unlisted_tests: []`), `CORE=4,151`, `FULL=46,397`, `703` exports. Left: whole-runtime `< 8,000` (owner #2), `slime_safe_core.slime` standalone, cross-OS `runtime-contracts`, Win `c01_trusted_fence`/`c01_review_audit_trusted_adversarial` (`pthread.h`). | `ENG/VER/LED/EXT` |
-| **C05** | `#217,#242,#271` | Z3 4.8.12 passed 20/20 within 10 seconds. Verify the CLI contracts path, Mac Z3 and cross-platform results. | `VER/LED/EXT` |
+| **C05** | `#217,#242,#271,#392,#398` | Z3 4.8.12 passed 20/20 within 10 seconds. The combined map proof passed in 3,696 ms. The oversized ring witness, CLI and cross-platform results remain open. | `VER/LED/EXT` |
 | **D06** | `#179,#186,#223` | Of 420 feature pairs, 413 built and 7 produced expected conflicts. Confirm transitive features, spans and stacked conditions on the combined revision. | `VER/LED` |
 | **D09** | `#155,#256` | Pure-Slime PNG/DEFLATE/JPEG decode speedups & paired bench merged. Left: missing codecs (AV1/VP8/ANMF/MP3/Opus/video/OpenType), SVG `<style>/<text>`/gradients, unwired `gpu.slime` 8 kernels, `<= 1.2x`, `1B` fuzz, PNGSuite/Opus/FLAC, Win/Mac. | `ENG/VER/LED/EXT` |
 | **G07** | `#188` | Left: "ordinary function calls build a graph", full Slime-emitted multi-stage `g07_native_bench`, write-never `0` transfer metrics, 256B alignment, `synthesize_fused_mir` skips, physical GPU/multi-GPU. | `ENG/VER/LED/EXT` |
 | **L12** | `#202,#310` | Cross-OS `Statement::Drop` `add_partial_move` (`#310`: `aggregate_drop 12/12` + `d03_full_parity 5/5`!). Left: `slime fix --edition 0.5` auto-bump `slime.toml`, `{{`+`\` strings, inline `mod`/`@when` `pub fn`, standalone `tests/*.slime`, 77-manifest sweep, `lexer.rs:622-625` `\u{7b}`, `docs/spec/reference/08..11.md`, cross-OS CI. | `ENG/VER/LED` |
 | **M01** | `#186,#199` | Left: `k19–k30` pure-`u32` GPU floor (`17/30` / `18/30` `< 1.3x`, owner #5), M5 Max R2 re-check of `5d362dcb`, runtime `GPUM` probe, `MinMax`/`Rounding`, `2^32` 14-transcendental sweeps, 5 non-Apple GPU families. | `ENG/VER/LED/EXT` |
-| **M02** | `#219,#274,#293,#305,#317,#370,#371,#373,#374,#377` | Tape accounting now covers saved values and control flow. All 50 parity cases pass. The 3× cost ceiling remains open on 33 programs. | `ENG/VER/LED` |
+| **M02** | `#219,#274,#293,#305,#317,#370,#371,#373,#374,#377,#390,#393,#394` | Tape accounting now covers saved values and control flow. All 50 parity cases pass. The [updated 50-row comparison](https://github.com/robzilla1738/slime/pull/394) through #393 shows 10 programs still above the 3× cost ceiling. Both source tables were independently reproduced. | `ENG/VER/LED` |
 | **P05** | `#195,#200,#206,#225,#278,#306` | Candidate 7 rustdoc passed. Verify all 13 nightly probes and both Mac architectures before closure. | `VER/LED` |
 | **P07** | `#228,#282,#291,#299,#304` | `bind --cpp`, Kotlin JNI hardening (`#291`), Go `cgocheck2` (`#282`), Win clang/DLL/JNI ASan (`#299`), TS `esnext.disposable` (`#304`). Left: vendored C compiler approval, `tinyxml2` zero-copy, Mac Seatbelt + R5b, `go`/`swiftc` on E2B, Win `zlib.h` (`p07_ecosystems_e2e:198`), scorecards. | `ENG/VER/LED/EXT` |
 | **P08** | `#222,#259,#263,#273,#295,#312,#363,#369,#372,#389` | Both hosted SDK sizes meet the limit on separate builds. Confirm the standard Linux toolchain, bundled sysroots, graph execution, real targets and signing IDs. | `ENG/VER/LED/EXT` |
-| **R18** | `#209,#230,#240,#259,#261,#375,#380,#382` | Candidate 8 misses frozen Shop check time by 13.2% despite passing paired comparisons. Candidate 9 combines the compiler and build changes. Both comparisons are required. | `ENG/VER/LED` |
+| **R18** | `#209,#230,#240,#259,#261,#375,#380,#382,#395` | Candidate 9 passes the frozen limits and fails paired Hello build timing. Candidate 10 defers compiler hashing until a split actually occurs. Repeat both comparisons. | `ENG/VER/LED` |
 | **S04** | `#232,#268,#290,#298` | **Cand #5 `Linux` `conformance` `100% SUCCESS` (`4,360` cells + `30/30` Python checks!)** + freestanding wasm32 heap-frame coroutines + parked Wasm32 `bench/v008` parity! Left: LLVM/Cranelift growable frames, post-C03/C04 1M/`parked_readers`/perf, 100k live sockets multi-host, Win MSVC, scorecards. | `ENG/VER/LED/EXT` |
 | **S05** | `#229,#308` | `TlsStream.poll_ready`, `TcpStream.peer_addr`, phased DNS, **Win64 `Sret`/`Coerced` `worker_return_zero` (`#308` — 8 `WinMSVC` E2E tests!)**. Left: HTTP/3+QUIC, bulk slice I/O (`/plaintext 0.88x`, `/json 0.87x`), C05 parser proofs, W05 matrix, `live_https_sites`, cross-OS/Wasm. | `ENG/VER/LED` |
 | **S07** | `#210,#213,#216,#276,#289,#309,#368` | The native pool reuses workers. Linux sanitizer coverage and a local 3.79× speedup are preliminary. Verify cancellation wakeups, Wasm task parking and platform coverage. | `ENG/VER/LED` |
