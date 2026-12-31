@@ -40,3 +40,31 @@ pub fn capacity() -> usize {
         assert!(ir.contains("@llvm.global_dtors"));
     }
 }
+
+#[test]
+fn private_helper_named_like_the_crt_function_remains_callable() {
+    let mut mir = compile_to_mir(
+        "helper",
+        r#"
+fn atexit() -> usize { 7usize }
+pub fn capacity() -> usize {
+    let ch: Chan<i64> = Chan.bounded(atexit())
+    ch.cap()
+}
+"#,
+    )
+    .expect("lower private helper");
+    verify_mir(&mut mir).expect("verify private helper");
+    let options = CodegenOptions {
+        native_triple: "x86_64-pc-windows-msvc".to_owned(),
+        opt_level: OptLevel::O0,
+        ..Default::default()
+    };
+    let ir = emit_module(&mir, &options)
+        .expect("emit Windows task program")
+        .llvm_ir;
+    assert!(ir.contains("call i32 @atexit(ptr @__slime_destroy_default_pool)"));
+    assert!(!ir.contains("i64 @atexit()"));
+    assert!(ir.contains("ret i64 7"));
+    assert!(mir.func_by_name("atexit").is_some());
+}
