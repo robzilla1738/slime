@@ -433,9 +433,361 @@ static void mm_ring_write_rec(uint8_t tag, uint16_t kind, uint64_t fseq, uint64_
     if (s_mm_meta_n == 1u && s_mm_rp < start) s_mm_rp = start;
     s_mm_fseq = s_mm_meta_n ? s_mm_meta[s_mm_meta_h].fseq : 0u; if (seq > s_mm_lseq) s_mm_lseq = seq; s_mm_dirty = 1;
 }
+typedef struct { uint64_t h; uint32_t off, len, id; } cb_dict_t;
+typedef struct { uint64_t h; uint32_t off, n, id; } cb_sch_t;
+typedef struct { uint64_t key, val; uint8_t used; } cb_num_t;
+typedef struct {
+    json_buf meta, ev, dstr, str, out;
+    cb_dict_t *dtab; size_t dcap, dn;
+    cb_sch_t *stab; size_t scap, sn;
+    uint32_t *keys; size_t klen, kcap;
+    cb_num_t *ntab; size_t ncap, nn;
+    uint64_t pseq, pns, phandle;
+    uint32_t preq, pspan;
+} cb_ctx_t;
+static cb_ctx_t s_mm_cb;
+static void cb_uv(json_buf *b, uint64_t v) { while (v >= 0x80u) { json_char(b, (char)((v & 0x7fu) | 0x80u)); v >>= 7; } json_char(b, (char)v); }
+static void cb_sv(json_buf *b, uint64_t u) { cb_uv(b, (u << 1) ^ (0u - (u >> 63))); }
+static int cb_grow_tab(void **tab, size_t *cap, size_t used, size_t esz, size_t init, int kind) {
+    if ((used + 1u) * 2u <= *cap) return 1;
+    size_t nc = *cap ? *cap * 2u : init;
+    void *nt = calloc(nc, esz);
+    if (!nt) return 0;
+    size_t m = nc - 1u;
+    for (size_t i = 0u; i < *cap; i++) {
+        if (kind == 0) {
+            cb_dict_t *o = (cb_dict_t *)*tab, *n = (cb_dict_t *)nt;
+            if (!o[i].id) continue;
+            size_t j = (size_t)(o[i].h & m); while (n[j].id) j = (j + 1u) & m; n[j] = o[i];
+        } else if (kind == 1) {
+            cb_sch_t *o = (cb_sch_t *)*tab, *n = (cb_sch_t *)nt;
+            if (!o[i].id) continue;
+            size_t j = (size_t)(o[i].h & m); while (n[j].id) j = (j + 1u) & m; n[j] = o[i];
+        } else {
+            cb_num_t *o = (cb_num_t *)*tab, *n = (cb_num_t *)nt;
+            if (!o[i].used) continue;
+            size_t j = (size_t)(fnv1a64((const uint8_t *)&o[i].key, 8u) & m); while (n[j].used) j = (j + 1u) & m; n[j] = o[i];
+        }
+    }
+    free(*tab); *tab = nt; *cap = nc; return 1;
+}
+static uint32_t cb_intern(cb_ctx_t *c, const char *s, size_t len) {
+    if (len > UINT32_MAX || c->dn >= UINT32_MAX - 1u || !cb_grow_tab((void **)&c->dtab, &c->dcap, c->dn, sizeof(*c->dtab), 64u, 0)) { c->ev.failed = JSON_OOM; return 0u; }
+    uint64_t h = fnv1a64((const uint8_t *)(s ? s : ""), len); size_t m = c->dcap - 1u, i = (size_t)(h & m);
+    while (c->dtab[i].id) {
+        if (c->dtab[i].h == h && c->dtab[i].len == len && (!len || !memcmp(c->dstr.data + c->dtab[i].off, s, len))) return c->dtab[i].id;
+        i = (i + 1u) & m;
+    }
+    uint32_t off = (uint32_t)c->dstr.len, id = (uint32_t)++c->dn;
+    json_bytes(&c->dstr, s, len); json_char(&c->meta, 1); cb_uv(&c->meta, id); cb_uv(&c->meta, len); json_bytes(&c->meta, s, len);
+    if (c->dstr.failed || c->meta.failed) { c->ev.failed = JSON_OOM; return 0u; }
+    c->dtab[i] = (cb_dict_t){h, off, (uint32_t)len, id}; return id;
+}
+static uint32_t cb_intern_sch(cb_ctx_t *c, const uint32_t *ids, uint32_t n) {
+    if (c->sn >= UINT32_MAX - 1u || !cb_grow_tab((void **)&c->stab, &c->scap, c->sn, sizeof(*c->stab), 32u, 1)) { c->ev.failed = JSON_OOM; return 0u; }
+    uint64_t h = fnv1a64((const uint8_t *)ids, (size_t)n * sizeof(*ids)); size_t m = c->scap - 1u, i = (size_t)(h & m);
+    while (c->stab[i].id) {
+        if (c->stab[i].h == h && c->stab[i].n == n && (!n || !memcmp(c->keys + c->stab[i].off, ids, (size_t)n * sizeof(*ids)))) return c->stab[i].id;
+        i = (i + 1u) & m;
+    }
+    if (c->klen + n > c->kcap) {
+        size_t nc = c->kcap ? c->kcap * 2u : 64u; while (nc < c->klen + n) nc *= 2u;
+        uint32_t *nk = (uint32_t *)realloc(c->keys, nc * sizeof(*nk));
+        if (!nk) { c->ev.failed = JSON_OOM; return 0u; }
+        c->keys = nk; c->kcap = nc;
+    }
+    uint32_t off = (uint32_t)c->klen, id = (uint32_t)++c->sn;
+    if (n) memcpy(c->keys + off, ids, (size_t)n * sizeof(*ids));
+    c->klen += n; json_char(&c->meta, 2); cb_uv(&c->meta, id); cb_uv(&c->meta, n);
+    for (uint32_t k = 0u; k < n; k++) cb_uv(&c->meta, ids[k]);
+    if (c->meta.failed) { c->ev.failed = JSON_OOM; return 0u; }
+    c->stab[i] = (cb_sch_t){h, off, n, id}; return id;
+}
+static uint64_t cb_num_delta(cb_ctx_t *c, uint32_t sid, uint32_t fidx, uint64_t v) {
+    if (!cb_grow_tab((void **)&c->ntab, &c->ncap, c->nn, sizeof(*c->ntab), 64u, 2)) { c->ev.failed = JSON_OOM; return 0u; }
+    uint64_t key = ((uint64_t)sid << 32) | fidx;
+    size_t m = c->ncap - 1u, i = (size_t)(fnv1a64((const uint8_t *)&key, 8u) & m);
+    while (c->ntab[i].used && c->ntab[i].key != key) i = (i + 1u) & m;
+    uint64_t prev = c->ntab[i].used ? c->ntab[i].val : 0u;
+    if (!c->ntab[i].used) c->nn++;
+    c->ntab[i] = (cb_num_t){key, v, 1u};
+    return v - prev;
+}
+static void cb_ws(const char **pp, const char *end) { while (*pp < end && (**pp == ' ' || **pp == '\t' || **pp == '\r' || **pp == '\n')) (*pp)++; }
+static int cb_hex4(const char **pp, const char *end, uint32_t *out) {
+    if (end - *pp < 4) return 0;
+    uint32_t v = 0u;
+    for (int i = 0; i < 4; i++) {
+        unsigned char ch = (unsigned char)(*pp)[i];
+        unsigned d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10u : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10u : 16u;
+        if (d == 16u) return 0;
+        v = (v << 4) | d;
+    }
+    *pp += 4; *out = v; return 1;
+}
+static int cb_str(cb_ctx_t *c, const char **pp, const char *end) {
+    const char *p = *pp; c->str.len = 0u;
+    if (p >= end || *p++ != '"') return 0;
+    while (p < end) {
+        unsigned char ch = (unsigned char)*p++;
+        if (ch == '"') { *pp = p; return !c->str.failed; }
+        if (ch < 0x20u) return 0;
+        if (ch != '\\') { json_char(&c->str, (char)ch); continue; }
+        if (p >= end) return 0;
+        unsigned char e = (unsigned char)*p++;
+        if (e == '"' || e == '\\' || e == '/') json_char(&c->str, (char)e);
+        else if (e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't')
+            json_char(&c->str, e == 'b' ? '\b' : e == 'f' ? '\f' : e == 'n' ? '\n' : e == 'r' ? '\r' : '\t');
+        else if (e == 'u') {
+            uint32_t cp = 0u, lo = 0u;
+            if (!cb_hex4(&p, end, &cp)) return 0;
+            if (cp >= 0xd800u && cp <= 0xdbffu) {
+                if (end - p < 2 || p[0] != '\\' || p[1] != 'u') return 0;
+                p += 2; if (!cb_hex4(&p, end, &lo) || lo < 0xdc00u || lo > 0xdfffu) return 0;
+                cp = 0x10000u + (((cp - 0xd800u) << 10) | (lo - 0xdc00u));
+            } else if (cp >= 0xdc00u && cp <= 0xdfffu) return 0;
+            if (cp < 0x80u) json_char(&c->str, (char)cp);
+            else if (cp < 0x800u) { char u[2] = {(char)(0xc0u | (cp >> 6)), (char)(0x80u | (cp & 0x3fu))}; json_bytes(&c->str, u, 2u); }
+            else if (cp < 0x10000u) { char u[3] = {(char)(0xe0u | (cp >> 12)), (char)(0x80u | ((cp >> 6) & 0x3fu)), (char)(0x80u | (cp & 0x3fu))}; json_bytes(&c->str, u, 3u); }
+            else { char u[4] = {(char)(0xf0u | (cp >> 18)), (char)(0x80u | ((cp >> 12) & 0x3fu)), (char)(0x80u | ((cp >> 6) & 0x3fu)), (char)(0x80u | (cp & 0x3fu))}; json_bytes(&c->str, u, 4u); }
+        } else return 0;
+    }
+    return 0;
+}
+static int cb_skip(const char **pp, const char *end, int depth) {
+    if (depth > 48) return 0;
+    cb_ws(pp, end); if (*pp >= end) return 0;
+    char ch = **pp;
+    if (ch == '"') {
+        (*pp)++;
+        while (*pp < end) { unsigned char c = (unsigned char)*(*pp)++; if (c == '"') return 1; if (c == '\\' && (*pp)++ >= end) return 0; }
+        return 0;
+    }
+    if (ch == '{' || ch == '[') {
+        char close = ch == '{' ? '}' : ']'; (*pp)++; cb_ws(pp, end);
+        if (*pp < end && **pp == close) { (*pp)++; return 1; }
+        for (;;) {
+            if (ch == '{' && (!cb_skip(pp, end, depth + 1) || (cb_ws(pp, end), *pp >= end || *(*pp)++ != ':'))) return 0;
+            if (!cb_skip(pp, end, depth + 1)) return 0;
+            cb_ws(pp, end); if (*pp >= end) return 0;
+            if (**pp == close) { (*pp)++; return 1; }
+            if (*(*pp)++ != ',') return 0;
+        }
+    }
+    while (*pp < end && !strchr(",}] \t\r\n", **pp)) (*pp)++;
+    return 1;
+}
+static int cb_key(cb_ctx_t *c, const char **pp, const char *end, char *kbuf, size_t kcap) {
+    cb_ws(pp, end); if (!cb_str(c, pp, end) || c->str.len >= kcap) return 0;
+    memcpy(kbuf, c->str.data, c->str.len); kbuf[c->str.len] = '\0';
+    cb_ws(pp, end); if (*pp >= end || *(*pp)++ != ':') return 0;
+    cb_ws(pp, end); return 1;
+}
+static int cb_parse_u64(const char **pp, const char *end, uint64_t *out) {
+    const char *p = *pp; if (p >= end || !isdigit((unsigned char)*p)) return 0;
+    char tmp[32]; size_t n = 0u;
+    while (p < end && isdigit((unsigned char)*p) && n < 31u) tmp[n++] = *p++;
+    if (p < end && isdigit((unsigned char)*p)) return 0;
+    tmp[n] = '\0'; errno = 0; char *ep = NULL; unsigned long long v = strtoull(tmp, &ep, 10);
+    if (errno || ep != tmp + n) return 0;
+    *pp = p; *out = (uint64_t)v; return 1;
+}
+static int cb_enc_val(cb_ctx_t *c, const char **pp, const char *end, uint32_t sid, uint32_t fidx, int depth) {
+    if (depth > 48 || c->ev.failed) return 0;
+    cb_ws(pp, end); if (*pp >= end) return 0;
+    char ch = **pp;
+    if (ch == 'n' && end - *pp >= 4 && !memcmp(*pp, "null", 4)) { *pp += 4; json_char(&c->ev, 0); return 1; }
+    if (ch == 'f' && end - *pp >= 5 && !memcmp(*pp, "false", 5)) { *pp += 5; json_char(&c->ev, 1); return 1; }
+    if (ch == 't' && end - *pp >= 4 && !memcmp(*pp, "true", 4)) { *pp += 4; json_char(&c->ev, 2); return 1; }
+    if (ch == '"') {
+        if (!cb_str(c, pp, end)) return 0;
+        uint32_t id = cb_intern(c, c->str.data, c->str.len);
+        json_char(&c->ev, 8); cb_uv(&c->ev, id); return !c->ev.failed;
+    }
+    if (ch == '-' || isdigit((unsigned char)ch)) {
+        const char *st = *pp, *p = st; int is_neg = (ch == '-'), is_flt = 0;
+        if (is_neg) p++;
+        while (p < end && (isdigit((unsigned char)*p) || *p == '.' || *p == 'e' || *p == 'E' || *p == '+' || *p == '-')) {
+            if (*p == '.' || *p == 'e' || *p == 'E') is_flt = 1;
+            p++;
+        }
+        size_t n = (size_t)(p - st); if (!n || n >= 128u) return 0;
+        char tmp[128]; memcpy(tmp, st, n); tmp[n] = '\0'; errno = 0; char *ep = NULL;
+        if (is_flt) {
+            double d = strtod(tmp, &ep); uint64_t bits = 0u; memcpy(&bits, &d, 8u);
+            if (ep != tmp + n) return 0;
+            uint8_t le[8]; put_u64_le(le, bits); json_char(&c->ev, 7); json_bytes(&c->ev, (const char *)le, 8u);
+        } else if (is_neg) {
+            long long i = strtoll(tmp, &ep, 10); if (errno || ep != tmp + n) return 0;
+            if (!i) json_char(&c->ev, 4); else { json_char(&c->ev, 6); cb_sv(&c->ev, cb_num_delta(c, sid, fidx, (uint64_t)i)); }
+        } else {
+            unsigned long long u = strtoull(tmp, &ep, 10); if (errno || ep != tmp + n) return 0;
+            if (!u) json_char(&c->ev, 3); else { json_char(&c->ev, 5); cb_sv(&c->ev, cb_num_delta(c, sid, fidx, (uint64_t)u)); }
+        }
+        *pp = p; return !c->ev.failed;
+    }
+    if (ch == '[') {
+        (*pp)++; cb_ws(pp, end); const char *scan = *pp; uint32_t cnt = 0u;
+        if (scan < end && *scan != ']') for (;;) {
+            if (!cb_skip(&scan, end, depth + 1)) return 0;
+            cnt++; cb_ws(&scan, end); if (scan >= end) return 0;
+            if (*scan == ']') break;
+            if (*scan++ != ',') return 0;
+        }
+        json_char(&c->ev, 9); cb_uv(&c->ev, cnt);
+        if (*pp < end && **pp == ']') { (*pp)++; return !c->ev.failed; }
+        for (uint32_t k = 0u; k < cnt; k++) {
+            if (!cb_enc_val(c, pp, end, sid, fidx, depth + 1) || (cb_ws(pp, end), *pp >= end) || *(*pp)++ != (k + 1u < cnt ? ',' : ']')) return 0;
+        }
+        return !c->ev.failed;
+    }
+    if (ch == '{') {
+        typedef struct { uint32_t kid; const char *vs, *ve; } kv_t;
+        kv_t local[16], *kvs = local; uint32_t cap = 16u, n = 0u, lk[16], *kids = lk; int ok = 0;
+        (*pp)++; cb_ws(pp, end);
+        if (*pp < end && **pp == '}') { (*pp)++; ok = 1; goto emit_obj; }
+        for (;;) {
+            cb_ws(pp, end); if (!cb_str(c, pp, end)) goto obj_done;
+            uint32_t kid = cb_intern(c, c->str.data, c->str.len);
+            if (!kid || (cb_ws(pp, end), *pp >= end || *(*pp)++ != ':')) goto obj_done;
+            cb_ws(pp, end); const char *vs = *pp; if (!cb_skip(pp, end, depth + 1)) goto obj_done;
+            const char *ve = *pp;
+            if (n == cap) {
+                uint32_t nc = cap * 2u; kv_t *nk = (kv_t *)malloc(nc * sizeof(*nk)); uint32_t *ni = (uint32_t *)malloc(nc * sizeof(*ni));
+                if (!nk || !ni) { free(nk); free(ni); goto obj_done; }
+                memcpy(nk, kvs, n * sizeof(*nk)); memcpy(ni, kids, n * sizeof(*ni));
+                if (kvs != local) { free(kvs); free(kids); }
+                kvs = nk; kids = ni; cap = nc;
+            }
+            kvs[n] = (kv_t){kid, vs, ve}; kids[n] = kid; n++;
+            cb_ws(pp, end); if (*pp >= end) goto obj_done;
+            if (**pp == '}') { (*pp)++; ok = 1; break; }
+            if (*(*pp)++ != ',') goto obj_done;
+        }
+emit_obj:
+        if (ok) {
+            uint32_t nsid = cb_intern_sch(c, kids, n); if (!nsid) { ok = 0; goto obj_done; }
+            json_char(&c->ev, 10); cb_uv(&c->ev, nsid);
+            for (uint32_t k = 0u; k < n && ok; k++) { const char *vp = kvs[k].vs; ok = cb_enc_val(c, &vp, kvs[k].ve, nsid, k, depth + 1); }
+        }
+obj_done:
+        if (kvs != local) { free(kvs); free(kids); }
+        return ok && !c->ev.failed;
+    }
+    return 0;
+}
+static int cb_enc_event(cb_ctx_t *c, uint16_t kind, uint64_t seq, const char *js, size_t jlen) {
+    const char *p = js, *end = js + jlen, *ps = NULL, *pe = NULL;
+    int has_ns = 0, has_h = 0, has_p = 0; uint64_t ns = 0u, packed = 0u, task = 0u;
+    uint32_t req = 0u, span = 0u, nc = 0u, cids[16]; char key[24];
+    cb_ws(&p, end); if (p >= end || *p++ != '{') return 0;
+    cb_ws(&p, end);
+    if (p < end && *p != '}') for (;;) {
+        if (!cb_key(c, &p, end, key, sizeof(key))) return 0;
+        if (!strcmp(key, "payload")) { ps = p; if (!cb_skip(&p, end, 0)) return 0; pe = p; has_p = 1; }
+        else if (!strcmp(key, "monotonic_ns")) { if (!cb_parse_u64(&p, end, &ns)) return 0; has_ns = 1; }
+        else if (!strcmp(key, "task_id")) { if (!cb_parse_u64(&p, end, &task) || task > UINT32_MAX) return 0; }
+        else if (!strcmp(key, "seq")) { uint64_t s2 = 0u; if (!cb_parse_u64(&p, end, &s2)) return 0; }
+        else if (!strcmp(key, "kind")) { uint64_t k2 = 0u; if (!cb_parse_u64(&p, end, &k2) || k2 != kind) return 0; }
+        else if (!strcmp(key, "kind_name")) { if (!cb_skip(&p, end, 0)) return 0; }
+        else if (!strcmp(key, "request_id")) { if (!cb_str(c, &p, end)) return 0; req = c->str.len ? cb_intern(c, c->str.data, c->str.len) : 0u; }
+        else if (!strcmp(key, "handle")) {
+            if (end - p >= 4 && !memcmp(p, "null", 4)) p += 4;
+            else {
+                uint64_t g = 0u, sl = 0u, pk = 0u; int hg = 0, hs = 0, hp = 0; char hk[16];
+                if (p >= end || *p++ != '{') return 0;
+                cb_ws(&p, end);
+                if (p < end && *p != '}') for (;;) {
+                    if (!cb_key(c, &p, end, hk, sizeof(hk))) return 0;
+                    if (!strcmp(hk, "gen")) { if (!cb_parse_u64(&p, end, &g) || g > UINT32_MAX) return 0; hg = 1; }
+                    else if (!strcmp(hk, "slot")) { if (!cb_parse_u64(&p, end, &sl) || sl > UINT32_MAX) return 0; hs = 1; }
+                    else if (!strcmp(hk, "packed")) { if (!cb_parse_u64(&p, end, &pk)) return 0; hp = 1; }
+                    else return 0;
+                    cb_ws(&p, end); if (p >= end) return 0; if (*p == '}') { p++; break; } if (*p++ != ',') return 0;
+                }
+                if (!hg || !hs || !g || !sl) return 0;
+                packed = (g << 32) | sl; if (hp && pk != packed) return 0; has_h = 1;
+            }
+        } else if (!strcmp(key, "span")) {
+            if (end - p >= 4 && !memcmp(p, "null", 4)) p += 4;
+            else {
+                uint64_t ln = 0u, co = 0u; char fbuf[256] = "", fnbuf[256] = "", sk[16], spbuf[560]; int oksp = 0;
+                if (p >= end || *p++ != '{') return 0;
+                cb_ws(&p, end);
+                if (p < end && *p != '}') for (;;) {
+                    if (!cb_key(c, &p, end, sk, sizeof(sk))) return 0;
+                    if (!strcmp(sk, "line")) { if (!cb_parse_u64(&p, end, &ln) || ln > UINT32_MAX) return 0; }
+                    else if (!strcmp(sk, "col")) { if (!cb_parse_u64(&p, end, &co) || co > UINT32_MAX) return 0; }
+                    else if (!strcmp(sk, "file") || !strcmp(sk, "func")) {
+                        int is_fn = !strcmp(sk, "func"); char *dst = is_fn ? fnbuf : fbuf;
+                        if (!cb_str(c, &p, end) || c->str.len >= 256u || (c->str.len && memchr(c->str.data, 0, c->str.len))) return 0;
+                        memcpy(dst, c->str.data, c->str.len); dst[c->str.len] = '\0'; oksp |= is_fn ? 2 : 1;
+                    } else return 0;
+                    cb_ws(&p, end); if (p >= end) return 0; if (*p == '}') { p++; break; } if (*p++ != ',') return 0;
+                }
+                if (oksp != 3) return 0;
+                int sn = snprintf(spbuf, sizeof(spbuf), "%s%c%llu%c%llu%c%s", fbuf, 0, (unsigned long long)ln, 0, (unsigned long long)co, 0, fnbuf);
+                if (sn <= 0 || (size_t)sn >= sizeof(spbuf)) return 0;
+                span = cb_intern(c, spbuf, (size_t)sn);
+            }
+        } else if (!strcmp(key, "callers")) {
+            if (p >= end || *p++ != '[') return 0;
+            cb_ws(&p, end);
+            if (p < end && *p == ']') p++;
+            else for (;;) {
+                if (nc >= 16u || !cb_str(c, &p, end)) return 0;
+                cids[nc++] = cb_intern(c, c->str.data, c->str.len);
+                cb_ws(&p, end); if (p >= end) return 0; if (*p == ']') { p++; break; } if (*p++ != ',') return 0;
+            }
+        } else return 0;
+        cb_ws(&p, end); if (p >= end) return 0; if (*p == '}') { p++; break; } if (*p++ != ',') return 0;
+    }
+    if (!has_p) return 0;
+    uint64_t ds = seq - c->pseq; c->pseq = seq;
+    uint8_t fl = (uint8_t)((ds == 1u) | (has_ns ? 2u : 0u) | (has_h ? 4u : 0u) | (task ? 8u : 0u)
+        | (req == c->preq ? 16u : 0u) | (span == c->pspan ? 32u : 0u) | (nc ? 64u : 0u));
+    json_char(&c->ev, 3); json_char(&c->ev, (char)fl); cb_uv(&c->ev, kind);
+    if (!(fl & 1u)) cb_uv(&c->ev, ds);
+    if (has_ns) { cb_sv(&c->ev, ns - c->pns); c->pns = ns; }
+    if (has_h) { cb_sv(&c->ev, packed - c->phandle); c->phandle = packed; }
+    if (task) cb_uv(&c->ev, task);
+    if (!(fl & 16u)) { cb_uv(&c->ev, req); c->preq = req; }
+    if (!(fl & 32u)) { cb_uv(&c->ev, span); c->pspan = span; }
+    if (nc) { cb_uv(&c->ev, nc); for (uint32_t i = 0u; i < nc; i++) cb_uv(&c->ev, cids[i]); }
+    return cb_enc_val(c, &ps, pe, 0u, 0u, 0);
+}
+static int mm_encode_batch_v1(const uint8_t *jb, size_t jlen, uint64_t base_ns) {
+    cb_ctx_t *c = &s_mm_cb;
+    c->meta.len = c->ev.len = c->dstr.len = c->out.len = c->dn = c->sn = c->klen = c->nn = 0u;
+    c->meta.failed = c->ev.failed = c->dstr.failed = c->str.failed = c->out.failed = JSON_OK;
+    c->pseq = 0u; c->pns = base_ns; c->phandle = 0u; c->preq = c->pspan = 0u;
+    if (c->dtab) memset(c->dtab, 0, c->dcap * sizeof(*c->dtab));
+    if (c->stab) memset(c->stab, 0, c->scap * sizeof(*c->stab));
+    if (c->ntab) memset(c->ntab, 0, c->ncap * sizeof(*c->ntab));
+    for (size_t pos = 0u; pos < jlen; ) {
+        if (pos + 14u > jlen) return 0;
+        uint16_t k = rd_u16_le(jb + pos); uint64_t sq = rd_u64_le(jb + pos + 2u); uint32_t el = rd_u32_le(jb + pos + 10u);
+        pos += 14u; if (el > jlen - pos || !cb_enc_event(c, k, sq, (const char *)(jb + pos), el)) return 0;
+        pos += el;
+    }
+    json_bytes(&c->out, c->meta.data, c->meta.len); json_bytes(&c->out, c->ev.data, c->ev.len);
+    return !c->out.failed && !c->ev.failed && c->out.len > 0u;
+}
+static void mm_cb_free(void) {
+    cb_ctx_t *c = &s_mm_cb;
+    free(c->meta.data); free(c->ev.data); free(c->dstr.data); free(c->str.data); free(c->out.data);
+    free(c->dtab); free(c->stab); free(c->keys); free(c->ntab);
+    memset(c, 0, sizeof(*c));
+}
 static void mm_ring_flush(void) {
     if (!s_mm_base) return;
-    if (s_mm_batch_len > 0u) { mm_ring_write_rec(3u, 0u, s_mm_bfseq, s_mm_bseq, s_mm_bcnt, s_mm_batch, s_mm_batch_len); s_mm_batch_len = 0u; s_mm_bfseq = 0u; s_mm_bcnt = 0u; }
+    if (s_mm_batch_len > 0u) {
+        if (mm_encode_batch_v1(s_mm_batch, s_mm_batch_len, s_mm_bns))
+            mm_ring_write_rec(1u, 0u, s_mm_bfseq, s_mm_bseq, s_mm_bcnt, (const uint8_t *)s_mm_cb.out.data, s_mm_cb.out.len);
+        else
+            mm_ring_write_rec(3u, 0u, s_mm_bfseq, s_mm_bseq, s_mm_bcnt, s_mm_batch, s_mm_batch_len);
+        s_mm_batch_len = 0u; s_mm_bfseq = 0u; s_mm_bcnt = 0u;
+    }
     if (s_mm_dirty) { atomic_thread_fence(memory_order_release); mm_write_hdr_raw(s_mm_base, s_mm_flags, ++s_mm_gen); s_mm_dirty = 0; }
 }
 static void mm_ring_append_json(uint16_t kind, uint64_t seq, const char *json, size_t len) {
@@ -452,6 +804,7 @@ static void mm_ring_close(void) {
         (void)msync(s_mm_base, 256u + s_mm_cap, MS_SYNC); (void)munmap(s_mm_base, 256u + s_mm_cap); s_mm_base = NULL;
     }
     if (s_mm_fd >= 0) { close(s_mm_fd); s_mm_fd = -1; }
+    mm_cb_free();
     free(s_mm_meta); free(s_mm_batch); free(s_mm_cbuf); s_mm_meta = NULL; s_mm_batch = NULL; s_mm_cbuf = NULL;
     s_mm_meta_cap = s_mm_meta_h = s_mm_meta_n = s_mm_batch_cap = s_mm_batch_len = s_mm_cbuf_cap = 0u; s_mm_dirty = 0;
 }
@@ -461,7 +814,7 @@ static int mm_ring_open(const char *path, size_t cap) {
     if (fd < 0 || ftruncate(fd, (off_t)(256u + cap)) != 0) { if (fd >= 0) close(fd); return 0; }
     void *m = mmap(NULL, 256u + cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) { close(fd); return 0; }
-    size_t bcap = cap / 4u; if (bcap > 32768u) bcap = 32768u; if (bcap < 512u) bcap = 512u;
+    size_t bcap = cap / 4u; if (bcap > 131072u) bcap = 131072u; if (bcap < 512u) bcap = 512u;
     s_mm_batch = (uint8_t *)malloc(bcap); s_mm_batch_cap = s_mm_batch ? bcap : 0u; s_mm_batch_len = 0u;
     s_mm_fd = fd; s_mm_base = (uint8_t *)m; s_mm_cap = cap; s_mm_gen = 0u; s_mm_flags = (s_rec_tier == 2) ? 0u : 2u; s_mm_dirty = 0; s_mm_stopped = 0;
     s_mm_wp = s_mm_rp = s_mm_fseq = s_mm_lseq = s_mm_uncov = s_mm_uncov_first = s_mm_drop_ev = s_mm_drop_by = s_mm_bfseq = s_mm_bseq = s_mm_bcnt = s_mm_snap_n = 0u;
