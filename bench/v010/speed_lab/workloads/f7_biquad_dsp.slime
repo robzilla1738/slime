@@ -1,0 +1,50 @@
+fn parse_u32(s: str, fallback: u32) -> u32 {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return fallback }
+    let mut acc: u64 = 0u64
+    for ch in b {
+        if ch < 48u8 || ch > 57u8 { return fallback }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > 4294967295u64 { return fallback }
+    }
+    acc.to_u32()
+}
+
+pub fn main() -> i32 uses { Process, Clock, Console } {
+    let n = if Process.arg_count() >= 2u32 { parse_u32(Process.arg(1u32).as_str(), 128000u32) } else { 128000u32 }
+    let nu = n.to_usize()
+    let t0 = Clock.now_ns()
+    let mut samples: Vec<f64> = Vec.with_capacity(nu)
+    let mut rng: u32 = 135792468u32
+    for _ in 0usize..nu {
+        rng = rng ^ rng.wrapping_shl(13u32); rng = rng ^ rng.wrapping_shr(17u32); rng = rng ^ rng.wrapping_shl(5u32)
+        samples.push(((rng & 65535u32).to_f64() - 32768.0) * 0.000030517578125)
+    }
+    let t1 = Clock.now_ns()
+    let b0 = 0.0674552738890719
+    let b1 = 0.1349105477781438
+    let b2 = 0.0674552738890719
+    let a1 = -1.1429805025399011
+    let a2 = 0.41280159809618877
+    let mut chk: i64 = 0i64
+    for _ in 0u32..16u32 {
+        let mut x1 = 0.0
+        let mut x2 = 0.0
+        let mut y1 = 0.0
+        let mut y2 = 0.0
+        let mut s: i64 = 0i64
+        for i in 0usize..nu {
+            let x = samples[i]
+            let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x2 = x1
+            x1 = x
+            y2 = y1
+            y1 = y
+            s = s.wrapping_add((y * 1024.0).to_i64())
+        }
+        chk = chk.wrapping_mul(31i64).wrapping_add(s)
+    }
+    let t2 = Clock.now_ns()
+    println("{chk},{t1 - t0},{t2 - t1}")
+    0
+}
