@@ -159,7 +159,7 @@ def run_shard(selected: list[dict], jobs: int, extra_args: list[str]):
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--shard", type=parse_shard, default=(1, 1))
     ap.add_argument("--jobs", type=int, default=max(1, os.cpu_count() or 2))
     ap.add_argument("--test-threads", type=int, default=2)

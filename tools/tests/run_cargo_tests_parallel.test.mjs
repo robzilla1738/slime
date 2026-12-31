@@ -31,11 +31,13 @@ PATH=/usr/bin:/bin
       target: { name: "probe", kind: ["test"] }, profile: { test: true },
     };
     writeScript(dir, "cargo", `#!/bin/sh
-if [ "$1" = --version ]; then echo selected-toolchain; else echo '${JSON.stringify(item)}'; fi
+if [ "$1" = --version ]; then echo selected-toolchain; exit 0; fi
+test "$4 $5" = "--test probe" || exit 2
+echo '${JSON.stringify(item)}'
 `);
     const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, CARGO_MANIFEST_DIR: "/outside" };
     delete env.CARGO;
-    const res = spawnSync(pythonBin, ["-B", runner], { encoding: "utf8", env });
+    const res = spawnSync(pythonBin, ["-B", runner, "--test", "probe"], { encoding: "utf8", env });
     assert.equal(res.status, 0, res.stderr + res.stdout);
     assert.match(res.stdout, /selected-toolchain/);
   } finally {
