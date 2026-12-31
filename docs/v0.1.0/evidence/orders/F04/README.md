@@ -113,6 +113,12 @@ python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 - **Failing controls:** hidden changed tie rule fails with `TIE_ORDER` and `stageIndex=1 globalLane=...`; silent CPU route (`cpu_scalar`) in a forced GPU trial returns `outcome: "wrong"` with `E_SILENT_FALLBACK_DETECTED`; invalid mode/limits throw `E_INVALID_MODE` / `E_INVALID_LIMIT`; `live-graph.mjs` rejects unavailable forced GPU (`E_ROUTE_UNAVAILABLE`), over-budget forced GPU (`E_BUDGET_EXCEEDED`), completion loss (`E_GPU_ABANDONED_GENERATION`), and publish loss (`E_PUBLISH_FAILED`), and `inspectFirstDivergence` pinpoints `(stageIndex=3, globalLane=0, tileIndex=0, laneInTile=0)`; `live_receipt.py` rejects mutated intermediate observation with `exc.code == "INTERMEDIATE_STATE_MISMATCH"`; tampered `SLMDEVR1` envelope, tampered `manifest.json`, and unmanifested stray file all fail closed.
 - **Cost & size:** zero Rust workspace rebuild required; generated kit is `224 KB` across 21 files (20 manifest-sealed + `manifest.json`); full `verify_f04.mjs` run including kit build, 3 `verify.mjs` invocations, Rust competitor compilation, and 3 headless Chrome launches completes in ~12–15 s; `grep` reports `NO_HOST_PATHS`.
 
+## Round 2 review fix (`reviewer-birch`, PR #550)
+
+- Fixed symlink escape in generated `verify.mjs` (`tools/demo/build_f04_kit.mjs`): replaced `statSync` with `lstatSync` in `listKitFiles()` and `collectFiles()`, rejected symlinks and non-regular files in `listKitFiles()`, `manifest.json` itself, and the manifest verification loop, and rejected absolute/`..`/backslash manifest paths.
+- Added negative control `6c` (`symlinkRejected: true`) in `bench/v010/f04/verify_f04.mjs` replacing `WALKTHROUGH.md` with a symlink pointing outside the kit to identical content and asserting `symlink rejected`.
+- Merged latest `origin/v0.1.0/integration` (includes `X06` PR #546 at `5ac80c96`). Re-verified `node bench/v010/f04/verify_f04.mjs` (`F04_ALL_PROOFS_PASSED`, `symlinkRejected: true`) and `swarm.py verify --against origin/v0.1.0/integration`.
+
 ## What is still not true / open checks
 
 External checks that remain open (from `docs/v0.1.0/work/F04.md` and `plan.json`):

@@ -18,11 +18,11 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -443,7 +443,7 @@ writeText(
   `import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, existsSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -464,20 +464,34 @@ const HOST_PATH_RE = /\\/Users\\/[A-Za-z0-9._-]+|\\/home\\/[A-Za-z0-9._-]+|[A-Za
 function listKitFiles(dir, acc = []) {
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
-    if (statSync(full).isDirectory()) listKitFiles(full, acc);
-    else if (relative(kitDir, full) !== "manifest.json") acc.push(relative(kitDir, full).replaceAll("\\\\", "/"));
+    const st = lstatSync(full);
+    assert(!st.isSymbolicLink(), \`symlink rejected in kit: \${relative(kitDir, full)}\`);
+    if (st.isDirectory()) listKitFiles(full, acc);
+    else if (relative(kitDir, full) !== "manifest.json") {
+      assert(st.isFile(), \`non-regular file rejected in kit: \${relative(kitDir, full)}\`);
+      acc.push(relative(kitDir, full).replaceAll("\\\\", "/"));
+    }
   }
   return acc.sort();
 }
 
-// 1. Manifest integrity (bijective file set) & concrete host-path leak check.
+// 1. Manifest integrity (bijective regular-file set, no symlinks/traversal) & concrete host-path leak check.
 if (!skipManifest) {
-  const manifest = JSON.parse(readFileSync(join(kitDir, "manifest.json"), "utf8"));
+  const manifestPath = join(kitDir, "manifest.json");
+  assert(!lstatSync(manifestPath).isSymbolicLink(), "symlink rejected for manifest.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  assert(manifest && typeof manifest === "object" && manifest.files && typeof manifest.files === "object" && !Array.isArray(manifest.files), "malformed manifest.json");
   const expectedFiles = Object.keys(manifest.files).sort();
+  for (const rel of expectedFiles) {
+    assert(!rel.startsWith("/") && !rel.includes("\\\\") && !rel.split("/").includes("..") && rel !== "manifest.json", \`invalid manifest path: \${rel}\`);
+  }
   const actualFiles = listKitFiles(kitDir);
   assert.deepEqual(actualFiles, expectedFiles, "manifest file set mismatch (missing or extra file)");
   for (const [rel, expectedSha] of Object.entries(manifest.files)) {
-    const raw = readFileSync(join(kitDir, rel));
+    const full = join(kitDir, rel);
+    const st = lstatSync(full);
+    assert(!st.isSymbolicLink() && st.isFile(), \`symlink or non-regular file rejected: \${rel}\`);
+    const raw = readFileSync(full);
     assert.equal(sha256Hex(raw), expectedSha, \`manifest sha256 mismatch: \${rel}\`);
     assert(!HOST_PATH_RE.test(raw.toString("utf8")), \`host path leak in \${rel}\`);
   }
@@ -753,7 +767,11 @@ writeText("raw/results.json", rawResult.trim() + "\n");
 function collectFiles(dir, acc = []) {
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
-    if (statSync(full).isDirectory()) {
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) {
+      throw new Error(`refusing to seal symlink into kit: ${full}`);
+    }
+    if (st.isDirectory()) {
       collectFiles(full, acc);
     } else if (relative(kitDir, full) !== "manifest.json") {
       acc.push(full);

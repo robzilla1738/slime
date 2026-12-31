@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -105,6 +105,25 @@ try {
   }
   assert.equal(sawStrayFail, true, "unmanifested stray file must fail");
   rmSync(strayPath);
+  writeFileSync(manPath, readFileSync(join(kitA, "manifest.json"), "utf8"));
+
+  // 6c. Symlink escape control (identical target bytes outside kit) must fail closed.
+  const externalWalk = join(work, "external_walkthrough.md");
+  const walkPath = join(kitB, "WALKTHROUGH.md");
+  const origWalk = readFileSync(walkPath);
+  writeFileSync(externalWalk, origWalk);
+  rmSync(walkPath);
+  symlinkSync(externalWalk, walkPath);
+  let sawSymlinkFail = false;
+  try {
+    execFileSync("node", [join(kitB, "verify.mjs")], { encoding: "utf8", cwd: kitB, stdio: "pipe" });
+  } catch (err) {
+    assert.match(`${err.stdout ?? ""}\n${err.stderr ?? ""}`, /symlink rejected/);
+    sawSymlinkFail = true;
+  }
+  assert.equal(sawSymlinkFail, true, "symlink pointing outside kit must fail");
+  rmSync(walkPath);
+  writeFileSync(walkPath, origWalk);
   writeFileSync(manPath, manOrig, "utf8");
 
   // 7. Live headless Chrome test on file://<kit>/demo.html exercising all 3 modes & 4 badges.
@@ -153,6 +172,7 @@ try {
     repairedRerun: fixedOut.status,
     manifestTamperRejected: sawManifestFail,
     strayFileRejected: sawStrayFail,
+    symlinkRejected: sawSymlinkFail,
     chromeModes: {
       auto: chromeAuto.primaryOutcome,
       forced_gpu: chromeForced.primaryOutcome,
