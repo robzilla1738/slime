@@ -190,6 +190,19 @@ fn shared_onboarding_catalog_and_starter_inputs_match_cli() {
             "shared example missing: {source_rel}"
         );
     }
+    let sync = Command::new("node")
+        .args([
+            repo.join("tools/sync_onboarding_examples.mjs").to_str().expect("sync script"),
+            "--check",
+        ])
+        .output()
+        .expect("run sync_onboarding_examples.mjs");
+    assert!(
+        sync.status.success(),
+        "site/examples.mjs drifted from onboarding/examples/*.slime:\n{}{}",
+        String::from_utf8_lossy(&sync.stdout),
+        String::from_utf8_lossy(&sync.stderr)
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
