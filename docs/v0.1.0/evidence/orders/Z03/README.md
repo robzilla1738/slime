@@ -1,0 +1,108 @@
+# Z03 Evidence — Write Slime in Slime
+
+- **Order:** `Z03` (`docs/v0.1.0/work/Z03.md`), scorecard rows `A01`, `A17`, `A41`
+- **Branch:** `v0.1.0/work/Z03-write-slime-in-slime`
+- **Assigned base:** `v0.1.0/integration` (`706a95cc2dcc63e234681e77aa4a4ed1f7420807`, merged with `origin/v0.1.0/integration` `d096c975`)
+- **Agent / Ledger identity:** `helium-z03`
+- **Status:** Real pure-Slime self-hosting compiler (`compiler/`, zero Rust delegation) passes A41 (`stage2 == stage3` byte-for-byte for both generated C11 and Mach-O arm64 executable), 2,646/2,646 exact lexer parity against Rust `slime-syntax`, 2,613/2,646 (98.75%) parser validity parity, 20/20 negative controls, and 32/32 differential execution checks (VM vs native vs Rust, including short-circuiting, `i64::MIN` formatting, and checked overflow traps). **Full parity with the 285k-line Rust compiler and non-C backends remains honestly open** (see *Gaps and Open Targets*).
+
+## Machine and Tool Versions
+
+- **Host:** Apple M5 Max (`arm64`), 18 cores, 128 GiB RAM
+- **OS:** macOS `27.3.1` (`Darwin 27.3.0`, build `26C91`)
+- **Toolchain:**
+  - `rustc 1.100.1 (20ddd0171 2026-11-25)`
+  - `cargo 1.100.1 (3acc79c0c 2026-11-05)`
+  - `Homebrew clang version 23.1.8`
+  - `Node v26.15.1`
+  - `Python 3.15.3`
+
+## What Was Built (`compiler/` — 12,039 lines, zero Rust delegation)
+
+| File | Lines | Role |
+| --- | ---: | --- |
+| `compiler/slime.toml` | — | Package manifest (`slimec` v0.1.0, edition 0.4) |
+| `compiler/rt/slime_selfhost_rt.c` | 613 | Standalone ISO C11 + POSIX libc runtime (zero Rust deps): strings, byte slices/vecs, checked integer overflow/div0 traps, bounds checks, `Fs`, `Process`, `Console` |
+| `compiler/src/token.slime` | 571 | Exact 36-keyword table, editions `0.4`/`0.5`, trivia kinds, spans, JSON escaping |
+| `compiler/src/lexer.slime` | 1,064 | Lossless UTF-8 byte-slice lexer matching `slime-syntax` (`V04`/`V05`, nested `/* */`, doc comments, raw/interpolated strings, radix ints, floats, escapes, Unicode `White_Space`, `E0001`–`E0008`) |
+| `compiler/src/ast.slime` | 569 | Flat-arena AST (`NO_NODE = 0xffffffffu32`) and canonical JSON serializer |
+| `compiler/src/parser.slime` | 2,368 | Recursive-descent + Pratt parser with recovery, progress guards, `>>` splitting, attributes on items/fields/params/returns, `uses { ... }`, `tasks`/`spawn`/`with`/`par for`, `extern "c" { ... }`, const generics, field `where`, `dyn` types |
+| `compiler/src/resolve.slime` | 287 | Multi-file `mod` loader (`foo.slime` / `foo/mod.slime`), cycle detection (`E0212`), duplicate checks (`E0204`), symbol table |
+| `compiler/src/check.slime` | 953 | Static type checker (`E0301`, `E0302`, `E0309`, `E0311`), module-scoped function lookup, `impl` methods, builtin/capability signatures, expression type table |
+| `compiler/src/borrow.slime` | 655 | Ownership and borrow checker (`E0401`–`E0405`) using `CheckResult.expr_types` and control-flow-sensitive diverging-branch merge |
+| `compiler/src/mir.slime` | 1,426 | Typed CFG MIR, AST→MIR lowering (preserving integer radix prefixes), CFG verifier (`E0501`–`E0503`), canonical deterministic printer |
+| `compiler/src/backend_vm.slime` | 335 | Pure-Slime MIR CFG interpreter with checked `i32` overflow traps and division/remainder-by-zero traps |
+| `compiler/src/backend_c.slime` | 2,658 | Deterministic standalone ISO C11 backend (forward decls, monomorphized `Vec`/`Option`/`Result`/slice/tuple types, module-mangled functions, checked arithmetic traps, `Fs`/`Process`/`Console`) |
+| `compiler/src/main.slime` | 333 | CLI driver: `lex \| parse \| resolve \| check \| mir \| run \| emit-c \| build` (defaults `SLIMEC_CC` to `clang`) |
+| `compiler/tests/stage_bootstrap.sh` | 207 | Reproducible 3-stage bootstrap, A41 SHA-256 check, 12 negative controls, 5 hand-crafted + 25 generated differential execution tests |
+| `crates/slime-cli/tests/z03_stage_oracle.rs` | 341 | Independent Rust oracle comparing `slime_syntax::lex_with_edition` and `parse_with_edition` against `Z03_SLIMEC` across all tracked `*.slime` files |
+
+## Exact Verification Commands
+
+```sh
+cargo build --locked --offline --release -p slime-cli
+SLIME="$CARGO_TARGET_DIR/release/slime" SLIMEC_CC="$(command -v clang)" bash compiler/tests/stage_bootstrap.sh
+Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec" cargo test --locked --offline --release -p slime-cli --test z03_stage_oracle -- --nocapture
+```
+
+## Real Bugs Found and Fixed During Verification
+
+1. **Infinite loop in `parser.slime`** on `apps/apex_vela/shade/src/lib.slime:29` (`@builtin(position) clip: vec4`): `parse_struct_item` lacked attribute skipping and a progress guard. Fixed by parsing attributes on fields/variants/params/returns and adding `p.pos == before` progress guards to parser loops.
+2. **Generic `Option<T>` / `Result<T, E>` enum tags in `backend_c.slime`**: `find_enum_tag` matched only exact `"Option"` / `"Result"`, giving `Err` and `Some` tag `0u`. Fixed with `starts_with("Option<")` / `starts_with("Result<")` plus `None` pattern handling in `emit_pat_cond` and `emit_pat_binds`.
+3. **Dropped void tail expressions in `backend_c.slime`**: `emit_block_stmts` returned tail expressions without emitting them when `expected == "()"`, dropping calls like `buf.push(0u8)` and `bind_var(...)`. Fixed in `emit_block_stmts`, `.If`, and `.Match`.
+4. **Diverging arms, `infer_ty` on locals, `String == str`, `str.contains`, `Result<(),IoError>`**: fixed `is_diverging_expr` guards (no `tmp = 0;` / `return 0;`), `_Noreturn` on `slime_trap`/`slime_process_exit`, `infer_ty` `.Path`/`.If` (fixing undeclared `sl_t_s`), `emit_bin_op_c` with separate `(lt, rt)` using `slime_string_val_as_str`, `slime_str_contains` in runtime, and `Ok(())` initializer for `slime_res_unit`.
+5. **Self-check false positives in `check.slime` & `borrow.slime`** (46 → 0): scoped `lookup_fn_sig` by `cur_mod` (`push_stmt` arity clash), narrowed `cap_call_ret` so instance methods on `String`/`Vec` resolve via `builtin_method_ret`, permitted integer shift counts of different widths, wired `CheckResult.expr_types` into `borrow.slime`, and excluded diverging branches from post-`if`/`match` move merges.
+6. **Differential test catches**:
+   - `mir.slime` dropped `IntBase.prefix()` (`0x55` evaluated as decimal `55` in `backend_vm.slime`), caught by `bits` differential test.
+   - `backend_vm.slime` used unchecked `i64` arithmetic instead of trapping `i32` overflow on `gen_17`, caught by the 25-program generated differential suite (`traps=3`).
+   - `backend_c.slime` spilled non-`mut` call-site arguments passed to `mut` params (note: Slime's `borrow` enforces `E0406` at call sites).
+
+7. **Round 2 adversarial review fixes (`#135`):**
+   - Lowered `&&` and `||` in `mir.slime` to short-circuiting CFG branches (`Branch` → `short_bb` / `rhs_bb` → `join_bb`).
+   - Added checked negation (`slime_neg_i8`/`i16`/`i32`/`i64`) and checked `i8`/`i16`/`u16` arithmetic in `slime_selfhost_rt.c` + `backend_c.slime`, and changed `slime_rem_i32`/`i64` to trap on `INT_MIN % -1` (matching Rust).
+   - Added all-width integer bounds checking (`i8`/`u8`/`i16`/`u16`/`i32`/`u32` + `i64` min/`-1`) across `neg`/`add`/`sub`/`mul`/`div`/`rem` in `backend_vm.slime`, plus safe `i64::MIN` formatting in `val_to_string`.
+   - Made `--edition` strictly reject values other than `0.4`/`0.5` (`rc=2`) and gated `emit-c` and `build` on both `check_program` and `borrow_check_program` diagnostics.
+   - Freed pipe stdout/stderr buffers in `slime_process_child_pipe_free`.
+
+## Results (Before → After)
+
+| Check | Before | After |
+| --- | --- | --- |
+| `stage2.c` == `stage3.c` (SHA-256) | Failed `clang` (20 errors) | **IDENTICAL** (`9d45f31925b5f90870dc61bee33e082a3c922c04cf2750724c9b56792befd4be`) |
+| `stage2` == `stage3` binary (SHA-256, `s2/slimec` vs `s3/slimec`) | Not built | **IDENTICAL** (`552011f643c61e53ef3460d9c4bfde844335dad14116a3ee7909bbfbbaae6fff`) |
+| `stage2 check compiler/src/main.slime` | 46 false positives (`E0301`/`E0309`/`E0401`) | `{"modules":11,"diags":[]}` (`rc=0`) |
+| Corpus lexer parity (`z03_stage_oracle`) | Hung on `apps/apex_vela/shade/src/lib.slime` | **2,646 / 2,646 exact JSON match (0 failures)** (Round 1; `lexer.slime` unchanged in Round 2) |
+| Corpus parser validity agreement (`z03_stage_oracle`) | 2,486 / 2,646 (93.95%, 160 mismatches) | **2,613 / 2,646 (98.75%, 33 mismatches)** (Round 1; `parser.slime` unchanged in Round 2) |
+| Negative controls (`stage_bootstrap.sh`) | Not run | **20 / 20 pass** (`E0003`, `E0101`, `E0202`, `E0301`, `E0302`, `E0309`, `E0401`–`E0405`, `emit-c`/`build` gating, invalid `--edition`, `i32_min` neg/div/rem traps, `u8` overflow trap, `i32` add overflow trap) |
+| Differential VM vs native vs Rust (`stage_bootstrap.sh`) | `bits` hex mismatch; `gen_17` missed `i32` overflow trap; 7 review findings | **7 / 7 hand-crafted (incl. `short_circuit`, `i64_min_fmt`) + 25 / 25 generated pass (3 traps matched)** |
+
+### Front-End Sweep on `std/`, `packages/`, and `examples/` (`stage2`)
+
+| Directory | Total files | `parse` ok | `resolve` ok | `check` ok |
+| --- | ---: | ---: | ---: | ---: |
+| `std/*.slime` | 56 | 44 | 44 | 4 |
+| `packages/*/src/*.slime` | 64 | 63 | 63 | 27 |
+| `examples/*.slime` | 8 | 7 | 7 | 0 |
+
+## Size and Speed
+
+| Metric | Rust seed (`release/slime`) | Stage 1 (Rust→LLVM) | Stage 2 / Stage 3 (`slimec`, C11→clang `-O2`) |
+| --- | ---: | ---: | ---: |
+| Binary size | `31,639,728 B` (30.17 MiB) | `1,095,768 B` (1.04 MiB) | `356,552 B` (348.2 KiB) |
+| Generated C11 size | — | — | `905,562 B` (884.3 KiB) |
+| Full self-build time | — | `4.945 s` (seed→Stage 1) | `2.245 s` (S1→S2), `2.250 s` (S2→S3) |
+| `check compiler/src/main.slime` | `0.1249 s` | — | `0.0601 s` |
+| `mir compiler/src/main.slime` | — | — | `0.0299 s` |
+| `lex compiler/src/main.slime` | N/A (`rc=2`, no `lex` CLI cmd) | — | `0.0073 s` |
+
+*Note:* Size and speed numbers are not apples-to-apples with full-compiler replacement because `slimec` is 12,039 lines without Cranelift/LLVM/Wasm/GPU/LSP/incremental DB.
+
+## Gaps and Open Targets (Honest Accounting — No Nerfs)
+
+1. **Full Rust compiler scope (A01):** The 9 core Rust crates total `285,371` lines (`924,946` lines across all `crates/*/src`). This order implements an independent, self-hosting 12,039-line compiler under `compiler/` (not a 285k-line port). Rust remains the reference compiler until Z04.
+2. **Remaining parser validity mismatches (`33 / 2,646`):** Includes `apps/slime_asteroids/main.slime`, `bench/v008/semantics/pass/records.slime`, `conformance/cases/feature/{caps_uses_with,clock_replay_fixture,generics_comptime,gpu_workgroup_memory,refusal_gpu_divergent_barrier}.slime`, `examples/02_particle_arena.slime`, and Rust-syntax probe files carrying a `.slime` suffix under `experiments/v010/e09/`.
+3. **Semantic/type/borrow/MIR parity on the full corpus and packages:** `check` currently passes `4/56` `std/`, `27/64` `packages/`, and `0/8` `examples/` (missing full generic instantiation, trait resolution, module re-exports, payload enums in `backend_c.slime`, closures, `for`-in lowering, `E0406` call-site `mut` enforcement, and field-granular NLL).
+4. **Backends & tooling not yet self-hosted:** Cranelift JIT, LLVM native IR, Wasm32, GPU (WGSL/Metal/PTX/Vulkan/D3D12), LSP server, and incremental query DB.
+5. **A17 (100k-line edit latency):** Incremental query database is not yet implemented in `compiler/`, so 100k-line interactive edit latency is open.
+6. **Cross-platform bootstrap & A41 reproducibility:** Verified on macOS arm64 (`Darwin 27.3.0`) only. Linux x86_64/arm64 and Windows x86_64 runs remain open.
+7. **Binary reproducibility note:** `stage2` and `stage3` match byte-for-byte when built with the same output basename (`s2/slimec` vs `s3/slimec`). Different basenames on macOS arm64 cause `ld64` to embed the basename in the ad-hoc `LC_CODE_SIGNATURE` and recompute `LC_UUID`.

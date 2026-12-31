@@ -1,0 +1,387 @@
+//! Pure-Slime MIR interpreter (`backend_vm`).
+//! Executes lowered, verified `MirModule` directly without invoking `clang` or
+//! delegating to Rust's VM. Used for `slimec run` and differential parity tests
+//! comparing `backend_vm` vs `backend_c` native executables vs Rust `slime`.
+
+use crate.token.{Diag, diag_new}
+use crate.mir.{
+    MStmtKind, MirFunc, MirModule, MirOp, MirRval, OpKind, RvalKind, TermKind,
+}
+
+@copy
+pub enum ValKind {
+    Unit,
+    Int,
+    Bool,
+    Str,
+    Char,
+}
+
+pub struct Val {
+    pub kind: ValKind,
+    pub i: i64,
+    pub b: bool,
+    pub s: String,
+    pub c: u32,
+}
+
+pub struct VmResult {
+    pub ok: bool,
+    pub ret: i64,
+    pub stdout: String,
+    pub error: String,
+}
+
+fn val_unit() -> Val { Val { kind: .Unit, i: 0i64, b: false, s: String.new(), c: 0u32 } }
+fn val_int(v: i64) -> Val { Val { kind: .Int, i: v, b: false, s: String.new(), c: 0u32 } }
+fn val_bool(v: bool) -> Val { Val { kind: .Bool, i: 0i64, b: v, s: String.new(), c: 0u32 } }
+fn val_str(v: str) -> Val { Val { kind: .Str, i: 0i64, b: false, s: String.from(v), c: 0u32 } }
+fn val_char(v: u32) -> Val { Val { kind: .Char, i: 0i64, b: false, s: String.new(), c: v } }
+
+fn clone_val(v: Val) -> Val {
+    Val { kind: v.kind, i: v.i, b: v.b, s: v.s.clone(), c: v.c }
+}
+
+fn parse_i64_text(txt: str) -> i64 {
+    let b = txt.as_bytes()
+    if b.len() == 0usize { return 0i64 }
+    let mut i = 0usize
+    let mut neg = false
+    if b[0usize] == 45u8 { neg = true; i = 1usize }
+    // Handle 0x / 0b / 0o prefixes if present
+    let mut radix = 10i64
+    if i + 1usize < b.len() && b[i] == 48u8 {
+        if b[i + 1usize] == 120u8 || b[i + 1usize] == 88u8 { radix = 16i64; i += 2usize }
+        else if b[i + 1usize] == 98u8 || b[i + 1usize] == 66u8 { radix = 2i64; i += 2usize }
+        else if b[i + 1usize] == 111u8 || b[i + 1usize] == 79u8 { radix = 8i64; i += 2usize }
+    }
+    let mut acc = 0i64
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 95u8 { i += 1usize; continue }
+        let d: i64 = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_i64() }
+            else if ch >= 97u8 && ch <= 102u8 { (ch - 87u8).to_i64() }
+            else if ch >= 65u8 && ch <= 70u8 { (ch - 55u8).to_i64() }
+            else { 0i64 }
+        acc = acc * radix + d
+        i += 1usize
+    }
+    if neg { -acc } else { acc }
+}
+
+fn eval_op(m: MirModule, fi: usize, oid: u32, locals: [Val]) -> Val {
+    let oi = oid.to_usize()
+    match m.funcs[fi].ops[oi].kind {
+        .IntLit => val_int(parse_i64_text(m.funcs[fi].ops[oi].text.as_str())),
+        .BoolLit => val_bool(m.funcs[fi].ops[oi].bool_val),
+        .StrLit => val_str(m.funcs[fi].ops[oi].text.as_str()),
+        .CharLit => val_char(m.funcs[fi].ops[oi].u32_val),
+        .Local => {
+            let li = m.funcs[fi].ops[oi].u32_val.to_usize()
+            if li < locals.len() {
+                Val { kind: locals[li].kind, i: locals[li].i, b: locals[li].b, s: locals[li].s.clone(), c: locals[li].c }
+            } else {
+                val_unit()
+            }
+        }
+        _ => val_unit(),
+    }
+}
+
+fn find_func(m: MirModule, name: str) -> Option<usize> {
+    let mut i = 0usize
+    while i < m.funcs.len() {
+        if m.funcs[i].name.as_str() == name { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
+fn check_int_bounds(ty: str, val: i64, op_name: str) -> Option<String> {
+    let mut bad = false
+    if ty == "i8" { bad = val < -128i64 || val > 127i64 }
+    else if ty == "u8" { bad = val < 0i64 || val > 255i64 }
+    else if ty == "i16" { bad = val < -32768i64 || val > 32767i64 }
+    else if ty == "u16" { bad = val < 0i64 || val > 65535i64 }
+    else if ty == "i32" { bad = val < -2147483648i64 || val > 2147483647i64 }
+    else if ty == "u32" { bad = val < 0i64 || val > 4294967295i64 }
+    if bad {
+        let mut msg = String.from(ty)
+        msg.push_str(" ")
+        msg.push_str(op_name)
+        msg.push_str(" overflow")
+        return Some(msg)
+    }
+    None
+}
+
+fn val_to_string(v: Val) -> String {
+    match v.kind {
+        .Str => v.s.clone(),
+        .Bool => if v.b { String.from("true") } else { String.from("false") },
+        .Char => {
+            let mut o = String.new()
+            let _ = o.push_scalar(v.c)
+            o
+        }
+        .Int => {
+            let i64_min = -9223372036854775807i64 - 1i64
+            if v.i == i64_min { return String.from("-9223372036854775808") }
+            let mut o = String.new()
+            if v.i < 0i64 {
+                o.push_str("-")
+                let mag = (0i64 - v.i).to_u64()
+                o.push_u64_dec(mag)
+            } else {
+                o.push_u64_dec(v.i.to_u64())
+            }
+            o
+        }
+        .Unit => String.from("()"),
+    }
+}
+
+fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u32) -> (bool, Val, String) {
+    if depth > 256u32 {
+        return (false, val_unit(), String.from("stack overflow"))
+    }
+    let nloc = m.funcs[fi].locals.len()
+    let mut locals: Vec<Val> = Vec.with_capacity(nloc)
+    let mut li = 0usize
+    while li < nloc {
+        if li < args.len() {
+            locals.push(Val { kind: args[li].kind, i: args[li].i, b: args[li].b, s: args[li].s.clone(), c: args[li].c })
+        } else {
+            locals.push(val_unit())
+        }
+        li += 1usize
+    }
+    let mut bb = 0usize
+    let mut steps = 0u64
+    loop {
+        steps += 1u64
+        if steps > 10000000u64 {
+            return (false, val_unit(), String.from("step limit exceeded"))
+        }
+        if bb >= m.funcs[fi].blocks.len() {
+            return (false, val_unit(), String.from("basic block out of bounds"))
+        }
+        let s0 = m.funcs[fi].blocks[bb].stmts_start.to_usize()
+        let sl = m.funcs[fi].blocks[bb].stmts_len.to_usize()
+        let mut si = 0usize
+        while si < sl {
+            let st_i = s0 + si
+            let sk = m.funcs[fi].stmts[st_i].kind
+            match sk {
+                .Assign => {
+                    let dst = m.funcs[fi].stmts[st_i].dst.to_usize()
+                    let rvi = m.funcs[fi].stmts[st_i].rval.to_usize()
+                    let rk = m.funcs[fi].rvals[rvi].kind
+                    let os = m.funcs[fi].rvals[rvi].ops_start
+                    let ol = m.funcs[fi].rvals[rvi].ops_len
+                    let oc = m.funcs[fi].rvals[rvi].op_code
+                    let mut out_v = val_unit()
+                    match rk {
+                        .Use => {
+                            out_v = eval_op(m, fi, os, locals.as_slice())
+                        }
+                        .Unary => {
+                            let a = eval_op(m, fi, os, locals.as_slice())
+                            if oc == 0u32 {
+                                let i64_min = -9223372036854775807i64 - 1i64
+                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+                                if a.i == i64_min {
+                                    return (false, val_unit(), String.from("i64 neg overflow"))
+                                }
+                                let r = 0i64 - a.i
+                                match check_int_bounds(dst_ty.as_str(), r, "neg") {
+                                    Some(msg) => return (false, val_unit(), msg),
+                                    None => {}
+                                }
+                                out_v = val_int(r)
+                            }
+                            else if oc == 1u32 { out_v = val_bool(!a.b) }
+                            else { out_v = val_int(~a.i) }
+                        }
+                        .Binary => {
+                            let a = eval_op(m, fi, os, locals.as_slice())
+                            let b = eval_op(m, fi, os + 1u32, locals.as_slice())
+                            if oc == 0u32 { out_v = val_bool(a.b || b.b) }
+                            else if oc == 1u32 { out_v = val_bool(a.b && b.b) }
+                            else if oc == 2u32 {
+                                let eq = match a.kind {
+                                    .Str => a.s.as_str() == b.s.as_str(),
+                                    .Bool => a.b == b.b,
+                                    .Char => a.c == b.c,
+                                    _ => a.i == b.i,
+                                }
+                                out_v = val_bool(eq)
+                            }
+                            else if oc == 3u32 {
+                                let eq = match a.kind {
+                                    .Str => a.s.as_str() == b.s.as_str(),
+                                    .Bool => a.b == b.b,
+                                    .Char => a.c == b.c,
+                                    _ => a.i == b.i,
+                                }
+                                out_v = val_bool(!eq)
+                            }
+                            else if oc == 4u32 { out_v = val_bool(a.i < b.i) }
+                            else if oc == 5u32 { out_v = val_bool(a.i <= b.i) }
+                            else if oc == 6u32 { out_v = val_bool(a.i > b.i) }
+                            else if oc == 7u32 { out_v = val_bool(a.i >= b.i) }
+                            else if oc == 8u32 { out_v = val_int(a.i | b.i) }
+                            else if oc == 9u32 { out_v = val_int(a.i ^ b.i) }
+                            else if oc == 10u32 { out_v = val_int(a.i & b.i) }
+                            else if oc == 11u32 { out_v = val_int(a.i << b.i.to_u32()) }
+                            else if oc == 12u32 { out_v = val_int(a.i >> b.i.to_u32()) }
+                            else if oc == 13u32 {
+                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+                                let r = a.i + b.i
+                                match check_int_bounds(dst_ty.as_str(), r, "add") {
+                                    Some(msg) => return (false, val_unit(), msg),
+                                    None => {}
+                                }
+                                out_v = val_int(r)
+                            }
+                            else if oc == 14u32 {
+                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+                                let r = a.i - b.i
+                                match check_int_bounds(dst_ty.as_str(), r, "sub") {
+                                    Some(msg) => return (false, val_unit(), msg),
+                                    None => {}
+                                }
+                                out_v = val_int(r)
+                            }
+                            else if oc == 15u32 {
+                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+                                let r = a.i * b.i
+                                match check_int_bounds(dst_ty.as_str(), r, "mul") {
+                                    Some(msg) => return (false, val_unit(), msg),
+                                    None => {}
+                                }
+                                out_v = val_int(r)
+                            }
+                            else if oc == 16u32 {
+                                if b.i == 0i64 { return (false, val_unit(), String.from("divide by zero")) }
+                                let i64_min = -9223372036854775807i64 - 1i64
+                                if a.i == i64_min && b.i == -1i64 { return (false, val_unit(), String.from("i64 div overflow")) }
+                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+                                let r = a.i / b.i
+                                match check_int_bounds(dst_ty.as_str(), r, "div") {
+                                    Some(msg) => return (false, val_unit(), msg),
+                                    None => {}
+                                }
+                                out_v = val_int(r)
+                            }
+                            else if oc == 17u32 {
+                                if b.i == 0i64 { return (false, val_unit(), String.from("remainder by zero")) }
+                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+                                let i64_min = -9223372036854775807i64 - 1i64
+                                if a.i == i64_min && b.i == -1i64 { return (false, val_unit(), String.from("i64 rem overflow")) }
+                                if dst_ty.as_str() == "i32" && a.i == -2147483648i64 && b.i == -1i64 { return (false, val_unit(), String.from("i32 rem overflow")) }
+                                if dst_ty.as_str() == "i16" && a.i == -32768i64 && b.i == -1i64 { return (false, val_unit(), String.from("i16 rem overflow")) }
+                                if dst_ty.as_str() == "i8" && a.i == -128i64 && b.i == -1i64 { return (false, val_unit(), String.from("i8 rem overflow")) }
+                                out_v = val_int(a.i % b.i)
+                            }
+                        }
+                        .Call => {
+                            let cname_s = m.funcs[fi].rvals[rvi].name.clone()
+                            let cname = cname_s.as_str()
+                            let mut cargs: Vec<Val> = Vec.new()
+                            let mut ai = 0u32
+                            while ai < ol {
+                                cargs.push(eval_op(m, fi, os + ai, locals.as_slice()))
+                                ai += 1u32
+                            }
+                            if cname == "println" {
+                                if cargs.len() > 0usize {
+                                    let sv = Val { kind: cargs[0usize].kind, i: cargs[0usize].i, b: cargs[0usize].b, s: cargs[0usize].s.clone(), c: cargs[0usize].c }
+                                    let line = val_to_string(sv)
+                                    stdout.push_str(line.as_str())
+                                }
+                                stdout.push_str("\n")
+                            } else if cname == "print" {
+                                if cargs.len() > 0usize {
+                                    let sv = Val { kind: cargs[0usize].kind, i: cargs[0usize].i, b: cargs[0usize].b, s: cargs[0usize].s.clone(), c: cargs[0usize].c }
+                                    let line = val_to_string(sv)
+                                    stdout.push_str(line.as_str())
+                                }
+                            } else {
+                                match find_func(m, cname) {
+                                    Some(tfi) => {
+                                        let (ok, rv, err) = exec_func(m, tfi, cargs.as_slice(), mut stdout, depth + 1u32)
+                                        if !ok { return (false, val_unit(), err) }
+                                        out_v = rv
+                                    }
+                                    None => {
+                                        let mut em = String.from("unknown VM function `")
+                                        em.push_str(cname)
+                                        em.push_str("`")
+                                        return (false, val_unit(), em)
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if dst < locals.len() {
+                        locals[dst] = out_v
+                    }
+                }
+                .Assert => {
+                    let cop = m.funcs[fi].stmts[st_i].dst
+                    let cv = eval_op(m, fi, cop, locals.as_slice())
+                    if !cv.b {
+                        return (false, val_unit(), String.from("assertion failed"))
+                    }
+                }
+                _ => {}
+            }
+            si += 1usize
+        }
+        let tk = m.funcs[fi].blocks[bb].term.kind
+        let ta = m.funcs[fi].blocks[bb].term.target_a
+        let tb = m.funcs[fi].blocks[bb].term.target_b
+        let cop = m.funcs[fi].blocks[bb].term.cond_op
+        match tk {
+            .Goto => { bb = ta.to_usize() }
+            .Branch => {
+                let cv = eval_op(m, fi, cop, locals.as_slice())
+                bb = if cv.b { ta.to_usize() } else { tb.to_usize() }
+            }
+            .Return => {
+                let rv = eval_op(m, fi, cop, locals.as_slice())
+                return (true, rv, String.new())
+            }
+            .Trap => {
+                return (false, val_unit(), m.funcs[fi].blocks[bb].term.msg.clone())
+            }
+            .NoneTerm => {
+                return (false, val_unit(), String.from("unterminated basic block"))
+            }
+        }
+    }
+}
+
+pub fn run_mir_main(m: MirModule) -> VmResult {
+    match find_func(m, "main") {
+        Some(fi) => {
+            let mut stdout = String.new()
+            let empty: Vec<Val> = Vec.new()
+            let (ok, rv, err) = exec_func(m, fi, empty.as_slice(), mut stdout, 0u32)
+            VmResult {
+                ok: ok,
+                ret: rv.i,
+                stdout: stdout,
+                error: err,
+            }
+        }
+        None => VmResult {
+            ok: false,
+            ret: 1i64,
+            stdout: String.new(),
+            error: String.from("no `main` function found"),
+        },
+    }
+}
