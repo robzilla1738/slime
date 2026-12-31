@@ -225,3 +225,40 @@ trap:
         "expected bounds trap diagnostic, got: {stderr}"
     );
 }
+
+#[test]
+fn trap_site_wrappers_compile_cleanly_for_ilp32_freestanding_target() {
+    let dir = unique_dir("ilp32");
+    let src = dir.join("ilp32.c");
+    fs::write(
+        &src,
+        r#"#include "slime_trusted_wrappers.h"
+_Static_assert(sizeof(SlimeProvToken) == 16 && sizeof(SlimeUnionSlot) == 20, "ILP32 sizes");
+int ok(void) { return slime_wrap_is_pow2(8u); }
+"#,
+    )
+    .expect("write ilp32 test");
+    let cc = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-DSLIME_FREESTANDING",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsyntax-only",
+            "-target",
+            "riscv32-unknown-none-elf",
+            "-I",
+        ])
+        .arg(rt_c_dir())
+        .arg(&src)
+        .output()
+        .expect("clang ilp32");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        cc.status.success(),
+        "ILP32 freestanding wrapper compile failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+}
