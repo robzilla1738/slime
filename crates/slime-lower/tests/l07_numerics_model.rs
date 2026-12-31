@@ -2,6 +2,9 @@
 //! `FMin`/`FMax`/`FRound`, exhaustive `i8`/`u8` domains, and `i16`/`u16`
 //! boundary/unary/shift/rotate/cast verification across backends.
 
+// Native Slime functions pass and return narrow integer scalars as i32/u32.
+// Keep the independent C reference math at the source width. Win64 does not
+// guarantee extension of arguments declared as char or short.
 use slime_cranelift::{CraneliftError, JitOptions, LiveSession};
 use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
 use slime_lower::compile_to_mir;
@@ -457,12 +460,12 @@ pub fn crem_u8(a: u8, b: u8) -> i32 { match a.checked_rem(b) { Some(v) => v.to_i
     fs::create_dir_all(&dir).expect("scratch");
     let harness = r#"
 #include <stdint.h>
-extern int8_t wadd_i8(int8_t,int8_t), wsub_i8(int8_t,int8_t), wmul_i8(int8_t,int8_t);
-extern int8_t sadd_i8(int8_t,int8_t), ssub_i8(int8_t,int8_t), smul_i8(int8_t,int8_t);
-extern int32_t cadd_i8(int8_t,int8_t), csub_i8(int8_t,int8_t), cmul_i8(int8_t,int8_t), cdiv_i8(int8_t,int8_t), crem_i8(int8_t,int8_t);
-extern uint8_t wadd_u8(uint8_t,uint8_t), wsub_u8(uint8_t,uint8_t), wmul_u8(uint8_t,uint8_t);
-extern uint8_t sadd_u8(uint8_t,uint8_t), ssub_u8(uint8_t,uint8_t), smul_u8(uint8_t,uint8_t);
-extern int32_t cadd_u8(uint8_t,uint8_t), csub_u8(uint8_t,uint8_t), cmul_u8(uint8_t,uint8_t), cdiv_u8(uint8_t,uint8_t), crem_u8(uint8_t,uint8_t);
+extern int32_t wadd_i8(int32_t,int32_t), wsub_i8(int32_t,int32_t), wmul_i8(int32_t,int32_t);
+extern int32_t sadd_i8(int32_t,int32_t), ssub_i8(int32_t,int32_t), smul_i8(int32_t,int32_t);
+extern int32_t cadd_i8(int32_t,int32_t), csub_i8(int32_t,int32_t), cmul_i8(int32_t,int32_t), cdiv_i8(int32_t,int32_t), crem_i8(int32_t,int32_t);
+extern uint32_t wadd_u8(uint32_t,uint32_t), wsub_u8(uint32_t,uint32_t), wmul_u8(uint32_t,uint32_t);
+extern uint32_t sadd_u8(uint32_t,uint32_t), ssub_u8(uint32_t,uint32_t), smul_u8(uint32_t,uint32_t);
+extern int32_t cadd_u8(uint32_t,uint32_t), csub_u8(uint32_t,uint32_t), cmul_u8(uint32_t,uint32_t), cdiv_u8(uint32_t,uint32_t), crem_u8(uint32_t,uint32_t);
 static int8_t ci8(int32_t x) { return x < -128 ? -128 : (x > 127 ? 127 : (int8_t)x); }
 static uint8_t cu8(int32_t x) { return x < 0 ? 0 : (x > 255 ? 255 : (uint8_t)x); }
 int main(void) {
@@ -590,11 +593,11 @@ pub fn cmul_u16(a: u16, b: u16) -> i32 { match a.checked_mul(b) { Some(v) => v.t
     fs::create_dir_all(&dir).expect("scratch");
     let harness = r#"
 #include <stdint.h>
-extern int16_t wneg_i16(int16_t), not_i16(int16_t), rotl_i16(int16_t, uint32_t);
-extern uint16_t wneg_u16(uint16_t), not_u16(uint16_t), rotr_u16(uint16_t, uint32_t);
-extern int32_t cadd_i16(int16_t,int16_t), cmul_i16(int16_t,int16_t), cdiv_i16(int16_t,int16_t), cmul_u16(uint16_t,uint16_t);
-extern int16_t sadd_i16(int16_t,int16_t);
-extern uint16_t ssub_u16(uint16_t,uint16_t);
+extern int32_t wneg_i16(int32_t), not_i16(int32_t), rotl_i16(int32_t, uint32_t);
+extern uint32_t wneg_u16(uint32_t), not_u16(uint32_t), rotr_u16(uint32_t, uint32_t);
+extern int32_t cadd_i16(int32_t,int32_t), cmul_i16(int32_t,int32_t), cdiv_i16(int32_t,int32_t), cmul_u16(uint32_t,uint32_t);
+extern int32_t sadd_i16(int32_t,int32_t);
+extern uint32_t ssub_u16(uint32_t,uint32_t);
 int main(void) {
     for (int32_t a = -32768; a <= 32767; a++) {
         int16_t ia = (int16_t)a;
@@ -621,12 +624,15 @@ int main(void) {
             if (cdiv_i16(ia,ib) != want_div) return 10;
         }
     }
-    const int32_t ub[] = {0, 1, 2, 255, 256, 257, 32767, 32768, 65534, 65535};
+    const uint32_t ub[] = {0, 1, 2, 255, 256, 257, 32767, 32768, 65534, 65535};
     for (size_t i = 0; i < sizeof(ub)/sizeof(ub[0]); i++) {
         for (size_t j = 0; j < sizeof(ub)/sizeof(ub[0]); j++) {
-            int32_t a = ub[i], b = ub[j];
+            uint32_t a = ub[i], b = ub[j];
             if (ssub_u16((uint16_t)a,(uint16_t)b) != (a < b ? 0 : (uint16_t)(a-b))) return 11;
-            if (cmul_u16((uint16_t)a,(uint16_t)b) != (a*b > 65535 ? 999999 : a*b)) return 12;
+            // The largest u16 product fits in uint32_t but overflows int32_t.
+            uint32_t product = a * b;
+            int32_t want_mul = product > UINT16_MAX ? 999999 : (int32_t)product;
+            if (cmul_u16((uint16_t)a,(uint16_t)b) != want_mul) return 12;
         }
     }
     return 0;
@@ -635,7 +641,8 @@ int main(void) {
     let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
     let ir = emit_module(&m, &opts).expect("native ir");
     let bin = compile_native(&ir.llvm_ir, &dir.join("all16"), &opts, Some(harness)).expect("native link");
-    assert!(Command::new(&bin.path).status().expect("run").success());
+    let status = Command::new(&bin.path).status().expect("run");
+    assert!(status.success(), "native numeric check failed: {status}");
 
     let mut vm = Vm::new(&m);
     let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("jit");
@@ -699,7 +706,11 @@ pub fn xor_step_unchecked(n: i64) -> i64 {
     let harness = r#"
 #include <stdint.h>
 #include <stdio.h>
+#if defined(_WIN32) && defined(_MSC_VER)
+#include "slime_win32.h"
+#else
 #include <time.h>
+#endif
 extern int64_t sum_checked(int64_t, int64_t);
 extern int64_t sum_unchecked(int64_t, int64_t);
 extern int64_t xor_step_checked(int64_t);
@@ -818,7 +829,8 @@ int main(void) {
     // Verify fast loop guard exists and fast path actually elides sadd.with.overflow.
     assert!(ir.llvm_ir.contains("_ovf_guard_n") || ir.llvm_ir.contains("add i64"), "expected guarded fast loop in IR");
     let bin = compile_native(&ir.llvm_ir, &dir.join("ovf_ok"), &opts, Some(harness)).expect("link");
-    assert!(Command::new(&bin.path).status().expect("run").success());
+    let status = Command::new(&bin.path).status().expect("run");
+    assert!(status.success(), "native numeric check failed: {status}");
 
     // Overflowing step MUST still trap IntegerOverflow on native O3 (via TrapSite) as well as VM/JIT.
     assert!(matches!(
@@ -956,9 +968,9 @@ pub fn lit_bswap() -> i32 { 0x12345678.swap_bytes() }
 extern uint32_t f_lit_bits(void), f_lit_neg_bits(void), bswap_u32(uint32_t), le_to_be_u32(uint32_t);
 extern int64_t f_lit_i64(void), f_lit_trunc_i64(void), cneg_i64(int64_t), bswap_i64(int64_t), rt_be_i64(int64_t);
 extern uint64_t f_lit_f64_bits(void), bswap_u64(uint64_t), le_to_be_u64(uint64_t);
-extern uint8_t f_lit_clamp_u8(void), f_lit_wrap_u8(void), le_u32_byte0(uint32_t), be_u32_byte0(uint32_t);
-extern int32_t cneg_i8(int8_t), cneg_u8(uint8_t), be_to_le_i32(int32_t), lit_bswap(void);
-extern int16_t bswap_i16(int16_t), rt_le_i16(int16_t);
+extern uint32_t f_lit_clamp_u8(void), f_lit_wrap_u8(void), le_u32_byte0(uint32_t), be_u32_byte0(uint32_t);
+extern int32_t cneg_i8(int32_t), cneg_u8(uint32_t), be_to_le_i32(int32_t), lit_bswap(void);
+extern int32_t bswap_i16(int32_t), rt_le_i16(int32_t);
 int main(void) {
     if (f_lit_bits() != 0x3fc00000u) return 1;
     if (f_lit_neg_bits() != 0xbfc00000u) return 2;
@@ -981,7 +993,8 @@ int main(void) {
     let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
     let ir = emit_module(&m, &opts).expect("native ir");
     let bin = compile_native(&ir.llvm_ir, &dir.join("erg"), &opts, Some(harness)).expect("link");
-    assert!(Command::new(&bin.path).status().expect("run").success());
+    let status = Command::new(&bin.path).status().expect("run");
+    assert!(status.success(), "native numeric check failed: {status}");
 
     let wasm_js = r#"
 const assert = require('node:assert/strict');
