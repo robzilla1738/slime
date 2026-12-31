@@ -5,7 +5,25 @@ use std::fmt::Write as _;
 use slime_mir::limits::{CallDepthPlan, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_STACK_BYTES};
 use slime_mir::{Function, Module, TrapCode, Type};
 
-use crate::emit::{llvm_type_size_align, Target, TrapMode};
+use crate::emit::{llvm_type_size_align, CodegenOptions, Target, TrapMode};
+
+// The worker pointer travels down the entire specialized call chain. The
+// first field remains the error code read by the task and cleanup paths.
+// The other fields follow the task when its fiber parks or changes workers.
+const WORKER_STATE: &str = "{ i32, i32, i64 }";
+
+pub(crate) fn emit_worker_state(out: &mut String, slot: &str) {
+    let _ = writeln!(out, "  {slot} = alloca {WORKER_STATE}, align 8");
+    let _ = writeln!(out, "  store {WORKER_STATE} zeroinitializer, ptr {slot}, align 8");
+}
+
+fn counter_slots(worker: bool) -> (&'static str, &'static str) {
+    if worker {
+        ("%__slime_task_depth", "%__slime_task_stack")
+    } else {
+        ("@__slime_depth", "@__slime_stack_bytes")
+    }
+}
 
 /// Native/Wasm32 stack-tracking threshold (`8 KiB`): even at `DEFAULT_MAX_CALL_DEPTH = 512`,
 /// frames below `8 KiB` total `< 4 MiB < DEFAULT_MAX_STACK_BYTES (6 MiB)`, so small app
@@ -63,16 +81,20 @@ pub(crate) fn emit_depth_globals(
 /// Returns `(saved_depth_reg, stack_bytes_added)`.
 pub(crate) fn emit_entry_guards(
     out: &mut String,
-    target: Target,
-    trap_mode: TrapMode,
+    options: &CodegenOptions,
+    worker: bool,
     need_depth: bool,
     frame_bytes: u64,
     track_stack: bool,
     cold_trap_false: &str,
 ) -> (Option<String>, u64) {
     let mut saved_depth = None;
-    if trap_mode != TrapMode::TrapSite && need_depth {
-        let _ = writeln!(out, "  %__slime_saved_depth = load i32, ptr @__slime_depth, align 4");
+    let (depth_slot, stack_slot) = counter_slots(worker);
+    if options.trap_mode != TrapMode::TrapSite && need_depth {
+        if worker {
+            let _ = writeln!(out, "  {depth_slot} = getelementptr {WORKER_STATE}, ptr %worker_failed, i32 0, i32 1");
+        }
+        let _ = writeln!(out, "  %__slime_saved_depth = load i32, ptr {depth_slot}, align 4");
         let _ = writeln!(
             out,
             "  %__slime_depth_ok = icmp ult i32 %__slime_saved_depth, {}",
@@ -87,18 +109,21 @@ pub(crate) fn emit_entry_guards(
         let _ = writeln!(out, "  unreachable");
         let _ = writeln!(out, "__slime_depth_ok_bb:");
         let _ = writeln!(out, "  %__slime_next_depth = add i32 %__slime_saved_depth, 1");
-        let _ = writeln!(out, "  store i32 %__slime_next_depth, ptr @__slime_depth, align 4");
+        let _ = writeln!(out, "  store i32 %__slime_next_depth, ptr {depth_slot}, align 4");
         saved_depth = Some("%__slime_saved_depth".to_owned());
     }
     let tracked = if track_stack {
-        let _ = writeln!(out, "  %__slime_saved_stack = load i64, ptr @__slime_stack_bytes, align 8");
+        if worker {
+            let _ = writeln!(out, "  {stack_slot} = getelementptr {WORKER_STATE}, ptr %worker_failed, i32 0, i32 2");
+        }
+        let _ = writeln!(out, "  %__slime_saved_stack = load i64, ptr {stack_slot}, align 8");
         let _ = writeln!(
             out,
             "  %__slime_stk_pair = call {{ i64, i1 }} @llvm.uadd.with.overflow.i64(i64 %__slime_saved_stack, i64 {frame_bytes})"
         );
         let _ = writeln!(out, "  %__slime_next_stack = extractvalue {{ i64, i1 }} %__slime_stk_pair, 0");
         let _ = writeln!(out, "  %__slime_stk_ovf = extractvalue {{ i64, i1 }} %__slime_stk_pair, 1");
-        if target == Target::Wasm32 {
+        if options.target == Target::Wasm32 {
             let _ = writeln!(
                 out,
                 "  %__slime_stk_lim = load i64, ptr @__slime_max_stack_bytes, align 8"
@@ -122,7 +147,7 @@ pub(crate) fn emit_entry_guards(
         let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
         let _ = writeln!(out, "  unreachable");
         let _ = writeln!(out, "__slime_stk_ok_bb:");
-        let _ = writeln!(out, "  store i64 %__slime_next_stack, ptr @__slime_stack_bytes, align 8");
+        let _ = writeln!(out, "  store i64 %__slime_next_stack, ptr {stack_slot}, align 8");
         frame_bytes
     } else {
         0
@@ -134,17 +159,19 @@ pub(crate) fn emit_entry_guards(
 pub(crate) fn emit_return_restore(
     out: &mut String,
     trap_mode: TrapMode,
+    worker: bool,
     saved_depth: Option<&str>,
     tracked_stack_bytes: u64,
 ) {
+    let (depth_slot, stack_slot) = counter_slots(worker);
     if tracked_stack_bytes > 0 {
-        let _ = writeln!(out, "  store i64 %__slime_saved_stack, ptr @__slime_stack_bytes, align 8");
+        let _ = writeln!(out, "  store i64 %__slime_saved_stack, ptr {stack_slot}, align 8");
     }
     if let Some(depth) = saved_depth {
         if trap_mode == TrapMode::TrapSite {
             let _ = writeln!(out, "  call void @__slime_frame_restore(i32 {depth})");
         } else {
-            let _ = writeln!(out, "  store i32 {depth}, ptr @__slime_depth, align 4");
+            let _ = writeln!(out, "  store i32 {depth}, ptr {depth_slot}, align 4");
         }
     }
 }

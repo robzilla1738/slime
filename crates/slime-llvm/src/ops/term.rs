@@ -398,6 +398,7 @@ impl<'a> FnEmitter<'a> {
                     crate::limits::emit_return_restore(
                         &mut self.out,
                         self.opts.trap_mode,
+                        self.worker.is_some(),
                         self.saved_depth.as_deref(),
                         self.tracked_stack_bytes,
                     );
