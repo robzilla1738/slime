@@ -390,6 +390,7 @@ void slime_runtime_record_free(const void *ptr) {
     if (!ptr || !atomic_load_explicit(&slime_record_heap_active, memory_order_relaxed)) return;
     uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
     uint64_t p = (uint64_t)(uintptr_t)ptr;
-    if (rec_tls_cancel_free(s_tls_ptr, epoch, p)) return;
-    rec_enqueue(REC_OP_FREE, 0u, 0u, p, 0u, NULL, NULL, 0u, NULL, 0u);
+    int rc = rec_tls_cancel_free(s_tls_ptr, epoch, p);
+    if (rc == 1) return;
+    rec_enqueue(rc == 2 ? REC_OP_NONE : REC_OP_FREE, 0u, 0u, p, 0u, NULL, NULL, 0u, NULL, 0u);
 }

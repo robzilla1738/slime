@@ -299,9 +299,31 @@ static void test_multi_session_reset(void) {
     unlink(p2);
 }
 
+static void test_free_commits_before_return(void) {
+    char path[] = "/tmp/rp_hm_fv_XXXXXX";
+    int fd = mkstemp(path); assert(fd >= 0); close(fd);
+    start_session(path);
+    void *p = malloc(4096u); assert(p);
+    slime_runtime_record_alloc(p, 4096u);
+    /* Two 40 KiB NET_READs overflow t->raw without force_flush, committing HEAP_MARK
+     * while leaving p in TLS live[]. */
+    uint8_t mid[40000]; memset(mid, 'x', sizeof(mid));
+    slime_runtime_record_net_read(1u, mid, sizeof(mid));
+    slime_runtime_record_net_read(1u, mid, sizeof(mid));
+    CHECK(s_tls_ptr && s_tls_ptr->live_n == 1u, "expected p still in TLS live[]");
+    slime_runtime_record_free(p);
+    CHECK(s_tls_ptr && s_tls_ptr->raw_used == 0u, "slime_runtime_record_free must flush FREE_GEN before return");
+    free(p);
+    rec_drain_encoder();
+    check_heap_clean("free commits before return", 0u, 0u);
+    on_exit_flush();
+    unlink(path);
+}
+
 int main(void) {
     test_overlapping_windows_and_peak();
     test_zero_byte_coalesce_overflow_and_oom();
+    test_free_commits_before_return();
     run_slab_swap_case(2u, "slab_swap_max2");
     run_slab_swap_case(256u, "slab_swap_max256");
     test_multi_session_reset();

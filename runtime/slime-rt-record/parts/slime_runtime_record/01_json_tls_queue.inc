@@ -246,7 +246,7 @@ typedef struct rec_slab {
 
 /* Per-thread live-set cancels same-thread alloc+free pairs before libc free()
  * can hand the address to another thread. Missed frees batch in free_q[] and
- * flush REC_OP_FREE strictly before calling libc free() outside s_q_mu. */
+ * flush REC_OP_FREE/REC_OP_FREE_GEN strictly before calling libc free() outside s_q_mu. */
 typedef struct {
     uint64_t epoch, drop_ev, drop_by, local_live, local_peak, transient_allocs;
     size_t raw_used, last_fg_off;
