@@ -16,7 +16,11 @@ impl<'a> LowerCtx<'a> {
                 return None;
             }
         };
-        let attrs = validate_attrs(&item.attrs, false, &mut self.diagnostics);
+        let attrs = if kind == DefKind::Fn {
+            crate::attrs::validate_fn_attrs(&item.attrs, &mut self.diagnostics)
+        } else {
+            validate_attrs(&item.attrs, false, &mut self.diagnostics)
+        };
         if item.vis.is_pub() || attrs.export.is_some() {
             self.diagnostics.push(
                 Diagnostic::error("block items cannot be exported")

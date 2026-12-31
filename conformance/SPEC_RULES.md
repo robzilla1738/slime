@@ -2,9 +2,9 @@
 
 Generated from `conformance/table.toml` and `docs/spec/*.md` by
 `conformance/verify.py --write-docs`. Every spec rule must link to at
-least one conformance row.
+least one conformance row or strictly validated non-Slime evidence entry.
 
-| Rule | Title | Rows |
+| Rule | Title | Rows / Evidence |
 | --- | --- | --- |
 | `00#1` | 1. Six Interlocking Design Pillars | `feature.types_scalars_math`, `feature.ownership_move_copy`, `feature.map_set_deterministic`, `feature.tooling_world` |
 | `00#2` | 2. Differentiation Summary | `feature.types_scalars_math`, `feature.ownership_move_copy`, `feature.gpu_entry_points`, `feature.verify_std_verify`, `feature.sim_std_sim` |
@@ -47,14 +47,14 @@ least one conformance row.
 | `02#4` | 4. Generational `table<T>` & `Id<T>` | `feature.table_generations`, `library.builtin.table.new.static`, `library.builtin.table.with_capacity.static`, `library.builtin.table.len.method`, `library.builtin.table.is_empty.method`, `library.builtin.table.insert.method`, `library.builtin.table.try_insert.method`, `library.builtin.table.get.method`, `library.builtin.table.remove.method`, `library.builtin.table.swap_remove.method`, `library.builtin.table.retain_mut.method`, `library.builtin.table.for_each_pair_mut.method`, `library.builtin.table.into_columns.method` |
 | `02#5` | 5. Opt-In `@linear` Must-Consume Resource Types | `feature.linear_consume`, `feature.refusal_linear_unconsumed` |
 | `02#6` | 6. Deterministic `Map`/`Set`, `@no_alloc` & Trap Codes | `feature.generics_dyn_shared`, `feature.map_set_deterministic`, `feature.no_alloc_pure`, `feature.refusal_no_alloc_heap`, `library.builtin.Map.new.static`, `library.builtin.Map.with_capacity.static`, `library.builtin.Map.len.method`, `library.builtin.Map.is_empty.method`, `library.builtin.Map.clear.method`, `library.builtin.Map.insert.method`, `library.builtin.Map.get.method`, `library.builtin.Map.get_mut.method`, `library.builtin.Map.entry.method`, `library.builtin.Map.contains_key.method`, `library.builtin.Map.remove.method`, `library.builtin.Map.swap_remove.method`, `library.builtin.Map.keys.method`, `library.builtin.Map.values.method`, `library.builtin.MapEntry.or_insert.method`, `library.builtin.MapEntry.or_insert_with.method`, `library.builtin.Set.new.static`, `library.builtin.Set.with_capacity.static`, `library.builtin.Set.len.method`, `library.builtin.Set.is_empty.method`, `library.builtin.Set.clear.method`, `library.builtin.Set.contains.method`, `library.builtin.Set.insert.method`, `library.builtin.Set.remove.method`, `library.builtin.Set.swap_remove.method`, `library.builtin.Set.union.method`, `library.builtin.Set.intersection.method`, `library.builtin.Set.difference.method`, `library.builtin.AtomicU64.new.static`, `library.builtin.AtomicU64.load.method`, `library.builtin.AtomicU64.store.method`, `library.builtin.AtomicU64.fetch_add.method`, `library.builtin.AtomicU64.compare_exchange.method`, `library.builtin.AtomicBool.new.static`, `library.builtin.AtomicBool.load.method`, `library.builtin.AtomicBool.store.method`, `library.builtin.AtomicBool.swap.method`, `library.builtin.Lock.new.static`, `library.builtin.Lock.with.method`, `library.builtin.Shared.new.static`, `library.builtin.Shared.clone.method`, `library.builtin.Shared.get.method`, `library.builtin.Shared.ref_count.method` |
-| `02#7` | 7. Explicit Allocation, Memory Resources, ZST Layouts & Cost Visibility (`L11`) | `feature.no_alloc_pure` |
-| `02#7.1` | 7.1 Freestanding C11 Memory Resource API (`runtime/slime-rt-c/slime_rt.h`) | `feature.tooling_extern_c` |
-| `02#7.2` | 7.2 Zero-Sized Layouts (ZSTs) | `feature.types_compound` |
+| `02#7` | 7. Explicit Allocation, Memory Resources, ZST Layouts & Cost Visibility (`L11`) | `feature.no_alloc_pure`, `feature.zst_layout` |
+| `02#7.1` | 7.1 Freestanding C11 Memory Resource API (`runtime/slime-rt-c/slime_rt.h`) | non-Slime (c_header): `runtime/slime-rt-c/slime_rt.h`, `runtime/slime-rt-c/test_l11_memory.c`, `runtime/slime-rt-c/test_l11_bump_zst.c` — Freestanding C11 memory resource API (SlimeMemResource, arena, pool, pin, growbuf) verified by C test suites. |
+| `02#7.2` | 7.2 Zero-Sized Layouts (ZSTs) | `feature.zst_layout` |
 | `02#7.3` | 7.3 Atomic Two-Phase Container Growth & Freestanding No-Heap Guarantee | `feature.refusal_no_alloc_heap` |
-| `02#7.4` | 7.4 Copying, Aliasing & Shared-Ownership Cost Visibility | `feature.ownership_clone_derive` |
-| `02#8` | 8. Trusted Systems Primitives, Obligations & Workspace Bans (`L13`) | `feature.verify_std_verify` |
-| `02#8.1` | 8.1 Freestanding C11 Primitive Interface (`runtime/slime-rt-c/slime_primitives.h`) | `library.builtin.AtomicU64.compare_exchange.method` |
-| `02#8.2` | 8.2 Workspace Policy, Counts & `slime verify` | `feature.verify_forall` |
+| `02#7.4` | 7.4 Copying, Aliasing & Shared-Ownership Cost Visibility | non-Slime (cli): `crates/slime-db/tests/l11_ownership_costs.rs`, `crates/slime-mir/tests/l11_review_ownership_costs_adversarial.rs` — slime query explain-allocation and slime inspect layout is_zst reporting verified by Rust CLI/DB/MIR suites. |
+| `02#8` | 8. Trusted Systems Primitives, Obligations & Workspace Bans (`L13`) | non-Slime (rust_api): `crates/slime-pkg/tests/l13_workspace_policy.rs`, `crates/slime-pkg/tests/l13_review_policy_adversarial.rs` — Package manifest trusted/allow_trusted boundary enforcement verified by slime-pkg tests. |
+| `02#8.1` | 8.1 Freestanding C11 Primitive Interface (`runtime/slime-rt-c/slime_primitives.h`) | non-Slime (c_header): `runtime/slime-rt-c/slime_primitives.h`, `runtime/slime-rt-c/test_l13_primitives.c`, `runtime/slime-rt-c/tests/l13_review_primitives_adversarial.c` — Freestanding C11 trusted systems primitive interface verified by C11 sanitizer test suites. |
+| `02#8.2` | 8.2 Workspace Policy, Counts & `slime verify` | non-Slime (cli): `crates/slime-mir/tests/l13_verify_trust.rs`, `crates/slime-mir/tests/l13_review_verify_adversarial.rs` — Workspace forbid_trusted/max_trusted policy and slime verify/audit checks verified by Rust test suites. |
 | `02#explicit-cloning-and-comparison` | Explicit cloning and comparison | `feature.ownership_clone_derive` |
 | `02#standardized-runtime-trap-codes` | Standardized Runtime Trap Codes | `feature.numeric_conversions_checked` |
 | `03#1` | 1. Shader Entry Points | `feature.gpu_entry_points`, `library.builtin.Gpu.draw_instanced.cap`, `library.builtin.Gpu.dispatch.cap`, `library.builtin.Gpu.workgroup_barrier.cap`, `library.builtin.Gpu.storage_barrier.cap` |
@@ -63,8 +63,8 @@ least one conformance row.
 | `03#4` | 4. Zero-Copy SoA Column Pruning | `feature.gpu_workgroup_memory`, `feature.gpu_layout_structs` |
 | `03#5` | 5. `std140` & `std430` Layouts | `feature.gpu_layout_structs` |
 | `03#6` | 6. Naga Pipeline, `slime-vm` Oracle & Determinism | `feature.gpu_entry_points`, `feature.gpu_pointwise` |
-| `03#7` | 7. Typed Compute Graph & MIR-to-GPU Lowering (v0.1.0 / G01) | `feature.gpu_pointwise` |
-| `03#8` | 8. Interchangeable Native & Browser Execution (v0.1.0 / G06) | `feature.gpu_entry_points` |
+| `03#7` | 7. Typed Compute Graph & MIR-to-GPU Lowering (v0.1.0 / G01) | non-Slime (rust_api): `crates/slime-lower/tests/g01_compute_graph.rs`, `crates/slime-lower/tests/g01_review_graph_adversarial.rs` — Typed ComputeGraph MIR-to-GPU lowering (G01) verified through Rust slime-lower suites. |
+| `03#8` | 8. Interchangeable Native & Browser Execution (v0.1.0 / G06) | non-Slime (runtime_backend): `crates/slime-lower/tests/g01_std_gpu_parity.rs`, `crates/slime-vm/tests/g06_review_oracle_adversarial.rs` — Native Metal/Vulkan/D3D12, browser WebGPU, and direct NVPTX backend execution matrix (physical vendor hardware remains open per G06). |
 | `03#choosing-a-backend-by-measured-cost` | Choosing a backend by measured cost | `feature.gpu_entry_points` |
 | `03#keeping-simulation-state-on-the-gpu` | Keeping simulation state on the GPU | `feature.gpu_entry_points` |
 | `03#pointwise-cpu-gpu-functions-v0-0-6-preview` | Pointwise CPU/GPU functions (v0.0.6 preview) | `feature.gpu_pointwise` |
@@ -91,17 +91,17 @@ least one conformance row.
 | `05#3` | 3. Universal Engine Cartridges (`--lib --target <T>`) | `feature.tooling_cartridge_columns`, `library.builtin.Http.parse_request.cap`, `library.builtin.Http.parse_response.cap`, `library.builtin.Http.parse_response_eof.cap`, `library.builtin.Http.encode_response.cap`, `library.builtin.HttpReq.status.handle`, `library.builtin.HttpReq.method.handle`, `library.builtin.HttpReq.path.handle`, `library.builtin.HttpReq.header.handle`, `library.builtin.HttpReq.body.handle`, `library.builtin.HttpReq.content_length.handle`, `library.builtin.HttpReq.consumed.handle`, `library.builtin.HttpReq.body_offset.handle`, `library.builtin.HttpReq.keep_alive.handle`, `library.builtin.HttpReq.chunked.handle`, `library.builtin.HttpReq.free.handle`, `library.builtin.Ws.accept_key.cap`, `library.builtin.Ws.server_upgrade.cap`, `library.builtin.Ws.verify_client_upgrade.cap`, `library.builtin.Ws.encode_frame.cap`, `library.builtin.Ws.decode_frame.cap`, `library.builtin.Ws.session_open.cap`, `library.builtin.WsSession.close_frame.handle`, `library.builtin.WsSession.close.handle`, `library.builtin.WsFrame.fin.handle`, `library.builtin.WsFrame.opcode.handle`, `library.builtin.WsFrame.close_code.handle`, `library.builtin.WsFrame.consumed.handle`, `library.builtin.WsFrame.payload.handle`, `library.builtin.WsFrame.free.handle`, `library.builtin.Tls.server_ctx.cap`, `library.builtin.Tls.client_ctx.cap`, `library.builtin.TlsServerCtx.rotate.handle`, `library.builtin.TlsServerCtx.epoch.handle`, `library.builtin.TlsServerCtx.accept.handle`, `library.builtin.TlsServerCtx.free.handle`, `library.builtin.TlsClientCtx.connect.handle`, `library.builtin.TlsClientCtx.free.handle`, `library.builtin.TlsStream.read.handle`, `library.builtin.TlsStream.write.handle`, `library.builtin.TlsStream.set_timeout.handle`, `library.builtin.TlsStream.shutdown.handle`, `library.builtin.TlsStream.close.handle`, `library.builtin.TlsStream.version.handle`, `library.builtin.TlsStream.alpn.handle` |
 | `05#4` | 4. Target-CPU Tuning, SROA & Incremental Hot-Swap | `feature.tooling_budget_export`, `feature.tooling_world` |
 | `05#5` | 5. CLI Surface | `feature.tooling_budget_export`, `feature.tooling_world` |
-| `05#6` | 6. Durable Foreign Boundary ABI v1 (`slime_abi_v1.h`) | `feature.tooling_extern_c` |
+| `05#6` | 6. Durable Foreign Boundary ABI v1 (`slime_abi_v1.h`) | non-Slime (c_header): `runtime/slime-rt-abi/slime_abi_v1.h`, `runtime/slime-rt-abi/tests/test_p04_abi_v1.c`, `runtime/slime-rt-abi/tests/test_p04_abi_v1.cpp` — Durable foreign boundary ABI v1 C11/C++17 header contract verified by C and C++ ABI suites. |
 | `05#ed25519-package-trust-cards-runtime-libraries` | Ed25519 Package Trust Cards & Runtime Libraries | `feature.tooling_cartridge_columns` |
 | `05#foreign-imports-extern-c-slime-bind-links` | Foreign Imports (`extern "c"`), `slime bind` & `links = [...]` | `feature.tooling_extern_c` |
 | `06#1` | 1. Built-in Implementation Modules vs. User Imports | `feature.grammar_modules_aliases` |
 | `06#2` | 2. Deterministic Collections, Complexity & Replay Guarantees | `feature.map_set_deterministic`, `library.builtin.Array.sort_by_key.method`, `library.builtin.Slice.sort_by_key.method`, `library.builtin.Vec.sort_by_key.method` |
-| `06#3` | 3. Portable Tools Subset (Paths, Time, CLI, Terminal, Compression) | `library.builtin.Process.arg.cap` |
+| `06#3` | 3. Portable Tools Subset (Paths, Time, CLI, Terminal, Compression) | `feature.portable_tools_subset` |
 | `06#4` | 4. Host-OS Capability Boundary | `feature.caps_runtime_grants`, `library.builtin.Process.child_kill.cap`, `library.builtin.Process.child_scope_close.cap`, `library.builtin.Process.child_scope_open.cap`, `library.builtin.Process.child_spawn.cap`, `library.builtin.Process.child_wait.cap`, `library.builtin.Process.install_signals.cap`, `library.builtin.Process.mark_stopped.cap`, `library.builtin.Process.poll_signal.cap`, `library.builtin.Process.set_shutdown_phase.cap`, `library.builtin.Process.shutdown_count.cap`, `library.builtin.Process.shutdown_escalated.cap`, `library.builtin.Process.shutdown_phase.cap`, `library.builtin.Process.shutdown_reason.cap`, `library.builtin.Process.signal_count.cap`, `library.builtin.Process.wait_signal.cap` |
-| `07#1` | 1. Stream Contracts | `library.builtin.TlsStream.read.handle` |
-| `07#1.1` | 1.1 Freestanding streams (`std.stream`, `@no_alloc`) | `feature.no_alloc_pure` |
-| `07#1.2` | 1.2 Capability-gated I/O streams (`std.io_stream`) | `library.builtin.Process.stdin_readline.cap` |
-| `07#2` | 2. Bytes, Scalar Values, and Grapheme Clusters (`std.utf8`) | `feature.text_utf8_methods` |
-| `07#3` | 3. Borrowing, Owned Escape, Limits, and Locations | `feature.ownership_view_spans` |
-| `07#4` | 4. Supported Formats and Honest Scope | `library.builtin.Db.canon_json.cap` |
-| `07#5` | 5. Quick Example | `feature.text_utf8_methods` |
+| `07#1` | 1. Stream Contracts | `feature.stream_freestanding` |
+| `07#1.1` | 1.1 Freestanding streams (`std.stream`, `@no_alloc`) | `feature.stream_freestanding` |
+| `07#1.2` | 1.2 Capability-gated I/O streams (`std.io_stream`) | `feature.io_stream_caps` |
+| `07#2` | 2. Bytes, Scalar Values, and Grapheme Clusters (`std.utf8`) | `feature.utf8_segmentation` |
+| `07#3` | 3. Borrowing, Owned Escape, Limits, and Locations | `feature.codec_limits_and_borrowing` |
+| `07#4` | 4. Supported Formats and Honest Scope | `feature.codec_limits_and_borrowing` |
+| `07#5` | 5. Quick Example | `feature.streaming_codecs_example` |

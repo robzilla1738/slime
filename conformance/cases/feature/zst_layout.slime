@@ -1,0 +1,11 @@
+@copy
+struct Empty {}
+
+pub fn main() {
+    let u: () = ()
+    let arr: [Empty; 4] = [Empty {}, Empty {}, Empty {}, Empty {}]
+    let mut v: Vec<Empty> = Vec.new()
+    v.push(arr[0usize])
+    v.push(Empty {})
+    assert u == () && arr.len() == 4usize && v.len() == 2usize
+}

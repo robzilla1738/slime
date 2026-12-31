@@ -1,0 +1,16 @@
+use std.stream.{SliceReader, SliceWriter}
+
+@no_alloc
+fn copy_prefix(src: [u8], mut dst: [u8]) -> usize {
+    let mut r = SliceReader.of(src)
+    let mut w = SliceWriter.of(dst)
+    let Ok(head) = r.read_borrowed(src, 3usize) else { return 0usize }
+    let Ok(n) = w.write_all(mut dst, head) else { return 0usize }
+    n
+}
+
+pub fn main() {
+    let mut buf: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert copy_prefix("hello".as_bytes(), mut buf.as_mut_slice()) == 3usize
+    assert buf[0usize] == 104u8 && buf[1usize] == 101u8 && buf[2usize] == 108u8
+}

@@ -35,7 +35,11 @@ impl<'a> LowerCtx<'a> {
     pub(crate) fn register_top_level(&mut self, module: &Module) {
         for item in &module.items {
             if matches!(item.kind, ItemKind::Test(_)) { continue; }
-            let attrs = validate_attrs(&item.attrs, false, &mut self.diagnostics);
+            let attrs = if matches!(item.kind, ItemKind::Fn(_)) {
+                crate::attrs::validate_fn_attrs(&item.attrs, &mut self.diagnostics)
+            } else {
+                validate_attrs(&item.attrs, false, &mut self.diagnostics)
+            };
             let hash = hash_item(item);
             match &item.kind {
                 ItemKind::Mod(m) => {

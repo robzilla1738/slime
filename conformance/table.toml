@@ -218,7 +218,7 @@ status = "works"
 id = "feature.types_compound"
 kind = "feature"
 name = "Option, Result, arrays, slices, ranges and tuples"
-spec = ["01#3.2", "02#7.2"]
+spec = ["01#3.2"]
 description = "Built-in compound and verification types."
 [rows.cells.vm]
 program = "conformance/cases/feature/types_compound.slime"
@@ -389,7 +389,7 @@ status = "works"
 id = "feature.text_utf8_methods"
 kind = "feature"
 name = "UTF-8 text and String methods"
-spec = ["01#3.5", "07#2", "07#5"]
+spec = ["01#3.5"]
 description = "Search, split, trim, replace, chars/bytes and parse."
 [rows.cells.vm]
 program = "conformance/cases/feature/text_utf8_methods.slime"
@@ -446,7 +446,7 @@ status = "works"
 id = "feature.ownership_clone_derive"
 kind = "feature"
 name = "@derive(Clone, PartialEq)"
-spec = ["02#explicit-cloning-and-comparison", "01#3.2", "02#7.4"]
+spec = ["02#explicit-cloning-and-comparison", "01#3.2"]
 description = "Derived cloning and structural comparison."
 [rows.cells.vm]
 program = "conformance/cases/feature/ownership_clone_derive.slime"
@@ -503,7 +503,7 @@ status = "works"
 id = "feature.ownership_view_spans"
 kind = "feature"
 name = "view struct, spans and Owned</V>"
-spec = ["02#1.2.1", "02#1.2.2", "07#3"]
+spec = ["02#1.2.1", "02#1.2.2"]
 description = "Borrowed aggregates, spans and owned views."
 [rows.cells.vm]
 program = "conformance/cases/feature/ownership_view_spans.slime"
@@ -788,7 +788,7 @@ status = "works"
 id = "feature.no_alloc_pure"
 kind = "feature"
 name = "@no_alloc transitive allocation checks"
-spec = ["02#6", "02#7", "07#1.1"]
+spec = ["02#6", "02#7"]
 description = "Pure allocation-free function compiles."
 [rows.cells.vm]
 program = "conformance/cases/feature/no_alloc_pure.slime"
@@ -807,7 +807,7 @@ status = "works"
 id = "feature.gpu_entry_points"
 kind = "feature"
 name = "@gpu vertex, fragment and compute entry points"
-spec = ["03#1", "03#2", "03#running-a-map-in-the-browser", "03#choosing-a-backend-by-measured-cost", "03#keeping-simulation-state-on-the-gpu", "03#replaying-a-sequence-on-the-gpu", "00#2", "00#3", "03#6", "03#8"]
+spec = ["03#1", "03#2", "03#running-a-map-in-the-browser", "03#choosing-a-backend-by-measured-cost", "03#keeping-simulation-state-on-the-gpu", "03#replaying-a-sequence-on-the-gpu", "00#2", "00#3", "03#6"]
 description = "Shader entry points and attributes compile in the @gpu subset."
 [rows.cells.vm]
 program = "conformance/cases/feature/gpu_entry_points.slime"
@@ -826,7 +826,7 @@ status = "works"
 id = "feature.gpu_pointwise"
 kind = "feature"
 name = "Pointwise @cpu_gpu functions"
-spec = ["03#pointwise-cpu-gpu-functions-v0-0-6-preview", "03#6", "03#7"]
+spec = ["03#pointwise-cpu-gpu-functions-v0-0-6-preview", "03#6"]
 description = "CPU call and shader generation for @cpu_gpu."
 [rows.cells.vm]
 program = "conformance/cases/feature/gpu_pointwise.slime"
@@ -940,7 +940,7 @@ status = "refused:TRAP_14"
 id = "feature.verify_forall"
 kind = "feature"
 name = "Seeded forall property tests"
-spec = ["04#2", "04#2.1", "02#8.2"]
+spec = ["04#2", "04#2.1"]
 description = "forall tests type-check and run in the test runner."
 [rows.cells.vm]
 program = "conformance/cases/feature/verify_forall.slime"
@@ -959,7 +959,7 @@ status = "works"
 id = "feature.verify_std_verify"
 kind = "feature"
 name = "Bounded model checker std.verify"
-spec = ["04#2.2", "04#2", "00#2", "02#8"]
+spec = ["04#2.2", "04#2", "00#2"]
 description = "std.verify explore runs over packed states."
 [rows.cells.vm]
 program = "conformance/cases/feature/verify_std_verify.slime"
@@ -1092,7 +1092,7 @@ status = "works"
 id = "feature.tooling_extern_c"
 kind = "feature"
 name = "Foreign imports extern \"c\""
-spec = ["05#foreign-imports-extern-c-slime-bind-links", "02#7.1", "05#6"]
+spec = ["05#foreign-imports-extern-c-slime-bind-links"]
 description = "Foreign C declaration parses in a module."
 [rows.cells.vm]
 program = "conformance/cases/feature/tooling_extern_c.slime"
@@ -1334,6 +1334,139 @@ status = "refused:E0319"
 [rows.cells.wasm]
 program = "conformance/cases/feature/refusal_literal_width.slime"
 status = "refused:E0319"
+
+[[rows]]
+id = "feature.zst_layout"
+kind = "feature"
+name = "Zero-sized types ((), empty struct, [ZST; N], Vec<ZST>)"
+spec = ["02#7", "02#7.2"]
+description = "Empty structs, unit, fixed arrays of ZSTs, and Vec<ZST> compile and preserve length across all backends."
+[rows.cells.vm]
+program = "conformance/cases/feature/zst_layout.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/zst_layout.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/zst_layout.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/zst_layout.slime"
+status = "works"
+
+[[rows]]
+id = "feature.portable_tools_subset"
+kind = "feature"
+name = "Portable zero-capability tools subset (std.path, std.compress)"
+spec = ["06#3"]
+description = "Pure std.path normalization and std.compress CRC-32 execute identically with zero host capabilities."
+[rows.cells.vm]
+program = "conformance/cases/feature/portable_tools_subset.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/portable_tools_subset.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/portable_tools_subset.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/portable_tools_subset.slime"
+status = "works"
+
+[[rows]]
+id = "feature.stream_freestanding"
+kind = "feature"
+name = "Freestanding @no_alloc byte streams (std.stream)"
+spec = ["07#1", "07#1.1"]
+description = "SliceReader and SliceWriter operate under @no_alloc with zero-copy borrowed reads."
+[rows.cells.vm]
+program = "conformance/cases/feature/stream_freestanding.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/stream_freestanding.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/stream_freestanding.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/stream_freestanding.slime"
+status = "works"
+
+[[rows]]
+id = "feature.io_stream_caps"
+kind = "feature"
+name = "Capability-gated I/O streams (std.io_stream)"
+spec = ["07#1.2"]
+description = "FileWriter and FileReader perform capability-gated Fs streaming I/O (TRAP_14 on standalone Wasm)."
+[rows.cells.vm]
+program = "conformance/cases/feature/io_stream_caps.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/io_stream_caps.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/io_stream_caps.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/io_stream_caps.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "feature.utf8_segmentation"
+kind = "feature"
+name = "Bytes, Unicode scalar values, and grapheme clusters (std.utf8)"
+spec = ["07#2"]
+description = "text_metrics_slice distinguishes UTF-8 byte length, scalar count, and extended grapheme clusters."
+[rows.cells.vm]
+program = "conformance/cases/feature/utf8_segmentation.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/utf8_segmentation.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/utf8_segmentation.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/utf8_segmentation.slime"
+status = "works"
+
+[[rows]]
+id = "feature.codec_limits_and_borrowing"
+kind = "feature"
+name = "Zero-copy borrowing and bounded codec validation (std.stream, std.json)"
+spec = ["07#3", "07#4"]
+description = "SliceReader.read_borrowed borrows without copying and fast_validate_json rejects excessive depth and malformed syntax."
+[rows.cells.vm]
+program = "conformance/cases/feature/codec_limits_and_borrowing.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/codec_limits_and_borrowing.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/codec_limits_and_borrowing.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/codec_limits_and_borrowing.slime"
+status = "works"
+
+[[rows]]
+id = "feature.streaming_codecs_example"
+kind = "feature"
+name = "Streaming and codecs quick example (std.utf8, std.stream, std.json)"
+spec = ["07#5"]
+description = "Executes the combined UTF-8 metrics, SliceReader borrow, and JSON validator example from spec 07 section 5."
+[rows.cells.vm]
+program = "conformance/cases/feature/streaming_codecs_example.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/streaming_codecs_example.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/streaming_codecs_example.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/streaming_codecs_example.slime"
+status = "works"
 
 [[rows]]
 id = "library.op.1"
@@ -18750,7 +18883,7 @@ kind = "library"
 name = "AtomicU64.compare_exchange(self, expected: u64, desired: u64) -> u64"
 contract_key = "builtin.AtomicU64.compare_exchange.method"
 contract_ref = "contracts/v007_ops.toml#builtins.AtomicU64.compare_exchange.method"
-spec = ["02#6", "01#3.4", "02#8.1"]
+spec = ["02#6", "01#3.4"]
 description = "Atomically replaces expected with desired; returns observed value."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__AtomicU64.compare_exchange.method.slime"
@@ -19254,7 +19387,7 @@ kind = "library"
 name = "Db.canon_json(json: str) -> Result<String, DbError>"
 contract_key = "builtin.Db.canon_json.cap"
 contract_ref = "contracts/v007_ops.toml#builtins.Db.canon_json.cap"
-spec = ["04#1", "07#4"]
+spec = ["04#1"]
 description = "Canonicalizes a JSON string for deterministic storage."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Db.canon_json.cap.slime"
@@ -19359,7 +19492,7 @@ kind = "library"
 name = "Process.arg(index: u32) -> String"
 contract_key = "builtin.Process.arg.cap"
 contract_ref = "contracts/v007_ops.toml#builtins.Process.arg.cap"
-spec = ["04#runtime-grants", "06#3"]
+spec = ["04#runtime-grants"]
 description = "Returns the CLI argument at index."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Process.arg.cap.slime"
@@ -19464,7 +19597,7 @@ kind = "library"
 name = "Process.stdin_readline() -> Option<String>"
 contract_key = "builtin.Process.stdin_readline.cap"
 contract_ref = "contracts/v007_ops.toml#builtins.Process.stdin_readline.cap"
-spec = ["04#runtime-grants", "07#1.2"]
+spec = ["04#runtime-grants"]
 description = "Reads one line from stdin or None on EOF."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Process.stdin_readline.cap.slime"
@@ -20283,7 +20416,7 @@ kind = "library"
 name = "TlsStream.read(mut self, mut buf: [u8]) -> Result<usize, i32>"
 contract_key = "builtin.TlsStream.read.handle"
 contract_ref = "contracts/v007_ops.toml#builtins.TlsStream.read.handle"
-spec = ["05#3", "07#1"]
+spec = ["05#3"]
 description = "Reads decrypted bytes from a TLS stream."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__TlsStream.read.handle.slime"
@@ -22439,6 +22572,55 @@ status = "refused:TRAP_14"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Window.width.cap.slime"
 status = "refused:TRAP_14"
+
+# Non-Slime spec rules (C headers, CLI tools, Rust APIs, runtime backends).
+[[spec_evidence]]
+rule = "02#7.1"
+kind = "c_header"
+evidence = ["runtime/slime-rt-c/slime_rt.h", "runtime/slime-rt-c/test_l11_memory.c", "runtime/slime-rt-c/test_l11_bump_zst.c"]
+reason = "Freestanding C11 memory resource API (SlimeMemResource, arena, pool, pin, growbuf) verified by C test suites."
+
+[[spec_evidence]]
+rule = "02#7.4"
+kind = "cli"
+evidence = ["crates/slime-db/tests/l11_ownership_costs.rs", "crates/slime-mir/tests/l11_review_ownership_costs_adversarial.rs"]
+reason = "slime query explain-allocation and slime inspect layout is_zst reporting verified by Rust CLI/DB/MIR suites."
+
+[[spec_evidence]]
+rule = "02#8"
+kind = "rust_api"
+evidence = ["crates/slime-pkg/tests/l13_workspace_policy.rs", "crates/slime-pkg/tests/l13_review_policy_adversarial.rs"]
+reason = "Package manifest trusted/allow_trusted boundary enforcement verified by slime-pkg tests."
+
+[[spec_evidence]]
+rule = "02#8.1"
+kind = "c_header"
+evidence = ["runtime/slime-rt-c/slime_primitives.h", "runtime/slime-rt-c/test_l13_primitives.c", "runtime/slime-rt-c/tests/l13_review_primitives_adversarial.c"]
+reason = "Freestanding C11 trusted systems primitive interface verified by C11 sanitizer test suites."
+
+[[spec_evidence]]
+rule = "02#8.2"
+kind = "cli"
+evidence = ["crates/slime-mir/tests/l13_verify_trust.rs", "crates/slime-mir/tests/l13_review_verify_adversarial.rs"]
+reason = "Workspace forbid_trusted/max_trusted policy and slime verify/audit checks verified by Rust test suites."
+
+[[spec_evidence]]
+rule = "03#7"
+kind = "rust_api"
+evidence = ["crates/slime-lower/tests/g01_compute_graph.rs", "crates/slime-lower/tests/g01_review_graph_adversarial.rs"]
+reason = "Typed ComputeGraph MIR-to-GPU lowering (G01) verified through Rust slime-lower suites."
+
+[[spec_evidence]]
+rule = "03#8"
+kind = "runtime_backend"
+evidence = ["crates/slime-lower/tests/g01_std_gpu_parity.rs", "crates/slime-vm/tests/g06_review_oracle_adversarial.rs"]
+reason = "Native Metal/Vulkan/D3D12, browser WebGPU, and direct NVPTX backend execution matrix (physical vendor hardware remains open per G06)."
+
+[[spec_evidence]]
+rule = "05#6"
+kind = "c_header"
+evidence = ["runtime/slime-rt-abi/slime_abi_v1.h", "runtime/slime-rt-abi/tests/test_p04_abi_v1.c", "runtime/slime-rt-abi/tests/test_p04_abi_v1.cpp"]
+reason = "Durable foreign boundary ABI v1 C11/C++17 header contract verified by C and C++ ABI suites."
 
 # Cells where check passes but build or execution fails, with an owner.
 [[gaps]]

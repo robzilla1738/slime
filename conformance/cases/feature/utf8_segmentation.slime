@@ -1,0 +1,9 @@
+use std.utf8.{text_metrics_slice}
+
+pub fn main() {
+    let text = "e\u{0301}🇺🇸".as_bytes()
+    let Ok(m) = text_metrics_slice(text, 0usize, text.len()) else { assert false; return }
+    assert m.byte_len == 11usize
+    assert m.scalar_len == 4usize
+    assert m.grapheme_len == 2usize
+}

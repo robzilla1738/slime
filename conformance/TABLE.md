@@ -5,8 +5,8 @@ Do not edit by hand. Each cell names a runnable program under
 `conformance/cases/` and is either `works` or `refused:<error code>`
 (`E<code>` compiler diagnostic or `TRAP_<n>` standardized runtime trap code).
 
-- Rows: 1075 (70 features, 1005 library operations)
-- Cells: 4300 (3917 works, 383 refused)
+- Rows: 1082 (77 features, 1005 library operations)
+- Cells: 4328 (3944 works, 384 refused)
 - Backends: vm, jit, native, wasm
 - Spec rules linked: 99
 - Recorded gaps: 5
@@ -162,7 +162,7 @@ Spec: `01#3.1`.
 
 Built-in compound and verification types.
 
-Spec: `01#3.2`, `02#7.2`.
+Spec: `01#3.2`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -279,7 +279,7 @@ Spec: `01#3.5`.
 
 Search, split, trim, replace, chars/bytes and parse.
 
-Spec: `01#3.5`, `07#2`, `07#5`.
+Spec: `01#3.5`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -318,7 +318,7 @@ Spec: `02#1`, `02#1.1`, `00#1`, `00#2`, `00#5`.
 
 Derived cloning and structural comparison.
 
-Spec: `02#explicit-cloning-and-comparison`, `01#3.2`, `02#7.4`.
+Spec: `02#explicit-cloning-and-comparison`, `01#3.2`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -357,7 +357,7 @@ Spec: `02#1.2.1`, `02#1.2.4`, `00#3`.
 
 Borrowed aggregates, spans and owned views.
 
-Spec: `02#1.2.1`, `02#1.2.2`, `07#3`.
+Spec: `02#1.2.1`, `02#1.2.2`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -552,7 +552,7 @@ Spec: `02#6`, `00#1`, `04#5`, `06#2`.
 
 Pure allocation-free function compiles.
 
-Spec: `02#6`, `02#7`, `07#1.1`.
+Spec: `02#6`, `02#7`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -565,7 +565,7 @@ Spec: `02#6`, `02#7`, `07#1.1`.
 
 Shader entry points and attributes compile in the @gpu subset.
 
-Spec: `03#1`, `03#2`, `03#running-a-map-in-the-browser`, `03#choosing-a-backend-by-measured-cost`, `03#keeping-simulation-state-on-the-gpu`, `03#replaying-a-sequence-on-the-gpu`, `00#2`, `00#3`, `03#6`, `03#8`.
+Spec: `03#1`, `03#2`, `03#running-a-map-in-the-browser`, `03#choosing-a-backend-by-measured-cost`, `03#keeping-simulation-state-on-the-gpu`, `03#replaying-a-sequence-on-the-gpu`, `00#2`, `00#3`, `03#6`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -578,7 +578,7 @@ Spec: `03#1`, `03#2`, `03#running-a-map-in-the-browser`, `03#choosing-a-backend-
 
 CPU call and shader generation for @cpu_gpu.
 
-Spec: `03#pointwise-cpu-gpu-functions-v0-0-6-preview`, `03#6`, `03#7`.
+Spec: `03#pointwise-cpu-gpu-functions-v0-0-6-preview`, `03#6`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -656,7 +656,7 @@ Spec: `04#rooted-files-in-0-0-8`.
 
 forall tests type-check and run in the test runner.
 
-Spec: `04#2`, `04#2.1`, `02#8.2`.
+Spec: `04#2`, `04#2.1`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -669,7 +669,7 @@ Spec: `04#2`, `04#2.1`, `02#8.2`.
 
 std.verify explore runs over packed states.
 
-Spec: `04#2.2`, `04#2`, `00#2`, `02#8`.
+Spec: `04#2.2`, `04#2`, `00#2`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -760,7 +760,7 @@ Spec: `05#3`, `05#ed25519-package-trust-cards-runtime-libraries`.
 
 Foreign C declaration parses in a module.
 
-Spec: `05#foreign-imports-extern-c-slime-bind-links`, `02#7.1`, `05#6`.
+Spec: `05#foreign-imports-extern-c-slime-bind-links`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
@@ -924,6 +924,97 @@ Spec: `01#3.3`.
 | jit | `refused:E0319` | `conformance/cases/feature/refusal_literal_width.slime` |
 | native | `refused:E0319` | `conformance/cases/feature/refusal_literal_width.slime` |
 | wasm | `refused:E0319` | `conformance/cases/feature/refusal_literal_width.slime` |
+
+### `feature.zst_layout` — Zero-sized types ((), empty struct, [ZST; N], Vec<ZST>)
+
+Empty structs, unit, fixed arrays of ZSTs, and Vec<ZST> compile and preserve length across all backends.
+
+Spec: `02#7`, `02#7.2`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/feature/zst_layout.slime` |
+| jit | `works` | `conformance/cases/feature/zst_layout.slime` |
+| native | `works` | `conformance/cases/feature/zst_layout.slime` |
+| wasm | `works` | `conformance/cases/feature/zst_layout.slime` |
+
+### `feature.portable_tools_subset` — Portable zero-capability tools subset (std.path, std.compress)
+
+Pure std.path normalization and std.compress CRC-32 execute identically with zero host capabilities.
+
+Spec: `06#3`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/feature/portable_tools_subset.slime` |
+| jit | `works` | `conformance/cases/feature/portable_tools_subset.slime` |
+| native | `works` | `conformance/cases/feature/portable_tools_subset.slime` |
+| wasm | `works` | `conformance/cases/feature/portable_tools_subset.slime` |
+
+### `feature.stream_freestanding` — Freestanding @no_alloc byte streams (std.stream)
+
+SliceReader and SliceWriter operate under @no_alloc with zero-copy borrowed reads.
+
+Spec: `07#1`, `07#1.1`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/feature/stream_freestanding.slime` |
+| jit | `works` | `conformance/cases/feature/stream_freestanding.slime` |
+| native | `works` | `conformance/cases/feature/stream_freestanding.slime` |
+| wasm | `works` | `conformance/cases/feature/stream_freestanding.slime` |
+
+### `feature.io_stream_caps` — Capability-gated I/O streams (std.io_stream)
+
+FileWriter and FileReader perform capability-gated Fs streaming I/O (TRAP_14 on standalone Wasm).
+
+Spec: `07#1.2`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/feature/io_stream_caps.slime` |
+| jit | `works` | `conformance/cases/feature/io_stream_caps.slime` |
+| native | `works` | `conformance/cases/feature/io_stream_caps.slime` |
+| wasm | `refused:TRAP_14` | `conformance/cases/feature/io_stream_caps.slime` |
+
+### `feature.utf8_segmentation` — Bytes, Unicode scalar values, and grapheme clusters (std.utf8)
+
+text_metrics_slice distinguishes UTF-8 byte length, scalar count, and extended grapheme clusters.
+
+Spec: `07#2`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/feature/utf8_segmentation.slime` |
+| jit | `works` | `conformance/cases/feature/utf8_segmentation.slime` |
+| native | `works` | `conformance/cases/feature/utf8_segmentation.slime` |
+| wasm | `works` | `conformance/cases/feature/utf8_segmentation.slime` |
+
+### `feature.codec_limits_and_borrowing` — Zero-copy borrowing and bounded codec validation (std.stream, std.json)
+
+SliceReader.read_borrowed borrows without copying and fast_validate_json rejects excessive depth and malformed syntax.
+
+Spec: `07#3`, `07#4`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/feature/codec_limits_and_borrowing.slime` |
+| jit | `works` | `conformance/cases/feature/codec_limits_and_borrowing.slime` |
+| native | `works` | `conformance/cases/feature/codec_limits_and_borrowing.slime` |
+| wasm | `works` | `conformance/cases/feature/codec_limits_and_borrowing.slime` |
+
+### `feature.streaming_codecs_example` — Streaming and codecs quick example (std.utf8, std.stream, std.json)
+
+Executes the combined UTF-8 metrics, SliceReader borrow, and JSON validator example from spec 07 section 5.
+
+Spec: `07#5`.
+
+| Backend | Status | Program |
+| --- | --- | --- |
+| vm | `works` | `conformance/cases/feature/streaming_codecs_example.slime` |
+| jit | `works` | `conformance/cases/feature/streaming_codecs_example.slime` |
+| native | `works` | `conformance/cases/feature/streaming_codecs_example.slime` |
+| wasm | `works` | `conformance/cases/feature/streaming_codecs_example.slime` |
 
 ## Library operations
 
@@ -12539,7 +12630,7 @@ Contract: `contracts/v007_ops.toml#builtins.AtomicU64.fetch_add.method`.
 
 Atomically replaces expected with desired; returns observed value.
 
-Spec: `02#6`, `01#3.4`, `02#8.1`.
+Spec: `02#6`, `01#3.4`.
 Contract: `contracts/v007_ops.toml#builtins.AtomicU64.compare_exchange.method`.
 
 | Backend | Status | Program |
@@ -12875,7 +12966,7 @@ Contract: `contracts/v007_ops.toml#builtins.Net.wait.cap`.
 
 Canonicalizes a JSON string for deterministic storage.
 
-Spec: `04#1`, `07#4`.
+Spec: `04#1`.
 Contract: `contracts/v007_ops.toml#builtins.Db.canon_json.cap`.
 
 | Backend | Status | Program |
@@ -12945,7 +13036,7 @@ Contract: `contracts/v007_ops.toml#builtins.Process.arg_count.cap`.
 
 Returns the CLI argument at index.
 
-Spec: `04#runtime-grants`, `06#3`.
+Spec: `04#runtime-grants`.
 Contract: `contracts/v007_ops.toml#builtins.Process.arg.cap`.
 
 | Backend | Status | Program |
@@ -13015,7 +13106,7 @@ Contract: `contracts/v007_ops.toml#builtins.Process.shutdown_requested.cap`.
 
 Reads one line from stdin or None on EOF.
 
-Spec: `04#runtime-grants`, `07#1.2`.
+Spec: `04#runtime-grants`.
 Contract: `contracts/v007_ops.toml#builtins.Process.stdin_readline.cap`.
 
 | Backend | Status | Program |
@@ -13561,7 +13652,7 @@ Contract: `contracts/v007_ops.toml#builtins.TlsClientCtx.free.handle`.
 
 Reads decrypted bytes from a TLS stream.
 
-Spec: `05#3`, `07#1`.
+Spec: `05#3`.
 Contract: `contracts/v007_ops.toml#builtins.TlsStream.read.handle`.
 
 | Backend | Status | Program |
