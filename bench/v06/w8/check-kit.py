@@ -18,10 +18,15 @@ def inspect(archive):
     assert 0 < size < 10_000_000, size
     checksum = digest(archive.read_bytes())
     assert Path(str(archive) + ".sha256").read_text() == f"{checksum}  {archive.name}\n"
-    prefix = archive.name.removesuffix(".tar.gz")
+    if archive.name.endswith(".tar.xz"):
+        prefix, mode = archive.name.removesuffix(".tar.xz"), "r:xz"
+    elif archive.name.endswith(".tar.gz"):
+        prefix, mode = archive.name.removesuffix(".tar.gz"), "r:gz"
+    else:
+        raise ValueError(f"expected a .tar.xz or .tar.gz SDK: {archive.name}")
     hashes = {}
     metadata = {}
-    with tarfile.open(archive, "r:gz") as bundle:
+    with tarfile.open(archive, mode) as bundle:
         for entry in bundle:
             if entry.isdir():
                 continue
@@ -60,6 +65,6 @@ def inspect(archive):
 
 if __name__ == "__main__":
     if not __debug__ or len(sys.argv) < 2:
-        sys.exit("usage: python3 -B check-kit.py ARCHIVE.tar.gz ...")
+        sys.exit("usage: python3 -B check-kit.py ARCHIVE.tar.{xz,gz} ...")
     for arg in sys.argv[1:]:
         print(json.dumps(inspect(Path(arg))))

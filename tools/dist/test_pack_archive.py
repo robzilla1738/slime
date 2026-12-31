@@ -1,6 +1,7 @@
 """The archive must contain exactly the files covered by its manifest."""
 import hashlib
 import json
+import lzma
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,45 @@ from compiler_path import compiler_path
 
 
 class Pack(unittest.TestCase):
+    def test_sdk_checker_keeps_legacy_gzip_and_checks_the_declared_codec(self):
+        repo = Path(__file__).resolve().parents[2]
+        checker = repo / "bench/v06/w8/check-kit.py"
+        revision = "a" * 40
+        with tempfile.TemporaryDirectory() as work:
+            home = Path(work)
+            root = home / f"slime-test-{revision[:12]}-macos-arm64"
+            (root / "bin").mkdir(parents=True)
+            (root / "bin/slime").write_bytes(b"test compiler")
+            (root / "revision").write_text(revision + "\n")
+            clap = repo / "runtime/slime-rt-clap"
+            for source in [
+                *(clap / "include").rglob("*.h"), clap / "slime_clap_shim.c",
+                clap / "slime_clap_hotswap.h", clap / "LICENSE.clap",
+                repo / "skills/slime/SKILL.md", repo / "runtime/slime-rt-web/slime_compute.d.mts",
+                repo / "examples/dsp_cartridge/src/main.slime",
+            ]:
+                staged = root / "share/slime" / source.relative_to(repo)
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                staged.write_bytes(source.read_bytes())
+            legacy = home / f"{root.name}.tar.gz"
+            current = home / f"{root.name}.tar.xz"
+            subprocess.run([sys.executable, Path(__file__).with_name("pack_archive.py"),
+                            "sdk", root, "42", legacy], check=True)
+            payload = lzma.compress(legacy.with_suffix("").read_bytes())
+            current.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            Path(f"{current}.sha256").write_text(f"{digest}  {current.name}\n")
+            results = subprocess.check_output([sys.executable, checker, legacy, current], text=True)
+            old, new = map(json.loads, results.splitlines())
+            self.assertEqual(old["manifest"], new["manifest"])
+            self.assertEqual(new["sha256"], digest)
+
+            # A matching sidecar must not excuse a misleading filename.
+            legacy.write_bytes(payload)
+            Path(f"{legacy}.sha256").write_text(f"{digest}  {legacy.name}\n")
+            result = subprocess.run([sys.executable, checker, legacy], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+
     def test_current_compiler_only(self):
         manifest = Path(__file__).resolve().parents[2] / "crates/slime-cli/Cargo.toml"
         with tempfile.TemporaryDirectory() as work:

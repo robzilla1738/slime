@@ -11,14 +11,17 @@ for run in 1 2 3; do
 done
 
 bash tools/dist/package-kit.sh | tee target/offline-kit.log
-python3 -B bench/v06/w8/check-kit.py "$(tail -1 target/offline-kit.log)"
+sdk=$(tail -1 target/offline-kit.log)
+python3 -B bench/v06/w8/check-kit.py "$sdk"
 SLIME_DIST_OUT=dist/toolchain bash tools/dist/package_toolchain.sh --verify-compute
 
 checksum=(sha256sum)
 if ! command -v sha256sum >/dev/null; then checksum=(shasum -a 256); fi
-for kit in dist/slime-*.tar.gz dist/toolchain/slime-*.tar.gz; do
-  for folder in "$(dirname "$kit")" "$(dirname "$kit")/symbols"; do
-    (cd "$folder" && "${checksum[@]}" -c "$(basename "$kit").sha256")
-  done
+for kit in "$sdk" dist/toolchain/slime-*.tar.gz; do
+  folder=$(dirname "$kit")
+  name=$(basename "$kit")
+  (cd "$folder" && "${checksum[@]}" -c "$name.sha256")
+  # Symbol companions stay gzip for both distribution formats.
+  (cd "$folder/symbols" && "${checksum[@]}" -c "${name%.tar.*}.tar.gz.sha256")
   bash tools/dist/check-examples.sh "$kit"
 done
