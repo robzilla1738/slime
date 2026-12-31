@@ -50,13 +50,34 @@ const SLOTS: u8 = 64;
 
 static BUILD: std::sync::OnceLock<blake3::Hash> = std::sync::OnceLock::new();
 
+#[cfg(any(unix, windows))]
+mod image;
+
+fn hash_executable() -> io::Result<blake3::Hash> {
+    let mut file = File::open(std::env::current_exe()?)?;
+    #[cfg(any(unix, windows))]
+    {
+        let size = file.metadata()?.len();
+        if size >= 16 * 1024 * 1024 && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
+            if let Ok(digest) = image::parallel_prefix(&file, size) {
+                if file.metadata()?.len() == size {
+                    return Ok(digest);
+                }
+            }
+            // Retry the whole file on a worker failure or a concurrent
+            // resize. Windows positioned reads can change the cursor.
+            file.rewind()?;
+        }
+    }
+    Ok(blake3::Hasher::new().update_reader(file)?.finalize())
+}
+
 fn compiler_digest() -> io::Result<blake3::Hash> {
     if let Some(build) = BUILD.get() {
         return Ok(*build);
     }
-    let mut compiler = blake3::Hasher::new();
-    compiler.update_reader(File::open(std::env::current_exe()?)?)?;
-    Ok(*BUILD.get_or_init(|| compiler.finalize()))
+    let digest = hash_executable()?;
+    Ok(*BUILD.get_or_init(|| digest))
 }
 
 /// Hash the complete executable while compiling the test program. Keep
