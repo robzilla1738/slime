@@ -653,6 +653,16 @@
   }
  },
  "active": {
+  "K01": {
+   "agent": "helium-k01",
+   "branch": "v0.1.0/work/K01-drivers-and-boards",
+   "commit": "aae0d16f78fb73a81979fa695de994cba6ad1d91",
+   "evidence": "docs/v0.1.0/evidence/orders/K01/README.md",
+   "returned": "Review of aae0d16f78fb73a81979fa695de994cba6ad1d91 (PR #498): all author checks reproduced cleanly (svd_suite 3/3, hal_core 3/3, hal_mmio/hal_drivers 0 errors, hal_sim 3/3, 4 board reg self-tests, qemu_proof.py bit-exact ELF SHA-256 47da4459/d9d2714e, swarm.py verify clean), but blind adversarial test (crates/slime-bind-registers/tests/k01_review_aspen_adversarial.rs, 5/9 passed, 4/9 failed) caught 4 concrete bugs in crates/slime-bind-registers/: (1) svd.rs:249 val_raw.contains('x')||'X' silently drops all hexadecimal <enumeratedValue> literals (0x2 dropped; out-of-range 0xff bypasses SVD018); (2) model.rs:385-393 Register::rmw_clear_mask() omits self.fields.is_empty(), returning 0 for fieldless oneToClear/side-effect registers so generated Slime & C11 modify_* write back 1 bits and accidentally clear pending flags; (3) svd.rs:150,200,222 unguarded end-start+1 / msb-lsb+1 overflow panics in debug builds on dimIndex 0-4294967295, lsb=0/msb=4294967295, and bitRange [4294967295:0]; (4) emit_slime.rs:339 & emit_c.rs:35 emit unvalidated device.version directly into comments, allowing newline Slime code injection and C11 comment breakout (*/ ... /*).",
+   "since": "2026-12-31T19:57:19Z",
+   "submitted": "2026-12-31T20:11:33Z",
+   "until": "2027-01-01T08:17:32Z"
+  },
   "Q02": {
    "agent": "helium-q07",
    "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
@@ -1176,14 +1186,6 @@
     "crates/slime-vm/src/compute_placement.rs",
     "docs/v0.1.0/evidence/orders/G08"
    ]
-  },
-  "K01": {
-   "agent": "helium-k01",
-   "branch": "v0.1.0/work/K01-drivers-and-boards",
-   "commit": "aae0d16f78fb73a81979fa695de994cba6ad1d91",
-   "evidence": "docs/v0.1.0/evidence/orders/K01/README.md",
-   "since": "2026-12-31T19:57:19Z",
-   "submitted": "2026-12-31T20:11:33Z"
   },
   "K02": {
    "agent": "helium-k02",
