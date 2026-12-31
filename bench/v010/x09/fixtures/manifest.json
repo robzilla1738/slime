@@ -1,0 +1,80 @@
+{
+  "schema": "slime.x09.fixture.v1",
+  "license": "CC0-1.0 (synthetic open deterministic fixture)",
+  "image_inference": {
+    "file": "image_batch32_rgb_32x32.bin",
+    "sha256": "fb593a455ac3a0cbb2982193c6cdeac7a692310e3afafe1b4bcb0c6b0709162f",
+    "bytes": 98304,
+    "layout": "NHWC_U8",
+    "batch": 32,
+    "height": 32,
+    "width": 32,
+    "channels": 3,
+    "labels": [
+      0,
+      1,
+      2,
+      3,
+      0,
+      1,
+      2,
+      3,
+      0,
+      1,
+      2,
+      3,
+      0,
+      1,
+      2,
+      3,
+      0,
+      1,
+      2,
+      3,
+      0,
+      1,
+      2,
+      3,
+      0,
+      1,
+      2,
+      3,
+      0,
+      1,
+      2,
+      3
+    ],
+    "classes": [
+      "horizontal_stripes",
+      "vertical_stripes",
+      "radial_ring",
+      "checkerboard"
+    ],
+    "norm_mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "norm_std": [
+      0.229,
+      0.224,
+      0.225
+    ],
+    "weights_file": "cnn_weights_f32.bin",
+    "weights_sha256": "ed781e2c469f10b1a2c87d0c288878ae32d00eccc5d71105673c65e87a8be9b4",
+    "weights_bytes": 5840,
+    "weights_count_f32": 1460,
+    "topology": "Conv2d(3->8,3x3,p=1)->ReLU->MaxPool(2)->Conv2d(8->16,3x3,p=1)->ReLU->GlobalAvgPool->Linear(16->4)->Softmax"
+  },
+  "scientific_stencil": {
+    "kind": "2d_9pt_isotropic_heat_dirichlet",
+    "height": 256,
+    "width": 256,
+    "r": 0.08,
+    "steps": 16,
+    "stride_pad_cols": 32,
+    "stride_col_step": 2,
+    "sentinel_pad_value": -777.0,
+    "analytical_formula": "u[b,y,x] = amp_b * lambda_{m,n}^steps * sin(m*pi*(y+1)/(H+1)) * sin(n*pi*(x+1)/(W+1))"
+  }
+}

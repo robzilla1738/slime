@@ -1,0 +1,328 @@
+//! Error distributions against higher-precision references, intermediate mismatch
+//! slicing, exact IEEE-754 little-endian export, and memory reclamation ledger.
+
+use tensor.error.{TensorError, tensor_err, PrecisionPolicy}
+use super.fixture.{sha256_bytes}
+use super.layout_conv.{is_finite_f32, is_finite_f64}
+
+@copy
+pub struct ErrorDistribution {
+    pub count: usize,
+    pub non_finite_count: usize,
+    pub max_abs: f64,
+    pub mean_abs: f64,
+    pub rmse: f64,
+    pub p50_abs: f64,
+    pub p95_abs: f64,
+    pub p99_abs: f64,
+    pub max_rel: f64,
+    pub l2_rel: f64,
+    pub max_ulp_f32: u32,
+    pub within_policy: bool,
+}
+
+@copy
+pub struct MismatchRecord {
+    pub stage_index: u32,
+    pub lane_index: usize,
+    pub tile_index: usize,
+    pub lane_in_tile: usize,
+    pub expected_bits: u32,
+    pub observed_bits: u32,
+    pub ulp_distance: u32,
+    pub abs_err: f64,
+}
+
+@copy
+pub struct MemoryLedger {
+    pub live_bytes: u64,
+    pub peak_bytes: u64,
+    pub alloc_count: u64,
+    pub free_count: u64,
+    pub reclaimed_bytes: u64,
+    pub outstanding_handles: u64,
+}
+
+impl MemoryLedger {
+    @no_alloc
+    pub fn empty() -> MemoryLedger {
+        MemoryLedger {
+            live_bytes: 0u64,
+            peak_bytes: 0u64,
+            alloc_count: 0u64,
+            free_count: 0u64,
+            reclaimed_bytes: 0u64,
+            outstanding_handles: 0u64,
+        }
+    }
+
+    @no_alloc
+    pub fn record_alloc(mut self, bytes: u64) -> MemoryLedger {
+        self.live_bytes = self.live_bytes + bytes
+        if self.live_bytes > self.peak_bytes {
+            self.peak_bytes = self.live_bytes
+        }
+        self.alloc_count = self.alloc_count + 1u64
+        self.outstanding_handles = self.outstanding_handles + 1u64
+        self
+    }
+
+    @no_alloc
+    pub fn record_free(mut self, bytes: u64) -> Result<MemoryLedger, TensorError> {
+        if self.outstanding_handles == 0u64 || bytes > self.live_bytes {
+            return Err(tensor_err(.OutOfBounds, bytes.to_usize(), 300u32))
+        }
+        self.live_bytes = self.live_bytes - bytes
+        self.reclaimed_bytes = self.reclaimed_bytes + bytes
+        self.free_count = self.free_count + 1u64
+        self.outstanding_handles = self.outstanding_handles - 1u64
+        Ok(self)
+    }
+
+    @no_alloc
+    pub fn verify_reclaimed(self) -> Result<MemoryLedger, TensorError> {
+        if self.live_bytes != 0u64 || self.outstanding_handles != 0u64 || self.alloc_count != self.free_count {
+            return Err(tensor_err(.OutOfBounds, self.live_bytes.to_usize(), 301u32))
+        }
+        Ok(self)
+    }
+}
+
+/// Pure software IEEE-754 binary32 encoding (exact for normals, subnormals, +-0, +-inf, NaN).
+@no_alloc
+pub fn f32_to_ieee_bits(val: f32) -> u32 {
+    if !(val == val) {
+        return 0x7fc00000u32
+    }
+    let sign = if val < 0.0f32 || (val == 0.0f32 && (1.0f32 / val) < 0.0f32) {
+        0x80000000u32
+    } else {
+        0u32
+    }
+    let a = if val < 0.0f32 { -val } else { val }
+    if a == 0.0f32 {
+        return sign
+    }
+    if (a - a) != 0.0f32 {
+        return sign | 0x7f800000u32
+    }
+    let mut m = a.to_f64()
+    let mut exp = 0i32
+    while m >= 2.0f64 {
+        m = m * 0.5f64
+        exp += 1i32
+    }
+    while m < 1.0f64 && exp > -126i32 {
+        m = m * 2.0f64
+        exp -= 1i32
+    }
+    if exp <= -126i32 && m < 1.0f64 {
+        let sub = (m * 8388608.0f64 + 0.5f64).to_u32()
+        if sub >= 0x00800000u32 {
+            return sign | 0x00800000u32
+        }
+        return sign | sub
+    }
+    let biased = (exp + 127i32).to_u32()
+    if biased >= 255u32 {
+        return sign | 0x7f800000u32
+    }
+    let frac = ((m - 1.0f64) * 8388608.0f64 + 0.5f64).to_u32()
+    if frac >= 0x00800000u32 {
+        let next_exp = biased + 1u32
+        if next_exp >= 255u32 {
+            return sign | 0x7f800000u32
+        }
+        return sign | (next_exp << 23u32)
+    }
+    sign | (biased << 23u32) | frac
+}
+
+@no_alloc
+fn ulp_distance_bits(a: u32, b: u32) -> u32 {
+    if (a & 0x7fffffffu32) > 0x7f800000u32 || (b & 0x7fffffffu32) > 0x7f800000u32 {
+        return 0xffffffffu32
+    }
+    let oa = if (a & 0x80000000u32) != 0u32 { 0x80000000u32 - (a & 0x7fffffffu32) } else { a + 0x80000000u32 }
+    let ob = if (b & 0x80000000u32) != 0u32 { 0x80000000u32 - (b & 0x7fffffffu32) } else { b + 0x80000000u32 }
+    if oa >= ob { oa - ob } else { ob - oa }
+}
+
+/// Serializes float32 values as canonical little-endian IEEE-754 bytes for export/hashing.
+pub fn encode_f32_le_bytes(xs: [f32]) -> Vec<u8> {
+    let mut out = Vec.with_capacity(xs.len() * 4usize)
+    let mut i = 0usize
+    while i < xs.len() {
+        let bits = f32_to_ieee_bits(xs[i])
+        out.push((bits & 0xffu32).to_u8())
+        out.push(((bits >> 8u32) & 0xffu32).to_u8())
+        out.push(((bits >> 16u32) & 0xffu32).to_u8())
+        out.push(((bits >> 24u32) & 0xffu32).to_u8())
+        i += 1usize
+    }
+    out
+}
+
+pub fn export_digest_sha256(xs: [f32]) -> [u8; 32] {
+    let raw = encode_f32_le_bytes(xs)
+    sha256_bytes(raw)
+}
+
+fn insertion_sort_f64(mut xs: Vec<f64>) {
+    let mut i = 1usize
+    while i < xs.len() {
+        let key = xs[i]
+        let mut j = i
+        while j > 0usize && xs[j - 1usize] > key {
+            xs[j] = xs[j - 1usize]
+            j -= 1usize
+        }
+        xs[j] = key
+        i += 1usize
+    }
+}
+
+fn quantile_sorted(sorted: [f64], num: usize, den: usize) -> f64 {
+    if sorted.len() == 0usize {
+        return 0.0f64
+    }
+    let idx = ((sorted.len() - 1usize) * num) / den
+    sorted[idx]
+}
+
+/// Computes full error distribution of `observed` (f32) vs `reference` (f64).
+pub fn compute_error_distribution(
+    observed: [f32],
+    reference: [f64],
+    policy: PrecisionPolicy,
+) -> Result<ErrorDistribution, TensorError> {
+    if observed.len() == 0usize || observed.len() != reference.len() {
+        return Err(tensor_err(.ShapeMismatch, observed.len(), 310u32))
+    }
+    if !(policy.abs_tol >= 0.0f64) || !(policy.rel_tol >= 0.0f64) || !is_finite_f64(policy.abs_tol) || !is_finite_f64(policy.rel_tol) {
+        return Err(tensor_err(.InvalidPrecision, 0usize, 311u32))
+    }
+    let n = observed.len()
+    let mut errs = Vec.with_capacity(n)
+    let mut non_finite = 0usize
+    let mut max_abs = 0.0f64
+    let mut sum_abs = 0.0f64
+    let mut sum_sq = 0.0f64
+    let mut ref_sq = 0.0f64
+    let mut max_rel = 0.0f64
+    let mut max_ulp = 0u32
+    let mut within = true
+
+    let mut i = 0usize
+    while i < n {
+        let ov = observed[i]
+        let rv = reference[i]
+        if !is_finite_f32(ov) || !is_finite_f64(rv) {
+            non_finite += 1usize
+            if !policy.allow_non_finite {
+                within = false
+            }
+            errs.push(0.0f64)
+        } else {
+            let diff = abs(ov.to_f64() - rv)
+            errs.push(diff)
+            if diff > max_abs {
+                max_abs = diff
+            }
+            sum_abs = sum_abs + diff
+            sum_sq = sum_sq + diff * diff
+            ref_sq = ref_sq + rv * rv
+            let denom = max(abs(rv), 1.0e-12f64)
+            let rel = diff / denom
+            if rel > max_rel {
+                max_rel = rel
+            }
+            let bound = policy.abs_tol + policy.rel_tol * abs(rv)
+            if diff > bound {
+                within = false
+            }
+            let ulp = ulp_distance_bits(f32_to_ieee_bits(ov), f32_to_ieee_bits(rv.to_f32()))
+            if ulp > max_ulp {
+                max_ulp = ulp
+            }
+        }
+        i += 1usize
+    }
+
+    insertion_sort_f64(mut errs)
+    let nf = n.to_f64()
+    let l2_rel = if ref_sq > 0.0f64 { sqrt(sum_sq) / sqrt(ref_sq) } else { sqrt(sum_sq) }
+    Ok(ErrorDistribution {
+        count: n,
+        non_finite_count: non_finite,
+        max_abs: max_abs,
+        mean_abs: sum_abs / nf,
+        rmse: sqrt(sum_sq / nf),
+        p50_abs: quantile_sorted(errs, 50usize, 100usize),
+        p95_abs: quantile_sorted(errs, 95usize, 100usize),
+        p99_abs: quantile_sorted(errs, 99usize, 100usize),
+        max_rel: max_rel,
+        l2_rel: l2_rel,
+        max_ulp_f32: max_ulp,
+        within_policy: within,
+    })
+}
+
+/// Finds the earliest divergent lane between two intermediate checkpoint buffers.
+pub fn first_mismatch_f32(
+    stage_index: u32,
+    tile_size: usize,
+    expected: [f32],
+    observed: [f32],
+    max_ulps: u32,
+    max_abs_err: f64,
+) -> Result<Option<MismatchRecord>, TensorError> {
+    if expected.len() != observed.len() || tile_size == 0usize {
+        return Err(tensor_err(.ShapeMismatch, expected.len(), 320u32))
+    }
+    if !(max_abs_err >= 0.0f64) || !is_finite_f64(max_abs_err) {
+        return Err(tensor_err(.InvalidPrecision, 0usize, 321u32))
+    }
+    let mut i = 0usize
+    while i < expected.len() {
+        let eb = f32_to_ieee_bits(expected[i])
+        let ob = f32_to_ieee_bits(observed[i])
+        let ulp = ulp_distance_bits(eb, ob)
+        let ae = if is_finite_f32(expected[i]) && is_finite_f32(observed[i]) {
+            abs(expected[i].to_f64() - observed[i].to_f64())
+        } else {
+            1.0e300f64
+        }
+        if ulp > max_ulps && ae > max_abs_err {
+            return Ok(Some(MismatchRecord {
+                stage_index: stage_index,
+                lane_index: i,
+                tile_index: i / tile_size,
+                lane_in_tile: i % tile_size,
+                expected_bits: eb,
+                observed_bits: ob,
+                ulp_distance: ulp,
+                abs_err: ae,
+            }))
+        }
+        i += 1usize
+    }
+    Ok(None)
+}
+
+/// Closed-form discrete eigenvalue decay factor for mode `(mode_y, mode_x)` of the
+/// 2D 9-point isotropic Mehrstellen stencil under Dirichlet zero boundaries.
+@no_alloc
+pub fn compute_eigenmode_decay(height: usize, width: usize, mode_y: usize, mode_x: usize, r: f64, steps: usize) -> f64 {
+    let pi = 3.14159265358979323846f64
+    let cy = cos(mode_y.to_f64() * pi / (height + 1usize).to_f64())
+    let cx = cos(mode_x.to_f64() * pi / (width + 1usize).to_f64())
+    let lam = 1.0f64 - (20.0f64 * r / 6.0f64) + (8.0f64 * r / 6.0f64) * (cx + cy) + (4.0f64 * r / 6.0f64) * cx * cy
+    let mut acc = 1.0f64
+    let mut s = 0usize
+    while s < steps {
+        acc = acc * lam
+        s += 1usize
+    }
+    acc
+}

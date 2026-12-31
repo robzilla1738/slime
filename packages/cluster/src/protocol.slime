@@ -1,0 +1,118 @@
+//! `SLMCLST1` wire header framing, split-brain epoch fencing, and idempotent effect log.
+
+use super.graph.{ClusterError, cluster_err}
+
+@copy
+pub struct FrameHeader {
+    pub version: u8,
+    pub frame_type: u8,
+    pub epoch: u64,
+    pub rank: u32,
+    pub seq: u64,
+    pub payload_len: u32,
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xffffffffu64).to_u32())
+    push_u32_le(mut out, ((v >> 32u32) & 0xffffffffu64).to_u32())
+}
+
+@no_alloc
+fn read_u32_le(buf: [u8], pos: usize) -> u32 {
+    buf[pos].to_u32() |
+    (buf[pos + 1usize].to_u32() << 8u32) |
+    (buf[pos + 2usize].to_u32() << 16u32) |
+    (buf[pos + 3usize].to_u32() << 24u32)
+}
+
+@no_alloc
+fn read_u64_le(buf: [u8], pos: usize) -> u64 {
+    read_u32_le(buf, pos).to_u64() | (read_u32_le(buf, pos + 4usize).to_u64() << 32u32)
+}
+
+pub fn encode_header(h: FrameHeader) -> Vec<u8> {
+    let mut out = Vec.with_capacity(36usize)
+    let magic = "SLMCLST1".as_bytes()
+    let mut i = 0usize
+    while i < 8usize { out.push(magic[i]); i += 1usize }
+    out.push(h.version)
+    out.push(h.frame_type)
+    out.push(0u8)
+    out.push(0u8)
+    push_u64_le(mut out, h.epoch)
+    push_u32_le(mut out, h.rank)
+    push_u64_le(mut out, h.seq)
+    push_u32_le(mut out, h.payload_len)
+    out
+}
+
+@no_alloc
+pub fn decode_header(buf: [u8], min_epoch: u64, world_size: u32) -> Result<FrameHeader, ClusterError> {
+    if buf.len() < 36usize {
+        return Err(cluster_err(.Truncated, buf.len(), 1u32))
+    }
+    let magic = "SLMCLST1".as_bytes()
+    let mut i = 0usize
+    while i < 8usize {
+        if buf[i] != magic[i] { return Err(cluster_err(.BadMagic, i, 2u32)) }
+        i += 1usize
+    }
+    if buf[8usize] != 1u8 {
+        return Err(cluster_err(.UnsupportedVersion, 8usize, 3u32))
+    }
+    let ftype = buf[9usize]
+    if ftype < 1u8 || ftype > 5u8 || buf[10usize] != 0u8 || buf[11usize] != 0u8 {
+        return Err(cluster_err(.UnsupportedVersion, 9usize, 6u32))
+    }
+    let epoch = read_u64_le(buf, 12usize)
+    let rank = read_u32_le(buf, 20usize)
+    let seq = read_u64_le(buf, 24usize)
+    let payload_len = read_u32_le(buf, 32usize)
+    if payload_len > 16777216u32 { return Err(cluster_err(.Overflow, 32usize, 7u32)) }
+    if epoch < min_epoch { return Err(cluster_err(.StaleEpoch, 12usize, 4u32)) }
+    if rank >= world_size { return Err(cluster_err(.RankOutOfBounds, 20usize, 5u32)) }
+    Ok(FrameHeader {
+        version: buf[8usize],
+        frame_type: ftype,
+        epoch: epoch,
+        rank: rank,
+        seq: seq,
+        payload_len: payload_len,
+    })
+}
+
+@copy
+pub struct EffectEntry {
+    pub step: u64,
+    pub key_id: u64,
+}
+
+pub struct EffectLog {
+    pub entries: Vec<EffectEntry>,
+}
+
+impl EffectLog {
+    pub fn new() -> EffectLog {
+        EffectLog { entries: Vec.new() }
+    }
+
+    /// Returns `true` the first time `(step, key_id)` is recorded, `false` on replay.
+    pub fn commit_once(mut self, step: u64, key_id: u64) -> bool {
+        let mut i = 0usize
+        while i < self.entries.len() {
+            if self.entries[i].step == step && self.entries[i].key_id == key_id {
+                return false
+            }
+            i += 1usize
+        }
+        self.entries.push(EffectEntry { step: step, key_id: key_id })
+        true
+    }
+}

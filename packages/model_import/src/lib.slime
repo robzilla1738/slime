@@ -1,0 +1,18 @@
+//! Bounds-checked pure-Slime importers for SafeTensors, GGUF v2/v3, and ONNX
+//! protobuf models, plus schema validators for three open model families:
+//! Llama, GPT-2, and Vision Transformer (ViT). Zero unsafe, zero capabilities.
+
+pub mod error
+pub mod safetensors
+pub mod gguf
+pub mod onnx_lite
+pub mod families
+
+pub use error.{ImportErrorKind, ImportError, import_err}
+pub use safetensors.{SafeDtype, SafeTensorEntry, SafeTensorsHeader, parse_safetensors}
+pub use gguf.{GgufTensorInfo, GgufModel, parse_gguf}
+pub use onnx_lite.{OnnxTensorInfo, OnnxGraphInfo, parse_onnx_model}
+pub use families.{
+    ModelFamily, LlamaSpec, Gpt2Spec, VitSpec,
+    validate_llama_safetensors, validate_gpt2_gguf, validate_vit_onnx,
+}

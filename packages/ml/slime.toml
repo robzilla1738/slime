@@ -1,0 +1,10 @@
+[package]
+name = "ml"
+version = "0.1.0"
+edition = "2026"
+
+[lib]
+path = "src/lib.slime"
+
+[dependencies]
+tensor = { path = "../tensor", capabilities = [] }

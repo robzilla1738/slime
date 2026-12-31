@@ -1,0 +1,188 @@
+//! Pure FIPS-180-4 SHA-256 and exact IEEE-754 binary32 little-endian encoder.
+//! Produces identical 32-byte digests to Python `hashlib.sha256` and C/Metal runners.
+
+@no_alloc
+fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@no_alloc
+fn sha256_k(i: usize) -> u32 {
+    let k: [u32; 64] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    k[i]
+}
+
+pub fn sha256_bytes(msg: [u8]) -> [u8; 32] {
+    let mut padded = Vec.with_capacity(msg.len() + 72usize)
+    let mut i = 0usize
+    while i < msg.len() {
+        padded.push(msg[i])
+        i += 1usize
+    }
+    let bit_len = msg.len().to_u64() * 8u64
+    padded.push(0x80u8)
+    while (padded.len() % 64usize) != 56usize {
+        padded.push(0u8)
+    }
+    let mut s = 8usize
+    while s > 0usize {
+        s -= 1usize
+        padded.push(((bit_len >> (s.to_u32() * 8u32)) & 0xffu64).to_u8())
+    }
+
+    let mut h0 = 0x6a09e667u32
+    let mut h1 = 0xbb67ae85u32
+    let mut h2 = 0x3c6ef372u32
+    let mut h3 = 0xa54ff53au32
+    let mut h4 = 0x510e527fu32
+    let mut h5 = 0x9b05688cu32
+    let mut h6 = 0x1f83d9abu32
+    let mut h7 = 0x5be0cd19u32
+
+    let mut off = 0usize
+    while off < padded.len() {
+        let mut w = [0u32; 64]
+        let mut t = 0usize
+        while t < 16usize {
+            let p = off + t * 4usize
+            w[t] = (padded[p].to_u32() << 24u32) |
+                   (padded[p + 1usize].to_u32() << 16u32) |
+                   (padded[p + 2usize].to_u32() << 8u32) |
+                   padded[p + 3usize].to_u32()
+            t += 1usize
+        }
+        while t < 64usize {
+            let s0 = rotr32(w[t - 15usize], 7u32) ^ rotr32(w[t - 15usize], 18u32) ^ (w[t - 15usize] >> 3u32)
+            let s1 = rotr32(w[t - 2usize], 17u32) ^ rotr32(w[t - 2usize], 19u32) ^ (w[t - 2usize] >> 10u32)
+            w[t] = w[t - 16usize].wrapping_add(s0).wrapping_add(w[t - 7usize]).wrapping_add(s1)
+            t += 1usize
+        }
+        let mut a = h0
+        let mut b = h1
+        let mut c = h2
+        let mut d = h3
+        let mut e = h4
+        let mut f = h5
+        let mut g = h6
+        let mut h = h7
+        let mut r = 0usize
+        while r < 64usize {
+            let big_s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g)
+            let temp1 = h.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(sha256_k(r)).wrapping_add(w[r])
+            let big_s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = big_s0.wrapping_add(maj)
+            h = g; g = f; f = e; e = d.wrapping_add(temp1)
+            d = c; c = b; b = a; a = temp1.wrapping_add(temp2)
+            r += 1usize
+        }
+        h0 = h0.wrapping_add(a); h1 = h1.wrapping_add(b); h2 = h2.wrapping_add(c); h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e); h5 = h5.wrapping_add(f); h6 = h6.wrapping_add(g); h7 = h7.wrapping_add(h)
+        off += 64usize
+    }
+
+    let words = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let mut out = [0u8; 32]
+    let mut wi = 0usize
+    while wi < 8usize {
+        out[wi * 4usize] = ((words[wi] >> 24u32) & 0xffu32).to_u8()
+        out[wi * 4usize + 1usize] = ((words[wi] >> 16u32) & 0xffu32).to_u8()
+        out[wi * 4usize + 2usize] = ((words[wi] >> 8u32) & 0xffu32).to_u8()
+        out[wi * 4usize + 3usize] = (words[wi] & 0xffu32).to_u8()
+        wi += 1usize
+    }
+    out
+}
+
+/// Exact IEEE-754 binary32 little-endian encoding (handles +0/-0, subnormals,
+/// normals, Inf, canonical qNaN) without relying on non-portable casts.
+@no_alloc
+pub fn f32_to_bits_exact(x: f32) -> u32 {
+    if !(x == x) {
+        return 0x7fc00000u32
+    }
+    let sign = if x < 0.0f32 || (x == 0.0f32 && (1.0f32 / x) < 0.0f32) { 0x80000000u32 } else { 0u32 }
+    let mut mag = abs(x).to_f64()
+    if mag == 0.0f64 {
+        return sign
+    }
+    if mag > 3.4028234663852886e38f64 {
+        return sign | 0x7f800000u32
+    }
+    let mut exp_i = 0i32
+    while mag >= 2.0f64 {
+        mag = mag * 0.5f64
+        exp_i += 1i32
+    }
+    while mag < 1.0f64 && exp_i > -126i32 {
+        mag = mag * 2.0f64
+        exp_i -= 1i32
+    }
+    if exp_i == -126i32 && mag < 1.0f64 {
+        let mant = round(mag * 8388608.0f64).to_u32()
+        return sign | mant
+    }
+    let mut mant = round((mag - 1.0f64) * 8388608.0f64).to_u32()
+    if mant == 8388608u32 {
+        mant = 0u32
+        exp_i += 1i32
+    }
+    if exp_i > 127i32 {
+        return sign | 0x7f800000u32
+    }
+    let biased = (exp_i + 127i32).to_u32()
+    sign | (biased << 23u32) | mant
+}
+
+@no_alloc
+pub fn f32_to_le_bytes(x: f32) -> [u8; 4] {
+    let b = f32_to_bits_exact(x)
+    [
+        (b & 0xffu32).to_u8(),
+        ((b >> 8u32) & 0xffu32).to_u8(),
+        ((b >> 16u32) & 0xffu32).to_u8(),
+        ((b >> 24u32) & 0xffu32).to_u8(),
+    ]
+}
+
+pub fn sha256_f32_le(xs: [f32]) -> [u8; 32] {
+    let mut bytes = Vec.with_capacity(xs.len() * 4usize)
+    let mut i = 0usize
+    while i < xs.len() {
+        let b = f32_to_le_bytes(xs[i])
+        bytes.push(b[0usize])
+        bytes.push(b[1usize])
+        bytes.push(b[2usize])
+        bytes.push(b[3usize])
+        i += 1usize
+    }
+    sha256_bytes(bytes.as_slice())
+}
+
+@no_alloc
+pub fn digest_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let mut i = 0usize
+    while i < 32usize {
+        if a[i] != b[i] { return false }
+        i += 1usize
+    }
+    true
+}

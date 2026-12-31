@@ -380,15 +380,19 @@ impl<'a> MirGpuLowerer<'a> {
             .get(place.local.index())
             .map_or(Type::Unit, |l| l.ty.clone());
         let mut proj_iter = gp.projections.into_iter();
+        let mut active_variant: Option<usize> = None;
         for proj in &place.projections {
             match proj {
                 Projection::Deref => {
                     if let Type::Ref { inner, .. } = cur_ty {
                         cur_ty = *inner;
                     }
+                    active_variant = None;
                 }
-                Projection::Downcast(_) => {}
-                Projection::Field(_) => {
+                Projection::Downcast(vi) => {
+                    active_variant = Some(*vi as usize);
+                }
+                Projection::Field(orig_fi) => {
                     if let Type::Ref { inner, .. } = cur_ty {
                         cur_ty = *inner;
                     }
@@ -404,16 +408,45 @@ impl<'a> MirGpuLowerer<'a> {
                                 base: Box::new(e),
                                 index: fi,
                             };
+                            cur_ty = match (&cur_ty, active_variant.take()) {
+                                (Type::Struct(sid), _) => self
+                                    .mir
+                                    .structs
+                                    .get(sid.index())
+                                    .and_then(|s| s.fields.get(*orig_fi as usize))
+                                    .map_or(Type::Unit, |f| f.ty.clone()),
+                                (Type::Tuple(elems), _) => {
+                                    elems.get(*orig_fi as usize).cloned().unwrap_or(Type::Unit)
+                                }
+                                (Type::Enum(eid), Some(vi)) => self
+                                    .mir
+                                    .enums
+                                    .get(eid.index())
+                                    .and_then(|ed| ed.variants.get(vi))
+                                    .and_then(|v| v.payload.get(*orig_fi as usize))
+                                    .cloned()
+                                    .unwrap_or(Type::Unit),
+                                _ => Type::Unit,
+                            };
                         }
                     }
+                    active_variant = None;
                 }
                 Projection::Index(_) => {
+                    if let Type::Ref { inner, .. } = cur_ty {
+                        cur_ty = *inner;
+                    }
                     if let Some(GpuPlaceProj::Index(idx)) = proj_iter.next() {
                         e = GpuExpr::Index {
                             base: Box::new(e),
                             index: Box::new(idx),
                         };
+                        cur_ty = match cur_ty {
+                            Type::Array(elem, _) => *elem,
+                            _ => Type::Unit,
+                        };
                     }
+                    active_variant = None;
                 }
             }
         }
