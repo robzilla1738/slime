@@ -327,3 +327,22 @@ Fixed all **9** blind adversarial review defects found on PR #137 (`fb97a8fc`):
 - **`ida7vhzzmj41hnigbz7gc` (auto-killed):** `p07_closure_bindings` **2/2 PASS** (`0.00s`; live JNI/Go skipped honestly per above; `clippy` caught 14 `.unwrap()` in `p07_closure_bind_cli.rs`, fixed prior to `inxk4vryfmlz56cqbshzv`).
 - **`iioicnpp92y0465pnm831` (auto-killed):** `p07_ecosystems_e2e` **6/7 PASS** (`p07_round2_regressions_all_emitters` PASS, `P07_HOST_MATRIX: cpp17=PASS cpp20=PASS python=PASS node=PASS swift=SKIP go=SKIP csharp=SKIP jvm_jni=SKIP kotlin=SKIP`; only `p07_direct_call_cost_parity_probe` failed on missing `zlib.h`), `p07_review_ecosystems_adversarial` **11/13 PASS** (only `go`/`swiftc` missing).
 - **`iw0m353v75temthup5va2` (auto-killed):** `cli_registry_contract` **3/3 PASS**, `cli_command_goldens` **1/2** (`global_help_and_version_match_goldens` PASS; `every_command_has_golden_help_and_output` fails solely on pre-existing `bind --features` omission fixed by PR #227), `t13_bind_audit` **0/1** (`-lz` absent on E2B).
+
+
+## Wave 1G addendum — Kotlin non-scalar callbacks, wired variadic trampolines, and C++ static/template methods
+
+- **Kotlin/JNI non-scalar `Callback` (`crates/slime-interop/src/kotlin_emit.rs`):**
+  - Extended `validate_jni_callback` (threaded `allow_str_cb_ret` through `validate_jni_type` / `validate_jni_struct_field`) to accept `AbiType::Str` and `AbiType::Handle(_)` in callback parameters, `AbiType::Handle(_)` in callback returns, and `AbiType::Str` in returns of C-to-Java native callbacks (`ret_composites`).
+  - Java-to-C callbacks (`slime_jni_cb_tramp_*`) convert `SlimeStr` parameters via `slime_jni_str_from_c` with `DeleteLocalRef`, convert `Handle` via `jlong`/`uint64_t`, and build JNI method signatures via `jni_field_sig`. Java-to-C callbacks returning borrowed `AbiType::Str` remain explicitly rejected because no caller-owned buffer lifetime/free contract exists.
+  - C-to-Java native callbacks (`invokeNative_*`) convert `jstring` parameters via `slime_jni_str_to_c` + `SlimeJniTmpList` (freed on every exit path) and return `SlimeStr` via `slime_jni_str_from_c`.
+  - Updated `needs_utf8_param`, `needs_str_ret`, and `needs_tmp` to inspect `Callback` parameter/return types so helper functions are emitted whenever callbacks carry `Str`.
+- **Wired variadic trampolines (`crates/slime-interop/src/bind.rs`):**
+  - Added `BindOptions::variadic_trampolines: Vec<VariadicWrapperSpec>` (default empty). When non-empty, `bind_header_to_package` calls `emit_variadic_trampolines`, writes `variadic_shims.c` into `opts.out_dir`, and appends the typed fixed-arity `extern "c"` declarations to `result.slime_source` / `src/lib.slime` (or `src/raw.slime` when `emit_safe_wrappers` is set).
+- **C++ static class methods & template instantiation verification (`crates/slime-interop/src/cpp_bind.rs`):**
+  - Added `CppMethod::is_static` parsed from Clang AST `storageClass == "static"`, emitting `ClassName::method(...)` without a spurious `self` pointer in both C++ shims and Slime `extern "c"` facades.
+- **Verification (macOS ARM64):**
+  - `p07_closure_bindings`: **3/3 PASS**.
+  - `p07_closure_review_adversarial`: **6/6 PASS**.
+  - `p07_proof_first`: **11/11 PASS**.
+  - `w1g_p05_p07`: **4/4 PASS** (Kotlin `Str`/`Handle` callback codegen + negative controls; end-to-end `clang` compile & execute of generated `variadic_shims.c`; end-to-end `clang++ -std=c++17` compile & execute of `Box<int>` template instantiation with `const`, throwing, `noexcept`, and `static` methods; plus `P05` 3-crate `pub use` chain).
+  - `cargo clippy --locked --offline --no-deps -p slime-net -p slime-interop -- -D warnings`: **0 warnings, 0 errors**.

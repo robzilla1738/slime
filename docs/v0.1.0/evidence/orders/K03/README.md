@@ -95,3 +95,20 @@ All 4 blocking defects and key non-blocking notes returned on PR #506 were fixed
 - **Live Linux kernel checker run (missed target on macOS host, needs `--missed` + `--second` at acceptance):** Docker daemon is stopped and Linux kernel headers are absent on this macOS host, so live Linux `kbuild` / `insmod` / `rmmod` / `KASAN` / `lockdep` / `kmemleak` / `sparse` (`C=2`) remain unrun here (ready-to-build `Kbuild` + `Makefile` are shipped in `packages/kernel/linux_mod/`). Note: `linux_mod/Kbuild` expects `kernel_core.o` compiled from `packages/kernel/core` via `slime build --lib --emit-llvm` for the target Linux arch.
 - **Broader OS scope:** single-connection sequential HTTP handling, polling VirtIO (vs PLIC IRQ-driven), and RISC-V `virt` target only (`x86_64`/`aarch64` bare-metal bring-up not yet added).
 - **Scorecard campaign scope:** `A01` and `A21` remain open at the repository campaign level.
+
+
+## Wave 1G addendum — PLIC IRQ-driven VirtIO-net, `aarch64`/`x86_64` bare-metal targets, and `Kbuild` arch rules
+
+- **PLIC IRQ-driven VirtIO-MMIO RX/TX (`packages/kernel/os/boot.S`, `packages/kernel/os/kernel.c`):**
+  - Delegated S-mode external interrupts (`1 << 9`) in `mideleg` and made `s_trap_vec` safe for both U-mode traps (`sscratch != 0`) and S-mode interrupts (`sscratch == 0`), saving/restoring all caller-saved registers (`ra`, `a0-a7`, `t0-t6`).
+  - Mapped SiFive PLIC (`0x0C000000`) via Sv32 4 MiB superpage; initialized/claimed/completed VirtIO-net IRQ (`((base - 0x10001000) / 0x1000) + 1`, `plic_irq=7` on QEMU `virt`) on `scause == 0x80000009`; ACKs `VIO_INT_STATUS`/`VIO_INT_ACK` and tracks `g_net_irqs_handled` (exposed as `irqs=` in the HTTP status HTML).
+  - Replaced busy-poll idle loop with a race-free `csrc sstatus, SIE` / check / `wfi` / `csrs sstatus, SIE` wait and fixed `net_send_frame` to detect TX completion against `prev_tx_used` captured prior to `VIO_Q_NOTIFY` so an early TX IRQ advancing `g_tx_used` cannot cause a 2M-iteration spin.
+- **Multi-arch bare-metal targets (`packages/kernel/os/{boot,linker}_{aarch64,x86_64}.{S,ld}`, `packages/kernel/os/kernel.c`):**
+  - Added `aarch64` (`ORIGIN = 0x40080000`, 64 KiB stack, DAIF masked, `.bss` zeroed, `vbar_el1`, PL011 UART0 `0x09000000` `kmain_aarch64`) and `x86_64` (`ORIGIN = 0x00100000`, Multiboot1 header, 64 KiB stack, `cli`, `.bss` zeroed, COM1 `0x3F8` `kmain_x86_64`) bare-metal entry/linker targets.
+- **Target-arch Linux module build rule (`packages/kernel/linux_mod/Kbuild`):**
+  - Added `ARCH`-parameterized (`arm64` -> `aarch64-unknown-linux-gnu`, `riscv` -> `riscv64-unknown-linux-gnu`, default `x86_64-unknown-linux-gnu`) freestanding `kernel_core.o` build rule.
+- **Verification (macOS ARM64, Homebrew LLVM 23 `clang`/`ld.lld`, `qemu-system-riscv32`):**
+  - Cross-compiled and linked `k03_aarch64.elf` (`clang --target=aarch64-unknown-none-elf -Wall -Wextra -Werror` + `ld.lld --no-undefined`), `k03_x86_64.elf` (`clang --target=x86_64-unknown-none-elf -Wall -Wextra -Werror` + `ld.lld --no-undefined`), and `riscv32` `boot.o`/`kernel.o` cleanly.
+  - Direct QEMU `riscv32` HTTP probe printed `plic_irq=7` and returned `HTTP/1.1 200 OK` with `rx=4 tx=2 irqs=3 http_served=1`.
+  - `python3 -B packages/kernel/tests/review_maple_adversarial.py -v`: **5/5 PASS** (58.883s), including Sv32/DMA/kmod ASan+UBSan, ioctl truncation guard, RX bounds check, HTTP 200/400/404 route exactness, and persisted disk sectors 1 & 2 FNV-1a checks.
+- **Open items:** full Linux kernel-tree module build (`make -C <kdir> M=... modules`) and `aarch64`/`x86_64` Sv48/paging + VirtIO drivers remain outside this bring-up slice; physical hardware runs stay open per `OWNER-LIST.md`.

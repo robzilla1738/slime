@@ -73,6 +73,8 @@ pub struct BindOptions {
     /// Emit `src/raw.slime` plus safe `pub fn` wrapper functions in `src/lib.slime`
     /// so untrusted consumers using `allow_trusted = true` never touch `Ptr<T>`/`MutPtr<T>`.
     pub emit_safe_wrappers: bool,
+    /// Optional fixed-arity C11 trampoline specifications emitted for variadic declarations.
+    pub variadic_trampolines: Vec<VariadicWrapperSpec>,
 }
 
 impl BindOptions {
@@ -95,6 +97,7 @@ impl BindOptions {
             allow_system_decls: false,
             include_umbrella_siblings: false,
             emit_safe_wrappers: false,
+            variadic_trampolines: Vec::new(),
         }
     }
 }
@@ -477,10 +480,25 @@ pub fn bind_header(opts: &BindOptions) -> Result<BoundResult, BindError> {
 }
 
 /// Binds a C11 header and writes `slime.toml` and `src/lib.slime` into `opts.out_dir`.
+/// When `opts.variadic_trampolines` is non-empty, also writes `variadic_shims.c` and appends
+/// the typed fixed-arity `extern "c"` declarations into the generated raw Slime bindings.
 pub fn bind_header_to_package(opts: &BindOptions) -> Result<BoundResult, BindError> {
-    let result = bind_header(opts)?;
+    let mut result = bind_header(opts)?;
     let src_dir = opts.out_dir.join("src");
     fs::create_dir_all(&src_dir).map_err(|e| BindError::Io(e.to_string()))?;
+    if !opts.variadic_trampolines.is_empty() {
+        let header_include = opts
+            .header
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| BindError::Io("header path has no valid UTF-8 filename".to_owned()))?;
+        let (tramp_c, tramp_slime) =
+            emit_variadic_trampolines(&result.header, header_include, &opts.variadic_trampolines)?;
+        fs::write(opts.out_dir.join("variadic_shims.c"), tramp_c)
+            .map_err(|e| BindError::Io(e.to_string()))?;
+        result.slime_source.push('\n');
+        result.slime_source.push_str(&tramp_slime);
+    }
     fs::write(opts.out_dir.join("slime.toml"), &result.manifest_toml)
         .map_err(|e| BindError::Io(e.to_string()))?;
     if opts.emit_safe_wrappers {
