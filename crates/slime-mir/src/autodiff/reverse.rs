@@ -279,6 +279,9 @@ pub fn build_reverse(
     // arbitrary call graphs without cross-call tape plumbing.
     let mut work = orig.clone();
     inline_direct_callees(module, &mut work)?;
+    if options.memory_budget == MemoryBudget::Unlimited {
+        counted::flatten_short(&mut work);
+    }
     let (ret_local, exit_bb) = normalize_single_exit(&mut work);
     let cfg = analyze_cfg(&work);
 

@@ -6,7 +6,7 @@ use crate::ir::{
 use crate::types::{BlockId, LocalId, StructId, Type};
 
 use super::super::budget::tape_bytes;
-use super::super::cfg::CfgInfo;
+use super::super::cfg::{analyze_cfg, CfgInfo};
 use super::super::derivatives::EmitCtx;
 
 #[derive(Clone, Copy)]
@@ -31,11 +31,58 @@ impl CountedTape {
         const MAX_FRAMES: u32 = 256;
         const MAX_BYTES: usize = 16 * 1024;
 
+        let counted = CountedLoop::recognize(work, cfg)?;
+        if counted.body != body || !(1..=MAX_FRAMES).contains(&counted.len) {
+            return None;
+        }
+        let len = counted.len;
+        let array = Type::Array(Box::new(Type::Struct(frame)), len);
+        if tape_bytes(module, work, [&array]).ok()? > MAX_BYTES {
+            return None;
+        }
+        let cursor = out.add_local("__ad_cursor", Type::U32, true, work.span);
+        Some(Self {
+            header: counted.header,
+            body,
+            len,
+            cursor,
+            induction: counted.induction,
+        })
+    }
+
+    pub fn pop(self, ctx: &mut EmitCtx<'_>, tape: LocalId, dst: LocalId) {
+        ctx.assign(
+            Place::local(self.cursor),
+            Rvalue::BinaryOp {
+                op: BinOp::CheckedSub,
+                lhs: Operand::copy_local(self.cursor),
+                rhs: Operand::Const(ConstValue::U32(1)),
+            },
+        );
+        ctx.assign(
+            Place::local(dst),
+            Rvalue::Use(Operand::Copy(Place::local(tape).index(self.cursor))),
+        );
+    }
+}
+
+struct CountedLoop {
+    header: BlockId,
+    body: BlockId,
+    exit: BlockId,
+    induction: LocalId,
+    test: LocalId,
+    len: u32,
+}
+
+impl CountedLoop {
+    fn recognize(work: &Function, cfg: &CfgInfo) -> Option<Self> {
         let [lp] = cfg.loops.as_slice() else {
             return None;
         };
         let header = lp.header;
-        if lp.body.len() != 2 || !lp.latches.contains(&body) || body == header {
+        let body = *lp.latches.first()?;
+        if lp.body.len() != 2 || body == header {
             return None;
         }
         let entry = &work.blocks[work.entry_block.index()];
@@ -88,9 +135,6 @@ impl CountedTape {
             ConstValue::U32(n) => (*n, ConstValue::U32(0), ConstValue::U32(1)),
             _ => return None,
         };
-        if !(1..=MAX_FRAMES).contains(&len) {
-            return None;
-        }
 
         // The final entry write fixes the initial value. Only direct local
         // assignments occur in the body, so no alias, swap or call can
@@ -130,32 +174,64 @@ impl CountedTape {
             return None;
         }
 
-        let array = Type::Array(Box::new(Type::Struct(frame)), len);
-        if tape_bytes(module, work, [&array]).ok()? > MAX_BYTES {
-            return None;
-        }
-        let cursor = out.add_local("__ad_cursor", Type::U32, true, work.span);
         Some(Self {
             header,
             body,
-            len,
-            cursor,
+            exit: *else_block,
             induction: i.local,
+            test: test.local,
+            len,
         })
     }
+}
 
-    pub fn pop(self, ctx: &mut EmitCtx<'_>, tape: LocalId, dst: LocalId) {
-        ctx.assign(
-            Place::local(self.cursor),
-            Rvalue::BinaryOp {
-                op: BinOp::CheckedSub,
-                lhs: Operand::copy_local(self.cursor),
-                rhs: Operand::Const(ConstValue::U32(1)),
-            },
-        );
-        ctx.assign(
-            Place::local(dst),
-            Rvalue::Use(Operand::Copy(Place::local(tape).index(self.cursor))),
-        );
+/// A proven zero or one trip path needs no loop stack. Preserve all
+/// executed scalar assignments in order. Only the private counter and
+/// condition disappear, so a consumer of either must keep the loop.
+pub(super) fn flatten_short(work: &mut Function) {
+    if work.blocks.len() != 4 || !work.call_cleanup.is_empty() || !work.trap_cleanup.is_empty() {
+        return;
     }
+    let Some(lp) = CountedLoop::recognize(work, &analyze_cfg(work)) else {
+        return;
+    };
+    let exit = &work.blocks[lp.exit.index()];
+    if lp.len > 1 || !matches!(exit.terminator, Terminator::Return { .. }) {
+        return;
+    }
+    // The shape proof already established the last entry write and
+    // checked latch increment. Remove those two statements only.
+    let entry = &work.blocks[work.entry_block.index()].stmts;
+    let body = &work.blocks[lp.body.index()].stmts;
+    let mut statements = entry[..entry.len() - 1].to_vec();
+    if lp.len == 1 {
+        statements.extend_from_slice(&body[..body.len() - 1]);
+    }
+    statements.extend_from_slice(&exit.stmts);
+    let mut reads = Vec::new();
+    for stmt in &statements {
+        let Statement::Assign { place, rvalue, .. } = stmt else {
+            return;
+        };
+        if !place.is_plain_local()
+            || !matches!(work.locals[place.local.index()].ty, Type::F32 | Type::F64)
+            || !matches!(
+                rvalue,
+                Rvalue::Use(_) | Rvalue::UnaryOp { .. } | Rvalue::BinaryOp { .. }
+            )
+        {
+            return;
+        }
+        super::analysis::record_stmt_reads(stmt, &mut reads);
+    }
+    super::analysis::record_term_reads(&exit.terminator, &mut reads);
+    if reads.contains(&lp.induction) || reads.contains(&lp.test) {
+        return;
+    }
+    let term = exit.terminator.clone();
+    work.blocks.clear();
+    work.entry_block = work.add_block();
+    let block = work.block_mut(work.entry_block);
+    block.stmts = statements;
+    block.set_term(term);
 }
