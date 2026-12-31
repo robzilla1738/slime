@@ -232,4 +232,3 @@ cargo clippy --locked --offline --no-deps -p slime-cli --bin slime --test p08_d0
 ### Still Open
 
 - Cross-OS native linking/execution across non-macOS hosts, bundled cross-sysroots, cross-machine remote cache sharing, and owner Mac/Windows signing identities remain open as recorded above.
-

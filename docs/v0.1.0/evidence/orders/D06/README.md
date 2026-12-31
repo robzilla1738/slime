@@ -163,4 +163,3 @@ Real `slime size mod_bytes.wasm --ledger --source <pkg> --target-triple wasm32-u
 
 - While capturing `mod_bytes.wasm`, `ByteLedger` reported `__module_9_mod_bytes_8_dead_mod_11_dead_helper` (`33 B`) inside the compiled Wasm module even though `dead_mod` carries `@when(target.os == "none")`. Top-level `@when(target.os == "none") pub fn` still emits `0 B` (`d06_cli_and_size_ledger` passes); pruning items inside inactive inline `@when(...) mod { ... }` blocks is a separate pre-existing lowering bug left out of this PR and reported for follow-up.
 - Cross-OS native linking/execution across non-macOS targets and hardware remains open as recorded above.
-
