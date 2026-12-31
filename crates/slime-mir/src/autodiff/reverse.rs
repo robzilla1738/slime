@@ -814,7 +814,13 @@ fn collect_saved_needs(
                     return None;
                 }
             }
-            let needs_save = !p.projections.is_empty() || sctx.may_overwrite(bid, si, p.local);
+            let needs_save = !p.projections.is_empty()
+                || sctx.may_overwrite(bid, si, p.local)
+                // Acyclic branch-local temporaries become `MaybeMoved` at the join when
+                // only one arm assigns them; save them to `init_bb`-initialized slots.
+                || (!sctx.always_tape_loops
+                    && bid != work.entry_block
+                    && p.local.index() >= work.param_count);
             if needs_save {
                 let ty = place_ty(module, work, p);
                 if !ty.is_scoped_borrow() && ty != Type::Unit {
@@ -1840,7 +1846,7 @@ fn build_general_reverse(
             if let Some(need) = b_needs.and_then(|m| m.get(&si)) {
                 for (slot_id, ty, sexpr) in &need.slots {
                     let val_op = match sexpr {
-                        SavedExpr::Lhs(op) | SavedExpr::Rhs(op) | SavedExpr::Unary(op) => map_operand(op, &map_local),
+                        SavedExpr::Lhs(op) | SavedExpr::Rhs(op) | SavedExpr::Unary(op) => copy_saved_operand(op, &map_local),
                         SavedExpr::IndexLocal(il) => Operand::copy_local(map_local(*il)),
                         SavedExpr::Result(_) => continue,
                     };
@@ -1878,7 +1884,7 @@ fn build_general_reverse(
             // Execute original primal statement.
             match stmt {
                 Statement::Drop { .. } => {}
-                other => ctx.push(remap_stmt_basic(other, &map_local)),
+                other => ctx.push(remap_stmt_basic(module, work, other, &map_local)),
             }
             // Emit parallel borrow/subslice shadow binding right after the primal binding.
             if let Some((aid, rv)) = shadow_by_pos.get(&(bb.id, si)) {
@@ -1948,7 +1954,7 @@ fn build_general_reverse(
             let mut ctx = EmitCtx::new(&mut out, cur_bb, bb.terminator.span());
             for (slot_id, ty, sexpr) in &need.slots {
                 if let SavedExpr::Unary(op) = sexpr {
-                    let val_op = map_operand(op, &map_local);
+                    let val_op = copy_saved_operand(op, &map_local);
                     if b_tape.is_some() {
                         let tmp = ctx.assign_new("__ad_svi", ty.clone(), Rvalue::Use(val_op));
                         frame_ops.insert(*slot_id, Operand::copy_local(tmp));
@@ -2583,7 +2589,7 @@ fn build_checkpointed_reverse(
         if b == exit_bb {
             let mut ctx = EmitCtx::new(&mut out, fwd_post[&b], span);
             let b_needs = needs.get(&b);
-            emit_acyclic_block_stmts(work, b, b_needs, &scalar_saved, &map_local, &mut ctx);
+            emit_acyclic_block_stmts(module, work, b, b_needs, &scalar_saved, &map_local, &mut ctx);
             ctx.assign(Place::local(saved_ret), Rvalue::Use(Operand::copy_local(map_local(ret_local))));
             if let Some(&ret_adj) = adj_local.get(&ret_local) {
                 let seed_op = match seed_param {
@@ -2890,6 +2896,7 @@ fn can_reach(func: &Function, start: BlockId, target: BlockId, stop_set: &BTreeS
 }
 
 fn emit_acyclic_block_stmts(
+    module: &Module,
     work: &Function,
     b: BlockId,
     b_needs: Option<&BTreeMap<usize, SavedNeed>>,
@@ -2903,7 +2910,7 @@ fn emit_acyclic_block_stmts(
             for (slot_id, _, sexpr) in &need.slots {
                 if let SavedExpr::Lhs(op) | SavedExpr::Rhs(op) | SavedExpr::Unary(op) = sexpr {
                     if let Some(&lid) = scalar_saved.get(slot_id) {
-                        ctx.assign(Place::local(lid), Rvalue::Use(map_operand(op, map_local)));
+                        ctx.assign(Place::local(lid), Rvalue::Use(copy_saved_operand(op, map_local)));
                     }
                 } else if let SavedExpr::IndexLocal(il) = sexpr {
                     if let Some(&lid) = scalar_saved.get(slot_id) {
@@ -2913,7 +2920,7 @@ fn emit_acyclic_block_stmts(
             }
         }
         if !matches!(stmt, Statement::Drop { .. }) {
-            ctx.push(remap_stmt_basic(stmt, map_local));
+            ctx.push(remap_stmt_basic(module, work, stmt, map_local));
         }
         if let Some(need) = b_needs.and_then(|m| m.get(&si)) {
             for (slot_id, _, sexpr) in &need.slots {
@@ -2929,7 +2936,7 @@ fn emit_acyclic_block_stmts(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_acyclic_fwd_block(
-    _module: &Module,
+    module: &Module,
     work: &Function,
     b: BlockId,
     target_bb: BlockId,
@@ -2942,7 +2949,7 @@ fn emit_acyclic_fwd_block(
 ) {
     let bb = &work.blocks[b.index()];
     let mut ctx = EmitCtx::new(out, target_bb, bb.terminator.span());
-    emit_acyclic_block_stmts(work, b, needs.get(&b), scalar_saved, map_local, &mut ctx);
+    emit_acyclic_block_stmts(module, work, b, needs.get(&b), scalar_saved, map_local, &mut ctx);
     let cur = ctx.cur_bb;
     let edge = |out: &mut Function, s: BlockId| -> BlockId {
         if let Some(&pl) = pred_local.get(&s) {
@@ -3001,7 +3008,7 @@ fn emit_acyclic_fwd_block(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_loop_body_forward(
-    _module: &Module,
+    module: &Module,
     work: &Function,
     lp: &NaturalLoop,
     topo_body: &[BlockId],
@@ -3027,7 +3034,7 @@ fn emit_loop_body_forward(
                 for (slot_id, _, sexpr) in &need.slots {
                     if let Some(&sf) = slot_field.get(slot_id) {
                         let op = match sexpr {
-                            SavedExpr::Lhs(o) | SavedExpr::Rhs(o) | SavedExpr::Unary(o) => map_operand(o, map_local),
+                            SavedExpr::Lhs(o) | SavedExpr::Rhs(o) | SavedExpr::Unary(o) => copy_saved_operand(o, map_local),
                             SavedExpr::IndexLocal(il) => Operand::copy_local(map_local(*il)),
                             SavedExpr::Result(_) => continue,
                         };
@@ -3036,7 +3043,7 @@ fn emit_loop_body_forward(
                 }
             }
             if !matches!(stmt, Statement::Drop { .. }) {
-                ctx.push(remap_stmt_basic(stmt, map_local));
+                ctx.push(remap_stmt_basic(module, work, stmt, map_local));
             }
             if let Some(need) = b_needs.and_then(|m| m.get(&si)) {
                 for (slot_id, _, sexpr) in &need.slots {
@@ -3052,7 +3059,7 @@ fn emit_loop_body_forward(
             for (slot_id, _, sexpr) in &need.slots {
                 if let SavedExpr::Unary(o) = sexpr {
                     if let Some(&sf) = slot_field.get(slot_id) {
-                        ctx.assign(Place::local(iter_frame).field(sf), Rvalue::Use(map_operand(o, map_local)));
+                        ctx.assign(Place::local(iter_frame).field(sf), Rvalue::Use(copy_saved_operand(o, map_local)));
                     }
                 }
             }
@@ -3831,6 +3838,13 @@ fn map_place(p: &Place, map_local: &impl Fn(LocalId) -> LocalId) -> Place {
     }
 }
 
+fn copy_saved_operand(op: &Operand, map_local: &impl Fn(LocalId) -> LocalId) -> Operand {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => Operand::Copy(map_place(p, map_local)),
+        other => other.clone(),
+    }
+}
+
 fn map_operand(op: &Operand, map_local: &impl Fn(LocalId) -> LocalId) -> Operand {
     match op {
         Operand::Copy(p) => Operand::Copy(map_place(p, map_local)),
@@ -3839,26 +3853,46 @@ fn map_operand(op: &Operand, map_local: &impl Fn(LocalId) -> LocalId) -> Operand
     }
 }
 
-fn remap_stmt_basic(stmt: &Statement, map_local: &impl Fn(LocalId) -> LocalId) -> Statement {
+fn map_primal_operand(
+    module: &Module,
+    work: &Function,
+    op: &Operand,
+    map_local: &impl Fn(LocalId) -> LocalId,
+) -> Operand {
+    match op {
+        Operand::Move(p) if module.is_type_copy(&place_ty(module, work, p)) => {
+            Operand::Copy(map_place(p, map_local))
+        }
+        other => map_operand(other, map_local),
+    }
+}
+
+fn remap_stmt_basic(
+    module: &Module,
+    work: &Function,
+    stmt: &Statement,
+    map_local: &impl Fn(LocalId) -> LocalId,
+) -> Statement {
+    let op_map = |op: &Operand| map_primal_operand(module, work, op, map_local);
     match stmt {
         Statement::Assign { place, rvalue, span } => Statement::Assign {
             place: map_place(place, map_local),
             rvalue: match rvalue {
-                Rvalue::Use(op) => Rvalue::Use(map_operand(op, map_local)),
+                Rvalue::Use(op) => Rvalue::Use(op_map(op)),
                 Rvalue::Borrow { mutable, place: p } => Rvalue::Borrow { mutable: *mutable, place: map_place(p, map_local) },
-                Rvalue::BinaryOp { op, lhs, rhs } => Rvalue::BinaryOp { op: *op, lhs: map_operand(lhs, map_local), rhs: map_operand(rhs, map_local) },
-                Rvalue::UnaryOp { op, operand } => Rvalue::UnaryOp { op: *op, operand: map_operand(operand, map_local) },
-                Rvalue::Cast { kind, operand } => Rvalue::Cast { kind: *kind, operand: map_operand(operand, map_local) },
+                Rvalue::BinaryOp { op, lhs, rhs } => Rvalue::BinaryOp { op: *op, lhs: op_map(lhs), rhs: op_map(rhs) },
+                Rvalue::UnaryOp { op, operand } => Rvalue::UnaryOp { op: *op, operand: op_map(operand) },
+                Rvalue::Cast { kind, operand } => Rvalue::Cast { kind: *kind, operand: op_map(operand) },
                 Rvalue::Aggregate { kind, operands } => Rvalue::Aggregate {
                     kind: kind.clone(),
-                    operands: operands.iter().map(|o| map_operand(o, map_local)).collect(),
+                    operands: operands.iter().map(op_map).collect(),
                 },
                 Rvalue::EnumTag(p) => Rvalue::EnumTag(map_place(p, map_local)),
-                Rvalue::HandleParts(op) => Rvalue::HandleParts(map_operand(op, map_local)),
+                Rvalue::HandleParts(op) => Rvalue::HandleParts(op_map(op)),
                 Rvalue::Subslice { place: p, start, end, mutable } => Rvalue::Subslice {
                     place: map_place(p, map_local),
-                    start: map_operand(start, map_local),
-                    end: map_operand(end, map_local),
+                    start: op_map(start),
+                    end: op_map(end),
                     mutable: *mutable,
                 },
                 Rvalue::SliceOffset { base, sub } => Rvalue::SliceOffset { base: map_place(base, map_local), sub: map_place(sub, map_local) },
@@ -3866,13 +3900,13 @@ fn remap_stmt_basic(stmt: &Statement, map_local: &impl Fn(LocalId) -> LocalId) -
                 Rvalue::TableLen { table } => Rvalue::TableLen { table: map_place(table, map_local) },
                 Rvalue::BufferView { table, mutable } => Rvalue::BufferView { table: map_place(table, map_local), mutable: *mutable },
                 Rvalue::FreezeBuffer { table } => Rvalue::FreezeBuffer { table: map_place(table, map_local) },
-                Rvalue::TableContains { table, handle } => Rvalue::TableContains { table: map_place(table, map_local), handle: map_operand(handle, map_local) },
-                Rvalue::TableGet { table, handle } => Rvalue::TableGet { table: map_place(table, map_local), handle: map_operand(handle, map_local) },
-                Rvalue::TableGetAt { table, dense_index } => Rvalue::TableGetAt { table: map_place(table, map_local), dense_index: map_operand(dense_index, map_local) },
-                Rvalue::TableHandleAt { table, dense_index } => Rvalue::TableHandleAt { table: map_place(table, map_local), dense_index: map_operand(dense_index, map_local) },
+                Rvalue::TableContains { table, handle } => Rvalue::TableContains { table: map_place(table, map_local), handle: op_map(handle) },
+                Rvalue::TableGet { table, handle } => Rvalue::TableGet { table: map_place(table, map_local), handle: op_map(handle) },
+                Rvalue::TableGetAt { table, dense_index } => Rvalue::TableGetAt { table: map_place(table, map_local), dense_index: op_map(dense_index) },
+                Rvalue::TableHandleAt { table, dense_index } => Rvalue::TableHandleAt { table: map_place(table, map_local), dense_index: op_map(dense_index) },
                 Rvalue::ColumnsLen { columns } => Rvalue::ColumnsLen { columns: map_place(columns, map_local) },
                 Rvalue::ColumnsCap { columns } => Rvalue::ColumnsCap { columns: map_place(columns, map_local) },
-                Rvalue::ColumnsGetAt { columns, index } => Rvalue::ColumnsGetAt { columns: map_place(columns, map_local), index: map_operand(index, map_local) },
+                Rvalue::ColumnsGetAt { columns, index } => Rvalue::ColumnsGetAt { columns: map_place(columns, map_local), index: op_map(index) },
                 Rvalue::ColumnsProject { columns, fields, mutable } => Rvalue::ColumnsProject { columns: map_place(columns, map_local), fields: fields.clone(), mutable: *mutable },
                 Rvalue::ColumnsViewLen { view } => Rvalue::ColumnsViewLen { view: map_place(view, map_local) },
                 Rvalue::ColumnsViewField { view, field_pos } => Rvalue::ColumnsViewField { view: map_place(view, map_local), field_pos: *field_pos },
@@ -3881,7 +3915,7 @@ fn remap_stmt_basic(stmt: &Statement, map_local: &impl Fn(LocalId) -> LocalId) -
             span: *span,
         },
         Statement::Swap { a, b, span } => Statement::Swap { a: map_place(a, map_local), b: map_place(b, map_local), span: *span },
-        Statement::Assert { cond, code, span } => Statement::Assert { cond: map_operand(cond, map_local), code: *code, span: *span },
+        Statement::Assert { cond, code, span } => Statement::Assert { cond: op_map(cond), code: *code, span: *span },
         Statement::StorageLive { local, span } => Statement::StorageLive { local: map_local(*local), span: *span },
         Statement::StorageDead { local, span } => Statement::StorageDead { local: map_local(*local), span: *span },
         other => other.clone(),

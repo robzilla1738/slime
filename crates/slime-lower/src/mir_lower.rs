@@ -55,6 +55,8 @@ mod patterns;
 mod callbacks;
 #[path = "fixed_clock.rs"]
 mod fixed_clock;
+#[path = "grad.rs"]
+mod grad;
 #[path = "numeric/matrices.rs"]
 mod matrices;
 #[path = "t10.rs"]
@@ -620,6 +622,7 @@ pub fn lower_to_mir_reusing_same_bindings_indexed(
         ctx.lower_tests();
     }
     ctx.finish_clock_callbacks();
+    ctx.finish_grads();
     ctx.attach_specialization_contracts();
     ctx.module.carried_type_transfer = slime_check::infer_type_transfer(hir);
     if !ctx.diagnostics.is_empty() {
@@ -697,6 +700,7 @@ pub fn lower_to_mir_reusing_owned(
         ctx.lower_tests();
     }
     ctx.finish_clock_callbacks();
+    ctx.finish_grads();
     ctx.attach_specialization_contracts();
     ctx.module.carried_type_transfer = slime_check::infer_type_transfer(hir);
     if !ctx.diagnostics.is_empty() {
@@ -938,6 +942,7 @@ fn lower_to_mir_reusing_inner(
         ctx.lower_tests();
     }
     ctx.finish_clock_callbacks();
+    ctx.finish_grads();
     ctx.attach_specialization_contracts();
     ctx.module.carried_type_transfer = slime_check::infer_type_transfer(hir);
     if !ctx.diagnostics.is_empty() {
@@ -1226,6 +1231,8 @@ pub(crate) struct MirLowerCtx<'a> {
     t10: t10::T10State,
     t12: conc::T12State,
     math_stubs: HashMap<(BuiltinSym, bool, bool), FuncId>,
+    grad_stubs: HashMap<FuncId, FuncId>,
+    pending_grads: Vec<(FuncId, FuncId, MirSpan)>,
     extern_call_stubs: HashMap<(slime_mir::ExternFnId, Vec<slime_mir::ExternArgMode>), FuncId>,
     embed_root: Option<std::path::PathBuf>,
     embed_sites: HashMap<MirSpan, (String, SrcSpan)>,
