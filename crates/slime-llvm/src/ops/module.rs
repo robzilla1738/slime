@@ -11,7 +11,8 @@ pub(crate) fn emit_module_inner(
 ) -> Result<EmittedModule, CodegenError> {
     let record_files = record_files.filter(|_| options.target == Target::Native);
     let trap_sources = trap_sources.or(sources);
-    let emit_trap_reports = options.target == Target::Native
+    let device = crate::freestanding::is_device(options);
+    let emit_trap_reports = options.target == Target::Native && !device
         && options.trap_mode == TrapMode::TrapCode;
     let mut trap_msgs = TrapMsgs::default();
     let mut explicit_roots: Vec<_> = options
@@ -83,6 +84,9 @@ pub(crate) fn emit_module_inner(
     } else {
         None
     };
+    if device {
+        crate::freestanding::validate(m_owned.as_ref().unwrap_or(module))?;
+    }
     let pgo_profile_opt = match &options.pgo {
         profile::PgoMode::Use(p) if options.target == Target::Native => {
             profile::validate_profile_for_target(p, &options.native_triple)

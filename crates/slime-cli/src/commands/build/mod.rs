@@ -867,7 +867,11 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 output.root().join(format!("lib{stem}.o"))
             } else {
                 let emitted = emit_build(&opts)?;
-                let mut lib_ir = rewrite_weak_trap_ir(&emitted.llvm_ir);
+                let mut lib_ir = if slime_llvm::freestanding::is_device(&opts) {
+                    emitted.llvm_ir
+                } else {
+                    rewrite_weak_trap_ir(&emitted.llvm_ir)
+                };
                 if let Some(source) = adapter_source {
                     lib_ir = slime_llvm::driver::link_c_entries_for_cpu(
                         &lib_ir,
