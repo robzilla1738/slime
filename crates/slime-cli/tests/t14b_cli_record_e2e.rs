@@ -559,7 +559,7 @@ fn vm_trace_redacts_secret_arguments_writes_and_output() {
     let dir = TempDir::new("private");
     fs::write(
         dir.path().join("private.slime"),
-        r#"pub fn fail(n: i32) -> i32 {
+        r#"pub fn fail(n: i32) -> i32 uses { Console } {
     let value = Secret.new(n)
     let revealed = value.expose_secret()
     println(revealed)

@@ -1181,6 +1181,7 @@ fn registered_function_contract_matches(previous: &Function, registered: &Functi
             .all(|(a, b)| (&a.value, a.certainty, a.origin) == (&b.value, b.certainty, b.origin))
         && previous.narrow_views == registered.narrow_views
         && previous.narrow_local_shapes == registered.narrow_local_shapes
+        && previous.secret_locals == registered.secret_locals
         && previous.ret_ty == registered.ret_ty
         && previous.gpu_io == registered.gpu_io
         && previous.return_loan_shared_mask == registered.return_loan_shared_mask

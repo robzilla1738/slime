@@ -421,6 +421,9 @@ pub struct Function {
     /// Recursive narrow storage shapes for locals/params containing tuples or
     /// arrays of tuples with narrow integer arrays.
     pub narrow_local_shapes: std::collections::BTreeMap<LocalId, NarrowShape>,
+    /// Owned locals holding or transitively containing `Secret<T>` material
+    /// that must be scrubbed with a non-elidable zero write on scope exit or return.
+    pub secret_locals: std::collections::BTreeSet<LocalId>,
     pub locals: Vec<LocalDecl>,
     pub ret_ty: Type,
     pub blocks: Vec<BasicBlock>,
@@ -1032,6 +1035,7 @@ impl Function {
             lexical_scopes: Vec::new(),
             narrow_views: Default::default(),
             narrow_local_shapes: Default::default(),
+            secret_locals: Default::default(),
             call_cleanup: Default::default(),
             trap_cleanup: Default::default(),
             locals: Vec::new(),

@@ -159,7 +159,7 @@ impl Taint {
 }
 
 /// Returns `true` if `ty` is or transitively contains a `Secret<T>` value.
-pub(crate) fn ty_contains_secret(hir: &HirModule, ty: &Ty) -> bool {
+pub fn ty_contains_secret(hir: &HirModule, ty: &Ty) -> bool {
     let mut visited = HashSet::new();
     ty_contains_secret_inner(hir, ty, &mut visited)
 }
@@ -231,6 +231,14 @@ fn ty_contains_secret_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefI
 
 /// Checks a module for `Secret<T>` misuse and secret-dependent timing leaks.
 pub(crate) fn check_module_secrets(hir: &HirModule, result: &mut CheckResult) {
+    // Incremental fast paths may restore prior diagnostics before re-running this
+    // whole-module pass; drop earlier E0335-E0338 entries so they never duplicate or go stale.
+    result.diagnostics.retain(|d| {
+        !matches!(
+            d.code.map(|c| c.as_str()),
+            Some("E0335" | "E0336" | "E0337" | "E0338")
+        )
+    });
     if !hir.has_secrets {
         return;
     }

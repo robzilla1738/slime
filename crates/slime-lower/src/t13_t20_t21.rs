@@ -4,8 +4,8 @@
 use slime_check::Ty;
 use slime_hir::{BuiltinSym, DefId, DefKind, HirCallArg, HirExpr, HirExprKind};
 use slime_mir::{
-    ConstValue, ExternArgMode, ExternFnDef, ExternFnId, FuncId, Function, MirIntrinsic, Operand,
-    Place, Rvalue, Span as MirSpan, Terminator, Type,
+    ConstValue, ExternArgMode, ExternFnDef, ExternFnId, FuncId, Function, LocalId, MirIntrinsic,
+    Operand, Place, Rvalue, Span as MirSpan, Statement, Terminator, Type,
 };
 use slime_syntax::ast::Literal;
 
@@ -366,5 +366,61 @@ impl<'a> MirLowerCtx<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Marks an owned local as requiring a non-elidable zero write on scope exit
+    /// or return when its static type is or transitively contains `Secret<T>`.
+    pub(super) fn mark_secret_local(&self, bc: &mut BodyCtx, local: LocalId, ty: &Ty) -> bool {
+        if !self.module.contains_secrets || matches!(bc.func.locals[local.index()].ty, Type::Ref { .. }) {
+            return false;
+        }
+        let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+        if !slime_check::ty_contains_secret(self.hir, &concrete) {
+            return false;
+        }
+        bc.func.secret_locals.insert(local)
+    }
+
+    /// Emits `StorageDead` for exiting `secret_locals` after saving `ret_val`
+    /// into a non-secret temporary whenever it reads one of the zeroed locals.
+    pub(super) fn emit_secret_exit_zeroes(
+        &mut self,
+        bc: &mut BodyCtx,
+        ret_val: Option<Operand>,
+        include_block_scopes: bool,
+        span: MirSpan,
+    ) -> Option<Operand> {
+        if bc.func.secret_locals.is_empty() {
+            return ret_val;
+        }
+        let mut locals = Vec::new();
+        if include_block_scopes {
+            for (_, scope) in bc.scope_drop_locals.iter().rev() {
+                for &ml in scope.iter().rev() {
+                    if bc.func.secret_locals.contains(&ml) && !locals.contains(&ml) {
+                        locals.push(ml);
+                    }
+                }
+            }
+        }
+        for i in (0..bc.func.param_count).rev() {
+            let ml = LocalId(i as u32);
+            if bc.func.secret_locals.contains(&ml) && !locals.contains(&ml) {
+                locals.push(ml);
+            }
+        }
+        if locals.is_empty() {
+            return ret_val;
+        }
+        let saved = ret_val.map(|op| match &op {
+            Operand::Copy(p) | Operand::Move(p) if locals.contains(&p.local) => {
+                self.materialize_cleanup_value(bc, op, span)
+            }
+            _ => op,
+        });
+        for ml in locals {
+            bc.emit(Statement::StorageDead { local: ml, span });
+        }
+        saved
     }
 }

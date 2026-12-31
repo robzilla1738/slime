@@ -438,6 +438,15 @@ impl<'a> MirLowerCtx<'a> {
                         } else {
                             t10::mark_moved_expr(bc, init);
                             t10::track_owned_local(&self.module, bc, ml);
+                            if let Some(ty) = self.check.expr_types.get(&init.id) {
+                                if self.mark_secret_local(bc, ml, ty) {
+                                    if let Some((_, drops)) = bc.scope_drop_locals.last_mut() {
+                                        if !drops.contains(&ml) {
+                                            drops.push(ml);
+                                        }
+                                    }
+                                }
+                            }
                             self.track_conc_local(bc, self.check.expr_types.get(&init.id), ml);
                         }
                         bc.emit(Statement::Assign {
@@ -454,23 +463,30 @@ impl<'a> MirLowerCtx<'a> {
                         // An anonymous binding owns the initializer until scope
                         // exit just like a named let. Reuse its result slot.
                         if let Operand::Move(place) = init_op {
+                            let is_secret = place.projections.is_empty()
+                                && self.check.expr_types.get(&init.id).is_some_and(|ty| {
+                                    self.mark_secret_local(bc, place.local, ty)
+                                });
                             let tracked = {
                                 let result = &mut bc.func.locals[place.local.index()];
-                                if place.projections.is_empty() && result.is_temporary && self.module.type_needs_drop(&result.ty) {
+                                if place.projections.is_empty() && result.is_temporary && (self.module.type_needs_drop(&result.ty) || is_secret) {
                                     result.name = "_".to_owned();
                                     result.is_temporary = false;
-                                    slime_mir::cleanup::type_has_user_drop(
-                                        &self.module,
-                                        &self.module.user_drops,
-                                        &result.ty,
-                                    )
+                                    is_secret
+                                        || slime_mir::cleanup::type_has_user_drop(
+                                            &self.module,
+                                            &self.module.user_drops,
+                                            &result.ty,
+                                        )
                                 } else {
-                                    false
+                                    is_secret
                                 }
                             };
                             if tracked {
                                 if let Some((_, drops)) = bc.scope_drop_locals.last_mut() {
-                                    drops.push(place.local);
+                                    if !drops.contains(&place.local) {
+                                        drops.push(place.local);
+                                    }
                                 }
                             }
                         }

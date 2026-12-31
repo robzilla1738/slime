@@ -57,6 +57,7 @@ fn can_inline_callback(module: &Module, f: &Function, fast_math: bool) -> bool {
         || !f.trap_cleanup.is_empty()
         || !f.narrow_views.is_empty()
         || !f.narrow_local_shapes.is_empty()
+        || !f.secret_locals.is_empty()
         || f.param_takes.iter().any(|&t| t)
         || module.unpacked_linear_temps.contains_key(&f.id)
         || f.blocks.is_empty()

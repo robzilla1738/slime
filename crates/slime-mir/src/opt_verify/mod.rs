@@ -213,6 +213,7 @@ fn structurally_identical(
     }
     if before.narrow_views != after.narrow_views
         || before.narrow_local_shapes != after.narrow_local_shapes
+        || before.secret_locals != after.secret_locals
     {
         return false;
     }

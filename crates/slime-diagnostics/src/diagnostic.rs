@@ -595,6 +595,11 @@ impl DiagnosticBag {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
+
+    /// Retains only diagnostics matching `predicate`, preserving order.
+    pub fn retain(&mut self, predicate: impl FnMut(&Diagnostic) -> bool) {
+        self.items.retain(predicate);
+    }
 }
 
 impl IntoIterator for DiagnosticBag {
