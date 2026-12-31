@@ -402,14 +402,14 @@ impl<'a> MirLowerCtx<'a> {
         } = &callee.kind
         {
             let active_did = self.resolve_active_def(*did);
-            if let Some(hfn) = self.hir.fns.get(&active_did).cloned() {
+            if let Some(hfn) = self.hir.fns.get(&active_did) {
                 if self.hir.def(active_did).is_some_and(|d| d.kind == slime_hir::DefKind::ExternFn) {
-                    if let Some(val) = self.lower_extern_call(bc, active_did, &hfn, args, call_hir_id, span) {
+                    if let Some(val) = self.lower_extern_call(bc, active_did, hfn, args, call_hir_id, span) {
                         return val;
                     }
                 }
-                if self.lookup_func(&active_did).is_some() || (callbacks::is_template(&hfn) && hfn.body.is_some()) {
-                    return self.lower_known_call(bc, &hfn, args, call_hir_id, span);
+                if self.lookup_func(&active_did).is_some() || (callbacks::is_template(hfn) && hfn.body.is_some()) {
+                    return self.lower_known_call(bc, hfn, args, call_hir_id, span);
                 }
             }
         }

@@ -57,13 +57,13 @@ impl<'a> MirLowerCtx<'a> {
                     .builtin_inherent_methods
                     .get(&(sym, method.to_owned()))
                 {
-                    if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
+                    if let Some(hfn) = self.hir.fns.get(&mid) {
                         let static_ok = !hfn.params.first().is_some_and(|p| p.name == "self");
                         if hfn.body.is_some() && (!is_static || static_ok) {
                             if is_static {
                                 return self.lower_known_call_with_recv(
                                     bc,
-                                    &hfn,
+                                    hfn,
                                     args,
                                     call_hir_id,
                                     Some(&recv_args),
@@ -80,7 +80,7 @@ impl<'a> MirLowerCtx<'a> {
                             actual.extend_from_slice(args);
                             return self.lower_known_call_with_recv(
                                 bc,
-                                &hfn,
+                                hfn,
                                 &actual,
                                 call_hir_id,
                                 Some(&recv_args),
@@ -229,9 +229,9 @@ impl<'a> MirLowerCtx<'a> {
             }
             if let HirExprKind::Path { res: Resolution::Def(did), .. } = &expr.kind {
                 if let Some(&mid) = self.resolve_method_def_id(*did, method, call_hir_id) {
-                    if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
+                    if let Some(hfn) = self.hir.fns.get(&mid) {
                         if self.lookup_func(&mid).is_some()
-                            || (callbacks::is_template(&hfn) && hfn.body.is_some())
+                            || (callbacks::is_template(hfn) && hfn.body.is_some())
                         {
                             let recv_args: Vec<Ty> = type_args
                                 .iter()
@@ -244,7 +244,7 @@ impl<'a> MirLowerCtx<'a> {
                                 .collect();
                             return self.lower_known_call_with_recv(
                                 bc,
-                                &hfn,
+                                hfn,
                                 args,
                                 call_hir_id,
                                 Some(&recv_args),
@@ -789,11 +789,11 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
             if let Some(&mid) = self.resolve_method_def_id(*did, method, call_hir_id) {
-                if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
+                if let Some(hfn) = self.hir.fns.get(&mid) {
                     if self.lookup_func(&mid).is_some()
-                        || (callbacks::is_template(&hfn) && hfn.body.is_some())
+                        || (callbacks::is_template(hfn) && hfn.body.is_some())
                     {
-                        return self.lower_known_call(bc, &hfn, args, call_hir_id, span);
+                        return self.lower_known_call(bc, hfn, args, call_hir_id, span);
                     }
                 }
             }
@@ -811,13 +811,13 @@ impl<'a> MirLowerCtx<'a> {
                 .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
             {
                 if let Some(&mid) = self.resolve_method_def_id(did, method, call_hir_id) {
-                    if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
+                    if let Some(hfn) = self.hir.fns.get(&mid) {
                         if self.lookup_func(&mid).is_some()
-                            || (callbacks::is_template(&hfn) && hfn.body.is_some())
+                            || (callbacks::is_template(hfn) && hfn.body.is_some())
                         {
                             return self.lower_known_call_with_recv(
                                 bc,
-                                &hfn,
+                                hfn,
                                 args,
                                 call_hir_id,
                                 Some(&recv_args),
