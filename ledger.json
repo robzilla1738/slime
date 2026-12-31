@@ -672,6 +672,17 @@
     "docs/v0.1.0/evidence/orders/F03"
    ]
   },
+  "M04": {
+   "agent": "helium-g08",
+   "branch": "v0.1.0/work/M04-spread-one-program-across-many-machines",
+   "since": "2026-12-31T21:49:10Z",
+   "until": "2027-01-01T09:49:10Z",
+   "writes": [
+    "crates/slime-cluster",
+    "docs/v0.1.0/evidence/orders/M04",
+    "packages/cluster"
+   ]
+  },
   "Q03": {
    "agent": "helium-y10",
    "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
