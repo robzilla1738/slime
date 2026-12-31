@@ -154,8 +154,28 @@ fn five_hundred_thousand_parked_tasks_under_1gb() {
 #[cfg(target_os = "linux")]
 fn linux_proc_kib(field: &str) -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    proc_status_kib(&status, field)
+}
+
+fn proc_status_kib(status: &str, field: &str) -> Option<u64> {
     let line = status.lines().find(|l| l.starts_with(field))?;
     line.split_whitespace().nth(1)?.parse::<u64>().ok()
+}
+
+#[test]
+fn proc_memory_readings_require_positive_kib() {
+    for field in ["VmRSS:", "VmHWM:"] {
+        let status = "Name:\ttask\nVmRSS:\t   42 kB\nVmHWM:\t   96 kB\n";
+        let expected = if field == "VmRSS:" { 42 } else { 96 };
+        assert_eq!(proc_status_kib(status, field), Some(expected));
+        assert_eq!(proc_status_kib("Name:\ttask\n", field), None);
+        for invalid in [
+            "0 kB", "-1 kB", "bad kB", "42", "42 MB", "42 kB extra", "18446744073709551616 kB",
+        ] {
+            let invalid_line = format!("{field}\t{invalid}\n");
+            assert_eq!(proc_status_kib(&invalid_line, field), None, "{invalid_line}");
+        }
+    }
 }
 
 #[test]
