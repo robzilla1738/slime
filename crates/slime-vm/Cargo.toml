@@ -10,5 +10,8 @@ slime-gpu = { path = "../slime-gpu" }
 slime-math = { path = "../slime-math" }
 slime-mir = { path = "../slime-mir" }
 
+[dev-dependencies]
+slime-test-allocator = { path = "../../tools/test-allocator" }
+
 [lints]
 workspace = true

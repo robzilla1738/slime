@@ -113,15 +113,21 @@ fn blind_failed_table_new_releases_budget() {
 
     let mut vm = Vm::new(&m);
     let _tok = vm.enter_memory_scope(u64::MAX / 2);
-    let err = vm
-        .call_by_name("big_tbl", vec![])
-        .expect_err("u32::MAX table must trap OOM");
+    let err = slime_test_allocator::fail_reservation::<u64, _>(u32::MAX as usize, || {
+        vm.call_by_name("big_tbl", vec![])
+    })
+    .expect_err("u32::MAX table must trap OOM");
     assert!(
         matches!(err, VmError::Trap { code: TrapCode::OutOfMemory, .. }),
         "expected OOM, got {err:?}"
     );
+    let stats = vm.memory_budget_stats();
+    assert!(
+        stats.peak_bytes >= u64::from(u32::MAX) * 8,
+        "table was never charged: {stats:?}"
+    );
     assert_eq!(
-        vm.memory_budget_stats().used_bytes,
+        stats.used_bytes,
         0,
         "failed TableNew leaked charged bytes into memory_budget"
     );

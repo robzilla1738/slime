@@ -425,12 +425,18 @@ fn blind_failed_table_new_must_release_budget() {
 
     let mut s = LiveSession::new(m, JitOptions::default()).expect("jit");
     let tok = s.enter_memory_scope(u64::MAX / 2);
-    let res = s.call_by_name("big_tbl", vec![]);
+    let res = slime_test_allocator::fail_reservation::<u64, _>(u32::MAX as usize, || {
+        s.call_by_name("big_tbl", vec![])
+    });
     let stats = s.memory_budget_stats();
     s.leave_memory_scope(tok);
     assert!(
         matches!(res, Err(CraneliftError::Trap { code: TrapCode::OutOfMemory, .. })),
         "expected OOM, got {res:?}"
+    );
+    assert!(
+        stats.peak_bytes >= u64::from(u32::MAX) * 8,
+        "table was never charged: {stats:?}"
     );
     assert_eq!(
         stats.used_bytes, 0,
