@@ -21,11 +21,11 @@
    - Enforces distinct-agent counting (`distinct_attempt_agents` recomputed from `attempts`), forbids `dedicated_three_attempts_complete == true` with `<3` distinct agents, requires `missing_attempts_count > 0` whenever `dedicated_three_attempts_complete == false`, rejects duplicate `linked_orders`, rejects `accepted + provisional > len(linked_orders)`, rejects `bool` in integer fields, and recomputes every `summary` rollup count from `rows[]`.
    - Scans all strings for personal paths (`/Users/`, `/home/<user>/`, `C:\Users\`, `C:/Users/`), emails, and secret tokens (`ghp_`, `github_pat_`, `sk-`, `AKIA`), and rejects absolute/`..`/backslash paths.
 2. **`build_moonshot_report.py`** — deterministic generator reading live `docs/v0.1.0/plan.json`, `origin/v0.1.0/ledger:ledger.json`, and real repository evidence files (zero fabricated commits, agents, or measurements) to produce:
-   - `results-macos-arm64.json` (`sha256: 06440d4cc2e6608397d28e490d3f833379c6996fe47e259c448e13c07d31e893`)
-   - `OWNER-DECISION-DOSSIER.md` (`sha256: fc7e65d417adec8a25928f8aa2d28691b03b0a2dbf54480ababc52690af391d6`)
-   - `manifest.json` (`sha256: abd86e603a5d80edb54d315453739aff7dc400e517fd878378d53a81c86adbe2`)
-3. **`verify_moonshot.py`** — independent fail-closed verifier checking `manifest.json` exact file set (6 required files, zero stray files, zero symlinks, exact SHA-256 digests), verbatim `plan.json` 45-gate match, live `git cat-file -e` existence for all `70` cited commits, safe repo-relative existence (no symlink/escape) for all cited evidence files, presence of all `45` rows in `OWNER-DECISION-DOSSIER.md`, and `owner_decision_approved == false`.
-4. **`test_moonshot.py`** — `11/11` unit and adversarial negative-control tests (dropped/renamed rows, relabelled `moonshot`/`required`, spoofed `met`/`overall_moonshot_column_passed`/`owner_decision_approved`, duplicate agent inflation, `missing_attempts_count == 0`, duplicate `linked_orders`, `accepted+provisional` overflow, rollup tampering, `bool`-as-`int`, duplicate JSON keys, `NaN`/`Infinity`, PII/secret/traversal leaks including `C:\Users\`, stray files, tampered manifest, fake 40-hex commit SHA).
+   - `results-macos-arm64.json` (`sha256: b1c52c77db73d0bd0bcd57e486a8a511449c71784d9b0c2541f00296e6239f91`)
+   - `OWNER-DECISION-DOSSIER.md` (`sha256: 90baf3cbc94cf202eaf82765c0e6c191e1b988c38577dce7076bf573da9c2006`)
+   - `manifest.json` (`sha256: b019f33c4cc1ae99486acc8c4bb5618e01d1618a0cfe73690e27bb1a687b2ea0`)
+3. **`verify_moonshot.py`** — independent fail-closed verifier checking `manifest.json` exact file set (6 required files, zero stray files, zero symlinks checked before ignoring `*.pyc`/`__pycache__`, exact SHA-256 digests), verbatim `plan.json` 45-gate match, live `git cat-file -e` existence for all `70` cited commits, safe repo-relative existence (no symlink/escape) for all cited evidence files, exact per-row cross-check of `OWNER-DECISION-DOSSIER.md` (`metric`, `status`, `acc/prov`, `distinct_attempt_agents`, `measured_commit[:8]`), and both `overall_moonshot_column_passed == false` and `owner_decision_approved == false`.
+4. **`test_moonshot.py`** — `12/12` unit and adversarial negative-control tests (dropped/renamed rows, relabelled `moonshot`/`required`, spoofed `met`/`overall_moonshot_column_passed`/`owner_decision_approved`, duplicate agent inflation, `missing_attempts_count == 0`, duplicate `linked_orders`, `accepted+provisional` overflow, rollup tampering, `bool`-as-`int`, duplicate JSON keys, `NaN`/`Infinity`, trailing-`\n` SHA, case-insensitive PII/secret/traversal leaks including `c:\users\...`, symlinked `*.pyc`, spoofed dossier row status with refreshed manifest, stray files, tampered manifest, fake 40-hex commit SHA).
 
 ## Commands
 
@@ -44,7 +44,7 @@ python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
   ```json
   {"blocked_external": 9, "commits_verified": 70, "files_verified": 6, "met": 0, "not_met": 1, "overall_moonshot_column_passed": false, "owner_decision_approved": false, "owner_decision_required": 45, "partial": 35, "rows_dedicated_three_attempts_complete": 0, "rows_with_three_distinct_linked_agents": 38, "total_rows": 45}
   ```
-- **`test_moonshot.py`:** `Ran 11 tests in 1.917s — OK` (exit `0`; caught and fixed a raw-string backslash regex bug for `C:\Users\` in `protocol.py` during author verification).
+- **`test_moonshot.py`:** `Ran 12 tests in 1.807s — OK` (exit `0`; includes Round 2 regressions for trailing-`\n` SHA, lowercase PII paths, symlinked `evil.pyc`, and dossier status spoofing; `A15` attribution updated to separate `X09 gpu.wasm` and `X06 orbit.wasm`).
 - **`verify_y12.py`:** `Y12_VERIFIED` (`files_verified: 6`, `blood_passed: false`, `rust_passed: false`, `adoption_gate_passed: false`, `loss_count: 9`, `prerequisites_checked: 18`, `journeys_checked: 12`, `blood_version_skew: true`).
 - **`swarm.py verify --against origin/v0.1.0/integration`:** clean (`177 work orders, 45 gates and 28 inherited tickets`).
 

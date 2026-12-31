@@ -1,7 +1,7 @@
 # Z06 Project Owner Decision Dossier — Scorecard Moonshot Column
 
 - **Base integration commit:** `c0dd7eca48c5c3cf84fe0f8c5941c8eca104c70b`
-- **Ledger commit:** `63c82086fe9074c8e7f25e9458069dcbdf719b1c`
+- **Ledger commit:** `aceff437b316e37548a8d997578ac06a120933a4`
 - **Host:** `Darwin 27.3.0 arm64 (single-host macOS ARM64)`
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)` · `Python 3.15.3`
 - **`overall_moonshot_column_passed`:** `false` (strictly honest — zero rows falsely marked `met`)
@@ -32,7 +32,7 @@
 | A12 | Dispatch Live | `partial` | 5/11 | 5 | `3c68820d` | F03 live 1,048,579-point run verified on M5 Max Metal 4 (rgb_exact=1, intermediate_rb=0, final_rb=64); matched native kernels vs @gpu emission remain open. | Provide reference graphics chips and complete @gpu codegen emission. |
 | A13 | Interactive applications | `partial` | 19/22 | 5 | `5ac80c96` | X06 Orbit (19,174 B gz, p95=3.40 ms <=4 ms) & mini.html (2,134 B gz) and Fluid soak passed Chrome; Notes <=16.67 ms across 3 browsers unrun. | Run interactive 3-browser + hardware IME/a11y verification. |
 | A14 | Real-time audio | `partial` | 16/22 | 5 | `5ac80c96` | Real-time audio engine verified offline/headless; <25% callback period p99.99 across native plugin/standalone/browser hosts open. | Provide physical audio interface and real-time host matrix. |
-| A15 | Small artifacts | `partial` | 16/23 | 5 | `5ac80c96` | Compact Wasm fixtures verified (e.g., X09 gpu.wasm 782 B raw / 446 B gz, orbit.wasm 739 B raw / 431 B gz); >=50% total deployment win on 2 apps open. | Run matched deployment-byte comparison against peers. |
+| A15 | Small artifacts | `partial` | 16/23 | 5 | `5ac80c96` | Compact Wasm fixtures verified (X09 gpu.wasm 782 B raw / 446 B gz; X06 orbit.wasm 739 B raw / 431 B gz); >=50% total deployment win on 2 apps open. | Run matched deployment-byte comparison against peers. |
 | A16 | Installation and growth | `partial` | 28/20 | 5 | `3c68820d` | Install & size checks landed; both kits <10 MB and CPU-only service <=16 MiB RSS full dependency-tree moonshot open. | Complete clean-room dual-host kit size audit. |
 | A17 | Compiler feedback | `partial` | 43/17 | 5 | `785c2ca6` | Compiler feedback benchmarks landed; 5/5/30/100/30 ms F100 budgets on 1M lines with measured fanout unreached. | Fund dedicated incremental-compiler scaling sprints toward 1M-line budgets. |
 | A18 | Edit through result | `partial` | 13/20 | 5 | `785c2ca6` | Edit-through-result improved; <=500 ms W7 / <=50 ms Studio / <=30 s CI and <=0.50 peer ratio on both hosts open. | Complete dual-host W7/Studio/CI timing campaign. |

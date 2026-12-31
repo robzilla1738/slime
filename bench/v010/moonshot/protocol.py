@@ -10,10 +10,10 @@ from typing import Any
 
 SCHEMA_VERSION = "slime.moonshot.report.v1"
 VALID_STATUSES = frozenset({"met", "partial", "not_met", "blocked_external"})
-HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 SECRET_OR_PII_RE = re.compile(
-    r"(/Users/|/home/[a-zA-Z0-9._-]+/|C:\\Users\\|C:/Users/"
+    r"((?i:/Users/|/home/[a-zA-Z0-9._-]+/|C:\\Users\\|C:/Users/)"
     r"|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}"
     r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"
 )

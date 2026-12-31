@@ -167,6 +167,47 @@ class TestMoonshotProtocol(unittest.TestCase):
             with self.assertRaises(ProtocolError):
                 verify_directory(dst, REPO_ROOT, check_git=True)
 
+    def test_trailing_newline_sha_lowercase_pii_symlink_pyc_and_dossier_spoof_rejected(self) -> None:
+        import hashlib
+        import os
+
+        # Trailing newline on 40-hex commit SHA
+        rep, gates = load_fixture()
+        rep["rows"][0]["measured_commit"] = "a" * 40 + "\n"
+        with self.assertRaises(ProtocolError):
+            validate_report(rep, gates)
+
+        # Lowercase PII paths
+        for bad in ("c:\\users\\alice\\work", "c:/users/alice/work", "/users/alice/work"):
+            rep_p, _ = load_fixture()
+            rep_p["rows"][0]["explained_limit"] = bad
+            with self.assertRaises(ProtocolError):
+                validate_report(rep_p, gates)
+
+        # Symlinked *.pyc inside moonshot dir
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "moonshot"
+            shutil.copytree(HERE, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            os.symlink("/etc/hosts", dst / "evil.pyc")
+            with self.assertRaises(ProtocolError):
+                verify_directory(dst, REPO_ROOT, check_git=False)
+
+        # Spoofed status in OWNER-DECISION-DOSSIER.md even with refreshed manifest.json
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "moonshot"
+            shutil.copytree(HERE, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            dp = dst / "OWNER-DECISION-DOSSIER.md"
+            txt = dp.read_text(encoding="utf-8")
+            spoofed = txt.replace("| A25 | Reason to switch | `not_met` |", "| A25 | Reason to switch | `met` |", 1)
+            self.assertNotEqual(txt, spoofed)
+            dp.write_text(spoofed, encoding="utf-8")
+            mp = dst / "manifest.json"
+            man = json.loads(mp.read_text(encoding="utf-8"))
+            man["files"]["OWNER-DECISION-DOSSIER.md"] = hashlib.sha256(dp.read_bytes()).hexdigest()
+            mp.write_text(json.dumps(man, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            with self.assertRaises(ProtocolError):
+                verify_directory(dst, REPO_ROOT, check_git=False)
+
 
 if __name__ == "__main__":
     unittest.main()

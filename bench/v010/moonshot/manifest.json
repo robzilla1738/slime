@@ -1,11 +1,11 @@
 {
   "files": {
-    "OWNER-DECISION-DOSSIER.md": "fc7e65d417adec8a25928f8aa2d28691b03b0a2dbf54480ababc52690af391d6",
-    "build_moonshot_report.py": "cabc07ab4784455e04551fd46b930a38a2642df65abc369e2ad727aa56121fcf",
-    "protocol.py": "3af53bc353e5efc201e0c806e9b9539a305b17dda742db1b8b1638f4ad86363a",
-    "results-macos-arm64.json": "06440d4cc2e6608397d28e490d3f833379c6996fe47e259c448e13c07d31e893",
-    "test_moonshot.py": "9385e49adcca2963cc614bf2b1ca74f1e218d6c97837c7793dbd3533aa52b681",
-    "verify_moonshot.py": "2b29b15e61bba4dedb6affd6a41292617a975814709f49eaa8494281ec819c3a"
+    "OWNER-DECISION-DOSSIER.md": "90baf3cbc94cf202eaf82765c0e6c191e1b988c38577dce7076bf573da9c2006",
+    "build_moonshot_report.py": "c4253d71fcfbc5b2d830721cd6255ef94ea2d264b1991602510c293aa79ee1eb",
+    "protocol.py": "33062362e5f31518bb6a8661478ce0aaa98ed978da04175153b8706808b135fa",
+    "results-macos-arm64.json": "b1c52c77db73d0bd0bcd57e486a8a511449c71784d9b0c2541f00296e6239f91",
+    "test_moonshot.py": "66daa8cc93526039b5f43200168f6f460b6c57ac981ac4722dfb4f9d32ac0272",
+    "verify_moonshot.py": "1dea0ad6d4820d3c0b22b41c7a0ad56ddec901b24232165f2012a303f239dd59"
   },
   "schema": "slime.moonshot.manifest.v1"
 }

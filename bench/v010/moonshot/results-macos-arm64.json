@@ -2,7 +2,7 @@
   "schema": "slime.moonshot.report.v1",
   "order": "Z06",
   "generated_at_base_commit": "c0dd7eca48c5c3cf84fe0f8c5941c8eca104c70b",
-  "ledger_commit": "63c82086fe9074c8e7f25e9458069dcbdf719b1c",
+  "ledger_commit": "aceff437b316e37548a8d997578ac06a120933a4",
   "host": "Darwin 27.3.0 arm64 (single-host macOS ARM64)",
   "compiler_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
   "python_version": "Python 3.15.3",
@@ -1729,7 +1729,7 @@
       "required": "On the registered fixtures, compute, parser and DSP Wasm <35,000 B raw, TS plus Wasm <50,000 B gzip, standalone showcase <1,000,000 B raw. Preserve the 14,520 B stripped Linux importer reference under its historical build recipe. No unassigned bytes.",
       "moonshot": "Policy Wasm <1 KiB, complete game <50 KiB gzip, HTTP service <100 KiB gzip, persistent service <200 KiB gzip. Beat matched total deployment bytes by \u226550% on two applications.",
       "status": "partial",
-      "best_result": "Compact Wasm fixtures verified (e.g., X09 gpu.wasm 782 B raw / 446 B gz, orbit.wasm 739 B raw / 431 B gz); >=50% total deployment win on 2 apps open.",
+      "best_result": "Compact Wasm fixtures verified (X09 gpu.wasm 782 B raw / 446 B gz; X06 orbit.wasm 739 B raw / 431 B gz); >=50% total deployment win on 2 apps open.",
       "measured_commit": "5ac80c963d9ccc89f9c745589334c41e1c3eb053",
       "host": "Darwin 27.3.0 arm64 (single-host macOS ARM64)",
       "evidence_paths": [

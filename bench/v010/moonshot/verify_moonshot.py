@@ -53,11 +53,13 @@ def verify_directory(target_dir: Path, repo_root: Path, check_git: bool = True) 
     if not isinstance(files, dict) or not files:
         raise ProtocolError("manifest.files must be non-empty object")
 
-    actual_names = {
-        p.name
-        for p in target_dir.iterdir()
-        if p.name not in ("manifest.json", "__pycache__") and not p.name.endswith(".pyc")
-    }
+    actual_names: set[str] = set()
+    for p in target_dir.iterdir():
+        if p.is_symlink():
+            raise ProtocolError(f"symlink rejected inside moonshot dir: {p.name}")
+        if p.name in ("manifest.json", "__pycache__") or p.name.endswith(".pyc"):
+            continue
+        actual_names.add(p.name)
     required_files = {
         "protocol.py",
         "build_moonshot_report.py",
@@ -107,12 +109,43 @@ def verify_directory(target_dir: Path, repo_root: Path, check_git: bool = True) 
 
     dossier_path = target_dir / "OWNER-DECISION-DOSSIER.md"
     dossier = dossier_path.read_text(encoding="utf-8")
-    for g in plan["gates"]:
-        gid = g["id"]
-        if f"| {gid} |" not in dossier:
-            raise ProtocolError(f"OWNER-DECISION-DOSSIER.md missing row {gid}")
+    if "`overall_moonshot_column_passed`:** `false`" not in dossier:
+        raise ProtocolError("OWNER-DECISION-DOSSIER.md must keep overall_moonshot_column_passed=false")
     if "`owner_decision_approved`:** `false`" not in dossier:
         raise ProtocolError("OWNER-DECISION-DOSSIER.md must keep owner_decision_approved=false")
+    row_by_id = {r["id"]: r for r in report["rows"]}
+    seen_dossier: set[str] = set()
+    for line in dossier.splitlines():
+        if not line.startswith("| A"):
+            continue
+        cols = [c.strip() for c in line.split("|")]
+        if len(cols) < 9:
+            raise ProtocolError(f"malformed dossier table row: {line!r}")
+        gid = cols[1]
+        if gid not in row_by_id:
+            raise ProtocolError(f"unknown dossier row: {gid!r}")
+        if gid in seen_dossier:
+            raise ProtocolError(f"duplicate dossier row: {gid}")
+        seen_dossier.add(gid)
+        r = row_by_id[gid]
+        exp_metric = r["metric"]
+        exp_status = f"`{r['status']}`"
+        exp_ap = f"{r['accepted_order_count']}/{r['provisional_order_count']}"
+        exp_agents = str(r["distinct_attempt_agents"])
+        exp_commit = f"`{r['measured_commit'][:8]}`"
+        if (
+            cols[2] != exp_metric
+            or cols[3] != exp_status
+            or cols[4] != exp_ap
+            or cols[5] != exp_agents
+            or cols[6] != exp_commit
+        ):
+            raise ProtocolError(
+                f"dossier row {gid} drifted from results-macos-arm64.json: got={cols[2:7]}"
+            )
+    if seen_dossier != set(row_by_id.keys()):
+        missing = sorted(set(row_by_id.keys()) - seen_dossier)
+        raise ProtocolError(f"OWNER-DECISION-DOSSIER.md missing rows: {missing}")
 
     return {
         "files_verified": len(files),
