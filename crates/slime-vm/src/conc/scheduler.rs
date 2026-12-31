@@ -135,6 +135,8 @@ pub(crate) struct VmSchedScope {
     pub(crate) timed_out: bool,
     pub(crate) live: usize,
     pub(crate) admitted: u64,
+    pub(crate) completed: usize,
+    pub(crate) cancelled_count: usize,
     pub(crate) cancelled: bool,
     pub(crate) traps: BTreeMap<u32, i32>,
     pub(crate) child_tasks: Vec<u32>,
@@ -155,6 +157,8 @@ impl VmSchedScope {
             timed_out: false,
             live: 0,
             admitted: 0,
+            completed: 0,
+            cancelled_count: 0,
             cancelled: false,
             traps: BTreeMap::new(),
             child_tasks: Vec::new(),
@@ -1001,12 +1005,13 @@ impl<'m> Vm<'m> {
             (code, eff_span, msg)
         });
         self.unwind_task_locks_with_poison(tid, poison);
-        let (scope_id_opt, pending_discard) = {
+        let (scope_id_opt, task_cancelled, pending_discard) = {
             let sched = self.scheduler.as_mut().expect("sched");
             let task = sched.tasks.get_mut(&tid).expect("task");
             if task.terminal {
                 return Ok(());
             }
+            let was_cancelled = task.cancelled;
             task.terminal = true;
             task.wait_kind = ParkedWaitKind::None;
             let wait_cleanup = task.wait.take().map(|w| {
@@ -1045,7 +1050,7 @@ impl<'m> Vm<'m> {
                     }
                 }
             }
-            (sid, discard)
+            (sid, was_cancelled, discard)
         };
 
         if let Some((discard_fn, ctx)) = pending_discard {
@@ -1065,6 +1070,11 @@ impl<'m> Vm<'m> {
             };
             if let Some(rc) = trap_rc {
                 scope.traps.entry(tid).or_insert(rc);
+            }
+            if task_cancelled {
+                scope.cancelled_count += 1;
+            } else if trap_rc.is_none() {
+                scope.completed += 1;
             }
             let should_cancel = trap_rc.is_some() && !scope.cancelled;
             if should_cancel {

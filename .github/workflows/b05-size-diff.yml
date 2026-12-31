@@ -1,0 +1,87 @@
+name: PR binary size diff by cause
+
+on:
+  pull_request:
+    branches: ['main', 'v0.1.0/integration']
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/v0.1.0/evidence/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: b05-size-diff-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  size-diff:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Checkout base commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || 'HEAD~1' }}
+          fetch-depth: 2
+          path: target/b05-base
+          persist-credentials: false
+      - name: Build base and head compilers
+        run: |
+          set -euo pipefail
+          docker build -t slime-qualification bench/v007/linux_x86_64
+          mkdir -p "$RUNNER_TEMP/cargo" target/b05-out
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+            -v "$RUNNER_TEMP/cargo:/cargo" -e CARGO_HOME=/cargo -e HOME=/tmp \
+            -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_INCREMENTAL=0 \
+            slime-qualification bash -ec '
+              for dir in target/b05-base .; do
+                (cd "$dir"
+                 cargo build --locked --release -p slime-cli
+                 ffi=crates/slime-net/ffi
+                 cargo build --offline --locked --release --manifest-path "$ffi/Cargo.toml" --target-dir "$ffi/target")
+              done
+            '
+      - name: Compute binary size diff by cause
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+            -e HOME=/tmp slime-qualification bash -ec '
+              BASE_SLIME=/work/target/b05-base/target/release/slime
+              HEAD_SLIME=/work/target/release/slime
+              OUT=/work/target/b05-out
+              mkdir -p "$OUT/hello/base" "$OUT/hello/head" "$OUT/dispatch/base" "$OUT/dispatch/head" "$OUT/shop/base" "$OUT/shop/head"
+              printf "pub fn main() -> i32 { 0 }\n" > "$OUT/hello.slime"
+              for pair in "hello:$OUT/hello.slime" "dispatch:/work/apps/dispatch/server/dispatch.slime" "shop:/work/apps/slime_shop/server/main.slime"; do
+                name="${pair%%:*}"
+                src="${pair#*:}"
+                "$BASE_SLIME" build "$src" --release --opt size --target native --out "$OUT/$name/base" --json > "$OUT/$name/base_build.json"
+                "$HEAD_SLIME" build "$src" --release --opt size --target native --out "$OUT/$name/head" --json > "$OUT/$name/head_build.json"
+                old_bin=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"size\"][\"artifact\"])" "$OUT/$name/base_build.json")
+                new_bin=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"size\"][\"artifact\"])" "$OUT/$name/head_build.json")
+                python3 -B /work/tools/size_attribution.py diff --slime "$HEAD_SLIME" "$old_bin" "$new_bin" \
+                  --old-source "$src" --source "$src" --json > "$OUT/${name}_diff.json"
+                {
+                  echo "### ${name}"
+                  python3 -B /work/tools/size_attribution.py diff --slime "$HEAD_SLIME" "$old_bin" "$new_bin" \
+                    --old-source "$src" --source "$src"
+                  echo
+                } >> "$OUT/summary.md"
+              done
+            '
+          cat target/b05-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload size diff artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: b05-size-diff
+          path: target/b05-out/*.json
+          if-no-files-found: error

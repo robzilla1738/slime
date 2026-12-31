@@ -229,10 +229,10 @@ class RawWsClient {
   }
 }
 
-async function launchRelay(emptyCwd, extraArgs = []) {
-  const child = spawn(RELAY_BIN, extraArgs, {
+async function launchRelay(emptyCwd, extraArgs = [], binPath = RELAY_BIN, extraEnv = {}) {
+  const child = spawn(binPath, extraArgs, {
     cwd: emptyCwd,
-    env: { PATH: process.env.PATH, SLIME_GRANT_NET: "loopback" },
+    env: { PATH: process.env.PATH, SLIME_GRANT_NET: "loopback", ...extraEnv },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";
@@ -584,6 +584,74 @@ async function main() {
     assert(stateAfterReconnect.seq > disconnectEvent.seq);
     assert.equal(stateAfterReconnect.counter, disconnectEvent.counter + 30);
 
+    // 3b. Optional real zero-code-change `--record-runtime` SLMRUN02 capture when RELAY_REC_BIN is set.
+    let nativeRecordCheck = null;
+    const relayRecBin = process.env.RELAY_REC_BIN;
+    if (relayRecBin) {
+      const recPath = join(offlineDir, "relay_live.slimerun");
+      const recTrace = "00-11223344556677889900aabbccddeeff-0011223344556677-01";
+      const recSrv = await launchRelay(emptyCwd, [], relayRecBin, { SLIME_RECORD_OUT: recPath });
+      try {
+        const sock = connect(recSrv.port, "127.0.0.1");
+        await new Promise((res, rej) => {
+          sock.once("connect", res);
+          sock.once("error", rej);
+        });
+        const wsKey = randomBytes(16).toString("base64");
+        sock.write(
+          `GET /relay HTTP/1.1\r\n` +
+          `Host: 127.0.0.1:${recSrv.port}\r\n` +
+          `Upgrade: websocket\r\n` +
+          `Connection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${wsKey}\r\n` +
+          `Sec-WebSocket-Version: 13\r\n` +
+          `Traceparent: ${recTrace}\r\n` +
+          `X-Request-Id: ws-live-1\r\n\r\n`
+        );
+        const upgrade = await new Promise((res, rej) => {
+          let acc = "";
+          sock.on("data", (c) => {
+            acc += c.toString("ascii");
+            if (acc.includes("\r\n\r\n")) res(acc);
+          });
+          sock.once("error", rej);
+        });
+        assert.match(upgrade, /^HTTP\/1\.1 101 /);
+        sock.destroy();
+        await recSrv.waitEvent((e) => e.event === "client_disconnect");
+      } finally {
+        await recSrv.stop("SIGTERM").catch(() => {});
+      }
+      const otlpOut = JSON.parse(
+        execFileSync(SLIME_BIN, ["observe", "export", recPath, "--format", "otlp", "--service", "relay-native"], {
+          encoding: "utf8",
+        })
+      );
+      const summaryOut = JSON.parse(
+        execFileSync(SLIME_BIN, ["observe", "export", recPath, "--format", "summary", "--service", "relay-native"], {
+          encoding: "utf8",
+        })
+      );
+      const spans = otlpOut.resourceSpans[0].scopeSpans[0].spans;
+      const wsRoot = spans.find((s) => s.name === "request ws-live-1");
+      assert.ok(wsRoot, "expected real native SLMRUN02 span for ws-live-1");
+      assert.equal(wsRoot.traceId, "11223344556677889900aabbccddeeff");
+      assert.equal(wsRoot.parentSpanId, "0011223344556677");
+      const statusSpan = spans.find(
+        (s) =>
+          s.name === "response_sent" &&
+          s.attributes.some((a) => a.key === "status" && a.value.stringValue === "101")
+      );
+      assert.ok(statusSpan, "expected response_sent 101 span from native recorder");
+      nativeRecordCheck = {
+        bytes: statSync(recPath).size,
+        archive_complete: summaryOut.archive_complete,
+        trace_id: wsRoot.traceId,
+        parent_span_id: wsRoot.parentSpanId,
+        spans_total: summaryOut.spans_total,
+      };
+    }
+
     const evidence = {
       schema_version: 1,
       workload: "relay_ws_native",
@@ -603,8 +671,9 @@ async function main() {
         reconnect_restored_state: stateAfterReconnect,
         sigterm_close_code: sigtermCloseCode,
         sigterm_exit: sigtermExit,
-        offline_slimerun_capture_source: "encoded from live Relay stderr client_disconnect event into SLMRUN02 (slime_runtime_record.c currently hooks Db events only)",
+        offline_slimerun_capture_source: "encoded from live Relay stderr client_disconnect event into SLMRUN02 (slime_runtime_record.c hooks Net HTTP RequestStart/ResponseSent/ClientDisconnect/HandleClose, marking HTTP 101 upgrades incomplete: ambiguous_response_framing without decoding WS frames in C)",
         offline_slimerun_rewind: rewindJson,
+        native_record_runtime_capture: nativeRecordCheck,
       },
       events: {
         state_before_disconnect: stateBeforeDisconnect,

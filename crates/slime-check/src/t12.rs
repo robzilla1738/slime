@@ -239,6 +239,41 @@ impl Checker<'_> {
         }
     }
 
+    /// Checks static inspection methods on the `TaskScope` namespace.
+    pub(super) fn check_task_scope_method(
+        &mut self,
+        method: &str,
+        type_args: &[slime_hir::HirType],
+        args: &[HirCallArg],
+        call_span: Span,
+    ) -> Ty {
+        let ret = match method {
+            "active" | "parked" | "completed" | "cancelled" | "limit" => Ty::Int(IntTy::Usize),
+            "is_cancelled" | "is_timed_out" => Ty::Bool,
+            "deadline_ns" => Ty::Int(IntTy::U64),
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(format!("unknown `TaskScope` method `{method}`"))
+                        .with_code("E0422")
+                        .with_primary(
+                            call_span,
+                            "expected active, parked, completed, cancelled, is_cancelled, is_timed_out, limit, or deadline_ns",
+                        ),
+                );
+                return Ty::Error;
+            }
+        };
+        if !type_args.is_empty() || !args.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error(format!("`TaskScope.{method}` takes no arguments or type arguments"))
+                    .with_code("E0422")
+                    .with_primary(call_span, "remove arguments"),
+            );
+            return Ty::Error;
+        }
+        ret
+    }
+
     /// Checks static constructors on `AtomicU64`, `AtomicBool`, `Chan`, and `Lock`.
     pub(super) fn check_t12_static_method(
         &mut self,

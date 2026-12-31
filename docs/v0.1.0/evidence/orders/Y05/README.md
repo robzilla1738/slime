@@ -181,3 +181,34 @@ rm -rf target .slime                                                            
   - `crates/slime-lower/src/conc/channels.rs:742` constructs `__lock_cb_*` with empty `needs` (disclosed; `p07` invokes `Clock.now_ns()` outside `lk.with`).
   - `crates/slime-gpu/src/cost.rs:386,697` charges `16 B` DRAM read per `Sample` (`0.050 ns` at `320 GB/s`) while defaulting `gpu_tex_samples_per_s` to `200e9` (`0.005 ns`), so `p19` uses `gpu_tex_samples_per_s: 20e9` matching `t22_gpu_core.rs:2612-2616`.
   - Still open: live native `<1%` recording overhead (depends on `record-perf` PR #221 / `T02`), live `docker`/`podman`/cloud serverless execution, hardware PMU cache-miss counters & live GPU timestamp queries (`G10`), and release gates (`A23`–`A26`).
+
+## Native Recording Correlation & Relay Auto-Build Follow-Up (`v0.1.0/fix/y05-relay-native-ops`)
+
+- **Runtime C changes:** **none** (zero edits under `runtime/`).
+- **Root-cause fixes:**
+  1. **`crates/slime-replay/src/observability.rs`:** `derive_telemetry` previously checked only top-level `payload.{traceparent,trace_id,tenant_id,tenant}`, ignoring `payload.headers` emitted by real `--record-runtime` native Slime binaries (`slime_runtime_record.c`). Added case-insensitive `extract_header_str` (skipping empty and `<REDACTED>` values) and helpers `extract_trace_ref` / `extract_tenant_ref` so real native `SLMRUN02` / `SLMRNG01` recordings correlate W3C `traceparent` (`traceId` + `parentSpanId`) and `x-tenant-id` automatically with zero app source edits. Added fail-first regression test `observability_extracts_traceparent_and_tenant_from_native_http_headers` in `crates/slime-replay/tests/y05_observability_and_profiler.rs` (failed with synthetic FNV hash `540fc517cf7963a06cdabe7282780f32` vs expected `4bf92f3577b34da6a3ce929d0e0e4736` before fix; passed after).
+  2. **`apps/relay/build.sh`, `apps/relay/verify.mjs`, `apps/relay/verify_ws.mjs`:** added `apps/relay/build.sh` so `apps/relay/out/relay.wasm` builds cleanly from `relay.slime` (keeping `/out/` gitignored per repo convention — zero tracked `.wasm` files); updated `verify.mjs` to auto-build `out/relay.wasm` if absent, raise Chrome DevTools wait from 8s to 25s with stderr diagnostics, and terminate/clean up Chrome temp dirs; corrected the stale comment in `verify_ws.mjs` claiming `slime_runtime_record.c` hooks `Db` events only and added optional `RELAY_REC_BIN` verification directly inspecting the real `--record-runtime` `SLMRUN02` capture via `slime observe export`. Zero bytes added to shipped client/server Relay assets.
+  3. **`bench/v010/y05/verify_native_ops.py` & `native-ops-macos-arm64.json`:** reproducible zero-code-change native Slime two-service trace (`edge` -> `slime_order --record-runtime`), native `relay_server --record-runtime` RFC 6455 upgrade trace, and paired busy-host overhead probe (`default` vs `--record-runtime`).
+- **Verified results (macOS ARM64, `rustc 1.100.1`, `LLVM 23.1.8`, `Python 3.15.3`, `Node v26.15.1`):**
+  ```sh
+  cargo test --locked --offline -p slime-replay --test y05_observability_and_profiler
+  # 5/5 passed (0.03s)
+  cargo clippy --locked --offline -p slime-replay --no-deps --all-targets -- -D warnings -A clippy::manual_is_multiple_of
+  # 0 warnings, 0 errors
+  rm -rf apps/relay/out && SLIME=<slime> node apps/relay/verify.mjs
+  # Built out/relay.wasm (1107 B raw / 635 B gzip9); PASS bytes client=[12705,5440] server=[8906,3511] lag=236.01ms tick=870 rematch=true
+  python3 bench/v010/y05/verify_native_ops.py --slime <slime> ... --pairs 5 --json-out bench/v010/y05/native-ops-macos-arm64.json
+  # two_service_native_trace: archive_complete=true, correlated_hops=4, failed_refs=["ord-bad-1","ord-miss-1"], redacted_keys=["body","headers.authorization","headers.cookie"], tenant_requests={alpha:2,bravo:2}, tenant_errors={bravo:2}, isolation_ok=true
+  # relay_native_record_trace: recording_bytes=2074, trace_id=5555...6666, parent_span_id=7777...8888, spans_total=6, archive_complete=false (ambiguous_response_framing)
+  # busy-host overhead (load1=17.27, 5x200 POST /import): c=1 default 1895.86 vs record 1792.09 rps (median +3.9%); c=4 default 3974.71 vs record 3783.0 rps (median +1.62%); quiet_host_under_1pct_qualified=false
+  RELAY_BIN=<relay-def> RELAY_REC_BIN=<relay-rec> SLIME_BIN=<slime> node apps/relay/verify_ws.mjs
+  # PASS relay_ws_native (171832 B, libSystem.B.dylib only, frag/ping/bin/backpressure/close=1000/reconnect=42/sigterm=1001/rewind=ok, native_record_runtime_capture verified)
+  slime test apps/relay/relay.slime          # 1/1 pass (29.51 ms)
+  node --test apps/order_service/ops/ops.test.mjs  # 5/5 pass (770.10 ms)
+  python3 -m unittest tools/dist/test_y05_ops.py   # 9/9 OK (1.558 s)
+  ```
+- **Still open (honest status):**
+  - Quiet-host `<1%` live native recording overhead remains open for an idle host (`T02`); this shared host ran at `load1=17.27`.
+  - `slime_runtime_record.c` marks HTTP `101 Switching Protocols` WebSocket upgrades `incomplete_reason: "ambiguous_response_framing"` without decoding RFC 6455 frames in C (no `runtime/` edits in this PR).
+  - Live `slime_order` startup DB init emits events under `request_id: "native"` (flagged `slow` on this loaded host).
+  - Real container daemon / cloud request-driven host, hardware PMU/GPU timestamp collection (`G10`), cross-OS runs, and `A23`–`A26` remain open.

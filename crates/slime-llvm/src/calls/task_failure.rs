@@ -354,6 +354,10 @@ impl FnEmitter<'_> {
     }
 
     fn worker_return_zero(&mut self) {
+        if self.coro_mode == Some(CoroMode::Native) {
+            let _ = writeln!(self.out, "  ret i32 0");
+            return;
+        }
         crate::limits::emit_return_restore(
             &mut self.out,
             self.opts.trap_mode,

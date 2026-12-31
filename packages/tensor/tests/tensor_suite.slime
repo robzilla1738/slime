@@ -1,0 +1,326 @@
+//! Comprehensive executable tests for `packages/tensor` across layouts, units,
+//! transposed/sliced/odd shapes, precision policies, stable reductions, sparse
+//! CSR algebra, FFT/DFT, linear solvers, inference block, and explicit routing.
+
+use tensor.error.{PrecisionPolicy, BoundaryMode, check_error_f64, check_error_f32_vs_f64}
+use tensor.units.{
+    meters, seconds, kilograms, add_m, velocity, accel, force, work, kinetic_energy,
+    Dim, UnitF64,
+}
+use tensor.layout.{TensorLayout, TensorF32, TensorF64, StaticVec, StaticMat, static_matmul}
+use tensor.ops.{
+    sum_neumaier_f64, sum_pairwise_f64, stats_welford_f64, l2_norm_f64,
+    logsumexp_f64, softmax_f64, gemm_f64, gemm_f32, bmm_f32,
+    stencil2d_3x3_f64, conv2d_nchw_f32, layernorm_rows_f64, inference_block_f64,
+}
+use tensor.sparse.{CsrF64}
+use tensor.transform.{ComplexVec, dft_1d_f64, fft_radix2_f64, fft_any_f64}
+use tensor.solver.{solve_lu_f64, solve_cholesky_f64, solve_cg_csr_f64}
+use tensor.graph.{TensorGraphNode, TensorGraphPlan}
+
+fn close(a: f64, b: f64, tol: f64) -> bool {
+    abs(a - b) <= tol
+}
+
+test "compile-time shapes, transpose law, and SI units" {
+    let a = StaticMat.from_rows([
+        [1.0f64, 2.0f64, 3.0f64],
+        [4.0f64, 5.0f64, 6.0f64],
+    ])
+    let b = StaticMat.from_rows([
+        [7.0f64, 8.0f64],
+        [9.0f64, 10.0f64],
+        [11.0f64, 12.0f64],
+    ])
+    let ab = static_matmul(a, b)
+    assert(close(ab.get(0usize, 0usize), 58.0f64, 1.0e-12f64))
+    assert(close(ab.get(0usize, 1usize), 64.0f64, 1.0e-12f64))
+    assert(close(ab.get(1usize, 0usize), 139.0f64, 1.0e-12f64))
+    assert(close(ab.get(1usize, 1usize), 154.0f64, 1.0e-12f64))
+
+    // (A * B)^T == B^T * A^T
+    let bt_at = static_matmul(b.transpose(), a.transpose())
+    let abt = ab.transpose()
+    let mut r = 0usize
+    while r < 2usize {
+        let mut c = 0usize
+        while c < 2usize {
+            assert(close(bt_at.get(r, c), abt.get(r, c), 1.0e-12f64))
+            c += 1usize
+        }
+        r += 1usize
+    }
+
+    let v1 = StaticVec.from_array([1.0e16f64, 1.0f64, -1.0e16f64])
+    let v2 = StaticVec.from_array([1.0f64, 2.0f64, 1.0f64])
+    assert(close(v1.dot(v2), 2.0f64, 1.0e-12f64))
+
+    let d = add_m(meters(6.0f64), meters(4.0f64))
+    let t = seconds(2.0f64)
+    let vel = velocity(d, t)
+    let acc = accel(vel, t)
+    let f = force(kilograms(3.0f64), acc)
+    let w = work(f, d)
+    let ke = kinetic_energy(kilograms(4.0f64), vel)
+    assert(close(vel.value, 5.0f64, 1.0e-12f64))
+    assert(close(f.value, 7.5f64, 1.0e-12f64))
+    assert(close(w.value, 75.0f64, 1.0e-12f64))
+    assert(close(ke.value, 50.0f64, 1.0e-12f64))
+
+    // Runtime unit mismatch rejected.
+    let um = UnitF64.new(5.0f64, Dim.length())
+    let us = UnitF64.new(2.0f64, Dim.time())
+    assert(um.add(us).is_err())
+    assert(um.div(us).dim.eq(Dim.velocity()))
+}
+
+test "dynamic layout bounds, slice, transpose, broadcast, and aliasing" {
+    assert(TensorLayout.contiguous_2d(0usize, 4usize).is_err())
+    assert(TensorLayout.contiguous_2d(50000usize, 50000usize).is_err())
+
+    let base = TensorLayout.contiguous_2d(6usize, 8usize).unwrap()
+    let s1 = base.slice_axis(0usize, 1usize, 3usize, 2usize).unwrap()
+    let s2 = s1.slice_axis(1usize, 2usize, 4usize, 1usize).unwrap()
+    assert(!s2.is_contiguous())
+    assert(s2.offset_2d(1usize, 2usize).unwrap() == 3usize * 8usize + 4usize)
+    assert(s2.offset_2d(3usize, 0usize).is_err())
+
+    // Aliasing check: overlapping slices vs disjoint rows.
+    let top = base.slice_axis(0usize, 0usize, 2usize, 1usize).unwrap()
+    let bot = base.slice_axis(0usize, 3usize, 2usize, 1usize).unwrap()
+    let mid = base.slice_axis(0usize, 1usize, 3usize, 1usize).unwrap()
+    assert(!top.may_alias(bot).unwrap())
+    assert(top.may_alias(mid).unwrap())
+
+    // Stride-0 broadcast.
+    let row = TensorLayout.contiguous_2d(1usize, 8usize).unwrap()
+    let bc = row.broadcast_to(3usize, [4usize, 5usize, 8usize, 1usize]).unwrap()
+    assert(bc.strides[0usize] == 0usize && bc.strides[1usize] == 0usize && bc.strides[2usize] == 1usize)
+}
+
+test "transposed, sliced, odd GEMM, BMM, stencil, and conv2d" {
+    // 5x7 backing, sliced to 3x4, multiplied transposed (4x3) * (3x2) -> (4x2)
+    let mut a_raw = Vec.new()
+    let mut i = 0usize
+    while i < 35usize {
+        a_raw.push((i + 1usize).to_f64() * 0.25f64)
+        i += 1usize
+    }
+    let a_base = TensorLayout.contiguous_2d(5usize, 7usize).unwrap()
+    let a_slice = a_base.slice_axis(0usize, 1usize, 3usize, 1usize).unwrap()
+        .slice_axis(1usize, 2usize, 4usize, 1usize).unwrap()
+    let a_t = a_slice.transpose_last2().unwrap()
+    let ta = TensorF64.from_vec(a_t, take a_raw).unwrap()
+
+    let mut b_raw = Vec.new()
+    let mut j = 0usize
+    while j < 6usize {
+        b_raw.push((j + 1usize).to_f64() - 2.5f64)
+        j += 1usize
+    }
+    let tb = TensorF64.from_vec(TensorLayout.contiguous_2d(3usize, 2usize).unwrap(), take b_raw).unwrap()
+    let mut tc = TensorF64.zeros_2d(4usize, 2usize).unwrap()
+    gemm_f64(ta, tb, mut tc, 2.0f64, 0.0f64).unwrap()
+
+    // Independent element (0, 0): 2 * (a[1,2]*(-1.5) + a[2,2]*(0.5) + a[3,2]*(2.5))
+    let expected_00 = 2.0f64 * ((10.0f64 * 0.25f64) * (-1.5f64) + (17.0f64 * 0.25f64) * 0.5f64 + (24.0f64 * 0.25f64) * 2.5f64)
+    assert(close(tc.get_2d(0usize, 0usize).unwrap(), expected_00, 1.0e-12f64))
+
+    // F32Strict vs F32Compensated policy check on odd GEMM (1x4 * 4x1) with cancellation.
+    let mut cfa = Vec.new()
+    cfa.push(1.0e8f32); cfa.push(1.0f32); cfa.push(-1.0e8f32); cfa.push(2.0f32)
+    let mut cfb = Vec.new()
+    cfb.push(1.0f32); cfb.push(1.0f32); cfb.push(1.0f32); cfb.push(1.0f32)
+    let tfa = TensorF32.from_vec(TensorLayout.contiguous_2d(1usize, 4usize).unwrap(), take cfa).unwrap()
+    let tfb = TensorF32.from_vec(TensorLayout.contiguous_2d(4usize, 1usize).unwrap(), take cfb).unwrap()
+    let mut c_strict = TensorF32.zeros_2d(1usize, 1usize).unwrap()
+    let mut c_comp = TensorF32.zeros_2d(1usize, 1usize).unwrap()
+    gemm_f32(tfa, tfb, mut c_strict, 1.0f32, 0.0f32, PrecisionPolicy.f32_strict()).unwrap()
+    gemm_f32(tfa, tfb, mut c_comp, 1.0f32, 0.0f32, PrecisionPolicy.f32_compensated()).unwrap()
+    // Strict left-to-right f32 drops 1.0 when added to 1e8; compensated recovers exact 3.0.
+    assert(close(c_strict.get_2d(0usize, 0usize).unwrap().to_f64(), 2.0f64, 1.0e-5f64))
+    assert(close(c_comp.get_2d(0usize, 0usize).unwrap().to_f64(), 3.0f64, 1.0e-5f64))
+
+    // LayerNorm and inference block determinism / finite check.
+    let mut ln_v = Vec.new()
+    ln_v.push(1.0f64); ln_v.push(2.0f64); ln_v.push(3.0f64); ln_v.push(4.0f64)
+    let ln_x = TensorF64.from_vec(TensorLayout.contiguous_2d(2usize, 2usize).unwrap(), take ln_v).unwrap()
+    let ln_y = layernorm_rows_f64(ln_x, [1.0f64, 1.0f64].as_slice(), [0.0f64, 0.0f64].as_slice(), 1.0e-5f64).unwrap()
+    assert(close(ln_y.get_2d(0usize, 0usize).unwrap() + ln_y.get_2d(0usize, 1usize).unwrap(), 0.0f64, 1.0e-12f64))
+
+    let mut x_v = Vec.new()
+    x_v.push(0.5f64); x_v.push(-0.25f64); x_v.push(0.75f64); x_v.push(1.0f64)
+    let mut w_id = Vec.new()
+    w_id.push(1.0f64); w_id.push(0.0f64); w_id.push(0.0f64); w_id.push(1.0f64)
+    let mut w_id2 = Vec.new()
+    w_id2.push(0.5f64); w_id2.push(0.0f64); w_id2.push(0.0f64); w_id2.push(0.5f64)
+    let mut w_id3 = Vec.new()
+    w_id3.push(0.25f64); w_id3.push(0.0f64); w_id3.push(0.0f64); w_id3.push(0.25f64)
+    let mut w1_v = Vec.new()
+    w1_v.push(1.0f64); w1_v.push(-1.0f64); w1_v.push(0.5f64); w1_v.push(0.5f64)
+    let mut w2_v = Vec.new()
+    w2_v.push(0.5f64); w2_v.push(0.25f64); w2_v.push(-0.25f64); w2_v.push(0.5f64)
+    let tx = TensorF64.from_vec(TensorLayout.contiguous_2d(2usize, 2usize).unwrap(), take x_v).unwrap()
+    let twq = TensorF64.from_vec(TensorLayout.contiguous_2d(2usize, 2usize).unwrap(), take w_id).unwrap()
+    let twk = TensorF64.from_vec(TensorLayout.contiguous_2d(2usize, 2usize).unwrap(), take w_id2).unwrap()
+    let twv = TensorF64.from_vec(TensorLayout.contiguous_2d(2usize, 2usize).unwrap(), take w_id3).unwrap()
+    let tw1 = TensorF64.from_vec(TensorLayout.contiguous_2d(2usize, 2usize).unwrap(), take w1_v).unwrap()
+    let tw2 = TensorF64.from_vec(TensorLayout.contiguous_2d(2usize, 2usize).unwrap(), take w2_v).unwrap()
+    let ib1 = inference_block_f64(tx, twq, twk, twv, tw1, tw2).unwrap()
+    let ib2 = inference_block_f64(tx, twq, twk, twv, tw1, tw2).unwrap()
+    let ib_err = check_error_f64(ib1.data.as_slice(), ib2.data.as_slice(), PrecisionPolicy.exact_bits()).unwrap()
+    assert(ib_err.within_policy)
+
+    // Batched BMM with broadcast B (batch=3, M=2, K=3, N=2)
+    let mut ba = Vec.new()
+    let mut p = 0usize
+    while p < 18usize { ba.push((p + 1usize).to_f32()); p += 1usize }
+    let mut bb = Vec.new()
+    let mut q = 0usize
+    while q < 6usize { bb.push((q + 1usize).to_f32() * 0.5f32); q += 1usize }
+    let b_broad = TensorLayout.contiguous_3d(1usize, 3usize, 2usize).unwrap()
+        .broadcast_to(3usize, [3usize, 3usize, 2usize, 1usize]).unwrap()
+    let tba = TensorF32.from_vec(TensorLayout.contiguous_3d(3usize, 2usize, 3usize).unwrap(), take ba).unwrap()
+    let tbb = TensorF32.from_vec(b_broad, take bb).unwrap()
+    let mut tbc = TensorF32.zeros_3d(3usize, 2usize, 2usize).unwrap()
+    bmm_f32(tba, tbb, mut tbc, 1.0f32, 0.0f32, PrecisionPolicy.f32_compensated()).unwrap()
+    // Batch 2, row 1, col 1: [16,17,18] dot [1, 2, 3] = 16+34+54 = 104
+    assert(close(tbc.get_3d(2usize, 1usize, 1usize).unwrap().to_f64(), 104.0f64, 1.0e-5f64))
+
+    // Stencil 3x3 on odd 3x3 constant field with Clamp preserves constant for unit sum kernel.
+    let mut img = Vec.new()
+    let mut u = 0usize
+    while u < 9usize { img.push(7.5f64); u += 1usize }
+    let timg = TensorF64.from_vec(TensorLayout.contiguous_2d(3usize, 3usize).unwrap(), take img).unwrap()
+    let w = [0.0f64, 0.25f64, 0.0f64, 0.25f64, 0.0f64, 0.25f64, 0.0f64, 0.25f64, 0.0f64]
+    let st = stencil2d_3x3_f64(timg, w, .Clamp).unwrap()
+    assert(close(st.get_2d(0usize, 0usize).unwrap(), 7.5f64, 1.0e-12f64))
+    assert(close(st.get_2d(2usize, 2usize).unwrap(), 7.5f64, 1.0e-12f64))
+
+    // NCHW conv2d with dilation=2, pad=1, stride=1 on odd 5x5 input with bias.
+    let mut cin_v = Vec.new()
+    let mut idx = 0usize
+    while idx < 25usize { cin_v.push(1.0f32); idx += 1usize }
+    let mut kw_v = Vec.new()
+    let mut kidx = 0usize
+    while kidx < 4usize { kw_v.push(2.0f32); kidx += 1usize }
+    let tin = TensorF32.from_vec(TensorLayout.contiguous_4d(1usize, 1usize, 5usize, 5usize).unwrap(), take cin_v).unwrap()
+    let tw = TensorF32.from_vec(TensorLayout.contiguous_4d(1usize, 1usize, 2usize, 2usize).unwrap(), take kw_v).unwrap()
+    let bias = [0.5f32]
+    let cout = conv2d_nchw_f32(tin, tw, Some(bias.as_slice()), 1usize, 1usize, 1usize, 1usize, 2usize, 2usize, PrecisionPolicy.f32_compensated()).unwrap()
+    assert(cout.layout.dims[2usize] == 5usize && cout.layout.dims[3usize] == 5usize)
+    // Interior (2,2) hits all 4 taps -> 4*2 + 0.5 = 8.5; corner (0,0) hits 1 tap -> 2.5
+    assert(close(cout.get_4d(0usize, 0usize, 2usize, 2usize).unwrap().to_f64(), 8.5f64, 1.0e-5f64))
+    assert(close(cout.get_4d(0usize, 0usize, 0usize, 0usize).unwrap().to_f64(), 2.5f64, 1.0e-5f64))
+}
+
+test "stable reductions, catastrophic cancellation, Welford, norm, and softmax" {
+    let cancel = [1.0e16f64, 1.0f64, -1.0e16f64]
+    assert(close(sum_neumaier_f64(cancel.as_slice()), 1.0f64, 1.0e-12f64))
+    assert(close(sum_pairwise_f64(cancel.as_slice()), 1.0f64, 1.0e-12f64))
+
+    let shifted = [1.0e9f64 + 1.0f64, 1.0e9f64 + 2.0f64, 1.0e9f64 + 3.0f64]
+    let ws = stats_welford_f64(shifted.as_slice()).unwrap()
+    assert(close(ws.mean, 1.0e9f64 + 2.0f64, 1.0e-6f64))
+    assert(close(ws.variance_sample(), 1.0f64, 1.0e-12f64))
+
+    let huge = [1.0e200f64, 1.0e200f64]
+    assert(close(l2_norm_f64(huge.as_slice()), sqrt(2.0f64) * 1.0e200f64, 1.0e186f64))
+
+    let logits = [1000.0f64, 1001.0f64, 1002.0f64]
+    let lse = logsumexp_f64(logits.as_slice()).unwrap()
+    let sm = softmax_f64(logits.as_slice()).unwrap()
+    let sm_sum = sum_neumaier_f64(sm.as_slice())
+    assert(close(lse, 1002.0f64 + log(1.0f64 + exp(-1.0f64) + exp(-2.0f64)), 1.0e-12f64))
+    assert(close(sm_sum, 1.0f64, 1.0e-13f64))
+}
+
+test "sparse CSR validation, SpMV, SpMM, transpose, FFT/DFT, and solvers" {
+    // Reject unsorted columns and out-of-bounds columns.
+    assert(CsrF64.new(2usize, 2usize, [0usize, 2usize, 2usize], [1usize, 0usize], [1.0f64, 2.0f64]).is_err())
+    assert(CsrF64.new(2usize, 2usize, [0usize, 1usize, 1usize], [2usize], [1.0f64]).is_err())
+
+    // 4x4 1D Poisson SPD tridiagonal: diag 2, off-diag -1.
+    let mut rp = Vec.new()
+    rp.push(0usize); rp.push(2usize); rp.push(5usize); rp.push(8usize); rp.push(10usize)
+    let mut ci = Vec.new()
+    ci.push(0usize); ci.push(1usize)
+    ci.push(0usize); ci.push(1usize); ci.push(2usize)
+    ci.push(1usize); ci.push(2usize); ci.push(3usize)
+    ci.push(2usize); ci.push(3usize)
+    let mut vals = Vec.new()
+    vals.push(2.0f64); vals.push(-1.0f64)
+    vals.push(-1.0f64); vals.push(2.0f64); vals.push(-1.0f64)
+    vals.push(-1.0f64); vals.push(2.0f64); vals.push(-1.0f64)
+    vals.push(-1.0f64); vals.push(2.0f64)
+    let csr = CsrF64.new(4usize, 4usize, take rp, take ci, take vals).unwrap()
+    let b = [1.0f64, 0.0f64, 0.0f64, 1.0f64]
+    let cg = solve_cg_csr_f64(csr, b.as_slice(), 1.0e-12f64, 50usize).unwrap()
+    let ax = csr.spmv(cg.x.as_slice()).unwrap()
+    let err = check_error_f64(ax.as_slice(), b.as_slice(), PrecisionPolicy.f64_ref()).unwrap()
+    assert(err.within_policy)
+
+    // FFT radix-2 vs DFT & Parseval on N=8, plus odd prime N=7 round-trip.
+    let sig8 = [1.0f64, -2.0f64, 3.0f64, 0.5f64, -1.5f64, 2.25f64, 0.0f64, -0.75f64]
+    let cv8 = ComplexVec.from_real(sig8.as_slice())
+    let f_fft = fft_radix2_f64(cv8, false).unwrap()
+    let f_dft = dft_1d_f64(cv8, false).unwrap()
+    let e_re = check_error_f64(f_fft.re.as_slice(), f_dft.re.as_slice(), PrecisionPolicy.f64_ref()).unwrap()
+    assert(e_re.within_policy)
+    assert(close(f_fft.energy() / 8.0f64, cv8.energy(), 1.0e-11f64))
+
+    let sig7 = [2.0f64, -1.0f64, 0.5f64, 3.0f64, -2.5f64, 1.25f64, 0.75f64]
+    let cv7 = ComplexVec.from_real(sig7.as_slice())
+    let back7 = fft_any_f64(fft_any_f64(cv7, false).unwrap(), true).unwrap()
+    let r7 = check_error_f64(back7.re.as_slice(), sig7.as_slice(), PrecisionPolicy.f64_ref()).unwrap()
+    assert(r7.within_policy)
+
+    // LU partial pivoting (zero leading diagonal!) and Cholesky SPD + negative control.
+    let mut lu_v = Vec.new()
+    lu_v.push(0.0f64); lu_v.push(2.0f64)
+    lu_v.push(3.0f64); lu_v.push(4.0f64)
+    let lu_m = TensorF64.from_vec(TensorLayout.contiguous_2d(2usize, 2usize).unwrap(), take lu_v).unwrap()
+    let lx = solve_lu_f64(lu_m, [4.0f64, 11.0f64].as_slice()).unwrap()
+    assert(close(lx[0usize], 1.0f64, 1.0e-12f64) && close(lx[1usize], 2.0f64, 1.0e-12f64))
+
+    let mut bad_spd = Vec.new()
+    bad_spd.push(1.0f64); bad_spd.push(2.0f64)
+    bad_spd.push(2.0f64); bad_spd.push(1.0f64)
+    let bm = TensorF64.from_vec(TensorLayout.contiguous_2d(2usize, 2usize).unwrap(), take bad_spd).unwrap()
+    assert(solve_cholesky_f64(bm, [1.0f64, 1.0f64].as_slice()).is_err())
+}
+
+test "explicit vendor/GPU routing policy and separate movement accounting" {
+    let exact_node = TensorGraphNode {
+        id: 1u32, op: .Gemm, batch: 1u64, m: 1024u64, n: 1024u64, k: 1024u64,
+        elem_bytes: 4u64, resident: false,
+        policy: PrecisionPolicy.exact_bits(), requested_route: .Auto,
+    }
+    let p_exact = TensorGraphPlan.build(exact_node, true, true, true).unwrap()
+    assert(p_exact.selected_route.label() == "scalar")
+    assert(p_exact.movement.upload_bytes == 0u64)
+
+    let vendor_missing = TensorGraphNode {
+        id: 2u32, op: .Gemm, batch: 1u64, m: 512u64, n: 512u64, k: 512u64,
+        elem_bytes: 4u64, resident: false,
+        policy: PrecisionPolicy.f32_strict(), requested_route: .VendorMps,
+    }
+    assert(TensorGraphPlan.build(vendor_missing, true, true, false).is_err())
+
+    let f64_metal = TensorGraphNode {
+        id: 3u32, op: .Gemm, batch: 1u64, m: 512u64, n: 512u64, k: 512u64,
+        elem_bytes: 8u64, resident: false,
+        policy: PrecisionPolicy.f64_ref(), requested_route: .GpuMetal,
+    }
+    assert(TensorGraphPlan.build(f64_metal, true, true, true).is_err())
+
+    let resident_gpu = TensorGraphNode {
+        id: 4u32, op: .Gemm, batch: 1u64, m: 1024u64, n: 1024u64, k: 1024u64,
+        elem_bytes: 4u64, resident: true,
+        policy: PrecisionPolicy.f32_compensated(), requested_route: .Auto,
+    }
+    let p_res = TensorGraphPlan.build(resident_gpu, true, true, true).unwrap()
+    assert(p_res.selected_route.label() == "gpu_metal")
+    assert(p_res.movement.upload_bytes == 0u64 && p_res.movement.readback_bytes == 0u64)
+    assert(p_res.movement.resident_bytes == 3u64 * 1024u64 * 1024u64 * 4u64)
+}

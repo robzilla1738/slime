@@ -280,7 +280,13 @@ impl<'a> FnEmitter<'a> {
                 let next = self.literals.len();
                 let id = self.literals.entry(bytes.clone()).or_insert(next);
                 let word = if self.opts.target == Target::Wasm32 { "i32" } else { "i64" };
-                let suffix = if self.worker.is_some() { ".worker" } else { "" };
+                let suffix = if self.coro_mode == Some(CoroMode::Native) {
+                    ".ncoro"
+                } else if self.worker.is_some() {
+                    ".worker"
+                } else {
+                    ""
+                };
                 Ok(format!("{{ ptr @.slime.str.{}.{id}{suffix}, {word} {} }}", self.f.id.0, bytes.len()))
             }
             Rvalue::Subslice { place, start, end, .. } => {

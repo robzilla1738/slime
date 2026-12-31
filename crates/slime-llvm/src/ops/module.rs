@@ -207,7 +207,7 @@ pub(crate) fn emit_module_inner(
         && !options.native_triple.starts_with("aarch64_be");
     let uses_wasm_sched =
         options.target == Target::Wasm32 && wasm_sched::module_uses_wasm_parked_waits(m);
-    let uses_alloc = uses_tables
+    let mut uses_alloc = uses_tables
         || uses_columns
         || module_uses_alloc(m)
         || (options.target == Target::Wasm32 && options.host_allocator)
@@ -787,7 +787,24 @@ entry:
     if uses_wasm_sched {
         wasm_sched::emit_scheduler_ir(&mut out, m, options.target);
     }
-    let coro_plan = uses_wasm_sched.then(|| wasm_coro::CoroPlan::analyze(m, &addr_taken_fns));
+    let coro_plan = if uses_wasm_sched {
+        Some(wasm_coro::CoroPlan::analyze(m, &addr_taken_fns))
+    } else if options.target == Target::Native && conc::module_uses_tasks(m) {
+        let p = wasm_coro::CoroPlan::analyze_native(m, options, &depth_plan, &func_track_stack);
+        (!p.native_roots.is_empty()).then_some(p)
+    } else {
+        None
+    };
+    let native_coro = coro_plan.as_ref().filter(|_| options.target == Target::Native);
+    if let Some(plan) = native_coro {
+        let uses_select = m.functions.iter().any(|f| matches!(f.intrinsic, Some(slime_mir::MirIntrinsic::ChanSelectWait)));
+        let already_now = uses_select || conc::module_uses_task_deadlines(m);
+        if !uses_alloc {
+            emit_allocator(&mut out, Target::Native);
+            uses_alloc = true;
+        }
+        native_coro::emit_native_coro_decls(&mut out, plan, already_now);
+    }
     let workers = task_failure::Workers::emit(
         &mut out,
         m,
@@ -797,7 +814,10 @@ entry:
         &depth_plan,
         &func_track_stack,
     );
-    conc::emit_conc_helpers(&mut out, m, options, &workers);
+    conc::emit_conc_helpers(&mut out, m, options, &workers, native_coro);
+    if let Some(plan) = native_coro {
+        native_coro::emit_native_coro_helpers(&mut out, m, plan);
+    }
     let mut module_facts = crate::facts::proved::analyze_module(
         m,
         options.target,
@@ -863,12 +883,42 @@ entry:
         let fn_facts = module_facts.for_fn(func.id);
         let attr_group = fn_attr_groups.get(&func.id).copied().unwrap_or(0);
         if let Some(plan) = coro_plan.as_ref().filter(|p| p.is_coro(func.id)) {
-            wasm_coro::emit_coro_and_wrapper(
+            if options.target == Target::Wasm32 {
+                wasm_coro::emit_coro_and_wrapper(
+                    &mut out,
+                    m,
+                    func,
+                    options,
+                    plan,
+                    &mut tbaa,
+                    fn_facts,
+                    attr_group,
+                    &mut slice_checks,
+                    &mut pending_retain_fns,
+                    &sroa_enum_rets,
+                    &layouts,
+                    &mut trap_table,
+                    sources,
+                    trap_sources,
+                    emit_trap_reports.then_some(&mut trap_msgs),
+                    fault_inject,
+                    record_files,
+                )?;
+                if let Some(start) = start {
+                    specializations.insert(func.name.clone(), EmissionCost {
+                        elapsed: start.elapsed(),
+                        ir_bytes: out.len() - offset,
+                    });
+                }
+                continue;
+            }
+            native_coro::emit_native_coro(
                 &mut out,
                 m,
                 func,
                 options,
                 plan,
+                &workers,
                 &mut tbaa,
                 fn_facts,
                 attr_group,
@@ -883,13 +933,6 @@ entry:
                 fault_inject,
                 record_files,
             )?;
-            if let Some(start) = start {
-                specializations.insert(func.name.clone(), EmissionCost {
-                    elapsed: start.elapsed(),
-                    ir_bytes: out.len() - offset,
-                });
-            }
-            continue;
         }
         let normal_iter = (!skip_normal).then_some(None);
         for worker in normal_iter.into_iter().chain(specialized.map(Some)) {
@@ -931,8 +974,10 @@ entry:
             });
         }
     }
-    if let Some(ref plan) = coro_plan {
-        plan.emit_helpers(&mut out, m, options);
+    if uses_wasm_sched {
+        if let Some(ref plan) = coro_plan {
+            plan.emit_helpers(&mut out, m, options);
+        }
     }
     for helper in pending_retain_fns {
         out.push_str(&helper);

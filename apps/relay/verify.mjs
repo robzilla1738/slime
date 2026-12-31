@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import { start, bytes } from "./server.mjs";
+import { fileURLToPath } from "node:url";
+
+const wasmPath = fileURLToPath(new URL("./out/relay.wasm", import.meta.url));
+if (!existsSync(wasmPath)) {
+  execFileSync("bash", [fileURLToPath(new URL("./build.sh", import.meta.url))], {
+    stdio: "inherit",
+  });
+}
+const { start, bytes } = await import("./server.mjs");
 
 const dir = mkdtempSync(tmpdir() + "/relay-");
 const game = await start(0, 180);
@@ -85,9 +93,12 @@ async function page(port) {
 }
 try {
   const port = (
-    await until(() =>
-      output.match(/DevTools listening on ws:\/\/127.0.0.1:(\d+)/),
-    )
+    await until(
+      () => output.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/),
+      25000,
+    ).catch((err) => {
+      throw Error(`${err.message}\nChrome stderr:\n${output}`);
+    })
   )[1];
   const a = await page(port);
   await a.shot("lobby");
@@ -149,7 +160,17 @@ try {
   assert.deepEqual(errors, []);
   console.log({ dir, bytes, lag, tick, rematch: true });
 } finally {
+  const exited = new Promise((resolve) => chrome.once("exit", resolve));
   chrome.kill();
+  await Promise.race([exited, sleep(3000)]);
+  if (chrome.exitCode === null && chrome.signalCode === null) {
+    chrome.kill("SIGKILL");
+    await exited;
+  }
   game.close();
-  console.log(dir);
+  if (process.env.RELAY_KEEP_SHOTS === "1") {
+    console.log(dir);
+  } else {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }

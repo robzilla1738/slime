@@ -253,7 +253,8 @@ struct slime_task_scope_t {
     st_scope_waiter_t *joiners;
     st_scope_waiter_t *submitters;
     slime_task_pool_t *pool;
-    size_t remaining;
+    size_t remaining, completed, cancelled_count;
+    uint64_t deadline_ns;
     size_t max_in_flight;
     size_t max_running;
     size_t running;
@@ -262,7 +263,7 @@ struct slime_task_scope_t {
     bool closed_world;
     bool deadlocked;
     bool cancelled;
-    bool has_trap;
+    bool has_trap, timed_out;
     slime_task_id_t trap_task;
     const char *trap_msg;
     uint8_t *trap_bytes;

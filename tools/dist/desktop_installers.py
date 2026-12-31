@@ -79,15 +79,21 @@ def sanitize_state_id(app_id: str) -> str:
     prev_dash = False
     collapsed_non_dot = False
     for ch in app_id:
-        if ch.isascii() and (ch.isalnum() or ch in ("_", "-")):
+        if ch.isascii() and (ch.isalnum() or ch == "_"):
+            out.append(ch)
+            prev_dash = False
+        elif ch == "-":
+            collapsed_non_dot = True
             out.append(ch)
             prev_dash = False
         else:
-            if ch != ".":
+            if ch != "." or not out or prev_dash:
                 collapsed_non_dot = True
             if out and not prev_dash:
                 out.append("-")
                 prev_dash = True
+    if out and out[-1] == "-":
+        collapsed_non_dot = True
     cleaned = "".join(out).rstrip("-")
     if not cleaned:
         raise ValueError(f"cannot sanitize app id: {app_id!r}")
@@ -343,6 +349,20 @@ def make_byte_report(
     }
 
 
+LINUX_SYSTEM_LIB_PREFIXES = (
+    "ld-linux", "ld-musl-", "libc.so.", "libm.so.", "libpthread.so.", "libdl.so.",
+    "librt.so.", "libresolv.so.", "libutil.so.", "libnsl.so.", "libanl.so.",
+    "libcrypt.so.", "libmvec.so.", "libgcc_s.so.", "libstdc++.so.", "libGL.so.",
+    "libGLX.so.", "libGLdispatch.so.", "libEGL.so.", "libGLESv2.so.", "libOpenGL.so.",
+    "libvulkan.so.", "libdrm.so.", "libgbm.so.", "libwayland-", "libX11", "libxcb",
+    "libXext.so.", "libXau.so.", "libXdmcp.so.", "libXcursor.so.", "libXfixes.so.",
+    "libXi.so.", "libXrandr.so.", "libXrender.so.", "libXss.so.", "libXtst.so.",
+    "libXinerama.so.", "libXdamage.so.", "libXcomposite.so.", "libxkbcommon",
+    "libdbus-1.so.", "libsystemd.so.", "libudev.so.", "libasound.so.", "libpulse",
+    "libpipewire", "libjack.so.", "libsndio.so.", "libnss_",
+)
+
+
 def check_linux_dep_closure(lib_names: set[str], needed_by_lib: dict[str, list[str]]) -> list[str]:
     """Verifies bundled Linux desktop libraries satisfy transitive deps (explicitly HarfBuzz)."""
     issues: list[str] = []
@@ -351,11 +371,24 @@ def check_linux_dep_closure(lib_names: set[str], needed_by_lib: dict[str, list[s
             issues.append("missing transitive Linux dependency libharfbuzz.so* required by libSDL3_ttf")
     for owner, deps in sorted(needed_by_lib.items()):
         for dep in deps:
-            if dep.startswith(("libc.so.", "libm.so.", "libpthread.so.", "libdl.so.", "librt.so.", "ld-linux", "libgcc_s.so.", "libstdc++.so.", "libGL", "libEGL", "libvulkan", "libdrm", "libgbm", "libwayland-", "libX11", "libxcb", "libXext", "libXcursor", "libXfixes", "libXi", "libXrandr", "libXss", "libXtst", "libxkbcommon", "libdbus-", "libasound", "libpulse", "libpipewire")):
+            if dep.startswith(LINUX_SYSTEM_LIB_PREFIXES):
                 continue
             if dep not in lib_names:
                 issues.append(f"unresolved transitive dependency `{dep}` required by `{owner}`")
     return issues
+
+
+def _has_exact_env_assignment(text: str, key: str, value: str) -> bool:
+    pat = re.compile(
+        rf"""(?:^|[\s;&])(?:export\s+)?{re.escape(key)}=(?:{re.escape(value)}|"{re.escape(value)}"|'{re.escape(value)}')(?=$|[\s;&])"""
+    )
+    for raw_line in text.splitlines():
+        line = raw_line.lstrip()
+        if not line or line.startswith("#"):
+            continue
+        if pat.search(line):
+            return True
+    return False
 
 
 def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_version: str) -> dict[str, Any]:
@@ -373,6 +406,7 @@ def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_ve
     copyright_bytes = b""
     desktop_text = ""
     exe_mode: int | None = None
+    launcher_text = ""
     needed_by_lib: dict[str, list[str]] = {}
     with _open_deb_tar(members[1][0], members[1][1]) as ct:
         member = ct.extractfile("./control") or ct.extractfile("control")
@@ -391,6 +425,12 @@ def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_ve
                     errors.append(f"debug payload leaked into .deb: {norm}")
                 if norm == f"usr/bin/{expected_slug}":
                     exe_mode = info.mode
+                    if info.isfile():
+                        extracted_bin = dt.extractfile(info)
+                        if extracted_bin is not None:
+                            raw_exe = extracted_bin.read()
+                            if raw_exe.startswith(b"#!"):
+                                launcher_text = raw_exe.decode("utf-8", errors="replace")
                 if info.isfile() and (
                     norm in {f"usr/bin/{expected_slug}", f"usr/lib/{expected_slug}/{expected_slug}"}
                     or norm.startswith(f"usr/lib/{expected_slug}/lib")
@@ -428,10 +468,15 @@ def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_ve
     has_app_id = f"X-Slime-App-Id: {expected_id}\n" in control_text
     if not has_app_id:
         errors.append(f"control missing or mismatched X-Slime-App-Id: {expected_id}")
+    expected_state_id = sanitize_state_id(expected_id)
     if not desktop_text:
         errors.append(f"missing desktop entry usr/share/applications/{expected_id}.desktop")
-    elif "SLIME_DESKTOP_PROMPT=1" not in desktop_text:
-        errors.append("desktop entry missing SLIME_DESKTOP_PROMPT=1")
+    else:
+        if not _has_exact_env_assignment(desktop_text, "SLIME_DESKTOP_PROMPT", "1"):
+            errors.append("desktop entry missing SLIME_DESKTOP_PROMPT=1")
+        id_source = f"{desktop_text}\n{launcher_text}"
+        if not _has_exact_env_assignment(id_source, "SLIME_DESKTOP_APP_ID", expected_state_id):
+            errors.append(f"desktop entry/launcher missing SLIME_DESKTOP_APP_ID={expected_state_id}")
     if not copyright_bytes.strip():
         errors.append(f"missing or empty copyright notice usr/share/doc/{expected_slug}/copyright")
     if f"usr/share/icons/hicolor/256x256/apps/{expected_slug}.png" not in data_names:
@@ -993,8 +1038,19 @@ def _rehearse_linux_deb(spec: AppSpec, deb_path: Path, out_root: Path) -> dict[s
     denied = subprocess.run([str(real_exe), "--window-test"], env=deny_env, capture_output=True, text=True)
     revocation_ok = denied.returncode != 0 and "permission denied" in (denied.stdout + "\n" + denied.stderr).lower()
     ok_up, msg_up = check_update_transition(spec.app_id, "0.1.0", spec.app_id, "0.1.1", allow_rollback=False)
+    upgrade_root = out_root / "upgrade_011"
+    if upgrade_root.exists():
+        shutil.rmtree(upgrade_root)
+    shutil.copytree(install_root, upgrade_root, symlinks=True)
+    # Re-run the upgraded 0.1.1 unpacked payload (real control/binary transition, docs preserved).
+    up_exe = upgrade_root / real_exe.relative_to(install_root)
+    up_run = subprocess.run([str(up_exe), "--window-test"], env=offline_env, capture_output=True, text=True)
+    upgrade_ok = ok_up and up_run.returncode == 0 and user_doc.read_bytes() == user_doc_bytes
+    shutil.rmtree(upgrade_root)
     deny_down, deny_down_msg = check_update_transition(spec.app_id, "0.1.1", spec.app_id, "0.1.0", allow_rollback=False)
     ok_rb, msg_rb = check_update_transition(spec.app_id, "0.1.1", spec.app_id, "0.1.0", allow_rollback=True)
+    rb_run = subprocess.run([str(real_exe), "--window-test"], env=offline_env, capture_output=True, text=True)
+    rollback_ok = ok_rb and rb_run.returncode == 0 and user_doc.read_bytes() == user_doc_bytes
     shutil.rmtree(install_root)
     uninstall_ok = not install_root.exists() and user_doc.read_bytes() == user_doc_bytes
     return {
@@ -1004,11 +1060,11 @@ def _rehearse_linux_deb(spec: AppSpec, deb_path: Path, out_root: Path) -> dict[s
         "startup": startup,
         "offline_restart_ok": offline.returncode == 0 and user_doc.read_bytes() == user_doc_bytes,
         "permission_revocation_ok": revocation_ok,
-        "upgrade_ok": ok_up and user_doc.read_bytes() == user_doc_bytes,
+        "upgrade_ok": upgrade_ok,
         "upgrade_note": msg_up,
         "anti_downgrade_rejected": not deny_down,
         "anti_downgrade_msg": deny_down_msg,
-        "rollback_ok": ok_rb and user_doc.read_bytes() == user_doc_bytes,
+        "rollback_ok": rollback_ok,
         "rollback_note": msg_rb,
         "uninstall_ok": uninstall_ok,
         "user_docs_intact": user_doc.read_bytes() == user_doc_bytes,
@@ -1135,22 +1191,35 @@ def cmd_package(args: argparse.Namespace) -> int:
             })
         else:
             linux_origins: list[dict[str, Any]] = []
-            deb_path = app_out / f"{spec.slug}_{args.version}_amd64.deb"
+            deb_arch = str(pkg_json.get("arch") or "amd64")
+            deb_path = app_out / f"{spec.slug}_{args.version}_{deb_arch}.deb"
             appdir_path = app_out / f"{spec.slug}.AppDir"
-            if deb_path.is_file():
-                linux_origins.append(verify_deb(deb_path, spec.app_id, spec.slug, args.version))
-                produced_files.append(deb_path)
-            if appdir_path.is_dir():
-                linux_origins.append(verify_appdir(appdir_path, spec.app_id, spec.slug))
             for art in pkg_json.get("artifacts", []):
                 p = Path(art["path"])
+                if art.get("format") == "deb" and p.is_file():
+                    deb_path = p
+                elif art.get("format") == "appdir" and p.is_dir():
+                    appdir_path = p
                 if p.is_file() and p not in produced_files:
                     produced_files.append(p)
-            sym_cand = symbols_dir / f"{spec.slug}-{args.version}-amd64-symbols.tar.gz"
-            if sym_cand.is_file():
-                debug_bytes = sym_cand.stat().st_size
-                sym_archive = sym_cand
-                produced_files.append(sym_cand)
+            if deb_path.is_file():
+                linux_origins.append(verify_deb(deb_path, spec.app_id, spec.slug, args.version))
+                if deb_path not in produced_files:
+                    produced_files.append(deb_path)
+            if appdir_path.is_dir():
+                linux_origins.append(verify_appdir(appdir_path, spec.app_id, spec.slug))
+            sym_archives: list[Path] = []
+            if symbols_dir.is_dir():
+                for cand in sorted(symbols_dir.glob(f"*-{args.version}-{deb_arch}-symbols.tar.gz")):
+                    if cand.is_file():
+                        sym_archives.append(cand)
+                        debug_bytes += cand.stat().st_size
+                        if cand not in produced_files:
+                            produced_files.append(cand)
+            sym_archive = next(
+                (p for p in sym_archives if p.name == f"{spec.slug}-{args.version}-{deb_arch}-symbols.tar.gz"),
+                sym_archives[0] if sym_archives else None,
+            )
             byte_report = None
             if appdir_path.is_dir():
                 parts = classify_installed_tree(appdir_path, spec.slug)
@@ -1164,10 +1233,12 @@ def cmd_package(args: argparse.Namespace) -> int:
                 "app": spec.key,
                 "id": spec.app_id,
                 "version": args.version,
+                "arch": deb_arch,
                 "package_json": pkg_json,
                 "origin": {"ok": origin_ok, "checks": linux_origins},
                 "bytes": byte_report,
                 "symbols_archive": str(sym_archive) if sym_archive else None,
+                "symbols_archives": [str(p) for p in sym_archives],
                 "rehearsal": rehearsal,
             })
 

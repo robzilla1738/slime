@@ -15,6 +15,12 @@ pub mod http1;
 #[cfg(feature = "std")]
 pub mod http2;
 #[cfg(feature = "std")]
+pub mod http3;
+#[cfg(feature = "std")]
+pub mod qpack;
+#[cfg(feature = "std")]
+pub mod quic;
+#[cfg(feature = "std")]
 pub mod rpc;
 #[cfg(feature = "std")]
 pub mod tls;
