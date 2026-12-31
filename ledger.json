@@ -676,16 +676,6 @@
    "since": "2026-12-31T19:58:17Z",
    "until": "2027-01-01T07:58:17Z"
   },
-  "Q07": {
-   "agent": "helium-q07",
-   "branch": "v0.1.0/work/Q07-reconcile-every-inherited-promise",
-   "since": "2026-12-31T19:50:48Z",
-   "until": "2027-01-01T07:50:48Z",
-   "writes": [
-    "docs/v0.1.0/traceability",
-    "tools/traceability"
-   ]
-  },
   "X08": {
    "agent": "helium-x08",
    "branch": "v0.1.0/work/X08-serve-an-end-to-end-product",
@@ -1185,5 +1175,18 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "Q07": {
+   "agent": "helium-q07",
+   "branch": "v0.1.0/work/Q07-reconcile-every-inherited-promise",
+   "commit": "6659559c1be712551cbb425124bb4d2413a40d11",
+   "evidence": "docs/v0.1.0/evidence/orders/Q07/README.md",
+   "since": "2026-12-31T19:50:48Z",
+   "submitted": "2026-12-31T20:03:07Z",
+   "writes": [
+    "docs/v0.1.0/traceability",
+    "tools/traceability"
+   ]
+  }
+ }
 }
