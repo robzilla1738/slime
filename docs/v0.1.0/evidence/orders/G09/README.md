@@ -26,3 +26,14 @@ Eight tests passed in 0.05 s. Clippy passed. The development test executable was
 Loss cases include pre-submission, in-flight, completed-prefix and pre-publication notifications. The controls cover zero work, suffix-only replay, cross-job and duplicate completions, numeric incompatibility, pinned failure, exhausted routes, invalid shape/type, shader rejection, impure work, one publication and a scalar trap at global lane four.
 
 The Metal case dispatched three lanes and saved their real readback. A second asynchronous dispatch was abandoned through the host loss path, followed by driver recovery and scalar continuation at lane three. All seven lanes agreed with independent wrapping arithmetic. This exercises real hardware and forced software loss. A physical unplug or reset remains open. A01, A03, A10–A15 and A19 retain their original release requirements. The full release matrix is reserved for a major milestone.
+
+## Independent dynamic-shape review
+
+On the same arm64 host, reviewer commit `244feb40` reproduced two failures. An equal-count matrix passed through a one-dimensional input and a three-byte device could receive an i32 buffer. The stale completion control passed. Build `8c0afaeb` checks shape compatibility, actual per-binding extents and declared capacity before selecting a device. A two-element dispatch limit on a six-i32 binding still requires 24 bytes. Pinning at 23 bytes now fails and at 24 bytes succeeds. A 23-byte output declaration also fails before launch.
+
+```fish
+env CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked --offline -p slime-lower --test g09_review_dynamic --test g09_recovery
+env CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo clippy --locked --offline --no-deps -p slime-vm -p slime-lower --lib --test g09_recovery --test g09_review_dynamic -- -D warnings
+```
+
+All twelve tests passed in 0.05 s aggregate test time and focused Clippy passed. The change adds one checked extent per binding during admission and no per-lane storage. The hardware checks above remain open.
