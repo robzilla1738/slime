@@ -123,11 +123,21 @@ fn package_release_locked_debug_std_modules_and_wasm_debug() {
 
     let obj = if cfg!(target_os = "macos") {
         out1.join("t07_pr198_pkg.dSYM/Contents/Resources/DWARF/t07_pr198_pkg")
+    } else if cfg!(target_os = "windows") {
+        out1.join("t07_pr198_pkg.pdb")
     } else {
         out1.join("t07_pr198_pkg.debug")
     };
     assert!(obj.exists(), "missing debug sidecar {}", obj.display());
-    dwarfdump_verify_no_unexpected_errors(&obj, true);
+    if cfg!(target_os = "windows") {
+        assert!(
+            std::fs::metadata(&obj).expect("stat pdb 1").len() > 0,
+            "empty pdb sidecar {}",
+            obj.display()
+        );
+    } else {
+        dwarfdump_verify_no_unexpected_errors(&obj, true);
+    }
 
     // Second locked build must stay clean and reproduce binary size.
     let out2 = dir.join("rel_dbg_2");
@@ -144,8 +154,13 @@ fn package_release_locked_debug_std_modules_and_wasm_debug() {
         .output()
         .expect("rel debug build 2");
     assert!(b2.status.success(), "{}", String::from_utf8_lossy(&b2.stderr));
-    let sz1 = std::fs::metadata(out1.join("t07_pr198_pkg")).expect("stat 1").len();
-    let sz2 = std::fs::metadata(out2.join("t07_pr198_pkg")).expect("stat 2").len();
+    let exe_name = if cfg!(target_os = "windows") {
+        "t07_pr198_pkg.exe"
+    } else {
+        "t07_pr198_pkg"
+    };
+    let sz1 = std::fs::metadata(out1.join(exe_name)).expect("stat 1").len();
+    let sz2 = std::fs::metadata(out2.join(exe_name)).expect("stat 2").len();
     assert_eq!(sz1, sz2, "repeated --release --locked --debug size mismatch");
 
     // Package --release --locked --debug --target web must also pass cleanly.
@@ -183,10 +198,20 @@ fn package_release_locked_debug_std_modules_and_wasm_debug() {
     opt_verify(&dev_out.join("t07_pr198_pkg.ll"));
     let dev_obj = if cfg!(target_os = "macos") {
         dev_out.join("t07_pr198_pkg.dSYM/Contents/Resources/DWARF/t07_pr198_pkg")
+    } else if cfg!(target_os = "windows") {
+        dev_out.join("t07_pr198_pkg.pdb")
     } else {
         dev_out.join("t07_pr198_pkg")
     };
-    dwarfdump_verify(&dev_obj);
+    if cfg!(target_os = "windows") {
+        assert!(
+            std::fs::metadata(&dev_obj).expect("stat dev pdb").len() > 0,
+            "missing or empty dev pdb {}",
+            dev_obj.display()
+        );
+    } else {
+        dwarfdump_verify(&dev_obj);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -220,19 +245,29 @@ fn single_file_release_debug_composites_and_unit_param_order() {
     opt_verify(&ll);
     let obj = if cfg!(target_os = "macos") {
         out.join("unit_comp.dSYM/Contents/Resources/DWARF/unit_comp")
+    } else if cfg!(target_os = "windows") {
+        out.join("unit_comp.pdb")
     } else {
         out.join("unit_comp.debug")
     };
-    // Release --debug sidecar on Linux can retain --gc-sections [0x1, 0x1) tombstone ranges
-    // under unified DWARF v4; keep rejecting all other DWARF error classes (e.g. .debug_str_offsets).
-    dwarfdump_verify_no_unexpected_errors(&obj, true);
-    if let Ok(dd) = Command::new("llvm-dwarfdump").arg("--debug-info").arg(&obj).output() {
-        assert!(dd.status.success(), "{}", String::from_utf8_lossy(&dd.stderr));
-        let dump = String::from_utf8_lossy(&dd.stdout);
-        assert!(dump.contains("\"S\""), "missing S");
-        assert!(dump.contains("\"E\""), "missing E");
-        assert!(dump.contains("\"ETag\""), "missing ETag");
-        assert!(dump.contains("\"EPayload\""), "missing EPayload");
+    if cfg!(target_os = "windows") {
+        assert!(
+            std::fs::metadata(&obj).expect("stat unit pdb").len() > 0,
+            "missing or empty pdb {}",
+            obj.display()
+        );
+    } else {
+        // Release --debug sidecar on Linux can retain --gc-sections [0x1, 0x1) tombstone ranges
+        // under unified DWARF v4; keep rejecting all other DWARF error classes (e.g. .debug_str_offsets).
+        dwarfdump_verify_no_unexpected_errors(&obj, true);
+        if let Ok(dd) = Command::new("llvm-dwarfdump").arg("--debug-info").arg(&obj).output() {
+            assert!(dd.status.success(), "{}", String::from_utf8_lossy(&dd.stderr));
+            let dump = String::from_utf8_lossy(&dd.stdout);
+            assert!(dump.contains("\"S\""), "missing S");
+            assert!(dump.contains("\"E\""), "missing E");
+            assert!(dump.contains("\"ETag\""), "missing ETag");
+            assert!(dump.contains("\"EPayload\""), "missing EPayload");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -211,23 +211,37 @@ int main(void) {{
 #[test]
 fn compile_native_debug_trap_site_and_task_runtime_stage_wrappers_cleanly() {
     let dir = unique_dir("debug_task_e2e");
-    let ir = r#"
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O0,
+        trap_mode: TrapMode::TrapSite,
+        ..Default::default()
+    };
+    let debug_flag = if opts.native_triple.contains("windows-msvc") {
+        "!{i32 2, !\"CodeView\", i32 1}"
+    } else {
+        "!{i32 7, !\"Dwarf Version\", i32 4}"
+    };
+    let ir = format!(
+        r#"target triple = "{}"
 declare void @__slime_trap_site(i32, i32, i64, i64) cold noreturn nounwind
 declare i32 @__slime_frame_push(i32) nounwind
 declare void @__slime_frame_restore(i32) nounwind
 
-define void @boom() nounwind {
+define void @boom() nounwind uwtable(sync) {{
   call void @__slime_trap_site(i32 2, i32 0, i64 1, i64 0)
   unreachable
-}
+}}
 
-!llvm.dbg.cu = !{!0}
-!llvm.module.flags = !{!2, !3}
+!llvm.dbg.cu = !{{!0}}
+!llvm.module.flags = !{{!2, !3}}
 !0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
 !1 = !DIFile(filename: "dbg.slime", directory: "/tmp")
-!2 = !{i32 7, !"Dwarf Version", i32 4}
-!3 = !{i32 2, !"Debug Info Version", i32 3}
-"#;
+!2 = {debug_flag}
+!3 = !{{i32 2, !"Debug Info Version", i32 3}}
+"#,
+        opts.native_triple
+    );
     let harness = r#"
 extern void boom(void);
 static void run_boom(void *p) { (void)p; boom(); }
@@ -238,13 +252,7 @@ int main(void) {
 }
 "#;
     let out = dir.join("dbg_task_bin");
-    let opts = CodegenOptions {
-        target: Target::Native,
-        opt_level: OptLevel::O0,
-        trap_mode: TrapMode::TrapSite,
-        ..Default::default()
-    };
-    let artifact = compile_native(ir, &out, &opts, Some(harness)).expect("compile debug TrapSite+task");
+    let artifact = compile_native(&ir, &out, &opts, Some(harness)).expect("compile debug TrapSite+task");
     assert!(
         artifact.debug_harness.is_some(),
         "expected debug shim harness path to be retained"

@@ -3,10 +3,36 @@
 //! default aggregate lowering can split the descriptor across the boundary.
 use super::super::*;
 
+fn is_win64(opts: &CodegenOptions) -> bool {
+    opts.target == Target::Native
+        && opts.native_triple.starts_with("x86_64-")
+        && opts.native_triple.contains("windows")
+}
+
 /// AAPCS64 passes a large composite by address, except for homogeneous
 /// floating aggregates. Above 16 bytes only three or four doubles can
-/// qualify in Slime's C representation. The callee copies into its local.
+/// qualify in Slime's C representation. Win64 passes every aggregate whose
+/// size is not in `{1, 2, 4, 8}` bytes indirectly by pointer (no `byval`).
+/// The callee copies into its local.
 pub(crate) fn indirect(m: &Module, ty: &Type, opts: &CodegenOptions) -> Option<String> {
+    if is_win64(opts) {
+        let aggregate = matches!(
+            ty,
+            Type::Struct(_)
+                | Type::Tuple(_)
+                | Type::Array(_, _)
+                | Type::Vec3
+                | Type::Vec4
+                | Type::Mat4
+        );
+        if aggregate {
+            let (sz, _) = llvm_type_size_align(m, ty, opts.target);
+            if sz > 0 && !matches!(sz, 1 | 2 | 4 | 8) {
+                return Some("ptr".into());
+            }
+        }
+        return None;
+    }
     if !uses_byval(m, ty, opts.target) {
         return None;
     }

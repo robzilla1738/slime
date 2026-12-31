@@ -48,6 +48,11 @@ pub(crate) fn emit_function(
         None => &ret_lty,
     };
     let mut params = abi::signature_with_facts(m, f, options, fn_facts);
+    let uwtable = if options.target == Target::Native && options.native_triple.contains("windows") {
+        " uwtable(sync)"
+    } else {
+        ""
+    };
 
     if let Some(eid) = f.extern_c {
         let ext = &m.extern_fns[eid.index()];
@@ -65,7 +70,7 @@ pub(crate) fn emit_function(
             .collect();
         let _ = writeln!(
             out,
-            "define internal {ret_hdr} @{}({}) nounwind #0 {{",
+            "define internal {ret_hdr} @{}({}) nounwind{uwtable} #0 {{",
             f.name,
             params.join(", ")
         );
@@ -93,7 +98,7 @@ pub(crate) fn emit_function(
         &f.name
     };
     if let Some(intr) = &f.intrinsic {
-        let _ = writeln!(out, "define internal {ret_hdr} @{name}({}) nounwind #0 {{", params.join(", "));
+        let _ = writeln!(out, "define internal {ret_hdr} @{name}({}) nounwind{uwtable} #0 {{", params.join(", "));
         let workers = IntrinsicWorkers { current: worker, all: all_workers };
         emit_intrinsic_function(out, m, f, options, intr, ret_hdr, workers);
         return Ok(());
@@ -141,7 +146,7 @@ pub(crate) fn emit_function(
     };
     let _ = writeln!(
         out,
-        "define {}{} @{}({}) nounwind{inline_attr} #{attr_group}{section_attr}{annotation}{prof_attr} {{",
+        "define {}{} @{}({}) nounwind{uwtable}{inline_attr} #{attr_group}{section_attr}{annotation}{prof_attr} {{",
         linkage,
         ret_hdr,
         name,

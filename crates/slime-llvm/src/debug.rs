@@ -62,6 +62,7 @@ pub(crate) struct DebugInfo<'a> {
     optimized: bool,
     target: Target,
     native: bool,
+    windows_msvc: bool,
     function: Span,
     scopes: Vec<(Span, usize)>,
     locations: HashMap<(u32, u32), usize>,
@@ -79,6 +80,7 @@ impl<'a> DebugInfo<'a> {
             optimized: opts.opt_level != OptLevel::O0,
             target: opts.target,
             native: opts.target == Target::Native,
+            windows_msvc: opts.target == Target::Native && opts.native_triple.contains("windows-msvc"),
             function: Span::synthetic(),
             scopes: Vec::new(),
             locations: HashMap::new(),
@@ -825,10 +827,14 @@ impl<'a> DebugInfo<'a> {
         if self.native {
             out.push_str("declare void @llvm.dbg.declare(metadata, metadata, metadata)\n");
         }
-        let dwarf = self.node("!{i32 2, !\"Dwarf Version\", i32 4}".into());
         let debug = self.node("!{i32 2, !\"Debug Info Version\", i32 3}".into());
+        let format_flag = if self.windows_msvc {
+            self.node("!{i32 2, !\"CodeView\", i32 1}".into())
+        } else {
+            self.node("!{i32 2, !\"Dwarf Version\", i32 4}".into())
+        };
         let _ = writeln!(out, "!llvm.dbg.cu = !{{!{}}}", self.unit);
-        let _ = writeln!(out, "!llvm.module.flags = !{{!{dwarf}, !{debug}}}");
+        let _ = writeln!(out, "!llvm.module.flags = !{{!{format_flag}, !{debug}}}");
         for (id, node) in self.nodes.iter().enumerate() {
             let _ = writeln!(out, "!{id} = {node}");
         }
