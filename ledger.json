@@ -660,17 +660,6 @@
   }
  },
  "active": {
-  "Q04": {
-   "agent": "helium-z02",
-   "branch": "v0.1.0/work/Q04-qualify-installations-and-devices",
-   "since": "2026-12-31T22:07:18Z",
-   "until": "2027-01-01T10:14:56Z",
-   "writes": [
-    "apps/plugin_editor_demo/native_bench/c_policy_host.c",
-    "bench/v010/q04",
-    "docs/v0.1.0/evidence/orders/Q04"
-   ]
-  },
   "Q08": {
    "agent": "helium-k01",
    "branch": "v0.1.0/work/Q08-run-change-to-result-trials",
@@ -1417,6 +1406,19 @@
     "bench/v010/speed_lab",
     "bench/v03/run_3way.mjs",
     "docs/v0.1.0/evidence/orders/Q03"
+   ]
+  },
+  "Q04": {
+   "agent": "helium-z02",
+   "branch": "v0.1.0/work/Q04-qualify-installations-and-devices",
+   "commit": "844cb5d5857b4967a72ce11dd6516f503f1e4410",
+   "evidence": "docs/v0.1.0/evidence/orders/Q04/README.md",
+   "since": "2026-12-31T22:07:18Z",
+   "submitted": "2026-12-31T22:17:00Z",
+   "writes": [
+    "apps/plugin_editor_demo/native_bench/c_policy_host.c",
+    "bench/v010/q04",
+    "docs/v0.1.0/evidence/orders/Q04"
    ]
   }
  }
