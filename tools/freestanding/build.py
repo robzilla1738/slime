@@ -75,7 +75,8 @@ def build(args, work):
     startup = work / "start.o"
     core = work / "core.o"
     program = work / "program.o"
-    run("clang", "-target", board.triple, *board.cpu, "-c",
+    mode = ["-DSAMPLE_TICK"] if args.input == "tick" else []
+    run("clang", "-target", board.triple, *board.cpu, *mode, "-c",
         DEVICE / f"{args.board}.S", "-o", startup)
     core_frames = compile_ir(board, DEVICE / "core.ll", core)
     app_frames = compile_ir(board, ir, program)
@@ -99,7 +100,7 @@ def build(args, work):
     if args.max_flash is not None and flash > args.max_flash:
         raise ValueError(f"flash size {flash} exceeds limit {args.max_flash}")
     report = {
-        "board": args.board, "target": board.triple, "interrupt_frame": board.interrupt_bytes,
+        "input": args.input, "board": args.board, "target": board.triple, "interrupt_frame": board.interrupt_bytes,
         "stack_reserved": args.stack, "stack_bound": bound,
         "frames": {"core": core_frames, "application": app_frames},
         "requires": sorted(imports), "undefined": unresolved, "flash_bytes": flash,
@@ -120,6 +121,7 @@ def main():
     parser.add_argument("--board", choices=BOARDS, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--stack", type=int, default=1024)
+    parser.add_argument("--input", choices=["uart", "tick"], default="uart")
     parser.add_argument("--max-flash", type=int)
     args = parser.parse_args()
     if args.stack <= 0 or args.stack % 16:

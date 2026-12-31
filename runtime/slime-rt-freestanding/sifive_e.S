@@ -124,10 +124,16 @@ timer_irq:
     addi sp, sp, 64
     mret
 
-fn uart_try_get
+fn device_sample
+#ifdef SAMPLE_TICK
+    li a0, 1
+    ret
+#else
     li t0, 0x10013000
     lw a0, 4(t0)
     ret
+
+#endif
 
 fn uart_put
     li t0, 0x10013000

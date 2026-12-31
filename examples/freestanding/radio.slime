@@ -1,0 +1,16 @@
+//! Serial radio modem receiver. A frame contains sync 0xA5, node, reading,
+//! and node XOR reading. The high byte reports the parser phase, with 4
+//! for a complete reading or 5 for a damaged frame.
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    let phase = state >> 24u32
+    if phase == 1u32 { return 0x02000000u32 | (sample << 8u32) }
+    if phase == 2u32 { return 0x03000000u32 | (state & 0xff00u32) | sample }
+    if phase == 3u32 {
+        let body = state & 0xffffu32
+        let expected = (body >> 8u32) ^ (body & 255u32)
+        if sample == expected { return 0x04000000u32 | body }
+        return 0x05000000u32
+    }
+    if sample == 165u32 { 0x01000000u32 } else { 0u32 }
+}

@@ -76,7 +76,11 @@ fn device_init
     cpsie i
     bx lr
 
-fn uart_try_get
+fn device_sample
+#ifdef SAMPLE_TICK
+    movs r0, #1
+    bx lr
+#else
     ldr r1, =0x40004000
     ldr r0, [r1, #4]
     tst r0, #2
@@ -84,6 +88,8 @@ fn uart_try_get
     ldrne r0, [r1]
     moveq.w r0, #-1
     bx lr
+
+#endif
 
 fn uart_put
     ldr r1, =0x40004000

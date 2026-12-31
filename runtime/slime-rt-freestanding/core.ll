@@ -8,7 +8,7 @@
 declare void @device_init()
 declare void @led(i32)
 declare void @uart_put(i32)
-declare i32 @uart_try_get()
+declare i32 @device_sample()
 declare i32 @step(i32, i32)
 declare void @halt() noreturn
 declare i32 @stack_watermark()
@@ -30,7 +30,7 @@ late:
   store atomic i32 %next, ptr @misses monotonic, align 4
   ret void
 poll:
-  %byte = call i32 @uart_try_get()
+  %byte = call i32 @device_sample()
   %present = icmp ult i32 %byte, 256
   br i1 %present, label %publish, label %done
 publish:
