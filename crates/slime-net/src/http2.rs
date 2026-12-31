@@ -1181,7 +1181,7 @@ impl H2Connection {
     }
 }
 
-fn validate_h2_headers(
+pub(crate) fn validate_h2_headers(
     headers: &[(String, String)],
     is_server: bool,
     is_trailer: bool,
