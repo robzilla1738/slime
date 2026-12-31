@@ -34,7 +34,10 @@ host. Neither script publishes a release.
   keeping the VM, numeric kernels and scheduler at release speed. Slime program
   optimization levels stay unchanged. Both platforms compress the complete
   sorted tar stream once using XZ preset 9 and verify a byte-for-byte round
-  trip before extraction. Identical sources remain independent files with
+  trip before extraction. The compact Linux compiler uses LLD's safe identical
+  code folding. Linux kits use XZ's standard x86 filter to compress relative
+  calls, which works with the same extraction command on both platforms.
+  Identical sources remain independent files with
   their own manifest entries.
 - On macOS, install the Xcode Command Line Tools for the SDK, Apple Clang
   (sufficient for native macOS builds and Metal shaders), system linker,

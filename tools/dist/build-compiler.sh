@@ -29,7 +29,11 @@ case "$profile" in
     build+=(--offline --config tools/dist/linux-kit.toml)
     case "$platform" in
       macos-arm64) build+=(--config tools/dist/macos-kit.toml) ;;
-      linux-x86_64) build+=(--config tools/dist/linux-x86-kit.toml) ;;
+      linux-x86_64)
+        # Let LLD fold identical sections only when their addresses are insignificant.
+        CARGO_ENCODED_RUSTFLAGS+=$'\x1f-Clink-arg=-Wl,--icf=safe'
+        build+=(--config tools/dist/linux-x86-kit.toml)
+        ;;
       *) echo "No compact compiler profile for $platform" >&2; exit 2 ;;
     esac
     ;;
