@@ -265,3 +265,55 @@ At merged rehearsal 6037e7cf7245e718db3f3fa475b31b86fd53c780, the
 macOS R15 SDK packed to 8,396,399 bytes and passed offline package examples,
 Dispatch, rollback and second-project vendoring. The fixed-source Linux
 size and timing result, including two open frozen limits, is recorded above.
+
+## Candidate 8 and preliminary measurements for named imports
+
+[Candidate 8 at 8cecbca3](https://github.com/robzilla1738/slime/actions/runs/52987505981/job/164061569188)
+failed one frozen limit. Across ten alternating pairs on the Ubuntu 24.04
+x86-64 runner, Shop check time had a median of 23.775 ms, 13.2% above the
+21.01 ms reference. The allowed increase is 2%. The median of the paired
+reference builds was 37.67 ms. All paired checks passed. The runner used
+an AMD EPYC 9V45, Rust 1.100.1 and Clang 23.1.8.
+
+```sh
+gh run view 52987505981 --repo robzilla1738/slime --job 164061569188 --log |
+  grep -E 'candidate shop check_ms|paired timing reference|frozen reference verdict|paired reference verdict'
+```
+
+[The named import change at 62852fc7](https://github.com/robzilla1738/slime/commit/62852fc716e4e25a36250ec5f35ecf75e86a4e58)
+indexes bundled function body spans at build time. The resolver checks each
+proposed omission against all methods and intrinsic helpers. It parses the
+complete module when the proof fails, a diagnostic appears, or the importer
+requests a glob. Package imports also return to the complete module when
+a second distinct root appears. Original source bytes and spans remain
+available for diagnostics.
+
+The table shows **preliminary component measurements** on a shared Apple
+M5 Max running macOS 27.3.1 and Rust 1.100.1. Each value is the median of
+12 alternating pairs of fresh parses followed by declaration pruning in
+the same release test process.
+
+| Named imports | Full parse and prune | Indexed parse and prune |
+|---|---:|---:|
+| Shop `std.http` | 3,495,583 ns | 1,141,229 ns |
+| Dispatch `std.utf8` | 1,236,708 ns | 348,833 ns |
+
+At 10d4a6df the new test failed to compile because the indexed resolver was
+absent. At 62852fc7 all 55 focused tests passed and focused Clippy passed
+with warnings denied. Tests compare selected syntax and original source
+spans with full parsing and exercise overloaded methods, private and public
+globs, multi-module imports, malformed input followed by repair, feature
+selection and target changes.
+
+Run these commands from the 62852fc7 worktree.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+cargo test --locked --offline -p slime-hir -p slime-pkg --test modules --test r18_import_bodies --test std_pruning --test std_prune_review_adversarial --test r18_check_skips_interfaces --test r18_std_second_root --test d06_multi_target_and_features --no-fail-fast
+cargo clippy --locked --offline -p slime-hir -p slime-pkg --test r18_import_bodies --test r18_std_second_root --no-deps -- -D warnings
+cargo test --release --locked --offline -p slime-hir --test r18_import_bodies -- --test-threads=1 --nocapture
+```
+
+The hosted end-to-end comparison remains open. The local trial excludes
+process launch and other compiler stages. The original workloads, release
+profile and limits still apply.
