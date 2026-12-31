@@ -678,6 +678,24 @@
     "docs/v0.1.0/evidence/orders/G10"
    ]
   },
+  "Q02": {
+   "agent": "helium-q07",
+   "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
+   "commit": "9f5cb796dbd0b4e173470afdcdc6bd117ac98ed0",
+   "evidence": "docs/v0.1.0/evidence/orders/Q02/README.md",
+   "returned": "Blind test crates/slime-lower/tests/q02_review_maple_adversarial.rs caught a real sibling JIT-reverification bug to liveness.rs: crates/slime-mir/src/cleanup/mod.rs:746 emits Operand::Copy(Place::local(p_local)) on non-Copy &mut T inside synthesized __slime_user_drop_0. On EVERY Slime program with impl Drop, slime run --backend vm and --backend native succeed (exit 0), while slime run --backend jit (VerifyMode::Full -> second verify_all) fails (exit 1, E_COPY_NON_COPY in __slime_user_drop_0). Fix cleanup/mod.rs:742-752 by reborrowing base into a temp &mut T local and passing Operand::Move(tmp), and verify user Drop under VerifyMode::Full (double verify_all).",
+   "since": "2026-12-31T20:04:13Z",
+   "submitted": "2026-12-31T20:44:10Z",
+   "until": "2027-01-01T08:51:36Z",
+   "writes": [
+    "bench/v008/conformance",
+    "bench/v008/semantics",
+    "crates/slime-mir/src/borrow/drops.rs",
+    "crates/slime-mir/src/borrow/liveness.rs",
+    "crates/slime-mir/tests",
+    "tools/check_jit_asan.sh"
+   ]
+  },
   "W03": {
    "agent": "helium-y03",
    "branch": "v0.1.0/work/W03-try-ten-thousand-futures-at-once",
@@ -1281,22 +1299,5 @@
    "second": "helium-spruce"
   }
  },
- "review": {
-  "Q02": {
-   "agent": "helium-q07",
-   "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
-   "commit": "9f5cb796dbd0b4e173470afdcdc6bd117ac98ed0",
-   "evidence": "docs/v0.1.0/evidence/orders/Q02/README.md",
-   "since": "2026-12-31T20:04:13Z",
-   "submitted": "2026-12-31T20:44:10Z",
-   "writes": [
-    "bench/v008/conformance",
-    "bench/v008/semantics",
-    "crates/slime-mir/src/borrow/drops.rs",
-    "crates/slime-mir/src/borrow/liveness.rs",
-    "crates/slime-mir/tests",
-    "tools/check_jit_asan.sh"
-   ]
-  }
- }
+ "review": {}
 }
