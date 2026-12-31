@@ -228,27 +228,28 @@ fn t07_100_composite_programs_release_dwarf() {
                 let file = pdir.join(format!("p{idx:02}_{fam}.slime"));
                 std::fs::write(&file, &src).expect("write src");
 
+                // Build `--lib` so exported `pub fn eval_prog` stays live under `-O3`
+                // instead of being constant-folded into `main()` and dead-stripped
+                // (macOS `dsymutil` removes dead DIEs; Linux `ld.lld` leaves `low_pc=0`
+                // tombstones with stale `.debug_loc` entries).
                 let build = Command::new(slime_bin())
                     .args([
                         "build",
                         file.to_str().expect("utf8"),
+                        "--lib",
                         "--release",
                         "--debug",
                         "--out",
                         out_dir.to_str().expect("utf8"),
                     ])
                     .output()
-                    .expect("build release --debug");
+                    .expect("build release --debug --lib");
                 assert!(
                     build.status.success(),
                     "build failed for p{idx:02}_{fam}: {}",
                     String::from_utf8_lossy(&build.stderr)
                 );
-                let sidecar = if cfg!(target_os = "macos") {
-                    out_dir.join(format!("p{idx:02}_{fam}.dSYM"))
-                } else {
-                    out_dir.join(format!("p{idx:02}_{fam}.debug"))
-                };
+                let sidecar = out_dir.join(format!("libp{idx:02}_{fam}.o.debug"));
                 let mut reqs = Vec::new();
                 for m in [
                     r#"{"seq":1,"type":"request","command":"initialize"}"#,

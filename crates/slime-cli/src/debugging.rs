@@ -657,27 +657,146 @@ fn parse_elf64_dwarf_sections(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, 
         .get(shstr_off..shstr_off.saturating_add(shstr_sz))
         .ok_or("truncated ELF shstrtab")?;
     let mut out = BTreeMap::new();
+    let mut section_names = Vec::with_capacity(e_shnum);
     for i in 0..e_shnum {
         let hdr = e_shoff.checked_add(i * e_shentsize).ok_or("ELF overflow")?;
         let sh_name = rd_u32(data, hdr).ok_or("bad sh_name")? as usize;
         let sh_type = rd_u32(data, hdr + 4).ok_or("bad sh_type")?;
         let sh_offset = rd_u64(data, hdr + 24).ok_or("bad sh_offset")? as usize;
         let sh_size = rd_u64(data, hdr + 32).ok_or("bad sh_size")? as usize;
-        if sh_type == 8 {
-            continue;
+        let name = shstr.get(sh_name..).map(|s| {
+            let nul = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+            String::from_utf8_lossy(&s[..nul]).into_owned()
+        });
+        if let Some(ref n) = name {
+            if sh_type != 8 && n.starts_with(".debug_") {
+                if let Some(body) = data.get(sh_offset..sh_offset.saturating_add(sh_size)) {
+                    out.insert(n.clone(), body.to_vec());
+                }
+            }
         }
-        let Some(name_slice) = shstr.get(sh_name..) else {
+        section_names.push(name);
+    }
+    apply_elf64_debug_relas(data, e_shoff, e_shentsize, e_shnum, &section_names, &mut out);
+    Ok(out)
+}
+
+/// Applies section-relative `.rela.debug_*` addends targeting other `.debug_*`
+/// sections so relocatable ELF64 `.o` / `.o.debug` sidecars resolve `DW_FORM_strp`
+/// and `DW_FORM_sec_offset` entries instead of reading offset `0`.
+fn apply_elf64_debug_relas(
+    data: &[u8],
+    e_shoff: usize,
+    e_shentsize: usize,
+    e_shnum: usize,
+    section_names: &[Option<String>],
+    out: &mut BTreeMap<String, Vec<u8>>,
+) {
+    let Some(e_machine) = rd_u16(data, 18) else {
+        return;
+    };
+    let (r32_a, r32_b, r64) = match e_machine {
+        62 => (10u32, 11u32, 1u32),    // x86_64: R_X86_64_32, 32S, 64
+        183 => (258u32, 258u32, 257u32), // aarch64: R_AARCH64_ABS32, ABS64
+        _ => return,
+    };
+    for i in 0..e_shnum {
+        let Some(hdr) = e_shoff.checked_add(i.saturating_mul(e_shentsize)) else {
             continue;
         };
-        let nul = name_slice.iter().position(|&c| c == 0).unwrap_or(name_slice.len());
-        let name = String::from_utf8_lossy(&name_slice[..nul]);
-        if name.starts_with(".debug_") {
-            if let Some(body) = data.get(sh_offset..sh_offset.saturating_add(sh_size)) {
-                out.insert(name.into_owned(), body.to_vec());
+        let (Some(sh_type), Some(sh_off), Some(sh_sz), Some(sh_link), Some(sh_info), Some(sh_ent)) = (
+            rd_u32(data, hdr + 4),
+            rd_u64(data, hdr + 24).map(|v| v as usize),
+            rd_u64(data, hdr + 32).map(|v| v as usize),
+            rd_u32(data, hdr + 40).map(|v| v as usize),
+            rd_u32(data, hdr + 44).map(|v| v as usize),
+            rd_u64(data, hdr + 56).map(|v| v as usize),
+        ) else {
+            continue;
+        };
+        // SHT_RELA == 4
+        if sh_type != 4 || sh_ent < 24 || sh_link >= e_shnum {
+            continue;
+        }
+        let Some(Some(target_name)) = section_names.get(sh_info) else {
+            continue;
+        };
+        if !target_name.starts_with(".debug_") {
+            continue;
+        }
+        let Some(target_buf) = out.get_mut(target_name) else {
+            continue;
+        };
+        let Some(sym_hdr) = e_shoff.checked_add(sh_link.saturating_mul(e_shentsize)) else {
+            continue;
+        };
+        let (Some(sym_type), Some(sym_off), Some(sym_sz), Some(sym_ent)) = (
+            rd_u32(data, sym_hdr + 4),
+            rd_u64(data, sym_hdr + 24).map(|v| v as usize),
+            rd_u64(data, sym_hdr + 32).map(|v| v as usize),
+            rd_u64(data, sym_hdr + 56).map(|v| v as usize),
+        ) else {
+            continue;
+        };
+        if sym_type != 2 || sym_ent < 24 {
+            continue;
+        }
+        let mut roff = sh_off;
+        let Some(rend) = sh_off.checked_add(sh_sz) else {
+            continue;
+        };
+        while roff.saturating_add(24) <= rend {
+            let (Some(r_offset), Some(r_info), Some(r_addend)) = (
+                rd_u64(data, roff).map(|v| v as usize),
+                rd_u64(data, roff + 8),
+                rd_u64(data, roff + 16).map(|v| v as i64),
+            ) else {
+                break;
+            };
+            roff += sh_ent;
+            let r_type = (r_info & 0xffff_ffff) as u32;
+            let sym_idx = (r_info >> 32) as usize;
+            let width = if r_type == r32_a || r_type == r32_b {
+                4usize
+            } else if r_type == r64 {
+                8usize
+            } else {
+                continue;
+            };
+            let Some(s_pos) = sym_idx.checked_mul(sym_ent).filter(|&p| p + 24 <= sym_sz) else {
+                continue;
+            };
+            let Some(s_off) = sym_off.checked_add(s_pos) else {
+                continue;
+            };
+            let (Some(&st_info), Some(st_shndx), Some(st_value)) = (
+                data.get(s_off + 4),
+                rd_u16(data, s_off + 6).map(usize::from),
+                rd_u64(data, s_off + 8),
+            ) else {
+                continue;
+            };
+            // STT_SECTION == 3; patch only references into another `.debug_*` section.
+            if (st_info & 0x0f) != 3 {
+                continue;
+            }
+            let Some(Some(sym_sec_name)) = section_names.get(st_shndx) else {
+                continue;
+            };
+            if !sym_sec_name.starts_with(".debug_") {
+                continue;
+            }
+            let val = (st_value as i128).saturating_add(i128::from(r_addend));
+            let Some(dst) = target_buf.get_mut(r_offset..r_offset.saturating_add(width)) else {
+                continue;
+            };
+            if width == 4 {
+                dst.copy_from_slice(&(val as u32).to_le_bytes());
+            } else {
+                dst.copy_from_slice(&(val as u64).to_le_bytes());
             }
         }
     }
-    Ok(out)
 }
 
 fn parse_macho64_dwarf_sections(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
