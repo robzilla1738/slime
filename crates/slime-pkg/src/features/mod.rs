@@ -90,20 +90,95 @@ pub fn validate_additive_manifest(manifest: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns normalized symmetric conflict pairs `(a, b)` with `a < b`.
+fn local_enables_closure(manifest: &Manifest) -> BTreeMap<String, BTreeSet<String>> {
+    let mut closure: BTreeMap<String, BTreeSet<String>> = manifest
+        .features
+        .iter()
+        .map(|(feat, spec)| {
+            let direct = spec
+                .enables
+                .iter()
+                .filter(|tok| manifest.features.contains_key(tok.as_str()))
+                .cloned()
+                .collect();
+            (feat.clone(), direct)
+        })
+        .collect();
+    let names: Vec<String> = closure.keys().cloned().collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for name in &names {
+            let cur: Vec<String> = closure[name].iter().cloned().collect();
+            for mid in cur {
+                let Some(nexts) = closure.get(&mid).cloned() else {
+                    continue;
+                };
+                let entry = closure.entry(name.clone()).or_default();
+                for n in nexts {
+                    if &n != name && entry.insert(n) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    closure
+}
+
+/// Returns transitively closed `(from, to)` local feature enablement edges (`from != to`).
+pub fn manifest_feature_enables(manifest: &Manifest) -> Vec<(String, String)> {
+    let closure = local_enables_closure(manifest);
+    let mut edges = Vec::new();
+    for (from, targets) in closure {
+        for to in targets {
+            if from != to {
+                edges.push((from.clone(), to));
+            }
+        }
+    }
+    edges
+}
+
+/// Returns normalized symmetric conflict pairs `(a, b)` with `a < b`, closed under
+/// transitive local `enables` (so if `a` enables `x` and `x` conflicts with `y`,
+/// `(a, y)` is also included).
 pub fn manifest_feature_conflicts(manifest: &Manifest) -> Vec<(String, String)> {
+    let closure = local_enables_closure(manifest);
+    let mut enabled_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (from, targets) in &closure {
+        enabled_by.entry(from.clone()).or_default().push(from.clone());
+        for to in targets {
+            enabled_by.entry(to.clone()).or_default().push(from.clone());
+        }
+    }
     let mut pairs = BTreeSet::new();
     for (feature, spec) in &manifest.features {
         for other in &spec.conflicts {
             if other == feature {
                 continue;
             }
-            let pair = if feature < other {
-                (feature.clone(), other.clone())
-            } else {
-                (other.clone(), feature.clone())
-            };
-            pairs.insert(pair);
+            let lefts = enabled_by
+                .get(feature)
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(feature));
+            let rights = enabled_by
+                .get(other)
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(other));
+            for a in lefts {
+                for b in rights {
+                    if a == b {
+                        continue;
+                    }
+                    let pair = if a < b {
+                        (a.clone(), b.clone())
+                    } else {
+                        (b.clone(), a.clone())
+                    };
+                    pairs.insert(pair);
+                }
+            }
         }
     }
     pairs.into_iter().collect()
@@ -181,10 +256,12 @@ pub fn build_target_context(
         },
     };
 
-    Ok(TargetContext::from_profile(profile, enabled_features.clone()).with_declared_features(
-        declared_feature_names(root_manifest),
-        manifest_feature_conflicts(root_manifest),
-    ))
+    Ok(TargetContext::from_profile(profile, enabled_features.clone())
+        .with_declared_features(
+            declared_feature_names(root_manifest),
+            manifest_feature_conflicts(root_manifest),
+        )
+        .with_feature_enables(manifest_feature_enables(root_manifest)))
 }
 
 /// Outcome of enabling a pair of package features simultaneously.

@@ -12,8 +12,10 @@ use std::fmt;
 
 pub use parse::{parse_cond_expr, parse_when_attr};
 pub use solver::{
-    covers_all, disjoint, first_counterexample, first_overlap, implies, is_satisfiable,
-    is_semantically_monotone, MAX_SOLVER_FEATURES,
+    covers_all, disjoint, disjoint_with_enables, first_counterexample,
+    first_counterexample_with_enables, first_overlap, first_overlap_with_enables, implies,
+    is_satisfiable, is_satisfiable_with_enables, is_semantically_monotone,
+    is_semantically_monotone_with_enables, MAX_SOLVER_FEATURES,
 };
 
 /// Canonical CPU architecture enum matching P08 `Arch`.
@@ -947,6 +949,8 @@ pub struct TargetContext {
     pub declared_features: Option<BTreeSet<String>>,
     /// Symmetric conflict pairs declared in `[features.<name>].conflicts`.
     pub feature_conflicts: Vec<(String, String)>,
+    /// Transitively closed `(from, to)` local feature enablement edges from `[features.<name>].enables`.
+    pub feature_enables: Vec<(String, String)>,
 }
 
 impl TargetContext {
@@ -957,6 +961,7 @@ impl TargetContext {
             features,
             declared_features: None,
             feature_conflicts: Vec::new(),
+            feature_enables: Vec::new(),
         }
     }
 
@@ -983,6 +988,12 @@ impl TargetContext {
     ) -> Self {
         self.declared_features = Some(declared);
         self.feature_conflicts = conflicts;
+        self
+    }
+
+    /// Attaches transitively closed local feature `enables` edges for exact solving.
+    pub fn with_feature_enables(mut self, enables: Vec<(String, String)>) -> Self {
+        self.feature_enables = enables;
         self
     }
 
@@ -1134,6 +1145,59 @@ impl TargetCond {
             Self::Not(inner) => !inner.eval_with_features(profile, features),
             Self::All(items) => items.iter().all(|c| c.eval_with_features(profile, features)),
             Self::Any(items) => items.iter().any(|c| c.eval_with_features(profile, features)),
+        }
+    }
+
+    /// Constant-folds all target and capability predicates against `profile`, leaving only
+    /// surviving feature predicates for that target.
+    pub fn simplify_for_profile(&self, profile: &TargetProfile) -> Self {
+        match self {
+            Self::Bool(b) => Self::Bool(*b),
+            Self::TargetCmp {
+                field,
+                value,
+                negated,
+            } => {
+                let matched = profile.matches_field(*field, *value);
+                Self::Bool(if *negated { !matched } else { matched })
+            }
+            Self::Cap(cap) => Self::Bool(profile.caps.get(*cap)),
+            Self::Feature(name) => Self::Feature(name.clone()),
+            Self::Not(inner) => match inner.simplify_for_profile(profile) {
+                Self::Bool(b) => Self::Bool(!b),
+                Self::Not(double) => *double,
+                other => Self::Not(Box::new(other)),
+            },
+            Self::All(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item.simplify_for_profile(profile) {
+                        Self::Bool(false) => return Self::Bool(false),
+                        Self::Bool(true) => {}
+                        other => out.push(other),
+                    }
+                }
+                match out.len() {
+                    0 => Self::Bool(true),
+                    1 => out.remove(0),
+                    _ => Self::All(out),
+                }
+            }
+            Self::Any(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item.simplify_for_profile(profile) {
+                        Self::Bool(true) => return Self::Bool(true),
+                        Self::Bool(false) => {}
+                        other => out.push(other),
+                    }
+                }
+                match out.len() {
+                    0 => Self::Bool(false),
+                    1 => out.remove(0),
+                    _ => Self::Any(out),
+                }
+            }
         }
     }
 

@@ -42,8 +42,9 @@ fn conjoin_opt(outer: Option<&TargetCond>, inner: Option<TargetCond>) -> Option<
 fn item_when(attrs: &[slime_syntax::ast::Attribute]) -> Option<TargetCond> {
     attrs
         .iter()
-        .find(|a| a.name.name == "when")
-        .and_then(|a| parse_when_attr(a).ok())
+        .filter(|a| a.name.name == "when")
+        .filter_map(|a| parse_when_attr(a).ok())
+        .reduce(TargetCond::conjoin)
 }
 
 fn collect_expr_conditions(
@@ -551,5 +552,27 @@ pub(super) fn print_conditions_human(conditions: &[ConditionLedgerEntry]) {
             "  [{state:<8}] {:<9} {:<24} {bytes}  when {}",
             c.kind, c.item, c.condition
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_when_conjoins_all_stacked_when_attributes() {
+        let src = "@when(target.os == \"linux\")\n@when(feature(\"extra\"))\nfn f() {}\n";
+        let parsed = slime_syntax::parse(FileId(0), src);
+        let ItemKind::Fn(_) = &parsed.module.items[0].kind else {
+            panic!("expected fn item");
+        };
+        let cond = item_when(&parsed.module.items[0].attrs).expect("stacked conds");
+        let linux = lookup_target_profile("linux-x86_64-gnu").expect("linux");
+        let mac = lookup_target_profile("macos-arm64").expect("mac");
+        let extra: BTreeSet<String> = ["extra".to_owned()].into_iter().collect();
+
+        assert!(cond.eval(&TargetContext::from_profile(linux, extra.clone())));
+        assert!(!cond.eval(&TargetContext::from_profile(linux, BTreeSet::new())));
+        assert!(!cond.eval(&TargetContext::from_profile(mac, extra)));
     }
 }

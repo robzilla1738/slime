@@ -111,6 +111,8 @@ pub struct ValidatedAttrs {
     pub is_derive_fn: bool,
     /// `@when(<cond>)` typed target/capability/feature guard.
     pub when_cond: Option<slime_syntax::targets::TargetCond>,
+    /// Source span of the `@when` / `@!when` attribute that produced `when_cond`.
+    pub when_span: Option<Span>,
 }
 
 /// Validates a slice of AST attributes and extracts structured [`ValidatedAttrs`].
@@ -503,7 +505,10 @@ fn validate_for_site(
                     continue;
                 }
                 match slime_syntax::targets::parse_when_attr(attr) {
-                    Ok(cond) => out.when_cond = Some(cond),
+                    Ok(cond) => {
+                        out.when_cond = Some(cond);
+                        out.when_span = Some(attr.span);
+                    }
                     Err(diag) => diagnostics.push(*diag),
                 }
             }
