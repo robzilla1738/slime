@@ -1,4 +1,5 @@
 import {loadHighlight} from "./highlight.mjs";
+import {initDebugger} from "./debug.mjs";
 
 const byId = id => document.getElementById(id);
 const input = byId("source");
@@ -9,7 +10,7 @@ const typingDelayMs = 48;
 const history = {undo:[],redo:[]};
 const measurements = {highlightMs:[], checkMs:[], saveToResultMs:[], editToResultMs:[], reservedPages:0, scratchBytes:0};
 let compiler, project, file, pending, timer, generation = 0, checking = false;
-let currentLine = 0, flagged = new Set();
+let currentLine = 0, flagged = new Set(), debugBps = new Set(), debugLine = null, debuggerUi;
 
 async function request(op,data = {}) {
   const response = await fetch("/" + op, {
@@ -71,6 +72,7 @@ function controls() {
   byId("reopen").disabled = busy;
   byId("check").disabled = busy || checking;
   byId("check").setAttribute("aria-busy",checking);
+  debuggerUi?.syncControls();
   input.readOnly = !file || pending === "Opening…";
   byId("state").textContent = pending || (changed ? "Unsaved" : "Saved");
   byId("state").toggleAttribute("data-changed",!!changed);
@@ -87,9 +89,9 @@ function gutter() {
   const numbers = byId("numbers");
   const parts = [];
   for (let line = 1; line <= count; line++) {
-    if (line === currentLine || flagged.has(line)) {
-      parts.push('<span class="' + (flagged.has(line) ? "flag" : "here") + '">' + line + '</span>');
-    } else parts.push(line);
+    const cls = line === debugLine ? "dbg" : debugBps.has(line) ? "bp" : flagged.has(line) ? "flag" : line === currentLine ? "here" : "";
+    if (cls) parts.push('<span class="' + cls + '">' + line + '</span>');
+    else parts.push(line);
   }
   numbers.innerHTML = parts.join("\n");
   numbers.scrollTop = input.scrollTop;
@@ -322,6 +324,18 @@ byId("undo").onclick = () => restore("undo");
 byId("redo").onclick = () => restore("redo");
 byId("reopen").onclick = () => openFile(file.id);
 byId("check").onclick = () => check();
+debuggerUi = initDebugger({
+  request,
+  getFile: () => file,
+  getCursorLine: () => currentLine,
+  jump,
+  setDebugGutter: (bps, line) => {
+    debugBps = bps;
+    debugLine = line;
+    if (file) gutter();
+  },
+  notice,
+});
 input.addEventListener("input",change);
 input.addEventListener("scroll",sync);
 input.addEventListener("selectionchange",() => cursor());

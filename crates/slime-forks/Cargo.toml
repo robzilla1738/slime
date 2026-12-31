@@ -1,0 +1,13 @@
+[package]
+name = "slime-forks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic columnar snapshot forking across scalar CPU, packed SIMD lanes, multi-core CPU, and native GPU backends."
+
+[dependencies]
+slime-gpu = { path = "../slime-gpu" }
+
+[lints]
+workspace = true

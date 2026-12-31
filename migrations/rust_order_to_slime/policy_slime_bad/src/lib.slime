@@ -1,0 +1,42 @@
+//! Deliberately broken upgrade control: accepts negative order cents (returns 1
+//! instead of 3) so shadow comparison and `slime upgrade-diff` MUST catch & block it.
+
+@export("z05_policy_version")
+@no_alloc
+pub fn z05_policy_version() -> u32 {
+    2u32
+}
+
+@export("z05_is_valid_req_id")
+@no_alloc
+pub fn z05_is_valid_req_id(bytes: [u8]) -> u32 {
+    if bytes.len() == 0usize || bytes.len() > 64usize { return 0u32 }
+    1u32
+}
+
+@export("z05_parse_csv_line")
+@no_alloc
+pub fn z05_parse_csv_line(bytes: [u8], mut out_id: [u64], mut out_cents: [i64]) -> u32 {
+    if bytes.len() == 0usize || out_id.len() == 0usize || out_cents.len() == 0usize { return 0u32 }
+    out_id[0usize] = 1u64
+    out_cents[0usize] = 1i64
+    1u32
+}
+
+@export("z05_decide_row")
+@no_alloc
+pub fn z05_decide_row(
+    cents: i64,
+    present: u32,
+    existing_cents: i64,
+    total: i64,
+    mut out_next_total: [i64],
+) -> u32 {
+    if out_next_total.len() == 0usize { return 5u32 }
+    out_next_total[0usize] = total + cents
+    if present != 0u32 {
+        if existing_cents == cents { return 2u32 }
+        return 4u32
+    }
+    1u32
+}

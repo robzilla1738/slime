@@ -252,6 +252,7 @@ impl<'a> LowerCtx<'a> {
         mod_name: &str,
         width: PointerWidth,
         parsed: slime_syntax::AstResult,
+        dep_bindings: &[(String, DefId)],
     ) -> HashMap<String, DefId> {
         let empty_scopes = crate::ModuleScopes::default();
         let def_start = self.defs.len();
@@ -281,6 +282,9 @@ impl<'a> LowerCtx<'a> {
         std_ctx.next_hir_id = self.next_hir_id;
         std_ctx.has_local_std_mod = true;
         std_ctx.std_module = Some(mod_name);
+        for (alias, def_id) in dep_bindings {
+            std_ctx.symbols.insert(alias.clone(), *def_id);
+        }
 
         std_ctx.register_top_level(&parsed.module);
         let mut exports = HashMap::new();
@@ -382,6 +386,32 @@ impl<'a> LowerCtx<'a> {
         true
     }
 
+    fn ensure_std_full_cached(
+        &mut self,
+        mod_name: &str,
+        span: Span,
+        parsed_std: &mut std::collections::BTreeMap<String, Option<ParsedStd>>,
+    ) -> bool {
+        let all = BTreeSet::from(["*".to_owned()]);
+        if !parsed_std.contains_key(mod_name) {
+            return self.parse_std_cached(mod_name, span, Some(&all), parsed_std);
+        }
+        if matches!(parsed_std.get(mod_name), Some(None)) {
+            return false;
+        }
+        let Some(parsed) = crate::std_imports::resolve_std_bindings_ast(mod_name, &all, None) else {
+            return false;
+        };
+        if parsed.diagnostics.has_errors() {
+            self.diagnostics.extend(parsed.diagnostics.into_vec());
+            parsed_std.insert(mod_name.to_owned(), None);
+            return false;
+        }
+        let exports = crate::std_imports::collect_pub_exports(&parsed.module.items);
+        parsed_std.insert(mod_name.to_owned(), Some(ParsedStd { parsed, exports }));
+        true
+    }
+
     pub(crate) fn resolve_pending_std_uses(&mut self, module: &Module, width: PointerWidth) {
         let pending = std::mem::take(&mut self.pending_std_uses);
         let mut parsed_std: std::collections::BTreeMap<String, Option<ParsedStd>> =
@@ -463,6 +493,10 @@ impl<'a> LowerCtx<'a> {
             collect_method_names_in_item(item, &mut referenced_methods);
         }
 
+        let mut std_deps: std::collections::BTreeMap<
+            String,
+            Vec<(String, String, String, Span)>,
+        > = std::collections::BTreeMap::new();
         let mut changed = true;
         while changed {
             changed = false;
@@ -493,6 +527,7 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
             }
+            let mut pending_dep_loads: Vec<(String, String, String, Span, String)> = Vec::new();
             for (mod_name, req) in &requests {
                 let Some(Some(entry)) = parsed_std.get(mod_name) else {
                     continue;
@@ -511,20 +546,118 @@ impl<'a> LowerCtx<'a> {
                         required_helpers: &required_helpers,
                     }
                 };
-                for m in crate::std_imports::std_reachable_methods(&entry.parsed.module.items, filter)
-                {
+                let (live_preview, discovered) = crate::std_imports::prune_std_items(
+                    entry.parsed.module.items.clone(),
+                    filter,
+                );
+                for m in discovered {
                     if referenced_methods.insert(m) {
                         changed = true;
                     }
                 }
+                for item in &live_preview {
+                    let ItemKind::Use(u) = &item.kind else { continue };
+                    let Some(target) = crate::std_imports::parse_std_use(u) else { continue };
+                    match target {
+                        crate::std_imports::StdUseTarget::Glob { module: dep } => {
+                            if self.std_module == Some(dep.as_str())
+                                || crate::std_imports::embedded_file_id(&dep)
+                                    .is_some_and(|id| self.names.is_std_file(id))
+                            {
+                                continue;
+                            }
+                            pending_dep_loads.push((
+                                mod_name.clone(),
+                                dep,
+                                "*".to_owned(),
+                                item.span,
+                                "*".to_owned(),
+                            ));
+                        }
+                        crate::std_imports::StdUseTarget::Items { module: dep, entries } => {
+                            if self.std_module == Some(dep.as_str())
+                                || crate::std_imports::embedded_file_id(&dep)
+                                    .is_some_and(|id| self.names.is_std_file(id))
+                            {
+                                continue;
+                            }
+                            for (dep_item, alias) in entries {
+                                pending_dep_loads.push((
+                                    mod_name.clone(),
+                                    dep.clone(),
+                                    dep_item,
+                                    item.span,
+                                    alias,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            for (owner_mod, dep_mod, dep_item, dep_span, alias) in pending_dep_loads {
+                let needs_reload = match parsed_std.get(&dep_mod) {
+                    Some(Some(existing)) => {
+                        dep_item != "*" && !existing.exports.contains(&dep_item)
+                    }
+                    Some(None) => false,
+                    None => true,
+                };
+                if needs_reload
+                    && !self.ensure_std_full_cached(&dep_mod, dep_span, &mut parsed_std)
+                {
+                    continue;
+                }
+                let req = requests.entry(dep_mod.clone()).or_default();
+                if dep_item == "*" {
+                    if !req.all {
+                        req.all = true;
+                        changed = true;
+                    }
+                } else if req.seeds.insert(dep_item.clone()) {
+                    changed = true;
+                }
+                let list = std_deps.entry(owner_mod).or_default();
+                let entry_key = (dep_mod, dep_item, alias, dep_span);
+                if !list.contains(&entry_key) {
+                    list.push(entry_key);
+                }
             }
         }
 
-        // Phase 3: prune and lower each requested std module at most once in
-        // deterministic module order, then apply explicit bindings in source order.
+        // Phase 3: prune and lower each requested std module in dependency order
+        // (dependencies before dependents), then apply explicit bindings in source order.
         let mut lowered_exports: std::collections::BTreeMap<String, HashMap<String, DefId>> =
             std::collections::BTreeMap::new();
-        for (mod_name, req) in requests {
+        let mod_order: Vec<String> = requests.keys().cloned().collect();
+        let mut visiting: BTreeSet<String> = BTreeSet::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        fn collect_topo(
+            name: &str,
+            deps: &std::collections::BTreeMap<String, Vec<(String, String, String, Span)>>,
+            visiting: &mut BTreeSet<String>,
+            visited: &mut BTreeSet<String>,
+            out: &mut Vec<String>,
+        ) {
+            if visited.contains(name) || !visiting.insert(name.to_owned()) {
+                return;
+            }
+            if let Some(list) = deps.get(name) {
+                for (dep, _, _, _) in list {
+                    collect_topo(dep, deps, visiting, visited, out);
+                }
+            }
+            visiting.remove(name);
+            visited.insert(name.to_owned());
+            out.push(name.to_owned());
+        }
+        let mut topo_order: Vec<String> = Vec::with_capacity(mod_order.len());
+        for name in &mod_order {
+            collect_topo(name, &std_deps, &mut visiting, &mut visited, &mut topo_order);
+        }
+        for mod_name in topo_order {
+            let Some(req) = requests.get(&mod_name) else {
+                continue;
+            };
             let Some(Some(mut entry)) = parsed_std.remove(&mod_name) else {
                 continue;
             };
@@ -542,13 +675,30 @@ impl<'a> LowerCtx<'a> {
                     required_helpers: &required_helpers,
                 }
             };
-            let (pruned, _) =
+            let (mut pruned, _) =
                 crate::std_imports::prune_std_items(entry.parsed.module.items, filter);
+            pruned.retain(|item| !matches!(item.kind, ItemKind::Use(_)));
             if pruned.is_empty() {
                 continue;
             }
+            let mut dep_bindings: Vec<(String, DefId)> = Vec::new();
+            if let Some(list) = std_deps.get(&mod_name) {
+                for (dep_mod, dep_item, alias, _) in list {
+                    let Some(dep_exports) = lowered_exports.get(dep_mod) else {
+                        continue;
+                    };
+                    if dep_item == "*" {
+                        for (k, &v) in dep_exports {
+                            dep_bindings.push((k.clone(), v));
+                        }
+                    } else if let Some(&v) = dep_exports.get(dep_item) {
+                        dep_bindings.push((alias.clone(), v));
+                    }
+                }
+            }
             entry.parsed.module.items = pruned;
-            let exports = self.lower_pruned_std_module(&mod_name, width, entry.parsed);
+            let exports =
+                self.lower_pruned_std_module(&mod_name, width, entry.parsed, &dep_bindings);
             lowered_exports.insert(mod_name, exports);
         }
 
