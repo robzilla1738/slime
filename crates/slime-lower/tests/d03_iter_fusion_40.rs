@@ -4,7 +4,7 @@
 //!    LLVM native `-O3`, and freestanding Wasm32 (where applicable).
 //! 2. Zero heap allocations (`vm.alloc_count == 0`) for every non-collecting chain.
 //! 3. LLVM `-O3` machine instruction count within 2% of its matched hand-written loop
-//!    (measured via `clang -O3 -c` + `llvm-nm` + `llvm-objdump`, linked to the exact build).
+//!    (measured via `clang -O3 -c` + `llvm-objdump`, linked to the exact build).
 
 use std::collections::HashMap;
 use std::fs;
@@ -393,44 +393,38 @@ fn d03_40_chains_parity_zero_alloc_and_2pct_codegen() {
         .expect("clang -O3 -c");
     assert!(b.status.success(), "clang failed: {}", String::from_utf8_lossy(&b.stderr));
 
-    let nm = Command::new("llvm-nm").args(["-n"]).arg(&obj).output().expect("llvm-nm");
-    let nm_text = String::from_utf8_lossy(&nm.stdout);
-    let mut syms: Vec<(u64, String)> = Vec::new();
-    for line in nm_text.lines() {
-        let mut parts = line.split_whitespace();
-        if let (Some(addr_s), Some(_), Some(name)) = (parts.next(), parts.next(), parts.next()) {
-            let clean = name.trim_start_matches('_');
-            if clean.starts_with("ltmp") {
-                continue;
-            }
-            if let Ok(addr) = u64::from_str_radix(addr_s, 16) {
-                syms.push((addr, clean.to_owned()));
-            }
-        }
-    }
     let dump = Command::new("llvm-objdump").args(["-d"]).arg(&obj).output().expect("llvm-objdump");
     let _ = fs::remove_dir_all(&dir);
     assert!(dump.status.success(), "llvm-objdump failed");
     let dis = String::from_utf8_lossy(&dump.stdout);
-    let mut addrs = Vec::new();
+    let mut insn_counts: HashMap<String, usize> = HashMap::new();
+    let mut cur_sym: Option<String> = None;
     for line in dis.lines() {
+        if line.starts_with("Disassembly of section ") {
+            cur_sym = None;
+            continue;
+        }
         let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_suffix(">:") {
+            if let Some((_, raw)) = rest.rsplit_once('<') {
+                let clean = raw.trim_start_matches('_');
+                if !clean.starts_with("ltmp") {
+                    cur_sym = Some(clean.to_owned());
+                }
+            }
+            continue;
+        }
         if trimmed.ends_with("\tnop") || trimmed.ends_with(" nop") {
             continue;
         }
-        if let Some((hex, _)) = trimmed.split_once(':') {
+        if let (Some(sym), Some((hex, _))) = (&cur_sym, trimmed.split_once(':')) {
             if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                if let Ok(addr) = u64::from_str_radix(hex, 16) {
-                    addrs.push(addr);
-                }
+                *insn_counts.entry(sym.clone()).or_insert(0) += 1;
             }
         }
     }
     let count_insns = |target: &str| -> usize {
-        let idx = syms.iter().position(|(_, n)| n == target).unwrap_or_else(|| panic!("missing sym {target}"));
-        let start = syms[idx].0;
-        let end = syms.get(idx + 1).map_or(u64::MAX, |(a, _)| *a);
-        addrs.iter().filter(|&&a| a >= start && a < end).count()
+        *insn_counts.get(target).unwrap_or_else(|| panic!("missing sym {target}"))
     };
     let mut regressions = Vec::new();
     for c in CHAINS {

@@ -5,17 +5,18 @@
 use slime_check::{PointerWidth, Ty};
 use slime_hir::{HirExpr, HirExprKind};
 use slime_mir::{
-    AggregateKind, BinOp, BlockId, ConstValue, LocalId, Operand, Place, Rvalue, Span as MirSpan,
-    Statement, Type,
+    AggregateKind, BinOp, BlockId, CastKind, ConstValue, LocalId, Operand, Place, Rvalue,
+    Span as MirSpan, Statement, Type,
 };
 
-use super::{BodyCtx, MirLowerCtx, YieldFn};
+use super::{emit_cast, BodyCtx, MirLowerCtx, YieldFn};
 
 pub(super) enum PullIter<'a> {
     Seq {
         storage: LocalId,
         len: LocalId,
         idx: LocalId,
+        idx_ty: Type,
         elem_ty: Type,
         elem_chk: Ty,
         reversed: bool,
@@ -99,9 +100,18 @@ impl<'a> MirLowerCtx<'a> {
         match method.as_str() {
             "iter" if args.is_empty() => {
                 let (storage, len_op, elem_ty, elem_chk) = self.iter_seq_source(bc, base, span)?;
-                let len = bc.value_local(len_op, Type::U32, span);
-                let idx = bc.value_local(Operand::Const(ConstValue::U32(0)), Type::U32, span);
-                Some(PullIter::Seq { storage, len, idx, elem_ty, elem_chk, reversed })
+                let idx_ty = match self.check.pointer_width {
+                    PointerWidth::W64 => Type::U64,
+                    PointerWidth::W32 => Type::U32,
+                };
+                let (len_wide, zero) = if idx_ty == Type::U64 {
+                    (emit_cast(bc, CastKind::U32ToU64, len_op, Type::U64, span), ConstValue::U64(0))
+                } else {
+                    (len_op, ConstValue::U32(0))
+                };
+                let len = bc.value_local(len_wide, idx_ty.clone(), span);
+                let idx = bc.value_local(Operand::Const(zero), idx_ty.clone(), span);
+                Some(PullIter::Seq { storage, len, idx, idx_ty, elem_ty, elem_chk, reversed })
             }
             "rev" if args.is_empty() => self.build_pull_iter(bc, base, !reversed, span),
             "filter" if args.len() == 1 => {
@@ -192,7 +202,12 @@ impl<'a> MirLowerCtx<'a> {
         retry_bb: Option<BlockId>,
     ) {
         match pull {
-            PullIter::Seq { storage, len, idx, elem_ty, reversed, .. } => {
+            PullIter::Seq { storage, len, idx, idx_ty, elem_ty, reversed, .. } => {
+                let one = if *idx_ty == Type::U64 {
+                    ConstValue::U64(1)
+                } else {
+                    ConstValue::U32(1)
+                };
                 let has_more = bc.value(
                     Type::Bool,
                     Rvalue::BinaryOp {
@@ -208,16 +223,16 @@ impl<'a> MirLowerCtx<'a> {
                 bc.terminated = false;
                 let elem_idx_op = if *reversed {
                     let max_i = bc.value(
-                        Type::U32,
+                        idx_ty.clone(),
                         Rvalue::BinaryOp {
                             op: BinOp::WrapSub,
                             lhs: Operand::copy_local(*len),
-                            rhs: Operand::Const(ConstValue::U32(1)),
+                            rhs: Operand::Const(one.clone()),
                         },
                         span,
                     );
                     bc.value(
-                        Type::U32,
+                        idx_ty.clone(),
                         Rvalue::BinaryOp {
                             op: BinOp::WrapSub,
                             lhs: max_i,
@@ -228,7 +243,7 @@ impl<'a> MirLowerCtx<'a> {
                 } else {
                     Operand::copy_local(*idx)
                 };
-                let elem_idx = bc.value_local(elem_idx_op, Type::U32, span);
+                let elem_idx = bc.value_local(elem_idx_op, idx_ty.clone(), span);
                 let val = self.clone_place(bc, Place::local(*storage).index(elem_idx), elem_ty, span);
                 bc.emit(Statement::Assign {
                     place: Place::local(dst),
@@ -236,11 +251,11 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
                 let next_i = bc.value(
-                    Type::U32,
+                    idx_ty.clone(),
                     Rvalue::BinaryOp {
                         op: BinOp::CheckedAdd,
                         lhs: Operand::copy_local(*idx),
-                        rhs: Operand::Const(ConstValue::U32(1)),
+                        rhs: Operand::Const(one),
                     },
                     span,
                 );

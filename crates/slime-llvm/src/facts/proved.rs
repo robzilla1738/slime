@@ -1096,14 +1096,27 @@ pub(crate) fn analyze_module(
     m: &Module,
     target: Target,
     extra_exports: &[FuncId],
+    trap_mode: crate::emit::TrapMode,
+    depth_plan: &slime_mir::CallDepthPlan,
+    func_track_stack: &[bool],
 ) -> ModuleFacts {
     let contracts = infer_mir_contracts(m);
     let n = m.functions.len();
     let mut direct = Vec::with_capacity(n);
     let mut callee_lists: Vec<Vec<FuncId>> = Vec::with_capacity(n);
-    for f in &m.functions {
+    for (fi, f) in m.functions.iter().enumerate() {
         let mut cs = Vec::new();
-        direct.push(scan_direct(f, &mut cs));
+        let mut sum = scan_direct(f, &mut cs);
+        // Prologue call-depth and stack-byte guards read/write thread-local/global
+        // counters and may call `__slime_trap(OutOfMemory)`.
+        let tracks_depth = trap_mode == crate::emit::TrapMode::TrapSite || depth_plan.needs_check(f.id);
+        let tracks_stack = func_track_stack.get(fi).copied().unwrap_or(false);
+        if tracks_depth || tracks_stack {
+            sum.has_global_read = true;
+            sum.has_global_write = true;
+            sum.has_trap = true;
+        }
+        direct.push(sum);
         callee_lists.push(cs);
     }
 

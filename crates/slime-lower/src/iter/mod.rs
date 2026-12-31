@@ -604,8 +604,21 @@ impl<'a> MirLowerCtx<'a> {
         span: MirSpan,
         yield_item: &mut YieldFn<'_, 'a>,
     ) {
-        let len_ml = bc.value_local(len_op, Type::U32, span);
-        let i_ml = bc.value_local(Operand::Const(ConstValue::U32(0)), Type::U32, span);
+        let idx_ty = match self.check.pointer_width {
+            PointerWidth::W64 => Type::U64,
+            PointerWidth::W32 => Type::U32,
+        };
+        let (len_wide, zero, one) = if idx_ty == Type::U64 {
+            (
+                emit_cast(bc, CastKind::U32ToU64, len_op, Type::U64, span),
+                ConstValue::U64(0),
+                ConstValue::U64(1),
+            )
+        } else {
+            (len_op, ConstValue::U32(0), ConstValue::U32(1))
+        };
+        let len_ml = bc.value_local(len_wide, idx_ty.clone(), span);
+        let i_ml = bc.value_local(Operand::Const(zero), idx_ty.clone(), span);
         let head = bc.func.add_block();
         let body = bc.func.add_block();
         let step = bc.func.add_block();
@@ -624,16 +637,16 @@ impl<'a> MirLowerCtx<'a> {
         bc.cur_block = body;
         let idx_op = if reversed {
             let max_i = bc.value(
-                Type::U32,
+                idx_ty.clone(),
                 Rvalue::BinaryOp {
                     op: BinOp::WrapSub,
                     lhs: Operand::copy_local(len_ml),
-                    rhs: Operand::Const(ConstValue::U32(1)),
+                    rhs: Operand::Const(one.clone()),
                 },
                 span,
             );
             bc.value(
-                Type::U32,
+                idx_ty.clone(),
                 Rvalue::BinaryOp {
                     op: BinOp::WrapSub,
                     lhs: max_i,
@@ -644,7 +657,7 @@ impl<'a> MirLowerCtx<'a> {
         } else {
             Operand::copy_local(i_ml)
         };
-        let idx_local = bc.value_local(idx_op, Type::U32, span);
+        let idx_local = bc.value_local(idx_op, idx_ty.clone(), span);
         let elem_place = Place::local(storage).index(idx_local);
         let (val, yield_ty) = if borrow_non_copy && !self.module.is_type_copy(elem_ty) {
             let ref_ty = Type::Ref {
@@ -666,11 +679,11 @@ impl<'a> MirLowerCtx<'a> {
         yield_item(self, bc, val, &yield_ty, elem_chk, step, outer_exit_bb, live_drops);
         bc.cur_block = step;
         let next_i = bc.value(
-            Type::U32,
+            idx_ty,
             Rvalue::BinaryOp {
                 op: BinOp::CheckedAdd,
                 lhs: Operand::copy_local(i_ml),
-                rhs: Operand::Const(ConstValue::U32(1)),
+                rhs: Operand::Const(one),
             },
             span,
         );
@@ -680,6 +693,31 @@ impl<'a> MirLowerCtx<'a> {
             span,
         });
         bc.jumps(head);
+    }
+
+    /// Evaluates `skip`/`take` counts along a linear stream spine left-to-right so
+    /// side effects and MIR local ordering match source order.
+    fn pre_lower_iter_counts(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        span: MirSpan,
+        counts: &mut std::collections::HashMap<slime_hir::HirId, LocalId>,
+    ) {
+        let HirExprKind::MethodCall { base, method, args, .. } = &expr.kind else {
+            return;
+        };
+        match method.as_str() {
+            "skip" | "take" if args.len() == 1 => {
+                self.pre_lower_iter_counts(bc, base, span, counts);
+                let rem = self.lower_u32_count(bc, &args[0].value, span);
+                counts.insert(expr.id, rem);
+            }
+            "filter" | "map" | "enumerate" => {
+                self.pre_lower_iter_counts(bc, base, span, counts);
+            }
+            _ => {}
+        }
     }
 
     /// Recursively fuses an iterator chain into nested/flat MIR blocks invoking `yield_item`.
@@ -693,6 +731,34 @@ impl<'a> MirLowerCtx<'a> {
         borrow_non_copy: bool,
         live_drops: &mut Vec<LocalId>,
         span: MirSpan,
+        yield_item: &mut YieldFn<'_, 'a>,
+    ) -> bool {
+        let mut counts = std::collections::HashMap::new();
+        self.pre_lower_iter_counts(bc, expr, span, &mut counts);
+        self.emit_iter_stream_with_counts(
+            bc,
+            expr,
+            stage_exit_bb,
+            outer_exit_bb,
+            borrow_non_copy,
+            live_drops,
+            span,
+            &mut counts,
+            yield_item,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_iter_stream_with_counts(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        stage_exit_bb: BlockId,
+        outer_exit_bb: BlockId,
+        borrow_non_copy: bool,
+        live_drops: &mut Vec<LocalId>,
+        span: MirSpan,
+        counts: &mut std::collections::HashMap<slime_hir::HirId, LocalId>,
         yield_item: &mut YieldFn<'_, 'a>,
     ) -> bool {
         let HirExprKind::MethodCall { base, method, args, .. } = &expr.kind else {
@@ -768,7 +834,7 @@ impl<'a> MirLowerCtx<'a> {
             }
             "filter" if args.len() == 1 => {
                 let pred = &args[0].value;
-                self.emit_iter_stream(
+                self.emit_iter_stream_with_counts(
                     bc,
                     base,
                     stage_exit_bb,
@@ -776,6 +842,7 @@ impl<'a> MirLowerCtx<'a> {
                     borrow_non_copy,
                     live_drops,
                     span,
+                    counts,
                     &mut |this, bc, val, ty, chk, step_bb, exit_bb, drops| {
                         let (pred_arg, forward) = if matches!(ty, Type::Ref { .. }) || this.module.is_type_copy(ty) {
                             (val.clone(), val)
@@ -800,7 +867,7 @@ impl<'a> MirLowerCtx<'a> {
                     Some(Ty::Iter(e)) => slime_check::ty::subst_ty(e, &self.type_args),
                     _ => return false,
                 };
-                self.emit_iter_stream(
+                self.emit_iter_stream_with_counts(
                     bc,
                     base,
                     stage_exit_bb,
@@ -808,6 +875,7 @@ impl<'a> MirLowerCtx<'a> {
                     borrow_non_copy,
                     live_drops,
                     span,
+                    counts,
                     &mut |this, bc, val, ty, _chk, step_bb, exit_bb, drops| {
                         let Some(mapped) = this.eval_iter_closure(bc, mapper, val, ty, span) else {
                             return;
@@ -833,7 +901,7 @@ impl<'a> MirLowerCtx<'a> {
                     ConstValue::U32(1)
                 };
                 let counter = bc.value_local(Operand::Const(zero), idx_ty.clone(), span);
-                self.emit_iter_stream(
+                self.emit_iter_stream_with_counts(
                     bc,
                     base,
                     stage_exit_bb,
@@ -841,6 +909,7 @@ impl<'a> MirLowerCtx<'a> {
                     false,
                     live_drops,
                     span,
+                    counts,
                     &mut |this, bc, val, ty, chk, step_bb, exit_bb, drops| {
                         let cur_idx = bc.value(idx_ty.clone(), Rvalue::Use(Operand::copy_local(counter)), span);
                         let next_idx = bc.value(
@@ -874,8 +943,10 @@ impl<'a> MirLowerCtx<'a> {
                 )
             }
             "skip" if args.len() == 1 => {
-                let rem = self.lower_u32_count(bc, &args[0].value, span);
-                self.emit_iter_stream(
+                let rem = counts
+                    .remove(&expr.id)
+                    .unwrap_or_else(|| self.lower_u32_count(bc, &args[0].value, span));
+                self.emit_iter_stream_with_counts(
                     bc,
                     base,
                     stage_exit_bb,
@@ -883,6 +954,7 @@ impl<'a> MirLowerCtx<'a> {
                     borrow_non_copy,
                     live_drops,
                     span,
+                    counts,
                     &mut |this, bc, val, ty, chk, step_bb, exit_bb, drops| {
                         let skipping = bc.value(
                             Type::Bool,
@@ -918,9 +990,11 @@ impl<'a> MirLowerCtx<'a> {
                 )
             }
             "take" if args.len() == 1 => {
-                let rem = self.lower_u32_count(bc, &args[0].value, span);
+                let rem = counts
+                    .remove(&expr.id)
+                    .unwrap_or_else(|| self.lower_u32_count(bc, &args[0].value, span));
                 let drop_depth = live_drops.len();
-                self.emit_iter_stream(
+                self.emit_iter_stream_with_counts(
                     bc,
                     base,
                     stage_exit_bb,
@@ -928,6 +1002,7 @@ impl<'a> MirLowerCtx<'a> {
                     borrow_non_copy,
                     live_drops,
                     span,
+                    counts,
                     &mut |this, bc, val, ty, chk, step_bb, exit_bb, drops| {
                         let has_more = bc.value(
                             Type::Bool,
