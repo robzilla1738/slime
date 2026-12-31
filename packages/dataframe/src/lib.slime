@@ -1,0 +1,35 @@
+//! Typed columnar DataFrame with nullable fields, lazy query plans with
+//! predicate/projection pushdown, stable joins, Welford streaming aggregates,
+//! window functions, Arrow IPC / CSV / NDJSON / Parquet adapters, SVG charts,
+//! and check-time verified `columns<OrderRow>` projections.
+
+pub mod frame
+pub mod ops
+pub mod plan
+pub mod io
+pub mod chart
+
+pub use frame.{
+    ColType, DfErrorKind, DfError, Column, DataFrame, OrderRow,
+    df_err, bit_is_set, bit_set,
+    order_revenue_sum_cols, order_status_filtered_sum_cols,
+    order_weighted_discount_cols,
+}
+pub use ops.{
+    CmpOp, FilterPred, JoinKind, AggKind, AggSpec, WindowKind, WindowSpec,
+    filter_frame, stable_join, group_by_agg, apply_window,
+    sort_frame_by_col, limit_frame,
+}
+pub use plan.{
+    PlanReport, PlanQuery, execute_plan_query, plan_report_to_json,
+}
+pub use io.{
+    parse_csv_frame, write_csv_frame,
+    parse_ndjson_frame, write_ndjson_frame,
+    write_arrow_ipc_stream, read_arrow_ipc_stream,
+    write_parquet_uncompressed, read_parquet_uncompressed,
+    StreamGroupResult, stream_csv_group_sum, stream_ndjson_group_sum,
+}
+pub use chart.{
+    render_bar_chart_svg, render_line_chart_svg, render_histogram_svg,
+}

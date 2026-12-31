@@ -1,0 +1,519 @@
+//! Declared public interface for local image inference and scientific stencil execution.
+//! Explicit vendor/GPU routes never silently substitute the pure CPU path.
+
+use tensor.error.{
+    TensorError, tensor_err, TensorRoute, PrecisionPolicy, BoundaryMode,
+    DataMovementReport, checked_mul_usize,
+}
+use tensor.layout.{TensorLayout, TensorF32, TensorF64}
+use tensor.ops.{conv2d_nchw_f32, stencil2d_3x3_f64, softmax_f64}
+use super.metrics.{MemoryLedger, export_digest_sha256}
+
+@copy
+pub struct ExecConfig {
+    pub route: TensorRoute,
+    pub policy: PrecisionPolicy,
+    pub resident: bool,
+}
+
+@copy
+pub struct ExecReceipt {
+    pub route_used: TensorRoute,
+    pub movement: DataMovementReport,
+    pub memory: MemoryLedger,
+    pub output_sha256: [u8; 32],
+}
+
+pub struct CnnWeights {
+    pub c1_w: TensorF32,
+    pub c1_b: Vec<f32>,
+    pub c2_w: TensorF32,
+    pub c2_b: Vec<f32>,
+    pub fc_w: TensorF32,
+    pub fc_b: Vec<f32>,
+}
+
+pub struct ImageInferenceOutput {
+    pub logits: TensorF32,
+    pub probs: Vec<f64>,
+    pub predicted_classes: Vec<usize>,
+    pub receipt: ExecReceipt,
+}
+
+pub struct StencilBatchOutput {
+    pub field: TensorF32,
+    pub receipt: ExecReceipt,
+}
+
+/// Validates that the requested route is supported by the pure-Slime CPU executor.
+/// Vendor and GPU routes fail closed with `RouteUnavailable` — zero silent fallback.
+@no_alloc
+pub fn check_cpu_route(route: TensorRoute) -> Result<TensorRoute, TensorError> {
+    match route {
+        .Auto => Ok(.Scalar),
+        .Scalar => Ok(.Scalar),
+        .Simd => Err(tensor_err(.RouteUnavailable, 1usize, 400u32)),
+        .GpuMetal => Err(tensor_err(.RouteUnavailable, 2usize, 401u32)),
+        .VendorAccelerate => Err(tensor_err(.RouteUnavailable, 3usize, 402u32)),
+        .VendorMps => Err(tensor_err(.RouteUnavailable, 4usize, 403u32)),
+    }
+}
+
+fn relu_maxpool2x2_f32(inp: TensorF32) -> Result<TensorF32, TensorError> {
+    let b_sz = inp.layout.dims[0usize]
+    let c_sz = inp.layout.dims[1usize]
+    let h_in = inp.layout.dims[2usize]
+    let w_in = inp.layout.dims[3usize]
+    if h_in < 2usize || w_in < 2usize || (h_in % 2usize) != 0usize || (w_in % 2usize) != 0usize {
+        return Err(tensor_err(.ShapeMismatch, h_in, 410u32))
+    }
+    let h_out = h_in / 2usize
+    let w_out = w_in / 2usize
+    let mut out = Vec.with_capacity(b_sz * c_sz * h_out * w_out)
+    let mut b = 0usize
+    while b < b_sz {
+        let mut c = 0usize
+        while c < c_sz {
+            let mut oy = 0usize
+            while oy < h_out {
+                let mut ox = 0usize
+                while ox < w_out {
+                    let y0 = oy * 2usize
+                    let x0 = ox * 2usize
+                    let v00 = max(0.0f32, inp.get_4d(b, c, y0, x0)?)
+                    let v01 = max(0.0f32, inp.get_4d(b, c, y0, x0 + 1usize)?)
+                    let v10 = max(0.0f32, inp.get_4d(b, c, y0 + 1usize, x0)?)
+                    let v11 = max(0.0f32, inp.get_4d(b, c, y0 + 1usize, x0 + 1usize)?)
+                    out.push(max(max(v00, v01), max(v10, v11)))
+                    ox += 1usize
+                }
+                oy += 1usize
+            }
+            c += 1usize
+        }
+        b += 1usize
+    }
+    let layout = TensorLayout.contiguous_4d(b_sz, c_sz, h_out, w_out)?
+    TensorF32.from_vec(layout, take out)
+}
+
+/// Runs Conv2d(3->8,3x3,p=1)->ReLU->MaxPool(2)->Conv2d(8->16,3x3,p=1)->ReLU->
+/// GlobalAvgPool->Linear(16->4)->Softmax using `tensor.ops.conv2d_nchw_f32`.
+pub fn run_image_inference_f32(
+    input_nchw: TensorF32,
+    weights: CnnWeights,
+    cfg: ExecConfig,
+) -> Result<ImageInferenceOutput, TensorError> {
+    let route_used = check_cpu_route(cfg.route)?
+    if input_nchw.layout.rank != 4usize {
+        return Err(tensor_err(.RankMismatch, input_nchw.layout.rank, 420u32))
+    }
+    let b_sz = input_nchw.layout.dims[0usize]
+    let c_in = input_nchw.layout.dims[1usize]
+    let h_in = input_nchw.layout.dims[2usize]
+    let w_in = input_nchw.layout.dims[3usize]
+    let num_classes = weights.fc_w.layout.dims[0usize]
+    let c2_out = weights.c2_w.layout.dims[0usize]
+    if weights.fc_w.layout.dims[1usize] != c2_out || weights.fc_b.len() != num_classes {
+        return Err(tensor_err(.ShapeMismatch, c2_out, 421u32))
+    }
+
+    let mut ledger = MemoryLedger.empty()
+    let in_bytes = (checked_mul_usize(b_sz, c_in * h_in * w_in, 422usize)? * 4usize).to_u64()
+    ledger = ledger.record_alloc(in_bytes)
+
+    let h1 = conv2d_nchw_f32(
+        input_nchw,
+        weights.c1_w,
+        Some(weights.c1_b),
+        1usize, 1usize, 1usize, 1usize, 1usize, 1usize,
+        cfg.policy,
+    )?
+    let h1_bytes = (h1.layout.numel()? * 4usize).to_u64()
+    ledger = ledger.record_alloc(h1_bytes)
+    let p1 = relu_maxpool2x2_f32(h1)?
+    let p1_bytes = (p1.layout.numel()? * 4usize).to_u64()
+    ledger = ledger.record_alloc(p1_bytes)
+    ledger = ledger.record_free(h1_bytes)?
+
+    let h2 = conv2d_nchw_f32(
+        p1,
+        weights.c2_w,
+        Some(weights.c2_b),
+        1usize, 1usize, 1usize, 1usize, 1usize, 1usize,
+        cfg.policy,
+    )?
+    ledger = ledger.record_free(p1_bytes)?
+    let h2_bytes = (h2.layout.numel()? * 4usize).to_u64()
+    ledger = ledger.record_alloc(h2_bytes)
+
+    let h2_h = h2.layout.dims[2usize]
+    let h2_w = h2.layout.dims[3usize]
+    let spatial = (h2_h * h2_w).to_f32()
+    let mut logits_data = Vec.with_capacity(b_sz * num_classes)
+    let mut probs_all = Vec.with_capacity(b_sz * num_classes)
+    let mut preds = Vec.with_capacity(b_sz)
+
+    let mut b = 0usize
+    while b < b_sz {
+        let mut gap = Vec.with_capacity(c2_out)
+        let mut co = 0usize
+        while co < c2_out {
+            let mut sum = 0.0f32
+            let mut y = 0usize
+            while y < h2_h {
+                let mut x = 0usize
+                while x < h2_w {
+                    sum = sum + max(0.0f32, h2.get_4d(b, co, y, x)?)
+                    x += 1usize
+                }
+                y += 1usize
+            }
+            gap.push(sum / spatial)
+            co += 1usize
+        }
+        let mut row_logits = Vec.with_capacity(num_classes)
+        let mut cls = 0usize
+        let mut best_cls = 0usize
+        let mut best_val = -1.0e30f32
+        while cls < num_classes {
+            let mut acc = weights.fc_b[cls]
+            let mut j = 0usize
+            while j < c2_out {
+                acc = acc + gap[j] * weights.fc_w.get_2d(cls, j)?
+                j += 1usize
+            }
+            logits_data.push(acc)
+            row_logits.push(acc.to_f64())
+            if acc > best_val {
+                best_val = acc
+                best_cls = cls
+            }
+            cls += 1usize
+        }
+        preds.push(best_cls)
+        let sm = softmax_f64(row_logits)?
+        let mut k = 0usize
+        while k < num_classes {
+            probs_all.push(sm[k])
+            k += 1usize
+        }
+        b += 1usize
+    }
+
+    ledger = ledger.record_free(h2_bytes)?
+    ledger = ledger.record_free(in_bytes)?
+    ledger = ledger.verify_reclaimed()?
+
+    let digest = export_digest_sha256(logits_data)
+    let out_bytes = (logits_data.len() * 4usize).to_u64()
+    let logits_layout = TensorLayout.contiguous_2d(b_sz, num_classes)?
+    let logits = TensorF32.from_vec(logits_layout, take logits_data)?
+
+    let movement = DataMovementReport {
+        upload_bytes: if cfg.resident { 0u64 } else { in_bytes },
+        readback_bytes: if cfg.resident { 0u64 } else { out_bytes },
+        scratch_bytes: ledger.peak_bytes,
+        resident_bytes: in_bytes + out_bytes,
+        logical_read_bytes: in_bytes,
+        logical_write_bytes: out_bytes,
+        host_copy_bytes: if cfg.resident { 0u64 } else { in_bytes + out_bytes },
+    }
+    Ok(ImageInferenceOutput {
+        logits: logits,
+        probs: probs_all,
+        predicted_classes: preds,
+        receipt: ExecReceipt {
+            route_used: route_used,
+            movement: movement,
+            memory: ledger,
+            output_sha256: digest,
+        },
+    })
+}
+
+/// Transparent FP64 reference path for local image inference logits.
+pub fn run_image_inference_ref_f64(
+    input_nchw: TensorF64,
+    weights: CnnWeights,
+) -> Result<TensorF64, TensorError> {
+    let b_sz = input_nchw.layout.dims[0usize]
+    let c_in = input_nchw.layout.dims[1usize]
+    let h_in = input_nchw.layout.dims[2usize]
+    let w_in = input_nchw.layout.dims[3usize]
+    let c1_out = weights.c1_w.layout.dims[0usize]
+    let c2_out = weights.c2_w.layout.dims[0usize]
+    let num_classes = weights.fc_w.layout.dims[0usize]
+
+    let mut out_logits = Vec.with_capacity(b_sz * num_classes)
+    let mut b = 0usize
+    while b < b_sz {
+        let mut h1 = Vec.with_capacity(c1_out * h_in * w_in)
+        let mut co = 0usize
+        while co < c1_out {
+            let mut y = 0usize
+            while y < h_in {
+                let mut x = 0usize
+                while x < w_in {
+                    let mut sum = weights.c1_b[co].to_f64()
+                    let mut ci = 0usize
+                    while ci < c_in {
+                        let mut ky = 0usize
+                        while ky < 3usize {
+                            let sy = y.to_i64() + ky.to_i64() - 1i64
+                            let mut kx = 0usize
+                            while kx < 3usize {
+                                let sx = x.to_i64() + kx.to_i64() - 1i64
+                                if sy >= 0i64 && sy < h_in.to_i64() && sx >= 0i64 && sx < w_in.to_i64() {
+                                    let xv = input_nchw.get_4d(b, ci, sy.to_usize(), sx.to_usize())?
+                                    let wv = weights.c1_w.get_4d(co, ci, ky, kx)?.to_f64()
+                                    sum = sum + xv * wv
+                                }
+                                kx += 1usize
+                            }
+                            ky += 1usize
+                        }
+                        ci += 1usize
+                    }
+                    h1.push(max(0.0f64, sum))
+                    x += 1usize
+                }
+                y += 1usize
+            }
+            co += 1usize
+        }
+        let ph = h_in / 2usize
+        let pw = w_in / 2usize
+        let mut p1 = Vec.with_capacity(c1_out * ph * pw)
+        co = 0usize
+        while co < c1_out {
+            let mut oy = 0usize
+            while oy < ph {
+                let mut ox = 0usize
+                while ox < pw {
+                    let base = co * h_in * w_in
+                    let y0 = oy * 2usize
+                    let x0 = ox * 2usize
+                    let v00 = h1[base + y0 * w_in + x0]
+                    let v01 = h1[base + y0 * w_in + x0 + 1usize]
+                    let v10 = h1[base + (y0 + 1usize) * w_in + x0]
+                    let v11 = h1[base + (y0 + 1usize) * w_in + x0 + 1usize]
+                    p1.push(max(max(v00, v01), max(v10, v11)))
+                    ox += 1usize
+                }
+                oy += 1usize
+            }
+            co += 1usize
+        }
+        let mut gap = Vec.with_capacity(c2_out)
+        co = 0usize
+        while co < c2_out {
+            let mut gsum = 0.0f64
+            let mut y = 0usize
+            while y < ph {
+                let mut x = 0usize
+                while x < pw {
+                    let mut sum = weights.c2_b[co].to_f64()
+                    let mut ci = 0usize
+                    while ci < c1_out {
+                        let mut ky = 0usize
+                        while ky < 3usize {
+                            let sy = y.to_i64() + ky.to_i64() - 1i64
+                            let mut kx = 0usize
+                            while kx < 3usize {
+                                let sx = x.to_i64() + kx.to_i64() - 1i64
+                                if sy >= 0i64 && sy < ph.to_i64() && sx >= 0i64 && sx < pw.to_i64() {
+                                    let xv = p1[ci * ph * pw + sy.to_usize() * pw + sx.to_usize()]
+                                    let wv = weights.c2_w.get_4d(co, ci, ky, kx)?.to_f64()
+                                    sum = sum + xv * wv
+                                }
+                                kx += 1usize
+                            }
+                            ky += 1usize
+                        }
+                        ci += 1usize
+                    }
+                    gsum = gsum + max(0.0f64, sum)
+                    x += 1usize
+                }
+                y += 1usize
+            }
+            gap.push(gsum / (ph * pw).to_f64())
+            co += 1usize
+        }
+        let mut cls = 0usize
+        while cls < num_classes {
+            let mut acc = weights.fc_b[cls].to_f64()
+            let mut j = 0usize
+            while j < c2_out {
+                acc = acc + gap[j] * weights.fc_w.get_2d(cls, j)?.to_f64()
+                j += 1usize
+            }
+            out_logits.push(acc)
+            cls += 1usize
+        }
+        b += 1usize
+    }
+    let layout = TensorLayout.contiguous_2d(b_sz, num_classes)?
+    TensorF64.from_vec(layout, take out_logits)
+}
+
+/// Runs a batched 2D 9-point isotropic Mehrstellen heat diffusion stencil in FP32
+/// over contiguous or strided rank-3 `[batch, h, w]` inputs under Dirichlet zero borders.
+pub fn run_stencil_batch_f32(
+    src: TensorF32,
+    r: f32,
+    steps: usize,
+    cfg: ExecConfig,
+) -> Result<StencilBatchOutput, TensorError> {
+    let route_used = check_cpu_route(cfg.route)?
+    if src.layout.rank != 3usize {
+        return Err(tensor_err(.RankMismatch, src.layout.rank, 430u32))
+    }
+    if !(r > 0.0f32 && r <= 0.3f32) {
+        return Err(tensor_err(.InvalidKernel, 0usize, 431u32))
+    }
+    let batch = src.layout.dims[0usize]
+    let h = src.layout.dims[1usize]
+    let w = src.layout.dims[2usize]
+    let hw = checked_mul_usize(h, w, 432usize)?
+    let total = checked_mul_usize(batch, hw, 433usize)?
+    let corner = r / 6.0f32
+    let axial = 4.0f32 * r / 6.0f32
+    let center = 1.0f32 - 20.0f32 * r / 6.0f32
+
+    let buf_bytes = (total * 4usize).to_u64()
+    let mut ledger = MemoryLedger.empty()
+    ledger = ledger.record_alloc(buf_bytes)
+    ledger = ledger.record_alloc(buf_bytes)
+
+    let mut cur = Vec.with_capacity(total)
+    let mut b = 0usize
+    while b < batch {
+        let mut y = 0usize
+        while y < h {
+            let mut x = 0usize
+            while x < w {
+                cur.push(src.get_3d(b, y, x)?)
+                x += 1usize
+            }
+            y += 1usize
+        }
+        b += 1usize
+    }
+
+    let mut nxt = Vec.with_capacity(total)
+    let mut i = 0usize
+    while i < total {
+        nxt.push(0.0f32)
+        i += 1usize
+    }
+
+    let mut s = 0usize
+    while s < steps {
+        b = 0usize
+        while b < batch {
+            let base = b * hw
+            let mut y = 0usize
+            while y < h {
+                let mut x = 0usize
+                while x < w {
+                    let c = cur[base + y * w + x]
+                    let n_v = if y > 0usize { cur[base + (y - 1usize) * w + x] } else { 0.0f32 }
+                    let s_v = if y + 1usize < h { cur[base + (y + 1usize) * w + x] } else { 0.0f32 }
+                    let w_v = if x > 0usize { cur[base + y * w + (x - 1usize)] } else { 0.0f32 }
+                    let e_v = if x + 1usize < w { cur[base + y * w + (x + 1usize)] } else { 0.0f32 }
+                    let nw = if y > 0usize && x > 0usize { cur[base + (y - 1usize) * w + (x - 1usize)] } else { 0.0f32 }
+                    let ne = if y > 0usize && x + 1usize < w { cur[base + (y - 1usize) * w + (x + 1usize)] } else { 0.0f32 }
+                    let sw = if y + 1usize < h && x > 0usize { cur[base + (y + 1usize) * w + (x - 1usize)] } else { 0.0f32 }
+                    let se = if y + 1usize < h && x + 1usize < w { cur[base + (y + 1usize) * w + (x + 1usize)] } else { 0.0f32 }
+                    nxt[base + y * w + x] = center * c
+                        + axial * (n_v + s_v + w_v + e_v)
+                        + corner * (nw + ne + sw + se)
+                    x += 1usize
+                }
+                y += 1usize
+            }
+            b += 1usize
+        }
+        let tmp = cur
+        cur = nxt
+        nxt = tmp
+        s += 1usize
+    }
+
+    ledger = ledger.record_free(buf_bytes)?
+    ledger = ledger.record_free(buf_bytes)?
+    ledger = ledger.verify_reclaimed()?
+
+    let digest = export_digest_sha256(cur)
+    let layout = TensorLayout.contiguous_3d(batch, h, w)?
+    let field = TensorF32.from_vec(layout, take cur)?
+    let movement = DataMovementReport {
+        upload_bytes: if cfg.resident { 0u64 } else { buf_bytes },
+        readback_bytes: if cfg.resident { 0u64 } else { buf_bytes },
+        scratch_bytes: ledger.peak_bytes,
+        resident_bytes: buf_bytes * 2u64,
+        logical_read_bytes: buf_bytes * steps.to_u64(),
+        logical_write_bytes: buf_bytes * steps.to_u64(),
+        host_copy_bytes: if cfg.resident { 0u64 } else { buf_bytes * 2u64 },
+    }
+    Ok(StencilBatchOutput {
+        field: field,
+        receipt: ExecReceipt {
+            route_used: route_used,
+            movement: movement,
+            memory: ledger,
+            output_sha256: digest,
+        },
+    })
+}
+
+/// Transparent FP64 reference path reusing `tensor.ops.stencil2d_3x3_f64`.
+pub fn run_stencil_batch_ref_f64(
+    src: TensorF64,
+    r: f64,
+    steps: usize,
+) -> Result<TensorF64, TensorError> {
+    if src.layout.rank != 3usize {
+        return Err(tensor_err(.RankMismatch, src.layout.rank, 440u32))
+    }
+    let batch = src.layout.dims[0usize]
+    let h = src.layout.dims[1usize]
+    let w = src.layout.dims[2usize]
+    let corner = r / 6.0f64
+    let axial = 4.0f64 * r / 6.0f64
+    let center = 1.0f64 - 20.0f64 * r / 6.0f64
+    let kernel = [
+        corner, axial, corner,
+        axial, center, axial,
+        corner, axial, corner,
+    ]
+    let mut out_all = Vec.with_capacity(batch * h * w)
+    let mut b = 0usize
+    while b < batch {
+        let mut slice_data = Vec.with_capacity(h * w)
+        let mut y = 0usize
+        while y < h {
+            let mut x = 0usize
+            while x < w {
+                slice_data.push(src.get_3d(b, y, x)?)
+                x += 1usize
+            }
+            y += 1usize
+        }
+        let mut plane = TensorF64.from_vec(TensorLayout.contiguous_2d(h, w)?, take slice_data)?
+        let mut s = 0usize
+        while s < steps {
+            plane = stencil2d_3x3_f64(plane, kernel, BoundaryMode.Zero)?
+            s += 1usize
+        }
+        let mut idx = 0usize
+        while idx < h * w {
+            out_all.push(plane.data[idx])
+            idx += 1usize
+        }
+        b += 1usize
+    }
+    TensorF64.from_vec(TensorLayout.contiguous_3d(batch, h, w)?, take out_all)
+}

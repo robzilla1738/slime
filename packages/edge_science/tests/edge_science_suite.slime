@@ -1,0 +1,326 @@
+//! Executable tests for `packages/edge_science`: pinned SHA-256 fixture checks,
+//! preprocessing & strided layout conversions, local CNN inference and 9-point
+//! isotropic heat stencil vs FP64 reference and exact eigenmode, error distributions,
+//! intermediate mismatch slicing, deterministic export, memory reclamation, and
+//! fail-closed route/error controls.
+
+use tensor.error.{PrecisionPolicy, TensorRoute, TensorErrorKind}
+use tensor.layout.{TensorLayout, TensorF32, TensorF64}
+use edge_science.fixture.{sha256_bytes, sha256_hex, verify_fixture_sha256}
+use edge_science.layout_conv.{
+    NormParams, nhwc_u8_to_nchw_f32, nchw_to_nhwc_f32,
+    strided_to_contiguous_f32, contiguous_to_strided_f32,
+    f32_to_f64_tensor, f64_to_f32_tensor,
+}
+use edge_science.metrics.{
+    MemoryLedger, f32_to_ieee_bits, encode_f32_le_bytes,
+    compute_error_distribution, first_mismatch_f32, compute_eigenmode_decay,
+}
+use edge_science.pipeline.{
+    ExecConfig, CnnWeights, check_cpu_route,
+    run_image_inference_f32, run_image_inference_ref_f64,
+    run_stencil_batch_f32, run_stencil_batch_ref_f64,
+}
+
+fn close(a: f64, b: f64, tol: f64) -> bool {
+    abs(a - b) <= tol
+}
+
+fn make_tiny_weights() -> CnnWeights {
+    let mut c1_w_data = Vec.with_capacity(108usize)
+    let mut i = 0usize
+    while i < 108usize {
+        c1_w_data.push(((i % 7usize).to_f32() - 3.0f32) * 0.04f32)
+        i += 1usize
+    }
+    let mut c1_b = Vec.with_capacity(4usize)
+    i = 0usize
+    while i < 4usize {
+        c1_b.push((i.to_f32() - 1.5f32) * 0.01f32)
+        i += 1usize
+    }
+    let mut c2_w_data = Vec.with_capacity(144usize)
+    i = 0usize
+    while i < 144usize {
+        c2_w_data.push(((i % 9usize).to_f32() - 4.0f32) * 0.02f32)
+        i += 1usize
+    }
+    let mut c2_b = Vec.with_capacity(4usize)
+    i = 0usize
+    while i < 4usize {
+        c2_b.push(i.to_f32() * 0.01f32)
+        i += 1usize
+    }
+    let mut fc_w_data = Vec.with_capacity(16usize)
+    i = 0usize
+    while i < 16usize {
+        fc_w_data.push(((i % 5usize).to_f32() - 2.0f32) * 0.2f32)
+        i += 1usize
+    }
+    let fc_b = [0.1f32, -0.05f32, 0.02f32, 0.0f32]
+    let mut fc_b_vec = Vec.with_capacity(4usize)
+    i = 0usize
+    while i < 4usize {
+        fc_b_vec.push(fc_b[i])
+        i += 1usize
+    }
+    CnnWeights {
+        c1_w: TensorF32.from_vec(TensorLayout.contiguous_4d(4usize, 3usize, 3usize, 3usize).unwrap(), take c1_w_data).unwrap(),
+        c1_b: c1_b,
+        c2_w: TensorF32.from_vec(TensorLayout.contiguous_4d(4usize, 4usize, 3usize, 3usize).unwrap(), take c2_w_data).unwrap(),
+        c2_b: c2_b,
+        fc_w: TensorF32.from_vec(TensorLayout.contiguous_2d(4usize, 4usize).unwrap(), take fc_w_data).unwrap(),
+        fc_b: fc_b_vec,
+    }
+}
+
+test "fips sha256 verification and tamper rejection" {
+    // NIST FIPS-180-4 test vector "abc"
+    let msg = [0x61u8, 0x62u8, 0x63u8]
+    let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let ok = verify_fixture_sha256(msg, 3usize, expected)
+    assert(ok.is_ok())
+
+    // 1-bit tamper must fail closed
+    let bad = [0x61u8, 0x62u8, 0x64u8]
+    assert(verify_fixture_sha256(bad, 3usize, expected).is_err())
+    // Wrong length & empty must fail closed
+    assert(verify_fixture_sha256(msg, 4usize, expected).is_err())
+    let empty: [u8; 0] = []
+    assert(verify_fixture_sha256(empty, 0usize, expected).is_err())
+    // IEEE-754 binary32 canonical bit encoding checks
+    assert(f32_to_ieee_bits(1.0f32) == 0x3f800000u32)
+    assert(f32_to_ieee_bits(-2.5f32) == 0xc0200000u32)
+    assert(f32_to_ieee_bits(0.0f32) == 0x00000000u32)
+    let le = encode_f32_le_bytes([1.0f32])
+    assert(le[0usize] == 0x00u8 && le[1usize] == 0x00u8 && le[2usize] == 0x80u8 && le[3usize] == 0x3fu8)
+    let _ = sha256_hex(sha256_bytes(le))
+}
+
+test "preprocessing and strided layout round-trip ignore sentinel padding" {
+    let norm = NormParams.imagenet()
+    // 2 images of 4x4 RGB; contiguous vs row-padded (row_stride = 4*3 + 6 = 18 bytes)
+    let mut contig = Vec.with_capacity(96usize)
+    let mut strided = Vec.with_capacity(144usize)
+    let mut b = 0usize
+    while b < 2usize {
+        let mut y = 0usize
+        while y < 4usize {
+            let mut x = 0usize
+            while x < 4usize {
+                let mut c = 0usize
+                while c < 3usize {
+                    let px = ((b * 47usize + y * 29usize + x * 13usize + c * 19usize) % 256usize).to_u8()
+                    contig.push(px)
+                    strided.push(px)
+                    c += 1usize
+                }
+                x += 1usize
+            }
+            // Sentinel padding bytes that must never be read
+            let mut p = 0usize
+            while p < 6usize {
+                strided.push(255u8)
+                p += 1usize
+            }
+            y += 1usize
+        }
+        b += 1usize
+    }
+    let t_c = nhwc_u8_to_nchw_f32(contig, 2usize, 4usize, 4usize, 3usize, 12usize, 48usize, norm).unwrap()
+    let t_s = nhwc_u8_to_nchw_f32(strided, 2usize, 4usize, 4usize, 3usize, 18usize, 72usize, norm).unwrap()
+    assert(t_c.data.len() == t_s.data.len())
+    let mut i = 0usize
+    while i < t_c.data.len() {
+        assert(abs(t_c.data[i] - t_s.data[i]) == 0.0f32)
+        i += 1usize
+    }
+    let back = nchw_to_nhwc_f32(t_s).unwrap()
+    assert(back.layout.dims[1usize] == 4usize && back.layout.dims[3usize] == 3usize)
+
+    // 2D strided <-> contiguous round-trip with sentinel -777.0
+    let mut mat_d = Vec.with_capacity(12usize)
+    i = 0usize
+    while i < 12usize {
+        mat_d.push(i.to_f32() * 0.5f32)
+        i += 1usize
+    }
+    let m_c = TensorF32.from_vec(TensorLayout.contiguous_2d(3usize, 4usize).unwrap(), take mat_d).unwrap()
+    let m_s = contiguous_to_strided_f32(m_c, 11usize, 2usize, -777.0f32).unwrap()
+    let m_p = strided_to_contiguous_f32(m_s).unwrap()
+    i = 0usize
+    while i < 12usize {
+        assert(m_p.data[i] == i.to_f32() * 0.5f32)
+        i += 1usize
+    }
+
+    // Negative controls: short stride, truncated buffer, bad std, non-finite tensor
+    assert(nhwc_u8_to_nchw_f32(contig, 2usize, 4usize, 4usize, 3usize, 9usize, 48usize, norm).is_err())
+    assert(nhwc_u8_to_nchw_f32(contig, 2usize, 4usize, 4usize, 3usize, 12usize, 48usize, NormParams { mean: norm.mean, std: [0.0f32, 0.2f32, 0.2f32] }).is_err())
+    let nan_v = 0.0f32 / 0.0f32
+    let mut bad_vec = Vec.with_capacity(2usize)
+    bad_vec.push(1.0f32)
+    bad_vec.push(nan_v)
+    let bad_t = TensorF32.from_vec(TensorLayout.contiguous_1d(2usize).unwrap(), take bad_vec).unwrap()
+    assert(f32_to_f64_tensor(bad_t, false).is_err())
+}
+
+test "image inference matches fp64 reference with zero leaks and rejects unavailable routes" {
+    let norm = NormParams.imagenet()
+    let mut imgs = Vec.with_capacity(1usize * 6usize * 6usize * 3usize)
+    let mut i = 0usize
+    while i < 1usize * 6usize * 6usize * 3usize {
+        imgs.push(((i * 37usize + 11usize) % 256usize).to_u8())
+        i += 1usize
+    }
+    let inp_f32 = nhwc_u8_to_nchw_f32(imgs, 1usize, 6usize, 6usize, 3usize, 18usize, 108usize, norm).unwrap()
+    let inp_f32_ref = nhwc_u8_to_nchw_f32(imgs, 1usize, 6usize, 6usize, 3usize, 18usize, 108usize, norm).unwrap()
+    let inp_f64 = f32_to_f64_tensor(inp_f32_ref, false).unwrap()
+    let ref_out = run_image_inference_ref_f64(inp_f64, make_tiny_weights()).unwrap()
+
+    let cfg = ExecConfig {
+        route: TensorRoute.Scalar,
+        policy: PrecisionPolicy.f32_strict(),
+        resident: false,
+    }
+    let got = run_image_inference_f32(inp_f32, make_tiny_weights(), cfg).unwrap()
+    assert(got.receipt.memory.live_bytes == 0u64)
+    assert(got.receipt.memory.outstanding_handles == 0u64)
+    assert(got.receipt.memory.alloc_count == got.receipt.memory.free_count)
+    assert(got.receipt.movement.upload_bytes == (1u64 * 3u64 * 6u64 * 6u64 * 4u64))
+
+    let dist = compute_error_distribution(got.logits.data, ref_out.data, PrecisionPolicy.f32_strict()).unwrap()
+    assert(dist.non_finite_count == 0usize)
+    assert(dist.max_abs < 1.0e-5f64)
+    assert(dist.within_policy)
+
+    // Softmax probabilities sum to 1.0
+    assert(close(got.probs[0usize] + got.probs[1usize] + got.probs[2usize] + got.probs[3usize], 1.0f64, 1.0e-12f64))
+
+    // Explicit vendor/GPU routes must fail closed (zero silent fallback)
+    assert(check_cpu_route(TensorRoute.VendorAccelerate).is_err())
+    assert(check_cpu_route(TensorRoute.VendorMps).is_err())
+    assert(check_cpu_route(TensorRoute.GpuMetal).is_err())
+    assert(check_cpu_route(TensorRoute.Simd).is_err())
+    let bad_cfg = ExecConfig {
+        route: TensorRoute.VendorMps,
+        policy: PrecisionPolicy.f32_strict(),
+        resident: true,
+    }
+    let res_bad = run_image_inference_f32(
+        TensorF32.zeros_4d(1usize, 3usize, 8usize, 8usize).unwrap(),
+        make_tiny_weights(),
+        bad_cfg,
+    )
+    assert(res_bad.is_err())
+}
+
+test "stencil matches fp64 ref and closed-form eigenmode across contiguous and strided views" {
+    let pi = 3.14159265358979323846f64
+    let h = 9usize
+    let w = 11usize
+    let r = 0.08f64
+    let steps = 4usize
+    let mut contig_f32 = Vec.with_capacity(2usize * h * w)
+    let mut contig_f64 = Vec.with_capacity(2usize * h * w)
+    let row_pitch = 25usize
+    let col_step = 2usize
+    let batch_stride = h * row_pitch
+    let mut strided_f32 = Vec.with_capacity(2usize * batch_stride)
+    let mut i = 0usize
+    while i < 2usize * batch_stride {
+        strided_f32.push(-777.0f32)
+        i += 1usize
+    }
+
+    let mut b = 0usize
+    while b < 2usize {
+        let my = b + 1usize
+        let mx = b + 2usize
+        let mut y = 0usize
+        while y < h {
+            let mut x = 0usize
+            while x < w {
+                let val = sin(my.to_f64() * pi * (y + 1usize).to_f64() / (h + 1usize).to_f64())
+                    * sin(mx.to_f64() * pi * (x + 1usize).to_f64() / (w + 1usize).to_f64())
+                contig_f64.push(val)
+                contig_f32.push(val.to_f32())
+                strided_f32[b * batch_stride + y * row_pitch + x * col_step] = val.to_f32()
+                x += 1usize
+            }
+            y += 1usize
+        }
+        b += 1usize
+    }
+
+    let src_f64 = TensorF64.from_vec(TensorLayout.contiguous_3d(2usize, h, w).unwrap(), take contig_f64).unwrap()
+    let ref_out = run_stencil_batch_ref_f64(src_f64, r, steps).unwrap()
+
+    // Compare FP64 reference against closed-form analytical discrete eigenmode
+    let mut max_eig_err = 0.0f64
+    b = 0usize
+    while b < 2usize {
+        let decay = compute_eigenmode_decay(h, w, b + 1usize, b + 2usize, r, steps)
+        let mut y = 0usize
+        while y < h {
+            let mut x = 0usize
+            while x < w {
+                let u0 = sin((b + 1usize).to_f64() * pi * (y + 1usize).to_f64() / (h + 1usize).to_f64())
+                    * sin((b + 2usize).to_f64() * pi * (x + 1usize).to_f64() / (w + 1usize).to_f64())
+                let e = abs(ref_out.get_3d(b, y, x).unwrap() - decay * u0)
+                if e > max_eig_err {
+                    max_eig_err = e
+                }
+                x += 1usize
+            }
+            y += 1usize
+        }
+        b += 1usize
+    }
+    assert(max_eig_err < 1.0e-13f64)
+
+    let cfg = ExecConfig {
+        route: TensorRoute.Scalar,
+        policy: PrecisionPolicy.f32_strict(),
+        resident: true,
+    }
+    let tc = TensorF32.from_vec(TensorLayout.contiguous_3d(2usize, h, w).unwrap(), take contig_f32).unwrap()
+    let s_layout = TensorLayout {
+        rank: 3usize,
+        dims: [2usize, h, w, 1usize],
+        strides: [batch_stride, row_pitch, col_step, 0usize],
+        offset: 0usize,
+        storage_len: 2usize * batch_stride,
+    }
+    let ts = TensorF32.from_vec(s_layout, take strided_f32).unwrap()
+    let out_c = run_stencil_batch_f32(tc, r.to_f32(), steps, cfg).unwrap()
+    let out_s = run_stencil_batch_f32(ts, r.to_f32(), steps, cfg).unwrap()
+
+    assert(out_c.receipt.movement.upload_bytes == 0u64)
+    assert(out_c.receipt.memory.verify_reclaimed().is_ok())
+    assert(out_c.receipt.output_sha256 == out_s.receipt.output_sha256)
+
+    let dist = compute_error_distribution(out_c.field.data, ref_out.data, PrecisionPolicy.f32_strict()).unwrap()
+    assert(dist.within_policy)
+    assert(dist.max_abs < 1.0e-6f64)
+
+    // Mismatch slicing & leak detection negative controls
+    let mut perturbed = Vec.with_capacity(out_c.field.data.len())
+    i = 0usize
+    while i < out_c.field.data.len() {
+        let v = out_c.field.data[i]
+        perturbed.push(if i == 7usize { v + 0.05f32 } else { v })
+        i += 1usize
+    }
+    let mm = first_mismatch_f32(1u32, 16usize, out_c.field.data, perturbed, 0u32, 1.0e-6f64).unwrap()
+    assert(mm.is_some())
+    let rec = mm.unwrap()
+    assert(rec.lane_index == 7usize && rec.tile_index == 0usize && rec.lane_in_tile == 7usize)
+
+    let mut leaked = MemoryLedger.empty()
+    leaked = leaked.record_alloc(128u64)
+    assert(leaked.verify_reclaimed().is_err())
+    assert(leaked.record_free(256u64).is_err())
+    assert(run_stencil_batch_f32(TensorF32.zeros_3d(1usize, 4usize, 4usize).unwrap(), 0.5f32, 1usize, cfg).is_err())
+    let _ = f64_to_f32_tensor(TensorF64.zeros_1d(2usize).unwrap(), false).unwrap()
+}

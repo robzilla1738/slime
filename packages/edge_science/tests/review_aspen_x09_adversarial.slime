@@ -1,0 +1,222 @@
+//! Independent blind adversarial test suite for `packages/edge_science` (X09).
+//! Written strictly from public API inspection before reading author tests.
+
+use tensor.error.{TensorRoute, PrecisionPolicy}
+use tensor.layout.{TensorLayout, TensorF32, TensorF64}
+use edge_science.fixture.{sha256_bytes, sha256_hex, verify_fixture_sha256}
+use edge_science.layout_conv.{
+    NormParams, nhwc_u8_to_nchw_f32, nchw_to_nhwc_f32,
+    strided_to_contiguous_f32, contiguous_to_strided_f32,
+    f32_to_f64_tensor, f64_to_f32_tensor,
+}
+use edge_science.metrics.{
+    MemoryLedger, f32_to_ieee_bits, compute_error_distribution,
+    first_mismatch_f32,
+}
+use edge_science.pipeline.{
+    ExecConfig, CnnWeights, check_cpu_route,
+    run_image_inference_f32, run_stencil_batch_f32,
+}
+
+fn fill_bytes(n: usize, val: u8) -> Vec<u8> {
+    let mut v = Vec.with_capacity(n)
+    let mut i = 0usize
+    while i < n { v.push(val); i += 1usize }
+    v
+}
+
+test "x09 blind sha256 padding boundaries and tamper rejection" {
+    // Empty message FIPS-180-4 vector
+    let empty: [u8] = []
+    let h_empty = sha256_hex(sha256_bytes(empty))
+    assert h_empty.as_str() == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    // 55-byte boundary (single block with 8-byte length right at end)
+    let b55 = fill_bytes(55usize, 97u8)
+    let h55 = sha256_hex(sha256_bytes(b55.as_slice()))
+    assert h55.as_str() == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+
+    // 56-byte boundary (spills into 2nd block)
+    let b56 = fill_bytes(56usize, 97u8)
+    let h56 = sha256_hex(sha256_bytes(b56.as_slice()))
+    assert h56.as_str() == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+
+    // 64-byte exact block boundary
+    let b64 = fill_bytes(64usize, 97u8)
+    let h64 = sha256_hex(sha256_bytes(b64.as_slice()))
+    assert h64.as_str() == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+
+    // Valid passes, empty / truncated / 1-bit flip fail closed
+    assert verify_fixture_sha256(b56.as_slice(), 56usize, h56.as_str()).is_ok()
+    assert verify_fixture_sha256(empty, 0usize, h_empty.as_str()).is_err()
+    assert verify_fixture_sha256(b55.as_slice(), 56usize, h56.as_str()).is_err()
+    let mut flipped = fill_bytes(56usize, 97u8)
+    flipped[55usize] = 96u8
+    assert verify_fixture_sha256(flipped.as_slice(), 56usize, h56.as_str()).is_err()
+}
+
+test "x09 blind layout conversion edges and sentinel isolation" {
+    let norm = NormParams.imagenet()
+    let raw = fill_bytes(24usize, 128u8)
+    // Zero dims, wrong channels, short stride, short buffer, non-positive std, NaN mean
+    assert nhwc_u8_to_nchw_f32(raw.as_slice(), 0usize, 2usize, 2usize, 3usize, 6usize, 12usize, norm).is_err()
+    assert nhwc_u8_to_nchw_f32(raw.as_slice(), 1usize, 2usize, 2usize, 4usize, 8usize, 16usize, norm).is_err()
+    assert nhwc_u8_to_nchw_f32(raw.as_slice(), 1usize, 2usize, 2usize, 3usize, 5usize, 12usize, norm).is_err()
+    assert nhwc_u8_to_nchw_f32(raw.as_slice(), 1usize, 2usize, 2usize, 3usize, 6usize, 11usize, norm).is_err()
+    // 1 byte short buffer for batch=2 (needs 24 bytes, give 23)
+    assert nhwc_u8_to_nchw_f32(raw.as_slice()[0usize..23usize], 2usize, 2usize, 2usize, 3usize, 6usize, 12usize, norm).is_err()
+    // Overflow in stride * height
+    assert nhwc_u8_to_nchw_f32(raw.as_slice(), 2usize, 1usize, 2usize, 3usize, 6usize, 0xffffffffffffffffusize, norm).is_err()
+    let bad_std = NormParams { mean: [0.0f32, 0.0f32, 0.0f32], std: [0.0f32, 1.0f32, 1.0f32] }
+    assert nhwc_u8_to_nchw_f32(raw.as_slice(), 1usize, 2usize, 2usize, 3usize, 6usize, 12usize, bad_std).is_err()
+    let nan_mean = NormParams { mean: [0.0f32 / 0.0f32, 0.0f32, 0.0f32], std: [1.0f32, 1.0f32, 1.0f32] }
+    assert nhwc_u8_to_nchw_f32(raw.as_slice(), 1usize, 2usize, 2usize, 3usize, 6usize, 12usize, nan_mean).is_err()
+
+    // Strided NHWC with 0xff sentinel padding bytes MUST produce exact same NCHW as contiguous
+    let unit_norm = NormParams { mean: [0.0f32, 0.0f32, 0.0f32], std: [1.0f32, 1.0f32, 1.0f32] }
+    let contig: [u8] = [
+        10u8, 20u8, 30u8,  40u8, 50u8, 60u8,
+        70u8, 80u8, 90u8, 100u8, 110u8, 120u8,
+    ]
+    let strided: [u8] = [
+        10u8, 20u8, 30u8,  40u8, 50u8, 60u8, 0xffu8, 0xffu8,
+        70u8, 80u8, 90u8, 100u8, 110u8, 120u8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8,
+    ]
+    let Ok(tc) = nhwc_u8_to_nchw_f32(contig, 1usize, 2usize, 2usize, 3usize, 6usize, 12usize, unit_norm) else { assert false; return }
+    let Ok(ts) = nhwc_u8_to_nchw_f32(strided, 1usize, 2usize, 2usize, 3usize, 8usize, 20usize, unit_norm) else { assert false; return }
+    let mut i = 0usize
+    while i < 12usize {
+        assert tc.data[i] == ts.data[i]
+        i += 1usize
+    }
+    let Ok(back) = nchw_to_nhwc_f32(tc) else { assert false; return }
+    assert back.layout.dims[0usize] == 1usize && back.layout.dims[1usize] == 2usize
+    assert back.layout.dims[2usize] == 2usize && back.layout.dims[3usize] == 3usize
+    assert abs(back.data[0usize] - (10.0f32 / 255.0f32)) < 1.0e-6f32
+    assert abs(back.data[11usize] - (120.0f32 / 255.0f32)) < 1.0e-6f32
+
+    // Rank-2 sentinel padded round-trip ignores NaN sentinel!
+    let mut mdata: Vec<f32> = Vec.new()
+    mdata.push(1.0f32); mdata.push(2.0f32); mdata.push(3.0f32)
+    mdata.push(4.0f32); mdata.push(5.0f32); mdata.push(6.0f32)
+    let Ok(l2) = TensorLayout.contiguous_2d(2usize, 3usize) else { assert false; return }
+    let Ok(m) = TensorF32.from_vec(l2, take mdata) else { assert false; return }
+    let nan32 = 0.0f32 / 0.0f32
+    let Ok(ms) = contiguous_to_strided_f32(m, 9usize, 2usize, nan32) else { assert false; return }
+    let Ok(mc) = strided_to_contiguous_f32(ms) else { assert false; return }
+    assert mc.data[0usize] == 1.0f32 && mc.data[2usize] == 3.0f32 && mc.data[5usize] == 6.0f32
+
+    // Non-finite rejection in f32<->f64 conversions
+    let mut ndata: Vec<f32> = Vec.new()
+    ndata.push(1.0e38f32); ndata.push(1.0f32 / 0.0f32)
+    let Ok(nl) = TensorLayout.contiguous_1d(2usize) else { assert false; return }
+    let Ok(nt) = TensorF32.from_vec(nl, take ndata) else { assert false; return }
+    assert f32_to_f64_tensor(nt, false).is_err()
+
+    let mut ddata: Vec<f64> = Vec.new()
+    ddata.push(1.0e100f64) // overflows f32 to +Inf!
+    let Ok(dl) = TensorLayout.contiguous_1d(1usize) else { assert false; return }
+    let Ok(dt) = TensorF64.from_vec(dl, take ddata) else { assert false; return }
+    assert f64_to_f32_tensor(dt, false).is_err()
+}
+
+test "x09 blind ieee bits, error distribution, mismatch, ledger, and routes" {
+    // IEEE-754 special values
+    assert f32_to_ieee_bits(0.0f32) == 0x00000000u32
+    assert f32_to_ieee_bits(-0.0f32) == 0x80000000u32
+    assert f32_to_ieee_bits(1.0f32 / 0.0f32) == 0x7f800000u32
+    assert f32_to_ieee_bits(-1.0f32 / 0.0f32) == 0xff800000u32
+    assert f32_to_ieee_bits(0.0f32 / 0.0f32) == 0x7fc00000u32
+    assert f32_to_ieee_bits(1.0f32) == 0x3f800000u32
+    assert f32_to_ieee_bits(1.40129846e-45f32) == 0x00000001u32
+
+    // Empty / mismatched / bad policy fail closed
+    let strict = PrecisionPolicy.exact_bits()
+    let ef32: [f32] = []
+    let ef64: [f64] = []
+    assert compute_error_distribution(ef32, ef64, strict).is_err()
+    let o1: [f32] = [1.0f32]
+    let r2: [f64] = [1.0f64, 2.0f64]
+    assert compute_error_distribution(o1, r2, strict).is_err()
+    let neg_pol = PrecisionPolicy { kind: .WithinAbsRel, abs_tol: -1.0f64, rel_tol: 0.0f64, allow_non_finite: false }
+    let r1: [f64] = [1.0f64]
+    assert compute_error_distribution(o1, r1, neg_pol).is_err()
+    let nan_pol = PrecisionPolicy { kind: .WithinAbsRel, abs_tol: 0.0f64 / 0.0f64, rel_tol: 0.0f64, allow_non_finite: false }
+    assert compute_error_distribution(o1, r1, nan_pol).is_err()
+
+    // Non-finite observed MUST set within_policy = false & non_finite_count = 1
+    let o_nan: [f32] = [0.0f32 / 0.0f32]
+    let Ok(ed_nan) = compute_error_distribution(o_nan, r1, strict) else { assert false; return }
+    assert ed_nan.non_finite_count == 1usize && !ed_nan.within_policy
+
+    // first_mismatch_f32: -0.0 vs +0.0 has 0 ULP & 0 err => None; NaN => Some; tile_size=0 => Err; length mismatch => Err
+    let pz: [f32] = [0.0f32]
+    let nz: [f32] = [-0.0f32]
+    let Ok(mm_z) = first_mismatch_f32(0u32, 4usize, pz, nz, 0u32, 0.0f64) else { assert false; return }
+    assert mm_z.is_none()
+    let Ok(mm_nan) = first_mismatch_f32(2u32, 4usize, o_nan, o_nan, 0u32, 0.0f64) else { assert false; return }
+    assert mm_nan.is_some()
+    assert first_mismatch_f32(0u32, 0usize, pz, nz, 0u32, 0.0f64).is_err()
+    let o2: [f32] = [0.0f32, 1.0f32]
+    assert first_mismatch_f32(0u32, 4usize, pz, o2, 0u32, 0.0f64).is_err()
+    assert first_mismatch_f32(0u32, 4usize, pz, nz, 0u32, 0.0f64 / 0.0f64).is_err()
+
+    // MemoryLedger double-free, over-free, leak detection (handle-counted)
+    let mut led = MemoryLedger.empty()
+    led = led.record_alloc(64u64)
+    led = led.record_alloc(64u64)
+    assert led.record_free(256u64).is_err()
+    let Ok(mut led2) = led.record_free(64u64) else { assert false; return }
+    assert led2.verify_reclaimed().is_err()
+    let Ok(mut led3) = led2.record_free(64u64) else { assert false; return }
+    assert led3.verify_reclaimed().is_ok()
+    assert led3.record_free(1u64).is_err()
+
+    // Zero silent fallback on CPU routes
+    assert check_cpu_route(.Auto).is_ok()
+    assert check_cpu_route(.Scalar).is_ok()
+    assert check_cpu_route(.Simd).is_err()
+    assert check_cpu_route(.GpuMetal).is_err()
+    assert check_cpu_route(.VendorAccelerate).is_err()
+    assert check_cpu_route(.VendorMps).is_err()
+
+    // Stencil rejects bad r (0, negative, >0.3, NaN) and refuses GpuMetal route
+    let Ok(sl) = TensorLayout.contiguous_3d(1usize, 4usize, 4usize) else { assert false; return }
+    let mut sbuf: Vec<f32> = Vec.new()
+    let mut k = 0usize
+    while k < 16usize { sbuf.push(1.0f32); k += 1usize }
+    let Ok(st) = TensorF32.from_vec(sl, take sbuf) else { assert false; return }
+    let cfg_ok = ExecConfig { route: .Scalar, policy: strict, resident: false }
+    let cfg_gpu = ExecConfig { route: .GpuMetal, policy: strict, resident: false }
+    assert run_stencil_batch_f32(st, 0.0f32, 1usize, cfg_ok).is_err()
+    assert run_stencil_batch_f32(st, -0.05f32, 1usize, cfg_ok).is_err()
+    assert run_stencil_batch_f32(st, 0.5f32, 1usize, cfg_ok).is_err()
+    assert run_stencil_batch_f32(st, 0.0f32 / 0.0f32, 1usize, cfg_ok).is_err()
+    assert run_stencil_batch_f32(st, 0.08f32, 1usize, cfg_gpu).is_err()
+    let Ok(so) = run_stencil_batch_f32(st, 0.08f32, 0usize, cfg_ok) else { assert false; return }
+    assert so.field.data[5usize] == 1.0f32 && so.receipt.memory.live_bytes == 0u64
+
+    // Image inference refuses GpuMetal route and rejects malformed fc_w rank/shape
+    let Ok(il) = TensorLayout.contiguous_4d(1usize, 3usize, 4usize, 4usize) else { assert false; return }
+    let mut ibuf: Vec<f32> = Vec.new()
+    k = 0usize; while k < 48usize { ibuf.push(0.5f32); k += 1usize }
+    let Ok(inp) = TensorF32.from_vec(il, take ibuf) else { assert false; return }
+    let Ok(c1l) = TensorLayout.contiguous_4d(1usize, 3usize, 3usize, 3usize) else { assert false; return }
+    let mut c1d: Vec<f32> = Vec.new()
+    k = 0usize; while k < 27usize { c1d.push(0.01f32); k += 1usize }
+    let Ok(c1w) = TensorF32.from_vec(c1l, take c1d) else { assert false; return }
+    let Ok(c2l) = TensorLayout.contiguous_4d(2usize, 1usize, 3usize, 3usize) else { assert false; return }
+    let mut c2d: Vec<f32> = Vec.new()
+    k = 0usize; while k < 18usize { c2d.push(0.01f32); k += 1usize }
+    let Ok(c2w) = TensorF32.from_vec(c2l, take c2d) else { assert false; return }
+    let Ok(fcl) = TensorLayout.contiguous_2d(2usize, 2usize) else { assert false; return }
+    let mut fcd: Vec<f32> = Vec.new()
+    k = 0usize; while k < 4usize { fcd.push(0.1f32); k += 1usize }
+    let Ok(fcw) = TensorF32.from_vec(fcl, take fcd) else { assert false; return }
+    let mut c1b: Vec<f32> = Vec.new(); c1b.push(0.0f32)
+    let mut c2b: Vec<f32> = Vec.new(); c2b.push(0.0f32); c2b.push(0.0f32)
+    let mut fcb: Vec<f32> = Vec.new(); fcb.push(0.0f32); fcb.push(0.0f32)
+    let w = CnnWeights { c1_w: c1w, c1_b: c1b, c2_w: c2w, c2_b: c2b, fc_w: fcw, fc_b: fcb }
+    assert run_image_inference_f32(inp, w, cfg_gpu).is_err()
+}

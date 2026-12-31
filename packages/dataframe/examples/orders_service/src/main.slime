@@ -1,0 +1,35 @@
+//! Service consumer importing the exported checked `orders_pkg` and `dataframe`.
+
+use orders_pkg.{parse_orders_csv, revenue_by_region, revenue_bar_svg}
+
+pub fn main() uses { Process, Console, Fs } {
+    if Process.arg_count() < 2u32 {
+        Console.eprintln("usage: orders_service <orders.csv> [chart.svg]")
+        Process.exit(2i32)
+        return
+    }
+    let data = match Fs.read_bytes(Process.arg(1u32)) {
+        Ok(b) => b,
+        Err(_) => { Console.eprintln("ERR read_failed"); Process.exit(1i32); return }
+    }
+    let orders = match parse_orders_csv(data.as_slice()) {
+        Ok(df) => df,
+        Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+    }
+    let grouped = match revenue_by_region(orders) {
+        Ok(g) => g,
+        Err(e) => { Console.eprintln(e.message.as_str()); Process.exit(1i32); return }
+    }
+    print(grouped.format_tsv().as_str())
+    if Process.arg_count() >= 3u32 {
+        let svg = revenue_bar_svg(grouped)
+        match Fs.open(Process.arg(2u32), 14u32) {
+            Ok(f) => {
+                let mut mf = f
+                let _ = mf.write(svg.as_bytes())
+                let _ = mf.close()
+            }
+            Err(_) => { Console.eprintln("ERR chart_write_failed"); Process.exit(1i32) }
+        }
+    }
+}

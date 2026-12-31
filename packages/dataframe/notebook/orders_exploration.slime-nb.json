@@ -1,0 +1,21 @@
+{
+  "format": "slime-notebook-v1",
+  "title": "Public Orders Exploration",
+  "cells": [
+    {
+      "id": "intro",
+      "type": "markdown",
+      "source": "# Orders Exploration\nExplores checked `columns<OrderRow>` revenue, null-aware CSV loading, and regional bar chart generation using the shared Slime compiler."
+    },
+    {
+      "id": "cell_cols",
+      "type": "code",
+      "source": "use dataframe.{OrderRow, order_revenue_sum_cols, order_status_filtered_sum_cols}\npub fn main() uses { Console } {\n    let mut cols = columns.<OrderRow>.with_capacity(3u32)\n    cols.push(OrderRow { id: 1i64, customer_id: 10i64, region: 1u32, status: 1u32, amount_cents: 1500i64, qty: 2i64, discount_bps: 0i64, ts_ms: 100i64 })\n    cols.push(OrderRow { id: 2i64, customer_id: 11i64, region: 2u32, status: 0u32, amount_cents: 900i64, qty: 1i64, discount_bps: 0i64, ts_ms: 200i64 })\n    cols.push(OrderRow { id: 3i64, customer_id: 12i64, region: 1u32, status: 1u32, amount_cents: 500i64, qty: 4i64, discount_bps: 0i64, ts_ms: 300i64 })\n    let rev = order_revenue_sum_cols(cols.project(amount_cents, qty))\n    let paid = order_status_filtered_sum_cols(cols.project(status, amount_cents), 1u32)\n    let mut s = String.from(\"rev=\")\n    s.push_u64_dec(rev.to_u64())\n    s.push_str(\" paid=\")\n    s.push_u64_dec(paid.to_u64())\n    println(s.as_str())\n}\n"
+    },
+    {
+      "id": "cell_chart",
+      "type": "code",
+      "source": "use dataframe.{render_bar_chart_svg}\npub fn main() uses { Console } {\n    let mut labels: Vec<String> = Vec.new()\n    let mut vals: Vec<f64> = Vec.new()\n    labels.push(String.from(\"east\")); vals.push(20.0f64)\n    labels.push(String.from(\"west\")); vals.push(9.0f64)\n    let svg = render_bar_chart_svg(\"Notebook Revenue\", labels.as_slice(), vals.as_slice(), 320u32, 180u32)\n    print(svg.as_str())\n}\n"
+    }
+  ]
+}
