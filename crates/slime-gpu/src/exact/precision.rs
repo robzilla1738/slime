@@ -473,6 +473,46 @@ impl ChipExactnessProfile {
         )
     }
 
+    /// Canonical `(mode, max_ulps, proof_sha256)` tuple matching `.slimerun` `GPUM` invariants.
+    pub fn math_mode_summary(&self) -> (String, u32, Option<String>) {
+        if self.precision.max_ulps() > 0 {
+            return (self.precision.mode_label(), self.precision.max_ulps(), None);
+        }
+        let mut any_guarded = false;
+        let mut proofs = Vec::new();
+        for (_, strat) in &self.strategies {
+            if let OpStrategy::ChipNative {
+                subnormal_guarded,
+                proof_sha256,
+            } = strat
+            {
+                any_guarded |= *subnormal_guarded;
+                if !proofs.contains(proof_sha256) {
+                    proofs.push(proof_sha256.clone());
+                }
+            }
+        }
+        if proofs.is_empty() {
+            return ("exact".into(), 0, None);
+        }
+        proofs.sort();
+        let proof_digest = if proofs.len() == 1 {
+            proofs.remove(0)
+        } else {
+            let mut buf = Vec::new();
+            for p in &proofs {
+                push_lp_str(&mut buf, p);
+            }
+            sha256_hex(&buf)
+        };
+        let label = if any_guarded {
+            "exact_chip_native_guarded"
+        } else {
+            "exact_chip_native"
+        };
+        (label.into(), 0, Some(proof_digest))
+    }
+
     /// Emit deterministic JSON summary suitable for `.slimerun` provenance and evidence logs.
     pub fn to_json(&self) -> String {
         let mut out = format!(
