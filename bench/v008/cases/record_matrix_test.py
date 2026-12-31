@@ -607,6 +607,11 @@ class ShardingAndSummaryTests(unittest.TestCase):
             with patch.object(controls, "cpu_identity", return_value={"logical_cpus": 4}):
                 with self.assertRaisesRegex(ValueError, "missing CPU"):
                     controls.runner_matches(root)
+            for field, value in (("model", "-1"), ("cpu_family", "unknown"), ("stepping", "１")):
+                malformed = {**intel, field: value}
+                with patch.object(controls, "cpu_identity", return_value=malformed):
+                    with self.assertRaisesRegex(ValueError, f"invalid CPU {field}"):
+                        controls.runner_matches(root)
             pilot.write_text(json.dumps({"cpu": amd}))
             with self.assertRaisesRegex(ValueError, "matrix vs pilots"):
                 controls.runner_matches(root)

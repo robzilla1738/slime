@@ -62,6 +62,8 @@ def runner_matches(directory):
                 "missing logical CPU count")
         for name in ("vendor_id", "cpu_family", "model", "model_name", "stepping"):
             require(isinstance(cpu.get(name), str) and cpu[name].strip(), f"missing CPU {name}")
+        for name in ("cpu_family", "model", "stepping"):
+            require(cpu[name].isascii() and cpu[name].isdecimal(), f"invalid CPU {name}")
     if canonical(host) != canonical(matrix):
         print(f"Runner CPU {host!r} differs from the campaign CPU {matrix!r}", file=sys.stderr)
         return False
