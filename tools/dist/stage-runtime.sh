@@ -10,6 +10,10 @@ if [[ "${1:-}" == "--features" ]]; then
   shift 2
 fi
 data="${1:?expected share/slime directory}"
+if [[ ${SLIME_STANDALONE_TARGET_DIR-/} != /* ]]; then
+  echo "SLIME_STANDALONE_TARGET_DIR must be absolute" >&2
+  exit 2
+fi
 
 stage_io=0 stage_net=0 stage_http=0 stage_tasks=0 stage_record=0
 stage_store=0 stage_app=0 stage_tls=0 stage_desktop=0 stage_clap=0 stage_examples=0

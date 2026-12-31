@@ -44,6 +44,10 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT" || exit 1
+if [[ ${SLIME_STANDALONE_TARGET_DIR-/} != /* ]]; then
+  echo "SLIME_STANDALONE_TARGET_DIR must be absolute" >&2
+  exit 2
+fi
 
 PASS=0
 FAIL=0
