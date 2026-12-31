@@ -1,0 +1,1064 @@
+//! Lossless UTF-8 lexer for Slime producing exact byte spans and preserved trivia.
+//! Mirrors `crates/slime-syntax/src/lexer.rs` without delegating to Rust.
+
+use crate.token.{
+    Diag, Edition, IntBase, Token, TokenKind, Trivia, TriviaKind,
+    diag_new, lookup_keyword, push_json_str, token_kind_name,
+}
+
+pub struct LexResult {
+    pub tokens: Vec<Token>,
+    pub trivia: Vec<Trivia>,
+    pub diags: Vec<Diag>,
+}
+
+struct StrFrame {
+    kind: u8, // 0 = Interp, 1 = Quote, 2 = RawQuote, 3 = Char
+    val: usize, // brace depth for Interp, hash count for RawQuote
+}
+
+struct LexState {
+    pos: usize,
+    is_v05: bool,
+    trivia: Vec<Trivia>,
+    diags: Vec<Diag>,
+}
+
+fn is_ident_start(cp: u32) -> bool {
+    cp == 95u32 || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+}
+
+fn is_ident_continue(cp: u32) -> bool {
+    is_ident_start(cp) || (cp >= 48u32 && cp <= 57u32)
+}
+
+fn is_ascii_digit(cp: u32) -> bool {
+    cp >= 48u32 && cp <= 57u32
+}
+
+fn is_ascii_hexdigit(cp: u32) -> bool {
+    is_ascii_digit(cp) || (cp >= 65u32 && cp <= 70u32) || (cp >= 97u32 && cp <= 102u32)
+}
+
+fn hex_val(cp: u32) -> Option<u32> {
+    if cp >= 48u32 && cp <= 57u32 { return Some(cp - 48u32) }
+    if cp >= 65u32 && cp <= 70u32 { return Some(cp - 55u32) }
+    if cp >= 97u32 && cp <= 102u32 { return Some(cp - 87u32) }
+    None
+}
+
+/// Matches Rust's `char::is_whitespace` (Unicode White_Space property).
+fn is_unicode_ws(cp: u32) -> bool {
+    if cp == 32u32 || (cp >= 9u32 && cp <= 13u32) { return true }
+    if cp == 0x85u32 || cp == 0xa0u32 || cp == 0x1680u32 { return true }
+    if cp >= 0x2000u32 && cp <= 0x200au32 { return true }
+    cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202fu32 || cp == 0x205fu32 || cp == 0x3000u32
+}
+
+/// Decodes one UTF-8 scalar at `pos`, returning `(codepoint, byte_len)`.
+/// On malformed bytes, returns `(0xfffd, 1)` without panicking.
+fn decode_utf8(src: [u8], pos: usize) -> (u32, usize) {
+    let b0 = src[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1usize)
+    }
+    let rem = src.len() - pos
+    if b0 >= 0xc2u8 && b0 <= 0xdfu8 && rem >= 2usize {
+        let b1 = src[pos + 1usize]
+        if (b1 & 0xc0u8) == 0x80u8 {
+            let cp = ((b0.to_u32() & 0x1fu32) << 6u32) | (b1.to_u32() & 0x3fu32)
+            return (cp, 2usize)
+        }
+    } else if b0 >= 0xe0u8 && b0 <= 0xefu8 && rem >= 3usize {
+        let b1 = src[pos + 1usize]
+        let b2 = src[pos + 2usize]
+        if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 {
+            let cp = ((b0.to_u32() & 0x0fu32) << 12u32) |
+                ((b1.to_u32() & 0x3fu32) << 6u32) |
+                (b2.to_u32() & 0x3fu32)
+            if cp >= 0x800u32 && !(cp >= 0xd800u32 && cp <= 0xdfffu32) {
+                return (cp, 3usize)
+            }
+        }
+    } else if b0 >= 0xf0u8 && b0 <= 0xf4u8 && rem >= 4usize {
+        let b1 = src[pos + 1usize]
+        let b2 = src[pos + 2usize]
+        let b3 = src[pos + 3usize]
+        if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 && (b3 & 0xc0u8) == 0x80u8 {
+            let cp = ((b0.to_u32() & 0x07u32) << 18u32) |
+                ((b1.to_u32() & 0x3fu32) << 12u32) |
+                ((b2.to_u32() & 0x3fu32) << 6u32) |
+                (b3.to_u32() & 0x3fu32)
+            if cp >= 0x10000u32 && cp <= 0x10ffffu32 {
+                return (cp, 4usize)
+            }
+        }
+    }
+    (0xfffdu32, 1usize)
+}
+
+fn push_bytes_as_string(mut out: String, src: [u8], start: usize, end: usize) {
+    let mut i = start
+    while i < end {
+        let (cp, w) = decode_utf8(src, i)
+        let _ = out.push_scalar(cp)
+        i += w
+    }
+}
+
+fn bytes_to_string(src: [u8], start: usize, end: usize) -> String {
+    let mut out = String.with_capacity(end - start)
+    push_bytes_as_string(mut out, src, start, end)
+    out
+}
+
+fn peek_at(src: [u8], pos: usize) -> Option<(u32, usize)> {
+    if pos >= src.len() { return None }
+    Some(decode_utf8(src, pos))
+}
+
+fn peek_second(src: [u8], pos: usize) -> Option<u32> {
+    if pos >= src.len() { return None }
+    let (_, w1) = decode_utf8(src, pos)
+    if pos + w1 >= src.len() { return None }
+    let (cp2, _) = decode_utf8(src, pos + w1)
+    Some(cp2)
+}
+
+fn peek_third(src: [u8], pos: usize) -> Option<u32> {
+    if pos >= src.len() { return None }
+    let (_, w1) = decode_utf8(src, pos)
+    let p2 = pos + w1
+    if p2 >= src.len() { return None }
+    let (_, w2) = decode_utf8(src, p2)
+    let p3 = p2 + w2
+    if p3 >= src.len() { return None }
+    let (cp3, _) = decode_utf8(src, p3)
+    Some(cp3)
+}
+
+fn eat_ascii(src: [u8], mut st: LexState, ch: u8) -> bool {
+    if st.pos < src.len() && src[st.pos] == ch {
+        st.pos += 1usize
+        return true
+    }
+    false
+}
+
+fn scan_block_comment(src: [u8], mut st: LexState, start: usize) -> bool {
+    st.pos += 2usize // "/*"
+    let mut depth = 1usize
+    let mut saw_newline = false
+    while st.pos < src.len() {
+        let (cp, w) = decode_utf8(src, st.pos)
+        st.pos += w
+        if cp == 10u32 || cp == 13u32 {
+            saw_newline = true
+        } else if cp == 47u32 && eat_ascii(src, mut st, 42u8) {
+            depth += 1usize
+        } else if cp == 42u32 && eat_ascii(src, mut st, 47u8) {
+            depth -= 1usize
+            if depth == 0usize {
+                return saw_newline
+            }
+        }
+    }
+    st.diags.push(diag_new("E0002", "unterminated block comment", start.to_u32(), st.pos.to_u32()))
+    saw_newline
+}
+
+fn scan_trivia(src: [u8], mut st: LexState, docs_only: bool) -> (u32, u32, bool) {
+    let t_start = st.trivia.len().to_u32()
+    let mut has_newline = false
+    while st.pos < src.len() {
+        let start = st.pos
+        let (cp, w) = decode_utf8(src, st.pos)
+        let mut kind = TriviaKind.Whitespace
+        if cp == 10u32 || cp == 13u32 {
+            st.pos += w
+            if cp == 13u32 {
+                let _ = eat_ascii(src, mut st, 10u8)
+            }
+            has_newline = true
+            kind = TriviaKind.Newline
+        } else if is_unicode_ws(cp) {
+            st.pos += w
+            while st.pos < src.len() {
+                let (c2, w2) = decode_utf8(src, st.pos)
+                if c2 == 10u32 || c2 == 13u32 || !is_unicode_ws(c2) { break }
+                st.pos += w2
+            }
+            kind = TriviaKind.Whitespace
+        } else if cp == 47u32 && st.pos + 1usize < src.len() && src[st.pos + 1usize] == 47u8 {
+            if st.pos + 2usize < src.len() && src[st.pos + 2usize] == 47u8 {
+                if st.pos + 3usize < src.len() && src[st.pos + 3usize] == 47u8 {
+                    kind = TriviaKind.LineComment
+                } else {
+                    kind = TriviaKind.DocComment
+                }
+            } else if st.pos + 2usize < src.len() && src[st.pos + 2usize] == 33u8 {
+                kind = TriviaKind.InnerDocComment
+            } else {
+                kind = TriviaKind.LineComment
+            }
+            while st.pos < src.len() && src[st.pos] != 10u8 && src[st.pos] != 13u8 {
+                st.pos += 1usize
+            }
+        } else if cp == 47u32 && st.pos + 1usize < src.len() && src[st.pos + 1usize] == 42u8 {
+            if scan_block_comment(src, mut st, start) {
+                has_newline = true
+            }
+            kind = TriviaKind.BlockComment
+        } else {
+            break
+        }
+        let keep = if docs_only {
+            match kind {
+                .DocComment => true,
+                .InnerDocComment => true,
+                _ => false,
+            }
+        } else {
+            true
+        }
+        if keep {
+            st.trivia.push(Trivia {
+                kind: kind,
+                start: start.to_u32(),
+                end: st.pos.to_u32(),
+                text: bytes_to_string(src, start, st.pos),
+            })
+        }
+    }
+    (t_start, st.trivia.len().to_u32(), has_newline)
+}
+
+fn scan_numeric_suffix(src: [u8], mut st: LexState) -> String {
+    let start = st.pos
+    let Some((first, w)) = peek_at(src, st.pos) else { return String.new() }
+    if !is_ident_start(first) { return String.new() }
+    st.pos += w
+    while let Some((c, cw)) = peek_at(src, st.pos) {
+        if is_ident_continue(c) {
+            st.pos += cw
+        } else {
+            break
+        }
+    }
+    bytes_to_string(src, start, st.pos)
+}
+
+fn scan_radix_int(src: [u8], mut st: LexState, start: usize, base: IntBase, t0: u32, t1: u32, nl: bool) -> Token {
+    st.pos += 2usize
+    let digits_start = st.pos
+    let mut saw_digit = false
+    let mut has_bad = false
+    let mut bad_cp = 0u32
+    while let Some((c, cw)) = peek_at(src, st.pos) {
+        if c == 95u32 {
+            st.pos += cw
+            continue
+        }
+        let valid = match base {
+            .Binary => c == 48u32 || c == 49u32,
+            .Octal => c >= 48u32 && c <= 55u32,
+            .Hex => is_ascii_hexdigit(c),
+            .Decimal => is_ascii_digit(c),
+        }
+        if valid {
+            saw_digit = true
+            st.pos += cw
+        } else if is_ascii_digit(c) {
+            if !has_bad {
+                has_bad = true
+                bad_cp = c
+            }
+            st.pos += cw
+        } else {
+            break
+        }
+    }
+    let text = bytes_to_string(src, digits_start, st.pos)
+    let suffix = scan_numeric_suffix(src, mut st)
+    if has_bad {
+        let mut msg = String.from("invalid digit `")
+        let _ = msg.push_scalar(bad_cp)
+        msg.push_str("` for integer literal")
+        st.diags.push(diag_new("E0006", msg.as_str(), start.to_u32(), st.pos.to_u32()))
+    } else if !saw_digit {
+        st.diags.push(diag_new("E0006", "expected digits after integer radix prefix", start.to_u32(), st.pos.to_u32()))
+    }
+    Token {
+        kind: .Int,
+        start: start.to_u32(),
+        end: st.pos.to_u32(),
+        text: text,
+        suffix: suffix,
+        base: base,
+        raw_hashes: 0u8,
+        char_code: 0u32,
+        trivia_start: t0,
+        trivia_end: t1,
+        has_newline_before: nl,
+    }
+}
+
+fn scan_number(src: [u8], mut st: LexState, start: usize, t0: u32, t1: u32, nl: bool) -> Token {
+    if src[st.pos] == 48u8 && st.pos + 1usize < src.len() {
+        let n = src[st.pos + 1usize]
+        if n == 120u8 || n == 88u8 {
+            return scan_radix_int(src, mut st, start, .Hex, t0, t1, nl)
+        }
+        if n == 98u8 || n == 66u8 {
+            return scan_radix_int(src, mut st, start, .Binary, t0, t1, nl)
+        }
+        if n == 111u8 || n == 79u8 {
+            return scan_radix_int(src, mut st, start, .Octal, t0, t1, nl)
+        }
+    }
+    while let Some((c, cw)) = peek_at(src, st.pos) {
+        if is_ascii_digit(c) || c == 95u32 {
+            st.pos += cw
+        } else {
+            break
+        }
+    }
+    let mut is_float = false
+    if st.pos + 1usize < src.len() && src[st.pos] == 46u8 && is_ascii_digit(src[st.pos + 1usize].to_u32()) {
+        is_float = true
+        st.pos += 1usize
+        while let Some((c, cw)) = peek_at(src, st.pos) {
+            if is_ascii_digit(c) || c == 95u32 {
+                st.pos += cw
+            } else {
+                break
+            }
+        }
+    }
+    if st.pos < src.len() && (src[st.pos] == 101u8 || src[st.pos] == 69u8) {
+        is_float = true
+        st.pos += 1usize
+        if st.pos < src.len() && (src[st.pos] == 43u8 || src[st.pos] == 45u8) {
+            st.pos += 1usize
+        }
+        let mut saw_exp_digit = false
+        while let Some((c, cw)) = peek_at(src, st.pos) {
+            if is_ascii_digit(c) {
+                saw_exp_digit = true
+                st.pos += cw
+            } else if c == 95u32 {
+                st.pos += cw
+            } else {
+                break
+            }
+        }
+        if !saw_exp_digit {
+            st.diags.push(diag_new("E0005", "expected at least one digit in floating-point exponent", start.to_u32(), st.pos.to_u32()))
+        }
+    }
+    let num_end = st.pos
+    let text = bytes_to_string(src, start, num_end)
+    let suffix = scan_numeric_suffix(src, mut st)
+    let suf = suffix.as_str()
+    if suf == "f16" || suf == "bf16" || suf == "f32" || suf == "f64" {
+        is_float = true
+    }
+    Token {
+        kind: if is_float { .Float } else { .Int },
+        start: start.to_u32(),
+        end: st.pos.to_u32(),
+        text: text,
+        suffix: suffix,
+        base: .Decimal,
+        raw_hashes: 0u8,
+        char_code: 0u32,
+        trivia_start: t0,
+        trivia_end: t1,
+        has_newline_before: nl,
+    }
+}
+
+fn scan_escape(src: [u8], mut st: LexState) -> Option<u32> {
+    let esc_start = st.pos - 1usize
+    let Some((ch, w)) = peek_at(src, st.pos) else { return None }
+    st.pos += w
+    if ch == 110u32 { return Some(10u32) } // \n
+    if ch == 114u32 { return Some(13u32) } // \r
+    if ch == 116u32 { return Some(9u32) }  // \t
+    if ch == 92u32 { return Some(92u32) }  // \\
+    if ch == 34u32 { return Some(34u32) }  // \"
+    if ch == 39u32 { return Some(39u32) }  // \'
+    if ch == 48u32 { return Some(0u32) }   // \0
+    if ch == 120u32 { // \xHH
+        let mut ok = false
+        let mut val = 0u32
+        if let Some((a, wa)) = peek_at(src, st.pos) {
+            st.pos += wa
+            if let Some((b, wb)) = peek_at(src, st.pos) {
+                st.pos += wb
+                match hex_val(a) {
+                    Some(ha) => match hex_val(b) {
+                        Some(hb) => {
+                            let byte = (ha << 4u32) | hb
+                            if byte <= 0x7fu32 {
+                                val = byte
+                                ok = true
+                            }
+                        }
+                        None => {}
+                    },
+                    None => {}
+                }
+            }
+        }
+        if ok {
+            return Some(val)
+        }
+        st.diags.push(diag_new("E0007", "invalid `\\x` escape sequence", esc_start.to_u32(), st.pos.to_u32()))
+        return None
+    }
+    if ch == 117u32 { // \u{HEX}
+        if !eat_ascii(src, mut st, 123u8) {
+            st.diags.push(diag_new("E0007", "invalid unicode escape sequence", esc_start.to_u32(), st.pos.to_u32()))
+            return None
+        }
+        let hex_start = st.pos
+        while let Some((c, cw)) = peek_at(src, st.pos) {
+            if c == 125u32 || c == 10u32 || c == 34u32 { break }
+            st.pos += cw
+        }
+        let hex_end = st.pos
+        let closed = eat_ascii(src, mut st, 125u8)
+        let hex_len = hex_end - hex_start
+        let mut ok = closed && hex_len > 0usize && hex_len <= 6usize
+        let mut acc = 0u32
+        if ok {
+            let mut k = hex_start
+            while k < hex_end {
+                match hex_val(src[k].to_u32()) {
+                    Some(hv) => { acc = (acc << 4u32) | hv }
+                    None => { ok = false; break }
+                }
+                k += 1usize
+            }
+        }
+        if ok && (acc > 0x10ffffu32 || (acc >= 0xd800u32 && acc <= 0xdfffu32)) {
+            ok = false
+        }
+        if !ok {
+            st.diags.push(diag_new("E0007", "invalid unicode scalar escape", esc_start.to_u32(), st.pos.to_u32()))
+            return None
+        }
+        return Some(acc)
+    }
+    let mut msg = String.from("unknown escape sequence `\\")
+    let _ = msg.push_scalar(ch)
+    msg.push_str("`")
+    st.diags.push(diag_new("E0007", msg.as_str(), esc_start.to_u32(), st.pos.to_u32()))
+    None
+}
+
+fn scan_string(src: [u8], mut st: LexState, start: usize, t0: u32, t1: u32, nl: bool) -> Token {
+    st.pos += 1usize // opening '"'
+    let mut value = String.new()
+    let mut closed = false
+    let mut stack: Vec<StrFrame> = Vec.new()
+    while st.pos < src.len() {
+        let ch_start = st.pos
+        let (ch, w) = decode_utf8(src, st.pos)
+        st.pos += w
+        if stack.len() == 0usize {
+            if ch == 34u32 {
+                closed = true
+                break
+            } else if ch == 92u32 {
+                match scan_escape(src, mut st) {
+                    Some(esc) => { let _ = value.push_scalar(esc) }
+                    None => {}
+                }
+            } else if ch == 123u32 && st.is_v05 {
+                if eat_ascii(src, mut st, 123u8) {
+                    value.push_str("{{")
+                } else {
+                    value.push_str("{")
+                    stack.push(StrFrame { kind: 0u8, val: 1usize })
+                }
+            } else if ch == 125u32 && st.is_v05 {
+                if eat_ascii(src, mut st, 125u8) {
+                    value.push_str("}}")
+                } else {
+                    value.push_str("}")
+                }
+            } else {
+                let _ = value.push_scalar(ch)
+            }
+        } else {
+            let top_idx = stack.len() - 1usize
+            let fkind = stack[top_idx].kind
+            if fkind == 0u8 { // Interp
+                let prev_is_ident = if ch_start > 0usize {
+                    let prev = src[ch_start - 1usize]
+                    prev < 128u8 && is_ident_continue(prev.to_u32())
+                } else {
+                    false
+                }
+                if ch == 114u32 && !prev_is_ident && st.pos < src.len() && (src[st.pos] == 34u8 || src[st.pos] == 35u8) {
+                    let saved = st.pos
+                    let mut hashes = 0usize
+                    while eat_ascii(src, mut st, 35u8) {
+                        hashes += 1usize
+                    }
+                    if eat_ascii(src, mut st, 34u8) {
+                        value.push_str("r")
+                        let mut h = 0usize
+                        while h < hashes { value.push_str("#"); h += 1usize }
+                        value.push_str("\"")
+                        stack.push(StrFrame { kind: 2u8, val: hashes })
+                    } else {
+                        st.pos = saved
+                        value.push_str("r")
+                    }
+                } else if ch == 34u32 {
+                    value.push_str("\"")
+                    stack.push(StrFrame { kind: 1u8, val: 0usize })
+                } else if ch == 39u32 {
+                    value.push_str("'")
+                    stack.push(StrFrame { kind: 3u8, val: 0usize })
+                } else if ch == 123u32 {
+                    value.push_str("{")
+                    stack[top_idx].val = stack[top_idx].val + 1usize
+                } else if ch == 125u32 {
+                    value.push_str("}")
+                    let next_depth = stack[top_idx].val - 1usize
+                    stack[top_idx].val = next_depth
+                    if next_depth == 0usize {
+                        let _ = stack.pop()
+                    }
+                } else if ch == 92u32 {
+                    match scan_escape(src, mut st) {
+                        Some(esc) => { let _ = value.push_scalar(esc) }
+                        None => {}
+                    }
+                } else {
+                    let _ = value.push_scalar(ch)
+                }
+            } else if fkind == 1u8 { // Quote
+                if ch == 34u32 {
+                    value.push_str("\"")
+                    let _ = stack.pop()
+                } else if ch == 92u32 {
+                    value.push_str("\\")
+                    if let Some((nx, nw)) = peek_at(src, st.pos) {
+                        st.pos += nw
+                        let _ = value.push_scalar(nx)
+                        if nx == 117u32 && eat_ascii(src, mut st, 123u8) {
+                            value.push_str("{")
+                            while let Some((hc, hw)) = peek_at(src, st.pos) {
+                                st.pos += hw
+                                let _ = value.push_scalar(hc)
+                                if hc == 125u32 { break }
+                            }
+                        }
+                    }
+                } else if ch == 123u32 {
+                    if eat_ascii(src, mut st, 123u8) {
+                        value.push_str("{{")
+                    } else {
+                        value.push_str("{")
+                        stack.push(StrFrame { kind: 0u8, val: 1usize })
+                    }
+                } else if ch == 125u32 {
+                    if eat_ascii(src, mut st, 125u8) {
+                        value.push_str("}}")
+                    } else {
+                        value.push_str("}")
+                    }
+                } else {
+                    let _ = value.push_scalar(ch)
+                }
+            } else if fkind == 2u8 { // RawQuote
+                let _ = value.push_scalar(ch)
+                if ch == 34u32 {
+                    let want = stack[top_idx].val
+                    let mut matched = 0usize
+                    while matched < want && eat_ascii(src, mut st, 35u8) {
+                        value.push_str("#")
+                        matched += 1usize
+                    }
+                    if matched == want {
+                        let _ = stack.pop()
+                    }
+                }
+            } else { // Char
+                if ch == 39u32 {
+                    value.push_str("'")
+                    let _ = stack.pop()
+                } else if ch == 92u32 {
+                    value.push_str("\\")
+                    if let Some((nx, nw)) = peek_at(src, st.pos) {
+                        st.pos += nw
+                        let _ = value.push_scalar(nx)
+                        if nx == 117u32 && eat_ascii(src, mut st, 123u8) {
+                            value.push_str("{")
+                            while let Some((hc, hw)) = peek_at(src, st.pos) {
+                                st.pos += hw
+                                let _ = value.push_scalar(hc)
+                                if hc == 125u32 { break }
+                            }
+                        }
+                    }
+                } else {
+                    let _ = value.push_scalar(ch)
+                }
+            }
+        }
+    }
+    if !closed {
+        st.diags.push(diag_new("E0003", "unterminated string literal", start.to_u32(), st.pos.to_u32()))
+    }
+    Token {
+        kind: .StrLit,
+        start: start.to_u32(),
+        end: st.pos.to_u32(),
+        text: value,
+        suffix: String.new(),
+        base: .Decimal,
+        raw_hashes: 0u8,
+        char_code: 0u32,
+        trivia_start: t0,
+        trivia_end: t1,
+        has_newline_before: nl,
+    }
+}
+
+fn try_scan_raw_string(src: [u8], mut st: LexState, start: usize, t0: u32, t1: u32, nl: bool) -> Option<Token> {
+    let saved = st.pos
+    st.pos += 1usize // 'r'
+    let mut hashes = 0usize
+    while eat_ascii(src, mut st, 35u8) {
+        hashes += 1usize
+    }
+    if !eat_ascii(src, mut st, 34u8) {
+        st.pos = saved
+        return None
+    }
+    let body_start = st.pos
+    let mut closed = false
+    let mut content_end = st.pos
+    while st.pos < src.len() {
+        let (ch, w) = decode_utf8(src, st.pos)
+        st.pos += w
+        if ch == 34u32 {
+            let cand_end = st.pos - 1usize
+            let mut matched = 0usize
+            while matched < hashes && eat_ascii(src, mut st, 35u8) {
+                matched += 1usize
+            }
+            if matched == hashes {
+                content_end = cand_end
+                closed = true
+                break
+            }
+        }
+    }
+    if !closed {
+        content_end = st.pos
+        st.diags.push(diag_new("E0003", "unterminated raw string literal", start.to_u32(), st.pos.to_u32()))
+    }
+    let rh: u8 = if hashes > 255usize { 255u8 } else { hashes.to_u8() }
+    Some(Token {
+        kind: .RawStrLit,
+        start: start.to_u32(),
+        end: st.pos.to_u32(),
+        text: bytes_to_string(src, body_start, content_end),
+        suffix: String.new(),
+        base: .Decimal,
+        raw_hashes: rh,
+        char_code: 0u32,
+        trivia_start: t0,
+        trivia_end: t1,
+        has_newline_before: nl,
+    })
+}
+
+fn scan_char_or_label(src: [u8], mut st: LexState, start: usize, t0: u32, t1: u32, nl: bool) -> Token {
+    st.pos += 1usize // opening '\''
+    if let Some((ch, w)) = peek_at(src, st.pos) {
+        if is_ident_start(ch) {
+            let mut end = st.pos + w
+            while let Some((c2, w2)) = peek_at(src, end) {
+                if is_ident_continue(c2) {
+                    end += w2
+                } else {
+                    break
+                }
+            }
+            if end >= src.len() || src[end] != 39u8 {
+                let name = bytes_to_string(src, st.pos, end)
+                st.pos = end
+                return Token {
+                    kind: .Label,
+                    start: start.to_u32(),
+                    end: st.pos.to_u32(),
+                    text: name,
+                    suffix: String.new(),
+                    base: .Decimal,
+                    raw_hashes: 0u8,
+                    char_code: 0u32,
+                    trivia_start: t0,
+                    trivia_end: t1,
+                    has_newline_before: nl,
+                }
+            }
+        }
+    }
+    let mut val = 0u32
+    let mut bad_empty = false
+    if let Some((ch, w)) = peek_at(src, st.pos) {
+        st.pos += w
+        if ch == 92u32 {
+            match scan_escape(src, mut st) {
+                Some(esc) => { val = esc }
+                None => { val = 0u32 }
+            }
+        } else if ch == 39u32 {
+            bad_empty = true
+        } else {
+            val = ch
+        }
+    } else {
+        bad_empty = true
+    }
+    if bad_empty {
+        st.diags.push(diag_new("E0004", "empty or unterminated character literal", start.to_u32(), st.pos.to_u32()))
+        return Token {
+            kind: .CharLit,
+            start: start.to_u32(),
+            end: st.pos.to_u32(),
+            text: String.new(),
+            suffix: String.new(),
+            base: .Decimal,
+            raw_hashes: 0u8,
+            char_code: 0u32,
+            trivia_start: t0,
+            trivia_end: t1,
+            has_newline_before: nl,
+        }
+    }
+    if !eat_ascii(src, mut st, 39u8) {
+        while let Some((c, cw)) = peek_at(src, st.pos) {
+            if c == 39u32 {
+                st.pos += cw
+                break
+            }
+            if c == 10u32 || c == 13u32 { break }
+            st.pos += cw
+        }
+        st.diags.push(diag_new("E0004", "unterminated or multi-character literal", start.to_u32(), st.pos.to_u32()))
+    }
+    Token {
+        kind: .CharLit,
+        start: start.to_u32(),
+        end: st.pos.to_u32(),
+        text: String.new(),
+        suffix: String.new(),
+        base: .Decimal,
+        raw_hashes: 0u8,
+        char_code: val,
+        trivia_start: t0,
+        trivia_end: t1,
+        has_newline_before: nl,
+    }
+}
+
+fn make_tok(kind: TokenKind, start: usize, end: usize, t0: u32, t1: u32, nl: bool) -> Token {
+    Token {
+        kind: kind,
+        start: start.to_u32(),
+        end: end.to_u32(),
+        text: String.new(),
+        suffix: String.new(),
+        base: .Decimal,
+        raw_hashes: 0u8,
+        char_code: 0u32,
+        trivia_start: t0,
+        trivia_end: t1,
+        has_newline_before: nl,
+    }
+}
+
+fn scan_ident(src: [u8], mut st: LexState, start: usize, t0: u32, t1: u32, nl: bool) -> Token {
+    while st.pos < src.len() {
+        let b = src[st.pos]
+        if b < 128u8 && is_ident_continue(b.to_u32()) {
+            st.pos += 1usize
+        } else {
+            break
+        }
+    }
+    let word = bytes_to_string(src, start, st.pos)
+    let ws = word.as_str()
+    if ws == "_" {
+        return make_tok(.Underscore, start, st.pos, t0, t1, nl)
+    }
+    match lookup_keyword(ws) {
+        Some(kw) => make_tok(kw, start, st.pos, t0, t1, nl),
+        None => Token {
+            kind: .Ident,
+            start: start.to_u32(),
+            end: st.pos.to_u32(),
+            text: word,
+            suffix: String.new(),
+            base: .Decimal,
+            raw_hashes: 0u8,
+            char_code: 0u32,
+            trivia_start: t0,
+            trivia_end: t1,
+            has_newline_before: nl,
+        },
+    }
+}
+
+pub fn lex_bytes(src: [u8], edition: Edition, docs_only: bool) -> LexResult {
+    let mut st = LexState {
+        pos: 0usize,
+        is_v05: edition.is_v05(),
+        trivia: Vec.new(),
+        diags: Vec.new(),
+    }
+    let mut tokens: Vec<Token> = Vec.new()
+    loop {
+        let (t0, t1, nl) = scan_trivia(src, mut st, docs_only)
+        let start = st.pos
+        if st.pos >= src.len() {
+            tokens.push(make_tok(.Eof, start, start, t0, t1, nl))
+            break
+        }
+        let (ch, w) = decode_utf8(src, st.pos)
+        if ch == 114u32 && st.pos + 1usize < src.len() && (src[st.pos + 1usize] == 34u8 || src[st.pos + 1usize] == 35u8) {
+            match try_scan_raw_string(src, mut st, start, t0, t1, nl) {
+                Some(tok) => {
+                    tokens.push(tok)
+                    continue
+                }
+                None => {}
+            }
+        }
+        if is_ident_start(ch) {
+            tokens.push(scan_ident(src, mut st, start, t0, t1, nl))
+            continue
+        }
+        if is_ascii_digit(ch) {
+            tokens.push(scan_number(src, mut st, start, t0, t1, nl))
+            continue
+        }
+        if ch == 34u32 {
+            tokens.push(scan_string(src, mut st, start, t0, t1, nl))
+            continue
+        }
+        if ch == 39u32 {
+            tokens.push(scan_char_or_label(src, mut st, start, t0, t1, nl))
+            continue
+        }
+        st.pos += w
+        let mut kind = TokenKind.ErrTok
+        let mut err_cp = 0u32
+        let mut is_err = false
+        if ch == 40u32 { kind = .LParen }
+        else if ch == 41u32 { kind = .RParen }
+        else if ch == 123u32 { kind = .LBrace }
+        else if ch == 125u32 { kind = .RBrace }
+        else if ch == 91u32 { kind = .LBracket }
+        else if ch == 93u32 { kind = .RBracket }
+        else if ch == 44u32 { kind = .Comma }
+        else if ch == 59u32 { kind = .Semi }
+        else if ch == 64u32 {
+            kind = if eat_ascii(src, mut st, 33u8) { .AtBang } else { .At }
+        }
+        else if ch == 63u32 { kind = .Question }
+        else if ch == 126u32 { kind = .Tilde }
+        else if ch == 58u32 {
+            if eat_ascii(src, mut st, 58u8) {
+                st.diags.push(diag_new("E0008", "`::` is not used in Slime", start.to_u32(), st.pos.to_u32()))
+                kind = .Dot
+            } else {
+                kind = .Colon
+            }
+        }
+        else if ch == 46u32 {
+            if eat_ascii(src, mut st, 46u8) {
+                kind = if eat_ascii(src, mut st, 61u8) { .DotDotEq } else { .DotDot }
+            } else {
+                kind = .Dot
+            }
+        }
+        else if ch == 43u32 {
+            kind = if eat_ascii(src, mut st, 61u8) { .PlusEq } else { .Plus }
+        }
+        else if ch == 45u32 {
+            if eat_ascii(src, mut st, 62u8) { kind = .Arrow }
+            else if eat_ascii(src, mut st, 61u8) { kind = .MinusEq }
+            else { kind = .Minus }
+        }
+        else if ch == 42u32 {
+            kind = if eat_ascii(src, mut st, 61u8) { .StarEq } else { .Star }
+        }
+        else if ch == 47u32 {
+            kind = if eat_ascii(src, mut st, 61u8) { .SlashEq } else { .Slash }
+        }
+        else if ch == 37u32 {
+            kind = if eat_ascii(src, mut st, 61u8) { .PercentEq } else { .Percent }
+        }
+        else if ch == 61u32 {
+            if eat_ascii(src, mut st, 61u8) { kind = .EqEq }
+            else if eat_ascii(src, mut st, 62u8) { kind = .FatArrow }
+            else { kind = .Eq }
+        }
+        else if ch == 33u32 {
+            kind = if eat_ascii(src, mut st, 61u8) { .BangEq } else { .Bang }
+        }
+        else if ch == 60u32 {
+            if eat_ascii(src, mut st, 60u8) {
+                kind = if eat_ascii(src, mut st, 61u8) { .ShlEq } else { .Shl }
+            } else if eat_ascii(src, mut st, 61u8) {
+                kind = .LtEq
+            } else {
+                kind = .Lt
+            }
+        }
+        else if ch == 62u32 {
+            if eat_ascii(src, mut st, 62u8) {
+                kind = if eat_ascii(src, mut st, 61u8) { .ShrEq } else { .Shr }
+            } else if eat_ascii(src, mut st, 61u8) {
+                kind = .GtEq
+            } else {
+                kind = .Gt
+            }
+        }
+        else if ch == 38u32 {
+            if eat_ascii(src, mut st, 38u8) { kind = .AmpAmp }
+            else if eat_ascii(src, mut st, 61u8) { kind = .AmpEq }
+            else { kind = .Amp }
+        }
+        else if ch == 124u32 {
+            if eat_ascii(src, mut st, 124u8) { kind = .PipePipe }
+            else if eat_ascii(src, mut st, 61u8) { kind = .PipeEq }
+            else { kind = .Pipe }
+        }
+        else if ch == 94u32 {
+            kind = if eat_ascii(src, mut st, 61u8) { .CaretEq } else { .Caret }
+        }
+        else {
+            is_err = true
+            err_cp = ch
+            let mut msg = String.from("unexpected character `")
+            let _ = msg.push_scalar(ch)
+            msg.push_str("`")
+            st.diags.push(diag_new("E0001", msg.as_str(), start.to_u32(), st.pos.to_u32()))
+        }
+        let mut tok = make_tok(kind, start, st.pos, t0, t1, nl)
+        if is_err {
+            tok.char_code = err_cp
+        }
+        tokens.push(tok)
+    }
+    LexResult {
+        tokens: tokens,
+        trivia: st.trivia,
+        diags: st.diags,
+    }
+}
+
+/// Serializes lex output into deterministic canonical JSON matching `z03_stage_oracle`.
+pub fn format_lex_json(res: LexResult) -> String {
+    let mut out = String.with_capacity(res.tokens.len() * 64usize + 64usize)
+    out.push_str("{\"tokens\":[")
+    let mut i = 0usize
+    while i < res.tokens.len() {
+        if i > 0usize { out.push_str(",") }
+        let t_kind = res.tokens[i].kind
+        out.push_str("{\"k\":")
+        push_json_str(mut out, token_kind_name(t_kind))
+        out.push_str(",\"s\":")
+        out.push_u64_dec(res.tokens[i].start.to_u64())
+        out.push_str(",\"e\":")
+        out.push_u64_dec(res.tokens[i].end.to_u64())
+        out.push_str(",\"nl\":")
+        if res.tokens[i].has_newline_before { out.push_str("true") } else { out.push_str("false") }
+        match t_kind {
+            .Ident => {
+                out.push_str(",\"v\":")
+                push_json_str(mut out, res.tokens[i].text.as_str())
+            }
+            .Label => {
+                out.push_str(",\"v\":")
+                push_json_str(mut out, res.tokens[i].text.as_str())
+            }
+            .StrLit => {
+                out.push_str(",\"v\":")
+                push_json_str(mut out, res.tokens[i].text.as_str())
+            }
+            .RawStrLit => {
+                out.push_str(",\"v\":")
+                push_json_str(mut out, res.tokens[i].text.as_str())
+                out.push_str(",\"h\":")
+                out.push_u64_dec(res.tokens[i].raw_hashes.to_u64())
+            }
+            .Int => {
+                out.push_str(",\"b\":")
+                push_json_str(mut out, res.tokens[i].base.name())
+                out.push_str(",\"v\":")
+                push_json_str(mut out, res.tokens[i].text.as_str())
+                out.push_str(",\"suf\":")
+                push_json_str(mut out, res.tokens[i].suffix.as_str())
+            }
+            .Float => {
+                out.push_str(",\"v\":")
+                push_json_str(mut out, res.tokens[i].text.as_str())
+                out.push_str(",\"suf\":")
+                push_json_str(mut out, res.tokens[i].suffix.as_str())
+            }
+            .CharLit => {
+                out.push_str(",\"c\":")
+                out.push_u64_dec(res.tokens[i].char_code.to_u64())
+            }
+            .ErrTok => {
+                out.push_str(",\"c\":")
+                out.push_u64_dec(res.tokens[i].char_code.to_u64())
+            }
+            _ => {}
+        }
+        out.push_str(",\"tr\":[")
+        let t_s = res.tokens[i].trivia_start.to_usize()
+        let mut ti = t_s
+        let te = res.tokens[i].trivia_end.to_usize()
+        while ti < te {
+            if ti > t_s { out.push_str(",") }
+            out.push_str("{\"k\":")
+            push_json_str(mut out, res.trivia[ti].kind.name())
+            out.push_str(",\"s\":")
+            out.push_u64_dec(res.trivia[ti].start.to_u64())
+            out.push_str(",\"e\":")
+            out.push_u64_dec(res.trivia[ti].end.to_u64())
+            out.push_str("}")
+            ti += 1usize
+        }
+        out.push_str("]}")
+        i += 1usize
+    }
+    out.push_str("],\"diags\":[")
+    let mut di = 0usize
+    while di < res.diags.len() {
+        if di > 0usize { out.push_str(",") }
+        out.push_str("{\"code\":")
+        push_json_str(mut out, res.diags[di].code.as_str())
+        out.push_str(",\"s\":")
+        out.push_u64_dec(res.diags[di].start.to_u64())
+        out.push_str(",\"e\":")
+        out.push_u64_dec(res.diags[di].end.to_u64())
+        out.push_str("}")
+        di += 1usize
+    }
+    out.push_str("]}")
+    out
+}

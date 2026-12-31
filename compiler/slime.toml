@@ -1,0 +1,8 @@
+[package]
+name = "slimec"
+version = "0.1.0"
+edition = "0.4"
+
+[[bin]]
+name = "slimec"
+path = "src/main.slime"
