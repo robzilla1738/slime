@@ -179,6 +179,24 @@ declare i1 @slime_par_for_reduce(i64, i64, i64, i64, ptr, ptr, ptr, ptr, ptr)
 @__slime_tpool = internal global ptr null, align 8
 @__slime_tlabel = private unnamed_addr constant [5 x i8] c"slm\00\00", align 1
 
+; Join the published workers when the owning native module is unloaded.
+; Never initialize a pool just to tear it down.
+@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] [
+  { i32, ptr, ptr } { i32 65535, ptr @__slime_destroy_default_pool, ptr null }
+]
+
+define internal void @__slime_destroy_default_pool() nounwind {
+entry:
+  %pool = atomicrmw xchg ptr @__slime_tpool, ptr null acq_rel, align 8
+  %live = icmp ne ptr %pool, null
+  br i1 %live, label %destroy, label %done
+destroy:
+  call void @slime_task_pool_destroy(ptr %pool)
+  br label %done
+done:
+  ret void
+}
+
 define internal ptr @__slime_default_pool() nounwind #0 {
 entry:
   %p = load atomic ptr, ptr @__slime_tpool acquire, align 8
