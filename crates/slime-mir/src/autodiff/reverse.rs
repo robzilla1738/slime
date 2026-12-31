@@ -313,22 +313,7 @@ pub fn build_reverse(
                 let lp = &cfg.loops[0];
                 if !loop_mutates_borrowed_state(&work, lp) {
                     let body_needs = collect_saved_needs(module, &work, &cfg, active_locals, true);
-                    let mut iter_field_tys = Vec::new();
-                    for &b in &lp.body {
-                        iter_field_tys.push(Type::Bool);
-                        for need in body_needs.get(&b).into_iter().flat_map(|m| m.values()) {
-                            for (_, ty, _) in &need.slots {
-                                iter_field_tys.push(ty.clone());
-                            }
-                        }
-                    }
-                    let frame_bytes = struct_abi_bytes(module, &iter_field_tys);
-                    let live = loop_entry_live_locals(&work, lp);
-                    let mut cp_field_tys = vec![Type::U32];
-                    for &l in &live {
-                        cp_field_tys.push(work.locals[l.index()].ty.clone());
-                    }
-                    let state_bytes = struct_abi_bytes(module, &cp_field_tys);
+                    let (frame_bytes, state_bytes) = loop_frame_and_state_bytes(module, &work, lp, &body_needs);
                     let cp = plan_loop_budget(
                         options.memory_budget,
                         frame_bytes,
@@ -357,26 +342,22 @@ pub fn build_reverse(
                 }
             } else {
                 // Multi-loop/nested/irreducible CFG cannot guarantee bounded tape under strict budget.
+                // Report honest ABI frame + state + scalar `iter_frame`/`exit_frame` accounting across loops.
                 let needs = collect_saved_needs(module, &work, &cfg, active_locals, true);
-                let frame_bytes: usize = needs
-                    .values()
-                    .flat_map(|m| m.values())
-                    .flat_map(|n| &n.slots)
-                    .map(|(_, ty, _)| storage_bytes(module, ty))
-                    .sum();
-                let cp = plan_loop_budget(
-                    options.memory_budget,
-                    frame_bytes.max(4),
-                    8,
-                    true,
-                    &orig.name,
-                    orig.span,
-                )?;
+                let mut total_frame_bytes = 0usize;
+                let mut total_state_bytes = 0usize;
+                for lp in &cfg.loops {
+                    let (fb, sb) = loop_frame_and_state_bytes(module, &work, lp, &needs);
+                    total_frame_bytes = total_frame_bytes.saturating_add(fb);
+                    total_state_bytes = total_state_bytes.saturating_add(sb);
+                }
+                let min_multi_bytes = total_state_bytes.saturating_add(total_frame_bytes.saturating_mul(3));
                 return Err(AutodiffError::new(
                     "E_AD_BUDGET_EXCEEDED",
                     format!(
-                        "nested or multi-loop CFG requires unbounded tape (single frame ~{} B) under budget {:?}",
-                        cp.frame_bytes, options.memory_budget
+                        "nested or multi-loop CFG ({} loops) requires unbounded tape (per-iter frames={total_frame_bytes} B, state={total_state_bytes} B, min checkpointed={min_multi_bytes} B incl. scalar iter_frame/exit_frame) under budget {:?}",
+                        cfg.loops.len(),
+                        options.memory_budget
                     ),
                     &orig.name,
                     orig.span,
@@ -491,6 +472,30 @@ fn build_intrinsic_reverse(
             tape_is_stack_only: true,
         },
     })
+}
+
+fn loop_frame_and_state_bytes(
+    module: &Module,
+    work: &Function,
+    lp: &NaturalLoop,
+    needs: &BTreeMap<BlockId, BTreeMap<usize, SavedNeed>>,
+) -> (usize, usize) {
+    let mut iter_field_tys = Vec::new();
+    for b in topo_sort_subset(work, &lp.body, lp.header) {
+        iter_field_tys.push(Type::Bool);
+        for need in needs.get(&b).into_iter().flat_map(|m| m.values()) {
+            for (_, ty, _) in &need.slots {
+                iter_field_tys.push(ty.clone());
+            }
+        }
+    }
+    let frame_bytes = struct_abi_bytes(module, &iter_field_tys);
+    let live = loop_entry_live_locals(work, lp);
+    let mut cp_field_tys = vec![Type::U32];
+    for l in live {
+        cp_field_tys.push(work.locals[l.index()].ty.clone());
+    }
+    (frame_bytes, struct_abi_bytes(module, &cp_field_tys))
 }
 
 fn loop_mutates_borrowed_state(func: &Function, lp: &NaturalLoop) -> bool {
@@ -1699,10 +1704,11 @@ fn build_general_reverse(
 
     // Emit forward pass blocks.
     // Scope single-block non-loop shadow borrows right before their first reverse use
-    // (highest `use_si > def_si`) so exclusive loans never overlap `adj_ret = seed`,
-    // `epilogue`, or subsequent root reads/writes between `def_si` and `last_use_si`.
+    // (terminator if referenced there, else highest `use_si > def_si`) so exclusive loans
+    // never overlap `adj_ret = seed`, `epilogue`, or subsequent root reads/writes.
     let mut shadow_by_pos: BTreeMap<(BlockId, usize), (LocalId, Rvalue)> = BTreeMap::new();
     let mut rev_stmt_shadows: BTreeMap<(BlockId, usize), Vec<(LocalId, Rvalue)>> = BTreeMap::new();
+    let mut rev_term_shadows: BTreeMap<BlockId, Vec<(LocalId, Rvalue)>> = BTreeMap::new();
     for (b, si, orig_ref_l, aid, rv) in shadow_alias_stmts {
         let same_block_only = !has_loops
             && rev_info
@@ -1710,29 +1716,56 @@ fn build_general_reverse(
                 .get(&orig_ref_l)
                 .is_some_and(|bs| bs.len() == 1 && bs.contains(&b));
         if same_block_only {
-            let stmts = &work.blocks[b.index()].stmts;
+            let bb = &work.blocks[b.index()];
             let mut alias_set = BTreeSet::from([orig_ref_l]);
             let mut last_use_si: Option<usize> = None;
-            for (j, s) in stmts.iter().enumerate().skip(si + 1) {
+            let mut escapes_block = false;
+            for (j, s) in bb.stmts.iter().enumerate().skip(si + 1) {
                 let mut reads = Vec::new();
                 record_stmt_reads(s, &mut reads);
                 let mut defs = BTreeSet::new();
                 record_stmt_defs(s, &mut defs);
                 if reads.iter().any(|l| alias_set.contains(l)) || defs.iter().any(|l| alias_set.contains(l)) {
                     last_use_si = Some(j);
-                    if let Statement::Assign {
-                        place,
-                        rvalue: Rvalue::Use(Operand::Copy(src) | Operand::Move(src)),
-                        ..
-                    } = s
-                    {
-                        if src.is_plain_local() && alias_set.contains(&src.local) {
-                            alias_set.insert(place.local);
+                    let derived = match s {
+                        Statement::Assign {
+                            place,
+                            rvalue: Rvalue::Use(Operand::Copy(src) | Operand::Move(src)),
+                            ..
+                        } if src.is_plain_local() && alias_set.contains(&src.local) => Some(place.local),
+                        Statement::Assign {
+                            place,
+                            rvalue: Rvalue::Borrow { place: src, .. } | Rvalue::Subslice { place: src, .. },
+                            ..
+                        } if alias_set.contains(&src.local) => Some(place.local),
+                        _ => None,
+                    };
+                    if let Some(dl) = derived {
+                        if rev_info
+                            .blocks_touching
+                            .get(&dl)
+                            .is_some_and(|bs| bs.len() > 1 || !bs.contains(&b))
+                        {
+                            escapes_block = true;
+                            break;
                         }
+                        alias_set.insert(dl);
                     }
                 }
             }
-            if let Some(use_si) = last_use_si {
+            if escapes_block {
+                shadow_by_pos.insert((b, si), (aid, rv));
+                continue;
+            }
+            let mut term_reads = Vec::new();
+            record_term_reads(&bb.terminator, &mut term_reads);
+            let mut term_defs = BTreeSet::new();
+            record_term_defs(&bb.terminator, &mut term_defs);
+            if term_reads.iter().any(|l| alias_set.contains(l))
+                || term_defs.iter().any(|l| alias_set.contains(l))
+            {
+                rev_term_shadows.entry(b).or_default().push((aid, rv));
+            } else if let Some(use_si) = last_use_si {
                 rev_stmt_shadows.entry((b, use_si)).or_default().push((aid, rv));
             }
         } else {
@@ -2003,7 +2036,16 @@ fn build_general_reverse(
             }
         };
 
-        // Reverse intrinsic call terminator (if any).
+        // Reverse intrinsic call terminator (if any), emitting terminator-scoped shadows first.
+        if let Some(shadows) = rev_term_shadows.get(&bb.id) {
+            for (aid, rv) in shadows {
+                out.blocks[cur_bb.index()].push(Statement::Assign {
+                    place: Place::local(*aid),
+                    rvalue: rv.clone(),
+                    span,
+                });
+            }
+        }
         {
             let mut ctx = EmitCtx::new(&mut out, cur_bb, bb.terminator.span());
             emit_rev_intrinsic_call(module, work, bb, b_needs, &load_saved, active_locals, &adj_local, &map_local, tmap, &mut ctx);
@@ -2280,15 +2322,18 @@ fn build_checkpointed_reverse(
         }
     }
 
-    // Fixed-size stack arrays for checkpoints & replay window (ZERO heap allocation!).
+    // Fixed-size stack arrays for checkpoints & replay window + scalar `iter_frame`/`exit_frame` (ZERO heap allocation!).
     let cp_arr_ty = Type::Array(Box::new(Type::Struct(cp_sid)), checkpoint_slots as u32);
     let win_arr_ty = Type::Array(Box::new(Type::Struct(iter_sid)), window_iters as u32);
-    let actual_peak_bytes = storage_bytes(module, &cp_arr_ty).saturating_add(storage_bytes(module, &win_arr_ty));
+    let iter_fr_ty = Type::Struct(iter_sid);
+    let actual_peak_bytes = storage_bytes(module, &cp_arr_ty)
+        .saturating_add(storage_bytes(module, &win_arr_ty))
+        .saturating_add(storage_bytes(module, &iter_fr_ty).saturating_mul(2));
     if let MemoryBudget::Bytes(limit) = options.memory_budget {
         if actual_peak_bytes > limit {
             return Err(AutodiffError::new(
                 "E_AD_BUDGET_EXCEEDED",
-                format!("actual ABI checkpoint + window buffers ({actual_peak_bytes} B) exceed budget {limit} B"),
+                format!("actual ABI checkpoint + window + scalar frames ({actual_peak_bytes} B) exceed budget {limit} B"),
                 &orig.name,
                 orig.span,
             ));
