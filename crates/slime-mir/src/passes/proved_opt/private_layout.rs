@@ -22,55 +22,9 @@ pub struct PrivateLayoutStats {
     pub bytes_saved: usize,
 }
 
-fn mark_reachable_structs(module: &Module, ty: &Type, out: &mut BTreeSet<StructId>) {
-    match ty {
-        Type::Struct(sid) => {
-            if out.insert(*sid) {
-                if let Some(def) = module.structs.get(sid.index()) {
-                    for f in &def.fields {
-                        mark_reachable_structs(module, &f.ty, out);
-                    }
-                }
-            }
-        }
-        Type::Enum(eid) => {
-            if let Some(def) = module.enums.get(eid.index()) {
-                for v in &def.variants {
-                    for p in &v.payload {
-                        mark_reachable_structs(module, p, out);
-                    }
-                }
-            }
-        }
-        Type::Array(inner, _)
-        | Type::Ref { inner, .. }
-        | Type::Slice { elem: inner, .. } => {
-            mark_reachable_structs(module, inner, out);
-        }
-        Type::Tuple(elems) => {
-            for e in elems {
-                mark_reachable_structs(module, e, out);
-            }
-        }
-        Type::Func(sig_id) => {
-            if let Some(sig) = module.func_sigs.get(sig_id.index()) {
-                for p in &sig.params {
-                    mark_reachable_structs(module, p, out);
-                }
-                mark_reachable_structs(module, &sig.ret, out);
-            }
-        }
-        Type::Table(tid) | Type::Columns(tid) | Type::ColumnsView { elem_type: tid, .. } => {
-            if let Some(tt) = module.table_types.get(tid.index()) {
-                mark_reachable_structs(module, &tt.elem_ty, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn external_structs(module: &Module) -> BTreeSet<StructId> {
     let mut blocked = BTreeSet::new();
+    let mut pending = Vec::new();
     let entries: BTreeSet<_> = module.entry_points.iter().copied().collect();
 
     for f in &module.functions {
@@ -81,33 +35,33 @@ fn external_structs(module: &Module) -> BTreeSet<StructId> {
             || f.gpu_stage.is_some()
             || f.intrinsic.is_some();
         if is_ext {
-            mark_reachable_structs(module, &f.ret_ty, &mut blocked);
+            pending.push(&f.ret_ty);
             for p in f.param_locals() {
-                mark_reachable_structs(module, &p.ty, &mut blocked);
+                pending.push(&p.ty);
             }
         }
         // Protect any struct passed to or returned from indirect function pointers
         // (vtables / callbacks could cross module boundaries).
         for l in &f.locals {
             if matches!(l.ty, Type::Func(_)) {
-                mark_reachable_structs(module, &l.ty, &mut blocked);
+                pending.push(&l.ty);
             }
         }
     }
     for ext in &module.extern_fns {
-        mark_reachable_structs(module, &ext.ret, &mut blocked);
+        pending.push(&ext.ret);
         for p in &ext.params {
-            mark_reachable_structs(module, p, &mut blocked);
+            pending.push(p);
         }
     }
     for g in &module.globals {
-        mark_reachable_structs(module, &g.ty, &mut blocked);
+        pending.push(&g.ty);
     }
     for tt in &module.table_types {
-        mark_reachable_structs(module, &tt.elem_ty, &mut blocked);
+        pending.push(&tt.elem_ty);
     }
     for el in &module.adapted_slice_elements {
-        mark_reachable_structs(module, el, &mut blocked);
+        pending.push(el);
     }
     for &(sid, _) in module.narrow_fields.keys() {
         blocked.insert(sid);
@@ -127,38 +81,76 @@ fn external_structs(module: &Module) -> BTreeSet<StructId> {
         if let Some(ed) = module.enums.get(eid.index()) {
             for v in &ed.variants {
                 for p in &v.payload {
-                    mark_reachable_structs(module, p, &mut blocked);
+                    pending.push(p);
                 }
             }
         }
     }
     // Protect structs transitively owned by any struct with a user drop or narrow field.
-    let initial: Vec<StructId> = blocked.iter().copied().collect();
-    for sid in initial {
+    for sid in &blocked {
         if let Some(def) = module.structs.get(sid.index()) {
             for f in &def.fields {
-                mark_reachable_structs(module, &f.ty, &mut blocked);
+                pending.push(&f.ty);
             }
         }
     }
     // Protect structs referenced by any vtable concrete type, drop fn, or method signature.
     for vt in &module.vtables {
-        mark_reachable_structs(module, &vt.concrete_ty, &mut blocked);
+        pending.push(&vt.concrete_ty);
         if let Some(df) = vt.drop_fn {
             if let Some(mf) = module.functions.get(df.index()) {
-                mark_reachable_structs(module, &mf.ret_ty, &mut blocked);
+                pending.push(&mf.ret_ty);
                 for p in mf.param_locals() {
-                    mark_reachable_structs(module, &p.ty, &mut blocked);
+                    pending.push(&p.ty);
                 }
             }
         }
         for mid in &vt.methods {
             if let Some(mf) = module.functions.get(mid.index()) {
-                mark_reachable_structs(module, &mf.ret_ty, &mut blocked);
+                pending.push(&mf.ret_ty);
                 for p in mf.param_locals() {
-                    mark_reachable_structs(module, &p.ty, &mut blocked);
+                    pending.push(&p.ty);
                 }
             }
+        }
+    }
+    // Walk the whole graph once. Recursive enums, function signatures and
+    // tables can all lead back to themselves without passing through a struct.
+    let mut enums = BTreeSet::new();
+    let mut signatures = BTreeSet::new();
+    let mut tables = BTreeSet::new();
+    while let Some(ty) = pending.pop() {
+        match ty {
+            Type::Struct(id) if blocked.insert(*id) => {
+                if let Some(def) = module.structs.get(id.index()) {
+                    pending.extend(def.fields.iter().map(|field| &field.ty));
+                }
+            }
+            Type::Enum(id) if enums.insert(*id) => {
+                if let Some(def) = module.enums.get(id.index()) {
+                    for variant in &def.variants {
+                        pending.extend(&variant.payload);
+                    }
+                }
+            }
+            Type::Array(inner, _)
+            | Type::Ref { inner, .. }
+            | Type::Slice { elem: inner, .. } => pending.push(inner),
+            Type::Tuple(elems) => pending.extend(elems),
+            Type::Func(id) if signatures.insert(*id) => {
+                if let Some(sig) = module.func_sigs.get(id.index()) {
+                    pending.extend(&sig.params);
+                    pending.push(&sig.ret);
+                }
+            }
+            Type::Table(id) | Type::Columns(id) | Type::ColumnsView { elem_type: id, .. }
+                if tables.insert(*id) =>
+            {
+                if let Some(table) = module.table_types.get(id.index()) {
+                    pending.push(&table.elem_ty);
+                }
+            }
+            _ => {}
         }
     }
     blocked
