@@ -24,7 +24,7 @@ fn main() {
         ("SLIME_TLS_C_GZ", "../../runtime/slime-rt-tls/slime_tls.c"),
         ("SLIME_CAP_TLS_C_GZ", "../../runtime/slime-rt-tls/slime_cap_tls.c"),
     ];
-    // slime-llvm-only driver runtime (30 files), freestanding wasm math (15 files), and IR templates (3 files).
+    // slime-llvm-only driver runtime (31 files), freestanding wasm math (15 files), and IR templates (3 files).
     const PRIVATE_EMBEDS: &[(&str, &str)] = &[
         ("SLIME_RT_H_GZ", "../../runtime/slime-rt-c/slime_rt.h"),
         ("SLIME_RT_C_GZ", "../../runtime/slime-rt-c/slime_rt.c"),
@@ -40,6 +40,7 @@ fn main() {
         ("SLIME_IO_V1_C_GZ", "../../runtime/slime-rt-io/slime_io_v1.c"),
         ("SLIME_CAP_FS_C_GZ", "../../runtime/slime-rt-io/slime_cap_fs.c"),
         ("SLIME_HTTP_V1_H_GZ", "../../runtime/slime-rt-io/slime_http_v1.h"),
+        ("SLIME_HANDLE_TABLE_H_GZ", "../../runtime/slime-rt-io/slime_handle_table.h"),
         ("SLIME_CAP_HTTP_C_GZ", "../../runtime/slime-rt-io/slime_cap_http.c"),
         ("SLIME_CAP_WS_C_GZ", "../../runtime/slime-rt-io/slime_cap_ws.c"),
         ("SLIME_DESKTOP_V1_H_GZ", "../../runtime/slime-rt-desktop/slime_desktop_v1.h"),

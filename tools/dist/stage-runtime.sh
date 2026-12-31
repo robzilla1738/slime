@@ -69,7 +69,7 @@ if (( stage_io || stage_net || stage_http )); then
     cp runtime/slime-rt-io/{slime_io.h,slime_io_v1.h,slime_net_v1.c,slime_cap_net.c} "$data/runtime/slime-rt-io/"
   fi
   if (( stage_http )); then
-    cp runtime/slime-rt-io/{slime_http_v1.h,slime_cap_http.c,slime_cap_ws.c} "$data/runtime/slime-rt-io/"
+    cp runtime/slime-rt-io/{slime_http_v1.h,slime_handle_table.h,slime_cap_http.c,slime_cap_ws.c} "$data/runtime/slime-rt-io/"
   fi
 fi
 
