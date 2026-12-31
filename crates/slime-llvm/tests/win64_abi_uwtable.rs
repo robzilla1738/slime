@@ -912,3 +912,220 @@ fn win64_small_struct_call_verifies_zero_init() {
         "Win64 call_s2 must coerce S2 to i16:\n{ir}"
     );
 }
+
+#[test]
+fn win64_shared_weak_and_fat_ptr_intrinsics_verify_and_write_sret() {
+    let mut m = Module::new("win64_intrinsics");
+    let shared_ty = add_struct(&mut m, "SharedV3", vec![Type::I64]);
+    let weak_ty = add_struct(&mut m, "WeakV3", vec![Type::I64]);
+    let fat_ty = add_struct(&mut m, "FatV3", vec![Type::I64, Type::I64]);
+    let (shared_sid, fat_sid, weak_sid) = match (&shared_ty, &fat_ty, &weak_ty) {
+        (Type::Struct(ss), Type::Struct(fs), Type::Struct(ws)) => (*ss, *fs, *ws),
+        _ => unreachable!(),
+    };
+    m.fat_ptr_structs.insert(fat_sid, slime_mir::FatPtrDef { owned: true });
+
+    let mut impl_get = Function::new("impl_get_v3", Type::Vec3, sp());
+    let ig_self = impl_get.add_param("self", Type::Vec3, false, sp());
+    let igb = impl_get.add_block();
+    impl_get.entry_block = igb;
+    impl_get.block_mut(igb).set_term(Terminator::Return {
+        value: Operand::Copy(Place::local(ig_self)),
+        span: sp(),
+    });
+    let impl_get_id = m.add_function(impl_get);
+    let mut impl_drop = Function::new("impl_drop_v3", Type::Unit, sp());
+    impl_drop.add_param("self", Type::Vec3, false, sp());
+    let idb = impl_drop.add_block();
+    impl_drop.entry_block = idb;
+    impl_drop.block_mut(idb).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span: sp(),
+    });
+    let impl_drop_id = m.add_function(impl_drop);
+    let vid = slime_mir::VtableId(0);
+    m.vtables.push(slime_mir::VtableDef {
+        id: vid,
+        concrete_ty: Type::Vec3,
+        drop_fn: Some(impl_drop_id),
+        methods: vec![impl_get_id],
+    });
+
+    let add_intr = |m: &mut Module, name: &str, params: Vec<Type>, ret: Type, intr: MirIntrinsic| {
+        let mut f = Function::new(name, ret, sp());
+        f.is_pub = true;
+        for (i, pty) in params.into_iter().enumerate() {
+            f.add_param(format!("a{i}"), pty, false, sp());
+        }
+        f.intrinsic = Some(intr);
+        let bb = f.add_block();
+        f.entry_block = bb;
+        f.block_mut(bb).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span: sp(),
+        });
+        m.add_function(f)
+    };
+
+    let _ = add_intr(
+        &mut m,
+        "sh_new_v3",
+        vec![Type::Vec3],
+        shared_ty.clone(),
+        MirIntrinsic::SharedNew { inner_ty: Type::Vec3, shared_struct: shared_sid },
+    );
+    let _ = add_intr(
+        &mut m,
+        "sh_clone",
+        vec![shared_ty.clone()],
+        shared_ty.clone(),
+        MirIntrinsic::SharedClone { shared_struct: shared_sid },
+    );
+    let _ = add_intr(
+        &mut m,
+        "sh_get_v2",
+        vec![shared_ty.clone()],
+        Type::Vec2,
+        MirIntrinsic::SharedGet { inner_ty: Type::Vec2, shared_struct: shared_sid },
+    );
+    let _ = add_intr(
+        &mut m,
+        "sh_get_v3",
+        vec![shared_ty.clone()],
+        Type::Vec3,
+        MirIntrinsic::SharedGet { inner_ty: Type::Vec3, shared_struct: shared_sid },
+    );
+    let _ = add_intr(
+        &mut m,
+        "sh_get_unit",
+        vec![shared_ty.clone()],
+        Type::Unit,
+        MirIntrinsic::SharedGet { inner_ty: Type::Unit, shared_struct: shared_sid },
+    );
+    let _ = add_intr(
+        &mut m,
+        "sh_rc",
+        vec![shared_ty.clone()],
+        Type::I64,
+        MirIntrinsic::SharedRefCount { shared_struct: shared_sid },
+    );
+    let _ = add_intr(
+        &mut m,
+        "sh_drop",
+        vec![shared_ty.clone()],
+        Type::Unit,
+        MirIntrinsic::SharedDrop {
+            inner_ty: Type::Vec3,
+            shared_struct: shared_sid,
+            drop_fn: Some(impl_drop_id),
+        },
+    );
+    let _ = add_intr(
+        &mut m,
+        "wk_down",
+        vec![shared_ty],
+        weak_ty.clone(),
+        MirIntrinsic::WeakDowngrade {
+            shared_struct: shared_sid,
+            weak_struct: weak_sid,
+        },
+    );
+    let _ = add_intr(
+        &mut m,
+        "wk_clone",
+        vec![weak_ty.clone()],
+        weak_ty.clone(),
+        MirIntrinsic::WeakClone { weak_struct: weak_sid },
+    );
+    let _ = add_intr(
+        &mut m,
+        "wk_up",
+        vec![weak_ty.clone()],
+        Type::I64,
+        MirIntrinsic::WeakUpgrade { weak_struct: weak_sid },
+    );
+    let _ = add_intr(
+        &mut m,
+        "wk_sc",
+        vec![weak_ty.clone()],
+        Type::I64,
+        MirIntrinsic::WeakStrongCount { weak_struct: weak_sid },
+    );
+    let _ = add_intr(
+        &mut m,
+        "wk_wc",
+        vec![weak_ty.clone()],
+        Type::I64,
+        MirIntrinsic::WeakWeakCount { weak_struct: weak_sid },
+    );
+    let _ = add_intr(
+        &mut m,
+        "wk_drop",
+        vec![weak_ty],
+        Type::Unit,
+        MirIntrinsic::WeakDrop { weak_struct: weak_sid },
+    );
+    let _ = add_intr(
+        &mut m,
+        "fp_make",
+        vec![Type::Vec3],
+        fat_ty.clone(),
+        MirIntrinsic::FatPtrMake {
+            fat_struct: fat_sid,
+            vtable: vid,
+            data_ty: Type::Vec3,
+            owned: true,
+        },
+    );
+    let _ = add_intr(
+        &mut m,
+        "fp_call",
+        vec![fat_ty.clone()],
+        Type::Vec3,
+        MirIntrinsic::FatPtrCall {
+            fat_struct: fat_sid,
+            method_index: 0,
+            consumes: true,
+        },
+    );
+    let _ = add_intr(
+        &mut m,
+        "fp_drop",
+        vec![fat_ty],
+        Type::Unit,
+        MirIntrinsic::FatPtrDrop { fat_struct: fat_sid },
+    );
+
+    let win_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O0,
+        native_triple: "x86_64-pc-windows-msvc".to_owned(),
+        tree_shake: false,
+        ..CodegenOptions::default()
+    };
+    let win_ir = emit_module(&m, &win_opts).expect("emit win64 intrinsics ir").llvm_ir;
+    opt_verify(&win_ir, "win64 shared/weak/fatptr intrinsics");
+    let sh_v3 = win_ir.split("define internal void @sh_get_v3").nth(1).expect("sh_get_v3");
+    let sh_v3_body = sh_v3.split('}').next().expect("sh_get_v3 body");
+    assert!(
+        sh_v3_body.contains("store [3 x float] %val, ptr %__sret, align 4"),
+        "Win64 SharedGet<Vec3> must store into %__sret:\n{sh_v3_body}"
+    );
+    let fp_make = win_ir.split("define internal void @fp_make").nth(1).expect("fp_make");
+    let fp_make_body = fp_make.split('}').next().expect("fp_make body");
+    assert!(
+        fp_make_body.contains("store i64 %dw, ptr %__sret, align 8")
+            && fp_make_body.contains("store i64 0, ptr %fvp, align 8"),
+        "Win64 FatPtrMake must write both words to %__sret:\n{fp_make_body}"
+    );
+
+    let sysv_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O0,
+        native_triple: "x86_64-unknown-linux-gnu".to_owned(),
+        tree_shake: false,
+        ..CodegenOptions::default()
+    };
+    let sysv_ir = emit_module(&m, &sysv_opts).expect("emit sysv intrinsics ir").llvm_ir;
+    opt_verify(&sysv_ir, "sysv shared/weak/fatptr intrinsics");
+}
