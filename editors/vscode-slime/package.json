@@ -45,6 +45,42 @@
       {
         "command": "slime.explainError",
         "title": "Slime: Explain Error Code or Topic"
+      },
+      {
+        "command": "slime.explainType",
+        "title": "Slime: Explain Inferred Type"
+      },
+      {
+        "command": "slime.organizeImports",
+        "title": "Slime: Organize Imports"
+      },
+      {
+        "command": "slime.extractFunction",
+        "title": "Slime: Extract Function"
+      },
+      {
+        "command": "slime.inline",
+        "title": "Slime: Inline Symbol"
+      },
+      {
+        "command": "slime.addMatchArms",
+        "title": "Slime: Generate Missing Match Arms"
+      },
+      {
+        "command": "slime.lint",
+        "title": "Slime: Lint File or Package"
+      },
+      {
+        "command": "slime.testExplorer",
+        "title": "Slime: List Tests"
+      },
+      {
+        "command": "slime.profile",
+        "title": "Slime: Profile Functions"
+      },
+      {
+        "command": "slime.debug",
+        "title": "Slime: Start Live DAP Debug Session"
       }
     ],
     "languages": [
