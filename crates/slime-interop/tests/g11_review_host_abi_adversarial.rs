@@ -362,19 +362,19 @@ int main(void) {
     )
     .expect("write harness");
 
-    let bin = dir.join("harness");
-    let compile = Command::new("clang")
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread"])
+    let bin = dir.join(if cfg!(windows) { "harness.exe" } else { "harness" });
+    let mut cc = Command::new("clang");
+    cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread"])
         .arg(format!("-I{}", dir.display()))
         .arg(format!("-I{}", rt_clap.display()))
         .arg(format!("-I{}", rt_clap.join("include").display()))
         .arg(rt_clap.join("slime_clap_shim.c"))
         .arg(dir.join("dsp_stub.c"))
-        .arg(dir.join("harness.c"))
-        .args(["-lm", "-o"])
-        .arg(&bin)
-        .output()
-        .expect("clang invocation");
+        .arg(dir.join("harness.c"));
+    if !cfg!(windows) {
+        cc.arg("-lm");
+    }
+    let compile = cc.arg("-o").arg(&bin).output().expect("clang invocation");
     assert!(
         compile.status.success(),
         "clang failed:\n{}",
