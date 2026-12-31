@@ -13776,7 +13776,7 @@ Contract: `contracts/v007_ops.toml#builtins.TlsStream.alpn.handle`.
 
 ### `library.builtin.TlsStream.poll_ready.handle` — TlsStream.poll_ready(mut self, interest: u32, deadline_ns: u64) -> Result<u32, i32>
 
-Waits until a TLS stream is ready for the requested I/O interest or deadline_ns expires.
+Polls a TLS stream for buffered or socket readiness (1 read, 2 write, 4 error, 8 hup), returning -6 on timeout and draining TLS 1.3 post-handshake messages without false readiness.
 
 Spec: `05#3`.
 Contract: `contracts/v007_ops.toml#builtins.TlsStream.poll_ready.handle`.
