@@ -282,14 +282,14 @@ pub(crate) fn scan(
     );
     // Row zero was rejected. Leave a scalar tail whenever len > 1 so the
     // caller can still use its original len > 1 check. Advancing cannot wrap.
-    let _ = writeln!(em.out, "  {remaining} = sub nuw i32 {len}, {idx}");
+    let _ = writeln!(em.out, "  {remaining} = sub i32 {len}, {idx}");
     let _ = writeln!(em.out, "  {full} = icmp ugt i32 {remaining}, {WIDTH}");
     let _ = writeln!(em.out, "  br i1 {full}, label %{batch}, label %{resume}");
     let _ = writeln!(em.out, "{batch}:");
     let bits = predicate.mask::<WIDTH>(em, row, &idx);
     let any = em.next_tmp();
     let _ = writeln!(em.out, "  {any} = icmp ne i{WIDTH} {bits}, 0");
-    let _ = writeln!(em.out, "  {next} = add nuw i32 {idx}, {WIDTH}");
+    let _ = writeln!(em.out, "  {next} = add i32 {idx}, {WIDTH}");
     let _ = writeln!(em.out, "  br i1 {any}, label %{resume}, label %{header}");
     let _ = writeln!(em.out, "{resume}:");
     (idx, resume)
