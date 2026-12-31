@@ -192,8 +192,10 @@ static bool test_t1_lost_timer_wakeup(void) {
         atomic_store_explicit(&ctx.stop, 1, memory_order_release);
         pthread_join(th, NULL);
 
-        /* Now wait until late_dl + 250ms; worker 0 MUST wake wb. */
-        uint64_t check_dl = late_dl + 250000000ULL;
+        /* Now wait until max(now, late_dl) + 250ms; worker 0 MUST wake wb. */
+        uint64_t check_base = slime_monotonic_now_ns();
+        if (check_base < late_dl) check_base = late_dl;
+        uint64_t check_dl = check_base + 250000000ULL;
         while (!atomic_load_explicit(&wb.done, memory_order_acquire)
                && slime_monotonic_now_ns() < check_dl) {
             usleep(2000);
