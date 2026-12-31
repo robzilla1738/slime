@@ -300,3 +300,31 @@ fn repo_files_random_edits_match_clean_check() {
         edits_done
     );
 }
+
+#[test]
+fn leading_comment_insert_shifts_symbols_when_trivia_fast_path_declines() {
+    let rel = "bench/v009/everyday/idiomatic/11_stack/main.slime";
+    let orig = include_str!("../../../bench/v009/everyday/idiomatic/11_stack/main.slime");
+    let next = format!("// \u{1f343} step 10966\n{orig}");
+    let mut warm = SlimeDb::new();
+    let wr = warm.set_file(rel, orig);
+    let _ = warm.set_file(rel, &next);
+    let mut fresh = SlimeDb::new();
+    let cr = fresh.set_file(rel, &next);
+    assert_eq!(wr.file, cr.file);
+    compare(&warm, &fresh, wr.file, "11_stack leading comment", 10966);
+}
+
+#[test]
+fn leading_comment_insert_preserves_std_mir_spans() {
+    let rel = "bench/v010/failure-corpus/cases/supplied/decimal.slime";
+    let orig = include_str!("../../../bench/v010/failure-corpus/cases/supplied/decimal.slime");
+    let next = format!("// \u{1f343} step 14158\n{orig}");
+    let mut warm = SlimeDb::new();
+    let wr = warm.set_file(rel, orig);
+    let _ = warm.set_file(rel, &next);
+    let mut fresh = SlimeDb::new();
+    let cr = fresh.set_file(rel, &next);
+    assert_eq!(wr.file, cr.file);
+    compare(&warm, &fresh, wr.file, "decimal leading comment", 14158);
+}

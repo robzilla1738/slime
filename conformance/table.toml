@@ -21260,16 +21260,16 @@ spec = ["04#1"]
 description = "Returns true on the frame a key was pressed."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Input.pressed.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Input.pressed.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Input.pressed.cap.slime"
-status = "refused:E0315"
+status = "refused:TRAP_14"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Input.pressed.cap.slime"
-status = "refused:E0315"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Input.held.cap"
@@ -21281,16 +21281,16 @@ spec = ["04#1"]
 description = "Returns true while a key is held."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Input.held.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Input.held.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Input.held.cap.slime"
-status = "refused:E0315"
+status = "refused:TRAP_14"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Input.held.cap.slime"
-status = "refused:E0315"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Input.released.cap"
@@ -21302,16 +21302,16 @@ spec = ["04#1"]
 description = "Returns true on the frame a key was released."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Input.released.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Input.released.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Input.released.cap.slime"
-status = "refused:E0315"
+status = "refused:TRAP_14"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Input.released.cap.slime"
-status = "refused:E0315"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.builtin.abs.free"
@@ -22121,10 +22121,10 @@ spec = ["04#runtime-grants", "06#4"]
 description = "Terminates a scoped child process tree within grace_ms."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Process.child_kill.cap.slime"
-status = "refused:TRAP_14"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Process.child_kill.cap.slime"
-status = "refused:TRAP_14"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Process.child_kill.cap.slime"
 status = "works"
@@ -22142,10 +22142,10 @@ spec = ["04#runtime-grants", "06#4"]
 description = "Terminates all remaining children in the scope and releases its handle."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Process.child_scope_close.cap.slime"
-status = "refused:TRAP_14"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Process.child_scope_close.cap.slime"
-status = "refused:TRAP_14"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Process.child_scope_close.cap.slime"
 status = "works"
@@ -22163,10 +22163,10 @@ spec = ["04#runtime-grants", "06#4"]
 description = "Opens a child process scope that terminates all descendants on close or parent death."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Process.child_scope_open.cap.slime"
-status = "refused:TRAP_14"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Process.child_scope_open.cap.slime"
-status = "refused:TRAP_14"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Process.child_scope_open.cap.slime"
 status = "works"
@@ -22184,10 +22184,10 @@ spec = ["04#runtime-grants", "06#4"]
 description = "Spawns a child process bound to the given scope handle."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Process.child_spawn.cap.slime"
-status = "refused:TRAP_14"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Process.child_spawn.cap.slime"
-status = "refused:TRAP_14"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Process.child_spawn.cap.slime"
 status = "works"
@@ -22205,10 +22205,10 @@ spec = ["04#runtime-grants", "06#4"]
 description = "Waits up to timeout_ms for a scoped child process to exit."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Process.child_wait.cap.slime"
-status = "refused:TRAP_14"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Process.child_wait.cap.slime"
-status = "refused:TRAP_14"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Process.child_wait.cap.slime"
 status = "works"
