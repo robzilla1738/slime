@@ -23,12 +23,59 @@ fn is_sysv_x86_64(opts: &CodegenOptions) -> bool {
         && !opts.native_triple.contains("windows")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReturnAbi {
+    Direct,
+    Coerced(&'static str),
+    Sret { lty: String, align: u32 },
+}
+
+pub(crate) fn return_abi(m: &Module, ty: &Type, opts: &CodegenOptions) -> ReturnAbi {
+    if !is_win64(opts) {
+        return ReturnAbi::Direct;
+    }
+    if matches!(
+        ty,
+        Type::Struct(_)
+            | Type::Tuple(_)
+            | Type::Array(_, _)
+            | Type::Vec2
+            | Type::Vec3
+            | Type::Vec4
+            | Type::Mat4
+            | Type::Slice { .. }
+    ) {
+        let (sz, al) = llvm_type_size_align(m, ty, opts.target);
+        return match sz {
+            0 => ReturnAbi::Direct,
+            1 => ReturnAbi::Coerced("i8"),
+            2 => ReturnAbi::Coerced("i16"),
+            4 => ReturnAbi::Coerced("i32"),
+            8 => ReturnAbi::Coerced("i64"),
+            _ => ReturnAbi::Sret {
+                lty: llvm_type(m, ty),
+                align: al.max(1),
+            },
+        };
+    }
+    ReturnAbi::Direct
+}
+
+pub(crate) fn return_header<'a>(ret_abi: &ReturnAbi, ret_lty: &'a str) -> &'a str {
+    match ret_abi {
+        ReturnAbi::Sret { .. } => "void",
+        ReturnAbi::Coerced(cty) => cty,
+        ReturnAbi::Direct if ret_lty == "{}" => "void",
+        ReturnAbi::Direct => ret_lty,
+    }
+}
+
 /// Type coercion applied when a parameter stays passed by value in registers
 /// (Win64 `{1,2,4,8}`-byte aggregates -> integer scalar; SysV x86-64 `Vec3` ->
 /// `{ <2 x float>, float }`, which LLVM lowers to `(<2 x float>, float)`).
 pub(crate) fn coerced_param(m: &Module, ty: &Type, opts: &CodegenOptions) -> Option<&'static str> {
     if is_win64(opts) {
-        if matches!(ty, Type::Struct(_) | Type::Tuple(_) | Type::Array(_, _)) {
+        if matches!(ty, Type::Struct(_) | Type::Tuple(_) | Type::Array(_, _) | Type::Vec2) {
             let (sz, _) = llvm_type_size_align(m, ty, opts.target);
             return match sz {
                 1 => Some("i8"),
@@ -102,6 +149,9 @@ pub(crate) fn emit_coerce_from_abi(
 /// The callee copies into its local.
 pub(crate) fn indirect(m: &Module, ty: &Type, opts: &CodegenOptions) -> Option<String> {
     if is_win64(opts) {
+        if native_slice_ref(ty, opts.target) {
+            return Some("ptr".into());
+        }
         let aggregate = matches!(
             ty,
             Type::Struct(_)
@@ -268,7 +318,7 @@ fn integer_words(m: &Module, ty: &Type) -> u32 {
     }
 }
 
-fn argument_type(m: &Module, ty: &Type, opts: &CodegenOptions, mode: &ParamAbi) -> String {
+pub(crate) fn argument_type(m: &Module, ty: &Type, opts: &CodegenOptions, mode: &ParamAbi) -> String {
     match mode {
         ParamAbi::StackSlice => "ptr byval(%slime.Slice) align 8".to_owned(),
         ParamAbi::Indirect(prefix) => prefix.clone(),
@@ -288,25 +338,26 @@ pub(crate) fn signature_with_facts(
     opts: &CodegenOptions,
     facts: Option<&crate::facts::proved::FnFacts>,
 ) -> Vec<String> {
+    let mut out = Vec::new();
+    if let ReturnAbi::Sret { lty, align } = return_abi(m, &f.ret_ty, opts) {
+        out.push(format!("ptr sret({lty}) align {align} %__sret"));
+    }
     let mut params = Parameters::new(m, opts, &f.ret_ty);
-    f.param_locals()
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            let mode = params.next(m, &l.ty, opts);
-            let mut abi = argument_type(m, &l.ty, opts, &mode);
-            if let Some(pf) = facts.and_then(|ff| ff.params.get(i)) {
-                if mode == ParamAbi::Direct && !native_slice_ref(&l.ty, opts.target) {
-                    if matches!(l.ty, Type::Ref { .. }) {
-                        abi.push_str(&pf.format_ptr_attrs());
-                    } else if matches!(l.ty, Type::I32 | Type::U32 | Type::I64 | Type::U64) {
-                        abi.push_str(&pf.format_scalar_range_attr());
-                    }
+    out.extend(f.param_locals().iter().enumerate().map(|(i, l)| {
+        let mode = params.next(m, &l.ty, opts);
+        let mut abi = argument_type(m, &l.ty, opts, &mode);
+        if let Some(pf) = facts.and_then(|ff| ff.params.get(i)) {
+            if mode == ParamAbi::Direct && !native_slice_ref(&l.ty, opts.target) {
+                if matches!(l.ty, Type::Ref { .. }) {
+                    abi.push_str(&pf.format_ptr_attrs());
+                } else if matches!(l.ty, Type::I32 | Type::U32 | Type::I64 | Type::U64) {
+                    abi.push_str(&pf.format_scalar_range_attr());
                 }
             }
-            format!("{abi} %p{i}")
-        })
-        .collect()
+        }
+        format!("{abi} %p{i}")
+    }));
+    out
 }
 
 /// Forward the arguments after the receiver. Replacing a two-word fat pointer

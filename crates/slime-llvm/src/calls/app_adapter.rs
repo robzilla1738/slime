@@ -106,6 +106,11 @@ pub(crate) fn emit_app_adapter(
     options: &CodegenOptions,
 ) -> Result<Vec<String>, CodegenError> {
     let target = options.target;
+    let uwtable = if target == Target::Native && options.native_triple.contains("windows") {
+        " uwtable(sync)"
+    } else {
+        ""
+    };
     let init_f = m
         .func_by_name(&spec.init_fn)
         .ok_or_else(|| CodegenError::new(format!("app_adapter init_fn `{}` not found", spec.init_fn)))?;
@@ -166,7 +171,7 @@ pub(crate) fn emit_app_adapter(
             Target::Native => "{ ptr, i64 }",
             Target::Wasm32 => "{ ptr, i32 }",
         };
-        let _ = writeln!(out, "define internal void @__slime_app_pack_now() nounwind {{");
+        let _ = writeln!(out, "define internal void @__slime_app_pack_now() nounwind{uwtable} {{");
         let _ = writeln!(out, "entry:");
         let _ = writeln!(out, "  %sl = alloca {}, align 8", slice_lty);
         let _ = writeln!(out, "  %sp0 = getelementptr {}, ptr %sl, i32 0, i32 0", slice_lty);
@@ -211,7 +216,7 @@ pub(crate) fn emit_app_adapter(
     }
 
     // 1. slime_app_dispose()
-    let _ = writeln!(out, "define void @slime_app_dispose() nounwind {{");
+    let _ = writeln!(out, "define void @slime_app_dispose() nounwind{uwtable} {{");
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %init = load i1, ptr @__slime_app_initialized");
     let _ = writeln!(out, "  br i1 %init, label %do_dispose, label %done");
@@ -245,13 +250,17 @@ pub(crate) fn emit_app_adapter(
 
     // 2. slime_app_init(i32 %seed) -> i32
     let init_params = init_f.param_locals();
-    let _ = writeln!(out, "define i32 @slime_app_init(i32 %seed) nounwind {{");
+    let _ = writeln!(out, "define i32 @slime_app_init(i32 %seed) nounwind{uwtable} {{");
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  call void @slime_app_dispose()");
+    let world_ret_abi = abi::return_abi(m, &world_ty, options);
+    let mut init_args = Vec::new();
+    if let abi::ReturnAbi::Sret { lty, align } = &world_ret_abi {
+        let _ = writeln!(out, "  %wtmp = alloca {lty}, align {align}");
+        init_args.push(format!("ptr sret({lty}) align {align} %wtmp"));
+    }
     match init_params.len() {
-        0 => {
-            let _ = writeln!(out, "  %w = call {} @{}()", world_lty, spec.init_fn);
-        }
+        0 => {}
         1 => {
             let pty = llvm_type(m, &init_params[0].ty);
             let seed_arg = if pty == "i64" {
@@ -260,11 +269,7 @@ pub(crate) fn emit_app_adapter(
             } else {
                 format!("{} %seed", pty)
             };
-            let _ = writeln!(
-                out,
-                "  %w = call {} @{}({})",
-                world_lty, spec.init_fn, seed_arg
-            );
+            init_args.push(seed_arg);
         }
         _ => {
             return Err(CodegenError::new(format!(
@@ -273,7 +278,26 @@ pub(crate) fn emit_app_adapter(
             )));
         }
     }
-    let _ = writeln!(out, "  store {} %w, ptr @__slime_app_world", world_lty);
+    match &world_ret_abi {
+        abi::ReturnAbi::Sret { lty, align } => {
+            let _ = writeln!(out, "  call void @{}({})", spec.init_fn, init_args.join(", "));
+            let _ = writeln!(out, "  %w = load {lty}, ptr %wtmp, align {align}");
+            let _ = writeln!(out, "  store {world_lty} %w, ptr @__slime_app_world");
+        }
+        abi::ReturnAbi::Coerced(cty) => {
+            let (_, al) = llvm_type_size_align(m, &world_ty, target);
+            let cal = abi::coerced_align(cty, al);
+            let _ = writeln!(out, "  %wc = call {cty} @{}({})", spec.init_fn, init_args.join(", "));
+            let _ = writeln!(out, "  %wslot = alloca {cty}, align {cal}");
+            let _ = writeln!(out, "  store {cty} %wc, ptr %wslot, align {cal}");
+            let _ = writeln!(out, "  %w = load {world_lty}, ptr %wslot, align {al}");
+            let _ = writeln!(out, "  store {world_lty} %w, ptr @__slime_app_world");
+        }
+        abi::ReturnAbi::Direct => {
+            let _ = writeln!(out, "  %w = call {world_lty} @{}({})", spec.init_fn, init_args.join(", "));
+            let _ = writeln!(out, "  store {world_lty} %w, ptr @__slime_app_world");
+        }
+    }
     let _ = writeln!(out, "  store i1 true, ptr @__slime_app_initialized");
     if spec.render_pack_fn.is_some() {
         let _ = writeln!(out, "  call void @__slime_app_pack_now()");
@@ -292,7 +316,7 @@ pub(crate) fn emit_app_adapter(
     }
     let _ = writeln!(
         out,
-        "define i32 @slime_app_step(i32 %input_bits, float %dt) nounwind {{"
+        "define i32 @slime_app_step(i32 %input_bits, float %dt) nounwind{uwtable} {{"
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %init = load i1, ptr @__slime_app_initialized");
@@ -301,21 +325,52 @@ pub(crate) fn emit_app_adapter(
     let _ = writeln!(out, "  ret i32 -1");
     let _ = writeln!(out, "do_step:");
     let w_expr = emit_world_arg(out, m, &step_params[0].ty, &world_ty, &world_lty, options);
+    let step_ret_abi = abi::return_abi(m, &step_f.ret_ty, options);
     let step_ret = llvm_type(m, &step_f.ret_ty);
-    if step_ret == "{}" {
-        let _ = writeln!(
-            out,
-            "  call void @{}({}, i32 %input_bits, float %dt)",
-            spec.step_fn, w_expr
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "  %nw = call {} @{}({}, i32 %input_bits, float %dt)",
-            step_ret, spec.step_fn, w_expr
-        );
-        if step_f.ret_ty == world_ty {
-            let _ = writeln!(out, "  store {} %nw, ptr @__slime_app_world", world_lty);
+    match &step_ret_abi {
+        abi::ReturnAbi::Sret { lty, align } => {
+            let _ = writeln!(out, "  %nwtmp = alloca {lty}, align {align}");
+            let _ = writeln!(
+                out,
+                "  call void @{}(ptr sret({lty}) align {align} %nwtmp, {w_expr}, i32 %input_bits, float %dt)",
+                spec.step_fn
+            );
+            if step_f.ret_ty == world_ty {
+                let _ = writeln!(out, "  %nw = load {lty}, ptr %nwtmp, align {align}");
+                let _ = writeln!(out, "  store {world_lty} %nw, ptr @__slime_app_world");
+            }
+        }
+        abi::ReturnAbi::Coerced(cty) => {
+            let _ = writeln!(
+                out,
+                "  %nwc = call {cty} @{}({w_expr}, i32 %input_bits, float %dt)",
+                spec.step_fn
+            );
+            if step_f.ret_ty == world_ty {
+                let (_, al) = llvm_type_size_align(m, &world_ty, target);
+                let cal = abi::coerced_align(cty, al);
+                let _ = writeln!(out, "  %nwslot = alloca {cty}, align {cal}");
+                let _ = writeln!(out, "  store {cty} %nwc, ptr %nwslot, align {cal}");
+                let _ = writeln!(out, "  %nw = load {world_lty}, ptr %nwslot, align {al}");
+                let _ = writeln!(out, "  store {world_lty} %nw, ptr @__slime_app_world");
+            }
+        }
+        abi::ReturnAbi::Direct if step_ret == "{}" => {
+            let _ = writeln!(
+                out,
+                "  call void @{}({}, i32 %input_bits, float %dt)",
+                spec.step_fn, w_expr
+            );
+        }
+        abi::ReturnAbi::Direct => {
+            let _ = writeln!(
+                out,
+                "  %nw = call {} @{}({}, i32 %input_bits, float %dt)",
+                step_ret, spec.step_fn, w_expr
+            );
+            if step_f.ret_ty == world_ty {
+                let _ = writeln!(out, "  store {} %nw, ptr @__slime_app_world", world_lty);
+            }
         }
     }
     if spec.render_pack_fn.is_some() {
@@ -326,11 +381,11 @@ pub(crate) fn emit_app_adapter(
     let _ = writeln!(out);
 
     // 4. slime_app_render_ptr() -> ptr  &  slime_app_render_count() -> i32
-    let _ = writeln!(out, "define ptr @slime_app_render_ptr() nounwind {{");
+    let _ = writeln!(out, "define ptr @slime_app_render_ptr() nounwind{uwtable} {{");
     let _ = writeln!(out, "  ret ptr @__slime_render_buf");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
-    let _ = writeln!(out, "define i32 @slime_app_render_count() nounwind {{");
+    let _ = writeln!(out, "define i32 @slime_app_render_count() nounwind{uwtable} {{");
     let _ = writeln!(out, "  %c = load i32, ptr @__slime_render_count");
     let _ = writeln!(out, "  ret i32 %c");
     let _ = writeln!(out, "}}");
@@ -348,25 +403,29 @@ pub(crate) fn emit_app_adapter(
                 obs.mir_fn
             )));
         }
+        let obs_ret_abi = abi::return_abi(m, &of.ret_ty, options);
         let ret_lty = llvm_type(m, &of.ret_ty);
-        let ret_hdr = if ret_lty == "{}" { "void" } else { &ret_lty };
+        let ret_hdr = abi::return_header(&obs_ret_abi, &ret_lty);
+        let sret_sig = match &obs_ret_abi {
+            abi::ReturnAbi::Sret { lty, align } => format!("ptr sret({lty}) align {align} %__sret"),
+            _ => String::new(),
+        };
         let _ = writeln!(
             out,
-            "define {} @{}() nounwind {{",
-            ret_hdr, obs.export_name
+            "define {ret_hdr} @{}({sret_sig}) nounwind{uwtable} {{",
+            obs.export_name
         );
         let _ = writeln!(out, "entry:");
         let w_expr = emit_world_arg(out, m, &op[0].ty, &world_ty, &world_lty, options);
-        if ret_lty == "{}" {
+        if !sret_sig.is_empty() {
+            let _ = writeln!(out, "  call void @{}({sret_sig}, {w_expr})", obs.mir_fn);
+            let _ = writeln!(out, "  ret void");
+        } else if ret_hdr == "void" {
             let _ = writeln!(out, "  call void @{}({})", obs.mir_fn, w_expr);
             let _ = writeln!(out, "  ret void");
         } else {
-            let _ = writeln!(
-                out,
-                "  %r = call {} @{}({})",
-                ret_lty, obs.mir_fn, w_expr
-            );
-            let _ = writeln!(out, "  ret {} %r", ret_lty);
+            let _ = writeln!(out, "  %r = call {ret_hdr} @{}({w_expr})", obs.mir_fn);
+            let _ = writeln!(out, "  ret {ret_hdr} %r");
         }
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);

@@ -41,11 +41,11 @@ pub(crate) fn emit_function(
     pgo_gen: Option<&profile::instrument::PgoGenPlan>,
     pgo_use: Option<&profile::apply::PgoApply>,
 ) -> Result<(), CodegenError> {
+    let ret_abi = abi::return_abi(m, &f.ret_ty, options);
     let ret_lty = llvm_type(m, &f.ret_ty);
     let ret_hdr = match sroa_enum_rets.get(&f.id) {
         Some(&(_, words)) => sroa_enum_ret_ty(words),
-        None if ret_lty == "{}" => "void",
-        None => &ret_lty,
+        None => abi::return_header(&ret_abi, &ret_lty),
     };
     let mut params = abi::signature_with_facts(m, f, options, fn_facts);
     let uwtable = if options.target == Target::Native && options.native_triple.contains("windows") {
@@ -59,15 +59,22 @@ pub(crate) fn emit_function(
         if ext.symbol == f.name {
             return Ok(());
         }
-        let ext_ret = llvm_type(m, &ext.ret);
-        let ext_ret = if ext_ret == "{}" { "void" } else { &ext_ret };
-        let call_args: Vec<String> = f
-            .param_locals()
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !matches!(l.ty, Type::Unit))
-            .map(|(i, l)| format!("{} %p{i}", llvm_type(m, &l.ty)))
-            .collect();
+        let ext_ret_abi = abi::return_abi(m, &ext.ret, options);
+        let ext_ret_lty = llvm_type(m, &ext.ret);
+        let ext_ret = abi::return_header(&ext_ret_abi, &ext_ret_lty);
+        let mut call_args = Vec::new();
+        if let abi::ReturnAbi::Sret { lty, align } = &ext_ret_abi {
+            call_args.push(format!("ptr sret({lty}) align {align} %__sret"));
+        }
+        let mut ext_params = abi::Parameters::new(m, options, &ext.ret);
+        for (i, l) in f.param_locals().iter().enumerate() {
+            if matches!(l.ty, Type::Unit) {
+                continue;
+            }
+            let mode = ext_params.next(m, &l.ty, options);
+            let arg_ty = abi::argument_type(m, &l.ty, options, &mode);
+            call_args.push(format!("{arg_ty} %p{i}"));
+        }
         let _ = writeln!(
             out,
             "define internal {ret_hdr} @{}({}) nounwind{uwtable} #0 {{",
@@ -226,6 +233,13 @@ pub(crate) fn emit_function(
                 abi::ParamAbi::StackSlice => {
                     let _ = writeln!(em.out, "  %slice{i} = load %slime.Slice, ptr %p{i}");
                     let _ = writeln!(em.out, "  store %slime.Slice %slice{i}, ptr %l{i}");
+                }
+                abi::ParamAbi::Indirect(_) if native_slice_ref(&local.ty, options.target) => {
+                    let descriptor = view::header(m, &local.ty);
+                    let _ = writeln!(em.out, "  %slice{i} = alloca {descriptor}, align 8");
+                    let _ = writeln!(em.out, "  %slhdr{i} = load {descriptor}, ptr %p{i}, align 8");
+                    let _ = writeln!(em.out, "  store {descriptor} %slhdr{i}, ptr %slice{i}, align 8");
+                    let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
                 }
                 abi::ParamAbi::Indirect(_) => {
                     if is_large_copy_type(m, &local.ty, options.target)

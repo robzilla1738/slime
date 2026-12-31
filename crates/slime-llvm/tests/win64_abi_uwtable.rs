@@ -102,12 +102,13 @@ fn build_abi_module() -> Module {
     let s4f = add_struct(&mut m, "S4f", vec![Type::F32]);
     let s8b = add_struct(&mut m, "S8b", vec![Type::I32, Type::I32]);
 
+    let _ = add_take_fn(&mut m, "take_vec2", Type::Vec2);
     let take_vec3 = add_take_fn(&mut m, "take_vec3", Type::Vec3);
     let _ = add_take_fn(&mut m, "take_vec4", Type::Vec4);
     let _ = add_take_fn(&mut m, "take_mat4", Type::Mat4);
     let _ = add_take_fn(&mut m, "take_s1", s1);
-    let _ = add_take_fn(&mut m, "take_s2", s2);
-    let _ = add_take_fn(&mut m, "take_s3", s3);
+    let _ = add_take_fn(&mut m, "take_s2", s2.clone());
+    let _ = add_take_fn(&mut m, "take_s3", s3.clone());
     let _ = add_take_fn(&mut m, "take_s4", s4);
     let _ = add_take_fn(&mut m, "take_s4b", s4b);
     let _ = add_take_fn(&mut m, "take_s4f", s4f);
@@ -117,7 +118,7 @@ fn build_abi_module() -> Module {
     let _ = add_take_fn(&mut m, "take_s8", s8);
     let _ = add_take_fn(&mut m, "take_s8b", s8b);
     let _ = add_take_fn(&mut m, "take_s12", s12);
-    let _ = add_take_fn(&mut m, "take_s16", s16);
+    let _ = add_take_fn(&mut m, "take_s16", s16.clone());
     let _ = add_take_fn(&mut m, "take_s24", s24);
 
     let _ = add_take_fn(&mut m, "take_tup2", Type::Tuple(vec![Type::Bool; 2]));
@@ -135,14 +136,77 @@ fn build_abi_module() -> Module {
     let _ = add_take_fn(&mut m, "take_arr8", Type::Array(Box::new(Type::I32), 2));
     let _ = add_take_fn(&mut m, "take_arr12", Type::Array(Box::new(Type::F32), 3));
     let _ = add_take_fn(&mut m, "take_arr16", Type::Array(Box::new(Type::I64), 2));
-    let _ = add_take_fn(
-        &mut m,
-        "take_slice",
-        Type::Slice {
-            mutable: false,
-            elem: Box::new(Type::I32),
-        },
-    );
+    let slice_ty = Type::Slice {
+        mutable: false,
+        elem: Box::new(Type::I32),
+    };
+    let slice_ref_ty = Type::Ref {
+        inner: Box::new(slice_ty.clone()),
+        mutable: false,
+    };
+    let _ = add_take_fn(&mut m, "take_slice", slice_ty.clone());
+    let take_slice_ref = add_take_fn(&mut m, "take_slice_ref", slice_ref_ty.clone());
+
+    let add_ret_fn = |m: &mut Module, name: &str, ty: Type| {
+        let mut f = Function::new(name, ty.clone(), sp());
+        f.is_pub = true;
+        let v = f.add_param("v", ty, false, sp());
+        let bb = f.add_block();
+        f.entry_block = bb;
+        f.block_mut(bb).set_term(Terminator::Return {
+            value: Operand::Copy(Place::local(v)),
+            span: sp(),
+        });
+        m.add_function(f)
+    };
+    let ret_vec2 = add_ret_fn(&mut m, "ret_vec2", Type::Vec2);
+    let ret_vec3 = add_ret_fn(&mut m, "ret_vec3", Type::Vec3);
+    let _ = add_ret_fn(&mut m, "ret_vec4", Type::Vec4);
+    let _ = add_ret_fn(&mut m, "ret_mat4", Type::Mat4);
+    let _ = add_ret_fn(&mut m, "ret_s2", s2);
+    let _ = add_ret_fn(&mut m, "ret_s3", s3);
+    let _ = add_ret_fn(&mut m, "ret_s16", s16);
+    let _ = add_ret_fn(&mut m, "ret_slice", slice_ty);
+
+    let mut call_ret = Function::new("call_ret_and_slice_ref", Type::Vec3, sp());
+    call_ret.is_pub = true;
+    let cr_out = call_ret.add_param("out", Type::Ref { inner: Box::new(Type::I32), mutable: true }, false, sp());
+    let cr_v2 = call_ret.add_param("v2", Type::Vec2, false, sp());
+    let cr_v3 = call_ret.add_param("v3", Type::Vec3, false, sp());
+    let cr_sr = call_ret.add_param("sr", slice_ref_ty, false, sp());
+    let cr_r2 = call_ret.add_local("r2", Type::Vec2, false, sp());
+    let cr_r3 = call_ret.add_local("r3", Type::Vec3, false, sp());
+    let cb0 = call_ret.add_block();
+    let cb1 = call_ret.add_block();
+    let cb2 = call_ret.add_block();
+    let cb3 = call_ret.add_block();
+    call_ret.entry_block = cb0;
+    call_ret.block_mut(cb0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(take_slice_ref),
+        args: vec![Operand::Copy(Place::local(cr_out)), Operand::Copy(Place::local(cr_sr))],
+        dst: None,
+        next: cb1,
+        span: sp(),
+    });
+    call_ret.block_mut(cb1).set_term(Terminator::Call {
+        callee: Operand::FuncRef(ret_vec2),
+        args: vec![Operand::Copy(Place::local(cr_v2))],
+        dst: Some(Place::local(cr_r2)),
+        next: cb2,
+        span: sp(),
+    });
+    call_ret.block_mut(cb2).set_term(Terminator::Call {
+        callee: Operand::FuncRef(ret_vec3),
+        args: vec![Operand::Copy(Place::local(cr_v3))],
+        dst: Some(Place::local(cr_r3)),
+        next: cb3,
+        span: sp(),
+    });
+    call_ret.block_mut(cb3).set_term(Terminator::Return {
+        value: Operand::Copy(Place::local(cr_r3)),
+        span: sp(),
+    });
+    m.add_function(call_ret);
 
     // SysV SSE exhaustion boundary: 7 floats leave 1 XMM, so Vec3 spills to byval stack.
     let mut after7 = Function::new("vec3_after7", Type::F32, sp());
@@ -294,7 +358,7 @@ fn win64_msvc_aggregates_uwtable_and_codeview_match_clang_abi() {
         "take_s3", "take_s5", "take_s6", "take_s7", "take_s12", "take_s16", "take_s24",
         "take_tup3", "take_tup12", "take_tup16",
         "take_arr3", "take_arr5", "take_arr6", "take_arr7", "take_arr12", "take_arr16",
-        "take_slice",
+        "take_slice", "take_slice_ref",
     ] {
         let sig = def_line(&ir, name);
         assert!(
@@ -306,6 +370,7 @@ fn win64_msvc_aggregates_uwtable_and_codeview_match_clang_abi() {
 
     // {1,2,4,8}-byte aggregates coerce to single integer scalars matching Clang Win64.
     for (name, param_ty) in [
+        ("take_vec2", "i64"),
         ("take_s1", "i8"),
         ("take_s2", "i16"),
         ("take_s4", "i32"),
@@ -334,10 +399,35 @@ fn win64_msvc_aggregates_uwtable_and_codeview_match_clang_abi() {
         "expected both caller sites to pass Vec3 via ptr:\n{ir}"
     );
 
+    // Return ABI matches Clang Win64 (`i8|i16|i32|i64` for {1,2,4,8}B, `sret` otherwise).
+    assert!(def_line(&ir, "ret_vec2").starts_with("define i64 @ret_vec2(i64 %p0)"), "{}", def_line(&ir, "ret_vec2"));
+    assert!(def_line(&ir, "ret_s2").starts_with("define i16 @ret_s2(i16 %p0)"), "{}", def_line(&ir, "ret_s2"));
+    for (name, sret) in [
+        ("ret_vec3", "ptr sret([3 x float]) align 4 %__sret"),
+        ("ret_vec4", "ptr sret([4 x float]) align 4 %__sret"),
+        ("ret_mat4", "ptr sret([16 x float]) align 4 %__sret"),
+        ("ret_s3", "ptr sret(%struct.S2) align 1 %__sret"),
+        ("ret_s16", "ptr sret(%struct.S9) align 8 %__sret"),
+        ("ret_slice", "ptr sret(%slime.Slice) align 8 %__sret"),
+    ] {
+        let sig = def_line(&ir, name);
+        assert!(
+            sig.starts_with(&format!("define void @{name}({sret}, ptr %p0)")),
+            "expected Win64 sret for {name}, got: {sig}"
+        );
+    }
+    let cr_sig = def_line(&ir, "call_ret_and_slice_ref");
+    assert!(
+        cr_sig.contains("ptr sret([3 x float]) align 4 %__sret, ") && cr_sig.contains("i64 %p1, ptr %p2, ptr %p3)"),
+        "unexpected call_ret_and_slice_ref sig: {cr_sig}"
+    );
+    assert!(ir.contains("call i64 @ret_vec2(i64 "), "expected coerced ret_vec2 call:\n{ir}");
+    assert!(ir.contains("call void @ret_vec3(ptr sret([3 x float]) align 4 "), "expected sret ret_vec3 call:\n{ir}");
+
     let pf_sig = def_line(&ir, "pf_reduce_v3");
     assert!(
-        pf_sig.contains("i64 %p2, ptr %p3, i64 %p4"),
-        "expected ParForReduce Vec3 identity param as ptr: {pf_sig}"
+        pf_sig.contains("ptr sret([3 x float]) align 4 %__sret, i64 %p0, i64 %p1, i64 %p2, ptr %p3, i64 %p4"),
+        "expected ParForReduce Vec3 sret + indirect identity param: {pf_sig}"
     );
 
     let attr0 = ir
@@ -379,9 +469,13 @@ fn sysv_linux_abi_and_dwarf_remain_unchanged() {
     let ir = emit_module(&m, &opts).expect("emit linux ir").llvm_ir;
     opt_verify(&ir, "x86_64-unknown-linux-gnu");
 
+    assert!(def_line(&ir, "take_vec2").contains(", [2 x float] %p1)"));
     assert!(def_line(&ir, "take_vec3").contains(", { <2 x float>, float } %p1)"));
+    assert!(def_line(&ir, "ret_vec2").starts_with("define [2 x float] @ret_vec2([2 x float] %p0)"));
+    assert!(def_line(&ir, "ret_vec3").starts_with("define [3 x float] @ret_vec3({ <2 x float>, float } %p0)"));
     assert!(def_line(&ir, "vec3_after7").contains("ptr byval([3 x float]) align 8 %p7)"));
     assert!(def_line(&ir, "take_slice").contains(", %slime.Slice %p1)"));
+    assert!(def_line(&ir, "take_slice_ref").contains(", %slime.Slice %p1)"));
     assert!(def_line(&ir, "take_vec4").contains(", [4 x float] %p1)"));
     assert!(def_line(&ir, "take_s3").contains(", %struct.S2 %p1)"));
     assert!(def_line(&ir, "take_s12").contains(", %struct.S8 %p1)"));
@@ -480,6 +574,38 @@ fn win64_extern_c_caller_allocates_temp_copy() {
     });
     m.add_function(ext_caller);
 
+    let eid_sr = slime_mir::ExternFnId(1);
+    let s2 = add_struct(&mut m, "S2", vec![Type::Bool, Type::Bool]);
+    let slice_ref = Type::Ref {
+        inner: Box::new(Type::Slice {
+            mutable: false,
+            elem: Box::new(Type::I32),
+        }),
+        mutable: false,
+    };
+    m.extern_fns.push(slime_mir::ExternFnDef {
+        id: eid_sr,
+        symbol: "ext_roundtrip".to_owned(),
+        library: None,
+        params: vec![Type::Vec3, Type::Vec2, s2.clone(), slice_ref.clone()],
+        param_is_mut_ptr: vec![false, false, false, false],
+        ret: Type::Vec3,
+    });
+    let mut wrap = Function::new("wrap_roundtrip", Type::Vec3, sp());
+    wrap.is_pub = true;
+    wrap.add_param("v3", Type::Vec3, false, sp());
+    wrap.add_param("v2", Type::Vec2, false, sp());
+    wrap.add_param("s2", s2, false, sp());
+    wrap.add_param("sr", slice_ref, false, sp());
+    wrap.extern_c = Some(eid_sr);
+    let wb = wrap.add_block();
+    wrap.entry_block = wb;
+    wrap.block_mut(wb).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Vec3([0.0, 0.0, 0.0])),
+        span: sp(),
+    });
+    m.add_function(wrap);
+
     let opts = CodegenOptions {
         target: Target::Native,
         opt_level: OptLevel::O0,
@@ -487,10 +613,20 @@ fn win64_extern_c_caller_allocates_temp_copy() {
         tree_shake: false,
         ..CodegenOptions::default()
     };
-    // Note: `ops/module.rs:276-281` still declares `extern_fns` with raw `llvm_type`
-    // (untouched here due to PR #230); this test verifies the caller-side temp copy
-    // emitted by `ops/term.rs` so Win64 `dead_on_return` C callees cannot overwrite `%l0`.
     let ir = emit_module(&m, &opts).expect("emit win64 extern ir").llvm_ir;
+    opt_verify(&ir, "win64 extern_c");
+    assert!(
+        ir.contains("declare void @ext_take_vec3(ptr)"),
+        "ops/module.rs must emit ABI-lowered extern_fn declare:\n{ir}"
+    );
+    assert!(
+        ir.contains("declare void @ext_roundtrip(ptr sret([3 x float]) align 4, ptr, i64, i16, ptr)"),
+        "ops/module.rs must emit sret/coerced/indirect extern_fn declare:\n{ir}"
+    );
+    assert!(
+        ir.contains("call void @ext_roundtrip(ptr sret([3 x float]) align 4 %__sret, ptr %p0, i64 %p1, i16 %p2, ptr %p3)"),
+        "extern_c wrapper must forward ABI-lowered args:\n{ir}"
+    );
     let ext_call = ir
         .lines()
         .find(|l| l.contains("call void @ext_take_vec3("))
@@ -634,6 +770,33 @@ fn app_adapter_win64_slice_and_sysv_vec3_world_safe() {
     assert!(
         !win_ir.contains("load { ptr, i64 }, ptr %sl"),
         "Win64 __slime_app_pack_now must not pass Slice by value:\n{win_ir}"
+    );
+    for name in [
+        "__slime_app_pack_now",
+        "slime_app_dispose",
+        "slime_app_init",
+        "slime_app_step",
+        "slime_app_render_ptr",
+        "slime_app_render_count",
+        "slime_app_yz_sum",
+    ] {
+        let sig = def_line(&win_ir, name);
+        assert!(
+            sig.contains("nounwind uwtable(sync)"),
+            "Win64 app_adapter fn {name} missing uwtable(sync): {sig}"
+        );
+    }
+    assert!(
+        !def_line(&win_ir, "__slime_app_pack_now").contains("#0"),
+        "__slime_app_pack_now must not carry #0 (memory(none) hazard)"
+    );
+    assert!(
+        win_ir.contains("call void @w_init(ptr sret([3 x float]) align 4 %wtmp)"),
+        "Win64 slime_app_init must use sret for Vec3 world:\n{win_ir}"
+    );
+    assert!(
+        win_ir.contains("call void @w_step(ptr sret([3 x float]) align 4 %nwtmp, ptr @__slime_app_world"),
+        "Win64 slime_app_step must use non-aliasing sret %nwtmp for Vec3 world:\n{win_ir}"
     );
 
     // SysV x86-64: Vec3 World must stage through a zero-init slot instead of a 16B load from 12B global.

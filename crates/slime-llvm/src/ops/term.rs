@@ -156,7 +156,26 @@ impl<'a> FnEmitter<'a> {
                     // no storage conversion, move cleanup, or Win64 extern_c
                     // caller-owned temp copy (`dead_on_return`) is required.
                     let is_win64_extern = abi::is_win64(self.opts)
-                        && direct_fid.is_some_and(|fid| self.m.functions[fid.index()].extern_c.is_some());
+                        && direct_fid.is_some_and(|fid| {
+                            let target_fn = &self.m.functions[fid.index()];
+                            target_fn.extern_c.is_some()
+                                || matches!(
+                                    target_fn.intrinsic,
+                                    Some(slime_mir::MirIntrinsic::ExternCall { .. })
+                                )
+                        });
+                    if matches!(&mode, abi::ParamAbi::Indirect(_)) && native_slice_ref(ty, self.opts.target) {
+                        let (v, t) = self.eval_operand(a)?;
+                        let v = self.borrow_argument(callee, index, a, &t, v, &mut writebacks);
+                        let descriptor = view::header(self.m, &t);
+                        let slot = self.next_tmp();
+                        let hdr = self.next_tmp();
+                        let _ = writeln!(self.scratch, "  {slot} = alloca {descriptor}, align 8");
+                        let _ = writeln!(self.out, "  {hdr} = load {descriptor}, ptr {v}, align 8");
+                        let _ = writeln!(self.out, "  store {descriptor} {hdr}, ptr {slot}, align 8");
+                        arg_strs.push(format!("ptr {slot}"));
+                        continue;
+                    }
                     if let (Some(prefix), Operand::Copy(p) | Operand::Move(p)) = (&indirect, a) {
                         if !is_win64_extern
                             && self.place_narrow_shape(p).is_none()
@@ -218,13 +237,27 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
                 let sroa_ret = direct_fid.and_then(|fid| self.sroa_enum_rets.get(&fid).copied());
+                let ret_abi = if sroa_ret.is_none() {
+                    abi::return_abi(self.m, ret_ty, self.opts)
+                } else {
+                    abi::ReturnAbi::Direct
+                };
                 let ret_lty = llvm_type(self.m, ret_ty);
-                let result = (ret_lty != "{}" && dst.is_some()).then(|| self.next_tmp());
+                let sret_slot = match &ret_abi {
+                    abi::ReturnAbi::Sret { lty, align } => {
+                        let slot = self.next_tmp();
+                        let _ = writeln!(self.scratch, "  {slot} = alloca {lty}, align {align}");
+                        arg_strs.insert(0, format!("ptr sret({lty}) align {align} {slot}"));
+                        Some((slot, lty.clone(), *align))
+                    }
+                    _ => None,
+                };
+                let result = (sret_slot.is_none() && ret_lty != "{}" && dst.is_some())
+                    .then(|| self.next_tmp());
                 let assign = result.as_ref().map_or(String::new(), |v| format!("{v} = "));
                 let result_ty = match sroa_ret {
                     Some((_, words)) => sroa_enum_ret_ty(words),
-                    None if ret_lty == "{}" => "void",
-                    None => &ret_lty,
+                    None => abi::return_header(&ret_abi, &ret_lty),
                 };
                 if self.outline_ctx.is_none() && self.opts.trap_mode == TrapMode::TrapSite {
                     if let Some(depth) = self.saved_depth.clone() {
@@ -283,9 +316,30 @@ impl<'a> FnEmitter<'a> {
                 if let Some(locals) = cleanup {
                     self.worker_check(locals)?;
                 }
-                if let (Some(d), Some(res)) = (dst, result) {
+                if let (Some(d), Some((slot, lty, align))) = (dst, sret_slot) {
+                    let loaded = self.next_tmp();
+                    let _ = writeln!(self.out, "  {loaded} = load {lty}, ptr {slot}, align {align}");
+                    let (dp, dt) = self.place_address(d, view::Access::Write)?;
+                    self.store_place(d, &dp, &dt, &loaded);
+                    self.finish_writes(false);
+                } else if let (Some(d), Some(res)) = (dst, result) {
                     let store_val = if let Some((eid, words)) = sroa_ret {
                         self.unpack_sroa_enum(eid.0, words, &res)
+                    } else if let abi::ReturnAbi::Coerced(cty) = ret_abi {
+                        let (_, al) = llvm_type_size_align(self.m, ret_ty, self.opts.target);
+                        let cal = abi::coerced_align(cty, al);
+                        abi::emit_coerce_from_abi(
+                            &mut self.out,
+                            &mut || {
+                                let id = self.tmp;
+                                self.tmp += 1;
+                                format!("%t{id}")
+                            },
+                            cty,
+                            &res,
+                            &ret_lty,
+                            cal,
+                        )
                     } else {
                         res
                     };
@@ -339,6 +393,30 @@ impl<'a> FnEmitter<'a> {
                     } else if let Some(&(eid, words)) = self.sroa_enum_rets.get(&self.f.id) {
                         let packed = self.pack_sroa_enum(eid.0, words, &v);
                         let _ = writeln!(self.out, "  ret {} {}", sroa_enum_ret_ty(words), packed);
+                    } else if let abi::ReturnAbi::Sret { align, .. } =
+                        abi::return_abi(self.m, &self.f.ret_ty, self.opts)
+                    {
+                        let _ = writeln!(self.out, "  store {ret_lty} {v}, ptr %__sret, align {align}");
+                        let _ = writeln!(self.out, "  ret void");
+                    } else if let abi::ReturnAbi::Coerced(cty) =
+                        abi::return_abi(self.m, &self.f.ret_ty, self.opts)
+                    {
+                        let (_, al) = llvm_type_size_align(self.m, &self.f.ret_ty, self.opts.target);
+                        let cal = abi::coerced_align(cty, al);
+                        let coerced = abi::emit_coerce_to_abi(
+                            &mut self.scratch,
+                            &mut self.out,
+                            &mut || {
+                                let id = self.tmp;
+                                self.tmp += 1;
+                                format!("%t{id}")
+                            },
+                            &ret_lty,
+                            &v,
+                            cty,
+                            cal,
+                        );
+                        let _ = writeln!(self.out, "  ret {cty} {coerced}");
                     } else if self.tbaa.defer_canon_nan() && matches!(self.f.ret_ty, Type::F32 | Type::F64) {
                         let is_f32 = self.f.ret_ty == Type::F32;
                         let canon = self.emit_canon_nan_arith(&ret_lty, is_f32, &v);

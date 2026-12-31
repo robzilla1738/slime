@@ -37,13 +37,21 @@ pub(crate) fn emit_intrinsic_function(
         }
         MirIntrinsic::ExternCall { extern_id, args: ext_modes } => {
             let ext = &m.extern_fns[extern_id.index()];
-            let mut call_args = Vec::with_capacity(ext_modes.len());
+            let ext_ret_abi = abi::return_abi(m, &ext.ret, options);
+            let ext_ret_lty = llvm_type(m, &ext.ret);
+            let ext_ret_hdr = abi::return_header(&ext_ret_abi, &ext_ret_lty);
+            let mut call_args = Vec::with_capacity(ext_modes.len() + 1);
+            if let abi::ReturnAbi::Sret { lty, align } = &ext_ret_abi {
+                call_args.push(format!("ptr sret({lty}) align {align} %__sret"));
+            }
+            let mut ext_param_abi = abi::Parameters::new(m, options, &ext.ret);
             let mut scalar_writebacks: Vec<(usize, u32, bool)> = Vec::new();
             for (i, (l, mode)) in f.param_locals().iter().zip(ext_modes.iter()).enumerate() {
                 if matches!(l.ty, Type::Unit) {
                     continue;
                 }
-                let target_lty = llvm_type(m, &ext.params[i]);
+                let p_mode = ext_param_abi.next(m, &ext.params[i], options);
+                let target_lty = abi::argument_type(m, &ext.params[i], options, &p_mode);
                 match mode {
                     slime_mir::ExternArgMode::Slice { .. } => {
                         let ptr_tmp = if abi::indirect(m, &l.ty, options).is_some() {
@@ -89,15 +97,14 @@ pub(crate) fn emit_intrinsic_function(
                         }
                     }
                     slime_mir::ExternArgMode::Direct => {
-                        call_args.push(format!("{} %p{i}", llvm_type(m, &l.ty)));
+                        call_args.push(format!("{target_lty} %p{i}"));
                     }
                 }
             }
-            let ext_ret = llvm_type(m, &ext.ret);
-            if ext_ret == "{}" {
+            if ext_ret_hdr == "void" {
                 let _ = writeln!(out, "  call void @{}({})", ext.symbol, call_args.join(", "));
             } else {
-                let _ = writeln!(out, "  %rv = call {ext_ret} @{}({})", ext.symbol, call_args.join(", "));
+                let _ = writeln!(out, "  %rv = call {ext_ret_hdr} @{}({})", ext.symbol, call_args.join(", "));
             }
             for (i, bits, signed) in scalar_writebacks {
                 let align = bits / 8;
@@ -106,10 +113,10 @@ pub(crate) fn emit_intrinsic_function(
                 let _ = writeln!(out, "  %ex{i} = {ext_op} i{bits} %eo{i} to i32");
                 let _ = writeln!(out, "  store i32 %ex{i}, ptr %p{i}");
             }
-            if ext_ret == "{}" {
+            if ext_ret_hdr == "void" {
                 let _ = writeln!(out, "  ret void");
             } else {
-                let _ = writeln!(out, "  ret {ext_ret} %rv");
+                let _ = writeln!(out, "  ret {ext_ret_hdr} %rv");
             }
         }
         MirIntrinsic::SharedNew { inner_ty, .. } => {
@@ -386,7 +393,10 @@ pub(crate) fn emit_intrinsic_function(
                 let c_lty = llvm_type(m, &vt.concrete_ty);
                 let (_, c_al) = llvm_type_size_align(m, &vt.concrete_ty, target);
                 let _ = writeln!(out, "vt_{}:", vt.id.0);
-                let mut call_args = Vec::with_capacity(f.param_count);
+                let mut call_args = Vec::with_capacity(f.param_count + 1);
+                if let abi::ReturnAbi::Sret { lty, align } = abi::return_abi(m, &f.ret_ty, options) {
+                    call_args.push(format!("ptr sret({lty}) align {align} %__sret"));
+                }
                 if wants_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
                     call_args.push("ptr %dptr".to_owned());
                 } else if let Some(cty) = abi::coerced_param(m, &vt.concrete_ty, options) {
