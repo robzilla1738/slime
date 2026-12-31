@@ -45,6 +45,17 @@ static int replay(size_t n, size_t capacity, uint32_t cancel, uint32_t invalid) 
 }
 
 static int run(void) {
+    uint32_t edge[] = { 10000, 10001, UINT32_MAX };
+    uint32_t a[] = { 0, 1, 2 }, b[] = { 0, 1, 2 };
+    bridge_orders_BatchReport old = blood_quote(edge, 3, a, 3, UINT32_MAX);
+    CHECK(!blood_last_trap_code());
+    BatchReport port = quote_batch((SlimeSlice_U32){ edge, 3 },
+                                   (SlimeMutSlice_U32){ b, 3 }, UINT32_MAX);
+    CHECK(old.status == 3 && port.status == 3);
+    CHECK(old.written == 1 && port.written == 1);
+    CHECK(old.released == 2 && port.released == 2);
+    CHECK(a[0] == 1250000 && b[0] == a[0]);
+    CHECK(a[1] == 1 && b[1] == 1 && a[2] == 2 && b[2] == 2);
     for (unsigned n = 0; n <= 65; ++n) {
         CHECK(!replay(n, n, UINT32_MAX, UINT32_MAX));
         if (n) CHECK(!replay(n, n - 1, UINT32_MAX, UINT32_MAX));
@@ -61,5 +72,6 @@ int main(void) {
     if (blood_thread_enter()) return 2;
     int result = run();
     blood_thread_leave();
+    if (!result) puts("all batch sizes 0..65 and stop positions matched");
     return result;
 }
