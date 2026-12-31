@@ -255,6 +255,29 @@ fn pd_bug(slots: [u32], pos: usize) -> usize
         }
         other => panic!("expected PostconditionViolated Counterexample, got {other:?}"),
     }
+
+    // Guarded `probe_dist0` inside `implies(...)` must scope `assert __pd_found` inside the
+    // `if` guard rather than hoisting it unconditionally.
+    let guarded_pd_src = "\
+fn guarded_pd_bug(slots: [u32], pos: usize) -> usize
+    requires slots.len() >= 2usize && pos < slots.len()
+    ensures |out| implies(exists(k, 0usize, slots.len(), slots[k] == 0u32), out == probe_dist0(slots, pos, 0u32) + 1usize)
+{
+    0usize
+}
+";
+    let gpd_rep =
+        verify_function_source(guarded_pd_src, "guarded_pd_bug", None, None, &LadderConfig::default())
+            .expect("lowers");
+    match gpd_rep.verdict {
+        Verdict::Counterexample { emitted_test, kind, .. } => {
+            assert_eq!(kind, FailureKind::PostconditionViolated);
+            let if_pos = emitted_test.find("if (__exists_").expect("guarded if for implies rhs");
+            let found_pos = emitted_test.find("assert __pd_found").expect("pd assert inside guard");
+            assert!(found_pos > if_pos, "assert __pd_found escaped implies guard:\n{emitted_test}");
+        }
+        other => panic!("expected PostconditionViolated Counterexample, got {other:?}"),
+    }
 }
 
 #[test]

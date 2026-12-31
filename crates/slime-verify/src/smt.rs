@@ -333,13 +333,25 @@ fn verify_with_branch_splits(
     type QfiScopeGroup = (usize, usize, usize, String, Vec<(String, Vc)>);
 
     // Run independent leaf queries concurrently (capped at 4 workers) and fail closed on any non-unsat.
+    let max_workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(4);
     let mut seen_scripts: BTreeSet<String> = BTreeSet::new();
     let mut job_scripts: Vec<ScopeJob> = Vec::new();
-    if let Some(ps) = {
-        let l0 = &leaves[0];
-        (!l0.pre_traps.is_empty()).then(|| l0.render_check(&l0.pre_traps, true, false))
-    } {
-        job_scripts.push((ps, None));
+    let l0 = &leaves[0];
+    if !l0.pre_traps.is_empty() {
+        let mut seen_pt = BTreeSet::new();
+        let uniq_pt: Vec<Vc> = l0
+            .pre_traps
+            .iter()
+            .filter(|v| !is_tautological_vc(&v.formula) && seen_pt.insert(v.formula.clone()))
+            .cloned()
+            .collect();
+        let chunk_sz = uniq_pt.len().div_ceil(max_workers).max(1);
+        for chunk in uniq_pt.chunks(chunk_sz) {
+            job_scripts.push((l0.render_check(chunk, true, false), None));
+        }
     }
     // Schedule pure-QF jobs:
     // - `qf_groups`: batched `QF_AUFBV` per `(leaf, dl, al)` for quantifier-free VCs (150ms budget).
@@ -347,10 +359,14 @@ fn verify_with_branch_splits(
     //   each `(leaf, dl, al)` prefix (40ms/case; misses retry standalone with E-matching at 350ms).
     let mut qf_groups: BTreeMap<(usize, usize, usize), Vec<Vc>> = BTreeMap::new();
     let mut qfi_by_scope: BTreeMap<(usize, usize, usize), Vec<Vc>> = BTreeMap::new();
+    let mut seen_qfi_formulas: BTreeSet<(usize, usize, usize, String)> = BTreeSet::new();
     let mut qf_group_jobs: Vec<QfBatchJob> = Vec::new();
     for (li, leaf) in leaves.iter().enumerate() {
         let mut by_scope: BTreeMap<(usize, usize, u8), Vec<Vc>> = BTreeMap::new();
         for vc in &leaf.vcs {
+            if is_tautological_vc(&vc.formula) {
+                continue;
+            }
             let dl = vc.decl_len.min(leaf.decls.len());
             let al = vc.axiom_len.min(leaf.axioms.len());
             if !needs_logic_all(&vc.formula) {
@@ -358,7 +374,9 @@ fn verify_with_branch_splits(
                 continue;
             }
             if leaf.can_qf_inst(vc, dl) {
-                qfi_by_scope.entry((li, dl, al)).or_default().push(vc.clone());
+                if seen_qfi_formulas.insert((li, dl, al, vc.formula.clone())) {
+                    qfi_by_scope.entry((li, dl, al)).or_default().push(vc.clone());
+                }
                 continue;
             }
             let bucket = if vc.formula.contains("probe_dist0") {
@@ -390,10 +408,6 @@ fn verify_with_branch_splits(
             }
         }
     }
-    let max_workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(4);
     let leaf_caches: Vec<ParsedLeafCache> = leaves.iter().map(ParsedLeafCache::new).collect();
     type ScopeEntry = ((usize, usize, usize), Vec<Vc>);
     let scope_entries: Vec<ScopeEntry> = qfi_by_scope.into_iter().collect();
@@ -489,7 +503,6 @@ fn verify_with_branch_splits(
     // 3.5s instead of falling back to slow `ALL` E-matching!) and the remaining `ALL` jobs, so zero
     // threads stall at tier barriers.
     let qfi_fallback: std::sync::Mutex<Vec<ScopeJob>> = std::sync::Mutex::new(Vec::new());
-    let qfi_retry_t0: std::sync::Mutex<Vec<QfBatchJob>> = std::sync::Mutex::new(Vec::new());
     let qfi_retry_t1: std::sync::Mutex<Vec<QfBatchJob>> = std::sync::Mutex::new(Vec::new());
     if !qf_group_jobs.is_empty() || !qfi_scopes.is_empty() {
         enum P1Item<'a> {
@@ -525,7 +538,6 @@ fn verify_with_branch_splits(
             leaves_ref,
             caches_ref,
             qfi_fallback_ref,
-            qfi_retry_t0_ref,
             qfi_retry_t1_ref,
         ) = (
             &timed_out,
@@ -534,7 +546,6 @@ fn verify_with_branch_splits(
             &leaves,
             &leaf_caches,
             &qfi_fallback,
-            &qfi_retry_t0,
             &qfi_retry_t1,
         );
         thread::scope(|s| {
@@ -557,8 +568,10 @@ fn verify_with_branch_splits(
                             P1Item::Qfg((sc, li, dl, al, vcs)) => {
                                 let idx = metas.len();
                                 let q = match qf_aufbv_to_auflia(sc) {
-                                    Some((lia, false)) => lia,
-                                    _ => sc.clone(),
+                                    // Sound: `Meta::Qfg` only skips `ResetVerdict::Unsat` and falls
+                                    // back to exact `QF_AUFBV` on any other result.
+                                    Some((lia, _)) => lia,
+                                    None => sc.clone(),
                                 };
                                 combined.push_str("(set-option :timeout 450)\n");
                                 combined.push_str(&q);
@@ -632,15 +645,8 @@ fn verify_with_branch_splits(
                                 }
                             }
                             Meta::Qfi(li, dl, al, vc) => {
-                                if v == ResetVerdict::Other {
-                                    if let Some(s) = leaves_ref[li].render_check_qf_inst(vc, dl, al, 0) {
-                                        if let Ok(mut rt) = qfi_retry_t0_ref.lock() {
-                                            rt.push((s, li, dl, al, vec![vc.clone()]));
-                                        }
-                                        continue;
-                                    }
-                                }
-                                if let Some(s) = leaves_ref[li].render_check_qf_inst(vc, dl, al, 1) {
+                                let _ = v;
+                                if let Some(s) = leaves_ref[li].render_check_qf_inst(vc, dl, al, 2) {
                                     if let Ok(mut rt) = qfi_retry_t1_ref.lock() {
                                         rt.push((s, li, dl, al, vec![vc.clone()]));
                                     }
@@ -667,6 +673,7 @@ fn verify_with_branch_splits(
             tier: u8,
             cap_ms: u64,
         },
+        QfBatch(Vec<QfBatchJob>),
         All {
             script: String,
             meta: Option<ScopeMeta>,
@@ -680,13 +687,31 @@ fn verify_with_branch_splits(
     let mut initial_items = std::collections::VecDeque::new();
     let mut t1_init = qfi_retry_t1.into_inner().unwrap_or_default();
     t1_init.sort_by_key(|j| std::cmp::Reverse(j.0.len()));
-    let mut t0_init = qfi_retry_t0.into_inner().unwrap_or_default();
-    t0_init.sort_by_key(|j| std::cmp::Reverse(j.0.len()));
-    for (script, li, dl, al, vcs) in t1_init {
-        initial_items.push_back(WorkItem::Qf { script, li, dl, al, vcs, tier: 1, cap_ms: 700 });
-    }
-    for (script, li, dl, al, vcs) in t0_init {
-        initial_items.push_back(WorkItem::Qf { script, li, dl, al, vcs, tier: 0, cap_ms: 180 });
+    if t1_init.len() >= 4 {
+        // LPT bin-pack across `2 * max_workers` batches so heavy `tier=2` scripts spread evenly
+        // across workers without stalling behind a barrier or piling into one chunk.
+        let bw = t1_init.len().min(max_workers * 2).max(1);
+        let mut buckets: Vec<Vec<QfBatchJob>> = (0..bw).map(|_| Vec::new()).collect();
+        let mut loads: Vec<usize> = vec![0; bw];
+        for job in t1_init {
+            let b = loads
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, &l)| l)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            loads[b] += job.0.len();
+            buckets[b].push(job);
+        }
+        for bucket in buckets {
+            if !bucket.is_empty() {
+                initial_items.push_back(WorkItem::QfBatch(bucket));
+            }
+        }
+    } else {
+        for (script, li, dl, al, vcs) in t1_init {
+            initial_items.push_back(WorkItem::Qf { script, li, dl, al, vcs, tier: 2, cap_ms: 1_500 });
+        }
     }
     if let Ok(mut fb) = qfi_fallback.lock() {
         for (s, m) in fb.drain(..) {
@@ -696,7 +721,11 @@ fn verify_with_branch_splits(
         }
     }
     for (script, meta) in job_scripts {
-        initial_items.push_back(WorkItem::All { script, meta });
+        if meta.is_none() {
+            initial_items.push_front(WorkItem::All { script, meta });
+        } else {
+            initial_items.push_back(WorkItem::All { script, meta });
+        }
     }
     let total_init = initial_items.len();
     let qstate = std::sync::Mutex::new(QueueState {
@@ -743,6 +772,26 @@ fn verify_with_branch_splits(
                     }
                     let mut spawned: Vec<WorkItem> = Vec::new();
                     match item {
+                        WorkItem::QfBatch(bucket) => {
+                            // Sound: only `ResetVerdict::Unsat` is retired; any other verdict
+                            // falls back to standalone `WorkItem::Qf` (and then `WorkItem::All`).
+                            let mut combined = String::new();
+                            for (idx, job) in bucket.iter().enumerate() {
+                                let q = match qf_aufbv_to_auflia(&job.0) {
+                                    Some((lia, _)) => lia,
+                                    None => job.0.clone(),
+                                };
+                                combined.push_str("(set-option :timeout 700)\n");
+                                combined.push_str(&q);
+                                combined.push_str(&format!("\n(echo \"__SLIME_QEND_{idx}__\")\n(reset)\n"));
+                            }
+                            let verdicts = run_z3_sentinel_script(z3_path, &combined, bucket.len(), b);
+                            for ((script, li, dl, al, vcs), v) in bucket.into_iter().zip(verdicts) {
+                                if v != ResetVerdict::Unsat {
+                                    spawned.push(WorkItem::Qf { script, li, dl, al, vcs, tier: 2, cap_ms: 1_500 });
+                                }
+                            }
+                        }
                         WorkItem::Qf {
                             script,
                             li,
@@ -757,7 +806,7 @@ fn verify_with_branch_splits(
                                 if tier == 0 && vcs.len() == 1 {
                                     if let Some(ns) = leaves[li].render_check_qf_inst(&vcs[0], dl, al, 1) {
                                         spawned.push(WorkItem::Qf {
-                                            script: ns, li, dl, al, vcs, tier: 1, cap_ms: 700,
+                                            script: ns, li, dl, al, vcs, tier: 1, cap_ms: 250,
                                         });
                                     } else {
                                         let full = leaves[li].render_check_prefix(&vcs, false, dl, al);
@@ -778,10 +827,12 @@ fn verify_with_branch_splits(
                                 }
                             }
                             Z3Run::Timeout | Z3Run::Unknown(_) => {
-                                if tier == 0 && vcs.len() == 1 {
-                                    if let Some(ns) = leaves[li].render_check_qf_inst(&vcs[0], dl, al, 1) {
+                                if tier < 2 && vcs.len() == 1 {
+                                    let next_tier = tier + 1;
+                                    let next_cap = if next_tier == 1 { 250 } else { 3_500 };
+                                    if let Some(ns) = leaves[li].render_check_qf_inst(&vcs[0], dl, al, next_tier) {
                                         spawned.push(WorkItem::Qf {
-                                            script: ns, li, dl, al, vcs, tier: 1, cap_ms: 700,
+                                            script: ns, li, dl, al, vcs, tier: next_tier, cap_ms: next_cap,
                                         });
                                     } else {
                                         timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -799,7 +850,8 @@ fn verify_with_branch_splits(
                         },
                         WorkItem::All { script, meta } => {
                             let batch_b = match &meta {
-                                Some((_, _, _, g)) if g.len() > 1 => b.min(1_800),
+                                Some((_, _, _, g)) if g.len() >= 10 => b.min(100),
+                                Some((_, _, _, g)) if g.len() > 1 => b.min(1_200),
                                 Some((_, _, _, g))
                                     if g[0].formula.contains("probe_dist0")
                                         || g[0].formula.contains("(exists ") =>
@@ -812,6 +864,39 @@ fn verify_with_branch_splits(
                                 Z3Run::Unsat => {}
                                 Z3Run::Timeout | Z3Run::Unknown(_) => {
                                     if let Some((li, dl, al, group)) = &meta {
+                                        if group.len() >= 4 {
+                                            // Fan out timed-out multi-VC `ALL` batches onto the
+                                            // work-stealing queue so all workers share the load.
+                                            let leaf = &leaves[*li];
+                                            let has_pd0_ax = leaf.axioms.iter().take(*al).any(|a| a.contains("probe_dist0"));
+                                            for vc in group {
+                                                let s_vc = if has_pd0_ax
+                                                    && !vc.formula.contains("probe_dist0")
+                                                    && !vc.formula.contains("(forall ")
+                                                    && !vc.formula.contains("(exists ")
+                                                {
+                                                    leaf.render_check_pruned(vc, *dl, *al, 3)
+                                                } else {
+                                                    leaf.render_check_prefix(std::slice::from_ref(vc), false, *dl, *al)
+                                                };
+                                                spawned.push(WorkItem::All {
+                                                    script: s_vc,
+                                                    meta: Some((*li, *dl, *al, vec![vc.clone()])),
+                                                });
+                                            }
+                                            if let Ok(mut st) = qstate.lock() {
+                                                st.inflight = st.inflight.saturating_sub(1);
+                                                for next in spawned.into_iter().rev() {
+                                                    if let WorkItem::All { script, .. } = &next {
+                                                        if st.seen.insert(script.clone()) {
+                                                            st.items.push_front(next);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            qcv.notify_all();
+                                            continue;
+                                        }
                                         if prove_scope_group_individually(
                                             z3_path,
                                             &leaves[*li],
@@ -835,7 +920,8 @@ fn verify_with_branch_splits(
                                     if let Some((li, dl, al, group)) = &meta {
                                         if group.len() == 1
                                             && (group[0].formula.contains("probe_dist0")
-                                                || group[0].formula.contains("(exists "))
+                                                || group[0].formula.contains("(exists ")
+                                                || leaves[*li].axioms.iter().take(*al).any(|a| a.contains("probe_dist0")))
                                         {
                                             let full = leaves[*li].render_check_prefix(group, false, *dl, *al);
                                             let b2 = rem_ms();
@@ -864,7 +950,7 @@ fn verify_with_branch_splits(
                                         st.items.push_front(next);
                                     }
                                 }
-                                WorkItem::Qf { .. } => st.items.push_front(next),
+                                WorkItem::Qf { .. } | WorkItem::QfBatch(_) => st.items.push_front(next),
                             }
                         }
                     }
@@ -891,7 +977,7 @@ fn verify_with_branch_splits(
     let vacuous = match vac_script {
         None => false,
         Some(vs) => {
-            let b = rem_ms().min(2_000);
+            let b = rem_ms().min(150);
             if b == 0 {
                 return Some(SmtOutcome::Timeout {
                     limit_ms,
@@ -902,10 +988,14 @@ fn verify_with_branch_splits(
                 Z3Run::Unsat => true,
                 Z3Run::Sat(_) => false,
                 Z3Run::Timeout => {
-                    return Some(SmtOutcome::Timeout {
-                        limit_ms,
-                        query: vs,
-                    });
+                    if rem_ms() > 0 && leaves[0].try_prove_preconds_sat(z3_path, &rem_ms) {
+                        false
+                    } else {
+                        return Some(SmtOutcome::Timeout {
+                            limit_ms,
+                            query: vs,
+                        });
+                    }
                 }
                 Z3Run::Unknown(reason) => {
                     if rem_ms() > 0 && leaves[0].try_prove_preconds_sat(z3_path, &rem_ms) {
@@ -940,6 +1030,20 @@ fn prove_scope_group_individually(
         // Single-VC groups already timed out unpruned; try sound QF universal instantiation
         // and conclusion-guided weakening (mode 1 first for `probe_dist0` VCs, which only need
         // `exists` witnesses and `pow2_ok`, not unrelated `forall` invariants).
+        let has_pd0_ax = leaf.axioms.iter().take(al).any(|a| a.contains("probe_dist0"));
+        if has_pd0_ax
+            && !vc.formula.contains("probe_dist0")
+            && !vc.formula.contains("(forall ")
+            && !vc.formula.contains("(exists ")
+        {
+            let b_pd = rem_ms();
+            if b_pd > 0 {
+                let pd_q = leaf.render_check_pruned(vc, dl, al, 3);
+                if matches!(run_z3(z3_path, &pd_q, b_pd.min(600)), Z3Run::Unsat) {
+                    continue;
+                }
+            }
+        }
         if group.len() == 1 {
             if let Some(qfi) = leaf.render_check_qf_inst(vc, dl, al, 2) {
                 let b_now = rem_ms();
@@ -1584,7 +1688,7 @@ impl<'a> EncodedQuery<'a> {
                 || s.contains("_f2_")
                 || s.contains("_d1_")
                 || s.contains("_d2_");
-            (concl_uses_f0 && has_f12 && !has_f0) || (concl_uses_f12 && has_f0 && !has_f12)
+            (concl_uses_f0 && has_f12 && !has_f0) || (concl_uses_f12 && has_f0)
         };
         let mut extra_decls: Vec<String> = Vec::new();
         let mut extra_asserts: Vec<String> = Vec::new();
@@ -1868,7 +1972,7 @@ impl<'a> EncodedQuery<'a> {
                 || s.contains("_f2_")
                 || s.contains("_d1_")
                 || s.contains("_d2_");
-            (concl_uses_f0 && has_f12 && !has_f0) || (concl_uses_f12 && has_f0 && !has_f12)
+            (concl_uses_f0 && has_f12 && !has_f0) || (concl_uses_f12 && has_f0)
         };
         let ptr_bits = self.ptr_bits.bits();
         let ptr_sort = format!("(_ BitVec {ptr_bits})");
@@ -2223,7 +2327,10 @@ impl<'a> EncodedQuery<'a> {
         //   (determined strictly from the VC conclusion) and quadratic nested `forall`s.
         // - mode 1: also drop non-`exists` `forall` preconditions and `inv_*` `forall` conjuncts
         //   when proving a `probe_dist0` VC (or drop all `probe_dist0` axioms otherwise).
-        let uses_pd0 = vc.formula.contains("probe_dist0");
+        // - mode 3: force-keep `probe_dist0` axioms while applying mode-1 `forall` weakening
+        //   (proves quantifier-free corollaries of `probe_dist0` invariants like `hole != scan`).
+        let uses_pd0 = vc.formula.contains("probe_dist0") || mode == 3;
+        let eff_mode = if mode == 3 { 1 } else { mode };
         let vc_has_nested_fa = vc.formula.matches("(forall ").count() >= 2;
         let concl = vc_conclusion(&vc.formula);
         let concl_uses_f0 = concl.contains("_f0_") || concl.contains("_d0_");
@@ -2241,7 +2348,7 @@ impl<'a> EncodedQuery<'a> {
                 || s.contains("_f2_")
                 || s.contains("_d1_")
                 || s.contains("_d2_");
-            (concl_uses_f0 && has_f12 && !has_f0) || (concl_uses_f12 && has_f0 && !has_f12)
+            (concl_uses_f0 && has_f12 && !has_f0) || (concl_uses_f12 && has_f0)
         };
         let mut out = String::new();
         out.push_str("(set-logic ALL)\n");
@@ -2256,7 +2363,7 @@ impl<'a> EncodedQuery<'a> {
             if !uses_pd0 && a.contains("probe_dist0") && a.starts_with("(forall ((a (Array") {
                 continue;
             }
-            if let Some(weaker) = weaken_chained_hyp_mode(a, uses_pd0, mode, mode == 0 && !vc_has_nested_fa, &is_disjoint_quant) {
+            if let Some(weaker) = weaken_chained_hyp_mode(a, uses_pd0, eff_mode, eff_mode == 0 && !vc_has_nested_fa, &is_disjoint_quant) {
                 out.push_str("(assert ");
                 out.push_str(&weaker);
                 out.push_str(")\n");
@@ -2273,13 +2380,13 @@ impl<'a> EncodedQuery<'a> {
             if is_disjoint_quant(p) && (p.contains("(forall ") || p.contains("(exists ")) {
                 continue;
             }
-            if mode == 0 && !vc_has_nested_fa && p.matches("(forall ").count() >= 2 {
+            if eff_mode == 0 && !vc_has_nested_fa && p.matches("(forall ").count() >= 2 {
                 continue;
             }
-            if mode == 1 && uses_pd0 && p.contains("(forall ") {
+            if eff_mode == 1 && uses_pd0 && p.contains("(forall ") {
                 continue;
             }
-            if mode == 2
+            if eff_mode == 2
                 && ((p.contains("(exists ")
                     && !p.contains("(forall ")
                     && vc.formula.contains("(forall "))
@@ -2360,19 +2467,33 @@ impl<'a> EncodedQuery<'a> {
     fn render_check(&self, vcs: &[Vc], is_pre: bool, include_axioms: bool) -> String {
         let mut out = String::new();
         out.push_str("(set-option :produce-models true)\n");
+        let (max_dl, max_al) = if is_pre && !vcs.is_empty() {
+            (
+                vcs.iter()
+                    .map(|v| v.decl_len.min(self.decls.len()))
+                    .max()
+                    .unwrap_or(self.decls.len()),
+                vcs.iter()
+                    .map(|v| v.axiom_len.min(self.axioms.len()))
+                    .max()
+                    .unwrap_or(self.axioms.len()),
+            )
+        } else {
+            (self.decls.len(), self.axioms.len())
+        };
         let uses_quant = vcs.iter().any(|v| needs_logic_all(&v.formula))
-            || self.axioms.iter().any(|a| needs_logic_all(a))
+            || self.axioms.iter().take(max_al).any(|a| needs_logic_all(a))
             || (!is_pre && self.preconds.iter().any(|p| needs_logic_all(p)));
         out.push_str(if uses_quant {
             "(set-logic ALL)\n"
         } else {
             "(set-logic QF_AUFBV)\n"
         });
-        for d in &self.decls {
+        for d in self.decls.iter().take(max_dl) {
             out.push_str(d);
             out.push('\n');
         }
-        for a in &self.axioms {
+        for a in self.axioms.iter().take(max_al) {
             out.push_str("(assert ");
             out.push_str(a);
             out.push_str(")\n");
@@ -2527,23 +2648,40 @@ impl<'a> EncodedQuery<'a> {
             base.push_str(")\n");
         }
         let pin_sizes: &[u64] = if len_consts.is_empty() { &[0] } else { &[2, 4] };
-        for &sz in pin_sizes {
-            let b = rem_ms().min(600);
-            if b == 0 {
-                return false;
-            }
-            let mut script = base.clone();
-            if sz > 0 {
-                for name in &len_consts {
-                    script.push_str(&format!("(assert (= {name} (_ bv{sz} 64)))\n"));
-                }
-            }
-            script.push_str("(check-sat)\n");
-            if matches!(run_z3(z3_path, &script, b), Z3Run::Sat(_)) {
-                return true;
-            }
+        let b = rem_ms().min(600);
+        if b == 0 {
+            return false;
         }
-        false
+        let found = std::sync::atomic::AtomicBool::new(false);
+        thread::scope(|s| {
+            let handles: Vec<_> = pin_sizes
+                .iter()
+                .map(|&sz| {
+                    let base_ref = &base;
+                    let len_ref = &len_consts;
+                    let found_ref = &found;
+                    s.spawn(move || {
+                        if found_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        let mut script = base_ref.clone();
+                        if sz > 0 {
+                            for name in len_ref {
+                                script.push_str(&format!("(assert (= {name} (_ bv{sz} 64)))\n"));
+                            }
+                        }
+                        script.push_str("(check-sat)\n");
+                        if matches!(run_z3(z3_path, &script, b), Z3Run::Sat(_)) {
+                            found_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        found.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -3809,6 +3947,31 @@ impl<'a> Encoder<'a> {
             VExprKind::Old(inner) => self.enc_expr(inner, old_env, old_env, active, traps),
             VExprKind::Binary { op, lhs, rhs } => {
                 let lv = self.enc_expr(lhs, env, old_env, active, traps)?;
+                let push_guarded_trap = |traps: &mut Vec<(FailureKind, String, String)>, k: FailureKind, d: String, guard: &str, cond: &str| {
+                    let guarded = implies(guard, cond);
+                    let mut body = cond;
+                    while let Some(rest) = body.strip_prefix("(=> ").and_then(|r| r.strip_suffix(')')) {
+                        let bytes = rest.as_bytes();
+                        let (mut depth, mut end) = (0usize, 0usize);
+                        while end < bytes.len() {
+                            match bytes[end] {
+                                b'(' => depth += 1,
+                                b')' => depth = depth.saturating_sub(1),
+                                b' ' if depth == 0 => break,
+                                _ => {}
+                            }
+                            end += 1;
+                        }
+                        if end >= bytes.len() {
+                            break;
+                        }
+                        body = rest[end + 1..].trim_start();
+                    }
+                    if traps.iter().any(|(tk, _, tc)| *tk == k && (tc == &guarded || tc == body)) {
+                        return;
+                    }
+                    traps.push((k, d, guarded));
+                };
                 if *op == VBinOp::And {
                     let lb = lv.as_scalar()?;
                     let mut rtraps = Vec::new();
@@ -3816,18 +3979,19 @@ impl<'a> Encoder<'a> {
                         .enc_expr(rhs, env, old_env, &and_bool(active, &lb), &mut rtraps)?
                         .as_scalar()?;
                     for (k, d, c) in rtraps {
-                        traps.push((k, d, implies(&lb, &c)));
+                        push_guarded_trap(traps, k, d, &lb, &c);
                     }
                     return Ok(SymVal::Scalar(and_bool(&lb, &rb)));
                 }
                 if *op == VBinOp::Or {
                     let lb = lv.as_scalar()?;
+                    let not_lb = format!("(not {lb})");
                     let mut rtraps = Vec::new();
                     let rb = self
-                        .enc_expr(rhs, env, old_env, &and_bool(active, &format!("(not {lb})")), &mut rtraps)?
+                        .enc_expr(rhs, env, old_env, &and_bool(active, &not_lb), &mut rtraps)?
                         .as_scalar()?;
                     for (k, d, c) in rtraps {
-                        traps.push((k, d, implies(&format!("(not {lb})"), &c)));
+                        push_guarded_trap(traps, k, d, &not_lb, &c);
                     }
                     return Ok(SymVal::Scalar(or_bool(&lb, &rb)));
                 }
@@ -3838,7 +4002,7 @@ impl<'a> Encoder<'a> {
                         .enc_expr(rhs, env, old_env, &and_bool(active, &lb), &mut rtraps)?
                         .as_scalar()?;
                     for (k, d, c) in rtraps {
-                        traps.push((k, d, implies(&lb, &c)));
+                        push_guarded_trap(traps, k, d, &lb, &c);
                     }
                     return Ok(SymVal::Scalar(implies(&lb, &rb)));
                 }
@@ -4184,7 +4348,11 @@ impl<'a> Encoder<'a> {
                 let mut qtraps = Vec::new();
                 let body_s = self.enc_expr(body, &qenv, old_env, active, &mut qtraps)?.as_scalar()?;
                 let guard = format!("(and (bvule {lo_s} {qsym}) (bvult {qsym} {hi_s}))");
+                let mut seen_qtraps = BTreeSet::new();
                 for (k, d, c) in qtraps {
+                    if !seen_qtraps.insert((k.as_str(), c.clone())) {
+                        continue;
+                    }
                     traps.push((
                         k,
                         d,
@@ -4205,7 +4373,11 @@ impl<'a> Encoder<'a> {
                 let mut qtraps = Vec::new();
                 let body_s = self.enc_expr(body, &qenv, old_env, active, &mut qtraps)?.as_scalar()?;
                 let guard = format!("(and (bvule {lo_s} {qsym}) (bvult {qsym} {hi_s}))");
+                let mut seen_qtraps = BTreeSet::new();
                 for (k, d, c) in qtraps {
+                    if !seen_qtraps.insert((k.as_str(), c.clone())) {
+                        continue;
+                    }
                     traps.push((
                         k,
                         d,
@@ -4841,6 +5013,156 @@ fn peel_forall_guards_raw(
     (vars, guards, node)
 }
 
+/// Zero-allocation check for syntactically tautological SMT-LIB VCs (`true`, `(bvule (_ bv0 w) e)`,
+/// or `H => C` where `C` equals an outer guard conjunct under no binder shadowing/capture).
+fn is_tautological_vc(formula: &str) -> bool {
+    fn next_sexp(s: &str) -> Option<(&str, &str)> {
+        let s = s.trim_start();
+        let bytes = s.as_bytes();
+        let first = *bytes.first()?;
+        if first == b'(' {
+            let mut depth = 0usize;
+            for (i, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((&s[..=i], &s[i + 1..]));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        } else {
+            let end = bytes
+                .iter()
+                .position(|b| b.is_ascii_whitespace() || *b == b'(' || *b == b')')
+                .unwrap_or(bytes.len());
+            Some((&s[..end], &s[end..]))
+        }
+    }
+    fn unwrap_list(s: &str) -> Option<&str> {
+        let s = s.trim();
+        let inner = s.strip_prefix('(')?.strip_suffix(')')?;
+        Some(inner)
+    }
+    fn push_conj<'a>(s: &'a str, out: &mut BTreeSet<&'a str>) {
+        if let Some(inner) = unwrap_list(s) {
+            if let Some(("and", mut rest)) = next_sexp(inner) {
+                let mut parts = Vec::new();
+                while let Some((item, r)) = next_sexp(rest) {
+                    parts.push(item);
+                    rest = r;
+                }
+                if !parts.is_empty() && rest.trim().is_empty() {
+                    for p in parts {
+                        push_conj(p, out);
+                    }
+                    return;
+                }
+            }
+        }
+        out.insert(s.trim());
+    }
+    fn is_bvule_zero(s: &str) -> bool {
+        let Some(inner) = unwrap_list(s) else {
+            return false;
+        };
+        let Some(("bvule", r1)) = next_sexp(inner) else {
+            return false;
+        };
+        let Some((lhs, r2)) = next_sexp(r1) else {
+            return false;
+        };
+        let Some((_, r3)) = next_sexp(r2) else {
+            return false;
+        };
+        if !r3.trim().is_empty() {
+            return false;
+        }
+        let Some(li) = unwrap_list(lhs) else {
+            return false;
+        };
+        let Some(("_", lr1)) = next_sexp(li) else {
+            return false;
+        };
+        let Some(("bv0", lr2)) = next_sexp(lr1) else {
+            return false;
+        };
+        let Some((w, lr3)) = next_sexp(lr2) else {
+            return false;
+        };
+        lr3.trim().is_empty() && !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit())
+    }
+    let Some((mut cur, root_rest)) = next_sexp(formula) else {
+        return false;
+    };
+    if !root_rest.trim().is_empty() {
+        return false;
+    }
+    let mut hyps: BTreeSet<&str> = BTreeSet::new();
+    let mut hyp_idents: BTreeSet<&str> = BTreeSet::new();
+    let mut binders: BTreeSet<&str> = BTreeSet::new();
+    while let Some(inner) = unwrap_list(cur) {
+        let Some((head, r1)) = next_sexp(inner) else {
+            break;
+        };
+        match head {
+            "=>" => {
+                let Some((hyp, r2)) = next_sexp(r1) else {
+                    break;
+                };
+                let Some((body, r3)) = next_sexp(r2) else {
+                    break;
+                };
+                if !r3.trim().is_empty() {
+                    break;
+                }
+                for_each_smt_ident(hyp, |id| {
+                    hyp_idents.insert(id);
+                });
+                push_conj(hyp, &mut hyps);
+                cur = body.trim();
+            }
+            "forall" => {
+                let Some((bs, r2)) = next_sexp(r1) else {
+                    break;
+                };
+                let Some((body, r3)) = next_sexp(r2) else {
+                    break;
+                };
+                if !r3.trim().is_empty() {
+                    break;
+                }
+                let Some(mut brest) = unwrap_list(bs) else {
+                    return false;
+                };
+                while let Some((pair, next_b)) = next_sexp(brest) {
+                    let Some(pi) = unwrap_list(pair) else {
+                        return false;
+                    };
+                    let Some((name, _)) = next_sexp(pi) else {
+                        return false;
+                    };
+                    // Bail out if an inner binder shadows a prior binder or free guard variable.
+                    if hyp_idents.contains(name) || !binders.insert(name) {
+                        return false;
+                    }
+                    brest = next_b;
+                }
+                if !brest.trim().is_empty() {
+                    return false;
+                }
+                cur = body.trim();
+            }
+            _ => break,
+        }
+    }
+    cur == "true" || is_bvule_zero(cur) || hyps.contains(cur)
+}
+
 fn peel_forall_guards(
     node: &Sexp,
     max_depth: usize,
@@ -5264,6 +5586,10 @@ enum AufliaSort {
 struct AufliaCtx {
     sorts: BTreeMap<String, AufliaSort>,
     select_bounds: BTreeMap<String, u32>,
+    pow2_caps: BTreeSet<(String, u32)>,
+    bvand_widths: BTreeSet<u32>,
+    bvand_bounds: BTreeMap<String, (String, String, Option<String>)>,
+    approx: bool,
 }
 
 fn parse_bv_sort_width(s: &Sexp) -> Option<u32> {
@@ -5322,6 +5648,51 @@ impl AufliaCtx {
         Self {
             sorts: BTreeMap::new(),
             select_bounds: BTreeMap::new(),
+            pow2_caps: BTreeSet::new(),
+            bvand_widths: BTreeSet::new(),
+            bvand_bounds: BTreeMap::new(),
+            approx: false,
+        }
+    }
+
+    /// Record top-level positive `(= (bvand cap (bvsub cap (_ bv1 w))) (_ bv0 w))` facts
+    /// (symmetric on `=` / `bvand` operands).
+    fn record_pow2_fact(&mut self, e: &Sexp) {
+        let Sexp::List(eq) = e else {
+            return;
+        };
+        if eq.len() != 3 || !matches!(&eq[0], Sexp::Atom(op) if op == "=") {
+            return;
+        }
+        let check = |lhs: &Sexp, rhs: &Sexp| -> Option<(String, u32)> {
+            let (0, zw) = parse_bv_lit(rhs)? else {
+                return None;
+            };
+            let Sexp::List(ap) = lhs else {
+                return None;
+            };
+            if ap.len() != 3 || !matches!(&ap[0], Sexp::Atom(op) if op == "bvand") {
+                return None;
+            }
+            for (c_node, m_node) in [(&ap[1], &ap[2]), (&ap[2], &ap[1])] {
+                let Sexp::Atom(cap) = c_node else {
+                    continue;
+                };
+                let Sexp::List(sp) = m_node else {
+                    continue;
+                };
+                if sp.len() == 3
+                    && matches!(&sp[0], Sexp::Atom(op) if op == "bvsub")
+                    && matches!(&sp[1], Sexp::Atom(s) if s == cap)
+                    && matches!(parse_bv_lit(&sp[2]), Some((1, w)) if w == zw)
+                {
+                    return Some((cap.clone(), zw));
+                }
+            }
+            None
+        };
+        if let Some(pair) = check(&eq[1], &eq[2]).or_else(|| check(&eq[2], &eq[1])) {
+            self.pow2_caps.insert(pair);
         }
     }
 
@@ -5486,11 +5857,67 @@ impl AufliaCtx {
                         }
                         Some((format!("(store {arr} {idx} {val})"), AufliaSort::Array(rw)))
                     }
+                    "bvand" if parts.len() == 3 => {
+                        let (a, AufliaSort::Bv(wa)) = self.conv_expr(&parts[1])? else {
+                            return None;
+                        };
+                        let (b, AufliaSort::Bv(wb)) = self.conv_expr(&parts[2])? else {
+                            return None;
+                        };
+                        if wa != wb {
+                            return None;
+                        }
+                        // Sound over-approximation: congruence plus `0 <= bvand(a, b) <= min(a, b)`.
+                        // Marks `approx = true` so callers only trust `unsat` and fall back to exact
+                        // `QF_AUFBV` on `sat`/`unknown`.
+                        let uf = format!("(__bvand_uf_{wa} {a} {b})");
+                        let pow2_cap = match &parts[2] {
+                            Sexp::List(sp)
+                                if sp.len() == 3
+                                    && matches!(&sp[0], Sexp::Atom(op) if op == "bvsub")
+                                    && matches!(parse_bv_lit(&sp[2]), Some((1, w)) if w == wa) =>
+                            {
+                                match &sp[1] {
+                                    Sexp::Atom(cap) if self.pow2_caps.contains(&(cap.clone(), wa)) => {
+                                        Some(cap.clone())
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        self.bvand_widths.insert(wa);
+                        self.bvand_bounds
+                            .entry(uf.clone())
+                            .or_insert((a, b, pow2_cap));
+                        self.approx = true;
+                        Some((uf, AufliaSort::Bv(wa)))
+                    }
                     _ => None,
                 }
             }
         }
     }
+}
+
+fn fmt_bvand_bound(uf: &str, a: &str, b: &str, pow2_cap: Option<&str>) -> String {
+    let Some(w) = uf
+        .strip_prefix("(__bvand_uf_")
+        .and_then(|r| r.split_once(' '))
+        .map(|(w, _)| w)
+    else {
+        return String::new();
+    };
+    let body = if let Some(cap) = pow2_cap {
+        format!(
+            "(and (<= 0 __slime_auflia_u) (<= __slime_auflia_u __slime_auflia_a) (<= __slime_auflia_u __slime_auflia_b) (=> (and (> {cap} 0) (< __slime_auflia_a (+ {cap} {cap}))) (= __slime_auflia_u (ite (< __slime_auflia_a {cap}) __slime_auflia_a (- __slime_auflia_a {cap})))))"
+        )
+    } else {
+        "(and (<= 0 __slime_auflia_u) (<= __slime_auflia_u __slime_auflia_a) (<= __slime_auflia_u __slime_auflia_b))".to_owned()
+    };
+    format!(
+        "(assert (let ((__slime_auflia_a {a}) (__slime_auflia_b {b})) (let ((__slime_auflia_u (__bvand_uf_{w} __slime_auflia_a __slime_auflia_b))) {body})))\n"
+    )
 }
 
 /// Exact integer translation of `QF_AUFBV` arithmetic and array queries into `QF_AUFLIA`
@@ -5541,6 +5968,17 @@ fn qf_aufbv_to_auflia(script: &str) -> Option<(String, bool)> {
         return None;
     }
     let last_idx = asserts.len() - 1;
+    for &a in &asserts[..last_idx] {
+        let conj_parts: Vec<&Sexp> = match a {
+            Sexp::List(p) if matches!(p.first(), Some(Sexp::Atom(op)) if op == "and") => {
+                p[1..].iter().collect()
+            }
+            _ => vec![a],
+        };
+        for c in conj_parts {
+            ctx.record_pow2_fact(c);
+        }
+    }
     let mut body = String::new();
     for (idx, &a) in asserts.iter().enumerate() {
         if idx == last_idx {
@@ -5563,6 +6001,9 @@ fn qf_aufbv_to_auflia(script: &str) -> Option<(String, bool)> {
             }
         }
     }
+    for w in &ctx.bvand_widths {
+        out.push_str(&format!("(declare-fun __bvand_uf_{w} (Int Int) Int)\n"));
+    }
     for b in scalar_bounds {
         out.push_str(&b);
     }
@@ -5572,9 +6013,12 @@ fn qf_aufbv_to_auflia(script: &str) -> Option<(String, bool)> {
             1u128 << w
         ));
     }
+    for (uf, (a, b, pow2_cap)) in ctx.bvand_bounds {
+        out.push_str(&fmt_bvand_bound(&uf, &a, &b, pow2_cap.as_deref()));
+    }
     out.push_str(&body);
     out.push_str("(check-sat)\n");
-    Some((out, dropped))
+    Some((out, dropped || ctx.approx))
 }
 
 fn qf_scope_to_auflia(prefix: &str, deltas: &[&str]) -> Option<(String, Vec<Option<String>>)> {
@@ -5583,7 +6027,23 @@ fn qf_scope_to_auflia(prefix: &str, deltas: &[&str]) -> Option<(String, Vec<Opti
     let mut scalar_bounds = Vec::new();
     let mut body = String::new();
     let mut is_qf_aufbv = false;
-    for f in &parse_sexps(prefix) {
+    let pfx_forms = parse_sexps(prefix);
+    for f in &pfx_forms {
+        if let Sexp::List(parts) = f {
+            if parts.len() == 2 && matches!(&parts[0], Sexp::Atom(h) if h == "assert") {
+                let conj_parts: Vec<&Sexp> = match &parts[1] {
+                    Sexp::List(p) if matches!(p.first(), Some(Sexp::Atom(op)) if op == "and") => {
+                        p[1..].iter().collect()
+                    }
+                    other => vec![other],
+                };
+                for c in conj_parts {
+                    ctx.record_pow2_fact(c);
+                }
+            }
+        }
+    }
+    for f in &pfx_forms {
         let Sexp::List(parts) = f else {
             return None;
         };
@@ -5637,11 +6097,16 @@ fn qf_scope_to_auflia(prefix: &str, deltas: &[&str]) -> Option<(String, Vec<Opti
         ));
     }
     out.push_str(&body);
+    let mut all_bvand_widths = ctx.bvand_widths.clone();
     let mut converted_deltas = Vec::with_capacity(deltas.len());
     for delta in deltas {
         let mut dctx = AufliaCtx {
             sorts: ctx.sorts.clone(),
             select_bounds: BTreeMap::new(),
+            pow2_caps: ctx.pow2_caps.clone(),
+            bvand_widths: BTreeSet::new(),
+            bvand_bounds: BTreeMap::new(),
+            approx: false,
         };
         let mut dout = String::new();
         let mut dbounds = Vec::new();
@@ -5714,10 +6179,25 @@ fn qf_scope_to_auflia(prefix: &str, deltas: &[&str]) -> Option<(String, Vec<Opti
                 ));
             }
         }
+        all_bvand_widths.extend(dctx.bvand_widths);
+        for (uf, (a, b, pow2_cap)) in dctx.bvand_bounds {
+            if !ctx.bvand_bounds.contains_key(&uf) {
+                dout.push_str(&fmt_bvand_bound(&uf, &a, &b, pow2_cap.as_deref()));
+            }
+        }
         dout.push_str(&dbody);
         converted_deltas.push(Some(dout));
     }
-    Some((out, converted_deltas))
+    let mut full_out = String::from("(set-logic QF_AUFLIA)\n");
+    for w in all_bvand_widths {
+        full_out.push_str(&format!("(declare-fun __bvand_uf_{w} (Int Int) Int)\n"));
+    }
+    let rest = out.strip_prefix("(set-logic QF_AUFLIA)\n").unwrap_or(&out);
+    full_out.push_str(rest);
+    for (uf, (a, b, pow2_cap)) in ctx.bvand_bounds {
+        full_out.push_str(&fmt_bvand_bound(&uf, &a, &b, pow2_cap.as_deref()));
+    }
+    Some((full_out, converted_deltas))
 }
 
 fn run_qf_auflia_first(
@@ -6585,7 +7065,9 @@ mod tests {
 (assert (not (= (bvand x (_ bv1 64)) (_ bv0 64))))
 (check-sat)
 ";
-        assert!(qf_aufbv_to_auflia(bvand_goal).is_none());
+        let (lia_goal, goal_approx) = qf_aufbv_to_auflia(bvand_goal).expect("bvand goal abstracts soundly");
+        assert!(goal_approx);
+        assert!(lia_goal.contains("__bvand_uf_64"));
 
         let div_zero = "\
 (set-logic QF_AUFBV)
@@ -6628,6 +7110,17 @@ mod tests {
 ";
             assert!(matches!(
                 run_qf_auflia_first(&z3, bvand_needed, 2_000, false),
+                Z3Run::Unsat
+            ));
+            let bvand_bit_exact = "\
+(set-logic QF_AUFBV)
+(declare-const x (_ BitVec 64))
+(assert (= x (_ bv2 64)))
+(assert (not (= (bvand x (_ bv1 64)) (_ bv0 64))))
+(check-sat)
+";
+            assert!(matches!(
+                run_qf_auflia_first(&z3, bvand_bit_exact, 2_000, false),
                 Z3Run::Unsat
             ));
             let sat_arr = "\
@@ -6702,5 +7195,24 @@ mod tests {
             ..enc_pre_len
         };
         assert!(enc_sat.try_prove_preconds_sat(&z3, &|| 2_000));
+    }
+
+    #[test]
+    fn is_tautological_vc_respects_capture_and_non_tautologies() {
+        assert!(is_tautological_vc(
+            "(=> post (forall ((q (_ BitVec 64))) (=> (and (bvule (_ bv0 64) q) (bvult q n)) (bvult q n))))"
+        ));
+        assert!(is_tautological_vc(
+            "(=> post (forall ((q (_ BitVec 64))) (=> (bvult q n) (bvule (_ bv0 64) q))))"
+        ));
+        assert!(!is_tautological_vc(
+            "(=> (= q (_ bv0 64)) (forall ((q (_ BitVec 64))) (= q (_ bv0 64))))"
+        ));
+        assert!(!is_tautological_vc(
+            "(=> post (forall ((q (_ BitVec 64))) (=> (bvult q n) (forall ((q (_ BitVec 64))) (bvult q n)))))"
+        ));
+        assert!(!is_tautological_vc(
+            "(=> post (forall ((q (_ BitVec 64))) (=> (bvult q n) (bvult q m))))"
+        ));
     }
 }
