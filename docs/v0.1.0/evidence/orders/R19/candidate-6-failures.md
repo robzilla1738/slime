@@ -14,10 +14,12 @@ The listed commits identify proposed corrections on [Candidate 9](https://github
 ## Additional checks outside the workspace test rows
 
 - The [Linux SDK job](https://github.com/robzilla1738/slime/actions/runs/52988203107/job/164063888305) measured a complete SDK of 9,591,872 bytes at `de05bb6e`, below 10,000,000. The separate standard toolchain measured 16,012,198 bytes, exceeding 15 MiB by 283,558. The overall job failed.
+- The Candidate 6 Mac qualification script read an unbound empty array under Bash 3.2. The corrected argument expansion at `930e2486` preserves full-mode arguments.
+- On physical Apple M5 Max hardware, all five Metal tests passed at `1e5fb730`. This does not establish a pass on either virtual Mac.
 - The Intel Dispatch preview hit a Metal device assertion after the ABI checks. `79bd339e` moves the point map to AppKit. The entire showcase job still requires a pass.
 - The Linux timer probe returned too early on an interrupted wait. `5471b9a9` keeps the absolute deadline. The independent test at `3f66ca70` reproduces the old failure. Separate DNS observations at `72533398` prevent the timed-out worker from changing the second measurement.
 - Asymmetric fiber completion retained too many stacks across worker caches. `50513a3f` reuses idle capacity. The ownership test at `290bc762` exercises a falling cache limit.
-- On `7e9a20e1`, the full editor replay reached edit 93,430. Removing the end of a call before a test declaration produced a different diagnostic range in a clean check. The regression at `ecbcc0bf` failed at both the syntax and database layers. The proposed correction at `7c30a462` is **outside Candidate 9** and passed 46 focused checks.
+- On `7e9a20e1`, the full editor replay reached edit 93,430. Removing the end of a call before a test declaration produced a different diagnostic range in a clean check. The regression at `ecbcc0bf` failed at both the syntax and database layers. The first fix at `7c30a462` passed 46 checks. Independent review reproduced CR-only comment and V05 interpolation failures. A second probe found a lost declaration after a CR-only comment. The parser now checks the actual token stream. All 50 focused checks passed at `c78e2f3a`, **outside Candidate 9**.
 
 ## Failed workspace tests
 
@@ -66,7 +68,7 @@ ARM and Intel refer to macOS. The two Intel shards are separate logs. The table 
 | `l07_float_literal_receivers_checked_neg_and_endianness` | `l07_numerics_model.rs:984` | Windows | The Windows numeric drivers used incorrect scalar parameter and return types. | `4c5ac460` |
 | `l07_wrapping_and_saturating_types_exhaustive_8bit_and_wide_across_backends` | `l07_raised_bar.rs:326` | Windows | The Windows numeric drivers used incorrect scalar parameter and return types. | `4c5ac460` |
 | `l11_c_runtime_adversarial_and_freestanding_clean` | `l11_review_rt_adversarial.rs:314` | Linux, Windows | The alignment trap leaked its input on Linux. Windows also required portable process probes. | `8a96e121` `2feb71f5` |
-| `l11_executed_fault_injection_preserves_values_on_llvm_try_reserve` | `l11_alloc_and_zst.rs:566` | Windows | The Windows reserve-failure driver returned failure. Verify the exact process exit and fault path. | Open |
+| `l11_executed_fault_injection_preserves_values_on_llvm_try_reserve` | `l11_alloc_and_zst.rs:566` | Windows | The Windows reserve-failure driver exited without diagnostics. Check the sanitizer DLL on PATH and confirm the exact exit and fault path. | `49ea85cf` |
 | `llvm_slices_preserve_abi_fp_and_drop_contracts_across_opt_levels` | `b03_llvm_slices.rs:71` | ARM | ARM compaction and scatter introduced extra overflow assumptions. | `29a605ce` |
 | `lock_fifo_reentrancy_and_abba_deadlock` | `s02_review_adversarial.rs:903` | ARM, Intel 1, Linux, Windows | The fixture could release a lock before both participants acquired their first lock. | `5d474c08` |
 | `loop_slice_versioning_preserves_trap_codes_and_early_return` | `codegen_opt.rs:1053` | Windows | Five native callers disagreed with the Windows slice ABI. | `2c94e07d` |
@@ -138,7 +140,7 @@ assert len(hits) == 84 and sum(map(len, hits.values())) == 146
 PY
 ```
 
-From a checkout of the verification revision, use the locked toolchain and LLVM 23. The final two commands require the parser correction at `7c30a462` merged with Candidate 9.
+From a checkout of the verification revision, use the locked toolchain and LLVM 23. The final two commands require the parser correction at `c78e2f3a` merged with Candidate 9.
 
 ```sh
 git rev-parse HEAD
@@ -146,7 +148,8 @@ python3 -B docs/v0.1.0/swarm.py verify --against 6788a5b2
 python3 -B runtime/contracts/check_contracts.py
 python3 -B tools/spec_facts.py --check
 node --test --test-reporter=tap tools/tests/*.test.mjs
+cargo test --locked --offline -p slime-gpu --test g06_metal_execution -- --test-threads=1
 cargo clippy --offline --locked --keep-going --workspace --all-targets -- -D warnings
-cargo test --offline --locked --no-fail-fast -p slime-syntax --test c7_recovery_fences -p slime-db --test c7_recovery_tail --test incremental --test db_suite -- --test-threads=1
+cargo test --offline --locked --no-fail-fast -p slime-syntax --test c7_recovery_fences -p slime-db --test c7_recovery_tail --test c7_review_boundary_edits --test incremental --test db_suite -- --test-threads=1
 cargo test --release --offline --locked -p slime-db --test r13_repo_attack -- --nocapture --test-threads=1
 ```
