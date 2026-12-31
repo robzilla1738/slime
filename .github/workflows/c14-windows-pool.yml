@@ -45,5 +45,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Cannot run LLVM machine verifier" }
           Add-Content -Path $env:GITHUB_PATH -Value $bin
           Add-Content -Path $env:GITHUB_PATH -Value $runtime
-      - name: Exercise real pool shutdown and trace lifetime boundaries
-        run: cargo test --locked --no-fail-fast -p slime-lower --test s07_pool_shutdown --test s07_shutdown_phases --test s07_early_pool_exit --test c7_pool_object --test m02_fifty_backend_parity -- --nocapture --test-threads=1
+      - uses: ./.github/actions/workspace-tools
+      - name: Verify stack growth, JIT child tasks, archives and proofs
+        run: cargo test --locked --no-fail-fast -p slime-cranelift --test c03_limits_parity --test c03_review_cranelift_adversarial --test c03_frame_entry -p slime-lower --test s07_deadline_race --test s07_review_chan_stat_adversarial --test s07_select -p slime-cli --test fix_spawn_jit_chan --test l03_review_adversarial --test s02_loopback_and_cli --test s02_review_cli_blind --test s07_task_composition --test t26_compiler_ergonomics --test native_handles -p slime-verify --test c05_verification_suite --test c05_closure_rev_adversarial -- --nocapture --test-threads=1

@@ -381,6 +381,7 @@ pub(crate) fn safe_max_stack_bytes() -> u64 {
         // SAFETY: both pointers address distinct, writable ULONG_PTR values.
         unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
         let sp = ptr::addr_of!(low) as usize;
+        eprintln!("C15 bounds={} remaining={} runtime={GUARD_HEADROOM}", high.saturating_sub(low), sp.saturating_sub(low));
         if sp <= low || sp > high {
             return 0;
         }
@@ -548,7 +549,11 @@ pub(crate) fn call_dispatch_with_child(
         stack_bytes: 0,
         max_stack_bytes: safe_max_stack_bytes(),
     };
-    call_dispatch(ptr::from_mut(&mut ctx), func_id, args, ret_buf)
+    let result = call_dispatch(ptr::from_mut(&mut ctx), func_id, args, ret_buf);
+    if result != 0 {
+        eprintln!("C15 child status={result} charge={} limit={} available={}", ctx.trap_val0, ctx.trap_val1, ctx.max_stack_bytes);
+    }
+    result
 }
 
 /// Invokes the compiled function currently stored at `func_id` in `ctx`'s dispatch table.
