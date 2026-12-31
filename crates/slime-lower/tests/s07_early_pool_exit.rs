@@ -13,8 +13,8 @@ pub fn capacity() -> usize {
 }
 "#,
     )
-    .unwrap();
-    verify_mir(&mut mir).unwrap();
+    .expect("lower channel program");
+    verify_mir(&mut mir).expect("verify channel program");
     for triple in [
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu",
@@ -25,13 +25,15 @@ pub fn capacity() -> usize {
             opt_level: OptLevel::O0,
             ..Default::default()
         };
-        let ir = emit_module(&mir, &options).unwrap().llvm_ir;
+        let ir = emit_module(&mir, &options)
+            .expect("emit channel program")
+            .llvm_ir;
         let registration = "call i32 @atexit(ptr @__slime_destroy_default_pool)";
         let expected = usize::from(triple.ends_with("-msvc"));
         assert_eq!(ir.matches(registration).count(), expected, "{triple}");
         if expected == 1 {
-            let (_, selected) = ir.split_once("won_blk:\n").unwrap();
-            let (winner, _) = selected.split_once("lost_blk:\n").unwrap();
+            let (_, selected) = ir.split_once("won_blk:\n").expect("pool publisher");
+            let (winner, _) = selected.split_once("lost_blk:\n").expect("losing creator");
             assert!(winner.contains(registration));
         }
         assert!(ir.contains("atomicrmw xchg ptr @__slime_tpool, ptr null"));
