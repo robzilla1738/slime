@@ -95,10 +95,10 @@ pub use request_run::{
     SLMCMP01_MAGIC, SLMRUN02_MAGIC, SLMRUN02_VERSION,
 };
 pub use slimerun::{
-    decode_slimerun_bin, encode_slimerun_bin, encode_slimerun_json, slimerun_from_tape,
-    tape_from_slimerun, FsReadRef, GpuMathModeRecord, LogicalHandle, ReplayFidelity, RunEvent,
-    RunEventKind, SlimerunArchive, SlimerunHeader, SnapshotChunk, TaskRing, SLMRUN_GPU_MODE_TAG,
-    SLMRUN_MAGIC, SLMRUN_VERSION, SYNC_BATCH_EVENTS, SYNC_WORD_TAG,
+    check_gpu_math_mode_replay, decode_slimerun_bin, encode_slimerun_bin, encode_slimerun_json,
+    slimerun_from_tape, tape_from_slimerun, FsReadRef, GpuMathModeRecord, LogicalHandle,
+    ReplayFidelity, RunEvent, RunEventKind, SlimerunArchive, SlimerunHeader, SnapshotChunk,
+    TaskRing, SLMRUN_GPU_MODE_TAG, SLMRUN_MAGIC, SLMRUN_VERSION, SYNC_BATCH_EVENTS, SYNC_WORD_TAG,
 };
 pub use smt::{export_quorum_intersection_bmc, SmtExpr, SmtProblem, SmtSort};
 pub use schema::{

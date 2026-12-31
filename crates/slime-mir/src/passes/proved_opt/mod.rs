@@ -14,7 +14,10 @@ pub mod private_layout;
 
 use crate::ir::Module;
 use crate::opt::PassId;
-use crate::opt_verify::{verify_pass_equivalence, EquivStatus, PassVerifyReport, VerifyConfig};
+use crate::opt_verify::{
+    verify_pass_equivalence, verify_private_layout_equivalence, EquivStatus, PassVerifyReport,
+    VerifyConfig,
+};
 
 /// Tuning knobs for V02's proved MIR optimization pipeline.
 #[derive(Clone, Debug)]
@@ -135,20 +138,16 @@ pub fn run_proved_passes_checked(
             ..PassStats::default()
         };
         if stats.structs_reordered > 0 {
-            let mir_ok = crate::verify::verify_module(module).is_ok();
-            if !mir_ok {
+            let vr = verify_private_layout_equivalence(&before, module, verify_cfg);
+            tally_verify(&vr, &mut ps);
+            if ps.rejected_count > 0 || crate::verify::verify_module(module).is_err() {
                 *module = before;
-                ps.rejected_count = stats.structs_reordered;
                 ps.reverted = true;
             } else {
-                // B03 compares functions by name with identical field indices;
-                // private_layout strictly permutes fields of non-public structs
-                // whose representation is unobserved outside the module. Record
-                // under `fallback_count` (MIR-verified only), never `proved_count`.
                 report.structs_reordered = stats.structs_reordered;
                 report.bytes_saved_per_struct = stats.bytes_saved;
-                ps.fallback_count = stats.structs_reordered;
             }
+            report.verify_reports.push(vr);
         }
         report.passes.push(ps);
     }
@@ -176,30 +175,89 @@ pub fn run_proved_passes_checked(
     }
 
     if cfg.enable_bounds_hoist {
-        let before = module.clone();
-        let stats = bounds_hoist::run(module, cfg.enable_loop_versioning);
+        let before_all = module.clone();
+        let mut stats = bounds_hoist::BoundsHoistStats::default();
+        let mut ps = PassStats {
+            name: "bounds_hoist",
+            ..PassStats::default()
+        };
+        let mut failed = false;
+
+        let run_sub = |m: &mut Module,
+                       step: fn(&mut Module) -> bounds_hoist::BoundsHoistStats,
+                       acc: &mut bounds_hoist::BoundsHoistStats,
+                       ps: &mut PassStats,
+                       vrs: &mut Vec<PassVerifyReport>|
+         -> bool {
+            let sub_before = m.clone();
+            let sub_stats = step(m);
+            let sub_total = sub_stats.checks_eliminated
+                + sub_stats.asserts_removed
+                + sub_stats.asserts_hoisted
+                + sub_stats.loops_versioned;
+            if sub_total == 0 {
+                return true;
+            }
+            let vr = verify_pass_equivalence(&sub_before, m, PassId::BoundsElim, verify_cfg);
+            tally_verify(&vr, ps);
+            let ok = vr.mismatch_count() == 0 && crate::verify::verify_module(m).is_ok();
+            vrs.push(vr);
+            if !ok {
+                return false;
+            }
+            acc.checks_eliminated += sub_stats.checks_eliminated;
+            acc.asserts_removed += sub_stats.asserts_removed;
+            acc.asserts_hoisted += sub_stats.asserts_hoisted;
+            acc.loops_versioned += sub_stats.loops_versioned;
+            true
+        };
+
+        if !run_sub(
+            module,
+            bounds_hoist::run_intervals_and_induction,
+            &mut stats,
+            &mut ps,
+            &mut report.verify_reports,
+        ) {
+            failed = true;
+        }
+        if !failed
+            && !run_sub(
+                module,
+                bounds_hoist::run_hoist_header_asserts,
+                &mut stats,
+                &mut ps,
+                &mut report.verify_reports,
+            )
+        {
+            failed = true;
+        }
+        if !failed
+            && cfg.enable_loop_versioning
+            && !run_sub(
+                module,
+                bounds_hoist::run_version_counting_loops,
+                &mut stats,
+                &mut ps,
+                &mut report.verify_reports,
+            )
+        {
+            failed = true;
+        }
+
         let total = stats.checks_eliminated
             + stats.asserts_removed
             + stats.asserts_hoisted
             + stats.loops_versioned;
-        let mut ps = PassStats {
-            name: "bounds_hoist",
-            changed_items: total,
-            ..PassStats::default()
-        };
-        if total > 0 {
-            let vr = verify_pass_equivalence(&before, module, PassId::BoundsElim, verify_cfg);
-            tally_verify(&vr, &mut ps);
-            if ps.rejected_count > 0 || crate::verify::verify_module(module).is_err() {
-                *module = before;
-                ps.reverted = true;
-            } else {
-                report.bounds_eliminated = stats.checks_eliminated;
-                report.asserts_removed = stats.asserts_removed;
-                report.asserts_hoisted = stats.asserts_hoisted;
-                report.loops_versioned = stats.loops_versioned;
-            }
-            report.verify_reports.push(vr);
+        ps.changed_items = total;
+        if failed {
+            *module = before_all;
+            ps.reverted = true;
+        } else {
+            report.bounds_eliminated = stats.checks_eliminated;
+            report.asserts_removed = stats.asserts_removed;
+            report.asserts_hoisted = stats.asserts_hoisted;
+            report.loops_versioned = stats.loops_versioned;
         }
         report.passes.push(ps);
     }
