@@ -520,9 +520,9 @@ pub(crate) fn check_caller_loans(
     body: &HirBlock,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let mut name_to_local = HashMap::new();
+    let mut name_to_local = LoanNames::default();
     for p in params {
-        name_to_local.insert(p.name.clone(), p.local);
+        name_to_local.insert(&p.name, p.local);
     }
     let mut from_constraints = HashMap::new();
     let mut loans_by_local: HashMap<LocalId, Vec<Loan>> = HashMap::new();
@@ -604,6 +604,38 @@ pub(crate) enum Access {
     Move,
 }
 
+/// Bindings used by explicit `from` clauses. A pattern can shadow another
+/// name in the same scope, so undo writes in reverse insertion order.
+#[derive(Default)]
+pub(crate) struct LoanNames<'a> {
+    current: HashMap<&'a str, LocalId>,
+    writes: Vec<(&'a str, Option<LocalId>)>,
+}
+
+impl<'a> LoanNames<'a> {
+    pub(crate) fn insert(&mut self, name: &'a str, local: LocalId) {
+        self.writes.push((name, self.current.insert(name, local)));
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&LocalId> {
+        self.current.get(name)
+    }
+
+    pub(crate) fn mark(&self) -> usize {
+        self.writes.len()
+    }
+
+    pub(crate) fn restore(&mut self, mark: usize) {
+        for (name, previous) in self.writes.drain(mark..).rev() {
+            if let Some(local) = previous {
+                self.current.insert(name, local);
+            } else {
+                self.current.remove(name);
+            }
+        }
+    }
+}
+
 pub(crate) struct LoanAnalyzer<'a> {
     pub(crate) hir: &'a slime_hir::HirModule,
     pub(crate) local_types: &'a HashMap<LocalId, Ty>,
@@ -614,7 +646,7 @@ pub(crate) struct LoanAnalyzer<'a> {
     pub(crate) move_access_exprs: &'a HashSet<slime_hir::HirId>,
     pub(crate) views: &'a HashMap<LocalId, BorrowedViewInfo>,
     pub(crate) closure_captures: &'a HashMap<LocalId, ClosureCaptures>,
-    pub(crate) name_to_local: HashMap<String, LocalId>,
+    pub(crate) name_to_local: LoanNames<'a>,
     pub(crate) from_constraints: HashMap<LocalId, Vec<LocalId>>,
     pub(crate) loans_by_local: HashMap<LocalId, Vec<Loan>>,
     pub(crate) loan_owners: HashSet<LocalId>,

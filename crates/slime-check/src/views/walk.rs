@@ -1,7 +1,7 @@
 use super::*;
 
 impl<'a> LoanAnalyzer<'a> {
-    pub(crate) fn collect_inner(&mut self, expr: &HirExpr) {
+    pub(crate) fn collect_inner(&mut self, expr: &'a HirExpr) {
         match &expr.kind {
             HirExprKind::Block(b)
             | HirExprKind::Loop { body: b, .. }
@@ -40,13 +40,13 @@ impl<'a> LoanAnalyzer<'a> {
             HirExprKind::For { binders, iter, body, .. } => {
                 self.collect_expr(iter);
                 let iter_loans = self.expr_loans(iter);
-                let saved = self.name_to_local.clone();
+                let saved = self.name_to_local.mark();
                 for (_, pat) in binders {
                     self.register_pat_names(pat);
                     self.bind_pat_loans(pat, iter_loans.clone());
                 }
                 self.collect_block(body);
-                self.name_to_local = saved;
+                self.name_to_local.restore(saved);
             }
             HirExprKind::Match { scrutinee, arms } => {
                 self.collect_expr(scrutinee);
@@ -54,7 +54,7 @@ impl<'a> LoanAnalyzer<'a> {
                 self.branches.begin();
                 self.branch_depth += 1;
                 for arm in arms {
-                    let saved = self.name_to_local.clone();
+                    let saved = self.name_to_local.mark();
                     self.register_pat_names(&arm.pattern);
                     self.bind_pat_loans(&arm.pattern, sc_loans.clone());
                     if matches!(scrutinee.kind, HirExprKind::Index { .. }) {
@@ -76,7 +76,7 @@ impl<'a> LoanAnalyzer<'a> {
                     }
                     self.collect_expr(&arm.body);
                     self.finish_arm(arm.body.id, self.reaches_join(&arm.body));
-                    self.name_to_local = saved;
+                    self.name_to_local.restore(saved);
                 }
                 self.branch_depth -= 1;
                 self.finish_branch(expr.id);
@@ -212,14 +212,14 @@ impl<'a> LoanAnalyzer<'a> {
                 self.collect_expr(rhs);
             }
             HirExprKind::Closure { params, body: e, .. } => {
-                let saved = self.name_to_local.clone();
+                let saved = self.name_to_local.mark();
                 for (_, pat, _) in params {
                     self.register_pat_names(pat);
                 }
                 self.closure_depth += 1;
                 self.collect_expr(e);
                 self.closure_depth -= 1;
-                self.name_to_local = saved;
+                self.name_to_local.restore(saved);
             }
             HirExprKind::Unary { expr: e, .. }
             | HirExprKind::Try(e)
