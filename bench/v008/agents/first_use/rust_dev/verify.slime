@@ -1,0 +1,4 @@
+test "rust_dev linear job token consumed on ok and err" {
+    assert process_job(take JobToken { id: 7u32 }, 16u32, 32u32) == Ok(7u32)
+    assert process_job(take JobToken { id: 9u32 }, 64u32, 32u32) == Err(JobError.TooLarge)
+}

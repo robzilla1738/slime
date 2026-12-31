@@ -1,0 +1,15 @@
+00000284 <step>:
+     284: 4408         	add	r0, r1
+     286: eba0 00d0    	sub.w	r0, r0, r0, lsr #3
+     28a: eba0 00d0    	sub.w	r0, r0, r0, lsr #3
+     28e: eba0 00d0    	sub.w	r0, r0, r0, lsr #3
+     292: eba0 00d0    	sub.w	r0, r0, r0, lsr #3
+     296: eba0 00d0    	sub.w	r0, r0, r0, lsr #3
+     29a: eba0 00d0    	sub.w	r0, r0, r0, lsr #3
+     29e: eba0 00d0    	sub.w	r0, r0, r0, lsr #3
+     2a2: eba0 00d0    	sub.w	r0, r0, r0, lsr #3
+     2a6: eba0 00d0    	sub.w	r0, r0, r0, lsr #3
+     2aa: eba0 00d0    	sub.w	r0, r0, r0, lsr #3
+     2ae: eba0 00d0    	sub.w	r0, r0, r0, lsr #3
+     2b2: eba0 00d0    	sub.w	r0, r0, r0, lsr #3
+     2b6: 4770         	bx	lr

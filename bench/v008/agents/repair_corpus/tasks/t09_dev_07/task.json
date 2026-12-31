@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "device",
+  "id": "t09_dev_07",
+  "issue_sha256": "033ddb5df2edb9595e8a45ca8a01366a29b016ec0a8a78ebe0779bda036e7752",
+  "oracle_sha256": "967de006e1d7625bd1bdd041b23967e43d1018229505a5650590f6212979e96a",
+  "prompt": "Return ceil(n / 64) groups when n > 0 and byte_cap >= n * 16 (overflow-safe), else 0.",
+  "required_pub_fns": [
+    "dispatch_groups_7"
+  ],
+  "title": "GPU dispatch & aligned buffer guard #7 (wg=64, stride=16)"
+}

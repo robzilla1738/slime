@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "handles",
+  "id": "t09_hdl_03",
+  "issue_sha256": "e84e6c497f5f2450ae5ed0e56a0a9808f745f8da21a1ce04494076d929582235",
+  "oracle_sha256": "cdd1c892a40e82e12a21cd32dd54332de817e3f4fd50b718ed2e6815c11e3ca5",
+  "prompt": "Consume the @linear Lease_3 via release(take tok) when size > 34, or commit(take tok) otherwise; never leak the token.",
+  "required_pub_fns": [
+    "use_lease_3"
+  ],
+  "title": "Linear handle consumed on error path #3"
+}

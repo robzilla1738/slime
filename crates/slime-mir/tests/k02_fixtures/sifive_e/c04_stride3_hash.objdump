@@ -1,0 +1,9 @@
+2040039a <step>:
+2040039a: 0ffa1637     	lui	a2, 0xffa1
+2040039e: 8d2d         	xor	a0, a0, a1
+204003a0: f0d60593     	addi	a1, a2, -0xf3
+204003a4: 02b50533     	mul	a0, a0, a1
+204003a8: c384e5b7     	lui	a1, 0xc384e
+204003ac: 66558593     	addi	a1, a1, 0x665
+204003b0: 952e         	add	a0, a0, a1
+204003b2: 8082         	ret

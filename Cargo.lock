@@ -778,6 +778,10 @@ name = "slime-app"
 version = "0.0.10"
 
 [[package]]
+name = "slime-bind-registers"
+version = "0.0.10"
+
+[[package]]
 name = "slime-check"
 version = "0.0.10"
 dependencies = [
@@ -818,6 +822,7 @@ dependencies = [
  "slime-pkg",
  "slime-replay",
  "slime-syntax",
+ "slime-verify",
  "slime-vm",
  "spirv",
 ]
@@ -992,6 +997,13 @@ dependencies = [
  "slime-mir",
  "slime-syntax",
  "slime-vm",
+]
+
+[[package]]
+name = "slime-port"
+version = "0.0.10"
+dependencies = [
+ "slime-migrate",
 ]
 
 [[package]]

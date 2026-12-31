@@ -1,0 +1,9 @@
+fn read_dt() -> f32 {
+    Clock.delta_secs()
+}
+
+pub fn sample_pair() -> f32 {
+    let a = read_dt()
+    let b = read_dt()
+    a + b
+}

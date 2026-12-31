@@ -1,0 +1,33 @@
+00000284 <step>:
+     284: 4602         	mov	r2, r0
+     286: f001 003f    	and	r0, r1, #0x3f
+     28a: 3001         	adds	r0, #0x1
+     28c: f102 0159    	add.w	r1, r2, #0x59
+     290: fbb1 f2f0    	udiv	r2, r1, r0
+     294: fb02 1110    	mls	r1, r2, r0, r1
+     298: b309         	cbz	r1, 0x2de <step+0x5a>   @ imm = #0x42
+     29a: fbb0 f2f1    	udiv	r2, r0, r1
+     29e: fb02 0011    	mls	r0, r2, r1, r0
+     2a2: b1e8         	cbz	r0, 0x2e0 <step+0x5c>   @ imm = #0x3a
+     2a4: fbb1 f2f0    	udiv	r2, r1, r0
+     2a8: fb02 1110    	mls	r1, r2, r0, r1
+     2ac: b1b9         	cbz	r1, 0x2de <step+0x5a>   @ imm = #0x2e
+     2ae: fbb0 f2f1    	udiv	r2, r0, r1
+     2b2: fb02 0011    	mls	r0, r2, r1, r0
+     2b6: b198         	cbz	r0, 0x2e0 <step+0x5c>   @ imm = #0x26
+     2b8: fbb1 f2f0    	udiv	r2, r1, r0
+     2bc: fb02 1110    	mls	r1, r2, r0, r1
+     2c0: 2900         	cmp	r1, #0x0
+     2c2: bf08         	it	eq
+     2c4: 4770         	bxeq	lr
+     2c6: fbb0 f2f1    	udiv	r2, r0, r1
+     2ca: fb02 0211    	mls	r2, r2, r1, r0
+     2ce: b13a         	cbz	r2, 0x2e0 <step+0x5c>   @ imm = #0xe
+     2d0: fbb1 f0f2    	udiv	r0, r1, r2
+     2d4: fb00 1012    	mls	r0, r0, r2, r1
+     2d8: 2800         	cmp	r0, #0x0
+     2da: bf08         	it	eq
+     2dc: 4610         	moveq	r0, r2
+     2de: 4770         	bx	lr
+     2e0: 4608         	mov	r0, r1
+     2e2: 4770         	bx	lr

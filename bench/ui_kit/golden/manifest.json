@@ -1,0 +1,102 @@
+{
+  "01-inventory-contrast.png": {
+    "size": [
+      2560,
+      1600
+    ],
+    "bytes": 112590,
+    "sha256": "f143969677362101cab4743ad31a342f10e8ad8534aea17ea005df14b53e1f76",
+    "changed_px": 0,
+    "diff_ratio": 0.0
+  },
+  "01-inventory-desktop.png": {
+    "size": [
+      2560,
+      1600
+    ],
+    "bytes": 195050,
+    "sha256": "e6614ef3725a4c2e1cbee6839c1755bcb6a2ce5d19d6458815c7a7a995dfcc6f",
+    "changed_px": 0,
+    "diff_ratio": 0.0
+  },
+  "01-inventory-mobile.png": {
+    "size": [
+      780,
+      1688
+    ],
+    "bytes": 129232,
+    "sha256": "938f8027bd4878f6b6890ecf07d9d0072f0272e10ac6dc91145cd1bebcbf4430",
+    "changed_px": 0,
+    "diff_ratio": 0.0
+  },
+  "01-inventory-rtl-dark.png": {
+    "size": [
+      2560,
+      1600
+    ],
+    "bytes": 118667,
+    "sha256": "17e807dc7d319c1d8a7aa58d17edbc1ebc6db5d21fc07d54a190a5f5e423e7d1",
+    "changed_px": 0,
+    "diff_ratio": 0.0
+  },
+  "02-notes.png": {
+    "size": [
+      2560,
+      1600
+    ],
+    "bytes": 155692,
+    "sha256": "6d1c825ce2f77fb71802f3c782fd26988f48212fc223fe4864e44fdf73d60505",
+    "changed_px": 0,
+    "diff_ratio": 0.0
+  },
+  "03-forms.png": {
+    "size": [
+      2560,
+      1600
+    ],
+    "bytes": 154827,
+    "sha256": "57e5cc733e5b0c706c115b6d15d385537d44cb96ba0a73b7dadeaeb17e69492a",
+    "changed_px": 0,
+    "diff_ratio": 0.0
+  },
+  "04-charts.png": {
+    "size": [
+      2560,
+      1600
+    ],
+    "bytes": 170503,
+    "sha256": "01756f8b5beb635e8177695e4b2297612813b8dc02dde4b4ebf39321cb44a6e6",
+    "changed_px": 0,
+    "diff_ratio": 0.0
+  },
+  "05-tasks.png": {
+    "size": [
+      2560,
+      1600
+    ],
+    "bytes": 240634,
+    "sha256": "598e79fbdf499f84002900e3ca4d2e582fbb08315f453728720f8e73f92ddb8b",
+    "changed_px": 0,
+    "diff_ratio": 0.0
+  },
+  "06-settings.png": {
+    "size": [
+      2560,
+      1600
+    ],
+    "bytes": 102153,
+    "sha256": "16f524e2a9315f0112eaed540d6b305fded3b31ee5cd4ce820c7aaae6014eaa8",
+    "changed_px": 0,
+    "diff_ratio": 0.0
+  },
+  "07-reader.png": {
+    "size": [
+      2560,
+      1600
+    ],
+    "bytes": 304685,
+    "sha256": "95c06bdcf9be4b63d661c1c198a01d393e43ca1fc6c581591845a8286776b4ae",
+    "changed_px": 0,
+    "diff_ratio": 0.0
+  }
+}

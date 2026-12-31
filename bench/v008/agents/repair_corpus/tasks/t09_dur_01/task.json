@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "durability",
+  "id": "t09_dur_01",
+  "issue_sha256": "0d97e4266185741b009344ac7b34b33e09fe03dbc5e91057757e965130136ca1",
+  "oracle_sha256": "c26755f6caec6df6422e2e98596cd578b45a8d90e1372f37bc652f38165eb8da",
+  "prompt": "Ensure debit_once only debits stock and adds amount when req_id != last_req_id and qty <= stock; replay returns 0 without mutating stock or ledger.",
+  "required_pub_fns": [
+    "debit_once"
+  ],
+  "title": "Idempotent ledger debit #1 (price 125)"
+}

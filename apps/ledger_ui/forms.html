@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Slime UI Kit · Forms</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%2307684d' d='M1 9 16 1l15 8-15 8zM1 14l15 8 15-8v5l-15 8-15-8z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="kit.css">
+<body>
+<main id="main" class="uk-main">
+  <div class="uk-title-row">
+    <h1>Intake Forms & Validation</h1>
+    <span class="uk-muted">All rules executed inside Slime</span>
+  </div>
+  <div class="uk-grid-2">
+    <form id="intake-form" class="uk-card uk-pad uk-stack" novalidate>
+      <div id="form-summary" class="uk-error" role="alert" hidden></div>
+
+      <label for="f-name">Project slug (lowercase a-z, 0-9, -)</label>
+      <input id="f-name" name="slug" placeholder="field-audit-01" aria-describedby="e-slug">
+      <span id="e-slug" class="uk-error" role="alert"></span>
+
+      <label for="f-email">Contact email</label>
+      <input id="f-email" name="email" type="email" placeholder="owner@slime.dev" aria-describedby="e-email">
+      <span id="e-email" class="uk-error" role="alert"></span>
+
+      <label for="f-qty">Allocation (0–9,999, Arabic-Indic digits supported)</label>
+      <input id="f-qty" name="qty" inputmode="numeric" placeholder="٤٢" aria-describedby="e-qty">
+      <span id="e-qty" class="uk-error" role="alert"></span>
+
+      <label for="f-url">Documentation URL (https://, http://, or /path)</label>
+      <input id="f-url" name="url" placeholder="https://slime.dev/docs" aria-describedby="e-url">
+      <span id="e-url" class="uk-error" role="alert"></span>
+
+      <label for="f-color">Accent color (#rgb or #rrggbb)</label>
+      <input id="f-color" name="color" value="#07684d" aria-describedby="e-color">
+      <span id="e-color" class="uk-error" role="alert"></span>
+
+      <label for="f-pass">Passphrase (6–32 chars)</label>
+      <input id="f-pass" name="pass" type="password" aria-describedby="e-pass">
+      <span id="e-pass" class="uk-error" role="alert"></span>
+
+      <label for="f-pass2">Confirm passphrase</label>
+      <input id="f-pass2" name="pass2" type="password" aria-describedby="e-pass2">
+      <span id="e-pass2" class="uk-error" role="alert"></span>
+
+      <div class="uk-row">
+        <button type="submit" class="primary">Submit form</button>
+        <button type="button" id="f-fill">Fill valid sample</button>
+        <button type="reset">Reset</button>
+      </div>
+      <output id="f-status" class="uk-status" role="status"></output>
+    </form>
+
+    <aside class="uk-card uk-pad uk-stack">
+      <h2>Validation rules</h2>
+      <p class="uk-muted">Every check runs in <code>ui_kit.wasm</code> via <code>uikit_validate_*</code> — zero duplicated regexes between browser, Apple, and Android.</p>
+      <ul class="uk-muted" style="margin:0;padding-inline-start:1.25rem">
+        <li>Arabic-Indic (٠-٩) & Persian (۰-۹) digits</li>
+        <li>Rejects <code>javascript:</code> / <code>data:</code> URLs</li>
+        <li>Cross-field passphrase equality</li>
+        <li>Live ARIA alerts & focus-on-first-error</li>
+      </ul>
+    </aside>
+  </div>
+</main>
+<script type="module" src="forms.mjs"></script>
+</body>
+</html>

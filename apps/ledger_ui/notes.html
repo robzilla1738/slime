@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Slime UI Kit · Notes</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%2307684d' d='M1 9 16 1l15 8-15 8zM1 14l15 8 15-8v5l-15 8-15-8z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="kit.css">
+<body>
+<main id="main" class="uk-main">
+  <div class="uk-title-row">
+    <h1>Notes & Rich Text</h1>
+    <span id="rt-metrics" class="uk-muted uk-num"></span>
+  </div>
+  <div class="uk-grid-2">
+    <section class="uk-card uk-pad uk-stack" aria-label="Editor">
+      <div class="uk-row" role="toolbar" aria-label="Text formatting">
+        <button type="button" data-style="1" aria-pressed="false" title="Bold (Ctrl+B)"><strong>B</strong></button>
+        <button type="button" data-style="2" aria-pressed="false" title="Italic (Ctrl+I)"><em>I</em></button>
+        <button type="button" data-style="4" aria-pressed="false" title="Underline (Ctrl+U)"><u>U</u></button>
+        <button type="button" data-style="256" aria-pressed="false" title="Strike"><s>S</s></button>
+        <button type="button" data-style="8" aria-pressed="false" title="Code"><code>&lt;/&gt;</code></button>
+        <button type="button" data-style="16" aria-pressed="false">H1</button>
+        <button type="button" data-style="64" aria-pressed="false">Quote</button>
+        <button type="button" id="rt-undo">Undo</button>
+        <button type="button" id="rt-redo">Redo</button>
+      </div>
+      <label for="rt-input" class="uk-muted">Plain-data UTF-8 editor (IME, RTL & combining cluster safe)</label>
+      <textarea id="rt-input" placeholder="Type notes, Arabic (مرحبا), or Japanese IME..."></textarea>
+      <div class="uk-row">
+        <input id="rt-find" type="search" placeholder="Find in note..." aria-label="Find in note" style="flex:1">
+        <button type="button" id="rt-find-btn">Find</button>
+        <span id="rt-find-out" class="uk-muted uk-num" role="status"></span>
+      </div>
+      <div class="uk-row">
+        <button type="button" id="rt-sample-rtl">Insert Arabic sample</button>
+        <button type="button" id="rt-sample-ime">Simulate IME commit</button>
+        <button type="button" id="rt-sample-comb">Insert Café</button>
+      </div>
+      <div>
+        <div class="uk-muted" style="margin-bottom:0.35rem">Rendered spans preview (Slime span table)</div>
+        <div id="rt-preview" class="uk-rt-preview" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <aside class="uk-card uk-pad uk-stack" aria-label="Notes list">
+      <h2>Documents</h2>
+      <div id="note-list" role="listbox" aria-label="Documents" tabindex="0" class="uk-stack"></div>
+      <button type="button" id="note-new" class="primary">New note</button>
+      <div id="rt-status" class="uk-status" role="status"></div>
+    </aside>
+  </div>
+</main>
+<script type="module" src="notes.mjs"></script>
+</body>
+</html>
