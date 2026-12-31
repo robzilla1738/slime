@@ -7705,6 +7705,34 @@ targets = ["gpu"]
 doc = "Orders storage buffer writes inside @gpu(compute)."
 
 [[builtins]]
+receiver = "Gpu"
+method = "readback"
+kind = "cap"
+cap = "Gpu"
+signature = "Gpu.readback(buf)"
+params = []
+min_args = 0
+max_args = 4
+returns = "Unit"
+example = "pub fn main() uses { Gpu } { }"
+targets = ["gpu"]
+doc = "Reads a GPU buffer back to host memory."
+
+[[builtins]]
+receiver = "Gpu"
+method = "map_read"
+kind = "cap"
+cap = "Gpu"
+signature = "Gpu.map_read(buf)"
+params = []
+min_args = 0
+max_args = 4
+returns = "Unit"
+example = "pub fn main() uses { Gpu } { }"
+targets = ["gpu"]
+doc = "Maps a GPU buffer for host readback."
+
+[[builtins]]
 receiver = "Input"
 method = "pressed"
 kind = "cap"

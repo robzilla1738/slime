@@ -52,6 +52,28 @@ orig_log = get(port, "/log/entries.jsonl")[1]
 assert orig_log
 assert json.loads(get(port, "/index/math.json")[1])["name"] == "math"
 assert b"42" in get(port, f"/content/sha256/{digest}/src/lib.slime")[1]
+cat_all = json.loads(get(port, "/catalog")[1])["packages"]
+assert [c["name"] for c in cat_all] == ["math"], f"unexpected catalog: {cat_all}"
+cat_hit = json.loads(get(port, "/catalog/search?q=math")[1])["packages"]
+assert [c["name"] for c in cat_hit] == ["math"], f"unexpected search hit: {cat_hit}"
+cat_miss = json.loads(get(port, "/catalog/search?q=nonexistent_pkg_xyz")[1])["packages"]
+assert cat_miss == [], f"unexpected miss result: {cat_miss}"
+cat_sqli = json.loads(get(port, "/catalog/search?q='%20OR%201=1--")[1])["packages"]
+assert cat_sqli == [], f"SQLi probe matched: {cat_sqli}"
+cat_one = json.loads(get(port, "/catalog/packages/math")[1])
+assert cat_one["name"] == "math" and cat_one["version"] == index["versions"][-1]["version"]
+for bad_path, want in [("/catalog/packages/missing", 404), ("/catalog/search?q=%00", 400)]:
+    try:
+        get(port, bad_path)
+        raise SystemExit(f"{bad_path} unexpectedly succeeded")
+    except urllib.error.HTTPError as e:
+        assert e.code == want, f"{bad_path}: expected {want}, got {e.code}"
+post_req = urllib.request.Request(f"http://127.0.0.1:{port}/catalog/search", method="POST")
+try:
+    urllib.request.urlopen(post_req, timeout=5)
+    raise SystemExit("POST /catalog/search unexpectedly succeeded")
+except urllib.error.HTTPError as e:
+    assert e.code == 405, f"POST expected 405, got {e.code}"
 try:
     get(port, "/missing")
     raise SystemExit("missing path unexpectedly succeeded")
@@ -74,8 +96,9 @@ p, port = start(["--port", "0"])
 assert get(port, "/registry.json")[1] == orig_registry, "registry.json changed on failed import"
 assert get(port, "/log/entries.jsonl")[1] == orig_log, "log/entries.jsonl changed on failed import"
 assert json.loads(get(port, "/index/math.json")[1])["name"] == "math", "index/math.json lost on failed import"
+assert [c["name"] for c in json.loads(get(port, "/catalog/search?q=math")[1])["packages"]] == ["math"], "catalog_packages lost on failed import"
 assert b"42" in get(port, f"/content/sha256/{digest}/src/lib.slime")[1], "content blob lost on failed import"
 p.send_signal(signal.SIGTERM)
 p.wait(timeout=5)
-print("package_registry smoke: signed registry served from Slime SQLite tables offline OK (rollback verified)")
+print("package_registry smoke: signed registry + catalog search served from Slime SQLite tables offline OK (rollback verified)")
 PY

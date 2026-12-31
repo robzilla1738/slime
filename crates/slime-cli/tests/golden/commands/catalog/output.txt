@@ -1,0 +1,2 @@
+Slime Local Catalog (1 package(s), 0 excluded fixture(s), 0 failure(s))
+  sample_cat@0.1.0 [native,web] (sandboxed, grant-free, 1 syms, 193 B, 4 loc)
