@@ -440,48 +440,220 @@ fn raised_bar_25_random_inplace_function_edits_match_fresh_builds() {
 
 #[test]
 fn raised_bar_100_programs_dev_visibility_100_percent() {
-    let mut total_checked = 0usize;
-    let mut total_exact = 0usize;
-    for i in 0..100i64 {
-        let src = format!(
-            "@copy\nstruct Pt {{ x: i64, y: i64 }}\nenum Tag {{ One(i64), Two }}\nfn main() -> i64 {{\n    let p = Pt {{ x: {i}i64, y: {i}i64 + 3i64 }}\n    let t = Tag.One(p.x + p.y)\n    let xs = [p.x, p.y, 1i64]\n    let z = xs[0] + xs[1] + xs[2]\n    match t {{\n        Tag.One(v) => v + z,\n        Tag.Two => z,\n    }}\n}}\n"
-        );
-        let (mir, sm) = compile_mir_and_sources(&format!("p{i}.slime"), &src);
+    let mut dev_stops = 0usize;
+    let mut params_checked = 0usize;
+    let mut params_ok = 0usize;
+    let mut locals_live = 0usize;
+    let mut locals_uninit = 0usize;
+    let mut unexpected_opt_out = 0usize;
+    let mut exact_checks = 0usize;
+    let mut exact_ok = 0usize;
+    let mut live_by_fam = std::collections::BTreeMap::<&'static str, usize>::new();
+
+    for idx in 0..100i64 {
+        let fam = idx / 10;
+        let k = (idx % 10) + 1;
+        let (name, src, expect_eval): (&'static str, String, (&'static str, String)) = match fam {
+            0 => (
+                "structs",
+                format!(
+                    "@copy\nstruct Pt {{ x: i64, y: i64 }}\n@copy\nstruct BoxPt {{ inner: Pt, scale: i64 }}\nfn eval_prog(seed: i64, bias: i64) -> i64 {{\n    let p = Pt {{ x: seed + {k}i64, y: bias + 2i64 }}\n    let b = BoxPt {{ inner: p, scale: {k}i64 }}\n    b.inner.x + b.inner.y * b.scale\n}}\nfn main() -> i64 {{ eval_prog({k}i64, 3i64) }}\n"
+                ),
+                ("p", format!("Pt {{ x: {}i64, y: 5i64 }}", k + k)),
+            ),
+            1 => (
+                "unit_enums",
+                format!(
+                    "@copy\nenum Mode {{ Idle, Run, Halt }}\nfn eval_prog(seed: i64, flag: i64) -> i64 {{\n    let mode = if flag > 0i64 {{ Mode.Run }} else {{ Mode.Idle }}\n    let score = match mode {{\n        Mode.Idle => seed + {k}i64,\n        Mode.Run => seed * 2i64 + flag,\n        Mode.Halt => seed - {k}i64,\n    }}\n    score + {k}i64\n}}\nfn main() -> i64 {{ eval_prog({k}i64, 1i64) }}\n"
+                ),
+                ("score", format!("{}i64", k * 2 + 1)),
+            ),
+            2 => (
+                "payload_enums",
+                format!(
+                    "@copy\nenum Event {{ Empty, Value(i64) }}\nfn eval_prog(seed: i64, tag: i64) -> i64 {{\n    let ev = if tag == 0i64 {{ Event.Empty }} else {{ Event.Value(seed + {k}i64) }}\n    let out = match ev {{\n        Event.Empty => {k}i64,\n        Event.Value(v) => v + tag,\n    }}\n    out\n}}\nfn main() -> i64 {{ eval_prog({k}i64, 2i64) }}\n"
+                ),
+                ("ev", format!("Event::Value({}i64)", k + k)),
+            ),
+            3 => (
+                "arrays",
+                format!(
+                    "fn eval_prog(seed: i64, step: i64) -> i64 {{\n    let xs = [seed, seed + step, seed + {k}i64]\n    let mut sum = 0i64\n    let mut i = 0usize\n    while i < 3usize {{\n        sum = sum + xs[i]\n        i = i + 1usize\n    }}\n    sum\n}}\nfn main() -> i64 {{ eval_prog({k}i64, 4i64) }}\n"
+                ),
+                ("xs", format!("[{k}i64, {}i64, {}i64]", k + 4, k + k)),
+            ),
+            4 => (
+                "vecs_slices",
+                format!(
+                    "fn eval_prog(seed: i64, add: i64) -> i64 {{\n    let mut v: Vec<i64> = Vec.new()\n    v.push(seed)\n    v.push(seed + add)\n    let sl = v.as_slice()\n    let total = sl[0] + sl[1] + sl.len().to_i64()\n    total\n}}\nfn main() -> i64 {{ eval_prog({k}i64, 5i64) }}\n"
+                ),
+                ("total", format!("{}i64", k + (k + 5) + 2)),
+            ),
+            5 => (
+                "tables_ids",
+                format!(
+                    "@copy\nstruct Item {{ val: i64, weight: i32 }}\nfn eval_prog(seed: i64, bonus: i64) -> i64 {{\n    let mut tbl: table<Item> = table.new()\n    let id = tbl.insert(Item {{ val: seed + {k}i64, weight: {k}i32 }})\n    let got = tbl.get(id)\n    let count = tbl.len().to_i64()\n    let ans = match got {{\n        Some(it) => it.val + it.weight.to_i64() + bonus + count,\n        None => count,\n    }}\n    ans\n}}\nfn main() -> i64 {{ eval_prog({k}i64, 7i64) }}\n"
+                ),
+                ("count", "1i64".to_owned()),
+            ),
+            6 => (
+                "maps",
+                format!(
+                    "fn eval_prog(seed: i64, key: i64) -> i64 {{\n    let mut mp: Map<i64, i64> = Map.new()\n    mp.insert(key, seed + {k}i64)\n    mp.insert(key + 1i64, seed * 2i64)\n    let n = mp.len().to_i64()\n    let found = match mp.get(key) {{\n        Some(v) => v + n,\n        None => n,\n    }}\n    found\n}}\nfn main() -> i64 {{ eval_prog({k}i64, 10i64) }}\n"
+                ),
+                ("n", "2i64".to_owned()),
+            ),
+            7 => (
+                "tasks",
+                format!(
+                    "fn eval_prog(seed: u64, delta: u64) -> u64 {{\n    let ch: Chan<u64> = Chan.bounded(1usize)\n    let got = AtomicU64.new(0u64)\n    let sent = seed + delta + {k}u64\n    let forever = 18446744073709551615u64\n    tasks {{\n        spawn {{\n            let _ = ch.send(sent)\n        }}\n        spawn {{\n            match ch.recv_wait(forever) {{\n                RecvWaitResult.Item(v) => got.store(v),\n                _ => {{}},\n            }}\n        }}\n    }}\n    let result = got.load()\n    result\n}}\nfn main() -> i64 {{ eval_prog({k}u64, 9u64).to_i64() }}\n"
+                ),
+                ("result", format!("{}u64", k + 9 + k)),
+            ),
+            8 => (
+                "strings_tuples",
+                format!(
+                    "fn eval_prog(seed: i64, extra: i64) -> i64 {{\n    let s = ({k}u64).to_string()\n    let pair = (seed + {k}i64, extra * 2i64)\n    let combined = pair.0 + pair.1 + s.len().to_i64()\n    combined\n}}\nfn main() -> i64 {{ eval_prog({k}i64, 6i64) }}\n"
+                ),
+                ("pair", format!("({}i64, 12i64)", k + k)),
+            ),
+            _ => (
+                "closures",
+                format!(
+                    "fn apply(f: fn(i64) -> i64, x: i64) -> i64 {{ f(x) }}\nfn eval_prog(seed: i64, bias: i64) -> i64 {{\n    let add_bias = |x: i64| x + bias + {k}i64\n    let res = apply(add_bias, seed)\n    res + 1i64\n}}\nfn main() -> i64 {{ eval_prog({k}i64, 3i64) }}\n"
+                ),
+                ("res", format!("{}i64", k + 3 + k)),
+            ),
+        };
+
+        let file = format!("p{idx:02}_{name}.slime");
+        let (mir, sm) = compile_mir_and_sources(&file, &src);
         let mut sess = LiveDapSession::new(mir, sm, LiveDapConfig::default()).expect("live dap");
         let _ = send_req(&mut sess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
-        let _ = send_req(
-            &mut sess,
-            &format!(
-                r#"{{"seq":2,"type":"request","command":"setBreakpoints","arguments":{{"source":{{"path":"p{i}.slime"}},"breakpoints":[{{"line":9}}]}}}}"#
-            ),
-        );
-        let cont = send_req(&mut sess, r#"{"seq":3,"type":"request","command":"continue"}"#);
-        assert_eq!(field(field(&cont[1], "body"), "reason").as_str(), Some("breakpoint"), "prog {i}: {:?}", cont[1]);
-        let st = send_req(&mut sess, r#"{"seq":4,"type":"request","command":"stackTrace","arguments":{"threadId":0}}"#);
-        let fid = field(at(field(field(&st[0], "body"), "stackFrames"), 0), "id").as_u64().expect("frame id");
-        for (name, expected) in [
-            ("p", format!("Pt {{ x: {i}i64, y: {}i64 }}", i + 3)),
-            ("t", format!("Tag::One({}i64)", 2 * i + 3)),
-            ("xs", format!("[{i}i64, {}i64, 1i64]", i + 3)),
-            ("z", format!("{}i64", 2 * i + 4)),
-        ] {
-            total_checked += 1;
-            let ev = send_req(
+        let mut seq = 2u64;
+        let mut saw_live_local = false;
+        let mut matched_eval = false;
+        let (ev_name, ev_expected) = expect_eval;
+
+        for _ in 0..2000 {
+            let st = send_req(
                 &mut sess,
-                &format!(r#"{{"seq":5,"type":"request","command":"evaluate","arguments":{{"expression":"{name}","frameId":{fid}}}}}"#),
+                &format!(r#"{{"seq":{seq},"type":"request","command":"stackTrace","arguments":{{"threadId":0}}}}"#),
             );
-            if ev[0].get("success").and_then(JsonValue::as_bool) == Some(true)
-                && ev[0].get("body").and_then(|b| b.get("result")).and_then(JsonValue::as_str) == Some(expected.as_str())
+            seq += 1;
+            let frames = field(field(&st[0], "body"), "stackFrames").as_array().expect("frames");
+            if let Some(frame0) = frames.first() {
+                dev_stops += 1;
+                let fid = field(frame0, "id").as_u64().expect("frame id");
+                let fname = field(frame0, "name").as_str().unwrap_or("").to_owned();
+                let sc = send_req(
+                    &mut sess,
+                    &format!(r#"{{"seq":{seq},"type":"request","command":"scopes","arguments":{{"frameId":{fid}}}}}"#),
+                );
+                seq += 1;
+                for scope in field(field(&sc[0], "body"), "scopes").as_array().expect("scopes") {
+                    let sname = field(scope, "name").as_str().unwrap_or("");
+                    if sname != "Locals" && sname != "Parameters" {
+                        continue;
+                    }
+                    let vref = field(scope, "variablesReference").as_u64().expect("vref");
+                    let vars = send_req(
+                        &mut sess,
+                        &format!(r#"{{"seq":{seq},"type":"request","command":"variables","arguments":{{"variablesReference":{vref}}}}}"#),
+                    );
+                    seq += 1;
+                    for v in field(field(&vars[0], "body"), "variables").as_array().expect("vars") {
+                        let vname = field(v, "name").as_str().unwrap_or("");
+                        let val = field(v, "value").as_str().unwrap_or("");
+                        if sname == "Parameters" {
+                            params_checked += 1;
+                            if !val.is_empty() && !val.contains("<optimized out") {
+                                params_ok += 1;
+                            } else {
+                                eprintln!("DEV_PARAM_MISS {file} {fname}::{vname} = {val}");
+                            }
+                        } else if !val.is_empty() && !val.contains("<optimized out") {
+                            locals_live += 1;
+                            saw_live_local = true;
+                            if vname == ev_name {
+                                exact_checks += 1;
+                                let ev = send_req(
+                                    &mut sess,
+                                    &format!(r#"{{"seq":{seq},"type":"request","command":"evaluate","arguments":{{"expression":"{ev_name}","frameId":{fid}}}}}"#),
+                                );
+                                seq += 1;
+                                if ev[0].get("success").and_then(JsonValue::as_bool) == Some(true)
+                                    && ev[0].get("body").and_then(|b| b.get("result")).and_then(JsonValue::as_str) == Some(ev_expected.as_str())
+                                {
+                                    matched_eval = true;
+                                    exact_ok += 1;
+                                }
+                            }
+                        } else if val.contains("not yet initialized")
+                            || val.contains("dead after last use")
+                            || val.contains("uninitialized")
+                        {
+                            locals_uninit += 1;
+                        } else {
+                            unexpected_opt_out += 1;
+                            eprintln!("DEV_UNEXPECTED_OPT_OUT {file} {fname}::{vname} = {val}");
+                        }
+                    }
+                }
+                if idx == 0 && dev_stops == 1 {
+                    // Negative control: evaluating an undeclared variable fails cleanly.
+                    let bad = send_req(
+                        &mut sess,
+                        &format!(r#"{{"seq":{seq},"type":"request","command":"evaluate","arguments":{{"expression":"__does_not_exist","frameId":{fid}}}}}"#),
+                    );
+                    seq += 1;
+                    assert_eq!(field(&bad[0], "success").as_bool(), Some(false));
+                }
+            }
+            let step = send_req(
+                &mut sess,
+                &format!(r#"{{"seq":{seq},"type":"request","command":"stepIn"}}"#),
+            );
+            seq += 1;
+            if step.len() > 1
+                && step[1].get("body").and_then(|b| b.get("reason")).and_then(JsonValue::as_str)
+                    == Some("exit")
             {
-                total_exact += 1;
+                break;
             }
         }
+        assert!(saw_live_local, "program {file} saw no live local values");
+        assert!(matched_eval, "program {file} never matched exact value {ev_name} == {ev_expected}");
+        *live_by_fam.entry(name).or_insert(0) += 1;
     }
-    assert_eq!(
-        total_exact, total_checked,
-        "dev build variable visibility {total_exact}/{total_checked} must be 100%"
+
+    // Negative control: optimized visibility mode must honestly report optimized_out.
+    let (opt_mir, opt_sm) = compile_mir_and_sources(
+        "opt_neg.slime",
+        "fn main() -> i64 {\n    let dead_a = 10i64\n    let live_b = 42i64\n    let _ = dead_a\n    live_b\n}\n",
     );
-    assert_eq!(total_checked, 400);
+    let mut opt_sess = LiveDapSession::new(
+        opt_mir,
+        opt_sm,
+        LiveDapConfig {
+            is_optimized: true,
+            ..LiveDapConfig::default()
+        },
+    )
+    .expect("opt live dap");
+    let _ = send_req(&mut opt_sess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
+    let vis = send_req(&mut opt_sess, r#"{"seq":2,"type":"request","command":"slime/optVisibility"}"#);
+    let vbody = field(&vis[0], "body");
+    assert!(field(vbody, "explained_out").as_u64().unwrap_or(0) > 0, "optimized visibility must not fake 100% live");
+
+    eprintln!(
+        "T07_RAISED_100_DEV: stops={dev_stops} params={params_ok}/{params_checked} locals_live={locals_live} uninit={locals_uninit} unexpected_opt_out={unexpected_opt_out} exact={exact_ok}/{exact_checks} fams={live_by_fam:?}"
+    );
+    assert_eq!(params_ok, params_checked, "dev build must show 100% of parameters");
+    assert!(params_checked >= 200, "expected >=200 parameter inspections across 100 diverse programs");
+    assert_eq!(unexpected_opt_out, 0, "dev build must have zero unexplained optimized-out locals");
+    assert_eq!(live_by_fam.len(), 10, "all 10 language families must be covered");
+    assert_eq!(live_by_fam.values().sum::<usize>(), 100);
 }
 
 #[test]

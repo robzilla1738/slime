@@ -103,9 +103,11 @@ impl LinkedSource {
         for item in &linker.items {
             slime_hir::collect_method_names_in_item(item, &mut referenced_methods);
         }
+        let mut std_deps: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
         let mut changed = true;
         while changed {
             changed = false;
+            let mut pending_dep_loads: Vec<(String, String, String, String, Span)> = Vec::new();
             for (std_name, req) in &linker.std_requests {
                 let Some(parsed) = linker.std_parsed.get(std_name) else {
                     continue;
@@ -124,12 +126,124 @@ impl LinkedSource {
                         required_helpers: &required_helpers,
                     }
                 };
-                for method in slime_hir::std_reachable_methods(&parsed.items, filter) {
+                let (live_preview, discovered) =
+                    slime_hir::prune_std_items(parsed.items.clone(), filter);
+                for method in discovered {
                     if referenced_methods.insert(method) {
                         changed = true;
                     }
                 }
+                for item in &live_preview {
+                    let ItemKind::Use(u) = &item.kind else { continue };
+                    let Some(target) = slime_hir::parse_std_use(u) else { continue };
+                    match target {
+                        slime_hir::StdUseTarget::Glob { module: dep } => {
+                            pending_dep_loads.push((
+                                std_name.clone(),
+                                dep,
+                                "*".to_owned(),
+                                "*".to_owned(),
+                                item.span,
+                            ));
+                        }
+                        slime_hir::StdUseTarget::Items { module: dep, entries } => {
+                            for (dep_item, alias) in entries {
+                                pending_dep_loads.push((
+                                    std_name.clone(),
+                                    dep.clone(),
+                                    dep_item,
+                                    alias,
+                                    item.span,
+                                ));
+                            }
+                        }
+                    }
+                }
             }
+            for (owner_std, dep_std, dep_item, alias, span) in pending_dep_loads {
+                let needs_load = match linker.std_parsed.get(&dep_std) {
+                    Some(existing) => {
+                        dep_item != "*"
+                            && !existing.roots.contains("*")
+                            && !existing.roots.contains(&dep_item)
+                    }
+                    None => true,
+                };
+                if needs_load {
+                    let all = BTreeSet::from(["*".to_owned()]);
+                    let src_opt = if linker.std_parsed.contains_key(&dep_std) {
+                        None
+                    } else {
+                        Some(&mut *sources)
+                    };
+                    let Some(parsed) = slime_hir::resolve_std_bindings_ast(&dep_std, &all, src_opt)
+                    else {
+                        linker.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "cannot find standard library module `std.{dep_std}`"
+                            ))
+                            .with_code("E0211")
+                            .with_primary(span, "unknown stdlib module"),
+                        );
+                        continue;
+                    };
+                    let std_id = parsed.module.span.file;
+                    linker.scopes.mark_std_file(std_id);
+                    if parsed.diagnostics.has_errors() {
+                        linker.diagnostics.extend(parsed.diagnostics.into_vec());
+                        continue;
+                    }
+                    linker.source_editions.insert(std_id, parsed.module.edition);
+                    let std_span = parsed.module.span;
+                    let mut items = parsed.module.items;
+                    let mut exports = Names::new();
+                    for std_item in &mut items {
+                        let is_pub = std_item.vis.is_pub();
+                        if let Some(ident) = declaration(std_item) {
+                            let orig = ident.name.clone();
+                            if is_pub {
+                                exports.insert(
+                                    orig.clone(),
+                                    mangle_sym(&format!("std.{dep_std}"), &orig),
+                                );
+                            }
+                        }
+                    }
+                    linker.std_parsed.insert(
+                        dep_std.clone(),
+                        ParsedStd {
+                            roots: all,
+                            file_id: std_id,
+                            span: std_span,
+                            items,
+                        },
+                    );
+                    linker.std_exports.insert(dep_std.clone(), exports);
+                    changed = true;
+                }
+                let req = linker.std_requests.entry(dep_std.clone()).or_default();
+                if dep_item == "*" {
+                    if !req.all {
+                        req.all = true;
+                        changed = true;
+                    }
+                } else if linker
+                    .std_exports
+                    .get(&dep_std)
+                    .is_some_and(|e| e.contains_key(&dep_item))
+                    && req.seeds.insert(dep_item.clone())
+                {
+                    changed = true;
+                }
+                let list = std_deps.entry(owner_std).or_default();
+                let entry_key = (dep_std, dep_item, alias);
+                if !list.contains(&entry_key) {
+                    list.push(entry_key);
+                }
+            }
+        }
+        if linker.diagnostics.iter().any(Diagnostic::is_error) {
+            return Err(linker.diagnostics);
         }
         let mut active_std_files = BTreeSet::new();
         for (std_name, req) in std::mem::take(&mut linker.std_requests) {
@@ -150,12 +264,27 @@ impl LinkedSource {
                     required_helpers: &required_helpers,
                 }
             };
-            let (pruned, _) = slime_hir::prune_std_items(parsed.items, filter);
+            let (mut pruned, _) = slime_hir::prune_std_items(parsed.items, filter);
+            pruned.retain(|item| !matches!(item.kind, ItemKind::Use(_)));
             if pruned.is_empty() {
                 continue;
             }
             active_std_files.insert(parsed.file_id);
             let mut kept_names = Names::new();
+            if let Some(deps) = std_deps.get(&std_name) {
+                for (dep_std, dep_item, alias) in deps {
+                    let Some(dep_exports) = linker.std_exports.get(dep_std) else {
+                        continue;
+                    };
+                    if dep_item == "*" {
+                        for (k, v) in dep_exports {
+                            kept_names.insert(k.clone(), v.clone());
+                        }
+                    } else if let Some(v) = dep_exports.get(dep_item) {
+                        kept_names.insert(alias.clone(), v.clone());
+                    }
+                }
+            }
             for mut std_item in pruned {
                 if let Some(ident) = declaration(&mut std_item) {
                     let orig = ident.name.clone();
