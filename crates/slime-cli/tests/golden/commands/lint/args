@@ -1,1 +1,3 @@
-ok.slime --json
+lint
+ok.slime
+--json

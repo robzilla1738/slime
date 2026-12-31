@@ -1,1 +1,3 @@
-ok.slime --json
+doc
+ok.slime
+--json

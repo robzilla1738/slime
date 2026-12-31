@@ -1,1 +1,4 @@
-organize-imports ok.slime --json
+refactor
+organize-imports
+ok.slime
+--json
