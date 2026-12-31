@@ -28,7 +28,7 @@ def package_rows():
                     clientObject=sha("baseline" if reuse else name), cpp=sha(name), rust=sha(name))
                for name, output, reuse, refused in stages]
     revisions = {}
-    rows = [dict(compiler=sha("cli"), version="slime 0.0.8"),
+    rows = [dict(compiler=sha("cli"), version=controls.expected_version()),
             dict(cargoLock=sha("lock"), foreignClients=clients, revisions=revisions)]
     for name, client, symbol in controls.CLIENTS:
         lock = tomllib.loads((controls.ROOT / "apps" / client / "slime.lock").read_text())
@@ -54,6 +54,7 @@ class Controls(unittest.TestCase):
             controls.packages(rows[:-1], sha("cli"))
         for edit in (
             lambda r: r[0].update(compiler=sha("stale")),
+            lambda r: r[0].update(version="slime 0.0.8"),
             lambda r: r[1]["foreignClients"].pop(),
             lambda r: r[1]["foreignClients"][1].update(clientObject=sha("other")),
             lambda r: r[1]["foreignClients"][3].update(refusedStaleApi=[]),
