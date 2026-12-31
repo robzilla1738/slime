@@ -509,8 +509,11 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
     // Keep MIR unused warnings quiet for mut.
     let _ = &mut mir;
 
-    let pgo_active = req.pgo_generate || req.pgo_use.is_some();
-    let units = (req.target == BuildTarget::Native && !req.lib && !req.window && !pgo_active && req.codegen_units != Some(1))
+    let units = (req.target == BuildTarget::Native
+        && !req.lib
+        && !req.window
+        && !req.pgo_generate
+        && req.codegen_units != Some(1))
         .then(|| crate::native_reuse::Units::new(&req, &mir, default_triple.contains("windows")));
     let mut reuse_slot = None;
     let mut reused = false;
@@ -527,8 +530,8 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         publication.as_ref().filter(|_| is_web && req.reuse), &stem,
     );
     let simd128 = req.simd128.unwrap_or(is_web && req.release && opt == OptLevel::O3);
-    let (pgo_mode, pgo_sha256) = if req.pgo_generate {
-        (slime_llvm::profile::PgoMode::Generate, None)
+    let (pgo_mode, pgo_sha256, pgo_c_profile) = if req.pgo_generate {
+        (slime_llvm::profile::PgoMode::Generate, None, None)
     } else if let Some(pgo_path) = req.pgo_use {
         let raw = fs::read(pgo_path)
             .map_err(|e| format!("failed to read PGO profile `{pgo_path}`: {e}"))?;
@@ -556,9 +559,11 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         slime_llvm::profile::validate_profile_for_target(&prof, effective_triple)
             .map_err(|e| format!("incompatible PGO profile `{pgo_path}`: {e}"))?;
         let sha = prof.identity().sha256;
-        (slime_llvm::profile::PgoMode::Use(prof), Some(sha))
+        let sibling_profdata = PathBuf::from(format!("{pgo_path}.profdata"));
+        let c_prof = sibling_profdata.is_file().then_some(sibling_profdata);
+        (slime_llvm::profile::PgoMode::Use(prof), Some(sha), c_prof)
     } else {
-        (slime_llvm::profile::PgoMode::Off, None)
+        (slime_llvm::profile::PgoMode::Off, None, None)
     };
     let is_cross_target = slime_llvm::driver::is_cross_triple(effective_triple);
     let mut resolved_cpu_info: Option<slime_llvm::ResolvedCpu> = None;
@@ -1260,6 +1265,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 app_adapter,
                 result_main: build_is_result_main.then_some(false),
                 pgo: pgo_mode.clone(),
+                pgo_c_profile: pgo_c_profile.clone(),
                 ..CodegenOptions::default()
             };
             let emitted = emit_build(&opts)?;

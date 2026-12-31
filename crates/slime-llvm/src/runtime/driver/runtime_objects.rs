@@ -9,6 +9,7 @@ pub(crate) fn compile(
     dir: &Path,
     sources: &[PathBuf],
     flags: &[String],
+    extra_c_flags: &[String],
     threaded: bool,
     recording: bool,
 ) -> Result<Vec<PathBuf>, CodegenError> {
@@ -35,7 +36,8 @@ pub(crate) fn compile(
                 cmd.args(clang.get_args())
                     .args(["-x", "c", "-std=c11", "-I"])
                     .arg(dir)
-                    .args(flags);
+                    .args(flags)
+                    .args(extra_c_flags);
                 if threaded {
                     cmd.arg("-pthread");
                 }

@@ -576,7 +576,67 @@ int main(void) {
     let v_status = Command::new(&tuned_bin).status().expect("run tuned binary");
     assert!(v_status.success(), "tuned binary verification failed: {v_status}");
 
+    assert!(!use_em.llvm_ir.contains("section \".text.hot\""), "must not split .text.hot ELF section");
+    assert!(!use_em.llvm_ir.contains("section \".text.unlikely\""), "must not split .text.unlikely ELF section");
+
     fs::remove_dir_all(&dir).expect("cleanup temp dir");
+}
+
+#[test]
+fn slmrun01_extracts_real_counts_and_slmrun02_target_triple() {
+    let build_slmrun01 = |triple: &str, fidelity: u8, portable: u8, events: &[(u16, u32)]| {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&[0u8; 64]); // build_sha256 + iface_sha256
+        body.extend_from_slice(&(triple.len() as u32).to_le_bytes());
+        body.extend_from_slice(triple.as_bytes());
+        body.extend_from_slice(&42u64.to_le_bytes()); // seed
+        body.push(fidelity);
+        body.push(portable);
+        body.extend_from_slice(&4u32.to_le_bytes()); // ring_tasks
+        body.extend_from_slice(&4096u32.to_le_bytes()); // ring_bytes_per_task
+        body.extend_from_slice(&(events.len() as u32).to_le_bytes());
+        for (idx, &(kind, target_id)) in events.iter().enumerate() {
+            body.extend_from_slice(&1u32.to_le_bytes()); // task_id
+            body.extend_from_slice(&kind.to_le_bytes());
+            body.extend_from_slice(&target_id.to_le_bytes());
+            body.extend_from_slice(&((idx as u64) + 1).to_le_bytes()); // seq
+            body.extend_from_slice(&0u64.to_le_bytes()); // arg_hash
+            body.extend_from_slice(&0u64.to_le_bytes()); // value
+        }
+        let csum = fnv1a64(&body);
+        let mut out = Vec::with_capacity(8 + body.len() + 8);
+        out.extend_from_slice(b"SLMRUN01");
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&csum.to_le_bytes());
+        out
+    };
+
+    let raw = build_slmrun01(
+        "x86_64-unknown-linux-gnu",
+        0,
+        1,
+        &[(1, 7), (1, 7), (2, 3), (16, 9)],
+    );
+    let prof = parse_profile_or_recording(&raw, "arm64-apple-darwin", "0.1.0")
+        .expect("valid SLMRUN01 must extract real counts");
+    assert_eq!(prof.target_triple, "x86_64-unknown-linux-gnu");
+    assert_eq!(prof.func_count("slimerun.cap_call.7"), 2);
+    assert_eq!(prof.func_count("slimerun.fs_meta_ref.3"), 1);
+    assert_eq!(prof.func_count("slimerun.chan_send.9"), 1);
+
+    // Negative controls: bad kind, bad fidelity, bad portable, truncation, checksum mismatch.
+    assert!(parse_profile_or_recording(&build_slmrun01("x86_64-unknown-linux-gnu", 0, 1, &[(99, 1)]), "local", "0.1.0").is_err());
+    assert!(parse_profile_or_recording(&build_slmrun01("x86_64-unknown-linux-gnu", 3, 1, &[]), "local", "0.1.0").is_err());
+    assert!(parse_profile_or_recording(&build_slmrun01("x86_64-unknown-linux-gnu", 0, 2, &[]), "local", "0.1.0").is_err());
+    assert!(parse_profile_or_recording(&raw[..raw.len() - 1], "local", "0.1.0").is_err());
+
+    // SLMRUN02 explicit target_triple overrides default.
+    let s2 = make_slmrun02("x86_64-unknown-linux-gnu", &["handle_checkout"]);
+    let p2 = parse_profile_or_recording(&s2, "arm64-apple-darwin", "0.1.0")
+        .expect("valid SLMRUN02");
+    assert_eq!(p2.target_triple, "x86_64-unknown-linux-gnu");
+    assert_eq!(p2.func_count("handle_checkout"), 1);
 }
 
 #[test]
@@ -777,4 +837,109 @@ int main(void) {
     let status = Command::new(&bin).status().expect("run r2_bin");
     assert!(status.success(), "r2 soundness check failed: {status}");
     fs::remove_dir_all(&dir).expect("cleanup r2 dir");
+}
+
+#[test]
+fn worker_functions_receive_pgo_generate_and_use_metadata() {
+    let s = Span::synthetic();
+    let mut m = Module::new("v04_worker_pgo");
+
+    let mut spawn = Function::new("spawn_wrapper", Type::I32, s);
+    spawn.is_pub = true;
+    spawn.intrinsic = Some(slime_mir::MirIntrinsic::TaskSpawn {
+        task_fn: FuncId(1),
+        on_cancel: None,
+        discard: None,
+    });
+    let sb = spawn.add_block();
+    spawn.entry_block = sb;
+    spawn.block_mut(sb).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(0)),
+        span: s,
+    });
+
+    let mut worker = Function::new("worker_hot", Type::I32, s);
+    worker.param_count = 1;
+    worker.locals = vec![local(0, "n", Type::I32, false, s), local(1, "cond", Type::Bool, false, s)];
+    let wb0 = worker.add_block();
+    let wb1 = worker.add_block();
+    let wb2 = worker.add_block();
+    worker.entry_block = wb0;
+    worker.block_mut(wb0).stmts.push(Statement::Assign {
+        place: Place::local(LocalId(1)),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::Eq,
+            lhs: Operand::Copy(Place::local(LocalId(0))),
+            rhs: Operand::Const(ConstValue::I32(0)),
+        },
+        span: s,
+    });
+    worker.block_mut(wb0).set_term(Terminator::Branch {
+        cond: Operand::Copy(Place::local(LocalId(1))),
+        then_block: wb1,
+        else_block: wb2,
+        span: s,
+    });
+    worker.block_mut(wb1).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(10)),
+        span: s,
+    });
+    worker.block_mut(wb2).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(20)),
+        span: s,
+    });
+
+    let f0 = m.add_function(spawn);
+    m.add_function(worker);
+    m.entry_points = vec![f0];
+
+    let base_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        trap_mode: TrapMode::TrapCode,
+        profile: BuildProfile::Release,
+        tree_shake: false,
+        ..CodegenOptions::default()
+    };
+    let gen_em = emit_module(
+        &m,
+        &CodegenOptions {
+            pgo: PgoMode::Generate,
+            ..base_opts.clone()
+        },
+    )
+    .expect("emit worker pgo-gen");
+    let gen_start = gen_em
+        .llvm_ir
+        .find("define internal i32 @__slime.worker.1(")
+        .expect("worker copy emitted in pgo-gen");
+    let gen_body = &gen_em.llvm_ir[gen_start..];
+    let gen_end = gen_body.find("\n}\n").expect("worker closing brace");
+    let gen_fn = &gen_body[..gen_end];
+    assert!(gen_fn.contains("@__slime_pgo_fn_counts"), "worker missing fn counter");
+    assert!(gen_fn.contains("@__slime_pgo_bb_counts"), "worker missing bb counter");
+    assert!(gen_fn.contains("@__slime_pgo_edge_counts"), "worker missing edge counter");
+
+    let mut prof = ProfileData::new(slime_llvm::emit::host_triple(), env!("CARGO_PKG_VERSION"));
+    prof.record_func("worker_hot", 200);
+    prof.record_edge("worker_hot", 0, 1, 180);
+    prof.record_edge("worker_hot", 0, 2, 20);
+    let use_em = emit_module(
+        &m,
+        &CodegenOptions {
+            pgo: PgoMode::Use(prof),
+            ..base_opts
+        },
+    )
+    .expect("emit worker pgo-use");
+    let use_start = use_em
+        .llvm_ir
+        .find("define internal i32 @__slime.worker.1(")
+        .expect("worker copy emitted in pgo-use");
+    let use_body = &use_em.llvm_ir[use_start..];
+    let use_end = use_body.find("\n}\n").expect("worker closing brace");
+    let use_fn = &use_body[..use_end];
+    let use_header = use_fn.lines().next().expect("worker header line");
+    assert!(use_header.contains("!prof !"), "worker header missing entry prof: {use_header}");
+    assert!(use_fn.contains(", !prof !"), "worker branch missing branch_weights");
 }

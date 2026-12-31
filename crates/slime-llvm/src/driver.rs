@@ -1106,6 +1106,26 @@ pub fn compile_native_with_link_mode(
         fs::write(&pgo_rt_c_path, crate::profile::instrument::SLIME_PGO_RT_C.as_bytes())
             .map_err(|e| CodegenError::new(format!("failed to stage slime_pgo_rt.c: {e}")))?;
     }
+    let pgo_c_gen = pgo_gen_enabled
+        && cross_gcc.is_none()
+        && !is_cross
+        && (linux || is_apple)
+        && clang_supports_instr_profile(&clang_cmd, &tmp);
+    let pgo_c_flags: Vec<String> = if pgo_c_gen {
+        vec!["-fprofile-instr-generate".to_owned()]
+    } else if matches!(options.pgo, crate::profile::PgoMode::Use(_)) && !is_cross && cross_gcc.is_none() {
+        if let Some(ref profdata) = options.pgo_c_profile {
+            vec![
+                format!("-fprofile-instr-use={}", profdata.display()),
+                "-Wno-profile-instr-unprofiled".to_owned(),
+                "-Wno-profile-instr-out-of-date".to_owned(),
+            ]
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let pgo_order_path = if let crate::profile::PgoMode::Use(ref prof) = options.pgo {
         if !is_cross && (is_apple || (release && linux && command_exists("ld.lld"))) {
             let syms = crate::profile::pgo::linker_order_symbols(&staged_ir, prof, is_apple);
@@ -1230,12 +1250,50 @@ pub fn compile_native_with_link_mode(
         cmd.output()
             .map_err(|e| CodegenError::new(format!("failed to invoke {gcc}: {e}")))?
     } else {
-        let bridges = if release && !is_cross && (linux || is_apple) && cap_c_srcs.len() > 1 {
+        let use_pgo_c_objs = !pgo_c_flags.is_empty();
+        let bridges = if !use_pgo_c_objs && release && !is_cross && (linux || is_apple) && cap_c_srcs.len() > 1 {
             Some(runtime_objects::compile(
-                &clang_cmd, &tmp, &cap_c_srcs, &cap_cflags, uses_threads, record_enabled,
+                &clang_cmd, &tmp, &cap_c_srcs, &cap_cflags, &[], uses_threads, record_enabled,
             ).inspect_err(|_| {
                 let _ = fs::remove_dir_all(&tmp);
             })?)
+        } else {
+            None
+        };
+        let pgo_c_objs = if use_pgo_c_objs {
+            let mut srcs = Vec::new();
+            if has_shim && uses_trap_site {
+                srcs.push(rt_c_path.clone());
+            }
+            if record_enabled {
+                srcs.push(rec_c_path.clone());
+                srcs.push(rt_rec_c_path.clone());
+                srcs.push(ckpt_c_path.clone());
+            }
+            if uses_tasks {
+                srcs.push(tasks_c_path.clone());
+            }
+            srcs.extend(cap_c_srcs.iter().cloned());
+            if has_shim {
+                srcs.push(shim_path.clone());
+            }
+            let mut objs = runtime_objects::compile(
+                &clang_cmd, &tmp, &srcs, &cap_cflags, &pgo_c_flags, uses_threads, record_enabled,
+            ).inspect_err(|_| {
+                let _ = fs::remove_dir_all(&tmp);
+            })?;
+            if pgo_gen_enabled {
+                let pgo_rt_dir = tmp.join("pgo_rt");
+                fs::create_dir_all(&pgo_rt_dir)
+                    .map_err(|e| CodegenError::new(format!("failed to create pgo_rt dir: {e}")))?;
+                let rt_objs = runtime_objects::compile(
+                    &clang_cmd, &pgo_rt_dir, std::slice::from_ref(&pgo_rt_c_path), &cap_cflags, &[], uses_threads, false,
+                ).inspect_err(|_| {
+                    let _ = fs::remove_dir_all(&tmp);
+                })?;
+                objs.extend(rt_objs);
+            }
+            Some(objs)
         } else {
             None
         };
@@ -1263,7 +1321,16 @@ pub fn compile_native_with_link_mode(
                 cmd.arg(obj);
             }
         }
-        if has_shim || record_enabled || uses_tasks || has_cap_c || pgo_gen_enabled {
+        if let Some(objs) = pgo_c_objs {
+            cmd.args(["-x", "none"]).args(objs);
+            if !cap_objc_srcs.is_empty() {
+                cmd.args(["-x", "objective-c", "-fobjc-arc"]);
+                for src in &cap_objc_srcs {
+                    cmd.arg(src);
+                }
+                cmd.arg("-x").arg("none");
+            }
+        } else if has_shim || record_enabled || uses_tasks || has_cap_c || pgo_gen_enabled {
             cmd.arg("-x").arg("c").arg("-I").arg(&tmp);
             if has_shim && uses_trap_site {
                 cmd.arg(&rt_c_path);
@@ -1344,6 +1411,9 @@ pub fn compile_native_with_link_mode(
         if uses_threads && !is_msvc {
             cmd.arg("-pthread");
         }
+        if pgo_c_gen {
+            cmd.arg("-fprofile-instr-generate");
+        }
         for arg in &cap_link_args {
             cmd.arg(arg);
         }
@@ -1374,6 +1444,26 @@ pub fn compile_native_with_link_mode(
         bytes,
         debug_harness: (debug && has_shim).then_some(shim_path),
     })
+}
+
+/// Returns true when the native `clang` driver can link `-fprofile-instr-generate`.
+fn clang_supports_instr_profile(clang: &Command, tmp: &Path) -> bool {
+    let probe_c = tmp.join("_pgo_rt_probe.c");
+    let probe_bin = tmp.join("_pgo_rt_probe");
+    if fs::write(&probe_c, b"int main(void){return 0;}\n").is_err() {
+        return false;
+    }
+    let ok = Command::new(clang.get_program())
+        .envs(sanitize_env_for_repro())
+        .args(["-fprofile-instr-generate", "-x", "c"])
+        .arg(&probe_c)
+        .arg("-o")
+        .arg(&probe_bin)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let _ = fs::remove_file(&probe_c);
+    let _ = fs::remove_file(&probe_bin);
+    ok
 }
 
 /// Strip symbol tables from a release native executable, reporting any failure.

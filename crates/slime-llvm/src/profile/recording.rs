@@ -107,8 +107,8 @@ fn extract_slmrun02(
             ));
         }
     }
-    // Note: SLMRUN02 `RequestHeader` currently omits `target_triple`, so real
-    // recordings fall back to `default_target_triple` unless explicitly supplied.
+    // `SLMRUN02` `RequestHeader` includes optional `target_triple`; older
+    // recordings omit it and fall back to `default_target_triple`.
     let target = extract_json_str_field(hdr_trimmed, "target_triple")
         .filter(|s| !s.is_empty() && s != "local")
         .unwrap_or_else(|| default_target_triple.to_owned());
@@ -167,11 +167,49 @@ fn extract_slmrun02(
     Ok(profile)
 }
 
+fn slmrun01_event_kind_name(raw: u16) -> Option<&'static str> {
+    match raw {
+        1 => Some("cap_call"),
+        2 => Some("fs_meta_ref"),
+        3 => Some("cancel"),
+        4 => Some("request_start"),
+        5 => Some("tx_prestate"),
+        6 => Some("tx_commit_intent"),
+        7 => Some("tx_outcome"),
+        8 => Some("response_sent"),
+        9 => Some("client_disconnect"),
+        10 => Some("record_gap"),
+        11 => Some("handle_open"),
+        12 => Some("handle_close"),
+        16 => Some("chan_send"),
+        17 => Some("chan_recv"),
+        18 => Some("lock_acquire"),
+        19 => Some("lock_release"),
+        20 => Some("atomic_load"),
+        21 => Some("atomic_store"),
+        22 => Some("chan_close"),
+        23 => Some("chan_try_send"),
+        24 => Some("chan_wait"),
+        25 => Some("chan_wake"),
+        26 => Some("chan_timeout"),
+        27 => Some("chan_cancel"),
+        28 => Some("task_park"),
+        29 => Some("task_resume"),
+        _ => None,
+    }
+}
+
 fn extract_slmrun01(
     bytes: &[u8],
     default_target_triple: &str,
     compiler_version: &str,
 ) -> Result<ProfileData, String> {
+    if bytes.len() > MAX_SLMRUN02_BYTES {
+        return Err(format!(
+            "SLMRUN01 archive ({} bytes) exceeds limit {MAX_SLMRUN02_BYTES}",
+            bytes.len()
+        ));
+    }
     if bytes.len() < 16 {
         return Err("truncated SLMRUN01 archive".to_owned());
     }
@@ -204,7 +242,40 @@ fn extract_slmrun01(
     } else {
         raw_triple.to_owned()
     };
-    Ok(ProfileData::new(target, compiler_version))
+    let mut profile = ProfileData::new(target, compiler_version);
+    // Header tail: seed (8) + fidelity (1) + portable (1) + ring_tasks (4) + ring_bytes_per_task (4).
+    pos = triple_end;
+    if pos + 18 + 4 > body.len() {
+        return Err("truncated SLMRUN01 header fields".to_owned());
+    }
+    let fidelity = body[pos + 8];
+    let portable = body[pos + 9];
+    if fidelity > 2 {
+        return Err(format!("invalid SLMRUN01 fidelity {fidelity}"));
+    }
+    if portable > 1 {
+        return Err(format!("invalid SLMRUN01 portable flag {portable}"));
+    }
+    pos += 18;
+    let events_len = read_u32_le(body, pos)? as usize;
+    pos += 4;
+    // Each serialized RunEvent is 34 bytes: task_id(4) + kind(2) + target_id(4) + seq(8) + arg_hash(8) + value(8).
+    let events_bytes = events_len
+        .checked_mul(34)
+        .ok_or_else(|| "SLMRUN01 event count overflows size".to_owned())?;
+    let events_end = pos
+        .checked_add(events_bytes)
+        .filter(|&p| p <= body.len())
+        .ok_or_else(|| "truncated SLMRUN01 events".to_owned())?;
+    while pos < events_end {
+        let kind_raw = read_u16_le(body, pos + 4)?;
+        let target_id = read_u32_le(body, pos + 6)?;
+        let kind_name = slmrun01_event_kind_name(kind_raw)
+            .ok_or_else(|| format!("unknown SLMRUN01 event kind {kind_raw}"))?;
+        profile.record_func(format!("slimerun.{kind_name}.{target_id}"), 1);
+        pos += 34;
+    }
+    Ok(profile)
 }
 
 /// Counts recorded HTTP responses and DB sites inside a `SLMRUN02` archive for

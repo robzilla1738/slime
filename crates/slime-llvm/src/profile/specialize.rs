@@ -20,8 +20,8 @@ use super::pgo::is_value_profile_scalar;
 
 const MIN_VALUE_HITS: u64 = 16;
 const MIN_SHARE_PCT: u64 = 80;
-const MAX_GUARDED_SPECS: usize = 16;
-const MAX_SPEC_BLOCKS: usize = 40;
+const MAX_GUARDED_SPECS: usize = 8;
+const MAX_SPEC_BLOCKS: usize = 16;
 
 /// Entry guard branch-weight and hot-clone metadata returned for `PgoApply`.
 #[derive(Clone, Debug, PartialEq, Eq)]

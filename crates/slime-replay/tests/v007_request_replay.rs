@@ -416,3 +416,21 @@ fn rewind_proof_diff_and_history_minimization_cover_core_guarantees() {
     assert_eq!(redacted_b.get("card_number").and_then(Json::as_str), Some("<REDACTED>"));
     let _ = EXIT_PASS;
 }
+
+#[test]
+fn request_header_target_triple_roundtrip_and_default_omission() {
+    let empty_hdr = RequestHeader::default();
+    assert!(empty_hdr.target_triple.is_empty());
+    assert!(empty_hdr.to_json().get("target_triple").is_none());
+    let decoded_empty = RequestHeader::from_json(&empty_hdr.to_json()).expect("decode legacy header");
+    assert_eq!(decoded_empty.target_triple, "");
+
+    let hdr = RequestHeader {
+        target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+        ..RequestHeader::default()
+    };
+    let arch = RequestArchive::new(hdr);
+    let raw = arch.encode().expect("encode SLMRUN02 with target_triple");
+    let decoded = RequestArchive::decode(&raw).expect("decode SLMRUN02 with target_triple");
+    assert_eq!(decoded.header.target_triple, "x86_64-unknown-linux-gnu");
+}

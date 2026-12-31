@@ -37,7 +37,25 @@ def sha256_file(path: Path) -> str:
 
 
 def git_rev(repo: Path) -> str:
-    return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    try:
+        return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+    except subprocess.CalledProcessError:
+        return "unknown"
+
+
+def find_llvm_profdata() -> str | None:
+    for cand in ("llvm-profdata", "llvm-profdata-23", "llvm-profdata-22", "llvm-profdata-21"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(["xcrun", "--find", "llvm-profdata"], text=True, stderr=subprocess.DEVNULL).strip()
+            if out:
+                return out
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            pass
+    return None
 
 
 def pick_port() -> int:
@@ -279,10 +297,38 @@ def evaluate_service(repo: Path, slime: Path, service: str, work: Path, day1_n: 
     d1_reqs = shop_workload(1, day1_n) if service == "shop" else order_workload(1, day1_n)
     d2_reqs = shop_workload(2, day2_n) if service == "shop" else order_workload(2, day2_n)
     pgo_path = work / f"{service}_day1.pgo"
+    profraw_path = work / f"{service}_day1.profraw"
+    profdata_path = work / f"{service}_day1.pgo.profdata"
 
-    run_sequence(service, gen_bin, work, d1_reqs, "train", {"SLIME_PGO_OUT": str(pgo_path)})
+    run_sequence(
+        service,
+        gen_bin,
+        work,
+        d1_reqs,
+        "train",
+        {"SLIME_PGO_OUT": str(pgo_path), "LLVM_PROFILE_FILE": str(profraw_path)},
+    )
     if not pgo_path.is_file():
         raise RuntimeError(f"{service}: instrumented run did not write {pgo_path}")
+
+    c_pgo_status = "none"
+    profdata_tool = find_llvm_profdata()
+    if profraw_path.is_file() and profraw_path.stat().st_size > 0:
+        if profdata_tool:
+            merge = subprocess.run(
+                [profdata_tool, "merge", "-o", str(profdata_path), str(profraw_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if merge.returncode == 0 and profdata_path.is_file():
+                c_pgo_status = "applied"
+            else:
+                c_pgo_status = f"merge_failed:{merge.returncode}"
+        else:
+            c_pgo_status = "missing_llvm_profdata"
+    elif profdata_tool is None:
+        c_pgo_status = "missing_profraw_and_tool"
 
     tuned_bin, tuned_rep = build_variant(slime, src, work / f"{service}_tuned", ["--pgo-use", str(pgo_path)])
 
@@ -321,7 +367,9 @@ def evaluate_service(repo: Path, slime: Path, service: str, work: Path, day1_n: 
         "base_bytes": base_rep["raw_bytes"],
         "tuned_sha256": sha256_file(tuned_bin),
         "tuned_bytes": tuned_rep["raw_bytes"],
+        "size_delta_pct": round((tuned_rep["raw_bytes"] - base_rep["raw_bytes"]) / base_rep["raw_bytes"] * 100.0 if base_rep["raw_bytes"] else 0.0, 2),
         "pgo_sha256": tuned_rep.get("pgo_sha256", sha256_file(pgo_path)),
+        "c_pgo_profdata": c_pgo_status,
         "day1_requests": len(d1_reqs),
         "day2_requests": len(d2_reqs),
         "day2_all_answers_identical": True,
