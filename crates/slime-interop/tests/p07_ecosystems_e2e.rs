@@ -167,20 +167,24 @@ fn build_shared_core(dir: &Path, module: &ExportModule) -> PathBuf {
     fs::write(dir.join("p07core.h"), &hdr).expect("write p07core.h");
     fs::write(dir.join("slime_p07_conformance.h"), emit_conformance_c_header()).expect("write conf h");
     fs::write(dir.join("p07core.c"), core_c_impl()).expect("write p07core.c");
-    let lib = dir.join(dylib_name("p07core"));
+    build_shared_module(dir, module)
+}
+
+fn build_shared_module(dir: &Path, module: &ExportModule) -> PathBuf {
+    let lib = dir.join(dylib_name(&module.name));
     let mut cc = Command::new("clang");
     cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
     if cfg!(windows) {
-        let implib = dir.join("p07core.lib");
-        cc.arg(format!("-Wl,/implib:{}", implib.display()));
-        for sym in ["slime_scale_and_sum", "slime_million_sum", "slime_stream_decode_bytes"] {
-            cc.arg(format!("-Wl,/EXPORT:{sym}"));
+        let implib = lib.with_extension("lib");
+        cc.arg("-Xlinker").arg(format!("/implib:{}", implib.display()));
+        for function in &module.functions {
+            cc.arg("-Xlinker").arg(format!("/EXPORT:{}", function.export_symbol));
         }
     } else {
         cc.arg("-fPIC");
     }
     let out = cc
-        .arg(dir.join("p07core.c"))
+        .arg(dir.join(format!("{}.c", module.name)))
         .arg("-o")
         .arg(&lib)
         .output()
@@ -190,6 +194,20 @@ fn build_shared_core(dir: &Path, module: &ExportModule) -> PathBuf {
         "clang shared build failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    if cfg!(windows) {
+        assert!(lib.with_extension("lib").is_file(), "missing import library for {lib:?}");
+        let exports = run_cmd(
+            Command::new("llvm-readobj").arg("--coff-exports").arg(&lib),
+            "inspect DLL exports",
+        );
+        for function in &module.functions {
+            let symbol = &function.export_symbol;
+            assert!(
+                exports.lines().any(|s| s.trim().strip_prefix("Name: ") == Some(symbol.as_str())),
+                "missing {symbol} in {lib:?}: {exports}"
+            );
+        }
+    }
     lib
 }
 
@@ -2259,19 +2277,7 @@ void i06_complete_once(SlimeAsyncCompletion_U64 ac, uint64_t val) {
 }
 "#;
     fs::write(dir.0.join("i06rich.c"), c_impl).expect("write c");
-    let lib = dir.0.join(dylib_name("i06rich"));
-    let mut rich_cc = Command::new("clang");
-    rich_cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
-    if !cfg!(windows) {
-        rich_cc.arg("-fPIC");
-    }
-    run_cmd(
-        rich_cc
-            .arg(dir.0.join("i06rich.c"))
-            .arg("-o")
-            .arg(&lib),
-        "compile libi06rich",
-    );
+    let lib = build_shared_module(&dir.0, &m);
 
     // 1. Python live run (Tuple, Option, Result, payload Enum, Callback w/ gc.collect + drop_ctx once, AsyncCompletion).
     if has_tool("python3") {
