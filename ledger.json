@@ -1007,6 +1007,14 @@
    "reviewer": "helium-maple",
    "second": "helium-spruce"
   },
+  "Q05": {
+   "at": "2026-12-31T22:11:20Z",
+   "author": "helium-k02",
+   "commit": "152510dad32e25de9c6b4ee9a315cd71de9a9914",
+   "evidence": "docs/v0.1.0/evidence/orders/Q05/README.md",
+   "open": "people: five pilot users",
+   "reviewer": "helium-maple"
+  },
   "Q06": {
    "at": "2026-12-31T20:51:00Z",
    "author": "helium-k01",
@@ -1394,22 +1402,5 @@
    "second": "helium-birch"
   }
  },
- "review": {
-  "Q05": {
-   "agent": "helium-k02",
-   "branch": "v0.1.0/work/Q05-teach-from-working-applications",
-   "commit": "ff0e28494d007f035b532eacb05f995f37893fcf",
-   "evidence": "docs/v0.1.0/evidence/orders/Q05/README.md",
-   "since": "2026-12-31T22:01:23Z",
-   "submitted": "2026-12-31T22:06:54Z",
-   "writes": [
-    "crates/slime-diagnostics/src/explain.rs",
-    "docs/book",
-    "docs/spec/00-overview.md",
-    "docs/spec/generated",
-    "docs/v0.1.0/evidence/orders/Q05",
-    "tools/q05"
-   ]
-  }
- }
+ "review": {}
 }
