@@ -1031,6 +1031,8 @@ fn p07_abi_v1_ts_envelopes_compile_and_run_in_node() {
     };
     let dts = emit_ts_declarations(&m, &TsEmitOptions::default()).expect("dts");
     let mjs = emit_mjs_wrapper(&m, &TsEmitOptions::default()).expect("mjs");
+    assert!(dts.contains("/// <reference lib=\"esnext.disposable\" />"));
+    assert!(!mjs.contains("/// <reference"));
     assert!(dts.contains("AbortSignal"));
     assert!(mjs.contains("AbortSignal"));
     assert!(mjs.contains("FinalizationRegistry"));
