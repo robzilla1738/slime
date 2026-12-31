@@ -1,0 +1,1 @@
+{"schema_version":1,"files":1,"rules_source":"packages/slime_lints/src/lib.slime","rules_executed":10,"error_count":0,"finding_count":0,"findings":[]}

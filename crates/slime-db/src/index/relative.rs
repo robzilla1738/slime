@@ -361,6 +361,28 @@ impl Navigation {
         self.containing(offset).next()
     }
 
+    /// Returns locations matching `key` without materializing/sorting all 1M-line rows.
+    pub fn find_by_key(&self, key: &str) -> Vec<crate::index::Location> {
+        let mut out = Vec::new();
+        for decl in &self.declarations {
+            for o in &decl.rows.occurrences {
+                if o.key == key {
+                    let mut span = o.span;
+                    if decl.relative {
+                        span.start = decl.base.checked_add(span.start).expect("validated start");
+                        span.end = decl.base.checked_add(span.end).expect("validated end");
+                    }
+                    out.push(crate::index::Location {
+                        file: span.file,
+                        span,
+                    });
+                }
+            }
+        }
+        out.sort_unstable_by_key(|l| (l.file.0, l.span.start, l.span.end));
+        out
+    }
+
     pub fn at(&self, offset: u32) -> impl Iterator<Item = &NavigationRows> {
         // Out-of-owner synthetic ranges need the complete coordinate index.
         self.has_unowned.then(|| self.all()).into_iter().chain(

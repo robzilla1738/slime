@@ -2,10 +2,10 @@
 //! `reduce`, `scatter`, `render`, `step_boundary`) into [`slime_mir::graph::ComputeGraph`],
 //! and compile two-stage GPU pipelines directly from a single Slime source file.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use slime_gpu::{compile_gpu_module, BackendLimits, CompiledGpuBundle, CompileOptions, GpuModule};
-use slime_hir::{HirBlock, HirExpr, HirExprKind, HirFn, HirModule, HirStmtKind, Resolution};
+use slime_hir::{DefId, HirBlock, HirExpr, HirExprKind, HirFn, HirModule, HirStmtKind, Resolution};
 use slime_mir::graph::{
     BufferAccess, BufferDecl, BufferHandle, BufferId, BufferLayoutKind, BufferLifetime,
     BufferShape, BufferValue, ComputeGraph, EdgeAccess, GraphDiagnostic, GraphNode, GraphOp,
@@ -132,6 +132,8 @@ pub fn lower_explicit_pipeline(
         env.insert(p.name.clone(), handle);
     }
 
+    let mut visiting = HashSet::new();
+    visiting.insert(hfn.def_id);
     let tail_handle = hfn.body.as_ref().and_then(|body| {
         lower_pipeline_block(
             hir,
@@ -142,6 +144,8 @@ pub fn lower_explicit_pipeline(
             &mut env,
             &mut current_step,
             &mut last_node_in_step,
+            &mut visiting,
+            false,
         )
     });
 
@@ -173,30 +177,65 @@ fn lower_pipeline_block(
     env: &mut HashMap<String, BufferHandle>,
     step: &mut StepId,
     prev_node: &mut Option<NodeId>,
+    visiting: &mut HashSet<DefId>,
+    strict: bool,
 ) -> Option<BufferHandle> {
     for stmt in &block.stmts {
         match &stmt.kind {
             HirStmtKind::Let { pattern, init, .. } => {
-                if let Some(handle) = lower_pipeline_expr(
-                    hir, mir, init, graph, env, step, prev_node,
-                ) {
-                    if let slime_hir::HirPatternKind::Binding { name, .. } = &pattern.kind {
-                        env.insert(name.clone(), handle);
+                let Some(handle) =
+                    lower_pipeline_expr(hir, mir, init, graph, env, step, prev_node, visiting)
+                else {
+                    if strict {
+                        return None;
                     }
+                    continue;
+                };
+                if let slime_hir::HirPatternKind::Binding { name, .. } = &pattern.kind {
+                    env.insert(name.clone(), handle);
+                } else if strict {
+                    return None;
                 }
             }
             HirStmtKind::Expr { expr, .. } => {
-                let _ = lower_pipeline_expr(hir, mir, expr, graph, env, step, prev_node);
+                if lower_pipeline_expr(hir, mir, expr, graph, env, step, prev_node, visiting)
+                    .is_none()
+                    && strict
+                {
+                    return None;
+                }
             }
-            _ => {}
+            _ => {
+                if strict {
+                    return None;
+                }
+            }
         }
     }
     block
         .tail
         .as_ref()
-        .and_then(|tail| lower_pipeline_expr(hir, mir, tail, graph, env, step, prev_node))
+        .and_then(|tail| lower_pipeline_expr(hir, mir, tail, graph, env, step, prev_node, visiting))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_or_lower_buf_expr(
+    hir: &HirModule,
+    mir: &Module,
+    expr: &HirExpr,
+    graph: &mut ComputeGraph,
+    env: &mut HashMap<String, BufferHandle>,
+    step: &mut StepId,
+    prev_node: &mut Option<NodeId>,
+    visiting: &mut HashSet<DefId>,
+) -> Option<BufferHandle> {
+    if let Some(h) = resolve_buf_expr(expr, env) {
+        return Some(h);
+    }
+    lower_pipeline_expr(hir, mir, expr, graph, env, step, prev_node, visiting)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lower_pipeline_expr(
     hir: &HirModule,
     mir: &Module,
@@ -205,6 +244,7 @@ fn lower_pipeline_expr(
     env: &mut HashMap<String, BufferHandle>,
     step: &mut StepId,
     prev_node: &mut Option<NodeId>,
+    visiting: &mut HashSet<DefId>,
 ) -> Option<BufferHandle> {
     if let HirExprKind::MethodCall {
         base,
@@ -218,7 +258,8 @@ fn lower_pipeline_expr(
             let span = to_mir_span(expr.span);
             if method == "dispatch" && args.len() >= 3 {
                 let kernel_id = resolve_fn_id(&args[0].value, hir, mir)?;
-                let input = resolve_buf_expr(&args[2].value, env)?;
+                let input =
+                    resolve_or_lower_buf_expr(hir, mir, &args[2].value, graph, env, step, prev_node, visiting)?;
                 let out_buf = graph.add_buffer(BufferDecl {
                     id: BufferId(0),
                     name: format!("dispatch_{}", graph.nodes.len()),
@@ -258,7 +299,8 @@ fn lower_pipeline_expr(
             if method == "draw_instanced" && args.len() >= 3 {
                 let vert_id = resolve_fn_id(&args[0].value, hir, mir)?;
                 let frag_id = resolve_fn_id(&args[1].value, hir, mir)?;
-                let verts = resolve_buf_expr(&args[2].value, env)?;
+                let verts =
+                    resolve_or_lower_buf_expr(hir, mir, &args[2].value, graph, env, step, prev_node, visiting)?;
                 let out_buf = graph.add_buffer(BufferDecl {
                     id: BufferId(0),
                     name: format!("frame_{}", graph.nodes.len()),
@@ -304,6 +346,37 @@ fn lower_pipeline_expr(
                 *prev_node = Some(nid);
                 return Some(out_h);
             }
+        } else {
+            let span = to_mir_span(expr.span);
+            let input =
+                resolve_or_lower_buf_expr(hir, mir, base, graph, env, step, prev_node, visiting)?;
+            match method.as_str() {
+                "map" if !args.is_empty() => {
+                    let kernel = resolve_fn_id(&args[0].value, hir, mir)?;
+                    let uniforms = parse_uniform_literals(&args[1..])?;
+                    return Some(emit_map_node(graph, mir, kernel, input, uniforms, step, prev_node, span));
+                }
+                "zip" if args.len() >= 2 => {
+                    let other = resolve_or_lower_buf_expr(
+                        hir, mir, &args[0].value, graph, env, step, prev_node, visiting,
+                    )?;
+                    let kernel = resolve_fn_id(&args[1].value, hir, mir)?;
+                    let uniforms = parse_uniform_literals(&args[2..])?;
+                    return Some(emit_zip_node(graph, mir, kernel, vec![input, other], uniforms, step, prev_node, span));
+                }
+                "filter" if !args.is_empty() => {
+                    let predicate = resolve_fn_id(&args[0].value, hir, mir)?;
+                    let uniforms = parse_uniform_literals(&args[1..])?;
+                    return Some(emit_filter_node(graph, mir, predicate, input, uniforms, step, prev_node, span));
+                }
+                "scan" if args.is_empty() => {
+                    return Some(emit_scan_node(graph, input, step, prev_node, span));
+                }
+                "reduce" if args.is_empty() => {
+                    return Some(emit_reduce_node(graph, input, step, prev_node, span));
+                }
+                _ => return None,
+            }
         }
     }
 
@@ -317,7 +390,9 @@ fn lower_pipeline_expr(
     let span = to_mir_span(expr.span);
     match callee_name {
         "step_boundary" | "next_step" => {
-            let src = resolve_buf_expr(&args.first()?.value, env)?;
+            let src = resolve_or_lower_buf_expr(
+                hir, mir, &args.first()?.value, graph, env, step, prev_node, visiting,
+            )?;
             let next_step = StepId(step.0 + 1);
             let dst = BufferHandle::new(src.id, src.version.0 + 1);
             if let Some(decl) = graph.buffers.get_mut(src.id.index()) {
@@ -334,167 +409,51 @@ fn lower_pipeline_expr(
             Some(dst)
         }
         "map" | "pipeline_map" => {
-            let input = resolve_buf_expr(&args.first()?.value, env)?;
+            let input = resolve_or_lower_buf_expr(
+                hir, mir, &args.first()?.value, graph, env, step, prev_node, visiting,
+            )?;
             let kernel = resolve_fn_id(&args.get(1)?.value, hir, mir)?;
-            let out_ty = mir.functions[kernel.index()].ret_ty.clone();
-            let out_h = new_stage_buffer(graph, "map", out_ty, BufferShape::Dynamic1D { max_len: None }, span);
-            let after = prev_node.iter().copied().collect();
-            let nid = graph.add_node(GraphNode {
-                id: NodeId(0),
-                name: format!("map_{}", mir.functions[kernel.index()].name),
-                step: *step,
-                op: GraphOp::Map {
-                    kernel,
-                    input,
-                    uniforms: Vec::new(),
-                },
-                inputs: vec![EdgeAccess::read(input, span)],
-                outputs: vec![EdgeAccess::write(out_h, span)],
-                after,
-                shape: BufferShape::Dynamic1D { max_len: None },
-                layout: BufferLayoutKind::Std430,
-                numeric: NumericPolicy::default(),
-                ordering: OrderingPolicy::Elementwise,
-                traps: TrapPolicy::default(),
-                purity: PurityContract::Pure,
-                lifetime: BufferLifetime::Transient,
-                span,
-            });
-            *prev_node = Some(nid);
-            Some(out_h)
+            let uniforms = parse_uniform_literals(&args[2..])?;
+            Some(emit_map_node(graph, mir, kernel, input, uniforms, step, prev_node, span))
         }
         "zip" | "pipeline_zip" => {
-            let a = resolve_buf_expr(&args.first()?.value, env)?;
-            let b = resolve_buf_expr(&args.get(1)?.value, env)?;
+            let a = resolve_or_lower_buf_expr(
+                hir, mir, &args.first()?.value, graph, env, step, prev_node, visiting,
+            )?;
+            let b = resolve_or_lower_buf_expr(
+                hir, mir, &args.get(1)?.value, graph, env, step, prev_node, visiting,
+            )?;
             let kernel = resolve_fn_id(&args.get(2)?.value, hir, mir)?;
-            let out_ty = mir.functions[kernel.index()].ret_ty.clone();
-            let out_h = new_stage_buffer(graph, "zip", out_ty, BufferShape::Dynamic1D { max_len: None }, span);
-            let after = prev_node.iter().copied().collect();
-            let nid = graph.add_node(GraphNode {
-                id: NodeId(0),
-                name: format!("zip_{}", mir.functions[kernel.index()].name),
-                step: *step,
-                op: GraphOp::Zip {
-                    kernel,
-                    inputs: vec![a, b],
-                    uniforms: Vec::new(),
-                },
-                inputs: vec![EdgeAccess::read(a, span), EdgeAccess::read(b, span)],
-                outputs: vec![EdgeAccess::write(out_h, span)],
-                after,
-                shape: BufferShape::Dynamic1D { max_len: None },
-                layout: BufferLayoutKind::Std430,
-                numeric: NumericPolicy::default(),
-                ordering: OrderingPolicy::Elementwise,
-                traps: TrapPolicy::default(),
-                purity: PurityContract::Pure,
-                lifetime: BufferLifetime::Transient,
-                span,
-            });
-            *prev_node = Some(nid);
-            Some(out_h)
+            let uniforms = parse_uniform_literals(&args[3..])?;
+            Some(emit_zip_node(graph, mir, kernel, vec![a, b], uniforms, step, prev_node, span))
         }
         "filter" | "stable_filter" | "pipeline_filter" => {
-            let input = resolve_buf_expr(&args.first()?.value, env)?;
+            let input = resolve_or_lower_buf_expr(
+                hir, mir, &args.first()?.value, graph, env, step, prev_node, visiting,
+            )?;
             let predicate = resolve_fn_id(&args.get(1)?.value, hir, mir)?;
-            let elem_ty = graph
-                .buffer(input.id)
-                .map_or(Type::F32, |d| d.elem_ty.clone());
-            let out_h = new_stage_buffer(graph, "filter", elem_ty, BufferShape::Dynamic1D { max_len: None }, span);
-            let after = prev_node.iter().copied().collect();
-            let nid = graph.add_node(GraphNode {
-                id: NodeId(0),
-                name: format!("filter_{}", mir.functions[predicate.index()].name),
-                step: *step,
-                op: GraphOp::Filter {
-                    predicate,
-                    input,
-                    stable: true,
-                    uniforms: Vec::new(),
-                },
-                inputs: vec![EdgeAccess::read(input, span)],
-                outputs: vec![EdgeAccess::write(out_h, span)],
-                after,
-                shape: BufferShape::Dynamic1D { max_len: None },
-                layout: BufferLayoutKind::Std430,
-                numeric: NumericPolicy::default(),
-                ordering: OrderingPolicy::Stable,
-                traps: TrapPolicy::default(),
-                purity: PurityContract::Pure,
-                lifetime: BufferLifetime::Transient,
-                span,
-            });
-            *prev_node = Some(nid);
-            Some(out_h)
+            let uniforms = parse_uniform_literals(&args[2..])?;
+            Some(emit_filter_node(graph, mir, predicate, input, uniforms, step, prev_node, span))
         }
         "scan" | "prefix_scan" | "pipeline_scan" => {
-            let input = resolve_buf_expr(&args.first()?.value, env)?;
-            let elem_ty = graph
-                .buffer(input.id)
-                .map_or(Type::I32, |d| d.elem_ty.clone());
-            let identity = zero_identity_for_ty(&elem_ty);
-            let out_h = new_stage_buffer(graph, "scan", elem_ty, BufferShape::Dynamic1D { max_len: None }, span);
-            let after = prev_node.iter().copied().collect();
-            let nid = graph.add_node(GraphNode {
-                id: NodeId(0),
-                name: "prefix_scan".into(),
-                step: *step,
-                op: GraphOp::PrefixScan {
-                    input,
-                    op: ScanReduceOp::Add,
-                    exclusive: false,
-                    identity,
-                },
-                inputs: vec![EdgeAccess::read(input, span)],
-                outputs: vec![EdgeAccess::write(out_h, span)],
-                after,
-                shape: BufferShape::Dynamic1D { max_len: None },
-                layout: BufferLayoutKind::Std430,
-                numeric: NumericPolicy::default(),
-                ordering: OrderingPolicy::Associative,
-                traps: TrapPolicy::default(),
-                purity: PurityContract::Pure,
-                lifetime: BufferLifetime::Transient,
-                span,
-            });
-            *prev_node = Some(nid);
-            Some(out_h)
+            let input = resolve_or_lower_buf_expr(
+                hir, mir, &args.first()?.value, graph, env, step, prev_node, visiting,
+            )?;
+            Some(emit_scan_node(graph, input, step, prev_node, span))
         }
         "reduce" | "pipeline_reduce" => {
-            let input = resolve_buf_expr(&args.first()?.value, env)?;
-            let elem_ty = graph
-                .buffer(input.id)
-                .map_or(Type::I32, |d| d.elem_ty.clone());
-            let identity = zero_identity_for_ty(&elem_ty);
-            let out_h = new_stage_buffer(graph, "reduce", elem_ty, BufferShape::Scalar, span);
-            let after = prev_node.iter().copied().collect();
-            let nid = graph.add_node(GraphNode {
-                id: NodeId(0),
-                name: "reduce".into(),
-                step: *step,
-                op: GraphOp::Reduce {
-                    input,
-                    op: ScanReduceOp::Add,
-                    identity,
-                },
-                inputs: vec![EdgeAccess::read(input, span)],
-                outputs: vec![EdgeAccess::write(out_h, span)],
-                after,
-                shape: BufferShape::Scalar,
-                layout: BufferLayoutKind::Packed,
-                numeric: NumericPolicy::default(),
-                ordering: OrderingPolicy::Deterministic,
-                traps: TrapPolicy::default(),
-                purity: PurityContract::Pure,
-                lifetime: BufferLifetime::Output,
-                span,
-            });
-            *prev_node = Some(nid);
-            Some(out_h)
+            let input = resolve_or_lower_buf_expr(
+                hir, mir, &args.first()?.value, graph, env, step, prev_node, visiting,
+            )?;
+            Some(emit_reduce_node(graph, input, step, prev_node, span))
         }
         "scatter" | "pipeline_scatter" => {
-            let values = resolve_buf_expr(&args.first()?.value, env)?;
-            let indices = resolve_buf_expr(&args.get(1)?.value, env)?;
+            let values = resolve_or_lower_buf_expr(
+                hir, mir, &args.first()?.value, graph, env, step, prev_node, visiting,
+            )?;
+            let indices = resolve_or_lower_buf_expr(
+                hir, mir, &args.get(1)?.value, graph, env, step, prev_node, visiting,
+            )?;
             let target_len = args
                 .get(2)
                 .and_then(|a| parse_u64_literal(&a.value))
@@ -541,7 +500,9 @@ fn lower_pipeline_expr(
         "render" | "pipeline_render" => {
             let vertex = resolve_fn_id(&args.first()?.value, hir, mir)?;
             let fragment = resolve_fn_id(&args.get(1)?.value, hir, mir)?;
-            let vertices = resolve_buf_expr(&args.get(2)?.value, env)?;
+            let vertices = resolve_or_lower_buf_expr(
+                hir, mir, &args.get(2)?.value, graph, env, step, prev_node, visiting,
+            )?;
             let out_h = new_stage_buffer(
                 graph,
                 "render",
@@ -583,6 +544,327 @@ fn lower_pipeline_expr(
             *prev_node = Some(nid);
             Some(out_h)
         }
+        _ => lower_ordinary_call(hir, mir, callee, args, graph, env, step, prev_node, visiting, span),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_map_node(
+    graph: &mut ComputeGraph,
+    mir: &Module,
+    kernel: FuncId,
+    input: BufferHandle,
+    uniforms: Vec<BufferValue>,
+    step: &StepId,
+    prev_node: &mut Option<NodeId>,
+    span: MirSpan,
+) -> BufferHandle {
+    let out_ty = mir.functions[kernel.index()].ret_ty.clone();
+    let out_h = new_stage_buffer(graph, "map", out_ty, BufferShape::Dynamic1D { max_len: None }, span);
+    let after = prev_node.iter().copied().collect();
+    let nid = graph.add_node(GraphNode {
+        id: NodeId(0),
+        name: format!("map_{}", mir.functions[kernel.index()].name),
+        step: *step,
+        op: GraphOp::Map { kernel, input, uniforms },
+        inputs: vec![EdgeAccess::read(input, span)],
+        outputs: vec![EdgeAccess::write(out_h, span)],
+        after,
+        shape: BufferShape::Dynamic1D { max_len: None },
+        layout: BufferLayoutKind::Std430,
+        numeric: NumericPolicy::default(),
+        ordering: OrderingPolicy::Elementwise,
+        traps: TrapPolicy::default(),
+        purity: PurityContract::Pure,
+        lifetime: BufferLifetime::Transient,
+        span,
+    });
+    *prev_node = Some(nid);
+    out_h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_zip_node(
+    graph: &mut ComputeGraph,
+    mir: &Module,
+    kernel: FuncId,
+    inputs: Vec<BufferHandle>,
+    uniforms: Vec<BufferValue>,
+    step: &StepId,
+    prev_node: &mut Option<NodeId>,
+    span: MirSpan,
+) -> BufferHandle {
+    let out_ty = mir.functions[kernel.index()].ret_ty.clone();
+    let out_h = new_stage_buffer(graph, "zip", out_ty, BufferShape::Dynamic1D { max_len: None }, span);
+    let edge_inputs = inputs.iter().map(|&h| EdgeAccess::read(h, span)).collect();
+    let after = prev_node.iter().copied().collect();
+    let nid = graph.add_node(GraphNode {
+        id: NodeId(0),
+        name: format!("zip_{}", mir.functions[kernel.index()].name),
+        step: *step,
+        op: GraphOp::Zip { kernel, inputs, uniforms },
+        inputs: edge_inputs,
+        outputs: vec![EdgeAccess::write(out_h, span)],
+        after,
+        shape: BufferShape::Dynamic1D { max_len: None },
+        layout: BufferLayoutKind::Std430,
+        numeric: NumericPolicy::default(),
+        ordering: OrderingPolicy::Elementwise,
+        traps: TrapPolicy::default(),
+        purity: PurityContract::Pure,
+        lifetime: BufferLifetime::Transient,
+        span,
+    });
+    *prev_node = Some(nid);
+    out_h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_filter_node(
+    graph: &mut ComputeGraph,
+    mir: &Module,
+    predicate: FuncId,
+    input: BufferHandle,
+    uniforms: Vec<BufferValue>,
+    step: &StepId,
+    prev_node: &mut Option<NodeId>,
+    span: MirSpan,
+) -> BufferHandle {
+    let elem_ty = graph
+        .buffer(input.id)
+        .map_or(Type::F32, |d| d.elem_ty.clone());
+    let out_h = new_stage_buffer(graph, "filter", elem_ty, BufferShape::Dynamic1D { max_len: None }, span);
+    let after = prev_node.iter().copied().collect();
+    let nid = graph.add_node(GraphNode {
+        id: NodeId(0),
+        name: format!("filter_{}", mir.functions[predicate.index()].name),
+        step: *step,
+        op: GraphOp::Filter { predicate, input, stable: true, uniforms },
+        inputs: vec![EdgeAccess::read(input, span)],
+        outputs: vec![EdgeAccess::write(out_h, span)],
+        after,
+        shape: BufferShape::Dynamic1D { max_len: None },
+        layout: BufferLayoutKind::Std430,
+        numeric: NumericPolicy::default(),
+        ordering: OrderingPolicy::Stable,
+        traps: TrapPolicy::default(),
+        purity: PurityContract::Pure,
+        lifetime: BufferLifetime::Transient,
+        span,
+    });
+    *prev_node = Some(nid);
+    out_h
+}
+
+fn emit_scan_node(
+    graph: &mut ComputeGraph,
+    input: BufferHandle,
+    step: &StepId,
+    prev_node: &mut Option<NodeId>,
+    span: MirSpan,
+) -> BufferHandle {
+    let elem_ty = graph
+        .buffer(input.id)
+        .map_or(Type::I32, |d| d.elem_ty.clone());
+    let identity = zero_identity_for_ty(&elem_ty);
+    let out_h = new_stage_buffer(graph, "scan", elem_ty, BufferShape::Dynamic1D { max_len: None }, span);
+    let after = prev_node.iter().copied().collect();
+    let nid = graph.add_node(GraphNode {
+        id: NodeId(0),
+        name: "prefix_scan".into(),
+        step: *step,
+        op: GraphOp::PrefixScan { input, op: ScanReduceOp::Add, exclusive: false, identity },
+        inputs: vec![EdgeAccess::read(input, span)],
+        outputs: vec![EdgeAccess::write(out_h, span)],
+        after,
+        shape: BufferShape::Dynamic1D { max_len: None },
+        layout: BufferLayoutKind::Std430,
+        numeric: NumericPolicy::default(),
+        ordering: OrderingPolicy::Associative,
+        traps: TrapPolicy::default(),
+        purity: PurityContract::Pure,
+        lifetime: BufferLifetime::Transient,
+        span,
+    });
+    *prev_node = Some(nid);
+    out_h
+}
+
+fn emit_reduce_node(
+    graph: &mut ComputeGraph,
+    input: BufferHandle,
+    step: &StepId,
+    prev_node: &mut Option<NodeId>,
+    span: MirSpan,
+) -> BufferHandle {
+    let elem_ty = graph
+        .buffer(input.id)
+        .map_or(Type::I32, |d| d.elem_ty.clone());
+    let identity = zero_identity_for_ty(&elem_ty);
+    let out_h = new_stage_buffer(graph, "reduce", elem_ty, BufferShape::Scalar, span);
+    let after = prev_node.iter().copied().collect();
+    let nid = graph.add_node(GraphNode {
+        id: NodeId(0),
+        name: "reduce".into(),
+        step: *step,
+        op: GraphOp::Reduce { input, op: ScanReduceOp::Add, identity },
+        inputs: vec![EdgeAccess::read(input, span)],
+        outputs: vec![EdgeAccess::write(out_h, span)],
+        after,
+        shape: BufferShape::Scalar,
+        layout: BufferLayoutKind::Packed,
+        numeric: NumericPolicy::default(),
+        ordering: OrderingPolicy::Deterministic,
+        traps: TrapPolicy::default(),
+        purity: PurityContract::Pure,
+        lifetime: BufferLifetime::Output,
+        span,
+    });
+    *prev_node = Some(nid);
+    out_h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_ordinary_call(
+    hir: &HirModule,
+    mir: &Module,
+    callee: &HirExpr,
+    args: &[slime_hir::HirCallArg],
+    graph: &mut ComputeGraph,
+    env: &mut HashMap<String, BufferHandle>,
+    step: &mut StepId,
+    prev_node: &mut Option<NodeId>,
+    visiting: &mut HashSet<DefId>,
+    span: MirSpan,
+) -> Option<BufferHandle> {
+    let did = match &callee.kind {
+        HirExprKind::Path { res: Resolution::Def(did), .. } => *did,
+        _ => return None,
+    };
+    let callee_fn = hir.fns.get(&did)?;
+    if callee_fn.params.len() != args.len() || args.is_empty() {
+        return None;
+    }
+    let saved_graph = graph.clone();
+    let saved_step = *step;
+    let saved_prev = *prev_node;
+    let restore = |graph: &mut ComputeGraph, step: &mut StepId, prev_node: &mut Option<NodeId>| {
+        *graph = saved_graph;
+        *step = saved_step;
+        *prev_node = saved_prev;
+    };
+    if callee_fn.attrs.is_cpu_gpu || callee_fn.attrs.gpu_stage.is_some() {
+        let mut buf_args = Vec::new();
+        let mut uniforms = Vec::new();
+        let mut saw_uniform = false;
+        for arg in args {
+            if !saw_uniform {
+                if let Some(u) = parse_buffer_value_literal(&arg.value) {
+                    saw_uniform = true;
+                    uniforms.push(u);
+                    continue;
+                }
+                let Some(h) = resolve_or_lower_buf_expr(
+                    hir, mir, &arg.value, graph, env, step, prev_node, visiting,
+                ) else {
+                    restore(graph, step, prev_node);
+                    return None;
+                };
+                buf_args.push(h);
+            } else {
+                let Some(u) = parse_buffer_value_literal(&arg.value) else {
+                    restore(graph, step, prev_node);
+                    return None;
+                };
+                uniforms.push(u);
+            }
+        }
+        let Some(kernel) = find_mir_fn(mir, &callee_fn.name) else {
+            restore(graph, step, prev_node);
+            return None;
+        };
+        return match buf_args.len() {
+            0 => {
+                restore(graph, step, prev_node);
+                None
+            }
+            1 => Some(emit_map_node(graph, mir, kernel, buf_args[0], uniforms, step, prev_node, span)),
+            _ => Some(emit_zip_node(graph, mir, kernel, buf_args, uniforms, step, prev_node, span)),
+        };
+    }
+    let body = callee_fn.body.as_ref()?;
+    if visiting.contains(&did) {
+        return None;
+    }
+    let mut child_env = HashMap::new();
+    for (param, arg) in callee_fn.params.iter().zip(args.iter()) {
+        let Some(h) = resolve_or_lower_buf_expr(
+            hir, mir, &arg.value, graph, env, step, prev_node, visiting,
+        ) else {
+            restore(graph, step, prev_node);
+            return None;
+        };
+        child_env.insert(param.name.clone(), h);
+    }
+    let nodes_before = graph.nodes.len();
+    visiting.insert(did);
+    let out = lower_pipeline_block(
+        hir, mir, callee_fn, body, graph, &mut child_env, step, prev_node, visiting, true,
+    );
+    visiting.remove(&did);
+    if graph.nodes.len() > nodes_before {
+        if let Some(h) = out {
+            return Some(h);
+        }
+    }
+    restore(graph, step, prev_node);
+    None
+}
+
+fn parse_uniform_literals(args: &[slime_hir::HirCallArg]) -> Option<Vec<BufferValue>> {
+    args.iter()
+        .map(|a| parse_buffer_value_literal(&a.value))
+        .collect()
+}
+
+fn parse_buffer_value_literal(expr: &HirExpr) -> Option<BufferValue> {
+    use slime_syntax::ast::Literal;
+    match &expr.kind {
+        HirExprKind::Literal(Literal::Bool(b)) => Some(BufferValue::Bool(*b)),
+        HirExprKind::Literal(Literal::Int { base, text, suffix }) => {
+            let clean: String = text.chars().filter(|c| *c != '_').collect();
+            let radix = match base {
+                slime_syntax::token::IntBase::Decimal => 10,
+                slime_syntax::token::IntBase::Hex => 16,
+                slime_syntax::token::IntBase::Binary => 2,
+                slime_syntax::token::IntBase::Octal => 8,
+            };
+            match suffix.as_deref() {
+                Some("i64") => i64::from_str_radix(&clean, radix).ok().map(BufferValue::I64),
+                Some("u32") => u32::from_str_radix(&clean, radix).ok().map(BufferValue::U32),
+                Some("u64") | Some("usize") => {
+                    u64::from_str_radix(&clean, radix).ok().map(BufferValue::U64)
+                }
+                _ => i32::from_str_radix(&clean, radix).ok().map(BufferValue::I32),
+            }
+        }
+        HirExprKind::Literal(Literal::Float { text, suffix }) => {
+            let clean: String = text.chars().filter(|c| *c != '_').collect();
+            match suffix.as_deref() {
+                Some("f64") => clean.parse::<f64>().ok().map(BufferValue::F64),
+                _ => clean.parse::<f32>().ok().map(BufferValue::F32),
+            }
+        }
+        HirExprKind::Unary {
+            op: slime_syntax::ast::UnaryOp::Neg,
+            expr: inner,
+        } => match parse_buffer_value_literal(inner)? {
+            BufferValue::I32(v) => v.checked_neg().map(BufferValue::I32),
+            BufferValue::I64(v) => v.checked_neg().map(BufferValue::I64),
+            BufferValue::F32(v) => Some(BufferValue::F32(-v)),
+            BufferValue::F64(v) => Some(BufferValue::F64(-v)),
+            _ => None,
+        },
         _ => None,
     }
 }

@@ -13,6 +13,7 @@ use crate::json::{obj, parse_json, JsonValue};
 use crate::transport::{read_message, write_message, TransportError};
 
 type CachedUriEntry = (Option<FileId>, Option<PathBuf>);
+type LintHook = Box<dyn Fn(&str) -> Result<JsonValue, String>>;
 
 /// Stateful LSP 3.17 language server powered directly by [`SlimeDb`].
 pub struct LspServer {
@@ -31,6 +32,7 @@ pub struct LspServer {
     // Bounded set of request IDs cancelled via `$/cancelRequest`.
     cancelled_ids: BTreeSet<String>,
     cancelled_order: VecDeque<String>,
+    lint_hook: Option<LintHook>,
     initialized: bool,
     shutdown_requested: bool,
 }
@@ -54,9 +56,15 @@ impl LspServer {
             buffer: slime_pkg::BufferSession::default(),
             cancelled_ids: BTreeSet::new(),
             cancelled_order: VecDeque::new(),
+            lint_hook: None,
             initialized: false,
             shutdown_requested: false,
         }
+    }
+
+    /// Installs an optional host callback executing Slime lint rules for `slime/lint`.
+    pub fn set_lint_hook(&mut self, hook: impl Fn(&str) -> Result<JsonValue, String> + 'static) {
+        self.lint_hook = Some(Box::new(hook));
     }
 
     /// Borrows the underlying incremental database (useful for tests/diagnostics).
@@ -224,7 +232,35 @@ impl LspServer {
                                     JsonValue::Array(vec![
                                         JsonValue::String("quickfix".to_string()),
                                         JsonValue::String("refactor".to_string()),
+                                        JsonValue::String("refactor.extract".to_string()),
+                                        JsonValue::String("refactor.inline".to_string()),
+                                        JsonValue::String("refactor.rewrite".to_string()),
+                                        JsonValue::String("source.organizeImports".to_string()),
                                     ]),
+                                )]),
+                            ),
+                            (
+                                "executeCommandProvider",
+                                obj([(
+                                    "commands",
+                                    JsonValue::Array(
+                                        [
+                                            "slime.extractFunction",
+                                            "slime.inline",
+                                            "slime.organizeImports",
+                                            "slime.moveModule",
+                                            "slime.moveMethod",
+                                            "slime.addMatchArms",
+                                            "slime.migrateApi",
+                                            "slime.explainType",
+                                            "slime.testExplorer",
+                                            "slime.profileFunction",
+                                            "slime.debugSession",
+                                        ]
+                                        .into_iter()
+                                        .map(|s| JsonValue::String(s.to_string()))
+                                        .collect(),
+                                    ),
                                 )]),
                             ),
                             (
@@ -352,14 +388,30 @@ impl LspServer {
             "textDocument/formatting" => (self.handle_req(id, params, Self::on_formatting), false),
             "textDocument/codeAction" => (self.handle_req(id, params, Self::on_code_action), false),
             "textDocument/codeLens" => (self.handle_req(id, params, Self::on_code_lens), false),
+            "workspace/executeCommand" => {
+                let out = id
+                    .map(|rid| match self.on_execute_command(params) {
+                        Ok(val) => vec![rpc_ok(rid, val)],
+                        Err(msg) => vec![rpc_error(rid, -32602, &msg)],
+                    })
+                    .unwrap_or_default();
+                (out, false)
+            }
             "slime/diagnosticsGrouped"
             | "slime/typeAtPoint"
+            | "slime/explainType"
             | "slime/expansionOrigin"
             | "slime/legalNextCalls"
             | "slime/ownerChain"
             | "slime/capabilityPaths"
             | "slime/affectedTests"
-            | "slime/snapshot" => {
+            | "slime/snapshot"
+            | "slime/refactorPreview"
+            | "slime/applyRefactor"
+            | "slime/lint"
+            | "slime/testExplorer"
+            | "slime/profile"
+            | "slime/debugConfig" => {
                 let out = id
                     .map(|rid| match self.unified_query(method, params) {
                         Ok(val) => vec![rpc_ok(rid, val)],
@@ -891,6 +943,19 @@ impl LspServer {
 
     fn on_rename(&self, params: &JsonValue) -> Result<JsonValue, String> {
         let (uri, line, col) = extract_text_pos(params).map_err(str::to_owned)?;
+        if let Some(expected_ver) = params
+            .get("expectedVersion")
+            .or_else(|| params.get("textDocument").and_then(|td| td.get("version")))
+            .and_then(JsonValue::as_u64)
+        {
+            if let Some(Some(actual_ver)) = self.open_versions.get(uri) {
+                if i64::from(*actual_ver) != expected_ver as i64 {
+                    return Err(format!(
+                        "stale editor version for `{uri}`: expected {expected_ver}, open version is {actual_ver}"
+                    ));
+                }
+            }
+        }
         let new_name = params
             .get("newName")
             .and_then(JsonValue::as_str)
@@ -1060,6 +1125,130 @@ impl LspServer {
                 );
                 parse_json(&json).map_err(|e| e.to_string())
             }
+            "slime/explainType" => {
+                let off = offset.unwrap_or(0);
+                match self.db.explain_inferred_type(fid, off) {
+                    Some(ex) => Ok(crate::json::ObjBuilder::new()
+                        .n("schema_version", 2.0)
+                        .str("label", ex.label)
+                        .str("type", ex.type_str)
+                        .str("rule", ex.rule)
+                        .strs("reasons", ex.reasons)
+                        .strs("declared_uses", ex.declared_uses)
+                        .strs("inferred_uses", ex.inferred_uses)
+                        .str("borrow_mode", ex.borrow_mode)
+                        .b("is_copy", ex.is_copy)
+                        .b("is_linear", ex.is_linear)
+                        .b("is_no_alloc", ex.is_no_alloc)
+                        .n("traps", ex.traps as f64)
+                        .n("allocs", ex.allocs as f64)
+                        .build()),
+                    None => Ok(JsonValue::Null),
+                }
+            }
+            "slime/refactorPreview" | "slime/applyRefactor" => {
+                if let Some(JsonValue::Object(exp_vers)) = p.get("expectedVersions") {
+                    for (doc_uri, v) in exp_vers {
+                        if let Some(want) = v.as_u64() {
+                            if let Some(Some(actual)) = self.open_versions.get(doc_uri) {
+                                if i64::from(*actual) != want as i64 {
+                                    return Err(format!(
+                                        "stale editor version for `{doc_uri}`: expected {want}, open version is {actual}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                let kind = p
+                    .get("kind")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| "missing refactor `kind`".to_owned())?;
+                let plan = self.build_refactor_plan(fid, src, kind, p, offset)?;
+                let apply = method == "slime/applyRefactor";
+                if apply {
+                    let expected_sha = match p.get("expectedSha256") {
+                        Some(JsonValue::Object(m)) => Some(
+                            m.iter()
+                                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                                .collect::<BTreeMap<_, _>>(),
+                        ),
+                        _ => None,
+                    };
+                    slime_db::apply_refactor_plan_checked(&plan, expected_sha.as_ref())?;
+                }
+                Ok(self.refactor_plan_to_json(uri, fid, src, &plan, apply))
+            }
+            "slime/lint" => {
+                let raw = self.db.file_path(fid).unwrap_or(uri);
+                let resolved = file_uri_to_path(raw)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| raw.to_owned());
+                if let Some(hook) = &self.lint_hook {
+                    hook(&resolved)
+                } else {
+                    Ok(obj([
+                        ("schema_version", JsonValue::Number(1.0)),
+                        ("rules_source", JsonValue::String("packages/slime_lints/src/lib.slime".to_owned())),
+                        ("findings", JsonValue::Array(Vec::new())),
+                    ]))
+                }
+            }
+            "slime/testExplorer" => {
+                let tests = self
+                    .db
+                    .test_explorer(Some(fid))
+                    .into_iter()
+                    .map(|t| {
+                        crate::json::ObjBuilder::new()
+                            .str("name", t.name)
+                            .str("path", t.path)
+                            .n("line", t.line as f64)
+                            .strs("needs", t.needs)
+                            .b("isProperty", t.is_property)
+                            .b("hasReplay", t.has_replay)
+                            .build()
+                    })
+                    .collect();
+                Ok(obj([("tests", JsonValue::Array(tests))]))
+            }
+            "slime/profile" => {
+                let fns = self
+                    .db
+                    .profile_summary(fid)
+                    .into_iter()
+                    .map(|f| {
+                        crate::json::ObjBuilder::new()
+                            .str("function", f.fn_name)
+                            .n("line", f.line as f64)
+                            .n("traps", f.traps as f64)
+                            .n("allocs", f.allocs as f64)
+                            .b("noAlloc", f.is_no_alloc)
+                            .s("growth", f.growth)
+                            .n("lineCount", f.line_count as f64)
+                            .n("maxNesting", f.max_nesting as f64)
+                            .build()
+                    })
+                    .collect();
+                Ok(obj([("functions", JsonValue::Array(fns))]))
+            }
+            "slime/debugConfig" => {
+                let path = self.db.file_path(fid).unwrap_or(uri);
+                Ok(crate::json::ObjBuilder::new()
+                    .s("type", "slime")
+                    .s("request", "launch")
+                    .str("name", format!("Debug {path}"))
+                    .s("program", "slime")
+                    .val(
+                        "args",
+                        JsonValue::Array(vec![
+                            JsonValue::String("dap".to_owned()),
+                            JsonValue::String("--live".to_owned()),
+                            JsonValue::String(path.to_owned()),
+                        ]),
+                    )
+                    .build())
+            }
             "slime/typeAtPoint"
             | "slime/expansionOrigin"
             | "slime/legalNextCalls"
@@ -1067,6 +1256,173 @@ impl LspServer {
             | "slime/capabilityPaths"
             | "slime/affectedTests" => unified_query_json(&self.db, fid, method, offset),
             _ => Err(format!("unknown slime query `{method}`")),
+        }
+    }
+
+    fn build_refactor_plan(
+        &self,
+        fid: FileId,
+        src: &str,
+        kind: &str,
+        p: &JsonValue,
+        offset: Option<u32>,
+    ) -> Result<slime_db::RefactorPlan, String> {
+        match kind {
+            "organize-imports" => self.db.plan_organize_imports(fid),
+            "add-match-arms" => self.db.plan_missing_match_arms(fid, offset.unwrap_or(0)),
+            "inline" => self.db.plan_inline(
+                fid,
+                offset.unwrap_or(0),
+                matches!(p.get("removeDef"), Some(JsonValue::Bool(true))),
+            ),
+            "extract-fn" => {
+                let (s, e) = if let Some(range) = p.get("range") {
+                    let st = extract_pos(range.get("start"))
+                        .and_then(|(l, c)| self.lsp_offset(fid, src, l, c))
+                        .ok_or("invalid extract range start")? as u32;
+                    let en = extract_pos(range.get("end"))
+                        .and_then(|(l, c)| self.lsp_offset(fid, src, l, c))
+                        .ok_or("invalid extract range end")? as u32;
+                    (st, en)
+                } else {
+                    (
+                        offset.ok_or("extract-fn requires offset or range")?,
+                        p.get("endOffset")
+                            .and_then(JsonValue::as_u64)
+                            .ok_or("extract-fn requires endOffset or range")? as u32,
+                    )
+                };
+                let new_name = p
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("extracted_fn");
+                self.db.plan_extract_function(fid, s, e, new_name)
+            }
+            "move-module" => {
+                let to = p
+                    .get("to")
+                    .and_then(JsonValue::as_str)
+                    .ok_or("move-module requires `to`")?;
+                self.db.plan_move_module(fid, to)
+            }
+            "move-method" => {
+                let to = p
+                    .get("to")
+                    .and_then(JsonValue::as_str)
+                    .ok_or("move-method requires `to`")?;
+                let target_type = p.get("targetType").and_then(JsonValue::as_str);
+                self.db
+                    .plan_move_method(fid, offset.unwrap_or(0), to, target_type)
+            }
+            other => Err(format!("unknown refactor kind `{other}`")),
+        }
+    }
+
+    fn refactor_plan_to_json(
+        &self,
+        fallback_uri: &str,
+        fallback_fid: FileId,
+        fallback_src: &str,
+        plan: &slime_db::RefactorPlan,
+        applied: bool,
+    ) -> JsonValue {
+        let mut by_uri: BTreeMap<String, Vec<JsonValue>> = BTreeMap::new();
+        for edit in &plan.edits {
+            let target_uri = self.uri_for_db_path(&edit.path, fallback_uri);
+            let target_src = self
+                .db
+                .resolve_source_file(edit.file)
+                .map(SourceFile::source)
+                .unwrap_or(fallback_src);
+            by_uri.entry(target_uri).or_default().push(
+                crate::json::ObjBuilder::new()
+                    .val("range", self.span_range(edit.file, target_src, edit.span))
+                    .str("newText", edit.new_text.clone())
+                    .build(),
+            );
+        }
+        let _ = fallback_fid;
+        let doc_changes: Vec<JsonValue> = by_uri
+            .iter()
+            .map(|(u, es)| self.doc_change_json(u, es.clone()))
+            .collect();
+        let changes_map = by_uri
+            .into_iter()
+            .map(|(k, v)| (k, JsonValue::Array(v)))
+            .collect();
+        let edit_obj = crate::json::ObjBuilder::new()
+            .val("changes", JsonValue::Object(changes_map))
+            .val("documentChanges", JsonValue::Array(doc_changes))
+            .build();
+        let hashes = plan
+            .file_sha256
+            .iter()
+            .map(|(k, v)| (k.clone(), JsonValue::String(v.clone())))
+            .collect();
+        crate::json::ObjBuilder::new()
+            .str("kind", plan.kind.clone())
+            .str("summary", plan.summary.clone())
+            .b("applied", applied)
+            .val("fileSha256", JsonValue::Object(hashes))
+            .strs("impactedPackages", plan.impacted_packages.clone())
+            .strs("untouchedPackages", plan.untouched_packages.clone())
+            .str("previewDiff", plan.preview_diff.clone())
+            .val("edit", edit_obj)
+            .build()
+    }
+
+    fn on_execute_command(&self, params: Option<&JsonValue>) -> Result<JsonValue, String> {
+        let p = params.ok_or("missing executeCommand params")?;
+        let cmd = p
+            .get("command")
+            .and_then(JsonValue::as_str)
+            .ok_or("missing command")?;
+        let args = p.get("arguments").and_then(JsonValue::as_array);
+        let first_uri = args
+            .and_then(|a| a.first())
+            .and_then(JsonValue::as_str)
+            .ok_or("command requires document URI as first argument")?;
+        let req = crate::json::ObjBuilder::new()
+            .s("uri", first_uri)
+            .build();
+        match cmd {
+            "slime.explainType" => self.unified_query("slime/explainType", Some(&req)),
+            "slime.testExplorer" => self.unified_query("slime/testExplorer", Some(&req)),
+            "slime.profileFunction" => self.unified_query("slime/profile", Some(&req)),
+            "slime.debugSession" => self.unified_query("slime/debugConfig", Some(&req)),
+            "slime.organizeImports" => {
+                let mut m = BTreeMap::from([
+                    ("uri".to_owned(), JsonValue::String(first_uri.to_owned())),
+                    ("kind".to_owned(), JsonValue::String("organize-imports".to_owned())),
+                ]);
+                let _ = &mut m;
+                self.unified_query("slime/refactorPreview", Some(&JsonValue::Object(m)))
+            }
+            "slime.addMatchArms" | "slime.inline" | "slime.extractFunction" | "slime.moveModule" | "slime.moveMethod" => {
+                let kind = match cmd {
+                    "slime.addMatchArms" => "add-match-arms",
+                    "slime.inline" => "inline",
+                    "slime.extractFunction" => "extract-fn",
+                    "slime.moveModule" => "move-module",
+                    _ => "move-method",
+                };
+                let mut m = BTreeMap::from([
+                    ("uri".to_owned(), JsonValue::String(first_uri.to_owned())),
+                    ("kind".to_owned(), JsonValue::String(kind.to_owned())),
+                ]);
+                if let Some(pos) = args.and_then(|a| a.get(1)) {
+                    m.insert("position".to_owned(), pos.clone());
+                }
+                if let Some(extra) = args.and_then(|a| a.get(2)).and_then(JsonValue::as_str) {
+                    if kind == "extract-fn" {
+                        m.insert("name".to_owned(), JsonValue::String(extra.to_owned()));
+                    } else {
+                        m.insert("to".to_owned(), JsonValue::String(extra.to_owned()));
+                    }
+                }
+                self.unified_query("slime/refactorPreview", Some(&JsonValue::Object(m)))
+            }
+            other => Err(format!("unknown command `{other}`")),
         }
     }
 
@@ -1084,19 +1440,34 @@ impl LspServer {
         else {
             return Err("missing range start/end");
         };
-        if let Some(only) = params
+        let (wants_quickfix, wants_refactor) = if let Some(only) = params
             .get("context")
             .and_then(|c| c.get("only"))
             .and_then(JsonValue::as_array)
         {
-            let wants_quickfix = only.iter().any(|k| {
-                k.as_str()
-                    .is_some_and(|s| s == "quickfix" || s.starts_with("quickfix.") || s.is_empty())
-            });
-            if !only.is_empty() && !wants_quickfix {
-                return Ok(JsonValue::Array(Vec::new()));
+            if only.is_empty() {
+                (true, true)
+            } else {
+                let qf = only.iter().any(|k| {
+                    k.as_str()
+                        .is_some_and(|s| s == "quickfix" || s.starts_with("quickfix.") || s.is_empty())
+                });
+                let rf = only.iter().any(|k| {
+                    k.as_str().is_some_and(|s| {
+                        s == "refactor"
+                            || s.starts_with("refactor.")
+                            || s == "source"
+                            || s.starts_with("source.")
+                    })
+                });
+                if !qf && !rf {
+                    return Ok(JsonValue::Array(Vec::new()));
+                }
+                (qf, rf)
             }
-        }
+        } else {
+            (true, true)
+        };
         let Some(fid) = self.file_id_for_uri(uri) else {
             return Ok(JsonValue::Array(Vec::new()));
         };
@@ -1110,7 +1481,7 @@ impl LspServer {
             .max(req_start);
         let all = self.diagnostics_for_uri(uri, fid);
         let mut actions = Vec::new();
-        for diag in &all {
+        for diag in all.iter().filter(|_| wants_quickfix) {
             if diag.suggestions.is_empty() {
                 continue;
             }
@@ -1173,6 +1544,36 @@ impl LspServer {
                         .val("edit", edit)
                         .build(),
                 );
+            }
+        }
+        if wants_refactor {
+            if let Ok(plan) = self.db.plan_organize_imports(fid) {
+                if !plan.edits.is_empty() {
+                    let preview = self.refactor_plan_to_json(uri, fid, src, &plan, false);
+                    if let Some(edit) = preview.get("edit").cloned() {
+                        actions.push(
+                            crate::json::ObjBuilder::new()
+                                .s("title", "Organize imports")
+                                .s("kind", "source.organizeImports")
+                                .val("edit", edit)
+                                .build(),
+                        );
+                    }
+                }
+            }
+            if let Ok(plan) = self.db.plan_missing_match_arms(fid, req_start as u32) {
+                if !plan.edits.is_empty() {
+                    let preview = self.refactor_plan_to_json(uri, fid, src, &plan, false);
+                    if let Some(edit) = preview.get("edit").cloned() {
+                        actions.push(
+                            crate::json::ObjBuilder::new()
+                                .str("title", plan.summary)
+                                .s("kind", "refactor.rewrite")
+                                .val("edit", edit)
+                                .build(),
+                        );
+                    }
+                }
             }
         }
         Ok(JsonValue::Array(actions))

@@ -1,0 +1,1 @@
+slime refactor <kind> <file|pkg> [--offset N] [--end N] [--name NEW] [--to DEST] [--type T] [--spec JSON] [--expect-sha256 HEX] [--apply] [--json]
