@@ -1,0 +1,350 @@
+{
+  "schema": "slime.y12.adoption-report.v1",
+  "git_commit": "ef314366397508a799e069f6ecd6c41ea1ee1538",
+  "host": {
+    "system": "Darwin",
+    "release": "27.3.0",
+    "machine": "arm64",
+    "host_condition": "busy_swarm_host_indicative"
+  },
+  "tools": {
+    "slime_version": "slime 0.0.10",
+    "slime_sha256": "c859fd0c32f46cefdc0b3051d12a789e4be3669bbd975262f531ff0c6b334f2a",
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo_version": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "blood_version": "blood 0.0.19 (#54f5e63e, store vintage #c0ae8ad1)",
+    "blood_register_pin": "0.0.22",
+    "blood_version_skew": true,
+    "python_version": "3.15.3"
+  },
+  "switching_experiment": {
+    "parity_exact": true,
+    "expected_stdout": "deploy=v1 port=8080 max_total=500000\norder=1 subtotal=5000 fee=47 total=4797 accepted=true\norder=2 subtotal=12000 fee=324 total=11124 accepted=true\norder=3 subtotal=600000 fee=6000 total=606000 accepted=false",
+    "expected_stdout_sha256": "e2c93ce6ce7675e246db80252777b1d6fc7f11f1aa3ec43413f0716d901ad21e",
+    "peers": {
+      "slime": {
+        "language": "slime",
+        "stdout": "deploy=v1 port=8080 max_total=500000\norder=1 subtotal=5000 fee=47 total=4797 accepted=true\norder=2 subtotal=12000 fee=324 total=11124 accepted=true\norder=3 subtotal=600000 fee=6000 total=606000 accepted=false",
+        "stdout_sha256": "e2c93ce6ce7675e246db80252777b1d6fc7f11f1aa3ec43413f0716d901ad21e",
+        "binary_bytes": 33744,
+        "binary_gzip_bytes": 6616,
+        "runtime_runs": 5,
+        "runtime_p50_ms": 4.369,
+        "runtime_min_ms": 4.0,
+        "runtime_max_ms": 34.277,
+        "check_ms": 11.689,
+        "test_ms": 9.082,
+        "compile_ms": 358.305,
+        "build_mode": "release_offline",
+        "mutation_caught_by_test": true,
+        "rollback_restored_green": true
+      },
+      "rust": {
+        "language": "rust",
+        "stdout": "deploy=v1 port=8080 max_total=500000\norder=1 subtotal=5000 fee=47 total=4797 accepted=true\norder=2 subtotal=12000 fee=324 total=11124 accepted=true\norder=3 subtotal=600000 fee=6000 total=606000 accepted=false",
+        "stdout_sha256": "e2c93ce6ce7675e246db80252777b1d6fc7f11f1aa3ec43413f0716d901ad21e",
+        "binary_bytes": 454272,
+        "binary_gzip_bytes": 173516,
+        "runtime_runs": 5,
+        "runtime_p50_ms": 4.422,
+        "runtime_min_ms": 4.199,
+        "runtime_max_ms": 44.193,
+        "check_ms": 306.475,
+        "test_ms": 518.901,
+        "compile_ms": 287.648,
+        "build_mode": "release_offline",
+        "mutation_caught_by_test": true,
+        "rollback_restored_green": true
+      },
+      "blood": {
+        "language": "blood",
+        "stdout": "deploy=v1 port=8080 max_total=500000\norder=1 subtotal=5000 fee=47 total=4797 accepted=true\norder=2 subtotal=12000 fee=324 total=11124 accepted=true\norder=3 subtotal=600000 fee=6000 total=606000 accepted=false",
+        "stdout_sha256": "e2c93ce6ce7675e246db80252777b1d6fc7f11f1aa3ec43413f0716d901ad21e",
+        "binary_bytes": 169002,
+        "binary_gzip_bytes": 61676,
+        "runtime_runs": 5,
+        "runtime_p50_ms": 4.59,
+        "runtime_min_ms": 4.256,
+        "runtime_max_ms": 40.892,
+        "check_ms": 193.887,
+        "test_ms": 765.052,
+        "compile_ms": 396.616,
+        "build_mode": "release",
+        "mutation_caught_by_test": true,
+        "rollback_restored_green": true
+      }
+    },
+    "ratios_slime_over_peer": {
+      "rust": {
+        "binary_bytes": 0.0743,
+        "binary_gzip_bytes": 0.0381,
+        "compile_ms": 1.2456,
+        "runtime_p50_ms": 0.988
+      },
+      "blood": {
+        "binary_bytes": 0.1997,
+        "binary_gzip_bytes": 0.1073,
+        "compile_ms": 0.9034,
+        "runtime_p50_ms": 0.9519
+      }
+    }
+  },
+  "upgrade_survival": {
+    "app": "apps/slime_importer",
+    "package_upgrade": "packages/order_policy 0.1.0 -> 0.1.1",
+    "baseline_tests_passed": 4,
+    "plan_non_mutating": true,
+    "replay_tests": 8,
+    "post_upgrade_tests_passed": 4,
+    "restore_digest": "fd57ffc59f7acc5576f75bc31eb8f1b52e559f4a5c227e7d785fd4430593f422",
+    "rollback_exact_bytes": true
+  },
+  "audit": {
+    "prerequisites": {
+      "Y01": {
+        "path": "docs/v0.1.0/evidence/orders/Y01/README.md",
+        "sha256": "e151720f516f8e1f594076ac78c4a83e5666f3739044cb21ba020047831fe241"
+      },
+      "Y02": {
+        "path": "docs/v0.1.0/evidence/orders/Y02/README.md",
+        "sha256": "3d5bc0aa9b3601a77e1d18d9bca096ff733d8d51d82cfbdf8e0d1b2da19a9a1a"
+      },
+      "Y03": {
+        "path": "docs/v0.1.0/evidence/orders/Y03/README.md",
+        "sha256": "1cd30e54913474ca3f26342527286c431e79dda1ebf527447dfb3614f2f733f5"
+      },
+      "Y04": {
+        "path": "docs/v0.1.0/evidence/orders/Y04/README.md",
+        "sha256": "395cc16d991a17dda22d5d073c835c6fedf575c3d2e94f024341554bb5aff9af"
+      },
+      "Y05": {
+        "path": "docs/v0.1.0/evidence/orders/Y05/README.md",
+        "sha256": "e7f870178ee629eed066d5c4ca32d0a727ca3d9329cf8e5c563eba24061b8c73"
+      },
+      "Y06": {
+        "path": "docs/v0.1.0/evidence/orders/Y06/README.md",
+        "sha256": "c24ce2b6d91a72c8d8384046e690498e2db84438ef8b00ad061c33f6784babf7"
+      },
+      "Y07": {
+        "path": "docs/v0.1.0/evidence/orders/Y07/README.md",
+        "sha256": "58e2565f0f4d2686120849956e60e5f595b301902dd18451afcd1ab84aac9d49"
+      },
+      "Y08": {
+        "path": "docs/v0.1.0/evidence/orders/Y08/README.md",
+        "sha256": "d2870b8bbec0ab146af8627618c879cc5a453b795184376daefc55dbb262fe90"
+      },
+      "Y09": {
+        "path": "docs/v0.1.0/evidence/orders/Y09/README.md",
+        "sha256": "99335c486b70c35d3fc5b6ed87f443a3b5d458b855bb9c2798690ab46897c729"
+      },
+      "Y10": {
+        "path": "docs/v0.1.0/evidence/orders/Y10/README.md",
+        "sha256": "f5937094d3e6793857c58c3f1f2d685a080beeef3ded7cc11b4862290b7b5592"
+      },
+      "Y11": {
+        "path": "docs/v0.1.0/evidence/orders/Y11/README.md",
+        "sha256": "cae81ef80449b81f3f2a6a997217ebf5459e451b880d18b55484377fd2db4338"
+      },
+      "F04": {
+        "path": "docs/v0.1.0/evidence/orders/F04/README.md",
+        "sha256": "3e3f7eeed1836b7825516e9e99e125ca23bbad084aae1f5d32a78a542834b5ed"
+      },
+      "Q03": {
+        "path": "docs/v0.1.0/evidence/orders/Q03/README.md",
+        "sha256": "524ec2912c786b42a5d7a79a0f72963459563c94c511fde0fff1f845c16e5227"
+      },
+      "Q08": {
+        "path": "docs/v0.1.0/evidence/orders/Q08/README.md",
+        "sha256": "55ffecb991142c84c8f8dce5cfc57cd6148f7840287f669c86ac62f12865ca31"
+      },
+      "T09": {
+        "path": "docs/v0.1.0/evidence/orders/T09/README.md",
+        "sha256": "dfe8a4e670b63c78cc6181aec131009136f0b6b83768bdc61f19a22c08d32c2d"
+      },
+      "W03": {
+        "path": "docs/v0.1.0/evidence/orders/W03/README.md",
+        "sha256": "dd61129295af027836f8eb95fd174c8dc5099c23a2538cfb7a70d8a4c2804eeb"
+      },
+      "W07": {
+        "path": "docs/v0.1.0/evidence/orders/W07/README.md",
+        "sha256": "ac0c721c208866c2d4e551c6c9a3518334b1f38eae30fe4ef36b753d511e1fa9"
+      },
+      "Z01": {
+        "path": "docs/v0.1.0/evidence/orders/Z01/README.md",
+        "sha256": "fa4eb9e6c8eab0f543e24283d6d9bcb91000dbb5ef40354aee314525480666ba"
+      }
+    },
+    "journeys": {
+      "Y01_first_project": {
+        "path": "docs/v0.1.0/evidence/orders/Y01/README.md",
+        "sha256": "e151720f516f8e1f594076ac78c4a83e5666f3739044cb21ba020047831fe241"
+      },
+      "Y02_web_app": {
+        "path": "apps/slime_shop/slime.toml",
+        "sha256": "6eb75371118f0ec5953bd6fa155212699679ad33deddbfece132a404b0c0d66f"
+      },
+      "Y03_shared_ui": {
+        "path": "packages/ui_kit/slime.toml",
+        "sha256": "2b1f794cf4a58e1df1cf681c126285d1193d87f6490c9d9d1d56be6775b2d9cf"
+      },
+      "Y04_production_data_app": {
+        "path": "apps/order_service/slime.toml",
+        "sha256": "54d3dd2764fcbbc1908307034e67ea81f138c9592be313af91074b3f4267b886"
+      },
+      "Y05_resilient_service": {
+        "path": "apps/relay/relay.slime",
+        "sha256": "da0fda6e3c88a42a23ac186ed61033ebc8b2783c87a8252e93f66a2d9386b623"
+      },
+      "Y06_data_exploration": {
+        "path": "packages/dataframe/slime.toml",
+        "sha256": "c334fade274df43dac3715fb680d0af86f6c86f6d368ab94c9bdaefc67678456"
+      },
+      "Y07_games_and_tools": {
+        "path": "packages/game_sdk/slime.toml",
+        "sha256": "5892731ce3d094e856ffe337778cf6083c17d4b7853c3a0418b6dbfe84664971"
+      },
+      "Y08_scripting_automation": {
+        "path": "docs/v0.1.0/evidence/orders/Y08/README.md",
+        "sha256": "d2870b8bbec0ab146af8627618c879cc5a453b795184376daefc55dbb262fe90"
+      },
+      "Y09_large_codebase": {
+        "path": "docs/v0.1.0/evidence/orders/Y09/README.md",
+        "sha256": "99335c486b70c35d3fc5b6ed87f443a3b5d458b855bb9c2798690ab46897c729"
+      },
+      "Y10_package_discovery": {
+        "path": "apps/package_registry/slime.toml",
+        "sha256": "ce54c5142dc090dd55d62fab989d823b763686c518894a280ef2a458320d3838"
+      },
+      "Y11_contributor_extensibility": {
+        "path": "docs/v0.1.0/evidence/orders/Y11/README.md",
+        "sha256": "cae81ef80449b81f3f2a6a997217ebf5459e451b880d18b55484377fd2db4338"
+      },
+      "F04_repeatable_demo": {
+        "path": "tools/demo/build_f04_kit.mjs",
+        "sha256": "2027786adee5cae1cf77995bede1101d774548f385f00724d563dba1bc9342f6"
+      }
+    }
+  },
+  "reasons_to_stay": {
+    "rust": [
+      "Faster compile times on 7-family suite (126-227 ms vs Slime 351-435 ms).",
+      "Faster steady-state runtime on f7_biquad_dsp (2.70x), f2_stable_filter_handles (1.05x-1.10x), f5_dijkstra_pq (1.07x), and unchecked collatz (+33% macOS / +76% Linux).",
+      "Mature crates.io ecosystem, async/await, proc-macros, and unsafe interop; Z01 unedited whole-crate slime check is 0/26 SLIME-26 and 0/100 OPEN-100."
+    ],
+    "blood": [
+      "Content-addressed DB verdict cache hits make rollback checks much faster (ownership_repair 38.5 ms vs 371.9 ms; incident_repair 139.0 ms vs 407.5 ms in Q08).",
+      "Existing Blood teams invested in Blood's algebraic-effect handler ergonomics and store vintage workflow.",
+      "Local blood toolchain version skew vs frozen evaluation register pin (0.0.22) must be cleared before any speed claim."
+    ]
+  },
+  "losses": [
+    {
+      "metric": "steady_runtime_f7_biquad_dsp",
+      "peer": "rust",
+      "measured_ratio": 2.703,
+      "owner": "slime-llvm-codegen",
+      "case_id": "bench/v010/speed_lab/workloads/f7_biquad_dsp.slime",
+      "detail": "Q03 7-family Slime vs Rust steady ratio 2.698x-2.703x (regression, open optimizer defect)."
+    },
+    {
+      "metric": "steady_runtime_f2_stable_filter_handles",
+      "peer": "rust",
+      "measured_ratio": 1.102,
+      "owner": "slime-mir-layout",
+      "case_id": "bench/v010/speed_lab/workloads/f2_stable_filter_handles.slime",
+      "detail": "Q03 value_records steady ratio 1.047x-1.102x slower than Rust."
+    },
+    {
+      "metric": "steady_runtime_f5_dijkstra_pq",
+      "peer": "rust",
+      "measured_ratio": 1.074,
+      "owner": "slime-stdlib-heap",
+      "case_id": "bench/v010/speed_lab/workloads/f5_dijkstra_pq.slime",
+      "detail": "Q03 handles_and_heap steady ratio 1.067x-1.074x slower than Rust."
+    },
+    {
+      "metric": "checked_arith_collatz_runtime",
+      "peer": "rust",
+      "measured_ratio": 1.3331,
+      "owner": "slime-opt-checked-arith",
+      "case_id": "crates/slime-migrate/tests/z01_differential_parity.rs",
+      "detail": "Z01 checked signed arithmetic collatz delta +33.31% macOS ARM64 / +75.70% Linux x86-64 vs rustc -O."
+    },
+    {
+      "metric": "compile_time_7family",
+      "peer": "rust",
+      "measured_ratio": 2.4,
+      "owner": "slime-cli-build",
+      "case_id": "bench/v010/speed_lab/run_7family.mjs",
+      "detail": "Q03 compile time 351-435 ms vs rustc 126-227 ms (1.9x-2.8x slower)."
+    },
+    {
+      "metric": "unedited_whole_crate_migration",
+      "peer": "rust",
+      "measured_ratio": 100.0,
+      "owner": "slime-migrate-lang",
+      "case_id": "crates/slime-migrate/tests/z01_round2_regressions.rs",
+      "detail": "Z01 unedited whole-crate slime check passes 0/26 SLIME-26 and 0/100 OPEN-100 without glue/missing traits (ratio sentinel 100.0 = blocked)."
+    },
+    {
+      "metric": "warm_rollback_ownership_repair",
+      "peer": "blood",
+      "measured_ratio": 9.66,
+      "owner": "slime-cli-verdict-cache",
+      "case_id": "bench/v010/q08/run_q08.py",
+      "detail": "Q08 warm ownership_repair rollback: Blood content-addressed DB hit 38.5 ms vs Slime 371.9 ms."
+    },
+    {
+      "metric": "warm_rollback_incident_repair",
+      "peer": "blood",
+      "measured_ratio": 2.93,
+      "owner": "slime-cli-verdict-cache",
+      "case_id": "bench/v010/q08/run_q08.py",
+      "detail": "Q08 warm incident_repair rollback: Blood content-addressed DB hit 139.0 ms vs Slime 407.5 ms."
+    },
+    {
+      "metric": "blood_register_version_skew",
+      "peer": "blood",
+      "measured_ratio": 1.0,
+      "owner": "slime-bench-pins",
+      "case_id": "bench/v010/y12/verify_y12.py",
+      "detail": "Local host has blood v0.0.19 and v0.0.27 installed vs bench/evaluation/register.json pin 0.0.22."
+    }
+  ],
+  "external_switch_teams_completed": 0,
+  "external_upgrade_teams_completed": 0,
+  "independent_switch_verified": false,
+  "adoption_gate_passed": false,
+  "per_peer_gates": {
+    "blood": {
+      "peer": "blood",
+      "submissions_checked": 0,
+      "external_teams_completed": 0,
+      "upgrade_teams_completed": 0,
+      "runtime_20pct_met": false,
+      "workflow_20pct_met": false,
+      "gate_passed": false,
+      "blockers": [
+        "missing_independent_external_team",
+        "missing_external_upgrade_team"
+      ]
+    },
+    "rust": {
+      "peer": "rust",
+      "submissions_checked": 0,
+      "external_teams_completed": 0,
+      "upgrade_teams_completed": 0,
+      "runtime_20pct_met": false,
+      "workflow_20pct_met": false,
+      "gate_passed": false,
+      "blockers": [
+        "missing_independent_external_team",
+        "missing_external_upgrade_team"
+      ]
+    }
+  },
+  "open_external_requirements": [
+    "people: an independent team for each switch",
+    "people: two outside teams that keep the moved part through an upgrade"
+  ]
+}
