@@ -700,6 +700,16 @@
    "since": "2026-12-31T20:11:41Z",
    "until": "2027-01-01T08:11:41Z"
   },
+  "X08": {
+   "agent": "helium-x08",
+   "branch": "v0.1.0/work/X08-serve-an-end-to-end-product",
+   "commit": "674a94e2a70a67767e5c21a3d91820fb918a60c4",
+   "evidence": "docs/v0.1.0/evidence/orders/X08/README.md",
+   "returned": "Blind adversarial review (apps/slime_shop/product/tests/review_cedar_adversarial.py, written before reading author tests; 3/6 FAIL, 3 controls PASS: concurrent no-oversell 10/40, idempotency/tenancy/validation controls, static traversal) found 3 authorization/idempotency defects in apps/slime_shop/product: (1) Unauthenticated access to tenant-a data: create_session (main.slime:440,457) gives every anonymous GET / visitor a 'tenant-a' 'customer' session; authenticate_request (main.slime:500-510) accepts that cookie, so an anonymous visitor reads tenant-a bearer-placed orders (GET /orders/700 with the fresh storefront cookie -> 200 with full receipt), sees them listed on GET / (list_recent_orders_for_tenant), can POST orders as tenant-a and subscribe to tenant-a SSE. Anonymous sessions need their own principal/tenant scope (or must require login) so the claimed 401/403/IDOR isolation holds for all tenants. (2) Idempotency-Key replay across different order ids (main.slime:572,633-669; repo.slime:91 hash_order_payload hashes only sku+qty): POST {id:501,sku:101,qty:1} with the key used for order 500 returns 200 with order 500's receipt while no order 501 exists; the request fingerprint must include id (IETF httpapi idempotency-key draft: differing payload under a reused key is an error, 409/422). Author test verify_x08_e2e.py:273-279 asserts the opposite and must be corrected with explanation. (3) Credential revocation: upsert_principal (repo.slime:251-252) returns early when a token env var is empty and never deletes the stored principal, so restarting without SLIME_TENANT_B_TOKEN still accepts the old tenant-b token (GET /orders/800 -> 200). Removing a token from the environment must revoke it (delete or disable the principal row). Separately, when resubmitting note A07 W5 parity (0.681x/0.336x goodput, 3.12x/5.60x CPU/req) is a non-external proof target ('Meet Shop and W5 budgets'), so acceptance will need --missed with a second reviewer unless met.",
+   "since": "2026-12-31T19:57:25Z",
+   "submitted": "2026-12-31T20:10:39Z",
+   "until": "2027-01-01T08:20:17Z"
+  },
   "Y03": {
    "agent": "helium-y03",
    "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
@@ -1230,14 +1240,6 @@
     "docs/v0.1.0/traceability",
     "tools/traceability"
    ]
-  },
-  "X08": {
-   "agent": "helium-x08",
-   "branch": "v0.1.0/work/X08-serve-an-end-to-end-product",
-   "commit": "674a94e2a70a67767e5c21a3d91820fb918a60c4",
-   "evidence": "docs/v0.1.0/evidence/orders/X08/README.md",
-   "since": "2026-12-31T19:57:25Z",
-   "submitted": "2026-12-31T20:10:39Z"
   }
  }
 }
