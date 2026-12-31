@@ -1006,6 +1006,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "slime-port"
+version = "0.0.10"
+dependencies = [
+ "slime-migrate",
+]
+
+[[package]]
 name = "slime-replay"
 version = "0.0.10"
 dependencies = [

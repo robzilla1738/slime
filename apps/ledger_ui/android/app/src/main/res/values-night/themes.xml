@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Fieldwork" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="colorPrimary">#88E0BB</item>
+        <item name="colorAccent">#88E0BB</item>
+        <item name="android:windowBackground">#0F1714</item>
+        <item name="android:textColorPrimary">#EDF4F1</item>
+    </style>
+</resources>

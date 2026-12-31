@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "durability",
+  "id": "t09_dur_02",
+  "issue_sha256": "c55f93a4137bd7f5c86f88df62399b9ae95493b051b3bec71ef435cbc05d5b13",
+  "oracle_sha256": "45262799a20e7938fc76e62828eb1c8e3749aa2512f90880f12858c9fcc6b7e6",
+  "prompt": "Advance durable_seq by 1 only when uncommitted > 0 and durable_seq + uncommitted <= 2000; reject overflow without mutating durable_seq.",
+  "required_pub_fns": [
+    "wal_commit"
+  ],
+  "title": "WAL sequence monotonic commit #2 (cap 2000)"
+}

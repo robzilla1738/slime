@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">فيلدوورك</string>
+    <string name="inventory">المخزون</string>
+    <string name="search_hint">ابحث برقم الصنف أو النص</string>
+    <string name="category_all">كل الفئات</string>
+    <string name="on_hand">المتوفر</string>
+    <string name="save">حفظ</string>
+    <string name="undo">تراجع</string>
+    <string name="redo">إعادة</string>
+    <string name="invalid_quantity">أدخل عدداً صحيحاً من ٠ إلى ٩٩٩٩.</string>
+    <string name="empty_results">لا توجد نتائج</string>
+    <string name="selected_item">الصنف المختار</string>
+    <string name="notes_hint">ملاحظة ميدانية</string>
+    <string name="chart_description">مخطط وحدات الأصناف المجاورة</string>
+    <string name="replay_verify">تحقق من إعادة التشغيل</string>
+    <string name="high_contrast">تباين عالٍ</string>
+</resources>

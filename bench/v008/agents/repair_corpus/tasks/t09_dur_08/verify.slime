@@ -1,0 +1,8 @@
+test "t09_dur_08" {
+    let mut w = WalState { durable_seq: 7998u64, pending: 2u64 }
+    assert !wal_commit(mut w, 0u64)
+    assert !wal_commit(mut w, 3u64)
+    assert w.durable_seq == 7998u64 && w.pending == 2u64
+    assert wal_commit(mut w, 2u64)
+    assert w.durable_seq == 8000u64 && w.pending == 0u64
+}

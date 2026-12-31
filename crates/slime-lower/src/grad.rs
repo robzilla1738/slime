@@ -152,18 +152,20 @@ impl<'a> MirLowerCtx<'a> {
                     let expected_ret = self.module.functions[stub_fid.index()].ret_ty.clone();
                     let actual_ret = self.module.functions[report.func_id.index()].ret_ty.clone();
                     if actual_ret != expected_ret {
-                        let src = SrcSpan::new(
-                            slime_diagnostics::FileId(call_span.file),
-                            call_span.start,
-                            call_span.end,
-                        );
-                        self.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "`grad({primal_name})` return layout mismatch: expected `{expected_ret:?}`, got `{actual_ret:?}`"
-                            ))
-                            .with_code("E_AD_INTERNAL")
-                            .with_primary(src, "unsupported `grad` signature"),
-                        );
+                        if let Err(reason) = self.adapt_grad_stub(stub_fid, report.func_id) {
+                            let src = SrcSpan::new(
+                                slime_diagnostics::FileId(call_span.file),
+                                call_span.start,
+                                call_span.end,
+                            );
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "`grad({primal_name})` return layout mismatch: expected `{expected_ret:?}`, got `{actual_ret:?}` ({reason})"
+                                ))
+                                .with_code("E_AD_INTERNAL")
+                                .with_primary(src, "unsupported `grad` signature"),
+                            );
+                        }
                         continue;
                     }
                     if report.func_id.index() + 1 == self.module.functions.len() {
@@ -200,6 +202,174 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
     }
+
+    /// MIR returns struct gradients as shadow structs holding only the differentiable
+    /// fields. Rebuild the stub to call the generated gradient and return the surface
+    /// types the checker promised, with every non-differentiable struct field zero.
+    fn adapt_grad_stub(&mut self, stub_fid: FuncId, grad_fid: FuncId) -> Result<(), String> {
+        let grad = &self.module.functions[grad_fid.index()];
+        let from = grad.ret_ty.clone();
+        let grad_params: Vec<Type> = grad.param_locals().iter().map(|l| l.ty.clone()).collect();
+        let mut stub = self.module.functions[stub_fid.index()].clone();
+        let stub_params: Vec<Type> = stub.param_locals().iter().map(|l| l.ty.clone()).collect();
+        if grad_params != stub_params {
+            return Err(format!("parameters differ: {grad_params:?} vs {stub_params:?}"));
+        }
+        let to = stub.ret_ty.clone();
+        let span = stub.span;
+        stub.blocks.clear();
+        let entry = stub.add_block();
+        stub.entry_block = entry;
+        let raw = stub.add_local("__ad_tangent", from.clone(), false, span);
+        let mut cur = stub.add_block();
+        let args = stub
+            .param_locals()
+            .iter()
+            .map(|l| Operand::move_local(l.id))
+            .collect();
+        stub.block_mut(entry).set_term(Terminator::Call {
+            callee: Operand::FuncRef(grad_fid),
+            args,
+            dst: Some(Place::local(raw)),
+            next: cur,
+            span,
+        });
+        let mut tmap = slime_mir::autodiff::TangentMap::new();
+        let value = convert_tangent(
+            &mut self.module,
+            &mut tmap,
+            &mut stub,
+            &mut cur,
+            Place::local(raw),
+            &from,
+            &to,
+            span,
+        )?;
+        stub.block_mut(cur).set_term(Terminator::Return { value, span });
+        self.module.functions[grad_fid.index()].name.push_str("_tangent");
+        self.module.functions[stub_fid.index()] = stub;
+        Ok(())
+    }
+}
+
+/// Rebuilds a surface-typed gradient from the MIR tangent value at `src`.
+#[allow(clippy::too_many_arguments)]
+fn convert_tangent(
+    module: &mut Module,
+    tmap: &mut slime_mir::autodiff::TangentMap,
+    func: &mut Function,
+    bb: &mut BlockId,
+    src: Place,
+    from: &Type,
+    to: &Type,
+    span: MirSpan,
+) -> Result<Operand, String> {
+    if from == to {
+        return Ok(Operand::Copy(src));
+    }
+    match (from, to) {
+        (Type::Tuple(parts), Type::Tuple(targets)) if parts.len() == targets.len() => {
+            let mut operands = Vec::with_capacity(targets.len());
+            for (i, (part, target)) in parts.iter().zip(targets).enumerate() {
+                let field = src.clone().field(i as u32);
+                operands.push(convert_tangent(module, tmap, func, bb, field, part, target, span)?);
+            }
+            Ok(aggregate(func, *bb, to, AggregateKind::Tuple, operands, span))
+        }
+        (Type::Struct(_), Type::Struct(sid)) => {
+            if tmap.tangent_type(module, to).as_ref() != Some(from) {
+                return Err(format!("{from:?} is not the tangent of {to:?}"));
+            }
+            let layout = tmap.struct_layout(*sid).ok_or("missing tangent layout")?.clone();
+            let fields: Vec<Type> =
+                module.structs[sid.index()].fields.iter().map(|f| f.ty.clone()).collect();
+            let mut operands = Vec::with_capacity(fields.len());
+            for (field_ty, slot) in fields.iter().zip(&layout.field_map) {
+                operands.push(match slot {
+                    Some(t) => {
+                        let tangent_ty = &layout.tangent_fields[*t as usize];
+                        let field = src.clone().field(*t);
+                        convert_tangent(module, tmap, func, bb, field, tangent_ty, field_ty, span)?
+                    }
+                    None => slime_mir::autodiff::types::emit_zero_value(module, func, *bb, field_ty, span),
+                });
+            }
+            Ok(aggregate(func, *bb, to, AggregateKind::Struct(*sid), operands, span))
+        }
+        (Type::Array(part, n), Type::Array(target, m)) if n == m => {
+            let zero = slime_mir::autodiff::types::emit_zero_value(module, func, *bb, to, span);
+            let out = func.add_local("__ad_grad", to.clone(), true, span);
+            let index = func.add_local("__ad_grad_index", Type::U32, true, span);
+            func.block_mut(*bb).push(Statement::Assign {
+                place: Place::local(out),
+                rvalue: Rvalue::Use(zero),
+                span,
+            });
+            func.block_mut(*bb).push(Statement::Assign {
+                place: Place::local(index),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                span,
+            });
+            let head = func.add_block();
+            let body = func.add_block();
+            let done = func.add_block();
+            func.block_mut(*bb).set_term(Terminator::Goto(head));
+            let more = func.add_local("__ad_grad_more", Type::Bool, true, span);
+            func.block_mut(head).push(Statement::Assign {
+                place: Place::local(more),
+                rvalue: Rvalue::BinaryOp {
+                    op: slime_mir::BinOp::Lt,
+                    lhs: Operand::copy_local(index),
+                    rhs: Operand::Const(ConstValue::U32(*n)),
+                },
+                span,
+            });
+            func.block_mut(head).set_term(Terminator::Branch {
+                cond: Operand::copy_local(more),
+                then_block: body,
+                else_block: done,
+                span,
+            });
+            *bb = body;
+            let element = src.index(index);
+            let value = convert_tangent(module, tmap, func, bb, element, part, target, span)?;
+            func.block_mut(*bb).push(Statement::Assign {
+                place: Place::local(out).index(index),
+                rvalue: Rvalue::Use(value),
+                span,
+            });
+            func.block_mut(*bb).push(Statement::Assign {
+                place: Place::local(index),
+                rvalue: Rvalue::BinaryOp {
+                    op: slime_mir::BinOp::WrapAdd,
+                    lhs: Operand::copy_local(index),
+                    rhs: Operand::Const(ConstValue::U32(1)),
+                },
+                span,
+            });
+            func.block_mut(*bb).set_term(Terminator::Goto(head));
+            *bb = done;
+            Ok(Operand::Move(Place::local(out)))
+        }
+        _ => Err(format!("no conversion from {from:?} to {to:?}")),
+    }
+}
+
+fn aggregate(
+    func: &mut Function,
+    bb: BlockId,
+    ty: &Type,
+    kind: AggregateKind,
+    operands: Vec<Operand>,
+    span: MirSpan,
+) -> Operand {
+    let out = func.add_local("__ad_grad", ty.clone(), true, span);
+    func.block_mut(bb).push(Statement::Assign {
+        place: Place::local(out),
+        rvalue: Rvalue::Aggregate { kind, operands },
+        span,
+    });
+    Operand::Move(Place::local(out))
 }
 
 fn calls_any_grad_stub(

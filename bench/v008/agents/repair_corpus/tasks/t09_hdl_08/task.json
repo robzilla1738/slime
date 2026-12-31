@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "handles",
+  "id": "t09_hdl_08",
+  "issue_sha256": "1ee450f877d7aa6e96ec92a1afe1363b3e6225668c96d32537f3aec21bf7ef47",
+  "oracle_sha256": "6017ed39ce43fe19f6f5d99620b491895abc4dcc58f95d6d7ef352dc21f98a55",
+  "prompt": "Consume the @linear Lease_8 via release(take tok) when size > 84, or commit(take tok) otherwise; never leak the token.",
+  "required_pub_fns": [
+    "use_lease_8"
+  ],
+  "title": "Linear handle consumed on error path #8"
+}

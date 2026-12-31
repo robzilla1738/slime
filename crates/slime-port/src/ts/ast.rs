@@ -1,0 +1,305 @@
+//! Typed AST for TypeScript modules.
+
+use crate::ts::lex::TemplatePart;
+
+/// Parsed TypeScript source file.
+#[derive(Clone, Debug, Default)]
+pub struct TsFile {
+    /// Top-level items in source order.
+    pub items: Vec<Item>,
+}
+
+/// Top-level TypeScript item.
+#[derive(Clone, Debug)]
+pub enum Item {
+    /// `import ...` (summary text + line).
+    Import(String, usize),
+    /// `interface Name { fields }`.
+    Interface {
+        /// Exported flag.
+        is_export: bool,
+        /// Interface name.
+        name: String,
+        /// Fields `(name, optional, type)`.
+        fields: Vec<(String, bool, String)>,
+        /// 1-based line number.
+        line: usize,
+    },
+    /// `type Name = rhs`.
+    TypeAlias {
+        /// Exported flag.
+        is_export: bool,
+        /// Alias name.
+        name: String,
+        /// Raw type string.
+        rhs: String,
+        /// Parsed discriminated union variants when `rhs` is `{ kind: "a"; ... } | ...`.
+        union_variants: Vec<(String, Vec<(String, String)>)>,
+        /// 1-based line number.
+        line: usize,
+    },
+    /// `enum Name { A = 0, B = "b" }`.
+    Enum {
+        /// Exported flag.
+        is_export: bool,
+        /// Enum name.
+        name: String,
+        /// Members `(name, optional value expr)`.
+        members: Vec<(String, Option<Expr>)>,
+        /// 1-based line number.
+        line: usize,
+    },
+    /// `class Name { fields; methods }`.
+    Class {
+        /// Exported flag.
+        is_export: bool,
+        /// Class name.
+        name: String,
+        /// Fields `(name, type)`.
+        fields: Vec<(String, String)>,
+        /// Methods (including `constructor`).
+        methods: Vec<FnDecl>,
+        /// 1-based line number.
+        line: usize,
+    },
+    /// `function name(...) { ... }`.
+    Fn(FnDecl),
+    /// Top-level statement (`const`, `let`, `test(...)`, etc.).
+    Stmt(Stmt),
+}
+
+/// TypeScript parameter.
+#[derive(Clone, Debug)]
+pub struct Param {
+    /// Parameter name.
+    pub name: String,
+    /// Optional TS type annotation string.
+    pub ty: Option<String>,
+    /// True if optional (`?`).
+    pub optional: bool,
+    /// Optional default expression.
+    pub default: Option<Expr>,
+}
+
+/// Function or method declaration.
+#[derive(Clone, Debug)]
+pub struct FnDecl {
+    /// Exported flag.
+    pub is_export: bool,
+    /// Async flag.
+    pub is_async: bool,
+    /// Static method flag.
+    pub is_static: bool,
+    /// Name (`constructor` for class constructor).
+    pub name: String,
+    /// Parameters.
+    pub params: Vec<Param>,
+    /// Optional return type annotation.
+    pub ret_ty: Option<String>,
+    /// Body statements.
+    pub body: Vec<Stmt>,
+    /// 1-based line number.
+    pub line: usize,
+}
+
+/// Switch case clause.
+#[derive(Clone, Debug)]
+pub struct SwitchCase {
+    /// `None` for `default`.
+    pub expr: Option<Expr>,
+    /// Case body statements.
+    pub body: Vec<Stmt>,
+}
+
+/// Statement node.
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    /// `const`/`let`/`var` declaration.
+    Var {
+        /// True if `const`.
+        is_const: bool,
+        /// Binding name.
+        name: String,
+        /// Optional TS type annotation.
+        ty: Option<String>,
+        /// Optional initializer.
+        init: Option<Expr>,
+        /// 1-based line number.
+        line: usize,
+    },
+    /// Block `{ ... }`.
+    Block(Vec<Stmt>, usize),
+    /// `if (cond) then_s [else else_s]`.
+    If {
+        /// Condition.
+        cond: Expr,
+        /// Then statement.
+        then_s: Box<Stmt>,
+        /// Optional else statement.
+        else_s: Option<Box<Stmt>>,
+        /// Line number.
+        line: usize,
+    },
+    /// `while (cond) body`.
+    While {
+        /// Condition.
+        cond: Expr,
+        /// Loop body.
+        body: Box<Stmt>,
+        /// Line number.
+        line: usize,
+    },
+    /// `do body while (cond)`.
+    DoWhile {
+        /// Loop body.
+        body: Box<Stmt>,
+        /// Condition.
+        cond: Expr,
+        /// Line number.
+        line: usize,
+    },
+    /// `for (init; cond; step) body`.
+    For {
+        /// Optional init stmt.
+        init: Option<Box<Stmt>>,
+        /// Optional condition.
+        cond: Option<Expr>,
+        /// Optional step expression.
+        step: Option<Expr>,
+        /// Body.
+        body: Box<Stmt>,
+        /// Line number.
+        line: usize,
+    },
+    /// `for (const x of iter) body` or `for..in`.
+    ForEach {
+        /// True for `for..in`, false for `for..of`.
+        is_in: bool,
+        /// Binding name.
+        var: String,
+        /// Target expression.
+        iter: Expr,
+        /// Body.
+        body: Box<Stmt>,
+        /// Line number.
+        line: usize,
+    },
+    /// `switch (expr) { cases }`.
+    Switch {
+        /// Scrutinee expression.
+        expr: Expr,
+        /// Cases.
+        cases: Vec<SwitchCase>,
+        /// Line number.
+        line: usize,
+    },
+    /// `try { ... } catch (e) { ... } [finally { ... }]`.
+    Try {
+        /// Try body.
+        try_body: Vec<Stmt>,
+        /// Catch binding name.
+        catch_var: Option<String>,
+        /// Catch body.
+        catch_body: Vec<Stmt>,
+        /// Line number.
+        line: usize,
+    },
+    /// `throw expr`.
+    Throw(Expr, usize),
+    /// `return [expr]`.
+    Return(Option<Expr>, usize),
+    /// `break`.
+    Break(usize),
+    /// `continue`.
+    Continue(usize),
+    /// Expression statement.
+    Expr(Expr, usize),
+}
+
+/// Expression node.
+#[derive(Clone, Debug)]
+pub enum Expr {
+    /// Numeric literal (possibly ending in `n` for BigInt).
+    Num(String, usize),
+    /// String literal.
+    Str(String, usize),
+    /// Template literal.
+    Template(Vec<TemplatePart>, usize),
+    /// Regex literal.
+    Regex(String, usize),
+    /// Boolean literal.
+    Bool(bool, usize),
+    /// `null` or `undefined`.
+    Null(usize),
+    /// Identifier (`this` mapped cleanly).
+    Ident(String, usize),
+    /// Array literal `[a, b]`.
+    Array(Vec<Expr>, usize),
+    /// Object literal `{ a: 1, b }`.
+    Object(Vec<(String, Expr)>, usize),
+    /// Arrow function `(params) => body`.
+    Arrow {
+        /// Parameters.
+        params: Vec<Param>,
+        /// Optional return type.
+        ret_ty: Option<String>,
+        /// Body statements (single return expr wrapped).
+        body: Vec<Stmt>,
+        /// Line number.
+        line: usize,
+    },
+    /// Unary op (`-`, `+`, `!`, `~`, `typeof`, `await`, `void`, `++pre`, `--pre`).
+    Unary(&'static str, Box<Expr>, usize),
+    /// Postfix op (`++post`, `--post`, `!nonnull`).
+    Postfix(&'static str, Box<Expr>, usize),
+    /// Binary or assignment op.
+    Binary(&'static str, Box<Expr>, Box<Expr>, usize),
+    /// Ternary `cond ? t : f`.
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>, usize),
+    /// Type assertion `expr as T`.
+    As(Box<Expr>, String, usize),
+    /// Function call.
+    Call(Box<Expr>, Vec<Expr>, usize),
+    /// `new Ctor(args)`.
+    New(Box<Expr>, Vec<Expr>, usize),
+    /// Index access `base[idx]`.
+    Index(Box<Expr>, Box<Expr>, usize),
+    /// Member access `base.field` (or `base?.field`).
+    Member {
+        /// Base expression.
+        base: Box<Expr>,
+        /// Field name.
+        field: String,
+        /// True when optional chaining `?.`.
+        optional: bool,
+        /// Line number.
+        line: usize,
+    },
+}
+
+impl Expr {
+    /// Returns the 1-based starting line of this expression.
+    pub fn line(&self) -> usize {
+        match self {
+            Self::Num(_, l)
+            | Self::Str(_, l)
+            | Self::Template(_, l)
+            | Self::Regex(_, l)
+            | Self::Bool(_, l)
+            | Self::Null(l)
+            | Self::Ident(_, l)
+            | Self::Array(_, l)
+            | Self::Object(_, l)
+            | Self::Arrow { line: l, .. }
+            | Self::Unary(_, _, l)
+            | Self::Postfix(_, _, l)
+            | Self::Binary(_, _, _, l)
+            | Self::Ternary(_, _, _, l)
+            | Self::As(_, _, l)
+            | Self::Call(_, _, l)
+            | Self::New(_, _, l)
+            | Self::Index(_, _, l)
+            | Self::Member { line: l, .. } => *l,
+        }
+    }
+}
