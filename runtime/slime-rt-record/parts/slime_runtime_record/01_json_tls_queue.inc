@@ -225,7 +225,7 @@ static inline size_t rec_ptr_hash(uint64_t ptr) { uint64_t k = ptr >> 3; return 
 
 #define REC_TLS_LIVE_CAP 256u
 #define REC_TLS_LIVE_MAX 128u
-#define REC_TLS_FREE_CAP 256u
+#define REC_TLS_FREE_CAP 4096u
 #define REC_TLS_DROP_BATCH 64u
 
 typedef struct { uint64_t peak_over_entry, transient_allocs, transient_bytes_hi, transient_bytes_lo; } rec_heap_summary_t;
@@ -255,7 +255,7 @@ typedef struct {
 #ifdef SLIME_RECORD_HEAP
     uint64_t tid, sync_gen;
     uint32_t free_n;
-    void *free_q[REC_TLS_FREE_CAP];
+    void **free_q;
 #endif
     uint64_t live_mask[4]; /* 256-bit occupancy mask for live[] */
     rec_pin_slot_t live[REC_TLS_LIVE_CAP];
@@ -280,8 +280,10 @@ static inline void rec_flush_drops_tls(rec_tls_t *t) {
     atomic_fetch_add_explicit(&s_rec_dropped_bytes, t->drop_by, memory_order_relaxed);
     t->drop_ev = t->drop_by = 0u;
 }
-static inline void rec_release_ptrs(void **ptrs, uint32_t n) {
+static inline void rec_release_free_q(void **ptrs, uint32_t n) {
+    if (!ptrs) return;
     for (uint32_t i = 0u; i < n; i++) free(ptrs[i]);
+    free(ptrs);
 }
 static void rec_tls_reset_heap(rec_tls_t *t) {
     for (size_t wi = 0u; t->live_n && wi < 4u; wi++) {
@@ -349,7 +351,8 @@ static inline rec_slab_t *rec_tls_alloc_slab(void) {
     if (s) { s->next = NULL; s->used = 0u; s->cap = REC_TLS_RAW_BYTES; s->oversized = 0; }
     return s;
 }
-static void rec_flush_tls_locked(rec_tls_t *t, void **out_free, uint32_t *out_free_n, int flush_heap);
+static void rec_flush_tls_locked(rec_tls_t *t, void ***out_free, uint32_t *out_free_n, int flush_heap);
+static void rec_flush_release(rec_tls_t *t, int flush_heap);
 static int rec_stage_heap_in_tls_extra(rec_tls_t *t, size_t extra);
 static int rec_stage_heap_mark_extra(rec_tls_t *t, size_t extra);
 static void rec_sync_queue_limits(size_t budget) {
@@ -376,19 +379,13 @@ static void rec_tls_destroy(void *arg) {
     if (t->epoch == atomic_load_explicit(&s_q_epoch, memory_order_acquire)) {
         rec_flush_drops_tls(t);
     } else {
-        t->drop_ev = 0u;
-        t->drop_by = 0u;
+        t->drop_ev = 0u; t->drop_by = 0u;
     }
-    void *to_free[REC_TLS_FREE_CAP];
-    uint32_t free_n = 0u;
-    if (rec_tls_has_any(t)) {
-        pthread_mutex_lock(&s_q_mu);
-        rec_flush_tls_locked(t, to_free, &free_n, 1);
-        pthread_mutex_unlock(&s_q_mu);
-        rec_release_ptrs(to_free, free_n);
-    }
-    free(t->raw);
-    free(t);
+    if (rec_tls_has_any(t)) rec_flush_release(t, 1);
+#ifdef SLIME_RECORD_HEAP
+    free(t->free_q);
+#endif
+    free(t->raw); free(t);
 }
 static void init_tls_key(void) { (void)pthread_key_create(&s_tls_key, rec_tls_destroy); }
 static __attribute__((noinline, cold)) rec_tls_t *rec_tls_ensure_slow(uint64_t epoch) {
@@ -399,12 +396,12 @@ static __attribute__((noinline, cold)) rec_tls_t *rec_tls_ensure_slow(uint64_t e
         t->raw_used = 0u;
         rec_tls_reset_heap(t);
 #ifdef SLIME_RECORD_HEAP
-        if (t->free_n != 0u) {
-            void *to_free[REC_TLS_FREE_CAP];
+        if (t->free_n != 0u && t->free_q) {
+            void **to_free = t->free_q;
             uint32_t n = t->free_n;
-            memcpy(to_free, t->free_q, (size_t)n * sizeof(void *));
+            t->free_q = NULL;
             t->free_n = 0u;
-            rec_release_ptrs(to_free, n);
+            rec_release_free_q(to_free, n);
         }
 #endif
         t->epoch = epoch;

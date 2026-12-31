@@ -360,20 +360,17 @@ void slime_runtime_record_free_release(void *ptr) {
     rec_tls_t *t = rec_tls_ensure(epoch);
     if (rc == 2) {
         /* Defer libc free() until FREE_GEN is committed to s_q_head (keep live[] intact). */
-        t->free_q[t->free_n++] = ptr;
-        if (t->free_n == REC_TLS_FREE_CAP) {
-            void *to_free[REC_TLS_FREE_CAP];
-            uint32_t free_n = 0u;
-            pthread_mutex_lock(&s_q_mu);
-            rec_flush_tls_locked(t, to_free, &free_n, 0);
-            pthread_mutex_unlock(&s_q_mu);
-            rec_release_ptrs(to_free, free_n);
+        if (!t->free_q && !(t->free_q = (void **)malloc((size_t)REC_TLS_FREE_CAP * sizeof(void *)))) {
+            rec_flush_release(t, 0); free(ptr); return;
         }
+        t->free_q[t->free_n++] = ptr;
+        if (t->free_n == REC_TLS_FREE_CAP) rec_flush_release(t, 0);
         return;
     }
     if (t && !t->raw) t->raw = rec_tls_alloc_slab();
     /* Stage REC_OP_FREE before libc free() can reuse the address across threads. */
     if (t && t->raw && t->free_n < REC_TLS_FREE_CAP &&
+        (t->free_q || (t->free_q = (void **)malloc((size_t)REC_TLS_FREE_CAP * sizeof(void *)))) &&
         rec_stage_heap_in_tls_extra(t, sizeof(rec_ev_hdr_t))) {
         rec_ev_hdr_t h = {.op = REC_OP_FREE, .handle = p};
         rec_clear_last_fg(t);

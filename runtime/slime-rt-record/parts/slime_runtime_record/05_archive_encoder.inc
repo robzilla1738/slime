@@ -107,12 +107,27 @@ static void make_slmrun02_fhdr(uint8_t fhdr[22], const rec_frame_t *fr) {
     put_u32_le(fhdr, (uint32_t)fr->len); put_u64_le(fhdr + 4, fr->seq); put_u16_le(fhdr + 12, fr->kind);
     put_u64_le(fhdr + 14, fnv1a64_update(fnv1a64(fhdr + 4, 10), (const uint8_t *)fr->json, fr->len));
 }
+#define REC_LIVE_BUF_BYTES (128u * 1024u)
 static void append_live_frames_enc(void) {
-    while (s_live_fd >= 0 && s_live_frames_written < s_frames_len) {
-        rec_frame_t *fr = &s_frames[s_live_frames_written]; uint8_t fhdr[22]; make_slmrun02_fhdr(fhdr, fr);
-        if (write_all_fd(s_live_fd, fhdr, sizeof(fhdr)) != 0 || write_all_fd(s_live_fd, fr->json, fr->len) != 0) { close_live_archive(0); return; }
-        s_live_frames_written++;
+    if (s_live_fd < 0 || s_live_frames_written >= s_frames_len) return;
+    uint8_t *buf = (uint8_t *)malloc(REC_LIVE_BUF_BYTES), fhdr[22];
+    size_t used = 0u, cap = REC_LIVE_BUF_BYTES - sizeof(fhdr);
+    for (; s_live_fd >= 0 && s_live_frames_written < s_frames_len; s_live_frames_written++) {
+        rec_frame_t *fr = &s_frames[s_live_frames_written]; make_slmrun02_fhdr(fhdr, fr);
+        size_t need = sizeof(fhdr) + fr->len;
+        if (buf && fr->len <= cap && need <= REC_LIVE_BUF_BYTES - used) {
+            memcpy(buf + used, fhdr, sizeof(fhdr)); memcpy(buf + used + sizeof(fhdr), fr->json, fr->len); used += need; continue;
+        }
+        if (used && write_all_fd(s_live_fd, buf, used) != 0) { close_live_archive(0); break; }
+        used = 0u;
+        if (buf && fr->len <= cap) {
+            memcpy(buf, fhdr, sizeof(fhdr)); memcpy(buf + sizeof(fhdr), fr->json, fr->len); used = need;
+        } else if (write_all_fd(s_live_fd, fhdr, sizeof(fhdr)) != 0 || write_all_fd(s_live_fd, fr->json, fr->len) != 0) {
+            close_live_archive(0); break;
+        }
     }
+    if (s_live_fd >= 0 && used && write_all_fd(s_live_fd, buf, used) != 0) close_live_archive(0);
+    free(buf);
 }
 
 static char *build_slmrun02_header(int live, size_t *out_len) {
@@ -361,12 +376,13 @@ static int rec_stage_heap_mark_extra(rec_tls_t *t, size_t extra) {
 /* Flush any staged TLS raw events, optional TLS heap batch, and deferred frees
  * into the global FIFO queue in exact causal order. Caller holds s_q_mu and
  * must free out_free[0..*out_free_n-1] strictly after unlocking s_q_mu. */
-static void rec_flush_tls_locked(rec_tls_t *t, void **out_free, uint32_t *out_free_n, int flush_heap) {
+static void rec_flush_tls_locked(rec_tls_t *t, void ***out_free, uint32_t *out_free_n, int flush_heap) {
+    *out_free = NULL;
     *out_free_n = 0u;
     if (!t || (!t->raw_used && !(flush_heap && rec_tls_has_heap(t)) && !rec_tls_has_free_q(t))) return;
 #ifdef SLIME_RECORD_HEAP
     uint32_t fn = t->free_n;
-    if (fn != 0u) { memcpy(out_free, t->free_q, (size_t)fn * sizeof(void *)); t->free_n = 0u; *out_free_n = fn; }
+    if (fn != 0u && t->free_q) { *out_free = t->free_q; *out_free_n = fn; t->free_q = NULL; t->free_n = 0u; }
 #else
     (void)out_free;
 #endif
@@ -405,6 +421,11 @@ maybe_heap:
 #else
     (void)flush_heap;
 #endif
+}
+static void rec_flush_release(rec_tls_t *t, int flush_heap) {
+    void **to_free = NULL; uint32_t free_n = 0u;
+    pthread_mutex_lock(&s_q_mu); rec_flush_tls_locked(t, &to_free, &free_n, flush_heap); pthread_mutex_unlock(&s_q_mu);
+    rec_release_free_q(to_free, free_n);
 }
 
 /* Try staging pending TLS heap ops into t->raw (reserving `extra` trailing bytes)
@@ -483,31 +504,21 @@ static void rec_enqueue(
         (void)rec_stage_heap_in_tls_extra(t, 0u);
     else if (!flush_heap && need_heap_mark && t && t->epoch == atomic_load_explicit(&s_q_epoch, memory_order_relaxed))
         if (!t->raw || !rec_stage_heap_mark_extra(t, 0u)) flush_heap = 1;
-    void *to_free[REC_TLS_FREE_CAP];
-    uint32_t free_n = 0u;
+    void **to_free = NULL; uint32_t free_n = 0u;
     pthread_mutex_lock(&s_q_mu);
-    rec_flush_tls_locked(t, to_free, &free_n, flush_heap);
+    rec_flush_tls_locked(t, &to_free, &free_n, flush_heap);
     if (!s_q_active) {
-        pthread_mutex_unlock(&s_q_mu);
-        rec_release_ptrs(to_free, free_n);
-        free(big);
-        return;
+        pthread_mutex_unlock(&s_q_mu); rec_release_free_q(to_free, free_n); free(big); return;
     }
     if (big) {
-        if (s_q_cur && s_q_cur->used > 0u) {
-            rec_push_slab_locked(s_q_cur);
-            s_q_cur = NULL;
-        }
+        if (s_q_cur && s_q_cur->used > 0u) { rec_push_slab_locked(s_q_cur); s_q_cur = NULL; }
         rec_push_slab_locked(big);
     } else if (need > 0u) {
         rec_slab_t *cur = rec_ensure_cur_locked(need);
-        if (cur) {
-            rec_write_ev_bytes(cur->data + cur->used, op, flags, event_kind, handle, ns, meta, p1, len1, p2, len2);
-            cur->used += need;
-        }
+        if (cur) { rec_write_ev_bytes(cur->data + cur->used, op, flags, event_kind, handle, ns, meta, p1, len1, p2, len2); cur->used += need; }
     }
     pthread_mutex_unlock(&s_q_mu);
-    rec_release_ptrs(to_free, free_n);
+    rec_release_free_q(to_free, free_n);
 }
 
 static void rec_drain_encoder(void) {
@@ -694,20 +705,16 @@ static void on_exit_flush(void) {
     rec_tls_t *t = s_tls_ptr;
     rec_flush_drops_tls(t);
     if (s_enc_running) {
-        void *to_free[REC_TLS_FREE_CAP]; uint32_t free_n = 0u;
+        void **to_free = NULL; uint32_t free_n = 0u;
         pthread_mutex_lock(&s_q_mu);
-        rec_flush_tls_locked(t, to_free, &free_n, 1);
+        rec_flush_tls_locked(t, &to_free, &free_n, 1);
         s_q_active = 0; s_q_stop = 1; s_q_woken = 1;
         pthread_cond_broadcast(&s_q_not_empty); pthread_cond_broadcast(&s_q_not_full); pthread_cond_broadcast(&s_q_flush_cv);
         pthread_mutex_unlock(&s_q_mu);
-        rec_release_ptrs(to_free, free_n);
+        rec_release_free_q(to_free, free_n);
         (void)pthread_join(s_enc_thread, NULL); s_enc_running = 0;
     } else {
-        if (rec_tls_has_free_q(t)) {
-            void *to_free[REC_TLS_FREE_CAP]; uint32_t free_n = 0u;
-            pthread_mutex_lock(&s_q_mu); rec_flush_tls_locked(t, to_free, &free_n, 1); pthread_mutex_unlock(&s_q_mu);
-            rec_release_ptrs(to_free, free_n);
-        }
+        if (rec_tls_has_free_q(t)) rec_flush_release(t, 1);
         flush_archive_locked();
     }
 
