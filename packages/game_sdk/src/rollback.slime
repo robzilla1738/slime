@@ -37,7 +37,7 @@ pub fn rollback_resim_impl(
     inputs: [u32],
 ) -> u32 {
     if !world_valid(world) || depth == 0u32 || rewind_tick > target_tick { return 0u32 }
-    if target_tick - rewind_tick > depth { return 0u32 }
+    if target_tick - rewind_tick >= depth { return 0u32 }
     if rewind_tick < base_tick { return 0u32 }
     let ww = world_words_impl(world[H_CAP]).to_usize()
     if ring.len() < ww * depth.to_usize() { return 0u32 }
@@ -45,12 +45,12 @@ pub fn rollback_resim_impl(
     if inputs.len() < needed_inputs { return 0u32 }
 
     let slot = (rewind_tick % depth).to_usize() * ww
+    if ring[slot + H_TICK] != rewind_tick { return 0u32 }
     let mut i = 0usize
     while i < ww {
         world[i] = ring[slot + i]
         i = i + 1usize
     }
-    if world[H_TICK] != rewind_tick { return 0u32 }
 
     let mut t = rewind_tick
     let mut steps = 0u32

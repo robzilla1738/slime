@@ -8,7 +8,7 @@ type_projection_version = 1
 [[package]]
 name = "game_sdk"
 version = "0.1.0"
-source = "sha256:9e44dea1dbf184167c271f9b649041494fdb27096a82ce37ba456e11d212948b"
-sha256 = "9e44dea1dbf184167c271f9b649041494fdb27096a82ce37ba456e11d212948b"
+source = "sha256:ffd970bb160546f80443bd41e77114e31275364c4529adecdaa74565d453043c"
+sha256 = "ffd970bb160546f80443bd41e77114e31275364c4529adecdaa74565d453043c"
 dependencies = []
 origin = "path"

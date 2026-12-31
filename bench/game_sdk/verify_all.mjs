@@ -36,6 +36,22 @@ const g2 = w.spawn(0, EK.PLAYER, EF.DYNAMIC | EF.SOLID, 0, 1000, 0, 300, 400, 30
 assert.notEqual(g1, g2);
 assert.equal(w.hotEdit(0, g1, 100, 100, 0, 300, 300, 300, 1), false); // stale handle rejected!
 
+// Review regression controls (PR #500): unbounded extents & rejected rollback must not trap or mutate world.
+assert.equal(w.spawn(5, EK.PLAYER, EF.DYNAMIC | EF.SOLID, 0, 0, 0, 0x80000000, 100, 100, 1), 0);
+assert.equal(w.spawn(5, EK.PLAYER, EF.DYNAMIC | EF.SOLID, 0, 0, 0, 1500000000, 100, 100, 1), 0);
+assert.equal(w.hotEdit(0, g2, 0, 0, 0, 0x80000000, 100, 100, 1), false);
+assert.equal(w.hotEdit(0, g2, 0, 0, 0, 1500000000, 100, 100, 1), false);
+w.step(0, 0, 0, 0); // must not trap
+const wRb = await GameWorld.create(wasmBytes, {cap: 8, mode: MODE.ARENA, seed: 9, rollbackDepth: 8});
+for (let t = 0; t < 10; t++) wRb.step(IN.RIGHT, 0, 0, 0);
+const tickBefore = wRb.tick;
+const csumBefore = wRb.checksumHex;
+assert.equal(wRb.rollbackResim(0, 8, 0, new Uint32Array(32)), 0);
+assert.equal(wRb.tick, tickBefore);
+assert.equal(wRb.checksumHex, csumBefore);
+assert.equal(wRb.rollbackResim(2, 10, 0, new Uint32Array(40)), 0); // 10 - 2 == depth (overwritten slot)
+assert.equal(wRb.tick, tickBefore);
+
 // 2. Save v1 -> upgrade -> v2 -> restore -> deterministic trace replay
 const v1 = buildV1Save(w.api, {
   cap: 16, tick: 10, score: 50, seed: 55,

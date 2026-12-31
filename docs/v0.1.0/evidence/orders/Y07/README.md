@@ -41,12 +41,12 @@ Built from `packages/game_sdk` into `.slime-local/targets/Y07/build/`:
 
 | Artifact | Raw Bytes | Gzip-9 Bytes | SHA-256 |
 | --- | ---: | ---: | --- |
-| `web/game_sdk.wasm` | 21,264 | 6,650 | `c0f3d806ccb749c2c05ce336cc4481be10cc2f96df587f847ac2705ee95d946f` |
+| `web/game_sdk.wasm` | 21,981 | 7,045 | `880c9a103efaf760ad1d3c560b5e93629735d6ecb778f25f1f446a6a85314ce7` |
 | `web/game_sdk.wgsl` | 5,790 | — | `9078f0a84edb9cfcfea9d652effc58472d7a626e507fab8c3e8a05daeed68b0b` |
 | `web/game_sdk.manifest.json` | 2,981 | — | `ec9668140521ea8e5560e1ea425f0a7db3cb63e0304abbbc021db8c0eb2d6ff2` |
-| `c/libgame_sdk.a` | 35,288 | — | `9f038624ae7cc7384fce5f2fea3f21213d3421d7bb63eebcd93b936f8276df6a` |
+| `c/libgame_sdk.a` | 36,272 | — | `2adf66922198a56672da4532eb5d09b118470dfc73a36b349653ab5e0a8c9e46` |
 | `c/game_sdk.h` | 5,939 | — | `c0548f6d35188ace3b33b83c612cd952e6f729ed9783f5a8e1ee4d3660181f9e` |
-| `c/game_sdk.hlsl` | 8,806 | — | `04403df8e6e545f172dfcbdb80aaacc6d373bb68f6480eb5f6f33aaa586b68fe` |
+| `c/game_sdk.hlsl` | 8,791 | — | `04403df8e6e545f172dfcbdb80aaacc6d373bb68f6480eb5f6f33aaa586b68fe` |
 
 ## Exact Reproduction Commands
 
@@ -78,11 +78,17 @@ env WEBGPU="$PWD/target/gpu-probes/node_modules/webgpu/index.js" node bench/game
 - `slime check packages/game_sdk --offline --locked`: `ok: package game_sdk (1 package(s) checked, 0 errors)`
 - `apps/slime_editor/tests/inspector.test.mjs`: `1 pass, 0 fail` (including HTML/script escaping check)
 - `v1ToV2Migration`: `pass` (tick `10`, score `50`, gen `3` preserved; 40-tick replay matches across two upgraded worlds)
-- `platformer`: tick `150`, score `12`, contacts `97`, `assetGen=2`, `sfxEvents=6`, `hadJumpAndLand=true`, checksum `0dff5886d0001655`
+- `platformer`: tick `150`, score `12`, contacts `97`, `assetGen=2`, `sfxEvents=6`, `hadJumpAndLand=true`, checksum `a53db4ccde959f7e`
 - `racer`: tick `150`, `playerZ=50956`, `rivalZ=50316`, `boosted=true`, contacts `33`, `assetGen=2`, checksum `f7c30dd6ed798689`
-- `arena_mp` (4 peers, bad link): `200` ticks, `allConverged=true`, checksum `9d9e69c3a0ebb546`; 10-tick rollback median **`0.0086 ms`**, max **`0.1007 ms`** (target `<= 16.67 ms` @ 60 Hz)
-- `1,000,000`-tick lockstep: checksum `c069dbcc73730993`, elapsed `1609 ms`
+- `arena_mp` (4 peers, bad link): `200` ticks, `allConverged=true`, checksum `9d9e69c3a0ebb546`; 10-tick rollback median **`0.0088 ms`**, max **`0.0150 ms`** (target `<= 16.67 ms` @ 60 Hz)
+- `1,000,000`-tick lockstep: checksum `c069dbcc73730993`, elapsed `1436 ms`
 - **Wasm == ARM64 Native C (`libgame_sdk.a`) parity:** `matched: true` across all four traces (`platformer`, `racer`, `arena200`, `arena1m`)
+
+### Review Findings Fixed (`PR #500` return)
+- `ecs.slime`, `physics.slime`, `save.slime`: bounded `hw_mm/hh_mm/hd_mm` and `x/y/z` to `[-50_000_000, 50_000_000]` / `[1, 50_000_000]` in `spawn_impl`, `hot_edit_entity_impl`, `save_upgrade_v1_to_v2_impl`, and `save_validate_v2_impl`; switched `aabb_overlap_3d` to `i64` arithmetic (zero `to_i32()` or sum overflow traps); bumped entity `gen` on coin pickup.
+- `rollback.slime`: checked `target_tick - rewind_tick >= depth` and `ring[slot + H_TICK] != rewind_tick` **before** copying into `world`, preventing rejected rollbacks from mutating live state.
+- `apps/slime_editor/inspector.mjs`: required `Number.isFinite` for `tick`, required entity entries to be non-null objects with finite numeric fields, and rejected non-finite `stagesMs` values (`inspector.test.mjs` covers `NaN`, `Infinity`, `[null]`, missing fields, and `stagesMs: {physics: NaN}`).
+- Shader outputs (`game_sdk.wgsl` and `game_sdk.hlsl`) kept byte-identical SHA-256 hashes from the Metal 3 verification run above.
 
 ### Real Apple M5 Max Metal 3 GPU Verification
 

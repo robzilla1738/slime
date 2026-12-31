@@ -150,13 +150,25 @@ pub fn world_init_impl(mut s: [u32], cap: u32, mode: u32, seed: u32) -> u32 {
     1u32
 }
 
+pub const MAX_COORD_MM: i32 = 50000000
+pub const MAX_EXTENT_MM: u32 = 50000000u32
+
+pub fn valid_bounds(x_mm: i32, y_mm: i32, z_mm: i32, hw_mm: u32, hh_mm: u32, hd_mm: u32) -> bool {
+    if hw_mm == 0u32 || hh_mm == 0u32 || hd_mm == 0u32 { return false }
+    if hw_mm > MAX_EXTENT_MM || hh_mm > MAX_EXTENT_MM || hd_mm > MAX_EXTENT_MM { return false }
+    if x_mm < -MAX_COORD_MM || x_mm > MAX_COORD_MM { return false }
+    if y_mm < -MAX_COORD_MM || y_mm > MAX_COORD_MM { return false }
+    if z_mm < -MAX_COORD_MM || z_mm > MAX_COORD_MM { return false }
+    true
+}
+
 pub fn spawn_impl(
     mut s: [u32], idx: u32, kind: u32, flags: u32,
     x_mm: i32, y_mm: i32, z_mm: i32,
     hw_mm: u32, hh_mm: u32, hd_mm: u32,
     mat_slot: u32,
 ) -> u32 {
-    if !world_valid(s) || idx >= s[H_CAP] || hw_mm == 0u32 || hh_mm == 0u32 || hd_mm == 0u32 {
+    if !world_valid(s) || idx >= s[H_CAP] || !valid_bounds(x_mm, y_mm, z_mm, hw_mm, hh_mm, hd_mm) {
         return 0u32
     }
     let b = ent_base(idx)
@@ -200,13 +212,9 @@ pub fn hot_edit_entity_impl(
     mat_slot: u32,
 ) -> u32 {
     if !world_valid(s) || idx >= s[H_CAP] { return 0u32 }
-    if hw_mm == 0u32 || hh_mm == 0u32 || hd_mm == 0u32 { return 0u32 }
+    if !valid_bounds(x_mm, y_mm, z_mm, hw_mm, hh_mm, hd_mm) { return 0u32 }
     let b = ent_base(idx)
     if s[b] == 0u32 || s[b + 1usize] != gen { return 0u32 }
-    // Reject edits that would create extreme coordinates risking i32 overflow.
-    if x_mm < -50000000 || x_mm > 50000000 || y_mm < -50000000 || y_mm > 50000000 || z_mm < -50000000 || z_mm > 50000000 {
-        return 0u32
-    }
     s[b + 4usize] = i32_to_word(x_mm)
     s[b + 5usize] = i32_to_word(y_mm)
     s[b + 6usize] = i32_to_word(z_mm)

@@ -11,14 +11,20 @@ use super.ecs.{
 fn abs_i(v: i32) -> i32 { if v < 0 { -v } else { v } }
 fn clamp_i(v: i32, lo: i32, hi: i32) -> i32 { if v < lo { lo } else if v > hi { hi } else { v } }
 
+fn abs_i64(v: i64) -> i64 { if v < 0i64 { -v } else { v } }
+
+fn clamp_ov(v: i64) -> i32 {
+    if v <= 0i64 { 0 } else if v > 2147483647i64 { 2147483647 } else { v.to_i32() }
+}
+
 fn aabb_overlap_3d(
-    ax: i32, ay: i32, az: i32, ahw: i32, ahh: i32, ahd: i32,
-    bx: i32, by: i32, bz: i32, bhw: i32, bhh: i32, bhd: i32,
+    ax: i32, ay: i32, az: i32, ahw: u32, ahh: u32, ahd: u32,
+    bx: i32, by: i32, bz: i32, bhw: u32, bhh: u32, bhd: u32,
 ) -> (i32, i32, i32) {
-    let ox = (ahw + bhw) - abs_i(ax - bx)
-    let oy = (ahh + bhh) - abs_i(ay - by)
-    let oz = (ahd + bhd) - abs_i(az - bz)
-    if ox > 0 && oy > 0 && oz > 0 { (ox, oy, oz) } else { (0, 0, 0) }
+    let ox = (ahw.to_i64() + bhw.to_i64()) - abs_i64(ax.to_i64() - bx.to_i64())
+    let oy = (ahh.to_i64() + bhh.to_i64()) - abs_i64(ay.to_i64() - by.to_i64())
+    let oz = (ahd.to_i64() + bhd.to_i64()) - abs_i64(az.to_i64() - bz.to_i64())
+    if ox > 0i64 && oy > 0i64 && oz > 0i64 { (clamp_ov(ox), clamp_ov(oy), clamp_ov(oz)) } else { (0, 0, 0) }
 }
 
 pub fn step_world_impl(mut s: [u32], p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
@@ -114,9 +120,9 @@ pub fn step_world_impl(mut s: [u32], p0: u32, p1: u32, p2: u32, p3: u32) -> u32 
             let mut avx = word_to_i32(s[ba + 7usize])
             let mut avy = word_to_i32(s[ba + 8usize])
             let mut avz = word_to_i32(s[ba + 9usize])
-            let ahw = s[ba + 10usize].to_i32()
-            let ahh = s[ba + 11usize].to_i32()
-            let ahd = s[ba + 12usize].to_i32()
+            let ahw = s[ba + 10usize]
+            let ahh = s[ba + 11usize]
+            let ahd = s[ba + 12usize]
             let mut aflags = s[ba + 3usize]
 
             let mut j = 0u32
@@ -128,13 +134,15 @@ pub fn step_world_impl(mut s: [u32], p0: u32, p1: u32, p2: u32, p3: u32) -> u32 
                         let bx = word_to_i32(s[bb + 4usize])
                         let by = word_to_i32(s[bb + 5usize])
                         let bz = word_to_i32(s[bb + 6usize])
-                        let bhw = s[bb + 10usize].to_i32()
-                        let bhh = s[bb + 11usize].to_i32()
-                        let bhd = s[bb + 12usize].to_i32()
+                        let bhw = s[bb + 10usize]
+                        let bhh = s[bb + 11usize]
+                        let bhd = s[bb + 12usize]
                         let (ox, oy, oz) = aabb_overlap_3d(ax, ay, az, ahw, ahh, ahd, bx, by, bz, bhw, bhh, bhd)
                         if ox > 0 && oy > 0 && oz > 0 {
                             if (bflags & EF_COLLECTIBLE) != 0u32 {
                                 s[bb] = 0u32
+                                let next_gen = s[bb + 1usize].wrapping_add(1u32)
+                                s[bb + 1usize] = if next_gen == 0u32 { 1u32 } else { next_gen }
                                 score = score.wrapping_add(10u32)
                                 sfx = sfx | SFX_COIN
                             } else if (bflags & EF_BOOST) != 0u32 {

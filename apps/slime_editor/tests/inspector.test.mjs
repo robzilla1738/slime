@@ -4,6 +4,11 @@ import {validateInspectorSnapshot, renderGameInspector} from '../inspector.mjs';
 
 test('game inspector validates telemetry, flags solid overlaps, and rejects malformed snapshots', () => {
   assert.throws(() => validateInspectorSnapshot({schema: 'wrong'}));
+  assert.throws(() => validateInspectorSnapshot({schema: 'slime.game_inspector.v1', tick: NaN, entities: []}));
+  assert.throws(() => validateInspectorSnapshot({schema: 'slime.game_inspector.v1', tick: Infinity, entities: []}));
+  assert.throws(() => validateInspectorSnapshot({schema: 'slime.game_inspector.v1', tick: 1, entities: [null]}));
+  assert.throws(() => validateInspectorSnapshot({schema: 'slime.game_inspector.v1', tick: 1, entities: [{slot: 0}]}));
+  assert.throws(() => validateInspectorSnapshot({schema: 'slime.game_inspector.v1', tick: 1, entities: [], stagesMs: {physics: NaN}}));
   const okSnap = {
     schema: 'slime.game_inspector.v1',
     tick: 150,

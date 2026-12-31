@@ -3,7 +3,8 @@
 //! v1 entity stride (8 words): [alive, gen, kind, flags, x_mm, y_mm, vx_mm, vy_mm]
 use super.ecs.{
     fnv_word, world_init_impl, world_valid, world_words_impl, world_checksum_u64,
-    update_checksum, ent_base, H_TICK, H_SCORE, H_RNG, H_CAP, H_CSUM_LO, H_CSUM_HI,
+    update_checksum, ent_base, valid_bounds, word_to_i32,
+    H_TICK, H_SCORE, H_RNG, H_CAP, H_CSUM_LO, H_CSUM_HI,
 }
 
 pub const MAGIC_V1: u32 = 0x47535631u32
@@ -37,6 +38,16 @@ pub fn save_upgrade_v1_to_v2_impl(v1: [u32], mut v2: [u32], mode: u32) -> u32 {
     let need_v1 = save_v1_words_impl(cap)
     if need_v1 == 0u32 || v1.len() < need_v1.to_usize() { return 0u32 }
     if save_v1_hash(v1, cap) != v1[7] { return 0u32 }
+    let mut k = 0u32
+    while k < cap {
+        let s1 = V1_HDR + k.to_usize() * V1_STRIDE
+        if v1[s1] != 0u32 {
+            if !valid_bounds(word_to_i32(v1[s1 + 4usize]), word_to_i32(v1[s1 + 5usize]), 0, 400u32, 400u32, 400u32) {
+                return 0u32
+            }
+        }
+        k = k + 1u32
+    }
     if world_init_impl(mut v2, cap, mode, v1[5]) == 0u32 { return 0u32 }
     v2[H_TICK] = v1[3]
     v2[H_SCORE] = v1[4]
@@ -72,6 +83,20 @@ pub fn save_validate_v2_impl(buf: [u32]) -> u32 {
     let lo = (h & 0xffffffffu64).to_u32()
     let hi = ((h >> 32u32) & 0xffffffffu64).to_u32()
     if buf[H_CSUM_LO] != lo || buf[H_CSUM_HI] != hi { return 0u32 }
+    let cap = buf[H_CAP]
+    let mut i = 0u32
+    while i < cap {
+        let b = ent_base(i)
+        if buf[b] != 0u32 {
+            if !valid_bounds(
+                word_to_i32(buf[b + 4usize]), word_to_i32(buf[b + 5usize]), word_to_i32(buf[b + 6usize]),
+                buf[b + 10usize], buf[b + 11usize], buf[b + 12usize],
+            ) {
+                return 0u32
+            }
+        }
+        i = i + 1u32
+    }
     1u32
 }
 

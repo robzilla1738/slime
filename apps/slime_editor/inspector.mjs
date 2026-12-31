@@ -5,8 +5,25 @@ export function validateInspectorSnapshot(snap) {
   if (!snap || snap.schema !== 'slime.game_inspector.v1') {
     throw new Error('Expected slime.game_inspector.v1 snapshot');
   }
-  if (!Array.isArray(snap.entities) || typeof snap.tick !== 'number') {
+  if (!Array.isArray(snap.entities) || !Number.isFinite(snap.tick)) {
     throw new Error('Malformed game inspector snapshot');
+  }
+  const reqFields = ['slot', 'gen', 'kind', 'flags', 'x', 'y', 'z', 'hw', 'hh', 'hd'];
+  for (const e of snap.entities) {
+    if (!e || typeof e !== 'object') {
+      throw new Error('Malformed game inspector entity');
+    }
+    for (const k of reqFields) {
+      if (!Number.isFinite(e[k])) throw new Error(`Malformed game inspector entity field: ${k}`);
+    }
+  }
+  if (snap.stagesMs !== undefined) {
+    if (!snap.stagesMs || typeof snap.stagesMs !== 'object' || Array.isArray(snap.stagesMs)) {
+      throw new Error('Malformed game inspector stagesMs');
+    }
+    for (const [k, v] of Object.entries(snap.stagesMs)) {
+      if (!Number.isFinite(v)) throw new Error(`Malformed game inspector stage: ${k}`);
+    }
   }
   const overlaps = [];
   for (let i = 0; i < snap.entities.length; i++) {
