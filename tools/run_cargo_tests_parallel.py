@@ -136,6 +136,8 @@ def run_binary(item: dict, extra_args: list[str]) -> tuple[dict, int, float, str
 # a simulation throughput floor. A full shard can otherwise contend for the
 # same cores with up to jobs * test_threads concurrent tests.
 TIMED_SUITES = {
+    "b04_dev_engine",
+    "b04_test_cache",
     "r09_task_admission",
     "r09_task_graphs",
     "s07_deadline_race",

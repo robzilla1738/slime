@@ -49,7 +49,8 @@ test("timed suites run alone with their failures still counted", () => {
   if (process.platform === "win32") return;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slime-timed-"));
   try {
-    const items = ["r09_task_graphs", "ordinary", "w05_world_sim"].map((name) => {
+    const suites = ["r09_task_graphs", "ordinary", "w05_world_sim", "b04_test_cache", "b04_dev_engine"];
+    const items = suites.map((name) => {
       const args = name === "ordinary" ? 3 : 1;
       const executable = writeScript(dir, name, `#!/bin/sh
 set -eu
@@ -69,7 +70,7 @@ exit ${name === "w05_world_sim" ? 101 : 0}
     assert.equal(res.status, 1);
     for (const { name } of items) assert.equal(res.stdout.split(`completed ${name}`).length, 2, res.stdout);
     assert.match(res.stderr, /FAILED \(101, .*\): w05_world_sim/);
-    assert.match(res.stdout, /2\/3 binaries ok, 1 failed/);
+    assert.match(res.stdout, /4\/5 binaries ok, 1 failed/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
