@@ -516,7 +516,13 @@ impl QpackEncoder {
                     if let Some(sidx) = s_name {
                         // Insert With Name Reference (static, T=1): 11xxxxxx
                         encode_int(&mut enc_stream, 6, 0xc0, sidx);
-                    } else if let Some(d_abs) = self.table.find_name(name).filter(|&a| a < abs) {
+                    } else if let Some(d_abs) = self
+                        .table
+                        .entries
+                        .iter()
+                        .find(|e| e.abs_index < abs && e.name == *name)
+                        .map(|e| e.abs_index)
+                    {
                         // Insert With Name Reference (dynamic, T=0): 10xxxxxx
                         let rel = (abs - 1 - d_abs) as usize;
                         encode_int(&mut enc_stream, 6, 0x80, rel);
@@ -641,53 +647,75 @@ impl QpackDecoder {
         self.table.insert_count
     }
 
-    /// Apply instructions received on the peer's QPACK encoder stream.
+    /// Apply complete instructions from the peer's QPACK encoder stream.
     /// Returns the number of newly inserted dynamic entries (for `Insert Count Increment`).
     pub fn apply_encoder_stream(&mut self, buf: &[u8]) -> Result<u64, QpackError> {
+        let (inserted, consumed) = self.apply_encoder_stream_partial(buf)?;
+        if consumed != buf.len() {
+            return Err(QpackError::Truncated);
+        }
+        Ok(inserted)
+    }
+
+    /// Apply all complete instructions in `buf`, stopping cleanly before a trailing
+    /// truncated instruction. Returns `(inserted_count, bytes_consumed)`.
+    pub fn apply_encoder_stream_partial(&mut self, buf: &[u8]) -> Result<(u64, usize), QpackError> {
         let mut pos = 0usize;
         let before = self.table.insert_count;
         while pos < buf.len() {
+            let saved = pos;
             let b = buf[pos];
-            if (b & 0x80) != 0 {
-                // Insert With Name Reference: 1Txxxxxx
-                let is_static = (b & 0x40) != 0;
-                let idx = decode_int(buf, &mut pos, 6)?;
-                let name = if is_static {
-                    QPACK_STATIC_TABLE
-                        .get(idx)
-                        .ok_or(QpackError::InvalidIndex(idx))?
-                        .0
-                        .to_string()
+            let res: Result<(), QpackError> = (|| {
+                if (b & 0x80) != 0 {
+                    // Insert With Name Reference: 1Txxxxxx
+                    let is_static = (b & 0x40) != 0;
+                    let idx = decode_int(buf, &mut pos, 6)?;
+                    let name = if is_static {
+                        QPACK_STATIC_TABLE
+                            .get(idx)
+                            .ok_or(QpackError::InvalidIndex(idx))?
+                            .0
+                            .to_string()
+                    } else {
+                        self.table
+                            .get_relative_enc(idx)
+                            .ok_or(QpackError::InvalidIndex(idx))?
+                            .0
+                            .to_string()
+                    };
+                    let value = decode_string(buf, &mut pos, 7, 0x80)?;
+                    let _ = self.table.insert(name, value);
+                } else if (b & 0x40) != 0 {
+                    // Insert With Literal Name: 01Hxxxxx
+                    let name = decode_string(buf, &mut pos, 5, 0x20)?;
+                    let value = decode_string(buf, &mut pos, 7, 0x80)?;
+                    let _ = self.table.insert(name, value);
+                } else if (b & 0x20) != 0 {
+                    // Set Dynamic Table Capacity: 001xxxxx
+                    let cap = decode_int(buf, &mut pos, 5)?;
+                    self.table.set_capacity(cap)?;
                 } else {
-                    self.table
+                    // Duplicate: 000xxxxx
+                    let idx = decode_int(buf, &mut pos, 5)?;
+                    let (n, v) = self
+                        .table
                         .get_relative_enc(idx)
-                        .ok_or(QpackError::InvalidIndex(idx))?
-                        .0
-                        .to_string()
-                };
-                let value = decode_string(buf, &mut pos, 7, 0x80)?;
-                let _ = self.table.insert(name, value);
-            } else if (b & 0x40) != 0 {
-                // Insert With Literal Name: 01Hxxxxx
-                let name = decode_string(buf, &mut pos, 5, 0x20)?;
-                let value = decode_string(buf, &mut pos, 7, 0x80)?;
-                let _ = self.table.insert(name, value);
-            } else if (b & 0x20) != 0 {
-                // Set Dynamic Table Capacity: 001xxxxx
-                let cap = decode_int(buf, &mut pos, 5)?;
-                self.table.set_capacity(cap)?;
-            } else {
-                // Duplicate: 000xxxxx
-                let idx = decode_int(buf, &mut pos, 5)?;
-                let (n, v) = self
-                    .table
-                    .get_relative_enc(idx)
-                    .ok_or(QpackError::InvalidIndex(idx))?;
-                let (n, v) = (n.to_string(), v.to_string());
-                let _ = self.table.insert(n, v);
+                        .ok_or(QpackError::InvalidIndex(idx))?;
+                    let (n, v) = (n.to_string(), v.to_string());
+                    let _ = self.table.insert(n, v);
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {}
+                Err(QpackError::Truncated) => {
+                    pos = saved;
+                    break;
+                }
+                Err(e) => return Err(e),
             }
         }
-        Ok(self.table.insert_count - before)
+        Ok((self.table.insert_count - before, pos))
     }
 
     /// Decode an HTTP/3 `HEADERS` field section. Returns `(headers, required_insert_count)`.

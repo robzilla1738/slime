@@ -594,10 +594,13 @@ impl H3Connection {
             H3_STREAM_QPACK_ENCODER => {
                 let raw = std::mem::take(self.uni_bufs.entry(stream_id).or_default());
                 if !raw.is_empty() {
-                    let inserted = self
+                    let (inserted, consumed) = self
                         .decoder
-                        .apply_encoder_stream(&raw)
+                        .apply_encoder_stream_partial(&raw)
                         .map_err(|e| H3Error::new(H3ErrorCode::QpackEncoderStreamError, e.to_string()))?;
+                    if consumed < raw.len() {
+                        self.uni_bufs.insert(stream_id, raw[consumed..].to_vec());
+                    }
                     if inserted > 0 {
                         if let Some(ds) = self.local_qpack_dec_stream {
                             let inc = crate::qpack::encode_insert_count_increment(inserted)?;
@@ -670,6 +673,17 @@ impl H3Connection {
                             events.push(ev);
                         }
                         Err(QpackError::Blocked { .. }) => {
+                            let blocked_count = self
+                                .bidi_streams
+                                .values()
+                                .filter(|s| s.blocked_header_block.is_some())
+                                .count();
+                            if blocked_count >= self.decoder.max_blocked_streams() {
+                                return Err(H3Error::new(
+                                    H3ErrorCode::QpackDecompressionFailed,
+                                    "QPACK blocked stream limit exceeded",
+                                ));
+                            }
                             if let Some(st) = self.bidi_streams.get_mut(&stream_id) {
                                 st.blocked_header_block = Some(block);
                             }

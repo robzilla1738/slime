@@ -493,3 +493,200 @@ fn http3_over_quic_over_loopback_udp_with_loss_reordering_and_flow_control() {
     assert!(dropped_packets > 0 && reordered_packets > 0 && duped_packets > 0);
     assert!(q_cli.frames_retransmitted + q_srv.frames_retransmitted > 0);
 }
+
+#[test]
+fn s05_round2_reset_final_size_blocked_streams_fc_deferral_and_qpack_stream_split() {
+    use slime_net::qpack::{QpackDecoder, QpackEncoder};
+    use slime_net::quic::{encode_packet, QuicError, QuicFrame, QuicHeader};
+
+    // 1. RESET_STREAM must reject final_size < received data (contiguous & OOO) and > flow-control limit.
+    let mut cfg = QuicConfig::new(vec![1, 2, 3, 4], vec![5, 6, 7, 8]);
+    cfg.initial_max_stream_data = 16;
+    cfg.initial_max_data = 32;
+    let mut srv = QuicConnection::new(true, cfg);
+    let send_pkt = |conn: &mut QuicConnection, pn: u64, frames: Vec<QuicFrame>| {
+        let mut payload = Vec::new();
+        for f in frames {
+            f.encode(&mut payload).expect("encode frame");
+        }
+        let pkt = encode_packet(
+            &QuicHeader::Short {
+                spin: false,
+                key_phase: false,
+                dcid: vec![1, 2, 3, 4],
+                pn: pn as u32,
+                pn_len: 1,
+            },
+            &payload,
+        )
+        .expect("encode packet");
+        conn.on_datagram(&pkt, pn)
+    };
+    send_pkt(
+        &mut srv,
+        0,
+        vec![QuicFrame::Stream {
+            stream_id: 0,
+            offset: 0,
+            fin: false,
+            data: b"abcdef".to_vec(),
+        }],
+    )
+    .expect("initial stream bytes accepted");
+    assert!(matches!(
+        send_pkt(
+            &mut srv,
+            1,
+            vec![QuicFrame::ResetStream {
+                stream_id: 0,
+                error_code: 1,
+                final_size: 3,
+            }],
+        ),
+        Err(QuicError::FinalSizeError(_))
+    ));
+    // OOO chunk at offset=8..12 must also constrain RESET_STREAM final_size >= 12.
+    send_pkt(
+        &mut srv,
+        2,
+        vec![QuicFrame::Stream {
+            stream_id: 0,
+            offset: 8,
+            fin: false,
+            data: b"wxyz".to_vec(),
+        }],
+    )
+    .expect("ooo stream bytes accepted");
+    assert!(matches!(
+        send_pkt(
+            &mut srv,
+            3,
+            vec![QuicFrame::ResetStream {
+                stream_id: 0,
+                error_code: 1,
+                final_size: 10,
+            }],
+        ),
+        Err(QuicError::FinalSizeError(_))
+    ));
+    // Exceeding initial_max_stream_data=16 must fail with FlowControlError.
+    assert!(matches!(
+        send_pkt(
+            &mut srv,
+            4,
+            vec![QuicFrame::ResetStream {
+                stream_id: 0,
+                error_code: 1,
+                final_size: 20,
+            }],
+        ),
+        Err(QuicError::FlowControlError(_))
+    ));
+    // Valid final_size == 12 succeeds.
+    assert!(send_pkt(
+        &mut srv,
+        5,
+        vec![QuicFrame::ResetStream {
+            stream_id: 0,
+            error_code: 1,
+            final_size: 12,
+        }],
+    )
+    .is_ok());
+
+    // 2. Receive window must NOT grow until MAX_STREAM_DATA is actually emitted in poll_transmit.
+    let mut fc_cfg = QuicConfig::new(vec![1, 2, 3, 4], vec![5, 6, 7, 8]);
+    fc_cfg.initial_max_stream_data = 16;
+    fc_cfg.initial_max_data = 64;
+    let mut fc_srv = QuicConnection::new(true, fc_cfg);
+    send_pkt(
+        &mut fc_srv,
+        0,
+        vec![QuicFrame::Stream {
+            stream_id: 0,
+            offset: 0,
+            fin: false,
+            data: vec![1u8; 10],
+        }],
+    )
+    .expect("first 10 bytes within 16");
+    // Sending another 10 bytes before poll_transmit emits MAX_STREAM_DATA must fail.
+    assert!(matches!(
+        send_pkt(
+            &mut fc_srv,
+            1,
+            vec![QuicFrame::Stream {
+                stream_id: 0,
+                offset: 10,
+                fin: false,
+                data: vec![2u8; 10],
+            }],
+        ),
+        Err(QuicError::FlowControlError(_))
+    ));
+    let _ = fc_srv.poll_transmit(1).expect("emit MAX_STREAM_DATA");
+    assert!(send_pkt(
+        &mut fc_srv,
+        2,
+        vec![QuicFrame::Stream {
+            stream_id: 0,
+            offset: 10,
+            fin: false,
+            data: vec![2u8; 10],
+        }],
+    )
+    .is_ok());
+
+    // 3. SETTINGS_QPACK_BLOCKED_STREAMS must be enforced (limit=1 rejects 2nd blocked stream).
+    let mut h_srv = H3Connection::new(
+        true,
+        H3Settings {
+            qpack_max_table_capacity: 4096,
+            qpack_blocked_streams: 1,
+            ..H3Settings::default()
+        },
+    );
+    h_srv.start(3, 7, 11).expect("server start");
+    let mut enc = QpackEncoder::new(4096);
+    let cap_instr = enc.set_capacity(4096).expect("peer cap");
+    let sec1 = enc.encode_field_section(&hdrs(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "a"),
+        (":path", "/1"),
+        ("x-custom-dyn", "value-one"),
+    ]));
+    let sec2 = enc.encode_field_section(&hdrs(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "a"),
+        (":path", "/2"),
+        // Same custom name reuses dynamic name reference (T=0) cleanly!
+        ("x-custom-dyn", "value-two"),
+    ]));
+    let (enc_stream, block1) = (sec1.encoder_stream, sec1.header_block);
+    let (enc_stream2, block2) = (sec2.encoder_stream, sec2.header_block);
+    assert!(enc_stream2.len() < "x-custom-dyn".len() + "value-two".len());
+    let mut f1 = Vec::new();
+    H3Frame::Headers(block1).encode(&mut f1).expect("enc h1");
+    let mut f2 = Vec::new();
+    H3Frame::Headers(block2).encode(&mut f2).expect("enc h2");
+    // Stream 4 becomes blocked (1/1 allowed).
+    let ev1 = h_srv.on_stream_data(4, &f1, true).expect("first blocked allowed");
+    assert!(ev1.is_empty());
+    // Stream 8 exceeds limit=1 -> QpackDecompressionFailed.
+    let err = h_srv.on_stream_data(8, &f2, true).expect_err("second blocked rejected");
+    assert_eq!(err.code, H3ErrorCode::QpackDecompressionFailed);
+
+    // 4. Split QPACK encoder-stream instructions across two chunks must buffer instead of erroring.
+    let mut uni_enc = vec![0x02u8]; // H3_STREAM_QPACK_ENCODER
+    uni_enc.extend_from_slice(&cap_instr);
+    uni_enc.extend_from_slice(&enc_stream);
+    let split = 4usize.min(uni_enc.len());
+    assert!(h_srv.on_stream_data(6, &uni_enc[..split], false).is_ok());
+    let unblocked = h_srv.on_stream_data(6, &uni_enc[split..], false).expect("remainder unblocks");
+    assert!(unblocked.iter().any(|e| matches!(e, H3Event::Headers { stream_id: 4, .. })));
+
+    let mut dec = QpackDecoder::new(4096, 1);
+    assert!(dec.apply_encoder_stream(&enc_stream[..1]).is_err());
+}

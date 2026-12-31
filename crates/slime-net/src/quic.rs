@@ -883,6 +883,7 @@ struct RecvBuf {
     ooo: BTreeMap<u64, Vec<u8>>,
     final_size: Option<u64>,
     max_data: u64,
+    advertised_max_data: u64,
     consumed: u64,
     delivered_fin: bool,
 }
@@ -891,12 +892,22 @@ impl RecvBuf {
     fn new(max_data: u64) -> Self {
         Self {
             max_data,
+            advertised_max_data: max_data,
             ..Self::default()
         }
     }
 
     fn received_max_end(&self) -> u64 {
         self.read_off + self.contiguous.len() as u64
+    }
+
+    fn highest_received_end(&self) -> u64 {
+        self.ooo
+            .iter()
+            .map(|(o, b)| o.saturating_add(b.len() as u64))
+            .max()
+            .unwrap_or(0)
+            .max(self.received_max_end())
     }
 
     fn push(&mut self, offset: u64, data: &[u8], fin: bool) -> Result<u64, QuicError> {
@@ -1071,6 +1082,7 @@ pub struct QuicConnection {
     ack_needed: bool,
     conn_recv_bytes: u64,
     conn_recv_max: u64,
+    conn_recv_advertised: u64,
     conn_recv_consumed: u64,
     conn_send_bytes: u64,
     conn_send_max: u64,
@@ -1107,6 +1119,7 @@ impl QuicConnection {
             ack_needed: false,
             conn_recv_bytes: 0,
             conn_recv_max,
+            conn_recv_advertised: conn_recv_max,
             conn_recv_consumed: 0,
             conn_send_bytes: 0,
             conn_send_max,
@@ -1230,6 +1243,24 @@ impl QuicConnection {
                 }
                 bytes += tmp.len();
                 if let Some(popped) = self.control_out.pop_front() {
+                    match &popped {
+                        QuicFrame::MaxData(v) => {
+                            if *v > self.conn_recv_max {
+                                self.conn_recv_max = *v;
+                            }
+                        }
+                        QuicFrame::MaxStreamData {
+                            stream_id,
+                            max_data,
+                        } => {
+                            if let Some(rb) = self.recv_streams.get_mut(stream_id) {
+                                if *max_data > rb.max_data {
+                                    rb.max_data = *max_data;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                     frames.push(popped);
                 }
             }
@@ -1415,18 +1446,25 @@ impl QuicConnection {
                     if consumed_delta > 0 {
                         self.conn_recv_consumed += consumed_delta;
                         // Replenish stream and connection flow-control credits once half consumed.
-                        if rb.consumed >= self.cfg.initial_max_stream_data / 2 {
-                            rb.max_data = rb.read_off + self.cfg.initial_max_stream_data;
+                        // Actual receive limits grow only when the credit frame is emitted in poll_transmit.
+                        let stream_target = rb.read_off + self.cfg.initial_max_stream_data;
+                        if rb.consumed >= self.cfg.initial_max_stream_data / 2
+                            && stream_target > rb.advertised_max_data
+                        {
+                            rb.advertised_max_data = stream_target;
                             rb.consumed = 0;
                             self.control_out.push_back(QuicFrame::MaxStreamData {
                                 stream_id,
-                                max_data: rb.max_data,
+                                max_data: stream_target,
                             });
                         }
                         if self.conn_recv_consumed >= self.cfg.initial_max_data / 2 {
-                            self.conn_recv_max += self.conn_recv_consumed;
+                            let conn_target = self
+                                .conn_recv_advertised
+                                .saturating_add(self.conn_recv_consumed);
+                            self.conn_recv_advertised = conn_target;
                             self.conn_recv_consumed = 0;
-                            self.control_out.push_back(QuicFrame::MaxData(self.conn_recv_max));
+                            self.control_out.push_back(QuicFrame::MaxData(conn_target));
                         }
                     }
                     if !bytes.is_empty() || fin_now {
@@ -1464,8 +1502,31 @@ impl QuicConnection {
                         if fs != final_size {
                             return Err(QuicError::FinalSizeError("RESET_STREAM final_size mismatch"));
                         }
+                    } else {
+                        let highest = rb.highest_received_end();
+                        if final_size < highest {
+                            return Err(QuicError::FinalSizeError(
+                                "RESET_STREAM final_size smaller than received data",
+                            ));
+                        }
+                        if final_size > rb.max_data {
+                            return Err(QuicError::FlowControlError(
+                                "RESET_STREAM final_size exceeds stream receive window",
+                            ));
+                        }
+                        let delta = final_size - highest;
+                        let new_conn = self
+                            .conn_recv_bytes
+                            .checked_add(delta)
+                            .ok_or(QuicError::FlowControlError("connection receive counter overflow"))?;
+                        if new_conn > self.conn_recv_max {
+                            return Err(QuicError::FlowControlError(
+                                "RESET_STREAM final_size exceeds connection receive window",
+                            ));
+                        }
+                        self.conn_recv_bytes = new_conn;
+                        rb.final_size = Some(final_size);
                     }
-                    rb.final_size = Some(final_size);
                     events.push(QuicEvent::StreamReset {
                         stream_id,
                         error_code,
