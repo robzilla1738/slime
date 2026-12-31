@@ -1,0 +1,332 @@
+//! Common untrusted `@no_alloc` hardware abstraction interfaces and `@linear`
+//! ownership tokens for pins, buses, and DMA descriptors (`packages/hal/core`).
+//!
+//! Zero `trusted` blocks, zero `extern "c"`, zero raw pointers, zero allocation.
+
+@copy
+pub enum HalError {
+    Nack,
+    Timeout,
+    BusError,
+    BadCrc,
+    BadId,
+    InvalidArg,
+    Busy,
+    NotReady,
+    Unsupported,
+    DmaBusy,
+    DmaStaleSeq,
+    RangeError,
+}
+
+pub trait MmioBus8 {
+    fn read_u8(self, addr: u32) -> u8
+    fn write_u8(mut self, addr: u32, value: u8)
+}
+
+pub trait MmioBus16 {
+    fn read_u16(self, addr: u32) -> u16
+    fn write_u16(mut self, addr: u32, value: u16)
+}
+
+pub trait MmioBus32 {
+    fn read_u32(self, addr: u32) -> u32
+    fn write_u32(mut self, addr: u32, value: u32)
+}
+
+pub trait GpioInput {
+    fn read_high(self, pin: u8) -> Result<bool, HalError>
+}
+
+pub trait GpioOutput {
+    fn set_high(mut self, pin: u8, high: bool) -> Result<(), HalError>
+}
+
+pub trait I2cBus {
+    /// Read `dst.len()` bytes starting at 8-bit register `reg` from 7-bit `addr`.
+    fn i2c_read_reg(mut self, addr: u8, reg: u8, mut dst: [u8]) -> Result<(), HalError>
+    /// Write `src` bytes to 7-bit `addr`.
+    fn i2c_write(mut self, addr: u8, src: [u8]) -> Result<(), HalError>
+    /// Write `cmd` bytes then read `dst.len()` bytes without losing bus arbitration.
+    fn i2c_write_read(mut self, addr: u8, cmd: [u8], mut dst: [u8]) -> Result<(), HalError>
+}
+
+pub trait SpiBus {
+    /// Full-duplex transfer; `rx` receives bytes clocked back while sending `tx`.
+    fn spi_transfer(mut self, cs_pin: u8, tx: [u8], mut rx: [u8]) -> Result<(), HalError>
+}
+
+pub trait UartPort {
+    fn uart_write_byte(mut self, byte: u8) -> Result<(), HalError>
+    fn uart_read_byte(mut self) -> Result<u8, HalError>
+}
+
+pub trait DelayUs {
+    fn delay_us(mut self, micros: u32)
+}
+
+/// Common chip-independent sensor measurement snapshot.
+@copy
+pub struct SensorSample {
+    /// Primary reading in sensor-defined scaled integer units (e.g., cdegC, mLux, mm, uV, mg).
+    pub primary: i32,
+    /// Secondary reading (e.g., Pa, mdps, %RH*1000, uA, or 0 when unused).
+    pub secondary: i32,
+    /// Tertiary reading (e.g., %RH*1000, accel-Z mg, mW, or 0 when unused).
+    pub tertiary: i32,
+}
+
+/// Common radio packet summary returned by LoRa / 2.4 GHz drivers.
+@copy
+pub struct RadioRxFrame {
+    pub len: u8,
+    pub rssi_dbm: i16,
+    pub snr_q4: i8,
+    pub crc_ok: bool,
+}
+
+/// Common display geometry summary.
+@copy
+pub struct DisplayInfo {
+    pub width: u16,
+    pub height: u16,
+    pub bpp: u8,
+}
+
+/// Exclusive `@linear` ownership token for a single hardware GPIO pin.
+@linear
+pub struct PinToken {
+    pub port: u8,
+    pub pin: u8,
+}
+
+impl PinToken {
+    @no_alloc
+    pub fn claim(port: u8, pin: u8) -> PinToken {
+        PinToken { port, pin }
+    }
+
+    @no_alloc
+    pub fn release(take self) -> (u8, u8) {
+        let PinToken { port, pin } = self
+        (port, pin)
+    }
+}
+
+/// Exclusive `@linear` ownership token for an I2C controller instance.
+@linear
+pub struct I2cBusToken {
+    pub controller: u8,
+}
+
+impl I2cBusToken {
+    @no_alloc
+    pub fn release(take self) -> u8 {
+        let I2cBusToken { controller } = self
+        controller
+    }
+}
+
+/// Exclusive `@linear` ownership token for an SPI controller instance.
+@linear
+pub struct SpiBusToken {
+    pub controller: u8,
+}
+
+impl SpiBusToken {
+    @no_alloc
+    pub fn release(take self) -> u8 {
+        let SpiBusToken { controller } = self
+        controller
+    }
+}
+
+/// Exclusive `@linear` ownership token for a UART controller instance.
+@linear
+pub struct UartToken {
+    pub controller: u8,
+}
+
+impl UartToken {
+    @no_alloc
+    pub fn release(take self) -> u8 {
+        let UartToken { controller } = self
+        controller
+    }
+}
+
+/// Explicit DMA handoff state matching `runtime/slime-rt-c/slime_primitives.h`.
+@copy
+pub enum DmaState {
+    CpuOwned,
+    DeviceSubmitted,
+    DeviceComplete,
+    Reclaimed,
+}
+
+/// `@linear` DMA descriptor token ensuring single ownership and matching sequence reclaim.
+@linear
+pub struct DmaDescToken {
+    pub seq: u32,
+    pub addr: u32,
+    pub len: u32,
+    pub state: DmaState,
+}
+
+impl DmaDescToken {
+    @no_alloc
+    pub fn new(seq: u32, addr: u32, len: u32) -> DmaDescToken {
+        DmaDescToken { seq, addr, len, state: .CpuOwned }
+    }
+
+    @no_alloc
+    pub fn submit(take self) -> Result<(DmaDescToken, u32), HalError> {
+        let DmaDescToken { seq, addr, len, state } = self
+        match state {
+            .CpuOwned => Ok((DmaDescToken { seq, addr, len, state: .DeviceSubmitted }, seq)),
+            _ => Err(.DmaBusy),
+        }
+    }
+
+    @no_alloc
+    pub fn complete_irq(take self, irq_seq: u32) -> Result<DmaDescToken, HalError> {
+        let DmaDescToken { seq, addr, len, state } = self
+        if irq_seq != seq {
+            return Err(.DmaStaleSeq)
+        }
+        match state {
+            .DeviceSubmitted => Ok(DmaDescToken { seq, addr, len, state: .DeviceComplete }),
+            _ => Err(.DmaBusy),
+        }
+    }
+
+    @no_alloc
+    pub fn reclaim(take self, expected_seq: u32) -> Result<u32, HalError> {
+        let DmaDescToken { seq, addr: _, len, state } = self
+        if expected_seq != seq {
+            return Err(.DmaStaleSeq)
+        }
+        match state {
+            .DeviceComplete => Ok(len),
+            _ => Err(.DmaBusy),
+        }
+    }
+}
+
+/// Sign-extend a 16-bit big-endian pair into `i16`.
+@no_alloc
+pub fn be_i16(hi: u8, lo: u8) -> i16 {
+    let raw = (hi.to_u16() << 8u32) | lo.to_u16()
+    if raw >= 32768u16 { (raw.to_i32() - 65536i32).to_i16() } else { raw.to_i16() }
+}
+
+/// Read an unsigned 16-bit big-endian pair.
+@no_alloc
+pub fn be_u16(hi: u8, lo: u8) -> u16 {
+    (hi.to_u16() << 8u32) | lo.to_u16()
+}
+
+/// Sign-extend a 16-bit little-endian pair into `i16`.
+@no_alloc
+pub fn le_i16(lo: u8, hi: u8) -> i16 {
+    let raw = lo.to_u16() | (hi.to_u16() << 8u32)
+    if raw >= 32768u16 { (raw.to_i32() - 65536i32).to_i16() } else { raw.to_i16() }
+}
+
+/// Read an unsigned 16-bit little-endian pair.
+@no_alloc
+pub fn le_u16(lo: u8, hi: u8) -> u16 {
+    lo.to_u16() | (hi.to_u16() << 8u32)
+}
+
+/// Sensirion CRC-8 (polynomial 0x31, initial 0xFF) used by SHT31.
+@no_alloc
+pub fn crc8_sensirion(bytes: [u8]) -> u8 {
+    let mut crc = 0xFFu8
+    for i in 0usize..bytes.len() {
+        crc = crc ^ bytes[i]
+        for _ in 0u32..8u32 {
+            if (crc & 0x80u8) != 0u8 {
+                crc = (crc << 1u32) ^ 0x31u8
+            } else {
+                crc = crc << 1u32
+            }
+        }
+    }
+    crc
+}
+
+/// Dallas/Maxim 1-Wire CRC-8 (reflected polynomial 0x8C, initial 0x00) used by DS18B20.
+@no_alloc
+pub fn crc8_dallas(bytes: [u8]) -> u8 {
+    let mut crc = 0x00u8
+    for i in 0usize..bytes.len() {
+        let mut inbyte = bytes[i]
+        for _ in 0u32..8u32 {
+            let mix = (crc ^ inbyte) & 0x01u8
+            crc = crc >> 1u32
+            if mix != 0u8 {
+                crc = crc ^ 0x8Cu8
+            }
+            inbyte = inbyte >> 1u32
+        }
+    }
+    crc
+}
+
+/// Pack RGB888 into 16-bit big-endian RGB565 for ST7735 displays.
+@no_alloc
+pub fn rgb565(r: u8, g: u8, b: u8) -> u16 {
+    let r5 = (r >> 3u32).to_u16() << 11u32
+    let g6 = (g >> 2u32).to_u16() << 5u32
+    let b5 = (b >> 3u32).to_u16()
+    r5 | g6 | b5
+}
+
+/// Compute 1-byte XOR checksum for simple framed serial transports.
+@no_alloc
+pub fn xor_checksum(bytes: [u8]) -> u8 {
+    let mut acc = 0u8
+    for i in 0usize..bytes.len() {
+        acc = acc ^ bytes[i]
+    }
+    acc
+}
+
+test "sensirion and dallas crc8 match datasheet vectors" {
+    // SHT31 datasheet example: 0xBE, 0xEF -> CRC 0x92
+    let s: [u8; 2] = [0xBEu8, 0xEFu8]
+    assert crc8_sensirion(s) == 0x92u8
+    // Dallas 1-Wire example: 0x02, 0x1C, 0xB8, 0x01, 0x00, 0x00, 0x00 -> CRC 0xA2
+    let d: [u8; 7] = [0x02u8, 0x1Cu8, 0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    assert crc8_dallas(d) == 0xA2u8
+}
+
+test "be_i16 and le_i16 sign-extend accurately" {
+    assert be_i16(0xFFu8, 0xFEu8) == -2i16
+    assert le_i16(0x00u8, 0x80u8) == -32768i16
+    assert be_u16(0x12u8, 0x34u8) == 0x1234u16
+    assert le_u16(0x34u8, 0x12u8) == 0x1234u16
+    assert rgb565(255u8, 0u8, 0u8) == 0xF800u16
+    assert rgb565(0u8, 255u8, 0u8) == 0x07E0u16
+    assert rgb565(0u8, 0u8, 255u8) == 0x001Fu16
+}
+
+test "linear dma handoff enforces submit-complete-reclaim" {
+    let tok = DmaDescToken.new(7u32, 0x20000100u32, 64u32)
+    let bytes = match tok.submit() {
+        Ok(pair) => {
+            let (tok2, seq) = pair
+            assert seq == 7u32
+            match tok2.complete_irq(seq) {
+                Ok(tok3) => match tok3.reclaim(seq) {
+                    Ok(n) => n,
+                    Err(_) => 0u32,
+                },
+                Err(_) => 0u32,
+            }
+        },
+        Err(_) => 0u32,
+    }
+    assert bytes == 64u32
+}

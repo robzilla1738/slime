@@ -1,0 +1,10 @@
+[package]
+name = "slime-bind-registers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Compile-time typed register access generator from CMSIS-SVD vendor files for Slime."
+
+[lints]
+workspace = true
