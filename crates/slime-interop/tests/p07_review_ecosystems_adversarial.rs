@@ -251,8 +251,12 @@ size_t pyslice_sum_i32(SlimeSlice_I32 xs) { return xs.len; }
 "#;
     fs::write(dir.join("pyslice.h"), hdr).expect("write");
     fs::write(dir.join("pyslice.c"), c_src).expect("write");
-    let cc = Command::new("clang")
-        .args(["-std=c11", "-O2", "-shared", "-fPIC"])
+    let mut cc_cmd = Command::new("clang");
+    cc_cmd.args(["-std=c11", "-O2", "-shared"]);
+    if !cfg!(windows) {
+        cc_cmd.arg("-fPIC");
+    }
+    let cc = cc_cmd
         .arg(dir.join("pyslice.c"))
         .arg("-o")
         .arg(dir.join("libpyslice.dylib"))

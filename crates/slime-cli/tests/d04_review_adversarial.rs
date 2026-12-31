@@ -53,13 +53,15 @@ fn slime_cmd() -> Command {
 
 fn write_consumer_pkg(label: &str, main_slime: &str) -> TempDir {
     let dir = TempDir::new(label);
-    let text_pkg = repo_root()
+    let text_raw = repo_root()
         .join("std/text")
         .canonicalize()
-        .expect("std/text path");
+        .expect("std/text path")
+        .display()
+        .to_string();
+    let text_pkg = text_raw.strip_prefix(r"\\?\").unwrap_or(&text_raw).replace('\\', "/");
     let toml = format!(
-        "[package]\nname = \"d04_rev_consumer\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[[bin]]\nname = \"d04_rev_consumer\"\npath = \"src/main.slime\"\n\n[dependencies]\ntext = {{ path = \"{}\" }}\n",
-        text_pkg.display()
+        "[package]\nname = \"d04_rev_consumer\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[[bin]]\nname = \"d04_rev_consumer\"\npath = \"src/main.slime\"\n\n[dependencies]\ntext = {{ path = \"{text_pkg}\" }}\n"
     );
     dir.write("slime.toml", &toml);
     dir.write("src/main.slime", main_slime);

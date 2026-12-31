@@ -1134,7 +1134,7 @@ fn chunked_ready(raw: [u8], body_start: usize) -> bool {
                 else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_usize() }
                 else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_usize() }
                 else { return true }
-            if sz > (18446744073709551615usize / 16usize) { return true }
+            if sz > (0usize.wrapping_sub(1usize) / 16usize) { return true }
             sz = sz * 16usize + d
             k = k + 1usize
         }

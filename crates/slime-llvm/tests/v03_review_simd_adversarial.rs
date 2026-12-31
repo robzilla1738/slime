@@ -38,9 +38,17 @@ fn find_tool(name: &str) -> Option<String> {
     if std::path::Path::new(&brew).exists() {
         return Some(brew);
     }
+    #[cfg(windows)]
+    let out = Command::new("where").arg(name).output().ok()?;
+    #[cfg(not(windows))]
     let out = Command::new("which").arg(name).output().ok()?;
     if out.status.success() {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let s = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
         if !s.is_empty() {
             return Some(s);
         }
@@ -85,7 +93,7 @@ fn compile_and_run_c(tag: &str, ll: &str, c_src: &str, extra_flags: &[&str]) -> 
     let dir = temp_dir(tag);
     let ll_path = dir.join("k.ll");
     let c_path = dir.join("main.c");
-    let bin_path = dir.join("run");
+    let bin_path = dir.join(if cfg!(windows) { "run.exe" } else { "run" });
     fs::write(&ll_path, ll).expect("write ll");
     fs::write(&c_path, c_src).expect("write c");
     let clang = clang_bin();

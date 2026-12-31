@@ -266,8 +266,11 @@ uint64_t kt_adv_slice_len(SlimeSlice_I32 buf) {
 
     let lib = dir.0.join(dylib_name("kt_adv"));
     let mut cc = Command::new("clang");
-    cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
-        .args(&inc_args)
+    cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
+    if !cfg!(windows) {
+        cc.arg("-fPIC");
+    }
+    cc.args(&inc_args)
         .arg(format!("-I{}", dir.0.display()))
         .arg(dir.0.join("kt_adv.c"))
         .arg(dir.0.join("kt_adv_jni.c"))
@@ -914,7 +917,7 @@ fn adv_node_1m_zero_copy_and_memory_grow() {
     let script = format!(
         r#"
 import assert from "node:assert/strict";
-import {{ loadNadv, retainBuffer }} from "{dir}/nadv.mjs";
+import {{ loadNadv, retainBuffer }} from "./nadv.mjs";
 
 function lebU(n) {{
   const out = [];
@@ -1144,7 +1147,6 @@ assert.deepEqual([...giExt], [105, 106, 107, 108], "DEFECT: copied grow_inside w
 
 console.log("ADV_NODE_OK");
 "#,
-        dir = dir.0.display()
     );
     let test_js = dir.0.join("adv_node.mjs");
     fs::write(&test_js, script).expect("write adv_node.mjs");

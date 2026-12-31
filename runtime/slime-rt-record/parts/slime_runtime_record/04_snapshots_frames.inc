@@ -471,6 +471,7 @@ static int mm_ring_open(const char *path, size_t cap) {
 }
 #else
 static void mm_note_drop(uint64_t ev_cnt, uint64_t bytes, uint64_t fseq, uint64_t lseq, const char *reason) { (void)ev_cnt; (void)bytes; (void)fseq; (void)lseq; (void)reason; }
+static inline void sync_mm_drops(void) {}
 static void mm_ring_close(void) {}
 static void mm_ring_flush(void) {}
 static int mm_ring_open(const char *path, size_t cap) { (void)path; (void)cap; return 0; }
