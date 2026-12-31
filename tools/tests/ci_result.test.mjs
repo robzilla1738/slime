@@ -293,14 +293,17 @@ test('malformed, empty or incomplete GitHub needs block promotion and still prod
 test('GitHub matrix results apply to each matching child job', (t) => {
   const fixture = writeRun();
   t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
-  const needs = Object.fromEntries(['linux', 'macos', 'wasm-determinism', 'windows-msvc',
+  const needs = Object.fromEntries(['linux', 'macos', 'macos-intel', 'wasm-determinism', 'windows-msvc',
     'cross-targets', 'desktop-package', 'windows-installer-verify', 'ci-self-check', 'p05-rustdoc']
     .map(id => [id, { result: 'success' }]));
   const gate = () => runGate(fixture, [], { env: { NEEDS_JSON: JSON.stringify(needs) } });
   assert.equal(gate().proc.status, 0);
   needs.macos.result = 'cancelled';
-  assert.deepEqual(gate().result.red_jobs.map(job => job.id), ['macos-arm64', 'macos-intel']);
+  assert.deepEqual(gate().result.red_jobs.map(job => job.id), ['macos-arm64']);
   needs.macos.result = 'success';
+  needs['macos-intel'].result = 'cancelled';
+  assert.deepEqual(gate().result.red_jobs.map(job => job.id), ['macos-intel']);
+  needs['macos-intel'].result = 'success';
   delete needs.linux;
   assert.deepEqual(gate().result.red_jobs.map(job => job.id), ['linux']);
 });

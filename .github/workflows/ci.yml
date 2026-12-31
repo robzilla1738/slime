@@ -634,7 +634,7 @@ jobs:
           cargo check --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
       - name: Test slime-wasm
         if: ${{ !cancelled() }}
-        run: node tools/ci_result.mjs run --job ${{ matrix.id }} --label wasm-tests -- cargo test --manifest-path crates/slime-wasm/Cargo.toml
+        run: node tools/ci_result.mjs run --job ${{ matrix.arch == 'Intel' && 'macos-intel-build' || matrix.id }} --label wasm-tests -- cargo test --manifest-path crates/slime-wasm/Cargo.toml
       - name: Verify docs code blocks
         if: ${{ !cancelled() }}
         run: bash tools/check_docs_codeblocks.sh
@@ -971,6 +971,9 @@ jobs:
           path: target/ci-results/macos-intel.json
           if-no-files-found: error
           retention-days: 14
+      - name: Fail if merged macOS Intel result is not green
+        if: steps.merge.outputs.job_status != 'success'
+        run: exit 1
 
   wasm-determinism:
     name: Cross-OS deterministic .wasm SHA-256 check
