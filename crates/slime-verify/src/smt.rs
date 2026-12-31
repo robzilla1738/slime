@@ -7042,6 +7042,9 @@ fn eval_array_select(expr: &Sexp, idx: u128) -> Option<u128> {
 }
 
 #[cfg(test)]
+mod guarded_store_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
