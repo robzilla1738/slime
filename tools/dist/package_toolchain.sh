@@ -42,6 +42,10 @@ if [[ "$profile" == compact ]]; then
   # Keep the normal release compiler intact, even with a shared Cargo cache.
   compiler="$(CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/compact" \
     bash tools/dist/build-compiler.sh compact "$target")"
+elif [[ "$target" == linux-x86_64 ]]; then
+  # Installer layout must never replace the regular release compiler.
+  compiler="$(CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/standard" \
+    bash tools/dist/build-compiler.sh standard "$target")"
 else
   compiler="$(bash tools/dist/build-compiler.sh standard "$target")"
 fi
