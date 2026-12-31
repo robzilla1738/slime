@@ -653,21 +653,6 @@
   }
  },
  "active": {
-  "G08": {
-   "agent": "helium-g08",
-   "branch": "v0.1.0/work/G08-choose-the-cheapest-correct-execution-pl",
-   "commit": "d447cfcebca9e10bda6a9623fadfaec4cc0e640c",
-   "evidence": "docs/v0.1.0/evidence/orders/G08/README.md",
-   "returned": "Blind adversarial test (crates/slime-vm/tests/g08_review_maple_adversarial.rs on submitted d447cfcebca9e10bda6a9623fadfaec4cc0e640c) caught 4 concrete contract bugs: (1) Mode::Offline leaks mutated history.cost.energy_nj via Placement::energy_comparable (compute_placement.rs:670-698,745) instead of using frozen entry.initial.energy_nj; (2) Entry::record drift_streak ignores shift direction (compute_placement.rs:494-514), so opposite-direction outliers (4x up then 5x down) trigger a false drift reset; (3) Calibration::parse_line silently accepts unknown keys such as ';extra=42' (compute_placement.rs:320-380), inconsistent with Replay::parse_token; (4) Route::parse_label accepts non-canonical labels 'gpu:+0' and 'gpu:00' (placement.rs:35-45).",
-   "since": "2026-12-31T19:50:41Z",
-   "submitted": "2026-12-31T20:10:16Z",
-   "until": "2027-01-01T08:19:23Z",
-   "writes": [
-    "crates/slime-mir/src/graph/placement.rs",
-    "crates/slime-vm/src/compute_placement.rs",
-    "docs/v0.1.0/evidence/orders/G08"
-   ]
-  },
   "K01": {
    "agent": "helium-k01",
    "branch": "v0.1.0/work/K01-drivers-and-boards",
@@ -1201,6 +1186,20 @@
   }
  },
  "review": {
+  "G08": {
+   "agent": "helium-g08",
+   "branch": "v0.1.0/work/G08-choose-the-cheapest-correct-execution-pl",
+   "commit": "9051825039f32c4a37df30f8bf7d7c5eadda80e2",
+   "evidence": "docs/v0.1.0/evidence/orders/G08/README.md",
+   "returned": "Blind adversarial test (crates/slime-vm/tests/g08_review_maple_adversarial.rs on submitted d447cfcebca9e10bda6a9623fadfaec4cc0e640c) caught 4 concrete contract bugs: (1) Mode::Offline leaks mutated history.cost.energy_nj via Placement::energy_comparable (compute_placement.rs:670-698,745) instead of using frozen entry.initial.energy_nj; (2) Entry::record drift_streak ignores shift direction (compute_placement.rs:494-514), so opposite-direction outliers (4x up then 5x down) trigger a false drift reset; (3) Calibration::parse_line silently accepts unknown keys such as ';extra=42' (compute_placement.rs:320-380), inconsistent with Replay::parse_token; (4) Route::parse_label accepts non-canonical labels 'gpu:+0' and 'gpu:00' (placement.rs:35-45).",
+   "since": "2026-12-31T19:50:41Z",
+   "submitted": "2026-12-31T20:22:00Z",
+   "writes": [
+    "crates/slime-mir/src/graph/placement.rs",
+    "crates/slime-vm/src/compute_placement.rs",
+    "docs/v0.1.0/evidence/orders/G08"
+   ]
+  },
   "Q07": {
    "agent": "helium-q07",
    "branch": "v0.1.0/work/Q07-reconcile-every-inherited-promise",
