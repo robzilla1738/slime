@@ -1,0 +1,2 @@
+use helper_pkg.{val}
+fn main() -> i32 { val() }
