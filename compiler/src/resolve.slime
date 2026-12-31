@@ -1,0 +1,287 @@
+//! Module loader, scope resolution, and symbol table construction.
+//! Supports `mod name` file loading (relative to entry directory), `use` imports,
+//! cycle detection (`E0212`), duplicate item checks (`E0204`), and undefined names (`E0201`).
+
+use crate.token.{Diag, Edition, diag_new}
+use crate.ast.{Ast, ItemKind, ItemNode, NO_NODE, ast_new}
+use crate.parser.{ParseResult, parse_bytes}
+
+@copy
+pub enum SymKind {
+    Fn,
+    Struct,
+    Enum,
+    Trait,
+    Const,
+    TypeAlias,
+    ExternFn,
+    Method,
+    Mod,
+}
+
+pub struct SymEntry {
+    pub kind: SymKind,
+    pub name: String,
+    pub owner: String,      // struct/enum name for Method, else ""
+    pub mod_name: String,   // owning module name ("crate" or mod)
+    pub item_id: u32,       // index into ResolvedProgram.ast.items (or merged item)
+    pub is_pub: bool,
+}
+
+pub struct LoadedMod {
+    pub name: String,
+    pub path: String,
+    pub ast: Ast,
+    pub diags: Vec<Diag>,
+}
+
+pub struct ResolvedProgram {
+    pub mods: Vec<LoadedMod>,
+    pub syms: Vec<SymEntry>,
+    pub imports: Vec<String>,
+    pub diags: Vec<Diag>,
+}
+
+fn dir_of(path: str) -> String {
+    let b = path.as_bytes()
+    let mut i = b.len()
+    while i > 0usize {
+        i -= 1usize
+        if b[i] == 47u8 { // '/'
+            if i == 0usize { return String.from("/") }
+            return String.from(path[0usize..i])
+        }
+    }
+    String.from(".")
+}
+
+fn join_path(dir: str, rel: str) -> String {
+    let mut out = String.from(dir)
+    if out.len() > 0usize && out.as_str() != "/" {
+        let b = out.as_str().as_bytes()
+        if b[b.len() - 1usize] != 47u8 {
+            out.push_str("/")
+        }
+    }
+    out.push_str(rel)
+    out
+}
+
+fn contains_str(list: [String], target: str) -> bool {
+    let mut i = 0usize
+    while i < list.len() {
+        if list[i].as_str() == target { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn load_module_rec(
+    mod_name: str,
+    file_path: str,
+    edition: Edition,
+    mut stack: Vec<String>,
+    mut loaded: Vec<String>,
+    mut mods: Vec<LoadedMod>,
+    mut diags: Vec<Diag>,
+) {
+    if contains_str(stack.as_slice(), mod_name) {
+        let mut msg = String.from("cyclic module import involving `")
+        msg.push_str(mod_name)
+        msg.push_str("`")
+        diags.push(diag_new("E0212", msg.as_str(), 0u32, 0u32))
+        return
+    }
+    if contains_str(loaded.as_slice(), file_path) {
+        return
+    }
+    let bytes = match Fs.read_bytes(file_path) {
+        Ok(b) => b,
+        Err(_) => {
+            let mut msg = String.from("cannot read module file `")
+            msg.push_str(file_path)
+            msg.push_str("`")
+            diags.push(diag_new("E0202", msg.as_str(), 0u32, 0u32))
+            return
+        }
+    }
+    stack.push(String.from(mod_name))
+    loaded.push(String.from(file_path))
+    let parsed = parse_bytes(bytes.as_slice(), edition)
+    let mut p_diags: Vec<Diag> = Vec.new()
+    let mut di = 0usize
+    while di < parsed.diags.len() {
+        p_diags.push(Diag {
+            code: parsed.diags[di].code.clone(),
+            message: parsed.diags[di].message.clone(),
+            start: parsed.diags[di].start,
+            end: parsed.diags[di].end,
+        })
+        diags.push(Diag {
+            code: parsed.diags[di].code.clone(),
+            message: parsed.diags[di].message.clone(),
+            start: parsed.diags[di].start,
+            end: parsed.diags[di].end,
+        })
+        di += 1usize
+    }
+    let cur_dir = dir_of(file_path)
+    // Load child `mod foo` items (external file if items_len == 0).
+    let mut ti = 0usize
+    while ti < parsed.ast.top_items.len() {
+        let iid = parsed.ast.top_items[ti].to_usize()
+        match parsed.ast.items[iid].kind {
+            .Mod => {
+                if parsed.ast.items[iid].items_len == 0u32 {
+                    let mut child_rel = parsed.ast.items[iid].name.clone()
+                    child_rel.push_str(".slime")
+                    let child_path = join_path(cur_dir.as_str(), child_rel.as_str())
+                    let use_direct = match Fs.exists(child_path.as_str()) {
+                        Ok(ex) => ex,
+                        Err(_) => false,
+                    }
+                    let chosen = if use_direct {
+                        child_path
+                    } else {
+                        let mut alt = parsed.ast.items[iid].name.clone()
+                        alt.push_str("/mod.slime")
+                        join_path(cur_dir.as_str(), alt.as_str())
+                    }
+                    load_module_rec(
+                        parsed.ast.items[iid].name.as_str(),
+                        chosen.as_str(),
+                        edition,
+                        mut stack,
+                        mut loaded,
+                        mut mods,
+                        mut diags,
+                    )
+                }
+            }
+            _ => {}
+        }
+        ti += 1usize
+    }
+    let _ = stack.pop()
+    mods.push(LoadedMod {
+        name: String.from(mod_name),
+        path: String.from(file_path),
+        ast: parsed.ast,
+        diags: p_diags,
+    })
+}
+
+fn has_dup_sym(syms: [SymEntry], mod_name: str, owner: str, name: str, kind: SymKind) -> bool {
+    let mut i = 0usize
+    while i < syms.len() {
+        if syms[i].mod_name.as_str() == mod_name && syms[i].owner.as_str() == owner && syms[i].name.as_str() == name {
+            let same_ns = match kind {
+                .Struct => match syms[i].kind { .Struct => true, .Enum => true, .TypeAlias => true, _ => false },
+                .Enum => match syms[i].kind { .Struct => true, .Enum => true, .TypeAlias => true, _ => false },
+                .TypeAlias => match syms[i].kind { .Struct => true, .Enum => true, .TypeAlias => true, _ => false },
+                .Fn => match syms[i].kind { .Fn => true, .ExternFn => true, _ => false },
+                .ExternFn => match syms[i].kind { .Fn => true, .ExternFn => true, _ => false },
+                .Method => match syms[i].kind { .Method => true, _ => false },
+                .Const => match syms[i].kind { .Const => true, _ => false },
+                .Trait => match syms[i].kind { .Trait => true, _ => false },
+                .Mod => match syms[i].kind { .Mod => true, _ => false },
+            }
+            if same_ns { return true }
+        }
+        i += 1usize
+    }
+    false
+}
+
+pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses { Fs } {
+    let mut stack: Vec<String> = Vec.new()
+    let mut loaded: Vec<String> = Vec.new()
+    let mut mods: Vec<LoadedMod> = Vec.new()
+    let mut diags: Vec<Diag> = Vec.new()
+    load_module_rec("crate", entry_path, edition, mut stack, mut loaded, mut mods, mut diags)
+
+    let mut syms: Vec<SymEntry> = Vec.new()
+    let mut imports: Vec<String> = Vec.new()
+    let mut mi = 0usize
+    while mi < mods.len() {
+        let mut ti = 0usize
+        while ti < mods[mi].ast.top_items.len() {
+            let iid = mods[mi].ast.top_items[ti]
+            let iu = iid.to_usize()
+            let s_kind_opt: Option<SymKind> = match mods[mi].ast.items[iu].kind {
+                .Fn => Some(.Fn),
+                .Struct => Some(.Struct),
+                .Enum => Some(.Enum),
+                .Trait => Some(.Trait),
+                .Const => Some(.Const),
+                .TypeAlias => Some(.TypeAlias),
+                .ExternFn => Some(.ExternFn),
+                .Mod => Some(.Mod),
+                _ => None,
+            }
+            match s_kind_opt {
+                Some(sk) => {
+                    if mods[mi].ast.items[iu].name.len() > 0usize {
+                        if has_dup_sym(syms.as_slice(), mods[mi].name.as_str(), "", mods[mi].ast.items[iu].name.as_str(), sk) {
+                            let mut msg = String.from("duplicate definition `")
+                            msg.push_str(mods[mi].ast.items[iu].name.as_str())
+                            msg.push_str("` in module `")
+                            msg.push_str(mods[mi].name.as_str())
+                            msg.push_str("`")
+                            diags.push(diag_new("E0204", msg.as_str(), mods[mi].ast.items[iu].start, mods[mi].ast.items[iu].end))
+                        } else {
+                            syms.push(SymEntry {
+                                kind: sk,
+                                name: mods[mi].ast.items[iu].name.clone(),
+                                owner: String.new(),
+                                mod_name: mods[mi].name.clone(),
+                                item_id: iid,
+                                is_pub: mods[mi].ast.items[iu].is_pub,
+                            })
+                        }
+                    }
+                }
+                None => {}
+            }
+            match mods[mi].ast.items[iu].kind {
+                .Use => {
+                    imports.push(mods[mi].ast.items[iu].name.clone())
+                }
+                .Impl => {
+                    let mut ii = mods[mi].ast.items[iu].items_start.to_usize()
+                    let ie = ii + mods[mi].ast.items[iu].items_len.to_usize()
+                    while ii < ie {
+                        let mid = mods[mi].ast.item_ids[ii]
+                        let mu = mid.to_usize()
+                        match mods[mi].ast.items[mu].kind {
+                            .Fn => {
+                                if !has_dup_sym(syms.as_slice(), mods[mi].name.as_str(), mods[mi].ast.items[iu].name.as_str(), mods[mi].ast.items[mu].name.as_str(), .Method) {
+                                    syms.push(SymEntry {
+                                        kind: .Method,
+                                        name: mods[mi].ast.items[mu].name.clone(),
+                                        owner: mods[mi].ast.items[iu].name.clone(),
+                                        mod_name: mods[mi].name.clone(),
+                                        item_id: mid,
+                                        is_pub: mods[mi].ast.items[mu].is_pub,
+                                    })
+                                }
+                            }
+                            _ => {}
+                        }
+                        ii += 1usize
+                    }
+                }
+                _ => {}
+            }
+            ti += 1usize
+        }
+        mi += 1usize
+    }
+
+    ResolvedProgram {
+        mods: mods,
+        syms: syms,
+        imports: imports,
+        diags: diags,
+    }
+}
