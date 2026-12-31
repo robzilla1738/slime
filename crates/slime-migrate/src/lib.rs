@@ -1177,14 +1177,14 @@ fn plan_module_cycle_break(
                 }
             }
         }
+        let is_vis_exported = |v: &syn::Visibility| {
+            crate::emit_item_is_exported_vis(v)
+        };
         let mod_exposed = |m: &syn::ItemMod| {
             let esc = crate::keywords::escape_path_seg(&m.ident.to_string());
             matches!(m.vis, syn::Visibility::Public(_))
-                || (matches!(m.vis, syn::Visibility::Restricted(_))
+                || (matches!(&m.vis, syn::Visibility::Restricted(r) if !r.path.is_ident("self"))
                     && needed_outside.contains(&esc))
-        };
-        let is_vis_exported = |v: &syn::Visibility| {
-            matches!(v, syn::Visibility::Public(_) | syn::Visibility::Restricted(_))
         };
         let item_is_pub: BTreeMap<String, bool> = lib_file
             .items
@@ -2354,6 +2354,14 @@ fn collect_use_leaves(tree: &syn::UseTree, mut prefix: Vec<String>, out: &mut Ve
                 collect_use_leaves(item, prefix.clone(), out);
             }
         }
+    }
+}
+
+pub(crate) fn emit_item_is_exported_vis(v: &syn::Visibility) -> bool {
+    match v {
+        syn::Visibility::Public(_) => true,
+        syn::Visibility::Restricted(r) => !r.path.is_ident("self"),
+        syn::Visibility::Inherited => false,
     }
 }
 

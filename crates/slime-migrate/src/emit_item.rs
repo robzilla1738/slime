@@ -1140,7 +1140,7 @@ impl Emitter {
 
     fn emit_vis(&mut self, vis: &Visibility) {
         let promote = self.only_items.is_some() && !self.in_trait && !self.in_trait_impl;
-        if promote || matches!(vis, Visibility::Public(_) | Visibility::Restricted(_)) {
+        if promote || crate::emit_item_is_exported_vis(vis) {
             self.out.push_str("pub ");
         }
     }

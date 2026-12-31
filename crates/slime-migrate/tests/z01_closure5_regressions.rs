@@ -320,3 +320,78 @@ pub fn non_copy_cloned_stays_flagged(xs: &[String]) -> Option<String> {
     );
     assert!(ilog_tr.diagnostics.is_empty(), "{:?}", ilog_tr.diagnostics);
 }
+
+#[test]
+fn wave5_r2_copy_types_fail_closed_and_pub_self_stays_private() {
+    let src = r#"
+use std::ptr::NonNull;
+pub type RawP = *const u8;
+
+#[derive(Copy, Clone)]
+pub struct AliasPtrHolder {
+    pub p: RawP,
+}
+
+#[derive(Copy, Clone)]
+pub struct NonNullHolder {
+    pub p: NonNull<u8>,
+}
+
+#[derive(Copy, Clone)]
+pub struct OuterPtrAlias {
+    pub inner: AliasPtrHolder,
+}
+
+#[derive(Copy, Clone)]
+pub struct SafePair {
+    pub a: i32,
+    pub b: u16,
+}
+
+pub fn must_flag_alias_ptr(xs: &[AliasPtrHolder]) -> Vec<AliasPtrHolder> {
+    xs.iter().copied().collect()
+}
+
+pub fn must_flag_nonnull(xs: &[NonNullHolder]) -> Vec<NonNullHolder> {
+    xs.iter().copied().collect()
+}
+
+pub fn must_flag_nested(xs: &[OuterPtrAlias]) -> Vec<OuterPtrAlias> {
+    xs.iter().copied().collect()
+}
+
+pub fn safe_pair_elides(xs: &[SafePair]) -> Vec<SafePair> {
+    xs.iter().copied().collect()
+}
+
+pub(self) fn secret_internal() -> i32 { 7 }
+pub(crate) fn crate_shared() -> i32 { secret_internal() }
+"#;
+    let tr = translate_source(src, "r2_guard.rs", &MigrateOptions::default()).expect("translate r2");
+    let codes_for = |name: &str| -> Vec<&str> {
+        tr.diagnostics
+            .iter()
+            .filter(|d| d.item.as_deref() == Some(name))
+            .map(|d| d.code.as_str())
+            .collect()
+    };
+    assert!(codes_for("must_flag_alias_ptr").contains(&"M_CLONED_COPIED"));
+    assert!(codes_for("must_flag_nonnull").contains(&"M_CLONED_COPIED"));
+    assert!(codes_for("must_flag_nested").contains(&"M_CLONED_COPIED"));
+    assert!(codes_for("safe_pair_elides").is_empty(), "{:?}", codes_for("safe_pair_elides"));
+    assert!(
+        tr.slime_source.contains("\nfn secret_internal() -> i32"),
+        "pub(self) fn must stay private:\n{}",
+        tr.slime_source
+    );
+    assert!(
+        !tr.slime_source.contains("pub fn secret_internal"),
+        "pub(self) fn must not be exported as pub:\n{}",
+        tr.slime_source
+    );
+    assert!(
+        tr.slime_source.contains("\npub fn crate_shared() -> i32"),
+        "pub(crate) fn must stay pub:\n{}",
+        tr.slime_source
+    );
+}

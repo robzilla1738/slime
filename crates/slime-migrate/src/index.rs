@@ -53,6 +53,8 @@ pub struct CrateIndex {
     pub view_types: BTreeSet<String>,
     /// Type name -> unambiguously `#[derive(Copy)]` with no lifetimes, borrows, raw pointers, or `Box`.
     pub copy_types: BTreeMap<String, Option<bool>>,
+    /// Type name -> unambiguous field/variant Slime types for transitive fail-closed Copy checks.
+    pub copy_field_tys: BTreeMap<String, Option<Vec<String>>>,
 }
 
 impl CrateIndex {
@@ -153,11 +155,17 @@ impl CrateIndex {
                     if is_view {
                         self.view_types.insert(sname.clone());
                     }
+                    let field_tys: Vec<String> = is
+                        .fields
+                        .iter()
+                        .map(|f| translate_type(&f.ty, Some(&sname)).text)
+                        .collect();
                     let safe_copy = has_derive_copy(&is.attrs)
                         && !is_view
                         && is.generics.params.is_empty()
                         && is.fields.iter().all(|f| !type_has_ptr_or_box(&f.ty));
                     insert_unambiguous_val(&mut self.copy_types, sname.clone(), safe_copy);
+                    insert_unambiguous_val(&mut self.copy_field_tys, sname.clone(), field_tys);
                     match &is.fields {
                         Fields::Named(named) => {
                             let fields: Vec<(String, String)> = named
@@ -219,6 +227,12 @@ impl CrateIndex {
                             .iter()
                             .flat_map(|v| v.fields.iter())
                             .any(|f| crate::lifetimes::is_borrowed_type(&f.ty));
+                    let field_tys: Vec<String> = ie
+                        .variants
+                        .iter()
+                        .flat_map(|v| v.fields.iter())
+                        .map(|f| translate_type(&f.ty, Some(&ename)).text)
+                        .collect();
                     let safe_copy = has_derive_copy(&ie.attrs)
                         && !is_view
                         && ie.generics.params.is_empty()
@@ -228,6 +242,7 @@ impl CrateIndex {
                             .flat_map(|v| v.fields.iter())
                             .all(|f| !type_has_ptr_or_box(&f.ty));
                     insert_unambiguous_val(&mut self.copy_types, ename.clone(), safe_copy);
+                    insert_unambiguous_val(&mut self.copy_field_tys, ename.clone(), field_tys);
                     for v in &ie.variants {
                         let vname = escape_ident(&v.ident.to_string());
                         match &v.fields {
@@ -499,13 +514,76 @@ impl CrateIndex {
         )
     }
 
-    /// Returns true when `ty` is an unambiguous non-generic, non-view `#[derive(Copy)]` type
-    /// with no raw pointers, borrows, or `Box` fields.
+    /// Returns true only when `ty` is a primitive Copy scalar or an unambiguous non-generic,
+    /// non-view `#[derive(Copy)]` struct/enum whose every field/variant type (after resolving
+    /// `type` aliases) is transitively proven free of raw pointers, `Box`, `NonNull`, interior
+    /// mutability wrappers, unknown/external types, and cycles. Fails closed on ambiguity.
     pub fn is_known_copy_type(&self, ty: &str) -> bool {
-        if ty.contains('<') || self.view_types.contains(ty) {
+        let mut visiting = BTreeSet::new();
+        self.is_safe_copy_type_rec(ty.trim(), &mut visiting, 0)
+    }
+
+    fn is_safe_copy_type_rec(&self, ty: &str, visiting: &mut BTreeSet<String>, depth: usize) -> bool {
+        if depth > 16 || ty.is_empty() {
             return false;
         }
-        self.copy_types.get(ty).copied() == Some(Some(true))
+        let resolved = self.resolve_type_alias(ty).trim();
+        if resolved.is_empty()
+            || resolved == "unknown"
+            || resolved.contains("Ptr<")
+            || resolved.contains("MutPtr<")
+            || resolved.contains("Box<")
+            || resolved.contains("NonNull")
+            || resolved.contains("UnsafeCell")
+            || resolved.contains("Cell")
+            || resolved.contains("MaybeUninit")
+            || resolved.contains("ManuallyDrop")
+            || resolved.contains("dyn ")
+            || resolved.contains('*')
+        {
+            return false;
+        }
+        if matches!(
+            resolved,
+            "bool" | "char" | "f32" | "f64"
+                | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+                | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+                | "()"
+        ) {
+            return true;
+        }
+        if let Some(inner) = resolved.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            // Only fixed-size `[T; N]` arrays are Copy; slices `[T]` are not Copy.
+            if let Some((elem, _len)) = inner.rsplit_once(';') {
+                return self.is_safe_copy_type_rec(elem.trim(), visiting, depth + 1);
+            }
+            return false;
+        }
+        if let Some(inner) = resolved.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            if inner.contains('(') || inner.contains('<') || inner.contains('[') {
+                return false;
+            }
+            return inner
+                .split(',')
+                .all(|part| self.is_safe_copy_type_rec(part.trim(), visiting, depth + 1));
+        }
+        if resolved.contains('<') || resolved.contains('.') || self.view_types.contains(resolved) {
+            return false;
+        }
+        if self.copy_types.get(resolved).copied() != Some(Some(true)) {
+            return false;
+        }
+        let Some(Some(fields)) = self.copy_field_tys.get(resolved) else {
+            return false;
+        };
+        if !visiting.insert(resolved.to_owned()) {
+            return false;
+        }
+        let ok = fields
+            .iter()
+            .all(|f| self.is_safe_copy_type_rec(f, visiting, depth + 1));
+        visiting.remove(resolved);
+        ok
     }
 
     /// Conservatively merges declarations from a dependency `CrateIndex`.
@@ -530,6 +608,7 @@ impl CrateIndex {
         merge_opt_map(&mut self.mod_fn_ret_ref_depths, &other.mod_fn_ret_ref_depths);
         merge_opt_map(&mut self.type_aliases, &other.type_aliases);
         merge_opt_map(&mut self.copy_types, &other.copy_types);
+        merge_opt_map(&mut self.copy_field_tys, &other.copy_field_tys);
         for s in &other.ambiguous_structs {
             self.struct_fields.remove(s);
             self.ambiguous_structs.insert(s.clone());
