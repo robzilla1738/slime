@@ -35,13 +35,13 @@ A separate correctness investigation is parked at [f25dbe29](https://github.com/
 
 | Order | PR | Development merge | Focused evidence |
 | --- | --- | --- | --- |
-| P06 | [485](https://github.com/robzilla1738/slime/pull/485) | `8c9922c3` | [Blood migration](evidence/orders/P06/README.md), pinned v0.0.22 oracle |
-| P03 | [489](https://github.com/robzilla1738/slime/pull/489) | `6129c3f7` | [Upgrade and restore](evidence/orders/P03/README.md), reviewer `d3f501e1` verified per-record authorization |
-| P10 | [487](https://github.com/robzilla1738/slime/pull/487) | `e31bdb24` | [Bootstrap tools](evidence/orders/P10/README.md), reviewer `582ccae4` |
-| P09 | [486](https://github.com/robzilla1738/slime/pull/486) | `fa90153a` | [Firmware](evidence/orders/P09/README.md), reviewer `0698cd6f`. Carry the companion fix below with this work. |
+| P06 | [485](https://github.com/robzilla1738/slime/pull/485) | `8c9922c3` | [Blood migration](https://github.com/robzilla1738/slime/blob/722391af/docs/v0.1.0/evidence/orders/P06/README.md), pinned v0.0.22 oracle |
+| P03 | [489](https://github.com/robzilla1738/slime/pull/489) | `6129c3f7` | [Upgrade and restore](https://github.com/robzilla1738/slime/blob/722391af/docs/v0.1.0/evidence/orders/P03/README.md), reviewer `d3f501e1` verified per-record authorization |
+| P10 | [487](https://github.com/robzilla1738/slime/pull/487) | `e31bdb24` | [Bootstrap tools](https://github.com/robzilla1738/slime/blob/722391af/docs/v0.1.0/evidence/orders/P10/README.md), reviewer `582ccae4` |
+| P09 | [486](https://github.com/robzilla1738/slime/pull/486) | `fa90153a` | [Firmware](https://github.com/robzilla1738/slime/blob/722391af/docs/v0.1.0/evidence/orders/P09/README.md), reviewer `0698cd6f`. Carry the companion fix below with this work. |
 | P09 companion | [490](https://github.com/robzilla1738/slime/pull/490) | `c6235cbd` | 32-bit slice descriptors and projected layouts, independent Cortex M4 and FE310 emulation `e17ad316` |
-| G09 | [488](https://github.com/robzilla1738/slime/pull/488) | `4d474e6c` | [Recovery](evidence/orders/G09/README.md), dynamic shape and device extent fixes re-reviewed, 12 checks |
-| X05 | [491](https://github.com/robzilla1738/slime/pull/491) | `722391af` | [Scene pipeline](evidence/orders/X05/README.md), opposite winding per shell fixed, nine checks, five GPU images, 260 replay ticks |
+| G09 | [488](https://github.com/robzilla1738/slime/pull/488) | `4d474e6c` | [Recovery](https://github.com/robzilla1738/slime/blob/722391af/docs/v0.1.0/evidence/orders/G09/README.md), dynamic shape and device extent fixes re-reviewed, 12 checks |
+| X05 | [491](https://github.com/robzilla1738/slime/pull/491) | `722391af` | [Scene pipeline](https://github.com/robzilla1738/slime/blob/722391af/docs/v0.1.0/evidence/orders/X05/README.md), opposite winding per shell fixed, nine checks, five GPU images, 260 replay ticks |
 
 The official base is still `v0.1.0/integration` at `6788a5b2`. The earlier `next` line is at `c009ebe9`. Pull before review. Builders commit, fetch and merge the newest assigned base before submitting and include fenced evidence commands. Reviewers add only new files inside tests directories and return other changes to the author. At the next combined milestone, check ancestry and preserve the actual merge commits. Only accept after the work has reached the assigned base, using its own merge commit, with honest evidence for open checks or misses and the required independent review. Never count development merges as release qualification.
 
