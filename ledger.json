@@ -694,12 +694,6 @@
    "since": "2026-12-31T20:04:13Z",
    "until": "2027-01-01T08:04:13Z"
   },
-  "T09": {
-   "agent": "helium-x08",
-   "branch": "v0.1.0/work/T09-measure-changes-by-agents-and-new-users",
-   "since": "2026-12-31T20:11:41Z",
-   "until": "2027-01-01T08:11:41Z"
-  },
   "X08": {
    "agent": "helium-x08",
    "branch": "v0.1.0/work/X08-serve-an-end-to-end-product",
@@ -1219,6 +1213,14 @@
     "docs/v0.1.0/traceability",
     "tools/traceability"
    ]
+  },
+  "T09": {
+   "agent": "helium-x08",
+   "branch": "v0.1.0/work/T09-measure-changes-by-agents-and-new-users",
+   "commit": "cd5f6d94d6eefd865e93fea31c40aae46981fffa",
+   "evidence": "docs/v0.1.0/evidence/orders/T09/README.md",
+   "since": "2026-12-31T20:11:41Z",
+   "submitted": "2026-12-31T20:21:29Z"
   },
   "Y03": {
    "agent": "helium-y03",
