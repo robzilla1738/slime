@@ -5,12 +5,200 @@ mod builtins;
 mod exclusivity;
 mod methods;
 
+fn grad_param_tangent_ty(ty: &Ty) -> Result<Option<Ty>, &'static str> {
+    match ty {
+        Ty::Float(FloatTy::F32 | FloatTy::F64)
+        | Ty::Vec(VecElem::F32, 2..=4)
+        | Ty::Mat(4) => Ok(Some(ty.clone())),
+        Ty::Array(elem, _) => match grad_param_tangent_ty(elem)? {
+            Some(_) => Ok(Some(ty.clone())),
+            None => Ok(None),
+        },
+        Ty::Tuple(elems) => {
+            let mut any_diff = false;
+            let mut any_non_diff = false;
+            for e in elems {
+                match grad_param_tangent_ty(e)? {
+                    Some(_) => any_diff = true,
+                    None => any_non_diff = true,
+                }
+            }
+            if any_diff && any_non_diff {
+                Err("mixed tuple parameters are not yet supported by `grad(...)`")
+            } else if any_diff {
+                Ok(Some(ty.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+        Ty::Unit
+        | Ty::Bool
+        | Ty::Char
+        | Ty::Int(_)
+        | Ty::Vec(VecElem::I32 | VecElem::U32, _) => Ok(None),
+        Ty::Named(..) => {
+            Err("struct or enum parameters are not yet supported by `grad(...)`; use scalars, vectors, `mat4`, arrays, or homogeneous float tuples")
+        }
+        _ => Err("parameter type is not supported by `grad(...)`"),
+    }
+}
+
 pub(crate) fn is_builtin_mutating_method(method: &str) -> bool {
     slime_diagnostics::builtins::is_mutating_builtin_method(method)
 }
 
 
 impl Checker<'_> {
+    fn check_grad_call(
+        &mut self,
+        inner_type_args: &[HirType],
+        grad_args: &[HirCallArg],
+        outer_type_args: &[HirType],
+        args: &[HirCallArg],
+        grad_span: Span,
+        call_span: Span,
+    ) -> Ty {
+        let check_outer_args = |this: &mut Self| {
+            for arg in args {
+                let _ = this.check_expr(&arg.value, None);
+            }
+        };
+        if !inner_type_args.is_empty() || !outer_type_args.is_empty() {
+            check_outer_args(self);
+            self.diagnostics.push(
+                Diagnostic::error("`grad(f)(args...)` does not accept explicit type arguments")
+                    .with_code("E_AD_UNSUPPORTED_OP")
+                    .with_primary(grad_span, "remove type arguments"),
+            );
+            return Ty::Error;
+        }
+        let [target_arg] = grad_args else {
+            for arg in grad_args {
+                let _ = self.check_expr(&arg.value, None);
+            }
+            check_outer_args(self);
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "`grad` expects exactly 1 function argument, found {}",
+                    grad_args.len()
+                ))
+                .with_code("E_AD_UNSUPPORTED_OP")
+                .with_primary(grad_span, "pass one function to differentiate"),
+            );
+            return Ty::Error;
+        };
+        if target_arg.label.is_some() {
+            check_outer_args(self);
+            self.diagnostics.push(
+                Diagnostic::error("`grad` does not accept named arguments")
+                    .with_code("E_AD_UNSUPPORTED_OP")
+                    .with_primary(target_arg.span, "remove argument label"),
+            );
+            return Ty::Error;
+        }
+        let HirExprKind::Path {
+            res: Resolution::Def(target_did),
+            segments,
+        } = &target_arg.value.kind
+        else {
+            let _ = self.check_expr(&target_arg.value, None);
+            check_outer_args(self);
+            self.diagnostics.push(
+                Diagnostic::error("`grad(...)` requires a direct function name")
+                    .with_code("E_AD_UNSUPPORTED_OP")
+                    .with_primary(target_arg.span, "expected a direct function identifier"),
+            );
+            return Ty::Error;
+        };
+        let target_did = *target_did;
+        targets::check_def_guard(self, target_did, target_arg.span);
+        let Some(hfn) = self.hir.fns.get(&target_did) else {
+            check_outer_args(self);
+            self.diagnostics.push(
+                Diagnostic::error("`grad(...)` target is not a Slime function")
+                    .with_code("E_AD_UNSUPPORTED_OP")
+                    .with_primary(target_arg.span, "expected a function defined with `fn`"),
+            );
+            return Ty::Error;
+        };
+        let Some(sig) = self.fn_sigs.get(&target_did).cloned() else {
+            check_outer_args(self);
+            return Ty::Error;
+        };
+        let bad_reason = if hfn.body.is_none() {
+            Some("cannot differentiate a function without a body")
+        } else if hfn.attrs.gpu_stage.is_some() || hfn.attrs.is_cpu_gpu {
+            Some("cannot differentiate a `@gpu` or `@cpu_gpu` function via `grad(...)`")
+        } else if hfn.owner.is_some() || hfn.trait_id.is_some() {
+            Some("cannot differentiate a method via `grad(...)`; pass a free function")
+        } else if sig.num_generics > 0 {
+            Some("generic functions are not yet supported by `grad(...)`")
+        } else {
+            None
+        };
+        if let Some(reason) = bad_reason {
+            check_outer_args(self);
+            self.diagnostics.push(
+                Diagnostic::error(reason)
+                    .with_code("E_AD_UNSUPPORTED_OP")
+                    .with_primary(target_arg.span, "unsupported `grad` target"),
+            );
+            return Ty::Error;
+        }
+        let fn_name = match segments.as_slice() {
+            [name] => std::borrow::Cow::Borrowed(name.as_str()),
+            _ => std::borrow::Cow::Owned(segments.join(".")),
+        };
+        self.record_call_edge(target_did);
+        self.require_callee_caps(target_did, &sig.needs, call_span);
+        self.check_call_against_sig(&fn_name, &sig, &[], args, false, None, call_span);
+
+        let ret_ty = self.tctx.zonk(&sig.ret, true);
+        if !matches!(ret_ty, Ty::Float(FloatTy::F32 | FloatTy::F64)) {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "`grad(...)` requires a scalar `f32` or `f64` return type, found `{}`",
+                    ret_ty.display(self.hir)
+                ))
+                .with_code("E_AD_UNSUPPORTED_TYPE")
+                .with_primary(grad_span, "non-scalar return type"),
+            );
+            return Ty::Error;
+        }
+        let mut active_tys = Vec::new();
+        for (pname, mode, pty, _, _) in &sig.params {
+            if *mode == ParamMode::Mut {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`grad(...)` does not support `mut` parameter `{pname}`"
+                    ))
+                    .with_code("E_AD_UNSUPPORTED_TYPE")
+                    .with_primary(target_arg.span, "remove `mut` parameter"),
+                );
+                return Ty::Error;
+            }
+            let resolved = self.tctx.zonk(pty, true);
+            match grad_param_tangent_ty(&resolved) {
+                Ok(Some(dt)) => active_tys.push(dt),
+                Ok(None) => {}
+                Err(msg) => {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("{msg} (`{pname}: {}`)", resolved.display(self.hir)))
+                            .with_code("E_AD_UNSUPPORTED_TYPE")
+                            .with_primary(target_arg.span, "unsupported parameter type for `grad`"),
+                    );
+                    return Ty::Error;
+                }
+            }
+        }
+        let grad_ret = match active_tys.len() {
+            0 => Ty::Unit,
+            1 => active_tys.pop().expect("len 1"),
+            _ => Ty::Tuple(active_tys),
+        };
+        Ty::Tuple(vec![ret_ty, grad_ret])
+    }
+
     pub(crate) fn check_call(
         &mut self,
         call_id: HirId,
@@ -27,6 +215,30 @@ impl Checker<'_> {
         }
         // Check Law of Exclusivity across all call arguments!
         self.check_exclusivity_in_args(args);
+
+        if let HirExprKind::Call {
+            callee: inner_callee,
+            type_args: inner_type_args,
+            args: grad_args,
+        } = &callee.kind
+        {
+            if matches!(
+                &inner_callee.kind,
+                HirExprKind::Path {
+                    res: Resolution::Builtin(BuiltinSym::FnGrad),
+                    ..
+                }
+            ) {
+                return self.check_grad_call(
+                    inner_type_args,
+                    grad_args,
+                    type_args,
+                    args,
+                    callee.span,
+                    call_span,
+                );
+            }
+        }
 
         if let HirExprKind::Path {
             res: Resolution::Def(did),
@@ -104,6 +316,17 @@ impl Checker<'_> {
                     if let Some(a0) = args.first() {
                         return self.check_par_for(&a0.value, call_span);
                     }
+                    return Ty::Error;
+                }
+                BuiltinSym::FnGrad => {
+                    for arg in args {
+                        let _ = self.check_expr(&arg.value, None);
+                    }
+                    self.diagnostics.push(
+                        Diagnostic::error("`grad(f)` must be called immediately with arguments: `grad(f)(args...)`")
+                            .with_code("E_AD_UNSUPPORTED_OP")
+                            .with_primary(call_span, "missing argument list `(args...)`"),
+                    );
                     return Ty::Error;
                 }
                 _ => {}

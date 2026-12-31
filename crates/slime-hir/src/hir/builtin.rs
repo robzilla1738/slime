@@ -408,6 +408,8 @@ pub enum BuiltinSym {
     FnDbg,
     /// `fmt_into(mut buf: [u8], format_str) -> Result<str, FmtError>` (`@no_alloc`)
     FnFmtInto,
+    /// Reverse-mode automatic differentiation `grad(f)(args...) -> (value, grads)`.
+    FnGrad,
     /// GPU fused multiply-add.
     Fma,
 }
@@ -600,6 +602,7 @@ impl BuiltinSym {
             "println" => Self::FnPrintln,
             "dbg" => Self::FnDbg,
             "fmt_into" => Self::FnFmtInto,
+            "grad" => Self::FnGrad,
             _ => return None,
         })
     }

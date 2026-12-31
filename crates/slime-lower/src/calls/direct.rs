@@ -10,6 +10,22 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
+        if let HirExprKind::Call {
+            callee: inner_callee,
+            args: grad_args,
+            ..
+        } = &callee.kind
+        {
+            if matches!(
+                &inner_callee.kind,
+                HirExprKind::Path {
+                    res: Resolution::Builtin(BuiltinSym::FnGrad),
+                    ..
+                }
+            ) {
+                return self.lower_grad_call(bc, grad_args, args, call_hir_id, span);
+            }
+        }
         if let Some(callee_ty) = self.check.expr_types.get(&callee.id).cloned() {
             let callee_ty = slime_check::ty::subst_ty(&callee_ty, &self.type_args);
             let (is_view, inner_ty) = match callee_ty {
