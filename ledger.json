@@ -392,6 +392,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/P04/README.md",
    "reviewer": "p04-reviewer"
   },
+  "P06": {
+   "at": "2026-12-31T19:55:22Z",
+   "author": "codex-root",
+   "commit": "8c9922c3a7fade6cfc09f25237da84108526feff",
+   "evidence": "docs/v0.1.0/evidence/orders/P06/README.md",
+   "reviewer": "vmfix"
+  },
   "Q01": {
    "at": "2026-12-29T05:42:33Z",
    "author": "sage",
@@ -1115,23 +1122,6 @@
     "crates/slime-pkg/src/iface.rs",
     "crates/slime-pkg/src/upgrade",
     "crates/slime-pkg/src/upgrade.rs"
-   ]
-  },
-  "P06": {
-   "agent": "codex-root",
-   "branch": "v0.1.0/work/P06-give-blood-users-a-verified-migration-pa",
-   "commit": "a98b9d1697746c74320df3258455e749603d7562",
-   "evidence": "docs/v0.1.0/evidence/orders/P06/README.md",
-   "returned": "Real W1 write_bytes failure set treated as function body. Editing broken_pipe cleanup still reports 8 unchanged rather than 7. Independent red c49c0b79.",
-   "since": "2026-12-31T18:53:42Z",
-   "submitted": "2026-12-31T19:06:57Z",
-   "writes": [
-    "apps/order_service",
-    "bench/v03",
-    "docs/book/from-blood.md",
-    "docs/v0.4-blood-status.md",
-    "examples/blood_bridge",
-    "tools/blood"
    ]
   },
   "P09": {
