@@ -1,0 +1,656 @@
+//! Chip-independent, untrusted, `@no_alloc` drivers for 10 sensors, 2 radios, and 2 displays.
+//!
+//! Zero `trusted` blocks, zero `extern "c"`, zero raw pointers, zero allocation.
+//! Every driver runs unchanged across ARM Cortex-M, RISC-V RV32, and Xtensa (planned).
+
+use hal_core.{
+    HalError, I2cBus, SpiBus, GpioInput, GpioOutput, DelayUs,
+    SensorSample, RadioRxFrame, DisplayInfo,
+    be_i16, be_u16, le_i16, le_u16, crc8_sensirion, crc8_dallas, rgb565,
+}
+
+// ============================================================================
+// 1. BME280 — Bosch Temp/Pressure/Humidity (I2C 0x76, Chip ID 0x60)
+// ============================================================================
+
+pub const BME280_ADDR: u8 = 0x76u8
+pub const BME280_CHIP_ID: u8 = 0x60u8
+const BME280_REG_ID: u8 = 0xD0u8
+const BME280_REG_CTRL_HUM: u8 = 0xF2u8
+const BME280_REG_CTRL_MEAS: u8 = 0xF4u8
+const BME280_REG_PRESS_MSB: u8 = 0xF7u8
+
+@copy
+pub struct Bme280Calib {
+    pub t1: u16,
+    pub t2: i16,
+    pub t3: i16,
+    pub p1: u16,
+    pub p2: i16,
+    pub p3: i16,
+    pub p4: i16,
+    pub p5: i16,
+    pub p6: i16,
+    pub p7: i16,
+    pub p8: i16,
+    pub p9: i16,
+    pub h1: u8,
+    pub h2: i16,
+    pub h3: u8,
+    pub h4: i16,
+    pub h5: i16,
+    pub h6: i8,
+}
+
+impl Bme280Calib {
+    @no_alloc
+    pub fn default_reference() -> Bme280Calib {
+        Bme280Calib {
+            t1: 27504u16, t2: 26435i16, t3: -1000i16,
+            p1: 36477u16, p2: -10685i16, p3: 3024i16,
+            p4: 2855i16, p5: 140i16, p6: -7i16,
+            p7: 15500i16, p8: -14600i16, p9: 6000i16,
+            h1: 75u8, h2: 360i16, h3: 0u8,
+            h4: 300i16, h5: 50i16, h6: 30i8,
+        }
+    }
+}
+
+@no_alloc
+pub fn bme280_init<B: I2cBus>(mut bus: B, addr: u8) -> Result<(), HalError> {
+    let mut id: [u8; 1] = [0u8; 1]
+    bus.i2c_read_reg(addr, BME280_REG_ID, mut id)?
+    if id[0usize] != BME280_CHIP_ID { return Err(.BadId) }
+    let hum: [u8; 2] = [BME280_REG_CTRL_HUM, 0x01u8]
+    bus.i2c_write(addr, hum)?
+    let meas: [u8; 2] = [BME280_REG_CTRL_MEAS, 0x25u8]
+    bus.i2c_write(addr, meas)
+}
+
+@no_alloc
+pub fn bme280_compensate(cal: Bme280Calib, adc_t: i32, adc_p: i32, adc_h: i32) -> SensorSample {
+    // Bosch datasheet integer compensation (temp cdegC, pressure Pa, humidity %RH*1000).
+    let var1 = ((((adc_t >> 3u32) - (cal.t1.to_i32() << 1u32))) * cal.t2.to_i32()) >> 11u32
+    let dt = (adc_t >> 4u32) - cal.t1.to_i32()
+    let var2 = (((dt * dt) >> 12u32) * cal.t3.to_i32()) >> 14u32
+    let t_fine = var1 + var2
+    let temp_cdeg = (t_fine * 5i32 + 128i32) >> 8u32
+
+    let mut pv1 = t_fine.to_i64() - 128000i64
+    let mut pv2 = pv1 * pv1 * cal.p6.to_i64()
+    pv2 = pv2 + ((pv1 * cal.p5.to_i64()) << 17u32)
+    pv2 = pv2 + (cal.p4.to_i64() << 35u32)
+    pv1 = ((pv1 * pv1 * cal.p3.to_i64()) >> 8u32) + ((pv1 * cal.p2.to_i64()) << 12u32)
+    pv1 = (((1i64 << 47u32) + pv1) * cal.p1.to_i64()) >> 33u32
+    let mut press_pa = 0i32
+    if pv1 != 0i64 {
+        let mut p = 1048576i64 - adc_p.to_i64()
+        p = (((p << 31u32) - pv2) * 3125i64) / pv1
+        let q1 = (cal.p9.to_i64() * (p >> 13u32) * (p >> 13u32)) >> 25u32
+        let q2 = (cal.p8.to_i64() * p) >> 19u32
+        p = ((p + q1 + q2) >> 8u32) + (cal.p7.to_i64() << 4u32)
+        press_pa = (p / 256i64).to_i32()
+    }
+
+    let mut vx = t_fine - 76800i32
+    let h_part1 = (((adc_h << 14u32) - (cal.h4.to_i32() << 20u32) - (cal.h5.to_i32() * vx)) + 16384i32) >> 15u32
+    let h_a = (vx * cal.h6.to_i32()) >> 10u32
+    let h_b = ((vx * cal.h3.to_i32()) >> 11u32) + 32768i32
+    let h_c = ((((h_a * h_b) >> 10u32) + 2097152i32) * cal.h2.to_i32() + 8192i32) >> 14u32
+    vx = h_part1 * h_c
+    vx = vx - (((((vx >> 15u32) * (vx >> 15u32)) >> 7u32) * cal.h1.to_i32()) >> 4u32)
+    if vx < 0i32 { vx = 0i32 }
+    if vx > 419430400i32 { vx = 419430400i32 }
+    let hum_mpct = ((vx >> 12u32) * 1000i32) >> 10u32
+
+    SensorSample { primary: temp_cdeg, secondary: press_pa, tertiary: hum_mpct }
+}
+
+@no_alloc
+pub fn bme280_read<B: I2cBus>(mut bus: B, addr: u8, cal: Bme280Calib) -> Result<SensorSample, HalError> {
+    let mut raw: [u8; 8] = [0u8; 8]
+    bus.i2c_read_reg(addr, BME280_REG_PRESS_MSB, mut raw)?
+    let adc_p = (raw[0usize].to_i32() << 12u32) | (raw[1usize].to_i32() << 4u32) | (raw[2usize].to_i32() >> 4u32)
+    let adc_t = (raw[3usize].to_i32() << 12u32) | (raw[4usize].to_i32() << 4u32) | (raw[5usize].to_i32() >> 4u32)
+    let adc_h = (raw[6usize].to_i32() << 8u32) | raw[7usize].to_i32()
+    Ok(bme280_compensate(cal, adc_t, adc_p, adc_h))
+}
+
+// ============================================================================
+// 2. BMP280 — Bosch Temp/Pressure (I2C 0x77, Chip ID 0x58)
+// ============================================================================
+
+pub const BMP280_ADDR: u8 = 0x77u8
+pub const BMP280_CHIP_ID: u8 = 0x58u8
+const BMP280_REG_ID: u8 = 0xD0u8
+const BMP280_REG_CTRL_MEAS: u8 = 0xF4u8
+const BMP280_REG_PRESS_MSB: u8 = 0xF7u8
+
+@no_alloc
+pub fn bmp280_init<B: I2cBus>(mut bus: B, addr: u8) -> Result<(), HalError> {
+    let mut id: [u8; 1] = [0u8; 1]
+    bus.i2c_read_reg(addr, BMP280_REG_ID, mut id)?
+    if id[0usize] != BMP280_CHIP_ID { return Err(.BadId) }
+    let cmd: [u8; 2] = [BMP280_REG_CTRL_MEAS, 0x27u8]
+    bus.i2c_write(addr, cmd)
+}
+
+@no_alloc
+pub fn bmp280_read<B: I2cBus>(mut bus: B, addr: u8, cal: Bme280Calib) -> Result<SensorSample, HalError> {
+    let mut raw: [u8; 6] = [0u8; 6]
+    bus.i2c_read_reg(addr, BMP280_REG_PRESS_MSB, mut raw)?
+    let adc_p = (raw[0usize].to_i32() << 12u32) | (raw[1usize].to_i32() << 4u32) | (raw[2usize].to_i32() >> 4u32)
+    let adc_t = (raw[3usize].to_i32() << 12u32) | (raw[4usize].to_i32() << 4u32) | (raw[5usize].to_i32() >> 4u32)
+    let s = bme280_compensate(cal, adc_t, adc_p, 0i32)
+    Ok(SensorSample { primary: s.primary, secondary: s.secondary, tertiary: 0i32 })
+}
+
+// ============================================================================
+// 3. SHT31 — Sensirion Temp/Humidity (I2C 0x44, dual CRC-8)
+// ============================================================================
+
+pub const SHT31_ADDR: u8 = 0x44u8
+
+@no_alloc
+pub fn sht31_read<B: I2cBus>(mut bus: B, addr: u8) -> Result<SensorSample, HalError> {
+    let cmd: [u8; 2] = [0x24u8, 0x00u8]
+    let mut buf: [u8; 6] = [0u8; 6]
+    bus.i2c_write_read(addr, cmd, mut buf)?
+    let t_bytes: [u8; 2] = [buf[0usize], buf[1usize]]
+    let h_bytes: [u8; 2] = [buf[3usize], buf[4usize]]
+    if crc8_sensirion(t_bytes) != buf[2usize] { return Err(.BadCrc) }
+    if crc8_sensirion(h_bytes) != buf[5usize] { return Err(.BadCrc) }
+    let raw_t = be_u16(buf[0usize], buf[1usize]).to_i32()
+    let raw_h = be_u16(buf[3usize], buf[4usize]).to_i32()
+    // Temperature in cdegC: -4500 + 17500 * raw_t / 65535
+    let temp_cdeg = -4500i32 + (17500i32 * raw_t) / 65535i32
+    // Humidity in %RH * 100: 10000 * raw_h / 65535
+    let hum_cpct = (10000i32 * raw_h) / 65535i32
+    Ok(SensorSample { primary: temp_cdeg, secondary: hum_cpct, tertiary: 0i32 })
+}
+
+// ============================================================================
+// 4. MPU6050 — 6-Axis IMU (I2C 0x68, WHO_AM_I 0x68)
+// ============================================================================
+
+pub const MPU6050_ADDR: u8 = 0x68u8
+pub const MPU6050_WHO_AM_I: u8 = 0x68u8
+const MPU6050_REG_PWR_MGMT_1: u8 = 0x6Bu8
+const MPU6050_REG_ACCEL_XOUT_H: u8 = 0x3Bu8
+const MPU6050_REG_WHO_AM_I: u8 = 0x75u8
+
+@no_alloc
+pub fn mpu6050_init<B: I2cBus>(mut bus: B, addr: u8) -> Result<(), HalError> {
+    let mut id: [u8; 1] = [0u8; 1]
+    bus.i2c_read_reg(addr, MPU6050_REG_WHO_AM_I, mut id)?
+    if id[0usize] != MPU6050_WHO_AM_I { return Err(.BadId) }
+    let wake: [u8; 2] = [MPU6050_REG_PWR_MGMT_1, 0x00u8]
+    bus.i2c_write(addr, wake)
+}
+
+@no_alloc
+pub fn mpu6050_read_accel_mg<B: I2cBus>(mut bus: B, addr: u8) -> Result<SensorSample, HalError> {
+    let mut raw: [u8; 14] = [0u8; 14]
+    bus.i2c_read_reg(addr, MPU6050_REG_ACCEL_XOUT_H, mut raw)?
+    // Default +/-2g scale: 16384 LSB/g.
+    let ax = (be_i16(raw[0usize], raw[1usize]).to_i32() * 1000i32) / 16384i32
+    let ay = (be_i16(raw[2usize], raw[3usize]).to_i32() * 1000i32) / 16384i32
+    let az = (be_i16(raw[4usize], raw[5usize]).to_i32() * 1000i32) / 16384i32
+    Ok(SensorSample { primary: ax, secondary: ay, tertiary: az })
+}
+
+// ============================================================================
+// 5. LSM6DSO — 6-Axis SPI IMU (WHO_AM_I 0x6C)
+// ============================================================================
+
+pub const LSM6DSO_WHO_AM_I: u8 = 0x6Cu8
+const LSM6DSO_REG_WHO_AM_I: u8 = 0x0Fu8
+const LSM6DSO_REG_CTRL1_XL: u8 = 0x10u8
+const LSM6DSO_REG_OUTX_L_A: u8 = 0x28u8
+
+@no_alloc
+pub fn lsm6dso_init<B: SpiBus>(mut bus: B, cs_pin: u8) -> Result<(), HalError> {
+    let tx: [u8; 2] = [LSM6DSO_REG_WHO_AM_I | 0x80u8, 0u8]
+    let mut rx: [u8; 2] = [0u8; 2]
+    bus.spi_transfer(cs_pin, tx, mut rx)?
+    if rx[1usize] != LSM6DSO_WHO_AM_I { return Err(.BadId) }
+    let cfg: [u8; 2] = [LSM6DSO_REG_CTRL1_XL, 0x40u8]
+    let mut dummy: [u8; 2] = [0u8; 2]
+    bus.spi_transfer(cs_pin, cfg, mut dummy)
+}
+
+@no_alloc
+pub fn lsm6dso_read_accel_mg<B: SpiBus>(mut bus: B, cs_pin: u8) -> Result<SensorSample, HalError> {
+    let tx: [u8; 7] = [LSM6DSO_REG_OUTX_L_A | 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let mut rx: [u8; 7] = [0u8; 7]
+    bus.spi_transfer(cs_pin, tx, mut rx)?
+    // +/-2g scale: 0.061 mg/LSB.
+    let ax = (le_i16(rx[1usize], rx[2usize]).to_i32() * 61i32) / 1000i32
+    let ay = (le_i16(rx[3usize], rx[4usize]).to_i32() * 61i32) / 1000i32
+    let az = (le_i16(rx[5usize], rx[6usize]).to_i32() * 61i32) / 1000i32
+    Ok(SensorSample { primary: ax, secondary: ay, tertiary: az })
+}
+
+// ============================================================================
+// 6. INA219 — Current / Voltage / Power Monitor (I2C 0x40)
+// ============================================================================
+
+pub const INA219_ADDR: u8 = 0x40u8
+const INA219_REG_SHUNT: u8 = 0x01u8
+const INA219_REG_BUS: u8 = 0x02u8
+const INA219_REG_POWER: u8 = 0x03u8
+const INA219_REG_CURRENT: u8 = 0x04u8
+const INA219_REG_CAL: u8 = 0x05u8
+
+@no_alloc
+pub fn ina219_calibrate<B: I2cBus>(mut bus: B, addr: u8, cal: u16) -> Result<(), HalError> {
+    let cmd: [u8; 3] = [INA219_REG_CAL, (cal >> 8u32).to_u8(), (cal & 0xFFu16).to_u8()]
+    bus.i2c_write(addr, cmd)
+}
+
+@no_alloc
+pub fn ina219_read<B: I2cBus>(mut bus: B, addr: u8) -> Result<SensorSample, HalError> {
+    let mut b_buf: [u8; 2] = [0u8; 2]
+    let mut c_buf: [u8; 2] = [0u8; 2]
+    let mut p_buf: [u8; 2] = [0u8; 2]
+    let mut _s_buf: [u8; 2] = [0u8; 2]
+    bus.i2c_read_reg(addr, INA219_REG_SHUNT, mut _s_buf)?
+    bus.i2c_read_reg(addr, INA219_REG_BUS, mut b_buf)?
+    bus.i2c_read_reg(addr, INA219_REG_CURRENT, mut c_buf)?
+    bus.i2c_read_reg(addr, INA219_REG_POWER, mut p_buf)?
+    let bus_mv = (be_u16(b_buf[0usize], b_buf[1usize]) >> 3u32).to_i32() * 4i32
+    let current_ma = be_i16(c_buf[0usize], c_buf[1usize]).to_i32()
+    let power_mw = be_u16(p_buf[0usize], p_buf[1usize]).to_i32() * 2i32
+    Ok(SensorSample { primary: bus_mv, secondary: current_ma, tertiary: power_mw })
+}
+
+// ============================================================================
+// 7. VEML7700 — Ambient Light Sensor (I2C 0x10)
+// ============================================================================
+
+pub const VEML7700_ADDR: u8 = 0x10u8
+const VEML7700_REG_CONF: u8 = 0x00u8
+const VEML7700_REG_ALS: u8 = 0x04u8
+
+@no_alloc
+pub fn veml7700_init<B: I2cBus>(mut bus: B, addr: u8) -> Result<(), HalError> {
+    // Gain = 1x, IT = 100 ms, powered on (0x0000).
+    let cmd: [u8; 3] = [VEML7700_REG_CONF, 0x00u8, 0x00u8]
+    bus.i2c_write(addr, cmd)
+}
+
+@no_alloc
+pub fn veml7700_read_mlux<B: I2cBus>(mut bus: B, addr: u8) -> Result<SensorSample, HalError> {
+    let mut raw: [u8; 2] = [0u8; 2]
+    bus.i2c_read_reg(addr, VEML7700_REG_ALS, mut raw)?
+    let counts = le_u16(raw[0usize], raw[1usize]).to_i32()
+    // 1x gain, 100 ms IT resolution: 0.0576 lux/count = 57.6 mlux/count (576/10).
+    let mlux = (counts * 576i32) / 10i32
+    Ok(SensorSample { primary: mlux, secondary: counts, tertiary: 0i32 })
+}
+
+// ============================================================================
+// 8. VL53L0X — Time-of-Flight Distance Sensor (I2C 0x29, Model ID 0xEE)
+// ============================================================================
+
+pub const VL53L0X_ADDR: u8 = 0x29u8
+pub const VL53L0X_MODEL_ID: u8 = 0xEEu8
+const VL53L0X_REG_MODEL_ID: u8 = 0xC0u8
+const VL53L0X_REG_SYSRANGE_START: u8 = 0x00u8
+const VL53L0X_REG_RESULT_STATUS: u8 = 0x14u8
+
+@no_alloc
+pub fn vl53l0x_init<B: I2cBus>(mut bus: B, addr: u8) -> Result<(), HalError> {
+    let mut id: [u8; 1] = [0u8; 1]
+    bus.i2c_read_reg(addr, VL53L0X_REG_MODEL_ID, mut id)?
+    if id[0usize] != VL53L0X_MODEL_ID { return Err(.BadId) }
+    Ok(())
+}
+
+@no_alloc
+pub fn vl53l0x_read_mm<B: I2cBus>(mut bus: B, addr: u8) -> Result<SensorSample, HalError> {
+    let start: [u8; 2] = [VL53L0X_REG_SYSRANGE_START, 0x01u8]
+    bus.i2c_write(addr, start)?
+    let mut res: [u8; 12] = [0u8; 12]
+    bus.i2c_read_reg(addr, VL53L0X_REG_RESULT_STATUS, mut res)?
+    let status = (res[0usize] & 0x78u8) >> 3u32
+    if status != 11u8 && status != 0u8 { return Err(.RangeError) }
+    let dist_mm = be_u16(res[10usize], res[11usize]).to_i32()
+    Ok(SensorSample { primary: dist_mm, secondary: status.to_i32(), tertiary: 0i32 })
+}
+
+// ============================================================================
+// 9. ADS1115 — 16-bit 4-Channel ADC (I2C 0x48)
+// ============================================================================
+
+pub const ADS1115_ADDR: u8 = 0x48u8
+const ADS1115_REG_CONV: u8 = 0x00u8
+const ADS1115_REG_CONFIG: u8 = 0x01u8
+
+@no_alloc
+pub fn ads1115_read_ch0_uv<B: I2cBus>(mut bus: B, addr: u8) -> Result<SensorSample, HalError> {
+    // OS=1 (single-shot), MUX=100 (AIN0 vs GND), PGA=001 (+/-4.096 V, 125 uV/LSB), MODE=1, DR=100.
+    let cfg: [u8; 3] = [ADS1115_REG_CONFIG, 0xC3u8, 0x83u8]
+    bus.i2c_write(addr, cfg)?
+    let mut st: [u8; 2] = [0u8; 2]
+    bus.i2c_read_reg(addr, ADS1115_REG_CONFIG, mut st)?
+    if (st[0usize] & 0x80u8) == 0u8 { return Err(.NotReady) }
+    let mut raw: [u8; 2] = [0u8; 2]
+    bus.i2c_read_reg(addr, ADS1115_REG_CONV, mut raw)?
+    let counts = be_i16(raw[0usize], raw[1usize]).to_i32()
+    let uv = counts * 125i32
+    Ok(SensorSample { primary: uv, secondary: counts, tertiary: 0i32 })
+}
+
+// ============================================================================
+// 10. DS18B20 — 1-Wire Temperature Sensor (GPIO + Dallas CRC-8)
+// ============================================================================
+
+@no_alloc
+pub fn ds18b20_decode_scratchpad(pad: [u8]) -> Result<SensorSample, HalError> {
+    if pad.len() != 9usize { return Err(.InvalidArg) }
+    let payload: [u8; 8] = [
+        pad[0usize], pad[1usize], pad[2usize], pad[3usize],
+        pad[4usize], pad[5usize], pad[6usize], pad[7usize],
+    ]
+    if crc8_dallas(payload) != pad[8usize] { return Err(.BadCrc) }
+    let raw = le_i16(pad[0usize], pad[1usize]).to_i32()
+    // 12-bit resolution: 0.0625 C/LSB -> 6.25 cdegC/LSB = (raw * 100) / 16.
+    let temp_cdeg = (raw * 100i32) / 16i32
+    Ok(SensorSample { primary: temp_cdeg, secondary: raw, tertiary: 0i32 })
+}
+
+@no_alloc
+pub fn ds18b20_read_byte<O: GpioOutput, I: GpioInput, D: DelayUs>(
+    mut out_pin: O,
+    in_pin: I,
+    mut delay: D,
+    pin: u8,
+) -> Result<u8, HalError> {
+    let mut val = 0u8
+    for bit in 0u32..8u32 {
+        out_pin.set_high(pin, false)?
+        delay.delay_us(2u32)
+        out_pin.set_high(pin, true)?
+        delay.delay_us(10u32)
+        let sampled = in_pin.read_high(pin)?
+        if sampled {
+            val = val | (1u8 << bit)
+        }
+        delay.delay_us(50u32)
+    }
+    Ok(val)
+}
+
+// ============================================================================
+// 11. SX1276 — LoRa Sub-GHz SPI Radio (RegVersion 0x12)
+// ============================================================================
+
+pub const SX1276_VERSION: u8 = 0x12u8
+const SX1276_REG_FIFO: u8 = 0x00u8
+const SX1276_REG_OP_MODE: u8 = 0x01u8
+const SX1276_REG_FRF_MSB: u8 = 0x06u8
+const SX1276_REG_FRF_MID: u8 = 0x07u8
+const SX1276_REG_FRF_LSB: u8 = 0x08u8
+const SX1276_REG_FIFO_ADDR_PTR: u8 = 0x0Du8
+const SX1276_REG_IRQ_FLAGS: u8 = 0x12u8
+const SX1276_REG_RX_NB_BYTES: u8 = 0x13u8
+const SX1276_REG_PKT_SNR: u8 = 0x19u8
+const SX1276_REG_PKT_RSSI: u8 = 0x1Au8
+const SX1276_REG_PAYLOAD_LEN: u8 = 0x22u8
+const SX1276_REG_VERSION: u8 = 0x42u8
+
+@no_alloc
+fn sx1276_read_reg<B: SpiBus>(mut bus: B, cs: u8, reg: u8) -> Result<u8, HalError> {
+    let tx: [u8; 2] = [reg & 0x7Fu8, 0u8]
+    let mut rx: [u8; 2] = [0u8; 2]
+    bus.spi_transfer(cs, tx, mut rx)?
+    Ok(rx[1usize])
+}
+
+@no_alloc
+fn sx1276_write_reg<B: SpiBus>(mut bus: B, cs: u8, reg: u8, val: u8) -> Result<(), HalError> {
+    let tx: [u8; 2] = [reg | 0x80u8, val]
+    let mut rx: [u8; 2] = [0u8; 2]
+    bus.spi_transfer(cs, tx, mut rx)
+}
+
+@no_alloc
+pub fn sx1276_frf(freq_hz: u64) -> u32 {
+    // FRF = freq_hz * 2^19 / 32_000_000
+    ((freq_hz << 19u32) / 32_000_000u64).to_u32()
+}
+
+@no_alloc
+pub fn sx1276_init<B: SpiBus>(mut bus: B, cs: u8, freq_hz: u64) -> Result<(), HalError> {
+    let ver = sx1276_read_reg(mut bus, cs, SX1276_REG_VERSION)?
+    if ver != SX1276_VERSION { return Err(.BadId) }
+    sx1276_write_reg(mut bus, cs, SX1276_REG_OP_MODE, 0x80u8)? // LoRa sleep
+    let frf = sx1276_frf(freq_hz)
+    sx1276_write_reg(mut bus, cs, SX1276_REG_FRF_MSB, ((frf >> 16u32) & 0xFFu32).to_u8())?
+    sx1276_write_reg(mut bus, cs, SX1276_REG_FRF_MID, ((frf >> 8u32) & 0xFFu32).to_u8())?
+    sx1276_write_reg(mut bus, cs, SX1276_REG_FRF_LSB, (frf & 0xFFu32).to_u8())?
+    sx1276_write_reg(mut bus, cs, SX1276_REG_OP_MODE, 0x81u8) // LoRa standby
+}
+
+@no_alloc
+pub fn sx1276_tx_packet<B: SpiBus>(mut bus: B, cs: u8, payload: [u8]) -> Result<(), HalError> {
+    if payload.len() == 0usize || payload.len() > 255usize { return Err(.InvalidArg) }
+    sx1276_write_reg(mut bus, cs, SX1276_REG_FIFO_ADDR_PTR, 0x00u8)?
+    for i in 0usize..payload.len() {
+        sx1276_write_reg(mut bus, cs, SX1276_REG_FIFO, payload[i])?
+    }
+    sx1276_write_reg(mut bus, cs, SX1276_REG_PAYLOAD_LEN, payload.len().to_u8())?
+    sx1276_write_reg(mut bus, cs, SX1276_REG_OP_MODE, 0x83u8)? // LoRa TX
+    let flags = sx1276_read_reg(mut bus, cs, SX1276_REG_IRQ_FLAGS)?
+    if (flags & 0x08u8) == 0u8 { return Err(.Timeout) }
+    sx1276_write_reg(mut bus, cs, SX1276_REG_IRQ_FLAGS, 0x08u8) // W1C TxDone
+}
+
+@no_alloc
+pub fn sx1276_rx_packet<B: SpiBus>(mut bus: B, cs: u8, mut out: [u8]) -> Result<RadioRxFrame, HalError> {
+    let flags = sx1276_read_reg(mut bus, cs, SX1276_REG_IRQ_FLAGS)?
+    if (flags & 0x40u8) == 0u8 { return Err(.NotReady) }
+    let crc_ok = (flags & 0x20u8) == 0u8
+    let nb = sx1276_read_reg(mut bus, cs, SX1276_REG_RX_NB_BYTES)?
+    if nb.to_usize() > out.len() { return Err(.InvalidArg) }
+    let rssi_raw = sx1276_read_reg(mut bus, cs, SX1276_REG_PKT_RSSI)?
+    let snr_raw = sx1276_read_reg(mut bus, cs, SX1276_REG_PKT_SNR)?
+    sx1276_write_reg(mut bus, cs, SX1276_REG_FIFO_ADDR_PTR, 0x00u8)?
+    for i in 0usize..nb.to_usize() {
+        out[i] = sx1276_read_reg(mut bus, cs, SX1276_REG_FIFO)?
+    }
+    sx1276_write_reg(mut bus, cs, SX1276_REG_IRQ_FLAGS, 0x60u8)? // W1C RxDone + PayloadCrcError
+    let snr_q4 = if snr_raw >= 128u8 { (snr_raw.to_i32() - 256i32).to_i8() } else { snr_raw.to_i8() }
+    Ok(RadioRxFrame { len: nb, rssi_dbm: (rssi_raw.to_i32() - 157i32).to_i16(), snr_q4, crc_ok })
+}
+
+// ============================================================================
+// 12. nRF24L01+ — 2.4 GHz SPI Transceiver
+// ============================================================================
+
+const NRF24_CMD_R_REG: u8 = 0x00u8
+const NRF24_CMD_W_REG: u8 = 0x20u8
+const NRF24_CMD_R_RX_PAYLOAD: u8 = 0x61u8
+const NRF24_CMD_W_TX_PAYLOAD: u8 = 0xA0u8
+const NRF24_REG_CONFIG: u8 = 0x00u8
+const NRF24_REG_RF_CH: u8 = 0x05u8
+const NRF24_REG_RF_SETUP: u8 = 0x06u8
+const NRF24_REG_STATUS: u8 = 0x07u8
+
+@no_alloc
+pub fn nrf24_init<B: SpiBus>(mut bus: B, cs: u8, channel: u8) -> Result<(), HalError> {
+    if channel > 125u8 { return Err(.InvalidArg) }
+    let mut rx: [u8; 2] = [0u8; 2]
+    let c1: [u8; 2] = [NRF24_CMD_W_REG | NRF24_REG_RF_CH, channel]
+    bus.spi_transfer(cs, c1, mut rx)?
+    let c2: [u8; 2] = [NRF24_CMD_W_REG | NRF24_REG_RF_SETUP, 0x06u8] // 1 Mbps, 0 dBm
+    bus.spi_transfer(cs, c2, mut rx)?
+    let c3: [u8; 2] = [NRF24_CMD_W_REG | NRF24_REG_CONFIG, 0x0Eu8] // PWR_UP + EN_CRC + 2B CRC
+    bus.spi_transfer(cs, c3, mut rx)
+}
+
+@no_alloc
+pub fn nrf24_tx_payload<B: SpiBus>(mut bus: B, cs: u8, payload: [u8]) -> Result<(), HalError> {
+    if payload.len() == 0usize || payload.len() > 32usize { return Err(.InvalidArg) }
+    let mut tx: [u8; 33] = [0u8; 33]
+    let mut rx: [u8; 33] = [0u8; 33]
+    tx[0usize] = NRF24_CMD_W_TX_PAYLOAD
+    for i in 0usize..payload.len() {
+        tx[i + 1usize] = payload[i]
+    }
+    bus.spi_transfer(cs, tx[0usize..(payload.len() + 1usize)], mut rx[0usize..(payload.len() + 1usize)])?
+    let st_tx: [u8; 2] = [NRF24_CMD_R_REG | NRF24_REG_STATUS, 0xFFu8]
+    let mut st_rx: [u8; 2] = [0u8; 2]
+    bus.spi_transfer(cs, st_tx, mut st_rx)?
+    let st = st_rx[1usize]
+    if (st & 0x10u8) != 0u8 {
+        let clr: [u8; 2] = [NRF24_CMD_W_REG | NRF24_REG_STATUS, 0x10u8]
+        bus.spi_transfer(cs, clr, mut st_rx)?
+        return Err(.Timeout) // MAX_RT
+    }
+    if (st & 0x20u8) == 0u8 { return Err(.NotReady) }
+    let clr: [u8; 2] = [NRF24_CMD_W_REG | NRF24_REG_STATUS, 0x20u8]
+    bus.spi_transfer(cs, clr, mut st_rx)
+}
+
+@no_alloc
+pub fn nrf24_rx_payload<B: SpiBus>(mut bus: B, cs: u8, mut out: [u8]) -> Result<RadioRxFrame, HalError> {
+    if out.len() == 0usize || out.len() > 32usize { return Err(.InvalidArg) }
+    let st_tx: [u8; 2] = [NRF24_CMD_R_REG | NRF24_REG_STATUS, 0xFFu8]
+    let mut st_rx: [u8; 2] = [0u8; 2]
+    bus.spi_transfer(cs, st_tx, mut st_rx)?
+    if (st_rx[1usize] & 0x40u8) == 0u8 { return Err(.NotReady) }
+    let mut tx: [u8; 33] = [0u8; 33]
+    let mut rx: [u8; 33] = [0u8; 33]
+    tx[0usize] = NRF24_CMD_R_RX_PAYLOAD
+    bus.spi_transfer(cs, tx[0usize..(out.len() + 1usize)], mut rx[0usize..(out.len() + 1usize)])?
+    for i in 0usize..out.len() {
+        out[i] = rx[i + 1usize]
+    }
+    let clr: [u8; 2] = [NRF24_CMD_W_REG | NRF24_REG_STATUS, 0x40u8]
+    bus.spi_transfer(cs, clr, mut st_rx)?
+    Ok(RadioRxFrame { len: out.len().to_u8(), rssi_dbm: -50i16, snr_q4: 0i8, crc_ok: true })
+}
+
+// ============================================================================
+// 13. SSD1306 — 128x64 Monochrome OLED (I2C 0x3C)
+// ============================================================================
+
+pub const SSD1306_ADDR: u8 = 0x3Cu8
+
+@no_alloc
+pub fn ssd1306_info() -> DisplayInfo {
+    DisplayInfo { width: 128u16, height: 64u16, bpp: 1u8 }
+}
+
+@no_alloc
+pub fn ssd1306_init<B: I2cBus>(mut bus: B, addr: u8) -> Result<(), HalError> {
+    let init: [u8; 10] = [
+        0x00u8, // Command stream
+        0xAEu8, // Display OFF
+        0x20u8, 0x00u8, // Horizontal addressing mode
+        0x8Du8, 0x14u8, // Charge pump ON
+        0x81u8, 0x7Fu8, // Contrast
+        0xA1u8, // Segment remap
+        0xAFu8, // Display ON
+    ]
+    bus.i2c_write(addr, init)
+}
+
+@no_alloc
+pub fn ssd1306_set_pixel(mut fb: [u8], x: u8, y: u8, on: bool) -> Result<(), HalError> {
+    if x >= 128u8 || y >= 64u8 || fb.len() < 1024usize { return Err(.InvalidArg) }
+    let idx = (y.to_usize() / 8usize) * 128usize + x.to_usize()
+    let mask = 1u8 << (y & 7u8).to_u32()
+    if on {
+        fb[idx] = fb[idx] | mask
+    } else {
+        fb[idx] = fb[idx] & (mask ^ 0xFFu8)
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn ssd1306_flush_page<B: I2cBus>(mut bus: B, addr: u8, page: u8, fb: [u8]) -> Result<(), HalError> {
+    if page >= 8u8 || fb.len() < 1024usize { return Err(.InvalidArg) }
+    let win: [u8; 7] = [0x00u8, 0x21u8, 0u8, 127u8, 0x22u8, page, page]
+    bus.i2c_write(addr, win)?
+    let mut pkt: [u8; 129] = [0u8; 129]
+    pkt[0usize] = 0x40u8 // Data prefix
+    let base = page.to_usize() * 128usize
+    for i in 0usize..128usize {
+        pkt[i + 1usize] = fb[base + i]
+    }
+    bus.i2c_write(addr, pkt)
+}
+
+// ============================================================================
+// 14. ST7735 — 128x160 RGB565 TFT (SPI + DC pin)
+// ============================================================================
+
+@no_alloc
+pub fn st7735_info() -> DisplayInfo {
+    DisplayInfo { width: 128u16, height: 160u16, bpp: 16u8 }
+}
+
+@no_alloc
+pub fn st7735_init<B: SpiBus, O: GpioOutput>(mut bus: B, mut dc: O, cs_pin: u8, dc_pin: u8) -> Result<(), HalError> {
+    let mut rx1: [u8; 1] = [0u8; 1]
+    dc.set_high(dc_pin, false)?
+    let swreset: [u8; 1] = [0x01u8]
+    bus.spi_transfer(cs_pin, swreset, mut rx1)?
+    let slpout: [u8; 1] = [0x11u8]
+    bus.spi_transfer(cs_pin, slpout, mut rx1)?
+    let colmod: [u8; 1] = [0x3Au8]
+    bus.spi_transfer(cs_pin, colmod, mut rx1)?
+    dc.set_high(dc_pin, true)?
+    let fmt: [u8; 1] = [0x05u8] // 16-bit RGB565
+    bus.spi_transfer(cs_pin, fmt, mut rx1)?
+    dc.set_high(dc_pin, false)?
+    let dispon: [u8; 1] = [0x29u8]
+    bus.spi_transfer(cs_pin, dispon, mut rx1)
+}
+
+@no_alloc
+pub fn st7735_fill_span<B: SpiBus, O: GpioOutput>(
+    mut bus: B,
+    mut dc: O,
+    cs_pin: u8,
+    dc_pin: u8,
+    x0: u8,
+    y0: u8,
+    x1: u8,
+    y1: u8,
+    r: u8,
+    g: u8,
+    b: u8,
+) -> Result<u32, HalError> {
+    if x1 < x0 || y1 < y0 || x1 >= 128u8 || y1 >= 160u8 { return Err(.InvalidArg) }
+    let mut rx1: [u8; 1] = [0u8; 1]
+    let mut rx4: [u8; 4] = [0u8; 4]
+    dc.set_high(dc_pin, false)?
+    let caset: [u8; 1] = [0x2Au8]
+    bus.spi_transfer(cs_pin, caset, mut rx1)?
+    dc.set_high(dc_pin, true)?
+    let cx: [u8; 4] = [0u8, x0, 0u8, x1]
+    bus.spi_transfer(cs_pin, cx, mut rx4)?
+    dc.set_high(dc_pin, false)?
+    let raset: [u8; 1] = [0x2Bu8]
+    bus.spi_transfer(cs_pin, raset, mut rx1)?
+    dc.set_high(dc_pin, true)?
+    let cy: [u8; 4] = [0u8, y0, 0u8, y1]
+    bus.spi_transfer(cs_pin, cy, mut rx4)?
+    dc.set_high(dc_pin, false)?
+    let ramwr: [u8; 1] = [0x2Cu8]
+    bus.spi_transfer(cs_pin, ramwr, mut rx1)?
+    dc.set_high(dc_pin, true)?
+    let px = rgb565(r, g, b)
+    let pbytes: [u8; 2] = [(px >> 8u32).to_u8(), (px & 0xFFu16).to_u8()]
+    let mut rx2: [u8; 2] = [0u8; 2]
+    let count = (x1 - x0 + 1u8).to_u32() * (y1 - y0 + 1u8).to_u32()
+    for _ in 0u32..count {
+        bus.spi_transfer(cs_pin, pbytes, mut rx2)?
+    }
+    Ok(count)
+}
