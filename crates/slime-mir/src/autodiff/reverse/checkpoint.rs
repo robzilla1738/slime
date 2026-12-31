@@ -130,6 +130,12 @@ pub(super) fn build_checkpointed_reverse(
     let lp = &cfg.loops[0];
     // Order `lp.body` blocks topologically ignoring back-edge to `lp.header`.
     let topo_body = topo_sort_subset(work, &lp.body, lp.header);
+    // When only the header can exit and only the other block can
+    // complete a trip, every completed frame has both blocks' saves.
+    // A partial final frame contains only the header's work.
+    let straight = lp.body.len() == 2
+        && lp.exits.len() == 1 && lp.exits.contains(&lp.header)
+        && !lp.latches.contains(&lp.header);
     // `post_blocks`: reachable from `lp.body` (outside `lp.body`).
     // `pre_blocks`: reachable from entry, outside `lp.body` and `post_blocks` (incl. bypass branches).
     let mut post_blocks: BTreeSet<BlockId> = BTreeSet::new();
@@ -383,9 +389,13 @@ pub(super) fn build_checkpointed_reverse(
             &mut ctx, cur_iter, cp_buf, cp_len, cp_stride, checkpoint_slots,
             Rvalue::Aggregate { kind: AggregateKind::Struct(cp_sid), operands },
         );
-        // Zero `iter_frame` bools before running one body iteration.
-        let z_fr = emit_zero_struct(module, ctx.func, ctx.cur_bb, iter_sid, span);
-        ctx.assign(Place::local(iter_frame), Rvalue::Use(z_fr));
+        // A single slot holds the initial state for the entire loop.
+        // The next iteration can bypass the checkpoint insertion.
+        let repeat = if checkpoint_slots == 1 { ctx.cur_bb } else { fwd_loop_hdr };
+        if !straight {
+            let z_fr = emit_zero_struct(module, ctx.func, ctx.cur_bb, iter_sid, span);
+            ctx.assign(Place::local(iter_frame), Rvalue::Use(z_fr));
+        }
 
         let next_win_start = ctx.cur_bb;
         let body_bbs: BTreeMap<BlockId, BlockId> = topo_body.iter().map(|&b| (b, ctx.func.add_block())).collect();
@@ -399,7 +409,7 @@ pub(super) fn build_checkpointed_reverse(
                 let slot = c.binop(BinOp::CheckedRem, Type::U32, Operand::copy_local(cur_iter), Operand::Const(ConstValue::U32(window_iters as u32)));
                 c.assign(Place::local(win_buf).index(slot), Rvalue::Use(Operand::copy_local(iter_frame)));
                 update_counter(c, cur_iter, BinOp::CheckedAdd, 1);
-                fwd_loop_hdr
+                repeat
             },
             &|c, target, from| {
                 c.assign(Place::local(exit_frame), Rvalue::Use(Operand::copy_local(iter_frame)));
@@ -471,7 +481,10 @@ pub(super) fn build_checkpointed_reverse(
     // Reverse the partial final header/exit iteration from `exit_frame`.
     {
         let mut ctx = EmitCtx::new(&mut out, rev_exit_fr_bb, span);
-        emit_reverse_iter_frame(module, work, &topo_body, &needs, &took_field, &slot_field, exit_frame, active_locals, &adj_local, &map_local, tmap, &rev_info, &mut ctx);
+        // A bypass can leave the exit frame untouched, so even a
+        // straight loop must check the header marker here.
+        let exit_blocks = if straight { std::slice::from_ref(&lp.header) } else { &topo_body };
+        emit_reverse_iter_frame(module, work, exit_blocks, &needs, Some(&took_field), &slot_field, exit_frame, active_locals, &adj_local, &map_local, tmap, &rev_info, &mut ctx);
         ctx.assign(Place::local(rev_iter), Rvalue::Use(Operand::copy_local(total_iters)));
         // The forward ring already holds the final window. Compute its
         // lower bound once, when reverse traversal actually needs it.
@@ -539,8 +552,10 @@ pub(super) fn build_checkpointed_reverse(
                 let rhc = rc.cur_bb;
                 rc.func.blocks[rhc.index()].set_term(Terminator::Branch { cond: Operand::copy_local(rle), then_block: rrun, else_block: rdone, span });
                 let mut rzc = EmitCtx::new(mc.func, rrun, span);
-                let z_fr = emit_zero_struct(module, rzc.func, rzc.cur_bb, iter_sid, span);
-                rzc.assign(Place::local(iter_frame), Rvalue::Use(z_fr));
+                if !straight {
+                    let z_fr = emit_zero_struct(module, rzc.func, rzc.cur_bb, iter_sid, span);
+                    rzc.assign(Place::local(iter_frame), Rvalue::Use(z_fr));
+                }
                 let rbody_bbs: BTreeMap<BlockId, BlockId> = topo_body.iter().map(|&b| (b, rzc.func.add_block())).collect();
                 let rze = rzc.cur_bb;
                 rzc.func.blocks[rze.index()].set_term(Terminator::Goto(rbody_bbs[&lp.header]));
@@ -571,7 +586,8 @@ pub(super) fn build_checkpointed_reverse(
 
         let slot = sctx.binop(BinOp::CheckedRem, Type::U32, Operand::copy_local(rev_iter), Operand::Const(ConstValue::U32(window_iters as u32)));
         let loaded = sctx.assign_new("__ad_lf", Type::Struct(iter_sid), Rvalue::Use(Operand::Copy(Place::local(win_buf).index(slot))));
-        emit_reverse_iter_frame(module, work, &topo_body, &needs, &took_field, &slot_field, loaded, active_locals, &adj_local, &map_local, tmap, &rev_info, &mut sctx);
+        let guards = (!straight).then_some(&took_field);
+        emit_reverse_iter_frame(module, work, &topo_body, &needs, guards, &slot_field, loaded, active_locals, &adj_local, &map_local, tmap, &rev_info, &mut sctx);
         let se = sctx.cur_bb;
         sctx.func.blocks[se.index()].set_term(Terminator::Goto(rev_loop_hdr));
     }

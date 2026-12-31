@@ -390,7 +390,7 @@ pub(super) fn emit_reverse_iter_frame(
     work: &Function,
     topo_body: &[BlockId],
     needs: &BTreeMap<BlockId, BTreeMap<usize, SavedNeed>>,
-    took_field: &BTreeMap<BlockId, u32>,
+    guards: Option<&BTreeMap<BlockId, u32>>,
     slot_field: &BTreeMap<usize, u32>,
     frame_local: LocalId,
     active_locals: &BTreeSet<LocalId>,
@@ -401,27 +401,27 @@ pub(super) fn emit_reverse_iter_frame(
     ctx: &mut EmitCtx<'_>,
 ) {
     for &b in topo_body.iter().rev() {
-        let tf = took_field[&b];
-        let took = Operand::Copy(Place::local(frame_local).field(tf));
-        ctx.branch_if(
-            took,
-            |c| {
-                emit_rev_block_body(
-                    module,
-                    work,
-                    b,
-                    needs,
-                    &|sid| slot_field.get(&sid).map(|&f| Operand::Copy(Place::local(frame_local).field(f))),
-                    active_locals,
-                    adj_local,
-                    map_local,
-                    tmap,
-                    rev_info,
-                    c,
-                );
-            },
-            |_| {},
-        );
+        let reverse = |c: &mut EmitCtx<'_>| {
+            emit_rev_block_body(
+                module,
+                work,
+                b,
+                needs,
+                &|sid| slot_field.get(&sid).map(|&f| Operand::Copy(Place::local(frame_local).field(f))),
+                active_locals,
+                adj_local,
+                map_local,
+                tmap,
+                rev_info,
+                c,
+            );
+        };
+        if let Some(fields) = guards {
+            let took = Operand::Copy(Place::local(frame_local).field(fields[&b]));
+            ctx.branch_if(took, reverse, |_| {});
+        } else {
+            reverse(ctx);
+        }
     }
 }
 
