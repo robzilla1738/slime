@@ -109,19 +109,29 @@ fn matches_legacy(root: &Path, stem: &str, members: &[&str]) -> io::Result<bool>
     else {
         return Ok(false);
     };
+    let mut cargo_digest = None;
+    let mut build_digest = None;
     for (name, template) in [(MANIFEST, legacy.cargo_toml), (BUILD, legacy.build_rs)] {
         if members.contains(&name) {
             let Ok(actual) = fs::read_to_string(root.join(name)) else {
                 return Ok(false);
             };
-            let matched = if name == MANIFEST {
-                matches_legacy_cargo_toml(&actual, &template)
+            if name == MANIFEST {
+                let Some(d) = matches_legacy_cargo_toml(&actual, &template) else {
+                    return Ok(false);
+                };
+                cargo_digest = Some(d);
             } else {
-                matches_legacy_build_rs(&actual, &template)
-            };
-            if !matched {
-                return Ok(false);
+                let Some(d) = matches_legacy_build_rs(&actual, &template) else {
+                    return Ok(false);
+                };
+                build_digest = Some(d);
             }
+        }
+    }
+    if let (Some(c), Some(b)) = (cargo_digest, build_digest) {
+        if c != b {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -141,95 +151,75 @@ fn canonicalize_hex_field(text: &str, prefix: &str) -> Option<(String, String)> 
     Some((out, digest))
 }
 
-fn canonicalize_string_array_line(text: &str, prefix: &str) -> Option<String> {
+fn canonicalize_string_array_line(text: &str, prefix: &str) -> Option<(String, Vec<String>)> {
     let start = text.find(prefix)? + prefix.len();
     let rest = &text[start..];
     let end_rel = rest.find("]\n")?;
-    let inner = &rest[..end_rel];
-    if !is_toml_string_list(inner) {
-        return None;
-    }
+    let items = parse_toml_string_list(&rest[..end_rel])?;
     let mut out = String::with_capacity(text.len());
     out.push_str(&text[..start]);
     out.push_str(&rest[end_rel..]);
-    Some(out)
+    Some((out, items))
 }
 
-fn is_toml_string_list(inner: &str) -> bool {
+fn parse_toml_string_list(inner: &str) -> Option<Vec<String>> {
     if inner.is_empty() {
-        return true;
+        return Some(Vec::new());
     }
+    let mut items = Vec::new();
     let mut rest = inner;
     loop {
-        let Some(after_open) = rest.strip_prefix('"') else {
-            return false;
-        };
+        let after_open = rest.strip_prefix('"')?;
         let bytes = after_open.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             match bytes[i] {
                 b'\\' => {
-                    i += 2;
-                    if i > bytes.len() {
-                        return false;
+                    let esc = *bytes.get(i + 1)?;
+                    if !matches!(esc, b'b' | b't' | b'n' | b'f' | b'r' | b'"' | b'\\' | b'u' | b'U') {
+                        return None;
                     }
+                    i += 2;
                 }
                 b'"' => break,
-                b'\n' | b'\r' => return false,
+                b'\n' | b'\r' => return None,
                 _ => i += 1,
             }
         }
-        if i >= bytes.len() || bytes[i] != b'"' {
-            return false;
+        if bytes.get(i) != Some(&b'"') {
+            return None;
         }
+        items.push(after_open[..i].to_owned());
         let after_close = &after_open[i + 1..];
         if after_close.is_empty() {
-            return true;
+            return Some(items);
         }
-        let Some(next) = after_close.strip_prefix(", ") else {
-            return false;
-        };
-        rest = next;
+        rest = after_close.strip_prefix(", ")?;
     }
 }
 
-fn matches_legacy_cargo_toml(actual: &str, template: &str) -> bool {
-    let Some((norm, _)) = canonicalize_hex_field(actual, "\nabi_digest = \"0x") else {
-        return false;
-    };
-    let Some(norm) = canonicalize_string_array_line(&norm, "\nexports = [") else {
-        return false;
-    };
-    let Some(norm) = canonicalize_string_array_line(&norm, "\nno_alloc_exports = [") else {
-        return false;
-    };
-    let Some((tmpl_norm, _)) = canonicalize_hex_field(template, "\nabi_digest = \"0x") else {
-        return false;
-    };
-    norm == tmpl_norm
+fn matches_legacy_cargo_toml(actual: &str, template: &str) -> Option<String> {
+    let (norm, digest) = canonicalize_hex_field(actual, "\nabi_digest = \"0x")?;
+    let (norm, exports) = canonicalize_string_array_line(&norm, "\nexports = [")?;
+    let (norm, no_alloc) = canonicalize_string_array_line(&norm, "\nno_alloc_exports = [")?;
+    if !no_alloc.iter().all(|e| exports.contains(e)) {
+        return None;
+    }
+    let (tmpl_norm, _) = canonicalize_hex_field(template, "\nabi_digest = \"0x")?;
+    (norm == tmpl_norm).then_some(digest)
 }
 
-fn matches_legacy_build_rs(actual: &str, template: &str) -> bool {
-    let Some((norm, env_digest)) =
-        canonicalize_hex_field(actual, "cargo:rustc-env=SLIME_ABI_DIGEST=0x")
-    else {
-        return false;
-    };
-    let Some((norm, meta_digest)) = canonicalize_hex_field(&norm, "cargo:abi_digest=0x") else {
-        return false;
-    };
+fn matches_legacy_build_rs(actual: &str, template: &str) -> Option<String> {
+    let (norm, env_digest) =
+        canonicalize_hex_field(actual, "cargo:rustc-env=SLIME_ABI_DIGEST=0x")?;
+    let (norm, meta_digest) = canonicalize_hex_field(&norm, "cargo:abi_digest=0x")?;
     if env_digest != meta_digest {
-        return false;
+        return None;
     }
-    let Some((tmpl_norm, _)) =
-        canonicalize_hex_field(template, "cargo:rustc-env=SLIME_ABI_DIGEST=0x")
-    else {
-        return false;
-    };
-    let Some((tmpl_norm, _)) = canonicalize_hex_field(&tmpl_norm, "cargo:abi_digest=0x") else {
-        return false;
-    };
-    norm == tmpl_norm
+    let (tmpl_norm, _) =
+        canonicalize_hex_field(template, "cargo:rustc-env=SLIME_ABI_DIGEST=0x")?;
+    let (tmpl_norm, _) = canonicalize_hex_field(&tmpl_norm, "cargo:abi_digest=0x")?;
+    (norm == tmpl_norm).then_some(env_digest)
 }
 
 fn has_existing_wrapper(root: &Path, stem: &str) -> io::Result<bool> {
@@ -250,7 +240,7 @@ fn has_existing_wrapper(root: &Path, stem: &str) -> io::Result<bool> {
             }
             for module in candidates {
                 if let Some(legacy) = legacy_files(&module, stem) {
-                    if matches_legacy_build_rs(&actual, &legacy.build_rs) {
+                    if matches_legacy_build_rs(&actual, &legacy.build_rs).is_some() {
                         return Ok(true);
                     }
                 }
@@ -359,7 +349,9 @@ mod tests {
             .check_destination(&dir, "engine")
             .expect("target rust must upgrade valid legacy wrapper");
 
-        // Reject modified Cargo.toml (extra line or non-string exports).
+        // Reject modified Cargo.toml (extra line, non-string exports,
+        // no_alloc_exports not in exports, backslash-newline escape, or
+        // cross-file digest mismatch).
         fs::write(dir.join(MANIFEST), format!("{}\n[dependencies]\n", files.cargo_toml))
             .expect("write extra dep");
         assert!(Wrapper::Included.check_destination(&dir, "engine").is_err());
@@ -368,6 +360,30 @@ mod tests {
             files.cargo_toml.replace("exports = [\"scalar\"]", "exports = [scalar]"),
         )
         .expect("write invalid exports");
+        assert!(Wrapper::Included.check_destination(&dir, "engine").is_err());
+        fs::write(
+            dir.join(MANIFEST),
+            files
+                .cargo_toml
+                .replace("no_alloc_exports = [\"scalar\"]", "no_alloc_exports = [\"tampered_fn\"]"),
+        )
+        .expect("write non-subset no_alloc_exports");
+        assert!(Wrapper::Included.check_destination(&dir, "engine").is_err());
+        fs::write(
+            dir.join(MANIFEST),
+            files
+                .cargo_toml
+                .replace("exports = [\"scalar\"]", "exports = [\"scalar\\\n[dependencies]\"]"),
+        )
+        .expect("write backslash newline escape");
+        assert!(Wrapper::Included.check_destination(&dir, "engine").is_err());
+        let (cargo_bad, _) =
+            canonicalize_hex_field(&files.cargo_toml, "\nabi_digest = \"0x").expect("cargo digest");
+        fs::write(
+            dir.join(MANIFEST),
+            cargo_bad.replace("0000000000000000", "deadbeefcafebabe"),
+        )
+        .expect("write cross-file digest mismatch");
         assert!(Wrapper::Included.check_destination(&dir, "engine").is_err());
         fs::write(dir.join(MANIFEST), &files.cargo_toml).expect("restore Cargo.toml");
 
