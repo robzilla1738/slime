@@ -30,6 +30,7 @@ function client() {
   add(here,"index.html","text/html; charset=utf-8","/");
   add(here,"editor.css","text/css");
   add(here,"app.mjs","text/javascript");
+  add(here,"inspector.mjs","text/javascript");
   add(build,"highlight.wasm","application/wasm");
   add(build,"highlight.mjs","text/javascript");
   const runtime = files.get("/highlight.mjs").bytes.toString().match(/slime_host\.[a-f0-9]+\.mjs/);
