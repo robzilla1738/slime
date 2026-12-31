@@ -663,6 +663,12 @@
    "submitted": "2026-12-31T20:15:12Z",
    "until": "2027-01-01T08:20:07Z"
   },
+  "K03": {
+   "agent": "helium-k01",
+   "branch": "v0.1.0/work/K03-write-a-kernel-and-a-linux-module",
+   "since": "2026-12-31T20:26:36Z",
+   "until": "2027-01-01T08:26:36Z"
+  },
   "Q02": {
    "agent": "helium-q07",
    "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
