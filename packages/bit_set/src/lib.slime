@@ -1,0 +1,100 @@
+//! Fixed 256-bit `@no_alloc` bit set (zero grants, no `trusted`).
+
+@copy
+pub struct BitSet256 {
+    pub w0: u64,
+    pub w1: u64,
+    pub w2: u64,
+    pub w3: u64,
+}
+
+@no_alloc
+fn pop64(x: u64) -> u32 {
+    let mut v = x
+    let mut c = 0u32
+    while v != 0u64 {
+        v = v & (v - 1u64)
+        c = c + 1u32
+    }
+    c
+}
+
+impl BitSet256 {
+    @no_alloc
+    pub fn empty() -> BitSet256 {
+        BitSet256 { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
+    }
+
+    @no_alloc
+    pub fn insert(mut self, idx: u32) -> bool {
+        if idx >= 256u32 { return false }
+        let mask = 1u64 << (idx & 63u32)
+        let word = idx >> 6u32
+        if word == 0u32 { self.w0 = self.w0 | mask }
+        else if word == 1u32 { self.w1 = self.w1 | mask }
+        else if word == 2u32 { self.w2 = self.w2 | mask }
+        else { self.w3 = self.w3 | mask }
+        true
+    }
+
+    @no_alloc
+    pub fn remove(mut self, idx: u32) -> bool {
+        if idx >= 256u32 { return false }
+        let mask = (1u64 << (idx & 63u32)) ^ 0xFFFFFFFFFFFFFFFFu64
+        let word = idx >> 6u32
+        if word == 0u32 { self.w0 = self.w0 & mask }
+        else if word == 1u32 { self.w1 = self.w1 & mask }
+        else if word == 2u32 { self.w2 = self.w2 & mask }
+        else { self.w3 = self.w3 & mask }
+        true
+    }
+
+    @no_alloc
+    pub fn contains(self, idx: u32) -> bool {
+        if idx >= 256u32 { return false }
+        let mask = 1u64 << (idx & 63u32)
+        let word = idx >> 6u32
+        if word == 0u32 { (self.w0 & mask) != 0u64 }
+        else if word == 1u32 { (self.w1 & mask) != 0u64 }
+        else if word == 2u32 { (self.w2 & mask) != 0u64 }
+        else { (self.w3 & mask) != 0u64 }
+    }
+
+    @no_alloc
+    pub fn len(self) -> u32 {
+        pop64(self.w0) + pop64(self.w1) + pop64(self.w2) + pop64(self.w3)
+    }
+
+    @no_alloc
+    pub fn union_with(self, o: BitSet256) -> BitSet256 {
+        BitSet256 { w0: self.w0 | o.w0, w1: self.w1 | o.w1, w2: self.w2 | o.w2, w3: self.w3 | o.w3 }
+    }
+
+    @no_alloc
+    pub fn intersect_with(self, o: BitSet256) -> BitSet256 {
+        BitSet256 { w0: self.w0 & o.w0, w1: self.w1 & o.w1, w2: self.w2 & o.w2, w3: self.w3 & o.w3 }
+    }
+
+    @no_alloc
+    pub fn diff_with(self, o: BitSet256) -> BitSet256 {
+        let all = 0xFFFFFFFFFFFFFFFFu64
+        BitSet256 {
+            w0: self.w0 & (o.w0 ^ all),
+            w1: self.w1 & (o.w1 ^ all),
+            w2: self.w2 & (o.w2 ^ all),
+            w3: self.w3 & (o.w3 ^ all),
+        }
+    }
+}
+
+test "bit_set algebra, popcount, and bounds checks" {
+    let mut a = BitSet256.empty()
+    let mut b = BitSet256.empty()
+    assert a.insert(0u32) && a.insert(64u32) && a.insert(255u32)
+    assert !a.insert(256u32)
+    assert b.insert(64u32) && b.insert(128u32)
+    assert a.union_with(b).len() == 4u32
+    assert a.intersect_with(b).len() == 1u32
+    assert a.diff_with(b).len() == 2u32
+    assert a.remove(64u32) && !a.contains(64u32) && a.len() == 2u32
+}
