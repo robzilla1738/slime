@@ -33,6 +33,7 @@ mod checkpoint_borrow;
 mod checkpoint_multi;
 mod control;
 mod counted;
+mod join;
 mod emit;
 mod general;
 mod scalar;
