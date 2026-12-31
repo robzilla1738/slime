@@ -653,17 +653,6 @@
   }
  },
  "active": {
-  "G08": {
-   "agent": "helium-g08",
-   "branch": "v0.1.0/work/G08-choose-the-cheapest-correct-execution-pl",
-   "since": "2026-12-31T19:50:41Z",
-   "until": "2027-01-01T07:50:41Z",
-   "writes": [
-    "crates/slime-mir/src/graph/placement.rs",
-    "crates/slime-vm/src/compute_placement.rs",
-    "docs/v0.1.0/evidence/orders/G08"
-   ]
-  },
   "K01": {
    "agent": "helium-k01",
    "branch": "v0.1.0/work/K01-drivers-and-boards",
@@ -1201,6 +1190,19 @@
   }
  },
  "review": {
+  "G08": {
+   "agent": "helium-g08",
+   "branch": "v0.1.0/work/G08-choose-the-cheapest-correct-execution-pl",
+   "commit": "d447cfcebca9e10bda6a9623fadfaec4cc0e640c",
+   "evidence": "docs/v0.1.0/evidence/orders/G08/README.md",
+   "since": "2026-12-31T19:50:41Z",
+   "submitted": "2026-12-31T20:10:16Z",
+   "writes": [
+    "crates/slime-mir/src/graph/placement.rs",
+    "crates/slime-vm/src/compute_placement.rs",
+    "docs/v0.1.0/evidence/orders/G08"
+   ]
+  },
   "Y03": {
    "agent": "helium-y03",
    "branch": "v0.1.0/work/Y03-give-application-authors-a-shared-ui-cor",
