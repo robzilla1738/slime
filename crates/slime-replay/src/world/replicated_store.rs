@@ -1986,6 +1986,14 @@ impl SimService for ReplicatedStoreNode {
     }
 }
 
+// The vote and leader logs only grow. Remember the last verified observation
+// per node so unchanged reports can be compared without searching the history.
+#[derive(Clone, Debug, Default)]
+struct VerifiedElection {
+    vote: Option<(u64, NodeId)>,
+    leader_term: Option<u64>,
+}
+
 /// Independent consensus, durability, and linearizability oracle for [`ReplicatedStoreNode`].
 /// Never trusts any self-reported bug flag; validates directly against node state transitions
 /// and raw `SimDisk::oracle_durable_bytes`.
@@ -1993,6 +2001,7 @@ impl SimService for ReplicatedStoreNode {
 pub struct StoreOracle {
     node_count: usize,
     bounded_soak: bool,
+    elections: Vec<VerifiedElection>,
     leader_by_term: BTreeMap<u64, NodeId>,
     max_term_by_node: Vec<Option<u64>>,
     max_base_index_by_node: Vec<Option<u64>>,
@@ -2022,6 +2031,7 @@ impl StoreOracle {
         Self {
             node_count,
             bounded_soak,
+            elections: vec![VerifiedElection::default(); node_count],
             leader_by_term: BTreeMap::new(),
             max_term_by_node: vec![None; node_count],
             max_base_index_by_node: vec![None; node_count],
@@ -2286,7 +2296,10 @@ impl StoreOracle {
             }
             nv.just_restarted = false;
 
-            if let Some((vterm, vtarget)) = nv.last_vote_cast {
+            let mut verified = self.elections.get_mut(nidx);
+            if let Some((vterm, vtarget)) = nv.last_vote_cast.filter(|vote| {
+                verified.as_ref().and_then(|v| v.vote) != Some(*vote)
+            }) {
                 if let Some(&prev) = self.votes_cast.get(&(nv.node_id, vterm)) {
                     if prev != vtarget {
                         return Some((
@@ -2297,8 +2310,13 @@ impl StoreOracle {
                 } else {
                     self.votes_cast.insert((nv.node_id, vterm), vtarget);
                 }
+                if let Some(v) = verified.as_mut() {
+                    v.vote = nv.last_vote_cast;
+                }
             }
-            if let Some(lterm) = nv.last_elected_leader_term {
+            if let Some(lterm) = nv.last_elected_leader_term.filter(|term| {
+                verified.as_ref().and_then(|v| v.leader_term) != Some(*term)
+            }) {
                 if let Some(&prev) = self.leader_by_term.get(&lterm) {
                     if prev != nv.node_id {
                         return Some((
@@ -2308,6 +2326,9 @@ impl StoreOracle {
                     }
                 } else {
                     self.leader_by_term.insert(lterm, nv.node_id);
+                }
+                if let Some(v) = verified {
+                    v.leader_term = Some(lterm);
                 }
             }
             if !nv.applied_log.is_empty() {
