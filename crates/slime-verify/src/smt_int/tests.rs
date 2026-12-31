@@ -78,7 +78,7 @@ fn joint_and_individual_proofs_agree_on_vacuity() {
         let query = encode(&source);
         for outcome in [
             verify_with_smt_int(&program, &z3, 2_000),
-            verify_vcs_individually(&query, &z3, 2_000),
+            verify_vcs_individually(&query, &super::ProofBudget::new(&z3, 2_000)),
         ] {
             assert!(
                 matches!(
@@ -109,4 +109,27 @@ fn exhausted_contract_budget_never_starts_a_solver() {
             "{outcome:?}"
         );
     }
+}
+
+#[test]
+fn fallback_and_vacuity_cannot_restart_the_proof_clock() {
+    let q = encode("fn sample(n: u8) -> u8 requires n > 0u8 ensures |out| out == n { n }");
+    let mut budget = super::ProofBudget::new("unreachable-expired-z3", 3_000);
+    budget.started -= std::time::Duration::from_millis(2_500);
+    assert!(budget.remaining_ms() <= 500);
+    budget.started -= std::time::Duration::from_millis(500);
+    assert!(matches!(
+        super::verify_vcs_individually(&q, &budget),
+        Some(super::SmtOutcome::Timeout {
+            limit_ms: 3_000,
+            ..
+        })
+    ));
+    assert!(matches!(
+        q.finish_proof(&budget, q.render(&q.vcs)),
+        super::SmtOutcome::Timeout {
+            limit_ms: 3_000,
+            ..
+        }
+    ));
 }
