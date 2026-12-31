@@ -4,7 +4,7 @@ Measured code `f3ac370fc342811a3d7b43ddc6d699c34444c4df`, integration base
 `6788a5b2`. macOS 27.3.1, arm64, Apple M5 Max, Metal 3, Node 26.15.1,
 Dawn via webgpu 0.6.2, @webgpu/types 0.1.74, TypeScript 5.9.3, Slime 0.0.10
 built from this tree. The UI-independent consumer renders five offscreen
-workloads. [Source and usage](../../../../packages/scene_3d/README.md).
+workloads. [Source and usage](../../../../../packages/scene_3d/README.md).
 
 ## Reproduce
 
@@ -46,7 +46,7 @@ wc -c target/harbor/scene_3d.wasm target/harbor/scene_3d.wgsl target/harbor/scen
   triangle picking and restoring a dormant animated child in a reordered room.
 - Four light levels × 14 materials × RGB agree between the same Slime
   function on Wasm and WGSL within one 8-bit step. All five 768×432 RGBA
-  buffers matched reviewed [chip-specific references](../../../../bench/asset_3d/harbor/golden/apple-m5-max.json)
+  buffers matched reviewed [chip-specific references](../../../../../bench/asset_3d/harbor/golden/apple-m5-max.json)
   with zero differing bytes. I visually inspected the rendered PNGs.
   Other chips emit candidate images and exit 2 until separately reviewed.
 
