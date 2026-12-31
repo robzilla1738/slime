@@ -103,9 +103,26 @@ impl<'m> Vm<'m> {
         }
         Ok(target)
     }
+    fn initialized_local(&self, frame: usize, local: usize) -> Result<&Value, VmError> {
+        self.frames[frame].locals[local]
+            .as_ref()
+            .ok_or_else(|| VmError::Runtime("read of uninitialized/moved local".into()))
+    }
+
     pub(crate) fn read_place(&self, frame_idx: usize, place: &Place, span: Span) -> Result<Value, VmError> {
-        let rt = self.make_ref_target(frame_idx, place, span)?;
-        self.read_ref_target(&rt, span)
+        // Neither a local nor a direct field needs an owned reference path.
+        // Keep vector lanes and aggregate bounds on the same checked reader.
+        match place.projections.as_slice() {
+            [] => self.initialized_local(frame_idx, place.local.index()).cloned(),
+            [Projection::Field(field)] => {
+                let root = self.initialized_local(frame_idx, place.local.index())?;
+                step_read(root, &[RefStep::Field(*field)], span)
+            }
+            _ => {
+                let rt = self.make_ref_target(frame_idx, place, span)?;
+                self.read_ref_target(&rt, span)
+            }
+        }
     }
     pub(crate) fn read_ref_target(&self, rt: &RefTarget, span: Span) -> Result<Value, VmError> {
         self.inspect_target(rt, span, |root, path| step_read(root, path, span))
@@ -151,10 +168,7 @@ impl<'m> Vm<'m> {
                 local,
                 steps,
             } => {
-                let root = self.frames[*frame].locals[*local as usize]
-                    .as_ref()
-                    .ok_or_else(|| VmError::Runtime("read of uninitialized/moved local".into()))?;
-                inspect(root, steps)
+                inspect(self.initialized_local(*frame, *local as usize)?, steps)
             }
             RefTarget::Temp { id, steps } => {
                 let root = self
