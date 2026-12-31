@@ -638,6 +638,12 @@
    "since": "2026-12-30T22:02:46Z",
    "until": "2026-12-31T10:02:46Z"
   },
+  "G07": {
+   "agent": "g07-builder",
+   "branch": "v0.1.0/work/G07-fuse-stages-and-reuse-resident-memory",
+   "since": "2026-12-31T00:03:30Z",
+   "until": "2026-12-31T12:03:30Z"
+  },
   "V04": {
    "agent": "v04-builder",
    "branch": "v0.1.0/work/V04-tune-releases-with-real-runs",
