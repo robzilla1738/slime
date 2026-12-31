@@ -660,17 +660,6 @@
   }
  },
  "active": {
-  "G12": {
-   "agent": "helium-g08",
-   "branch": "v0.1.0/work/G12-run-scientific-and-tensor-workloads",
-   "since": "2026-12-31T21:14:18Z",
-   "until": "2027-01-01T09:14:18Z",
-   "writes": [
-    "bench/v008/compute/tensor",
-    "docs/v0.1.0/evidence/orders/G12",
-    "packages/tensor"
-   ]
-  },
   "Q03": {
    "agent": "helium-y10",
    "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
@@ -1278,6 +1267,19 @@
   }
  },
  "review": {
+  "G12": {
+   "agent": "helium-g08",
+   "branch": "v0.1.0/work/G12-run-scientific-and-tensor-workloads",
+   "commit": "6eb9cc0563dbac3f942ac7e5e946fb0822c586ca",
+   "evidence": "docs/v0.1.0/evidence/orders/G12/README.md",
+   "since": "2026-12-31T21:14:18Z",
+   "submitted": "2026-12-31T21:23:42Z",
+   "writes": [
+    "bench/v008/compute/tensor",
+    "docs/v0.1.0/evidence/orders/G12",
+    "packages/tensor"
+   ]
+  },
   "Q02": {
    "agent": "helium-q07",
    "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
