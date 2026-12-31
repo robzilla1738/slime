@@ -67,8 +67,7 @@ static int check_schema_expectation(v1_conn_t *conn) {
         char msg[96];
         snprintf(msg, sizeof(msg), "schema version mismatch: expected %llu, got %llu",
                  (unsigned long long)conn->expected_schema_ver, (unsigned long long)ver);
-        set_conn_err(conn, SLIME_DB_ERR_SCHEMA_MISMATCH, SQLITE_SCHEMA, msg);
-        return SLIME_DB_ERR_SCHEMA_MISMATCH;
+        return set_conn_err(conn, SLIME_DB_ERR_SCHEMA_MISMATCH, SQLITE_SCHEMA, msg);
     }
     return SLIME_DB_OK;
 }

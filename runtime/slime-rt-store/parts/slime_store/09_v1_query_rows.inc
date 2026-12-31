@@ -15,8 +15,7 @@ static int query_col_name(v1_conn_t *conn, sqlite3_stmt *raw, uint32_t col, cons
     if (query_inject_sqlite(conn)) return SLIME_DB_ERR_OTHER;
     const char *name = sqlite3_column_name(raw, (int)col);
     if (!name) {
-        set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "column name unavailable");
-        return SLIME_DB_ERR_OTHER;
+        return set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "column name unavailable");
     }
     *out_name = name;
     return SLIME_DB_OK;
@@ -99,8 +98,7 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
     if (query_inject_sqlite(conn)) { rc = SLIME_DB_ERR_OTHER; goto cleanup; }
     int raw_cols = sqlite3_column_count(stmt->raw);
     if (raw_cols < 0) {
-        set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "invalid column count");
-        rc = SLIME_DB_ERR_OTHER;
+        rc = set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "invalid column count");
         goto cleanup;
     }
     col_count = (uint32_t)raw_cols;
@@ -122,8 +120,7 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
         step_rc = sqlite3_step(stmt->raw);
         if (step_rc != SQLITE_ROW) break;
         if (row_count >= SLIME_MAX_RESULT_ROWS) {
-            rc = SLIME_DB_ERR_RANGE;
-            set_conn_err(conn, rc, SQLITE_TOOBIG, "result row count exceeded limit");
+            rc = set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_TOOBIG, "result row count exceeded limit");
             break;
         }
 
@@ -170,19 +167,16 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
                 if (query_inject_sqlite(conn)) { rc = SLIME_DB_ERR_OTHER; break; }
                 int bytes = sqlite3_column_bytes(stmt->raw, (int)c);
                 if (bytes < 0) {
-                    set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "invalid column byte count");
-                    rc = SLIME_DB_ERR_OTHER;
+                    rc = set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "invalid column byte count");
                     break;
                 }
                 size_t len = (size_t)bytes;
                 if (!src && len > 0u) {
-                    set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "sqlite column value unavailable");
-                    rc = SLIME_DB_ERR_OTHER;
+                    rc = set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "sqlite column value unavailable");
                     break;
                 }
                 if (len > SLIME_MAX_RESULT_BYTES || len > SLIME_MAX_RESULT_BYTES - res->total_bytes) {
-                    rc = SLIME_DB_ERR_RANGE;
-                    set_conn_err(conn, rc, SQLITE_TOOBIG, "result byte limit exceeded");
+                    rc = set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_TOOBIG, "result byte limit exceeded");
                     break;
                 }
                 uint8_t *copy = (uint8_t *)slime_store_malloc(len + 1u);

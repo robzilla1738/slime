@@ -12,20 +12,21 @@ static void copy_cstr_trunc(char *dst, size_t cap, const char *src) {
     dst[n] = '\0';
 }
 
-static void set_conn_err(v1_conn_t *conn, int db_err, int sqlite_ext_err, const char *msg) {
-    if (!conn) return;
-    conn->last_db_err = db_err;
-    conn->last_sqlite_ext_err = sqlite_ext_err;
-    copy_cstr_trunc(conn->last_err_msg, SLIME_LAST_ERR_CAP, msg);
+static int set_conn_err(v1_conn_t *conn, int db_err, int sqlite_ext_err, const char *msg) {
+    if (conn) {
+        conn->last_db_err = db_err;
+        conn->last_sqlite_ext_err = sqlite_ext_err;
+        copy_cstr_trunc(conn->last_err_msg, SLIME_LAST_ERR_CAP, msg);
+    }
+    return db_err;
 }
 
 static void clear_conn_err(v1_conn_t *conn) {
-    set_conn_err(conn, SLIME_DB_OK, SQLITE_OK, NULL);
+    (void)set_conn_err(conn, SLIME_DB_OK, SQLITE_OK, NULL);
 }
 
 static int oom_err(v1_conn_t *conn) {
-    set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "out of memory");
-    return SLIME_DB_ERR_OTHER;
+    return set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "out of memory");
 }
 
 static int conn_lock(slime_store_handle_t conn_h, v1_conn_t **out_conn) {
@@ -93,8 +94,7 @@ static int record_sqlite_err(v1_conn_t *conn, int fallback_rc) {
     bool cancelled = atomic_load(&conn->cancelled);
     int mapped = map_sqlite_err(ext_rc, conn->op_hit_deadline, cancelled);
     const char *msg = conn->raw ? sqlite3_errmsg(conn->raw) : "sqlite error";
-    set_conn_err(conn, mapped, ext_rc, msg);
-    return mapped;
+    return set_conn_err(conn, mapped, ext_rc, msg);
 }
 
 static void arm_op_deadline(v1_conn_t *conn, uint64_t op_deadline_ns) {
@@ -111,13 +111,11 @@ static void arm_op_deadline(v1_conn_t *conn, uint64_t op_deadline_ns) {
 
 static int check_cancel_or_deadline(v1_conn_t *conn) {
     if (atomic_load(&conn->cancelled)) {
-        set_conn_err(conn, SLIME_DB_ERR_CANCELLED, SQLITE_INTERRUPT, "operation cancelled");
-        return SLIME_DB_ERR_CANCELLED;
+        return set_conn_err(conn, SLIME_DB_ERR_CANCELLED, SQLITE_INTERRUPT, "operation cancelled");
     }
     if (conn->op_deadline_ns != 0ULL && slime_store_v1_monotonic_now_ns() >= conn->op_deadline_ns) {
         conn->op_hit_deadline = true;
-        set_conn_err(conn, SLIME_DB_ERR_TIMED_OUT, SQLITE_BUSY, "monotonic deadline exceeded");
-        return SLIME_DB_ERR_TIMED_OUT;
+        return set_conn_err(conn, SLIME_DB_ERR_TIMED_OUT, SQLITE_BUSY, "monotonic deadline exceeded");
     }
     return SLIME_DB_OK;
 }

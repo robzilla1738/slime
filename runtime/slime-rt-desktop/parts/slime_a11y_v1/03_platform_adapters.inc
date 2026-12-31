@@ -237,6 +237,13 @@ slime_io_err_t slime_a11y_get_node(
     return SLIME_IO_OK;
 }
 
+static slime_io_err_t a11y_unlock_err(
+    slime_a11y_v1_t *a11y, const char *msg, slime_io_err_t err) {
+    a11y_set_err(a11y, msg);
+    a11y_unlock(a11y);
+    return err;
+}
+
 slime_io_err_t slime_a11y_dispatch_action(
     slime_a11y_v1_t *a11y,
     uint64_t node_id,
@@ -253,26 +260,18 @@ slime_io_err_t slime_a11y_dispatch_action(
     a11y_lock(a11y);
     size_t idx = 0;
     if (!find_node_index_locked(a11y, node_id, &idx)) {
-        a11y_set_err(a11y, "a11y action target node not found");
-        a11y_unlock(a11y);
-        return SLIME_IO_ERR_NOT_FOUND;
+        return a11y_unlock_err(a11y, "a11y action target node not found", SLIME_IO_ERR_NOT_FOUND);
     }
     const slime_a11y_owned_node_t *n = &a11y->nodes[idx];
     if (n->flags & SLIME_DESKTOP_A11Y_DISABLED) {
-        a11y_set_err(a11y, "a11y action rejected on disabled control");
-        a11y_unlock(a11y);
-        return SLIME_IO_ERR_PERMISSION_DENIED;
+        return a11y_unlock_err(a11y, "a11y action rejected on disabled control", SLIME_IO_ERR_PERMISSION_DENIED);
     }
     if (action == SLIME_DESKTOP_A11Y_ACT_SET_VALUE &&
         n->role != SLIME_DESKTOP_ROLE_TEXT_BOX && n->role != SLIME_DESKTOP_ROLE_DROPDOWN) {
-        a11y_set_err(a11y, "set_value requires a text box or dropdown control");
-        a11y_unlock(a11y);
-        return SLIME_IO_ERR_INVALID_INPUT;
+        return a11y_unlock_err(a11y, "set_value requires a text box or dropdown control", SLIME_IO_ERR_INVALID_INPUT);
     }
     if (action == SLIME_DESKTOP_A11Y_ACT_TOGGLE && n->role != SLIME_DESKTOP_ROLE_CHECKBOX) {
-        a11y_set_err(a11y, "toggle requires a checkbox control");
-        a11y_unlock(a11y);
-        return SLIME_IO_ERR_INVALID_INPUT;
+        return a11y_unlock_err(a11y, "toggle requires a checkbox control", SLIME_IO_ERR_INVALID_INPUT);
     }
     enqueue_action_locked(a11y, node_id, action, value_utf8, vlen);
     a11y_set_err(a11y, NULL);
