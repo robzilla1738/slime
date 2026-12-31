@@ -1,1104 +1,1103 @@
 {
- "accepted": {
-  "B01": {
-   "at": "2026-12-30T06:45:16Z",
-   "author": "b01-builder",
-   "commit": "1a45942bb799905dc53ed162a242271f679154c5",
-   "evidence": "docs/v0.1.0/evidence/orders/B01/README.md",
-   "reviewer": "b01-reviewer"
-  },
-  "B02": {
-   "at": "2026-12-30T07:55:01Z",
-   "author": "b02-builder",
-   "commit": "214d6b7a3e07b6de44a98ffae87fefa61d453018",
-   "evidence": "docs/v0.1.0/evidence/orders/B02/README.md",
-   "reviewer": "b02-reviewer"
-  },
-  "B03": {
-   "at": "2026-12-30T20:06:16Z",
-   "author": "b03-builder",
-   "commit": "6194d74f724949665f67fe3d9f611d8c4ead8ce6",
-   "evidence": "docs/v0.1.0/evidence/orders/B03/README.md",
-   "reviewer": "b03-reviewer"
-  },
-  "B04": {
-   "at": "2026-12-30T08:48:15Z",
-   "author": "b04-builder",
-   "commit": "3f142c0ad4a583d44d44ce0e82b62df3e14185c3",
-   "evidence": "docs/v0.1.0/evidence/orders/B04/README.md",
-   "reviewer": "b04-reviewer"
-  },
-  "C02": {
-   "at": "2026-12-30T08:21:40Z",
-   "author": "c02-builder",
-   "commit": "3e798718320501b00275642e2dc64efec7b43c3b",
-   "evidence": "docs/v0.1.0/evidence/orders/C02/README.md",
-   "reviewer": "c02-reviewer"
-  },
-  "C03": {
-   "at": "2026-12-30T19:04:57Z",
-   "author": "c03-builder",
-   "commit": "298ecf592e9aa420120437535fa36504b038c572",
-   "evidence": "docs/v0.1.0/evidence/orders/C03/README.md",
-   "reviewer": "c03-reviewer"
-  },
-  "C04": {
-   "at": "2026-12-30T20:46:08Z",
-   "author": "c04-builder",
-   "commit": "b079b456d9c5758b1bfdca0c3fbb8b2a65b42de2",
-   "evidence": "docs/v0.1.0/evidence/orders/C04/README.md",
-   "reviewer": "c04-reviewer"
-  },
-  "D01": {
-   "at": "2026-12-29T17:33:45Z",
-   "author": "elmwood",
-   "commit": "da4e2773b6bac205cdc8b8e07aa64e386aaa518c",
-   "evidence": "docs/v0.1.0/evidence/orders/D01/README.md",
-   "reviewer": "r18_second_review"
-  },
-  "D02": {
-   "at": "2026-12-30T07:32:09Z",
-   "author": "d02-builder",
-   "commit": "3099f65cb3d7d4df71428dd96c9b3e0276c2929c",
-   "evidence": "docs/v0.1.0/evidence/orders/D02/README.md",
-   "reviewer": "d02-reviewer"
-  },
-  "D03": {
-   "at": "2026-12-30T11:52:42Z",
-   "author": "d03-builder",
-   "commit": "9b0c4cabf6e497fdeeea8b954d3ccf2fd7d70d67",
-   "evidence": "docs/v0.1.0/evidence/orders/D03/README.md",
-   "reviewer": "d03-reviewer"
-  },
-  "D04": {
-   "at": "2026-12-30T14:15:56Z",
-   "author": "d04-builder",
-   "commit": "385db02dc495425e88c19e4f8e6c1aed99d4b723",
-   "evidence": "docs/v0.1.0/evidence/orders/D04/README.md",
-   "reviewer": "d04-reviewer"
-  },
-  "D07": {
-   "at": "2026-12-30T14:33:57Z",
-   "author": "d07-builder",
-   "commit": "71b2939143a18eb6a0b35b9154e2bf08fce352b6",
-   "evidence": "docs/v0.1.0/evidence/orders/D07/README.md",
-   "reviewer": "d07-reviewer"
-  },
-  "D08": {
-   "at": "2026-12-30T17:02:10Z",
-   "author": "d08-builder",
-   "commit": "e1f97dc3c78e468830b6de5e7943a27f824d684a",
-   "evidence": "docs/v0.1.0/evidence/orders/D08/README.md",
-   "reviewer": "d08-reviewer"
-  },
-  "D10": {
-   "at": "2026-12-30T13:13:10Z",
-   "author": "d10-builder",
-   "commit": "28771c36db560dce51cdde0d7a012112d37d04ef",
-   "evidence": "docs/v0.1.0/evidence/orders/D10/README.md",
-   "reviewer": "d10-reviewer"
-  },
-  "E02": {
-   "at": "2026-12-29T07:10:12Z",
-   "author": "basil",
-   "commit": "f577617a318b0a1e26c9f166b97abac7d27335a1",
-   "evidence": "docs/v0.1.0/evidence/orders/E02/README.md",
-   "reviewer": "jasper"
-  },
-  "E03": {
-   "at": "2026-12-29T06:38:24Z",
-   "author": "umber",
-   "commit": "d7f954b209cabbcd33be0b6a4829ad6fabb8c19a",
-   "evidence": "docs/v0.1.0/evidence/orders/E03/README.md",
-   "reviewer": "violet"
-  },
-  "E04": {
-   "at": "2026-12-29T12:12:48Z",
-   "author": "thistle",
-   "commit": "78f8ea8800dfd1bc382521c004f93ee0858e5bc7",
-   "evidence": "docs/v0.1.0/evidence/orders/E04/README.md",
-   "reviewer": "cypress"
-  },
-  "E05": {
-   "at": "2026-12-29T06:50:34Z",
-   "author": "xena",
-   "commit": "27ea7d4a820a98974b7ac7b254b000c09d418688",
-   "evidence": "docs/v0.1.0/evidence/orders/E05/README.md",
-   "reviewer": "cobalt"
-  },
-  "E06": {
-   "at": "2026-12-29T06:02:31Z",
-   "author": "juniper",
-   "commit": "e4be9eb978dfaeea442b5866f49fc7cd406d0b00",
-   "evidence": "docs/v0.1.0/evidence/orders/E06/README.md",
-   "reviewer": "noble"
-  },
-  "E07": {
-   "at": "2026-12-29T05:45:14Z",
-   "author": "clover",
-   "commit": "b71417c030327348e55ed2d733eb75e1fa88218d",
-   "evidence": "docs/v0.1.0/evidence/orders/E07/README.md",
-   "reviewer": "kelp"
-  },
-  "E09": {
-   "at": "2026-12-29T06:11:53Z",
-   "author": "ivy",
-   "commit": "26d2ecfe0a42282de8dd4075f0560712d11e80f8",
-   "evidence": "docs/v0.1.0/evidence/orders/E09/README.md",
-   "reviewer": "quartz"
-  },
-  "F01": {
-   "at": "2026-12-29T05:41:11Z",
-   "author": "vale",
-   "commit": "89584adf758a371aaf37bb9b2ff19058b300e75d",
-   "evidence": "docs/v0.1.0/evidence/orders/F01/README.md",
-   "reviewer": "ivory"
-  },
-  "F02": {
-   "at": "2026-12-30T15:31:02Z",
-   "author": "f02-builder",
-   "commit": "4d54b0b7f23820be3ba434b6334f168aa3db08bb",
-   "evidence": "docs/v0.1.0/evidence/orders/F02/README.md",
-   "reviewer": "f02-reviewer"
-  },
-  "G02": {
-   "at": "2026-12-30T12:42:12Z",
-   "author": "g02-builder",
-   "commit": "d2ec94b2e32a830accfeba640428e6b1b4875ccc",
-   "evidence": "docs/v0.1.0/evidence/orders/G02/README.md",
-   "reviewer": "g02-reviewer"
-  },
-  "G03": {
-   "at": "2026-12-30T13:40:50Z",
-   "author": "g03-builder",
-   "commit": "ce57a0e4bf6909fc14266619e995146860fbb595",
-   "evidence": "docs/v0.1.0/evidence/orders/G03/README.md",
-   "reviewer": "g03-reviewer"
-  },
-  "G05": {
-   "at": "2026-12-30T12:31:10Z",
-   "author": "g05-builder",
-   "commit": "24c3bf17bf3079443d69695d21df2593d8203c45",
-   "evidence": "docs/v0.1.0/evidence/orders/G05/README.md",
-   "reviewer": "g05-reviewer"
-  },
-  "H01": {
-   "at": "2026-12-29T06:23:10Z",
-   "author": "kestrel",
-   "commit": "15636fba20e96ed175d43c943ec05b9219cf0b48",
-   "evidence": "docs/v0.1.0/evidence/orders/H01/README.md",
-   "reviewer": "linden"
-  },
-  "H02": {
-   "at": "2026-12-29T06:35:01Z",
-   "author": "reed",
-   "commit": "0134df9aa759585f97f4688f20835ab0d58c2220",
-   "evidence": "docs/v0.1.0/evidence/orders/H02/README.md",
-   "reviewer": "mint"
-  },
-  "H03": {
-   "at": "2026-12-29T16:44:12Z",
-   "author": "larch",
-   "commit": "c009ebe90f6ead26815e8a76cae200d5e6cbf6f1",
-   "evidence": "docs/v0.1.0/evidence/orders/H03/README.md",
-   "reviewer": "r19_prep"
-  },
-  "H04": {
-   "at": "2026-12-29T15:20:26Z",
-   "author": "elmwood",
-   "commit": "43d4f273e0db6b5e456d69188e77f089e72217da",
-   "evidence": "docs/v0.1.0/evidence/orders/H04/README.md",
-   "reviewer": "cypress"
-  },
-  "H05": {
-   "at": "2026-12-29T13:24:10Z",
-   "author": "larch",
-   "commit": "d077135ac859cba623696bdef78fdea3ab018a65",
-   "evidence": "docs/v0.1.0/evidence/orders/H05/README.md",
-   "reviewer": "alder"
-  },
-  "H06": {
-   "at": "2026-12-29T07:07:23Z",
-   "author": "holly",
-   "commit": "4569ea82847fa4ec438d819339a6f612efbb92e3",
-   "evidence": "docs/v0.1.0/evidence/orders/H06/README.md",
-   "reviewer": "kudzu"
-  },
-  "H07": {
-   "at": "2026-12-29T12:56:29Z",
-   "author": "alder",
-   "commit": "791ef595066f204ec65f9897b916419eb77b55d9",
-   "evidence": "docs/v0.1.0/evidence/orders/H07/README.md",
-   "reviewer": "cypress"
-  },
-  "H08": {
-   "at": "2026-12-30T04:42:06Z",
-   "author": "ash",
-   "commit": "64c40785ad4315b02fbd3851d5a5f425857e8fd5",
-   "evidence": "docs/v0.1.0/evidence/orders/H08/README.md",
-   "reviewer": "kestrel"
-  },
-  "H09": {
-   "at": "2026-12-30T04:57:32Z",
-   "author": "oak",
-   "commit": "9efd133c000e9a3fdc29256d9617eb442d292dd8",
-   "evidence": "docs/v0.1.0/evidence/orders/H09/README.md",
-   "reviewer": "sparrow"
-  },
-  "H10": {
-   "at": "2026-12-30T05:02:35Z",
-   "author": "willow",
-   "commit": "d0ce97ef9bfe68acb91a0d9e3e14364141cba567",
-   "evidence": "docs/v0.1.0/evidence/orders/H10/README.md",
-   "reviewer": "linden"
-  },
-  "H11": {
-   "at": "2026-12-30T05:06:27Z",
-   "author": "spruce",
-   "commit": "be9ebc48cd4b4e4b673cf7887d492b7b1ca38624",
-   "evidence": "docs/v0.1.0/evidence/orders/H11/README.md",
-   "reviewer": "moss"
-  },
-  "H12": {
-   "at": "2026-12-30T05:11:09Z",
-   "author": "maple",
-   "commit": "671b64bfe098e1423f464485ce517edeabee29d4",
-   "evidence": "docs/v0.1.0/evidence/orders/H12/README.md",
-   "reviewer": "rowan"
-  },
-  "H13": {
-   "at": "2026-12-30T05:14:25Z",
-   "author": "birch",
-   "commit": "ec84f1bf81913c4ceb75c8148d17ac08bb51443b",
-   "evidence": "docs/v0.1.0/evidence/orders/H13/README.md",
-   "reviewer": "hazel"
-  },
-  "H14": {
-   "at": "2026-12-30T05:42:39Z",
-   "author": "larch",
-   "commit": "67ed354e37738a9079a5cce5373cb782e722d88f",
-   "evidence": "docs/v0.1.0/evidence/orders/H14/README.md",
-   "reviewer": "cedar"
-  },
-  "H15": {
-   "at": "2026-12-30T05:18:13Z",
-   "author": "alder",
-   "commit": "9a39fd139878dfa71972adc3e5f1e94e9052df7b",
-   "evidence": "docs/v0.1.0/evidence/orders/H15/README.md",
-   "reviewer": "juniper"
-  },
-  "L01": {
-   "at": "2026-12-30T06:38:16Z",
-   "author": "l01-builder",
-   "commit": "b25e7cb8a411c557d9757f2720427bad7cbecec1",
-   "evidence": "docs/v0.1.0/evidence/orders/L01/README.md",
-   "reviewer": "l01-reviewer"
-  },
-  "L02": {
-   "at": "2026-12-30T07:37:42Z",
-   "author": "l02-builder",
-   "commit": "0503089c3df6bc7b0696aee6993239d700606e80",
-   "evidence": "docs/v0.1.0/evidence/orders/L02/README.md",
-   "reviewer": "l02-reviewer"
-  },
-  "L03": {
-   "at": "2026-12-30T10:32:20Z",
-   "author": "l03-builder",
-   "commit": "0d17ea9b72341b8f9709cdfdec82b11bd780bd9b",
-   "evidence": "docs/v0.1.0/evidence/orders/L03/README.md",
-   "reviewer": "l03-reviewer"
-  },
-  "L04": {
-   "at": "2026-12-30T08:20:05Z",
-   "author": "l04-builder",
-   "commit": "ee3fffafcf7b79e35bea9ddd997e3460d4535c27",
-   "evidence": "docs/v0.1.0/evidence/orders/L04/README.md",
-   "reviewer": "l04-reviewer"
-  },
-  "L05": {
-   "at": "2026-12-30T09:24:24Z",
-   "author": "l05-builder",
-   "commit": "27485e45b2c7b8d8a1c83612ab609828fb0b2f4c",
-   "evidence": "docs/v0.1.0/evidence/orders/L05/README.md",
-   "reviewer": "l05-reviewer"
-  },
-  "L06": {
-   "at": "2026-12-30T10:54:47Z",
-   "author": "l06-builder",
-   "commit": "24f28042fcb1ac0a133b5f6eb8b3665ed67840f8",
-   "evidence": "docs/v0.1.0/evidence/orders/L06/README.md",
-   "reviewer": "l06-reviewer"
-  },
-  "L07": {
-   "at": "2026-12-30T09:06:22Z",
-   "author": "l07-builder",
-   "commit": "6f89b044cf20597da4b429d96530274a04371033",
-   "evidence": "docs/v0.1.0/evidence/orders/L07/README.md",
-   "reviewer": "l07-reviewer"
-  },
-  "L08": {
-   "at": "2026-12-30T13:09:13Z",
-   "author": "l08-builder",
-   "commit": "01b73af4d08c24ca608cc21090a5cee312e30c0b",
-   "evidence": "docs/v0.1.0/evidence/orders/L08/README.md",
-   "reviewer": "l08-reviewer"
-  },
-  "L09": {
-   "at": "2026-12-30T11:44:31Z",
-   "author": "l09-builder",
-   "commit": "115b7d6b5167255850054f6a1a7a45606ee33da4",
-   "evidence": "docs/v0.1.0/evidence/orders/L09/README.md",
-   "reviewer": "l09-reviewer"
-  },
-  "L10": {
-   "at": "2026-12-30T12:54:42Z",
-   "author": "l10-builder",
-   "commit": "d6a732feec3b6350dcb020aaf700aa536b2e006e",
-   "evidence": "docs/v0.1.0/evidence/orders/L10/README.md",
-   "reviewer": "l10-reviewer"
-  },
-  "L11": {
-   "at": "2026-12-30T11:41:56Z",
-   "author": "l11-builder",
-   "commit": "35341d326ae575dc8152c2d23abcff94ca47084b",
-   "evidence": "docs/v0.1.0/evidence/orders/L11/README.md",
-   "reviewer": "l11-reviewer"
-  },
-  "L13": {
-   "at": "2026-12-30T12:33:02Z",
-   "author": "l13-builder",
-   "commit": "4e25d22dfea2667fbbc910dd8b1945ac6773f8aa",
-   "evidence": "docs/v0.1.0/evidence/orders/L13/README.md",
-   "reviewer": "l13-reviewer"
-  },
-  "P01": {
-   "at": "2026-12-30T05:21:16Z",
-   "author": "pine",
-   "commit": "d65964ff145dfcee8b9cc24b965c3e9c686fdc95",
-   "evidence": "docs/v0.1.0/evidence/orders/P01/README.md",
-   "reviewer": "sorrel"
-  },
-  "P02": {
-   "at": "2026-12-30T11:29:56Z",
-   "author": "p02-builder",
-   "commit": "c1e77ac7a651f90a87e7c4176841f7c97b4bfc58",
-   "evidence": "docs/v0.1.0/evidence/orders/P02/README.md",
-   "reviewer": "p02-reviewer"
-  },
-  "P04": {
-   "at": "2026-12-30T13:23:45Z",
-   "author": "p04-builder",
-   "commit": "bb4571bf4be0959c679b98d840d0baf14eb8f17e",
-   "evidence": "docs/v0.1.0/evidence/orders/P04/README.md",
-   "reviewer": "p04-reviewer"
-  },
-  "Q01": {
-   "at": "2026-12-29T05:42:33Z",
-   "author": "sage",
-   "commit": "92be5f0d3ef8492d25f9101b559566ab1b7eef97",
-   "evidence": "docs/v0.1.0/evidence/orders/Q01/README.md",
-   "reviewer": "harbor"
-  },
-  "R01": {
-   "at": "2026-12-29T12:20:21Z",
-   "author": "cypress",
-   "commit": "6344eb49abbd58df450d79e010d0cfcf138fa5bd",
-   "evidence": "docs/v0.1.0/evidence/orders/R01/README.md",
-   "reviewer": "elmwood"
-  },
-  "R03": {
-   "at": "2026-12-29T07:27:00Z",
-   "author": "grove",
-   "commit": "962599ca691804ddae7123794155979b2486bfb2",
-   "evidence": "docs/v0.1.0/evidence/orders/R03/README.md",
-   "reviewer": "spruce"
-  },
-  "R04": {
-   "at": "2026-12-29T12:58:56Z",
-   "author": "cypress",
-   "commit": "c65cc0943b50317d72b009aceb873e70dee7e313",
-   "evidence": "docs/v0.1.0/evidence/orders/R04/README.md",
-   "reviewer": "larch"
-  },
-  "R05": {
-   "at": "2026-12-29T13:31:55Z",
-   "author": "alder",
-   "commit": "596724a6b48fee413a15c378e534686dee169eff",
-   "evidence": "docs/v0.1.0/evidence/orders/R05/README.md",
-   "reviewer": "cypress"
-  },
-  "R06": {
-   "at": "2026-12-29T13:54:36Z",
-   "author": "cypress",
-   "commit": "7c7ab1255c5b6db229103506080d9e61b3a3cf25",
-   "evidence": "docs/v0.1.0/evidence/orders/R06/README.md",
-   "reviewer": "larch"
-  },
-  "R07": {
-   "at": "2026-12-29T05:13:14Z",
-   "author": "amber",
-   "commit": "74bc06813a22d9621bff6064cdd80d203bbb1ddd",
-   "evidence": "docs/v0.1.0/evidence/orders/R07/README.md",
-   "reviewer": "coral"
-  },
-  "R08": {
-   "at": "2026-12-29T12:27:44Z",
-   "author": "alder",
-   "commit": "7c1b20dbc344bcf83938d05952d3c832dd69fb87",
-   "evidence": "docs/v0.1.0/evidence/orders/R08/README.md",
-   "reviewer": "cypress"
-  },
-  "R09": {
-   "at": "2026-12-29T14:00:12Z",
-   "author": "cypress",
-   "commit": "db2aa277eb8ea655d43eca54c7f5076c58da858b",
-   "evidence": "docs/v0.1.0/evidence/orders/R09/README.md",
-   "reviewer": "alder"
-  },
-  "R10": {
-   "at": "2026-12-29T15:36:07Z",
-   "author": "alder",
-   "commit": "e6aa28da1ab930967912f6e752060f8e2babdcb9",
-   "evidence": "docs/v0.1.0/evidence/orders/R10/README.md",
-   "reviewer": "cypress"
-  },
-  "R11": {
-   "at": "2026-12-29T12:38:31Z",
-   "author": "larch",
-   "commit": "a15b9a1429140372dea880eb7e45f60799b15f16",
-   "evidence": "docs/v0.1.0/evidence/orders/R11/README.md",
-   "reviewer": "cypress"
-  },
-  "R13": {
-   "at": "2026-12-29T13:18:46Z",
-   "author": "elmwood",
-   "commit": "0c2c873e20756085b4eca404fb8464be3f2fd500",
-   "evidence": "docs/v0.1.0/evidence/orders/R13/README.md",
-   "reviewer": "cypress"
-  },
-  "R14": {
-   "at": "2026-12-29T07:23:28Z",
-   "author": "nix",
-   "commit": "ba9528f5dbcfbe08b416817a1791eb6bab403fae",
-   "evidence": "docs/v0.1.0/evidence/orders/R14/README.md",
-   "reviewer": "lilac"
-  },
-  "R15": {
-   "at": "2026-12-29T15:33:08Z",
-   "author": "elmwood",
-   "commit": "265c114ee3a75c33ce9605f5e252b31100bf5ad0",
-   "evidence": "docs/v0.1.0/evidence/orders/R15/README.md",
-   "reviewer": "cypress"
-  },
-  "R16": {
-   "at": "2026-12-29T11:46:29Z",
-   "author": "fern",
-   "commit": "93de8585159319cd3ec531e8016bdc7ceed383ed",
-   "evidence": "docs/v0.1.0/evidence/orders/R16/README.md",
-   "reviewer": "tamarind"
-  },
-  "R17": {
-   "at": "2026-12-29T06:41:16Z",
-   "author": "jade",
-   "commit": "f9400fcb6681b41ddc2864521274280e43cb8ff8",
-   "evidence": "docs/v0.1.0/evidence/orders/R17/README.md",
-   "reviewer": "dune"
-  },
-  "S01": {
-   "at": "2026-12-30T06:41:22Z",
-   "author": "s01-shepherd",
-   "commit": "094b2a55c13a1bc5c8945b175d44fc649b066d40",
-   "evidence": "docs/v0.1.0/evidence/orders/S01/README.md",
-   "reviewer": "s01-reviewer"
-  },
-  "S02": {
-   "at": "2026-12-30T07:34:06Z",
-   "author": "s02-builder",
-   "commit": "58fafde0bd306dee22a05d53ad50ab9cf1ce0575",
-   "evidence": "docs/v0.1.0/evidence/orders/S02/README.md",
-   "reviewer": "s02-reviewer"
-  },
-  "S03": {
-   "at": "2026-12-30T13:16:25Z",
-   "author": "s03-builder",
-   "commit": "f2bd76e62da44937e9343fd0334c57ce01971d71",
-   "evidence": "docs/v0.1.0/evidence/orders/S03/README.md",
-   "reviewer": "s03-reviewer"
-  },
-  "S08": {
-   "at": "2026-12-30T20:01:28Z",
-   "author": "s08-builder",
-   "commit": "68a4dfa6b4cb419a6df24b2af0dc4a13c1157eed",
-   "evidence": "docs/v0.1.0/evidence/orders/S08/README.md",
-   "reviewer": "s08-reviewer"
-  },
-  "T01": {
-   "at": "2026-12-30T07:14:18Z",
-   "author": "t01-builder",
-   "commit": "269381296a44540aa5ebfa4e60fde3bd742a5610",
-   "evidence": "docs/v0.1.0/evidence/orders/T01/README.md",
-   "reviewer": "t01-reviewer"
-  },
-  "T03": {
-   "at": "2026-12-30T17:46:40Z",
-   "author": "t03-builder",
-   "commit": "ffa425a328c66e5f7bb132e94afc45d69839351c",
-   "evidence": "docs/v0.1.0/evidence/orders/T03/README.md",
-   "reviewer": "t03-reviewer"
-  },
-  "T04": {
-   "at": "2026-12-30T19:35:22Z",
-   "author": "t04-builder",
-   "commit": "be7dbae94acffb201e6f72fa91dcb223ebfe42fa",
-   "evidence": "docs/v0.1.0/evidence/orders/T04/README.md",
-   "reviewer": "t04-reviewer"
-  },
-  "T06": {
-   "at": "2026-12-30T09:19:09Z",
-   "author": "t06-builder",
-   "commit": "feee0976fa654c39e08f3872df3560c0b8f779fd",
-   "evidence": "docs/v0.1.0/evidence/orders/T06/README.md",
-   "reviewer": "t06-reviewer"
-  },
-  "T08": {
-   "at": "2026-12-30T07:18:46Z",
-   "author": "t08-builder",
-   "commit": "438dbda78758b7c2e8245f3cf7cb83f58355ca9d",
-   "evidence": "docs/v0.1.0/evidence/orders/T08/README.md",
-   "reviewer": "t08-reviewer"
-  },
-  "V01": {
-   "at": "2026-12-30T10:38:24Z",
-   "author": "v01-builder",
-   "commit": "d8553b16a435080c11073686a790eb4a39199ee4",
-   "evidence": "docs/v0.1.0/evidence/orders/V01/README.md",
-   "reviewer": "v01-reviewer"
-  },
-  "V05": {
-   "at": "2026-12-30T15:32:00Z",
-   "author": "v05-builder",
-   "commit": "26d6af0379e49ff57623893cc35700afba82ec0a",
-   "evidence": "docs/v0.1.0/evidence/orders/V05/README.md",
-   "reviewer": "v05-reviewer"
-  },
-  "W02": {
-   "at": "2026-12-30T18:59:30Z",
-   "author": "w02-builder",
-   "commit": "9ceecaac1f2a54a3ee32f1e47d976ef5d7dc73f2",
-   "evidence": "docs/v0.1.0/evidence/orders/W02/README.md",
-   "reviewer": "w02-reviewer"
-  },
-  "W04": {
-   "at": "2026-12-30T16:40:28Z",
-   "author": "w04-builder",
-   "commit": "da32ef600db553e974aa518f2743406b4fb84aee",
-   "evidence": "docs/v0.1.0/evidence/orders/W04/README.md",
-   "reviewer": "w04-reviewer"
-  },
-  "W05": {
-   "at": "2026-12-30T19:22:27Z",
-   "author": "w05-builder",
-   "commit": "87e9594b099cd3358d8f697357fa560e431eeab1",
-   "evidence": "docs/v0.1.0/evidence/orders/W05/README.md",
-   "reviewer": "w05-reviewer"
-  },
-  "W06": {
-   "at": "2026-12-30T20:30:44Z",
-   "author": "w06-builder",
-   "commit": "a6ec47749791b6797e878f47e35eeb0896674cf4",
-   "evidence": "docs/v0.1.0/evidence/orders/W06/README.md",
-   "reviewer": "w06-reviewer"
-  },
-  "W07": {
-   "at": "2026-12-30T22:08:58Z",
-   "author": "w07-builder",
-   "commit": "a843bad30d5dcb368205fbef06d84a993f09761a",
-   "evidence": "docs/v0.1.0/evidence/orders/W07/README.md",
-   "reviewer": "w07-reviewer"
-  },
-  "X01": {
-   "at": "2026-12-30T20:58:25Z",
-   "author": "x01-builder",
-   "commit": "f4b3997c018806bc14e448e82dd38ac7fafaf3bb",
-   "evidence": "docs/v0.1.0/evidence/orders/X01/README.md",
-   "reviewer": "x01-reviewer"
-  },
-  "Y04": {
-   "at": "2026-12-30T18:34:48Z",
-   "author": "y04-builder",
-   "commit": "7d09e3f46df53585d633a729102e49c27ea5f909",
-   "evidence": "docs/v0.1.0/evidence/orders/Y04/README.md",
-   "reviewer": "y04-reviewer"
+  "accepted": {
+    "B01": {
+      "at": "2026-12-30T06:45:16Z",
+      "author": "b01-builder",
+      "commit": "1a45942bb799905dc53ed162a242271f679154c5",
+      "evidence": "docs/v0.1.0/evidence/orders/B01/README.md",
+      "reviewer": "b01-reviewer"
+    },
+    "B02": {
+      "at": "2026-12-30T07:55:01Z",
+      "author": "b02-builder",
+      "commit": "214d6b7a3e07b6de44a98ffae87fefa61d453018",
+      "evidence": "docs/v0.1.0/evidence/orders/B02/README.md",
+      "reviewer": "b02-reviewer"
+    },
+    "B03": {
+      "at": "2026-12-30T20:06:16Z",
+      "author": "b03-builder",
+      "commit": "6194d74f724949665f67fe3d9f611d8c4ead8ce6",
+      "evidence": "docs/v0.1.0/evidence/orders/B03/README.md",
+      "reviewer": "b03-reviewer"
+    },
+    "B04": {
+      "at": "2026-12-30T08:48:15Z",
+      "author": "b04-builder",
+      "commit": "3f142c0ad4a583d44d44ce0e82b62df3e14185c3",
+      "evidence": "docs/v0.1.0/evidence/orders/B04/README.md",
+      "reviewer": "b04-reviewer"
+    },
+    "C02": {
+      "at": "2026-12-30T08:21:40Z",
+      "author": "c02-builder",
+      "commit": "3e798718320501b00275642e2dc64efec7b43c3b",
+      "evidence": "docs/v0.1.0/evidence/orders/C02/README.md",
+      "reviewer": "c02-reviewer"
+    },
+    "C03": {
+      "at": "2026-12-30T19:04:57Z",
+      "author": "c03-builder",
+      "commit": "298ecf592e9aa420120437535fa36504b038c572",
+      "evidence": "docs/v0.1.0/evidence/orders/C03/README.md",
+      "reviewer": "c03-reviewer"
+    },
+    "C04": {
+      "at": "2026-12-30T20:46:08Z",
+      "author": "c04-builder",
+      "commit": "b079b456d9c5758b1bfdca0c3fbb8b2a65b42de2",
+      "evidence": "docs/v0.1.0/evidence/orders/C04/README.md",
+      "reviewer": "c04-reviewer"
+    },
+    "D01": {
+      "at": "2026-12-29T17:33:45Z",
+      "author": "elmwood",
+      "commit": "da4e2773b6bac205cdc8b8e07aa64e386aaa518c",
+      "evidence": "docs/v0.1.0/evidence/orders/D01/README.md",
+      "reviewer": "r18_second_review"
+    },
+    "D02": {
+      "at": "2026-12-30T07:32:09Z",
+      "author": "d02-builder",
+      "commit": "3099f65cb3d7d4df71428dd96c9b3e0276c2929c",
+      "evidence": "docs/v0.1.0/evidence/orders/D02/README.md",
+      "reviewer": "d02-reviewer"
+    },
+    "D03": {
+      "at": "2026-12-30T11:52:42Z",
+      "author": "d03-builder",
+      "commit": "9b0c4cabf6e497fdeeea8b954d3ccf2fd7d70d67",
+      "evidence": "docs/v0.1.0/evidence/orders/D03/README.md",
+      "reviewer": "d03-reviewer"
+    },
+    "D04": {
+      "at": "2026-12-30T14:15:56Z",
+      "author": "d04-builder",
+      "commit": "385db02dc495425e88c19e4f8e6c1aed99d4b723",
+      "evidence": "docs/v0.1.0/evidence/orders/D04/README.md",
+      "reviewer": "d04-reviewer"
+    },
+    "D07": {
+      "at": "2026-12-30T14:33:57Z",
+      "author": "d07-builder",
+      "commit": "71b2939143a18eb6a0b35b9154e2bf08fce352b6",
+      "evidence": "docs/v0.1.0/evidence/orders/D07/README.md",
+      "reviewer": "d07-reviewer"
+    },
+    "D08": {
+      "at": "2026-12-30T17:02:10Z",
+      "author": "d08-builder",
+      "commit": "e1f97dc3c78e468830b6de5e7943a27f824d684a",
+      "evidence": "docs/v0.1.0/evidence/orders/D08/README.md",
+      "reviewer": "d08-reviewer"
+    },
+    "D10": {
+      "at": "2026-12-30T13:13:10Z",
+      "author": "d10-builder",
+      "commit": "28771c36db560dce51cdde0d7a012112d37d04ef",
+      "evidence": "docs/v0.1.0/evidence/orders/D10/README.md",
+      "reviewer": "d10-reviewer"
+    },
+    "E02": {
+      "at": "2026-12-29T07:10:12Z",
+      "author": "basil",
+      "commit": "f577617a318b0a1e26c9f166b97abac7d27335a1",
+      "evidence": "docs/v0.1.0/evidence/orders/E02/README.md",
+      "reviewer": "jasper"
+    },
+    "E03": {
+      "at": "2026-12-29T06:38:24Z",
+      "author": "umber",
+      "commit": "d7f954b209cabbcd33be0b6a4829ad6fabb8c19a",
+      "evidence": "docs/v0.1.0/evidence/orders/E03/README.md",
+      "reviewer": "violet"
+    },
+    "E04": {
+      "at": "2026-12-29T12:12:48Z",
+      "author": "thistle",
+      "commit": "78f8ea8800dfd1bc382521c004f93ee0858e5bc7",
+      "evidence": "docs/v0.1.0/evidence/orders/E04/README.md",
+      "reviewer": "cypress"
+    },
+    "E05": {
+      "at": "2026-12-29T06:50:34Z",
+      "author": "xena",
+      "commit": "27ea7d4a820a98974b7ac7b254b000c09d418688",
+      "evidence": "docs/v0.1.0/evidence/orders/E05/README.md",
+      "reviewer": "cobalt"
+    },
+    "E06": {
+      "at": "2026-12-29T06:02:31Z",
+      "author": "juniper",
+      "commit": "e4be9eb978dfaeea442b5866f49fc7cd406d0b00",
+      "evidence": "docs/v0.1.0/evidence/orders/E06/README.md",
+      "reviewer": "noble"
+    },
+    "E07": {
+      "at": "2026-12-29T05:45:14Z",
+      "author": "clover",
+      "commit": "b71417c030327348e55ed2d733eb75e1fa88218d",
+      "evidence": "docs/v0.1.0/evidence/orders/E07/README.md",
+      "reviewer": "kelp"
+    },
+    "E09": {
+      "at": "2026-12-29T06:11:53Z",
+      "author": "ivy",
+      "commit": "26d2ecfe0a42282de8dd4075f0560712d11e80f8",
+      "evidence": "docs/v0.1.0/evidence/orders/E09/README.md",
+      "reviewer": "quartz"
+    },
+    "F01": {
+      "at": "2026-12-29T05:41:11Z",
+      "author": "vale",
+      "commit": "89584adf758a371aaf37bb9b2ff19058b300e75d",
+      "evidence": "docs/v0.1.0/evidence/orders/F01/README.md",
+      "reviewer": "ivory"
+    },
+    "F02": {
+      "at": "2026-12-30T15:31:02Z",
+      "author": "f02-builder",
+      "commit": "4d54b0b7f23820be3ba434b6334f168aa3db08bb",
+      "evidence": "docs/v0.1.0/evidence/orders/F02/README.md",
+      "reviewer": "f02-reviewer"
+    },
+    "G02": {
+      "at": "2026-12-30T12:42:12Z",
+      "author": "g02-builder",
+      "commit": "d2ec94b2e32a830accfeba640428e6b1b4875ccc",
+      "evidence": "docs/v0.1.0/evidence/orders/G02/README.md",
+      "reviewer": "g02-reviewer"
+    },
+    "G03": {
+      "at": "2026-12-30T13:40:50Z",
+      "author": "g03-builder",
+      "commit": "ce57a0e4bf6909fc14266619e995146860fbb595",
+      "evidence": "docs/v0.1.0/evidence/orders/G03/README.md",
+      "reviewer": "g03-reviewer"
+    },
+    "G05": {
+      "at": "2026-12-30T12:31:10Z",
+      "author": "g05-builder",
+      "commit": "24c3bf17bf3079443d69695d21df2593d8203c45",
+      "evidence": "docs/v0.1.0/evidence/orders/G05/README.md",
+      "reviewer": "g05-reviewer"
+    },
+    "H01": {
+      "at": "2026-12-29T06:23:10Z",
+      "author": "kestrel",
+      "commit": "15636fba20e96ed175d43c943ec05b9219cf0b48",
+      "evidence": "docs/v0.1.0/evidence/orders/H01/README.md",
+      "reviewer": "linden"
+    },
+    "H02": {
+      "at": "2026-12-29T06:35:01Z",
+      "author": "reed",
+      "commit": "0134df9aa759585f97f4688f20835ab0d58c2220",
+      "evidence": "docs/v0.1.0/evidence/orders/H02/README.md",
+      "reviewer": "mint"
+    },
+    "H03": {
+      "at": "2026-12-29T16:44:12Z",
+      "author": "larch",
+      "commit": "c009ebe90f6ead26815e8a76cae200d5e6cbf6f1",
+      "evidence": "docs/v0.1.0/evidence/orders/H03/README.md",
+      "reviewer": "r19_prep"
+    },
+    "H04": {
+      "at": "2026-12-29T15:20:26Z",
+      "author": "elmwood",
+      "commit": "43d4f273e0db6b5e456d69188e77f089e72217da",
+      "evidence": "docs/v0.1.0/evidence/orders/H04/README.md",
+      "reviewer": "cypress"
+    },
+    "H05": {
+      "at": "2026-12-29T13:24:10Z",
+      "author": "larch",
+      "commit": "d077135ac859cba623696bdef78fdea3ab018a65",
+      "evidence": "docs/v0.1.0/evidence/orders/H05/README.md",
+      "reviewer": "alder"
+    },
+    "H06": {
+      "at": "2026-12-29T07:07:23Z",
+      "author": "holly",
+      "commit": "4569ea82847fa4ec438d819339a6f612efbb92e3",
+      "evidence": "docs/v0.1.0/evidence/orders/H06/README.md",
+      "reviewer": "kudzu"
+    },
+    "H07": {
+      "at": "2026-12-29T12:56:29Z",
+      "author": "alder",
+      "commit": "791ef595066f204ec65f9897b916419eb77b55d9",
+      "evidence": "docs/v0.1.0/evidence/orders/H07/README.md",
+      "reviewer": "cypress"
+    },
+    "H08": {
+      "at": "2026-12-30T04:42:06Z",
+      "author": "ash",
+      "commit": "64c40785ad4315b02fbd3851d5a5f425857e8fd5",
+      "evidence": "docs/v0.1.0/evidence/orders/H08/README.md",
+      "reviewer": "kestrel"
+    },
+    "H09": {
+      "at": "2026-12-30T04:57:32Z",
+      "author": "oak",
+      "commit": "9efd133c000e9a3fdc29256d9617eb442d292dd8",
+      "evidence": "docs/v0.1.0/evidence/orders/H09/README.md",
+      "reviewer": "sparrow"
+    },
+    "H10": {
+      "at": "2026-12-30T05:02:35Z",
+      "author": "willow",
+      "commit": "d0ce97ef9bfe68acb91a0d9e3e14364141cba567",
+      "evidence": "docs/v0.1.0/evidence/orders/H10/README.md",
+      "reviewer": "linden"
+    },
+    "H11": {
+      "at": "2026-12-30T05:06:27Z",
+      "author": "spruce",
+      "commit": "be9ebc48cd4b4e4b673cf7887d492b7b1ca38624",
+      "evidence": "docs/v0.1.0/evidence/orders/H11/README.md",
+      "reviewer": "moss"
+    },
+    "H12": {
+      "at": "2026-12-30T05:11:09Z",
+      "author": "maple",
+      "commit": "671b64bfe098e1423f464485ce517edeabee29d4",
+      "evidence": "docs/v0.1.0/evidence/orders/H12/README.md",
+      "reviewer": "rowan"
+    },
+    "H13": {
+      "at": "2026-12-30T05:14:25Z",
+      "author": "birch",
+      "commit": "ec84f1bf81913c4ceb75c8148d17ac08bb51443b",
+      "evidence": "docs/v0.1.0/evidence/orders/H13/README.md",
+      "reviewer": "hazel"
+    },
+    "H14": {
+      "at": "2026-12-30T05:42:39Z",
+      "author": "larch",
+      "commit": "67ed354e37738a9079a5cce5373cb782e722d88f",
+      "evidence": "docs/v0.1.0/evidence/orders/H14/README.md",
+      "reviewer": "cedar"
+    },
+    "H15": {
+      "at": "2026-12-30T05:18:13Z",
+      "author": "alder",
+      "commit": "9a39fd139878dfa71972adc3e5f1e94e9052df7b",
+      "evidence": "docs/v0.1.0/evidence/orders/H15/README.md",
+      "reviewer": "juniper"
+    },
+    "L01": {
+      "at": "2026-12-30T06:38:16Z",
+      "author": "l01-builder",
+      "commit": "b25e7cb8a411c557d9757f2720427bad7cbecec1",
+      "evidence": "docs/v0.1.0/evidence/orders/L01/README.md",
+      "reviewer": "l01-reviewer"
+    },
+    "L02": {
+      "at": "2026-12-30T07:37:42Z",
+      "author": "l02-builder",
+      "commit": "0503089c3df6bc7b0696aee6993239d700606e80",
+      "evidence": "docs/v0.1.0/evidence/orders/L02/README.md",
+      "reviewer": "l02-reviewer"
+    },
+    "L03": {
+      "at": "2026-12-30T10:32:20Z",
+      "author": "l03-builder",
+      "commit": "0d17ea9b72341b8f9709cdfdec82b11bd780bd9b",
+      "evidence": "docs/v0.1.0/evidence/orders/L03/README.md",
+      "reviewer": "l03-reviewer"
+    },
+    "L04": {
+      "at": "2026-12-30T08:20:05Z",
+      "author": "l04-builder",
+      "commit": "ee3fffafcf7b79e35bea9ddd997e3460d4535c27",
+      "evidence": "docs/v0.1.0/evidence/orders/L04/README.md",
+      "reviewer": "l04-reviewer"
+    },
+    "L05": {
+      "at": "2026-12-30T09:24:24Z",
+      "author": "l05-builder",
+      "commit": "27485e45b2c7b8d8a1c83612ab609828fb0b2f4c",
+      "evidence": "docs/v0.1.0/evidence/orders/L05/README.md",
+      "reviewer": "l05-reviewer"
+    },
+    "L06": {
+      "at": "2026-12-30T10:54:47Z",
+      "author": "l06-builder",
+      "commit": "24f28042fcb1ac0a133b5f6eb8b3665ed67840f8",
+      "evidence": "docs/v0.1.0/evidence/orders/L06/README.md",
+      "reviewer": "l06-reviewer"
+    },
+    "L07": {
+      "at": "2026-12-30T09:06:22Z",
+      "author": "l07-builder",
+      "commit": "6f89b044cf20597da4b429d96530274a04371033",
+      "evidence": "docs/v0.1.0/evidence/orders/L07/README.md",
+      "reviewer": "l07-reviewer"
+    },
+    "L08": {
+      "at": "2026-12-30T13:09:13Z",
+      "author": "l08-builder",
+      "commit": "01b73af4d08c24ca608cc21090a5cee312e30c0b",
+      "evidence": "docs/v0.1.0/evidence/orders/L08/README.md",
+      "reviewer": "l08-reviewer"
+    },
+    "L09": {
+      "at": "2026-12-30T11:44:31Z",
+      "author": "l09-builder",
+      "commit": "115b7d6b5167255850054f6a1a7a45606ee33da4",
+      "evidence": "docs/v0.1.0/evidence/orders/L09/README.md",
+      "reviewer": "l09-reviewer"
+    },
+    "L10": {
+      "at": "2026-12-30T12:54:42Z",
+      "author": "l10-builder",
+      "commit": "d6a732feec3b6350dcb020aaf700aa536b2e006e",
+      "evidence": "docs/v0.1.0/evidence/orders/L10/README.md",
+      "reviewer": "l10-reviewer"
+    },
+    "L11": {
+      "at": "2026-12-30T11:41:56Z",
+      "author": "l11-builder",
+      "commit": "35341d326ae575dc8152c2d23abcff94ca47084b",
+      "evidence": "docs/v0.1.0/evidence/orders/L11/README.md",
+      "reviewer": "l11-reviewer"
+    },
+    "L13": {
+      "at": "2026-12-30T12:33:02Z",
+      "author": "l13-builder",
+      "commit": "4e25d22dfea2667fbbc910dd8b1945ac6773f8aa",
+      "evidence": "docs/v0.1.0/evidence/orders/L13/README.md",
+      "reviewer": "l13-reviewer"
+    },
+    "P01": {
+      "at": "2026-12-30T05:21:16Z",
+      "author": "pine",
+      "commit": "d65964ff145dfcee8b9cc24b965c3e9c686fdc95",
+      "evidence": "docs/v0.1.0/evidence/orders/P01/README.md",
+      "reviewer": "sorrel"
+    },
+    "P02": {
+      "at": "2026-12-30T11:29:56Z",
+      "author": "p02-builder",
+      "commit": "c1e77ac7a651f90a87e7c4176841f7c97b4bfc58",
+      "evidence": "docs/v0.1.0/evidence/orders/P02/README.md",
+      "reviewer": "p02-reviewer"
+    },
+    "P04": {
+      "at": "2026-12-30T13:23:45Z",
+      "author": "p04-builder",
+      "commit": "bb4571bf4be0959c679b98d840d0baf14eb8f17e",
+      "evidence": "docs/v0.1.0/evidence/orders/P04/README.md",
+      "reviewer": "p04-reviewer"
+    },
+    "Q01": {
+      "at": "2026-12-29T05:42:33Z",
+      "author": "sage",
+      "commit": "92be5f0d3ef8492d25f9101b559566ab1b7eef97",
+      "evidence": "docs/v0.1.0/evidence/orders/Q01/README.md",
+      "reviewer": "harbor"
+    },
+    "R01": {
+      "at": "2026-12-29T12:20:21Z",
+      "author": "cypress",
+      "commit": "6344eb49abbd58df450d79e010d0cfcf138fa5bd",
+      "evidence": "docs/v0.1.0/evidence/orders/R01/README.md",
+      "reviewer": "elmwood"
+    },
+    "R03": {
+      "at": "2026-12-29T07:27:00Z",
+      "author": "grove",
+      "commit": "962599ca691804ddae7123794155979b2486bfb2",
+      "evidence": "docs/v0.1.0/evidence/orders/R03/README.md",
+      "reviewer": "spruce"
+    },
+    "R04": {
+      "at": "2026-12-29T12:58:56Z",
+      "author": "cypress",
+      "commit": "c65cc0943b50317d72b009aceb873e70dee7e313",
+      "evidence": "docs/v0.1.0/evidence/orders/R04/README.md",
+      "reviewer": "larch"
+    },
+    "R05": {
+      "at": "2026-12-29T13:31:55Z",
+      "author": "alder",
+      "commit": "596724a6b48fee413a15c378e534686dee169eff",
+      "evidence": "docs/v0.1.0/evidence/orders/R05/README.md",
+      "reviewer": "cypress"
+    },
+    "R06": {
+      "at": "2026-12-29T13:54:36Z",
+      "author": "cypress",
+      "commit": "7c7ab1255c5b6db229103506080d9e61b3a3cf25",
+      "evidence": "docs/v0.1.0/evidence/orders/R06/README.md",
+      "reviewer": "larch"
+    },
+    "R07": {
+      "at": "2026-12-29T05:13:14Z",
+      "author": "amber",
+      "commit": "74bc06813a22d9621bff6064cdd80d203bbb1ddd",
+      "evidence": "docs/v0.1.0/evidence/orders/R07/README.md",
+      "reviewer": "coral"
+    },
+    "R08": {
+      "at": "2026-12-29T12:27:44Z",
+      "author": "alder",
+      "commit": "7c1b20dbc344bcf83938d05952d3c832dd69fb87",
+      "evidence": "docs/v0.1.0/evidence/orders/R08/README.md",
+      "reviewer": "cypress"
+    },
+    "R09": {
+      "at": "2026-12-29T14:00:12Z",
+      "author": "cypress",
+      "commit": "db2aa277eb8ea655d43eca54c7f5076c58da858b",
+      "evidence": "docs/v0.1.0/evidence/orders/R09/README.md",
+      "reviewer": "alder"
+    },
+    "R10": {
+      "at": "2026-12-29T15:36:07Z",
+      "author": "alder",
+      "commit": "e6aa28da1ab930967912f6e752060f8e2babdcb9",
+      "evidence": "docs/v0.1.0/evidence/orders/R10/README.md",
+      "reviewer": "cypress"
+    },
+    "R11": {
+      "at": "2026-12-29T12:38:31Z",
+      "author": "larch",
+      "commit": "a15b9a1429140372dea880eb7e45f60799b15f16",
+      "evidence": "docs/v0.1.0/evidence/orders/R11/README.md",
+      "reviewer": "cypress"
+    },
+    "R13": {
+      "at": "2026-12-29T13:18:46Z",
+      "author": "elmwood",
+      "commit": "0c2c873e20756085b4eca404fb8464be3f2fd500",
+      "evidence": "docs/v0.1.0/evidence/orders/R13/README.md",
+      "reviewer": "cypress"
+    },
+    "R14": {
+      "at": "2026-12-29T07:23:28Z",
+      "author": "nix",
+      "commit": "ba9528f5dbcfbe08b416817a1791eb6bab403fae",
+      "evidence": "docs/v0.1.0/evidence/orders/R14/README.md",
+      "reviewer": "lilac"
+    },
+    "R15": {
+      "at": "2026-12-29T15:33:08Z",
+      "author": "elmwood",
+      "commit": "265c114ee3a75c33ce9605f5e252b31100bf5ad0",
+      "evidence": "docs/v0.1.0/evidence/orders/R15/README.md",
+      "reviewer": "cypress"
+    },
+    "R16": {
+      "at": "2026-12-29T11:46:29Z",
+      "author": "fern",
+      "commit": "93de8585159319cd3ec531e8016bdc7ceed383ed",
+      "evidence": "docs/v0.1.0/evidence/orders/R16/README.md",
+      "reviewer": "tamarind"
+    },
+    "R17": {
+      "at": "2026-12-29T06:41:16Z",
+      "author": "jade",
+      "commit": "f9400fcb6681b41ddc2864521274280e43cb8ff8",
+      "evidence": "docs/v0.1.0/evidence/orders/R17/README.md",
+      "reviewer": "dune"
+    },
+    "S01": {
+      "at": "2026-12-30T06:41:22Z",
+      "author": "s01-shepherd",
+      "commit": "094b2a55c13a1bc5c8945b175d44fc649b066d40",
+      "evidence": "docs/v0.1.0/evidence/orders/S01/README.md",
+      "reviewer": "s01-reviewer"
+    },
+    "S02": {
+      "at": "2026-12-30T07:34:06Z",
+      "author": "s02-builder",
+      "commit": "58fafde0bd306dee22a05d53ad50ab9cf1ce0575",
+      "evidence": "docs/v0.1.0/evidence/orders/S02/README.md",
+      "reviewer": "s02-reviewer"
+    },
+    "S03": {
+      "at": "2026-12-30T13:16:25Z",
+      "author": "s03-builder",
+      "commit": "f2bd76e62da44937e9343fd0334c57ce01971d71",
+      "evidence": "docs/v0.1.0/evidence/orders/S03/README.md",
+      "reviewer": "s03-reviewer"
+    },
+    "S08": {
+      "at": "2026-12-30T20:01:28Z",
+      "author": "s08-builder",
+      "commit": "68a4dfa6b4cb419a6df24b2af0dc4a13c1157eed",
+      "evidence": "docs/v0.1.0/evidence/orders/S08/README.md",
+      "reviewer": "s08-reviewer"
+    },
+    "T01": {
+      "at": "2026-12-30T07:14:18Z",
+      "author": "t01-builder",
+      "commit": "269381296a44540aa5ebfa4e60fde3bd742a5610",
+      "evidence": "docs/v0.1.0/evidence/orders/T01/README.md",
+      "reviewer": "t01-reviewer"
+    },
+    "T03": {
+      "at": "2026-12-30T17:46:40Z",
+      "author": "t03-builder",
+      "commit": "ffa425a328c66e5f7bb132e94afc45d69839351c",
+      "evidence": "docs/v0.1.0/evidence/orders/T03/README.md",
+      "reviewer": "t03-reviewer"
+    },
+    "T04": {
+      "at": "2026-12-30T19:35:22Z",
+      "author": "t04-builder",
+      "commit": "be7dbae94acffb201e6f72fa91dcb223ebfe42fa",
+      "evidence": "docs/v0.1.0/evidence/orders/T04/README.md",
+      "reviewer": "t04-reviewer"
+    },
+    "T06": {
+      "at": "2026-12-30T09:19:09Z",
+      "author": "t06-builder",
+      "commit": "feee0976fa654c39e08f3872df3560c0b8f779fd",
+      "evidence": "docs/v0.1.0/evidence/orders/T06/README.md",
+      "reviewer": "t06-reviewer"
+    },
+    "T08": {
+      "at": "2026-12-30T07:18:46Z",
+      "author": "t08-builder",
+      "commit": "438dbda78758b7c2e8245f3cf7cb83f58355ca9d",
+      "evidence": "docs/v0.1.0/evidence/orders/T08/README.md",
+      "reviewer": "t08-reviewer"
+    },
+    "V01": {
+      "at": "2026-12-30T10:38:24Z",
+      "author": "v01-builder",
+      "commit": "d8553b16a435080c11073686a790eb4a39199ee4",
+      "evidence": "docs/v0.1.0/evidence/orders/V01/README.md",
+      "reviewer": "v01-reviewer"
+    },
+    "V05": {
+      "at": "2026-12-30T15:32:00Z",
+      "author": "v05-builder",
+      "commit": "26d6af0379e49ff57623893cc35700afba82ec0a",
+      "evidence": "docs/v0.1.0/evidence/orders/V05/README.md",
+      "reviewer": "v05-reviewer"
+    },
+    "W02": {
+      "at": "2026-12-30T18:59:30Z",
+      "author": "w02-builder",
+      "commit": "9ceecaac1f2a54a3ee32f1e47d976ef5d7dc73f2",
+      "evidence": "docs/v0.1.0/evidence/orders/W02/README.md",
+      "reviewer": "w02-reviewer"
+    },
+    "W04": {
+      "at": "2026-12-30T16:40:28Z",
+      "author": "w04-builder",
+      "commit": "da32ef600db553e974aa518f2743406b4fb84aee",
+      "evidence": "docs/v0.1.0/evidence/orders/W04/README.md",
+      "reviewer": "w04-reviewer"
+    },
+    "W05": {
+      "at": "2026-12-30T19:22:27Z",
+      "author": "w05-builder",
+      "commit": "87e9594b099cd3358d8f697357fa560e431eeab1",
+      "evidence": "docs/v0.1.0/evidence/orders/W05/README.md",
+      "reviewer": "w05-reviewer"
+    },
+    "W06": {
+      "at": "2026-12-30T20:30:44Z",
+      "author": "w06-builder",
+      "commit": "a6ec47749791b6797e878f47e35eeb0896674cf4",
+      "evidence": "docs/v0.1.0/evidence/orders/W06/README.md",
+      "reviewer": "w06-reviewer"
+    },
+    "W07": {
+      "at": "2026-12-30T22:08:58Z",
+      "author": "w07-builder",
+      "commit": "a843bad30d5dcb368205fbef06d84a993f09761a",
+      "evidence": "docs/v0.1.0/evidence/orders/W07/README.md",
+      "reviewer": "w07-reviewer"
+    },
+    "X01": {
+      "at": "2026-12-30T20:58:25Z",
+      "author": "x01-builder",
+      "commit": "f4b3997c018806bc14e448e82dd38ac7fafaf3bb",
+      "evidence": "docs/v0.1.0/evidence/orders/X01/README.md",
+      "reviewer": "x01-reviewer"
+    },
+    "Y04": {
+      "at": "2026-12-30T18:34:48Z",
+      "author": "y04-builder",
+      "commit": "7d09e3f46df53585d633a729102e49c27ea5f909",
+      "evidence": "docs/v0.1.0/evidence/orders/Y04/README.md",
+      "reviewer": "y04-reviewer"
+    }
+  },
+  "active": {},
+  "held": {},
+  "provisional": {
+    "B05": {
+      "at": "2026-12-30T21:19:32Z",
+      "author": "b05-builder",
+      "commit": "3d95e7e8dfe5f7b96f0f4694e4e22a91d7f9e92b",
+      "evidence": "docs/v0.1.0/evidence/orders/B05/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: cross-OS builds/measurements deferred (#840: macOS ARM64/x86-64, Windows x86-64, Linux ARM64; Linux x86-64 verified); compiler-level raised-bar items out of B05 size-tools scope (cross-function ICF merging, cold-path splitting, shared drop/layout helper emission, on-demand feature loading); PR cause-diff workflow wiring in .github/workflows/ not yet added; showcase HTML apps (Orbit, Undertow, Atlas, Apex-Vela, Studio, Relay, Editor) not rebuilt via tools/build_showcase.mjs (04_landing_flight.slime excluded per B01); ci_perf.json captured on intermediate pre-PR #163 B05 binary (44,131,992 B, +8.4% vs 40,722,312 B baseline, noisy shop.release_build_ms +15.1%; PR #163 be0e3c67 subsequently reduced compiler size; sweep.json=44,132,136 B, R1 trials.json=44,133,160 B, R2=44,162,696 B); pre-existing release_size.mjs (.slime-native) and cli_command_goldens expand failures untouched; stripped ELF .text unassigned without --no-strip/--debug; unconditional -lm on Linux; no swept app ships a first-run download manifest; sweep.json omits shipped_total_bytes on slime_asteroids (raw=29,432 B + 16,932 B sidecars = 46,364 B).",
+      "reviewer": "b05-reviewer",
+      "second": "b05-second-reviewer"
+    },
+    "C01": {
+      "at": "2026-12-30T13:42:24Z",
+      "author": "c01-builder",
+      "commit": "3e1939cf4b8422309f9dc7159cebfd6213c44b56",
+      "evidence": "docs/v0.1.0/evidence/orders/C01/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: Whole-runtime non-test C/C++/ObjC/header lines are 42,009 (ratcheted <= 42,009; 37,514 .c-only vs 28,227 cdc18ee3 baseline incl. tls_interop_server.c; win32-compat 1,124 & vendored include/clap 6,814 excluded), exceeding the < 8,000 whole-runtime brief target because shipped OS/subsystem drivers (slime-rt-tasks 8,384, slime-rt-io 7,614, slime-rt-desktop 5,441, slime-rt-store 5,152, slime-rt-tls 1,967, slime-rt-abi 1,371) alone total 29,929 lines. Core runtime/slime-rt-c/ is 4,126 hand-written (4,785 incl. generated wrappers) < 8,000 and ratcheted. Also note for owner closure: 193 of 575 host_capability inventory rows are contract-only (0 core/primitive/obligation/rust_unsafe rows), and slime_safe_core.slime / slime_trusted_wrappers.h remain standalone (not yet wired into LLVM codegen).",
+      "reviewer": "c01-reviewer",
+      "second": "c01-second-reviewer"
+    },
+    "C05": {
+      "at": "2026-12-30T17:04:26Z",
+      "author": "c05-builder",
+      "commit": "01c9feb5d90226d73256f49cb7a672f5ee591d8c",
+      "evidence": "docs/v0.1.0/evidence/orders/C05/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: std/map.slime:27 erase_index full 4-loop body not proved directly (map.erase_index_invariants and map.insert_lookup_frame prove inline extracted models model:std/map.slime); slime-verify is standalone and not yet wired into slime-cli/slime-check; Shop::commit_checkout (linear take) and unbounded Vec.sum() (split_cents returns honest unsupported) not proved; PostconditionViolated emits assert false rather than runnable ghost assertions and symbolic ring overflow (control_fail.ring_head_plus_count_overflow, len=13835058055282163712) has replay_confirmed=false; Round 3 macOS ARM64 end-to-end Z3 rerun (held per #840), z3 in Linux slime-v010-base, Windows x86-64/Linux ARM64/macOS x86-64, quiet-host <=2.0% paired timing, and full A01/A03 campaigns remain open",
+      "reviewer": "c05-reviewer",
+      "second": "c05-second-reviewer"
+    },
+    "C06": {
+      "at": "2026-12-30T16:41:16Z",
+      "author": "c06-builder",
+      "commit": "f60105e5c587750c1a4f01fe1b6b6f30cec0d3df",
+      "evidence": "docs/v0.1.0/evidence/orders/C06/README.md",
+      "open": "people: a person to receive private security reports, and the address to publish",
+      "reviewer": "c06-reviewer"
+    },
+    "D05": {
+      "at": "2026-12-30T14:17:51Z",
+      "author": "d05-builder",
+      "commit": "3782d51a252614b444c7e8deb9d1a4a8e3266633",
+      "evidence": "docs/v0.1.0/evidence/orders/D05/README.md",
+      "open": "money: an outside cryptography audit. Agents can only get it ready to start",
+      "reviewer": "d05-reviewer"
+    },
+    "D06": {
+      "at": "2026-12-31T00:16:34Z",
+      "author": "d06-builder",
+      "commit": "8a1a7627617b088f92d16481465bca5bd284e21f",
+      "evidence": "docs/v0.1.0/evidence/orders/D06/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: End-to-end native linking and hardware execution on Windows, bare-metal (riscv32/armv7/thumb/xtensa), and WASI runtimes not run (multi-target proof covers parsing, checking, MIR lowering, CLI check/build, and Wasm --release byte/ledger verification on macOS ARM64 R1 and Linux x86-64 R2); active inline when expressions and active mod/trait/type/test entries report linked_bytes: null rather than per-branch byte splits (0 when inactive); exact solver caps at MAX_SOLVER_FEATURES=12 (fails closed above 12 distinct features) and does not propagate transitive manifest enables edges into disjointness/implication (conservative E0219); full workspace cargo test not run and PR #179 CI (Classify PR changed paths, Linux performance comparison) still in progress (0 failing); merging onto origin/v0.1.0/integration (0952e010, post-V04) has a trivial 1-line conflict in crates/slime-cli/src/commands/build/mod.rs:1965-1971 (pgo_generate/pgo_use vs features: &a.features) to resolve at merge time; slime_e2b.py wrapper in R2 review run (#1628) exited 1 with empty stderr after printing ALL_D06_R2_REV_OK with 11/11 blind, 78/78 suites, and clippy 0w; docs/v0.1.0/evidence/orders/D06/README.md retains R1 diff stats (line 13: 79 modified + 10 new vs actual 92 files +6124/-144), R1 0.31s timing (line 111 vs 0.57s line 72), and R1 macOS Slot #30 phrasing (lines 106, 113-118); check_module_targets validates module @!when with Span::DUMMY (root FileId(0) rules rather than a dependency manifest); size/conditions.rs item_when reads only the first @when attribute if multiple are stacked; conditional syntax remains documented as proposed syntax.",
+      "reviewer": "d06-reviewer",
+      "second": "d06-second-reviewer"
+    },
+    "D09": {
+      "at": "2026-12-30T17:15:23Z",
+      "author": "d09-builder",
+      "commit": "7fab8ce676bff3dd349c6acd6c12cfde3cce6a70",
+      "evidence": "docs/v0.1.0/evidence/orders/D09/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: unimplemented compressed bitstream synthesis (explicit UnsupportedCodec/UnsupportedFeature, zero fake output): AV1 pixel synthesis (AVIF), lossy VP8 and animated ANMF (WebP), progressive JPEG (SOF2), MP3 Layer III Huffman/IMDCT/polyphase synthesis, Opus SILK/CELT waveform synthesis, video frame decompression (H.264/HEVC/VP8/VP9/AV1), and OpenType GSUB/GPOS lookup execution and glyph rasterization; SVG arcs (A/a) and skewX/skewY return UnsupportedFeature while rect rx/ry (stale doc comment at svg.slime:4), style, and text are not implemented; media.gpu provides 8 standalone @cpu_gpu kernels not yet wired into decode_* paths; minor opus.slime:250-251 pending_pkt does not filter interleaved Ogg logical stream serial numbers; fuzz volume (1M random macOS ARM64, 1M random Linux x86-64, 2M seeded Linux x86-64, 1100 mutations) is short of 1B per format; 512x512 decode speed (PNG 6.03x, JPEG 20.13x vs PIL) is short of 1.2x leading C decoder; full official PNGSuite/Opus/FLAC conformance suites, Windows x86-64, and Round 2 macOS ARM64 rerun (held per #840) remain open",
+      "reviewer": "d09-reviewer",
+      "second": "d09-second-reviewer"
+    },
+    "E01": {
+      "at": "2026-12-29T06:37:12Z",
+      "author": "willow",
+      "commit": "167fbaa46b9f2ebfd7aaff7615808b5781305ddc",
+      "evidence": "docs/v0.1.0/evidence/orders/E01/README.md",
+      "open": "hardware: six kinds of graphics chip (NVIDIA, AMD, Intel, Apple, Qualcomm and ARM); only Apple M1 Pro physically measured; NVIDIA, AMD, Intel, Qualcomm and ARM physical runs remain open",
+      "reviewer": "orchid"
+    },
+    "E08": {
+      "at": "2026-12-29T06:33:16Z",
+      "author": "yarrow",
+      "commit": "15e3eb72c1a986644d2067eeb96351baf6d98a62",
+      "evidence": "docs/v0.1.0/evidence/orders/E08/README.md",
+      "open": "one machine with a real GPU for the second E08 host (two-machine run; only one Apple M1 Pro integrated-Metal host was measured; second host and discrete/non-Apple GPU class remain unrun)",
+      "reviewer": "wren"
+    },
+    "G01": {
+      "at": "2026-12-30T11:55:09Z",
+      "author": "g01-builder",
+      "commit": "bd81434139cba0a2a6d3bd159d1700ef19d5760f",
+      "evidence": "docs/v0.1.0/evidence/orders/G01/README.md",
+      "open": "hardware: non-Apple/multi-vendor physical GPUs (NVIDIA, AMD, Intel on Vulkan/D3D12/WebGPU)",
+      "reviewer": "g01-reviewer"
+    },
+    "G04": {
+      "at": "2026-12-30T12:27:40Z",
+      "author": "g04-builder",
+      "commit": "9f261b4d6aadb4eaab2bdeeb6ee8c1064a4d0e7e",
+      "evidence": "docs/v0.1.0/evidence/orders/G04/README.md",
+      "open": "hardware: an iPhone or a Mac for Safari",
+      "reviewer": "g04-reviewer"
+    },
+    "G06": {
+      "at": "2026-12-30T14:06:59Z",
+      "author": "g06-builder",
+      "commit": "ecfcb32ea2305ab10cbc39ad30544849b02d336e",
+      "evidence": "docs/v0.1.0/evidence/orders/G06/README.md",
+      "open": "hardware: one integrated and one discrete graphics chip on each of Metal, Vulkan and D3D12",
+      "reviewer": "g06-reviewer"
+    },
+    "G11": {
+      "at": "2026-12-30T15:13:22Z",
+      "author": "g11-builder",
+      "commit": "4d2f916513926c98cecec934071f3fae9361b367",
+      "evidence": "docs/v0.1.0/evidence/orders/G11/README.md",
+      "open": "hardware: an audio interface for the million block run",
+      "reviewer": "g11-reviewer"
+    },
+    "M01": {
+      "at": "2026-12-30T15:17:56Z",
+      "author": "m01-builder",
+      "commit": "6fea81c63b8c044828762a5e57dcf8ab76deed3c",
+      "evidence": "docs/v0.1.0/evidence/orders/M01/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: 20/30 kernels exceed 1.3x cost in best available exact mode on Apple M5 Max Metal 4 (10/30 meet < 1.3x: k01-k07, k09, k11, k14; portable-only 6/30). Hardware/math-bound misses: k19-k30 pure-u32 emulated-f64 transcendentals (30.376x-156.764x) plus guarded basic ops k08 (1.382x) and k10 (1.999x) where Metal 4 lacks f64 and native ops fail exactness (metal::fma normal-scope FTZ bug). Follow-up optimization headroom remains on k12_dot3_sqrt (6.304x, native_guarded omitted), k13_normalize3 (33.940x, uses f64 sqrt/div), and k15-k18 (1.362x-2.850x guarded, repeated un-CSEd exprs). Exactness: 0/3,008 diffs on all 14/14 transcendentals vs 140-digit Decimal and 7/7 basic + 3/3 guarded vs exact Fraction; 21/21 fnv1a64 match Chrome 159/WebKit 27.2/Lavapipe. For owner decision.. Also open: hardware: real NVIDIA, AMD, Intel, Apple, Qualcomm and ARM graphics chips",
+      "reviewer": "m01-reviewer",
+      "second": "m01-second-reviewer"
+    },
+    "M02": {
+      "at": "2026-12-31T00:02:35Z",
+      "author": "m02-builder",
+      "commit": "f6591a3c700abdee43e877df3e24d12b889654ad",
+      "evidence": "docs/v0.1.0/evidence/orders/M02/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: Proposed surface syntax let (loss, slope) = grad(simulate)(launch_angle) is unwired in slime-syntax/slime-check/slime-lower (outside M02 writes; README.md:89 misattributes ownership to D06, whose plan.json scope is multi-target builds); MemoryBudget::Bytes checkpointing covers single-loop value-state functions only (nested/multi-loop/aliased loops return E_AD_BUDGET_EXCEEDED, and actual_peak_bytes checks cp_buf+win_buf ABI bytes excluding scalar iter_frame/exit_frame); projectile_50 debug VM wall_ratio hit 2.99x..3.11x on E2B Linux x86-64 (deterministic step_ratio 2.88x, poly_deg6 3.00x; cost ratio asserted only on those two programs); PR #183 cross-OS CI and Linux perf comparison still pending (1 success, 1 in_progress, 10 queued, 0 failing); check_docs_codeblocks.sh ran in R1 only (95/95; R2 touched zero .slime doc blocks); rev_stmt_shadows (reverse.rs:1710-1737) scans bb.stmts only (not bb.terminator) for last_use_si on single-block non-loop local borrows; m02_autodiff.rs p40_ref_param/p41_columns_view call verify_all without VM execution; pre-existing unrelated v05_stdlib failure on untouched std/http.slime W32 (E0319).",
+      "reviewer": "m02-reviewer",
+      "second": "m02-second-reviewer"
+    },
+    "P05": {
+      "at": "2026-12-30T14:55:53Z",
+      "author": "p05-builder",
+      "commit": "cddde5998285036aa9d90880838623171639439f",
+      "evidence": "docs/v0.1.0/evidence/orders/P05/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: Raised bar asks for 45/50 top Rust crates without hand-written glue; verified 50/50 rustdoc JSON extracted, bound (0 errors), slime check, and cargo check clean, with 44/50 emitting wrapped APIs (1 wrapped_complete: sha2 own-crate items; 43 wrapped_with_diagnostics; 2,385 items wrapped / 2,266 skipped with R_BIND_* diagnostics) and 6/50 diagnostics_only (3 macro-only: serde_derive, cfg-if, thiserror; 3 cross-crate pub-use re-export facades absent from single-crate rustdoc JSON: serde, clap, futures; note collect_module_items drops missing pub-use target IDs instead of emitting per-item reasons). For owner decision.",
+      "reviewer": "p05-reviewer",
+      "second": "p05-second-reviewer"
+    },
+    "P07": {
+      "at": "2026-12-30T15:27:45Z",
+      "author": "p07-builder",
+      "commit": "f1bd4bebf8a9a8a46924394fc20af950b228b173",
+      "evidence": "docs/v0.1.0/evidence/orders/P07/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: Raised bars I01/I02/I06 partially uncompleted: I01 lacks bundled C compiler (awaiting owner vendoring approval), callable variadic wrappers, OS fs/net sandbox confinement (seccomp/Landlock/sandbox-exec), and Linux/Windows unmodified-header runs (all 6 headers + crc32 1.013x proven on macOS ARM64). I02 lacks 3 large open-source C++ projects replaced/tested and only round-trips free functions (not Calc methods/templates/std::string_view/std::vector into Slime). I06 ran full ecosystems on macOS ARM64 only (Linux C11/wasm32 only, Windows unrun), kotlinc absent (JVM via javac/java), Node test ran 4-elem Float32Array instead of 1M million_sum, and python/go/kotlin/csharp reject Result/Option/Tuple/payload Enum/Callback/AsyncCompletion (+ Struct in kotlin). For owner decision / follow-up closure PR.",
+      "reviewer": "p07-reviewer",
+      "second": "p07-second-reviewer"
+    },
+    "P08": {
+      "at": "2026-12-30T22:01:40Z",
+      "author": "p08-builder",
+      "commit": "a90e97577aec4b2b6c5d2cb9b7cf468912ec8da6",
+      "evidence": "docs/v0.1.0/evidence/orders/P08/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: Only macOS ARM64 (arm64-apple-darwin), freestanding wasm32-unknown-unknown, and C static library (.o/.a) were executed end-to-end on this macOS ARM64 slot (plus x86-64 ELF e_machine=62 cross --lib output without running it); the other 4/6 Tier 1 targets (linux-x86_64-gnu, linux-arm64-gnu, macos-x86_64, windows-x86_64-msvc) and all Tier 2/3 targets (Linux musl, Windows MinGW/ARM64, iOS, Android, FreeBSD, RISC-V 64/32, ARM32/Thumb, WASI wasip1/wasip2, wasm64) were not built/run from clean offline installs or on emulators; bundled single-download cross-sysroots/linkers ('cross build needs no other installed tool') are not vendored (reports P08_MISSING_TOOLCHAIN); package_toolchain.sh --verify and non-macOS symbol/line-table tools (readelf, llvm-dwarfdump, objdump, CodeView/PDB) were not run; declared slime.graph.json is validated/digested into provenance (using CARGO_PKG_VERSION 0.0.10 rather than compiler content/git hash) and does not yet execute multi-node builds or a shared cache; full Q09 bar (every app rebuilt twice across different machines/folders/users and clean checkout with warm shared cache <5s) is unrun and native_reuse.rs:58-59 still hashes current_dir()/env::vars_os(); slime build CLI lacks a --link static|dynamic flag (diagnostics.rs:59,66 hints reference --link, which only exists on slime bind as an alias for --lib; compile_native_with_link_mode is library-only); profiler is descriptor metadata only; facts/target.rs:298 canonical_datalayout (V02) still returns None for aarch64-pc-windows-msvc, freebsd, android, riscv32, armv7, thumb, and wasm64.. Also open: hardware: one real machine for each promised target; people: signing identities for Mac and Windows, which belong to the project owner",
+      "reviewer": "p08-reviewer",
+      "second": "p08-second-reviewer"
+    },
+    "R02": {
+      "at": "2026-12-29T05:58:44Z",
+      "author": "onyx",
+      "commit": "8889c095f22571a8025ff405a6217a222bb55322",
+      "evidence": "docs/v0.1.0/evidence/orders/R02/README.md",
+      "open": "the original 1,167 ownership cases and original everyday tasks, if the project owner still has them. Rebuilt ones are scored separately",
+      "reviewer": "garnet"
+    },
+    "R12": {
+      "at": "2026-12-29T06:29:59Z",
+      "author": "ginkgo",
+      "commit": "9be68db53b57075a79b90e094dede2bb6c084940",
+      "evidence": "docs/v0.1.0/evidence/orders/R12/README.md",
+      "open": "a Mac with a keyboard and a second input language for the last paste and typing check",
+      "reviewer": "thyme"
+    },
+    "R18": {
+      "at": "2026-12-29T17:01:05Z",
+      "author": "cypress",
+      "commit": "12132d7a1b1a55da2cf303fe7ca25978e54cc4a9",
+      "evidence": "docs/v0.1.0/evidence/orders/R18/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: Frozen 2% check latency: Dispatch 16.67 ms exceeds 15.6468 ms cap; Shop 25.205 ms exceeds 21.4302 ms cap",
+      "reviewer": "r19_prep",
+      "second": "r18_second_review"
+    },
+    "R19": {
+      "at": "2026-12-30T03:43:06Z",
+      "author": "quartz",
+      "commit": "3d0dca12b504af23994f5f674a8b4f2900856fd9",
+      "evidence": "docs/v0.1.0/evidence/orders/R19/README.md",
+      "open": "a Mac run of the repaired base. Hosted Mac runners cover most of it",
+      "reviewer": "cedar"
+    },
+    "S04": {
+      "at": "2026-12-30T15:40:48Z",
+      "author": "s04-builder",
+      "commit": "1201c701296c784d73f0e0f99cfede5be64a6579",
+      "evidence": "docs/v0.1.0/evidence/orders/S04/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: Raised bar (draft E01) partially uncompleted: C/Rust runtime layer proven (1M parked C 213.99 MiB / 333-341 MiB max RSS, 1M timers, 1M chain, 2.54-5.95 ns switch, Linux 100k fibers 4,556.6 B/fiber, 4,400 live loopback streams, parked_readers.py 256/4,095, SIGUSR1 wake hook, Rust 500k parked 45.78 MiB, ASan+LSan+UBSan/TSan clean at 100k --max-tasks 100000 --fibers 256). Still missing/unrun: compiler growable heap-frame lowering in slime-lower/LLVM/Cranelift, Wasm task parking & VM/JIT/native/Wasm same-program parity, 100k live sockets multi-host, Rust 1M parked test, Windows MSVC run, and scorecard A01-A03/A05/A07-A09/A19/A22 campaigns (also note README.md:142 sanitizer 1M wording vs 100k actual, Round 2 full 1M/parked_readers/ci_perf_guard not rerun, and README.md:83 stale 4/4 vs 7/7). For owner decision / follow-up PR.",
+      "reviewer": "s04-reviewer",
+      "second": "s04-second-reviewer"
+    },
+    "S05": {
+      "at": "2026-12-30T15:39:03Z",
+      "author": "s05-builder",
+      "commit": "62066f4395bab495693fcc9440420187219e23ff",
+      "evidence": "docs/v0.1.0/evidence/orders/S05/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: Raised bar N01 partially uncompleted: HTTP/1.1, HTTP/2, WS, TLS 1.3 (OpenSSL), h2spec/autobahn, 15 MiB byte-exact GET (Linux 445.77 ms; EchoLen checks len/first/last byte), ASan+LSan+UBSan+TSan, and -35 C lines (incl. amalgamated slime_tls.c; -46 excl.) verified. Still missing/unrun: HTTP/3 & QUIC (0 impl), std/http.slime connection pool / streaming-request iterator / DNS deadline field, TcpStream.peer_addr() (behind S04/D08), 1B fuzz bar (2.3M executed across 4 suites), C05 parser trap-free proofs, >= leading Rust server throughput on 4 server tests, full W05 fault matrix, and Wasm/Windows/Linux-ARM64/macOS-x86-64/scorecard campaigns. For owner decision / follow-up closure PR once S04 and C05 land.",
+      "reviewer": "s05-reviewer",
+      "second": "s05-second-reviewer"
+    },
+    "S06": {
+      "at": "2026-12-30T14:36:01Z",
+      "author": "s06-builder",
+      "commit": "2b17d2c251f2648e773c0422049c019fad3bdfa5",
+      "evidence": "docs/v0.1.0/evidence/orders/S06/README.md",
+      "open": "hardware: a machine whose power can be cut 1,000 times by a switch, for the last crash check",
+      "reviewer": "s06-reviewer"
+    },
+    "S07": {
+      "at": "2026-12-30T16:58:53Z",
+      "author": "s07-builder",
+      "commit": "42ea7c816a132f4e5f26f41801304dbeea1eb5c6",
+      "evidence": "docs/v0.1.0/evidence/orders/S07/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: Deliverable/draft E02 partially deferred: (1) source-level Chan/TaskScope inspection and surface select/race/tasks(deadline:) syntax deferred while C03 holds crates/slime-cranelift/src/lower.rs and crates/slime-vm/src/vm.rs (Rust primitives ship in slime-tasks); (2) non-@copy/handle-bearing disjoint par for write elements (String, Vec, Option<String>, [String]) rejected with E0422 until rt_par_for_reduce shares parent JitHost handles; (3) select_recv/SelectSet::wait lack an external cancel wake hook on untimed waits (requires watched channel close or bounded deadline); (4) Wasm32 task parking, native C par_for pool reuse (3.60x bench measured on Rust slime-tasks only), Windows x86-64 / Linux ARM64 runs, Round 3 macOS rerun (held per #840), and full A01-A03/A05-A09/A19/A22 campaigns remain unrun. For owner decision / follow-up PR once C03 lands.",
+      "reviewer": "s07-reviewer",
+      "second": "s07-second-reviewer"
+    },
+    "T02": {
+      "at": "2026-12-30T18:48:56Z",
+      "author": "t02-builder",
+      "commit": "c5cbf6ddd20245e410ce5a139c78e4ed94ba42fb",
+      "evidence": "docs/v0.1.0/evidence/orders/T02/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: R17/P01 raised-bar cost budget not yet qualified on a quiet host: shared-VM alternating runs did not prove >=98% across all 4 workloads or R17 >=88% worst-run (tight_loop 0.9832 med/0.9126 worst on identical binaries; w5 flight 0.9734/0.8356 c=1 and 0.9922/0.7283 c=4; shop flight 0.5349/0.2888 c=1 [pre-DbTx cut 0.9568/0.8977] and 1.0810/0.5315 c=4; no standalone game binary run since apps/slime_asteroids is lib/window). Live C SLMRNG01 flight_history ring exceeds 50 MB/10 min in w5 c=1 (56.47 MB) and shop (68.89-69.27 MB), though w5 c=4 is 42.05 MB and offline CompactRingWriter hits 14.28 MB synthetic w5 / 19.9 MB shop (76.7 MB w5 FULL). Effectful programs still require explicit --record rather than default-on (pure/tight_loop erase to +0 B even with --record). Phase 2/3/erasure macOS ARM64 rerun deferred per #840; Windows x86-64, Linux ARM64, and full A01/A03/A04/A07/A09/A17/A18/A20/A22/A23/A26/A30/A36 campaigns remain open.",
+      "reviewer": "t02-reviewer",
+      "second": "t02-second-reviewer"
+    },
+    "T07": {
+      "at": "2026-12-30T18:10:34Z",
+      "author": "t07-builder",
+      "commit": "9e00c010c9a2fc42387e48be51a8993e11731efd",
+      "evidence": "docs/v0.1.0/evidence/orders/T07/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: release >= 90% native DWARF recovery across 100 programs with composite types on every OS (slime-llvm/src/debug.rs emits scalar DIBasicType only; LLVM -O2 folds calc(21) to 6-byte ret i64 56 -> nt.slime 1/6=16.7%, reviewer fixture 2/7=28.6%, 0 __slime_ leaks); 100-program every-line visibility across maps/ids/tasks (current dev 100-program test checks one line with struct/enum/array/i64 only); apps/slime_editor DAP wiring; Q08 50 ms hot-swap budget; macOS ARM64/x86-64, Windows x86-64, and Linux ARM64 verification deferred per #840",
+      "reviewer": "t07-reviewer",
+      "second": "t07-second-reviewer"
+    },
+    "V02": {
+      "at": "2026-12-30T22:48:03Z",
+      "author": "v02-builder",
+      "commit": "30925b19225df59b8ccd7cbd6ae987dfc31be84f",
+      "evidence": "docs/v0.1.0/evidence/orders/V02/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: A33 60-kernel bar not met on macOS ARM64 Apple M5 Max v4 (53 measured, 7 sub-1us closed-form folds k11/k12/k13/k14/k18/k19/k31 reported n/a (<1us)): behind_ovf>2%=9 (bar 0: k03,k24,k26,k28,k29,k33,k38,k46,k58), ahead_ovf>=10%=6 (bar >=20: k10,k34,k43,k49,k54,k57), behind_rel>5%=6 (bar 0: k03,k26,k28,k29,k33,k38); B03 cross_pkg_inline Proved, bounds_hoist (check_masked, sum_step) conservatively rolled back on TrapOrder mismatch, private_layout MIR-verified only (fallback_count); Linux x86-64 v4/R3 60-kernel rerun pending CI (b03_llvm_slices 2/2 on Linux x86-64 v2, pre-existing AArch64 retain_filter nsw/nuw drift 23->41 on macOS); R18 on 8f6b45f2 showed extra order_service check_ms (+6.0% vs +3.8% on a843bad3) and release_build_ms (+13.0% vs +8.9% on a843bad3), R3 607a8079 R18 pending",
+      "reviewer": "v02-reviewer",
+      "second": "v02-second-reviewer"
+    },
+    "V03": {
+      "at": "2026-12-30T15:35:56Z",
+      "author": "v03-builder",
+      "commit": "4d40f7791175dfcbfe8fb8a12fa9ebd44320fbbb",
+      "evidence": "docs/v0.1.0/evidence/orders/V03/README.md",
+      "open": "hardware: chips with AVX-512, SVE and RISC-V vectors for the final check. Emulators cover the rest",
+      "reviewer": "v03-reviewer"
+    },
+    "V04": {
+      "at": "2026-12-31T00:11:18Z",
+      "author": "v04-builder",
+      "commit": "0952e0103abc0e88cade45e440a77950d9e5f84e",
+      "evidence": "docs/v0.1.0/evidence/orders/V04/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: >= 10% speedup on both Order service and Shop not yet met (SQLite FULL durability unchanged, 100% HTTP+SQLite identical): macOS ARM64 R1 (20cfed04) measured order_service +1.89%..+4.49% wall (+2.51%..+6.67% CPU) and shop -3.73%..-4.65% wall (+1.47%..-9.35% CPU); Linux x86-64 R2 (34716231, E2B slime-linux-x64-v2) measured shop -0.48% wall (p50 0.220->0.215 ms, CPU 0.0% at SC_CLK_TCK=100 10 ms tick granularity) and order_service -1.74% wall (p50 1.529->1.547 ms, CPU 0.0%); kernel fsync and unprofiled C runtime objects (slime_store.c, slime_cap_db.c, slime_cap_http.c, slime_net_v1.c, libsqlite3) dominate wall time (Clang PGO on C runtime not wired); binary size growth exceeds A16 <=2% Shop cap (shop +16,416 B / +9.5% Mach-O R1, +26,832 B / +17.5% ELF R2; order_service +23,440 B / +7.0% ELF R2); SLMRUN02 RequestHeader lacks target_triple (real SLMRUN02/recovered SLMRNG01 inherit default_target_triple instead of cross-target rejection); extract_slmrun01 validates checksum/header only (zero counts extracted); shop_workload issues 10 fresh orders plus count-10 idempotent replays; A07 (1/4/16/32-client 1/4-core Rust comparison) and A33 (60-kernel Rust comparison, inherited from V02) remain open; macOS ARM64 R2 re-run, Windows x86-64, and Linux ARM64 unrun here; PR #182 Linux performance comparison CI check pending; pre-existing unrelated cli_command_goldens expand memory_bytes mismatch (25192 vs 10084, same as #1525)",
+      "reviewer": "v04-reviewer",
+      "second": "v04-second-reviewer"
+    },
+    "W01": {
+      "at": "2026-12-30T19:31:48Z",
+      "author": "w01-builder",
+      "commit": "24c0755cd1c4003c9ed41a2e712ad8c2af3a5459",
+      "evidence": "docs/v0.1.0/evidence/orders/W01/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: quiet-host >= 98% worst-run speed retention unproved on shared 8-vCPU VM (paired worst 60.47%-64.36% in README/R1-rev runs, 34.05% in second-reviewer run with co-tenant load; paired median 99.17%-122.31%; hot warm 1.30-1.63 ns); native C runtime wiring in runtime/slime-rt-tasks and runtime/slime-rt-record un-wired to keep disjoint from C03/C01-C; cross-OS verification (macOS ARM64, Windows x86-64, Linux ARM64) deferred per #840. Also open: hardware: one 64 core machine",
+      "reviewer": "w01-reviewer",
+      "second": "w01-second-reviewer"
+    },
+    "X02": {
+      "at": "2026-12-30T22:58:10Z",
+      "author": "x02-builder",
+      "commit": "caa3d2efe3ebc1f19d9a3bf689b97832816fbfa2",
+      "evidence": "docs/v0.1.0/evidence/orders/X02/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: PR #177 R2 CI pending (Classify PR changed paths, Linux performance comparison), so Linux (X11 and Wayland) and Windows native execution and proofs are not yet verified here; LeakSanitizer (detect_leaks=1) unavailable on Apple clang macOS (ASan+UBSan ran without leak detection); SDL_VIDEODRIVER=offscreen failed software surface creation on macOS (SDL3 runs used default sdl-cocoa with SLIME_DESKTOP_FLAG_HIDDEN); std/ui.slime standalone TextBoxState retains scalar movement for stdlib_check.rs isolation (zero use std.*) while Notes uses std.utf8.GraphemeSegmenter; ScrollView maps to SLIME_DESKTOP_ROLE_LIST pending ABI role extension and EV_A11Y_ACTION SET_VALUE caps text at 127 B; test_slime_desktop_v1 --idle/--pace/--list10k and full workspace cargo test not run in R2 (unchanged Slot #19 tests test_slime_a11y_v1, test_slime_menu_macos, stdlib_check, std/ui.slime not rerun in Slot #28); physical 1 ms-spaced wall-clock input stream on all three OSes remains tied to the open hardware check (C headless adv_paced_1ms_stream ran 64 events with 1 ms nanosleep spacing; Notes replay ran queued 1,000-edit burst FIFO). Also open: hardware: real keyboards, Japanese and Chinese input and a screen reader on a Mac, a Windows machine and a Linux machine",
+      "reviewer": "x02-reviewer",
+      "second": "x02-second-reviewer"
+    },
+    "X03": {
+      "at": "2026-12-31T03:31:53Z",
+      "author": "x03-builder",
+      "commit": "56d7b8a7d40c1eeb36f067fa22244e5a8c8c4a47",
+      "evidence": "docs/v0.1.0/evidence/orders/X03/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: macOS ARM64 installed size exceeds < 5 MB raised bar due to 7,443,216 B Homebrew transitive dylibs (Notes.app R1 8,508,038 B / R2 #1702 8,508,439 B, .dmg 3,566,971 / 3,570,984 B; Dispatch.app R1 8,456,606 B / R2 #1702 8,456,911 B, .dmg 3,538,392 / 3,542,753 B); cold-start < 150 ms missed on first uncached sample (R2 #1702 Notes 268.209 ms, Dispatch 507.159 ms; R1 212.604 / 231.152 ms) and Dispatch R2 sample #5 (151.116 ms, median 149.042 ms vs R1 90.481 ms; Notes median 43.747 ms vs R1 37.141 ms); Windows runtime/ 08_picker_files.inc does not yet read HKCU\\Software\\Slime\\Apps\\{id}\\StateId and NSIS execution was not run on Windows in this PR (.lnk kept exact per ci.yml:1389); Linux .AppImage binary not built (only .AppDir) and _rehearse_linux_deb does not unpack/run a second 0.1.1 .deb; ad-hoc signing only (spctl: rejected-adhoc-or-unsigned, no Developer ID/Authenticode/GPG keys); pre-existing --debug bug (missing debug source for std__str__fmt_u64_owned) forced --no-strip .sym archive + strip -x for Notes/Dispatch instead of DWARF .dSYM (.dSYM split separately verified on DsymApp.app with uuid_match=true); pre-existing unrelated failures (cli_command_goldens expand 25192 vs 10084, reproducible_locks.rs:52 stream_parser E0221); upstream libaccesskit.a /Users/runner/ strings (globally replaced in ensure_no_host_paths_bytes); minor nits (desktop_installers.py:1138,1149 hardcoded amd64, .so symbol tarballs omitted from produced_files, verify_deb missing SLIME_DESKTOP_APP_ID launcher check, narrower check_linux_dep_closure system-lib prefix tuple, dev.slime.notes vs dev-slime-notes colliding on dev-slime-notes). Also open: clean physical Mac, Windows, and Linux (Debian + AppImage, X11 + Wayland) desktops to install on, drive by real input (multiple windows, HiDPI, drag and drop, menus, offline restart, permission revocation, upgrade, rollback, uninstall), and wipe",
+      "reviewer": "x03-reviewer",
+      "second": "x03-second-reviewer"
+    },
+    "X07": {
+      "at": "2026-12-30T21:28:25Z",
+      "author": "x07-builder",
+      "commit": "9ca44dc88732ee92f0d00d4e6673e3b24ae87098",
+      "evidence": "docs/v0.1.0/evidence/orders/X07/README.md",
+      "open": "hardware: an audio interface and a real audio host program",
+      "reviewer": "x07-reviewer"
+    },
+    "X10": {
+      "at": "2026-12-30T23:57:58Z",
+      "author": "x10-builder",
+      "commit": "e7567103f0882f71e9264f8ffd2329fd250cdc33",
+      "evidence": "docs/v0.1.0/evidence/orders/X10/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: Physical browser execution (Safari/Chrome/Firefox) of apps/plugin_editor_demo/web_host/index.html unrun (verified via Node v26.15.1 offline Wasm verifier); PR #181 cross-OS CI and Linux perf comparison still pending (11 pending, 0 failing); README reports editor_policy.wasm 1,105 B raw/675 B gzip vs 868 B raw/544 B gzip measured by x10-reviewer (both <= 16.00 KiB); host.rs AggregateKind::Array checks per-statement peak rather than cumulative bytes; hot_replace rollback drops staged_recording even if staging init_fn called a neighbor; emit_plugin_host_mjs does not inspect module-defined internal (memory ...) sections; c_policy_host.c path-based sha256-then-dlopen has standard TOCTOU.",
+      "reviewer": "x10-reviewer",
+      "second": "x10-second-reviewer"
+    },
+    "Y01": {
+      "at": "2026-12-30T10:00:23Z",
+      "author": "y01-builder",
+      "commit": "e21f1bc2eaa6a3fcd34d3c2595b995b5de5d298d",
+      "evidence": "docs/v0.1.0/evidence/orders/Y01/README.md",
+      "open": "people: at least 20 first time developers",
+      "reviewer": "y01-reviewer"
+    },
+    "Y02": {
+      "at": "2026-12-30T17:01:32Z",
+      "author": "y02-builder",
+      "commit": "a3ca842c0a72c199c697487dfff64b8980004dea",
+      "evidence": "docs/v0.1.0/evidence/orders/Y02/README.md",
+      "open": "hardware: a slow phone and an iPhone with Safari",
+      "reviewer": "y02-reviewer"
+    },
+    "Y05": {
+      "at": "2026-12-30T22:50:51Z",
+      "author": "y05-builder",
+      "commit": "311b1caea33851aad3a74e810c387971de67fc74",
+      "evidence": "docs/v0.1.0/evidence/orders/Y05/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: Raised bar #1 quiet-host live native <1% recording overhead not measured (offline SLMRUN02/SLMRNG01 derivation is 0.00%; JS proof harness measured +18.20% median on 15us reads and +10.08% median on local APFS SQLite writes, spread -27.28%..+33.73%; two-service proof and Relay endpoints are manual JS instrumentation, not zero-code-change native Slime); Raised bar #2 20/20 planted-slow-spot suite uses synthetic ProfileTrace structs rather than 20 compiled/replayed Slime programs, and hardware PMU cache + live GPU timestamp capture remain open for G10; live container daemon / cloud request-driven host execution and apps/relay/verify.mjs browser run (relay.wasm unbuilt) not run here; cross-OS CI pending (3 checks pending on R3); pre-existing unrelated cli_command_goldens expand memory_bytes mismatch (25192 vs 10084) and 3 Rust 1.100.1 clippy lints (privacy/crypto.rs:551, world/replicated_store.rs:2575, v05_cli.rs:416) untouched",
+      "reviewer": "y05-reviewer",
+      "second": "y05-second-reviewer"
+    },
+    "Z01": {
+      "at": "2026-12-30T16:11:08Z",
+      "author": "z01-builder",
+      "commit": "f2e20845f0a85a2dbb3afcfdcbdf1de258cfee70",
+      "evidence": "docs/v0.1.0/evidence/orders/Z01/README.md",
+      "missed": true,
+      "open": "MISSED TARGET: Proof bar (90% unedited fns, all translated tests pass, speed <= 5%) not yet met: SLIME-26 (1,298 files) has 1,218/1,298 (93.84%) zero E01xx, 5,432/9,665 (56.20%) honest M-clean prod fns, 22,420/22,453 (99.85%) comments, 0/26 whole-pkg slime check/tests; OPEN-100 (1,253 files) has 1,081/1,253 (86.27%) zero E01xx, 10,372/17,553 (59.09%) honest M-clean prod fns, 8,434 macros expanded, 84,930/87,139 (97.46%) comments, 0/100 whole-pkg slime check/tests; slime-syntax (53 files) has 241/329 (73.25%) M-clean, 984/984 comments, 3 resolve/name diags (2x E0202, 1x E0212); 3-kernel native parity matches outputs 6/6, meeting <= 5% on fib_iter (-15.78% macOS, -2.20% Linux) and macOS wrap_mix (+0.31%), missing on Linux wrap_mix (+10.43%) and checked collatz (+33.30% macOS, +75.69% Linux). For owner decision.",
+      "reviewer": "z01-reviewer",
+      "second": "z01-second-reviewer"
+    }
+  },
+  "review": {
+    "G07": {
+      "agent": "g07-builder",
+      "branch": "v0.1.0/work/G07-fuse-stages-and-reuse-resident-memory",
+      "commit": "3d1c1c0971a2f36dd38b6af07a9a1d89c98d3419",
+      "evidence": "docs/v0.1.0/evidence/orders/G07/README.md",
+      "since": "2026-12-31T00:30:33Z",
+      "submitted": "2026-12-31T00:30:38Z",
+      "writes": [
+        "crates/slime-gpu/src/backend.rs",
+        "crates/slime-gpu/src/lib.rs",
+        "crates/slime-gpu/src/resources/mod.rs",
+        "crates/slime-gpu/src/resources/submit.rs",
+        "crates/slime-gpu/tests/g07_resident_render.rs",
+        "crates/slime-llvm/src/facts/proved.rs",
+        "crates/slime-llvm/src/ops/term.rs",
+        "crates/slime-llvm/tests/g07_canon_nan_call_dst.rs",
+        "crates/slime-lower/examples/g07_native_bench.rs",
+        "crates/slime-lower/tests/g07_fusion_and_memory.rs",
+        "crates/slime-mir/src/graph",
+        "crates/slime-vm/src/compute_graph.rs",
+        "crates/slime-vm/src/compute_graph_plan.rs",
+        "crates/slime-vm/src/lib.rs"
+      ]
+    },
+    "L12": {
+      "agent": "l12-builder",
+      "branch": "v0.1.0/work/L12-freeze-the-language-users-actually-learn",
+      "commit": "bdbc8da2b7d451485664156a737d14c49937e2ba",
+      "evidence": "docs/v0.1.0/evidence/orders/L12/README.md",
+      "since": "2026-12-31T00:20:41Z",
+      "submitted": "2026-12-31T01:40:25Z",
+      "writes": [
+        "crates/slime-cli/src/fix.rs",
+        "crates/slime-cli/tests/l12_edition_migration.rs",
+        "crates/slime-db/src/workspace.rs",
+        "crates/slime-diagnostics/src/diagnostic.rs",
+        "crates/slime-diagnostics/src/explain.rs",
+        "crates/slime-diagnostics/src/fix.rs",
+        "crates/slime-mir/src/passes/verify/mod.rs",
+        "crates/slime-mir/src/passes/verify/statement.rs",
+        "crates/slime-mir/src/passes/verify/terminator.rs",
+        "docs/spec",
+        "docs/v0.1.0/evidence/orders/L12",
+        "skills/slime/SKILL.md",
+        "tools/check_docs_codeblocks.sh",
+        "tools/ci.sh",
+        "tools/spec_facts.py",
+        "tools/tests/test_spec_facts.py"
+      ]
+    },
+    "X04": {
+      "agent": "x04-builder",
+      "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
+      "commit": "41028bbd4627833d16034a12b6ec97ff152c5101",
+      "evidence": "docs/v0.1.0/evidence/orders/X04/README.md",
+      "since": "2026-12-30T21:31:31Z",
+      "submitted": "2026-12-31T00:44:42Z",
+      "writes": [
+        "apps/mobile_host",
+        "docs/v0.1.0/evidence/orders/X04",
+        "packages/mobile_core"
+      ]
+    },
+    "Y08": {
+      "agent": "y08-builder",
+      "branch": "v0.1.0/work/Y08-bring-scripting-and-automation-into-the",
+      "commit": "fba6eb039d47f0927a0c4e96da5cbf6480d840f2",
+      "evidence": "docs/v0.1.0/evidence/orders/Y08/README.md",
+      "since": "2026-12-31T00:28:07Z",
+      "submitted": "2026-12-31T00:40:04Z",
+      "writes": [
+        "contracts/v007_ops.toml",
+        "crates/slime-cli/src/cap_providers.rs",
+        "crates/slime-cli/src/child_scope.rs",
+        "crates/slime-cli/src/commands/completions",
+        "crates/slime-cli/src/commands/notebook",
+        "crates/slime-cli/src/commands/repl",
+        "crates/slime-cli/src/commands/script",
+        "crates/slime-cli/src/main.rs",
+        "crates/slime-cli/src/scripting",
+        "crates/slime-cli/tests/golden/commands/completions",
+        "crates/slime-cli/tests/golden/commands/notebook",
+        "crates/slime-cli/tests/golden/commands/repl",
+        "crates/slime-cli/tests/golden/commands/script",
+        "crates/slime-cli/tests/golden/help.txt",
+        "crates/slime-cli/tests/y08_scripting_e2e.rs",
+        "crates/slime-io/src/os.rs",
+        "crates/slime-llvm/src/calls/cap_call.rs",
+        "crates/slime-llvm/src/calls/cap_symbols.rs",
+        "crates/slime-mir/src/trusted/mod.rs",
+        "docs/v0.1.0/evidence/orders/Y08",
+        "runtime/contracts/check_contracts.py",
+        "runtime/slime-rt-io/slime_cap_process.c"
+      ]
+    }
   }
- },
- "active": {
-  "X04": {
-   "agent": "x04-builder",
-   "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
-   "commit": "20cc658afe1b3de1e4afdc2b71caea4333514ec7",
-   "evidence": "docs/v0.1.0/evidence/orders/X04/README.md",
-   "returned": "Sync R3 submit to 41028bbd before Cand2 accept",
-   "since": "2026-12-30T21:31:31Z",
-   "submitted": "2026-12-31T00:44:42Z",
-   "until": "2026-12-31T15:32:13Z",
-   "writes": [
-    "apps/mobile_host",
-    "docs/v0.1.0/evidence/orders/X04",
-    "packages/mobile_core"
-   ]
-  }
- },
- "held": {},
- "provisional": {
-  "B05": {
-   "at": "2026-12-30T21:19:32Z",
-   "author": "b05-builder",
-   "commit": "3d95e7e8dfe5f7b96f0f4694e4e22a91d7f9e92b",
-   "evidence": "docs/v0.1.0/evidence/orders/B05/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: cross-OS builds/measurements deferred (#840: macOS ARM64/x86-64, Windows x86-64, Linux ARM64; Linux x86-64 verified); compiler-level raised-bar items out of B05 size-tools scope (cross-function ICF merging, cold-path splitting, shared drop/layout helper emission, on-demand feature loading); PR cause-diff workflow wiring in .github/workflows/ not yet added; showcase HTML apps (Orbit, Undertow, Atlas, Apex-Vela, Studio, Relay, Editor) not rebuilt via tools/build_showcase.mjs (04_landing_flight.slime excluded per B01); ci_perf.json captured on intermediate pre-PR #163 B05 binary (44,131,992 B, +8.4% vs 40,722,312 B baseline, noisy shop.release_build_ms +15.1%; PR #163 be0e3c67 subsequently reduced compiler size; sweep.json=44,132,136 B, R1 trials.json=44,133,160 B, R2=44,162,696 B); pre-existing release_size.mjs (.slime-native) and cli_command_goldens expand failures untouched; stripped ELF .text unassigned without --no-strip/--debug; unconditional -lm on Linux; no swept app ships a first-run download manifest; sweep.json omits shipped_total_bytes on slime_asteroids (raw=29,432 B + 16,932 B sidecars = 46,364 B).",
-   "reviewer": "b05-reviewer",
-   "second": "b05-second-reviewer"
-  },
-  "C01": {
-   "at": "2026-12-30T13:42:24Z",
-   "author": "c01-builder",
-   "commit": "3e1939cf4b8422309f9dc7159cebfd6213c44b56",
-   "evidence": "docs/v0.1.0/evidence/orders/C01/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: Whole-runtime non-test C/C++/ObjC/header lines are 42,009 (ratcheted <= 42,009; 37,514 .c-only vs 28,227 cdc18ee3 baseline incl. tls_interop_server.c; win32-compat 1,124 & vendored include/clap 6,814 excluded), exceeding the < 8,000 whole-runtime brief target because shipped OS/subsystem drivers (slime-rt-tasks 8,384, slime-rt-io 7,614, slime-rt-desktop 5,441, slime-rt-store 5,152, slime-rt-tls 1,967, slime-rt-abi 1,371) alone total 29,929 lines. Core runtime/slime-rt-c/ is 4,126 hand-written (4,785 incl. generated wrappers) < 8,000 and ratcheted. Also note for owner closure: 193 of 575 host_capability inventory rows are contract-only (0 core/primitive/obligation/rust_unsafe rows), and slime_safe_core.slime / slime_trusted_wrappers.h remain standalone (not yet wired into LLVM codegen).",
-   "reviewer": "c01-reviewer",
-   "second": "c01-second-reviewer"
-  },
-  "C05": {
-   "at": "2026-12-30T17:04:26Z",
-   "author": "c05-builder",
-   "commit": "01c9feb5d90226d73256f49cb7a672f5ee591d8c",
-   "evidence": "docs/v0.1.0/evidence/orders/C05/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: std/map.slime:27 erase_index full 4-loop body not proved directly (map.erase_index_invariants and map.insert_lookup_frame prove inline extracted models model:std/map.slime); slime-verify is standalone and not yet wired into slime-cli/slime-check; Shop::commit_checkout (linear take) and unbounded Vec.sum() (split_cents returns honest unsupported) not proved; PostconditionViolated emits assert false rather than runnable ghost assertions and symbolic ring overflow (control_fail.ring_head_plus_count_overflow, len=13835058055282163712) has replay_confirmed=false; Round 3 macOS ARM64 end-to-end Z3 rerun (held per #840), z3 in Linux slime-v010-base, Windows x86-64/Linux ARM64/macOS x86-64, quiet-host <=2.0% paired timing, and full A01/A03 campaigns remain open",
-   "reviewer": "c05-reviewer",
-   "second": "c05-second-reviewer"
-  },
-  "C06": {
-   "at": "2026-12-30T16:41:16Z",
-   "author": "c06-builder",
-   "commit": "f60105e5c587750c1a4f01fe1b6b6f30cec0d3df",
-   "evidence": "docs/v0.1.0/evidence/orders/C06/README.md",
-   "open": "people: a person to receive private security reports, and the address to publish",
-   "reviewer": "c06-reviewer"
-  },
-  "D05": {
-   "at": "2026-12-30T14:17:51Z",
-   "author": "d05-builder",
-   "commit": "3782d51a252614b444c7e8deb9d1a4a8e3266633",
-   "evidence": "docs/v0.1.0/evidence/orders/D05/README.md",
-   "open": "money: an outside cryptography audit. Agents can only get it ready to start",
-   "reviewer": "d05-reviewer"
-  },
-  "D06": {
-   "at": "2026-12-31T00:16:34Z",
-   "author": "d06-builder",
-   "commit": "8a1a7627617b088f92d16481465bca5bd284e21f",
-   "evidence": "docs/v0.1.0/evidence/orders/D06/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: End-to-end native linking and hardware execution on Windows, bare-metal (riscv32/armv7/thumb/xtensa), and WASI runtimes not run (multi-target proof covers parsing, checking, MIR lowering, CLI check/build, and Wasm --release byte/ledger verification on macOS ARM64 R1 and Linux x86-64 R2); active inline when expressions and active mod/trait/type/test entries report linked_bytes: null rather than per-branch byte splits (0 when inactive); exact solver caps at MAX_SOLVER_FEATURES=12 (fails closed above 12 distinct features) and does not propagate transitive manifest enables edges into disjointness/implication (conservative E0219); full workspace cargo test not run and PR #179 CI (Classify PR changed paths, Linux performance comparison) still in progress (0 failing); merging onto origin/v0.1.0/integration (0952e010, post-V04) has a trivial 1-line conflict in crates/slime-cli/src/commands/build/mod.rs:1965-1971 (pgo_generate/pgo_use vs features: &a.features) to resolve at merge time; slime_e2b.py wrapper in R2 review run (#1628) exited 1 with empty stderr after printing ALL_D06_R2_REV_OK with 11/11 blind, 78/78 suites, and clippy 0w; docs/v0.1.0/evidence/orders/D06/README.md retains R1 diff stats (line 13: 79 modified + 10 new vs actual 92 files +6124/-144), R1 0.31s timing (line 111 vs 0.57s line 72), and R1 macOS Slot #30 phrasing (lines 106, 113-118); check_module_targets validates module @!when with Span::DUMMY (root FileId(0) rules rather than a dependency manifest); size/conditions.rs item_when reads only the first @when attribute if multiple are stacked; conditional syntax remains documented as proposed syntax.",
-   "reviewer": "d06-reviewer",
-   "second": "d06-second-reviewer"
-  },
-  "D09": {
-   "at": "2026-12-30T17:15:23Z",
-   "author": "d09-builder",
-   "commit": "7fab8ce676bff3dd349c6acd6c12cfde3cce6a70",
-   "evidence": "docs/v0.1.0/evidence/orders/D09/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: unimplemented compressed bitstream synthesis (explicit UnsupportedCodec/UnsupportedFeature, zero fake output): AV1 pixel synthesis (AVIF), lossy VP8 and animated ANMF (WebP), progressive JPEG (SOF2), MP3 Layer III Huffman/IMDCT/polyphase synthesis, Opus SILK/CELT waveform synthesis, video frame decompression (H.264/HEVC/VP8/VP9/AV1), and OpenType GSUB/GPOS lookup execution and glyph rasterization; SVG arcs (A/a) and skewX/skewY return UnsupportedFeature while rect rx/ry (stale doc comment at svg.slime:4), style, and text are not implemented; media.gpu provides 8 standalone @cpu_gpu kernels not yet wired into decode_* paths; minor opus.slime:250-251 pending_pkt does not filter interleaved Ogg logical stream serial numbers; fuzz volume (1M random macOS ARM64, 1M random Linux x86-64, 2M seeded Linux x86-64, 1100 mutations) is short of 1B per format; 512x512 decode speed (PNG 6.03x, JPEG 20.13x vs PIL) is short of 1.2x leading C decoder; full official PNGSuite/Opus/FLAC conformance suites, Windows x86-64, and Round 2 macOS ARM64 rerun (held per #840) remain open",
-   "reviewer": "d09-reviewer",
-   "second": "d09-second-reviewer"
-  },
-  "E01": {
-   "at": "2026-12-29T06:37:12Z",
-   "author": "willow",
-   "commit": "167fbaa46b9f2ebfd7aaff7615808b5781305ddc",
-   "evidence": "docs/v0.1.0/evidence/orders/E01/README.md",
-   "open": "hardware: six kinds of graphics chip (NVIDIA, AMD, Intel, Apple, Qualcomm and ARM); only Apple M1 Pro physically measured; NVIDIA, AMD, Intel, Qualcomm and ARM physical runs remain open",
-   "reviewer": "orchid"
-  },
-  "E08": {
-   "at": "2026-12-29T06:33:16Z",
-   "author": "yarrow",
-   "commit": "15e3eb72c1a986644d2067eeb96351baf6d98a62",
-   "evidence": "docs/v0.1.0/evidence/orders/E08/README.md",
-   "open": "one machine with a real GPU for the second E08 host (two-machine run; only one Apple M1 Pro integrated-Metal host was measured; second host and discrete/non-Apple GPU class remain unrun)",
-   "reviewer": "wren"
-  },
-  "G01": {
-   "at": "2026-12-30T11:55:09Z",
-   "author": "g01-builder",
-   "commit": "bd81434139cba0a2a6d3bd159d1700ef19d5760f",
-   "evidence": "docs/v0.1.0/evidence/orders/G01/README.md",
-   "open": "hardware: non-Apple/multi-vendor physical GPUs (NVIDIA, AMD, Intel on Vulkan/D3D12/WebGPU)",
-   "reviewer": "g01-reviewer"
-  },
-  "G04": {
-   "at": "2026-12-30T12:27:40Z",
-   "author": "g04-builder",
-   "commit": "9f261b4d6aadb4eaab2bdeeb6ee8c1064a4d0e7e",
-   "evidence": "docs/v0.1.0/evidence/orders/G04/README.md",
-   "open": "hardware: an iPhone or a Mac for Safari",
-   "reviewer": "g04-reviewer"
-  },
-  "G06": {
-   "at": "2026-12-30T14:06:59Z",
-   "author": "g06-builder",
-   "commit": "ecfcb32ea2305ab10cbc39ad30544849b02d336e",
-   "evidence": "docs/v0.1.0/evidence/orders/G06/README.md",
-   "open": "hardware: one integrated and one discrete graphics chip on each of Metal, Vulkan and D3D12",
-   "reviewer": "g06-reviewer"
-  },
-  "G11": {
-   "at": "2026-12-30T15:13:22Z",
-   "author": "g11-builder",
-   "commit": "4d2f916513926c98cecec934071f3fae9361b367",
-   "evidence": "docs/v0.1.0/evidence/orders/G11/README.md",
-   "open": "hardware: an audio interface for the million block run",
-   "reviewer": "g11-reviewer"
-  },
-  "M01": {
-   "at": "2026-12-30T15:17:56Z",
-   "author": "m01-builder",
-   "commit": "6fea81c63b8c044828762a5e57dcf8ab76deed3c",
-   "evidence": "docs/v0.1.0/evidence/orders/M01/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: 20/30 kernels exceed 1.3x cost in best available exact mode on Apple M5 Max Metal 4 (10/30 meet < 1.3x: k01-k07, k09, k11, k14; portable-only 6/30). Hardware/math-bound misses: k19-k30 pure-u32 emulated-f64 transcendentals (30.376x-156.764x) plus guarded basic ops k08 (1.382x) and k10 (1.999x) where Metal 4 lacks f64 and native ops fail exactness (metal::fma normal-scope FTZ bug). Follow-up optimization headroom remains on k12_dot3_sqrt (6.304x, native_guarded omitted), k13_normalize3 (33.940x, uses f64 sqrt/div), and k15-k18 (1.362x-2.850x guarded, repeated un-CSEd exprs). Exactness: 0/3,008 diffs on all 14/14 transcendentals vs 140-digit Decimal and 7/7 basic + 3/3 guarded vs exact Fraction; 21/21 fnv1a64 match Chrome 159/WebKit 27.2/Lavapipe. For owner decision.. Also open: hardware: real NVIDIA, AMD, Intel, Apple, Qualcomm and ARM graphics chips",
-   "reviewer": "m01-reviewer",
-   "second": "m01-second-reviewer"
-  },
-  "M02": {
-   "at": "2026-12-31T00:02:35Z",
-   "author": "m02-builder",
-   "commit": "f6591a3c700abdee43e877df3e24d12b889654ad",
-   "evidence": "docs/v0.1.0/evidence/orders/M02/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: Proposed surface syntax let (loss, slope) = grad(simulate)(launch_angle) is unwired in slime-syntax/slime-check/slime-lower (outside M02 writes; README.md:89 misattributes ownership to D06, whose plan.json scope is multi-target builds); MemoryBudget::Bytes checkpointing covers single-loop value-state functions only (nested/multi-loop/aliased loops return E_AD_BUDGET_EXCEEDED, and actual_peak_bytes checks cp_buf+win_buf ABI bytes excluding scalar iter_frame/exit_frame); projectile_50 debug VM wall_ratio hit 2.99x..3.11x on E2B Linux x86-64 (deterministic step_ratio 2.88x, poly_deg6 3.00x; cost ratio asserted only on those two programs); PR #183 cross-OS CI and Linux perf comparison still pending (1 success, 1 in_progress, 10 queued, 0 failing); check_docs_codeblocks.sh ran in R1 only (95/95; R2 touched zero .slime doc blocks); rev_stmt_shadows (reverse.rs:1710-1737) scans bb.stmts only (not bb.terminator) for last_use_si on single-block non-loop local borrows; m02_autodiff.rs p40_ref_param/p41_columns_view call verify_all without VM execution; pre-existing unrelated v05_stdlib failure on untouched std/http.slime W32 (E0319).",
-   "reviewer": "m02-reviewer",
-   "second": "m02-second-reviewer"
-  },
-  "P05": {
-   "at": "2026-12-30T14:55:53Z",
-   "author": "p05-builder",
-   "commit": "cddde5998285036aa9d90880838623171639439f",
-   "evidence": "docs/v0.1.0/evidence/orders/P05/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: Raised bar asks for 45/50 top Rust crates without hand-written glue; verified 50/50 rustdoc JSON extracted, bound (0 errors), slime check, and cargo check clean, with 44/50 emitting wrapped APIs (1 wrapped_complete: sha2 own-crate items; 43 wrapped_with_diagnostics; 2,385 items wrapped / 2,266 skipped with R_BIND_* diagnostics) and 6/50 diagnostics_only (3 macro-only: serde_derive, cfg-if, thiserror; 3 cross-crate pub-use re-export facades absent from single-crate rustdoc JSON: serde, clap, futures; note collect_module_items drops missing pub-use target IDs instead of emitting per-item reasons). For owner decision.",
-   "reviewer": "p05-reviewer",
-   "second": "p05-second-reviewer"
-  },
-  "P07": {
-   "at": "2026-12-30T15:27:45Z",
-   "author": "p07-builder",
-   "commit": "f1bd4bebf8a9a8a46924394fc20af950b228b173",
-   "evidence": "docs/v0.1.0/evidence/orders/P07/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: Raised bars I01/I02/I06 partially uncompleted: I01 lacks bundled C compiler (awaiting owner vendoring approval), callable variadic wrappers, OS fs/net sandbox confinement (seccomp/Landlock/sandbox-exec), and Linux/Windows unmodified-header runs (all 6 headers + crc32 1.013x proven on macOS ARM64). I02 lacks 3 large open-source C++ projects replaced/tested and only round-trips free functions (not Calc methods/templates/std::string_view/std::vector into Slime). I06 ran full ecosystems on macOS ARM64 only (Linux C11/wasm32 only, Windows unrun), kotlinc absent (JVM via javac/java), Node test ran 4-elem Float32Array instead of 1M million_sum, and python/go/kotlin/csharp reject Result/Option/Tuple/payload Enum/Callback/AsyncCompletion (+ Struct in kotlin). For owner decision / follow-up closure PR.",
-   "reviewer": "p07-reviewer",
-   "second": "p07-second-reviewer"
-  },
-  "P08": {
-   "at": "2026-12-30T22:01:40Z",
-   "author": "p08-builder",
-   "commit": "a90e97577aec4b2b6c5d2cb9b7cf468912ec8da6",
-   "evidence": "docs/v0.1.0/evidence/orders/P08/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: Only macOS ARM64 (arm64-apple-darwin), freestanding wasm32-unknown-unknown, and C static library (.o/.a) were executed end-to-end on this macOS ARM64 slot (plus x86-64 ELF e_machine=62 cross --lib output without running it); the other 4/6 Tier 1 targets (linux-x86_64-gnu, linux-arm64-gnu, macos-x86_64, windows-x86_64-msvc) and all Tier 2/3 targets (Linux musl, Windows MinGW/ARM64, iOS, Android, FreeBSD, RISC-V 64/32, ARM32/Thumb, WASI wasip1/wasip2, wasm64) were not built/run from clean offline installs or on emulators; bundled single-download cross-sysroots/linkers ('cross build needs no other installed tool') are not vendored (reports P08_MISSING_TOOLCHAIN); package_toolchain.sh --verify and non-macOS symbol/line-table tools (readelf, llvm-dwarfdump, objdump, CodeView/PDB) were not run; declared slime.graph.json is validated/digested into provenance (using CARGO_PKG_VERSION 0.0.10 rather than compiler content/git hash) and does not yet execute multi-node builds or a shared cache; full Q09 bar (every app rebuilt twice across different machines/folders/users and clean checkout with warm shared cache <5s) is unrun and native_reuse.rs:58-59 still hashes current_dir()/env::vars_os(); slime build CLI lacks a --link static|dynamic flag (diagnostics.rs:59,66 hints reference --link, which only exists on slime bind as an alias for --lib; compile_native_with_link_mode is library-only); profiler is descriptor metadata only; facts/target.rs:298 canonical_datalayout (V02) still returns None for aarch64-pc-windows-msvc, freebsd, android, riscv32, armv7, thumb, and wasm64.. Also open: hardware: one real machine for each promised target; people: signing identities for Mac and Windows, which belong to the project owner",
-   "reviewer": "p08-reviewer",
-   "second": "p08-second-reviewer"
-  },
-  "R02": {
-   "at": "2026-12-29T05:58:44Z",
-   "author": "onyx",
-   "commit": "8889c095f22571a8025ff405a6217a222bb55322",
-   "evidence": "docs/v0.1.0/evidence/orders/R02/README.md",
-   "open": "the original 1,167 ownership cases and original everyday tasks, if the project owner still has them. Rebuilt ones are scored separately",
-   "reviewer": "garnet"
-  },
-  "R12": {
-   "at": "2026-12-29T06:29:59Z",
-   "author": "ginkgo",
-   "commit": "9be68db53b57075a79b90e094dede2bb6c084940",
-   "evidence": "docs/v0.1.0/evidence/orders/R12/README.md",
-   "open": "a Mac with a keyboard and a second input language for the last paste and typing check",
-   "reviewer": "thyme"
-  },
-  "R18": {
-   "at": "2026-12-29T17:01:05Z",
-   "author": "cypress",
-   "commit": "12132d7a1b1a55da2cf303fe7ca25978e54cc4a9",
-   "evidence": "docs/v0.1.0/evidence/orders/R18/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: Frozen 2% check latency: Dispatch 16.67 ms exceeds 15.6468 ms cap; Shop 25.205 ms exceeds 21.4302 ms cap",
-   "reviewer": "r19_prep",
-   "second": "r18_second_review"
-  },
-  "R19": {
-   "at": "2026-12-30T03:43:06Z",
-   "author": "quartz",
-   "commit": "3d0dca12b504af23994f5f674a8b4f2900856fd9",
-   "evidence": "docs/v0.1.0/evidence/orders/R19/README.md",
-   "open": "a Mac run of the repaired base. Hosted Mac runners cover most of it",
-   "reviewer": "cedar"
-  },
-  "S04": {
-   "at": "2026-12-30T15:40:48Z",
-   "author": "s04-builder",
-   "commit": "1201c701296c784d73f0e0f99cfede5be64a6579",
-   "evidence": "docs/v0.1.0/evidence/orders/S04/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: Raised bar (draft E01) partially uncompleted: C/Rust runtime layer proven (1M parked C 213.99 MiB / 333-341 MiB max RSS, 1M timers, 1M chain, 2.54-5.95 ns switch, Linux 100k fibers 4,556.6 B/fiber, 4,400 live loopback streams, parked_readers.py 256/4,095, SIGUSR1 wake hook, Rust 500k parked 45.78 MiB, ASan+LSan+UBSan/TSan clean at 100k --max-tasks 100000 --fibers 256). Still missing/unrun: compiler growable heap-frame lowering in slime-lower/LLVM/Cranelift, Wasm task parking & VM/JIT/native/Wasm same-program parity, 100k live sockets multi-host, Rust 1M parked test, Windows MSVC run, and scorecard A01-A03/A05/A07-A09/A19/A22 campaigns (also note README.md:142 sanitizer 1M wording vs 100k actual, Round 2 full 1M/parked_readers/ci_perf_guard not rerun, and README.md:83 stale 4/4 vs 7/7). For owner decision / follow-up PR.",
-   "reviewer": "s04-reviewer",
-   "second": "s04-second-reviewer"
-  },
-  "S05": {
-   "at": "2026-12-30T15:39:03Z",
-   "author": "s05-builder",
-   "commit": "62066f4395bab495693fcc9440420187219e23ff",
-   "evidence": "docs/v0.1.0/evidence/orders/S05/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: Raised bar N01 partially uncompleted: HTTP/1.1, HTTP/2, WS, TLS 1.3 (OpenSSL), h2spec/autobahn, 15 MiB byte-exact GET (Linux 445.77 ms; EchoLen checks len/first/last byte), ASan+LSan+UBSan+TSan, and -35 C lines (incl. amalgamated slime_tls.c; -46 excl.) verified. Still missing/unrun: HTTP/3 & QUIC (0 impl), std/http.slime connection pool / streaming-request iterator / DNS deadline field, TcpStream.peer_addr() (behind S04/D08), 1B fuzz bar (2.3M executed across 4 suites), C05 parser trap-free proofs, >= leading Rust server throughput on 4 server tests, full W05 fault matrix, and Wasm/Windows/Linux-ARM64/macOS-x86-64/scorecard campaigns. For owner decision / follow-up closure PR once S04 and C05 land.",
-   "reviewer": "s05-reviewer",
-   "second": "s05-second-reviewer"
-  },
-  "S06": {
-   "at": "2026-12-30T14:36:01Z",
-   "author": "s06-builder",
-   "commit": "2b17d2c251f2648e773c0422049c019fad3bdfa5",
-   "evidence": "docs/v0.1.0/evidence/orders/S06/README.md",
-   "open": "hardware: a machine whose power can be cut 1,000 times by a switch, for the last crash check",
-   "reviewer": "s06-reviewer"
-  },
-  "S07": {
-   "at": "2026-12-30T16:58:53Z",
-   "author": "s07-builder",
-   "commit": "42ea7c816a132f4e5f26f41801304dbeea1eb5c6",
-   "evidence": "docs/v0.1.0/evidence/orders/S07/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: Deliverable/draft E02 partially deferred: (1) source-level Chan/TaskScope inspection and surface select/race/tasks(deadline:) syntax deferred while C03 holds crates/slime-cranelift/src/lower.rs and crates/slime-vm/src/vm.rs (Rust primitives ship in slime-tasks); (2) non-@copy/handle-bearing disjoint par for write elements (String, Vec, Option<String>, [String]) rejected with E0422 until rt_par_for_reduce shares parent JitHost handles; (3) select_recv/SelectSet::wait lack an external cancel wake hook on untimed waits (requires watched channel close or bounded deadline); (4) Wasm32 task parking, native C par_for pool reuse (3.60x bench measured on Rust slime-tasks only), Windows x86-64 / Linux ARM64 runs, Round 3 macOS rerun (held per #840), and full A01-A03/A05-A09/A19/A22 campaigns remain unrun. For owner decision / follow-up PR once C03 lands.",
-   "reviewer": "s07-reviewer",
-   "second": "s07-second-reviewer"
-  },
-  "T02": {
-   "at": "2026-12-30T18:48:56Z",
-   "author": "t02-builder",
-   "commit": "c5cbf6ddd20245e410ce5a139c78e4ed94ba42fb",
-   "evidence": "docs/v0.1.0/evidence/orders/T02/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: R17/P01 raised-bar cost budget not yet qualified on a quiet host: shared-VM alternating runs did not prove >=98% across all 4 workloads or R17 >=88% worst-run (tight_loop 0.9832 med/0.9126 worst on identical binaries; w5 flight 0.9734/0.8356 c=1 and 0.9922/0.7283 c=4; shop flight 0.5349/0.2888 c=1 [pre-DbTx cut 0.9568/0.8977] and 1.0810/0.5315 c=4; no standalone game binary run since apps/slime_asteroids is lib/window). Live C SLMRNG01 flight_history ring exceeds 50 MB/10 min in w5 c=1 (56.47 MB) and shop (68.89-69.27 MB), though w5 c=4 is 42.05 MB and offline CompactRingWriter hits 14.28 MB synthetic w5 / 19.9 MB shop (76.7 MB w5 FULL). Effectful programs still require explicit --record rather than default-on (pure/tight_loop erase to +0 B even with --record). Phase 2/3/erasure macOS ARM64 rerun deferred per #840; Windows x86-64, Linux ARM64, and full A01/A03/A04/A07/A09/A17/A18/A20/A22/A23/A26/A30/A36 campaigns remain open.",
-   "reviewer": "t02-reviewer",
-   "second": "t02-second-reviewer"
-  },
-  "T07": {
-   "at": "2026-12-30T18:10:34Z",
-   "author": "t07-builder",
-   "commit": "9e00c010c9a2fc42387e48be51a8993e11731efd",
-   "evidence": "docs/v0.1.0/evidence/orders/T07/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: release >= 90% native DWARF recovery across 100 programs with composite types on every OS (slime-llvm/src/debug.rs emits scalar DIBasicType only; LLVM -O2 folds calc(21) to 6-byte ret i64 56 -> nt.slime 1/6=16.7%, reviewer fixture 2/7=28.6%, 0 __slime_ leaks); 100-program every-line visibility across maps/ids/tasks (current dev 100-program test checks one line with struct/enum/array/i64 only); apps/slime_editor DAP wiring; Q08 50 ms hot-swap budget; macOS ARM64/x86-64, Windows x86-64, and Linux ARM64 verification deferred per #840",
-   "reviewer": "t07-reviewer",
-   "second": "t07-second-reviewer"
-  },
-  "V02": {
-   "at": "2026-12-30T22:48:03Z",
-   "author": "v02-builder",
-   "commit": "30925b19225df59b8ccd7cbd6ae987dfc31be84f",
-   "evidence": "docs/v0.1.0/evidence/orders/V02/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: A33 60-kernel bar not met on macOS ARM64 Apple M5 Max v4 (53 measured, 7 sub-1us closed-form folds k11/k12/k13/k14/k18/k19/k31 reported n/a (<1us)): behind_ovf>2%=9 (bar 0: k03,k24,k26,k28,k29,k33,k38,k46,k58), ahead_ovf>=10%=6 (bar >=20: k10,k34,k43,k49,k54,k57), behind_rel>5%=6 (bar 0: k03,k26,k28,k29,k33,k38); B03 cross_pkg_inline Proved, bounds_hoist (check_masked, sum_step) conservatively rolled back on TrapOrder mismatch, private_layout MIR-verified only (fallback_count); Linux x86-64 v4/R3 60-kernel rerun pending CI (b03_llvm_slices 2/2 on Linux x86-64 v2, pre-existing AArch64 retain_filter nsw/nuw drift 23->41 on macOS); R18 on 8f6b45f2 showed extra order_service check_ms (+6.0% vs +3.8% on a843bad3) and release_build_ms (+13.0% vs +8.9% on a843bad3), R3 607a8079 R18 pending",
-   "reviewer": "v02-reviewer",
-   "second": "v02-second-reviewer"
-  },
-  "V03": {
-   "at": "2026-12-30T15:35:56Z",
-   "author": "v03-builder",
-   "commit": "4d40f7791175dfcbfe8fb8a12fa9ebd44320fbbb",
-   "evidence": "docs/v0.1.0/evidence/orders/V03/README.md",
-   "open": "hardware: chips with AVX-512, SVE and RISC-V vectors for the final check. Emulators cover the rest",
-   "reviewer": "v03-reviewer"
-  },
-  "V04": {
-   "at": "2026-12-31T00:11:18Z",
-   "author": "v04-builder",
-   "commit": "0952e0103abc0e88cade45e440a77950d9e5f84e",
-   "evidence": "docs/v0.1.0/evidence/orders/V04/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: >= 10% speedup on both Order service and Shop not yet met (SQLite FULL durability unchanged, 100% HTTP+SQLite identical): macOS ARM64 R1 (20cfed04) measured order_service +1.89%..+4.49% wall (+2.51%..+6.67% CPU) and shop -3.73%..-4.65% wall (+1.47%..-9.35% CPU); Linux x86-64 R2 (34716231, E2B slime-linux-x64-v2) measured shop -0.48% wall (p50 0.220->0.215 ms, CPU 0.0% at SC_CLK_TCK=100 10 ms tick granularity) and order_service -1.74% wall (p50 1.529->1.547 ms, CPU 0.0%); kernel fsync and unprofiled C runtime objects (slime_store.c, slime_cap_db.c, slime_cap_http.c, slime_net_v1.c, libsqlite3) dominate wall time (Clang PGO on C runtime not wired); binary size growth exceeds A16 <=2% Shop cap (shop +16,416 B / +9.5% Mach-O R1, +26,832 B / +17.5% ELF R2; order_service +23,440 B / +7.0% ELF R2); SLMRUN02 RequestHeader lacks target_triple (real SLMRUN02/recovered SLMRNG01 inherit default_target_triple instead of cross-target rejection); extract_slmrun01 validates checksum/header only (zero counts extracted); shop_workload issues 10 fresh orders plus count-10 idempotent replays; A07 (1/4/16/32-client 1/4-core Rust comparison) and A33 (60-kernel Rust comparison, inherited from V02) remain open; macOS ARM64 R2 re-run, Windows x86-64, and Linux ARM64 unrun here; PR #182 Linux performance comparison CI check pending; pre-existing unrelated cli_command_goldens expand memory_bytes mismatch (25192 vs 10084, same as #1525)",
-   "reviewer": "v04-reviewer",
-   "second": "v04-second-reviewer"
-  },
-  "W01": {
-   "at": "2026-12-30T19:31:48Z",
-   "author": "w01-builder",
-   "commit": "24c0755cd1c4003c9ed41a2e712ad8c2af3a5459",
-   "evidence": "docs/v0.1.0/evidence/orders/W01/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: quiet-host >= 98% worst-run speed retention unproved on shared 8-vCPU VM (paired worst 60.47%-64.36% in README/R1-rev runs, 34.05% in second-reviewer run with co-tenant load; paired median 99.17%-122.31%; hot warm 1.30-1.63 ns); native C runtime wiring in runtime/slime-rt-tasks and runtime/slime-rt-record un-wired to keep disjoint from C03/C01-C; cross-OS verification (macOS ARM64, Windows x86-64, Linux ARM64) deferred per #840. Also open: hardware: one 64 core machine",
-   "reviewer": "w01-reviewer",
-   "second": "w01-second-reviewer"
-  },
-  "X02": {
-   "at": "2026-12-30T22:58:10Z",
-   "author": "x02-builder",
-   "commit": "caa3d2efe3ebc1f19d9a3bf689b97832816fbfa2",
-   "evidence": "docs/v0.1.0/evidence/orders/X02/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: PR #177 R2 CI pending (Classify PR changed paths, Linux performance comparison), so Linux (X11 and Wayland) and Windows native execution and proofs are not yet verified here; LeakSanitizer (detect_leaks=1) unavailable on Apple clang macOS (ASan+UBSan ran without leak detection); SDL_VIDEODRIVER=offscreen failed software surface creation on macOS (SDL3 runs used default sdl-cocoa with SLIME_DESKTOP_FLAG_HIDDEN); std/ui.slime standalone TextBoxState retains scalar movement for stdlib_check.rs isolation (zero use std.*) while Notes uses std.utf8.GraphemeSegmenter; ScrollView maps to SLIME_DESKTOP_ROLE_LIST pending ABI role extension and EV_A11Y_ACTION SET_VALUE caps text at 127 B; test_slime_desktop_v1 --idle/--pace/--list10k and full workspace cargo test not run in R2 (unchanged Slot #19 tests test_slime_a11y_v1, test_slime_menu_macos, stdlib_check, std/ui.slime not rerun in Slot #28); physical 1 ms-spaced wall-clock input stream on all three OSes remains tied to the open hardware check (C headless adv_paced_1ms_stream ran 64 events with 1 ms nanosleep spacing; Notes replay ran queued 1,000-edit burst FIFO). Also open: hardware: real keyboards, Japanese and Chinese input and a screen reader on a Mac, a Windows machine and a Linux machine",
-   "reviewer": "x02-reviewer",
-   "second": "x02-second-reviewer"
-  },
-  "X03": {
-   "at": "2026-12-31T03:31:53Z",
-   "author": "x03-builder",
-   "commit": "56d7b8a7d40c1eeb36f067fa22244e5a8c8c4a47",
-   "evidence": "docs/v0.1.0/evidence/orders/X03/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: macOS ARM64 installed size exceeds < 5 MB raised bar due to 7,443,216 B Homebrew transitive dylibs (Notes.app R1 8,508,038 B / R2 #1702 8,508,439 B, .dmg 3,566,971 / 3,570,984 B; Dispatch.app R1 8,456,606 B / R2 #1702 8,456,911 B, .dmg 3,538,392 / 3,542,753 B); cold-start < 150 ms missed on first uncached sample (R2 #1702 Notes 268.209 ms, Dispatch 507.159 ms; R1 212.604 / 231.152 ms) and Dispatch R2 sample #5 (151.116 ms, median 149.042 ms vs R1 90.481 ms; Notes median 43.747 ms vs R1 37.141 ms); Windows runtime/ 08_picker_files.inc does not yet read HKCU\\Software\\Slime\\Apps\\{id}\\StateId and NSIS execution was not run on Windows in this PR (.lnk kept exact per ci.yml:1389); Linux .AppImage binary not built (only .AppDir) and _rehearse_linux_deb does not unpack/run a second 0.1.1 .deb; ad-hoc signing only (spctl: rejected-adhoc-or-unsigned, no Developer ID/Authenticode/GPG keys); pre-existing --debug bug (missing debug source for std__str__fmt_u64_owned) forced --no-strip .sym archive + strip -x for Notes/Dispatch instead of DWARF .dSYM (.dSYM split separately verified on DsymApp.app with uuid_match=true); pre-existing unrelated failures (cli_command_goldens expand 25192 vs 10084, reproducible_locks.rs:52 stream_parser E0221); upstream libaccesskit.a /Users/runner/ strings (globally replaced in ensure_no_host_paths_bytes); minor nits (desktop_installers.py:1138,1149 hardcoded amd64, .so symbol tarballs omitted from produced_files, verify_deb missing SLIME_DESKTOP_APP_ID launcher check, narrower check_linux_dep_closure system-lib prefix tuple, dev.slime.notes vs dev-slime-notes colliding on dev-slime-notes). Also open: clean physical Mac, Windows, and Linux (Debian + AppImage, X11 + Wayland) desktops to install on, drive by real input (multiple windows, HiDPI, drag and drop, menus, offline restart, permission revocation, upgrade, rollback, uninstall), and wipe",
-   "reviewer": "x03-reviewer",
-   "second": "x03-second-reviewer"
-  },
-  "X07": {
-   "at": "2026-12-30T21:28:25Z",
-   "author": "x07-builder",
-   "commit": "9ca44dc88732ee92f0d00d4e6673e3b24ae87098",
-   "evidence": "docs/v0.1.0/evidence/orders/X07/README.md",
-   "open": "hardware: an audio interface and a real audio host program",
-   "reviewer": "x07-reviewer"
-  },
-  "X10": {
-   "at": "2026-12-30T23:57:58Z",
-   "author": "x10-builder",
-   "commit": "e7567103f0882f71e9264f8ffd2329fd250cdc33",
-   "evidence": "docs/v0.1.0/evidence/orders/X10/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: Physical browser execution (Safari/Chrome/Firefox) of apps/plugin_editor_demo/web_host/index.html unrun (verified via Node v26.15.1 offline Wasm verifier); PR #181 cross-OS CI and Linux perf comparison still pending (11 pending, 0 failing); README reports editor_policy.wasm 1,105 B raw/675 B gzip vs 868 B raw/544 B gzip measured by x10-reviewer (both <= 16.00 KiB); host.rs AggregateKind::Array checks per-statement peak rather than cumulative bytes; hot_replace rollback drops staged_recording even if staging init_fn called a neighbor; emit_plugin_host_mjs does not inspect module-defined internal (memory ...) sections; c_policy_host.c path-based sha256-then-dlopen has standard TOCTOU.",
-   "reviewer": "x10-reviewer",
-   "second": "x10-second-reviewer"
-  },
-  "Y01": {
-   "at": "2026-12-30T10:00:23Z",
-   "author": "y01-builder",
-   "commit": "e21f1bc2eaa6a3fcd34d3c2595b995b5de5d298d",
-   "evidence": "docs/v0.1.0/evidence/orders/Y01/README.md",
-   "open": "people: at least 20 first time developers",
-   "reviewer": "y01-reviewer"
-  },
-  "Y02": {
-   "at": "2026-12-30T17:01:32Z",
-   "author": "y02-builder",
-   "commit": "a3ca842c0a72c199c697487dfff64b8980004dea",
-   "evidence": "docs/v0.1.0/evidence/orders/Y02/README.md",
-   "open": "hardware: a slow phone and an iPhone with Safari",
-   "reviewer": "y02-reviewer"
-  },
-  "Y05": {
-   "at": "2026-12-30T22:50:51Z",
-   "author": "y05-builder",
-   "commit": "311b1caea33851aad3a74e810c387971de67fc74",
-   "evidence": "docs/v0.1.0/evidence/orders/Y05/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: Raised bar #1 quiet-host live native <1% recording overhead not measured (offline SLMRUN02/SLMRNG01 derivation is 0.00%; JS proof harness measured +18.20% median on 15us reads and +10.08% median on local APFS SQLite writes, spread -27.28%..+33.73%; two-service proof and Relay endpoints are manual JS instrumentation, not zero-code-change native Slime); Raised bar #2 20/20 planted-slow-spot suite uses synthetic ProfileTrace structs rather than 20 compiled/replayed Slime programs, and hardware PMU cache + live GPU timestamp capture remain open for G10; live container daemon / cloud request-driven host execution and apps/relay/verify.mjs browser run (relay.wasm unbuilt) not run here; cross-OS CI pending (3 checks pending on R3); pre-existing unrelated cli_command_goldens expand memory_bytes mismatch (25192 vs 10084) and 3 Rust 1.100.1 clippy lints (privacy/crypto.rs:551, world/replicated_store.rs:2575, v05_cli.rs:416) untouched",
-   "reviewer": "y05-reviewer",
-   "second": "y05-second-reviewer"
-  },
-  "Z01": {
-   "at": "2026-12-30T16:11:08Z",
-   "author": "z01-builder",
-   "commit": "f2e20845f0a85a2dbb3afcfdcbdf1de258cfee70",
-   "evidence": "docs/v0.1.0/evidence/orders/Z01/README.md",
-   "missed": true,
-   "open": "MISSED TARGET: Proof bar (90% unedited fns, all translated tests pass, speed <= 5%) not yet met: SLIME-26 (1,298 files) has 1,218/1,298 (93.84%) zero E01xx, 5,432/9,665 (56.20%) honest M-clean prod fns, 22,420/22,453 (99.85%) comments, 0/26 whole-pkg slime check/tests; OPEN-100 (1,253 files) has 1,081/1,253 (86.27%) zero E01xx, 10,372/17,553 (59.09%) honest M-clean prod fns, 8,434 macros expanded, 84,930/87,139 (97.46%) comments, 0/100 whole-pkg slime check/tests; slime-syntax (53 files) has 241/329 (73.25%) M-clean, 984/984 comments, 3 resolve/name diags (2x E0202, 1x E0212); 3-kernel native parity matches outputs 6/6, meeting <= 5% on fib_iter (-15.78% macOS, -2.20% Linux) and macOS wrap_mix (+0.31%), missing on Linux wrap_mix (+10.43%) and checked collatz (+33.30% macOS, +75.69% Linux). For owner decision.",
-   "reviewer": "z01-reviewer",
-   "second": "z01-second-reviewer"
-  }
- },
- "review": {
-  "G07": {
-   "agent": "g07-builder",
-   "branch": "v0.1.0/work/G07-fuse-stages-and-reuse-resident-memory",
-   "commit": "f3564e5e5490f18b5748246310137e52fe918895",
-   "evidence": "docs/v0.1.0/evidence/orders/G07/README.md",
-   "since": "2026-12-31T00:30:33Z",
-   "submitted": "2026-12-31T00:30:38Z",
-   "writes": [
-    "crates/slime-gpu/src/backend.rs",
-    "crates/slime-gpu/src/lib.rs",
-    "crates/slime-gpu/src/resources/mod.rs",
-    "crates/slime-gpu/tests/g07_resident_render.rs",
-    "crates/slime-llvm/src/facts/proved.rs",
-    "crates/slime-llvm/src/ops/term.rs",
-    "crates/slime-lower/examples/g07_native_bench.rs",
-    "crates/slime-lower/tests/g07_fusion_and_memory.rs",
-    "crates/slime-mir/src/graph",
-    "crates/slime-vm/src/compute_graph.rs",
-    "crates/slime-vm/src/compute_graph_plan.rs",
-    "crates/slime-vm/src/lib.rs"
-   ]
-  },
-  "L12": {
-   "agent": "l12-builder",
-   "branch": "v0.1.0/work/L12-freeze-the-language-users-actually-learn",
-   "commit": "eab1a63e2cfeddaa252535bdc49ccec86d26fac9",
-   "evidence": "docs/v0.1.0/evidence/orders/L12/README.md",
-   "since": "2026-12-31T00:20:41Z",
-   "submitted": "2026-12-31T01:40:25Z",
-   "writes": [
-    "crates/slime-cli/src/fix.rs",
-    "crates/slime-cli/tests/l12_edition_migration.rs",
-    "crates/slime-db/src/workspace.rs",
-    "crates/slime-diagnostics/src/diagnostic.rs",
-    "crates/slime-diagnostics/src/explain.rs",
-    "crates/slime-diagnostics/src/fix.rs",
-    "crates/slime-mir/src/passes/verify/mod.rs",
-    "crates/slime-mir/src/passes/verify/statement.rs",
-    "crates/slime-mir/src/passes/verify/terminator.rs",
-    "docs/spec",
-    "docs/v0.1.0/evidence/orders/L12",
-    "skills/slime/SKILL.md",
-    "tools/check_docs_codeblocks.sh",
-    "tools/ci.sh",
-    "tools/spec_facts.py",
-    "tools/tests/test_spec_facts.py"
-   ]
-  },
-  "Y08": {
-   "agent": "y08-builder",
-   "branch": "v0.1.0/work/Y08-bring-scripting-and-automation-into-the",
-   "commit": "678788500a812a08bfac03265cd53dcba8751add",
-   "evidence": "docs/v0.1.0/evidence/orders/Y08/README.md",
-   "since": "2026-12-31T00:28:07Z",
-   "submitted": "2026-12-31T00:40:04Z",
-   "writes": [
-    "contracts/v007_ops.toml",
-    "crates/slime-cli/src/cap_providers.rs",
-    "crates/slime-cli/src/child_scope.rs",
-    "crates/slime-cli/src/commands/completions",
-    "crates/slime-cli/src/commands/notebook",
-    "crates/slime-cli/src/commands/repl",
-    "crates/slime-cli/src/commands/script",
-    "crates/slime-cli/src/main.rs",
-    "crates/slime-cli/src/scripting",
-    "crates/slime-cli/tests/golden/commands/completions",
-    "crates/slime-cli/tests/golden/commands/notebook",
-    "crates/slime-cli/tests/golden/commands/repl",
-    "crates/slime-cli/tests/golden/commands/script",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/y08_scripting_e2e.rs",
-    "crates/slime-io/src/os.rs",
-    "crates/slime-llvm/src/calls/cap_call.rs",
-    "crates/slime-llvm/src/calls/cap_symbols.rs",
-    "crates/slime-mir/src/trusted/mod.rs",
-    "docs/v0.1.0/evidence/orders/Y08",
-    "runtime/contracts/check_contracts.py",
-    "runtime/slime-rt-io/slime_cap_process.c"
-   ]
-  }
- }
 }
