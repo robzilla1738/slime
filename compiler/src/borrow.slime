@@ -1,0 +1,655 @@
+//! Ownership and borrow checker for Slime.
+//! Enforces:
+//! - E0401: use after move of non-copy value (`take`, move-assign, move-call)
+//! - E0402: mutation of immutable binding (`x = ...`, `x.f = ...`, `mut x`)
+//! - E0403: moving or mutating an owner while a derived view is still used later
+//! - E0404: moving an outer non-copy binding inside a loop
+//! - E0405: duplicate `mut` argument aliasing the same binding in a single call
+
+use crate.token.{Diag, diag_new}
+use crate.ast.{
+    Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind,
+}
+use crate.resolve.{ResolvedProgram}
+use crate.check.{CheckResult, is_copy_primitive, ty_to_str}
+
+struct LocalState {
+    name: String,
+    is_mut: bool,
+    is_copy: bool,
+    moved: bool,
+    scope_depth: u32,
+    loop_depth: u32,
+    view_of: String,
+    last_use_pos: u32,
+}
+
+struct BorrowCtx {
+    locals: Vec<LocalState>,
+    scope_depth: u32,
+    loop_depth: u32,
+    diags: Vec<Diag>,
+}
+
+fn is_copy_type_name(prog: ResolvedProgram, ty: str) -> bool {
+    if is_copy_primitive(ty) { return true }
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        if prog.syms[i].name.as_str() == ty {
+            let mut mi = 0usize
+            while mi < prog.mods.len() {
+                if prog.mods[mi].name.as_str() == prog.syms[i].mod_name.as_str() {
+                    return prog.mods[mi].ast.items[prog.syms[i].item_id.to_usize()].is_copy
+                }
+                mi += 1usize
+            }
+        }
+        i += 1usize
+    }
+    false
+}
+
+fn find_local(ctx: BorrowCtx, name: str) -> Option<usize> {
+    let mut i = ctx.locals.len()
+    while i > 0usize {
+        i -= 1usize
+        if ctx.locals[i].name.as_str() == name { return Some(i) }
+    }
+    None
+}
+
+fn root_ident_of_expr(ast: Ast, eid: u32) -> Option<String> {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return None }
+    let eu = eid.to_usize()
+    match ast.exprs[eu].kind {
+        .Path => Some(ast.exprs[eu].text.clone()),
+        .Field => root_ident_of_expr(ast, ast.exprs[eu].a),
+        .Index => root_ident_of_expr(ast, ast.exprs[eu].a),
+        _ => None,
+    }
+}
+
+fn view_owner_of_init(ast: Ast, eid: u32) -> String {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.new() }
+    let eu = eid.to_usize()
+    match ast.exprs[eu].kind {
+        .MethodCall => {
+            let ms = ast.exprs[eu].text.clone()
+            let m = ms.as_str()
+            if m == "as_str" || m == "as_bytes" || m == "as_slice" || m == "as_view" {
+                match root_ident_of_expr(ast, ast.exprs[eu].a) {
+                    Some(r) => return r,
+                    None => {}
+                }
+            }
+        }
+        .Index => {
+            match root_ident_of_expr(ast, ast.exprs[eu].a) {
+                Some(r) => return r,
+                None => {}
+            }
+        }
+        _ => {}
+    }
+    String.new()
+}
+
+fn compute_last_use_pos_expr(ast: Ast, eid: u32, mut use_pos: Vec<(String, u32)>) {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return }
+    let eu = eid.to_usize()
+    let ea = ast.exprs[eu].a
+    let eb = ast.exprs[eu].b
+    let ec = ast.exprs[eu].c
+    let els = ast.exprs[eu].list_start
+    let ell = ast.exprs[eu].list_len
+    let ebool = ast.exprs[eu].bool_val
+    let een = ast.exprs[eu].end
+    match ast.exprs[eu].kind {
+        .Path => {
+            let nm = ast.exprs[eu].text.clone()
+            let mut found = false
+            let mut i = 0usize
+            while i < use_pos.len() {
+                if use_pos[i].0.as_str() == nm.as_str() {
+                    if een > use_pos[i].1 { use_pos[i].1 = een }
+                    found = true
+                    break
+                }
+                i += 1usize
+            }
+            if !found { use_pos.push((nm, een)) }
+        }
+        .Unary => { compute_last_use_pos_expr(ast, ea, mut use_pos) }
+        .Binary => { compute_last_use_pos_expr(ast, ea, mut use_pos); compute_last_use_pos_expr(ast, eb, mut use_pos) }
+        .Range => { compute_last_use_pos_expr(ast, ea, mut use_pos); compute_last_use_pos_expr(ast, eb, mut use_pos) }
+        .Call => {
+            compute_last_use_pos_expr(ast, ea, mut use_pos)
+            let mut ai = els.to_usize()
+            let ae = ai + ell.to_usize()
+            while ai < ae { compute_last_use_pos_expr(ast, ast.call_args[ai].value, mut use_pos); ai += 1usize }
+        }
+        .MethodCall => {
+            compute_last_use_pos_expr(ast, ea, mut use_pos)
+            let mut ai = els.to_usize()
+            let ae = ai + ell.to_usize()
+            while ai < ae { compute_last_use_pos_expr(ast, ast.call_args[ai].value, mut use_pos); ai += 1usize }
+        }
+        .Field => { compute_last_use_pos_expr(ast, ea, mut use_pos) }
+        .Index => { compute_last_use_pos_expr(ast, ea, mut use_pos); compute_last_use_pos_expr(ast, eb, mut use_pos) }
+        .Try => { compute_last_use_pos_expr(ast, ea, mut use_pos) }
+        .Block => { compute_last_use_pos_block(ast, ea, mut use_pos) }
+        .If => {
+            compute_last_use_pos_expr(ast, ea, mut use_pos)
+            compute_last_use_pos_expr(ast, eb, mut use_pos)
+            compute_last_use_pos_expr(ast, ec, mut use_pos)
+        }
+        .Match => {
+            compute_last_use_pos_expr(ast, ea, mut use_pos)
+            let mut ai = els.to_usize()
+            let ae = ai + ell.to_usize()
+            while ai < ae {
+                compute_last_use_pos_expr(ast, ast.match_arms[ai].guard, mut use_pos)
+                compute_last_use_pos_expr(ast, ast.match_arms[ai].body, mut use_pos)
+                ai += 1usize
+            }
+        }
+        .Loop => { compute_last_use_pos_block(ast, ea, mut use_pos) }
+        .While => { compute_last_use_pos_expr(ast, ea, mut use_pos); compute_last_use_pos_block(ast, eb, mut use_pos) }
+        .For => { compute_last_use_pos_expr(ast, ea, mut use_pos); compute_last_use_pos_block(ast, eb, mut use_pos) }
+        .Return => { compute_last_use_pos_expr(ast, ea, mut use_pos) }
+        .Break => { compute_last_use_pos_expr(ast, ea, mut use_pos) }
+        .Assert => { compute_last_use_pos_expr(ast, ea, mut use_pos); compute_last_use_pos_expr(ast, eb, mut use_pos) }
+        .Tuple => {
+            let mut i = 0u32
+            while i < ell { compute_last_use_pos_expr(ast, ast.expr_ids[(els + i).to_usize()], mut use_pos); i += 1u32 }
+        }
+        .Array => {
+            if ebool { compute_last_use_pos_expr(ast, ea, mut use_pos); compute_last_use_pos_expr(ast, eb, mut use_pos) }
+            else {
+                let mut i = 0u32
+                while i < ell { compute_last_use_pos_expr(ast, ast.expr_ids[(els + i).to_usize()], mut use_pos); i += 1u32 }
+            }
+        }
+        .StructLit => {
+            let mut fi = els.to_usize()
+            let fe = fi + ell.to_usize()
+            while fi < fe { compute_last_use_pos_expr(ast, ast.field_inits[fi].value, mut use_pos); fi += 1usize }
+        }
+        .Closure => { compute_last_use_pos_expr(ast, ea, mut use_pos) }
+        .TypeApply => { compute_last_use_pos_expr(ast, ea, mut use_pos) }
+        _ => {}
+    }
+}
+
+fn compute_last_use_pos_block(ast: Ast, bid: u32, mut use_pos: Vec<(String, u32)>) {
+    if bid == NO_NODE || bid.to_usize() >= ast.blocks.len() { return }
+    let bu = bid.to_usize()
+    let mut si = ast.blocks[bu].stmts_start.to_usize()
+    let se = si + ast.blocks[bu].stmts_len.to_usize()
+    let tail = ast.blocks[bu].tail
+    while si < se {
+        let su = ast.stmt_ids[si].to_usize()
+        let s_ex = ast.stmts[su].expr
+        let s_val = ast.stmts[su].value
+        let s_else = ast.stmts[su].else_blk
+        match ast.stmts[su].kind {
+            .Let => { compute_last_use_pos_expr(ast, s_ex, mut use_pos); compute_last_use_pos_block(ast, s_else, mut use_pos) }
+            .Assign => { compute_last_use_pos_expr(ast, s_ex, mut use_pos); compute_last_use_pos_expr(ast, s_val, mut use_pos) }
+            .Expr => { compute_last_use_pos_expr(ast, s_ex, mut use_pos) }
+            .Defer => { compute_last_use_pos_expr(ast, s_ex, mut use_pos) }
+            .ErrDefer => { compute_last_use_pos_expr(ast, s_ex, mut use_pos) }
+            _ => {}
+        }
+        si += 1usize
+    }
+    compute_last_use_pos_expr(ast, tail, mut use_pos)
+}
+
+fn lookup_last_use(use_pos: [(String, u32)], name: str) -> u32 {
+    let mut i = 0usize
+    while i < use_pos.len() {
+        if use_pos[i].0.as_str() == name { return use_pos[i].1 }
+        i += 1usize
+    }
+    0u32
+}
+
+fn has_live_view(ctx: BorrowCtx, owner: str, at_pos: u32) -> bool {
+    let mut i = 0usize
+    while i < ctx.locals.len() {
+        if ctx.locals[i].view_of.as_str() == owner && ctx.locals[i].last_use_pos > at_pos { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn check_move_or_mut(mut ctx: BorrowCtx, name: str, is_move: bool, start: u32, end: u32) {
+    if has_live_view(ctx, name, end) {
+        let mut msg = String.from("cannot move or mutate `")
+        msg.push_str(name); msg.push_str("` while a borrowed view of it is still used later")
+        ctx.diags.push(diag_new("E0403", msg.as_str(), start, end))
+    }
+    match find_local(ctx, name) {
+        Some(idx) => {
+            if ctx.locals[idx].moved {
+                let mut msg = String.from("use of moved value `")
+                msg.push_str(name); msg.push_str("`")
+                ctx.diags.push(diag_new("E0401", msg.as_str(), start, end))
+            }
+            if is_move && !ctx.locals[idx].is_copy {
+                if ctx.loop_depth > ctx.locals[idx].loop_depth {
+                    let mut msg = String.from("cannot move outer non-copy binding `")
+                    msg.push_str(name); msg.push_str("` inside a loop")
+                    ctx.diags.push(diag_new("E0404", msg.as_str(), start, end))
+                }
+                ctx.locals[idx].moved = true
+            }
+        }
+        None => {}
+    }
+}
+
+fn snapshot_moved(ctx: BorrowCtx) -> Vec<bool> {
+    let mut snap: Vec<bool> = Vec.with_capacity(ctx.locals.len())
+    let mut i = 0usize
+    while i < ctx.locals.len() { snap.push(ctx.locals[i].moved); i += 1usize }
+    snap
+}
+
+fn restore_moved(mut ctx: BorrowCtx, snap: [bool]) {
+    let mut i = 0usize
+    while i < snap.len() && i < ctx.locals.len() { ctx.locals[i].moved = snap[i]; i += 1usize }
+}
+
+fn merge_moved(mut ctx: BorrowCtx, other: [bool]) {
+    let mut i = 0usize
+    while i < other.len() && i < ctx.locals.len() {
+        if other[i] { ctx.locals[i].moved = true }
+        i += 1usize
+    }
+}
+
+fn expr_always_diverges(ast: Ast, eid: u32) -> bool {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return false }
+    let eu = eid.to_usize()
+    match ast.exprs[eu].kind {
+        .Return => true,
+        .Break => true,
+        .Continue => true,
+        .Loop => true,
+        .Block => {
+            let bid = ast.exprs[eu].a.to_usize()
+            if bid >= ast.blocks.len() { return false }
+            let tail = ast.blocks[bid].tail
+            if tail != NO_NODE && expr_always_diverges(ast, tail) { return true }
+            let s0 = ast.blocks[bid].stmts_start.to_usize()
+            let sl = ast.blocks[bid].stmts_len.to_usize()
+            if sl > 0usize {
+                let last_s = ast.stmt_ids[s0 + sl - 1usize].to_usize()
+                match ast.stmts[last_s].kind {
+                    .Expr => return expr_always_diverges(ast, ast.stmts[last_s].expr),
+                    _ => {}
+                }
+            }
+            false
+        }
+        .If => {
+            ast.exprs[eu].c != NO_NODE && expr_always_diverges(ast, ast.exprs[eu].b) && expr_always_diverges(ast, ast.exprs[eu].c)
+        }
+        _ => false,
+    }
+}
+
+fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eid: u32, use_pos: [(String, u32)]) {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return }
+    let eu = eid.to_usize()
+    let ea = ast.exprs[eu].a
+    let eb = ast.exprs[eu].b
+    let ec = ast.exprs[eu].c
+    let els = ast.exprs[eu].list_start
+    let ell = ast.exprs[eu].list_len
+    let ebool = ast.exprs[eu].bool_val
+    let est = ast.exprs[eu].start
+    let een = ast.exprs[eu].end
+    match ast.exprs[eu].kind {
+        .Path => {
+            let nm = ast.exprs[eu].text.clone()
+            match find_local(ctx, nm.as_str()) {
+                Some(idx) => {
+                    if ctx.locals[idx].moved {
+                        let mut msg = String.from("use of moved value `")
+                        msg.push_str(nm.as_str()); msg.push_str("`")
+                        ctx.diags.push(diag_new("E0401", msg.as_str(), est, een))
+                    }
+                }
+                None => {}
+            }
+        }
+        .Unary => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+        .Binary => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos); borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos) }
+        .Range => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos); borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos) }
+        .Call => {
+            borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+            let mut mut_roots: Vec<String> = Vec.new()
+            let mut ai = els.to_usize()
+            let ae = ai + ell.to_usize()
+            while ai < ae {
+                let am = ast.call_args[ai].mode
+                let av = ast.call_args[ai].value
+                let ast_s = ast.call_args[ai].start
+                let ast_e = ast.call_args[ai].end
+                match am {
+                    .Mut => match root_ident_of_expr(ast, av) {
+                        Some(rn) => {
+                            let mut di = 0usize
+                            while di < mut_roots.len() {
+                                if mut_roots[di].as_str() == rn.as_str() {
+                                    let mut msg = String.from("cannot pass `")
+                                    msg.push_str(rn.as_str()); msg.push_str("` as `mut` more than once in the same call")
+                                    ctx.diags.push(diag_new("E0405", msg.as_str(), ast_s, ast_e))
+                                }
+                                di += 1usize
+                            }
+                            mut_roots.push(rn.clone())
+                            match find_local(ctx, rn.as_str()) {
+                                Some(li) => {
+                                    if !ctx.locals[li].is_mut {
+                                        let mut msg = String.from("cannot borrow immutable binding `")
+                                        msg.push_str(rn.as_str()); msg.push_str("` as `mut`")
+                                        ctx.diags.push(diag_new("E0402", msg.as_str(), ast_s, ast_e))
+                                    }
+                                }
+                                None => {}
+                            }
+                            check_move_or_mut(mut ctx, rn.as_str(), false, ast_s, ast_e)
+                        }
+                        None => {}
+                    },
+                    .Take => match root_ident_of_expr(ast, av) {
+                        Some(rn) => { check_move_or_mut(mut ctx, rn.as_str(), true, ast_s, ast_e) }
+                        None => {}
+                    },
+                    .Read => { borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos) }
+                }
+                ai += 1usize
+            }
+        }
+        .MethodCall => {
+            borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+            let mut ai = els.to_usize()
+            let ae = ai + ell.to_usize()
+            while ai < ae {
+                let am = ast.call_args[ai].mode
+                let av = ast.call_args[ai].value
+                let ast_s = ast.call_args[ai].start
+                let ast_e = ast.call_args[ai].end
+                match am {
+                    .Take => match root_ident_of_expr(ast, av) {
+                        Some(rn) => { check_move_or_mut(mut ctx, rn.as_str(), true, ast_s, ast_e) }
+                        None => {}
+                    },
+                    .Mut => match root_ident_of_expr(ast, av) {
+                        Some(rn) => {
+                            match find_local(ctx, rn.as_str()) {
+                                Some(li) => {
+                                    if !ctx.locals[li].is_mut {
+                                        ctx.diags.push(diag_new("E0402", "cannot pass immutable binding as `mut`", ast_s, ast_e))
+                                    }
+                                }
+                                None => {}
+                            }
+                            check_move_or_mut(mut ctx, rn.as_str(), false, ast_s, ast_e)
+                        }
+                        None => {}
+                    },
+                    .Read => { borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos) }
+                }
+                ai += 1usize
+            }
+        }
+        .Field => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+        .Index => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos); borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos) }
+        .Try => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+        .Block => { borrow_block(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+        .If => {
+            borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+            let before = snapshot_moved(ctx)
+            borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos)
+            let after_then = snapshot_moved(ctx)
+            let then_div = expr_always_diverges(ast, eb)
+            restore_moved(mut ctx, before.as_slice())
+            let else_div = ec != NO_NODE && expr_always_diverges(ast, ec)
+            if ec != NO_NODE { borrow_expr(prog, checked, mod_off, ast, mut ctx, ec, use_pos) }
+            if then_div && !else_div {
+                // Only `else` (or fallthrough) continues past this `if`.
+            } else if !then_div && else_div {
+                restore_moved(mut ctx, after_then.as_slice())
+            } else if !then_div && !else_div {
+                merge_moved(mut ctx, after_then.as_slice())
+            }
+        }
+        .Match => {
+            borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+            let before = snapshot_moved(ctx)
+            let mut merged = snapshot_moved(ctx)
+            let mut any_live = false
+            let mut ai = els.to_usize()
+            let ae = ai + ell.to_usize()
+            while ai < ae {
+                restore_moved(mut ctx, before.as_slice())
+                let ag = ast.match_arms[ai].guard
+                let ab = ast.match_arms[ai].body
+                if ag != NO_NODE { borrow_expr(prog, checked, mod_off, ast, mut ctx, ag, use_pos) }
+                borrow_expr(prog, checked, mod_off, ast, mut ctx, ab, use_pos)
+                if !expr_always_diverges(ast, ab) {
+                    any_live = true
+                    let mut mi = 0usize
+                    while mi < ctx.locals.len() && mi < merged.len() {
+                        if ctx.locals[mi].moved { merged[mi] = true }
+                        mi += 1usize
+                    }
+                }
+                ai += 1usize
+            }
+            if any_live { restore_moved(mut ctx, merged.as_slice()) }
+            else { restore_moved(mut ctx, before.as_slice()) }
+        }
+        .Loop => { ctx.loop_depth += 1u32; borrow_block(prog, checked, mod_off, ast, mut ctx, ea, use_pos); ctx.loop_depth -= 1u32 }
+        .While => {
+            borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+            ctx.loop_depth += 1u32; borrow_block(prog, checked, mod_off, ast, mut ctx, eb, use_pos); ctx.loop_depth -= 1u32
+        }
+        .For => {
+            borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+            ctx.loop_depth += 1u32; borrow_block(prog, checked, mod_off, ast, mut ctx, eb, use_pos); ctx.loop_depth -= 1u32
+        }
+        .Return => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+        .Break => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+        .Assert => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos); borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos) }
+        .Tuple => {
+            let mut i = 0u32
+            while i < ell { borrow_expr(prog, checked, mod_off, ast, mut ctx, ast.expr_ids[(els + i).to_usize()], use_pos); i += 1u32 }
+        }
+        .Array => {
+            if ebool { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos); borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos) }
+            else {
+                let mut i = 0u32
+                while i < ell { borrow_expr(prog, checked, mod_off, ast, mut ctx, ast.expr_ids[(els + i).to_usize()], use_pos); i += 1u32 }
+            }
+        }
+        .StructLit => {
+            let mut fi = els.to_usize()
+            let fe = fi + ell.to_usize()
+            while fi < fe { borrow_expr(prog, checked, mod_off, ast, mut ctx, ast.field_inits[fi].value, use_pos); fi += 1usize }
+        }
+        .Closure => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+        .TypeApply => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+        _ => {}
+    }
+}
+
+fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, bid: u32, use_pos: [(String, u32)]) {
+    if bid == NO_NODE || bid.to_usize() >= ast.blocks.len() { return }
+    ctx.scope_depth += 1u32
+    let bu = bid.to_usize()
+    let mut si = ast.blocks[bu].stmts_start.to_usize()
+    let se = si + ast.blocks[bu].stmts_len.to_usize()
+    let tail = ast.blocks[bu].tail
+    while si < se {
+        let su = ast.stmt_ids[si].to_usize()
+        let s_mut = ast.stmts[su].is_mut
+        let s_pat = ast.stmts[su].pat
+        let s_ty = ast.stmts[su].ty
+        let s_ex = ast.stmts[su].expr
+        let s_val = ast.stmts[su].value
+        let s_else = ast.stmts[su].else_blk
+        let s_st = ast.stmts[su].start
+        let s_en = ast.stmts[su].end
+        match ast.stmts[su].kind {
+            .Let => {
+                borrow_expr(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos)
+                let view_owner = view_owner_of_init(ast, s_ex)
+                let init_u = s_ex.to_usize()
+                let init_k = ast.exprs[init_u].kind
+                match init_k {
+                    .Path => {
+                        let inm = ast.exprs[init_u].text.clone()
+                        match find_local(ctx, inm.as_str()) {
+                            Some(li) => {
+                                if !ctx.locals[li].is_copy {
+                                    check_move_or_mut(mut ctx, inm.as_str(), true, ast.exprs[init_u].start, ast.exprs[init_u].end)
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    _ => {}
+                }
+                let pu = s_pat.to_usize()
+                match ast.pats[pu].kind {
+                    .Ident => {
+                        let pnm = ast.pats[pu].name.clone()
+                        let mut ty_name = if s_ty != NO_NODE { ty_to_str(ast, s_ty) } else { String.from("unknown") }
+                        if ty_name.as_str() == "unknown" && s_ex != NO_NODE {
+                            let idx_t = mod_off + s_ex.to_usize()
+                            if idx_t < checked.expr_types.len() {
+                                ty_name = checked.expr_types[idx_t].clone()
+                            }
+                        }
+                        let copy_flag = if ty_name.as_str() == "unknown" {
+                            match init_k {
+                                .Int => true, .Float => true, .Bool => true, .Char => true, .Str => true,
+                                _ => view_owner.len() > 0usize,
+                            }
+                        } else { is_copy_type_name(prog, ty_name.as_str()) }
+                        let lu = lookup_last_use(use_pos, pnm.as_str())
+                        ctx.locals.push(LocalState {
+                            name: pnm, is_mut: s_mut, is_copy: copy_flag, moved: false,
+                            scope_depth: ctx.scope_depth, loop_depth: ctx.loop_depth,
+                            view_of: view_owner, last_use_pos: lu,
+                        })
+                    }
+                    _ => {}
+                }
+                if s_else != NO_NODE { borrow_block(prog, checked, mod_off, ast, mut ctx, s_else, use_pos) }
+            }
+            .Assign => {
+                borrow_expr(prog, checked, mod_off, ast, mut ctx, s_val, use_pos)
+                match root_ident_of_expr(ast, s_ex) {
+                    Some(rn) => match find_local(ctx, rn.as_str()) {
+                        Some(li) => {
+                            if !ctx.locals[li].is_mut {
+                                let mut msg = String.from("cannot assign to immutable binding `")
+                                msg.push_str(rn.as_str()); msg.push_str("`")
+                                ctx.diags.push(diag_new("E0402", msg.as_str(), s_st, s_en))
+                            }
+                            match ast.exprs[s_ex.to_usize()].kind {
+                                .Path => {
+                                    if has_live_view(ctx, rn.as_str(), s_en) {
+                                        ctx.diags.push(diag_new("E0403", "cannot mutate owner while a derived view is still used later", s_st, s_en))
+                                    }
+                                    ctx.locals[li].moved = false
+                                }
+                                _ => { check_move_or_mut(mut ctx, rn.as_str(), false, s_st, s_en) }
+                            }
+                        }
+                        None => {}
+                    },
+                    None => {}
+                }
+            }
+            .Expr => { borrow_expr(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos) }
+            .Defer => { borrow_expr(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos) }
+            .ErrDefer => { borrow_expr(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos) }
+            _ => {}
+        }
+        si += 1usize
+    }
+    borrow_expr(prog, checked, mod_off, ast, mut ctx, tail, use_pos)
+    while ctx.locals.len() > 0usize {
+        let last = ctx.locals.len() - 1usize
+        if ctx.locals[last].scope_depth >= ctx.scope_depth { let _ = ctx.locals.pop() } else { break }
+    }
+    ctx.scope_depth -= 1u32
+}
+
+fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, iu: usize, self_ty: str) {
+    let body = ast.items[iu].body
+    if body == NO_NODE { return }
+    ctx.locals.clear()
+    ctx.scope_depth = 1u32
+    ctx.loop_depth = 0u32
+    let mut use_pos: Vec<(String, u32)> = Vec.new()
+    compute_last_use_pos_block(ast, body, mut use_pos)
+    let mut pi = ast.items[iu].params_start.to_usize()
+    let pe = pi + ast.items[iu].params_len.to_usize()
+    while pi < pe {
+        let is_mut = match ast.params[pi].mode { .Mut => true, _ => false }
+        let pnm = ast.params[pi].name.clone()
+        let ty_name = if ast.params[pi].is_self && ast.params[pi].ty == NO_NODE {
+            String.from(self_ty)
+        } else {
+            ty_to_str(ast, ast.params[pi].ty)
+        }
+        ctx.locals.push(LocalState {
+            name: pnm.clone(), is_mut: is_mut, is_copy: is_copy_type_name(prog, ty_name.as_str()),
+            moved: false, scope_depth: 1u32, loop_depth: 0u32,
+            view_of: String.new(), last_use_pos: lookup_last_use(use_pos.as_slice(), pnm.as_str()),
+        })
+        pi += 1usize
+    }
+    borrow_block(prog, checked, mod_off, ast, mut ctx, body, use_pos.as_slice())
+}
+
+pub fn borrow_check_program(prog: ResolvedProgram, checked: CheckResult) -> Vec<Diag> {
+    let mut ctx = BorrowCtx { locals: Vec.new(), scope_depth: 0u32, loop_depth: 0u32, diags: Vec.new() }
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let mod_off = if mi < checked.mod_type_offsets.len() { checked.mod_type_offsets[mi].to_usize() } else { 0usize }
+        let mut ti = 0usize
+        while ti < prog.mods[mi].ast.top_items.len() {
+            let iu = prog.mods[mi].ast.top_items[ti].to_usize()
+            match prog.mods[mi].ast.items[iu].kind {
+                .Fn => { borrow_fn(prog, checked, mod_off, prog.mods[mi].ast, mut ctx, iu, "") }
+                .Test => { borrow_fn(prog, checked, mod_off, prog.mods[mi].ast, mut ctx, iu, "") }
+                .Impl => {
+                    let owner = prog.mods[mi].ast.items[iu].name.clone()
+                    let mut ii = prog.mods[mi].ast.items[iu].items_start.to_usize()
+                    let ie = ii + prog.mods[mi].ast.items[iu].items_len.to_usize()
+                    while ii < ie {
+                        let mu = prog.mods[mi].ast.item_ids[ii].to_usize()
+                        match prog.mods[mi].ast.items[mu].kind {
+                            .Fn => { borrow_fn(prog, checked, mod_off, prog.mods[mi].ast, mut ctx, mu, owner.as_str()) }
+                            _ => {}
+                        }
+                        ii += 1usize
+                    }
+                }
+                _ => {}
+            }
+            ti += 1usize
+        }
+        mi += 1usize
+    }
+    ctx.diags
+}
