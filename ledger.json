@@ -1194,6 +1194,16 @@
    "reviewer": "helium-cedar",
    "second": "helium-spruce"
   },
+  "X09": {
+   "at": "2026-12-31T21:57:24Z",
+   "author": "helium-k02",
+   "commit": "3ed02b489eda978ab099923bcc6d84e1e56aac6e",
+   "evidence": "docs/v0.1.0/evidence/orders/X09/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: compiled native Slime batch=32 timing parity vs tuned C++20/NEON (A19); energy telemetry unavailable unprivileged (powermetrics requires root); non-Apple GPU / Linux / Windows hosts (A21); fleet-wide scorecard gates",
+   "reviewer": "helium-aspen",
+   "second": "helium-cedar"
+  },
   "X10": {
    "at": "2026-12-30T23:57:58Z",
    "author": "x10-builder",
@@ -1359,19 +1369,6 @@
     "apps/orbit",
     "docs/v0.1.0/evidence/orders/X06",
     "tools/bundle_web.mjs"
-   ]
-  },
-  "X09": {
-   "agent": "helium-k02",
-   "branch": "v0.1.0/work/X09-run-on-device-inference-and-science",
-   "commit": "c93d4617b5ce4e23c7711dc656ee65f5dd64ae0d",
-   "evidence": "docs/v0.1.0/evidence/orders/X09/README.md",
-   "since": "2026-12-31T21:37:43Z",
-   "submitted": "2026-12-31T21:51:23Z",
-   "writes": [
-    "bench/v010/x09",
-    "docs/v0.1.0/evidence/orders/X09",
-    "packages/edge_science"
    ]
   },
   "Y06": {
