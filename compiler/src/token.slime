@@ -1,0 +1,571 @@
+//! Lexical tokens, exact 36-keyword table, and preserved trivia for Slime.
+//! Mirrors `crates/slime-syntax/src/token.rs`.
+
+/// Language edition controlling syntax and diagnostic rules.
+@copy
+pub enum Edition {
+    V04,
+    V05,
+}
+
+impl Edition {
+    pub fn as_str(self) -> str {
+        match self {
+            .V04 => "0.4",
+            .V05 => "0.5",
+        }
+    }
+
+    pub fn is_v05(self) -> bool {
+        match self {
+            .V04 => false,
+            .V05 => true,
+        }
+    }
+}
+
+/// Kind of non-semantic lexical trivia preserved for formatting and tooling.
+@copy
+pub enum TriviaKind {
+    Whitespace,
+    Newline,
+    LineComment,
+    DocComment,
+    InnerDocComment,
+    BlockComment,
+}
+
+impl TriviaKind {
+    pub fn name(self) -> str {
+        match self {
+            .Whitespace => "Whitespace",
+            .Newline => "Newline",
+            .LineComment => "LineComment",
+            .DocComment => "DocComment",
+            .InnerDocComment => "InnerDocComment",
+            .BlockComment => "BlockComment",
+        }
+    }
+
+    pub fn is_comment(self) -> bool {
+        match self {
+            .LineComment => true,
+            .DocComment => true,
+            .InnerDocComment => true,
+            .BlockComment => true,
+            _ => false,
+        }
+    }
+}
+
+/// Radix of an integer literal.
+@copy
+pub enum IntBase {
+    Decimal,
+    Binary,
+    Octal,
+    Hex,
+}
+
+impl IntBase {
+    pub fn name(self) -> str {
+        match self {
+            .Decimal => "Decimal",
+            .Binary => "Binary",
+            .Octal => "Octal",
+            .Hex => "Hex",
+        }
+    }
+
+    pub fn prefix(self) -> str {
+        match self {
+            .Decimal => "",
+            .Binary => "0b",
+            .Octal => "0o",
+            .Hex => "0x",
+        }
+    }
+
+    pub fn radix(self) -> u32 {
+        match self {
+            .Binary => 2u32,
+            .Octal => 8u32,
+            .Decimal => 10u32,
+            .Hex => 16u32,
+        }
+    }
+}
+
+/// Exact byte span in a source file.
+@copy
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// A preserved trivia slice with exact byte span.
+pub struct Trivia {
+    pub kind: TriviaKind,
+    pub start: u32,
+    pub end: u32,
+    pub text: String,
+}
+
+/// Flat token kind discriminant covering every token in `TokenKind`.
+@copy
+pub enum TokenKind {
+    Ident,
+    Label,
+    Mod,
+    Use,
+    Pub,
+    Fn,
+    Struct,
+    Enum,
+    Trait,
+    Impl,
+    Type,
+    Capability,
+    Const,
+    Extern,
+    Test,
+    Let,
+    Mut,
+    Take,
+    If,
+    Else,
+    Match,
+    For,
+    In,
+    While,
+    Loop,
+    Break,
+    Continue,
+    Return,
+    Defer,
+    ErrDefer,
+    Assert,
+    Where,
+    Uses,
+    With,
+    SelfLower,
+    SelfUpper,
+    True,
+    False,
+    Int,
+    Float,
+    StrLit,
+    RawStrLit,
+    CharLit,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Semi,
+    Colon,
+    Dot,
+    DotDot,
+    DotDotEq,
+    Arrow,
+    FatArrow,
+    At,
+    AtBang,
+    Question,
+    Underscore,
+    Plus,
+    PlusEq,
+    Minus,
+    MinusEq,
+    Star,
+    StarEq,
+    Slash,
+    SlashEq,
+    Percent,
+    PercentEq,
+    Eq,
+    EqEq,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Bang,
+    AmpAmp,
+    PipePipe,
+    Amp,
+    AmpEq,
+    Pipe,
+    PipeEq,
+    Caret,
+    CaretEq,
+    Tilde,
+    Shl,
+    ShlEq,
+    Shr,
+    ShrEq,
+    ErrTok,
+    Eof,
+}
+
+/// Looks up one of the exact 36 Slime keywords.
+pub fn lookup_keyword(word: str) -> Option<TokenKind> {
+    if word == "assert" { return Some(.Assert) }
+    if word == "break" { return Some(.Break) }
+    if word == "capability" { return Some(.Capability) }
+    if word == "const" { return Some(.Const) }
+    if word == "continue" { return Some(.Continue) }
+    if word == "defer" { return Some(.Defer) }
+    if word == "else" { return Some(.Else) }
+    if word == "enum" { return Some(.Enum) }
+    if word == "errdefer" { return Some(.ErrDefer) }
+    if word == "extern" { return Some(.Extern) }
+    if word == "false" { return Some(.False) }
+    if word == "fn" { return Some(.Fn) }
+    if word == "for" { return Some(.For) }
+    if word == "if" { return Some(.If) }
+    if word == "impl" { return Some(.Impl) }
+    if word == "in" { return Some(.In) }
+    if word == "let" { return Some(.Let) }
+    if word == "loop" { return Some(.Loop) }
+    if word == "match" { return Some(.Match) }
+    if word == "mod" { return Some(.Mod) }
+    if word == "mut" { return Some(.Mut) }
+    if word == "pub" { return Some(.Pub) }
+    if word == "return" { return Some(.Return) }
+    if word == "self" { return Some(.SelfLower) }
+    if word == "Self" { return Some(.SelfUpper) }
+    if word == "struct" { return Some(.Struct) }
+    if word == "take" { return Some(.Take) }
+    if word == "test" { return Some(.Test) }
+    if word == "trait" { return Some(.Trait) }
+    if word == "true" { return Some(.True) }
+    if word == "type" { return Some(.Type) }
+    if word == "use" { return Some(.Use) }
+    if word == "uses" { return Some(.Uses) }
+    if word == "where" { return Some(.Where) }
+    if word == "while" { return Some(.While) }
+    if word == "with" { return Some(.With) }
+    None
+}
+
+pub fn token_kind_name(kind: TokenKind) -> str {
+    match kind {
+        .Ident => "Ident",
+        .Label => "Label",
+        .Mod => "Mod",
+        .Use => "Use",
+        .Pub => "Pub",
+        .Fn => "Fn",
+        .Struct => "Struct",
+        .Enum => "Enum",
+        .Trait => "Trait",
+        .Impl => "Impl",
+        .Type => "Type",
+        .Capability => "Capability",
+        .Const => "Const",
+        .Extern => "Extern",
+        .Test => "Test",
+        .Let => "Let",
+        .Mut => "Mut",
+        .Take => "Take",
+        .If => "If",
+        .Else => "Else",
+        .Match => "Match",
+        .For => "For",
+        .In => "In",
+        .While => "While",
+        .Loop => "Loop",
+        .Break => "Break",
+        .Continue => "Continue",
+        .Return => "Return",
+        .Defer => "Defer",
+        .ErrDefer => "ErrDefer",
+        .Assert => "Assert",
+        .Where => "Where",
+        .Uses => "Uses",
+        .With => "With",
+        .SelfLower => "SelfLower",
+        .SelfUpper => "SelfUpper",
+        .True => "True",
+        .False => "False",
+        .Int => "Int",
+        .Float => "Float",
+        .StrLit => "String",
+        .RawStrLit => "RawString",
+        .CharLit => "Char",
+        .LParen => "LParen",
+        .RParen => "RParen",
+        .LBrace => "LBrace",
+        .RBrace => "RBrace",
+        .LBracket => "LBracket",
+        .RBracket => "RBracket",
+        .Comma => "Comma",
+        .Semi => "Semi",
+        .Colon => "Colon",
+        .Dot => "Dot",
+        .DotDot => "DotDot",
+        .DotDotEq => "DotDotEq",
+        .Arrow => "Arrow",
+        .FatArrow => "FatArrow",
+        .At => "At",
+        .AtBang => "AtBang",
+        .Question => "Question",
+        .Underscore => "Underscore",
+        .Plus => "Plus",
+        .PlusEq => "PlusEq",
+        .Minus => "Minus",
+        .MinusEq => "MinusEq",
+        .Star => "Star",
+        .StarEq => "StarEq",
+        .Slash => "Slash",
+        .SlashEq => "SlashEq",
+        .Percent => "Percent",
+        .PercentEq => "PercentEq",
+        .Eq => "Eq",
+        .EqEq => "EqEq",
+        .BangEq => "BangEq",
+        .Lt => "Lt",
+        .LtEq => "LtEq",
+        .Gt => "Gt",
+        .GtEq => "GtEq",
+        .Bang => "Bang",
+        .AmpAmp => "AmpAmp",
+        .PipePipe => "PipePipe",
+        .Amp => "Amp",
+        .AmpEq => "AmpEq",
+        .Pipe => "Pipe",
+        .PipeEq => "PipeEq",
+        .Caret => "Caret",
+        .CaretEq => "CaretEq",
+        .Tilde => "Tilde",
+        .Shl => "Shl",
+        .ShlEq => "ShlEq",
+        .Shr => "Shr",
+        .ShrEq => "ShrEq",
+        .ErrTok => "Error",
+        .Eof => "Eof",
+    }
+}
+
+pub fn token_ends_stmt(kind: TokenKind) -> bool {
+    match kind {
+        .Ident => true,
+        .Label => true,
+        .Int => true,
+        .Float => true,
+        .StrLit => true,
+        .RawStrLit => true,
+        .CharLit => true,
+        .True => true,
+        .False => true,
+        .SelfLower => true,
+        .SelfUpper => true,
+        .Return => true,
+        .Break => true,
+        .Continue => true,
+        .RParen => true,
+        .RBracket => true,
+        .RBrace => true,
+        .Question => true,
+        _ => false,
+    }
+}
+
+pub fn token_is_continuation(kind: TokenKind) -> bool {
+    match kind {
+        .Dot => true,
+        .Else => true,
+        .Where => true,
+        .Comma => true,
+        .RParen => true,
+        .RBracket => true,
+        .RBrace => true,
+        _ => false,
+    }
+}
+
+pub fn token_describe(kind: TokenKind) -> str {
+    match kind {
+        .Ident => "identifier",
+        .Label => "loop label",
+        .Mod => "`mod`",
+        .Use => "`use`",
+        .Pub => "`pub`",
+        .Fn => "`fn`",
+        .Struct => "`struct`",
+        .Enum => "`enum`",
+        .Trait => "`trait`",
+        .Impl => "`impl`",
+        .Type => "`type`",
+        .Capability => "`capability`",
+        .Const => "`const`",
+        .Extern => "`extern`",
+        .Test => "`test`",
+        .Let => "`let`",
+        .Mut => "`mut`",
+        .Take => "`take`",
+        .If => "`if`",
+        .Else => "`else`",
+        .Match => "`match`",
+        .For => "`for`",
+        .In => "`in`",
+        .While => "`while`",
+        .Loop => "`loop`",
+        .Break => "`break`",
+        .Continue => "`continue`",
+        .Return => "`return`",
+        .Defer => "`defer`",
+        .ErrDefer => "`errdefer`",
+        .Assert => "`assert`",
+        .Where => "`where`",
+        .Uses => "`uses`",
+        .With => "`with`",
+        .SelfLower => "`self`",
+        .SelfUpper => "`Self`",
+        .True => "`true`",
+        .False => "`false`",
+        .Int => "integer literal",
+        .Float => "float literal",
+        .StrLit => "string literal",
+        .RawStrLit => "raw string literal",
+        .CharLit => "character literal",
+        .LParen => "`(`",
+        .RParen => "`)`",
+        .LBrace => "`{`",
+        .RBrace => "`}`",
+        .LBracket => "`[`",
+        .RBracket => "`]`",
+        .Comma => "`,`",
+        .Semi => "`;`",
+        .Colon => "`:`",
+        .Dot => "`.`",
+        .DotDot => "`..`",
+        .DotDotEq => "`..=`",
+        .Arrow => "`->`",
+        .FatArrow => "`=>`",
+        .At => "`@`",
+        .AtBang => "`@!`",
+        .Question => "`?`",
+        .Underscore => "`_`",
+        .Plus => "`+`",
+        .PlusEq => "`+=`",
+        .Minus => "`-`",
+        .MinusEq => "`-=`",
+        .Star => "`*`",
+        .StarEq => "`*=`",
+        .Slash => "`/`",
+        .SlashEq => "`/=`",
+        .Percent => "`%`",
+        .PercentEq => "`%=`",
+        .Eq => "`=`",
+        .EqEq => "`==`",
+        .BangEq => "`!=`",
+        .Lt => "`<`",
+        .LtEq => "`<=`",
+        .Gt => "`>`",
+        .GtEq => "`>=`",
+        .Bang => "`!`",
+        .AmpAmp => "`&&`",
+        .PipePipe => "`||`",
+        .Amp => "`&`",
+        .AmpEq => "`&=`",
+        .Pipe => "`|`",
+        .PipeEq => "`|=`",
+        .Caret => "`^`",
+        .CaretEq => "`^=`",
+        .Tilde => "`~`",
+        .Shl => "`<<`",
+        .ShlEq => "`<<=`",
+        .Shr => "`>>`",
+        .ShrEq => "`>>=`",
+        .ErrTok => "invalid character",
+        .Eof => "end of file",
+    }
+}
+
+/// A single non-trivia token with exact span, decoded payload, and leading trivia range.
+/// `trivia_start..trivia_end` indexes into `LexResult.trivia`.
+pub struct Token {
+    pub kind: TokenKind,
+    pub start: u32,
+    pub end: u32,
+    pub text: String,
+    pub suffix: String,
+    pub base: IntBase,
+    pub raw_hashes: u8,
+    pub char_code: u32,
+    pub trivia_start: u32,
+    pub trivia_end: u32,
+    pub has_newline_before: bool,
+}
+
+/// Diagnostic emitted by any compiler stage.
+pub struct Diag {
+    pub code: String,
+    pub message: String,
+    pub start: u32,
+    pub end: u32,
+}
+
+pub fn diag_new(code: str, message: str, start: u32, end: u32) -> Diag {
+    Diag {
+        code: String.from(code),
+        message: String.from(message),
+        start: start,
+        end: end,
+    }
+}
+
+/// Appends a JSON-escaped string literal (including quotes) to `out`.
+pub fn push_json_str(mut out: String, s: str) {
+    out.push_str("\"")
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            out.push_str("\\\"")
+            i += 1usize
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+            i += 1usize
+        } else if c == 10u8 {
+            out.push_str("\\n")
+            i += 1usize
+        } else if c == 13u8 {
+            out.push_str("\\r")
+            i += 1usize
+        } else if c == 9u8 {
+            out.push_str("\\t")
+            i += 1usize
+        } else if c < 32u8 {
+            out.push_str("\\u00")
+            push_hex_byte(mut out, c)
+            i += 1usize
+        } else if c < 128u8 {
+            let _ = out.push_scalar(c.to_u32())
+            i += 1usize
+        } else {
+            let mut end = i + 1usize
+            while end < b.len() && (b[end] & 0xc0u8) == 0x80u8 {
+                end += 1usize
+            }
+            out.push_str(s[i..end])
+            i = end
+        }
+    }
+    out.push_str("\"")
+}
+
+fn push_hex_digit(mut out: String, n: u8) {
+    let code = if n < 10u8 { 48u32 + n.to_u32() } else { 87u32 + n.to_u32() }
+    let _ = out.push_scalar(code)
+}
+
+fn push_hex_byte(mut out: String, b: u8) {
+    push_hex_digit(mut out, (b >> 4u32) & 0xfu8)
+    push_hex_digit(mut out, b & 0xfu8)
+}

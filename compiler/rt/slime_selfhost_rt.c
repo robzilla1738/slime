@@ -1,0 +1,679 @@
+/*
+ * Minimal standalone C11 runtime for binaries emitted by the Slime self-hosted
+ * compiler (`compiler/src/backend_c.slime`).
+ *
+ * Uses only ISO C11 + POSIX libc (zero Rust runtime dependency).
+ * All arithmetic overflow helpers, slice bounds checks, and allocation
+ * failures trap deterministically with non-zero exit code and stderr message.
+ */
+
+#include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+typedef struct {
+    const uint8_t *ptr;
+    size_t len;
+} slime_str;
+
+typedef struct {
+    uint8_t *ptr;
+    size_t len;
+    size_t cap;
+} slime_string;
+
+typedef struct {
+    uint8_t *ptr;
+    size_t len;
+} slime_bytes_slice;
+
+typedef struct {
+    uint8_t *ptr;
+    size_t len;
+    size_t cap;
+} slime_bytes_vec;
+
+static inline slime_bytes_vec slime_bytes_vec_new(void) { slime_bytes_vec v = { NULL, 0, 0 }; return v; }
+static inline slime_bytes_vec slime_bytes_vec_with_cap(size_t c) {
+    slime_bytes_vec v = { c ? (uint8_t *)malloc(c) : NULL, 0, c };
+    if (c && !v.ptr) { fprintf(stderr, "slime trap: out of memory\n"); exit(101); }
+    return v;
+}
+static inline void slime_bytes_vec_push(slime_bytes_vec *v, uint8_t val) {
+    if (v->len == v->cap) {
+        size_t nc = v->cap ? v->cap * 2 : 16;
+        uint8_t *np = (uint8_t *)realloc(v->ptr, nc);
+        if (!np) { fprintf(stderr, "slime trap: out of memory\n"); exit(101); }
+        v->ptr = np; v->cap = nc;
+    }
+    v->ptr[v->len++] = val;
+}
+static inline void slime_bytes_vec_clear(slime_bytes_vec *v) { v->len = 0; }
+static inline slime_bytes_slice slime_bytes_vec_as_slice(slime_bytes_vec v) {
+    slime_bytes_slice s = { v.ptr, v.len }; return s;
+}
+
+typedef struct {
+    uint8_t tag;
+    slime_bytes_vec ok;
+    int32_t err;
+} slime_res_bytes;
+
+typedef struct {
+    uint8_t tag;
+    int32_t err;
+} slime_res_unit;
+
+typedef struct {
+    uint8_t tag;
+    uint8_t ok;
+    int32_t err;
+} slime_res_bool;
+
+typedef struct {
+    uint8_t tag;
+    uint64_t ok;
+    int32_t err;
+} slime_res_u64;
+
+typedef struct {
+    uint8_t tag;
+    int32_t ok;
+    int32_t err;
+} slime_res_i32;
+
+typedef struct {
+    uint8_t tag;
+    slime_string val;
+} slime_opt_string;
+
+static int g_argc = 0;
+static char **g_argv = NULL;
+
+static void slime_init_args(int argc, char **argv) {
+    g_argc = argc;
+    g_argv = argv;
+}
+
+static _Noreturn void slime_trap(const char *msg) {
+    fprintf(stderr, "slime trap: %s\n", msg);
+    exit(101);
+}
+
+static void *slime_xmalloc(size_t n) {
+    void *p = malloc(n == 0 ? 1 : n);
+    if (!p) slime_trap("out of memory");
+    return p;
+}
+
+static void *slime_xrealloc(void *ptr, size_t n) {
+    void *p = realloc(ptr, n == 0 ? 1 : n);
+    if (!p) slime_trap("out of memory");
+    return p;
+}
+
+/* Checked arithmetic traps (overflow checks preserved matching Slime contract). */
+static inline int32_t slime_neg_i32(int32_t a) {
+    if (a == INT32_MIN) slime_trap("i32 neg overflow");
+    return -a;
+}
+static inline int32_t slime_add_i32(int32_t a, int32_t b) {
+    int32_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("i32 add overflow"); return r;
+}
+static inline int32_t slime_sub_i32(int32_t a, int32_t b) {
+    int32_t r; if (__builtin_sub_overflow(a, b, &r)) slime_trap("i32 sub overflow"); return r;
+}
+static inline int32_t slime_mul_i32(int32_t a, int32_t b) {
+    int32_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("i32 mul overflow"); return r;
+}
+static inline int32_t slime_div_i32(int32_t a, int32_t b) {
+    if (b == 0) slime_trap("i32 divide by zero");
+    if (a == INT32_MIN && b == -1) slime_trap("i32 div overflow");
+    return a / b;
+}
+static inline int32_t slime_rem_i32(int32_t a, int32_t b) {
+    if (b == 0) slime_trap("i32 rem by zero");
+    if (a == INT32_MIN && b == -1) slime_trap("i32 rem overflow");
+    return a % b;
+}
+static inline int64_t slime_neg_i64(int64_t a) {
+    if (a == INT64_MIN) slime_trap("i64 neg overflow");
+    return -a;
+}
+static inline int64_t slime_add_i64(int64_t a, int64_t b) {
+    int64_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("i64 add overflow"); return r;
+}
+static inline int64_t slime_sub_i64(int64_t a, int64_t b) {
+    int64_t r; if (__builtin_sub_overflow(a, b, &r)) slime_trap("i64 sub overflow"); return r;
+}
+static inline int64_t slime_mul_i64(int64_t a, int64_t b) {
+    int64_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("i64 mul overflow"); return r;
+}
+static inline int64_t slime_div_i64(int64_t a, int64_t b) {
+    if (b == 0) slime_trap("i64 divide by zero");
+    if (a == INT64_MIN && b == -1) slime_trap("i64 div overflow");
+    return a / b;
+}
+static inline int64_t slime_rem_i64(int64_t a, int64_t b) {
+    if (b == 0) slime_trap("i64 rem by zero");
+    if (a == INT64_MIN && b == -1) slime_trap("i64 rem overflow");
+    return a % b;
+}
+static inline int8_t slime_neg_i8(int8_t a) {
+    if (a == INT8_MIN) slime_trap("i8 neg overflow");
+    return (int8_t)(-a);
+}
+static inline int8_t slime_add_i8(int8_t a, int8_t b) {
+    int8_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("i8 add overflow"); return r;
+}
+static inline int8_t slime_sub_i8(int8_t a, int8_t b) {
+    int8_t r; if (__builtin_sub_overflow(a, b, &r)) slime_trap("i8 sub overflow"); return r;
+}
+static inline int8_t slime_mul_i8(int8_t a, int8_t b) {
+    int8_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("i8 mul overflow"); return r;
+}
+static inline int8_t slime_div_i8(int8_t a, int8_t b) {
+    if (b == 0) slime_trap("i8 divide by zero");
+    if (a == INT8_MIN && b == -1) slime_trap("i8 div overflow");
+    return (int8_t)(a / b);
+}
+static inline int8_t slime_rem_i8(int8_t a, int8_t b) {
+    if (b == 0) slime_trap("i8 rem by zero");
+    if (a == INT8_MIN && b == -1) slime_trap("i8 rem overflow");
+    return (int8_t)(a % b);
+}
+static inline int16_t slime_neg_i16(int16_t a) {
+    if (a == INT16_MIN) slime_trap("i16 neg overflow");
+    return (int16_t)(-a);
+}
+static inline int16_t slime_add_i16(int16_t a, int16_t b) {
+    int16_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("i16 add overflow"); return r;
+}
+static inline int16_t slime_sub_i16(int16_t a, int16_t b) {
+    int16_t r; if (__builtin_sub_overflow(a, b, &r)) slime_trap("i16 sub overflow"); return r;
+}
+static inline int16_t slime_mul_i16(int16_t a, int16_t b) {
+    int16_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("i16 mul overflow"); return r;
+}
+static inline int16_t slime_div_i16(int16_t a, int16_t b) {
+    if (b == 0) slime_trap("i16 divide by zero");
+    if (a == INT16_MIN && b == -1) slime_trap("i16 div overflow");
+    return (int16_t)(a / b);
+}
+static inline int16_t slime_rem_i16(int16_t a, int16_t b) {
+    if (b == 0) slime_trap("i16 rem by zero");
+    if (a == INT16_MIN && b == -1) slime_trap("i16 rem overflow");
+    return (int16_t)(a % b);
+}
+static inline uint16_t slime_add_u16(uint16_t a, uint16_t b) {
+    uint16_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("u16 add overflow"); return r;
+}
+static inline uint16_t slime_sub_u16(uint16_t a, uint16_t b) {
+    uint16_t r; if (__builtin_sub_overflow(a, b, &r)) slime_trap("u16 sub overflow"); return r;
+}
+static inline uint16_t slime_mul_u16(uint16_t a, uint16_t b) {
+    uint16_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("u16 mul overflow"); return r;
+}
+static inline uint8_t slime_add_u8(uint8_t a, uint8_t b) {
+    uint8_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("u8 add overflow"); return r;
+}
+static inline uint8_t slime_sub_u8(uint8_t a, uint8_t b) {
+    uint8_t r; if (__builtin_sub_overflow(a, b, &r)) slime_trap("u8 sub overflow"); return r;
+}
+static inline uint8_t slime_mul_u8(uint8_t a, uint8_t b) {
+    uint8_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("u8 mul overflow"); return r;
+}
+static inline uint32_t slime_add_u32(uint32_t a, uint32_t b) {
+    uint32_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("u32 add overflow"); return r;
+}
+static inline uint32_t slime_sub_u32(uint32_t a, uint32_t b) {
+    uint32_t r; if (__builtin_sub_overflow(a, b, &r)) slime_trap("u32 sub overflow"); return r;
+}
+static inline uint32_t slime_mul_u32(uint32_t a, uint32_t b) {
+    uint32_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("u32 mul overflow"); return r;
+}
+static inline uint64_t slime_add_u64(uint64_t a, uint64_t b) {
+    uint64_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("u64 add overflow"); return r;
+}
+static inline uint64_t slime_sub_u64(uint64_t a, uint64_t b) {
+    uint64_t r; if (__builtin_sub_overflow(a, b, &r)) slime_trap("u64 sub overflow"); return r;
+}
+static inline uint64_t slime_mul_u64(uint64_t a, uint64_t b) {
+    uint64_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("u64 mul overflow"); return r;
+}
+static inline size_t slime_add_usize(size_t a, size_t b) {
+    size_t r; if (__builtin_add_overflow(a, b, &r)) slime_trap("usize add overflow"); return r;
+}
+static inline size_t slime_sub_usize(size_t a, size_t b) {
+    size_t r; if (__builtin_sub_overflow(a, b, &r)) slime_trap("usize sub overflow"); return r;
+}
+static inline size_t slime_mul_usize(size_t a, size_t b) {
+    size_t r; if (__builtin_mul_overflow(a, b, &r)) slime_trap("usize mul overflow"); return r;
+}
+static inline void slime_bounds_check(size_t idx, size_t len) {
+    if (idx >= len) slime_trap("index out of bounds");
+}
+
+/* str & String helpers */
+static inline slime_str slime_str_lit(const char *s, size_t len) {
+    slime_str r = { (const uint8_t *)s, len };
+    return r;
+}
+static inline bool slime_str_eq(slime_str a, slime_str b) {
+    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
+}
+static inline int slime_str_cmp(slime_str a, slime_str b) {
+    size_t m = a.len < b.len ? a.len : b.len;
+    int c = m ? memcmp(a.ptr, b.ptr, m) : 0;
+    if (c != 0) return c;
+    return (a.len < b.len) ? -1 : (a.len > b.len ? 1 : 0);
+}
+static inline slime_str slime_str_slice(slime_str s, size_t a, size_t b) {
+    if (a > b || b > s.len) slime_trap("str slice out of bounds");
+    slime_str r = { s.ptr + a, b - a };
+    return r;
+}
+static inline slime_bytes_slice slime_str_as_bytes(slime_str s) {
+    slime_bytes_slice r = { (uint8_t *)s.ptr, s.len };
+    return r;
+}
+static inline bool slime_str_starts_with(slime_str s, slime_str p) {
+    return s.len >= p.len && (p.len == 0 || memcmp(s.ptr, p.ptr, p.len) == 0);
+}
+static inline bool slime_str_ends_with(slime_str s, slime_str p) {
+    return s.len >= p.len && (p.len == 0 || memcmp(s.ptr + s.len - p.len, p.ptr, p.len) == 0);
+}
+static inline bool slime_str_contains(slime_str s, slime_str needle) {
+    if (needle.len == 0) return true;
+    if (needle.len > s.len) return false;
+    size_t limit = s.len - needle.len;
+    for (size_t i = 0; i <= limit; i++) {
+        if (memcmp(s.ptr + i, needle.ptr, needle.len) == 0) return true;
+    }
+    return false;
+}
+static inline slime_string slime_string_new(void) {
+    slime_string s = { NULL, 0, 0 };
+    return s;
+}
+static inline slime_string slime_string_with_capacity(size_t cap) {
+    slime_string s = { cap ? (uint8_t *)slime_xmalloc(cap) : NULL, 0, cap };
+    return s;
+}
+static inline void slime_string_reserve(slime_string *s, size_t add) {
+    size_t need = slime_add_usize(s->len, add);
+    if (need <= s->cap) return;
+    size_t nc = s->cap ? s->cap * 2 : 64;
+    while (nc < need) nc *= 2;
+    s->ptr = (uint8_t *)slime_xrealloc(s->ptr, nc);
+    s->cap = nc;
+}
+static inline slime_string slime_string_from(slime_str src) {
+    slime_string s = slime_string_with_capacity(src.len);
+    if (src.len) memcpy(s.ptr, src.ptr, src.len);
+    s.len = src.len;
+    return s;
+}
+static inline slime_string slime_string_clone(const slime_string *src) {
+    slime_string s = slime_string_with_capacity(src->len);
+    if (src->len) memcpy(s.ptr, src->ptr, src->len);
+    s.len = src->len;
+    return s;
+}
+static inline slime_str slime_string_as_str(const slime_string *s) {
+    slime_str r = { s->ptr, s->len };
+    return r;
+}
+static inline slime_str slime_string_val_as_str(slime_string s) {
+    slime_str r = { s.ptr, s.len };
+    return r;
+}
+static inline slime_string slime_string_val_clone(slime_string src) {
+    slime_string s = slime_string_with_capacity(src.len);
+    if (src.len) memcpy(s.ptr, src.ptr, src.len);
+    s.len = src.len;
+    return s;
+}
+static inline void slime_string_clear(slime_string *s) {
+    s->len = 0;
+}
+static inline void slime_string_push_str(slime_string *s, slime_str t) {
+    if (t.len == 0) return;
+    slime_string_reserve(s, t.len);
+    memcpy(s->ptr + s->len, t.ptr, t.len);
+    s->len += t.len;
+}
+static inline bool slime_string_push_scalar(slime_string *s, uint32_t cp) {
+    if (cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu)) return false;
+    uint8_t buf[4];
+    size_t n = 0;
+    if (cp < 0x80u) {
+        buf[0] = (uint8_t)cp; n = 1;
+    } else if (cp < 0x800u) {
+        buf[0] = (uint8_t)(0xc0u | (cp >> 6));
+        buf[1] = (uint8_t)(0x80u | (cp & 0x3fu));
+        n = 2;
+    } else if (cp < 0x10000u) {
+        buf[0] = (uint8_t)(0xe0u | (cp >> 12));
+        buf[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3fu));
+        buf[2] = (uint8_t)(0x80u | (cp & 0x3fu));
+        n = 3;
+    } else {
+        buf[0] = (uint8_t)(0xf0u | (cp >> 18));
+        buf[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3fu));
+        buf[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3fu));
+        buf[3] = (uint8_t)(0x80u | (cp & 0x3fu));
+        n = 4;
+    }
+    slime_string_reserve(s, n);
+    memcpy(s->ptr + s->len, buf, n);
+    s->len += n;
+    return true;
+}
+static inline void slime_string_push_u64_dec(slime_string *s, uint64_t val) {
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%" PRIu64, val);
+    if (n > 0) slime_string_push_str(s, slime_str_lit(buf, (size_t)n));
+}
+static inline void slime_string_push_i64_dec(slime_string *s, int64_t val) {
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%" PRId64, val);
+    if (n > 0) slime_string_push_str(s, slime_str_lit(buf, (size_t)n));
+}
+
+static inline char *slime_to_cstr(slime_str s) {
+    char *p = (char *)slime_xmalloc(s.len + 1);
+    if (s.len) memcpy(p, s.ptr, s.len);
+    p[s.len] = '\0';
+    return p;
+}
+
+static uint64_t slime_fnv1a_bytes(const uint8_t *p, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/* Console & printing */
+static inline void slime_println_str(slime_str s) {
+    if (s.len) fwrite(s.ptr, 1, s.len, stdout);
+    fputc('\n', stdout);
+}
+static inline void slime_print_str(slime_str s) {
+    if (s.len) fwrite(s.ptr, 1, s.len, stdout);
+}
+static inline void slime_eprintln_str(slime_str s) {
+    if (s.len) fwrite(s.ptr, 1, s.len, stderr);
+    fputc('\n', stderr);
+}
+static inline void slime_println_i64(int64_t v) { printf("%" PRId64 "\n", v); }
+static inline void slime_println_u64(uint64_t v) { printf("%" PRIu64 "\n", v); }
+static inline void slime_println_bool(bool v) { puts(v ? "true" : "false"); }
+
+/* Process capability */
+static inline uint32_t slime_process_arg_count(void) {
+    return g_argc > 0 ? (uint32_t)g_argc : 0u;
+}
+static inline slime_string slime_process_arg(uint32_t idx) {
+    if ((int)idx < 0 || (int)idx >= g_argc) return slime_string_new();
+    const char *a = g_argv[idx];
+    return slime_string_from(slime_str_lit(a, strlen(a)));
+}
+static inline slime_opt_string slime_process_env(slime_str name) {
+    char *cn = slime_to_cstr(name);
+    const char *v = getenv(cn);
+    free(cn);
+    slime_opt_string r;
+    if (v) {
+        r.tag = 1;
+        r.val = slime_string_from(slime_str_lit(v, strlen(v)));
+    } else {
+        r.tag = 0;
+        r.val = slime_string_new();
+    }
+    return r;
+}
+static inline _Noreturn void slime_process_exit(int32_t code) { exit(code); }
+
+typedef struct {
+    int exit_code;
+    slime_string out;
+    slime_string err;
+} slime_pipe_rec;
+
+static slime_pipe_rec *g_pipes = NULL;
+static size_t g_pipes_len = 0;
+static size_t g_pipes_cap = 0;
+
+static slime_string slime_read_all_fd(int fd, uint64_t max_bytes) {
+    slime_string s = slime_string_new();
+    uint8_t buf[8192];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        if ((uint64_t)(s.len + (size_t)n) > max_bytes) {
+            size_t take = max_bytes > s.len ? (size_t)(max_bytes - s.len) : 0;
+            if (take) {
+                slime_string_reserve(&s, take);
+                memcpy(s.ptr + s.len, buf, take);
+                s.len += take;
+            }
+            break;
+        }
+        slime_string_reserve(&s, (size_t)n);
+        memcpy(s.ptr + s.len, buf, (size_t)n);
+        s.len += (size_t)n;
+    }
+    return s;
+}
+
+static slime_res_u64 slime_process_child_scope_open(void) {
+    slime_res_u64 r = { 0, 1ULL, 0 };
+    return r;
+}
+static slime_res_unit slime_process_child_scope_close(uint64_t scope, uint64_t grace_ms) {
+    (void)scope; (void)grace_ms;
+    slime_res_unit r = { 0, 0 };
+    return r;
+}
+static slime_res_u64 slime_process_child_run_piped(
+    uint64_t scope, slime_str cmd, slime_bytes_slice args_nul,
+    slime_bytes_slice stdin_data, uint64_t timeout_ms, uint64_t max_bytes
+) {
+    (void)scope; (void)timeout_ms;
+    slime_res_u64 res = { 1, 0, 8 };
+    char *ccmd = slime_to_cstr(cmd);
+    size_t argc = 1;
+    for (size_t i = 0; i < args_nul.len; i++) {
+        if (args_nul.ptr[i] == 0) argc++;
+    }
+    if (args_nul.len > 0 && args_nul.ptr[args_nul.len - 1] != 0) argc++;
+    char **argv = (char **)slime_xmalloc((argc + 1) * sizeof(char *));
+    argv[0] = ccmd;
+    size_t ai = 1;
+    size_t pos = 0;
+    while (pos < args_nul.len) {
+        size_t end = pos;
+        while (end < args_nul.len && args_nul.ptr[end] != 0) end++;
+        size_t alen = end - pos;
+        char *arg = (char *)slime_xmalloc(alen + 1);
+        if (alen) memcpy(arg, args_nul.ptr + pos, alen);
+        arg[alen] = '\0';
+        argv[ai++] = arg;
+        pos = end + 1;
+    }
+    argv[ai] = NULL;
+
+    int in_p[2], out_p[2], err_p[2];
+    if (pipe(in_p) != 0 || pipe(out_p) != 0 || pipe(err_p) != 0) {
+        free(ccmd);
+        for (size_t k = 1; k < ai; k++) free(argv[k]);
+        free(argv);
+        return res;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]);
+        free(ccmd);
+        for (size_t k = 1; k < ai; k++) free(argv[k]);
+        free(argv);
+        return res;
+    }
+    if (pid == 0) {
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        dup2(err_p[1], STDERR_FILENO);
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]);
+        execvp(ccmd, argv);
+        _exit(127);
+    }
+    close(in_p[0]); close(out_p[1]); close(err_p[1]);
+    if (stdin_data.len > 0) {
+        size_t wpos = 0;
+        while (wpos < stdin_data.len) {
+            ssize_t wn = write(in_p[1], stdin_data.ptr + wpos, stdin_data.len - wpos);
+            if (wn <= 0) break;
+            wpos += (size_t)wn;
+        }
+    }
+    close(in_p[1]);
+    slime_string out = slime_read_all_fd(out_p[0], max_bytes);
+    slime_string err = slime_read_all_fd(err_p[0], max_bytes);
+    close(out_p[0]); close(err_p[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    free(ccmd);
+    for (size_t k = 1; k < ai; k++) free(argv[k]);
+    free(argv);
+
+    if (g_pipes_len == g_pipes_cap) {
+        size_t nc = g_pipes_cap ? g_pipes_cap * 2 : 8;
+        g_pipes = (slime_pipe_rec *)slime_xrealloc(g_pipes, nc * sizeof(slime_pipe_rec));
+        g_pipes_cap = nc;
+    }
+    size_t slot = g_pipes_len++;
+    g_pipes[slot].exit_code = code;
+    g_pipes[slot].out = out;
+    g_pipes[slot].err = err;
+    res.tag = 0;
+    res.ok = (uint64_t)(slot + 1);
+    res.err = 0;
+    return res;
+}
+static inline int32_t slime_process_child_pipe_exit_code(uint64_t h) {
+    if (h == 0 || h > g_pipes_len) return -1;
+    return g_pipes[h - 1].exit_code;
+}
+static inline slime_string slime_process_child_pipe_stdout(uint64_t h) {
+    if (h == 0 || h > g_pipes_len) return slime_string_new();
+    return slime_string_clone(&g_pipes[h - 1].out);
+}
+static inline slime_string slime_process_child_pipe_stderr(uint64_t h) {
+    if (h == 0 || h > g_pipes_len) return slime_string_new();
+    return slime_string_clone(&g_pipes[h - 1].err);
+}
+static inline slime_res_unit slime_process_child_pipe_free(uint64_t h) {
+    if (h > 0 && h <= g_pipes_len) {
+        free(g_pipes[h - 1].out.ptr); g_pipes[h - 1].out.ptr = NULL; g_pipes[h - 1].out.len = 0; g_pipes[h - 1].out.cap = 0;
+        free(g_pipes[h - 1].err.ptr); g_pipes[h - 1].err.ptr = NULL; g_pipes[h - 1].err.len = 0; g_pipes[h - 1].err.cap = 0;
+    }
+    slime_res_unit r = { 0, 0 };
+    return r;
+}
+
+/* Fs capability */
+static slime_res_bytes slime_fs_read_bytes(slime_str path) {
+    slime_res_bytes r;
+    r.tag = 1; r.ok.ptr = NULL; r.ok.len = 0; r.ok.cap = 0; r.err = 8;
+    char *cp = slime_to_cstr(path);
+    FILE *f = fopen(cp, "rb");
+    free(cp);
+    if (!f) { r.err = 1; return r; }
+    size_t cap = 4096, len = 0;
+    uint8_t *buf = (uint8_t *)slime_xmalloc(cap);
+    for (;;) {
+        if (len + 4096 > cap) {
+            cap *= 2;
+            buf = (uint8_t *)slime_xrealloc(buf, cap);
+        }
+        size_t n = fread(buf + len, 1, cap - len, f);
+        len += n;
+        if (n == 0) break;
+    }
+    int ferr = ferror(f);
+    fclose(f);
+    if (ferr) { free(buf); r.err = 8; return r; }
+    r.tag = 0; r.ok.ptr = buf; r.ok.len = len; r.ok.cap = cap; r.err = 0;
+    return r;
+}
+static slime_res_unit slime_fs_write_atomic(slime_str path, slime_bytes_slice data) {
+    slime_res_unit r = { 1, 8 };
+    char *cp = slime_to_cstr(path);
+    size_t tmplen = strlen(cp) + 32;
+    char *tmp = (char *)slime_xmalloc(tmplen);
+    snprintf(tmp, tmplen, "%s.tmp.%ld", cp, (long)getpid());
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { free(tmp); free(cp); return r; }
+    bool ok = (data.len == 0) || (fwrite(data.ptr, 1, data.len, f) == data.len);
+    if (fflush(f) != 0) ok = false;
+    if (fclose(f) != 0) ok = false;
+    if (!ok || rename(tmp, cp) != 0) {
+        unlink(tmp);
+        free(tmp);
+        free(cp);
+        return r;
+    }
+    free(tmp);
+    free(cp);
+    r.tag = 0; r.err = 0;
+    return r;
+}
+static slime_res_bool slime_fs_exists(slime_str path) {
+    char *cp = slime_to_cstr(path);
+    struct stat st;
+    bool ex = (stat(cp, &st) == 0);
+    free(cp);
+    slime_res_bool r = { 0, ex ? 1 : 0, 0 };
+    return r;
+}
+static slime_res_unit slime_fs_mkdir_p(slime_str path) {
+    char *cp = slime_to_cstr(path);
+    for (char *p = cp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(cp, 0755);
+            *p = '/';
+        }
+    }
+    int rc = mkdir(cp, 0755);
+    bool ok = (rc == 0 || errno == EEXIST);
+    free(cp);
+    slime_res_unit r = { ok ? 0 : 1, ok ? 0 : 8 };
+    return r;
+}
+static slime_res_unit slime_fs_remove(slime_str path) {
+    char *cp = slime_to_cstr(path);
+    int rc = unlink(cp);
+    free(cp);
+    slime_res_unit r = { rc == 0 ? 0 : 1, rc == 0 ? 0 : 1 };
+    return r;
+}
