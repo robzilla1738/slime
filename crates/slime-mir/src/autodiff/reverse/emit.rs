@@ -204,6 +204,65 @@ pub(super) fn emit_acyclic_fwd_block(
     }
 }
 
+// The checkpoint frame is private to the emitter. Group scalar saves at
+// the last read site only when each source still has its original value.
+// Prior blocks may already have filled other fields in the same frame.
+fn coalesce_frame_saves(module: &Module, out: &mut Function, block: BlockId, frame: LocalId) {
+    let Type::Struct(id) = out.locals[frame.index()].ty else {
+        return;
+    };
+    let fields = &module.structs[id.index()].fields;
+    if fields.len() > 32 || !fields.iter().all(|f| matches!(f.ty, Type::Bool | Type::F32 | Type::F64)) {
+        return;
+    }
+    let stmts = &mut out.blocks[block.index()].stmts;
+    let Some(last) = stmts.iter().rposition(|stmt| matches!(stmt,
+        Statement::Assign { place, .. } if place.local == frame
+    )) else {
+        return;
+    };
+    let mut changed = BTreeSet::new();
+    let mut saved = vec![None; fields.len()];
+    let mut count = 0;
+    for stmt in stmts[..=last].iter().rev() {
+        let Statement::Assign { place, rvalue, .. } = stmt else {
+            return;
+        };
+        if place.local != frame {
+            if !place.is_plain_local() {
+                return;
+            }
+            changed.insert(place.local);
+            continue;
+        }
+        let ([Projection::Field(field)], Rvalue::Use(value)) = (place.projections.as_slice(), rvalue) else {
+            return;
+        };
+        match value {
+            Operand::Const(_) => {}
+            Operand::Copy(source) if source.is_plain_local() && !changed.contains(&source.local) => {}
+            _ => return,
+        }
+        if saved[*field as usize].replace(value.clone()).is_some() {
+            return;
+        }
+        count += 1;
+    }
+    // Avoid rebuilding a large sparse frame for a few small writes.
+    if count < 3 || count * 2 < fields.len() {
+        return;
+    }
+    let operands = saved.into_iter().enumerate().map(|(i, op)| {
+        op.unwrap_or_else(|| Operand::Copy(Place::local(frame).field(i as u32)))
+    }).collect();
+    let Statement::Assign { place, rvalue, .. } = &mut stmts[last] else {
+        return;
+    };
+    *place = Place::local(frame);
+    *rvalue = Rvalue::Aggregate { kind: AggregateKind::Struct(id), operands };
+    stmts.retain(|stmt| !matches!(stmt, Statement::Assign { place, .. } if place.local == frame && !place.is_plain_local()));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_loop_body_forward(
     module: &Module,
@@ -262,6 +321,7 @@ pub(super) fn emit_loop_body_forward(
                 }
             }
         }
+        coalesce_frame_saves(module, ctx.func, ctx.cur_bb, iter_frame);
         let cur = ctx.cur_bb;
         let mut route = |func: &mut Function, s: BlockId| -> BlockId {
             if s == lp.header {
