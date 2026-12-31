@@ -4,18 +4,18 @@
 
 **137 of 177 orders have confirmed implementations.** This is a lower bound. Existing provisional work stays visible while its functionality is checked against the brief. An implementation can have focused proof and still need release qualification.
 
-Ledger [`96d797c5c105`](https://github.com/robzilla1738/slime/commit/96d797c5c1055d9ed2f38f81ace3a370bbd7f015) records 94 accepted, 67 provisional, 5 building, 1 in review, 0 held and 10 unclaimed.
+Ledger [`1bae237f44d5`](https://github.com/robzilla1738/slime/commit/1bae237f44d533114b8da3ef09c29ec329fe0a6f) records 94 accepted, 68 provisional, 4 building, 2 in review, 0 held and 9 unclaimed.
 
 Use focused checks for each change. Fix correctness, safety and data loss before dependents use that path. Reserve full cross-platform CI and exhaustive performance comparisons for major integrations and final qualification. The existing acceptance criteria apply throughout.
 
 | Order | Deliverable | Implementation | Qualification |
 | --- | --- | --- | --- |
-| [F03](work/F03.md) | Execute one source everywhere | Building | Open |
+| [M04](work/M04.md) | Spread one program across many machines | Building | Open |
 | [Q03](work/Q03.md) | Benchmark fair competitors | Building | Open |
 | [X06](work/X06.md) | Run browser games and simulation offline | Building | Open |
-| [X09](work/X09.md) | Run on-device inference and science | Building | Open |
 | [Y06](work/Y06.md) | Make data exploration productive | Building | Open |
-| [M03](work/M03.md) | Train and run models in Slime | In review | Open |
+| [F03](work/F03.md) | Execute one source everywhere | In review | Open |
+| [X09](work/X09.md) | Run on-device inference and science | In review | Open |
 | [B05](work/B05.md) | Make binary ownership visible | [Implemented](https://github.com/robzilla1738/slime/pull/532) · PR #532 gated CLAP/CLI-host -lm, unified sweep shipped_total_bytes, and added PR size-diff workflow. Quiet-host size/perf CI remains open. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [C01](work/C01.md) | Shrink and fence the code that must be trusted | [Missing functionality](https://github.com/robzilla1738/slime/blob/34d16bcedaac241e8f2e0485dca93a718d21a8b2/docs/v0.1.0/evidence/orders/C01/README.md) · Whole-runtime line target and slime_safe_core LLVM wiring remain incomplete. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [C05](work/C05.md) | Prove your own code, one step at a time | [Implemented](https://github.com/robzilla1738/slime/pull/505) · PR #505 wired slime verify-contracts CLI and removed assert(false) fallback. Windows 9,000 ms proof budget remains open. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
@@ -40,6 +40,7 @@ Use focused checks for each change. Fix correctness, safety and data loss before
 | [L12](work/L12.md) | Freeze the language users actually learn | [Implemented](https://github.com/robzilla1738/slime/pull/513) · PR #513 fixed slime fix edition bump/tests/inline-mod/escaped braces, lexer \u{7b}, and promoted spec 08..11. Cross-OS CI remains open. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [M01](work/M01.md) | The same answer on every GPU | [Implemented](https://github.com/robzilla1738/slime/pull/524) · PR #524 wired live GPU startup exactness probe and GPUM replay provenance. Non-Apple GPUs and Linux/Windows runs remain open. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [M02](work/M02.md) | Gradients of any function | [Implemented](https://github.com/robzilla1738/slime/pull/503) · PR #503 added grad over struct, generic struct, array-of-struct, and mixed tuple inputs. LP02 checkpoint cost (3.044x vs 3x) remains open. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
+| [M03](work/M03.md) | Train and run models in Slime | Scope check pending | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [P05](work/P05.md) | Replace one Rust module with Slime | [Implemented](https://github.com/robzilla1738/slime/blob/bcff828c65f8f62902f3c698b341cb79eb949fea/docs/v0.1.0/evidence/orders/P05/README.md) · Automatic Rust crate bindings implemented on integration with focused evidence. Cross-OS qualification remains open. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [P07](work/P07.md) | Make Slime a library for other ecosystems | [Implemented](https://github.com/robzilla1738/slime/pull/519) · PR #519 fixed Kotlin Callback/AsyncCompletion returns with wait-free close gate and sandbox stat/access deny. Android SDK and cross-OS checks remain open. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [P08](work/P08.md) | Build for the machine the user names | [Missing functionality](https://github.com/robzilla1738/slime/blob/11ae3ef9987d4e8a7c339c9c28016a5d81ee49c2/docs/v0.1.0/evidence/orders/P08/README.md) · slime.graph.json multi-node execution and shared warm cache missing (actively fixing). | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
@@ -84,7 +85,6 @@ Use focused checks for each change. Fix correctness, safety and data loss before
 | [Z04](work/Z04.md) | Prove the compiler built itself honestly | [Missing functionality](https://github.com/robzilla1738/slime/blob/93ea0f3466e304a8999a434ada477c7b5bacc71b/docs/v0.1.0/evidence/orders/Z04/README.md) · PR #521 shipped DDC verifier; slime build compiler/src/main.slime --target c fails E0611 (actively fixing). | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [Z05](work/Z05.md) | Move a whole real product | [Implemented](https://github.com/robzilla1738/slime/pull/510) · PR #510 migrated durable rust_order service piece by piece (hybrid, upgrade, rollback, runbook). Real-service access and quiet-host parity remain open. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [F04](work/F04.md) | Make the demonstration independently repeatable | Needs F03 | Open |
-| [M04](work/M04.md) | Spread one program across many machines | Needs M03 | Open |
 | [Q04](work/Q04.md) | Qualify installations and devices | Needs X06 | Open |
 | [Q05](work/Q05.md) | Teach from working applications | Needs F03 | Open |
 | [Q08](work/Q08.md) | Run change-to-result trials | Needs F03 | Open |
@@ -92,7 +92,7 @@ Use focused checks for each change. Fix correctness, safety and data loss before
 | [Q10](work/Q10.md) | Decide v0.1.0 on one immutable candidate | Needs F04, Q03, Q08, Q09, Y12 | Open |
 | [Y11](work/Y11.md) | Give contributors a language they can extend | Needs Q05 | Open |
 | [Y12](work/Y12.md) | Earn the switch from Blood and Rust | Needs F04, Q03, Q08, Y06, Y11 | Open |
-| [Z06](work/Z06.md) | Drive every stretch target | Needs M03, M04, Y12 | Open |
+| [Z06](work/Z06.md) | Drive every stretch target | Needs M04, Y12 | Open |
 | [B01](work/B01.md) | Keep unused features out of the artifact | Implemented | Accepted |
 | [B02](work/B02.md) | Make builds scale with the edit | Implemented | Accepted |
 | [B03](work/B03.md) | Make optimizer changes independently checkable | Implemented | Accepted |
