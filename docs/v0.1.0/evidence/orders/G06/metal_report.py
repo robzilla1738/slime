@@ -59,7 +59,10 @@ def check_tests(log):
     passed = set(re.findall(r"^test (\w+) \.\.\. ok$", log, re.MULTILINE))
     if missing := REQUIRED - passed:
         raise ValueError(f"missing successful cases: {sorted(missing)}")
-    if f"test result: ok. {len(passed)} passed; 0 failed; 0 ignored;" not in log:
+    summaries = [line for line in log.splitlines() if line.startswith("test result:")]
+    expected = (f"test result: ok. {len(passed)} passed; 0 failed; 0 ignored; "
+                "0 measured; 0 filtered out;")
+    if len(summaries) != 1 or not summaries[0].startswith(expected):
         raise ValueError("incomplete Metal suite")
     return sorted(passed)
 
