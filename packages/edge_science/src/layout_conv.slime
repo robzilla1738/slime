@@ -1,0 +1,239 @@
+//! Image preprocessing and checked typed tensor layout conversions
+//! (NHWC<->NCHW, contiguous<->strided, f32<->f64) with overflow and finiteness guards.
+
+use tensor.error.{TensorError, tensor_err, checked_add_usize, checked_mul_usize}
+use tensor.layout.{TensorLayout, TensorF32, TensorF64}
+
+@copy
+pub struct NormParams {
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+}
+
+impl NormParams {
+    @no_alloc
+    pub fn imagenet() -> NormParams {
+        NormParams {
+            mean: [0.485f32, 0.456f32, 0.406f32],
+            std: [0.229f32, 0.224f32, 0.225f32],
+        }
+    }
+}
+
+@no_alloc
+pub fn is_finite_f32(x: f32) -> bool {
+    x == x && (x - x) == 0.0f32
+}
+
+@no_alloc
+pub fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0f64
+}
+
+/// Converts strided or contiguous NHWC uint8 RGB pixels into contiguous NCHW f32
+/// normalized by `(px / 255.0 - mean[c]) / std[c]`. Ignores row/batch padding bytes.
+pub fn nhwc_u8_to_nchw_f32(
+    src: [u8],
+    batch: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+    row_stride_bytes: usize,
+    batch_stride_bytes: usize,
+    norm: NormParams,
+) -> Result<TensorF32, TensorError> {
+    if batch == 0usize || height == 0usize || width == 0usize || channels == 0usize {
+        return Err(tensor_err(.EmptyDimension, 0usize, 200u32))
+    }
+    if channels != 3usize {
+        return Err(tensor_err(.ShapeMismatch, channels, 201u32))
+    }
+    let min_row = checked_mul_usize(width, channels, 202usize)?
+    let min_batch = checked_mul_usize(height, row_stride_bytes, 203usize)?
+    if row_stride_bytes < min_row || batch_stride_bytes < min_batch {
+        return Err(tensor_err(.StrideMismatch, row_stride_bytes, 204u32))
+    }
+    let last_batch_off = checked_mul_usize(batch - 1usize, batch_stride_bytes, 205usize)?
+    let last_row_off = checked_mul_usize(height - 1usize, row_stride_bytes, 206usize)?
+    let required = checked_add_usize(checked_add_usize(last_batch_off, last_row_off, 207usize)?, min_row, 208usize)?
+    if src.len() < required {
+        return Err(tensor_err(.OutOfBounds, src.len(), 209u32))
+    }
+    let mut c = 0usize
+    while c < 3usize {
+        if !is_finite_f32(norm.mean[c]) || !is_finite_f32(norm.std[c]) || norm.std[c] <= 0.0f32 {
+            return Err(tensor_err(.InvalidPrecision, c, 210u32))
+        }
+        c += 1usize
+    }
+
+    let hw = checked_mul_usize(height, width, 211usize)?
+    let chw = checked_mul_usize(channels, hw, 212usize)?
+    let total = checked_mul_usize(batch, chw, 213usize)?
+    let mut out = Vec.with_capacity(total)
+    let mut i = 0usize
+    while i < total {
+        out.push(0.0f32)
+        i += 1usize
+    }
+
+    let mut b = 0usize
+    while b < batch {
+        let mut y = 0usize
+        while y < height {
+            let row_base = b * batch_stride_bytes + y * row_stride_bytes
+            let mut x = 0usize
+            while x < width {
+                let px_base = row_base + x * channels
+                let mut ch = 0usize
+                while ch < channels {
+                    let v = (src[px_base + ch].to_f32() / 255.0f32 - norm.mean[ch]) / norm.std[ch]
+                    let dst_idx = b * chw + ch * hw + y * width + x
+                    out[dst_idx] = v
+                    ch += 1usize
+                }
+                x += 1usize
+            }
+            y += 1usize
+        }
+        b += 1usize
+    }
+    let layout = TensorLayout.contiguous_4d(batch, channels, height, width)?
+    TensorF32.from_vec(layout, take out)
+}
+
+/// Converts a (possibly strided) 4D NCHW f32 tensor into a contiguous NHWC f32 tensor.
+pub fn nchw_to_nhwc_f32(src: TensorF32) -> Result<TensorF32, TensorError> {
+    if src.layout.rank != 4usize {
+        return Err(tensor_err(.RankMismatch, src.layout.rank, 220u32))
+    }
+    let b_sz = src.layout.dims[0usize]
+    let c_sz = src.layout.dims[1usize]
+    let h_sz = src.layout.dims[2usize]
+    let w_sz = src.layout.dims[3usize]
+    let layout = TensorLayout.contiguous_4d(b_sz, h_sz, w_sz, c_sz)?
+    let total = layout.numel()?
+    let mut out = Vec.with_capacity(total)
+    let mut b = 0usize
+    while b < b_sz {
+        let mut y = 0usize
+        while y < h_sz {
+            let mut x = 0usize
+            while x < w_sz {
+                let mut c = 0usize
+                while c < c_sz {
+                    out.push(src.get_4d(b, c, y, x)?)
+                    c += 1usize
+                }
+                x += 1usize
+            }
+            y += 1usize
+        }
+        b += 1usize
+    }
+    TensorF32.from_vec(layout, take out)
+}
+
+/// Packs any validated rank-2 f32 strided view into contiguous row-major storage.
+pub fn strided_to_contiguous_f32(src: TensorF32) -> Result<TensorF32, TensorError> {
+    if src.layout.rank != 2usize {
+        return Err(tensor_err(.RankMismatch, src.layout.rank, 230u32))
+    }
+    let h = src.layout.dims[0usize]
+    let w = src.layout.dims[1usize]
+    let mut out = Vec.with_capacity(checked_mul_usize(h, w, 231usize)?)
+    let mut y = 0usize
+    while y < h {
+        let mut x = 0usize
+        while x < w {
+            out.push(src.get_2d(y, x)?)
+            x += 1usize
+        }
+        y += 1usize
+    }
+    let layout = TensorLayout.contiguous_2d(h, w)?
+    TensorF32.from_vec(layout, take out)
+}
+
+/// Materializes a contiguous rank-2 f32 tensor into a padded/col-strided layout
+/// filled with `sentinel` at every unused slot so stray reads fail loudly.
+pub fn contiguous_to_strided_f32(
+    src: TensorF32,
+    row_pitch: usize,
+    col_step: usize,
+    sentinel: f32,
+) -> Result<TensorF32, TensorError> {
+    if src.layout.rank != 2usize {
+        return Err(tensor_err(.RankMismatch, src.layout.rank, 240u32))
+    }
+    let h = src.layout.dims[0usize]
+    let w = src.layout.dims[1usize]
+    if col_step == 0usize {
+        return Err(tensor_err(.StrideMismatch, 0usize, 241u32))
+    }
+    let min_pitch = checked_mul_usize(w - 1usize, col_step, 242usize)?
+    let min_pitch_inc = checked_add_usize(min_pitch, 1usize, 243usize)?
+    if row_pitch < min_pitch_inc {
+        return Err(tensor_err(.StrideMismatch, row_pitch, 244u32))
+    }
+    let storage_len = checked_mul_usize(h, row_pitch, 245usize)?
+    let mut buf = Vec.with_capacity(storage_len)
+    let mut i = 0usize
+    while i < storage_len {
+        buf.push(sentinel)
+        i += 1usize
+    }
+    let mut y = 0usize
+    while y < h {
+        let mut x = 0usize
+        while x < w {
+            let v = src.get_2d(y, x)?
+            buf[y * row_pitch + x * col_step] = v
+            x += 1usize
+        }
+        y += 1usize
+    }
+    let layout = TensorLayout {
+        rank: 2usize,
+        dims: [h, w, 1usize, 1usize],
+        strides: [row_pitch, col_step, 0usize, 0usize],
+        offset: 0usize,
+        storage_len: storage_len,
+    }
+    TensorF32.from_vec(layout, take buf)
+}
+
+/// Promotes a rank-1..4 TensorF32 into a contiguous TensorF64, rejecting non-finite values
+/// unless `allow_non_finite` is true.
+pub fn f32_to_f64_tensor(src: TensorF32, allow_non_finite: bool) -> Result<TensorF64, TensorError> {
+    let checked = src.layout.validate()?
+    let n = checked.storage_len
+    let mut data = Vec.with_capacity(n)
+    let mut i = 0usize
+    while i < n {
+        let v = src.data[i]
+        if !allow_non_finite && !is_finite_f32(v) {
+            return Err(tensor_err(.NonFiniteValue, i, 250u32))
+        }
+        data.push(v.to_f64())
+        i += 1usize
+    }
+    TensorF64.from_vec(checked, take data)
+}
+
+/// Narrowing cast from TensorF64 to TensorF32 with finiteness enforcement.
+pub fn f64_to_f32_tensor(src: TensorF64, allow_non_finite: bool) -> Result<TensorF32, TensorError> {
+    let checked = src.layout.validate()?
+    let n = checked.storage_len
+    let mut data = Vec.with_capacity(n)
+    let mut i = 0usize
+    while i < n {
+        let v = src.data[i].to_f32()
+        if !allow_non_finite && (!is_finite_f64(src.data[i]) || !is_finite_f32(v)) {
+            return Err(tensor_err(.NonFiniteValue, i, 251u32))
+        }
+        data.push(v)
+        i += 1usize
+    }
+    TensorF32.from_vec(checked, take data)
+}

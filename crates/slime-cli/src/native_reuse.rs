@@ -237,6 +237,7 @@ impl Key {
             world_type,
             budget_binary_kb,
             shared_structs,
+            cpu_gpu_fns,
             fat_ptr_structs,
             vtables,
             extern_fns,
