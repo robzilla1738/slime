@@ -92,6 +92,19 @@ assert.throws(
   () => selectPlacement(gBig, { mode: "gpu_metal", available: ["scalar"] }),
   (err) => err.code === "E_ROUTE_UNAVAILABLE",
 );
+for (const badLimit of [Number.NaN, -1, Number.POSITIVE_INFINITY]) {
+  assert.throws(
+    () => selectPlacement(gBig, { mode: "gpu_metal", limits: { maxGpuBufferBytes: badLimit } }),
+    (err) => err.code === "E_INVALID_LIMIT",
+  );
+}
+assert.throws(
+  () => executeGraph(tinyState, { query: q, mode: "browser_wasm" }),
+  (err) => err.code === "E_ROUTE_UNAVAILABLE",
+);
+assert.throws(() => inspectFirstDivergence([], [], 0), RangeError);
+assert.throws(() => inspectFirstDivergence([], [], -8), RangeError);
+assert.throws(() => inspectFirstDivergence([], [], Number.NaN), RangeError);
 
 for (const phase of ["submission", "completion", "publish"]) {
   assert.throws(

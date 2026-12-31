@@ -151,6 +151,15 @@ export function buildDispatchLiveGraph({
   };
 }
 
+function checkLimit(value, label) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    const err = new RangeError(`${label} must be a finite non-negative number: ${value}`);
+    err.code = "E_INVALID_LIMIT";
+    throw err;
+  }
+  return value;
+}
+
 export function selectPlacement(
   graph,
   {
@@ -159,9 +168,15 @@ export function selectPlacement(
     limits = {},
   } = {},
 ) {
-  const maxGpu = limits.maxGpuBufferBytes ?? Number.MAX_SAFE_INTEGER;
-  const maxWorker = limits.maxWorkerPointBytes ?? Number.MAX_SAFE_INTEGER;
-  const maxCpu = limits.maxCpuRankBytes ?? Number.MAX_SAFE_INTEGER;
+  const maxGpu = limits.maxGpuBufferBytes === undefined
+    ? Number.MAX_SAFE_INTEGER
+    : checkLimit(limits.maxGpuBufferBytes, "maxGpuBufferBytes");
+  const maxWorker = limits.maxWorkerPointBytes === undefined
+    ? Number.MAX_SAFE_INTEGER
+    : checkLimit(limits.maxWorkerPointBytes, "maxWorkerPointBytes");
+  const maxCpu = limits.maxCpuRankBytes === undefined
+    ? Number.MAX_SAFE_INTEGER
+    : checkLimit(limits.maxCpuRankBytes, "maxCpuRankBytes");
   const est = graph.estimatedBytes;
   const rejected = [];
 
@@ -286,7 +301,12 @@ export function executeGraph(
   const ranks = new Array(nextLocations.length);
   const eligibleIndices = [];
   let top8 = [];
-  if (placement.selected === "browser_wasm" && wasmDispatch) {
+  if (placement.selected === "browser_wasm") {
+    if (!wasmDispatch) {
+      const err = new Error("browser_wasm backend requested without wasmDispatch adapter");
+      err.code = "E_ROUTE_UNAVAILABLE";
+      throw err;
+    }
     const n = nextLocations.length;
     const ids = new Uint32Array(n);
     const xs = new Uint32Array(n);
@@ -398,6 +418,9 @@ export function executeGraph(
 
 // Locate earliest divergent stage, global lane, tile index, lane-in-tile, and odd-tile tail flag.
 export function inspectFirstDivergence(expectedCheckpoints, actualCheckpoints, workgroupSize = 128) {
+  if (!Number.isInteger(workgroupSize) || workgroupSize <= 0) {
+    throw new RangeError(`workgroupSize must be a positive integer: ${workgroupSize}`);
+  }
   for (const exp of expectedCheckpoints) {
     const act = actualCheckpoints.find(
       (c) => c.stageIndex === exp.stageIndex && c.label === exp.label,

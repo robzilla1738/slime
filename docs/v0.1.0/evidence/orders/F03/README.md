@@ -56,6 +56,24 @@ All paths matched independent `bench/v008/oracle/live_oracle.py` bit-for-bit:
 - `rust_host_swap.sh`: `F03_RUST_SWAP_OK` (`#![forbid(unsafe_code)]`, `libdispatch_live.o` `20,272 B` raw / `11,908 B` code, `0.88s` release build).
 - `apps/dispatch/web/runner.test.cjs`: passed.
 
+## Round 2 Review Fixes
+
+Addressed all blocking findings and honest-accounting notes from `helium-birch`:
+1. **Race-free `stage_render_resident` (`bench/v010/f03/live_metal_and_parallel.m`):** replaced shared clear + `gid == 0` scatter writes with a pure per-pixel gather kernel (zero cross-thread writes across all 256 pixels). Verified **20/20** consecutive runs with `rgb_exact=1 all_exact=1` across `17`, `100,003`, and `1,048,579`.
+2. **Fail-closed `apps/dispatch/compute/live-graph.mjs`:**
+   - `selectPlacement` validates explicit memory limits are finite non-negative numbers (`E_INVALID_LIMIT`; rejects `NaN`, `-1`, `Infinity`).
+   - `executeGraph` throws `E_ROUTE_UNAVAILABLE` when `browser_wasm` is requested without `wasmDispatch` (no silent JS fallback).
+   - `inspectFirstDivergence` rejects non-integer or `<= 0` `workgroupSize` with `RangeError`.
+3. **Honest `SLMDEVR1` provenance (`live_metal_and_parallel.m`):** `inputs[0].sha256` now hashes the actual generated fixture buffer bytes (`sizeof(Loc) * n`), and `gpu_ns` uses Metal hardware `[cb GPUEndTime] - [cb GPUStartTime]` (emitting `null` when unavailable).
+
+Round 2 measured results:
+- `n=17`: `scalar=0.000ms simd=0.001ms parallel4=0.052ms metal=0.328ms rgb_exact=1 all_exact=1`.
+- `n=100,003`: `scalar=0.377ms simd=0.378ms parallel4=0.200ms metal=1.453ms rgb_exact=1 all_exact=1`.
+- `n=1,048,579`: `scalar=3.918ms simd=4.343ms parallel4=1.085ms metal=4.736ms rgb_exact=1 all_exact=1`.
+- `SLMDEVR1` `slime open --json`: `is_real_gpu: true`, `can_certify_device_timing: true`, `odd_tile_tail: 3`, `no_readback_restored: true`, `case_sha256: 63e1fbb700c78baf7a091e72d0cc77392e8811dae17dc1b01efdeb4d06bae44d`.
+- 20× consecutive `live_metal_and_parallel` stress loop: `METAL_STRESS_20X_OK`.
+- `verify_f03.mjs` (incl. `rust_host_swap.sh` + `runner.test.cjs`): exit 0.
+
 ## Honest Open / Deferred Items
 
 - **External hardware item (`plan.json` / `OWNER-LIST.md`):** `hardware: the reference graphics chips for the million point run`. Measured on a single Apple M5 Max integrated Metal 4 GPU on a busy host; discrete NVIDIA/AMD/Intel GPUs, Linux Vulkan, Windows D3D12, and browser WebGPU `1,048,579`-point hardware timings remain open and unrun.

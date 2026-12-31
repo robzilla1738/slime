@@ -287,17 +287,19 @@ static NSString *kMetalSrc = @
 "}\n"
 "kernel void stage_render_resident(device const Loc* locs [[buffer(0)]], device const Top8Out* top [[buffer(1)]], device uchar* rgb [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
 "  if (gid >= 256u) return;\n"
-"  uint off = gid * 3u;\n"
-"  rgb[off] = 12; rgb[off + 1u] = 12; rgb[off + 2u] = 12;\n"
-"  if (gid == 0u) {\n"
-"    for (uint k = 0u; k < top[0].count; k++) {\n"
-"      Loc p = locs[top[0].ids[k]];\n"
-"      uint px = min(15u, (p.x * 16u) / 32768u);\n"
-"      uint py = min(15u, (p.y * 16u) / 32768u);\n"
-"      uint o = (py * 16u + px) * 3u;\n"
-"      rgb[o] = 24; rgb[o + 1u] = 192; rgb[o + 2u] = 255;\n"
-"    }\n"
+"  uint px = gid % 16u;\n"
+"  uint py = gid / 16u;\n"
+"  bool hit = false;\n"
+"  for (uint k = 0u; k < top[0].count; k++) {\n"
+"    Loc p = locs[top[0].ids[k]];\n"
+"    uint lx = min(15u, (p.x * 16u) / 32768u);\n"
+"    uint ly = min(15u, (p.y * 16u) / 32768u);\n"
+"    if (lx == px && ly == py) hit = true;\n"
 "  }\n"
+"  uint off = gid * 3u;\n"
+"  rgb[off] = hit ? 24 : 12;\n"
+"  rgb[off + 1u] = hit ? 192 : 12;\n"
+"  rgb[off + 2u] = hit ? 255 : 12;\n"
 "}\n";
 
 typedef struct {
@@ -315,10 +317,11 @@ static void print_top8(const char *label, Top8 t) {
     printf("]\n");
 }
 
-static void write_slmdevr1(const char *path, id<MTLDevice> dev, uint32_t n, uint32_t workgroup, GpuTop8Out top, uint64_t gpu_ns, uint64_t extra_rb_bytes) {
-    char graph_sha[65], shader_sha[65], dev_fp[65], cp_sha[65], rec_sha[65];
+static void write_slmdevr1(const char *path, id<MTLDevice> dev, const Loc *locs, uint32_t n, uint32_t workgroup, GpuTop8Out top, uint64_t gpu_ns, int has_gpu_ns, uint64_t extra_rb_bytes) {
+    char graph_sha[65], input_sha[65], shader_sha[65], dev_fp[65], cp_sha[65], rec_sha[65];
     const char *graph_tag = "dispatch_live_f03_graph:v1";
     sha256_hex_buf(graph_tag, strlen(graph_tag), graph_sha);
+    sha256_hex_buf(locs, sizeof(Loc) * n, input_sha);
     const char *src = [kMetalSrc UTF8String];
     sha256_hex_buf(src, strlen(src), shader_sha);
     NSString *devName = [dev name];
@@ -338,6 +341,9 @@ static void write_slmdevr1(const char *path, id<MTLDevice> dev, uint32_t n, uint
     for (int i = 0; i < 32; i++) { hex_words[i*2] = H[wb[i]>>4]; hex_words[i*2+1] = H[wb[i]&0xf]; }
     hex_words[64] = '\0';
 
+    char gpu_ns_json[32];
+    if (has_gpu_ns) snprintf(gpu_ns_json, sizeof(gpu_ns_json), "%llu", (unsigned long long)gpu_ns);
+    else snprintf(gpu_ns_json, sizeof(gpu_ns_json), "null");
     uint32_t groups = (n + workgroup - 1u) / workgroup;
     uint32_t tail = n % workgroup;
     char rec[4096];
@@ -348,14 +354,14 @@ static void write_slmdevr1(const char *path, id<MTLDevice> dev, uint32_t n, uint
         "\"shape\":{\"dispatch_mode\":{\"kind\":\"direct\",\"workgroups\":[%u,1,1]},\"workgroup_size\":[%u,1,1],\"logical_dims\":[%u,1,1],\"total_lanes\":%u,\"odd_tile_tail\":%u},"
         "\"plan\":{\"stages\":[{\"index\":0,\"name\":\"tick_score_top8_render\",\"entry_name\":\"stage_score\",\"shader_sha256\":\"%s\",\"workgroup_size\":[%u,1,1],\"buffer_bindings\":[\"locs\",\"ranks\",\"top8\",\"rgb\"]}],\"resident_buffers\":[{\"label\":\"locs\",\"byte_size\":%llu,\"resident_only\":true}],\"normal_readback_bytes\":0,\"normal_sync_points\":0},"
         "\"inputs\":[{\"kind\":\"regenerator\",\"name\":\"dispatch_live_fixture\",\"generator_id\":\"dispatch-live-fixture/1\",\"seed\":%u,\"params\":\"count=%u\",\"byte_len\":%llu,\"sha256\":\"%s\"}],"
-        "\"fence_outcomes\":[{\"submission_id\":1,\"queue_id\":0,\"epoch\":1,\"fence_value\":1,\"outcome\":\"completed\",\"gpu_ns\":%llu,\"sync_barrier_inserted\":true,\"detail\":\"top8_resident\"}],"
+        "\"fence_outcomes\":[{\"submission_id\":1,\"queue_id\":0,\"epoch\":1,\"fence_value\":1,\"outcome\":\"completed\",\"gpu_ns\":%s,\"sync_barrier_inserted\":true,\"detail\":\"top8_resident\"}],"
         "\"checkpoints\":[{\"stage_index\":0,\"label\":\"top8_ids\",\"buffer_label\":\"top8\",\"byte_offset\":0,\"byte_len\":32,\"lane_count\":8,\"elem_kind\":\"u32\",\"data_sha256\":\"%s\",\"bytes_hex\":\"%s\",\"capture_sync_inserted\":true,\"capture_extra_bytes\":%llu,\"fence_outcome\":\"completed\",\"submission_id\":1}],"
         "\"capture_overhead\":{\"capture_enabled\":true,\"normal_readback_bytes\":0,\"normal_sync_points\":0,\"capture_readback_bytes\":%llu,\"capture_staging_bytes\":%llu,\"capture_sync_barriers\":1,\"extra_readback_bytes\":%llu,\"extra_staging_bytes\":%llu,\"extra_sync_barriers\":1,\"restored_readback_bytes\":0,\"restored_sync_points\":0,\"no_readback_restored\":true}}",
         graph_sha, dev_c, arch_c, dev_fp, shader_sha,
         groups, workgroup, n, n, tail,
         shader_sha, workgroup, (unsigned long long)n * sizeof(Loc),
-        n, n, (unsigned long long)n * sizeof(Loc), graph_sha,
-        (unsigned long long)gpu_ns,
+        n, n, (unsigned long long)n * sizeof(Loc), input_sha,
+        gpu_ns_json,
         cp_sha, hex_words, (unsigned long long)extra_rb_bytes,
         (unsigned long long)extra_rb_bytes, (unsigned long long)extra_rb_bytes,
         (unsigned long long)extra_rb_bytes, (unsigned long long)extra_rb_bytes);
@@ -420,7 +426,8 @@ int main(int argc, char **argv) {
             id<MTLBuffer> bRgb = [dev newBufferWithLength:FRAME_W * FRAME_H * 3u options:MTLResourceStorageModeShared];
 
             // Warm-up + timed resident pass (0 B intermediate readback!).
-            uint64_t gStart = 0, gEnd = 0;
+            uint64_t gStart = 0, gEnd = 0, hwGpuNs = 0;
+            int hasHwGpuNs = 0;
             id<MTLBuffer> finalBuf = bRedA;
             for (int iter = 0; iter < 2; iter++) {
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -466,7 +473,16 @@ int main(int argc, char **argv) {
                 [cb commit];
                 [cb waitUntilCompleted];
                 uint64_t ts1 = now_ns();
-                if (iter == 1) { gStart = ts0; gEnd = ts1; }
+                if (iter == 1) {
+                    gStart = ts0;
+                    gEnd = ts1;
+                    double gs = [cb GPUStartTime];
+                    double ge = [cb GPUEndTime];
+                    if (ge > gs && gs > 0.0) {
+                        hwGpuNs = (uint64_t)((ge - gs) * 1e9);
+                        hasHwGpuNs = 1;
+                    }
+                }
             }
 
             GpuTop8Out got = *(const GpuTop8Out *)[finalBuf contents];
@@ -505,7 +521,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             if (slm_out && n == 1048579u) {
-                write_slmdevr1(slm_out, dev, n, 128u, got, gEnd - gStart, 32u);
+                write_slmdevr1(slm_out, dev, locs, n, 128u, got, hwGpuNs, hasHwGpuNs, 32u);
             }
             free(locs); free(xs); free(ys); free(caps); free(closed); free(ids);
         }
