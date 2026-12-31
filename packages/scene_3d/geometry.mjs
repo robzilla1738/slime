@@ -26,7 +26,7 @@ export function compile(part, index, issues) {
   const min = points[indices[0]].slice(), max = min.slice();
   const edges = new Map();
   const packed = new Float32Array(indices.length * 6);
-  let volume = 0;
+  const neighbors = Array.from({length: indices.length/3}, () => []);
   function edge(a, b, triangle) {
     const x = a.join(","), y = b.join(",");
     const key = x < y ? x + ":" + y : y + ":" + x;
@@ -40,7 +40,6 @@ export function compile(part, index, issues) {
     const n = cross(sub(b,a), sub(c,a));
     const norm = Math.hypot(...n);
     if (!norm) throw RangeError("degenerate triangle " + triangle + " in " + id);
-    volume += dot(sub(a, points[indices[0]]), n);
     for (const [j, p] of abc.entries()) {
       edge(p, abc[(j + 1) % 3], triangle);
       for (let k = 0; k < 3; k++) {
@@ -54,11 +53,35 @@ export function compile(part, index, issues) {
   const bad = new Set();
   for (const faces of edges.values()) {
     if (faces.length === 1 && !closed) continue;
+    if (closed && faces.length === 2) {
+      const [a,b] = faces;
+      neighbors[a.triangle].push(b.triangle);
+      neighbors[b.triangle].push(a.triangle);
+    }
     if (faces.length !== 2 || faces[0].forward === faces[1].forward) {
       for (const {triangle} of faces) bad.add(triangle);
     }
   }
-  if (!bad.size && closed && volume <= 0) bad.add(0);
+  // Each edge-connected shell has its own origin and signed volume.
+  // A large positive solid cannot compensate for a smaller inverted one.
+  if (closed) {
+    const seen = new Uint8Array(neighbors.length);
+    for (let start=0; start<neighbors.length; start++) {
+      if (seen[start]) continue;
+      const base = points[indices[3*start]];
+      const pending = [start];
+      let volume = 0;
+      while (pending.length) {
+        const t = pending.pop();
+        if (seen[t]) continue;
+        seen[t] = 1;
+        const a = points[indices[3*t]], b = points[indices[3*t+1]], c = points[indices[3*t+2]];
+        volume += dot(sub(a,base),cross(sub(b,a),sub(c,a)));
+        for (const other of neighbors[t]) if (!seen[other]) pending.push(other);
+      }
+      if (volume <= 0) bad.add(start);
+    }
+  }
   for (const triangle of bad) {
     issues.push({...source, kind: "winding", triangle, indices: indices.slice(3*triangle, 3*triangle+3)});
   }
