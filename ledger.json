@@ -676,6 +676,12 @@
    "since": "2026-12-31T19:58:17Z",
    "until": "2027-01-01T07:58:17Z"
   },
+  "Q02": {
+   "agent": "helium-q07",
+   "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
+   "since": "2026-12-31T20:04:13Z",
+   "until": "2027-01-01T08:04:13Z"
+  },
   "X08": {
    "agent": "helium-x08",
    "branch": "v0.1.0/work/X08-serve-an-end-to-end-product",
