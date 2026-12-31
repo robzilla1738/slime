@@ -165,8 +165,8 @@ fn empty_or_ambiguous_cases_fail_before_comparison() {
 fn stdout_is_an_explicit_exact_byte_projection() {
     let fixture = Fixture::new(
         "output",
-        r#"pub fn show() { println("A") }"#,
-        r#"pub fn show() { println("B") }"#,
+        r#"pub fn show() uses { Console } { println("A") }"#,
+        r#"pub fn show() uses { Console } { println("B") }"#,
     );
     let case="case v1 output\nwatch stdout\nstep a show\nstep b show\naccept a stdout hex:410a hex:420a\naccept b stdout hex:410a hex:420a";
     fixture.check(case, &[], 0, "intended_change");
