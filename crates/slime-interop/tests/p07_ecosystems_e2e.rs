@@ -146,10 +146,44 @@ uint64_t slime_stream_decode_bytes(SlimeSlice_U8 bytes) {
 }
 
 fn has_tool(name: &str) -> bool {
-    Command::new("which")
+    Command::new(if cfg!(windows) { "where.exe" } else { "which" })
         .arg(name)
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+fn jdk_bin() -> Option<PathBuf> {
+    let java_home = env::var_os("JAVA_HOME").map(|home| PathBuf::from(home).join("bin"));
+    let java_path = env::var_os("PATH").unwrap_or_default();
+    let javac = format!("javac{}", env::consts::EXE_SUFFIX);
+    let java = format!("java{}", env::consts::EXE_SUFFIX);
+    let mut dirs = java_home.into_iter().chain([
+        PathBuf::from("/opt/homebrew/opt/openjdk@21/bin"),
+        PathBuf::from("/usr/lib/jvm/java-21-openjdk-amd64/bin"),
+        PathBuf::from("/usr/lib/jvm/default-java/bin"),
+    ]).chain(env::split_paths(&java_path));
+    dirs.find_map(|dir| {
+        let compiler = dir.join(&javac);
+        if !compiler.is_file() { return None; }
+        let resolved = fs::canonicalize(&compiler).unwrap_or(compiler);
+        let bin = resolved.parent()?;
+        (bin.join(&java).is_file() && bin.parent()?.join("include/jni.h").is_file())
+            .then(|| bin.to_owned())
+    })
+}
+
+fn jni_platform() -> &'static str {
+    if cfg!(windows) { "win32" } else if cfg!(target_os = "macos") { "darwin" } else { "linux" }
+}
+
+fn host_command(program: impl AsRef<std::ffi::OsStr>, lib_dir: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    if cfg!(windows) {
+        prepend_path(&mut cmd, "PATH", lib_dir);
+    } else {
+        cmd.env("LD_LIBRARY_PATH", lib_dir).env("DYLD_LIBRARY_PATH", lib_dir);
+    }
+    cmd
 }
 
 fn dylib_name(stem: &str) -> String {
@@ -167,20 +201,24 @@ fn build_shared_core(dir: &Path, module: &ExportModule) -> PathBuf {
     fs::write(dir.join("p07core.h"), &hdr).expect("write p07core.h");
     fs::write(dir.join("slime_p07_conformance.h"), emit_conformance_c_header()).expect("write conf h");
     fs::write(dir.join("p07core.c"), core_c_impl()).expect("write p07core.c");
-    let lib = dir.join(dylib_name("p07core"));
+    build_shared_module(dir, module)
+}
+
+fn build_shared_module(dir: &Path, module: &ExportModule) -> PathBuf {
+    let lib = dir.join(dylib_name(&module.name));
     let mut cc = Command::new("clang");
     cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
     if cfg!(windows) {
-        let implib = dir.join("p07core.lib");
-        cc.arg(format!("-Wl,/implib:{}", implib.display()));
-        for sym in ["slime_scale_and_sum", "slime_million_sum", "slime_stream_decode_bytes"] {
-            cc.arg(format!("-Wl,/EXPORT:{sym}"));
+        let implib = lib.with_extension("lib");
+        cc.arg("-Xlinker").arg(format!("/implib:{}", implib.display()));
+        for function in &module.functions {
+            cc.arg("-Xlinker").arg(format!("/EXPORT:{}", function.export_symbol));
         }
     } else {
         cc.arg("-fPIC");
     }
     let out = cc
-        .arg(dir.join("p07core.c"))
+        .arg(dir.join(format!("{}.c", module.name)))
         .arg("-o")
         .arg(&lib)
         .output()
@@ -190,7 +228,28 @@ fn build_shared_core(dir: &Path, module: &ExportModule) -> PathBuf {
         "clang shared build failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    if cfg!(windows) {
+        assert!(lib.with_extension("lib").is_file(), "missing import library for {lib:?}");
+        let exports = run_cmd(
+            Command::new("llvm-readobj").arg("--coff-exports").arg(&lib),
+            "inspect DLL exports",
+        );
+        for function in &module.functions {
+            let symbol = &function.export_symbol;
+            assert!(
+                exports.lines().any(|s| s.trim().strip_prefix("Name: ") == Some(symbol.as_str())),
+                "missing {symbol} in {lib:?}: {exports}"
+            );
+        }
+    }
     lib
+}
+
+fn prepend_path(cmd: &mut Command, key: &str, dir: &Path) {
+    let current = env::var_os(key);
+    let paths = std::iter::once(dir.to_owned())
+        .chain(current.iter().flat_map(env::split_paths));
+    cmd.env(key, env::join_paths(paths).expect("join search paths"));
 }
 
 fn run_cmd(cmd: &mut Command, label: &str) -> String {
@@ -626,10 +685,16 @@ print("SWIFT_OK")
 "#
         );
         fs::write(sw_dir.join("main.swift"), sw_main).expect("p07 test");
-        let sw_bin = sw_dir.join("p07_swift_bin");
-        let out_c = Command::new("swiftc")
-            .args(["-I", &sw_dir.to_string_lossy(), "-L", &core_dir.to_string_lossy(), "-lp07core"])
-            .args(["-Xlinker", "-rpath", "-Xlinker", &core_dir.to_string_lossy()])
+        let sw_bin = sw_dir.join(format!("p07_swift_bin{}", env::consts::EXE_SUFFIX));
+        let mut swift = Command::new("swiftc");
+        swift.arg("-I").arg(&sw_dir);
+        if cfg!(windows) {
+            swift.arg(&link_lib);
+        } else {
+            swift.arg("-L").arg(&core_dir).arg("-lp07core")
+                .args(["-Xlinker", "-rpath", "-Xlinker"]).arg(&core_dir);
+        }
+        let out_c = swift
             .arg(sw_dir.join("P07core.swift"))
             .arg(sw_dir.join("main.swift"))
             .arg("-o")
@@ -641,7 +706,7 @@ print("SWIFT_OK")
             "swiftc failed:\n{}",
             String::from_utf8_lossy(&out_c.stderr)
         );
-        let out = run_cmd(&mut Command::new(&sw_bin), "swift host");
+        let out = run_cmd(&mut host_command(&sw_bin, &core_dir), "swift host");
         assert!(out.contains("SWIFT_OK"));
         matrix.push("swift=PASS");
     } else {
@@ -688,13 +753,13 @@ func TestP07GoZeroCopy(t *testing.T) {{
         fs::write(go_dir.join("p07core_test.go"), go_test).expect("p07 test");
         let lib_dst = go_dir.join(dylib_name("p07core"));
         fs::copy(&shared_lib, &lib_dst).expect("p07 test");
-        run_cmd(
-            Command::new("go")
-                .current_dir(&go_dir)
-                .env("CGO_LDFLAGS", format!("-L{} -lp07core -Wl,-rpath,{}", go_dir.display(), go_dir.display()))
-                .args(["test", "-v"]),
-            "go cgo host",
-        );
+        let mut go = host_command("go", &go_dir);
+        if cfg!(windows) {
+            fs::copy(&link_lib, go_dir.join("p07core.lib")).expect("stage import library");
+        } else {
+            go.env("CGO_LDFLAGS", format!("-L{} -lp07core -Wl,-rpath,{}", go_dir.display(), go_dir.display()));
+        }
+        run_cmd(go.current_dir(&go_dir).args(["test", "-v"]), "go cgo host");
         matrix.push("go=PASS");
     } else {
         matrix.push("go=SKIP");
@@ -766,41 +831,12 @@ class Program {{
     }
 
     // 7. JVM / JNI live execution (via openjdk@21, system JDK, or JAVA_HOME / PATH javac).
-    let path_javac = Command::new("which")
-        .arg("javac")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            let p = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
-            let resolved = fs::canonicalize(&p).unwrap_or(p);
-            resolved.parent().map(Path::to_path_buf)
-        });
-    let env_java = env::var_os("JAVA_HOME").map(|jh| PathBuf::from(jh).join("bin"));
-    let mut jdk_candidates = vec![
-        PathBuf::from("/opt/homebrew/opt/openjdk@21/bin"),
-        PathBuf::from("/usr/lib/jvm/java-21-openjdk-amd64/bin"),
-        PathBuf::from("/usr/lib/jvm/default-java/bin"),
-    ];
-    if let Some(p) = env_java {
-        jdk_candidates.insert(0, p);
-    }
-    if let Some(p) = path_javac {
-        jdk_candidates.push(p);
-    }
-    let jdk_bin = jdk_candidates
-        .into_iter()
-        .find(|p| p.join("javac").exists() && p.join("java").exists());
-    if let Some(jbin) = jdk_bin {
+    if let Some(jbin) = jdk_bin() {
         let kt_dir = dir.0.join("kotlin");
         let jni_dir = kt_dir.join("src/main/c");
         let java_home = jbin.parent().expect("p07 test");
         let inc1 = java_home.join("include");
-        let inc2 = if cfg!(target_os = "macos") {
-            inc1.join("darwin")
-        } else {
-            inc1.join("linux")
-        };
+        let inc2 = inc1.join(jni_platform());
         let jni_lib = jni_dir.join(dylib_name("p07jni"));
         let has_jni_headers = inc1.join("jni.h").exists() && (inc2.exists() || inc1.join("jni_md.h").exists());
         if has_jni_headers {
@@ -878,7 +914,7 @@ public class Run {{
                 "javac Run",
             );
             let out = run_cmd(
-                Command::new(jbin.join("java"))
+                host_command(jbin.join("java"), &core_dir)
                     .arg("-cp")
                     .arg(&out_classes)
                     .arg("Run")
@@ -944,9 +980,9 @@ fun main(args: Array<String>) {{
                         .arg(&kt_jar),
                     "kotlinc compile P07core.kt",
                 );
-                let cp = format!("{}:{}", kt_jar.display(), out_classes.display());
+                let cp = env::join_paths([&kt_jar, &out_classes]).expect("JVM class path");
                 let kt_out = run_cmd(
-                    Command::new(jbin.join("java"))
+                    host_command(jbin.join("java"), &core_dir)
                         .arg("-cp")
                         .arg(&cp)
                         .arg("MainKt")
@@ -1865,15 +1901,21 @@ inline void free_bump(int &val) noexcept { val += 7; }
 
 #[test]
 fn p07_direct_call_cost_parity_probe() {
-    // Measures direct C chained crc32 vs a REAL Slime-compiled native `extern "c"` chained crc32 call (-lz),
-    // timed in-process with CLOCK_MONOTONIC (zero subprocess spawn noise).
-    let slime_bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/slime");
+    // Both loops time the same zlib call using the platform monotonic clock.
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let slime_bin = workspace.join(format!("target/release/slime{}", env::consts::EXE_SUFFIX));
     let dir = CleanDir::new("cost");
     let iters: u64 = 10_000_000;
-    let clk_monotonic: i32 = if cfg!(target_os = "macos") { 6 } else { 1 };
+    // zlib's uLong is 32 bits on Win64 and pointer-sized on Unix.
+    let crc_word = if cfg!(windows) { "u32" } else { "usize" };
+    let link = if cfg!(target_env = "msvc") { "zlib" } else { "z" };
+    let zlib = env::var_os("SLIME_ZLIB_DIR").map(PathBuf::from);
     let c_src = format!(
         r#"
 #define _POSIX_C_SOURCE 199309L
+#if defined(_WIN32) && defined(_MSC_VER)
+#include "slime_win32.h"
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <time.h>
@@ -1897,12 +1939,23 @@ int main(void) {{
 "#
     );
     fs::write(dir.0.join("bench.c"), c_src).expect("p07 test");
-    let bin = dir.0.join("bench");
+    let bin = dir.0.join(format!("bench{}", env::consts::EXE_SUFFIX));
+    let mut cc = Command::new("clang");
+    cc.args(["-std=c11", "-O2", "-Wall", "-Wextra"]);
+    if cfg!(target_env = "msvc") {
+        cc.arg("-fms-runtime-lib=static")
+            .arg("-I").arg(workspace.join("runtime/win32-compat"));
+    }
+    if let Some(root) = &zlib {
+        assert!(root.join("include/zlib.h").is_file(), "missing zlib.h in {root:?}");
+        if cfg!(target_env = "msvc") {
+            assert!(root.join("lib/zlib.lib").is_file(), "missing zlib.lib in {root:?}");
+        }
+        cc.arg("-I").arg(root.join("include")).arg("-L").arg(root.join("lib"));
+    }
     run_cmd(
-        Command::new("clang")
-            .args(["-std=c11", "-O2", "-Wall", "-Wextra"])
-            .arg(dir.0.join("bench.c"))
-            .arg("-lz")
+        cc.arg(dir.0.join("bench.c"))
+            .arg(format!("-l{link}"))
             .arg("-o")
             .arg(&bin),
         "compile direct C cost bench",
@@ -1927,29 +1980,25 @@ int main(void) {{
         fs::create_dir_all(&pkg).expect("mkdir slime_crc");
         fs::write(
             pkg.join("slime.toml"),
-            "[package]\nname = \"slime_crc\"\nversion = \"0.1.0\"\nedition = \"0.5\"\ntrusted = true\nlinks = [\"z\"]\n",
+            format!("[package]\nname = \"slime_crc\"\nversion = \"0.1.0\"\nedition = \"0.5\"\ntrusted = true\nlinks = [\"{link}\"]\n"),
         )
         .expect("write slime_crc slime.toml");
         let slime_src = format!(
             r#"extern "c" {{
-    pub fn crc32(crc: usize, buf: Ptr<u8>, len: u32) -> usize
-    pub fn clock_gettime(clk_id: i32, tp: MutPtr<i64>) -> i32
+    pub fn crc32(crc: {crc_word}, buf: Ptr<u8>, len: u32) -> {crc_word}
 }}
 
-pub fn main() -> i32 {{
+pub fn main() -> i32 uses {{ Clock }} {{
     let data = "slime-p07-direct-call-cost-parity-benchmark-payload-1234567890!"
     let bytes: [u8] = data.as_bytes()
-    let mut ts0: [i64; 2] = [0i64, 0i64]
-    let mut ts1: [i64; 2] = [0i64, 0i64]
-    let _r0: i32 = clock_gettime({clk_monotonic}i32, mut ts0)
+    let start = Clock.now_ns()
     let mut i: i32 = 0i32
-    let mut sink: usize = 0usize
+    let mut sink: {crc_word} = 0{crc_word}
     while i < {iters}i32 {{
         sink = crc32(sink, bytes, 63u32)
         i = i + 1i32
     }}
-    let _r1: i32 = clock_gettime({clk_monotonic}i32, mut ts1)
-    let ns: i64 = (ts1[0usize] - ts0[0usize]) * 1000000000i64 + (ts1[1usize] - ts0[1usize])
+    let ns = Clock.now_ns() - start
     println("SLIME_ELAPSED_NS={{ns}} SLIME_SINK={{sink}}")
     0
 }}
@@ -1957,9 +2006,13 @@ pub fn main() -> i32 {{
         );
         fs::write(pkg.join("lib.slime"), slime_src).expect("write slime_crc lib.slime");
         let out_dir = dir.0.join("slime_crc_out");
+        let mut build = Command::new(&slime_bin);
+        if let Some(root) = &zlib {
+            let key = if cfg!(target_env = "msvc") { "LIB" } else { "LIBRARY_PATH" };
+            prepend_path(&mut build, key, &root.join("lib"));
+        }
         run_cmd(
-            Command::new(&slime_bin)
-                .args(["build", "--release", "--out"])
+            build.args(["build", "--release", "--out"])
                 .arg(&out_dir)
                 .arg(&pkg),
             "slime build --release extern c crc32",
@@ -1968,8 +2021,9 @@ pub fn main() -> i32 {{
         let s_out = run_cmd(&mut Command::new(&slime_exe), "run slime_crc_bin");
         let elapsed_ns = parse_val(&s_out, "SLIME_ELAPSED_NS=");
         let slime_ns = elapsed_ns / iters as f64;
-        let expected_tag = format!("SLIME_SINK={c_sink}");
-        assert!(s_out.contains(&expected_tag), "mismatch: expected {expected_tag}, got {s_out}");
+        assert!(elapsed_ns > 0.0 && direct_ns > 0.0, "monotonic clock failed");
+        let tag = format!("SLIME_SINK={c_sink}");
+        assert!(s_out.split_whitespace().any(|field| field == tag), "expected {tag}, got {s_out}");
         eprintln!(
             "P07 zlib crc32 call-cost parity (real Slime extern \"c\", in-process {iters}x): DIRECT_NS={direct_ns:.2} SLIME_EXTERN_C_NS={slime_ns:.2} RATIO={:.3} SINK={c_sink}",
             slime_ns / direct_ns
@@ -2259,19 +2313,7 @@ void i06_complete_once(SlimeAsyncCompletion_U64 ac, uint64_t val) {
 }
 "#;
     fs::write(dir.0.join("i06rich.c"), c_impl).expect("write c");
-    let lib = dir.0.join(dylib_name("i06rich"));
-    let mut rich_cc = Command::new("clang");
-    rich_cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
-    if !cfg!(windows) {
-        rich_cc.arg("-fPIC");
-    }
-    run_cmd(
-        rich_cc
-            .arg(dir.0.join("i06rich.c"))
-            .arg("-o")
-            .arg(&lib),
-        "compile libi06rich",
-    );
+    let lib = build_shared_module(&dir.0, &m);
 
     // 1. Python live run (Tuple, Option, Result, payload Enum, Callback w/ gc.collect + drop_ctx once, AsyncCompletion).
     if has_tool("python3") {
@@ -2444,13 +2486,14 @@ func main() {
 "#,
         )
         .expect("main.go");
+        if cfg!(windows) {
+            fs::copy(lib.with_extension("lib"), gdir.join("i06rich/i06rich.lib")).expect("stage rich import library");
+        }
         run_cmd(Command::new("go").args(["vet", "./..."]).current_dir(&gdir), "i06 go vet");
         let out = run_cmd(
-            Command::new("go")
+            host_command("go", &gdir.join("i06rich"))
                 .args(["run", "."])
-                .current_dir(&gdir)
-                .env("LD_LIBRARY_PATH", gdir.join("i06rich"))
-                .env("DYLD_LIBRARY_PATH", gdir.join("i06rich")),
+                .current_dir(&gdir),
             "i06 go run",
         );
         assert!(out.contains("I06_GO_OK"));
@@ -2466,7 +2509,15 @@ func main() {
         };
         let cs_pkg = emit_csharp_package(&m, &CSharpEmitOptions { lib_name: "i06rich".to_owned(), target_framework: tfm.to_owned(), version: "0.1.0".to_owned() }).expect("cs i06");
         fs::create_dir_all(&csdir).expect("mkdir cs");
-        fs::write(csdir.join("I06rich.csproj"), cs_pkg.csproj.replace("</PropertyGroup>", "  <OutputType>Exe</OutputType>\n  </PropertyGroup>")).expect("csproj");
+        // Keep the managed assembly distinct from i06rich.dll on case-insensitive hosts.
+        let project = cs_pkg.csproj.replace("</PropertyGroup>", &format!(
+            r#"  <OutputType>Exe</OutputType>
+    <AssemblyName>I06richHost</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup><None Update="{}" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>"#,
+            dylib_name("i06rich")
+        ));
+        fs::write(csdir.join("I06rich.csproj"), project).expect("csproj");
         fs::write(csdir.join("I06rich.cs"), &cs_pkg.cs_src).expect("I06rich.cs");
         fs::copy(&lib, csdir.join(dylib_name("i06rich"))).expect("cp cs lib");
         fs::write(
@@ -2515,13 +2566,10 @@ Console.WriteLine("I06_CS_OK");
     }
 
     // 4. JVM / JNI live run with `-Xcheck:jni` (Tuple, Option, Result, payload Enum + invalid tag IAE, Callback + drop_ctx, AsyncCompletion + UTF-8 error).
-    let jdk_javac = Command::new("which").arg("javac").output().ok().filter(|o| o.status.success());
-    if let Some(jo) = jdk_javac {
-        let jpath = PathBuf::from(String::from_utf8_lossy(&jo.stdout).trim());
-        let jbin = fs::canonicalize(&jpath).unwrap_or(jpath).parent().expect("javac parent dir").to_path_buf();
+    if let Some(jbin) = jdk_bin() {
         let jhome = jbin.parent().expect("java home dir");
         let inc1 = jhome.join("include");
-        let inc2 = inc1.join(if cfg!(target_os = "macos") { "darwin" } else { "linux" });
+        let inc2 = inc1.join(jni_platform());
         if inc1.join("jni.h").exists() && (inc2.exists() || inc1.join("jni_md.h").exists()) {
             let jdir = dir.0.join("jni");
             fs::create_dir_all(jdir.join("slime/generated")).expect("mkdir jni");
@@ -2537,21 +2585,22 @@ Console.WriteLine("I06_CS_OK");
             }
             cc.arg(format!("-I{}", inc1.display()));
             if inc2.exists() { cc.arg(format!("-I{}", inc2.display())); }
-            cc.arg(jdir.join("i06rich_jni.c"))
-                .arg(&lib)
-                .arg(format!("-Wl,-rpath,{}", dir.0.display()))
-                .arg("-o")
-                .arg(&jni_lib);
+            cc.arg(jdir.join("i06rich_jni.c"));
+            if cfg!(windows) {
+                cc.arg(lib.with_extension("lib"));
+            } else {
+                cc.arg(&lib).arg(format!("-Wl,-rpath,{}", dir.0.display()));
+            }
+            cc.arg("-o").arg(&jni_lib);
             run_cmd(&mut cc, "compile i06rich_jni");
             fs::write(
                 jdir.join("RunI06.java"),
-                format!(
-                    r#"import slime.generated.I06richJni;
+                r#"import slime.generated.I06richJni;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-public class RunI06 {{
-    public static void main(String[] args) {{
-        System.load("{jni_lib}");
+public class RunI06 {
+    public static void main(String[] args) {
+        System.load(args[0]);
         var o1 = I06richJni.eval_tuple(new I06richJni.SlimeTuple_I32_F64(10, 5.5));
         if (!o1.isSome || o1.value != 15) throw new AssertionError("tuple/opt");
         var pNone = I06richJni.eval_opt_pair(new I06richJni.SlimeOption_Pair());
@@ -2563,25 +2612,23 @@ public class RunI06 {{
         var r1 = I06richJni.eval_msg(msg);
         if (!r1.isOk || r1.ok != 42) throw new AssertionError("enum/res");
         var bad = new I06richJni.Msg(); bad.tag = 99;
-        try {{ I06richJni.eval_msg(bad); throw new AssertionError("expected IAE"); }}
-        catch (IllegalArgumentException expected) {{}}
+        try { I06richJni.eval_msg(bad); throw new AssertionError("expected IAE"); }
+        catch (IllegalArgumentException expected) {}
         int cbGot = I06richJni.invoke_cb(x -> x * 3, 14);
         if (cbGot != 42) throw new AssertionError("cb " + cbGot);
         final String[] gotMsg = new String[1];
         final long[] gotVal = new long[1];
-        I06richJni.complete_once((code, errMsg, res) -> {{
+        I06richJni.complete_once((code, errMsg, res) -> {
             if (code != 0) throw new AssertionError("code " + code);
             gotMsg[0] = errMsg;
             gotVal[0] = ByteBuffer.wrap(res).order(ByteOrder.nativeOrder()).getLong();
-        }}, 99887766L);
+        }, 99887766L);
         String expectedMsg = "hi-\uD83D\uDE00\0tail";
         if (!expectedMsg.equals(gotMsg[0]) || gotVal[0] != 99887766L) throw new AssertionError("ac len=" + (gotMsg[0] == null ? -1 : gotMsg[0].length()) + " val=" + gotVal[0]);
         System.out.println("I06_JNI_OK");
-    }}
-}}
+    }
+}
 "#,
-                    jni_lib = jni_lib.display()
-                ),
             )
             .expect("RunI06.java");
             run_cmd(
@@ -2591,12 +2638,11 @@ public class RunI06 {{
                 "javac i06",
             );
             let out = run_cmd(
-                Command::new(jbin.join("java"))
+                host_command(jbin.join("java"), &dir.0)
                     .args(["-Xcheck:jni", "-cp"])
                     .arg(&jdir)
                     .arg("RunI06")
-                    .env("LD_LIBRARY_PATH", &dir.0)
-                    .env("DYLD_LIBRARY_PATH", &dir.0),
+                    .arg(&jni_lib),
                 "java -Xcheck:jni i06",
             );
             assert!(out.contains("I06_JNI_OK"), "out={out}");
