@@ -28,7 +28,7 @@ pub mod wgsl_embeds;
 
 pub use backend::{
     AsyncPollStatus, AsyncReadbackTicket, CompiledPipelineInfo, DispatchMode, GpuBackendDriver,
-    GpuExecutionSession, TimingSample,
+    GpuExecutionSession, GpuTransferStats, TimingSample,
 };
 pub use capabilities::{
     portable_fallback_for, required_features_for_module, resolve_feature_plan, FeatureFallback,

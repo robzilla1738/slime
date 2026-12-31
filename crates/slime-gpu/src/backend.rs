@@ -126,6 +126,49 @@ pub trait GpuBackendDriver {
 
     /// Attempt device recovery after a fault or device-lost event.
     fn recover_device(&mut self) -> Result<(), GpuError>;
+
+    /// Execute a render pass consuming a resident vertex buffer straight from device memory.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_render(
+        &mut self,
+        _queue: QueueId,
+        _pipeline_id: u32,
+        _vertex_driver_id: u32,
+        _vertex_offset: u64,
+        _vertex_bytes: u64,
+        _target_driver_id: u32,
+        _wait_fences: &[u64],
+        _record_timestamps: bool,
+        _async_mode: bool,
+    ) -> Result<(u64, Option<u64>), GpuError> {
+        Err(GpuError::new(
+            GpuErrorKind::Unsupported,
+            "backend driver does not implement direct resident render submission",
+        ))
+    }
+}
+
+/// Cumulative transfer, allocation, and execution counts for a [`GpuExecutionSession`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuTransferStats {
+    /// Total bytes uploaded from host via `write_buffer`.
+    pub bytes_uploaded: u64,
+    /// Total bytes read back to host via `poll_readback` / `wait_readback`.
+    pub bytes_readback: u64,
+    /// Total bytes copied device-to-device via `encode_copy`.
+    pub bytes_device_copied: u64,
+    /// Total compute dispatches submitted.
+    pub dispatches: u64,
+    /// Total direct resident render passes submitted.
+    pub renders: u64,
+    /// Cumulative buffer allocations performed by the session.
+    pub total_allocations: u64,
+    /// Cumulative physical buffer frees performed by the session.
+    pub total_frees: u64,
+    /// Current live + pending-release device bytes.
+    pub live_bytes: u64,
+    /// Historical peak device bytes.
+    pub peak_bytes: u64,
 }
 
 /// Safe execution session combining [`GpuResourceTracker`] with any [`GpuBackendDriver`].
@@ -143,6 +186,11 @@ pub struct GpuExecutionSession<D: GpuBackendDriver> {
     fence_driver_map: BTreeMap<(QueueId, u64), u64>,
     timings: Vec<TimingSample>,
     injected_queue_fault: Option<String>,
+    bytes_uploaded: u64,
+    bytes_readback: u64,
+    bytes_device_copied: u64,
+    dispatches: u64,
+    renders: u64,
 }
 
 impl<D: GpuBackendDriver> GpuExecutionSession<D> {
@@ -163,6 +211,11 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
             fence_driver_map: BTreeMap::new(),
             timings: Vec::new(),
             injected_queue_fault: None,
+            bytes_uploaded: 0,
+            bytes_readback: 0,
+            bytes_device_copied: 0,
+            dispatches: 0,
+            renders: 0,
         })
     }
 
@@ -189,6 +242,22 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
     /// Collected GPU timing samples from completed submissions.
     pub fn timings(&self) -> &[TimingSample] {
         &self.timings
+    }
+
+    /// Cumulative transfer, allocation, and dispatch/render counters.
+    pub fn transfer_stats(&self) -> GpuTransferStats {
+        let rs = self.tracker.stats();
+        GpuTransferStats {
+            bytes_uploaded: self.bytes_uploaded,
+            bytes_readback: self.bytes_readback,
+            bytes_device_copied: self.bytes_device_copied,
+            dispatches: self.dispatches,
+            renders: self.renders,
+            total_allocations: rs.total_allocations,
+            total_frees: rs.total_frees,
+            live_bytes: rs.active_bytes.saturating_add(rs.pending_release_bytes),
+            peak_bytes: rs.peak_bytes,
+        }
     }
 
     /// Return backend kind for diagnostics and provenance records.
@@ -253,7 +322,9 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
         let driver_id = *self.driver_ids.get(&buffer).ok_or_else(|| {
             GpuError::new(GpuErrorKind::StaleHandle, "unknown driver buffer handle")
         })?;
-        self.driver.write_buffer(driver_id, offset, data)
+        self.driver.write_buffer(driver_id, offset, data)?;
+        self.bytes_uploaded = self.bytes_uploaded.saturating_add(data.len() as u64);
+        Ok(())
     }
 
     /// Mark caller release of `buffer` (physical free waits for active consumers).
@@ -449,6 +520,131 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
             (report.submission.fence.queue, report.submission.fence.value),
             driver_fence,
         );
+        self.dispatches = self.dispatches.saturating_add(1);
+        if !async_mode {
+            self.tracker
+                .complete_fence_token(report.submission.fence)?;
+            self.flush_deferred_releases();
+            self.timings.push(TimingSample {
+                queue,
+                fence: report.submission.fence,
+                gpu_ns: immediate_ns,
+            });
+        }
+        Ok(report.submission)
+    }
+
+    /// Execute a render pass consuming a resident vertex buffer directly on the device,
+    /// recording the exact RAW barrier without any host copy or implicit readback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_from_buffer(
+        &mut self,
+        queue: QueueId,
+        pipeline_id: u32,
+        vertex_buffer: DeviceBufferHandle,
+        vertex_span: ByteSpan,
+        target_buffer: DeviceBufferHandle,
+        wait_fences: &[FenceToken],
+        record_timestamps: bool,
+        async_mode: bool,
+    ) -> Result<SubmissionHandle, GpuError> {
+        self.ensure_device_alive("render_from_buffer")?;
+        if let Some(reason) = self.injected_queue_fault.take() {
+            return Err(GpuError::with_context(
+                GpuErrorKind::QueueFault,
+                self.driver.device_info().device_name.clone(),
+                reason,
+            ));
+        }
+        let driver_queue = self.map_driver_queue(queue)?;
+        let info = self.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
+            GpuError::new(
+                GpuErrorKind::ShaderInvalid,
+                format!("unknown render pipeline id {pipeline_id}"),
+            )
+        })?;
+        if record_timestamps
+            && !self
+                .driver
+                .device_info()
+                .features
+                .contains(GpuFeatureFlags::TIMESTAMP_QUERY)
+        {
+            return Err(GpuError::with_context(
+                GpuErrorKind::Unsupported,
+                &info.entry_name,
+                "timestamp query requested on device lacking `timestamp_query`",
+            ));
+        }
+        let v_desc = self.tracker.buffer_desc(vertex_buffer)?;
+        if !v_desc.usage.contains(crate::resources::BufferUsage::VERTEX) {
+            return Err(GpuError::with_context(
+                GpuErrorKind::Validation,
+                &info.entry_name,
+                format!("resident render buffer `{}` lacks VERTEX usage", v_desc.label),
+            ));
+        }
+        let v_did = *self.driver_ids.get(&vertex_buffer).ok_or_else(|| {
+            GpuError::new(GpuErrorKind::StaleHandle, "unknown driver vertex buffer handle")
+        })?;
+        let t_did = *self.driver_ids.get(&target_buffer).ok_or_else(|| {
+            GpuError::new(GpuErrorKind::StaleHandle, "unknown driver render target handle")
+        })?;
+        let bindings = [
+            SubmissionBinding {
+                buffer: vertex_buffer,
+                span: SubresourceSpan::Bytes(vertex_span),
+                group: 0,
+                binding: 0,
+                access: GpuAccessMode::Read,
+            },
+            SubmissionBinding {
+                buffer: target_buffer,
+                span: SubresourceSpan::Whole,
+                group: 0,
+                binding: 1,
+                access: GpuAccessMode::ReadWrite,
+            },
+        ];
+        let enc = self.tracker.begin_encoder(queue)?;
+        self.tracker
+            .encode_dispatch(enc, &info.entry_name, &bindings)?;
+        let report = match self.tracker.submit(enc, wait_fences) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = self.tracker.cancel_encoder(enc);
+                return Err(err);
+            }
+        };
+        let mut driver_waits = Vec::with_capacity(wait_fences.len());
+        for wf in wait_fences {
+            if let Some(&df) = self.fence_driver_map.get(&(wf.queue, wf.value)) {
+                driver_waits.push(df);
+            }
+        }
+        let (driver_fence, immediate_ns) = match self.driver.submit_render(
+            driver_queue,
+            pipeline_id,
+            v_did,
+            vertex_span.offset,
+            vertex_span.len,
+            t_did,
+            &driver_waits,
+            record_timestamps,
+            async_mode,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = self.tracker.cancel_submission(report.submission);
+                self.flush_deferred_releases();
+                return Err(err);
+            }
+        };
+        self.fence_driver_map.insert(
+            (report.submission.fence.queue, report.submission.fence.value),
+            driver_fence,
+        );
+        self.renders = self.renders.saturating_add(1);
         if !async_mode {
             self.tracker
                 .complete_fence_token(report.submission.fence)?;
@@ -530,6 +726,7 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
         let bytes = self
             .driver
             .read_buffer(did, ticket.span.offset, ticket.span.len)?;
+        self.bytes_readback = self.bytes_readback.saturating_add(bytes.len() as u64);
         self.flush_deferred_releases();
         Ok(AsyncPollStatus::Ready(bytes))
     }
@@ -568,6 +765,7 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
         let bytes = self
             .driver
             .read_buffer(did, ticket.span.offset, ticket.span.len)?;
+        self.bytes_readback = self.bytes_readback.saturating_add(bytes.len() as u64);
         self.flush_deferred_releases();
         Ok(bytes)
     }

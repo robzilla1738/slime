@@ -564,7 +564,7 @@ pub fn execute_compute_graph(
     })
 }
 
-fn call_vm(
+pub(crate) fn call_vm(
     vm: &mut Vm<'_>,
     func: slime_mir::FuncId,
     args: Vec<Value>,
@@ -682,7 +682,7 @@ fn apply_int_overflow_u64(
     })
 }
 
-fn apply_scan_op(
+pub(crate) fn apply_scan_op(
     vm: &mut Vm<'_>,
     op: ScanReduceOp,
     overflow: OverflowPolicy,
@@ -754,7 +754,7 @@ fn apply_scan_op(
     }
 }
 
-fn buffer_val_to_vm(v: &BufferValue) -> Value {
+pub(crate) fn buffer_val_to_vm(v: &BufferValue) -> Value {
     match v {
         BufferValue::Unit => Value::Unit,
         BufferValue::Bool(b) => Value::Bool(*b),
