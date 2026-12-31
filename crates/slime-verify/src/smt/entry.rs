@@ -100,8 +100,8 @@ fn confirm(
     let EvalOutcome::Failed(fail) = eval_call(q.prog, args, steps) else {
         return None;
     };
-    // Exhaustion inside requires or ensures is also reported as a
-    // ContractTrap. Never turn evaluator resource limits into a verdict.
+    // Leave contract traps to the ordinary solver checks. Step exhaustion
+    // and internal mismatches cannot confirm a witness.
     if matches!(
         fail.kind,
         FailureKind::StepLimitExceeded
