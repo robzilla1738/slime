@@ -706,11 +706,11 @@ fn apply_elf64_debug_relas(
         };
         let (Some(sh_type), Some(sh_off), Some(sh_sz), Some(sh_link), Some(sh_info), Some(sh_ent)) = (
             rd_u32(data, hdr + 4),
-            rd_u64(data, hdr + 24).map(|v| v as usize),
-            rd_u64(data, hdr + 32).map(|v| v as usize),
-            rd_u32(data, hdr + 40).map(|v| v as usize),
-            rd_u32(data, hdr + 44).map(|v| v as usize),
-            rd_u64(data, hdr + 56).map(|v| v as usize),
+            rd_u64(data, hdr + 24).and_then(|v| usize::try_from(v).ok()),
+            rd_u64(data, hdr + 32).and_then(|v| usize::try_from(v).ok()),
+            rd_u32(data, hdr + 40).and_then(|v| usize::try_from(v).ok()),
+            rd_u32(data, hdr + 44).and_then(|v| usize::try_from(v).ok()),
+            rd_u64(data, hdr + 56).and_then(|v| usize::try_from(v).ok()),
         ) else {
             continue;
         };
@@ -732,30 +732,38 @@ fn apply_elf64_debug_relas(
         };
         let (Some(sym_type), Some(sym_off), Some(sym_sz), Some(sym_ent)) = (
             rd_u32(data, sym_hdr + 4),
-            rd_u64(data, sym_hdr + 24).map(|v| v as usize),
-            rd_u64(data, sym_hdr + 32).map(|v| v as usize),
-            rd_u64(data, sym_hdr + 56).map(|v| v as usize),
+            rd_u64(data, sym_hdr + 24).and_then(|v| usize::try_from(v).ok()),
+            rd_u64(data, sym_hdr + 32).and_then(|v| usize::try_from(v).ok()),
+            rd_u64(data, sym_hdr + 56).and_then(|v| usize::try_from(v).ok()),
         ) else {
             continue;
         };
-        if sym_type != 2 || sym_ent < 24 {
+        if sym_type != 2 || sym_ent < 24 || sym_off.checked_add(sym_sz).is_none() {
             continue;
         }
         let mut roff = sh_off;
         let Some(rend) = sh_off.checked_add(sh_sz) else {
             continue;
         };
-        while roff.saturating_add(24) <= rend {
-            let (Some(r_offset), Some(r_info), Some(r_addend)) = (
-                rd_u64(data, roff).map(|v| v as usize),
+        while roff.checked_add(24).is_some_and(|end| end <= rend) {
+            let (Some(raw_offset), Some(r_info), Some(r_addend)) = (
+                rd_u64(data, roff),
                 rd_u64(data, roff + 8),
                 rd_u64(data, roff + 16).map(|v| v as i64),
             ) else {
                 break;
             };
-            roff += sh_ent;
+            let Some(next_roff) = roff.checked_add(sh_ent) else {
+                break;
+            };
+            roff = next_roff;
+            let Ok(r_offset) = usize::try_from(raw_offset) else {
+                continue;
+            };
             let r_type = (r_info & 0xffff_ffff) as u32;
-            let sym_idx = (r_info >> 32) as usize;
+            let Ok(sym_idx) = usize::try_from(r_info >> 32) else {
+                continue;
+            };
             let width = if r_type == r32_a || r_type == r32_b {
                 4usize
             } else if r_type == r64 {
@@ -763,7 +771,10 @@ fn apply_elf64_debug_relas(
             } else {
                 continue;
             };
-            let Some(s_pos) = sym_idx.checked_mul(sym_ent).filter(|&p| p + 24 <= sym_sz) else {
+            let Some(s_pos) = sym_idx
+                .checked_mul(sym_ent)
+                .filter(|&p| p.checked_add(24).is_some_and(|end| end <= sym_sz))
+            else {
                 continue;
             };
             let Some(s_off) = sym_off.checked_add(s_pos) else {
@@ -787,13 +798,22 @@ fn apply_elf64_debug_relas(
                 continue;
             }
             let val = (st_value as i128).saturating_add(i128::from(r_addend));
-            let Some(dst) = target_buf.get_mut(r_offset..r_offset.saturating_add(width)) else {
+            let Some(r_end) = r_offset.checked_add(width) else {
+                continue;
+            };
+            let Some(dst) = target_buf.get_mut(r_offset..r_end) else {
                 continue;
             };
             if width == 4 {
-                dst.copy_from_slice(&(val as u32).to_le_bytes());
+                let Ok(v32) = u32::try_from(val) else {
+                    continue;
+                };
+                dst.copy_from_slice(&v32.to_le_bytes());
             } else {
-                dst.copy_from_slice(&(val as u64).to_le_bytes());
+                let Ok(v64) = u64::try_from(val) else {
+                    continue;
+                };
+                dst.copy_from_slice(&v64.to_le_bytes());
             }
         }
     }
@@ -866,5 +886,95 @@ mod tests {
         assert_eq!(artifacts, vec![pdb.display().to_string()]);
         assert_eq!(fs::read(&exe).expect("exe untouched"), pe_bytes);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn elf64_debug_relas_patch_valid_offsets_and_reject_overflows() {
+        fn build_elf(debug_info: &[u8], relas: &[(u64, u64, i64)], rela_ent: u64, sym_ent: u64) -> Vec<u8> {
+            let shstr = b"\0.shstrtab\0.debug_str\0.debug_info\0.symtab\0.rela.debug_info\0";
+            let mut img = vec![0u8; 64 + 6 * 64];
+            img[0..4].copy_from_slice(b"\x7fELF");
+            img[4] = 2; // ELFCLASS64
+            img[5] = 1; // ELFDATA2LSB
+            img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+            img[40..48].copy_from_slice(&64u64.to_le_bytes()); // e_shoff
+            img[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+            img[60..62].copy_from_slice(&6u16.to_le_bytes()); // e_shnum
+            img[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+
+            let shstr_off = img.len() as u64;
+            img.extend_from_slice(shstr);
+            let dbg_str_off = img.len() as u64;
+            img.extend_from_slice(b"\0hello\0");
+            let dbg_info_off = img.len() as u64;
+            img.extend_from_slice(debug_info);
+            let sym_off = img.len() as u64;
+            img.extend_from_slice(&[0u8; 24]); // sym 0: null
+            let mut sym1 = [0u8; 24]; // sym 1: STT_SECTION for .debug_str (sec 2)
+            sym1[4] = 3;
+            sym1[6..8].copy_from_slice(&2u16.to_le_bytes());
+            img.extend_from_slice(&sym1);
+            let sym_sz = img.len() as u64 - sym_off;
+            let rela_off = img.len() as u64;
+            for &(r_offset, r_info, r_addend) in relas {
+                img.extend_from_slice(&r_offset.to_le_bytes());
+                img.extend_from_slice(&r_info.to_le_bytes());
+                img.extend_from_slice(&r_addend.to_le_bytes());
+            }
+            let rela_sz = img.len() as u64 - rela_off;
+
+            let write_shdr = |buf: &mut [u8], idx: usize, name: u32, ty: u32, off: u64, sz: u64, link: u32, info: u32, ent: u64| {
+                let b = 64 + idx * 64;
+                buf[b..b + 4].copy_from_slice(&name.to_le_bytes());
+                buf[b + 4..b + 8].copy_from_slice(&ty.to_le_bytes());
+                buf[b + 24..b + 32].copy_from_slice(&off.to_le_bytes());
+                buf[b + 32..b + 40].copy_from_slice(&sz.to_le_bytes());
+                buf[b + 40..b + 44].copy_from_slice(&link.to_le_bytes());
+                buf[b + 44..b + 48].copy_from_slice(&info.to_le_bytes());
+                buf[b + 56..b + 64].copy_from_slice(&ent.to_le_bytes());
+            };
+            write_shdr(&mut img, 1, 1, 3, shstr_off, shstr.len() as u64, 0, 0, 0);
+            write_shdr(&mut img, 2, 11, 1, dbg_str_off, 7, 0, 0, 0);
+            write_shdr(&mut img, 3, 22, 1, dbg_info_off, debug_info.len() as u64, 0, 0, 0);
+            write_shdr(&mut img, 4, 34, 2, sym_off, sym_sz, 0, 1, sym_ent);
+            write_shdr(&mut img, 5, 42, 4, rela_off, rela_sz, 4, 3, rela_ent);
+            img
+        }
+
+        let mut init = Vec::new();
+        init.extend_from_slice(&0u32.to_le_bytes());
+        init.extend_from_slice(&0xaabb_ccddu32.to_le_bytes());
+        init.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        let r_x86_64_32 = (1u64 << 32) | 10u64;
+
+        // Valid R_X86_64_32 patches offset 0; negative and >u32::MAX addends are skipped.
+        let valid = build_elf(
+            &init,
+            &[
+                (0, r_x86_64_32, 0x1234),
+                (4, r_x86_64_32, -1),
+                (8, r_x86_64_32, i64::from(u32::MAX) + 1),
+            ],
+            24,
+            24,
+        );
+        let parsed = parse_elf64_dwarf_sections(&valid).expect("valid ELF");
+        let info = parsed.get(".debug_info").expect(".debug_info");
+        assert_eq!(&info[0..4], &0x1234u32.to_le_bytes());
+        assert_eq!(&info[4..8], &0xaabb_ccddu32.to_le_bytes());
+        assert_eq!(&info[8..12], &0x1122_3344u32.to_le_bytes());
+
+        // Crafted sh_ent = u64::MAX must break without panic or infinite loop.
+        let huge_rela_ent = build_elf(&init, &[(0, r_x86_64_32, 0x55)], u64::MAX, 24);
+        let parsed_rela = parse_elf64_dwarf_sections(&huge_rela_ent).expect("huge sh_ent");
+        assert_eq!(parsed_rela.get(".debug_info").expect(".debug_info").len(), 12);
+
+        // Crafted sym_ent = u64::MAX - 10 with sym_idx = 1 must not wrap past sym_sz = 48 (or 24).
+        let huge_sym_ent = build_elf(&init, &[(0, r_x86_64_32, 0x77)], 24, u64::MAX - 10);
+        let parsed_sym = parse_elf64_dwarf_sections(&huge_sym_ent).expect("huge sym_ent");
+        assert_eq!(
+            &parsed_sym.get(".debug_info").expect(".debug_info")[0..4],
+            &0u32.to_le_bytes()
+        );
     }
 }

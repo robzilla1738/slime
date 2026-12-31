@@ -338,11 +338,12 @@ fn t07_100_composite_programs_release_dwarf() {
     let ratio = rec_all as f64 / tot_all.max(1) as f64;
     eprintln!("T07_100_REL_TOTAL: programs={} total={tot_all} recoverable={rec_all} explained_out={out_all} ratio={ratio:.4}", rows.len());
     assert_eq!(rows.len(), 100);
-    // Keep this test green as an honest regression floor (measured 609/690 = 88.26%
-    // under LLVM 23 `-O3`, zero `optnone`): LLVM's x86_64 backend drops surviving
-    // `#dbg_value` records on `p20::w` / `p60::v` and folds `p50` to a 16 B body.
-    // The T07 raised bar (`>= 90%`) stays honestly open on these 100 single-function
-    // `-O3` fixtures (while real 313 KiB `-O3` `apps/notes` clears 1452/1607 = 90.35%).
+    // Keep this test green as an honest regression floor (measured 539/620 = 86.94%
+    // on live `--lib` exported `eval_prog` under LLVM 23 `-O3`, zero `optnone`):
+    // LLVM's x86_64 backend drops surviving `#dbg_value` records on `p20::w` /
+    // `p60::v` and folds `p50` to a 16 B body. The T07 raised bar (`>= 90%`) stays
+    // honestly open on these 100 single-function `-O3` fixtures (while real 313 KiB
+    // `-O3` `apps/notes` clears 1452/1607 = 90.35%).
     if rec_all * 10 < tot_all * 9 {
         eprintln!(
             "T07_100_REL_GAP_VS_90: {rec_all}/{tot_all} ({:.2}%) — honestly below 90% raised bar under LLVM -O3 (no optnone)",
