@@ -6,6 +6,7 @@
 
 mod dependencies;
 mod macos;
+mod symbols;
 
 use dependencies::Libraries;
 
@@ -227,6 +228,9 @@ impl PackageArgs {
             };
             if let Some(cmd) = self.sign_cmd.as_deref() {
                 run_sign_cmd(cmd, &art.path)?;
+                if *fmt == PackageFormat::App {
+                    macos::verify_signature(&art.path)?;
+                }
                 art.signed = true;
                 art.bytes = dir_or_file_size(&art.path);
             }
@@ -283,10 +287,12 @@ struct AppMeta {
     name: String,
     slug: String,
     id: String,
+    state_id: String,
     version: String,
     description: String,
     categories: String,
     arch: String,
+    project_dir: Option<PathBuf>,
 }
 
 struct ProducedArtifact {
@@ -324,13 +330,20 @@ fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
 
 fn resolve_metadata(args: &PackageArgs) -> Result<AppMeta, String> {
     let target_path = Path::new(&args.target);
-    let manifest = if target_path.is_dir() {
+    let (project_dir, manifest) = if target_path.is_dir() {
         let m = target_path.join("slime.toml");
-        if m.is_file() { Some(Manifest::load(&m)?) } else { None }
+        if m.is_file() {
+            (Some(target_path.to_owned()), Some(Manifest::load(&m)?))
+        } else {
+            (None, None)
+        }
     } else if target_path.file_name().is_some_and(|n| n == "slime.toml") {
-        Some(Manifest::load(target_path)?)
+        (target_path.parent().map(Path::to_owned), Some(Manifest::load(target_path)?))
     } else {
-        Manifest::for_source(target_path)?.map(|(_, m)| m)
+        match Manifest::for_source(target_path)? {
+            Some((dir, m)) => (Some(dir), Some(m)),
+            None => (None, None),
+        }
     };
     let pkg = manifest.as_ref().and_then(|m| m.package.as_ref());
     let fallback_name = target_path
@@ -363,15 +376,68 @@ fn resolve_metadata(args: &PackageArgs) -> Result<AppMeta, String> {
     reject_ctl(&description, "--description")?;
     reject_ctl(&args.categories, "--categories")?;
     let arch = detect_arch(args.triple.as_deref());
+    let state_id = sanitize_state_id(&id);
     Ok(AppMeta {
         name,
         slug,
         id,
+        state_id,
         version,
         description,
         categories: args.categories.clone(),
         arch,
+        project_dir,
     })
+}
+
+fn sanitize_state_id(app_id: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    let mut collapsed_non_dot = false;
+    for ch in app_id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+            prev_dash = false;
+        } else {
+            if ch != '.' {
+                collapsed_non_dot = true;
+            }
+            if !out.is_empty() && !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        return "slime-app".to_owned();
+    }
+    // Preserve readable IDs when <= 48 chars and unambiguous; append deterministic 8-hex SHA-256
+    // suffix whenever truncation or non-dot collapsing could alias two distinct app IDs.
+    if out.len() > 48 || collapsed_non_dot {
+        let digest = slime_pkg::sha256_hex(app_id.as_bytes());
+        let mut prefix = out[..out.len().min(39)].trim_end_matches('-').to_owned();
+        if prefix.is_empty() {
+            prefix = "app".to_owned();
+        }
+        return format!("{prefix}-{}", &digest[..8]);
+    }
+    out
+}
+
+fn win_four_part_version(version: &str) -> String {
+    let core = version.split(['-', '+', '~']).next().unwrap_or("0.1.0");
+    let mut parts: Vec<u32> = core
+        .split('.')
+        .filter_map(|p| p.parse::<u32>().ok())
+        .take(4)
+        .collect();
+    while parts.len() < 4 {
+        parts.push(0);
+    }
+    format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3])
 }
 
 fn reject_ctl(val: &str, flag: &str) -> Result<(), String> {
@@ -714,29 +780,65 @@ fn encode_png_icns(png: &[u8]) -> Vec<u8> {
 
 fn desktop_entry(meta: &AppMeta, exec: &str) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName={}\nComment={}\nExec={exec}\nIcon={}\nCategories={}\nTerminal=false\n",
+        "[Desktop Entry]\nType=Application\nName={}\nComment={}\nExec={exec}\nIcon={}\nCategories={}\nStartupWMClass={}\nX-Slime-App-Id={}\nX-AppImage-Version={}\nTerminal=false\n",
         escape_desktop(&meta.name),
         escape_desktop(&meta.description),
         meta.slug,
         meta.categories,
+        meta.slug,
+        meta.id,
+        meta.version,
     )
 }
 
 fn build_deb(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8], libraries: &Libraries) -> Result<ProducedArtifact, String> {
-    let library_size = libraries.values().try_fold(0u64, |size, file| {
-        fs::metadata(file).map(|m| size + m.len()).map_err(|e| format!("failed to read {}: {e}", file.display()))
-    })?;
-    let installed_kb = (library_size + (bin.len() + icon_png.len()) as u64 + 2048) / 1024;
-    let control = format!(
-        "Package: {}\nVersion: {}\nSection: utils\nPriority: optional\nArchitecture: {}\nInstalled-Size: {installed_kb}\nMaintainer: Slime Packager <noreply@localhost>\nDescription: {}\n",
-        meta.slug, meta.version, meta.arch, meta.description,
+    let shipped_bin = symbols::maybe_split_elf_bytes(out_dir, &meta.slug, &meta.version, &meta.arch, bin)?;
+    let bin = shipped_bin.as_slice();
+    let mut staged_libs = Vec::with_capacity(libraries.len());
+    let mut library_size = 0u64;
+    for (name, path) in libraries {
+        let raw = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let shipped = symbols::maybe_split_elf_bytes(out_dir, name, &meta.version, &meta.arch, &raw)?;
+        library_size += shipped.len() as u64;
+        staged_libs.push((name, shipped));
+    }
+    let copyright = format!(
+        "{}\nPackaged by slime package.\n{}",
+        meta.name,
+        dependencies::notices_with_project(libraries, meta.project_dir.as_deref())?,
     );
-    let copyright = format!("{}\nPackaged by slime package.\n{}", meta.name, dependencies::notices(libraries)?);
-    let desktop = desktop_entry(meta, &format!("env SLIME_DESKTOP_PROMPT=1 /usr/bin/{}", meta.slug));
+    // When libraries are bundled, the `/usr/bin/<slug>` launcher exports SLIME_DESKTOP_APP_ID;
+    // keeping `Exec=` clean preserves compatibility with existing `.desktop` launch contracts.
+    let desktop_exec = if libraries.is_empty() {
+        format!(
+            "env SLIME_DESKTOP_PROMPT=1 SLIME_DESKTOP_APP_ID={} /usr/bin/{}",
+            meta.state_id, meta.slug
+        )
+    } else {
+        format!("env SLIME_DESKTOP_PROMPT=1 /usr/bin/{}", meta.slug)
+    };
+    let desktop = desktop_entry(meta, &desktop_exec);
+    let depends = dependencies::debian_depends(bin);
+    let depends_line = if depends.is_empty() {
+        String::new()
+    } else {
+        format!("Depends: {}\n", depends.join(", "))
+    };
+    let installed_bytes = library_size
+        + bin.len() as u64
+        + icon_png.len() as u64
+        + copyright.len() as u64
+        + desktop.len() as u64
+        + 1024;
+    let installed_kb = installed_bytes.div_ceil(1024);
+    let control = format!(
+        "Package: {}\nVersion: {}\nSection: utils\nPriority: optional\nArchitecture: {}\n{depends_line}Installed-Size: {installed_kb}\nX-Slime-App-Id: {}\nMaintainer: Slime Packager <noreply@localhost>\nDescription: {}\n",
+        meta.slug, meta.version, meta.arch, meta.id, meta.description,
+    );
 
     let mut ctrl_tar = TarBuilder::new();
     ctrl_tar.add_file("./control", control.as_bytes(), 0o644)?;
-    let ctrl_gz = gzip_stored(&ctrl_tar.finish());
+    let ctrl_gz = symbols::gzip_compress(&ctrl_tar.finish())?;
 
     let mut data_tar = TarBuilder::new();
     data_tar.add_dir("./usr/")?;
@@ -749,13 +851,12 @@ fn build_deb(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8], librar
         data_tar.add_dir("./usr/lib/")?;
         data_tar.add_dir(&format!(".{lib_dir}/"))?;
         data_tar.add_file(&format!(".{lib_dir}/{}", meta.slug), bin, 0o755)?;
-        for (name, path) in libraries {
-            let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            data_tar.add_file(&format!(".{lib_dir}/{name}"), &bytes, 0o644)?;
+        for (name, bytes) in &staged_libs {
+            data_tar.add_file(&format!(".{lib_dir}/{name}"), bytes, 0o644)?;
         }
         let launcher = format!(
-            "#!/bin/sh\nexport LD_LIBRARY_PATH=\"{lib_dir}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\nexec {lib_dir}/{} \"$@\"\n",
-            meta.slug,
+            "#!/bin/sh\nexport SLIME_DESKTOP_APP_ID=\"{}\"\nexport LD_LIBRARY_PATH=\"{lib_dir}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\nexec {lib_dir}/{} \"$@\"\n",
+            meta.state_id, meta.slug,
         );
         data_tar.add_file(&command, launcher.as_bytes(), 0o755)?;
     }
@@ -782,7 +883,7 @@ fn build_deb(out_dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8], librar
         copyright.as_bytes(),
         0o644,
     )?;
-    let data_gz = gzip_stored(&data_tar.finish());
+    let data_gz = symbols::gzip_compress(&data_tar.finish())?;
 
     let mut ar = Vec::new();
     ar.extend_from_slice(b"!<arch>\n");
@@ -809,8 +910,10 @@ fn stage_appdir(dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8], librari
         fs::create_dir_all(d).map_err(|e| format!("failed to create `{}`: {e}", d.display()))?;
     }
     let bin_path = bin_dir.join(&meta.slug);
-    write_file_mode(&bin_path, bin, 0o755)?;
-    let notices = dependencies::notices(libraries)?;
+    let out_dir = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let shipped_bin = symbols::maybe_split_elf_bytes(out_dir, &meta.slug, &meta.version, &meta.arch, bin)?;
+    write_file_mode(&bin_path, &shipped_bin, 0o755)?;
+    let notices = dependencies::notices_with_project(libraries, meta.project_dir.as_deref())?;
     if !notices.is_empty() {
         let doc_dir = dir.join("usr/share/doc").join(&meta.slug);
         fs::create_dir_all(&doc_dir).map_err(|e| format!("failed to create documentation directory: {e}"))?;
@@ -819,11 +922,13 @@ fn stage_appdir(dir: &Path, meta: &AppMeta, bin: &[u8], icon_png: &[u8], librari
     let lib_dir = dir.join("usr/lib");
     fs::create_dir_all(&lib_dir).map_err(|e| format!("cannot create {}: {e}", lib_dir.display()))?;
     for (name, path) in libraries {
-        fs::copy(path, lib_dir.join(name)).map_err(|e| format!("cannot stage {}: {e}", path.display()))?;
+        let raw = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let shipped = symbols::maybe_split_elf_bytes(out_dir, name, &meta.version, &meta.arch, &raw)?;
+        fs::write(lib_dir.join(name), shipped).map_err(|e| format!("cannot stage {}: {e}", path.display()))?;
     }
     let apprun = format!(
-        "#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\nexport SLIME_DESKTOP_PROMPT=1\nexport LD_LIBRARY_PATH=\"$HERE/usr/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\nexec \"$HERE/usr/bin/{}\" \"$@\"\n",
-        meta.slug
+        "#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\nexport SLIME_DESKTOP_PROMPT=1\nexport SLIME_DESKTOP_APP_ID=\"{}\"\nexport LD_LIBRARY_PATH=\"$HERE/usr/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\nexec \"$HERE/usr/bin/{}\" \"$@\"\n",
+        meta.state_id, meta.slug
     );
     write_file_mode(&dir.join("AppRun"), apprun.as_bytes(), 0o755)?;
     let desktop = desktop_entry(meta, &meta.slug);
@@ -934,17 +1039,23 @@ fn build_nsis(
         extra_files.push(name.clone());
     }
 
-    let notices = dependencies::notices(libraries)?;
+    let notices = dependencies::notices_with_project(libraries, meta.project_dir.as_deref())?;
+    let mut extra_bytes = 0u64;
+    for name in &extra_files {
+        extra_bytes += fs::metadata(stage.join(name)).map(|m| m.len()).unwrap_or(0);
+    }
     if !notices.is_empty() {
         let filename = "ThirdPartyNotices.txt";
-        fs::write(stage.join(filename), notices).map_err(|e| format!("cannot include library notices: {e}"))?;
+        fs::write(stage.join(filename), &notices).map_err(|e| format!("cannot include library notices: {e}"))?;
+        extra_bytes += notices.len() as u64;
         extra_files.push(filename.to_owned());
     }
+    let estimated_kb = ((bin.len() + ico.len()) as u64 + extra_bytes).div_ceil(1024);
 
     let installer_name = format!("{}-{}-{}-setup.exe", meta.slug, meta.version, meta.arch);
     let installer_path = out_dir.join(&installer_name);
     let rel_out = format!("../{installer_name}");
-    let nsi_text = render_nsis_script(meta, &exe_name, &ico_name, &extra_files, &rel_out);
+    let nsi_text = render_nsis_script(meta, &exe_name, &ico_name, &extra_files, &rel_out, estimated_kb);
     let nsi_name = format!("{}.nsi", meta.slug);
     let nsi_path = stage.join(&nsi_name);
     fs::write(&nsi_path, nsi_text)
@@ -974,6 +1085,7 @@ fn render_nsis_script(
     ico_name: &str,
     extra_files: &[String],
     out_file: &str,
+    estimated_kb: u64,
 ) -> String {
     let n_name = escape_nsis(&meta.name);
     let win_dir: String = meta
@@ -983,7 +1095,9 @@ fn render_nsis_script(
         .collect();
     let n_dir = escape_nsis(if win_dir.trim().is_empty() { &meta.slug } else { win_dir.trim() });
     let n_id = escape_nsis(&meta.id);
+    let n_state_id = escape_nsis(&meta.state_id);
     let n_ver = escape_nsis(&meta.version);
+    let n_vi_ver = win_four_part_version(&meta.version);
     let n_desc = escape_nsis(&meta.description);
     let n_exe = escape_nsis(exe_name);
     let n_ico = escape_nsis(ico_name);
@@ -1002,8 +1116,15 @@ fn render_nsis_script(
 Name "{n_name}"
 OutFile "{n_out}"
 InstallDir "$LOCALAPPDATA\Programs\{n_dir}"
+InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID zlib
+
+VIProductVersion "{n_vi_ver}"
+VIAddVersionKey "ProductName" "{n_name}"
+VIAddVersionKey "FileDescription" "{n_desc}"
+VIAddVersionKey "ProductVersion" "{n_ver}"
+VIAddVersionKey "FileVersion" "{n_ver}"
 
 !define MUI_ICON "{n_ico}"
 !define MUI_UNICON "{n_ico}"
@@ -1020,6 +1141,9 @@ SetCompressor /SOLID zlib
 
 Section "Install"
   SetOutPath "$INSTDIR"
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "DisplayVersion"
+  StrCmp $0 "" +2 0
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "PreviousVersion" "$0"
   File "{n_exe}"
   File "{n_ico}"
 {inst_extras}  WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -1028,10 +1152,14 @@ Section "Install"
   CreateShortcut "$SMPROGRAMS\{n_dir}\Uninstall {n_dir}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\{n_ico}" 0
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "DisplayName" "{n_name}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "DisplayVersion" "{n_ver}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "Publisher" "Slime"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "Comments" "{n_desc}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "DisplayIcon" "$INSTDIR\{n_ico}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
+  WriteRegStr HKCU "Software\Slime\Apps\{n_id}" "StateId" "{n_state_id}"
+  WriteRegStr HKCU "Software\Slime\Apps\{n_id}" "InstallLocation" "$INSTDIR"
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "EstimatedSize" {estimated_kb}
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}" "NoRepair" 1
 SectionEnd
@@ -1044,6 +1172,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\{n_dir}\Uninstall {n_dir}.lnk"
   RMDir "$SMPROGRAMS\{n_dir}"
   RMDir "$INSTDIR"
+  DeleteRegKey HKCU "Software\Slime\Apps\{n_id}"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\{n_id}"
 SectionEnd
 "#
@@ -1072,7 +1201,21 @@ fn build_macos_app(
         .map_err(|e| format!("failed to create `{}`: {e}", res_dir.display()))?;
     let exe_path = macos_dir.join(&meta.slug);
     let libraries = macos::stage_executable(source, &exe_path, &app_dir.join("Contents/Frameworks"), includes)?;
-    let mut notices = dependencies::notices(&libraries)?;
+    let sibling_dsym = PathBuf::from(format!("{}.dSYM", source.display()));
+    if cfg!(target_os = "macos") && (sibling_dsym.is_dir() || macos::macho_has_dwarf(&exe_path)) {
+        let out_dsym = out_dir
+            .join("symbols")
+            .join(format!("{}-{}-{}.app.dSYM", meta.slug, meta.version, meta.arch));
+        let dsym_src = sibling_dsym.is_dir().then_some(sibling_dsym.as_path());
+        let report = symbols::split_macho_symbols(&exe_path, dsym_src, &out_dsym)?;
+        if let Some(sidecar) = &report.sidecar_path {
+            let archive = out_dir
+                .join("symbols")
+                .join(format!("{}-{}-{}-symbols.tar.gz", meta.slug, meta.version, meta.arch));
+            let _ = symbols::write_symbols_archive(sidecar, &archive)?;
+        }
+    }
+    let mut notices = dependencies::notices_with_project(&libraries, meta.project_dir.as_deref())?;
     if libraries.keys().any(|name| name.starts_with("libSDL3.")) {
         notices.push_str(&macos::accesskit_notices()?);
     }
@@ -1098,7 +1241,10 @@ fn build_macos_app(
   <key>CFBundleVersion</key><string>{ver}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSEnvironment</key>
-  <dict><key>SLIME_DESKTOP_PROMPT</key><string>1</string></dict>
+  <dict>
+    <key>SLIME_DESKTOP_PROMPT</key><string>1</string>
+    <key>SLIME_DESKTOP_APP_ID</key><string>{state_id}</string>
+  </dict>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
@@ -1107,6 +1253,7 @@ fn build_macos_app(
         id = escape_xml(&meta.id),
         slug = escape_xml(&meta.slug),
         ver = escape_xml(&meta.version),
+        state_id = escape_xml(&meta.state_id),
     );
     fs::write(app_dir.join("Contents/Info.plist"), plist)
         .map_err(|e| format!("failed to write Info.plist: {e}"))?;
@@ -1123,6 +1270,7 @@ fn build_macos_app(
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
+        macos::verify_signature(&app_dir)?;
     }
     Ok(ProducedArtifact::new(PackageFormat::App, app_dir))
 }
@@ -1222,16 +1370,6 @@ fn write_stored_deflate_blocks(out: &mut Vec<u8>, data: &[u8]) {
         out.extend_from_slice(&(!len).to_le_bytes());
         out.extend_from_slice(chunk);
     }
-}
-
-fn gzip_stored(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 32);
-    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
-    write_stored_deflate_blocks(&mut out, data);
-    let crc = !crc32_update(0xffff_ffff, data);
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    out
 }
 
 fn zlib_stored(data: &[u8]) -> Vec<u8> {
@@ -1355,6 +1493,39 @@ mod tests {
         assert!(validate_version("1.0\nEvil: 1").is_err());
         assert_eq!(escape_nsis("A$B\"C"), "A$$B$\\\"C");
         assert_eq!(escape_xml("A&<B>\"C"), "A&amp;&lt;B&gt;&quot;C");
+        assert_eq!(sanitize_state_id("dev.slime.notes"), "dev-slime-notes");
+        assert_ne!(sanitize_state_id("dev.slime.notes"), sanitize_state_id("dev.slime.dispatch"));
+        let long_a = format!("dev.slime.{}.notes", "a".repeat(40));
+        let long_b = format!("dev.slime.{}.dispatch", "a".repeat(40));
+        assert_ne!(sanitize_state_id(&long_a), sanitize_state_id(&long_b));
+        assert!(sanitize_state_id(&long_a).len() <= 48);
+        assert_eq!(win_four_part_version("0.1.0"), "0.1.0.0");
+        assert_eq!(win_four_part_version("1.2.3-rc1"), "1.2.3.0");
+    }
+
+    #[test]
+    fn desktop_entry_and_nsis_preserve_identity_and_user_docs() {
+        let meta = AppMeta {
+            name: "Notes".to_owned(),
+            slug: "notes".to_owned(),
+            id: "dev.slime.notes".to_owned(),
+            state_id: sanitize_state_id("dev.slime.notes"),
+            version: "0.1.0".to_owned(),
+            description: "Notes app".to_owned(),
+            categories: "Utility;TextEditor;".to_owned(),
+            arch: "amd64".to_owned(),
+            project_dir: None,
+        };
+        let desktop = desktop_entry(&meta, "notes");
+        assert!(desktop.contains("StartupWMClass=notes\n"));
+        assert!(desktop.contains("X-Slime-App-Id=dev.slime.notes\n"));
+        assert!(desktop.contains("X-AppImage-Version=0.1.0\n"));
+        let nsi = render_nsis_script(&meta, "notes.exe", "notes.ico", &[], "../notes.exe", 512);
+        assert!(nsi.contains("InstallDirRegKey HKCU"));
+        assert!(nsi.contains("VIProductVersion \"0.1.0.0\""));
+        assert!(nsi.contains("EstimatedSize\" 512"));
+        assert!(nsi.contains("PreviousVersion"));
+        assert!(!nsi.contains("RMDir /r"));
     }
 
     #[test]
