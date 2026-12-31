@@ -53,7 +53,7 @@ pub(crate) fn column_predicate(
         let index = if group == 0 {
             "i64 %sparse_base".to_owned()
         } else {
-            let _ = writeln!(out, "  %sparse_pred_idx{group} = add nuw i64 %sparse_base, {}", group * 16);
+            let _ = writeln!(out, "  %sparse_pred_idx{group} = add i64 %sparse_base, {}", group * 16);
             format!("i64 %sparse_pred_idx{group}")
         };
         let result = predicate.vector::<16>(

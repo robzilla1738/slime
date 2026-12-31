@@ -801,6 +801,10 @@ pub(crate) fn emit_columns_retain_mut(
     Ok(())
 }
 
+// Only the outer chunk advance is common to every lowering. Its step
+// is bounded by orig_len - base. Leave the interchangeable mask, lane
+// and scatter arithmetic plain so vectorization cannot add overflow
+// assumptions that the scalar loop did not make.
 #[allow(clippy::too_many_arguments)]
 fn build_bitmask_compactor_fn(
     m: &Module,
@@ -1002,8 +1006,8 @@ fn build_bitmask_compactor_fn(
         let _ = writeln!(s, "  store {cty} %svx{ci}, ptr %sd{ci}{ctbaa}");
     }
     if scan_bits {
-        let _ = writeln!(s, "  %sw_next = add nuw i32 %sw, 1");
-        let _ = writeln!(s, "  %prev = sub nuw i64 %sm, 1");
+        let _ = writeln!(s, "  %sw_next = add i32 %sw, 1");
+        let _ = writeln!(s, "  %prev = sub i64 %sm, 1");
         let _ = writeln!(s, "  %sm_next = and i64 %sm, %prev");
         let _ = writeln!(s, "  %smore = icmp ne i64 %sm_next, 0");
     } else {
@@ -1011,7 +1015,7 @@ fn build_bitmask_compactor_fn(
         let _ = writeln!(s, "  %sbit = trunc i64 %sbit64 to i32");
         let _ = writeln!(s, "  %sw_next = add i32 %sw, %sbit");
         let _ = writeln!(s, "  %sm_next = lshr i64 %sm, 1");
-        let _ = writeln!(s, "  %sj_next = add nuw nsw i32 %sj, 1");
+        let _ = writeln!(s, "  %sj_next = add i32 %sj, 1");
         let _ = writeln!(s, "  %smore = icmp ult i32 %sj_next, %clen");
     }
     let _ = writeln!(s, "  br i1 %smore, label %scatter_hdr, label %chunk_latch");
@@ -1143,7 +1147,7 @@ fn emit_evaluated_chunk(
 ) {
     if loop_id.is_some() {
         // The entry guard and chunk latch guarantee 1 <= clen <= 64.
-        let _ = writeln!(s, "  %unused = sub nuw nsw i64 64, %clen64");
+        let _ = writeln!(s, "  %unused = sub i64 64, %clen64");
         let _ = writeln!(s, "  %full_mask = lshr i64 -1, %unused");
     } else {
         let _ = writeln!(s, "  %sh_full = shl i64 1, %clen64");
@@ -1158,7 +1162,7 @@ fn emit_evaluated_chunk(
     if loop_id.is_none() {
         let _ = writeln!(s, "  %mask_acc = phi i64 [ 0, %chunk_hdr ], [ %mask_next, %eval_hdr ]");
     }
-    let _ = writeln!(s, "  %r_idx = add nuw i32 %base, %j");
+    let _ = writeln!(s, "  %r_idx = add i32 %base, %j");
     let _ = writeln!(s, "  %r64 = zext i32 %r_idx to i64");
     emit_row(s, "", "%r64", None);
     if loop_id.is_some() {
@@ -1171,7 +1175,7 @@ fn emit_evaluated_chunk(
         let _ = writeln!(s, "  %kbit = shl i64 %kb, %j64");
         let _ = writeln!(s, "  %mask_next = or i64 %mask_acc, %kbit");
     }
-    let _ = writeln!(s, "  %j_next = add nuw nsw i32 %j, 1");
+    let _ = writeln!(s, "  %j_next = add i32 %j, 1");
     let _ = writeln!(s, "  %eval_more = icmp ult i32 %j_next, %clen");
     let hint = loop_id.map_or_else(String::new, |id| format!(", !llvm.loop !{id}"));
     let _ = writeln!(s, "  br i1 %eval_more, label %eval_hdr, label %eval_done{hint}");
@@ -1201,8 +1205,8 @@ tail:
 ");
     emit_row(out, "tail_", "%tail_source", Some("%tail_target"));
     out.push_str("  %tail_bit = zext i1 %tail_keep to i32
-  %tail_inc = add nuw i32 %tail_dst, %tail_bit
-  %tail_next = add nuw i32 %tail_idx, 1
+  %tail_inc = add i32 %tail_dst, %tail_bit
+  %tail_next = add i32 %tail_idx, 1
   %tail_more = icmp ult i32 %tail_next, %orig_len
   br i1 %tail_more, label %tail, label %tail_exit
 tail_exit:
@@ -1222,21 +1226,21 @@ sparse_copy:
   %sparse_mask = phi i64 [ %mask_next, %count ], [ %sparse_remaining, %sparse_copy ]
   %sparse_dst = phi i32 [ %w, %count ], [ %sparse_inc, %sparse_copy ]
   %sparse_lane = call i64 @llvm.cttz.i64(i64 %sparse_mask, i1 true)
-  %sparse_source = add nuw i64 %sparse_base, %sparse_lane
+  %sparse_source = add i64 %sparse_base, %sparse_lane
   %sparse_target = zext i32 %sparse_dst to i64
 ");
     emit_row(out, "sparse_", "%sparse_source", Some("%sparse_target"));
-    out.push_str("  %sparse_inc = add nuw i32 %sparse_dst, 1
-  %sparse_prev = sub nuw i64 %sparse_mask, 1
+    out.push_str("  %sparse_inc = add i32 %sparse_dst, 1
+  %sparse_prev = sub i64 %sparse_mask, 1
   %sparse_remaining = and i64 %sparse_mask, %sparse_prev
   %sparse_more = icmp ne i64 %sparse_remaining, 0
   br i1 %sparse_more, label %sparse_copy, label %chunk_latch
 alive_rows:
   %alive_lane = phi i64 [ 0, %count ], [ %alive_next, %alive_rows ]
-  %alive_r64 = add nuw i64 %sparse_base, %alive_lane
+  %alive_r64 = add i64 %sparse_base, %alive_lane
 ");
     emit_row(out, "alive_", "%alive_r64", None);
-    let _ = writeln!(out, "  %alive_next = add nuw i64 %alive_lane, 1
+    let _ = writeln!(out, "  %alive_next = add i64 %alive_lane, 1
   %alive_more = icmp ne i64 %alive_next, 64
   br i1 %alive_more, label %alive_rows, label %alive_done, !llvm.loop !{loop_id}
 alive_done:");
@@ -1284,11 +1288,11 @@ fn emit_alternating_compaction(
         let _ = writeln!(out, "  %alt_packed{column} = select i1 %alt_even, <4 x i{bits}> %alt_even{column}, <4 x i{bits}> %alt_odd{column}");
         let _ = writeln!(out, "  store <4 x i{bits}> %alt_packed{column}, ptr %alt_to{column}, align 1{ctbaa}");
     }
-    let _ = writeln!(out, "  %alt_next = add nuw nsw i64 %alt_i, 4");
+    let _ = writeln!(out, "  %alt_next = add i64 %alt_i, 4");
     let _ = writeln!(out, "  %alt_more = icmp ult i64 %alt_next, 32");
     let _ = writeln!(out, "  br i1 %alt_more, label %alternating_copy, label %alternating_done, !llvm.loop !{loop_id}");
     let _ = writeln!(out, "alternating_done:");
-    let _ = writeln!(out, "  %w_alternating = add nuw i32 %w, 32");
+    let _ = writeln!(out, "  %w_alternating = add i32 %w, 32");
     let _ = writeln!(out, "  br label %chunk_latch");
 }
 
