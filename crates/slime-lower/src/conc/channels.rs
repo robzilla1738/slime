@@ -667,6 +667,45 @@ impl<'a> MirLowerCtx<'a> {
                 let fid = self.get_or_add_conc_stub("__conc_chan_close".into(), vec![("h", Type::U64, false)], Type::Unit, MirIntrinsic::ChanClose, span);
                 Some(self.call_stub(bc, fid, vec![h], Type::Unit, span))
             }
+            (Ty::Chan(_), m @ ("len" | "cap" | "is_closed" | "send_waiters" | "recv_waiters")) if args.is_empty() => {
+                let field = match m {
+                    "len" => 0u64,
+                    "cap" => 1u64,
+                    "is_closed" => 2u64,
+                    "send_waiters" => 3u64,
+                    _ => 4u64,
+                };
+                let h = self.lower_expr(bc, base);
+                let fid = self.get_or_add_conc_stub(
+                    "__conc_chan_stat".into(),
+                    vec![("h", Type::U64, false), ("field", Type::U64, false)],
+                    Type::U64,
+                    MirIntrinsic::ChanStat,
+                    span,
+                );
+                let raw = self.call_stub(bc, fid, vec![h, Operand::Const(ConstValue::U64(field))], Type::U64, span);
+                if m == "is_closed" {
+                    Some(bc.value(
+                        Type::Bool,
+                        Rvalue::BinaryOp {
+                            op: BinOp::Ne,
+                            lhs: raw,
+                            rhs: Operand::Const(ConstValue::U64(0)),
+                        },
+                        span,
+                    ))
+                } else if self.lower_checked_ty(&Ty::Int(slime_check::ty::IntTy::Usize)) == Type::U32 {
+                    Some(crate::mir_lower::emit_cast(
+                        bc,
+                        slime_mir::CastKind::U64ToU32Checked,
+                        raw,
+                        Type::U32,
+                        span,
+                    ))
+                } else {
+                    Some(raw)
+                }
+            }
             (Ty::TypeRef(inner), "new") if matches!(inner.as_ref(), Ty::Lock(_)) && args.len() == 1 => {
                 let v = self.lower_expr(bc, &args[0].value);
                 let elem_ty = self.operand_ty(&bc.func, &v);

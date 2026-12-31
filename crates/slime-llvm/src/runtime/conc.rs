@@ -29,6 +29,7 @@ pub(crate) fn module_uses_tasks(m: &Module) -> bool {
                     | MirIntrinsic::ChanSendWait { .. }
                     | MirIntrinsic::NetWait { .. }
                     | MirIntrinsic::ChanClose
+                    | MirIntrinsic::ChanStat
                     | MirIntrinsic::ChanDrop
                     | MirIntrinsic::LockNew { .. }
                     | MirIntrinsic::LockAcquire
@@ -102,6 +103,7 @@ declare i32 @slime_chan_recv_state(ptr, ptr)
 declare i32 @slime_chan_recv_wait_blocking(ptr, i64, ptr)
 declare i32 @slime_chan_send_wait_blocking(ptr, ptr, i64, ptr)
 declare void @slime_chan_close(ptr, i64)
+declare void @slime_chan_get_stats(ptr, ptr)
 declare ptr @slime_lock_create(ptr, ptr)
 define weak void @__slime_task_push_lock(ptr %blk, i64 %tid, ptr %rel) nounwind {
   ret void
@@ -786,6 +788,61 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  call void @slime_chan_close(ptr %ch, i64 0)");
             }
             let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::ChanStat => {
+            let _ = writeln!(out, "  %ch = inttoptr i64 %p0 to ptr");
+            let _ = writeln!(out, "  %is_null = icmp eq ptr %ch, null");
+            let _ = writeln!(out, "  br i1 %is_null, label %trap_stale, label %chk_field");
+            let _ = writeln!(out, "trap_stale:");
+            let _ = writeln!(out, "  call void @__slime_trap(i32 4)");
+            let _ = writeln!(out, "  unreachable");
+            let _ = writeln!(out, "chk_field:");
+            let _ = writeln!(out, "  %bad_f = icmp uge i64 %p1, 5");
+            let _ = writeln!(out, "  br i1 %bad_f, label %trap_bad, label %read");
+            let _ = writeln!(out, "trap_bad:");
+            let _ = writeln!(out, "  call void @__slime_trap(i32 5)");
+            let _ = writeln!(out, "  unreachable");
+            let _ = writeln!(out, "read:");
+            if is_wasm {
+                // Header: { i64 cap (0), i64 head (8), i64 tail (16), i64 len (24), i64 closed (32), i64 elem_sz (40) }.
+                let _ = writeln!(out, "  %cap = load i64, ptr %ch, align 8");
+                let _ = writeln!(out, "  %len_p = getelementptr i8, ptr %ch, i64 24");
+                let _ = writeln!(out, "  %len = load i64, ptr %len_p, align 8");
+                let _ = writeln!(out, "  %cl_p = getelementptr i8, ptr %ch, i64 32");
+                let _ = writeln!(out, "  %cl_raw = load i64, ptr %cl_p, align 8");
+                let _ = writeln!(out, "  %cl_b = icmp ne i64 %cl_raw, 0");
+                let _ = writeln!(out, "  %cl = zext i1 %cl_b to i64");
+                let _ = writeln!(out, "  %sw = add i64 0, 0");
+                let _ = writeln!(out, "  %rw = add i64 0, 0");
+            } else {
+                // slime_chan_stats_t (64-bit): len@0, cap@8, closed(i8)@16, send_waiters@24, recv_waiters@32.
+                let _ = writeln!(out, "  %st = alloca [128 x i8], align 8");
+                for off in [0, 8, 16, 24, 32] {
+                    let _ = writeln!(out, "  %z{off} = getelementptr i8, ptr %st, i64 {off}");
+                    let _ = writeln!(out, "  store i64 0, ptr %z{off}, align 8");
+                }
+                let _ = writeln!(out, "  call void @slime_chan_get_stats(ptr %ch, ptr %st)");
+                let _ = writeln!(out, "  %len = load i64, ptr %st, align 8");
+                let _ = writeln!(out, "  %cap_p = getelementptr i8, ptr %st, i64 8");
+                let _ = writeln!(out, "  %cap = load i64, ptr %cap_p, align 8");
+                let _ = writeln!(out, "  %cl_p = getelementptr i8, ptr %st, i64 16");
+                let _ = writeln!(out, "  %cl_raw = load i8, ptr %cl_p, align 1");
+                let _ = writeln!(out, "  %cl_b = icmp ne i8 %cl_raw, 0");
+                let _ = writeln!(out, "  %cl = zext i1 %cl_b to i64");
+                let _ = writeln!(out, "  %sw_p = getelementptr i8, ptr %st, i64 24");
+                let _ = writeln!(out, "  %sw = load i64, ptr %sw_p, align 8");
+                let _ = writeln!(out, "  %rw_p = getelementptr i8, ptr %st, i64 32");
+                let _ = writeln!(out, "  %rw = load i64, ptr %rw_p, align 8");
+            }
+            let _ = writeln!(out, "  %is0 = icmp eq i64 %p1, 0");
+            let _ = writeln!(out, "  %is1 = icmp eq i64 %p1, 1");
+            let _ = writeln!(out, "  %is2 = icmp eq i64 %p1, 2");
+            let _ = writeln!(out, "  %is3 = icmp eq i64 %p1, 3");
+            let _ = writeln!(out, "  %v34 = select i1 %is3, i64 %sw, i64 %rw");
+            let _ = writeln!(out, "  %v234 = select i1 %is2, i64 %cl, i64 %v34");
+            let _ = writeln!(out, "  %v1234 = select i1 %is1, i64 %cap, i64 %v234");
+            let _ = writeln!(out, "  %res = select i1 %is0, i64 %len, i64 %v1234");
+            let _ = writeln!(out, "  ret i64 %res");
         }
         MirIntrinsic::ChanDrop => {
             let _ = writeln!(out, "  %ch = inttoptr i64 %p0 to ptr");

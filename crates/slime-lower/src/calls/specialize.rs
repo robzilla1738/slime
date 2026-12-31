@@ -776,6 +776,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::ChanSendWait { .. }
         | MirIntrinsic::NetWait { .. }
         | MirIntrinsic::ChanClose
+        | MirIntrinsic::ChanStat
         | MirIntrinsic::ChanDrop
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire

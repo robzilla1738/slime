@@ -292,6 +292,7 @@ pub fn verify_pure_closure(
                 | MirIntrinsic::ChanRecvWait { .. }
                 | MirIntrinsic::ChanSendWait { .. }
                 | MirIntrinsic::ChanClose
+                | MirIntrinsic::ChanStat
                 | MirIntrinsic::ChanDrop => Some("channel operation"),
                 MirIntrinsic::LockNew { .. }
                 | MirIntrinsic::LockAcquire

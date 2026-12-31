@@ -19,9 +19,9 @@ pub mod transfer;
 
 pub use compose::{
     join_results, par_map_scoped, pipe_stage, race_in_scope, race_tasks, run_with_deadline,
-    select_recv, spawn_actor, spawn_producer, spawn_result, spawn_result_with_priority,
-    ActorHandle, RaceBranch, RacePoll, RaceStep, ScopedHandle, SelectOutcome, SelectResult,
-    SelectSet,
+    select_recv, select_recv_cancellable, spawn_actor, spawn_producer, spawn_result,
+    spawn_result_with_priority, ActorHandle, RaceBranch, RacePoll, RaceStep, ScopedHandle,
+    SelectCancelToken, SelectOutcome, SelectResult, SelectSet,
 };
 pub use containment::{
     run_isolated_task, CleanupCallback, CleanupTrapInfo, IsolatedHandle, IsolatedScope,

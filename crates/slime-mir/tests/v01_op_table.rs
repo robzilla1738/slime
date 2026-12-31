@@ -66,8 +66,8 @@ fn all_mir_ops_have_unique_complete_metadata() {
     assert_eq!(RVALUE_TABLE.len(), 35);
     assert_eq!(STATEMENT_TABLE.len(), 28);
     assert_eq!(TERMINATOR_TABLE.len(), 7);
-    assert_eq!(INTRINSIC_TABLE.len(), 53);
-    assert_eq!(count, 221);
+    assert_eq!(INTRINSIC_TABLE.len(), 54);
+    assert_eq!(count, 222);
     assert_eq!(simple_count, 73, "24 BinOp + 19 UnOp + 30 CastKind generated as simple ops");
 }
 
@@ -395,7 +395,7 @@ fn all_test_refs_point_to_existing_tests_or_conformance_rows() {
                 op.id
             );
         } else {
-            let exists = ["slime-llvm", "slime-cranelift", "slime-cli", "slime-vm", "slime-mir"]
+            let exists = ["slime-llvm", "slime-cranelift", "slime-cli", "slime-vm", "slime-mir", "slime-lower"]
                 .iter()
                 .any(|c| root.join(format!("crates/{c}/tests/{r}.rs")).is_file());
             assert!(exists, "{} references missing test file {r}.rs", op.id);

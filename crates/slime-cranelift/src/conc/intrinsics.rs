@@ -218,6 +218,13 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, st);
         }
 
+        MirIntrinsic::ChanStat => {
+            let h = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
+            let field = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 8);
+            let st = self.call_helper(Helper::ChanStat, &[self.ctx_ptr, h, field, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
         MirIntrinsic::ChanDrop => {
             let h = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
             let st = self.call_helper(Helper::ChanDrop, &[self.ctx_ptr, h])?;

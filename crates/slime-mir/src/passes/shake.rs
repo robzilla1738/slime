@@ -274,6 +274,7 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                     | MirIntrinsic::AtomicBoolSwap
                     | MirIntrinsic::AtomicBoolDrop
                     | MirIntrinsic::ChanClose
+                    | MirIntrinsic::ChanStat
                     | MirIntrinsic::ChanDrop
                     | MirIntrinsic::LockAcquire
                     | MirIntrinsic::LockRelease

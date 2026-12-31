@@ -823,6 +823,7 @@ impl JitHostState {
             ("slime_rt_chan_recv_wait", crate::conc::rt_chan_recv_wait as *const u8),
             ("slime_rt_chan_send_wait", crate::conc::rt_chan_send_wait as *const u8),
             ("slime_rt_chan_close", crate::conc::rt_chan_close as *const u8),
+            ("slime_rt_chan_stat", crate::conc::rt_chan_stat as *const u8),
             ("slime_rt_chan_drop", crate::conc::rt_chan_drop as *const u8),
             ("slime_rt_lock_new", crate::conc::rt_lock_new as *const u8),
             ("slime_rt_lock_acquire", crate::conc::rt_lock_acquire as *const u8),

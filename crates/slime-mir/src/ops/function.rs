@@ -142,6 +142,9 @@ pub enum MirIntrinsic {
     NetWait { elem_ty: Type },
     /// T12b: Close channel (`(chan: u64) -> ()`).
     ChanClose,
+    /// S07: Read a channel inspection stat (`(chan: u64, field: u64) -> u64`:
+    /// 0=len, 1=cap, 2=closed(0/1), 3=send_waiters, 4=recv_waiters).
+    ChanStat,
     /// T12b: Destroy channel (`(chan: u64) -> ()`).
     ChanDrop,
     /// T12b: Allocate a fair FIFO ticket lock protecting `T` (`(init: T) -> u64`).
@@ -285,6 +288,7 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::ChanSendWait { .. }
         | MirIntrinsic::NetWait { .. }
         | MirIntrinsic::ChanClose
+        | MirIntrinsic::ChanStat
         | MirIntrinsic::ChanDrop
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
@@ -368,6 +372,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::ChanSendWait { .. }
         | MirIntrinsic::NetWait { .. }
         | MirIntrinsic::ChanClose
+        | MirIntrinsic::ChanStat
         | MirIntrinsic::ChanDrop
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
