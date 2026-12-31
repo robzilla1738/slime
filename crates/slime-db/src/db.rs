@@ -5,7 +5,10 @@ use std::fmt::{self, Write as _};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+mod diagnostic_spans;
 mod reuse;
+
+use diagnostic_spans::{can_shift_diagnostic, diag_overlaps_range, shift_diagnostic_in_place};
 
 use slime_check::{
     check_module_for_target, check_module_incremental, try_check_module_incremental_owned,
@@ -684,7 +687,7 @@ impl SlimeDb {
             .diagnostics
             .as_slice()
             .iter()
-            .all(|d| !diag_overlaps_range(d, &byte_range))
+            .all(|d| !diag_overlaps_range(d, file, &byte_range))
     }
 
     /// Inserts or updates a source file and returns an exact incremental [`UpdateReport`].
@@ -1495,7 +1498,7 @@ impl SlimeDb {
                     .diagnostics
                     .as_slice()
                     .iter()
-                    .all(|d| can_shift_diagnostic(d, &edit.old_range, delta));
+                    .all(|d| can_shift_diagnostic(d, fid, &edit.old_range, delta));
                 // Embedded std and compiler float_fmt items share `fid` in MIR
                 // without a `from_std` flag, so never shift MIR spans in place
                 // when either is present.
@@ -1512,7 +1515,7 @@ impl SlimeDb {
                     && old.index.shift_spans_from(fid, old_end, delta)
                     && {
                         for d in old.check.diagnostics.as_mut_slice() {
-                            shift_diagnostic_in_place(d, old_end, delta);
+                            shift_diagnostic_in_place(d, fid, old_end, delta);
                         }
                         if let Some(m) = old.verified.as_mut() {
                             shift_mir_spans_from(m, fid, old_end, delta);
@@ -1612,7 +1615,7 @@ impl SlimeDb {
                             .values()
                             .any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu)
                         && old.check.diagnostics.as_slice().iter().all(|d| {
-                            can_shift_diagnostic(d, &edit.old_range, edit.byte_delta)
+                            can_shift_diagnostic(d, fid, &edit.old_range, edit.byte_delta)
                         }));
                 old.last_good.is_none()
                     && old.target == target
@@ -1818,7 +1821,7 @@ impl SlimeDb {
                         let mut c = old_check;
                         if old_has_diags && summary.byte_delta != 0 {
                             for d in c.diagnostics.as_mut_slice() {
-                                shift_diagnostic_in_place(d, edit_old_range.end, summary.byte_delta);
+                                shift_diagnostic_in_place(d, fid, edit_old_range.end, summary.byte_delta);
                             }
                         }
                         (c, None)
@@ -1877,14 +1880,14 @@ impl SlimeDb {
                                                 .diagnostics
                                                 .as_slice()
                                                 .iter()
-                                                .all(|d| !diag_overlaps_range(d, &range))
+                                                .all(|d| !diag_overlaps_range(d, fid, &range))
                                         })
                                     });
                                 let saved_untouched_diags = if old_has_diags {
                                     let mut diags = old_check.diagnostics.as_slice().to_vec();
                                     if summary.byte_delta != 0 {
                                         for d in &mut diags {
-                                            shift_diagnostic_in_place(d, edit_old_range.end, summary.byte_delta);
+                                            shift_diagnostic_in_place(d, fid, edit_old_range.end, summary.byte_delta);
                                         }
                                     }
                                     Some(diags)
@@ -1894,7 +1897,7 @@ impl SlimeDb {
                                 let mut old_check_for_owned = old_check;
                                 if old_has_diags && summary.byte_delta != 0 {
                                     for d in old_check_for_owned.diagnostics.as_mut_slice() {
-                                        shift_diagnostic_in_place(d, edit_old_range.end, summary.byte_delta);
+                                        shift_diagnostic_in_place(d, fid, edit_old_range.end, summary.byte_delta);
                                     }
                                 }
                                 let direct_fast = !old_rechecked_ranges.is_empty()
@@ -3857,48 +3860,6 @@ fn diff_fingerprints(
     (changed_sigs, changed_bodies)
 }
 
-fn span_overlaps_range(span: Span, range: &std::ops::Range<u32>) -> bool {
-    if span.start == span.end {
-        span.start >= range.start && span.start <= range.end
-    } else {
-        span.start < range.end && span.end > range.start
-    }
-}
-
-fn diag_overlaps_range(d: &Diagnostic, range: &std::ops::Range<u32>) -> bool {
-    if d.labels.is_empty() {
-        return true;
-    }
-    d.labels.iter().any(|l| span_overlaps_range(l.span, range))
-        || d.suggestions.iter().any(|s| span_overlaps_range(s.span, range))
-}
-
-fn can_shift_span(span: Span, edit_old_range: &std::ops::Range<u32>, byte_delta: i64) -> bool {
-    if span.end <= edit_old_range.start {
-        return true;
-    }
-    if span.start < edit_old_range.end {
-        return false;
-    }
-    let s = i64::from(span.start) + byte_delta;
-    let e = i64::from(span.end) + byte_delta;
-    s >= 0 && e >= s && e <= i64::from(u32::MAX)
-}
-
-fn can_shift_diagnostic(
-    d: &Diagnostic,
-    edit_old_range: &std::ops::Range<u32>,
-    byte_delta: i64,
-) -> bool {
-    !diag_overlaps_range(d, edit_old_range)
-        && d.labels
-            .iter()
-            .all(|l| can_shift_span(l.span, edit_old_range, byte_delta))
-        && d.suggestions
-            .iter()
-            .all(|s| can_shift_span(s.span, edit_old_range, byte_delta))
-}
-
 fn can_shift_mir_spans_from(
     mir: &slime_mir::Module,
     file: FileId,
@@ -3967,25 +3928,6 @@ fn shift_mir_spans_from(
         for (sp, v) in old_msgs {
             mir.assertion_messages.insert(shift(sp), v);
         }
-    }
-}
-
-fn shift_span_in_place(span: &mut Span, edit_old_end: u32, byte_delta: i64) {
-    if byte_delta != 0 && span.start >= edit_old_end {
-        span.start = (i64::from(span.start) + byte_delta) as u32;
-        span.end = (i64::from(span.end) + byte_delta) as u32;
-    }
-}
-
-fn shift_diagnostic_in_place(d: &mut Diagnostic, edit_old_end: u32, byte_delta: i64) {
-    if byte_delta == 0 {
-        return;
-    }
-    for l in &mut d.labels {
-        shift_span_in_place(&mut l.span, edit_old_end, byte_delta);
-    }
-    for s in &mut d.suggestions {
-        shift_span_in_place(&mut s.span, edit_old_end, byte_delta);
     }
 }
 
