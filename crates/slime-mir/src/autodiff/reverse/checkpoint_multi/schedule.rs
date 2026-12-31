@@ -2,6 +2,7 @@
 //! known. Snapshot arrays and saved scalar locals are the original ones.
 //! A runtime branch or unproved operation keeps the complete online plan.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use super::super::analysis::{record_stmt_reads, record_term_reads};
@@ -10,7 +11,7 @@ use crate::ir::{
     Terminator, UnOp,
 };
 use crate::ops::table::{binop_spec, unop_spec};
-use crate::types::Type;
+use crate::types::{LocalId, Type};
 
 #[derive(Clone)]
 enum Value {
@@ -170,6 +171,44 @@ fn control(op: BinOp, a: ConstValue, b: ConstValue) -> Option<ConstValue> {
     }
 }
 
+// Each recorded reference is a plain scalar address, never a saved
+// value. Resolve each dereference at its original point of use, after
+// any intervening writes. Copying a reference or crossing a block
+// boundary fails the proof because no address enters the value state.
+#[derive(Default)]
+struct LocalBorrows(BTreeMap<LocalId, (LocalId, bool)>);
+
+impl LocalBorrows {
+    fn resolve(&self, place: &mut Place, write: bool) -> Option<()> {
+        if let [Projection::Deref] = place.projections.as_slice() {
+            let &(source, mutable) = self.0.get(&place.local)?;
+            if write && !mutable {
+                return None;
+            }
+            *place = Place::local(source);
+        }
+        Some(())
+    }
+
+    fn reads(&self, expr: &mut Rvalue) -> Option<()> {
+        let resolve = |op: &mut Operand| {
+            if let Operand::Copy(p) = op {
+                self.resolve(p, false)?;
+            }
+            Some(())
+        };
+        match expr {
+            Rvalue::Use(o) | Rvalue::UnaryOp { operand: o, .. } => resolve(o),
+            Rvalue::BinaryOp { lhs, rhs, .. } => {
+                resolve(lhs)?;
+                resolve(rhs)
+            }
+            Rvalue::Aggregate { operands, .. } => operands.iter_mut().try_for_each(resolve),
+            _ => None,
+        }
+    }
+}
+
 fn trace(out: &Function) -> Option<(Vec<Statement>, Terminator)> {
     // Bound aggregate copying independently of the instruction and block limits.
     let mut state = State {
@@ -184,12 +223,12 @@ fn trace(out: &Function) -> Option<(Vec<Statement>, Terminator)> {
     }
     let mut path = Vec::new();
     let mut current = out.entry_block;
+    let mut remaining = 2048usize;
     for _ in 0..512 {
         let block = &out.blocks[current.index()];
+        let mut borrows = LocalBorrows::default();
+        remaining = remaining.checked_sub(block.stmts.len())?;
         for stmt in &block.stmts {
-            if path.len() >= 2048 {
-                return None;
-            }
             let Statement::Assign {
                 place,
                 rvalue,
@@ -198,9 +237,25 @@ fn trace(out: &Function) -> Option<(Vec<Statement>, Terminator)> {
             else {
                 return None;
             };
-            let value = state.evaluate(rvalue)?;
+            if let Rvalue::Borrow {
+                mutable,
+                place: source,
+            } = rvalue
+            {
+                if !place.is_plain_local()
+                    || !source.is_plain_local()
+                    || !out.locals[source.local.index()].ty.is_float()
+                {
+                    return None;
+                }
+                borrows.0.insert(place.local, (source.local, *mutable));
+                continue;
+            }
             let mut dst = place.clone();
             let mut expr = rvalue.clone();
+            borrows.resolve(&mut dst, true)?;
+            borrows.reads(&mut expr)?;
+            let value = state.evaluate(&expr)?;
             match (&value, &mut expr) {
                 (Value::Literal(c), _) => expr = Rvalue::Use(Operand::Const(c.clone())),
                 (Value::Fields(fields), Rvalue::Aggregate { operands, .. }) => {
@@ -212,9 +267,9 @@ fn trace(out: &Function) -> Option<(Vec<Statement>, Terminator)> {
                 }
                 _ => {}
             }
-            state.write(place, value)?;
-            if let Some(frame) = state.frame(out, place, &expr) {
-                dst = Place::local(place.local);
+            state.write(&dst, value)?;
+            if let Some(frame) = state.frame(out, &dst, &expr) {
+                dst = Place::local(dst.local);
                 expr = frame;
             }
             path.push(Statement::Assign {
