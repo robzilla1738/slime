@@ -1,0 +1,140 @@
+namespace q08_blood_svc;
+
+@derive(Copy)
+pub struct LineItem {
+    unit_cents: i64,
+    qty: i64,
+}
+
+pub struct Order {
+    id: i64,
+    items: Vec<LineItem>,
+    discount_bps: i64,
+    rush: bool,
+}
+
+@derive(Copy)
+pub struct OrderSummary {
+    id: i64,
+    subtotal_cents: i64,
+    fee_cents: i64,
+    total_cents: i64,
+    accepted: bool,
+}
+
+pub fn deploy_version() -> str {
+    "v1"
+}
+
+pub fn deploy_port() -> i64 {
+    8080
+}
+
+pub fn max_total_cents() -> i64 {
+    500000
+}
+
+fn compute_fee_bps(rush: bool) -> i64 {
+    if rush { 300 } else { 100 }
+}
+
+fn cap_discount_bps(bps: i64) -> i64 {
+    if bps < 0 {
+        0
+    } else if bps > 5000 {
+        5000
+    } else {
+        bps
+    }
+}
+
+pub fn order_subtotal(order: Order) -> i64 {
+    let sub = 0
+    let i = 0
+    while i < order.items.len() {
+        let it = order.items[i]
+        sub = sub + it.unit_cents * it.qty
+        i = i + 1
+    }
+    sub
+}
+
+pub fn consume_order(move order: Order) -> i64 {
+    order.id
+}
+
+pub fn evaluate_order(move order: Order, limit_cents: i64) -> OrderSummary {
+    let sub = order_subtotal(order)
+    let disc_bps = cap_discount_bps(order.discount_bps)
+    let disc = (sub * disc_bps) / 10000
+    let net = sub - disc
+    let fee = (net * compute_fee_bps(order.rush)) / 10000
+    let total = net + fee
+    let accepted = total >= 0 && total <= limit_cents
+    let oid = consume_order(move order)
+    OrderSummary {
+        id: oid,
+        subtotal_cents: sub,
+        fee_cents: fee,
+        total_cents: total,
+        accepted: accepted,
+    }
+}
+
+pub fn make_order(id: i64, u1: i64, q1: i64, u2: i64, q2: i64, discount_bps: i64, rush: bool) -> Order {
+    let items = Vec.new()
+    items.push(LineItem { unit_cents: u1, qty: q1 })
+    if q2 > 0 {
+        items.push(LineItem { unit_cents: u2, qty: q2 })
+    }
+    Order { id: id, items: items, discount_bps: discount_bps, rush: rush }
+}
+
+pub fn format_summary(s: OrderSummary) -> str {
+    let acc = if s.accepted { "true" } else { "false" }
+    "order=${s.id} subtotal=${s.subtotal_cents} fee=${s.fee_cents} total=${s.total_cents} accepted=${acc}"
+}
+
+pub fn format_banner() -> str {
+    let v = deploy_version()
+    let p = deploy_port()
+    let m = max_total_cents()
+    "deploy=${v} port=${p} max_total=${m}"
+}
+
+pub fn main() needs { std.sys.Host } {
+    provide { std.sys.Host } {
+        let lim = max_total_cents()
+        let o1 = make_order(1, 1500, 2, 2000, 1, 500, false)
+        let o2 = make_order(2, 12000, 1, 0, 0, 1000, true)
+        let o3 = make_order(3, 200000, 3, 0, 0, 0, false)
+        let out = "${format_banner()}\n${format_summary(evaluate_order(move o1, lim))}\n${format_summary(evaluate_order(move o2, lim))}\n${format_summary(evaluate_order(move o3, lim))}\n"
+        let _rc: i64 = try { std.sys.Stdio.write_out(out)?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+}
+
+test "order_pricing_baseline" {
+    let o1 = make_order(1, 1500, 2, 2000, 1, 500, false)
+    let s1 = evaluate_order(move o1, max_total_cents())
+    assert s1.subtotal_cents == 5000
+    assert s1.fee_cents == 47
+    assert s1.total_cents == 4797
+    assert s1.accepted
+    let o2 = make_order(2, 12000, 1, 0, 0, 1000, true)
+    let s2 = evaluate_order(move o2, max_total_cents())
+    assert s2.subtotal_cents == 12000
+    assert s2.fee_cents == 324
+    assert s2.total_cents == 11124
+    assert s2.accepted
+}
+
+test "order_limit_and_discount_cap" {
+    let o3 = make_order(3, 200000, 3, 0, 0, 0, false)
+    let s3 = evaluate_order(move o3, max_total_cents())
+    assert s3.total_cents == 606000
+    assert !s3.accepted
+    let o_bad = make_order(99, 10000, 1, 0, 0, 15000, false)
+    let s_bad = evaluate_order(move o_bad, max_total_cents())
+    assert s_bad.total_cents >= 0
+    assert s_bad.total_cents == 5050
+}
