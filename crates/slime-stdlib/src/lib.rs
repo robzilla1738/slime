@@ -625,6 +625,14 @@ pub const ALL_MODULES: &[StdModule] = &[
         source: StdSource::Lzss { bytes: GRAD_SLIME_LZSS, slot: 55 },
         test_ranges: GRAD_TEST_RANGES,
     },
+    StdModule {
+        name: "forks",
+        path: "std/forks.slime",
+        layer: StdLayer::Freestanding,
+        edition: Edition::V04,
+        source: StdSource::Lzss { bytes: FORKS_SLIME_LZSS, slot: 56 },
+        test_ranges: FORKS_TEST_RANGES,
+    },
 ];
 
 /// Looks up a bundled standard library module by name (e.g. `"math"`).

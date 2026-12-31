@@ -293,12 +293,12 @@ fn bad_dispatch(buf: gpu_buf<f32>) uses { Gpu } { Gpu.dispatch(copy_buf, [1u32, 
 For pointwise maps use `@cpu_gpu` on a pure function returning one value per record. Mark broadcasts `@uniform`. See `examples/07_cpu_gpu.slime`. Build with `--lib --target web --release --emit-compute`. Load the generated compute module with `loadCompute("advance",{backend:"auto"})`. Inspect the backend and fallbackReason. Use disjoint buffers for runInto, or bindGPU for resident GPU data. Check both backends on a non-multiple of the workgroup width.
 
 <!-- BEGIN GENERATED: skill_stdlib_heading -->
-## 9. Standard Library (`std/`, 56 Embedded Modules)
+## 9. Standard Library (`std/`, 57 Embedded Modules)
 <!-- END GENERATED: skill_stdlib_heading -->
 
 <!-- BEGIN GENERATED: skill_stdlib_list -->
 Import with `use std.<module>.*` or `use std.<module>.{...}`:
-`math`, `color`, `ui`, `audio`, `physics2d`, `utf8`, `io`, `json`, `csv`, `collections`, `verify`, `sim`, `http`, `ws`, `rpc`, `store`, `sql`, `render`, `assets`, `wire`, `cli`, `serde`, `option`, `result`, `vec`, `str`, `iter`, `map`, `set`, `rand`, `a11y`, `graph`, `hash`, `ordered_map`, `smallvec`, `bitset`, `slotmap`, `ring`, `interner`, `path`, `time`, `term`, `compress`, `stream`, `io_stream`, `toml`, `yaml`, `xml`, `msgpack`, `protobuf`, `tar`, `zip`, `arrow`, `parquet`, `simd`, `grad`.
+`math`, `color`, `ui`, `audio`, `physics2d`, `utf8`, `io`, `json`, `csv`, `collections`, `verify`, `sim`, `http`, `ws`, `rpc`, `store`, `sql`, `render`, `assets`, `wire`, `cli`, `serde`, `option`, `result`, `vec`, `str`, `iter`, `map`, `set`, `rand`, `a11y`, `graph`, `hash`, `ordered_map`, `smallvec`, `bitset`, `slotmap`, `ring`, `interner`, `path`, `time`, `term`, `compress`, `stream`, `io_stream`, `toml`, `yaml`, `xml`, `msgpack`, `protobuf`, `tar`, `zip`, `arrow`, `parquet`, `simd`, `grad`, `forks`.
 <!-- END GENERATED: skill_stdlib_list -->
 
 ## 10. Agent Kit & CLI Workflow

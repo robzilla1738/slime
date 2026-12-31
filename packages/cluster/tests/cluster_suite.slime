@@ -1,0 +1,51 @@
+use cluster.graph.{StageRef, TensorEdge, validate_edges}
+use cluster.protocol.{FrameHeader, EffectLog, encode_header, decode_header}
+use cluster.collectives.{all_reduce_sum_f64, all_gather_f64, broadcast_f64}
+
+test "typed cluster links separate intra-node and inter-machine bytes" {
+    let n0_c0 = StageRef { node_id: 0u32, device: .Cpu, device_index: 0u32 }
+    let n0_g0 = StageRef { node_id: 0u32, device: .Gpu, device_index: 0u32 }
+    let n0_g1 = StageRef { node_id: 0u32, device: .Gpu, device_index: 1u32 }
+    let n1_g0 = StageRef { node_id: 1u32, device: .Gpu, device_index: 0u32 }
+    let edges = [
+        TensorEdge { src: n0_c0, dst: n0_g0, numel: 256u64, elem_bytes: 4u64 },
+        TensorEdge { src: n0_g0, dst: n0_g0, numel: 128u64, elem_bytes: 4u64 },
+        TensorEdge { src: n0_g0, dst: n0_g1, numel: 1024u64, elem_bytes: 4u64 },
+        TensorEdge { src: n0_g1, dst: n1_g0, numel: 2048u64, elem_bytes: 8u64 },
+    ]
+    let t = validate_edges(edges.as_slice()).unwrap()
+    assert(t.intra_device_bytes == 512u64 && t.intra_node_bytes == 5120u64 && t.inter_machine_bytes == 16384u64)
+
+    let bad = [TensorEdge { src: n0_g0, dst: n1_g0, numel: 0u64, elem_bytes: 4u64 }]
+    assert(validate_edges(bad.as_slice()).is_err())
+}
+
+test "SLMCLST1 header round-trip, split-brain epoch fence, and idempotent effects" {
+    let h = FrameHeader { version: 1u8, frame_type: 2u8, epoch: 3u64, rank: 1u32, seq: 9u64, payload_len: 128u32 }
+    let enc = encode_header(h)
+    let dec = decode_header(enc.as_slice(), 3u64, 4u32).unwrap()
+    assert(dec.epoch == 3u64 && dec.rank == 1u32 && dec.seq == 9u64 && dec.payload_len == 128u32)
+    assert(decode_header(enc.as_slice(), 4u64, 4u32).is_err()) // stale epoch
+    assert(decode_header(enc.as_slice(), 1u64, 1u32).is_err()) // OOB rank
+    let bad_type = encode_header(FrameHeader { version: 1u8, frame_type: 99u8, epoch: 3u64, rank: 1u32, seq: 9u64, payload_len: 128u32 })
+    assert(decode_header(bad_type.as_slice(), 1u64, 4u32).is_err())
+    let too_big = encode_header(FrameHeader { version: 1u8, frame_type: 2u8, epoch: 3u64, rank: 1u32, seq: 9u64, payload_len: 16777217u32 })
+    assert(decode_header(too_big.as_slice(), 1u64, 4u32).is_err())
+
+    let mut log = EffectLog.new()
+    assert(log.commit_once(5u64, 42u64))
+    assert(!log.commit_once(5u64, 42u64))
+    assert(log.commit_once(6u64, 42u64))
+}
+
+test "deterministic collectives reject non-finite values and shape mismatches" {
+    let flat = [1.0e16f64, 2.0f64, 1.0f64, 3.0f64, -1.0e16f64, 4.0f64]
+    let red = all_reduce_sum_f64(flat.as_slice(), 3usize, 2usize).unwrap()
+    assert(abs(red[0usize] - 1.0f64) <= 1.0e-12f64 && abs(red[1usize] - 9.0f64) <= 1.0e-12f64)
+    assert(all_gather_f64(flat.as_slice(), 3usize, 2usize).unwrap().len() == 6usize)
+    assert(broadcast_f64([2.0f64, 3.0f64].as_slice(), 2usize).unwrap().len() == 4usize)
+    let inf64 = 1.0f64 / 0.0f64
+    assert(all_reduce_sum_f64([inf64, 1.0f64].as_slice(), 1usize, 2usize).is_err())
+    assert(all_reduce_sum_f64([1.0e308f64, 1.0e308f64].as_slice(), 2usize, 1usize).is_err())
+    assert(all_reduce_sum_f64([1.0f64, 2.0f64].as_slice(), 3usize, 2usize).is_err())
+}
