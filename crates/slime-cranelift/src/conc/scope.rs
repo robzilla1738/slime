@@ -791,7 +791,7 @@ pub(crate) extern "C" fn rt_par_for_reduce(
     let (module, sync, par_handles, child_inputs) = match with_host_mut(ctx, |host| {
         let handles = super::par_handles::prepare_par_handles(host, map_fid, len as usize, user_ctx);
         handles.map(|h| {
-            let inputs = (h.is_some() && (!host.buffers.is_empty() || host.parent_inputs.is_some())).then(|| {
+            let inputs = (!host.buffers.is_empty() || host.parent_inputs.is_some()).then(|| {
                 let buffers = host
                     .buffers
                     .iter()

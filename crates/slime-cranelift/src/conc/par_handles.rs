@@ -113,9 +113,9 @@ pub(super) struct ParHandlePool {
     pending_tables: HashMap<u64, HostTable>,
     pending_columns: HashMap<u64, HostColumns>,
     pending_owners: HashMap<CollectionHandle, CollectionId>,
-    returned_buffers: HashMap<u64, (Buffer, bool)>,
-    returned_tables: HashMap<u64, (HostTable, bool)>,
-    returned_columns: HashMap<u64, (HostColumns, bool)>,
+    returned_buffers: HashMap<u64, Buffer>,
+    returned_tables: HashMap<u64, HostTable>,
+    returned_columns: HashMap<u64, HostColumns>,
     returned_owners: HashMap<CollectionHandle, CollectionId>,
     base_tbl: u64,
     base_col: u64,
@@ -246,7 +246,10 @@ pub(super) fn prepare_par_handles(
             continue;
         }
         let off = fl.offset as usize;
-        let (Some(ptr), Some(slice_len)) = (read_u64_le_or_ne(&env_bytes, off), read_u64_le_or_ne(&env_bytes, off + 8)) else {
+        let (Some(ptr), Some(slice_len)) = (
+            read_u64_le_or_ne(&env_bytes, off),
+            off.checked_add(8).and_then(|o| read_u64_le_or_ne(&env_bytes, o)),
+        ) else {
             return Err(TrapCode::Panic as u32);
         };
         if ptr == 0 || slice_len == 0 {
@@ -360,7 +363,56 @@ pub(super) fn prepare_par_handles(
     Ok(Some((plan, Mutex::new(pool))))
 }
 
-/// Moves the handles owned by `plan.slices[range]` from `pool` into `child`.
+fn rollback_child_to_pool(pool: &mut ParHandlePool, child: &mut JitHostState) {
+    for (id, buf) in child.buffers.drain() {
+        let h = CollectionHandle::Table(id);
+        if let Some(cid) = child.collection_trace.as_mut().and_then(|t| t.take_owner(h)) {
+            pool.pending_owners.insert(h, cid);
+        }
+        pool.pending_buffers.insert(id, buf);
+    }
+    for (id, tbl) in child.tables.drain() {
+        let h = CollectionHandle::Table(id);
+        if let Some(cid) = child.collection_trace.as_mut().and_then(|t| t.take_owner(h)) {
+            pool.pending_owners.insert(h, cid);
+        }
+        pool.pending_tables.insert(id, tbl);
+    }
+    for (id, cols) in child.columns.drain() {
+        let h = CollectionHandle::Columns(id);
+        if let Some(cid) = child.collection_trace.as_mut().and_then(|t| t.take_owner(h)) {
+            pool.pending_owners.insert(h, cid);
+        }
+        pool.pending_columns.insert(id, cols);
+    }
+}
+
+fn table_footprint_bytes(module: &slime_mir::Module, tbl: &HostTable) -> u64 {
+    if tbl.instance.capacity == 0 {
+        return 0;
+    }
+    let row = module
+        .soa_columns_for(&tbl.elem_ty)
+        .into_iter()
+        .map(|(_, ty)| crate::layout::type_size_abi(module, &ty).unwrap_or(8) as u64)
+        .fold(0u64, u64::saturating_add)
+        .saturating_add(16);
+    (tbl.instance.capacity as u64).saturating_mul(row)
+}
+
+fn columns_footprint_bytes(module: &slime_mir::Module, cols: &HostColumns) -> u64 {
+    if cols.instance.capacity == 0 {
+        return 0;
+    }
+    let row = module
+        .soa_columns_for(&cols.elem_ty)
+        .into_iter()
+        .map(|(_, ty)| crate::layout::type_size_abi(module, &ty).unwrap_or(8) as u64)
+        .fold(0u64, u64::saturating_add);
+    (cols.instance.capacity as u64).saturating_mul(row)
+}
+
+/// Moves the handles owned by `plan.slices[range]` from `pool` into `child` atomically.
 pub(super) fn attach_par_child(
     pool_mu: &Mutex<ParHandlePool>,
     plan: &ParWritePlan,
@@ -381,6 +433,7 @@ pub(super) fn attach_par_child(
                 if let Some(buf) = pool.pending_buffers.remove(&id) {
                     if let Err(code) = buf.owned_handles(&child.module, 0..buf.len, &mut pending) {
                         pool.pending_buffers.insert(id, buf);
+                        rollback_child_to_pool(&mut pool, child);
                         return Err(code as u32);
                     }
                     if let Some(cid) = pool.pending_owners.remove(&handle) {
@@ -397,11 +450,13 @@ pub(super) fn attach_par_child(
                     }
                     child.tables.insert(id, tbl);
                 } else {
+                    rollback_child_to_pool(&mut pool, child);
                     return Err(TrapCode::StaleHandle as u32);
                 }
             }
             CollectionHandle::Columns(id) => {
                 let Some(cols) = pool.pending_columns.remove(&id) else {
+                    rollback_child_to_pool(&mut pool, child);
                     return Err(TrapCode::StaleHandle as u32);
                 };
                 if let Some(cid) = pool.pending_owners.remove(&handle) {
@@ -470,15 +525,23 @@ pub(super) fn merge_par_child(
         for &handle in &live {
             let new_id = match handle {
                 CollectionHandle::Table(id) if id >= pool.base_tbl => {
+                    let Some(next) = pool.next_tbl.checked_add(1) else {
+                        first_err.get_or_insert(TrapCode::OutOfMemory as u32);
+                        break;
+                    };
                     let fresh = pool.next_tbl;
-                    pool.next_tbl += 1;
+                    pool.next_tbl = next;
                     has_remap = true;
                     fresh
                 }
                 CollectionHandle::Table(id) => id,
                 CollectionHandle::Columns(id) if id >= pool.base_col => {
+                    let Some(next) = pool.next_col.checked_add(1) else {
+                        first_err.get_or_insert(TrapCode::OutOfMemory as u32);
+                        break;
+                    };
                     let fresh = pool.next_col;
-                    pool.next_col += 1;
+                    pool.next_col = next;
                     has_remap = true;
                     fresh
                 }
@@ -492,10 +555,11 @@ pub(super) fn merge_par_child(
             }
         }
         for old_handle in live {
-            let new_id = remap[&old_handle];
+            let Some(&new_id) = remap.get(&old_handle) else {
+                continue;
+            };
             match old_handle {
                 CollectionHandle::Table(old_id) => {
-                    let is_new = old_id >= pool.base_tbl;
                     let new_handle = CollectionHandle::Table(new_id);
                     if let Some(mut buf) = child.buffers.remove(&old_id) {
                         if has_remap && buf.len > 0 && type_contains_table(&child.module, &buf.elem) {
@@ -517,17 +581,16 @@ pub(super) fn merge_par_child(
                         if let Some(cid) = child.collection_trace.as_mut().and_then(|t| t.take_owner(old_handle)) {
                             pool.returned_owners.insert(new_handle, cid);
                         }
-                        pool.returned_buffers.insert(new_id, (buf, is_new));
+                        pool.returned_buffers.insert(new_id, buf);
                     } else if let Some(mut tbl) = child.tables.remove(&old_id) {
                         tbl.instance.arena_id = new_id as u32;
                         if let Some(cid) = child.collection_trace.as_mut().and_then(|t| t.take_owner(old_handle)) {
                             pool.returned_owners.insert(new_handle, cid);
                         }
-                        pool.returned_tables.insert(new_id, (tbl, is_new));
+                        pool.returned_tables.insert(new_id, tbl);
                     }
                 }
                 CollectionHandle::Columns(old_id) => {
-                    let is_new = old_id >= pool.base_col;
                     let new_handle = CollectionHandle::Columns(new_id);
                     if let Some(mut cols) = child.columns.remove(&old_id) {
                         let st = cols.invalidate_bufs(&mut child.shadow, &child.module, RetireReason::Freed);
@@ -537,7 +600,7 @@ pub(super) fn merge_par_child(
                         if let Some(cid) = child.collection_trace.as_mut().and_then(|t| t.take_owner(old_handle)) {
                             pool.returned_owners.insert(new_handle, cid);
                         }
-                        pool.returned_columns.insert(new_id, (cols, is_new));
+                        pool.returned_columns.insert(new_id, cols);
                     }
                 }
             }
@@ -573,13 +636,11 @@ pub(super) fn finish_par_handles(host: &mut JitHostState, mut pool: ParHandlePoo
     host.next_columns_handle = host.next_columns_handle.max(pool.next_col);
     let mut first_err = pool.error.take();
     restore_pending(host, &mut pool);
-    for (id, (mut buf, is_new)) in pool.returned_buffers.drain() {
+    for (id, mut buf) in pool.returned_buffers.drain() {
         let charge = if host.memory_budget.is_active() {
-            if is_new {
-                (buf.capacity as u64).saturating_mul(buf.stride as u64)
-            } else {
-                buf.charged_bytes
-            }
+            (buf.capacity as u64)
+                .saturating_mul(buf.stride as u64)
+                .max(buf.charged_bytes)
         } else {
             0
         };
@@ -606,9 +667,9 @@ pub(super) fn finish_par_handles(host: &mut JitHostState, mut pool: ParHandlePoo
         buf.shadow_epoch = epoch;
         host.buffers.insert(id, buf);
     }
-    for (id, (mut tbl, is_new)) in pool.returned_tables.drain() {
-        let charge = if host.memory_budget.is_active() && !is_new {
-            tbl.charged_bytes
+    for (id, mut tbl) in pool.returned_tables.drain() {
+        let charge = if host.memory_budget.is_active() {
+            table_footprint_bytes(&host.module, &tbl).max(tbl.charged_bytes)
         } else {
             0
         };
@@ -624,9 +685,9 @@ pub(super) fn finish_par_handles(host: &mut JitHostState, mut pool: ParHandlePoo
         }
         host.tables.insert(id, tbl);
     }
-    for (id, (mut cols, is_new)) in pool.returned_columns.drain() {
-        let charge = if host.memory_budget.is_active() && !is_new {
-            cols.charged_bytes
+    for (id, mut cols) in pool.returned_columns.drain() {
+        let charge = if host.memory_budget.is_active() {
+            columns_footprint_bytes(&host.module, &cols).max(cols.charged_bytes)
         } else {
             0
         };

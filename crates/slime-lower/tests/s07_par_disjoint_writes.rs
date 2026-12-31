@@ -448,6 +448,31 @@ fn copy_with_ro_slice(src: [String], mut dst: [String]) {
         dst[i] = "from-ro-{src[0].len()}-{i}"
     }
 }
+
+pub fn run_seq_iter_non_copy_src_and_dst() -> i32 {
+    let mut src: Vec<String> = Vec.with_capacity(8usize)
+    let mut dst: Vec<String> = Vec.with_capacity(8usize)
+    for i in 0usize..8usize {
+        src.push("item-{i}")
+        dst.push("old")
+    }
+    par for i, s in src {
+        dst[i] = "{s}!({s.len()})"
+    }
+    for i in 0usize..8usize {
+        let exp_len = "item-{i}".len()
+        if dst[i] != "item-{i}!({exp_len})" {
+            return i.to_i32() + 1
+        }
+    }
+    let total_len: usize = par for _, s in src {
+        s.len()
+    }
+    if total_len != 48usize {
+        return 100
+    }
+    42
+}
 "#;
     support::run_4_backends_i32(
         "s07_par_non_copy",
@@ -457,6 +482,7 @@ fn copy_with_ro_slice(src: [String], mut dst: [String]) {
             ("run_offset_range_and_nested_vecs", 42),
             ("run_option_struct_and_two_outputs", 42),
             ("run_fixed_array_and_read_only_mut_param", 42),
+            ("run_seq_iter_non_copy_src_and_dst", 42),
         ],
         true,
     );

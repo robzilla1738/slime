@@ -304,7 +304,16 @@ impl<'a> MirLowerCtx<'a> {
         &mut self, bc: &mut BodyCtx, source: LocalId, index: LocalId, span: MirSpan,
     ) -> LocalId {
         let Type::ColumnsView { fields, elem_type, .. } = bc.func.locals[source.index()].ty.clone() else {
-            let item = self.read_place_op(&bc.func, Place::local(source).index(index));
+            let elem_place = Place::local(source).index(index);
+            let elem_ty = self.place_ty(&bc.func, &elem_place);
+            if !self.module.is_type_copy(&elem_ty) {
+                let ref_ty = Type::Ref { mutable: false, inner: Box::new(elem_ty) };
+                let op = bc.value(ref_ty.clone(), Rvalue::Borrow { mutable: false, place: elem_place }, span);
+                let ref_ml = bc.value_local(op, ref_ty, span);
+                bc.is_ref_param.insert(ref_ml, true);
+                return ref_ml;
+            }
+            let item = self.read_place_op(&bc.func, elem_place);
             let ty = self.operand_ty(&bc.func, &item);
             return bc.value_local(item, ty, span);
         };
