@@ -275,23 +275,142 @@ pub fn validate_spirv_words(
     Ok(found_entries)
 }
 
-/// Validate direct PTX output header, address size, and `.visible .entry` declarations.
+/// Validate direct PTX output header, entry points, brace balance, register
+/// declarations, branch targets, and forbidden non-PTX-8.0 encodings.
 pub fn validate_ptx_text(ptx: &str, expected_entries: &[&str]) -> Result<(), GpuError> {
+    let invalid = |msg: String| GpuError::with_context(GpuErrorKind::ShaderInvalid, "ptx", msg);
     if !ptx.contains(".version ") || !ptx.contains(".target sm_") || !ptx.contains(".address_size 64") {
-        return Err(GpuError::with_context(
-            GpuErrorKind::ShaderInvalid,
-            "ptx",
-            "PTX missing required .version / .target sm_* / .address_size 64 header",
+        return Err(invalid(
+            "PTX missing required .version / .target sm_* / .address_size 64 header".into(),
         ));
     }
     for entry in expected_entries {
         let marker = format!(".visible .entry {entry}(");
         if !ptx.contains(&marker) {
-            return Err(GpuError::with_context(
-                GpuErrorKind::ShaderInvalid,
-                "ptx",
-                format!("PTX missing entry point `{entry}`"),
-            ));
+            return Err(invalid(format!("PTX missing entry point `{entry}`")));
+        }
+    }
+    let code = strip_c_comments(ptx);
+    for bad in [".global.f16", ".shared.f16", "selp.f16"] {
+        if code.contains(bad) {
+            return Err(invalid(format!("PTX contains invalid f16 opcode token `{bad}`")));
+        }
+    }
+    let bytes = code.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if prev_ok && bytes[i] == b'0' && bytes[i + 1] == b'H' && bytes[i + 2].is_ascii_hexdigit() {
+            return Err(invalid("PTX contains invalid `0H` half-float literal syntax".into()));
+        }
+    }
+    let mut depth = 0usize;
+    let mut body_start = None;
+    for (idx, ch) in code.char_indices() {
+        match ch {
+            '{' => {
+                if depth == 0 {
+                    body_start = Some(idx + 1);
+                }
+                depth += 1;
+            }
+            '}' => {
+                if depth == 0 {
+                    return Err(invalid("PTX has unmatched closing brace `}`".into()));
+                }
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(start) = body_start.take() {
+                        validate_ptx_body(&code[start..idx])?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(invalid("PTX has unclosed opening brace `{`".into()));
+    }
+    Ok(())
+}
+
+fn validate_ptx_body(body: &str) -> Result<(), GpuError> {
+    let invalid = |msg: String| GpuError::with_context(GpuErrorKind::ShaderInvalid, "ptx", msg);
+    let mut declared = BTreeSet::new();
+    let mut defined_labels = BTreeSet::new();
+    let mut branch_targets = Vec::new();
+    let mut used_regs = Vec::new();
+
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(".reg") {
+            let rest = rest.trim_start();
+            if let Some(after_ty) = rest.strip_prefix('.').and_then(|s| s.split_once(char::is_whitespace)) {
+                for decl in after_ty.1.trim_end_matches(';').split(',') {
+                    let name = decl.trim();
+                    if let Some(r) = name.strip_prefix('%') {
+                        declared.insert(r.split(['<', '.']).next().unwrap_or(r).to_owned());
+                    }
+                }
+            }
+            continue;
+        }
+        if line.starts_with('.') {
+            continue;
+        }
+        if let Some(lbl) = line.strip_suffix(':') {
+            if !lbl.is_empty() && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                defined_labels.insert(lbl.to_owned());
+                continue;
+            }
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for (i, tok) in tokens.iter().enumerate() {
+            if *tok == "bra" {
+                if let Some(next) = tokens.get(i + 1) {
+                    let target = next.trim_end_matches(';');
+                    if !target.is_empty() {
+                        branch_targets.push(target.to_owned());
+                    }
+                }
+            }
+        }
+        let mut chars = line.char_indices().peekable();
+        while let Some((pos, ch)) = chars.next() {
+            if ch == '%' {
+                let start = pos + 1;
+                let mut end = start;
+                while let Some(&(next_pos, next_ch)) = chars.peek() {
+                    if next_ch.is_ascii_alphanumeric() || next_ch == '_' {
+                        end = next_pos + next_ch.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if end > start {
+                    used_regs.push(&line[start..end]);
+                }
+            }
+        }
+    }
+
+    for reg in used_regs {
+        if matches!(
+            reg,
+            "tid" | "ctaid" | "nctaid" | "ntid" | "laneid" | "warpsize" | "warpid" | "nwarpid"
+        ) {
+            continue;
+        }
+        if !declared.contains(reg) {
+            return Err(invalid(format!("PTX uses undeclared register `%{reg}`")));
+        }
+    }
+    for target in branch_targets {
+        if !defined_labels.contains(&target) {
+            return Err(invalid(format!("PTX branches to undefined label `{target}`")));
         }
     }
     Ok(())
