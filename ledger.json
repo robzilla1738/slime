@@ -690,6 +690,18 @@
     "docs/v0.1.0/evidence/orders/Q03"
    ]
   },
+  "X06": {
+   "agent": "helium-z02",
+   "branch": "v0.1.0/work/X06-run-browser-games-and-simulation-offline",
+   "since": "2026-12-31T21:37:25Z",
+   "until": "2027-01-01T09:37:25Z",
+   "writes": [
+    "apps/fluid",
+    "apps/orbit",
+    "docs/v0.1.0/evidence/orders/X06",
+    "tools/bundle_web.mjs"
+   ]
+  },
   "Y06": {
    "agent": "helium-k01",
    "branch": "v0.1.0/work/Y06-make-data-exploration-productive",
