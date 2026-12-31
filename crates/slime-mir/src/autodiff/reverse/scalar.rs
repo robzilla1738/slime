@@ -11,6 +11,8 @@ use crate::ops::table::{
 use crate::types::{BlockId, Type};
 
 use super::analysis::{record_stmt_reads, record_term_reads};
+mod values;
+use values::{Bindings, Value};
 
 pub(super) fn compact(f: &Function) -> Option<Function> {
     let Type::Tuple(fields) = &f.ret_ty else {
@@ -22,9 +24,9 @@ pub(super) fn compact(f: &Function) -> Option<Function> {
     let mut out = f.clone();
     out.locals.truncate(f.param_count);
     out.blocks.clear();
-    let mut values = vec![None; f.locals.len()];
+    let mut values = Bindings::new(f.locals.len());
     for p in f.param_locals() {
-        values[p.id.index()] = Some(Operand::copy_local(p.id));
+        values.bind(p.id, Value::Scalar(Operand::copy_local(p.id)));
     }
     out.entry_block = compact_path(f, &mut out, values, f.entry_block)?;
     discard_unused(&mut out);
@@ -37,7 +39,7 @@ pub(super) fn compact(f: &Function) -> Option<Function> {
 fn compact_path(
     f: &Function,
     out: &mut Function,
-    mut values: Vec<Option<Operand>>,
+    mut values: Bindings,
     mut current: BlockId,
 ) -> Option<BlockId> {
     const MAX_BLOCKS: usize = 7;
@@ -66,7 +68,7 @@ fn compact_path(
                 else_block,
                 span,
             } => {
-                let cond = resolve(&values, cond)?;
+                let cond = values.scalar(cond)?;
                 if let Operand::Const(ConstValue::Bool(taken)) = cond {
                     current = if taken { *then_block } else { *else_block };
                     continue;
@@ -84,7 +86,7 @@ fn compact_path(
                 otherwise,
                 span,
             } => {
-                let discr = resolve(&values, discr)?;
+                let discr = values.scalar(discr)?;
                 if let Operand::Const(ConstValue::U32(tag)) = discr {
                     current = targets
                         .iter()
@@ -105,10 +107,24 @@ fn compact_path(
                     span: *span,
                 }
             }
-            Terminator::Return { value, span } => Terminator::Return {
-                value: resolve(&values, value)?,
-                span: *span,
-            },
+            Terminator::Return { value, span } => {
+                let Value::Fields(operands) = values.read(value)? else {
+                    return None;
+                };
+                let result = out.add_local("__ad_result", f.ret_ty.clone(), false, *span);
+                out.block_mut(block).push(Statement::Assign {
+                    place: Place::local(result),
+                    rvalue: Rvalue::Aggregate {
+                        kind: AggregateKind::Tuple,
+                        operands: operands.to_vec(),
+                    },
+                    span: *span,
+                });
+                Terminator::Return {
+                    value: Operand::copy_local(result),
+                    span: *span,
+                }
+            }
             _ => return None,
         };
         out.block_mut(block).set_term(term);
@@ -122,9 +138,12 @@ fn compact_statement(
     out: &mut Function,
     block: BlockId,
     first_local: usize,
-    values: &mut [Option<Operand>],
+    values: &mut Bindings,
     stmt: &Statement,
 ) -> Option<()> {
+    if let Statement::Swap { a, b, .. } = stmt {
+        return values.swap(a, b);
+    }
     let Statement::Assign {
         place,
         rvalue,
@@ -134,17 +153,35 @@ fn compact_statement(
         return None;
     };
     let dst = &f.locals[place.local.index()];
-    if !place.is_plain_local()
-        || !(scalar(&dst.ty) || matches!(dst.ty, Type::Bool | Type::U32) || dst.ty == f.ret_ty)
-    {
+    if let Rvalue::Use(x) = rvalue {
+        return values.write(place, values.read(x)?);
+    }
+    if !place.is_plain_local() {
         return None;
     }
-    let op = |x: &Operand| resolve(values, x);
-    let expr = match rvalue {
-        Rvalue::Use(x) => {
-            values[dst.id.index()] = Some(op(x)?);
+    let op = |x: &Operand| values.scalar(x);
+    match rvalue {
+        Rvalue::Aggregate {
+            kind: AggregateKind::Struct(_) | AggregateKind::Tuple | AggregateKind::Array(_),
+            operands,
+        } => {
+            let fields = operands.iter().map(op).collect::<Option<_>>()?;
+            values.bind(dst.id, Value::Fields(fields));
             return Some(());
         }
+        Rvalue::Borrow {
+            mutable: false,
+            place: source,
+        } if source.is_plain_local() && scalar(&f.locals[source.local.index()].ty) => {
+            values.bind(dst.id, Value::Shared(source.local));
+            return Some(());
+        }
+        _ => {}
+    }
+    if !(scalar(&dst.ty) || matches!(dst.ty, Type::Bool | Type::U32)) {
+        return None;
+    }
+    let expr = match rvalue {
         Rvalue::Cast {
             kind: kind @ (CastKind::F32ToU32Checked | CastKind::F64ToU32Checked),
             operand,
@@ -163,7 +200,10 @@ fn compact_statement(
             // be known for grad, but not for a runtime VJP seed.
             if *bin == BinOp::Eq {
                 if let Some(equal) = float_equal(&lhs, &rhs) {
-                    values[dst.id.index()] = Some(Operand::Const(ConstValue::Bool(equal)));
+                    values.bind(
+                        dst.id,
+                        Value::Scalar(Operand::Const(ConstValue::Bool(equal))),
+                    );
                     return Some(());
                 }
             }
@@ -197,13 +237,6 @@ fn compact_statement(
                 operand: op(operand)?,
             }
         }
-        Rvalue::Aggregate {
-            kind: AggregateKind::Tuple,
-            operands,
-        } => Rvalue::Aggregate {
-            kind: AggregateKind::Tuple,
-            operands: operands.iter().map(op).collect::<Option<_>>()?,
-        },
         _ => return None,
     };
 
@@ -217,7 +250,7 @@ fn compact_statement(
     }) = out.blocks[block.index()].stmts.last()
     {
         if *last == expr {
-            values[dst.id.index()] = Some(Operand::copy_local(prev.local));
+            values.bind(dst.id, Value::Scalar(Operand::copy_local(prev.local)));
             return Some(());
         }
     }
@@ -227,7 +260,7 @@ fn compact_statement(
         rvalue: expr,
         span: *span,
     });
-    values[dst.id.index()] = Some(Operand::copy_local(fresh));
+    values.bind(dst.id, Value::Scalar(Operand::copy_local(fresh)));
     Some(())
 }
 
@@ -241,14 +274,6 @@ fn float_equal(lhs: &Operand, rhs: &Operand) -> Option<bool> {
 
 fn scalar(ty: &Type) -> bool {
     matches!(ty, Type::F32 | Type::F64)
-}
-
-fn resolve(values: &[Option<Operand>], op: &Operand) -> Option<Operand> {
-    match op {
-        Operand::Const(_) => Some(op.clone()),
-        Operand::Copy(p) if p.is_plain_local() => values[p.local.index()].clone(),
-        _ => None,
-    }
 }
 
 // A multiplication by +1 preserves finite bits, infinities and signed zeros.
