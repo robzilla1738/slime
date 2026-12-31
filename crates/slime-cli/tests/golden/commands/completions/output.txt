@@ -121,7 +121,7 @@ _slime_completions() {
       COMPREPLY=( $(compgen -W "--advisories --advisory-sig --advisory-pubkey --min-seq --check --json" -- "$cur") )
       ;;
     upgrade-diff)
-      COMPREPLY=( $(compgen -W "--baseline --consumer --repin --json" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--baseline --consumer --plan --apply --edition --restore --history --repin --json" -- "$cur") )
       ;;
     vendor)
       COMPREPLY=( $(compgen -W "--into" -- "$cur") )
