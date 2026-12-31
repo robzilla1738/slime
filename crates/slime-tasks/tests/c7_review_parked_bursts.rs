@@ -1,3 +1,4 @@
+//! Scope accounting across duplicate wakes and successive bursts of mixed-size frames.
 use slime_tasks::{ScheduleMode, TaskPoll, TaskPool};
 
 #[test]
@@ -34,7 +35,7 @@ fn mixed_frames_drain_between_bursts_with_duplicate_wakes() {
         }
         let ready = pool.stats();
         assert_eq!((ready.ready, ready.parked, ready.live), (count, 0, count));
-        scope.join_all().unwrap();
+        scope.join_all().expect("all resumed tasks complete");
         let drained = pool.stats();
         assert_eq!((drained.live, drained.ready, drained.parked), (0, 0, 0));
     }
