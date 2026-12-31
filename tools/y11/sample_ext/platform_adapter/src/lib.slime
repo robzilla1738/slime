@@ -1,0 +1,53 @@
+//! Explicit platform adapter interface failing closed on unsupported ops.
+
+@copy
+pub enum PlatformKind {
+    Desktop,
+    Embedded,
+}
+
+@copy
+pub struct PlatformCaps {
+    pub kind: PlatformKind,
+    pub has_fs: bool,
+    pub max_buf_bytes: u64,
+}
+
+impl PlatformCaps {
+    @no_alloc
+    pub fn desktop() -> PlatformCaps {
+        PlatformCaps { kind: .Desktop, has_fs: true, max_buf_bytes: 16777216u64 }
+    }
+
+    @no_alloc
+    pub fn embedded() -> PlatformCaps {
+        PlatformCaps { kind: .Embedded, has_fs: false, max_buf_bytes: 16384u64 }
+    }
+}
+
+@no_alloc
+pub fn alloc_scratch_bytes(caps: PlatformCaps, req: u64) -> Result<u64, u32> {
+    if req == 0u64 || req > caps.max_buf_bytes {
+        return Err(10u32)
+    }
+    Ok(req)
+}
+
+@no_alloc
+pub fn require_fs_slot(caps: PlatformCaps, slot: u32) -> Result<u32, u32> {
+    if !caps.has_fs {
+        return Err(11u32)
+    }
+    Ok(slot)
+}
+
+test "platform adapters fail closed without silent fallback" {
+    let desk = PlatformCaps.desktop()
+    let emb = PlatformCaps.embedded()
+    assert alloc_scratch_bytes(desk, 65536u64).unwrap() == 65536u64
+    assert alloc_scratch_bytes(emb, 65536u64).is_err()
+    assert alloc_scratch_bytes(emb, 4096u64).unwrap() == 4096u64
+    assert alloc_scratch_bytes(emb, 0u64).is_err()
+    assert require_fs_slot(desk, 3u32).unwrap() == 3u32
+    assert require_fs_slot(emb, 3u32).is_err()
+}
