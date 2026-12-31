@@ -1,0 +1,351 @@
+//! Strict SafeTensors parser (8-byte LE header length + JSON tensor table +
+//! raw tensor payload validation against truncation, overflow, and overlap).
+
+use super.error.{ImportError, import_err, read_u64_le, bytes_eq_ascii}
+
+@copy
+pub enum SafeDtype {
+    F64,
+    F32,
+    F16,
+    BF16,
+    I32,
+    I8,
+    U8,
+}
+
+impl SafeDtype {
+    @no_alloc
+    pub fn elem_bytes(self) -> u64 {
+        match self {
+            .F64 => 8u64,
+            .F32 => 4u64,
+            .I32 => 4u64,
+            .F16 => 2u64,
+            .BF16 => 2u64,
+            .I8 => 1u64,
+            .U8 => 1u64,
+        }
+    }
+}
+
+pub struct SafeTensorEntry {
+    pub name: Vec<u8>,
+    pub dtype: SafeDtype,
+    pub shape: Vec<u64>,
+    pub data_start: u64,
+    pub data_end: u64,
+}
+
+pub struct SafeTensorsHeader {
+    pub data_base: usize,
+    pub payload_len: usize,
+    pub tensors: Vec<SafeTensorEntry>,
+}
+
+const MAX_HEADER_BYTES: u64 = 16777216u64
+
+@no_alloc
+fn skip_ws(buf: [u8], p_in: usize, end: usize) -> usize {
+    let mut p = p_in
+    while p < end {
+        let b = buf[p]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p += 1usize
+        } else {
+            break
+        }
+    }
+    p
+}
+
+fn parse_json_str(buf: [u8], p_in: usize, end: usize) -> Result<(Vec<u8>, usize), ImportError> {
+    let mut p = p_in
+    if p >= end || buf[p] != 34u8 {
+        return Err(import_err(.InvalidHeader, p, 1u32))
+    }
+    p += 1usize
+    let mut out = Vec.new()
+    while p < end {
+        let b = buf[p]
+        if b == 34u8 {
+            return Ok((out, p + 1usize))
+        }
+        if b == 92u8 {
+            if p + 1usize >= end { return Err(import_err(.Truncated, p, 2u32)) }
+            out.push(buf[p + 1usize])
+            p += 2usize
+        } else {
+            out.push(b)
+            p += 1usize
+        }
+    }
+    Err(import_err(.Truncated, p, 3u32))
+}
+
+@no_alloc
+fn parse_u64_dec(buf: [u8], p_in: usize, end: usize) -> Result<(u64, usize), ImportError> {
+    let mut p = p_in
+    if p >= end || buf[p] < 48u8 || buf[p] > 57u8 {
+        return Err(import_err(.InvalidHeader, p, 4u32))
+    }
+    let mut val = 0u64
+    while p < end && buf[p] >= 48u8 && buf[p] <= 57u8 {
+        let d = (buf[p] - 48u8).to_u64()
+        if val > (0xffffffffffffffffu64 - d) / 10u64 {
+            return Err(import_err(.IntegerOverflow, p, 5u32))
+        }
+        val = val * 10u64 + d
+        p += 1usize
+    }
+    Ok((val, p))
+}
+
+fn parse_dtype(raw: [u8], pos: usize) -> Result<SafeDtype, ImportError> {
+    if bytes_eq_ascii(raw, 0usize, raw.len(), "F32".as_bytes()) { return Ok(.F32) }
+    if bytes_eq_ascii(raw, 0usize, raw.len(), "F64".as_bytes()) { return Ok(.F64) }
+    if bytes_eq_ascii(raw, 0usize, raw.len(), "F16".as_bytes()) { return Ok(.F16) }
+    if bytes_eq_ascii(raw, 0usize, raw.len(), "BF16".as_bytes()) { return Ok(.BF16) }
+    if bytes_eq_ascii(raw, 0usize, raw.len(), "I32".as_bytes()) { return Ok(.I32) }
+    if bytes_eq_ascii(raw, 0usize, raw.len(), "I8".as_bytes()) { return Ok(.I8) }
+    if bytes_eq_ascii(raw, 0usize, raw.len(), "U8".as_bytes()) { return Ok(.U8) }
+    Err(import_err(.InvalidDtype, pos, 6u32))
+}
+
+@no_alloc
+fn skip_json_value(buf: [u8], p_in: usize, end: usize) -> Result<usize, ImportError> {
+    let mut p = p_in
+    p = skip_ws(buf, p, end)
+    if p >= end { return Err(import_err(.Truncated, p, 7u32)) }
+    if buf[p] == 34u8 {
+        p += 1usize
+        while p < end {
+            if buf[p] == 92u8 { p += 2usize }
+            else if buf[p] == 34u8 { return Ok(p + 1usize) }
+            else { p += 1usize }
+        }
+        return Err(import_err(.Truncated, p, 8u32))
+    }
+    if buf[p] == 123u8 || buf[p] == 91u8 {
+        let mut depth = 1usize
+        p += 1usize
+        while p < end && depth > 0usize {
+            let b = buf[p]
+            if b == 34u8 {
+                p += 1usize
+                while p < end {
+                    if buf[p] == 92u8 { p += 2usize }
+                    else if buf[p] == 34u8 { p += 1usize; break }
+                    else { p += 1usize }
+                }
+            } else if b == 123u8 || b == 91u8 { depth += 1usize; p += 1usize }
+            else if b == 125u8 || b == 93u8 { depth -= 1usize; p += 1usize }
+            else { p += 1usize }
+        }
+        if depth != 0usize { return Err(import_err(.Truncated, p, 9u32)) }
+        return Ok(p)
+    }
+    while p < end && buf[p] != 44u8 && buf[p] != 125u8 && buf[p] != 93u8 {
+        p += 1usize
+    }
+    Ok(p)
+}
+
+/// Parses and validates a SafeTensors binary image (refuses truncation, overflow,
+/// invalid dtypes, shape byte-count mismatch, and overlapping tensor byte spans).
+pub fn parse_safetensors(data: [u8]) -> Result<SafeTensorsHeader, ImportError> {
+    if data.len() < 8usize {
+        return Err(import_err(.Truncated, 0usize, 10u32))
+    }
+    let header_len_u64 = read_u64_le(data, 0usize)?
+    if header_len_u64 == 0u64 || header_len_u64 > MAX_HEADER_BYTES {
+        return Err(import_err(.InvalidHeader, 0usize, 11u32))
+    }
+    let header_len = header_len_u64.to_usize()
+    if header_len > data.len() - 8usize {
+        return Err(import_err(.Truncated, 8usize, 12u32))
+    }
+    let hdr_end = 8usize + header_len
+    let payload_len = data.len() - hdr_end
+    let mut p = skip_ws(data, 8usize, hdr_end)
+    if p >= hdr_end || data[p] != 123u8 {
+        return Err(import_err(.InvalidHeader, p, 13u32))
+    }
+    p += 1usize
+
+    let mut tensors: Vec<SafeTensorEntry> = Vec.new()
+    let mut first = true
+    let mut outer_closed = false
+    while p < hdr_end {
+        p = skip_ws(data, p, hdr_end)
+        if p < hdr_end && data[p] == 125u8 {
+            p += 1usize
+            outer_closed = true
+            break
+        }
+        if !first {
+            if p >= hdr_end || data[p] != 44u8 { return Err(import_err(.InvalidHeader, p, 14u32)) }
+            p = skip_ws(data, p + 1usize, hdr_end)
+            if p >= hdr_end || data[p] == 125u8 { return Err(import_err(.InvalidHeader, p, 14u32)) }
+        }
+        first = false
+        let (name, p_after_name) = parse_json_str(data, p, hdr_end)?
+        p = skip_ws(data, p_after_name, hdr_end)
+        if p >= hdr_end || data[p] != 58u8 { return Err(import_err(.InvalidHeader, p, 15u32)) }
+        p = skip_ws(data, p + 1usize, hdr_end)
+
+        if bytes_eq_ascii(name.as_slice(), 0usize, name.len(), "__metadata__".as_bytes()) {
+            if p >= hdr_end || data[p] != 123u8 { return Err(import_err(.InvalidHeader, p, 16u32)) }
+            p += 1usize
+            let mut m_first = true
+            let mut m_closed = false
+            while p < hdr_end {
+                p = skip_ws(data, p, hdr_end)
+                if p < hdr_end && data[p] == 125u8 { p += 1usize; m_closed = true; break }
+                if !m_first {
+                    if p >= hdr_end || data[p] != 44u8 { return Err(import_err(.InvalidHeader, p, 16u32)) }
+                    p = skip_ws(data, p + 1usize, hdr_end)
+                    if p >= hdr_end || data[p] == 125u8 { return Err(import_err(.InvalidHeader, p, 16u32)) }
+                }
+                m_first = false
+                let (_mk, pm1) = parse_json_str(data, p, hdr_end)?
+                p = skip_ws(data, pm1, hdr_end)
+                if p >= hdr_end || data[p] != 58u8 { return Err(import_err(.InvalidHeader, p, 16u32)) }
+                p = skip_ws(data, p + 1usize, hdr_end)
+                let (_mv, pm2) = parse_json_str(data, p, hdr_end)?
+                p = pm2
+            }
+            if !m_closed { return Err(import_err(.Truncated, p, 16u32)) }
+            continue
+        }
+        // Reject duplicate tensor names.
+        let mut dup = 0usize
+        while dup < tensors.len() {
+            if bytes_eq_ascii(tensors[dup].name.as_slice(), 0usize, tensors[dup].name.len(), name.as_slice()) {
+                return Err(import_err(.InvalidHeader, p, 16u32))
+            }
+            dup += 1usize
+        }
+        if p >= hdr_end || data[p] != 123u8 { return Err(import_err(.InvalidHeader, p, 16u32)) }
+        p += 1usize
+        let mut dtype_opt: Option<SafeDtype> = None
+        let mut shape = Vec.new()
+        let mut has_shape = false
+        let mut d_start = 0u64
+        let mut d_end = 0u64
+        let mut has_off = false
+        let mut inner_first = true
+        let mut inner_closed = false
+        while p < hdr_end {
+            p = skip_ws(data, p, hdr_end)
+            if p < hdr_end && data[p] == 125u8 { p += 1usize; inner_closed = true; break }
+            if !inner_first {
+                if p >= hdr_end || data[p] != 44u8 { return Err(import_err(.InvalidHeader, p, 17u32)) }
+                p = skip_ws(data, p + 1usize, hdr_end)
+                if p >= hdr_end || data[p] == 125u8 { return Err(import_err(.InvalidHeader, p, 17u32)) }
+            }
+            inner_first = false
+            let (fk, p_fk) = parse_json_str(data, p, hdr_end)?
+            p = skip_ws(data, p_fk, hdr_end)
+            if p >= hdr_end || data[p] != 58u8 { return Err(import_err(.InvalidHeader, p, 18u32)) }
+            p = skip_ws(data, p + 1usize, hdr_end)
+            if bytes_eq_ascii(fk.as_slice(), 0usize, fk.len(), "dtype".as_bytes()) {
+                let (dv, p_dv) = parse_json_str(data, p, hdr_end)?
+                dtype_opt = Some(parse_dtype(dv.as_slice(), p)?)
+                p = p_dv
+            } else if bytes_eq_ascii(fk.as_slice(), 0usize, fk.len(), "shape".as_bytes()) {
+                if p >= hdr_end || data[p] != 91u8 { return Err(import_err(.InvalidHeader, p, 19u32)) }
+                p += 1usize
+                let mut sf = true
+                let mut shape_closed = false
+                while p < hdr_end {
+                    p = skip_ws(data, p, hdr_end)
+                    if p < hdr_end && data[p] == 93u8 { p += 1usize; shape_closed = true; break }
+                    if !sf {
+                        if p >= hdr_end || data[p] != 44u8 { return Err(import_err(.InvalidHeader, p, 20u32)) }
+                        p = skip_ws(data, p + 1usize, hdr_end)
+                        if p >= hdr_end || data[p] == 93u8 { return Err(import_err(.InvalidHeader, p, 20u32)) }
+                    }
+                    sf = false
+                    let (dim, p_dim) = parse_u64_dec(data, p, hdr_end)?
+                    shape.push(dim)
+                    p = p_dim
+                }
+                if !shape_closed { return Err(import_err(.Truncated, p, 20u32)) }
+                has_shape = true
+            } else if bytes_eq_ascii(fk.as_slice(), 0usize, fk.len(), "data_offsets".as_bytes()) {
+                if p >= hdr_end || data[p] != 91u8 { return Err(import_err(.InvalidHeader, p, 21u32)) }
+                p = skip_ws(data, p + 1usize, hdr_end)
+                let (s0, p1) = parse_u64_dec(data, p, hdr_end)?
+                p = skip_ws(data, p1, hdr_end)
+                if p >= hdr_end || data[p] != 44u8 { return Err(import_err(.InvalidHeader, p, 22u32)) }
+                p = skip_ws(data, p + 1usize, hdr_end)
+                let (s1, p2) = parse_u64_dec(data, p, hdr_end)?
+                p = skip_ws(data, p2, hdr_end)
+                if p >= hdr_end || data[p] != 93u8 { return Err(import_err(.InvalidHeader, p, 23u32)) }
+                p += 1usize
+                d_start = s0
+                d_end = s1
+                has_off = true
+            } else {
+                p = skip_json_value(data, p, hdr_end)?
+            }
+        }
+        if !inner_closed {
+            return Err(import_err(.Truncated, p, 23u32))
+        }
+        let dt = match dtype_opt {
+            Some(x) => x,
+            None => return Err(import_err(.InvalidHeader, p, 24u32)),
+        }
+        if !has_shape || !has_off || d_end < d_start || d_end > payload_len.to_u64() {
+            return Err(import_err(.InvalidOffset, p, 25u32))
+        }
+        let mut numel = 1u64
+        let mut si = 0usize
+        while si < shape.len() {
+            let d = shape[si]
+            if d > 0u64 && numel > 0xffffffffffffffffu64 / d {
+                return Err(import_err(.IntegerOverflow, p, 26u32))
+            }
+            numel = numel * d
+            si += 1usize
+        }
+        let eb = dt.elem_bytes()
+        if numel > 0u64 && eb > 0xffffffffffffffffu64 / numel {
+            return Err(import_err(.IntegerOverflow, p, 27u32))
+        }
+        if numel * eb != (d_end - d_start) {
+            return Err(import_err(.InvalidOffset, p, 28u32))
+        }
+        tensors.push(SafeTensorEntry {
+            name: name, dtype: dt, shape: shape, data_start: d_start, data_end: d_end,
+        })
+    }
+    if !outer_closed {
+        return Err(import_err(.Truncated, p, 28u32))
+    }
+    p = skip_ws(data, p, hdr_end)
+    if p != hdr_end {
+        return Err(import_err(.InvalidHeader, p, 28u32))
+    }
+
+    // Check pairwise non-overlap of byte spans.
+    let mut a = 0usize
+    while a < tensors.len() {
+        let mut b = a + 1usize
+        while b < tensors.len() {
+            let sa = tensors[a].data_start
+            let ea = tensors[a].data_end
+            let sb = tensors[b].data_start
+            let eb = tensors[b].data_end
+            if ea > sa && eb > sb && !(ea <= sb || eb <= sa) {
+                return Err(import_err(.OverlappingSpans, b, 29u32))
+            }
+            b += 1usize
+        }
+        a += 1usize
+    }
+
+    Ok(SafeTensorsHeader { data_base: hdr_end, payload_len: payload_len, tensors: tensors })
+}
