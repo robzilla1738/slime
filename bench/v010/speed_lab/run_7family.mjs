@@ -25,7 +25,7 @@ const workloadsDir = path.join(__dirname, "workloads");
 // Plain array/slice vs handle/table layout explicitly labeled per family.
 const FAMILIES = [
   { id: "f1_sum_plain_array", label: "Numeric sum (plain array/Vec)", layout: "plain_array", sizes: [10000, 20000, 40000, 80000] },
-  { id: "f2_stable_filter_handles", label: "Stable filter (records/Vec compaction)", layout: "handles_and_records", sizes: [4000, 8000, 16000, 32000] },
+  { id: "f2_stable_filter_handles", label: "Stable filter (value-copied record compaction)", layout: "value_records", sizes: [4000, 8000, 16000, 32000] },
   { id: "f3_particles_soa", label: "Particle physics step (SoA plain arrays)", layout: "plain_array", sizes: [8000, 16000, 32000, 64000] },
   { id: "f4_order_policy", label: "Order batch policy (checked int64)", layout: "records", sizes: [4000, 8000, 16000, 32000] },
   { id: "f5_dijkstra_pq", label: "Dijkstra shortest paths (min-heap)", layout: "handles_and_heap", sizes: [1000, 2000, 4000, 8000] },
@@ -90,18 +90,28 @@ function main() {
         warmup,
       });
 
-      const slimeGrowth = fitGrowthCurve(
-        fam.sizes.map((n) => {
-          const { stdout } = execTimed(slimeExe, [String(n)]);
-          return { size: n, timeNs: Math.max(1, parseWorkloadOutput(stdout, `${fam.id}/slime/${n}`).steadyNs) };
-        }),
-      );
-      const rustGrowth = fitGrowthCurve(
-        fam.sizes.map((n) => {
-          const { stdout } = execTimed(rustBin, [String(n)]);
-          return { size: n, timeNs: Math.max(1, parseWorkloadOutput(stdout, `${fam.id}/rust/${n}`).steadyNs) };
-        }),
-      );
+      const slimePts = [];
+      const rustPts = [];
+      for (const n of fam.sizes) {
+        const { stdout: sOut } = execTimed(slimeExe, [String(n)]);
+        const sRes = parseWorkloadOutput(sOut, `${fam.id}/slime/${n}`);
+        const { stdout: rOut } = execTimed(rustBin, [String(n)]);
+        const rRes = parseWorkloadOutput(rOut, `${fam.id}/rust/${n}`);
+        if (sRes.checksum !== rRes.checksum) {
+          throw new Error(
+            `GROWTH_PARITY_MISMATCH ${fam.id} n=${n}: slime=${sRes.checksum} != rust=${rRes.checksum}`,
+          );
+        }
+        if (n === primaryN && sRes.checksum !== paired.checksum) {
+          throw new Error(
+            `GROWTH_PRIMARY_PARITY_MISMATCH ${fam.id} n=${n}: growth=${sRes.checksum} != paired=${paired.checksum}`,
+          );
+        }
+        slimePts.push({ size: n, timeNs: Math.max(1, sRes.steadyNs) });
+        rustPts.push({ size: n, timeNs: Math.max(1, rRes.steadyNs) });
+      }
+      const slimeGrowth = fitGrowthCurve(slimePts);
+      const rustGrowth = fitGrowthCurve(rustPts);
 
       const slimeBytes = fs.statSync(slimeExe).size;
       const rustBytes = fs.statSync(rustBin).size;

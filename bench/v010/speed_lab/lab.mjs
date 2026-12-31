@@ -102,8 +102,17 @@ export function execTimed(cmd, args, { cwd, env = process.env, timeoutMs = 60_00
  * Parses `checksum,setup_ns,steady_ns` emitted by a Q03 speed-lab workload binary.
  */
 export function parseWorkloadOutput(stdout, label) {
-  const lines = stdout.trim().split("\n").map((l) => l.trim()).filter(Boolean);
-  const line = lines.find((l) => l.includes(",")) ?? lines[lines.length - 1] ?? "";
+  const csvLines = stdout
+    .trim()
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && l.includes(","));
+  if (csvLines.length !== 1) {
+    throw new Error(
+      `invalid workload output for ${label}: expected exactly 1 CSV line, got ${csvLines.length}: ${JSON.stringify(stdout.trim())}`,
+    );
+  }
+  const line = csvLines[0];
   const parts = line.split(",");
   if (parts.length !== 3) {
     throw new Error(`invalid workload output for ${label}: ${JSON.stringify(line)}`);
@@ -118,16 +127,48 @@ export function parseWorkloadOutput(stdout, label) {
 }
 
 /**
- * Two-sided normal critical z values for high-confidence regression gating.
- * At z = 3.54 (one-sided p = 0.0002), 100 unchanged trials expect 0.02 false alarms.
+ * Two-sided 99.96% (one-sided alpha = 0.0002) Student-t critical values by df.
+ * At alpha = 0.0002, 100 unchanged trials expect 0.02 false alarms; using Student-t
+ * avoids small-sample normal-approximation false-alarm inflation (e.g. at n = 6).
  */
-export const REGRESSION_Z = 3.54;
+export const REGRESSION_Z = 3.5401;
+const STUDENT_T_9996 = [
+  [3, 17.5979],
+  [4, 10.9155],
+  [5, 8.3634],
+  [6, 7.0739],
+  [7, 6.3108],
+  [8, 5.8113],
+  [9, 5.4608],
+  [10, 5.2022],
+  [12, 4.8474],
+  [15, 4.5284],
+  [20, 4.2415],
+  [25, 4.0832],
+  [30, 3.9831],
+  [40, 3.8636],
+  [60, 3.7502],
+  [120, 3.6425],
+];
+
+export function studentTCrit9996(df) {
+  if (df <= 3) return STUDENT_T_9996[0][1];
+  for (let i = 0; i < STUDENT_T_9996.length; i++) {
+    const [k, v] = STUDENT_T_9996[i];
+    if (df === k) return v;
+    if (df < k) {
+      // Return the more conservative smaller-df knot.
+      return STUDENT_T_9996[i - 1][1];
+    }
+  }
+  return REGRESSION_Z;
+}
 
 /**
  * Computes paired block-ratio summary and verdict (`regression`, `improved`, `unchanged`,
  * or `inconclusive` when host noise exceeds the resolution floor).
  */
-export function evaluatePairedRatios(ratios, { resamples = 2000, z = REGRESSION_Z, minEffect = 0.005, maxHalfWidth = 0.02 } = {}) {
+export function evaluatePairedRatios(ratios, { resamples = 2000, z = null, minEffect = 0.005, maxHalfWidth = 0.02 } = {}) {
   if (!Array.isArray(ratios) || ratios.length < 4) {
     throw new Error(`evaluatePairedRatios requires >= 4 paired ratios, got ${ratios?.length ?? 0}`);
   }
@@ -136,12 +177,13 @@ export function evaluatePairedRatios(ratios, { resamples = 2000, z = REGRESSION_
       throw new Error(`invalid paired ratio: ${r}`);
     }
   }
+  const crit = z ?? studentTCrit9996(ratios.length - 1);
   const logs = ratios.map((r) => Math.log(r));
   const meanLog = logs.reduce((a, b) => a + b, 0) / logs.length;
   const varLog = logs.reduce((a, b) => a + (b - meanLog) ** 2, 0) / Math.max(1, logs.length - 1);
   const seLog = Math.sqrt(varLog / logs.length);
-  const ciLow = Math.exp(meanLog - z * seLog);
-  const ciHigh = Math.exp(meanLog + z * seLog);
+  const ciLow = Math.exp(meanLog - crit * seLog);
+  const ciHigh = Math.exp(meanLog + crit * seLog);
   const halfWidth = (ciHigh - ciLow) / 2;
   const boot = bootstrapPairedRatioCI(ratios, { resamples, margin: 0.02 });
   const median = quantileType7(ratios, 0.5);
@@ -159,8 +201,9 @@ export function evaluatePairedRatios(ratios, { resamples = 2000, z = REGRESSION_
     median_ratio: Number(median.toFixed(6)),
     ci_9996_low: Number(ciLow.toFixed(6)),
     ci_9996_high: Number(ciHigh.toFixed(6)),
-    boot_95_low: boot.ci_low,
-    boot_95_high: boot.ci_high,
+    boot_95_low: boot.ci95_low,
+    boot_95_high: boot.ci95_high,
+    crit_t: Number(crit.toFixed(4)),
     half_width: Number(halfWidth.toFixed(6)),
     verdict,
   };

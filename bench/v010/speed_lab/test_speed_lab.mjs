@@ -20,19 +20,39 @@ test("parseWorkloadOutput accepts valid lines and rejects malformed lines", () =
     setupNs: 0,
     steadyNs: 1,
   });
+  assert.deepEqual(parseWorkloadOutput("99,10,20\n0\n", "slime_exit_line"), {
+    checksum: "99",
+    setupNs: 10,
+    steadyNs: 20,
+  });
+  assert.throws(() => parseWorkloadOutput("1,2,3\n999,10,20\n", "multi_csv"));
   assert.throws(() => parseWorkloadOutput("123,456", "short"));
   assert.throws(() => parseWorkloadOutput("abc,1,2", "bad_chk"));
   assert.throws(() => parseWorkloadOutput("1,-5,2", "neg_time"));
 });
 
-test("evaluatePairedRatios catches 2% slowdown, stays quiet on null, marks high noise inconclusive", () => {
+test("evaluatePairedRatios catches 2% slowdown, populates bootstrap CI, stays quiet at n=6", () => {
   const rng1 = makeRng(42);
   const slow = Array.from({ length: 30 }, () => Math.exp(Math.log(1.02) + 0.003 * randNormal(rng1)));
-  assert.equal(evaluatePairedRatios(slow, { resamples: 200 }).verdict, "regression");
+  const slowRes = evaluatePairedRatios(slow, { resamples: 200 });
+  assert.equal(slowRes.verdict, "regression");
+  assert.ok(Number.isFinite(slowRes.boot_95_low) && Number.isFinite(slowRes.boot_95_high));
+  assert.ok(slowRes.boot_95_low > 1.0 && slowRes.boot_95_high >= slowRes.boot_95_low);
 
   const rng2 = makeRng(43);
   const same = Array.from({ length: 30 }, () => Math.exp(0.003 * randNormal(rng2)));
   assert.equal(evaluatePairedRatios(same, { resamples: 200 }).verdict, "unchanged");
+
+  // Small-sample Student-t avoids normal-approximation false alarms at n = 6.
+  let smallFalseAlarms = 0;
+  for (let t = 0; t < 200; t++) {
+    const rng = makeRng(9000 + t * 53);
+    const null6 = Array.from({ length: 6 }, () => Math.exp(0.01 * randNormal(rng)));
+    if (evaluatePairedRatios(null6, { resamples: 100 }).verdict === "regression") {
+      smallFalseAlarms++;
+    }
+  }
+  assert.equal(smallFalseAlarms, 0, `expected 0 false alarms at n=6, got ${smallFalseAlarms}`);
 
   const noisy = [0.85, 1.18, 0.88, 1.15, 0.84, 1.2];
   assert.equal(evaluatePairedRatios(noisy, { resamples: 200 }).verdict, "inconclusive");

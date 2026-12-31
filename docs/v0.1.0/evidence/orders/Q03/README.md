@@ -101,3 +101,17 @@ All 7 workloads produced **identical exact checksums** across Slime and Rust on 
   - `bench/v03/test_field_parity.mjs` and `test_w4_parse.mjs` require `target/debug/slime` (not built for this release-only run).
   - `f7_biquad_dsp` (`2.698x` slower than Rust) and `f2_stable_filter_handles` (`1.102x`) remain open performance defects for follow-up optimizer work.
   - Zero changes to compiler, runtime, `Cargo.toml`, `Cargo.lock`, or existing `bench/v03/` / `bench/v008/` files.
+
+## Round 2 review fixes (`#337` by `helium-spruce`)
+
+1. **`bench/v010/speed_lab/lab.mjs`:** read `boot.ci95_low` / `boot.ci95_high` from `bootstrapPairedRatioCI` (fixing dropped `boot_95_low` / `boot_95_high` JSON fields).
+2. **`bench/v010/speed_lab/lab.mjs`:** `parseWorkloadOutput` now requires **exactly 1** comma-bearing CSV result line (rejects ambiguous multi-line CSV while still accepting Slime's trailing integer exit-status line).
+3. **`bench/v010/speed_lab/lab.mjs`:** replaced fixed normal `z = 3.54` at small sample sizes with Student-$t$ critical values (`studentTCrit9996(df)`, exact lookup table for one-sided $\alpha = 0.0002$ / two-sided 99.96%, conservative lower-`df` knot between entries, `REGRESSION_Z = 3.5401` for `df > 120`; `crit_t = 8.3634` at `n = 6`).
+4. **`bench/v010/speed_lab/run_7family.mjs`:** verified bit-exact Slime vs Rust checksum parity at every growth-curve size `n` (and equality with `paired.checksum` at `primaryN`). Also clarified `f2_stable_filter_handles`'s `layout_class` from `handles_and_records` to `value_records` (matches its value-copied `@copy struct Rec` in `Vec<Rec>` implementation).
+5. **`bench/v010/speed_lab/test_speed_lab.mjs`:** added regression checks for multi-line CSV rejection, populated `boot_95_low`/`boot_95_high`, and `0/200` small-sample false alarms at `n = 6`.
+
+Round 2 verification results:
+- `node --test bench/v010/speed_lab/test_speed_lab.mjs`: **4/4 pass** (`85.7 ms`).
+- `node bench/v010/speed_lab/verify_lab.mjs` (`loadavg [23.78, 32.3, 43.04]`): `calibration_sigma_0_4pct_30pairs` `20/20` caught / `0/100` null false alarms; `compiled_growth_attack` `20/20` quadratic caught (`slope = 1.9809, r2 = 1.0`) / `0/20` linear false alarms; live host probes (`crit_t = 5.2022`, `n = 12`): `same` `0.992978` (`boot95 [0.9778, 0.9987]`, `inconclusive`), `slow` `1.01884` (`boot95 [1.0069, 1.0275]`, `inconclusive`).
+- `run_7family.mjs --blocks 6 --warmup 1` (release `slime` `sha256: 41c08d9e6fca74aa3471432dc1a9f1aebda9223165b201998f4a68d127d23170`, `7fam sha256: 8a5b3364188e2e0daf77d7f19570df22b5853f86b771f088e105b6233738098b`, `crit_t = 8.3634`, all 7 growth-curve checksums matched at every size): `f1` `0.964x` (`inconclusive`), `f2` `1.047x` (`inconclusive`), `f3` `0.286x` (`improved`), `f4` `1.152x` (`inconclusive`), `f5` `1.067x` (`inconclusive`), `f6` `1.046x` (`inconclusive`), `f7` `2.703x` (`regression`); `losing_families_steady`: `f2`, `f4`, `f5`, `f6`, `f7` (honestly reported under busy swarm load).
+- `dispatch.py` + `--verify` + `controls.py`: PASS (`109` queries matched, `9` metadata + `2` link tampers rejected).
