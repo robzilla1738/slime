@@ -417,6 +417,53 @@ impl<'a> MirLowerCtx<'a> {
         }
     }
 
+    pub(super) fn emit_secret_temp_dead(bc: &mut BodyCtx, temps: Vec<LocalId>, span: MirSpan) {
+        for local in temps {
+            bc.emit(Statement::StorageDead { local, span });
+        }
+    }
+
+    /// Marks one unnamed temporary argument holding or containing `Secret<T>`
+    /// so callers can volatile-zero it immediately after the call returns.
+    pub(super) fn note_secret_arg_temp(
+        &self,
+        bc: &mut BodyCtx,
+        op: &Operand,
+        expr_id: slime_hir::HirId,
+        out: &mut Vec<LocalId>,
+    ) {
+        if !self.module.contains_secrets {
+            return;
+        }
+        if let Operand::Move(p) | Operand::Copy(p) = op {
+            if p.projections.is_empty()
+                && bc.func.locals[p.local.index()].is_temporary
+                && !out.contains(&p.local)
+            {
+                if let Some(ty) = self.check.expr_types.get(&expr_id) {
+                    if self.mark_secret_local(bc, p.local, ty) {
+                        out.push(p.local);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Marks unnamed temporary call arguments holding or containing `Secret<T>`
+    /// so callers can volatile-zero them immediately after the call returns.
+    pub(super) fn collect_secret_arg_temps(
+        &self,
+        bc: &mut BodyCtx,
+        ops: &[Operand],
+        args: &[HirCallArg],
+    ) -> Vec<LocalId> {
+        let mut out = Vec::new();
+        for (op, arg) in ops.iter().zip(args) {
+            self.note_secret_arg_temp(bc, op, arg.value.id, &mut out);
+        }
+        out
+    }
+
     /// Emits `StorageDead` for exiting `secret_locals` after saving `ret_val`
     /// into a non-secret temporary whenever it reads one of the zeroed locals.
     pub(super) fn emit_secret_exit_zeroes(
@@ -569,29 +616,41 @@ fn collect_secret_pat_inner(
             }
         }
         HirPatternKind::EnumShorthand { name, payload } => {
-            if let Ty::Named(did, args) = ty {
-                if let Some(v) = hir
-                    .enums
-                    .get(did)
-                    .and_then(|e| e.variants.iter().find(|v| &v.name == name))
-                {
-                    match (&v.kind, payload) {
-                        (HirVariantKind::Tuple(ts), HirEnumPatPayload::Tuple(ps)) => {
-                            for (ft, fp) in ts.iter().zip(ps) {
-                                let resolved = slime_check::ty::subst_ty(
-                                    &slime_check::resolve_hir_type(hir, ft),
-                                    args,
-                                );
-                                collect_secret_pat_inner(hir, &resolved, fp, out);
+            match (ty, name.as_str(), payload) {
+                (Ty::Option(inner), "Some", HirEnumPatPayload::Tuple(ps)) if !ps.is_empty() => {
+                    collect_secret_pat_inner(hir, inner, &ps[0], out);
+                }
+                (Ty::Result(ok, _), "Ok", HirEnumPatPayload::Tuple(ps)) if !ps.is_empty() => {
+                    collect_secret_pat_inner(hir, ok, &ps[0], out);
+                }
+                (Ty::Result(_, err), "Err", HirEnumPatPayload::Tuple(ps)) if !ps.is_empty() => {
+                    collect_secret_pat_inner(hir, err, &ps[0], out);
+                }
+                (Ty::Named(did, args), _, _) => {
+                    if let Some(v) = hir
+                        .enums
+                        .get(did)
+                        .and_then(|e| e.variants.iter().find(|v| &v.name == name))
+                    {
+                        match (&v.kind, payload) {
+                            (HirVariantKind::Tuple(ts), HirEnumPatPayload::Tuple(ps)) => {
+                                for (ft, fp) in ts.iter().zip(ps) {
+                                    let resolved = slime_check::ty::subst_ty(
+                                        &slime_check::resolve_hir_type(hir, ft),
+                                        args,
+                                    );
+                                    collect_secret_pat_inner(hir, &resolved, fp, out);
+                                }
                             }
+                            (
+                                HirVariantKind::Struct(sfields),
+                                HirEnumPatPayload::Struct { fields, .. },
+                            ) => collect_secret_struct_fields(hir, args, sfields, fields, out),
+                            _ => {}
                         }
-                        (
-                            HirVariantKind::Struct(sfields),
-                            HirEnumPatPayload::Struct { fields, .. },
-                        ) => collect_secret_struct_fields(hir, args, sfields, fields, out),
-                        _ => {}
                     }
                 }
+                _ => {}
             }
         }
         _ => {}

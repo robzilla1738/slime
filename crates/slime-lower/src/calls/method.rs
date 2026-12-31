@@ -443,9 +443,11 @@ impl<'a> MirLowerCtx<'a> {
                                     };
                                     cargs.push(self_op);
                                 }
+                                let arg_ops_start = cargs.len();
                                 for a in args {
                                     cargs.push(self.lower_expr(bc, &a.value));
                                 }
+                                let secret_temps = self.collect_secret_arg_temps(bc, &cargs[arg_ops_start..], args);
                                 let dst = (ret_ty != Type::Unit)
                                     .then(|| bc.new_temp(ret_ty.clone(), span));
                                 let next = bc.func.add_block();
@@ -458,6 +460,7 @@ impl<'a> MirLowerCtx<'a> {
                                 });
                                 bc.cur_block = next;
                                 bc.terminated = false;
+                                Self::emit_secret_temp_dead(bc, secret_temps, span);
                                 if mode == crate::UserCapIoMode::Record {
                                     let rec_arg = match dst {
                                         None => Operand::Const(ConstValue::Unit),

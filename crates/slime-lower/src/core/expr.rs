@@ -642,6 +642,7 @@ impl<'a> MirLowerCtx<'a> {
                             }
                         }
                     };
+                    let mut replaced_by_swap = false;
                     if *op == AssignOp::Assign {
                         let is_self_assign = place.is_plain_local()
                             && matches!(
@@ -669,12 +670,75 @@ impl<'a> MirLowerCtx<'a> {
                             }
                             bc.moved_owned.remove(&place.local);
                         }
+                        let is_secret_assign = self.module.contains_secrets
+                            && !matches!(pty, Type::Ref { .. })
+                            && self.check.expr_types.get(&target.id).is_some_and(|ty| {
+                                let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+                                slime_check::ty_contains_secret(self.hir, &concrete)
+                            });
+                        if is_secret_assign {
+                            if place.is_plain_local() {
+                                if let Some(target_ty) = self.check.expr_types.get(&target.id) {
+                                    self.mark_secret_local(bc, place.local, target_ty);
+                                }
+                                let reads_self = matches!(
+                                    &final_op,
+                                    Operand::Copy(p) | Operand::Move(p) if p.local == place.local
+                                );
+                                if reads_self {
+                                    let rhs_tmp = bc.func.add_local(
+                                        "__secret_rhs".to_owned(),
+                                        pty.clone(),
+                                        true,
+                                        span,
+                                    );
+                                    bc.func.secret_locals.insert(rhs_tmp);
+                                    bc.emit(Statement::Assign {
+                                        place: Place::local(rhs_tmp),
+                                        rvalue: Rvalue::Use(final_op.clone()),
+                                        span,
+                                    });
+                                    bc.emit(Statement::StorageDead { local: place.local, span });
+                                    bc.emit(Statement::Assign {
+                                        place: place.clone(),
+                                        rvalue: Rvalue::Use(Operand::Move(Place::local(rhs_tmp))),
+                                        span,
+                                    });
+                                    bc.emit(Statement::StorageDead { local: rhs_tmp, span });
+                                    replaced_by_swap = true;
+                                } else {
+                                    bc.emit(Statement::StorageDead { local: place.local, span });
+                                }
+                            } else {
+                                let swap_tmp = bc.func.add_local(
+                                    "__secret_swap".to_owned(),
+                                    pty,
+                                    true,
+                                    span,
+                                );
+                                bc.func.secret_locals.insert(swap_tmp);
+                                bc.emit(Statement::Assign {
+                                    place: Place::local(swap_tmp),
+                                    rvalue: Rvalue::Use(final_op.clone()),
+                                    span,
+                                });
+                                bc.emit(Statement::Swap {
+                                    a: place.clone(),
+                                    b: Place::local(swap_tmp),
+                                    span,
+                                });
+                                bc.emit(Statement::StorageDead { local: swap_tmp, span });
+                                replaced_by_swap = true;
+                            }
+                        }
                     }
-                    bc.emit(Statement::Assign {
-                        place,
-                        rvalue: Rvalue::Use(final_op),
-                        span,
-                    });
+                    if !replaced_by_swap {
+                        bc.emit(Statement::Assign {
+                            place,
+                            rvalue: Rvalue::Use(final_op),
+                            span,
+                        });
+                    }
                 }
             }
             HirStmtKind::Expr { expr, .. } => {

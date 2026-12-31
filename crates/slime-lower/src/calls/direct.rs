@@ -423,6 +423,7 @@ impl<'a> MirLowerCtx<'a> {
         };
         let sig = self.module.func_sigs[sig_id.index()].clone();
         let mut values = self.lower_function_arguments(bc, &sig.params, args, span);
+        let secret_temps = self.collect_secret_arg_temps(bc, &values, args);
         values.extend(clock.map(Operand::copy_local));
         let dst = (sig.ret != Type::Unit).then(|| bc.new_temp(sig.ret, span));
         self.record_call_cleanup(bc, span);
@@ -435,6 +436,7 @@ impl<'a> MirLowerCtx<'a> {
             span,
         });
         bc.cur_block = next;
+        Self::emit_secret_temp_dead(bc, secret_temps, span);
         dst.map(|id| self.read_place_op(&bc.func, Place::local(id)))
             .unwrap_or(Operand::Const(ConstValue::Unit))
     }
@@ -500,9 +502,12 @@ impl<'a> MirLowerCtx<'a> {
         let params: Vec<_> = self.module.functions[fid.index()].param_locals()
             .iter().take(args.len()).map(|p| p.ty.clone()).collect();
         let mut values = self.lower_function_arguments(bc, &params, args, span);
+        let secret_temps = self.collect_secret_arg_temps(bc, &values, args);
         // Keep callback capture slots distinct from explicit argument slots.
         values.extend(self.reborrow_callback_extras(bc, captures, span));
-        self.emit_direct_call(bc, fid, values, span)
+        let out = self.emit_direct_call(bc, fid, values, span);
+        Self::emit_secret_temp_dead(bc, secret_temps, span);
+        out
     }
 
     pub(crate) fn is_pure_place_read(expr: &HirExpr) -> bool {
@@ -923,6 +928,7 @@ impl<'a> MirLowerCtx<'a> {
         );
         let mut evaluated: Vec<Option<(Type, Vec<Operand>)>> = vec![None; hfn.params.len()];
         let mut pending_borrows = Vec::new();
+        let mut secret_temps = Vec::new();
         // Evaluate explicit arguments in source order. Parameter order only
         // determines where the already evaluated values are passed.
         for (a, i) in args.iter().zip(slots) {
@@ -1043,6 +1049,7 @@ impl<'a> MirLowerCtx<'a> {
                 Some(&mut pending_borrows),
                 span,
             );
+            self.note_secret_arg_temp(bc, &arg_op, a.value.id, &mut secret_temps);
             needs_slice_spec |= slice_spec;
             evaluated[i] = Some((arg_ty, vec![arg_op]));
         }
@@ -1092,6 +1099,7 @@ impl<'a> MirLowerCtx<'a> {
                 );
                 self.active_defaults.pop();
                 self.type_args = outer_type_args;
+                self.note_secret_arg_temp(bc, &def_op, def_expr.id, &mut secret_temps);
                 needs_slice_spec |= slice_spec;
                 (Some(def_ty), vec![def_op])
             } else {
@@ -1181,7 +1189,9 @@ impl<'a> MirLowerCtx<'a> {
         if self.external_func_map.is_some() && fixed_clock::has_callback_params(&self.module.functions[target_fid.index()]) {
             self.dynamic_clock = true;
         }
-        self.emit_direct_call(bc, target_fid, call_args, span)
+        let out = self.emit_direct_call(bc, target_fid, call_args, span);
+        Self::emit_secret_temp_dead(bc, secret_temps, span);
+        out
     }
 
     pub(crate) fn freeze_call_operand(&self, bc: &mut BodyCtx, value: Operand, span: MirSpan) -> Operand {
