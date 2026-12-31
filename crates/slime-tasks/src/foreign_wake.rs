@@ -2,12 +2,14 @@
 //!
 //! Matches the `rust_bind` generated shim contract (`slime_<crate>_set_wake_hook`):
 //! `extern "C" fn(hook_ctx: *mut core::ffi::c_void, task_id: u64)`.
-//! Backed by an integer-token registry so `#![forbid(unsafe_code)]` holds and late
-//! calls from foreign worker threads after [`ForeignWakeHook`] drops are safe no-ops.
+//! Backed by an integer-token registry so `#![forbid(unsafe_code)]` holds, late
+//! calls from foreign worker threads after [`ForeignWakeHook`] drops are safe no-ops,
+//! panics inside `WakeFn` cannot unwind across the C boundary, and wraparound on
+//! 32-bit targets never overwrites a live entry.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{LazyLock, Mutex};
 
 use crate::frame::TaskId;
@@ -16,15 +18,23 @@ use crate::sync::WakeFn;
 /// C-ABI wake callback signature expected by `rust_bind`'s `SlimeWakeFn`.
 pub type ForeignWakeFn = extern "C" fn(*mut c_void, u64);
 
-static NEXT_HOOK_TOKEN: AtomicUsize = AtomicUsize::new(1);
-static HOOK_REGISTRY: LazyLock<Mutex<BTreeMap<usize, WakeFn>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+struct Registry {
+    next_token: usize,
+    hooks: BTreeMap<usize, WakeFn>,
+}
+
+static HOOK_REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
+    Mutex::new(Registry {
+        next_token: 1,
+        hooks: BTreeMap::new(),
+    })
+});
 
 /// Trampoline passed to `slime_<crate>_set_wake_hook` alongside [`ForeignWakeHook::context`].
 ///
 /// Looks up and clones the [`WakeFn`] under a brief lock, drops the lock before
-/// waking `TaskId(task_id)` (avoiding lock-ordering deadlocks), and ignores
-/// null, unknown, or dropped tokens.
+/// waking `TaskId(task_id)` (avoiding lock-ordering deadlocks), contains panics
+/// before returning to C, and ignores null, unknown, or dropped tokens.
 pub extern "C" fn foreign_wake_trampoline(hook_ctx: *mut c_void, task_id: u64) {
     let token = hook_ctx as usize;
     if token == 0 {
@@ -33,10 +43,11 @@ pub extern "C" fn foreign_wake_trampoline(hook_ctx: *mut c_void, task_id: u64) {
     let wake = HOOK_REGISTRY
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .hooks
         .get(&token)
         .cloned();
     if let Some(wake) = wake {
-        wake(TaskId(task_id));
+        let _ = catch_unwind(AssertUnwindSafe(|| wake(TaskId(task_id))));
     }
 }
 
@@ -51,14 +62,16 @@ pub struct ForeignWakeHook {
 impl ForeignWakeHook {
     /// Register `wake` in the safe token table and return its RAII bridge handle.
     pub fn new(wake: WakeFn) -> Self {
-        let mut token = NEXT_HOOK_TOKEN.fetch_add(1, Ordering::Relaxed);
-        if token == 0 {
-            token = NEXT_HOOK_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let mut reg = HOOK_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut token = reg.next_token;
+        while token == 0 || reg.hooks.contains_key(&token) {
+            token = token.wrapping_add(1);
         }
-        HOOK_REGISTRY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(token, wake);
+        reg.next_token = token.wrapping_add(1);
+        if reg.next_token == 0 {
+            reg.next_token = 1;
+        }
+        reg.hooks.insert(token, wake);
         Self { token }
     }
 
@@ -88,6 +101,7 @@ impl Drop for ForeignWakeHook {
         HOOK_REGISTRY
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .hooks
             .remove(&self.token);
     }
 }

@@ -140,4 +140,15 @@ fn dropped_null_and_unknown_tokens_are_safe_noops_and_no_lost_wake() {
     }));
     hook3.wake(7);
     assert!(reentrant_done.load(Ordering::Acquire));
+
+    // Panicking WakeFn must be contained instead of unwinding across extern "C".
+    let panic_hook = slime_tasks::ForeignWakeHook::new(Arc::new(|_| panic!("wake boom")));
+    panic_hook.wake(42);
+    drop(panic_hook);
+
+    // Dropping TaskPool before ForeignWakeHook must keep wake a safe no-op.
+    let short_pool = TaskPool::new(ScheduleMode::Deterministic, None);
+    let dangling_hook = short_pool.foreign_wake_hook();
+    drop(short_pool);
+    dangling_hook.wake(1);
 }

@@ -83,14 +83,9 @@ fn parse_bind(args: &[String]) -> Result<BindArgs, String> {
             "--no-default-features" => default_features = false,
             "--features" => {
                 let raw = next_arg(args, &mut i, "--features")?;
+                // Preserve whitespace and duplicates so validate_cargo_features rejects them uniformly.
                 for part in raw.split(',') {
-                    let feat = part.trim();
-                    if feat.is_empty() {
-                        return Err("empty feature name in `--features`".to_owned());
-                    }
-                    if !features.iter().any(|existing| existing == feat) {
-                        features.push(feat.to_owned());
-                    }
+                    features.push(part.to_owned());
                 }
             }
             "--json" => json = true,
@@ -124,6 +119,9 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
     let a = parse_bind(args).map_err(CliError::usage)?;
     if a.rust {
         return run_rust(&a).map_err(CliError::runtime);
+    }
+    if !a.features.is_empty() {
+        return Err(CliError::usage("`--features` requires `--rust`".to_owned()));
     }
     if a.umbrella {
         return run_umbrella(&a).map_err(CliError::runtime);

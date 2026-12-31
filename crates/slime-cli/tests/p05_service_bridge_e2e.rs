@@ -535,14 +535,32 @@ fn main() {
             "inspect DWARF debug info in prepared rust artifact",
         );
         assert!(
-            dwarf_out.contains("DW_TAG_subprogram") && dwarf_out.contains("count_events"),
-            "missing DWARF subprogram for count_events in {}:\n{}",
+            dwarf_has_subprogram_named(&dwarf_out, "count_events"),
+            "missing DW_TAG_subprogram DIE with DW_AT_name/DW_AT_linkage_name for count_events in {}:\n{}",
             debug_target.display(),
             &dwarf_out[..dwarf_out.len().min(2000)]
         );
     } else {
-        let _ = (Path::new(""), Duration::ZERO);
+        eprintln!("SKIP: no DWARF dumper installed to inspect {}", debug_target.display());
     }
+}
+
+fn dwarf_has_subprogram_named(dump: &str, needle: &str) -> bool {
+    let mut in_subprogram = false;
+    for line in dump.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("DW_TAG_") {
+            in_subprogram = trimmed.contains("DW_TAG_subprogram");
+            continue;
+        }
+        if in_subprogram
+            && (trimmed.contains("DW_AT_name") || trimmed.contains("DW_AT_linkage_name"))
+            && trimmed.contains(needle)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[test]
@@ -950,12 +968,35 @@ fn slime_bind_rust_cli_generates_checkable_package_and_honest_report() {
         "{}",
         String::from_utf8_lossy(&bad_inj.stderr)
     );
-    let bad_empty = Command::new(slime_bin())
-        .args(["bind", "--rust"])
-        .arg(&feat_crate)
-        .args(["--features", "extra,", "--out"])
-        .arg(tmp.0.join("feat_bad_empty"))
+    for (label, args) in [
+        ("empty_trailing_comma", vec!["--features", "extra,"]),
+        ("dup_csv", vec!["--features", "extra,extra"]),
+        ("dup_flags", vec!["--features", "extra", "--features", "extra"]),
+        ("leading_ws", vec!["--features", " extra"]),
+        ("trailing_ws", vec!["--features", "extra "]),
+        ("trailing_nl", vec!["--features", "extra\n"]),
+        ("trailing_tab", vec!["--features", "extra\t"]),
+        ("dep_prefix", vec!["--features", "dep:extra"]),
+        ("trailing_dot", vec!["--features", "extra."]),
+        ("extra_slash", vec!["--features", "a/b/c"]),
+    ] {
+        let out = Command::new(slime_bin())
+            .args(["bind", "--rust"])
+            .arg(&feat_crate)
+            .args(&args)
+            .args(["--out"])
+            .arg(tmp.0.join(format!("feat_bad_{label}")))
+            .output()
+            .expect("run invalid feature case");
+        assert!(
+            !out.status.success(),
+            "expected invalid feature rejection for {label} ({args:?})"
+        );
+    }
+    let no_rust = Command::new(slime_bin())
+        .args(["bind", "dummy.h", "--features", "extra", "--out"])
+        .arg(tmp.0.join("feat_no_rust"))
         .output()
-        .expect("run empty feature");
-    assert!(!bad_empty.status.success(), "expected empty feature rejection");
+        .expect("run --features without --rust");
+    assert!(!no_rust.status.success(), "expected --features without --rust rejection");
 }

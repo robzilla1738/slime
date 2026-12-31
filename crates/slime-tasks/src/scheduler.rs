@@ -720,8 +720,14 @@ impl TaskCtx {
     }
 
     /// Return a safe C-ABI wake hook mapping `rust_bind` async wakes onto this pool.
+    /// Captures a `Weak` reference so a forgotten or long-lived hook never pins the pool.
     pub fn foreign_wake_hook(&self) -> ForeignWakeHook {
-        ForeignWakeHook::new(self.waker())
+        let weak = Arc::downgrade(&self.shared);
+        ForeignWakeHook::new(Arc::new(move |id| {
+            if let Some(shared) = weak.upgrade() {
+                shared.enqueue_wake(id);
+            }
+        }))
     }
 
     /// Return the pool's wait-for graph for deadlock detection.
@@ -872,8 +878,14 @@ impl TaskPool {
     }
 
     /// Return a safe C-ABI wake hook mapping `rust_bind` async wakes onto this pool.
+    /// Captures a `Weak` reference so a forgotten or long-lived hook never pins the pool.
     pub fn foreign_wake_hook(&self) -> ForeignWakeHook {
-        ForeignWakeHook::new(self.wake_callback())
+        let weak = Arc::downgrade(&self.shared);
+        ForeignWakeHook::new(Arc::new(move |id| {
+            if let Some(shared) = weak.upgrade() {
+                shared.enqueue_wake(id);
+            }
+        }))
     }
 
     /// Schedule a task wake at an absolute monotonic deadline. Keep the guard
