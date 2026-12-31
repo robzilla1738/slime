@@ -1,0 +1,10 @@
+{
+  "swift": {
+    "url": "https://download.swift.org/swift-6.4.4-release/windows10/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE-windows10.exe",
+    "sha256": "ead2fd8269437d2fbb993f076f05d04824a93b685f0d290d0cedf4c35a51a525"
+  },
+  "zlib": {
+    "url": "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
+    "sha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
+  }
+}
