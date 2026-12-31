@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "performance",
+  "id": "t09_prf_10",
+  "issue_sha256": "3301a27caee27ce8f7341df0901ce335ae39ee33fa8238f3bb11e72d27d34d60",
+  "oracle_sha256": "197970321291a1b7bde356ec727d37dfc0d42aba7d39437c9ab705a8dbaf7959",
+  "prompt": "Sum elements of xs stopping early once total >= 10000 (capping at 10000, never overflowing u64), returning the bounded sum.",
+  "required_pub_fns": [
+    "bounded_sum_10"
+  ],
+  "title": "Overflow-safe bounded accumulator #10 (limit=10000)"
+}

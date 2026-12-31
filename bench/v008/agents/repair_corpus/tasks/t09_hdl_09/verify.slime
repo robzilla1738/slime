@@ -1,0 +1,4 @@
+test "t09_hdl_09" {
+    assert use_lease_9(take Lease_9 { code: 14u32 }, 94u32) == Ok(14u32)
+    assert use_lease_9(take Lease_9 { code: 14u32 }, 95u32) == Err(1u32)
+}

@@ -1,0 +1,39 @@
+{
+  "approved": false,
+  "approved_date_utc": null,
+  "budgets": {
+    "timeout_ms_per_attempt": null,
+    "token_budget_per_attempt": null
+  },
+  "digests": {
+    "first_use_manifest_sha256": "1a584666391fd4fa64a47f34cf03bc80142651f1ed25549a746d167025b4c8f0",
+    "h05_exam_frozen_sha256": "f566b34dc9eefb86643d1cb731d559e5caa4feb45e734cde92b413dd89b4204b",
+    "repair_loop_sha256": "8eec442fb42a08a9278c862f6c46ab6b4e47a0f6151839b84957c697d3127daa",
+    "t09_repair_manifest_sha256": "4d56f3ab805cd497a2b7ecc15aac5b5c16f3590970e0267a4050aa48662109f2",
+    "trial_py_sha256": "0492bfaa5507a6d324844296d7de72f2fe64dcbdae6612761a89d20a9db1cd1c"
+  },
+  "external_open": [
+    "people: developers for the new user half of the study",
+    "money: paid agent trials with two providers. The cost is approved before the first run"
+  ],
+  "owner_approval_note": null,
+  "providers": {
+    "max_usd_a": null,
+    "max_usd_b": null,
+    "provider_a": null,
+    "provider_a_model_version": null,
+    "provider_b": null,
+    "provider_b_model_version": null
+  },
+  "raised_bar_target": {
+    "corpora": [
+      "H05_200_exam",
+      "v007_30_repair",
+      "t09_70_repair"
+    ],
+    "min_solve_rate": 0.95,
+    "require_fewer_tokens_than_rust": true,
+    "require_zero_false_accepts": true
+  },
+  "version": 1
+}

@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "effects",
+  "id": "t09_eff_04",
+  "issue_sha256": "de7e9cc521d51614fd3c0597d483efe3083ff174a9f400cd476d062798116e32",
+  "oracle_sha256": "80e70ae45256a019b4a00e16553a27a09aefaa71bc4b229f23cc676b9511d295",
+  "prompt": "Supply Clock.Fixed(2.00f32) around outer reads and inner Clock.Fixed(1.00f32), returning outer + inner + restored_outer without leaking Clock on the public function.",
+  "required_pub_fns": [
+    "step_sum_4"
+  ],
+  "title": "Scoped Clock.Fixed restore #4"
+}

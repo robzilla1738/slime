@@ -1,0 +1,9 @@
+fn read_delta() -> f32 { Clock.delta_secs() }
+pub fn step_sum_7() -> f32 {
+    with { Clock.Fixed(dt: 3.50f32) } {
+        let a = read_delta()
+        let b = with { Clock.Fixed(dt: 1.75f32) } { read_delta() }
+        let c = read_delta()
+        a + b + c
+    }
+}

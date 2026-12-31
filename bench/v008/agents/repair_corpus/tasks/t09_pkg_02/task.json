@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "packages",
+  "id": "t09_pkg_02",
+  "issue_sha256": "0dc2676aaafff4532f02ef159f47b08a32e2982f83c259e872f2ffc329378d4e",
+  "oracle_sha256": "3db369764dd48b7e666ece0906490bf9d8bff7856e0a77a55021e2ff1a5ca2b3",
+  "prompt": "Return true from compat_2(cand_maj, cand_min, cand_patch, req_patch) iff cand_maj == 2 and (cand_min > 2 or (cand_min == 2 and cand_patch >= req_patch)).",
+  "required_pub_fns": [
+    "compat_2"
+  ],
+  "title": "Semver compatibility check #2 (v2.2)"
+}

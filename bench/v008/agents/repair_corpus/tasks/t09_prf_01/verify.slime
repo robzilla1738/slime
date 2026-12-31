@@ -1,0 +1,6 @@
+test "t09_prf_01" {
+    assert bounded_sum_1([]) == 0u64
+    assert bounded_sum_1([10u64, 20u64]) == 30u64
+    assert bounded_sum_1([995u64, 10u64, 99u64]) == 1000u64
+    assert bounded_sum_1([1u64, 18446744073709551615u64]) == 1000u64
+}
