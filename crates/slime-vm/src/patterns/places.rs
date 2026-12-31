@@ -110,13 +110,23 @@ impl<'m> Vm<'m> {
     }
 
     pub(crate) fn read_place(&self, frame_idx: usize, place: &Place, span: Span) -> Result<Value, VmError> {
-        // Neither a local nor a direct field needs an owned reference path.
-        // Keep vector lanes and aggregate bounds on the same checked reader.
+        // Borrow local storage for simple reads. Slice origins, aliases and
+        // deeper projections still need full reference resolution.
         match place.projections.as_slice() {
             [] => self.initialized_local(frame_idx, place.local.index()).cloned(),
             [Projection::Field(field)] => {
                 let root = self.initialized_local(frame_idx, place.local.index())?;
                 step_read(root, &[RefStep::Field(*field)], span)
+            }
+            [Projection::Index(i)] | [Projection::Index(i), Projection::Field(_)]
+                if matches!(self.frames[frame_idx].locals[place.local.index()], Some(Value::Array(_))) =>
+            {
+                let index = RefStep::Index(self.eval_index(frame_idx, *i, span)?);
+                let root = self.initialized_local(frame_idx, place.local.index())?;
+                match place.projections.get(1) {
+                    Some(Projection::Field(f)) => step_read(root, &[index, RefStep::Field(*f)], span),
+                    _ => step_read(root, &[index], span),
+                }
             }
             _ => {
                 let rt = self.make_ref_target(frame_idx, place, span)?;
@@ -445,6 +455,23 @@ impl<'m> Vm<'m> {
         }
         Ok(())
     }
+    fn eval_index(&self, frame: usize, local: LocalId, span: Span) -> Result<usize, VmError> {
+        let value = self.frames[frame].locals[local.index()]
+            .as_ref()
+            .ok_or_else(|| VmError::Runtime("uninitialized index local".into()))?;
+        match value {
+            Value::U32(x) => Ok(*x as usize),
+            Value::U64(x) => Ok(*x as usize),
+            Value::I32(x) if *x >= 0 => Ok(*x as usize),
+            Value::I64(x) if *x >= 0 => Ok(*x as usize),
+            _ => Err(VmError::Trap {
+                code: TrapCode::OutOfBounds,
+                message: "negative or invalid index".into(),
+                span,
+            }),
+        }
+    }
+
     pub(crate) fn eval_steps(
         &self,
         frame_idx: usize,
@@ -456,24 +483,8 @@ impl<'m> Vm<'m> {
             match p {
                 Projection::Field(i) => steps.push(RefStep::Field(*i)),
                 Projection::Downcast(v) => steps.push(RefStep::Downcast(*v)),
-                Projection::Index(idx_local) => {
-                    let iv = self.frames[frame_idx].locals[idx_local.index()]
-                        .as_ref()
-                        .ok_or_else(|| VmError::Runtime("uninitialized index local".into()))?;
-                    let idx = match iv {
-                        Value::U32(x) => *x as usize,
-                        Value::U64(x) => *x as usize,
-                        Value::I32(x) if *x >= 0 => *x as usize,
-                        Value::I64(x) if *x >= 0 => *x as usize,
-                        _ => {
-                            return Err(VmError::Trap {
-                                code: TrapCode::OutOfBounds,
-                                message: "negative or invalid index".into(),
-                                span,
-                            })
-                        }
-                    };
-                    steps.push(RefStep::Index(idx));
+                Projection::Index(local) => {
+                    steps.push(RefStep::Index(self.eval_index(frame_idx, *local, span)?));
                 }
                 Projection::Deref => {
                     return Err(VmError::Runtime("unexpected Deref in eval_steps".into()));
