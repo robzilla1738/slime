@@ -52,8 +52,25 @@ object SlimeNative {
     external fun jobStep(handle: Long, packedPoints: IntArray): Int
     external fun jobCancel(handle: Long)
     external fun jobSummary(handle: Long): IntArray
+    const val LAYOUT_FLOATS = 51
+
+    external fun capRequest(handle: Long, capId: Int): Int
     external fun capSet(handle: Long, capId: Int, status: Int)
     external fun capGet(handle: Long, capId: Int): Int
+    external fun computeLayout(
+        width: Float,
+        height: Float,
+        safeTop: Float,
+        safeBottom: Float,
+        safeLeft: Float,
+        safeRight: Float,
+        keyboardInset: Float,
+        fontScale: Float,
+        orientation: Int,
+    ): FloatArray
+    external fun hitTest(layout: FloatArray, activeTab: Int, x: Float, y: Float): Int
+    external fun a11yRole(handle: Long, layout: FloatArray, controlId: Int): IntArray
     external fun gameStep(handle: Long, touchXNorm: Float, dtMs: Int): Int
+    external fun gameSummary(handle: Long): IntArray
     external fun exportCrashReplay(handle: Long, reason: String, outPath: String): Int
 }

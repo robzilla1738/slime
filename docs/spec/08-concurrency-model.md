@@ -1,6 +1,6 @@
 # Slime Reference — 08 · Concurrency and Structured Task Model
 
-This chapter consolidates Slime's concurrency rules across `docs/spec/02-memory-and-tables.md` (§2.1–§2.5), `crates/slime-tasks/`, and Core Slime `R7` (`formal/semantics/CORE-SLIME.md`). Rule identifiers link from [`docs/spec/generated/rule-index.md`](../generated/rule-index.md).
+This chapter consolidates Slime's concurrency rules across `docs/spec/02-memory-and-tables.md` (§2.1–§2.5), `crates/slime-tasks/`, and Core Slime `R7` (`formal/semantics/CORE-SLIME.md`). Rule identifiers link from [`docs/spec/generated/rule-index.md`](generated/rule-index.md).
 
 ## 1. Execution Model (`SL-CON-001`)
 

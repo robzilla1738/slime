@@ -854,107 +854,133 @@ fn send_http_reply(mut stream: TcpStream, take reply: HttpReply) uses { Net, Htt
     let _ = stream.shutdown_write()
 }
 
-fn read_and_handle_conn(
+const MAX_CONNS: usize = 64usize
+const MAX_RAW_REQ: usize = 12304usize // MAX_HEADER_BYTES (8192) + MAX_BODY_BYTES (4096) + 16
+const SLOT_CAP: usize = MAX_RAW_REQ + 1040usize
+
+fn ensure_slot_buf(slot: usize, mut in_buf: Vec<u8>) {
+    let need = (slot + 1usize) * SLOT_CAP
+    while in_buf.len() < need { in_buf.push(0u8) }
+}
+
+fn step_conn(
     conn: DbConn,
     checkout: Checkout,
-    take s: TcpStream,
-    timeout_ns: u64,
+    mut stream: TcpStream,
+    slot: usize,
+    mut in_buf: Vec<u8>,
+    mut slot_len: Vec<usize>,
+    slot_dl: Vec<u64>,
     stop_stage: str,
     mut m: Metrics,
     stopping: bool,
-) uses { Db, Net, Http, Clock, Console, Process } {
-    let mut stream = s
-    let dl = Clock.deadline_after_ns(timeout_ns)
-    let max_raw = (MAX_HEADER_BYTES + MAX_BODY_BYTES + 16u32).to_usize()
-    let mut buf: Vec<u8> = Vec.new()
-    let mut chunk = [0u8; 4096]
-    let mut done = false
-    while !done {
-        if Clock.is_expired(dl) {
-            m.abandoned = m.abandoned + 1u64
-            send_http_reply(mut stream, take err_reply(504u32))
-            done = true
+) -> bool uses { Db, Net, Http, Clock, Console, Process } {
+    let dl = slot_dl[slot]
+    let base = slot * SLOT_CAP
+    let mut eof = false
+    let mut overflow = false
+    let mut read_more = true
+    while read_more {
+        let cur = slot_len[slot]
+        if cur >= SLOT_CAP {
+            overflow = true
+            read_more = false
         } else {
-            if buf.len() > 0usize {
-                match Http.parse_request(buf.as_slice(), MAX_HEADER_COUNT, MAX_HEADER_BYTES, MAX_BODY_BYTES) {
-                    Ok(req) => {
-                        let method = req.method()
-                        let path = req.path()
-                        let body = req.body()
-                        let chunked = req.chunked()
-                        let request_id = match req.header("x-request-id") { Some(v) => v, None => String.new() }
-                        let has_te = match req.header("transfer-encoding") { Some(v) => v.len() > 0usize, None => false }
-                        let consumed = req.consumed().to_usize()
-                        let _ = req.free()
-                        if consumed > max_raw {
-                            m.rejected = m.rejected + 1u64
-                            send_http_reply(mut stream, take err_reply(413u32))
-                        } else {
-                            let selected = if stop_stage == "before_commit" {
-                                match Process.env("SLIME_STOP_REQUEST") {
-                                    Some(id) => request_id.as_str() == id.as_str(),
-                                    None => true,
-                                }
-                            } else { true }
-                            let reply = route_request(
-                                conn,
-                                checkout,
-                                mut stream,
-                                method.as_str(),
-                                path.as_str(),
-                                body.as_slice(),
-                                chunked,
-                                has_te,
-                                dl,
-                                if selected { stop_stage } else { "none" },
-                                mut m,
-                                stopping,
-                            )
-                            send_http_reply(mut stream, take reply)
-                        }
-                        done = true
-                    }
-                    Err(code) => {
-                        if code == HTTP_ERR_HEADER_LIMIT {
-                            m.rejected = m.rejected + 1u64
-                            send_http_reply(mut stream, take err_reply(431u32))
-                            done = true
-                        } else if code == HTTP_ERR_BODY_LIMIT || (code == HTTP_ERR_INCOMPLETE && buf.len() > max_raw) {
-                            m.rejected = m.rejected + 1u64
-                            send_http_reply(mut stream, take err_reply(413u32))
-                            done = true
-                        } else if code != HTTP_ERR_INCOMPLETE {
-                            m.rejected = m.rejected + 1u64
-                            send_http_reply(mut stream, take err_reply(400u32))
-                            done = true
-                        }
+            let avail = SLOT_CAP - cur
+            let want = if avail < 4096usize { avail } else { 4096usize }
+            match stream.read(in_buf[(base + cur)..(base + cur + want)], 0u64) {
+                Ok(0usize) => { eof = true; read_more = false }
+                Ok(n) => {
+                    let next_len = cur + n
+                    slot_len[slot] = next_len
+                    if next_len > MAX_RAW_REQ + 1024usize {
+                        overflow = true
+                        read_more = false
+                    } else if n < want {
+                        read_more = false
                     }
                 }
-            }
-            if !done {
-                match stream.read(chunk.as_slice(), dl) {
-                    Ok(0usize) => { done = true }
-                    Ok(n) => {
-                        let mut k = 0usize
-                        while k < n { buf.push(chunk[k]); k = k + 1usize }
-                        if buf.len() > max_raw + 1024usize {
-                            m.rejected = m.rejected + 1u64
-                            send_http_reply(mut stream, take err_reply(413u32))
-                            done = true
-                        }
-                    }
-                    Err(e) => {
-                        if e == IoError.TimedOut {
-                            m.abandoned = m.abandoned + 1u64
-                            send_http_reply(mut stream, take err_reply(504u32))
-                        }
-                        done = true
+                Err(e) => {
+                    if e == IoError.WouldBlock || e == IoError.TimedOut {
+                        read_more = false
+                    } else {
+                        return true
                     }
                 }
             }
         }
     }
-    let _ = stream.close()
+
+    let cur = slot_len[slot]
+    if cur > 0usize {
+        match Http.parse_request(in_buf[base..(base + cur)], MAX_HEADER_COUNT, MAX_HEADER_BYTES, MAX_BODY_BYTES) {
+            Ok(req) => {
+                let method = req.method()
+                let path = req.path()
+                let body = req.body()
+                let chunked = req.chunked()
+                let request_id = match req.header("x-request-id") { Some(v) => v, None => String.new() }
+                let has_te = match req.header("transfer-encoding") { Some(v) => v.len() > 0usize, None => false }
+                let consumed = req.consumed().to_usize()
+                let _ = req.free()
+                if consumed > MAX_RAW_REQ {
+                    m.rejected = m.rejected + 1u64
+                    send_http_reply(mut stream, take err_reply(413u32))
+                } else {
+                    let selected = if stop_stage == "before_commit" {
+                        match Process.env("SLIME_STOP_REQUEST") {
+                            Some(id) => request_id.as_str() == id.as_str(),
+                            None => true,
+                        }
+                    } else { true }
+                    let reply = route_request(
+                        conn,
+                        checkout,
+                        mut stream,
+                        method.as_str(),
+                        path.as_str(),
+                        body.as_slice(),
+                        chunked,
+                        has_te,
+                        dl,
+                        if selected { stop_stage } else { "none" },
+                        mut m,
+                        stopping,
+                    )
+                    send_http_reply(mut stream, take reply)
+                }
+                return true
+            }
+            Err(code) => {
+                if code == HTTP_ERR_HEADER_LIMIT {
+                    m.rejected = m.rejected + 1u64
+                    send_http_reply(mut stream, take err_reply(431u32))
+                    return true
+                } else if code == HTTP_ERR_BODY_LIMIT || (code == HTTP_ERR_INCOMPLETE && cur > MAX_RAW_REQ) {
+                    m.rejected = m.rejected + 1u64
+                    send_http_reply(mut stream, take err_reply(413u32))
+                    return true
+                } else if code != HTTP_ERR_INCOMPLETE {
+                    m.rejected = m.rejected + 1u64
+                    send_http_reply(mut stream, take err_reply(400u32))
+                    return true
+                }
+            }
+        }
+    }
+
+    if overflow {
+        m.rejected = m.rejected + 1u64
+        send_http_reply(mut stream, take err_reply(413u32))
+        return true
+    }
+    if eof { return true }
+    if Clock.is_expired(dl) {
+        m.abandoned = m.abandoned + 1u64
+        send_http_reply(mut stream, take err_reply(504u32))
+        return true
+    }
+    false
 }
 
 fn parse_cli() -> (ServerConfig, String, String, String) uses { Process } {
@@ -1003,20 +1029,155 @@ fn parse_cli() -> (ServerConfig, String, String, String) uses { Process } {
     (cfg, db_path, stop_stage, recovery_stop)
 }
 
-fn run_server(conn: DbConn, checkout: Checkout, listener: TcpListener, cfg: ServerConfig, stop_stage: str, mut m: Metrics) uses { Process, Console, Clock, Net, Http, Db } {
-    let mut running = true
-    while running && !Process.shutdown_requested() {
-        match listener.accept(Clock.deadline_after_ns(ACCEPT_IDLE_NS)) {
-            Ok(pair) => {
-                let (stream, _peer) = pair
-                m.accepted = m.accepted + 1u64
-                read_and_handle_conn(conn, checkout, take stream, cfg.timeout_ns, stop_stage, mut m, false)
+fn close_conn_at(
+    ci: usize,
+    mut conns: Vec<TcpStream>,
+    mut conn_slots: Vec<usize>,
+    mut slot_to_conn: Vec<i32>,
+    mut slot_free: Vec<usize>,
+    mut slot_len: Vec<usize>,
+    mut slot_dl: Vec<u64>,
+) uses { Net } {
+    let slot = conn_slots[ci]
+    match conns.swap_remove(ci) {
+        Some(st) => { let _ = st.close() }
+        None => {}
+    }
+    let _ = conn_slots.swap_remove(ci)
+    slot_len[slot] = 0usize
+    slot_dl[slot] = 0u64
+    slot_to_conn[slot] = -1i32
+    if ci < conns.len() {
+        let moved_slot = conn_slots[ci]
+        slot_to_conn[moved_slot] = ci.to_i32()
+    }
+    slot_free.push(slot)
+}
+
+fn admit_conn(
+    conn: DbConn,
+    checkout: Checkout,
+    take s: TcpStream,
+    timeout_ns: u64,
+    stop_stage: str,
+    mut m: Metrics,
+    mut conns: Vec<TcpStream>,
+    mut conn_slots: Vec<usize>,
+    mut slot_to_conn: Vec<i32>,
+    mut slot_free: Vec<usize>,
+    mut slot_len: Vec<usize>,
+    mut slot_dl: Vec<u64>,
+    mut in_buf: Vec<u8>,
+) uses { Db, Net, Http, Clock, Console, Process } {
+    let mut stream = s
+    m.accepted = m.accepted + 1u64
+    match slot_free.pop() {
+        Some(slot) => {
+            ensure_slot_buf(slot, mut in_buf)
+            slot_len[slot] = 0usize
+            slot_dl[slot] = Clock.deadline_after_ns(timeout_ns)
+            let ci = conns.len()
+            conns.push(take stream)
+            conn_slots.push(slot)
+            slot_to_conn[slot] = ci.to_i32()
+            let close_now = step_conn(conn, checkout, mut conns[ci], slot, mut in_buf, mut slot_len, slot_dl, stop_stage, mut m, false)
+            if close_now {
+                close_conn_at(ci, mut conns, mut conn_slots, mut slot_to_conn, mut slot_free, mut slot_len, mut slot_dl)
             }
-            Err(e) => {
-                if e != IoError.TimedOut { running = false }
+        }
+        None => {
+            m.abandoned = m.abandoned + 1u64
+            let mut drain = [0u8; 2048]
+            let _ = stream.read(drain.as_slice(), 0u64)
+            send_http_reply(mut stream, take err_reply(503u32))
+            let _ = stream.read(drain.as_slice(), 0u64)
+            let _ = stream.close()
+        }
+    }
+}
+
+fn run_server(conn: DbConn, checkout: Checkout, listener: TcpListener, cfg: ServerConfig, stop_stage: str, mut m: Metrics) uses { Process, Console, Clock, Net, Http, Db } {
+    let idle_ch: Chan<u8> = Chan.bounded(1usize)
+    let mut conns: Vec<TcpStream> = Vec.new()
+    let mut conn_slots: Vec<usize> = Vec.new()
+    let mut slot_to_conn: Vec<i32> = Vec.new()
+    let mut slot_free: Vec<usize> = Vec.new()
+    let mut slot_len: Vec<usize> = Vec.new()
+    let mut slot_dl: Vec<u64> = Vec.new()
+    let mut in_buf: Vec<u8> = Vec.new()
+    let mut ready_slots: Vec<usize> = Vec.new()
+    let mut s_i = 0usize
+    while s_i < MAX_CONNS {
+        slot_to_conn.push(-1i32)
+        slot_len.push(0usize)
+        slot_dl.push(0u64)
+        slot_free.push(MAX_CONNS - 1usize - s_i)
+        s_i = s_i + 1usize
+    }
+
+    while !Process.shutdown_requested() {
+        let mut next_dl = Clock.deadline_after_ns(ACCEPT_IDLE_NS)
+        let mut di = 0usize
+        while di < conn_slots.len() {
+            let ds = conn_slots[di]
+            if slot_dl[ds] < next_dl { next_dl = slot_dl[ds] }
+            di = di + 1usize
+        }
+        match Net.wait(listener, conns, idle_ch, next_dl) {
+            WaitEvent.Visitor(stream) => {
+                admit_conn(conn, checkout, take stream, cfg.timeout_ns, stop_stage, mut m, mut conns, mut conn_slots, mut slot_to_conn, mut slot_free, mut slot_len, mut slot_dl, mut in_buf)
+                let mut more = true
+                while more && slot_free.len() > 0usize {
+                    match listener.accept(0u64) {
+                        Ok(pair) => {
+                            let (extra, _peer) = pair
+                            admit_conn(conn, checkout, take extra, cfg.timeout_ns, stop_stage, mut m, mut conns, mut conn_slots, mut slot_to_conn, mut slot_free, mut slot_len, mut slot_dl, mut in_buf)
+                        }
+                        Err(_) => { more = false }
+                    }
+                }
+            }
+            WaitEvent.Ready(which) => {
+                let mut wi = 0usize
+                while wi < which.len() {
+                    let idx = which[wi]
+                    if idx < conn_slots.len() { ready_slots.push(conn_slots[idx]) }
+                    wi = wi + 1usize
+                }
+                let mut ri = 0usize
+                while ri < ready_slots.len() {
+                    let rs = ready_slots[ri]
+                    let rci = slot_to_conn[rs]
+                    if rci >= 0i32 {
+                        let ci = rci.to_usize()
+                        let close_now = step_conn(conn, checkout, mut conns[ci], rs, mut in_buf, mut slot_len, slot_dl, stop_stage, mut m, false)
+                        if close_now {
+                            close_conn_at(ci, mut conns, mut conn_slots, mut slot_to_conn, mut slot_free, mut slot_len, mut slot_dl)
+                        }
+                    }
+                    ri = ri + 1usize
+                }
+                while ready_slots.len() > 0usize { let _ = ready_slots.pop() }
+            }
+            WaitEvent.Message(_) => {}
+            WaitEvent.TimeUp => {}
+        }
+
+        let now = Clock.now_ns()
+        let mut ti = conns.len()
+        while ti > 0usize {
+            ti = ti - 1usize
+            let slot = conn_slots[ti]
+            if now >= slot_dl[slot] {
+                m.abandoned = m.abandoned + 1u64
+                send_http_reply(mut conns[ti], take err_reply(504u32))
+                close_conn_at(ti, mut conns, mut conn_slots, mut slot_to_conn, mut slot_free, mut slot_len, mut slot_dl)
             }
         }
     }
+
+    for st in conns { let _ = st.close() }
+    idle_ch.close()
 }
 
 fn serve() -> i32 uses { Process, Console, Clock, Net, Http, Db } {

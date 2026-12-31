@@ -108,3 +108,51 @@ pub fn composite_over_rgba(dst: vec4, src: vec4) -> vec4 {
     let b = (clamp01(src.z) * sa + clamp01(dst.z) * da * inv) / oa
     vec4(r, g, b, oa)
 }
+
+/// Converts a single JPEG YCbCr pixel (0..=255) to RGBA8 via `@cpu_gpu jpeg_ycbcr_to_rgba`.
+@no_alloc
+pub fn jpeg_ycbcr_u8_to_rgba_u8(y: u8, cb: u8, cr: u8, alpha: u8) -> (u8, u8, u8, u8) {
+    let out = jpeg_ycbcr_to_rgba(
+        vec3(y.to_f32() / 255.0f32, cb.to_f32() / 255.0f32, cr.to_f32() / 255.0f32),
+        alpha.to_f32() / 255.0f32,
+    )
+    let r = clamp(out.x * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+    let g = clamp(out.y * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+    let b = clamp(out.z * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+    let a = clamp(out.w * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+    (r, g, b, a)
+}
+
+/// Composites one straight RGBA8 source pixel over `dst` via `@cpu_gpu composite_over_rgba`.
+@no_alloc
+pub fn composite_over_u8(
+    dr: u8, dg: u8, db: u8, da: u8,
+    sr: u8, sg: u8, sb: u8, sa: u8,
+) -> (u8, u8, u8, u8) {
+    let out = composite_over_rgba(
+        vec4(dr.to_f32() / 255.0f32, dg.to_f32() / 255.0f32, db.to_f32() / 255.0f32, da.to_f32() / 255.0f32),
+        vec4(sr.to_f32() / 255.0f32, sg.to_f32() / 255.0f32, sb.to_f32() / 255.0f32, sa.to_f32() / 255.0f32),
+    )
+    let r = clamp(out.x * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+    let g = clamp(out.y * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+    let b = clamp(out.z * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+    let a = clamp(out.w * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+    (r, g, b, a)
+}
+
+/// Applies `@cpu_gpu jpeg_ycbcr_to_rgba` across a packed YCbCr byte buffer (3 bytes/px) into RGBA8.
+pub fn convert_jpeg_ycbcr_packed_to_rgba(ycbcr: [u8]) -> Vec<u8> {
+    let px = ycbcr.len() / 3usize
+    let mut out: Vec<u8> = Vec.with_capacity(px * 4usize)
+    let mut i = 0usize
+    while i < px {
+        let off = i * 3usize
+        let (r, g, b, a) = jpeg_ycbcr_u8_to_rgba_u8(ycbcr[off], ycbcr[off + 1usize], ycbcr[off + 2usize], 255u8)
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(a)
+        i += 1usize
+    }
+    out
+}

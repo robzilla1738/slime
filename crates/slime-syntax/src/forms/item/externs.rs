@@ -8,6 +8,11 @@ impl<'a> Parser<'a> {
         let abi = match self.cur_kind().clone() {
             TokenKind::String(s) => {
                 let _ = self.bump();
+                let s = if self.edition == crate::Edition::V05 {
+                    crate::lexer::unescape_v05_braces(s)
+                } else {
+                    s
+                };
                 Some(s)
             }
             _ => None,

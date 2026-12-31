@@ -360,12 +360,29 @@ fn find_raw_open_brace(raw: &str, start: usize) -> Option<usize> {
     None
 }
 
+fn raw_escape_char(esc: &str) -> Option<char> {
+    if let Some(hex) = esc.strip_prefix(r"\u{").and_then(|s| s.strip_suffix('}')) {
+        return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+    }
+    if let Some(hex) = esc.strip_prefix(r"\x") {
+        return u8::from_str_radix(hex, 16).ok().filter(|&b| b <= 0x7F).map(char::from);
+    }
+    None
+}
+
 fn advance_raw_escaped_brace(raw: &str, raw_pos: &mut usize) {
     let bytes = raw.as_bytes();
     let mut i = *raw_pos;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => skip_raw_escape(bytes, &mut i),
+            b'\\' => {
+                let esc_start = i;
+                skip_raw_escape(bytes, &mut i);
+                if raw.get(esc_start..i).and_then(raw_escape_char) == Some('{') {
+                    *raw_pos = i;
+                    return;
+                }
+            }
             b'{' if bytes.get(i + 1) == Some(&b'{') => {
                 *raw_pos = i + 2;
                 return;

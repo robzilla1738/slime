@@ -57,3 +57,15 @@ node tools/bootstrap/tests/million.mjs
 ```
 
 The [Rust verifier](../../crates/slime-cli/tests/p10_bootstrap.rs) builds its own test artifact. It compares both formatting passes, the compiler's syntax and comments, per-file diagnostics, manifest trees and package profiles, and the [analysis result](../../crates/slime-cli/tests/p10_bootstrap/analysis.rs). Only generated arithmetic programs are executed. Source files from the repository are parsed as data. The separate timed example formats a million lines and checks the result a second time. See [P10 evidence](../../docs/v0.1.0/evidence/orders/P10/README.md) for measured results and remaining release checks.
+
+## Diverse Double-Compiling (Z04)
+
+`tools/bootstrap/ddc_verify.py` verifies the self-hosted compiler (`compiler/`) via 3-stage fixed-point convergence (`stage2 == stage3 == stage4`), diverse Rust seed builds (`--release` vs `--dev`), diverse host C compilers (when two or more distinct compilers are installed, including cross-compiler C11 emission checks), environment/path perturbation reproducibility, and a real self-reproducing Thompson trusting-trust negative control:
+
+```sh
+python3 tools/bootstrap/ddc_verify.py verify --slime /path/to/slime --receipt .z04_receipt.json
+python3 tools/bootstrap/ddc_verify.py trojan-test --slime /path/to/slime
+SLIME=/path/to/slime python3 -m unittest tools/bootstrap/tests/test_z04_ddc.py -v
+```
+
+See [Z04 evidence](../../docs/v0.1.0/evidence/orders/Z04/README.md) for measured receipts, planted-trojan verification, and remaining cross-OS/third-party host checks.

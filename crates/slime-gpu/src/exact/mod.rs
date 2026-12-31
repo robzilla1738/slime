@@ -23,7 +23,8 @@ pub use precision::{
     FloatPrecision, OpStrategy, ProofScope,
 };
 pub use startup_test::{
-    build_startup_probes, evaluate_startup_probe, oracle_basic, probe_corpus_sha256,
+    build_startup_probe_module, build_startup_probes, evaluate_startup_probe, oracle_basic,
+    probe_corpus_sha256, run_live_startup_probe, GpuMathModeProvenance, LiveStartupProbeResult,
     OpStartupResult, ProbeTriple, SoftwareGpuModel, StartupTestReport,
 };
 pub use type_check::{validate_precision_flow, PrecisionAnnotations};

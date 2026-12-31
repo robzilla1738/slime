@@ -844,12 +844,14 @@ pub fn plan_execution(
     // Liveness-based scratch allocation + apples-to-apples unfused/reused-only baselines.
     let direct_render_bufs: BTreeSet<BufferHandle> =
         direct_render_bindings.iter().map(|b| b.buffer).collect();
+    let alignment = options.buffer_alignment.max(1);
     let unfused_transient_bytes = compute_unfused_transient_bytes(
         graph,
         &sb_sources,
         &sb_dsts,
         &direct_render_bufs,
         &buffer_bytes,
+        alignment,
     );
     let reused_only_peak_bytes = compute_reused_only_peak(
         graph,
@@ -858,7 +860,7 @@ pub fn plan_execution(
         &sb_dsts,
         &direct_render_bufs,
         &buffer_bytes,
-        options.buffer_alignment.max(1),
+        alignment,
     );
     let mut scratch = allocate_scratch(
         graph,

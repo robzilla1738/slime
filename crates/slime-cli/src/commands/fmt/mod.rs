@@ -70,44 +70,98 @@ pub(crate) fn fmt_path(raw: &str, check: bool) -> Result<FmtReport, String> {
         modified_files: Vec::new(),
         error_messages: Vec::new(),
     };
+    let mut dir_editions: BTreeMap<PathBuf, slime_syntax::Edition> = BTreeMap::new();
+    let mut jobs: Vec<(PathBuf, slime_syntax::Edition)> = Vec::with_capacity(files.len());
     for file in &files {
-        let label = file.display().to_string();
-        let source = read_source(&label)?;
-        let edition = Manifest::source_edition(file)?;
-        let formatted = match format_source_with_edition(&source, edition) {
-            Ok(s) => s,
-            Err(diags) => {
-                rep.errors += 1;
-                rep.error_messages
-                    .push(render_diags(&label, &source, &diags, false));
-                continue;
-            }
+        let dir = file.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        let ed = if let Some(&cached) = dir_editions.get(&dir) {
+            cached
+        } else {
+            let resolved = Manifest::source_edition(file)?;
+            dir_editions.insert(dir, resolved);
+            resolved
         };
-        match format_source_with_edition(&formatted, edition) {
-            Ok(twice) if twice != formatted => {
-                rep.errors += 1;
-                rep.error_messages
-                    .push(format!("{label}: formatter is not idempotent"));
-                continue;
+        jobs.push((file.clone(), ed));
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(jobs.len().max(1));
+    let outcomes: Vec<(String, Option<String>, Option<String>)> = if workers <= 1 || jobs.len() < 4 {
+        jobs.iter().map(|(file, ed)| format_one_file(file, *ed, check)).collect()
+    } else {
+        let chunk_size = jobs.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = jobs
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(file, ed)| format_one_file(file, *ed, check))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(jobs.len());
+            for h in handles {
+                match h.join() {
+                    Ok(part) => merged.extend(part),
+                    Err(_) => merged.push((
+                        "fmt-worker".to_owned(),
+                        None,
+                        Some("formatter worker thread panicked".to_owned()),
+                    )),
+                }
             }
-            Ok(_) => {}
-            Err(diags) => {
-                rep.errors += 1;
-                rep.error_messages
-                    .push(render_diags(&label, &formatted, &diags, false));
-                continue;
-            }
-        }
-        if formatted != source {
+            merged
+        })
+    };
+    for (label, changed_opt, err_opt) in outcomes {
+        if let Some(err) = err_opt {
+            rep.errors += 1;
+            rep.error_messages.push(err);
+        } else if let Some(mod_label) = changed_opt {
             rep.changed += 1;
-            rep.modified_files.push(label.clone());
-            if !check {
-                fs::write(file, formatted)
-                    .map_err(|e| format!("failed to write `{label}`: {e}"))?;
-            }
+            rep.modified_files.push(mod_label);
         }
+        let _ = label;
     }
     Ok(rep)
+}
+
+fn format_one_file(
+    file: &Path,
+    edition: slime_syntax::Edition,
+    check: bool,
+) -> (String, Option<String>, Option<String>) {
+    let label = file.display().to_string();
+    let source = match read_source(&label) {
+        Ok(s) => s,
+        Err(e) => return (label, None, Some(e)),
+    };
+    let formatted = match format_source_with_edition(&source, edition) {
+        Ok(s) => s,
+        Err(diags) => return (label.clone(), None, Some(render_diags(&label, &source, &diags, false))),
+    };
+    // When `fmt(source) == source`, a second pass is mathematically identical and redundant.
+    if formatted == source {
+        return (label, None, None);
+    }
+    match format_source_with_edition(&formatted, edition) {
+        Ok(twice) if twice != formatted => {
+            return (label.clone(), None, Some(format!("{label}: formatter is not idempotent")));
+        }
+        Ok(_) => {}
+        Err(diags) => {
+            return (label.clone(), None, Some(render_diags(&label, &formatted, &diags, false)));
+        }
+    }
+    if !check {
+        if let Err(e) = fs::write(file, formatted) {
+            return (label.clone(), None, Some(format!("failed to write `{label}`: {e}")));
+        }
+    }
+    (label.clone(), Some(label), None)
 }
 
 /// `slime fmt <file|dir|slime.toml> [--check] [--json]`

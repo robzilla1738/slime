@@ -346,3 +346,347 @@ pub fn evaluate_startup_probe(
         results,
     }
 }
+
+/// GPU math-mode provenance emitted by a live startup probe for `.slimerun` `GPUM` recording.
+#[allow(missing_docs)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuMathModeProvenance {
+    pub kernel_name: String,
+    pub backend: String,
+    pub mode: String,
+    pub max_ulps: u32,
+    pub device_fingerprint: String,
+    pub shader_sha256: String,
+    pub proof_sha256: Option<String>,
+}
+
+impl GpuMathModeProvenance {
+    /// Emit deterministic JSON matching `.slimerun`'s `gpu_math_modes` entry schema.
+    pub fn to_json(&self) -> String {
+        use crate::exact::precision::json_esc;
+        let proof = match &self.proof_sha256 {
+            Some(p) => format!("\"{}\"", json_esc(p)),
+            None => "null".to_owned(),
+        };
+        format!(
+            "{{\"kernel\":\"{}\",\"backend\":\"{}\",\"mode\":\"{}\",\"max_ulps\":{},\"device_fingerprint\":\"{}\",\"shader_sha256\":\"{}\",\"proof_sha256\":{proof}}}",
+            json_esc(&self.kernel_name),
+            json_esc(&self.backend),
+            json_esc(&self.mode),
+            self.max_ulps,
+            json_esc(&self.device_fingerprint),
+            json_esc(&self.shader_sha256),
+        )
+    }
+}
+
+/// Outcome of executing the deterministic startup probe on a live [`crate::backend::GpuBackendDriver`].
+#[allow(missing_docs)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveStartupProbeResult {
+    pub report: StartupTestReport,
+    pub provenance: GpuMathModeProvenance,
+}
+
+/// Build the Slime compute shader module evaluating all 7 basic binary32 ops on raw bit patterns.
+pub fn build_startup_probe_module() -> crate::ir::GpuModule {
+    use crate::ir::{
+        GpuAddressSpace, GpuBinaryOp, GpuBuiltin, GpuExpr, GpuFunction, GpuGlobalVar,
+        GpuIoBinding, GpuLiteral, GpuMathFn, GpuModule, GpuParam, GpuPlace, GpuReturn, GpuScalar,
+        GpuStage, GpuStmt, GpuType,
+    };
+
+    let mut m = GpuModule::new("m01_startup_probe");
+    let add_u32_buf = |m: &mut GpuModule, name: &str, binding: u32, rw: bool| {
+        m.add_global(GpuGlobalVar {
+            name: name.into(),
+            group: 0,
+            binding,
+            space: if rw {
+                GpuAddressSpace::StorageReadWrite
+            } else {
+                GpuAddressSpace::StorageRead
+            },
+            ty: GpuType::runtime_array(GpuType::u32()),
+            source_table: None,
+            source_column: None,
+        })
+    };
+    let in_a = add_u32_buf(&mut m, "in_a", 0, false);
+    let in_b = add_u32_buf(&mut m, "in_b", 1, false);
+    let in_c = add_u32_buf(&mut m, "in_c", 2, false);
+    let len_buf = add_u32_buf(&mut m, "len_buf", 3, false);
+    let out = add_u32_buf(&mut m, "out", 4, true);
+
+    let idx = || GpuExpr::Swizzle {
+        base: Box::new(GpuExpr::Param(0)),
+        components: vec![0],
+    };
+    let load = |g, e| GpuExpr::Index {
+        base: Box::new(GpuExpr::Global(g)),
+        index: Box::new(e),
+    };
+    let u2f = |e| GpuExpr::Bitcast {
+        expr: Box::new(e),
+        to: GpuScalar::F32,
+    };
+    let f2u = |e| GpuExpr::Bitcast {
+        expr: Box::new(e),
+        to: GpuScalar::U32,
+    };
+    let bin = |op, l, r| GpuExpr::Binary {
+        op,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+    };
+    let base_idx = || bin(GpuBinaryOp::Mul, idx(), GpuExpr::Literal(GpuLiteral::U32(7)));
+    let store = |slot: u32, val: GpuExpr| GpuStmt::Assign {
+        target: GpuPlace::global(out).index(bin(
+            GpuBinaryOp::Add,
+            base_idx(),
+            GpuExpr::Literal(GpuLiteral::U32(slot)),
+        )),
+        value: val,
+    };
+
+    let a = GpuExpr::Local(0);
+    let b = GpuExpr::Local(1);
+    let c = GpuExpr::Local(2);
+    let body = vec![GpuStmt::If {
+        cond: bin(
+            GpuBinaryOp::Lt,
+            idx(),
+            load(len_buf, GpuExpr::Literal(GpuLiteral::U32(0))),
+        ),
+        then_body: vec![
+            GpuStmt::Let {
+                id: 0,
+                name: "a".into(),
+                ty: GpuType::f32(),
+                init: u2f(load(in_a, idx())),
+                mutable: false,
+            },
+            GpuStmt::Let {
+                id: 1,
+                name: "b".into(),
+                ty: GpuType::f32(),
+                init: u2f(load(in_b, idx())),
+                mutable: false,
+            },
+            GpuStmt::Let {
+                id: 2,
+                name: "c".into(),
+                ty: GpuType::f32(),
+                init: u2f(load(in_c, idx())),
+                mutable: false,
+            },
+            store(0, f2u(bin(GpuBinaryOp::Add, a.clone(), b.clone()))),
+            store(1, f2u(bin(GpuBinaryOp::Sub, a.clone(), b.clone()))),
+            store(2, f2u(bin(GpuBinaryOp::Mul, a.clone(), b.clone()))),
+            store(3, f2u(bin(GpuBinaryOp::Div, a.clone(), b.clone()))),
+            store(
+                4,
+                f2u(GpuExpr::Math {
+                    func: GpuMathFn::Sqrt,
+                    args: vec![a.clone()],
+                }),
+            ),
+            store(
+                5,
+                f2u(GpuExpr::Math {
+                    func: GpuMathFn::Fma,
+                    args: vec![a.clone(), b.clone(), c],
+                }),
+            ),
+            store(
+                6,
+                GpuExpr::Select {
+                    cond: Box::new(bin(GpuBinaryOp::Lt, a, b)),
+                    then_val: Box::new(GpuExpr::Literal(GpuLiteral::U32(1))),
+                    else_val: Box::new(GpuExpr::Literal(GpuLiteral::U32(0))),
+                },
+            ),
+        ],
+        else_body: Vec::new(),
+    }];
+
+    m.add_function(GpuFunction {
+        name: "m01_startup_probe".into(),
+        params: vec![GpuParam {
+            mutable: false,
+            name: "gid".into(),
+            ty: GpuType::vec3u(),
+            binding: Some(GpuIoBinding::Builtin(GpuBuiltin::GlobalInvocationId)),
+        }],
+        ret: GpuReturn {
+            ty: GpuType::Unit,
+            binding: None,
+        },
+        stage: Some(GpuStage::Compute),
+        workgroup_size: Some([64, 1, 1]),
+        body,
+    });
+    m
+}
+
+/// Compile and execute the deterministic startup self-test directly on a live GPU driver.
+///
+/// Refuses unsupported backends with [`crate::error::GpuErrorKind::Unsupported`] rather than
+/// falling back to CPU execution. Releases all driver buffers before returning.
+pub fn run_live_startup_probe<D: crate::backend::GpuBackendDriver>(
+    driver: &mut D,
+    options: &crate::naga_emit::CompileOptions,
+) -> Result<LiveStartupProbeResult, crate::error::GpuError> {
+    use crate::backend::DispatchMode;
+    use crate::capabilities::GpuBackendKind;
+    use crate::error::{GpuError, GpuErrorKind};
+    use crate::exact::precision::ChipExactnessProfile;
+    use crate::hash::sha256_hex;
+    use crate::resources::{BufferDesc, BufferUsage, MemoryKind, QueueId};
+    use crate::validate::BackendLimits;
+
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT_PROBE_CALL: AtomicU32 = AtomicU32::new(0);
+    let call_idx = NEXT_PROBE_CALL.fetch_add(1, Ordering::Relaxed);
+    let buf_base = 0x4d30_0000u32.wrapping_add(call_idx.wrapping_mul(8));
+    let pipeline_id = 0x4d30_0000u32.wrapping_add(call_idx);
+
+    let device = driver.device_info().clone();
+    let module = build_startup_probe_module();
+    let bundle = crate::compile_gpu_module(&module, &BackendLimits::default(), options)?;
+    let entry = bundle
+        .manifest
+        .entry_points
+        .first()
+        .ok_or_else(|| GpuError::new(GpuErrorKind::BackendEmit, "startup probe missing entry point"))?;
+
+    let spirv_bytes: Vec<u8>;
+    let (entry_name, shader_bytes): (&str, &[u8]) = match device.backend {
+        GpuBackendKind::Metal => (entry.msl_name.as_str(), bundle.shaders.msl.as_bytes()),
+        GpuBackendKind::Vulkan => {
+            spirv_bytes = bundle
+                .shaders
+                .spirv_words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            (entry.shader_name.as_str(), &spirv_bytes)
+        }
+        GpuBackendKind::D3D12 => (entry.hlsl_name.as_str(), bundle.shaders.hlsl.as_bytes()),
+        other => {
+            return Err(GpuError::with_context(
+                GpuErrorKind::Unsupported,
+                other.as_str(),
+                "live startup probe requires a native Metal, Vulkan, or D3D12 driver (no CPU fallback)",
+            ));
+        }
+    };
+
+    let probes = build_startup_probes();
+    let n = probes.len();
+    let in_a: Vec<u8> = probes.iter().flat_map(|p| p.a.to_le_bytes()).collect();
+    let in_b: Vec<u8> = probes.iter().flat_map(|p| p.b.to_le_bytes()).collect();
+    let in_c: Vec<u8> = probes.iter().flat_map(|p| p.c.to_le_bytes()).collect();
+    let len_bytes = (n as u32).to_le_bytes();
+    let out_len = (n * 7 * 4) as u64;
+
+    let ro_usage = BufferUsage::STORAGE.union(BufferUsage::HOST_WRITE);
+    let rw_usage = BufferUsage::STORAGE.union(BufferUsage::MAP_READ);
+    let descs = [
+        ("m01_probe_a", in_a.len() as u64, ro_usage),
+        ("m01_probe_b", in_b.len() as u64, ro_usage),
+        ("m01_probe_c", in_c.len() as u64, ro_usage),
+        ("m01_probe_len", len_bytes.len() as u64, ro_usage),
+        ("m01_probe_out", out_len, rw_usage),
+    ];
+
+    let mut allocated = Vec::with_capacity(descs.len());
+    let run = (|| -> Result<Vec<u8>, GpuError> {
+        for (i, &(label, byte_size, usage)) in descs.iter().enumerate() {
+            let id = buf_base + i as u32;
+            driver.alloc_buffer(
+                id,
+                &BufferDesc {
+                    label: label.into(),
+                    byte_size,
+                    usage,
+                    memory: MemoryKind::DeviceLocal,
+                },
+            )?;
+            allocated.push(id);
+        }
+        driver.write_buffer(buf_base, 0, &in_a)?;
+        driver.write_buffer(buf_base + 1, 0, &in_b)?;
+        driver.write_buffer(buf_base + 2, 0, &in_c)?;
+        driver.write_buffer(buf_base + 3, 0, &len_bytes)?;
+        driver.compile_pipeline(pipeline_id, entry_name, [64, 1, 1], shader_bytes)?;
+        let wg_x = (n as u32).div_ceil(64);
+        let bindings = [
+            (buf_base, 0),
+            (buf_base + 1, 0),
+            (buf_base + 2, 0),
+            (buf_base + 3, 0),
+            (buf_base + 4, 0),
+        ];
+        let (fence, _) = driver.submit_dispatch(
+            QueueId(0),
+            pipeline_id,
+            DispatchMode::Direct([wg_x, 1, 1]),
+            &bindings,
+            &[],
+            false,
+            false,
+        )?;
+        let _ = driver.wait_fence(fence)?;
+        driver.read_buffer(buf_base + 4, 0, out_len)
+    })();
+
+    for id in allocated {
+        let _ = driver.release_buffer(id);
+    }
+
+    let raw_out = run?;
+    if raw_out.len() != out_len as usize {
+        return Err(GpuError::new(
+            GpuErrorKind::QueueFault,
+            format!("startup probe readback size mismatch: expected {out_len}, got {}", raw_out.len()),
+        ));
+    }
+    let words: Vec<u32> = raw_out
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    let mut cur_idx = [0usize; 7];
+    let report = evaluate_startup_probe(&device, &probes, |op, _, _, _| {
+        let slot = match op {
+            ExactnessOp::Add => 0,
+            ExactnessOp::Sub => 1,
+            ExactnessOp::Mul => 2,
+            ExactnessOp::Div => 3,
+            ExactnessOp::Sqrt => 4,
+            ExactnessOp::Fma => 5,
+            ExactnessOp::Compare => 6,
+            _ => unreachable!("evaluate_startup_probe only queries the 7 basic ops"),
+        };
+        let i = cur_idx[slot];
+        cur_idx[slot] += 1;
+        words[i * 7 + slot]
+    });
+
+    let profile = options
+        .exact_profile
+        .clone()
+        .unwrap_or_else(ChipExactnessProfile::portable_exact);
+    let (mode, max_ulps, proof_sha256) = profile.math_mode_summary();
+    let provenance = GpuMathModeProvenance {
+        kernel_name: "m01_startup_probe".into(),
+        backend: device.backend.as_str().to_owned(),
+        mode,
+        max_ulps,
+        device_fingerprint: device_fingerprint(&device),
+        shader_sha256: sha256_hex(shader_bytes),
+        proof_sha256,
+    };
+    Ok(LiveStartupProbeResult { report, provenance })
+}
