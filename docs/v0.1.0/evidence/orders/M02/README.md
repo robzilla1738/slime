@@ -1,5 +1,123 @@
 # M02 · Gradients of any function
 
+## M02 checkpoint execution through #448
+
+**M02 remains open.** All 50 cases pass the VM, JIT and native O3 correctness comparisons. The combined VM step check passes for **43 of 50**. Every primal count matches [#427](#m02-cost-update-through-427). Only two reverse counts changed.
+
+| Case | Primal | Reverse #427 | Reverse #437 | Reverse #440 | Reverse #448 | Ratio | 3× |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `lp02_proj15_cp512` | 329 | 1,691 | 1,576 | 1,370 | 1,264 | 3.842× | Miss |
+| `lp03_proj30_cp1024` | 644 | 3,133 | 2,917 | 2,486 | 2,286 | 3.550× | Miss |
+
+- #437 (`4b45d86e`) joins straight jumps without reordering checked operations. Both loops went from 63 blocks to 43. On a separate 65-trip branch, steps fell from 5,634 to 4,903 and blocks from 81 to 51. The combined tree `237154409e3612b7c2ce46b90bac7b8d441891c7` passed 72 checks. Reviewer `190aa2b7` covered 30 f32 seeded cases and a checked overflow.
+- #440 (`8401e79b`) spends more of the original budget on the frame window when one checkpoint and at most one prefix replay cover the proven trip count. LP02 went from 3 slots and 7 frames to 1 slot and 9 frames, using 496/512 B. LP03 went from 7 slots and 15 frames to 1 slot and 22 frames, using 1,016/1,024 B. Both loops now have 38 blocks and 115 locals. Reviewer `e0666f9a` checked unsigned boundaries including 256, 512, 513 and a plan-only u32 maximum. Zero-trip, descending, non-unit stride and unknown bounds retain the online policy.
+- #448 (`f2f73c57`) skips redundant markers on complete iterations and avoids retesting the pinned checkpoint on each trip. Both loops now have 30 blocks and 101 locals with unchanged ABI sizes. The 65-trip straight-line control fell from 5,105 steps to 4,578, and its branch control stayed at 6,888. Reviewer `3020bdc9` checked 20 additional f32 seeded cases with an active header, skipped loops and final partial frames.
+
+The five tiny misses each have a 2-step primal, so the 3× allowance is 6 steps including the return. These counts are lower bounds for the current formulas and emitted operations on the measured paths. They do not imply a universal lower bound for all possible derivative algorithms.
+
+| Case | Current steps | Operations |
+| --- | ---: | --- |
+| `u11_abs` | 7 | Absolute value, two ordered comparisons and branches, then tuple and return. Ordered tests keep signed zero and NaN handling distinct. |
+| `u12_asin`, `u13_acos` | 8 each | Intrinsic, square, subtract, square root, divide, +0 accumulation, tuple and return. Even without the accumulation the other operations take 7 steps. |
+| `b05_pow` | 11 | Power, five operations for nonzero and finite guards including the branch, divide, multiply, +0 accumulation, tuple and return. |
+| `b06_atan2` | 14 | Intrinsic, two absolute values, max, two divisions, two squares, sum, two divisions, +0 accumulation, tuple and return. Scaling keeps extreme inputs safe. |
+
+The guard checks, accumulation order, signed-zero behavior and step accounting remain in force.
+
+### Elapsed ratios through #448
+
+The #440 combined tree `015c376fa917f307d5d244f3e9d17f77d41bbd99` passed 75 debug checks across 38 suites and 16 release checks across four suites. The #448 combined tree `c8029fbdbccfc1f31a71d8ffea760e85b968fe16` passed 77 debug checks across 39 suites and 18 release checks across five suites. Both trees passed focused strict Clippy. Warm medians and maxima include all five repeats on a shared Mac. Separate debug builder native O3 timings were 4.750× and 4.759× respectively.
+
+| Tree and workload | Debug | Release first | Warm release median | Warm release worst |
+| --- | ---: | ---: | ---: | ---: |
+| #440 VM polynomial, degree 6 | 2.29× | 2.61× | 2.43× | 2.52× |
+| #440 VM projectile 50 | 2.90× | 2.56× | 3.15× | 3.51× |
+| #440 VM projectile 100 | 2.93× | 3.24× | 3.01× | 3.71× |
+| #440 Backend projectile 100, VM | 4.24× | 3.14× | 3.03× | 4.06× |
+| #440 Backend projectile 100, JIT | 1.84× | 2.17× | 2.16× | 2.34× |
+| #440 Backend projectile 100, native O3 | 2.128× | 2.511× | 2.138× | 2.207× |
+| #448 VM polynomial, degree 6 | 2.05× | 2.50× | 2.40× | 2.45× |
+| #448 VM projectile 50 | 2.76× | 3.10× | 3.16× | 4.04× |
+| #448 VM projectile 100 | 3.06× | 3.99× | 3.07× | 3.50× |
+| #448 Backend projectile 100, VM | 3.00× | 3.19× | 3.02× | 3.10× |
+| #448 Backend projectile 100, JIT | 1.91× | 2.26× | 2.10× | 2.14× |
+| #448 Backend projectile 100, native O3 | 2.024× | 2.584× | 2.201× | 2.211× |
+
+The standard warm VM projectile medians still exceed 3× on both trees. The worst of these warm measurements was 4.06× for #440 backend VM. JIT and native O3 stayed below 3× in the warm series. The standard timing workload uses an unlimited budget, so it does not specifically exercise the checkpoint changes.
+
+An additional release probe timed each bounded VM call for 200 iterations after a warm-up. The five rounds alternated primal and reverse order. The ratios below use the two original fixture inputs. They supplement the standard checks above.
+
+| Case | #440 median | #440 worst | #448 median | #448 worst |
+| --- | ---: | ---: | ---: | ---: |
+| LP02 | 5.033× | 5.075× | 4.457× | 4.494× |
+| LP03 | 4.705× | 4.721× | 4.285× | 4.950× |
+
+### Reproduction through #448
+
+Start at the repository root with the pinned toolchain. Run the [50-case step probe](#reproduction) after each debug build. For #440 omit the final merge and both instances of the extra latch test selector in the debug commands, plus its selector in the release run. For #437 run only the debug commands, stop at `6a528885` and also omit the pinned and reviewer loop-join tests. Both timing series use the corresponding combined tree. They predate the separate VM optimization in [#447](https://github.com/robzilla1738/slime/pull/447).
+
+```sh
+git worktree add --detach ../m02-verify-latch d917908b
+cd ../m02-verify-latch
+for revision in 8ba261ab 2d6413b3 e1b54115 c0dcfb13 c0644575 da23c883 e5b6110b 960a40f7 1c472957 9da574d7 72874ac2 7a2cf088 ab7031fc 53acdff9 96d50479 ce142de2 452a6944 12c78fcb b96406f5 81a5976d a084f471 4b45d86e 9c9a37ba 09a327e9 883bea25 2fb1311b ca2e98be 6a528885 8401e79b 190aa2b7 f2f73c57
+do
+  git merge --no-edit "$revision" || exit 1
+done
+git rev-parse 'HEAD^{tree}'
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=1
+cargo clippy --locked --offline -p slime-mir -p slime-vm -p slime-lower --lib --test m02_checkpoint_latch --test m02_checkpoint_pinned --test c7_review_loop_join --test m02_checkpoint_jumps --test m02_checkpoint_invariant --test c7_review_post_loop_branch --test c7_review_entry_scalar --test c7_review_two_gains --test m02_replay_multi_overwrite --test c7_review_descending_checkpoint --test c7_review_frame_fields --test m02_checkpoint_compaction --test m02_checkpoint_frames --test m02_checkpoint_lookup --test m02_borrow_schedule --test m02_checkpoint_schedule --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_math --test m02_scalar_fields --test m02_constant_extrema --test m02_scalar_paths --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --no-deps -- -D warnings
+cargo test --locked --offline -p slime-lower -p slime-mir -p slime-vm --test c7_review_m02_tape --test c7_review_m02_cost --test c7_m02_budget --test c7_m02_triangular --test m02_saved_tape --test m02_counted_tape --test m02_checkpoint_latch --test m02_checkpoint_pinned --test c7_review_loop_join --test m02_checkpoint_jumps --test m02_checkpoint_invariant --test c7_review_post_loop_branch --test c7_review_entry_scalar --test c7_review_two_gains --test m02_replay_multi_overwrite --test c7_review_descending_checkpoint --test c7_review_frame_fields --test m02_checkpoint_compaction --test m02_checkpoint_frames --test m02_checkpoint_lookup --test m02_borrow_schedule --test m02_checkpoint_schedule --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_math --test m02_scalar_fields --test m02_scalar_paths --test m02_constant_extrema --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --test m02_autodiff --test m02_review_adversarial --test m02_fifty_backend_parity --test m02_ad_alias_and_adj --no-fail-fast -- --test-threads=1 --nocapture
+cargo test --release --locked --offline -p slime-lower -p slime-vm --test m02_checkpoint_latch --test m02_checkpoint_pinned --test m02_fifty_backend_parity --test m02_autodiff --test m02_review_adversarial -- --nocapture --test-threads=1 > target/m02-checkpoint-release.log 2>&1
+(
+for run in 1 2 3 4 5
+do
+  cargo test --release --locked --offline -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff -- --nocapture --test-threads=1 fifty_programs_match_richardson_fd reverse_pass_cost_ratio_report_and_budget
+done
+) > target/m02-checkpoint-warm.log 2>&1
+rg 'M02_|test result' target/m02-checkpoint-release.log
+tail -4 target/m02-checkpoint-warm.log
+```
+
+The [50-case probe](#reproduction) writes `target/step_audit.rs`. Run the following in the same worktree after the release suite and that probe. The final three columns are primal nanoseconds per call, reverse nanoseconds per call and their ratio.
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+import subprocess
+src=Path("target/step_audit.rs").read_text().split("        let count = |n:&str|")[0]
+src+=r'''
+        if !matches!(name.as_str(),"lp02_proj15_cp512"|"lp03_proj30_cp1024") { continue; }
+        let rev=format!("{name}_rev");
+        let sample=|key:&str| {
+            let mut vm=Vm::new(&m);
+            let _ = vm.call_by_name(key,vec![Value::F64(x)]).expect("warm");
+            let now=Instant::now();
+            for _ in 0..200 {
+                std::hint::black_box(vm.call_by_name(key,vec![Value::F64(x)]).expect("call"));
+            }
+            now.elapsed().as_secs_f64()*5e6
+        };
+        for round in 0..5 {
+            let (p,r);
+            if round%2==0 {p=sample(&name);r=sample(&rev);}else{r=sample(&rev);p=sample(&name);}
+            println!("{name} {round} {p:.1} {r:.1} {:.3}",r/p);
+        }
+    }
+}
+'''
+p=Path('target')
+(p/'pairs.rs').write_text(src)
+cmd=['rustc','-Copt-level=3','-Clto=fat','-Ccodegen-units=1','--edition=2021','-A','unused-imports','-A','dead-code','target/pairs.rs','-o','target/pairs']
+for out in (p/'release/build').glob('*/*/out'):
+    cmd += ['-L',f'dependency={out}']
+for name in ['slime_mir','slime_vm','slime_cranelift','slime_llvm']:
+    lib=max((p/'release/build').glob(f'*/*/out/lib{name}-*.rlib'),key=lambda f:f.stat().st_mtime)
+    cmd+=['--extern',f'{name}={lib}']
+subprocess.run(cmd,check=True)
+subprocess.run(['target/pairs'],check=True)
+PY
+```
+
 ## M02 cost update through #427
 
 **M02 remains open.** All 50 programs pass the VM, JIT and native O3 correctness comparisons. The 3× whole-call VM step target still passes for **43 of 50**. All primal counts match [#416](#m02-cost-update-through-416). Only two reverse counts changed.
