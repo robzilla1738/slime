@@ -151,6 +151,70 @@ fn five_hundred_thousand_parked_tasks_under_1gb() {
     assert_eq!(pool.stats().live, 0);
 }
 
+#[cfg(target_os = "linux")]
+fn linux_proc_kib(field: &str) -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with(field))?;
+    line.split_whitespace().nth(1)?.parse::<u64>().ok()
+}
+
+#[test]
+fn one_million_parked_tasks_under_1gb() {
+    const N: usize = 1_000_000;
+    #[cfg(target_os = "linux")]
+    let rss_before_kib = linux_proc_kib("VmRSS:").unwrap_or(0);
+    let started = std::time::Instant::now();
+    let pool = TaskPool::new(ScheduleMode::Deterministic, None);
+    let ch: Arc<Chan<u64>> =
+        Chan::with_runtime(1, "s04-1m", pool.ctx().waker(), None, None).expect("chan");
+    let mut scope = pool.scope();
+    for _ in 0..N {
+        let ch = Arc::clone(&ch);
+        let id = scope.spawn(
+            16,
+            |_| {},
+            Box::new(move |f| match ch.poll_recv(f.id) {
+                Ok(None) => TaskPoll::Pending,
+                _ => TaskPoll::Completed,
+            }),
+        );
+        assert!(pool.step_specific(id));
+    }
+    let park_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let st = pool.stats();
+    assert_eq!(st.parked, N);
+    assert_eq!(st.live, N);
+    let approx = pool.approx_task_bytes();
+    #[cfg(target_os = "linux")]
+    {
+        let rss_after_kib = linux_proc_kib("VmRSS:").unwrap_or(0);
+        let hwm_kib = linux_proc_kib("VmHWM:").unwrap_or(0);
+        let rss_delta_mib = rss_after_kib.saturating_sub(rss_before_kib) as f64 / 1024.0;
+        eprintln!(
+            "1M parked Rust tasks: park={park_ms:.1}ms approx={:.2} MiB ({:.1} B/task) committed={:.2} MiB rss_delta={rss_delta_mib:.2} MiB hwm={:.2} MiB",
+            approx as f64 / (1024.0 * 1024.0),
+            approx as f64 / N as f64,
+            st.committed_bytes as f64 / (1024.0 * 1024.0),
+            hwm_kib as f64 / 1024.0
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    eprintln!(
+        "1M parked Rust tasks: park={park_ms:.1}ms approx={:.2} MiB ({:.1} B/task) committed={:.2} MiB",
+        approx as f64 / (1024.0 * 1024.0),
+        approx as f64 / N as f64,
+        st.committed_bytes as f64 / (1024.0 * 1024.0)
+    );
+    assert!(approx < 1024 * 1024 * 1024, "1M exceeded 1 GiB");
+    let drain_start = std::time::Instant::now();
+    ch.close(None);
+    scope.join_all().expect("join");
+    let drain_ms = drain_start.elapsed().as_secs_f64() * 1000.0;
+    let done = pool.stats();
+    assert_eq!((done.ready, done.parked, done.running, done.live), (0, 0, 0, 0));
+    eprintln!("1M parked Rust tasks drained in {drain_ms:.1}ms");
+}
+
 #[test]
 fn normal_priority_does_not_starve_low() {
     let pool = TaskPool::new(ScheduleMode::Deterministic, None);
