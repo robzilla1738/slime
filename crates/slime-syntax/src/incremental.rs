@@ -30,122 +30,27 @@ fn boundary(item: &Item, bytes: &[u8]) -> bool {
     }
 }
 
-/// A missing call or index terminator can consume the next declaration even
-/// when every brace is paired. Match delimiters in nesting order outside literals.
-fn is_fence_balanced(slice: &str) -> bool {
-    let bytes = slice.as_bytes();
-    let mut i = 0usize;
+/// Recovery can cross the fragment boundary through an open call, index,
+/// comment or literal. Use the parser's tokens so interpolation and trivia
+/// have exactly the same boundaries as in the full source.
+fn recovery_is_local(tokens: &[crate::token::Token], diagnostics: &[Diagnostic]) -> bool {
+    use crate::token::TokenKind::{LBrace, LBracket, LParen, RBrace, RBracket, RParen};
+
+    if diagnostics.iter().any(|d| {
+        matches!(d.code.map(|code| code.as_str()), Some("E0002" | "E0003" | "E0004"))
+    }) {
+        return false;
+    }
     let mut expected = Vec::new();
-    while i < bytes.len() {
-        match bytes[i] {
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
+    for token in tokens {
+        match token.kind {
+            LBrace => expected.push(RBrace),
+            LBracket => expected.push(RBracket),
+            LParen => expected.push(RParen),
+            RBrace | RBracket | RParen if expected.pop().as_ref() != Some(&token.kind) => {
+                return false;
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                let mut depth = 1usize;
-                while i < bytes.len() && depth > 0 {
-                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                if depth != 0 {
-                    return false;
-                }
-            }
-            b'r' if matches!(bytes.get(i + 1), Some(b'"' | b'#')) => {
-                let mut j = i + 1;
-                let mut hashes = 0usize;
-                while bytes.get(j) == Some(&b'#') {
-                    hashes += 1;
-                    j += 1;
-                }
-                if bytes.get(j) == Some(&b'"') {
-                    i = j + 1;
-                    let mut closed = false;
-                    while i < bytes.len() {
-                        if bytes[i] == b'"'
-                            && i + hashes < bytes.len()
-                            && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
-                        {
-                            i += 1 + hashes;
-                            closed = true;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    if !closed {
-                        return false;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            b'"' => {
-                i += 1;
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    return false;
-                }
-            }
-            b'\'' => {
-                i += 1;
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'\'' {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                    if bytes[i] == b'\n' {
-                        break;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    return false;
-                }
-            }
-            b'{' | b'(' | b'[' => {
-                expected.push(match bytes[i] {
-                    b'{' => b'}',
-                    b'(' => b')',
-                    _ => b']',
-                });
-                i += 1;
-            }
-            b'}' | b')' | b']' => {
-                if expected.pop() != Some(bytes[i]) {
-                    return false;
-                }
-                i += 1;
-            }
-            _ => i += 1,
+            _ => {}
         }
     }
     expected.is_empty()
@@ -161,7 +66,7 @@ fn is_pure_trivia_gap(slice: &str, before_item: bool) -> bool {
                 && !matches!(bytes.get(i + 2), Some(b'/' | b'!')) =>
             {
                 i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
+                while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
                     i += 1;
                 }
                 if before_item && i == bytes.len() {
@@ -353,14 +258,11 @@ fn reparse_module_inner(
     }
     let (first, start, last, end, old_item_end, delta) =
         locate_edit_bounds(module, previous, source)?;
-    if allow_recovery && !is_fence_balanced(&source[start..end]) {
-        return None;
-    }
 
     let parsed = parse_from_with_edition(module.span.file, &source[..end], start, module.edition);
     let mut fragment = parsed.module;
     let diags = parsed.diagnostics.into_vec();
-    if !diags.is_empty() && !allow_recovery {
+    if !diags.is_empty() && (!allow_recovery || !recovery_is_local(&parsed.tokens, &diags)) {
         return None;
     }
     let ends_cleanly = fragment
