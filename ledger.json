@@ -830,6 +830,16 @@
    "open": "hardware: an audio interface for the million block run",
    "reviewer": "g11-reviewer"
   },
+  "G12": {
+   "at": "2026-12-31T21:28:36Z",
+   "author": "helium-g08",
+   "commit": "5dd7d78a517a2cd2c2249dbee1557862064b8467",
+   "evidence": "docs/v0.1.0/evidence/orders/G12/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: 2048x2048x2048 and odd 2047x2053x2039 custom Metal 4 GEMM kernels trail MPSMatrixMultiplication (34.4%/30.3% vs 89.5%/91.2% of peak; author 4096^3 reached 85.00% vs MPS 79.71%, busy-host reviewer run reached 71.65% vs MPS 73.60%); packages/tensor has no slime-gpu tensor op provider yet to dispatch gemm_f32_sg64_reg/MPSMatrixMultiplication directly from inside a compiled Slime binary (tensor_bench.m executes matched C/NEON/Accelerate/Metal/MPS kernels); vDSP_imgfir, MPSImageConvolution, and BNNS comparison rows not added; non-Apple GPUs/vendor libraries (CUDA/cuBLAS, ROCm/rocBLAS, oneMKL/oneDNN, D3D12, Linux Vulkan), Linux/Windows runs, quiet-host 30-block paired trials, and downstream scorecard gates (A01, A03, A10-A15, A19) remain open. Also open: hardware: a real GPU with its tuned vendor library",
+   "reviewer": "helium-aspen",
+   "second": "helium-spruce"
+  },
   "K01": {
    "at": "2026-12-31T20:25:34Z",
    "author": "helium-k01",
@@ -1288,19 +1298,6 @@
   }
  },
  "review": {
-  "G12": {
-   "agent": "helium-g08",
-   "branch": "v0.1.0/work/G12-run-scientific-and-tensor-workloads",
-   "commit": "6eb9cc0563dbac3f942ac7e5e946fb0822c586ca",
-   "evidence": "docs/v0.1.0/evidence/orders/G12/README.md",
-   "since": "2026-12-31T21:14:18Z",
-   "submitted": "2026-12-31T21:23:42Z",
-   "writes": [
-    "bench/v008/compute/tensor",
-    "docs/v0.1.0/evidence/orders/G12",
-    "packages/tensor"
-   ]
-  },
   "Q03": {
    "agent": "helium-y10",
    "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
