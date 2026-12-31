@@ -1,0 +1,86 @@
+# T05 Evidence — Replay accelerated work honestly
+
+- **Order:** `T05` (*Replay accelerated work honestly*)
+- **Agent:** `helium-y03`
+- **Branch:** `v0.1.0/work/T05-replay-accelerated-work-honestly` (base `v0.1.0/integration`, starting at `bfe09a4c`)
+- **Machine:** macOS `27.3.1` (`BuildVersion 26C91`), `arm64`, Apple M5 Max (`arch=apple9`, `INTEGRATED_GPU`, `Metal 4`)
+- **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `Homebrew clang version 23.1.8`, Node `v26.15.1`, Python `3.15.3`.
+- **Runtime C edits:** None (`runtime/` untouched; zero new Cargo dependencies; zero `unsafe` code added).
+
+## Summary of Changes
+
+1. **`crates/slime-gpu/src/device_replay.rs` (exported via `crates/slime-gpu/src/lib.rs`):**
+   - Canonical, integrity-checked `SLMDEVR1` (`schema_version: 1`) JSON envelope sealed with FIPS 180-4 SHA-256 (`crate::hash::sha256_hex`), parsed strictly fail-closed (rejects duplicate keys, trailing garbage, negative/float integers in unsigned fields, nesting > 32, mismatched SHA-256, unknown enum variants, host paths).
+   - Records `graph_name`/`graph_sha256`, `build_id`, `backend` (`kind`, `device_name`, `vendor`, `vendor_id`, `device_id`, `architecture`, `driver_version`, `device_class`, `device_fingerprint`), `precision` (`exact_portable` | `exact_chip_native` | `exact_chip_native_guarded` | `within_ulps`, `max_ulps`, `math_mode`, `shader_sha256`, `fma_contract`, `ftz_risk`, `proof_sha256`), `shape` (direct/indirect, `workgroup_size`, `logical_dims`, `total_lanes`, `odd_tile_tail`), `plan` (stages, resident buffers, normal readback bytes & sync points), `inputs` (`Inline` hex+sha256 and `Regenerator` generator_id/seed/params/byte_len/sha256 verified on `materialize`), `fence_outcomes` (`Completed` | `Cancelled` | `DeviceLost` | `Faulted` with `gpu_ns` and `sync_barrier_inserted`), `checkpoints`, and `capture_overhead`.
+   - Enforces structural invariants: unique input names, unique `(queue_id, fence_value)` fence entries, unique `(stage_index, label)` checkpoints, exact `CaptureOverhead` arithmetic, zero extra capture overhead when `capture_enabled == false`, and `normal_readback_bytes == 0` / `restored_readback_bytes == Some(0)` / `restored_sync_points == Some(normal_sync_points)` when `no_readback_restored == true`.
+   - **Strictly separated modes (`verify_device_replay`):**
+     - `ReplayMode::ExactDeviceReplay`
+     - `ReplayMode::ScalarSemantic`
+     - `ReplayMode::ToleranceBased { max_ulps, max_abs_err }` (ordered IEEE-754 binary32 ULP distance handling `-0.0 == +0.0`, NaN unordered, Inf sign checks)
+   - **Honesty guard:** `CertificationTarget::DeviceTiming` and `CertificationTarget::DriverFault` always return `ReplayVerdict::Inconclusive` (with `certifies_device_timing: false`, `certifies_driver_fault: false`) when either backend is `CpuOracle` / non-physical or when mode is not `ExactDeviceReplay`.
+   - **`slice_first_divergence`:** walks ordered checkpoints and returns the earliest divergent stage, global lane, tile index, lane-in-tile, `is_odd_tile_tail`, minimal tile `repro_window_lanes`, exact 32-bit hex words, ULP distance, absolute error, and input references.
+   - **`run_capture_and_restore_no_readback`:** executes three real phases against `GpuExecutionSession` (baseline resident no-readback -> explicit diagnostic capture with per-stage fence waits & readback -> restored resident no-readback).
+2. **`crates/slime-gpu/src/backend.rs` and `crates/slime-gpu/src/resources/mod.rs`:**
+   - Added `GpuExecutionSession::cancel_submission` and exposed `pub(crate) GpuResourceTracker::is_fence_abandoned_exact`.
+   - `poll_readback` and `wait_readback` check `is_fence_abandoned_exact` before calling driver fence wait/readback, returning `GpuErrorKind::AbandonedGeneration` immediately and removing the pending ticket.
+3. **`crates/slime-cli/src/portable_case/device_case.rs` and `crates/slime-cli/src/portable_case.rs`:**
+   - Wired offline `SLMDEVR1` inspection into `slime open` / `inspect_json` (validates envelope SHA-256 and invariants, prints honesty flags `is_real_gpu`, `can_certify_device_timing`, `can_certify_driver_fault`, odd-tile tail, capture overhead, and restoration state).
+4. **`apps/dispatch/compute/device-replay-check.mjs`:**
+   - Standalone offline Node verifier for `SLMDEVR1` envelopes with two built-in mutation negative controls (tampered restored readback and tampered payload SHA-256).
+5. **Tests:**
+   - `crates/slime-gpu/tests/t05_device_replay.rs` (5 tests incl. live Apple M5 Max Metal 4 3-phase odd-tile capture/restore)
+   - `crates/slime-cli/tests/t05_device_case.rs` (`slime open --json` on CPU oracle, real GPU, and tampered `SLMDEVR1`)
+
+## Before (Baseline at `bfe09a4c`)
+
+- `crates/slime-gpu` had no `SLMDEVR1` replay schema, no odd-tile `slice_first_divergence`, no `CaptureOverhead` 3-phase capture-and-restore helper, and no `GpuExecutionSession::cancel_submission` wrapper.
+- `GpuExecutionSession::wait_readback` / `poll_readback` called `driver.wait_fence` / `driver.poll_fence` before checking `tracker.finish_readback` for cancelled submission rejection.
+- `slime open` only recognized `SLMCASE1`, `SLMCASE2`, and `SLMRUN02`.
+
+## Commands and Observed Results
+
+```sh
+export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+export CARGO_TARGET_DIR="<isolated-target-dir>"
+
+bash runtime/slime-rt-gpu/build.sh "$CARGO_TARGET_DIR/rt-gpu"
+export SLIME_GPU_METAL="$CARGO_TARGET_DIR/rt-gpu/slime_gpu_metal"
+export SLIME_T05_DUMP_JSON="$CARGO_TARGET_DIR/t05_metal_replay.json"
+
+cargo test --locked --offline -p slime-gpu --test t05_device_replay --test g06_contracts_and_features -- --nocapture
+node apps/dispatch/compute/device-replay-check.mjs "$SLIME_T05_DUMP_JSON"
+cargo clippy --locked --offline -p slime-gpu --all-targets -- -D warnings
+cargo test --locked --offline -p slime-cli --test t05_device_case --test t04_portable_case --test t04_batch_replay
+cargo clippy --locked --offline --no-deps -p slime-cli --bin slime --test t05_device_case -- -D warnings
+```
+
+Observed output:
+- `runtime/slime-rt-gpu/build.sh`: built `slime_gpu_metal` (`Apple M5 Max`, `apple9`, `Metal 4`, `INTEGRATED_GPU`, `max_queues: 4`, `subgroup_size: 32`).
+- `g06_contracts_and_features`: **8 passed; 0 failed** (`0.19s`).
+- `t05_device_replay`: **5 passed; 0 failed** (`0.25s`):
+  - `T05_METAL_CAPTURE device=Apple M5 Max arch=apple9 driver=Metal 4 normal_rb=0 capture_rb=152 extra_rb=152 extra_staging=152 extra_syncs=2 restored_rb=Some(0) restored_syncs=Some(0) no_readback_restored=true`
+  - `T05_METAL_TIMINGS gpu_ns=[Some(7249), Some(7291)]`
+  - `T05_ODD_TILE_SLICE stage=1 lane=18 tile=2 lane_in_tile=2 odd_tail=true window=[16, 19] exp=0x41040000 act=0x41040001 ulp=Some(1)`
+- `device-replay-check.mjs`: passed (`negativeControlsRejected: 2`, `isRealGpu: true`, `totalLanes: 19`, `oddTileTail: 3`, `extraReadbackBytes: 152`, `extraSyncBarriers: 2`, `noReadbackRestored: true`).
+- `slime-gpu` `clippy --all-targets -- -D warnings`: **0 warnings / 0 errors** (`1.11s`).
+- `t04_batch_replay`: **2 passed; 0 failed** (`28.71s`).
+- `t04_portable_case`: **3 passed; 0 failed** (`0.67s`).
+- `t05_device_case`: **1 passed; 0 failed** (`0.05s`).
+- `slime-cli` `clippy --no-deps --bin slime --test t05_device_case -- -D warnings`: **0 warnings / 0 errors** (`29.94s`; 2 pre-existing `slime-stdlib` `FORKS_*` dead-code warnings unrelated to T05).
+
+## Cost in Time and Size
+
+- **Normal no-readback path (baseline and restored):** `0 B` host readback, `0` capture sync barriers (`total_lanes = 19`, `workgroup_size = [8, 1, 1]`, `odd_tile_tail = 3`, 2 compute stages).
+- **Explicit diagnostic capture path:** `152 B` extra readback (`76 B` per stage), `152 B` staging copy, `2` extra host sync barriers (`1` per stage); Metal hardware timestamps `7,249 ns` and `7,291 ns`.
+- **Restored path:** verified `0 B` readback and `0` capture sync barriers (`no_readback_restored = true`).
+- **New third-party crates:** `0`.
+- **Modified `runtime/` C/Obj-C lines:** `0`.
+
+## Open / Still Not True (Honest Status)
+
+- **External hardware item (`plan.json` / `OWNER-LIST.md`):** `hardware: a real GPU for the timing half`. While this machine executed the real Apple M5 Max integrated Metal 4 path (including hardware timestamps `7,249 ns` / `7,291 ns`), timing qualification on discrete NVIDIA (PTX/Vulkan), AMD (Vulkan/ROCm), Intel (Vulkan/D3D12), Windows D3D12, Linux Vulkan, and browser WebGPU hardware remains open and unrun.
+- `NativeGpuDriver` does not yet implement `submit_copy`, so diagnostic capture reads back directly through `begin_async_readback`/`wait_readback` on `MAP_READ`-flagged buffers rather than copying through a separate `StagingReadback` buffer.
+- `slime-gpu` emits `SLMDEVR1` from Rust API calls; automatic CLI recording of arbitrary `@gpu` programs directly into `SLMDEVR1` files and automatic `apps/dispatch/compute/verify.mjs` integration remain follow-on work (`X06` / `X09` / `F03`).
+- `cancelled_submission_replay_and_leaked_output_rejection` exercises `GpuExecutionSession::cancel_submission` against an in-flight async mock driver so cancellation happens deterministically before retirement; hardware cancellation timing on a real long-running GPU queue remains unmeasured.
+- Full workspace CI (`tools/ci.sh`) and Linux/Windows hosted CI runs were not executed in this focused submission.

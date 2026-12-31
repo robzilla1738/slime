@@ -89,6 +89,9 @@ pub(crate) fn decode_any(input: &[u8]) -> Result<(&[u8], &str, Option<u64>), Str
 /// Inspect the event order without executing a candidate or printing bodies.
 pub fn inspect(path: &str, json: bool) -> Result<i32, String> {
     let input = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if device_case::is_device_replay(&input) {
+        return device_case::inspect_device_replay(&input, json);
+    }
     if bundle::is_v2(&input) {
         let (manifest, policy, run) = bundle::decode_bundle(&input)?;
         let archive = RequestArchive::decode(run)?;
@@ -244,6 +247,9 @@ fn reduce(original: Vec<u8>, input: &str, text: &str, candidate: &str) -> Result
 
 pub fn inspect_json(path: &str) -> Result<String, String> {
     let input = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if device_case::is_device_replay(&input) {
+        return device_case::inspect_device_replay_json(&input);
+    }
     if bundle::is_v2(&input) {
         let (manifest, contract, run) = bundle::decode_bundle(&input)?;
         let archive = RequestArchive::decode(run)?;
@@ -329,5 +335,6 @@ fn inspection(input: &[u8], run: &[u8], policy: Option<&str>, archive: &RequestA
     .to_compact()
 }
 pub(crate) mod bundle;
+pub(crate) mod device_case;
 pub(crate) mod replay_batch;
 pub(crate) mod source;
