@@ -872,6 +872,16 @@
    "reviewer": "p08-reviewer",
    "second": "p08-second-reviewer"
   },
+  "P09": {
+   "at": "2026-12-31T19:55:42Z",
+   "author": "vmfix",
+   "commit": "fa90153a9939333aab23a723b72c72ec2a2b1f6d",
+   "evidence": "docs/v0.1.0/evidence/orders/P09/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Raised bar requires all four programs on ARM, RISC-V and Xtensa boards; Xtensa (esp32/esp32s3) is unbuilt/planned in P08 (verified: Homebrew LLVM/Clang 23.1.8 has no xtensa target and qemu-system-xtensa lacks esp32/esp32s3 machine profiles); radio exercises UART framing only (examples/freestanding/radio.slime), not RF. Also open: hardware: one Cortex-M board and one RISC-V board",
+   "reviewer": "review_vm",
+   "second": "helium-integrator"
+  },
   "R02": {
    "at": "2026-12-29T05:58:44Z",
    "author": "onyx",
@@ -1115,27 +1125,6 @@
     "crates/slime-vm/src/compute_graph_plan.rs",
     "crates/slime-vm/src/compute_recovery.rs",
     "crates/slime-vm/src/lib.rs"
-   ]
-  },
-  "P09": {
-   "agent": "vmfix",
-   "branch": "v0.1.0/work/P09-make-the-runtime-optional-on-bare-metal",
-   "commit": "a4e741465487c3bd20d6dd5a86b4c04adb598f94",
-   "evidence": "docs/v0.1.0/evidence/orders/P09/README.md",
-   "since": "2026-12-31T18:53:59Z",
-   "submitted": "2026-12-31T19:04:15Z",
-   "writes": [
-    "crates/slime-cli/src/commands/build/mod.rs",
-    "crates/slime-llvm/src",
-    "crates/slime-llvm/src/freestanding.rs",
-    "crates/slime-llvm/src/lib.rs",
-    "crates/slime-llvm/src/ops/module.rs",
-    "crates/slime-mir/src/no_alloc.rs",
-    "docs/v0.1.0/evidence/orders/P09",
-    "examples/freestanding",
-    "runtime",
-    "runtime/slime-rt-freestanding",
-    "tools/freestanding"
    ]
   },
   "X05": {
