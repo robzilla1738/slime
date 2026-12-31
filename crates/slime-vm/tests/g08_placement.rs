@@ -1,7 +1,8 @@
+//! Horizon pricing and single-dispatch controls for G08.
 use slime_mir::graph::placement::*;
 use slime_mir::graph::{ComputeGraph, DeviceCapabilities};
 use slime_mir::Module;
-use slime_vm::compute_placement::{DispatchError, Placement};
+use slime_vm::compute_placement::{DispatchError, Mode, Placement};
 
 const KEY: Profile = Profile {
     compiler: 4,
