@@ -740,10 +740,23 @@ fn ensure_glue_fn(
 
     // 1. User `Drop::drop(&mut self)` always runs FIRST before field/element cleanup.
     if let Some(user_fn) = registry.direct_fn(ty) {
+        let ref_ty = Type::Ref {
+            mutable: true,
+            inner: Box::new(ty.clone()),
+        };
+        let self_ref = module.functions[fid.index()].add_local("__drop_self_ref", ref_ty, true, span);
         let next_bb = module.functions[fid.index()].add_block();
+        module.functions[fid.index()].block_mut(cur_bb).push(Statement::Assign {
+            place: Place::local(self_ref),
+            rvalue: Rvalue::Borrow {
+                mutable: true,
+                place: base.clone(),
+            },
+            span,
+        });
         module.functions[fid.index()].block_mut(cur_bb).set_term(Terminator::Call {
             callee: Operand::FuncRef(user_fn),
-            args: vec![Operand::Copy(Place::local(p_local))],
+            args: vec![Operand::Move(Place::local(self_ref))],
             dst: None,
             next: next_bb,
             span,

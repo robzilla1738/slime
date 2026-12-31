@@ -1,0 +1,237 @@
+//! Public typed compute-graph descriptor and explicit route policy planner.
+//! Separates FLOP count, data movement, and numeric precision requirements.
+
+use super.error.{
+    TensorError, tensor_err, PrecisionPolicy, TensorRoute,
+    DataMovementReport, checked_mul_u64,
+}
+
+@copy
+pub enum TensorGraphOp {
+    Gemm,
+    Bmm,
+    Stencil3x3,
+    Conv2d,
+    FusedElem,
+    SpMv,
+    Fft1d,
+    Reduce,
+    Solve,
+}
+
+impl TensorGraphOp {
+    @no_alloc
+    pub fn label(self) -> str {
+        match self {
+            .Gemm => "gemm",
+            .Bmm => "bmm",
+            .Stencil3x3 => "stencil_3x3",
+            .Conv2d => "conv2d",
+            .FusedElem => "fused_elem",
+            .SpMv => "spmv",
+            .Fft1d => "fft1d",
+            .Reduce => "reduce",
+            .Solve => "solve",
+        }
+    }
+}
+
+@copy
+pub struct TensorGraphNode {
+    pub id: u32,
+    pub op: TensorGraphOp,
+    pub batch: u64,
+    pub m: u64,
+    pub n: u64,
+    pub k: u64,
+    pub elem_bytes: u64,
+    pub resident: bool,
+    pub policy: PrecisionPolicy,
+    pub requested_route: TensorRoute,
+}
+
+impl TensorGraphNode {
+    @no_alloc
+    pub fn validate(self) -> Result<TensorGraphNode, TensorError> {
+        if self.batch == 0u64 || self.m == 0u64 || self.n == 0u64 || self.elem_bytes == 0u64 {
+            return Err(tensor_err(.EmptyDimension, self.id.to_usize(), 1u32))
+        }
+        match self.op {
+            .Gemm => {
+                if self.k == 0u64 {
+                    return Err(tensor_err(.EmptyDimension, self.id.to_usize(), 2u32))
+                }
+            }
+            .Bmm => {
+                if self.k == 0u64 {
+                    return Err(tensor_err(.EmptyDimension, self.id.to_usize(), 3u32))
+                }
+            }
+            _ => {}
+        }
+        if self.elem_bytes != 4u64 && self.elem_bytes != 8u64 {
+            return Err(tensor_err(.InvalidPrecision, self.id.to_usize(), 4u32))
+        }
+        Ok(self)
+    }
+
+    @no_alloc
+    pub fn flops(self) -> Result<u64, TensorError> {
+        match self.op {
+            .Gemm => {
+                let mn = checked_mul_u64(self.m, self.n, 1usize)?
+                let mnk = checked_mul_u64(mn, self.k, 2usize)?
+                checked_mul_u64(mnk, 2u64, 3usize)
+            }
+            .Bmm => {
+                let bmn = checked_mul_u64(checked_mul_u64(self.batch, self.m, 4usize)?, self.n, 5usize)?
+                let bmnk = checked_mul_u64(bmn, self.k, 6usize)?
+                checked_mul_u64(bmnk, 2u64, 7usize)
+            }
+            .Stencil3x3 => {
+                let hw = checked_mul_u64(self.m, self.n, 8usize)?
+                checked_mul_u64(checked_mul_u64(self.batch, hw, 9usize)?, 18u64, 10usize)
+            }
+            .Conv2d => {
+                let out = checked_mul_u64(self.batch, checked_mul_u64(self.m, self.n, 11usize)?, 12usize)?
+                checked_mul_u64(checked_mul_u64(out, self.k, 13usize)?, 2u64, 14usize)
+            }
+            .FusedElem => {
+                checked_mul_u64(checked_mul_u64(self.batch, self.m, 15usize)?, 12u64, 16usize)
+            }
+            .SpMv => {
+                checked_mul_u64(self.k, 2u64, 17usize)
+            }
+            .Fft1d => {
+                checked_mul_u64(self.m, 5u64 * self.k, 18usize)
+            }
+            .Reduce => {
+                checked_mul_u64(self.batch, self.m, 19usize)
+            }
+            .Solve => {
+                let n2 = checked_mul_u64(self.m, self.m, 20usize)?
+                checked_mul_u64(n2, self.m, 21usize)
+            }
+        }
+    }
+
+    @no_alloc
+    pub fn movement(self, route: TensorRoute) -> Result<DataMovementReport, TensorError> {
+        let eb = self.elem_bytes
+        let logical_in = match self.op {
+            .Gemm => checked_mul_u64(self.m * self.k + self.k * self.n, eb, 30usize)?,
+            .Bmm => checked_mul_u64(self.batch * (self.m * self.k + self.k * self.n), eb, 31usize)?,
+            _ => checked_mul_u64(self.batch * self.m * self.n, eb, 32usize)?,
+        }
+        let logical_out = match self.op {
+            .Gemm => checked_mul_u64(self.m * self.n, eb, 33usize)?,
+            .Bmm => checked_mul_u64(self.batch * self.m * self.n, eb, 34usize)?,
+            .Reduce => eb,
+            _ => checked_mul_u64(self.batch * self.m * self.n, eb, 35usize)?,
+        }
+        let upload = if route.is_gpu() && !self.resident { logical_in } else { 0u64 }
+        let readback = if route.is_gpu() && !self.resident { logical_out } else { 0u64 }
+        let resident_b = if route.is_gpu() { logical_in + logical_out } else { 0u64 }
+        Ok(DataMovementReport {
+            upload_bytes: upload,
+            readback_bytes: readback,
+            scratch_bytes: 0u64,
+            resident_bytes: resident_b,
+            logical_read_bytes: logical_in,
+            logical_write_bytes: logical_out,
+            host_copy_bytes: 0u64,
+        })
+    }
+}
+
+/// Resolves the effective route. Explicit routes are honored verbatim and
+/// fail closed if unsupported by the host capability flags.
+@no_alloc
+pub fn resolve_route(
+    node: TensorGraphNode,
+    has_metal: bool,
+    has_accelerate: bool,
+    has_mps: bool,
+) -> Result<TensorRoute, TensorError> {
+    let n = node.validate()?
+    match n.requested_route {
+        .Scalar => Ok(.Scalar),
+        .Simd => Ok(.Simd),
+        .GpuMetal => {
+            if !has_metal {
+                return Err(tensor_err(.RouteUnavailable, n.id.to_usize(), 10u32))
+            }
+            if n.elem_bytes == 8u64 {
+                // Apple Metal compute does not expose native FP64; fail closed.
+                return Err(tensor_err(.InvalidPrecision, n.id.to_usize(), 11u32))
+            }
+            Ok(.GpuMetal)
+        }
+        .VendorAccelerate => {
+            if !has_accelerate {
+                return Err(tensor_err(.RouteUnavailable, n.id.to_usize(), 12u32))
+            }
+            Ok(.VendorAccelerate)
+        }
+        .VendorMps => {
+            if !has_mps {
+                return Err(tensor_err(.RouteUnavailable, n.id.to_usize(), 13u32))
+            }
+            if n.elem_bytes == 8u64 {
+                return Err(tensor_err(.InvalidPrecision, n.id.to_usize(), 14u32))
+            }
+            Ok(.VendorMps)
+        }
+        .Auto => {
+            // Exact bitwise policies always stay on deterministic scalar unless explicitly overridden.
+            if !n.policy.permits_reorder() {
+                return Ok(.Scalar)
+            }
+            let work = n.flops()?
+            if has_metal && n.elem_bytes == 4u64 && (n.resident || work >= 64000000u64) {
+                return Ok(.GpuMetal)
+            }
+            if has_accelerate && work >= 1000000u64 {
+                return Ok(.VendorAccelerate)
+            }
+            if work >= 65536u64 {
+                return Ok(.Simd)
+            }
+            Ok(.Scalar)
+        }
+    }
+}
+
+pub struct TensorGraphPlan {
+    pub schema_version: u32,
+    pub node: TensorGraphNode,
+    pub selected_route: TensorRoute,
+    pub flops: u64,
+    pub movement: DataMovementReport,
+}
+
+impl TensorGraphPlan {
+    @no_alloc
+    pub fn schema_name(self) -> str {
+        "slime.tensor.graph.v1"
+    }
+
+    pub fn build(
+        node: TensorGraphNode,
+        has_metal: bool,
+        has_accelerate: bool,
+        has_mps: bool,
+    ) -> Result<TensorGraphPlan, TensorError> {
+        let valid = node.validate()?
+        let route = resolve_route(valid, has_metal, has_accelerate, has_mps)?
+        let fl = valid.flops()?
+        let mv = valid.movement(route)?
+        Ok(TensorGraphPlan {
+            schema_version: 1u32,
+            node: valid,
+            selected_route: route,
+            flops: fl,
+            movement: mv,
+        })
+    }
+}

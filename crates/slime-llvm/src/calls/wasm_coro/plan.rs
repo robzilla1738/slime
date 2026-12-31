@@ -54,6 +54,7 @@ enum Node {
 pub(crate) enum SuspendKind {
     ChanRecvWait { elem_ty: Type },
     ChanSendWait { elem_ty: Type },
+    ChanSelectWait,
     LockAcquire,
     LockWith { elem_ty: Type, callback: FuncId },
     TaskScopeJoin,
@@ -80,6 +81,7 @@ fn is_direct_suspend_intrinsic(intr: &MirIntrinsic) -> bool {
         intr,
         MirIntrinsic::ChanRecvWait { .. }
             | MirIntrinsic::ChanSendWait { .. }
+            | MirIntrinsic::ChanSelectWait
             | MirIntrinsic::LockAcquire
             | MirIntrinsic::LockWith { .. }
             | MirIntrinsic::TaskScopeJoin
@@ -432,6 +434,7 @@ impl CoroPlan {
                     Some(MirIntrinsic::ChanSendWait { elem_ty }) => {
                         Some(SuspendKind::ChanSendWait { elem_ty: elem_ty.clone() })
                     }
+                    Some(MirIntrinsic::ChanSelectWait) => Some(SuspendKind::ChanSelectWait),
                     Some(MirIntrinsic::LockAcquire) => Some(SuspendKind::LockAcquire),
                     Some(MirIntrinsic::LockWith { elem_ty, callback }) => Some(SuspendKind::LockWith {
                         elem_ty: elem_ty.clone(),
@@ -869,7 +872,7 @@ fn compute_frame_layout(
                         }
                     }
                     match kind {
-                        SuspendKind::ChanRecvWait { .. } => {
+                        SuspendKind::ChanRecvWait { .. } | SuspendKind::ChanSelectWait => {
                             let (sz, al) = llvm_type_size_align(m, &Type::I32, target);
                             bump_max(&mut max_child_ret, sz, al);
                             if target == Target::Native {

@@ -39,7 +39,8 @@ pub use discovery::{
 };
 pub use linkage::{compile_native_run, compile_native_with_link_mode, compile_native_with_units};
 pub use ir_scan::{
-    ir_referenced_symbols, ir_uses_recordable_effect, ir_uses_tasks, should_enable_recording,
+    ir_referenced_symbols, ir_uses_recordable_effect, ir_uses_tasks, llvm_ir_needs_libm,
+    should_enable_recording,
 };
 pub use wasm::{
     compile_wasm, compile_wasm_for_inspection, compile_wasm_with_map, compile_wasm_with_simd,

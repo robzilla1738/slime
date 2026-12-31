@@ -160,6 +160,7 @@ runtime_api! {
     TaskScopeSetLimit => task_scope_set_limit(ptr, I64, I64, I32) -> I32,
     TaskScopeSetDeadline => task_scope_set_deadline(ptr, I64, I64) -> I32,
     TaskScopeCancel => task_scope_cancel(ptr, I64) -> I32,
+    TaskScopeStat => task_scope_stat(ptr, I64, I64, ptr) -> I32,
     TaskSpawn => task_spawn(ptr, I64, I32, I32, I32, I64, ptr) -> I32,
     TaskScopeJoin => task_scope_join(ptr, I64, ptr) -> I32,
     ParForReduce => par_for_reduce(ptr, I64, I64, I64, ptr, I32, I32, I32, I64, ptr) -> I32,

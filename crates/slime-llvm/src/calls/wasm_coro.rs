@@ -1,7 +1,7 @@
 //! Heap-frame coroutine lowering for freestanding `wasm32`.
 //!
 //! Functions that can transitively execute `ChanRecvWait`, `ChanSendWait`,
-//! `LockAcquire`, `LockWith` (when contended), `TaskScopeJoin`, or
+//! `ChanSelectWait`, `LockAcquire`, `LockWith` (when contended), `TaskScopeJoin`, or
 //! `TaskScopeRun` are compiled to pollable state machines:
 //!   `define internal i32 @__slime_coro_<fid>(ptr %frame, ptr %task, ptr %ret_out)`
 //! returning `0` when complete (or when `task->trap_code != 0`) and `1` when
@@ -324,6 +324,41 @@ fn emit_coro_suspend_call(
             );
             let res_lbl = em.next_lbl("sw_res");
             let park_lbl = em.next_lbl("sw_park");
+            let sid = alloc_state(res_lbl.clone(), dispatch_arms);
+            let is_p = em.next_tmp();
+            let _ = writeln!(em.out, "  {is_p} = icmp ne i32 {st}, 0");
+            let _ = writeln!(em.out, "  br i1 {is_p}, label %{park_lbl}, label %{res_lbl}");
+            let _ = writeln!(em.out, "{park_lbl}:");
+            let stp = em.next_tmp();
+            let _ = writeln!(em.out, "  {stp} = getelementptr i8, ptr %__slime_frame, i32 8");
+            let _ = writeln!(em.out, "  store i32 {sid}, ptr {stp}, align 4");
+            let _ = writeln!(em.out, "  ret i32 1");
+            let _ = writeln!(em.out, "{res_lbl}:");
+            if let Some(d) = dst {
+                let rcp = em.next_tmp();
+                let rc = em.next_tmp();
+                let _ = writeln!(em.out, "  {rcp} = getelementptr i8, ptr %__slime_task, i32 {TASK_OFF_WAIT_RC}");
+                let _ = writeln!(em.out, "  {rc} = load i32, ptr {rcp}, align 4");
+                let (dp, dt) = em.place_address(d, crate::emit::view::Access::Write)?;
+                em.store_place(d, &dp, &dt, &rc);
+                em.finish_writes(false);
+            }
+            let _ = writeln!(em.out, "  br label %bb{next_bb}");
+        }
+        SuspendKind::ChanSelectWait => {
+            if args.len() < 3 {
+                return Err(CodegenError::new("ChanSelectWait requires 3 arguments"));
+            }
+            let (chans_ptr, _) = em.eval_operand(&args[0])?;
+            let (count_i64, _) = em.eval_operand(&args[1])?;
+            let (dl_i64, _) = em.eval_operand(&args[2])?;
+            let st = em.next_tmp();
+            let _ = writeln!(
+                em.out,
+                "  {st} = call i32 @__slime_ws_chan_select_wait(ptr {chans_ptr}, i64 {count_i64}, i64 {dl_i64}, ptr %__slime_task)"
+            );
+            let res_lbl = em.next_lbl("sel_res");
+            let park_lbl = em.next_lbl("sel_park");
             let sid = alloc_state(res_lbl.clone(), dispatch_arms);
             let is_p = em.next_tmp();
             let _ = writeln!(em.out, "  {is_p} = icmp ne i32 {st}, 0");

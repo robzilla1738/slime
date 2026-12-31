@@ -609,11 +609,19 @@ extern "c" {
     // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free)
     // errors: no error return; invalid arguments are ignored or handled per header; never unwinds
     // threads: any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls
+    pub fn slime_task_scope_set_dl(scope: MutPtr<slime_task_scope_t>, dl: u64, to: bool)
+    // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free)
+    // errors: no error return; invalid arguments are ignored or handled per header; never unwinds
+    // threads: any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls
     pub fn slime_task_scope_set_limit(scope: MutPtr<slime_task_scope_t>, max_in_flight: usize)
     // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free)
     // errors: returns true on success/valid state, false on invalid argument, capacity/limit failure or unavailable state; no error code; never unwinds
     // threads: any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls
     pub fn slime_task_scope_set_running_limit(scope: MutPtr<slime_task_scope_t>, limit: usize) -> bool
+    // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free)
+    // errors: no error return; invalid arguments are ignored or handled per header; never unwinds
+    // threads: any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls
+    pub fn slime_task_scope_stat(scope: MutPtr<slime_task_scope_t>, field: u64) -> u64
     // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); call_site=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); task_ctx=borrowed_opaque_ctx (caller-owned opaque context; callee neither inspects nor frees)
     // errors: returns NULL/0 on invalid args or allocation failure; spawn rejection returns 0 and leaves task_ctx with submitter (guarded spawn discards exactly once after admission); never unwinds
     // threads: any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls

@@ -448,7 +448,7 @@ pub(crate) fn analyze_function(module: &Module, func: &Function) -> Analysis {
     }
 
     let (rpo, in_cycle) = control_flow::order_and_cycles(func);
-    let liveness = compute_liveness(func, &rpo, &in_cycle);
+    let liveness = compute_liveness_for_module(module, func, &rpo, &in_cycle);
     // In a forward chain each destination has exactly one reachable
     // predecessor. There are no joins or edge drops, and block order is
     // already diagnostic order. Carry the state through each call once.

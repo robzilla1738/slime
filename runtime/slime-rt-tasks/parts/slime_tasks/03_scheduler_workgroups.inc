@@ -6,6 +6,7 @@ typedef struct st_worker_arg_t {
 
 static _Thread_local slime_task_pool_t *st_mcr_pool = NULL;
 static _Thread_local uint32_t st_mcr_core = 0;
+static _Thread_local slime_task_scope_t *st_cur_scope = NULL;
 
 static void mcr_emit(slime_task_pool_t *pool, uint64_t *rseq, uint32_t *lc, uint64_t *ls,
     uint32_t tid, uint32_t rid, uint8_t kind, uint8_t otag, uint64_t odata, uint64_t mid, uint64_t val) {
@@ -797,20 +798,21 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
                 st_ensure_guard_altstack();
 #endif
                 st_fiber_t *prev = st_cur_fiber;
+                slime_task_scope_t *prev_sc = st_cur_scope;
                 void *worker_frames = NULL;
-                st_cur_fiber = f;
+                st_cur_fiber = f; st_cur_scope = scope;
                 slime_rt_swap_frame_tls(&worker_frames, &f->rt_frames);
 #if defined(_WIN32)
                 bool converted = !IsThreadAFiber();
                 if (converted && !ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH)) {
                     slime_rt_swap_frame_tls(&f->rt_frames, &worker_frames);
-                    st_cur_fiber = prev;
+                    st_cur_fiber = prev; st_cur_scope = prev_sc;
                     poll = SLIME_POLL_TRAPPED;
                 } else {
                     f->worker_fiber = GetCurrentFiber();
                     SwitchToFiber(f->handle);
                     slime_rt_swap_frame_tls(&f->rt_frames, &worker_frames);
-                    st_cur_fiber = prev;
+                    st_cur_fiber = prev; st_cur_scope = prev_sc;
                     if (converted) ConvertFiberToThread();
                     if (f->done) {
                         poll = f->result;
@@ -837,7 +839,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
                 st_fiber_swap(&f->worker_ctx, &f->ctx);
 #endif
                 slime_rt_swap_frame_tls(&f->rt_frames, &worker_frames);
-                st_cur_fiber = prev;
+                st_cur_fiber = prev; st_cur_scope = prev_sc;
                 if (f->done) {
                     poll = f->result;
                     st_mutex_lock(&pool->mu);
@@ -856,7 +858,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         poll = SLIME_POLL_CANCELLED;
     } else if (step) {
         e->discard = NULL;
-        poll = step(&e->frame, task_ctx);
+        slime_task_scope_t *psc = st_cur_scope; st_cur_scope = scope; poll = step(&e->frame, task_ctx); st_cur_scope = psc;
     } else {
         poll = SLIME_POLL_COMPLETED;
     }
@@ -971,12 +973,12 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
              * cannot return and destroy scope during the cancellation walk. */
             cancel_scope_tasks(pool, scope);
         }
+        bool was_cancelled = e->frame.cancelled != 0;
         task_free(e);
         st_mutex_lock(&pool->mu);
         pool->retiring--;
-        if (scope->remaining > 0) {
-            scope->remaining--;
-        }
+        if (scope->remaining > 0) scope->remaining--;
+        if (was_cancelled) scope->cancelled_count++; else if (!trapped) scope->completed++;
         scope_wake_waiters_locked(scope);
         st_cond_broadcast(&pool->join_cv);
         st_mutex_unlock(&pool->mu);

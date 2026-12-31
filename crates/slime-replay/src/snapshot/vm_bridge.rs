@@ -1201,6 +1201,8 @@ fn p_to_sched(s: &PortableScheduler) -> Result<VmSchedulerSnapshot, SnapshotErro
                     timed_out: false,
                     live: sc.live as usize,
                     admitted: sc.admitted,
+                    completed: 0,
+                    cancelled_count: 0,
                     cancelled: sc.cancelled,
                     traps: sc.traps.clone(),
                     child_tasks: sc.child_tasks.clone(),

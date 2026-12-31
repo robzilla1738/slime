@@ -88,6 +88,8 @@ pub struct JitHostState {
     pub(crate) sync: Arc<JitSyncState>,
     /// First failed sibling of this particular synchronous task scope.
     pub(crate) scope_failure: Option<Arc<std::sync::atomic::AtomicI32>>,
+    /// Enclosing task scope ID for source-level `TaskScope.*()` inspection (`0` outside a scope).
+    pub(crate) current_scope_id: u64,
     /// Synchronous callbacks need identities distinct from sibling fibers.
     pub(crate) callback_task_id: std::sync::OnceLock<slime_tasks::TaskId>,
     /// Explicit fiber handle for this task (avoids TLS reads across migrating fibers).
@@ -156,6 +158,7 @@ impl JitHostState {
             boundary_tainted: false,
             sync: Arc::new(JitSyncState::new()),
             scope_failure: None,
+            current_scope_id: 0,
             callback_task_id: std::sync::OnceLock::new(),
             fiber: None,
             caps_slot: ScopedCapsSlot::default(),
@@ -838,6 +841,7 @@ impl JitHostState {
             ("slime_rt_task_scope_set_limit", crate::conc::rt_task_scope_set_limit as *const u8),
             ("slime_rt_task_scope_set_deadline", crate::conc::rt_task_scope_set_deadline as *const u8),
             ("slime_rt_task_scope_cancel", crate::conc::rt_task_scope_cancel as *const u8),
+            ("slime_rt_task_scope_stat", crate::conc::rt_task_scope_stat as *const u8),
             ("slime_rt_task_spawn", crate::conc::rt_task_spawn as *const u8),
             ("slime_rt_task_scope_join", crate::conc::rt_task_scope_join as *const u8),
             ("slime_rt_par_for_reduce", crate::conc::rt_par_for_reduce as *const u8),

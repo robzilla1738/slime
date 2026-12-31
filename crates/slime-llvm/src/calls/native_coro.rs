@@ -953,7 +953,8 @@ fn emit_suspend_call(
                 dispatch_arms,
             )?;
         }
-        SuspendKind::TaskScopeJoin
+        SuspendKind::ChanSelectWait
+        | SuspendKind::TaskScopeJoin
         | SuspendKind::TaskScopeRun { .. }
         | SuspendKind::IndirectCall(_) => {
             return Err(CodegenError::new("non-pollable suspend kind reached native coro lowering"));

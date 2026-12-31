@@ -619,8 +619,14 @@ static void recovery_clear(slime_desktop_v1_t *ctx) {
     ctx->recovery_name = NULL; ctx->recovery_data = NULL; ctx->recovery_len = 0u; ctx->has_recovery = 0;
 }
 
+#if defined(_WIN32)
+static int win_lookup_state_id(char *out, size_t cap) { char exe[MAX_PATH], sub[256], raw[MAX_PATH], loc[MAX_PATH], tmp[MAX_PATH]; HKEY root = NULL, app = NULL; DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH), i = 0, sl, vl, ty, er; if (!n || n >= MAX_PATH) return 0; while (n > 0 && exe[n - 1] != '\\' && exe[n - 1] != '/') n--; exe[n ? n - 1 : 0] = '\0'; if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Slime\\Apps", 0, KEY_READ, &root) != ERROR_SUCCESS) return 0; while (sl = (DWORD)sizeof(sub), (er = RegEnumKeyExA(root, i++, sub, &sl, NULL, NULL, NULL, NULL)) != ERROR_NO_MORE_ITEMS) { if (er == ERROR_MORE_DATA) continue; if (er != ERROR_SUCCESS || RegOpenKeyExA(root, sub, 0, KEY_READ, &app) != ERROR_SUCCESS) continue; vl = (DWORD)(sizeof(raw) - 1u); ty = 0; const char *lp = raw; if (RegQueryValueExA(app, "InstallLocation", NULL, &ty, (LPBYTE)raw, &vl) == ERROR_SUCCESS && (ty == REG_SZ || ty == REG_EXPAND_SZ)) { raw[vl] = '\0'; if (ty == REG_EXPAND_SZ) { DWORD en = ExpandEnvironmentStringsA(raw, loc, MAX_PATH); if (en && en < MAX_PATH) lp = loc; } snprintf(tmp, sizeof(tmp), "%s", lp); size_t ll = strlen(tmp); while (ll > 0 && (tmp[ll - 1] == '\\' || tmp[ll - 1] == '/')) tmp[--ll] = '\0'; if (!_stricmp(tmp, exe) && (vl = (DWORD)(cap - 1u), RegQueryValueExA(app, "StateId", NULL, &ty, (LPBYTE)out, &vl) == ERROR_SUCCESS) && ty == REG_SZ && vl > 0) { out[vl] = '\0'; RegCloseKey(app); RegCloseKey(root); return 1; } } RegCloseKey(app); } RegCloseKey(root); return 0; }
+#endif
 static void init_state_store(slime_desktop_v1_t *ctx) {
     const char *raw_id = getenv("SLIME_DESKTOP_APP_ID");
+#if defined(_WIN32)
+    char reg_id[52]; if ((!raw_id || !raw_id[0]) && win_lookup_state_id(reg_id, sizeof(reg_id))) raw_id = reg_id;
+#endif
     char id[52]; size_t k = 0u;
     if (raw_id) for (size_t i = 0; raw_id[i] && k < 48u; i++) {
         unsigned char c = (unsigned char)raw_id[i];
@@ -640,19 +646,14 @@ static void init_state_store(slime_desktop_v1_t *ctx) {
         const char *root = getenv("XDG_STATE_HOME"), *fmt = "%s/slime-%s";
         if (!root || !root[0]) { root = getenv("HOME"); fmt = "%s/.local/state/slime-%s"; }
 #endif
-        if (root && root[0]) {
-            size_t n = strlen(root) + strlen(id) + 48u;
-            ctx->state_dir = (char *)malloc(n);
-            if (ctx->state_dir) snprintf(ctx->state_dir, n, fmt, root, id);
-        }
+        if (root && root[0]) { size_t n = strlen(root) + strlen(id) + 48u; ctx->state_dir = (char *)malloc(n); if (ctx->state_dir) snprintf(ctx->state_dir, n, fmt, root, id); }
     }
 #endif
     if (ctx->state_dir) {
 #if !defined(_WIN32)
         cleanup_orphan_save_temps_in_dir(ctx->state_dir);
 #endif
-        grant_load(ctx);
-        recovery_load(ctx);
+        grant_load(ctx); recovery_load(ctx);
     }
 }
 
@@ -662,16 +663,9 @@ static void destroy_state_store(slime_desktop_v1_t *ctx) {
 }
 
 static file_slot_t *file_slot_alloc(slime_desktop_v1_t *ctx, int is_save, uint32_t *out_slot) {
-    for (uint32_t i = 0; i < MAX_FILES; i++) {
-        if (!ctx->files[i].alive) {
-            file_slot_t *f = &ctx->files[i];
-            uint32_t next_gen = f->gen + 1u ? f->gen + 1u : 1u;
-            file_slot_reset(f);
-            f->gen = next_gen;
-            f->is_save = is_save;
-            *out_slot = i;
-            return f;
-        }
+    for (uint32_t i = 0; i < MAX_FILES; i++) if (!ctx->files[i].alive) {
+        file_slot_t *f = &ctx->files[i]; uint32_t next_gen = f->gen + 1u ? f->gen + 1u : 1u;
+        file_slot_reset(f); f->gen = next_gen; f->is_save = is_save; *out_slot = i; return f;
     }
     return NULL;
 }

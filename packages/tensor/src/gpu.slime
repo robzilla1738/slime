@@ -1,0 +1,66 @@
+//! Pointwise `@cpu_gpu` tensor kernels lowering cleanly to CPU, Wasm32, WGSL,
+//! MSL, SPIR-V, and HLSL through Slime's public compiler interface.
+
+@no_alloc
+fn sigmoid_f32(x: f32) -> f32 {
+    if x >= 0.0f32 {
+        let z = exp(-x)
+        1.0f32 / (1.0f32 + z)
+    } else {
+        let z = exp(x)
+        z / (1.0f32 + z)
+    }
+}
+
+/// Fused affine + SiLU activation: `y = (a * x + b) * sigmoid(a * x + b)`.
+@cpu_gpu
+pub fn tensor_affine_silu(x: f32, @uniform scale: f32, @uniform bias: f32) -> f32 {
+    let z = x * scale + bias
+    z * sigmoid_f32(z)
+}
+
+/// Fused affine + tanh-approx GELU activation.
+@cpu_gpu
+pub fn tensor_affine_gelu(x: f32, @uniform scale: f32, @uniform bias: f32) -> f32 {
+    let z = x * scale + bias
+    let inner = 0.7978845608f32 * (z + 0.044715f32 * z * z * z)
+    let e2 = exp(-2.0f32 * abs(inner))
+    let t = if inner >= 0.0f32 {
+        (1.0f32 - e2) / (1.0f32 + e2)
+    } else {
+        (e2 - 1.0f32) / (1.0f32 + e2)
+    }
+    0.5f32 * z * (1.0f32 + t)
+}
+
+/// Fused bias + scale + residual + clamp (`clamp((x + bias) * scale + res, lo, hi)`).
+@cpu_gpu
+pub fn tensor_bias_scale_res_clamp(
+    x: f32,
+    residual: f32,
+    @uniform bias: f32,
+    @uniform scale: f32,
+    @uniform lo: f32,
+    @uniform hi: f32,
+) -> f32 {
+    clamp((x + bias) * scale + residual, lo, hi)
+}
+
+/// Fused leaky-ReLU + affine output scaling.
+@cpu_gpu
+pub fn tensor_leaky_relu_affine(
+    x: f32,
+    @uniform neg_slope: f32,
+    @uniform out_scale: f32,
+    @uniform out_bias: f32,
+) -> f32 {
+    let a = if x >= 0.0f32 { x } else { neg_slope * x }
+    a * out_scale + out_bias
+}
+
+/// Fused gated linear unit (`value * sigmoid(gate + bias)`).
+@cpu_gpu
+pub fn tensor_swiglu_gate(value: f32, gate: f32, @uniform gate_bias: f32) -> f32 {
+    let g = gate + gate_bias
+    value * (g * sigmoid_f32(g))
+}
