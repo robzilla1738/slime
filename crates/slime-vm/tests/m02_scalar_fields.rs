@@ -2,12 +2,12 @@
 //! Invalid indices must still trap.
 use slime_mir::autodiff::{build_reverse_grad, AutodiffOptions, MemoryBudget};
 use slime_mir::{
-    verify_all, AggregateKind, BinOp, ConstValue, Function, Module, Operand, Place, Rvalue, Span,
-    Statement, Terminator, TrapCode, Type,
+    verify_all, AggregateKind, BinOp, CastKind, ConstValue, Function, Module, Operand, Place,
+    Rvalue, Span, Statement, Terminator, TrapCode, Type,
 };
 use slime_vm::{Value, Vm, VmError};
 
-fn sample(index: u32) -> (Module, String) {
+fn sample(index: Option<u32>) -> (Module, String) {
     let mut m = Module::new("projection");
     let span = Span::synthetic();
     let mut f = Function::new("array", Type::F64, span);
@@ -25,7 +25,11 @@ fn sample(index: u32) -> (Module, String) {
     let k = |n| Rvalue::Use(Operand::Const(ConstValue::U32(n)));
     let copy = Operand::copy_local;
     let mut push = |s| f.block_mut(block).push(s);
-    push(assign(i, k(index)));
+    let selected = index.map(k).unwrap_or_else(|| Rvalue::Cast {
+        kind: CastKind::F64ToU32Checked,
+        operand: copy(x),
+    });
+    push(assign(i, selected));
     push(assign(j, k(1)));
     push(assign(
         a,
@@ -77,7 +81,7 @@ fn sample(index: u32) -> (Module, String) {
 
 #[test]
 fn static_swap_and_overwrite_preserve_values_and_adjoints() {
-    let (m, name) = sample(0);
+    let (m, name) = sample(Some(0));
     for x in [-1.5, 0.625, -0.0, 0.0] {
         let run = |target: &str| {
             let mut vm = Vm::new(&m);
@@ -111,7 +115,7 @@ fn static_swap_and_overwrite_preserve_values_and_adjoints() {
 
 #[test]
 fn invalid_index_still_traps() {
-    let (m, name) = sample(2);
+    let (m, name) = sample(Some(2));
     for target in ["array", &name] {
         let error = Vm::new(&m)
             .call_by_name(target, vec![Value::F64(1.0)])
@@ -126,5 +130,24 @@ fn invalid_index_still_traps() {
             ),
             "{error:?}"
         );
+    }
+}
+
+#[test]
+fn runtime_projection_retains_both_traps() {
+    let (m, name) = sample(None);
+    for target in ["array", &name] {
+        for (x, expected) in [
+            (-1.0, TrapCode::IntegerOverflow),
+            (2.5, TrapCode::OutOfBounds),
+        ] {
+            let error = Vm::new(&m)
+                .call_by_name(target, vec![Value::F64(x)])
+                .expect_err("invalid index");
+            assert!(
+                matches!(error, VmError::Trap {code,..} if code==expected),
+                "{error:?}"
+            );
+        }
     }
 }
