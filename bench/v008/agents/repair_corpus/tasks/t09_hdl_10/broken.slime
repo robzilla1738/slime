@@ -1,0 +1,13 @@
+@linear
+pub struct Lease_10 { pub code: u32 }
+impl Lease_10 {
+    @no_alloc pub fn commit(take self) -> u32 { let Lease_10 { code } = self; code }
+    @no_alloc pub fn release(take self) -> u32 { let Lease_10 { code: _ } = self; 0u32 }
+}
+@no_alloc
+pub fn use_lease_10(take tok: Lease_10, size: u32) -> Result<u32, u32> {
+    if size > 104u32 {
+        return Err(1u32)
+    }
+    Ok(tok.commit())
+}

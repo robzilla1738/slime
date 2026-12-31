@@ -1,0 +1,43 @@
+00000284 <step>:
+     284: 4048         	eors	r0, r1
+     286: 0041         	lsls	r1, r0, #0x1
+     288: b2c9         	uxtb	r1, r1
+     28a: 0600         	lsls	r0, r0, #0x18
+     28c: bf48         	it	mi
+     28e: f081 0107    	eormi	r1, r1, #0x7
+     292: 0048         	lsls	r0, r1, #0x1
+     294: b2c0         	uxtb	r0, r0
+     296: 2980         	cmp	r1, #0x80
+     298: bf28         	it	hs
+     29a: f080 0007    	eorhs	r0, r0, #0x7
+     29e: 0041         	lsls	r1, r0, #0x1
+     2a0: b2c9         	uxtb	r1, r1
+     2a2: 2880         	cmp	r0, #0x80
+     2a4: bf28         	it	hs
+     2a6: f081 0107    	eorhs	r1, r1, #0x7
+     2aa: 0048         	lsls	r0, r1, #0x1
+     2ac: b2c0         	uxtb	r0, r0
+     2ae: 2980         	cmp	r1, #0x80
+     2b0: bf28         	it	hs
+     2b2: f080 0007    	eorhs	r0, r0, #0x7
+     2b6: 0041         	lsls	r1, r0, #0x1
+     2b8: b2c9         	uxtb	r1, r1
+     2ba: 2880         	cmp	r0, #0x80
+     2bc: bf28         	it	hs
+     2be: f081 0107    	eorhs	r1, r1, #0x7
+     2c2: 0048         	lsls	r0, r1, #0x1
+     2c4: b2c0         	uxtb	r0, r0
+     2c6: 2980         	cmp	r1, #0x80
+     2c8: bf28         	it	hs
+     2ca: f080 0007    	eorhs	r0, r0, #0x7
+     2ce: 0041         	lsls	r1, r0, #0x1
+     2d0: b2c9         	uxtb	r1, r1
+     2d2: 2880         	cmp	r0, #0x80
+     2d4: bf28         	it	hs
+     2d6: f081 0107    	eorhs	r1, r1, #0x7
+     2da: 0048         	lsls	r0, r1, #0x1
+     2dc: b2c0         	uxtb	r0, r0
+     2de: 2980         	cmp	r1, #0x80
+     2e0: bf28         	it	hs
+     2e2: f080 0007    	eorhs	r0, r0, #0x7
+     2e6: 4770         	bx	lr

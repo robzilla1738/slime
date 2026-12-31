@@ -1,0 +1,20 @@
+//! K02 control loop 18: 12-iteration UART frame Fletcher-style checksum.
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    let mut s1 = state & 0xffu32
+    let mut s2 = (state >> 8u32) & 0xffu32
+    let mut i = 0u32
+    while i < 12u32 {
+        let b = (sample.wrapping_add(i.wrapping_mul(13u32))) & 0xffu32
+        s1 = s1.wrapping_add(b)
+        if s1 >= 255u32 {
+            s1 = s1.wrapping_sub(255u32)
+        }
+        s2 = s2.wrapping_add(s1)
+        if s2 >= 255u32 {
+            s2 = s2.wrapping_sub(255u32)
+        }
+        i = i.wrapping_add(1u32)
+    }
+    (s2 << 8u32) | s1
+}

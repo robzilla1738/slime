@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "device": "ESP32S3",
+  "version": "1.0",
+  "chip_family": "xtensa-lx7",
+  "target_triple": "xtensa-esp32s3-none-elf",
+  "usize_rule": "slime-usize-w32-v1",
+  "backend_status": "planned",
+  "word_aligned_mmio_only": true,
+  "backend_plan_doc": "packages/hal/xtensa/README.md (and docs/v0.1.0/evidence/orders/P08/xtensa-backend-plan.md)",
+  "svd_sha256": "5e305549a39bcde0b72e4b064a9f5300af9c6342d13e734031f57eb3c1e81631",
+  "peripherals": [
+    {
+      "name": "UART0",
+      "base_address": "0x60000000",
+      "interrupts": [
+        { "name": "UART0_INTR", "value": 28 }
+      ],
+      "registers": [
+        { "name": "FIFO", "offset": "0x0", "addr": "0x60000000", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xffffff00", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "STATUS", "offset": "0x1c", "addr": "0x6000001c", "bits": 32, "access": "read-only", "reset": "0x0", "reserved_mask": "0xfc00fc00", "w1c_mask": "0x0", "fields": 2 }
+      ]
+    },
+    {
+      "name": "GPIO",
+      "base_address": "0x60004000",
+      "interrupts": [
+      ],
+      "registers": [
+        { "name": "OUT", "offset": "0x4", "addr": "0x60004004", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0x0", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "ENABLE", "offset": "0x20", "addr": "0x60004020", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0x0", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "IN", "offset": "0x3c", "addr": "0x6000403c", "bits": 32, "access": "read-only", "reset": "0x0", "reserved_mask": "0x0", "w1c_mask": "0x0", "fields": 1 }
+      ]
+    },
+    {
+      "name": "I2C0",
+      "base_address": "0x60013000",
+      "interrupts": [
+      ],
+      "registers": [
+        { "name": "CTR", "offset": "0x4", "addr": "0x60013004", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xffffffcf", "w1c_mask": "0x0", "fields": 2 },
+        { "name": "FIFO_DATA", "offset": "0x1c", "addr": "0x6001301c", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xffffff00", "w1c_mask": "0x0", "fields": 1 }
+      ]
+    },
+    {
+      "name": "SPI2",
+      "base_address": "0x60024000",
+      "interrupts": [
+      ],
+      "registers": [
+        { "name": "CMD", "offset": "0x0", "addr": "0x60024000", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0xfeffffff", "w1c_mask": "0x0", "fields": 1 },
+        { "name": "W0", "offset": "0x98", "addr": "0x60024098", "bits": 32, "access": "read-write", "reset": "0x0", "reserved_mask": "0x0", "w1c_mask": "0x0", "fields": 1 }
+      ]
+    }
+  ]
+}

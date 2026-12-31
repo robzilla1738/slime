@@ -1,0 +1,9 @@
+@no_alloc
+pub fn bounded_sum_9(xs: [u64]) -> u64 {
+    let mut acc = 0u64
+    for x in xs {
+        if acc + x >= 9000u64 { return 9000u64 }
+        acc = acc + x
+    }
+    acc
+}

@@ -33,6 +33,7 @@ slime-net = { path = "../slime-net" }
 slime-app = { path = "../slime-app" }
 slime-db = { path = "../slime-db" }
 slime-lsp = { path = "../slime-lsp" }
+slime-verify = { path = "../slime-verify" }
 blake3 = "1"
 rustix = { version = "1.1.7", features = ["net", "event"] }
 

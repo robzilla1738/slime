@@ -1,0 +1,11 @@
+//! K02 control loop 02: countdown 12-iteration exponential decay.
+@no_alloc
+pub fn step(state: u32, sample: u32) -> u32 {
+    let mut acc = state.wrapping_add(sample)
+    let mut i = 12u32
+    while i > 0u32 {
+        acc = acc.wrapping_sub(acc >> 3u32)
+        i = i.wrapping_sub(1u32)
+    }
+    acc
+}

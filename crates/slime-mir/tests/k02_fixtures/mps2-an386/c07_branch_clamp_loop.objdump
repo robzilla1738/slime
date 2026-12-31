@@ -1,0 +1,56 @@
+00000284 <step>:
+     284: f001 011f    	and	r1, r1, #0x1f
+     288: fa51 f280    	uxtab	r2, r1, r0
+     28c: 2a10         	cmp	r2, #0x10
+     28e: bf98         	it	ls
+     290: 2210         	movls	r2, #0x10
+     292: 2af0         	cmp	r2, #0xf0
+     294: f04f 00f0    	mov.w	r0, #0xf0
+     298: bf28         	it	hs
+     29a: 4602         	movhs	r2, r0
+     29c: 440a         	add	r2, r1
+     29e: 2af0         	cmp	r2, #0xf0
+     2a0: bf28         	it	hs
+     2a2: 4602         	movhs	r2, r0
+     2a4: 440a         	add	r2, r1
+     2a6: 2af0         	cmp	r2, #0xf0
+     2a8: bf28         	it	hs
+     2aa: 4602         	movhs	r2, r0
+     2ac: 440a         	add	r2, r1
+     2ae: 2af0         	cmp	r2, #0xf0
+     2b0: bf28         	it	hs
+     2b2: 4602         	movhs	r2, r0
+     2b4: 440a         	add	r2, r1
+     2b6: 2af0         	cmp	r2, #0xf0
+     2b8: bf28         	it	hs
+     2ba: 4602         	movhs	r2, r0
+     2bc: 440a         	add	r2, r1
+     2be: 2af0         	cmp	r2, #0xf0
+     2c0: bf28         	it	hs
+     2c2: 4602         	movhs	r2, r0
+     2c4: 440a         	add	r2, r1
+     2c6: 2af0         	cmp	r2, #0xf0
+     2c8: bf28         	it	hs
+     2ca: 4602         	movhs	r2, r0
+     2cc: 440a         	add	r2, r1
+     2ce: 2af0         	cmp	r2, #0xf0
+     2d0: bf28         	it	hs
+     2d2: 4602         	movhs	r2, r0
+     2d4: 440a         	add	r2, r1
+     2d6: 2af0         	cmp	r2, #0xf0
+     2d8: bf28         	it	hs
+     2da: 4602         	movhs	r2, r0
+     2dc: 440a         	add	r2, r1
+     2de: 2af0         	cmp	r2, #0xf0
+     2e0: bf28         	it	hs
+     2e2: 4602         	movhs	r2, r0
+     2e4: 440a         	add	r2, r1
+     2e6: 2af0         	cmp	r2, #0xf0
+     2e8: bf28         	it	hs
+     2ea: 4602         	movhs	r2, r0
+     2ec: 4411         	add	r1, r2
+     2ee: 29f0         	cmp	r1, #0xf0
+     2f0: bf38         	it	lo
+     2f2: 4608         	movlo	r0, r1
+     2f4: 4770         	bx	lr
+     2f6: d4d4         	bmi	0x2a2 <step+0x1e>       @ imm = #-0x58

@@ -1,0 +1,12 @@
+{
+  "allowed_uses": [],
+  "family": "durability",
+  "id": "t09_dur_10",
+  "issue_sha256": "a2c371b48d1919d86d1d83bf9fcfe07cc504543aa1eeed2624f92ca2c9352c4d",
+  "oracle_sha256": "5c6e10d5337f550c8c9c7e6bbb861d71a333e2502ff64f8890fd339f03eeaf25",
+  "prompt": "Advance durable_seq by 1 only when uncommitted > 0 and durable_seq + uncommitted <= 10000; reject overflow without mutating durable_seq.",
+  "required_pub_fns": [
+    "wal_commit"
+  ],
+  "title": "WAL sequence monotonic commit #10 (cap 10000)"
+}
