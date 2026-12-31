@@ -1,6 +1,7 @@
 //! Embedded `std.<module>` resolution and unresolved `use` diagnostics.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
 
 use slime_diagnostics::{Diagnostic, FileId, SourceMap};
 use slime_stdlib::StdModule;
@@ -60,11 +61,18 @@ impl HirModule {
 
 /// Registers every embedded module's source under its stable library identity.
 pub fn register_std_sources(sources: &mut SourceMap) {
-    for (index, module) in slime_stdlib::ALL_MODULES.iter().enumerate() {
-        if let Some(file) = std_file_id(index) {
-            sources.add_file_with_id(file, module.path, module.source());
+    // Only embedded sources are immutable for the life of this process.
+    // Each editor revision keeps its own user files and any replacements.
+    static INDEXED: OnceLock<SourceMap> = OnceLock::new();
+    sources.extend_files(INDEXED.get_or_init(|| {
+        let mut indexed = SourceMap::new();
+        for (index, module) in slime_stdlib::ALL_MODULES.iter().enumerate() {
+            if let Some(file) = std_file_id(index) {
+                indexed.add_file_with_id(file, module.path, module.source());
+            }
         }
-    }
+        indexed
+    }));
 }
 
 /// Records each referenced standard-library module's own language edition.
