@@ -1034,8 +1034,20 @@ pub fn compile_native_with_link_mode(
         cmd.output()
             .map_err(|e| CodegenError::new(format!("failed to invoke {gcc}: {e}")))?
     } else {
-        let use_pgo_c_objs = !pgo_c_flags.is_empty();
-        let bridges = if !use_pgo_c_objs && release && !is_cross && (linux || is_apple) && cap_c_srcs.len() > 1 {
+        // Native task runs compile the large task runtime on every invocation.
+        // Schedule it with the generated IR and harness when all three can
+        // share the same host flags. Keep specialized codegen paths separate.
+        let split_task_ir = uses_tasks
+            && !release
+            && !debug
+            && !is_cross
+            && (linux || is_apple)
+            && units.is_none()
+            && cap_objc_srcs.is_empty()
+            && link_mode == LinkMode::Dynamic
+            && matches!(options.pgo, crate::profile::PgoMode::Off);
+        let compile_runtime = split_task_ir || !pgo_c_flags.is_empty();
+        let bridges = if !compile_runtime && release && !is_cross && (linux || is_apple) && cap_c_srcs.len() > 1 {
             Some(runtime_objects::compile(
                 &clang_cmd, &tmp, &cap_c_srcs, &cap_cflags, &[], uses_threads, record_enabled,
             ).inspect_err(|_| {
@@ -1044,8 +1056,12 @@ pub fn compile_native_with_link_mode(
         } else {
             None
         };
-        let pgo_c_objs = if use_pgo_c_objs {
+        let mut task_ir_object = None;
+        let runtime_objs = if compile_runtime {
             let mut srcs = Vec::new();
+            if split_task_ir {
+                srcs.push(ll_path.clone());
+            }
             if has_shim && uses_trap_site {
                 srcs.push(rt_c_path.clone());
             }
@@ -1066,6 +1082,10 @@ pub fn compile_native_with_link_mode(
             ).inspect_err(|_| {
                 let _ = fs::remove_dir_all(&tmp);
             })?;
+            if split_task_ir {
+                // Preserve module, correctly rounded math, and runtime link order.
+                task_ir_object = Some(objs.remove(0));
+            }
             if pgo_gen_enabled {
                 let pgo_rt_dir = tmp.join("pgo_rt");
                 fs::create_dir_all(&pgo_rt_dir)
@@ -1087,7 +1107,9 @@ pub fn compile_native_with_link_mode(
         {
             cmd.arg("-fuse-ld=lld");
         }
-        if let Some(units) = units {
+        if let Some(object) = task_ir_object {
+            cmd.args(["-x", "none"]).arg(object);
+        } else if let Some(units) = units {
             let objects = units.compile(&cmd, &ll_path, &tmp).inspect_err(|_| {
                 let _ = fs::remove_dir_all(&tmp);
             })?;
@@ -1135,7 +1157,7 @@ pub fn compile_native_with_link_mode(
                 cmd.arg(obj);
             }
         }
-        if let Some(objs) = pgo_c_objs {
+        if let Some(objs) = runtime_objs {
             cmd.args(["-x", "none"]).args(objs);
             if !cap_objc_srcs.is_empty() {
                 cmd.args(["-x", "objective-c", "-fobjc-arc"]);

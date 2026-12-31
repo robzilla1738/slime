@@ -1,4 +1,4 @@
-//! Compile independent capability bridges with bounded concurrency. Link in source
+//! Compile independent IR and C inputs with bounded concurrency. Link in source
 //! order, and reap every child before returning even when one compiler fails.
 use super::CodegenError;
 use std::path::{Path, PathBuf};
@@ -43,16 +43,20 @@ pub(crate) fn compile(
                 }
             }
         }
-        cmd.args(clang.get_args())
-            .args(["-x", "c", "-std=c11", "-I"])
-            .arg(dir)
-            .args(flags)
-            .args(extra_c_flags);
+        cmd.args(clang.get_args());
+        if path.extension().is_some_and(|ext| ext == "ll") {
+            cmd.args(["-x", "ir"]);
+        } else {
+            cmd.args(["-x", "c", "-std=c11", "-I"])
+                .arg(dir)
+                .args(flags)
+                .args(extra_c_flags);
+            if recording {
+                cmd.arg("-DSLIME_RECORD_HEAP=1");
+            }
+        }
         if threaded {
             cmd.arg("-pthread");
-        }
-        if recording {
-            cmd.arg("-DSLIME_RECORD_HEAP=1");
         }
         let output = cmd.arg("-c").arg(path).arg("-o").arg(&objects[i]).output();
         match output {
@@ -82,12 +86,12 @@ pub(crate) fn compile(
         for _ in 1..workers.min(sources.len()) {
             let handle = std::thread::Builder::new()
                 .spawn_scoped(scope, worker)
-                .map_err(|e| CodegenError::new(format!("cannot start C compiler worker: {e}")))?;
+                .map_err(|e| CodegenError::new(format!("cannot start compiler worker: {e}")))?;
             helpers.push(handle);
         }
         let mut failures = worker();
         for helper in helpers {
-            failures.extend(helper.join().expect("C compiler worker panicked"));
+            failures.extend(helper.join().expect("compiler worker panicked"));
         }
         Ok::<_, CodegenError>(failures)
     })?;
