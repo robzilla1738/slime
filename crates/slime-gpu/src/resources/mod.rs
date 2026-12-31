@@ -1062,7 +1062,7 @@ impl GpuResourceTracker {
         }
     }
 
-    fn is_fence_abandoned_exact(&self, queue: QueueId, value: u64) -> bool {
+    pub(crate) fn is_fence_abandoned_exact(&self, queue: QueueId, value: u64) -> bool {
         let Some(intervals) = self.abandoned_fences.get(&queue) else {
             return false;
         };

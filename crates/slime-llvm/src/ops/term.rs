@@ -403,7 +403,7 @@ impl<'a> FnEmitter<'a> {
                         }
                     }
                 }
-                if self.in_coro {
+                if self.coro_mode.is_some() {
                     if ret_lty != "{}" {
                         let (_, al) = llvm_type_size_align(self.m, &self.f.ret_ty, self.opts.target);
                         let out_v = if self.tbaa.defer_canon_nan() && matches!(self.f.ret_ty, Type::F32 | Type::F64) {
@@ -493,7 +493,7 @@ impl<'a> FnEmitter<'a> {
                 self.worker_failure(*code);
             }
             Terminator::Trap { code, span } => {
-                if self.in_coro {
+                if self.coro_mode.is_some() {
                     self.emit_coro_trap(*code);
                     return Ok(());
                 }
