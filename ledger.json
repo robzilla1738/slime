@@ -684,17 +684,6 @@
     "examples/blood_bridge",
     "tools/blood"
    ]
-  },
-  "P10": {
-   "agent": "review_vm",
-   "branch": "v0.1.0/work/P10-let-slime-build-its-own-tools",
-   "since": "2026-12-31T18:53:54Z",
-   "until": "2027-01-01T06:53:54Z",
-   "writes": [
-    "docs/v0.1.0/evidence/orders/P10",
-    "packages/bootstrap_tools",
-    "tools/bootstrap"
-   ]
   }
  },
  "held": {},
@@ -1128,6 +1117,19 @@
     "runtime",
     "runtime/slime-rt-freestanding",
     "tools/freestanding"
+   ]
+  },
+  "P10": {
+   "agent": "review_vm",
+   "branch": "v0.1.0/work/P10-let-slime-build-its-own-tools",
+   "commit": "5559ba631e08538cdb06373e72a90793fade0e43",
+   "evidence": "docs/v0.1.0/evidence/orders/P10/README.md",
+   "since": "2026-12-31T18:53:54Z",
+   "submitted": "2026-12-31T19:06:53Z",
+   "writes": [
+    "docs/v0.1.0/evidence/orders/P10",
+    "packages/bootstrap_tools",
+    "tools/bootstrap"
    ]
   }
  }
