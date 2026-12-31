@@ -8,7 +8,7 @@ use slime_diagnostics::{Diagnostic, FileId, SourceMap, Span};
 use slime_hir::ModuleScopes;
 use slime_syntax::{
     ast::{Ident, Item, ItemKind, Module},
-    parse_with_edition, Edition,
+    parse_ast_with_edition, Edition,
 };
 
 use crate::{graph::collect_imports, mangle_sym, ImportDecl, PackageGraph, ResolvedPackage};
@@ -240,7 +240,7 @@ impl Resolver {
         let edition = pkg.edition();
         self.source_editions.insert(id, edition);
         self.source_roots.insert(id, pkg.root.clone());
-        let parsed = parse_with_edition(id, source, edition);
+        let parsed = parse_ast_with_edition(id, source, edition);
         self.diagnostics.extend(parsed.diagnostics);
         parsed.module
     }

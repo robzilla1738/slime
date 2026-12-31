@@ -31,9 +31,25 @@ pub(crate) fn lex_from_with_edition(
     start: usize,
     edition: crate::Edition,
 ) -> LexResult {
+    lex_for_parser(file, source, start, edition, TriviaMode::All)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TriviaMode {
+    All,
+    DocsOnly,
+}
+
+pub(crate) fn lex_for_parser(
+    file: FileId,
+    source: &str,
+    start: usize,
+    edition: crate::Edition,
+    mode: TriviaMode,
+) -> LexResult {
     let mut lexer = Lexer::new(file, source, edition);
     lexer.pos = start;
-    let tokens = lexer.run();
+    let tokens = lexer.run(mode);
     LexResult {
         tokens,
         diagnostics: lexer.diagnostics,
@@ -114,10 +130,10 @@ impl<'a> Lexer<'a> {
         Span::from_usize(self.file, start, self.pos)
     }
 
-    fn run(&mut self) -> Vec<Token> {
+    fn run(&mut self, mode: TriviaMode) -> Vec<Token> {
         let mut tokens = Vec::new();
         loop {
-            let (leading_trivia, has_newline_before) = self.scan_trivia();
+            let (leading_trivia, has_newline_before) = self.scan_trivia(mode);
             let start = self.pos;
             let Some(ch) = self.peek() else {
                 tokens.push(Token {
@@ -141,72 +157,48 @@ impl<'a> Lexer<'a> {
         tokens
     }
 
-    fn scan_trivia(&mut self) -> (Vec<Trivia>, bool) {
+    fn scan_trivia(&mut self, mode: TriviaMode) -> (Vec<Trivia>, bool) {
         let mut trivia = Vec::new();
         let mut has_newline = false;
 
         while let Some(ch) = self.peek() {
             let start = self.pos;
-            if ch == '\n' {
+            // Always scan the same bytes, including unterminated comments and
+            // embedded newlines. Only the lossless path needs their raw text.
+            let kind = if ch == '\n' || ch == '\r' {
                 let _ = self.bump();
+                if ch == '\r' {
+                    let _ = self.eat('\n');
+                }
                 has_newline = true;
-                trivia.push(Trivia {
-                    kind: TriviaKind::Newline,
-                    span: self.span_from(start),
-                    text: "\n".to_owned(),
-                });
-            } else if ch == '\r' {
-                let _ = self.bump();
-                let _ = self.eat('\n');
-                has_newline = true;
-                let text = self.source.get(start..self.pos).unwrap_or("\r").to_owned();
-                trivia.push(Trivia {
-                    kind: TriviaKind::Newline,
-                    span: self.span_from(start),
-                    text,
-                });
+                TriviaKind::Newline
             } else if ch.is_whitespace() {
                 let rest = self.rest();
-                let len = rest
+                self.pos += rest
                     .find(|c: char| c == '\n' || c == '\r' || !c.is_whitespace())
                     .unwrap_or(rest.len());
-                self.pos += len;
-                let text = rest[..len].to_owned();
-                trivia.push(Trivia {
-                    kind: TriviaKind::Whitespace,
-                    span: self.span_from(start),
-                    text,
-                });
+                TriviaKind::Whitespace
             } else if ch == '/' && self.peek_second() == Some('/') {
+                let rest = self.rest();
                 let kind = match self.peek_third() {
-                    Some('/') if self.rest().as_bytes().get(3) != Some(&b'/') => {
-                        TriviaKind::DocComment
-                    }
+                    Some('/') if rest.as_bytes().get(3) != Some(&b'/') => TriviaKind::DocComment,
                     Some('!') => TriviaKind::InnerDocComment,
                     _ => TriviaKind::LineComment,
                 };
-                let rest = self.rest();
-                let len = rest.find(['\n', '\r']).unwrap_or(rest.len());
-                self.pos += len;
-                let text = rest[..len].to_owned();
+                self.pos += rest.find(['\n', '\r']).unwrap_or(rest.len());
+                kind
+            } else if ch == '/' && self.peek_second() == Some('*') {
+                has_newline |= self.scan_block_comment(start);
+                TriviaKind::BlockComment
+            } else {
+                break;
+            };
+            if mode == TriviaMode::All || matches!(kind, TriviaKind::DocComment | TriviaKind::InnerDocComment) {
                 trivia.push(Trivia {
                     kind,
                     span: self.span_from(start),
-                    text,
+                    text: self.source[start..self.pos].to_owned(),
                 });
-            } else if ch == '/' && self.peek_second() == Some('*') {
-                let saw_nl = self.scan_block_comment(start);
-                if saw_nl {
-                    has_newline = true;
-                }
-                let text = self.source.get(start..self.pos).unwrap_or("").to_owned();
-                trivia.push(Trivia {
-                    kind: TriviaKind::BlockComment,
-                    span: self.span_from(start),
-                    text,
-                });
-            } else {
-                break;
             }
         }
 

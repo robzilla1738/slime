@@ -21,7 +21,7 @@ use slime_diagnostics::{
 };
 use slime_hir::{lower_module_for_target, relower_module, DefHash, DefId, HirModule, ModuleId};
 use slime_syntax::{
-    ast, format_source_with_edition, parse_with_edition, reparse_module_range,
+    ast, format_source_with_edition, parse_ast_with_edition, reparse_module_range,
     reparse_module_recovering, Edition,
 };
 
@@ -161,7 +161,7 @@ impl FileEntry {
 impl RecoverySnapshot {
     fn ensure_materialized(&mut self, fid: FileId, edition: Edition) {
         if self.hir.is_none() || self.check.is_none() {
-            let parsed = parse_with_edition(fid, &self.text, edition);
+            let parsed = parse_ast_with_edition(fid, &self.text, edition);
             let hir = lower_module_for_target(
                 ModuleId(fid.0),
                 &parsed.module,
@@ -2515,7 +2515,7 @@ impl SlimeDb {
                         drop(prev_fn_meta);
                         drop(prev_index_snap);
                         // Rebuild the prior clean snapshot only once on the rare clean -> invalid edge.
-                        let rebuilt_parsed = parse_with_edition(fid, &old_text, edition);
+                        let rebuilt_parsed = parse_ast_with_edition(fid, &old_text, edition);
                         let rebuilt_hir = lower_module_for_target(
                             ModuleId(fid.0),
                             &rebuilt_parsed.module,
@@ -2722,7 +2722,7 @@ impl SlimeDb {
                         }
                         None => (old_check, None),
                     };
-                    let prev_parsed = parse_with_edition(fid, &old_text, edition);
+                    let prev_parsed = parse_ast_with_edition(fid, &old_text, edition);
                     let rebuilt_hir = lower_module_for_target(
                         ModuleId(fid.0),
                         &prev_parsed.module,
@@ -2799,7 +2799,7 @@ impl SlimeDb {
                 None => match prior.as_mut().and_then(|old| old.syntax.take()) {
                     Some(module) => (module, Vec::new()),
                     None => {
-                        let parsed = parse_with_edition(fid, &text, edition);
+                        let parsed = parse_ast_with_edition(fid, &text, edition);
                         (parsed.module, parsed.diagnostics.as_slice().to_vec())
                     }
                 },
@@ -3394,7 +3394,7 @@ impl SlimeDb {
             };
             let (rev_deps, rev_proj_deps) = saved_rev_deps.unwrap_or_default();
             let snap_syntax = if old.parse_diags.is_empty() {
-                Some(parse_with_edition(fid, &old.text, edition).module)
+                Some(parse_ast_with_edition(fid, &old.text, edition).module)
             } else {
                 None
             };
