@@ -404,6 +404,26 @@ struct slime_task_pool_t {
     uint32_t mcr_task_lc;
 };
 
+#if defined(_WIN32) || defined(__aarch64__) || defined(__x86_64__)
+/* A stolen wave can finish on one worker and restart on another. Reuse idle
+ * stacks before mapping more. Only multi-entry caches consult other queues. */
+static st_fiber_t *st_fiber_take_cached(slime_task_pool_t *pool, size_t widx) {
+    size_t cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_acquire);
+    for (size_t n = 0; n < pool->num_workers; n++) {
+        st_queue_t *q = &pool->queues[widx];
+        if (cap > 1u) st_mutex_lock(&q->mu);
+        st_fiber_t *f = atomic_exchange_explicit(&q->spare_fiber, NULL, memory_order_acquire);
+        if (!f && cap > 1u && q->extra_fibers_len) f = q->extra_fibers[--q->extra_fibers_len];
+        if (f) atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+        if (cap > 1u) st_mutex_unlock(&q->mu);
+        if (f) return f;
+        if (cap <= 1u || !atomic_load_explicit(&pool->fiber_cache_count, memory_order_relaxed)) break;
+        if (++widx == pool->num_workers) widx = 0;
+    }
+    return NULL;
+}
+#endif
+
 #if defined(_WIN32)
 #define ST_HAS_FIBERS 1
 
@@ -448,20 +468,8 @@ static VOID WINAPI st_fiber_trampoline(void *arg) {
 static void st_fiber_free(st_fiber_t *f);
 
 static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
-    st_queue_t *worker = &pool->queues[widx];
     size_t want_stack = pool->fiber_stack_bytes ? pool->fiber_stack_bytes : (256u * 1024u);
-    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
-    st_fiber_t *f = atomic_exchange_explicit(&worker->spare_fiber, NULL, memory_order_acquire);
-    if (f) {
-        atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-    } else if (cache_cap > 1u) {
-        st_mutex_lock(&worker->mu);
-        if (worker->extra_fibers_len > 0u) {
-            f = worker->extra_fibers[--worker->extra_fibers_len];
-            atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-        }
-        st_mutex_unlock(&worker->mu);
-    }
+    st_fiber_t *f = st_fiber_take_cached(pool, widx);
     if (f && f->stack_bytes != want_stack) {
         st_fiber_free(f);
         f = NULL;
@@ -496,46 +504,6 @@ static void st_fiber_free(st_fiber_t *f) {
     }
     DeleteFiber(f->handle);
     free(f);
-}
-
-static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f) {
-    if (!f) return;
-    slime_rt_swap_frame_tls(NULL, &f->rt_frames);
-    st_queue_t *worker = &pool->queues[widx];
-    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
-    if (cache_cap == 0u) {
-        st_fiber_free(f);
-        return;
-    }
-    st_fiber_t *old = atomic_exchange_explicit(&worker->spare_fiber, f, memory_order_acq_rel);
-    if (!old) {
-        atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-        return;
-    }
-    if (cache_cap > 1u) {
-        bool stored = false;
-        st_mutex_lock(&worker->mu);
-        size_t max_extra = cache_cap - 1u;
-        if (worker->extra_fibers_len < max_extra) {
-            if (worker->extra_fibers_len == worker->extra_fibers_cap) {
-                size_t nc = worker->extra_fibers_cap ? worker->extra_fibers_cap * 2u : 4u;
-                if (nc > max_extra) nc = max_extra;
-                st_fiber_t **grown = (st_fiber_t **)realloc(worker->extra_fibers, nc * sizeof(*grown));
-                if (grown) {
-                    worker->extra_fibers = grown;
-                    worker->extra_fibers_cap = nc;
-                }
-            }
-            if (worker->extra_fibers_len < worker->extra_fibers_cap) {
-                worker->extra_fibers[worker->extra_fibers_len++] = old;
-                atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-                stored = true;
-            }
-        }
-        st_mutex_unlock(&worker->mu);
-        if (stored) return;
-    }
-    st_fiber_free(old);
 }
 
 #elif defined(__aarch64__) || defined(__x86_64__)
@@ -910,21 +878,9 @@ static size_t st_align_stack_size(size_t requested) {
 static void st_fiber_free(st_fiber_t *f);
 
 static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
-    st_queue_t *worker = &pool->queues[widx];
     size_t want_stack = pool->fiber_stack_bytes ? pool->fiber_stack_bytes : (256u * 1024u);
     size_t want_max = (!pool->fiber_stack_explicit && want_stack == 256u * 1024u) ? (8u * 1024u * 1024u) : want_stack;
-    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
-    st_fiber_t *f = atomic_exchange_explicit(&worker->spare_fiber, NULL, memory_order_acquire);
-    if (f) {
-        atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-    } else if (cache_cap > 1u) {
-        st_mutex_lock(&worker->mu);
-        if (worker->extra_fibers_len > 0u) {
-            f = worker->extra_fibers[--worker->extra_fibers_len];
-            atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-        }
-        st_mutex_unlock(&worker->mu);
-    }
+    st_fiber_t *f = st_fiber_take_cached(pool, widx);
     if (f && f->map_size - f->guard_bytes != want_max) {
         st_fiber_free(f);
         f = NULL;
@@ -1006,11 +962,31 @@ static ST_FIBER_NOINLINE void st_fiber_free(st_fiber_t *f) {
     }
     free(f);
 }
+#else
+#define ST_HAS_FIBERS 0
+#endif
+
+#if ST_HAS_FIBERS
+/* Called with the queue mutex held. Never hold two queue locks together. */
+static bool st_fiber_store_extra(st_queue_t *q, size_t limit, st_fiber_t *f) {
+    if (q->extra_fibers_len >= limit) return false;
+    if (q->extra_fibers_len == q->extra_fibers_cap) {
+        size_t nc = q->extra_fibers_cap ? q->extra_fibers_cap * 2u : 4u;
+        if (nc > limit) nc = limit;
+        if (nc <= q->extra_fibers_len || nc > SIZE_MAX / sizeof(*q->extra_fibers)) return false;
+        st_fiber_t **grown = realloc(q->extra_fibers, nc * sizeof(*grown));
+        if (!grown) return false;
+        q->extra_fibers = grown;
+        q->extra_fibers_cap = nc;
+    }
+    q->extra_fibers[q->extra_fibers_len++] = f;
+    return true;
+}
 
 static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f) {
     if (!f) return;
     slime_rt_swap_frame_tls(NULL, &f->rt_frames);
-#if !defined(ST_SANITIZER_ASAN) && !defined(ST_SANITIZER_TSAN)
+#if !defined(_WIN32) && !defined(ST_SANITIZER_ASAN) && !defined(ST_SANITIZER_TSAN)
     if (f->map_base && f->guard_bytes > 0u && f->stack_committed > f->stack_initial) {
         size_t shrink = f->stack_committed - f->stack_initial;
         void *lo = (void *)((uintptr_t)f->map_base + f->map_size - f->stack_committed);
@@ -1020,47 +996,37 @@ static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f
         }
     }
 #endif
-    st_queue_t *worker = &pool->queues[widx];
-    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
-    if (cache_cap == 0u) {
-        st_fiber_free(f);
-        return;
-    }
-    st_fiber_t *old = atomic_exchange_explicit(&worker->spare_fiber, f, memory_order_acq_rel);
-    if (!old) {
-        atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-        return;
-    }
-    if (cache_cap > 1u) {
-        bool stored = false;
-        st_mutex_lock(&worker->mu);
-        size_t max_extra = cache_cap - 1u;
-        if (worker->extra_fibers_len < max_extra) {
-            if (worker->extra_fibers_len == worker->extra_fibers_cap) {
-                size_t nc = worker->extra_fibers_cap ? worker->extra_fibers_cap * 2u : 4u;
-                if (nc > max_extra) nc = max_extra;
-                st_fiber_t **grown = (st_fiber_t **)realloc(worker->extra_fibers, nc * sizeof(*grown));
-                if (grown) {
-                    worker->extra_fibers = grown;
-                    worker->extra_fibers_cap = nc;
-                }
-            }
-            if (worker->extra_fibers_len < worker->extra_fibers_cap) {
-                worker->extra_fibers[worker->extra_fibers_len++] = old;
-                atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
-                stored = true;
-            }
+    size_t cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_acquire);
+    if (cap == 1u) {
+        /* Preserve the default lock-free per-worker hot slot. */
+        f = atomic_exchange_explicit(&pool->queues[widx].spare_fiber, f, memory_order_acq_rel);
+        if (!f) {
+            atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+            return;
         }
-        st_mutex_unlock(&worker->mu);
-        if (stored) return;
+    } else if (cap > 1u) {
+        for (size_t n = 0; n < pool->num_workers; n++) {
+            size_t cached = atomic_load_explicit(&pool->fiber_cache_count, memory_order_relaxed);
+            if (cached / pool->num_workers >= cap) break;
+            st_queue_t *q = &pool->queues[widx];
+            st_mutex_lock(&q->mu);
+            cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_acquire);
+            bool stored = false;
+            if (cap > 1u) {
+                st_fiber_t *empty = NULL;
+                stored = atomic_compare_exchange_strong_explicit(&q->spare_fiber, &empty, f,
+                    memory_order_release, memory_order_relaxed) || st_fiber_store_extra(q, cap - 1u, f);
+                if (stored) atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+            }
+            st_mutex_unlock(&q->mu);
+            if (stored) return;
+            if (cap <= 1u) break;
+            if (++widx == pool->num_workers) widx = 0;
+        }
     }
-    st_fiber_free(old);
+    st_fiber_free(f);
 }
-#else
-#define ST_HAS_FIBERS 0
-#endif
 
-#if ST_HAS_FIBERS
 static void st_fiber_yield(st_fiber_t *f) {
     /* Flush per-thread recording events before a fiber can resume on another
      * worker thread; otherwise a response event staged here could be written
@@ -2616,6 +2582,7 @@ bool slime_task_pool_configure_fiber_cache(slime_task_pool_t *pool, size_t max_p
     atomic_store_explicit(&pool->fiber_cache_cap, max_per_worker, memory_order_release);
     for (size_t i = 0; i < pool->num_workers; i++) {
         st_queue_t *q = &pool->queues[i];
+        st_mutex_lock(&q->mu);
         if (max_per_worker == 0u) {
             st_fiber_t *sp = atomic_exchange_explicit(&q->spare_fiber, NULL, memory_order_acquire);
             if (sp) {
@@ -2623,7 +2590,6 @@ bool slime_task_pool_configure_fiber_cache(slime_task_pool_t *pool, size_t max_p
                 st_fiber_free(sp);
             }
         }
-        st_mutex_lock(&q->mu);
         size_t keep_extra = max_per_worker > 1u ? (max_per_worker - 1u) : 0u;
         while (q->extra_fibers_len > keep_extra) {
             st_fiber_t *ev = q->extra_fibers[--q->extra_fibers_len];

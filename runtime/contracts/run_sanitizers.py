@@ -117,6 +117,8 @@ TESTS = [
     dict(name="slime-rt-tasks/tests/s04_proof_first",
          sources=[R + "slime-rt-tasks/tests/s04_proof_first.c"],
          flags=PTHREAD + LM + ["-I" + str(ROOT / "runtime/slime-rt-tasks")], timeout=180),
+    dict(name="slime-rt-tasks/tests/s04_asymmetric_cache",
+         sources=[R + "slime-rt-tasks/tests/s04_asymmetric_cache.c"], flags=PTHREAD + LM),
     dict(name="slime-rt-tasks/tests/s04_review_tasks_adversarial",
          sources=[R + "slime-rt-tasks/tests/s04_review_tasks_adversarial.c",
                   R + "slime-rt-tasks/slime_tasks.c"],
