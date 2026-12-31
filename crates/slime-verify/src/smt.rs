@@ -1239,17 +1239,14 @@ fn run_z3_sentinel_script(
         Ok(c) => c,
         Err(_) => return results,
     };
-    if let Some(mut stdin) = child.stdin.take() {
+    let input = child.stdin.take().map(|mut stdin| {
         let payload = combined.as_bytes().to_vec();
-        thread::spawn(move || {
-            let _ = stdin.write_all(&payload);
-        });
-    }
+        thread::spawn(move || stdin.write_all(&payload))
+    });
     let out_handle = child.stdout.take().map(|mut out| {
         thread::spawn(move || {
             let mut buf = String::new();
-            let _ = out.read_to_string(&mut buf);
-            buf
+            out.read_to_string(&mut buf).map(|_| buf)
         })
     });
     let err_handle = child.stderr.take().map(|mut err| {
@@ -1280,30 +1277,33 @@ fn run_z3_sentinel_script(
             }
         }
     }
-    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let sent = input.and_then(|h| h.join().ok());
+    let received = out_handle.and_then(|h| h.join().ok());
     let _ = err_handle.and_then(|h| h.join().ok());
-    let mut last_verdict: Option<&str> = None;
-    let mut saw_error = false;
-    for raw in stdout.lines() {
-        let line = raw.trim();
+    let (Some(Ok(())), Some(Ok(stdout))) = (sent, received) else {
+        return results;
+    };
+    // Each script has one check and one numbered marker. A second answer,
+    // diagnostic, or unsupported command invalidates that whole frame.
+    let mut next = 0;
+    let mut verdict = None;
+    for line in stdout.lines().map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(rest) = line.strip_prefix("\"__SLIME_QEND_").and_then(|s| s.strip_suffix("__\""))
             .or_else(|| line.strip_prefix("__SLIME_QEND_").and_then(|s| s.strip_suffix("__")))
         {
-            if let Ok(idx) = rest.parse::<usize>() {
-                if idx < results.len() && !saw_error {
-                    results[idx] = match last_verdict {
-                        Some("unsat") => ResetVerdict::Unsat,
-                        Some("sat") => ResetVerdict::Sat,
-                        _ => ResetVerdict::Other,
-                    };
-                }
+            if next >= count || rest != next.to_string() {
+                // Lost framing. No subsequent index can be trusted.
+                results.fill(ResetVerdict::Other);
+                return results;
             }
-            last_verdict = None;
-            saw_error = false;
-        } else if line.starts_with("(error") {
-            saw_error = true;
-        } else if matches!(line, "unsat" | "sat" | "unknown") {
-            last_verdict = Some(line);
+            results[next] = verdict.take().unwrap_or(ResetVerdict::Other);
+            next += 1;
+        } else {
+            verdict = Some(match (verdict, line) {
+                (None, "unsat") => ResetVerdict::Unsat,
+                (None, "sat") => ResetVerdict::Sat,
+                _ => ResetVerdict::Other,
+            });
         }
     }
     results
