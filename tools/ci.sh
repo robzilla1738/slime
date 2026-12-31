@@ -45,6 +45,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT" || exit 1
 
+# Runtime sources are Cargo inputs. Leave those directories unchanged when
+# Python loads the contract checkers, including in child processes.
+export PYTHONDONTWRITEBYTECODE=1
+
 PASS=0
 FAIL=0
 RESULTS=()

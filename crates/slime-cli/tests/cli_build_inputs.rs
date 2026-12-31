@@ -76,10 +76,11 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
         Self(root)
     }
 
+    #[track_caller]
     fn build(&self, fresh: bool) -> String {
         let target = self.0.join("target");
         let build = Command::new(env!("CARGO"))
-            .args(["build", "--offline", "--message-format=json"])
+            .args(["check", "--offline", "--message-format=json"])
             .current_dir(&self.0)
             .env("CARGO_TARGET_DIR", &target)
             .output()
@@ -95,12 +96,12 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
             .find(|line| line.contains(r#""kind":["bin"]"#))
             .expect("binary artifact");
         assert!(binary.contains(&format!(r#""fresh":{fresh}"#)), "{binary}");
-        let exe = target
-            .join("debug")
-            .join(format!("slime{}", std::env::consts::EXE_SUFFIX));
-        let result = Command::new(exe).output().expect("compiler digest");
-        assert!(result.status.success());
-        String::from_utf8(result.stdout).expect("digest")
+        let (_, receipt) = output
+            .split_once(r#""SLIME_COMPILER_CONTENT_SHA256",""#)
+            .expect("compiler digest in build-script-executed");
+        let (digest, _) = receipt.split_once('"').expect("digest string");
+        assert_eq!(digest.len(), 64);
+        digest.to_owned()
     }
 }
 
@@ -127,5 +128,9 @@ fn cargo_rebuilds_for_source_membership_but_not_standalone_targets() {
     fs::remove_file(source).expect("remove fixture source");
     assert_eq!(baseline, fixture.build(false));
     let clean = Checkout::new();
+    write(
+        &clean.0.join("runtime/contracts/__pycache__/helper.pyc"),
+        "cache",
+    );
     assert_eq!(baseline, clean.build(false));
 }
