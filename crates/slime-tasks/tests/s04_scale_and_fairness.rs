@@ -189,12 +189,26 @@ fn one_million_parked_tasks_under_1gb() {
     {
         let rss_after_kib = linux_proc_kib("VmRSS:").unwrap_or(0);
         let hwm_kib = linux_proc_kib("VmHWM:").unwrap_or(0);
-        let rss_delta_mib = rss_after_kib.saturating_sub(rss_before_kib) as f64 / 1024.0;
+        let rss_delta_kib = rss_after_kib.saturating_sub(rss_before_kib);
+        let rss_delta_mib = rss_delta_kib as f64 / 1024.0;
         eprintln!(
             "1M parked Rust tasks: park={park_ms:.1}ms approx={:.2} MiB ({:.1} B/task) committed={:.2} MiB rss_delta={rss_delta_mib:.2} MiB hwm={:.2} MiB",
             approx as f64 / (1024.0 * 1024.0),
             approx as f64 / N as f64,
             st.committed_bytes as f64 / (1024.0 * 1024.0),
+            hwm_kib as f64 / 1024.0
+        );
+        assert!(
+            rss_before_kib > 0 && rss_after_kib > 0,
+            "failed to read /proc/self/status VmRSS"
+        );
+        assert!(
+            rss_delta_kib < 1024 * 1024,
+            "1M parked Rust tasks VmRSS delta {rss_delta_mib:.2} MiB exceeded 1 GiB"
+        );
+        assert!(
+            hwm_kib < 1024 * 1024,
+            "1M parked Rust tasks VmHWM {:.2} MiB exceeded 1 GiB",
             hwm_kib as f64 / 1024.0
         );
     }
