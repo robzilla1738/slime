@@ -212,8 +212,9 @@ impl CompactRingWriter {
         if triple.len() > 256 {
             return Err("ring target_triple exceeds 256 bytes".to_owned());
         }
+        let prev_empty = self.header.target_triple.is_empty();
         self.header.target_triple = triple.clone();
-        if triple.is_empty() {
+        if triple.is_empty() && prev_empty {
             return Ok(0);
         }
         let body = crate::mini_json::Json::obj(vec![(
@@ -589,18 +590,17 @@ pub fn recover_ring(buf: &[u8]) -> Result<RecoveredRing, String> {
                 break;
             }
         } else if tag == REC_TAG_META {
-            let Ok(val) = std::str::from_utf8(&raw)
+            let Some(triple) = std::str::from_utf8(&raw)
                 .ok()
                 .and_then(|t| crate::mini_json::parse(t).ok())
-                .ok_or(())
+                .and_then(|v| v.get("target_triple").and_then(Json::as_str).map(str::to_owned))
+                .filter(|s| s.len() <= 256)
             else {
                 corrupt_tail_bytes = header.write_pos - pos;
                 complete = false;
                 break;
             };
-            if let Some(triple) = val.get("target_triple").and_then(Json::as_str) {
-                header.target_triple = triple.to_owned();
-            }
+            header.target_triple = triple;
         } else {
             corrupt_tail_bytes = header.write_pos - pos;
             complete = false;
