@@ -676,19 +676,6 @@
    "branch": "v0.1.0/work/Q03-benchmark-fair-competitors",
    "since": "2026-12-31T21:13:24Z",
    "until": "2027-01-01T09:13:24Z"
-  },
-  "T05": {
-   "agent": "helium-y03",
-   "branch": "v0.1.0/work/T05-replay-accelerated-work-honestly",
-   "since": "2026-12-31T21:13:31Z",
-   "until": "2027-01-01T09:16:00Z",
-   "writes": [
-    "apps/dispatch/compute",
-    "crates/slime-cli/src/portable_case",
-    "crates/slime-cli/src/portable_case.rs",
-    "crates/slime-gpu",
-    "docs/v0.1.0/evidence/orders/T05"
-   ]
   }
  },
  "held": {},
@@ -1307,6 +1294,21 @@
     "crates/slime-mir/src/cleanup/mod.rs",
     "crates/slime-mir/tests",
     "tools/check_jit_asan.sh"
+   ]
+  },
+  "T05": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/T05-replay-accelerated-work-honestly",
+   "commit": "34a525e396b04d3541bf4a1ade667adf6a57a89e",
+   "evidence": "docs/v0.1.0/evidence/orders/T05/README.md",
+   "since": "2026-12-31T21:13:31Z",
+   "submitted": "2026-12-31T21:23:33Z",
+   "writes": [
+    "apps/dispatch/compute",
+    "crates/slime-cli/src/portable_case",
+    "crates/slime-cli/src/portable_case.rs",
+    "crates/slime-gpu",
+    "docs/v0.1.0/evidence/orders/T05"
    ]
   }
  }
