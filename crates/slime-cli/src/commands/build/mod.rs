@@ -179,7 +179,18 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         | BuildTarget::WindowsX86_64Msvc => TargetKind::Native,
     };
 
-    let abi_exports = if req.lib || !matches!(req.target, BuildTarget::Native) {
+    let pkg_dir_opt = resolve_package_dir(req.file);
+    // Binary-only packages built with `--target c` keep ordinary internal `pub fn`
+    // helpers out of the foreign C ABI surface while still enforcing E0611 on `@export`
+    // functions and on `[lib]` / `--lib` library builds.
+    let c_bin_package = req.target == BuildTarget::C
+        && !req.lib
+        && pkg_dir_opt.as_ref().is_some_and(|dir| {
+            Manifest::load(&dir.join("slime.toml"))
+                .ok()
+                .is_some_and(|m| !m.bins.is_empty() && m.lib.is_none())
+        });
+    let abi_exports = if req.lib || (!matches!(req.target, BuildTarget::Native) && !c_bin_package) {
         AbiExports::PublicFallback
     } else {
         AbiExports::ExplicitOnly
@@ -190,7 +201,6 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         _ => req.target_triple,
     };
     let mut sources = SourceMap::new();
-    let pkg_dir_opt = resolve_package_dir(req.file);
     let (stem, source, package_gpu, mut mir, interop_opt, pkg_ifaces, pkg_links) =
         if let Some(ref pkg_dir) = pkg_dir_opt {
             let mut pkg = slime_pkg::compile_package_with_target_and_features(
