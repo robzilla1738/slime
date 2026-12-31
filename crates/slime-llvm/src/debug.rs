@@ -515,7 +515,9 @@ impl<'a> DebugInfo<'a> {
                 let u32_ptr = self.ptr_to(Some(u32_id));
                 let cols_base = m.table_types.get(etid.index()).and_then(|tt| {
                     tt.buffer.as_ref()?;
-                    let bshape = m.buffer_narrow_shape(*etid);
+                    let bshape = (self.target == Target::Native)
+                        .then(|| m.buffer_narrow_shape(*etid))
+                        .flatten();
                     self.di_type(m, &tt.elem_ty, bshape.as_ref())
                 });
                 let cols_ptr = self.ptr_to(cols_base);

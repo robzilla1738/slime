@@ -349,6 +349,55 @@ fn dwarf_composite_layouts_match_llvm_layout_on_native_and_wasm32() {
         let (tsz, tal) = llvm_type_size_align(&m, &Type::Table(ElemTypeId(0)), target);
         assert_eq!(extract_u64_attr(tbl, "size"), Some(u64::from(tsz) * 8));
         assert_eq!(extract_u64_attr(tbl, "align"), Some(u64::from(tal) * 8));
+
+        // Buffer table `Table<Bytes>` narrows `cols` pointee only on Native (8 bits vs 32 bits on Wasm32).
+        let (_, btbl) = find_composite(&nodes, "Table<Bytes>");
+        let elems_id: usize = btbl
+            .split_once("elements: !")
+            .expect("elements")
+            .1
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .expect("elements id");
+        let cols_member = nodes
+            .get(&elems_id)
+            .expect("elements list")
+            .trim_start_matches("!{")
+            .trim_end_matches('}')
+            .split(',')
+            .filter_map(|t| t.trim().strip_prefix('!').and_then(|s| s.parse::<usize>().ok()))
+            .filter_map(|id| nodes.get(&id))
+            .find(|n| extract_str_attr(n, "name") == Some("cols"))
+            .expect("cols member");
+        let cols_ptr_id: usize = cols_member
+            .split_once("baseType: !")
+            .expect("cols baseType")
+            .1
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .expect("cols ptr id");
+        let cols_pointee_id: usize = nodes
+            .get(&cols_ptr_id)
+            .expect("cols ptr node")
+            .split_once("baseType: !")
+            .expect("cols pointee")
+            .1
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .expect("cols pointee id");
+        let cols_pointee = nodes.get(&cols_pointee_id).expect("cols pointee node");
+        let expected_bits = if target == Target::Native { 8 } else { 32 };
+        assert_eq!(
+            extract_u64_attr(cols_pointee, "size"),
+            Some(expected_bits),
+            "Table<Bytes>.cols pointee mismatch on {target:?}: {cols_pointee}"
+        );
         let (_, cols) = find_composite(&nodes, "Columns<Row>");
         let (csz, _) = llvm_type_size_align(&m, &Type::Columns(ElemTypeId(0)), target);
         assert_eq!(extract_u64_attr(cols, "size"), Some(u64::from(csz) * 8));
