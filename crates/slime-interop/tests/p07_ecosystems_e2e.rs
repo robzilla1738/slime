@@ -1289,7 +1289,7 @@ fn p07_round2_regressions_all_emitters() {
     assert!(kt_pkg.kotlin_src.contains("typealias ScaleResult = P07coreJni.ScaleResult"));
     assert!(kt_pkg.java_jni_src.contains("public static final class ScaleResult"));
     assert!(kt_pkg.jni_c_src.contains("com/my_pkg/P07coreJni$ScaleResult"));
-    let kt_bad_struct = ExportModule {
+    let mut kt_bad_struct = ExportModule {
         name: "ktbad".to_owned(),
         doc: None,
         budget: BudgetDecl::default(),
@@ -1310,6 +1310,9 @@ fn p07_round2_regressions_all_emitters() {
             no_alloc: true,
         }],
     };
+    assert!(emit_kotlin_package(&kt_bad_struct, &KotlinEmitOptions::default()).is_ok());
+    kt_bad_struct.structs[0].fields[0].ty =
+        AbiType::Slice { elem: Box::new(AbiType::Str), mutable: false };
     assert!(emit_kotlin_package(&kt_bad_struct, &KotlinEmitOptions::default()).is_err());
     let kt_nested = ExportModule {
         name: "ktnest".to_owned(),
@@ -2313,7 +2316,8 @@ print("I06_PY_OK")
         fs::write(gdir.join("i06rich/i06rich.h"), &c_hdr).expect("go h");
         fs::write(gdir.join("i06rich/i06rich.go"), &pkg.go_src).expect("go src");
         fs::copy(&lib, gdir.join("i06rich").join(dylib_name("i06rich"))).expect("cp lib");
-        // Negative validation regressions: Kotlin rejects Callback/AsyncCompletion return; Go rejects Str/Slice/Array in composites and Array/Slice/Str returns.
+        // Validation regressions: Kotlin rejects Callback/AsyncCompletion return; Go accepts Str/scalar-Slice/Array
+        // in composites and returns while still rejecting non-scalar Slice<Str>.
         let mut kt_bad_cb = m.clone();
         kt_bad_cb.functions.push(AbiFunc {
             name: "ret_cb".to_owned(),
@@ -2345,12 +2349,28 @@ print("I06_PY_OK")
                 handles: vec![],
                 functions: vec![AbiFunc { name: "f".to_owned(), export_symbol: "f".to_owned(), doc: None, params: vec![AbiParam { name: "b".to_owned(), ty: AbiType::Struct(StructId(0)) }], ret: AbiType::Void, no_alloc: true }],
             };
-            assert!(emit_go_package(&gm, &GoEmitOptions::default()).is_err(), "go must reject composite {bad_ty:?}");
+            assert!(emit_go_package(&gm, &GoEmitOptions::default()).is_ok(), "go should support composite {bad_ty:?}");
             gm.structs.clear();
             gm.functions[0].params.clear();
             gm.functions[0].ret = bad_ty.clone();
-            assert!(emit_go_package(&gm, &GoEmitOptions::default()).is_err(), "go must reject ret {bad_ty:?}");
+            assert!(emit_go_package(&gm, &GoEmitOptions::default()).is_ok(), "go should support ret {bad_ty:?}");
         }
+        let bad_sl = AbiType::Slice { elem: Box::new(AbiType::Str), mutable: false };
+        let mut gm_bad = ExportModule {
+            name: "gobad".to_owned(),
+            doc: None,
+            budget: BudgetDecl::default(),
+            c_name_spans: Default::default(),
+            structs: vec![AbiStruct { name: "Bad".to_owned(), doc: None, fields: vec![AbiField { name: "x".to_owned(), doc: None, ty: bad_sl.clone() }] }],
+            enums: vec![],
+            handles: vec![],
+            functions: vec![AbiFunc { name: "f".to_owned(), export_symbol: "f".to_owned(), doc: None, params: vec![AbiParam { name: "b".to_owned(), ty: AbiType::Struct(StructId(0)) }], ret: AbiType::Void, no_alloc: true }],
+        };
+        assert!(emit_go_package(&gm_bad, &GoEmitOptions::default()).is_err(), "go must reject composite Slice<Str>");
+        gm_bad.structs.clear();
+        gm_bad.functions[0].params.clear();
+        gm_bad.functions[0].ret = bad_sl;
+        assert!(emit_go_package(&gm_bad, &GoEmitOptions::default()).is_err(), "go must reject ret Slice<Str>");
         fs::write(
             gdir.join("main.go"),
             r#"package main

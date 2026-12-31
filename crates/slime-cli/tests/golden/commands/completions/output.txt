@@ -13,7 +13,7 @@ _slime_completions() {
       COMPREPLY=( $(compgen -W "--trusted --json" -- "$cur") )
       ;;
     bind)
-      COMPREPLY=( $(compgen -W "--rust --out -o --name --lib --link --umbrella --max-workers --max-queue --allow-unsafe --no-default-features --json" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--cpp --std --include --rust --out -o --name --lib --link --umbrella --max-workers --max-queue --allow-unsafe --no-default-features --json" -- "$cur") )
       ;;
     branch)
       COMPREPLY=( $(compgen -W "--tape --candidate --after --init --step --params --candidate-params --observe --json" -- "$cur") )
