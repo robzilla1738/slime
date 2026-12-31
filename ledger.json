@@ -740,6 +740,16 @@
    "open": "hardware: one integrated and one discrete graphics chip on each of Metal, Vulkan and D3D12",
    "reviewer": "g06-reviewer"
   },
+  "G07": {
+   "at": "2026-12-31T03:33:14Z",
+   "author": "g07-builder",
+   "commit": "aedaf9c64e4510d912345c2dd248b64c18a059ec",
+   "evidence": "docs/v0.1.0/evidence/orders/G07/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Ordinary function calls build a graph (G07.md Raised Bar) is unimplemented (explicit ComputeGraph API only); g07_native_bench only measures 3-stage elementwise Map/Zip kernels (image, fluid, particle, search, N=1048576) through a C loop harness with clang -O3 -flto (not full Slime-emitted multi-stage loops, Filter/Reduce/PrefixScan/Scatter, or slime-rt-gpu RENDER_QUAD shaders), and while fused/hand_canon is 1.0125x-1.0618x (reviewer R2 1.0068x-1.0394x), fused/hand_plain without NaN canonicalization is 1.0427x-1.1856x (reviewer R2 1.0757x-1.1566x, exceeding 1.10x on image, particle, search); physical GPU and multi-GPU hardware execution unrun in CPU-only E2B (recording GpuBackendDriver and ResidentLoopSession VM simulator only); GpuTransferStats::bytes_device_copied and TransferMetrics::{host_copy_bytes, implicit_full_readback_bytes, device_copy_bytes} are write-never 0 fields and ResidentLoopSession::frame_live_bytes reports static planned peak (resident_peak_bytes + scratch_peak_bytes) rather than live Rust Vec heap capacity; compute_unfused_transient_bytes sums unaligned raw buffer_bytes while compute_reused_only_peak and allocate_scratch apply 256 B slot alignment; synthesize_fused_mir skips callbacks with calls, borrows, drops, collections, or extra non-op node.inputs and chains requiring trap deferral; pre-existing h09_split_guard failure remains on 8 untouched files >1500 lines (all G07 files <=1370 lines); cross-OS PR #188 CI pending",
+   "reviewer": "g07-reviewer",
+   "second": "g07-second-reviewer"
+  },
   "G11": {
    "at": "2026-12-30T15:13:22Z",
    "author": "g11-builder",
@@ -1014,30 +1024,6 @@
   }
  },
  "review": {
-  "G07": {
-   "agent": "g07-builder",
-   "branch": "v0.1.0/work/G07-fuse-stages-and-reuse-resident-memory",
-   "commit": "3d1c1c0971a2f36dd38b6af07a9a1d89c98d3419",
-   "evidence": "docs/v0.1.0/evidence/orders/G07/README.md",
-   "since": "2026-12-31T00:30:33Z",
-   "submitted": "2026-12-31T00:30:38Z",
-   "writes": [
-    "crates/slime-gpu/src/backend.rs",
-    "crates/slime-gpu/src/lib.rs",
-    "crates/slime-gpu/src/resources/mod.rs",
-    "crates/slime-gpu/src/resources/submit.rs",
-    "crates/slime-gpu/tests/g07_resident_render.rs",
-    "crates/slime-llvm/src/facts/proved.rs",
-    "crates/slime-llvm/src/ops/term.rs",
-    "crates/slime-llvm/tests/g07_canon_nan_call_dst.rs",
-    "crates/slime-lower/examples/g07_native_bench.rs",
-    "crates/slime-lower/tests/g07_fusion_and_memory.rs",
-    "crates/slime-mir/src/graph",
-    "crates/slime-vm/src/compute_graph.rs",
-    "crates/slime-vm/src/compute_graph_plan.rs",
-    "crates/slime-vm/src/lib.rs"
-   ]
-  },
   "L12": {
    "agent": "l12-builder",
    "branch": "v0.1.0/work/L12-freeze-the-language-users-actually-learn",
