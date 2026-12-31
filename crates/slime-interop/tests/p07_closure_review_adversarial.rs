@@ -475,18 +475,23 @@ fun main(args: Array<String>) {
 fn adv_kotlin_rejections_cycles_and_mock_jni_leak_audit() {
     let dir = CleanDir::new("kt_mock_jni");
 
-    // 1. Reject unsupported struct field types even when deeply nested (Outer -> Mid -> Bad).
-    let bad_types = vec![
-        AbiType::Str,
-        AbiType::Slice { elem: Box::new(AbiType::I32), mutable: false },
-        AbiType::Handle(HandleId(0)),
-        AbiType::Enum(EnumId(0)),
-        AbiType::Array(Box::new(AbiType::I32), 2),
-        AbiType::Tuple(vec![AbiType::I32, AbiType::I32]),
-        AbiType::Option(Box::new(AbiType::I32)),
-        AbiType::Result { ok: Box::new(AbiType::I32), err: Box::new(AbiType::Void) },
+    // 1. Validate nested struct field types (Outer -> Mid -> Bad): PR #228 added
+    // Str, scalar Slice, Handle, and Array; keep rejecting genuinely unsupported shapes.
+    let nested_types = vec![
+        (AbiType::Str, true),
+        (AbiType::Slice { elem: Box::new(AbiType::I32), mutable: false }, true),
+        (AbiType::Handle(HandleId(0)), true),
+        (AbiType::Enum(EnumId(0)), true),
+        (AbiType::Array(Box::new(AbiType::I32), 2), true),
+        (AbiType::Tuple(vec![AbiType::I32, AbiType::I32]), true),
+        (AbiType::Option(Box::new(AbiType::I32)), true),
+        (AbiType::Result { ok: Box::new(AbiType::I32), err: Box::new(AbiType::Void) }, true),
+        (AbiType::Slice { elem: Box::new(AbiType::Str), mutable: false }, false),
+        (AbiType::Option(Box::new(AbiType::Void)), false),
+        (AbiType::Tuple(vec![]), false),
+        (AbiType::Array(Box::new(AbiType::I32), (i32::MAX as usize) + 1), false),
     ];
-    for bad in bad_types {
+    for (bad, expect_ok) in nested_types {
         let bm = ExportModule {
             name: "ktbad".to_owned(),
             doc: None,
@@ -528,10 +533,28 @@ fn adv_kotlin_rejections_cycles_and_mock_jni_leak_audit() {
                 no_alloc: true,
             }],
         };
-        if matches!(bad, AbiType::Enum(_) | AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. }) {
+        if expect_ok {
             let ok_pkg = emit_kotlin_package(&bm, &KotlinEmitOptions::default())
                 .unwrap_or_else(|e| panic!("kotlin_emit should support nested {bad:?}: {e}"));
             assert!(ok_pkg.java_jni_src.contains("public static final class Bad"));
+            match &bad {
+                AbiType::Str => {
+                    assert!(ok_pkg.jni_c_src.contains("SlimeJniTmpList"));
+                    assert!(ok_pkg.jni_c_src.contains("slime_jni_str_to_c("));
+                    assert!(ok_pkg.jni_c_src.contains("slime_jni_tmp_free(&_tmp)"));
+                }
+                AbiType::Slice { .. } => {
+                    assert!(ok_pkg.jni_c_src.contains("slime_jni_slice_to_c("));
+                }
+                AbiType::Handle(_) => {
+                    assert!(ok_pkg.jni_c_src.contains("GetLongField(env, obj, fid)"));
+                    assert!(ok_pkg.jni_c_src.contains("out->bad.id"));
+                }
+                AbiType::Array(..) => {
+                    assert!(ok_pkg.jni_c_src.contains("GetIntArrayRegion("));
+                }
+                _ => {}
+            }
         } else {
             assert!(
                 emit_kotlin_package(&bm, &KotlinEmitOptions::default()).is_err(),

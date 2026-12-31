@@ -558,7 +558,7 @@ func TestRichTypes(t *testing.T) {
 
     let test = Command::new("go")
         .current_dir(&dir)
-        .env("GODEBUG", "cgocheck=2")
+        .env("GOEXPERIMENT", "cgocheck2")
         .env("LD_LIBRARY_PATH", &dir)
         .args(["test", "-v", "./..."])
         .output()
@@ -569,6 +569,6 @@ func TestRichTypes(t *testing.T) {
         String::from_utf8_lossy(&test.stdout),
         String::from_utf8_lossy(&test.stderr)
     );
-    eprintln!("P07_GO_RICH=PASS (GODEBUG=cgocheck=2 + go vet)");
+    eprintln!("P07_GO_RICH=PASS (GOEXPERIMENT=cgocheck2 + go vet)");
     let _ = fs::remove_dir_all(&dir);
 }
