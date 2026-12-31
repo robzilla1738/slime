@@ -328,6 +328,14 @@ fn fold_literal(expr: &Rvalue) -> Option<ConstValue> {
             op: UnOp::FNeg,
             operand: Const(F64(x)),
         } if x.is_finite() => Some(F64(-x)),
+        Rvalue::UnaryOp {
+            op: UnOp::FAbs,
+            operand: Const(F32(x)),
+        } if x.is_finite() => Some(F32(x.abs())),
+        Rvalue::UnaryOp {
+            op: UnOp::FAbs,
+            operand: Const(F64(x)),
+        } if x.is_finite() => Some(F64(x.abs())),
         Rvalue::BinaryOp {
             op,
             lhs: Const(a),
