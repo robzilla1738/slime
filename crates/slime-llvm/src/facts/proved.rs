@@ -20,8 +20,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use slime_mir::{
-    infer_mir_contracts, BinOp, CastKind, ConstValue, FuncId, Function, LocalId, Module, Operand,
-    Place, Projection, Rvalue, Statement, Terminator, Type,
+    infer_mir_contracts, AggregateKind, BinOp, CastKind, ConstValue, FuncId, Function, LocalId, Module, Operand,
+    Place, Projection, Rvalue, Statement, Terminator, Type, UnOp,
 };
 
 use crate::debug::DebugInfo;
@@ -785,6 +785,42 @@ fn place_ty_simple(m: &Module, f: &Function, p: &Place) -> Option<Type> {
     Some(ty)
 }
 
+/// A tuple may leave through any target ABI. Defer only when the sole
+/// observable floating-point values are flat scalar return fields. In
+/// particular, a local array of frames may hold temporaries, but no address
+/// can escape, no payload can be inspected and no external store is allowed.
+fn private_float_tuple(f: &Function) -> bool {
+    let Type::Tuple(fields) = &f.ret_ty else { return false };
+    if fields.is_empty() || !fields.iter().all(|t| matches!(t, Type::F32 | Type::F64)) {
+        return false;
+    }
+    f.blocks.iter().all(|bb| {
+        matches!(
+            bb.terminator,
+            Terminator::Return { .. } | Terminator::Goto(_) | Terminator::Branch { .. }
+                | Terminator::SwitchInt { .. }
+        ) && bb.stmts.iter().all(|stmt| {
+            let Statement::Assign { place, rvalue, .. } = stmt else { return false };
+            let local = place.is_plain_local()
+                || (matches!(place.projections.as_slice(), [Projection::Index(_)])
+                    && matches!(f.locals[place.local.index()].ty, Type::Array(..)));
+            local && matches!(
+                rvalue,
+                Rvalue::Use(_) | Rvalue::Aggregate { .. }
+                | Rvalue::BinaryOp {
+                    op: BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FRem
+                        | BinOp::Eq | BinOp::Lt | BinOp::CheckedAdd | BinOp::CheckedSub,
+                    ..
+                }
+                | Rvalue::UnaryOp {
+                    op: UnOp::FSqrt | UnOp::FNeg | UnOp::FSin | UnOp::FCos,
+                    ..
+                }
+            )
+        })
+    })
+}
+
 /// Returns true when intermediate strict IEEE-754 arithmetic/intrinsic ops can
 /// defer NaN canonicalization until escaping scalar stores (`store_place`)
 /// with bit-for-bit identical observable results.
@@ -795,7 +831,10 @@ fn compute_defer_canon_nan(m: &Module, f: &Function) -> bool {
     let has_float = |ty: &Type| type_contains_float(m, ty, &mut HashSet::new());
     if has_float(&f.ret_ty) {
         let scalar_float_ret = matches!(f.ret_ty, Type::F32 | Type::F64);
-        if !scalar_float_ret || !all_returns_are_arith_canonical(f) {
+        if !scalar_float_ret {
+            return private_float_tuple(f) && all_returns_are_arith_canonical(f);
+        }
+        if !all_returns_are_arith_canonical(f) {
             return false;
         }
     }
@@ -896,12 +935,12 @@ fn all_returns_are_arith_canonical(f: &Function) -> bool {
     }
     fn local_from_arith(
         lid: LocalId,
-        param_count: usize,
+        f: &Function,
         defs: &HashMap<LocalId, Vec<&Rvalue>>,
         non_arith_defs: &HashSet<LocalId>,
         visiting: &mut HashSet<LocalId>,
     ) -> bool {
-        if lid.index() < param_count || non_arith_defs.contains(&lid) {
+        if lid.index() < f.param_count || non_arith_defs.contains(&lid) {
             return false;
         }
         if !visiting.insert(lid) {
@@ -917,8 +956,22 @@ fn all_returns_are_arith_canonical(f: &Function) -> bool {
                     op,
                     BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FRem
                 ),
+                // Tuple fields are canonicalized in the integer domain,
+                // including targets where sqrt may produce a negative NaN.
+                Rvalue::UnaryOp { op: UnOp::FSqrt, .. } if matches!(f.ret_ty, Type::Tuple(_)) => true,
+                Rvalue::Aggregate { kind: AggregateKind::Tuple, operands } => {
+                    operands.iter().all(|op| match op {
+                        Operand::Copy(p) | Operand::Move(p) if p.is_plain_local() => {
+                            local_from_arith(p.local, f, defs, non_arith_defs, visiting)
+                        }
+                        _ => false,
+                    })
+                }
+                // A non-NaN initializer of an accumulator is already canonical.
+                Rvalue::Use(Operand::Const(ConstValue::F32(x))) if matches!(f.ret_ty, Type::Tuple(_)) => !x.is_nan(),
+                Rvalue::Use(Operand::Const(ConstValue::F64(x))) if matches!(f.ret_ty, Type::Tuple(_)) => !x.is_nan(),
                 Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) if p.projections.is_empty() => {
-                    local_from_arith(p.local, param_count, defs, non_arith_defs, visiting)
+                    local_from_arith(p.local, f, defs, non_arith_defs, visiting)
                 }
                 _ => false,
             });
@@ -933,7 +986,7 @@ fn all_returns_are_arith_canonical(f: &Function) -> bool {
                 Operand::Copy(p) | Operand::Move(p) if p.projections.is_empty() => {
                     local_from_arith(
                         p.local,
-                        f.param_count,
+                        f,
                         &defs,
                         &non_arith_defs,
                         &mut HashSet::new(),
