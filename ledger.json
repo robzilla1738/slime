@@ -1248,6 +1248,16 @@
    "open": "MISSED TARGET: Self-hosted compiler/ (12,039 lines) is not yet a full port of the 285,371-line Rust core compiler (Rust remains reference until Z04): 34/2991 corpus parse validity mismatches on merged base (33 pre-merge + verify_contracts/fixtures/ok.slime); full std/packages/examples check coverage incomplete (std 4/56, packages 27/64, examples 0/8); Cranelift JIT, LLVM native, Wasm32, GPU, LSP, and incremental DB (A17 100k-line edit latency) not yet self-hosted; verified on macOS arm64 only (Linux/Windows bootstrap open)",
    "reviewer": "helium-aspen",
    "second": "helium-spruce"
+  },
+  "Z05": {
+   "at": "2026-12-31T21:08:38Z",
+   "author": "helium-x08",
+   "commit": "cd7b8fdb15f8014bf36dba14d8e7116a4cdfefa4",
+   "evidence": "docs/v0.1.0/evidence/orders/Z05/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: W5 throughput and CPU-per-req parity behind rust_order on busy-host quick paired run (n=1, load1=33.97-36.38: c=1 0.470x goodput / 4.84x CPU-per-req, c=4 0.206x goodput / 7.64x CPU-per-req); quiet-host 5x30s paired campaign not run; slime upgrade-diff verifies ABI compatibility and size deltas only (not semantic equivalence); Linux x86-64 and Windows x86-64 not rerun. Also open: people: permission and access for one real Rust service that people use. An open source service stands in until then",
+   "reviewer": "helium-maple",
+   "second": "helium-birch"
   }
  },
  "review": {
@@ -1303,15 +1313,6 @@
     "editors",
     "packages/slime_lints"
    ]
-  },
-  "Z05": {
-   "agent": "helium-x08",
-   "branch": "v0.1.0/work/Z05-move-a-whole-real-product",
-   "commit": "d4e7df19511320709a5a662c52bfee042da28fd5",
-   "evidence": "docs/v0.1.0/evidence/orders/Z05/README.md",
-   "returned": "stage1_hybrid/src/slime_policy.rs:54-60 matches Z05_POLICY with _ => PolicyMode::Slime on every call; invalid/typo values like Z05_POLICY=shdow or RUST silently promote an unverified Slime cartridge (policy_slime_bad) to authoritative mode instead of failing closed (exit 2), accepting 10,-50 as HTTP 200 decisions:[1] total_cents:1 with z05_mode=slime z05_shadow_checks=0 z05_shadow_mismatches=0 (reproduced by review_maple_adversarial.py). Fix by validating Z05_POLICY once at startup (allowing unset/empty->slime, rust, shadow, slime; exit non-zero mentioning Z05_POLICY otherwise).",
-   "since": "2026-12-31T20:32:35Z",
-   "submitted": "2026-12-31T20:57:28Z"
   }
  }
 }
