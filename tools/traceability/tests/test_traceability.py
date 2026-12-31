@@ -39,6 +39,8 @@ def make_receipt(rows, tree, oid, candidate=catalog.BASE, **overrides):
     }
     if "control" in row:
         rec["control_oid"] = tree[row["control"]]
+    if "source_oid" in row:
+        rec["source_oid"] = tree[row["source"].split("#", 1)[0]]
     rec.update(overrides)
     return rec
 
@@ -279,6 +281,11 @@ class TraceabilityTests(unittest.TestCase):
         r2 = make_receipt(self.rows, self.base_tree, "ticket/03", command="cargo test --workspace", log_sha256=SAMPLE_SHA64)
         self.assertErrorCode("ERR_BLANKET_RECEIPT", reconcile.validate_receipts, self.rows, catalog.BASE, self.base_tree, [r1, r2])
 
+        # Reusing the same log digest even with different command labels must also fail.
+        r3 = make_receipt(self.rows, self.base_tree, "ticket/01", command="cargo test --workspace # ticket/01", log_sha256=SAMPLE_SHA64)
+        r4 = make_receipt(self.rows, self.base_tree, "ticket/03", command="cargo test --workspace # ticket/03", log_sha256=SAMPLE_SHA64)
+        self.assertErrorCode("ERR_BLANKET_RECEIPT", reconcile.validate_receipts, self.rows, catalog.BASE, self.base_tree, [r3, r4])
+
     def test_rejects_duplicate_receipt_id_and_duplicate_obligation(self):
         r1 = make_receipt(self.rows, self.base_tree, "ticket/01", receipt_id="dup", log_sha256=SAMPLE_SHA64)
         r2 = make_receipt(self.rows, self.base_tree, "ticket/03", receipt_id="dup", log_sha256=SAMPLE_SHA64_B)
@@ -348,8 +355,23 @@ class TraceabilityTests(unittest.TestCase):
         self_rev = make_receipt(self.rows, self.base_tree, "ticket/03", author="same", reviewer="SAME")
         self.assertErrorCode("ERR_SELF_REVIEW", reconcile.validate_receipts, self.rows, catalog.BASE, self.base_tree, [self_rev])
 
+        no_author = make_receipt(self.rows, self.base_tree, "ticket/03", author="")
+        self.assertErrorCode("ERR_INCOMPLETE_RECEIPT", reconcile.validate_receipts, self.rows, catalog.BASE, self.base_tree, [no_author])
+
         nonzero = make_receipt(self.rows, self.base_tree, "ticket/03", exit_code=1)
         self.assertErrorCode("ERR_NONZERO_EXIT", reconcile.validate_receipts, self.rows, catalog.BASE, self.base_tree, [nonzero])
+
+        bool_exit = make_receipt(self.rows, self.base_tree, "ticket/03", exit_code=False)
+        self.assertErrorCode("ERR_NONZERO_EXIT", reconcile.validate_receipts, self.rows, catalog.BASE, self.base_tree, [bool_exit])
+
+        float_exit = make_receipt(self.rows, self.base_tree, "ticket/03", exit_code=0.0)
+        self.assertErrorCode("ERR_NONZERO_EXIT", reconcile.validate_receipts, self.rows, catalog.BASE, self.base_tree, [float_exit])
+
+        unsup_bool = make_receipt(
+            self.rows, self.base_tree, "target/xtensa-esp32-none-elf",
+            status="verified-unsupported", exit_code=False, reason="refusal",
+        )
+        self.assertErrorCode("ERR_NONZERO_EXIT", reconcile.validate_receipts, self.rows, catalog.BASE, self.base_tree, [unsup_bool])
 
         bad_decl = {
             "receipt_id": "decl-bad",
@@ -360,6 +382,49 @@ class TraceabilityTests(unittest.TestCase):
             "decided_by": "project-owner",
         }
         self.assertErrorCode("ERR_DECLINED_MISSING_REASON", reconcile.validate_receipts, self.rows, catalog.BASE, self.base_tree, [bad_decl])
+
+    def test_rejects_unattested_source_drift_and_forged_snapshot_transitions(self):
+        # ci/01 has no control file; tools/ci.sh drifted between 6788a5b2 and 706a95cc.
+        stale_src = make_receipt(self.rows, self.base_tree, "ci/01", candidate=DEV_COMMIT)
+        self.assertErrorCode("ERR_SOURCE_DRIFT", reconcile.validate_receipts, self.rows, DEV_COMMIT, self.dev_tree, [stale_src])
+
+        unattested_src = make_receipt(self.rows, self.dev_tree, "ci/01", candidate=DEV_COMMIT)
+        self.assertErrorCode("ERR_SOURCE_DRIFT", reconcile.validate_receipts, self.rows, DEV_COMMIT, self.dev_tree, [unattested_src])
+
+        attested_src = make_receipt(
+            self.rows, self.dev_tree, "ci/01", candidate=DEV_COMMIT,
+            drift_attested=True, drift_reason="reviewed tools/ci.sh change in candidate 706a95cc",
+        )
+        self.assertIn("ci/01", reconcile.validate_receipts(self.rows, DEV_COMMIT, self.dev_tree, [attested_src]))
+
+        # Mutated supplemental field and added supplemental key must fail.
+        mut_supp = copy.deepcopy(self.base_report)
+        mut_supp["supplemental"]["supp/import/http"]["owners"] = ["Q10"]
+        self.assertErrorCode("ERR_CATALOG_DRIFT", reconcile.verify_against_snapshot, mut_supp, self.base_report, self.base_tree)
+
+        add_supp = copy.deepcopy(self.base_report)
+        add_supp["supplemental"]["supp/extra"] = dict(add_supp["supplemental"]["supp/import/http"], id="supp/extra")
+        self.assertErrorCode("ERR_CATALOG_DRIFT", reconcile.verify_against_snapshot, add_supp, self.base_report, self.base_tree)
+
+        # Forged receipt on missing-original and unreceipted declined transition must fail.
+        forged_miss = copy.deepcopy(self.base_report)
+        forged_miss["obligations"]["missing/everyday/01"]["status"] = "passed"
+        forged_miss["obligations"]["missing/everyday/01"]["receipt"] = {"forged": True}
+        self.assertErrorCode("ERR_SILENT_WAIVER", reconcile.verify_against_snapshot, forged_miss, self.base_report, self.base_tree)
+
+        unreceipted_decl = copy.deepcopy(self.base_report)
+        unreceipted_decl["obligations"]["ticket/01"]["status"] = "declined"
+        unreceipted_decl["obligations"]["ticket/01"]["receipt"] = None
+        self.assertErrorCode("ERR_SILENT_WAIVER", reconcile.verify_against_snapshot, unreceipted_decl, self.base_report, self.base_tree)
+
+    def test_canonical_digest_matches_with_or_without_live_issue_metadata(self):
+        with_live = copy.deepcopy(self.base_report)
+        with_live["issues_audit"]["live_checked"] = True
+        with_live["issues_audit"]["live"] = [{"number": 2, "matched": True}]
+        self.assertEqual(
+            reconcile.canonical_report_sha256(self.base_report),
+            reconcile.canonical_report_sha256(with_live),
+        )
 
     def test_host_cross_os_and_gpu_refusals(self):
         self.assertFalse(reconcile.host_satisfies("linux-x86_64", "macos-arm64", "linux/1"))

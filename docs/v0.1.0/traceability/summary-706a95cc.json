@@ -1,56 +1,13 @@
 {
   "base_commit": "6788a5b27a52cc5809d277e7c8baacfcb5461771",
   "candidate_commit": "706a95cc2dcc63e234681e77aa4a4ed1f7420807",
-  "canonical_report_sha256": "42074e25acaa1c4fd3ff2b5cd814a9c5ce3885335b2704283e5373b3a28496e8",
+  "canonical_report_sha256": "85994e5f5f17d383b8b23bc74c40eda676ed9edef4c161a926b2c76d1e6a8931",
   "catalog_sha256": "a9bf08f3acc8d54f7eca91e543fb3940fd54503f59a3e494b8534eab895f6bde",
   "issues_audit": {
     "claims": 73,
     "issues": 6,
-    "live": [
-      {
-        "body_sha256": "55d1b2f5cd1b734225e31ad69a70a97815922eb397d69e306a5ec422d99bf357",
-        "matched": true,
-        "number": 2,
-        "state": "open",
-        "updated_at": "2026-12-27T15:53:31Z"
-      },
-      {
-        "body_sha256": "ef1d2dd0d0a2d01f812590e95d3231a1f80825d72b92a28e296309aa38d835c7",
-        "matched": true,
-        "number": 3,
-        "state": "open",
-        "updated_at": "2026-12-27T17:12:47Z"
-      },
-      {
-        "body_sha256": "5341934f0b4fc70da992d4d81b980b7c7dc556a1769a8a9e483314e94fd6a291",
-        "matched": true,
-        "number": 5,
-        "state": "open",
-        "updated_at": "2026-12-27T19:39:16Z"
-      },
-      {
-        "body_sha256": "b932c671a97c40f2091cb94dcebb93962d4fd09a0c2b15c745b73fc8ca0ea89c",
-        "matched": true,
-        "number": 6,
-        "state": "open",
-        "updated_at": "2026-12-27T23:12:29Z"
-      },
-      {
-        "body_sha256": "3f42c132f769a512abeeedfc6b62d1dcdbc9f894d9cf86f5f5a6376b97a7f130",
-        "matched": true,
-        "number": 7,
-        "state": "open",
-        "updated_at": "2026-12-28T03:07:40Z"
-      },
-      {
-        "body_sha256": "90127fdbfd1e423b8d243598411b9d05caed2a4b7384c807223608636f592941",
-        "matched": true,
-        "number": 8,
-        "state": "open",
-        "updated_at": "2026-12-28T05:22:04Z"
-      }
-    ],
-    "live_checked": true
+    "live": [],
+    "live_checked": false
   },
   "ledger_commit": "90d918a852323330e9482e392c556931aacedf29",
   "ledger_ref": "90d918a852323330e9482e392c556931aacedf29",

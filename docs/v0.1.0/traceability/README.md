@@ -10,7 +10,7 @@ blanket-passing any item.
 | --- | --- |
 | [`tools/traceability/catalog.py`](../../../tools/traceability/catalog.py) | Pinned extractor producing 2,015 base obligations (`sha256: a9bf08f3acc8d54f7eca91e543fb3940fd54503f59a3e494b8534eab895f6bde`). |
 | [`tools/traceability/reconcile.py`](../../../tools/traceability/reconcile.py) | Candidate reconciler, drift detector, supplemental boundary inventory (95 records), ledger binder, and strict per-item receipt validator. |
-| [`tools/traceability/tests/test_traceability.py`](../../../tools/traceability/tests/test_traceability.py) | 26 unit, regression, and negative-control tests. |
+| [`tools/traceability/tests/test_traceability.py`](../../../tools/traceability/tests/test_traceability.py) | 28 unit, regression, and negative-control tests. |
 | [`issues.json`](issues.json) | Pinned snapshot of the 6 GitHub issues (`#2, #3, #5, #6, #7, #8`) and 73 routed claims. Verified live on 2026-12-31 (`state`, `updated_at`, and `body_sha256` match all 6). |
 | [`summary-706a95cc.json`](summary-706a95cc.json) | Compact committed summary for `v0.1.0/integration` candidate `706a95cc2dcc63e234681e77aa4a4ed1f7420807` against ledger `90d918a852323330e9482e392c556931aacedf29` (full report digest recorded inside). |
 | [`docs/v0.1.0/evidence/orders/Q07/README.md`](../evidence/orders/Q07/README.md) | Q07 order evidence page with exact commands, before/after results, costs, and open gaps. |
@@ -29,7 +29,7 @@ blanket-passing any item.
 
 No ledger acceptance, historical pass, or blanket suite run marks an obligation `passed`.
 
-- `passed`: valid item-scoped receipt bound to the exact candidate 40-hex commit, matching host profile, matching `control_oid` (or attested drift), existing evidence file, 64-hex `log_sha256`, `exit_code == 0`, ISO-8601 UTC timestamp, and independent reviewer.
+- `passed`: valid item-scoped receipt bound to the exact candidate 40-hex commit, matching host profile, matching `control_oid` and `source_oid` (or attested drift), existing evidence file, unique 64-hex `log_sha256`, integer `exit_code == 0`, ISO-8601 UTC timestamp, named author, and an independent reviewer.
 - `ledger-accepted-needs-candidate-run`: every owning work order is `accepted` in the ledger, but no item-scoped receipt has run on the candidate commit.
 - `provisional-missed` / `provisional-external`: at least one owning order is `provisional` in the ledger (missed targets stay distinct from external-only checks).
 - `in-review` / `in-progress` / `unclaimed` / `unmeasured`: reflects open order or gate/doc-only state without inventing passes.

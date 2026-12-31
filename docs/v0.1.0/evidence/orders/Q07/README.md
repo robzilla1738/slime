@@ -16,10 +16,12 @@
    - Adds a separate **95-item** supplemental boundary inventory (`imports.txt` 31, `projects.txt` 62, `R19` Windows `#[cfg(unix)]` omission 1, Issue `#6` idle-CPU note 1) without mutating the 2,015 base set.
    - Binds owning orders strictly against `plan.json` order IDs and gate IDs (fixing an initial regex bug that misclassified `A01`–`A45` scorecard gates as unclaimed work orders) and checks commit ancestry and evidence file existence at each ledger commit.
    - Detects exact Git blob OID drift on every `control` and `source` path between `6788a5b2` and the candidate commit.
-   - Validates per-item candidate receipts with strict error codes rejecting dropped/mutated obligations, silent waivers, blanket suite passes (`obligation_ids` list or reused `(command, log_sha256)`), duplicate `receipt_id`/obligation entries, stale candidates, short SHAs, missing evidence files, unattested control drift, cross-OS/mock/simulator host mismatches, self-review, nonzero exit codes, blank declined reasons, packaging receipts targeting `distribution/public`, and fake passes on `missing-original`, `unauthorized`, `unsupported`, or unclosed external items.
+   - Validates per-item candidate receipts with strict error codes rejecting dropped/mutated obligations, silent waivers, blanket suite passes (`obligation_ids` list or any reused `log_sha256` across `passed` receipts regardless of command label), duplicate `receipt_id`/obligation entries, stale candidates, short SHAs, missing evidence files, unattested control **and source** blob drift, cross-OS/mock/simulator host mismatches, missing or blank `author`, self-review, self-closed external items, non-integer or nonzero exit codes (`False`/`0.0` rejected), blank declined reasons, packaging receipts targeting `distribution/public`, and fake passes on `missing-original`, `unauthorized`, `unsupported`, or unclosed external items.
+   - `verify_against_snapshot` rejects dropped/added/mutated base obligations (including pinned control/source base OIDs), dropped/added/mutated supplemental records (`owners`, `required`, `initial`, `source`, `source_oid`), and any transition to `passed`/`failed`/`declined`/`inconclusive`/`unsupported-verified` whose receipt is absent, forged, mismatched, or fails full `validate_receipts` rules.
+   - `canonical_report_sha256` excludes transient live GitHub fetch metadata (`issues_audit.live_checked`, `issues_audit.live`), so offline and live-checked runs produce the same digest.
    - Separates `declined` from `trial-pending`, `verified-unsupported` from `passed`, and packaging rehearsals from public distribution.
-3. Added [`tools/traceability/tests/test_traceability.py`](../../../../tools/traceability/tests/test_traceability.py) with **26** passing unit, regression, and negative-control tests.
-4. Committed compact summary [`docs/v0.1.0/traceability/summary-706a95cc.json`](../../traceability/summary-706a95cc.json) (`27,662 B`). Full 2,015-record JSON reports (`~5.08 MB` each) stay out of Git; their canonical SHA-256 digests are recorded below.
+3. Added [`tools/traceability/tests/test_traceability.py`](../../../../tools/traceability/tests/test_traceability.py) with **28** passing unit, regression, and negative-control tests.
+4. Committed compact summary [`docs/v0.1.0/traceability/summary-706a95cc.json`](../../traceability/summary-706a95cc.json) (`26,315 B`, generated offline; its `canonical_report_sha256` matches the live-checked run). Full 2,015-record JSON reports (`~5.08 MB` each) stay out of Git; their canonical SHA-256 digests are recorded below.
 5. Updated [`docs/v0.1.0/traceability/README.md`](../../traceability/README.md) with audited boundaries, status rules, and reproduction commands.
 
 ## Reproduce
@@ -36,12 +38,31 @@ python3 -B tools/traceability/reconcile.py \
   --candidate 706a95cc2dcc63e234681e77aa4a4ed1f7420807 \
   --strict-sha \
   --ledger-ref 90d918a852323330e9482e392c556931aacedf29 \
-  --check-live-issues \
   --summary-out docs/v0.1.0/traceability/summary-706a95cc.json \
+  --summary
+# Same candidate with live GitHub issue verification; canonical_report_sha256 must match the committed summary.
+python3 -B tools/traceability/reconcile.py \
+  --candidate 706a95cc2dcc63e234681e77aa4a4ed1f7420807 \
+  --strict-sha \
+  --ledger-ref 90d918a852323330e9482e392c556931aacedf29 \
+  --check-live-issues \
   --summary
 ```
 
 ## Before and after
+
+### Review return by `helium-cedar` on `6659559c` (fixed in this revision)
+
+The independent reviewer's blind tests found these bypasses. Each now has a regression assertion in `test_traceability.py`:
+
+| # | Bypass on `6659559c` | Fix | Regression test |
+| --- | --- | --- | --- |
+| 1 | `exit_code: False` / `0.0` accepted on `passed` and `verified-unsupported` (`False == 0`) | `_is_zero_int` requires `type(v) is int and v == 0` | `test_rejects_self_review_nonzero_exit_and_blank_declined_reason` |
+| 2 | Same `log_sha256` reused across obligations by changing the `command` label | Duplicate `log_sha256` forbidden across all `passed` receipts regardless of command | `test_rejects_blanket_suite_pass_and_obligation_ids_list` |
+| 3 | Omitted/blank `author` skipped `ERR_SELF_REVIEW` and external self-closure checks | `author` mandatory on every non-declined receipt; both checks unconditional | `test_rejects_self_review_nonzero_exit_and_blank_declined_reason` |
+| 4 | `verify_against_snapshot` ignored mutated/added supplemental records, forged receipts (`missing/everyday/01 -> passed`), and unreceipted `declined` | Full supplemental key+field immutability, receipt shape/obligation/status/candidate match, blocked-category rules, and full `validate_receipts` replay | `test_rejects_unattested_source_drift_and_forged_snapshot_transitions` |
+| 5 | Source blob drift ignored (`ci/01` source `tools/ci.sh` modified at `706a95cc` yet passable) | Receipts must carry `source_oid` equal to the candidate blob, and drift requires `drift_attested` + `drift_reason` (`ERR_SOURCE_DRIFT`) | `test_rejects_unattested_source_drift_and_forged_snapshot_transitions` |
+| 6 | `canonical_report_sha256` differed between offline and `--check-live-issues` runs | Canonical digest excludes live fetch metadata | `test_canonical_digest_matches_with_or_without_live_issue_metadata` |
 
 ### Defect caught during Q07 self-check (gate vs. order classification)
 
@@ -64,7 +85,7 @@ After the fix (with regression assertions in `test_ledger_acceptance_does_not_gr
 | Source drift (`unchanged` / `modified` / `missing` / `external`) | 1,942 / 0 / 0 / 73 | 1,518 / 424 / 0 / 73 |
 | R19 Candidate 6/7/10/15 host logs present | 0 / 4 | 4 / 4 |
 | Item-scoped candidate passes / unresolved | 0 / 2,015 | 0 / 2,015 |
-| Canonical full report SHA-256 (outside Git) | `ea52348973149983e43a7a64785896318f0f8bcd186c742d212a9fcaf7106a6f` | `42074e25acaa1c4fd3ff2b5cd814a9c5ce3885335b2704283e5373b3a28496e8` |
+| Canonical full report SHA-256 (offline and live-checked are identical) | `965fda0733cf71beb29ccaf9b8fa3bc79fc4804b12a467176bd2acab20b50547` | `85994e5f5f17d383b8b23bc74c40eda676ed9edef4c161a926b2c76d1e6a8931` |
 
 ### Detected drift at `706a95cc`
 
@@ -115,16 +136,16 @@ All 13 applicable rows (`A01, A03, A07, A10, A17, A18, A19, A20, A21, A22, A23, 
 
 ## Controls
 
-- **Passing controls:** `26/26` tests in `tools/traceability/tests/test_traceability.py` passed (`Ran 26 tests in 16.986s`, `OK`), covering pinned catalog completeness, issue snapshot verification, deterministic canonical digests, gate-vs-order classification, valid single-item receipt binding, distinct `declined` handling, `verified-unsupported` refusal tracking, attested control drift, packaging vs. publication separation, independent external closure, and CLI `--verify-against`.
-- **Failing/negative controls (each asserts exact `TraceabilityError` code or exit `2`):** dropped base/supplemental obligations, mutated fields, silent waiver transitions, bad bundle catalog SHA, `obligation_ids` blanket lists, shared `(command, log_sha256)` suite clears, duplicate `receipt_id`/obligation entries, stale candidate commits, short SHAs, missing evidence files, unattested control drift, cross-OS/mock/simulator/non-physical GPU host claims, missing prerequisites, fake passes on `missing-original`/`unauthorized`/`unsupported`/unclosed `external/*`, self-review, nonzero exit codes, blank declined reasons, and packaging receipts targeting `distribution/public`.
+- **Passing controls:** `28/28` tests in `tools/traceability/tests/test_traceability.py` passed (`Ran 28 tests in 21.128s`, `OK`), covering pinned catalog completeness, issue snapshot verification, deterministic canonical digests (including offline vs. live-metadata equality), gate-vs-order classification, valid single-item receipt binding, distinct `declined` handling, `verified-unsupported` refusal tracking, attested control and source drift, packaging vs. publication separation, independent external closure, and CLI `--verify-against`.
+- **Failing/negative controls (each asserts exact `TraceabilityError` code or exit `2`):** dropped base/supplemental obligations, mutated base or supplemental fields, added supplemental records, silent or forged waiver transitions (including forged receipts and unreceipted `declined`), bad bundle catalog SHA, `obligation_ids` blanket lists, reused `log_sha256` across obligations with or without a changed command label, duplicate `receipt_id`/obligation entries, stale candidate commits, short SHAs, missing evidence files, unattested control drift, unattested source drift, cross-OS/mock/simulator/non-physical GPU host claims, missing prerequisites, fake passes on `missing-original`/`unauthorized`/`unsupported`/unclosed `external/*`, missing author, self-review, self-closed external items, nonzero or non-integer (`False`, `0.0`) exit codes, blank declined reasons, and packaging receipts targeting `distribution/public`.
 
 ## Cost (time and size)
 
-- Test suite: `17.08s` wall (`user 2.59s`, `sys 3.69s`)
+- Test suite: `21.13s` (`Ran 28 tests`)
 - Candidate reconciliation (`6788a5b2`, local ledger `90d918a8`): `96.55s` wall (`user 2.68s`, `sys 5.34s`)
 - Candidate reconciliation (`706a95cc`, local ledger `90d918a8`, plus live GitHub issue checks): `62.90s` wall (`user 3.13s`, `sys 7.12s`)
 - Full reports (outside Git): `report-6788a5b2.json` `5,083,381 B`; `report-706a95cc.json` `5,085,193 B`
-- Committed summary: `docs/v0.1.0/traceability/summary-706a95cc.json` `27,662 B`
+- Committed summary: `docs/v0.1.0/traceability/summary-706a95cc.json` `26,315 B`
 
 ## Still open / honest gaps
 

@@ -86,6 +86,21 @@ def _check_iso_utc(value):
         return False
 
 
+def _is_zero_int(value):
+    return type(value) is int and value == 0
+
+
+def canonical_report_sha256(report):
+    """Hash report contents independent of transient live GitHub fetch metadata."""
+    normalized = dict(report)
+    audit = report.get("issues_audit")
+    if isinstance(audit, dict):
+        normalized["issues_audit"] = {
+            k: v for k, v in audit.items() if k not in ("live_checked", "live")
+        }
+    return catalog.digest(catalog.encode(normalized))
+
+
 def resolve_commit(ref):
     out = catalog.git("rev-parse", "--verify", f"{ref}^{{commit}}").decode().strip()
     if not SHA40_RE.match(out):
@@ -511,7 +526,7 @@ def validate_receipts(rows, candidate, candidate_tree, payload):
             bound[oid] = rec
             continue
 
-        for field in ("command", "evidence_path", "host", "reviewer"):
+        for field in ("author", "command", "evidence_path", "host", "reviewer"):
             if not isinstance(rec.get(field), str) or not rec[field].strip():
                 _fail("ERR_INCOMPLETE_RECEIPT", f"receipt {rid!r} missing non-empty {field}")
         if not isinstance(rec.get("log_sha256"), str) or not SHA64_RE.match(rec["log_sha256"]):
@@ -520,28 +535,28 @@ def validate_receipts(rows, candidate, candidate_tree, payload):
             _fail("ERR_INCOMPLETE_RECEIPT", f"receipt {rid!r} missing valid ISO-8601 UTC timestamp")
         if not isinstance(rec.get("prerequisites"), list):
             _fail("ERR_INCOMPLETE_RECEIPT", f"receipt {rid!r} missing prerequisites list")
-        if rec.get("author") and rec["author"].strip().casefold() == rec["reviewer"].strip().casefold():
+        if rec["author"].strip().casefold() == rec["reviewer"].strip().casefold():
             _fail("ERR_SELF_REVIEW", f"receipt {rid!r} is self-reviewed by {rec['reviewer']!r}")
         if rec["evidence_path"] not in candidate_tree:
             _fail("ERR_MISSING_EVIDENCE", f"receipt {rid!r} cites missing evidence {rec['evidence_path']!r} at {candidate}")
 
-        # Prevent clearing multiple obligations using the same suite command + log hash.
-        suite_key = (rec["command"].strip(), rec["log_sha256"])
+        # Forbid reusing the same log digest across multiple passed obligations regardless of command label.
         if status == "passed":
-            if suite_key in seen_suite_digests:
+            log_hash = rec["log_sha256"]
+            if log_hash in seen_suite_digests:
                 _fail(
                     "ERR_BLANKET_RECEIPT",
-                    f"receipt {rid!r} shares command/log_sha256 with {seen_suite_digests[suite_key]!r}; supply per-item proof",
+                    f"receipt {rid!r} reuses log_sha256 already bound to {seen_suite_digests[log_hash]!r}; supply per-item proof",
                 )
-            seen_suite_digests[suite_key] = oid
+            seen_suite_digests[log_hash] = oid
 
         if status == "verified-unsupported":
             if row["initial"] != "unsupported":
                 _fail("ERR_INVALID_STATUS", f"verified-unsupported only allowed on unsupported obligations, got {oid}")
             if not isinstance(rec.get("reason"), str) or not rec["reason"].strip():
                 _fail("ERR_INCOMPLETE_RECEIPT", f"verified-unsupported receipt {rid!r} requires reason")
-            if rec.get("exit_code") != 0:
-                _fail("ERR_NONZERO_EXIT", f"receipt {rid!r} must have exit_code == 0 for refusal proof")
+            if not _is_zero_int(rec.get("exit_code")):
+                _fail("ERR_NONZERO_EXIT", f"receipt {rid!r} must have integer exit_code == 0 for refusal proof")
             bound[oid] = rec
             continue
 
@@ -563,11 +578,11 @@ def validate_receipts(rows, candidate, candidate_tree, payload):
             ext_ev = rec.get("external_evidence")
             if not isinstance(closed_by, str) or not closed_by.strip():
                 _fail("ERR_EXTERNAL_NOT_CLOSED", f"external item {oid} requires external_closed_by to pass")
-            if rec.get("author") and closed_by.strip().casefold() == rec["author"].strip().casefold():
+            if closed_by.strip().casefold() == rec["author"].strip().casefold():
                 _fail("ERR_EXTERNAL_NOT_CLOSED", f"external item {oid} cannot be closed by its own author")
             if not isinstance(ext_ev, str) or ext_ev not in candidate_tree:
                 _fail("ERR_EXTERNAL_NOT_CLOSED", f"external item {oid} requires existing external_evidence")
-        if rec.get("exit_code") != 0:
+        if not _is_zero_int(rec.get("exit_code")):
             _fail("ERR_NONZERO_EXIT", f"passed receipt {rid!r} has exit_code {rec.get('exit_code')!r}")
         if rec.get("prerequisites_met") is not True:
             _fail("ERR_MISSING_PREREQUISITE", f"passed receipt {rid!r} requires prerequisites_met == true")
@@ -593,6 +608,23 @@ def validate_receipts(rows, candidate, candidate_tree, payload):
                     _fail(
                         "ERR_CONTROL_DRIFT",
                         f"control {row['control']!r} drifted from {row['control_oid'][:12]} to {cand_ctrl[:12]}; "
+                        "receipt requires drift_attested=true and drift_reason",
+                    )
+        if "source_oid" in row:
+            src_path = row["source"].split("#", 1)[0]
+            cand_src = candidate_tree.get(src_path)
+            if cand_src is None:
+                _fail("ERR_SOURCE_DRIFT", f"source {src_path!r} missing at {candidate}")
+            if rec.get("source_oid") != cand_src:
+                _fail(
+                    "ERR_SOURCE_DRIFT",
+                    f"receipt {rid!r} source_oid {rec.get('source_oid')!r} != candidate {cand_src!r}",
+                )
+            if cand_src != row["source_oid"]:
+                if rec.get("drift_attested") is not True or not str(rec.get("drift_reason", "")).strip():
+                    _fail(
+                        "ERR_SOURCE_DRIFT",
+                        f"source {src_path!r} drifted from {row['source_oid'][:12]} to {cand_src[:12]}; "
                         "receipt requires drift_attested=true and drift_reason",
                     )
         bound[oid] = rec
@@ -786,8 +818,8 @@ def build_report(
     }
 
 
-def verify_against_snapshot(report, snapshot):
-    """Fail if any obligation or supplemental record was dropped, renamed, or altered."""
+def verify_against_snapshot(report, snapshot, candidate_tree=None):
+    """Fail if any obligation or supplemental record was dropped, renamed, altered, or forged."""
     if report["catalog_sha256"] != snapshot["catalog_sha256"]:
         _fail("ERR_CATALOG_DRIFT", "catalog_sha256 changed relative to snapshot")
     old_obs = snapshot["obligations"]
@@ -796,18 +828,61 @@ def verify_against_snapshot(report, snapshot):
     added = sorted(set(new_obs) - set(old_obs))
     if dropped or added:
         _fail("ERR_CATALOG_DRIFT", f"obligation set changed (dropped={dropped[:5]}, added={added[:5]})")
+    receipt_statuses = {"passed", "failed", "declined", "inconclusive", "unsupported-verified"}
+    receipts_to_verify = []
+    rows_for_verify = {}
     for oid, old_row in old_obs.items():
         new_row = new_obs[oid]
-        for field in ("owners", "required", "initial", "source"):
-            if new_row[field] != old_row[field]:
+        for field in ("owners", "required", "initial", "source", "control"):
+            if new_row.get(field) != old_row.get(field):
                 _fail("ERR_CATALOG_DRIFT", f"{oid} field {field!r} mutated")
-        if new_row["status"] == "passed" and old_row["status"] != "passed" and not new_row.get("receipt"):
-            _fail("ERR_SILENT_WAIVER", f"{oid} transitioned to passed without a receipt")
+        if new_row.get("source_drift", {}).get("base_oid") != old_row.get("source_drift", {}).get("base_oid"):
+            _fail("ERR_CATALOG_DRIFT", f"{oid} source base_oid mutated")
+        if new_row.get("control_drift", {}).get("base_oid") != old_row.get("control_drift", {}).get("base_oid"):
+            _fail("ERR_CATALOG_DRIFT", f"{oid} control base_oid mutated")
+        rec = new_row.get("receipt")
+        if new_row["status"] in receipt_statuses:
+            if not isinstance(rec, dict):
+                _fail("ERR_SILENT_WAIVER", f"{oid} transitioned to {new_row['status']!r} without a receipt")
+            want_rs = "verified-unsupported" if new_row["status"] == "unsupported-verified" else new_row["status"]
+            if rec.get("obligation_id") != oid or rec.get("status") != want_rs:
+                _fail("ERR_SILENT_WAIVER", f"{oid} receipt does not match obligation or status {new_row['status']!r}")
+            if rec.get("candidate") != report["candidate_commit"]:
+                _fail("ERR_WRONG_CANDIDATE", f"{oid} receipt targets wrong candidate")
+            if new_row["status"] == "passed":
+                if old_row["initial"] == "missing-original":
+                    _fail("ERR_MISSING_ORIGINAL", f"cannot mark missing-original {oid} as passed")
+                if oid == "distribution/public" or old_row["initial"] == "unauthorized":
+                    _fail("ERR_UNAUTHORIZED_PUBLICATION", f"cannot mark unauthorized {oid} as passed")
+                if old_row["initial"] == "unsupported":
+                    _fail("ERR_UNSUPPORTED_AS_PASSED", f"cannot mark unsupported {oid} as passed")
+            receipts_to_verify.append(rec)
+            row_copy = {
+                "id": oid,
+                "owners": old_row["owners"],
+                "initial": old_row["initial"],
+                "source": old_row["source"],
+            }
+            if old_row.get("control"):
+                row_copy["control"] = old_row["control"]
+                row_copy["control_oid"] = old_row["control_drift"]["base_oid"]
+            if old_row.get("source_drift", {}).get("base_oid"):
+                row_copy["source_oid"] = old_row["source_drift"]["base_oid"]
+            rows_for_verify[oid] = row_copy
+    if receipts_to_verify:
+        tree = candidate_tree if candidate_tree is not None else catalog.files(report["candidate_commit"])
+        validate_receipts(rows_for_verify, report["candidate_commit"], tree, receipts_to_verify)
     old_supp = snapshot.get("supplemental", {})
     new_supp = report.get("supplemental", {})
     dropped_supp = sorted(set(old_supp) - set(new_supp))
-    if dropped_supp:
-        _fail("ERR_CATALOG_DRIFT", f"supplemental obligations dropped: {dropped_supp[:5]}")
+    added_supp = sorted(set(new_supp) - set(old_supp))
+    if dropped_supp or added_supp:
+        _fail("ERR_CATALOG_DRIFT", f"supplemental set changed (dropped={dropped_supp[:5]}, added={added_supp[:5]})")
+    for sid, old_srow in old_supp.items():
+        new_srow = new_supp[sid]
+        for field in ("owners", "required", "initial", "source", "source_oid"):
+            if new_srow.get(field) != old_srow.get(field):
+                _fail("ERR_CATALOG_DRIFT", f"supplemental {sid} field {field!r} mutated")
     if report["obligations"]["distribution/public"]["status"] == "passed" and not report.get("publication_authorized"):
         _fail("ERR_UNAUTHORIZED_PUBLICATION", "distribution/public cannot pass while publication_authorized is false")
 
@@ -868,13 +943,13 @@ def main():
         verify_against_snapshot(report, snapshot)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        encoded = catalog.encode(report)
+        canon = canonical_report_sha256(report)
         args.out.write_bytes(json.dumps(report, indent=1, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n")
-        print(f"wrote {args.out} canonical_sha256={catalog.digest(encoded)}")
+        print(f"wrote {args.out} canonical_sha256={canon}")
     if args.summary_out:
         args.summary_out.parent.mkdir(parents=True, exist_ok=True)
         slim = {k: v for k, v in report.items() if k not in ("obligations", "supplemental")}
-        slim["canonical_report_sha256"] = catalog.digest(catalog.encode(report))
+        slim["canonical_report_sha256"] = canonical_report_sha256(report)
         args.summary_out.write_text(json.dumps(slim, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"wrote {args.summary_out}")
     if args.summary or (not args.out and not args.summary_out):
