@@ -1,0 +1,27 @@
+//! Shape-checked, replayable ML training, quantized weights, tokenizer,
+//! multi-head attention, and AI-chip routing built on `packages/tensor`.
+//! Zero unsafe code, zero implicit capabilities.
+
+pub mod error
+pub mod rng
+pub mod hash
+pub mod quant
+pub mod tokenizer
+pub mod layers
+pub mod attention
+pub mod optim
+pub mod train
+pub mod gpu_infer
+
+pub use error.{
+    MlErrorKind, MlError, MlPrecision, ChipKind, ChipDecision,
+    ml_err, select_chip_route,
+}
+pub use rng.MlRng
+pub use hash.{sha256_bytes, sha256_f32_le, f32_to_le_bytes}
+pub use quant.{QuantInt8, QuantQ4Block, QuantErrorReport}
+pub use tokenizer.{BpeMerge, BpeTokenizer}
+pub use layers.{Linear, Conv2d, LayerNorm, Embedding}
+pub use attention.MultiHeadAttention
+pub use optim.{SgdState, AdamWState}
+pub use train.{TrainConfig, TrainReport}
