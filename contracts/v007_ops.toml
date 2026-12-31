@@ -6180,7 +6180,7 @@ kind = "static"
 signature = "Secret.new<T>(value: T) -> Secret<T>"
 params = ["T"]
 returns = "Self"
-example = "let tok = Secret.new(123)\nassert tok.expose_secret() == 123"
+example = "let tok = Secret.new(123u32)\nlet diff = tok.expose_secret() ^ 123u32\nlet different = ((diff | 0u32.wrapping_sub(diff)) >> 31u32).to_u8()\nassert Secret.declassify_ct_bit(different) == 0u8"
 targets = ["vm", "jit", "native"]
 doc = "Wraps a sensitive value so it cannot be accidentally logged."
 
@@ -6191,9 +6191,9 @@ kind = "method"
 signature = "Secret<T>.expose_secret(self) -> T"
 params = []
 returns = "T"
-example = "let tok = Secret.new(123)\nassert tok.expose_secret() == 123"
+example = "let tok = Secret.new(123u32)\nlet diff = tok.expose_secret() ^ 123u32\nlet different = ((diff | 0u32.wrapping_sub(diff)) >> 31u32).to_u8()\nassert Secret.declassify_ct_bit(different) == 0u8"
 targets = ["vm", "jit", "native"]
-doc = "Explicitly unwraps a Secret<T> value."
+doc = "Unwraps a Secret<T> value. The result remains sensitive. Only declassify a constant-time verdict before branching or asserting."
 
 [[builtins]]
 receiver = "SockAddr"
