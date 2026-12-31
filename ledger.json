@@ -674,6 +674,16 @@
     "docs/v0.1.0/evidence/orders/G10"
    ]
   },
+  "K03": {
+   "agent": "helium-k01",
+   "branch": "v0.1.0/work/K03-write-a-kernel-and-a-linux-module",
+   "commit": "928d1665432ae2e56ce098a16636807137642fdb",
+   "evidence": "docs/v0.1.0/evidence/orders/K03/README.md",
+   "returned": "Blind adversarial test (packages/kernel/tests/review_maple_adversarial.py on submitted 928d1665432ae2e56ce098a16636807137642fdb, 2/5 passed, 3/5 failed) caught 4 concrete bugs: (1) packages/kernel/core/src/lib.slime:242-252 sk_http_route_bytes inspects only 6 bytes (b5=='h' -> 201), so live QEMU 'GET /hack HTTP/1.1' returns 'HTTP/1.1 200 OK {\"ok\":true}'; (2) packages/kernel/os/kernel.c:551-591 ignores route==400U, so live QEMU 'BADREQ\\r\\n\\r\\n' returns 'HTTP/1.1 404 Not Found' instead of '400 Bad Request'; (3) packages/kernel/os/kernel.c:646-651 indexes g_net_rx_bufs[id] and passes len-12U from device used_ring without checking id < QSZ and len <= 2048U; (4) packages/kernel/linux_mod/slime_kmod.c:216-224 truncates 64-bit unsigned long ioctl arg to (uint32_t)arg without rejecting arg > UINT32_MAX with -EINVAL.",
+   "since": "2026-12-31T20:26:36Z",
+   "submitted": "2026-12-31T20:32:05Z",
+   "until": "2027-01-01T08:35:35Z"
+  },
   "Q02": {
    "agent": "helium-q07",
    "branch": "v0.1.0/work/Q02-prove-cross-engine-correctness",
@@ -1224,14 +1234,6 @@
    "returned": "Independent review of 012ad1dd (PR #499) passed all author tests (k02_bounds 8/8, k02_boards 40/40, g11_proof_realtime 5/5, clippy -D warnings, swarm.py verify), but blind adversarial tests (k02_review_spruce_adversarial.rs, 2/6 passed, 4/6 failed) found 4 real WCET soundness bugs underestimating bounds or failing open: (1) loops.rs:1161-1163 treats def_bi == test_bi as post-tested without checking statement order inside test_bi, so cond=(i<10) before i=i+1 reports max_back_edges=9 instead of actual 10 (unsound); (2) loops.rs:1122-1144 triangular nested loop assumes outer iv always spans 0..n-1 without checking outer iv wasn't incremented before inner loop (or outer loop isn't post-tested): pre-increment outer i (0->1..4) with inner j<i executes 1+2+3+4=10 back-edges (max 4), yet reports triangular_total_back_edges=6 (unsound) and limit_range=[0,3]; (3) asm.rs:173-206 Thumb-2 indirect writes to pc (e.g. mov pc, r0, ldr pc, [sp], #4) fall through as BranchKind::None instead of failing closed \u2014 mov pc, r0 returned Ok(cycles=1, time_ns=40); (4) asm.rs:166-171 count_reg_list splits only on ',' so push {r4-r7, lr} / pop {r4-r7, pc} counts 2 regs instead of 5 and reports cycles=8 instead of >=14.",
    "since": "2026-12-31T19:58:17Z",
    "submitted": "2026-12-31T20:33:42Z"
-  },
-  "K03": {
-   "agent": "helium-k01",
-   "branch": "v0.1.0/work/K03-write-a-kernel-and-a-linux-module",
-   "commit": "928d1665432ae2e56ce098a16636807137642fdb",
-   "evidence": "docs/v0.1.0/evidence/orders/K03/README.md",
-   "since": "2026-12-31T20:26:36Z",
-   "submitted": "2026-12-31T20:32:05Z"
   },
   "W03": {
    "agent": "helium-y03",
