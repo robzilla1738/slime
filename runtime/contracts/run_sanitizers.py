@@ -470,12 +470,16 @@ def _pkg_flags(pkgs: list[str], kind: str) -> list[str]:
 
 
 def _ensure_http_ffi() -> pathlib.Path:
-    archive = ROOT / "crates/slime-net/ffi/target/release/libslime_net_ffi.a"
-    if not archive.is_file():
+    standalone = os.environ.get("SLIME_STANDALONE_TARGET_DIR")
+    if standalone is not None and not pathlib.Path(standalone).is_absolute():
+        raise ValueError("SLIME_STANDALONE_TARGET_DIR must be absolute")
+    target = pathlib.Path(standalone) / "slime-net-ffi" if standalone else ROOT / "crates/slime-net/ffi/target"
+    archive = target / "release/libslime_net_ffi.a"
+    if standalone or not archive.is_file():
         env = dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0")
         proc = subprocess.run(
             ["cargo", "build", "--locked", "--release", "--manifest-path",
-             str(ROOT / "crates/slime-net/ffi/Cargo.toml")],
+             str(ROOT / "crates/slime-net/ffi/Cargo.toml"), "--target-dir", str(target)],
             cwd=ROOT, env=env, capture_output=True, text=True,
         )
         if proc.returncode != 0:

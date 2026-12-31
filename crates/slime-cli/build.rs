@@ -136,11 +136,10 @@ fn emit_compiler_content_sha256() {
             files.push((rel.to_owned(), p));
         }
     }
-    // Cargo watches directories recursively. The workspace manifest/lock
-    // record crate membership. Watch each source tree for additions and the
-    // actual files for edits/deletions, never standalone Cargo output trees
-    // under slime-wasm/target or slime-net/ffi/target.
+    // Watch for new siblings and optional build.rs files as well as edits to
+    // existing inputs. CI keeps independent Cargo targets outside this tree.
     let crates_root = repo_root.join("crates");
+    println!("cargo::rerun-if-changed={}", crates_root.display());
     let mut crate_dirs: Vec<PathBuf> = fs::read_dir(&crates_root)
         .expect("read crates/")
         .map(|entry| entry.expect("read crate entry").path())

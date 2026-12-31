@@ -45,10 +45,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT" || exit 1
 
-# Runtime sources are Cargo inputs. Leave those directories unchanged when
-# Python loads the contract checkers, including in child processes.
-export PYTHONDONTWRITEBYTECODE=1
-
 PASS=0
 FAIL=0
 RESULTS=()
@@ -391,9 +387,13 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
     [ -f "$manifest" ] || continue
     if grep -q '^\[workspace\]' "$manifest"; then
       crate_dir="$(dirname "$manifest")"
-      run_step "standalone ($crate_dir): cargo test" cargo test --manifest-path "$manifest"
+      standalone=(--manifest-path "$manifest")
+      if [[ -n "${SLIME_STANDALONE_TARGET_DIR:-}" ]]; then
+        standalone+=(--target-dir "$SLIME_STANDALONE_TARGET_DIR/${crate_dir##*/}")
+      fi
+      run_step "standalone ($crate_dir): cargo test" cargo test "${standalone[@]}"
       run_step "standalone ($crate_dir): cargo clippy -D warnings" \
-        cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
+        cargo clippy "${standalone[@]}" --all-targets -- -D warnings
     fi
   done
 fi

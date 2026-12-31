@@ -111,13 +111,17 @@ fn cargo_rebuilds_for_source_membership_but_not_standalone_targets() {
     let baseline = fixture.build(false);
     assert_eq!(baseline, fixture.build(true));
     for artifact in [
-        "crates/slime-net/ffi/target/release/libslime_net_ffi.a",
-        "crates/slime-wasm/target/debug/slime.wasm",
-        "crates/slime-cli/tests/generated.txt",
+        "target/standalone/slime-net-ffi/release/libslime_net_ffi.a",
+        "target/standalone/slime-wasm/debug/slime.wasm",
     ] {
         write(&fixture.0.join(artifact), "output");
     }
     assert_eq!(baseline, fixture.build(true));
+    let script = fixture.0.join("crates/slime-net/build.rs");
+    write(&script, "fn main() {}\n");
+    assert_ne!(baseline, fixture.build(false));
+    fs::remove_file(script).expect("remove fixture build script");
+    assert_eq!(baseline, fixture.build(false));
     let source = fixture.0.join("crates/slime-net/src/new/module.rs");
     write(&source, "fn fresh() {}\n");
     let added = fixture.build(false);
