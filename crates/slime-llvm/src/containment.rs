@@ -22,18 +22,18 @@
 ///
 /// When `include_task_runtime` is false, emits only the minimal `main` trap
 /// trampoline so non-task binaries (`hello`, `order_service`, etc.) pay zero
-/// code-size growth. When `uses_trap_site` is true, integrates with `slime_rt.h`.
+/// code-size growth. When `uses_trap_site` is true, integrates with `slime_trusted_wrappers.h`.
 pub fn native_containment_shim_c(uses_trap_site: bool, include_task_runtime: bool) -> String {
     if !include_task_runtime {
         return if uses_trap_site {
             "#include <stdint.h>\n\
-             #include \"slime_rt.h\"\n\
-             void __slime_trap_site(int32_t code, uint32_t site_id, uint64_t v0, uint64_t v1) { slime_trap_site(code, site_id, v0, v1); }\n\
-             void __slime_trap(int32_t code) { slime_trap_site(code, 0xffffffffu, 0, 0); }\n\
-             void __slime_set_trap_site_id(uint32_t site_id) { slime_set_trap_site_id(site_id); }\n\
-             uint32_t __slime_frame_push(uint32_t func_id) { return slime_frame_push(func_id); }\n\
-             void __slime_frame_set_site(uint32_t depth, uint32_t site_id) { slime_frame_set_site(depth, site_id); }\n\
-             void __slime_frame_restore(uint32_t depth) { slime_frame_restore(depth); }\n"
+             #include \"slime_trusted_wrappers.h\"\n\
+             void __slime_trap_site(int32_t code, uint32_t site_id, uint64_t v0, uint64_t v1) { slime_wrap_trap_site(code, site_id, v0, v1); }\n\
+             void __slime_trap(int32_t code) { slime_wrap_trap_site(code, 0xffffffffu, 0, 0); }\n\
+             void __slime_set_trap_site_id(uint32_t site_id) { slime_wrap_set_trap_site_id(site_id); }\n\
+             uint32_t __slime_frame_push(uint32_t func_id) { return slime_wrap_frame_push(func_id); }\n\
+             void __slime_frame_set_site(uint32_t depth, uint32_t site_id) { slime_wrap_frame_set_site(depth, site_id); }\n\
+             void __slime_frame_restore(uint32_t depth) { slime_wrap_frame_restore(depth); }\n"
                 .to_owned()
         } else {
             "#include <stdlib.h>\n\
@@ -54,7 +54,7 @@ pub fn native_containment_shim_c(uses_trap_site: bool, include_task_runtime: boo
 "#,
     );
     if uses_trap_site {
-        out.push_str("#include \"slime_rt.h\"\n");
+        out.push_str("#include \"slime_trusted_wrappers.h\"\n");
     }
     out.push_str(
         r#"
@@ -414,12 +414,12 @@ int __slime_task_run_isolated(
     if uses_trap_site {
         out.push_str(
             r#"
-    uint32_t saved_rt_depth = slime_frame_push(0);
-    slime_frame_restore(saved_rt_depth);
+    uint32_t saved_rt_depth = slime_wrap_frame_push(0);
+    slime_wrap_frame_restore(saved_rt_depth);
     if (setjmp(l->env) == 0) {
         entry(ctx);
     }
-    slime_frame_restore(saved_rt_depth);
+    slime_wrap_frame_restore(saved_rt_depth);
 "#,
         );
     } else {
@@ -485,7 +485,7 @@ int __slime_task_run_isolated(
 "#,
     );
     if uses_trap_site {
-        out.push_str("        slime_frame_restore(saved_rt_depth);\n");
+        out.push_str("        slime_wrap_frame_restore(saved_rt_depth);\n");
     }
     out.push_str(
         r#"
@@ -615,18 +615,18 @@ void __slime_trap_site(int32_t code, uint32_t site_id, uint64_t v0, uint64_t v1)
     if (g_slime_landing) {
         slime_landing_capture_and_jump(code, site_id, v0, v1);
     }
-    slime_trap_site(code, site_id, v0, v1);
+    slime_wrap_trap_site(code, site_id, v0, v1);
 }
 void __slime_trap(int32_t code) {
     if (g_slime_landing) {
         slime_landing_capture_and_jump(code, 0xffffffffu, 0, 0);
     }
-    slime_trap_site(code, 0xffffffffu, 0, 0);
+    slime_wrap_trap_site(code, 0xffffffffu, 0, 0);
 }
-void __slime_set_trap_site_id(uint32_t site_id) { slime_set_trap_site_id(site_id); }
-uint32_t __slime_frame_push(uint32_t func_id) { return slime_frame_push(func_id); }
-void __slime_frame_set_site(uint32_t depth, uint32_t site_id) { slime_frame_set_site(depth, site_id); }
-void __slime_frame_restore(uint32_t depth) { slime_frame_restore(depth); }
+void __slime_set_trap_site_id(uint32_t site_id) { slime_wrap_set_trap_site_id(site_id); }
+uint32_t __slime_frame_push(uint32_t func_id) { return slime_wrap_frame_push(func_id); }
+void __slime_frame_set_site(uint32_t depth, uint32_t site_id) { slime_wrap_frame_set_site(depth, site_id); }
+void __slime_frame_restore(uint32_t depth) { slime_wrap_frame_restore(depth); }
 "#,
         );
     } else {
@@ -684,7 +684,8 @@ mod tests {
         assert!(code_shim.contains("__slime_task_run_isolated"));
 
         let site_shim = native_containment_shim_c(true, true);
-        assert!(site_shim.contains("slime_trap_site(code, site_id, v0, v1);"));
+        assert!(site_shim.contains("#include \"slime_trusted_wrappers.h\""));
+        assert!(site_shim.contains("slime_wrap_trap_site(code, site_id, v0, v1);"));
         assert!(site_shim.contains("slime_landing_capture_and_jump"));
 
         let slim = native_containment_shim_c(false, false);

@@ -2,6 +2,13 @@ name: Linux performance comparison
 on:
   push:
     branches: ['v0.1.0/integration']
+    paths:
+      - '**'
+      - '!**.md'
+      - 'skills/slime/SKILL.md'
+      - '!docs/v0.1.0/evidence/**'
+      - 'docs/v0.1.0/evidence/orders/R18/**'
+      - '!docs/v0.1.0/evidence/orders/R18/**.md'
   pull_request:
     branches: ['v0.1.0/integration']
     types: [opened, synchronize, reopened, ready_for_review]
@@ -18,8 +25,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: r18-perf-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/')) && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/')) }}
+  group: r18-perf-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/heads/candidate/') && !(startsWith(github.ref, 'refs/heads/v') && endsWith(github.ref, '/integration')) && !startsWith(github.ref, 'refs/tags/')) && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/heads/candidate/') && !(startsWith(github.ref, 'refs/heads/v') && endsWith(github.ref, '/integration')) && !startsWith(github.ref, 'refs/tags/')) }}
 
 jobs:
   compare:

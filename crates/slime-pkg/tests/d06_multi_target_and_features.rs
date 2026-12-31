@@ -578,3 +578,75 @@ fn dependency_features_evaluate_against_dependency_manifest() {
     assert!(mir_dump.contains("41"), "expected dep_feat=true bonus body (41), got {mir_dump}");
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn transitive_manifest_enables_and_conflicts_guide_guard_solver() {
+    let ws = temp_ws("transitive_enables");
+    write_pkg(
+        &ws.join("trans_pkg"),
+        "trans_pkg",
+        r#"[features]
+a = ["b"]
+b = ["c"]
+c = []
+x = { enables = [], conflicts = ["y"] }
+y = { enables = [], conflicts = ["x"] }
+ax = ["x"]
+"#,
+        r#"
+@when(feature("c"))
+fn only_c() -> i32 { 7 }
+
+@when(feature("a"))
+fn call_c() -> i32 { only_c() }
+
+@when(feature("ax"))
+fn pick() -> i32 { 1 }
+@when(feature("y"))
+fn pick() -> i32 { 2 }
+
+pub fn main() -> i32 {
+    let v1 = when feature("a") { call_c() } else { 0 }
+    let v2 = when feature("ax") { pick() } else when feature("y") { pick() } else { 0 }
+    v1 + v2
+}
+"#,
+    );
+    let compiled = compile_for(
+        &ws.join("trans_pkg"),
+        TargetKind::Native,
+        "linux-x86_64-gnu",
+        &["a", "ax"],
+    )
+    .expect("transitive enables and transitive conflict should satisfy guard solver");
+    assert!(compiled.mir.func_by_name("call_c").is_some());
+    assert!(compiled.mir.func_by_name("pick").is_some());
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn module_inner_when_reports_real_source_span() {
+    let ws = temp_ws("mod_when_span");
+    write_pkg(
+        &ws.join("mod_span_pkg"),
+        "mod_span_pkg",
+        "[features]\nextra = []\n",
+        "\n@!when(!feature(\"ghost\"))\npub fn main() -> i32 { 0 }\n",
+    );
+    let diags = compile_for(&ws.join("mod_span_pkg"), TargetKind::Native, "linux-x86_64-gnu", &[])
+        .expect_err("expected E0218 and E0219 on @!when(!feature(\"ghost\"))");
+    let e218 = diags
+        .iter()
+        .find(|d| d.code.as_ref().map(|c| c.0) == Some("E0218"))
+        .expect("E0218 for undeclared feature");
+    let e219 = diags
+        .iter()
+        .find(|d| d.code.as_ref().map(|c| c.0) == Some("E0219"))
+        .expect("E0219 for non-additive @!when");
+    for d in [e218, e219] {
+        let span = d.labels.first().expect("primary label").span;
+        assert_ne!(span, slime_diagnostics::Span::DUMMY, "dummy span on {d:?}");
+        assert!(span.start >= 1 && span.end > span.start, "bad span {span:?} on {d:?}");
+    }
+    let _ = fs::remove_dir_all(&ws);
+}

@@ -139,7 +139,11 @@ impl GpuEntry {
         if self.compute_ns > best.1 {
             best = (CauseKind::GpuComputeBound, self.compute_ns);
         }
-        if self.texture_ns > best.1 {
+        if self.texture_ns > best.1
+            || (self.texture_ns == best.1
+                && self.texture_ns > 0
+                && best.0 == CauseKind::GpuMemoryBound)
+        {
             best = (CauseKind::GpuTextureBound, self.texture_ns);
         }
         if self.transfer_ns > best.1 {

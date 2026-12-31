@@ -580,7 +580,9 @@ fn cli_slime_dap_live_stdio_and_native_dwarf_visibility() {
         }
         let b = cmd.output().expect("slime build --debug");
         assert!(b.status.success(), "build {flag} failed: {}", String::from_utf8_lossy(&b.stderr));
-        let sidecar = if cfg!(target_os = "macos") {
+        let sidecar = if cfg!(all(target_os = "windows", target_env = "msvc")) {
+            out_dir.join("prog.pdb")
+        } else if cfg!(target_os = "macos") {
             out_dir.join("prog.dSYM")
         } else if optimized {
             out_dir.join("prog.debug")
@@ -773,7 +775,9 @@ fn round2_cli_release_dwarf_filters_runtime_and_handles_inlined_origins() {
         .output()
         .expect("build release --debug");
     assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
-    let sidecar = if cfg!(target_os = "macos") {
+    let sidecar = if cfg!(all(target_os = "windows", target_env = "msvc")) {
+        out_dir.join("nt.pdb")
+    } else if cfg!(target_os = "macos") {
         out_dir.join("nt.dSYM")
     } else {
         out_dir.join("nt.debug")
@@ -810,6 +814,167 @@ fn round2_cli_release_dwarf_filters_runtime_and_handles_inlined_origins() {
         let fn_name = field(entry, "func").as_str().unwrap_or("");
         assert!(!fn_name.starts_with("__slime_"), "runtime helper leaked into DWARF visibility: {fn_name}");
         assert!(!field(entry, "detail").as_str().unwrap_or("").contains("exprloc(0B)"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t07_package_release_debug_registers_std_sources() {
+    let dir = std::env::temp_dir().join(format!("slime_t07_pkg_std_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+    std::fs::write(
+        dir.join("slime.toml"),
+        "[package]\nname = \"t07_std_dbg\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write slime.toml");
+    std::fs::write(
+        dir.join("src/main.slime"),
+        "fn main() -> i64 {\n    let s = 42u64.to_string()\n    s.len().to_i64()\n}\n",
+    )
+    .expect("write main.slime");
+
+    let out_dir = dir.join("dist");
+    let build = Command::new(slime_bin())
+        .args([
+            "build",
+            dir.to_str().expect("utf8"),
+            "--release",
+            "--debug",
+            "--out",
+            out_dir.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("build pkg release --debug");
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(build.status.success(), "package --release --debug failed: {stderr}");
+    assert!(
+        !stderr.contains("missing debug source"),
+        "unexpected missing debug source error: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t07_native_dwarf_emits_composite_types() {
+    let dir = std::env::temp_dir().join(format!("slime_t07_comp_dw_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let file = dir.join("comp.slime");
+    std::fs::write(
+        &file,
+        "struct Point { x: i32, y: i64 }\nenum Kind { Alpha, Beta(i32) }\nfn inspect(p: Point, k: Kind, xs: [i32; 3]) -> i64 {\n    match k {\n        Kind.Alpha => p.y + p.x.to_i64() + xs[0].to_i64(),\n        Kind.Beta(v) => p.y + v.to_i64() + xs[2].to_i64(),\n    }\n}\nfn main() -> i64 {\n    let pt = Point { x: 3i32, y: 10i64 }\n    let kd = Kind.Beta(7i32)\n    let arr = [1i32, 2i32, 3i32]\n    inspect(pt, kd, arr)\n}\n",
+    )
+    .expect("write comp.slime");
+    let out_dir = dir.join("out");
+    let build = Command::new(slime_bin())
+        .args([
+            "build",
+            file.to_str().expect("utf8"),
+            "--debug",
+            "--emit-llvm",
+            "--out",
+            out_dir.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("build comp --debug");
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let ir = std::fs::read_to_string(out_dir.join("comp.ll")).expect("read comp.ll");
+    assert!(ir.contains("DW_TAG_structure_type") && ir.contains("\"Point\""), "missing Point DI struct");
+    assert!(ir.contains("DW_TAG_enumeration_type") && ir.contains("\"KindTag\""), "missing KindTag DI enum");
+    assert!(ir.contains("DW_TAG_union_type") && ir.contains("\"KindPayload\""), "missing KindPayload DI union");
+    assert!(ir.contains("DW_TAG_array_type"), "missing array DI type");
+    let obj = if cfg!(target_os = "macos") {
+        out_dir.join("comp.dSYM/Contents/Resources/DWARF/comp")
+    } else {
+        out_dir.join("comp")
+    };
+    if let Ok(dd) = Command::new("llvm-dwarfdump").arg("--debug-info").arg(&obj).output() {
+        assert!(dd.status.success(), "llvm-dwarfdump failed: {}", String::from_utf8_lossy(&dd.stderr));
+        let dump = String::from_utf8_lossy(&dd.stdout);
+        assert!(dump.contains("DW_TAG_structure_type") && dump.contains("\"Point\""), "DWARF missing Point:\n{dump}");
+        assert!(dump.contains("DW_TAG_enumeration_type") && dump.contains("\"KindTag\""), "DWARF missing KindTag");
+        assert!(dump.contains("DW_TAG_union_type") && dump.contains("\"KindPayload\""), "DWARF missing KindPayload");
+        assert!(dump.contains("DW_TAG_array_type"), "DWARF missing array type");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t07_package_release_dap_excludes_dev_tests_and_dead_std() {
+    let dir = std::env::temp_dir().join(format!("slime_t07_pkg_shake_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+    std::fs::write(
+        dir.join("slime.toml"),
+        "[package]\nname = \"t07_shake_dbg\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write slime.toml");
+    std::fs::write(
+        dir.join("src/main.slime"),
+        "fn dead_helper(unused_x: i64) -> i64 {\n    let unused_y = unused_x + 9i64\n    unused_y\n}\npub fn live_step(a: i64, b: i64) -> i64 {\n    let sum = a + b\n    sum * 2i64\n}\nfn main() -> i64 {\n    live_step(4i64, 5i64)\n}\ntest \"dev only\" {\n    let test_only_var = 99i64\n    assert(live_step(test_only_var, 1i64) == 200i64)\n}\n",
+    )
+    .expect("write main.slime");
+
+    let out_dir = dir.join("dist");
+    let build = Command::new(slime_bin())
+        .args([
+            "build",
+            dir.to_str().expect("utf8"),
+            "--release",
+            "--debug",
+            "--out",
+            out_dir.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("build pkg release --debug");
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let sidecar = if cfg!(all(target_os = "windows", target_env = "msvc")) {
+        out_dir.join("t07_shake_dbg.pdb")
+    } else if cfg!(target_os = "macos") {
+        out_dir.join("t07_shake_dbg.dSYM")
+    } else {
+        out_dir.join("t07_shake_dbg.debug")
+    };
+    let mut reqs = Vec::new();
+    for m in [
+        r#"{"seq":1,"type":"request","command":"initialize"}"#,
+        r#"{"seq":2,"type":"request","command":"slime/optVisibility"}"#,
+        r#"{"seq":3,"type":"request","command":"disconnect"}"#,
+    ] {
+        write_framed(&mut reqs, m).expect("frame");
+    }
+    let mut dc = Command::new(slime_bin())
+        .args([
+            "dap",
+            "--live",
+            dir.to_str().expect("utf8"),
+            "--dwarf",
+            sidecar.to_str().expect("utf8"),
+            "--optimized",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn dap");
+    dc.stdin.as_mut().expect("stdin").write_all(&reqs).expect("write");
+    drop(dc.stdin.take());
+    let dout = dc.wait_with_output().expect("wait");
+    assert!(dout.status.success(), "{}", String::from_utf8_lossy(&dout.stderr));
+    let mut cur = Cursor::new(dout.stdout);
+    let mut vis = None;
+    while let Some(raw) = read_framed(&mut cur).expect("frame") {
+        let j = parse_json(&raw).expect("json");
+        if j.get("command").and_then(JsonValue::as_str) == Some("slime/optVisibility") {
+            vis = Some(j);
+        }
+    }
+    let body = field(vis.as_ref().expect("vis"), "body");
+    for entry in field(body, "entries").as_array().expect("entries") {
+        let fn_name = field(entry, "func").as_str().unwrap_or("");
+        assert!(!fn_name.starts_with("__test_"), "dev test leaked into release visibility: {fn_name}");
+        assert_ne!(fn_name, "dead_helper", "tree-shaken fn leaked into release visibility");
+        assert!(!fn_name.starts_with("__slime_"), "runtime helper leaked: {fn_name}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

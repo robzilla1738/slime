@@ -48,6 +48,8 @@ pub(crate) struct RunIoConfig {
     pub replay_io: Option<PathBuf>,
     /// Route `Net` and `Tls` through the C11 OpenSSL RPC helper when a VM/JIT run uses `Tls`.
     pub use_native_net_tls: bool,
+    /// Script argv exposed through `Process.arg_count`/`Process.arg` on VM/JIT.
+    pub process_args: Option<Vec<String>>,
 }
 
 impl RunIoConfig {
@@ -401,6 +403,15 @@ impl HttpCaps {
     }
 }
 
+const DESKTOP_CLIPBOARD_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+struct HeadlessPickedFile {
+    is_save: bool,
+    committed: Vec<u8>,
+    staged: Vec<u8>,
+    save_started: bool,
+}
+
 /// Minimal deterministic virtual-screen `Desktop` state for VM & Cranelift JIT.
 #[derive(Default)]
 struct HeadlessDesktop {
@@ -408,7 +419,8 @@ struct HeadlessDesktop {
     next_win: u64,
     windows: std::collections::BTreeMap<u64, (u32, u32, String)>,
     next_file: u64,
-    files: std::collections::BTreeMap<u64, (bool, Vec<u8>)>,
+    files: std::collections::BTreeMap<u64, HeadlessPickedFile>,
+    last_saved: Vec<u8>,
     a11y_nodes: Vec<(u64, String)>,
     menu_items: Vec<(u64, String)>,
 }
@@ -416,6 +428,20 @@ struct HeadlessDesktop {
 impl HeadlessDesktop {
     fn new(allowed: bool) -> Self {
         Self { allowed, next_win: 1, next_file: 1, ..Self::default() }
+    }
+
+    fn set_clipboard(&mut self, win_id: u64, bytes: &[u8]) -> Value {
+        let Some((_, _, clip)) = self.windows.get_mut(&win_id) else {
+            return res_err(IoErrorKind::StaleHandle);
+        };
+        if bytes.len() > DESKTOP_CLIPBOARD_MAX_BYTES {
+            return res_err(IoErrorKind::LimitExceeded);
+        }
+        let Ok(txt) = std::str::from_utf8(bytes) else {
+            return res_err(IoErrorKind::InvalidInput);
+        };
+        txt.clone_into(clip);
+        res_ok(Value::Unit)
     }
 
     fn call(&mut self, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
@@ -491,14 +517,8 @@ impl HeadlessDesktop {
             }
             "desktopwindow_clipboard_set" => {
                 let id = val_to_u64(args.first())?;
-                let txt = val_to_string(args.get(1))?;
-                match self.windows.get_mut(&id) {
-                    Some((_, _, clip)) => {
-                        *clip = txt;
-                        Ok(res_ok(Value::Unit))
-                    }
-                    None => Ok(res_err(IoErrorKind::StaleHandle)),
-                }
+                let bytes = val_to_bytes(args.get(1))?;
+                Ok(self.set_clipboard(id, &bytes))
             }
             "desktopwindow_open_file_dialog" | "desktopwindow_save_file_dialog" => {
                 let id = val_to_u64(args.first())?;
@@ -508,7 +528,12 @@ impl HeadlessDesktop {
                 let fh = self.next_file;
                 self.next_file += 1;
                 let is_save = method == "desktopwindow_save_file_dialog";
-                self.files.insert(fh, (is_save, Vec::new()));
+                self.files.insert(fh, HeadlessPickedFile {
+                    is_save,
+                    committed: Vec::new(),
+                    staged: Vec::new(),
+                    save_started: false,
+                });
                 Ok(res_ok(Value::U64(fh)))
             }
             "pickedfile_read" => {
@@ -516,8 +541,9 @@ impl HeadlessDesktop {
                 let off = val_to_u64(args.get(1))? as usize;
                 let lim = val_to_u64(args.get(2))? as usize;
                 match self.files.get(&fh) {
-                    Some((true, _)) => Ok(res_err(IoErrorKind::PermissionDenied)),
-                    Some((false, buf)) => {
+                    Some(file) if file.is_save => Ok(res_err(IoErrorKind::PermissionDenied)),
+                    Some(file) => {
+                        let buf = &file.committed;
                         let slice = if off >= buf.len() {
                             &[][..]
                         } else {
@@ -533,11 +559,11 @@ impl HeadlessDesktop {
                 let fh = val_to_u64(args.first())?;
                 let data = val_to_bytes(args.get(1))?;
                 match self.files.get_mut(&fh) {
-                    Some((false, _)) => Ok(res_err(IoErrorKind::PermissionDenied)),
-                    Some((true, buf)) => {
+                    Some(file) if !file.is_save => Ok(res_err(IoErrorKind::PermissionDenied)),
+                    Some(file) => {
                         let n = data.len();
-                        buf.clear();
-                        buf.extend_from_slice(&data);
+                        file.save_started = true;
+                        file.staged.extend_from_slice(&data);
                         Ok(res_ok(Value::U64(n as u64)))
                     }
                     None => Ok(res_err(IoErrorKind::StaleHandle)),
@@ -545,7 +571,10 @@ impl HeadlessDesktop {
             }
             "pickedfile_close" => {
                 let fh = val_to_u64(args.first())?;
-                if self.files.remove(&fh).is_some() {
+                if let Some(file) = self.files.remove(&fh) {
+                    if file.is_save && file.save_started {
+                        self.last_saved = file.staged;
+                    }
                     Ok(res_ok(Value::Unit))
                 } else {
                     Ok(res_err(IoErrorKind::StaleHandle))
@@ -618,6 +647,7 @@ pub(crate) struct OsProviders {
     input: ScriptedInput,
     window: VirtualWindow,
     audio: CaptureAudio,
+    process_args: Option<Vec<String>>,
     // Keep the actual provider that refused the operation. Fs and Net share
     // an IoError code, and the return value alone cannot distinguish them.
     denied: std::collections::BTreeSet<(u32, &'static str)>,
@@ -668,6 +698,7 @@ impl HostCapabilities {
                 input: ScriptedInput::default(),
                 window: VirtualWindow::default(),
                 audio: CaptureAudio::default(),
+                process_args: None,
                 denied: Default::default(),
             }),
             trace: Vec::new(),
@@ -712,6 +743,7 @@ impl HostCapabilities {
                         input: ScriptedInput::default(),
                         window: VirtualWindow::default(),
                         audio: CaptureAudio::default(),
+                        process_args: cfg.process_args.clone(),
                         denied: Default::default(),
                     }),
                     trace: Vec::new(),
@@ -937,7 +969,7 @@ impl CapabilityProvider for HostCapabilities {
             },
             Self::Recorded(r) => match cap {
                 "Console" => call_console_mem(&mut r.console, method, args),
-                "Net" if method == "tcp_connect_host" => {
+                "Net" if method == "tcp_connect_host" || method == "tcp_connect_host_phased" => {
                     let recorded_dns = match r.entries.front() {
                         Some((rcap, rmethod, _)) if rcap == "Net" && rmethod == "dns_lookup" => {
                             r.entries.pop_front().map(|(_, _, v)| v)
@@ -945,7 +977,7 @@ impl CapabilityProvider for HostCapabilities {
                         _ => None,
                     };
                     let val = match r.entries.pop_front() {
-                        Some((rcap, rmethod, val)) if rcap == "Net" && rmethod == "tcp_connect_host" => val,
+                        Some((rcap, rmethod, val)) if rcap == "Net" && rmethod == method => val,
                         _ => return Err(TrapCode::MissingCapability),
                     };
                     if let (Some(dns_val), Value::Enum { variant: 0, .. }) = (recorded_dns, &val) {
@@ -959,7 +991,7 @@ impl CapabilityProvider for HostCapabilities {
                 },
             },
             Self::RealOs { providers, io_log, .. } => {
-                let OsProviders { fs, net, clock, rng, env, args: os_args, db, http, net_tls, desktop, input, window, audio, .. } = providers.as_mut();
+                let OsProviders { fs, net, clock, rng, env, args: os_args, db, http, net_tls, desktop, input, window, audio, process_args, .. } = providers.as_mut();
                 match cap {
                     "Fs" => call_fs_handle(fs, method, args),
                     "Desktop" => desktop.call(method, args),
@@ -968,8 +1000,12 @@ impl CapabilityProvider for HostCapabilities {
                         .as_mut()
                         .map_or(Err(TrapCode::MissingCapability), |rpc| call_tls_rpc(rpc, method, args)),
                     "Net" if net_tls.is_some() => call_net_rpc(net_tls.as_mut().expect("checked"), method, args),
-                    "Net" if method == "tcp_connect_host" => {
-                        let (res, dns_ips) = call_net_connect_host_os(net, clock, args);
+                    "Net" if method == "tcp_connect_host" || method == "tcp_connect_host_phased" => {
+                        let (res, dns_ips) = if method == "tcp_connect_host_phased" {
+                            call_net_connect_host_phased_os(net, clock, args)
+                        } else {
+                            call_net_connect_host_os(net, clock, args)
+                        };
                         if let (Some(log), Some(ips)) = (io_log.as_mut(), dns_ips) {
                             log.push(encode_dns_lookup(&ips));
                         }
@@ -983,7 +1019,7 @@ impl CapabilityProvider for HostCapabilities {
                     "Args" => call_args(os_args, method),
                     "Console" => call_console_os(method, args),
                     "Stdio" => call_stdio(method, args, true),
-                    "Process" => call_process_os(method, args),
+                    "Process" => call_process_os(method, args, process_args.as_deref()),
                     "Input" => input.call(method, args),
                     "Window" => window.call(method, args),
                     "Audio" => audio.call(method, args),
@@ -994,7 +1030,7 @@ impl CapabilityProvider for HostCapabilities {
                 "Fs" => call_fs_mem(&mut m.fs, method, args),
                 "Desktop" => m.desktop.call(method, args),
                 "Http" => m.http.call(method, args),
-                "Net" if method == "tcp_connect_host" => {
+                "Net" if method == "tcp_connect_host" || method == "tcp_connect_host_phased" => {
                     let (res, dns_ips) = call_net_connect_host_mem(&mut m.net, args);
                     if let (Some(log), Some(ips)) = (m.io_log.as_mut(), dns_ips) {
                         log.push(encode_dns_lookup(&ips));
@@ -1466,6 +1502,32 @@ fn call_net_connect_host_os(
     (Ok(val), ips)
 }
 
+fn call_net_connect_host_phased_os(
+    net: &mut OsNet,
+    clock: &mut OsClock,
+    args: &[Value],
+) -> (Result<Value, TrapCode>, Option<Vec<std::net::IpAddr>>) {
+    let (host, port_res, dns_dl) = match parse_host_port_dl(args) {
+        Ok(t) => t,
+        Err(e) => return (Err(e), None),
+    };
+    let conn_timeout_ns = match val_to_u64(args.get(3)) {
+        Ok(v) => v,
+        Err(e) => return (Err(e), None),
+    };
+    let port = match port_res {
+        Ok(p) => p,
+        Err(kind) => return (Ok(res_err(kind)), None),
+    };
+    let (res, ips) =
+        net.connect_tcp_host_phased_recorded(&host, port, Deadline::at_ns(dns_dl), conn_timeout_ns, clock);
+    let val = match res {
+        Ok(h) => res_ok(Value::U64(h.0.raw())),
+        Err(e) => res_err(e.kind),
+    };
+    (Ok(val), ips)
+}
+
 fn call_net_connect_host_mem(
     net: &mut LoopbackNet,
     args: &[Value],
@@ -1519,6 +1581,13 @@ fn call_net_handle<N: NetHandleCap, C: ClockCap>(
         "tcplistener_local_addr" => {
             let h = ListenerHandle(HandleId(val_to_u64(args.first())?));
             Ok(match net.listener_local_addr(h) {
+                Ok(a) => res_ok(pack_sockaddr_val(a)),
+                Err(e) => res_err(e.kind),
+            })
+        }
+        "tcpstream_peer_addr" => {
+            let h = StreamHandle(HandleId(val_to_u64(args.first())?));
+            Ok(match net.stream_peer_addr(h) {
                 Ok(a) => res_ok(pack_sockaddr_val(a)),
                 Err(e) => res_err(e.kind),
             })
@@ -1593,7 +1662,7 @@ fn call_net_mem<C: ClockCap>(
 ) -> Result<Value, TrapCode> {
     match method {
         "tcp_listen" | "tcp_listen_addr" | "tcp_connect" | "tcplistener_local_addr"
-        | "tcplistener_accept" | "tcplistener_close" | "tcpstream_read_into"
+        | "tcplistener_accept" | "tcplistener_close" | "tcpstream_peer_addr" | "tcpstream_read_into"
         | "tcpstream_write" | "tcpstream_poll_ready" | "tcpstream_shutdown_write"
         | "tcpstream_close" => {
             call_net_handle(net, clock, false, method, args)
@@ -1647,6 +1716,29 @@ fn call_net_rpc(rpc: &mut NetTlsRpcClient, method: &str, args: &[Value]) -> Resu
             pay.extend_from_slice(host.as_bytes());
             match rpc.call(4, &pay) {
                 Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcp_connect_host_phased" => {
+            let (host, port_res, dns_dl) = parse_host_port_dl(args)?;
+            let conn_timeout_ns = val_to_u64(args.get(3))?;
+            let port = match port_res {
+                Ok(p) => p,
+                Err(kind) => return Ok(res_err(kind)),
+            };
+            pay.extend_from_slice(&u32::from(port).to_le_bytes());
+            pay.extend_from_slice(&DbRpcClient::translate_deadline(dns_dl).to_le_bytes());
+            pay.extend_from_slice(&conn_timeout_ns.to_le_bytes());
+            pay.extend_from_slice(host.as_bytes());
+            match rpc.call(14, &pay) {
+                Ok((0, b)) => res_ok(Value::U64(rd_u64(&b, 0))),
+                Ok((rc, _)) | Err(rc) => db_res_err(rc),
+            }
+        }
+        "tcpstream_peer_addr" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            match rpc.call(13, &pay) {
+                Ok((0, b)) => res_ok(Value::Tuple(vec![Value::U32(rd_u32(&b, 0)), Value::U32(rd_u32(&b, 4))])),
                 Ok((rc, _)) | Err(rc) => db_res_err(rc),
             }
         }
@@ -1841,6 +1933,16 @@ fn call_tls_rpc(rpc: &mut NetTlsRpcClient, method: &str, args: &[Value]) -> Resu
             pay.extend_from_slice(&(val_to_u64(args.get(2))? as u32).to_le_bytes());
             match rpc.call(30, &pay) {
                 Ok((0, _)) => res_ok(Value::Unit),
+                Ok((rc, _)) => i32_res_err(rc as i32),
+                Err(_) => i32_res_err(-4),
+            }
+        }
+        "tlsstream_poll_ready" => {
+            pay.extend_from_slice(&val_to_u64(args.first())?.to_le_bytes());
+            pay.extend_from_slice(&(val_to_u64(args.get(1))? as u32).to_le_bytes());
+            pay.extend_from_slice(&DbRpcClient::translate_deadline(val_to_u64(args.get(2))?).to_le_bytes());
+            match rpc.call(35, &pay) {
+                Ok((0, b)) => res_ok(Value::U32(rd_u32(&b, 0))),
                 Ok((rc, _)) => i32_res_err(rc as i32),
                 Err(_) => i32_res_err(-4),
             }
@@ -2232,14 +2334,77 @@ fn call_stdio(method: &str, args: &[Value], os: bool) -> Result<Value, TrapCode>
     })
 }
 
-fn call_process_os(method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+fn call_process_os(method: &str, args: &[Value], argv_override: Option<&[String]>) -> Result<Value, TrapCode> {
     match method {
-        "arg_count" => Ok(Value::U32(std::env::args().count() as u32)),
+        "arg_count" => Ok(Value::U32(
+            argv_override.map_or_else(|| std::env::args().count(), <[String]>::len) as u32,
+        )),
         "arg" => {
             let idx = val_to_u64(args.first())? as usize;
-            let s = std::env::args().nth(idx).unwrap_or_default();
+            let s = match argv_override {
+                Some(list) => list.get(idx).cloned().unwrap_or_default(),
+                None => std::env::args().nth(idx).unwrap_or_default(),
+            };
             Ok(bytes_to_val(s.as_bytes()))
         }
+        "child_scope_open" => Ok(match crate::child_scope::scope_open() {
+            Ok(h) => res_ok(Value::U64(h)),
+            Err(e) => res_err(e),
+        }),
+        "child_spawn" => {
+            let sc = val_to_u64(args.first())?;
+            let cmd = val_to_string(args.get(1))?;
+            let raw_args = val_to_bytes(args.get(2))?;
+            Ok(match crate::child_scope::child_spawn(sc, &cmd, &raw_args) {
+                Ok(h) => res_ok(Value::U64(h)),
+                Err(e) => res_err(e),
+            })
+        }
+        "child_wait" => {
+            let sc = val_to_u64(args.first())?;
+            let ch = val_to_u64(args.get(1))?;
+            let ms = val_to_u64(args.get(2))?;
+            Ok(match crate::child_scope::child_wait(sc, ch, ms) {
+                Ok(code) => res_ok(Value::I32(code)),
+                Err(e) => res_err(e),
+            })
+        }
+        "child_kill" => {
+            let sc = val_to_u64(args.first())?;
+            let ch = val_to_u64(args.get(1))?;
+            let ms = val_to_u64(args.get(2))?;
+            Ok(match crate::child_scope::child_kill(sc, ch, ms) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e),
+            })
+        }
+        "child_scope_close" => {
+            let sc = val_to_u64(args.first())?;
+            let ms = val_to_u64(args.get(1))?;
+            Ok(match crate::child_scope::scope_close(sc, ms) {
+                Ok(()) => res_ok(Value::Unit),
+                Err(e) => res_err(e),
+            })
+        }
+        "child_run_piped" => {
+            let sc = val_to_u64(args.first())?;
+            let cmd = val_to_string(args.get(1))?;
+            let raw_args = val_to_bytes(args.get(2))?;
+            let stdin_data = val_to_bytes(args.get(3))?;
+            let ms = val_to_u64(args.get(4))?;
+            let max_b = val_to_u64(args.get(5))?;
+            Ok(match crate::child_scope::child_run_piped(sc, &cmd, &raw_args, &stdin_data, ms, max_b) {
+                Ok(h) => res_ok(Value::U64(h)),
+                Err(e) => res_err(e),
+            })
+        }
+        "child_pipe_exit_code" => Ok(Value::I32(crate::child_scope::pipe_exit_code(val_to_u64(args.first())?))),
+        "child_pipe_stdout" => Ok(bytes_to_val(&crate::child_scope::pipe_stdout(val_to_u64(args.first())?))),
+        "child_pipe_stderr" => Ok(bytes_to_val(&crate::child_scope::pipe_stderr(val_to_u64(args.first())?))),
+        "child_pipe_free" => Ok(match crate::child_scope::pipe_free(val_to_u64(args.first())?) {
+            Ok(()) => res_ok(Value::Unit),
+            Err(e) => res_err(e),
+        }),
         "env" => {
             let name = val_to_string(args.first())?;
             Ok(match std::env::var(&name) {
@@ -2311,6 +2476,10 @@ fn call_process_mem(args_cap: &MemArgs, env_cap: &MemEnv, method: &str, args: &[
         "poll_signal" | "wait_signal" | "signal_count" | "shutdown_count" | "shutdown_reason"
         | "shutdown_phase" => Ok(Value::U32(0)),
         "stdin_readline" => Ok(opt_none()),
+        "child_scope_open" | "child_spawn" | "child_wait" | "child_kill" | "child_scope_close"
+        | "child_run_piped" | "child_pipe_free" => Ok(res_err(IoErrorKind::PermissionDenied)),
+        "child_pipe_exit_code" => Ok(Value::I32(-1)),
+        "child_pipe_stdout" | "child_pipe_stderr" => Ok(bytes_to_val(&[])),
         "exit" => Err(TrapCode::Panic),
         _ => Err(TrapCode::MissingCapability),
     }
@@ -2977,6 +3146,75 @@ mod tests {
         assert!(matches!(d.call("pickedfile_write", &[save_fh.clone(), bytes_to_val(b"ok")]).expect("pickedfile_write host call"), Value::Enum { variant: 0, .. }));
         assert!(matches!(d.call("pickedfile_close", &[open_fh]).expect("pickedfile_close host call"), Value::Enum { variant: 0, .. }));
         assert!(matches!(d.call("pickedfile_close", &[save_fh]).expect("pickedfile_close host call"), Value::Enum { variant: 0, .. }));
+        assert_eq!(d.last_saved, b"ok");
         assert!(matches!(d.call("desktopwindow_close", &[win]).expect("desktopwindow_close host call"), Value::Enum { variant: 0, .. }));
+    }
+
+    #[test]
+    fn headless_desktop_clipboard_and_atomic_save_match_r12_semantics() {
+        let mut d = HeadlessDesktop::new(true);
+        let win = match d.call("open", &[bytes_to_val(b"T"), Value::U32(320), Value::U32(200)]).expect("open") {
+            Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
+            other => panic!("expected Ok(win), got {other:?}"),
+        };
+        let Value::U64(win_id) = win else { panic!("expected u64 win") };
+
+        // Exact UTF-8 boundary round-trips across 4095/4096/4097 bytes ending in multibyte chars.
+        for (size, suffix) in [(4095, "é"), (4096, "東"), (4097, "🚀")] {
+            let mut text = "a".repeat(size - suffix.len());
+            text.push_str(suffix);
+            assert_eq!(text.len(), size);
+            let set = d.call("desktopwindow_clipboard_set", &[win.clone(), bytes_to_val(text.as_bytes())]).expect("clip set");
+            assert_eq!(set, res_ok(Value::Unit));
+            let got = d.call("desktopwindow_clipboard_get", std::slice::from_ref(&win)).expect("clip get");
+            assert_eq!(got, res_ok(bytes_to_val(text.as_bytes())));
+        }
+
+        // Invalid UTF-8 sequences and max+1 reject cleanly without replacing prior clipboard.
+        let keep = b"keep-me";
+        assert_eq!(d.call("desktopwindow_clipboard_set", &[win.clone(), bytes_to_val(keep)]).expect("keep"), res_ok(Value::Unit));
+        for bad in [
+            &[0xC0u8, 0xAF][..],
+            &[0xED, 0xA0, 0x80],
+            &[0xF4, 0x90, 0x80, 0x80],
+            &[0xE2, 0x82],
+            &[0x80],
+            &[0xFF],
+        ] {
+            assert_eq!(
+                d.call("desktopwindow_clipboard_set", &[win.clone(), bytes_to_val(bad)]).expect("bad utf8"),
+                res_err(IoErrorKind::InvalidInput)
+            );
+            assert_eq!(d.call("desktopwindow_clipboard_get", std::slice::from_ref(&win)).expect("get"), res_ok(bytes_to_val(keep)));
+        }
+        let max_buf = vec![b'x'; DESKTOP_CLIPBOARD_MAX_BYTES];
+        assert_eq!(d.set_clipboard(win_id, &max_buf), res_ok(Value::Unit));
+        let over_buf = vec![b'y'; DESKTOP_CLIPBOARD_MAX_BYTES + 1];
+        assert_eq!(d.set_clipboard(win_id, &over_buf), res_err(IoErrorKind::LimitExceeded));
+        assert_eq!(d.windows.get(&win_id).expect("win").2.len(), DESKTOP_CLIPBOARD_MAX_BYTES);
+
+        // Multi-chunk save stages and commits atomically on close; closing without write leaves prior save intact.
+        let open_save = |desk: &mut HeadlessDesktop| match desk.call("desktopwindow_save_file_dialog", std::slice::from_ref(&win)).expect("save dialog") {
+            Value::Enum { variant: 0, payload, .. } => payload[0].clone(),
+            other => panic!("expected Ok(fh), got {other:?}"),
+        };
+        let fh1 = open_save(&mut d);
+        assert_eq!(d.call("pickedfile_write", &[fh1.clone(), bytes_to_val(b"part-")]).expect("w1"), res_ok(Value::U64(5)));
+        assert!(d.last_saved.is_empty(), "must not commit before close");
+        assert_eq!(d.call("pickedfile_write", &[fh1.clone(), bytes_to_val("東🚀".as_bytes())]).expect("w2"), res_ok(Value::U64(7)));
+        assert!(d.last_saved.is_empty(), "must not commit before close");
+        assert_eq!(d.call("pickedfile_close", &[fh1]).expect("c1"), res_ok(Value::Unit));
+        assert_eq!(d.last_saved, "part-東🚀".as_bytes());
+
+        // Closing a new save handle without writing preserves the previous committed save.
+        let fh2 = open_save(&mut d);
+        assert_eq!(d.call("pickedfile_close", &[fh2]).expect("c2"), res_ok(Value::Unit));
+        assert_eq!(d.last_saved, "part-東🚀".as_bytes());
+
+        // Abandoning a written save handle (closing window without closing handle) preserves the previous committed save.
+        let _fh3 = open_save(&mut d);
+        assert_eq!(d.call("pickedfile_write", &[_fh3, bytes_to_val(b"uncommitted")]).expect("w3"), res_ok(Value::U64(11)));
+        assert_eq!(d.call("desktopwindow_close", &[win]).expect("close"), res_ok(Value::Unit));
+        assert_eq!(d.last_saved, "part-東🚀".as_bytes());
     }
 }

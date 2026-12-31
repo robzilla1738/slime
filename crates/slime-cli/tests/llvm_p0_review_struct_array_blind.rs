@@ -1301,38 +1301,34 @@ const bytes = fs.readFileSync({path:?});
 fn run_asan_ubsan(dir: &Path, tag: &str, ir: &str, harness: &str, expected: &str) {
     let ll = dir.join(format!("{tag}_asan.ll"));
     let c = dir.join(format!("{tag}_asan.c"));
-    let exe = dir.join(format!("{tag}_asan"));
+    let exe = dir.join(format!("{tag}_asan{}", if cfg!(windows) { ".exe" } else { "" }));
     fs::write(&ll, ir).expect("write ir");
     let shim = format!(
         "#include <stdlib.h>\n#include <stdint.h>\nvoid __slime_trap(int32_t code) {{ _Exit(100 + code); }}\n{harness}"
     );
     fs::write(&c, shim).expect("write shim");
-    let status = Command::new("clang")
-        .args([
-            "-O3",
-            "-g",
-            "-fno-omit-frame-pointer",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=all",
-            "-Wno-override-module",
-        ])
-        .arg(&ll)
-        .arg(&c)
-        .arg("-lm")
-        .arg("-o")
-        .arg(&exe)
-        .output()
-        .expect("clang asan");
+    let mut cc = Command::new("clang");
+    cc.args(["-O3", "-g", "-fno-omit-frame-pointer", "-Wno-override-module"]);
+    if !cfg!(windows) {
+        cc.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]);
+    }
+    cc.arg(&ll).arg(&c);
+    if !cfg!(windows) {
+        cc.arg("-lm");
+    }
+    let status = cc.arg("-o").arg(&exe).output().expect("clang asan");
     assert!(
         status.status.success(),
         "clang ASan+UBSan build failed for {tag}:\n{}",
         String::from_utf8_lossy(&status.stderr)
     );
-    let out = Command::new(&exe)
-        .env("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1:detect_leaks=1")
-        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
-        .output()
-        .expect("run asan");
+    let mut run_cmd = Command::new(&exe);
+    if !cfg!(windows) {
+        run_cmd
+            .env("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1:detect_leaks=1")
+            .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
+    }
+    let out = run_cmd.output().expect("run asan");
     assert!(
         out.status.success(),
         "ASan+UBSan run failed for {tag}:\nstdout={}\nstderr={}",

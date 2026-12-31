@@ -139,7 +139,7 @@ path = "src/main.slime"
     );
     let span = diags[0].primary_span().expect("primary span");
     let (file, _, _) = sources.locate(span).expect("span resolves in original SourceMap");
-    assert!(file.name().ends_with("src/main.slime"), "got {}", file.name());
+    assert!(file.name().replace('\\', "/").ends_with("src/main.slime"), "got {}", file.name());
 }
 
 #[test]
@@ -191,7 +191,7 @@ pub fn main() -> i64 {
         .unwrap_or_else(|| panic!("expected remapped derive origin note, got: {diags:#?}"));
     let primary = hit.primary_span().expect("primary span");
     let (file, pos, _) = sources.locate(primary).expect("primary resolves in original SourceMap");
-    assert!(file.name().ends_with("src/main.slime"), "got {}", file.name());
+    assert!(file.name().replace('\\', "/").ends_with("src/main.slime"), "got {}", file.name());
     let expected_line = src.lines().position(|l| l.contains("@derive(BadSum)")).expect("attr line") + 1;
     let field_line = src.lines().position(|l| l.contains("bad_text: String")).expect("field line") + 1;
     assert!(

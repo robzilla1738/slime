@@ -192,8 +192,10 @@ static bool test_t1_lost_timer_wakeup(void) {
         atomic_store_explicit(&ctx.stop, 1, memory_order_release);
         pthread_join(th, NULL);
 
-        /* Now wait until late_dl + 250ms; worker 0 MUST wake wb. */
-        uint64_t check_dl = late_dl + 250000000ULL;
+        /* Now wait until max(now, late_dl) + 250ms; worker 0 MUST wake wb. */
+        uint64_t check_base = slime_monotonic_now_ns();
+        if (check_base < late_dl) check_base = late_dl;
+        uint64_t check_dl = check_base + 250000000ULL;
         while (!atomic_load_explicit(&wb.done, memory_order_acquire)
                && slime_monotonic_now_ns() < check_dl) {
             usleep(2000);
@@ -609,6 +611,16 @@ static bool test_t6_chan_map_and_heap_torture(void) {
 /* ---------------------------------------------------------------------------
  * T7: Guard page source trace (child process) + discard-vs-step ownership.
  * --------------------------------------------------------------------------- */
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#define S04_T7_GUARD_STACKS 1
+#endif
+#else
+#define S04_T7_GUARD_STACKS 1
+#endif
+#endif
+#if defined(S04_T7_GUARD_STACKS)
 static _Atomic int g_t7_sink;
 static void __attribute__((noinline)) t7_touch(volatile uint8_t *p, size_t n) {
     for (size_t i = 0; i < n; i += 256) p[i] = (uint8_t)i;
@@ -627,6 +639,7 @@ static slime_task_poll_t t7_overflow_step(slime_task_frame_t *frame, void *ctx) 
     t7_recurse(1);
     return SLIME_POLL_COMPLETED;
 }
+#endif
 
 typedef struct {
     _Atomic int ran_step;

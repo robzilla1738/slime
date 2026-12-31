@@ -12,7 +12,7 @@ use cranelift_codegen::ir::{
 use slime_mir::MirIntrinsic;
 
 use crate::layout::{
-    is_direct_arg_type, type_size_abi,
+    is_direct_arg_type, type_contains_table, type_size_abi,
 };
 
 
@@ -122,7 +122,9 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
                 self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 8)
             };
             let sz_v = self.fb.ins().iconst(types::I32, i64::from(sz));
-            let st = self.call_helper(Helper::ChanSend, &[self.ctx_ptr, h, src_ptr, sz_v, self.ret_ptr])?;
+            let fid = if type_contains_table(self.mir_module, elem_ty) { self.mir_func.id.0 } else { u32::MAX };
+            let fid_v = self.fb.ins().iconst(types::I32, i64::from(fid));
+            let st = self.call_helper(Helper::ChanSend, &[self.ctx_ptr, h, src_ptr, sz_v, fid_v, self.ret_ptr])?;
             emit_stub_check_status(self.fb, st);
         }
 
@@ -140,7 +142,9 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             };
             let rej_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 16);
             let sz_v = self.fb.ins().iconst(types::I32, i64::from(sz));
-            let st = self.call_helper(Helper::ChanTrySendOwned, &[self.ctx_ptr, h, src_ptr, sz_v, rej_ptr, self.ret_ptr])?;
+            let fid = if type_contains_table(self.mir_module, elem_ty) { self.mir_func.id.0 } else { u32::MAX };
+            let fid_v = self.fb.ins().iconst(types::I32, i64::from(fid));
+            let st = self.call_helper(Helper::ChanTrySendOwned, &[self.ctx_ptr, h, src_ptr, sz_v, fid_v, rej_ptr, self.ret_ptr])?;
             emit_stub_check_status(self.fb, st);
         }
 
@@ -177,6 +181,14 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, st);
         }
 
+        MirIntrinsic::ChanSelectWait => {
+            let chans_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+            let count = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 8);
+            let dl = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 16);
+            let st = self.call_helper(Helper::ChanSelectWait, &[self.ctx_ptr, chans_ptr, count, dl, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
         MirIntrinsic::NetWait { elem_ty } => {
             let sz = type_size_abi(self.mir_module, elem_ty)?;
             let listener = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
@@ -208,13 +220,22 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             let dl = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 16);
             let rej_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 24);
             let sz_v = self.fb.ins().iconst(types::I32, i64::from(sz));
-            let st = self.call_helper(Helper::ChanSendWait, &[self.ctx_ptr, h, src_ptr, sz_v, dl, rej_ptr, self.ret_ptr])?;
+            let fid = if type_contains_table(self.mir_module, elem_ty) { self.mir_func.id.0 } else { u32::MAX };
+            let fid_v = self.fb.ins().iconst(types::I32, i64::from(fid));
+            let st = self.call_helper(Helper::ChanSendWait, &[self.ctx_ptr, h, src_ptr, sz_v, fid_v, dl, rej_ptr, self.ret_ptr])?;
             emit_stub_check_status(self.fb, st);
         }
 
         MirIntrinsic::ChanClose => {
             let h = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
             let st = self.call_helper(Helper::ChanClose, &[self.ctx_ptr, h])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
+        MirIntrinsic::ChanStat => {
+            let h = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
+            let field = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 8);
+            let st = self.call_helper(Helper::ChanStat, &[self.ctx_ptr, h, field, self.ret_ptr])?;
             emit_stub_check_status(self.fb, st);
         }
 
@@ -282,6 +303,19 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, st);
         }
 
+        MirIntrinsic::TaskScopeSetDeadline => {
+            let sid = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
+            let dl = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 8);
+            let st = self.call_helper(Helper::TaskScopeSetDeadline, &[self.ctx_ptr, sid, dl])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
+        MirIntrinsic::TaskScopeCancel => {
+            let sid = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
+            let st = self.call_helper(Helper::TaskScopeCancel, &[self.ctx_ptr, sid])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
         MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
             let sid = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
             let c_arg = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 8);
@@ -320,7 +354,7 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, jst);
         }
 
-        MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge } => {
+        MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge, .. } => {
             let sz = type_size_abi(self.mir_module, elem_ty)?;
             let threads = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
             let len = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 8);

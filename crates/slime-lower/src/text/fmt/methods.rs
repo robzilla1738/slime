@@ -346,6 +346,7 @@ impl MirLowerCtx<'_> {
             inclusive: false,
             mutable: false,
             is_utf8: false,
+            check_range: true,
             span,
         }
         .emit(bc, buf);

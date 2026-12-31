@@ -172,7 +172,7 @@ All findings from `@y01-reviewer`'s Round 1 blind review (`#342`) were fixed wit
    - Added `resolveExecutablePath` + `realpathSync` fallback to `<sdk>/share/slime/onboarding/catalog.json` when the extension is installed outside the repo in an empty workspace. Verified standalone copy with mock `<sdk>/bin/slime` + `<sdk>/share/slime/onboarding`.
 5. **Polish & shared topics:**
    - `tools/build_book.mjs`: added `<ol><li>` ordered-list rendering (verified in `01-first-project.html`).
-   - `docs/book/reference.md`: updated error catalog wording to `149 cataloged` (`14 additional compiler error codes are tracked separately as uncataloged`) and listed all 31 `std/*.slime` modules (verified against `std/` in `y01_onboarding.rs`).
+   - `docs/book/reference.md`: updated error catalog wording to `149 cataloged` (`14 additional compiler error codes are tracked separately as uncataloged`) and listed all 31 `std/*.slime` modules (then; updated to `56` `std/*.slime` modules and `253` cataloged codes in Round 3 below).
    - Moved `TopicEntry`, `TOPICS`, `find_topic_explanation`, `render_topic_explanation_json`, and `render_explain_list_json` into `crates/slime-diagnostics/src/explain.rs` and wired both `slime-cli` and `slime-wasm` (`engine.explain("ownership")` returns `kind: "topic"`).
    - Removed trailing whitespace in this README (`git diff --check 27485e45` clean).
 
@@ -204,6 +204,13 @@ git diff --check 27485e45
 - `node_smoke.mjs`: **PASS**; headless Chrome `verify_site.mjs`: **PASS** (`0` console/page/HTTP errors)
 - Real WASM `explain("ownership")` -> `kind: "topic"`; real WASM `exportProject` (`trait_cap`, `unused_helper`) -> `slime check --locked --offline` **0 errors**
 - `validate_editor.mjs`: **PASS**; `check_docs_codeblocks.sh`: **92/92**; `swarm.py verify`: **clean**; `git diff --check 27485e45`: **clean**
+
+## Round 3 Closure (`dcf92ece` Follow-Up)
+
+- **Shared example source sync:** Added zero-dependency `tools/sync_onboarding_examples.mjs` (`--check` / `--write`) to keep `site/examples.mjs` `source` fields single-sourced from `onboarding/examples/*.slime` and verify metadata parity (`label`, `entry`, `default_tab`, `summary`, ordering) against `onboarding/catalog.json`. Wired `--check` into `tools/build_playground.sh` and `crates/slime-cli/tests/y01_onboarding.rs`.
+- **Error catalog (`L12` PR #202):** `eab1a63e` / `bb1f116c` closed the previously uncataloged codes in `crates/slime-diagnostics/src/explain.rs` (`149 + 14 -> 253` cataloged codes). Updated `docs/book/reference.md` to reflect `253` cataloged codes and all `56` `std/*.slime` modules (fixing `y01_onboarding::beginner_book_rust_blood_guides_and_reference_are_checked_in_ci`, which failed on `std.ordered_map`).
+- **`guide` CLI golden:** Refreshed `crates/slime-cli/tests/golden/commands/guide/json.txt` to match the live `slime guide --list --json` output after `L12` updated section 9 to `56 Embedded Modules`.
+- **External item still open:** The `>= 20` first-time developers user study (`user-study-protocol.md`) remains genuinely external and open.
 
 ## Open External Check (Human-Only Requirement)
 

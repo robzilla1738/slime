@@ -25,7 +25,7 @@ pub(crate) use slime_interop::size_report::{
     format_ledger_json_with_checks, format_size_diff_json_with_checks, format_size_json_with_checks,
     format_size_table_with_checks,
 };
-pub(crate) use slime_llvm::driver::{compile_native_with_units, NativeUnits};
+pub(crate) use slime_llvm::driver::NativeUnits;
 pub(crate) use slime_llvm::{CodegenOptions, OptLevel, Target};
 pub(crate) use slime_lower::{
     compile_source_with_edition, compile_to_mir_for_target_with_edition, BuildProfile,
@@ -67,6 +67,7 @@ pub struct BuildRequest<'a> {
     pub codegen_units: Option<usize>,
     pub target_cpu: slime_llvm::TargetCpu,
     pub target_triple: Option<&'a str>,
+    pub link_mode: Option<slime_llvm::LinkMode>,
     pub features: &'a [String],
     pub simd128: Option<bool>,
     pub host_allocator: bool,

@@ -109,6 +109,14 @@ impl Checker<'_> {
                 Some(Ty::Float(FloatTy::F32))
             }
             BuiltinSym::Some => {
+                if args.len() != 1 {
+                    self.diagnostics.push(
+                        Diagnostic::error("Some expects 1 argument")
+                            .with_code("E0309")
+                            .with_primary(span, "incorrect argument count"),
+                    );
+                    return Some(Ty::Error);
+                }
                 let inner_exp = expected.and_then(|e| match self.tctx.resolve(e) {
                     Ty::Option(t) => Some(*t),
                     _ => None,
@@ -131,6 +139,14 @@ impl Checker<'_> {
                 Some(Ty::Option(Box::new(inner)))
             }
             BuiltinSym::Ok => {
+                if args.len() != 1 {
+                    self.diagnostics.push(
+                        Diagnostic::error("Ok expects 1 argument")
+                            .with_code("E0309")
+                            .with_primary(span, "incorrect argument count"),
+                    );
+                    return Some(Ty::Error);
+                }
                 let ok_exp = expected.and_then(|e| match self.tctx.resolve(e) {
                     Ty::Result(t, _) => Some(*t),
                     _ => None,
@@ -159,6 +175,14 @@ impl Checker<'_> {
                 Some(Ty::Result(Box::new(ok), Box::new(err)))
             }
             BuiltinSym::Err => {
+                if args.len() != 1 {
+                    self.diagnostics.push(
+                        Diagnostic::error("Err expects 1 argument")
+                            .with_code("E0309")
+                            .with_primary(span, "incorrect argument count"),
+                    );
+                    return Some(Ty::Error);
+                }
                 let err_exp = expected.and_then(|e| match self.tctx.resolve(e) {
                     Ty::Result(_, er) => Some(*er),
                     _ => None,
@@ -312,6 +336,14 @@ impl Checker<'_> {
                 Some(vec3)
             }
             BuiltinSym::FnSimulate => {
+                if args.len() < 2 {
+                    self.diagnostics.push(
+                        Diagnostic::error("simulate expects (init, tape, ...)")
+                            .with_code("E0309")
+                            .with_primary(span, "expected at least 2 arguments"),
+                    );
+                    return Some(Ty::Error);
+                }
                 let w_ty = args
                     .first()
                     .map(|a| self.check_expr(&a.value, None))

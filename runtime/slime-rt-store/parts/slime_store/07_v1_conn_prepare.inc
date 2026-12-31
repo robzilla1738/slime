@@ -6,15 +6,14 @@
 static int exec_pragma_checked(v1_conn_t *conn, const char *sql) {
     char *errmsg = NULL;
     int rc = sqlite3_exec(conn->raw, sql, NULL, NULL, &errmsg);
+    int mapped = SLIME_DB_OK;
     if (rc != SQLITE_OK) {
-        int mapped = map_sqlite_err(sqlite3_extended_errcode(conn->raw), conn->op_hit_deadline,
-                                    atomic_load(&conn->cancelled));
-        set_conn_err(conn, mapped, sqlite3_extended_errcode(conn->raw), errmsg ? errmsg : sqlite3_errmsg(conn->raw));
-        if (errmsg) sqlite3_free(errmsg);
-        return mapped;
+        int ext = sqlite3_extended_errcode(conn->raw);
+        mapped = map_sqlite_err(ext, conn->op_hit_deadline, atomic_load(&conn->cancelled));
+        (void)set_conn_err(conn, mapped, ext, errmsg ? errmsg : sqlite3_errmsg(conn->raw));
     }
-    if (errmsg) sqlite3_free(errmsg);
-    return SLIME_DB_OK;
+    sqlite3_free(errmsg);
+    return mapped;
 }
 
 static int verify_journal_mode(v1_conn_t *conn) {
@@ -32,8 +31,7 @@ static int verify_journal_mode(v1_conn_t *conn) {
     int frc = sqlite3_finalize(s);
     if (frc != SQLITE_OK) return record_sqlite_err(conn, frc);
     if (!ok) {
-        set_conn_err(conn, SLIME_DB_ERR_IO, SQLITE_IOERR, "failed to enable WAL journal mode");
-        return SLIME_DB_ERR_IO;
+        return set_conn_err(conn, SLIME_DB_ERR_IO, SQLITE_IOERR, "failed to enable WAL journal mode");
     }
     return SLIME_DB_OK;
 }
@@ -556,9 +554,8 @@ int slime_store_v1_prepare(slime_store_handle_t conn_h, const char *sql, slime_s
 #endif
     if (prc != SQLITE_OK) { rc = record_sqlite_err(conn, prc); goto fail; }
     if (!stmt->raw || !sql_tail_is_empty(tail)) {
-        set_conn_err(conn, SLIME_DB_ERR_INVALID_SQL, SQLITE_ERROR,
-                     !stmt->raw ? "empty SQL statement" : "multiple SQL statements not allowed in prepare");
-        rc = SLIME_DB_ERR_INVALID_SQL;
+        rc = set_conn_err(conn, SLIME_DB_ERR_INVALID_SQL, SQLITE_ERROR,
+                          !stmt->raw ? "empty SQL statement" : "multiple SQL statements not allowed in prepare");
         goto fail;
     }
     rc = handle_alloc(HK_STMT, stmt, &stmt->self_h);

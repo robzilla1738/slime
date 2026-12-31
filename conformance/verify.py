@@ -896,6 +896,29 @@ def validate(check_docs: bool = True) -> list[str]:
                 src = sources[path] if path in sources else path.read_text()
                 for issue in source_issues(row, src, facts.get(src)):
                     errors.append(f"{rid} [{program}]: {issue}")
+    # Validate non-Slime (C-header / CLI / Rust-API / runtime-backend) spec evidence.
+    seen_ev_rules: set[str] = set()
+    valid_ev_kinds = {"c_header", "cli", "rust_api", "runtime_backend"}
+    for ev in table.get("spec_evidence", []):
+        rule = ev.get("rule", "")
+        if rule not in rules:
+            errors.append(f"spec_evidence: unknown spec rule {rule!r}")
+        if rule in seen_ev_rules:
+            errors.append(f"spec_evidence: duplicate rule {rule!r}")
+        seen_ev_rules.add(rule)
+        if ev.get("kind") not in valid_ev_kinds:
+            errors.append(f"spec_evidence {rule}: kind must be one of {sorted(valid_ev_kinds)}")
+        if not isinstance(ev.get("reason"), str) or not ev["reason"].strip():
+            errors.append(f"spec_evidence {rule}: missing reason")
+        paths = ev.get("evidence", [])
+        if not paths or not isinstance(paths, list):
+            errors.append(f"spec_evidence {rule}: evidence must be a non-empty list of repo paths")
+        else:
+            for p in paths:
+                if not isinstance(p, str) or Path(p).is_absolute() or ".." in Path(p).parts or not (ROOT / p).is_file():
+                    errors.append(f"spec_evidence {rule}: missing or invalid evidence path {p!r}")
+        if rule in rules:
+            covered.add(rule)
     missing_rules = sorted(set(rules) - covered)
     if missing_rules:
         errors.append(
@@ -1028,22 +1051,26 @@ def render_spec_docs(table: dict, rules: dict[str, str]) -> str:
     by_rule: dict[str, list[str]] = {rule: [] for rule in rules}
     for row in table.get("rows", []):
         for spec in row.get("spec", []):
-            by_rule.setdefault(spec, []).append(row["id"])
+            by_rule.setdefault(spec, []).append(f"`{row['id']}`")
+    for ev in table.get("spec_evidence", []):
+        ev_paths = ", ".join(f"`{p}`" for p in ev.get("evidence", []))
+        note = f"non-Slime ({ev.get('kind', '')}): {ev_paths} — {ev.get('reason', '')}"
+        by_rule.setdefault(ev["rule"], []).append(note)
     out = [
         "# Spec rule coverage",
         "",
         "Generated from `conformance/table.toml` and `docs/spec/*.md` by",
         "`conformance/verify.py --write-docs`. Every spec rule must link to at",
-        "least one conformance row.",
+        "least one conformance row or strictly validated non-Slime evidence entry.",
         "",
-        "| Rule | Title | Rows |",
+        "| Rule | Title | Rows / Evidence |",
         "| --- | --- | --- |",
     ]
     for rule, title in sorted(rules.items()):
         rows = by_rule.get(rule, [])
         out.append(
             f"| `{rule}` | {title.replace('|', '\\|')} | "
-            + (", ".join(f"`{r}`" for r in rows) if rows else "**MISSING**")
+            + (", ".join(rows) if rows else "**MISSING**")
             + " |"
         )
     out.append("")
@@ -1185,6 +1212,15 @@ def write_table(table: dict) -> None:
             lines.append(f"program = {toml_str(cell['program'])}")
             lines.append(f"status = {toml_str(cell['status'])}")
         lines.append("")
+    if table.get("spec_evidence"):
+        lines.append("# Non-Slime spec rules (C headers, CLI tools, Rust APIs, runtime backends).")
+        for ev in table["spec_evidence"]:
+            lines.append("[[spec_evidence]]")
+            lines.append(f"rule = {toml_str(ev['rule'])}")
+            lines.append(f"kind = {toml_str(ev['kind'])}")
+            lines.append("evidence = [" + ", ".join(toml_str(p) for p in ev["evidence"]) + "]")
+            lines.append(f"reason = {toml_str(ev['reason'])}")
+            lines.append("")
     if table.get("gaps"):
         lines.append("# Cells where check passes but build or execution fails, with an owner.")
         for gap in table["gaps"]:

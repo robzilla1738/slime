@@ -22,6 +22,11 @@ use crate::sync::{
 static NEXT_SELECT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static NEXT_SELECT_START: AtomicUsize = AtomicUsize::new(0);
 
+/// Allocate a process-unique waiter token for [`Chan::attach_select_waiter`].
+pub fn next_select_token() -> u64 {
+    NEXT_SELECT_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Typed result slot returned by [`spawn_result`] for a task confined to a [`TaskScope`].
 pub struct ScopedHandle<T> {
     id: TaskId,
@@ -298,13 +303,70 @@ pub enum SelectOutcome<T> {
     Cancelled,
 }
 
+/// Cancellation token that wakes untimed parked [`select_recv_cancellable`] and
+/// [`SelectSet::wait_cancellable`] waiters immediately without polling.
+#[derive(Default)]
+pub struct SelectCancelToken {
+    cancelled: AtomicBool,
+    waiters: Mutex<Vec<(u64, Arc<SelectNotify>)>>,
+}
+
+impl SelectCancelToken {
+    /// Create an uncancelled token.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// True once [`Self::cancel`] has been called.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Mark cancelled and immediately wake all attached `select` waiters.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let waiters: Vec<Arc<SelectNotify>> = {
+            let mut g = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            g.drain(..).map(|(_, n)| n).collect()
+        };
+        for n in waiters {
+            n.notify();
+        }
+    }
+
+    fn attach(&self, token: u64, notify: Arc<SelectNotify>) {
+        // Hold `waiters` while checking `cancelled` so a concurrent `cancel()` either
+        // drains and notifies this waiter, or has already set `cancelled` before return.
+        let mut g = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::Acquire) {
+            drop(g);
+            notify.notify();
+            return;
+        }
+        if let Some(entry) = g.iter_mut().find(|(t, _)| *t == token) {
+            entry.1 = notify;
+        } else {
+            g.push((token, notify));
+        }
+    }
+
+    fn detach(&self, token: u64) {
+        let mut g = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|(t, _)| *t != token);
+    }
+}
+
 struct SelectGuard<'a, T: Send + 'static> {
     chans: &'a [Arc<Chan<T>>],
+    cancel_tok: Option<&'a SelectCancelToken>,
     token: u64,
 }
 
 impl<T: Send + 'static> Drop for SelectGuard<'_, T> {
     fn drop(&mut self) {
+        if let Some(tok) = self.cancel_tok {
+            tok.detach(self.token);
+        }
         for ch in self.chans {
             ch.detach_select_waiter(self.token);
         }
@@ -320,16 +382,38 @@ pub fn select_recv<T: Send + 'static>(
     deadline_ns: Option<u64>,
     cancel: Option<&AtomicBool>,
 ) -> SelectOutcome<T> {
+    select_recv_inner(chans, deadline_ns, cancel, None)
+}
+
+/// Like [`select_recv`], except calling [`SelectCancelToken::cancel`] immediately wakes
+/// the parked waiter even when `deadline_ns` is `None`.
+pub fn select_recv_cancellable<T: Send + 'static>(
+    chans: &[Arc<Chan<T>>],
+    deadline_ns: Option<u64>,
+    cancel: &SelectCancelToken,
+) -> SelectOutcome<T> {
+    select_recv_inner(chans, deadline_ns, None, Some(cancel))
+}
+
+fn select_recv_inner<T: Send + 'static>(
+    chans: &[Arc<Chan<T>>],
+    deadline_ns: Option<u64>,
+    cancel_flag: Option<&AtomicBool>,
+    cancel_tok: Option<&SelectCancelToken>,
+) -> SelectOutcome<T> {
     if chans.is_empty() {
         return SelectOutcome::AllClosed;
     }
-    let token = NEXT_SELECT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let token = next_select_token();
     let start = NEXT_SELECT_START.fetch_add(1, Ordering::Relaxed) % chans.len();
     let notify = SelectNotify::new();
+    let _guard = SelectGuard { chans, cancel_tok, token };
     for ch in chans {
         ch.attach_select_waiter(token, Arc::clone(&notify));
     }
-    let _guard = SelectGuard { chans, token };
+    if let Some(tok) = cancel_tok {
+        tok.attach(token, Arc::clone(&notify));
+    }
 
     loop {
         let seen = notify.version();
@@ -345,7 +429,9 @@ pub fn select_recv<T: Send + 'static>(
         if open == 0 {
             return SelectOutcome::AllClosed;
         }
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire))
+            || cancel_tok.is_some_and(SelectCancelToken::is_cancelled)
+        {
             return SelectOutcome::Cancelled;
         }
         if deadline_ns.is_some_and(|dl| monotonic_now_ns() >= dl) {
@@ -426,35 +512,64 @@ impl<'a> SelectSet<'a> {
 
     /// Wait until one arm fires, all channels close, `cancel` toggles, or `deadline_ns` passes.
     pub fn wait(
-        mut self,
+        self,
         deadline_ns: Option<u64>,
         cancel: Option<&AtomicBool>,
+    ) -> SelectResult {
+        self.wait_inner(deadline_ns, cancel, None)
+    }
+
+    /// Like [`Self::wait`], except calling [`SelectCancelToken::cancel`] immediately wakes
+    /// the parked waiter even when `deadline_ns` is `None`.
+    pub fn wait_cancellable(
+        self,
+        deadline_ns: Option<u64>,
+        cancel: &SelectCancelToken,
+    ) -> SelectResult {
+        self.wait_inner(deadline_ns, None, Some(cancel))
+    }
+
+    fn wait_inner(
+        mut self,
+        deadline_ns: Option<u64>,
+        cancel_flag: Option<&AtomicBool>,
+        cancel_tok: Option<&SelectCancelToken>,
     ) -> SelectResult {
         if self.arms.is_empty() {
             return SelectResult::AllClosed;
         }
-        let token = NEXT_SELECT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let token = next_select_token();
         let start = NEXT_SELECT_START.fetch_add(1, Ordering::Relaxed) % self.arms.len();
         let notify = SelectNotify::new();
-        let mut detachers = Vec::with_capacity(self.arms.len());
-        let mut probes = Vec::with_capacity(self.arms.len());
-        for arm in self.arms.drain(..) {
-            (arm.attach)(token, Arc::clone(&notify));
-            detachers.push(arm.detach);
-            probes.push(arm.probe);
-        }
         struct DetachAll<'a> {
             detachers: Vec<Box<dyn FnOnce(u64) + 'a>>,
+            cancel_tok: Option<&'a SelectCancelToken>,
             token: u64,
         }
         impl Drop for DetachAll<'_> {
             fn drop(&mut self) {
+                if let Some(tok) = self.cancel_tok {
+                    tok.detach(self.token);
+                }
                 for d in self.detachers.drain(..) {
                     d(self.token);
                 }
             }
         }
-        let _guard = DetachAll { detachers, token };
+        let mut guard = DetachAll {
+            detachers: Vec::with_capacity(self.arms.len()),
+            cancel_tok,
+            token,
+        };
+        let mut probes = Vec::with_capacity(self.arms.len());
+        for arm in self.arms.drain(..) {
+            (arm.attach)(token, Arc::clone(&notify));
+            guard.detachers.push(arm.detach);
+            probes.push(arm.probe);
+        }
+        if let Some(tok) = cancel_tok {
+            tok.attach(token, Arc::clone(&notify));
+        }
 
         loop {
             let seen = notify.version();
@@ -470,7 +585,9 @@ impl<'a> SelectSet<'a> {
             if open == 0 {
                 return SelectResult::AllClosed;
             }
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire))
+                || cancel_tok.is_some_and(SelectCancelToken::is_cancelled)
+            {
                 return SelectResult::Cancelled;
             }
             if deadline_ns.is_some_and(|dl| monotonic_now_ns() >= dl) {

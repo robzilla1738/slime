@@ -142,6 +142,9 @@ pub enum MirIntrinsic {
     NetWait { elem_ty: Type },
     /// T12b: Close channel (`(chan: u64) -> ()`).
     ChanClose,
+    /// S07: Read a channel inspection stat (`(chan: u64, field: u64) -> u64`:
+    /// 0=len, 1=cap, 2=closed(0/1), 3=send_waiters, 4=recv_waiters).
+    ChanStat,
     /// T12b: Destroy channel (`(chan: u64) -> ()`).
     ChanDrop,
     /// T12b: Allocate a fair FIFO ticket lock protecting `T` (`(init: T) -> u64`).
@@ -163,6 +166,12 @@ pub enum MirIntrinsic {
     TaskScopeNew,
     /// Set a scope’s live or running bound (`(scope: u64, limit: u64, running: bool) -> ()`).
     TaskScopeSetLimit,
+    /// S07: Attach an absolute monotonic deadline (ns) to a dynamic task scope (`(scope: u64, deadline_ns: u64) -> ()`).
+    TaskScopeSetDeadline,
+    /// S07: Cancel all tasks in a dynamic task scope (`(scope: u64) -> ()`).
+    TaskScopeCancel,
+    /// S07: Wait across multiple channels until one is ready/closed, all close, deadline expires, or cancelled (`(chans: &u64, count: u64, deadline_ns: u64) -> i32`: >=0 index, -1 all closed, -2 timeout, -3 cancelled).
+    ChanSelectWait,
     /// T12b: Spawn a task closure into a dynamic scope (`(scope: u64, ctx: u64) -> u64`).
     TaskSpawn {
         task_fn: FuncId,
@@ -177,6 +186,7 @@ pub enum MirIntrinsic {
         elem_ty: Type,
         map_leaf: FuncId,
         merge: FuncId,
+        disjoint_writes: Option<Box<ParWriteMeta>>,
     },
     /// T18: Correctly-rounded `asin(f32)` (`0 ULP` CORE-MATH; `llvm.asin.f32 fast` under `@fast_math`).
     FAsinF32,
@@ -186,12 +196,32 @@ pub enum MirIntrinsic {
     FAsinF64,
     /// T18: Correctly-rounded `acos(f64)` (`0 ULP` CORE-MATH; `llvm.acos.f64 fast` under `@fast_math`).
     FAcosF64,
+    /// D05: Mark a contiguous heap buffer (`&mut Table`) as carrying `Secret<T>` bytes
+    /// so backends volatile-zero its backing capacity before free, realloc, or slot removal.
+    SecretMarkBuf,
     /// Scoped single-call `extern "c"` invocation lending Slime slices/buffers or scalar places
     /// strictly for the duration of the call (with writeback for mutable arguments).
     ExternCall {
         extern_id: ExternFnId,
         args: Vec<ExternArgMode>,
     },
+}
+
+/// Metadata describing disjoint mutable write-slice fields in a `par for` environment.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ParWriteMeta {
+    pub env_struct: StructId,
+    pub write_fields: Vec<u32>,
+    pub index_base: ParIndexBase,
+    pub binder_signed_i32: bool,
+}
+
+/// How a `par for` loop converts its chunk index `0..len` into slice indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParIndexBase {
+    Zero,
+    Const(u64),
+    EnvField(u32),
 }
 
 /// Argument marshaling mode for a scoped single-call [`MirIntrinsic::ExternCall`].
@@ -285,6 +315,7 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::ChanSendWait { .. }
         | MirIntrinsic::NetWait { .. }
         | MirIntrinsic::ChanClose
+        | MirIntrinsic::ChanStat
         | MirIntrinsic::ChanDrop
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
@@ -292,11 +323,15 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::LockDrop
         | MirIntrinsic::TaskScopeNew
         | MirIntrinsic::TaskScopeSetLimit
+        | MirIntrinsic::TaskScopeSetDeadline
+        | MirIntrinsic::TaskScopeCancel
+        | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32
         | MirIntrinsic::FAcosF32
         | MirIntrinsic::FAsinF64
         | MirIntrinsic::FAcosF64
+        | MirIntrinsic::SecretMarkBuf
         | MirIntrinsic::ExternCall { .. } => {}
     }
 }
@@ -368,6 +403,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::ChanSendWait { .. }
         | MirIntrinsic::NetWait { .. }
         | MirIntrinsic::ChanClose
+        | MirIntrinsic::ChanStat
         | MirIntrinsic::ChanDrop
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
@@ -375,11 +411,15 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::LockDrop
         | MirIntrinsic::TaskScopeNew
         | MirIntrinsic::TaskScopeSetLimit
+        | MirIntrinsic::TaskScopeSetDeadline
+        | MirIntrinsic::TaskScopeCancel
+        | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32
         | MirIntrinsic::FAcosF32
         | MirIntrinsic::FAsinF64
         | MirIntrinsic::FAcosF64
+        | MirIntrinsic::SecretMarkBuf
         | MirIntrinsic::ExternCall { .. } => {}
     }
     Some(())
@@ -416,6 +456,9 @@ pub struct Function {
     /// Recursive narrow storage shapes for locals/params containing tuples or
     /// arrays of tuples with narrow integer arrays.
     pub narrow_local_shapes: std::collections::BTreeMap<LocalId, NarrowShape>,
+    /// Owned locals holding or transitively containing `Secret<T>` material
+    /// that must be scrubbed with a non-elidable zero write on scope exit or return.
+    pub secret_locals: std::collections::BTreeSet<LocalId>,
     pub locals: Vec<LocalDecl>,
     pub ret_ty: Type,
     pub blocks: Vec<BasicBlock>,
@@ -1027,6 +1070,7 @@ impl Function {
             lexical_scopes: Vec::new(),
             narrow_views: Default::default(),
             narrow_local_shapes: Default::default(),
+            secret_locals: Default::default(),
             call_cleanup: Default::default(),
             trap_cleanup: Default::default(),
             locals: Vec::new(),

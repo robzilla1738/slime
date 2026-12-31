@@ -70,6 +70,7 @@ fn classify_cap_call(cap: &str, method: &str) -> (ExecutionClass, &'static str) 
             | "tcp_listen_addr"
             | "tcp_connect"
             | "tcp_connect_host"
+            | "tcp_connect_host_phased"
             | "tcplistener_accept"
             | "tcpstream_read_into"
             | "tcpstream_write",
@@ -100,6 +101,13 @@ fn classify_intrinsic(func: &Function) -> Option<(ExecutionClass, &'static str)>
         MirIntrinsic::NetWait { .. } => Some((ExecutionClass::MayPark, "NetWait")),
         MirIntrinsic::TaskScopeRun { .. } => Some((ExecutionClass::MayPark, "TaskScopeRun")),
         MirIntrinsic::TaskScopeJoin => Some((ExecutionClass::MayPark, "TaskScopeJoin")),
+        MirIntrinsic::TaskScopeSetDeadline => {
+            Some((ExecutionClass::WorkerBlocking, "TaskScopeSetDeadline"))
+        }
+        MirIntrinsic::TaskScopeCancel => {
+            Some((ExecutionClass::WorkerBlocking, "TaskScopeCancel"))
+        }
+        MirIntrinsic::ChanSelectWait => Some((ExecutionClass::MayPark, "ChanSelectWait")),
         MirIntrinsic::TaskSpawn { .. } => Some((ExecutionClass::MayPark, "TaskSpawn")),
         MirIntrinsic::ParForReduce { .. } => Some((ExecutionClass::MayPark, "ParForReduce")),
         MirIntrinsic::LockAcquire => Some((ExecutionClass::WorkerBlocking, "LockAcquire")),
@@ -107,6 +115,7 @@ fn classify_intrinsic(func: &Function) -> Option<(ExecutionClass, &'static str)>
         MirIntrinsic::LockWith { .. } => Some((ExecutionClass::WorkerBlocking, "LockWith")),
         MirIntrinsic::LockDrop => Some((ExecutionClass::WorkerBlocking, "LockDrop")),
         MirIntrinsic::ChanClose => Some((ExecutionClass::WorkerBlocking, "ChanClose")),
+        MirIntrinsic::ChanStat => Some((ExecutionClass::WorkerBlocking, "ChanStat")),
         MirIntrinsic::ChanDrop => Some((ExecutionClass::WorkerBlocking, "ChanDrop")),
         MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } => {
             Some((ExecutionClass::Unknown, "IndirectCall"))
@@ -121,7 +130,8 @@ fn classify_intrinsic(func: &Function) -> Option<(ExecutionClass, &'static str)>
         | MirIntrinsic::FAsinF32
         | MirIntrinsic::FAcosF32
         | MirIntrinsic::FAsinF64
-        | MirIntrinsic::FAcosF64 => None,
+        | MirIntrinsic::FAcosF64
+        | MirIntrinsic::SecretMarkBuf => None,
         _ => None,
     }
 }

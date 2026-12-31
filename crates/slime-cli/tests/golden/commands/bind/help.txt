@@ -1,3 +1,4 @@
 slime bind <header.h> --out DIR [--name N] [--lib L] [--umbrella] [--json]
-    [--rust <crate|rustdoc.json> [--max-workers W] [--max-queue Q] [--allow-unsafe] [--no-default-features]]
-                                                 Generate safe Slime FFI bindings from C11 header or Rust crate
+    [--cpp [--std c++17|c++20|c++23] [--include DIR]...]
+    [--rust <crate|rustdoc.json> [--max-workers W] [--max-queue Q] [--allow-unsafe] [--no-default-features] [--features LIST]]
+                                                 Generate safe Slime FFI bindings from C11/C++ header or Rust crate

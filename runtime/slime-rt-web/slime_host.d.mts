@@ -2,6 +2,20 @@ export type SlimeTrapCode = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12
 export const SLIME_TRAP: Readonly<Record<string, SlimeTrapCode>>;
 export function trapName(code: number): string;
 export function formatTrapDetail(kind: string | undefined, val0: bigint | number, val1: bigint | number, code: number, siteDetail?: string): string;
+export interface TrapReport {
+  readonly report: string;
+  readonly detail: string;
+  readonly site: TrapSite | null;
+  readonly frames: readonly { function: string; file: string; line: number; col: number }[];
+}
+export function formatTrapReport(
+  code: number,
+  siteId: number,
+  val0: bigint | number,
+  val1: bigint | number,
+  callStack?: readonly (readonly [funcId: number, callerSiteId: number])[],
+  traps?: TrapTable | null
+): TrapReport;
 export interface TrapSite {
   readonly id: number;
   readonly file?: string;

@@ -44,6 +44,8 @@ fn slime_with_env(home: &Path, tmp: &Path, tz: &str, locale: &str, epoch: &str, 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_slime"));
     cmd.env("HOME", home)
         .env("TMPDIR", tmp)
+        .env("TEMP", tmp)
+        .env("TMP", tmp)
         .env("TZ", tz)
         .env("LC_ALL", locale)
         .env("SOURCE_DATE_EPOCH", epoch)
@@ -61,25 +63,18 @@ fn assert_clean_bytes(bytes: &[u8], label: &str, extra_forbidden: &[&str]) {
     ];
     for tok in defaults.iter().chain(extra_forbidden.iter()) {
         if !tok.is_empty() {
-            let found = bytes.windows(tok.len()).any(|w| w == tok.as_bytes());
-            assert!(!found, "{label} leaked forbidden ambient token `{tok}`");
+            if let Some(pos) = bytes.windows(tok.len()).position(|w| w == tok.as_bytes()) {
+                let end = (pos + 128).min(bytes.len());
+                let snippet = String::from_utf8_lossy(&bytes[pos..end]);
+                panic!("{label} leaked forbidden ambient token `{tok}` at offset {pos}: {snippet:?}");
+            }
         }
     }
 }
 
 fn sha256_bytes(path: &Path) -> String {
-    let out = if cfg!(target_os = "macos") {
-        Command::new("shasum").args(["-a", "256"]).arg(path).output()
-    } else {
-        Command::new("sha256sum").arg(path).output()
-    }
-    .expect("sha256");
-    assert!(out.status.success(), "sha256 failed on {}", path.display());
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .expect("hex")
-        .to_owned()
+    let file = fs::File::open(path).expect("open for sha256");
+    slime_pkg::sha256_reader(file).expect("sha256").1
 }
 
 #[test]
@@ -218,11 +213,13 @@ pub fn main() -> i32 uses { Fs, Clock } {
     };
 
     // 1. Standalone native release + macOS LC_UUID verification
-    let (nat_a, _) = build_pair("nat", native_src, &["--target", "native"], "nat", ".slime-native/nat.provenance.json");
-    let run_nat = Command::new(nat_a.join("nat")).output().expect("exec nat");
+    let exe_ext = if cfg!(windows) { ".exe" } else { "" };
+    let nat_name = format!("nat{exe_ext}");
+    let (nat_a, _) = build_pair("nat", native_src, &["--target", "native"], &nat_name, ".slime-native/nat.provenance.json");
+    let run_nat = Command::new(nat_a.join(&nat_name)).output().expect("exec nat");
     assert!(run_nat.status.success(), "nat failed: {:?}", run_nat.status);
     if cfg!(target_os = "macos") {
-        let otool = Command::new("otool").args(["-l"]).arg(nat_a.join("nat")).output().expect("otool");
+        let otool = Command::new("otool").args(["-l"]).arg(nat_a.join(&nat_name)).output().expect("otool");
         let txt = String::from_utf8_lossy(&otool.stdout);
         assert!(txt.contains("LC_UUID"), "macOS binary missing LC_UUID");
     }
@@ -239,8 +236,9 @@ pub fn main() -> i32 uses { Fs, Clock } {
     assert_eq!(sha256_bytes(&ar_a), sha256_bytes(&ar_b), "libclib.a differed across dirs/envs/clocks");
 
     // 4. Multi-capability native release (exercises runtime_objects::compile env forwarding)
-    let (mc_a, _) = build_pair("multicap", multi_cap_src, &["--target", "native"], "multicap", ".slime-native/multicap.provenance.json");
-    let run_mc = Command::new(mc_a.join("multicap")).output().expect("exec multicap");
+    let mc_name = format!("multicap{exe_ext}");
+    let (mc_a, _) = build_pair("multicap", multi_cap_src, &["--target", "native"], &mc_name, ".slime-native/multicap.provenance.json");
+    let run_mc = Command::new(mc_a.join(&mc_name)).output().expect("exec multicap");
     assert!(run_mc.status.success(), "multicap failed: {:?}", run_mc.status);
 }
 
@@ -284,6 +282,18 @@ fn graph_validation_and_cross_lib_architecture_check() {
     assert!(ok.status.success(), "valid graph failed: {}", String::from_utf8_lossy(&ok.stderr));
     let prov = fs::read_to_string(out_ok.join(".slime-native/p08g.provenance.json")).expect("prov");
     assert!(!prov.contains("\"graph_digest\": null"), "expected graph_digest in {prov}");
+    let prov_json = slime_lsp::json::parse_json(&prov).expect("parse provenance JSON");
+    let compiler_digest = prov_json
+        .get("recipe")
+        .and_then(|r| r.get("compiler_digest"))
+        .and_then(slime_lsp::json::JsonValue::as_str)
+        .expect("recipe.compiler_digest");
+    assert_eq!(compiler_digest.len(), 64, "expected 64-hex compiler_digest, got `{compiler_digest}`");
+    assert!(
+        compiler_digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "compiler_digest must be lowercase hex: `{compiler_digest}`"
+    );
+    assert_ne!(compiler_digest, env!("CARGO_PKG_VERSION"));
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let py_digest = Command::new("python3")
         .args([
@@ -292,7 +302,7 @@ fn graph_validation_and_cross_lib_architecture_check() {
             "digest",
             graph_path.to_str().expect("graph"),
             "--compiler-digest",
-            env!("CARGO_PKG_VERSION"),
+            compiler_digest,
         ])
         .output()
         .expect("python digest");
@@ -384,5 +394,181 @@ fn graph_rejects_unsupported_link_mode_for_target() {
     assert!(
         !res.status.success(),
         "slime.graph.json must reject link_mode=static for arm64-apple-darwin (P08_STATIC_LINK_UNSUPPORTED)"
+    );
+}
+
+#[test]
+fn link_flag_validates_targets_and_emits_static_or_dynamic_executables() {
+    let dir = TempRoot::new("link_flag");
+    let src = dir.write("app.slime", "pub fn main() -> i32 { 0 }\n");
+
+    let bad_val = Command::new(env!("CARGO_BIN_EXE_slime"))
+        .args(["build", src.to_str().expect("src"), "--link", "bogus", "--out", dir.0.join("bad").to_str().expect("out")])
+        .output()
+        .expect("bad --link");
+    assert!(!bad_val.status.success());
+    assert!(String::from_utf8_lossy(&bad_val.stderr).contains("expected static|dynamic"));
+
+    let bad_lib = Command::new(env!("CARGO_BIN_EXE_slime"))
+        .args(["build", src.to_str().expect("src"), "--lib", "--link", "static", "--out", dir.0.join("badlib").to_str().expect("out")])
+        .output()
+        .expect("lib --link");
+    assert!(!bad_lib.status.success());
+    assert!(String::from_utf8_lossy(&bad_lib.stderr).contains("--link applies only to native or web executables"));
+
+    let mac_static = Command::new(env!("CARGO_BIN_EXE_slime"))
+        .args([
+            "build",
+            src.to_str().expect("src"),
+            "--target",
+            "native",
+            "--target-triple",
+            "arm64-apple-darwin",
+            "--link",
+            "static",
+            "--out",
+            dir.0.join("mac_static").to_str().expect("out"),
+        ])
+        .output()
+        .expect("mac static");
+    assert!(!mac_static.status.success());
+    let mac_err = String::from_utf8_lossy(&mac_static.stderr);
+    assert!(mac_err.contains("P08_STATIC_LINK_UNSUPPORTED"), "{mac_err}");
+    assert!(mac_err.contains("--link dynamic"), "{mac_err}");
+
+    let web_src = dir.write("web.slime", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    let web_dyn = Command::new(env!("CARGO_BIN_EXE_slime"))
+        .args([
+            "build",
+            web_src.to_str().expect("src"),
+            "--target",
+            "web",
+            "--link",
+            "dynamic",
+            "--out",
+            dir.0.join("web_dyn").to_str().expect("out"),
+        ])
+        .output()
+        .expect("web dynamic");
+    assert!(!web_dyn.status.success());
+    let web_err = String::from_utf8_lossy(&web_dyn.stderr);
+    assert!(web_err.contains("P08_DYNAMIC_LINK_UNSUPPORTED"), "{web_err}");
+    assert!(web_err.contains("--link static"), "{web_err}");
+
+    let web_static = Command::new(env!("CARGO_BIN_EXE_slime"))
+        .args([
+            "build",
+            web_src.to_str().expect("src"),
+            "--target",
+            "web",
+            "--link",
+            "static",
+            "--out",
+            dir.0.join("web_static").to_str().expect("out"),
+        ])
+        .output()
+        .expect("web static");
+    assert!(web_static.status.success(), "{}", String::from_utf8_lossy(&web_static.stderr));
+
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let dyn_out = dir.0.join("lin_dyn");
+        let dyn_res = Command::new(env!("CARGO_BIN_EXE_slime"))
+            .args(["build", src.to_str().expect("src"), "--release", "--link", "dynamic", "--out", dyn_out.to_str().expect("out")])
+            .output()
+            .expect("linux dynamic");
+        assert!(dyn_res.status.success(), "{}", String::from_utf8_lossy(&dyn_res.stderr));
+        let dyn_prov = fs::read_to_string(dyn_out.join(".slime-native/app.provenance.json")).expect("dyn prov");
+        assert!(dyn_prov.contains("\"link_mode\":\"dynamic\""), "{dyn_prov}");
+        let dyn_run = Command::new(dyn_out.join("app")).output().expect("run dyn");
+        assert!(dyn_run.status.success());
+
+        let stat_out = dir.0.join("lin_stat");
+        let stat_res = Command::new(env!("CARGO_BIN_EXE_slime"))
+            .args(["build", src.to_str().expect("src"), "--release", "--link", "static", "--out", stat_out.to_str().expect("out")])
+            .output()
+            .expect("linux static");
+        assert!(stat_res.status.success(), "{}", String::from_utf8_lossy(&stat_res.stderr));
+        let stat_prov = fs::read_to_string(stat_out.join(".slime-native/app.provenance.json")).expect("stat prov");
+        assert!(stat_prov.contains("\"link_mode\":\"static\""), "{stat_prov}");
+        let elf = fs::read(stat_out.join("app")).expect("read static elf");
+        assert!(elf.starts_with(b"\x7fELF"), "expected ELF");
+        // Verify ELF64 has no PT_INTERP (p_type == 3) segment.
+        let e_phoff = u64::from_le_bytes(elf[32..40].try_into().expect("phoff")) as usize;
+        let e_phentsize = u16::from_le_bytes(elf[54..56].try_into().expect("phentsize")) as usize;
+        let e_phnum = u16::from_le_bytes(elf[56..58].try_into().expect("phnum")) as usize;
+        let has_interp = (0..e_phnum).any(|i| {
+            let off = e_phoff + i * e_phentsize;
+            u32::from_le_bytes(elf[off..off + 4].try_into().expect("p_type")) == 3
+        });
+        assert!(!has_interp, "static ELF must not contain PT_INTERP");
+        let stat_run = Command::new(stat_out.join("app")).output().expect("run stat");
+        assert!(stat_run.status.success());
+    }
+}
+
+#[test]
+fn native_reuse_hits_across_cwds_and_unrelated_envs_but_misses_on_semantic_change() {
+    let dir = TempRoot::new("reuse_cwd_env");
+    let src = "pub fn bump(x: i32) -> i32 { x + 1 }\n";
+    let dir_a = dir.0.join("dir_a");
+    let dir_b = dir.0.join("dir_b");
+    let out = dir.0.join("out");
+    let home_a = dir.0.join("home_a");
+    let home_b = dir.0.join("home_b");
+    let tmp_a = dir.0.join("tmp_a");
+    let tmp_b = dir.0.join("tmp_b");
+    for d in [&dir_a, &dir_b, &out, &home_a, &home_b, &tmp_a, &tmp_b] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+    fs::write(dir_a.join("case.slime"), src).expect("write a");
+    fs::write(dir_b.join("case.slime"), src).expect("write b");
+
+    let run = |cwd: &Path, home: &Path, tmp: &Path, tz: &str, extra: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_slime"));
+        cmd.current_dir(cwd)
+            .args(["build", "case.slime", "--target", "native", "--lib", "--reuse", "--json", "--out"])
+            .arg(&out)
+            .env_remove("MACOSX_DEPLOYMENT_TARGET")
+            .env_remove("SDKROOT")
+            .env("HOME", home)
+            .env("TMPDIR", tmp)
+            .env("TZ", tz);
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let res = cmd.output().expect("run slime reuse");
+        assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+        slime_lsp::json::parse_json(&String::from_utf8(res.stdout).expect("utf8")).expect("json")
+    };
+
+    let r1 = run(&dir_a, &home_a, &tmp_a, "America/New_York", &[("P08_NOISE", "one")]);
+    assert_eq!(r1.get("native_reuse").and_then(slime_lsp::json::JsonValue::as_str), Some("miss"));
+
+    let r2 = run(&dir_b, &home_b, &tmp_b, "Asia/Tokyo", &[("P08_NOISE", "two")]);
+    assert_eq!(
+        r2.get("native_reuse").and_then(slime_lsp::json::JsonValue::as_str),
+        Some("hit"),
+        "expected cache hit across different cwd and unrelated env vars: {r2:?}"
+    );
+
+    let r_sem_env = run(
+        &dir_b,
+        &home_b,
+        &tmp_b,
+        "Asia/Tokyo",
+        &[("MACOSX_DEPLOYMENT_TARGET", "14.0")],
+    );
+    assert_eq!(
+        r_sem_env.get("native_reuse").and_then(slime_lsp::json::JsonValue::as_str),
+        Some("miss"),
+        "expected cache miss on semantic env var change: {r_sem_env:?}"
+    );
+
+    fs::write(dir_b.join("case.slime"), "pub fn bump(x: i32) -> i32 { x + 2 }\n").expect("write b2");
+    let r_src = run(&dir_b, &home_b, &tmp_b, "Asia/Tokyo", &[("MACOSX_DEPLOYMENT_TARGET", "14.0")]);
+    assert_eq!(
+        r_src.get("native_reuse").and_then(slime_lsp::json::JsonValue::as_str),
+        Some("miss"),
+        "expected cache miss on source content change: {r_src:?}"
     );
 }

@@ -11,20 +11,22 @@ Slime targets native, freestanding `wasm32`, GPU shaders, real-time `@no_alloc` 
 
 ## 1. Core Syntax & Edition 0.5 Rules
 
-- **No `::` separator:** use `.` for module paths, associated functions, and user-defined enum variants (`ParseErr.Negative`, `columns.<Particle>.new()`). `::` is `E0008`. Built-in `Option`/`Result` constructors use bare `Some(v)`, `None`, `Ok(v)`, `Err(e)` (or `.Some(v)` / `.None` in `match` arms), **not** `Option.None` (`E0323`/`E0320`).
-- **Optional semicolons** at newlines. Keep binary operators at end of previous line; method chains may start with `.`. Comparison operators (`<`, `<=`, `>`, `>=`, `==`, `!=`) cannot be chained without parentheses or `&&` (`E0108`).
-- **Keywords (34):** `assert break capability const continue else enum extern false fn for if impl in let loop match mod mut pub return self Self struct take test trait true type use uses where while with`.
-- **Absent by design:** no `'a` lifetimes, `unsafe`, `null`, `nil`, `try`, `catch`, `throw`, `class`, `extends`, or `as`.
-- **Value structs/enums & equality:** add `@copy` on small structs/enums that are copied by value or compared with `==`.
-- **Numerics & casts:** unsuffixed ints default to `i32` (`i8..i64`, `isize`, `u8..u64`, `usize`); floats default to `f32` (`f32`/`f64`). No implicit casts — use `.to_i32()`, `.to_i64()`, `.to_u32()`, `.to_usize()`, `.to_f32()`, `u8.try_from(x)`, `.to_bits()`, `f32.from_bits(u32)`. Array indices and range bounds use `usize` (`0usize..len`, `xs[0usize]`); bit-shift counts use `u32`.
-- **Checked arithmetic everywhere** (debug and release trap on `OVERFLOW=1` / `DIV_ZERO=2`). Use `.wrapping_add`, `.saturating_sub`, `.checked_mul` explicitly.
-- **Generic calls** use `.<T>`: `columns.<Particle>.with_capacity(16u32)`.
-- **Parameter modes:** `x: T` (read view), `mut x: T` (caller writes `f(mut x)` or `E0406`), `take x: T` (move).
-- **Returned views & zero-copy (`T05`/`T07`):** `view T`/`mut T` (auto-tied or `from a, b`), `view struct Name { ... }` (`mut` views rejected `E0405`), `Vec<Token> from src`, `StrSpan`/`ByteSpan` (8 B), `StrSpan64` (16 B), `span_of`/`slice`, and `Owned.parse(take raw, |src| ...)` (no view-bearing `Err` or unverified captures, `E0409`).
-- **Edition 0.5 text & interpolation (`T08`):** under `edition = "0.5"`, `"{x:.1}"`/`:x`/`:X`/`:b` (`{{`/`}}` escapes) evaluates to owned `String` (`E0301` if assigned to `str`); v0.4 bare `{ident}` warns `W0101` (`slime fix <path> --edition 0.5`). `@no_alloc` `fmt_into(mut buf: [u8], fmt) -> Result<str, FmtError>` ties `Ok(str)` loan to `buf`. `print`/`println` format any value universally; `dbg(expr)` is dev-only (`E_RELEASE_DEV_CAP` in `--release`). UTF-8 `str`/`String` methods: `starts_with`, `ends_with`, `contains`, `find`, `split`, `split_once`, `lines`, `trim*`, `replace`, `chars`, `bytes`, `to_string`, `parse.<T>()`, `str == String`.
-- **Effects**. Declare `uses { Fs }` for rooted `Fs.read_bytes`, `write_atomic`, `exists`, `mkdir_p` or `uses { Stdio }` for `Stdio.read_bytes(n)`, `write_bytes`, `flush`. Handle `IoError`. Tests get `Console`. Use `Clock.Fixed` for deterministic deltas.
-- **Single error channel:** `Result<T, E>`, `Option<T>`, postfix `?` (`E0313` on mismatch). `match` must be exhaustive (`E0312`).
-- **Refinements:** put `where` before `= default` (`gain: f32 where self >= 0.0 = 1.0`). Non-bool predicate is `E0501`.
+- **No `::`:** use `.` for module paths, assoc fns, and enum variants (`ParseErr.Negative`, `columns.<Particle>.new()`; `::` is `E0008`). `Option`/`Result` use bare `Some(v)`, `None`, `Ok(v)`, `Err(e)` (or `.Some(v)`/`.None` in `match`), never `Option.None` (`E0323`/`E0320`).
+- **Semicolons optional** at newlines; keep binary ops at end of line, method chains may start with `.`. No chained comparisons without parens or `&&` (`E0108`).
+<!-- BEGIN GENERATED: skill_keywords -->
+- **Keywords (36):** `Self assert break capability const continue defer else enum errdefer extern false fn for if impl in let loop match mod mut pub return self struct take test trait true type use uses where while with`.
+<!-- END GENERATED: skill_keywords -->
+- **Absent:** no `'a`, `unsafe`, `null`, `nil`, `try`, `catch`, `throw`, `class`, `extends`, `as`.
+- **Value types:** add `@copy` on small structs/enums copied by value or compared with `==`.
+- **Numerics:** unsuffixed ints default to `i32` (`i8..i64`, `isize`, `u8..u64`, `usize`); floats to `f32` (`f32`/`f64`). No implicit casts: `.to_i32()`, `.to_i64()`, `.to_u32()`, `.to_usize()`, `.to_f32()`, `u8.try_from(x)`, `.to_bits()`, `f32.from_bits(u32)`. Indices/ranges use `usize` (`0usize..len`, `xs[0usize]`); shifts use `u32`.
+- **Checked math** (debug & release trap `OVERFLOW=1`/`DIV_ZERO=2`). Use `.wrapping_add`, `.saturating_sub`, `.checked_mul` explicitly.
+- **Generics:** `.<T>` (`columns.<Particle>.with_capacity(16u32)`).
+- **Modes:** `x: T` (read view), `mut x: T` (caller `f(mut x)`, else `E0406`), `take x: T` (move).
+- **Views & zero-copy (`T05`/`T07`):** `view T`/`mut T` (auto-tied or `from a, b`), `view struct` (`mut` rejected `E0405`), `Vec<Token> from src`, `StrSpan`/`ByteSpan` (8 B), `StrSpan64` (16 B), `span_of`/`slice`, `Owned.parse(take raw, |src| ...)` (no view `Err` or unverified capture, `E0409`).
+- **Edition 0.5 text (`T08`):** `"{x:.1}"`/`:x`/`:X`/`:b` (`{{`/`}}` escapes) yields owned `String` (`E0301` if assigned to `str`); v0.4 bare `{ident}` warns `W0101` (`slime fix <path> --edition 0.5`). `@no_alloc` `fmt_into(mut buf: [u8], fmt) -> Result<str, FmtError>` ties `Ok(str)` to `buf`. `print`/`println` format any value; `dbg(expr)` is dev-only (`E_RELEASE_DEV_CAP` in `--release`). UTF-8 `str`/`String`: `starts_with`, `ends_with`, `contains`, `find`, `split`, `split_once`, `lines`, `trim*`, `replace`, `chars`, `bytes`, `to_string`, `parse.<T>()`, `str == String`.
+- **Effects:** `uses { Fs }` (rooted `Fs.read_bytes`, `write_atomic`, `exists`, `mkdir_p`), `uses { Stdio }` (`Stdio.read_bytes(n)`, `write_bytes`, `flush`), handle `IoError`. Tests get `Console`. Use `Clock.Fixed` for deterministic deltas.
+- **Errors:** `Result<T, E>`, `Option<T>`, postfix `?` (`E0313` mismatch); exhaustive `match` (`E0312`).
+- **Refinements:** `where` before `= default` (`gain: f32 where self >= 0.0 = 1.0`); non-bool predicate is `E0501`.
 
 ```slime,run
 @copy
@@ -134,10 +136,10 @@ test "table handles and pair_mut" {
 
 ## 4. Generics, `comptime`, `dyn Trait`, `Shared<T>`, Containers & Closures
 
-- **Const generics & `comptime` (`T09`):** `[T; N + 1]` / `[T; N * 2]` (`E0320` overflow/div0); `comptime for f in T.fields` (`f.name`, `f.ty`, `f.attrs`, `f.has_attr("...")`, `val.(f)`, `mut val.(f)`) and `T.variants` (`1024`/loop fuel).
-- **Dynamic dispatch & `Shared<T>` (`T10`):** borrowed `dyn Trait` (non-`Copy` view, no `Vec<dyn Trait>`), owned `Box<dyn Trait>`, acyclic `Shared<T>` (`Shared.new(take v)`, `.clone()`, `.get()`, rejects interior mutability/`FnOnce`/`dyn Trait` `E0330`), stored `Fn`/`FnMut`/`FnOnce` closures, operator traits (`Add`/`Sub`/`Mul`/`Div`/`Neg`/`Index`), `From` on `?`, fused `iter().filter().map().fold()` loops, struct update `User { age: 32, ..prev }`. `@no_alloc` (`E0331`) / `@gpu` (`E0510`) reject `Shared`/`Box<dyn>`/stored closures.
-- **Containers:** `Vec<Node<T>>` / `table<Node<T>>` / `columns<Node<T>>` / `Map<K, Node<T>>` (`E0408` value cycle); `v[i].field` in-place indexing; `Map<K, V>`/`.entry()`/`map[k]`/`Option<view V>`/zero-alloc `str` lookup; `let f = |x| ...` capturing closures (`E0409` on escape).
-- **Concurrency, FFI, secrets, persistence & assets (`T11`–`T14`, `T20`–`T21`):** private helpers infer `uses`, `pub fn` requires explicit `uses` (`E0315` autofix), `with { Cap: [dyn] provider }`; contextual `tasks { spawn { ... } }` (borrows outer `str`/`[T]`/`Shared<T>`/`Atomic*`/`Chan<T>`, LIFO `@on_cancel`), `par for` (`Range`/`[T]`/`Vec<T>`/`[T; N]`), `Chan<T>`, `Lock<T>` (`.with(|mut x| ...)`), `AtomicU64`/`AtomicBool`; `Secret<T>` (`.expose_secret()`, rejected in output/interpolation `E0332`); `extern "c" fn` + `Ptr<T>`/`MutPtr<T>` gated to `trusted = true` (`E0221`); `stored table<T>`/`stored Map<K, V>`, `sql_check.<T>("...")` (`E0334`), `embed("shader.spv")` reads package-relative raw `[u8]` at compile time, including NUL and non-UTF-8 bytes (`E0333` for bad paths).
+- **Const/comptime (`T09`):** `[T; N + 1]`/`[T; N * 2]` (`E0320` overflow/div0); `comptime for f in T.fields` (`f.name`, `f.ty`, `f.attrs`, `f.has_attr("...")`, `val.(f)`, `mut val.(f)`), `T.variants` (`1024`/loop fuel).
+- **Dyn & `Shared<T>` (`T10`):** borrowed `dyn Trait` (non-`Copy`, no `Vec<dyn Trait>`), `Box<dyn Trait>`, acyclic `Shared<T>` (`Shared.new(take v)`, `.clone()`, `.get()`, no interior mutability/`FnOnce`/`dyn Trait` `E0330`), stored `Fn`/`FnMut`/`FnOnce`, ops (`Add`/`Sub`/`Mul`/`Div`/`Neg`/`Index`), `From` on `?`, fused `iter().filter().map().fold()`, `User { age: 32, ..prev }`. `@no_alloc` (`E0331`)/`@gpu` (`E0510`) reject `Shared`/`Box<dyn>`/stored closures.
+- **Containers:** `Vec`/`table`/`columns`/`Map<K, Node<T>>` (`E0408` value cycle); `v[i].field`; `Map<K, V>`/`.entry()`/`map[k]`/`Option<view V>`/zero-alloc `str` lookup; closures `|x| ...` (`E0409` escape).
+- **Concurrency/FFI/secrets/assets (`T11`–`T14`, `T20`–`T21`):** private helpers infer `uses`, `pub fn` explicit (`E0315` autofix), `with { Cap: [dyn] provider }`; `tasks { spawn { ... } }` (borrows `str`/`[T]`/`Shared<T>`/`Atomic*`/`Chan<T>`, LIFO `@on_cancel`), `par for` (`Range`/`[T]`/`Vec<T>`/`[T; N]`), `Chan<T>`, `Lock<T>` (`.with(|mut x| ...)`), `AtomicU64`/`AtomicBool`; `Secret<T>` (`.expose_secret()`, no output/interp `E0332`); `extern "c" fn` + `Ptr`/`MutPtr` need `trusted = true` (`E0221`); `stored table<T>`/`stored Map<K, V>`, `sql_check.<T>("...")` (`E0334`), `embed("shader.spv")` (package-relative raw `[u8]`, NUL/non-UTF-8 ok, `E0333` bad path).
 
 ```slime,run
 @copy
@@ -290,10 +292,14 @@ fn bad_dispatch(buf: gpu_buf<f32>) uses { Gpu } { Gpu.dispatch(copy_buf, [1u32, 
 
 For pointwise maps use `@cpu_gpu` on a pure function returning one value per record. Mark broadcasts `@uniform`. See `examples/07_cpu_gpu.slime`. Build with `--lib --target web --release --emit-compute`. Load the generated compute module with `loadCompute("advance",{backend:"auto"})`. Inspect the backend and fallbackReason. Use disjoint buffers for runInto, or bindGPU for resident GPU data. Check both backends on a non-multiple of the workgroup width.
 
-## 9. Standard Library (`std/`, 22 Modules)
+<!-- BEGIN GENERATED: skill_stdlib_heading -->
+## 9. Standard Library (`std/`, 56 Embedded Modules)
+<!-- END GENERATED: skill_stdlib_heading -->
 
+<!-- BEGIN GENERATED: skill_stdlib_list -->
 Import with `use std.<module>.*` or `use std.<module>.{...}`:
-`math`, `color`, `ui`, `audio`, `physics2d`, `utf8`, `io`, `json`, `csv`, `collections`, `verify` (model checker), `sim` (`SimClock`/`FaultSchedule16`/`ReplayDigest`), `http` (`@linear Reply`), `ws`, `rpc`, `store` (`@linear Tx`), `sql`, `render`, `assets`, `wire` (`LEB128`/zigzag), `cli`, `serde` (JSON + `struct_eq`/`struct_hash`).
+`math`, `color`, `ui`, `audio`, `physics2d`, `utf8`, `io`, `json`, `csv`, `collections`, `verify`, `sim`, `http`, `ws`, `rpc`, `store`, `sql`, `render`, `assets`, `wire`, `cli`, `serde`, `option`, `result`, `vec`, `str`, `iter`, `map`, `set`, `rand`, `a11y`, `graph`, `hash`, `ordered_map`, `smallvec`, `bitset`, `slotmap`, `ring`, `interner`, `path`, `time`, `term`, `compress`, `stream`, `io_stream`, `toml`, `yaml`, `xml`, `msgpack`, `protobuf`, `tar`, `zip`, `arrow`, `parquet`, `simd`, `grad`.
+<!-- END GENERATED: skill_stdlib_list -->
 
 ## 10. Agent Kit & CLI Workflow
 
@@ -310,7 +316,9 @@ Import with `use std.<module>.*` or `use std.<module>.{...}`:
   - `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--json]` (`--jit-verify` requires `--backend jit`; standalone files cannot `use` another `.slime` file without `slime.toml` + `mod`, so put inline `test` blocks in the file or a temp copy)
   - `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]` (`--jit-verify` requires `--backend jit`)
 - **MCP server (stdio JSON-RPC 2.0, NDJSON or Content-Length):**
-  - `slime mcp` — tools: `slime_check`, `slime_fix`, `slime_context`, `slime_explain`, `slime_guide`, `slime_fmt`, `slime_query`, `slime_prove`, `slime_keep`, `slime_diff`, `slime_ci_plan`, `slime_gpu_cost`, `slime_audit`.
+<!-- BEGIN GENERATED: skill_mcp_tools -->
+  - `slime mcp` (16 tools) — `slime_check`, `slime_fix`, `slime_context`, `slime_explain`, `slime_guide`, `slime_fmt`, `slime_query`, `slime_inspect_case`, `slime_rewind`, `slime_prove`, `slime_test_plan`, `slime_keep`, `slime_gpu_cost`, `slime_diff`, `slime_ci_plan`, `slime_audit`.
+<!-- END GENERATED: skill_mcp_tools -->
 - **v0.5 time-travel, GPU cost, FFI & package trust:**
   - `slime open|query|dap|prove|keep <file.slimerun>` (3-tier recording: `--save-run [PATH]` / `--no-record` on `run`/`test`; `--record` opt-in on `build --release`)
   - `slime gpu cost <file|pkg> [--json]`, `slime bind <header.h> --out DIR [--json]`, `slime audit [<file|pkg>] [--json]`
@@ -321,15 +329,15 @@ Import with `use std.<module>.*` or `use std.<module>.{...}`:
   - `slime inspect layout <file|pkg> --type NAME [--target native|web] [--json]` / `slime inspect draw <file> [--json]`
   - `slime upgrade-diff <path> [--baseline OLD.wasm] [--json]`
 
-### v0.0.6 development workflow
+### Development workflow (watch, plan, diff, prove, replay)
 
-- `slime check PATH --watch --json` watches files. Add `--stdin` (requires both flags) for manual checks. Read generation 1. After closing each batch of edits, send `check` + LF or CRLF. Read one JSON `check` or `error` even if unchanged. EOF exits cleanly. Invalid or unterminated commands fail.
-- `slime test PATH --plan --json` runs tests and predicts reuse. Inspect dependencies, reason and blocker. `--reuse` accepts verified VM passes. Failures rerun. Absence proves nothing. Verify with `--fresh --all`.
-- `slime diff BASE NEW --case FILE --json` compares ordered VM observations. Exit 1 needs review. Exit 4 lacks coverage. Read first_review even if final states match. `--reduce smaller.case` preserves its exact watched values. If baseline is correct, rerun that case with `--keep-baseline guard.slime` to check an integer or boolean test on both revisions. Append it to the entry module and rerun. Both retain exit 1 for reproduced differences.
-- For scalar traps, give `slime prove RUN --original OLD --source FIX --expect T:V --json` an independent expectation. Reuse the inputs with `slime keep --out FILE`. A changed return alone cannot prove a fix.
-- For clock-only VM traps, add `--record-clock` to `run`. Keep the generated `uses { Clock } replay "..."` fixture intact. Child task IDs require VM replay.
-- Use the same `--sims N` on scalar `prove`, `keep` and `test FILE --filter NAME` to check N additional serial VM sibling orders. Inspect `sim_runs_passed` and `sim_last_choices`. Exhaustion is inconclusive. Plain tests do not explore orders. No mid-task preemption.
-- `slime ci --plan --base REV --json` is advisory. Run the actual checks.
+- `slime check PATH --watch --json`: add `--stdin` (both flags) for manual checks; read gen 1, send `check` + LF/CRLF after edits, read one JSON `check`/`error` even if unchanged; EOF exits cleanly.
+- `slime test PATH --plan --json`: predicts reuse (`--reuse` accepts verified VM passes; failures rerun; verify with `--fresh --all`).
+- `slime diff BASE NEW --case FILE --json`: ordered VM observations (exit 1 review, exit 4 no coverage; check `first_review`). `--reduce smaller.case` keeps exact watched values; `--keep-baseline guard.slime` checks int/bool guard on both revisions (exit 1 on diffs).
+- Scalar traps: `slime prove RUN --original OLD --source FIX --expect T:V --json` (independent expectation); reuse inputs with `slime keep --out FILE`.
+- Clock-only VM traps: add `--record-clock` to `run`, keep `uses { Clock } replay "..."`. Child task IDs need VM replay.
+- `--sims N` on scalar `prove`, `keep`, `test FILE --filter NAME` checks N extra serial VM sibling orders (`sim_runs_passed`, `sim_last_choices`; exhaustion inconclusive; no mid-task preemption).
+- `slime ci --plan --base REV --json` is advisory; run actual checks.
 
 ## 11. Engine Cartridges & Byte Budgets
 

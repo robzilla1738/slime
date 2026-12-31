@@ -266,8 +266,11 @@ uint64_t kt_adv_slice_len(SlimeSlice_I32 buf) {
 
     let lib = dir.0.join(dylib_name("kt_adv"));
     let mut cc = Command::new("clang");
-    cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
-        .args(&inc_args)
+    cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
+    if !cfg!(windows) {
+        cc.arg("-fPIC");
+    }
+    cc.args(&inc_args)
         .arg(format!("-I{}", dir.0.display()))
         .arg(dir.0.join("kt_adv.c"))
         .arg(dir.0.join("kt_adv_jni.c"))
@@ -472,18 +475,23 @@ fun main(args: Array<String>) {
 fn adv_kotlin_rejections_cycles_and_mock_jni_leak_audit() {
     let dir = CleanDir::new("kt_mock_jni");
 
-    // 1. Reject unsupported struct field types even when deeply nested (Outer -> Mid -> Bad).
-    let bad_types = vec![
-        AbiType::Str,
-        AbiType::Slice { elem: Box::new(AbiType::I32), mutable: false },
-        AbiType::Handle(HandleId(0)),
-        AbiType::Enum(EnumId(0)),
-        AbiType::Array(Box::new(AbiType::I32), 2),
-        AbiType::Tuple(vec![AbiType::I32, AbiType::I32]),
-        AbiType::Option(Box::new(AbiType::I32)),
-        AbiType::Result { ok: Box::new(AbiType::I32), err: Box::new(AbiType::Void) },
+    // 1. Validate nested struct field types (Outer -> Mid -> Bad): PR #228 added
+    // Str, scalar Slice, Handle, and Array; keep rejecting genuinely unsupported shapes.
+    let nested_types = vec![
+        (AbiType::Str, true),
+        (AbiType::Slice { elem: Box::new(AbiType::I32), mutable: false }, true),
+        (AbiType::Handle(HandleId(0)), true),
+        (AbiType::Enum(EnumId(0)), true),
+        (AbiType::Array(Box::new(AbiType::I32), 2), true),
+        (AbiType::Tuple(vec![AbiType::I32, AbiType::I32]), true),
+        (AbiType::Option(Box::new(AbiType::I32)), true),
+        (AbiType::Result { ok: Box::new(AbiType::I32), err: Box::new(AbiType::Void) }, true),
+        (AbiType::Slice { elem: Box::new(AbiType::Str), mutable: false }, false),
+        (AbiType::Option(Box::new(AbiType::Void)), false),
+        (AbiType::Tuple(vec![]), false),
+        (AbiType::Array(Box::new(AbiType::I32), (i32::MAX as usize) + 1), false),
     ];
-    for bad in bad_types {
+    for (bad, expect_ok) in nested_types {
         let bm = ExportModule {
             name: "ktbad".to_owned(),
             doc: None,
@@ -525,10 +533,28 @@ fn adv_kotlin_rejections_cycles_and_mock_jni_leak_audit() {
                 no_alloc: true,
             }],
         };
-        if matches!(bad, AbiType::Enum(_) | AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. }) {
+        if expect_ok {
             let ok_pkg = emit_kotlin_package(&bm, &KotlinEmitOptions::default())
                 .unwrap_or_else(|e| panic!("kotlin_emit should support nested {bad:?}: {e}"));
             assert!(ok_pkg.java_jni_src.contains("public static final class Bad"));
+            match &bad {
+                AbiType::Str => {
+                    assert!(ok_pkg.jni_c_src.contains("SlimeJniTmpList"));
+                    assert!(ok_pkg.jni_c_src.contains("slime_jni_str_to_c("));
+                    assert!(ok_pkg.jni_c_src.contains("slime_jni_tmp_free(&_tmp)"));
+                }
+                AbiType::Slice { .. } => {
+                    assert!(ok_pkg.jni_c_src.contains("slime_jni_slice_to_c("));
+                }
+                AbiType::Handle(_) => {
+                    assert!(ok_pkg.jni_c_src.contains("GetLongField(env, obj, fid)"));
+                    assert!(ok_pkg.jni_c_src.contains("out->bad.id"));
+                }
+                AbiType::Array(..) => {
+                    assert!(ok_pkg.jni_c_src.contains("GetIntArrayRegion("));
+                }
+                _ => {}
+            }
         } else {
             assert!(
                 emit_kotlin_package(&bm, &KotlinEmitOptions::default()).is_err(),
@@ -793,20 +819,14 @@ int main(void) {
     fs::write(dir.0.join("kt_adv.h"), &c_hdr).expect("write kt_adv.h");
     fs::write(dir.0.join("kt_adv_jni.c"), &kt_pkg.jni_c_src).expect("write kt_adv_jni.c");
     fs::write(dir.0.join("harness.c"), harness).expect("write harness.c");
-    let bin = dir.0.join("mock_jni");
+    let bin = dir.0.join(if cfg!(windows) { "mock_jni.exe" } else { "mock_jni" });
+    let mut cc = Command::new("clang");
+    cc.args(["-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function"]);
+    if !cfg!(windows) {
+        cc.arg("-fsanitize=address,undefined");
+    }
     run_ok(
-        Command::new("clang")
-            .args([
-                "-std=c11",
-                "-O1",
-                "-g",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-Wno-unused-function",
-                "-fsanitize=address,undefined",
-            ])
-            .arg(format!("-I{}", dir.0.display()))
+        cc.arg(format!("-I{}", dir.0.display()))
             .arg(dir.0.join("harness.c"))
             .arg("-o")
             .arg(&bin),
@@ -815,7 +835,8 @@ int main(void) {
     let out = run_raw(&mut Command::new(&bin));
     assert!(
         out.status.success(),
-        "DEFECT: mock JNI leak/NULL-str audit failed:\nstdout:\n{}\nstderr:\n{}",
+        "DEFECT: mock JNI leak/NULL-str audit failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -914,7 +935,7 @@ fn adv_node_1m_zero_copy_and_memory_grow() {
     let script = format!(
         r#"
 import assert from "node:assert/strict";
-import {{ loadNadv, retainBuffer }} from "{dir}/nadv.mjs";
+import {{ loadNadv, retainBuffer }} from "./nadv.mjs";
 
 function lebU(n) {{
   const out = [];
@@ -1144,7 +1165,6 @@ assert.deepEqual([...giExt], [105, 106, 107, 108], "DEFECT: copied grow_inside w
 
 console.log("ADV_NODE_OK");
 "#,
-        dir = dir.0.display()
     );
     let test_js = dir.0.join("adv_node.mjs");
     fs::write(&test_js, script).expect("write adv_node.mjs");
@@ -1303,20 +1323,29 @@ int main(int argc, char **argv) {
 "#;
     let drv_path = dir.0.join("driver.cpp");
     let abi_o = dir.0.join("slime_abi_v1.o");
-    let bin = dir.0.join("adv_cpp_bin");
+    let bin = dir.0.join(if cfg!(windows) { "adv_cpp_bin.exe" } else { "adv_cpp_bin" });
     fs::write(&drv_path, driver).expect("write driver.cpp");
+    let mut abi_cc = Command::new("clang");
+    abi_cc.args(["-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror"]);
+    if !cfg!(windows) {
+        abi_cc.arg("-fsanitize=address,undefined");
+    }
     run_ok(
-        Command::new("clang")
-            .args(["-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-c"])
+        abi_cc
+            .arg("-c")
             .arg(format!("-I{}", rt_dir.display()))
             .arg(rt_dir.join("slime_abi_v1.c"))
             .arg("-o")
             .arg(&abi_o),
         "compile slime_abi_v1.c",
     );
+    let mut cpp_cc = Command::new("clang++");
+    cpp_cc.args(["-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror"]);
+    if !cfg!(windows) {
+        cpp_cc.arg("-fsanitize=address,undefined");
+    }
     run_ok(
-        Command::new("clang++")
-            .args(["-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"])
+        cpp_cc
             .arg(format!("-I{}", dir.0.display()))
             .arg(format!("-I{}", rt_dir.display()))
             .arg(&drv_path)

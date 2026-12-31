@@ -673,6 +673,76 @@ static void test_crash_points(void) {
             closedir(d);
         }
     }
+    /* Verify orphan cleanup removes only dead-PID regular .slime-save-*.tmp files. */
+    {
+        FILE *fp = fopen(target, "wb");
+        if (fp) { fputs(old_content, fp); fclose(fp); }
+        pid_t dead_pid = fork();
+        CHECK(dead_pid >= 0, "fork dead orphan writer");
+        if (dead_pid == 0) {
+            setenv("SLIME_DESKTOP_TEST_WRITE_CHUNK", "4", 1);
+            setenv("SLIME_DESKTOP_TEST_CRASH_AT", "write:1", 1);
+            slime_desktop_v1_t *ctx = NULL; uint64_t win = 0;
+            if (slime_desktop_create_headless(0, &ctx) != SLIME_IO_OK) _exit(3);
+            if (slime_desktop_open(ctx, "c", 320, 200, 0, &win) != SLIME_IO_OK) _exit(4);
+            uint64_t fh = 0; char name[128]; size_t nlen = 0, wr = 0;
+            if (slime_desktop_test_grant_path(ctx, win, 1, target, &fh, name, sizeof(name), &nlen) != SLIME_IO_OK) _exit(5);
+            (void)slime_desktop_file_write(ctx, fh, (const uint8_t *)new_content, strlen(new_content), &wr);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(dead_pid, &status, 0);
+
+        char dead_name[96], live_name[96], self_name[96], sym_name[96], bad_name[96], bak_name[96];
+        char dead_path[512], live_path[512], self_path[512], sym_path[512], bad_path[512], bak_path[512], victim_path[512];
+        pid_t live_pid = fork();
+        CHECK(live_pid >= 0, "fork live peer");
+        if (live_pid == 0) { pause(); _exit(0); }
+        snprintf(dead_name, sizeof(dead_name), ".slime-save-%ld-0-0.tmp", (long)dead_pid);
+        snprintf(live_name, sizeof(live_name), ".slime-save-%ld-0-0.tmp", (long)live_pid);
+        snprintf(self_name, sizeof(self_name), ".slime-save-%ld-999-0.tmp", (long)getpid());
+        snprintf(sym_name, sizeof(sym_name), ".slime-save-%ld-1-0.tmp", (long)dead_pid);
+        snprintf(bad_name, sizeof(bad_name), ".slime-save-notapid-0-0.tmp");
+        snprintf(bak_name, sizeof(bak_name), ".slime-save-%ld-2-0.tmp.bak", (long)dead_pid);
+        make_path(dead_path, sizeof(dead_path), dir, dead_name);
+        make_path(live_path, sizeof(live_path), dir, live_name);
+        make_path(self_path, sizeof(self_path), dir, self_name);
+        make_path(sym_path, sizeof(sym_path), dir, sym_name);
+        make_path(bad_path, sizeof(bad_path), dir, bad_name);
+        make_path(bak_path, sizeof(bak_path), dir, bak_name);
+        make_path(victim_path, sizeof(victim_path), dir, "victim.txt");
+        CHECK(access(dead_path, F_OK) == 0, "killed child should leave orphan %s", dead_name);
+        for (int i = 0; i < 4; i++) {
+            const char *paths[] = { live_path, self_path, bad_path, bak_path };
+            FILE *sf = fopen(paths[i], "wb");
+            if (sf) { fputs("keep", sf); fclose(sf); }
+        }
+        FILE *vf = fopen(victim_path, "wb");
+        if (vf) { fputs("safe", vf); fclose(vf); }
+        CHECK(symlink(victim_path, sym_path) == 0, "create orphan symlink");
+
+        slime_desktop_v1_t *ctx = NULL; uint64_t win = 0, fh = 0;
+        char name[128]; size_t nlen = 0, wr = 0;
+        CHECK(slime_desktop_create_headless(0, &ctx) == SLIME_IO_OK, "cleanup ctx");
+        CHECK(slime_desktop_open(ctx, "c", 320, 200, 0, &win) == SLIME_IO_OK, "cleanup win");
+        CHECK(slime_desktop_test_grant_path(ctx, win, 1, target, &fh, name, sizeof(name), &nlen) == SLIME_IO_OK, "cleanup grant");
+        CHECK(slime_desktop_file_write(ctx, fh, (const uint8_t *)new_content, strlen(new_content), &wr) == SLIME_IO_OK, "cleanup write");
+        CHECK(slime_desktop_file_close(ctx, fh) == SLIME_IO_OK, "cleanup close");
+        (void)slime_desktop_close(ctx, win);
+        slime_desktop_destroy(ctx);
+
+        CHECK(access(dead_path, F_OK) != 0, "dead-PID orphan should be cleaned");
+        CHECK(access(live_path, F_OK) == 0, "live-PID temp must survive");
+        CHECK(access(self_path, F_OK) == 0, "self-PID temp must survive");
+        CHECK(access(sym_path, F_OK) == 0 && access(victim_path, F_OK) == 0, "symlink and target must survive");
+        CHECK(access(bad_path, F_OK) == 0, "malformed temp name must survive");
+        CHECK(access(bak_path, F_OK) == 0, "non-.tmp suffix must survive");
+
+        kill(live_pid, SIGKILL);
+        waitpid(live_pid, &status, 0);
+        unlink(live_path); unlink(self_path); unlink(sym_path);
+        unlink(victim_path); unlink(bad_path); unlink(bak_path);
+    }
     unlink(target);
     rmdir(dir);
 }

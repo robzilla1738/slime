@@ -655,7 +655,7 @@ impl OsNet {
         &mut self,
         normalized: &str,
         port: u16,
-        deadline: Deadline,
+        connect_deadline: Deadline,
         clock: &mut impl ClockCap,
         ips: Vec<IpAddr>,
     ) -> (IoResult<StreamHandle>, Option<Vec<IpAddr>>) {
@@ -679,7 +679,7 @@ impl OsNet {
         }
         let targets: Vec<std::net::SocketAddr> =
             ips.iter().map(|&ip| std::net::SocketAddr::new(ip, port)).collect();
-        (self.connect_std_addrs(&targets, deadline, clock), Some(ips))
+        (self.connect_std_addrs(&targets, connect_deadline, clock), Some(ips))
     }
 
     fn prepare_host_connect(
@@ -759,6 +759,81 @@ impl OsNet {
         self.finish_resolved_connect(&normalized, port, deadline, clock, ips)
     }
 
+    fn deadline_after_rel(clock: &mut impl ClockCap, timeout_ns: u64) -> Deadline {
+        if timeout_ns == 0 || timeout_ns == u64::MAX {
+            Deadline::at_ns(timeout_ns)
+        } else {
+            Deadline::at_ns(clock.now_ns().saturating_add(timeout_ns))
+        }
+    }
+
+    fn connect_tcp_host_phased_with_resolver<F>(
+        &mut self,
+        host: &str,
+        port: u16,
+        dns_deadline: Deadline,
+        connect_timeout_ns: Option<u64>,
+        clock: &mut impl ClockCap,
+        resolve: F,
+    ) -> (IoResult<StreamHandle>, Option<Vec<IpAddr>>)
+    where
+        F: FnOnce(&str, u16) -> IoResult<Vec<IpAddr>> + Send + 'static,
+    {
+        let ip_dl = connect_timeout_ns
+            .map_or(dns_deadline, |rel| Self::deadline_after_rel(clock, rel));
+        let normalized = match self.prepare_host_connect(host, port, ip_dl, clock) {
+            Ok(h) => h,
+            Err(done) => return done,
+        };
+        if dns_deadline.at_ns == 0 {
+            return (
+                Err(IoError::new(IoErrorKind::WouldBlock, "non-blocking DNS")),
+                None,
+            );
+        }
+        let ips = if dns_deadline.at_ns == u64::MAX {
+            match resolve(&normalized, port) {
+                Ok(list) => list,
+                Err(e) => return (Err(e), None),
+            }
+        } else {
+            if dns_deadline.is_expired(clock) {
+                return (
+                    Err(IoError::new(IoErrorKind::TimedOut, "DNS deadline exceeded")),
+                    None,
+                );
+            }
+            let rem_ns = dns_deadline.remaining_ns(clock);
+            let (tx, rx) = mpsc::sync_channel(1);
+            let host_owned = normalized.clone();
+            if let Err(e) = global_dns_pool().submit(Box::new(move || {
+                let res = resolve(&host_owned, port);
+                let _ = tx.send(res);
+            })) {
+                return (Err(e), None);
+            }
+            match rx.recv_timeout(Duration::from_nanos(rem_ns.max(1))) {
+                Ok(Ok(list)) => list,
+                Ok(Err(e)) => return (Err(e), None),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return (
+                        Err(IoError::new(IoErrorKind::TimedOut, "DNS deadline exceeded")),
+                        None,
+                    );
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return (
+                        Err(IoError::new(IoErrorKind::Io, "DNS helper terminated")),
+                        None,
+                    );
+                }
+            }
+        };
+        let conn_dl = connect_timeout_ns
+            .map_or(dns_deadline, |rel| Self::deadline_after_rel(clock, rel));
+        self.finish_resolved_connect(&normalized, port, conn_dl, clock, ips)
+    }
+
     /// Same contract as `connect_tcp_host_with_resolver`, but runs finite-deadline
     /// DNS resolution on the bounded helper pool so stalled resolvers honor `deadline`.
     pub fn connect_tcp_host_with_resolver_timed<F>(
@@ -772,55 +847,36 @@ impl OsNet {
     where
         F: FnOnce(&str, u16) -> IoResult<Vec<IpAddr>> + Send + 'static,
     {
-        let normalized = match self.prepare_host_connect(host, port, deadline, clock) {
-            Ok(h) => h,
-            Err(done) => return done,
-        };
-        if deadline.at_ns == 0 {
-            return (
-                Err(IoError::new(IoErrorKind::WouldBlock, "non-blocking DNS")),
-                None,
-            );
-        }
-        if deadline.at_ns == u64::MAX {
-            let ips = match resolve(&normalized, port) {
-                Ok(list) => list,
-                Err(e) => return (Err(e), None),
-            };
-            return self.finish_resolved_connect(&normalized, port, deadline, clock, ips);
-        }
-        if deadline.is_expired(clock) {
-            return (
-                Err(IoError::new(IoErrorKind::TimedOut, "DNS deadline exceeded")),
-                None,
-            );
-        }
-        let rem_ns = deadline.remaining_ns(clock);
-        let (tx, rx) = mpsc::sync_channel(1);
-        let host_owned = normalized.clone();
-        if let Err(e) = global_dns_pool().submit(Box::new(move || {
-            let res = resolve(&host_owned, port);
-            let _ = tx.send(res);
-        })) {
-            return (Err(e), None);
-        }
-        let ips = match rx.recv_timeout(Duration::from_nanos(rem_ns.max(1))) {
-            Ok(Ok(list)) => list,
-            Ok(Err(e)) => return (Err(e), None),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return (
-                    Err(IoError::new(IoErrorKind::TimedOut, "DNS deadline exceeded")),
-                    None,
-                );
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return (
-                    Err(IoError::new(IoErrorKind::Io, "DNS helper terminated")),
-                    None,
-                );
-            }
-        };
-        self.finish_resolved_connect(&normalized, port, deadline, clock, ips)
+        self.connect_tcp_host_phased_with_resolver(host, port, deadline, None, clock, resolve)
+    }
+
+    /// Connects via the OS resolver once with a separate post-DNS connect budget.
+    pub fn connect_tcp_host_phased_recorded(
+        &mut self,
+        host: &str,
+        port: u16,
+        dns_deadline: Deadline,
+        connect_timeout_ns: u64,
+        clock: &mut impl ClockCap,
+    ) -> (IoResult<StreamHandle>, Option<Vec<IpAddr>>) {
+        self.connect_tcp_host_phased_with_resolver(
+            host,
+            port,
+            dns_deadline,
+            Some(connect_timeout_ns),
+            clock,
+            |h, p| {
+                let addrs = (h, p).to_socket_addrs().map_err(map_io_err)?;
+                let mut out = Vec::new();
+                for a in addrs {
+                    let ip = a.ip();
+                    if !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+                Ok(out)
+            },
+        )
     }
 
     /// Connects via the OS resolver once, returning any DNS lookup results for recording.
@@ -866,6 +922,11 @@ impl NetHandleCap for OsNet {
     fn listener_local_addr(&self, listener: ListenerHandle) -> IoResult<SocketAddr> {
         let l = self.listener_handles.get(listener.0)?;
         from_std_addr(l.local_addr().map_err(map_io_err)?)
+    }
+
+    fn stream_peer_addr(&self, stream: StreamHandle) -> IoResult<SocketAddr> {
+        let entry = self.stream_handles.get(stream.0)?;
+        from_std_addr(entry.stream.peer_addr().map_err(map_io_err)?)
     }
 
     fn accept_tcp(&mut self, listener: ListenerHandle) -> IoResult<(StreamHandle, SocketAddr)> {
@@ -1226,14 +1287,56 @@ impl ProcessCap for OsProcess {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(map_io_err)?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(stdin_data).map_err(map_io_err)?;
-        }
-        let output = child.wait_with_output().map_err(map_io_err)?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (out_bytes, err_bytes) = std::thread::scope(|s| {
+            let writer = s.spawn(move || {
+                if let Some(mut pipe) = stdin {
+                    if !stdin_data.is_empty() {
+                        // A child may exit before draining stdin; let exit status and stderr stand.
+                        if let Err(err) = pipe.write_all(stdin_data) {
+                            if err.kind() != io::ErrorKind::BrokenPipe {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+            let out_reader = s.spawn(move || -> io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                if let Some(mut pipe) = stdout {
+                    pipe.read_to_end(&mut buf)?;
+                }
+                Ok(buf)
+            });
+            let err_reader = s.spawn(move || -> io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                if let Some(mut pipe) = stderr {
+                    pipe.read_to_end(&mut buf)?;
+                }
+                Ok(buf)
+            });
+            let write_res = writer
+                .join()
+                .map_err(|_| IoError::new(IoErrorKind::Io, "stdin writer panicked"))?;
+            let out = out_reader
+                .join()
+                .map_err(|_| IoError::new(IoErrorKind::Io, "stdout reader panicked"))?
+                .map_err(map_io_err)?;
+            let err = err_reader
+                .join()
+                .map_err(|_| IoError::new(IoErrorKind::Io, "stderr reader panicked"))?
+                .map_err(map_io_err)?;
+            write_res.map_err(map_io_err)?;
+            Ok::<_, IoError>((out, err))
+        })?;
+        let status = child.wait().map_err(map_io_err)?;
         Ok(ProcessOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: output.stdout,
-            stderr: output.stderr,
+            exit_code: status.code().unwrap_or(-1),
+            stdout: out_bytes,
+            stderr: err_bytes,
         })
     }
 }

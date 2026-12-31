@@ -40,6 +40,7 @@ pub use session::{
     PreparedCallback, SwapReport, VerifyMode,
 };
 pub use shadow::{JitVerifyError, JitVerifyErrorKind, JIT_VERIFY_TRAP_CODE};
+pub use slime_tasks::monotonic_now_ns;
 pub use tiered::{TieredOptions, TieredSession, TieredStats};
 pub use watchpoint::{
     CowCheckpoint, CowMemory, WatchHit, WatchTarget, WriteBarrierLog, WriteRecord, COW_PAGE_SIZE,

@@ -754,6 +754,13 @@ pub trait NetHandleCap {
     }
     /// Queries the bound local address of `listener`.
     fn listener_local_addr(&self, listener: ListenerHandle) -> IoResult<SocketAddr>;
+    /// Queries the remote peer address of `stream`.
+    fn stream_peer_addr(&self, _stream: StreamHandle) -> IoResult<SocketAddr> {
+        Err(IoError::new(
+            IoErrorKind::NotSupported,
+            "stream_peer_addr unsupported by provider",
+        ))
+    }
     /// Accepts a pending connection, enforcing connection limits (`WouldBlock` if none).
     fn accept_tcp(&mut self, listener: ListenerHandle) -> IoResult<(StreamHandle, SocketAddr)>;
     /// Connects to `addr`, enforcing [`NetGrant`] and connection limits.

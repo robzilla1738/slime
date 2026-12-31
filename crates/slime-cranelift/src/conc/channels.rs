@@ -1,4 +1,182 @@
 use super::*;
+use crate::layout::{collection_slots, type_contains_table, CollectionHandle};
+use crate::shadow::{RegionKind, RetireReason};
+use slime_mir::MirIntrinsic;
+
+fn chan_send_elem_ty(module: &Module, fid: u32) -> Option<slime_mir::Type> {
+    match module.functions.get(fid as usize)?.intrinsic.as_ref()? {
+        MirIntrinsic::ChanSend { elem_ty }
+        | MirIntrinsic::ChanTrySendOwned { elem_ty }
+        | MirIntrinsic::ChanSendWait { elem_ty } => Some(elem_ty.clone()),
+        _ => None,
+    }
+}
+
+/// Detaches any owned collection trees reachable from `bytes` out of the sender's host maps
+/// so channel transfers move ownership across worker `JitHostState`s without stale handles.
+fn detach_chan_item(host: &mut JitHostState, elem_ty_fid: u32, bytes: Vec<u8>) -> Result<ChanItem, u32> {
+    if elem_ty_fid == u32::MAX {
+        return Ok(ChanItem { bytes, transfer: None });
+    }
+    let Some(elem_ty) = chan_send_elem_ty(&host.module, elem_ty_fid) else {
+        return Err(TrapCode::Panic as u32);
+    };
+    if let Err(code) = host.flush_table_borrows(None) {
+        return Err(code as u32);
+    }
+    let mut root_slots = Vec::new();
+    collection_slots(&host.module, &elem_ty, 0, &mut root_slots);
+    let mut pending = Vec::new();
+    for slot in &root_slots {
+        if let Err(code) = slot.collect(&bytes, &mut pending) {
+            return Err(code as u32);
+        }
+    }
+    let mut entries = HashMap::new();
+    while let Some(handle) = pending.pop() {
+        match handle {
+            CollectionHandle::Table(0) | CollectionHandle::Columns(0) => continue,
+            h if entries.contains_key(&h) => continue,
+            CollectionHandle::Table(id) => {
+                if let Some(buf) = host.buffers.remove(&id) {
+                    let st = buf.verify_canary(&mut host.shadow, &host.module);
+                    if st != 0 {
+                        return Err(st);
+                    }
+                    if let Err(code) = buf.owned_handles(&host.module, 0..buf.len, &mut pending) {
+                        return Err(code as u32);
+                    }
+                    host.memory_budget.release(buf.charged_bytes);
+                    host.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
+                    host.drop_pending_for(id, None);
+                    entries.insert(handle, DetachedCollection::Buffer(buf));
+                } else if let Some(tbl) = host.tables.remove(&id) {
+                    host.memory_budget.release(tbl.charged_bytes);
+                    host.drop_pending_for(id, None);
+                    entries.insert(handle, DetachedCollection::Table(tbl));
+                } else {
+                    return Err(TrapCode::StaleHandle as u32);
+                }
+            }
+            CollectionHandle::Columns(id) => {
+                let Some(mut cols) = host.columns.remove(&id) else {
+                    return Err(TrapCode::StaleHandle as u32);
+                };
+                host.memory_budget.release(cols.charged_bytes);
+                let st = cols.invalidate_bufs(&mut host.shadow, &host.module, RetireReason::Freed);
+                if st != 0 {
+                    return Err(st);
+                }
+                entries.insert(handle, DetachedCollection::Columns(cols));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Ok(ChanItem { bytes, transfer: None });
+    }
+    Ok(ChanItem {
+        bytes,
+        transfer: Some(Box::new(ChanTransfer { elem_ty, entries })),
+    })
+}
+
+/// Re-attaches detached collections under fresh handles in the receiving host and writes ABI bytes.
+fn attach_chan_item(host: &mut JitHostState, mut item: ChanItem, dst_ptr: *mut u8, elem_sz: u32) -> u32 {
+    if let Some(tr) = item.transfer {
+        let mut remap = HashMap::with_capacity(tr.entries.len());
+        for &key in tr.entries.keys() {
+            let new_id = match key {
+                CollectionHandle::Table(_) => {
+                    let id = host.next_table_handle;
+                    host.next_table_handle += 1;
+                    id
+                }
+                CollectionHandle::Columns(_) => {
+                    let id = host.next_columns_handle;
+                    host.next_columns_handle += 1;
+                    id
+                }
+            };
+            remap.insert(key, new_id);
+        }
+        let mut root_slots = Vec::new();
+        collection_slots(&host.module, &tr.elem_ty, 0, &mut root_slots);
+        for slot in &root_slots {
+            if let Err(code) = slot.rewrite(&mut item.bytes, &remap) {
+                return code as u32;
+            }
+        }
+        for (old_key, entry) in tr.entries {
+            let new_id = remap[&old_key];
+            match entry {
+                DetachedCollection::Buffer(mut buf) => {
+                    if buf.len > 0 && type_contains_table(&host.module, &buf.elem) {
+                        let mut slots = Vec::new();
+                        collection_slots(&host.module, &buf.elem, 0, &mut slots);
+                        let stride = buf.stride;
+                        let count = buf.len as usize;
+                        let data = buf.data.as_bytes_mut();
+                        for i in 0..count {
+                            let row = &mut data[i * stride..(i + 1) * stride];
+                            for slot in &slots {
+                                if let Err(code) = slot.rewrite(row, &remap) {
+                                    return code as u32;
+                                }
+                            }
+                        }
+                    }
+                    let charged = if host.memory_budget.is_active() { buf.charged_bytes } else { 0 };
+                    if charged > 0 {
+                        if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, charged) {
+                            return code as u32;
+                        }
+                    }
+                    buf.charged_bytes = charged;
+                    let used = buf.len as usize * buf.stride;
+                    let guard_id = buf.data.guard_id();
+                    let base = buf.data.as_mut_ptr() as usize;
+                    let (sid, epoch) = host.shadow.register_heap(
+                        guard_id,
+                        base,
+                        used,
+                        RegionKind::BufferData,
+                        true,
+                        true,
+                    );
+                    buf.shadow_id = sid;
+                    buf.shadow_epoch = epoch;
+                    host.buffers.insert(new_id, buf);
+                }
+                DetachedCollection::Table(mut tbl) => {
+                    let charged = if host.memory_budget.is_active() { tbl.charged_bytes } else { 0 };
+                    if charged > 0 {
+                        if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, charged) {
+                            return code as u32;
+                        }
+                    }
+                    tbl.charged_bytes = charged;
+                    tbl.instance.arena_id = new_id as u32;
+                    host.tables.insert(new_id, tbl);
+                }
+                DetachedCollection::Columns(mut cols) => {
+                    let charged = if host.memory_budget.is_active() { cols.charged_bytes } else { 0 };
+                    if charged > 0 {
+                        if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, charged) {
+                            return code as u32;
+                        }
+                    }
+                    cols.charged_bytes = charged;
+                    host.columns.insert(new_id, cols);
+                }
+            }
+        }
+    }
+    let n = (elem_sz as usize).min(item.bytes.len());
+    if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&item.bytes[..n])).is_none() {
+        return TrapCode::Panic as u32;
+    }
+    0
+}
 
 pub(crate) extern "C" fn rt_chan_new(ctx: *mut JitContext, cap: u64, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
@@ -40,6 +218,7 @@ pub(crate) extern "C" fn rt_chan_send(
     handle: u64,
     src_ptr: *const u8,
     elem_sz: u32,
+    elem_ty_fid: u32,
     out: *mut u8,
 ) -> u32 {
     with_host_mut(ctx, |host| {
@@ -48,8 +227,12 @@ pub(crate) extern "C" fn rt_chan_send(
         }
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
-        let Some(item) = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec()) else {
+        let Some(bytes) = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec()) else {
             return TrapCode::Panic as u32;
+        };
+        let item = match detach_chan_item(host, elem_ty_fid, bytes) {
+            Ok(it) => it,
+            Err(code) => return code,
         };
         let ok = matches!(ch.try_send(item), Ok(true));
         if ok {
@@ -65,22 +248,27 @@ pub(crate) extern "C" fn rt_chan_try_send_owned(
     handle: u64,
     src_ptr: *const u8,
     elem_sz: u32,
+    elem_ty_fid: u32,
     rej_ptr: *mut u8,
     out: *mut u8,
 ) -> u32 {
     with_host_mut(ctx, |host| {
-        let Some(item) = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec()) else {
+        let Some(bytes) = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec()) else {
             return TrapCode::Panic as u32;
         };
         if host.task_cancelled() {
-            let n = (elem_sz as usize).min(item.len());
-            if n > 0 && with_bytes_mut(rej_ptr, n, |dst| dst.copy_from_slice(&item[..n])).is_none() {
+            let n = (elem_sz as usize).min(bytes.len());
+            if n > 0 && with_bytes_mut(rej_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
                 return TrapCode::Panic as u32;
             }
             return if write_raw_u32(out, (-1i32) as u32) { 0 } else { TrapCode::Panic as u32 };
         }
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
+        let item = match detach_chan_item(host, elem_ty_fid, bytes) {
+            Ok(it) => it,
+            Err(code) => return code,
+        };
         let (code, rejected) = match ch.try_send_owned(item) {
             SendOwnedResult::Ok => {
                 notify.notify();
@@ -90,9 +278,9 @@ pub(crate) extern "C" fn rt_chan_try_send_owned(
             SendOwnedResult::Closed(v) => (-1i32, Some(v)),
         };
         if let Some(rej) = rejected {
-            let n = (elem_sz as usize).min(rej.len());
-            if n > 0 && with_bytes_mut(rej_ptr, n, |dst| dst.copy_from_slice(&rej[..n])).is_none() {
-                return TrapCode::Panic as u32;
+            let rc = attach_chan_item(host, rej, rej_ptr, elem_sz);
+            if rc != 0 {
+                return rc;
             }
         }
         if write_raw_u32(out, code as u32) { 0 } else { TrapCode::Panic as u32 }
@@ -114,10 +302,10 @@ pub(crate) extern "C" fn rt_chan_recv(
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
         match ch.try_recv() {
-            Ok(Some(bytes)) => {
-                let n = (elem_sz as usize).min(bytes.len());
-                if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
-                    return TrapCode::Panic as u32;
+            Ok(Some(item)) => {
+                let rc = attach_chan_item(host, item, dst_ptr, elem_sz);
+                if rc != 0 {
+                    return rc;
                 }
                 notify.notify();
                 if write_raw_u8(out, 1) { 0 } else { TrapCode::Panic as u32 }
@@ -144,10 +332,10 @@ pub(crate) extern "C" fn rt_chan_try_recv(
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
         let code = match ch.try_recv() {
-            Ok(Some(bytes)) => {
-                let n = (elem_sz as usize).min(bytes.len());
-                if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
-                    return TrapCode::Panic as u32;
+            Ok(Some(item)) => {
+                let rc = attach_chan_item(host, item, dst_ptr, elem_sz);
+                if rc != 0 {
+                    return rc;
                 }
                 notify.notify();
                 1u32
@@ -257,10 +445,11 @@ pub(crate) extern "C" fn rt_net_wait(
     loop {
         if chan_open {
             match ch.recv_state() {
-                RecvState::Item(bytes) => {
-                    let n = (elem_sz as usize).min(bytes.len());
-                    if n > 0 && with_bytes_mut(out_msg, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
-                        return TrapCode::Panic as u32;
+                RecvState::Item(item) => {
+                    let rc = with_host_mut(ctx, |host| attach_chan_item(host, item, out_msg, elem_sz))
+                        .unwrap_or(TrapCode::Panic as u32);
+                    if rc != 0 {
+                        return rc;
                     }
                     notify.notify();
                     return if write_raw_u32(out_kind, 2) { 0 } else { TrapCode::Panic as u32 };
@@ -420,13 +609,11 @@ pub(crate) extern "C" fn rt_net_wait(
                     // cannot be lost.
                     if chan_open {
                         match ch.recv_state() {
-                            RecvState::Item(bytes) => {
-                                let n = (elem_sz as usize).min(bytes.len());
-                                if n > 0
-                                    && with_bytes_mut(out_msg, n, |dst| dst.copy_from_slice(&bytes[..n]))
-                                        .is_none()
-                                {
-                                    return TrapCode::Panic as u32;
+                            RecvState::Item(item) => {
+                                let rc = with_host_mut(ctx, |host| attach_chan_item(host, item, out_msg, elem_sz))
+                                    .unwrap_or(TrapCode::Panic as u32);
+                                if rc != 0 {
+                                    return rc;
                                 }
                                 notify.notify();
                                 return if write_raw_u32(out_kind, 2) { 0 } else { TrapCode::Panic as u32 };
@@ -477,10 +664,10 @@ pub(crate) extern "C" fn rt_chan_recv_state(
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
         let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
         let code = match ch.recv_state() {
-            RecvState::Item(bytes) => {
-                let n = (elem_sz as usize).min(bytes.len());
-                if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
-                    return TrapCode::Panic as u32;
+            RecvState::Item(item) => {
+                let rc = attach_chan_item(host, item, dst_ptr, elem_sz);
+                if rc != 0 {
+                    return rc;
                 }
                 notify.notify();
                 1u32
@@ -522,10 +709,11 @@ pub(crate) extern "C" fn rt_chan_recv_wait(
         let cancelled = is_cancelled();
         let dl = (deadline_ns != u64::MAX).then_some(deadline_ns);
         match ch.poll_recv_wait(tid, dl, now, cancelled) {
-            RecvWaitState::Item(bytes) => {
-                let n = (elem_sz as usize).min(bytes.len());
-                if n > 0 && with_bytes_mut(dst_ptr, n, |dst| dst.copy_from_slice(&bytes[..n])).is_none() {
-                    return TrapCode::Panic as u32;
+            RecvWaitState::Item(item) => {
+                let rc = with_host_mut(ctx, |host| attach_chan_item(host, item, dst_ptr, elem_sz))
+                    .unwrap_or(TrapCode::Panic as u32);
+                if rc != 0 {
+                    return rc;
                 }
                 notify.notify();
                 break 1i32;
@@ -551,13 +739,19 @@ pub(crate) extern "C" fn rt_chan_send_wait(
     handle: u64,
     src_ptr: *const u8,
     elem_sz: u32,
+    elem_ty_fid: u32,
     deadline_ns: u64,
     rej_ptr: *mut u8,
     out: *mut u8,
 ) -> u32 {
     let Some((entry, fiber, tid, scope_failure, item, wait_slot)) = with_host_mut(ctx, |host| {
         let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
-        let item = with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec());
+        let item = if entry.is_some() {
+            with_bytes(src_ptr, elem_sz as usize, |b| b.to_vec())
+                .map(|bytes| detach_chan_item(host, elem_ty_fid, bytes))
+        } else {
+            None
+        };
         let fiber = host.parking_fiber().cloned();
         let tid = host.task_id();
         let wait_slot = host.wait_slot_for(tid);
@@ -566,7 +760,11 @@ pub(crate) extern "C" fn rt_chan_send_wait(
         return TrapCode::Panic as u32;
     };
     let Some((ch, notify)) = entry else { return TrapCode::StaleHandle as u32 };
-    let Some(item) = item else { return TrapCode::Panic as u32 };
+    let item = match item {
+        Some(Ok(it)) => it,
+        Some(Err(code)) => return code,
+        None => return TrapCode::Panic as u32,
+    };
     let is_cancelled = || {
         scope_failure.as_ref().is_some_and(|s| s.load(Ordering::Acquire) != 0)
             || fiber.as_ref().is_some_and(|f| f.is_cancelled())
@@ -583,6 +781,7 @@ pub(crate) extern "C" fn rt_chan_send_wait(
         SendWaitState::TimedOut(v) => (-2i32, Some(v)),
         SendWaitState::Cancelled(v) => (-3i32, Some(v)),
         SendWaitState::Pending => {
+            notify.notify();
             let mut last_seen = seen0;
             loop {
                 if is_cancelled() {
@@ -630,11 +829,163 @@ pub(crate) extern "C" fn rt_chan_send_wait(
         }
     };
     if let Some(rej) = rejected {
-        let n = (elem_sz as usize).min(rej.len());
-        if n > 0 && with_bytes_mut(rej_ptr, n, |dst| dst.copy_from_slice(&rej[..n])).is_none() {
-            return TrapCode::Panic as u32;
+        let rc = with_host_mut(ctx, |host| attach_chan_item(host, rej, rej_ptr, elem_sz))
+            .unwrap_or(TrapCode::Panic as u32);
+        if rc != 0 {
+            return rc;
         }
     }
+    if write_raw_u32(out, code as u32) { 0 } else { TrapCode::Panic as u32 }
+}
+
+pub(crate) extern "C" fn rt_chan_select_wait(
+    ctx: *mut JitContext,
+    chans_ptr: *const u8,
+    count: u64,
+    deadline_ns: u64,
+    out: *mut u8,
+) -> u32 {
+    static NEXT_START: AtomicU64 = AtomicU64::new(0);
+    let n = count as usize;
+    let Some(handles) = with_bytes(chans_ptr, n.saturating_mul(8), |b| {
+        b.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&arr| u64::from_ne_bytes(arr))
+            .collect::<Vec<_>>()
+    }) else {
+        return TrapCode::Panic as u32;
+    };
+    let (entries, fiber, tid, scope_failure, wait_slot, pool_wake, timer_hooks) =
+        match with_host_mut(ctx, |host| {
+            let map = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = Vec::with_capacity(n);
+            for &h in &handles {
+                if h == 0 {
+                    entries.push(None);
+                } else {
+                    match map.get(&h) {
+                        Some(entry) => entries.push(Some(entry.clone())),
+                        None => return Err(TrapCode::StaleHandle as u32),
+                    }
+                }
+            }
+            drop(map);
+            let fiber = host.parking_fiber().cloned();
+            let tid = host.task_id();
+            let wait_slot = host.wait_slot_for(tid);
+            let pool = host.sync.pool();
+            Ok((
+                entries,
+                fiber,
+                tid,
+                host.scope_failure.clone(),
+                wait_slot,
+                pool.wake_callback(),
+                pool.timer_hooks(),
+            ))
+        }) {
+            Some(Ok(v)) => v,
+            Some(Err(code)) => return code,
+            None => return TrapCode::Panic as u32,
+        };
+    let is_cancelled = || {
+        scope_failure.as_ref().is_some_and(|s| s.load(Ordering::Acquire) != 0)
+            || fiber.as_ref().is_some_and(|f| f.is_cancelled())
+    };
+    let start = if n == 0 {
+        0
+    } else {
+        (NEXT_START.fetch_add(1, Ordering::Relaxed) as usize) % n
+    };
+    let token = slime_tasks::compose::next_select_token();
+    let sel_notify = if fiber.is_none() {
+        Some(slime_tasks::SelectNotify::new())
+    } else {
+        None
+    };
+    struct SelectDetachGuard<'a> {
+        entries: &'a [Option<ChanEntry>],
+        token: u64,
+        has_sel: bool,
+        timer: Option<(u64, slime_tasks::sync::TimerCancelFn)>,
+    }
+    impl Drop for SelectDetachGuard<'_> {
+        fn drop(&mut self) {
+            if let Some((tid, cancel)) = self.timer.take() {
+                cancel(tid);
+            }
+            if self.has_sel {
+                for (ch, _) in self.entries.iter().flatten() {
+                    ch.detach_select_waiter(self.token);
+                }
+            }
+        }
+    }
+    let mut _net_guards = Vec::new();
+    let timer = if let Some(ref _f) = fiber {
+        for (_, notify) in entries.iter().flatten() {
+            notify.watch_net(tid);
+            _net_guards.push(NetWatchGuard { notify: Arc::clone(notify), task: tid });
+        }
+        if deadline_ns != u64::MAX {
+            let wake = Arc::clone(&pool_wake);
+            let timer_id = (timer_hooks.register)(
+                deadline_ns,
+                Arc::new(move |_| wake(tid)),
+            );
+            Some((timer_id, Arc::clone(&timer_hooks.cancel)))
+        } else {
+            None
+        }
+    } else if let Some(ref sn) = sel_notify {
+        for (ch, _) in entries.iter().flatten() {
+            ch.attach_select_waiter(token, Arc::clone(sn));
+        }
+        None
+    } else {
+        None
+    };
+    let _guard = SelectDetachGuard {
+        entries: &entries,
+        token,
+        has_sel: sel_notify.is_some(),
+        timer,
+    };
+    let label = format!("select({n} chans)");
+    let code = loop {
+        let seen = sel_notify.as_ref().map_or(0, |s| s.version());
+        let mut open = 0usize;
+        let mut ready = None;
+        for off in 0..n {
+            let idx = (start + off) % n;
+            let Some((ref ch, _)) = entries[idx] else { continue };
+            let st = ch.stats();
+            if st.len > 0 || st.send_waiters > 0 || st.closed {
+                ready = Some(idx as i32);
+                break;
+            }
+            open += 1;
+        }
+        if let Some(idx) = ready {
+            break idx;
+        }
+        if open == 0 {
+            break -1i32;
+        }
+        if is_cancelled() {
+            break -3i32;
+        }
+        let dl = (deadline_ns != u64::MAX).then_some(deadline_ns);
+        if dl.is_some_and(|d| monotonic_now_ns() >= d) {
+            break -2i32;
+        }
+        if let Some(ref f) = fiber {
+            yield_slot_wait(f, wait_slot.as_deref(), &label, dl.is_some(), false);
+        } else if let Some(ref sn) = sel_notify {
+            let _ = sn.wait_since(seen, dl);
+        }
+    };
     if write_raw_u32(out, code as u32) { 0 } else { TrapCode::Panic as u32 }
 }
 
@@ -645,6 +996,24 @@ pub(crate) extern "C" fn rt_chan_close(ctx: *mut JitContext, handle: u64) -> u32
         ch.close(None);
         notify.notify();
         0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(crate) extern "C" fn rt_chan_stat(ctx: *mut JitContext, handle: u64, field: u64, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        let entry = host.sync.chans.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+        let Some((ch, _)) = entry else { return TrapCode::StaleHandle as u32 };
+        let st = ch.stats();
+        let val = match field {
+            0 => st.len as u64,
+            1 => st.cap as u64,
+            2 => u64::from(st.closed),
+            3 => st.send_waiters as u64,
+            4 => st.recv_waiters as u64,
+            _ => return TrapCode::Panic as u32,
+        };
+        if write_raw_u64(out, val) { 0 } else { TrapCode::Panic as u32 }
     })
     .unwrap_or(TrapCode::Panic as u32)
 }

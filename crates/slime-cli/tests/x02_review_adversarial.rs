@@ -65,12 +65,12 @@ struct SlmdEvent<'a> {
 impl SlmdBuilder {
     fn new() -> Self {
         let mut data = Vec::from(*b"SLMD");
-        data.extend(1u32.to_ne_bytes());
+        data.extend(2u32.to_ne_bytes());
         Self(data)
     }
 
     fn push(&mut self, ev: SlmdEvent<'_>) {
-        let mut rec = [0u8; 224];
+        let mut rec = [0u8; 1120];
         rec[..4].copy_from_slice(&ev.kind.to_ne_bytes());
         rec[4..8].copy_from_slice(&ev.mods.to_ne_bytes());
         rec[8..12].copy_from_slice(&ev.key.to_ne_bytes());

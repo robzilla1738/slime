@@ -1,0 +1,12 @@
+use std.io_stream.{FileWriter, FileReader}
+
+pub fn main() uses { Fs } {
+    let Ok(mut w) = FileWriter.create("stream_check.bin") else { assert false; return }
+    assert w.write_all("slime".as_bytes()).is_ok()
+    assert w.close().is_ok()
+    let Ok(mut r) = FileReader.open("stream_check.bin") else { assert false; return }
+    let mut buf: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 0u8]
+    let Ok(n) = r.read_bytes(mut buf.as_mut_slice()) else { assert false; return }
+    assert r.close().is_ok()
+    assert n == 5usize && buf[0usize] == 115u8 && buf[4usize] == 101u8
+}

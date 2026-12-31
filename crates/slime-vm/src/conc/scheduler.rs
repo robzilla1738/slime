@@ -131,6 +131,8 @@ pub(crate) struct VmSchedScope {
     pub(crate) owner_task: u32,
     pub(crate) limit: Option<usize>,
     pub(crate) running_limit: Option<usize>,
+    pub(crate) deadline_ns: Option<u64>,
+    pub(crate) timed_out: bool,
     pub(crate) live: usize,
     pub(crate) admitted: u64,
     pub(crate) cancelled: bool,
@@ -149,6 +151,8 @@ impl VmSchedScope {
             owner_task,
             limit,
             running_limit: None,
+            deadline_ns: None,
+            timed_out: false,
             live: 0,
             admitted: 0,
             cancelled: false,
@@ -284,12 +288,24 @@ impl VmScheduler {
             WaitPayload::NetWait(nw) => Some(nw.chan),
             _ => None,
         };
+        let select_chans = match &wait.payload {
+            WaitPayload::Select(chans) => Some(chans.clone()),
+            _ => None,
+        };
         task.committed = Some(Box::new(outcome));
         task.wait = Some(wait);
         task.wait_kind = ParkedWaitKind::None;
         self.remove_timer(tid, dl);
         if matches!(kind, ParkedWaitKind::Socket | ParkedWaitKind::NetWait) {
             self.remove_net_waiter(tid, chan_opt);
+        } else if let Some(chans) = select_chans {
+            for ch in chans {
+                if ch != 0 {
+                    if let Some(list) = self.chan_net_waiters.get_mut(&ch) {
+                        list.retain(|&id| id != tid);
+                    }
+                }
+            }
         }
         if kind == ParkedWaitKind::Slot || kind == ParkedWaitKind::Join {
             if let Some(t) = self.tasks.get_mut(&tid) {
@@ -347,6 +363,18 @@ impl<'m> Vm<'m> {
         };
         if let Some(waiters) = sched.chan_net_waiters.remove(&chan) {
             for tid in waiters {
+                let select_idx = sched.tasks.get(&tid).and_then(|t| {
+                    if t.committed.is_some() || t.wait_kind != ParkedWaitKind::Select {
+                        return None;
+                    }
+                    let w = t.wait.as_ref()?;
+                    let WaitPayload::Select(chans) = &w.payload else { return None };
+                    chans.iter().position(|&c| c == chan).map(|i| i as i32)
+                });
+                if let Some(idx) = select_idx {
+                    sched.commit_outcome(tid, WaitOutcome::ChanSelectReady(idx));
+                    continue;
+                }
                 if let Some(t) = sched.tasks.get_mut(&tid) {
                     if t.committed.is_none() && t.wait_kind == ParkedWaitKind::NetWait {
                         t.polled_at_gen = 0;
@@ -414,6 +442,7 @@ impl<'m> Vm<'m> {
         let owner = self.task_id;
         let limit = self.task_scopes.get(&sid).and_then(|s| s.limit);
         let rlim = self.task_scopes.get(&sid).and_then(|s| s.running_limit);
+        let dl = self.task_scopes.get(&sid).and_then(|s| s.deadline_ns);
         if let Some(sched) = self.scheduler.as_mut() {
             let entry = sched
                 .scopes
@@ -421,6 +450,7 @@ impl<'m> Vm<'m> {
                 .or_insert_with(|| VmSchedScope::new(owner, limit));
             entry.limit = limit;
             entry.running_limit = rlim;
+            entry.deadline_ns = dl;
         }
     }
 
@@ -717,7 +747,7 @@ impl<'m> Vm<'m> {
         self.task_id = target;
     }
 
-    fn cancel_scope_recursive(&mut self, scope_id: u64) {
+    pub(crate) fn cancel_scope_recursive(&mut self, scope_id: u64) {
         let mut stack = vec![scope_id];
         let mut wake_chan_recv = Vec::new();
         let mut wake_chan_send = Vec::new();
@@ -766,7 +796,7 @@ impl<'m> Vm<'m> {
                         ParkedWaitKind::NetWait | ParkedWaitKind::Socket => {
                             wake_net.push(cid);
                         }
-                        ParkedWaitKind::Timer | ParkedWaitKind::Slot | ParkedWaitKind::Join => {
+                        ParkedWaitKind::Timer | ParkedWaitKind::Slot | ParkedWaitKind::Join | ParkedWaitKind::Select => {
                             wake_other.push((cid, kind));
                         }
                         ParkedWaitKind::None => {}
@@ -828,6 +858,9 @@ impl<'m> Vm<'m> {
                 }
                 ParkedWaitKind::Timer => {
                     sched.commit_outcome(cid, WaitOutcome::TimerFired);
+                }
+                ParkedWaitKind::Select => {
+                    sched.commit_outcome(cid, WaitOutcome::ChanSelectReady(-3));
                 }
                 ParkedWaitKind::Join => {
                     if let Some(t) = sched.tasks.get_mut(&cid) {
@@ -981,7 +1014,11 @@ impl<'m> Vm<'m> {
                     WaitPayload::NetWait(nw) => Some(nw.chan),
                     _ => None,
                 };
-                (w.kind, w.deadline_ns, chan_opt)
+                let select_chans = match &w.payload {
+                    WaitPayload::Select(chans) => Some(chans.clone()),
+                    _ => None,
+                };
+                (w.kind, w.deadline_ns, chan_opt, select_chans)
             });
             task.saved_frames = None;
             let discard = if !task.started {
@@ -994,10 +1031,18 @@ impl<'m> Vm<'m> {
                 task.pending_trap = Some(rc);
             }
             let sid = task.scope_id;
-            if let Some((kind, dl, chan_opt)) = wait_cleanup {
+            if let Some((kind, dl, chan_opt, select_chans)) = wait_cleanup {
                 sched.remove_timer(tid, dl);
                 if matches!(kind, ParkedWaitKind::Socket | ParkedWaitKind::NetWait) {
                     sched.remove_net_waiter(tid, chan_opt);
+                } else if let Some(chans) = select_chans {
+                    for ch in chans {
+                        if ch != 0 {
+                            if let Some(list) = sched.chan_net_waiters.get_mut(&ch) {
+                                list.retain(|&id| id != tid);
+                            }
+                        }
+                    }
                 }
             }
             (sid, discard)
@@ -1096,7 +1141,11 @@ impl<'m> Vm<'m> {
                 return Ok(());
             }
             let joiners: Vec<u32> = std::mem::take(&mut scope.join_waiters);
-            let trap_rc = scope.traps.first_key_value().map(|(_, &rc)| rc).unwrap_or(0);
+            let trap_rc = scope
+                .traps
+                .first_key_value()
+                .map(|(_, &rc)| rc)
+                .unwrap_or(if scope.timed_out { 3 } else { 0 });
             let cleanups = if (trap_rc != 0 || scope.cancelled) && !scope.cleanups_run {
                 scope.cleanups_run = true;
                 scope.cleanups.drain(..).rev().collect()
@@ -1229,6 +1278,63 @@ impl<'m> Vm<'m> {
                         WaitPayload::ChanRecv { out_ref },
                     ),
                 );
+                Ok(())
+            }
+            ParkRequest::ChanSelectWait { chans, deadline_ns, dst, next, span } => {
+                let mut open = 0usize;
+                let mut immediate = None;
+                let start = if chans.is_empty() { 0 } else { (tid as usize) % chans.len() };
+                for off in 0..chans.len() {
+                    let i = (start + off) % chans.len();
+                    let ch_id = chans[i];
+                    if ch_id == 0 {
+                        continue;
+                    }
+                    let Some(ch) = self.chans.get(&ch_id) else {
+                        return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, ch_id, 0, "Chan dropped", span));
+                    };
+                    if !ch.buf.is_empty() || !ch.send_waiters.is_empty() || ch.closed {
+                        immediate = Some(i as i32);
+                        break;
+                    }
+                    open += 1;
+                }
+                if immediate.is_none() {
+                    if open == 0 {
+                        immediate = Some(-1);
+                    } else if cancelled {
+                        immediate = Some(-3);
+                    } else if deadline_ns <= now {
+                        immediate = Some(-2);
+                    }
+                }
+                if let Some(idx) = immediate {
+                    self.finish_wait_resume(
+                        out_ref_dst(WaitPayload::Select(chans), dst, next, span),
+                        WaitOutcome::ChanSelectReady(idx),
+                        tracer,
+                    )?;
+                    return Ok(());
+                }
+                if let Some(sched) = self.scheduler.as_mut() {
+                    for &ch_id in &chans {
+                        if ch_id != 0 {
+                            let list = sched.chan_net_waiters.entry(ch_id).or_default();
+                            if !list.contains(&tid) {
+                                list.push(tid);
+                            }
+                        }
+                    }
+                }
+                self.suspend_current(WaitState::from_dst(
+                    ParkedWaitKind::Select,
+                    0,
+                    deadline_ns,
+                    dst,
+                    next,
+                    span,
+                    WaitPayload::Select(chans),
+                ));
                 Ok(())
             }
             ParkRequest::ChanSendWait { chan, value, deadline_ns, rej_ref, dst, next, span } => {
@@ -1551,16 +1657,26 @@ impl<'m> Vm<'m> {
             }
             ParkRequest::TaskScopeJoin { scope: sid, dst, next, span } => {
                 self.ensure_sched_scope(sid);
-                let immediate = {
+                let (now, _) = self.current_now_ns(caps);
+                let (expired_now, dl_ns, immediate) = {
                     let sched = self.scheduler.as_mut().expect("sched");
                     let sc = sched.scopes.get_mut(&sid).expect("scope");
-                    if sc.live == 0 && sc.pending_admission.is_empty() {
-                        Some(sc.traps.first_key_value().map(|(_, &rc)| rc).unwrap_or(0))
+                    let dl = sc.deadline_ns;
+                    let expired = dl.is_some_and(|d| now >= d);
+                    if expired {
+                        sc.timed_out = true;
+                    }
+                    let imm = if sc.live == 0 && sc.pending_admission.is_empty() {
+                        Some(sc.traps.first_key_value().map(|(_, &rc)| rc).unwrap_or(if sc.timed_out { 3 } else { 0 }))
                     } else {
                         sc.join_waiters.push(tid);
                         None
-                    }
+                    };
+                    (expired, dl.unwrap_or(u64::MAX), imm)
                 };
+                if expired_now && immediate.is_none() {
+                    self.cancel_scope_recursive(sid);
+                }
                 if let Some(rc) = immediate {
                     self.free_count += 1;
                     self.task_scopes.remove(&sid);
@@ -1574,7 +1690,7 @@ impl<'m> Vm<'m> {
                     self.suspend_current(WaitState::from_dst(
                         ParkedWaitKind::Join,
                         sid,
-                        u64::MAX,
+                        if expired_now { u64::MAX } else { dl_ns },
                         dst,
                         next,
                         span,
@@ -1843,6 +1959,7 @@ impl<'m> Vm<'m> {
                 Value::I32(rc)
             }
             (WaitPayload::Slot(_), WaitOutcome::SlotAdmitted(tid)) => Value::U64(tid),
+            (WaitPayload::Select(_), WaitOutcome::ChanSelectReady(idx)) => Value::I32(idx),
             (WaitPayload::Socket(args), WaitOutcome::SocketDone(res)) => {
                 let slice_target = args.slice_target.map(|(r, s, l)| (r.into_target(), s, l));
                 self.finish_socket_resume(slice_target, dst, span, res, tracer)?;
@@ -2526,6 +2643,31 @@ impl<'m> Vm<'m> {
                 ParkedWaitKind::Timer => {
                     if let Some(sched) = self.scheduler.as_mut() {
                         sched.commit_outcome(tid, WaitOutcome::TimerFired);
+                    }
+                }
+                ParkedWaitKind::Select => {
+                    if let Some(sched) = self.scheduler.as_mut() {
+                        sched.commit_outcome(tid, WaitOutcome::ChanSelectReady(-2));
+                    }
+                }
+                ParkedWaitKind::Join => {
+                    let (should_cancel, ready_rc) = if let Some(sc) =
+                        self.scheduler.as_mut().and_then(|s| s.scopes.get_mut(&target))
+                    {
+                        sc.timed_out = true;
+                        let rc = (sc.live == 0 && sc.pending_admission.is_empty()).then(|| {
+                            sc.traps.first_key_value().map(|(_, &rc)| rc).unwrap_or(3)
+                        });
+                        (rc.is_none(), rc)
+                    } else {
+                        (false, Some(0))
+                    };
+                    if let Some(rc) = ready_rc {
+                        if let Some(sched) = self.scheduler.as_mut() {
+                            sched.commit_outcome(tid, WaitOutcome::ScopeJoined(rc));
+                        }
+                    } else if should_cancel {
+                        self.cancel_scope_recursive(target);
                     }
                 }
                 _ => {}

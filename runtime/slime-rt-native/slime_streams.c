@@ -338,6 +338,7 @@ int slime_line_reader_next(SlimeLineReader *r, SlimeLineView *out) {
     }
     memset(out, 0, sizeof(*out));
     uint64_t line_start = r->byte_offset;
+    uint64_t end_off = 0;
     size_t line_len = 0;
     int pending_cr = 0;
     int overflowed = 0;
@@ -406,19 +407,14 @@ int slime_line_reader_next(SlimeLineReader *r, SlimeLineView *out) {
                 return SLIME_STREAM_ERR_TOO_LONG;
             }
             /* Strip CR from CRLF (works even at exact line_cap or split across 1-byte chunks). */
-            uint64_t end_off = r->byte_offset - 1u;
+            end_off = r->byte_offset - 1u;
             if (pending_cr) {
                 end_off -= 1u;
             } else if (line_len > 0 && r->line_buf[line_len - 1u] == '\r') {
                 line_len -= 1u;
                 end_off -= 1u;
             }
-            out->data = r->line_buf;
-            out->len = line_len;
-            out->line_num = r->line_num;
-            out->byte_start = line_start;
-            out->byte_end = end_off;
-            return SLIME_STREAM_OK;
+            goto emit_line;
         }
     }
 
@@ -432,11 +428,13 @@ int slime_line_reader_next(SlimeLineReader *r, SlimeLineView *out) {
         out->byte_end = r->byte_offset;
         return SLIME_STREAM_ERR_TOO_LONG;
     }
+    end_off = r->byte_offset;
+emit_line:
     out->data = r->line_buf;
     out->len = line_len;
     out->line_num = r->line_num;
     out->byte_start = line_start;
-    out->byte_end = r->byte_offset;
+    out->byte_end = end_off;
     return SLIME_STREAM_OK;
 }
 

@@ -102,3 +102,48 @@ int slime_slimerun_encode(
     size_t *out_len
 );
 int slime_slimerun_verify_checksum(const uint8_t *buf, size_t len);
+
+/* W01 lock-free per-core multicore sync recorder (64 B CompactSyncRecord + SLMMCRR1 raw dump). */
+#define SLIME_MCR_RAW_MAGIC "SLMMCRR1"
+#define SLIME_MCR_MAX_CORES 1024u
+
+enum {
+    SLIME_MCR_CHAN_SEND = 1u,
+    SLIME_MCR_CHAN_RECV = 2u,
+    SLIME_MCR_CHAN_CLOSE = 5u,
+    SLIME_MCR_CHAN_CANCEL = 9u,
+    SLIME_MCR_LOCK_ACQUIRE = 10u,
+    SLIME_MCR_LOCK_RELEASE = 11u,
+    SLIME_MCR_TASK_SPAWN = 18u,
+    SLIME_MCR_TASK_TRAP = 22u,
+    SLIME_MCR_OUTCOME_OK = 1u,
+    SLIME_MCR_OUTCOME_CANCELLED = 6u,
+    SLIME_MCR_OUTCOME_TRAP = 10u
+};
+
+typedef struct {
+    uint64_t core_seq, resource_seq, msg_id, value, outcome_data, dep_seq;
+    uint32_t dep_core, resource_id, task_id, meta;
+} slime_mcr_record_t;
+
+typedef struct {
+    _Alignas(64) uint32_t core_id;
+    uint64_t next_seq, dropped;
+    size_t len, cap;
+    slime_mcr_record_t *records;
+} slime_mcr_core_t;
+
+typedef struct {
+    uint32_t core_count;
+    void *cores_raw;
+    slime_mcr_core_t *cores;
+    _Atomic uint64_t dropped_overflow;
+} slime_mcr_t;
+
+int slime_mcr_init(slime_mcr_t *m, uint32_t core_count, size_t cap_per_core);
+void slime_mcr_destroy(slime_mcr_t *m);
+void slime_mcr_record(slime_mcr_t *m, uint32_t core_id, uint64_t resource_seq, uint32_t task_id,
+    uint32_t resource_id, uint8_t kind, uint8_t outcome_tag, uint64_t outcome_data,
+    uint64_t msg_id, uint64_t value, int has_dep, uint32_t dep_core, uint64_t dep_seq,
+    uint32_t trusted_sym_id, uint64_t *out_core_seq);
+int slime_mcr_encode_raw(const slime_mcr_t *m, uint8_t **out_buf, size_t *out_len);

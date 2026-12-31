@@ -610,8 +610,99 @@ static void test_deterministic_trap_selection(void) {
     printf("[c11] deterministic lowest-task-id trap selection: PASS\n");
 }
 
+typedef struct {
+    slime_chan_t *ch;
+    uint64_t val;
+    int rc;
+} xpool_chan_ctx_t;
+
+static slime_task_poll_t xpool_recv_fiber(slime_task_frame_t *f, void *ctx) {
+    (void)f;
+    xpool_chan_ctx_t *xc = (xpool_chan_ctx_t *)ctx;
+    xc->rc = slime_chan_recv_wait_blocking(xc->ch, slime_monotonic_now_ns() + 5000000000ULL, &xc->val);
+    return SLIME_POLL_COMPLETED;
+}
+
+static slime_task_poll_t xpool_send_fiber(slime_task_frame_t *f, void *ctx) {
+    (void)f;
+    xpool_chan_ctx_t *xc = (xpool_chan_ctx_t *)ctx;
+    xc->rc = slime_chan_send_wait_blocking(xc->ch, &xc->val, slime_monotonic_now_ns() + 5000000000ULL, NULL);
+    return SLIME_POLL_COMPLETED;
+}
+
+static void test_cross_pool_channel_blocking(void) {
+    slime_task_pool_t *pa = slime_task_pool_create(2, NULL, NULL);
+    slime_task_pool_t *pb = slime_task_pool_create(2, NULL, NULL);
+    slime_chan_t *buf = slime_chan_create(pa, 1, sizeof(uint64_t), "xpool_buf");
+    slime_chan_t *rdv = slime_chan_create_rendezvous(pa, sizeof(uint64_t), "xpool_rdv");
+    assert(pa && pb && buf && rdv);
+
+    const struct timespec pause = { 0, 1000000L };
+
+    /* Buffered: pool_B fiber blocks in recv until pool_A fiber sends. */
+    slime_task_scope_t *sa = slime_task_scope_create(pa);
+    slime_task_scope_t *sb = slime_task_scope_create(pb);
+    xpool_chan_ctx_t rctx = { buf, 0, 0 }, sctx = { buf, 0x51a7eULL, 0 };
+    assert(slime_task_scope_spawn_fiber(sb, 0, "xb_recv", xpool_recv_fiber, &rctx));
+    while (slime_chan_waiter_count(buf) == 0) nanosleep(&pause, NULL);
+    assert(slime_task_scope_spawn_fiber(sa, 0, "xa_send", xpool_send_fiber, &sctx));
+    assert(slime_task_scope_join_all(sb, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(slime_task_scope_join_all(sa, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(rctx.rc == 1 && rctx.val == 0x51a7eULL && sctx.rc == 1);
+    slime_task_scope_destroy(sb);
+    slime_task_scope_destroy(sa);
+
+    /* Buffered full: pool_B fiber blocks in send until pool_A fiber drains both. */
+    uint64_t fill = 0x1111ULL;
+    assert(slime_chan_try_send(buf, &fill) == 1);
+    sa = slime_task_scope_create(pa);
+    sb = slime_task_scope_create(pb);
+    xpool_chan_ctx_t s2 = { buf, 0x2222ULL, 0 }, r1 = { buf, 0, 0 }, r2 = { buf, 0, 0 };
+    assert(slime_task_scope_spawn_fiber(sb, 0, "xb_send", xpool_send_fiber, &s2));
+    while (slime_chan_waiter_count(buf) == 0) nanosleep(&pause, NULL);
+    assert(slime_task_scope_spawn_fiber(sa, 0, "xa_r1", xpool_recv_fiber, &r1));
+    assert(slime_task_scope_join_all(sb, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(slime_task_scope_spawn_fiber(sa, 0, "xa_r2", xpool_recv_fiber, &r2));
+    assert(slime_task_scope_join_all(sa, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(s2.rc == 1 && r1.rc == 1 && r2.rc == 1 && (r1.val ^ r2.val) == (0x1111ULL ^ 0x2222ULL));
+    slime_task_scope_destroy(sb);
+    slime_task_scope_destroy(sa);
+
+    /* Rendezvous: pool_B recv/send paired with pool_A send/recv. */
+    sa = slime_task_scope_create(pa);
+    sb = slime_task_scope_create(pb);
+    xpool_chan_ctx_t rr = { rdv, 0, 0 }, rs = { rdv, 0x3333ULL, 0 };
+    assert(slime_task_scope_spawn_fiber(sb, 0, "xb_rdv_r", xpool_recv_fiber, &rr));
+    while (slime_chan_waiter_count(rdv) == 0) nanosleep(&pause, NULL);
+    assert(slime_task_scope_spawn_fiber(sa, 0, "xa_rdv_s", xpool_send_fiber, &rs));
+    assert(slime_task_scope_join_all(sb, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(slime_task_scope_join_all(sa, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(rr.rc == 1 && rr.val == 0x3333ULL && rs.rc == 1);
+    slime_task_scope_destroy(sb);
+    slime_task_scope_destroy(sa);
+
+    sa = slime_task_scope_create(pa);
+    sb = slime_task_scope_create(pb);
+    xpool_chan_ctx_t ss = { rdv, 0x4444ULL, 0 }, sr = { rdv, 0, 0 };
+    assert(slime_task_scope_spawn_fiber(sb, 0, "xb_rdv_s", xpool_send_fiber, &ss));
+    while (slime_chan_waiter_count(rdv) == 0) nanosleep(&pause, NULL);
+    assert(slime_task_scope_spawn_fiber(sa, 0, "xa_rdv_r", xpool_recv_fiber, &sr));
+    assert(slime_task_scope_join_all(sb, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(slime_task_scope_join_all(sa, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(ss.rc == 1 && sr.rc == 1 && sr.val == 0x4444ULL);
+    slime_task_scope_destroy(sb);
+    slime_task_scope_destroy(sa);
+
+    slime_chan_destroy(rdv);
+    slime_chan_destroy(buf);
+    slime_task_pool_destroy(pb);
+    slime_task_pool_destroy(pa);
+    printf("[c11] cross-pool blocking channel recv/send: PASS\n");
+}
+
 int main(void) {
     test_worker_cannot_destroy_borrowed_pool();
+    test_cross_pool_channel_blocking();
     test_cancel_with_borrow();
     test_100k_parked();
     test_par_for_bit_exact();

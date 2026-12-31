@@ -161,7 +161,7 @@ status = "works"
 id = "feature.grammar_modules_aliases"
 kind = "feature"
 name = "Modules, imports and aliases"
-spec = ["01#2", "01#2.1"]
+spec = ["01#2", "01#2.1", "06#1"]
 description = "Inline modules and use aliases preserve type identity."
 [rows.cells.vm]
 program = "conformance/cases/feature/grammar_modules_aliases.slime"
@@ -769,7 +769,7 @@ status = "works"
 id = "feature.map_set_deterministic"
 kind = "feature"
 name = "Deterministic Map/Set and entry API"
-spec = ["02#6", "00#1", "04#5"]
+spec = ["02#6", "00#1", "04#5", "06#2"]
 description = "Insertion order, str lookup, entry and removal."
 [rows.cells.vm]
 program = "conformance/cases/feature/map_set_deterministic.slime"
@@ -788,7 +788,7 @@ status = "works"
 id = "feature.no_alloc_pure"
 kind = "feature"
 name = "@no_alloc transitive allocation checks"
-spec = ["02#6"]
+spec = ["02#6", "02#7"]
 description = "Pure allocation-free function compiles."
 [rows.cells.vm]
 program = "conformance/cases/feature/no_alloc_pure.slime"
@@ -902,7 +902,7 @@ status = "works"
 id = "feature.caps_runtime_grants"
 kind = "feature"
 name = "Runtime grants for files and effects"
-spec = ["04#runtime-grants", "04#rooted-files-in-0-0-8"]
+spec = ["04#runtime-grants", "04#rooted-files-in-0-0-8", "06#4"]
 description = "File access uses the runtime grant."
 [rows.cells.vm]
 program = "conformance/cases/feature/caps_runtime_grants.slime"
@@ -1187,7 +1187,7 @@ status = "refused:E_LINEAR_UNCONSUMED"
 id = "feature.refusal_no_alloc_heap"
 kind = "feature"
 name = "Refuse heap allocation in @no_alloc"
-spec = ["02#6"]
+spec = ["02#6", "02#7.3"]
 description = "Vec allocation inside @no_alloc is refused."
 [rows.cells.vm]
 program = "conformance/cases/feature/refusal_no_alloc_heap.slime"
@@ -1334,6 +1334,139 @@ status = "refused:E0319"
 [rows.cells.wasm]
 program = "conformance/cases/feature/refusal_literal_width.slime"
 status = "refused:E0319"
+
+[[rows]]
+id = "feature.zst_layout"
+kind = "feature"
+name = "Zero-sized types ((), empty struct, [ZST; N], Vec<ZST>)"
+spec = ["02#7", "02#7.2"]
+description = "Empty structs, unit, fixed arrays of ZSTs, and Vec<ZST> compile and preserve length across all backends."
+[rows.cells.vm]
+program = "conformance/cases/feature/zst_layout.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/zst_layout.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/zst_layout.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/zst_layout.slime"
+status = "works"
+
+[[rows]]
+id = "feature.portable_tools_subset"
+kind = "feature"
+name = "Portable zero-capability tools subset (std.path, std.compress)"
+spec = ["06#3"]
+description = "Pure std.path normalization and std.compress CRC-32 execute identically with zero host capabilities."
+[rows.cells.vm]
+program = "conformance/cases/feature/portable_tools_subset.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/portable_tools_subset.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/portable_tools_subset.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/portable_tools_subset.slime"
+status = "works"
+
+[[rows]]
+id = "feature.stream_freestanding"
+kind = "feature"
+name = "Freestanding @no_alloc byte streams (std.stream)"
+spec = ["07#1", "07#1.1"]
+description = "SliceReader and SliceWriter operate under @no_alloc with zero-copy borrowed reads."
+[rows.cells.vm]
+program = "conformance/cases/feature/stream_freestanding.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/stream_freestanding.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/stream_freestanding.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/stream_freestanding.slime"
+status = "works"
+
+[[rows]]
+id = "feature.io_stream_caps"
+kind = "feature"
+name = "Capability-gated I/O streams (std.io_stream)"
+spec = ["07#1.2"]
+description = "FileWriter and FileReader perform capability-gated Fs streaming I/O (TRAP_14 on standalone Wasm)."
+[rows.cells.vm]
+program = "conformance/cases/feature/io_stream_caps.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/io_stream_caps.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/io_stream_caps.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/io_stream_caps.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "feature.utf8_segmentation"
+kind = "feature"
+name = "Bytes, Unicode scalar values, and grapheme clusters (std.utf8)"
+spec = ["07#2"]
+description = "text_metrics_slice distinguishes UTF-8 byte length, scalar count, and extended grapheme clusters."
+[rows.cells.vm]
+program = "conformance/cases/feature/utf8_segmentation.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/utf8_segmentation.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/utf8_segmentation.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/utf8_segmentation.slime"
+status = "works"
+
+[[rows]]
+id = "feature.codec_limits_and_borrowing"
+kind = "feature"
+name = "Zero-copy borrowing and bounded codec validation (std.stream, std.json)"
+spec = ["07#3", "07#4"]
+description = "SliceReader.read_borrowed borrows without copying and fast_validate_json rejects excessive depth and malformed syntax."
+[rows.cells.vm]
+program = "conformance/cases/feature/codec_limits_and_borrowing.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/codec_limits_and_borrowing.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/codec_limits_and_borrowing.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/codec_limits_and_borrowing.slime"
+status = "works"
+
+[[rows]]
+id = "feature.streaming_codecs_example"
+kind = "feature"
+name = "Streaming and codecs quick example (std.utf8, std.stream, std.json)"
+spec = ["07#5"]
+description = "Executes the combined UTF-8 metrics, SliceReader borrow, and JSON validator example from spec 07 section 5."
+[rows.cells.vm]
+program = "conformance/cases/feature/streaming_codecs_example.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/feature/streaming_codecs_example.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/feature/streaming_codecs_example.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/feature/streaming_codecs_example.slime"
+status = "works"
 
 [[rows]]
 id = "library.op.1"
@@ -2677,7 +2810,7 @@ program = "conformance/cases/op/408_chan_recv_wait.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/op/408_chan_recv_wait.slime"
-status = "refused:E0426"
+status = "works"
 
 [[rows]]
 id = "library.op.409"
@@ -2698,7 +2831,7 @@ program = "conformance/cases/op/409_chan_send_wait.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/op/409_chan_send_wait.slime"
-status = "refused:E0426"
+status = "works"
 
 [[rows]]
 id = "library.op.410"
@@ -19228,6 +19361,48 @@ program = "conformance/cases/library/builtin__Net.tcp_connect_host.cap.slime"
 status = "refused:TRAP_14"
 
 [[rows]]
+id = "library.builtin.Net.tcp_connect_host_phased.cap"
+kind = "library"
+name = "Net.tcp_connect_host_phased(host: str, port: u32, dns_deadline_ns: u64, connect_timeout_ns: u64) -> Result<TcpStream, IoError>"
+contract_key = "builtin.Net.tcp_connect_host_phased.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Net.tcp_connect_host_phased.cap"
+spec = ["04#1"]
+description = "Resolves a granted hostname under dns_deadline_ns, blocks private/non-global IPs, then connects with a fresh relative connect_timeout_ns budget."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Net.tcp_connect_host_phased.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Net.tcp_connect_host_phased.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Net.tcp_connect_host_phased.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Net.tcp_connect_host_phased.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.TcpStream.peer_addr.handle"
+kind = "library"
+name = "TcpStream.peer_addr(self) -> Result<SockAddr, IoError>"
+contract_key = "builtin.TcpStream.peer_addr.handle"
+contract_ref = "contracts/v007_ops.toml#builtins.TcpStream.peer_addr.handle"
+spec = ["04#1"]
+description = "Returns the remote peer address of a connected TCP stream."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__TcpStream.peer_addr.handle.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__TcpStream.peer_addr.handle.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__TcpStream.peer_addr.handle.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__TcpStream.peer_addr.handle.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
 id = "library.builtin.Net.wait.cap"
 kind = "library"
 name = "Net.wait(listener: TcpListener, conns: Vec<TcpStream>, replies: Chan<T>, deadline_ns: u64) -> WaitEvent<T>"
@@ -19423,7 +19598,7 @@ name = "Process.install_shutdown_signals()"
 contract_key = "builtin.Process.install_shutdown_signals.cap"
 contract_ref = "contracts/v007_ops.toml#builtins.Process.install_shutdown_signals.cap"
 spec = ["04#runtime-grants"]
-description = "Installs SIGINT/SIGTERM cooperative shutdown handlers."
+description = "Installs SIGINT/SIGTERM/SIGHUP/console-close cooperative lifecycle handlers."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Process.install_shutdown_signals.cap.slime"
 status = "works"
@@ -20425,6 +20600,27 @@ program = "conformance/cases/library/builtin__TlsStream.alpn.handle.slime"
 status = "refused:TRAP_14"
 
 [[rows]]
+id = "library.builtin.TlsStream.poll_ready.handle"
+kind = "library"
+name = "TlsStream.poll_ready(mut self, interest: u32, deadline_ns: u64) -> Result<u32, i32>"
+contract_key = "builtin.TlsStream.poll_ready.handle"
+contract_ref = "contracts/v007_ops.toml#builtins.TlsStream.poll_ready.handle"
+spec = ["05#3"]
+description = "Polls a TLS stream for buffered or socket readiness (1 read, 2 write, 4 error, 8 hup), returning -6 on timeout and draining TLS 1.3 post-handshake messages without false readiness."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__TlsStream.poll_ready.handle.slime"
+status = "refused:TRAP_14"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__TlsStream.poll_ready.handle.slime"
+status = "refused:TRAP_14"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__TlsStream.poll_ready.handle.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__TlsStream.poll_ready.handle.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
 id = "library.builtin.DesktopWindow.close.handle"
 kind = "library"
 name = "DesktopWindow.close(take self) -> Result<(), IoError>"
@@ -21127,16 +21323,16 @@ spec = ["04#1"]
 description = "Returns true on the frame a key was pressed."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Input.pressed.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Input.pressed.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Input.pressed.cap.slime"
-status = "refused:E0315"
+status = "refused:TRAP_14"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Input.pressed.cap.slime"
-status = "refused:E0315"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Input.held.cap"
@@ -21148,16 +21344,16 @@ spec = ["04#1"]
 description = "Returns true while a key is held."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Input.held.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Input.held.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Input.held.cap.slime"
-status = "refused:E0315"
+status = "refused:TRAP_14"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Input.held.cap.slime"
-status = "refused:E0315"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Input.released.cap"
@@ -21169,16 +21365,16 @@ spec = ["04#1"]
 description = "Returns true on the frame a key was released."
 [rows.cells.vm]
 program = "conformance/cases/library/builtin__Input.released.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/library/builtin__Input.released.cap.slime"
-status = "refused:E0315"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/library/builtin__Input.released.cap.slime"
-status = "refused:E0315"
+status = "refused:TRAP_14"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Input.released.cap.slime"
-status = "refused:E0315"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.builtin.abs.free"
@@ -21873,8 +22069,728 @@ status = "works"
 program = "conformance/cases/library/builtin__builtin.fmt_into.free.slime"
 status = "works"
 
-# Cells where check passes but build or execution fails, with an owner.
+[[rows]]
+id = "library.builtin.Array.sort_by_key.method"
+kind = "library"
+name = "Array.sort_by_key(mut self, key: Fn(T) -> K)"
+contract_key = "builtin.Array.sort_by_key.method"
+contract_ref = "contracts/v007_ops.toml#builtins.Array.sort_by_key.method"
+spec = ["01#3.2", "06#2"]
+description = "Stably sorts elements in place using an orderable key closure."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Array.sort_by_key.method.slime"
+status = "refused:E0310"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Array.sort_by_key.method.slime"
+status = "refused:E0310"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Array.sort_by_key.method.slime"
+status = "refused:E0310"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Array.sort_by_key.method.slime"
+status = "refused:E0310"
 
+[[rows]]
+id = "library.builtin.Audio.buffered.cap"
+kind = "library"
+name = "Audio.buffered() -> u64"
+contract_key = "builtin.Audio.buffered.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Audio.buffered.cap"
+spec = ["04#runtime-grants"]
+description = "Returns the number of queued audio capture samples."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Audio.buffered.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Audio.buffered.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Audio.buffered.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Audio.buffered.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Audio.next_sample.cap"
+kind = "library"
+name = "Audio.next_sample() -> f32"
+contract_key = "builtin.Audio.next_sample.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Audio.next_sample.cap"
+spec = ["04#runtime-grants"]
+description = "Pops the next captured audio sample (or 0.0 when empty)."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Audio.next_sample.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Audio.next_sample.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Audio.next_sample.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Audio.next_sample.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Audio.push_sample.cap"
+kind = "library"
+name = "Audio.push_sample(sample: f32)"
+contract_key = "builtin.Audio.push_sample.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Audio.push_sample.cap"
+spec = ["04#runtime-grants"]
+description = "Queues one deterministic audio capture sample."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Audio.push_sample.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Audio.push_sample.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Audio.push_sample.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Audio.push_sample.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Audio.sample_rate.cap"
+kind = "library"
+name = "Audio.sample_rate() -> u32"
+contract_key = "builtin.Audio.sample_rate.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Audio.sample_rate.cap"
+spec = ["04#runtime-grants"]
+description = "Returns the audio capture sample rate in Hz."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Audio.sample_rate.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Audio.sample_rate.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Audio.sample_rate.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Audio.sample_rate.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.child_kill.cap"
+kind = "library"
+name = "Process.child_kill(scope: u64, child: u64, grace_ms: u64) -> Result<(), IoError>"
+contract_key = "builtin.Process.child_kill.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.child_kill.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Terminates a scoped child process tree within grace_ms."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.child_kill.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.child_kill.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.child_kill.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.child_kill.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.child_scope_close.cap"
+kind = "library"
+name = "Process.child_scope_close(scope: u64, grace_ms: u64) -> Result<(), IoError>"
+contract_key = "builtin.Process.child_scope_close.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.child_scope_close.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Terminates all remaining children in the scope and releases its handle."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.child_scope_close.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.child_scope_close.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.child_scope_close.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.child_scope_close.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.child_scope_open.cap"
+kind = "library"
+name = "Process.child_scope_open() -> Result<u64, IoError>"
+contract_key = "builtin.Process.child_scope_open.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.child_scope_open.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Opens a child process scope that terminates all descendants on close or parent death."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.child_scope_open.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.child_scope_open.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.child_scope_open.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.child_scope_open.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.child_spawn.cap"
+kind = "library"
+name = "Process.child_spawn(scope: u64, cmd: str, args_nul: [u8]) -> Result<u64, IoError>"
+contract_key = "builtin.Process.child_spawn.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.child_spawn.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Spawns a child process bound to the given scope handle."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.child_spawn.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.child_spawn.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.child_spawn.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.child_spawn.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.child_wait.cap"
+kind = "library"
+name = "Process.child_wait(scope: u64, child: u64, timeout_ms: u64) -> Result<i32, IoError>"
+contract_key = "builtin.Process.child_wait.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.child_wait.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Waits up to timeout_ms for a scoped child process to exit."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.child_wait.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.child_wait.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.child_wait.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.child_wait.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.child_pipe_exit_code.cap"
+kind = "library"
+name = "Process.child_pipe_exit_code(pipe: u64) -> i32"
+contract_key = "builtin.Process.child_pipe_exit_code.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.child_pipe_exit_code.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Returns the exit code (or 128 + signal) from a completed piped child result handle."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.child_pipe_exit_code.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.child_pipe_exit_code.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.child_pipe_exit_code.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.child_pipe_exit_code.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.child_pipe_free.cap"
+kind = "library"
+name = "Process.child_pipe_free(pipe: u64) -> Result<(), IoError>"
+contract_key = "builtin.Process.child_pipe_free.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.child_pipe_free.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Releases captured buffers belonging to a piped child result handle."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.child_pipe_free.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.child_pipe_free.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.child_pipe_free.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.child_pipe_free.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.child_pipe_stderr.cap"
+kind = "library"
+name = "Process.child_pipe_stderr(pipe: u64) -> String"
+contract_key = "builtin.Process.child_pipe_stderr.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.child_pipe_stderr.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Copies captured stderr bytes from a completed piped child result handle into an owned String."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.child_pipe_stderr.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.child_pipe_stderr.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.child_pipe_stderr.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.child_pipe_stderr.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.child_pipe_stdout.cap"
+kind = "library"
+name = "Process.child_pipe_stdout(pipe: u64) -> String"
+contract_key = "builtin.Process.child_pipe_stdout.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.child_pipe_stdout.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Copies captured stdout bytes from a completed piped child result handle into an owned String."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.child_pipe_stdout.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.child_pipe_stdout.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.child_pipe_stdout.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.child_pipe_stdout.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.child_run_piped.cap"
+kind = "library"
+name = "Process.child_run_piped(scope: u64, cmd: str, args_nul: [u8], stdin: [u8], timeout_ms: u64, max_bytes: u64) -> Result<u64, IoError>"
+contract_key = "builtin.Process.child_run_piped.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.child_run_piped.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Runs a scoped child process with concurrent deadlock-free stdin/stdout/stderr pipes, timeout, and output cap (POSIX native; Windows native returns NotSupported (10))."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.child_run_piped.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.child_run_piped.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.child_run_piped.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.child_run_piped.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.install_signals.cap"
+kind = "library"
+name = "Process.install_signals(opts: u32)"
+contract_key = "builtin.Process.install_signals.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.install_signals.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Installs typed signal and console-close handlers with option flags (1 = HUP closes console)."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.install_signals.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.install_signals.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.install_signals.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.install_signals.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.mark_stopped.cap"
+kind = "library"
+name = "Process.mark_stopped(reason: u32, exit_code: i32, timed_out: bool, completed: u64, cancelled: u64)"
+contract_key = "builtin.Process.mark_stopped.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.mark_stopped.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Records final shutdown status and unblocks console-close waiters."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.mark_stopped.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.mark_stopped.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.mark_stopped.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.mark_stopped.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.poll_signal.cap"
+kind = "library"
+name = "Process.poll_signal() -> u32"
+contract_key = "builtin.Process.poll_signal.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.poll_signal.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Pops the next unconsumed typed signal code (0=none, 1=interrupt, 2=terminate, 3=reload, 4=console_close)."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.poll_signal.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.poll_signal.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.poll_signal.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.poll_signal.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.set_shutdown_phase.cap"
+kind = "library"
+name = "Process.set_shutdown_phase(phase: u32)"
+contract_key = "builtin.Process.set_shutdown_phase.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.set_shutdown_phase.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Sets the current shutdown lifecycle phase discriminant (0..=5)."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.set_shutdown_phase.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.set_shutdown_phase.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.set_shutdown_phase.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.set_shutdown_phase.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.shutdown_count.cap"
+kind = "library"
+name = "Process.shutdown_count() -> u32"
+contract_key = "builtin.Process.shutdown_count.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.shutdown_count.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Returns total shutdown-triggering signals received (excludes non-fatal reloads)."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.shutdown_count.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.shutdown_count.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.shutdown_count.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.shutdown_count.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.shutdown_escalated.cap"
+kind = "library"
+name = "Process.shutdown_escalated() -> bool"
+contract_key = "builtin.Process.shutdown_escalated.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.shutdown_escalated.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Returns true after a second shutdown signal escalated drain to cancel."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.shutdown_escalated.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.shutdown_escalated.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.shutdown_escalated.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.shutdown_escalated.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.shutdown_phase.cap"
+kind = "library"
+name = "Process.shutdown_phase() -> u32"
+contract_key = "builtin.Process.shutdown_phase.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.shutdown_phase.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Returns the current shutdown lifecycle phase discriminant (0..=5)."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.shutdown_phase.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.shutdown_phase.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.shutdown_phase.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.shutdown_phase.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.shutdown_reason.cap"
+kind = "library"
+name = "Process.shutdown_reason() -> u32"
+contract_key = "builtin.Process.shutdown_reason.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.shutdown_reason.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Returns the canonical exit reason discriminant (0..=9)."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.shutdown_reason.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.shutdown_reason.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.shutdown_reason.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.shutdown_reason.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.signal_count.cap"
+kind = "library"
+name = "Process.signal_count(sig: u32) -> u32"
+contract_key = "builtin.Process.signal_count.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.signal_count.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Returns total deliveries of the given signal kind."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.signal_count.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.signal_count.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.signal_count.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.signal_count.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Process.wait_signal.cap"
+kind = "library"
+name = "Process.wait_signal(timeout_ms: u64) -> u32"
+contract_key = "builtin.Process.wait_signal.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Process.wait_signal.cap"
+spec = ["04#runtime-grants", "06#4"]
+description = "Waits up to timeout_ms for a typed signal notice."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Process.wait_signal.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Process.wait_signal.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Process.wait_signal.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Process.wait_signal.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Slice.sort_by_key.method"
+kind = "library"
+name = "Slice.sort_by_key(mut self, key: Fn(T) -> K)"
+contract_key = "builtin.Slice.sort_by_key.method"
+contract_ref = "contracts/v007_ops.toml#builtins.Slice.sort_by_key.method"
+spec = ["01#3.2", "06#2"]
+description = "Stably sorts elements in place using an orderable key closure."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Slice.sort_by_key.method.slime"
+status = "refused:E0310"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Slice.sort_by_key.method.slime"
+status = "refused:E0310"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Slice.sort_by_key.method.slime"
+status = "refused:E0310"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Slice.sort_by_key.method.slime"
+status = "refused:E0310"
+
+[[rows]]
+id = "library.builtin.Vec.sort_by_key.method"
+kind = "library"
+name = "Vec<T>.sort_by_key(mut self, key: Fn(T) -> K)"
+contract_key = "builtin.Vec.sort_by_key.method"
+contract_ref = "contracts/v007_ops.toml#builtins.Vec.sort_by_key.method"
+spec = ["01#3.2", "06#2"]
+description = "Stably sorts elements in place using an orderable key closure."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Vec.sort_by_key.method.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Vec.sort_by_key.method.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Vec.sort_by_key.method.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Vec.sort_by_key.method.slime"
+status = "works"
+
+[[rows]]
+id = "library.builtin.Window.close.cap"
+kind = "library"
+name = "Window.close()"
+contract_key = "builtin.Window.close.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Window.close.cap"
+spec = ["04#runtime-grants"]
+description = "Closes the virtual window."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Window.close.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Window.close.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Window.close.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Window.close.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Window.height.cap"
+kind = "library"
+name = "Window.height() -> u32"
+contract_key = "builtin.Window.height.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Window.height.cap"
+spec = ["04#runtime-grants"]
+description = "Returns the active virtual window height in pixels."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Window.height.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Window.height.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Window.height.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Window.height.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Window.is_open.cap"
+kind = "library"
+name = "Window.is_open() -> bool"
+contract_key = "builtin.Window.is_open.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Window.is_open.cap"
+spec = ["04#runtime-grants"]
+description = "Returns true while the virtual window is open."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Window.is_open.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Window.is_open.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Window.is_open.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Window.is_open.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Window.open.cap"
+kind = "library"
+name = "Window.open(width: u32, height: u32)"
+contract_key = "builtin.Window.open.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Window.open.cap"
+spec = ["04#runtime-grants"]
+description = "Opens or resizes the virtual window."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Window.open.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Window.open.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Window.open.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Window.open.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Window.width.cap"
+kind = "library"
+name = "Window.width() -> u32"
+contract_key = "builtin.Window.width.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Window.width.cap"
+spec = ["04#runtime-grants"]
+description = "Returns the active virtual window width in pixels."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Window.width.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Window.width.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Window.width.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Window.width.cap.slime"
+status = "refused:TRAP_14"
+
+# Non-Slime spec rules (C headers, CLI tools, Rust APIs, runtime backends).
+[[spec_evidence]]
+rule = "02#7.1"
+kind = "c_header"
+evidence = ["runtime/slime-rt-c/slime_rt.h", "runtime/slime-rt-c/test_l11_memory.c", "runtime/slime-rt-c/test_l11_bump_zst.c"]
+reason = "Freestanding C11 memory resource API (SlimeMemResource, arena, pool, pin, growbuf) verified by C test suites."
+
+[[spec_evidence]]
+rule = "02#7.4"
+kind = "cli"
+evidence = ["crates/slime-db/tests/l11_ownership_costs.rs", "crates/slime-mir/tests/l11_review_ownership_costs_adversarial.rs"]
+reason = "slime query explain-allocation and slime inspect layout is_zst reporting verified by Rust CLI/DB/MIR suites."
+
+[[spec_evidence]]
+rule = "02#8"
+kind = "rust_api"
+evidence = ["crates/slime-pkg/tests/l13_workspace_policy.rs", "crates/slime-pkg/tests/l13_review_policy_adversarial.rs"]
+reason = "Package manifest trusted/allow_trusted boundary enforcement verified by slime-pkg tests."
+
+[[spec_evidence]]
+rule = "02#8.1"
+kind = "c_header"
+evidence = ["runtime/slime-rt-c/slime_primitives.h", "runtime/slime-rt-c/test_l13_primitives.c", "runtime/slime-rt-c/tests/l13_review_primitives_adversarial.c"]
+reason = "Freestanding C11 trusted systems primitive interface verified by C11 sanitizer test suites."
+
+[[spec_evidence]]
+rule = "02#8.2"
+kind = "cli"
+evidence = ["crates/slime-mir/tests/l13_verify_trust.rs", "crates/slime-mir/tests/l13_review_verify_adversarial.rs"]
+reason = "Workspace forbid_trusted/max_trusted policy and slime verify/audit checks verified by Rust test suites."
+
+[[spec_evidence]]
+rule = "03#7"
+kind = "rust_api"
+evidence = ["crates/slime-lower/tests/g01_compute_graph.rs", "crates/slime-lower/tests/g01_review_graph_adversarial.rs"]
+reason = "Typed ComputeGraph MIR-to-GPU lowering (G01) verified through Rust slime-lower suites."
+
+[[spec_evidence]]
+rule = "03#8"
+kind = "runtime_backend"
+evidence = ["crates/slime-lower/tests/g01_std_gpu_parity.rs", "crates/slime-vm/tests/g06_review_oracle_adversarial.rs"]
+reason = "Native Metal/Vulkan/D3D12, browser WebGPU, and direct NVPTX backend execution matrix (physical vendor hardware remains open per G06)."
+
+[[spec_evidence]]
+rule = "05#6"
+kind = "c_header"
+evidence = ["runtime/slime-rt-abi/slime_abi_v1.h", "runtime/slime-rt-abi/tests/test_p04_abi_v1.c", "runtime/slime-rt-abi/tests/test_p04_abi_v1.cpp"]
+reason = "Durable foreign boundary ABI v1 C11/C++17 header contract verified by C and C++ ABI suites."
+
+# Cells where check passes but build or execution fails, with an owner.
 [[gaps]]
 row = "library.op.708"
 backend = "native"

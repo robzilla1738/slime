@@ -66,6 +66,7 @@ int slime_tls_connect_fd(
 int slime_tls_conn_read(slime_tls_conn_t *conn, uint8_t *buf, size_t cap, size_t *out_read);
 int slime_tls_conn_write(slime_tls_conn_t *conn, const uint8_t *buf, size_t len, size_t *out_written);
 int slime_tls_conn_set_timeouts(slime_tls_conn_t *conn, uint32_t read_timeout_ms, uint32_t write_timeout_ms);
+int slime_tls_conn_poll_ready(slime_tls_conn_t *conn, uint32_t interest, uint64_t deadline_ns, uint32_t *out_events);
 int slime_tls_conn_shutdown(slime_tls_conn_t *conn);
 uint16_t slime_tls_conn_version(const slime_tls_conn_t *conn);
 int slime_tls_conn_alpn(const slime_tls_conn_t *conn, char *buf, size_t cap);

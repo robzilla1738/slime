@@ -874,7 +874,16 @@ fn fix_e0211(span: Span, file: &SourceFile, msg: &str, ctx: &FixContext) -> Vec<
         } else {
             span
         };
-        return vec![typo_suggestion(name, cand, format!("did you mean `{cand}`?"), repl_span)];
+        let slice_matches = src
+            .get(repl_span.start as usize..repl_span.end as usize)
+            .is_some_and(|s| s == name);
+        let msg = format!("did you mean `{cand}`?");
+        let sugg = if slice_matches {
+            typo_suggestion(name, cand, msg, repl_span)
+        } else {
+            Suggestion::needs_review(msg, repl_span, cand)
+        };
+        return vec![sugg];
     }
     Vec::new()
 }
@@ -2201,11 +2210,44 @@ pub fn synthesize_edition_05_brace_edits(source: &str, file: FileId) -> Vec<Sugg
                 continue;
             }
         }
-        // Char literal
+        // Loop label (`'outer`) or char literal (handle `\u{...}` and `\xHH` escapes without desyncing).
         if b == b'\'' {
             i += 1;
+            if let Some(ch) = source[i..].chars().next() {
+                if ch.is_ascii_alphabetic() || ch == '_' {
+                    let mut end = i + ch.len_utf8();
+                    for c in source[end..].chars() {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            end += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if bytes.get(end) != Some(&b'\'') {
+                        i = end;
+                        continue;
+                    }
+                }
+            }
             if bytes.get(i) == Some(&b'\\') {
-                i += 2;
+                if bytes.get(i + 1) == Some(&b'u') && bytes.get(i + 2) == Some(&b'{') {
+                    i += 3;
+                    while i < bytes.len() && bytes[i] != b'}' && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b'}') {
+                        i += 1;
+                    }
+                } else if bytes.get(i + 1) == Some(&b'x') {
+                    i += 2;
+                    let mut hex = 0usize;
+                    while hex < 2 && bytes.get(i).is_some_and(|c| c.is_ascii_hexdigit()) {
+                        i += 1;
+                        hex += 1;
+                    }
+                } else {
+                    i = (i + 2).min(bytes.len());
+                }
             } else {
                 while i < bytes.len() && bytes[i] != b'\'' && bytes[i] != b'\n' {
                     i += 1;
@@ -2524,6 +2566,28 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_ident_never_auto_replaces_compound_span() {
+        let src = "fn f() { let stance = 1\n Stance { x: 1 } }\n";
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("compound.slime", src);
+        let start = src.find("Stance").expect("Stance present") as u32;
+        let end = start + "Stance { x: 1 }".len() as u32;
+        let mut ctx = FixContext::default();
+        ctx.symbols.insert("stance".to_owned());
+        let mut diags = vec![
+            Diagnostic::error("cannot find value `Stance` in this scope")
+                .with_code("E0211")
+                .with_primary(Span::new(fid, start, end), "not found"),
+        ];
+        synthesize_suggestions(&mut diags, &sm, &ctx);
+        assert!(
+            diags[0].suggestions.iter().all(|s| !s.is_safe()),
+            "compound span must not be marked safe: {:?}",
+            diags[0].suggestions
+        );
+    }
+
+    #[test]
     fn clone_suggestion_skips_blocks_braces_and_binary_expressions() {
         let sp = Span::new(FileId(0), 0, 5);
         for bad in ["}", "for x in y { x }", "if a { b } else { c }", "p.top + 1", "a\nb", ""] {
@@ -2534,6 +2598,17 @@ mod tests {
             assert_eq!(clone_suggestion("m", sp, good, true)[0].replacement, format!("{good}.clone()"));
             assert_eq!(clone_suggestion("m", sp, good, false)[0].replacement, ".clone()");
         }
+    }
+
+    #[test]
+    fn loop_label_before_string_still_escapes_edition_05_braces() {
+        let src = "fn f(x: i32) {\n    'outer: loop {\n        let s = \"hi {x}\"\n        assert s == \"hi {x}\"\n        break 'outer\n    }\n}\n";
+        let edits = synthesize_edition_05_brace_edits(src, FileId(0));
+        let (out, accepted) = apply_non_overlapping_edits(src, &edits);
+        assert_eq!(accepted.len(), 4, "expected 4 brace escapes, got: {edits:?}");
+        assert!(out.contains("let s = \"hi {{x}}\""), "got:\n{out}");
+        assert!(out.contains("assert s == \"hi {{x}}\""), "got:\n{out}");
+        assert!(out.contains("break 'outer"), "got:\n{out}");
     }
 
     #[test]

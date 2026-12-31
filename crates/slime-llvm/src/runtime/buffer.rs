@@ -207,6 +207,18 @@ pop:
         );
         return;
     }
+    let wipe_old = if m.contains_secrets {
+        format!("  call void @__slime_secret_buf_wipe(ptr %t, ptr %old, i32 %cap, i64 {size})\n")
+    } else {
+        String::new()
+    };
+    let wipe_vacated = if m.contains_secrets {
+        format!(
+            "  %vac_data = load ptr, ptr %t\n  %vac_i64 = zext i32 %last to i64\n  %vac_p = getelementptr {stored}, ptr %vac_data, i64 %vac_i64\n  call void @__slime_secret_buf_wipe(ptr %t, ptr %vac_p, i32 1, i64 {size})\n"
+        )
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
         r#"
@@ -264,7 +276,7 @@ commit:
   %used = zext i32 %len to i64
   %copy = mul i64 %used, {size}
   call void @__slime_memcpy(ptr %data, ptr %old, i64 %copy)
-  call void @__slime_free(ptr %old)
+{wipe_old}  call void @__slime_free(ptr %old)
   store ptr %data, ptr %t
   store i32 %next, ptr %cp
   br label %ok
@@ -306,7 +318,7 @@ res_go:
   %used = zext i32 %len to i64
   %copy = mul i64 %used, {size}
   call void @__slime_memcpy(ptr %data, ptr %old, i64 %copy)
-  call void @__slime_free(ptr %old)
+{wipe_old}  call void @__slime_free(ptr %old)
   store ptr %data, ptr %t
   store i32 %next, ptr %cp
   br label %done
@@ -376,7 +388,7 @@ move:
   call void @__slime_memmove(ptr %dst, ptr %src, i64 %bytes)
   br label %done
 done:
-  store i32 %last, ptr %lp
+{wipe_vacated}  store i32 %last, ptr %lp
   ret i1 true
 }}
 
@@ -402,7 +414,7 @@ swap_in:
   call void @__slime_memcpy(ptr %dst, ptr %src, i64 {size})
   br label %pop
 pop:
-  store i32 %last, ptr %lp
+{wipe_vacated}  store i32 %last, ptr %lp
   ret i1 true
 }}
 "#,

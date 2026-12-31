@@ -11,6 +11,7 @@ pub(super) struct Window {
     pub(super) inclusive: bool,
     pub(super) mutable: bool,
     pub(super) is_utf8: bool,
+    pub(super) check_range: bool,
     pub(super) span: MirSpan,
 }
 
@@ -60,18 +61,16 @@ pub(super) fn check_temporary_index(
 impl Window {
     pub(super) fn emit(self, bc: &mut BodyCtx, place: Place) {
         let Self {
-            destination,
             start,
             end,
             inclusive,
             mutable,
             is_utf8,
+            check_range,
             span,
+            destination,
             ..
         } = self;
-        // A byte span can outlive a temporary string just like a str.
-        // Byte spans need range checks but allow arbitrary byte boundaries.
-        let check_range = is_utf8 || bc.func.narrow_views.get(&destination.local) == Some(&8);
         let len = (inclusive || check_range).then(|| slice_len(bc, &place, span));
         let mut end = end.unwrap_or_else(|| len.clone().unwrap_or_else(|| slice_len(bc, &place, span)));
         if inclusive {
@@ -468,6 +467,11 @@ impl MirLowerCtx<'_> {
             bc.func.narrow_views.insert(dst_local, bits);
         }
         let destination = Place::local(dst_local);
+        // Only heap-backed or borrowed byte views can outlive a temporary buffer;
+        // fixed-size arrays keep Rvalue::Subslice's exact bounds diagnostic.
+        let check_range = is_utf8
+            || (bc.func.narrow_views.get(&dst_local) == Some(&8)
+                && !matches!(self.place_ty(&bc.func, &source), Type::Array(..)));
         Window {
             source,
             destination,
@@ -476,6 +480,7 @@ impl MirLowerCtx<'_> {
             inclusive: *inclusive,
             mutable,
             is_utf8,
+            check_range,
             span,
         }
     }

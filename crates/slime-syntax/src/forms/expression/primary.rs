@@ -118,6 +118,16 @@ impl<'a> Parser<'a> {
                 {
                     return self.parse_tasks_expr();
                 }
+                if name == "race"
+                    && self
+                        .peek_at(1)
+                        .is_some_and(|t| t.kind == TokenKind::LBrace || t.kind == TokenKind::LParen)
+                {
+                    return self.parse_race_expr();
+                }
+                if name == "select" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LBrace) {
+                    return self.parse_select_expr();
+                }
                 if name == "spawn" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LBrace) {
                     return self.parse_spawn_expr();
                 }

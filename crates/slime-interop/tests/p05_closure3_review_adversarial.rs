@@ -7,6 +7,7 @@ use std::process::Command;
 
 use slime_interop::rust_bind::{
     bind_rust_crate_from_json_with_features, discover_dep_rustdoc_jsons_detailed,
+    discover_dep_rustdoc_jsons_with_features,
 };
 use slime_interop::{bind_rust_crate_from_json, RustBindOptions};
 
@@ -35,7 +36,22 @@ impl Drop for TmpDir {
 }
 
 fn nightly_rustdoc() -> Option<String> {
+    let list = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["toolchain", "list"])
+        .output()
+        .ok()?;
+    if !list.status.success()
+        || !String::from_utf8_lossy(&list.stdout).lines().any(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|t| t == "nightly" || t.starts_with("nightly-"))
+        })
+    {
+        return None;
+    }
     let out = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
         .args(["which", "--toolchain", "nightly", "rustdoc"])
         .output()
         .ok()?;
@@ -43,7 +59,20 @@ fn nightly_rustdoc() -> Option<String> {
         return None;
     }
     let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    PathBuf::from(&p).is_file().then_some(p)
+    if !PathBuf::from(&p).is_file() {
+        return None;
+    }
+    let ok_rustdoc = Command::new("rustdoc")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let ok_cargo = Command::new("cargo")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    (ok_rustdoc && ok_cargo).then_some(p)
 }
 
 fn run_rustdoc_json(
@@ -138,19 +167,21 @@ fn with_features_injection_and_edge_cases() {
     let bound = bind_rust_crate_from_json_with_features(
         json,
         &opts,
-        &["dep:foo", "bar/baz", "rt"],
+        &["bar/baz", "rt"],
     )
-    .expect("valid dep:/slash features");
+    .expect("valid slash/plain features");
     assert!(
         bound.shim_cargo_toml.contains(
-            r#"feat_demo = { package = "feat-demo-pkg", version = "=1.2.3", default-features = false, features = ["dep:foo", "bar/baz", "rt"] }"#
+            r#"feat_demo = { package = "feat-demo-pkg", version = "=1.2.3", default-features = false, features = ["bar/baz", "rt"] }"#
         ),
         "unexpected Cargo.toml:\n{}",
         bound.shim_cargo_toml
     );
 
-    // Round 2: duplicates and leading non-alnum / `..` / empty segments must be rejected.
+    // Round 2: duplicates, `dep:` (invalid in `[dependencies] features` / `--features`),
+    // leading non-alnum, `..`, and empty segments must be rejected.
     for bad2 in [
+        &["dep:foo"][..],
         &["rt", "rt"][..],
         &["--bad"][..],
         &["../evil"][..],
@@ -259,7 +290,7 @@ impl<A: Arr, const K: usize> WithConst<A, K> { pub fn new() -> Self { Self { _m:
         sdir.join("Cargo.toml"),
         bound.shim_cargo_toml.replace(
             "mono_adv = \"=0.1.0\"",
-            &format!("mono_adv = {{ path = \"{}\" }}", pkg.display()),
+            &format!("mono_adv = {{ path = \"{}\" }}", pkg.display().to_string().replace('\\', "/")),
         ),
     )
     .expect("shim Cargo.toml");
@@ -354,7 +385,7 @@ impl<A: RestrictedArr> RestrictedBuf<A> {
             sdir2.join("Cargo.toml"),
             bound2.shim_cargo_toml.replace(
                 "mono_where_bug = \"=0.1.0\"",
-                &format!("mono_where_bug = {{ path = \"{}\" }}", pkg2.display()),
+                &format!("mono_where_bug = {{ path = \"{}\" }}", pkg2.display().to_string().replace('\\', "/")),
             ),
         )
         .expect("shim2 Cargo.toml");
@@ -692,5 +723,149 @@ fn doc_hidden_items_in_json_must_not_leak_in_mono_ext_dep_or_prim_traits() {
         !bound.shim_lib_rs.contains("SecretTok") && !bound.shim_lib_rs.contains("__hidden_prov"),
         "BUG: #[doc(hidden)] trait method or dep struct leaked when present in rustdoc JSON:\n{}",
         bound.shim_lib_rs
+    );
+}
+
+#[test]
+fn discover_dep_rustdoc_jsons_with_features_forwards_flags_and_rejects_injection() {
+    let Some(rustdoc_bin) = nightly_rustdoc() else {
+        eprintln!("SKIP: nightly rustdoc not installed");
+        return;
+    };
+    let tmp = TmpDir::new("dep_feats");
+    let ws = &tmp.0;
+    fs::create_dir_all(ws.join("src")).expect("mkdir root src");
+    fs::create_dir_all(ws.join("dep_feat/src")).expect("mkdir dep src");
+    fs::write(
+        ws.join("Cargo.toml"),
+        r#"[workspace]
+members = [".", "dep_feat"]
+resolver = "2"
+
+[package]
+name = "feat_root"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["legacy"]
+legacy = ["dep_feat/bad_def"]
+use_opt = ["dep_feat/good_opt"]
+
+[dependencies]
+dep_feat = { path = "dep_feat", default-features = false }
+"#,
+    )
+    .expect("write root Cargo.toml");
+    fs::write(ws.join("src/lib.rs"), "pub use dep_feat;\n").expect("write root lib.rs");
+    fs::write(
+        ws.join("dep_feat/Cargo.toml"),
+        r#"[package]
+name = "dep_feat"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["bad_def"]
+bad_def = []
+good_opt = []
+"#,
+    )
+    .expect("write dep Cargo.toml");
+    fs::write(
+        ws.join("dep_feat/src/lib.rs"),
+        r#"
+#[cfg(feature = "bad_def")]
+pub fn legacy_only() -> i32 { 1 }
+#[cfg(feature = "good_opt")]
+pub fn opt_enabled() -> i32 { 2 }
+"#,
+    )
+    .expect("write dep lib.rs");
+
+    let target_dir = ws.join("target");
+    let rd = Command::new("cargo")
+        .args(["+nightly", "rustdoc", "--offline", "--manifest-path"])
+        .arg(ws.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .args([
+            "--no-default-features",
+            "--features",
+            "use_opt",
+            "--lib",
+            "--",
+            "-Z",
+            "unstable-options",
+            "--output-format",
+            "json",
+        ])
+        .output()
+        .expect("rustdoc root");
+    assert!(
+        rd.status.success(),
+        "rustdoc ({rustdoc_bin}) failed: {}",
+        String::from_utf8_lossy(&rd.stderr)
+    );
+    let root_json = fs::read_to_string(target_dir.join("doc/feat_root.json")).expect("root json");
+
+    let err = discover_dep_rustdoc_jsons_with_features(
+        &root_json,
+        &ws.join("Cargo.toml"),
+        &target_dir,
+        false,
+        &["bad;feat"],
+    );
+    assert!(err.is_err(), "invalid feature must be rejected");
+
+    let disc = discover_dep_rustdoc_jsons_with_features(
+        &root_json,
+        &ws.join("Cargo.toml"),
+        &target_dir,
+        false,
+        &["use_opt"],
+    )
+    .expect("discover dep with features");
+    assert!(disc.warnings.is_empty(), "unexpected warnings: {:?}", disc.warnings);
+    let dep_json = disc.jsons.get("dep_feat").expect("dep_feat json missing");
+    assert!(
+        dep_json.contains("opt_enabled"),
+        "expected resolved workspace-member feature `good_opt` in dep_feat.json"
+    );
+    assert!(
+        !dep_json.contains("legacy_only"),
+        "default feature `bad_def` must not leak when `--no-default-features --features use_opt` is set"
+    );
+
+    // Reusing target_dir with default features must regenerate instead of serving stale opt JSON.
+    let disc_def = discover_dep_rustdoc_jsons_with_features(
+        &root_json,
+        &ws.join("Cargo.toml"),
+        &target_dir,
+        true,
+        &[],
+    )
+    .expect("discover dep with default features");
+    assert!(disc_def.warnings.is_empty(), "unexpected warnings: {:?}", disc_def.warnings);
+    let dep_def = disc_def.jsons.get("dep_feat").expect("dep_feat default json missing");
+    assert!(
+        dep_def.contains("legacy_only") && !dep_def.contains("opt_enabled"),
+        "reusing target_dir for default features served stale opt dep_feat.json"
+    );
+
+    // Switching back to --no-default-features --features use_opt must regenerate again.
+    let disc_opt2 = discover_dep_rustdoc_jsons_with_features(
+        &root_json,
+        &ws.join("Cargo.toml"),
+        &target_dir,
+        false,
+        &["use_opt"],
+    )
+    .expect("discover dep with opt features again");
+    assert!(disc_opt2.warnings.is_empty(), "unexpected warnings: {:?}", disc_opt2.warnings);
+    let dep_opt2 = disc_opt2.jsons.get("dep_feat").expect("dep_feat opt json missing");
+    assert!(
+        dep_opt2.contains("opt_enabled") && !dep_opt2.contains("legacy_only"),
+        "reusing target_dir for use_opt served stale default dep_feat.json"
     );
 }

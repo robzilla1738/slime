@@ -1,5 +1,5 @@
 //! Fast memory-bounded RFC 1951 DEFLATE & RFC 1950 zlib decoder with
-//! 9-bit lookup tables, strict compression-ratio bomb checks, and Adler-32
+//! 10-bit lookup tables, strict compression-ratio bomb checks, and Adler-32
 //! verification. Also provides stored-block zlib framing for deterministic tests.
 
 use super.common.{MediaError, MediaErrorKind, MediaLimits, media_err, adler32_fast}
@@ -53,15 +53,15 @@ impl BitReader {
     }
 }
 
-/// Fast 9-bit lookup entry: `(len << 16) | symbol` (0 = empty/invalid, len > 9 uses slow path).
+/// Fast 10-bit lookup entry: `(len << 16) | symbol` (0 = empty/invalid, len > 10 uses slow path).
 struct FastHuff {
-    fast: [u32; 512],
+    fast: [u32; 1024],
     counts: [u32; 16],
     symbols: Vec<u32>,
     max_len: usize,
 }
 
-fn bit_reverse_9(x: u32, len: u32) -> usize {
+fn bit_reverse_10(x: u32, len: u32) -> usize {
     let mut v = x
     let mut r = 0u32
     let mut i = 0u32
@@ -114,7 +114,7 @@ fn build_fast_huff(lengths: [u32], offset: usize) -> Result<FastHuff, MediaError
         syms.push(0u32)
         z += 1usize
     }
-    let mut fast: [u32; 512] = [0u32; 512]
+    let mut fast: [u32; 1024] = [0u32; 1024]
     i = 0usize
     while i < lengths.len() {
         let lu = lengths[i].to_usize()
@@ -124,12 +124,12 @@ fn build_fast_huff(lengths: [u32], offset: usize) -> Result<FastHuff, MediaError
             offs[lu] += 1usize
             let c = next_code[lu]
             next_code[lu] += 1u32
-            if lu <= 9usize {
-                let rev = bit_reverse_9(c, lu.to_u32())
+            if lu <= 10usize {
+                let rev = bit_reverse_10(c, lu.to_u32())
                 let step = 1usize << lu.to_u32()
                 let entry = (lu.to_u32() << 16u32) | sym
                 let mut idx = rev
-                while idx < 512usize {
+                while idx < 1024usize {
                     fast[idx] = entry
                     idx += step
                 }
@@ -145,7 +145,7 @@ fn decode_huff_fast(mut br: BitReader, src: [u8], tbl: FastHuff) -> Result<u32, 
         br.refill(src)
     }
     if br.bits > 0u32 {
-        let peek = (br.buf & 511u64).to_usize()
+        let peek = (br.buf & 1023u64).to_usize()
         let entry = tbl.fast[peek]
         if entry != 0u32 {
             let elen = entry >> 16u32
@@ -226,6 +226,15 @@ fn decode_huff_block(
     let mut bits = br.bits
     while true {
         if bits < 15u32 {
+            if bits <= 32u32 && pos + 4usize <= end {
+                let w = src[pos].to_u64() |
+                    (src[pos + 1usize].to_u64() << 8u32) |
+                    (src[pos + 2usize].to_u64() << 16u32) |
+                    (src[pos + 3usize].to_u64() << 24u32)
+                buf = buf | (w << bits)
+                pos += 4usize
+                bits += 32u32
+            }
             while bits <= 56u32 && pos < end {
                 buf = buf | (src[pos].to_u64() << bits)
                 pos += 1usize
@@ -235,7 +244,7 @@ fn decode_huff_block(
         let mut sym = 0u32
         let mut decoded = false
         if bits > 0u32 {
-            let entry = ll.fast[(buf & 511u64).to_usize()]
+            let entry = ll.fast[(buf & 1023u64).to_usize()]
             if entry != 0u32 {
                 let elen = entry >> 16u32
                 if bits >= elen {
@@ -312,6 +321,15 @@ fn decode_huff_block(
             }
             let length = len_base[li] + lbits.to_usize()
             if bits < 15u32 {
+                if bits <= 32u32 && pos + 4usize <= end {
+                    let w = src[pos].to_u64() |
+                        (src[pos + 1usize].to_u64() << 8u32) |
+                        (src[pos + 2usize].to_u64() << 16u32) |
+                        (src[pos + 3usize].to_u64() << 24u32)
+                    buf = buf | (w << bits)
+                    pos += 4usize
+                    bits += 32u32
+                }
                 while bits <= 56u32 && pos < end {
                     buf = buf | (src[pos].to_u64() << bits)
                     pos += 1usize
@@ -321,7 +339,7 @@ fn decode_huff_block(
             let mut dsym = 0u32
             let mut d_ok = false
             if bits > 0u32 {
-                let dentry = dt.fast[(buf & 511u64).to_usize()]
+                let dentry = dt.fast[(buf & 1023u64).to_usize()]
                 if dentry != 0u32 {
                     let delen = dentry >> 16u32
                     if bits >= delen {
@@ -402,6 +420,23 @@ fn decode_huff_block(
             }
             let mut src_i = cur_len - dist
             let mut k = 0usize
+            if dist == 1usize {
+                let b = out[src_i]
+                while k + 4usize <= length {
+                    out.push(b); out.push(b); out.push(b); out.push(b)
+                    k += 4usize
+                }
+            } else if dist >= 4usize {
+                while k + 4usize <= length {
+                    let b0 = out[src_i]
+                    let b1 = out[src_i + 1usize]
+                    let b2 = out[src_i + 2usize]
+                    let b3 = out[src_i + 3usize]
+                    out.push(b0); out.push(b1); out.push(b2); out.push(b3)
+                    src_i += 4usize
+                    k += 4usize
+                }
+            }
             while k < length {
                 let b = out[src_i]
                 out.push(b)

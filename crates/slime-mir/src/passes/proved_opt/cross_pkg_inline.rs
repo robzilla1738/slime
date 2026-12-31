@@ -92,20 +92,52 @@ fn type_contains_borrow(module: &Module, ty: &Type, seen: &mut HashSet<u32>) -> 
     }
 }
 
-fn is_inlineable(module: &Module, caller: &Function, callee: &Function, cfg: &ProvedOptConfig) -> bool {
-    if callee.id == caller.id
-        || callee.intrinsic.is_some()
+/// `slime-llvm` defers writebacks for mutable borrows of adapted foreign slice
+/// elements until the block's `Terminator::Call`, so inlining must preserve
+/// that call boundary.
+fn block_has_adapted_mut_borrow(module: &Module, func: &Function, bb: &BasicBlock) -> bool {
+    if module.adapted_slice_elements.is_empty() {
+        return false;
+    }
+    bb.stmts.iter().any(|stmt| {
+        let Statement::Assign {
+            rvalue: Rvalue::Borrow { place, mutable: true },
+            ..
+        } = stmt
+        else {
+            return false;
+        };
+        let mut prefix = Place {
+            local: place.local,
+            projections: Vec::with_capacity(place.projections.len()),
+        };
+        for proj in &place.projections {
+            if matches!(proj, Projection::Index(_)) {
+                match crate::verify::place_type(module, func, &prefix) {
+                    Ok((Type::Slice { elem, .. }, _))
+                        if module.adapted_slice_elements.contains(&*elem) =>
+                    {
+                        return true;
+                    }
+                    Err(_) => return true,
+                    Ok(_) => {}
+                }
+            }
+            prefix.projections.push(proj.clone());
+        }
+        false
+    })
+}
+
+fn is_inlineable_callee(module: &Module, callee: &Function, cfg: &ProvedOptConfig) -> bool {
+    if callee.intrinsic.is_some()
         || callee.extern_c.is_some()
         || callee.gpu_stage.is_some()
-        || callee.is_fast_math != caller.is_fast_math
-        || (callee.is_may_park && !caller.is_may_park)
-        || (callee.is_worker_blocking && !caller.is_worker_blocking)
-        || (caller.is_no_alloc && !callee.is_no_alloc)
-        || (caller.is_real_time && !callee.is_real_time)
         || !callee.call_cleanup.is_empty()
         || !callee.trap_cleanup.is_empty()
         || !callee.narrow_views.is_empty()
         || !callee.narrow_local_shapes.is_empty()
+        || !callee.secret_locals.is_empty()
         || callee.param_takes.iter().any(|&t| t)
         || module.unpacked_linear_temps.contains_key(&callee.id)
         || callee.blocks.is_empty()
@@ -114,9 +146,6 @@ fn is_inlineable(module: &Module, caller: &Function, callee: &Function, cfg: &Pr
         || type_contains_borrow(module, &callee.ret_ty, &mut HashSet::new())
         || !is_acyclic(callee)
     {
-        return false;
-    }
-    if !callee.needs.is_subset_of(&caller.needs) {
         return false;
     }
     for l in &callee.locals {
@@ -427,21 +456,88 @@ pub fn run(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
     total
 }
 
-fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
-    let snapshot: Vec<Function> = module.functions.clone();
-    let mut inlined_calls = 0usize;
+fn caller_allows_callee(caller: &Function, callee: &Function) -> bool {
+    callee.id != caller.id
+        && callee.is_fast_math == caller.is_fast_math
+        && (!callee.is_may_park || caller.is_may_park)
+        && (!callee.is_worker_blocking || caller.is_worker_blocking)
+        && (!caller.is_no_alloc || callee.is_no_alloc)
+        && (!caller.is_real_time || callee.is_real_time)
+        && callee.needs.is_subset_of(&caller.needs)
+}
 
-    for fi in 0..module.functions.len() {
-        if !module.functions[fi].call_cleanup.is_empty()
-            || !module.functions[fi].trap_cleanup.is_empty()
-            || module.functions[fi].intrinsic.is_some()
-            || module.functions[fi].extern_c.is_some()
-        {
+fn caller_is_eligible(f: &Function) -> bool {
+    f.call_cleanup.is_empty()
+        && f.trap_cleanup.is_empty()
+        && f.intrinsic.is_none()
+        && f.extern_c.is_none()
+}
+
+fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
+    let n = module.functions.len();
+    let mut callee_ok = vec![false; n];
+    let mut callee_stmts = vec![0usize; n];
+    for (ci, f) in module.functions.iter().enumerate() {
+        if is_inlineable_callee(module, f, cfg) {
+            callee_ok[ci] = true;
+            callee_stmts[ci] = func_stmt_count(f);
+        }
+    }
+
+    // Clone only eligible callees that are actually targeted by an eligible caller.
+    let mut need_snapshot = vec![false; n];
+    let mut skip_adapted_blocks: HashSet<(usize, usize)> = HashSet::new();
+    let mut any_candidate = false;
+    for (fi, f) in module.functions.iter().enumerate() {
+        if !caller_is_eligible(f) {
             continue;
         }
-        let orig_blocks = module.functions[fi].blocks.len();
+        for (bi, bb) in f.blocks.iter().enumerate() {
+            if let Terminator::Call {
+                callee: Operand::FuncRef(cid),
+                args,
+                ..
+            } = &bb.terminator
+            {
+                if block_has_adapted_mut_borrow(module, f, bb) {
+                    skip_adapted_blocks.insert((fi, bi));
+                    continue;
+                }
+                let ci = cid.index();
+                if ci < n
+                    && callee_ok[ci]
+                    && module.functions[ci].param_count == args.len()
+                    && caller_allows_callee(f, &module.functions[ci])
+                {
+                    need_snapshot[ci] = true;
+                    any_candidate = true;
+                }
+            }
+        }
+    }
+    if !any_candidate {
+        return 0;
+    }
+
+    let snapshot: Vec<Option<Function>> = module
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| need_snapshot[i].then(|| f.clone()))
+        .collect();
+    let mut inlined_calls = 0usize;
+
+    for (fi, caller) in module.functions.iter_mut().enumerate() {
+        if !caller_is_eligible(caller) {
+            continue;
+        }
+        let mut caller_stmts = func_stmt_count(caller);
+        let orig_blocks = caller.blocks.len();
         for bi in 0..orig_blocks {
-            let term = module.functions[fi].blocks[bi].terminator.clone();
+            if skip_adapted_blocks.contains(&(fi, bi)) {
+                continue;
+            }
+            let term = caller.blocks[bi].terminator.clone();
             let Terminator::Call {
                 callee: Operand::FuncRef(callee_id),
                 args,
@@ -452,21 +548,21 @@ fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
             else {
                 continue;
             };
-            let Some(callee) = snapshot.get(callee_id.index()) else {
+            let Some(Some(callee)) = snapshot.get(callee_id.index()) else {
                 continue;
             };
             if callee.param_count != args.len() {
                 continue;
             }
-            if func_stmt_count(&module.functions[fi]) + func_stmt_count(callee) > cfg.max_caller_stmts {
+            let c_stmts = callee_stmts[callee_id.index()];
+            if caller_stmts + c_stmts > cfg.max_caller_stmts {
                 continue;
             }
-            if !is_inlineable(module, &module.functions[fi], callee, cfg) {
+            if !caller_allows_callee(caller, callee) {
                 continue;
             }
 
             let mut lmap: HashMap<LocalId, LocalId> = HashMap::new();
-            let caller = &mut module.functions[fi];
             for l in &callee.locals {
                 let new_id = LocalId(caller.locals.len() as u32);
                 caller.locals.push(LocalDecl {
@@ -496,6 +592,7 @@ fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
                 let Terminator::Return { value: ret_val, .. } = &entry.terminator else {
                     continue;
                 };
+                let added_stmts = arg_stmts.len() + entry.stmts.len() + usize::from(dst.is_some());
                 let bb: &mut BasicBlock = &mut caller.blocks[bi];
                 bb.stmts.extend(arg_stmts);
                 for s in &entry.stmts {
@@ -509,7 +606,9 @@ fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
                     });
                 }
                 bb.terminator = Terminator::Goto(next);
+                caller_stmts += added_stmts;
             } else {
+                let mut added_stmts = arg_stmts.len();
                 let mut bmap: HashMap<BlockId, BlockId> = HashMap::new();
                 for cb in &callee.blocks {
                     bmap.insert(cb.id, caller.add_block());
@@ -558,8 +657,9 @@ fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
                         Terminator::Unreachable { span: tsp } => {
                             Terminator::Unreachable { span: *tsp }
                         }
-                        Terminator::Call { .. } => unreachable!("filtered by is_inlineable"),
+                        Terminator::Call { .. } => unreachable!("filtered by is_inlineable_callee"),
                     };
+                    added_stmts += stmts.len();
                     let target_bb = &mut caller.blocks[nb.index()];
                     target_bb.stmts = stmts;
                     target_bb.terminator = new_term;
@@ -567,9 +667,118 @@ fn run_one_round(module: &mut Module, cfg: &ProvedOptConfig) -> usize {
                 let call_bb = &mut caller.blocks[bi];
                 call_bb.stmts.extend(arg_stmts);
                 call_bb.terminator = Terminator::Goto(bmap[&callee.entry_block]);
+                caller_stmts += added_stmts;
             }
             inlined_calls += 1;
         }
     }
     inlined_calls
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::ConstValue;
+
+    fn make_module(adapted: bool) -> Module {
+        let sp = crate::Span::synthetic();
+        let mut m = Module::new("adapted_inline");
+        if adapted {
+            m.adapted_slice_elements.push(Type::I32);
+        }
+
+        let mut callee = Function::new("touch", Type::Unit, sp);
+        let p = callee.add_param(
+            "x",
+            Type::Ref {
+                inner: Box::new(Type::I32),
+                mutable: true,
+            },
+            false,
+            sp,
+        );
+        let cb = callee.add_block();
+        callee.entry_block = cb;
+        callee.block_mut(cb).push(Statement::Assign {
+            place: Place {
+                local: p,
+                projections: vec![Projection::Deref],
+            },
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(1))),
+            span: sp,
+        });
+        callee.block_mut(cb).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span: sp,
+        });
+        let callee_id = m.add_function(callee);
+
+        let mut caller = Function::new("caller", Type::Unit, sp);
+        caller.is_pub = true;
+        let s = caller.add_param(
+            "s",
+            Type::Slice {
+                elem: Box::new(Type::I32),
+                mutable: true,
+            },
+            false,
+            sp,
+        );
+        let idx = caller.add_param("i", Type::U64, false, sp);
+        let r = caller.add_local(
+            "r",
+            Type::Ref {
+                inner: Box::new(Type::I32),
+                mutable: true,
+            },
+            false,
+            sp,
+        );
+        let b0 = caller.add_block();
+        let b1 = caller.add_block();
+        caller.entry_block = b0;
+        caller.block_mut(b0).push(Statement::Assign {
+            place: Place::local(r),
+            rvalue: Rvalue::Borrow {
+                place: Place {
+                    local: s,
+                    projections: vec![Projection::Index(idx)],
+                },
+                mutable: true,
+            },
+            span: sp,
+        });
+        caller.block_mut(b0).set_term(Terminator::Call {
+            callee: Operand::FuncRef(callee_id),
+            args: vec![Operand::copy_local(r)],
+            dst: None,
+            next: b1,
+            span: sp,
+        });
+        caller.block_mut(b1).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span: sp,
+        });
+        m.add_function(caller);
+        m
+    }
+
+    #[test]
+    fn preserves_call_boundary_for_adapted_foreign_mut_borrow() {
+        let cfg = ProvedOptConfig::default();
+
+        let mut adapted = make_module(true);
+        assert_eq!(run(&mut adapted, &cfg), 0);
+        assert!(matches!(
+            adapted.functions[1].blocks[0].terminator,
+            Terminator::Call { .. }
+        ));
+
+        let mut ordinary = make_module(false);
+        assert_eq!(run(&mut ordinary, &cfg), 1);
+        assert!(matches!(
+            ordinary.functions[1].blocks[0].terminator,
+            Terminator::Goto(_)
+        ));
+    }
 }

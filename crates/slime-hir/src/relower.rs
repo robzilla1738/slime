@@ -104,6 +104,9 @@ pub fn relower_module(
         return Err(RelowerFallback);
     }
     if edit.old_items.is_empty() && edit.new_item_count == 0 {
+        if edit.byte_delta != 0 {
+            return Err(RelowerFallback);
+        }
         return Ok((
             hir,
             RelowerSummary {
@@ -325,7 +328,7 @@ pub fn relower_module(
     for item in &module.items[first..new_end] {
                 if let ItemKind::Fn(f) = &item.kind {
                     let new_id = DefId(defs.len() as u32);
-                    let attrs = validate_attrs(&item.attrs, false, &mut diag_tmp);
+                    let attrs = crate::attrs::validate_fn_attrs(&item.attrs, &mut diag_tmp);
                     if !diag_tmp.is_empty() {
                         return Err(RelowerFallback);
                     }
@@ -521,7 +524,7 @@ pub fn relower_module(
             ItemKind::Fn(f) => {
                 let def_id = fn_def_ids[fn_cursor];
                 fn_cursor += 1;
-                let attrs = validate_attrs(&item.attrs, false, &mut ctx.diagnostics);
+                let attrs = crate::attrs::validate_fn_attrs(&item.attrs, &mut ctx.diagnostics);
                 if same_bindings {
                     new_fn_meta.push((def_id, item.vis, attrs.clone(), item.span, hash_item(item)));
                 }

@@ -242,6 +242,10 @@ pub enum BuiltinSym {
     FnSqlCheck,
     /// Contextual `tasks { ... }` structured concurrency scope.
     FnTasks,
+    /// Contextual `race { ... }` first-to-finish cancellable task race.
+    FnRace,
+    /// Contextual `select { ... }` multi-channel wait.
+    FnSelect,
     /// Contextual `spawn { ... }` child task inside `tasks { ... }`.
     FnSpawn,
     /// Contextual `par for ...` deterministic parallel reduction.
@@ -404,6 +408,8 @@ pub enum BuiltinSym {
     FnDbg,
     /// `fmt_into(mut buf: [u8], format_str) -> Result<str, FmtError>` (`@no_alloc`)
     FnFmtInto,
+    /// Reverse-mode automatic differentiation `grad(f)(args...) -> (value, grads)`.
+    FnGrad,
     /// GPU fused multiply-add.
     Fma,
 }
@@ -515,6 +521,8 @@ impl BuiltinSym {
             "embed" => Self::FnEmbed,
             "sql_check" => Self::FnSqlCheck,
             "__slime_tasks" => Self::FnTasks,
+            "__slime_race" => Self::FnRace,
+            "__slime_select" => Self::FnSelect,
             "__slime_spawn" => Self::FnSpawn,
             "__slime_par_for" => Self::FnParFor,
             "Tape" => Self::Tape,
@@ -594,6 +602,7 @@ impl BuiltinSym {
             "println" => Self::FnPrintln,
             "dbg" => Self::FnDbg,
             "fmt_into" => Self::FnFmtInto,
+            "grad" => Self::FnGrad,
             _ => return None,
         })
     }

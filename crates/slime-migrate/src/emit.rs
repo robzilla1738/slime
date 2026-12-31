@@ -52,10 +52,8 @@ pub struct Emitter {
     pub uses_trusted: bool,
     /// Current `impl` target type name (used to substitute `Self` where helpful).
     pub self_ty_name: Option<String>,
-    /// Active function name (for attributing diagnostics & obligations).
-    pub current_fn: Option<String>,
-    /// Diagnostic index marking the start of the active function body.
-    pub current_fn_diag_start: usize,
+    /// Active function nesting stack `(name, unique_diag_codes)` for exact accounting.
+    pub fn_stack: Vec<(String, BTreeSet<String>)>,
     /// Running counter for unique `@slime-obligation` ids.
     pub obligation_counter: usize,
     /// True when translating inside a `#[cfg(test)]` module or test file.
@@ -80,8 +78,16 @@ pub struct Emitter {
     pub only_items: Option<BTreeSet<usize>>,
     /// True when emitting inside an `unsafe` block/fn (keeps `M_DEREF` active).
     pub in_unsafe: bool,
-    /// Set to `true` when `emit_file` emits a `pub mod _crate_root` stub header.
+    /// Set to `true` when `emit_file` emits a `mod _crate_root` stub header.
     pub extra_root_mod: bool,
+    /// Set to `true` when `_crate_root` must be `pub mod _crate_root` (no private items leaked).
+    pub extra_root_mod_pub: bool,
+    /// Full Slime module path of the extracted `_crate_root` module (defaults to `crate._crate_root`).
+    pub extra_root_mod_path: String,
+    /// Additional extracted sibling shared module declarations `(is_pub, mod_name)`.
+    pub extra_sibling_mods: Vec<(bool, String)>,
+    /// Additional `use <path>` lines emitted right after module declarations (for sibling cycle breaks).
+    pub extra_header_uses: Vec<String>,
     /// Items re-exported from `_crate_root` when extracted from `lib.rs`.
     pub extra_root_reexports: Vec<String>,
     /// Private items re-exported from `_crate_root` when extracted from `lib.rs`.
@@ -114,8 +120,7 @@ impl Emitter {
             macros_expanded: 0,
             uses_trusted: false,
             self_ty_name: None,
-            current_fn: None,
-            current_fn_diag_start: 0,
+            fn_stack: Vec::new(),
             obligation_counter: 0,
             in_test_context,
             in_trait: false,
@@ -129,6 +134,10 @@ impl Emitter {
             only_items: None,
             in_unsafe: false,
             extra_root_mod: false,
+            extra_root_mod_pub: false,
+            extra_root_mod_path: "crate._crate_root".to_owned(),
+            extra_sibling_mods: Vec::new(),
+            extra_header_uses: Vec::new(),
             extra_root_reexports: Vec::new(),
             extra_root_priv_reexports: Vec::new(),
             extra_root_mods: Vec::new(),
@@ -202,14 +211,21 @@ impl Emitter {
         }
     }
 
+    /// Returns the innermost active function name, if any.
+    pub fn active_fn_name(&self) -> Option<&str> {
+        self.fn_stack.last().map(|(n, _)| n.as_str())
+    }
+
     /// Records a manual-review diagnostic attributed to the current function when active.
     pub fn flag(&mut self, code: &str, line: usize, message: impl Into<String>) {
-        self.diagnostics.push(MigrateDiag::new(
-            code,
-            line,
-            self.current_fn.as_deref(),
-            message,
-        ));
+        let fn_name = if let Some((name, codes)) = self.fn_stack.last_mut() {
+            codes.insert(code.to_owned());
+            Some(name.as_str())
+        } else {
+            None
+        };
+        self.diagnostics
+            .push(MigrateDiag::new(code, line, fn_name, message));
     }
 
     /// Emits comments that appeared before `line` in the original source.
@@ -264,18 +280,16 @@ impl Emitter {
 
     /// Records the start of a function or test for per-function accounting.
     pub fn begin_fn(&mut self, name: String) {
-        self.current_fn = Some(name);
-        self.current_fn_diag_start = self.diagnostics.len();
+        self.fn_stack.push((name, BTreeSet::new()));
     }
 
     /// Finalizes the active function record with its exact diagnostic codes.
     pub fn end_fn(&mut self, name: String, line: usize, is_test: bool) {
-        let mut codes: Vec<String> = self.diagnostics[self.current_fn_diag_start..]
-            .iter()
-            .map(|d| d.code.clone())
-            .collect();
-        codes.sort();
-        codes.dedup();
+        let codes: Vec<String> = self
+            .fn_stack
+            .pop()
+            .map(|(_, set)| set.into_iter().collect())
+            .unwrap_or_default();
         self.fn_records.push(FnRecord {
             name,
             line,
@@ -283,7 +297,6 @@ impl Emitter {
             clean: codes.is_empty(),
             diag_codes: codes,
         });
-        self.current_fn = None;
     }
 
     /// Records and emits safety obligations as `@slime-obligation(...)` comments.

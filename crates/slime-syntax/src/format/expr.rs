@@ -244,9 +244,14 @@ impl Formatter {
                     if let ExprKind::Path(p) = &callee.kind {
                         if p.segments.len() == 1 {
                             match p.segments[0].ident.name.as_str() {
-                                "__slime_tasks" => {
+                                "__slime_tasks" | "__slime_race" => {
                                     if let ExprKind::Block(b) = &args[0].value.kind {
-                                        self.out.push_str("tasks");
+                                        let kw = if p.segments[0].ident.name == "__slime_race" {
+                                            "race"
+                                        } else {
+                                            "tasks"
+                                        };
+                                        self.out.push_str(kw);
                                         if args.len() > 1 {
                                             self.fmt_call_args(&args[1..]);
                                         }
@@ -255,6 +260,44 @@ impl Formatter {
                                         if wrap { self.out.push(')'); }
                                         return;
                                     }
+                                }
+                                "__slime_select" => {
+                                    self.out.push_str("select {\n");
+                                    self.indent += 1;
+                                    for arg in args {
+                                        self.write_indent();
+                                        match arg.label.as_ref().map(|l| l.name.as_str()) {
+                                            Some("default") => {
+                                                self.out.push_str("default => ");
+                                                self.fmt_expr(&arg.value, ExprCtx::Normal);
+                                            }
+                                            Some("timeout") => {
+                                                if let ExprKind::Tuple(items) = &arg.value.kind {
+                                                    if items.len() == 2 {
+                                                        self.out.push_str("timeout(");
+                                                        self.fmt_expr(&items[0], ExprCtx::Normal);
+                                                        self.out.push_str(") => ");
+                                                        self.fmt_expr(&items[1], ExprCtx::Normal);
+                                                    }
+                                                }
+                                            }
+                                            _ => {
+                                                if let ExprKind::Tuple(items) = &arg.value.kind {
+                                                    if items.len() == 2 {
+                                                        self.fmt_expr(&items[0], ExprCtx::Normal);
+                                                        self.out.push_str(" => ");
+                                                        self.fmt_expr(&items[1], ExprCtx::Normal);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        self.out.push('\n');
+                                    }
+                                    self.indent -= 1;
+                                    self.write_indent();
+                                    self.out.push('}');
+                                    if wrap { self.out.push(')'); }
+                                    return;
                                 }
                                 "__slime_spawn" if args.len() == 1 => {
                                     if let ExprKind::Closure { body, .. } = &args[0].value.kind {

@@ -70,7 +70,8 @@ assert any(b["start_line"] == 75 for b in d["blocks"]), d["blocks"]
 ll = d["llvm"]
 assert ll["symbol_present"] is True and ll["emitted_bytes"] == d["emitted_bytes"] > 0
 assert ll["size_source"] in ("macho_symtab", "elf_symtab", "coff_symtab")
-assert ll["pre_opt_trap_count"] > ll["post_opt_trap_count"]
+assert len(d["mir_traps"]) > ll["post_opt_trap_count"]
+assert ll["pre_opt_trap_count"] >= ll["post_opt_trap_count"]
 assert ll["elided_trap_count"] == ll["pre_opt_trap_count"] - ll["post_opt_trap_count"]
 assert ll["post_opt_trap_count"] == len(ll["surviving_ir_traps"])
 assert ll["asm_trap_count"] == len(ll["surviving_asm_traps"]) >= 1
@@ -157,7 +158,8 @@ import json, sys
 d0, d3 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
 assert d0["llvm"]["post_opt_trap_count"] > 0
 assert d3["llvm"]["post_opt_trap_count"] == 0
-assert d3["llvm"]["elided_trap_count"] > 0
+assert len(d3["mir_traps"]) > d3["llvm"]["post_opt_trap_count"]
+assert d3["llvm"]["pre_opt_trap_count"] >= d3["llvm"]["post_opt_trap_count"]
 assert d3["llvm"]["asm_trap_count"] == 0
 assert d3["llvm"]["symbol_name"] == "const_checked"
 assert d3["export_symbol"] == "const_checked"

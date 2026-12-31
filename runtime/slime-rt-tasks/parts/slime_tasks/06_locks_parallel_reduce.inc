@@ -19,6 +19,8 @@ struct slime_lock_t {
     st_lock_waiter_t *waiters;
     size_t wlen;
     size_t wcap;
+    uint64_t mcr_seq, mcr_ls;
+    uint32_t mcr_lc;
 };
 
 slime_lock_t *slime_lock_create(slime_task_pool_t *pool, const char *label) {
@@ -139,6 +141,10 @@ static st_lock_poll_t lock_poll(slime_lock_t *lock, slime_task_id_t task_id, st_
         lock->external_owner = true;
         lock->owner_thread = st_thread_id();
     }
+    if (got) {
+        mcr_emit(lock->pool, &lock->mcr_seq, &lock->mcr_lc, &lock->mcr_ls,
+            (uint32_t)task_id, (uint32_t)lock->id, 10u, 1u, 0u, 0u, ticket);
+    }
     /* Strict lock order lock->mu -> pool->mu prevents stale wait edges. */
     st_mutex_lock(&lock->pool->mu);
     st_task_entry_t *e = slot_get_locked(lock->pool, task_id);
@@ -227,6 +233,8 @@ bool slime_lock_release(slime_lock_t *lock, slime_task_id_t task_id) {
     released_ticket = lock->owner_ticket;
     lock->owner = 0;
     lock->external_owner = false;
+    mcr_emit(lock->pool, &lock->mcr_seq, &lock->mcr_lc, &lock->mcr_ls,
+        (uint32_t)task_id, (uint32_t)lock->id, 11u, 1u, 0u, 0u, released_ticket);
     if (lock->wlen > 0) {
         next_waiter = lock->waiters[0].task_id;
         st_cond_broadcast(&lock->available);

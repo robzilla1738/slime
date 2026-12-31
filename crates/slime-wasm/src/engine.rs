@@ -20,7 +20,7 @@ use slime_replay::{
 };
 use slime_stdlib::{get_module as get_std_module, StdLayer, ALL_MODULES as STD_MODULES};
 use slime_syntax::{format_source, Edition};
-use slime_vm::{ColumnsInstance, TableInstance, Value, Vm, VmConfig, VmError};
+use slime_vm::{ColumnsInstance, TableInstance, TaskSchedule, Value, Vm, VmConfig, VmError};
 
 use crate::json::{parse_json, write_json_str, write_opt_str, JsonValue};
 use crate::mir_format::{fmt_type, format_module as format_mir_module};
@@ -37,7 +37,7 @@ pub(crate) struct Request {
     pub(crate) args: Vec<JsonValue>,
     pub(crate) budget: u64,
     pub(crate) fuzz_cases: usize,
-    pub(crate) seed: u64,
+    pub(crate) seed: Option<u64>,
     pub(crate) pointer_width: PointerWidth,
     pub(crate) edition: Edition,
 }
@@ -98,10 +98,11 @@ pub(crate) fn request_from_fields(obj: &RequestFields) -> Result<Request, String
             .clamp(1, 4096) as usize,
     };
     let seed = match obj.get("seed") {
-        None | Some(JsonValue::Null) => 0u64,
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| "field `seed` must be a non-negative integer".to_owned())?,
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| "field `seed` must be a non-negative integer".to_owned())?,
+        ),
     };
     let pointer_width = match obj.get("pointer_width").and_then(JsonValue::as_u64) {
         Some(64) => PointerWidth::W64,
@@ -332,7 +333,13 @@ pub fn run_json(req_json: &str) -> (bool, String) {
             max_call_depth: 256,
         },
     );
-    let result = vm.call_by_name(&req.entry, parsed_args);
+    let result = match req.seed {
+        Some(seed) => {
+            let mut schedule = TaskSchedule::seeded(seed);
+            vm.call_scheduled(&req.entry, parsed_args, &mut schedule)
+        }
+        None => vm.call_by_name(&req.entry, parsed_args),
+    };
     let printed = vm.take_stdout();
     let (diags_json, human, _, _) = diags_payload(&unit.project.sources, &unit.diagnostics);
 
@@ -745,7 +752,8 @@ fn run_forall_in_browser(
         .collect();
     let prop_types: Vec<PropType> = params.iter().map(|p| forall_ty_to_prop(&p.ty)).collect();
     // Use CoverageScheduler + encode_replay_token only (never shrink_args, which calls Instant::now).
-    let mut scheduler = CoverageScheduler::new(req.seed);
+    let seed = req.seed.unwrap_or(0);
+    let mut scheduler = CoverageScheduler::new(seed);
     let mut total_steps = 0u64;
     let mut total_allocs = 0u64;
     let per_case_budget = req.budget.max(1);
@@ -798,7 +806,7 @@ fn run_forall_in_browser(
                 .join(", ");
             let token = ReplayToken {
                 version: REPLAY_TOKEN_VERSION,
-                seed: req.seed,
+                seed,
                 case_index: case_idx as u64,
                 module_path: req.file.clone(),
                 test_name: test_name.to_owned(),

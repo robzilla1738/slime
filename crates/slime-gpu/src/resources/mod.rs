@@ -145,6 +145,10 @@ impl BufferUsage {
     pub const MAP_WRITE: Self = Self(1 << 5);
     /// Usable for direct `host_write` updates.
     pub const HOST_WRITE: Self = Self(1 << 6);
+    /// Usable directly as a render-pass vertex or instance buffer.
+    pub const VERTEX: Self = Self(1 << 7);
+    /// Usable as an indirect compute or draw argument buffer.
+    pub const INDIRECT: Self = Self(1 << 8);
 
     /// Combine two usage masks.
     pub const fn union(self, other: Self) -> Self {
@@ -815,6 +819,11 @@ impl GpuResourceTracker {
             .get(handle.id as usize)
             .and_then(|s| s.live.as_ref())
             .is_some_and(|b| b.epoch == handle.epoch && b.generation == handle.generation)
+    }
+
+    /// Return the descriptor for a live caller-owned buffer handle.
+    pub fn buffer_desc(&self, handle: DeviceBufferHandle) -> Result<&BufferDesc, GpuError> {
+        self.validate_live_handle(handle, "buffer_desc")
     }
 
     /// Release the caller's ownership of `handle`.

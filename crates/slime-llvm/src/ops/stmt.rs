@@ -1,5 +1,20 @@
 use super::super::*;
 
+pub(crate) fn is_zero_const_operand(op: &Operand) -> bool {
+    match op {
+        Operand::Const(
+            ConstValue::U32(0)
+            | ConstValue::I32(0)
+            | ConstValue::U64(0)
+            | ConstValue::I64(0)
+            | ConstValue::Bool(false),
+        ) => true,
+        Operand::Const(ConstValue::F32(v)) => v.to_bits() == 0,
+        Operand::Const(ConstValue::F64(v)) => v.to_bits() == 0,
+        _ => false,
+    }
+}
+
 impl<'a> FnEmitter<'a> {
     pub(crate) fn emit_type_size_i64(&mut self, ty: &Type, shape: Option<&NarrowShape>) -> String {
         let lty = shaped_storage_type(self.m, ty, shape);
@@ -27,6 +42,14 @@ impl<'a> FnEmitter<'a> {
         );
     }
 
+    pub(crate) fn emit_zero_type_volatile(&mut self, ptr: &str, ty: &Type, shape: Option<&NarrowShape>) {
+        let sz = self.emit_type_size_i64(ty, shape);
+        let _ = writeln!(
+            self.out,
+            "  call void @llvm.memset.p0.p0.i64(ptr {ptr}, i8 0, i64 {sz}, i1 true)"
+        );
+    }
+
     // Only follow owned fields. References always leave destruction to the owner.
     // Delegate Table/Columns drops to named helper functions so recursive
     // heap-backed types (Vec<Rec<T>>, table<Rec<T>>, columns<Rec<T>>) emit
@@ -36,9 +59,27 @@ impl<'a> FnEmitter<'a> {
             Type::Table(id) => {
                 let def = &self.m.table_types[id.index()];
                 if def.buffer.is_some() && !self.m.type_needs_drop(&def.elem_ty) {
-                    let data = self.next_tmp();
-                    let _ = writeln!(self.out, "  {data} = load ptr, ptr {ptr}");
-                    let _ = writeln!(self.out, "  call void @__slime_free(ptr {data})");
+                    if self.m.contains_secrets {
+                        let shape = self
+                            .m
+                            .buffer_narrow_shape(*id)
+                            .filter(|_| self.opts.target == Target::Native);
+                        let elem_sz = shaped_storage_layout(
+                            self.m,
+                            &def.elem_ty,
+                            self.opts.target,
+                            shape.as_ref(),
+                        )
+                        .0;
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__slime_secret_free_buf(ptr {ptr}, i64 {elem_sz})"
+                        );
+                    } else {
+                        let data = self.next_tmp();
+                        let _ = writeln!(self.out, "  {data} = load ptr, ptr {ptr}");
+                        let _ = writeln!(self.out, "  call void @__slime_free(ptr {data})");
+                    }
                     let _ = writeln!(self.out, "  store %slime.Table zeroinitializer, ptr {ptr}");
                     return;
                 }
@@ -152,13 +193,11 @@ impl<'a> FnEmitter<'a> {
                 let (lhs_ty, _) = place_type(self.m, self.f, place)
                     .map_err(CodegenError::new)?;
                 // Initialize large zeroed buffers directly in their storage
-                // width. Building one SSA insert per byte is quadratic in LLVM.
+                // width on both native and wasm32. Building one SSA insert per
+                // element is quadratic in LLVM and bloats generated binaries.
                 if let Rvalue::Aggregate { kind: AggregateKind::Array(_), operands } = rvalue {
-                    if self.opts.target == Target::Native
-                        && is_large_copy_type(self.m, &lhs_ty, self.opts.target)
-                        && operands.iter().all(|op| matches!(op, Operand::Const(
-                            ConstValue::U32(0) | ConstValue::I32(0) | ConstValue::U64(0) | ConstValue::I64(0)
-                        )))
+                    if is_large_copy_type(self.m, &lhs_ty, self.opts.target)
+                        && operands.iter().all(is_zero_const_operand)
                     {
                         let (ptr, ty) = self.place_address(place, view::Access::Write)?;
                         let lhs_shape = self.place_narrow_shape(place);
@@ -1039,6 +1078,15 @@ impl<'a> FnEmitter<'a> {
                     self.emit_trap(*code);
                 }
                 let _ = writeln!(self.out, "{}:", ok);
+            }
+            Statement::StorageDead { local, .. } if self.f.secret_locals.contains(local) => {
+                let ty = self.f.locals[local.index()].ty.clone();
+                if !matches!(ty, Type::Ref { .. }) {
+                    let shape = self.view_shapes[local.index()].clone();
+                    if shaped_storage_type(self.m, &ty, shape.as_ref()) != "{}" {
+                        self.emit_zero_type_volatile(&format!("%l{}", local.0), &ty, shape.as_ref());
+                    }
+                }
             }
             Statement::StorageLive { .. } | Statement::StorageDead { .. } | Statement::Nop { .. } => {}
         }

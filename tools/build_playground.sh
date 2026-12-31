@@ -12,6 +12,9 @@ ENGINE_DIR="$SITE_DIR/engine"
 DEMOS_DIR="$SITE_DIR/demos"
 mkdir -p "$ENGINE_DIR" "$DEMOS_DIR"
 
+if [ -f tools/sync_onboarding_examples.mjs ]; then
+  node tools/sync_onboarding_examples.mjs --check
+fi
 if [ "$(cd "$SITE_DIR" && pwd)" != "$(pwd)/site" ]; then
   cp site/index.html "$SITE_DIR/$PLAYGROUND_HTML"
   cp site/style.css site/playground.mjs site/engine.mjs site/examples.mjs site/demo_runners.mjs site/zip.mjs "$SITE_DIR/"

@@ -15,7 +15,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::span::Span;
 use crate::types::{FuncId, TrapCode, Type};
 
+mod fuse_mir;
+mod plan;
+mod plan_memory;
 mod validate;
+pub use fuse_mir::synthesize_fused_mir;
+pub use plan::{
+    callback_may_trap, plan_execution, DeviceShard, DirectRenderBinding, ExecutionLimits,
+    ExecutionPlan, FusionDecision, FusionRejectReason, FusionReport, PlanOptions, PlannedStage,
+    ReductionTree, ResidentBufferRole, ScratchAssignment, ScratchPlan, ScratchSlot, ScratchSlotId,
+    StageBarrier, StageBarrierKind, StageId, StageKind, StageMember, TilePlan,
+};
 pub use validate::{select_device, validate_compute_graph};
 macro_rules! graph_id {
     ($name:ident) => {

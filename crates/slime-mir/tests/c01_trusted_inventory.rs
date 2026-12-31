@@ -15,11 +15,11 @@ use slime_mir::{
 #[test]
 fn canonical_inventory_parses_cleanly_and_covers_tiers() {
     let inv = parse_inventory_str(INVENTORY_TSV).expect("parse canonical inventory");
-    assert_eq!(inv.len(), 714, "expected 614 contracts + 56 prims + 20 inline helpers + 19 obligations + 5 rust_unsafe");
-    assert_eq!(inv.iter().filter(|p| p.tier == TrustedTier::CoreTcb).count(), 56);
+    assert_eq!(inv.len(), 805, "expected 705 contracts + 56 prims + 20 inline helpers + 19 obligations + 5 rust_unsafe");
+    assert_eq!(inv.iter().filter(|p| p.tier == TrustedTier::CoreTcb).count(), 57);
     assert_eq!(inv.iter().filter(|p| p.tier == TrustedTier::SysPrimitive).count(), 76);
     assert_eq!(inv.iter().filter(|p| p.tier == TrustedTier::Obligation).count(), 19);
-    assert_eq!(inv.iter().filter(|p| p.tier == TrustedTier::HostCapability).count(), 558);
+    assert_eq!(inv.iter().filter(|p| p.tier == TrustedTier::HostCapability).count(), 648);
     assert_eq!(inv.iter().filter(|p| p.tier == TrustedTier::RustUnsafe).count(), 5);
 }
 

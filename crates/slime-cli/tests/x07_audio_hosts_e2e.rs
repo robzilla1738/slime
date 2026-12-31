@@ -143,7 +143,17 @@ fn synth_and_effect_build_and_match_across_three_hosts() {
         ("synth", "slime_audio_synth", false),
         ("effect", "slime_audio_fx", true),
     ] {
-        let pkg = root.join("apps").join(stem);
+        let src_pkg = root.join("apps").join(stem);
+        let pkg = tmp.0.join(format!("{stem}_pkg"));
+        fs::create_dir_all(pkg.join("src")).expect("mkdir staged src");
+        let pkgs_raw = root.join("packages").display().to_string();
+        let pkgs_toml = pkgs_raw.strip_prefix(r"\\?\").unwrap_or(&pkgs_raw).replace('\\', "/");
+        let toml = fs::read_to_string(src_pkg.join("slime.toml"))
+            .expect("read slime.toml")
+            .replace("../../packages/", &format!("{pkgs_toml}/"));
+        fs::write(pkg.join("slime.toml"), toml).expect("write staged slime.toml");
+        fs::copy(src_pkg.join("src/main.slime"), pkg.join("src/main.slime"))
+            .expect("copy staged main.slime");
         let clap_dir = tmp.0.join(format!("{stem}_clap"));
         let wkl_dir = tmp.0.join(format!("{stem}_wkl"));
         let c_dir = tmp.0.join(format!("{stem}_c"));

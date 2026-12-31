@@ -38,8 +38,15 @@ fn host_mjs_path() -> PathBuf {
 fn file_url(path: &Path) -> String {
     let canonical = path.canonicalize().expect("canonical path");
     let text = canonical.to_string_lossy();
+    #[cfg(windows)]
+    let path = {
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/");
+        if text.starts_with('/') { text } else { format!("/{text}") }
+    };
+    #[cfg(not(windows))]
+    let path = text.into_owned();
     let mut url = String::from("file://");
-    for byte in text.bytes() {
+    for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
             url.push(byte as char);
         } else {
@@ -82,7 +89,7 @@ fn run_native_i32(mir: &slime_mir::Module, entry: &str, opt: OptLevel, san: bool
     };
     let emitted = emit_module(mir, &opts).expect("emit native IR");
     let dir = unique_tmp(&format!("native_{entry}"));
-    let bin = dir.join("bin");
+    let bin = dir.join(if cfg!(windows) { "bin.exe" } else { "bin" });
     if san {
         let harness = format!(
             "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\nvoid __slime_trap(int32_t code) {{ fprintf(stderr, \"trap %d\\n\", code); abort(); }}\nextern int32_t {entry}(void);\nint main(void) {{ printf(\"%d\", {entry}()); return 0; }}\n"
@@ -102,12 +109,21 @@ fn run_native_i32(mir: &slime_mir::Module, entry: &str, opt: OptLevel, san: bool
             .join("runtime")
             .join("slime-rt-c")
             .join("slime_rt.c");
-        let status = Command::new(clang)
-            .args(["-O0", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
-            .arg(&ir_path)
+        let mut san = Command::new(clang);
+        // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+        // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same harness
+        // uninstrumented on Windows so the parity assertions still execute.
+        san.args(["-O0", "-g"]);
+        #[cfg(not(target_os = "windows"))]
+        san.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+        san.arg(&ir_path)
             .arg(&c_path)
-            .arg(&rt_c)
-            .args(["-lm", "-lpthread", "-o"])
+            .arg(&rt_c);
+        if !cfg!(windows) {
+            san.args(["-lm", "-lpthread"]);
+        }
+        let status = san
+            .arg("-o")
             .arg(&bin)
             .output()
             .expect("clang san");

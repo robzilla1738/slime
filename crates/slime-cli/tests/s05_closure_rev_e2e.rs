@@ -327,6 +327,42 @@ fn main() uses { Net, Http, Tls, Clock, Console, Process } {
         return
     }
 
+    if mode == "reuse_clean_tls" {
+        let ca_s = Process.arg(3u32)
+        let ca = ca_s.as_str()
+        let mut url = String.from("https://127.0.0.1:")
+        url.push_str(port)
+        url.push_str("/clean")
+        let mut opts = default_client_options()
+        opts.read_timeout_ms = 1000u64
+        opts.ca_pem_path = String.from(ca)
+        let mut pool = HttpConnPool.new()
+        let r1 = pool.get(url.as_str(), opts)
+        let idle1 = pool.idle_len()
+        sleep_ms(30u64)
+        let mut opts2 = default_client_options()
+        opts2.read_timeout_ms = 1000u64
+        opts2.ca_pem_path = String.from(ca)
+        let r2 = pool.get(url.as_str(), opts2)
+        let idle2 = pool.idle_len()
+        match (r1, r2) {
+            (Ok(p1), Ok(p2)) => {
+                let mut s = String.from("R1=");
+                s.push_str(p1.body.as_str());
+                s.push_str(",R2=");
+                s.push_str(p2.body.as_str());
+                s.push_str(",i1=");
+                s.push_str(idle1.to_string().as_str());
+                s.push_str(",i2=");
+                s.push_str(idle2.to_string().as_str());
+                println(s.as_str())
+            }
+            _ => { println("ERR") }
+        }
+        pool.close()
+        return
+    }
+
     if mode == "smuggle_delayed_tls" {
         let ca_s = Process.arg(3u32)
         let ca = ca_s.as_str()
@@ -462,8 +498,8 @@ fn main() uses { Net, Http, Tls, Clock, Console, Process } {
 
     if mode == "dns_deadline_short" {
         let mut o = default_client_options()
-        o.dns_timeout_ms = 120u64
-        o.connect_timeout_ms = 10000u64
+        o.dns_timeout_ms = 10000u64
+        o.connect_timeout_ms = 120u64
         let t0 = Clock.now_ns()
         let res = get_bytes_with("http://198.51.100.1:81/slow", o)
         let ms = (Clock.now_ns() - t0) / 1000000u64
@@ -564,9 +600,13 @@ fn main() uses { Net, Http, Tls, Clock, Console, Process } {
 
     if mode == "write_resp_reject" {
         let p_u32 = match parse_u32_str(port) { Some(v) => v, None => { Process.exit(2i32); return } }
-        let mut st = match Net.tcp_connect_host("127.0.0.1", p_u32, Clock.deadline_after_ns(1000000000u64)) {
+        let mut st = match Net.tcp_connect_host_phased("127.0.0.1", p_u32, 0u64, 1000000000u64) {
             Ok(x) => x,
             Err(_) => { Console.eprintln("connect_err"); Process.exit(1i32); return }
+        }
+        let peer_ok = match st.peer_addr() {
+            Ok(pa) => pa.port() == p_u32,
+            Err(_) => false,
         }
         let r_bad_st = write_response_to_stream(mut st, HttpServerResp { status: 99u32, content_type: String.from("text/plain"), extra_headers: String.new(), body: Vec.new() }, true, 1000u64)
         let r_bad_ct = write_response_to_stream(mut st, HttpServerResp { status: 200u32, content_type: String.from("text/plain\r\nX: 1"), extra_headers: String.new(), body: Vec.new() }, true, 1000u64)
@@ -582,6 +622,7 @@ fn main() uses { Net, Http, Tls, Clock, Console, Process } {
         s.push_str(match r_bad_te { Err(HttpError.Malformed) => "1", _ => "0" })
         s.push_str(match r_bad_lf { Err(HttpError.Malformed) => "1", _ => "0" })
         s.push_str(match r_no_crlf { Ok(_) => "1", _ => "0" })
+        s.push_str(if peer_ok { "1" } else { "0" })
         println(s.as_str())
         return
     }
@@ -748,6 +789,23 @@ with tempfile.TemporaryDirectory() as td:
     ls.close()
     results["reuse_eof_tls"] = (rc, out, err, st["accepts"])
 
+    # 4b. Clean TLS 1.3 keep-alive reuse with default-on enable_tls_pooling = true!
+    def h_clean_tls(c, stats):
+        try:
+            with ctx.wrap_socket(c, server_side=True) as sc:
+                for idx in ("one", "two"):
+                    rl, _, _ = read_req(sc)
+                    if rl is None: return
+                    body = idx.encode()
+                    sc.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                time.sleep(0.15)
+        except OSError:
+            pass
+    ls, p, st = srv_once(h_clean_tls)
+    rc, out, err = run_bin(["reuse_clean_tls", str(p), cert], f"connect:127.0.0.1:{p}")
+    ls.close()
+    results["reuse_clean_tls"] = (rc, out, err, st["accepts"])
+
     # 5. Delayed smuggled response over TLS 1.3!
     def h_smuggle_tls(c, stats):
         try:
@@ -834,7 +892,7 @@ rc, out, err = run_bin(["huge_timeout", str(p)], f"connect:127.0.0.1:{p}")
 ls.close()
 results["huge_timeout"] = (rc, out, err, st["accepts"])
 
-# 12. DNS/connect tight deadline (120ms vs 10s connect_timeout_ms).
+# 12. Phased IP-literal connect honors tight connect_timeout_ms (120ms vs 10s dns_timeout_ms).
 rc, out, err = run_bin(["dns_deadline_short", "81"], "connect:198.51.100.1:81")
 results["dns_deadline_short"] = (rc, out, err)
 
@@ -949,6 +1007,10 @@ for k, v in results.items():
     if !sm_tcp.contains("R1=good,R2=fresh") || !sm_tcp.ends_with(", 2)") {
         defects.push(format!("smuggle_delayed_tcp: {sm_tcp}"));
     }
+    let rct = stdout.lines().find(|l| l.starts_with("reuse_clean_tls:")).unwrap_or("");
+    if !rct.contains("R1=one,R2=two,i1=1,i2=1") || !rct.ends_with(", 1)") {
+        defects.push(format!("reuse_clean_tls: {rct}"));
+    }
     let sm_tls = stdout.lines().find(|l| l.starts_with("smuggle_delayed_tls:")).unwrap_or("");
     if !sm_tls.contains("R1=good,R2=fresh") || !sm_tls.ends_with(", 2)") {
         defects.push(format!("smuggle_delayed_tls_desync: {sm_tls}"));
@@ -982,7 +1044,7 @@ for k, v in results.items():
         defects.push(format!("stream_edges: {se}"));
     }
     let wrr = stdout.lines().find(|l| l.starts_with("write_resp_reject:")).unwrap_or("");
-    if !wrr.contains("'111111'") || !wrr.ends_with(", True)") {
+    if !wrr.contains("'1111111'") || !wrr.ends_with(", True)") {
         defects.push(format!("write_resp_reject: {wrr}"));
     }
     let wrb = stdout.lines().find(|l| l.starts_with("write_resp_srv_bounds:")).unwrap_or("");

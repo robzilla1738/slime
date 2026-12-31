@@ -1,0 +1,1 @@
+slime completions <bash|zsh|fish|powershell>         Generate shell completion script

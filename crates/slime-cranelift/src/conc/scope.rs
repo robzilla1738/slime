@@ -18,6 +18,7 @@ pub(crate) extern "C" fn rt_task_scope_new(ctx: *mut JitContext, out: *mut u8) -
                 items: Vec::new(),
                 limit: None,
                 running_limit: None,
+                has_deadline: false,
                 running_live: 0,
                 live: 0,
                 wait_gen: 0,
@@ -69,6 +70,53 @@ pub(crate) extern "C" fn rt_task_scope_set_limit(ctx: *mut JitContext, scope_id:
         } else {
             inner.limit = Some(limit as usize);
         }
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(crate) extern "C" fn rt_task_scope_set_deadline(ctx: *mut JitContext, scope_id: u64, deadline_ns: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        let scope = host
+            .sync
+            .scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&scope_id)
+            .cloned();
+        let Some(scope) = scope else {
+            return TrapCode::StaleHandle as u32;
+        };
+        let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.joining {
+            return TrapCode::StaleHandle as u32;
+        }
+        if inner.has_deadline {
+            return TrapCode::Panic as u32;
+        }
+        if inner.scope.is_none() {
+            return TrapCode::StaleHandle as u32;
+        }
+        inner.has_deadline = true;
+        inner.scope.as_ref().expect("live scope").set_deadline(deadline_ns);
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(crate) extern "C" fn rt_task_scope_cancel(ctx: *mut JitContext, scope_id: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        let scope = host
+            .sync
+            .scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&scope_id)
+            .cloned();
+        let Some(scope) = scope else {
+            return TrapCode::StaleHandle as u32;
+        };
+        (scope.cancel)();
         0
     })
     .unwrap_or(TrapCode::Panic as u32)
@@ -401,8 +449,10 @@ fn close_scope_and_finalize(
         let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.scope.take()
     };
+    let mut timed_out = false;
     if let Some(mut task_scope) = task_scope {
         let _ = task_scope.join_all();
+        timed_out = task_scope.timed_out();
     }
     let removed = sync
         .scopes
@@ -425,7 +475,13 @@ fn close_scope_and_finalize(
             }
         });
     }
-    status
+    if status != 0 {
+        status
+    } else if timed_out {
+        3
+    } else {
+        0
+    }
 }
 
 pub(crate) extern "C" fn rt_task_spawn(
@@ -732,13 +788,35 @@ pub(crate) extern "C" fn rt_par_for_reduce(
     let Some(hdr) = snapshot_dispatch_header(ctx) else {
         return TrapCode::Panic as u32;
     };
-    let Some((module, sync)) = with_host_mut(ctx, |host| {
-        (Arc::clone(&host.module), Arc::clone(&host.sync))
-    }) else {
-        return TrapCode::Panic as u32;
+    let (module, sync, par_handles, child_inputs) = match with_host_mut(ctx, |host| {
+        let handles = super::par_handles::prepare_par_handles(host, map_fid, len as usize, user_ctx);
+        handles.map(|h| {
+            let inputs = (!host.buffers.is_empty() || host.parent_inputs.is_some()).then(|| {
+                let buffers = host
+                    .buffers
+                    .iter()
+                    .map(|(&id, buf)| (id, buf.share_for_scope()))
+                    .collect();
+                Arc::new(ScopedInputs {
+                    types: Arc::new(host.type_pool.clone()),
+                    buffers,
+                    parent: host.parent_inputs.clone(),
+                    next_handle: host.next_table_handle,
+                })
+            });
+            (Arc::clone(&host.module), Arc::clone(&host.sync), h, inputs)
+        })
+    }) {
+        Some(Ok(v)) => v,
+        Some(Err(st)) => return st,
+        None => return TrapCode::Panic as u32,
     };
     let n = elem_sz as usize;
     let Some(identity) = with_bytes(id_ptr, n, |b| b.to_vec()) else {
+        if let Some((_, pool_mu)) = par_handles {
+            let pool = pool_mu.into_inner().unwrap_or_else(|e| e.into_inner());
+            let _ = with_host_mut(ctx, |host| super::par_handles::finish_par_handles(host, pool));
+        }
         return TrapCode::Panic as u32;
     };
     let trapped = Arc::new(AtomicU64::new(0));
@@ -755,6 +833,15 @@ pub(crate) extern "C" fn rt_par_for_reduce(
                 Arc::clone(&sync),
                 crate::trampoline::ScopedCapsSlot::default(),
             );
+            if child_inputs.is_some() {
+                child.inherit_inputs(child_inputs.clone());
+            }
+            if let Some((ref plan, ref pool_mu)) = par_handles {
+                if let Err(st) = super::par_handles::attach_par_child(pool_mu, plan, range.clone(), &mut child) {
+                    let _ = trapped.compare_exchange(0, u64::from(st), Ordering::AcqRel, Ordering::Acquire);
+                    return acc;
+                }
+            }
             let mut dummy = [0u8; 8];
             let st = call_dispatch_with_child(
                 hdr,
@@ -767,6 +854,9 @@ pub(crate) extern "C" fn rt_par_for_reduce(
                 let code = TrapCode::from_u32(st).unwrap_or(TrapCode::Panic);
                 child.unwind_held_locks_with_poison(code, slime_mir::Span::synthetic(), code.as_str());
                 let _ = trapped.compare_exchange(0, u64::from(st), Ordering::AcqRel, Ordering::Acquire);
+            }
+            if let Some((ref plan, ref pool_mu)) = par_handles {
+                super::par_handles::merge_par_child(pool_mu, plan, range, &mut child);
             }
             acc
         },
@@ -796,9 +886,22 @@ pub(crate) extern "C" fn rt_par_for_reduce(
             out
         },
     );
+    let fin_err = if let Some((_, pool_mu)) = par_handles {
+        let pool = pool_mu.into_inner().unwrap_or_else(|e| e.into_inner());
+        match with_host_mut(ctx, |host| super::par_handles::finish_par_handles(host, pool)) {
+            Some(Ok(())) => 0,
+            Some(Err(st)) => st,
+            None => TrapCode::Panic as u32,
+        }
+    } else {
+        0
+    };
     let tr = trapped.load(Ordering::Acquire);
     if tr != 0 {
         return tr as u32;
+    }
+    if fin_err != 0 {
+        return fin_err;
     }
     if n > 0 && with_bytes_mut(out_ptr, n, |dst| dst.copy_from_slice(&res[..n])).is_none() {
         return TrapCode::Panic as u32;

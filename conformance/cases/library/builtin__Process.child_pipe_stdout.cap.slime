@@ -1,0 +1,3 @@
+pub fn main() uses { Process } {
+    let _ = Process.child_pipe_stdout(0u64)
+}

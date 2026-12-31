@@ -378,7 +378,7 @@ fn show(s: String) -> i32 {
     s.len().to_i32()
 }
 
-pub fn run() -> i32 {
+pub fn run() -> i32 uses { Console } {
     let mut v: Vec<Person> = Vec.new()
     v.push(Person { name: String.from("alice"), age: 30, meta: Meta { score: 7 }, children: Vec.new() })
     v.push(Person { name: String.from("carol"), age: 25, meta: Meta { score: 11 }, children: Vec.new() })
@@ -601,7 +601,7 @@ fn make_doubler() -> fn(i32) -> i32 {
     double
 }
 
-pub fn run() -> i32 {
+pub fn run() -> i32 uses { Console } {
     // 1. Non-capturing closure variable (direct, alias, HOF, returned).
     let double = |x: i32| -> i32 { x * 2 }
     let double2 = double

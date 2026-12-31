@@ -27,8 +27,11 @@ use crate::audit::{
 };
 
 mod mono;
+mod mono_ext;
 mod traits;
-use mono::{collect_trait_ext_dep_crates, validate_cargo_features, MonoContext, MonoStructSpec};
+pub use mono::validate_cargo_features;
+use mono::{collect_trait_ext_dep_crates, MonoContext, MonoStructSpec};
+use mono_ext::{MapSetMonoContext, MapSetMonoSpec};
 use traits::{
     async_type_contains_handle, try_monomorphize_generics, try_resolve_impl_trait_param,
 };
@@ -585,7 +588,22 @@ pub fn discover_dep_rustdoc_jsons_detailed(
     manifest_path: &Path,
     target_dir: &Path,
 ) -> Result<DepDiscovery, RustBindError> {
+    discover_dep_rustdoc_jsons_with_features(root_json, manifest_path, target_dir, true, &[])
+}
+
+/// Like [`discover_dep_rustdoc_jsons_detailed`], forwarding root Cargo `default_features` and
+/// `features` into `cargo metadata` (and applying each resolved package's exact active feature
+/// list to workspace-member `cargo +nightly rustdoc` calls; Cargo rejects `--features` on
+/// non-workspace `-p <dep>` invocations).
+pub fn discover_dep_rustdoc_jsons_with_features(
+    root_json: &str,
+    manifest_path: &Path,
+    target_dir: &Path,
+    default_features: bool,
+    features: &[&str],
+) -> Result<DepDiscovery, RustBindError> {
     const MAX_DEP_CRATES: usize = 64;
+    validate_cargo_features(features)?;
     let root_doc = parse_crate_doc("root", root_json)?;
     let mut out = BTreeMap::new();
     let mut warnings = Vec::new();
@@ -600,8 +618,14 @@ pub fn discover_dep_rustdoc_jsons_detailed(
     if queue.is_empty() {
         return Ok(DepDiscovery { jsons: out, warnings });
     }
-    let mut pkg_specs: Option<HashMap<String, String>> = None;
+    let mut pkg_specs: Option<HashMap<String, DepPkgSpec>> = None;
     let doc_dir = target_dir.join("doc");
+    let mut sorted_features: Vec<&str> = features.to_vec();
+    sorted_features.sort_unstable();
+    let expected_stamp = format!(
+        "default_features={default_features}\nfeatures={}\n",
+        sorted_features.join(",")
+    );
     while let Some(crate_name) = queue.pop_front() {
         if out.len() >= MAX_DEP_CRATES {
             warnings.push(format!(
@@ -614,7 +638,14 @@ pub fn discover_dep_rustdoc_jsons_detailed(
             continue;
         }
         let json_path = doc_dir.join(format!("{crate_key}.json"));
-        let raw_json = if json_path.is_file() {
+        let stamp_path = doc_dir.join(format!("{crate_key}.json.features"));
+        let cached_ok = json_path.is_file()
+            && match std::fs::read_to_string(&stamp_path) {
+                Ok(stamp) => stamp == expected_stamp,
+                // Allow pre-staged dep JSONs without a sidecar only for default features.
+                Err(_) => default_features && features.is_empty(),
+            };
+        let raw_json = if cached_ok {
             match std::fs::read_to_string(&json_path) {
                 Ok(s) => s,
                 Err(e) => {
@@ -627,48 +658,77 @@ pub fn discover_dep_rustdoc_jsons_detailed(
             }
         } else {
             if pkg_specs.is_none() {
-                pkg_specs = Some(cargo_metadata_crate_specs(manifest_path)?);
+                pkg_specs = Some(cargo_metadata_crate_specs(
+                    manifest_path,
+                    default_features,
+                    features,
+                )?);
             }
-            let spec = pkg_specs
+            let dep_pkg = pkg_specs
                 .as_ref()
                 .and_then(|m| m.get(&crate_key).or_else(|| m.get(&crate_name)))
                 .cloned();
-            let Some(spec) = spec else {
+            let Some(dep_pkg) = dep_pkg else {
                 warnings.push(format!(
                     "dependency `{crate_name}` (`{crate_key}`) not found in cargo metadata for `{}`",
                     manifest_path.display()
                 ));
                 continue;
             };
-            let cmd_out = Command::new("cargo")
-                .args(["+nightly", "rustdoc", "--offline", "--manifest-path"])
+            let mut cmd = Command::new("cargo");
+            cmd.args(["+nightly", "rustdoc", "--offline", "--manifest-path"])
                 .arg(manifest_path)
                 .arg("--target-dir")
                 .arg(target_dir)
-                .args(["-p", &spec, "--lib", "--", "-Z", "unstable-options", "--output-format", "json"])
+                .args(["-p", &dep_pkg.spec]);
+            if dep_pkg.is_workspace_member {
+                let resolved_refs: Vec<&str> = dep_pkg
+                    .resolved_features
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                validate_cargo_features(&resolved_refs)?;
+                cmd.arg("--no-default-features");
+                if !resolved_refs.is_empty() {
+                    cmd.arg("--features").arg(resolved_refs.join(","));
+                }
+            }
+            let cmd_out = cmd
+                .args(["--lib", "--", "-Z", "unstable-options", "--output-format", "json"])
                 .output()
                 .map_err(|e| RustBindError {
-                    message: format!("failed to run cargo +nightly rustdoc for `{spec}`: {e}"),
+                    message: format!(
+                        "failed to run cargo +nightly rustdoc for `{}`: {e}",
+                        dep_pkg.spec
+                    ),
                 })?;
             if !cmd_out.status.success() {
                 let stderr = String::from_utf8_lossy(&cmd_out.stderr);
                 let excerpt: String = stderr.trim().chars().take(400).collect();
                 warnings.push(format!(
-                    "cargo +nightly rustdoc --offline -p `{spec}` failed ({}): {excerpt}",
-                    cmd_out.status
+                    "cargo +nightly rustdoc --offline -p `{}` failed ({}): {excerpt}",
+                    dep_pkg.spec, cmd_out.status
                 ));
                 continue;
             }
-            match std::fs::read_to_string(&json_path) {
+            let s = match std::fs::read_to_string(&json_path) {
                 Ok(s) => s,
                 Err(e) => {
                     warnings.push(format!(
-                        "cargo +nightly rustdoc -p `{spec}` succeeded but `{}` unreadable: {e}",
+                        "cargo +nightly rustdoc -p `{}` succeeded but `{}` unreadable: {e}",
+                        dep_pkg.spec,
                         json_path.display()
                     ));
                     continue;
                 }
+            };
+            if let Err(e) = std::fs::write(&stamp_path, &expected_stamp) {
+                warnings.push(format!(
+                    "failed to write feature stamp `{}`: {e}",
+                    stamp_path.display()
+                ));
             }
+            s
         };
         let dep_doc = match parse_crate_doc(&crate_key, &raw_json) {
             Ok(d) => d,
@@ -751,20 +811,38 @@ fn referenced_external_reexport_crates(doc: &CrateDoc) -> BTreeSet<String> {
                 && visited.insert(id.clone())
             {
                 queue.push_back(id);
+            } else if let Some(s) = child.get("inner").and_then(|i| i.get("struct")) {
+                mono_ext::collect_eq_hash_default_ext_crates(doc, s, &mut deps);
             }
         }
     }
     deps
 }
 
-fn cargo_metadata_crate_specs(manifest_path: &Path) -> Result<HashMap<String, String>, RustBindError> {
-    let output = Command::new("cargo")
-        .args(["metadata", "--offline", "--format-version", "1", "--manifest-path"])
-        .arg(manifest_path)
-        .output()
-        .map_err(|e| RustBindError {
-            message: format!("failed to run cargo metadata --offline: {e}"),
-        })?;
+#[derive(Clone)]
+struct DepPkgSpec {
+    spec: String,
+    is_workspace_member: bool,
+    resolved_features: Vec<String>,
+}
+
+fn cargo_metadata_crate_specs(
+    manifest_path: &Path,
+    default_features: bool,
+    features: &[&str],
+) -> Result<HashMap<String, DepPkgSpec>, RustBindError> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--offline", "--format-version", "1", "--manifest-path"])
+        .arg(manifest_path);
+    if !default_features {
+        cmd.arg("--no-default-features");
+    }
+    if !features.is_empty() {
+        cmd.arg("--features").arg(features.join(","));
+    }
+    let output = cmd.output().map_err(|e| RustBindError {
+        message: format!("failed to run cargo metadata --offline: {e}"),
+    })?;
     if !output.status.success() {
         return Err(RustBindError {
             message: format!(
@@ -776,6 +854,16 @@ fn cargo_metadata_crate_specs(manifest_path: &Path) -> Result<HashMap<String, St
     let meta = Json::parse(&String::from_utf8_lossy(&output.stdout)).map_err(|e| RustBindError {
         message: format!("invalid cargo metadata JSON: {e}"),
     })?;
+    let ws_members: BTreeSet<String> = meta
+        .get("workspace_members")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Json::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut specs_by_id = HashMap::new();
     let mut lib_names_by_id = HashMap::new();
     if let Some(packages) = meta.get("packages").and_then(Json::as_array) {
@@ -802,8 +890,9 @@ fn cargo_metadata_crate_specs(manifest_path: &Path) -> Result<HashMap<String, St
             }
         }
     }
-    // Prefer versions actually linked by the root package's dependency graph when multiple exist.
+    // Prefer versions and active features resolved by the root package's dependency graph.
     let mut out = HashMap::new();
+    let mut node_features: HashMap<&str, Vec<String>> = HashMap::new();
     if let (Some(root_pkg), Some(nodes)) = (
         meta.get("resolve")
             .and_then(|r| r.get("root"))
@@ -823,7 +912,18 @@ fn cargo_metadata_crate_specs(manifest_path: &Path) -> Result<HashMap<String, St
                     }
                 }
             }
+            let feats = node
+                .get("features")
+                .and_then(Json::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Json::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
             node_deps.insert(nid, deps);
+            node_features.insert(nid, feats);
         }
         let mut q = VecDeque::new();
         let mut seen = BTreeSet::new();
@@ -831,7 +931,13 @@ fn cargo_metadata_crate_specs(manifest_path: &Path) -> Result<HashMap<String, St
         seen.insert(root_pkg);
         while let Some(nid) = q.pop_front() {
             if let (Some(k), Some(spec)) = (lib_names_by_id.get(nid), specs_by_id.get(nid)) {
-                out.entry(k.clone()).or_insert_with(|| spec.clone());
+                let resolved_features = node_features.get(nid).cloned().unwrap_or_default();
+                let is_workspace_member = ws_members.contains(nid);
+                out.entry(k.clone()).or_insert_with(|| DepPkgSpec {
+                    spec: spec.clone(),
+                    is_workspace_member,
+                    resolved_features,
+                });
             }
             if let Some(deps) = node_deps.get(nid) {
                 for did in deps {
@@ -844,7 +950,13 @@ fn cargo_metadata_crate_specs(manifest_path: &Path) -> Result<HashMap<String, St
     }
     for (pid, k) in lib_names_by_id {
         if let Some(spec) = specs_by_id.get(&pid) {
-            out.entry(k).or_insert_with(|| spec.clone());
+            let is_workspace_member = ws_members.contains(&pid);
+            let resolved_features = node_features.get(pid.as_str()).cloned().unwrap_or_default();
+            out.entry(k).or_insert_with(|| DepPkgSpec {
+                spec: spec.clone(),
+                is_workspace_member,
+                resolved_features,
+            });
         }
     }
     Ok(out)
@@ -921,6 +1033,8 @@ pub fn bind_rust_crate_from_json_with_features(
         item_rust_paths: BTreeMap::new(),
         mono_structs: Vec::new(),
         mono_active: None,
+        map_set_mono_structs: Vec::new(),
+        map_set_active: None,
         used_ext_deps: BTreeMap::new(),
         ext_handle_items: Vec::new(),
         struct_layouts: BTreeMap::new(),
@@ -979,6 +1093,7 @@ pub fn bind_rust_crate_from_json_with_features(
     // Pass 1.8: register concrete monomorphizations of array-backed generic structs and
     // dependency handle types referenced directly by concrete primitive trait impls.
     ctx.discover_mono_structs(&top_items);
+    ctx.discover_map_set_mono_structs(&top_items);
     ctx.discover_ext_dep_handles(&top_items);
 
     // Pass 2: emit structs, enums, traits, methods, free functions.
@@ -991,6 +1106,7 @@ pub fn bind_rust_crate_from_json_with_features(
         }
     }
     ctx.emit_mono_structs();
+    ctx.emit_map_set_mono_structs();
     ctx.emit_ext_dep_handles();
 
     // Emit shared owned-buffer free helpers only when actually referenced by String/Vec returns.
@@ -1557,6 +1673,8 @@ struct BindCtx<'a> {
     item_rust_paths: BTreeMap<ItemKey, String>,
     mono_structs: Vec<MonoStructSpec>,
     mono_active: Option<MonoContext>,
+    map_set_mono_structs: Vec<MapSetMonoSpec>,
+    map_set_active: Option<MapSetMonoContext>,
     used_ext_deps: BTreeMap<String, (String, String)>,
     ext_handle_items: Vec<ItemKey>,
     struct_layouts: BTreeMap<ItemKey, StructLayout>,
@@ -2889,6 +3007,7 @@ impl BindCtx<'_> {
 
     fn process_trait(&mut self, key: &ItemKey, name: &str, t: &Json, mod_path: &[String]) {
         if t.get("is_unsafe").and_then(Json::as_bool).unwrap_or(false) && !self.options.allow_unsafe {
+            let _ = self.emit_safe_scalar_bytes_trait_methods(key, name, t, mod_path);
             self.skip(
                 name,
                 "trait",
@@ -3020,6 +3139,7 @@ impl BindCtx<'_> {
             return;
         }
         let _ = self.emit_primitive_trait_impl_shims(key, name, t, mod_path);
+        let _ = self.emit_safe_scalar_bytes_trait_methods(key, name, t, mod_path);
         self.skip(
             name,
             "trait",
@@ -3316,6 +3436,13 @@ impl BindCtx<'_> {
                 generic_subst = Some(subst);
                 turbofish = tf;
             } else {
+                if !is_trait_method
+                    && !is_async
+                    && owner.is_none()
+                    && self.try_emit_generic_free_fn_shims(crate_idx, name, f, mod_path) > 0
+                {
+                    return true;
+                }
                 if !is_trait_method {
                     self.skip(
                         &qual,
@@ -3707,6 +3834,11 @@ impl BindCtx<'_> {
         }
         if let Some(rp) = ty.get("resolved_path") {
             if let Some(mc) = &self.mono_active {
+                if let Some(mt) = mc.resolve_self_struct(crate_idx, rp) {
+                    return Ok(mt);
+                }
+            }
+            if let Some(mc) = &self.map_set_active {
                 if let Some(mt) = mc.resolve_self_struct(crate_idx, rp) {
                     return Ok(mt);
                 }

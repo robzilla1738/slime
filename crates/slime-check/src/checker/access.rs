@@ -203,6 +203,14 @@ impl Checker<'_> {
                         }
                     }
                     BuiltinSym::Box => Ty::TypeRef(Box::new(Ty::BoxDyn(BOX_CONSTRUCTOR))),
+                    BuiltinSym::FnGrad => {
+                        self.diagnostics.push(
+                            Diagnostic::error("`grad` must be called immediately as `grad(f)(args...)`")
+                                .with_code("E_AD_UNSUPPORTED_OP")
+                                .with_primary(span, "call `grad(f)` with arguments"),
+                        );
+                        Ty::Error
+                    }
                     _ => {
                         if let Some(ty) = Ty::from_builtin(*b, Vec::new()) {
                             Ty::TypeRef(Box::new(ty))

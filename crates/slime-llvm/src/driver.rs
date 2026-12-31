@@ -1,11 +1,12 @@
 #[path = "runtime/driver/discovery.rs"]
 mod discovery;
+#[path = "runtime/driver/ir_scan.rs"]
+mod ir_scan;
 #[path = "runtime/driver/runtime_objects.rs"]
 mod runtime_objects;
 #[path = "runtime/driver/wasm.rs"]
 mod wasm;
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,6 +23,7 @@ use discovery::{
     command_exists, ensure_net_ffi_staticlib, find_cross_gcc, find_windows_accesskit,
     unique_temp_dir,
 };
+use ir_scan::ir_needs_libm;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 use discovery::source_net_ffi_root;
 #[cfg(test)]
@@ -31,6 +33,7 @@ pub use discovery::{
     find_native_accesskit, find_openssl_libs, find_openssl_prefix, find_sqlite_dir,
     is_cross_triple, is_windows_triple,
 };
+pub use ir_scan::{ir_referenced_symbols, ir_uses_recordable_effect, should_enable_recording};
 pub use wasm::{
     compile_wasm, compile_wasm_for_inspection, compile_wasm_with_map, compile_wasm_with_simd,
     compile_wasm_with_symbols, WasmLinkSymbol,
@@ -165,115 +168,6 @@ pub fn compile_native_staged(
 /// full set of target, debug and floating-point options.
 pub trait NativeUnits {
     fn compile(&self, clang: &Command, ir: &Path, dir: &Path) -> Result<Vec<PathBuf>, CodegenError>;
-}
-
-/// Collects external `@symbol` identifiers referenced in LLVM IR bodies,
-/// skipping comments, quoted string literals, `declare` lines, and symbols
-/// defined within the module itself.
-pub fn ir_referenced_symbols(llvm_ir: &str) -> BTreeSet<&str> {
-    let mut defined = BTreeSet::new();
-    let mut refs = BTreeSet::new();
-    let is_sym = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$');
-    for line in llvm_ir.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with("declare ") {
-            continue;
-        }
-        let is_define = trimmed.starts_with("define ");
-        let is_global_def = trimmed.starts_with('@');
-        let bytes = trimmed.as_bytes();
-        let mut i = 0;
-        let mut in_str = false;
-        let mut first_sym = true;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_str {
-                if b == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if b == b'"' {
-                    in_str = false;
-                }
-                i += 1;
-                continue;
-            }
-            if b == b';' {
-                break;
-            }
-            if b == b'"' {
-                in_str = true;
-                i += 1;
-                continue;
-            }
-            if b == b'@' {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len() && is_sym(bytes[end]) {
-                    end += 1;
-                }
-                if end > start {
-                    let sym = &trimmed[start..end];
-                    if (is_define || is_global_def) && first_sym {
-                        defined.insert(sym);
-                    } else {
-                        refs.insert(sym);
-                    }
-                    first_sym = false;
-                    i = end;
-                    continue;
-                }
-            }
-            i += 1;
-        }
-    }
-    for sym in defined {
-        refs.remove(sym);
-    }
-    refs
-}
-
-/// Returns `true` iff `llvm_ir` references a recordable effect capability,
-/// task/sync primitive, or recorder hook.
-pub fn ir_uses_recordable_effect(llvm_ir: &str) -> bool {
-    let syms = ir_referenced_symbols(llvm_ir);
-    const PREFIXES: &[&str] = &[
-        "slime_cap_net_",
-        "slime_cap_tls_",
-        "slime_tls_",
-        "slime_cap_db_",
-        "slime_cap_fs_",
-        "slime_cap_http_",
-        "slime_cap_ws_",
-        "slime_http_v1_",
-        "slime_ws_v1_",
-        "slime_cap_process_",
-        "slime_cap_clock_",
-        "slime_cap_desktop_",
-        "slime_task_",
-        "slime_chan_",
-        "slime_lock_",
-        "slime_par_for_reduce",
-        "slime_record_",
-        "slime_runtime_record_",
-        "slime_ckpt_",
-    ];
-    PREFIXES.iter().any(|p| {
-        syms.range(*p..)
-            .next()
-            .is_some_and(|sym| sym.starts_with(p))
-    })
-}
-
-/// Returns `true` iff `llvm_ir` or `harness_c` requires the recording runtime.
-pub fn should_enable_recording(llvm_ir: &str, harness_c: Option<&str>) -> bool {
-    ir_uses_recordable_effect(llvm_ir)
-        || harness_c.is_some_and(|h| {
-            h.contains("slime_record_")
-                || h.contains("slime_runtime_record_")
-                || h.contains("slime_ckpt_")
-                || h.contains("slime_cap_")
-        })
 }
 
 /// Like [`compile_native_staged`], with optional parallel LLVM code generation.
@@ -460,6 +354,16 @@ pub fn compile_native_with_link_mode(
             )
             .map_err(|e| CodegenError::new(format!("failed to stage slime_rt.h: {e}")))?;
             fs::write(
+                tmp.join("slime_primitives.h"),
+                gunzip_bytes(blobs::SLIME_PRIMITIVES_H_GZ),
+            )
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_primitives.h: {e}")))?;
+            fs::write(
+                tmp.join("slime_trusted_wrappers.h"),
+                gunzip_bytes(blobs::SLIME_TRUSTED_WRAPPERS_H_GZ),
+            )
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_trusted_wrappers.h: {e}")))?;
+            fs::write(
                 &rt_c_path,
                 gunzip_bytes(blobs::SLIME_RT_C_GZ),
             )
@@ -565,6 +469,10 @@ pub fn compile_native_with_link_mode(
     }
     if uses_cap_http || uses_cap_ws {
         stage_c("slime_http_v1.h", &gunzip_bytes(blobs::SLIME_HTTP_V1_H_GZ))?;
+        stage_c(
+            "slime_handle_table.h",
+            &gunzip_bytes(blobs::SLIME_HANDLE_TABLE_H_GZ),
+        )?;
         if uses_cap_http {
             stage_c("slime_cap_http.c", &gunzip_bytes(blobs::SLIME_CAP_HTTP_C_GZ))?;
         }
@@ -962,7 +870,7 @@ pub fn compile_native_with_link_mode(
         clang_cmd.args(["-target", triple]);
     }
     if debug {
-        clang_cmd.arg("-g");
+        clang_cmd.arg(if is_msvc { "-gcodeview" } else { "-gdwarf-4" });
         if out_path != published_path {
             clang_cmd.arg(format!(
                 "-fdebug-prefix-map={}={}",
@@ -993,26 +901,38 @@ pub fn compile_native_with_link_mode(
         fs::write(&pgo_rt_c_path, crate::profile::instrument::SLIME_PGO_RT_C.as_bytes())
             .map_err(|e| CodegenError::new(format!("failed to stage slime_pgo_rt.c: {e}")))?;
     }
-    let pgo_order_path = if let crate::profile::PgoMode::Use(ref prof) = options.pgo {
-        if !is_cross && (is_apple || (release && linux && command_exists("ld.lld"))) {
-            let syms = crate::profile::pgo::linker_order_symbols(&staged_ir, prof, is_apple);
-            if !syms.is_empty() {
-                let path = tmp.join("pgo.order");
-                let content = format!("{}\n", syms.join("\n"));
-                fs::write(&path, content.as_bytes()).map_err(|e| {
-                    CodegenError::new(format!("failed to write pgo.order: {e}"))
-                })?;
-                Some(path)
-            } else {
-                None
-            }
+    let pgo_c_gen = pgo_gen_enabled
+        && cross_gcc.is_none()
+        && !is_cross
+        && (linux || is_apple)
+        && clang_supports_instr_profile(&clang_cmd, &tmp);
+    let pgo_c_flags: Vec<String> = if pgo_c_gen {
+        vec!["-fprofile-instr-generate".to_owned()]
+    } else if matches!(options.pgo, crate::profile::PgoMode::Use(_)) && !is_cross && cross_gcc.is_none() {
+        if let Some(ref profdata) = options.pgo_c_profile {
+            // `-O3 -fprofile-instr-use` aggressively inlines hot C runtime helpers
+            // (+3.4..3.7% binary bloat, zero fsync-bound speedup); `-Os` keeps
+            // profile-guided layout while preventing C-runtime code-size bloat.
+            vec![
+                "-Os".to_owned(),
+                format!("-fprofile-instr-use={}", profdata.display()),
+                "-Wno-profile-instr-unprofiled".to_owned(),
+                "-Wno-profile-instr-out-of-date".to_owned(),
+            ]
         } else {
-            None
+            Vec::new()
         }
     } else {
-        None
+        Vec::new()
     };
+    let pgo_order_enabled = matches!(options.pgo, crate::profile::PgoMode::Use(_))
+        && !is_cross
+        && cross_gcc.is_none()
+        && (is_apple || (release && linux && command_exists("ld.lld")));
 
+    let needs_libm = ir_needs_libm(&staged_ir, &ir_syms, &cr_objs, harness_c)
+        || uses_cap_db
+        || uses_cap_desktop;
     let has_cap_c = !cap_c_srcs.is_empty();
     let output = if let Some((gcc, gcc_has_pthread)) = cross_gcc {
         if !is_win {
@@ -1047,7 +967,7 @@ pub fn compile_native_with_link_mode(
         cmd.envs(sanitize_env_for_repro());
         cmd.args(repro_c_flags(&tmp, debug));
         if debug {
-            cmd.arg("-g");
+            cmd.arg("-gdwarf-4");
         }
         cmd.arg("-ffp-contract=off").arg(options.opt_level.as_flag());
         if options.profile == slime_mir::BuildProfile::Release {
@@ -1083,11 +1003,14 @@ pub fn compile_native_with_link_mode(
             }
         }
         cmd.arg("-o").arg(out_path);
-        if !is_win {
+        if !is_win && needs_libm {
             cmd.arg("-lm");
         }
         if let Some(desc) = target_desc {
             cmd.args(repro_link_flags(desc, link_mode, release, debug));
+        }
+        if is_msvc && debug {
+            cmd.arg("-Wl,/DEBUG");
         }
         if options.profile == slime_mir::BuildProfile::Release {
             cmd.arg("-Wl,--gc-sections");
@@ -1111,12 +1034,50 @@ pub fn compile_native_with_link_mode(
         cmd.output()
             .map_err(|e| CodegenError::new(format!("failed to invoke {gcc}: {e}")))?
     } else {
-        let bridges = if release && !is_cross && (linux || is_apple) && cap_c_srcs.len() > 1 {
+        let use_pgo_c_objs = !pgo_c_flags.is_empty();
+        let bridges = if !use_pgo_c_objs && release && !is_cross && (linux || is_apple) && cap_c_srcs.len() > 1 {
             Some(runtime_objects::compile(
-                &clang_cmd, &tmp, &cap_c_srcs, &cap_cflags, uses_threads, record_enabled,
+                &clang_cmd, &tmp, &cap_c_srcs, &cap_cflags, &[], uses_threads, record_enabled,
             ).inspect_err(|_| {
                 let _ = fs::remove_dir_all(&tmp);
             })?)
+        } else {
+            None
+        };
+        let pgo_c_objs = if use_pgo_c_objs {
+            let mut srcs = Vec::new();
+            if has_shim && uses_trap_site {
+                srcs.push(rt_c_path.clone());
+            }
+            if record_enabled {
+                srcs.push(rec_c_path.clone());
+                srcs.push(rt_rec_c_path.clone());
+                srcs.push(ckpt_c_path.clone());
+            }
+            if uses_tasks {
+                srcs.push(tasks_c_path.clone());
+            }
+            srcs.extend(cap_c_srcs.iter().cloned());
+            if has_shim {
+                srcs.push(shim_path.clone());
+            }
+            let mut objs = runtime_objects::compile(
+                &clang_cmd, &tmp, &srcs, &cap_cflags, &pgo_c_flags, uses_threads, record_enabled,
+            ).inspect_err(|_| {
+                let _ = fs::remove_dir_all(&tmp);
+            })?;
+            if pgo_gen_enabled {
+                let pgo_rt_dir = tmp.join("pgo_rt");
+                fs::create_dir_all(&pgo_rt_dir)
+                    .map_err(|e| CodegenError::new(format!("failed to create pgo_rt dir: {e}")))?;
+                let rt_objs = runtime_objects::compile(
+                    &clang_cmd, &pgo_rt_dir, std::slice::from_ref(&pgo_rt_c_path), &cap_cflags, &[], uses_threads, false,
+                ).inspect_err(|_| {
+                    let _ = fs::remove_dir_all(&tmp);
+                })?;
+                objs.extend(rt_objs);
+            }
+            Some(objs)
         } else {
             None
         };
@@ -1138,13 +1099,52 @@ pub fn compile_native_with_link_mode(
         } else {
             cmd.args(["-x", "ir"]).arg(&ll_path);
         }
+        let pgo_order_path = if pgo_order_enabled {
+            if let crate::profile::PgoMode::Use(ref prof) = options.pgo {
+                let renames = fs::read_to_string(tmp.join("cgu.renames"))
+                    .map(|text| {
+                        text.lines()
+                            .filter_map(|line| {
+                                let (orig, mangled) = line.split_once('\t')?;
+                                Some((orig.to_owned(), mangled.to_owned()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let syms = crate::profile::pgo::linker_order_symbols_with_renames(
+                    &staged_ir, prof, &renames, is_apple,
+                );
+                if !syms.is_empty() {
+                    let path = tmp.join("pgo.order");
+                    fs::write(&path, format!("{}\n", syms.join("\n")).as_bytes()).map_err(|e| {
+                        CodegenError::new(format!("failed to write pgo.order: {e}"))
+                    })?;
+                    Some(path)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if !cr_objs.is_empty() {
             cmd.arg("-x").arg("none");
             for obj in &cr_objs {
                 cmd.arg(obj);
             }
         }
-        if has_shim || record_enabled || uses_tasks || has_cap_c || pgo_gen_enabled {
+        if let Some(objs) = pgo_c_objs {
+            cmd.args(["-x", "none"]).args(objs);
+            if !cap_objc_srcs.is_empty() {
+                cmd.args(["-x", "objective-c", "-fobjc-arc"]);
+                for src in &cap_objc_srcs {
+                    cmd.arg(src);
+                }
+                cmd.arg("-x").arg("none");
+            }
+        } else if has_shim || record_enabled || uses_tasks || has_cap_c || pgo_gen_enabled {
             cmd.arg("-x").arg("c").arg("-I").arg(&tmp);
             if has_shim && uses_trap_site {
                 cmd.arg(&rt_c_path);
@@ -1182,11 +1182,14 @@ pub fn compile_native_with_link_mode(
             cmd.arg("-x").arg("none");
         }
         cmd.arg("-o").arg(out_path);
-        if !is_msvc {
+        if !is_msvc && needs_libm {
             cmd.arg("-lm");
         }
         if let Some(desc) = target_desc {
             cmd.args(repro_link_flags(desc, link_mode, release, debug));
+        }
+        if is_msvc && debug {
+            cmd.arg("-Wl,/DEBUG");
         }
         if options.profile == slime_mir::BuildProfile::Release {
             if is_apple {
@@ -1222,6 +1225,9 @@ pub fn compile_native_with_link_mode(
         if uses_threads && !is_msvc {
             cmd.arg("-pthread");
         }
+        if pgo_c_gen {
+            cmd.arg("-fprofile-instr-generate");
+        }
         for arg in &cap_link_args {
             cmd.arg(arg);
         }
@@ -1252,6 +1258,26 @@ pub fn compile_native_with_link_mode(
         bytes,
         debug_harness: (debug && has_shim).then_some(shim_path),
     })
+}
+
+/// Returns true when the native `clang` driver can link `-fprofile-instr-generate`.
+fn clang_supports_instr_profile(clang: &Command, tmp: &Path) -> bool {
+    let probe_c = tmp.join("_pgo_rt_probe.c");
+    let probe_bin = tmp.join("_pgo_rt_probe");
+    if fs::write(&probe_c, b"int main(void){return 0;}\n").is_err() {
+        return false;
+    }
+    let ok = Command::new(clang.get_program())
+        .envs(sanitize_env_for_repro())
+        .args(["-fprofile-instr-generate", "-x", "c"])
+        .arg(&probe_c)
+        .arg("-o")
+        .arg(&probe_bin)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let _ = fs::remove_file(&probe_c);
+    let _ = fs::remove_file(&probe_bin);
+    ok
 }
 
 /// Strip symbol tables from a release native executable, reporting any failure.
@@ -1298,6 +1324,9 @@ pub fn strip_native_binary(path: &Path, triple: &str) -> Result<(), CodegenError
             output.status,
             stderr.trim()
         )));
+    }
+    if cfg!(target_os = "macos") && !is_cross_triple(triple) && is_apple {
+        crate::targets::repro::strip_unused_macos_rpaths(path).map_err(CodegenError::new)?;
     }
     Ok(())
 }

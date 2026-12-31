@@ -24,6 +24,18 @@
  * and test growing stack / explicit cap / page release behavior honestly. */
 #include "slime_tasks.c"
 
+/* ASan/TSan pre-commit full 8 MiB fiber stacks and intercept guard-page SIGSEGV. */
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#define C03_TEST_GUARD_STACKS 1
+#endif
+#else
+#define C03_TEST_GUARD_STACKS 1
+#endif
+#endif
+
+#if defined(C03_TEST_GUARD_STACKS)
 static __attribute__((noinline)) void touch_stack_kb(size_t kb, volatile uint8_t *sink) {
     uint8_t buf[1024];
     for (size_t i = 0; i < sizeof(buf); i += 64u) {
@@ -143,6 +155,7 @@ static void child_default_8_5mib_guard(void) {
     slime_task_scope_destroy(sc);
     slime_task_pool_destroy(pool);
 }
+#endif /* C03_TEST_GUARD_STACKS */
 
 /* Cross-task TLS g_frame_depth corruption probe on a 1-worker fiber pool. */
 typedef struct tls_arg_t {
@@ -204,6 +217,7 @@ static slime_task_poll_t step_check_clean_depth(slime_task_frame_t *frame, void 
 
 int main(void) {
     int fail = 0;
+#if defined(C03_TEST_GUARD_STACKS)
     int st = 0;
     char err[2048];
 
@@ -246,6 +260,7 @@ int main(void) {
                st, WIFEXITED(st) ? WEXITSTATUS(st) : -1, WIFSIGNALED(st) ? WTERMSIG(st) : 0, err);
         fail++;
     }
+#endif /* C03_TEST_GUARD_STACKS */
 
     /* 5. Adversarial: TLS g_frame_depth isolation across cooperative fiber yield. */
     {

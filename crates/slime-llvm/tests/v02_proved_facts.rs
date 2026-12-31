@@ -585,9 +585,9 @@ fn defer_canon_nan_skips_interior_ops_and_preserves_bit_exact_boundary() {
             .and_then(|s| s.split('}').next())
             .expect(name)
     };
-    assert_eq!(fn_body("fp_interior").matches("9218868437227405312").count(), 0);
-    assert_eq!(fn_body("fp_ref_store").matches("2139095040").count(), 1);
-    assert_eq!(fn_body("fp_add_bits").matches("9218868437227405312").count(), 1);
+    assert_eq!(fn_body("fp_interior").matches("fcmp uno ").count(), 0);
+    assert_eq!(fn_body("fp_ref_store").matches("fcmp uno float").count(), 1);
+    assert_eq!(fn_body("fp_add_bits").matches("fcmp uno double").count(), 1);
 
     let harness = r#"
 #include <stdint.h>
@@ -598,14 +598,22 @@ extern uint64_t fp_raw_roundtrip(uint64_t raw);
 extern uint64_t fp_add_bits(uint64_t a, uint64_t b);
 int main(void) {
     uint64_t neg_qnan = 0xfff8000000001234ULL;
+    uint64_t pos_snan = 0x7ff0000000000001ULL;
     if (fp_raw_roundtrip(neg_qnan) != neg_qnan) return 1;
     if (fp_add_bits(neg_qnan, 0x3ff0000000000000ULL) != 0x7ff8000000000000ULL) return 2;
+    if (fp_add_bits(pos_snan, 0x3ff0000000000000ULL) != 0x7ff8000000000000ULL) return 4;
+    if (fp_add_bits(0x7ff0000000000000ULL, 0x3ff0000000000000ULL) != 0x7ff0000000000000ULL) return 5;
     float nan_in, out = 0.0f;
     uint32_t bad = 0xffc01234U, got = 0;
     memcpy(&nan_in, &bad, 4);
     fp_ref_store(&out, nan_in, 1.0f);
     memcpy(&got, &out, 4);
     if (got != 0x7fc00000U) return 3;
+    uint32_t snan = 0xff800001U;
+    memcpy(&nan_in, &snan, 4);
+    fp_ref_store(&out, nan_in, 1.0f);
+    memcpy(&got, &out, 4);
+    if (got != 0x7fc00000U) return 6;
     return 0;
 }
 "#;

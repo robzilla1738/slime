@@ -24,7 +24,7 @@ static byte_buf_t scan(v1_conn_t *conn, size_t limit, int expected, uint32_t row
     byte_buf_t buf = {.limit = limit};
     uint32_t count;
     calls = 0;
-    int rc = serialize_table_slmp(conn, "a", "CREATE TABLE a(n)", 17, 1, 0, &buf, &count);
+    int rc = serialize_table_slmp(conn, "a", NULL, "CREATE TABLE a(n)", 17, 1, 0, &buf, &count);
     assert(rc == expected && count == rows);
     assert(buf.truncated == (rc == SQLITE_TOOBIG));
     assert(!limit || (buf.len <= limit && buf.cap <= limit));

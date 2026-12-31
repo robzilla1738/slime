@@ -63,7 +63,7 @@ pub fn format_overflow_no_alloc(x: i32) -> i32 {
     }
 }
 
-pub fn check_universal_println() {
+pub fn check_universal_println() uses { Console } {
     let pt = Point { x: 1i32, y: 2i32 }
     let st = Status.Active(5i32)
     let arr = [10i32, 20i32]
@@ -97,11 +97,11 @@ pub fn check_universal_println() {
     println(sp)
 }
 
-pub fn check_dbg_returns_value(x: i32) -> i32 {
+pub fn check_dbg_returns_value(x: i32) -> i32 uses { Console } {
     dbg(x + 1i32) * 2i32
 }
 
-pub fn check_unicode_chars_fmt() -> i32 {
+pub fn check_unicode_chars_fmt() -> i32 uses { Console } {
     let e = 'é'
     let smile = '😀'
     let s = "{e}-{smile}"

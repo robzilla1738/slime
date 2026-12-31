@@ -11,26 +11,53 @@ fn build_wait_module(send: bool) -> Module {
     let mut m = Module::new("v01_llvm_wait");
     let mut stub = Function::new(if send { "chan_send_wait" } else { "chan_recv_wait" }, Type::I32, span);
     stub.id = FuncId(0);
+    stub.add_param("ch", Type::U64, false, span);
+    if send {
+        stub.add_param("v", Type::I32, false, span);
+    }
+    stub.add_param("dl", Type::U64, false, span);
+    stub.add_param("out", Type::Ref { mutable: true, inner: Box::new(Type::I32) }, false, span);
     stub.intrinsic = Some(if send {
         MirIntrinsic::ChanSendWait { elem_ty: Type::I32 }
     } else {
         MirIntrinsic::ChanRecvWait { elem_ty: Type::I32 }
-    });
-    let sb = stub.add_block();
-    stub.block_mut(sb).set_term(Terminator::Return {
-        value: Operand::Const(ConstValue::I32(0)),
-        span,
     });
     m.functions.push(stub);
 
     let mut main = Function::new("main", Type::I32, span);
     main.id = FuncId(1);
     main.is_pub = true;
+    let slot = main.add_local("slot", Type::I32, true, span);
+    let rf = main.add_local("rf", Type::Ref { mutable: true, inner: Box::new(Type::I32) }, false, span);
     let mb = main.add_block();
     let rb = main.add_block();
+    main.block_mut(mb).push(slime_mir::Statement::Assign {
+        place: slime_mir::Place::local(slot),
+        rvalue: slime_mir::Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+        span,
+    });
+    main.block_mut(mb).push(slime_mir::Statement::Assign {
+        place: slime_mir::Place::local(rf),
+        rvalue: slime_mir::Rvalue::Borrow { mutable: true, place: slime_mir::Place::local(slot) },
+        span,
+    });
+    let args = if send {
+        vec![
+            Operand::Const(ConstValue::U64(0)),
+            Operand::Const(ConstValue::I32(0)),
+            Operand::Const(ConstValue::U64(0)),
+            Operand::copy_local(rf),
+        ]
+    } else {
+        vec![
+            Operand::Const(ConstValue::U64(0)),
+            Operand::Const(ConstValue::U64(0)),
+            Operand::copy_local(rf),
+        ]
+    };
     main.block_mut(mb).set_term(Terminator::Call {
         callee: Operand::FuncRef(FuncId(0)),
-        args: vec![],
+        args,
         dst: None,
         next: rb,
         span,
@@ -46,69 +73,24 @@ fn build_wait_module(send: bool) -> Module {
 }
 
 #[test]
-fn wasm32_rejects_parked_chan_waits_with_table_code_e0426() {
+fn wasm32_lowers_parked_chan_waits_to_heap_frame_coroutines() {
     for send in [false, true] {
         let m = build_wait_module(send);
         let opts = CodegenOptions {
             target: Target::Wasm32,
             ..Default::default()
         };
-        let err = emit_module(&m, &opts).expect_err("wasm32 must refuse parked wait");
+        let emitted = emit_module(&m, &opts).expect("wasm32 must emit parked wait coroutine IR");
+        let helper = if send {
+            "@__slime_ws_chan_send_wait("
+        } else {
+            "@__slime_ws_chan_recv_wait("
+        };
         assert!(
-            err.message.contains("E0426"),
-            "expected table code E0426 for send={send}, got: {}",
-            err.message
+            emitted.llvm_ir.contains(helper) && emitted.llvm_ir.contains("@__slime_coro_"),
+            "expected cooperative wait lowering ({helper}) in wasm32 IR"
         );
     }
-
-    // Both parked wait intrinsics emit the exact same [E0426] refusal; deduplicate lines.
-    let span = Span::synthetic();
-    let mut both = Module::new("v01_llvm_both_waits");
-    for (id, name, intr) in [
-        (0, "chan_recv_wait", MirIntrinsic::ChanRecvWait { elem_ty: Type::I32 }),
-        (1, "chan_send_wait", MirIntrinsic::ChanSendWait { elem_ty: Type::I32 }),
-    ] {
-        let mut stub = Function::new(name, Type::I32, span);
-        stub.id = FuncId(id);
-        stub.intrinsic = Some(intr);
-        let sb = stub.add_block();
-        stub.block_mut(sb).set_term(Terminator::Return {
-            value: Operand::Const(ConstValue::I32(0)),
-            span,
-        });
-        both.functions.push(stub);
-    }
-    let mut main = Function::new("main", Type::I32, span);
-    main.id = FuncId(2);
-    main.is_pub = true;
-    let b0 = main.add_block();
-    let b1 = main.add_block();
-    let b2 = main.add_block();
-    main.block_mut(b0).set_term(Terminator::Call {
-        callee: Operand::FuncRef(FuncId(0)),
-        args: vec![],
-        dst: None,
-        next: b1,
-        span,
-    });
-    main.block_mut(b1).set_term(Terminator::Call {
-        callee: Operand::FuncRef(FuncId(1)),
-        args: vec![],
-        dst: None,
-        next: b2,
-        span,
-    });
-    main.block_mut(b2).set_term(Terminator::Return {
-        value: Operand::Const(ConstValue::I32(0)),
-        span,
-    });
-    both.functions.push(main);
-    both.entry_points.push(FuncId(2));
-    verify_module(&both).expect("verify");
-    let err = emit_module(&both, &CodegenOptions { target: Target::Wasm32, ..Default::default() })
-        .expect_err("wasm32 must refuse both parked waits");
-    assert_eq!(err.message.lines().count(), 1, "expected deduplicated refusal, got: {}", err.message);
-    assert!(err.message.starts_with("[E0426] "), "unexpected refusal: {}", err.message);
 }
 
 #[test]

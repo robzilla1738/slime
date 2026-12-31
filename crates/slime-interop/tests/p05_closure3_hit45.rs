@@ -37,7 +37,22 @@ impl Drop for TmpDir {
 }
 
 fn nightly_rustdoc() -> Option<String> {
+    let list = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["toolchain", "list"])
+        .output()
+        .ok()?;
+    if !list.status.success()
+        || !String::from_utf8_lossy(&list.stdout).lines().any(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|t| t == "nightly" || t.starts_with("nightly-"))
+        })
+    {
+        return None;
+    }
     let out = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
         .args(["which", "--toolchain", "nightly", "rustdoc"])
         .output()
         .ok()?;
@@ -45,7 +60,20 @@ fn nightly_rustdoc() -> Option<String> {
         return None;
     }
     let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    PathBuf::from(&p).is_file().then_some(p)
+    if !PathBuf::from(&p).is_file() {
+        return None;
+    }
+    let ok_rustdoc = Command::new("rustdoc")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let ok_cargo = Command::new("cargo")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    (ok_rustdoc && ok_cargo).then_some(p)
 }
 
 #[test]
@@ -384,7 +412,7 @@ where
     fs::create_dir_all(shim_dir.join("src")).expect("mkdir shim");
     let mut cargo_toml = bound.shim_cargo_toml.replace(
         "small_demo = \"=0.1.0\"",
-        &format!("small_demo = {{ path = \"{}\" }}", pkg_dir.display()),
+        &format!("small_demo = {{ path = \"{}\" }}", pkg_dir.display().to_string().replace('\\', "/")),
     );
     cargo_toml.push('\n');
     fs::write(shim_dir.join("Cargo.toml"), cargo_toml).expect("write shim Cargo.toml");
@@ -597,11 +625,11 @@ impl EmitTokens for String {
         .shim_cargo_toml
         .replace(
             "tok_quote = \"=0.1.0\"",
-            &format!("tok_quote = {{ path = \"{}\" }}", root_dir.display()),
+            &format!("tok_quote = {{ path = \"{}\" }}", root_dir.display().to_string().replace('\\', "/")),
         )
         .replace(
             "tok-dep = \"=0.1.0\"",
-            &format!("tok-dep = {{ path = \"{}\" }}", dep_dir.display()),
+            &format!("tok-dep = {{ path = \"{}\" }}", dep_dir.display().to_string().replace('\\', "/")),
         );
     fs::write(shim_dir.join("Cargo.toml"), cargo_toml).expect("write shim Cargo.toml");
     fs::write(shim_dir.join("src/lib.rs"), &bound.shim_lib_rs).expect("write shim lib.rs");

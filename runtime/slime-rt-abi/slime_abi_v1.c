@@ -45,20 +45,22 @@ static size_t slime_abi_cstr_len(const char *s) {
     return n;
 }
 
-static void slime_abi_set_err(
+static int32_t slime_abi_set_err(
     SlimeAbiError *out_err,
     int32_t code,
     int32_t trap_code,
     uint64_t required_len,
     const char *msg) {
-    if (!out_err) return;
-    out_err->code = code;
-    out_err->trap_code = trap_code;
-    out_err->domain = 0;
-    out_err->reserved = 0;
-    out_err->required_len = required_len;
-    out_err->message.ptr = msg;
-    out_err->message.len = slime_abi_cstr_len(msg);
+    if (out_err) {
+        out_err->code = code;
+        out_err->trap_code = trap_code;
+        out_err->domain = 0;
+        out_err->reserved = 0;
+        out_err->required_len = required_len;
+        out_err->message.ptr = msg;
+        out_err->message.len = slime_abi_cstr_len(msg);
+    }
+    return code;
 }
 
 static void slime_abi_memzero(void *ptr, size_t n) {
@@ -170,38 +172,32 @@ int32_t slime_abi_header_check(
     const SlimeAbiHeader *actual,
     SlimeAbiError *out_err) {
     if (!expected || !actual) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0, "null ABI header");
-        return SLIME_ABI_ERR_NULL_PTR;
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0, "null ABI header");
     }
     if (expected->struct_size < sizeof(SlimeAbiHeader)
         || actual->struct_size < expected->struct_size) {
         uint64_t req = expected->struct_size >= sizeof(SlimeAbiHeader)
             ? (uint64_t)expected->struct_size
             : (uint64_t)sizeof(SlimeAbiHeader);
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_LAYOUT_MISMATCH, SLIME_TRAP_OK,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_LAYOUT_MISMATCH, SLIME_TRAP_OK,
             req, "ABI header struct_size smaller than expected");
-        return SLIME_ABI_ERR_LAYOUT_MISMATCH;
     }
     if ((actual->flags & ~expected->flags) != 0u) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_LAYOUT_MISMATCH, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_LAYOUT_MISMATCH, SLIME_TRAP_OK, 0,
             "unsupported ABI header flags");
-        return SLIME_ABI_ERR_LAYOUT_MISMATCH;
     }
     if (SLIME_ABI_VERSION_MAJOR_OF(actual->version) != SLIME_ABI_VERSION_MAJOR_OF(expected->version)
         || SLIME_ABI_VERSION_MINOR_OF(actual->version) < SLIME_ABI_VERSION_MINOR_OF(expected->version)) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_VERSION_MISMATCH, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_VERSION_MISMATCH, SLIME_TRAP_OK, 0,
             "incompatible ABI version");
-        return SLIME_ABI_ERR_VERSION_MISMATCH;
     }
     if (actual->ptr_bytes != expected->ptr_bytes) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_LAYOUT_MISMATCH, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_LAYOUT_MISMATCH, SLIME_TRAP_OK, 0,
             "pointer width mismatch");
-        return SLIME_ABI_ERR_LAYOUT_MISMATCH;
     }
     if (actual->digest != expected->digest) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_LAYOUT_MISMATCH, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_LAYOUT_MISMATCH, SLIME_TRAP_OK, 0,
             "ABI interface digest mismatch");
-        return SLIME_ABI_ERR_LAYOUT_MISMATCH;
     }
     if (out_err) *out_err = slime_abi_error_ok();
     return SLIME_ABI_OK;
@@ -215,41 +211,35 @@ int32_t slime_slice_validate(
     SlimeAbiError *out_err) {
     size_t align = slime_abi_eff_align(elem_align);
     if (!slime_abi_is_pow2(align)) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ALIGN, SLIME_TRAP_ALIGNMENT, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ALIGN, SLIME_TRAP_ALIGNMENT, 0,
             "slice alignment must be a power of two");
-        return SLIME_ABI_ERR_INVALID_ALIGN;
     }
     if (len == 0) {
         if (ptr && (((uintptr_t)ptr) & (align - 1)) != 0) {
-            slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ALIGN, SLIME_TRAP_ALIGNMENT, 0,
+            return slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ALIGN, SLIME_TRAP_ALIGNMENT, 0,
                 "empty slice pointer misaligned");
-            return SLIME_ABI_ERR_INVALID_ALIGN;
         }
         if (out_err) *out_err = slime_abi_error_ok();
         return SLIME_ABI_OK;
     }
     if (elem_size > 0) {
         if (len > (size_t)-1 / elem_size) {
-            slime_abi_set_err(out_err, SLIME_ABI_ERR_OVERFLOW, SLIME_TRAP_OVERFLOW, 0,
+            return slime_abi_set_err(out_err, SLIME_ABI_ERR_OVERFLOW, SLIME_TRAP_OVERFLOW, 0,
                 "slice byte length overflows size_t");
-            return SLIME_ABI_ERR_OVERFLOW;
         }
         size_t bytes = len * elem_size;
         if (bytes > (size_t)PTRDIFF_MAX) {
-            slime_abi_set_err(out_err, SLIME_ABI_ERR_OVERFLOW, SLIME_TRAP_OVERFLOW, 0,
+            return slime_abi_set_err(out_err, SLIME_ABI_ERR_OVERFLOW, SLIME_TRAP_OVERFLOW, 0,
                 "slice byte length exceeds PTRDIFF_MAX");
-            return SLIME_ABI_ERR_OVERFLOW;
         }
     }
     if (!ptr) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_BOUNDS, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_BOUNDS, 0,
             "null pointer with non-zero slice length");
-        return SLIME_ABI_ERR_NULL_PTR;
     }
     if ((((uintptr_t)ptr) & (align - 1)) != 0) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ALIGN, SLIME_TRAP_ALIGNMENT, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ALIGN, SLIME_TRAP_ALIGNMENT, 0,
             "slice pointer misaligned");
-        return SLIME_ABI_ERR_INVALID_ALIGN;
     }
     if (out_err) *out_err = slime_abi_error_ok();
     return SLIME_ABI_OK;
@@ -290,9 +280,8 @@ int32_t slime_str_validate(SlimeStr s, SlimeAbiError *out_err) {
     if (out_err) *out_err = slime_abi_error_ok();
     return SLIME_ABI_OK;
 bad_utf8:
-    slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_UTF8, SLIME_TRAP_INVALID_REFINEMENT, 0,
+    return slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_UTF8, SLIME_TRAP_INVALID_REFINEMENT, 0,
         "invalid UTF-8 sequence");
-    return SLIME_ABI_ERR_INVALID_UTF8;
 }
 
 int32_t slime_caller_buf_init(
@@ -302,9 +291,8 @@ int32_t slime_caller_buf_init(
     size_t align,
     SlimeAbiError *out_err) {
     if (!buf) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
             "null caller buffer descriptor");
-        return SLIME_ABI_ERR_NULL_PTR;
     }
     size_t eff = slime_abi_eff_align(align);
     int32_t rc = slime_slice_validate(ptr, cap, 1, eff, out_err);
@@ -323,9 +311,8 @@ int32_t slime_caller_buf_write(
     size_t *out_written,
     SlimeAbiError *out_err) {
     if (!buf) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
             "null caller buffer descriptor");
-        return SLIME_ABI_ERR_NULL_PTR;
     }
     int32_t rc = slime_slice_validate(buf->ptr, buf->cap, 1, buf->align, out_err);
     if (rc != SLIME_ABI_OK) return rc;
@@ -333,9 +320,8 @@ int32_t slime_caller_buf_write(
     if (rc != SLIME_ABI_OK) return rc;
     if (src_len > buf->cap) {
         if (out_written) *out_written = 0;
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_BUFFER_TOO_SMALL, SLIME_TRAP_BOUNDS,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_BUFFER_TOO_SMALL, SLIME_TRAP_BOUNDS,
             (uint64_t)src_len, "caller buffer too small");
-        return SLIME_ABI_ERR_BUFFER_TOO_SMALL;
     }
     if (src_len > 0) {
         slime_abi_memcopy(buf->ptr, src, src_len);
@@ -354,51 +340,38 @@ int32_t slime_owned_buf_alloc(
     SlimeOwnedBuffer *out_buf,
     SlimeAbiError *out_err) {
     if (!out_buf || !res || !res->vtable || !res->vtable->alloc || !res->vtable->dealloc) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, SLIME_TRAP_OK, 0,
             "invalid allocator or output buffer");
-        return SLIME_ABI_ERR_INVALID_ARG;
     }
     size_t eff = slime_abi_eff_align(align);
     if (!slime_abi_is_pow2(eff)) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ALIGN, SLIME_TRAP_ALIGNMENT, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ALIGN, SLIME_TRAP_ALIGNMENT, 0,
             "buffer alignment must be a power of two");
-        return SLIME_ABI_ERR_INVALID_ALIGN;
     }
     if (size > (size_t)PTRDIFF_MAX) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_OVERFLOW, SLIME_TRAP_OVERFLOW, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_OVERFLOW, SLIME_TRAP_OVERFLOW, 0,
             "buffer size exceeds PTRDIFF_MAX");
-        return SLIME_ABI_ERR_OVERFLOW;
+    }
+    void *p = (void *)(uintptr_t)eff;
+    uint32_t flags = SLIME_OWNED_BUF_FLAG_ZERO_SIZE;
+    if (size > 0) {
+        p = res->vtable->alloc(res->ctx, size, eff);
+        if (!p) {
+            return slime_abi_set_err(out_err, SLIME_ABI_ERR_OOM, SLIME_TRAP_OOM, (uint64_t)size,
+                "allocator returned NULL");
+        }
+        if ((((uintptr_t)p) & (eff - 1)) != 0) {
+            res->vtable->dealloc(res->ctx, p, size, eff);
+            return slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ALIGN, SLIME_TRAP_ALIGNMENT, 0,
+                "allocator returned misaligned pointer");
+        }
+        flags = 0;
     }
     slime_abi_memzero(out_buf, sizeof(*out_buf));
-    if (size == 0) {
-        out_buf->ptr = (uint8_t *)(uintptr_t)eff;
-        out_buf->len = 0;
-        out_buf->cap = 0;
-        out_buf->align = eff;
-        out_buf->flags = SLIME_OWNED_BUF_FLAG_ZERO_SIZE;
-        out_buf->provenance.owner_id = owner_id;
-        out_buf->provenance.vtable = res->vtable;
-        out_buf->provenance.ctx = res->ctx;
-        if (out_err) *out_err = slime_abi_error_ok();
-        return SLIME_ABI_OK;
-    }
-    void *p = res->vtable->alloc(res->ctx, size, eff);
-    if (!p) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_OOM, SLIME_TRAP_OOM, (uint64_t)size,
-            "allocator returned NULL");
-        return SLIME_ABI_ERR_OOM;
-    }
-    if ((((uintptr_t)p) & (eff - 1)) != 0) {
-        res->vtable->dealloc(res->ctx, p, size, eff);
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ALIGN, SLIME_TRAP_ALIGNMENT, 0,
-            "allocator returned misaligned pointer");
-        return SLIME_ABI_ERR_INVALID_ALIGN;
-    }
     out_buf->ptr = (uint8_t *)p;
-    out_buf->len = 0;
     out_buf->cap = size;
     out_buf->align = eff;
-    out_buf->flags = 0;
+    out_buf->flags = flags;
     out_buf->provenance.owner_id = owner_id;
     out_buf->provenance.vtable = res->vtable;
     out_buf->provenance.ctx = res->ctx;
@@ -412,29 +385,25 @@ int32_t slime_owned_buf_free(
     const SlimeMemResourceVtable *expected_vtable,
     SlimeAbiError *out_err) {
     if (!buf) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
             "null owned buffer");
-        return SLIME_ABI_ERR_NULL_PTR;
     }
     if ((buf->flags & SLIME_OWNED_BUF_FLAG_FREED) != 0) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_DOUBLE_FREE, SLIME_TRAP_GENERATION, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_DOUBLE_FREE, SLIME_TRAP_GENERATION, 0,
             "owned buffer freed more than once");
-        return SLIME_ABI_ERR_DOUBLE_FREE;
     }
     if (!buf->provenance.vtable || !buf->provenance.vtable->dealloc) {
         if (!buf->ptr && buf->cap == 0) {
             if (out_err) *out_err = slime_abi_error_ok();
             return SLIME_ABI_OK;
         }
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_ALLOC_MISMATCH, SLIME_TRAP_EXCLUSIVITY, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_ALLOC_MISMATCH, SLIME_TRAP_EXCLUSIVITY, 0,
             "owned buffer missing allocator provenance");
-        return SLIME_ABI_ERR_ALLOC_MISMATCH;
     }
     if (!expected_vtable || buf->provenance.owner_id != expected_owner_id
         || buf->provenance.vtable != expected_vtable) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_ALLOC_MISMATCH, SLIME_TRAP_EXCLUSIVITY, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_ALLOC_MISMATCH, SLIME_TRAP_EXCLUSIVITY, 0,
             "allocator provenance mismatch on free");
-        return SLIME_ABI_ERR_ALLOC_MISMATCH;
     }
     if ((buf->flags & SLIME_OWNED_BUF_FLAG_ZERO_SIZE) == 0 && buf->cap > 0 && buf->ptr) {
         buf->provenance.vtable->dealloc(buf->provenance.ctx, buf->ptr, buf->cap, buf->align);
@@ -456,25 +425,22 @@ int32_t slime_handle_table_init(
     size_t initial_cap,
     SlimeAbiError *out_err) {
     if (!table || !backing.vtable || !backing.vtable->alloc || !backing.vtable->dealloc) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, SLIME_TRAP_OK, 0,
             "invalid handle table arguments");
-        return SLIME_ABI_ERR_INVALID_ARG;
     }
     slime_abi_memzero(table, sizeof(*table));
     table->backing = backing;
     if (initial_cap > 0) {
         if (initial_cap > (size_t)PTRDIFF_MAX / sizeof(SlimeHandleEntry)) {
-            slime_abi_set_err(out_err, SLIME_ABI_ERR_OVERFLOW, SLIME_TRAP_OVERFLOW, 0,
+            return slime_abi_set_err(out_err, SLIME_ABI_ERR_OVERFLOW, SLIME_TRAP_OVERFLOW, 0,
                 "handle table capacity overflow");
-            return SLIME_ABI_ERR_OVERFLOW;
         }
         size_t bytes = initial_cap * sizeof(SlimeHandleEntry);
         size_t align = SLIME_ABI_ALIGNOF(SlimeHandleEntry);
         SlimeHandleEntry *entries = (SlimeHandleEntry *)backing.vtable->alloc(backing.ctx, bytes, align);
         if (!entries) {
-            slime_abi_set_err(out_err, SLIME_ABI_ERR_OOM, SLIME_TRAP_OOM, (uint64_t)bytes,
+            return slime_abi_set_err(out_err, SLIME_ABI_ERR_OOM, SLIME_TRAP_OOM, (uint64_t)bytes,
                 "handle table allocation failed");
-            return SLIME_ABI_ERR_OOM;
         }
         slime_abi_memzero(entries, bytes);
         table->entries = entries;
@@ -487,18 +453,16 @@ int32_t slime_handle_table_init(
 static int32_t slime_handle_table_grow(SlimeHandleTable *table, SlimeAbiError *out_err) {
     size_t new_cap = table->cap == 0 ? 8 : table->cap * 2;
     if (new_cap < table->cap || new_cap > (size_t)PTRDIFF_MAX / sizeof(SlimeHandleEntry)) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_OVERFLOW, SLIME_TRAP_OVERFLOW, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_OVERFLOW, SLIME_TRAP_OVERFLOW, 0,
             "handle table growth overflow");
-        return SLIME_ABI_ERR_OVERFLOW;
     }
     size_t new_bytes = new_cap * sizeof(SlimeHandleEntry);
     size_t align = SLIME_ABI_ALIGNOF(SlimeHandleEntry);
     SlimeHandleEntry *next = (SlimeHandleEntry *)table->backing.vtable->alloc(
         table->backing.ctx, new_bytes, align);
     if (!next) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_OOM, SLIME_TRAP_OOM, (uint64_t)new_bytes,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_OOM, SLIME_TRAP_OOM, (uint64_t)new_bytes,
             "handle table growth OOM");
-        return SLIME_ABI_ERR_OOM;
     }
     slime_abi_memzero(next, new_bytes);
     if (table->entries && table->cap > 0) {
@@ -519,14 +483,12 @@ int32_t slime_handle_insert(
     SlimeOpaqueHandle *out_handle,
     SlimeAbiError *out_err) {
     if (!table || !out_handle || type_tag == 0 || !ptr) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, SLIME_TRAP_OK, 0,
             "invalid handle insert arguments");
-        return SLIME_ABI_ERR_INVALID_ARG;
     }
     if (table->destroyed || !table->backing.vtable) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, SLIME_TRAP_GENERATION, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, SLIME_TRAP_GENERATION, 0,
             "handle table destroyed");
-        return SLIME_ABI_ERR_STALE_HANDLE;
     }
     size_t chosen = table->cap;
     for (size_t i = 0; i < table->cap; i++) {
@@ -560,36 +522,30 @@ static int32_t slime_handle_lookup(
     size_t *out_idx,
     SlimeAbiError *out_err) {
     if (!table) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
             "null handle table");
-        return SLIME_ABI_ERR_NULL_PTR;
     }
     if (table->destroyed || handle.id == 0 || handle.generation == 0 || handle.type_tag == 0) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, SLIME_TRAP_GENERATION, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, SLIME_TRAP_GENERATION, 0,
             "invalid or stale handle");
-        return SLIME_ABI_ERR_STALE_HANDLE;
     }
     if (handle.type_tag != expected_type_tag) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_WRONG_HANDLE_TYPE, SLIME_TRAP_WRONG_TABLE, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_WRONG_HANDLE_TYPE, SLIME_TRAP_WRONG_TABLE, 0,
             "handle type tag mismatch");
-        return SLIME_ABI_ERR_WRONG_HANDLE_TYPE;
     }
     size_t idx = (size_t)(handle.id - 1);
     if (idx >= table->cap) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, SLIME_TRAP_GENERATION, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, SLIME_TRAP_GENERATION, 0,
             "handle index out of range");
-        return SLIME_ABI_ERR_STALE_HANDLE;
     }
     const SlimeHandleEntry *e = &table->entries[idx];
     if (!e->active || e->generation != handle.generation) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, SLIME_TRAP_GENERATION, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, SLIME_TRAP_GENERATION, 0,
             "handle generation mismatch or destroyed");
-        return SLIME_ABI_ERR_STALE_HANDLE;
     }
     if (e->type_tag != expected_type_tag) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_WRONG_HANDLE_TYPE, SLIME_TRAP_WRONG_TABLE, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_WRONG_HANDLE_TYPE, SLIME_TRAP_WRONG_TABLE, 0,
             "handle slot type mismatch");
-        return SLIME_ABI_ERR_WRONG_HANDLE_TYPE;
     }
     *out_idx = idx;
     return SLIME_ABI_OK;
@@ -602,44 +558,14 @@ int32_t slime_handle_borrow(
     void **out_ptr,
     SlimeAbiError *out_err) {
     if (!out_ptr) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
             "null output pointer");
-        return SLIME_ABI_ERR_NULL_PTR;
     }
     *out_ptr = 0;
     size_t idx = 0;
     int32_t rc = slime_handle_lookup(table, expected_type_tag, handle, &idx, out_err);
     if (rc != SLIME_ABI_OK) return rc;
     *out_ptr = table->entries[idx].ptr;
-    if (out_err) *out_err = slime_abi_error_ok();
-    return SLIME_ABI_OK;
-}
-
-static void slime_handle_retire_entry(SlimeHandleEntry *e) {
-    void *p = e->ptr;
-    SlimeHandleDropFn dtor = e->drop_fn;
-    e->active = 0;
-    e->ptr = 0;
-    e->drop_fn = 0;
-    e->type_tag = 0;
-    if (e->generation == UINT32_MAX) {
-        e->retired = 1; /* Never wrap generation back to avoid ABA reuse. */
-    } else {
-        e->generation++;
-    }
-    if (dtor && p) dtor(p);
-}
-
-int32_t slime_handle_destroy(
-    SlimeHandleTable *table,
-    uint32_t expected_type_tag,
-    SlimeOpaqueHandle handle,
-    SlimeAbiError *out_err) {
-    size_t idx = 0;
-    int32_t rc = slime_handle_lookup(table, expected_type_tag, handle, &idx, out_err);
-    if (rc != SLIME_ABI_OK) return rc;
-    table->live_count--;
-    slime_handle_retire_entry(&table->entries[idx]);
     if (out_err) *out_err = slime_abi_error_ok();
     return SLIME_ABI_OK;
 }
@@ -654,16 +580,43 @@ static void slime_invoke_handle_drop(void *raw_ctx) {
     if (c->dtor && c->ptr) c->dtor(c->ptr);
 }
 
+static SlimeDropCallCtx slime_handle_take_entry(SlimeHandleEntry *e) {
+    SlimeDropCallCtx call = { e->drop_fn, e->ptr };
+    e->active = 0;
+    e->ptr = 0;
+    e->drop_fn = 0;
+    e->type_tag = 0;
+    if (e->generation == UINT32_MAX) {
+        e->retired = 1; /* Never wrap generation back to avoid ABA reuse. */
+    } else {
+        e->generation++;
+    }
+    return call;
+}
+
+int32_t slime_handle_destroy(
+    SlimeHandleTable *table,
+    uint32_t expected_type_tag,
+    SlimeOpaqueHandle handle,
+    SlimeAbiError *out_err) {
+    size_t idx = 0;
+    int32_t rc = slime_handle_lookup(table, expected_type_tag, handle, &idx, out_err);
+    if (rc != SLIME_ABI_OK) return rc;
+    table->live_count--;
+    SlimeDropCallCtx call = slime_handle_take_entry(&table->entries[idx]);
+    slime_invoke_handle_drop(&call);
+    if (out_err) *out_err = slime_abi_error_ok();
+    return SLIME_ABI_OK;
+}
+
 int32_t slime_handle_table_destroy(SlimeHandleTable *table, SlimeAbiError *out_err) {
     if (!table) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
             "null handle table");
-        return SLIME_ABI_ERR_NULL_PTR;
     }
     if (table->destroyed) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_DOUBLE_FREE, SLIME_TRAP_GENERATION, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_DOUBLE_FREE, SLIME_TRAP_GENERATION, 0,
             "handle table destroyed more than once");
-        return SLIME_ABI_ERR_DOUBLE_FREE;
     }
     table->destroyed = 1;
 #ifndef SLIME_FREESTANDING
@@ -675,19 +628,7 @@ int32_t slime_handle_table_destroy(SlimeHandleTable *table, SlimeAbiError *out_e
 #endif
     for (size_t i = 0; i < table->cap; i++) {
         if (table->entries[i].active) {
-            SlimeHandleEntry *e = &table->entries[i];
-            SlimeDropCallCtx call;
-            call.dtor = e->drop_fn;
-            call.ptr = e->ptr;
-            e->active = 0;
-            e->ptr = 0;
-            e->drop_fn = 0;
-            e->type_tag = 0;
-            if (e->generation == UINT32_MAX) {
-                e->retired = 1;
-            } else {
-                e->generation++;
-            }
+            SlimeDropCallCtx call = slime_handle_take_entry(&table->entries[i]);
             table->live_count--;
             if (call.dtor && call.ptr) {
 #ifndef SLIME_FREESTANDING
@@ -757,9 +698,8 @@ int32_t slime_completion_init(
     SlimeCancelToken *cancel,
     SlimeAbiError *out_err) {
     if (!comp || !on_complete) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_INVALID_ARG, SLIME_TRAP_OK, 0,
             "invalid async completion descriptor");
-        return SLIME_ABI_ERR_INVALID_ARG;
     }
     comp->on_complete = on_complete;
     comp->user_data = user_data;
@@ -797,17 +737,15 @@ int32_t slime_completion_fire(
     size_t result_len,
     SlimeAbiError *out_err) {
     if (!comp) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
             "null completion");
-        return SLIME_ABI_ERR_NULL_PTR;
     }
     int32_t slice_rc = slime_slice_validate(result_ptr, result_len, 1, 1, out_err);
     if (slice_rc != SLIME_ABI_OK) return slice_rc;
     uint32_t expected = SLIME_COMPLETION_PENDING;
     if (!SLIME_ABI_ATOMIC_CAS(&comp->state, &expected, SLIME_COMPLETION_COMPLETING)) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_ALREADY_COMPLETED, SLIME_TRAP_EXCLUSIVITY, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_ALREADY_COMPLETED, SLIME_TRAP_EXCLUSIVITY, 0,
             "async completion already fired or cancelled");
-        return SLIME_ABI_ERR_ALREADY_COMPLETED;
     }
     SlimeCompletionCallCtx call;
     call.fn = comp->on_complete;
@@ -874,9 +812,8 @@ int32_t slime_completion_fire(
 /* Note: caller must ensure any attached SlimeCancelToken outlives this call. */
 int32_t slime_completion_cancel(SlimeAsyncCompletion *comp, SlimeAbiError *out_err) {
     if (!comp) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
             "null completion");
-        return SLIME_ABI_ERR_NULL_PTR;
     }
     SlimeCancelToken *cancel = SLIME_ABI_ATOMIC_LOAD(&comp->cancel);
     if (cancel) {
@@ -891,9 +828,8 @@ int32_t slime_completion_cancel(SlimeAsyncCompletion *comp, SlimeAbiError *out_e
 #ifndef SLIME_FREESTANDING
 int32_t slime_abi_catch(SlimeAbiCatchFn fn, void *ctx, SlimeAbiError *out_err) {
     if (!fn) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
             "null catch callback");
-        return SLIME_ABI_ERR_NULL_PTR;
     }
     SlimeCatchFrame frame;
     slime_abi_memzero(&frame, sizeof(frame));
@@ -931,9 +867,8 @@ void slime_abi_raise(int32_t code, int32_t trap_code, const char *msg, size_t ms
 #else
 int32_t slime_abi_catch(SlimeAbiCatchFn fn, void *ctx, SlimeAbiError *out_err) {
     if (!fn) {
-        slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
+        return slime_abi_set_err(out_err, SLIME_ABI_ERR_NULL_PTR, SLIME_TRAP_OK, 0,
             "null catch callback");
-        return SLIME_ABI_ERR_NULL_PTR;
     }
     fn(ctx);
     if (out_err) *out_err = slime_abi_error_ok();

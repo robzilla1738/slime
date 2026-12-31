@@ -116,6 +116,44 @@ def schedule_reference(reference):
     return expected
 
 
+def trap_location_reference(reference):
+    """Pin exact source locations added by da129d8a without altering v0.0.6 captures."""
+    expected = deepcopy(reference)
+    updates = {
+        ("inline", "vm"): (
+            "bd560994b9d32c76ff369b2f460237cbc8876c4d67bf9e7e91195034bac30c9f",
+            "error: vm trap DivideByZero (2): 10 / 0 (saved .slimerun: failure.slimerun)",
+            "error: vm trap DivideByZero (2): 10 / 0 at original.slime:2:18 (saved .slimerun: failure.slimerun)",
+        ),
+        ("inline", "jit"): (
+            "bd560994b9d32c76ff369b2f460237cbc8876c4d67bf9e7e91195034bac30c9f",
+            "error: trap DivideByZero (2): 10 / 0 at file#0:52..67",
+            "error: trap DivideByZero (2): 10 / 0 at original.slime:2:18",
+        ),
+        ("worker", "vm"): (
+            "a4b479d3f967f553eecb57215d835f6e5c9f00d60fa3a16915def9b86bc1759a",
+            "error: vm trap Panic (5): panic after child task trapped with DivideByZero (2) (saved .slimerun: failure.slimerun)",
+            "error: vm trap Panic (5): panic after child task trapped with DivideByZero (2) at original.slime:2:5 (saved .slimerun: failure.slimerun)",
+        ),
+        ("worker", "jit"): (
+            "a4b479d3f967f553eecb57215d835f6e5c9f00d60fa3a16915def9b86bc1759a",
+            "error: trap Panic (5): panic after child task trapped with DivideByZero (2) at file#0:39..99",
+            "error: trap Panic (5): panic after child task trapped with DivideByZero (2) at original.slime:2:5",
+        ),
+    }
+    seen = set()
+    for row in expected["limits"][1:]:
+        key = (row["case"], row.get("backend"))
+        if key in updates:
+            checksum, old, new = updates[key]
+            assert digest(HERE / "limits" / (key[0] + ".slime")) == checksum, key
+            assert row["source"] == checksum and row["error"] == old, key
+            row["error"] = new
+            seen.add(key)
+    assert seen == updates.keys(), seen
+    return expected
+
+
 def verify_release_controls(cli, folder, reference, guards):
     """The old test must still pass. Corrupt only the new lifetime assertion."""
     folder.mkdir()
@@ -166,6 +204,7 @@ def main():
     compare(expected, mac_rows)
     compare(expected, linux_rows)
     expected = schedule_reference(expected)
+    expected = trap_location_reference(expected)
     if sys.argv[1:] != ["--check-captures"]:
         cli = Path(sys.argv[1]).resolve(strict=True)
         identity = digest(cli)

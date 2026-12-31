@@ -1,0 +1,12 @@
+use std.stream.{SliceReader}
+use std.json.{fast_validate_json}
+
+pub fn main() {
+    let src = "[[1]]".as_bytes()
+    let mut r = SliceReader.of(src)
+    let Ok(head) = r.read_borrowed(src, 2usize) else { assert false; return }
+    assert head.len() == 2usize && r.remaining() == 3usize
+    assert fast_validate_json("{\"ok\":true}".as_bytes(), 8u32).is_ok()
+    assert fast_validate_json("[[[1]]]".as_bytes(), 2u32).is_err()
+    assert fast_validate_json("[1,]".as_bytes(), 8u32).is_err()
+}

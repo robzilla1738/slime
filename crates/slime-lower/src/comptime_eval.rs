@@ -263,11 +263,15 @@ pub fn verify_pure_closure(
                 | MirIntrinsic::FAcosF32
                 | MirIntrinsic::FAsinF64
                 | MirIntrinsic::FAcosF64 => None,
+                MirIntrinsic::SecretMarkBuf => Some("secret buffer mark"),
                 MirIntrinsic::ExternCall { .. } => Some("extern FFI call"),
                 MirIntrinsic::NetWait { .. } => Some("network wait"),
                 MirIntrinsic::TaskScopeRun { .. }
                 | MirIntrinsic::TaskScopeNew
                 | MirIntrinsic::TaskScopeSetLimit
+                | MirIntrinsic::TaskScopeSetDeadline
+                | MirIntrinsic::TaskScopeCancel
+                | MirIntrinsic::ChanSelectWait
                 | MirIntrinsic::TaskSpawn { .. }
                 | MirIntrinsic::TaskScopeJoin
                 | MirIntrinsic::ParForReduce { .. } => Some("concurrency/task operation"),
@@ -292,6 +296,7 @@ pub fn verify_pure_closure(
                 | MirIntrinsic::ChanRecvWait { .. }
                 | MirIntrinsic::ChanSendWait { .. }
                 | MirIntrinsic::ChanClose
+                | MirIntrinsic::ChanStat
                 | MirIntrinsic::ChanDrop => Some("channel operation"),
                 MirIntrinsic::LockNew { .. }
                 | MirIntrinsic::LockAcquire

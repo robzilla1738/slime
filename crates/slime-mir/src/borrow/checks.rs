@@ -1259,6 +1259,9 @@ pub(crate) fn check_stmt(
                 state.remove_heap_alloc(place.local);
             } else {
                 check_write_exclusivity(module, func, place, state, *span, diags);
+                if let Some(path) = static_proj_path(&place.projections) {
+                    state.moves.add_partial_move(place.local.index(), path);
+                }
             }
         }
         Statement::StorageLive { local, .. } => {

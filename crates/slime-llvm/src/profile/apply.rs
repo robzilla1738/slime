@@ -158,26 +158,22 @@ impl PgoApply {
             .map_or_else(String::new, |id| format!(", !prof !{id}"))
     }
 
-    /// Returns an ELF section suffix for hot/cold placement on Linux targets.
-    /// Mach-O uses `-Wl,-order_file` in `driver.rs` instead of custom sections.
-    pub(crate) fn section_attr(&self, name: &str, target_triple: &str) -> &'static str {
-        if !target_triple.contains("linux") {
-            return "";
-        }
-        match self.fn_temp(name) {
-            FnTemp::Hot => " section \".text.hot\"",
-            FnTemp::Cold => " section \".text.unlikely\"",
-            FnTemp::Warm | FnTemp::Unknown => "",
-        }
+    /// Avoid splitting functions into `.text.hot`/`.text.unlikely` ELF sections:
+    /// `ld.lld --symbol-ordering-file` and Mach-O `-Wl,-order_file` pack hot
+    /// symbols inside `.text` without extra section-alignment padding.
+    pub(crate) fn section_attr(&self, _name: &str, _target_triple: &str) -> &'static str {
+        ""
     }
 
-    /// Chooses PGO-aware inline attributes while respecting `alwaysinline` and `noinline`.
+    /// Chooses PGO-aware inline attributes while avoiding bloat on warm/unknown
+    /// or large functions (LLVM's PGO inliner already uses `function_entry_count`
+    /// and `branch_weights`).
     pub(crate) fn inline_attr(
         &self,
         f: &slime_mir::Function,
         is_exported: bool,
         has_debug: bool,
-        default_small: bool,
+        _default_small: bool,
     ) -> &'static str {
         match self.fn_temp(&f.name) {
             FnTemp::Cold => " cold noinline",
@@ -190,16 +186,13 @@ impl PgoApply {
                 let within_hot = !has_calls
                     && f.blocks.len() <= self.summary.inline_hot_blocks
                     && stmt_count <= self.summary.inline_hot_stmts;
-                if within_hot || default_small {
+                if within_hot {
                     " hot inlinehint"
                 } else {
                     " hot"
                 }
             }
             FnTemp::Hot => " hot",
-            FnTemp::Warm | FnTemp::Unknown if !is_exported && !has_debug && default_small => {
-                " inlinehint"
-            }
             FnTemp::Warm | FnTemp::Unknown => "",
         }
     }

@@ -533,6 +533,28 @@ impl Default for SlimeDb {
     }
 }
 
+struct LightRecovery {
+    snap: Box<RecoverySnapshot>,
+    snap_edit: slime_syntax::ReparseEdit,
+    dirty_items: std::ops::Range<usize>,
+    old_diags: slime_diagnostics::DiagnosticBag,
+}
+
+struct PendingUpdate {
+    fid: FileId,
+    path: String,
+    text: String,
+    target: TargetKind,
+    edition: Edition,
+    populate_reused: bool,
+    start: Instant,
+    prior: Option<FileEntry>,
+    reparsed: Option<(ast::Module, slime_syntax::ReparseEdit)>,
+    recovered_parse: Option<(ast::Module, Vec<Diagnostic>)>,
+    light_recovery: Option<LightRecovery>,
+    recovery_idx_diff: Option<(std::ops::Range<u32>, i64, std::ops::Range<usize>, usize)>,
+}
+
 impl SlimeDb {
     /// Creates an empty [`SlimeDb`].
     pub fn new() -> Self {
@@ -741,7 +763,7 @@ impl SlimeDb {
     fn update_file(
         &mut self,
         path: String,
-        mut text: String,
+        text: String,
         target: TargetKind,
         edition: Edition,
         incremental: bool,
@@ -806,7 +828,7 @@ impl SlimeDb {
             prior = None;
         }
         let mut recovered_parse: Option<(ast::Module, Vec<Diagnostic>)> = None;
-        let mut reparsed = prior.as_mut().and_then(|old| {
+        let reparsed = prior.as_mut().and_then(|old| {
             let mut module = old.syntax.take()?;
             // Diagnostics from parse/HIR may reflect duplicate or partially recovered
             // declarations. Check-only diagnostics (e.g. unresolved cross-package calls)
@@ -824,6 +846,69 @@ impl SlimeDb {
             }
         });
 
+
+        if prior.is_some() {
+            let pending = Box::new(PendingUpdate {
+                fid, path, text, target, edition, populate_reused, start,
+                prior, reparsed, recovered_parse,
+                light_recovery: None,
+                recovery_idx_diff: None,
+            });
+            let pending = match self.update_file_fast_paths(pending) {
+                Ok(report) => return report,
+                Err(pending) => pending,
+            };
+            let pending = match self.update_file_owned_incremental(pending) {
+                Ok(report) => return report,
+                Err(pending) => pending,
+            };
+            let PendingUpdate {
+                fid, path, text, target, edition, start,
+                mut prior, reparsed, recovered_parse, light_recovery, ..
+            } = *pending;
+            if let Some(mut lr) = light_recovery {
+                if let Some(old) = prior.as_mut() {
+                    old.check.diagnostics = lr.old_diags;
+                    if let Some(m) = old.verified.take() {
+                        lr.snap.verified = m;
+                    }
+                    lr.snap.mir_fn_index = old.mir_fn_index.take();
+                    lr.snap.mir_spec_gc = old.mir_spec_gc.take();
+                    lr.snap.gpu_functions = std::mem::take(&mut old.gpu_functions);
+                    lr.snap.ensure_materialized(fid, edition);
+                    old.last_good = Some(lr.snap);
+                }
+            }
+
+            return self.update_file_rebuild(
+                fid, path, text, target, edition, incremental, start,
+                input_change, prior, recovered_parse, reparsed,
+            );
+        }
+        self.update_file_rebuild(
+            fid, path, text, target, edition, incremental, start,
+            input_change, prior, recovered_parse, reparsed,
+        )
+    }
+
+    fn update_file_fast_paths(
+        &mut self,
+        pending: Box<PendingUpdate>,
+    ) -> Result<UpdateReport, Box<PendingUpdate>> {
+        let PendingUpdate {
+            fid,
+            path,
+            mut text,
+            target,
+            edition,
+            populate_reused,
+            start,
+            mut prior,
+            mut reparsed,
+            recovered_parse,
+            mut light_recovery,
+            mut recovery_idx_diff,
+        } = *pending;
         // Fast path 1b: instant recovery when editing back to the clean snapshot saved by `patch::make_error_outcome`.
         // Guarded by empty `old.hir.items` and identical `combined_hash` so `old.index` is guaranteed clean
         // and no signature/projection change is ever hidden from `update_overlay`.
@@ -886,7 +971,7 @@ impl SlimeDb {
                             last_good: None,
                         },
                     );
-                    return UpdateReport {
+                    return Ok(UpdateReport {
                         file: fid,
                         revision: rev,
                         cache_hit: true,
@@ -906,7 +991,7 @@ impl SlimeDb {
                         reused_callers: Vec::new(),
                         affected_tests: Vec::new(),
                         elapsed_us: start.elapsed().as_micros() as u64,
-                    };
+                    });
                 }
             }
         }
@@ -1042,7 +1127,7 @@ impl SlimeDb {
                             last_good,
                         },
                     );
-                    return rep;
+                    return Ok(rep);
                 }
                 Err(input) => {
                     text = input.new_text;
@@ -1093,14 +1178,6 @@ impl SlimeDb {
         // Fast path 2a: invalid -> clean recovery against the retained clean snapshot.
         // Only runs when the clean snapshot AST + caches are available and the edit
         // strictly touches matching Fn/Test items.
-        struct LightRecovery {
-            snap: Box<RecoverySnapshot>,
-            snap_edit: slime_syntax::ReparseEdit,
-            dirty_items: std::ops::Range<usize>,
-            old_diags: slime_diagnostics::DiagnosticBag,
-        }
-        let mut light_recovery: Option<LightRecovery> = None;
-        let mut recovery_idx_diff: Option<(std::ops::Range<u32>, i64, std::ops::Range<usize>, usize)> = None;
         let can_light_recover = reparsed.is_some()
             && recovered_parse.is_none()
             && prior.as_ref().is_some_and(|old| {
@@ -1419,10 +1496,15 @@ impl SlimeDb {
                     .as_slice()
                     .iter()
                     .all(|d| can_shift_diagnostic(d, &edit.old_range, delta));
-                let mir_ok = old
-                    .verified
-                    .as_ref()
-                    .map_or(true, |m| can_shift_mir_spans_from(m, fid, old_end, delta));
+                // Embedded std and compiler float_fmt items share `fid` in MIR
+                // without a `from_std` flag, so never shift MIR spans in place
+                // when either is present.
+                let mir_ok = old.verified.as_ref().map_or(true, |m| {
+                    !old.hir.defs.iter().any(|d| d.from_std)
+                        && !old.hir.fns.values().any(|f| f.from_std)
+                        && !m.functions.iter().any(|f| f.name.starts_with("__slime.float_fmt."))
+                        && can_shift_mir_spans_from(m, fid, old_end, delta)
+                });
                 diags_ok
                     && mir_ok
                     && old.index.can_shift_spans_from(fid, old_end, delta)
@@ -1470,12 +1552,45 @@ impl SlimeDb {
                     elapsed_us: start.elapsed().as_micros() as u64,
                 };
                 self.files.insert(fid, old);
-                return report;
+                return Ok(report);
             }
             reparsed = Some((module, edit));
             prior = Some(old);
         }
+        Err(Box::new(PendingUpdate {
+            fid,
+            path,
+            text,
+            target,
+            edition,
+            populate_reused,
+            start,
+            prior,
+            reparsed,
+            recovered_parse,
+            light_recovery,
+            recovery_idx_diff,
+        }))
+    }
 
+    fn update_file_owned_incremental(
+        &mut self,
+        pending: Box<PendingUpdate>,
+    ) -> Result<UpdateReport, Box<PendingUpdate>> {
+        let PendingUpdate {
+            fid,
+            path,
+            text,
+            target,
+            edition,
+            populate_reused,
+            start,
+            mut prior,
+            mut reparsed,
+            recovered_parse,
+            mut light_recovery,
+            recovery_idx_diff,
+        } = *pending;
         // Fast path 2: clean -> clean incremental edit with stable bindings.
         // Moves `hir`, `fingerprints`, `check`, `verified`, and `index` directly
         // without retaining duplicate copies of the 50k-line module.
@@ -1564,7 +1679,7 @@ impl SlimeDb {
                     elapsed_us: start.elapsed().as_micros() as u64,
                 };
                 self.files.insert(fid, old);
-                return report;
+                return Ok(report);
             }
             let old_mir_unique = old.mir_unique_names;
             let old_has_diags = !old.check.diagnostics.is_empty();
@@ -2577,7 +2692,7 @@ impl SlimeDb {
                             last_good,
                         },
                     );
-                    return report;
+                    return Ok(report);
                 }
                 _ => {
                     // Fall back cleanly when bindings changed (move/delete/add) or
@@ -2638,21 +2753,37 @@ impl SlimeDb {
                 }
             }
         }
+        Err(Box::new(PendingUpdate {
+            fid,
+            path,
+            text,
+            target,
+            edition,
+            populate_reused,
+            start,
+            prior,
+            reparsed,
+            recovered_parse,
+            light_recovery,
+            recovery_idx_diff,
+        }))
+    }
 
-        if let Some(mut lr) = light_recovery {
-            if let Some(old) = prior.as_mut() {
-                old.check.diagnostics = lr.old_diags;
-                if let Some(m) = old.verified.take() {
-                    lr.snap.verified = m;
-                }
-                lr.snap.mir_fn_index = old.mir_fn_index.take();
-                lr.snap.mir_spec_gc = old.mir_spec_gc.take();
-                lr.snap.gpu_functions = std::mem::take(&mut old.gpu_functions);
-                lr.snap.ensure_materialized(fid, edition);
-                old.last_good = Some(lr.snap);
-            }
-        }
-
+    #[allow(clippy::too_many_arguments)]
+    fn update_file_rebuild(
+        &mut self,
+        fid: FileId,
+        path: String,
+        text: String,
+        target: TargetKind,
+        edition: Edition,
+        incremental: bool,
+        start: Instant,
+        input_change: Option<(u64, TargetKind)>,
+        mut prior: Option<FileEntry>,
+        recovered_parse: Option<(ast::Module, Vec<Diagnostic>)>,
+        reparsed: Option<(ast::Module, slime_syntax::ReparseEdit)>,
+    ) -> UpdateReport {
         let (module, parse_diags) = match reparsed {
             Some((module, _edit)) => (module, Vec::new()),
             None => match recovered_parse {

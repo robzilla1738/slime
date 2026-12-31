@@ -2,10 +2,13 @@
 //! `MirIntrinsic` dispatch), T20 (`sql_check`), and T21 (`embed("relative/path")`) MIR lowering.
 
 use slime_check::Ty;
-use slime_hir::{BuiltinSym, DefId, DefKind, HirCallArg, HirExpr, HirExprKind};
+use slime_hir::{
+    BuiltinSym, DefId, DefKind, HirCallArg, HirEnumPatPayload, HirExpr, HirExprKind, HirModule,
+    HirPattern, HirPatternKind, HirVariantKind, LocalId as HirLocalId, Resolution,
+};
 use slime_mir::{
-    ConstValue, ExternArgMode, ExternFnDef, ExternFnId, FuncId, Function, MirIntrinsic, Operand,
-    Place, Rvalue, Span as MirSpan, Terminator, Type,
+    ConstValue, ExternArgMode, ExternFnDef, ExternFnId, FuncId, Function, LocalId, MirIntrinsic,
+    Operand, Place, Rvalue, Span as MirSpan, Statement, Terminator, Type,
 };
 use slime_syntax::ast::Literal;
 
@@ -335,7 +338,9 @@ impl<'a> MirLowerCtx<'a> {
         match (&base_chk, method) {
             (Ty::TypeRef(inner), "new") if matches!(inner.as_ref(), Ty::Secret(_)) && args.len() == 1 => {
                 self.module.contains_secrets = true;
-                Some(self.lower_expr(bc, &args[0].value))
+                let op = self.lower_expr(bc, &args[0].value);
+                let sp = MirSpan::new(args[0].span.file.0, args[0].span.start, args[0].span.end);
+                Some(self.mark_secret_buffers_in_op(bc, op, sp))
             }
             (Ty::TypeRef(inner), "declassify_ct_bit")
                 if matches!(inner.as_ref(), Ty::Secret(_)) && args.len() == 1 =>
@@ -362,9 +367,519 @@ impl<'a> MirLowerCtx<'a> {
             }
             (Ty::Secret(_), "expose_secret") if args.is_empty() => {
                 self.module.contains_secrets = true;
-                Some(self.lower_expr(bc, base))
+                let op = self.lower_expr(bc, base);
+                if let Operand::Move(p) | Operand::Copy(p) = &op {
+                    if p.projections.is_empty() && bc.func.locals[p.local.index()].is_temporary {
+                        self.track_secret_local(bc, p.local, &base_chk);
+                    }
+                }
+                Some(op)
             }
             _ => None,
+        }
+    }
+
+    /// Marks any contiguous heap buffers (`String`, `Vec<T>`, `Box<T>`) held directly
+    /// or inside structs/tuples/arrays by `op` so free/realloc/remove paths volatile-zero
+    /// their backing storage without touching non-secret allocations.
+    pub(super) fn mark_secret_buffers_in_op(
+        &mut self,
+        bc: &mut BodyCtx,
+        op: Operand,
+        span: MirSpan,
+    ) -> Operand {
+        let ty = self.operand_ty(&bc.func, &op);
+        if !type_contains_buffer(&self.module, &ty, &mut std::collections::HashSet::new()) {
+            return op;
+        }
+        let tmp = match &op {
+            Operand::Move(p) | Operand::Copy(p)
+                if p.is_plain_local() && bc.func.locals[p.local.index()].is_temporary =>
+            {
+                p.local
+            }
+            _ => {
+                let l = bc.new_temp(ty.clone(), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(l),
+                    rvalue: Rvalue::Use(op),
+                    span,
+                });
+                l
+            }
+        };
+        self.emit_secret_mark_place(bc, Place::local(tmp), &ty, span);
+        Operand::Move(Place::local(tmp))
+    }
+
+    fn ensure_secret_mark_buf_stub(
+        &mut self,
+        etid: slime_mir::ElemTypeId,
+        span: MirSpan,
+    ) -> FuncId {
+        let name = format!("__slime_secret_mark_buf_{}", etid.0);
+        if let Some(f) = self.module.func_by_name(&name) {
+            return f.id;
+        }
+        let ref_ty = Type::Ref {
+            mutable: true,
+            inner: Box::new(Type::Table(etid)),
+        };
+        let mut f = Function::new(name, Type::Unit, span);
+        f.is_no_alloc = true;
+        f.add_param("buf", ref_ty, true, span);
+        f.intrinsic = Some(MirIntrinsic::SecretMarkBuf);
+        self.module.add_function(f)
+    }
+
+    fn emit_secret_mark_place(
+        &mut self,
+        bc: &mut BodyCtx,
+        place: Place,
+        ty: &Type,
+        span: MirSpan,
+    ) {
+        match ty {
+            Type::Table(etid)
+                if self
+                    .module
+                    .table_types
+                    .get(etid.index())
+                    .is_some_and(|tt| tt.buffer.is_some()) =>
+            {
+                let fid = self.ensure_secret_mark_buf_stub(*etid, span);
+                let ref_ty = Type::Ref {
+                    mutable: true,
+                    inner: Box::new(ty.clone()),
+                };
+                let ref_tmp = bc.new_temp(ref_ty, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(ref_tmp),
+                    rvalue: Rvalue::Borrow {
+                        mutable: true,
+                        place,
+                    },
+                    span,
+                });
+                let next_bb = bc.func.add_block();
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                    callee: Operand::FuncRef(fid),
+                    args: vec![Operand::Move(Place::local(ref_tmp))],
+                    dst: None,
+                    next: next_bb,
+                    span,
+                });
+                bc.cur_block = next_bb;
+            }
+            Type::Struct(sid) => {
+                let fields: Vec<(usize, Type)> = self.module.structs[sid.index()]
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (i, f.ty.clone()))
+                    .collect();
+                for (i, fty) in fields {
+                    if type_contains_buffer(&self.module, &fty, &mut std::collections::HashSet::new())
+                    {
+                        self.emit_secret_mark_place(bc, place.clone().field(i as u32), &fty, span);
+                    }
+                }
+            }
+            Type::Tuple(ts) => {
+                for (i, fty) in ts.iter().enumerate() {
+                    if type_contains_buffer(&self.module, fty, &mut std::collections::HashSet::new())
+                    {
+                        self.emit_secret_mark_place(bc, place.clone().field(i as u32), fty, span);
+                    }
+                }
+            }
+            Type::Array(elem, len)
+                if *len > 0
+                    && type_contains_buffer(
+                        &self.module,
+                        elem,
+                        &mut std::collections::HashSet::new(),
+                    ) =>
+            {
+                let idx_l = bc.new_temp(Type::U32, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(idx_l),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                    span,
+                });
+                let hdr = bc.func.add_block();
+                let body = bc.func.add_block();
+                let done = bc.func.add_block();
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(hdr));
+                bc.cur_block = hdr;
+                let cond = bc.value(
+                    Type::Bool,
+                    Rvalue::BinaryOp {
+                        op: slime_mir::BinOp::Lt,
+                        lhs: Operand::Copy(Place::local(idx_l)),
+                        rhs: Operand::Const(ConstValue::U32(*len)),
+                    },
+                    span,
+                );
+                bc.func.block_mut(hdr).set_term(Terminator::Branch {
+                    cond,
+                    then_block: body,
+                    else_block: done,
+                    span,
+                });
+                bc.cur_block = body;
+                self.emit_secret_mark_place(bc, place.index(idx_l), elem, span);
+                let next_i = bc.value(
+                    Type::U32,
+                    Rvalue::BinaryOp {
+                        op: slime_mir::BinOp::WrapAdd,
+                        lhs: Operand::Copy(Place::local(idx_l)),
+                        rhs: Operand::Const(ConstValue::U32(1)),
+                    },
+                    span,
+                );
+                bc.emit(Statement::Assign {
+                    place: Place::local(idx_l),
+                    rvalue: Rvalue::Use(next_i),
+                    span,
+                });
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(hdr));
+                bc.cur_block = done;
+            }
+            _ => {}
+        }
+    }
+
+    /// Marks an owned local as requiring a non-elidable zero write on scope exit
+    /// or return when its static type is or transitively contains `Secret<T>`.
+    pub(super) fn mark_secret_local(&self, bc: &mut BodyCtx, local: LocalId, ty: &Ty) -> bool {
+        if !self.module.contains_secrets || matches!(bc.func.locals[local.index()].ty, Type::Ref { .. }) {
+            return false;
+        }
+        let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+        if !slime_check::ty_contains_secret(self.hir, &concrete) {
+            return false;
+        }
+        bc.func.secret_locals.insert(local)
+    }
+
+    /// Marks an owned local as secret and registers it in the current lexical scope drop list.
+    pub(super) fn track_secret_local(&self, bc: &mut BodyCtx, local: LocalId, ty: &Ty) {
+        if self.mark_secret_local(bc, local, ty) {
+            push_secret_scope_drop(bc, local);
+        }
+    }
+
+    /// Records HIR locals bound by `pat` whose static type is or transitively contains `Secret<T>`.
+    pub(super) fn collect_secret_pattern_locals(
+        &self,
+        bc: &mut BodyCtx,
+        ty: &Ty,
+        pat: &HirPattern,
+    ) {
+        if !self.module.contains_secrets {
+            return;
+        }
+        let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+        collect_secret_pat_inner(self.hir, &concrete, pat, &mut bc.secret_hir_locals);
+    }
+
+    /// Marks `ml` as secret and pushes it to the current scope drop list if `hl` was flagged.
+    pub(super) fn record_secret_binding(bc: &mut BodyCtx, hl: HirLocalId, ml: LocalId) {
+        if matches!(bc.func.locals[ml.index()].ty, Type::Ref { .. })
+            || !bc.secret_hir_locals.contains(&hl)
+        {
+            return;
+        }
+        if bc.func.secret_locals.insert(ml) {
+            push_secret_scope_drop(bc, ml);
+        }
+    }
+
+    pub(super) fn emit_secret_temp_dead(bc: &mut BodyCtx, temps: Vec<LocalId>, span: MirSpan) {
+        for local in temps {
+            bc.emit(Statement::StorageDead { local, span });
+        }
+    }
+
+    /// Marks one unnamed temporary argument holding or containing `Secret<T>`
+    /// so callers can volatile-zero it immediately after the call returns.
+    pub(super) fn note_secret_arg_temp(
+        &self,
+        bc: &mut BodyCtx,
+        op: &Operand,
+        expr_id: slime_hir::HirId,
+        out: &mut Vec<LocalId>,
+    ) {
+        if !self.module.contains_secrets {
+            return;
+        }
+        if let Operand::Move(p) | Operand::Copy(p) = op {
+            if p.projections.is_empty()
+                && bc.func.locals[p.local.index()].is_temporary
+                && !out.contains(&p.local)
+            {
+                if let Some(ty) = self.check.expr_types.get(&expr_id) {
+                    if self.mark_secret_local(bc, p.local, ty) {
+                        out.push(p.local);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Marks unnamed temporary call arguments holding or containing `Secret<T>`
+    /// so callers can volatile-zero them immediately after the call returns.
+    pub(super) fn collect_secret_arg_temps(
+        &self,
+        bc: &mut BodyCtx,
+        ops: &[Operand],
+        args: &[HirCallArg],
+    ) -> Vec<LocalId> {
+        let mut out = Vec::new();
+        for (op, arg) in ops.iter().zip(args) {
+            self.note_secret_arg_temp(bc, op, arg.value.id, &mut out);
+        }
+        out
+    }
+
+    /// Emits `StorageDead` for exiting `secret_locals` after saving `ret_val`
+    /// into a non-secret temporary whenever it reads one of the zeroed locals.
+    pub(super) fn emit_secret_exit_zeroes(
+        &mut self,
+        bc: &mut BodyCtx,
+        ret_val: Option<Operand>,
+        include_block_scopes: bool,
+        span: MirSpan,
+    ) -> Option<Operand> {
+        if bc.func.secret_locals.is_empty() {
+            return ret_val;
+        }
+        let mut locals = Vec::new();
+        if include_block_scopes {
+            for (_, scope) in bc.scope_drop_locals.iter().rev() {
+                for &ml in scope.iter().rev() {
+                    if bc.func.secret_locals.contains(&ml) && !locals.contains(&ml) {
+                        locals.push(ml);
+                    }
+                }
+            }
+        }
+        for i in (0..bc.func.param_count).rev() {
+            let ml = LocalId(i as u32);
+            if bc.func.secret_locals.contains(&ml) && !locals.contains(&ml) {
+                locals.push(ml);
+            }
+        }
+        if locals.is_empty() {
+            return ret_val;
+        }
+        let saved = ret_val.map(|op| match &op {
+            Operand::Copy(p) | Operand::Move(p) if locals.contains(&p.local) => {
+                self.materialize_cleanup_value(bc, op, span)
+            }
+            _ => op,
+        });
+        for ml in locals {
+            bc.emit(Statement::StorageDead { local: ml, span });
+        }
+        saved
+    }
+}
+
+fn type_contains_buffer(
+    module: &slime_mir::Module,
+    ty: &Type,
+    visited: &mut std::collections::HashSet<slime_mir::StructId>,
+) -> bool {
+    match ty {
+        Type::Table(etid) => module
+            .table_types
+            .get(etid.index())
+            .is_some_and(|tt| tt.buffer.is_some()),
+        Type::Struct(sid) => {
+            if !visited.insert(*sid) {
+                return false;
+            }
+            let found = module.structs.get(sid.index()).is_some_and(|s| {
+                s.fields
+                    .iter()
+                    .any(|f| type_contains_buffer(module, &f.ty, visited))
+            });
+            visited.remove(sid);
+            found
+        }
+        Type::Tuple(ts) => ts.iter().any(|t| type_contains_buffer(module, t, visited)),
+        Type::Array(elem, len) => *len > 0 && type_contains_buffer(module, elem, visited),
+        _ => false,
+    }
+}
+
+fn push_secret_scope_drop(bc: &mut BodyCtx, local: LocalId) {
+    if let Some((_, drops)) = bc.scope_drop_locals.last_mut() {
+        if !drops.contains(&local) {
+            drops.push(local);
+        }
+    }
+}
+
+fn collect_secret_pat_inner(
+    hir: &HirModule,
+    ty: &Ty,
+    pat: &HirPattern,
+    out: &mut std::collections::HashSet<HirLocalId>,
+) {
+    match &pat.kind {
+        HirPatternKind::Binding { local, subpattern, .. } => {
+            if slime_check::ty_contains_secret(hir, ty) {
+                out.insert(*local);
+            }
+            if let Some(sub) = subpattern {
+                collect_secret_pat_inner(hir, ty, sub, out);
+            }
+        }
+        HirPatternKind::Or(alts) => {
+            for alt in alts {
+                collect_secret_pat_inner(hir, ty, alt, out);
+            }
+        }
+        HirPatternKind::Tuple(items) => {
+            if let Ty::Tuple(ts) = ty {
+                for (ft, item) in ts.iter().zip(items) {
+                    collect_secret_pat_inner(hir, ft, item, out);
+                }
+            }
+        }
+        HirPatternKind::Slice(items) => {
+            if let Ty::Array(elem, _) | Ty::Slice(elem) = ty {
+                for item in items {
+                    collect_secret_pat_inner(hir, elem, item, out);
+                }
+            }
+        }
+        HirPatternKind::Struct { res: Resolution::Variant(_, vidx), fields, .. } => {
+            if let Ty::Named(did, args) = ty {
+                if let Some(edef) = hir.enums.get(did) {
+                    if let Some(v) = edef.variants.get(*vidx) {
+                        if let HirVariantKind::Struct(sfields) = &v.kind {
+                            collect_secret_struct_fields(hir, args, sfields, fields, out);
+                        }
+                    }
+                }
+            }
+        }
+        HirPatternKind::Struct { fields, .. } => {
+            if let Ty::Named(did, args) = ty {
+                if let Some(sdef) = hir.structs.get(did) {
+                    collect_secret_struct_fields(hir, args, &sdef.fields, fields, out);
+                }
+            }
+        }
+        HirPatternKind::TupleStruct { res, segments, fields, .. } => {
+            match (res, ty) {
+                (Resolution::Builtin(BuiltinSym::Some), Ty::Option(inner)) if !fields.is_empty() => {
+                    collect_secret_pat_inner(hir, inner, &fields[0], out);
+                }
+                (Resolution::Builtin(BuiltinSym::Ok), Ty::Result(ok, _)) if !fields.is_empty() => {
+                    collect_secret_pat_inner(hir, ok, &fields[0], out);
+                }
+                (Resolution::Builtin(BuiltinSym::Err), Ty::Result(_, err)) if !fields.is_empty() => {
+                    collect_secret_pat_inner(hir, err, &fields[0], out);
+                }
+                (Resolution::Variant(_, vidx), Ty::Named(did, args)) => {
+                    if let Some(v) = hir.enums.get(did).and_then(|e| e.variants.get(*vidx)) {
+                        if let HirVariantKind::Tuple(ts) = &v.kind {
+                            for (ft, fp) in ts.iter().zip(fields) {
+                                let resolved =
+                                    slime_check::ty::subst_ty(&slime_check::resolve_hir_type(hir, ft), args);
+                                collect_secret_pat_inner(hir, &resolved, fp, out);
+                            }
+                        }
+                    }
+                }
+                (_, Ty::Option(inner)) if !fields.is_empty() => {
+                    collect_secret_pat_inner(hir, inner, &fields[0], out);
+                }
+                (_, Ty::Named(did, args)) => {
+                    if let Some(vname) = segments.get(1) {
+                        if let Some(v) = hir
+                            .enums
+                            .get(did)
+                            .and_then(|e| e.variants.iter().find(|v| &v.name == vname))
+                        {
+                            if let HirVariantKind::Tuple(ts) = &v.kind {
+                                for (ft, fp) in ts.iter().zip(fields) {
+                                    let resolved = slime_check::ty::subst_ty(
+                                        &slime_check::resolve_hir_type(hir, ft),
+                                        args,
+                                    );
+                                    collect_secret_pat_inner(hir, &resolved, fp, out);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        HirPatternKind::EnumShorthand { name, payload } => {
+            match (ty, name.as_str(), payload) {
+                (Ty::Option(inner), "Some", HirEnumPatPayload::Tuple(ps)) if !ps.is_empty() => {
+                    collect_secret_pat_inner(hir, inner, &ps[0], out);
+                }
+                (Ty::Result(ok, _), "Ok", HirEnumPatPayload::Tuple(ps)) if !ps.is_empty() => {
+                    collect_secret_pat_inner(hir, ok, &ps[0], out);
+                }
+                (Ty::Result(_, err), "Err", HirEnumPatPayload::Tuple(ps)) if !ps.is_empty() => {
+                    collect_secret_pat_inner(hir, err, &ps[0], out);
+                }
+                (Ty::Named(did, args), _, _) => {
+                    if let Some(v) = hir
+                        .enums
+                        .get(did)
+                        .and_then(|e| e.variants.iter().find(|v| &v.name == name))
+                    {
+                        match (&v.kind, payload) {
+                            (HirVariantKind::Tuple(ts), HirEnumPatPayload::Tuple(ps)) => {
+                                for (ft, fp) in ts.iter().zip(ps) {
+                                    let resolved = slime_check::ty::subst_ty(
+                                        &slime_check::resolve_hir_type(hir, ft),
+                                        args,
+                                    );
+                                    collect_secret_pat_inner(hir, &resolved, fp, out);
+                                }
+                            }
+                            (
+                                HirVariantKind::Struct(sfields),
+                                HirEnumPatPayload::Struct { fields, .. },
+                            ) => collect_secret_struct_fields(hir, args, sfields, fields, out),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_secret_struct_fields(
+    hir: &HirModule,
+    args: &[Ty],
+    decl_fields: &[slime_hir::HirField],
+    pat_fields: &[slime_hir::HirStructPatField],
+    out: &mut std::collections::HashSet<HirLocalId>,
+) {
+    for pf in pat_fields {
+        let Some(df) = decl_fields.iter().find(|d| d.name == pf.name) else { continue };
+        let fty = slime_check::ty::subst_ty(&slime_check::resolve_hir_type(hir, &df.ty), args);
+        if let Some(hl) = pf.shorthand_local {
+            if slime_check::ty_contains_secret(hir, &fty) {
+                out.insert(hl);
+            }
+        } else if let Some(sub) = &pf.pattern {
+            collect_secret_pat_inner(hir, &fty, sub, out);
         }
     }
 }

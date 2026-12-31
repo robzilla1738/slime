@@ -77,7 +77,11 @@ pub fn range_widen_ok(limit: i32) -> i64 {
 "#;
     let m = translate_source(rust, "src/ops.rs", &opts()).expect("translate");
     let by_name: BTreeMap<_, _> = m.functions.iter().map(|f| (f.name.as_str(), f)).collect();
-    assert!(!by_name["narrow"].clean && by_name["narrow"].diag_codes.contains(&"M_LOSSY_CAST".to_owned()));
+    assert!(
+        by_name["narrow"].clean && m.slime_source.contains("300u32.wrapping_to_u8()"),
+        "concrete int->int `300_u32 as u8` must emit exact `.wrapping_to_u8()`:\n{}",
+        m.slime_source
+    );
     assert!(!by_name["trunc_float"].clean && by_name["trunc_float"].diag_codes.contains(&"M_LOSSY_CAST".to_owned()));
     assert!(m.slime_source.contains("~x"), "u32 !x must emit ~x:\n{}", m.slime_source);
     assert!(m.slime_source.contains("!(a & b)"), "bool !(a & b) must stay logical !:\n{}", m.slime_source);
@@ -282,7 +286,9 @@ fn comments_metadata_parse_error_pct_and_stderr_parity_are_honest() {
         comments_total: 0,
         uses_trusted: false,
         obligations_count: 0,
+        trusted_only_dirty_prod: 0,
         diag_counts: BTreeMap::new(),
+        dirty_prod_by_diag: BTreeMap::new(),
         slime_check: None,
         rust_check_ok: None,
     };
@@ -388,10 +394,24 @@ mod cfg_test_should_not_flag {}
     assert!(by_name["closure_shadow"].diag_codes.contains(&"M_AMBIGUOUS_NOT".to_owned()), "untyped closure shadow must flag M_AMBIGUOUS_NOT");
 
     // 4. match / if-let arm shadows outer u32 -> must NOT emit ~x on bool.
+    // Wave 4 unwraps `Option<bool>` payload type cleanly, so `!x` is now proven bool (clean!).
     let ma_fn = &src[src.find("pub fn match_and_if_let_shadow").expect("match_and_if_let_shadow")..src.find("pub fn bool_casts").expect("bool_casts")];
     assert!(!ma_fn.contains("~x"), "match/if-let shadow leaked outer u32 into bool arm:\n{ma_fn}");
     assert!(ma_fn.contains("Some(x) => !x"), "match arm must stay !x:\n{ma_fn}");
-    assert!(by_name["match_and_if_let_shadow"].diag_codes.contains(&"M_AMBIGUOUS_NOT".to_owned()));
+    assert!(by_name["match_and_if_let_shadow"].clean, "proven Option<bool> shadow must be clean: {:?}", by_name["match_and_if_let_shadow"]);
+    let unk_m = translate_source(
+        "pub fn match_unknown_shadow(x: u32) -> bool { let opt = opaque(); match opt { Some(x) => !x, None => false } }\n",
+        "src/unk_shadow.rs",
+        &opts(),
+    )
+    .expect("translate unknown shadow");
+    assert!(
+        unk_m.slime_source.contains("Some(x) => !x")
+            && !unk_m.slime_source.contains("~x")
+            && unk_m.diagnostics.iter().any(|d| d.code == "M_AMBIGUOUS_NOT"),
+        "opaque Option match shadow must keep !x + M_AMBIGUOUS_NOT:\n{}",
+        unk_m.slime_source
+    );
 
     // 5. bool casts: only `to_u32()` exists in Slime; `i32`/`u8` lower to exact `if b { 1T } else { 0T }`.
     let bc_fn = &src[src.find("pub fn bool_casts").expect("bool_casts")..src.find("// #[cfg").expect("cfg comment")];

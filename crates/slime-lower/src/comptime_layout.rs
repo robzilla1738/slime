@@ -652,6 +652,7 @@ fn hash_pure_intrinsic(h: &mut Sha256, module: &Module, intr: Option<&MirIntrins
         MirIntrinsic::FAcosF32 => (16, None),
         MirIntrinsic::FAsinF64 => (17, None),
         MirIntrinsic::FAcosF64 => (18, None),
+        MirIntrinsic::SecretMarkBuf => (19, None),
         _ => (255, None),
     };
     h.update_u64(tag);

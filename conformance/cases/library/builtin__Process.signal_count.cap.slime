@@ -1,0 +1,1 @@
+pub fn main() uses { Process } { assert Process.signal_count(3u32) == 0u32 }

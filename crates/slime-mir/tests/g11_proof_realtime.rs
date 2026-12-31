@@ -316,7 +316,7 @@ fn rejects_all_25_planted_blocking_parking_foreign_and_alloc_calls() {
         ("task_scope_run", leaf_intr("task_scope_run", MirIntrinsic::TaskScopeRun { tasks: vec![], on_cancel: vec![] })),
         ("task_scope_join", leaf_intr("task_scope_join", MirIntrinsic::TaskScopeJoin)),
         ("task_spawn", leaf_intr("task_spawn", MirIntrinsic::TaskSpawn { task_fn: slime_mir::FuncId(0), on_cancel: None, discard: None })),
-        ("par_for_reduce", leaf_intr("par_for_reduce", MirIntrinsic::ParForReduce { elem_ty: Type::F32, map_leaf: slime_mir::FuncId(0), merge: slime_mir::FuncId(0) })),
+        ("par_for_reduce", leaf_intr("par_for_reduce", MirIntrinsic::ParForReduce { elem_ty: Type::F32, map_leaf: slime_mir::FuncId(0), merge: slime_mir::FuncId(0), disjoint_writes: None })),
         ("extern_wait", leaf_intr("extern_wait", MirIntrinsic::ExternCall { extern_id: slime_mir::ExternFnId(0), args: vec![] })),
         ("fs_open", leaf_cap("fs_open", "Fs", "open")),
         ("db_exec", leaf_cap("db_exec", "Db", "exec")),

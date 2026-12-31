@@ -274,6 +274,7 @@ fn spoofed_disjoint_env_via_global_is_rejected() {
         elem_ty: Type::U32,
         map_leaf: leaf_fid,
         merge: merge_fid,
+        disjoint_writes: None,
     });
     m.add_function(par);
 

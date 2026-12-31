@@ -671,13 +671,15 @@
       "ci-self-check-linux",
       "ci-self-check-macos-arm64",
       "ci-self-check-macos-intel",
-      "ci-self-check-windows"
+      "ci-self-check-windows",
+      "p05-rustdoc"
     ],
     "required_steps": {
       "linux": ["ci-suite"],
       "macos-arm64": ["workspace-tests", "wasm-tests"],
       "macos-intel": ["workspace-tests", "wasm-tests"],
-      "windows-msvc": ["workspace-clippy", "workspace-tests", "wasm-tests", "coff-tests"]
+      "windows-msvc": ["workspace-clippy", "workspace-tests", "wasm-tests", "coff-tests"],
+      "p05-rustdoc": ["p05-rustdoc-tests"]
     },
     "minimum_counts": {
       "linux": { "tests_passed": 1420, "gates_passed": 23 },
@@ -689,7 +691,8 @@
       "ci-self-check-linux": { "tests_passed": 24 },
       "ci-self-check-macos-arm64": { "tests_passed": 24 },
       "ci-self-check-macos-intel": { "tests_passed": 24 },
-      "ci-self-check-windows": { "tests_passed": 24 }
+      "ci-self-check-windows": { "tests_passed": 24 },
+      "p05-rustdoc": { "tests_passed": 73 }
     },
     "expected_skips": [
       {
@@ -760,7 +763,7 @@
       "publishes_release": false,
       "result_artifact": "linux-qualification-result-<commit>"
     },
-    "concurrency": "cancel-in-progress: false; group ci-${{ github.workflow }}-${{ github.sha }}; every commit keeps a complete result",
+    "concurrency": "PRs and ephemeral branches cancel superseded runs; main, release/**, candidate/**, v*/integration, tags, and workflow_dispatch keep isolated per-SHA uncancelled runs",
     "dependent_jobs": [
       "wasm-determinism",
       "windows-installer-verify"

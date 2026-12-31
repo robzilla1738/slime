@@ -771,20 +771,21 @@ static void copy_cstr_trunc(char *dst, size_t cap, const char *src) {
     dst[n] = '\0';
 }
 
-static void set_conn_err(v1_conn_t *conn, int db_err, int sqlite_ext_err, const char *msg) {
-    if (!conn) return;
-    conn->last_db_err = db_err;
-    conn->last_sqlite_ext_err = sqlite_ext_err;
-    copy_cstr_trunc(conn->last_err_msg, SLIME_LAST_ERR_CAP, msg);
+static int set_conn_err(v1_conn_t *conn, int db_err, int sqlite_ext_err, const char *msg) {
+    if (conn) {
+        conn->last_db_err = db_err;
+        conn->last_sqlite_ext_err = sqlite_ext_err;
+        copy_cstr_trunc(conn->last_err_msg, SLIME_LAST_ERR_CAP, msg);
+    }
+    return db_err;
 }
 
 static void clear_conn_err(v1_conn_t *conn) {
-    set_conn_err(conn, SLIME_DB_OK, SQLITE_OK, NULL);
+    (void)set_conn_err(conn, SLIME_DB_OK, SQLITE_OK, NULL);
 }
 
 static int oom_err(v1_conn_t *conn) {
-    set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "out of memory");
-    return SLIME_DB_ERR_OTHER;
+    return set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "out of memory");
 }
 
 static int conn_lock(slime_store_handle_t conn_h, v1_conn_t **out_conn) {
@@ -852,8 +853,7 @@ static int record_sqlite_err(v1_conn_t *conn, int fallback_rc) {
     bool cancelled = atomic_load(&conn->cancelled);
     int mapped = map_sqlite_err(ext_rc, conn->op_hit_deadline, cancelled);
     const char *msg = conn->raw ? sqlite3_errmsg(conn->raw) : "sqlite error";
-    set_conn_err(conn, mapped, ext_rc, msg);
-    return mapped;
+    return set_conn_err(conn, mapped, ext_rc, msg);
 }
 
 static void arm_op_deadline(v1_conn_t *conn, uint64_t op_deadline_ns) {
@@ -870,13 +870,11 @@ static void arm_op_deadline(v1_conn_t *conn, uint64_t op_deadline_ns) {
 
 static int check_cancel_or_deadline(v1_conn_t *conn) {
     if (atomic_load(&conn->cancelled)) {
-        set_conn_err(conn, SLIME_DB_ERR_CANCELLED, SQLITE_INTERRUPT, "operation cancelled");
-        return SLIME_DB_ERR_CANCELLED;
+        return set_conn_err(conn, SLIME_DB_ERR_CANCELLED, SQLITE_INTERRUPT, "operation cancelled");
     }
     if (conn->op_deadline_ns != 0ULL && slime_store_v1_monotonic_now_ns() >= conn->op_deadline_ns) {
         conn->op_hit_deadline = true;
-        set_conn_err(conn, SLIME_DB_ERR_TIMED_OUT, SQLITE_BUSY, "monotonic deadline exceeded");
-        return SLIME_DB_ERR_TIMED_OUT;
+        return set_conn_err(conn, SLIME_DB_ERR_TIMED_OUT, SQLITE_BUSY, "monotonic deadline exceeded");
     }
     return SLIME_DB_OK;
 }
@@ -1040,8 +1038,7 @@ static int check_schema_expectation(v1_conn_t *conn) {
         char msg[96];
         snprintf(msg, sizeof(msg), "schema version mismatch: expected %llu, got %llu",
                  (unsigned long long)conn->expected_schema_ver, (unsigned long long)ver);
-        set_conn_err(conn, SLIME_DB_ERR_SCHEMA_MISMATCH, SQLITE_SCHEMA, msg);
-        return SLIME_DB_ERR_SCHEMA_MISMATCH;
+        return set_conn_err(conn, SLIME_DB_ERR_SCHEMA_MISMATCH, SQLITE_SCHEMA, msg);
     }
     return SLIME_DB_OK;
 }
@@ -1498,12 +1495,11 @@ static int record_scan(v1_conn_t *conn, const char *table, record_scan_t **out) 
 }
 
 static int serialize_table_slmp(
-    v1_conn_t *conn, const char *table, const char *ddl, size_t ddl_len,
+    v1_conn_t *conn, const char *table, record_scan_t *scan, const char *ddl, size_t ddl_len,
     uint64_t schema_ver, uint64_t user_ver, byte_buf_t *out_buf, uint32_t *out_rows) {
     *out_rows = 0u;
-    record_scan_t *scan;
-    int prc = record_scan(conn, table, &scan);
-    if (prc != SQLITE_OK) return prc;
+    int prc;
+    if (!scan && (prc = record_scan(conn, table, &scan)) != SQLITE_OK) return prc;
     sqlite3_stmt *ds = scan->stmt;
     bool prestate = out_buf->len == 0;
     bool delta = scan->rowids && !conn->queries.stale && !conn->active_tx->reconcile &&
@@ -1729,7 +1725,7 @@ static void capture_table_prestate(v1_conn_t *conn, v1_tx_t *tx, const char *tab
     }
     uint32_t row_count = 0u;
     int ser_rc = serialize_table_slmp(
-        conn, table, ddl, ddl_len, schema_ver, user_ver, &buf, &row_count);
+        conn, table, cached, ddl, ddl_len, schema_ver, user_ver, &buf, &row_count);
     /* Populate cached DDL on the scan slot after first successful read. */
     if (ser_rc == SQLITE_OK && !using_cached_ddl && ddl && !conn->queries.stale && !tx->reconcile) {
         size_t sidx = 0;
@@ -1813,7 +1809,7 @@ static int write_commit_batch(v1_conn_t *conn, const v1_tx_t *tx, byte_buf_t *ba
         size_t pos = batch->len;
         if (!buf_push_le(batch, 0, 4)) { rc = batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM; break; }
         uint32_t rows;
-        rc = serialize_table_slmp(conn, t, NULL, 0, schema_ver, user_ver, batch, &rows);
+        rc = serialize_table_slmp(conn, t, NULL, NULL, 0, schema_ver, user_ver, batch, &rows);
         if (rc != SQLITE_OK) break;
         size_t len = batch->len - pos - 4;
         if (len > UINT32_MAX) { rc = SQLITE_TOOBIG; break; }
@@ -2130,15 +2126,14 @@ int slime_store_v1_test_set_slot_gen(slime_store_handle_t handle, uint32_t next_
 static int exec_pragma_checked(v1_conn_t *conn, const char *sql) {
     char *errmsg = NULL;
     int rc = sqlite3_exec(conn->raw, sql, NULL, NULL, &errmsg);
+    int mapped = SLIME_DB_OK;
     if (rc != SQLITE_OK) {
-        int mapped = map_sqlite_err(sqlite3_extended_errcode(conn->raw), conn->op_hit_deadline,
-                                    atomic_load(&conn->cancelled));
-        set_conn_err(conn, mapped, sqlite3_extended_errcode(conn->raw), errmsg ? errmsg : sqlite3_errmsg(conn->raw));
-        if (errmsg) sqlite3_free(errmsg);
-        return mapped;
+        int ext = sqlite3_extended_errcode(conn->raw);
+        mapped = map_sqlite_err(ext, conn->op_hit_deadline, atomic_load(&conn->cancelled));
+        (void)set_conn_err(conn, mapped, ext, errmsg ? errmsg : sqlite3_errmsg(conn->raw));
     }
-    if (errmsg) sqlite3_free(errmsg);
-    return SLIME_DB_OK;
+    sqlite3_free(errmsg);
+    return mapped;
 }
 
 static int verify_journal_mode(v1_conn_t *conn) {
@@ -2156,8 +2151,7 @@ static int verify_journal_mode(v1_conn_t *conn) {
     int frc = sqlite3_finalize(s);
     if (frc != SQLITE_OK) return record_sqlite_err(conn, frc);
     if (!ok) {
-        set_conn_err(conn, SLIME_DB_ERR_IO, SQLITE_IOERR, "failed to enable WAL journal mode");
-        return SLIME_DB_ERR_IO;
+        return set_conn_err(conn, SLIME_DB_ERR_IO, SQLITE_IOERR, "failed to enable WAL journal mode");
     }
     return SLIME_DB_OK;
 }
@@ -2680,9 +2674,8 @@ int slime_store_v1_prepare(slime_store_handle_t conn_h, const char *sql, slime_s
 #endif
     if (prc != SQLITE_OK) { rc = record_sqlite_err(conn, prc); goto fail; }
     if (!stmt->raw || !sql_tail_is_empty(tail)) {
-        set_conn_err(conn, SLIME_DB_ERR_INVALID_SQL, SQLITE_ERROR,
-                     !stmt->raw ? "empty SQL statement" : "multiple SQL statements not allowed in prepare");
-        rc = SLIME_DB_ERR_INVALID_SQL;
+        rc = set_conn_err(conn, SLIME_DB_ERR_INVALID_SQL, SQLITE_ERROR,
+                          !stmt->raw ? "empty SQL statement" : "multiple SQL statements not allowed in prepare");
         goto fail;
     }
     rc = handle_alloc(HK_STMT, stmt, &stmt->self_h);
@@ -2704,6 +2697,14 @@ fail:
     }
     conn_unlock(conn_h, conn);
     return rc;
+}
+
+static void release_stmt_and_conn(slime_store_handle_t stmt_h, slime_store_handle_t conn_h, v1_conn_t *conn) {
+    pthread_mutex_unlock(&conn->mu);
+    pthread_mutex_lock(&g_handles_mu);
+    handle_release_locked(conn_h);
+    handle_release_locked(stmt_h);
+    pthread_mutex_unlock(&g_handles_mu);
 }
 
 static int acquire_stmt_and_conn(
@@ -2728,25 +2729,13 @@ static int acquire_stmt_and_conn(
 
     pthread_mutex_lock(&conn->mu);
     if (stmt->closed || !stmt->raw) {
-        pthread_mutex_unlock(&conn->mu);
-        pthread_mutex_lock(&g_handles_mu);
-        handle_release_locked(conn_h);
-        handle_release_locked(stmt_h);
-        pthread_mutex_unlock(&g_handles_mu);
+        release_stmt_and_conn(stmt_h, conn_h, conn);
         return SLIME_DB_ERR_FINALIZED_HANDLE;
     }
     *out_stmt = stmt;
     *out_conn_h = conn_h;
     *out_conn = conn;
     return SLIME_DB_OK;
-}
-
-static void release_stmt_and_conn(slime_store_handle_t stmt_h, slime_store_handle_t conn_h, v1_conn_t *conn) {
-    pthread_mutex_unlock(&conn->mu);
-    pthread_mutex_lock(&g_handles_mu);
-    handle_release_locked(conn_h);
-    handle_release_locked(stmt_h);
-    pthread_mutex_unlock(&g_handles_mu);
 }
 
 static int stmt_bind_value(
@@ -2760,20 +2749,16 @@ static int stmt_bind_value(
     if (rc != SLIME_DB_OK) return rc;
     clear_conn_err(conn);
     if (kind == SLIME_DB_VAL_F64 && isnan(f64)) {
-        set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_MISMATCH, "NaN float cannot be bound (SQLite coerces NaN to NULL)");
-        rc = SLIME_DB_ERR_RANGE;
+        rc = set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_MISMATCH, "NaN float cannot be bound (SQLite coerces NaN to NULL)");
     } else if ((kind == SLIME_DB_VAL_TEXT || kind == SLIME_DB_VAL_BLOB) &&
                ((!ptr && len > 0u) || len > (size_t)INT_MAX)) {
-        set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_TOOBIG,
-                     kind == SLIME_DB_VAL_TEXT ? "text bind length invalid or exceeds INT_MAX"
-                                               : "blob bind length invalid or exceeds INT_MAX");
-        rc = SLIME_DB_ERR_RANGE;
+        rc = set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_TOOBIG,
+                          kind == SLIME_DB_VAL_TEXT ? "text bind length invalid or exceeds INT_MAX"
+                                                    : "blob bind length invalid or exceeds INT_MAX");
     } else if (kind == SLIME_DB_VAL_TEXT && len > 0u && !valid_utf8((const uint8_t *)ptr, len)) {
-        set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_MISMATCH, "text bind is not valid UTF-8");
-        rc = SLIME_DB_ERR_RANGE;
+        rc = set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_MISMATCH, "text bind is not valid UTF-8");
     } else if (idx < 1 || idx > sqlite3_bind_parameter_count(stmt->raw)) {
-        set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_RANGE, "bind parameter index out of range");
-        rc = SLIME_DB_ERR_RANGE;
+        rc = set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_RANGE, "bind parameter index out of range");
     } else {
         int brc = SQLITE_ERROR;
         switch (kind) {
@@ -2889,8 +2874,7 @@ static int query_col_name(v1_conn_t *conn, sqlite3_stmt *raw, uint32_t col, cons
     if (query_inject_sqlite(conn)) return SLIME_DB_ERR_OTHER;
     const char *name = sqlite3_column_name(raw, (int)col);
     if (!name) {
-        set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "column name unavailable");
-        return SLIME_DB_ERR_OTHER;
+        return set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "column name unavailable");
     }
     *out_name = name;
     return SLIME_DB_OK;
@@ -2973,8 +2957,7 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
     if (query_inject_sqlite(conn)) { rc = SLIME_DB_ERR_OTHER; goto cleanup; }
     int raw_cols = sqlite3_column_count(stmt->raw);
     if (raw_cols < 0) {
-        set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "invalid column count");
-        rc = SLIME_DB_ERR_OTHER;
+        rc = set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "invalid column count");
         goto cleanup;
     }
     col_count = (uint32_t)raw_cols;
@@ -2996,8 +2979,7 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
         step_rc = sqlite3_step(stmt->raw);
         if (step_rc != SQLITE_ROW) break;
         if (row_count >= SLIME_MAX_RESULT_ROWS) {
-            rc = SLIME_DB_ERR_RANGE;
-            set_conn_err(conn, rc, SQLITE_TOOBIG, "result row count exceeded limit");
+            rc = set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_TOOBIG, "result row count exceeded limit");
             break;
         }
 
@@ -3044,19 +3026,16 @@ int slime_store_v1_query_owned(slime_store_handle_t stmt_h, uint64_t deadline_ns
                 if (query_inject_sqlite(conn)) { rc = SLIME_DB_ERR_OTHER; break; }
                 int bytes = sqlite3_column_bytes(stmt->raw, (int)c);
                 if (bytes < 0) {
-                    set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "invalid column byte count");
-                    rc = SLIME_DB_ERR_OTHER;
+                    rc = set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "invalid column byte count");
                     break;
                 }
                 size_t len = (size_t)bytes;
                 if (!src && len > 0u) {
-                    set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "sqlite column value unavailable");
-                    rc = SLIME_DB_ERR_OTHER;
+                    rc = set_conn_err(conn, SLIME_DB_ERR_OTHER, SQLITE_NOMEM, "sqlite column value unavailable");
                     break;
                 }
                 if (len > SLIME_MAX_RESULT_BYTES || len > SLIME_MAX_RESULT_BYTES - res->total_bytes) {
-                    rc = SLIME_DB_ERR_RANGE;
-                    set_conn_err(conn, rc, SQLITE_TOOBIG, "result byte limit exceeded");
+                    rc = set_conn_err(conn, SLIME_DB_ERR_RANGE, SQLITE_TOOBIG, "result byte limit exceeded");
                     break;
                 }
                 uint8_t *copy = (uint8_t *)slime_store_malloc(len + 1u);
@@ -3286,9 +3265,9 @@ int slime_store_v1_begin_immediate(slime_store_handle_t conn_h, uint64_t deadlin
     clear_conn_err(conn);
     arm_op_deadline(conn, deadline_ns);
     if (conn->active_tx != NULL || !sqlite3_get_autocommit(conn->raw)) {
-        set_conn_err(conn, SLIME_DB_ERR_LOCKED, SQLITE_LOCKED, "transaction already active on connection");
+        rc = set_conn_err(conn, SLIME_DB_ERR_LOCKED, SQLITE_LOCKED, "transaction already active on connection");
         conn_unlock(conn_h, conn);
-        return SLIME_DB_ERR_LOCKED;
+        return rc;
     }
     pthread_mutex_unlock(&conn->mu);
     fire_barrier(conn, SLIME_STORE_HANDLE_INVALID, "before_begin");
@@ -3428,7 +3407,7 @@ int slime_store_v1_commit(slime_store_handle_t tx_h) {
         if (ferr == SLIME_DB_OK) { ferr = SLIME_DB_ERR_OTHER; fext = SQLITE_ERROR; }
         int rrc = sqlite3_get_autocommit(conn->raw) ? SLIME_DB_OK : exec_pragma_checked(conn, "ROLLBACK;");
         if (rrc != SLIME_DB_OK) { ferr = SLIME_DB_ERR_COMMIT_UNCERTAIN; fext = conn->last_sqlite_ext_err; }
-        set_conn_err(conn, ferr, fext, "injected commit failure");
+        (void)set_conn_err(conn, ferr, fext, "injected commit failure");
         end_tx_and_release(conn_h, conn, tx_h, tx, SLIME_DB_OP_COMMIT, ferr, fext,
                            rrc == SLIME_DB_OK ? SLIME_DB_OUTCOME_ROLLED_BACK : SLIME_DB_OUTCOME_UNCERTAIN,
                            changes, "commit_fault_rollback");

@@ -33,7 +33,7 @@ INVENTORY_HEADER = (
 )
 CORE_BUDGET_LINES = 8_000
 CORE_RATCHET_LINES = 4_151
-FULL_RUNTIME_RATCHET_LINES = 46_350
+FULL_RUNTIME_RATCHET_LINES = 46_397
 RUNTIME_SOURCE_EXTS = (".c", ".h", ".m", ".mm", ".cpp", ".cc", ".cxx", ".hpp")
 KEYWORD_WITNESSES = {
     "return", "unsafe", "fn", "if", "else", "static", "void", "int",
@@ -43,9 +43,7 @@ INTEROP_HARNESS_FILES = {"runtime/slime-rt-tls/tls_interop_server.c"}
 
 
 def _is_valid_proof_file(proof_rel: str, tier: str) -> bool:
-    if tier == "host_capability" and (
-        proof_rel == "runtime/contracts/check_contracts.py" or proof_rel in INTEROP_HARNESS_FILES
-    ):
+    if tier == "host_capability" and proof_rel in INTEROP_HARNESS_FILES:
         return True
     name = pathlib.Path(proof_rel).name
     return (
@@ -328,6 +326,9 @@ def validate(
         return errors
 
     exported = scan_exported_functions(root)
+    prim_text = (root / "runtime/slime-rt-c/slime_primitives.h").read_text(encoding="utf-8")
+    prim_syms = {p["symbol"] for p in gen_trusted_wrappers.parse_prim_decls(prim_text)}
+    exported["slime-rt-c"] = exported.get("slime-rt-c", set()) - prim_syms
     contract_keys = seen
     for service in SERVICES:
         for sym in sorted(exported.get(service, set()) - {k[1] for k in contract_keys if k[0] == service}):

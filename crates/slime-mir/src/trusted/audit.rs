@@ -311,6 +311,7 @@ fn record_intrinsic(
             add("slime_chan_recv", format!("fn:{fn_name} -> ChanRecv"));
         }
         MirIntrinsic::ChanClose => add("slime_chan_close", format!("fn:{fn_name} -> ChanClose")),
+        MirIntrinsic::ChanStat => add("slime_chan_get_stats", format!("fn:{fn_name} -> ChanStat")),
         MirIntrinsic::ChanDrop => add("slime_chan_destroy", format!("fn:{fn_name} -> ChanDrop")),
         MirIntrinsic::LockNew { .. } => add("slime_lock_create", format!("fn:{fn_name} -> LockNew")),
         MirIntrinsic::LockAcquire => add("slime_lock_acquire", format!("fn:{fn_name} -> LockAcquire")),
@@ -323,6 +324,9 @@ fn record_intrinsic(
         MirIntrinsic::TaskScopeRun { .. }
         | MirIntrinsic::TaskScopeNew
         | MirIntrinsic::TaskScopeSetLimit
+        | MirIntrinsic::TaskScopeSetDeadline
+        | MirIntrinsic::TaskScopeCancel
+        | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskSpawn { .. }
         | MirIntrinsic::TaskScopeJoin => {
             add("slime_task_pool_create", format!("fn:{fn_name} -> tasks"));
@@ -418,7 +422,9 @@ fn cap_symbol(cap: &str, method: &str) -> Option<&'static str> {
         ("Net", "tcp_listen_addr") => "slime_cap_net_tcp_listen_addr",
         ("Net", "tcp_connect") => "slime_cap_net_tcp_connect",
         ("Net", "tcp_connect_host") => "slime_cap_net_tcp_connect_host",
+        ("Net", "tcp_connect_host_phased") => "slime_cap_net_tcp_connect_host_phased",
         ("Net", "tcplistener_local_addr") => "slime_cap_net_tcplistener_local_addr",
+        ("Net", "tcpstream_peer_addr") => "slime_cap_net_tcpstream_peer_addr",
         ("Net", "tcplistener_accept") => "slime_cap_net_tcplistener_accept",
         ("Net", "tcplistener_close") => "slime_cap_net_tcplistener_close",
         ("Net", "tcpstream_read") => "slime_cap_net_tcpstream_read",
@@ -506,6 +512,7 @@ fn cap_symbol(cap: &str, method: &str) -> Option<&'static str> {
         ("Tls", "tlsstream_read") => "slime_cap_tls_tlsstream_read",
         ("Tls", "tlsstream_write") => "slime_cap_tls_tlsstream_write",
         ("Tls", "tlsstream_set_timeout") => "slime_cap_tls_tlsstream_set_timeout",
+        ("Tls", "tlsstream_poll_ready") => "slime_cap_tls_tlsstream_poll_ready",
         ("Tls", "tlsstream_shutdown") => "slime_cap_tls_tlsstream_shutdown",
         ("Tls", "tlsstream_version") => "slime_cap_tls_tlsstream_version",
         ("Tls", "tlsstream_alpn") => "slime_cap_tls_tlsstream_alpn",

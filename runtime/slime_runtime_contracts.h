@@ -44,7 +44,7 @@
 #define SLIME_RT_CONTRACT(service, ret, name, params, ownership, errors, threads)
 #endif
 
-/* ===== service: slime-rt-c (56 exported functions) ===== */
+/* ===== service: slime-rt-c (57 exported functions) ===== */
 SLIME_RT_CONTRACT(
     "slime-rt-c",
     void *,
@@ -549,8 +549,18 @@ SLIME_RT_CONTRACT(
     "noreturn; reports SLIME_TRAP_* code and exits process with 100+code (or invokes installed handler); no recovery",
     "any thread terminating trap; reads process-global handler/frame state"
 )
+SLIME_RT_CONTRACT(
+    "slime-rt-c",
+    void,
+    slime_rt_swap_frame_tls,
+    (void **save_to, void **load_from),
+    "save_to=borrowed_mut (nullable slot updated with heap-saved SlimeFrameSave or freed when depth==0); load_from=borrowed_mut (nullable slot restored into TLS frame stack; freed without saving when save_to==NULL)",
+    "no error return; OOM leaves previous slot untouched; never unwinds",
+    "any thread (swaps current thread TLS frame state with per-fiber storage)"
+)
 
-/* ===== service: slime-rt-tasks (58 exported functions) ===== */
+
+/* ===== service: slime-rt-tasks (69 exported functions) ===== */
 SLIME_RT_CONTRACT(
     "slime-rt-tasks",
     bool,
@@ -950,6 +960,15 @@ SLIME_RT_CONTRACT(
 SLIME_RT_CONTRACT(
     "slime-rt-tasks",
     bool,
+    slime_task_pool_set_mcr,
+    (slime_task_pool_t *pool, slime_mcr_fn fn, void *ctx),
+    "pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free); fn=callback (optional per-core SLMMCR01 sync sink invoked under resource lock or leaf external mutex); ctx=borrowed_opaque_ctx (caller-owned opaque context retained while pool lives; callee neither inspects nor frees)",
+    "returns true when attached before any task/lock/channel is created, false on NULL pool or after pool activity; never unwinds",
+    "single thread before spawning tasks or creating locks/channels (internal pool mutex)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    bool,
     slime_task_pool_set_stack_size,
     (slime_task_pool_t *pool, size_t stack_bytes),
     "pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free)",
@@ -1073,8 +1092,108 @@ SLIME_RT_CONTRACT(
     "returns 0 ready, -2 timed out/cancelled, -1 error, 1 caller not on a threaded fiber; invalid args -1; never unwinds",
     "any thread (task runtime synchronizes shared state internally)"
 )
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    void,
+    slime_task_cancel_fd,
+    (int fd),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; wakes all fibers parked on fd with result -3; never unwinds",
+    "any thread (synchronized via reactor lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    int,
+    slime_task_io_read_owned,
+    (int fd, uint8_t *dst, size_t cap, uint64_t deadline_ns, size_t *out_n, int *out_errno),
+    "dst=borrowed_out (caller-owned buffer filled by read on helper/worker); out_n=borrowed_out (optional byte count written); out_errno=borrowed_out (optional errno written on error)",
+    "returns 0 ok, -2 timed out/cancelled, -3 descriptor cancelled, -1 error (*out_errno set), 1 caller not on a threaded fiber",
+    "owning task/fiber thread only (uses active fiber pool)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    int,
+    slime_task_io_write_owned,
+    (int fd, const uint8_t *src, size_t len, uint64_t deadline_ns, size_t *out_n, int *out_errno),
+    "src=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out_n=borrowed_out (optional byte count written); out_errno=borrowed_out (optional errno written on error)",
+    "returns 0 ok, -2 timed out/cancelled, -3 descriptor cancelled, -1 error (*out_errno set), 1 caller not on a threaded fiber",
+    "owning task/fiber thread only (uses active fiber pool)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    bool,
+    slime_task_pool_configure_admission,
+    (slime_task_pool_t *pool, size_t max_admission, size_t max_helpers, size_t max_queue),
+    "pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free)",
+    "returns true on success, false on NULL pool or invalid/locked configuration; never unwinds",
+    "single thread before workers run (or caller serializes pool setup)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    void,
+    slime_task_pool_get_stats,
+    (slime_task_pool_t *pool, slime_task_pool_stats_t *out),
+    "pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free); out=borrowed_out (caller-owned stats struct written for this call)",
+    "no error return; NULL args no-op; never unwinds",
+    "any thread (reads atomic/locked pool counters)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    const char *,
+    slime_task_pool_io_driver,
+    (slime_task_pool_t *pool),
+    "return=borrowed_static (static driver name string); pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free)",
+    "returns static driver name string (never NULL for valid driver); never unwinds",
+    "any thread (reads configured driver tag)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    bool,
+    slime_task_pool_set_io_driver,
+    (slime_task_pool_t *pool, slime_io_driver_t driver),
+    "pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free)",
+    "returns true when driver selected, false on NULL pool or unsupported driver; never unwinds",
+    "single thread before pool starts"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    int,
+    slime_task_run_blocking,
+    (slime_task_pool_t *pool, slime_blocking_fn fn, void *ctx, slime_blocking_destroy_fn destroy, uint64_t deadline_ns, int *out_rc),
+    "pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free); fn=callback (invoked on blocking helper thread); ctx=owned_to_callback_on_admission (released via destroy after fn returns); destroy=callback (optional cleanup called after fn completes or on rejection); out_rc=borrowed_out (optional fn return code)",
+    "returns 0 ok, -2 timed out/cancelled, -3 queue full, -1 error; never unwinds",
+    "any thread with pool handle (may park calling fiber)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    int,
+    slime_task_run_blocking_current,
+    (slime_blocking_fn fn, void *ctx, slime_blocking_destroy_fn destroy, uint64_t deadline_ns, int *out_rc),
+    "fn=callback (invoked on blocking helper thread); ctx=owned_to_callback_on_admission (released via destroy after fn returns); destroy=callback (optional cleanup called after fn completes or on rejection); out_rc=borrowed_out (optional fn return code)",
+    "returns 0 ok, -2 timed out/cancelled, -3 queue full, -1 error; never unwinds",
+    "owning task/fiber thread only (uses current active pool)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    int,
+    slime_task_wait_fd_closing,
+    (int fd, short events, uint64_t deadline_ns, short *out_revents, const void *closing),
+    "out_revents=borrowed_out (optional poll revents written on readiness); closing=borrowed_in (optional atomic flag checked under reactor lock against concurrent close)",
+    "returns 0 ready, -2 timed out/cancelled, -3 cancelled via slime_task_cancel_fd or closing!=0, -1 error, 1 caller not on a fiber",
+    "owning task/fiber thread only (checks *closing under reactor lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    int,
+    slime_task_wait_fds_closing,
+    (const int *fds, const short *events, short *out_revents, size_t count, uint64_t deadline_ns, const void *closing),
+    "fds=borrowed_in (caller-owned array of count descriptors); events=borrowed_in (caller-owned array of count event masks); out_revents=borrowed_out (caller-owned array of count revents); closing=borrowed_in (optional atomic flag checked under reactor lock against concurrent close)",
+    "returns 0 ready, -2 timed out/cancelled, -3 cancelled via slime_task_cancel_fd or closing!=0, -1 error, 1 caller not on a fiber",
+    "owning task/fiber thread only (checks *closing under reactor lock)"
+)
 
-/* ===== service: slime-rt-io (149 exported functions) ===== */
+
+/* ===== service: slime-rt-io (203 exported functions) ===== */
 SLIME_RT_CONTRACT(
     "slime-rt-io",
     uint64_t,
@@ -1456,6 +1575,15 @@ SLIME_RT_CONTRACT(
 SLIME_RT_CONTRACT(
     "slime-rt-io",
     uint32_t,
+    slime_cap_net_tcp_connect_host_phased,
+    (const uint8_t *host, uint64_t host_len, uint32_t port, uint64_t dns_dl, uint64_t conn_timeout_ns, uint64_t *out_h),
+    "host=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out_h=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
+    "returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
+    "any thread (capability provider uses pthread_once and internal locks; process startup state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
     slime_cap_net_tcp_listen,
     (uint32_t ip_be, uint32_t port, uint64_t *out_h),
     "out_h=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
@@ -1493,6 +1621,15 @@ SLIME_RT_CONTRACT(
     "slime-rt-io",
     uint32_t,
     slime_cap_net_tcplistener_local_addr,
+    (uint64_t h, uint32_t out_addr[2]),
+    "out_addr=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
+    "returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
+    "any thread (capability provider uses pthread_once and internal locks; process startup state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_net_tcpstream_peer_addr,
     (uint64_t h, uint32_t out_addr[2]),
     "out_addr=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
     "returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
@@ -2239,6 +2376,15 @@ SLIME_RT_CONTRACT(
 SLIME_RT_CONTRACT(
     "slime-rt-io",
     slime_io_err_t,
+    slime_net_v1_tcp_connect_host_phased,
+    (slime_net_v1_t *net, const char *host, size_t host_len, uint32_t port, uint64_t dns_deadline_ns, uint64_t connect_timeout_ns, uint64_t *out_stream),
+    "net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); host=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); out_stream=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)",
+    "returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
+    "any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    slime_io_err_t,
     slime_net_v1_tcp_connect_host_with_addrs,
     (slime_net_v1_t *net, const char *host, size_t host_len, uint32_t port, const struct sockaddr_storage *addrs, size_t addr_count, uint64_t deadline_ns, uint64_t *out_stream),
     "net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); host=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); addrs=borrowed_in (read-only pointer to sockaddr_storage; caller retains ownership for the call); out_stream=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)",
@@ -2268,6 +2414,15 @@ SLIME_RT_CONTRACT(
     slime_io_err_t,
     slime_net_v1_tcp_local_addr,
     (const slime_net_v1_t *net, uint64_t listener, slime_sockaddr_t *out_addr),
+    "net=borrowed_in (read-only pointer to slime_net_v1_t; caller retains ownership for the call); out_addr=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
+    "returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
+    "any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    slime_io_err_t,
+    slime_net_v1_tcp_peer_addr,
+    (const slime_net_v1_t *net, uint64_t stream, slime_sockaddr_t *out_addr),
     "net=borrowed_in (read-only pointer to slime_net_v1_t; caller retains ownership for the call); out_addr=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
     "returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
     "any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop"
@@ -2425,6 +2580,556 @@ SLIME_RT_CONTRACT(
     "returns SLIME_HTTP_V1_OK(0) or negative code (-1 INCOMPLETE,-2 MALFORMED,-3 HEADER_LIMIT,-4 BODY_LIMIT,-5 DEADLINE,-6 BUFFER_SMALL,-7 INVALID_ARG,-8 STALE_HANDLE,-9 PROTOCOL,-10 INVALID_UTF8,-11 LIMIT,-255 PANIC); never unwinds",
     "any thread unless sharing provider/context; see pointer ownership"
 )
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_child_kill,
+    (uint64_t scope_h, uint64_t child_h, uint64_t grace_ms),
+    "no pointer parameters or return; all values passed by value",
+    "returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_* (NOT_FOUND/INVALID/IO/TIMED_OUT); never unwinds",
+    "any thread (synchronized via scope table lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_child_scope_close,
+    (uint64_t scope_h, uint64_t grace_ms),
+    "no pointer parameters or return; all values passed by value",
+    "returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_NOT_FOUND(1); terminates all children before closing; never unwinds",
+    "any thread (synchronized via scope table lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_child_scope_open,
+    (uint64_t *out_h),
+    "out_h=borrowed_out (caller-owned generational scope handle output)",
+    "returns SLIME_CHILD_OK(0), SLIME_CHILD_ERR_INVALID(9) on NULL, or 14 (LimitExceeded); never unwinds",
+    "any thread (synchronized via scope table lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_child_spawn,
+    (uint64_t scope_h, const uint8_t *cmd, uint64_t cmd_len, const uint8_t *args_nul, uint64_t args_len, uint64_t *out_child_h),
+    "cmd=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); args_nul=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out_child_h=borrowed_out (caller-owned 1-based child ID output)",
+    "returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_INVALID(9)/IO(8)/NOT_FOUND(1)/CLOSED(15); rejects NUL in cmd; never unwinds",
+    "any thread (synchronized via scope table lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    int32_t,
+    slime_cap_process_child_pipe_exit_code,
+    (uint64_t h),
+    "no pointer parameters or return; all values passed by value",
+    "returns child exit code or -1 if pipe handle is invalid/freed; never unwinds",
+    "any thread (synchronized via pipe table lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_child_pipe_free,
+    (uint64_t h),
+    "no pointer parameters or return; all values passed by value",
+    "returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_NOT_FOUND(1); never unwinds",
+    "any thread (synchronized via pipe table lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_cap_process_child_pipe_stderr,
+    (uint64_t h, const uint8_t **out_ptr, uint64_t *out_len),
+    "out_ptr=owned_out_transfer (callee mallocs copy of stderr bytes or sets NULL; release with slime_cap_process_free_buf); out_len=borrowed_out (caller-owned byte count output)",
+    "no error return; NULL out_ptr/out_len no-op, invalid handle writes NULL/0; never unwinds",
+    "any thread (synchronized via pipe table lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_cap_process_child_pipe_stdout,
+    (uint64_t h, const uint8_t **out_ptr, uint64_t *out_len),
+    "out_ptr=owned_out_transfer (callee mallocs copy of stdout bytes or sets NULL; release with slime_cap_process_free_buf); out_len=borrowed_out (caller-owned byte count output)",
+    "no error return; NULL out_ptr/out_len no-op, invalid handle writes NULL/0; never unwinds",
+    "any thread (synchronized via pipe table lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_child_run_piped,
+    (uint64_t scope_h, const uint8_t *cmd, uint64_t cmd_len, const uint8_t *args_nul, uint64_t args_len, const uint8_t *stdin_ptr, uint64_t stdin_len, uint64_t timeout_ms, uint64_t max_bytes, uint64_t *out_pipe_h),
+    "cmd=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); args_nul=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); stdin_ptr=borrowed_bytes_in (optional read-only bytes valid for this call when stdin_len > 0); out_pipe_h=borrowed_out (caller-owned generational pipe handle output)",
+    "returns SLIME_CHILD_OK(0), 10 (NotSupported on Win32), 14 (LimitExceeded), or SLIME_CHILD_ERR_INVALID(9)/NOT_FOUND(1)/TIMED_OUT(11)/IO(8); never unwinds",
+    "any thread (synchronized via scope and pipe table locks)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_child_wait,
+    (uint64_t scope_h, uint64_t child_h, uint64_t timeout_ms, int32_t *out_code),
+    "out_code=borrowed_out (caller-owned exit code output)",
+    "returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_NOT_FOUND(1)/TIMED_OUT(11)/INVALID(9)/IO(8); never unwinds",
+    "any thread (synchronized via scope table lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_cap_process_install_signals,
+    (uint32_t opts),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; installs lifecycle handlers and optional net/record hooks; never unwinds",
+    "process startup/main thread recommended (delegates to slime_lifecycle_install)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_cap_process_mark_stopped,
+    (uint32_t reason, int32_t exit_code, uint8_t timed_out, uint64_t completed, uint64_t cancelled),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; records final shutdown state; never unwinds",
+    "any thread (delegates to slime_lifecycle_mark_stopped)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_poll_signal,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns typed slime_signal_kind_t or SLIME_SIG_NONE(0); no error path",
+    "any thread (lock-free/synchronized lifecycle queue)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_cap_process_set_shutdown_phase,
+    (uint32_t phase),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; updates phase atomic; never unwinds",
+    "any thread (atomic lifecycle phase)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_shutdown_count,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns count of shutdown signals observed; no error path",
+    "any thread (atomic lifecycle counter)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint8_t,
+    slime_cap_process_shutdown_escalated,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns 1 if shutdown escalated by repeated signal, 0 otherwise; no error path",
+    "any thread (atomic lifecycle state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_shutdown_phase,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns current slime_shutdown_phase_t; no error path",
+    "any thread (atomic lifecycle state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_shutdown_reason,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns current slime_exit_reason_t with timed_out=0; no error path",
+    "any thread (atomic lifecycle state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_signal_count,
+    (uint32_t sig),
+    "no pointer parameters or return; all values passed by value",
+    "returns count of observed signals matching sig (0 if unknown); no error path",
+    "any thread (atomic lifecycle counter)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    int32_t,
+    slime_cap_process_signal_wake_fd,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns non-blocking wake fd or -1 when unavailable; never unwinds",
+    "any thread (atomic wake fd read)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_cap_process_wait_signal,
+    (uint64_t timeout_ms),
+    "no pointer parameters or return; all values passed by value",
+    "returns typed slime_signal_kind_t or SLIME_SIG_NONE(0) on timeout; never unwinds",
+    "any thread (blocks on lifecycle wake pipe/event)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_child_scope_cancel_all,
+    (slime_child_scope_t *scope, uint64_t grace_ms),
+    "scope=borrowed_opaque (caller-owned slime_child_scope_t borrowed for this call; callee does not free)",
+    "no error return; NULL scope no-op; never unwinds",
+    "any thread (internally synchronized scope)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_child_scope_create,
+    (slime_child_scope_t **out_scope),
+    "out_scope=owned_out_transfer (callee writes newly allocated scope released via slime_child_scope_destroy)",
+    "returns SLIME_CHILD_OK(0), SLIME_CHILD_ERR_INVALID(9) on NULL, or SLIME_CHILD_ERR_IO(8); never unwinds",
+    "any thread (returns fresh isolated scope)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_child_scope_destroy,
+    (slime_child_scope_t *scope, uint64_t grace_ms),
+    "scope=owned_consumed (terminates live children and frees scope; NULL safe)",
+    "no error return; NULL safe; never unwinds",
+    "single thread after all other callers stop using scope"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_child_scope_kill,
+    (slime_child_scope_t *scope, uint64_t child_id, uint64_t grace_ms),
+    "scope=borrowed_opaque (caller-owned slime_child_scope_t borrowed for this call; callee does not free)",
+    "returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_INVALID(9)/NOT_FOUND(1)/IO(8)/TIMED_OUT(11); never unwinds",
+    "any thread (internally synchronized scope)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    int,
+    slime_child_scope_make_pipe,
+    (int fds[2], int nonblock),
+    "fds=borrowed_out (caller-owned two-element fd pair output; caller closes both descriptors on success)",
+    "returns 0 on success or -1 on OS pipe failure; never unwinds",
+    "any thread (process-global pipe creation)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint64_t,
+    slime_child_scope_now_ms,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns monotonic clock in milliseconds or 0 if unsupported; never unwinds",
+    "any thread"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint64_t,
+    slime_child_scope_pid,
+    (slime_child_scope_t *scope, uint64_t child_id),
+    "scope=borrowed_opaque (caller-owned slime_child_scope_t borrowed for this call; callee does not free)",
+    "returns OS PID or 0 if invalid/reaped; never unwinds",
+    "any thread (internally synchronized scope)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_child_scope_spawn,
+    (slime_child_scope_t *scope, char *const argv[], char *const envp[], int in_fd, int out_fd, int err_fd, uint64_t *out_child_id),
+    "scope=borrowed_opaque (caller-owned slime_child_scope_t borrowed for this call; callee does not free); argv=borrowed_in (NULL-terminated array of NUL-terminated UTF-8 strings); envp=borrowed_in (optional NULL-terminated environment array); out_child_id=borrowed_out (caller-owned 1-based child ID output)",
+    "returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_INVALID(9)/CLOSED(15)/IO(8); never unwinds",
+    "any thread (internally synchronized scope)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_child_scope_wait,
+    (slime_child_scope_t *scope, uint64_t child_id, uint64_t timeout_ms, int32_t *out_exit_code),
+    "scope=borrowed_opaque (caller-owned slime_child_scope_t borrowed for this call; callee does not free); out_exit_code=borrowed_out (caller-owned exit status or 128+sig output)",
+    "returns SLIME_CHILD_OK(0) or SLIME_CHILD_ERR_INVALID(9)/NOT_FOUND(1)/TIMED_OUT(11)/IO(8); never unwinds",
+    "any thread (internally synchronized scope)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_lifecycle_drain_wake,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; drains self-pipe/event; never unwinds",
+    "any thread"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    int32_t,
+    slime_lifecycle_exit_code,
+    (uint32_t reason, int graceful_zero),
+    "no pointer parameters or return; all values passed by value",
+    "returns process exit code (0/124/137/128+sig); no error path",
+    "any thread (pure mapping)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_lifecycle_exit_reason,
+    (uint8_t timed_out),
+    "no pointer parameters or return; all values passed by value",
+    "returns slime_exit_reason_t derived from observed signals and timed_out; no error path",
+    "any thread (atomic state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_lifecycle_first_shutdown_signal,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns first shutdown slime_signal_kind_t or SLIME_SIG_NONE(0); no error path",
+    "any thread (atomic state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint8_t,
+    slime_lifecycle_has_wake_signal,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns 1 if a wake signal is pending, 0 otherwise; no error path",
+    "any thread (atomic state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    int,
+    slime_lifecycle_install,
+    (uint32_t opts),
+    "no pointer parameters or return; all values passed by value",
+    "returns 0 on success or negative errno/status on self-pipe/handler failure; never unwinds",
+    "process startup/main thread only"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_lifecycle_mark_stopped,
+    (uint32_t reason, int32_t exit_code, uint8_t timed_out, uint64_t completed_tasks, uint64_t cancelled_tasks),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; records stop report and unblocks close waiters; never unwinds",
+    "any thread"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_lifecycle_notify,
+    (uint32_t sig),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; records signal and wakes self-pipe; never unwinds",
+    "any thread (async-signal-safe path)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint64_t,
+    slime_lifecycle_now_ns,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns monotonic timestamp in nanoseconds (0 on clock failure); never unwinds",
+    "any thread"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_lifecycle_phase,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns current slime_shutdown_phase_t; no error path",
+    "any thread (atomic state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_lifecycle_poll_signal,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns next queued slime_signal_kind_t or SLIME_SIG_NONE(0); no error path",
+    "any thread"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    const char *,
+    slime_lifecycle_reason_name,
+    (uint32_t reason),
+    "return=borrowed_static (canonical static C string name)",
+    "returns non-NULL static reason name; never unwinds",
+    "any thread (pure lookup)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_lifecycle_reset,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; restores handlers and clears state; never unwinds",
+    "test-only single thread"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    int,
+    slime_lifecycle_run_shutdown,
+    (uint64_t limit_ns, int graceful_zero, const slime_shutdown_hooks_t *hooks, slime_shutdown_report_t *out_report),
+    "hooks=borrowed_in (optional shutdown callback table; borrowed for duration of call); out_report=borrowed_out (optional report written on completion)",
+    "returns final process exit code (0/124/137/128+sig); never unwinds",
+    "main thread / shutdown coordinator only"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_lifecycle_set_console_close_budget_ms,
+    (uint32_t ms),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; stores Windows console close wait budget; never unwinds",
+    "process startup / any thread"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_lifecycle_set_phase,
+    (uint32_t phase),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; stores phase atomic; never unwinds",
+    "any thread"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_lifecycle_set_record_hook,
+    (slime_lifecycle_record_fn fn),
+    "fn=callback (optional process-global recorder hook stored atomically; NULL clears)",
+    "no error return; never unwinds",
+    "process startup / any thread (atomic store)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_lifecycle_shutdown_count,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns count of shutdown signals received; no error path",
+    "any thread (atomic state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint8_t,
+    slime_lifecycle_shutdown_escalated,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns 1 if escalated by repeated signal, 0 otherwise; no error path",
+    "any thread (atomic state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint8_t,
+    slime_lifecycle_shutdown_requested,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns 1 if shutdown requested, 0 otherwise; no error path",
+    "any thread (atomic state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_lifecycle_signal_count,
+    (uint32_t sig),
+    "no pointer parameters or return; all values passed by value",
+    "returns count of signals observed for sig (0 if unknown); no error path",
+    "any thread (atomic state)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    const char *,
+    slime_lifecycle_signal_name,
+    (uint32_t sig),
+    "return=borrowed_static (canonical static C string name)",
+    "returns non-NULL static signal name; never unwinds",
+    "any thread (pure lookup)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_lifecycle_snapshot,
+    (slime_shutdown_report_t *out_report, int graceful_zero),
+    "out_report=borrowed_out (caller-owned report struct populated from atomic state)",
+    "no error return; NULL out_report no-op; never unwinds",
+    "any thread"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    uint32_t,
+    slime_lifecycle_wait_signal,
+    (uint64_t timeout_ms),
+    "no pointer parameters or return; all values passed by value",
+    "returns typed slime_signal_kind_t or SLIME_SIG_NONE(0) on timeout; never unwinds",
+    "any thread"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    int,
+    slime_lifecycle_wake_fd,
+    (void),
+    "no pointer parameters or return; all values passed by value",
+    "returns non-blocking POSIX self-pipe read fd or -1 when unavailable; never unwinds",
+    "any thread"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_net_v1_set_blocking_hook,
+    (slime_net_blocking_fn hook),
+    "hook=callback (optional process-global blocking adapter hook; NULL clears)",
+    "no error return; never unwinds",
+    "process startup / any thread (atomic store)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_net_v1_set_cancel_fd_hook,
+    (slime_net_cancel_fd_fn hook),
+    "hook=callback (optional process-global fd-cancel hook; NULL clears)",
+    "no error return; never unwinds",
+    "process startup / any thread (atomic store)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_net_v1_set_dns_hook,
+    (slime_net_dns_fn hook),
+    "hook=callback (optional process-global async DNS hook; NULL clears)",
+    "no error return; never unwinds",
+    "process startup / any thread (atomic store)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_net_v1_set_signal_wake_fd,
+    (int fd),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; stores fd (-1 clears); never unwinds",
+    "process startup / any thread (atomic store)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_net_v1_set_wait_closing_hook,
+    (slime_net_wait_closing_fn hook),
+    "hook=callback (optional process-global close-safe wait hook; NULL clears)",
+    "no error return; never unwinds",
+    "process startup / any thread (atomic store)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
+    slime_net_v1_set_wait_many_closing_hook,
+    (slime_net_wait_many_closing_fn hook),
+    "hook=callback (optional process-global close-safe multi-fd wait hook; NULL clears)",
+    "no error return; never unwinds",
+    "process startup / any thread (atomic store)"
+)
+
 
 /* ===== service: slime-rt-store (101 exported functions) ===== */
 SLIME_RT_CONTRACT(
@@ -3337,7 +4042,7 @@ SLIME_RT_CONTRACT(
     "any thread; pure value/buffer function with caller-owned storage"
 )
 
-/* ===== service: slime-rt-record (28 exported functions) ===== */
+/* ===== service: slime-rt-record (29 exported functions) ===== */
 SLIME_RT_CONTRACT(
     "slime-rt-record",
     uint64_t,
@@ -3355,6 +4060,42 @@ SLIME_RT_CONTRACT(
     "out_generation=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_slot=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
     "returns 1 and writes generation/slot when valid, 0 for invalid handle; no error code",
     "any thread; writes only caller-owned out pointers"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-record",
+    void,
+    slime_mcr_destroy,
+    (slime_mcr_t *m),
+    "m=borrowed_struct_released (callee releases internal per-core buffers; caller owns struct storage; do not reuse without init)",
+    "no error return; NULL/invalid args no-op; never unwinds",
+    "single thread after pool workers stop"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-record",
+    int,
+    slime_mcr_encode_raw,
+    (const slime_mcr_t *m, uint8_t **out_buf, size_t *out_len),
+    "m=borrowed_in (read-only pointer to slime_mcr_t; caller retains ownership for the call); out_buf=owned_out_transfer (callee allocates/writes SLMMCRR1 buffer; caller owns and frees with free); out_len=borrowed_out (caller-owned byte count written for this call)",
+    "returns 1 on success, 0 on invalid args, overflow, or allocation failure; never unwinds",
+    "single thread after pool workers stop"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-record",
+    int,
+    slime_mcr_init,
+    (slime_mcr_t *m, uint32_t core_count, size_t cap_per_core),
+    "m=borrowed_opaque (caller-owned slime_mcr_t initialized for this call; callee does not free)",
+    "returns 1 on success, 0 on NULL, core_count==0 or >1024, overflow, or allocation failure; never unwinds",
+    "single thread before publishing to pool workers"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-record",
+    void,
+    slime_mcr_record,
+    (slime_mcr_t *m, uint32_t core_id, uint64_t resource_seq, uint32_t task_id, uint32_t resource_id, uint8_t kind, uint8_t outcome_tag, uint64_t outcome_data, uint64_t msg_id, uint64_t value, int has_dep, uint32_t dep_core, uint64_t dep_seq, uint32_t trusted_sym_id, uint64_t *out_core_seq),
+    "m=borrowed_opaque (caller-owned slime_mcr_t borrowed for this call; callee does not free); out_core_seq=borrowed_out (optional caller-owned sequence number written for this call; 0 if dropped)",
+    "no error return; out-of-range core_id increments dropped_overflow and full ring increments core dropped; never unwinds",
+    "single writer per core_id (external callers serialized by caller mutex)"
 )
 SLIME_RT_CONTRACT(
     "slime-rt-record",
@@ -3590,6 +4331,16 @@ SLIME_RT_CONTRACT(
     "returns 1 on success, 0 on invalid args/allocation failure/malformed input; never unwinds",
     "single thread per ring (caller initializes before publishing)"
 )
+SLIME_RT_CONTRACT(
+    "slime-rt-record",
+    void,
+    slime_runtime_record_note_lifecycle,
+    (const char *reason, const char *signal, int exit_code, uint32_t signal_count, uint32_t reload_count, int timed_out, uint64_t elapsed_ms, uint64_t limit_ms, uint64_t completed_tasks, uint64_t cancelled_tasks),
+    "reason=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); signal=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership)",
+    "no error return; NULL strings safely replaced/clamped; never unwinds",
+    "any thread (synchronized via internal shutdown mutex)"
+)
+
 
 /* ===== service: slime-rt-checkpoint (9 exported functions) ===== */
 SLIME_RT_CONTRACT(
@@ -4821,7 +5572,7 @@ SLIME_RT_CONTRACT(
     "main/UI thread only (SDL3 present)"
 )
 
-/* ===== service: slime-rt-tls (32 exported functions) ===== */
+/* ===== service: slime-rt-tls (33 exported functions) ===== */
 SLIME_RT_CONTRACT(
     "slime-rt-tls",
     int,
@@ -4920,6 +5671,15 @@ SLIME_RT_CONTRACT(
     "no pointer parameters or return; all values passed by value",
     "returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present",
     "any thread (handle table mutex; closes stream once)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tls",
+    int32_t,
+    slime_cap_tls_tlsstream_poll_ready,
+    (uint64_t h, uint32_t interest, uint64_t deadline_ns, uint32_t *out_events),
+    "out_events=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)",
+    "returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present",
+    "single thread per tls stream handle (caller serializes same stream)"
 )
 SLIME_RT_CONTRACT(
     "slime-rt-tls",
@@ -5023,6 +5783,15 @@ SLIME_RT_CONTRACT(
 SLIME_RT_CONTRACT(
     "slime-rt-tls",
     int,
+    slime_tls_conn_poll_ready,
+    (slime_tls_conn_t *conn, uint32_t interest, uint64_t deadline_ns, uint32_t *out_events),
+    "conn=borrowed_opaque (caller-owned slime_tls_conn_t borrowed for this call; callee does not free); out_events=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)",
+    "returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present",
+    "single thread per connection (no internal lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tls",
+    int,
     slime_tls_conn_read,
     (slime_tls_conn_t *conn, uint8_t *buf, size_t cap, size_t *out_read),
     "conn=borrowed_opaque (caller-owned slime_tls_conn_t borrowed for this call; callee does not free); buf=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_read=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)",
@@ -5110,6 +5879,16 @@ SLIME_RT_CONTRACT(
     "returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present",
     "any thread; rotate synchronized by server context rwlock"
 )
+SLIME_RT_CONTRACT(
+    "slime-rt-tls",
+    void,
+    slime_tls_set_wait_hook,
+    (slime_tls_wait_fn hook),
+    "hook=callback (optional process-global cooperative fd wait hook; NULL clears)",
+    "no error return; never unwinds",
+    "process startup / any thread (atomic store)"
+)
+
 
 /* ===== service: slime-rt-native (57 exported functions) ===== */
 SLIME_RT_CONTRACT(

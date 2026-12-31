@@ -2,6 +2,16 @@
 
 use slime_diagnostics::{Diagnostic, DiagnosticBag, Span};
 use slime_syntax::ast::{AttrArgOp, Attribute, ExprKind, Literal};
+use slime_syntax::token::IntBase;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttrSite {
+    Module,
+    Fn,
+    Param,
+    Test,
+    Other,
+}
 
 /// GPU execution stage specified by `@gpu(vertex|fragment|compute)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -75,6 +85,8 @@ pub struct ValidatedAttrs {
     pub is_uniform: bool,
     /// `@gpu(vertex | fragment | compute)` stage.
     pub gpu_stage: Option<GpuStage>,
+    /// `@within(ulps)` maximum allowed GPU floating-point ULP tolerance (`None` = exact 0 ULP).
+    pub within_ulps: Option<u32>,
     /// `@cpu_gpu` dual CPU + `@gpu(compute)` pure kernel marker.
     pub is_cpu_gpu: bool,
     /// `@interpolate(flat)` flat shader varying interpolation qualifier.
@@ -99,6 +111,8 @@ pub struct ValidatedAttrs {
     pub is_derive_fn: bool,
     /// `@when(<cond>)` typed target/capability/feature guard.
     pub when_cond: Option<slime_syntax::targets::TargetCond>,
+    /// Source span of the `@when` / `@!when` attribute that produced `when_cond`.
+    pub when_span: Option<Span>,
 }
 
 /// Validates a slice of AST attributes and extracts structured [`ValidatedAttrs`].
@@ -107,27 +121,36 @@ pub fn validate_attrs(
     is_module: bool,
     diagnostics: &mut DiagnosticBag,
 ) -> ValidatedAttrs {
-    validate_for_site(attrs, is_module, false, false, diagnostics)
+    let site = if is_module { AttrSite::Module } else { AttrSite::Other };
+    validate_for_site(attrs, site, diagnostics)
+}
+
+pub(crate) fn validate_fn_attrs(
+    attrs: &[Attribute],
+    diagnostics: &mut DiagnosticBag,
+) -> ValidatedAttrs {
+    validate_for_site(attrs, AttrSite::Fn, diagnostics)
 }
 
 pub(crate) fn validate_test_attrs(attrs: &[Attribute], diagnostics: &mut DiagnosticBag) -> ValidatedAttrs {
-    validate_for_site(attrs, false, false, true, diagnostics)
+    validate_for_site(attrs, AttrSite::Test, diagnostics)
 }
 
 pub(crate) fn validate_param_attrs(
     attrs: &[Attribute],
     diagnostics: &mut DiagnosticBag,
 ) -> ValidatedAttrs {
-    validate_for_site(attrs, false, true, false, diagnostics)
+    validate_for_site(attrs, AttrSite::Param, diagnostics)
 }
 
 fn validate_for_site(
     attrs: &[Attribute],
-    is_module: bool,
-    is_param: bool,
-    is_test: bool,
+    site: AttrSite,
     diagnostics: &mut DiagnosticBag,
 ) -> ValidatedAttrs {
+    let is_module = site == AttrSite::Module;
+    let is_param = site == AttrSite::Param;
+    let is_test = site == AttrSite::Test;
     let mut out = ValidatedAttrs::default();
 
     for attr in attrs {
@@ -274,6 +297,49 @@ fn validate_for_site(
                             .with_code("E0201")
                             .with_primary(attr.args[0].span, "expected `vertex`, `fragment`, or `compute`"),
                     ),
+                }
+            }
+            "within" => {
+                if site != AttrSite::Fn {
+                    diagnostics.push(
+                        Diagnostic::error("`@within` is only allowed on functions")
+                            .with_code("E0201")
+                            .with_primary(attr.span, "move `@within(ulps)` onto the function declaration"),
+                    );
+                    continue;
+                }
+                if out.within_ulps.is_some() {
+                    diagnostics.push(
+                        Diagnostic::error("duplicate `@within` attribute")
+                            .with_code("E0201")
+                            .with_primary(attr.span, "choose at most one `@within(ulps)` tolerance"),
+                    );
+                    continue;
+                }
+                let ulps = match attr.args.as_slice() {
+                    [arg] if arg.name.is_none() && arg.op.is_none() => match &arg.value.kind {
+                        ExprKind::Literal(Literal::Int {
+                            text,
+                            base: IntBase::Decimal,
+                            suffix,
+                        }) if (suffix.is_none() || matches!(suffix.as_deref(), Some("u32")))
+                            && !text.is_empty()
+                            && text.bytes().all(|b| b.is_ascii_digit()) =>
+                        {
+                            text.parse::<u32>().ok()
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(ulps) = ulps {
+                    out.within_ulps = Some(ulps);
+                } else {
+                    diagnostics.push(
+                        Diagnostic::error("`@within` expects one decimal non-negative `u32` literal")
+                            .with_code("E0201")
+                            .with_primary(attr.span, "expected `@within(ulps)` with digits only (optional `u32` suffix)"),
+                    );
                 }
             }
             "export" => {
@@ -439,7 +505,10 @@ fn validate_for_site(
                     continue;
                 }
                 match slime_syntax::targets::parse_when_attr(attr) {
-                    Ok(cond) => out.when_cond = Some(cond),
+                    Ok(cond) => {
+                        out.when_cond = Some(cond);
+                        out.when_span = Some(attr.span);
+                    }
                     Err(diag) => diagnostics.push(*diag),
                 }
             }

@@ -126,8 +126,9 @@ pub fn storage_bytes(module: &Module, ty: &Type) -> usize {
 
 /// Plans loop tape/checkpoint allocation respecting `budget`.
 ///
-/// Under [`MemoryBudget::Bytes`], guarantees `peak_bytes <= budget` whenever feasible,
-/// returning `E_AD_BUDGET_EXCEEDED` if even 1 checkpoint snapshot + 1 iteration frame cannot fit.
+/// Under [`MemoryBudget::Bytes`], guarantees `peak_bytes <= budget` whenever feasible
+/// (including the two scalar loop frame locals `iter_frame` and `exit_frame`),
+/// returning `E_AD_BUDGET_EXCEEDED` if even 1 checkpoint snapshot + 1-iter window + scalar frames cannot fit.
 pub fn plan_loop_budget(
     budget: MemoryBudget,
     frame_bytes: usize,
@@ -161,31 +162,40 @@ pub fn plan_loop_budget(
         MemoryBudget::Bytes(limit) => {
             let eff_frame = frame_bytes.max(4); // at least 4 bytes for iteration pred tag
             let eff_state = checkpoint_state_bytes.max(4);
-            let min_required = eff_state.saturating_add(eff_frame);
+            let min_err = |msg: String| AutodiffError::new("E_AD_BUDGET_EXCEEDED", msg, func_name, span);
+            let scalar_frame_bytes = eff_frame
+                .checked_mul(2) // scalar `iter_frame` + `exit_frame`
+                .ok_or_else(|| min_err(format!("scalar frame bytes overflow usize for frame={eff_frame} B")))?;
+            let min_required = eff_state
+                .checked_add(eff_frame)
+                .and_then(|v| v.checked_add(scalar_frame_bytes))
+                .ok_or_else(|| {
+                    min_err(format!(
+                        "minimum checkpoint + 1-iter window + scalar frames overflows usize (state={eff_state} B, frame={eff_frame} B)"
+                    ))
+                })?;
             if limit < min_required {
-                return Err(AutodiffError::new(
-                    "E_AD_BUDGET_EXCEEDED",
-                    format!(
-                        "memory budget {limit} B is smaller than minimum checkpoint + 1-iter window ({min_required} B: state={eff_state} B, frame={eff_frame} B)"
-                    ),
-                    func_name,
-                    span,
-                ));
+                return Err(min_err(format!(
+                    "memory budget {limit} B is smaller than minimum checkpoint + 1-iter window + scalar frames ({min_required} B: state={eff_state} B, frame={eff_frame} B, scalar_frames={scalar_frame_bytes} B)"
+                )));
             }
-            // Reserve at least 1 checkpoint slot and 1 window slot, then split remaining budget
-            // evenly between checkpoints (cut replay depth logarithmically) and window (cut replay count linearly).
-            let max_total_cps = ((limit - eff_frame) / eff_state).clamp(1, 64);
+            // Reserve scalar `iter_frame` + `exit_frame`, then split remaining bytes between
+            // checkpoints (cut replay depth logarithmically) and window (cut replay count linearly).
+            let loop_buf_limit = limit - scalar_frame_bytes;
+            let max_total_cps = ((loop_buf_limit - eff_frame) / eff_state).clamp(1, 64);
             let cp_slots = if max_total_cps == 1 {
                 1
             } else {
                 // Aim for ~40% checkpoints (capped at 16) and ~60% contiguous replay window.
-                let target_cp_bytes = limit * 2 / 5;
+                let target_cp_bytes = ((loop_buf_limit as u128) * 2 / 5) as usize;
                 (target_cp_bytes / eff_state).clamp(2, 16.min(max_total_cps))
             };
             let cp_bytes = cp_slots.saturating_mul(eff_state);
-            let rem_bytes = limit.saturating_sub(cp_bytes);
+            let rem_bytes = loop_buf_limit.saturating_sub(cp_bytes);
             let window_iters = (rem_bytes / eff_frame).clamp(1, 256);
-            let peak_bytes = cp_bytes.saturating_add(window_iters.saturating_mul(eff_frame));
+            let peak_bytes = cp_bytes
+                .saturating_add(window_iters.saturating_mul(eff_frame))
+                .saturating_add(scalar_frame_bytes);
             Ok(CheckpointPlan {
                 budget,
                 frame_bytes: eff_frame,

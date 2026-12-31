@@ -83,9 +83,20 @@ impl<'a> MirLowerCtx<'a> {
         let mut captured = dedup_outer_locals(bc, free_hls);
         let src_ty = bc.func.locals[storage.index()].ty.clone();
         let mut extra_caps = vec![EnvCap { hl: None, ty: src_ty, op: Operand::copy_local(storage) }];
-        if elem_ty == Type::Unit {
+        let writes = if elem_ty == Type::Unit {
+            let prev_extra = extra_caps.len();
             self.extract_disjoint_write_caps(bc, body, &mut captured, &mut extra_caps, span);
-        }
+            let write_fields: Vec<u32> = ((captured.len() + prev_extra)..(captured.len() + extra_caps.len()))
+                .map(|i| i as u32)
+                .collect();
+            (!write_fields.is_empty()).then_some(ParWriteSpec {
+                write_fields,
+                index_base: slime_mir::ParIndexBase::Zero,
+                binder_signed_i32: false,
+            })
+        } else {
+            None
+        };
         let Some(env) = self.pack_locals_env(bc, &captured, extra_caps, true, span) else {
             return Operand::Const(zero);
         };
@@ -101,6 +112,7 @@ impl<'a> MirLowerCtx<'a> {
                 is_float,
                 zero,
                 mode: ParLeafMode::Seq { idx_binder, item_binder },
+                writes,
             },
             span,
         )
@@ -157,6 +169,9 @@ impl<'a> MirLowerCtx<'a> {
         if elem_ty == Type::Unit {
             self.extract_disjoint_write_caps(bc, body, &mut captured, &mut write_caps, span);
         }
+        let write_fields: Vec<u32> = (captured.len()..(captured.len() + write_caps.len()))
+            .map(|i| i as u32)
+            .collect();
         let binder_ty = self
             .check
             .expr_types
@@ -165,29 +180,40 @@ impl<'a> MirLowerCtx<'a> {
             .map(|t| self.lower_checked_ty(&slime_check::ty::subst_ty(t, &self.type_args)))
             .unwrap_or(Type::U64);
 
-        let (single_u64, env, ctx_op, lo_source) = match (lo_const, captured.as_slice(), write_caps.is_empty()) {
-            (Some(lo), [], true) => (None, None, Operand::Const(ConstValue::U64(0)), LoSource::Const(lo)),
+        let (single_u64, env, ctx_op, lo_source, writes) = match (lo_const, captured.as_slice(), write_caps.is_empty()) {
+            (Some(lo), [], true) => (None, None, Operand::Const(ConstValue::U64(0)), LoSource::Const(lo), None),
             (Some(lo), [only], true) if bc.func.locals[bc.locals[only].index()].ty == Type::U64 => {
-                (Some(*only), None, Operand::copy_local(bc.locals[only]), LoSource::Const(lo))
+                (Some(*only), None, Operand::copy_local(bc.locals[only]), LoSource::Const(lo), None)
             }
             (None, [], true) => {
                 let lo_ml = bc.value_local(lo_u64, Type::U64, span);
-                (None, None, Operand::copy_local(lo_ml), LoSource::Ctx)
+                (None, None, Operand::copy_local(lo_ml), LoSource::Ctx, None)
             }
             (Some(lo), _, _) => {
+                let writes = (!write_fields.is_empty()).then_some(ParWriteSpec {
+                    write_fields,
+                    index_base: slime_mir::ParIndexBase::Const(lo),
+                    binder_signed_i32: matches!(binder_ty, Type::I32),
+                });
                 let Some(env) = self.pack_locals_env(bc, &captured, write_caps, true, span) else {
                     return Operand::Const(zero);
                 };
                 let op = env.ctx_u64.clone();
-                (None, Some(env), op, LoSource::Const(lo))
+                (None, Some(env), op, LoSource::Const(lo), writes)
             }
             (None, _, _) => {
+                let lo_field = (captured.len() + write_caps.len()) as u32;
+                let writes = (!write_fields.is_empty()).then_some(ParWriteSpec {
+                    write_fields,
+                    index_base: slime_mir::ParIndexBase::EnvField(lo_field),
+                    binder_signed_i32: matches!(binder_ty, Type::I32),
+                });
                 write_caps.push(EnvCap { hl: None, ty: Type::U64, op: lo_u64 });
                 let Some(env) = self.pack_locals_env(bc, &captured, write_caps, true, span) else {
                     return Operand::Const(zero);
                 };
                 let op = env.ctx_u64.clone();
-                (None, Some(env), op, LoSource::EnvSlot)
+                (None, Some(env), op, LoSource::EnvSlot, writes)
             }
         };
         self.emit_par_for_reduce(
@@ -202,6 +228,7 @@ impl<'a> MirLowerCtx<'a> {
                 is_float,
                 zero,
                 mode: ParLeafMode::Range { idx_binder, item_binder, binder_ty, lo_source },
+                writes,
             },
             span,
         )
@@ -277,7 +304,16 @@ impl<'a> MirLowerCtx<'a> {
         &mut self, bc: &mut BodyCtx, source: LocalId, index: LocalId, span: MirSpan,
     ) -> LocalId {
         let Type::ColumnsView { fields, elem_type, .. } = bc.func.locals[source.index()].ty.clone() else {
-            let item = self.read_place_op(&bc.func, Place::local(source).index(index));
+            let elem_place = Place::local(source).index(index);
+            let elem_ty = self.place_ty(&bc.func, &elem_place);
+            if !self.module.is_type_copy(&elem_ty) {
+                let ref_ty = Type::Ref { mutable: false, inner: Box::new(elem_ty) };
+                let op = bc.value(ref_ty.clone(), Rvalue::Borrow { mutable: false, place: elem_place }, span);
+                let ref_ml = bc.value_local(op, ref_ty, span);
+                bc.is_ref_param.insert(ref_ml, true);
+                return ref_ml;
+            }
+            let item = self.read_place_op(&bc.func, elem_place);
             let ty = self.operand_ty(&bc.func, &item);
             return bc.value_local(item, ty, span);
         };
@@ -335,7 +371,7 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     pub(crate) fn emit_par_for_reduce(&mut self, bc: &mut BodyCtx, spec: ParReduceSpec<'_>, span: MirSpan) -> Operand {
-        let ParReduceSpec { len_u64, ctx_op, single_u64, env, body, elem_ty, is_float, zero, mode } = spec;
+        let ParReduceSpec { len_u64, ctx_op, single_u64, env, body, elem_ty, is_float, zero, mode, writes } = spec;
         // The parallel runtime requires an addressable output even when
         // the body has only effects. Pass a private identity through the
         // tree and expose unit to the caller.
@@ -353,6 +389,12 @@ impl<'a> MirLowerCtx<'a> {
         let l_end = lf.add_param("end", Type::U64, false, span);
         let l_out = lf.add_param("out", ref_mut_ty.clone(), true, span);
         let l_ctx = lf.add_param("ctx", Type::U64, false, span);
+        lf.locals[l_start.index()].is_temporary = true;
+        lf.locals[l_end.index()].is_temporary = true;
+        lf.locals[l_out.index()].is_temporary = true;
+        if single_u64.is_none() {
+            lf.locals[l_ctx.index()].is_temporary = true;
+        }
         let l_entry = lf.add_block();
         lf.entry_block = l_entry;
         let mut lbc = BodyCtx::empty(lf, l_entry);
@@ -479,7 +521,11 @@ impl<'a> MirLowerCtx<'a> {
         let m_l = mf.add_param("left", ref_ty.clone(), true, span);
         let m_r = mf.add_param("right", ref_ty, true, span);
         let m_out = mf.add_param("out", ref_mut_ty, true, span);
-        let _m_ctx = mf.add_param("ctx", Type::U64, false, span);
+        let m_ctx = mf.add_param("ctx", Type::U64, false, span);
+        mf.locals[m_l.index()].is_temporary = true;
+        mf.locals[m_r.index()].is_temporary = true;
+        mf.locals[m_out.index()].is_temporary = true;
+        mf.locals[m_ctx.index()].is_temporary = true;
         let m_entry = mf.add_block();
         mf.entry_block = m_entry;
         let mut mbc = BodyCtx::empty(mf, m_entry);
@@ -497,15 +543,28 @@ impl<'a> MirLowerCtx<'a> {
         let par_stub = {
             let mut pf = Function::new(format!("__par_reduce_{}", self.synth_counter), elem_ty.clone(), span);
             self.synth_counter += 1;
-            pf.add_param("threads", Type::U64, false, span);
-            pf.add_param("len", Type::U64, false, span);
-            pf.add_param("leaf", Type::U64, false, span);
+            let threads = pf.add_param("threads", Type::U64, false, span);
+            let len = pf.add_param("len", Type::U64, false, span);
+            let leaf = pf.add_param("leaf", Type::U64, false, span);
             pf.add_param("identity", elem_ty.clone(), false, span);
-            pf.add_param("ctx", Type::U64, false, span);
+            let ctx = pf.add_param("ctx", Type::U64, false, span);
+            pf.locals[threads.index()].is_temporary = true;
+            pf.locals[len.index()].is_temporary = true;
+            pf.locals[leaf.index()].is_temporary = true;
+            pf.locals[ctx.index()].is_temporary = true;
+            let disjoint_writes = env.as_ref().zip(writes).map(|(e, w)| {
+                Box::new(slime_mir::ParWriteMeta {
+                    env_struct: e.env_sid,
+                    write_fields: w.write_fields,
+                    index_base: w.index_base,
+                    binder_signed_i32: w.binder_signed_i32,
+                })
+            });
             pf.intrinsic = Some(MirIntrinsic::ParForReduce {
                 elem_ty: elem_ty.clone(),
                 map_leaf: leaf_fid,
                 merge: merge_fid,
+                disjoint_writes,
             });
             self.module.add_function(pf)
         };

@@ -203,9 +203,6 @@ impl FnFacts {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ModuleFacts {
     pub(crate) fns: HashMap<FuncId, FnFacts>,
-    /// Intersection of `FnFacts::attr_tokens()` across every emitted function,
-    /// factored into `attributes #0`.
-    pub(crate) common_attrs: Vec<&'static str>,
 }
 
 impl ModuleFacts {
@@ -213,8 +210,9 @@ impl ModuleFacts {
         self.fns.get(&id)
     }
 
-    /// Formats attribute group `#0` and extra attribute groups `#1..#K` for
-    /// all functions in the module, returning `(fn_id -> group_id, attr_lines)`.
+    /// Formats attribute group `#0` (base target attributes only, shared by
+    /// runtime/SIMD/trap helpers) and extra groups `#1..#K` for user functions,
+    /// returning `(fn_id -> group_id, attr_lines)`.
     pub(crate) fn assign_attr_groups(
         &self,
         m: &Module,
@@ -233,8 +231,10 @@ impl ModuleFacts {
             buf.push_str(&format!("attributes #{id} = {{ {parts} }}\n"));
         };
 
-        push_group(0, &self.common_attrs, &mut out);
-        group_map.insert(self.common_attrs.clone(), 0);
+        // Keep `#0` free of proved effect attributes because runtime, trap,
+        // allocator, and SIMD adapter functions reference `#0` directly.
+        push_group(0, &[], &mut out);
+        group_map.insert(Vec::new(), 0);
         let mut next_id = 1usize;
 
         for f in &m.functions {
@@ -523,7 +523,18 @@ fn scan_direct(f: &Function, callees_out: &mut Vec<FuncId>) -> DirectSummary {
             }
         }
         match &bb.terminator {
-            Terminator::Call { callee, args, .. } => {
+            Terminator::Call { callee, args, dst, .. } => {
+                if let Some(d) = dst {
+                    if d.projections
+                        .iter()
+                        .any(|pr| matches!(pr, Projection::Index(_) | Projection::Downcast(_)))
+                    {
+                        s.has_trap = true;
+                    }
+                    if place_touches_indirection(f, d) {
+                        s.has_arg_write = true;
+                    }
+                }
                 match callee {
                     Operand::FuncRef(cid) => callees_out.push(*cid),
                     _ => {
@@ -709,6 +720,13 @@ fn param_is_written(f: &Function, lid: LocalId) -> bool {
                 _ => {}
             }
         }
+        if let Terminator::Call { dst: Some(d), .. } = &bb.terminator {
+            if d.local == lid
+                && d.projections.iter().any(|pr| matches!(pr, Projection::Deref))
+            {
+                return true;
+            }
+        }
     }
     false
 }
@@ -776,7 +794,10 @@ fn compute_defer_canon_nan(m: &Module, f: &Function) -> bool {
     }
     let has_float = |ty: &Type| type_contains_float(m, ty, &mut HashSet::new());
     if has_float(&f.ret_ty) {
-        return false;
+        let scalar_float_ret = matches!(f.ret_ty, Type::F32 | Type::F64);
+        if !scalar_float_ret || !all_returns_are_arith_canonical(f) {
+            return false;
+        }
     }
     let escapes_mem = |p: &Place| {
         p.projections
@@ -853,6 +874,81 @@ fn compute_defer_canon_nan(m: &Module, f: &Function) -> bool {
     true
 }
 
+/// True when every `Terminator::Return` produces a value flowing exclusively from
+/// canonicalizing scalar float arithmetic ops (never returning a raw parameter or
+/// float constant untouched, which would alter signaling-NaN bit preservation).
+fn all_returns_are_arith_canonical(f: &Function) -> bool {
+    let mut defs: HashMap<LocalId, Vec<&Rvalue>> = HashMap::new();
+    let mut non_arith_defs: HashSet<LocalId> = HashSet::new();
+    for bb in &f.blocks {
+        for stmt in &bb.stmts {
+            if let Statement::Assign { place, rvalue, .. } = stmt {
+                if place.projections.is_empty() {
+                    defs.entry(place.local).or_default().push(rvalue);
+                } else {
+                    non_arith_defs.insert(place.local);
+                }
+            }
+        }
+        if let Terminator::Call { dst: Some(place), .. } = &bb.terminator {
+            non_arith_defs.insert(place.local);
+        }
+    }
+    fn local_from_arith(
+        lid: LocalId,
+        param_count: usize,
+        defs: &HashMap<LocalId, Vec<&Rvalue>>,
+        non_arith_defs: &HashSet<LocalId>,
+        visiting: &mut HashSet<LocalId>,
+    ) -> bool {
+        if lid.index() < param_count || non_arith_defs.contains(&lid) {
+            return false;
+        }
+        if !visiting.insert(lid) {
+            return false;
+        }
+        let Some(rvals) = defs.get(&lid) else {
+            visiting.remove(&lid);
+            return false;
+        };
+        let ok = !rvals.is_empty()
+            && rvals.iter().all(|rv| match rv {
+                Rvalue::BinaryOp { op, .. } => matches!(
+                    op,
+                    BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FRem
+                ),
+                Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) if p.projections.is_empty() => {
+                    local_from_arith(p.local, param_count, defs, non_arith_defs, visiting)
+                }
+                _ => false,
+            });
+        visiting.remove(&lid);
+        ok
+    }
+    let mut saw_return = false;
+    for bb in &f.blocks {
+        if let Terminator::Return { value, .. } = &bb.terminator {
+            saw_return = true;
+            let ok = match value {
+                Operand::Copy(p) | Operand::Move(p) if p.projections.is_empty() => {
+                    local_from_arith(
+                        p.local,
+                        f.param_count,
+                        &defs,
+                        &non_arith_defs,
+                        &mut HashSet::new(),
+                    )
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    saw_return
+}
+
 fn const_int_bits(c: &ConstValue) -> Option<(i128, u32)> {
     match *c {
         ConstValue::I32(v) => Some((i128::from(v), 32)),
@@ -861,6 +957,134 @@ fn const_int_bits(c: &ConstValue) -> Option<(i128, u32)> {
         ConstValue::U64(v) => Some((i128::from(v), 64)),
         _ => None,
     }
+}
+
+fn merge_summary(dst: &mut DirectSummary, src: &DirectSummary) {
+    dst.acyclic &= src.acyclic;
+    dst.has_trap |= src.has_trap;
+    dst.has_global_read |= src.has_global_read;
+    dst.has_global_write |= src.has_global_write;
+    dst.has_arg_read |= src.has_arg_read;
+    dst.has_arg_write |= src.has_arg_write;
+    dst.has_opaque_effect |= src.has_opaque_effect;
+    dst.has_sync |= src.has_sync;
+    dst.has_extern_or_indirect |= src.has_extern_or_indirect;
+}
+
+/// Computes recursion flags (true for cycles and any caller reaching a cycle)
+/// and transitive effect/trap summaries in O(V + E) via iterative Tarjan SCC
+/// and reverse-topological DP.
+fn compute_call_closure(
+    direct: &[DirectSummary],
+    callee_lists: &[Vec<FuncId>],
+) -> (Vec<bool>, Vec<DirectSummary>) {
+    let n = direct.len();
+    debug_assert_eq!(n, callee_lists.len());
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut index_of = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut scc_of = vec![usize::MAX; n];
+    let mut tarjan_stack = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut next_index = 0usize;
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+
+    for start in 0..n {
+        if index_of[start] != usize::MAX {
+            continue;
+        }
+        index_of[start] = next_index;
+        low[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((u, ei)) = call_stack.last_mut() {
+            let u = *u;
+            if *ei < callee_lists[u].len() {
+                let v = callee_lists[u][*ei].index();
+                *ei += 1;
+                if v >= n {
+                    continue;
+                }
+                if index_of[v] == usize::MAX {
+                    index_of[v] = next_index;
+                    low[v] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(v);
+                    on_stack[v] = true;
+                    call_stack.push((v, 0));
+                } else if on_stack[v] {
+                    low[u] = low[u].min(index_of[v]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    low[parent] = low[parent].min(low[u]);
+                }
+                if low[u] == index_of[u] {
+                    let sid = sccs.len();
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc_of[w] = sid;
+                        comp.push(w);
+                        if w == u {
+                            break;
+                        }
+                    }
+                    sccs.push(comp);
+                }
+            }
+        }
+    }
+
+    // Tarjan emits sink SCCs first, so cross-SCC callees are already finalized.
+    let mut recursive = vec![false; n];
+    let mut scc_recursive = vec![false; sccs.len()];
+    let mut closure = direct.to_vec();
+
+    for (sid, comp) in sccs.iter().enumerate() {
+        let mut is_rec = comp.len() > 1;
+        let mut agg = direct[comp[0]];
+        for &u in &comp[1..] {
+            merge_summary(&mut agg, &direct[u]);
+        }
+        for &u in comp {
+            for &cid in &callee_lists[u] {
+                let v = cid.index();
+                if v >= n {
+                    agg.has_extern_or_indirect = true;
+                    agg.has_opaque_effect = true;
+                    agg.has_trap = true;
+                    continue;
+                }
+                if v == u {
+                    is_rec = true;
+                }
+                let vsid = scc_of[v];
+                if vsid != sid {
+                    is_rec |= scc_recursive[vsid];
+                    merge_summary(&mut agg, &closure[v]);
+                }
+            }
+        }
+        scc_recursive[sid] = is_rec;
+        for &u in comp {
+            recursive[u] = is_rec;
+            closure[u] = DirectSummary {
+                direct_callees: direct[u].direct_callees,
+                ..agg
+            };
+        }
+    }
+
+    (recursive, closure)
 }
 
 /// Computes proved facts for every function in `module`.
@@ -872,109 +1096,31 @@ pub(crate) fn analyze_module(
     m: &Module,
     target: Target,
     extra_exports: &[FuncId],
+    trap_mode: crate::emit::TrapMode,
+    depth_plan: &slime_mir::CallDepthPlan,
+    func_track_stack: &[bool],
 ) -> ModuleFacts {
     let contracts = infer_mir_contracts(m);
     let n = m.functions.len();
     let mut direct = Vec::with_capacity(n);
     let mut callee_lists: Vec<Vec<FuncId>> = Vec::with_capacity(n);
-    for f in &m.functions {
+    for (fi, f) in m.functions.iter().enumerate() {
         let mut cs = Vec::new();
-        direct.push(scan_direct(f, &mut cs));
+        let mut sum = scan_direct(f, &mut cs);
+        // Prologue call-depth and stack-byte guards read/write thread-local/global
+        // counters and may call `__slime_trap(OutOfMemory)`.
+        let tracks_depth = trap_mode == crate::emit::TrapMode::TrapSite || depth_plan.needs_check(f.id);
+        let tracks_stack = func_track_stack.get(fi).copied().unwrap_or(false);
+        if tracks_depth || tracks_stack {
+            sum.has_global_read = true;
+            sum.has_global_write = true;
+            sum.has_trap = true;
+        }
+        direct.push(sum);
         callee_lists.push(cs);
     }
 
-    // Detect all direct recursion, mutual recursion, and callers of any recursive SCC.
-    let mut reaches: Vec<HashSet<usize>> = (0..n)
-        .map(|i| {
-            callee_lists[i]
-                .iter()
-                .map(|c| c.index())
-                .filter(|&ci| ci < n)
-                .collect()
-        })
-        .collect();
-    let mut r_changed = true;
-    while r_changed {
-        r_changed = false;
-        let snap = reaches.clone();
-        for i in 0..n {
-            for &j in &snap[i] {
-                for &k in &snap[j] {
-                    if reaches[i].insert(k) {
-                        r_changed = true;
-                    }
-                }
-            }
-        }
-    }
-    let mut recursive = vec![false; n];
-    for i in 0..n {
-        if reaches[i].contains(&i) || reaches[i].iter().any(|&j| reaches[j].contains(&j)) {
-            recursive[i] = true;
-        }
-    }
-
-    // Transitive closure over direct calls for effect/trap summaries.
-    let mut closure = direct.clone();
-    let mut changed = true;
-    let mut iters = 0usize;
-    while changed && iters <= n + 1 {
-        changed = false;
-        iters += 1;
-        let snap = closure.clone();
-        for i in 0..n {
-            for &cid in &callee_lists[i] {
-                let ci = cid.index();
-                if ci == i {
-                    continue;
-                }
-                let Some(cs) = snap.get(ci) else {
-                    if !closure[i].has_extern_or_indirect {
-                        closure[i].has_extern_or_indirect = true;
-                        closure[i].has_opaque_effect = true;
-                        closure[i].has_trap = true;
-                        changed = true;
-                    }
-                    continue;
-                };
-                let cur = &mut closure[i];
-                let before = (
-                    cur.acyclic,
-                    cur.has_trap,
-                    cur.has_global_read,
-                    cur.has_global_write,
-                    cur.has_arg_read,
-                    cur.has_arg_write,
-                    cur.has_opaque_effect,
-                    cur.has_sync,
-                    cur.has_extern_or_indirect,
-                );
-                cur.acyclic &= cs.acyclic;
-                cur.has_trap |= cs.has_trap;
-                cur.has_global_read |= cs.has_global_read;
-                cur.has_global_write |= cs.has_global_write;
-                cur.has_arg_read |= cs.has_arg_read;
-                cur.has_arg_write |= cs.has_arg_write;
-                cur.has_opaque_effect |= cs.has_opaque_effect;
-                cur.has_sync |= cs.has_sync;
-                cur.has_extern_or_indirect |= cs.has_extern_or_indirect;
-                let after = (
-                    cur.acyclic,
-                    cur.has_trap,
-                    cur.has_global_read,
-                    cur.has_global_write,
-                    cur.has_arg_read,
-                    cur.has_arg_write,
-                    cur.has_opaque_effect,
-                    cur.has_sync,
-                    cur.has_extern_or_indirect,
-                );
-                if before != after {
-                    changed = true;
-                }
-            }
-        }
-    }
+    let (recursive, closure) = compute_call_closure(&direct, &callee_lists);
 
     // Collect constant argument ranges for strictly internal non-address-taken functions.
     type CallArgRanges = Vec<Option<(i128, i128, u32)>>;
@@ -1061,7 +1207,6 @@ pub(crate) fn analyze_module(
     addr_taken.extend(m.user_drops.struct_drops.values().copied());
     addr_taken.extend(m.user_drops.enum_drops.values().copied());
     let mut fns = HashMap::with_capacity(n);
-    let mut common_attrs: Option<Vec<&'static str>> = None;
 
     for (fi, f) in m.functions.iter().enumerate() {
         let sum = closure[fi];
@@ -1165,16 +1310,11 @@ pub(crate) fn analyze_module(
             alias_params,
             defer_canon_nan: compute_defer_canon_nan(m, f),
         };
-        let toks = ff.attr_tokens();
-        common_attrs = Some(match common_attrs {
-            None => toks,
-            Some(prev) => prev.into_iter().filter(|t| toks.contains(t)).collect(),
-        });
         fns.insert(f.id, ff);
     }
 
-    ModuleFacts {
-        fns,
-        common_attrs: common_attrs.unwrap_or_default(),
-    }
+    ModuleFacts { fns }
 }
+
+#[cfg(test)]
+mod tests;

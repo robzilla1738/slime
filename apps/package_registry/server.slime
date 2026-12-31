@@ -315,14 +315,28 @@ fn import_registry(conn: DbConn, registry_dir: str, dl: u64) -> bool uses { Db, 
         Err(_) => { return false },
         Ok(true) => {}
     }
+    let tx = match conn.begin_tx(dl) {
+        Ok(t) => t,
+        Err(_) => { return false },
+    }
     let cleared = exec_sql(conn, "DELETE FROM registry_files", dl)
         && exec_sql(conn, "DELETE FROM log_entries", dl)
         && exec_sql(conn, "DELETE FROM content_blobs", dl)
-    if !cleared {
-        return false
+    let ok = if cleared {
+        let empty = String.new()
+        import_dir(conn, registry_dir, empty, dl)
+    } else {
+        false
     }
-    let empty = String.new()
-    import_dir(conn, registry_dir, empty, dl)
+    if ok {
+        match tx.commit() {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    } else {
+        let _ = tx.rollback()
+        false
+    }
 }
 
 fn query_file(conn: DbConn, table: str, path: str, dl: u64) -> Option<Vec<u8>> uses { Db } {

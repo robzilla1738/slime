@@ -5,8 +5,10 @@ use std::collections::BTreeSet;
 use slime_diagnostics::FileId;
 use slime_syntax::ast::{ExprKind, ItemKind};
 use slime_syntax::targets::{
-    covers_all, disjoint, first_counterexample, first_overlap, implies, lookup_target_profile,
-    parse_cond_expr, parse_when_attr, TargetCap, TargetCond, TargetContext, ALL_TARGETS,
+    covers_all, disjoint, disjoint_with_enables, first_counterexample,
+    first_counterexample_with_enables, first_overlap, implies, is_satisfiable_with_enables,
+    is_semantically_monotone_with_enables, lookup_target_profile, parse_cond_expr, parse_when_attr,
+    TargetCap, TargetCond, TargetContext, ALL_TARGETS,
 };
 use slime_syntax::{format_source, parse};
 
@@ -155,4 +157,46 @@ fn finite_solver_proves_disjointness_implication_coverage_and_conflicts() {
     assert!(browser.eval(&TargetContext::from_profile(wasm, BTreeSet::new())));
     assert!(bare.eval(&TargetContext::from_profile(riscv, BTreeSet::new())));
     assert!(!fs_cap.eval(&TargetContext::from_profile(riscv, BTreeSet::new())));
+}
+
+#[test]
+fn solver_respects_transitive_enables_and_per_profile_folding() {
+    let a = TargetCond::Feature("a".to_owned());
+    let c = TargetCond::Feature("c".to_owned());
+    let enables = vec![
+        ("a".to_owned(), "b".to_owned()),
+        ("b".to_owned(), "c".to_owned()),
+        ("a".to_owned(), "c".to_owned()),
+    ];
+    // Without enables, `a` does not imply `c` and `a && !c` is satisfiable.
+    assert!(first_counterexample(&a, &c, &[]).is_some());
+    assert!(!disjoint(&a, &c.clone().negate(), &[]));
+    // With transitively closed enables, `a` implies `c`, `a && !c` is unsat/disjoint.
+    assert_eq!(first_counterexample_with_enables(&a, &c, &[], &enables), None);
+    assert!(disjoint_with_enables(&a, &c.clone().negate(), &[], &enables));
+    assert!(!is_satisfiable_with_enables(
+        &TargetCond::conjoin(a.clone(), c.clone().negate()),
+        &[],
+        &enables,
+    ));
+    // `a || (!a && b && c)`? Better: `(!a && !b && !c)` isn't monotone, while `(c || !a)` IS
+    // monotone under `a -> c` (`!a` can only flip true->false by enabling `a`, which forces `c`!).
+    let c_or_not_a = TargetCond::disjoin(c, a.negate());
+    assert!(is_semantically_monotone_with_enables(&c_or_not_a, &[], &enables));
+    assert!(!is_semantically_monotone_with_enables(&c_or_not_a, &[], &[]));
+
+    // 14 features partitioned cleanly across Linux (7) and macOS (7) fold to <= 12 per profile!
+    let linux = parse_attr_cond("@when(target.os == \"linux\") fn f() {}").expect("linux");
+    let macos = parse_attr_cond("@when(target.os == \"macos\") fn f() {}").expect("macos");
+    let mut lf = TargetCond::Bool(true);
+    let mut mf = TargetCond::Bool(true);
+    for i in 0..7 {
+        lf = TargetCond::conjoin(lf, TargetCond::Feature(format!("lx_{i}")));
+        mf = TargetCond::conjoin(mf, TargetCond::Feature(format!("mc_{i}")));
+    }
+    let partitioned = TargetCond::disjoin(
+        TargetCond::conjoin(linux, lf),
+        TargetCond::conjoin(macos, mf),
+    );
+    assert!(disjoint_with_enables(&partitioned, &partitioned.clone().negate(), &[], &[]));
 }

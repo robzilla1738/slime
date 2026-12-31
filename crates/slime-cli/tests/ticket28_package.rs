@@ -249,7 +249,8 @@ fn builds_windows_nsis_installer_when_makensis_present_and_rejects_bad_inputs() 
         let exe = work.join("notes.exe");
         fs::copy(work.join("p.exe"), &exe)?;
         let dll = work.join("SDL3.dll");
-        fs::write(&dll, b"MZfake-sdl3-dll")?;
+        // Use the valid PE emitted by makensis above so PE dependency inspection succeeds.
+        fs::copy(work.join("p.exe"), &dll)?;
         fs::write(work.join("SDL3.dll.LICENSE"), "Test SDL notice")?;
         let run = Command::new(slime_bin())
             .args([

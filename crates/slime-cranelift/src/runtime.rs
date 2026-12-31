@@ -3,7 +3,9 @@
 //! Zero `unsafe` code lives in this module; all raw pointer access is delegated
 //! to the audited scoped helpers in [`crate::trampoline`].
 
-use crate::iter::buffer::{fetch_table_with_cols, insert_buffer_tree, is_buffer, rt_buffer_view};
+use crate::iter::buffer::{
+    fetch_table_with_cols, insert_buffer_tree, is_buffer, rt_buffer_view, rt_secret_mark_buf,
+};
 #[path = "collection_trace.rs"]
 pub(crate) mod collection_trace;
 pub(crate) use collection_trace::{CollectionTrace, ReleaseLog};
@@ -733,6 +735,7 @@ impl JitHostState {
             ("slime_rt_f64_atan2", crate::numeric::rt::rt_f64_atan2 as *const u8),
             ("slime_rt_alloc", crate::patterns::rt::rt_alloc as *const u8),
             ("slime_rt_drop_table", crate::patterns::rt::rt_drop_table as *const u8),
+            ("slime_rt_secret_mark_buf", rt_secret_mark_buf as *const u8),
             ("slime_rt_drop_heap_ptr", crate::patterns::rt::rt_drop_heap_ptr as *const u8),
             ("slime_rt_table_new", crate::iter::table::rt_table_new as *const u8),
             ("slime_rt_buffer_view", rt_buffer_view as *const u8),
@@ -821,8 +824,10 @@ impl JitHostState {
             ("slime_rt_chan_recv_state", crate::conc::rt_chan_recv_state as *const u8),
             ("slime_rt_net_wait", crate::conc::rt_net_wait as *const u8),
             ("slime_rt_chan_recv_wait", crate::conc::rt_chan_recv_wait as *const u8),
+            ("slime_rt_chan_select_wait", crate::conc::rt_chan_select_wait as *const u8),
             ("slime_rt_chan_send_wait", crate::conc::rt_chan_send_wait as *const u8),
             ("slime_rt_chan_close", crate::conc::rt_chan_close as *const u8),
+            ("slime_rt_chan_stat", crate::conc::rt_chan_stat as *const u8),
             ("slime_rt_chan_drop", crate::conc::rt_chan_drop as *const u8),
             ("slime_rt_lock_new", crate::conc::rt_lock_new as *const u8),
             ("slime_rt_lock_acquire", crate::conc::rt_lock_acquire as *const u8),
@@ -831,6 +836,8 @@ impl JitHostState {
             ("slime_rt_lock_drop", crate::conc::rt_lock_drop as *const u8),
             ("slime_rt_task_scope_new", crate::conc::rt_task_scope_new as *const u8),
             ("slime_rt_task_scope_set_limit", crate::conc::rt_task_scope_set_limit as *const u8),
+            ("slime_rt_task_scope_set_deadline", crate::conc::rt_task_scope_set_deadline as *const u8),
+            ("slime_rt_task_scope_cancel", crate::conc::rt_task_scope_cancel as *const u8),
             ("slime_rt_task_spawn", crate::conc::rt_task_spawn as *const u8),
             ("slime_rt_task_scope_join", crate::conc::rt_task_scope_join as *const u8),
             ("slime_rt_par_for_reduce", crate::conc::rt_par_for_reduce as *const u8),

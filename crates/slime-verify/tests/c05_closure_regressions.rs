@@ -39,10 +39,14 @@ fn split_cents(total: u64, people: u64) -> Vec<u64>
             decreases: Some("people - i".to_owned()),
         },
     );
-    let mut cfg = LadderConfig::default();
-    cfg.smt.timeout_ms = 20_000;
+    let cfg = LadderConfig::default();
     let rep = verify_function_source(good_src, "split_cents", None, Some(&ov), &cfg)
         .expect("lowers");
+    assert!(
+        rep.total_elapsed_ms <= 10_000,
+        "split_cents exceeded 10s cap: {} ms",
+        rep.total_elapsed_ms
+    );
     assert_eq!(
         rep.verdict,
         Verdict::Proved {
@@ -193,6 +197,87 @@ fn lower_bound_bug(items: [i64], key: i64) -> usize
     assert!(emitted.contains("take arg_res"), "{emitted}");
     assert!(emitted.contains("let __old_"), "{emitted}");
     assert!(!emitted.contains("assert false"), "{emitted}");
+
+    // 3. `saturating_add` / `saturating_sub`, `SliceLit`, `ProbeDist0`, and `match` render
+    // as runnable Slime assertions instead of falling back to `assert false`.
+    let sat_src = "\
+fn sat_bug(a: u64, b: u64) -> u64
+    ensures |out| out == a.saturating_add(b) && out >= a.saturating_sub(b)
+{
+    a
+}
+";
+    let sat_rep = verify_function_source(sat_src, "sat_bug", None, None, &LadderConfig::default())
+        .expect("lowers");
+    match sat_rep.verdict {
+        Verdict::Counterexample { emitted_test, kind, .. } => {
+            assert_eq!(kind, FailureKind::PostconditionViolated);
+            assert!(emitted_test.contains(".saturating_add("), "{emitted_test}");
+            assert!(emitted_test.contains(".saturating_sub("), "{emitted_test}");
+            assert!(!emitted_test.contains("assert false"), "{emitted_test}");
+        }
+        other => panic!("expected PostconditionViolated Counterexample, got {other:?}"),
+    }
+
+    let match_src = "\
+fn match_opt_bug(x: Option<u64>) -> u64
+    ensures |out| match x { Some(v) => out == v, None => out == 1u64 }
+{
+    0u64
+}
+";
+    let match_rep = verify_function_source(match_src, "match_opt_bug", None, None, &LadderConfig::default())
+        .expect("lowers");
+    match match_rep.verdict {
+        Verdict::Counterexample { emitted_test, kind, .. } => {
+            assert_eq!(kind, FailureKind::PostconditionViolated);
+            assert!(emitted_test.contains("match arg_x {"), "{emitted_test}");
+            assert!(!emitted_test.contains("assert false"), "{emitted_test}");
+        }
+        other => panic!("expected PostconditionViolated Counterexample, got {other:?}"),
+    }
+
+    let pd_src = "\
+fn pd_bug(slots: [u32], pos: usize) -> usize
+    requires slots.len() >= 2usize && pos < slots.len() && exists(k, 0usize, slots.len(), slots[k] == 0u32)
+    ensures |out| out == probe_dist0(slots, pos, 0u32)
+{
+    0usize
+}
+";
+    let pd_rep = verify_function_source(pd_src, "pd_bug", None, None, &LadderConfig::default())
+        .expect("lowers");
+    match pd_rep.verdict {
+        Verdict::Counterexample { emitted_test, kind, .. } => {
+            assert_eq!(kind, FailureKind::PostconditionViolated);
+            assert!(emitted_test.contains("__pd_found"), "{emitted_test}");
+            assert!(!emitted_test.contains("assert false"), "{emitted_test}");
+        }
+        other => panic!("expected PostconditionViolated Counterexample, got {other:?}"),
+    }
+
+    // Guarded `probe_dist0` inside `implies(...)` must scope `assert __pd_found` inside the
+    // `if` guard rather than hoisting it unconditionally.
+    let guarded_pd_src = "\
+fn guarded_pd_bug(slots: [u32], pos: usize) -> usize
+    requires slots.len() >= 2usize && pos < slots.len()
+    ensures |out| implies(exists(k, 0usize, slots.len(), slots[k] == 0u32), out == probe_dist0(slots, pos, 0u32) + 1usize)
+{
+    0usize
+}
+";
+    let gpd_rep =
+        verify_function_source(guarded_pd_src, "guarded_pd_bug", None, None, &LadderConfig::default())
+            .expect("lowers");
+    match gpd_rep.verdict {
+        Verdict::Counterexample { emitted_test, kind, .. } => {
+            assert_eq!(kind, FailureKind::PostconditionViolated);
+            let if_pos = emitted_test.find("if (__exists_").expect("guarded if for implies rhs");
+            let found_pos = emitted_test.find("assert __pd_found").expect("pd assert inside guard");
+            assert!(found_pos > if_pos, "assert __pd_found escaped implies guard:\n{emitted_test}");
+        }
+        other => panic!("expected PostconditionViolated Counterexample, got {other:?}"),
+    }
 }
 
 #[test]
@@ -373,8 +458,7 @@ fn unsound_split_p0(a: u64, b: u64, total: u64, people: u64) -> Vec<u64>
     out
 }
 ";
-    let mut cfg = LadderConfig::default();
-    cfg.smt.timeout_ms = 20_000;
+    let cfg = LadderConfig::default();
     let p0_rep = verify_function_source(p0_src, "unsound_split_p0", None, None, &cfg)
         .expect("lowers");
     assert!(

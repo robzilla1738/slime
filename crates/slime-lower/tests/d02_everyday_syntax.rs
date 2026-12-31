@@ -578,8 +578,15 @@ fn d02_tmp_dir(label: &str) -> PathBuf {
 fn d02_file_url(path: &Path) -> String {
     let canonical = path.canonicalize().expect("canonical path");
     let text = canonical.to_string_lossy();
+    #[cfg(windows)]
+    let path = {
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/");
+        if text.starts_with('/') { text } else { format!("/{text}") }
+    };
+    #[cfg(not(windows))]
+    let path = text.into_owned();
     let mut url = String::from("file://");
-    for byte in text.bytes() {
+    for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
             url.push(byte as char);
         } else {

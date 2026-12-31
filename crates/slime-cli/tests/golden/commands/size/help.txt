@@ -1,3 +1,3 @@
-slime size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
-                [--budget-kib N] [--gzip-budget-kib N] [--json]
-                                                 Inspect decimal bytes, ledger, or build diff
+slime size <binary> [--ledger [--source FILE|PKG] [--target-triple TRIPLE] [--features LIST]] [--diff OLD]
+                [--budget-bytes N] [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
+                                                 Inspect decimal bytes, ledger, condition attribution, or build diff

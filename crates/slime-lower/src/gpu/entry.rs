@@ -157,6 +157,13 @@ impl<'a> GpuLowerer<'a> {
             workgroup_size: None,
             body: Vec::new(),
         });
+        if let Some(ulps) = f.attrs.within_ulps {
+            let prec = slime_gpu::FloatPrecision::from_ulps(ulps);
+            self.module.precision.fn_precision.insert(fid, prec);
+            for pi in 0..self.module.functions[fid.0 as usize].params.len() {
+                self.module.precision.param_precision.insert((fid, pi), prec);
+            }
+        }
         self.module.set_func_span(
             fid,
             GpuSpan {
@@ -455,6 +462,13 @@ impl<'a> GpuLowerer<'a> {
             workgroup_size,
             body: body_stmts,
         });
+        if let Some(ulps) = f.attrs.within_ulps {
+            let prec = slime_gpu::FloatPrecision::from_ulps(ulps);
+            self.module.precision.fn_precision.insert(fid, prec);
+            for pi in 0..self.module.functions[fid.0 as usize].params.len() {
+                self.module.precision.param_precision.insert((fid, pi), prec);
+            }
+        }
         self.module.set_func_span(
             fid,
             GpuSpan {

@@ -19,7 +19,7 @@ fn compile(source: &str, width: PointerWidth) -> slime_mir::Module {
 }
 
 fn expect_native_output(name: &str, statements: &str, expected: &str) {
-    let source = format!("pub fn probe() {{\n{statements}\n}}");
+    let source = format!("pub fn probe() uses {{ Console }} {{\n{statements}\n}}");
     let module = compile(&source, PointerWidth::W64);
     let options = CodegenOptions {
         target: Target::Native,

@@ -1534,6 +1534,10 @@ fn hash_attrs(h: &mut Hasher, attrs: &ValidatedAttrs) {
         Some(slime_hir::GpuStage::Fragment) => 2,
         Some(slime_hir::GpuStage::Compute) => 3,
     });
+    h.write_bool(attrs.within_ulps.is_some());
+    if let Some(ulps) = attrs.within_ulps {
+        h.write_u64(u64::from(ulps));
+    }
     match &attrs.export {
         None => h.write_u64(0),
         Some(None) => h.write_u64(1),

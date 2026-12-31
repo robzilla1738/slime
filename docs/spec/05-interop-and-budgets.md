@@ -1,4 +1,4 @@
-# Slime Specification — 05 · Interop, Packages, Cartridges, Budgets, and CLI (compiler 0.0.6)
+# Slime Specification — 05 · Interop, Packages, Cartridges, Budgets, and CLI (compiler 0.0.10)
 
 Slime compiles one locked `.slime` package into sub-megabyte standalone apps and zero-glue multi-host **Engine Cartridges** with deterministic byte attribution.
 
@@ -74,7 +74,7 @@ ABI notes:
 - `slime build --target native` forwards `-l<lib>` for trusted `links`; `slime run`/`test` preload dynamic libraries (`lib<name>.dylib`/`.so`/`.dll`) for VM & Cranelift `dlopen`/`dlsym` execution alongside LLVM `extern "c"` codegen.
 
 ### Ed25519 Package Trust Cards & Runtime Libraries
-- **`slime add <source> [--path DIR] [--rev REV | --registry DIR] [--pubkey HEX] [--cap C]... [--allow-trusted]`** verifies Ed25519 signatures and prints a **Trust Card** summarizing declared capabilities, `trusted`, and transitive `links`. **`slime publish [<pkg>] --dry-run [--baseline OLD]`** runs pre-publish checks and semver diffs; **`slime audit [<file|pkg>]`** reports trusted FFI boundaries and declared `links`. `24` capability-sandboxed packages ship under `packages/`.
+- **`slime add <source> [--path DIR] [--rev REV | --registry DIR] [--pubkey HEX] [--cap C]... [--allow-trusted]`** verifies Ed25519 signatures and prints a **Trust Card** summarizing declared capabilities, `trusted`, and transitive `links`. **`slime publish [<pkg>] --dry-run [--baseline OLD]`** runs pre-publish checks and semver diffs; **`slime audit [<file|pkg>]`** reports trusted FFI boundaries and declared `links`. Capability-sandboxed packages shipping under `packages/` are enumerated automatically in [`docs/spec/generated/stdlib-and-packages.md`](generated/stdlib-and-packages.md).
 - Joined workspace runtime crates (`slime-io`, `slime-tasks`, `slime-net` w/ OpenSSL 4.1.1 TLS 1.3 + HTTP/1.1 + HTTP/2 + WS + `SRPC`, `slime-store` CRC32C WAL/CoW + PGv3 SCRAM + SQLite3, and `slime-app` shell/render/hot-reload) power the pure-Slime `apps/order_service/`, `apps/slime_shop/`, and `< 15 MiB` offline installers (`tools/dist/`).
 
 ---
@@ -90,6 +90,8 @@ ABI notes:
 ---
 
 ## 5. CLI Surface
+
+The authoritative CLI subcommand and MCP tool catalog is generated from `crates/slime-cli/src/commands/*/mod.rs` in [`docs/spec/generated/cli-and-mcp.md`](generated/cli-and-mcp.md). Run `slime --help` or `slime <command> --help` for exact per-command options. Key command workflows:
 
 ```text
 slime vendor <pkg> --into <client>                 Install pinned package offline
@@ -130,7 +132,7 @@ slime prove <file.slimerun> [--source FILE] [--original FILE] [--expect T:V] [--
 slime keep <file.slimerun> --name NAME --source FILE --expect T:V [--original FILE] [--out FILE] [--json]
 slime replay|branch|compare|keep ...               .tape replay/diff & regression export
 slime keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]
-slime mcp                                          11-tool stdio JSON-RPC 2.0 MCP server
+slime mcp                                          stdio JSON-RPC 2.0 MCP server (see generated/cli-and-mcp.md)
 slime lsp                                          LSP 3.17 server with code lenses
 ```
 

@@ -238,6 +238,16 @@ fn entry_rec_leaf_exact_depth_509_ok_and_510_traps_in_leaf_on_vm_and_llvm() {
         ..Default::default()
     };
     let em = emit_module(&m, &opts).expect("emit");
+    assert!(
+        !em.llvm_ir.contains("memory(none)"),
+        "depth-checked functions must not carry memory(none):\n{}",
+        em.llvm_ir
+    );
+    assert!(
+        !em.llvm_ir.contains("speculatable"),
+        "depth-checked functions must not carry speculatable:\n{}",
+        em.llvm_ir
+    );
     let harness = r#"
 #include <stdlib.h>
 extern int32_t entry_fn(int32_t);

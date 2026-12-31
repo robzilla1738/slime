@@ -223,6 +223,7 @@ fn fn_fingerprint(func: &Function, self_id: FuncId, remap: &HashMap<FuncId, Func
     func.gpu_io.hash(&mut h);
     func.narrow_views.hash(&mut h);
     func.narrow_local_shapes.hash(&mut h);
+    func.secret_locals.hash(&mut h);
     func.return_loan_shared_mask.hash(&mut h);
     func.return_loan_mut_mask.hash(&mut h);
     func.is_fast_math.hash(&mut h);
@@ -427,11 +428,12 @@ fn hash_intrinsic(
                 hash_fid(*fid, self_id, remap, h);
             }
         }
-        Some(MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge }) => {
+        Some(MirIntrinsic::ParForReduce { elem_ty, map_leaf, merge, disjoint_writes }) => {
             5u8.hash(h);
             elem_ty.hash(h);
             hash_fid(*map_leaf, self_id, remap, h);
             hash_fid(*merge, self_id, remap, h);
+            disjoint_writes.hash(h);
         }
         Some(other) => {
             6u8.hash(h);

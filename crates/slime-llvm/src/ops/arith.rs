@@ -40,6 +40,24 @@ impl<'a> FnEmitter<'a> {
     }
 
     pub(crate) fn emit_canon_nan_arith(&mut self, lty: &str, is_f32: bool, val: &str) -> String {
+        let is_nan = self.next_tmp();
+        let qf = self.next_tmp();
+        let canon = self.next_tmp();
+        let (ity, canon_val) = if is_f32 {
+            ("i32", "2143289344")
+        } else {
+            ("i64", "9221120237041090560")
+        };
+        let _ = writeln!(self.out, "  {is_nan} = fcmp uno {lty} {val}, {val}");
+        let _ = writeln!(self.out, "  {qf} = bitcast {ity} {canon_val} to {lty}");
+        let _ = writeln!(self.out, "  {canon} = select i1 {is_nan}, {lty} {qf}, {lty} {val}");
+        canon
+    }
+
+    // Integer-domain NaN canonicalization for values that may originate from `@llvm.sqrt`,
+    // where LLVM SelectionDAG folds `select (fcmp uno sqrt(x)), qnan, sqrt(x)` to bare `sqrt`
+    // (dropping the positive qNaN sign bit on x86-64 `sqrtss(-1.0) == 0xffc00000`).
+    pub(crate) fn emit_canon_nan_bits(&mut self, lty: &str, is_f32: bool, val: &str) -> String {
         let bits = self.next_tmp();
         let abs_bits = self.next_tmp();
         let is_nan = self.next_tmp();
@@ -56,6 +74,23 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {canon_bits} = select i1 {is_nan}, {ity} {canon_val}, {ity} {bits}");
         let _ = writeln!(self.out, "  {canon} = bitcast {ity} {canon_bits} to {lty}");
         canon
+    }
+
+    pub(crate) fn fn_uses_fsqrt(&self) -> bool {
+        self.f.blocks.iter().any(|bb| {
+            bb.stmts.iter().any(|s| {
+                matches!(
+                    s,
+                    Statement::Assign {
+                        rvalue: Rvalue::UnaryOp {
+                            op: UnOp::FSqrt | UnOp::VecLen | UnOp::VecNormalize,
+                            ..
+                        },
+                        ..
+                    }
+                )
+            })
+        })
     }
 
     pub(crate) fn fp_flags(&self) -> &'static str {

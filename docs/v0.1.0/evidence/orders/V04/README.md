@@ -182,4 +182,94 @@ Full SHA-256 hashes from Linux Run C:
 5. **`calls/function.rs` (counter bias & Linux LLVM IR syntax):** skips `loop_plans` cloning/outlining during `PgoMode::Generate` so hot loops never bypass block/edge counters, and emits `#{attr_group}{section_attr}` (fixing Linux `clang` parse failure on ELF `section ".text.hot"`/`".text.unlikely"`).
 6. **`bench/v04_pgo/run_v04_proof.py`:** samples per-PID CPU time (`libproc` `PROC_PIDTASKINFO` on macOS, `/proc/<pid>/stat` on Linux) strictly across the timed request window (excluding startup, 3 warmup `/health` probes, and shutdown).
 
-*Additional honest notes:* `SLMRUN02` `RequestHeader` currently omits a `target_triple` field, so real `SLMRUN02`/recovered `SLMRNG01` recordings inherit `default_target_triple` unless a `target_triple` field is supplied. In Run A/B above (measured on R1 `20cfed04` before R2's clone-suppression fix), `shop` grew `+16,416 B` (`+9.5%`, exceeding `A16`'s `<= 2%` cap) and in Run C (Linux R2) `shop` grew `+26,832 B` (`+17.5%`). `shop_workload` sends 10 fresh orders followed by `count - 10` idempotent replays (`GET /orders/<id>`, `GET /state`, `GET /health`).
+*Additional honest notes:* `SLMRUN02` `RequestHeader` currently omits a `target_triple` field (fixed in Round 3 below), so real `SLMRUN02`/recovered `SLMRNG01` recordings inherited `default_target_triple` unless a `target_triple` field was supplied. In Run A/B above (measured on R1 `20cfed04` before R2's clone-suppression fix), `shop` grew `+16,416 B` (`+9.5%`, exceeding `A16`'s `<= 2%` cap) and in Run C (Linux R2) `shop` grew `+26,832 B` (`+17.5%`). `shop_workload` sends 10 fresh orders followed by `count - 10` idempotent replays (`GET /orders/<id>`, `GET /state`, `GET /health`).
+
+## Round 3 Closure (`v0.1.0/fix/v04-closure` off `dcf92ece`, E2B `slime-linux-x64-v2`)
+
+- **Compiler binary SHA-256 (`target/release/slime`):** `db343ca3051925e1a4d805caf22ef8876276bbd579143bfed9dfdd1584c2f4f7`
+- **Host:** `Linux-6.1.190+-x86_64-with-glibc2.39`, `rustc 1.101.0`, `Ubuntu clang 23.1.8`, `Ubuntu LLD 23.1.8`, `llvm-profdata-23`, Python `3.12.3`, SQLite `3.45.1` (zero `boat.dev`, zero local Mac Cargo; `driver.rs` `-lm` lines untouched)
+
+### Changes Delivered
+1. **Optional `SLMRUN02` `target_triple` (`crates/slime-replay/src/request_run.rs`):** adds `pub target_triple: String` (default `""`, omitted in `to_json` when empty, `str_or(j, "target_triple", "")` in `from_json`, backward-compatible with v2 archives) + `request_header_target_triple_roundtrip_and_default_omission`.
+2. **Real `SLMRUN01` event extraction (`crates/slime-llvm/src/profile/recording.rs`):** enforces `MAX_SLMRUN02_BYTES`, `fidelity <= 2`, `portable <= 1`, checked `events_len * 34`, and `slmrun01_event_kind_name` (`1..=12 | 16..=29`), recording `slimerun.<kind_name>.<target_id>` counts + `slmrun01_extracts_real_counts_and_slmrun02_target_triple` negative controls.
+3. **Tightened PGO IR bloat knobs (`crates/slime-llvm/src/profile/{pgo,apply,specialize}.rs`):** drops ELF `.text.hot`/`.text.unlikely` section splits (relying on `ld.lld --symbol-ordering-file` / `-Wl,-order_file`), drops extra `inlinehint` on large hot / warm / unknown functions, and tightens `inline_hot_blocks: 40 -> 8`, `inline_hot_stmts: 160 -> 32`, `MAX_GUARDED_SPECS: 16 -> 8`, `MAX_SPEC_BLOCKS: 40 -> 16`.
+4. **Clang C-runtime `-fprofile-instr-{generate,use}` (`crates/slime-llvm/src/{emit,driver,runtime/driver/runtime_objects}.rs`, `crates/slime-cli/src/commands/build/mod.rs`, `bench/v04_pgo/run_v04_proof.py`):** compiles native C runtime objects into `.o` with `-fprofile-instr-generate` (keeping `slime_pgo_rt.c` uninstrumented in `tmp.join("pgo_rt")` to avoid `bridge0.o` collision) and auto-detects sibling `<pgo_use>.profdata` on `--pgo-use` (zero CLI flag/golden changes).
+5. **Root-cause fix — spawned worker PGO (`crates/slime-llvm/src/calls/function.rs:131,188-189`):** previously skipped `pgo_gen`, `pgo_use`, and `entry_prof_attr` inside `__slime.worker.<id>`, leaving `order_service` (whose writer and HTTP server run inside `spawn { ... }`) stuck at `max_fn_hits = 7`. Enabling worker PGO restores full profiling (`max_fn_hits = 115,200`: `rotr32`, `ascii_lower=22,890`, `is_valid_hdr_name_byte=11,087`, `bytes_eq_str_ci=3,839`). Covered by `worker_functions_receive_pgo_generate_and_use_metadata`.
+6. **Root-cause fix — `--pgo-use` CGU parity (`crates/slime-cli/src/commands/build/mod.rs:472-476`):** `!pgo_active` previously forced monolithic `cgu=1` on `--pgo-use` while baseline used `cgu=8`, causing `+29,616 B` (`+19.3%`) on `shop` and `+28,672 B` (`+8.59%`) on `order_service` **before** PGO even ran (`base_cgu1 -> nocpgo` was already `-3,760 B` / `-2.05%` on `shop` and `+1,488 B` / `+0.41%` on `order_service`). Switching `!pgo_active` to `!req.pgo_generate` preserves `cgu=8` on `--pgo-use` (`cgu.rs::define_to_declare` strips `!prof` cleanly on `declare` lines; `units.rs:100` hashes the full unit `.ll` text including `!prof`).
+
+### Round 3 Verification (`iccorfuyowev01vwgdwy9`, `E2B_EXIT=0`, auto-killed)
+
+```text
+cargo clippy --locked -p slime-replay -p slime-llvm -p slime-cli --no-deps --all-targets -- -D warnings
+  0 warnings, 0 errors (41.36s)
+slime-replay::v007_request_replay:      7 passed; 0 failed (0.03s)
+slime-llvm::b02_cgu_soundness:          6 passed; 0 failed (0.01s)
+slime-llvm::h10_public_api_surface:     3 passed; 0 failed (0.03s)
+slime-llvm::v04_pgo:                    5 passed; 0 failed (1.31s)
+slime-llvm::v04_review_adversarial:     4 passed; 0 failed (0.11s)
+slime-cli::v04_pgo_cli:                 1 passed; 0 failed (1.05s)
+```
+
+### Round 3 Size & Timing Ablation (`--day1-count 200 --day2-count 200 --rounds 7`, AB/BA)
+
+| Mode | Service | Base -> Tuned Bytes | Size Delta | Day-2 Identical | Base -> Tuned Elapsed (ms) | Wall Faster | Base -> Tuned p50 (ms) | Base -> Tuned CPU (us/req) |
+| --- | --- | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| `base_cgu1` (diag `irpaozi5zdzwl5ota49gv`, no PGO) | `shop` | `153,648` -> `183,264` | `+19.28%` | — | — | — | — | — |
+| `base_cgu1` (diag `irpaozi5zdzwl5ota49gv`, no PGO) | `order_service` | `333,664` -> `362,336` | `+8.59%` | — | — | — | — | — |
+| Slime PGO only (`cgu=8`, `iccorfuyowev01vwgdwy9`) | `shop` | `153,648` -> `153,344` | **`-0.20%`** | **YES** | `78.924` -> `80.382` | `-1.85%` | `0.216` -> `0.213` | `62.70` -> `62.70` |
+| Slime PGO only (`cgu=8`, `iccorfuyowev01vwgdwy9`) | `order_service` | `333,664` -> `336,032` | **`+0.71%`** | **YES** | `331.414` -> `324.998` | `+1.94%` | `1.609` -> `1.601` | `1250.00` -> `1200.00` |
+| Slime PGO + C-PGO (`cgu=8`, `c_pgo_profdata: "applied"`) | `shop` | `153,648` -> `157,440` | `+2.47%` | **YES** | `76.135` -> `78.394` | `-2.97%` | `0.213` -> `0.217` | `62.70` -> `62.70` |
+| Slime PGO + C-PGO (`cgu=8`, `c_pgo_profdata: "applied"`) | `order_service` | `333,664` -> `343,128` | `+2.84%` | **YES** | `307.991` -> `307.913` | `+0.03%` | `1.531` -> `1.503` | `1250.00` -> `1250.00` |
+
+Full SHA-256 hashes from Round 3 `run_v04_proof.py` (`iccorfuyowev01vwgdwy9`):
+- `shop` base: `954e1ed87430516428d803d9ec922a501e0f7ac869e42f9190316e81ba93ba60`
+- `shop` tuned: `42c0658b845aada9432a024b203bd1b4be1d7dd60f07686b5b4720dacba1b647`
+- `shop` profile: `516a683a128835ac40fc3b519f87040f5f9fe058e26ed9482a1267e2fa4a00a7`
+- `order_service` base: `b03bf178ad0dfd8cae301812c473f2ae2b2f489da1d864cd9a0ff5db69e004b9`
+- `order_service` tuned: `3a8756bf35db8b215666e01ca6efc633fb38e5105aa24df63237e0404d8a2dbb`
+- `order_service` profile: `6fec2a151b5bc98e37fa1dad624e3c575967e42a720e078e0787d2092f7a8e71`
+
+### Honest Round 3 Status & Diagnostics
+- **`<= 2%` binary growth:** **MET for Slime-native PGO (`-0.20%` `shop`, `+0.71%` `order_service`)** after fixing `build/mod.rs:473` CGU parity; `+2.47%` / `+2.84%` when Clang `-O3 -fprofile-instr-use` is applied to the C runtime (`+4,096 B` / `+7,096 B` residual from C-runtime inlining/unrolling).
+- **`>= 10%` wall speedup target:** **NOT MET (`--missed`).** SQLite FULL `fsync` durability dominates request wall time on shared E2B Linux VMs (earlier pre-CGU-fix Round 3 run `ioj8qqymp8t7ivocjdcov` measured `shop` `+3.61%` wall / `+19.5%` bytes and `order_service` `-8.8%` wall / `+9.22%` bytes; `i7n6g7um1v3jto9optnj7` measured `shop` `-0.86%`/`-1.10%` and `order_service` `-0.95%`/`+0.97%` with `99.4 ms` vs `300.9 ms` host `fsync` swing).
+- **Pre-existing / unrun notes:** `driver.rs` C-PGO `-fprofile-instr-{generate,use}` path runs on native Linux/macOS Clang when `clang_supports_instr_profile` succeeds; Windows/macOS Round 3 runs were not re-run. Note `pgo_order_path` (`linker_order_symbols`) derives names prior to `cgu` renaming (`__slime_cgu_<sym>`), so cross-unit symbols are silently skipped by `ld.lld` (non-cross-unit symbols remain ordered).
+- **Killed E2B sandboxes (`slime-linux-x64-v2`):** `i98zn4or13px1iypl5pw7`, `ioj8qqymp8t7ivocjdcov`, `im23yl22grio3c2hqbk41`, `iwlljpsslhn2lvvrrvvfy`, `i7n6g7um1v3jto9optnj7`, `irpaozi5zdzwl5ota49gv`, `iccorfuyowev01vwgdwy9`.
+
+## Round 4 Closure (`v0.1.0/fix/v04-cgu-order-and-cpgo` off Cand #3 `f5646d35`, E2B `slime-linux-x64-v2`)
+
+### Changes Delivered (Zero C Lines, Zero `driver.rs` `-lm` Touches)
+1. **CGU-renamed `pgo.order` mapping (`crates/slime-llvm/src/runtime/cgu.rs`, `crates/slime-cli/src/native_reuse/units.rs`, `crates/slime-llvm/src/profile/pgo.rs`, `crates/slime-llvm/src/driver.rs`):**
+   - Added `cgu::PartitionedIr` and `cgu::partition_module_ir_with_renames` (preserving `partition_module_ir` signature verbatim).
+   - `Units::compile` writes exact unquoted `orig\tmangled` pairs to `dir/cgu.renames` (removing stale files on single-unit / `llvm-split` fallbacks).
+   - `driver.rs` computes `pgo.order` after `units.compile`, rewriting promoted internal symbols through `linker_order_symbols_with_renames` (plus safe ASCII identifier check and unit tests for collision disambiguation, `__pgo_val_` clones, Apple `_` prefix, and unsafe-char rejection).
+   - **Measured coverage (`idpd6a1y7j9apthutzsd8`):** `shop` `34/37` matched in `unit*.o` (`31` `__slime_cgu_*` previously dropped silently by `ld.lld`); `order_service` `55/58` matched in `unit*.o` (`53` `__slime_cgu_*` previously dropped silently).
+2. **C-PGO `-Os` optimization level (`crates/slime-llvm/src/driver.rs`):**
+   - Per-object ablation (`idpd6a1y7j9apthutzsd8`, `ig2o6egqzm54vqnd7hxxd`) proved `-O3 -fprofile-instr-use` bloated C runtime `.text` (`slime_store.c` `+7.4..9.3 KB`, `slime_tasks.c` `+8.6 KB` via aggressive hot inlining: `bind_text` `21 -> 1,488 B`, `bind_i64` `22 -> 1,017 B`, `worker_main` `1,152 -> 4,549 B`, `slime_task_run_blocking_current` `202 -> 3,507 B`; total C `+9.3 KB` `shop` / `+11.7 KB` `order_service`), while `-mllvm -hot-callsite-threshold=275` failed to curb bloat (`194,040 B` / `396,776 B` unstripped) and `-O2` remained `+3.08%` on `order_service`.
+   - Adding portable `"-Os"` to `pgo_c_flags` overrides `-O3` strictly on PGO-guided C runtime objects while keeping Slime LLVM IR at `-O3`, preserving PGSO shrinking (`rodata` `-3.2 KB` / `-7.7 KB`) and cutting `cpgo` C `.text` `-4.0 KB` / `-10.0 KB` vs baseline.
+
+### Round 4 Verification (`ii5sdsnpghfaem6beftcb`, `ACTIVE=1/6`, `E2B_EXIT=0`, auto-killed)
+- `cargo clippy --locked -p slime-llvm -p slime-cli --no-deps --all-targets -- -D warnings`: **0w/0e**
+- `slime-llvm --lib pgo::tests`: **2/2 PASS**; `b02_cgu_soundness`: **6/6**; `h10_public_api_surface`: **3/3**; `v04_pgo`: **5/5**; `v04_review_adversarial`: **4/4**; `v04_pgo_cli`: **1/1**
+- **Compiler binary SHA-256 (`target/release/slime`, no-LTO fast build):** `5d2012afe8c2ef54b895e23b4a45df85d24f057782710044ef8434f55b7c02c1`
+
+### Round 4 Size & Timing (`--day1-count 200 --day2-count 200 --rounds 7`, AB/BA)
+
+| Mode | Service | Base -> Tuned Bytes | Size Delta (`<= +2%`) | Day-2 Identical | Base -> Tuned Elapsed (ms) | Wall Faster | Base -> Tuned p50 (ms) | Base -> Tuned CPU (us/req) |
+| --- | --- | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| Slime PGO + C-PGO (`-Os`, `c_pgo_profdata: "applied"`) | `shop` | `153,240` -> `148,648` | **`-3.00%`** | **YES** | `71.739` -> `74.161` | `-3.38%` | `0.185` -> `0.187` | `62.70` -> `62.70` |
+| Slime PGO + C-PGO (`-Os`, `c_pgo_profdata: "applied"`) | `order_service` | `333,328` -> `336,000` | **`+0.80%`** | **YES** | `367.089` -> `343.191` | **`+6.51%`** (`+6.96%` rps) | `1.803` -> `1.688` | `1350.00` -> `1300.00` (`+3.70%`) |
+| Slime PGO only (`cgu=8`, no `.profdata`) | `shop` | `153,240` -> `152,936` | **`-0.20%`** | **YES** | `69.639` -> `67.446` | `+3.15%` | `0.180` -> `0.177` | `31.35` -> `31.35` |
+| Slime PGO only (`cgu=8`, no `.profdata`) | `order_service` | `333,328` -> `337,312` | **`+1.20%`** | **YES** | `334.890` -> `355.665` | `-6.20%` | `1.652` -> `1.758` | `1200.00` -> `1350.00` |
+
+Full SHA-256 hashes from Round 4 `run_v04_proof.py` (`ii5sdsnpghfaem6beftcb`):
+- `shop` base: `01a944467775fff409f168eb17bdcdf9ee6740b18925e22687ad27cc803eef4e`
+- `shop` tuned: `574c11a3c7b6452120a3804e9c9ec1f4c1399c1ccd9c788086c2cc91c8821fc2`
+- `shop` profile: `a731f9dc0365da4508ee4cd81bca6524a9354cb3df7fffccd3dddcbf0012c502`
+- `order_service` base: `44df979c87d31218fd83cb9af992799527b19e02047fc61fe91aacd19c1bc6b4`
+- `order_service` tuned: `b386659f6b2e2afa63aeaee13e1794128621c88b2de0bb0ecd9bb7ed2188b98e`
+- `order_service` profile: `a056c4ac83e9689b259c3489b3275228873f1480f315865931e3494ea233d458`
+
+### Honest Round 4 Status
+- **`<= 2%` binary growth:** **MET for BOTH Slime-only PGO (`-0.20%` / `+1.20%`) AND Slime + C-PGO `-Os` (`-3.00%` / `+0.80%`).**
+- **`>= 10%` wall speedup target:** **still `--missed`** (SQLite FULL `fsync` dominates wall time; `order_service` C-PGO improved `+0.03% -> +6.51%` wall / `+6.96%` rps / `+3.70%` CPU).
+- **Killed E2B sandboxes (`slime-linux-x64-v2`):** `i3ffe62l9n8si41ob88ep`, `iml9ulx2tmhxq1dsy84ug`, `idpd6a1y7j9apthutzsd8`, `ig2o6egqzm54vqnd7hxxd`, `ii5sdsnpghfaem6beftcb`.

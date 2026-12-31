@@ -459,6 +459,7 @@ fn live_dap_exposes_device_tracker_stats_and_gpu_kernel_inspection() {
         trap_cleanup: Default::default(),
         narrow_views: Default::default(),
         narrow_local_shapes: Default::default(),
+        secret_locals: Default::default(),
         locals: vec![LocalDecl {
             id: LocalId(0),
             is_temporary: false,
@@ -621,6 +622,7 @@ fn round2_regressions_json_values_replay_dap_llvm_ir_and_hot_swap_diff() {
         trap_cleanup: Default::default(),
         narrow_views: Default::default(),
         narrow_local_shapes: Default::default(),
+        secret_locals: Default::default(),
         locals: vec![LocalDecl {
             id: LocalId(0),
             is_temporary: false,
@@ -737,6 +739,7 @@ fn round3_gpu_step_advances_past_barrier_and_rejects_chained_condition() {
         trap_cleanup: Default::default(),
         narrow_views: Default::default(),
         narrow_local_shapes: Default::default(),
+        secret_locals: Default::default(),
         locals: vec![],
         ret_ty: Type::I64,
         blocks: vec![BasicBlock {

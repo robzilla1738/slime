@@ -97,10 +97,14 @@ def foreign_links(hosts):
     require(len(hosts["revisions"]) == 6, "package revisions")
 
 
+def expected_version():
+    return f"slime {tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']}"
+
+
 def packages(rows, compiler):
     require(len(rows) == 4, "complete package campaign")
     header, hosts, *reports = rows
-    expect(header, dict(compiler=compiler, version="slime 0.0.8"), "package compiler")
+    expect(header, dict(compiler=compiler, version=expected_version()), "package compiler")
     foreign_links(hosts)
     for row, (name, client, symbol) in zip(reports, CLIENTS, strict=True):
         require(row["dependency"] == name and row["client"] == client

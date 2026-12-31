@@ -33,6 +33,7 @@ pub(crate) fn emit_function(
     trap_msgs: Option<&mut TrapMsgs>,
     worker: Option<&task_failure::Workers>,
     all_workers: &task_failure::Workers,
+    coro_plan: Option<&wasm_coro::CoroPlan>,
     fault_inject: bool,
     record_files: Option<&slime_diagnostics::SourceMap>,
     depth_plan: &slime_mir::CallDepthPlan,
@@ -41,31 +42,43 @@ pub(crate) fn emit_function(
     pgo_gen: Option<&profile::instrument::PgoGenPlan>,
     pgo_use: Option<&profile::apply::PgoApply>,
 ) -> Result<(), CodegenError> {
+    let ret_abi = abi::return_abi(m, &f.ret_ty, options);
     let ret_lty = llvm_type(m, &f.ret_ty);
     let ret_hdr = match sroa_enum_rets.get(&f.id) {
         Some(&(_, words)) => sroa_enum_ret_ty(words),
-        None if ret_lty == "{}" => "void",
-        None => &ret_lty,
+        None => abi::return_header(&ret_abi, &ret_lty),
     };
     let mut params = abi::signature_with_facts(m, f, options, fn_facts);
+    let uwtable = if options.target == Target::Native && options.native_triple.contains("windows") {
+        " uwtable(sync)"
+    } else {
+        ""
+    };
 
     if let Some(eid) = f.extern_c {
         let ext = &m.extern_fns[eid.index()];
         if ext.symbol == f.name {
             return Ok(());
         }
-        let ext_ret = llvm_type(m, &ext.ret);
-        let ext_ret = if ext_ret == "{}" { "void" } else { &ext_ret };
-        let call_args: Vec<String> = f
-            .param_locals()
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !matches!(l.ty, Type::Unit))
-            .map(|(i, l)| format!("{} %p{i}", llvm_type(m, &l.ty)))
-            .collect();
+        let ext_ret_abi = abi::return_abi(m, &ext.ret, options);
+        let ext_ret_lty = llvm_type(m, &ext.ret);
+        let ext_ret = abi::return_header(&ext_ret_abi, &ext_ret_lty);
+        let mut call_args = Vec::new();
+        if let abi::ReturnAbi::Sret { lty, align } = &ext_ret_abi {
+            call_args.push(format!("ptr sret({lty}) align {align} %__sret"));
+        }
+        let mut ext_params = abi::Parameters::new(m, options, &ext.ret);
+        for (i, l) in f.param_locals().iter().enumerate() {
+            if matches!(l.ty, Type::Unit) {
+                continue;
+            }
+            let mode = ext_params.next(m, &l.ty, options);
+            let arg_ty = abi::argument_type(m, &l.ty, options, &mode);
+            call_args.push(format!("{arg_ty} %p{i}"));
+        }
         let _ = writeln!(
             out,
-            "define internal {ret_hdr} @{}({}) nounwind #0 {{",
+            "define internal {ret_hdr} @{}({}) nounwind{uwtable} #0 {{",
             f.name,
             params.join(", ")
         );
@@ -93,8 +106,8 @@ pub(crate) fn emit_function(
         &f.name
     };
     if let Some(intr) = &f.intrinsic {
-        let _ = writeln!(out, "define internal {ret_hdr} @{name}({}) nounwind #0 {{", params.join(", "));
-        let workers = IntrinsicWorkers { current: worker, all: all_workers };
+        let _ = writeln!(out, "define internal {ret_hdr} @{name}({}) nounwind{uwtable} #0 {{", params.join(", "));
+        let workers = IntrinsicWorkers { current: worker, all: all_workers, coro: coro_plan };
         emit_intrinsic_function(out, m, f, options, intr, ret_hdr, workers);
         return Ok(());
     }
@@ -109,7 +122,7 @@ pub(crate) fn emit_function(
         ""
     };
     let annotation = match &mut debug {
-        Some(info) => info.begin_function(f)?,
+        Some(info) => info.begin_function(m, f)?,
         None => String::new(),
     };
     let default_small = !is_exported
@@ -128,11 +141,7 @@ pub(crate) fn emit_function(
         } else {
             ""
         };
-        let pa = if worker.is_none() {
-            pgo.entry_prof_attr(&f.name)
-        } else {
-            String::new()
-        };
+        let pa = pgo.entry_prof_attr(&f.name);
         (ia, sa, pa)
     } else if default_small {
         (" inlinehint", "", String::new())
@@ -141,7 +150,7 @@ pub(crate) fn emit_function(
     };
     let _ = writeln!(
         out,
-        "define {}{} @{}({}) nounwind{inline_attr} #{attr_group}{section_attr}{annotation}{prof_attr} {{",
+        "define {}{} @{}({}) nounwind{uwtable}{inline_attr} #{attr_group}{section_attr}{annotation}{prof_attr} {{",
         linkage,
         ret_hdr,
         name,
@@ -189,8 +198,8 @@ pub(crate) fn emit_function(
     em.worker = cleanup.as_ref();
     em.fault_inject = fault_inject;
     em.record_files = record_files;
-    em.pgo_gen = if worker.is_none() { pgo_gen } else { None };
-    em.pgo_use = if worker.is_none() { pgo_use } else { None };
+    em.pgo_gen = pgo_gen;
+    em.pgo_use = pgo_use;
     let loop_plans = if worker.is_none()
         && debug.is_none()
         && em.pgo_gen.is_none()
@@ -212,34 +221,64 @@ pub(crate) fn emit_function(
             let _ = writeln!(em.out, "  %l{} = alloca {}, align {}", l.id.0, lty, al.max(1));
         }
     }
-    if let Some(info) = &mut debug { info.declare_locals(f, &mut em.out); }
+    if let Some(info) = &mut debug { info.declare_locals(m, f, &em.view_shapes, &mut em.out); }
     let mut params = abi::Parameters::new(m, options, &f.ret_ty);
     for (i, local) in f.param_locals().iter().enumerate() {
         let lty = llvm_type(m, &local.ty);
-        let stack_slice = params.stack_slice(m, &local.ty);
+        let mode = params.next(m, &local.ty, options);
         if lty != "{}" {
-            if stack_slice && native_slice_ref(&local.ty, options.target) {
-                let _ = writeln!(em.out, "  store ptr %p{i}, ptr %l{i}");
-            } else if stack_slice {
-                let _ = writeln!(em.out, "  %slice{i} = load %slime.Slice, ptr %p{i}");
-                let _ = writeln!(em.out, "  store %slime.Slice %slice{i}, ptr %l{i}");
-            } else if native_slice_ref(&local.ty, options.target) {
-                let descriptor = view::header(m, &local.ty);
-                let _ = writeln!(em.out, "  %slice{i} = alloca {descriptor}");
-                let _ = writeln!(em.out, "  store {descriptor} %p{i}, ptr %slice{i}");
-                let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
-            } else if abi::indirect(m, &local.ty, options).is_some() {
-                if is_large_copy_type(m, &local.ty, options.target)
-                    && em.place_narrow_shape(&Place::local(local.id)).is_none()
-                {
-                    em.emit_copy_type(&format!("%l{i}"), &format!("%p{i}"), &local.ty, None, false);
-                } else {
-                    let loaded = em.next_tmp();
-                    let _ = writeln!(em.out, "  {} = load {}, ptr %p{}", loaded, lty, i);
+            match mode {
+                abi::ParamAbi::StackSlice if native_slice_ref(&local.ty, options.target) => {
+                    let _ = writeln!(em.out, "  store ptr %p{i}, ptr %l{i}");
+                }
+                abi::ParamAbi::StackSlice => {
+                    let _ = writeln!(em.out, "  %slice{i} = load %slime.Slice, ptr %p{i}");
+                    let _ = writeln!(em.out, "  store %slime.Slice %slice{i}, ptr %l{i}");
+                }
+                abi::ParamAbi::Indirect(_) if native_slice_ref(&local.ty, options.target) => {
+                    let descriptor = view::header(m, &local.ty);
+                    let _ = writeln!(em.out, "  %slice{i} = alloca {descriptor}, align 8");
+                    let _ = writeln!(em.out, "  %slhdr{i} = load {descriptor}, ptr %p{i}, align 8");
+                    let _ = writeln!(em.out, "  store {descriptor} %slhdr{i}, ptr %slice{i}, align 8");
+                    let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
+                }
+                abi::ParamAbi::Indirect(_) => {
+                    if is_large_copy_type(m, &local.ty, options.target)
+                        && em.place_narrow_shape(&Place::local(local.id)).is_none()
+                    {
+                        em.emit_copy_type(&format!("%l{i}"), &format!("%p{i}"), &local.ty, None, false);
+                    } else {
+                        let loaded = em.next_tmp();
+                        let _ = writeln!(em.out, "  {} = load {}, ptr %p{}", loaded, lty, i);
+                        em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &loaded);
+                    }
+                }
+                abi::ParamAbi::Coerced(cty) => {
+                    let (_, al) = llvm_type_size_align(m, &local.ty, options.target);
+                    let cal = abi::coerced_align(cty, al);
+                    let loaded = abi::emit_coerce_from_abi(
+                        &mut em.out,
+                        &mut || {
+                            let id = em.tmp;
+                            em.tmp += 1;
+                            format!("%t{id}")
+                        },
+                        cty,
+                        &format!("%p{i}"),
+                        &lty,
+                        cal,
+                    );
                     em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &loaded);
                 }
-            } else {
-                em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &format!("%p{i}"));
+                abi::ParamAbi::Direct if native_slice_ref(&local.ty, options.target) => {
+                    let descriptor = view::header(m, &local.ty);
+                    let _ = writeln!(em.out, "  %slice{i} = alloca {descriptor}");
+                    let _ = writeln!(em.out, "  store {descriptor} %p{i}, ptr %slice{i}");
+                    let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
+                }
+                abi::ParamAbi::Direct => {
+                    em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &format!("%p{i}"));
+                }
             }
         }
     }

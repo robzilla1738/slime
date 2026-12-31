@@ -53,7 +53,7 @@ fn slime_bin() -> &'static str {
 }
 
 fn std_text_path() -> String {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let raw = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("std")
@@ -61,7 +61,8 @@ fn std_text_path() -> String {
         .canonicalize()
         .expect("std/text path")
         .display()
-        .to_string()
+        .to_string();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/")
 }
 
 fn run_pkg_backend(src: &str, label: &str, backend: &str) {

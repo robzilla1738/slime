@@ -80,6 +80,16 @@ class Verdicts(unittest.TestCase):
             source = f'pub fn main() {{ assert {guard} "a,b".split(",").len() == 2usize }}'
             self.assertTrue(verify.source_issues(row, source), source)
 
+    def test_spec_evidence_requires_real_files_and_valid_kind(self):
+        table = verify.load_table()
+        ev = table["spec_evidence"][0]
+        bad = dict(ev, kind="handwave", reason="  ", evidence=["../escape", "/abs/path", "no/such/file.rs"])
+        table["spec_evidence"].extend([dict(ev), bad, dict(ev, rule="99#9")])
+        with patch.object(verify, "load_table", return_value=table):
+            errors = verify.validate(check_docs=False)
+        for phrase in ("duplicate rule", "unknown spec rule", "kind must be one of", "missing reason", "../escape", "/abs/path", "no/such/file.rs"):
+            self.assertTrue(any(phrase in message for message in errors), (phrase, errors))
+
 
 if __name__ == "__main__":
     unittest.main()

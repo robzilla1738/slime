@@ -35,7 +35,22 @@ impl Drop for TmpDir {
 }
 
 fn nightly_bin(tool: &str) -> Option<PathBuf> {
+    let list = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["toolchain", "list"])
+        .output()
+        .ok()?;
+    if !list.status.success()
+        || !String::from_utf8_lossy(&list.stdout).lines().any(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|t| t == "nightly" || t.starts_with("nightly-"))
+        })
+    {
+        return None;
+    }
     let out = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
         .args(["which", "--toolchain", "nightly", tool])
         .output()
         .ok()?;
@@ -43,7 +58,15 @@ fn nightly_bin(tool: &str) -> Option<PathBuf> {
         return None;
     }
     let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    p.is_file().then_some(p)
+    if !p.is_file() {
+        return None;
+    }
+    let ok = Command::new(&p)
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    ok.then_some(p)
 }
 
 fn rustc_bin() -> PathBuf {
@@ -222,15 +245,25 @@ pub use leaf_dep::{
             .arg(&shim_rs),
         "compile facade shim staticlib",
     );
-    let dylib_ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
-    let dylib = lib_dir.join(format!("libfacade_crate_slime_shim.{dylib_ext}"));
+    let (dylib_pre, dylib_ext) = if cfg!(target_os = "macos") {
+        ("lib", "dylib")
+    } else if cfg!(windows) {
+        ("", "dll")
+    } else {
+        ("lib", "so")
+    };
+    let dylib = lib_dir.join(format!("{dylib_pre}facade_crate_slime_shim.{dylib_ext}"));
+    let implib = lib_dir.join("facade_crate_slime_shim.lib");
+    let mut cdylib_cmd = Command::new(&rc);
+    cdylib_cmd
+        .args(["--edition=2021", "--crate-type=cdylib", "--crate-name=facade_crate_slime_shim", "--extern"])
+        .arg(format!("facade_crate={}", facade_rlib.display()))
+        .args(["-L", &format!("dependency={}", tmp.0.display())]);
+    if cfg!(windows) {
+        cdylib_cmd.arg(format!("-Clink-arg=/IMPLIB:{}", implib.display()));
+    }
     run_ok(
-        Command::new(&rc)
-            .args(["--edition=2021", "--crate-type=cdylib", "--crate-name=facade_crate_slime_shim", "--extern"])
-            .arg(format!("facade_crate={}", facade_rlib.display()))
-            .args(["-L", &format!("dependency={}", tmp.0.display()), "-o"])
-            .arg(&dylib)
-            .arg(&shim_rs),
+        cdylib_cmd.arg("-o").arg(&dylib).arg(&shim_rs),
         "compile facade shim cdylib",
     );
 
@@ -253,17 +286,26 @@ int main(void) {
 "#,
     )
     .expect("write driver.c");
-    let exe = tmp.0.join("driver");
-    run_ok(
-        Command::new("cc")
-            .args(["-std=c11", "-o"])
-            .arg(&exe)
-            .arg(&driver_c)
-            .arg(&dylib)
-            .arg(format!("-Wl,-rpath,{}", lib_dir.display())),
-        "compile C driver",
-    );
-    run_ok(&mut Command::new(&exe), "run C driver");
+    let exe = tmp.0.join(if cfg!(windows) { "driver.exe" } else { "driver" });
+    let mut cc_cmd = Command::new(if cfg!(windows) { "clang" } else { "cc" });
+    cc_cmd
+        .args(["-std=c11", "-o"])
+        .arg(&exe)
+        .arg(&driver_c)
+        .arg(if cfg!(windows) { &implib } else { &dylib });
+    if !cfg!(windows) {
+        cc_cmd.arg(format!("-Wl,-rpath,{}", lib_dir.display()));
+    }
+    run_ok(&mut cc_cmd, "compile C driver");
+    let mut run_cmd = Command::new(&exe);
+    if cfg!(windows) {
+        let cur = std::env::var_os("PATH").unwrap_or_default();
+        let mut p = std::ffi::OsString::from(lib_dir.as_os_str());
+        p.push(";");
+        p.push(cur);
+        run_cmd.env("PATH", p);
+    }
+    run_ok(&mut run_cmd, "run C driver");
 }
 
 #[test]
@@ -415,7 +457,7 @@ fn doc_hidden_skipped_and_missing_reexports_emit_per_item_codes() {
 
 #[test]
 fn discover_dep_rustdoc_jsons_resolves_offline_cargo_graph() {
-    if nightly_bin("rustdoc").is_none() {
+    if nightly_bin("rustdoc").is_none() || nightly_bin("cargo").is_none() {
         eprintln!("SKIP: nightly rustdoc not installed");
         return;
     }
@@ -603,15 +645,25 @@ fn explicit_reexport_shadows_glob_and_case_collisions_get_unique_c_syms() {
     fs::write(&shim_rs, &bound.shim_lib_rs).expect("write shim");
     let lib_dir = tmp.0.join("lib");
     fs::create_dir_all(&lib_dir).expect("mkdir lib");
-    let dylib_ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
-    let dylib = lib_dir.join(format!("libfacade_s_slime_shim.{dylib_ext}"));
+    let (dylib_pre, dylib_ext) = if cfg!(target_os = "macos") {
+        ("lib", "dylib")
+    } else if cfg!(windows) {
+        ("", "dll")
+    } else {
+        ("lib", "so")
+    };
+    let dylib = lib_dir.join(format!("{dylib_pre}facade_s_slime_shim.{dylib_ext}"));
+    let implib = lib_dir.join("facade_s_slime_shim.lib");
+    let mut cdylib_cmd = Command::new(&rc);
+    cdylib_cmd
+        .args(["--edition=2021", "--crate-type=cdylib", "--crate-name=facade_s_slime_shim", "--extern"])
+        .arg(format!("facade_s={}", f_rlib.display()))
+        .args(["-L", &format!("dependency={}", tmp.0.display())]);
+    if cfg!(windows) {
+        cdylib_cmd.arg(format!("-Clink-arg=/IMPLIB:{}", implib.display()));
+    }
     run_ok(
-        Command::new(&rc)
-            .args(["--edition=2021", "--crate-type=cdylib", "--crate-name=facade_s_slime_shim", "--extern"])
-            .arg(format!("facade_s={}", f_rlib.display()))
-            .args(["-L", &format!("dependency={}", tmp.0.display()), "-o"])
-            .arg(&dylib)
-            .arg(&shim_rs),
+        cdylib_cmd.arg("-o").arg(&dylib).arg(&shim_rs),
         "compile shadow shim cdylib",
     );
     let driver = tmp.0.join("driver.c");
@@ -635,17 +687,26 @@ int main(void) {
 "#,
     )
     .expect("write driver");
-    let exe = tmp.0.join("driver");
-    run_ok(
-        Command::new("cc")
-            .args(["-std=c11", "-o"])
-            .arg(&exe)
-            .arg(&driver)
-            .arg(&dylib)
-            .arg(format!("-Wl,-rpath,{}", lib_dir.display())),
-        "compile shadow driver",
-    );
-    run_ok(&mut Command::new(&exe), "run shadow driver");
+    let exe = tmp.0.join(if cfg!(windows) { "driver.exe" } else { "driver" });
+    let mut cc_cmd = Command::new(if cfg!(windows) { "clang" } else { "cc" });
+    cc_cmd
+        .args(["-std=c11", "-o"])
+        .arg(&exe)
+        .arg(&driver)
+        .arg(if cfg!(windows) { &implib } else { &dylib });
+    if !cfg!(windows) {
+        cc_cmd.arg(format!("-Wl,-rpath,{}", lib_dir.display()));
+    }
+    run_ok(&mut cc_cmd, "compile shadow driver");
+    let mut run_cmd = Command::new(&exe);
+    if cfg!(windows) {
+        let cur = std::env::var_os("PATH").unwrap_or_default();
+        let mut p = std::ffi::OsString::from(lib_dir.as_os_str());
+        p.push(";");
+        p.push(cur);
+        run_cmd.env("PATH", p);
+    }
+    run_ok(&mut run_cmd, "run shadow driver");
 }
 
 #[test]

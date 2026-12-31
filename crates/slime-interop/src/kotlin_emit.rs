@@ -59,10 +59,45 @@ fn is_jni_scalar(ty: &AbiType) -> bool {
     )
 }
 
+fn is_jni_slice_elem(ty: &AbiType) -> bool {
+    matches!(
+        ty,
+        AbiType::I8
+            | AbiType::U8
+            | AbiType::Bool
+            | AbiType::I16
+            | AbiType::U16
+            | AbiType::I32
+            | AbiType::U32
+            | AbiType::I64
+            | AbiType::U64
+            | AbiType::F32
+            | AbiType::F64
+    )
+}
+
 fn validate_jni_struct_field(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError> {
     fn check(module: &ExportModule, ty: &AbiType, visiting: &mut Vec<(u8, usize)>) -> Result<(), AbiError> {
         match ty {
             t if is_jni_scalar(t) => Ok(()),
+            AbiType::Str | AbiType::Handle(_) => Ok(()),
+            AbiType::Slice { elem, .. } => {
+                if is_jni_slice_elem(elem) {
+                    Ok(())
+                } else {
+                    Err(AbiError::InvalidSliceElement {
+                        detail: format!("Kotlin/JNI emitter does not yet support slice element {elem:?}"),
+                    })
+                }
+            }
+            AbiType::Array(elem, len) => {
+                if i32::try_from(*len).is_err() {
+                    return Err(AbiError::InvalidSliceElement {
+                        detail: format!("Kotlin/JNI emitter array length {len} exceeds JNI jsize max"),
+                    });
+                }
+                check(module, elem, visiting)
+            }
             AbiType::Enum(id) => {
                 if module.enums[id.0].is_unit_only() {
                     return Ok(());
@@ -161,22 +196,15 @@ fn validate_jni_type(module: &ExportModule, ty: &AbiType, is_return: bool) -> Re
             }
             Ok(())
         }
-        AbiType::Slice { elem, .. } => match elem.as_ref() {
-            AbiType::I8
-            | AbiType::U8
-            | AbiType::Bool
-            | AbiType::I16
-            | AbiType::U16
-            | AbiType::I32
-            | AbiType::U32
-            | AbiType::I64
-            | AbiType::U64
-            | AbiType::F32
-            | AbiType::F64 => Ok(()),
-            other => Err(AbiError::InvalidSliceElement {
-                detail: format!("Kotlin/JNI emitter does not yet support slice element {other:?}"),
-            }),
-        },
+        AbiType::Slice { elem, .. } => {
+            if is_jni_slice_elem(elem) {
+                Ok(())
+            } else {
+                Err(AbiError::InvalidSliceElement {
+                    detail: format!("Kotlin/JNI emitter does not yet support slice element {elem:?}"),
+                })
+            }
+        }
         other => Err(AbiError::InvalidSliceElement {
             detail: format!("Kotlin/JNI emitter does not yet support ABI type {other:?}"),
         }),
@@ -262,6 +290,7 @@ fn collect_jni_composites(module: &ExportModule) -> Vec<AbiType> {
                     out.push(ty.clone());
                 }
             }
+            AbiType::Array(elem, _) => visit(module, elem, seen, out),
             AbiType::Callback { .. } | AbiType::AsyncCompletion { .. } => {
                 let key = format!("Slime{}", module.mangle_type_name(ty));
                 if seen.insert(key) {
@@ -592,13 +621,37 @@ pub fn emit_kotlin_package(
     let _ = writeln!(jni_c, "/* Generated C11 JNI bridge for module `{}`. Zero-copy via GetDirectBufferAddress. */", module.name);
     jni_c.push_str("#include <jni.h>\n#include <stdatomic.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n");
     let _ = writeln!(jni_c, "#include \"{}.h\"\n", module.name);
-    let needs_utf8 = module
-        .functions
-        .iter()
-        .any(|f| f.params.iter().any(|p| matches!(p.ty, AbiType::Str)));
+    let needs_utf8_param = module.functions.iter().any(|f| {
+        f.params.iter().any(|p| jni_type_contains(module, &p.ty, &|t| matches!(t, AbiType::Str)))
+    });
+    let needs_str_ret = module.functions.iter().any(|f| {
+        jni_is_composite(module, &f.ret)
+            && jni_type_contains(module, &f.ret, &|t| matches!(t, AbiType::Str))
+    });
+    let needs_tmp = module.functions.iter().any(|f| {
+        f.params.iter().any(|p| {
+            jni_is_composite(module, &p.ty)
+                && jni_type_contains(module, &p.ty, &|t| matches!(t, AbiType::Str))
+        })
+    });
+    let needs_slice_param = module.functions.iter().any(|f| {
+        f.params.iter().any(|p| {
+            matches!(p.ty, AbiType::Slice { .. })
+                || (jni_is_composite(module, &p.ty)
+                    && jni_type_contains(module, &p.ty, &|t| matches!(t, AbiType::Slice { .. })))
+        })
+    });
+    let needs_slice_ret = module.functions.iter().any(|f| {
+        jni_is_composite(module, &f.ret)
+            && jni_type_contains(module, &f.ret, &|t| matches!(t, AbiType::Slice { .. }))
+    });
     let mut param_composites = std::collections::BTreeSet::new();
     let mut ret_composites = std::collections::BTreeSet::new();
     fn mark_composites(module: &ExportModule, ty: &AbiType, out: &mut std::collections::BTreeSet<String>) {
+        if let AbiType::Array(elem, _) = ty {
+            mark_composites(module, elem, out);
+            return;
+        }
         if !jni_is_composite(module, ty) {
             return;
         }
@@ -648,7 +701,7 @@ pub fn emit_kotlin_package(
          \x20   }\n\
          }\n\n",
     );
-    if needs_utf8 {
+    if needs_utf8_param {
         jni_c.push_str(
             "static jbyteArray slime_jni_utf8_bytes(JNIEnv *env, jstring s) {\n\
              \x20   if (!s) return NULL;\n\
@@ -669,6 +722,69 @@ pub fn emit_kotlin_package(
              }\n\n",
         );
     }
+    if needs_tmp {
+        jni_c.push_str(
+            "typedef struct SlimeJniTmpList { void **ptrs; size_t len; size_t cap; } SlimeJniTmpList;\n\
+             static int slime_jni_tmp_push(SlimeJniTmpList *t, void *p) {\n\
+             \x20   if (!t || !p) return 0;\n\
+             \x20   if (t->len == t->cap) {\n\
+             \x20       size_t ncap = t->cap == 0u ? 8u : t->cap * 2u;\n\
+             \x20       if (ncap < t->cap || ncap > SIZE_MAX / sizeof(void *)) return 0;\n\
+             \x20       void **nptrs = (void **)realloc(t->ptrs, ncap * sizeof(void *));\n\
+             \x20       if (!nptrs) return 0;\n\
+             \x20       t->ptrs = nptrs; t->cap = ncap;\n\
+             \x20   }\n\
+             \x20   t->ptrs[t->len++] = p;\n\
+             \x20   return 1;\n\
+             }\n\
+             static void slime_jni_tmp_free(SlimeJniTmpList *t) {\n\
+             \x20   if (!t) return;\n\
+             \x20   for (size_t i = 0u; i < t->len; i++) free(t->ptrs[i]);\n\
+             \x20   free(t->ptrs);\n\
+             \x20   t->ptrs = NULL; t->len = 0u; t->cap = 0u;\n\
+             }\n\
+             static int slime_jni_str_to_c(JNIEnv *env, jstring s, SlimeStr *out, SlimeJniTmpList *tmp) {\n\
+             \x20   out->ptr = NULL; out->len = 0u;\n\
+             \x20   if (!s) return 1;\n\
+             \x20   jbyteArray arr = slime_jni_utf8_bytes(env, s);\n\
+             \x20   if (!arr) return (*env)->ExceptionCheck(env) ? 0 : 1;\n\
+             \x20   jsize len = (*env)->GetArrayLength(env, arr);\n\
+             \x20   if (len <= 0) { (*env)->DeleteLocalRef(env, arr); return 1; }\n\
+             \x20   char *buf = (char *)malloc((size_t)len);\n\
+             \x20   if (!buf) { (*env)->DeleteLocalRef(env, arr); return 0; }\n\
+             \x20   (*env)->GetByteArrayRegion(env, arr, 0, len, (jbyte *)buf);\n\
+             \x20   (*env)->DeleteLocalRef(env, arr);\n\
+             \x20   if ((*env)->ExceptionCheck(env) || !slime_jni_tmp_push(tmp, buf)) { free(buf); return 0; }\n\
+             \x20   out->ptr = buf; out->len = (size_t)len;\n\
+             \x20   return 1;\n\
+             }\n\n",
+        );
+    }
+    if needs_slice_param {
+        jni_c.push_str(
+            "static int slime_jni_slice_to_c(JNIEnv *env, jobject bb, size_t esz, void **out_ptr, size_t *out_len) {\n\
+             \x20   *out_ptr = NULL; *out_len = 0u;\n\
+             \x20   if (!bb) return 1;\n\
+             \x20   void *p = (*env)->GetDirectBufferAddress(env, bb);\n\
+             \x20   jlong cap = (*env)->GetDirectBufferCapacity(env, bb);\n\
+             \x20   if (!p || cap < 0) { slime_jni_throw_iae(env, \"zero-copy Slime slice requires a direct ByteBuffer\"); return 0; }\n\
+             \x20   if (esz == 0u || (uint64_t)cap > (uint64_t)SIZE_MAX) { slime_jni_throw_iae(env, \"slice byte length overflow\"); return 0; }\n\
+             \x20   if (((uint64_t)cap % (uint64_t)esz) != 0u) { slime_jni_throw_iae(env, \"slice byte length is not a multiple of element size\"); return 0; }\n\
+             \x20   if (cap > 0 && ((uintptr_t)p % esz) != 0u) { slime_jni_throw_iae(env, \"slice direct ByteBuffer pointer is misaligned\"); return 0; }\n\
+             \x20   *out_ptr = p; *out_len = (size_t)cap / esz;\n\
+             \x20   return 1;\n\
+             }\n\n",
+        );
+    }
+    if needs_slice_ret {
+        jni_c.push_str(
+            "static jobject slime_jni_slice_from_c(JNIEnv *env, const void *ptr, size_t len, size_t esz) {\n\
+             \x20   if (!ptr || len == 0u) return NULL;\n\
+             \x20   if (esz == 0u || len > (size_t)0x7fffffffffffffffULL / esz) { slime_jni_throw_iae(env, \"slice byte length overflow\"); return NULL; }\n\
+             \x20   return (*env)->NewDirectByteBuffer(env, (void *)(uintptr_t)ptr, (jlong)(len * esz));\n\
+             }\n\n",
+        );
+    }
     let addr_jname = format!("Java_{jni_pkg}_{jni_cls}_directBufferAddress");
     let _ = writeln!(
         jni_c,
@@ -684,6 +800,36 @@ pub fn emit_kotlin_package(
     let needs_cb_ctx = composites
         .iter()
         .any(|c| matches!(c, AbiType::Callback { .. } | AbiType::AsyncCompletion { .. }));
+    if needs_cb_ctx || needs_str_ret {
+        jni_c.push_str(
+            "static jstring slime_jni_utf8_from_bytes(JNIEnv *env, const uint8_t *ptr, size_t len) {\n\
+             \x20   if (!ptr || len == 0u) return NULL;\n\
+             \x20   if (len > (size_t)0x7fffffffu) { slime_jni_throw_iae(env, \"UTF-8 string exceeds JNI limit\"); return NULL; }\n\
+             \x20   jbyteArray bytes = (*env)->NewByteArray(env, (jsize)len);\n\
+             \x20   if (!bytes) return NULL;\n\
+             \x20   (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte *)ptr);\n\
+             \x20   jclass sc = (*env)->FindClass(env, \"java/lang/String\");\n\
+             \x20   if (!sc) { (*env)->DeleteLocalRef(env, bytes); return NULL; }\n\
+             \x20   jmethodID mid = (*env)->GetMethodID(env, sc, \"<init>\", \"([BLjava/lang/String;)V\");\n\
+             \x20   jstring cs = (*env)->NewStringUTF(env, \"UTF-8\");\n\
+             \x20   jstring out = NULL;\n\
+             \x20   if (mid && cs) out = (jstring)(*env)->NewObject(env, sc, mid, bytes, cs);\n\
+             \x20   if (cs) (*env)->DeleteLocalRef(env, cs);\n\
+             \x20   (*env)->DeleteLocalRef(env, sc);\n\
+             \x20   (*env)->DeleteLocalRef(env, bytes);\n\
+             \x20   if ((*env)->ExceptionCheck(env)) { if (out) (*env)->DeleteLocalRef(env, out); return NULL; }\n\
+             \x20   return out;\n\
+             }\n\n",
+        );
+    }
+    if needs_str_ret {
+        jni_c.push_str(
+            "static jstring slime_jni_str_from_c(JNIEnv *env, SlimeStr s) {\n\
+             \x20   if (!s.ptr || s.len == 0u) return (*env)->NewStringUTF(env, \"\");\n\
+             \x20   return slime_jni_utf8_from_bytes(env, (const uint8_t *)s.ptr, s.len);\n\
+             }\n\n",
+        );
+    }
     if needs_cb_ctx {
         jni_c.push_str(
             "/* Single-ownership contract: caller must invoke drop_ctx at most once.\n\
@@ -716,26 +862,12 @@ pub fn emit_kotlin_package(
              \x20   if (!c) return;\n\
              \x20   if (atomic_exchange_explicit(&c->dropped, 1, memory_order_acq_rel) != 0) return;\n\
              \x20   slime_jni_cb_release(c);\n\
-             }\n\
-             static jstring slime_jni_utf8_from_bytes(JNIEnv *env, const uint8_t *ptr, size_t len) {\n\
-             \x20   if (!ptr || len == 0u || len > (size_t)0x7fffffffu) return NULL;\n\
-             \x20   jbyteArray bytes = (*env)->NewByteArray(env, (jsize)len);\n\
-             \x20   if (!bytes) return NULL;\n\
-             \x20   (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte *)ptr);\n\
-             \x20   jclass sc = (*env)->FindClass(env, \"java/lang/String\");\n\
-             \x20   if (!sc) { (*env)->DeleteLocalRef(env, bytes); return NULL; }\n\
-             \x20   jmethodID mid = (*env)->GetMethodID(env, sc, \"<init>\", \"([BLjava/lang/String;)V\");\n\
-             \x20   jstring cs = (*env)->NewStringUTF(env, \"UTF-8\");\n\
-             \x20   jstring out = NULL;\n\
-             \x20   if (mid && cs) out = (jstring)(*env)->NewObject(env, sc, mid, bytes, cs);\n\
-             \x20   if (cs) (*env)->DeleteLocalRef(env, cs);\n\
-             \x20   (*env)->DeleteLocalRef(env, sc);\n\
-             \x20   (*env)->DeleteLocalRef(env, bytes);\n\
-             \x20   if ((*env)->ExceptionCheck(env)) { if (out) (*env)->DeleteLocalRef(env, out); return NULL; }\n\
-             \x20   return out;\n\
              }\n\n",
         );
     }
+    let tmp_param = if needs_tmp { ", SlimeJniTmpList *tmp" } else { "" };
+    let tmp_arg = if needs_tmp { ", tmp" } else { "" };
+    let tmp_call = if needs_tmp { ", &_tmp" } else { "" };
     for cty in &composites {
         let name = jni_record_c_name(module, cty);
         let cls_sig = format!("{pkg_slash}/{jni_cls_name}${name}");
@@ -801,7 +933,10 @@ pub fn emit_kotlin_package(
                     jni_c.push_str("    if ((*env)->ExceptionCheck(env)) res = 0;\n");
                     jni_c.push_str("    if (detached) (*c->vm)->DetachCurrentThread(c->vm);\n    slime_jni_cb_release(c);\n    return res;\n}\n\n");
                 }
-                let _ = writeln!(jni_c, "static int slime_jni_to_c_{name}(JNIEnv *env, jobject obj, {name} *out) {{");
+                let _ = writeln!(jni_c, "static int slime_jni_to_c_{name}(JNIEnv *env, jobject obj, {name} *out{tmp_param}) {{");
+                if needs_tmp {
+                    jni_c.push_str("    (void)tmp;\n");
+                }
                 jni_c.push_str("    memset(out, 0, sizeof(*out));\n");
                 jni_c.push_str("    if (!obj) return 1;\n");
                 jni_c.push_str("    SlimeJniCbCtx *c = (SlimeJniCbCtx *)calloc(1u, sizeof(*c));\n");
@@ -840,7 +975,10 @@ pub fn emit_kotlin_package(
                 jni_c.push_str("    if (msg) (*env)->DeleteLocalRef(env, msg);\n");
                 jni_c.push_str("    if (arr) (*env)->DeleteLocalRef(env, arr);\n");
                 jni_c.push_str("    if (detached) (*c->vm)->DetachCurrentThread(c->vm);\n    slime_jni_cb_release(c);\n}\n\n");
-                let _ = writeln!(jni_c, "static int slime_jni_to_c_{name}(JNIEnv *env, jobject obj, {name} *out) {{");
+                let _ = writeln!(jni_c, "static int slime_jni_to_c_{name}(JNIEnv *env, jobject obj, {name} *out{tmp_param}) {{");
+                if needs_tmp {
+                    jni_c.push_str("    (void)tmp;\n");
+                }
                 jni_c.push_str("    memset(out, 0, sizeof(*out));\n");
                 jni_c.push_str("    if (!obj) return 1;\n");
                 jni_c.push_str("    SlimeJniCbCtx *c = (SlimeJniCbCtx *)calloc(1u, sizeof(*c));\n");
@@ -895,11 +1033,15 @@ pub fn emit_kotlin_package(
             _ => {}
         }
         if param_composites.contains(&name) {
-            let _ = writeln!(jni_c, "static int slime_jni_to_c_{name}(JNIEnv *env, jobject obj, {name} *out) {{");
+            let _ = writeln!(jni_c, "static int slime_jni_to_c_{name}(JNIEnv *env, jobject obj, {name} *out{tmp_param}) {{");
+            if needs_tmp {
+                jni_c.push_str("    (void)tmp;\n");
+            }
             jni_c.push_str("    memset(out, 0, sizeof(*out));\n");
             let _ = writeln!(jni_c, "    if (!obj) {{ slime_jni_throw_iae(env, \"null {name}\"); return 0; }}");
             jni_c.push_str("    jclass cls = (*env)->GetObjectClass(env, obj);\n");
             jni_c.push_str("    if (!cls) return 0;\n");
+            let in_struct = matches!(cty, AbiType::Struct(_));
             for (jf, cf, fty, guard) in &fields {
                 let fsig = jni_field_sig(module, &pkg_slash, &jni_cls_name, fty);
                 if let Some(t) = guard {
@@ -914,21 +1056,16 @@ pub fn emit_kotlin_package(
                 }
                 let _ = writeln!(jni_c, "        jfieldID fid = (*env)->GetFieldID(env, cls, \"{jf}\", \"{fsig}\");");
                 jni_c.push_str("        if (!fid) { (*env)->DeleteLocalRef(env, cls); return 0; }\n");
-                if jni_is_composite(module, fty) {
-                    let sub_name = jni_record_c_name(module, fty);
-                    jni_c.push_str("        jobject sub = (*env)->GetObjectField(env, obj, fid);\n");
-                    let _ = writeln!(jni_c, "        int ok = slime_jni_to_c_{sub_name}(env, sub, &out->{cf});");
-                    jni_c.push_str("        if (sub) (*env)->DeleteLocalRef(env, sub);\n");
-                    jni_c.push_str("        if (!ok) { (*env)->DeleteLocalRef(env, cls); return 0; }\n");
-                } else {
-                    let getter = jni_field_getter(fty);
-                    let c_ty = c_scalar_cast(fty);
-                    if matches!(fty, AbiType::Bool) {
-                        let _ = writeln!(jni_c, "        out->{cf} = (uint8_t)((*env)->{getter}(env, obj, fid) != JNI_FALSE ? 1u : 0u);");
-                    } else {
-                        let _ = writeln!(jni_c, "        out->{cf} = ({c_ty})(*env)->{getter}(env, obj, fid);");
-                    }
-                }
+                emit_jni_field_to_c(
+                    module,
+                    &mut jni_c,
+                    fty,
+                    &format!("out->{cf}"),
+                    in_struct,
+                    tmp_arg,
+                    "        ",
+                    "(*env)->DeleteLocalRef(env, cls); return 0;",
+                );
                 jni_c.push_str("    }\n");
             }
             if let AbiType::Enum(id) = cty {
@@ -947,6 +1084,7 @@ pub fn emit_kotlin_package(
             jni_c.push_str("    if (!ctor) { (*env)->DeleteLocalRef(env, cls); return NULL; }\n");
             jni_c.push_str("    jobject obj = (*env)->NewObject(env, cls, ctor);\n");
             jni_c.push_str("    if (!obj) { (*env)->DeleteLocalRef(env, cls); return NULL; }\n");
+            let in_struct = matches!(cty, AbiType::Struct(_));
             for (jf, cf, fty, guard) in &fields {
                 let fsig = jni_field_sig(module, &pkg_slash, &jni_cls_name, fty);
                 if let Some(t) = guard {
@@ -961,22 +1099,17 @@ pub fn emit_kotlin_package(
                 }
                 let _ = writeln!(jni_c, "        jfieldID fid = (*env)->GetFieldID(env, cls, \"{jf}\", \"{fsig}\");");
                 jni_c.push_str("        if (!fid) { (*env)->DeleteLocalRef(env, obj); (*env)->DeleteLocalRef(env, cls); return NULL; }\n");
-                if jni_is_composite(module, fty) {
-                    let sub_name = jni_record_c_name(module, fty);
-                    let _ = writeln!(jni_c, "        jobject sub = slime_jni_from_c_{sub_name}(env, val.{cf});");
-                    jni_c.push_str("        if (!sub) { (*env)->DeleteLocalRef(env, obj); (*env)->DeleteLocalRef(env, cls); return NULL; }\n");
-                    jni_c.push_str("        (*env)->SetObjectField(env, obj, fid, sub);\n");
-                    jni_c.push_str("        (*env)->DeleteLocalRef(env, sub);\n");
-                } else {
-                    let setter = jni_field_setter(fty);
-                    let j_ty = jni_c_type(module, fty);
-                    let val_expr = if matches!(fty, AbiType::Bool) {
-                        format!("(jboolean)(val.{cf} ? JNI_TRUE : JNI_FALSE)")
-                    } else {
-                        format!("({j_ty})val.{cf}")
-                    };
-                    let _ = writeln!(jni_c, "        (*env)->{setter}(env, obj, fid, {val_expr});");
-                }
+                emit_jni_field_from_c(
+                    module,
+                    &pkg_slash,
+                    &jni_cls_name,
+                    &mut jni_c,
+                    fty,
+                    &format!("val.{cf}"),
+                    in_struct,
+                    "        ",
+                    "(*env)->DeleteLocalRef(env, obj); (*env)->DeleteLocalRef(env, cls); return NULL;",
+                );
                 jni_c.push_str("    }\n");
             }
             jni_c.push_str("    (*env)->DeleteLocalRef(env, cls);\n    return obj;\n}\n\n");
@@ -999,27 +1132,28 @@ pub fn emit_kotlin_package(
         };
         let _ = writeln!(jni_c, "JNIEXPORT {jret} JNICALL {jname}({}) {{", c_params.join(", "));
         jni_c.push_str("    (void)env; (void)cls;\n");
+        if needs_tmp {
+            jni_c.push_str("    SlimeJniTmpList _tmp = { NULL, 0u, 0u };\n");
+        }
         let mut call_args = Vec::new();
         let mut str_cleanups = Vec::new();
         for p in &f.params {
             match &p.ty {
                 AbiType::Slice { elem, mutable } => {
                     let sname = format!("Slime{}", module.mangle_type_name(&p.ty));
-                    let _ = writeln!(jni_c, "    void *_ptr_{} = NULL;", p.name);
-                    let _ = writeln!(jni_c, "    jlong _cap_{} = 0;", p.name);
-                    let _ = writeln!(jni_c, "    if ({name}) {{", name = p.name);
-                    let _ = writeln!(jni_c, "        _ptr_{} = (*env)->GetDirectBufferAddress(env, {name});", p.name, name = p.name);
-                    let _ = writeln!(jni_c, "        _cap_{} = (*env)->GetDirectBufferCapacity(env, {name});", p.name, name = p.name);
-                    let _ = writeln!(jni_c, "        if (!_ptr_{} || _cap_{} < 0) {{", p.name, p.name);
-                    for name in &str_cleanups {
-                        let _ = writeln!(jni_c, "            if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
-                        let _ = writeln!(jni_c, "            if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
-                    }
-                    let _ = writeln!(jni_c, "            slime_jni_throw_iae(env, \"zero-copy Slime slice requires a direct ByteBuffer\");");
-                    let _ = writeln!(jni_c, "            return{default_ret};");
-                    jni_c.push_str("        }\n    }\n");
                     let esz = elem_size_hint(elem);
-                    let _ = writeln!(jni_c, "    size_t _len_{} = _cap_{} > 0 ? (size_t)_cap_{} / {esz}u : 0u;", p.name, p.name, p.name);
+                    let _ = writeln!(jni_c, "    void *_ptr_{} = NULL;", p.name);
+                    let _ = writeln!(jni_c, "    size_t _len_{} = 0u;", p.name);
+                    let _ = writeln!(jni_c, "    if (!slime_jni_slice_to_c(env, {}, {esz}u, &_ptr_{}, &_len_{})) {{", p.name, p.name, p.name);
+                    for name in &str_cleanups {
+                        let _ = writeln!(jni_c, "        if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
+                        let _ = writeln!(jni_c, "        if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
+                    }
+                    if needs_tmp {
+                        jni_c.push_str("        slime_jni_tmp_free(&_tmp);\n");
+                    }
+                    let _ = writeln!(jni_c, "        return{default_ret};");
+                    jni_c.push_str("    }\n");
                     let cast = if *mutable { "" } else { "const " };
                     let _ = writeln!(jni_c, "    {sname} _slice_{} = {{ ({cast}{} *)_ptr_{}, _len_{} }};", p.name, c_elem_hint(elem), p.name, p.name);
                     call_args.push(format!("_slice_{}", p.name));
@@ -1027,10 +1161,13 @@ pub fn emit_kotlin_package(
                 t if jni_is_composite(module, t) => {
                     let sname = jni_record_c_name(module, t);
                     let _ = writeln!(jni_c, "    {sname} _st_{};", p.name);
-                    let _ = writeln!(jni_c, "    if (!slime_jni_to_c_{sname}(env, {}, &_st_{})) {{", p.name, p.name);
+                    let _ = writeln!(jni_c, "    if (!slime_jni_to_c_{sname}(env, {}, &_st_{}{tmp_call})) {{", p.name, p.name);
                     for name in &str_cleanups {
                         let _ = writeln!(jni_c, "        if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
                         let _ = writeln!(jni_c, "        if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
+                    }
+                    if needs_tmp {
+                        jni_c.push_str("        slime_jni_tmp_free(&_tmp);\n");
                     }
                     let _ = writeln!(jni_c, "        return{default_ret};");
                     jni_c.push_str("    }\n");
@@ -1043,6 +1180,9 @@ pub fn emit_kotlin_package(
                         let _ = writeln!(jni_c, "        if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
                         let _ = writeln!(jni_c, "        if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
                     }
+                    if needs_tmp {
+                        jni_c.push_str("        slime_jni_tmp_free(&_tmp);\n");
+                    }
                     let _ = writeln!(jni_c, "        return{default_ret};");
                     jni_c.push_str("    }\n");
                     let _ = writeln!(jni_c, "    jsize _sl_{} = _sarr_{} ? (*env)->GetArrayLength(env, _sarr_{}) : 0;", p.name, p.name, p.name);
@@ -1053,12 +1193,16 @@ pub fn emit_kotlin_package(
                         let _ = writeln!(jni_c, "        if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
                         let _ = writeln!(jni_c, "        if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
                     }
+                    if needs_tmp {
+                        jni_c.push_str("        slime_jni_tmp_free(&_tmp);\n");
+                    }
                     let _ = writeln!(jni_c, "        return{default_ret};");
                     jni_c.push_str("    }\n");
                     let _ = writeln!(jni_c, "    size_t _slen_{} = _s_{} ? (size_t)_sl_{} : 0u;", p.name, p.name, p.name);
                     call_args.push(format!("(SlimeStr){{ (const char *)_s_{}, _slen_{} }}", p.name, p.name));
                     str_cleanups.push(p.name.clone());
                 }
+                AbiType::Handle(hid) => call_args.push(format!("({}){{ (uint32_t){} }}", module.handles[hid.0].name, p.name)),
                 _ => call_args.push(p.name.clone()),
             }
         }
@@ -1070,6 +1214,9 @@ pub fn emit_kotlin_package(
                     let _ = writeln!(jni_c, "    if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
                     let _ = writeln!(jni_c, "    if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
                 }
+                if needs_tmp {
+                    jni_c.push_str("    slime_jni_tmp_free(&_tmp);\n");
+                }
             }
             t if jni_is_composite(module, t) => {
                 let sname = jni_record_c_name(module, t);
@@ -1078,13 +1225,31 @@ pub fn emit_kotlin_package(
                     let _ = writeln!(jni_c, "    if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
                     let _ = writeln!(jni_c, "    if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
                 }
-                let _ = writeln!(jni_c, "    return slime_jni_from_c_{sname}(env, _ret_c);");
+                let _ = writeln!(jni_c, "    jobject _ret_obj = slime_jni_from_c_{sname}(env, _ret_c);");
+                if needs_tmp {
+                    jni_c.push_str("    slime_jni_tmp_free(&_tmp);\n");
+                }
+                jni_c.push_str("    return _ret_obj;\n");
+            }
+            AbiType::Handle(_) => {
+                let _ = writeln!(jni_c, "    {jret} _ret = ({jret})(uint64_t)({call}).id;");
+                for name in &str_cleanups {
+                    let _ = writeln!(jni_c, "    if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
+                    let _ = writeln!(jni_c, "    if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
+                }
+                if needs_tmp {
+                    jni_c.push_str("    slime_jni_tmp_free(&_tmp);\n");
+                }
+                jni_c.push_str("    return _ret;\n");
             }
             _ => {
                 let _ = writeln!(jni_c, "    {jret} _ret = ({jret})({call});");
                 for name in &str_cleanups {
                     let _ = writeln!(jni_c, "    if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
                     let _ = writeln!(jni_c, "    if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
+                }
+                if needs_tmp {
+                    jni_c.push_str("    slime_jni_tmp_free(&_tmp);\n");
                 }
                 jni_c.push_str("    return _ret;\n");
             }
@@ -1113,6 +1278,17 @@ fn kt_type(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::F64 => "Double".to_owned(),
         AbiType::Str => "String".to_owned(),
         AbiType::Slice { .. } => "ByteBuffer".to_owned(),
+        AbiType::Array(elem, _) => match elem.as_ref() {
+            AbiType::Bool => "BooleanArray".to_owned(),
+            AbiType::I8 | AbiType::U8 => "ByteArray".to_owned(),
+            AbiType::I16 | AbiType::U16 => "ShortArray".to_owned(),
+            AbiType::I32 | AbiType::U32 => "IntArray".to_owned(),
+            AbiType::Enum(id) if module.enums[id.0].is_unit_only() => "IntArray".to_owned(),
+            AbiType::I64 | AbiType::U64 | AbiType::Isize | AbiType::Usize | AbiType::Handle(_) => "LongArray".to_owned(),
+            AbiType::F32 => "FloatArray".to_owned(),
+            AbiType::F64 => "DoubleArray".to_owned(),
+            _ => format!("Array<{}>", kt_type(module, elem)),
+        },
         t if jni_is_composite(module, t) => jni_record_c_name(module, t),
         _ => "Long".to_owned(),
     }
@@ -1131,6 +1307,7 @@ fn java_type(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::F64 => "double".to_owned(),
         AbiType::Str => "String".to_owned(),
         AbiType::Slice { .. } => "ByteBuffer".to_owned(),
+        AbiType::Array(elem, _) => format!("{}[]", java_type(module, elem)),
         t if jni_is_composite(module, t) => jni_record_c_name(module, t),
         _ => "long".to_owned(),
     }
@@ -1162,11 +1339,337 @@ fn jni_field_sig(module: &ExportModule, pkg_slash: &str, jni_cls_name: &str, ty:
         AbiType::I16 | AbiType::U16 => "S".to_owned(),
         AbiType::I32 | AbiType::U32 => "I".to_owned(),
         AbiType::Enum(id) if module.enums[id.0].is_unit_only() => "I".to_owned(),
-        AbiType::I64 | AbiType::U64 | AbiType::Isize | AbiType::Usize => "J".to_owned(),
+        AbiType::I64 | AbiType::U64 | AbiType::Isize | AbiType::Usize | AbiType::Handle(_) => "J".to_owned(),
         AbiType::F32 => "F".to_owned(),
         AbiType::F64 => "D".to_owned(),
+        AbiType::Str => "Ljava/lang/String;".to_owned(),
+        AbiType::Slice { .. } => "Ljava/nio/ByteBuffer;".to_owned(),
+        AbiType::Array(elem, _) => format!("[{}", jni_field_sig(module, pkg_slash, jni_cls_name, elem)),
         t if jni_is_composite(module, t) => format!("L{pkg_slash}/{jni_cls_name}${};", jni_record_c_name(module, t)),
         _ => "J".to_owned(),
+    }
+}
+
+fn jni_type_contains(module: &ExportModule, ty: &AbiType, pred: &impl Fn(&AbiType) -> bool) -> bool {
+    if pred(ty) {
+        return true;
+    }
+    match ty {
+        AbiType::Struct(id) => module.structs[id.0].fields.iter().any(|f| jni_type_contains(module, &f.ty, pred)),
+        AbiType::Enum(id) => module.enums[id.0]
+            .variants
+            .iter()
+            .filter_map(|v| v.payload.as_ref())
+            .any(|p| jni_type_contains(module, p, pred)),
+        AbiType::Tuple(elems) => elems.iter().any(|e| jni_type_contains(module, e, pred)),
+        AbiType::Option(inner) | AbiType::Array(inner, _) => jni_type_contains(module, inner, pred),
+        AbiType::Result { ok, err } => jni_type_contains(module, ok, pred) || jni_type_contains(module, err, pred),
+        _ => false,
+    }
+}
+
+fn jni_prim_array_info(module: &ExportModule, ty: &AbiType) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    match ty {
+        AbiType::Bool => Some(("jbooleanArray", "jboolean", "Boolean", "Boolean")),
+        AbiType::I8 | AbiType::U8 => Some(("jbyteArray", "jbyte", "Byte", "Byte")),
+        AbiType::I16 | AbiType::U16 => Some(("jshortArray", "jshort", "Short", "Short")),
+        AbiType::I32 | AbiType::U32 => Some(("jintArray", "jint", "Int", "Int")),
+        AbiType::Enum(id) if module.enums[id.0].is_unit_only() => Some(("jintArray", "jint", "Int", "Int")),
+        AbiType::I64 | AbiType::U64 | AbiType::Isize | AbiType::Usize | AbiType::Handle(_) => Some(("jlongArray", "jlong", "Long", "Long")),
+        AbiType::F32 => Some(("jfloatArray", "jfloat", "Float", "Float")),
+        AbiType::F64 => Some(("jdoubleArray", "jdouble", "Double", "Double")),
+        _ => None,
+    }
+}
+
+fn jni_class_internal_name(module: &ExportModule, pkg_slash: &str, jni_cls_name: &str, ty: &AbiType) -> String {
+    match ty {
+        AbiType::Str => "java/lang/String".to_owned(),
+        AbiType::Slice { .. } => "java/nio/ByteBuffer".to_owned(),
+        AbiType::Array(elem, _) => format!("[{}", jni_field_sig(module, pkg_slash, jni_cls_name, elem)),
+        t if jni_is_composite(module, t) => format!("{pkg_slash}/{jni_cls_name}${}", jni_record_c_name(module, t)),
+        _ => "java/lang/Object".to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_jni_value_to_c(
+    module: &ExportModule,
+    out: &mut String,
+    ty: &AbiType,
+    jexpr: &str,
+    cdst: &str,
+    in_struct: bool,
+    tmp_arg: &str,
+    ind: &str,
+    on_err: &str,
+) {
+    match ty {
+        AbiType::Str => {
+            let _ = writeln!(out, "{ind}if (!slime_jni_str_to_c(env, (jstring){jexpr}, &{cdst}{tmp_arg})) {{ {on_err} }}");
+        }
+        AbiType::Handle(_) => {
+            let _ = writeln!(out, "{ind}{cdst}.id = (uint32_t)(jlong){jexpr};");
+        }
+        AbiType::Slice { elem, mutable } => {
+            let esz = elem_size_hint(elem);
+            let cast = if *mutable { "" } else { "const " };
+            let ct = c_elem_hint(elem);
+            let _ = writeln!(out, "{ind}{{ void *_sp = NULL; size_t _sl = 0u; if (!slime_jni_slice_to_c(env, {jexpr}, {esz}u, &_sp, &_sl)) {{ {on_err} }} {cdst}.ptr = ({cast}{ct} *)_sp; {cdst}.len = _sl; }}");
+        }
+        AbiType::Array(elem, len) => {
+            let base = if in_struct { cdst.to_owned() } else { format!("{cdst}.data") };
+            emit_jni_array_to_c(module, out, elem, *len, jexpr, &base, in_struct, tmp_arg, ind, on_err);
+        }
+        t if jni_is_composite(module, t) => {
+            let sub = jni_record_c_name(module, t);
+            let _ = writeln!(out, "{ind}if (!slime_jni_to_c_{sub}(env, {jexpr}, &{cdst}{tmp_arg})) {{ {on_err} }}");
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_jni_array_to_c(
+    module: &ExportModule,
+    out: &mut String,
+    elem: &AbiType,
+    len: usize,
+    jarr: &str,
+    cbase: &str,
+    in_struct: bool,
+    tmp_arg: &str,
+    ind: &str,
+    on_err: &str,
+) {
+    let _ = writeln!(out, "{ind}if (!{jarr} || (*env)->GetArrayLength(env, (jarray){jarr}) != (jsize){len}u) {{ slime_jni_throw_iae(env, \"array length mismatch (expected {len})\"); {on_err} }}");
+    if len == 0 {
+        return;
+    }
+    if let Some((jarr_ty, je_ty, reg, _)) = jni_prim_array_info(module, elem) {
+        let c_ty = c_scalar_cast(elem);
+        let _ = writeln!(out, "{ind}{{ if ((size_t){len}u > SIZE_MAX / sizeof({je_ty})) {{ slime_jni_throw_iae(env, \"array byte length overflow\"); {on_err} }}");
+        let _ = writeln!(out, "{ind}  {je_ty} *_abuf = ({je_ty} *)malloc((size_t){len}u * sizeof({je_ty}));");
+        let _ = writeln!(out, "{ind}  if (!_abuf) {{ {on_err} }}");
+        let _ = writeln!(out, "{ind}  (*env)->Get{reg}ArrayRegion(env, ({jarr_ty}){jarr}, 0, (jsize){len}u, _abuf);");
+        let _ = writeln!(out, "{ind}  if ((*env)->ExceptionCheck(env)) {{ free(_abuf); {on_err} }}");
+        let _ = writeln!(out, "{ind}  for (size_t _ai = 0u; _ai < (size_t){len}u; _ai++) {{");
+        match elem {
+            AbiType::Bool => {
+                let _ = writeln!(out, "{ind}    {cbase}[_ai] = (uint8_t)(_abuf[_ai] != JNI_FALSE ? 1u : 0u);");
+            }
+            AbiType::Handle(_) => {
+                let _ = writeln!(out, "{ind}    {cbase}[_ai].id = (uint32_t)_abuf[_ai];");
+            }
+            _ => {
+                let _ = writeln!(out, "{ind}    {cbase}[_ai] = ({c_ty})_abuf[_ai];");
+            }
+        }
+        let _ = writeln!(out, "{ind}  }} free(_abuf); }}");
+        return;
+    }
+    let idx = format!("_ai{}", ind.len());
+    let je = format!("_ae{}", ind.len());
+    let inner_err = format!("(*env)->DeleteLocalRef(env, {je}); {on_err}");
+    let _ = writeln!(out, "{ind}for (jsize {idx} = 0; {idx} < (jsize){len}u; {idx}++) {{");
+    let _ = writeln!(out, "{ind}    jobject {je} = (*env)->GetObjectArrayElement(env, (jobjectArray){jarr}, {idx});");
+    let _ = writeln!(out, "{ind}    if ((*env)->ExceptionCheck(env)) {{ {on_err} }}");
+    let sub_ind = format!("{ind}    ");
+    emit_jni_value_to_c(
+        module,
+        out,
+        elem,
+        &je,
+        &format!("{cbase}[{idx}]"),
+        in_struct,
+        tmp_arg,
+        &sub_ind,
+        &inner_err,
+    );
+    let _ = writeln!(out, "{ind}    if ({je}) (*env)->DeleteLocalRef(env, {je});");
+    let _ = writeln!(out, "{ind}}}");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_jni_field_to_c(
+    module: &ExportModule,
+    out: &mut String,
+    fty: &AbiType,
+    cdst: &str,
+    in_struct: bool,
+    tmp_arg: &str,
+    ind: &str,
+    on_err: &str,
+) {
+    match fty {
+        AbiType::Bool => {
+            let _ = writeln!(out, "{ind}{cdst} = (uint8_t)((*env)->GetBooleanField(env, obj, fid) != JNI_FALSE ? 1u : 0u);");
+        }
+        AbiType::Handle(_) => {
+            let _ = writeln!(out, "{ind}{cdst}.id = (uint32_t)(*env)->GetLongField(env, obj, fid);");
+        }
+        AbiType::Str | AbiType::Slice { .. } | AbiType::Array(_, _) => {
+            let _ = writeln!(out, "{ind}jobject sub = (*env)->GetObjectField(env, obj, fid);");
+            let sub_err = format!("if (sub) (*env)->DeleteLocalRef(env, sub); {on_err}");
+            emit_jni_value_to_c(module, out, fty, "sub", cdst, in_struct, tmp_arg, ind, &sub_err);
+            let _ = writeln!(out, "{ind}if (sub) (*env)->DeleteLocalRef(env, sub);");
+        }
+        t if jni_is_composite(module, t) => {
+            let sub_name = jni_record_c_name(module, t);
+            let _ = writeln!(out, "{ind}jobject sub = (*env)->GetObjectField(env, obj, fid);");
+            let _ = writeln!(out, "{ind}int ok = slime_jni_to_c_{sub_name}(env, sub, &{cdst}{tmp_arg});");
+            let _ = writeln!(out, "{ind}if (sub) (*env)->DeleteLocalRef(env, sub);");
+            let _ = writeln!(out, "{ind}if (!ok) {{ {on_err} }}");
+        }
+        _ => {
+            let getter = jni_field_getter(fty);
+            let c_ty = c_scalar_cast(fty);
+            let _ = writeln!(out, "{ind}{cdst} = ({c_ty})(*env)->{getter}(env, obj, fid);");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_jni_value_from_c(
+    module: &ExportModule,
+    pkg_slash: &str,
+    jni_cls_name: &str,
+    out: &mut String,
+    ty: &AbiType,
+    csrc: &str,
+    in_struct: bool,
+    jvar: &str,
+    ind: &str,
+    on_err: &str,
+) {
+    match ty {
+        AbiType::Str => {
+            let _ = writeln!(out, "{ind}jobject {jvar} = (jobject)slime_jni_str_from_c(env, {csrc});");
+            let _ = writeln!(out, "{ind}if (!{jvar}) {{ {on_err} }}");
+        }
+        AbiType::Slice { elem, .. } => {
+            let esz = elem_size_hint(elem);
+            let _ = writeln!(out, "{ind}jobject {jvar} = slime_jni_slice_from_c(env, {csrc}.ptr, {csrc}.len, {esz}u);");
+            let _ = writeln!(out, "{ind}if ((*env)->ExceptionCheck(env)) {{ {on_err} }}");
+        }
+        AbiType::Array(elem, len) => {
+            let base = if in_struct { csrc.to_owned() } else { format!("{csrc}.data") };
+            emit_jni_array_from_c(module, pkg_slash, jni_cls_name, out, elem, *len, &base, in_struct, jvar, ind, on_err);
+        }
+        t if jni_is_composite(module, t) => {
+            let sub = jni_record_c_name(module, t);
+            let _ = writeln!(out, "{ind}jobject {jvar} = slime_jni_from_c_{sub}(env, {csrc});");
+            let _ = writeln!(out, "{ind}if (!{jvar}) {{ {on_err} }}");
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_jni_array_from_c(
+    module: &ExportModule,
+    pkg_slash: &str,
+    jni_cls_name: &str,
+    out: &mut String,
+    elem: &AbiType,
+    len: usize,
+    cbase: &str,
+    in_struct: bool,
+    jvar: &str,
+    ind: &str,
+    on_err: &str,
+) {
+    if let Some((jarr_ty, je_ty, reg, new_suf)) = jni_prim_array_info(module, elem) {
+        let _ = writeln!(out, "{ind}{jarr_ty} {jvar} = (*env)->New{new_suf}Array(env, (jsize){len}u);");
+        let _ = writeln!(out, "{ind}if (!{jvar}) {{ {on_err} }}");
+        if len > 0 {
+            let _ = writeln!(out, "{ind}{{ if ((size_t){len}u > SIZE_MAX / sizeof({je_ty})) {{ (*env)->DeleteLocalRef(env, {jvar}); slime_jni_throw_iae(env, \"array byte length overflow\"); {on_err} }}");
+            let _ = writeln!(out, "{ind}  {je_ty} *_abuf = ({je_ty} *)malloc((size_t){len}u * sizeof({je_ty}));");
+            let _ = writeln!(out, "{ind}  if (!_abuf) {{ (*env)->DeleteLocalRef(env, {jvar}); {on_err} }}");
+            let _ = writeln!(out, "{ind}  for (size_t _ai = 0u; _ai < (size_t){len}u; _ai++) {{");
+            match elem {
+                AbiType::Bool => {
+                    let _ = writeln!(out, "{ind}    _abuf[_ai] = (jboolean)({cbase}[_ai] ? JNI_TRUE : JNI_FALSE);");
+                }
+                AbiType::Handle(_) => {
+                    let _ = writeln!(out, "{ind}    _abuf[_ai] = (jlong)(uint64_t){cbase}[_ai].id;");
+                }
+                _ => {
+                    let _ = writeln!(out, "{ind}    _abuf[_ai] = ({je_ty}){cbase}[_ai];");
+                }
+            }
+            let _ = writeln!(out, "{ind}  }} (*env)->Set{reg}ArrayRegion(env, {jvar}, 0, (jsize){len}u, _abuf); free(_abuf);");
+            let _ = writeln!(out, "{ind}  if ((*env)->ExceptionCheck(env)) {{ (*env)->DeleteLocalRef(env, {jvar}); {on_err} }} }}");
+        }
+        return;
+    }
+    let ecls = jni_class_internal_name(module, pkg_slash, jni_cls_name, elem);
+    let cls_v = format!("_acls{}", ind.len());
+    let _ = writeln!(out, "{ind}jclass {cls_v} = (*env)->FindClass(env, \"{ecls}\");");
+    let _ = writeln!(out, "{ind}if (!{cls_v}) {{ {on_err} }}");
+    let _ = writeln!(out, "{ind}jobjectArray {jvar} = (*env)->NewObjectArray(env, (jsize){len}u, {cls_v}, NULL);");
+    let _ = writeln!(out, "{ind}(*env)->DeleteLocalRef(env, {cls_v});");
+    let _ = writeln!(out, "{ind}if (!{jvar}) {{ {on_err} }}");
+    if len > 0 {
+        let idx = format!("_ai{}", ind.len());
+        let ev = format!("_ae{}", ind.len());
+        let inner_err = format!("(*env)->DeleteLocalRef(env, {jvar}); {on_err}");
+        let sub_ind = format!("{ind}    ");
+        let _ = writeln!(out, "{ind}for (jsize {idx} = 0; {idx} < (jsize){len}u; {idx}++) {{");
+        emit_jni_value_from_c(
+            module,
+            pkg_slash,
+            jni_cls_name,
+            out,
+            elem,
+            &format!("{cbase}[{idx}]"),
+            in_struct,
+            &ev,
+            &sub_ind,
+            &inner_err,
+        );
+        let _ = writeln!(out, "{ind}    (*env)->SetObjectArrayElement(env, {jvar}, {idx}, {ev});");
+        let _ = writeln!(out, "{ind}    if ({ev}) (*env)->DeleteLocalRef(env, {ev});");
+        let _ = writeln!(out, "{ind}}}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_jni_field_from_c(
+    module: &ExportModule,
+    pkg_slash: &str,
+    jni_cls_name: &str,
+    out: &mut String,
+    fty: &AbiType,
+    csrc: &str,
+    in_struct: bool,
+    ind: &str,
+    on_err: &str,
+) {
+    match fty {
+        AbiType::Bool => {
+            let _ = writeln!(out, "{ind}(*env)->SetBooleanField(env, obj, fid, (jboolean)({csrc} ? JNI_TRUE : JNI_FALSE));");
+        }
+        AbiType::Handle(_) => {
+            let _ = writeln!(out, "{ind}(*env)->SetLongField(env, obj, fid, (jlong)(uint64_t){csrc}.id);");
+        }
+        AbiType::Str | AbiType::Slice { .. } | AbiType::Array(_, _) => {
+            emit_jni_value_from_c(module, pkg_slash, jni_cls_name, out, fty, csrc, in_struct, "sub", ind, on_err);
+            let _ = writeln!(out, "{ind}(*env)->SetObjectField(env, obj, fid, (jobject)sub);");
+            let _ = writeln!(out, "{ind}if (sub) (*env)->DeleteLocalRef(env, sub);");
+        }
+        t if jni_is_composite(module, t) => {
+            let sub_name = jni_record_c_name(module, t);
+            let _ = writeln!(out, "{ind}jobject sub = slime_jni_from_c_{sub_name}(env, {csrc});");
+            let _ = writeln!(out, "{ind}if (!sub) {{ {on_err} }}");
+            let _ = writeln!(out, "{ind}(*env)->SetObjectField(env, obj, fid, sub);");
+            let _ = writeln!(out, "{ind}(*env)->DeleteLocalRef(env, sub);");
+        }
+        _ => {
+            let setter = jni_field_setter(fty);
+            let j_ty = jni_c_type(module, fty);
+            let _ = writeln!(out, "{ind}(*env)->{setter}(env, obj, fid, ({j_ty}){csrc});");
+        }
     }
 }
 

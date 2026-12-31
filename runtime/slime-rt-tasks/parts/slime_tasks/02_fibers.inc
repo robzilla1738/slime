@@ -69,6 +69,11 @@
 
     slime_event_fn hook;
     void *hook_ctx;
+    slime_mcr_fn mcr_fn;
+    void *mcr_ctx;
+    st_mutex_t mcr_ext_mu;
+    uint64_t mcr_task_seq, mcr_task_ls;
+    uint32_t mcr_task_lc;
 };
 
 #if defined(_WIN32)

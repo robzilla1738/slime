@@ -550,6 +550,7 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
             | crate::ir::MirIntrinsic::ChanSendWait { .. }
             | crate::ir::MirIntrinsic::NetWait { .. }
             | crate::ir::MirIntrinsic::ChanClose
+            | crate::ir::MirIntrinsic::ChanStat
             | crate::ir::MirIntrinsic::ChanDrop
             | crate::ir::MirIntrinsic::LockNew { .. }
             | crate::ir::MirIntrinsic::LockAcquire
@@ -557,11 +558,15 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
             | crate::ir::MirIntrinsic::LockDrop
             | crate::ir::MirIntrinsic::TaskScopeNew
             | crate::ir::MirIntrinsic::TaskScopeSetLimit
+            | crate::ir::MirIntrinsic::TaskScopeSetDeadline
+            | crate::ir::MirIntrinsic::TaskScopeCancel
+            | crate::ir::MirIntrinsic::ChanSelectWait
             | crate::ir::MirIntrinsic::TaskScopeJoin
             | crate::ir::MirIntrinsic::FAsinF32
             | crate::ir::MirIntrinsic::FAcosF32
             | crate::ir::MirIntrinsic::FAsinF64
-            | crate::ir::MirIntrinsic::FAcosF64 => {}
+            | crate::ir::MirIntrinsic::FAcosF64
+            | crate::ir::MirIntrinsic::SecretMarkBuf => {}
             crate::ir::MirIntrinsic::ExternCall { extern_id, args } => {
                 match module.extern_fns.get(extern_id.index()) {
                     None => diags.push(

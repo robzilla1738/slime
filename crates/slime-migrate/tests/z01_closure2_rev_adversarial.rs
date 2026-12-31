@@ -303,25 +303,35 @@ pub fn fmt_valid_bounds(v: i32, f: f64) -> String { format!("{:1024} {:.12} {:+0
 "#;
     let m = translate_source(rust, "src/cast_fmt_adv.rs", &MigrateOptions::default()).expect("translate");
     let by_name: BTreeMap<_, _> = m.functions.iter().map(|f| (f.name.as_str(), f)).collect();
+    // Wave 3: concrete int->int casts lower to exact `.wrapping_to_<T>()` matching Rust `as`;
+    // untyped overflowing literals, float<->int, and char narrowing remain honestly flagged `M_LOSSY_CAST`.
+    for (name, expect_substr) in [
+        ("lossy_neg_typed", ".wrapping_to_u32()"),
+        ("lossy_u8_to_i8", ".wrapping_to_i8()"),
+        ("lossy_128u8_to_i8", ".wrapping_to_i8()"),
+        ("lossy_u64_to_usize", ".wrapping_to_usize()"),
+        ("lossy_u64_to_isize", ".wrapping_to_isize()"),
+        ("lossy_u128_to_u64", ".wrapping_to_u64()"),
+        ("lossy_narrow_var", ".wrapping_to_i32()"),
+    ] {
+        assert!(
+            by_name[name].clean && m.slime_source.contains(expect_substr),
+            "expected clean exact `{expect_substr}` on `{name}`, got {:?}",
+            by_name[name].diag_codes
+        );
+    }
     for name in [
         "lossy_neg_lit",
-        "lossy_neg_typed",
         "lossy_256_u8",
         "lossy_hex_u8",
         "lossy_128_i8",
-        "lossy_u8_to_i8",
-        "lossy_128u8_to_i8",
         "lossy_32768_i16",
         "lossy_65536_u16",
-        "lossy_u64_to_usize",
-        "lossy_u64_to_isize",
-        "lossy_u128_to_u64",
         "lossy_int_to_char",
         "lossy_u32_to_char",
         "lossy_f64_to_i32",
         "lossy_i64_to_f32",
         "lossy_lit_to_f32",
-        "lossy_narrow_var",
     ] {
         assert!(
             by_name[name].diag_codes.iter().any(|c| c == "M_LOSSY_CAST"),

@@ -265,19 +265,22 @@ impl SlimeDb {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers)
                     .map(|_| {
-                        scope.spawn(|| {
-                            let mut chunk = Vec::new();
-                            loop {
-                                let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(&idx) = indices_ref.get(slot) else {
-                                    break;
-                                };
-                                let task = &tasks_ref[idx];
-                                let fid = task.fresh_fid.expect("fresh fid");
-                                chunk.push((idx, build_fresh(task, fid)));
-                            }
-                            chunk
-                        })
+                        std::thread::Builder::new()
+                            .stack_size(16 * 1024 * 1024)
+                            .spawn_scoped(scope, || {
+                                let mut chunk = Vec::new();
+                                loop {
+                                    let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some(&idx) = indices_ref.get(slot) else {
+                                        break;
+                                    };
+                                    let task = &tasks_ref[idx];
+                                    let fid = task.fresh_fid.expect("fresh fid");
+                                    chunk.push((idx, build_fresh(task, fid)));
+                                }
+                                chunk
+                            })
+                            .expect("spawn parallel package check worker")
                     })
                     .collect();
                 for h in handles {
@@ -443,17 +446,20 @@ impl SlimeDb {
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = (0..n)
                         .map(|_| {
-                            scope.spawn(|| {
-                                let mut chunk = Vec::new();
-                                loop {
-                                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    let Some(mdir) = batch.get(idx) else {
-                                        break;
-                                    };
-                                    chunk.push((idx, resolve_package_graph(mdir, target)));
-                                }
-                                chunk
-                            })
+                            std::thread::Builder::new()
+                                .stack_size(16 * 1024 * 1024)
+                                .spawn_scoped(scope, || {
+                                    let mut chunk = Vec::new();
+                                    loop {
+                                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        let Some(mdir) = batch.get(idx) else {
+                                            break;
+                                        };
+                                        chunk.push((idx, resolve_package_graph(mdir, target)));
+                                    }
+                                    chunk
+                                })
+                                .expect("spawn parallel package graph worker")
                         })
                         .collect();
                     for h in handles {
@@ -862,15 +868,39 @@ impl SlimeDb {
         self.linked_entry_with_override(file, None)
     }
 
-    // Single instantiation of `slime_pkg::check_linked_entry` shared with `verify_fix_compiles`.
+    /// Same as [`Self::linked_entry`], also running unresolved-import and MIR
+    /// verification checks for batch tools (`slime fix`).
+    pub fn linked_entry_with_mir(&self, file: FileId) -> Option<slime_pkg::LinkedEntry> {
+        let ws = self.workspace()?;
+        let name = ws.path_to_pkg.get(self.file_path(file)?)?;
+        let package = ws.packages.get(name)?;
+        if package.single_file_pkg
+            && package.deps.is_empty()
+            && self.check_result(file)?.embed_requests.is_empty()
+        {
+            return None;
+        }
+        self.linked_entry_impl(file, None, true)
+    }
+
+    // Single instantiation of `slime_pkg::check_linked_entry*` shared with `verify_fix_compiles`.
     pub(crate) fn linked_entry_with_override(
         &self,
         file: FileId,
         override_text: Option<&str>,
     ) -> Option<slime_pkg::LinkedEntry> {
+        self.linked_entry_impl(file, override_text, false)
+    }
+
+    fn linked_entry_impl(
+        &self,
+        file: FileId,
+        override_text: Option<&str>,
+        run_mir: bool,
+    ) -> Option<slime_pkg::LinkedEntry> {
         let ws = self.workspace()?;
         let name = ws.path_to_pkg.get(self.file_path(file)?)?;
-        slime_pkg::check_linked_entry(name, file, ws.target, |dep| {
+        let lookup = |dep: &str| {
             let pkg = ws.packages.get(dep)?;
             let id = self.file_id(&canonical_path_string(&pkg.entry_file))?;
             let text = match override_text {
@@ -878,7 +908,12 @@ impl SlimeDb {
                 _ => self.source(id)?,
             };
             Some((&pkg.snapshot, text))
-        })
+        };
+        if run_mir {
+            slime_pkg::check_linked_entry_with_mir(name, file, ws.target, lookup)
+        } else {
+            slime_pkg::check_linked_entry(name, file, ws.target, lookup)
+        }
     }
 
     /// Returns combined diagnostics across every package in the loaded workspace.

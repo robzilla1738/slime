@@ -391,7 +391,7 @@ impl<'a> HirContractScan<'a> {
                         self.contract.allocation =
                             Fact::proven(AllocationFact::MayAlloc, contract_span(span), FactOrigin::Body);
                     }
-                    BuiltinSym::FnTasks | BuiltinSym::FnSpawn | BuiltinSym::FnParFor => {
+                    BuiltinSym::FnTasks | BuiltinSym::FnRace | BuiltinSym::FnSelect | BuiltinSym::FnSpawn | BuiltinSym::FnParFor => {
                         self.has_transfer_boundary = true;
                         self.contract.possible_suspension = Fact::proven(
                             SuspensionFact::MaySuspend,

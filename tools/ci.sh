@@ -377,6 +377,8 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
   run_step "streaming JSON: WebAssembly split inputs" node packages/stream_parser/check.mjs
   run_step "benchmarks: provenance, statistics and evaluator" node bench/test_harness.mjs
   run_step "docs: tools/check_docs_codeblocks.sh" ./tools/check_docs_codeblocks.sh
+  run_step "spec: tools/spec_facts.py --check" python3 tools/spec_facts.py --check
+  run_step "spec: tools/tests/test_spec_facts.py" python3 -B -m unittest tools/tests/test_spec_facts.py
   run_step "ci: exact-commit result gate and workflow wiring" \
     node --test --test-reporter=tap tools/tests/*.test.mjs
 

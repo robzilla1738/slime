@@ -59,8 +59,13 @@ impl SigningVariance {
     }
 }
 
+/// Deterministic SHA-256 over compiler crates, runtime sources, and stdlib
+/// computed in `crates/slime-cli/build.rs` (works identically with or without `.git`).
+pub(crate) const COMPILER_CONTENT_SHA256: &str = env!("SLIME_COMPILER_CONTENT_SHA256");
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RecipeInput {
+    pub(crate) compiler_digest: String,
     pub(crate) compiler_version: String,
     pub(crate) target: &'static TargetDescriptor,
     pub(crate) link_mode: LinkMode,
@@ -80,7 +85,8 @@ impl RecipeInput {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"compiler_version\":\"{}\",\"cpu_feature_min\":\"{}\",\"data_layout\":\"{}\",\"debug_format\":\"{}\",\"features\":[{feats}],\"link_mode\":\"{}\",\"linker\":\"{}\",\"opt_level\":\"{}\",\"profile\":\"{}\",\"runtime_id\":\"{}\",\"source_tree_sha256\":\"{}\",\"support_tier\":\"{}\",\"target_cpu\":\"{}\",\"target_id\":\"{}\",\"target_triple\":\"{}\",\"usize_rule_id\":\"{}\",\"usize_width_bits\":{}}}",
+            "{{\"compiler_digest\":\"{}\",\"compiler_version\":\"{}\",\"cpu_feature_min\":\"{}\",\"data_layout\":\"{}\",\"debug_format\":\"{}\",\"features\":[{feats}],\"link_mode\":\"{}\",\"linker\":\"{}\",\"opt_level\":\"{}\",\"profile\":\"{}\",\"runtime_id\":\"{}\",\"source_tree_sha256\":\"{}\",\"support_tier\":\"{}\",\"target_cpu\":\"{}\",\"target_id\":\"{}\",\"target_triple\":\"{}\",\"usize_rule_id\":\"{}\",\"usize_width_bits\":{}}}",
+            json_escape(&self.compiler_digest),
             json_escape(&self.compiler_version),
             json_escape(self.target.cpu_feature_min),
             json_escape(self.target.data_layout),
@@ -278,6 +284,7 @@ mod tests {
 
     fn sample_recipe(source_hash: &str) -> RecipeInput {
         RecipeInput {
+            compiler_digest: COMPILER_CONTENT_SHA256.to_owned(),
             compiler_version: "0.1.0".to_owned(),
             target: lookup_target("x86_64-unknown-linux-gnu").expect("linux x64"),
             link_mode: LinkMode::Dynamic,
@@ -287,6 +294,19 @@ mod tests {
             features: ["+sse2", "+avx2"].into_iter().map(str::to_owned).collect(),
             source_tree_sha256: source_hash.to_owned(),
         }
+    }
+
+    #[test]
+    fn compiler_content_digest_is_sha256_and_binds_recipe() {
+        assert_eq!(COMPILER_CONTENT_SHA256.len(), 64);
+        assert!(COMPILER_CONTENT_SHA256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(COMPILER_CONTENT_SHA256, env!("CARGO_PKG_VERSION"));
+        let r1 = sample_recipe(&"a".repeat(64));
+        let mut r2 = r1.clone();
+        r2.compiler_digest = "0".repeat(64);
+        assert_ne!(r1.digest(), r2.digest());
     }
 
     #[test]

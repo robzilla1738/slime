@@ -78,6 +78,16 @@ int main(void) {
     assert(!slime_audio_ring_init(NULL, 16, 2));
     assert(slime_audio_ring_push(NULL, NULL, 0) == 0);
     assert(slime_audio_ring_pop(NULL, NULL, 0) == 0);
+    slime_audio_ring_destroy(NULL);
+    slime_audio_ring_t standalone;
+    assert(slime_audio_ring_init(&standalone, 8, 2));
+    float sample[2] = { 0.25f, -0.5f };
+    assert(slime_audio_ring_push(&standalone, sample, 2) == 2u);
+    slime_audio_ring_destroy(&standalone);
+    assert(standalone.samples == NULL && standalone.capacity == 0u && standalone.mask == 0u);
+    assert(slime_audio_ring_push(&standalone, sample, 2) == 0u);
+    assert(slime_audio_ring_pop(&standalone, sample, 2) == 0u);
+    slime_audio_ring_destroy(&standalone);
     slime_app_shell_destroy(&shell);
     printf("ALL runtime/slime-rt-app tests passed (%s).\n", slime_app_platform_name());
     return 0;

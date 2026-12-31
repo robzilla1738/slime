@@ -49,6 +49,8 @@ impl Units {
         let root = env::var_os("SLIME_CACHE_DIR")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/slime")))
+            .or_else(|| env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("slime/cache")))
+            .or_else(|| env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".cache/slime")))
             .ok_or(io::ErrorKind::NotFound)?
             .join("llvm-units-v2");
         let key = Key::compiler("slime-units-v2")?;
@@ -92,8 +94,16 @@ impl Units {
         let object = dir.join(format!("{base}.o"));
         let entry = self.cache.as_ref().and_then(|(root, key)| {
             let mut hash = Key(key.0.clone());
+            // `driver.rs` attaches `-ffile-prefix-map=<tmp>=/slime-build` using a
+            // fresh staging directory per build; hash only the mapped destination
+            // so warm LLVM unit caches still hit while non-staging maps bust.
+            let dir_prefix = format!("-ffile-prefix-map={}=", dir.display());
             for arg in clang.get_args() {
-                arg.hash(&mut hash);
+                if let Some(dst) = arg.to_str().and_then(|s| s.strip_prefix(&dir_prefix)) {
+                    format!("-ffile-prefix-map={dst}").hash(&mut hash);
+                } else {
+                    arg.hash(&mut hash);
+                }
             }
             hash.file(input).ok()?;
             Some((root.join(&base), hash.0.finalize()))
@@ -165,10 +175,29 @@ impl NativeUnits for Units {
             return Ok(Vec::new());
         }
 
-        if let Some(parts) = cgu::partition_module_ir(&llvm_ir, desired, self.is_windows)? {
+        let renames_path = dir.join("cgu.renames");
+        let _ = fs::remove_file(&renames_path);
+        if let Some(cgu::PartitionedIr { units: parts, renames }) =
+            cgu::partition_module_ir_with_renames(&llvm_ir, desired, self.is_windows)?
+        {
             if parts.len() <= 1 {
                 self.effective.store(1, Ordering::Relaxed);
                 return Ok(Vec::new());
+            }
+            if !renames.is_empty() {
+                let mut text = String::new();
+                for (orig, mangled) in &renames {
+                    if !orig.contains(['\t', '\r', '\n']) && !mangled.contains(['\t', '\r', '\n']) {
+                        text.push_str(orig);
+                        text.push('\t');
+                        text.push_str(mangled);
+                        text.push('\n');
+                    }
+                }
+                if !text.is_empty() {
+                    fs::write(&renames_path, text)
+                        .map_err(|e| CodegenError::new(format!("failed to write {}: {e}", renames_path.display())))?;
+                }
             }
             let mut inputs = Vec::with_capacity(parts.len());
             for (index, text) in parts.iter().enumerate() {

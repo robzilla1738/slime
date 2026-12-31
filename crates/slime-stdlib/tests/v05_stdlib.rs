@@ -19,6 +19,12 @@ const V05_MODULES: &[&str] = &[
     "sim", "http", "ws", "rpc", "store", "sql", "render", "assets",
 ];
 
+// Ticket 21 inline tests in `std/http.slime` exercise allocating HTTP client/pool
+// helpers (matching the non-`@no_alloc` exemption above); all other tests in
+// `std/http.slime` and every test in the other 7 modules must stay zero-alloc.
+const HTTP_ALLOC_TEST_SLUGS: &[&str] =
+    &["dns_deadline_pool_key_isolation_and_streaming_chunk_iterator"];
+
 #[test]
 fn v05_std_modules_check_clean_and_pass_tests_zero_alloc() {
     for (idx, name) in V05_MODULES.iter().enumerate() {
@@ -95,14 +101,30 @@ fn v05_std_modules_check_clean_and_pass_tests_zero_alloc() {
                 "test count mismatch in {} on {width:?}",
                 module.path
             );
+            let mut zero_alloc_checked = 0usize;
             for test_name in tests {
                 let mut vm = Vm::new(&mir);
                 vm.call_by_name(&test_name, Vec::new())
                     .unwrap_or_else(|e| panic!("{} {test_name} ({width:?}) failed: {e}", module.path));
-                assert_eq!(
-                    vm.alloc_count, 0,
-                    "{} {test_name} ({width:?}) allocated",
-                    module.path
+                let slug = test_name
+                    .strip_prefix("__test_")
+                    .and_then(|s| s.split_once('_'))
+                    .map(|(_, slug)| slug);
+                let is_http_alloc_test = *name == "http"
+                    && slug.is_some_and(|s| HTTP_ALLOC_TEST_SLUGS.contains(&s));
+                if !is_http_alloc_test {
+                    assert_eq!(
+                        vm.alloc_count, 0,
+                        "{} {test_name} ({width:?}) allocated",
+                        module.path
+                    );
+                    zero_alloc_checked += 1;
+                }
+            }
+            if *name == "http" {
+                assert!(
+                    zero_alloc_checked >= 3,
+                    "expected >= 3 zero-alloc @no_alloc tests in std/http.slime on {width:?}, got {zero_alloc_checked}"
                 );
             }
         }

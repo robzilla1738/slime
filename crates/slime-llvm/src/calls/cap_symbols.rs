@@ -41,7 +41,9 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Net", "tcp_listen_addr") => "slime_cap_net_tcp_listen_addr",
         ("Net", "tcp_connect") => "slime_cap_net_tcp_connect",
         ("Net", "tcp_connect_host") => "slime_cap_net_tcp_connect_host",
+        ("Net", "tcp_connect_host_phased") => "slime_cap_net_tcp_connect_host_phased",
         ("Net", "tcplistener_local_addr") => "slime_cap_net_tcplistener_local_addr",
+        ("Net", "tcpstream_peer_addr") => "slime_cap_net_tcpstream_peer_addr",
         ("Net", "tcplistener_accept") => "slime_cap_net_tcplistener_accept",
         ("Net", "tcplistener_close") => "slime_cap_net_tcplistener_close",
         ("Net", "tcpstream_read") => "slime_cap_net_tcpstream_read",
@@ -101,6 +103,11 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Process", "child_wait") => "slime_cap_process_child_wait",
         ("Process", "child_kill") => "slime_cap_process_child_kill",
         ("Process", "child_scope_close") => "slime_cap_process_child_scope_close",
+        ("Process", "child_run_piped") => "slime_cap_process_child_run_piped",
+        ("Process", "child_pipe_exit_code") => "slime_cap_process_child_pipe_exit_code",
+        ("Process", "child_pipe_stdout") => "slime_cap_process_child_pipe_stdout",
+        ("Process", "child_pipe_stderr") => "slime_cap_process_child_pipe_stderr",
+        ("Process", "child_pipe_free") => "slime_cap_process_child_pipe_free",
         ("Process", "stdin_readline") => "slime_cap_process_stdin_readline",
         ("Process", "exit") => "slime_cap_process_exit",
 
@@ -146,6 +153,7 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Tls", "tlsstream_read") => "slime_cap_tls_tlsstream_read",
         ("Tls", "tlsstream_write") => "slime_cap_tls_tlsstream_write",
         ("Tls", "tlsstream_set_timeout") => "slime_cap_tls_tlsstream_set_timeout",
+        ("Tls", "tlsstream_poll_ready") => "slime_cap_tls_tlsstream_poll_ready",
         ("Tls", "tlsstream_shutdown") => "slime_cap_tls_tlsstream_shutdown",
         ("Tls", "tlsstream_version") => "slime_cap_tls_tlsstream_version",
         ("Tls", "tlsstream_alpn") => "slime_cap_tls_tlsstream_alpn",
@@ -217,7 +225,9 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
                             }
                             "slime_cap_process_read_bytes"
                             | "slime_cap_process_stdin_readline"
-                            | "slime_cap_process_current_dir" => {
+                            | "slime_cap_process_current_dir"
+                            | "slime_cap_process_child_pipe_stdout"
+                            | "slime_cap_process_child_pipe_stderr" => {
                                 syms.insert("slime_cap_process_free_buf");
                             }
                             "slime_cap_http_encode_response" => {
@@ -276,7 +286,8 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             "slime_cap_net_tcp_listen_addr" => format!("declare i32 @{sym}(ptr, i64, ptr) nounwind"),
             "slime_cap_net_tcp_connect" => format!("declare i32 @{sym}(i32, i32, i64, ptr) nounwind"),
             "slime_cap_net_tcp_connect_host" => format!("declare i32 @{sym}(ptr, i64, i32, i64, ptr) nounwind"),
-            "slime_cap_net_tcplistener_local_addr" => format!("declare i32 @{sym}(i64, ptr) nounwind"),
+            "slime_cap_net_tcp_connect_host_phased" => format!("declare i32 @{sym}(ptr, i64, i32, i64, i64, ptr) nounwind"),
+            "slime_cap_net_tcplistener_local_addr" | "slime_cap_net_tcpstream_peer_addr" => format!("declare i32 @{sym}(i64, ptr) nounwind"),
             "slime_cap_net_tcplistener_accept" => format!("declare i32 @{sym}(i64, i64, ptr, ptr) nounwind"),
             "slime_cap_net_tcplistener_close" | "slime_cap_net_tcpstream_shutdown_write" | "slime_cap_net_tcpstream_close" => {
                 format!("declare i32 @{sym}(i64) nounwind")
@@ -359,6 +370,19 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             "slime_cap_process_child_scope_close" => {
                 format!("declare i32 @{sym}(i64, i64) nounwind")
             }
+            "slime_cap_process_child_run_piped" => {
+                format!("declare i32 @{sym}(i64, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr) nounwind")
+            }
+            "slime_cap_process_child_pipe_exit_code" => {
+                format!("declare i32 @{sym}(i64) nounwind")
+            }
+            "slime_cap_process_child_pipe_stdout"
+            | "slime_cap_process_child_pipe_stderr" => {
+                format!("declare void @{sym}(i64, ptr, ptr) nounwind")
+            }
+            "slime_cap_process_child_pipe_free" => {
+                format!("declare i32 @{sym}(i64) nounwind")
+            }
             "slime_cap_process_stdin_readline" | "slime_cap_process_current_dir" => {
                 format!("declare i32 @{sym}(ptr, ptr) nounwind")
             }
@@ -440,6 +464,9 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             }
             "slime_cap_tls_tlsstream_set_timeout" => {
                 format!("declare i32 @{sym}(i64, i32, i32) nounwind")
+            }
+            "slime_cap_tls_tlsstream_poll_ready" => {
+                format!("declare i32 @{sym}(i64, i32, i64, ptr) nounwind")
             }
 
             "slime_cap_desktop_open" => format!("declare i32 @{sym}(ptr, i64, i32, i32, ptr) nounwind"),

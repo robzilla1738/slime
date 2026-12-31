@@ -18,6 +18,7 @@ pub enum A11yRole {
     Menu,
     MenuItem,
     Dialog,
+    ScrollView,
 }
 
 impl A11yRole {
@@ -38,6 +39,7 @@ impl A11yRole {
             .Menu => 11u32,
             .MenuItem => 12u32,
             .Dialog => 13u32,
+            .ScrollView => 14u32,
         }
     }
 }
@@ -309,6 +311,7 @@ test "a11y_find_and_dispatch_actions" {
     assert(t.push(A11yNode.new(2u64, 1u64, A11yRole.MultiLineText, "Note")).is_ok())
     assert(t.push(A11yNode.new(3u64, 1u64, A11yRole.Checkbox, "Word wrap")).is_ok())
     assert(t.push(A11yNode.new(4u64, 1u64, A11yRole.Button, "Save")).is_ok())
+    assert(t.push(A11yNode.new(6u64, 1u64, A11yRole.ScrollView, "Viewport")).is_ok())
     let mut del = A11yNode.new(5u64, 1u64, A11yRole.Button, "Delete")
     del.disabled = true
     assert(t.push(take del).is_ok())
@@ -330,5 +333,7 @@ test "a11y_find_and_dispatch_actions" {
 
     let del_h = t.find("Delete").unwrap()
     assert(del_h.click().is_err())
+    assert(t.find_role("Viewport", A11yRole.ScrollView).is_ok())
+    assert(A11yRole.ScrollView.code() == 14u32)
     assert(t.find("Missing").is_err())
 }

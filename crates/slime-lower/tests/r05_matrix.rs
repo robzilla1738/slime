@@ -331,7 +331,7 @@ fn release_temporary_before_following_statement() {
     use slime_mir::Statement;
     let module = compile(
         r#"
-pub fn probe() {
+pub fn probe() uses { Console } {
     println("one\ntwo".lines()[1usize])
     println(7)
 }"#,

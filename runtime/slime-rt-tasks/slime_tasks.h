@@ -113,6 +113,17 @@ bool slime_frame_read_bytes(const slime_task_frame_t *frame, uint32_t offset, vo
 
 /* Pool & structured scope (`threads == 0` selects deterministic single-thread mode). */
 slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, void *hook_ctx);
+/* Optional lock-free per-core SLMMCR01 sync sink; attach before spawning tasks or creating locks/chans.
+ * `core_id` is in [0, num_workers] (0..threads-1 for workers, threads for non-worker callers, 0 if threads==0). */
+typedef struct slime_mcr_event_t {
+    uint32_t core_id, task_id, resource_id;
+    uint64_t resource_seq, outcome_data, msg_id, value, dep_seq;
+    uint32_t dep_core;
+    uint8_t kind, outcome_tag;
+    int has_dep;
+} slime_mcr_event_t;
+typedef void (*slime_mcr_fn)(const slime_mcr_event_t *ev, uint64_t *out_core_seq, void *ctx);
+bool slime_task_pool_set_mcr(slime_task_pool_t *pool, slime_mcr_fn fn, void *ctx);
 /* Size the native spawn pool using the same available CPUs as par for.
  * SLIME_TASK_WORKERS=<positive integer> overrides that count explicitly; 1
  * still creates a real worker thread. Deterministic embedding remains the

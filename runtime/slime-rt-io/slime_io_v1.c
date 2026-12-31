@@ -128,16 +128,17 @@ static slime_io_err_t validate_rel_path(const char *rel, char *buf, size_t cap, 
     return SLIME_IO_OK;
 }
 
-/* Walk parent directories with O_DIRECTORY | O_NOFOLLOW from root_fd. */
-static slime_io_err_t open_parent_dirat(int root_fd, const char **segs, size_t nsegs, int *out_dirfd, int *out_owned) {
-    if (nsegs <= 1) {
-        *out_dirfd = root_fd;
-        *out_owned = 0;
-        return SLIME_IO_OK;
-    }
+/* Walk directory segments with O_DIRECTORY | O_NOFOLLOW from root_fd. */
+static slime_io_err_t walk_dirat(
+    int root_fd, const char **segs, size_t nsegs, mode_t create_mode, int *out_dirfd, int *out_owned) {
     int cur = root_fd;
     int owned = 0;
-    for (size_t i = 0; i + 1 < nsegs; i++) {
+    for (size_t i = 0; i < nsegs; i++) {
+        if (create_mode && mkdirat(cur, segs[i], create_mode) != 0 && errno != EEXIST) {
+            int e = errno;
+            if (owned) close(cur);
+            return map_errno_v1(e);
+        }
         int next = openat(cur, segs[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (next < 0) {
             int e = errno;
@@ -219,17 +220,40 @@ static fs_slot_t *lookup_slot_locked(slime_io_v1_fs_t *fs, uint64_t handle) {
     return s;
 }
 
+static void retire_slot_locked(slime_io_v1_fs_t *fs, fs_slot_t *s) {
+    s->fd = -1;
+    s->closing = 0;
+    if (s->gen == UINT32_MAX) s->exhausted = 1;
+    else s->gen++;
+    fs->live--;
+}
+
+static slime_io_err_t fs_slot_acquire(
+    slime_io_v1_fs_t *fs, uint64_t handle, uint32_t req_mask, fs_slot_t **out_slot, int *out_fd) {
+    pthread_mutex_lock(&fs->mu);
+    fs_slot_t *s = lookup_slot_locked(fs, handle);
+    if (!s) {
+        pthread_mutex_unlock(&fs->mu);
+        return SLIME_IO_ERR_STALE_HANDLE;
+    }
+    if (req_mask && !(s->mode & req_mask)) {
+        pthread_mutex_unlock(&fs->mu);
+        return SLIME_IO_ERR_PERMISSION_DENIED;
+    }
+    *out_fd = s->fd;
+    s->in_flight++;
+    pthread_mutex_unlock(&fs->mu);
+    *out_slot = s;
+    return SLIME_IO_OK;
+}
+
 static void fs_slot_release(slime_io_v1_fs_t *fs, fs_slot_t *s) {
     int close_fd = -1;
     pthread_mutex_lock(&fs->mu);
     if (s->in_flight > 0) s->in_flight--;
     if (s->in_flight == 0 && s->closing) {
         close_fd = s->fd;
-        s->fd = -1;
-        s->closing = 0;
-        if (s->gen == UINT32_MAX) s->exhausted = 1;
-        else s->gen++;
-        fs->live--;
+        retire_slot_locked(fs, s);
     }
     pthread_mutex_unlock(&fs->mu);
     if (close_fd >= 0) (void)close(close_fd);
@@ -260,7 +284,7 @@ slime_io_err_t slime_io_v1_fs_open(
     if (n == 0) return SLIME_IO_ERR_INVALID_INPUT;
 
     int dfd = -1, owned = 0;
-    err = open_parent_dirat(fs->root_fd, segs, n, &dfd, &owned);
+    err = walk_dirat(fs->root_fd, segs, n - 1, 0, &dfd, &owned);
     if (err != SLIME_IO_OK) return err;
 
     int oflags = O_NOFOLLOW | O_CLOEXEC;
@@ -303,13 +327,10 @@ slime_io_err_t slime_io_v1_fs_file_read(
     size_t cap,
     size_t *out_read) {
     if (!fs || !out_read || (cap > 0 && !buf)) return SLIME_IO_ERR_INVALID_INPUT;
-    pthread_mutex_lock(&fs->mu);
-    fs_slot_t *s = lookup_slot_locked(fs, handle);
-    if (!s) { pthread_mutex_unlock(&fs->mu); return SLIME_IO_ERR_STALE_HANDLE; }
-    if (!(s->mode & SLIME_FS_OPEN_READ)) { pthread_mutex_unlock(&fs->mu); return SLIME_IO_ERR_PERMISSION_DENIED; }
-    int fd = s->fd;
-    s->in_flight++;
-    pthread_mutex_unlock(&fs->mu);
+    fs_slot_t *s = NULL;
+    int fd = -1;
+    slime_io_err_t err = fs_slot_acquire(fs, handle, SLIME_FS_OPEN_READ, &s, &fd);
+    if (err != SLIME_IO_OK) return err;
     ssize_t n;
     do { n = read(fd, buf, cap); } while (n < 0 && errno == EINTR);
     int e = errno;
@@ -326,16 +347,11 @@ slime_io_err_t slime_io_v1_fs_file_write(
     size_t len,
     size_t *out_written) {
     if (!fs || !out_written || (len > 0 && !data)) return SLIME_IO_ERR_INVALID_INPUT;
-    pthread_mutex_lock(&fs->mu);
-    fs_slot_t *s = lookup_slot_locked(fs, handle);
-    if (!s) { pthread_mutex_unlock(&fs->mu); return SLIME_IO_ERR_STALE_HANDLE; }
-    if (!(s->mode & (SLIME_FS_OPEN_WRITE | SLIME_FS_OPEN_APPEND))) {
-        pthread_mutex_unlock(&fs->mu);
-        return SLIME_IO_ERR_PERMISSION_DENIED;
-    }
-    int fd = s->fd;
-    s->in_flight++;
-    pthread_mutex_unlock(&fs->mu);
+    fs_slot_t *s = NULL;
+    int fd = -1;
+    slime_io_err_t err = fs_slot_acquire(
+        fs, handle, SLIME_FS_OPEN_WRITE | SLIME_FS_OPEN_APPEND, &s, &fd);
+    if (err != SLIME_IO_OK) return err;
     ssize_t n;
     do { n = write(fd, data, len); } while (n < 0 && errno == EINTR);
     int e = errno;
@@ -359,7 +375,7 @@ slime_io_err_t slime_io_v1_fs_stat(slime_io_v1_fs_t *fs, const char *rel_path, s
         rc = fstat(fs->root_fd, &st);
     } else {
         int dfd = -1, owned = 0;
-        err = open_parent_dirat(fs->root_fd, segs, n, &dfd, &owned);
+        err = walk_dirat(fs->root_fd, segs, n - 1, 0, &dfd, &owned);
         if (err != SLIME_IO_OK) return err;
         rc = fstatat(dfd, segs[n - 1], &st, AT_SYMLINK_NOFOLLOW);
         int e = errno;
@@ -384,12 +400,10 @@ slime_io_err_t slime_io_v1_fs_stat(slime_io_v1_fs_t *fs, const char *rel_path, s
 
 slime_io_err_t slime_io_v1_fs_file_sync(slime_io_v1_fs_t *fs, uint64_t handle) {
     if (!fs) return SLIME_IO_ERR_INVALID_INPUT;
-    pthread_mutex_lock(&fs->mu);
-    fs_slot_t *s = lookup_slot_locked(fs, handle);
-    if (!s) { pthread_mutex_unlock(&fs->mu); return SLIME_IO_ERR_STALE_HANDLE; }
-    int fd = s->fd;
-    s->in_flight++;
-    pthread_mutex_unlock(&fs->mu);
+    fs_slot_t *s = NULL;
+    int fd = -1;
+    slime_io_err_t err = fs_slot_acquire(fs, handle, 0, &s, &fd);
+    if (err != SLIME_IO_OK) return err;
     int rc = fsync(fd);
     int e = errno;
     fs_slot_release(fs, s);
@@ -408,9 +422,9 @@ slime_io_err_t slime_io_v1_fs_rename(slime_io_v1_fs_t *fs, const char *from_rel,
     if (err != SLIME_IO_OK) return err;
     if (fn == 0 || tn == 0) return SLIME_IO_ERR_INVALID_INPUT;
     int fdfd = -1, fown = 0, tdfd = -1, town = 0;
-    err = open_parent_dirat(fs->root_fd, fsegs, fn, &fdfd, &fown);
+    err = walk_dirat(fs->root_fd, fsegs, fn - 1, 0, &fdfd, &fown);
     if (err != SLIME_IO_OK) return err;
-    err = open_parent_dirat(fs->root_fd, tsegs, tn, &tdfd, &town);
+    err = walk_dirat(fs->root_fd, tsegs, tn - 1, 0, &tdfd, &town);
     if (err != SLIME_IO_OK) { if (fown) close(fdfd); return err; }
     int rc = renameat(fdfd, fsegs[fn - 1], tdfd, tsegs[tn - 1]);
     int e = errno;
@@ -434,11 +448,7 @@ slime_io_err_t slime_io_v1_fs_file_close(slime_io_v1_fs_t *fs, uint64_t handle) 
         pthread_mutex_unlock(&fs->mu);
         return SLIME_IO_OK;
     }
-    s->fd = -1;
-    s->closing = 0;
-    if (s->gen == UINT32_MAX) s->exhausted = 1;
-    else s->gen++;
-    fs->live--;
+    retire_slot_locked(fs, s);
     pthread_mutex_unlock(&fs->mu);
     return (close(fd) == 0) ? SLIME_IO_OK : map_errno_v1(errno);
 }
@@ -451,19 +461,9 @@ slime_io_err_t slime_io_v1_fs_sync_dir(slime_io_v1_fs_t *fs, const char *rel_dir
     size_t n = 0;
     slime_io_err_t err = validate_rel_path(rel_dir, pbuf, sizeof(pbuf), segs, 64, &n);
     if (err != SLIME_IO_OK) return err;
-    int cur = fs->root_fd;
-    int owned = 0;
-    for (size_t i = 0; i < n; i++) {
-        int next = openat(cur, segs[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (next < 0) {
-            int e = errno;
-            if (owned) close(cur);
-            return map_errno_v1(e);
-        }
-        if (owned) close(cur);
-        cur = next;
-        owned = 1;
-    }
+    int cur = -1, owned = 0;
+    err = walk_dirat(fs->root_fd, segs, n, 0, &cur, &owned);
+    if (err != SLIME_IO_OK) return err;
     int rc = fsync(cur);
     int e = errno;
     if (owned) close(cur);
@@ -480,7 +480,7 @@ slime_io_err_t slime_io_v1_fs_remove(slime_io_v1_fs_t *fs, const char *rel_path)
     if (err != SLIME_IO_OK) return err;
     if (n == 0) return SLIME_IO_ERR_INVALID_INPUT;
     int dfd = -1, owned = 0;
-    err = open_parent_dirat(fs->root_fd, segs, n, &dfd, &owned);
+    err = walk_dirat(fs->root_fd, segs, n - 1, 0, &dfd, &owned);
     if (err != SLIME_IO_OK) return err;
     struct stat st;
     if (fstatat(dfd, segs[n - 1], &st, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -502,24 +502,9 @@ slime_io_err_t slime_io_v1_fs_mkdir_all(slime_io_v1_fs_t *fs, const char *rel_di
     size_t n = 0;
     slime_io_err_t err = validate_rel_path(rel_dir, pbuf, sizeof(pbuf), segs, 64, &n);
     if (err != SLIME_IO_OK) return err;
-    int cur = fs->root_fd;
-    int owned = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (mkdirat(cur, segs[i], 0700) != 0 && errno != EEXIST) {
-            int e = errno;
-            if (owned) close(cur);
-            return map_errno_v1(e);
-        }
-        int next = openat(cur, segs[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (next < 0) {
-            int e = errno;
-            if (owned) close(cur);
-            return map_errno_v1(e);
-        }
-        if (owned) close(cur);
-        cur = next;
-        owned = 1;
-    }
+    int cur = -1, owned = 0;
+    err = walk_dirat(fs->root_fd, segs, n, 0700, &cur, &owned);
+    if (err != SLIME_IO_OK) return err;
     if (owned) close(cur);
     return SLIME_IO_OK;
 }
@@ -536,19 +521,9 @@ slime_io_err_t slime_io_v1_fs_read_dir(slime_io_v1_fs_t *fs, const char *rel_dir
     size_t n = 0;
     slime_io_err_t err = validate_rel_path(rel_dir, pbuf, sizeof(pbuf), segs, 64, &n);
     if (err != SLIME_IO_OK) return err;
-    int cur = fs->root_fd;
-    int owned = 0;
-    for (size_t i = 0; i < n; i++) {
-        int next = openat(cur, segs[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (next < 0) {
-            int e = errno;
-            if (owned) close(cur);
-            return map_errno_v1(e);
-        }
-        if (owned) close(cur);
-        cur = next;
-        owned = 1;
-    }
+    int cur = -1, owned = 0;
+    err = walk_dirat(fs->root_fd, segs, n, 0, &cur, &owned);
+    if (err != SLIME_IO_OK) return err;
     int dfd = dup(cur);
     if (owned) close(cur);
     if (dfd < 0) return map_errno_v1(errno);
@@ -593,7 +568,7 @@ slime_io_err_t slime_io_v1_fs_write_atomic(
     if (rc != SLIME_IO_OK) return rc;
     if (!n) return SLIME_IO_ERR_INVALID_INPUT;
     int parent = -1, owned = 0;
-    rc = open_parent_dirat(fs->root_fd, segs, n, &parent, &owned);
+    rc = walk_dirat(fs->root_fd, segs, n - 1, 0, &parent, &owned);
     if (rc != SLIME_IO_OK) return rc;
     const char *dest = segs[n - 1];
     struct stat st;

@@ -201,7 +201,7 @@ static int find_node_index_locked(const slime_a11y_v1_t *a11y, uint64_t id, size
 }
 
 static int valid_role(uint32_t role) {
-    return role >= SLIME_DESKTOP_ROLE_WINDOW && role <= SLIME_DESKTOP_ROLE_DIALOG;
+    return role >= SLIME_DESKTOP_ROLE_WINDOW && role <= SLIME_DESKTOP_ROLE_SCROLL_VIEW;
 }
 
 static void enqueue_action_locked(
@@ -267,8 +267,9 @@ static accesskit_role map_role(uint32_t role, uint32_t flags) {
         case SLIME_DESKTOP_ROLE_TAB:       return ACCESSKIT_ROLE_TAB;
         case SLIME_DESKTOP_ROLE_MENU:      return ACCESSKIT_ROLE_MENU;
         case SLIME_DESKTOP_ROLE_MENU_ITEM: return ACCESSKIT_ROLE_MENU_ITEM;
-        case SLIME_DESKTOP_ROLE_DIALOG:    return ACCESSKIT_ROLE_DIALOG;
-        default:                           return ACCESSKIT_ROLE_UNKNOWN;
+        case SLIME_DESKTOP_ROLE_DIALOG:      return ACCESSKIT_ROLE_DIALOG;
+        case SLIME_DESKTOP_ROLE_SCROLL_VIEW: return ACCESSKIT_ROLE_SCROLL_VIEW;
+        default:                             return ACCESSKIT_ROLE_UNKNOWN;
     }
 }
 
@@ -295,6 +296,12 @@ static void populate_actions(struct accesskit_node *ak, uint32_t role, uint32_t 
             break;
         default:
             break;
+    }
+}
+
+static void ak_set_bounds(struct accesskit_node *ak, double x, double y, double w, double h) {
+    if (w > 0.0 && h > 0.0) {
+        accesskit_node_set_bounds(ak, accesskit_rect_new(x, y, x + w, y + h));
     }
 }
 
@@ -332,12 +339,7 @@ static struct accesskit_tree_update *build_tree_update_locked(const slime_a11y_v
             ? a11y->window_title_len
             : strlen("Slime Window");
         accesskit_node_set_label_with_length(root, title, title_len);
-        if (a11y->root_w > 0.0 && a11y->root_h > 0.0) {
-            accesskit_rect bounds = accesskit_rect_new(
-                a11y->root_x, a11y->root_y,
-                a11y->root_x + a11y->root_w, a11y->root_y + a11y->root_h);
-            accesskit_node_set_bounds(root, bounds);
-        }
+        ak_set_bounds(root, a11y->root_x, a11y->root_y, a11y->root_w, a11y->root_h);
         for (size_t i = 0; i < a11y->count; i++) {
             if (a11y->nodes[i].parent_id == 0) {
                 accesskit_node_push_child(root, (accesskit_node_id)a11y->nodes[i].id);
@@ -377,12 +379,7 @@ static struct accesskit_tree_update *build_tree_update_locked(const slime_a11y_v
                 accesskit_node_set_value_with_length(ak, n->value, n->value_len);
             }
         }
-        if (n->w > 0.0f && n->h > 0.0f) {
-            accesskit_rect bounds = accesskit_rect_new(
-                (double)n->x, (double)n->y,
-                (double)n->x + (double)n->w, (double)n->y + (double)n->h);
-            accesskit_node_set_bounds(ak, bounds);
-        }
+        ak_set_bounds(ak, (double)n->x, (double)n->y, (double)n->w, (double)n->h);
         if (n->flags & SLIME_DESKTOP_A11Y_DISABLED) {
             accesskit_node_set_disabled(ak);
         } else {
@@ -413,12 +410,7 @@ static struct accesskit_tree_update *build_tree_update_locked(const slime_a11y_v
                 accesskit_node_set_character_lengths(run, nchars, char_lens);
                 free(char_lens);
             }
-            if (n->w > 0.0f && n->h > 0.0f) {
-                accesskit_rect bounds = accesskit_rect_new(
-                    (double)n->x, (double)n->y,
-                    (double)n->x + (double)n->w, (double)n->y + (double)n->h);
-                accesskit_node_set_bounds(run, bounds);
-            }
+            ak_set_bounds(run, (double)n->x, (double)n->y, (double)n->w, (double)n->h);
             accesskit_node_push_child(ak, (accesskit_node_id)run_id);
             if (n->text_sel_start >= 0 && n->text_sel_end >= 0) {
                 /* std/ui passes UTF-8 byte offsets; AccessKit expects char indices. */
@@ -1049,6 +1041,13 @@ slime_io_err_t slime_a11y_get_node(
     return SLIME_IO_OK;
 }
 
+static slime_io_err_t a11y_unlock_err(
+    slime_a11y_v1_t *a11y, const char *msg, slime_io_err_t err) {
+    a11y_set_err(a11y, msg);
+    a11y_unlock(a11y);
+    return err;
+}
+
 slime_io_err_t slime_a11y_dispatch_action(
     slime_a11y_v1_t *a11y,
     uint64_t node_id,
@@ -1065,26 +1064,18 @@ slime_io_err_t slime_a11y_dispatch_action(
     a11y_lock(a11y);
     size_t idx = 0;
     if (!find_node_index_locked(a11y, node_id, &idx)) {
-        a11y_set_err(a11y, "a11y action target node not found");
-        a11y_unlock(a11y);
-        return SLIME_IO_ERR_NOT_FOUND;
+        return a11y_unlock_err(a11y, "a11y action target node not found", SLIME_IO_ERR_NOT_FOUND);
     }
     const slime_a11y_owned_node_t *n = &a11y->nodes[idx];
     if (n->flags & SLIME_DESKTOP_A11Y_DISABLED) {
-        a11y_set_err(a11y, "a11y action rejected on disabled control");
-        a11y_unlock(a11y);
-        return SLIME_IO_ERR_PERMISSION_DENIED;
+        return a11y_unlock_err(a11y, "a11y action rejected on disabled control", SLIME_IO_ERR_PERMISSION_DENIED);
     }
     if (action == SLIME_DESKTOP_A11Y_ACT_SET_VALUE &&
         n->role != SLIME_DESKTOP_ROLE_TEXT_BOX && n->role != SLIME_DESKTOP_ROLE_DROPDOWN) {
-        a11y_set_err(a11y, "set_value requires a text box or dropdown control");
-        a11y_unlock(a11y);
-        return SLIME_IO_ERR_INVALID_INPUT;
+        return a11y_unlock_err(a11y, "set_value requires a text box or dropdown control", SLIME_IO_ERR_INVALID_INPUT);
     }
     if (action == SLIME_DESKTOP_A11Y_ACT_TOGGLE && n->role != SLIME_DESKTOP_ROLE_CHECKBOX) {
-        a11y_set_err(a11y, "toggle requires a checkbox control");
-        a11y_unlock(a11y);
-        return SLIME_IO_ERR_INVALID_INPUT;
+        return a11y_unlock_err(a11y, "toggle requires a checkbox control", SLIME_IO_ERR_INVALID_INPUT);
     }
     enqueue_action_locked(a11y, node_id, action, value_utf8, vlen);
     a11y_set_err(a11y, NULL);

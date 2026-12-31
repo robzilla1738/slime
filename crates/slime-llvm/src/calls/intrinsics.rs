@@ -4,6 +4,43 @@ use super::super::*;
 pub(crate) struct IntrinsicWorkers<'a> {
     pub(crate) current: Option<&'a task_failure::Workers>,
     pub(crate) all: &'a task_failure::Workers,
+    pub(crate) coro: Option<&'a wasm_coro::CoroPlan>,
+}
+
+fn emit_extract_handle(out: &mut String, m: &Module, param_ty: &Type, options: &CodegenOptions) -> &'static str {
+    if abi::coerced_param(m, param_ty, options) == Some("i64") {
+        return "%p0";
+    }
+    let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, param_ty));
+    "%h"
+}
+
+fn emit_ret_handle(
+    out: &mut String,
+    m: &Module,
+    ret_ty: &Type,
+    ret_hdr: &str,
+    options: &CodegenOptions,
+    handle: &str,
+) {
+    if matches!(abi::return_abi(m, ret_ty, options), abi::ReturnAbi::Coerced("i64")) {
+        let _ = writeln!(out, "  ret i64 {handle}");
+    } else {
+        let _ = writeln!(out, "  %res = insertvalue {ret_hdr} undef, i64 {handle}, 0");
+        let _ = writeln!(out, "  ret {ret_hdr} %res");
+    }
+}
+
+fn emit_extract_fat_ptr(out: &mut String, m: &Module, param_ty: &Type, options: &CodegenOptions) {
+    if abi::indirect(m, param_ty, options).is_some() {
+        let _ = writeln!(out, "  %dw = load i64, ptr %p0, align 8");
+        let _ = writeln!(out, "  %vtp = getelementptr inbounds i8, ptr %p0, i64 8");
+        let _ = writeln!(out, "  %vt = load i64, ptr %vtp, align 8");
+    } else {
+        let fat_lty = llvm_type(m, param_ty);
+        let _ = writeln!(out, "  %dw = extractvalue {fat_lty} %p0, 0");
+        let _ = writeln!(out, "  %vt = extractvalue {fat_lty} %p0, 1");
+    }
 }
 
 pub(crate) fn emit_intrinsic_function(
@@ -35,15 +72,28 @@ pub(crate) fn emit_intrinsic_function(
             let _ = writeln!(out, "  %r = call{ff} {ty} @{symbol}({ty} %p0)");
             let _ = writeln!(out, "  ret {ty} %r");
         }
+        MirIntrinsic::SecretMarkBuf => {
+            let _ = writeln!(out, "  %sp = getelementptr %slime.Table, ptr %p0, i32 0, i32 11");
+            let _ = writeln!(out, "  store i32 1, ptr %sp");
+            let _ = writeln!(out, "  ret void");
+        }
         MirIntrinsic::ExternCall { extern_id, args: ext_modes } => {
             let ext = &m.extern_fns[extern_id.index()];
-            let mut call_args = Vec::with_capacity(ext_modes.len());
+            let ext_ret_abi = abi::return_abi(m, &ext.ret, options);
+            let ext_ret_lty = llvm_type(m, &ext.ret);
+            let ext_ret_hdr = abi::return_header(&ext_ret_abi, &ext_ret_lty);
+            let mut call_args = Vec::with_capacity(ext_modes.len() + 1);
+            if let abi::ReturnAbi::Sret { lty, align } = &ext_ret_abi {
+                call_args.push(format!("ptr sret({lty}) align {align} %__sret"));
+            }
+            let mut ext_param_abi = abi::Parameters::new(m, options, &ext.ret);
             let mut scalar_writebacks: Vec<(usize, u32, bool)> = Vec::new();
             for (i, (l, mode)) in f.param_locals().iter().zip(ext_modes.iter()).enumerate() {
                 if matches!(l.ty, Type::Unit) {
                     continue;
                 }
-                let target_lty = llvm_type(m, &ext.params[i]);
+                let p_mode = ext_param_abi.next(m, &ext.params[i], options);
+                let target_lty = abi::argument_type(m, &ext.params[i], options, &p_mode);
                 match mode {
                     slime_mir::ExternArgMode::Slice { .. } => {
                         let ptr_tmp = if abi::indirect(m, &l.ty, options).is_some() {
@@ -89,15 +139,14 @@ pub(crate) fn emit_intrinsic_function(
                         }
                     }
                     slime_mir::ExternArgMode::Direct => {
-                        call_args.push(format!("{} %p{i}", llvm_type(m, &l.ty)));
+                        call_args.push(format!("{target_lty} %p{i}"));
                     }
                 }
             }
-            let ext_ret = llvm_type(m, &ext.ret);
-            if ext_ret == "{}" {
+            if ext_ret_hdr == "void" {
                 let _ = writeln!(out, "  call void @{}({})", ext.symbol, call_args.join(", "));
             } else {
-                let _ = writeln!(out, "  %rv = call {ext_ret} @{}({})", ext.symbol, call_args.join(", "));
+                let _ = writeln!(out, "  %rv = call {ext_ret_hdr} @{}({})", ext.symbol, call_args.join(", "));
             }
             for (i, bits, signed) in scalar_writebacks {
                 let align = bits / 8;
@@ -106,10 +155,10 @@ pub(crate) fn emit_intrinsic_function(
                 let _ = writeln!(out, "  %ex{i} = {ext_op} i{bits} %eo{i} to i32");
                 let _ = writeln!(out, "  store i32 %ex{i}, ptr %p{i}");
             }
-            if ext_ret == "{}" {
+            if ext_ret_hdr == "void" {
                 let _ = writeln!(out, "  ret void");
             } else {
-                let _ = writeln!(out, "  ret {ext_ret} %rv");
+                let _ = writeln!(out, "  ret {ext_ret_hdr} %rv");
             }
         }
         MirIntrinsic::SharedNew { inner_ty, .. } => {
@@ -126,17 +175,22 @@ pub(crate) fn emit_intrinsic_function(
                 if abi::indirect(m, inner_ty, options).is_some() {
                     let _ = writeln!(out, "  %val = load {lty}, ptr %p0, align {al}");
                     let _ = writeln!(out, "  store {lty} %val, ptr %pay, align {al}");
+                } else if let Some(cty) = abi::coerced_param(m, inner_ty, options) {
+                    let cal = abi::coerced_align(cty, al);
+                    let _ = writeln!(out, "  %cs = alloca {cty}, align {cal}");
+                    let _ = writeln!(out, "  store {cty} %p0, ptr %cs, align {cal}");
+                    let _ = writeln!(out, "  %val = load {lty}, ptr %cs, align {al}");
+                    let _ = writeln!(out, "  store {lty} %val, ptr %pay, align {al}");
                 } else {
                     let _ = writeln!(out, "  store {lty} %p0, ptr %pay, align {al}");
                 }
             }
             let _ = writeln!(out, "  %h = ptrtoint ptr %blk to i64");
-            let _ = writeln!(out, "  %res = insertvalue {ret_hdr} undef, i64 %h, 0");
-            let _ = writeln!(out, "  ret {ret_hdr} %res");
+            emit_ret_handle(out, m, &f.ret_ty, ret_hdr, options, "%h");
         }
         MirIntrinsic::SharedClone { .. } => {
-            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
-            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            let h = emit_extract_handle(out, m, &f.locals[0].ty, options);
+            let _ = writeln!(out, "  %blk = inttoptr i64 {h} to ptr");
             if is_wasm {
                 let _ = writeln!(out, "  %c0 = load i64, ptr %blk, align 8");
                 let _ = writeln!(out, "  %c1 = add i64 %c0, 1");
@@ -147,26 +201,43 @@ pub(crate) fn emit_intrinsic_function(
             let _ = writeln!(out, "  ret {ret_hdr} %p0");
         }
         MirIntrinsic::SharedGet { inner_ty, .. } => {
-            if ret_hdr == "void" {
+            let ret_lty = llvm_type(m, &f.ret_ty);
+            if ret_lty == "{}" {
                 let _ = writeln!(out, "  ret void");
             } else {
                 let (_, al) = llvm_type_size_align(m, inner_ty, target);
                 let pay_off = slime_mir::align_up(16, al.max(1));
-                let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
-                let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+                let h = emit_extract_handle(out, m, &f.locals[0].ty, options);
+                let _ = writeln!(out, "  %blk = inttoptr i64 {h} to ptr");
                 let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
                 if matches!(f.ret_ty, Type::Ref { .. }) {
                     let _ = writeln!(out, "  ret {ret_hdr} %pay");
                 } else {
                     let lty = llvm_type(m, inner_ty);
                     let _ = writeln!(out, "  %val = load {lty}, ptr %pay, align {al}");
-                    let _ = writeln!(out, "  ret {ret_hdr} %val");
+                    match abi::return_abi(m, &f.ret_ty, options) {
+                        abi::ReturnAbi::Sret { align, .. } => {
+                            let _ = writeln!(out, "  store {lty} %val, ptr %__sret, align {align}");
+                            let _ = writeln!(out, "  ret void");
+                        }
+                        abi::ReturnAbi::Coerced(cty) => {
+                            let cal = abi::coerced_align(cty, al);
+                            let _ = writeln!(out, "  %rcs = alloca {cty}, align {cal}");
+                            let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %rcs, align {cal}");
+                            let _ = writeln!(out, "  store {lty} %val, ptr %rcs, align {al}");
+                            let _ = writeln!(out, "  %rcv = load {cty}, ptr %rcs, align {cal}");
+                            let _ = writeln!(out, "  ret {cty} %rcv");
+                        }
+                        abi::ReturnAbi::Direct => {
+                            let _ = writeln!(out, "  ret {ret_hdr} %val");
+                        }
+                    }
                 }
             }
         }
         MirIntrinsic::SharedRefCount { .. } => {
-            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
-            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            let h = emit_extract_handle(out, m, &f.locals[0].ty, options);
+            let _ = writeln!(out, "  %blk = inttoptr i64 {h} to ptr");
             if is_wasm {
                 let _ = writeln!(out, "  %rc = load i64, ptr %blk, align 8");
             } else {
@@ -178,8 +249,8 @@ pub(crate) fn emit_intrinsic_function(
             let (_, al) = llvm_type_size_align(m, inner_ty, target);
             let pay_off = slime_mir::align_up(16, al.max(1));
             let lty = llvm_type(m, inner_ty);
-            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
-            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            let h = emit_extract_handle(out, m, &f.locals[0].ty, options);
+            let _ = writeln!(out, "  %blk = inttoptr i64 {h} to ptr");
             if is_wasm {
                 let _ = writeln!(out, "  %prev = load i64, ptr %blk, align 8");
                 let _ = writeln!(out, "  %next = sub i64 %prev, 1");
@@ -197,6 +268,14 @@ pub(crate) fn emit_intrinsic_function(
                     || abi::indirect(m, inner_ty, options).is_some()
                 {
                     let _ = writeln!(out, "  call void @{}(ptr %pay)", df_fn.name);
+                } else if let Some(cty) = abi::coerced_param(m, inner_ty, options) {
+                    let cal = abi::coerced_align(cty, al);
+                    let _ = writeln!(out, "  %dcs = alloca {cty}, align {cal}");
+                    let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %dcs, align {cal}");
+                    let _ = writeln!(out, "  %pval = load {lty}, ptr %pay, align {al}");
+                    let _ = writeln!(out, "  store {lty} %pval, ptr %dcs, align {al}");
+                    let _ = writeln!(out, "  %pcv = load {cty}, ptr %dcs, align {cal}");
+                    let _ = writeln!(out, "  call void @{}({cty} %pcv)", df_fn.name);
                 } else {
                     let _ = writeln!(out, "  %pval = load {lty}, ptr %pay, align {al}");
                     let _ = writeln!(out, "  call void @{}({lty} %pval)", df_fn.name);
@@ -219,8 +298,8 @@ pub(crate) fn emit_intrinsic_function(
             let _ = writeln!(out, "  ret void");
         }
         MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakClone { .. } => {
-            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
-            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            let h = emit_extract_handle(out, m, &f.locals[0].ty, options);
+            let _ = writeln!(out, "  %blk = inttoptr i64 {h} to ptr");
             let _ = writeln!(out, "  %wptr = getelementptr i8, ptr %blk, i64 8");
             if is_wasm {
                 let _ = writeln!(out, "  %w0 = load i64, ptr %wptr, align 8");
@@ -229,12 +308,11 @@ pub(crate) fn emit_intrinsic_function(
             } else {
                 let _ = writeln!(out, "  %wold = atomicrmw add ptr %wptr, i64 1 monotonic, align 8");
             }
-            let _ = writeln!(out, "  %res = insertvalue {ret_hdr} undef, i64 %h, 0");
-            let _ = writeln!(out, "  ret {ret_hdr} %res");
+            emit_ret_handle(out, m, &f.ret_ty, ret_hdr, options, h);
         }
         MirIntrinsic::WeakUpgrade { .. } => {
-            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
-            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            let h = emit_extract_handle(out, m, &f.locals[0].ty, options);
+            let _ = writeln!(out, "  %blk = inttoptr i64 {h} to ptr");
             if is_wasm {
                 let _ = writeln!(out, "  %s0 = load i64, ptr %blk, align 8");
                 let _ = writeln!(out, "  %dead = icmp eq i64 %s0, 0");
@@ -242,7 +320,7 @@ pub(crate) fn emit_intrinsic_function(
                 let _ = writeln!(out, "win:");
                 let _ = writeln!(out, "  %s1 = add i64 %s0, 1");
                 let _ = writeln!(out, "  store i64 %s1, ptr %blk, align 8");
-                let _ = writeln!(out, "  ret i64 %h");
+                let _ = writeln!(out, "  ret i64 {h}");
                 let _ = writeln!(out, "none:");
                 let _ = writeln!(out, "  ret i64 0");
             } else {
@@ -263,14 +341,14 @@ pub(crate) fn emit_intrinsic_function(
                 let _ = writeln!(out, "retry:");
                 let _ = writeln!(out, "  br label %loop");
                 let _ = writeln!(out, "win:");
-                let _ = writeln!(out, "  ret i64 %h");
+                let _ = writeln!(out, "  ret i64 {h}");
                 let _ = writeln!(out, "none:");
                 let _ = writeln!(out, "  ret i64 0");
             }
         }
         MirIntrinsic::WeakStrongCount { .. } => {
-            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
-            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            let h = emit_extract_handle(out, m, &f.locals[0].ty, options);
+            let _ = writeln!(out, "  %blk = inttoptr i64 {h} to ptr");
             if is_wasm {
                 let _ = writeln!(out, "  %rc = load i64, ptr %blk, align 8");
             } else {
@@ -279,8 +357,8 @@ pub(crate) fn emit_intrinsic_function(
             let _ = writeln!(out, "  ret i64 %rc");
         }
         MirIntrinsic::WeakWeakCount { .. } => {
-            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
-            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            let h = emit_extract_handle(out, m, &f.locals[0].ty, options);
+            let _ = writeln!(out, "  %blk = inttoptr i64 {h} to ptr");
             let _ = writeln!(out, "  %wptr = getelementptr i8, ptr %blk, i64 8");
             if is_wasm {
                 let _ = writeln!(out, "  %sc = load i64, ptr %blk, align 8");
@@ -297,8 +375,8 @@ pub(crate) fn emit_intrinsic_function(
             let _ = writeln!(out, "  ret i64 %res");
         }
         MirIntrinsic::WeakDrop { .. } => {
-            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
-            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            let h = emit_extract_handle(out, m, &f.locals[0].ty, options);
+            let _ = writeln!(out, "  %blk = inttoptr i64 {h} to ptr");
             let _ = writeln!(out, "  %wptr = getelementptr i8, ptr %blk, i64 8");
             if is_wasm {
                 let _ = writeln!(out, "  %prev = load i64, ptr %wptr, align 8");
@@ -329,6 +407,12 @@ pub(crate) fn emit_intrinsic_function(
                     if abi::indirect(m, data_ty, options).is_some() {
                         let _ = writeln!(out, "  %val = load {lty}, ptr %p0, align {al}");
                         let _ = writeln!(out, "  store {lty} %val, ptr %blk, align {al}");
+                    } else if let Some(cty) = abi::coerced_param(m, data_ty, options) {
+                        let cal = abi::coerced_align(cty, al);
+                        let _ = writeln!(out, "  %cs = alloca {cty}, align {cal}");
+                        let _ = writeln!(out, "  store {cty} %p0, ptr %cs, align {cal}");
+                        let _ = writeln!(out, "  %val = load {lty}, ptr %cs, align {al}");
+                        let _ = writeln!(out, "  store {lty} %val, ptr %blk, align {al}");
                     } else {
                         let _ = writeln!(out, "  store {lty} %p0, ptr %blk, align {al}");
                     }
@@ -339,15 +423,20 @@ pub(crate) fn emit_intrinsic_function(
                 let _ = writeln!(out, "  %dw = ptrtoint ptr %p0 to i64");
                 "%dw"
             };
-            let _ = writeln!(out, "  %f0 = insertvalue {ret_hdr} undef, i64 {word}, 0");
-            let _ = writeln!(out, "  %f1 = insertvalue {ret_hdr} %f0, i64 {}, 1", vtable.0);
-            let _ = writeln!(out, "  ret {ret_hdr} %f1");
+            if let abi::ReturnAbi::Sret { align, .. } = abi::return_abi(m, &f.ret_ty, options) {
+                let _ = writeln!(out, "  store i64 {word}, ptr %__sret, align {align}");
+                let _ = writeln!(out, "  %fvp = getelementptr inbounds i8, ptr %__sret, i64 8");
+                let _ = writeln!(out, "  store i64 {}, ptr %fvp, align {align}", vtable.0);
+                let _ = writeln!(out, "  ret void");
+            } else {
+                let _ = writeln!(out, "  %f0 = insertvalue {ret_hdr} undef, i64 {word}, 0");
+                let _ = writeln!(out, "  %f1 = insertvalue {ret_hdr} %f0, i64 {}, 1", vtable.0);
+                let _ = writeln!(out, "  ret {ret_hdr} %f1");
+            }
         }
         MirIntrinsic::FatPtrCall { fat_struct, method_index, consumes } => {
             let owned = m.fat_ptr_structs.get(fat_struct).is_some_and(|d| d.owned);
-            let fat_lty = llvm_type(m, &f.locals[0].ty);
-            let _ = writeln!(out, "  %dw = extractvalue {fat_lty} %p0, 0");
-            let _ = writeln!(out, "  %vt = extractvalue {fat_lty} %p0, 1");
+            emit_extract_fat_ptr(out, m, &f.locals[0].ty, options);
             let _ = writeln!(out, "  %dptr = inttoptr i64 %dw to ptr");
             let candidates: Vec<_> = m
                 .vtables
@@ -366,9 +455,20 @@ pub(crate) fn emit_intrinsic_function(
                 let c_lty = llvm_type(m, &vt.concrete_ty);
                 let (_, c_al) = llvm_type_size_align(m, &vt.concrete_ty, target);
                 let _ = writeln!(out, "vt_{}:", vt.id.0);
-                let mut call_args = Vec::with_capacity(f.param_count);
+                let mut call_args = Vec::with_capacity(f.param_count + 1);
+                if let abi::ReturnAbi::Sret { lty, align } = abi::return_abi(m, &f.ret_ty, options) {
+                    call_args.push(format!("ptr sret({lty}) align {align} %__sret"));
+                }
                 if wants_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
                     call_args.push("ptr %dptr".to_owned());
+                } else if let Some(cty) = abi::coerced_param(m, &vt.concrete_ty, options) {
+                    let cal = abi::coerced_align(cty, c_al);
+                    let _ = writeln!(out, "  %dcs_{} = alloca {cty}, align {cal}", vt.id.0);
+                    let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %dcs_{}, align {cal}", vt.id.0);
+                    let _ = writeln!(out, "  %dv_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                    let _ = writeln!(out, "  store {c_lty} %dv_{}, ptr %dcs_{}, align {c_al}", vt.id.0, vt.id.0);
+                    let _ = writeln!(out, "  %dc_{} = load {cty}, ptr %dcs_{}, align {cal}", vt.id.0, vt.id.0);
+                    call_args.push(format!("{cty} %dc_{}", vt.id.0));
                 } else {
                     let _ = writeln!(out, "  %dv_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
                     call_args.push(format!("{c_lty} %dv_{}", vt.id.0));
@@ -402,6 +502,14 @@ pub(crate) fn emit_intrinsic_function(
                         let df_ref = matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
                         if df_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
                             let _ = writeln!(out, "  call void @{}(ptr %dptr)", df_fn.name);
+                        } else if let Some(cty) = abi::coerced_param(m, &vt.concrete_ty, options) {
+                            let cal = abi::coerced_align(cty, c_al);
+                            let _ = writeln!(out, "  %ddcs_{} = alloca {cty}, align {cal}", vt.id.0);
+                            let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %ddcs_{}, align {cal}", vt.id.0);
+                            let _ = writeln!(out, "  %dd_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                            let _ = writeln!(out, "  store {c_lty} %dd_{}, ptr %ddcs_{}, align {c_al}", vt.id.0, vt.id.0);
+                            let _ = writeln!(out, "  %ddc_{} = load {cty}, ptr %ddcs_{}, align {cal}", vt.id.0, vt.id.0);
+                            let _ = writeln!(out, "  call void @{}({cty} %ddc_{})", df_fn.name, vt.id.0);
                         } else {
                             let _ = writeln!(out, "  %dd_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
                             let _ = writeln!(out, "  call void @{}({c_lty} %dd_{})", df_fn.name, vt.id.0);
@@ -430,9 +538,7 @@ pub(crate) fn emit_intrinsic_function(
             if !owned {
                 let _ = writeln!(out, "  ret void");
             } else {
-                let fat_lty = llvm_type(m, &f.locals[0].ty);
-                let _ = writeln!(out, "  %dw = extractvalue {fat_lty} %p0, 0");
-                let _ = writeln!(out, "  %vt = extractvalue {fat_lty} %p0, 1");
+                emit_extract_fat_ptr(out, m, &f.locals[0].ty, options);
                 let _ = writeln!(out, "  %dptr = inttoptr i64 %dw to ptr");
                 let _ = writeln!(out, "  %is_null = icmp eq i64 %dw, 0");
                 let _ = writeln!(out, "  br i1 %is_null, label %null_done, label %check_vt");
@@ -457,6 +563,14 @@ pub(crate) fn emit_intrinsic_function(
                     let df_ref = matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
                     if df_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
                         let _ = writeln!(out, "  call void @{}(ptr %dptr)", df_fn.name);
+                    } else if let Some(cty) = abi::coerced_param(m, &vt.concrete_ty, options) {
+                        let cal = abi::coerced_align(cty, c_al);
+                        let _ = writeln!(out, "  %dcs_{} = alloca {cty}, align {cal}", vt.id.0);
+                        let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %dcs_{}, align {cal}", vt.id.0);
+                        let _ = writeln!(out, "  %dv_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                        let _ = writeln!(out, "  store {c_lty} %dv_{}, ptr %dcs_{}, align {c_al}", vt.id.0, vt.id.0);
+                        let _ = writeln!(out, "  %dc_{} = load {cty}, ptr %dcs_{}, align {cal}", vt.id.0, vt.id.0);
+                        let _ = writeln!(out, "  call void @{}({cty} %dc_{})", df_fn.name, vt.id.0);
                     } else {
                         let _ = writeln!(out, "  %dv_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
                         let _ = writeln!(out, "  call void @{}({c_lty} %dv_{})", df_fn.name, vt.id.0);

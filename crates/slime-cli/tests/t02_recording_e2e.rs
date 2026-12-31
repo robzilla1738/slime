@@ -394,6 +394,74 @@ fn native_shop_flight_history_mmap_ring_survives_sigkill_and_wraps() {
         assert!(!rec.complete, "{name} falsely claimed complete=true: {:?}", rec.header);
         assert!(rec.header.dropped_events > 0, "{name} falsely claimed dropped_events=0: {:?}", rec.header);
     }
+
+    // 4. Compact binary REC_TAG_BATCH (tag=1) proof: zero fallback to tag=3, exact
+    //    RequestStart/ResponseSent decode, and projected 10 min @ 400 rps << 50 MB.
+    let db_b = dir.path().join("batch.db");
+    let out_b = dir.path().join("batch.slimering");
+    let pol_b = dir.path().join("batch.toml");
+    fs::write(
+        &pol_b,
+        "[record]\nmode = \"all\"\ntier = \"flight_history\"\nbackpressure = \"drop_oldest\"\ncompress_content = true\n[limits]\nring_bytes = 2097152\n",
+    )
+    .expect("write batch.toml");
+    let mut ch_b = Command::new(&bin)
+        .args(["--db", db_b.to_str().expect("utf8 db_b"), "--port", "0"])
+        .env("SLIME_GRANT_NET", "loopback")
+        .env("SLIME_GRANT_DB", &db_b)
+        .env("SLIME_RECORD_OUT", &out_b)
+        .env("SLIME_RECORD_POLICY", &pol_b)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn shop batch");
+    let p_b = wait_port(ch_b.stdout.as_mut().expect("stdout"));
+    for id in 1u32..=200u32 {
+        let body = format!("{{\"id\":{id},\"sku\":101,\"qty\":1}}");
+        let req = format!(
+            "POST /checkout HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = http_send(p_b, &req);
+        assert!(resp.starts_with("HTTP/1.1 201") || resp.starts_with("HTTP/1.1 409"), "{resp}");
+    }
+    let _ = Command::new("kill").args(["-TERM", &ch_b.id().to_string()]).status();
+    let _ = ch_b.wait().expect("wait shop batch");
+    let raw_b = fs::read(&out_b).expect("read batch.slimering");
+    let ga = u64::from_le_bytes(raw_b[16..24].try_into().expect("ga"));
+    let gb = u64::from_le_bytes(raw_b[144..152].try_into().expect("gb"));
+    let hdr = if gb > ga { &raw_b[128..256] } else { &raw_b[0..128] };
+    let cap = u64::from_le_bytes(hdr[24..32].try_into().expect("cap")) as usize;
+    let wp = u64::from_le_bytes(hdr[32..40].try_into().expect("wp"));
+    let rp = u64::from_le_bytes(hdr[88..96].try_into().expect("rp"));
+    let (mut tag1, mut tag3, mut pos) = (0usize, 0usize, 0usize);
+    while (pos as u64) < wp - rp {
+        let off = 256 + (((rp + pos as u64) as usize) % cap);
+        let rlen = u32::from_le_bytes(raw_b[off..off + 4].try_into().expect("rlen"));
+        if rlen == u32::MAX {
+            pos += cap - (((rp + pos as u64) as usize) % cap);
+            continue;
+        }
+        match raw_b[off + 4] {
+            1 => tag1 += 1,
+            3 => tag3 += 1,
+            _ => {}
+        }
+        pos += 16 + rlen as usize;
+    }
+    assert!(tag1 > 0, "expected REC_TAG_BATCH (tag=1) records, got 0");
+    assert_eq!(tag3, 0, "unexpected fallback to REC_TAG_JSON_BATCH (tag=3): {tag3}");
+    let rec_b = slime_replay::recover_ring(&raw_b).expect("recover batch.slimering");
+    let reqs = rec_b.events.iter().filter(|e| e.kind == RunEventKind::RequestStart).count();
+    let resps = rec_b.events.iter().filter(|e| e.kind == RunEventKind::ResponseSent).count();
+    assert_eq!((reqs, resps), (200, 200), "lost HTTP events in REC_TAG_BATCH decode");
+    assert!(rec_b.events.iter().all(|e| e.kind != RunEventKind::RequestStart || e.handle.is_some()));
+    let projected_mb = ((wp - rp) as f64 / 200.0) * 240_000.0 / 1_000_000.0;
+    assert!(
+        projected_mb < 50.0,
+        "projected 10m @ 400 rps = {projected_mb:.2} MB exceeds 50 MB (bytes={})",
+        wp - rp
+    );
 }
 
 #[test]

@@ -360,10 +360,9 @@ pub struct HttpClientOptions {
 }
 
 /// Idle keep-alive connection pool limits for [`HttpConnPool`].
-/// `enable_tls_pooling` defaults to `false` because `TlsStream` currently lacks
-/// `poll_ready` in `runtime/slime-rt-tls`, so idle TLS sockets cannot detect
-/// unsolicited late records or `close_notify` before reuse. Enable only for
-/// trusted peers until `TlsStream.poll_ready` lands.
+/// `enable_tls_pooling` defaults to `true`, guarded by `TlsStream.poll_ready`
+/// so unsolicited late records, `close_notify`, and socket errors evict idle
+/// TLS connections before reuse.
 @copy
 pub struct HttpPoolOptions {
     pub max_idle: usize,
@@ -424,7 +423,7 @@ pub fn default_pool_options() -> HttpPoolOptions {
         max_idle: 32usize,
         max_idle_per_host: 8usize,
         idle_timeout_ms: 30000u64,
-        enable_tls_pooling: false,
+        enable_tls_pooling: true,
     }
 }
 
@@ -1134,7 +1133,7 @@ fn chunked_ready(raw: [u8], body_start: usize) -> bool {
                 else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_usize() }
                 else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_usize() }
                 else { return true }
-            if sz > (18446744073709551615usize / 16usize) { return true }
+            if sz > (0usize.wrapping_sub(1usize) / 16usize) { return true }
             sz = sz * 16usize + d
             k = k + 1usize
         }
@@ -1386,11 +1385,6 @@ fn outcome_to_result(take o: PoolReadOutcome) -> Result<RawHttpBinaryResponse, H
     }
 }
 
-fn connect_deadline_ns(dns_timeout_ms: u64, connect_timeout_ms: u64) -> u64 uses { Clock } {
-    let eff_ms = effective_connect_timeout_ms(dns_timeout_ms, connect_timeout_ms)
-    if eff_ms == 0u64 { 18446744073709551615u64 } else { deadline_after_ms_sat(eff_ms) }
-}
-
 fn tls_handshake_timeout_ms(dns_timeout_ms: u64, connect_timeout_ms: u64) -> u32 {
     let ms = if connect_timeout_ms == 0u64 {
         effective_connect_timeout_ms(dns_timeout_ms, connect_timeout_ms)
@@ -1405,8 +1399,9 @@ fn max_raw_bytes(max_header_bytes: u32, max_body_bytes: u32) -> usize {
 }
 
 fn connect_plain_stream(u: ParsedUrl, dns_timeout_ms: u64, connect_timeout_ms: u64) -> Result<TcpStream, HttpError> uses { Net, Clock } {
-    let conn_dl = connect_deadline_ns(dns_timeout_ms, connect_timeout_ms)
-    match Net.tcp_connect_host(u.host.as_str(), u.port, conn_dl) {
+    let dns_dl = if dns_timeout_ms == 0u64 { 18446744073709551615u64 } else { deadline_after_ms_sat(dns_timeout_ms) }
+    let conn_timeout_ns = if connect_timeout_ms == 0u64 { 18446744073709551615u64 } else { ms_to_ns_sat(connect_timeout_ms) }
+    match Net.tcp_connect_host_phased(u.host.as_str(), u.port, dns_dl, conn_timeout_ns) {
         Ok(s) => Ok(s),
         Err(e) => Err(map_net_err(e)),
     }
@@ -1828,6 +1823,13 @@ fn tcp_is_idle_healthy(mut stream: TcpStream) -> bool uses { Net } {
     }
 }
 
+fn tls_is_idle_healthy(mut stream: TlsStream) -> bool uses { Tls } {
+    match stream.poll_ready(1u32, 0u64) {
+        Err(e) => e == -6i32,
+        Ok(_) => false,
+    }
+}
+
 fn header_requests_close(eh: str) -> bool {
     let b = eh.as_bytes()
     let mut pos = 0usize
@@ -2044,8 +2046,8 @@ impl HttpConnPool {
                 let _ = self.tls_keys.swap_remove(i)
                 let _ = self.tls_expires_ns.swap_remove(i)
                 match self.tls_conns.swap_remove(i) {
-                    Some(s) => {
-                        if now < exp { return Some(s) }
+                    Some(mut s) => {
+                        if now < exp && tls_is_idle_healthy(mut s) { return Some(s) }
                         let _ = s.close()
                     }
                     None => {}
@@ -2079,8 +2081,9 @@ impl HttpConnPool {
     }
 
     fn put_tls(mut self, key: str, take stream: TlsStream, reusable: bool) uses { Net, Tls, Clock } {
+        let mut s = stream
         if !self.opts.enable_tls_pooling || !reusable || self.opts.max_idle == 0usize || self.opts.max_idle_per_host == 0usize || self.opts.idle_timeout_ms == 0u64 {
-            let _ = stream.close()
+            let _ = s.close()
             return
         }
         let _ = self.evict_expired()
@@ -2090,14 +2093,14 @@ impl HttpConnPool {
             if self.tls_keys[ki].as_str() == key { per_host = per_host + 1usize }
             ki = ki + 1usize
         }
-        if self.idle_len() >= self.opts.max_idle || per_host >= self.opts.max_idle_per_host {
-            let _ = stream.close()
+        if self.idle_len() >= self.opts.max_idle || per_host >= self.opts.max_idle_per_host || !tls_is_idle_healthy(mut s) {
+            let _ = s.close()
             return
         }
         let exp = deadline_after_ms_sat(self.opts.idle_timeout_ms)
         self.tls_keys.push(String.from(key))
         self.tls_expires_ns.push(exp)
-        self.tls_conns.push(take stream)
+        self.tls_conns.push(take s)
     }
 
     pub fn close(take self) uses { Net, Tls } {
@@ -2430,7 +2433,7 @@ test "dns deadline pool key isolation and streaming chunk iterator" {
     }
 
     let po = default_pool_options()
-    assert po.max_idle == 32usize && po.max_idle_per_host == 8usize && po.idle_timeout_ms == 30000u64 && !po.enable_tls_pooling
+    assert po.max_idle == 32usize && po.max_idle_per_host == 8usize && po.idle_timeout_ms == 30000u64 && po.enable_tls_pooling
     assert ms_to_ns_sat(0u64) == 0u64
     assert ms_to_ns_sat(5u64) == 5000000u64
     assert ms_to_ns_sat(18446744073709u64) == 18446744073709551615u64

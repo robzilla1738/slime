@@ -1,0 +1,4402 @@
+{
+  "abi": {
+    "abi_major": 1,
+    "abi_minor": 0,
+    "abi_patch": 0,
+    "obligation_count": 19,
+    "obligations": [
+      "@slime-obligation(id=\"prim.alloc_id\", kind=\"allocator_id\", expr=\"non-zero distinct allocator identity matched on every free/realloc/dma\", witness=\"test_alloc_id_and_mismatch\")",
+      "@slime-obligation(id=\"prim.align_pow2\", kind=\"alignment\", expr=\"align=1\", witness=\"test_alignment_checks\")",
+      "@slime-obligation(id=\"prim.disjoint_copy\", kind=\"disjoint\", expr=\"a=[0..1],b=[1..2]\", witness=\"test_disjoint_ranges_and_copy\")",
+      "@slime-obligation(id=\"prim.provenance\", kind=\"provenance\", expr=\"every pointer deref matches live non-retired slot/ancestor generations, alloc_id, bounds, and alignment\", witness=\"test_provenance_sub_pin_revoke_aba\")",
+      "@slime-obligation(id=\"prim.pinning\", kind=\"pinning\", expr=\"revoke rejected while slot or any descendant pin_count > 0; revoke reclaims all descendants\", witness=\"test_provenance_sub_pin_revoke_aba\")",
+      "@slime-obligation(id=\"prim.typed_init\", kind=\"init\", expr=\"read allowed only in VALID with matching type_tag; drop executes at most once and skips UNINIT/FAILED\", witness=\"test_typed_init_and_rollback\")",
+      "@slime-obligation(id=\"prim.atomic_order_load\", kind=\"atomic_ordering\", expr=\"op=load,order=acquire\", witness=\"test_atomic_order_validation\")",
+      "@slime-obligation(id=\"prim.atomic_order_store\", kind=\"atomic_ordering\", expr=\"op=store,order=release\", witness=\"test_atomic_order_validation\")",
+      "@slime-obligation(id=\"prim.atomic_order_cas\", kind=\"atomic_ordering\", expr=\"op=cas,order=acq_rel,failure=acquire\", witness=\"test_atomic_order_validation\")",
+      "@slime-obligation(id=\"prim.dma_submit\", kind=\"dma_handoff\", expr=\"from=CPU_OWNED,to=DEVICE_SUBMITTED\", witness=\"test_dma_handoff_cancel_reclaim\")",
+      "@slime-obligation(id=\"prim.dma_complete\", kind=\"dma_handoff\", expr=\"from=DEVICE_SUBMITTED,to=DEVICE_COMPLETE\", witness=\"test_dma_handoff_cancel_reclaim\")",
+      "@slime-obligation(id=\"prim.dma_cancel\", kind=\"dma_handoff\", expr=\"from=DEVICE_SUBMITTED,to=DEVICE_CANCELLED\", witness=\"test_dma_handoff_cancel_reclaim\")",
+      "@slime-obligation(id=\"prim.dma_reclaim\", kind=\"dma_handoff\", expr=\"from=DEVICE_CANCELLED,to=RECLAIMED\", witness=\"test_dma_handoff_cancel_reclaim\")",
+      "@slime-obligation(id=\"prim.mmio_volatile\", kind=\"volatile\", expr=\"offset + width <= region.len and (base + offset) aligned to width with volatile semantics\", witness=\"test_mmio_and_bitfields\")",
+      "@slime-obligation(id=\"prim.bitfield_u64\", kind=\"bitfield\", expr=\"shift=0,width=64,bits=64\", witness=\"test_mmio_and_bitfields\")",
+      "@slime-obligation(id=\"prim.union_tag\", kind=\"union_tag\", expr=\"tags=1,covered=1\", witness=\"test_union_tag_and_barrier\")",
+      "@slime-obligation(id=\"prim.exact_layout_header\", kind=\"exact_layout\", expr=\"size=16,align=8\", witness=\"test_union_tag_and_barrier\")",
+      "@slime-obligation(id=\"prim.exact_layout_union_slot\", kind=\"exact_layout\", expr=\"size=32,align=8\", witness=\"test_union_tag_and_barrier\")",
+      "@slime-obligation(id=\"prim.inline_asm_barrier\", kind=\"inline_asm\", expr=\"compiler memory barrier prevents reordering across MMIO/DMA boundary without modifying registers\", witness=\"test_union_tag_and_barrier\")"
+    ]
+  },
+  "apps": [
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/cam/slime.toml",
+      "name": "vela_cam",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/car/slime.toml",
+      "name": "vela_car",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/core/slime.toml",
+      "name": "vela_core",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/drill/slime.toml",
+      "name": "apex_drill",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/fx/slime.toml",
+      "name": "vela_fx",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/game/slime.toml",
+      "name": "apex_vela",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/hud/slime.toml",
+      "name": "vela_hud",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/kit/slime.toml",
+      "name": "vela_kit",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/paint/slime.toml",
+      "name": "vela_paint",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/race/slime.toml",
+      "name": "vela_race",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/shade/slime.toml",
+      "name": "vela_shade",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/sound/slime.toml",
+      "name": "vela_sound",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/stage/slime.toml",
+      "name": "vela_stage",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/view/slime.toml",
+      "name": "vela_view",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/apex_vela/world/slime.toml",
+      "name": "vela_world",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "1.0.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/dispatch/desktop/linux/slime.toml",
+      "name": "dispatch_viewer",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/dispatch/live/cli/slime.toml",
+      "name": "dispatch_live_cli",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/dispatch/live/server/slime.toml",
+      "name": "dispatch_live_server",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/dispatch/server/slime.toml",
+      "name": "dispatch",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/life_of_jesus/figures/slime.toml",
+      "name": "figures",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.4.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/life_of_jesus/globe/slime.toml",
+      "name": "globe",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.4.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/life_of_jesus/landscape/slime.toml",
+      "name": "landscape",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.4.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/life_of_jesus/light/slime.toml",
+      "name": "light",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.4.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/life_of_jesus/pedestal/slime.toml",
+      "name": "pedestal",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.4.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/life_of_jesus/sculpt/slime.toml",
+      "name": "sculpt",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.4.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/life_of_jesus/story/slime.toml",
+      "name": "story",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.4.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/notes/slime.toml",
+      "name": "notes",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/order_service/slime.toml",
+      "name": "order_service",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.5.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/order_service/slime_native/slime.toml",
+      "name": "order_service_native",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "apps/package_registry/slime.toml",
+      "name": "package_registry",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/plugin_editor_demo/policy/slime.toml",
+      "name": "editor_policy",
+      "raw_edition": "0.4",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/relay/native/slime.toml",
+      "name": "relay_native",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/slime_audio_fx/slime.toml",
+      "name": "slime_audio_fx",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/slime_audio_synth/slime.toml",
+      "name": "slime_audio_synth",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/slime_importer/slime.toml",
+      "name": "slime_importer",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/slime_shop/catalog/slime.toml",
+      "name": "shop_catalog",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.6.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/slime_shop/payments/slime.toml",
+      "name": "shop_payments",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.6.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/slime_shop/slime.toml",
+      "name": "slime_shop",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.6.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/slime_shop/web/server/slime.toml",
+      "name": "shop_web_server",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/slime_shop/web/shared/slime.toml",
+      "name": "shop_web_shared",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "apps/slime_studio/core/slime.toml",
+      "name": "slime_studio_core",
+      "raw_edition": "<omitted>",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.4.0"
+    }
+  ],
+  "cargo": {
+    "compiler_version": "0.0.10",
+    "license": "MIT OR Apache-2.0",
+    "rust_edition": "2021",
+    "rust_msrv": "1.80",
+    "workspace_crates": [
+      "crates/slime-diagnostics",
+      "crates/slime-syntax",
+      "crates/slime-hir",
+      "crates/slime-check",
+      "crates/slime-lower",
+      "crates/slime-mir",
+      "crates/slime-vm",
+      "crates/slime-math",
+      "crates/slime-llvm",
+      "crates/slime-cranelift",
+      "crates/slime-gpu",
+      "crates/slime-interop",
+      "crates/slime-replay",
+      "crates/slime-debug",
+      "crates/slime-io",
+      "crates/slime-tasks",
+      "crates/slime-net",
+      "crates/slime-store",
+      "crates/slime-app",
+      "crates/slime-db",
+      "crates/slime-lsp",
+      "crates/slime-stdlib",
+      "crates/slime-pkg",
+      "crates/slime-verify",
+      "crates/slime-cli",
+      "crates/slime-fuzz",
+      "crates/slime-migrate",
+      "crates/slime-live"
+    ]
+  },
+  "cartridge_targets": [
+    "native",
+    "web",
+    "web-worklet",
+    "clap",
+    "c",
+    "swift",
+    "rust",
+    "windows-x86_64-msvc"
+  ],
+  "cli_commands": [
+    {
+      "about": "Add pinned Git or signed registry package + Trust Card",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "add"
+    },
+    {
+      "about": "Audit trusted FFI packages and replay fidelity",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_audit",
+      "name": "audit"
+    },
+    {
+      "about": "Generate safe Slime FFI bindings from a C11/C++ header or Rust crate",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "bind"
+    },
+    {
+      "about": "Branch from tick N onto edited code & trace diff",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "branch"
+    },
+    {
+      "about": "Build native (AppKit/X11), Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "build"
+    },
+    {
+      "about": "Parse, resolve, and type-check source or package",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_check",
+      "name": "check"
+    },
+    {
+      "about": "Report affected jobs and prerequisites in shadow mode",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_ci_plan",
+      "name": "ci"
+    },
+    {
+      "about": "Diff baseline vs edited outcome over a `.tape`",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "compare"
+    },
+    {
+      "about": "Generate shell completions for bash, zsh, fish, or powershell",
+      "json_mode": "None",
+      "mcp_tool": null,
+      "name": "completions"
+    },
+    {
+      "about": "Emit token-budgeted semantic context slice",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_context",
+      "name": "context"
+    },
+    {
+      "about": "Run Content-Length stdio DAP server",
+      "json_mode": "Protocol",
+      "mcp_tool": null,
+      "name": "dap"
+    },
+    {
+      "about": "Live Cranelift hot-swap + Naga shader reload",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "dev"
+    },
+    {
+      "about": "Compare ordered VM observations",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_diff",
+      "name": "diff"
+    },
+    {
+      "about": "Expand @derive_fn derivations into standalone formatted Slime source",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "expand"
+    },
+    {
+      "about": "Explain a compiler error code or language topic",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_explain",
+      "name": "explain"
+    },
+    {
+      "about": "Apply safe, verified compiler quick-fixes",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_fix",
+      "name": "fix"
+    },
+    {
+      "about": "Format file or package canonically (or verify)",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_fmt",
+      "name": "fmt"
+    },
+    {
+      "about": "Estimate GPU pass costs, bottlenecks & savings",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_gpu_cost",
+      "name": "gpu"
+    },
+    {
+      "about": "Read embedded Slime Agent Guide (SKILL.md)",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_guide",
+      "name": "guide"
+    },
+    {
+      "about": "Inspect draw bindings/shaders or source type layout",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "inspect"
+    },
+    {
+      "about": "Emit or verify a regression test from a run, tape or replay token",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_keep",
+      "name": "keep"
+    },
+    {
+      "about": "Run Slime LSP 3.17 server over stdio",
+      "json_mode": "Protocol",
+      "mcp_tool": null,
+      "name": "lsp"
+    },
+    {
+      "about": "List packages, files, AST items, and signatures",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "map"
+    },
+    {
+      "about": "Run zero-dep stdio MCP server (JSON-RPC 2.0)",
+      "json_mode": "Protocol",
+      "mcp_tool": null,
+      "name": "mcp"
+    },
+    {
+      "about": "Scaffold a new Slime project",
+      "json_mode": "None",
+      "mcp_tool": null,
+      "name": "new"
+    },
+    {
+      "about": "Run, replay, inspect, edit, or step back a snapshot-backed `.slime` notebook",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "notebook"
+    },
+    {
+      "about": "Export traces/logs/metrics, profile 5 views, and verify telemetry isolation",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "observe"
+    },
+    {
+      "about": "Inspect a recorded .slimecase or .slimerun without running code",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_inspect_case",
+      "name": "open"
+    },
+    {
+      "about": "Package a desktop app (.deb, AppImage, NSIS, .app)",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "package"
+    },
+    {
+      "about": "Verify a candidate offline against recorded inputs and contract",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_prove",
+      "name": "prove"
+    },
+    {
+      "about": "Run pre-publish check, Trust Card & semver diff",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "publish"
+    },
+    {
+      "about": "Incremental DB query for IDE/agent tooling",
+      "json_mode": "Always",
+      "mcp_tool": "slime_query",
+      "name": "query"
+    },
+    {
+      "about": "Run a checked interactive Slime prompt with explicit effects and snapshots",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "repl"
+    },
+    {
+      "about": "Replay a recorded `.tape` and inspect tick N",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "replay"
+    },
+    {
+      "about": "Restore an exact signed registry pin from slime.lock",
+      "json_mode": "None",
+      "mcp_tool": null,
+      "name": "restore"
+    },
+    {
+      "about": "Step backward and inspect recorded request state offline",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_rewind",
+      "name": "rewind"
+    },
+    {
+      "about": "Execute a function (default main on the VM). Recording is off by default.",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "run"
+    },
+    {
+      "about": "Run, check, lock, inspect effects, or compile a single-file Slime script",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "script"
+    },
+    {
+      "about": "Inspect decimal bytes, ledger, or build diff",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "size"
+    },
+    {
+      "about": "Run tests in VM/JIT, GPU oracle, and `forall` properties",
+      "json_mode": "Flag",
+      "mcp_tool": "slime_test_plan",
+      "name": "test"
+    },
+    {
+      "about": "Check toolchain and lockfile against a signed security advisory feed",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "upgrade"
+    },
+    {
+      "about": "Audit v0.2/v0.3 compatibility and v0.4 upgrades",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "upgrade-diff"
+    },
+    {
+      "about": "Install a pinned source package offline",
+      "json_mode": "None",
+      "mcp_tool": null,
+      "name": "vendor"
+    },
+    {
+      "about": "Verify trusted primitive obligations and workspace bans",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "verify"
+    },
+    {
+      "about": "Withdraw a local registry version from new adds",
+      "json_mode": "None",
+      "mcp_tool": null,
+      "name": "yank"
+    }
+  ],
+  "conformance": {
+    "backends": {
+      "jit": {
+        "refused": 53,
+        "works": 1037
+      },
+      "native": {
+        "refused": 39,
+        "works": 1051
+      },
+      "vm": {
+        "refused": 53,
+        "works": 1037
+      },
+      "wasm": {
+        "refused": 231,
+        "works": 859
+      }
+    },
+    "feature_rows": 77,
+    "gap_count": 5,
+    "library_rows": 1013,
+    "schema": "slime-conformance-table/1",
+    "total_rows": 1090
+  },
+  "core_slime_rules": [
+    {
+      "id": "R1",
+      "title": "Values and types"
+    },
+    {
+      "id": "R2",
+      "title": "Moves"
+    },
+    {
+      "id": "R3",
+      "title": "Views and loans"
+    },
+    {
+      "id": "R4",
+      "title": "Mutation and exclusivity"
+    },
+    {
+      "id": "R5",
+      "title": "Effects"
+    },
+    {
+      "id": "R6",
+      "title": "Checked arithmetic and traps"
+    },
+    {
+      "id": "R7",
+      "title": "Scoped tasks"
+    },
+    {
+      "id": "R8",
+      "title": "Static diagnostics"
+    },
+    {
+      "id": "R9",
+      "title": "Plain reference interpreter"
+    },
+    {
+      "id": "R10",
+      "title": "Translation to concrete Slime"
+    },
+    {
+      "id": "R11",
+      "title": "Supported effect rows"
+    }
+  ],
+  "diagnostics": [
+    {
+      "code": "E0001",
+      "fix": "Remove stray punctuation or replace non-ASCII delimiters with valid Slime syntax.",
+      "kind": "Source",
+      "phase": "lexer",
+      "summary": "Invalid or unexpected character/token in source."
+    },
+    {
+      "code": "E0002",
+      "fix": "Add a matching closing `*/` (block comments nest in Slime).",
+      "kind": "Source",
+      "phase": "lexer",
+      "summary": "Unterminated block comment."
+    },
+    {
+      "code": "E0003",
+      "fix": "Close the string with `\"` (or match `#` delimiters on raw strings `r#\"...\"#`).",
+      "kind": "Source",
+      "phase": "lexer",
+      "summary": "Unterminated string literal."
+    },
+    {
+      "code": "E0004",
+      "fix": "Write exactly one Unicode scalar inside single quotes, e.g. `'a'` or `'\\n'`.",
+      "kind": "Source",
+      "phase": "lexer",
+      "summary": "Empty or unterminated character literal."
+    },
+    {
+      "code": "E0005",
+      "fix": "Provide digits after `e`/`E`, e.g. `1.0e-3`.",
+      "kind": "Source",
+      "phase": "lexer",
+      "summary": "Floating-point exponent has no digits."
+    },
+    {
+      "code": "E0006",
+      "fix": "Use only `0-1` for `0b`, `0-7` for `0o`, `0-9` for decimal, and `0-9a-fA-F` for `0x`.",
+      "kind": "Source",
+      "phase": "lexer",
+      "summary": "Invalid digit for integer literal radix."
+    },
+    {
+      "code": "E0007",
+      "fix": "Use valid escapes: `\\n`, `\\r`, `\\t`, `\\\\`, `\\\"`, `\\'`, `\\0`, `\\xHH`, or `\\u{H+}`.",
+      "kind": "Source",
+      "phase": "lexer",
+      "summary": "Invalid escape sequence in string or char literal."
+    },
+    {
+      "code": "E0008",
+      "fix": "Use `.` for module paths, associated functions, and enum variants (e.g. `Option.None`, `World.new()`).",
+      "kind": "Source",
+      "phase": "lexer",
+      "summary": "`::` is not used in Slime."
+    },
+    {
+      "code": "E0101",
+      "fix": "Rename the identifier or match Slime's grammar (`slime explain --list` or `docs/spec/01-grammar-and-types.md`).",
+      "kind": "Source",
+      "phase": "parser",
+      "summary": "Syntax error or reserved keyword used as identifier."
+    },
+    {
+      "code": "E0102",
+      "fix": "Add the matching `}`, `)`, or `]`.",
+      "kind": "Source",
+      "phase": "parser",
+      "summary": "Unclosed block or delimiter."
+    },
+    {
+      "code": "E0103",
+      "fix": "Iterate over `.fields` on a struct or `.variants` on an enum in `comptime for`.",
+      "kind": "Source",
+      "phase": "parser",
+      "summary": "Invalid `comptime for` target; expected `T.fields` or `T.variants`."
+    },
+    {
+      "code": "E0108",
+      "fix": "Add explicit parentheses or rewrite as a single range expression.",
+      "kind": "Source",
+      "phase": "parser",
+      "summary": "Range operators (`..`, `..=`) are non-associative."
+    },
+    {
+      "code": "E0199",
+      "fix": "Flatten deeply nested blocks, expressions, or types into helper functions.",
+      "kind": "Internal",
+      "phase": "parser",
+      "summary": "Source nesting exceeded the parser recursion limit (96)."
+    },
+    {
+      "code": "E0200",
+      "fix": "Remove the `(...)` argument list from the attribute (e.g. write `@copy`, `@no_alloc`).",
+      "kind": "Source",
+      "phase": "hir",
+      "summary": "Attribute does not accept arguments."
+    },
+    {
+      "code": "E0201",
+      "fix": "Choose exactly one stage (`@gpu(vertex)`, `@gpu(fragment)`, or `@gpu(compute)`) or fix the manifest path.",
+      "kind": "Source",
+      "phase": "hir/pkg",
+      "summary": "Invalid `@gpu` stage attribute or missing/unreadable `slime.toml` manifest."
+    },
+    {
+      "code": "E0202",
+      "fix": "Use `@export` or `@export(\"c_symbol_name\")`.",
+      "kind": "Source",
+      "phase": "hir/vfs",
+      "summary": "`@export` symbol override must be a string literal (or invalid package path)."
+    },
+    {
+      "code": "E0203",
+      "fix": "Write `@location(0)`, `@location(1)`, etc.",
+      "kind": "Source",
+      "phase": "hir",
+      "summary": "`@location` expects a single non-negative integer index."
+    },
+    {
+      "code": "E0204",
+      "fix": "Use a valid builtin name such as `@builtin(position)`, `@builtin(vertex_index)`, or `@builtin(global_invocation_id)`.",
+      "kind": "Source",
+      "phase": "hir",
+      "summary": "`@builtin` expects a single identifier name."
+    },
+    {
+      "code": "E0205",
+      "fix": "Annotate storage parameters with `@storage(read)` or `@storage(read_write)`.",
+      "kind": "Source",
+      "phase": "hir",
+      "summary": "`@storage` expects `read` or `read_write`."
+    },
+    {
+      "code": "E0206",
+      "fix": "Write `@workgroup_size(64)` or `@workgroup_size(8, 8, 1)`.",
+      "kind": "Source",
+      "phase": "hir",
+      "summary": "`@workgroup_size` expects 1 to 3 positive integer dimensions."
+    },
+    {
+      "code": "E0207",
+      "fix": "Write e.g. `@!budget(binary_kb <= 512)`, `@!budget(gzip_kb <= 48)`, or `@budget(frame_ms <= 8.0)`.",
+      "kind": "Source",
+      "phase": "hir",
+      "summary": "`@budget` expects a valid comparison."
+    },
+    {
+      "code": "E0208",
+      "fix": "Pass trait identifiers such as `Eq` or `Default`.",
+      "kind": "Source",
+      "phase": "hir",
+      "summary": "`@derive` argument must be a trait name."
+    },
+    {
+      "code": "E0209",
+      "fix": "Check attribute spelling (`@copy`, `@no_alloc`, `@export`, `@gpu(...)`, `@world`, `@step`, `@render`, `@params`, `@budget`).",
+      "kind": "Internal",
+      "phase": "hir",
+      "summary": "Warning: unrecognized attribute `@name`."
+    },
+    {
+      "code": "E0210",
+      "fix": "Rename or remove one of the conflicting declarations.",
+      "kind": "Source",
+      "phase": "hir",
+      "summary": "Duplicate top-level definition."
+    },
+    {
+      "code": "E0211",
+      "fix": "Check spelling, imports (`use pkg.item`), or whether the binding is in scope.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Name/value not found in scope."
+    },
+    {
+      "code": "E0212",
+      "fix": "Break the cycle between `slime.toml` dependencies by extracting shared types into a third package.",
+      "kind": "Package",
+      "phase": "pkg",
+      "summary": "Cyclic package dependency detected."
+    },
+    {
+      "code": "E0213",
+      "fix": "Re-vendor the matching version with `slime vendor <package> --into <client>`.",
+      "kind": "Package",
+      "phase": "pkg",
+      "summary": "Vendored dependency name/version mismatch."
+    },
+    {
+      "code": "E0214",
+      "fix": "Choose a target listed in `slime.toml` or update the package's supported targets.",
+      "kind": "Package",
+      "phase": "pkg",
+      "summary": "Package does not support the requested build target."
+    },
+    {
+      "code": "E0215",
+      "fix": "Use portable group indices `0..=3` and slot indices `0..=999`.",
+      "kind": "Source",
+      "phase": "hir",
+      "summary": "Invalid `@binding(group, slot)` GPU binding index."
+    },
+    {
+      "code": "E0216",
+      "fix": "Write `@lanes`, `@lanes(width = 128|256|512|0)`, or `@lanes(lanes = N)` with `1 <= N <= 1024`.",
+      "kind": "Source",
+      "phase": "syntax/lanes",
+      "summary": "Invalid `@lanes` vector-width or explicit lane-count attribute argument."
+    },
+    {
+      "code": "E0217",
+      "fix": "Supply a boolean expression after the contract keyword and use at most one `|out|` return binder on `ensures`.",
+      "kind": "Source",
+      "phase": "syntax/contracts",
+      "summary": "Malformed `requires`, `ensures`, `invariant`, or `decreases` contract clause syntax."
+    },
+    {
+      "code": "E0218",
+      "fix": "Use valid `target.<field> == <value>`, `capability.<name>`, or declared `feature(\"name\")` predicates combined with `&&`, `||`, `!`, `all(...)`, `any(...)`, or `not(...)`.",
+      "kind": "Source",
+      "phase": "hir",
+      "summary": "Invalid typed target, capability, or feature condition in `@when(...)` or `when <cond> { ... }`."
+    },
+    {
+      "code": "E0219",
+      "fix": "Make sibling `@when(...)` conditions mutually exclusive with identical signatures, keep features additive, and guard callers with matching `when` or `@when(...)` conditions.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Conditional target/feature guard mismatch, overlap, signature divergence, or non-additive feature negation."
+    },
+    {
+      "code": "E0220",
+      "fix": "Generate `slime.lock` without `--locked` first, then commit it and re-run with `--locked`.",
+      "kind": "Package",
+      "phase": "pkg",
+      "summary": "`--locked` build/check requested but `slime.lock` is missing."
+    },
+    {
+      "code": "E0221",
+      "fix": "Inspect changed dependency hashes or refresh the lockfile intentionally.",
+      "kind": "Package",
+      "phase": "pkg",
+      "summary": "`slime.lock` verification failed against current dependencies."
+    },
+    {
+      "code": "E0301",
+      "fix": "Match expected types explicitly (no implicit numeric casts) and ensure default expressions only reference earlier parameters.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Type mismatch, invalid default parameter reference, or cyclic default."
+    },
+    {
+      "code": "E0302",
+      "fix": "Convert operands explicitly (`.to_i32()`, `.to_f32()`, etc.) or use a supported type.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Operator applied to incompatible operand type."
+    },
+    {
+      "code": "E0304",
+      "fix": "Use integer ranges (`0..n`, `0usize..n`) and slice only contiguous arrays, slices, or vectors.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Invalid `Range` element type or non-contiguous slice indexing."
+    },
+    {
+      "code": "E0305",
+      "fix": "Use a variant declared on the enum.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Unknown enum variant."
+    },
+    {
+      "code": "E0306",
+      "fix": "Access only fields included in the `columns<T, ...>` projection, and do not assign to duplicate swizzles like `p.xx`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Invalid field access, unprojected `columns<T, ...>` field, or duplicate swizzle assignment."
+    },
+    {
+      "code": "E0307",
+      "fix": "Initialize every field that lacks a default value.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Missing required field in struct literal."
+    },
+    {
+      "code": "E0308",
+      "fix": "Call a function, method, or closure value.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Attempted to call a non-callable value."
+    },
+    {
+      "code": "E0309",
+      "fix": "Match the declared parameter/generic argument count; pass callback arguments positionally.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Wrong arity, wrong type argument count, or invalid named argument on a callback."
+    },
+    {
+      "code": "E0310",
+      "fix": "Check method spelling, imports, and whether `impl` is in scope.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Associated function or method not found on type."
+    },
+    {
+      "code": "E0311",
+      "fix": "Implement the required trait for the concrete type before boxing or passing as `dyn Trait`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Type does not implement the trait required by `dyn Trait` or `Box<dyn Trait>`."
+    },
+    {
+      "code": "E0312",
+      "fix": "Cover every remaining variant/case (note: `if` guards do not count toward exhaustiveness) or add a `_` arm.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Non-exhaustive `match` expression."
+    },
+    {
+      "code": "E0313",
+      "fix": "Return a matching `Result<T, E>` or `Option<T>`, or map the error before applying `?`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Incompatible `?` error type or enclosing function does not return `Result`/`Option`."
+    },
+    {
+      "code": "E0314",
+      "fix": "End `let ... else` with `return`, `break`, or `continue`; `while` cannot `break value`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Invalid control flow (`let ... else` block does not diverge, or invalid `break`)."
+    },
+    {
+      "code": "E0315",
+      "fix": "Trace the call through helpers and callbacks. Declare allowed effects with `uses` at the boundary or supply a scoped provider. Keep presentation and I/O outside `@step` and pass pure inputs via `Tape<I>`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "A caller lacks a required capability, or a simulation step uses a forbidden capability."
+    },
+    {
+      "code": "E0316",
+      "fix": "Keep only one `impl Trait for Type` block.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Conflicting trait implementation for the same type."
+    },
+    {
+      "code": "E0317",
+      "fix": "Disambiguate which trait provides the method or tighten the bound.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Ambiguous method on a bounded type parameter."
+    },
+    {
+      "code": "E0318",
+      "fix": "Add the trait implementation (e.g. `@copy` for `Copy`) or change the argument type.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Type does not satisfy required trait bound."
+    },
+    {
+      "code": "E0319",
+      "fix": "Use a wider integer type or a literal inside the type's bounds (remember `usize`/`isize` are 32-bit on `wasm32`).",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Integer literal out of range for target type."
+    },
+    {
+      "code": "E0320",
+      "fix": "Adjust the pattern to match the scrutinee type, and keep `[T; N]` lengths within `u32`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Invalid pattern or fixed array length outside `u32` bounds."
+    },
+    {
+      "code": "E0321",
+      "fix": "Use a pure compile-time constant expression.",
+      "kind": "Source",
+      "phase": "hir",
+      "summary": "Invalid `const` initializer expression."
+    },
+    {
+      "code": "E0322",
+      "fix": "Provide both `start..end` endpoints for stored range values, and iterate ranges, arrays, slices, `table<T>`, or `columns<T>`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Invalid range value (missing endpoint) or non-iterable `for` target."
+    },
+    {
+      "code": "E0323",
+      "fix": "For an unsupported method, check the receiver type and the method signature. For an unresolved generic layout, specify concrete type arguments such as `foo.<i32>(...)`.",
+      "kind": "Internal",
+      "phase": "lower",
+      "summary": "Lowering needs a concrete type or a supported operation."
+    },
+    {
+      "code": "E0324",
+      "fix": "Pass the captured value as an explicit parameter to the nested `fn`.",
+      "kind": "Source",
+      "phase": "hir",
+      "summary": "Local item attempted to capture an outer local binding."
+    },
+    {
+      "code": "E0330",
+      "fix": "Pass `texture2d<f32>`, `sampler`, etc. directly as `@binding(group, slot)` shader parameters.",
+      "kind": "Source",
+      "phase": "hir",
+      "summary": "GPU resource handle used outside direct shader parameter position."
+    },
+    {
+      "code": "E0331",
+      "fix": "Verify resource types, binding slots, and fragment-only derivative sampling rules.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Invalid GPU resource binding or sampling operation."
+    },
+    {
+      "code": "E0332",
+      "fix": "Use bool, integers, f32/f64, String, Vec<T>, [T; N], or non-linear structs/enums in `forall`; call `.expose_secret()` explicitly instead of formatting a `Secret<T>`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Unsupported parameter type in `forall` property test (or `Secret<T>` leaked into print/format output)."
+    },
+    {
+      "code": "E0333",
+      "fix": "Use a compile-time relative string literal inside the package root with no `..` or symlinks escaping the package.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Invalid or unreadable `embed(\"path\")` asset path."
+    },
+    {
+      "code": "E0334",
+      "fix": "Pass a struct type `T`, a compile-time SQL literal, and column names matching `T`'s fields.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Invalid `sql_check.<T>(\"...\")` schema or unknown SQL column."
+    },
+    {
+      "code": "E0335",
+      "fix": "Avoid short-circuiting comparisons on secrets; combine differences with constant-time bitwise operations.",
+      "kind": "Source",
+      "phase": "check/secret",
+      "summary": "Non-constant-time comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`, prefix/search/cmp) on `Secret<T>` or secret-tainted value."
+    },
+    {
+      "code": "E0336",
+      "fix": "Keep branches, loop bounds, divisors, and shift counts independent of secrets; use branchless selection.",
+      "kind": "Source",
+      "phase": "check/secret",
+      "summary": "Secret-dependent control flow, variable-time op (`/`, `%`, variable shift/rotate), or unchecked indirect/`extern \"c\"` call with secret input."
+    },
+    {
+      "code": "E0337",
+      "fix": "Scan fixed tables unconditionally or avoid keying maps/sets on secret values.",
+      "kind": "Source",
+      "phase": "check/secret",
+      "summary": "Secret-dependent array/slice indexing or `Map`/`Set` lookup/insertion key (cache/hash timing leak)."
+    },
+    {
+      "code": "E0338",
+      "fix": "Redacted secrets must never cross logging or I/O sinks; keep secret values inside constant-time boundaries.",
+      "kind": "Source",
+      "phase": "check/secret",
+      "summary": "Secret or secret-tainted value passed to recording, logging, tracing, replay, storage, filesystem, network, or database sink."
+    },
+    {
+      "code": "E0401",
+      "fix": "Remove `@copy` or replace owning fields (`String`, `Vec`, `table`, `columns`) with `Copy` types or `Id<T>` handles.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "`@copy` struct or enum contains a non-`Copy` field."
+    },
+    {
+      "code": "E0402",
+      "fix": "Remove raw pointers, live OS handles, closures, or borrowed views from `@world` state.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "`@world` struct contains a non-serializable / non-world field."
+    },
+    {
+      "code": "E0403",
+      "fix": "Use `retain_mut` to filter in place, or collect IDs/indices and mutate after the loop ends.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Structural mutation (`insert`, `remove`, `push`, `clear`) during mutable iteration."
+    },
+    {
+      "code": "E0404",
+      "fix": "Separate conflicting borrows sequentially, project disjoint struct fields or `columns<T>.project(...)` subsets, or use `pair_mut`/`for_each_pair_mut`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Law of Exclusivity violation: overlapping mutable and shared/mutable access."
+    },
+    {
+      "code": "E0405",
+      "fix": "Mark the binding `let mut` and the parameter/view `mut`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Attempted write through a shared (immutable) view or non-`mut` binding."
+    },
+    {
+      "code": "E0406",
+      "fix": "Prefix the argument with `mut` at the call site: `f(mut x)`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Missing call-site `mut` marker for a mutable parameter."
+    },
+    {
+      "code": "E0407",
+      "fix": "Pass by read view instead of `take`, clone/copy explicitly if needed, or reorder operations before the move.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Use after move (or moving an earlier parameter inside a default expression)."
+    },
+    {
+      "code": "E0408",
+      "fix": "Break the cycle with a handle (`Id<T>`) or heap-backed collection.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Direct recursive value-type cycle without indirection."
+    },
+    {
+      "code": "E0409",
+      "fix": "Consume both split views inside the `match` arm that binds `split_at_mut`.",
+      "kind": "Internal",
+      "phase": "check",
+      "summary": "Mutable split view escaped its enclosing `match` arm."
+    },
+    {
+      "code": "E0420",
+      "fix": "Keep raw mutable pointers outside `tasks { spawn { ... } }` scopes.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Spawned task attempted to capture a raw `MutPtr`."
+    },
+    {
+      "code": "E0421",
+      "fix": "Use `AtomicU64`, `AtomicBool`, `Lock<T>`, or `Chan<T>` in `tasks`, or return per-element contributions from `par for`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Data race: mutable capture or parent mutation overlapping a `tasks` / `par for` borrow."
+    },
+    {
+      "code": "E0422",
+      "fix": "Capture only `Send`/shareable values across tasks and pass an inline `|mut x| ...` closure to `Lock.with`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Non-thread-safe capture in `tasks` / `par for`, or non-inline closure passed to `Lock.with`."
+    },
+    {
+      "code": "E0423",
+      "fix": "Consume the linear handle before `tasks` or mark the enclosing cleanup handler with `@on_cancel`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "`@linear` handle captured by `spawn` requires `@on_cancel` cleanup."
+    },
+    {
+      "code": "E0424",
+      "fix": "Place `spawn { ... }` directly at the top level of a `tasks { ... }` block, and follow `par` immediately with `for`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "Misplaced `spawn { ... }` outside top-level `tasks { ... }` or `par` without `for`."
+    },
+    {
+      "code": "E0425",
+      "fix": "Follow the secondary label to the operation requiring Send, even through a generic callback. Transfer owned data such as String in place of borrowed str. Check nested fields for views, raw pointers and non-transferable closures.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "`Chan<T>` or `Lock<T>` payload is not `Send`."
+    },
+    {
+      "code": "E0426",
+      "fix": "Use `TableRetainMut`, `TablePairMut`, or `columns<T>` projections to update multi-column tables.",
+      "kind": "Internal",
+      "phase": "mir/llvm",
+      "summary": "`TableGetMut` on a multi-column SoA struct table is unsupported in the v0.1 LLVM emitter."
+    },
+    {
+      "code": "E0501",
+      "fix": "Write a boolean condition such as `where self >= 0.0`.",
+      "kind": "Source",
+      "phase": "check",
+      "summary": "`where` refinement predicate is not of type `bool`."
+    },
+    {
+      "code": "E0510",
+      "fix": "Use only `bool`, `i32`, `u32`, `f32`, `vec2/3/4*`, `mat2/3/4`, fixed arrays, legal `@copy` structs, and `@storage` slices.",
+      "kind": "Gpu",
+      "phase": "lower/gpu",
+      "summary": "Type is not legal inside `@gpu` shader code."
+    },
+    {
+      "code": "E0529",
+      "fix": "Keep shader bodies within pure arithmetic, control flow, and legal Naga operations.",
+      "kind": "Gpu",
+      "phase": "lower/gpu",
+      "summary": "Unsupported operation in `@gpu` shader lowering."
+    },
+    {
+      "code": "E0590",
+      "fix": "Move replay/inspection code into `test \"...\"` blocks or dev-only entry points.",
+      "kind": "Release",
+      "phase": "lower",
+      "summary": "Development-only `Replay` API reachable in a `--release` build."
+    },
+    {
+      "code": "E0610",
+      "fix": "Ensure exported symbol names are unique, valid C identifiers, and use ABI-safe signatures.",
+      "kind": "Interop",
+      "phase": "lower/interop",
+      "summary": "Invalid interop ABI module configuration."
+    },
+    {
+      "code": "E0611",
+      "fix": "Expose scalars, math vectors/matrices, `@copy` structs, slices, `Result`/`Option`, or non-generic concrete types at `@export` boundaries.",
+      "kind": "Interop",
+      "phase": "lower/interop",
+      "summary": "Type is not directly `@export` ABI-exportable."
+    },
+    {
+      "code": "E0620",
+      "fix": "Export the required app lifecycle functions for the selected bundle mode.",
+      "kind": "Internal",
+      "phase": "lower/app",
+      "summary": "Missing mandatory app export (e.g. init/step/render)."
+    },
+    {
+      "code": "E0621",
+      "fix": "Expose a single vertex and fragment entry point per app descriptor or bind them explicitly.",
+      "kind": "Internal",
+      "phase": "lower/app",
+      "summary": "Ambiguous `@gpu` entry points for automatic app descriptor."
+    },
+    {
+      "code": "E_AD_ALIASED_VIEW",
+      "fix": "Move indexed borrows outside loops or write updates through non-aliased locals before differentiating.",
+      "kind": "Internal",
+      "phase": "mir/autodiff",
+      "summary": "Indexed borrow created inside a loop cannot be safely reversed by autodiff."
+    },
+    {
+      "code": "E_AD_BUDGET_EXCEEDED",
+      "fix": "Increase the reverse-mode memory budget or reduce checkpoint state size.",
+      "kind": "Internal",
+      "phase": "mir/autodiff",
+      "summary": "Autodiff memory budget is smaller than the minimum checkpoint and one-iteration tape window."
+    },
+    {
+      "code": "E_AD_EFFECTFUL",
+      "fix": "Differentiate only pure numeric kernels without side effects or mutating callbacks.",
+      "kind": "Internal",
+      "phase": "mir/autodiff",
+      "summary": "Effectful or mutating collection callback operation cannot be differentiated."
+    },
+    {
+      "code": "E_AD_FAST_MATH",
+      "fix": "Remove `@fast_math` from functions passed to autodiff.",
+      "kind": "Internal",
+      "phase": "mir/autodiff",
+      "summary": "Strict IEEE-754 autodiff rejects `@fast_math` functions."
+    },
+    {
+      "code": "E_AD_INLINE_LIMIT",
+      "fix": "Factor the differentiated kernel into smaller bounded sub-expressions or fewer nested calls.",
+      "kind": "Internal",
+      "phase": "mir/autodiff",
+      "summary": "Autodiff CFG inlining exceeded `MAX_INLINE_BLOCKS`."
+    },
+    {
+      "code": "E_AD_INTERNAL",
+      "fix": "Minimize the differentiated function and file a compiler bug.",
+      "kind": "Internal",
+      "phase": "mir/autodiff",
+      "summary": "Internal autodiff invariant violation (e.g. missing checkpoint plan)."
+    },
+    {
+      "code": "E_AD_INVALID_PARAM",
+      "fix": "Select an active parameter index within `0..param_count`.",
+      "kind": "Internal",
+      "phase": "mir/autodiff",
+      "summary": "Requested active parameter index is out of range for the differentiated function."
+    },
+    {
+      "code": "E_AD_MISSING_FUNCTION",
+      "fix": "Ensure the target function exists in the compiled MIR module.",
+      "kind": "Internal",
+      "phase": "mir/autodiff",
+      "summary": "Autodiff root function ID does not exist in the MIR module."
+    },
+    {
+      "code": "E_AD_NON_DIFF_OP",
+      "fix": "Replace the operation with a smooth equivalent or opt into `allow_piecewise` when valid.",
+      "kind": "Internal",
+      "phase": "mir/autodiff",
+      "summary": "Piecewise-differentiable or non-differentiable operation rejected (`allow_piecewise=false`)."
+    },
+    {
+      "code": "E_AD_RECURSION",
+      "fix": "Rewrite recursion as a bounded loop before differentiating.",
+      "kind": "Internal",
+      "phase": "mir/autodiff",
+      "summary": "Recursive function call cannot be differentiated."
+    },
+    {
+      "code": "E_AD_UNSUPPORTED_OP",
+      "fix": "Use direct calls to pure numeric helpers inside differentiated functions.",
+      "kind": "Internal",
+      "phase": "mir/autodiff",
+      "summary": "Unsupported operation (such as indirect function calls) encountered during autodiff."
+    },
+    {
+      "code": "E_AD_UNSUPPORTED_TYPE",
+      "fix": "Use scalars, vectors, matrices, fixed arrays, or non-recursive `@copy` structs.",
+      "kind": "Internal",
+      "phase": "mir/autodiff",
+      "summary": "Unsupported type (such as recursive structs) encountered during autodiff."
+    },
+    {
+      "code": "E_ALIAS_CONFLICT",
+      "fix": "Use disjoint fields/projections, constant disjoint slice bounds, or sequential statements; avoid mutating loop-carried bound variables.",
+      "kind": "Internal",
+      "phase": "mir/ownership",
+      "summary": "Overlapping exclusive borrow, slice window, or dynamic bound conflict in MIR."
+    },
+    {
+      "code": "E_ALLOC_IN_NO_ALLOC",
+      "fix": "Inspect the printed call chain (or run `slime query <file> explain-allocation --fn NAME`); use `try_push`, `try_insert`, `retain_mut`, or pre-allocated buffers.",
+      "kind": "Source",
+      "phase": "mir/no_alloc",
+      "summary": "`@no_alloc` (or `@gpu`) function transitively reaches a heap allocation path."
+    },
+    {
+      "code": "E_ALLOC_IN_REAL_TIME",
+      "fix": "Pre-allocate state outside the real-time callback and use fixed-capacity `@no_alloc` structures.",
+      "kind": "Source",
+      "phase": "mir/suspension",
+      "summary": "`@real_time` function transitively reaches heap allocation or atomic drop."
+    },
+    {
+      "code": "E_BAD_CFG",
+      "fix": "Internal compiler invariant violation; minimize the input and file a compiler bug.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "Malformed MIR control-flow graph (missing terminator or invalid block target)."
+    },
+    {
+      "code": "E_BAD_ENTRY",
+      "fix": "Internal compiler invariant violation; minimize the input and file a compiler bug.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "MIR module references a non-existent entry-point function ID."
+    },
+    {
+      "code": "E_BAD_EXTERN_FN",
+      "fix": "Internal compiler invariant violation; verify the `ExternFnDef` ID, symbol name, and parameter/return types.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "MIR module declares an invalid `extern \"c\"` function binding or signature."
+    },
+    {
+      "code": "E_BAD_FAT_PTR",
+      "fix": "Internal compiler invariant violation; verify the two-word `(data, vtable)` struct layout and `VtableId`.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "MIR fat-pointer descriptor or intrinsic has an invalid layout or vtable reference."
+    },
+    {
+      "code": "E_BAD_FUNC_ID",
+      "fix": "Internal compiler invariant violation; minimize the input and file a compiler bug.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "MIR instruction references an invalid function ID."
+    },
+    {
+      "code": "E_BAD_GLOBAL",
+      "fix": "Internal compiler invariant violation; minimize the input and file a compiler bug.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "MIR instruction references an invalid global slot."
+    },
+    {
+      "code": "E_BAD_LOCAL_ID",
+      "fix": "Internal compiler invariant violation; minimize the input and file a compiler bug.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "MIR instruction references an invalid local slot."
+    },
+    {
+      "code": "E_BAD_PARAMS",
+      "fix": "Internal compiler invariant violation; minimize the input and file a compiler bug.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "MIR function parameter declaration mismatch."
+    },
+    {
+      "code": "E_BAD_PLACE",
+      "fix": "Internal compiler invariant violation; minimize the input and file a compiler bug.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "MIR place projection is invalid for the local's type."
+    },
+    {
+      "code": "E_BAD_SHARED",
+      "fix": "Internal compiler invariant violation; verify the `shared_structs` entry and inner payload type.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "MIR `Shared<T>` struct descriptor or intrinsic has an invalid layout or target."
+    },
+    {
+      "code": "E_BAD_SWITCH",
+      "fix": "Internal compiler invariant violation; minimize the input and file a compiler bug.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "MIR switch terminator has incompatible scrutinee or target type."
+    },
+    {
+      "code": "E_BAD_TABLE_TYPE",
+      "fix": "Internal compiler invariant violation; minimize the input and file a compiler bug.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "`table<T>` or `columns<T>` references an unknown element type descriptor."
+    },
+    {
+      "code": "E_BAD_TARGET",
+      "fix": "Pass a non-negative integer event index or valid target expression to the timeline query.",
+      "kind": "Internal",
+      "phase": "debug/timeline",
+      "summary": "Invalid timeline query event index or target specification."
+    },
+    {
+      "code": "E_BAD_VTABLE",
+      "fix": "Internal compiler invariant violation; verify `VtableDef` method and `drop_fn` IDs.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "MIR vtable definition references an invalid drop function or dispatch method ID."
+    },
+    {
+      "code": "E_BAD_WORLD",
+      "fix": "Internal compiler invariant violation; minimize the input and file a compiler bug.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "Module `@world` type ID does not exist in MIR."
+    },
+    {
+      "code": "E_BLOCKING_IN_MAY_PARK",
+      "fix": "Move blocking I/O or OS waits off cooperative task workers onto a dedicated blocking pool.",
+      "kind": "Source",
+      "phase": "mir/suspension",
+      "summary": "`@may_park` task function transitively invokes a worker-blocking OS operation."
+    },
+    {
+      "code": "E_BLOCKING_IN_REAL_TIME",
+      "fix": "Remove locks, sleeps, syscalls, and blocking waits from `@real_time` callbacks.",
+      "kind": "Source",
+      "phase": "mir/suspension",
+      "summary": "`@real_time` function transitively invokes a worker-blocking operation."
+    },
+    {
+      "code": "E_BORROW_ESCAPE",
+      "fix": "Return an owned value, `@copy` value, or `Id<T>` handle instead of a borrowed slice/view.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "Borrowed view or reference tried to escape its scope via return or storage."
+    },
+    {
+      "code": "E_BUFFER_LAYOUT",
+      "fix": "Use a non-zero `@copy` element type (8/16-bit narrowing applies only to `i32`/`u32`).",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "Invalid buffer/container element layout (e.g. non-`Copy` or zero-sized buffer element, or unsupported narrow width)."
+    },
+    {
+      "code": "E_CONTRACT_MISMATCH",
+      "fix": "Tighten the function implementation or update its declared contract fact to match MIR-proven behavior.",
+      "kind": "Internal",
+      "phase": "mir/semantics",
+      "summary": "Declared semantic contract fact for a function is not established by MIR analysis."
+    },
+    {
+      "code": "E_CONTRACT_TARGET",
+      "fix": "Match the contract target name to a real lowered function or remove the stale contract.",
+      "kind": "Internal",
+      "phase": "mir/semantics",
+      "summary": "Declared semantic contract names a function absent from the MIR module."
+    },
+    {
+      "code": "E_CONTRACT_UNDERAPPROX",
+      "fix": "Add the missing proven fact to the contract so summaries remain sound.",
+      "kind": "Internal",
+      "phase": "mir/semantics",
+      "summary": "Declared semantic contract omits a MIR-proven effect or resource fact."
+    },
+    {
+      "code": "E_CONTRACT_VERSION",
+      "fix": "Emit contracts using the supported semantic summary version.",
+      "kind": "Internal",
+      "phase": "mir/semantics",
+      "summary": "Unsupported semantic contract schema version."
+    },
+    {
+      "code": "E_COPY_INVALID",
+      "fix": "Remove `@copy` from the owning struct/enum.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "Type marked `Copy` in MIR contains a non-`Copy` field or handle."
+    },
+    {
+      "code": "E_COPY_NON_COPY",
+      "fix": "Borrow with a read view, move explicitly with `take`, or mark the type `@copy` if all fields are `Copy`.",
+      "kind": "Internal",
+      "phase": "mir/ownership",
+      "summary": "Attempted implicit copy of a move-only value."
+    },
+    {
+      "code": "E_DIFF_UNSPECIFIED",
+      "fix": "Add an explicit expectation for the changed field in the `.contract` file or revert the unintended behavior change.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Candidate behavior diverged from the baseline on an output or state field not covered by the contract."
+    },
+    {
+      "code": "E_DROPPED_REQUEST",
+      "fix": "Ensure every accepted request completes with a committed, rolled-back, or explicitly aborted terminal event.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Replay or proof detected a recorded request missing its terminal outcome or dropped before commit/reply."
+    },
+    {
+      "code": "E_CANCELLED_COMMIT",
+      "fix": "Roll back the transaction before sending the cancellation reply. Verify the ledger immediately and after the retry.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "The candidate committed a transaction after observing a client cancellation."
+    },
+    {
+      "code": "E_REQUEST_HEAP_BUDGET",
+      "fix": "Read the request ID and metric in the proof. Inspect slime_heap.requests for temporary copies and objects kept live across requests. Rerun the same retained test after the change.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "A recorded HTTP request exceeded its Slime allocation or peak live byte limit."
+    },
+    {
+      "code": "E_REQUEST_HTTP_COPY_BUDGET",
+      "fix": "Find the request ID in http_copies.requests. Check how often Http.parse_request copies its method, path, headers and body. Reuse parsed fields and rerun the retained test with the same limit.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Parsing a recorded HTTP request copied more bytes than max_request_http_copy_bytes permits."
+    },
+    {
+      "code": "E_HANDLE_CLEANUP",
+      "fix": "Inspect the handle ID and close or transfer it on every return path, including errors and cancellation.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "A recorded resource lifetime violates the cleanup contract."
+    },
+    {
+      "code": "E_DURABLE_MISMATCH",
+      "fix": "Repair the durable write/idempotency logic so committed tables match the contract, not just the serialized response.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Candidate produced different durable database state than the expected contract (even if HTTP response matched)."
+    },
+    {
+      "code": "E_EVENT_OOB",
+      "fix": "Use an event index smaller than the timeline's recorded event count.",
+      "kind": "Internal",
+      "phase": "debug/timeline",
+      "summary": "Timeline query requested an event index outside `0..events.len()`."
+    },
+    {
+      "code": "E_GPU_ABANDONED_GENERATION",
+      "fix": "Discard handles belonging to cancelled submissions or prior device epochs and resubmit on the live epoch.",
+      "kind": "Internal",
+      "phase": "gpu/resources",
+      "summary": "Readback, completion, or wait targets a cancelled submission or abandoned device generation."
+    },
+    {
+      "code": "E_GPU_BINDING_ALIAS",
+      "fix": "Use disjoint SoA columns or separate dispatches so no `@storage(read_write)` binding overlaps another access, and match `@storage(read|read_write)`/`@uniform` access modes.",
+      "kind": "Internal",
+      "phase": "gpu/exclusivity",
+      "summary": "Aliased mutable storage binding or read-only/read-write mismatch within a single GPU dispatch."
+    },
+    {
+      "code": "E_GPU_DATA_RACE",
+      "fix": "Insert a workgroup barrier between cross-lane shared accesses, guard scalar summaries with `if li == 0`, index storage uniquely per global invocation, or use atomic operations.",
+      "kind": "Internal",
+      "phase": "gpu/race_check",
+      "summary": "Compute kernel accesses shared workgroup memory or writable storage across lanes without a barrier, lane guard, or atomic operation."
+    },
+    {
+      "code": "E_GPU_DEVICE_LOST",
+      "fix": "Call `recover_device()` to advance the device epoch and reallocate resources on the new epoch.",
+      "kind": "Internal",
+      "phase": "gpu/resources",
+      "summary": "Operation attempted against a lost GPU device epoch before recovery."
+    },
+    {
+      "code": "E_GPU_DIVERGENT_BARRIER",
+      "fix": "Move `workgroup_barrier()` outside branches/loops whose condition or early `return`/`break`/`continue` depends on invocation IDs, storage/workgroup loads, or other non-uniform values.",
+      "kind": "Internal",
+      "phase": "gpu/uniformity",
+      "summary": "Workgroup or storage barrier executed inside divergent (non-uniform) control flow."
+    },
+    {
+      "code": "E_GPU_DIVERGENT_DERIVATIVE",
+      "fix": "Compute derivatives or sample in uniform control flow, or use explicit-LOD `sample_level` inside divergent branches/loops.",
+      "kind": "Internal",
+      "phase": "gpu/uniformity",
+      "summary": "Derivative (`dpdx`, `dpdy`, `fwidth`) or implicit-LOD texture `sample` executed inside non-uniform fragment control flow."
+    },
+    {
+      "code": "E_GPU_EFFECT",
+      "fix": "Remove host effects and `extern \"c\"` calls from `@gpu` entry points and helpers.",
+      "kind": "Internal",
+      "phase": "mir/gpu",
+      "summary": "`@gpu` function or helper requires a forbidden capability or `extern \"c\"` call."
+    },
+    {
+      "code": "E_GPU_HOST_MAP",
+      "fix": "Use disjoint byte spans, unmap before submitting GPU work, and write only through exclusive `Write` mappings.",
+      "kind": "Internal",
+      "phase": "gpu/resources",
+      "summary": "Host buffer mapping conflicts with an overlapping mapping or GPU access."
+    },
+    {
+      "code": "E_GPU_ILLEGAL_OP",
+      "fix": "Bind column slices via `@storage(read|read_write)` parameters and pass row values into shaders.",
+      "kind": "Internal",
+      "phase": "mir/gpu",
+      "summary": "Illegal host operation (such as `table<T>`/`columns<T>` allocation) inside `@gpu` code."
+    },
+    {
+      "code": "E_GPU_ILLEGAL_TYPE",
+      "fix": "Use `bool`, `i32`, `u32`, `f32`, vectors, matrices, fixed arrays, or legal `@copy` structs.",
+      "kind": "Internal",
+      "phase": "mir/gpu",
+      "summary": "`@gpu` parameter, local, or return uses a type outside the shader subset."
+    },
+    {
+      "code": "E_GPU_IN_FLIGHT",
+      "fix": "Wait for the blocking fence token to complete, order cross-queue submissions with `wait_fences`, or operate on a disjoint byte span.",
+      "kind": "Internal",
+      "phase": "gpu/resources",
+      "summary": "CPU mutation, host read, or unordered cross-queue access conflicts with an in-flight GPU submission or pending encoder."
+    },
+    {
+      "code": "E_GPU_OOM",
+      "fix": "Release unused buffers, wait for retiring cancelled submissions to complete, or raise the device budget.",
+      "kind": "Internal",
+      "phase": "gpu/resources",
+      "summary": "Device buffer allocation exceeds the configured byte budget or generation/slot limit."
+    },
+    {
+      "code": "E_GPU_PRECISION_LOSS",
+      "fix": "Keep the computation in exact mode (default) or annotate the receiving function/output with a compatible `@within(ulps)` bound.",
+      "kind": "Internal",
+      "phase": "gpu/exact",
+      "summary": "Inexact `@within(ulps)` floating-point value flowed into an exact (0 ULP) sink or narrower tolerance boundary."
+    },
+    {
+      "code": "E_GPU_QUEUE_FAULT",
+      "fix": "Inspect the driver error details, check bounds and buffer lifetimes, and recover the device epoch if required.",
+      "kind": "Internal",
+      "phase": "gpu/backend",
+      "summary": "Native or browser GPU queue reported a command buffer or execution fault."
+    },
+    {
+      "code": "E_GPU_RECURSION",
+      "fix": "Replace recursion with a bounded loop.",
+      "kind": "Internal",
+      "phase": "mir/gpu",
+      "summary": "Direct or mutual recursion inside `@gpu` call graph."
+    },
+    {
+      "code": "E_GPU_SHADER_INVALID",
+      "fix": "Regenerate shaders from validated `GpuModule` IR and verify entry points, bindings, and SPIR-V magic/bounds match the manifest.",
+      "kind": "Internal",
+      "phase": "gpu/reflection",
+      "summary": "Emitted shader binary or reflection table failed integrity or binding verification."
+    },
+    {
+      "code": "E_GPU_STALE_HANDLE",
+      "fix": "Use only live handles matching the current buffer generation and do not double-release or reuse consumed handles.",
+      "kind": "Internal",
+      "phase": "gpu/resources",
+      "summary": "Buffer, encoder, submission, host map, or readback handle was released, consumed, or refers to an old generation."
+    },
+    {
+      "code": "E_GPU_UNSUPPORTED",
+      "fix": "Select a supported adapter or request the feature as optional with an explicit portable fallback.",
+      "kind": "Internal",
+      "phase": "gpu/capabilities",
+      "summary": "Requested GPU backend or required hardware capability is unavailable on this device or host."
+    },
+    {
+      "code": "E_GPU_VALIDATION",
+      "fix": "Use `@copy` on GPU structs, assign compatible stage locations and keep each entry within its binding limits.",
+      "kind": "Gpu",
+      "phase": "gpu/validation",
+      "summary": "Shader types, resources or stage interfaces violate GPU requirements."
+    },
+    {
+      "code": "E_GRAPH_ALIAS",
+      "fix": "Separate mutable output buffers from aliased inputs or insert an explicit staging buffer.",
+      "kind": "Internal",
+      "phase": "mir/graph",
+      "summary": "Compute-graph node aliases a mutable buffer across conflicting operand versions or slots."
+    },
+    {
+      "code": "E_GRAPH_CAPACITY",
+      "fix": "Bound element counts and buffer byte sizes within `u64` and device limits.",
+      "kind": "Internal",
+      "phase": "mir/graph",
+      "summary": "Compute-graph buffer byte size overflows `u64` or exceeds configured capacity."
+    },
+    {
+      "code": "E_GRAPH_CYCLE",
+      "fix": "Insert a `StepBoundary` between iterative step reads and writes.",
+      "kind": "Internal",
+      "phase": "mir/graph",
+      "summary": "Compute graph contains an intra-step dependency cycle without a `StepBoundary`."
+    },
+    {
+      "code": "E_GRAPH_DEVICE",
+      "fix": "Provide at least one compatible device profile supporting the graph's features and memory.",
+      "kind": "Internal",
+      "phase": "mir/graph",
+      "summary": "No eligible candidate device was supplied or matched the compute graph requirements."
+    },
+    {
+      "code": "E_GRAPH_EFFECT",
+      "fix": "Keep compute-graph kernels and callbacks pure and free of host I/O.",
+      "kind": "Internal",
+      "phase": "mir/graph",
+      "summary": "Compute-graph node or transitive callback invokes a forbidden host capability."
+    },
+    {
+      "code": "E_GRAPH_LIFETIME",
+      "fix": "Ensure step boundaries strictly advance step indices and transient buffers stay within their owning step.",
+      "kind": "Internal",
+      "phase": "mir/graph",
+      "summary": "Compute-graph step boundary fails to advance strictly or transient buffer escapes its lifetime."
+    },
+    {
+      "code": "E_GRAPH_NUMERIC",
+      "fix": "Enable portable 64-bit emulation or select a device that supports the required numeric contract.",
+      "kind": "Internal",
+      "phase": "mir/graph",
+      "summary": "Compute-graph node requires numeric features (such as native `f64`) missing on the target device."
+    },
+    {
+      "code": "E_GRAPH_RACE",
+      "fix": "Add explicit dependency ordering or split writes onto disjoint buffers/columns.",
+      "kind": "Internal",
+      "phase": "mir/graph",
+      "summary": "Unordered race between two compute-graph nodes accessing the same buffer in the same step."
+    },
+    {
+      "code": "E_GRAPH_SHAPE",
+      "fix": "Align operand shapes and specify strictly positive tile dimensions.",
+      "kind": "Internal",
+      "phase": "mir/graph",
+      "summary": "Compute-graph shape mismatch or invalid positive tile dimension."
+    },
+    {
+      "code": "E_GRAPH_VERSION",
+      "fix": "Match the compute graph version and verify the named pipeline composer function exists.",
+      "kind": "Internal",
+      "phase": "lower/graph",
+      "summary": "Unsupported compute-graph schema version or missing pipeline composer function."
+    },
+    {
+      "code": "E_HANDLE_BUDGET",
+      "fix": "Close capability handles promptly and avoid leaking handles across requests.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Recorded run exceeded the configured open-handle budget."
+    },
+    {
+      "code": "E_HIDDEN_INIT_IN_REAL_TIME",
+      "fix": "Pass pre-initialized state explicitly into `@real_time` functions.",
+      "kind": "Internal",
+      "phase": "mir/suspension",
+      "summary": "`@real_time` function reads or writes a mutable global / hidden lazy initializer."
+    },
+    {
+      "code": "E_INCONCLUSIVE_AMBIGUOUS_IDENTITY",
+      "fix": "Assign unique monotonic event/request IDs during recording.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Recorded trace contains ambiguous event/request identities, so proof cannot correlate causality."
+    },
+    {
+      "code": "E_INCONCLUSIVE_BROKEN_CAUSAL_EDGE",
+      "fix": "Record complete parent/child causal edges without dropping intermediate events.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Recorded trace references a missing or invalid causal parent event."
+    },
+    {
+      "code": "E_INCONCLUSIVE_CORRUPT",
+      "fix": "Re-capture the trace cleanly without modifying archive bytes.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Replay trace failed integrity/checksum or structural validation."
+    },
+    {
+      "code": "E_INCONCLUSIVE_CORRUPT_ARCHIVE",
+      "fix": "Check archive format and completeness before rerunning proof.",
+      "kind": "Internal",
+      "phase": "live/proof",
+      "summary": "Live proof could not encode or decode the recording archive."
+    },
+    {
+      "code": "E_INCONCLUSIVE_CORRUPT_CASE",
+      "fix": "Regenerate the portable case bundle and verify its digest.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Portable replay case bundle failed decoding or validation."
+    },
+    {
+      "code": "E_INCONCLUSIVE_EMPTY_ARCHIVE",
+      "fix": "Capture at least one complete request before running proof.",
+      "kind": "Internal",
+      "phase": "live/proof",
+      "summary": "Recording archive contains zero requests, so no proof conclusion can be drawn."
+    },
+    {
+      "code": "E_INCONCLUSIVE_FIDELITY_DOWNGRADE",
+      "fix": "Re-record under strict deterministic settings without unrecorded foreign mutations.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Trace fidelity is weaker than required for an exact replay proof (e.g. fast-math or foreign taint)."
+    },
+    {
+      "code": "E_INCONCLUSIVE_INCOMPATIBLE_VERSION",
+      "fix": "Use matching recorder and verifier versions or migrate the archive.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Trace or archive schema version is incompatible with this verifier."
+    },
+    {
+      "code": "E_INCONCLUSIVE_MISSING_INPUT",
+      "fix": "Re-record with the missing input or supply `--candidate <pkg>` and complete prestate; never fall back to live I/O.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Offline replay or proof lacked required recorded input, prestate, or compilable candidate."
+    },
+    {
+      "code": "E_INCONCLUSIVE_MISSING_OBSERVATION",
+      "fix": "Enable full observation recording for the affected effect or state.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Trace lacks a required observation needed to verify the contract."
+    },
+    {
+      "code": "E_INCONCLUSIVE_MISSING_REPLY",
+      "fix": "Capture the full request-reply lifecycle before running proof.",
+      "kind": "Internal",
+      "phase": "live/proof",
+      "summary": "Recorded request in a live proof archive has no matching reply."
+    },
+    {
+      "code": "E_INCONCLUSIVE_OMITTED_DATA",
+      "fix": "Disable payload omission for the fixture trace used in verification.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Trace explicitly omitted payload data required by the proof."
+    },
+    {
+      "code": "E_INCONCLUSIVE_REDACTION_GAP",
+      "fix": "Use a non-secret test fixture or verify the redacted path via an explicit contract invariant without exposing secrets.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Offline replay or proof could not evaluate a required value because it was redacted by policy or `Secret<T>`."
+    },
+    {
+      "code": "E_INCONCLUSIVE_SAMPLED_ONLY",
+      "fix": "Re-record the reproducer with full non-sampled recording enabled.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Trace was collected in sampled mode, which cannot establish deterministic proof completeness."
+    },
+    {
+      "code": "E_INCONCLUSIVE_SCHEDULE_GAP",
+      "fix": "Capture the run with schedule recording enabled or reproduce under a single deterministic VM order.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Offline replay or proof lacked a recorded deterministic schedule needed to reproduce concurrent interleavings."
+    },
+    {
+      "code": "E_INCONCLUSIVE_TRUNCATED",
+      "fix": "Increase the recorder budget or narrow the failing reproducer so zero events are dropped.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Recording was truncated, hit a ring/byte limit, or contained a `RecordGap`, so replay cannot prove completeness."
+    },
+    {
+      "code": "E_INCONCLUSIVE_UNKNOWN_SCHEMA",
+      "fix": "Pass a readable `.contract` matching the archive's `schema_id` and `schema_version`.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Proof contract or archive references an unknown/mismatched schema identity or missing `.contract` file."
+    },
+    {
+      "code": "E_INCONCLUSIVE_UNSUPPORTED_EFFECT",
+      "fix": "Record supported providers (`Db`, `Clock`, `Fs`, `Net`) or stub the unsupported foreign effect behind a replayable boundary.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Trace involved an external effect or provider not supported by offline deterministic replay."
+    },
+    {
+      "code": "E_INDIRECT_IN_MAY_PARK",
+      "fix": "Call annotated functions directly so suspension checking can prove non-blocking execution.",
+      "kind": "Internal",
+      "phase": "mir/suspension",
+      "summary": "`@may_park` function reaches an unverified indirect/closure call that might block a worker."
+    },
+    {
+      "code": "E_INDIRECT_IN_NO_ALLOC",
+      "fix": "Call concrete `@no_alloc` functions directly or inline the helper.",
+      "kind": "Internal",
+      "phase": "mir/no_alloc",
+      "summary": "`@no_alloc` function reaches an indirect/closure call that cannot be proved allocation-free."
+    },
+    {
+      "code": "E_INDIRECT_IN_REAL_TIME",
+      "fix": "Call concrete `@real_time` functions directly so suspension and allocation checks stay closed.",
+      "kind": "Internal",
+      "phase": "mir/suspension",
+      "summary": "`@real_time` function reaches an unverified indirect/closure call."
+    },
+    {
+      "code": "E_JIT_SHARED_LIBRARY",
+      "fix": "Declare `links = [...]` with an available dynamic library or execute via `--backend native`.",
+      "kind": "Internal",
+      "phase": "mir/jit",
+      "summary": "Cranelift JIT cannot resolve an `extern \"c\"` symbol without a loaded shared library path."
+    },
+    {
+      "code": "E_LAYOUT_INVALID",
+      "fix": "Provide positive alignment, stride, and tile dimensions matching element sizes.",
+      "kind": "Internal",
+      "phase": "mir/layout",
+      "summary": "Invalid layout descriptor (e.g. non-positive tile dimensions on a tiled layout)."
+    },
+    {
+      "code": "E_LAYOUT_LOST_UPDATE",
+      "fix": "Ensure dirty-column masks match the exact number of fields on the type.",
+      "kind": "Internal",
+      "phase": "mir/layout",
+      "summary": "Dirty-column tracking mask length disagrees with the table/columns field count."
+    },
+    {
+      "code": "E_LAYOUT_OBSERVABLE",
+      "fix": "Preserve observable layout/order guarantees or change the representation explicitly through an ABI break.",
+      "kind": "Internal",
+      "phase": "mir/layout",
+      "summary": "Private representation change was rejected because it alters observable address, ABI, ordering, or identity."
+    },
+    {
+      "code": "E_LAYOUT_PADDING_DIFF",
+      "fix": "Restore matching field layout/alignment or bump the ABI version intentionally.",
+      "kind": "Internal",
+      "phase": "mir/layout",
+      "summary": "External layout changed footprint, alignment, or padding bytes relative to its baseline contract."
+    },
+    {
+      "code": "E_LAYOUT_STALE_ID",
+      "fix": "Use handles belonging to the matching table descriptor.",
+      "kind": "Internal",
+      "phase": "mir/layout",
+      "summary": "Layout handle refers to a different table ID than expected."
+    },
+    {
+      "code": "E_LAYOUT_UNUSED_UPLOAD",
+      "fix": "Project only hot columns used by the GPU pass to eliminate wasted bandwidth.",
+      "kind": "Internal",
+      "phase": "mir/layout",
+      "summary": "Cold unused field is scheduled for steady-state GPU buffer upload."
+    },
+    {
+      "code": "E_LEAKED_HANDLE",
+      "fix": "Close or finalize every acquired handle on all exit and error paths.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Recording or proof detected an open capability handle (`DbConn`, `Tx`, `File`, `TcpStream`) not closed before exit."
+    },
+    {
+      "code": "E_LINEAR_COPY",
+      "fix": "Pass `@linear` handles by read/mut view or consume them explicitly with `take` instead of copying.",
+      "kind": "Source",
+      "phase": "check/linear",
+      "summary": "`@linear` resource type was implicitly copied or marked `@copy`."
+    },
+    {
+      "code": "E_LINEAR_UNCONSUMED",
+      "fix": "Consume the handle via a `take self` method (or destructure it) on every exit path, including early `?`/`return`/`break`.",
+      "kind": "Source",
+      "phase": "check/linear",
+      "summary": "`@linear` resource handle was dropped or overwritten without being consumed on every path."
+    },
+    {
+      "code": "E_MISSING_CAPABILITY",
+      "fix": "Add the missing capability to `uses { ... }` or satisfy it inside `with { ... } { ... }`.",
+      "kind": "Source",
+      "phase": "mir/verify",
+      "summary": "The compiled caller lacks a capability required by its callee. The checker reports this earlier as E0315 at a public source boundary."
+    },
+    {
+      "code": "E_MOVE_OUT_OF_BORROW",
+      "fix": "Read by view or accept `take`. For mutable storage use `swap(mut a, mut b)` or `replace(mut a, take b)`.",
+      "kind": "Internal",
+      "phase": "mir/ownership",
+      "summary": "Attempted to move an owned value out of a borrowed parameter or view."
+    },
+    {
+      "code": "E_MOVE_OUT_OF_DROP",
+      "fix": "Borrow the field or consume the whole value cleanly via its destructor / explicit replacement.",
+      "kind": "Internal",
+      "phase": "mir/cleanup",
+      "summary": "Attempted to move a field or value out of a type implementing `Drop`."
+    },
+    {
+      "code": "E_MUTABILITY",
+      "fix": "Declare the binding `let mut` and pass `mut` where exclusive access is required.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "Attempted write to an immutable MIR place or binding."
+    },
+    {
+      "code": "E_PARK_IN_REAL_TIME",
+      "fix": "Move channel waits, sleeps, and cooperative yields outside `@real_time` callbacks.",
+      "kind": "Internal",
+      "phase": "mir/suspension",
+      "summary": "`@real_time` function transitively invokes a parking/yielding task operation."
+    },
+    {
+      "code": "E_RECURSION_IN_REAL_TIME",
+      "fix": "Replace recursion with a bounded loop so stack usage remains statically finite.",
+      "kind": "Internal",
+      "phase": "mir/suspension",
+      "summary": "`@real_time` function reaches an unbounded recursion cycle."
+    },
+    {
+      "code": "E_REFUSED_CONTRACT_MUTATION",
+      "fix": "Emit regression tests to a separate writable path outside protected contracts and archives.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Refused attempt to overwrite or mutate read-only expected contract or evidence files."
+    },
+    {
+      "code": "E_REFUSED_LIVE_GRANT",
+      "fix": "Remove live-grant flags and provide recorded offline evidence instead.",
+      "kind": "Internal",
+      "phase": "mcp/security",
+      "summary": "MCP server refused a request attempting to self-grant live OS/FS/network capabilities during offline replay or proof."
+    },
+    {
+      "code": "E_RELEASE_DEV_CAP",
+      "fix": "Keep replay and tests out of release entry points.",
+      "kind": "Internal",
+      "phase": "mir/release",
+      "summary": "Release build (`--release`) reaches a dev-only `Replay.*` or `__test_*` function."
+    },
+    {
+      "code": "E_REPLAY_CANDIDATE_ERROR",
+      "fix": "Inspect the returned replay error detail and repair the candidate before rerunning proof.",
+      "kind": "Internal",
+      "phase": "live/proof",
+      "summary": "Candidate failed to execute or returned an error during live proof replay."
+    },
+    {
+      "code": "E_REPLAY_CANDIDATE_PANIC",
+      "fix": "Eliminate the panic/trap on the recorded input path and rerun proof.",
+      "kind": "Internal",
+      "phase": "live/proof",
+      "summary": "Candidate panicked during live proof replay."
+    },
+    {
+      "code": "E_RESPONSE_MISMATCH",
+      "fix": "Align response serialization and status codes with the expected contract for the request.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Candidate returned a different HTTP status or response payload than the contract expected."
+    },
+    {
+      "code": "E_RPC2_CANCELLED",
+      "fix": "Handle cancellation cleanly and avoid retrying non-idempotent side effects blindly.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "RPC v2 call was cancelled before completing."
+    },
+    {
+      "code": "E_RPC2_CORRUPT_FRAME",
+      "fix": "Validate frame framing and length bounds before decoding.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "Malformed or checksum-invalid RPC v2 frame."
+    },
+    {
+      "code": "E_RPC2_DEADLINE_EXCEEDED",
+      "fix": "Check server latency, raise the explicit deadline if appropriate, or fall back cleanly.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "RPC v2 call exceeded its monotonic deadline."
+    },
+    {
+      "code": "E_RPC2_IDEMPOTENCY_CONFLICT",
+      "fix": "Use a fresh idempotency key for distinct operations and reuse keys only for exact retries.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "RPC v2 idempotency key was reused with a different request payload."
+    },
+    {
+      "code": "E_RPC2_IDEMPOTENCY_EXPIRED",
+      "fix": "Reconcile state before re-issuing expired mutating operations.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "RPC v2 idempotency key fell outside the server's retention window."
+    },
+    {
+      "code": "E_RPC2_INCONSISTENT_TRACE",
+      "fix": "Re-record the full RPC v2 exchange without dropped or reordered frames.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "RPC v2 replay trace violated protocol ordering or causality invariants."
+    },
+    {
+      "code": "E_RPC2_LINK_LOST",
+      "fix": "Reconnect and retry only safe/idempotent requests with explicit backoff.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "Underlying RPC v2 transport connection closed or failed."
+    },
+    {
+      "code": "E_RPC2_NON_IDEMPOTENT_RETRY_REFUSED",
+      "fix": "Attach an idempotency key or make the method idempotent before enabling retries.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "Client refused to retry a non-idempotent RPC v2 method automatically."
+    },
+    {
+      "code": "E_RPC2_OVERLOADED",
+      "fix": "Shed load or retry after explicit backoff honoring peer limits.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "RPC v2 peer signalled overload / backpressure."
+    },
+    {
+      "code": "E_RPC2_OWNERSHIP_FENCED",
+      "fix": "Refresh ownership lease/epoch before retrying fenced mutations.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "RPC v2 mutating request was rejected because the sender's lease/fence token is stale."
+    },
+    {
+      "code": "E_RPC2_PROTOCOL",
+      "fix": "Verify both endpoints implement the same RPC v2 handshake and state transitions.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "RPC v2 peer violated protocol state machine or header rules."
+    },
+    {
+      "code": "E_RPC2_RETRY_EXHAUSTED",
+      "fix": "Inspect root-cause transport/overload errors or adjust bounded retry policy.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "RPC v2 call exhausted its configured retry budget."
+    },
+    {
+      "code": "E_RPC2_SCHEMA_INCOMPATIBLE",
+      "fix": "Deploy compatible schema versions or negotiate a shared minor revision.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "RPC v2 client and server negotiated incompatible interface schemas."
+    },
+    {
+      "code": "E_RPC2_UNKNOWN_METHOD",
+      "fix": "Verify method name matches the negotiated RPC v2 interface.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "RPC v2 server received an unregistered method name."
+    },
+    {
+      "code": "E_RPC2_UNKNOWN_REQUIRED_FEATURE",
+      "fix": "Negotiate optional features or upgrade the peer to support the required flag.",
+      "kind": "Internal",
+      "phase": "net/rpc2",
+      "summary": "RPC v2 handshake requested a required feature flag unsupported by the peer."
+    },
+    {
+      "code": "E_RPC_BAD_FRAME",
+      "fix": "Verify frame magic, payload length cap, method token syntax, and matching `request_id` correlation.",
+      "kind": "Internal",
+      "phase": "net/rpc",
+      "summary": "Malformed `SRPC` binary/JSON RPC envelope or invalid frame header."
+    },
+    {
+      "code": "E_RPC_IFACE_MISMATCH",
+      "fix": "Rebuild and deploy matching client/server capability interfaces before dispatching RPC calls.",
+      "kind": "Internal",
+      "phase": "net/rpc",
+      "summary": "Client and server `.slime.iface.json` SHA-256 digests disagree during RPC handshake."
+    },
+    {
+      "code": "E_RPC_OVERLOADED",
+      "fix": "Retry with bounded exponential backoff or raise pool/queue limits safely.",
+      "kind": "Internal",
+      "phase": "net/rpc",
+      "summary": "RPC connection pool or backpressure queue reached its configured capacity."
+    },
+    {
+      "code": "E_RPC_UNAUTHORIZED",
+      "fix": "Attach a valid capability token/credential before invoking the remote endpoint.",
+      "kind": "Internal",
+      "phase": "net/rpc",
+      "summary": "RPC request lacked valid authentication or authorization for the target capability."
+    },
+    {
+      "code": "E_RPC_UNKNOWN_METHOD",
+      "fix": "Check the capability method spelling against `.slime.iface.json`.",
+      "kind": "Internal",
+      "phase": "net/rpc",
+      "summary": "RPC envelope requested a method not exported by the bound capability interface."
+    },
+    {
+      "code": "E_SLMEID01",
+      "fix": "Ensure the `SLMEID01` trace passes validation before importing.",
+      "kind": "Internal",
+      "phase": "debug/timeline",
+      "summary": "Failed to adapt an `SLMEID01` trace into the unified timeline format."
+    },
+    {
+      "code": "E_SLMOFF01",
+      "fix": "Ensure the `SLMOFF01` bundle passes validation before importing.",
+      "kind": "Internal",
+      "phase": "debug/timeline",
+      "summary": "Failed to adapt an `SLMOFF01` offline effect bundle into the unified timeline format."
+    },
+    {
+      "code": "E_SLMRUN02",
+      "fix": "Ensure every `SLMRUN02` table entry carries required fields such as `name`.",
+      "kind": "Internal",
+      "phase": "debug/timeline",
+      "summary": "Failed to adapt an `SLMRUN02` archive into the unified timeline format."
+    },
+    {
+      "code": "E_TABLE_OP",
+      "fix": "Verify receiver is the matching `table<T>` or `columns<T>` instance and check projection field names.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "Invalid `table<T>` or `columns<T>` operation in MIR."
+    },
+    {
+      "code": "E_TAMPER_DETECTED",
+      "fix": "Restore the unmodified baseline/fixture files and re-run `slime prove`.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Read-only archive, contract, or fixture digest changed during proof verification."
+    },
+    {
+      "code": "E_TEST_FAILED",
+      "fix": "Inspect failing test diagnostics in the JSON report or re-run the failing test directly.",
+      "kind": "Internal",
+      "phase": "test/plan",
+      "summary": "One or more tests failed during `slime test --plan --json`."
+    },
+    {
+      "code": "E_TIMELINE_FLOW",
+      "fix": "Keep `from_event` and `to_event` distinct and within `0..events.len()`.",
+      "kind": "Internal",
+      "phase": "debug/timeline",
+      "summary": "Timeline flow edge references out-of-range or self-looping event indices."
+    },
+    {
+      "code": "E_TIMELINE_FORMAT",
+      "fix": "Encode timelines with format tag `SLMTIM01`.",
+      "kind": "Internal",
+      "phase": "debug/timeline",
+      "summary": "Timeline file does not declare the expected `SLMTIM01` format tag."
+    },
+    {
+      "code": "E_TIMELINE_HEX",
+      "fix": "Emit lowercase even-length hexadecimal bytes.",
+      "kind": "Internal",
+      "phase": "debug/timeline",
+      "summary": "Hex-encoded byte field in a timeline payload has odd length or invalid hex digit."
+    },
+    {
+      "code": "E_TIMELINE_JSON",
+      "fix": "Pass well-formed JSON encoded by the timeline writer.",
+      "kind": "Internal",
+      "phase": "debug/timeline",
+      "summary": "Timeline payload is not valid JSON."
+    },
+    {
+      "code": "E_TIMELINE_LIMIT",
+      "fix": "Trim or paginate oversized timeline captures below `MAX_DECODE_MEM_BYTES`.",
+      "kind": "Internal",
+      "phase": "debug/timeline",
+      "summary": "Timeline memory length or collection size exceeded decoder safety limits."
+    },
+    {
+      "code": "E_TIMELINE_VERSION",
+      "fix": "Use the supported timeline schema version.",
+      "kind": "Internal",
+      "phase": "debug/timeline",
+      "summary": "Unsupported `SLMTIM01` timeline `schema_version`."
+    },
+    {
+      "code": "E_TX_ATOMICITY",
+      "fix": "Keep related receipt, inventory, and ledger updates inside a single transaction and roll back on error.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Database transaction violated atomicity by leaving partial/orphan writes after failure or rollback."
+    },
+    {
+      "code": "E_TYPE_MISMATCH",
+      "fix": "Internal compiler invariant violation (or mismatched lowered generic); report a minimal reproducer.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "MIR operand or destination type does not match instruction signature."
+    },
+    {
+      "code": "E_USE_AFTER_MOVE",
+      "fix": "Borrow the value instead of moving it, or move it only at its last use.",
+      "kind": "Internal",
+      "phase": "mir/ownership",
+      "summary": "Value was moved earlier and used again."
+    },
+    {
+      "code": "E_USE_UNINIT",
+      "fix": "Initialize the binding on every branch before reading it.",
+      "kind": "Internal",
+      "phase": "mir/ownership",
+      "summary": "Local binding read before initialization on at least one control-flow path."
+    },
+    {
+      "code": "E_VALIDATION_BYPASS",
+      "fix": "Restore input validation before mutating durable state or emitting success replies.",
+      "kind": "Internal",
+      "phase": "replay/prove",
+      "summary": "Candidate accepted or mutated state for an invalid request that the contract requires rejecting."
+    },
+    {
+      "code": "E_WASM_JSON",
+      "fix": "Pass valid JSON emitted by the Wasm trace runner.",
+      "kind": "Internal",
+      "phase": "debug/timeline",
+      "summary": "Failed to parse WebAssembly trace JSON while building a unified timeline."
+    },
+    {
+      "code": "E_WORLD_INVALID",
+      "fix": "Ensure all reachable fields are `@copy`, owned containers, `table<T>`, `columns<T>`, or `Id<T>` with no pointers/views.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "`@world` struct violates closed serializable world rules."
+    },
+    {
+      "code": "E_WRONG_TABLE_HANDLE",
+      "fix": "Use an `Id<T>` belonging to the exact same `table<T>` type.",
+      "kind": "Internal",
+      "phase": "mir/verify",
+      "summary": "`Id<T>` handle used with a table of a different element type."
+    }
+  ],
+  "editions": {
+    "canonical": [
+      "0.4",
+      "0.5"
+    ],
+    "legacy_aliases": {
+      "2026": "0.4"
+    },
+    "manifest_default": "0.4",
+    "standalone_default": "0.5"
+  },
+  "keywords": [
+    "Self",
+    "assert",
+    "break",
+    "capability",
+    "const",
+    "continue",
+    "defer",
+    "else",
+    "enum",
+    "errdefer",
+    "extern",
+    "false",
+    "fn",
+    "for",
+    "if",
+    "impl",
+    "in",
+    "let",
+    "loop",
+    "match",
+    "mod",
+    "mut",
+    "pub",
+    "return",
+    "self",
+    "struct",
+    "take",
+    "test",
+    "trait",
+    "true",
+    "type",
+    "use",
+    "uses",
+    "where",
+    "while",
+    "with"
+  ],
+  "mcp_tools": [
+    {
+      "command": "check",
+      "description": "Parse, resolve, type-check, and verify a Slime file or package.",
+      "name": "slime_check",
+      "order": 10
+    },
+    {
+      "command": "fix",
+      "description": "Apply verified non-overlapping safe autofixes (or dry-run with plan=true).",
+      "name": "slime_fix",
+      "order": 20
+    },
+    {
+      "command": "context",
+      "description": "Return token-budgeted context for a built-in (Map, Vec.push, Fs.read_bytes, .split) or project symbol/file:line. Set compile_target for exact API facts.",
+      "name": "slime_context",
+      "order": 30
+    },
+    {
+      "command": "explain",
+      "description": "Explain a Slime error code (failing + fixed examples) or language/stdlib topic.",
+      "name": "slime_explain",
+      "order": 40
+    },
+    {
+      "command": "guide",
+      "description": "Read the embedded Slime Agent Guide (SKILL.md), optionally filtered by section or --list.",
+      "name": "slime_guide",
+      "order": 50
+    },
+    {
+      "command": "fmt",
+      "description": "Format a Slime file, directory, or package canonically (or verify with check=true).",
+      "name": "slime_fmt",
+      "order": 60
+    },
+    {
+      "command": "query",
+      "description": "Query a recorded .slimerun session or a Slime file/package (diagnostics-grouped, workspace-symbols, rename, type-at-point, expansion-origins, legal-next-calls, owner-chain, capability-paths, signature-help, inlay-hints, affected-tests, snapshot).",
+      "name": "slime_query",
+      "order": 70
+    },
+    {
+      "command": "open",
+      "description": "Read .slimecase or SLMRUN02 provenance and event order without executing a candidate or exposing payloads.",
+      "name": "slime_inspect_case",
+      "order": 80
+    },
+    {
+      "command": "rewind",
+      "description": "Rewind a recorded .slimerun session offline using checkpoint restore and step-back.",
+      "name": "slime_rewind",
+      "order": 90
+    },
+    {
+      "command": "prove",
+      "description": "Check a candidate offline against a .slimerun recording, retained .slimecase or generated .slime companion test. Refuses live I/O self-grants and contract edits.",
+      "name": "slime_prove",
+      "order": 100
+    },
+    {
+      "command": "test",
+      "description": "Run tests with dependency/reuse planning (`slime test --plan --json`).",
+      "name": "slime_test_plan",
+      "order": 110
+    },
+    {
+      "command": "keep",
+      "description": "Emit a scalar regression that fails on the original and passes on the candidate.",
+      "name": "slime_keep",
+      "order": 120
+    },
+    {
+      "command": "gpu",
+      "description": "Analyze static @gpu pass costs, bottleneck rankings, and occupancy estimates.",
+      "name": "slime_gpu_cost",
+      "order": 130
+    },
+    {
+      "command": "diff",
+      "description": "Compare ordered VM observations across two Slime files or packages. Reports the first difference, unapproved changes and missing coverage.",
+      "name": "slime_diff",
+      "order": 140
+    },
+    {
+      "command": "ci",
+      "description": "Preview CI checks for local changes since a Git revision. Always reports a shadow plan. Does not skip or run jobs.",
+      "name": "slime_ci_plan",
+      "order": 150
+    },
+    {
+      "command": "audit",
+      "description": "Audit trusted FFI packages, extern \"c\" symbols, raw pointers, and replay fidelity.",
+      "name": "slime_audit",
+      "order": 160
+    }
+  ],
+  "packages": [
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/asset_3d/slime.toml",
+      "name": "asset_3d",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/audio_biquad/slime.toml",
+      "name": "audio_biquad",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/audio_graph/slime.toml",
+      "name": "audio_graph",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/cache/slime.toml",
+      "name": "cache",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/cli_args/slime.toml",
+      "name": "cli_args",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/color_oklab/slime.toml",
+      "name": "color_oklab",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/crc_hash/slime.toml",
+      "name": "crc_hash",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/csv_table/slime.toml",
+      "name": "csv_table",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/db/slime.toml",
+      "name": "db",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/db_postgres/slime.toml",
+      "name": "db_postgres",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/db_sqlite/slime.toml",
+      "name": "db_sqlite",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/dispatch_live/slime.toml",
+      "name": "dispatch_live",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/dispatch_score/slime.toml",
+      "name": "dispatch_score",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/dsp_ring/slime.toml",
+      "name": "dsp_ring",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/geom_3d/slime.toml",
+      "name": "geom_3d",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/hex_base64/slime.toml",
+      "name": "hex_base64",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/http_head/slime.toml",
+      "name": "http_head",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/ini_env/slime.toml",
+      "name": "ini_env",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/lens_core/slime.toml",
+      "name": "lens_core",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/media/slime.toml",
+      "name": "media",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/mobile_core/slime.toml",
+      "name": "mobile_core",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/object_store/slime.toml",
+      "name": "object_store",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/ops/slime.toml",
+      "name": "ops",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/order_policy/slime.toml",
+      "name": "order_policy",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/owned_index/slime.toml",
+      "name": "owned_index",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/priority_queue/slime.toml",
+      "name": "priority_queue",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/queue/slime.toml",
+      "name": "queue",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/rate_limiter/slime.toml",
+      "name": "rate_limiter",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/retry_backoff/slime.toml",
+      "name": "retry_backoff",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/ring_stats/slime.toml",
+      "name": "ring_stats",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/rpc/slime.toml",
+      "name": "rpc",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/sdf_2d/slime.toml",
+      "name": "sdf_2d",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/semver_ver/slime.toml",
+      "name": "semver_ver",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/stream_parser/slime.toml",
+      "name": "scan",
+      "raw_edition": "<omitted>",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/text_fuzzy/slime.toml",
+      "name": "text_fuzzy",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/uri_path/slime.toml",
+      "name": "uri_path",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/varint_wire/slime.toml",
+      "name": "varint_wire",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/wal_frame/slime.toml",
+      "name": "wal_frame",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.4",
+      "links": [],
+      "manifest": "packages/web/slime.toml",
+      "name": "web",
+      "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    }
+  ],
+  "schema": "slime-spec-facts/1",
+  "stdlib_modules": [
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "math",
+      "path": "std/math.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "color",
+      "path": "std/color.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Domain",
+      "name": "ui",
+      "path": "std/ui.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Domain",
+      "name": "audio",
+      "path": "std/audio.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Domain",
+      "name": "physics2d",
+      "path": "std/physics2d.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "TextData",
+      "name": "utf8",
+      "path": "std/utf8.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "io",
+      "path": "std/io.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "TextData",
+      "name": "json",
+      "path": "std/json.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "TextData",
+      "name": "csv",
+      "path": "std/csv.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "collections",
+      "path": "std/collections.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "verify",
+      "path": "std/verify.slime"
+    },
+    {
+      "edition": "0.5",
+      "layer": "Simulation",
+      "name": "sim",
+      "path": "std/sim.slime"
+    },
+    {
+      "edition": "0.5",
+      "layer": "Network",
+      "name": "http",
+      "path": "std/http.slime"
+    },
+    {
+      "edition": "0.5",
+      "layer": "Network",
+      "name": "ws",
+      "path": "std/ws.slime"
+    },
+    {
+      "edition": "0.5",
+      "layer": "Network",
+      "name": "rpc",
+      "path": "std/rpc.slime"
+    },
+    {
+      "edition": "0.5",
+      "layer": "Storage",
+      "name": "store",
+      "path": "std/store.slime"
+    },
+    {
+      "edition": "0.5",
+      "layer": "Storage",
+      "name": "sql",
+      "path": "std/sql.slime"
+    },
+    {
+      "edition": "0.5",
+      "layer": "App",
+      "name": "render",
+      "path": "std/render.slime"
+    },
+    {
+      "edition": "0.5",
+      "layer": "App",
+      "name": "assets",
+      "path": "std/assets.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "TextData",
+      "name": "wire",
+      "path": "std/wire.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "cli",
+      "path": "std/cli.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "serde",
+      "path": "std/serde.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "option",
+      "path": "std/option.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "result",
+      "path": "std/result.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "vec",
+      "path": "std/vec.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "str",
+      "path": "std/str.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "iter",
+      "path": "std/iter.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "map",
+      "path": "std/map.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "set",
+      "path": "std/set.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "rand",
+      "path": "std/rand.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Domain",
+      "name": "a11y",
+      "path": "std/a11y.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "graph",
+      "path": "std/graph.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "hash",
+      "path": "std/hash.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "ordered_map",
+      "path": "std/ordered_map.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "smallvec",
+      "path": "std/smallvec.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "bitset",
+      "path": "std/bitset.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "slotmap",
+      "path": "std/slotmap.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "ring",
+      "path": "std/ring.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "interner",
+      "path": "std/interner.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "path",
+      "path": "std/path.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "time",
+      "path": "std/time.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "term",
+      "path": "std/term.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "compress",
+      "path": "std/compress.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "stream",
+      "path": "std/stream.slime"
+    },
+    {
+      "edition": "0.5",
+      "layer": "Network",
+      "name": "io_stream",
+      "path": "std/io_stream.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "toml",
+      "path": "std/toml.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "yaml",
+      "path": "std/yaml.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "xml",
+      "path": "std/xml.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "TextData",
+      "name": "msgpack",
+      "path": "std/msgpack.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "TextData",
+      "name": "protobuf",
+      "path": "std/protobuf.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "TextData",
+      "name": "tar",
+      "path": "std/tar.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "zip",
+      "path": "std/zip.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "arrow",
+      "path": "std/arrow.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Collections",
+      "name": "parquet",
+      "path": "std/parquet.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "simd",
+      "path": "std/simd.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "grad",
+      "path": "std/grad.slime"
+    }
+  ],
+  "syntax_target_ids": [
+    "linux-x86_64-gnu",
+    "linux-x86_64-musl",
+    "macos-x86_64",
+    "windows-x86_64-msvc",
+    "windows-x86_64-gnu",
+    "freebsd-x86_64",
+    "android-x86_64",
+    "linux-arm64-gnu",
+    "linux-arm64-musl",
+    "macos-arm64",
+    "ios-arm64",
+    "android-arm64",
+    "windows-arm64-msvc",
+    "freebsd-arm64",
+    "linux-riscv64-gnu",
+    "linux-riscv64-musl",
+    "linux-riscv32-gnu",
+    "riscv32-none-elf",
+    "linux-armv7-gnueabihf",
+    "linux-armv7-musleabihf",
+    "android-armv7",
+    "thumbv7em-none-eabihf",
+    "thumbv6m-none-eabi",
+    "wasm32-browser",
+    "wasm32-wasip1",
+    "wasm32-wasip2",
+    "wasm64-unknown-unknown",
+    "xtensa-esp32-none-elf",
+    "xtensa-esp32s3-none-elf"
+  ],
+  "targets": [
+    {
+      "arch": "X86_64",
+      "default_link_mode": "Dynamic",
+      "env": "Gnu",
+      "id": "linux-x86_64-gnu",
+      "linker": "ld.lld",
+      "os": "Linux",
+      "runtime_id": "slime-rt-native+glibc",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier1",
+      "triple": "x86_64-unknown-linux-gnu",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "X86_64",
+      "default_link_mode": "Static",
+      "env": "Musl",
+      "id": "linux-x86_64-musl",
+      "linker": "ld.lld",
+      "os": "Linux",
+      "runtime_id": "slime-rt-native+musl",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier2",
+      "triple": "x86_64-unknown-linux-musl",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "X86_64",
+      "default_link_mode": "Dynamic",
+      "env": "Apple",
+      "id": "macos-x86_64",
+      "linker": "ld64",
+      "os": "Macos",
+      "runtime_id": "slime-rt-native+apple",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": false,
+      "tier": "Tier1",
+      "triple": "x86_64-apple-darwin",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "X86_64",
+      "default_link_mode": "Dynamic",
+      "env": "Msvc",
+      "id": "windows-x86_64-msvc",
+      "linker": "lld-link",
+      "os": "Windows",
+      "runtime_id": "slime-rt-native+win32-msvc",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier1",
+      "triple": "x86_64-pc-windows-msvc",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "X86_64",
+      "default_link_mode": "Dynamic",
+      "env": "Gnu",
+      "id": "windows-x86_64-gnu",
+      "linker": "lld",
+      "os": "Windows",
+      "runtime_id": "slime-rt-native+win32-mingw",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier2",
+      "triple": "x86_64-pc-windows-gnu",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "X86_64",
+      "default_link_mode": "Dynamic",
+      "env": "Freebsd",
+      "id": "freebsd-x86_64",
+      "linker": "ld.lld",
+      "os": "Freebsd",
+      "runtime_id": "slime-rt-native+freebsd",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier3",
+      "triple": "x86_64-unknown-freebsd",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "X86_64",
+      "default_link_mode": "Dynamic",
+      "env": "Android",
+      "id": "android-x86_64",
+      "linker": "ld.lld",
+      "os": "Android",
+      "runtime_id": "slime-rt-native+bionic",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": false,
+      "tier": "Tier3",
+      "triple": "x86_64-linux-android",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "Aarch64",
+      "default_link_mode": "Dynamic",
+      "env": "Gnu",
+      "id": "linux-arm64-gnu",
+      "linker": "ld.lld",
+      "os": "Linux",
+      "runtime_id": "slime-rt-native+glibc",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier1",
+      "triple": "aarch64-unknown-linux-gnu",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "Aarch64",
+      "default_link_mode": "Static",
+      "env": "Musl",
+      "id": "linux-arm64-musl",
+      "linker": "ld.lld",
+      "os": "Linux",
+      "runtime_id": "slime-rt-native+musl",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier2",
+      "triple": "aarch64-unknown-linux-musl",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "Aarch64",
+      "default_link_mode": "Dynamic",
+      "env": "Apple",
+      "id": "macos-arm64",
+      "linker": "ld64",
+      "os": "Macos",
+      "runtime_id": "slime-rt-native+apple",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": false,
+      "tier": "Tier1",
+      "triple": "arm64-apple-darwin",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "Aarch64",
+      "default_link_mode": "Dynamic",
+      "env": "Apple",
+      "id": "ios-arm64",
+      "linker": "ld64",
+      "os": "Ios",
+      "runtime_id": "slime-rt-native+ios",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": false,
+      "tier": "Tier3",
+      "triple": "aarch64-apple-ios",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "Aarch64",
+      "default_link_mode": "Dynamic",
+      "env": "Android",
+      "id": "android-arm64",
+      "linker": "ld.lld",
+      "os": "Android",
+      "runtime_id": "slime-rt-native+bionic",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": false,
+      "tier": "Tier3",
+      "triple": "aarch64-linux-android",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "Aarch64",
+      "default_link_mode": "Dynamic",
+      "env": "Msvc",
+      "id": "windows-arm64-msvc",
+      "linker": "lld-link",
+      "os": "Windows",
+      "runtime_id": "slime-rt-native+win32-msvc",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier3",
+      "triple": "aarch64-pc-windows-msvc",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "Aarch64",
+      "default_link_mode": "Dynamic",
+      "env": "Freebsd",
+      "id": "freebsd-arm64",
+      "linker": "ld.lld",
+      "os": "Freebsd",
+      "runtime_id": "slime-rt-native+freebsd",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier3",
+      "triple": "aarch64-unknown-freebsd",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "Riscv64",
+      "default_link_mode": "Dynamic",
+      "env": "Gnu",
+      "id": "linux-riscv64-gnu",
+      "linker": "ld.lld",
+      "os": "Linux",
+      "runtime_id": "slime-rt-native+glibc",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier2",
+      "triple": "riscv64-unknown-linux-gnu",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "Riscv64",
+      "default_link_mode": "Static",
+      "env": "Musl",
+      "id": "linux-riscv64-musl",
+      "linker": "ld.lld",
+      "os": "Linux",
+      "runtime_id": "slime-rt-native+musl",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier3",
+      "triple": "riscv64-unknown-linux-musl",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "Riscv32",
+      "default_link_mode": "Dynamic",
+      "env": "Gnu",
+      "id": "linux-riscv32-gnu",
+      "linker": "ld.lld",
+      "os": "Linux",
+      "runtime_id": "slime-rt-native+glibc",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier3",
+      "triple": "riscv32-unknown-linux-gnu",
+      "usize_rule": "W32"
+    },
+    {
+      "arch": "Riscv32",
+      "default_link_mode": "Static",
+      "env": "Elf",
+      "id": "riscv32-none-elf",
+      "linker": "ld.lld",
+      "os": "None",
+      "runtime_id": "slime-rt-freestanding",
+      "supports_dynamic_exe": false,
+      "supports_static_exe": true,
+      "tier": "Tier3",
+      "triple": "riscv32-unknown-none-elf",
+      "usize_rule": "W32"
+    },
+    {
+      "arch": "Arm32",
+      "default_link_mode": "Dynamic",
+      "env": "Eabihf",
+      "id": "linux-armv7-gnueabihf",
+      "linker": "ld.lld",
+      "os": "Linux",
+      "runtime_id": "slime-rt-native+glibc",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier2",
+      "triple": "armv7-unknown-linux-gnueabihf",
+      "usize_rule": "W32"
+    },
+    {
+      "arch": "Arm32",
+      "default_link_mode": "Static",
+      "env": "Musl",
+      "id": "linux-armv7-musleabihf",
+      "linker": "ld.lld",
+      "os": "Linux",
+      "runtime_id": "slime-rt-native+musl",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": true,
+      "tier": "Tier3",
+      "triple": "armv7-unknown-linux-musleabihf",
+      "usize_rule": "W32"
+    },
+    {
+      "arch": "Arm32",
+      "default_link_mode": "Dynamic",
+      "env": "Android",
+      "id": "android-armv7",
+      "linker": "ld.lld",
+      "os": "Android",
+      "runtime_id": "slime-rt-native+bionic",
+      "supports_dynamic_exe": true,
+      "supports_static_exe": false,
+      "tier": "Tier3",
+      "triple": "armv7-linux-androideabi",
+      "usize_rule": "W32"
+    },
+    {
+      "arch": "Thumb",
+      "default_link_mode": "Static",
+      "env": "Eabihf",
+      "id": "thumbv7em-none-eabihf",
+      "linker": "ld.lld",
+      "os": "None",
+      "runtime_id": "slime-rt-freestanding",
+      "supports_dynamic_exe": false,
+      "supports_static_exe": true,
+      "tier": "Tier3",
+      "triple": "thumbv7em-none-eabihf",
+      "usize_rule": "W32"
+    },
+    {
+      "arch": "Thumb",
+      "default_link_mode": "Static",
+      "env": "Eabi",
+      "id": "thumbv6m-none-eabi",
+      "linker": "ld.lld",
+      "os": "None",
+      "runtime_id": "slime-rt-freestanding",
+      "supports_dynamic_exe": false,
+      "supports_static_exe": true,
+      "tier": "Tier3",
+      "triple": "thumbv6m-none-eabi",
+      "usize_rule": "W32"
+    },
+    {
+      "arch": "Wasm32",
+      "default_link_mode": "Static",
+      "env": "Unknown",
+      "id": "wasm32-browser",
+      "linker": "wasm-ld",
+      "os": "Browser",
+      "runtime_id": "slime-rt-wasm",
+      "supports_dynamic_exe": false,
+      "supports_static_exe": true,
+      "tier": "Tier1",
+      "triple": "wasm32-unknown-unknown",
+      "usize_rule": "W32"
+    },
+    {
+      "arch": "Wasm32",
+      "default_link_mode": "Static",
+      "env": "WasiP1",
+      "id": "wasm32-wasip1",
+      "linker": "wasm-ld",
+      "os": "Wasi",
+      "runtime_id": "slime-rt-wasip1",
+      "supports_dynamic_exe": false,
+      "supports_static_exe": true,
+      "tier": "Tier2",
+      "triple": "wasm32-wasip1",
+      "usize_rule": "W32"
+    },
+    {
+      "arch": "Wasm32",
+      "default_link_mode": "Static",
+      "env": "WasiP2",
+      "id": "wasm32-wasip2",
+      "linker": "wasm-ld",
+      "os": "Wasi",
+      "runtime_id": "slime-rt-wasip2",
+      "supports_dynamic_exe": false,
+      "supports_static_exe": true,
+      "tier": "Tier2",
+      "triple": "wasm32-wasip2",
+      "usize_rule": "W32"
+    },
+    {
+      "arch": "Wasm64",
+      "default_link_mode": "Static",
+      "env": "Unknown",
+      "id": "wasm64-unknown-unknown",
+      "linker": "wasm-ld",
+      "os": "Browser",
+      "runtime_id": "slime-rt-wasm64",
+      "supports_dynamic_exe": false,
+      "supports_static_exe": true,
+      "tier": "Tier3",
+      "triple": "wasm64-unknown-unknown",
+      "usize_rule": "W64"
+    },
+    {
+      "arch": "Xtensa",
+      "default_link_mode": "Static",
+      "env": "Elf",
+      "id": "xtensa-esp32-none-elf",
+      "linker": "xtensa-esp32-elf-ld",
+      "os": "None",
+      "runtime_id": "slime-rt-xtensa-planned",
+      "supports_dynamic_exe": false,
+      "supports_static_exe": true,
+      "tier": "Planned",
+      "triple": "xtensa-esp32-none-elf",
+      "usize_rule": "W32"
+    },
+    {
+      "arch": "Xtensa",
+      "default_link_mode": "Static",
+      "env": "Elf",
+      "id": "xtensa-esp32s3-none-elf",
+      "linker": "xtensa-esp32s3-elf-ld",
+      "os": "None",
+      "runtime_id": "slime-rt-xtensa-planned",
+      "supports_dynamic_exe": false,
+      "supports_static_exe": true,
+      "tier": "Planned",
+      "triple": "xtensa-esp32s3-none-elf",
+      "usize_rule": "W32"
+    }
+  ],
+  "topics": [
+    {
+      "name": "columns",
+      "summary": "Handle-free dense SoA `columns<T>` and disjoint column projections."
+    },
+    {
+      "name": "table",
+      "summary": "Generational SoA `table<T>` with `Id<T>` handles."
+    },
+    {
+      "name": "ownership",
+      "summary": "Zero-GC value semantics, `@copy`, `mut`/`take` call-site markers, and RAII drops."
+    },
+    {
+      "name": "exclusivity",
+      "summary": "Law of Exclusivity (`E0404`, `E_ALIAS_CONFLICT`) and disjoint access rules."
+    },
+    {
+      "name": "no_alloc",
+      "summary": "Transitive `@no_alloc` static allocation checking for audio, hot loops, and shaders."
+    },
+    {
+      "name": "gpu",
+      "summary": "`@gpu(vertex|fragment|compute)` lowering through Naga to WGSL, SPIR-V, MSL, and HLSL."
+    },
+    {
+      "name": "cartridges",
+      "summary": "Universal `slime build --lib` engine cartridge targets."
+    },
+    {
+      "name": "errors",
+      "summary": "Single error channel: `Result<T, E>`, `Option<T>`, and `?` (no `null` or exceptions)."
+    },
+    {
+      "name": "refinements",
+      "summary": "Lightweight `where` predicates and `T.check(value)` constructors."
+    },
+    {
+      "name": "worlds",
+      "summary": "Explicit `uses`/`with` capabilities and opt-in `@world` deterministic replay."
+    },
+    {
+      "name": "budgets",
+      "summary": "Decimal byte budgets (`< 1,000,000 B`), `slime size`, and 7-category byte attribution."
+    },
+    {
+      "name": "upgrade",
+      "summary": "Package compatibility checks and v0.2/v0.3 -> v0.4 upgrade audits (`slime upgrade-diff`)."
+    },
+    {
+      "name": "std.math",
+      "summary": "Pure `@no_alloc`, GPU-compatible math helpers (`std/math.slime`)."
+    },
+    {
+      "name": "std.io",
+      "summary": "Freestanding `@no_alloc` byte cursors, comparisons, and checked parse/format (`std/io.slime`)."
+    },
+    {
+      "name": "std.collections",
+      "summary": "Fixed-capacity and allocator-backed collections (`std/collections.slime`)."
+    },
+    {
+      "name": "std.audio",
+      "summary": "Real-time `@no_alloc` DSP building blocks (`std/audio.slime`)."
+    },
+    {
+      "name": "std.color",
+      "summary": "Pure `@no_alloc`, GPU-compatible color utilities (`std/color.slime`)."
+    },
+    {
+      "name": "std.csv",
+      "summary": "Strict `@no_alloc` streaming and slice CSV parser (`std/csv.slime`)."
+    },
+    {
+      "name": "std.json",
+      "summary": "Strict RFC 8259 `@no_alloc` streaming JSON parser (`std/json.slime`)."
+    },
+    {
+      "name": "std.physics2d",
+      "summary": "Deterministic `@no_alloc` 2D physics on `table<Body2D>` (`std/physics2d.slime`)."
+    },
+    {
+      "name": "std.ui",
+      "summary": "Zero-GC immediate-mode GPU UI layout (`std/ui.slime`)."
+    },
+    {
+      "name": "std.utf8",
+      "summary": "Chunk-safe `@no_alloc` UTF-8 decoder/encoder and escaping (`std/utf8.slime`)."
+    },
+    {
+      "name": "std.verify",
+      "summary": "Bounded finite-state model checker executed purely in `slime-vm` (`std/verify.slime`)."
+    }
+  ],
+  "trap_codes": [
+    {
+      "abi_name": "Ok",
+      "code": 0,
+      "meaning": "Normal exit (no trap).",
+      "mir_name": "Ok"
+    },
+    {
+      "abi_name": "Overflow",
+      "code": 1,
+      "meaning": "Checked integer overflow or invalid shift count.",
+      "mir_name": "IntegerOverflow"
+    },
+    {
+      "abi_name": "DivZero",
+      "code": 2,
+      "meaning": "Integer division or remainder by zero.",
+      "mir_name": "DivideByZero"
+    },
+    {
+      "abi_name": "Bounds",
+      "code": 3,
+      "meaning": "Array, slice, or vector index out of bounds.",
+      "mir_name": "OutOfBounds"
+    },
+    {
+      "abi_name": "Generation",
+      "code": 4,
+      "meaning": "Stale or wrong-table generational handle lookup.",
+      "mir_name": "StaleHandle"
+    },
+    {
+      "abi_name": "Panic",
+      "code": 5,
+      "meaning": "Explicit unrecoverable panic.",
+      "mir_name": "Panic"
+    },
+    {
+      "abi_name": "Assert",
+      "code": 6,
+      "meaning": "Failed `assert` statement.",
+      "mir_name": "AssertFailed"
+    },
+    {
+      "abi_name": "Oom",
+      "code": 7,
+      "meaning": "Allocator exhaustion.",
+      "mir_name": "OutOfMemory"
+    },
+    {
+      "abi_name": "Unreachable",
+      "code": 8,
+      "meaning": "Reached supposedly unreachable branch.",
+      "mir_name": "Unreachable"
+    },
+    {
+      "abi_name": "Exclusivity",
+      "code": 9,
+      "meaning": "Runtime exclusivity / aliased `pair_mut` trap.",
+      "mir_name": "AliasedPairMut"
+    },
+    {
+      "abi_name": "Alignment",
+      "code": 10,
+      "meaning": "Misaligned memory or GPU buffer access.",
+      "mir_name": "Alignment"
+    },
+    {
+      "abi_name": "WrongTable",
+      "code": 11,
+      "meaning": "Wrong table.",
+      "mir_name": "WrongTable"
+    },
+    {
+      "abi_name": "GenerationExhausted",
+      "code": 12,
+      "meaning": "Generation exhausted.",
+      "mir_name": "GenerationExhausted"
+    },
+    {
+      "abi_name": "InvalidEnumTag",
+      "code": 13,
+      "meaning": "Invalid enum tag.",
+      "mir_name": "InvalidEnumTag"
+    },
+    {
+      "abi_name": "MissingCapability",
+      "code": 14,
+      "meaning": "Missing capability.",
+      "mir_name": "MissingCapability"
+    },
+    {
+      "abi_name": "InvalidRefinement",
+      "code": 15,
+      "meaning": "Invalid refinement.",
+      "mir_name": "InvalidRefinement"
+    },
+    {
+      "abi_name": "AllocationInNoAlloc",
+      "code": 16,
+      "meaning": "Allocation in no alloc.",
+      "mir_name": "AllocationInNoAlloc"
+    },
+    {
+      "abi_name": "WorldConstraint",
+      "code": 17,
+      "meaning": "World constraint.",
+      "mir_name": "WorldConstraint"
+    }
+  ],
+  "workflow_targets": {
+    "macos-arm64": [
+      "ci.yml",
+      "release.yml"
+    ],
+    "macos-latest": [
+      "ci.yml",
+      "offline-kits.yml",
+      "release.yml"
+    ],
+    "ubuntu-24.04": [
+      "ci.yml",
+      "offline-kits.yml",
+      "pages.yml",
+      "qualify-linux.yml",
+      "r08-progress.yml",
+      "r10-progress.yml",
+      "r18-performance.yml",
+      "release.yml",
+      "v010-plan.yml",
+      "y04-databases.yml"
+    ],
+    "wasm32-unknown-unknown": [
+      "ci.yml",
+      "pages.yml",
+      "qualify-linux.yml",
+      "release.yml"
+    ],
+    "windows-latest": [
+      "ci.yml",
+      "d08-windows-lifecycle.yml",
+      "e06-windows.yml",
+      "s03-windows-iocp.yml"
+    ],
+    "windows-x86_64-msvc": [
+      "ci.yml"
+    ]
+  }
+}

@@ -35,7 +35,11 @@ impl<'a> LowerCtx<'a> {
     pub(crate) fn register_top_level(&mut self, module: &Module) {
         for item in &module.items {
             if matches!(item.kind, ItemKind::Test(_)) { continue; }
-            let mut attrs = validate_attrs(&item.attrs, false, &mut self.diagnostics);
+            let mut attrs = if matches!(item.kind, ItemKind::Fn(_)) {
+                crate::attrs::validate_fn_attrs(&item.attrs, &mut self.diagnostics)
+            } else {
+                validate_attrs(&item.attrs, false, &mut self.diagnostics)
+            };
             if let Some(mod_cond) = &self.mod_attrs.when_cond {
                 attrs.when_cond = Some(match attrs.when_cond.take() {
                     Some(own) => slime_syntax::targets::TargetCond::conjoin(mod_cond.clone(), own),

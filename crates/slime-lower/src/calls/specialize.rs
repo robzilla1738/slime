@@ -162,6 +162,7 @@ impl<'a> MirLowerCtx<'a> {
             owned_scopes: vec![Vec::new()],
             scope_drop_locals: Vec::new(),
             moved_owned: std::collections::HashSet::new(),
+            secret_hir_locals: std::collections::HashSet::new(),
             conc_locals: HashMap::new(),
             yield_stub: None,
             yield_defers: Vec::new(),
@@ -261,6 +262,12 @@ impl<'a> MirLowerCtx<'a> {
         bc.func.id = id;
         self.specializations.insert(key.clone(), id);
         let outer_args = std::mem::replace(&mut self.type_args, type_args);
+        for p in &hfn.params {
+            if let (Some(&ml), Some(pty)) = (bc.locals.get(&p.local), p.ty.as_ref()) {
+                let chk_ty = slime_check::resolve_hir_type(self.hir, pty);
+                self.mark_secret_local(&mut bc, ml, &chk_ty);
+            }
+        }
         let outer_in_std = std::mem::replace(&mut self.in_std_fn, hfn.from_std);
         let tail_op = hfn.body.as_ref().and_then(|b| {
             self.lower_block_coerced(&mut bc, b, (ret_ty != Type::Unit).then_some(&ret_ty))
@@ -268,6 +275,7 @@ impl<'a> MirLowerCtx<'a> {
         self.in_std_fn = outer_in_std;
         let concrete_args = std::mem::replace(&mut self.type_args, outer_args);
         if !bc.terminated {
+            let tail_op = self.emit_secret_exit_zeroes(&mut bc, tail_op, false, span);
             let val = if ret_ty == Type::Unit {
                 Operand::Const(ConstValue::Unit)
             } else {
@@ -776,6 +784,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::ChanSendWait { .. }
         | MirIntrinsic::NetWait { .. }
         | MirIntrinsic::ChanClose
+        | MirIntrinsic::ChanStat
         | MirIntrinsic::ChanDrop
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
@@ -783,11 +792,15 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::LockDrop
         | MirIntrinsic::TaskScopeNew
         | MirIntrinsic::TaskScopeSetLimit
+        | MirIntrinsic::TaskScopeSetDeadline
+        | MirIntrinsic::TaskScopeCancel
+        | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32
         | MirIntrinsic::FAcosF32
         | MirIntrinsic::FAsinF64
         | MirIntrinsic::FAcosF64
+        | MirIntrinsic::SecretMarkBuf
         | MirIntrinsic::ExternCall { .. } => {}
     }
 }
@@ -863,11 +876,11 @@ mod tests {
             ),
             (
                 "ParForReduce.map_leaf",
-                MirIntrinsic::ParForReduce { elem_ty: Type::I32, map_leaf: target, merge: other },
+                MirIntrinsic::ParForReduce { elem_ty: Type::I32, map_leaf: target, merge: other, disjoint_writes: None },
             ),
             (
                 "ParForReduce.merge",
-                MirIntrinsic::ParForReduce { elem_ty: Type::I32, map_leaf: other, merge: target },
+                MirIntrinsic::ParForReduce { elem_ty: Type::I32, map_leaf: other, merge: target, disjoint_writes: None },
             ),
         ];
 

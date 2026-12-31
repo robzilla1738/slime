@@ -1,0 +1,8 @@
+pub fn main() {
+    // @cell id=data title="Samples" view=plot
+    let xs = [1, 2, 3]
+    // @end-cell
+    // @cell id=out view=value
+    let n = xs.len()
+    // @end-cell
+}

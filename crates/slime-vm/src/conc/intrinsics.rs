@@ -302,6 +302,34 @@ impl<'m> Vm<'m> {
                 }))
             }
 
+            MirIntrinsic::ChanSelectWait => {
+                let Some(Value::Ref(chans_ref)) = args.first() else {
+                    return Err(VmError::Runtime("ChanSelectWait expects &[u64; N]".into()));
+                };
+                let count = arg_u64(&args, 1, "ChanSelectWait")? as usize;
+                let deadline_ns = arg_u64(&args, 2, "ChanSelectWait")?;
+                let arr = self.read_ref_target(chans_ref, span)?;
+                let mut chans = Vec::with_capacity(count);
+                match arr {
+                    Value::Array(elems) => {
+                        for e in elems.into_iter().take(count) {
+                            match e {
+                                Value::U64(h) => chans.push(h),
+                                _ => return Err(VmError::Runtime("ChanSelectWait channel slot must be u64".into())),
+                            }
+                        }
+                    }
+                    _ => return Err(VmError::Runtime("ChanSelectWait expects array reference".into())),
+                }
+                Ok(Err(ParkRequest::ChanSelectWait {
+                    chans,
+                    deadline_ns,
+                    dst: dst.cloned(),
+                    next,
+                    span,
+                }))
+            }
+
             MirIntrinsic::NetWait { .. } => {
                 let listener = arg_u64(&args, 0, "NetWait")?;
                 let Some(Value::Ref(conns_rt)) = args.get(1).cloned() else {
@@ -349,6 +377,23 @@ impl<'m> Vm<'m> {
                 }
                 self.wake_chan_closed(h);
                 Ok(Ok(Value::Unit))
+            }
+
+            MirIntrinsic::ChanStat => {
+                let h = arg_u64(&args, 0, "ChanStat")?;
+                let field = arg_u64(&args, 1, "ChanStat")?;
+                let Some(ch) = self.chans.get(&h) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Chan dropped", span));
+                };
+                let val = match field {
+                    0 => ch.buf.len() as u64,
+                    1 => ch.cap as u64,
+                    2 => u64::from(ch.closed),
+                    3 => ch.send_waiters.len() as u64,
+                    4 => ch.recv_waiters.len() as u64,
+                    _ => return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, field, 0, "invalid ChanStat field", span)),
+                };
+                Ok(Ok(Value::U64(val)))
             }
 
             MirIntrinsic::ChanDrop => {
@@ -499,6 +544,33 @@ impl<'m> Vm<'m> {
                     Some(Value::Bool(false)) => entry.limit = Some(lim as usize),
                     Some(Value::Bool(true)) => entry.running_limit = Some(lim as usize),
                     _ => return Err(VmError::Runtime("TaskScopeSetLimit expects a running flag".into())),
+                }
+                Ok(Ok(Value::Unit))
+            }
+
+            MirIntrinsic::TaskScopeSetDeadline => {
+                let sid = arg_u64(&args, 0, "TaskScopeSetDeadline")?;
+                let dl = arg_u64(&args, 1, "TaskScopeSetDeadline")?;
+                let Some(entry) = self.task_scopes.get_mut(&sid) else {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope closed", span));
+                };
+                if entry.deadline_ns.is_some() {
+                    return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, sid, 0, "TaskScope deadline already set", span));
+                }
+                entry.deadline_ns = Some(dl);
+                if let Some(sc) = self.scheduler.as_mut().and_then(|s| s.scopes.get_mut(&sid)) {
+                    sc.deadline_ns = entry.deadline_ns;
+                }
+                Ok(Ok(Value::Unit))
+            }
+
+            MirIntrinsic::TaskScopeCancel => {
+                let sid = arg_u64(&args, 0, "TaskScopeCancel")?;
+                if !self.task_scopes.contains_key(&sid) {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, sid, 0, "TaskScope closed", span));
+                }
+                if self.scheduler.is_some() {
+                    self.cancel_scope_recursive(sid);
                 }
                 Ok(Ok(Value::Unit))
             }

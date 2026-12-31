@@ -26,9 +26,9 @@ use shipping.{route}
 pub fn total() -> i32 { route() + air(zone: 3, mass: 4${args}) }
 `;
 const files = new Map([
-  ["slime.toml", '[package]\nname = "shop"\n[dependencies]\nshipping = "shipping"\ntariff_core = "tariff_core"\n'],
-  ["shipping/slime.toml", '[package]\nname = "shipping"\n[dependencies]\ntariff_core = "../tariff_core"\n'],
-  ["tariff_core/slime.toml", '[package]\nname = "tariff_core"\n'],
+  ["slime.toml", '[package]\nname = "shop"\nedition = "0.4"\n[dependencies]\nshipping = "shipping"\ntariff_core = "tariff_core"\n'],
+  ["shipping/slime.toml", '[package]\nname = "shipping"\nedition = "0.4"\n[dependencies]\ntariff_core = "../tariff_core"\n'],
+  ["tariff_core/slime.toml", '[package]\nname = "tariff_core"\nedition = "0.4"\n'],
   [rates, original], [ship, branch()], [app, customer()],
 ]);
 const baseline = revision(files);

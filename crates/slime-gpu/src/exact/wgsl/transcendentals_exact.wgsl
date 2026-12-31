@@ -744,6 +744,76 @@ const SLIME_FX_INV_7: vec2<u32> = vec2<u32>(0x92492492u, 0x04924924u);
 const SLIME_FX_INV_9: vec2<u32> = vec2<u32>(0x8e38e38eu, 0x038e38e3u);
 const SLIME_FX_INV_11: vec2<u32> = vec2<u32>(0x8ba2e8bau, 0x02e8ba2eu);
 const SLIME_FX_INV_13: vec2<u32> = vec2<u32>(0x76276276u, 0x02762762u);
+const SLIME_FX_LN_C2: vec2<u32> = vec2<u32>(0x00000000u, 0xf0000000u);
+const SLIME_FX_LN_C4: vec2<u32> = vec2<u32>(0x00000000u, 0xf8000000u);
+const SLIME_FX_LN_C6: vec2<u32> = vec2<u32>(0xaaaaaaabu, 0xfaaaaaaau);
+const SLIME_FX_LN_C8: vec2<u32> = vec2<u32>(0x00000000u, 0xfc000000u);
+const SLIME_FX_INV_C: array<vec2<u32>, 64> = array<vec2<u32>, 64>(
+    vec2<u32>(0x00000000u, 0x20000000u),
+    vec2<u32>(0x81f81f82u, 0x1f81f81fu),
+    vec2<u32>(0x7c1f07c2u, 0x1f07c1f0u),
+    vec2<u32>(0xf0b7672au, 0x1e9131abu),
+    vec2<u32>(0x1e1e1e1eu, 0x1e1e1e1eu),
+    vec2<u32>(0xb981dae6u, 0x1dae6076u),
+    vec2<u32>(0x41d41d42u, 0x1d41d41du),
+    vec2<u32>(0x039b0ad1u, 0x1cd85689u),
+    vec2<u32>(0x71c71c72u, 0x1c71c71cu),
+    vec2<u32>(0x81c0e070u, 0x1c0e0703u),
+    vec2<u32>(0xc1bacf91u, 0x1bacf914u),
+    vec2<u32>(0xe81b4e82u, 0x1b4e81b4u),
+    vec2<u32>(0xa1af286cu, 0x1af286bcu),
+    vec2<u32>(0x6a63bd82u, 0x1a98ef60u),
+    vec2<u32>(0x41a41a42u, 0x1a41a41au),
+    vec2<u32>(0x1033d91du, 0x19ec8e95u),
+    vec2<u32>(0x9999999au, 0x19999999u),
+    vec2<u32>(0xd6e9e065u, 0x1948b0fcu),
+    vec2<u32>(0x9c18f9c2u, 0x18f9c18fu),
+    vec2<u32>(0x6bf3a9a3u, 0x18acb90fu),
+    vec2<u32>(0x61861862u, 0x18618618u),
+    vec2<u32>(0x18181818u, 0x18181818u),
+    vec2<u32>(0x7d05f418u, 0x17d05f41u),
+    vec2<u32>(0x78a4c818u, 0x178a4c81u),
+    vec2<u32>(0x5d1745d1u, 0x1745d174u),
+    vec2<u32>(0x0b81702eu, 0x1702e05cu),
+    vec2<u32>(0xc16c16c1u, 0x16c16c16u),
+    vec2<u32>(0x81681681u, 0x16816816u),
+    vec2<u32>(0x0b21642du, 0x1642c859u),
+    vec2<u32>(0x58160581u, 0x16058160u),
+    vec2<u32>(0x93105726u, 0x15c9882bu),
+    vec2<u32>(0x8158ed23u, 0x158ed230u),
+    vec2<u32>(0x55555555u, 0x15555555u),
+    vec2<u32>(0xe2f8151du, 0x151d07eau),
+    vec2<u32>(0x2f053978u, 0x14e5e0a7u),
+    vec2<u32>(0x52bf5a81u, 0x14afd6a0u),
+    vec2<u32>(0xae147ae1u, 0x147ae147u),
+    vec2<u32>(0x62d9faeeu, 0x1446f865u),
+    vec2<u32>(0x14141414u, 0x14141414u),
+    vec2<u32>(0xe4a9027cu, 0x13e22cbcu),
+    vec2<u32>(0xb13b13b1u, 0x13b13b13u),
+    vec2<u32>(0x81381381u, 0x13813813u),
+    vec2<u32>(0x2b78c135u, 0x13521cfbu),
+    vec2<u32>(0x2b10bf67u, 0x1323e34au),
+    vec2<u32>(0xa12f684cu, 0x12f684bdu),
+    vec2<u32>(0x812c9fb5u, 0x12c9fb4du),
+    vec2<u32>(0xe4129e41u, 0x129e4129u),
+    vec2<u32>(0x8127350cu, 0x127350b8u),
+    vec2<u32>(0x49249249u, 0x12492492u),
+    vec2<u32>(0x21fb7812u, 0x121fb781u),
+    vec2<u32>(0xc11f7048u, 0x11f7047du),
+    vec2<u32>(0xa2811cf0u, 0x11cf06adu),
+    vec2<u32>(0x1a7b9612u, 0x11a7b961u),
+    vec2<u32>(0x81181181u, 0x11811811u),
+    vec2<u32>(0x75270d04u, 0x115b1e5fu),
+    vec2<u32>(0x35c81136u, 0x1135c811u),
+    vec2<u32>(0x11111111u, 0x11111111u),
+    vec2<u32>(0xe69c8fdeu, 0x10ecf56bu),
+    vec2<u32>(0xbcda3ac1u, 0x10c9714fu),
+    vec2<u32>(0x6810a681u, 0x10a6810au),
+    vec2<u32>(0x42108421u, 0x10842108u),
+    vec2<u32>(0xf1a9fbe7u, 0x10624dd2u),
+    vec2<u32>(0x41041041u, 0x10410410u),
+    vec2<u32>(0x02040810u, 0x10204081u),
+);
 const SLIME_FX_EXP2_TBL: array<vec2<u32>, 64> = array<vec2<u32>, 64>(
     vec2<u32>(0x00000000u, 0x20000000u),
     vec2<u32>(0xef00c1ddu, 0x2059347cu),
@@ -1218,7 +1288,47 @@ fn slime_fx_exp_poly_u(u: vec2<u32>, idx: u32) -> vec2<u32> {
     return slime_fx_mul_pos(SLIME_FX_EXP2_TBL[idx], poly);
 }
 
+// Exact unsigned (a * k) >> 3 in Q2.61 for small k in 0..8 (zero truncation loss).
+fn slime_fx_mul_u32_shr3(a: vec2<u32>, k: u32) -> vec2<u32> {
+    let p0 = slime_u32_mul_wide(a.x, k);
+    let p1 = slime_u32_mul_wide(a.y, k);
+    let mid = p0.y + p1.x;
+    let hi = p1.y + select(0u, 1u, mid < p0.y);
+    return vec2<u32>((p0.x >> 3u) | (mid << 29u), (mid >> 3u) | (hi << 29u));
+}
+
+// Division-free Q2.61 ln(m / c) for m = 1 + frac / 2^23, idx = round(frac / 2^17) in 0..=64.
+// For idx == 64, evaluates ln((m/2) / 1.0) so caller increments exponent e by 1 and uses table[0].
+fn slime_fx_ln_m_frac(frac: u32, idx: u32) -> vec2<u32> {
+    var q = vec2<u32>(0u, 0u);
+    if (idx == 64u) {
+        let diff = i32(frac) - 0x800000;
+        let mag = u32(-diff);
+        q = slime_fx_neg(vec2<u32>(0u, mag << 5u));
+    } else {
+        let diff = i32(frac) - i32(idx << 17u);
+        if (diff == 0) { return vec2<u32>(0u, 0u); }
+        let neg = diff < 0;
+        let du = u32(select(diff, -diff, neg));
+        let inv = SLIME_FX_INV_C[idx];
+        let p0 = slime_u32_mul_wide(inv.x, du);
+        let p1 = slime_u32_mul_wide(inv.y, du);
+        let mid = p0.y + p1.x;
+        let hi = p1.y + select(0u, 1u, mid < p0.y);
+        let qp = vec2<u32>((p0.x >> 23u) | (mid << 9u), (mid >> 23u) | (hi << 9u));
+        q = select(qp, slime_fx_neg(qp), neg);
+    }
+    var p = slime_fx_add(SLIME_FX_INV_7, slime_fx_mul(q, SLIME_FX_LN_C8));
+    p = slime_fx_add(SLIME_FX_LN_C6, slime_fx_mul(q, p));
+    p = slime_fx_add(SLIME_FX_INV_5, slime_fx_mul(q, p));
+    p = slime_fx_add(SLIME_FX_LN_C4, slime_fx_mul(q, p));
+    p = slime_fx_add(SLIME_FX_INV_3, slime_fx_mul(q, p));
+    p = slime_fx_add(SLIME_FX_LN_C2, slime_fx_mul(q, p));
+    return slime_fx_mul(q, slime_fx_add(SLIME_FX_ONE, slime_fx_mul(q, p)));
+}
+
 // Compute ln(m) in Q2.61 for m in [1, 2), |m - c| <= 1/128. Returns (lnm.x, lnm.y, ok).
+// Kept for slime_exact_pow so k30_pow does not pull SLIME_FX_INV_C atop LOG2_TBL + EXP2_TBL.
 fn slime_fx_ln_m(m_in: f32, idx: u32) -> vec3<u32> {
     let m_fx = slime_fx_from_f32(m_in, 61);
     let c_fx = vec2<u32>(0u, 0x20000000u + (idx << 23u));
@@ -1236,8 +1346,8 @@ fn slime_fx_ln_m(m_in: f32, idx: u32) -> vec3<u32> {
     return vec3<u32>(lnm.x, lnm.y, 1u);
 }
 
-// Compute log2(x) in Q10.53 for positive normal x. Returns (lv.x, lv.y, ok).
-fn slime_fx_log2_val(x: f32) -> vec3<u32> {
+// Compute log2(x) in Q10.53 for positive normal x using slime_fx_ln_m (avoids SLIME_FX_INV_C).
+fn slime_fx_log2_val_pow(x: f32) -> vec3<u32> {
     let bx = bitcast<u32>(x);
     let ea = bx & 0x7f800000u;
     if ((bx & 0x80000000u) != 0u || ea == 0u || ea == 0x7f800000u) {
@@ -1257,6 +1367,27 @@ fn slime_fx_log2_val(x: f32) -> vec3<u32> {
     let lv = slime_fx_add(
         vec2<u32>(0u, u32(e) << 21u),
         slime_fx_add(SLIME_FX53_LOG2_TBL[idx], slime_fx_shr_s(frac, 8u)),
+    );
+    return vec3<u32>(lv.x, lv.y, 1u);
+}
+
+// Compute log2(x) in Q10.53 for positive normal x. Returns (lv.x, lv.y, ok).
+fn slime_fx_log2_val(x: f32) -> vec3<u32> {
+    let bx = bitcast<u32>(x);
+    let ea = bx & 0x7f800000u;
+    if ((bx & 0x80000000u) != 0u || ea == 0u || ea == 0x7f800000u) {
+        return vec3<u32>(0u, 0u, 0u);
+    }
+    let frac = bx & 0x007fffffu;
+    let idx = (frac + 0x00010000u) >> 17u;
+    let wrap = idx == 64u;
+    let e = i32(ea >> 23u) - 127 + select(0, 1, wrap);
+    let tbl_idx = select(idx, 0u, wrap);
+    let lm = slime_fx_ln_m_frac(frac, idx);
+    let fr = slime_fx_mul(lm, SLIME_FX_INV_LN2);
+    let lv = slime_fx_add(
+        vec2<u32>(0u, u32(e) << 21u),
+        slime_fx_add(SLIME_FX53_LOG2_TBL[tbl_idx], slime_fx_shr_s(fr, 8u)),
     );
     return vec3<u32>(lv.x, lv.y, 1u);
 }
@@ -1296,31 +1427,47 @@ fn slime_fx_reduce_pio2(x: f32) -> vec4<u32> {
     let j = i32(round(x * SLIME_FX_TWO_OVER_PI_F));
     let cw = slime_fx_cw_sub(bx, j, SLIME_FX_PI2_U96);
     if (cw.z == 0u) { return vec4<u32>(0u, 0u, 0u, 0u); }
-    let r = vec2<u32>(cw.x, cw.y);
-    let rmag = select(r, slime_fx_neg(r), (r.y & 0x80000000u) != 0u);
+    var r = vec2<u32>(cw.x, cw.y);
+    var jq = u32(j);
+    var rmag = select(r, slime_fx_neg(r), (r.y & 0x80000000u) != 0u);
+    if (rmag.y > 0x19999999u) {
+        let r_neg = (r.y & 0x80000000u) != 0u;
+        r = select(slime_fx_sub(r, SLIME_FX_PI2), slime_fx_add(r, SLIME_FX_PI2), r_neg);
+        jq = select(jq + 1u, jq - 1u, r_neg);
+        rmag = select(r, slime_fx_neg(r), (r.y & 0x80000000u) != 0u);
+    }
     if (rmag.y <= 0x19999999u) {
-        return vec4<u32>(r.x, r.y, u32(j) & 3u, 1u);
+        return vec4<u32>(r.x, r.y, jq & 3u, 1u);
     }
     return vec4<u32>(0u, 0u, 0u, 0u);
 }
 
-// Q2.61 atan(u) for u in [0, 1] using 9-entry table (|t| <= 1/16). Returns (v.x, v.y, ok).
-fn slime_fx_atan_unit(u: vec2<u32>) -> vec3<u32> {
-    let idx = ((u.y >> 25u) + 1u) >> 1u;
-    var t = u;
+// Single-division Q2.61 atan(num / den) for 0 <= num <= den, 1 <= den < 2.
+// Uses atan(num/den) = atan(c) + atan((num - c*den) / (den + c*num)) with c = idx/8.
+// Eliminates the redundant pre-division in atan(|x| > 1) and atan2(y, x). Returns (v.x, v.y, ok).
+fn slime_fx_atan_ratio(num: vec2<u32>, den: vec2<u32>) -> vec3<u32> {
+    let idx = min(u32(round(8.0 * (f32(num.y) / f32(den.y)))), 8u);
+    var r_num = num;
+    var r_den = den;
     if (idx > 0u) {
-        let c = vec2<u32>(0u, idx << 26u);
-        let num = slime_fx_sub(u, c);
-        let den = slime_fx_add(SLIME_FX_ONE, slime_fx_mul_pos(c, u));
-        let d = slime_fx_div_checked(num, den, 0x100u);
+        r_num = slime_fx_sub(num, slime_fx_mul_u32_shr3(den, idx));
+        r_den = slime_fx_add(den, slime_fx_mul_u32_shr3(num, idx));
+    }
+    if ((r_num.x | r_num.y) == 0u) {
+        let tv = SLIME_FX_ATAN_TBL[idx];
+        return vec3<u32>(tv.x, tv.y, 1u);
+    }
+    let rmag = select(r_num, slime_fx_neg(r_num), (r_num.y & 0x80000000u) != 0u);
+    if (r_den.y < 0x10000000u || r_den.y >= 0x80000000u || rmag.y > (r_den.y >> 4u) + 1u) {
+        return vec3<u32>(0u, 0u, 0u);
+    }
+    var t = r_num;
+    if (!(idx == 0u && den.y == 0x20000000u && den.x == 0u)) {
+        let d = slime_fx_div_checked(r_num, r_den, 0x100u);
         if (d.z == 0u) { return vec3<u32>(0u, 0u, 0u); }
         t = vec2<u32>(d.x, d.y);
     }
     let tm = select(t, slime_fx_neg(t), (t.y & 0x80000000u) != 0u);
-    if (tm.y == 0u && tm.x == 0u) {
-        let tv = SLIME_FX_ATAN_TBL[idx];
-        return vec3<u32>(tv.x, tv.y, 1u);
-    }
     let z = slime_fx_mul_pos(tm, tm);
     var p = slime_fx_sub(SLIME_FX_INV_11, slime_fx_mul_pos(z, SLIME_FX_INV_13));
     p = slime_fx_sub(SLIME_FX_INV_9, slime_fx_mul_pos(z, p));
@@ -1421,23 +1568,18 @@ fn slime_exact_log(x: f32) -> f32 {
     if (bx == 0x3f800000u) { return 0.0; }
     let ea = bx & 0x7f800000u;
     if (ea != 0u) {
-        var e = i32(ea >> 23u) - 127;
-        var m = bitcast<f32>((bx & 0x007fffffu) | 0x3f800000u);
-        var idx = ((bx & 0x007fffffu) + 0x00010000u) >> 17u;
-        if (idx == 64u) {
-            m = bitcast<f32>(bitcast<u32>(m) - 0x00800000u);
-            e += 1;
-            idx = 0u;
-        }
-        let lm = slime_fx_ln_m(m, idx);
-        if (lm.z != 0u) {
-            let em = u32(select(e, -e, e < 0));
-            let ed0 = slime_fx_mul_u32(SLIME_FX53_LN2, em);
-            let ed = select(ed0, slime_fx_neg(ed0), e < 0);
-            let y = slime_fx_add(ed, slime_fx_add(SLIME_FX53_LN_TBL[idx], slime_fx_shr_s(vec2<u32>(lm.x, lm.y), 8u)));
-            let out = slime_fx_ziv_rn(y, 0x400u, 53, 0);
-            if (out.y != 0u) { return bitcast<f32>(out.x); }
-        }
+        let frac = bx & 0x007fffffu;
+        let idx = (frac + 0x00010000u) >> 17u;
+        let wrap = idx == 64u;
+        let e = i32(ea >> 23u) - 127 + select(0, 1, wrap);
+        let tbl_idx = select(idx, 0u, wrap);
+        let lm = slime_fx_ln_m_frac(frac, idx);
+        let em = u32(select(e, -e, e < 0));
+        let ed0 = slime_fx_mul_u32(SLIME_FX53_LN2, em);
+        let ed = select(ed0, slime_fx_neg(ed0), e < 0);
+        let y = slime_fx_add(ed, slime_fx_add(SLIME_FX53_LN_TBL[tbl_idx], slime_fx_shr_s(lm, 8u)));
+        let out = slime_fx_ziv_rn(y, 0x400u, 53, 0);
+        if (out.y != 0u) { return bitcast<f32>(out.x); }
     }
     let xd = slime_f32_to_f64(x);
     var e = i32((xd.y >> 20u) & 0x7ffu) - 1023;
@@ -1569,18 +1711,24 @@ fn slime_exact_tan(x: f32) -> f32 {
         let den = select(s_val, c_val, (q & 1u) == 0u);
         let nm = select(num, slime_fx_neg(num), (num.y & 0x80000000u) != 0u);
         let dm = select(den, slime_fx_neg(den), (den.y & 0x80000000u) != 0u);
-        let lt1 = nm.y < dm.y || (nm.y == dm.y && nm.x < dm.x);
-        if (lt1 && dm.y >= 0x00200000u) {
-            let d = slime_fx_div_checked(num, den, 0x200u);
-            if (d.z != 0u) {
-                let out = slime_fx_ziv_rn(vec2<u32>(d.x, d.y), 0x8000u, 61, 0);
-                if (out.y != 0u) { return bitcast<f32>(out.x); }
-            }
-        } else if (!lt1 && dm.y >= 0x00200000u) {
-            let d = slime_fx_div_checked(slime_fx_shr_s(num, 10u), den, 0x200u);
-            if (d.z != 0u) {
-                let out = slime_fx_ziv_rn(vec2<u32>(d.x, d.y), 0x2000u, 51, 0);
-                if (out.y != 0u) { return bitcast<f32>(out.x); }
+        if (dm.y >= 0x00002000u && (nm.x | nm.y) != 0u) {
+            let l_sh = max(0, i32(countLeadingZeros(dm.y)) - 2);
+            var den_s = den;
+            if (l_sh > 0) { den_s = slime_fx_shl(den, u32(l_sh)); }
+            let msb_n = select(31 - i32(countLeadingZeros(nm.x)), 63 - i32(countLeadingZeros(nm.y)), nm.y != 0u);
+            let msb_d = 63 - i32(countLeadingZeros(dm.y));
+            let extra_exp = max(0, msb_n - msb_d + 1);
+            let net = l_sh - extra_exp;
+            if (net > -32 && net < 32) {
+                var num_s = num;
+                if (net > 0) { num_s = slime_fx_shl(num, u32(net)); }
+                else if (net < 0) { num_s = slime_fx_shr_s(num, u32(-net)); }
+                let d = slime_fx_div_checked(num_s, den_s, 0x200u);
+                if (d.z != 0u) {
+                    let err = (0x180u << u32(l_sh)) + 0x400u;
+                    let out = slime_fx_ziv_rn(vec2<u32>(d.x, d.y), err, 61, extra_exp);
+                    if (out.y != 0u) { return bitcast<f32>(out.x); }
+                }
             }
         }
     }
@@ -1643,30 +1791,25 @@ fn slime_exact_atan(x: f32) -> f32 {
     if (mag >= 0x4c800000u) {
         return bitcast<f32>(select(0x3fc90fdbu, 0xbfc90fdbu, neg));
     }
-    if (mag <= 0x3f800000u) {
-        let u = slime_fx_from_f32(bitcast<f32>(mag), 61);
-        let av = slime_fx_atan_unit(u);
+    if (mag < 0x4b800000u) {
+        let gt1 = mag > 0x3f800000u;
+        var num = SLIME_FX_ONE;
+        var den = SLIME_FX_ONE;
+        if (gt1) {
+            let e = i32((mag >> 23u) & 0xffu) - 127;
+            let m = (mag & 0x7fffffu) | 0x800000u;
+            den = vec2<u32>(0u, m << 6u);
+            num = vec2<u32>(0u, 0x20000000u >> u32(min(e, 29)));
+        } else {
+            num = slime_fx_from_f32(bitcast<f32>(mag), 61);
+        }
+        let av = slime_fx_atan_ratio(num, den);
         if (av.z != 0u) {
             var v = vec2<u32>(av.x, av.y);
+            if (gt1) { v = slime_fx_sub(SLIME_FX_PI2, v); }
             if (neg) { v = slime_fx_neg(v); }
-            let out = slime_fx_ziv_rn(v, 0x400u, 61, 0);
+            let out = slime_fx_ziv_rn(v, 0x800u, 61, 0);
             if (out.y != 0u) { return bitcast<f32>(out.x); }
-        }
-    } else if (mag < 0x4b800000u) {
-        // |x| in (1, 2^24): shift denominator into [1, 2) so 1/|x| computes cleanly in Q2.61.
-        let e = i32((mag >> 23u) & 0xffu) - 127;
-        let m = (mag & 0x7fffffu) | 0x800000u;
-        let den = vec2<u32>(0u, m << 6u); // m / 2^23 in Q2.61 -> [1, 2)
-        let num = vec2<u32>(0u, 0x20000000u >> u32(min(e, 29)));
-        let rec = slime_fx_div_checked(num, den, 0x100u);
-        if (rec.z != 0u && e <= 23) {
-            let av = slime_fx_atan_unit(vec2<u32>(rec.x, rec.y));
-            if (av.z != 0u) {
-                var v = slime_fx_sub(SLIME_FX_PI2, vec2<u32>(av.x, av.y));
-                if (neg) { v = slime_fx_neg(v); }
-                let out = slime_fx_ziv_rn(v, 0x800u, 61, 0);
-                if (out.y != 0u) { return bitcast<f32>(out.x); }
-            }
         }
     }
     let ax = slime_f64_abs(slime_f32_to_f64(x));
@@ -1744,20 +1887,40 @@ fn slime_exact_atan2(y: f32, x: f32) -> f32 {
         let ms = (sm & 0x7fffffu) | 0x800000u;
         let den = vec2<u32>(0u, mb << 6u); // [1, 2) in Q2.61
         let num = vec2<u32>(0u, ms << 6u);
-        let num_s = select(slime_fx_shr_s(num, u32(ediff)), num, ediff == 0);
-        let ratio = select(
-            slime_fx_div_checked(num_s, den, 0x100u),
-            vec3<u32>(0u, 0x20000000u, 1u),
-            big == sm,
-        );
-        if (ratio.z != 0u) {
-            let av = slime_fx_atan_unit(vec2<u32>(ratio.x, ratio.y));
-            if (av.z != 0u) {
-                var v = vec2<u32>(av.x, av.y);
-                if (swap) { v = slime_fx_sub(SLIME_FX_PI2, v); }
-                if (sx) { v = slime_fx_sub(SLIME_FX_PI, v); }
+        var num_s = num;
+        if (ediff > 0) { num_s = slime_fx_shr_s(num, u32(ediff)); }
+        let av = slime_fx_atan_ratio(num_s, den);
+        if (av.z != 0u) {
+            var v = vec2<u32>(av.x, av.y);
+            if (swap) { v = slime_fx_sub(SLIME_FX_PI2, v); }
+            if (sx) { v = slime_fx_sub(SLIME_FX_PI, v); }
+            if (sy) { v = slime_fx_neg(v); }
+            let out = slime_fx_ziv_rn(v, 0x800u, 61, 0);
+            if (out.y != 0u) { return bitcast<f32>(out.x); }
+        }
+        // Only runs when Ziv fails (e.g., ediff=24..26 in quadrant 1/4), avoiding warp divergence on hot path.
+        if (!swap && !sx && ediff >= 14) {
+            let sh_n = select(0, 1, ms >= mb);
+            let num_u = vec2<u32>(0u, ms << u32(6 - sh_n));
+            let d = slime_fx_div_checked(num_u, den, 0x100u);
+            if (d.z != 0u) {
+                let extra_exp = -ediff + sh_n;
+                let r = vec2<u32>(d.x, d.y);
+                let r2 = slime_fx_mul_pos(r, r);
+                let sh2 = u32(-2 * extra_exp);
+                var z = vec2<u32>(0u, 0u);
+                var poly = SLIME_FX_ONE;
+                if (sh2 < 32u) {
+                    z = slime_fx_shr_s(r2, sh2);
+                    let p = slime_fx_sub(SLIME_FX_INV_3, slime_fx_mul_pos(z, SLIME_FX_INV_5));
+                    poly = slime_fx_sub(SLIME_FX_ONE, slime_fx_mul_pos(z, p));
+                } else {
+                    if (sh2 < 64u) { z = vec2<u32>(r2.y >> (sh2 - 32u), 0u); }
+                    poly = slime_fx_sub(SLIME_FX_ONE, slime_fx_mul_pos(z, SLIME_FX_INV_3));
+                }
+                var v = slime_fx_mul_pos(r, poly);
                 if (sy) { v = slime_fx_neg(v); }
-                let out = slime_fx_ziv_rn(v, 0x800u, 61, 0);
+                let out = slime_fx_ziv_rn(v, 0x400u, 61, extra_exp);
                 if (out.y != 0u) { return bitcast<f32>(out.x); }
             }
         }
@@ -1822,20 +1985,19 @@ fn slime_exact_asin(x: f32) -> f32 {
         if (root.z != 0u) {
             let rv = vec2<u32>(root.x, root.y);
             let gt1 = af.y > rv.y || (af.y == rv.y && af.x > rv.x);
-            let d = select(
-                slime_fx_div_checked(af, rv, 0x100u),
-                slime_fx_div_checked(rv, af, 0x100u),
-                gt1,
-            );
-            if (d.z != 0u) {
-                let av = slime_fx_atan_unit(vec2<u32>(d.x, d.y));
-                if (av.z != 0u) {
-                    var v = vec2<u32>(av.x, av.y);
-                    if (gt1) { v = slime_fx_sub(SLIME_FX_PI2, v); }
-                    if (neg) { v = slime_fx_neg(v); }
-                    let out = slime_fx_ziv_rn(v, 0x2000u, 61, 0);
-                    if (out.y != 0u) { return bitcast<f32>(out.x); }
-                }
+            var num = select(af, rv, gt1);
+            var den = select(rv, af, gt1);
+            if (den.y < 0x20000000u) {
+                num = slime_fx_shl(num, 1u);
+                den = slime_fx_shl(den, 1u);
+            }
+            let av = slime_fx_atan_ratio(num, den);
+            if (av.z != 0u) {
+                var v = vec2<u32>(av.x, av.y);
+                if (gt1) { v = slime_fx_sub(SLIME_FX_PI2, v); }
+                if (neg) { v = slime_fx_neg(v); }
+                let out = slime_fx_ziv_rn(v, 0x2000u, 61, 0);
+                if (out.y != 0u) { return bitcast<f32>(out.x); }
             }
         }
     } else {
@@ -1843,7 +2005,7 @@ fn slime_exact_asin(x: f32) -> f32 {
         if (q.z != 0u) {
             let root = slime_fx_sqrt_checked(vec2<u32>(q.x, q.y));
             if (root.z != 0u) {
-                let av = slime_fx_atan_unit(vec2<u32>(root.x, root.y));
+                let av = slime_fx_atan_ratio(vec2<u32>(root.x, root.y), SLIME_FX_ONE);
                 if (av.z != 0u) {
                     var v = slime_fx_sub(SLIME_FX_PI2, slime_fx_shl(vec2<u32>(av.x, av.y), 1u));
                     if (neg) { v = slime_fx_neg(v); }
@@ -1878,20 +2040,19 @@ fn slime_exact_acos(x: f32) -> f32 {
             if (root.z != 0u) {
                 let rv = vec2<u32>(root.x, root.y);
                 let gt1 = af.y > rv.y || (af.y == rv.y && af.x > rv.x);
-                let d = select(
-                    slime_fx_div_checked(af, rv, 0x100u),
-                    slime_fx_div_checked(rv, af, 0x100u),
-                    gt1,
-                );
-                if (d.z != 0u) {
-                    let av = slime_fx_atan_unit(vec2<u32>(d.x, d.y));
-                    if (av.z != 0u) {
-                        var as_v = vec2<u32>(av.x, av.y);
-                        if (gt1) { as_v = slime_fx_sub(SLIME_FX_PI2, as_v); }
-                        let v = select(slime_fx_sub(SLIME_FX_PI2, as_v), slime_fx_add(SLIME_FX_PI2, as_v), neg);
-                        let out = slime_fx_ziv_rn(v, 0x2000u, 61, 0);
-                        if (out.y != 0u) { return bitcast<f32>(out.x); }
-                    }
+                var num = select(af, rv, gt1);
+                var den = select(rv, af, gt1);
+                if (den.y < 0x20000000u) {
+                    num = slime_fx_shl(num, 1u);
+                    den = slime_fx_shl(den, 1u);
+                }
+                let av = slime_fx_atan_ratio(num, den);
+                if (av.z != 0u) {
+                    var as_v = vec2<u32>(av.x, av.y);
+                    if (gt1) { as_v = slime_fx_sub(SLIME_FX_PI2, as_v); }
+                    let v = select(slime_fx_sub(SLIME_FX_PI2, as_v), slime_fx_add(SLIME_FX_PI2, as_v), neg);
+                    let out = slime_fx_ziv_rn(v, 0x2000u, 61, 0);
+                    if (out.y != 0u) { return bitcast<f32>(out.x); }
                 }
             }
         } else {
@@ -1899,7 +2060,7 @@ fn slime_exact_acos(x: f32) -> f32 {
             if (q.z != 0u) {
                 let root = slime_fx_sqrt_checked(vec2<u32>(q.x, q.y));
                 if (root.z != 0u) {
-                    let av = slime_fx_atan_unit(vec2<u32>(root.x, root.y));
+                    let av = slime_fx_atan_ratio(vec2<u32>(root.x, root.y), SLIME_FX_ONE);
                     if (av.z != 0u) {
                         let a2 = slime_fx_shl(vec2<u32>(av.x, av.y), 1u);
                         let v = select(a2, slime_fx_sub(SLIME_FX_PI, a2), neg);
@@ -1975,7 +2136,7 @@ fn slime_exact_pow(x: f32, y: f32) -> f32 {
     let eax = mx & 0x7f800000u;
     let ey = i32((my >> 23u) & 0xffu) - 127;
     if (eax != 0u && ey >= -24 && ey <= 24) {
-        let l2 = slime_fx_log2_val(bitcast<f32>(mx));
+        let l2 = slime_fx_log2_val_pow(bitcast<f32>(mx));
         if (l2.z != 0u) {
             let lv = vec2<u32>(l2.x, l2.y);
             let lneg = (lv.y & 0x80000000u) != 0u;
@@ -2106,6 +2267,21 @@ fn slime_tr_check_rsqrt_u32(m2: u32, q: u32) -> u32 {
     return 0u;
 }
 
+// Cold pure-u32 binary search fallback kept out of slime_exact_rsqrt's hot body.
+fn slime_tr_rsqrt_bsearch(m2: u32, out_e: i32) -> f32 {
+    var lo = 0x800000u;
+    var hi = 0xffffffu;
+    for (var i = 0; i < 25; i += 1) {
+        let mid = (lo + hi) >> 1u;
+        let st = slime_tr_check_rsqrt_u32(m2, mid);
+        if (st == 0u) {
+            return bitcast<f32>((u32(out_e + 127) << 23u) | (mid & 0x7fffffu));
+        }
+        if (st == 1u) { hi = mid - 1u; } else { lo = mid + 1u; }
+    }
+    return bitcast<f32>(u32(out_e + 128) << 23u);
+}
+
 fn slime_exact_rsqrt(x: f32) -> f32 {
     let bx = bitcast<u32>(x);
     if ((bx & 0x7fffffffu) == 0u) { return bitcast<f32>((bx & 0x80000000u) | 0x7f800000u); }
@@ -2145,19 +2321,7 @@ fn slime_exact_rsqrt(x: f32) -> f32 {
                 }
             }
         }
-        // Pure-u32 exact binary search (zero f64/u64 software engine pulled into k19_inv_sqrt).
-        var lo = 0x800000u;
-        var hi = 0xffffffu;
-        for (var i = 0; i < 25; i += 1) {
-            let mid = (lo + hi) >> 1u;
-            let st = slime_tr_check_rsqrt_u32(m2, mid);
-            if (st == 0u) {
-                return bitcast<f32>((u32(out_e + 127) << 23u) | (mid & 0x7fffffu));
-            }
-            if (st == 1u) { hi = mid - 1u; } else { lo = mid + 1u; }
-        }
-        // Only remaining value in [2^23, 2^24] is exact round-up to 2^24.
-        return bitcast<f32>(u32(out_e + 128) << 23u);
+        return slime_tr_rsqrt_bsearch(m2, out_e);
     }
     return slime_tr_f32_from_bits(0x7fc00000u);
 }
@@ -2274,7 +2438,6 @@ fn slime_exact_hypot(x: f32, y: f32) -> f32 {
     let ea = ba >> 23u;
     let eb = bb >> 23u;
     if (ea == 0u) {
-        // Pure-u32 exact subnormal hypot: S = ba^2 + bb^2 < 2^47.
         let sa = slime_tr_mul24(ba, ba);
         let sb = slime_tr_mul24(bb, bb);
         let s_lo = sa.x + sb.x;

@@ -5,13 +5,13 @@
 use super::traits::{STD_CLONE, STD_DEBUG, STD_DEFAULT, STD_DISPLAY, STD_ORD, STD_PARTIAL_EQ, STD_SEND, STD_SIZED, STD_SYNC, STD_UNPIN};
 use super::*;
 
-const STD_COPY: &[&[&str]] = &[&["core", "marker", "Copy"], &["std", "marker", "Copy"]];
-const STD_EQ: &[&[&str]] = &[&["core", "cmp", "Eq"], &["std", "cmp", "Eq"]];
-const STD_PARTIAL_ORD: &[&[&str]] = &[
+pub(super) const STD_COPY: &[&[&str]] = &[&["core", "marker", "Copy"], &["std", "marker", "Copy"]];
+pub(super) const STD_EQ: &[&[&str]] = &[&["core", "cmp", "Eq"], &["std", "cmp", "Eq"]];
+pub(super) const STD_PARTIAL_ORD: &[&[&str]] = &[
     &["core", "cmp", "PartialOrd"],
     &["std", "cmp", "PartialOrd"],
 ];
-const STD_HASH: &[&[&str]] = &[&["core", "hash", "Hash"], &["std", "hash", "Hash"]];
+pub(super) const STD_HASH: &[&[&str]] = &[&["core", "hash", "Hash"], &["std", "hash", "Hash"]];
 
 const MONO_TARGETS: &[(&str, &str, usize)] = &[("u8", "u8", 16), ("i64", "i64", 8)];
 
@@ -93,17 +93,26 @@ impl MonoContext {
     }
 }
 
-pub(super) fn validate_cargo_features(features: &[&str]) -> Result<(), RustBindError> {
+/// Validates Cargo feature names against whitespace, duplicates, injection, and invalid CLI syntax.
+pub fn validate_cargo_features(features: &[&str]) -> Result<(), RustBindError> {
     let mut seen = BTreeSet::new();
     for feat in features {
-        let valid_chars = !feat.is_empty()
-            && feat.as_bytes()[0].is_ascii_alphanumeric()
-            && !feat.contains("..")
-            && !feat.split('/').any(|s| s.is_empty())
-            && !feat.split(':').any(|s| s.is_empty())
-            && feat
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b':' | b'.'));
+        let mut parts = feat.split('/');
+        let first = parts.next().unwrap_or("");
+        let second = parts.next();
+        let has_extra_slash = parts.next().is_some();
+        let segment_ok = |seg: &str| {
+            !seg.is_empty()
+                && seg.as_bytes()[0].is_ascii_alphanumeric()
+                && !seg.ends_with('.')
+                && !seg.contains("..")
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        let valid_chars = !has_extra_slash
+            && segment_ok(first)
+            && second.map_or(true, segment_ok);
         if !valid_chars {
             return Err(RustBindError {
                 message: format!("invalid Cargo feature name `{feat}`"),
@@ -201,7 +210,7 @@ fn collect_type_ext_crates(
     }
 }
 
-fn is_allowed_scalar_bound(doc: &CrateDoc, tid: &str) -> bool {
+pub(super) fn is_allowed_scalar_bound(doc: &CrateDoc, tid: &str) -> bool {
     is_std_item(doc, tid, STD_SIZED)
         || is_std_item(doc, tid, STD_SEND)
         || is_std_item(doc, tid, STD_SYNC)
@@ -218,18 +227,18 @@ fn is_allowed_scalar_bound(doc: &CrateDoc, tid: &str) -> bool {
         || is_std_item(doc, tid, STD_HASH)
 }
 
-fn is_marker_bound(doc: &CrateDoc, tid: &str) -> bool {
+pub(super) fn is_marker_bound(doc: &CrateDoc, tid: &str) -> bool {
     is_std_item(doc, tid, STD_SIZED)
         || is_std_item(doc, tid, STD_SEND)
         || is_std_item(doc, tid, STD_SYNC)
         || is_std_item(doc, tid, STD_UNPIN)
 }
 
-fn is_generic_param(ty: &Json, name: &str) -> bool {
+pub(super) fn is_generic_param(ty: &Json, name: &str) -> bool {
     ty.get("generic").and_then(Json::as_str) == Some(name)
 }
 
-fn is_assoc_item_of(ty: &Json, param_name: &str) -> bool {
+pub(super) fn is_assoc_item_of(ty: &Json, param_name: &str) -> bool {
     ty.get("qualified_path").is_some_and(|qp| {
         qp.get("name").and_then(Json::as_str) == Some("Item")
             && qp
@@ -238,7 +247,7 @@ fn is_assoc_item_of(ty: &Json, param_name: &str) -> bool {
     })
 }
 
-fn is_sized_bound(b: &Json) -> bool {
+pub(super) fn is_sized_bound(b: &Json) -> bool {
     b.get("trait_bound")
         .and_then(|tb| tb.get("trait"))
         .and_then(|t| t.get("path"))

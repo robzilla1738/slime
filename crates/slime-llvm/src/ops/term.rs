@@ -139,7 +139,8 @@ impl<'a> FnEmitter<'a> {
                 let mut params = abi::Parameters::new(self.m, self.opts, ret_ty);
                 let mut writebacks = Vec::new();
                 for (index, (a, ty)) in args.iter().zip(param_tys).enumerate() {
-                    if params.stack_slice(self.m, ty) {
+                    let mode = params.next(self.m, ty, self.opts);
+                    if mode == abi::ParamAbi::StackSlice {
                         let ptr = match a {
                             Operand::Copy(p) | Operand::Move(p) if ty.is_slice() => self.emit_place_ptr(p)?.0,
                             _ => self.eval_operand(a)?.0,
@@ -147,11 +148,39 @@ impl<'a> FnEmitter<'a> {
                         arg_strs.push(format!("ptr byval(%slime.Slice) align 8 {ptr}"));
                         continue;
                     }
-                    let indirect = abi::indirect(self.m, ty, self.opts);
-                    // The callee receives a copy. Reuse the source address
-                    // when no storage conversion or move cleanup is required.
+                    let indirect = match &mode {
+                        abi::ParamAbi::Indirect(prefix) => Some(prefix.clone()),
+                        _ => None,
+                    };
+                    // The callee receives a copy. Reuse the source address when
+                    // no storage conversion, move cleanup, or Win64 extern_c
+                    // caller-owned temp copy (`dead_on_return`) is required.
+                    let is_win64_extern = abi::is_win64(self.opts)
+                        && direct_fid.is_some_and(|fid| {
+                            let target_fn = &self.m.functions[fid.index()];
+                            target_fn.extern_c.is_some()
+                                || matches!(
+                                    target_fn.intrinsic,
+                                    Some(slime_mir::MirIntrinsic::ExternCall { .. })
+                                )
+                        });
+                    if matches!(&mode, abi::ParamAbi::Indirect(_)) && native_slice_ref(ty, self.opts.target) {
+                        let (v, t) = self.eval_operand(a)?;
+                        let v = self.borrow_argument(callee, index, a, &t, v, &mut writebacks);
+                        let descriptor = view::header(self.m, &t);
+                        let slot = self.next_tmp();
+                        let hdr = self.next_tmp();
+                        let _ = writeln!(self.scratch, "  {slot} = alloca {descriptor}, align 8");
+                        let _ = writeln!(self.out, "  {hdr} = load {descriptor}, ptr {v}, align 8");
+                        let _ = writeln!(self.out, "  store {descriptor} {hdr}, ptr {slot}, align 8");
+                        arg_strs.push(format!("ptr {slot}"));
+                        continue;
+                    }
                     if let (Some(prefix), Operand::Copy(p) | Operand::Move(p)) = (&indirect, a) {
-                        if self.place_narrow_shape(p).is_none() && !self.m.type_needs_drop(ty) {
+                        if !is_win64_extern
+                            && self.place_narrow_shape(p).is_none()
+                            && !self.m.type_needs_drop(ty)
+                        {
                             let (ptr, _) = self.emit_place_ptr(p)?;
                             arg_strs.push(format!("{prefix} {ptr}"));
                             continue;
@@ -186,18 +215,49 @@ impl<'a> FnEmitter<'a> {
                         let _ = writeln!(self.scratch, "  {} = alloca {}, align {}", slot, lty, al);
                         let _ = writeln!(self.out, "  store {} {}, ptr {}", lty, v, slot);
                         arg_strs.push(format!("{prefix} {slot}"));
+                    } else if let abi::ParamAbi::Coerced(cty) = mode {
+                        let (_, al) = llvm_type_size_align(self.m, &t, self.opts.target);
+                        let cal = abi::coerced_align(cty, al);
+                        let coerced = abi::emit_coerce_to_abi(
+                            &mut self.scratch,
+                            &mut self.out,
+                            &mut || {
+                                let id = self.tmp;
+                                self.tmp += 1;
+                                format!("%t{id}")
+                            },
+                            &lty,
+                            &v,
+                            cty,
+                            cal,
+                        );
+                        arg_strs.push(format!("{cty} {coerced}"));
                     } else {
                         arg_strs.push(format!("{} {}", lty, v));
                     }
                 }
                 let sroa_ret = direct_fid.and_then(|fid| self.sroa_enum_rets.get(&fid).copied());
+                let ret_abi = if sroa_ret.is_none() {
+                    abi::return_abi(self.m, ret_ty, self.opts)
+                } else {
+                    abi::ReturnAbi::Direct
+                };
                 let ret_lty = llvm_type(self.m, ret_ty);
-                let result = (ret_lty != "{}" && dst.is_some()).then(|| self.next_tmp());
+                let sret_slot = match &ret_abi {
+                    abi::ReturnAbi::Sret { lty, align } => {
+                        let slot = self.next_tmp();
+                        let _ = writeln!(self.scratch, "  {slot} = alloca {lty}, align {align}");
+                        arg_strs.insert(0, format!("ptr sret({lty}) align {align} {slot}"));
+                        Some((slot, lty.clone(), *align))
+                    }
+                    _ => None,
+                };
+                let result = (sret_slot.is_none() && ret_lty != "{}" && dst.is_some())
+                    .then(|| self.next_tmp());
                 let assign = result.as_ref().map_or(String::new(), |v| format!("{v} = "));
                 let result_ty = match sroa_ret {
                     Some((_, words)) => sroa_enum_ret_ty(words),
-                    None if ret_lty == "{}" => "void",
-                    None => &ret_lty,
+                    None => abi::return_header(&ret_abi, &ret_lty),
                 };
                 if self.outline_ctx.is_none() && self.opts.trap_mode == TrapMode::TrapSite {
                     if let Some(depth) = self.saved_depth.clone() {
@@ -237,9 +297,11 @@ impl<'a> FnEmitter<'a> {
                         _ => None,
                     };
                     if let Some((out_idx, elem_ty)) = chan_out {
+                        let sret_shift = usize::from(sret_slot.is_some());
                         if self.m.type_needs_drop(elem_ty) {
-                            if let Some(ptr) =
-                                arg_strs.get(out_idx).and_then(|s| s.strip_prefix("ptr "))
+                            if let Some(ptr) = arg_strs
+                                .get(out_idx + sret_shift)
+                                .and_then(|s| s.strip_prefix("ptr "))
                             {
                                 let ptr = ptr.to_owned();
                                 let elem_ty = elem_ty.clone();
@@ -256,9 +318,30 @@ impl<'a> FnEmitter<'a> {
                 if let Some(locals) = cleanup {
                     self.worker_check(locals)?;
                 }
-                if let (Some(d), Some(res)) = (dst, result) {
+                if let (Some(d), Some((slot, lty, align))) = (dst, sret_slot) {
+                    let loaded = self.next_tmp();
+                    let _ = writeln!(self.out, "  {loaded} = load {lty}, ptr {slot}, align {align}");
+                    let (dp, dt) = self.place_address(d, view::Access::Write)?;
+                    self.store_place(d, &dp, &dt, &loaded);
+                    self.finish_writes(false);
+                } else if let (Some(d), Some(res)) = (dst, result) {
                     let store_val = if let Some((eid, words)) = sroa_ret {
                         self.unpack_sroa_enum(eid.0, words, &res)
+                    } else if let abi::ReturnAbi::Coerced(cty) = ret_abi {
+                        let (_, al) = llvm_type_size_align(self.m, ret_ty, self.opts.target);
+                        let cal = abi::coerced_align(cty, al);
+                        abi::emit_coerce_from_abi(
+                            &mut self.out,
+                            &mut || {
+                                let id = self.tmp;
+                                self.tmp += 1;
+                                format!("%t{id}")
+                            },
+                            cty,
+                            &res,
+                            &ret_lty,
+                            cal,
+                        )
                     } else {
                         res
                     };
@@ -272,7 +355,18 @@ impl<'a> FnEmitter<'a> {
             Terminator::Return { value, .. } => {
                 let ret_lty = llvm_type(self.m, &self.f.ret_ty);
                 let (v, _) = self.eval_operand(value)?;
-                if let Some((out_ty, exit_len, need_tag, fi_ret, ctx_ret_lty)) =
+                if self.in_coro {
+                    if ret_lty != "{}" {
+                        let (_, al) = llvm_type_size_align(self.m, &self.f.ret_ty, self.opts.target);
+                        let out_v = if self.tbaa.defer_canon_nan() && matches!(self.f.ret_ty, Type::F32 | Type::F64) {
+                            self.emit_canon_nan_arith(&ret_lty, self.f.ret_ty == Type::F32, &v)
+                        } else {
+                            v
+                        };
+                        let _ = writeln!(self.out, "  store {ret_lty} {out_v}, ptr %__slime_ret_out, align {}", al.max(1));
+                    }
+                    let _ = writeln!(self.out, "  ret i32 0");
+                } else if let Some((out_ty, exit_len, need_tag, fi_ret, ctx_ret_lty)) =
                     self.outline_ctx.as_ref().map(|ctx| {
                         let nt = ctx.exit_blocks.len() + usize::from(ctx.has_return) > 1;
                         (
@@ -312,6 +406,34 @@ impl<'a> FnEmitter<'a> {
                     } else if let Some(&(eid, words)) = self.sroa_enum_rets.get(&self.f.id) {
                         let packed = self.pack_sroa_enum(eid.0, words, &v);
                         let _ = writeln!(self.out, "  ret {} {}", sroa_enum_ret_ty(words), packed);
+                    } else if let abi::ReturnAbi::Sret { align, .. } =
+                        abi::return_abi(self.m, &self.f.ret_ty, self.opts)
+                    {
+                        let _ = writeln!(self.out, "  store {ret_lty} {v}, ptr %__sret, align {align}");
+                        let _ = writeln!(self.out, "  ret void");
+                    } else if let abi::ReturnAbi::Coerced(cty) =
+                        abi::return_abi(self.m, &self.f.ret_ty, self.opts)
+                    {
+                        let (_, al) = llvm_type_size_align(self.m, &self.f.ret_ty, self.opts.target);
+                        let cal = abi::coerced_align(cty, al);
+                        let coerced = abi::emit_coerce_to_abi(
+                            &mut self.scratch,
+                            &mut self.out,
+                            &mut || {
+                                let id = self.tmp;
+                                self.tmp += 1;
+                                format!("%t{id}")
+                            },
+                            &ret_lty,
+                            &v,
+                            cty,
+                            cal,
+                        );
+                        let _ = writeln!(self.out, "  ret {cty} {coerced}");
+                    } else if self.tbaa.defer_canon_nan() && matches!(self.f.ret_ty, Type::F32 | Type::F64) {
+                        let is_f32 = self.f.ret_ty == Type::F32;
+                        let canon = self.emit_canon_nan_arith(&ret_lty, is_f32, &v);
+                        let _ = writeln!(self.out, "  ret {} {}", ret_lty, canon);
                     } else {
                         let _ = writeln!(self.out, "  ret {} {}", ret_lty, v);
                     }
@@ -328,6 +450,10 @@ impl<'a> FnEmitter<'a> {
                 self.worker_failure(*code);
             }
             Terminator::Trap { code, span } => {
+                if self.in_coro {
+                    self.emit_coro_trap(*code);
+                    return Ok(());
+                }
                 if self.opts.trap_mode == TrapMode::TrapSite && *code == TrapCode::Panic {
                     if let Some(op) = slime_mir::trap::task_status_for_trap(self.m, self.f, *span) {
                         let (value, _) = self.eval_operand(&op)?;

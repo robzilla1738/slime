@@ -215,6 +215,9 @@ impl<'a> MirLowerCtx<'a> {
             v
         };
         self.emit_all_owned_drops(bc, span);
+        let v = self
+            .emit_secret_exit_zeroes(bc, Some(v), true, span)
+            .unwrap_or(Operand::Const(ConstValue::Unit));
         bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
             value: v,
             span,

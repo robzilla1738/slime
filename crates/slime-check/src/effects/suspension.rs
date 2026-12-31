@@ -482,6 +482,45 @@ fn check_call_callback_bounds_expr<'h>(
     }
 }
 
+fn push_callback_cap_diag(
+    checker: &Checker<'_>,
+    arg_expr: &HirExpr,
+    arg_span: Span,
+    cap: &str,
+    callee_name: &str,
+    param_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    // Type checking already rejects named/typed callback capability mismatches with E0301
+    // at this exact span; only emit E0315 when E0301 did not carry `cap` (e.g. closures,
+    // whose inferred `Ty::Fn::needs` inherits the expected parameter's row).
+    let ty_reports_cap = checker.expr_types.get(&arg_expr.id).is_some_and(|ty| {
+        matches!(
+            checker.tctx.resolve(ty),
+            Ty::Fn { needs, .. } | Ty::Closure { needs, .. } if needs.iter().any(|n| n == cap)
+        )
+    });
+    let already_reported = ty_reports_cap
+        && checker.diagnostics.as_slice().iter().any(|d| {
+            d.is_error()
+                && d.code.is_some_and(|c| c.as_str() == "E0301")
+                && d.primary_span().is_some_and(|s| s == arg_span)
+        });
+    if already_reported {
+        return;
+    }
+    diags.push(
+        Diagnostic::error(format!(
+            "callback requires capability `{cap}`, which is not allowed by `{callee_name}` parameter `{param_name}`"
+        ))
+        .with_code("E0315")
+        .with_primary(arg_span, format!("callback requires `{cap}`"))
+        .with_help(format!(
+            "add `uses {{ {cap} }}` to parameter `{param_name}` or pass a pure callback"
+        )),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_param_callback_bounds(
     checker: &Checker<'_>,
@@ -502,15 +541,14 @@ fn check_param_callback_bounds(
             let actual = super::providers::expr_callable_caps_with_env(checker, arg_expr, env);
             for cap in actual {
                 if !needs.iter().any(|n| n == &cap) {
-                    diags.push(
-                        Diagnostic::error(format!(
-                            "callback requires capability `{cap}`, which is not allowed by `{callee_name}` parameter `{param_name}`"
-                        ))
-                        .with_code("E0315")
-                        .with_primary(arg_span, format!("callback requires `{cap}`"))
-                        .with_help(format!(
-                            "add `uses {{ {cap} }}` to parameter `{param_name}` or pass a pure callback"
-                        )),
+                    push_callback_cap_diag(
+                        checker,
+                        arg_expr,
+                        arg_span,
+                        &cap,
+                        callee_name,
+                        param_name,
+                        diags,
                     );
                 }
             }
@@ -537,15 +575,14 @@ fn check_param_callback_bounds(
                             super::providers::expr_callable_caps_with_env(checker, arg_expr, env);
                         for cap in actual {
                             if !fixed.iter().any(|n| n == &cap) {
-                                diags.push(
-                                    Diagnostic::error(format!(
-                                        "callback requires capability `{cap}`, which is not allowed by `{callee_name}` parameter `{param_name}`"
-                                    ))
-                                    .with_code("E0315")
-                                    .with_primary(arg_span, format!("callback requires `{cap}`"))
-                                    .with_help(format!(
-                                        "add `uses {{ {cap} }}` to parameter `{param_name}` or pass a pure callback"
-                                    )),
+                                push_callback_cap_diag(
+                                    checker,
+                                    arg_expr,
+                                    arg_span,
+                                    &cap,
+                                    callee_name,
+                                    param_name,
+                                    diags,
                                 );
                             }
                         }
@@ -561,15 +598,14 @@ fn check_param_callback_bounds(
                         super::providers::expr_callable_caps_with_env(checker, arg_expr, env);
                     for cap in actual {
                         if !fixed.iter().any(|n| n == &cap) {
-                            diags.push(
-                                Diagnostic::error(format!(
-                                    "callback requires capability `{cap}`, which is not allowed by `{callee_name}` parameter `{param_name}`"
-                                ))
-                                .with_code("E0315")
-                                .with_primary(arg_span, format!("callback requires `{cap}`"))
-                                .with_help(format!(
-                                    "add `uses {{ {cap} }}` to parameter `{param_name}` or pass a pure callback"
-                                )),
+                            push_callback_cap_diag(
+                                checker,
+                                arg_expr,
+                                arg_span,
+                                &cap,
+                                callee_name,
+                                param_name,
+                                diags,
                             );
                         }
                     }
@@ -869,7 +905,7 @@ impl<'h> WalkCtx<'_, 'h> {
                                 expr.span,
                             );
                         }
-                        BuiltinSym::FnTasks | BuiltinSym::FnSpawn | BuiltinSym::FnParFor => {
+                        BuiltinSym::FnTasks | BuiltinSym::FnRace | BuiltinSym::FnSelect | BuiltinSym::FnSpawn | BuiltinSym::FnParFor => {
                             row.note_suspend(
                                 ExecutionClass::MayPark,
                                 "tasks",
@@ -1178,6 +1214,7 @@ fn classify_cap_op(cap: &str, method: &str) -> (ExecutionClass, &'static str) {
             | "tcp_listen_addr"
             | "tcp_connect"
             | "tcp_connect_host"
+            | "tcp_connect_host_phased"
             | "tcplistener_accept"
             | "tcpstream_read_into"
             | "tcpstream_write",

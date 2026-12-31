@@ -60,6 +60,7 @@ typedef int slime_fd_t;
 #define SLIME_O_CREATE (_O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY)
 #else
 #include <time.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -979,7 +980,7 @@ slime_io_err_t slime_desktop_create_replay(
         memcpy(&magic, record_bytes, 4);
         memcpy(&ver, record_bytes + 4, 4);
         memcpy(&csum, record_bytes + record_len - 4, 4);
-        if (magic != SLIME_DESKTOP_RECORD_MAGIC || ver != SLIME_DESKTOP_V1_ABI_VERSION) {
+        if (magic != SLIME_DESKTOP_RECORD_MAGIC || ver != SLIME_DESKTOP_RECORD_VERSION) {
             free(c);
             return SLIME_IO_ERR_INVALID_INPUT;
         }
@@ -1092,7 +1093,7 @@ int slime_desktop_is_software(const slime_desktop_v1_t *ctx, uint64_t win) { win
 slime_io_err_t slime_desktop_record_start(slime_desktop_v1_t *ctx) {
     if (!ctx) return SLIME_IO_ERR_INVALID_INPUT;
     ctx->rec_len = 0; ctx->recording = 1;
-    uint32_t magic = SLIME_DESKTOP_RECORD_MAGIC, ver = SLIME_DESKTOP_V1_ABI_VERSION;
+    uint32_t magic = SLIME_DESKTOP_RECORD_MAGIC, ver = SLIME_DESKTOP_RECORD_VERSION;
     if (rec_append(ctx, (const uint8_t *)&magic, 4) != 0 || rec_append(ctx, (const uint8_t *)&ver, 4) != 0) { ctx->recording = 0; return SLIME_IO_ERR_NO_SPACE; }
     return SLIME_IO_OK;
 }
@@ -1617,20 +1618,64 @@ static int replace_file_atomic(const char *from, const char *to) {
 #endif
 }
 
+#if !defined(_WIN32)
+static char *parent_dir_dup(const char *path) {
+    const char *last = strrchr(path, '/');
+    if (!last) return dup_cstr(".");
+    size_t dir_len = (size_t)(last - path);
+    if (dir_len == 0u) dir_len = 1u;
+    char *dir = (char *)malloc(dir_len + 1u);
+    if (!dir) return NULL;
+    memcpy(dir, path, dir_len);
+    dir[dir_len] = '\0';
+    return dir;
+}
+
+static int scan_digits(const char **cursor) {
+    const char *p = *cursor;
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') p++;
+    *cursor = p;
+    return 1;
+}
+
+static int is_dead_orphan_save_name(const char *name) {
+    if (strncmp(name, ".slime-save-", 12) != 0) return 0;
+    const char *p = name + 12;
+    if (*p < '0' || *p > '9') return 0;
+    errno = 0;
+    char *end = NULL;
+    long pid = strtol(p, &end, 10);
+    if (errno != 0 || pid <= 0 || pid > (long)INT_MAX || end == p || *end != '-') return 0;
+    p = end + 1;
+    if (!scan_digits(&p) || *p != '-') return 0;
+    p++;
+    if (!scan_digits(&p) || strcmp(p, ".tmp") != 0) return 0;
+    if ((pid_t)pid == SLIME_GETPID()) return 0;
+    return kill((pid_t)pid, 0) == -1 && errno == ESRCH;
+}
+
+static void cleanup_orphan_save_temps_in_dir(const char *dir) {
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    int dfd = dirfd(dp);
+    struct dirent *ent;
+    while (dfd >= 0 && (ent = readdir(dp)) != NULL) {
+        if (!is_dead_orphan_save_name(ent->d_name)) continue;
+        struct stat st;
+        if (fstatat(dfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) {
+            (void)unlinkat(dfd, ent->d_name, 0);
+        }
+    }
+    (void)closedir(dp);
+}
+#endif
+
 static void sync_parent_dir(const char *path) {
 #if !defined(_WIN32)
-    const char *last = strrchr(path, '/');
-    char *dir = NULL;
-    const char *open_dir = ".";
-    if (last) {
-        size_t dir_len = (size_t)(last - path);
-        if (dir_len == 0u) dir_len = 1u;
-        dir = (char *)malloc(dir_len + 1u);
-        if (!dir) return;
-        memcpy(dir, path, dir_len); dir[dir_len] = '\0';
-        open_dir = dir;
-    }
-    int dfd = open(open_dir, O_RDONLY);
+    char *dir = parent_dir_dup(path);
+    if (!dir) return;
+    int dfd = open(dir, O_RDONLY);
     if (dfd >= 0) { (void)fsync(dfd); (void)close(dfd); }
     free(dir);
 #else
@@ -1646,6 +1691,10 @@ static int flush_fd_durable(slime_fd_t fd) {
 }
 
 static slime_io_err_t open_save_temp(slime_desktop_v1_t *ctx, file_slot_t *f) {
+#if !defined(_WIN32)
+    char *dir = parent_dir_dup(f->path);
+    if (dir) { cleanup_orphan_save_temps_in_dir(dir); free(dir); }
+#endif
     slime_fd_t fd = -1;
     char *tmp = NULL;
     for (unsigned attempt = 0; attempt < 64u; attempt++) {
@@ -2163,7 +2212,13 @@ static void init_state_store(slime_desktop_v1_t *ctx) {
         }
     }
 #endif
-    if (ctx->state_dir) { grant_load(ctx); recovery_load(ctx); }
+    if (ctx->state_dir) {
+#if !defined(_WIN32)
+        cleanup_orphan_save_temps_in_dir(ctx->state_dir);
+#endif
+        grant_load(ctx);
+        recovery_load(ctx);
+    }
 }
 
 static void destroy_state_store(slime_desktop_v1_t *ctx) {

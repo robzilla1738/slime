@@ -251,11 +251,24 @@ size_t pyslice_sum_i32(SlimeSlice_I32 xs) { return xs.len; }
 "#;
     fs::write(dir.join("pyslice.h"), hdr).expect("write");
     fs::write(dir.join("pyslice.c"), c_src).expect("write");
-    let cc = Command::new("clang")
-        .args(["-std=c11", "-O2", "-shared", "-fPIC"])
+    let mut cc_cmd = Command::new("clang");
+    cc_cmd.args(["-std=c11", "-O2", "-shared"]);
+    if cfg!(windows) {
+        cc_cmd.arg("-Wl,/EXPORT:pyslice_sum_i32");
+    } else {
+        cc_cmd.arg("-fPIC");
+    }
+    let pyslice_lib = dir.join(if cfg!(target_os = "macos") {
+        "libpyslice.dylib"
+    } else if cfg!(windows) {
+        "pyslice.dll"
+    } else {
+        "libpyslice.so"
+    });
+    let cc = cc_cmd
         .arg(dir.join("pyslice.c"))
         .arg("-o")
-        .arg(dir.join("libpyslice.dylib"))
+        .arg(&pyslice_lib)
         .output()
         .expect("clang");
     assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
@@ -285,7 +298,7 @@ if got != 10:
         .arg("-c")
         .arg(driver)
         .arg(&dir)
-        .arg(dir.join("libpyslice.dylib"))
+        .arg(&pyslice_lib)
         .output()
         .expect("python3");
     let stdout = String::from_utf8_lossy(&run.stdout);
@@ -697,9 +710,13 @@ int main() {
     fs::write(dir.join("cppadv.hpp"), hpp).expect("write");
     fs::write(dir.join("main.cpp"), main_cpp).expect("write");
     for std_flag in ["-std=c++17", "-std=c++20"] {
-        let bin = dir.join(format!("bin_{}", &std_flag[5..]));
-        let c = Command::new("clang++")
-            .args([std_flag, "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
+        let bin = dir.join(format!("bin_{}{}", &std_flag[5..], if cfg!(windows) { ".exe" } else { "" }));
+        let mut cc = Command::new("clang++");
+        cc.args([std_flag, "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic"]);
+        if !cfg!(windows) {
+            cc.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]);
+        }
+        let c = cc
             .arg(dir.join("main.cpp"))
             .arg("-o")
             .arg(&bin)

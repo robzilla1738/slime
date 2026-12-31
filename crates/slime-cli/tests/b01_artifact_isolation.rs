@@ -15,11 +15,20 @@ fn unique_dir(tag: &str) -> PathBuf {
     d
 }
 
+fn bash_bin() -> &'static str {
+    let git_bash = r"C:\Program Files\Git\bin\bash.exe";
+    if cfg!(windows) && std::path::Path::new(git_bash).is_file() {
+        git_bash
+    } else {
+        "bash"
+    }
+}
+
 #[test]
 fn stage_runtime_supports_selective_core_features_and_rejects_unknown() {
     let root = repo_root();
     let dir = unique_dir("stage_core");
-    let out = Command::new("bash")
+    let out = Command::new(bash_bin())
         .current_dir(&root)
         .args(["tools/dist/stage-runtime.sh", "--features", "core"])
         .arg(&dir)
@@ -50,7 +59,7 @@ fn stage_runtime_supports_selective_core_features_and_rejects_unknown() {
 
     for bad in ["", ",", "core,", ",core", "core,,io", "nonexistent_feature", "core,bogus"] {
         let bad_dir = unique_dir("stage_bad");
-        let bad_res = Command::new("bash")
+        let bad_res = Command::new(bash_bin())
             .current_dir(&root)
             .args(["tools/dist/stage-runtime.sh", "--features", bad])
             .arg(&bad_dir)
@@ -61,7 +70,7 @@ fn stage_runtime_supports_selective_core_features_and_rejects_unknown() {
     }
 
     let desk_dir = unique_dir("stage_desktop");
-    let desk = Command::new("bash")
+    let desk = Command::new(bash_bin())
         .current_dir(&root)
         .args(["tools/dist/stage-runtime.sh", "--features", "desktop"])
         .arg(&desk_dir)
@@ -100,11 +109,12 @@ fn unused_features_add_zero_web_bytes_and_reachable_trap_keeps_message() {
         "@export\npub fn answer(x: i32) -> i32 { x + 1 }\npub fn main() -> i32 { answer(41) }\n",
     ).expect("write min src");
 
+    let lens_raw = lens.display().to_string();
+    let lens_toml = lens_raw.strip_prefix(r"\\?\").unwrap_or(&lens_raw).replace('\\', "/");
     fs::write(
         full.join("slime.toml"),
         format!(
-            "[package]\nname = \"pure\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[lib]\npath = \"src/lib.slime\"\n[dependencies]\nlens_core = {{ path = \"{}\" }}\n",
-            lens.display()
+            "[package]\nname = \"pure\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[lib]\npath = \"src/lib.slime\"\n[dependencies]\nlens_core = {{ path = \"{lens_toml}\" }}\n"
         ),
     ).expect("write full toml");
     fs::write(

@@ -52,6 +52,13 @@ impl Emitter {
         match stmt {
             Stmt::Local(local) => {
                 let line = local.let_token.span.start().line;
+                if let Some(init) = &local.init {
+                    if let Some((_, diverge)) = &init.diverge {
+                        if self.try_emit_slice_let_else(local, init, diverge, line) {
+                            return;
+                        }
+                    }
+                }
                 let pat = self.render_pat(&local.pat);
                 let (lhs, ty_ann) = match &local.pat {
                     Pat::Type(pt) => {
@@ -135,7 +142,7 @@ impl Emitter {
             Stmt::Expr(expr, semi) => {
                 let line = expr_start_line(expr);
                 if let Expr::Unsafe(eu) = expr {
-                    let owner = self.current_fn.clone().unwrap_or_else(|| "block".to_owned());
+                    let owner = self.active_fn_name().unwrap_or("block").to_owned();
                     let obs = analyze_unsafe_block(&eu.block, &owner, &mut self.obligation_counter);
                     self.emit_obligations(obs);
                     self.flag("M_UNSAFE", line, "unsafe block converted to trusted obligation comments");
@@ -150,6 +157,19 @@ impl Emitter {
                 }
                 if let Expr::While(ew) = expr {
                     if self.try_emit_guarded_branchless_while(ew) {
+                        self.flush_trailing_comment(line);
+                        self.out.push('\n');
+                        return;
+                    }
+                }
+                if let Expr::Match(em) = expr {
+                    if let Some(rendered) = self.try_render_slice_match_expr(em, !is_last || semi.is_some()) {
+                        let ob_prefix = self.drain_pending_obligations();
+                        if !ob_prefix.is_empty() {
+                            self.out.push_str(&ob_prefix);
+                        }
+                        self.write_indent();
+                        self.out.push_str(&rendered);
                         self.flush_trailing_comment(line);
                         self.out.push('\n');
                         return;
@@ -228,6 +248,13 @@ impl Emitter {
                     if ep.path.segments.len() == 2 {
                         let first = ep.path.segments[0].ident.to_string();
                         let second = escape_ident(&ep.path.segments[1].ident.to_string());
+                        if is_concrete_int_ty(&first) {
+                            match second.as_str() {
+                                "MIN" | "MAX" => return Some(first),
+                                "BITS" => return Some("u32".to_owned()),
+                                _ => {}
+                            }
+                        }
                         let owner = if first == "Self" {
                             self.self_ty_name.as_deref()
                         } else {
@@ -241,13 +268,18 @@ impl Emitter {
                 None
             }
             Expr::Field(ef) => {
-                let Member::Named(id) = &ef.member else {
-                    return None;
-                };
                 let base_ty = self.infer_simple_expr_type(&ef.base)?;
-                self.index
-                    .field_type(&base_ty, &escape_ident(&id.to_string()))
-                    .map(str::to_owned)
+                let resolved = self.index.resolve_type_alias(&base_ty);
+                match &ef.member {
+                    Member::Named(id) => self
+                        .index
+                        .field_type(resolved, &escape_ident(&id.to_string()))
+                        .map(str::to_owned),
+                    Member::Unnamed(idx) => self
+                        .index
+                        .tuple_field_type(resolved, idx.index as usize)
+                        .map(str::to_owned),
+                }
             }
             Expr::Index(ei) => {
                 let base_ty = self.infer_simple_expr_type(&ei.expr)?;
@@ -309,11 +341,39 @@ impl Emitter {
                     if ep.qself.is_none() {
                         if ep.path.segments.len() == 1 {
                             let name = escape_ident(&ep.path.segments[0].ident.to_string());
+                            if self.lookup_local_info(&name).is_some() {
+                                return None;
+                            }
+                            if matches!(name.as_str(), "size_of" | "align_of" | "size_of_val" | "align_of_val") {
+                                return Some("usize".to_owned());
+                            }
                             return self.index.fn_ret(&name).map(str::to_owned);
                         }
                         if ep.path.segments.len() == 2 {
                             let first = ep.path.segments[0].ident.to_string();
                             let second = escape_ident(&ep.path.segments[1].ident.to_string());
+                            if first == "String" && matches!(second.as_str(), "from" | "new") {
+                                return Some("String".to_owned());
+                            }
+                            if matches!(first.as_str(), "HashSet" | "BTreeSet" | "IndexSet" | "FxHashSet")
+                                && matches!(second.as_str(), "new" | "default" | "with_capacity")
+                            {
+                                return Some("Set<unknown>".to_owned());
+                            }
+                            if matches!(first.as_str(), "HashMap" | "BTreeMap" | "IndexMap" | "FxHashMap")
+                                && matches!(second.as_str(), "new" | "default" | "with_capacity")
+                            {
+                                return Some("Map<unknown, unknown>".to_owned());
+                            }
+                            if (is_concrete_int_ty(&first) || matches!(first.as_str(), "f32" | "f64"))
+                                && matches!(
+                                    second.as_str(),
+                                    "from" | "from_le_bytes" | "from_be_bytes" | "from_ne_bytes"
+                                        | "from_le" | "from_be"
+                                )
+                            {
+                                return Some(first);
+                            }
                             let owner = if first == "Self" {
                                 self.self_ty_name.as_deref()
                             } else {
@@ -321,7 +381,32 @@ impl Emitter {
                             };
                             return owner
                                 .and_then(|o| self.index.method_ret(o, &second))
+                                .or_else(|| self.index.mod_fn_ret(&escape_ident(&first), &second))
                                 .map(str::to_owned);
+                        }
+                        let n = ep.path.segments.len();
+                        if n >= 3
+                            && ep.path.segments[n - 2].ident == "mem"
+                            && matches!(
+                                ep.path.segments[n - 1].ident.to_string().as_str(),
+                                "size_of" | "align_of" | "size_of_val" | "align_of_val"
+                            )
+                        {
+                            return Some("usize".to_owned());
+                        }
+                        if n >= 3 {
+                            let mod_leaf = escape_ident(&ep.path.segments[n - 2].ident.to_string());
+                            let fn_name = escape_ident(&ep.path.segments[n - 1].ident.to_string());
+                            if mod_leaf == "String" && matches!(fn_name.as_str(), "from" | "new") {
+                                return Some("String".to_owned());
+                            }
+                            if let Some(ret) = self
+                                .index
+                                .method_ret(&ep.path.segments[n - 2].ident.to_string(), &fn_name)
+                                .or_else(|| self.index.mod_fn_ret(&mod_leaf, &fn_name))
+                            {
+                                return Some(ret.to_owned());
+                            }
                         }
                     }
                 }
@@ -329,9 +414,48 @@ impl Emitter {
             }
             Expr::MethodCall(mc) => {
                 let m = mc.method.to_string();
-                if let Some(recv_ty) = self.infer_simple_expr_type(&mc.receiver) {
+                if let Some(raw_recv_ty) = self.infer_simple_expr_type(&mc.receiver) {
+                    let recv_ty = self.index.resolve_type_alias(&raw_recv_ty).to_owned();
                     if let Some(ret) = self.index.method_ret(&recv_ty, &escape_ident(&m)) {
                         return Some(ret.to_owned());
+                    }
+                    if recv_ty.starts_with("Set<") && matches!(m.as_str(), "insert" | "remove") && mc.args.len() == 1 {
+                        return Some("bool".to_owned());
+                    }
+                    if recv_ty.starts_with("Map<") && m == "insert" && mc.args.len() == 2 {
+                        return extract_map_val_type(&recv_ty).map(|v| format!("Option<{v}>"));
+                    }
+                    if recv_ty.starts_with("Map<")
+                        && matches!(m.as_str(), "get" | "get_mut")
+                        && mc.args.len() == 1
+                    {
+                        return extract_map_val_type(&recv_ty).map(|v| format!("Option<{v}>"));
+                    }
+                    if matches!(recv_ty.as_str(), "str" | "String") {
+                        if matches!(
+                            m.as_str(),
+                            "trim_matches" | "trim_start_matches" | "trim_end_matches"
+                        ) && mc.args.len() == 1
+                        {
+                            return Some("str".to_owned());
+                        }
+                        if (matches!(m.as_str(), "to_lowercase" | "to_uppercase" | "to_owned")
+                            && mc.args.is_empty())
+                            || (m == "replace" && mc.args.len() == 2)
+                            || (m == "replacen" && mc.args.len() == 3)
+                            || (m == "repeat" && mc.args.len() == 1)
+                        {
+                            return Some("String".to_owned());
+                        }
+                    }
+                    if m == "pop" && mc.args.is_empty() && recv_ty.starts_with("Vec<") {
+                        return extract_elem_type(&recv_ty).map(|t| format!("Option<{t}>"));
+                    }
+                    if matches!(m.as_str(), "as_ref" | "as_mut")
+                        && mc.args.is_empty()
+                        && (recv_ty.starts_with("Option<") || recv_ty.starts_with("Result<"))
+                    {
+                        return Some(recv_ty);
                     }
                     if is_int_ty_name(&recv_ty)
                         && matches!(
@@ -370,6 +494,30 @@ impl Emitter {
                     {
                         return Some(recv_ty);
                     }
+                    if is_concrete_int_ty(&recv_ty)
+                        && matches!(
+                            m.as_str(),
+                            "checked_add" | "checked_sub" | "checked_mul" | "checked_div"
+                                | "checked_rem" | "checked_neg" | "checked_shl" | "checked_shr"
+                                | "checked_pow" | "checked_ilog2"
+                        )
+                    {
+                        return Some(format!("Option<{recv_ty}>"));
+                    }
+                    if m == "abs_diff" && mc.args.len() == 1 {
+                        if let Some(u) = unsigned_counterpart(&recv_ty) {
+                            return Some(u.to_owned());
+                        }
+                    }
+                    if matches!(m.as_str(), "to_ascii_lowercase" | "to_ascii_uppercase")
+                        && mc.args.is_empty()
+                        && matches!(recv_ty.as_str(), "u8" | "char")
+                    {
+                        return Some(recv_ty);
+                    }
+                    if matches!(m.as_str(), "ilog" | "ilog2" | "ilog10") && is_concrete_int_ty(&recv_ty) {
+                        return Some("u32".to_owned());
+                    }
                 }
                 if is_unambiguous_bool_method(&m) {
                     Some("bool".to_owned())
@@ -381,7 +529,11 @@ impl Emitter {
                 ) && mc.args.is_empty()
                 {
                     Some("u32".to_owned())
-                } else if matches!(m.as_str(), "to_string" | "to_ascii_lowercase" | "to_ascii_uppercase") {
+                } else if (m == "to_string" && mc.args.is_empty())
+                    || (matches!(m.as_str(), "to_ascii_lowercase" | "to_ascii_uppercase")
+                        && mc.args.is_empty()
+                        && matches!(self.infer_simple_expr_type(&mc.receiver).as_deref(), Some("str" | "String")))
+                {
                     Some("String".to_owned())
                 } else if matches!(m.as_str(), "as_str" | "trim" | "trim_start" | "trim_end") && mc.args.is_empty() {
                     Some("str".to_owned())
@@ -414,15 +566,17 @@ impl Emitter {
                     } else {
                         None
                     }
-                } else if matches!(m.as_str(), "get" | "first" | "last") {
+                } else if matches!(m.as_str(), "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut") {
                     let recv_ty = self.infer_simple_expr_type(&mc.receiver)?;
-                    if m == "get" && mc.args.len() != 1 {
+                    if matches!(m.as_str(), "get" | "get_mut") && mc.args.len() != 1 {
                         return None;
                     }
-                    if m != "get" && !mc.args.is_empty() {
+                    if !matches!(m.as_str(), "get" | "get_mut") && !mc.args.is_empty() {
                         return None;
                     }
                     extract_elem_type(&recv_ty).map(|t| format!("Option<{t}>"))
+                } else if m == "count" && mc.args.is_empty() && self.is_known_iterator_expr(&mc.receiver) {
+                    Some("usize".to_owned())
                 } else if m == "unwrap_or" && mc.args.len() == 1 {
                     self.infer_simple_expr_type(&mc.receiver)
                         .and_then(|t| extract_option_or_result_ok(&t).map(str::to_owned))
@@ -511,9 +665,12 @@ impl Emitter {
     }
 
     fn classify_not_operand(&self, expr: &Expr) -> NotKind {
-        match self.infer_simple_expr_type(expr).as_deref() {
-            Some("bool") => NotKind::Bool,
-            Some(t) if is_int_ty_name(t) => NotKind::Int,
+        let Some(ty) = self.infer_simple_expr_type(expr) else {
+            return NotKind::Unknown;
+        };
+        match self.index.resolve_type_alias(&ty) {
+            "bool" => NotKind::Bool,
+            t if is_int_ty_name(t) => NotKind::Int,
             _ => NotKind::Unknown,
         }
     }
@@ -800,7 +957,7 @@ impl Emitter {
             }
             Expr::Unsafe(eu) => {
                 let line = eu.unsafe_token.span.start().line;
-                let owner = self.current_fn.clone().unwrap_or_else(|| "expr".to_owned());
+                let owner = self.active_fn_name().unwrap_or("expr").to_owned();
                 let obs = analyze_unsafe_block(&eu.block, &owner, &mut self.obligation_counter);
                 self.flag("M_UNSAFE", line, "unsafe expression converted to trusted obligation comments");
                 self.uses_trusted = true;
@@ -842,14 +999,8 @@ impl Emitter {
                 let pat = self.render_pat(&ef.pat);
                 let iter = self.render_for_iter(&ef.expr);
                 self.push_type_scope();
-                let iter_safe_ref = !self.in_unsafe && self.is_proven_safe_iter_ref(&ef.expr);
-                if let (Pat::Ident(pi), Some(elem_ty)) = (ef.pat.as_ref(), self.infer_range_elem_type(&ef.expr)) {
-                    self.bind_local_type(escape_ident(&pi.ident.to_string()), elem_ty);
-                } else if iter_safe_ref {
-                    self.bind_pat_safe_refs(&ef.pat, true);
-                } else {
-                    self.bind_pat_shadow_types(&ef.pat);
-                }
+                let info = self.infer_for_iter_info(&ef.expr);
+                self.bind_for_pat(&ef.pat, &info);
                 let blk = self.render_block_isolated(&ef.body);
                 self.pop_type_scope();
                 format!("{label}for {pat} in {iter} {blk}")
@@ -859,38 +1010,7 @@ impl Emitter {
                 let val = self.render_expr(&el.expr);
                 format!("let {pat} = {val}")
             }
-            Expr::Closure(ec) => {
-                self.push_type_scope();
-                for p in &ec.inputs {
-                    self.bind_pat_shadow_types(p);
-                }
-                let params: Vec<String> = ec.inputs.iter().map(|p| self.render_closure_param(p)).collect();
-                let ret = match &ec.output {
-                    syn::ReturnType::Default => String::new(),
-                    syn::ReturnType::Type(_, ty) => format!(" -> {}", translate_type(ty, self.self_ty_name.as_deref()).text),
-                };
-                let saved_pending = std::mem::take(&mut self.pending_obligations);
-                let inner_body = self.render_expr(&ec.body);
-                let body = if matches!(ec.body.as_ref(), Expr::Assign(_))
-                    || inner_body.starts_with("let _ = ")
-                    || inner_body.starts_with("assert ")
-                    || (is_void_like_stmt(&ec.body)
-                        && !matches!(ec.body.as_ref(), Expr::Block(_) | Expr::Return(_) | Expr::Break(_) | Expr::Continue(_)))
-                {
-                    format!("{{ {inner_body} }}")
-                } else {
-                    inner_body
-                };
-                let leaked = std::mem::take(&mut self.pending_obligations);
-                self.pending_obligations = saved_pending;
-                self.pending_obligations.extend(leaked);
-                self.pop_type_scope();
-                if params.is_empty() {
-                    format!("||{ret} {body}")
-                } else {
-                    format!("|{}|{ret} {body}", params.join(", "))
-                }
-            }
+            Expr::Closure(ec) => self.render_closure_with_hint(ec, None),
             Expr::Macro(em) => self.render_macro(&em.mac, em.mac.bang_token.span.start().line),
             Expr::Await(ea) => {
                 let line = ea.await_token.span.start().line;
@@ -983,11 +1103,9 @@ impl Emitter {
     fn bind_let_cond_shadows(&mut self, cond: &Expr) {
         match cond {
             Expr::Let(el) => {
-                if !self.in_unsafe && self.is_proven_safe_ref_scrutinee(&el.expr) {
-                    self.bind_pat_safe_refs(&el.pat, true);
-                } else {
-                    self.bind_pat_safe_refs(&el.pat, false);
-                }
+                let scrut_ty = self.infer_simple_expr_type(&el.expr);
+                let safe_ref = !self.in_unsafe && self.is_proven_safe_ref_scrutinee(&el.expr);
+                self.bind_pat_safe_refs_typed(&el.pat, safe_ref, scrut_ty.as_deref());
             }
             Expr::Binary(eb) if matches!(eb.op, BinOp::And(_)) => {
                 self.bind_let_cond_shadows(&eb.left);
@@ -999,7 +1117,12 @@ impl Emitter {
         }
     }
 
-    fn bind_pat_safe_refs(&mut self, pat: &Pat, scrut_is_safe_ref: bool) {
+    fn bind_pat_safe_refs_typed(
+        &mut self,
+        pat: &Pat,
+        scrut_is_safe_ref: bool,
+        scrut_ty: Option<&str>,
+    ) {
         match pat {
             Pat::Type(pt) => {
                 if let Pat::Ident(pi) = pt.pat.as_ref() {
@@ -1013,79 +1136,320 @@ impl Emitter {
                     };
                     self.bind_local_info(escape_ident(&pi.ident.to_string()), ty, depth);
                 } else {
-                    self.bind_pat_safe_refs(&pt.pat, scrut_is_safe_ref);
+                    self.bind_pat_safe_refs_typed(&pt.pat, scrut_is_safe_ref, scrut_ty);
                 }
             }
             Pat::Ident(pi) => {
                 let name = escape_ident(&pi.ident.to_string());
                 if name != "_" {
+                    let ty = scrut_ty.unwrap_or("unknown");
+                    let ty_safe = self.is_safe_non_ptr_ty(ty);
                     let depth = if !self.in_unsafe
                         && pi.mutability.is_none()
+                        && ty_safe
                         && (scrut_is_safe_ref || pi.by_ref.is_some())
                     {
                         1
                     } else {
                         0
                     };
-                    self.bind_local_info(name, "unknown", depth);
+                    self.bind_local_info(name, ty.to_owned(), depth);
                 }
                 if let Some((_, sub)) = &pi.subpat {
-                    self.bind_pat_safe_refs(sub, scrut_is_safe_ref);
+                    self.bind_pat_safe_refs_typed(sub, scrut_is_safe_ref, scrut_ty);
                 }
             }
             Pat::Tuple(pt) => {
-                for e in &pt.elems {
-                    self.bind_pat_safe_refs(e, scrut_is_safe_ref);
+                let elem_tys: Option<Vec<String>> = scrut_ty
+                    .map(|t| self.index.resolve_type_alias(t))
+                    .and_then(split_tuple_types)
+                    .map(|v| v.into_iter().map(str::to_owned).collect());
+                for (i, e) in pt.elems.iter().enumerate() {
+                    let ety = elem_tys.as_ref().and_then(|v| v.get(i).map(String::as_str));
+                    self.bind_pat_safe_refs_typed(e, scrut_is_safe_ref, ety);
                 }
             }
             Pat::TupleStruct(pts) => {
-                for e in &pts.elems {
-                    self.bind_pat_safe_refs(e, scrut_is_safe_ref);
+                let segs = pts.path.segments.len();
+                let last_seg = pts.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
+                let prev_seg = (segs >= 2).then(|| pts.path.segments[segs - 2].ident.to_string());
+                let resolved_scrut = scrut_ty.map(|t| self.index.resolve_type_alias(t).to_owned());
+                let is_opt_or_res_ok = pts.elems.len() == 1
+                    && ((last_seg == "Some"
+                        && matches!(prev_seg.as_deref(), None | Some("Option"))
+                        && resolved_scrut.as_deref().is_some_and(|t| t.starts_with("Option<")))
+                        || (last_seg == "Ok"
+                            && matches!(prev_seg.as_deref(), None | Some("Result"))
+                            && resolved_scrut.as_deref().is_some_and(|t| t.starts_with("Result<"))));
+                if is_opt_or_res_ok {
+                    let payload_ty = resolved_scrut
+                        .as_deref()
+                        .and_then(extract_option_or_result_ok)
+                        .map(str::to_owned);
+                    let payload_safe = payload_ty
+                        .as_deref()
+                        .is_some_and(|t| self.is_safe_non_ptr_ty(t));
+                    self.bind_pat_safe_refs_typed(
+                        &pts.elems[0],
+                        scrut_is_safe_ref && payload_safe,
+                        payload_ty.as_deref(),
+                    );
+                    return;
+                }
+                let variant_owner = if segs >= 2 {
+                    let first = pts.path.segments[segs - 2].ident.to_string();
+                    let second = escape_ident(&pts.path.segments[segs - 1].ident.to_string());
+                    let owner = if first == "Self" {
+                        self.self_ty_name.clone()
+                    } else {
+                        Some(first)
+                    };
+                    owner.map(|o| (o, second))
+                } else {
+                    None
+                };
+                for (i, e) in pts.elems.iter().enumerate() {
+                    let fty = variant_owner
+                        .as_ref()
+                        .and_then(|(o, v)| self.index.enum_variant_field(o, v, i))
+                        .map(str::to_owned);
+                    let fdepth = variant_owner
+                        .as_ref()
+                        .map_or(0, |(o, v)| self.index.enum_variant_ref_depth(o, v, i));
+                    if let (Pat::Ident(pi), Some(ty)) = (e, fty.as_deref()) {
+                        let name = escape_ident(&pi.ident.to_string());
+                        if name != "_" {
+                            let depth = if !self.in_unsafe
+                                && pi.mutability.is_none()
+                                && self.is_safe_non_ptr_ty(ty)
+                            {
+                                if scrut_is_safe_ref || pi.by_ref.is_some() {
+                                    1.max(fdepth)
+                                } else {
+                                    fdepth
+                                }
+                            } else {
+                                0
+                            };
+                            self.bind_local_info(name, ty.to_owned(), depth);
+                            if let Some((_, sub)) = &pi.subpat {
+                                self.bind_pat_safe_refs_typed(sub, scrut_is_safe_ref && depth > 0, Some(ty));
+                            }
+                            continue;
+                        }
+                    }
+                    self.bind_pat_safe_refs_typed(e, false, fty.as_deref());
                 }
             }
             Pat::Struct(ps) => {
+                let segs = ps.path.segments.len();
                 for f in &ps.fields {
-                    self.bind_pat_safe_refs(&f.pat, scrut_is_safe_ref);
+                    let (fty, fdepth): (Option<String>, usize) = match &f.member {
+                        Member::Named(id) => {
+                            let fname = escape_ident(&id.to_string());
+                            if segs >= 2 {
+                                let prev = ps.path.segments[segs - 2].ident.to_string();
+                                let last = escape_ident(&ps.path.segments[segs - 1].ident.to_string());
+                                let owner = if prev == "Self" {
+                                    self.self_ty_name.as_deref()
+                                } else {
+                                    Some(prev.as_str())
+                                };
+                                if let Some(ety) = owner.and_then(|o| self.index.enum_struct_field(o, &last, &fname)) {
+                                    let d = owner.map_or(0, |o| self.index.enum_struct_ref_depth(o, &last, &fname));
+                                    (Some(ety.to_owned()), d)
+                                } else {
+                                    let sowner = if last == "Self" {
+                                        self.self_ty_name.as_deref()
+                                    } else {
+                                        Some(last.as_str())
+                                    };
+                                    let sty = sowner.and_then(|o| self.index.field_type(o, &fname)).map(str::to_owned);
+                                    let d = sowner.map_or(0, |o| self.index.field_ref_depth(o, &fname));
+                                    (sty, d)
+                                }
+                            } else if segs == 1 {
+                                let first = ps.path.segments[0].ident.to_string();
+                                let owner = if first == "Self" {
+                                    self.self_ty_name.as_deref()
+                                } else {
+                                    Some(first.as_str())
+                                };
+                                let sty = owner.and_then(|o| self.index.field_type(o, &fname)).map(str::to_owned);
+                                let d = owner.map_or(0, |o| self.index.field_ref_depth(o, &fname));
+                                (sty, d)
+                            } else {
+                                (None, 0)
+                            }
+                        }
+                        Member::Unnamed(_) => (None, 0),
+                    };
+                    if let (Pat::Ident(pi), Some(ty)) = (f.pat.as_ref(), fty.as_deref()) {
+                        let name = escape_ident(&pi.ident.to_string());
+                        if name != "_" {
+                            let depth = if !self.in_unsafe
+                                && pi.mutability.is_none()
+                                && self.is_safe_non_ptr_ty(ty)
+                            {
+                                if scrut_is_safe_ref || pi.by_ref.is_some() {
+                                    1.max(fdepth)
+                                } else {
+                                    fdepth
+                                }
+                            } else {
+                                0
+                            };
+                            self.bind_local_info(name, ty.to_owned(), depth);
+                            if let Some((_, sub)) = &pi.subpat {
+                                self.bind_pat_safe_refs_typed(sub, scrut_is_safe_ref && depth > 0, Some(ty));
+                            }
+                            continue;
+                        }
+                    }
+                    self.bind_pat_safe_refs_typed(&f.pat, false, fty.as_deref());
                 }
             }
             Pat::Slice(ps) => {
+                let elem_ty = scrut_ty
+                    .map(|t| self.index.resolve_type_alias(t))
+                    .and_then(extract_elem_type)
+                    .map(str::to_owned);
                 for e in &ps.elems {
-                    self.bind_pat_safe_refs(e, scrut_is_safe_ref);
+                    self.bind_pat_safe_refs_typed(e, scrut_is_safe_ref, elem_ty.as_deref());
                 }
             }
             Pat::Or(po) => {
                 for c in &po.cases {
-                    self.bind_pat_safe_refs(c, scrut_is_safe_ref);
+                    self.bind_pat_safe_refs_typed(c, scrut_is_safe_ref, scrut_ty);
                 }
             }
-            Pat::Reference(pr) => self.bind_pat_safe_refs(&pr.pat, false),
-            Pat::Paren(pp) => self.bind_pat_safe_refs(&pp.pat, scrut_is_safe_ref),
+            Pat::Reference(pr) => self.bind_pat_safe_refs_typed(&pr.pat, false, scrut_ty),
+            Pat::Paren(pp) => self.bind_pat_safe_refs_typed(&pp.pat, scrut_is_safe_ref, scrut_ty),
             _ => {}
         }
     }
 
     fn is_proven_safe_ref_scrutinee(&self, expr: &Expr) -> bool {
+        if self.in_unsafe {
+            return false;
+        }
         match unwrap_parens(expr) {
             Expr::Reference(er) => self.is_positively_non_raw(&er.expr),
             Expr::Path(ep) if ep.qself.is_none() && ep.path.segments.len() == 1 => {
                 let name = escape_ident(&ep.path.segments[0].ident.to_string());
-                self.lookup_local_info(&name).is_some_and(|i| {
-                    i.safe_ref_depth > 0 && !i.ty.starts_with("Ptr<") && !i.ty.starts_with("MutPtr<")
-                })
+                self.lookup_local_info(&name)
+                    .is_some_and(|i| i.safe_ref_depth > 0 && self.is_safe_non_ptr_ty(&i.ty))
+            }
+            Expr::Field(ef) => {
+                let Some(base_ty) = self.infer_simple_expr_type(&ef.base) else {
+                    return false;
+                };
+                let resolved = self.index.resolve_type_alias(&base_ty);
+                if !self.is_safe_non_ptr_ty(resolved) {
+                    return false;
+                }
+                match &ef.member {
+                    Member::Named(id) => {
+                        let fname = escape_ident(&id.to_string());
+                        if self.index.field_ref_depth(resolved, &fname) > 0 {
+                            return true;
+                        }
+                        self.safe_ref_depth_of_expr(&ef.base) > 0
+                            && self
+                                .index
+                                .field_type(resolved, &fname)
+                                .is_some_and(|t| self.is_safe_non_ptr_ty(t))
+                    }
+                    Member::Unnamed(idx) => {
+                        if self.index.tuple_field_ref_depth(resolved, idx.index as usize) > 0 {
+                            return true;
+                        }
+                        self.safe_ref_depth_of_expr(&ef.base) > 0
+                            && self
+                                .index
+                                .tuple_field_type(resolved, idx.index as usize)
+                                .is_some_and(|t| self.is_safe_non_ptr_ty(t))
+                    }
+                }
+            }
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                let Some(raw_recv) = self.infer_simple_expr_type(&mc.receiver) else {
+                    return false;
+                };
+                let recv = self.index.resolve_type_alias(&raw_recv);
+                if matches!(m.as_str(), "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut")
+                    && is_known_safe_container(recv)
+                {
+                    let elem = extract_map_val_type(recv).or_else(|| extract_elem_type(recv));
+                    return elem.is_some_and(|e| self.is_safe_non_ptr_ty(e));
+                }
+                if matches!(m.as_str(), "as_ref" | "as_mut")
+                    && mc.args.is_empty()
+                    && (recv.starts_with("Option<") || recv.starts_with("Result<"))
+                {
+                    let inner = extract_option_or_result_ok(recv);
+                    return inner.is_some_and(|e| self.is_safe_non_ptr_ty(e));
+                }
+                false
             }
             _ => false,
         }
     }
 
-    fn is_proven_safe_iter_ref(&self, expr: &Expr) -> bool {
-        match unwrap_parens(expr) {
-            Expr::Reference(er) => self
-                .infer_simple_expr_type(&er.expr)
-                .is_some_and(|t| is_known_safe_container(&t)),
-            Expr::MethodCall(mc) if mc.args.is_empty() && mc.method == "iter" => self
-                .infer_simple_expr_type(&mc.receiver)
-                .is_some_and(|t| is_known_safe_container(&t)),
-            _ => false,
+    fn infer_iter_closure_hint(&self, expr: &Expr) -> Option<ForIterInfo> {
+        if self.in_unsafe {
+            return None;
+        }
+        let info = self.infer_for_iter_info(expr);
+        (!matches!(info, ForIterInfo::Unknown)).then_some(info)
+    }
+
+    fn render_closure_with_hint(
+        &mut self,
+        ec: &syn::ExprClosure,
+        param_hint: Option<ForIterInfo>,
+    ) -> String {
+        self.push_type_scope();
+        for (idx, p) in ec.inputs.iter().enumerate() {
+            if idx == 0 && ec.inputs.len() == 1 {
+                if let Some(ref hint) = param_hint {
+                    self.bind_for_pat(p, hint);
+                    continue;
+                }
+            }
+            self.bind_pat_shadow_types(p);
+        }
+        let params: Vec<String> = ec.inputs.iter().map(|p| self.render_closure_param(p)).collect();
+        let ret = match &ec.output {
+            syn::ReturnType::Default => String::new(),
+            syn::ReturnType::Type(_, ty) => {
+                format!(" -> {}", translate_type(ty, self.self_ty_name.as_deref()).text)
+            }
+        };
+        let saved_pending = std::mem::take(&mut self.pending_obligations);
+        let inner_body = self.render_expr(&ec.body);
+        let body = if matches!(ec.body.as_ref(), Expr::Assign(_))
+            || inner_body.starts_with("let _ = ")
+            || inner_body.starts_with("assert ")
+            || (is_void_like_stmt(&ec.body)
+                && !matches!(
+                    ec.body.as_ref(),
+                    Expr::Block(_) | Expr::Return(_) | Expr::Break(_) | Expr::Continue(_)
+                ))
+        {
+            format!("{{ {inner_body} }}")
+        } else {
+            inner_body
+        };
+        let leaked = std::mem::take(&mut self.pending_obligations);
+        self.pending_obligations = saved_pending;
+        self.pending_obligations.extend(leaked);
+        self.pop_type_scope();
+        if params.is_empty() {
+            format!("||{ret} {body}")
+        } else {
+            format!("|{}|{ret} {body}", params.join(", "))
         }
     }
 
@@ -1093,10 +1457,7 @@ impl Emitter {
         let Some(ty) = self.infer_simple_expr_type(expr) else {
             return false;
         };
-        ty != "unknown"
-            && !ty.starts_with("Ptr<")
-            && !ty.starts_with("MutPtr<")
-            && !ty.contains("Ptr<")
+        self.is_safe_non_ptr_ty(&ty)
     }
 
     fn render_if_expr(&mut self, ei: &ExprIf) -> String {
@@ -1141,6 +1502,51 @@ impl Emitter {
                 self.pending_obligations = saved_pending;
                 self.pending_obligations.extend(leaked);
                 return format!("{{ let mut {res} = None; {then_chain}; match {res} {{ Some({val_name}) => {val_name}, None => {else_s} }} }}");
+            }
+        }
+        if let Expr::Let(el) = unwrap_parens(&ei.cond) {
+            if pat_has_slice(&el.pat) && can_lower_slice_arm_pat(&el.pat) {
+                let else_expr = match &ei.else_branch {
+                    Some((_, eb)) => (**eb).clone(),
+                    None => syn::parse_quote!(()),
+                };
+                let then_block = ei.then_branch.clone();
+                let synth_match = ExprMatch {
+                    attrs: Vec::new(),
+                    match_token: syn::Token![match](ei.if_token.span),
+                    expr: el.expr.clone(),
+                    brace_token: syn::token::Brace(ei.then_branch.brace_token.span.join()),
+                    arms: vec![
+                        syn::Arm {
+                            attrs: Vec::new(),
+                            pat: (*el.pat).clone(),
+                            guard: None,
+                            fat_arrow_token: syn::Token![=>](ei.if_token.span),
+                            body: Box::new(Expr::Block(syn::ExprBlock {
+                                attrs: Vec::new(),
+                                label: None,
+                                block: then_block,
+                            })),
+                            comma: Some(syn::Token![,](ei.if_token.span)),
+                        },
+                        syn::Arm {
+                            attrs: Vec::new(),
+                            pat: Pat::Wild(syn::PatWild {
+                                attrs: Vec::new(),
+                                underscore_token: syn::Token![_](ei.if_token.span),
+                            }),
+                            guard: None,
+                            fat_arrow_token: syn::Token![=>](ei.if_token.span),
+                            body: Box::new(else_expr),
+                            comma: None,
+                        },
+                    ],
+                };
+                if let Some(rendered) =
+                    self.try_render_slice_match_expr(&synth_match, ei.else_branch.is_none())
+                {
+                    return rendered;
+                }
             }
         }
         let cond = self.render_no_struct_cond(&ei.cond);
@@ -1199,6 +1605,10 @@ impl Emitter {
     }
 
     fn render_match_expr(&mut self, em: &ExprMatch) -> String {
+        if let Some(rendered) = self.try_render_slice_match_expr(em, false) {
+            return rendered;
+        }
+        let scrut_ty = self.infer_simple_expr_type(&em.expr);
         let scrut_safe_ref = !self.in_unsafe && self.is_proven_safe_ref_scrutinee(&em.expr);
         let scrut = self.render_no_struct_cond(&em.expr);
         let mut s = format!("match {scrut} {{\n");
@@ -1212,7 +1622,7 @@ impl Emitter {
             s.push_str(&self.indent_str());
             s.push_str(&self.render_pat(&arm.pat));
             self.push_type_scope();
-            self.bind_pat_safe_refs(&arm.pat, scrut_safe_ref);
+            self.bind_pat_safe_refs_typed(&arm.pat, scrut_safe_ref, scrut_ty.as_deref());
             let saved_pending = std::mem::take(&mut self.pending_obligations);
             if let Some((_, guard)) = &arm.guard {
                 s.push_str(" if ");
@@ -1365,7 +1775,24 @@ impl Emitter {
         } else {
             raw_recv
         };
-        let args = self.render_call_args(&emc.args);
+        let iter_closure_hint = if emc.args.len() == 1
+            && matches!(emc.args.first(), Some(Expr::Closure(_)))
+            && matches!(
+                method.as_str(),
+                "any" | "all" | "find" | "filter" | "map" | "filter_map"
+                    | "position" | "rposition" | "for_each" | "flat_map"
+                    | "take_while" | "skip_while" | "partition"
+            )
+        {
+            self.infer_iter_closure_hint(&emc.receiver)
+        } else {
+            None
+        };
+        let args = if let (Some(hint), Some(Expr::Closure(cl))) = (iter_closure_hint, emc.args.first()) {
+            vec![self.render_closure_with_hint(cl, Some(hint))]
+        } else {
+            self.render_call_args(&emc.args)
+        };
         let targs = match &emc.turbofish {
             Some(tf) => {
                 let (rendered, note) = translate_path_args(
@@ -1423,7 +1850,10 @@ impl Emitter {
             inner
         };
         let target = translate_type(ty, self.self_ty_name.as_deref()).text;
-        let src_ty = self.infer_simple_expr_type(expr);
+        let raw_src_ty = self.infer_simple_expr_type(expr);
+        let src_ty = raw_src_ty
+            .as_deref()
+            .map(|s| self.index.resolve_type_alias(s).to_owned());
         match target.as_str() {
             "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
             | "u128" | "usize" | "f32" | "f64" | "char" => {
@@ -1444,13 +1874,21 @@ impl Emitter {
                 }
                 let widening_safe = int_lit_fits_target(expr, &target)
                     || src_ty.as_deref().is_some_and(|s| is_widening_cast_safe(s, &target));
-                if !widening_safe {
-                    self.flag(
-                        "M_LOSSY_CAST",
-                        line,
-                        format!("Rust `as {target}` may wrap/truncate, whereas Slime `.to_{target}()` traps on overflow"),
-                    );
+                if widening_safe {
+                    return format!("{wrapped}.to_{target}()");
                 }
+                // Slime's `.wrapping_to_<T>()` matches Rust's exact two's-complement `as`
+                // semantics for all concrete integer-to-integer conversions across W32/W64.
+                if is_concrete_int_ty(&target)
+                    && src_ty.as_deref().is_some_and(is_concrete_int_ty)
+                {
+                    return format!("{wrapped}.wrapping_to_{target}()");
+                }
+                self.flag(
+                    "M_LOSSY_CAST",
+                    line,
+                    format!("Rust `as {target}` may wrap/truncate, whereas Slime `.to_{target}()` traps on overflow"),
+                );
                 format!("{wrapped}.to_{target}()")
             }
             _ if target.starts_with("Ptr<") || target.starts_with("MutPtr<") => {
@@ -1575,6 +2013,39 @@ impl Emitter {
             }
             "matches" => {
                 if let Ok(m) = syn::parse2::<MatchesArgs>(mac.tokens.clone()) {
+                    if pat_has_slice(&m.pat) && can_lower_slice_arm_pat(&m.pat) {
+                        let synth_span = mac.bang_token.span;
+                        let synth_match = ExprMatch {
+                            attrs: Vec::new(),
+                            match_token: syn::Token![match](synth_span),
+                            expr: Box::new(m.expr.clone()),
+                            brace_token: syn::token::Brace(synth_span),
+                            arms: vec![
+                                syn::Arm {
+                                    attrs: Vec::new(),
+                                    pat: m.pat.clone(),
+                                    guard: m.guard.clone().map(|g| (syn::Token![if](synth_span), Box::new(g))),
+                                    fat_arrow_token: syn::Token![=>](synth_span),
+                                    body: Box::new(syn::parse_quote!(true)),
+                                    comma: Some(syn::Token![,](synth_span)),
+                                },
+                                syn::Arm {
+                                    attrs: Vec::new(),
+                                    pat: Pat::Wild(syn::PatWild {
+                                        attrs: Vec::new(),
+                                        underscore_token: syn::Token![_](synth_span),
+                                    }),
+                                    guard: None,
+                                    fat_arrow_token: syn::Token![=>](synth_span),
+                                    body: Box::new(syn::parse_quote!(false)),
+                                    comma: None,
+                                },
+                            ],
+                        };
+                        if let Some(rendered) = self.try_render_slice_match_expr(&synth_match, false) {
+                            return rendered;
+                        }
+                    }
                     let expr_s = self.render_no_struct_cond(&m.expr);
                     let pat_s = self.render_pat(&m.pat);
                     let guard_s = m
@@ -1953,6 +2424,725 @@ fn unify_int_type(a: Option<String>, b: Option<String>) -> Option<String> {
     }
 }
 
+fn is_concrete_int_ty(ty: &str) -> bool {
+    matches!(
+        ty,
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+    )
+}
+
+fn unsigned_counterpart(ty: &str) -> Option<&'static str> {
+    match ty {
+        "i8" | "u8" => Some("u8"),
+        "i16" | "u16" => Some("u16"),
+        "i32" | "u32" => Some("u32"),
+        "i64" | "u64" => Some("u64"),
+        "i128" | "u128" => Some("u128"),
+        "isize" | "usize" => Some("usize"),
+        _ => None,
+    }
+}
+
+fn pat_has_slice(pat: &Pat) -> bool {
+    match pat {
+        Pat::Slice(_) => true,
+        Pat::Tuple(pt) => pt.elems.iter().any(pat_has_slice),
+        Pat::TupleStruct(pts) => pts.elems.iter().any(pat_has_slice),
+        Pat::Struct(ps) => ps.fields.iter().any(|f| pat_has_slice(&f.pat)),
+        Pat::Or(po) => po.cases.iter().any(pat_has_slice),
+        Pat::Reference(pr) => pat_has_slice(&pr.pat),
+        Pat::Paren(pp) => pat_has_slice(&pp.pat),
+        Pat::Type(pt) => pat_has_slice(&pt.pat),
+        Pat::Ident(pi) => pi.subpat.as_ref().is_some_and(|(_, s)| pat_has_slice(s)),
+        _ => false,
+    }
+}
+
+fn unwrap_pat_wrappers(mut pat: &Pat) -> &Pat {
+    loop {
+        match pat {
+            Pat::Reference(pr) => pat = &pr.pat,
+            Pat::Paren(pp) => pat = &pp.pat,
+            Pat::Type(pt) => pat = &pt.pat,
+            _ => return pat,
+        }
+    }
+}
+
+struct SubIfLet {
+    pat: String,
+    access: String,
+    binds: Vec<(bool, String)>,
+}
+
+struct SliceChecks {
+    conds: Vec<String>,
+    bindings: Vec<(bool, String, String)>,
+    sub_if_lets: Vec<SubIfLet>,
+}
+
+struct SliceSplit<'a> {
+    prefix: &'a [Pat],
+    rest_binding: Option<(bool, String)>,
+    suffix: &'a [Pat],
+}
+
+fn is_ident_rest_pat(pat: &Pat) -> Option<(bool, String)> {
+    match unwrap_pat_wrappers(pat) {
+        Pat::Ident(pi)
+            if pi
+                .subpat
+                .as_ref()
+                .is_some_and(|(_, s)| matches!(unwrap_pat_wrappers(s), Pat::Rest(_))) =>
+        {
+            Some((pi.mutability.is_some(), escape_ident(&pi.ident.to_string())))
+        }
+        _ => None,
+    }
+}
+
+fn split_slice_elems<'a>(elems: &'a [Pat]) -> Option<SliceSplit<'a>> {
+    let mut rest_idx = None;
+    let mut rest_binding = None;
+    for (i, el) in elems.iter().enumerate() {
+        if matches!(unwrap_pat_wrappers(el), Pat::Rest(_)) {
+            if rest_idx.is_some() {
+                return None;
+            }
+            rest_idx = Some(i);
+        } else if let Some((is_mut, name)) = is_ident_rest_pat(el) {
+            if rest_idx.is_some() {
+                return None;
+            }
+            rest_idx = Some(i);
+            if name != "_" {
+                rest_binding = Some((is_mut, name));
+            }
+        }
+    }
+    if let Some(ri) = rest_idx {
+        Some(SliceSplit {
+            prefix: &elems[..ri],
+            rest_binding,
+            suffix: &elems[ri + 1..],
+        })
+    } else {
+        Some(SliceSplit {
+            prefix: elems,
+            rest_binding: None,
+            suffix: &[],
+        })
+    }
+}
+
+fn is_supported_sub_pat_leaf(pat: &Pat) -> bool {
+    match unwrap_pat_wrappers(pat) {
+        Pat::Wild(_) | Pat::Rest(_) | Pat::Lit(_) | Pat::Path(_) => true,
+        Pat::Ident(pi) => pi.subpat.is_none(),
+        _ => false,
+    }
+}
+
+fn is_supported_struct_or_tuple_struct_pat(pat: &Pat) -> bool {
+    match unwrap_pat_wrappers(pat) {
+        Pat::TupleStruct(pts) => {
+            !pts.elems.iter().any(pat_has_slice) && pts.elems.iter().all(is_supported_sub_pat_leaf)
+        }
+        Pat::Struct(ps) => {
+            !ps.fields.iter().any(|f| pat_has_slice(&f.pat))
+                && ps.fields.iter().all(|f| is_supported_sub_pat_leaf(&f.pat))
+        }
+        _ => false,
+    }
+}
+
+fn is_supported_slice_elem(pat: &Pat) -> bool {
+    match unwrap_pat_wrappers(pat) {
+        Pat::Wild(_) | Pat::Lit(_) | Pat::Path(_) => true,
+        Pat::Ident(pi) => match &pi.subpat {
+            None => true,
+            Some((_, sub)) => is_supported_struct_or_tuple_struct_pat(sub),
+        },
+        Pat::TupleStruct(_) | Pat::Struct(_) => is_supported_struct_or_tuple_struct_pat(pat),
+        _ => false,
+    }
+}
+
+fn can_lower_slice_arm_pat(pat: &Pat) -> bool {
+    match unwrap_pat_wrappers(pat) {
+        Pat::Slice(ps) => {
+            let elems: Vec<Pat> = ps.elems.iter().cloned().collect();
+            split_slice_elems(&elems).is_some_and(|sp| {
+                sp.prefix.iter().all(is_supported_slice_elem)
+                    && sp.suffix.iter().all(is_supported_slice_elem)
+            })
+        }
+        Pat::TupleStruct(pts) if pts.elems.len() == 1 && pat_has_slice(&pts.elems[0]) => {
+            matches!(unwrap_pat_wrappers(&pts.elems[0]), Pat::Slice(_))
+                && can_lower_slice_arm_pat(&pts.elems[0])
+        }
+        Pat::Tuple(pt) if pat_has_slice(pat) => pt.elems.iter().all(|el| {
+            if pat_has_slice(el) {
+                matches!(unwrap_pat_wrappers(el), Pat::Slice(_)) && can_lower_slice_arm_pat(el)
+            } else {
+                true
+            }
+        }),
+        other if pat_has_slice(other) => false,
+        _ => true,
+    }
+}
+
+fn pat_has_duplicate_bindings(pat: &Pat) -> bool {
+    fn walk(p: &Pat, seen: &mut std::collections::BTreeSet<String>) -> bool {
+        match unwrap_pat_wrappers(p) {
+            Pat::Ident(pi) => {
+                let name = escape_ident(&pi.ident.to_string());
+                if name != "_" && !seen.insert(name) {
+                    return true;
+                }
+                pi.subpat.as_ref().is_some_and(|(_, s)| walk(s, seen))
+            }
+            Pat::Slice(ps) => ps.elems.iter().any(|e| walk(e, seen)),
+            Pat::TupleStruct(pts) => pts.elems.iter().any(|e| walk(e, seen)),
+            Pat::Struct(ps) => ps.fields.iter().any(|f| walk(&f.pat, seen)),
+            Pat::Tuple(pt) => pt.elems.iter().any(|e| walk(e, seen)),
+            _ => false,
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    walk(pat, &mut seen)
+}
+
+impl Emitter {
+    fn is_plain_binding_ident(&self, pi: &syn::PatIdent) -> bool {
+        if pi.subpat.is_some() {
+            return false;
+        }
+        let raw = pi.ident.to_string();
+        if raw == "_" {
+            return true;
+        }
+        // Rust parses unit enum variants (`None`, `Foo`) and `const` items as
+        // single-segment `Pat::Ident`; route them through `match` instead of `let`.
+        if raw == "None" || raw.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return false;
+        }
+        let escaped = escape_ident(&raw);
+        !self.index.const_types.contains_key(&escaped)
+            && !self.index.const_types.contains_key(&raw)
+    }
+
+    fn fresh_slice_tmp(&self, base: &str, avoid: &[&str]) -> String {
+        let mut cand = base.to_owned();
+        let mut n = 1usize;
+        while avoid.contains(&cand.as_str()) || self.lookup_local_info(&cand).is_some() {
+            cand = format!("{base}_{n}");
+            n += 1;
+        }
+        cand
+    }
+
+    fn collect_pat_bound_names(pat: &Pat, out: &mut Vec<String>) {
+        match unwrap_pat_wrappers(pat) {
+            Pat::Ident(pi) => {
+                let name = escape_ident(&pi.ident.to_string());
+                if name != "_" {
+                    out.push(name);
+                }
+                if let Some((_, sub)) = &pi.subpat {
+                    Self::collect_pat_bound_names(sub, out);
+                }
+            }
+            Pat::Slice(ps) => {
+                for e in &ps.elems {
+                    Self::collect_pat_bound_names(e, out);
+                }
+            }
+            Pat::TupleStruct(pts) => {
+                for e in &pts.elems {
+                    Self::collect_pat_bound_names(e, out);
+                }
+            }
+            Pat::Struct(ps) => {
+                for f in &ps.fields {
+                    Self::collect_pat_bound_names(&f.pat, out);
+                }
+            }
+            Pat::Tuple(pt) => {
+                for e in &pt.elems {
+                    Self::collect_pat_bound_names(e, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_pat_bound_ident_mut(pat: &Pat, out: &mut Vec<(bool, String)>) {
+        match unwrap_pat_wrappers(pat) {
+            Pat::Ident(pi) => {
+                let name = escape_ident(&pi.ident.to_string());
+                if name != "_" {
+                    out.push((pi.mutability.is_some(), name));
+                }
+                if let Some((_, sub)) = &pi.subpat {
+                    Self::collect_pat_bound_ident_mut(sub, out);
+                }
+            }
+            Pat::Slice(ps) => {
+                for e in &ps.elems {
+                    Self::collect_pat_bound_ident_mut(e, out);
+                }
+            }
+            Pat::TupleStruct(pts) => {
+                for e in &pts.elems {
+                    Self::collect_pat_bound_ident_mut(e, out);
+                }
+            }
+            Pat::Struct(ps) => {
+                for f in &ps.fields {
+                    Self::collect_pat_bound_ident_mut(&f.pat, out);
+                }
+            }
+            Pat::Tuple(pt) => {
+                for e in &pt.elems {
+                    Self::collect_pat_bound_ident_mut(e, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn build_slice_checks(&mut self, scrut: &str, ps: &syn::PatSlice) -> Option<SliceChecks> {
+        let elems: Vec<Pat> = ps.elems.iter().cloned().collect();
+        let sp = split_slice_elems(&elems)?;
+        if !sp.prefix.iter().all(is_supported_slice_elem)
+            || !sp.suffix.iter().all(is_supported_slice_elem)
+        {
+            return None;
+        }
+        let has_rest = elems
+            .iter()
+            .any(|e| matches!(unwrap_pat_wrappers(e), Pat::Rest(_)) || is_ident_rest_pat(e).is_some());
+        let mut conds = Vec::new();
+        let plen = sp.prefix.len();
+        let slen = sp.suffix.len();
+        if has_rest {
+            if plen + slen > 0 {
+                conds.push(format!("{scrut}.len() >= {}usize", plen + slen));
+            }
+        } else {
+            conds.push(format!("{scrut}.len() == {plen}usize"));
+        }
+        let mut bindings = Vec::new();
+        let mut sub_if_lets = Vec::new();
+        let mut push_elem = |this: &mut Self, elem: &Pat, access: String| match unwrap_pat_wrappers(elem) {
+            Pat::Wild(_) => {}
+            Pat::Lit(pl) => conds.push(format!("{access} == {}", this.render_lit(&pl.lit))),
+            Pat::Path(pp) => {
+                let p = translate_expr_path(&pp.path, this.self_ty_name.as_deref()).0;
+                conds.push(format!("match {access} {{ {p} => true, _ => false }}"));
+            }
+            Pat::Ident(pi) if this.is_plain_binding_ident(pi) => {
+                let name = escape_ident(&pi.ident.to_string());
+                if name != "_" {
+                    bindings.push((pi.mutability.is_some(), name, access));
+                }
+            }
+            Pat::Ident(pi) if pi.subpat.is_some() => {
+                let name = escape_ident(&pi.ident.to_string());
+                let (_, sub) = pi.subpat.as_ref().expect("checked is_some");
+                let p = this.render_pat(sub);
+                let mut sub_binds = Vec::new();
+                Self::collect_pat_bound_ident_mut(sub, &mut sub_binds);
+                if name != "_" {
+                    bindings.push((pi.mutability.is_some(), name.clone(), access));
+                    sub_if_lets.push(SubIfLet {
+                        pat: p,
+                        access: name,
+                        binds: sub_binds,
+                    });
+                } else {
+                    sub_if_lets.push(SubIfLet {
+                        pat: p,
+                        access,
+                        binds: sub_binds,
+                    });
+                }
+            }
+            Pat::Ident(_) | Pat::TupleStruct(_) | Pat::Struct(_) => {
+                let p = this.render_pat(elem);
+                let mut sub_binds = Vec::new();
+                Self::collect_pat_bound_ident_mut(elem, &mut sub_binds);
+                sub_if_lets.push(SubIfLet {
+                    pat: p,
+                    access,
+                    binds: sub_binds,
+                });
+            }
+            _ => {}
+        };
+        for (i, elem) in sp.prefix.iter().enumerate() {
+            push_elem(self, elem, format!("{scrut}[{i}usize]"));
+        }
+        for (j, elem) in sp.suffix.iter().enumerate() {
+            let off = slen - j;
+            push_elem(self, elem, format!("{scrut}[{scrut}.len() - {off}usize]"));
+        }
+        drop(push_elem);
+        if let Some((is_mut, rname)) = sp.rest_binding {
+            let slice_expr = if slen == 0 {
+                format!("{scrut}[{plen}usize..{scrut}.len()]")
+            } else {
+                format!("{scrut}[{plen}usize..({scrut}.len() - {slen}usize)]")
+            };
+            bindings.push((is_mut, rname, slice_expr));
+        }
+        Some(SliceChecks {
+            conds,
+            bindings,
+            sub_if_lets,
+        })
+    }
+
+    fn try_emit_slice_let_else(
+        &mut self,
+        local: &syn::Local,
+        init: &syn::LocalInit,
+        diverge: &Expr,
+        line: usize,
+    ) -> bool {
+        if !pat_has_slice(&local.pat)
+            || !can_lower_slice_arm_pat(&local.pat)
+            || pat_has_duplicate_bindings(&local.pat)
+        {
+            return false;
+        }
+        let mut bound_names = Vec::new();
+        Self::collect_pat_bound_names(&local.pat, &mut bound_names);
+        let avoid: Vec<&str> = bound_names.iter().map(String::as_str).collect();
+        let scrut_tmp = self.fresh_slice_tmp("_sl_scrut", &avoid);
+        let (outer_ctor, slice_pat) = match unwrap_pat_wrappers(&local.pat) {
+            Pat::Slice(ps) => (None, ps),
+            Pat::TupleStruct(pts) if pts.elems.len() == 1 => match unwrap_pat_wrappers(&pts.elems[0]) {
+                Pat::Slice(ps) => {
+                    let path = translate_expr_path(&pts.path, self.self_ty_name.as_deref()).0;
+                    (Some(path), ps)
+                }
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some(checks) = self.build_slice_checks(&scrut_tmp, slice_pat) else {
+            return false;
+        };
+        let SliceChecks {
+            conds,
+            bindings,
+            sub_if_lets,
+        } = checks;
+        let saved_pending = std::mem::take(&mut self.pending_obligations);
+        let val = self.render_expr(&init.expr);
+        let div_s = if let Expr::Block(eb) = diverge {
+            self.render_block_isolated(&eb.block)
+        } else {
+            format!("{{ {} }}", self.render_expr(diverge))
+        };
+        let leaked = std::mem::take(&mut self.pending_obligations);
+        self.pending_obligations = saved_pending;
+        self.pending_obligations.extend(leaked);
+        let ob_prefix = self.drain_pending_obligations();
+        if !ob_prefix.is_empty() {
+            self.out.push_str(&ob_prefix);
+        }
+        if let Some(ctor) = outer_ctor {
+            let wrap_tmp = self.fresh_slice_tmp("_sl_wrap", &avoid);
+            let inner_tmp = self.fresh_slice_tmp(&format!("{scrut_tmp}_in"), &avoid);
+            self.write_indent();
+            self.out.push_str(&format!("let {wrap_tmp} = {val}"));
+            self.flush_trailing_comment(line);
+            self.out.push('\n');
+            self.write_indent();
+            self.out.push_str(&format!(
+                "let {scrut_tmp} = match {wrap_tmp} {{ {ctor}({inner_tmp}) => {inner_tmp}, _ => {div_s} }}\n"
+            ));
+        } else {
+            self.write_indent();
+            self.out.push_str(&format!("let {scrut_tmp} = {val}"));
+            self.flush_trailing_comment(line);
+            self.out.push('\n');
+        }
+        if !conds.is_empty() {
+            self.write_indent();
+            self.out.push_str(&format!("if !({}) {div_s}\n", conds.join(" && ")));
+        }
+        for (is_mut, name, expr_s) in bindings {
+            let mut_kw = if is_mut { "mut " } else { "" };
+            self.write_indent();
+            self.out.push_str(&format!("let {mut_kw}{name} = {expr_s}\n"));
+        }
+        for sub in sub_if_lets {
+            let SubIfLet {
+                pat: sub_pat,
+                access,
+                binds: sub_binds,
+            } = sub;
+            self.write_indent();
+            if sub_binds.is_empty() {
+                self.out.push_str(&format!(
+                    "match {access} {{ {sub_pat} => (), _ => {div_s} }}\n"
+                ));
+            } else if sub_binds.len() == 1 {
+                let (is_mut, bname) = &sub_binds[0];
+                let mk = if *is_mut { "mut " } else { "" };
+                self.out.push_str(&format!(
+                    "let {mk}{bname} = match {access} {{ {sub_pat} => {bname}, _ => {div_s} }}\n"
+                ));
+            } else {
+                let lhs_parts: Vec<String> = sub_binds
+                    .iter()
+                    .map(|(m, n)| if *m { format!("mut {n}") } else { n.clone() })
+                    .collect();
+                let rhs_parts: Vec<&str> = sub_binds.iter().map(|(_, n)| n.as_str()).collect();
+                self.out.push_str(&format!(
+                    "let ({}) = match {access} {{ {sub_pat} => ({}), _ => {div_s} }}\n",
+                    lhs_parts.join(", "),
+                    rhs_parts.join(", ")
+                ));
+            }
+        }
+        self.bind_pat_shadow_types(&local.pat);
+        true
+    }
+
+    fn try_render_slice_match_expr(&mut self, em: &ExprMatch, is_stmt_void: bool) -> Option<String> {
+        if !em.arms.iter().any(|a| pat_has_slice(&a.pat)) {
+            return None;
+        }
+        if !em
+            .arms
+            .iter()
+            .all(|a| can_lower_slice_arm_pat(&a.pat) && !pat_has_duplicate_bindings(&a.pat))
+        {
+            return None;
+        }
+        let mut avoid_owned = Vec::new();
+        for arm in &em.arms {
+            Self::collect_pat_bound_names(&arm.pat, &mut avoid_owned);
+        }
+        let avoid: Vec<&str> = avoid_owned.iter().map(String::as_str).collect();
+        let scrut_tmp = self.fresh_slice_tmp("_m_scrut", &avoid);
+        let done_tmp = self.fresh_slice_tmp("_m_done", &avoid);
+        let res_tmp = self.fresh_slice_tmp("_m_res", &avoid);
+        let all_diverging = em.arms.iter().all(|a| expr_is_diverging(&a.body));
+        let needs_res = !is_stmt_void && !all_diverging;
+        let last_catchall = em.arms.last().is_some_and(|a| {
+            a.guard.is_none()
+                && match unwrap_pat_wrappers(&a.pat) {
+                    Pat::Wild(_) => true,
+                    Pat::Ident(pi) => self.is_plain_binding_ident(pi),
+                    _ => false,
+                }
+        });
+        let arm_count = em.arms.len();
+        let scrut = self.render_no_struct_cond(&em.expr);
+        let mut s = String::from("{\n");
+        self.indent += 1;
+        s.push_str(&self.indent_str());
+        s.push_str(&format!("let {scrut_tmp} = {scrut}\n"));
+        s.push_str(&self.indent_str());
+        s.push_str(&format!("let mut {done_tmp} = false\n"));
+        if needs_res {
+            s.push_str(&self.indent_str());
+            s.push_str(&format!("let mut {res_tmp} = None\n"));
+        }
+        let mut catchall_tail = None;
+        for (idx, arm) in em.arms.iter().enumerate() {
+            let line = pat_start_line(&arm.pat);
+            let saved = std::mem::take(&mut self.out);
+            self.flush_comments_before(line, false);
+            let cmt = std::mem::replace(&mut self.out, saved);
+            s.push_str(&cmt);
+            let is_last = idx + 1 == arm_count;
+            if is_last && last_catchall && needs_res {
+                self.push_type_scope();
+                self.bind_pat_shadow_types(&arm.pat);
+                let saved_pending = std::mem::take(&mut self.pending_obligations);
+                let body = self.render_expr(&arm.body);
+                let leaked = std::mem::take(&mut self.pending_obligations);
+                self.pending_obligations = saved_pending;
+                self.pending_obligations.extend(leaked);
+                self.pop_type_scope();
+                let bind = match unwrap_pat_wrappers(&arm.pat) {
+                    Pat::Ident(pi) if pi.ident != "_" => {
+                        let nm = escape_ident(&pi.ident.to_string());
+                        let mk = if pi.mutability.is_some() { "mut " } else { "" };
+                        format!("let {mk}{nm} = {scrut_tmp}; ")
+                    }
+                    _ => String::new(),
+                };
+                catchall_tail = Some(format!("{{ {bind}{body} }}"));
+                break;
+            }
+            self.push_type_scope();
+            self.bind_pat_shadow_types(&arm.pat);
+            let saved_pending = std::mem::take(&mut self.pending_obligations);
+            let action = if needs_res && !expr_is_diverging(&arm.body) {
+                let body = self.render_expr(&arm.body);
+                if is_void_like_stmt(&arm.body) || needs_block_in_match_arm(&arm.body, &body) {
+                    format!("{body}; {res_tmp} = Some(()); {done_tmp} = true")
+                } else {
+                    format!("{res_tmp} = Some({body}); {done_tmp} = true")
+                }
+            } else {
+                let body = self.render_expr(&arm.body);
+                if expr_is_diverging(&arm.body) {
+                    body
+                } else {
+                    format!("{body}; {done_tmp} = true")
+                }
+            };
+            let guarded_action = if let Some((_, guard)) = &arm.guard {
+                let g = self.render_expr(guard);
+                format!("if {g} {{ {action} }}")
+            } else {
+                action
+            };
+            let arm_stmt = match unwrap_pat_wrappers(&arm.pat) {
+                Pat::Slice(ps) => {
+                    let SliceChecks {
+                        conds,
+                        bindings,
+                        sub_if_lets,
+                    } = self.build_slice_checks(&scrut_tmp, ps)?;
+                    let mut inner = guarded_action;
+                    for sub in sub_if_lets.into_iter().rev() {
+                        inner = format!("if let {} = {} {{ {inner} }}", sub.pat, sub.access);
+                    }
+                    let mut bind_str = String::new();
+                    for (is_mut, name, access) in bindings {
+                        let mk = if is_mut { "mut " } else { "" };
+                        bind_str.push_str(&format!("let {mk}{name} = {access}; "));
+                    }
+                    let body_with_binds = format!("{bind_str}{inner}");
+                    if conds.is_empty() {
+                        body_with_binds
+                    } else {
+                        format!("if {} {{ {body_with_binds} }}", conds.join(" && "))
+                    }
+                }
+                Pat::TupleStruct(pts) if pts.elems.len() == 1 && pat_has_slice(&pts.elems[0]) => {
+                    let ctor = translate_expr_path(&pts.path, self.self_ty_name.as_deref()).0;
+                    let inner_tmp = self.fresh_slice_tmp(&format!("{scrut_tmp}_in"), &avoid);
+                    let Pat::Slice(ps) = unwrap_pat_wrappers(&pts.elems[0]) else {
+                        return None;
+                    };
+                    let SliceChecks {
+                        conds,
+                        bindings,
+                        sub_if_lets,
+                    } = self.build_slice_checks(&inner_tmp, ps)?;
+                    let mut inner = guarded_action;
+                    for sub in sub_if_lets.into_iter().rev() {
+                        inner = format!("if let {} = {} {{ {inner} }}", sub.pat, sub.access);
+                    }
+                    let mut bind_str = String::new();
+                    for (is_mut, name, access) in bindings {
+                        let mk = if is_mut { "mut " } else { "" };
+                        bind_str.push_str(&format!("let {mk}{name} = {access}; "));
+                    }
+                    let check = if conds.is_empty() {
+                        format!("{bind_str}{inner}")
+                    } else {
+                        format!("if {} {{ {bind_str}{inner} }}", conds.join(" && "))
+                    };
+                    format!("if let {ctor}({inner_tmp}) = {scrut_tmp} {{ {check} }}")
+                }
+                Pat::Tuple(pt) if pat_has_slice(&arm.pat) => {
+                    let mut conds = Vec::new();
+                    let mut bindings = Vec::new();
+                    let mut sub_if_lets = Vec::new();
+                    for (k, el) in pt.elems.iter().enumerate() {
+                        let access = format!("{scrut_tmp}.{k}");
+                        match unwrap_pat_wrappers(el) {
+                            Pat::Wild(_) => {}
+                            Pat::Slice(ps) => {
+                                let sc = self.build_slice_checks(&access, ps)?;
+                                conds.extend(sc.conds);
+                                bindings.extend(sc.bindings);
+                                sub_if_lets.extend(sc.sub_if_lets);
+                            }
+                            Pat::Ident(pi) if self.is_plain_binding_ident(pi) => {
+                                let nm = escape_ident(&pi.ident.to_string());
+                                if nm != "_" {
+                                    bindings.push((pi.mutability.is_some(), nm, access));
+                                }
+                            }
+                            _ => {
+                                let p = self.render_pat(el);
+                                sub_if_lets.push(SubIfLet {
+                                    pat: p,
+                                    access,
+                                    binds: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    let mut inner = guarded_action;
+                    for sub in sub_if_lets.into_iter().rev() {
+                        inner = format!("if let {} = {} {{ {inner} }}", sub.pat, sub.access);
+                    }
+                    let mut bind_str = String::new();
+                    for (is_mut, name, access) in bindings {
+                        let mk = if is_mut { "mut " } else { "" };
+                        bind_str.push_str(&format!("let {mk}{name} = {access}; "));
+                    }
+                    let body_with_binds = format!("{bind_str}{inner}");
+                    if conds.is_empty() {
+                        body_with_binds
+                    } else {
+                        format!("if {} {{ {body_with_binds} }}", conds.join(" && "))
+                    }
+                }
+                Pat::Wild(_) => format!("{{ {guarded_action} }}"),
+                Pat::Ident(pi) if self.is_plain_binding_ident(pi) => {
+                    let nm = escape_ident(&pi.ident.to_string());
+                    if nm == "_" {
+                        format!("{{ {guarded_action} }}")
+                    } else {
+                        let mk = if pi.mutability.is_some() { "mut " } else { "" };
+                        format!("{{ let {mk}{nm} = {scrut_tmp}; {guarded_action} }}")
+                    }
+                }
+                _ => {
+                    let p = self.render_pat(&arm.pat);
+                    format!("match {scrut_tmp} {{ {p} => {{ {guarded_action} }}, _ => () }}")
+                }
+            };
+            let leaked = std::mem::take(&mut self.pending_obligations);
+            self.pending_obligations = saved_pending;
+            self.pending_obligations.extend(leaked);
+            self.pop_type_scope();
+            s.push_str(&self.indent_str());
+            s.push_str(&format!("if !{done_tmp} {{ {arm_stmt} }}\n"));
+        }
+        if needs_res {
+            let val_tmp = self.fresh_slice_tmp("_m_val", &avoid);
+            let fallback = catchall_tail.unwrap_or_else(|| {
+                "{ loop { assert false, \"unreachable match arm\" } }".to_owned()
+            });
+            s.push_str(&self.indent_str());
+            s.push_str(&format!(
+                "match {res_tmp} {{ Some({val_tmp}) => {val_tmp}, None => {fallback} }}\n"
+            ));
+        }
+        self.indent = self.indent.saturating_sub(1);
+        s.push_str(&self.indent_str());
+        s.push('}');
+        Some(s)
+    }
+}
+
 fn is_widening_cast_safe(src: &str, dst: &str) -> bool {
     if src == dst {
         return true;
@@ -2040,7 +3230,7 @@ fn flatten_and_conjuncts<'a>(cond: &'a Expr, out: &mut Vec<&'a Expr>) {
 }
 
 fn is_known_safe_container(ty: &str) -> bool {
-    if ty.contains("Ptr<") {
+    if ty.contains("Ptr<") || ty.contains("unknown") {
         return false;
     }
     ty.starts_with("Vec<")
@@ -2051,11 +3241,106 @@ fn is_known_safe_container(ty: &str) -> bool {
         || ty.starts_with("Result<")
 }
 
+#[derive(Clone, Debug)]
+enum ForIterInfo {
+    Scalar { ty: Option<String>, safe_ref: bool },
+    Tuple(Vec<ForIterInfo>),
+    Unknown,
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(s[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn extract_map_kv_types(ty: &str) -> Option<(&str, &str)> {
+    let inner = ty.strip_prefix("Map<")?.strip_suffix('>')?;
+    let parts = split_top_level_commas(inner);
+    if parts.len() == 2 {
+        Some((parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+fn extract_map_val_type(ty: &str) -> Option<&str> {
+    extract_map_kv_types(ty).map(|(_, v)| v)
+}
+
+fn split_tuple_types(ty: &str) -> Option<Vec<&str>> {
+    let inner = ty.strip_prefix('(')?.strip_suffix(')')?;
+    if inner.trim().is_empty() {
+        return None;
+    }
+    Some(split_top_level_commas(inner))
+}
+
 fn is_plain_ident_or_field(expr: &Expr) -> bool {
     matches!(expr, Expr::Path(_) | Expr::Field(_))
 }
 
 impl Emitter {
+    /// Returns `true` only when `ty` and all identifier type tokens inside it resolve
+    /// (following unambiguous `type` aliases) without naming `unknown`, `Ptr<`, `MutPtr<`,
+    /// or `Box<`. Fails closed on aliases to raw pointers, boxes, or generic ptr aliases.
+    fn is_safe_non_ptr_ty(&self, ty: &str) -> bool {
+        let resolved = self.index.resolve_type_alias(ty);
+        if resolved == "unknown"
+            || resolved.contains("Ptr<")
+            || resolved.contains("MutPtr<")
+            || resolved.contains("Box<")
+        {
+            return false;
+        }
+        let mut start = None;
+        for (i, b) in resolved.bytes().enumerate() {
+            let is_ident = b.is_ascii_alphanumeric() || b == b'_';
+            match (start, is_ident) {
+                (None, true) => start = Some(i),
+                (Some(s), false) => {
+                    let target = self.index.resolve_type_alias(&resolved[s..i]);
+                    if target == "unknown"
+                        || target.contains("Ptr<")
+                        || target.contains("MutPtr<")
+                        || target.contains("Box<")
+                    {
+                        return false;
+                    }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = start {
+            let target = self.index.resolve_type_alias(&resolved[s..]);
+            if target == "unknown"
+                || target.contains("Ptr<")
+                || target.contains("MutPtr<")
+                || target.contains("Box<")
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn safe_ref_depth_of_expr(&self, expr: &Expr) -> usize {
         if self.in_unsafe {
             return 0;
@@ -2066,18 +3351,108 @@ impl Emitter {
             Expr::Reference(er) => {
                 // Only prove a reference safe when its referent is positively known non-raw.
                 let inner_ty = self.infer_simple_expr_type(&er.expr);
-                if matches!(inner_ty.as_deref(), None | Some("unknown"))
-                    || inner_ty.as_deref().is_some_and(|t| t.starts_with("Ptr<") || t.starts_with("MutPtr<"))
-                {
+                if !inner_ty.as_deref().is_some_and(|t| self.is_safe_non_ptr_ty(t)) {
                     return 0;
                 }
                 1 + self.safe_ref_depth_of_expr(&er.expr)
             }
-            Expr::Path(ep) if ep.qself.is_none() && ep.path.segments.len() == 1 => {
-                let name = escape_ident(&ep.path.segments[0].ident.to_string());
-                self.lookup_local_info(&name)
-                    .filter(|info| !info.ty.starts_with("Ptr<") && !info.ty.starts_with("MutPtr<"))
-                    .map_or(0, |info| info.safe_ref_depth)
+            Expr::Path(ep) if ep.qself.is_none() => {
+                if ep.path.segments.len() == 1 {
+                    let name = escape_ident(&ep.path.segments[0].ident.to_string());
+                    if let Some(info) = self.lookup_local_info(&name) {
+                        return if !self.is_safe_non_ptr_ty(&info.ty) {
+                            0
+                        } else {
+                            info.safe_ref_depth
+                        };
+                    }
+                    self.index.const_ref_depth(&name)
+                } else if ep.path.segments.len() == 2 {
+                    let first = ep.path.segments[0].ident.to_string();
+                    let second = escape_ident(&ep.path.segments[1].ident.to_string());
+                    let owner = if first == "Self" {
+                        self.self_ty_name.as_deref()
+                    } else {
+                        Some(first.as_str())
+                    };
+                    owner.map_or(0, |o| self.index.assoc_const_ref_depth(o, &second))
+                } else {
+                    0
+                }
+            }
+            Expr::Field(ef) => {
+                let Some(base_ty) = self.infer_simple_expr_type(&ef.base) else {
+                    return 0;
+                };
+                let resolved = self.index.resolve_type_alias(&base_ty);
+                if !self.is_safe_non_ptr_ty(resolved) {
+                    return 0;
+                }
+                match &ef.member {
+                    Member::Named(id) => self
+                        .index
+                        .field_ref_depth(resolved, &escape_ident(&id.to_string())),
+                    Member::Unnamed(idx) => self
+                        .index
+                        .tuple_field_ref_depth(resolved, idx.index as usize),
+                }
+            }
+            Expr::Call(ec) => {
+                if let Expr::Path(ep) = ec.func.as_ref() {
+                    if ep.qself.is_none() {
+                        let n = ep.path.segments.len();
+                        if n == 1 {
+                            let name = escape_ident(&ep.path.segments[0].ident.to_string());
+                            if self.lookup_local_info(&name).is_some() {
+                                return 0;
+                            }
+                            return self.index.fn_ret_ref_depth(&name);
+                        }
+                        if n >= 2 {
+                            let first = ep.path.segments[n - 2].ident.to_string();
+                            let second = escape_ident(&ep.path.segments[n - 1].ident.to_string());
+                            let owner = if n == 2 && first == "Self" {
+                                self.self_ty_name.as_deref()
+                            } else {
+                                Some(first.as_str())
+                            };
+                            let m_depth = owner.map_or(0, |o| self.index.method_ret_ref_depth(o, &second));
+                            if m_depth > 0 {
+                                return m_depth;
+                            }
+                            return self.index.mod_fn_ret_ref_depth(&escape_ident(&first), &second);
+                        }
+                    }
+                }
+                0
+            }
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                if matches!(
+                    m.as_str(),
+                    "or_insert" | "or_insert_with" | "or_insert_with_key" | "or_default"
+                ) {
+                    if let Expr::MethodCall(entry_mc) = unwrap_parens(&mc.receiver) {
+                        if entry_mc.method == "entry" && entry_mc.args.len() == 1 {
+                            if let Some(raw_map_ty) = self.infer_simple_expr_type(&entry_mc.receiver) {
+                                let map_ty = self.index.resolve_type_alias(&raw_map_ty);
+                                if is_known_safe_container(map_ty)
+                                    && extract_map_val_type(map_ty).is_some_and(|v| self.is_safe_non_ptr_ty(v))
+                                {
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let Some(raw_recv_ty) = self.infer_simple_expr_type(&mc.receiver) else {
+                    return 0;
+                };
+                let recv_ty = self.index.resolve_type_alias(&raw_recv_ty);
+                if !self.is_safe_non_ptr_ty(recv_ty) {
+                    return 0;
+                }
+                self.index.method_ret_ref_depth(recv_ty, &escape_ident(&m))
             }
             Expr::Unary(eu) if matches!(eu.op, UnOp::Deref(_)) => {
                 self.safe_ref_depth_of_expr(&eu.expr).saturating_sub(1)
@@ -2087,6 +3462,9 @@ impl Emitter {
     }
 
     fn is_proven_safe_deref(&self, expr: &Expr) -> bool {
+        if self.in_unsafe {
+            return false;
+        }
         let mut depth = 0usize;
         let mut cur = expr;
         while let Expr::Unary(eu) = cur {
@@ -2097,19 +3475,254 @@ impl Emitter {
                 return false;
             }
         }
-        let Expr::Path(ep) = cur else {
-            return false;
-        };
-        if ep.qself.is_some() || ep.path.segments.len() != 1 {
-            return false;
+        depth > 0 && self.safe_ref_depth_of_expr(cur) >= depth
+    }
+
+    fn is_known_iterator_expr(&self, expr: &Expr) -> bool {
+        match unwrap_parens(expr) {
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                match m.as_str() {
+                    "chars" | "bytes" | "lines" | "split_whitespace" | "split_ascii_whitespace"
+                    | "split" | "rsplit" | "split_terminator" | "split_inclusive"
+                        if self
+                            .infer_simple_expr_type(&mc.receiver)
+                            .is_some_and(|t| matches!(self.index.resolve_type_alias(&t), "str" | "String")) =>
+                    {
+                        true
+                    }
+                    "iter" | "iter_mut" | "into_iter" | "keys" | "values" | "values_mut" => self
+                        .infer_simple_expr_type(&mc.receiver)
+                        .is_some_and(|t| is_known_safe_container(self.index.resolve_type_alias(&t))),
+                    "filter" | "map" | "filter_map" | "flat_map" | "take" | "skip" | "rev"
+                    | "peekable" | "step_by" | "take_while" | "skip_while" | "enumerate"
+                    | "copied" | "cloned" => self.is_known_iterator_expr(&mc.receiver),
+                    _ => false,
+                }
+            }
+            _ => false,
         }
-        let name = escape_ident(&ep.path.segments[0].ident.to_string());
-        let Some(info) = self.lookup_local_info(&name) else {
-            return false;
-        };
-        !info.ty.starts_with("Ptr<")
-            && !info.ty.starts_with("MutPtr<")
-            && info.safe_ref_depth >= depth
+    }
+
+    fn infer_for_iter_info(&self, expr: &Expr) -> ForIterInfo {
+        if let Some(t) = self.infer_range_elem_type(expr) {
+            return ForIterInfo::Scalar {
+                ty: Some(t),
+                safe_ref: false,
+            };
+        }
+        match unwrap_parens(expr) {
+            Expr::Reference(er) => match self.infer_for_iter_info(&er.expr) {
+                ForIterInfo::Scalar { ty, .. } => {
+                    let safe_ref =
+                        !self.in_unsafe && ty.as_deref().is_some_and(|t| self.is_safe_non_ptr_ty(t));
+                    ForIterInfo::Scalar { ty, safe_ref }
+                }
+                ForIterInfo::Tuple(items) => ForIterInfo::Tuple(
+                    items
+                        .into_iter()
+                        .map(|it| match it {
+                            ForIterInfo::Scalar { ty, .. } => {
+                                let safe_ref = !self.in_unsafe
+                                    && ty.as_deref().is_some_and(|t| self.is_safe_non_ptr_ty(t));
+                                ForIterInfo::Scalar { ty, safe_ref }
+                            }
+                            other => other,
+                        })
+                        .collect(),
+                ),
+                ForIterInfo::Unknown => ForIterInfo::Unknown,
+            },
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                match m.as_str() {
+                    "as_bytes" | "bytes" if mc.args.is_empty() => ForIterInfo::Scalar {
+                        ty: Some("u8".to_owned()),
+                        safe_ref: false,
+                    },
+                    "chars" if mc.args.is_empty() => ForIterInfo::Scalar {
+                        ty: Some("char".to_owned()),
+                        safe_ref: false,
+                    },
+                    "lines" | "split_whitespace" | "split_ascii_whitespace"
+                    | "split" | "rsplit" | "split_terminator" | "split_inclusive"
+                        if self
+                            .infer_simple_expr_type(&mc.receiver)
+                            .is_some_and(|t| matches!(self.index.resolve_type_alias(&t), "str" | "String")) =>
+                    {
+                        ForIterInfo::Scalar {
+                            ty: Some("str".to_owned()),
+                            safe_ref: false,
+                        }
+                    }
+                    "copied" | "cloned" if mc.args.is_empty() => match self.infer_for_iter_info(&mc.receiver) {
+                        ForIterInfo::Scalar { ty, .. } => ForIterInfo::Scalar { ty, safe_ref: false },
+                        other => other,
+                    },
+                    "filter" | "take" | "skip" | "rev" | "peekable" | "step_by"
+                    | "take_while" | "skip_while" | "as_slice" => self.infer_for_iter_info(&mc.receiver),
+                    "enumerate" if mc.args.is_empty() => {
+                        let inner = self.infer_for_iter_info(&mc.receiver);
+                        ForIterInfo::Tuple(vec![
+                            ForIterInfo::Scalar {
+                                ty: Some("usize".to_owned()),
+                                safe_ref: false,
+                            },
+                            inner,
+                        ])
+                    }
+                    "keys" if mc.args.is_empty() => {
+                        let Some(raw) = self.infer_simple_expr_type(&mc.receiver) else {
+                            return ForIterInfo::Unknown;
+                        };
+                        let recv = self.index.resolve_type_alias(&raw);
+                        if !is_known_safe_container(recv) {
+                            return ForIterInfo::Unknown;
+                        }
+                        let Some((k, _)) = extract_map_kv_types(recv) else {
+                            return ForIterInfo::Unknown;
+                        };
+                        ForIterInfo::Scalar {
+                            ty: Some(k.to_owned()),
+                            safe_ref: !self.in_unsafe && self.is_safe_non_ptr_ty(k),
+                        }
+                    }
+                    "values" | "values_mut" if mc.args.is_empty() => {
+                        let Some(raw) = self.infer_simple_expr_type(&mc.receiver) else {
+                            return ForIterInfo::Unknown;
+                        };
+                        let recv = self.index.resolve_type_alias(&raw);
+                        if !is_known_safe_container(recv) {
+                            return ForIterInfo::Unknown;
+                        }
+                        let Some((_, v)) = extract_map_kv_types(recv) else {
+                            return ForIterInfo::Unknown;
+                        };
+                        ForIterInfo::Scalar {
+                            ty: Some(v.to_owned()),
+                            safe_ref: !self.in_unsafe && self.is_safe_non_ptr_ty(v),
+                        }
+                    }
+                    "iter" | "iter_mut" | "into_iter" if mc.args.is_empty() => {
+                        let Some(raw) = self.infer_simple_expr_type(&mc.receiver) else {
+                            return ForIterInfo::Unknown;
+                        };
+                        let recv = self.index.resolve_type_alias(&raw);
+                        if !is_known_safe_container(recv) {
+                            return ForIterInfo::Unknown;
+                        }
+                        let by_ref = m != "into_iter" && !self.in_unsafe;
+                        if let Some((k, v)) = extract_map_kv_types(recv) {
+                            return ForIterInfo::Tuple(vec![
+                                ForIterInfo::Scalar {
+                                    ty: Some(k.to_owned()),
+                                    safe_ref: by_ref && self.is_safe_non_ptr_ty(k),
+                                },
+                                ForIterInfo::Scalar {
+                                    ty: Some(v.to_owned()),
+                                    safe_ref: by_ref && self.is_safe_non_ptr_ty(v),
+                                },
+                            ]);
+                        }
+                        let elem = extract_elem_type(recv).or_else(|| extract_option_or_result_ok(recv));
+                        match elem {
+                            Some(e) => ForIterInfo::Scalar {
+                                ty: Some(e.to_owned()),
+                                safe_ref: by_ref && self.is_safe_non_ptr_ty(e),
+                            },
+                            None => ForIterInfo::Unknown,
+                        }
+                    }
+                    _ => ForIterInfo::Unknown,
+                }
+            }
+            other => {
+                let Some(raw) = self.infer_simple_expr_type(other) else {
+                    return ForIterInfo::Unknown;
+                };
+                let ty = self.index.resolve_type_alias(&raw);
+                if !self.is_safe_non_ptr_ty(ty) {
+                    return ForIterInfo::Unknown;
+                }
+                if let Some((k, v)) = extract_map_kv_types(ty) {
+                    return ForIterInfo::Tuple(vec![
+                        ForIterInfo::Scalar {
+                            ty: Some(k.to_owned()),
+                            safe_ref: false,
+                        },
+                        ForIterInfo::Scalar {
+                            ty: Some(v.to_owned()),
+                            safe_ref: false,
+                        },
+                    ]);
+                }
+                match extract_elem_type(ty) {
+                    Some(e) => ForIterInfo::Scalar {
+                        ty: Some(e.to_owned()),
+                        safe_ref: false,
+                    },
+                    None => ForIterInfo::Unknown,
+                }
+            }
+        }
+    }
+
+    fn bind_for_pat(&mut self, pat: &Pat, info: &ForIterInfo) {
+        match (pat, info) {
+            (Pat::Paren(pp), _) => self.bind_for_pat(&pp.pat, info),
+            (Pat::Reference(pr), ForIterInfo::Scalar { ty, .. }) => {
+                let inner = ForIterInfo::Scalar {
+                    ty: ty.clone(),
+                    safe_ref: false,
+                };
+                self.bind_for_pat(&pr.pat, &inner);
+            }
+            (Pat::Reference(pr), ForIterInfo::Tuple(items)) => {
+                let inner = ForIterInfo::Tuple(
+                    items
+                        .iter()
+                        .map(|it| match it {
+                            ForIterInfo::Scalar { ty, .. } => ForIterInfo::Scalar {
+                                ty: ty.clone(),
+                                safe_ref: false,
+                            },
+                            other => other.clone(),
+                        })
+                        .collect(),
+                );
+                self.bind_for_pat(&pr.pat, &inner);
+            }
+            (Pat::Tuple(pt), ForIterInfo::Tuple(items)) => {
+                for (el, item_info) in pt.elems.iter().zip(items.iter()) {
+                    self.bind_for_pat(el, item_info);
+                }
+                for el in pt.elems.iter().skip(items.len()) {
+                    self.bind_pat_shadow_types(el);
+                }
+            }
+            (Pat::Ident(pi), ForIterInfo::Scalar { ty, safe_ref })
+                if self.is_plain_binding_ident(pi) =>
+            {
+                let name = escape_ident(&pi.ident.to_string());
+                if name != "_" {
+                    let ty_s = ty.clone().unwrap_or_else(|| "unknown".to_owned());
+                    let depth = if !self.in_unsafe
+                        && *safe_ref
+                        && pi.mutability.is_none()
+                        && self.is_safe_non_ptr_ty(&ty_s)
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    self.bind_local_info(name, ty_s, depth);
+                }
+            }
+            (_, ForIterInfo::Scalar { ty, safe_ref }) => {
+                self.bind_pat_safe_refs_typed(pat, *safe_ref, ty.as_deref());
+            }
+            _ => self.bind_pat_shadow_types(pat),
+        }
     }
 
     /// Emits a sound range-guarded branchless fast-path loop for loops matching:

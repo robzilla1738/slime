@@ -444,3 +444,84 @@ fn vm_restore_rejects_bad_pending_start_saved_frames_and_truncated_locals() {
         "expected corrupt saved_frames rejection"
     );
 }
+
+#[test]
+fn restore_validates_callee_ret_block_against_caller() {
+    let span = Span::synthetic();
+    let mut m = Module::new("w04_ret_block_test");
+
+    // 1-block callee returning its argument + 1.
+    let mut callee = Function::new("leaf", Type::I64, span);
+    let p0 = callee.add_param("x", Type::I64, false, span);
+    let c_bb0 = callee.add_block();
+    let sum = callee.add_local("sum", Type::I64, false, span);
+    callee.entry_block = c_bb0;
+    callee.block_mut(c_bb0).stmts.push(Statement::Assign {
+        place: Place::local(sum),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::WrapAdd,
+            lhs: Operand::copy_local(p0),
+            rhs: Operand::Const(ConstValue::I64(1)),
+        },
+        span,
+    });
+    callee.block_mut(c_bb0).set_term(Terminator::Return {
+        value: Operand::copy_local(sum),
+        span,
+    });
+    let callee_id = m.add_function(callee);
+
+    // 2-block caller: bb0 calls `leaf` with ret_block = bb1 (index 1 >= callee.blocks.len() == 1).
+    let mut caller = Function::new("main", Type::I64, span);
+    let m_bb0 = caller.add_block();
+    let m_bb1 = caller.add_block();
+    let res = caller.add_local("res", Type::I64, false, span);
+    caller.entry_block = m_bb0;
+    call_ret(
+        &mut caller,
+        m_bb0,
+        callee_id,
+        vec![Operand::Const(ConstValue::I64(41))],
+        Some(res),
+        m_bb1,
+    );
+    caller.block_mut(m_bb1).set_term(Terminator::Return {
+        value: Operand::copy_local(res),
+        span,
+    });
+    m.add_function(caller);
+    let _ = verify_all(&mut m).expect("verify");
+
+    let mut vm = Vm::new(&m);
+    let mut caps = NullCapabilities;
+    let VmCallStatus::Paused {
+        resume_active,
+        quantum_end,
+    } = vm
+        .call_by_name_until_step("main", vec![], 2, &mut caps)
+        .expect("pause inside 1-block callee")
+    else {
+        panic!("expected pause inside leaf");
+    };
+    let snap = vm.capture_exec_snapshot(resume_active, quantum_end).expect("capture");
+    assert_eq!(snap.frames.len(), 2);
+    assert_eq!(snap.frames[1].ret_block, m_bb1);
+
+    // Valid snapshot with callee ret_block indexing caller's bb1 must restore and finish as 42.
+    let mut restored = Vm::restore_exec_snapshot(&m, snap.clone()).expect("restore inside leaf");
+    let VmCallStatus::Completed(val) = restored
+        .resume_until_step(resume_active, quantum_end, u64::MAX, &mut caps)
+        .expect("resume")
+    else {
+        panic!("expected return");
+    };
+    assert!(val.bit_eq(&Value::I64(42)));
+
+    // Corrupting callee ret_block past caller.blocks.len() must still be rejected.
+    let mut bad = snap;
+    bad.frames[1].ret_block = BlockId(2);
+    assert!(
+        Vm::restore_exec_snapshot(&m, bad).is_err(),
+        "expected OOB caller ret_block rejection"
+    );
+}

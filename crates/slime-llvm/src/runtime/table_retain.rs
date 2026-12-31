@@ -1320,6 +1320,7 @@ mod tests {
             lexical_scopes: vec![],
             narrow_views: Default::default(),
             narrow_local_shapes: Default::default(),
+            secret_locals: Default::default(),
             call_cleanup: Default::default(),
             trap_cleanup: Default::default(),
             locals: vec![LocalDecl { id: row, name: "p".into(), ty: row_ref, is_temporary: false, mutable: true, span: Span::synthetic() }],

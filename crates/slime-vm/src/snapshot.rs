@@ -647,12 +647,12 @@ pub fn validate_compact_frame_snapshot(cf: &VmCompactFrameSnapshot) -> Result<()
 fn validate_frame_against_module(
     module: &slime_mir::Module,
     func_id: slime_mir::FuncId,
-    block: slime_mir::BlockId,
-    stmt_idx: usize,
-    ret_block: slime_mir::BlockId,
+    cfg_pos: (slime_mir::BlockId, usize, slime_mir::BlockId),
+    caller_func_id: Option<slime_mir::FuncId>,
     locals_len: usize,
     label: &str,
 ) -> Result<(), String> {
+    let (block, stmt_idx, ret_block) = cfg_pos;
     let func = module
         .functions
         .get(func_id.index())
@@ -660,10 +660,17 @@ fn validate_frame_against_module(
     if block.index() >= func.blocks.len() {
         return Err(format!("{label} block {block:?} out of range for {func_id:?}"));
     }
-    if ret_block.index() >= func.blocks.len() {
-        return Err(format!(
-            "{label} ret_block {ret_block:?} out of range for {func_id:?}"
-        ));
+    // `ret_block` indexes into the caller's CFG, not the callee's.
+    if let Some(caller_id) = caller_func_id {
+        let caller = module
+            .functions
+            .get(caller_id.index())
+            .ok_or_else(|| format!("{label} caller func_id {caller_id:?} out of range"))?;
+        if ret_block.index() >= caller.blocks.len() {
+            return Err(format!(
+                "{label} ret_block {ret_block:?} out of range for caller {caller_id:?}"
+            ));
+        }
     }
     if stmt_idx > func.blocks[block.index()].stmts.len() {
         return Err(format!(
@@ -874,6 +881,7 @@ pub enum VmWaitPayloadSnapshot {
     NetWait(VmNetWaitArgsSnapshot),
     Slot(VmSlotArgsSnapshot),
     Join,
+    Select(Vec<u64>),
 }
 
 #[derive(Clone, Debug)]
@@ -904,6 +912,7 @@ pub enum VmWaitOutcomeSnapshot {
     SocketDone(Result<Value, TrapCode>),
     NetWaitDone(u32),
     TimerFired,
+    ChanSelectReady(i32),
 }
 
 #[derive(Clone, Debug)]
@@ -939,6 +948,8 @@ pub struct VmSchedScopeSnapshot {
     pub owner_task: u32,
     pub limit: Option<usize>,
     pub running_limit: Option<usize>,
+    pub deadline_ns: Option<u64>,
+    pub timed_out: bool,
     pub live: usize,
     pub admitted: u64,
     pub cancelled: bool,
@@ -989,6 +1000,7 @@ pub struct VmLockSnapshot {
 pub struct VmTaskScopeSnapshot {
     pub limit: Option<usize>,
     pub running_limit: Option<usize>,
+    pub deadline_ns: Option<u64>,
     pub failed: i32,
 }
 
@@ -1091,6 +1103,7 @@ fn snap_wait_state(w: &crate::conc::parked::WaitState) -> VmWaitStateSnapshot {
             context: s.context,
         }),
         WaitPayload::Join => VmWaitPayloadSnapshot::Join,
+        WaitPayload::Select(chans) => VmWaitPayloadSnapshot::Select(chans.clone()),
     };
     VmWaitStateSnapshot {
         kind: w.kind,
@@ -1142,6 +1155,7 @@ fn restore_wait_state(w: VmWaitStateSnapshot) -> crate::conc::parked::WaitState 
             context: s.context,
         })),
         VmWaitPayloadSnapshot::Join => WaitPayload::Join,
+        VmWaitPayloadSnapshot::Select(chans) => WaitPayload::Select(chans),
     };
     WaitState {
         kind: w.kind,
@@ -1172,6 +1186,7 @@ fn snap_wait_outcome(o: &crate::conc::parked::WaitOutcome) -> VmWaitOutcomeSnaps
         WaitOutcome::SocketDone(res) => VmWaitOutcomeSnapshot::SocketDone(res.clone()),
         WaitOutcome::NetWaitDone(c) => VmWaitOutcomeSnapshot::NetWaitDone(*c),
         WaitOutcome::TimerFired => VmWaitOutcomeSnapshot::TimerFired,
+        WaitOutcome::ChanSelectReady(idx) => VmWaitOutcomeSnapshot::ChanSelectReady(*idx),
     }
 }
 
@@ -1192,6 +1207,7 @@ fn restore_wait_outcome(o: VmWaitOutcomeSnapshot) -> crate::conc::parked::WaitOu
         VmWaitOutcomeSnapshot::SocketDone(res) => WaitOutcome::SocketDone(res),
         VmWaitOutcomeSnapshot::NetWaitDone(c) => WaitOutcome::NetWaitDone(c),
         VmWaitOutcomeSnapshot::TimerFired => WaitOutcome::TimerFired,
+        VmWaitOutcomeSnapshot::ChanSelectReady(idx) => WaitOutcome::ChanSelectReady(idx),
     }
 }
 
@@ -1287,6 +1303,8 @@ impl<'m> crate::vm::Vm<'m> {
                             owner_task: sc.owner_task,
                             limit: sc.limit,
                             running_limit: sc.running_limit,
+                            deadline_ns: sc.deadline_ns,
+                            timed_out: sc.timed_out,
                             live: sc.live,
                             admitted: sc.admitted,
                             cancelled: sc.cancelled,
@@ -1391,6 +1409,7 @@ impl<'m> crate::vm::Vm<'m> {
                         VmTaskScopeSnapshot {
                             limit: sc.limit,
                             running_limit: sc.running_limit,
+                            deadline_ns: sc.deadline_ns,
                             failed: sc.failed,
                         },
                     )
@@ -1423,13 +1442,15 @@ impl<'m> crate::vm::Vm<'m> {
                 module.globals.len()
             ));
         }
-        for fr in &snap.frames {
+        for (fi, fr) in snap.frames.iter().enumerate() {
+            let caller_func = (!fr.is_boundary)
+                .then(|| fi.checked_sub(1).and_then(|pi| snap.frames.get(pi).map(|p| p.func_id)))
+                .flatten();
             validate_frame_against_module(
                 module,
                 fr.func_id,
-                fr.block,
-                fr.stmt_idx,
-                fr.ret_block,
+                (fr.block, fr.stmt_idx, fr.ret_block),
+                caller_func,
                 fr.locals.len(),
                 "frame",
             )?;
@@ -1484,12 +1505,14 @@ impl<'m> crate::vm::Vm<'m> {
                         .try_decode()
                         .map_err(|e| format!("task {tid} invalid saved_frames: {e}"))?;
                     for (fi, fr) in decoded.iter().enumerate() {
+                        let caller_func = (!fr.is_boundary)
+                            .then(|| fi.checked_sub(1).and_then(|pi| decoded.get(pi).map(|p| p.func_id)))
+                            .flatten();
                         validate_frame_against_module(
                             module,
                             fr.func_id,
-                            fr.block,
-                            fr.stmt_idx,
-                            fr.ret_block,
+                            (fr.block, fr.stmt_idx, fr.ret_block),
+                            caller_func,
                             fr.locals.len(),
                             &format!("task {tid} saved_frame[{fi}]"),
                         )?;
@@ -1599,6 +1622,7 @@ impl<'m> crate::vm::Vm<'m> {
                     VmTaskScope {
                         limit: sc.limit,
                         running_limit: sc.running_limit,
+                        deadline_ns: sc.deadline_ns,
                         failed: sc.failed,
                     },
                 )
@@ -1664,6 +1688,8 @@ impl<'m> crate::vm::Vm<'m> {
                             owner_task: sc.owner_task,
                             limit: sc.limit,
                             running_limit: sc.running_limit,
+                            deadline_ns: sc.deadline_ns,
+                            timed_out: sc.timed_out,
                             live: sc.live,
                             admitted: sc.admitted,
                             cancelled: sc.cancelled,

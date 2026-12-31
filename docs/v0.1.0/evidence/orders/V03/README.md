@@ -105,7 +105,7 @@ git diff --check
   - `lanes_negative_rejects_fast_math_and_wrong_trap_code_anchor`: rejects `@fast_math` kernels (`FastMathEnabled`) and anchors `TrapCode::IntegerOverflow == 1`, `TrapCode::DivideByZero == 2`.
   - `parses_shade_lanes_example_and_rejects_invalid_forms`: rejects 11 malformed `@lanes` items plus out-of-bounds shuffle/permute indices (`E0216`).
   - `multiversion_lanes_shade_safe_div_switch_and_guards_execute_bit_exact`: verifies null/unaligned/overlapping guards return `0` without writes, inactive branch traps do not fire, and active lane traps replay in ascending lane order; verifies no `%ymm`/`%zmm` leakage into lower x86-64 tiers.
-  - `slime-llvm --test h10_split_layout`: **0/1** — solely on pre-existing untouched `crates/slime-llvm/src/runtime/tables.rs` (1,780 lines > 1,500 limit). No V03 file exceeds 1,500 lines (largest is `native_cpu.rs` at 1,441 untouched; largest new file is `cranelift/src/simd/lanes.rs` at 1,390).
+  - `slime-llvm --test h10_split_layout`: **1/1 PASS** (resolved by splitting `crates/slime-llvm/src/runtime/tables.rs` `1,797L` into `tables.rs` `890L` + `tables/type_helpers.rs` `914L`, and `crates/slime-llvm/tests/v03_simd_matrix.rs` `1,557L` into `v03_simd_matrix/main.rs` `1,337L` + `round2.rs` `224L`; `fn emit_drop_helpers(` stays in `tables.rs` for `h10_public_api_surface`).
 
 ## 20-Kernel Benchmark Results (`N=65543`, `rounds=15`, `iters=64`, 0 bit diffs vs scalar AND hand-tuned)
 
@@ -209,10 +209,10 @@ Single-shot timing noise (`check_ms` / `release_build_ms`, no hot-path compiler 
 ## Scorecard Notes & Remaining Open Items
 
 - **Applicable scorecard rows:** `A01` (bit-exact correctness vs scalar across all 7 ISAs + Cranelift + VM), `A14` (zero-allocation, lock-free atomic startup dispatch and `@no_alloc` `std/simd.slime`), `A33` (checked `i32` overflow parity in `k17_caxpy_i32` and all checked `@lanes` / vector ops, exact trap-before-write ascending-lane replay).
-- **Open hardware check (`plan.json`):** `hardware: chips with AVX-512, SVE and RISC-V vectors for the final check. Emulators cover the rest` — **physical AVX-512F** was executed on AMD EPYC `znver5` (`20/20` bit-exact and `>= 80%` both default and `--strict-nan`); **physical SVE and physical RISC-V vector silicon remain open** (both were executed end-to-end under `qemu-aarch64-static 8.2.2` and `qemu-riscv64-static 8.2.2`).
+- **Open hardware check (`plan.json`):** `hardware: chips with AVX-512, SVE and RISC-V vectors for the final check. Emulators cover the rest` — **physical AVX-512F** already ran on AMD EPYC `znver5` (`20/20` bit-exact; `20/20 >= 80%` default and `19/20 >= 80%` `--strict-nan` in Round 2, `20/20` in Round 1); only **physical SVE and physical RISC-V vector silicon remain external** (both executed end-to-end under `qemu-aarch64-static 8.2.2` and `qemu-riscv64-static 8.2.2`).
 - **Deferred / non-blocking disclosures:**
   - `crates/slime-hir/src/attrs.rs` is now wired for `@lanes` (zero `E0209` warnings on `@lanes fn shade(...)`).
   - Tracked follow-ups `crates/slime-lower/src/core/types.rs:1006`, `half_float.rs:581`, and `specialize.rs` `visit_intrinsic_func_ids_mut` were not needed by V03 and remain untouched.
-  - `crates/slime-llvm/src/runtime/tables.rs` (1,780 lines) pre-exists as the sole failure in `h10_split_layout`.
-  - Round 2 `znver5` `--strict-nan` scores `19/20 >= 80%` (`k08_smooth_f32` `69.6%` vs non-canonicalizing C hand-tuned baseline; Round 1 Apple M5 Max `--strict-nan` disclosed `13/20 >= 80%`, `71.0%–106.4%`).
+  - `crates/slime-llvm/src/runtime/tables.rs` split into `tables.rs` (`890L`) + `tables/type_helpers.rs` (`914L`), and `tests/v03_simd_matrix.rs` split into `v03_simd_matrix/main.rs` (`1,337L`) + `round2.rs` (`224L`); `h10_split_layout` now passes.
+  - `k08_smooth_f32` `--strict-nan` (`69.6%` on `znver5` AVX-512F; Apple M5 Max `--strict-nan` `13/20 >= 80%`, `71.0%–106.4%`): `lanes_ifconv.rs:115-129` already defers qNaN canonicalization (`fcmp uno` + `select`) to the single function exit — minimal 2-op sequence; the C hand-tuned baselines (`ht_k08_smooth_f32` in `v03_bench20.rs:608,769`) omit qNaN canonicalization and were intentionally left unmodified rather than weakening the baseline.
   - Windows x86-64 and Linux ARM64 physical hosts were not run.

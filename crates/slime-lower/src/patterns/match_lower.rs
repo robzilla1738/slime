@@ -24,6 +24,9 @@ impl<'a> MirLowerCtx<'a> {
                 if self.module.is_type_linear(&sc_ty) {
                     self.module.unpacked_linear_temps.entry(bc.func.id).or_default().insert(tmp);
                 }
+                if let Some(ty) = self.check.expr_types.get(&scrutinee.id) {
+                    self.track_secret_local(bc, tmp, ty);
+                }
                 bc.emit(Statement::Assign {
                     place: Place::local(tmp),
                     rvalue: Rvalue::Use(op),
@@ -61,6 +64,9 @@ impl<'a> MirLowerCtx<'a> {
             if borrowed || defer_move {
                 self.bind_pattern_by_ref(bc, scrutinee_place.clone(), &sc_ty, &arm.pattern, span);
             } else {
+                if let Some(ty) = self.check.expr_types.get(&scrutinee.id) {
+                    self.collect_secret_pattern_locals(bc, ty, &arm.pattern);
+                }
                 self.bind_pattern_mir(bc, scrutinee_place.clone(), &sc_ty, &arm.pattern, span);
             }
             if let Some(guard) = &arm.guard {
@@ -76,12 +82,41 @@ impl<'a> MirLowerCtx<'a> {
                     bc.terminated = false;
                     continue;
                 }
+                let guard_secrets: Vec<LocalId> = if !borrowed && !defer_move {
+                    bc.scope_drop_locals
+                        .last()
+                        .map(|(_, v)| {
+                            v.iter()
+                                .copied()
+                                .filter(|ml| bc.func.secret_locals.contains(ml))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let guard_else = if !guard_secrets.is_empty() {
+                    let gfail = bc.func.add_block();
+                    let saved_bb = bc.cur_block;
+                    bc.cur_block = gfail;
+                    for ml in guard_secrets.into_iter().rev() {
+                        bc.emit(Statement::StorageDead { local: ml, span });
+                    }
+                    bc.func.block_mut(gfail).set_term(Terminator::Goto(next_bb));
+                    bc.cur_block = saved_bb;
+                    gfail
+                } else {
+                    next_bb
+                };
                 let body_bb = bc.func.add_block();
                 bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-                    cond, then_block: body_bb, else_block: next_bb, span: Self::mir_span(guard.span),
+                    cond, then_block: body_bb, else_block: guard_else, span: Self::mir_span(guard.span),
                 });
                 bc.cur_block = body_bb;
                 if defer_move {
+                    if let Some(ty) = self.check.expr_types.get(&scrutinee.id) {
+                        self.collect_secret_pattern_locals(bc, ty, &arm.pattern);
+                    }
                     self.bind_pattern_mir(bc, scrutinee_place.clone(), &sc_ty, &arm.pattern, span);
                 }
             }
@@ -464,6 +499,7 @@ impl<'a> MirLowerCtx<'a> {
                 });
                 if !is_ref {
                     t10::track_owned_local(&self.module, bc, ml);
+                    Self::record_secret_binding(bc, *local, ml);
                 }
                 if let Some(inner) = subpattern {
                     self.bind_pattern_mir(bc, Place::local(ml), ty, inner, span);
@@ -492,6 +528,7 @@ impl<'a> MirLowerCtx<'a> {
                             rvalue: Rvalue::Use(self.read_place_op(&bc.func, source)),
                             span,
                         });
+                        Self::record_secret_binding(bc, local, ml);
                     } else if let Some(inner) = &f.pattern {
                         self.bind_pattern_mir(bc, source, &field_ty, inner, span);
                     }
@@ -624,6 +661,7 @@ impl<'a> MirLowerCtx<'a> {
                         ),
                         span,
                     });
+                    Self::record_secret_binding(bc, hl, ml);
                 } else if let Some(ref sub) = f.pattern {
                     self.bind_pattern_mir(bc, fplace, &fty, sub, span);
                 }

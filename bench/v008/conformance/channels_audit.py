@@ -9,11 +9,9 @@ import re
 
 
 RUNS = ("build", "vm", "jit", "native", "web-build", "wasm",
-        "parked-build", "parked-vm", "parked-jit", "parked-native", "parked-web-build")
-REFUSALS = {
-    "parked-web-build": (b"codegen", b"freestanding wasm32"),
-}
+        "parked-build", "parked-vm", "parked-jit", "parked-native", "parked-web-build", "parked-wasm")
 WASM = "web-channels/web_channels.wasm"
+PARKED_WASM = "web-parked/web_parked.wasm"
 
 # Independently reviewed program text, including each loop bound, payload,
 # task body and the main function's order of calls. Never trust a source hash
@@ -76,27 +74,22 @@ def check(report, files, compiler, smoke):
         require(binary and report[prefix + "native_sha256"] == digest(binary), f"{stem} binary")
 
     require(report["native_sha256"] != report["parked_native_sha256"], "distinct executables")
-    module = files[WASM]
-    require(report["wasm_sha256"] == digest(module), "Wasm hash")
-    require(module.startswith(b"\x00asm\x01\x00\x00\x00"), "Wasm header")
-    for i in range(len(cases)):
-        name = f"probe_{i}".encode()
-        require(bytes([len(name)]) + name + b"\x00" in module, f"missing Wasm function probe_{i}")
+    for prefix, wasm_path in (("", WASM), ("parked_", PARKED_WASM)):
+        module = files[wasm_path]
+        require(report[prefix + "wasm_sha256"] == digest(module), f"{prefix}Wasm hash")
+        require(module.startswith(b"\x00asm\x01\x00\x00\x00"), f"{prefix}Wasm header")
+        for i in range(len(cases)):
+            name = f"probe_{i}".encode()
+            require(bytes([len(name)]) + name + b"\x00" in module,
+                    f"missing {prefix}Wasm function probe_{i}")
     require(set(report["runs"]) == set(RUNS), "backend coverage")
     for name in RUNS:
         run = report["runs"][name]
-        refusal = name in REFUSALS
-        require(type(run["exit_code"]) is int and run["exit_code"] == int(refusal), f"{name} exit")
+        require(type(run["exit_code"]) is int and run["exit_code"] == 0, f"{name} exit")
         stdout, stderr = files[name + ".stdout"], files[name + ".stderr"]
         require(run["stdout_sha256"] == digest(stdout), f"{name} stdout hash")
         require(run["stderr_sha256"] == digest(stderr), f"{name} stderr hash")
-        if refusal:
-            stage, target = REFUSALS[name]
-            reason = (b"error: " + stage + b" error: [E0426] Chan.recv_wait / Chan.send_wait require "
-                      b"parked-task resumption, which is unavailable on " + target + b" (")
-            require(not stdout and stderr.startswith(reason) and stderr.endswith(b")\n")
-                    and stderr.count(b"\n") == 1, f"{name} refusal")
-        elif not name.endswith("build"):
+        if not name.endswith("build"):
             require(stdout == output, f"{name} observations")
 
 
@@ -132,23 +125,19 @@ def negative_controls(report, files, compiler, smoke):
         path = f"web-{stem}.slime"
         omitted = files[path].replace(b'@export("probe_0")\n', b"")
         reject(f"web-{stem} program", {**report, key: digest(omitted)}, {**files, path: omitted})
-    missing = files[WASM].replace(b"probe_0", b"wrong_0")
-    reject("missing Wasm function probe_0", {**report, "wasm_sha256": digest(missing)},
-           {**files, WASM: missing})
+    for prefix, wasm_path in (("", WASM), ("parked_", PARKED_WASM)):
+        missing = files[wasm_path].replace(b"probe_0", b"wrong_0")
+        reject(f"missing {prefix}Wasm function probe_0", {**report, prefix + "wasm_sha256": digest(missing)},
+               {**files, wasm_path: missing})
     for name in RUNS:
-        if name.endswith("build") and name not in REFUSALS:
+        if name.endswith("build"):
             continue
         altered = deepcopy(report)
-        if name in REFUSALS:
-            wrong = b"error: codegen error: [E0426] wrong target\n"
-            altered["runs"][name]["stderr_sha256"] = digest(wrong)
-            reject(f"{name} refusal", altered, {**files, name + ".stderr": wrong})
-        else:
-            raw = files[name + ".stdout"].splitlines(keepends=True)
-            raw[0], raw[1] = raw[1], raw[0]
-            swapped = b"".join(raw)
-            altered["runs"][name]["stdout_sha256"] = digest(swapped)
-            reject(name + " observations", altered, {**files, name + ".stdout": swapped})
+        raw = files[name + ".stdout"].splitlines(keepends=True)
+        raw[0], raw[1] = raw[1], raw[0]
+        swapped = b"".join(raw)
+        altered["runs"][name]["stdout_sha256"] = digest(swapped)
+        reject(name + " observations", altered, {**files, name + ".stdout": swapped})
 
 
 if __name__ == "__main__":
@@ -158,15 +147,14 @@ if __name__ == "__main__":
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
-    require(not any((args.out / "web-parked").glob("*.wasm")), "unexpected parked Wasm module")
     names = ["channels.slime", "parked.slime", "native/channels", "parked-native/parked"]
-    names.extend(("web-channels.slime", "web-parked.slime", WASM))
+    names.extend(("web-channels.slime", "web-parked.slime", WASM, PARKED_WASM))
     names.extend(f"{run}.{stream}" for run in RUNS for stream in ("stdout", "stderr"))
     artifacts = {name: (args.out / name).read_bytes() for name in names}
     data = json.loads((args.out / "report.json").read_bytes(), object_pairs_hook=unique)
     compiler_hash = digest(args.slime.read_bytes())
     check(data, artifacts, compiler_hash, args.smoke)
-    print(f"Verified {7 * len(data['cases'])} channel observations and parked Wasm refusal")
+    print(f"Verified {8 * len(data['cases'])} channel observations across VM, JIT, native, and Wasm")
     if args.self_test:
         negative_controls(data, artifacts, compiler_hash, args.smoke)
         print("Channel evidence tamper controls passed")

@@ -15,11 +15,20 @@ fn unique_dir(tag: &str) -> PathBuf {
     d
 }
 
+fn bash_bin() -> &'static str {
+    let git_bash = r"C:\Program Files\Git\bin\bash.exe";
+    if cfg!(windows) && std::path::Path::new(git_bash).is_file() {
+        git_bash
+    } else {
+        "bash"
+    }
+}
+
 #[test]
 fn stage_runtime_desktop_profile_is_self_contained_for_c_headers() {
     let root = repo_root();
     let dir = unique_dir("stage_desktop");
-    let st = Command::new("bash")
+    let st = Command::new(bash_bin())
         .current_dir(&root)
         .args(["tools/dist/stage-runtime.sh", "--features", "desktop"])
         .arg(&dir)
@@ -51,7 +60,7 @@ fn stage_runtime_rejects_malformed_feature_lists_and_handles_spaces() {
     let root = repo_root();
     for bad in ["", ",", "core,", "bogus", "core,bogus", "core,,io"] {
         let dir = unique_dir("stage_malformed");
-        let out = Command::new("bash")
+        let out = Command::new(bash_bin())
             .current_dir(&root)
             .args(["tools/dist/stage-runtime.sh", "--features", bad])
             .arg(&dir)
@@ -65,7 +74,7 @@ fn stage_runtime_rejects_malformed_feature_lists_and_handles_spaces() {
     }
 
     let spaced = unique_dir("spaces").join("stage dir with spaces");
-    let ok = Command::new("bash")
+    let ok = Command::new(bash_bin())
         .current_dir(&root)
         .args(["tools/dist/stage-runtime.sh", "--features", "core"])
         .arg(&spaced)
@@ -100,11 +109,12 @@ fn pure_program_with_unused_pub_net_db_gui_gpu_clock_fs_adds_zero_bytes_and_deps
     ).expect("write min src");
 
     let big_dead = "Z".repeat(2048);
+    let lens_raw = lens.display().to_string();
+    let lens_toml = lens_raw.strip_prefix(r"\\?\").unwrap_or(&lens_raw).replace('\\', "/");
     fs::write(
         full.join("slime.toml"),
         format!(
-            "[package]\nname = \"pure\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[lib]\npath = \"src/lib.slime\"\n[dependencies]\nlens_core = {{ path = \"{}\" }}\n",
-            lens.display()
+            "[package]\nname = \"pure\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[lib]\npath = \"src/lib.slime\"\n[dependencies]\nlens_core = {{ path = \"{lens_toml}\" }}\n"
         ),
     ).expect("write full toml");
     fs::write(
@@ -158,8 +168,9 @@ pub fn main() -> i32 {{ answer(41) }}
     let n_full = dir.join("n_full");
     run_build(&min, &n_min, &["--target", "native"]);
     run_build(&full, &n_full, &["--target", "native"]);
-    let b_min = fs::read(n_min.join("pure")).expect("n_min");
-    let b_full = fs::read(n_full.join("pure")).expect("n_full");
+    let exe = format!("pure{}", std::env::consts::EXE_SUFFIX);
+    let b_min = fs::read(n_min.join(&exe)).expect("n_min");
+    let b_full = fs::read(n_full.join(&exe)).expect("n_full");
     assert_eq!(
         b_min.len(),
         b_full.len(),

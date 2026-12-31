@@ -9,13 +9,17 @@ use super::shared::*;
 
 pub(crate) const COMMAND: CommandSpec = CommandSpec {
     name: r##"bind"##,
-    about: r##"Generate safe Slime FFI bindings from a C11 header or Rust crate"##,
+    about: r##"Generate safe Slime FFI bindings from a C11/C++ header or Rust crate"##,
     help: &[
         HelpBlock { order: 121, text: r##"  bind <header.h> --out DIR [--name N] [--lib L] [--umbrella] [--json]
-    [--rust <crate|rustdoc.json> [--max-workers W] [--max-queue Q] [--allow-unsafe] [--no-default-features]]
-                                                 Generate safe Slime FFI bindings from C11 header or Rust crate"## },
+    [--cpp [--std c++17|c++20|c++23] [--include DIR]...]
+    [--rust <crate|rustdoc.json> [--max-workers W] [--max-queue Q] [--allow-unsafe] [--no-default-features] [--features LIST]]
+                                                 Generate safe Slime FFI bindings from C11/C++ header or Rust crate"## },
     ],
     options: &[
+        OptionSpec { flags: &[r##"--cpp"##], value: None, help: r##"Bind a C++17/20/23 header via clang++ AST JSON and emit exception-safe shim"## },
+        OptionSpec { flags: &[r##"--std"##], value: Some(r##"STD"##), help: r##"C++ standard flag for --cpp (default: c++17)"## },
+        OptionSpec { flags: &[r##"--include"##], value: Some(r##"DIR"##), help: r##"Extra include directory passed as -I to clang++ for --cpp (repeatable)"## },
         OptionSpec { flags: &[r##"--rust"##], value: None, help: r##"Bind a Rust crate directory, Cargo.toml, or rustdoc JSON payload"## },
         OptionSpec { flags: &[r##"--out"##], value: Some(r##"DIR"##), help: r##"Output package directory"## },
         OptionSpec { flags: &[r##"-o"##], value: Some(r##"DIR"##), help: r##"Alias for --out"## },
@@ -27,6 +31,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--max-queue"##], value: Some(r##"Q"##), help: r##"Rust async bridge ready-queue capacity (>= 1)"## },
         OptionSpec { flags: &[r##"--allow-unsafe"##], value: None, help: r##"Include unsafe Rust functions behind catch_unwind shims"## },
         OptionSpec { flags: &[r##"--no-default-features"##], value: None, help: r##"Disable default features in generated Rust shim Cargo.toml"## },
+        OptionSpec { flags: &[r##"--features"##], value: Some(r##"LIST"##), help: r##"Comma-separated Cargo features to enable for --rust"## },
         OptionSpec { flags: &[r##"--json"##], value: None, help: r##"Emit JSON report"## },
     ],
     json: JsonSpec::Flag { flag: "--json", schema: "schema_version,package,out_dir,functions,structs,enums,linear_handles,audit" },
@@ -40,11 +45,15 @@ struct BindArgs {
     name: Option<String>,
     lib: Option<String>,
     umbrella: bool,
+    cpp: bool,
+    cpp_std: Option<String>,
+    include_dirs: Vec<String>,
     rust: bool,
     max_workers: usize,
     max_queue: usize,
     allow_unsafe: bool,
     default_features: bool,
+    features: Vec<String>,
     json: bool,
 }
 
@@ -54,11 +63,15 @@ fn parse_bind(args: &[String]) -> Result<BindArgs, String> {
     let mut name = None;
     let mut lib = None;
     let mut umbrella = false;
+    let mut cpp = false;
+    let mut cpp_std = None;
+    let mut include_dirs = Vec::new();
     let mut rust = false;
     let mut max_workers = 4usize;
     let mut max_queue = 64usize;
     let mut allow_unsafe = false;
     let mut default_features = true;
+    let mut features = Vec::new();
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -67,6 +80,9 @@ fn parse_bind(args: &[String]) -> Result<BindArgs, String> {
             "--name" => name = Some(next_arg(args, &mut i, "--name")?),
             "--lib" | "--link" => lib = Some(next_arg(args, &mut i, "--link")?),
             "--umbrella" => umbrella = true,
+            "--cpp" => cpp = true,
+            "--std" => cpp_std = Some(next_arg(args, &mut i, "--std")?),
+            "--include" => include_dirs.push(next_arg(args, &mut i, "--include")?),
             "--rust" => rust = true,
             "--max-workers" => {
                 let raw = next_arg(args, &mut i, "--max-workers")?;
@@ -78,6 +94,13 @@ fn parse_bind(args: &[String]) -> Result<BindArgs, String> {
             }
             "--allow-unsafe" => allow_unsafe = true,
             "--no-default-features" => default_features = false,
+            "--features" => {
+                let raw = next_arg(args, &mut i, "--features")?;
+                // Preserve whitespace and duplicates so validate_cargo_features rejects them uniformly.
+                for part in raw.split(',') {
+                    features.push(part.to_owned());
+                }
+            }
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime bind`")),
             p => {
@@ -95,19 +118,44 @@ fn parse_bind(args: &[String]) -> Result<BindArgs, String> {
         name,
         lib,
         umbrella,
+        cpp,
+        cpp_std,
+        include_dirs,
         rust,
         max_workers,
         max_queue,
         allow_unsafe,
         default_features,
+        features,
         json,
     })
 }
 
 pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
     let a = parse_bind(args).map_err(CliError::usage)?;
+    if a.cpp && a.rust {
+        return Err(CliError::usage("`--cpp` cannot be combined with `--rust`".to_owned()));
+    }
+    if a.cpp && a.umbrella {
+        return Err(CliError::usage("`--cpp` cannot be combined with `--umbrella`".to_owned()));
+    }
+    if a.cpp {
+        if !a.features.is_empty() {
+            return Err(CliError::usage("`--features` requires `--rust`".to_owned()));
+        }
+        return run_cpp(&a);
+    }
+    if a.cpp_std.is_some() {
+        return Err(CliError::usage("`--std` requires `--cpp`".to_owned()));
+    }
+    if !a.include_dirs.is_empty() {
+        return Err(CliError::usage("`--include` requires `--cpp`".to_owned()));
+    }
     if a.rust {
         return run_rust(&a).map_err(CliError::runtime);
+    }
+    if !a.features.is_empty() {
+        return Err(CliError::usage("`--features` requires `--rust`".to_owned()));
     }
     if a.umbrella {
         return run_umbrella(&a).map_err(CliError::runtime);
@@ -115,10 +163,96 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
     crate::v05_cli::cmd_bind(&a.target, &a.out_dir, a.name.as_deref(), a.lib.as_deref(), a.json).map_err(CliError::runtime)
 }
 
+fn validate_cpp_package_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || name.starts_with('-')
+    {
+        return Err(format!(
+            "invalid --name `{name}` (expected non-empty ASCII [A-Za-z0-9_-], not starting with `-`)"
+        ));
+    }
+    Ok(())
+}
+
+fn run_cpp(a: &BindArgs) -> Result<i32, CliError> {
+    use slime_interop::cpp_bind::{bind_cpp_header, CppBindOptions};
+    let std_ver = a.cpp_std.as_deref().unwrap_or("c++17");
+    if !matches!(std_ver, "c++17" | "c++20" | "c++23") {
+        return Err(CliError::runtime(format!(
+            "unsupported --std `{std_ver}` (expected c++17, c++20, or c++23)"
+        )));
+    }
+    let pkg_name = a.name.clone().unwrap_or_else(|| module_stem(&a.target));
+    validate_cpp_package_name(&pkg_name).map_err(CliError::usage)?;
+    let mut opts = CppBindOptions::new(&a.target, &pkg_name);
+    opts.std = std_ver.to_owned();
+    opts.include_dirs = a.include_dirs.iter().map(std::path::PathBuf::from).collect();
+    let bound = bind_cpp_header(&opts).map_err(|e| CliError::runtime(e.to_string()))?;
+
+    let out_dir = Path::new(&a.out_dir);
+    fs::create_dir_all(out_dir)
+        .map_err(|e| CliError::runtime(format!("mkdir `{}`: {e}", out_dir.display())))?;
+    let toml = format!(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"0.4\"\n",
+        bound.package_name.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    fs::write(out_dir.join("slime.toml"), toml)
+        .map_err(|e| CliError::runtime(format!("write slime.toml: {e}")))?;
+    fs::write(out_dir.join("lib.slime"), &bound.slime_source)
+        .map_err(|e| CliError::runtime(format!("write lib.slime: {e}")))?;
+    let shim_name = format!("{}_shim.cpp", bound.package_name);
+    fs::write(out_dir.join(&shim_name), &bound.c_shim_cpp)
+        .map_err(|e| CliError::runtime(format!("write {shim_name}: {e}")))?;
+    fs::write(out_dir.join("build.sh"), &bound.build_script_sh)
+        .map_err(|e| CliError::runtime(format!("write build.sh: {e}")))?;
+
+    let template_insts = bound.classes.iter().filter(|c| c.is_template_inst).count();
+    let ctors: usize = bound.classes.iter().map(|c| c.ctors.len()).sum();
+    let methods: usize = bound.classes.iter().map(|c| c.methods.len()).sum();
+    let zc_params: usize = bound
+        .functions
+        .iter()
+        .chain(bound.classes.iter().flat_map(|c| c.ctors.iter().chain(&c.methods)))
+        .flat_map(|m| &m.params)
+        .filter(|p| p.zero_copy_view)
+        .count();
+    if a.json {
+        println!(
+            r#"{{"schema_version":1,"mode":"cpp","package":"{}","out_dir":"{}","source_header":"{}","std":"{}","classes":{},"template_insts":{},"ctors":{},"methods":{},"functions":{},"zero_copy_params":{},"shim":"{}","build_script":"build.sh"}}"#,
+            json_escape(&bound.package_name),
+            json_escape(&a.out_dir),
+            json_escape(&bound.source_header),
+            json_escape(std_ver),
+            bound.classes.len(),
+            template_insts,
+            ctors,
+            methods,
+            bound.functions.len(),
+            zc_params,
+            json_escape(&shim_name)
+        );
+    } else {
+        println!(
+            "bound C++ `{}` ({std_ver}) -> `{}` ({} class(es), {template_insts} template inst(s), {ctors} ctor(s), {methods} method(s), {} fn(s), {zc_params} zero-copy param(s))",
+            a.target,
+            a.out_dir,
+            bound.classes.len(),
+            bound.functions.len(),
+        );
+    }
+    Ok(0)
+}
+
 fn run_rust(a: &BindArgs) -> Result<i32, String> {
     use slime_interop::rust_bind::{
-        bind_rust_crate_from_json, discover_dep_rustdoc_jsons_detailed, RustBindOptions,
+        bind_rust_crate_from_json_with_features, discover_dep_rustdoc_jsons_with_features,
+        validate_cargo_features, RustBindOptions,
     };
+    let feat_refs: Vec<&str> = a.features.iter().map(String::as_str).collect();
+    validate_cargo_features(&feat_refs).map_err(|e| e.to_string())?;
     let input = Path::new(&a.target);
     let out_dir = Path::new(&a.out_dir);
     let mut dep_jsons = std::collections::BTreeMap::new();
@@ -145,6 +279,9 @@ fn run_rust(a: &BindArgs) -> Result<i32, String> {
             .arg(&target_dir);
         if !a.default_features {
             rd_cmd.arg("--no-default-features");
+        }
+        if !a.features.is_empty() {
+            rd_cmd.arg("--features").arg(a.features.join(","));
         }
         let cmd_out = rd_cmd
             .args(["--lib", "--", "-Z", "unstable-options", "--output-format", "json"])
@@ -194,8 +331,14 @@ fn run_rust(a: &BindArgs) -> Result<i32, String> {
         let json_path = target_dir.join("doc").join(format!("{lib_ident}.json"));
         let root = fs::read_to_string(&json_path)
             .map_err(|e| format!("failed to read `{}`: {e}", json_path.display()))?;
-        let disc = discover_dep_rustdoc_jsons_detailed(&root, &manifest, &target_dir)
-            .map_err(|e| e.to_string())?;
+        let disc = discover_dep_rustdoc_jsons_with_features(
+            &root,
+            &manifest,
+            &target_dir,
+            a.default_features,
+            &feat_refs,
+        )
+        .map_err(|e| e.to_string())?;
         dep_jsons = disc.jsons;
         dep_warnings = disc.warnings;
         root
@@ -211,7 +354,8 @@ fn run_rust(a: &BindArgs) -> Result<i32, String> {
         default_features: a.default_features,
         dep_jsons,
     };
-    let mut bound = bind_rust_crate_from_json(&root_json, &opts).map_err(|e| e.to_string())?;
+    let mut bound = bind_rust_crate_from_json_with_features(&root_json, &opts, &feat_refs)
+        .map_err(|e| e.to_string())?;
     for warn in &dep_warnings {
         *bound
             .report

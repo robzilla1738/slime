@@ -168,8 +168,18 @@ fn build_shared_core(dir: &Path, module: &ExportModule) -> PathBuf {
     fs::write(dir.join("slime_p07_conformance.h"), emit_conformance_c_header()).expect("write conf h");
     fs::write(dir.join("p07core.c"), core_c_impl()).expect("write p07core.c");
     let lib = dir.join(dylib_name("p07core"));
-    let out = Command::new("clang")
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
+    let mut cc = Command::new("clang");
+    cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
+    if cfg!(windows) {
+        let implib = dir.join("p07core.lib");
+        cc.arg(format!("-Wl,/implib:{}", implib.display()));
+        for sym in ["slime_scale_and_sum", "slime_million_sum", "slime_stream_decode_bytes"] {
+            cc.arg(format!("-Wl,/EXPORT:{sym}"));
+        }
+    } else {
+        cc.arg("-fPIC");
+    }
+    let out = cc
         .arg(dir.join("p07core.c"))
         .arg("-o")
         .arg(&lib)
@@ -264,19 +274,35 @@ int main() {
 }
 "#;
     fs::write(cpp_dir.join("driver.cpp"), cpp_driver).expect("p07 test");
+    let link_lib = if cfg!(windows) {
+        core_dir.join("p07core.lib")
+    } else {
+        shared_lib.clone()
+    };
     for std_flag in ["-std=c++17", "-std=c++20"] {
-        let bin = cpp_dir.join(format!("driver_{}", &std_flag[5..]));
-        run_cmd(
-            Command::new("clang++")
-                .args([std_flag, "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic"])
-                .arg(cpp_dir.join("driver.cpp"))
-                .arg(&shared_lib)
-                .arg(format!("-Wl,-rpath,{}", core_dir.display()))
-                .arg("-o")
-                .arg(&bin),
-            &format!("compile {std_flag}"),
-        );
-        let out = run_cmd(&mut Command::new(&bin), &format!("run {std_flag}"));
+        let bin = cpp_dir.join(format!(
+            "driver_{}{}",
+            &std_flag[5..],
+            if cfg!(windows) { ".exe" } else { "" }
+        ));
+        let mut cc_cpp = Command::new("clang++");
+        cc_cpp
+            .args([std_flag, "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic"])
+            .arg(cpp_dir.join("driver.cpp"))
+            .arg(&link_lib);
+        if !cfg!(windows) {
+            cc_cpp.arg(format!("-Wl,-rpath,{}", core_dir.display()));
+        }
+        run_cmd(cc_cpp.arg("-o").arg(&bin), &format!("compile {std_flag}"));
+        let mut run_cpp = Command::new(&bin);
+        if cfg!(windows) {
+            let cur = std::env::var_os("PATH").unwrap_or_default();
+            let mut p = std::ffi::OsString::from(core_dir.as_os_str());
+            p.push(";");
+            p.push(cur);
+            run_cpp.env("PATH", p);
+        }
+        let out = run_cmd(&mut run_cpp, &format!("run {std_flag}"));
         assert!(out.contains("CPP_OK"));
     }
 
@@ -351,7 +377,7 @@ print("PYTHON_OK")
         let node_test = format!(
             r#"
 import assert from "node:assert/strict";
-import {{ loadP07core, createCancelToken, retainBuffer, checkThreadAffinity, threadAffinityOwner }} from "{node_dir}/p07core.mjs";
+import {{ loadP07core, createCancelToken, retainBuffer, checkThreadAffinity, threadAffinityOwner }} from "./p07core.mjs";
 
 function lebU(n) {{
   const out = [];
@@ -550,7 +576,6 @@ checkThreadAffinity(threadAffinityOwner);
 assert.throws(() => checkThreadAffinity(Symbol("other")), /affinity/);
 console.log("NODE_OK");
 "#,
-            node_dir = node_dir.display(),
         );
         fs::write(node_dir.join("run.mjs"), node_test).expect("p07 test");
         let out = run_cmd(
@@ -781,21 +806,23 @@ class Program {{
         if has_jni_headers {
             let mut jni_cc = Command::new("clang");
             jni_cc
-                .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
+                .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
+            if !cfg!(windows) {
+                jni_cc.arg("-fPIC");
+            }
+            jni_cc
                 .arg(format!("-I{}", inc1.display()));
             if inc2.exists() {
                 jni_cc.arg(format!("-I{}", inc2.display()));
             }
-            run_cmd(
-                jni_cc
-                    .arg(format!("-I{}", jni_dir.display()))
-                    .arg(jni_dir.join("p07core_jni.c"))
-                    .arg(&shared_lib)
-                    .arg(format!("-Wl,-rpath,{}", core_dir.display()))
-                    .arg("-o")
-                    .arg(&jni_lib),
-                "compile JNI bridge",
-            );
+            jni_cc
+                .arg(format!("-I{}", jni_dir.display()))
+                .arg(jni_dir.join("p07core_jni.c"))
+                .arg(&link_lib);
+            if !cfg!(windows) {
+                jni_cc.arg(format!("-Wl,-rpath,{}", core_dir.display()));
+            }
+            run_cmd(jni_cc.arg("-o").arg(&jni_lib), "compile JNI bridge");
             let out_classes = dir.0.join("jvm_classes");
             fs::create_dir_all(&out_classes).expect("p07 test");
             run_cmd(
@@ -1004,6 +1031,8 @@ fn p07_abi_v1_ts_envelopes_compile_and_run_in_node() {
     };
     let dts = emit_ts_declarations(&m, &TsEmitOptions::default()).expect("dts");
     let mjs = emit_mjs_wrapper(&m, &TsEmitOptions::default()).expect("mjs");
+    assert!(dts.contains("/// <reference lib=\"esnext.disposable\" />"));
+    assert!(!mjs.contains("/// <reference"));
     assert!(dts.contains("AbortSignal"));
     assert!(mjs.contains("AbortSignal"));
     assert!(mjs.contains("FinalizationRegistry"));
@@ -1013,10 +1042,9 @@ fn p07_abi_v1_ts_envelopes_compile_and_run_in_node() {
 
     // Compile a real minimal WebAssembly module with exported memory and echo functions
     // and exercise OwnedBuffer, AbiError (UTF-8 message), Callback, and AsyncCompletion live.
-    let run_mjs = format!(
-        r#"
+    let run_mjs = r#"
 import assert from "node:assert/strict";
-import {{ loadCbmod }} from "{dir}/cbmod.mjs";
+import { loadCbmod } from "./cbmod.mjs";
 
 // Minimal valid WASM binary exporting:
 // - memory (1 page)
@@ -1059,9 +1087,9 @@ const wasmBytes = new Uint8Array([
 ]);
 
 const mod = await loadCbmod(wasmBytes);
-const owned = mod.echo_owned({{
+const owned = mod.echo_owned({
   ptr: 0x100, len: 12, cap: 32, align: 8, flags: 1, ownerId: 0x0102030405060708n, freed: true, vtable: 0x200, ctx: 0x300,
-}});
+});
 assert.equal(owned.ptr, 0x100);
 assert.equal(owned.len, 12);
 assert.equal(owned.cap, 32);
@@ -1072,7 +1100,7 @@ assert.equal(owned.ownerId, 0x0102030405060708n);
 assert.equal(owned.vtable, 0x200);
 assert.equal(owned.ctx, 0x300);
 
-const err = mod.echo_err({{ code: -7, trapCode: 3, domain: 2, requiredLen: 99n, message: "érror-ok" }});
+const err = mod.echo_err({ code: -7, trapCode: 3, domain: 2, requiredLen: 99n, message: "érror-ok" });
 assert.equal(err.code, -7);
 assert.equal(err.trapCode, 3);
 assert.equal(err.domain, 2);
@@ -1083,9 +1111,9 @@ let syncDropped = 0;
 let asyncDropped = 0;
 let asyncPayload = null;
 const rc = mod.run_cb(
-  {{ fn: () => 7, dropCtx: () => {{ syncDropped++; }}, threadSafe: true, reentrant: false }},
-  {{ onComplete: (_e, bytes) => {{ asyncPayload = bytes; }}, dropCtx: () => {{ asyncDropped++; }} }},
-  {{ ptr: 0, cap: 0, len: 0, align: 1 }},
+  { fn: () => 7, dropCtx: () => { syncDropped++; }, threadSafe: true, reentrant: false },
+  { onComplete: (_e, bytes) => { asyncPayload = bytes; }, dropCtx: () => { asyncDropped++; } },
+  { ptr: 0, cap: 0, len: 0, align: 1 },
   owned,
   err,
 );
@@ -1100,9 +1128,7 @@ assert.deepEqual(asyncPayload, new Uint8Array([9, 8]));
 assert.equal(asyncDropped, 1, "async completion drops once after invoke");
 assert.throws(() => mod.callbacks.invoke(doneId, null, new Uint8Array()), /already dropped|unknown callback/);
 console.log("TS_ABI_V1_OK");
-"#,
-        dir = dir.0.display()
-    );
+"#;
     fs::write(dir.0.join("run_cb.mjs"), run_mjs).expect("write run_cb.mjs");
     let out = run_cmd(Command::new("node").arg(dir.0.join("run_cb.mjs")), "node cbmod e2e");
     assert!(out.contains("TS_ABI_V1_OK"), "stdout={out}");
@@ -1285,7 +1311,7 @@ fn p07_round2_regressions_all_emitters() {
     assert!(kt_pkg.kotlin_src.contains("typealias ScaleResult = P07coreJni.ScaleResult"));
     assert!(kt_pkg.java_jni_src.contains("public static final class ScaleResult"));
     assert!(kt_pkg.jni_c_src.contains("com/my_pkg/P07coreJni$ScaleResult"));
-    let kt_bad_struct = ExportModule {
+    let mut kt_bad_struct = ExportModule {
         name: "ktbad".to_owned(),
         doc: None,
         budget: BudgetDecl::default(),
@@ -1306,6 +1332,9 @@ fn p07_round2_regressions_all_emitters() {
             no_alloc: true,
         }],
     };
+    assert!(emit_kotlin_package(&kt_bad_struct, &KotlinEmitOptions::default()).is_ok());
+    kt_bad_struct.structs[0].fields[0].ty =
+        AbiType::Slice { elem: Box::new(AbiType::Str), mutable: false };
     assert!(emit_kotlin_package(&kt_bad_struct, &KotlinEmitOptions::default()).is_err());
     let kt_nested = ExportModule {
         name: "ktnest".to_owned(),
@@ -1675,9 +1704,14 @@ inline void free_bump(int &val) noexcept { val += 7; }
     let abi_o = dir.0.join("slime_abi_v1.o");
     let calc_lib = dir.0.join(dylib_name("calc_cpp"));
     fs::write(&calc_cpp, &calc_bound.c_shim_cpp).expect("write calc_shim.cpp");
+    let mut calc_cc = Command::new("clang++");
+    calc_cc.args(["-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror"]);
+    if !cfg!(windows) {
+        calc_cc.arg("-fPIC");
+    }
     run_cmd(
-        Command::new("clang++")
-            .args(["-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-c"])
+        calc_cc
+            .arg("-c")
             .arg(format!("-I{}", dir.0.display()))
             .arg(format!("-I{}", rt_dir.display()))
             .arg(&calc_cpp)
@@ -1685,9 +1719,14 @@ inline void free_bump(int &val) noexcept { val += 7; }
             .arg(&calc_cpp_o),
         "compile calc_shim.cpp",
     );
+    let mut abi_cc = Command::new("clang");
+    abi_cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]);
+    if !cfg!(windows) {
+        abi_cc.arg("-fPIC");
+    }
     run_cmd(
-        Command::new("clang")
-            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-c"])
+        abi_cc
+            .arg("-c")
             .arg(format!("-I{}", rt_dir.display()))
             .arg(rt_dir.join("slime_abi_v1.c"))
             .arg("-o")
@@ -2029,9 +2068,13 @@ void reg_logger(int (*cb)(const char *fmt, ...)) { (void)cb; }
 
     fs::write(dir.0.join("vmath_tramp.c"), &tramp_c).expect("write tramp");
     let lib = dir.0.join(dylib_name("vmath"));
+    let mut vmath_cc = Command::new("clang");
+    vmath_cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
+    if !cfg!(windows) {
+        vmath_cc.arg("-fPIC");
+    }
     run_cmd(
-        Command::new("clang")
-            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
+        vmath_cc
             .arg(format!("-I{}", dir.0.display()))
             .arg(&src)
             .arg(dir.0.join("vmath_tramp.c"))
@@ -2217,9 +2260,13 @@ void i06_complete_once(SlimeAsyncCompletion_U64 ac, uint64_t val) {
 "#;
     fs::write(dir.0.join("i06rich.c"), c_impl).expect("write c");
     let lib = dir.0.join(dylib_name("i06rich"));
+    let mut rich_cc = Command::new("clang");
+    rich_cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
+    if !cfg!(windows) {
+        rich_cc.arg("-fPIC");
+    }
     run_cmd(
-        Command::new("clang")
-            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
+        rich_cc
             .arg(dir.0.join("i06rich.c"))
             .arg("-o")
             .arg(&lib),
@@ -2291,7 +2338,8 @@ print("I06_PY_OK")
         fs::write(gdir.join("i06rich/i06rich.h"), &c_hdr).expect("go h");
         fs::write(gdir.join("i06rich/i06rich.go"), &pkg.go_src).expect("go src");
         fs::copy(&lib, gdir.join("i06rich").join(dylib_name("i06rich"))).expect("cp lib");
-        // Negative validation regressions: Kotlin rejects Callback/AsyncCompletion return; Go rejects Str/Slice/Array in composites and Array/Slice/Str returns.
+        // Validation regressions: Kotlin rejects Callback/AsyncCompletion return; Go accepts Str/scalar-Slice/Array
+        // in composites and returns while still rejecting non-scalar Slice<Str>.
         let mut kt_bad_cb = m.clone();
         kt_bad_cb.functions.push(AbiFunc {
             name: "ret_cb".to_owned(),
@@ -2323,12 +2371,28 @@ print("I06_PY_OK")
                 handles: vec![],
                 functions: vec![AbiFunc { name: "f".to_owned(), export_symbol: "f".to_owned(), doc: None, params: vec![AbiParam { name: "b".to_owned(), ty: AbiType::Struct(StructId(0)) }], ret: AbiType::Void, no_alloc: true }],
             };
-            assert!(emit_go_package(&gm, &GoEmitOptions::default()).is_err(), "go must reject composite {bad_ty:?}");
+            assert!(emit_go_package(&gm, &GoEmitOptions::default()).is_ok(), "go should support composite {bad_ty:?}");
             gm.structs.clear();
             gm.functions[0].params.clear();
             gm.functions[0].ret = bad_ty.clone();
-            assert!(emit_go_package(&gm, &GoEmitOptions::default()).is_err(), "go must reject ret {bad_ty:?}");
+            assert!(emit_go_package(&gm, &GoEmitOptions::default()).is_ok(), "go should support ret {bad_ty:?}");
         }
+        let bad_sl = AbiType::Slice { elem: Box::new(AbiType::Str), mutable: false };
+        let mut gm_bad = ExportModule {
+            name: "gobad".to_owned(),
+            doc: None,
+            budget: BudgetDecl::default(),
+            c_name_spans: Default::default(),
+            structs: vec![AbiStruct { name: "Bad".to_owned(), doc: None, fields: vec![AbiField { name: "x".to_owned(), doc: None, ty: bad_sl.clone() }] }],
+            enums: vec![],
+            handles: vec![],
+            functions: vec![AbiFunc { name: "f".to_owned(), export_symbol: "f".to_owned(), doc: None, params: vec![AbiParam { name: "b".to_owned(), ty: AbiType::Struct(StructId(0)) }], ret: AbiType::Void, no_alloc: true }],
+        };
+        assert!(emit_go_package(&gm_bad, &GoEmitOptions::default()).is_err(), "go must reject composite Slice<Str>");
+        gm_bad.structs.clear();
+        gm_bad.functions[0].params.clear();
+        gm_bad.functions[0].ret = bad_sl;
+        assert!(emit_go_package(&gm_bad, &GoEmitOptions::default()).is_err(), "go must reject ret Slice<Str>");
         fs::write(
             gdir.join("main.go"),
             r#"package main
@@ -2467,8 +2531,11 @@ Console.WriteLine("I06_CS_OK");
             fs::write(jdir.join("i06rich_jni.c"), &kt.jni_c_src).expect("jni c");
             let jni_lib = jdir.join(dylib_name("i06rich_jni"));
             let mut cc = Command::new("clang");
-            cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
-                .arg(format!("-I{}", inc1.display()));
+            cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared"]);
+            if !cfg!(windows) {
+                cc.arg("-fPIC");
+            }
+            cc.arg(format!("-I{}", inc1.display()));
             if inc2.exists() { cc.arg(format!("-I{}", inc2.display())); }
             cc.arg(jdir.join("i06rich_jni.c"))
                 .arg(&lib)

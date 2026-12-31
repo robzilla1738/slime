@@ -10,7 +10,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     help: &[
         HelpBlock { order: 69, text: r##"  build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
                    [--release|--dev] [--debug] [--no-strip] [--opt size|speed] [--codegen-units auto|N]
-                   [--target-cpu generic|x86-64-v3|apple-m1|native] [--target-triple TRIPLE]
+                   [--target-cpu generic|x86-64-v3|apple-m1|native] [--target-triple TRIPLE] [--link static|dynamic]
                    [--simd128|--no-simd128 (web|web-worklet)] [--simd128 (native|c|windows-x86_64-msvc with --emit-compute)]
                    [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
                    [--pgo-generate|--pgo-use PATH (native)]
@@ -38,6 +38,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--codegen-units"##], value: Some(r##"auto|N"##), help: r##"Native codegen units"## },
         OptionSpec { flags: &[r##"--target-cpu"##], value: Some(r##"CPU"##), help: r##"Target CPU"## },
         OptionSpec { flags: &[r##"--target-triple"##], value: Some(r##"TRIPLE"##), help: r##"Cross target triple"## },
+        OptionSpec { flags: &[r##"--link"##], value: Some(r##"static|dynamic"##), help: r##"Executable link mode (static|dynamic)"## },
         OptionSpec { flags: &[r##"--features"##], value: Some(r##"LIST"##), help: r##"Comma-separated additive package features to enable"## },
         OptionSpec { flags: &[r##"--simd128"##], value: None, help: r##"Enable Web SIMD128"## },
         OptionSpec { flags: &[r##"--no-simd128"##], value: None, help: r##"Disable Web SIMD128"## },
@@ -111,13 +112,53 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
     } else {
         BuildProfile::Dev
     };
+    let is_web = matches!(req.target, BuildTarget::Web | BuildTarget::WebWorklet);
+    let native_library = matches!(req.target, BuildTarget::C | BuildTarget::Rust)
+        || (req.target == BuildTarget::Native && req.lib);
+    if req.link_mode.is_some()
+        && (req.lib
+            || !matches!(
+                req.target,
+                BuildTarget::Native | BuildTarget::Web | BuildTarget::WindowsX86_64Msvc
+            ))
+    {
+        return Err("--link applies only to native or web executables (omit --lib)".into());
+    }
+    let default_triple = CodegenOptions::default().native_triple;
+    let effective_triple = match req.target {
+        BuildTarget::WindowsX86_64Msvc => "x86_64-pc-windows-msvc",
+        _ => req.target_triple.unwrap_or(default_triple.as_str()),
+    };
+    let prov_triple = if is_web {
+        req.target_triple.unwrap_or("wasm32-unknown-unknown")
+    } else {
+        effective_triple
+    };
+    let effective_link_mode = if is_web {
+        req.link_mode.unwrap_or(slime_llvm::LinkMode::Static)
+    } else if let Some(mode) = req.link_mode {
+        mode
+    } else {
+        slime_llvm::lookup_target(effective_triple)
+            .map_or(slime_llvm::LinkMode::Dynamic, |desc| desc.default_link_mode)
+    };
+    if !native_library
+        && !req.lib
+        && matches!(
+            req.target,
+            BuildTarget::Native | BuildTarget::Web | BuildTarget::WindowsX86_64Msvc
+        )
+    {
+        if let Some(desc) = slime_llvm::lookup_target(prov_triple) {
+            slime_llvm::targets::validate_link_mode(desc, effective_link_mode)
+                .map_err(|e| e.message)?;
+        }
+    }
     let out_dir = PathBuf::from(req.out.unwrap_or("dist"));
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
 
     let mut artifacts: Vec<String> = Vec::new();
-    let native_library = matches!(req.target, BuildTarget::C | BuildTarget::Rust)
-        || (req.target == BuildTarget::Native && req.lib);
     use crate::native_output::{BuildOutput, Product};
     let product = match req.target {
         BuildTarget::Web | BuildTarget::WebWorklet => Some(Product::Wasm),
@@ -169,7 +210,10 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             if !pkg.graph.warnings.is_empty() {
                 eprint!("{}", render_mapped_diags(&sources, &pkg.graph.warnings, false));
             }
-            if req.debug { sources = crate::debugging::package_sources(&sources, &pkg.graph); }
+            if req.debug {
+                sources = crate::debugging::package_sources(&sources, &pkg.graph);
+                slime_hir::register_std_sources(&mut sources);
+            }
             let pkg_links = if target_kind == TargetKind::Native {
                 crate::ffi_links::collect_trusted_links(&pkg.graph)?
             } else {
@@ -465,9 +509,11 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
     // Keep MIR unused warnings quiet for mut.
     let _ = &mut mir;
 
-    let default_triple = CodegenOptions::default().native_triple;
-    let pgo_active = req.pgo_generate || req.pgo_use.is_some();
-    let units = (req.target == BuildTarget::Native && !req.lib && !req.window && !pgo_active && req.codegen_units != Some(1))
+    let units = (req.target == BuildTarget::Native
+        && !req.lib
+        && !req.window
+        && !req.pgo_generate
+        && req.codegen_units != Some(1))
         .then(|| crate::native_reuse::Units::new(&req, &mir, default_triple.contains("windows")));
     let mut reuse_slot = None;
     let mut reused = false;
@@ -480,18 +526,12 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         (BuildTarget::Web, _, _, _) | (BuildTarget::Native, true, true, _) => OptLevel::Oz,
         _ => OptLevel::O3,
     });
-    let is_web = matches!(req.target, BuildTarget::Web | BuildTarget::WebWorklet);
     let mut wasm_backend = crate::native_reuse::WasmBackend::new(
         publication.as_ref().filter(|_| is_web && req.reuse), &stem,
     );
     let simd128 = req.simd128.unwrap_or(is_web && req.release && opt == OptLevel::O3);
-    let default_opts = CodegenOptions::default();
-    let effective_triple = match req.target {
-        BuildTarget::WindowsX86_64Msvc => "x86_64-pc-windows-msvc",
-        _ => req.target_triple.unwrap_or(default_opts.native_triple.as_str()),
-    };
-    let (pgo_mode, pgo_sha256) = if req.pgo_generate {
-        (slime_llvm::profile::PgoMode::Generate, None)
+    let (pgo_mode, pgo_sha256, pgo_c_profile) = if req.pgo_generate {
+        (slime_llvm::profile::PgoMode::Generate, None, None)
     } else if let Some(pgo_path) = req.pgo_use {
         let raw = fs::read(pgo_path)
             .map_err(|e| format!("failed to read PGO profile `{pgo_path}`: {e}"))?;
@@ -519,9 +559,11 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         slime_llvm::profile::validate_profile_for_target(&prof, effective_triple)
             .map_err(|e| format!("incompatible PGO profile `{pgo_path}`: {e}"))?;
         let sha = prof.identity().sha256;
-        (slime_llvm::profile::PgoMode::Use(prof), Some(sha))
+        let sibling_profdata = PathBuf::from(format!("{pgo_path}.profdata"));
+        let c_prof = sibling_profdata.is_file().then_some(sibling_profdata);
+        (slime_llvm::profile::PgoMode::Use(prof), Some(sha), c_prof)
     } else {
-        (slime_llvm::profile::PgoMode::Off, None)
+        (slime_llvm::profile::PgoMode::Off, None, None)
     };
     let is_cross_target = slime_llvm::driver::is_cross_triple(effective_triple);
     let mut resolved_cpu_info: Option<slime_llvm::ResolvedCpu> = None;
@@ -1155,6 +1197,16 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             } else {
                 cmd.args(["-lm", "-pthread", "-Wl,--gc-sections"]);
             }
+            if req.link_mode.is_some() {
+                if let Some(desc) = slime_llvm::lookup_target(&opts.native_triple) {
+                    cmd.args(slime_llvm::targets::repro_link_flags(
+                        desc,
+                        effective_link_mode,
+                        req.release,
+                        req.debug || req.no_strip,
+                    ));
+                }
+            }
             let output = cmd.arg("-o").arg(&bin_out)
                 .output()
                 .map_err(|e| format!("failed to invoke clang for native window build: {e}"));
@@ -1213,6 +1265,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 app_adapter,
                 result_main: build_is_result_main.then_some(false),
                 pgo: pgo_mode.clone(),
+                pgo_c_profile: pgo_c_profile.clone(),
                 ..CodegenOptions::default()
             };
             let emitted = emit_build(&opts)?;
@@ -1312,6 +1365,14 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 } else {
                     cmd.arg("-lm");
                 }
+                if let Some(desc) = slime_llvm::lookup_target(&opts.native_triple) {
+                    cmd.args(slime_llvm::targets::repro_link_flags(
+                        desc,
+                        effective_link_mode,
+                        req.release,
+                        req.debug || req.no_strip,
+                    ));
+                }
                 for lib in &pkg_links {
                     cmd.arg(format!("-l{lib}"));
                 }
@@ -1402,9 +1463,10 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     req.record && slime_llvm::driver::should_enable_recording(&ir_for_link, Some(&harness));
                 let harness = inject_native_runtime_init(harness, &ir_for_link, req.record);
                 let published = publication.as_ref().expect("native staging directory").root().join(&exe_name);
-                let compiled = compile_native_with_units(
+                let compiled = slime_llvm::driver::compile_native_with_link_mode(
                     &ir_for_link, &bin_out, &opts, Some(&harness), req.record, &pkg_links, &published,
                     units.as_ref().map(|u| u as &dyn NativeUnits),
+                    effective_link_mode,
                 ).map_err(|e| if pkg_links.is_empty() { e.to_string() } else { format!("native link failed:\n{e}") })?;
                 if req.release
                     && !req.debug
@@ -1426,7 +1488,13 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         }
     };
 
-    if req.debug && req.target == BuildTarget::Native && !req.lib && (req.release || cfg!(target_os = "macos")) {
+    if req.debug
+        && req.target == BuildTarget::Native
+        && !req.lib
+        && (req.release
+            || cfg!(target_os = "macos")
+            || (cfg!(target_os = "windows") && effective_triple.contains("msvc")))
+    {
         let output = publication.as_ref().expect("native staging directory");
         debug_bytes += crate::debugging::split_symbols(output, &primary_path, &mut artifacts)?;
     }
@@ -1470,19 +1538,15 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             }
             artifacts.insert(0, path.display().to_string());
         }
-        let prov_triple = if is_web {
-            "wasm32-unknown-unknown"
-        } else {
-            effective_triple
-        };
         if let Some(desc) = slime_llvm::lookup_target(prov_triple) {
+            let compiler_digest = crate::native_output::provenance::COMPILER_CONTENT_SHA256;
             let graph_digest = if let Some(ref pkg_dir) = pkg_dir_opt {
                 let graph_path = pkg_dir.join("slime.graph.json");
                 if graph_path.is_file() {
                     let text = fs::read_to_string(&graph_path)
                         .map_err(|e| format!("failed to read {}: {e}", graph_path.display()))?;
                     let graph = crate::native_output::build_graph::WorkspaceGraph::from_json(&text)?;
-                    Some(graph.graph_digest(env!("CARGO_PKG_VERSION"))?)
+                    Some(graph.graph_digest(compiler_digest)?)
                 } else {
                     None
                 }
@@ -1505,9 +1569,10 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 let link_mode = if native_library || is_web {
                     slime_llvm::LinkMode::Static
                 } else {
-                    desc.default_link_mode
+                    effective_link_mode
                 };
                 let recipe = crate::native_output::provenance::RecipeInput {
+                    compiler_digest: compiler_digest.to_owned(),
                     compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
                     target: desc,
                     link_mode,
@@ -1649,6 +1714,7 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     let mut codegen_units: Option<Option<usize>> = None;
     let mut target_cpu = None;
     let mut target_triple: Option<String> = None;
+    let mut link_mode: Option<slime_llvm::LinkMode> = None;
     let mut features: Vec<String> = Vec::new();
     let mut simd128 = None;
     let mut host_allocator = false;
@@ -1725,6 +1791,10 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
                     return Err(format!("invalid target triple `{value}`"));
                 }
                 target_triple = Some(value);
+            }
+            "--link" => {
+                let value = next_arg(args, &mut i, "--link")?;
+                link_mode = Some(slime_llvm::LinkMode::parse(&value).map_err(|e| e.message)?);
             }
             "--features" => {
                 let value = next_arg(args, &mut i, "--features")?;
@@ -1809,6 +1879,15 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
         return Err("--target-cpu is only supported on native targets (use --simd128 for web)".into());
     }
     let target_cpu = target_cpu.unwrap_or_default();
+    if link_mode.is_some()
+        && (lib
+            || !matches!(
+                target,
+                BuildTarget::Native | BuildTarget::Web | BuildTarget::WindowsX86_64Msvc
+            ))
+    {
+        return Err("--link applies only to native or web executables (omit --lib)".into());
+    }
     if window && target != BuildTarget::Native {
         return Err("--window requires --target native".into());
     }
@@ -1883,6 +1962,7 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
         codegen_units,
         target_cpu,
         target_triple,
+        link_mode,
         features,
         simd128,
         host_allocator,
@@ -1922,6 +2002,7 @@ struct BuildArgs {
     codegen_units: Option<usize>,
     target_cpu: slime_llvm::TargetCpu,
     target_triple: Option<String>,
+    link_mode: Option<slime_llvm::LinkMode>,
     features: Vec<String>,
     simd128: Option<bool>,
     host_allocator: bool,
@@ -1963,7 +2044,7 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
     cmd_build(BuildRequest {
         file: &a.file, target: a.target, lib: a.lib, window: a.window, release: a.release,
         record: a.record, fault_inject: a.fault_inject, pgo_generate: a.pgo_generate, pgo_use: a.pgo_use.as_deref(), opt: a.opt, codegen_units: a.codegen_units,
-        target_cpu: a.target_cpu, target_triple: a.target_triple.as_deref(), features: &a.features, simd128: a.simd128,
+        target_cpu: a.target_cpu, target_triple: a.target_triple.as_deref(), link_mode: a.link_mode, features: &a.features, simd128: a.simd128,
         host_allocator: a.host_allocator, debug: a.debug, no_strip: a.no_strip, locked: a.locked,
         offline: a.offline, emit_iface: a.emit_iface, reuse: a.reuse, out: a.out.as_deref(),
         emit_llvm: a.emit_llvm, emit_shaders: a.emit_shaders, emit_glsl_es: a.emit_glsl_es,

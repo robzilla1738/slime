@@ -279,6 +279,12 @@ pub fn compile_package_with_sources(
     compile_package_with_target_and_features(pkg_dir, options, None, &[], sources)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompileMode {
+    Full,
+    Check,
+}
+
 /// Compiles a package with explicit root feature selections enabled.
 pub fn compile_package_with_features(
     pkg_dir: &Path,
@@ -295,7 +301,7 @@ pub fn compile_package_with_features(
         &BTreeMap::new(),
         None,
     )?;
-    compile_graph_inner(graph, linked, options, None, &mut sources, None, false)
+    compile_graph_inner(graph, linked, options, None, &mut sources, None, false, CompileMode::Full)
 }
 
 /// Compiles a package for an explicit P08 target profile ID/triple and root features.
@@ -315,7 +321,28 @@ pub fn compile_package_with_target_and_features(
         &BTreeMap::new(),
         None,
     )?;
-    compile_graph_inner(graph, linked, options, target_id, sources, None, true)
+    compile_graph_inner(graph, linked, options, target_id, sources, None, true, CompileMode::Full)
+}
+
+/// Checks a package for an explicit P08 target profile ID/triple and root features
+/// without building package interfaces (`CompiledPackage::interfaces` is empty).
+pub fn check_package_with_target_and_features(
+    pkg_dir: &Path,
+    options: &CompilePkgOptions,
+    target_id: Option<&str>,
+    features: &[String],
+    sources: &mut SourceMap,
+) -> Result<CompiledPackage, Vec<Diagnostic>> {
+    let (graph, linked) = resolve_with_options(
+        pkg_dir,
+        options.target,
+        None,
+        sources,
+        features,
+        &BTreeMap::new(),
+        None,
+    )?;
+    compile_graph_inner(graph, linked, options, target_id, sources, None, true, CompileMode::Check)
 }
 
 /// Compile a resident diagnostic snapshot with resolved direct-call bindings.
@@ -334,7 +361,7 @@ pub fn compile_package_tracking_calls(
         &BTreeMap::new(),
         None,
     )?;
-    let pkg = compile_graph_inner(graph, linked, options, None, sources, Some(calls), true)?;
+    let pkg = compile_graph_inner(graph, linked, options, None, sources, Some(calls), true, CompileMode::Full)?;
     pkg.validate_entry(EntryContract::CheckOrTest)?;
     Ok(pkg)
 }
@@ -375,7 +402,7 @@ pub(crate) fn compile_graph(
     sources: &SourceMap,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
     let mut owned = sources.clone();
-    compile_graph_inner(graph, linked, options, None, &mut owned, None, false)
+    compile_graph_inner(graph, linked, options, None, &mut owned, None, false, CompileMode::Full)
 }
 
 struct ExpandedPkg {
@@ -513,6 +540,7 @@ fn remap_pkg_diagnostics(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_graph_inner(
     mut graph: PackageGraph,
     mut linked: LinkedSource,
@@ -521,6 +549,7 @@ fn compile_graph_inner(
     sources: &mut SourceMap,
     calls: Option<&mut slime_check::DirectCalls>,
     sync_caller_sources: bool,
+    mode: CompileMode,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
     let mut lockfile = graph.to_lockfile();
     let mut registry = std::collections::BTreeSet::new();
@@ -608,7 +637,10 @@ fn compile_graph_inner(
     let CheckedGraph { mut hir, check, dependency_files, package_files, text } =
         check_graph(&graph, linked, target_id, calls)
             .map_err(|diags| remap_pkg_diagnostics(&expanded_map, diags))?;
-    let interfaces = PackageInterface::from_graph(&graph, &hir, &check, &package_files);
+    let interfaces = match mode {
+        CompileMode::Full => PackageInterface::from_graph(&graph, &hir, &check, &package_files),
+        CompileMode::Check => BTreeMap::new(),
+    };
 
     // Public names in dependencies participate in source imports and their
     // package interfaces. Only the root defines this artifact's ABI.

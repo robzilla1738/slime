@@ -65,9 +65,7 @@ pub(crate) fn emit_module_inner(
         }
         shaken
     };
-    let shaken_owned;
-    let mut m_owned: Module;
-    let m_base: &Module = if options.profile == BuildProfile::Release {
+    let mut m_owned: Option<Module> = if options.profile == BuildProfile::Release {
         let rel_roots = release_roots(module, &explicit_roots);
         if let Err(diags) = check_release_invariants(module, &rel_roots) {
             let msgs: Vec<String> = diags
@@ -79,13 +77,11 @@ pub(crate) fn emit_module_inner(
                 msgs.join("\n")
             )));
         }
-        shaken_owned = shake(&rel_roots);
-        &shaken_owned
+        Some(shake(&rel_roots))
     } else if options.tree_shake {
-        shaken_owned = shake(&explicit_roots);
-        &shaken_owned
+        Some(shake(&explicit_roots))
     } else {
-        module
+        None
     };
     let pgo_profile_opt = match &options.pgo {
         profile::PgoMode::Use(p) if options.target == Target::Native => {
@@ -96,16 +92,12 @@ pub(crate) fn emit_module_inner(
         _ => None,
     };
     let mut guard_hints: Vec<profile::specialize::GuardHint> = Vec::new();
-    let m: &Module = if (sources.is_none()
+    let run_proved = sources.is_none()
         && options.trap_mode != TrapMode::TrapSite
-        && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3 | OptLevel::Oz))
-        || pgo_profile_opt.is_some()
-    {
-        m_owned = m_base.clone();
-        if sources.is_none()
-            && options.trap_mode != TrapMode::TrapSite
-            && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3 | OptLevel::Oz)
-        {
+        && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3 | OptLevel::Oz);
+    let m: &Module = if run_proved || pgo_profile_opt.is_some() {
+        let owned = m_owned.get_or_insert_with(|| module.clone());
+        if run_proved {
             let proved_cfg = slime_mir::passes::proved_opt::ProvedOptConfig {
                 // Dev builds keep MIR shape/trap/nsw counts aligned with `-O0`
                 // (preserving `b03_llvm_slices`); Release builds run the full
@@ -122,7 +114,7 @@ pub(crate) fn emit_module_inner(
                     && options.export_aliases.is_empty(),
                 ..slime_mir::passes::proved_opt::ProvedOptConfig::default()
             };
-            let _ = slime_mir::passes::proved_opt::run_proved_passes(&mut m_owned, &proved_cfg);
+            let _ = slime_mir::passes::proved_opt::run_proved_passes(owned, &proved_cfg);
         }
         if let Some(prof) = pgo_profile_opt {
             let mut protected: std::collections::BTreeSet<slime_mir::FuncId> = options
@@ -130,42 +122,42 @@ pub(crate) fn emit_module_inner(
                 .iter()
                 .chain(batches.iter().map(|b| &b.function))
                 .chain(options.export_aliases.iter().map(|(name, _)| name))
-                .filter_map(|name| m_owned.func_by_name(name).map(|f| f.id))
+                .filter_map(|name| owned.func_by_name(name).map(|f| f.id))
                 .collect();
             if let Some(ref adapter) = options.app_adapter {
                 for mir_name in adapter.required_mir_fns() {
-                    if let Some(f) = m_owned.func_by_name(mir_name) {
+                    if let Some(f) = owned.func_by_name(mir_name) {
                         protected.insert(f.id);
                     }
                 }
             }
             let (_, hints) =
-                profile::specialize::specialize_hot_values(&mut m_owned, prof, &protected);
+                profile::specialize::specialize_hot_values(owned, prof, &protected);
             guard_hints = hints;
             if options.profile == BuildProfile::Release
                 && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3)
             {
                 let pgo_opt_mode = slime_mir::opt::OptMode::ProfileGuided(prof.clone());
                 let _ = slime_mir::opt::run_single_pass(
-                    &mut m_owned,
+                    owned,
                     slime_mir::opt::PassId::Inline,
                     &pgo_opt_mode,
                 );
                 let _ = slime_mir::opt::run_single_pass(
-                    &mut m_owned,
+                    owned,
                     slime_mir::opt::PassId::Specialize,
                     &pgo_opt_mode,
                 );
                 let _ = slime_mir::opt::run_single_pass(
-                    &mut m_owned,
+                    owned,
                     slime_mir::opt::PassId::ColdOutline,
                     &pgo_opt_mode,
                 );
             }
         }
-        &m_owned
+        &*owned
     } else {
-        m_base
+        m_owned.as_ref().unwrap_or(module)
     };
 
     let backend = match options.target {
@@ -188,10 +180,13 @@ pub(crate) fn emit_module_inner(
         && options.opt_level == OptLevel::O3
         && is_aarch64_native(options)
         && !options.native_triple.starts_with("aarch64_be");
+    let uses_wasm_sched =
+        options.target == Target::Wasm32 && wasm_sched::module_uses_wasm_parked_waits(m);
     let uses_alloc = uses_tables
         || uses_columns
         || module_uses_alloc(m)
-        || (options.target == Target::Wasm32 && options.host_allocator);
+        || (options.target == Target::Wasm32 && options.host_allocator)
+        || uses_wasm_sched;
     let uses_slices = module_mentions_slice_types(m);
 
     let mut out = String::with_capacity(4096);
@@ -279,14 +274,21 @@ pub(crate) fn emit_module_inner(
         if native_memory::emit(&mut out, m, ext, options.target)? {
             continue;
         }
-        let ext_ret = llvm_type(m, &ext.ret);
-        let ext_ret = if ext_ret == "{}" { "void" } else { &ext_ret };
-        let ext_params: Vec<String> = ext
-            .params
-            .iter()
-            .filter(|t| !matches!(t, Type::Unit))
-            .map(|t| llvm_type(m, t))
-            .collect();
+        let ret_abi = abi::return_abi(m, &ext.ret, options);
+        let ext_ret_lty = llvm_type(m, &ext.ret);
+        let ext_ret = abi::return_header(&ret_abi, &ext_ret_lty);
+        let mut ext_params = Vec::new();
+        if let abi::ReturnAbi::Sret { lty, align } = &ret_abi {
+            ext_params.push(format!("ptr sret({lty}) align {align}"));
+        }
+        let mut param_abi = abi::Parameters::new(m, options, &ext.ret);
+        for t in &ext.params {
+            if matches!(t, Type::Unit) {
+                continue;
+            }
+            let mode = param_abi.next(m, t, options);
+            ext_params.push(abi::argument_type(m, t, options, &mode));
+        }
         let _ = writeln!(
             out,
             "declare {ext_ret} @{}({})",
@@ -602,6 +604,39 @@ pub(crate) fn emit_module_inner(
             emit_table_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, &layouts, options.trap_mode)?;
         }
     }
+    if m.contains_secrets && uses_alloc && (uses_tables || module_mentions_table_types(m)) {
+        let _ = writeln!(
+            out,
+            r#"define internal void @__slime_secret_buf_wipe(ptr %t, ptr %data, i32 %cap, i64 %elem_sz) nounwind #0 {{
+entry:
+  %sp = getelementptr %slime.Table, ptr %t, i32 0, i32 11
+  %sec = load i32, ptr %sp
+  %is_sec = icmp ne i32 %sec, 0
+  %nz = icmp ne ptr %data, null
+  %cnz = icmp ne i32 %cap, 0
+  %a0 = and i1 %is_sec, %nz
+  %ok = and i1 %a0, %cnz
+  br i1 %ok, label %wipe, label %done
+wipe:
+  %c64 = zext i32 %cap to i64
+  %bytes = mul i64 %c64, %elem_sz
+  call void @llvm.memset.p0.p0.i64(ptr %data, i8 0, i64 %bytes, i1 true)
+  br label %done
+done:
+  ret void
+}}
+define internal void @__slime_secret_free_buf(ptr %t, i64 %elem_sz) nounwind #0 {{
+entry:
+  %data = load ptr, ptr %t
+  %cp = getelementptr %slime.Table, ptr %t, i32 0, i32 2
+  %cap = load i32, ptr %cp
+  call void @__slime_secret_buf_wipe(ptr %t, ptr %data, i32 %cap, i64 %elem_sz)
+  call void @__slime_free(ptr %data)
+  ret void
+}}
+"#
+        );
+    }
 
     if uses_columns {
         columns::emit_common(&mut out);
@@ -705,9 +740,6 @@ pub(crate) fn emit_module_inner(
     let mut specializations = std::collections::BTreeMap::new();
     let mut slice_checks = std::collections::BTreeSet::new();
     let mut pending_retain_fns = Vec::new();
-    conc::emit_task_decls(&mut out, m, options.target);
-    let workers = task_failure::Workers::emit(&mut out, m, options, &addr_taken_fns);
-    conc::emit_conc_helpers(&mut out, m, options, &workers);
     // Resolve extra external roots on the post-shake/post-opt module `m` so
     // `FuncId`s are never stale after `tree_shake` remapping.
     let mut extra_exports: Vec<slime_mir::FuncId> = options
@@ -726,7 +758,22 @@ pub(crate) fn emit_module_inner(
             }
         }
     }
-    let module_facts = crate::facts::proved::analyze_module(m, options.target, &extra_exports);
+    conc::emit_task_decls(&mut out, m, options);
+    if uses_wasm_sched {
+        wasm_sched::emit_scheduler_ir(&mut out, m, options.target);
+    }
+    let coro_plan = uses_wasm_sched.then(|| wasm_coro::CoroPlan::analyze(m, &addr_taken_fns));
+    let workers = task_failure::Workers::emit(&mut out, m, options, &addr_taken_fns, &extra_exports);
+    conc::emit_conc_helpers(&mut out, m, options, &workers);
+    let mut module_facts = crate::facts::proved::analyze_module(
+        m,
+        options.target,
+        &extra_exports,
+        options.trap_mode,
+        &depth_plan,
+        &func_track_stack,
+    );
+    relax_facts_for_abi(m, options, &sroa_enum_rets, &mut module_facts);
     let feat_attr = resolved_cpu.llvm_features_attr();
     let uwtable = if options.target == Target::Native && triple.contains("windows") {
         " uwtable(sync)"
@@ -772,9 +819,47 @@ pub(crate) fn emit_module_inner(
         let offset = out.len();
         let force_inline = retain_callbacks.contains(&func.id);
         let specialized = workers.contains(func.id).then_some(&workers);
+        let skip_normal = options.target == Target::Native
+            && debug.is_none()
+            && pgo_gen.is_none()
+            && pgo_use.is_none()
+            && specialized.is_some()
+            && !workers.needs_normal(func.id)
+            && func.extern_c.is_none()
+            && func.intrinsic.is_none();
         let fn_facts = module_facts.for_fn(func.id);
         let attr_group = fn_attr_groups.get(&func.id).copied().unwrap_or(0);
-        for worker in std::iter::once(None).chain(specialized.map(Some)) {
+        if let Some(plan) = coro_plan.as_ref().filter(|p| p.is_coro(func.id)) {
+            wasm_coro::emit_coro_and_wrapper(
+                &mut out,
+                m,
+                func,
+                options,
+                plan,
+                &mut tbaa,
+                fn_facts,
+                attr_group,
+                &mut slice_checks,
+                &mut pending_retain_fns,
+                &sroa_enum_rets,
+                &layouts,
+                &mut trap_table,
+                sources,
+                trap_sources,
+                emit_trap_reports.then_some(&mut trap_msgs),
+                fault_inject,
+                record_files,
+            )?;
+            if let Some(start) = start {
+                specializations.insert(func.name.clone(), EmissionCost {
+                    elapsed: start.elapsed(),
+                    ir_bytes: out.len() - offset,
+                });
+            }
+            continue;
+        }
+        let normal_iter = (!skip_normal).then_some(None);
+        for worker in normal_iter.into_iter().chain(specialized.map(Some)) {
             emit_function(
                 &mut out,
                 m,
@@ -796,6 +881,7 @@ pub(crate) fn emit_module_inner(
                 emit_trap_reports.then_some(&mut trap_msgs),
                 worker,
                 &workers,
+                coro_plan.as_ref(),
                 fault_inject,
                 record_files,
                 &depth_plan,
@@ -811,6 +897,9 @@ pub(crate) fn emit_module_inner(
                 ir_bytes: out.len() - offset,
             });
         }
+    }
+    if let Some(ref plan) = coro_plan {
+        plan.emit_helpers(&mut out, m, options);
     }
     for helper in pending_retain_fns {
         out.push_str(&helper);
@@ -843,8 +932,9 @@ pub(crate) fn emit_module_inner(
                 mir_name
             )));
         };
+        let ret_abi = abi::return_abi(m, &func.ret_ty, options);
         let ret_lty = llvm_type(m, &func.ret_ty);
-        let ret_hdr = if ret_lty == "{}" { "void" } else { &ret_lty };
+        let ret_hdr = abi::return_header(&ret_abi, &ret_lty);
         let sig_params = abi::signature(m, func, options);
         let call_args = sig_params.clone();
         let _ = writeln!(
@@ -854,18 +944,18 @@ pub(crate) fn emit_module_inner(
             export_sym,
             sig_params.join(", ")
         );
-        if ret_lty == "{}" {
+        if ret_hdr == "void" {
             let _ = writeln!(out, "  call void @{}({})", mir_name, call_args.join(", "));
             let _ = writeln!(out, "  ret void");
         } else {
             let _ = writeln!(
                 out,
                 "  %r = tail call {} @{}({})",
-                ret_lty,
+                ret_hdr,
                 mir_name,
                 call_args.join(", ")
             );
-            let _ = writeln!(out, "  ret {} %r", ret_lty);
+            let _ = writeln!(out, "  ret {} %r", ret_hdr);
         }
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
@@ -987,4 +1077,41 @@ define internal i64 @__slime_write(i32 %fd, ptr %buf, i64 %len) nounwind #0 {\n\
         uses_tables,
         trap_table,
     })
+}
+
+/// Relax proved effect attributes for ABI-lowered hidden `sret` writes and
+/// indirect/byval pointer parameter reads (for example Win64 `sret` and `ptr`).
+fn relax_facts_for_abi(
+    m: &Module,
+    opts: &CodegenOptions,
+    sroa_enum_rets: &std::collections::HashMap<slime_mir::FuncId, (slime_mir::EnumId, u32)>,
+    facts: &mut crate::facts::proved::ModuleFacts,
+) {
+    use crate::facts::proved::MemoryEffect;
+    for func in &m.functions {
+        let Some(ff) = facts.fns.get_mut(&func.id) else {
+            continue;
+        };
+        let has_sret = !sroa_enum_rets.contains_key(&func.id)
+            && matches!(abi::return_abi(m, &func.ret_ty, opts), abi::ReturnAbi::Sret { .. });
+        let mut params = abi::Parameters::new(m, opts, &func.ret_ty);
+        let has_indirect_param = func.param_locals().iter().any(|l| {
+            matches!(
+                params.next(m, &l.ty, opts),
+                abi::ParamAbi::Indirect(_) | abi::ParamAbi::StackSlice
+            )
+        });
+        if has_sret {
+            ff.memory = match ff.memory {
+                MemoryEffect::None | MemoryEffect::ArgMemRead | MemoryEffect::ArgMemReadWrite => {
+                    MemoryEffect::ArgMemReadWrite
+                }
+                MemoryEffect::Read | MemoryEffect::Unknown => MemoryEffect::Unknown,
+            };
+            ff.speculatable = false;
+        } else if has_indirect_param && ff.memory == MemoryEffect::None {
+            ff.memory = MemoryEffect::ArgMemRead;
+            ff.speculatable = false;
+        }
+    }
 }

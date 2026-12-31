@@ -82,14 +82,31 @@ fn rustc_run_bin(src: &str, tag: &str) -> Result<String, String> {
 }
 
 fn rustdoc_nightly_bin() -> Option<String> {
-    let probe = Command::new("rustdoc")
-        .args(["+nightly", "--version"])
+    let list = Command::new("rustup")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["toolchain", "list"])
         .output()
         .ok()?;
-    if probe.status.success() {
-        return Some("+nightly".to_owned());
+    if !list.status.success()
+        || !String::from_utf8_lossy(&list.stdout).lines().any(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|t| t == "nightly" || t.starts_with("nightly-"))
+        })
+    {
+        return None;
     }
-    None
+    let ok_rustdoc = Command::new("rustdoc")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let ok_cargo = Command::new("cargo")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    (ok_rustdoc && ok_cargo).then(|| "+nightly".to_owned())
 }
 
 fn extract_rustdoc_json(crate_dir: &std::path::Path, crate_name: &str) -> Option<String> {
@@ -509,7 +526,7 @@ fn main() {{
     while !started.load(Ordering::Acquire) {{
         thread::yield_now();
     }}
-    let _h2 = sched.try_submit(CancelToken::new(), |_| Ok(8u32)).expect("submit 2 (queued)");
+    let h2 = sched.try_submit(CancelToken::new(), |_| Ok(8u32)).expect("submit 2 (queued)");
     assert_eq!(sched.try_submit(CancelToken::new(), |_| Ok(9u32)).err(), Some(CompletionError::QueueFull));
 
     let mut fut = h1.future();
@@ -531,6 +548,9 @@ fn main() {{
 
     // Ensure duplicate completion cannot overwrite first result.
     assert_eq!(h1.complete(Ok(99u32)), Err(CompletionError::AlreadyCompleted));
+
+    // Wait for queued h2 to drain from the 1-slot queue before submitting the panic probe.
+    assert_eq!(h2.wait_timeout(Duration::from_secs(2)), Some(Ok(8u32)));
 
     // Panic containment inside worker.
     let hp = sched.try_submit::<u32, _>(CancelToken::new(), |_| panic!("boom")).expect("submit panic");
