@@ -43,7 +43,7 @@ Built `shop_product` composing ordinary Slime packages (every pure package decla
 
 | Artifact | Raw (B) | Gzip-9 (B) | Code (B) | SHA-256 | Linked Libraries |
 | --- | ---: | ---: | ---: | --- | --- |
-| `shop_product` (new X08 product) | `622,496` | `299,611` | `535,532` | `61ca9ed088fc2ec399ef1be7d7eb7a1f1937b5e5ac2ae5f4fdd4779217e14d6e` | `libSystem.B.dylib`, `libsqlite3.dylib` |
+| `shop_product` (new X08 product) | `622,496` | `299,678` | `535,532` | `fee8c774d3337aab9823159fffdaa0b3df76bae4111a0c51190f252553f2e83d` | `libSystem.B.dylib`, `libsqlite3.dylib` |
 | `slime_shop` (untouched A08/A16 ref) | `172,696` | `64,014` (`64,003` stripped scorecard) | `103,992` | `f208a6ff43cd56b6de0a4b94d1d39cd844ab8315ca4622de7a9e3a6076c2dd20` | `libSystem.B.dylib`, `libsqlite3.dylib` |
 | `slime_order` (untouched W5 ref) | `308,040` | `140,898` | `245,700` | `20422e1f3d6feb22f1f6d14fb40ffdd48be743b6731c1f789c9c17e7872628ed` | `libSystem.B.dylib`, `libsqlite3.dylib` |
 | `rust_order` (W5 peer ref) | `540,680` | `230,152` | — | `444c45af667a65289cdbd1f5552edf47d3719d411037a9d2a0748566cc22eaaa` | `libsqlite3.dylib`, `libSystem.B.dylib` |
@@ -148,6 +148,22 @@ node bench/v007/paired_bench/run_w5_paired.mjs --quick --slime-bin "$OUT/slime_o
 | `A15`/`A16` Artifact size & growth | PASS (Shop/W5 refs) | Untouched `slime_shop` `-66.1%` raw / `-68.3%` gzip-9 vs locked reference; `slime_order` `-43.0%` raw vs `rust_order`; `shop_web_shared` `243 B` raw / `217 B` gzip; `interactive.html` `7,701 B` gzip (`<10 KB`); `shop_product` `622,496 B` raw / `299,611 B` gzip. |
 | `A24` Application breadth | Partial (Shop product green) | Complete end-to-end product built solely with ordinary Slime packages and scoped runtime grants, verified in real Chrome CDP + Python independent SQLite reconciliation. All 9 journeys together belong to `Q06`/`Q09`. |
 | `A13`, `A14`, `A18`, `A19`, `A21`, `A22` | Separate orders / open | Orbit/Notes (`A13`), real-time audio (`A14`), F100/Studio/CI (`A18`), full 7-family Rust/Blood suite (`A19`), external consumers & multi-OS hosts (`A21`), and 7,200 s endurance (`A22`) are outside single-order `X08` scope. |
+
+## Round 2 review fixes (returned by `helium-cedar`)
+
+All 3 bugs returned in review of `674a94e2` (PR #497) were fixed at root cause, rebuilt byte-for-byte on raw size (`622,496 B`, `+67 B` gzip-9 to `299,678 B`, SHA-256 `fee8c774d3337aab9823159fffdaa0b3df76bae4111a0c51190f252553f2e83d`), and verified with regressions:
+
+1. **Anonymous session tenant isolation (`apps/slime_shop/product/src/main.slime`, `repo.slime`):** `create_session` now assigns each anonymous storefront session its own isolated tenant (`anon-<sid>`, role `guest`) instead of `tenant-a`/`customer`, and `lookup_session` rejects empty `tenant_id`/`role` instead of falling back to `tenant-a`/`customer`. Anonymous cookies get `403` on `tenant-a` orders, do not see `tenant-a` orders on `/`, and do not receive `tenant-a` events on `/events` or `/ws`.
+2. **`Idempotency-Key` includes order ID (`apps/slime_shop/product/src/repo.slime`, `main.slime`):** `hash_order_payload(order_id, sku, qty)` now hashes `{order_id}:{sku}:{qty}` so reusing an `Idempotency-Key` with a different order `id` returns `409 Conflict` without creating the second order or replaying the first order's receipt (matching the IETF `Idempotency-Key` draft).
+3. **Startup token revocation (`apps/slime_shop/product/src/repo.slime`):** `upsert_principal` now executes `DELETE FROM principals WHERE principal_id = ?` when the env token is empty, so restarting without `SLIME_TENANT_B_TOKEN` immediately revokes the prior token (`401`).
+4. **Test corrections (why changed, per `AGENTS.md`):**
+   - `verify_x08_e2e.py`: updated `Idempotency-Key` check from expecting `200` on distinct `id: 99` to expecting `409` (and `404` on `/orders/99`), while confirming identical `{id: 3, sku: 101, qty: 2}` replay still returns `200` with exact bytes; added anonymous cookie isolation (`/`, `403` on `/orders/3`, no `tenant-a` SSE leak) and restart revocation (`401` when `SLIME_TENANT_B_TOKEN` is unset); updated `/ws` test to assert `tenant-a` order #5 is not pushed to a guest WS session while the guest's own CSRF-protected order #6 is pushed.
+   - `verify_x08_browser.mjs`: updated post-checkout check to assert guest cookie gets `403` on `tenant-a` order #8 and does not list it on `/` while still showing its own order #7 and updated public catalog stock `5` on reload. Also waits for Chrome exit before `rmSync` cleanup.
+5. **Re-verified on rebuilt `shop_product` (`622,496 B` raw / `299,678 B` gzip-9):**
+   - `slime check --offline --locked apps/slime_shop/product`: `ok: package shop_product (10 package(s) checked, 0 errors)`.
+   - `verify_x08_e2e.py`: **7/7 PASS** (`all_passed: true`, including `concurrent_reservations_32_clients`: `201=10, 409=22`).
+   - `verify_x08_browser.mjs`: **PASS** (`wasm_hydrated: true`, `quote_text: "Total: $45.00 (7 left)"`, `guest_isolated_from_tenant_a: true`).
+6. **Non-external proof target still open (`--missed` + `--second`):** A07 W5 parity (goodput `0.681x`/`0.336x`, CPU/req `3.12x`/`5.60x` vs `rust_order`) remains unchanged and honestly disclosed from Round 1.
 
 ## Remaining Risks & Open Items
 

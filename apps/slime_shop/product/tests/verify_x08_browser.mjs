@@ -160,7 +160,8 @@ async function main() {
       return txt.includes("Order #7") && txt.includes("$45.00");
     }, "browser checkout receipt");
 
-    // Navigate back to /, verify live SSE stock push when another order commits via API!
+    // Navigate back to /, verify browser sees only its own guest session order #7 (stock=7),
+    // and CANNOT read tenant-a order #8 or receive tenant-a SSE events.
     await cdp.send("Page.navigate", { url: baseUrl + "/" });
     await waitFor(() => cdp.eval("Boolean(globalThis.__SLIME_SHOP_WEB__ && document.getElementById('stock-count')?.textContent === '7')"), "home stock=7");
     const apiRes = await fetch(baseUrl + "/orders", {
@@ -173,22 +174,32 @@ async function main() {
       body: JSON.stringify({ id: 8, sku: 101, qty: 2 }),
     });
     assert.equal(apiRes.status, 201);
-    await waitFor(() => cdp.eval("document.getElementById('stock-count')?.textContent === '5'"), "SSE stock update 7 -> 5");
+    const anonOrderRes = await cdp.eval(`fetch("/orders/8", { headers: { Accept: "application/json" } }).then((r) => r.status)`);
+    assert.equal(anonOrderRes, 403, `expected anonymous guest cookie to get 403 on tenant-a order #8, got ${anonOrderRes}`);
+    await cdp.send("Page.reload");
+    await waitFor(() => cdp.eval("document.getElementById('stock-count')?.textContent === '5'"), "reload shows updated stock 5");
+    const homeText = await cdp.eval("document.body.innerText");
+    assert.ok(homeText.includes("Order #7"), "guest session should still list its own order #7");
+    assert.ok(!homeText.includes("Order #8"), "guest session must NOT list tenant-a order #8");
 
     console.log(JSON.stringify({
       ok: true,
       browser: "Google Chrome headless CDP",
       wasm_hydrated: true,
       quote_text: quoteText,
-      sse_stock_pushed: "7 -> 5",
+      guest_isolated_from_tenant_a: true,
       traceparent: ssrRes.headers.get("traceparent"),
     }, null, 2));
   } finally {
     if (cdp) cdp.close();
-    if (chrome) chrome.kill("SIGTERM");
+    if (chrome) {
+      const closed = new Promise((r) => chrome.once("close", r));
+      chrome.kill("SIGTERM");
+      await closed;
+    }
     srv.kill("SIGTERM");
     await new Promise((r) => srv.once("close", r));
-    rmSync(tmp, { recursive: true, force: true });
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 

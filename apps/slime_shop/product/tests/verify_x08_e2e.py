@@ -270,13 +270,22 @@ def main():
         req_id_k = int(rh_k["x-request-id"])
         task_id_k = int(rh_k["x-task-id"])
         assert req_id_k >= 1 and task_id_k >= 1
-        # Idempotency-Key replay with distinct order id returns exact original receipt bytes!
+        # Idempotency-Key replay with identical payload (including order id) returns exact original receipt bytes!
         st_kr, _, rb_kr, _ = json_req(
+            port2, "POST", "/orders", token=ta_tok,
+            payload={"id": 3, "sku": 101, "qty": 2},
+            extra={"Idempotency-Key": "ik-order-3"},
+        )
+        assert st_kr == 200 and rb_kr == rb_k, f"idempotency-key replay mismatch: {st_kr} {rb_kr!r}"
+        # Same Idempotency-Key with a DIFFERENT order id MUST return 409 (RFC/IETF Idempotency-Key draft)
+        # and must NOT create order 99 or replay order 3's receipt.
+        st_kid, _, _, _ = json_req(
             port2, "POST", "/orders", token=ta_tok,
             payload={"id": 99, "sku": 101, "qty": 2},
             extra={"Idempotency-Key": "ik-order-3"},
         )
-        assert st_kr == 200 and rb_kr == rb_k, f"idempotency-key replay mismatch: {st_kr} {rb_kr!r}"
+        assert st_kid == 409, f"expected 409 on idempotency-key order-id conflict, got {st_kid}"
+        assert json_req(port2, "GET", "/orders/99", token=ta_tok)[0] == 404, "order 99 must not exist after 409"
         # Same Idempotency-Key with different payload -> 409!
         st_kc, _, _, _ = json_req(
             port2, "POST", "/orders", token=ta_tok,
@@ -324,10 +333,37 @@ def main():
             assert '"id":4' in sse_text and "order_fulfilled" in sse_text, f"SSE missed tenant-b events: {sse_text!r}"
             assert '"id":3' not in sse_text, f"SSE leaked tenant-a order #3 to tenant-b: {sse_text!r}"
 
+        # Anonymous storefront session MUST be isolated in its own guest tenant (no tenant-a reads/SSE).
+        st_home, rh_home, rb_home = raw_http(port2, "GET", "/")
+        assert st_home == 200 and b"Order #3" not in rb_home, "anonymous storefront leaked tenant-a order #3"
+        anon_cookie = rh_home.get("set-cookie", "").split(";", 1)[0]
+        assert anon_cookie.startswith("slime_sid="), f"missing guest cookie: {rh_home}"
+        assert raw_http(port2, "GET", "/orders/3", headers={"Cookie": anon_cookie, "Accept": "application/json"})[0] == 403, "anonymous cookie read tenant-a order #3"
+        with socket.create_connection(("127.0.0.1", port2), timeout=3) as asock:
+            asock.settimeout(0.6)
+            asock.sendall(f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nCookie: {anon_cookie}\r\nLast-Event-ID: 0\r\nConnection: close\r\n\r\n".encode())
+            anon_sse = b""
+            for _ in range(3):
+                try:
+                    d = asock.recv(4096)
+                except socket.timeout:
+                    break
+                if not d:
+                    break
+                anon_sse += d
+            assert b"order_fulfilled" not in anon_sse and b'"id":3' not in anon_sse, f"anonymous SSE leaked tenant-a event: {anon_sse!r}"
+
         stderr_v2 = stop_server(p2)
         assert '"event":"shutdown"' in stderr_v2 and '"detail":"drained"' in stderr_v2, f"missing graceful shutdown log: {stderr_v2!r}"
         for secret_val in (admin_tok, ta_tok, tb_tok, vw_tok, web_secret):
             assert secret_val not in stderr_v2, "secret leaked in stderr logs!"
+
+        # Restart without SLIME_TENANT_B_TOKEN -> previous tenant-b token MUST be revoked (401).
+        env_revoked = {k: v for k, v in env_mig.items() if k != "SLIME_TENANT_B_TOKEN"}
+        p2_rev, port2_rev = start_server(binary, db_mig, static_dir, env_revoked, ["--schema-target", "2"])
+        assert json_req(port2_rev, "GET", "/orders/4", token=tb_tok)[0] == 401, "removed SLIME_TENANT_B_TOKEN was not revoked!"
+        assert json_req(port2_rev, "GET", "/orders/3", token=ta_tok)[0] == 200, "tenant-a token should stay active"
+        stop_server(p2_rev)
         report["checks"]["schema_evolution_auth_idempotency_correlation_sse_drain"] = "PASS"
 
         # 6. Cancellation before commit (499 half-close + 504 deadline) and crash after commit + pending_work recovery
@@ -507,10 +543,24 @@ def main():
                 return data.decode("utf-8")
             hello = json.loads(read_ws_text())
             assert hello["event"] == "balance" and hello["stock"] == 10
+            # Tenant-a order #5 MUST NOT be pushed to the anonymous guest WebSocket session.
             st_api, _, _, _ = json_req(port_ws, "POST", "/orders", token=ta_tok, payload={"id": 5, "sku": 101, "qty": 2})
             assert st_api == 201
+            # Own guest session order #6 via CSRF-protected form POST IS pushed to this WS.
+            form_ws = f"csrf_token={csrf}&id=6&sku=101&qty=1".encode()
+            st_own, _, _ = raw_http(
+                port_ws, "POST", "/orders",
+                headers={
+                    "Cookie": f"slime_sid={sid}",
+                    "Origin": f"http://127.0.0.1:{port_ws}",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                },
+                body=form_ws,
+            )
+            assert st_own == 201, f"guest WS order failed: {st_own}"
             pushed = json.loads(read_ws_text())
-            assert pushed["id"] == 5 and pushed["stock"] == 8, f"WS missed live order push: {pushed}"
+            assert pushed["id"] == 6 and pushed["stock"] == 7, f"expected guest order #6 (not tenant-a #5), got: {pushed}"
         stop_server(p_ws)
         # Tamper migration checksum -> MUST fail closed with exit 11!
         with closing(sqlite3.connect(db_ws)) as con:
