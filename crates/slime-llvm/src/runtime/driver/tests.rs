@@ -3,6 +3,18 @@ use std::collections::HashSet;
 use std::fs;
 use std::thread;
 
+#[test]
+fn explicit_windows_abi_overrides_the_host() {
+    use super::discovery::uses_msvc_abi;
+    for host_msvc in [false, true] {
+        assert_eq!(uses_msvc_abi("", host_msvc), host_msvc);
+        assert!(uses_msvc_abi("x86_64-pc-windows-msvc", host_msvc));
+        assert!(!uses_msvc_abi("x86_64-pc-windows-gnu", host_msvc));
+        assert!(!uses_msvc_abi("x86_64-unknown-linux-gnu", host_msvc));
+        assert!(!uses_msvc_abi("arm64-apple-darwin", host_msvc));
+    }
+}
+
 fn push_leb(out: &mut Vec<u8>, mut n: usize) {
     while n >= 0x80 {
         out.push((n as u8) | 0x80);

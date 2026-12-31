@@ -189,6 +189,14 @@ pub fn is_windows_triple(triple: &str) -> bool {
     triple.contains("windows") || (triple.is_empty() && cfg!(target_os = "windows"))
 }
 
+pub(super) fn uses_msvc_abi(triple: &str, host_msvc: bool) -> bool {
+    if triple.is_empty() {
+        host_msvc
+    } else {
+        is_windows_triple(triple) && triple.contains("msvc")
+    }
+}
+
 /// AccessKit include and library directories used when linking a native Desktop app.
 pub fn find_native_accesskit(is_apple: bool) -> Option<(PathBuf, PathBuf)> {
     let mut ak_candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
