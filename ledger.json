@@ -659,7 +659,18 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {},
+ "active": {
+  "Z06": {
+   "agent": "helium-g08",
+   "branch": "v0.1.0/work/Z06-drive-every-stretch-target",
+   "since": "2026-12-31T22:45:22Z",
+   "until": "2027-01-01T10:45:22Z",
+   "writes": [
+    "bench/v010/moonshot",
+    "docs/v0.1.0/evidence/orders/Z06"
+   ]
+  }
+ },
  "held": {},
  "provisional": {
   "B05": {
