@@ -180,3 +180,15 @@ Timing note: single-run timings were collected while sibling swarm builds ran co
   - Honest remaining boundary: `slime_mir::check_gpu(&mir)` itself still only inspects functions present in `mir.functions` (pure MIR kernels via `check_gpu_roots_for_target`). Running `slime_mir::check_gpu` directly on `@gpu`-stage source bodies (including strict-profile `i64`/`f64`/`String`/`table<T>` checks in `mir`) requires a separate MIR GPU-stage/resource IR design coordinated with `mir_lower.rs`.
 - **Pre-existing `h09_split_guard` / `slime-lower` failures:** Recorded honestly above; untouched because they live outside G01's claimed paths.
 - **Quiet-machine timing:** `ci_perf_guard.py` timings were taken under concurrent host load; binary and cache sizes are deterministic and well within budget (`+0.073%` compiler, `+0.000%` app binaries).
+
+## Addendum — Live `check_gpu_for_target` Wiring & 57-Module `std/*.slime` Sweep (PR #539)
+
+Landed in companion PR **#539** (`v0.1.0/fix/g01-gpu-target-check-std`, commit `91e9c83dec06d27cf54e33fd62b55cdfca3e23fd`):
+
+- Wired `check_gpu_for_target` via `mir::Module::cpu_gpu_fns`, `verify_all_for_gpu_target`, `verify_mir_for_gpu_target`, `check_gpu_mir_for_target`, `compile_pipeline_from_source_for_target`, and `slime-cli` `dev` / `behavior_diff` (preserving legacy `check_gpu` signature and strict `@gpu`-only behavior).
+- Fixed check-time `Type::Slice` rejection (`lower_err` **71 → 0**), indirect local `FuncRef` recursion and `Rvalue::Aggregate` callback checks, `mut self` local materialization + `StorageReadWrite` writeback, flat CFG/`SwitchInt` dispatch under WGSL's 64-brace limit, and `cur_ty` advancement across `Projection::Field`/`Index` in `gpu_from_mir/expr.rs`.
+- Swept **all 57 `std/*.slime` modules** (`g01_std_56_gpu_sweep`):
+  - Before (`7be28cb7`, 56 files): `total_fns=1067 check_ok=563 build_ok=392 lower_err=71 naga_err=100 frontend_err=8`.
+  - After (56 files, pre-merge): `total_fns=1067 check_ok=479 build_ok=442 lower_err=0 naga_err=37 frontend_err=8`.
+  - After (57 files, merged incl. `std/forks.slime` 4/5 & expanded `std/ui.slime` 39/39): `files=57 frontend_err=8 total_fns=1105 check_ok=500 build_ok=463 lower_err=0 naga_err=37` (0 `lower_err`, 0 WGSL/SPIR-V/MSL/validation errors; all 37 remaining are the single upstream Naga 24.0.0 HLSL writer limit `[BackendEmit] hlsl: write_value_type Struct` on fixed-size arrays of structs).
+- Note: `std/forks.slime` is registered in `slime-stdlib` (`ALL_MODULES` = 57, `clippy --no-deps -p slime-stdlib --all-targets -- -D warnings` = 0 warnings) in this PR.

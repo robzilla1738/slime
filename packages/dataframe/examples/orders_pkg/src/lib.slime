@@ -1,0 +1,69 @@
+//! Exported, checked domain package reusing `dataframe` and `columns<OrderRow>`.
+
+use dataframe.{
+    ColType, DfError, DataFrame, OrderRow,
+    AggKind, AggSpec, CmpOp, FilterPred,
+    filter_frame, group_by_agg, sort_frame_by_col,
+    parse_csv_frame, parse_ndjson_frame,
+    order_revenue_sum_cols, order_status_filtered_sum_cols,
+    render_bar_chart_svg,
+}
+
+pub fn parse_orders_csv(data: [u8]) -> Result<DataFrame, DfError> {
+    let names: [str] = ["order_id", "customer_id", "region", "status", "amount_cents", "qty", "discount_bps", "ts_ms"]
+    let types: [ColType] = [.Int64, .Int64, .Utf8, .Utf8, .Int64, .Int64, .Int64, .TimestampMs]
+    parse_csv_frame(data, names, types)
+}
+
+pub fn parse_orders_ndjson(data: [u8]) -> Result<DataFrame, DfError> {
+    let names: [str] = ["order_id", "customer_id", "region", "status", "amount_cents", "qty", "discount_bps", "ts_ms"]
+    let types: [ColType] = [.Int64, .Int64, .Utf8, .Utf8, .Int64, .Int64, .Int64, .TimestampMs]
+    parse_ndjson_frame(data, names, types)
+}
+
+pub fn parse_customers_csv(data: [u8]) -> Result<DataFrame, DfError> {
+    let names: [str] = ["customer_id", "tier", "country"]
+    let types: [ColType] = [.Int64, .Utf8, .Utf8]
+    parse_csv_frame(data, names, types)
+}
+
+pub fn revenue_by_region(orders: DataFrame) -> Result<DataFrame, DfError> {
+    let f = FilterPred.str_cmp("status", .Eq, "paid")
+    let preds: [FilterPred] = [f]
+    let paid = filter_frame(orders, preds)?
+    let gcols: [str] = ["region"]
+    let a1 = AggSpec { col: String.from("amount_cents"), kind: .Sum, alias: String.from("revenue_cents") }
+    let a2 = AggSpec { col: String.from("order_id"), kind: .CountRows, alias: String.from("orders") }
+    let aggs: [AggSpec] = [a1, a2]
+    let grouped = group_by_agg(paid, gcols, aggs)?
+    sort_frame_by_col(grouped, "region", false)
+}
+
+pub fn revenue_bar_svg(grouped: DataFrame) -> String {
+    let mut labels: Vec<String> = Vec.new()
+    let mut values: Vec<f64> = Vec.new()
+    let mut r = 0usize
+    while r < grouped.rows {
+        let lbl = if grouped.cols[0usize].is_valid(r) {
+            String.from(grouped.cols[0usize].str_vals[r].as_str())
+        } else {
+            String.from("NULL")
+        }
+        let val = if grouped.cols[1usize].is_valid(r) {
+            grouped.cols[1usize].i64_vals[r].to_f64() / 100.0f64
+        } else {
+            0.0f64
+        }
+        labels.push(lbl)
+        values.push(val)
+        r += 1usize
+    }
+    render_bar_chart_svg("Paid Revenue by Region (USD)", labels.as_slice(), values.as_slice(), 640u32, 320u32)
+}
+
+@no_alloc
+pub fn paid_cents_checked(cols: columns<OrderRow>) -> i64 {
+    let rev = order_revenue_sum_cols(cols.project(amount_cents, qty))
+    let paid = order_status_filtered_sum_cols(cols.project(status, amount_cents), 1u32)
+    if rev >= 0i64 { paid } else { 0i64 }
+}

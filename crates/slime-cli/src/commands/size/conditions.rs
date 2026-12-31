@@ -24,9 +24,8 @@ pub(super) struct ConditionLedgerEntry {
     pub(super) kind: &'static str,
     pub(super) condition: String,
     pub(super) active: bool,
-    /// `Some(0)` when inactive, `Some(bytes)` for active items matched by symbol,
-    /// and `None` for active inline `when` expressions whose bytes live inside the
-    /// enclosing function.
+    /// `Some(0)` when inactive; `Some(bytes)` for active items and inline `when`
+    /// expressions attributed from `ByteLedger` symbol sizes.
     pub(super) linked_bytes: Option<u64>,
 }
 
@@ -47,11 +46,276 @@ fn item_when(attrs: &[slime_syntax::ast::Attribute]) -> Option<TargetCond> {
         .reduce(TargetCond::conjoin)
 }
 
+fn collect_active_callees(expr: &Expr, ctx: &TargetContext, out: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Call { callee, args, .. } => {
+            if let ExprKind::Path(p) = &callee.kind {
+                if let Some(last) = p.segments.last() {
+                    out.insert(last.ident.name.clone());
+                }
+            }
+            collect_active_callees(callee, ctx, out);
+            for a in args {
+                collect_active_callees(&a.value, ctx, out);
+            }
+        }
+        ExprKind::MethodCall {
+            base, method, args, ..
+        } => {
+            out.insert(method.name.clone());
+            collect_active_callees(base, ctx, out);
+            for a in args {
+                collect_active_callees(&a.value, ctx, out);
+            }
+        }
+        ExprKind::When {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            let take_then = parse_cond_expr(cond).map(|c| c.eval(ctx)).unwrap_or(true);
+            if take_then {
+                collect_active_block_callees(then_branch, ctx, out);
+            } else if let Some(other) = else_branch {
+                collect_active_callees(other, ctx, out);
+            }
+        }
+        ExprKind::Tuple(items) | ExprKind::Array(items) => {
+            for item in items {
+                collect_active_callees(item, ctx, out);
+            }
+        }
+        ExprKind::ArrayRepeat { value, count } => {
+            collect_active_callees(value, ctx, out);
+            collect_active_callees(count, ctx, out);
+        }
+        ExprKind::MapLit(entries) => {
+            for e in entries {
+                collect_active_callees(&e.key, ctx, out);
+                collect_active_callees(&e.value, ctx, out);
+            }
+        }
+        ExprKind::StructLit { fields, rest, .. } => {
+            for f in fields {
+                if let Some(v) = &f.value {
+                    collect_active_callees(v, ctx, out);
+                }
+            }
+            if let Some(r) = rest {
+                collect_active_callees(r, ctx, out);
+            }
+        }
+        ExprKind::EnumShorthand { args, .. } => {
+            if let Some(args) = args {
+                for a in args {
+                    collect_active_callees(&a.value, ctx, out);
+                }
+            }
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Try { expr: inner }
+        | ExprKind::Field { base: inner, .. }
+        | ExprKind::FieldProject { base: inner, .. }
+        | ExprKind::TypeApply { expr: inner, .. }
+        | ExprKind::Yield { value: inner }
+        | ExprKind::Closure { body: inner, .. } => {
+            collect_active_callees(inner, ctx, out);
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Index {
+            base: lhs,
+            index: rhs,
+        } => {
+            collect_active_callees(lhs, ctx, out);
+            collect_active_callees(rhs, ctx, out);
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_active_callees(s, ctx, out);
+            }
+            if let Some(e) = end {
+                collect_active_callees(e, ctx, out);
+            }
+        }
+        ExprKind::Block(b)
+        | ExprKind::Loop { body: b, .. }
+        | ExprKind::ComptimeFor { body: b, .. } => {
+            collect_active_block_callees(b, ctx, out);
+        }
+        ExprKind::Provide { providers, body } => {
+            for p in providers {
+                collect_active_callees(p, ctx, out);
+            }
+            collect_active_block_callees(body, ctx, out);
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_active_callees(cond, ctx, out);
+            collect_active_block_callees(then_branch, ctx, out);
+            if let Some(eb) = else_branch {
+                match eb {
+                    ElseBranch::Block(b) => collect_active_block_callees(b, ctx, out),
+                    ElseBranch::If(inner) => collect_active_callees(inner, ctx, out),
+                }
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_active_callees(scrutinee, ctx, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_active_callees(g, ctx, out);
+                }
+                collect_active_callees(&arm.body, ctx, out);
+            }
+        }
+        ExprKind::For { iter, body, .. } => {
+            collect_active_callees(iter, ctx, out);
+            collect_active_block_callees(body, ctx, out);
+        }
+        ExprKind::While { cond, body, .. } => {
+            collect_active_callees(cond, ctx, out);
+            collect_active_block_callees(body, ctx, out);
+        }
+        ExprKind::Break { value, .. } | ExprKind::Return { value } => {
+            if let Some(v) = value {
+                collect_active_callees(v, ctx, out);
+            }
+        }
+        ExprKind::Assert { cond, message } => {
+            collect_active_callees(cond, ctx, out);
+            if let Some(m) = message {
+                collect_active_callees(m, ctx, out);
+            }
+        }
+        ExprKind::FormatString { parts } => {
+            for part in parts {
+                if let FormatPart::Expr { expr: inner, .. } = part {
+                    collect_active_callees(inner, ctx, out);
+                }
+            }
+        }
+        ExprKind::Literal(_) | ExprKind::Path(_) | ExprKind::Continue { .. } | ExprKind::Error => {}
+    }
+}
+
+fn collect_active_block_callees(block: &Block, ctx: &TargetContext, out: &mut BTreeSet<String>) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Let {
+                init, else_branch, ..
+            } => {
+                collect_active_callees(init, ctx, out);
+                if let Some(eb) = else_branch {
+                    collect_active_block_callees(eb, ctx, out);
+                }
+            }
+            StmtKind::Assign { target, value, .. } => {
+                collect_active_callees(target, ctx, out);
+                collect_active_callees(value, ctx, out);
+            }
+            StmtKind::Expr { expr, .. } => collect_active_callees(expr, ctx, out),
+            StmtKind::Defer { body } | StmtKind::ErrDefer { body } => {
+                collect_active_callees(body, ctx, out);
+            }
+            StmtKind::Item(_) | StmtKind::WorkgroupVar { .. } | StmtKind::Empty => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_active_callees(tail, ctx, out);
+    }
+}
+
+fn when_expr_bytes(
+    owner: &str,
+    then_branch: &Block,
+    ctx: &TargetContext,
+    ledger: &ByteLedger,
+) -> u64 {
+    let mut callees = BTreeSet::new();
+    collect_active_block_callees(then_branch, ctx, &mut callees);
+    let callee_sum: u64 = callees
+        .iter()
+        .map(|name| matched_bytes(ledger, name, true))
+        .sum();
+    if callee_sum > 0 {
+        callee_sum
+    } else {
+        matched_bytes(ledger, owner, true)
+    }
+}
+
+fn sum_item_bytes(
+    items: &[Item],
+    outer_cond: Option<&TargetCond>,
+    ctx: &TargetContext,
+    ledger: &ByteLedger,
+) -> u64 {
+    let mut total = 0u64;
+    for sub in items {
+        let combined = conjoin_opt(outer_cond, item_when(&sub.attrs));
+        if let Some(ref c) = combined {
+            if !c.eval(ctx) {
+                continue;
+            }
+        }
+        match &sub.kind {
+            ItemKind::Mod(m) => {
+                if let Some(body) = &m.body {
+                    total =
+                        total.saturating_add(sum_item_bytes(body, combined.as_ref(), ctx, ledger));
+                }
+            }
+            ItemKind::Impl(imp) => {
+                total = total.saturating_add(sum_item_bytes(
+                    &imp.items,
+                    combined.as_ref(),
+                    ctx,
+                    ledger,
+                ));
+            }
+            ItemKind::Extern(ext) => {
+                total = total.saturating_add(sum_item_bytes(
+                    &ext.items,
+                    combined.as_ref(),
+                    ctx,
+                    ledger,
+                ));
+            }
+            ItemKind::Fn(f) => {
+                total = total.saturating_add(matched_bytes(ledger, &f.name.name, true))
+            }
+            ItemKind::Struct(s) => {
+                total = total.saturating_add(matched_bytes(ledger, &s.name.name, true))
+            }
+            ItemKind::Enum(e) => {
+                total = total.saturating_add(matched_bytes(ledger, &e.name.name, true))
+            }
+            ItemKind::Trait(t) => {
+                total = total.saturating_add(matched_bytes(ledger, &t.name.name, true))
+            }
+            ItemKind::Const(cn) => {
+                total = total.saturating_add(matched_bytes(ledger, &cn.name.name, true))
+            }
+            ItemKind::TypeAlias(ta) => {
+                total = total.saturating_add(matched_bytes(ledger, &ta.name.name, true))
+            }
+            ItemKind::Test(t) => total = total.saturating_add(matched_bytes(ledger, &t.name, true)),
+            ItemKind::Use(_) | ItemKind::Capability(_) | ItemKind::Error(_) => {}
+        }
+    }
+    total
+}
+
 fn collect_expr_conditions(
     owner: &str,
     expr: &Expr,
     outer_cond: Option<&TargetCond>,
     ctx: &TargetContext,
+    ledger: Option<&ByteLedger>,
     out: &mut Vec<ConditionLedgerEntry>,
 ) {
     match &expr.kind {
@@ -64,54 +328,59 @@ fn collect_expr_conditions(
             let combined = conjoin_opt(outer_cond, parsed.clone());
             if let Some(ref c) = combined {
                 let active = c.eval(ctx);
+                let bytes = if active {
+                    ledger.map(|bl| when_expr_bytes(owner, then_branch, ctx, bl))
+                } else {
+                    Some(0)
+                };
                 out.push(ConditionLedgerEntry {
                     item: owner.to_owned(),
                     kind: "when_expr",
                     condition: c.format_cond(),
                     active,
-                    linked_bytes: if active { None } else { Some(0) },
+                    linked_bytes: bytes,
                 });
             }
-            collect_block_conditions(owner, then_branch, combined.as_ref(), ctx, out);
+            collect_block_conditions(owner, then_branch, combined.as_ref(), ctx, ledger, out);
             if let Some(other) = else_branch {
                 let else_outer = match parsed {
                     Some(p) => conjoin_opt(outer_cond, Some(p.negate())),
                     None => outer_cond.cloned(),
                 };
-                collect_expr_conditions(owner, other, else_outer.as_ref(), ctx, out);
+                collect_expr_conditions(owner, other, else_outer.as_ref(), ctx, ledger, out);
             }
         }
         ExprKind::Literal(_) | ExprKind::Path(_) | ExprKind::Continue { .. } | ExprKind::Error => {}
         ExprKind::EnumShorthand { args, .. } => {
             if let Some(args) = args {
                 for a in args {
-                    collect_expr_conditions(owner, &a.value, outer_cond, ctx, out);
+                    collect_expr_conditions(owner, &a.value, outer_cond, ctx, ledger, out);
                 }
             }
         }
         ExprKind::Tuple(items) | ExprKind::Array(items) => {
             for item in items {
-                collect_expr_conditions(owner, item, outer_cond, ctx, out);
+                collect_expr_conditions(owner, item, outer_cond, ctx, ledger, out);
             }
         }
         ExprKind::ArrayRepeat { value, count } => {
-            collect_expr_conditions(owner, value, outer_cond, ctx, out);
-            collect_expr_conditions(owner, count, outer_cond, ctx, out);
+            collect_expr_conditions(owner, value, outer_cond, ctx, ledger, out);
+            collect_expr_conditions(owner, count, outer_cond, ctx, ledger, out);
         }
         ExprKind::MapLit(entries) => {
             for e in entries {
-                collect_expr_conditions(owner, &e.key, outer_cond, ctx, out);
-                collect_expr_conditions(owner, &e.value, outer_cond, ctx, out);
+                collect_expr_conditions(owner, &e.key, outer_cond, ctx, ledger, out);
+                collect_expr_conditions(owner, &e.value, outer_cond, ctx, ledger, out);
             }
         }
         ExprKind::StructLit { fields, rest, .. } => {
             for f in fields {
                 if let Some(v) = &f.value {
-                    collect_expr_conditions(owner, v, outer_cond, ctx, out);
+                    collect_expr_conditions(owner, v, outer_cond, ctx, ledger, out);
                 }
             }
             if let Some(r) = rest {
-                collect_expr_conditions(owner, r, outer_cond, ctx, out);
+                collect_expr_conditions(owner, r, outer_cond, ctx, ledger, out);
             }
         }
         ExprKind::Unary { expr: inner, .. }
@@ -121,42 +390,46 @@ fn collect_expr_conditions(
         | ExprKind::TypeApply { expr: inner, .. }
         | ExprKind::Yield { value: inner }
         | ExprKind::Closure { body: inner, .. } => {
-            collect_expr_conditions(owner, inner, outer_cond, ctx, out);
+            collect_expr_conditions(owner, inner, outer_cond, ctx, ledger, out);
         }
-        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Index { base: lhs, index: rhs } => {
-            collect_expr_conditions(owner, lhs, outer_cond, ctx, out);
-            collect_expr_conditions(owner, rhs, outer_cond, ctx, out);
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Index {
+            base: lhs,
+            index: rhs,
+        } => {
+            collect_expr_conditions(owner, lhs, outer_cond, ctx, ledger, out);
+            collect_expr_conditions(owner, rhs, outer_cond, ctx, ledger, out);
         }
         ExprKind::Range { start, end, .. } => {
             if let Some(s) = start {
-                collect_expr_conditions(owner, s, outer_cond, ctx, out);
+                collect_expr_conditions(owner, s, outer_cond, ctx, ledger, out);
             }
             if let Some(e) = end {
-                collect_expr_conditions(owner, e, outer_cond, ctx, out);
+                collect_expr_conditions(owner, e, outer_cond, ctx, ledger, out);
             }
         }
         ExprKind::MethodCall { base, args, .. } => {
-            collect_expr_conditions(owner, base, outer_cond, ctx, out);
+            collect_expr_conditions(owner, base, outer_cond, ctx, ledger, out);
             for a in args {
-                collect_expr_conditions(owner, &a.value, outer_cond, ctx, out);
+                collect_expr_conditions(owner, &a.value, outer_cond, ctx, ledger, out);
             }
         }
         ExprKind::Call { callee, args, .. } => {
-            collect_expr_conditions(owner, callee, outer_cond, ctx, out);
+            collect_expr_conditions(owner, callee, outer_cond, ctx, ledger, out);
             for a in args {
-                collect_expr_conditions(owner, &a.value, outer_cond, ctx, out);
+                collect_expr_conditions(owner, &a.value, outer_cond, ctx, ledger, out);
             }
         }
         ExprKind::Block(b)
         | ExprKind::Loop { body: b, .. }
         | ExprKind::ComptimeFor { body: b, .. } => {
-            collect_block_conditions(owner, b, outer_cond, ctx, out);
+            collect_block_conditions(owner, b, outer_cond, ctx, ledger, out);
         }
         ExprKind::Provide { providers, body } => {
             for p in providers {
-                collect_expr_conditions(owner, p, outer_cond, ctx, out);
+                collect_expr_conditions(owner, p, outer_cond, ctx, ledger, out);
             }
-            collect_block_conditions(owner, body, outer_cond, ctx, out);
+            collect_block_conditions(owner, body, outer_cond, ctx, ledger, out);
         }
         ExprKind::If {
             cond,
@@ -164,51 +437,51 @@ fn collect_expr_conditions(
             else_branch,
             ..
         } => {
-            collect_expr_conditions(owner, cond, outer_cond, ctx, out);
-            collect_block_conditions(owner, then_branch, outer_cond, ctx, out);
+            collect_expr_conditions(owner, cond, outer_cond, ctx, ledger, out);
+            collect_block_conditions(owner, then_branch, outer_cond, ctx, ledger, out);
             if let Some(eb) = else_branch {
                 match eb {
                     ElseBranch::Block(b) => {
-                        collect_block_conditions(owner, b, outer_cond, ctx, out);
+                        collect_block_conditions(owner, b, outer_cond, ctx, ledger, out);
                     }
                     ElseBranch::If(inner) => {
-                        collect_expr_conditions(owner, inner, outer_cond, ctx, out);
+                        collect_expr_conditions(owner, inner, outer_cond, ctx, ledger, out);
                     }
                 }
             }
         }
         ExprKind::Match { scrutinee, arms } => {
-            collect_expr_conditions(owner, scrutinee, outer_cond, ctx, out);
+            collect_expr_conditions(owner, scrutinee, outer_cond, ctx, ledger, out);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    collect_expr_conditions(owner, g, outer_cond, ctx, out);
+                    collect_expr_conditions(owner, g, outer_cond, ctx, ledger, out);
                 }
-                collect_expr_conditions(owner, &arm.body, outer_cond, ctx, out);
+                collect_expr_conditions(owner, &arm.body, outer_cond, ctx, ledger, out);
             }
         }
         ExprKind::For { iter, body, .. } => {
-            collect_expr_conditions(owner, iter, outer_cond, ctx, out);
-            collect_block_conditions(owner, body, outer_cond, ctx, out);
+            collect_expr_conditions(owner, iter, outer_cond, ctx, ledger, out);
+            collect_block_conditions(owner, body, outer_cond, ctx, ledger, out);
         }
         ExprKind::While { cond, body, .. } => {
-            collect_expr_conditions(owner, cond, outer_cond, ctx, out);
-            collect_block_conditions(owner, body, outer_cond, ctx, out);
+            collect_expr_conditions(owner, cond, outer_cond, ctx, ledger, out);
+            collect_block_conditions(owner, body, outer_cond, ctx, ledger, out);
         }
         ExprKind::Break { value, .. } | ExprKind::Return { value } => {
             if let Some(v) = value {
-                collect_expr_conditions(owner, v, outer_cond, ctx, out);
+                collect_expr_conditions(owner, v, outer_cond, ctx, ledger, out);
             }
         }
         ExprKind::Assert { cond, message } => {
-            collect_expr_conditions(owner, cond, outer_cond, ctx, out);
+            collect_expr_conditions(owner, cond, outer_cond, ctx, ledger, out);
             if let Some(m) = message {
-                collect_expr_conditions(owner, m, outer_cond, ctx, out);
+                collect_expr_conditions(owner, m, outer_cond, ctx, ledger, out);
             }
         }
         ExprKind::FormatString { parts } => {
             for part in parts {
                 if let FormatPart::Expr { expr: inner, .. } = part {
-                    collect_expr_conditions(owner, inner, outer_cond, ctx, out);
+                    collect_expr_conditions(owner, inner, outer_cond, ctx, ledger, out);
                 }
             }
         }
@@ -220,6 +493,7 @@ fn collect_block_conditions(
     block: &Block,
     outer_cond: Option<&TargetCond>,
     ctx: &TargetContext,
+    ledger: Option<&ByteLedger>,
     out: &mut Vec<ConditionLedgerEntry>,
 ) {
     for stmt in &block.stmts {
@@ -227,29 +501,29 @@ fn collect_block_conditions(
             StmtKind::Let {
                 init, else_branch, ..
             } => {
-                collect_expr_conditions(owner, init, outer_cond, ctx, out);
+                collect_expr_conditions(owner, init, outer_cond, ctx, ledger, out);
                 if let Some(eb) = else_branch {
-                    collect_block_conditions(owner, eb, outer_cond, ctx, out);
+                    collect_block_conditions(owner, eb, outer_cond, ctx, ledger, out);
                 }
             }
             StmtKind::Assign { target, value, .. } => {
-                collect_expr_conditions(owner, target, outer_cond, ctx, out);
-                collect_expr_conditions(owner, value, outer_cond, ctx, out);
+                collect_expr_conditions(owner, target, outer_cond, ctx, ledger, out);
+                collect_expr_conditions(owner, value, outer_cond, ctx, ledger, out);
             }
             StmtKind::Expr { expr, .. } => {
-                collect_expr_conditions(owner, expr, outer_cond, ctx, out);
+                collect_expr_conditions(owner, expr, outer_cond, ctx, ledger, out);
             }
             StmtKind::Defer { body } | StmtKind::ErrDefer { body } => {
-                collect_expr_conditions(owner, body, outer_cond, ctx, out);
+                collect_expr_conditions(owner, body, outer_cond, ctx, ledger, out);
             }
             StmtKind::Item(item) => {
-                collect_item_conditions(item, outer_cond, ctx, None, out);
+                collect_item_conditions(item, outer_cond, ctx, ledger, out);
             }
             StmtKind::WorkgroupVar { .. } | StmtKind::Empty => {}
         }
     }
     if let Some(tail) = &block.tail {
-        collect_expr_conditions(owner, tail, outer_cond, ctx, out);
+        collect_expr_conditions(owner, tail, outer_cond, ctx, ledger, out);
     }
 }
 
@@ -264,12 +538,23 @@ fn collect_item_conditions(
     match &item.kind {
         ItemKind::Mod(m) => {
             if let Some(ref c) = combined {
+                let active = c.eval(ctx);
+                let bytes = if active {
+                    ledger.map(|bl| {
+                        m.body
+                            .as_deref()
+                            .map(|items| sum_item_bytes(items, Some(c), ctx, bl))
+                            .unwrap_or(0)
+                    })
+                } else {
+                    Some(0)
+                };
                 out.push(ConditionLedgerEntry {
                     item: m.name.name.clone(),
                     kind: "mod",
                     condition: c.format_cond(),
-                    active: c.eval(ctx),
-                    linked_bytes: if c.eval(ctx) { None } else { Some(0) },
+                    active,
+                    linked_bytes: bytes,
                 });
             }
             if let Some(items) = &m.body {
@@ -321,7 +606,7 @@ fn collect_item_conditions(
                 });
             }
             if let Some(body) = &f.body {
-                collect_block_conditions(&f.name.name, body, combined.as_ref(), ctx, out);
+                collect_block_conditions(&f.name.name, body, combined.as_ref(), ctx, ledger, out);
             }
         }
         ItemKind::Struct(s) => {
@@ -364,7 +649,11 @@ fn collect_item_conditions(
                     kind: "trait",
                     condition: c.format_cond(),
                     active,
-                    linked_bytes: if active { None } else { Some(0) },
+                    linked_bytes: if active {
+                        ledger.map(|bl| matched_bytes(bl, &t.name.name, true))
+                    } else {
+                        Some(0)
+                    },
                 });
             }
         }
@@ -384,7 +673,7 @@ fn collect_item_conditions(
                 });
             }
             if let Some(val) = &cn.value {
-                collect_expr_conditions(&cn.name.name, val, combined.as_ref(), ctx, out);
+                collect_expr_conditions(&cn.name.name, val, combined.as_ref(), ctx, ledger, out);
             }
         }
         ItemKind::TypeAlias(ta) => {
@@ -395,7 +684,11 @@ fn collect_item_conditions(
                     kind: "type",
                     condition: c.format_cond(),
                     active,
-                    linked_bytes: if active { None } else { Some(0) },
+                    linked_bytes: if active {
+                        ledger.map(|bl| matched_bytes(bl, &ta.name.name, true))
+                    } else {
+                        Some(0)
+                    },
                 });
             }
         }
@@ -407,13 +700,49 @@ fn collect_item_conditions(
                     kind: "test",
                     condition: c.format_cond(),
                     active,
-                    linked_bytes: if active { None } else { Some(0) },
+                    linked_bytes: if active {
+                        ledger.map(|bl| matched_bytes(bl, &t.name, true))
+                    } else {
+                        Some(0)
+                    },
                 });
             }
-            collect_block_conditions(&t.name, &t.body, combined.as_ref(), ctx, out);
+            collect_block_conditions(&t.name, &t.body, combined.as_ref(), ctx, ledger, out);
         }
         ItemKind::Use(_) | ItemKind::Capability(_) | ItemKind::Error(_) => {}
     }
+}
+
+fn matches_mangled_module_tail(clean: &str, symbol: &str) -> bool {
+    let Some(mut rest) = clean.strip_prefix("module_") else {
+        return false;
+    };
+    let mut last_seg = None;
+    while !rest.is_empty() {
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return false;
+        }
+        let Ok(seg_len) = rest[..digits_len].parse::<usize>() else {
+            return false;
+        };
+        let Some(after_us) = rest[digits_len..].strip_prefix('_') else {
+            return false;
+        };
+        if seg_len > after_us.len() || !after_us.is_char_boundary(seg_len) {
+            return false;
+        }
+        last_seg = Some(&after_us[..seg_len]);
+        let tail = &after_us[seg_len..];
+        if tail.is_empty() {
+            break;
+        }
+        let Some(next) = tail.strip_prefix('_') else {
+            return false;
+        };
+        rest = next;
+    }
+    last_seg == Some(symbol)
 }
 
 fn matched_bytes(ledger: &ByteLedger, symbol: &str, active: bool) -> u64 {
@@ -432,6 +761,7 @@ fn matched_bytes(ledger: &ByteLedger, symbol: &str, active: bool) -> u64 {
             e.consumer == symbol
                 || clean == symbol
                 || clean.ends_with(&format!("__{symbol}"))
+                || matches_mangled_module_tail(clean, symbol)
         })
         .map(|e| e.linked_bytes)
         .sum()
@@ -466,14 +796,15 @@ pub(super) fn collect_condition_ledger(
         let manifest_path = path.join("slime.toml");
         if manifest_path.is_file() {
             let manifest = Manifest::load(&manifest_path)?;
-            slime_pkg::resolve_enabled_features(&manifest, target_kind, features)
-                .map_err(|diags| {
+            slime_pkg::resolve_enabled_features(&manifest, target_kind, features).map_err(
+                |diags| {
                     diags
                         .into_iter()
                         .map(|d| d.message)
                         .collect::<Vec<_>>()
                         .join("; ")
-                })?
+                },
+            )?
         } else {
             features.iter().cloned().collect()
         }
@@ -491,6 +822,11 @@ pub(super) fn collect_condition_ledger(
         let mod_cond = item_when(&parsed.module.attrs);
         if let Some(ref c) = mod_cond {
             let active = c.eval(&ctx);
+            let bytes = if active {
+                Some(sum_item_bytes(&parsed.module.items, Some(c), &ctx, ledger))
+            } else {
+                Some(0)
+            };
             entries.push(ConditionLedgerEntry {
                 item: entry_path
                     .file_name()
@@ -500,7 +836,7 @@ pub(super) fn collect_condition_ledger(
                 kind: "module",
                 condition: c.format_cond(),
                 active,
-                linked_bytes: if active { None } else { Some(0) },
+                linked_bytes: bytes,
             });
         }
         for item in &parsed.module.items {

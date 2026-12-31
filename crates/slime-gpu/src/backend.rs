@@ -832,6 +832,20 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
                 "readback ticket does not match active readback registration",
             ));
         }
+        if self
+            .tracker
+            .is_fence_abandoned_exact(ticket.fence.queue, ticket.fence.value)
+        {
+            self.pending_readbacks.remove(&ticket.id);
+            return Err(GpuError::with_context(
+                GpuErrorKind::AbandonedGeneration,
+                "poll_readback",
+                format!(
+                    "readback from cancelled submission (queue {:?} fence {}) rejected",
+                    ticket.fence.queue, ticket.fence.value
+                ),
+            ));
+        }
         if let Some(&df) = self
             .fence_driver_map
             .get(&(ticket.fence.queue, ticket.fence.value))
@@ -878,6 +892,19 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
         let (_, rb, _) = self.pending_readbacks.remove(&ticket.id).ok_or_else(|| {
             GpuError::new(GpuErrorKind::StaleHandle, "readback ticket vanished")
         })?;
+        if self
+            .tracker
+            .is_fence_abandoned_exact(ticket.fence.queue, ticket.fence.value)
+        {
+            return Err(GpuError::with_context(
+                GpuErrorKind::AbandonedGeneration,
+                "wait_readback",
+                format!(
+                    "readback from cancelled submission (queue {:?} fence {}) rejected",
+                    ticket.fence.queue, ticket.fence.value
+                ),
+            ));
+        }
         if let Some(&df) = self
             .fence_driver_map
             .get(&(ticket.fence.queue, ticket.fence.value))
@@ -897,6 +924,15 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
         self.bytes_readback = self.bytes_readback.saturating_add(bytes.len() as u64);
         self.flush_deferred_releases();
         Ok(bytes)
+    }
+
+    /// Cancel an in-flight submission, abandoning dependent submissions and rejecting
+    /// pending readbacks tied to any cancelled submission.
+    pub fn cancel_submission(
+        &mut self,
+        submission: SubmissionHandle,
+    ) -> Result<crate::resources::CancelReport, GpuError> {
+        self.tracker.cancel_submission(submission)
     }
 
     /// Mark the active device epoch as lost.

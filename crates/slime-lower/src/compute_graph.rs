@@ -45,12 +45,30 @@ pub enum PipelineLowerError {
 
 /// Compile a single Slime source containing explicit `@cpu_gpu` / `@gpu` stage functions
 /// and a pipeline composer function `pipeline_fn` into both a validated [`ComputeGraph`]
-/// and multi-backend shaders (WGSL, SPIR-V, MSL, HLSL).
+/// and multi-backend shaders (WGSL, SPIR-V, MSL, HLSL) using [`GpuTargetProfile::portable_emulated_64`].
 pub fn compile_pipeline_from_source(
     name: &str,
     source: &str,
     pipeline_fn: &str,
     fn_packages: &BTreeMap<String, String>,
+) -> Result<CompiledPipeline, PipelineLowerError> {
+    compile_pipeline_from_source_for_target(
+        name,
+        source,
+        pipeline_fn,
+        fn_packages,
+        GpuTargetProfile::portable_emulated_64(),
+    )
+}
+
+/// Target-parameterized counterpart to [`compile_pipeline_from_source`] running
+/// [`slime_mir::check_gpu_for_target`] before lowering or shader emission.
+pub fn compile_pipeline_from_source_for_target(
+    name: &str,
+    source: &str,
+    pipeline_fn: &str,
+    fn_packages: &BTreeMap<String, String>,
+    profile: GpuTargetProfile,
 ) -> Result<CompiledPipeline, PipelineLowerError> {
     let (hir, check) = compile_source(source).map_err(PipelineLowerError::Frontend)?;
     let mir = lower_to_mir(name, &hir, &check).map_err(PipelineLowerError::Frontend)?;
@@ -66,6 +84,14 @@ pub fn compile_pipeline_from_source(
         }
     }
     slime_mir::graph::validate_compute_graph(&graph, &mir).map_err(PipelineLowerError::Graph)?;
+    slime_mir::check_gpu_for_target(&mir, profile).map_err(|diags| {
+        PipelineLowerError::Gpu(
+            diags
+                .into_iter()
+                .map(|d| crate::gpu_from_mir::mir_diag_to_gpu_err(d, Some(source)))
+                .collect(),
+        )
+    })?;
 
     let gpu_module = lower_to_gpu(name, &hir, &check).map_err(PipelineLowerError::Frontend)?;
     let bundle = compile_gpu_module(&gpu_module, &BackendLimits::default(), &CompileOptions::default())

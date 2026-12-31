@@ -879,6 +879,10 @@ pub(crate) fn run_script(
                 use std::os::unix::process::CommandExt;
                 cmd.arg0(&prepared.path);
             }
+            #[cfg(windows)]
+            {
+                cmd.env("SLIME_SCRIPT_ARGV0", &prepared.path);
+            }
             cmd.args(script_args);
             io_cfg.apply_native_env(&mut cmd);
             let output_res = cmd.output();

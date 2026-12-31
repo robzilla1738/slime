@@ -264,6 +264,51 @@ fn extract_str_field(payload: &Json, keys: &[&str]) -> Option<String> {
     None
 }
 
+fn extract_header_str(payload: &Json, header_name: &str) -> Option<String> {
+    let headers = payload.get("headers")?.as_obj()?;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case(header_name) {
+            if let Some(s) = v.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && trimmed != REDACTED_MARKER {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_nonredacted_str(payload: &Json, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(v) = payload.get(key).and_then(Json::as_str) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && trimmed != REDACTED_MARKER {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_trace_ref(payload: &Json) -> Option<String> {
+    extract_nonredacted_str(payload, &["traceparent", "trace_id"])
+        .or_else(|| extract_header_str(payload, "traceparent"))
+}
+
+fn extract_tenant_ref(payload: &Json) -> Option<String> {
+    if ["tenant_id", "tenant"].iter().any(|k| {
+        payload
+            .get(k)
+            .and_then(Json::as_str)
+            .is_some_and(|s| s.trim() == REDACTED_MARKER)
+    }) {
+        return None;
+    }
+    extract_nonredacted_str(payload, &["tenant_id", "tenant"])
+        .or_else(|| extract_header_str(payload, "x-tenant-id"))
+}
+
 fn extract_u64_field(payload: &Json, keys: &[&str]) -> Option<u64> {
     for key in keys {
         if let Some(v) = payload.get(key).and_then(Json::as_u64) {
@@ -645,15 +690,13 @@ pub fn derive_telemetry(archive: &RequestArchive, cfg: &ObservabilityConfig) -> 
         let is_request = !raw_req_key.starts_with("__system_task_");
         let req_key = sanitize_string(&raw_req_key, cfg, &policy, &schema, standins.as_ref());
 
-        let explicit_trace = events
-            .iter()
-            .find_map(|e| extract_str_field(&e.payload, &["traceparent", "trace_id"]));
+        let explicit_trace = events.iter().find_map(|e| extract_trace_ref(&e.payload));
         let (trace_id, upstream_parent) = trace_id_and_parent(&raw_req_key, explicit_trace.as_deref());
         let root_span_id = span_id_hex(first_seq, &format!("root:{raw_req_key}"));
 
         let distinct_tenants: BTreeSet<String> = events
             .iter()
-            .filter_map(|e| extract_str_field(&e.payload, &["tenant_id", "tenant"]))
+            .filter_map(|e| extract_tenant_ref(&e.payload))
             .collect();
         let req_raw_tenant = if distinct_tenants.len() == 1 {
             distinct_tenants.iter().next().cloned()
@@ -779,7 +822,7 @@ pub fn derive_telemetry(archive: &RequestArchive, cfg: &ObservabilityConfig) -> 
             let raw_eff = extract_str_field(&ev.payload, &["op", "effect", "cap", "method"])
                 .unwrap_or_else(|| ev.kind.as_str().to_owned());
             let eff_name = sanitize_string(&raw_eff, cfg, &policy, &schema, standins.as_ref());
-            let ev_raw_tenant = extract_str_field(&ev.payload, &["tenant_id", "tenant"])
+            let ev_raw_tenant = extract_tenant_ref(&ev.payload)
                 .or_else(|| req_raw_tenant.clone());
             let ev_tenant_id = if ev_raw_tenant == req_raw_tenant {
                 req_tenant_id.clone()

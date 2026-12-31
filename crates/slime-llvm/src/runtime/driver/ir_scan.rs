@@ -201,6 +201,12 @@ pub(super) fn ir_needs_libm(
     })
 }
 
+/// Returns `true` when `llvm_ir`, `cr_objs`, or an optional C host source requires `libm`.
+pub fn llvm_ir_needs_libm(llvm_ir: &str, cr_objs: &[PathBuf], harness_c: Option<&str>) -> bool {
+    let syms = ir_referenced_symbols(llvm_ir);
+    ir_needs_libm(llvm_ir, &syms, cr_objs, harness_c)
+}
+
 /// Returns `true` iff `llvm_ir` references task, channel, lock, or parallel-reduce runtime symbols.
 pub fn ir_uses_tasks(llvm_ir: &str) -> bool {
     let syms = ir_referenced_symbols(llvm_ir);

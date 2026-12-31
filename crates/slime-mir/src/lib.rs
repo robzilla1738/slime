@@ -33,7 +33,10 @@ pub mod trusted;
 pub mod types;
 pub mod verify;
 
-pub use gpu::{check_gpu, GpuEntryReport, GpuReport};
+pub use gpu::{
+    check_gpu, check_gpu_for_target, check_gpu_roots_for_target, GpuEntryReport, GpuReport,
+    GpuTargetProfile,
+};
 pub use ir::{
     AggregateKind, BasicBlock, BinOp, CastKind, ConstValue, ExternArgMode, ExternFnDef, FatPtrDef,
     ForallParam, ForallType, ForallVariantDef, Function, GlobalDef, LocalDecl, MirIntrinsic,
@@ -106,17 +109,47 @@ fn check_execution_classes(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
 /// 3. `check_no_alloc` (transitive `@no_alloc` / `@real_time` call-graph closure)
 /// 4. `check_execution_classes` (`@real_time` and `@may_park` suspension verification)
 /// 5. `check_gpu` (`@gpu` purity, recursion, type legality, std140/std430 layouts)
-pub fn verify_all(module: &mut Module) -> Result<(OwnershipReport, GpuReport), Vec<MirDiagnostic>> {
-    verify_module(module)?;
-    let own = check_and_insert_drops(module)?;
+fn verify_all_inner(
+    module: &mut Module,
+    reused: Option<&[FuncId]>,
+    profile: GpuTargetProfile,
+    legacy_gpu_only: bool,
+) -> Result<(OwnershipReport, GpuReport), Vec<MirDiagnostic>> {
+    let own = match reused {
+        Some(ids) => {
+            verify::verify_module_reusing(module, ids)?;
+            ownership::check_and_insert_drops_reusing(module, ids)?
+        }
+        None => {
+            verify_module(module)?;
+            check_and_insert_drops(module)?
+        }
+    };
     if !module.user_drops.is_empty() {
         let drops = module.user_drops.clone();
         cleanup::lower_user_drops(module, &drops);
     }
     check_no_alloc(module)?;
     check_execution_classes(module)?;
-    let gpu = check_gpu(module)?;
+    let gpu = if legacy_gpu_only {
+        check_gpu(module)?
+    } else {
+        check_gpu_for_target(module, profile)?
+    };
     Ok((own, gpu))
+}
+
+pub fn verify_all(module: &mut Module) -> Result<(OwnershipReport, GpuReport), Vec<MirDiagnostic>> {
+    verify_all_inner(module, None, GpuTargetProfile::legacy_strict(), true)
+}
+
+/// Runs all static safety and verification passes using `profile` for `@gpu` /
+/// `@cpu_gpu` target validation.
+pub fn verify_all_for_gpu_target(
+    module: &mut Module,
+    profile: GpuTargetProfile,
+) -> Result<(OwnershipReport, GpuReport), Vec<MirDiagnostic>> {
+    verify_all_inner(module, None, profile, false)
 }
 
 /// Verify a revision with selected functions already verified in an earlier
@@ -126,16 +159,16 @@ pub fn verify_all_reusing(
     module: &mut Module,
     reused: &[FuncId],
 ) -> Result<(OwnershipReport, GpuReport), Vec<MirDiagnostic>> {
-    verify::verify_module_reusing(module, reused)?;
-    let own = ownership::check_and_insert_drops_reusing(module, reused)?;
-    if !module.user_drops.is_empty() {
-        let drops = module.user_drops.clone();
-        cleanup::lower_user_drops(module, &drops);
-    }
-    check_no_alloc(module)?;
-    check_execution_classes(module)?;
-    let gpu = check_gpu(module)?;
-    Ok((own, gpu))
+    verify_all_inner(module, Some(reused), GpuTargetProfile::legacy_strict(), true)
+}
+
+/// Incremental counterpart to [`verify_all_for_gpu_target`].
+pub fn verify_all_reusing_for_gpu_target(
+    module: &mut Module,
+    reused: &[FuncId],
+    profile: GpuTargetProfile,
+) -> Result<(OwnershipReport, GpuReport), Vec<MirDiagnostic>> {
+    verify_all_inner(module, Some(reused), profile, false)
 }
 
 /// Maximum record size passed as flattened lanes in the Slime web ABI.

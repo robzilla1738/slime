@@ -1,0 +1,412 @@
+//! Pure-Slime flat-buffer BVH and hardware-compatible ray queries:
+//! - WGSL/Metal-compatible 32-byte BVH node layout (`min.xyz, max.xyz, left_or_first, right_or_count`)
+//! - NaN/zero-dir-safe ray-AABB slab test
+//! - Moller-Trumbore ray-triangle intersection (optional backface culling)
+//! - Deterministic iterative BVH builder & traversal with `(t, prim_id)` tie-breaking
+//! - Any-hit / shadow ray early exit + brute-force parity oracle
+
+fn min_f(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn max_f(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn abs_f(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
+
+fn slab_axis(o: f32, d: f32, lo: f32, hi: f32, cur_min: f32, cur_max: f32) -> (bool, f32, f32) {
+    if !(o == o && d == d && lo == lo && hi == hi && cur_min == cur_min && cur_max == cur_max) {
+        (false, cur_min, cur_max)
+    } else if abs_f(d) <= 1e-12 {
+        if !(o >= lo && o <= hi) { (false, cur_min, cur_max) } else { (true, cur_min, cur_max) }
+    } else {
+        let inv = 1.0 / d
+        let mut t0 = (lo - o) * inv
+        let mut t1 = (hi - o) * inv
+        if t0 > t1 {
+            let tmp = t0
+            t0 = t1
+            t1 = tmp
+        }
+        let nmin = max_f(cur_min, t0)
+        let nmax = min_f(cur_max, t1)
+        (nmax >= nmin, nmin, nmax)
+    }
+}
+
+/// Exact ray-AABB slab test over `[tmin, tmax]`. Returns `(hit, t_enter)`.
+pub fn ray_aabb_slab(
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    tmin: f32, tmax: f32,
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+) -> (bool, f32) {
+    let (okx, nx, xx) = slab_axis(ox, dx, min_x, max_x, tmin, tmax)
+    if !okx { return (false, tmax) }
+    let (oky, ny, xy) = slab_axis(oy, dy, min_y, max_y, nx, xx)
+    if !oky { return (false, tmax) }
+    let (okz, nz, _xz) = slab_axis(oz, dz, min_z, max_z, ny, xy)
+    if !okz { (false, tmax) } else { (true, nz) }
+}
+
+/// Moller-Trumbore ray-triangle hit test. Returns `(hit, t, u, v)`.
+pub fn ray_triangle_mt(
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    tmin: f32, tmax: f32,
+    v0x: f32, v0y: f32, v0z: f32,
+    v1x: f32, v1y: f32, v1z: f32,
+    v2x: f32, v2y: f32, v2z: f32,
+    cull_back: bool,
+) -> (bool, f32, f32, f32) {
+    let eps = 1e-7
+    let e1x = v1x - v0x
+    let e1y = v1y - v0y
+    let e1z = v1z - v0z
+    let e2x = v2x - v0x
+    let e2y = v2y - v0y
+    let e2z = v2z - v0z
+    let px = dy * e2z - dz * e2y
+    let py = dz * e2x - dx * e2z
+    let pz = dx * e2y - dy * e2x
+    let det = e1x * px + e1y * py + e1z * pz
+    if cull_back {
+        if det <= eps { return (false, tmax, 0.0, 0.0) }
+    } else {
+        if abs_f(det) <= eps { return (false, tmax, 0.0, 0.0) }
+    }
+    let inv_det = 1.0 / det
+    let tx = ox - v0x
+    let ty = oy - v0y
+    let tz = oz - v0z
+    let u = (tx * px + ty * py + tz * pz) * inv_det
+    if u < 0.0 || u > 1.0 { return (false, tmax, 0.0, 0.0) }
+    let qx = ty * e1z - tz * e1y
+    let qy = tz * e1x - tx * e1z
+    let qz = tx * e1y - ty * e1x
+    let v = (dx * qx + dy * qy + dz * qz) * inv_det
+    if v < 0.0 || u + v > 1.0 { return (false, tmax, 0.0, 0.0) }
+    let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+    if t < tmin || t > tmax { (false, tmax, 0.0, 0.0) } else { (true, t, u, v) }
+}
+
+fn tri_bounds(tris: [f32], pid: u32) -> (f32, f32, f32, f32, f32, f32) {
+    let b = pid.to_usize() * 9usize
+    let x0 = tris[b]
+    let y0 = tris[b + 1usize]
+    let z0 = tris[b + 2usize]
+    let x1 = tris[b + 3usize]
+    let y1 = tris[b + 4usize]
+    let z1 = tris[b + 5usize]
+    let x2 = tris[b + 6usize]
+    let y2 = tris[b + 7usize]
+    let z2 = tris[b + 8usize]
+    (
+        min_f(x0, min_f(x1, x2)), min_f(y0, min_f(y1, y2)), min_f(z0, min_f(z1, z2)),
+        max_f(x0, max_f(x1, x2)), max_f(y0, max_f(y1, y2)), max_f(z0, max_f(z1, z2)),
+    )
+}
+
+fn tri_centroid_axis(tris: [f32], pid: u32, axis: u32) -> f32 {
+    let b = pid.to_usize() * 9usize + axis.to_usize()
+    (tris[b] + tris[b + 3usize] + tris[b + 6usize]) / 3.0
+}
+
+fn swap_u32(mut arr: [u32], a: usize, b: usize) {
+    let t = arr[a]
+    arr[a] = arr[b]
+    arr[b] = t
+}
+
+/// Builds a flat BVH into `node_aabb` (`6 * max_nodes` floats) and `node_meta` (`2 * max_nodes` u32s:
+/// `[left_or_first, right_or_count]`; leaf iff `count > 0`, interior iff `count == 0`).
+/// `prim_order` must have length >= `tri_count` and is filled with `[0..tri_count)` sorted in place.
+/// Returns number of nodes emitted, or `0` on invalid input/insufficient capacity.
+pub fn bvh_build_impl(
+    tris: [f32], tri_count: u32,
+    mut node_aabb: [f32], mut node_meta: [u32], max_nodes: u32,
+    mut prim_order: [u32],
+) -> u32 {
+    if tri_count == 0u32 || max_nodes == 0u32 { return 0u32 }
+    if tris.len() < tri_count.to_usize() * 9usize
+        || node_aabb.len() < max_nodes.to_usize() * 6usize
+        || node_meta.len() < max_nodes.to_usize() * 2usize
+        || prim_order.len() < tri_count.to_usize()
+    {
+        return 0u32
+    }
+    let mut k = 0u32
+    while k < tri_count {
+        prim_order[k.to_usize()] = k
+        k += 1u32
+    }
+    // Fixed iterative work stack: triples (node_idx, start, count) up to 128 pending entries.
+    let mut stk_node = [0u32; 128]
+    let mut stk_start = [0u32; 128]
+    let mut stk_count = [0u32; 128]
+    let mut sp = 1usize
+    stk_node[0] = 0u32
+    stk_start[0] = 0u32
+    stk_count[0] = tri_count
+    let mut node_count = 1u32
+
+    while sp > 0usize {
+        sp -= 1usize
+        let ni = stk_node[sp]
+        let start = stk_start[sp]
+        let count = stk_count[sp]
+
+        let mut bx0 = 1e30
+        let mut by0 = 1e30
+        let mut bz0 = 1e30
+        let mut bx1 = -1e30
+        let mut by1 = -1e30
+        let mut bz1 = -1e30
+        let mut cx0 = 1e30
+        let mut cy0 = 1e30
+        let mut cz0 = 1e30
+        let mut cx1 = -1e30
+        let mut cy1 = -1e30
+        let mut cz1 = -1e30
+        let mut i = 0u32
+        while i < count {
+            let pid = prim_order[(start + i).to_usize()]
+            let (lx, ly, lz, hx, hy, hz) = tri_bounds(tris, pid)
+            if lx == lx && ly == ly && lz == lz && hx == hx && hy == hy && hz == hz {
+                bx0 = min_f(bx0, lx)
+                by0 = min_f(by0, ly)
+                bz0 = min_f(bz0, lz)
+                bx1 = max_f(bx1, hx)
+                by1 = max_f(by1, hy)
+                bz1 = max_f(bz1, hz)
+                let cx = tri_centroid_axis(tris, pid, 0u32)
+                let cy = tri_centroid_axis(tris, pid, 1u32)
+                let cz = tri_centroid_axis(tris, pid, 2u32)
+                cx0 = min_f(cx0, cx)
+                cy0 = min_f(cy0, cy)
+                cz0 = min_f(cz0, cz)
+                cx1 = max_f(cx1, cx)
+                cy1 = max_f(cy1, cy)
+                cz1 = max_f(cz1, cz)
+            }
+            i += 1u32
+        }
+        let ab = ni.to_usize() * 6usize
+        node_aabb[ab] = bx0
+        node_aabb[ab + 1usize] = by0
+        node_aabb[ab + 2usize] = bz0
+        node_aabb[ab + 3usize] = bx1
+        node_aabb[ab + 4usize] = by1
+        node_aabb[ab + 5usize] = bz1
+        let mb = ni.to_usize() * 2usize
+
+        if count <= 2u32 || node_count + 2u32 > max_nodes || sp + 2usize > 128usize {
+            node_meta[mb] = start
+            node_meta[mb + 1usize] = count
+        } else {
+            let ex = cx1 - cx0
+            let ey = cy1 - cy0
+            let ez = cz1 - cz0
+            let axis = if ex >= ey && ex >= ez { 0u32 } else if ey >= ez { 1u32 } else { 2u32 }
+            let split = if axis == 0u32 {
+                (cx0 + cx1) * 0.5
+            } else if axis == 1u32 {
+                (cy0 + cy1) * 0.5
+            } else {
+                (cz0 + cz1) * 0.5
+            }
+            // Deterministic partition around centroid midpoint.
+            let mut l = start
+            let mut r = start + count
+            while l < r {
+                let c = tri_centroid_axis(tris, prim_order[l.to_usize()], axis)
+                if c < split {
+                    l += 1u32
+                } else {
+                    r -= 1u32
+                    swap_u32(mut prim_order, l.to_usize(), r.to_usize())
+                }
+            }
+            let mut left_cnt = l - start
+            if left_cnt == 0u32 || left_cnt == count {
+                left_cnt = count / 2u32
+            }
+            let left_node = node_count
+            let right_node = node_count + 1u32
+            node_count += 2u32
+            node_meta[mb] = left_node
+            node_meta[mb + 1usize] = 0u32
+            // Encode interior right child in a secondary convention: `right = left + 1`!
+            stk_node[sp] = right_node
+            stk_start[sp] = start + left_cnt
+            stk_count[sp] = count - left_cnt
+            sp += 1usize
+            stk_node[sp] = left_node
+            stk_start[sp] = start
+            stk_count[sp] = left_cnt
+            sp += 1usize
+        }
+    }
+    node_count
+}
+
+fn is_better_hit(t: f32, pid: u32, best_t: f32, best_pid: u32, has_hit: bool) -> bool {
+    if !has_hit {
+        true
+    } else if t + 1e-6 < best_t {
+        true
+    } else if abs_f(t - best_t) <= 1e-6 && pid < best_pid {
+        true
+    } else {
+        false
+    }
+}
+
+/// Traverses a BVH built by `bvh_build_impl`.
+/// Writes `[hit(0|1), prim_id, t_bits, u_bits, v_bits]` into `out_hit` (len >= 5) or returns `t`.
+/// If `any_hit` is true, stops at the first valid hit (shadow ray query).
+pub fn bvh_trace_impl(
+    tris: [f32], node_aabb: [f32], node_meta: [u32], node_count: u32, prim_order: [u32],
+    ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+    tmin: f32, tmax: f32, cull_back: bool, any_hit: bool,
+    mut out_hit: [u32],
+) -> u32 {
+    if out_hit.len() < 5usize { return 0u32 }
+    out_hit[0] = 0u32
+    out_hit[1] = 0u32
+    out_hit[2] = tmax.to_bits()
+    out_hit[3] = 0u32
+    out_hit[4] = 0u32
+    if node_count == 0u32 || tmin > tmax
+        || node_aabb.len() < node_count.to_usize() * 6usize
+        || node_meta.len() < node_count.to_usize() * 2usize
+    {
+        return 0u32
+    }
+    let mut stack = [0u32; 128]
+    let mut sp = 1usize
+    stack[0] = 0u32
+    let mut best_t = tmax
+    let mut best_pid = 0xffffffffu32
+    let mut best_u = 0.0
+    let mut best_v = 0.0
+    let mut has_hit = false
+
+    while sp > 0usize {
+        sp -= 1usize
+        let ni = stack[sp]
+        if ni >= node_count { continue }
+        let ab = ni.to_usize() * 6usize
+        let nqmax = if has_hit { min_f(tmax, best_t + 1e-6) } else { tmax }
+        let (box_hit, _te) = ray_aabb_slab(
+            ox, oy, oz, dx, dy, dz, tmin, nqmax,
+            node_aabb[ab], node_aabb[ab + 1usize], node_aabb[ab + 2usize],
+            node_aabb[ab + 3usize], node_aabb[ab + 4usize], node_aabb[ab + 5usize],
+        )
+        if !box_hit { continue }
+        let mb = ni.to_usize() * 2usize
+        let first_or_left = node_meta[mb]
+        let cnt = node_meta[mb + 1usize]
+        if cnt > 0u32 {
+            let mut i = 0u32
+            while i < cnt {
+                let idx = (first_or_left + i).to_usize()
+                if idx < prim_order.len() {
+                    let pid = prim_order[idx]
+                    let tb = pid.to_usize() * 9usize
+                    if tb + 8usize < tris.len() {
+                        let qmax = if has_hit { min_f(tmax, best_t + 1e-6) } else { tmax }
+                        let (hit, t, u, v) = ray_triangle_mt(
+                            ox, oy, oz, dx, dy, dz, tmin, qmax,
+                            tris[tb], tris[tb + 1usize], tris[tb + 2usize],
+                            tris[tb + 3usize], tris[tb + 4usize], tris[tb + 5usize],
+                            tris[tb + 6usize], tris[tb + 7usize], tris[tb + 8usize],
+                            cull_back,
+                        )
+                        if hit {
+                            if any_hit {
+                                out_hit[0] = 1u32
+                                out_hit[1] = pid
+                                out_hit[2] = t.to_bits()
+                                out_hit[3] = u.to_bits()
+                                out_hit[4] = v.to_bits()
+                                return 1u32
+                            }
+                            if is_better_hit(t, pid, best_t, best_pid, has_hit) {
+                                has_hit = true
+                                best_t = t
+                                best_pid = pid
+                                best_u = u
+                                best_v = v
+                            }
+                        }
+                    }
+                }
+                i += 1u32
+            }
+        } else if sp + 2usize <= 128usize {
+            let right_node = first_or_left + 1u32
+            stack[sp] = right_node
+            sp += 1usize
+            stack[sp] = first_or_left
+            sp += 1usize
+        }
+    }
+    if has_hit {
+        out_hit[0] = 1u32
+        out_hit[1] = best_pid
+        out_hit[2] = best_t.to_bits()
+        out_hit[3] = best_u.to_bits()
+        out_hit[4] = best_v.to_bits()
+        1u32
+    } else {
+        0u32
+    }
+}
+
+/// Brute-force reference oracle for closest-hit parity verification.
+pub fn bvh_brute_closest_impl(
+    tris: [f32], tri_count: u32,
+    ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+    tmin: f32, tmax: f32, cull_back: bool,
+    mut out_hit: [u32],
+) -> u32 {
+    if out_hit.len() < 5usize { return 0u32 }
+    out_hit[0] = 0u32
+    out_hit[1] = 0u32
+    out_hit[2] = tmax.to_bits()
+    out_hit[3] = 0u32
+    out_hit[4] = 0u32
+    if tris.len() < tri_count.to_usize() * 9usize || tmin > tmax { return 0u32 }
+    let mut has_hit = false
+    let mut best_t = tmax
+    let mut best_pid = 0xffffffffu32
+    let mut best_u = 0.0
+    let mut best_v = 0.0
+    let mut pid = 0u32
+    while pid < tri_count {
+        let tb = pid.to_usize() * 9usize
+        let qmax = if has_hit { min_f(tmax, best_t + 1e-6) } else { tmax }
+        let (hit, t, u, v) = ray_triangle_mt(
+            ox, oy, oz, dx, dy, dz, tmin, qmax,
+            tris[tb], tris[tb + 1usize], tris[tb + 2usize],
+            tris[tb + 3usize], tris[tb + 4usize], tris[tb + 5usize],
+            tris[tb + 6usize], tris[tb + 7usize], tris[tb + 8usize],
+            cull_back,
+        )
+        if hit && is_better_hit(t, pid, best_t, best_pid, has_hit) {
+            has_hit = true
+            best_t = t
+            best_pid = pid
+            best_u = u
+            best_v = v
+        }
+        pid += 1u32
+    }
+    if has_hit {
+        out_hit[0] = 1u32
+        out_hit[1] = best_pid
+        out_hit[2] = best_t.to_bits()
+        out_hit[3] = best_u.to_bits()
+        out_hit[4] = best_v.to_bits()
+        1u32
+    } else {
+        0u32
+    }
+}

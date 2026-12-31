@@ -19,8 +19,11 @@ pub(crate) extern "C" fn rt_task_scope_new(ctx: *mut JitContext, out: *mut u8) -
                 limit: None,
                 running_limit: None,
                 has_deadline: false,
+                deadline_ns: None,
                 running_live: 0,
                 live: 0,
+                completed: 0,
+                cancelled_count: 0,
                 wait_gen: 0,
                 waiters: Vec::new(),
                 joining: false,
@@ -98,6 +101,7 @@ pub(crate) extern "C" fn rt_task_scope_set_deadline(ctx: *mut JitContext, scope_
             return TrapCode::StaleHandle as u32;
         }
         inner.has_deadline = true;
+        inner.deadline_ns = Some(deadline_ns);
         inner.scope.as_ref().expect("live scope").set_deadline(deadline_ns);
         0
     })
@@ -118,6 +122,68 @@ pub(crate) extern "C" fn rt_task_scope_cancel(ctx: *mut JitContext, scope_id: u6
         };
         (scope.cancel)();
         0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(crate) extern "C" fn rt_task_scope_stat(
+    ctx: *mut JitContext,
+    scope_id: u64,
+    field: u64,
+    out: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let raw_id = if scope_id != 0 {
+            scope_id
+        } else {
+            host.current_scope_id
+        };
+        if raw_id == 0 {
+            if field >= 8 {
+                return TrapCode::Panic as u32;
+            }
+            return if write_raw_u64(out, 0) { 0 } else { TrapCode::Panic as u32 };
+        }
+        let scope = host
+            .sync
+            .scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&raw_id)
+            .cloned();
+        let Some(scope) = scope else {
+            return TrapCode::StaleHandle as u32;
+        };
+        let pool = host.sync.pool();
+        let val = {
+            let inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ts) = inner.scope.as_ref() else {
+                return TrapCode::StaleHandle as u32;
+            };
+            if field >= 8 {
+                return TrapCode::Panic as u32;
+            }
+            let raw_sid = ts.id();
+            match field {
+                0 => inner.live as u64,
+                1 => pool
+                    .inspect_tasks()
+                    .into_iter()
+                    .filter(|t| t.scope_id == raw_sid && t.status == slime_tasks::TaskStatusSnapshot::Parked)
+                    .count() as u64,
+                2 => inner.completed as u64,
+                3 => inner.cancelled_count as u64,
+                4 => u64::from(pool.inspect_scope(raw_sid).is_some_and(|s| s.cancelled)),
+                5 => u64::from(pool.inspect_scope(raw_sid).is_some_and(|s| s.timed_out)),
+                6 => inner.limit.unwrap_or(0) as u64,
+                _ => inner.deadline_ns.unwrap_or(0),
+            }
+        };
+        if write_raw_u64(out, val) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
@@ -253,6 +319,8 @@ fn finish_child(
     child: &Arc<ScopeChild>,
     sync: &JitSyncState,
     had_permit: bool,
+    was_cancelled: bool,
+    was_trapped: bool,
 ) {
     if child.finished.swap(true, Ordering::AcqRel) {
         return;
@@ -270,6 +338,11 @@ fn finish_child(
             inner.running_live = inner.running_live.saturating_sub(1);
         }
         inner.live = inner.live.saturating_sub(1);
+        if was_cancelled {
+            inner.cancelled_count += 1;
+        } else if !was_trapped {
+            inner.completed += 1;
+        }
         inner.wait_gen = inner.wait_gen.wrapping_add(1);
         std::mem::take(&mut inner.waiters)
     };
@@ -563,6 +636,7 @@ pub(crate) extern "C" fn rt_task_spawn(
                 wait_slot,
                 tid: AtomicU64::new(0),
                 finished: AtomicBool::new(false),
+                trapped: AtomicBool::new(false),
             });
             let scope_failed = Arc::clone(&scope.failed);
             let scope_cancel = Arc::clone(&scope.cancel);
@@ -607,7 +681,7 @@ pub(crate) extern "C" fn rt_task_spawn(
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(frame.id, Arc::clone(&child_step.wait_slot));
                     if canceled {
-                        finish_child(&scope_rt, &child_step, &sync_step, has_permit);
+                        finish_child(&scope_rt, &child_step, &sync_step, has_permit, true, false);
                         has_permit = false;
                         return TaskPoll::Cancelled;
                     }
@@ -618,6 +692,7 @@ pub(crate) extern "C" fn rt_task_spawn(
                     let cancel_f = Arc::clone(&scope_cancel);
                     let child_f = Arc::clone(&child_step);
                     let inputs_f = child_step.inputs.clone();
+                    let cur_sid = scope_rt.id;
                     let created = crate::trampoline::fiber::TaskFiber::new(
                         frame.id,
                         Box::new(move |handle| {
@@ -625,6 +700,7 @@ pub(crate) extern "C" fn rt_task_spawn(
                             let mut host = spawn_child_host(mod_f, sync_f, caps_f);
                             host.inherit_inputs(inputs_f.clone());
                             host.scope_failure = Some(Arc::clone(&fail_f));
+                            host.current_scope_id = cur_sid;
                             host.fiber = Some(handle);
                             child_f.started.store(true, Ordering::Release);
                             let st = call_dispatch_with_child(
@@ -637,6 +713,7 @@ pub(crate) extern "C" fn rt_task_spawn(
                             child_f.result.lock().unwrap_or_else(|e| e.into_inner()).add(&host);
                             let rc = if st != 0 { st as i32 } else { i32::from_ne_bytes(ret) };
                             if st != 0 {
+                                child_f.trapped.store(true, Ordering::Release);
                                 let code = TrapCode::from_u32(st).unwrap_or(TrapCode::Panic);
                                 host.unwind_held_locks_with_poison(
                                     code,
@@ -663,7 +740,7 @@ pub(crate) extern "C" fn rt_task_spawn(
                             Ordering::Acquire,
                         );
                         scope_cancel();
-                        finish_child(&scope_rt, &child_step, &sync_step, has_permit);
+                        finish_child(&scope_rt, &child_step, &sync_step, has_permit, false, true);
                         has_permit = false;
                         return TaskPoll::Completed;
                     };
@@ -672,10 +749,12 @@ pub(crate) extern "C" fn rt_task_spawn(
                 let Some(fib) = fiber.as_mut() else {
                     return TaskPoll::Completed;
                 };
-                fib.set_cancelled(frame.cancelled || scope_failed.load(Ordering::Acquire) != 0);
+                let is_c = frame.cancelled || scope_failed.load(Ordering::Acquire) != 0;
+                fib.set_cancelled(is_c);
                 frame.resumable = true;
                 if fib.resume() {
-                    finish_child(&scope_rt, &child_step, &sync_step, has_permit);
+                    let was_t = child_step.trapped.load(Ordering::Acquire);
+                    finish_child(&scope_rt, &child_step, &sync_step, has_permit, frame.cancelled, was_t);
                     has_permit = false;
                     TaskPoll::Completed
                 } else {

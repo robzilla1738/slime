@@ -203,9 +203,22 @@ impl LivePlaces {
         stmt: &'a Statement,
         reads: &mut Vec<&'a Place>,
         record: Option<(usize, &mut Vec<LoanEnd>)>,
+        drop_reads: Option<&[bool]>,
     ) -> Option<LocalId> {
         reads.clear();
-        let def = visit_stmt_uses_and_def(stmt, |p| reads.push(p));
+        // A compiler-inserted Drop of a plain local with no user-defined Drop
+        // impl only releases the local's own backing storage and never reads
+        // borrowed elements inside it. Treating it as a read would falsely
+        // extend loans on reverification (e.g. `slime run --backend jit`).
+        let def = match stmt {
+            Statement::Drop { place, .. }
+                if place.is_plain_local()
+                    && drop_reads.is_some_and(|flags| !flags[place.local.index()]) =>
+            {
+                None
+            }
+            _ => visit_stmt_uses_and_def(stmt, |p| reads.push(p)),
+        };
         if let Some((statement, ends)) = record {
             // Only reads and destinations can lose loans across this statement.
             // Capture their live fields before walking backwards over the write.
@@ -587,10 +600,11 @@ fn block_entry<'a>(
     live_in: &[LivePlaces],
     cur: &mut LivePlaces,
     reads: &mut Vec<&'a Place>,
+    drop_reads: Option<&[bool]>,
 ) {
     before_terminator(block, live_in, cur, reads);
     for stmt in block.stmts.iter().rev() {
-        cur.before_stmt(stmt, reads, None);
+        cur.before_stmt(stmt, reads, None, drop_reads);
     }
 }
 
@@ -600,6 +614,7 @@ fn solve_live_in<'a>(
     live_in: &mut [LivePlaces],
     cur: &mut LivePlaces,
     reads: &mut Vec<&'a Place>,
+    drop_reads: Option<&[bool]>,
 ) {
     let n = func.blocks.len();
     // The initial worklist is already sorted. Keep its unvisited prefix
@@ -618,7 +633,7 @@ fn solve_live_in<'a>(
     while let Some(pos) = revisits.pop().or_else(|| initial.next()) {
         let b = rpo[pos];
         in_queue[b] = false;
-        block_entry(&func.blocks[b], live_in, cur, reads);
+        block_entry(&func.blocks[b], live_in, cur, reads, drop_reads);
         if *cur != live_in[b] {
             std::mem::swap(&mut live_in[b], cur);
             for &pred_pos in &preds[b] {
@@ -632,7 +647,30 @@ fn solve_live_in<'a>(
     }
 }
 
+pub(crate) fn compute_liveness_for_module(
+    module: &Module,
+    func: &Function,
+    rpo: &[usize],
+    in_cycle: &[bool],
+) -> Liveness {
+    let flags: Vec<bool> = func
+        .locals
+        .iter()
+        .map(|l| crate::cleanup::type_has_user_drop(module, &module.user_drops, &l.ty))
+        .collect();
+    compute_liveness_inner(func, rpo, in_cycle, Some(&flags))
+}
+
 pub(crate) fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]) -> Liveness {
+    compute_liveness_inner(func, rpo, in_cycle, None)
+}
+
+fn compute_liveness_inner(
+    func: &Function,
+    rpo: &[usize],
+    in_cycle: &[bool],
+    drop_reads: Option<&[bool]>,
+) -> Liveness {
     let n = func.blocks.len();
     let num_locals = func.locals.len();
     let mut live_in = vec![LivePlaces::with_locals(num_locals); n];
@@ -642,7 +680,7 @@ pub(crate) fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]
     // record loan ends in postorder. Only the general case needs a worklist.
     let dag = rpo.len() == n && !in_cycle.contains(&true);
     if !dag {
-        solve_live_in(func, rpo, &mut live_in, &mut cur, &mut reads);
+        solve_live_in(func, rpo, &mut live_in, &mut cur, &mut reads, drop_reads);
     }
 
     let mut indices = vec![IndexFact::Unseen; num_locals];
@@ -674,7 +712,7 @@ pub(crate) fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]
                     continue;
                 }
             }
-            if let Some(d) = cur.before_stmt(&stmts[i], &mut reads, Some((i, &mut ends))) {
+            if let Some(d) = cur.before_stmt(&stmts[i], &mut reads, Some((i, &mut ends)), drop_reads) {
                 def_counts[d.index()] += 1;
                 indices[d.index()].define(&stmts[i]);
             }
@@ -697,7 +735,7 @@ pub(crate) fn compute_liveness(func: &Function, rpo: &[usize], in_cycle: &[bool]
             // A lifetime extension affects loan ends within this block. The
             // entry facts sent to predecessors still honor every StorageDead.
             if extended.len() != old_extensions {
-                block_entry(block, &live_in, &mut cur, &mut reads);
+                block_entry(block, &live_in, &mut cur, &mut reads, drop_reads);
             }
             std::mem::swap(&mut cur, &mut live_in[b]);
         }

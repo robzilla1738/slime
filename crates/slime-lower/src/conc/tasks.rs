@@ -1035,4 +1035,67 @@ impl<'a> MirLowerCtx<'a> {
         bc.terminated = false;
         res_slot.map_or(Operand::Const(ConstValue::Unit), |rs| self.read_place_op(&bc.func, Place::local(rs)))
     }
+
+    pub(crate) fn lower_task_scope_method(
+        &mut self,
+        bc: &mut BodyCtx,
+        method: &str,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Option<Operand> {
+        if !args.is_empty() {
+            return None;
+        }
+        let field = match method {
+            "active" => 0u64,
+            "parked" => 1u64,
+            "completed" => 2u64,
+            "cancelled" => 3u64,
+            "is_cancelled" => 4u64,
+            "is_timed_out" => 5u64,
+            "limit" => 6u64,
+            "deadline_ns" => 7u64,
+            _ => return None,
+        };
+        let scope_op = bc
+            .active_task_scope
+            .map_or(Operand::Const(ConstValue::U64(0)), Operand::copy_local);
+        let fid = self.get_or_add_conc_stub(
+            "__conc_tscope_stat".into(),
+            vec![("scope", Type::U64, false), ("field", Type::U64, false)],
+            Type::U64,
+            MirIntrinsic::TaskScopeStat,
+            span,
+        );
+        let raw = self.call_stub(
+            bc,
+            fid,
+            vec![scope_op, Operand::Const(ConstValue::U64(field))],
+            Type::U64,
+            span,
+        );
+        if matches!(method, "is_cancelled" | "is_timed_out") {
+            Some(bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp {
+                    op: BinOp::Ne,
+                    lhs: raw,
+                    rhs: Operand::Const(ConstValue::U64(0)),
+                },
+                span,
+            ))
+        } else if method != "deadline_ns"
+            && self.lower_checked_ty(&Ty::Int(slime_check::ty::IntTy::Usize)) == Type::U32
+        {
+            Some(crate::mir_lower::emit_cast(
+                bc,
+                slime_mir::CastKind::U64ToU32Checked,
+                raw,
+                Type::U32,
+                span,
+            ))
+        } else {
+            Some(raw)
+        }
+    }
 }

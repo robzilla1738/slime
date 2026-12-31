@@ -1,0 +1,10 @@
+[package]
+name = "ml_tests"
+version = "0.1.0"
+edition = "2026"
+
+[lib]
+path = "ml_suite.slime"
+
+[dependencies]
+ml = { path = "..", capabilities = [] }

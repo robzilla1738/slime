@@ -1,0 +1,138 @@
+//! Optional compile-time distinct SI unit wrappers and runtime checked dimensions.
+
+use super.error.{TensorError, tensor_err}
+
+@copy
+pub struct Meters { pub value: f64 }
+@copy
+pub struct Seconds { pub value: f64 }
+@copy
+pub struct Kilograms { pub value: f64 }
+@copy
+pub struct MetersPerSec { pub value: f64 }
+@copy
+pub struct MetersPerSecSq { pub value: f64 }
+@copy
+pub struct Newtons { pub value: f64 }
+@copy
+pub struct Joules { pub value: f64 }
+@copy
+pub struct Radians { pub value: f64 }
+
+@no_alloc
+pub fn meters(v: f64) -> Meters { Meters { value: v } }
+@no_alloc
+pub fn seconds(v: f64) -> Seconds { Seconds { value: v } }
+@no_alloc
+pub fn kilograms(v: f64) -> Kilograms { Kilograms { value: v } }
+@no_alloc
+pub fn radians(v: f64) -> Radians { Radians { value: v } }
+
+@no_alloc
+pub fn add_m(a: Meters, b: Meters) -> Meters { Meters { value: a.value + b.value } }
+@no_alloc
+pub fn sub_m(a: Meters, b: Meters) -> Meters { Meters { value: a.value - b.value } }
+@no_alloc
+pub fn velocity(d: Meters, t: Seconds) -> MetersPerSec { MetersPerSec { value: d.value / t.value } }
+@no_alloc
+pub fn accel(v: MetersPerSec, t: Seconds) -> MetersPerSecSq { MetersPerSecSq { value: v.value / t.value } }
+@no_alloc
+pub fn force(m: Kilograms, a: MetersPerSecSq) -> Newtons { Newtons { value: m.value * a.value } }
+@no_alloc
+pub fn work(f: Newtons, d: Meters) -> Joules { Joules { value: f.value * d.value } }
+@no_alloc
+pub fn kinetic_energy(m: Kilograms, v: MetersPerSec) -> Joules {
+    Joules { value: 0.5f64 * m.value * v.value * v.value }
+}
+
+/// SI dimension exponent vector `(m, s, kg, rad)` for runtime-checked arrays.
+@copy
+pub struct Dim {
+    pub m: i32,
+    pub s: i32,
+    pub kg: i32,
+    pub rad: i32,
+}
+
+impl Dim {
+    @no_alloc
+    pub fn scalar() -> Dim { Dim { m: 0i32, s: 0i32, kg: 0i32, rad: 0i32 } }
+    @no_alloc
+    pub fn length() -> Dim { Dim { m: 1i32, s: 0i32, kg: 0i32, rad: 0i32 } }
+    @no_alloc
+    pub fn time() -> Dim { Dim { m: 0i32, s: 1i32, kg: 0i32, rad: 0i32 } }
+    @no_alloc
+    pub fn mass() -> Dim { Dim { m: 0i32, s: 0i32, kg: 1i32, rad: 0i32 } }
+    @no_alloc
+    pub fn velocity() -> Dim { Dim { m: 1i32, s: -1i32, kg: 0i32, rad: 0i32 } }
+    @no_alloc
+    pub fn accel() -> Dim { Dim { m: 1i32, s: -2i32, kg: 0i32, rad: 0i32 } }
+    @no_alloc
+    pub fn force() -> Dim { Dim { m: 1i32, s: -2i32, kg: 1i32, rad: 0i32 } }
+    @no_alloc
+    pub fn energy() -> Dim { Dim { m: 2i32, s: -2i32, kg: 1i32, rad: 0i32 } }
+
+    @no_alloc
+    pub fn eq(self, other: Dim) -> bool {
+        self.m == other.m && self.s == other.s && self.kg == other.kg && self.rad == other.rad
+    }
+
+    @no_alloc
+    pub fn mul(self, other: Dim) -> Dim {
+        Dim {
+            m: self.m + other.m,
+            s: self.s + other.s,
+            kg: self.kg + other.kg,
+            rad: self.rad + other.rad,
+        }
+    }
+
+    @no_alloc
+    pub fn div(self, other: Dim) -> Dim {
+        Dim {
+            m: self.m - other.m,
+            s: self.s - other.s,
+            kg: self.kg - other.kg,
+            rad: self.rad - other.rad,
+        }
+    }
+}
+
+@copy
+pub struct UnitF64 {
+    pub value: f64,
+    pub dim: Dim,
+}
+
+impl UnitF64 {
+    @no_alloc
+    pub fn new(value: f64, dim: Dim) -> UnitF64 {
+        UnitF64 { value: value, dim: dim }
+    }
+
+    @no_alloc
+    pub fn add(self, other: UnitF64) -> Result<UnitF64, TensorError> {
+        if !self.dim.eq(other.dim) {
+            return Err(tensor_err(.DimensionUnitMismatch, 0usize, 1u32))
+        }
+        Ok(UnitF64 { value: self.value + other.value, dim: self.dim })
+    }
+
+    @no_alloc
+    pub fn sub(self, other: UnitF64) -> Result<UnitF64, TensorError> {
+        if !self.dim.eq(other.dim) {
+            return Err(tensor_err(.DimensionUnitMismatch, 0usize, 2u32))
+        }
+        Ok(UnitF64 { value: self.value - other.value, dim: self.dim })
+    }
+
+    @no_alloc
+    pub fn mul(self, other: UnitF64) -> UnitF64 {
+        UnitF64 { value: self.value * other.value, dim: self.dim.mul(other.dim) }
+    }
+
+    @no_alloc
+    pub fn div(self, other: UnitF64) -> UnitF64 {
+        UnitF64 { value: self.value / other.value, dim: self.dim.div(other.dim) }
+    }
+}

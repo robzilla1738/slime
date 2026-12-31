@@ -543,6 +543,8 @@ fn translate_crate_with_active(
         cached_sources.push((rel, src, parsed));
     }
 
+    relocate_path_mod_files(&mut cached_sources);
+
     // Pass 1b: expand macros once per parsed AST so `plan_cycle_breaks` and `lib.slime` share exact item indices.
     let mut expanded_files: Vec<(String, String, Option<syn::File>, usize)> =
         Vec::with_capacity(cached_sources.len());
@@ -677,7 +679,10 @@ fn translate_crate_with_active(
         };
         let mut file_rewrites = cycle_plan.rewrites.clone();
         for (mod_rel, _prefix_dot, sp) in &submod_plans {
-            let dir_pfx = format!("{}/", mod_rel.strip_suffix("/mod.rs").unwrap_or("src"));
+            let Some(dir) = mod_root_dir_of_rel(mod_rel, &expanded_files) else {
+                continue;
+            };
+            let dir_pfx = format!("{dir}/");
             if rel != mod_rel && rel.starts_with(&dir_pfx) {
                 for (k, v) in &sp.rewrites {
                     file_rewrites.insert(k.clone(), v.clone());
@@ -772,7 +777,10 @@ fn translate_crate_with_active(
     }
     for (mod_rel, _prefix_dot, sp) in submod_plans {
         if let Some(root_mod) = sp.extracted_module {
-            let parent_rel = mod_rel.strip_suffix("/mod.rs").unwrap_or("src");
+            let parent_rel = mod_rel
+                .strip_suffix("/mod.rs")
+                .or_else(|| mod_rel.strip_suffix(".rs"))
+                .unwrap_or("src");
             let segs: Vec<&str> = parent_rel.split('/').collect();
             let escaped_parent: Vec<String> = segs
                 .into_iter()
@@ -930,6 +938,21 @@ struct ExtractedRoot {
     obligations: Vec<SafetyObligation>,
 }
 
+fn mod_root_dir_of_rel(
+    rel: &str,
+    files: &[(String, String, Option<syn::File>, usize)],
+) -> Option<String> {
+    if let Some(dir) = rel.strip_suffix("/mod.rs") {
+        return Some(dir.to_owned());
+    }
+    if rel == "src/lib.rs" || rel == "src/main.rs" {
+        return None;
+    }
+    let dir = rel.strip_suffix(".rs")?;
+    let pfx = format!("{dir}/");
+    files.iter().any(|(r, _, _, _)| r.starts_with(&pfx)).then(|| dir.to_owned())
+}
+
 fn plan_submod_cycle_breaks(
     files: &[(String, String, Option<syn::File>, usize)],
     crate_index: &CrateIndex,
@@ -937,10 +960,13 @@ fn plan_submod_cycle_breaks(
 ) -> Vec<(String, String, CyclePlan)> {
     let mut out = Vec::new();
     for (rel, _, parsed, _) in files {
-        if parsed.is_none() || !rel.starts_with("src/") || !rel.ends_with("/mod.rs") {
+        if parsed.is_none() || !rel.starts_with("src/") {
             continue;
         }
-        let Some(dir_part) = rel.strip_prefix("src/").and_then(|s| s.strip_suffix("/mod.rs")) else {
+        let Some(mod_dir) = mod_root_dir_of_rel(rel, files) else {
+            continue;
+        };
+        let Some(dir_part) = mod_dir.strip_prefix("src/") else {
             continue;
         };
         if dir_part.is_empty() {
@@ -990,7 +1016,11 @@ fn plan_module_cycle_break(
     let dir_prefix = if prefix_segs.is_empty() {
         String::new()
     } else {
-        format!("{}/", root_rel.strip_suffix("/mod.rs").unwrap_or("src"))
+        let dir = root_rel
+            .strip_suffix("/mod.rs")
+            .or_else(|| root_rel.strip_suffix(".rs"))
+            .unwrap_or("src");
+        format!("{dir}/")
     };
     let target_base = if prefix_dot.is_empty() {
         "crate".to_owned()
@@ -1136,18 +1166,38 @@ fn plan_module_cycle_break(
         em.only_items = Some(plan.skip_lib_items.clone());
         em.out.push_str("//! Items extracted from module root to break `mod -> child -> mod` import cycles.\n\n");
         em.emit_file(lib_file);
+        let mut needed_outside = BTreeSet::new();
+        if !prefix_segs.is_empty() {
+            for (rel, _, parsed, _) in files {
+                if rel == root_rel || rel.starts_with(&dir_prefix) {
+                    continue;
+                }
+                if let Some(pf) = parsed {
+                    collect_module_root_refs(&pf.items, prefix_segs, false, &mut needed_outside);
+                }
+            }
+        }
+        let is_vis_exported = |v: &syn::Visibility| {
+            crate::emit_item_is_exported_vis(v)
+        };
+        let mod_exposed = |m: &syn::ItemMod| {
+            let esc = crate::keywords::escape_path_seg(&m.ident.to_string());
+            matches!(m.vis, syn::Visibility::Public(_))
+                || (matches!(&m.vis, syn::Visibility::Restricted(r) if !r.path.is_ident("self"))
+                    && needed_outside.contains(&esc))
+        };
         let item_is_pub: BTreeMap<String, bool> = lib_file
             .items
             .iter()
             .filter_map(|item| {
                 let (raw_nm, is_pub) = match item {
-                    syn::Item::Struct(s) => (s.ident.to_string(), matches!(s.vis, syn::Visibility::Public(_))),
-                    syn::Item::Enum(e) => (e.ident.to_string(), matches!(e.vis, syn::Visibility::Public(_))),
-                    syn::Item::Type(t) => (t.ident.to_string(), matches!(t.vis, syn::Visibility::Public(_))),
-                    syn::Item::Const(c) if c.ident != "_" => (c.ident.to_string(), matches!(c.vis, syn::Visibility::Public(_))),
-                    syn::Item::Fn(f) => (f.sig.ident.to_string(), matches!(f.vis, syn::Visibility::Public(_))),
-                    syn::Item::Trait(t) => (t.ident.to_string(), matches!(t.vis, syn::Visibility::Public(_))),
-                    syn::Item::Mod(m) if m.content.is_some() => (m.ident.to_string(), matches!(m.vis, syn::Visibility::Public(_))),
+                    syn::Item::Struct(s) => (s.ident.to_string(), is_vis_exported(&s.vis)),
+                    syn::Item::Enum(e) => (e.ident.to_string(), is_vis_exported(&e.vis)),
+                    syn::Item::Type(t) => (t.ident.to_string(), is_vis_exported(&t.vis)),
+                    syn::Item::Const(c) if c.ident != "_" => (c.ident.to_string(), is_vis_exported(&c.vis)),
+                    syn::Item::Fn(f) => (f.sig.ident.to_string(), is_vis_exported(&f.vis)),
+                    syn::Item::Trait(t) => (t.ident.to_string(), is_vis_exported(&t.vis)),
+                    syn::Item::Mod(m) if m.content.is_some() => (m.ident.to_string(), mod_exposed(m)),
                     _ => return None,
                 };
                 Some((crate::keywords::escape_ident(&raw_nm), is_pub))
@@ -1165,7 +1215,7 @@ fn plan_module_cycle_break(
                 if let syn::Item::Mod(m) = item {
                     Some((
                         crate::keywords::escape_path_seg(&m.ident.to_string()),
-                        matches!(m.vis, syn::Visibility::Public(_)),
+                        mod_exposed(m),
                     ))
                 } else {
                     None
@@ -2307,6 +2357,136 @@ fn collect_use_leaves(tree: &syn::UseTree, mut prefix: Vec<String>, out: &mut Ve
     }
 }
 
+pub(crate) fn emit_item_is_exported_vis(v: &syn::Visibility) -> bool {
+    match v {
+        syn::Visibility::Public(_) => true,
+        syn::Visibility::Restricted(r) => !r.path.is_ident("self"),
+        syn::Visibility::Inherited => false,
+    }
+}
+
+pub(crate) fn lookup_crate_use_rewrite<'a>(
+    lookup_path: &str,
+    rewrites: &'a BTreeMap<String, String>,
+) -> Option<(&'a str, &'a str)> {
+    let mut best_match: Option<(&str, &str)> = None;
+    for (k, v) in rewrites {
+        let exact = lookup_path == k.as_str();
+        // Do not prefix-match a same-named submodule item re-export (e.g. `fma -> crate.fma.fma`)
+        // against paths inside that module (`fma.fma`, `fma.soft_fma`).
+        let self_submod_reexport = v
+            .strip_prefix("crate.")
+            .unwrap_or(v.as_str())
+            .strip_prefix(k.as_str())
+            .is_some_and(|t| t.starts_with('.'));
+        let prefix = !self_submod_reexport
+            && lookup_path
+                .strip_prefix(k.as_str())
+                .is_some_and(|t| t.starts_with('.'));
+        if (exact || prefix) && !matches!(best_match, Some((bk, _)) if k.len() <= bk.len()) {
+            best_match = Some((k.as_str(), v.as_str()));
+        }
+    }
+    best_match
+}
+
+fn extract_path_attr(attrs: &[syn::Attribute]) -> Option<String> {
+    for attr in attrs {
+        if attr.path().is_ident("path") {
+            if let syn::Meta::NameValue(nv) = &attr.meta {
+                if let syn::Expr::Lit(el) = &nv.value {
+                    if let syn::Lit::Str(ls) = &el.lit {
+                        return Some(ls.value());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_rel_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Relocates files referenced by `#[path = "..."] mod name;` into Slime's canonical
+/// `<owner>/<name>.rs` layout when unambiguous and conflict-free, avoiding duplication.
+fn relocate_path_mod_files(cached: &mut [(String, String, Result<syn::File, String>)]) {
+    let existing: BTreeSet<String> = cached.iter().map(|(r, _, _)| r.clone()).collect();
+    let mut target_owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut dest_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (owner_rel, _, parsed) in cached.iter() {
+        let Ok(pf) = parsed else { continue };
+        if !owner_rel.starts_with("src/") {
+            continue;
+        }
+        let owner_parent = owner_rel.rsplit_once('/').map_or("src", |(d, _)| d);
+        let owner_mod_dir = if owner_rel == "src/lib.rs" || owner_rel == "src/main.rs" {
+            "src"
+        } else {
+            owner_rel
+                .strip_suffix("/mod.rs")
+                .or_else(|| owner_rel.strip_suffix(".rs"))
+                .unwrap_or("src")
+        };
+        for item in &pf.items {
+            let syn::Item::Mod(im) = item else { continue };
+            if im.content.is_some() {
+                continue;
+            }
+            let Some(path_val) = extract_path_attr(&im.attrs) else {
+                continue;
+            };
+            let actual_rel = normalize_rel_path(&format!("{owner_parent}/{path_val}"));
+            let expected_rel = format!("{owner_mod_dir}/{}.rs", im.ident);
+            if actual_rel == expected_rel
+                || actual_rel == "src/lib.rs"
+                || actual_rel == "src/main.rs"
+                || actual_rel.ends_with("/mod.rs")
+                || !existing.contains(&actual_rel)
+                || existing.contains(&expected_rel)
+            {
+                continue;
+            }
+            let actual_dir_pfx = format!("{}/", actual_rel.strip_suffix(".rs").unwrap_or(&actual_rel));
+            if existing.iter().any(|r| r.starts_with(&actual_dir_pfx)) {
+                continue;
+            }
+            *dest_counts.entry(expected_rel.clone()).or_insert(0) += 1;
+            target_owners.entry(actual_rel).or_default().push(expected_rel);
+        }
+    }
+    let remaps: BTreeMap<String, String> = target_owners
+        .into_iter()
+        .filter_map(|(src, mut dsts)| {
+            if dsts.len() != 1 {
+                return None;
+            }
+            let dst = dsts.pop()?;
+            (dest_counts.get(&dst).copied() == Some(1)).then_some((src, dst))
+        })
+        .collect();
+    if remaps.is_empty() {
+        return;
+    }
+    for (rel, _, _) in cached.iter_mut() {
+        if let Some(dst) = remaps.get(rel.as_str()) {
+            *rel = dst.clone();
+        }
+    }
+}
+
 fn resolve_use_target_mod(
     raw_leaf: &str,
     cur_mod: &str,
@@ -2345,16 +2525,7 @@ fn resolve_use_target_mod(
     } else {
         format!("{cur_mod}.{leaf}")
     };
-    let mut best_rw: Option<(&str, &str)> = None;
-    for (k, v) in rewrites {
-        let matched = resolved_path == k.as_str()
-            || resolved_path
-                .strip_prefix(k.as_str())
-                .is_some_and(|t| t.starts_with('.'));
-        if matched && !matches!(best_rw, Some((bk, _)) if k.len() <= bk.len()) {
-            best_rw = Some((k.as_str(), v.as_str()));
-        }
-    }
+    let best_rw = lookup_crate_use_rewrite(&resolved_path, rewrites);
     let final_path = if let Some((k, v)) = best_rw {
         let base = v.strip_prefix("crate.").unwrap_or(v);
         match resolved_path.strip_prefix(k).and_then(|t| t.strip_prefix('.')) {

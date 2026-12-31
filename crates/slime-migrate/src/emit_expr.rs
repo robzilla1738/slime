@@ -95,6 +95,23 @@ impl Emitter {
                         }
                         (pat, None)
                     }
+                    Pat::Tuple(pt) => {
+                        let elem_tys: Option<Vec<String>> = local
+                            .init
+                            .as_ref()
+                            .and_then(|init| self.infer_simple_expr_type(&init.expr))
+                            .map(|t| self.index.resolve_type_alias(&t).to_owned())
+                            .and_then(|t| split_tuple_types(&t).map(|v| v.into_iter().map(str::to_owned).collect()));
+                        if let Some(tys) = elem_tys {
+                            for (idx, el) in pt.elems.iter().enumerate() {
+                                let ety = tys.get(idx).map(String::as_str);
+                                self.bind_pat_safe_refs_typed(el, false, ety);
+                            }
+                        } else {
+                            self.bind_pat_shadow_types(&local.pat);
+                        }
+                        (pat, None)
+                    }
                     _ => {
                         self.bind_pat_shadow_types(&local.pat);
                         (pat, None)
@@ -369,7 +386,7 @@ impl Emitter {
                                 && matches!(
                                     second.as_str(),
                                     "from" | "from_le_bytes" | "from_be_bytes" | "from_ne_bytes"
-                                        | "from_le" | "from_be"
+                                        | "from_le" | "from_be" | "from_bits"
                                 )
                             {
                                 return Some(first);
@@ -447,6 +464,40 @@ impl Emitter {
                         {
                             return Some("String".to_owned());
                         }
+                        if matches!(m.as_str(), "split_once" | "rsplit_once") && mc.args.len() == 1 {
+                            return Some("Option<(str, str)>".to_owned());
+                        }
+                    }
+                    if recv_ty == "f32" && m == "to_bits" && mc.args.is_empty() {
+                        return Some("u32".to_owned());
+                    }
+                    if recv_ty == "f64" && m == "to_bits" && mc.args.is_empty() {
+                        return Some("u64".to_owned());
+                    }
+                    if m == "unsigned_abs" && mc.args.is_empty() {
+                        if let Some(u) = unsigned_counterpart(&recv_ty) {
+                            return Some(u.to_owned());
+                        }
+                    }
+                    if matches!(m.as_str(), "to_le_bytes" | "to_be_bytes" | "to_ne_bytes")
+                        && mc.args.is_empty()
+                        && (is_concrete_int_ty(&recv_ty) || matches!(recv_ty.as_str(), "f32" | "f64"))
+                    {
+                        return Some("[u8]".to_owned());
+                    }
+                    if matches!(m.as_str(), "ok_or" | "ok_or_else")
+                        && mc.args.len() == 1
+                        && recv_ty.starts_with("Option<")
+                    {
+                        if let Some(inner) = extract_option_or_result_ok(&recv_ty) {
+                            return Some(format!("Result<{inner}, unknown>"));
+                        }
+                    }
+                    if matches!(m.as_str(), "copied" | "cloned")
+                        && mc.args.is_empty()
+                        && recv_ty.starts_with("Option<")
+                    {
+                        return Some(recv_ty);
                     }
                     if m == "pop" && mc.args.is_empty() && recv_ty.starts_with("Vec<") {
                         return extract_elem_type(&recv_ty).map(|t| format!("Option<{t}>"));
@@ -499,10 +550,15 @@ impl Emitter {
                             m.as_str(),
                             "checked_add" | "checked_sub" | "checked_mul" | "checked_div"
                                 | "checked_rem" | "checked_neg" | "checked_shl" | "checked_shr"
-                                | "checked_pow" | "checked_ilog2"
+                                | "checked_pow"
                         )
                     {
                         return Some(format!("Option<{recv_ty}>"));
+                    }
+                    if is_concrete_int_ty(&recv_ty)
+                        && matches!(m.as_str(), "checked_ilog" | "checked_ilog2" | "checked_ilog10")
+                    {
+                        return Some("Option<u32>".to_owned());
                     }
                     if m == "abs_diff" && mc.args.len() == 1 {
                         if let Some(u) = unsigned_counterpart(&recv_ty) {
@@ -519,8 +575,22 @@ impl Emitter {
                         return Some("u32".to_owned());
                     }
                 }
-                if is_unambiguous_bool_method(&m) {
+                if is_unambiguous_bool_method(&m)
+                    || (matches!(m.as_str(), "all" | "any")
+                        && mc.args.len() == 1
+                        && matches!(mc.args[0], Expr::Closure(_)))
+                {
                     Some("bool".to_owned())
+                } else if matches!(m.as_str(), "as_secs" | "as_millis" | "as_micros" | "as_nanos" | "as_secs_f64" | "as_secs_f32")
+                    && mc.args.is_empty()
+                    && matches!(unwrap_parens(&mc.receiver), Expr::MethodCall(inner) if inner.method == "elapsed" && inner.args.is_empty())
+                {
+                    Some(match m.as_str() {
+                        "as_secs" => "u64",
+                        "as_secs_f64" => "f64",
+                        "as_secs_f32" => "f32",
+                        _ => "u128",
+                    }.to_owned())
                 } else if matches!(m.as_str(), "len" | "capacity") && mc.args.is_empty() {
                     Some("usize".to_owned())
                 } else if matches!(
@@ -636,6 +706,13 @@ impl Emitter {
                     }
                 }
                 agreed
+            }
+            Expr::Tuple(et) if et.elems.len() >= 2 => {
+                let mut parts = Vec::with_capacity(et.elems.len());
+                for el in &et.elems {
+                    parts.push(self.infer_simple_expr_type(el)?);
+                }
+                Some(format!("({})", parts.join(", ")))
             }
             Expr::Macro(em) => {
                 let name = em.mac.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
@@ -1055,7 +1132,14 @@ impl Emitter {
             Pat::Type(pt) => {
                 if let Pat::Ident(pi) = pt.pat.as_ref() {
                     let ty = translate_type(&pt.ty, self.self_ty_name.as_deref()).text;
-                    self.bind_local_type(escape_ident(&pi.ident.to_string()), ty);
+                    let depth = if self.in_unsafe || pi.mutability.is_some() || !self.is_safe_non_ptr_ty(&ty) {
+                        0
+                    } else if pi.by_ref.is_some() {
+                        1
+                    } else {
+                        safe_ref_depth_of_type(&pt.ty)
+                    };
+                    self.bind_local_info(escape_ident(&pi.ident.to_string()), ty, depth);
                 } else {
                     self.bind_pat_shadow_types(&pt.pat);
                 }
@@ -1390,6 +1474,9 @@ impl Emitter {
                 {
                     let inner = extract_option_or_result_ok(recv);
                     return inner.is_some_and(|e| self.is_safe_non_ptr_ty(e));
+                }
+                if matches!(m.as_str(), "ok_or" | "ok_or_else" | "filter") && mc.args.len() == 1 {
+                    return self.option_or_result_safe_ref_depth(&mc.receiver) > 0;
                 }
                 false
             }
@@ -1822,8 +1909,14 @@ impl Emitter {
                     self.flag("M_TO_OWNED", line, "`to_owned()` on non-str/unknown receiver needs manual Slime conversion");
                 }
                 "into_string" => return format!("{recv}.to_string()"),
-                "copied" | "cloned" => {
-                    self.flag("M_CLONED_COPIED", line, format!("`.{method}()` requires verifying iterator/Option ownership semantics"));
+                "copied" => {
+                    if self.is_safe_noop_copied_receiver(&emc.receiver) {
+                        return recv;
+                    }
+                    self.flag("M_CLONED_COPIED", line, "`.copied()` requires verifying iterator/Option ownership semantics");
+                }
+                "cloned" => {
+                    self.flag("M_CLONED_COPIED", line, "`.cloned()` requires verifying iterator/Option ownership semantics");
                 }
                 "into_boxed_str" => return format!("{recv}.to_string()"),
                 "deref" => return recv,
@@ -3151,7 +3244,7 @@ fn is_widening_cast_safe(src: &str, dst: &str) -> bool {
         (src, dst),
         ("u8", "u16" | "u32" | "u64" | "u128" | "usize" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
             | ("u16", "u32" | "u64" | "u128" | "usize" | "i32" | "i64" | "i128" | "f32" | "f64")
-            | ("u32", "u64" | "u128" | "f64")
+            | ("u32", "u64" | "u128" | "i64" | "i128" | "f64")
             | ("i8", "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
             | ("i16", "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
             | ("i32", "i64" | "i128" | "f64")
@@ -3449,15 +3542,85 @@ impl Emitter {
                     return 0;
                 };
                 let recv_ty = self.index.resolve_type_alias(&raw_recv_ty);
+                if matches!(m.as_str(), "unwrap" | "expect") {
+                    return self.option_or_result_safe_ref_depth(&mc.receiver);
+                }
                 if !self.is_safe_non_ptr_ty(recv_ty) {
                     return 0;
                 }
                 self.index.method_ret_ref_depth(recv_ty, &escape_ident(&m))
             }
+            Expr::Try(et) => self.option_or_result_safe_ref_depth(&et.expr),
             Expr::Unary(eu) if matches!(eu.op, UnOp::Deref(_)) => {
                 self.safe_ref_depth_of_expr(&eu.expr).saturating_sub(1)
             }
             _ => 0,
+        }
+    }
+
+    fn option_or_result_safe_ref_depth(&self, expr: &Expr) -> usize {
+        if self.in_unsafe {
+            return 0;
+        }
+        match unwrap_parens(expr) {
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                if matches!(m.as_str(), "ok_or" | "ok_or_else" | "filter") && mc.args.len() == 1 {
+                    return self.option_or_result_safe_ref_depth(&mc.receiver);
+                }
+                let Some(raw_recv) = self.infer_simple_expr_type(&mc.receiver) else {
+                    return 0;
+                };
+                let recv = self.index.resolve_type_alias(&raw_recv);
+                if matches!(m.as_str(), "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut")
+                    && is_known_safe_container(recv)
+                {
+                    let elem = extract_map_val_type(recv).or_else(|| extract_elem_type(recv));
+                    return usize::from(elem.is_some_and(|e| self.is_safe_non_ptr_ty(e)));
+                }
+                if matches!(m.as_str(), "as_ref" | "as_mut")
+                    && mc.args.is_empty()
+                    && (recv.starts_with("Option<") || recv.starts_with("Result<"))
+                {
+                    let inner = extract_option_or_result_ok(recv);
+                    return usize::from(inner.is_some_and(|e| self.is_safe_non_ptr_ty(e)));
+                }
+                0
+            }
+            _ => 0,
+        }
+    }
+
+    fn is_safe_copy_type(&self, ty: &str) -> bool {
+        let resolved = self.index.resolve_type_alias(ty);
+        if is_copy_scalar(resolved) {
+            return true;
+        }
+        self.is_safe_non_ptr_ty(resolved) && self.index.is_known_copy_type(resolved)
+    }
+
+    fn is_safe_noop_copied_receiver(&self, expr: &Expr) -> bool {
+        // Only elide `.copied()` on positively proven Copy-element iterators; keep
+        // `Option<&T>.copied()` flagged to preserve Wave 1/2 review contracts.
+        matches!(
+            self.infer_for_iter_info(expr),
+            ForIterInfo::Scalar { ty: Some(t), .. } if self.is_safe_copy_type(&t)
+        )
+    }
+
+    fn for_iter_info_from_ty(&self, ty: &str, safe_ref: bool) -> ForIterInfo {
+        let resolved = self.index.resolve_type_alias(ty);
+        if let Some(parts) = split_tuple_types(resolved) {
+            return ForIterInfo::Tuple(
+                parts
+                    .into_iter()
+                    .map(|p| self.for_iter_info_from_ty(p, safe_ref))
+                    .collect(),
+            );
+        }
+        ForIterInfo::Scalar {
+            ty: Some(ty.to_owned()),
+            safe_ref: safe_ref && !self.in_unsafe && self.is_safe_non_ptr_ty(ty),
         }
     }
 
@@ -3626,10 +3789,7 @@ impl Emitter {
                         }
                         let elem = extract_elem_type(recv).or_else(|| extract_option_or_result_ok(recv));
                         match elem {
-                            Some(e) => ForIterInfo::Scalar {
-                                ty: Some(e.to_owned()),
-                                safe_ref: by_ref && self.is_safe_non_ptr_ty(e),
-                            },
+                            Some(e) => self.for_iter_info_from_ty(e, by_ref),
                             None => ForIterInfo::Unknown,
                         }
                     }
@@ -3657,10 +3817,7 @@ impl Emitter {
                     ]);
                 }
                 match extract_elem_type(ty) {
-                    Some(e) => ForIterInfo::Scalar {
-                        ty: Some(e.to_owned()),
-                        safe_ref: false,
-                    },
+                    Some(e) => self.for_iter_info_from_ty(e, false),
                     None => ForIterInfo::Unknown,
                 }
             }
@@ -3904,8 +4061,20 @@ fn is_raw_ptr_inner(ty: &syn::Type) -> bool {
     }
 }
 
+fn is_copy_scalar(ty: &str) -> bool {
+    matches!(
+        ty,
+        "bool" | "char" | "f32" | "f64"
+            | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+            | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+    )
+}
+
 fn extract_elem_type(ty: &str) -> Option<&str> {
     if let Some(inner) = ty.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
+        return Some(inner.trim());
+    }
+    if let Some(inner) = ty.strip_prefix("Set<").and_then(|s| s.strip_suffix('>')) {
         return Some(inner.trim());
     }
     if let Some(inner) = ty.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
