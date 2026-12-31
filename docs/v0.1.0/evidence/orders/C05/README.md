@@ -252,3 +252,49 @@ target/release/slime test <emitted_wrap_bug_test>
 - `cargo clippy --locked --offline -p slime-verify --all-targets -- -D warnings`: **0 warnings**.
 - `cargo build --locked --offline --release -p slime-verify`: **succeeded** (`26.53s`).
 - Live `slime test` on emitted `wrap_bug` (`arg_a = 0u64`): emitted `assert ((_out) == ((arg_a).wrapping_add(1u64)))` -> `FAILED (9.94 ms): AssertFailed: assertion failed` (exit 1). Workspace `clippy` and `check_docs_codeblocks.sh` (`95/95`) are unchanged from Round 1 `1d629028` because Round 2 modifies only `crates/slime-verify` and this README. (Both Boat sandboxes were deleted per `#1347` after `task-818` completed, so the optional standalone `u64::MAX` shell replay was not run.)
+
+## Candidate #3 Strict `<= 10s` Closure Update (Supersedes Wave 1 Rows Above)
+
+The Closure Wave 1 lines above (`:194` `map.erase_index timeout`, `:227` `19/20` timeout allowance, and `:229` `split_cents timeout_ms = 20_000`) are **superseded** by merged PR #217 (`1ff47ca4`), PR #242 (`d116c9dc`), Candidate #3 (`f5646d35`), and this PR:
+
+- **`map.erase_index`:** strictly asserts `Verdict::Proved { vacuous_precondition: false, termination_proved: true }` and `total_elapsed_ms <= 10_000` in both `crates/slime-verify/tests/c05_verification_suite.rs:10-51` and `crates/slime-verify/tests/c05_closure_rev_adversarial.rs:575-584` (zero `timeout` allowance; includes 3-term cyclic linear-probing home-distance ordering invariant catching `drop_shift_mask`, `shift_always_true`, and `shift_always_false`).
+- **`split_cents`:** already uses `LadderConfig::default()` (`timeout_ms = 9_000`) and asserts `total_elapsed_ms <= 10_000` in `crates/slime-verify/tests/c05_closure_regressions.rs:42-57`.
+- **Remaining `20_000 ms` test configs eliminated:** tightened `crates/slime-verify/tests/c05_closure_rev_adversarial.rs:180` (`SmtConfig { timeout_ms: 20_000, .. }` -> `SmtConfig::default()`) and `:227` (`cfg.smt.timeout_ms = 20_000` -> `LadderConfig::default()`). Zero `timeout_ms > 10_000` values remain anywhere in `crates/slime-verify/` (`ladder.rs:55` is `max_eval_steps: 20_000`).
+
+### Verification on Linux x86-64 (`Z3 version 4.8.12 - 64 bit`, `rustc 1.101.0`, `CPUS=4`, E2B `i6108cr549u8mxnms48bc`, auto-killed)
+
+- `cargo clippy --locked -p slime-verify --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+- `cargo test --locked -p slime-verify -- --test-threads=1`: **`TEST_RC=0`, `34 passed; 0 failed; 0 doc-tests`**:
+  - `lib`: **4/4** (`0.30s`)
+  - `c05_closure_regressions`: **5/5** (`14.61s`)
+  - `c05_closure_rev_adversarial`: **7/7** (`105.43s`, default `9_000 ms` timeout on every test)
+  - `c05_review_adversarial`: **13/13** (`0.18s`)
+  - `c05_verification_suite`: **5/5** (`14.99s`, strict `20/20` `<= 10_000 ms`)
+- **5× consecutive `split_cents_proves_sum_preservation_and_catches_bug` (full `cargo test` wall time incl. startup + negative controls):** `2,015 ms`, `1,982 ms`, `2,075 ms`, `2,034 ms`, `1,977 ms`.
+- **5× consecutive `map.erase_index` (`--dump-smt map.erase_index`, `Proved { vacuous_precondition: false, termination_proved: true }`):** `6,358 ms`, `6,861 ms`, `6,510 ms`, `6,302 ms`, `6,439 ms`.
+- **`slime-verify targets --repo . --json` (`20/20 PASS`, `BAD= []`):**
+
+| Target | Expect Fail | Verdict | ms | `vac` | `term` | `rcf` |
+| --- | --- | --- | ---: | --- | --- | --- |
+| `binary_search.lower_bound` | false | `proved` | 53 | false | true | — |
+| `control_fail.binary_search_dup_bug` | true | `counterexample` | 0 | — | — | true |
+| `map.erase_index` | false | `proved` | 6,242 | false | true | — |
+| `control_fail.map_erase_index_unbounded` | true | `counterexample` | 0 | — | — | true |
+| `control_fail.map_unwrap_index_bug` | true | `counterexample` | 0 | — | — | true |
+| `ring.try_push` | false | `proved` | 600 | false | true | — |
+| `ring.pop` | false | `proved` | 434 | false | true | — |
+| `ring.push_overwrite` | false | `proved` | 2,577 | false | true | — |
+| `control_fail.ring_head_plus_count_overflow` | true | `counterexample` | 1,503 | — | — | false |
+| `shop.charge_units` | false | `proved` | 253 | false | true | — |
+| `shop.checkout_status` | false | `proved` | 37 | false | true | — |
+| `control_fail.shop_checkout_status_assert` | true | `counterexample` | 0 | — | — | true |
+| `shop.remaining_after_debit` | false | `proved` | 44 | false | true | — |
+| `shop.reserve` | false | `proved` | 895 | false | true | — |
+| `control_fail.shop_reserve_price_overflow` | true | `counterexample` | 1 | — | — | true |
+| `shop.commit_checkout` | false | `proved` | 111 | false | true | — |
+| `control_fail.shop_commit_checkout_overflow` | true | `counterexample` | 0 | — | — | true |
+| `parser.http_content_length` | false | `proved` | 41 | false | true | — |
+| `control_fail.parser_overflow_bug` | true | `counterexample` | 0 | — | — | true |
+| `control_fail.sql_parse_param_pos_overflow` | true | `counterexample` | 0 | — | — | true |
+
+*(All 5 original Prove targets — binary search, map, ring buffer, Shop, parser — prove non-vacuously with termination in `<= 6,242 ms` on `Z3 4.8.12`; `control_fail.ring_head_plus_count_overflow` remains `rcf=false` because the witness requires `cap >= 2^63 + 1`, exceeding 64-bit RAM.)*
