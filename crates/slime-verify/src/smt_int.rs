@@ -303,34 +303,7 @@ pub(crate) fn verify_with_smt_int(
     };
     let script = q.render(&q.vcs);
     match run_z3_raw(z3_path, &script, main_cap) {
-        Z3RawStatus::Unsat => {
-            let vacuous = if q.preconds.is_empty() {
-                false
-            } else {
-                let vac_script = q.render_vacuity();
-                match run_z3_raw(z3_path, &vac_script, timeout_ms.min(2_000)) {
-                    Z3RawStatus::Unsat => true,
-                    Z3RawStatus::Sat => false,
-                    Z3RawStatus::Timeout => {
-                        return Some(SmtOutcome::Timeout {
-                            limit_ms: timeout_ms,
-                            query: vac_script,
-                        });
-                    }
-                    Z3RawStatus::Unknown(reason) => {
-                        return Some(SmtOutcome::Unknown {
-                            reason: format!("vacuity check unknown: {reason}"),
-                            query: vac_script,
-                        });
-                    }
-                }
-            };
-            Some(SmtOutcome::Proved {
-                vacuous_precondition: vacuous,
-                termination_proved: q.all_loops_terminate,
-                query: script,
-            })
-        }
+        Z3RawStatus::Unsat => Some(q.finish_proof(z3_path, timeout_ms, script)),
         Z3RawStatus::Sat => {
             // Return Unknown so callers fall back to primary BV model/counterexample cleanly.
             Some(SmtOutcome::Unknown {
@@ -401,10 +374,8 @@ fn verify_vcs_individually(
             mods.push((name, a_e, b_e));
         }
     }
-    // Keep the unmutated QF axioms for vacuity checking; only inject Euclidean identities
-    // guarded by `ae >= 0 && be > 0` (exact for truncated-toward-zero div/mod without ever
-    // contradicting negative divisors or negative dividends).
-    let orig_qf_axioms = qf_axioms.clone();
+    // Guard Euclidean identities by ae >= 0 and be > 0 so they agree with
+    // truncated-toward-zero division even when negative inputs are possible.
     let mut replaced_divmod: BTreeSet<String> = BTreeSet::new();
     let mut divmod_pairs: Vec<(String, String, String, String)> = Vec::new();
     for (qn, ae, be) in &divs {
@@ -539,95 +510,8 @@ fn verify_vcs_individually(
         }
     }
 
-    // All VCs independently proved `unsat`; check vacuity honestly.
-    let vacuous = if q.preconds.is_empty() {
-        false
-    } else {
-        let vac_budget = rem_ms().min(2_000);
-        if vac_budget == 0 {
-            return Some(SmtOutcome::Timeout {
-                limit_ms: timeout_ms,
-                query: q.render_vacuity(),
-            });
-        }
-        let vac_script = q.render_vacuity();
-        match run_z3_raw(z3_path, &vac_script, vac_budget) {
-            Z3RawStatus::Unsat => true,
-            Z3RawStatus::Sat => false,
-            Z3RawStatus::Timeout | Z3RawStatus::Unknown(_)
-                if q.preconds.iter().all(|p| {
-                    !p.contains("slice_sum")
-                        && !p.contains("dec_val")
-                        && !p.contains("forall")
-                        && !p.contains("exists")
-                }) =>
-            {
-                // Preconditions do not mention ghost functions or quantifiers;
-                // use unmutated original QF axioms so injected lemmas can never fake vacuity.
-                let qf_vac = render_custom_check(&qf_decls, &orig_qf_axioms, &qf_pres);
-                let b_qf = rem_ms().min(1_500);
-                if b_qf == 0 {
-                    return Some(SmtOutcome::Timeout {
-                        limit_ms: timeout_ms,
-                        query: vac_script,
-                    });
-                }
-                match run_z3_raw(z3_path, &qf_vac, b_qf) {
-                    Z3RawStatus::Unsat => true,
-                    Z3RawStatus::Sat => false,
-                    Z3RawStatus::Timeout => {
-                        return Some(SmtOutcome::Timeout {
-                            limit_ms: timeout_ms,
-                            query: qf_vac,
-                        });
-                    }
-                    Z3RawStatus::Unknown(reason) => {
-                        return Some(SmtOutcome::Unknown {
-                            reason: format!("vacuity check unknown: {reason}"),
-                            query: qf_vac,
-                        });
-                    }
-                }
-            }
-            Z3RawStatus::Timeout => {
-                return Some(SmtOutcome::Timeout {
-                    limit_ms: timeout_ms,
-                    query: vac_script,
-                });
-            }
-            Z3RawStatus::Unknown(reason) => {
-                return Some(SmtOutcome::Unknown {
-                    reason: format!("vacuity check unknown: {reason}"),
-                    query: vac_script,
-                });
-            }
-        }
-    };
-    Some(SmtOutcome::Proved {
-        vacuous_precondition: vacuous,
-        termination_proved: q.all_loops_terminate,
-        query: q.render(&q.vcs),
-    })
-}
-
-fn render_custom_check(decls: &[String], axioms: &[String], pres: &[String]) -> String {
-    let mut s = String::from("(set-logic ALL)\n");
-    for d in decls {
-        s.push_str(d);
-        s.push('\n');
-    }
-    for a in axioms {
-        s.push_str("(assert ");
-        s.push_str(a);
-        s.push_str(")\n");
-    }
-    for p in pres {
-        s.push_str("(assert ");
-        s.push_str(p);
-        s.push_str(")\n");
-    }
-    s.push_str("(check-sat)\n");
-    s
+    // The same input contract applies whether VCs were proved jointly or separately.
+    Some(q.finish_proof(z3_path, rem_ms(), q.render(&q.vcs)))
 }
 
 fn render_custom(decls: &[String], axioms: &[String], pres: &[String], formula: &str) -> String {
@@ -871,6 +755,8 @@ impl Sym {
 }
 
 struct Query {
+    input_decl_count: usize,
+    input_axiom_count: usize,
     decls: Vec<String>,
     axioms: Vec<String>,
     preconds: Vec<String>,
@@ -940,22 +826,45 @@ impl Query {
 
     fn render_vacuity(&self) -> String {
         let mut s = String::from("(set-logic ALL)\n");
-        for d in &self.decls {
+        for d in &self.decls[..self.input_decl_count] {
             s.push_str(d);
             s.push('\n');
         }
-        for a in &self.axioms {
+        for formula in self.axioms[..self.input_axiom_count].iter().chain(&self.preconds) {
             s.push_str("(assert ");
-            s.push_str(a);
-            s.push_str(")\n");
-        }
-        for p in &self.preconds {
-            s.push_str("(assert ");
-            s.push_str(p);
+            s.push_str(formula);
             s.push_str(")\n");
         }
         s.push_str("(check-sat)\n");
         s
+    }
+
+    fn finish_proof(&self, z3_path: &str, remaining_ms: u64, query: String) -> SmtOutcome {
+        let vacuous_precondition = if self.preconds.is_empty() {
+            false
+        } else {
+            let script = self.render_vacuity();
+            let limit_ms = remaining_ms.min(2_000);
+            if limit_ms == 0 {
+                return SmtOutcome::Timeout { limit_ms, query: script };
+            }
+            match run_z3_raw(z3_path, &script, limit_ms) {
+                Z3RawStatus::Unsat => true,
+                Z3RawStatus::Sat => false,
+                Z3RawStatus::Timeout => return SmtOutcome::Timeout { limit_ms, query: script },
+                Z3RawStatus::Unknown(reason) => {
+                    return SmtOutcome::Unknown {
+                        reason: format!("vacuity check unknown: {reason}"),
+                        query: script,
+                    };
+                }
+            }
+        };
+        SmtOutcome::Proved {
+            vacuous_precondition,
+            termination_proved: self.all_loops_terminate,
+            query,
+        }
     }
 }
 
@@ -1168,6 +1077,11 @@ impl<'a> IntEnc<'a> {
             self.preconds.push(b.clone());
             acc_pre = and_s(&acc_pre, &b);
         }
+        // Encoding appends declarations and axioms as it goes. The input contract
+        // needs every definition emitted so far, including recursive ghost axioms
+        // and quantified bounds, but no assumptions about a particular body.
+        let input_decl_count = self.decls.len();
+        let input_axiom_count = self.axioms.len();
         let mut st = State {
             env,
             var_tys,
@@ -1202,6 +1116,8 @@ impl<'a> IntEnc<'a> {
             }
         }
         Ok(Query {
+            input_decl_count,
+            input_axiom_count,
             decls: std::mem::take(&mut self.decls),
             axioms: std::mem::take(&mut self.axioms),
             preconds: std::mem::take(&mut self.preconds),

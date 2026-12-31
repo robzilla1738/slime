@@ -65,3 +65,29 @@ fn input_ranges_and_broken_postconditions_still_constrain_the_solver() {
         Z3RawStatus::Sat
     ));
 }
+
+#[test]
+fn joint_and_individual_proofs_agree_on_vacuity() {
+    use super::{verify_vcs_individually, verify_with_smt_int, SmtOutcome};
+    let z3 = std::env::var("SLIME_Z3_BIN").unwrap_or_else(|_| "z3".into());
+    for (predicate, expected) in [("n >= 255u8", false), ("n > 255u8", true)] {
+        let source = format!(
+            "fn sample(n: u8) -> u8 requires {predicate} ensures |result| result == n {{ n }}"
+        );
+        let program = lower_source(&source, "sample", PointerBits::W64, None).expect("lower");
+        let query = encode(&source);
+        for outcome in [
+            verify_with_smt_int(&program, &z3, 2_000),
+            verify_vcs_individually(&query, &z3, 2_000),
+        ] {
+            assert!(
+                matches!(
+                    outcome,
+                    Some(SmtOutcome::Proved { vacuous_precondition, .. })
+                        if vacuous_precondition == expected
+                ),
+                "{predicate} got {outcome:?}"
+            );
+        }
+    }
+}
