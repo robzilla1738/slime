@@ -1,5 +1,64 @@
 # M02 · Gradients of any function
 
+## M02 cost update through #407
+
+**M02 remains open.** The combined tree passes all 50 correctness cases on VM, JIT and native O3. **42 of 50** now meet the whole-call 3× VM step limit. No primal count changed. The table lists every changed reverse count since #401.
+
+| Case | Primal | Reverse through #401 | Reverse through #407 | Latest ratio | 3× |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `lp06_two_cp1024` | 48 | 717 | 136 | 2.833× | Pass |
+| `lp08_nest_cp1536` | 84 | 1,182 | 229 | 2.726× | Pass |
+| `ag05_borrow_loop_cp` | 41 | 476 | 469 | 11.439× | Miss |
+
+The borrowed loop remains the largest miss. The other seven are `lp02_proj15_cp512` (329→2,070), `lp03_proj30_cp1024` (644→3,891), `u11_abs` (2→7), `u12_asin` and `u13_acos` (2→8 each), `b05_pow` (2→11) and `b06_atan2` (2→14).
+
+At `8f1aad74`, two new source-level controls took 685 reverse steps for 58 primal and 1,038 for 81. #407 (`452a6944`) computes proven short replay schedules after the bounded planner assigns storage. It writes snapshots directly to their destinations. The same controls now take 129 and 198 reverse steps. Physical storage still totals 1,533 and 1,459 bytes against a 1,536-byte budget. Both refuse eight bytes. The original online replay handles unknown runtime decisions.
+
+Combined tree `6904197756e8190cf222cf2455f85bf16bb98da0` passed focused strict Clippy, 51 debug checks across 24 suites and 26 release checks across nine suites. Independent reviewer `2c23cede` verified 96 f32 seeded calls against a separate recurrence, runtime trip counts, checked overflow in the second loop and four physical arrays with 505 bytes charged under a 512-byte limit.
+
+### Elapsed ratios through #407
+
+The timed workloads retain their earlier step counts. These shared-machine measurements include five warm repetitions. The three VM projectile medians exceed 3×. JIT, native O3 and the VM polynomial stayed below 3× in every warm repetition.
+
+| Workload | Debug | Release first | Warm release median | Warm release worst |
+| --- | ---: | ---: | ---: | ---: |
+| VM polynomial, degree 6 | 2.36× | 2.82× | 2.49× | 2.72× |
+| VM projectile 50 | 2.87× | 3.07× | 3.23× | 3.32× |
+| VM projectile 100 | 2.91× | 3.22× | 3.18× | 3.29× |
+| Backend projectile 100, VM | 2.98× | 3.10× | 3.17× | 3.24× |
+| Backend projectile 100, JIT | 1.84× | 1.57× | 1.92× | 2.82× |
+| Backend projectile 100, native O3 | 2.072× | 1.844× | 2.084× | 2.197× |
+
+### Reproduction through #407
+
+Start in the main repository with the pinned toolchain and the commits below. Run the [50-case step probe](#reproduction) from the new worktree after its debug build. Compare the output against the [previous build](#reproduction-through-401).
+
+```sh
+git worktree add --detach ../m02-verify-schedule d917908b
+cd ../m02-verify-schedule
+for revision in 8ba261ab 2d6413b3 e1b54115 c0dcfb13 c0644575 da23c883 e5b6110b 960a40f7 1c472957 9da574d7 72874ac2 7a2cf088 ab7031fc 53acdff9 96d50479 ce142de2 452a6944
+do
+  git merge --no-edit "$revision" || exit 1
+done
+git rev-parse 'HEAD^{tree}'
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=2
+cargo clippy --locked --offline -p slime-mir -p slime-vm -p slime-lower --lib --test m02_checkpoint_schedule --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_math --test m02_scalar_fields --test m02_constant_extrema --test m02_scalar_paths --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --no-deps -- -D warnings
+cargo test --locked --offline -p slime-lower -p slime-mir -p slime-vm --test c7_review_m02_tape --test c7_review_m02_cost --test c7_m02_budget --test c7_m02_triangular --test m02_saved_tape --test m02_counted_tape --test m02_checkpoint_schedule --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_math --test m02_scalar_fields --test m02_scalar_paths --test m02_constant_extrema --test m02_static_series --test m02_short_loop --test m02_scalar_storage --test c7_review_compact_tape --test c7_review_mixed_tape --test c7_review_scalar_seed --test c7_review_trip_boundaries --test m02_autodiff --test m02_review_adversarial --test m02_fifty_backend_parity --test m02_ad_alias_and_adj --no-fail-fast -- --test-threads=1 --nocapture
+cargo test --release --locked --offline -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff --test m02_checkpoint_schedule --test m02_scalar_intrinsics --test m02_scalar_guards --test m02_scalar_fields --test m02_static_series --test c7_review_mixed_tape --test m02_review_adversarial -- --nocapture --test-threads=1
+for run in 1 2 3 4 5
+do
+  cargo test --release --locked --offline -p slime-lower -p slime-vm --test m02_fifty_backend_parity --test m02_autodiff -- --nocapture --test-threads=1 fifty_programs_match_richardson_fd reverse_pass_cost_ratio_report_and_budget
+done
+```
+
+The following commands reproduce the independent controls from the repository root.
+
+```sh
+git worktree add --detach ../m02-review-schedule 2c23cede
+cd ../m02-review-schedule
+cargo test --locked --offline -p slime-vm --test c7_review_checkpoint_schedule -- --test-threads=1 --nocapture
+```
+
 ## M02 cost update through #401
 
 **M02 remains open.** All 50 parity programs still pass on VM, JIT and native O3. Thirteen reverse step counts improved. The other 37 stayed unchanged. **40 of 50** meet the 3× whole-call VM step ceiling. The largest miss is now the bounded two-loop case at 717 reverse steps for 48 primal, or 14.938×.
