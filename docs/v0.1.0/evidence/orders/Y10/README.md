@@ -73,3 +73,24 @@ git diff --check
 - **CLI wiring:** No new top-level `slime catalog` subcommand or extra `slime publish` CLI flags were added in this PR to avoid conflicting with active/in-review `Y09` (`help.txt`, `completions/output.txt`) and `G10` (`crates/slime-cli/src/main.rs`). Today `slime publish --dry-run [--baseline OLD] [--json]` works via CLI, and `slime_pkg::{build_local_catalog, search_catalog, check_install_eligibility, rehearse_publish}` expose the full Y10 API; CLI wiring is a clean follow-up once `Y09`/`G10` land.
 - **Registry server / Slime-native catalog UI:** `apps/package_registry/server.slime` (already on `v0.1.0/integration`, tested by `smoke.sh`) serves signed log, index, and content-addressed blobs from Slime SQLite tables; adding search endpoints/tables directly inside `server.slime` was not done here.
 - **Platform & scorecard:** Verified on macOS ARM64 only (Linux/Windows CI runs not linked here). Campaign scorecard rows `A01`, `A23`, `A24`, `A25`, and `A26` remain open at the repository level.
+
+## Addendum · CLI Wiring and Slime Registry Catalog Search
+
+Closed the CLI and `apps/package_registry` gaps listed above on branch `v0.1.0/fix/y10-g10-catalog-cli-and-gpu-readback` (zero `runtime/` C edits):
+
+- **Top-level `slime catalog` CLI (`crates/slime-cli/src/commands/catalog/mod.rs`):** wired `list`, `search`, `info`, `trust`, and `audit` directly to `slime_pkg::catalog` with `--root`, `--registry`, `--advisories`, `--advisory-sig`, `--advisory-pubkey`, `--min-seq`, `--compile-interfaces`, `--target`, `--version`, `--grant`, `--allow-trusted`, `--allow-host-tools CSV`, `--allow-links CSV`, `--grant-free`, `--exclude-trusted`, `--max-caps`, `--license`, `--edition 0.4|0.5`, `--exclude-yanked`, `--exclude-blocking-advisories`, `--offline`, and `--json`. Remote `http://`/`https://` URLs are rejected offline; `--allow-links` fails closed with `Some(&set)`.
+- **Serialization helpers (`crates/slime-pkg/src/catalog.rs`):** added `CatalogEntry::{to_json, to_human}`, `CatalogSearchHit::to_json`, and `InstallPreflight::{to_json, to_human}` reusing `entry_to_json`, `json_escape`, and `json_str_list`.
+- **Staged author rehearsal flags (`crates/slime-cli/src/commands/publish/mod.rs`):** preserved `--dry-run [--baseline OLD] [--json]` and wired `--rehearse`, `--consumer`, `--stage-registry`, `--owner-key-file`, `--log-key-file`, `--target native|web`, `--require-docs`, `--require-license`, `--require-slime-compat`, and `--offline` to `slime_pkg::rehearse_publish`.
+- **Slime registry SQLite catalog search (`apps/package_registry/server.slime`, `smoke.sh`):** added `catalog_packages` table + `idx_catalog_packages_name` index, atomic rollback preservation, UTF-8-preserving JSON escaping (`\u00XX` for control bytes `< 0x20`), and parameterized `GET /catalog`, `GET /catalog/packages`, `GET /catalog/search?q=...`, and `GET /catalog/packages/<name>` routes.
+- **Goldens & E2E tests:** updated `help.txt`, `commands/completions/output.txt`, `commands/publish/help.txt`, added `commands/catalog/`, and added `crates/slime-cli/tests/y10_g10_cli_e2e.rs`.
+- **Verification (macOS ARM64, `rustc 1.100.1`, Clang `23.1.8`):**
+  - `cargo clippy --locked --offline --no-deps -p slime-pkg -p slime-check --lib -- -D warnings`: **0 warnings, 0 errors**.
+  - `cargo clippy --locked --offline --no-deps -p slime-cli --bin slime --test y10_g10_cli_e2e -- -D warnings`: **0 warnings, 0 errors**.
+  - `cargo test --locked --offline -p slime-pkg --test y10_catalog_trust`: **5/5 passed** (`2.58s`).
+  - `cargo test --locked --offline -p slime-cli --test y10_g10_cli_e2e`: **3/3 passed** (`10.63s`).
+  - `cargo test --locked --offline -p slime-cli --test cli_command_goldens`: **2/2 passed** (`14.53s`).
+  - `cargo test --locked --offline -p slime-cli --test cli_registry_contract`: **3/3 passed** (`0.49s`).
+  - `apps/package_registry/smoke.sh`: **passed** (incl. `/catalog`, `/catalog/search`, SQLi probe, `400`/`404`/`405` controls, and atomic rollback).
+  - `python3 -B runtime/contracts/check_contracts.py`: **OK** (`707` exported functions; `slime-rt-c 4151 / 8000 lines`).
+  - `python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`: **passed**.
+  - Note: `contracts_v007_sync` passed `3/4` (`contract_ids_handles_matrix_and_compiler_signatures_are_synced`, `active_file_tcp_and_database_operations_run_with_real_grants`, `contract_examples_positive_negative_and_wasm_diagnostics`); `chan_v007_wait_progress_and_non_scalar_payloads` hung >3m under host load and was stopped (untouched by this PR).

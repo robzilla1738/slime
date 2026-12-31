@@ -656,6 +656,12 @@
       "name": "build"
     },
     {
+      "about": "Search, inspect, trust-check, and audit the local package catalog",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "catalog"
+    },
+    {
       "about": "Parse, resolve, and type-check source or package",
       "json_mode": "Flag",
       "mcp_tool": "slime_check",
@@ -818,7 +824,7 @@
       "name": "prove"
     },
     {
-      "about": "Run pre-publish check, Trust Card & semver diff",
+      "about": "Run pre-publish check, Trust Card, semver diff, or local staged rehearsal",
       "json_mode": "Flag",
       "mcp_tool": null,
       "name": "publish"

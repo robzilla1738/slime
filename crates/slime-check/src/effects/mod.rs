@@ -237,7 +237,7 @@ impl Checker<'_> {
         }
         match (cap_name, method) {
             ("Input", "pressed" | "held" | "released") => Ty::Bool,
-            ("Gpu", "draw_instanced" | "dispatch") => Ty::Unit,
+            ("Gpu", "draw_instanced" | "dispatch" | "readback" | "map_read") => Ty::Unit,
             ("Window", "open" | "close") => Ty::Unit,
             ("Window", "width" | "height") => Ty::Int(IntTy::U32),
             ("Window", "is_open") => Ty::Bool,
