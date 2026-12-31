@@ -24,8 +24,18 @@ pub enum EvalOutcome {
     PreconditionSkipped,
     /// Execution succeeded and every `ensures` clause returned `true`.
     Passed(Value),
-    /// Confirmed trap or contract failure.
+    /// A trap, contract failure, or an exhausted evaluator step limit.
     Failed(EvalFailure),
+}
+
+fn contract_failure(clause: &str, failure: EvalFailure) -> EvalOutcome {
+    if failure.kind == FailureKind::StepLimitExceeded {
+        return EvalOutcome::Failed(failure);
+    }
+    EvalOutcome::Failed(EvalFailure {
+        kind: FailureKind::ContractTrap,
+        detail: format!("{clause} trapped: {}", failure.detail),
+    })
 }
 
 /// Evaluates `program.target` on `args` with exact fixed-width overflow/trap semantics.
@@ -51,7 +61,7 @@ pub fn eval_call(program: &VProgram, args: &[Value], max_steps: usize) -> EvalOu
         max_steps,
     };
 
-    // 1. Check `requires` preconditions (trap inside requires is a ContractTrap!).
+    // 1. Check `requires` before entering the body.
     for req in &f.contract.requires {
         match ev.eval_expr(req, &mut env) {
             Ok(Value::Bool(true)) => {}
@@ -62,11 +72,7 @@ pub fn eval_call(program: &VProgram, args: &[Value], max_steps: usize) -> EvalOu
                     detail: "requires clause did not evaluate to bool".to_owned(),
                 });
             }
-            Err(Flow::Trap(mut fail)) => {
-                fail.kind = FailureKind::ContractTrap;
-                fail.detail = format!("requires trapped: {}", fail.detail);
-                return EvalOutcome::Failed(fail);
-            }
+            Err(Flow::Trap(fail)) => return contract_failure("requires", fail),
             Err(_) => {
                 return EvalOutcome::Failed(EvalFailure {
                     kind: FailureKind::ContractTrap,
@@ -115,11 +121,7 @@ pub fn eval_call(program: &VProgram, args: &[Value], max_steps: usize) -> EvalOu
                     detail: "ensures clause did not evaluate to bool".to_owned(),
                 });
             }
-            Err(Flow::Trap(mut fail)) => {
-                fail.kind = FailureKind::ContractTrap;
-                fail.detail = format!("ensures trapped: {}", fail.detail);
-                return EvalOutcome::Failed(fail);
-            }
+            Err(Flow::Trap(fail)) => return contract_failure("ensures", fail),
             Err(_) => {
                 return EvalOutcome::Failed(EvalFailure {
                     kind: FailureKind::ContractTrap,

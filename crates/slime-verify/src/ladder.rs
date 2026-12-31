@@ -292,12 +292,25 @@ pub fn run_ladder(
         }
         SmtOutcome::Counterexample {
             kind,
-            detail,
+            mut detail,
             witness,
             query,
         } => {
-            let has_symbolic = witness.iter().any(|(_, v)| has_symbolic_slice(v));
-            if has_symbolic {
+            let raw_args: Vec<Value> = witness.iter().map(|(_, v)| v.clone()).collect();
+            // Symbolic inputs and exhausted executions leave the original
+            // solver result intact, but cannot confirm or minimize it.
+            let replay = if raw_args.iter().any(has_symbolic_slice) {
+                None
+            } else {
+                match eval_call(program, &raw_args, cfg.max_eval_steps) {
+                    EvalOutcome::Failed(f) if f.kind == FailureKind::StepLimitExceeded => {
+                        detail.push_str(&format!(" [replay incomplete: {}]", f.detail));
+                        None
+                    }
+                    outcome => Some(outcome),
+                }
+            };
+            let Some(replay) = replay else {
                 steps.push(StepRecord {
                     step: LadderStep::Solver,
                     status: StepStatus::Failed,
@@ -322,11 +335,9 @@ pub fn run_ladder(
                     total_elapsed_ms: total_start.elapsed().as_millis() as u64,
                     smt_query: Some(query),
                 };
-            }
-            let raw_args: Vec<Value> = witness.iter().map(|(_, v)| v.clone()).collect();
-            let replay = eval_call(program, &raw_args, cfg.max_eval_steps);
-            let (confirmed, eff_kind, eff_detail) = match replay {
-                EvalOutcome::Failed(f) => (true, f.kind, format!("{detail} [confirmed: {}]", f.detail)),
+            };
+            let (eff_kind, eff_detail) = match replay {
+                EvalOutcome::Failed(f) => (f.kind, format!("{detail} [confirmed: {}]", f.detail)),
                 EvalOutcome::Passed(_) | EvalOutcome::PreconditionSkipped => {
                     // Solver model did not fail concretely. Refuse to lie!
                     let is_loop_inductive = matches!(
@@ -385,7 +396,6 @@ pub fn run_ladder(
                     };
                 }
             };
-            let _ = confirmed;
             build_failure_report(
                 program,
                 source_file,
@@ -505,7 +515,10 @@ fn build_failure_report(
     smt_query: Option<String>,
 ) -> VerificationReport {
     let min_args = minimize_witness(program, raw_args, kind, cfg.max_eval_steps);
-    let replay_confirmed = matches!(eval_call(program, &min_args, cfg.max_eval_steps), EvalOutcome::Failed(_));
+    let replay_confirmed = matches!(
+        eval_call(program, &min_args, cfg.max_eval_steps),
+        EvalOutcome::Failed(f) if f.kind == kind && f.kind != FailureKind::StepLimitExceeded
+    );
     let names: Vec<String> = program.target.params.iter().map(|p| p.name.clone()).collect();
     let witness: Vec<(String, Value)> = names
         .iter()
