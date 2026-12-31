@@ -102,6 +102,14 @@ fn make_err(
     }
 }
 
+pub(crate) fn mir_diag_to_gpu_err(d: slime_mir::MirDiagnostic, source: Option<&str>) -> GpuMirError {
+    let feat = d
+        .notes
+        .iter()
+        .find_map(|n| n.strip_prefix("missing_feature=").map(ToOwned::to_owned));
+    make_err(d.code, d.message, d.span, source, feat, d.func)
+}
+
 /// Lower any pure heap-free MIR function `entry` into a pointwise 1D GPU compute kernel
 /// wrapped in a validated [`GpuModule`].
 pub fn lower_mir_fn_to_gpu(
@@ -126,17 +134,10 @@ pub fn lower_mir_fn_to_gpu(
     }
 
     if let Err(diags) = check_gpu_roots_for_target(mir, &[(entry, slime_mir::GpuStage::Compute)], profile) {
-        let errs = diags
+        return Err(diags
             .into_iter()
-            .map(|d| {
-                let feat = d
-                    .notes
-                    .iter()
-                    .find_map(|n| n.strip_prefix("missing_feature=").map(ToOwned::to_owned));
-                make_err(d.code, d.message, d.span, source, feat, d.func)
-            })
-            .collect();
-        return Err(errs);
+            .map(|d| mir_diag_to_gpu_err(d, source))
+            .collect());
     }
 
     let mut lowerer = MirGpuLowerer::new(name, mir, source);
@@ -163,19 +164,27 @@ pub fn lower_mir_fn_to_gpu(
         components: vec![0],
     };
     let mut call_args = Vec::new();
+    let mut preamble = Vec::new();
+    let mut writebacks = Vec::new();
+    let mut synth_local = 0u32;
     let mut input_names = Vec::new();
     let mut binding_slot = 0u32;
     for (pi, pty) in input_types.iter().enumerate() {
         let Some(gty) = lowerer.lower_type(pty) else {
             continue;
         };
+        let is_mut_ref = matches!(pty, Type::Ref { mutable: true, .. });
         let storage_ty = lowerer.storage_mirror_type(&gty);
         let gname = format!("{entry_name}_input_{pi}");
         let gid = lowerer.module.add_global(GpuGlobalVar {
             name: gname.clone(),
             group: 0,
             binding: binding_slot,
-            space: GpuAddressSpace::StorageRead,
+            space: if is_mut_ref {
+                GpuAddressSpace::StorageReadWrite
+            } else {
+                GpuAddressSpace::StorageRead
+            },
             ty: GpuType::runtime_array(storage_ty.clone()),
             source_table: None,
             source_column: None,
@@ -187,7 +196,24 @@ pub fn lower_mir_fn_to_gpu(
             index: Box::new(gid_x.clone()),
         };
         let val = lowerer.convert_storage_value(raw, &storage_ty, &gty);
-        call_args.push(val);
+        if is_mut_ref {
+            let tmp = synth_local;
+            synth_local += 1;
+            preamble.push(GpuStmt::Let {
+                id: tmp,
+                name: format!("_mut_arg_{pi}"),
+                ty: gty.clone(),
+                init: val,
+                mutable: true,
+            });
+            call_args.push(GpuExpr::Local(tmp));
+            writebacks.push(GpuStmt::Assign {
+                target: GpuPlace::global(gid).index(gid_x.clone()),
+                value: lowerer.convert_storage_value(GpuExpr::Local(tmp), &gty, &storage_ty),
+            });
+        } else {
+            call_args.push(val);
+        }
     }
 
     let ret_gty = lowerer.lower_type(&return_type);
@@ -217,28 +243,30 @@ pub fn lower_mir_fn_to_gpu(
         source_column: None,
     });
 
-    let then_body = match &ret_gty {
-        None => vec![
-            GpuStmt::Expr(GpuExpr::Call {
+    let mut then_body = preamble;
+    match &ret_gty {
+        None => {
+            then_body.push(GpuStmt::Expr(GpuExpr::Call {
                 func: elem_func,
                 args: call_args,
-            }),
-            GpuStmt::Assign {
+            }));
+            then_body.push(GpuStmt::Assign {
                 target: GpuPlace::global(out_gid).index(gid_x.clone()),
                 value: GpuExpr::Literal(GpuLiteral::U32(0)),
-            },
-        ],
+            });
+        }
         Some(t) => {
             let call = GpuExpr::Call {
                 func: elem_func,
                 args: call_args,
             };
-            vec![GpuStmt::Assign {
+            then_body.push(GpuStmt::Assign {
                 target: GpuPlace::global(out_gid).index(gid_x.clone()),
                 value: lowerer.convert_storage_value(call, t, &out_storage_ty),
-            }]
+            });
         }
-    };
+    }
+    then_body.extend(writebacks);
 
     let entry_func = lowerer.module.add_function(GpuFunction {
         name: entry_name.clone(),
@@ -811,8 +839,10 @@ impl<'a> MirGpuLowerer<'a> {
                 init: GpuExpr::Literal(GpuLiteral::U32(0)),
                 mutable: true,
             });
-            let mut chain = vec![GpuStmt::Break];
-            for block in mfn.blocks.iter().rev() {
+            // Emit flat sequential block guards instead of nested else-if chains
+            // so functions with >64 basic blocks stay well under WGSL's 64-brace limit.
+            let mut loop_body = Vec::with_capacity(mfn.blocks.len() + 1);
+            for block in &mfn.blocks {
                 let mut bstmts = Vec::new();
                 self.lower_block(
                     &mfn,
@@ -822,18 +852,19 @@ impl<'a> MirGpuLowerer<'a> {
                     ret_ty != GpuType::Unit,
                     &mut bstmts,
                 );
-                chain = vec![GpuStmt::If {
+                loop_body.push(GpuStmt::If {
                     cond: GpuExpr::Binary {
                         op: GpuBinaryOp::Eq,
                         lhs: Box::new(GpuExpr::Local(pc_local)),
                         rhs: Box::new(GpuExpr::Literal(GpuLiteral::U32(block.id.0))),
                     },
                     then_body: bstmts,
-                    else_body: chain,
-                }];
+                    else_body: Vec::new(),
+                });
             }
+            loop_body.push(GpuStmt::Break);
             prelude.push(GpuStmt::Loop {
-                body: chain,
+                body: loop_body,
                 continuing: Vec::new(),
             });
             if ret_ty != GpuType::Unit {
@@ -916,14 +947,7 @@ impl<'a> MirGpuLowerer<'a> {
                     init: dval,
                     mutable: false,
                 });
-                let mut chain = vec![
-                    GpuStmt::Assign {
-                        target: GpuPlace::local(pc),
-                        value: GpuExpr::Literal(GpuLiteral::U32(otherwise.0)),
-                    },
-                    GpuStmt::Continue,
-                ];
-                for &(val, target) in targets.iter().rev() {
+                for &(val, target) in targets {
                     let cond = if matches!(dty, Type::I64 | Type::U64) {
                         GpuExpr::Binary {
                             op: GpuBinaryOp::And,
@@ -965,7 +989,7 @@ impl<'a> MirGpuLowerer<'a> {
                             rhs: Box::new(GpuExpr::Literal(GpuLiteral::U32(val as u32))),
                         }
                     };
-                    chain = vec![GpuStmt::If {
+                    out.push(GpuStmt::If {
                         cond,
                         then_body: vec![
                             GpuStmt::Assign {
@@ -974,10 +998,14 @@ impl<'a> MirGpuLowerer<'a> {
                             },
                             GpuStmt::Continue,
                         ],
-                        else_body: chain,
-                    }];
+                        else_body: Vec::new(),
+                    });
                 }
-                out.extend(chain);
+                out.push(GpuStmt::Assign {
+                    target: GpuPlace::local(pc),
+                    value: GpuExpr::Literal(GpuLiteral::U32(otherwise.0)),
+                });
+                out.push(GpuStmt::Continue);
             }
             Terminator::Call {
                 callee,

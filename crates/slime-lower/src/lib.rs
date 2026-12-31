@@ -23,8 +23,8 @@ pub use app_descriptor::{
 };
 pub use gpu::{gpu_diagnostic, lower_to_gpu, summarize_gpu_entries, GpuEntrySummary};
 pub use compute_graph::{
-    compile_mir_fn_to_gpu, compile_pipeline_from_source, lower_explicit_pipeline,
-    CompiledPipeline, PipelineLowerError,
+    compile_mir_fn_to_gpu, compile_pipeline_from_source, compile_pipeline_from_source_for_target,
+    lower_explicit_pipeline, CompiledPipeline, PipelineLowerError,
 };
 pub use gpu_from_mir::{line_col_for_offset, lower_mir_fn_to_gpu, GpuMirError, LoweredMirKernel};
 pub use interop_lower::{inspect_type, lower_exports_to_interop, lower_to_interop};
@@ -297,20 +297,10 @@ pub fn compile_to_interop(
     lower_to_interop(name, &hir, &check)
 }
 
-/// Run the same ownership, effect and MIR checks for editor, CLI and package builds.
-/// Successful verification also inserts the drops required for execution.
-pub fn verify_mir(module: &mut slime_mir::Module) -> Result<(), Vec<Diagnostic>> {
-    verify_mir_reusing(module, &[])
-}
-
-/// Verify a revision whose selected functions were already verified with
-/// matching module contracts in the previous revision.
-pub fn verify_mir_reusing(
-    module: &mut slime_mir::Module,
-    reused: &[slime_mir::FuncId],
-) -> Result<(), Vec<Diagnostic>> {
-    slime_mir::verify_all_reusing(module, reused).map(|_| ()).map_err(|errors| {
-        errors.into_iter().map(|error| {
+fn map_mir_diagnostics(errors: Vec<slime_mir::MirDiagnostic>) -> Vec<Diagnostic> {
+    errors
+        .into_iter()
+        .map(|error| {
             let span = error.span;
             let location = slime_diagnostics::Span::new(FileId(span.file), span.start, span.end);
             let context = error.func.map_or_else(
@@ -326,6 +316,53 @@ pub fn verify_mir_reusing(
             }
             diagnostic.notes = error.notes;
             diagnostic
-        }).collect()
-    })
+        })
+        .collect()
+}
+
+/// Validates all `@gpu` and `@cpu_gpu` functions in `module` against `profile`.
+pub fn check_gpu_mir_for_target(
+    module: &slime_mir::Module,
+    profile: slime_mir::GpuTargetProfile,
+) -> Result<(), Vec<Diagnostic>> {
+    slime_mir::check_gpu_for_target(module, profile)
+        .map(|_| ())
+        .map_err(map_mir_diagnostics)
+}
+
+/// Run the same ownership, effect and MIR checks for editor, CLI and package builds.
+/// Successful verification also inserts the drops required for execution.
+pub fn verify_mir(module: &mut slime_mir::Module) -> Result<(), Vec<Diagnostic>> {
+    verify_mir_reusing(module, &[])
+}
+
+/// Target-parameterized counterpart to [`verify_mir`] enforcing `profile` for
+/// `@gpu` and `@cpu_gpu` functions.
+pub fn verify_mir_for_gpu_target(
+    module: &mut slime_mir::Module,
+    profile: slime_mir::GpuTargetProfile,
+) -> Result<(), Vec<Diagnostic>> {
+    verify_mir_reusing_for_gpu_target(module, &[], profile)
+}
+
+/// Verify a revision whose selected functions were already verified with
+/// matching module contracts in the previous revision.
+pub fn verify_mir_reusing(
+    module: &mut slime_mir::Module,
+    reused: &[slime_mir::FuncId],
+) -> Result<(), Vec<Diagnostic>> {
+    slime_mir::verify_all_reusing(module, reused)
+        .map(|_| ())
+        .map_err(map_mir_diagnostics)
+}
+
+/// Incremental counterpart to [`verify_mir_for_gpu_target`].
+pub fn verify_mir_reusing_for_gpu_target(
+    module: &mut slime_mir::Module,
+    reused: &[slime_mir::FuncId],
+    profile: slime_mir::GpuTargetProfile,
+) -> Result<(), Vec<Diagnostic>> {
+    slime_mir::verify_all_reusing_for_gpu_target(module, reused, profile)
+        .map(|_| ())
+        .map_err(map_mir_diagnostics)
 }

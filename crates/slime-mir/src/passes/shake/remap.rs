@@ -878,6 +878,11 @@ pub(super) fn rebuild_module(
         .iter()
         .filter_map(|r| func_map.get(r).copied())
         .collect();
+    out.cpu_gpu_fns = module
+        .cpu_gpu_fns
+        .iter()
+        .filter_map(|r| func_map.get(r).copied())
+        .collect();
 
     let stats = ShakeStats {
         funcs_before: module.functions.len(),
