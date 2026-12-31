@@ -16,6 +16,66 @@ function writeScript(dir, name, code) {
   return file;
 }
 
+test("Cargo-only children can still launch the selected toolchain after limiting PATH", () => {
+  if (process.platform === "win32") return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slime-cargo-path-"));
+  try {
+    const exe = writeScript(dir, "probe", `#!/bin/sh
+set -eu
+test "$CARGO_MANIFEST_DIR" -ef "$PWD"
+PATH=/usr/bin:/bin
+"$CARGO" --version
+`);
+    const item = {
+      reason: "compiler-artifact", executable: exe, manifest_path: path.join(dir, "Cargo.toml"),
+      target: { name: "probe", kind: ["test"] }, profile: { test: true },
+    };
+    writeScript(dir, "cargo", `#!/bin/sh
+if [ "$1" = --version ]; then echo selected-toolchain; exit 0; fi
+test "$4 $5" = "--test probe" || exit 2
+echo '${JSON.stringify(item)}'
+`);
+    const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, CARGO_MANIFEST_DIR: "/outside" };
+    delete env.CARGO;
+    const res = spawnSync(pythonBin, ["-B", runner, "--test", "probe"], { encoding: "utf8", env });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.match(res.stdout, /selected-toolchain/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("timed suites run alone with their failures still counted", () => {
+  if (process.platform === "win32") return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slime-timed-"));
+  try {
+    const suites = ["r09_task_graphs", "ordinary", "w05_world_sim", "b04_test_cache", "b04_dev_engine"];
+    const items = suites.map((name) => {
+      const args = name === "ordinary" ? 3 : 1;
+      const executable = writeScript(dir, name, `#!/bin/sh
+set -eu
+test "$1" = --test-threads=${args}
+mkdir active
+sleep 0.1
+rmdir active
+echo "completed ${name}"
+exit ${name === "w05_world_sim" ? 101 : 0}
+`);
+      return { name, executable, cwd: dir };
+    });
+    const manifest = path.join(dir, "suites.json");
+    fs.writeFileSync(manifest, JSON.stringify(items));
+    const res = spawnSync(pythonBin, ["-B", runner, "--jobs", "3", "--test-threads", "3",
+      "--manifest-json", manifest], { encoding: "utf8" });
+    assert.equal(res.status, 1);
+    for (const { name } of items) assert.equal(res.stdout.split(`completed ${name}`).length, 2, res.stdout);
+    assert.match(res.stderr, /FAILED \(101, .*\): w05_world_sim/);
+    assert.match(res.stdout, /4\/5 binaries ok, 1 failed/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("parallel Cargo test runner partitions disjointly, preserves libtest output, and propagates failures", () => {
   if (process.platform === "win32") return;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slime-par-runner-"));
