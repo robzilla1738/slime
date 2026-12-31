@@ -100,9 +100,9 @@ fn repeated_square_roots_preserve_special_values_and_branch_costs() {
         "JVP/VJP {costs:?}, bytes {}, window {}",
         vjp.stats.estimated_tape_bytes, vjp.stats.window_iters
     );
-    // Previously 354 and 1,489 with a nonzero seed. Require both
+    // Previously 354 and 1,000 with a nonzero seed. Require both
     // implementations to avoid redundant work on every trip.
-    assert!(costs[0] <= 354 - STEPS as u64 && costs[1] <= 1489 - 2 * STEPS as u64);
+    assert!(costs[0] <= 354 - STEPS as u64 && costs[1] <= 1000 - 2 * STEPS as u64);
 }
 
 #[test]
