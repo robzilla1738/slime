@@ -1,8 +1,19 @@
-//! Compile independent capability bridges in bounded batches. Link in source
+//! Compile independent capability bridges with bounded concurrency. Link in source
 //! order, and reap every child before returning even when one compiler fails.
 use super::CodegenError;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// Large network and store sources used to occupy different batches. Start
+// them first, keeping source indices for deterministic link and error order.
+pub(super) fn compile_order(sources: &[PathBuf]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..sources.len()).collect();
+    order.sort_by_cached_key(|&i| {
+        std::cmp::Reverse(sources[i].metadata().map_or(0, |file| file.len()))
+    });
+    order
+}
 
 pub(crate) fn compile(
     clang: &Command,
@@ -17,58 +28,71 @@ pub(crate) fn compile(
     let objects: Vec<_> = (0..sources.len())
         .map(|i| dir.join(format!("bridge{i}.o")))
         .collect();
-    for (inputs, outputs) in sources.chunks(workers).zip(objects.chunks(workers)) {
-        let children: Vec<_> = inputs
-            .iter()
-            .zip(outputs)
-            .map(|(src, obj)| {
-                let mut cmd = Command::new(clang.get_program());
-                for (key, val) in clang.get_envs() {
-                    match val {
-                        Some(v) => {
-                            cmd.env(key, v);
-                        }
-                        None => {
-                            cmd.env_remove(key);
-                        }
-                    }
+    let order = compile_order(sources);
+    let next = AtomicUsize::new(0);
+    let compile_one = |i: usize| {
+        let path = &sources[i];
+        let mut cmd = Command::new(clang.get_program());
+        for (key, val) in clang.get_envs() {
+            match val {
+                Some(v) => {
+                    cmd.env(key, v);
                 }
-                cmd.args(clang.get_args())
-                    .args(["-x", "c", "-std=c11", "-I"])
-                    .arg(dir)
-                    .args(flags)
-                    .args(extra_c_flags);
-                if threaded {
-                    cmd.arg("-pthread");
+                None => {
+                    cmd.env_remove(key);
                 }
-                if recording {
-                    cmd.arg("-DSLIME_RECORD_HEAP=1");
-                }
-                cmd.arg("-c")
-                    .arg(src)
-                    .arg("-o")
-                    .arg(obj)
-                    .stderr(Stdio::piped())
-                    .spawn()
-            })
-            .collect();
-        let mut result = Ok(());
-        for (path, child) in inputs.iter().zip(children) {
-            let checked = match child.and_then(|child| child.wait_with_output()) {
-                Ok(out) if out.status.success() => Ok(()),
-                Ok(out) => Err(CodegenError::new(format!(
-                    "clang failed to compile {}:\n{}",
-                    path.display(),
-                    String::from_utf8_lossy(&out.stderr)
-                ))),
-                Err(err) => Err(CodegenError::new(format!(
-                    "cannot compile {}: {err}",
-                    path.display()
-                ))),
-            };
-            result = result.and(checked);
+            }
         }
-        result?;
+        cmd.args(clang.get_args())
+            .args(["-x", "c", "-std=c11", "-I"])
+            .arg(dir)
+            .args(flags)
+            .args(extra_c_flags);
+        if threaded {
+            cmd.arg("-pthread");
+        }
+        if recording {
+            cmd.arg("-DSLIME_RECORD_HEAP=1");
+        }
+        let output = cmd.arg("-c").arg(path).arg("-o").arg(&objects[i]).output();
+        match output {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => Err(CodegenError::new(format!(
+                "clang failed to compile {}:\n{}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr)
+            ))),
+            Err(err) => Err(CodegenError::new(format!(
+                "cannot compile {}: {err}",
+                path.display()
+            ))),
+        }
+    };
+    let worker = || {
+        let mut failures = Vec::new();
+        while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if let Err(error) = compile_one(i) {
+                failures.push((i, error));
+            }
+        }
+        failures
+    };
+    let failures = std::thread::scope(|scope| {
+        let mut helpers = Vec::new();
+        for _ in 1..workers.min(sources.len()) {
+            let handle = std::thread::Builder::new()
+                .spawn_scoped(scope, worker)
+                .map_err(|e| CodegenError::new(format!("cannot start C compiler worker: {e}")))?;
+            helpers.push(handle);
+        }
+        let mut failures = worker();
+        for helper in helpers {
+            failures.extend(helper.join().expect("C compiler worker panicked"));
+        }
+        Ok::<_, CodegenError>(failures)
+    })?;
+    if let Some((_, error)) = failures.into_iter().min_by_key(|(i, _)| *i) {
+        return Err(error);
     }
     Ok(objects)
 }
