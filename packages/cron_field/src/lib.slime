@@ -64,7 +64,7 @@ impl CronField {
         let mut cur = lo
         while cur <= hi {
             self.mask = self.mask | (1u64 << cur)
-            if cur > hi - step {
+            if step > hi - cur {
                 break
             }
             cur = cur + step
@@ -129,6 +129,15 @@ test "cron field builds steps, wraps next match, and rejects invalid ranges" {
     assert !mins.matches(16u32)
     assert mins.next_at_or_after(16u32)? == 30u32
     assert mins.next_at_or_after(46u32)? == 0u32
+
+    let mut large_step = CronField.minute()
+    large_step.add_step(0u32, 5u32, 10u32)?
+    assert large_step.matches(0u32)
+    assert !large_step.matches(5u32)
+    let mut huge_wc = CronField.minute()
+    huge_wc.add_wildcard(100u32)?
+    assert huge_wc.matches(0u32)
+    assert !huge_wc.matches(1u32)
 
     let mut dom = CronField.day_of_month()
     assert dom.add_value(0u32).is_err()

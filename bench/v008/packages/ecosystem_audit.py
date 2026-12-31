@@ -27,16 +27,34 @@ import tomllib
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-EFFECT_TOKENS = ("Fs", "Net", "Db", "Process", "Clock", "Stdio", "OsRng", "Env")
+EFFECT_TOKENS = (
+    "Fs", "Net", "Db", "Process", "Clock", "Stdio", "OsRng", "Env",
+    "Http", "Ws", "Audio", "Gpu", "Console", "Desktop",
+)
 USES_RE = re.compile(r"\buses\s*\{([^}]*)\}")
 PUB_ITEM_RE = re.compile(r"^\s*pub\s+(?:struct|enum|fn|trait|type|const)\s+([A-Za-z_][A-Za-z0-9_]*)", re.M)
 PUB_USE_RE = re.compile(r"^\s*pub\s+use\s+[A-Za-z_][A-Za-z0-9_.]*\.?\{\s*([A-Za-z_][A-Za-z0-9_]*)", re.M)
 TEST_BLOCK_RE = re.compile(r'^\s*test\s+"[^"]*"', re.M)
 OBLIGATION_RE = re.compile(r"@slime-obligation\s*\(")
+BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
 
 
 def strip_line_comments(text: str) -> str:
     return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+
+
+def _extract_manifest_grants(manifest: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
+    found: set[str] = set()
+    for section in (manifest, pkg):
+        for key in ("grants", "capabilities"):
+            val = section.get(key)
+            if isinstance(val, dict):
+                found.update(str(k) for k in val.keys())
+            elif isinstance(val, list):
+                found.update(str(item) for item in val if str(item).strip())
+            elif isinstance(val, str) and val.strip():
+                found.add(val.strip())
+    return sorted(found)
 
 
 def discover_packages(repo_root: Path) -> tuple[list[Path], list[str]]:
@@ -100,7 +118,7 @@ def _scan_sources(pkg_dir: Path, lib_rel: str | None) -> dict[str, Any]:
         total_loc += sum(1 for ln in raw.splitlines() if ln.strip())
         code = strip_line_comments(raw)
         test_count += len(TEST_BLOCK_RE.findall(code))
-        obligation_count += len(OBLIGATION_RE.findall(raw))
+        obligation_count += len(OBLIGATION_RE.findall(BLOCK_COMMENT_RE.sub("", code)))
         for m in USES_RE.finditer(code):
             for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", m.group(1)):
                 if tok in EFFECT_TOKENS:
@@ -111,7 +129,8 @@ def _scan_sources(pkg_dir: Path, lib_rel: str | None) -> dict[str, Any]:
                 first_pub_item = pm.group(1)
 
     for hdr in sorted(pkg_dir.glob("*.h")):
-        obligation_count += len(OBLIGATION_RE.findall(hdr.read_text(encoding="utf-8")))
+        hdr_text = hdr.read_text(encoding="utf-8")
+        obligation_count += len(OBLIGATION_RE.findall(hdr_text))
 
     return {
         "source_files": len(slime_files),
@@ -184,11 +203,7 @@ def audit_package(
     slime_req = pkg.get("slime")
     links = list(pkg.get("links", [])) if isinstance(pkg.get("links"), list) else []
     deps = sorted(manifest.get("dependencies", {}).keys()) if isinstance(manifest.get("dependencies"), dict) else []
-    manifest_grants = sorted(
-        list(manifest.get("grants", {}).keys()) if isinstance(manifest.get("grants"), dict) else []
-    ) + sorted(
-        list(manifest.get("capabilities", {}).keys()) if isinstance(manifest.get("capabilities"), dict) else []
-    )
+    manifest_grants = _extract_manifest_grants(manifest, pkg)
 
     lib_sec = manifest.get("lib")
     if isinstance(lib_sec, dict) and isinstance(lib_sec.get("path"), str):
@@ -212,15 +227,22 @@ def audit_package(
     extern_c_count = 0
     raw_ptr_count = 0
     verify_obligations = 0
+    verify_ok = False
+    verify_error: str | None = None
     if ver.returncode == 0:
         try:
             vdata = json.loads(ver.stdout)
+            if not isinstance(vdata, dict):
+                raise ValueError("verify output must be a JSON object")
             trusted = int(vdata.get("total_trusted_packages", 0)) > 0 or trusted
             extern_c_count = int(vdata.get("total_extern_c", 0))
             raw_ptr_count = int(vdata.get("total_raw_ptrs", 0))
             verify_obligations = int(vdata.get("total_obligations", 0))
-        except json.JSONDecodeError:
-            pass
+            verify_ok = True
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            verify_error = f"invalid verify JSON: {exc}"
+    else:
+        verify_error = _sanitize_error(ver.stderr or ver.stdout, repo_root) or f"verify exited {ver.returncode}"
 
     tests_executed = 0
     tests_passed = 0
@@ -229,22 +251,22 @@ def audit_package(
     test_error: str | None = None
     if src["test_blocks"] > 0:
         tst = _run_slime(slime_bin, ["test", str(pkg_dir), "--offline", "--no-record", "--json"], repo_root, cache_dir)
-        test_ok = tst.returncode == 0
         try:
             tdata = json.loads(tst.stdout)
+            if not isinstance(tdata, dict):
+                raise ValueError("test output must be a JSON object")
             tests_executed = int(tdata.get("executed", 0))
             tests_passed = int(tdata.get("passed", 0))
             tests_failed = int(tdata.get("failed", 0))
-            if tests_failed > 0 or tests_executed == 0:
-                test_ok = False
-        except json.JSONDecodeError:
-            if not test_ok:
-                test_error = _sanitize_error(tst.stderr or tst.stdout, repo_root)
+            test_ok = tst.returncode == 0 and tests_failed == 0 and tests_executed > 0
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            test_ok = False
+            test_error = f"invalid test JSON: {exc}"
         if not test_ok and test_error is None:
             test_error = _sanitize_error(tst.stderr or tst.stdout, repo_root)
 
     grants = sorted(set(manifest_grants) | set(src["effects"]))
-    grant_free = (not grants) and (not trusted) and extern_c_count == 0 and (not links)
+    grant_free = verify_ok and (not grants) and (not trusted) and extern_c_count == 0 and (not links)
 
     consumer_ok: bool | None = None
     consumer_error: str | None = None
@@ -254,8 +276,13 @@ def audit_package(
             slime_bin, pkg_dir, name, edition, src["first_pub_item"], grants, trusted, cache_dir, repo_root
         )
 
-    all_obligations = max(src["obligation_count"], verify_obligations)
-    trusted_self_verified = (not trusted) or (src["test_blocks"] > 0 and test_ok is True) or (all_obligations > 0)
+    # Rely on compiler-verified obligations (`verify_obligations`) plus non-comment
+    # annotations when `verify` succeeded, and never treat a failing test suite as verified.
+    all_obligations = verify_obligations if verify_ok else 0
+    if test_ok is False:
+        trusted_self_verified = not trusted
+    else:
+        trusted_self_verified = (not trusted) or (src["test_blocks"] > 0 and test_ok is True) or (all_obligations > 0)
 
     return {
         "path": rel,
@@ -285,6 +312,8 @@ def audit_package(
         "tests_failed": tests_failed,
         "check_ok": check_ok,
         "check_error": check_error,
+        "verify_ok": verify_ok,
+        "verify_error": verify_error,
         "test_ok": test_ok,
         "test_error": test_error,
         "consumer_ok": consumer_ok,
@@ -306,6 +335,7 @@ def run_audit(
 
     entries.sort(key=lambda e: e["path"])
     check_failures = [e["path"] for e in entries if not e["check_ok"]]
+    verify_failures = [e["path"] for e in entries if not e["verify_ok"]]
     test_failures = [e["path"] for e in entries if e["test_ok"] is False]
     consumer_failures = [e["path"] for e in entries if e["consumer_ok"] is False]
     trusted_unverified = [e["path"] for e in entries if e["trusted"] and not e["trusted_self_verified"]]
@@ -315,6 +345,8 @@ def run_audit(
         "excluded_fixtures": len(excluded),
         "check_passed": sum(1 for e in entries if e["check_ok"]),
         "check_failed": len(check_failures),
+        "verify_passed": sum(1 for e in entries if e["verify_ok"]),
+        "verify_failed": len(verify_failures),
         "lib_packages": sum(1 for e in entries if e["has_lib"]),
         "consumer_passed": sum(1 for e in entries if e["consumer_ok"] is True),
         "consumer_failed": len(consumer_failures),
@@ -338,6 +370,7 @@ def run_audit(
         "excluded_fixtures": excluded,
         "failures": {
             "check": check_failures,
+            "verify": verify_failures,
             "test": test_failures,
             "consumer": consumer_failures,
             "trusted_unverified_self": trusted_unverified if strict_trusted else [],
@@ -346,7 +379,7 @@ def run_audit(
     }
 
     exit_code = 0
-    if check_failures or test_failures or consumer_failures:
+    if check_failures or verify_failures or test_failures or consumer_failures:
         exit_code = 1
     if strict_trusted and trusted_unverified:
         exit_code = 1

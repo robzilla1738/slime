@@ -114,6 +114,52 @@ class EcosystemAuditTests(unittest.TestCase):
             self.assertEqual(report["failures"]["check"], ["packages/broken"])
             self.assertEqual(report["failures"]["consumer"], ["packages/broken"])
 
+    def test_fail_closed_verify_test_json_comment_obligation_and_caps_list(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _write_pkg(
+                repo,
+                "list_caps",
+                '[package]\nname = "list_caps"\nversion = "0.1.0"\nedition = "0.5"\n'
+                'capabilities = ["Net"]\n\n[lib]\npath = "src/lib.slime"\n',
+                "pub fn ok() -> u32 { 1u32 }\n",
+            )
+            _write_pkg(
+                repo,
+                "fake_trusted",
+                '[package]\nname = "fake_trusted"\nversion = "0.1.0"\nedition = "0.5"\n'
+                'trusted = true\n\n[lib]\npath = "src/lib.slime"\n',
+                '// @slime-obligation(id="fake", kind="alignment", expr="true")\n'
+                'pub fn bad() -> u32 { 1u32 }\n'
+                'test "fails" { assert false }\n',
+            )
+            fake_cli = repo / "fake_slime.py"
+            fake_cli.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "cmd = sys.argv[1]\n"
+                "if cmd == 'verify':\n"
+                "    print('NOT-JSON')\n"
+                "    sys.exit(2)\n"
+                "if cmd == 'test':\n"
+                "    print('TRUNCATED')\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cli, 0o755)
+            report, code = ea.run_audit(repo, fake_cli, strict_trusted=True)
+            self.assertEqual(code, 1)
+            by_name = {p["name"]: p for p in report["packages"]}
+            self.assertFalse(by_name["list_caps"]["grant_free"])
+            self.assertEqual(by_name["list_caps"]["grants"], ["Net"])
+            self.assertFalse(by_name["list_caps"]["verify_ok"])
+            self.assertIn("packages/list_caps", report["failures"]["verify"])
+            self.assertFalse(by_name["fake_trusted"]["test_ok"])
+            self.assertFalse(by_name["fake_trusted"]["trusted_self_verified"])
+            self.assertIn("packages/fake_trusted", report["failures"]["test"])
+            self.assertIn("packages/fake_trusted", report["failures"]["trusted_unverified_self"])
+
 
 if __name__ == "__main__":
     unittest.main()

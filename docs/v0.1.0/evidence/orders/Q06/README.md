@@ -51,21 +51,23 @@ python3 -B bench/v008/packages/verify.py "$SLIME_BIN"
 
 ## Observed Results
 
-- **Auditor unit & negative controls (`test_ecosystem_audit.py`):** **4/4 ok** (`0.536s`)
+- **Auditor unit & negative controls (`test_ecosystem_audit.py`):** **5/5 ok** (`0.927s`)
   - Clean grant-free package passes and produces byte-identical JSON across runs (fixture excluded).
   - Unverified `trusted = true` package without tests/obligations fails `--strict-trusted` (and blocks ungranted consumer with `E0221`, then passes with `allow_trusted = true`).
   - Missing `license`, `slime` compatibility range, and `README.md` stay `null` / `false` (never fabricated).
   - Type-broken package fails both `check` and `consumer` audit (`exit 1`).
+  - Fail-closed negative controls: non-JSON/failing `slime verify` sets `verify_ok=false` (`grant_free=false`, exit `1`); non-JSON `slime test` sets `test_ok=false` (exit `1`); commented `// @slime-obligation(...)` + failing test on `trusted = true` fails `trusted_self_verified`; list-form `capabilities = ["Net"]` is detected as non-grant-free.
 - **55-package offline audit (`catalog.json`):**
   - `total_packages`: **55** (`excluded_fixtures`: **2**)
   - `check_passed`: **55 / 55** (`check_failed`: **0**)
+  - `verify_passed`: **55 / 55** (`verify_failed`: **0**)
   - `lib_packages`: **55 / 55**, `consumer_passed`: **55 / 55** (`consumer_failed`: **0**)
   - `packages_with_tests`: **46 / 55**, `tests_passed_packages`: **46 / 46** (**93 tests executed, 0 failed**)
   - `grant_free_packages`: **51 / 55** (non-grant-free: `db_sqlite` `[Db]`, `object_store` `[Fs]`, `media` `[Fs, Process]`, `hal_mmio` `trusted = true`)
   - Escalation probes (`E0221` when ungranted): `db_sqlite` blocked=`true`, `object_store` blocked=`true`, `hal/mmio` blocked=`true`; `media` blocked=`false` on single-symbol probe (its `Fs`/`Process` uses live in sub-modules/CLI paths not pulled by that import).
   - `trusted_packages`: **1** (`packages/hal/mmio`, `extern_c_count = 2`, 0 in-package `test` blocks or `@slime-obligation` tags; exercised externally by `packages/hal/tools/qemu_proof.py`).
   - Existing metadata coverage (honestly un-fabricated): `with_license`: **8 / 55**, `with_slime_compat`: **8 / 55**, `with_readme`: **10 / 55**.
-  - Total package source footprint: **1,089,556 B** / **29,235** non-blank LOC.
+  - Total package source footprint: **1,089,860 B** / **29,243** non-blank LOC.
 - **Full `bench/v008/packages/verify.py` (exit 0):**
   - **Foreign C++17 & safe Rust hosts** (`order_policy` + `dispatch_score` linked in one process; `Cargo.lock` sha256 `e1365b0d...`): `baseline` `4 2 3 7 1` -> `policy_body` `9 2 3 7 1` (`retainedCppObject: true`) -> `score_body` `9 2 3 11 1` (`retainedCppObject: true`) -> `policy_break` refused `["order_policy"]` -> `score_break` refused `["dispatch_score"]` -> `policy_revert` `4 2 3 11 1` -> `score_revert` `4 2 3 7 1`.
   - **`order_policy` / `slime_importer.wasm`:** `pinConflict: E0213`, `lockConflict: E0221`, `missing: E0202`, `tampering: E0221`, `freshAddRejected: true`, `signedRestore: true`, `regenerated: true`, bit-identical `artifact` `2af2183a...` and `lock` `c01414d9...`.
@@ -74,6 +76,9 @@ python3 -B bench/v008/packages/verify.py "$SLIME_BIN"
 ## Before / After & Failing Controls
 
 - **Before (`db88cd26`):** 47 real packages under `packages/` (below the 50-package floor) and no automated cross-package offline consumer/trust/grant auditor.
+- **Round 2 review fixes (`#169`, `helium-cedar`):**
+  - `cron_field`: replaced `cur > hi - step` (underflow when `step > hi`) with `step > hi - cur`, plus regression assertions for `add_step(0, 5, 10)` and `add_wildcard(100)`.
+  - `ecosystem_audit.py`: fail closed on `slime verify --json` errors/non-JSON (`verify_ok=false`, `grant_free=false`, exit `1`) and non-JSON `slime test --json` (`test_ok=false`, exit `1`); rely on compiler-verified `verify_obligations` instead of raw-line comment regex and reject failing tests on `trusted = true`; handle list-form `grants`/`capabilities` in manifest root and `[package]`; expand `EFFECT_TOKENS` with `Http`, `Ws`, `Audio`, `Gpu`, `Console`, `Desktop`.
 - **First-run failures caught & fixed:**
   - `base32_rfc4648`: single-line nested `if ... { ... } stmt` rejected (`E0101`) -> formatted onto separate lines.
   - `cron_field`: Law of Exclusivity `E0404` on `self.add_step(self.min_val, self.max_val, step)` -> bound `lo`/`hi` temporaries first.
