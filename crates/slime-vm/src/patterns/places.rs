@@ -360,6 +360,12 @@ impl<'m> Vm<'m> {
             Ok(std::mem::replace(slot, Value::Unit))
         })
     }
+    fn overwrite_local(&mut self, frame: usize, slot: usize, val: Value) {
+        if let Some(prev) = self.frames[frame].locals[slot].replace(val) {
+            dismantle_value(prev);
+        }
+    }
+
     pub(crate) fn write_place(
         &mut self,
         frame_idx: usize,
@@ -368,6 +374,12 @@ impl<'m> Vm<'m> {
         span: Span,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<(), VmError> {
+        // A tracer can inspect or filter every assignment, including
+        // temporaries. Bypass target resolution only when no hook is present.
+        if tracer.is_none() && place.is_plain_local() {
+            self.overwrite_local(frame_idx, place.local.index(), val);
+            return Ok(());
+        }
         let rt = self.make_ref_target(frame_idx, place, span)?;
         let fid = self.frames[frame_idx].func_id;
         let trace = tracer.as_deref_mut().is_some_and(|hook| {
@@ -385,20 +397,22 @@ impl<'m> Vm<'m> {
         } else {
             None
         };
-        let replaced = match &rt {
+        match &rt {
             RefTarget::Local { frame, local, steps } if steps.is_empty() => {
-                self.frames[*frame].locals[*local as usize].replace(val)
+                self.overwrite_local(*frame, *local as usize, val);
             }
-            _ => self.mutate_target(&rt, span, |root, steps| {
-                if steps.is_empty() {
-                    Ok(Some(std::mem::replace(root, val)))
-                } else {
-                    step_replace(root, steps, val, span).map(Some)
+            _ => {
+                let replaced = self.mutate_target(&rt, span, |root, steps| {
+                    if steps.is_empty() {
+                        Ok(Some(std::mem::replace(root, val)))
+                    } else {
+                        step_replace(root, steps, val, span).map(Some)
+                    }
+                })?;
+                if let Some(prev) = replaced {
+                    dismantle_value(prev);
                 }
-            })?,
-        };
-        if let Some(prev) = replaced {
-            dismantle_value(prev);
+            }
         }
         if let Some(hook) = tracer.as_deref_mut().filter(|_| trace) {
             let target = match &rt {
