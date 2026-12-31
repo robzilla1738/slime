@@ -1,0 +1,1437 @@
+//! Shared pure-Slime mobile core (`capabilities = []`, zero allocations).
+//!
+//! Used verbatim by both the iOS SwiftUI/UIKit host and the Android Kotlin/JNI
+//! host through an explicit C-ABI host boundary. Covers:
+//! - UTF-8-safe document editing, undo/redo, search, dirty tracking, checksum,
+//!   and atomic write-journal recovery across mid-write suspend/crash.
+//! - Dispatch-compatible spatial compute queries (`dispatch_score`), chunked
+//!   background jobs, GPU device-loss CPU fallback, rotation preservation, and
+//!   battery/memory pressure throttling.
+//! - Deterministic 2D paddle/orb mini-game sharing lifecycle & replay state.
+//! - Safe-area, orientation, Dynamic Type, and keyboard-aware layout (>= 44pt
+//!   touch targets), hit testing, accessibility tree, and focus persistence.
+//! - Explicit least-privilege capability state machine (files, keyboard, camera,
+//!   location, notifications, background work).
+//! - Deterministic `SLMMOB01` binary snapshot encode/decode with FNV-1a64 check.
+
+use dispatch_score.Point
+use dispatch_score.Query
+use dispatch_score.Rank
+use dispatch_score.best
+use dispatch_score.score
+
+// ---- Dimensions & constants ----
+
+pub const DOC_CAP: usize = 1024usize
+pub const UNDO_CAP: usize = 8usize
+pub const UNDO_TOTAL_BYTES: usize = 8192usize
+pub const SNAPSHOT_HEADER_BYTES: usize = 48usize
+pub const SNAPSHOT_MAX_BYTES: usize = 2048usize
+
+// Magic: "SLMMOB01"
+const SNAP_M0: u8 = 83u8  // 'S'
+const SNAP_M1: u8 = 76u8  // 'L'
+const SNAP_M2: u8 = 77u8  // 'M'
+const SNAP_M3: u8 = 77u8  // 'M'
+const SNAP_M4: u8 = 79u8  // 'O'
+const SNAP_M5: u8 = 66u8  // 'B'
+const SNAP_M6: u8 = 48u8  // '0'
+const SNAP_M7: u8 = 49u8  // '1'
+const SNAP_VERSION: u32 = 1u32
+
+// Error / status codes
+pub const OK: u32 = 0u32
+pub const ERR_FULL: u32 = 1u32
+pub const ERR_BOUNDS: u32 = 2u32
+pub const ERR_INVALID_UTF8: u32 = 3u32
+pub const ERR_NO_UNDO: u32 = 4u32
+pub const ERR_NO_REDO: u32 = 5u32
+pub const ERR_BAD_SNAPSHOT: u32 = 6u32
+pub const ERR_CHECKSUM: u32 = 7u32
+pub const ERR_CAP_DENIED: u32 = 8u32
+pub const ERR_WRITE_CONFLICT: u32 = 9u32
+pub const ERR_JOB_NOT_RUNNING: u32 = 10u32
+
+// App lifecycle states
+pub const LIFE_ACTIVE: u32 = 0u32
+pub const LIFE_INACTIVE: u32 = 1u32
+pub const LIFE_BACKGROUND: u32 = 2u32
+pub const LIFE_INTERRUPTED_CALL: u32 = 3u32
+pub const LIFE_LOW_MEMORY: u32 = 4u32
+pub const LIFE_OFFLINE: u32 = 5u32
+
+// Battery / thermal pressure levels
+pub const PRESSURE_NOMINAL: u32 = 0u32
+pub const PRESSURE_FAIR: u32 = 1u32
+pub const PRESSURE_SERIOUS: u32 = 2u32
+pub const PRESSURE_CRITICAL: u32 = 3u32
+
+// Write journal phases
+pub const WRITE_IDLE: u32 = 0u32
+pub const WRITE_STAGED: u32 = 1u32
+pub const WRITE_INTERRUPTED: u32 = 2u32
+pub const WRITE_COMMITTED: u32 = 3u32
+
+// Compute job phases & backend mode
+pub const JOB_IDLE: u32 = 0u32
+pub const JOB_RUNNING: u32 = 1u32
+pub const JOB_SUSPENDED: u32 = 2u32
+pub const JOB_DONE: u32 = 3u32
+pub const JOB_CANCELLED: u32 = 4u32
+
+pub const BACKEND_GPU_PREFERRED: u32 = 0u32
+pub const BACKEND_CPU_FALLBACK: u32 = 1u32
+
+// Tabs & orientation
+pub const TAB_NOTES: u32 = 0u32
+pub const TAB_COMPUTE: u32 = 1u32
+pub const TAB_GAME: u32 = 2u32
+
+pub const ORIENT_PORTRAIT: u32 = 0u32
+pub const ORIENT_LANDSCAPE: u32 = 1u32
+
+// Capability indices (0..6) & states
+pub const CAP_FILES: u32 = 0u32
+pub const CAP_KEYBOARD: u32 = 1u32
+pub const CAP_CAMERA: u32 = 2u32
+pub const CAP_LOCATION: u32 = 3u32
+pub const CAP_NOTIFICATIONS: u32 = 4u32
+pub const CAP_BACKGROUND_WORK: u32 = 5u32
+pub const CAP_COUNT: usize = 6usize
+
+pub const CAP_UNKNOWN: u32 = 0u32
+pub const CAP_PROMPTED: u32 = 1u32
+pub const CAP_GRANTED: u32 = 2u32
+pub const CAP_DENIED: u32 = 3u32
+pub const CAP_RESTRICTED: u32 = 4u32
+pub const CAP_UNAVAILABLE: u32 = 5u32
+
+// Control / accessibility focus IDs (1..=11)
+pub const CTRL_NONE: u32 = 0u32
+pub const CTRL_TAB_NOTES: u32 = 1u32
+pub const CTRL_TAB_COMPUTE: u32 = 2u32
+pub const CTRL_TAB_GAME: u32 = 3u32
+pub const CTRL_EDITOR: u32 = 4u32
+pub const CTRL_SAVE_BTN: u32 = 5u32
+pub const CTRL_UNDO_BTN: u32 = 6u32
+pub const CTRL_REDO_BTN: u32 = 7u32
+pub const CTRL_COMPUTE_CANVAS: u32 = 8u32
+pub const CTRL_RUN_JOB_BTN: u32 = 9u32
+pub const CTRL_CANCEL_JOB_BTN: u32 = 10u32
+pub const CTRL_CAP_BTN: u32 = 11u32
+pub const CTRL_MAX_FOCUS: u32 = 11u32
+
+// Accessibility roles (matching std.a11y numeric family)
+pub const ROLE_LABEL: u32 = 2u32
+pub const ROLE_BUTTON: u32 = 3u32
+pub const ROLE_TEXT_AREA: u32 = 4u32
+pub const ROLE_TAB: u32 = 10u32
+pub const ROLE_CANVAS: u32 = 14u32
+
+// ---- FNV-1a64 helpers ----
+
+@no_alloc
+fn fnv_start() -> u64 {
+    0xcbf29ce484222325u64
+}
+
+@no_alloc
+fn fnv_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()).wrapping_mul(0x00000100000001b3u64)
+}
+
+@no_alloc
+fn fnv_slice(data: [u8], len: usize) -> u64 {
+    let mut h = fnv_start()
+    let n = if len < data.len() { len } else { data.len() }
+    for i in 0usize..n {
+        h = fnv_byte(h, data[i])
+    }
+    h
+}
+
+@no_alloc
+fn write_u32_le(mut out: [u8], pos: usize, v: u32) {
+    if pos + 4usize > out.len() { return }
+    out[pos] = (v & 255u32).to_u8()
+    out[pos + 1usize] = ((v >> 8u32) & 255u32).to_u8()
+    out[pos + 2usize] = ((v >> 16u32) & 255u32).to_u8()
+    out[pos + 3usize] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+@no_alloc
+fn read_u32_le(data: [u8], pos: usize) -> u32 {
+    if pos + 4usize > data.len() { return 0u32 }
+    data[pos].to_u32() |
+        (data[pos + 1usize].to_u32() << 8u32) |
+        (data[pos + 2usize].to_u32() << 16u32) |
+        (data[pos + 3usize].to_u32() << 24u32)
+}
+
+@no_alloc
+fn write_u64_le(mut out: [u8], pos: usize, v: u64) {
+    write_u32_le(mut out, pos, (v & 0xffffffffu64).to_u32())
+    write_u32_le(mut out, pos + 4usize, ((v >> 32u32) & 0xffffffffu64).to_u32())
+}
+
+@no_alloc
+fn read_u64_le(data: [u8], pos: usize) -> u64 {
+    let lo = read_u32_le(data, pos).to_u64()
+    let hi = read_u32_le(data, pos + 4usize).to_u64()
+    lo | (hi << 32u32)
+}
+
+// ---- UTF-8 boundary helpers ----
+
+@no_alloc
+fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xc0u8) == 0x80u8
+}
+
+@no_alloc
+fn utf8_is_valid(bytes: [u8], len: usize) -> bool {
+    let n = if len < bytes.len() { len } else { bytes.len() }
+    let mut i = 0usize
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            i = i + 1usize
+        } else if (b & 0xe0u8) == 0xc0u8 {
+            if i + 1usize >= n || !is_utf8_cont(bytes[i + 1usize]) || b < 0xc2u8 {
+                return false
+            }
+            i = i + 2usize
+        } else if (b & 0xf0u8) == 0xe0u8 {
+            if i + 2usize >= n || !is_utf8_cont(bytes[i + 1usize]) || !is_utf8_cont(bytes[i + 2usize]) {
+                return false
+            }
+            let b1 = bytes[i + 1usize]
+            if (b == 0xe0u8 && b1 < 0xa0u8) || (b == 0xedu8 && b1 >= 0xa0u8) {
+                return false
+            }
+            i = i + 3usize
+        } else if (b & 0xf8u8) == 0xf0u8 {
+            if i + 3usize >= n ||
+                !is_utf8_cont(bytes[i + 1usize]) ||
+                !is_utf8_cont(bytes[i + 2usize]) ||
+                !is_utf8_cont(bytes[i + 3usize])
+            {
+                return false
+            }
+            let b1 = bytes[i + 1usize]
+            if (b == 0xf0u8 && b1 < 0x90u8) || b > 0xf4u8 || (b == 0xf4u8 && b1 > 0x8fu8) {
+                return false
+            }
+            i = i + 4usize
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+@no_alloc
+fn utf8_clamp_back(buf: [u8; 1024], len: u32, pos: u32) -> u32 {
+    let mut p = if pos > len { len } else { pos }
+    while p > 0u32 && is_utf8_cont(buf[p.to_usize()]) {
+        p = p - 1u32
+    }
+    p
+}
+
+@no_alloc
+fn utf8_prev_scalar(buf: [u8; 1024], pos: u32) -> u32 {
+    if pos == 0u32 { return 0u32 }
+    let mut p = pos - 1u32
+    while p > 0u32 && is_utf8_cont(buf[p.to_usize()]) {
+        p = p - 1u32
+    }
+    p
+}
+
+// ---- Public ABI structs ----
+
+@copy
+pub struct MobileRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+@copy
+pub struct MobileViewport {
+    pub width: f32,
+    pub height: f32,
+    pub safe_top: f32,
+    pub safe_bottom: f32,
+    pub safe_left: f32,
+    pub safe_right: f32,
+    pub keyboard_inset: f32,
+    pub font_scale: f32,
+    pub orientation: u32,
+}
+
+@copy
+pub struct MobileLayout {
+    pub header: MobileRect,
+    pub tab_notes: MobileRect,
+    pub tab_compute: MobileRect,
+    pub tab_game: MobileRect,
+    pub editor: MobileRect,
+    pub save_btn: MobileRect,
+    pub undo_btn: MobileRect,
+    pub redo_btn: MobileRect,
+    pub compute_canvas: MobileRect,
+    pub run_job_btn: MobileRect,
+    pub cancel_job_btn: MobileRect,
+    pub cap_btn: MobileRect,
+    pub content_bottom: f32,
+    pub min_target_pt: f32,
+    pub orientation: u32,
+}
+
+@copy
+pub struct MobileA11yInfo {
+    pub control_id: u32,
+    pub role: u32,
+    pub focused: u32,
+    pub enabled: u32,
+    pub bounds: MobileRect,
+}
+
+@copy
+pub struct MobilePoint {
+    pub id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub capacity: u32,
+    pub closed: u32,
+}
+
+@copy
+pub struct MobileJobState {
+    pub phase: u32,
+    pub backend_mode: u32,
+    pub query_x: u32,
+    pub query_y: u32,
+    pub query_radius: u32,
+    pub total_points: u32,
+    pub processed: u32,
+    pub base_chunk_size: u32,
+    pub active_chunk_size: u32,
+    pub eligible_count: u32,
+    pub best_id: u32,
+    pub best_distance: u32,
+    pub device_loss_count: u32,
+    pub rotation_count: u32,
+}
+
+@copy
+pub struct MobileGameState {
+    pub paddle_x: f32,
+    pub ball_x: f32,
+    pub ball_y: f32,
+    pub ball_vx: f32,
+    pub ball_vy: f32,
+    pub score: u32,
+    pub lives: u32,
+    pub ticks: u32,
+    pub paused: u32,
+    pub game_over: u32,
+}
+
+@copy
+pub struct MobileWriteJournal {
+    pub phase: u32,
+    pub staged_revision: u32,
+    pub committed_revision: u32,
+    pub staged_len: u32,
+    pub staged_checksum: u64,
+    pub committed_checksum: u64,
+    pub recovery_count: u32,
+}
+
+pub struct MobileState {
+    pub doc_buf: [u8; 1024],
+    pub doc_len: u32,
+    pub cursor: u32,
+    pub sel_anchor: u32,
+    pub revision: u32,
+    pub saved_revision: u32,
+    pub dirty: u32,
+    pub committed_checksum: u64,
+    pub undo_buf: [u8; 8192],
+    pub undo_len: [u32; 8],
+    pub undo_cursor: [u32; 8],
+    pub undo_head: u32,
+    pub undo_count: u32,
+    pub redo_count: u32,
+    pub journal: MobileWriteJournal,
+    pub job: MobileJobState,
+    pub game: MobileGameState,
+    pub lifecycle: u32,
+    pub pressure: u32,
+    pub active_tab: u32,
+    pub orientation: u32,
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+    pub offline: u32,
+    pub focus_id: u32,
+    pub last_error: u32,
+    pub caps: [u32; 6],
+    pub wake_count: u32,
+    pub suspend_count: u32,
+}
+
+@no_alloc
+fn empty_rect() -> MobileRect {
+    MobileRect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+}
+
+@no_alloc
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v != v { lo } else if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@no_alloc
+fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@no_alloc
+fn doc_checksum_bytes(buf: [u8; 1024], len: u32) -> u64 {
+    let mut h = fnv_start()
+    let n = clamp_u32(len, 0u32, DOC_CAP.to_u32()).to_usize()
+    for i in 0usize..n {
+        h = fnv_byte(h, buf[i])
+    }
+    h
+}
+
+@no_alloc
+fn push_undo_slot(mut state: MobileState) {
+    let slot = (state.undo_head % UNDO_CAP.to_u32()).to_usize()
+    let base = slot * DOC_CAP
+    let n = clamp_u32(state.doc_len, 0u32, DOC_CAP.to_u32()).to_usize()
+    for i in 0usize..n {
+        state.undo_buf[base + i] = state.doc_buf[i]
+    }
+    state.undo_len[slot] = state.doc_len
+    state.undo_cursor[slot] = state.cursor
+    state.undo_head = (state.undo_head + 1u32) % UNDO_CAP.to_u32()
+    // Reserve one slot for the live document snapshot saved during undo/redo.
+    if state.undo_count + 1u32 < UNDO_CAP.to_u32() {
+        state.undo_count = state.undo_count + 1u32
+    }
+    state.redo_count = 0u32
+}
+
+@no_alloc
+fn load_undo_slot(mut state: MobileState, slot_u32: u32) {
+    let slot = (slot_u32 % UNDO_CAP.to_u32()).to_usize()
+    let base = slot * DOC_CAP
+    let n = clamp_u32(state.undo_len[slot], 0u32, DOC_CAP.to_u32()).to_usize()
+    for i in 0usize..n {
+        state.doc_buf[i] = state.undo_buf[base + i]
+    }
+    state.doc_len = n.to_u32()
+    state.cursor = utf8_clamp_back(state.doc_buf, state.doc_len, state.undo_cursor[slot])
+    state.sel_anchor = state.cursor
+}
+
+@no_alloc
+fn pressure_chunk_size(base_chunk: u32, pressure: u32) -> u32 {
+    let b = clamp_u32(base_chunk, 1u32, 100000u32)
+    if pressure == PRESSURE_NOMINAL {
+        b
+    } else if pressure == PRESSURE_FAIR {
+        clamp_u32(b / 2u32, 1u32, b)
+    } else if pressure == PRESSURE_SERIOUS {
+        clamp_u32(b / 4u32, 1u32, b)
+    } else {
+        0u32
+    }
+}
+
+// ---- Initialization ----
+
+@no_alloc
+@export("mobile_core_init")
+pub fn mobile_core_init(mut state: MobileState) {
+    for i in 0usize..DOC_CAP { state.doc_buf[i] = 0u8 }
+    for i in 0usize..UNDO_TOTAL_BYTES { state.undo_buf[i] = 0u8 }
+    for i in 0usize..UNDO_CAP {
+        state.undo_len[i] = 0u32
+        state.undo_cursor[i] = 0u32
+    }
+    for i in 0usize..CAP_COUNT { state.caps[i] = CAP_UNKNOWN }
+    // Files and keyboard are available inside app sandbox by default; sensitive
+    // OS capabilities start unknown and must be explicitly requested.
+    state.caps[CAP_FILES.to_usize()] = CAP_GRANTED
+    state.caps[CAP_KEYBOARD.to_usize()] = CAP_GRANTED
+
+    let empty_hash = fnv_start()
+    state.doc_len = 0u32
+    state.cursor = 0u32
+    state.sel_anchor = 0u32
+    state.revision = 0u32
+    state.saved_revision = 0u32
+    state.dirty = 0u32
+    state.committed_checksum = empty_hash
+    state.undo_head = 0u32
+    state.undo_count = 0u32
+    state.redo_count = 0u32
+    state.journal = MobileWriteJournal {
+        phase: WRITE_IDLE,
+        staged_revision: 0u32,
+        committed_revision: 0u32,
+        staged_len: 0u32,
+        staged_checksum: empty_hash,
+        committed_checksum: empty_hash,
+        recovery_count: 0u32,
+    }
+    state.job = MobileJobState {
+        phase: JOB_IDLE,
+        backend_mode: BACKEND_GPU_PREFERRED,
+        query_x: 10u32,
+        query_y: 10u32,
+        query_radius: 1u32,
+        total_points: 0u32,
+        processed: 0u32,
+        base_chunk_size: 256u32,
+        active_chunk_size: 256u32,
+        eligible_count: 0u32,
+        best_id: 0u32,
+        best_distance: 4294967295u32,
+        device_loss_count: 0u32,
+        rotation_count: 0u32,
+    }
+    state.game = MobileGameState {
+        paddle_x: 0.5f32,
+        ball_x: 0.5f32,
+        ball_y: 0.25f32,
+        ball_vx: 0.35f32,
+        ball_vy: 0.45f32,
+        score: 0u32,
+        lives: 3u32,
+        ticks: 0u32,
+        paused: 0u32,
+        game_over: 0u32,
+    }
+    state.lifecycle = LIFE_ACTIVE
+    state.pressure = PRESSURE_NOMINAL
+    state.active_tab = TAB_NOTES
+    state.orientation = ORIENT_PORTRAIT
+    state.viewport_w = 390.0f32
+    state.viewport_h = 844.0f32
+    state.offline = 0u32
+    state.focus_id = CTRL_EDITOR
+    state.last_error = OK
+    state.wake_count = 0u32
+    state.suspend_count = 0u32
+}
+
+// ---- Document processor ----
+
+@no_alloc
+@export("mobile_doc_checksum")
+pub fn mobile_doc_checksum(state: MobileState) -> u64 {
+    doc_checksum_bytes(state.doc_buf, state.doc_len)
+}
+
+@no_alloc
+@export("mobile_doc_insert")
+pub fn mobile_doc_insert(mut state: MobileState, bytes: [u8]) -> u32 {
+    if state.caps[CAP_KEYBOARD.to_usize()] == CAP_DENIED {
+        state.last_error = ERR_CAP_DENIED
+        return ERR_CAP_DENIED
+    }
+    let add = bytes.len()
+    if add == 0usize {
+        state.last_error = OK
+        return OK
+    }
+    if !utf8_is_valid(bytes, add) {
+        state.last_error = ERR_INVALID_UTF8
+        return ERR_INVALID_UTF8
+    }
+    let cur_len = state.doc_len.to_usize()
+    if cur_len + add > DOC_CAP {
+        state.last_error = ERR_FULL
+        return ERR_FULL
+    }
+    push_undo_slot(mut state)
+    let pos = utf8_clamp_back(state.doc_buf, state.doc_len, state.cursor).to_usize()
+    if pos < cur_len {
+        let mut i = cur_len
+        while i > pos {
+            state.doc_buf[i + add - 1usize] = state.doc_buf[i - 1usize]
+            i = i - 1usize
+        }
+    }
+    for i in 0usize..add {
+        state.doc_buf[pos + i] = bytes[i]
+    }
+    state.doc_len = (cur_len + add).to_u32()
+    state.cursor = (pos + add).to_u32()
+    state.sel_anchor = state.cursor
+    state.revision = state.revision + 1u32
+    state.dirty = 1u32
+    state.last_error = OK
+    OK
+}
+
+@no_alloc
+@export("mobile_doc_backspace")
+pub fn mobile_doc_backspace(mut state: MobileState) -> u32 {
+    if state.cursor == 0u32 || state.doc_len == 0u32 {
+        state.last_error = OK
+        return OK
+    }
+    push_undo_slot(mut state)
+    let cur = utf8_clamp_back(state.doc_buf, state.doc_len, state.cursor)
+    let prev = utf8_prev_scalar(state.doc_buf, cur)
+    let del = (cur - prev).to_usize()
+    let cur_len = state.doc_len.to_usize()
+    let mut i = cur.to_usize()
+    while i < cur_len {
+        state.doc_buf[i - del] = state.doc_buf[i]
+        i = i + 1usize
+    }
+    state.doc_len = (cur_len - del).to_u32()
+    state.cursor = prev
+    state.sel_anchor = prev
+    state.revision = state.revision + 1u32
+    state.dirty = 1u32
+    state.last_error = OK
+    OK
+}
+
+@no_alloc
+@export("mobile_doc_undo")
+pub fn mobile_doc_undo(mut state: MobileState) -> u32 {
+    if state.undo_count == 0u32 {
+        state.last_error = ERR_NO_UNDO
+        return ERR_NO_UNDO
+    }
+    // Save current text into the head slot so redo can restore it cleanly.
+    let save_slot = (state.undo_head % UNDO_CAP.to_u32()).to_usize()
+    let save_base = save_slot * DOC_CAP
+    let cur_len = clamp_u32(state.doc_len, 0u32, DOC_CAP.to_u32()).to_usize()
+    for i in 0usize..cur_len {
+        state.undo_buf[save_base + i] = state.doc_buf[i]
+    }
+    state.undo_len[save_slot] = state.doc_len
+    state.undo_cursor[save_slot] = state.cursor
+
+    state.undo_head = (state.undo_head + UNDO_CAP.to_u32() - 1u32) % UNDO_CAP.to_u32()
+    state.undo_count = state.undo_count - 1u32
+    state.redo_count = state.redo_count + 1u32
+    load_undo_slot(mut state, state.undo_head)
+    state.revision = state.revision + 1u32
+    state.dirty = if doc_checksum_bytes(state.doc_buf, state.doc_len) == state.committed_checksum { 0u32 } else { 1u32 }
+    state.last_error = OK
+    OK
+}
+
+@no_alloc
+@export("mobile_doc_redo")
+pub fn mobile_doc_redo(mut state: MobileState) -> u32 {
+    if state.redo_count == 0u32 {
+        state.last_error = ERR_NO_REDO
+        return ERR_NO_REDO
+    }
+    state.undo_head = (state.undo_head + 1u32) % UNDO_CAP.to_u32()
+    state.undo_count = state.undo_count + 1u32
+    state.redo_count = state.redo_count - 1u32
+    load_undo_slot(mut state, state.undo_head)
+    state.revision = state.revision + 1u32
+    state.dirty = if doc_checksum_bytes(state.doc_buf, state.doc_len) == state.committed_checksum { 0u32 } else { 1u32 }
+    state.last_error = OK
+    OK
+}
+
+@no_alloc
+@export("mobile_doc_read")
+pub fn mobile_doc_read(state: MobileState, mut out: [u8]) -> u32 {
+    let n = state.doc_len.to_usize()
+    let cap = if n < out.len() { n } else { out.len() }
+    for i in 0usize..cap {
+        out[i] = state.doc_buf[i]
+    }
+    cap.to_u32()
+}
+
+@no_alloc
+@export("mobile_doc_set_cursor")
+pub fn mobile_doc_set_cursor(mut state: MobileState, pos: u32) -> u32 {
+    state.cursor = utf8_clamp_back(state.doc_buf, state.doc_len, pos)
+    state.sel_anchor = state.cursor
+    state.cursor
+}
+
+@no_alloc
+@export("mobile_doc_line_count")
+pub fn mobile_doc_line_count(state: MobileState) -> u32 {
+    let n = state.doc_len.to_usize()
+    let mut lines = 1u32
+    for i in 0usize..n {
+        if state.doc_buf[i] == 10u8 {
+            lines = lines + 1u32
+        }
+    }
+    lines
+}
+
+@no_alloc
+@export("mobile_doc_search_count")
+pub fn mobile_doc_search_count(state: MobileState, needle: [u8]) -> u32 {
+    let m = needle.len()
+    let n = state.doc_len.to_usize()
+    if m == 0usize || m > n { return 0u32 }
+    let mut hits = 0u32
+    let mut i = 0usize
+    while i + m <= n {
+        let mut matched = true
+        for j in 0usize..m {
+            if state.doc_buf[i + j] != needle[j] {
+                matched = false
+            }
+        }
+        if matched {
+            hits = hits + 1u32
+            i = i + m
+        } else {
+            i = i + 1usize
+        }
+    }
+    hits
+}
+
+// ---- Atomic write journal (suspend-during-write recovery) ----
+
+@no_alloc
+@export("mobile_write_begin")
+pub fn mobile_write_begin(mut state: MobileState) -> u32 {
+    if state.caps[CAP_FILES.to_usize()] != CAP_GRANTED {
+        state.last_error = ERR_CAP_DENIED
+        return ERR_CAP_DENIED
+    }
+    let csum = doc_checksum_bytes(state.doc_buf, state.doc_len)
+    state.journal.phase = WRITE_STAGED
+    state.journal.staged_revision = state.revision
+    state.journal.staged_len = state.doc_len
+    state.journal.staged_checksum = csum
+    state.last_error = OK
+    OK
+}
+
+@no_alloc
+@export("mobile_write_commit")
+pub fn mobile_write_commit(mut state: MobileState, flushed_checksum: u64) -> u32 {
+    if state.journal.phase != WRITE_STAGED && state.journal.phase != WRITE_INTERRUPTED {
+        state.last_error = ERR_WRITE_CONFLICT
+        return ERR_WRITE_CONFLICT
+    }
+    if flushed_checksum != state.journal.staged_checksum {
+        state.last_error = ERR_CHECKSUM
+        return ERR_CHECKSUM
+    }
+    state.journal.phase = WRITE_COMMITTED
+    state.journal.committed_revision = state.journal.staged_revision
+    state.journal.committed_checksum = flushed_checksum
+    state.committed_checksum = flushed_checksum
+    state.saved_revision = state.journal.staged_revision
+    if state.revision == state.saved_revision {
+        state.dirty = 0u32
+    }
+    state.last_error = OK
+    OK
+}
+
+@no_alloc
+@export("mobile_write_recover")
+pub fn mobile_write_recover(mut state: MobileState, disk_has_staged: u32, disk_checksum: u64) -> u32 {
+    if state.journal.phase != WRITE_STAGED && state.journal.phase != WRITE_INTERRUPTED {
+        return OK
+    }
+    state.journal.recovery_count = state.journal.recovery_count + 1u32
+    if disk_has_staged != 0u32 && disk_checksum == state.journal.staged_checksum {
+        // Staged temp file flushed completely; finalize cleanly.
+        return mobile_write_commit(mut state, disk_checksum)
+    }
+    // Incomplete staged write: roll journal back to last committed version while
+    // keeping live in-memory edits dirty so the user loses zero keystrokes.
+    state.journal.phase = WRITE_IDLE
+    state.dirty = 1u32
+    state.last_error = OK
+    OK
+}
+
+// ---- Lifecycle, battery pressure, rotation & offline ----
+
+@no_alloc
+@export("mobile_set_lifecycle")
+pub fn mobile_set_lifecycle(mut state: MobileState, next_phase: u32) -> u32 {
+    let prev = state.lifecycle
+    state.lifecycle = clamp_u32(next_phase, LIFE_ACTIVE, LIFE_OFFLINE)
+    if next_phase == LIFE_BACKGROUND || next_phase == LIFE_INTERRUPTED_CALL || next_phase == LIFE_LOW_MEMORY {
+        state.suspend_count = state.suspend_count + 1u32
+        if state.journal.phase == WRITE_STAGED {
+            state.journal.phase = WRITE_INTERRUPTED
+        }
+        if state.job.phase == JOB_RUNNING {
+            state.job.phase = JOB_SUSPENDED
+        }
+        if next_phase == LIFE_LOW_MEMORY {
+            state.pressure = PRESSURE_CRITICAL
+            state.job.active_chunk_size = 0u32
+            state.game.paused = 1u32
+        }
+    } else if next_phase == LIFE_ACTIVE && prev != LIFE_ACTIVE {
+        state.wake_count = state.wake_count + 1u32
+        state.job.active_chunk_size = pressure_chunk_size(state.job.base_chunk_size, state.pressure)
+        if state.job.phase == JOB_SUSPENDED && state.job.active_chunk_size > 0u32 {
+            state.job.phase = JOB_RUNNING
+        }
+    }
+    OK
+}
+
+@no_alloc
+@export("mobile_set_offline")
+pub fn mobile_set_offline(mut state: MobileState, offline: u32) {
+    state.offline = if offline != 0u32 { 1u32 } else { 0u32 }
+}
+
+@no_alloc
+@export("mobile_set_battery_pressure")
+pub fn mobile_set_battery_pressure(mut state: MobileState, level: u32) {
+    let clamped = clamp_u32(level, PRESSURE_NOMINAL, PRESSURE_CRITICAL)
+    state.pressure = clamped
+    let next_chunk = pressure_chunk_size(state.job.base_chunk_size, clamped)
+    state.job.active_chunk_size = next_chunk
+    if clamped == PRESSURE_CRITICAL && state.job.phase == JOB_RUNNING {
+        state.job.phase = JOB_SUSPENDED
+        state.game.paused = 1u32
+    }
+}
+
+@no_alloc
+@export("mobile_on_rotation")
+pub fn mobile_on_rotation(mut state: MobileState, width: f32, height: f32, orientation: u32) {
+    state.viewport_w = clamp_f32(width, 200.0f32, 4096.0f32)
+    state.viewport_h = clamp_f32(height, 200.0f32, 4096.0f32)
+    state.orientation = if orientation == ORIENT_LANDSCAPE { ORIENT_LANDSCAPE } else { ORIENT_PORTRAIT }
+    state.job.rotation_count = state.job.rotation_count + 1u32
+    // Preserve exact job progress, document contents, active tab, and focus ID.
+    state.focus_id = clamp_u32(state.focus_id, CTRL_TAB_NOTES, CTRL_MAX_FOCUS)
+}
+
+@no_alloc
+@export("mobile_on_device_loss")
+pub fn mobile_on_device_loss(mut state: MobileState) {
+    state.job.device_loss_count = state.job.device_loss_count + 1u32
+    state.job.backend_mode = BACKEND_CPU_FALLBACK
+    if state.job.phase == JOB_RUNNING {
+        state.job.phase = JOB_SUSPENDED
+    }
+}
+
+@no_alloc
+@export("mobile_resume_job_fallback")
+pub fn mobile_resume_job_fallback(mut state: MobileState) -> u32 {
+    if state.job.phase != JOB_SUSPENDED {
+        return ERR_JOB_NOT_RUNNING
+    }
+    state.job.backend_mode = BACKEND_CPU_FALLBACK
+    if state.job.active_chunk_size == 0u32 {
+        state.pressure = PRESSURE_SERIOUS
+        state.job.active_chunk_size = pressure_chunk_size(state.job.base_chunk_size, state.pressure)
+    }
+    state.job.phase = JOB_RUNNING
+    OK
+}
+
+// ---- Capabilities ----
+
+@no_alloc
+@export("mobile_cap_set")
+pub fn mobile_cap_set(mut state: MobileState, cap: u32, status: u32) -> u32 {
+    if cap >= CAP_COUNT.to_u32() {
+        return ERR_BOUNDS
+    }
+    state.caps[cap.to_usize()] = clamp_u32(status, CAP_UNKNOWN, CAP_UNAVAILABLE)
+    OK
+}
+
+@no_alloc
+@export("mobile_cap_get")
+pub fn mobile_cap_get(state: MobileState, cap: u32) -> u32 {
+    if cap >= CAP_COUNT.to_u32() {
+        return CAP_UNAVAILABLE
+    }
+    state.caps[cap.to_usize()]
+}
+
+@no_alloc
+@export("mobile_cap_require")
+pub fn mobile_cap_require(state: MobileState, cap: u32) -> u32 {
+    if mobile_cap_get(state, cap) == CAP_GRANTED { OK } else { ERR_CAP_DENIED }
+}
+
+// ---- Compute job (reusing packages/dispatch_score) ----
+
+@no_alloc
+@export("mobile_job_start")
+pub fn mobile_job_start(
+    mut state: MobileState,
+    total_points: u32,
+    chunk_size: u32,
+    query_x: u32,
+    query_y: u32,
+    query_radius: u32,
+) -> u32 {
+    if query_x > 32767u32 || query_y > 32767u32 || query_radius > 65535u32 {
+        state.last_error = ERR_BOUNDS
+        return ERR_BOUNDS
+    }
+    let base = clamp_u32(chunk_size, 1u32, 100000u32)
+    state.job.phase = JOB_RUNNING
+    state.job.query_x = query_x
+    state.job.query_y = query_y
+    state.job.query_radius = query_radius
+    state.job.total_points = total_points
+    state.job.processed = 0u32
+    state.job.base_chunk_size = base
+    state.job.active_chunk_size = pressure_chunk_size(base, state.pressure)
+    if state.job.active_chunk_size == 0u32 {
+        state.job.phase = JOB_SUSPENDED
+    }
+    state.job.eligible_count = 0u32
+    state.job.best_id = 0u32
+    state.job.best_distance = 4294967295u32
+    state.last_error = OK
+    OK
+}
+
+@no_alloc
+@export("mobile_job_step")
+pub fn mobile_job_step(mut state: MobileState, points: [MobilePoint]) -> u32 {
+    if state.job.phase != JOB_RUNNING {
+        return 0u32
+    }
+    if state.job.active_chunk_size == 0u32 {
+        state.job.phase = JOB_SUSPENDED
+        return 0u32
+    }
+    let total = if state.job.total_points < points.len().to_u32() {
+        state.job.total_points
+    } else {
+        points.len().to_u32()
+    }
+    let start = state.job.processed
+    if start >= total {
+        state.job.phase = JOB_DONE
+        return 0u32
+    }
+    let remaining = total - start
+    let take = if remaining < state.job.active_chunk_size {
+        remaining
+    } else {
+        state.job.active_chunk_size
+    }
+    let q = Query {
+        x: state.job.query_x,
+        y: state.job.query_y,
+        radiusSquared: state.job.query_radius * state.job.query_radius,
+    }
+    let mut cur_best = Rank { distance: state.job.best_distance, id: state.job.best_id }
+    for offset in 0u32..take {
+        let mp = points[(start + offset).to_usize()]
+        let p = Point { id: mp.id, x: mp.x, y: mp.y, capacity: mp.capacity, closed: mp.closed }
+        let r = score(p, q)
+        if r.distance != 4294967295u32 {
+            state.job.eligible_count = state.job.eligible_count + 1u32
+        }
+        cur_best = best(cur_best, r)
+    }
+    state.job.best_id = cur_best.id
+    state.job.best_distance = cur_best.distance
+    state.job.processed = start + take
+    if state.job.processed >= total {
+        state.job.phase = JOB_DONE
+    }
+    take
+}
+
+@no_alloc
+@export("mobile_job_cancel")
+pub fn mobile_job_cancel(mut state: MobileState) {
+    if state.job.phase == JOB_RUNNING || state.job.phase == JOB_SUSPENDED {
+        state.job.phase = JOB_CANCELLED
+    }
+}
+
+// ---- Deterministic 2D mini-game tick (normalized 0..1 playfield) ----
+
+@no_alloc
+@export("mobile_game_step")
+pub fn mobile_game_step(mut state: MobileState, touch_x_norm: f32, dt_ms: u32) -> u32 {
+    if state.game.paused != 0u32 || state.game.game_over != 0u32 {
+        return 0u32
+    }
+    let dt = clamp_u32(dt_ms, 1u32, 50u32).to_f32() / 1000.0f32
+    state.game.paddle_x = clamp_f32(touch_x_norm, 0.12f32, 0.88f32)
+    let mut nx = state.game.ball_x + state.game.ball_vx * dt
+    let mut ny = state.game.ball_y + state.game.ball_vy * dt
+    let mut vx = state.game.ball_vx
+    let mut vy = state.game.ball_vy
+
+    if nx < 0.04f32 { nx = 0.04f32; vx = abs(vx) }
+    if nx > 0.96f32 { nx = 0.96f32; vx = -abs(vx) }
+    if ny < 0.04f32 { ny = 0.04f32; vy = abs(vy) }
+
+    if ny >= 0.88f32 && vy > 0.0f32 {
+        let dist = abs(nx - state.game.paddle_x)
+        if dist <= 0.14f32 {
+            ny = 0.88f32
+            vy = -abs(vy)
+            vx = vx + (nx - state.game.paddle_x) * 1.1f32
+            vx = clamp_f32(vx, -0.95f32, 0.95f32)
+            state.game.score = state.game.score + 1u32
+        } else if ny > 0.98f32 {
+            if state.game.lives > 0u32 { state.game.lives = state.game.lives - 1u32 }
+            if state.game.lives == 0u32 {
+                state.game.game_over = 1u32
+            } else {
+                nx = 0.5f32
+                ny = 0.25f32
+                vy = abs(vy)
+            }
+        }
+    }
+
+    state.game.ball_x = nx
+    state.game.ball_y = ny
+    state.game.ball_vx = vx
+    state.game.ball_vy = vy
+    state.game.ticks = state.game.ticks + 1u32
+    1u32
+}
+
+// ---- Layout, touch hit-test, accessibility & focus ----
+
+@no_alloc
+@export("mobile_compute_layout")
+pub fn mobile_compute_layout(vp: MobileViewport) -> MobileLayout {
+    let w = clamp_f32(vp.width, 280.0f32, 4096.0f32)
+    let h = clamp_f32(vp.height, 320.0f32, 4096.0f32)
+    let fscale = clamp_f32(vp.font_scale, 0.8f32, 2.5f32)
+    let min_target = clamp_f32(44.0f32 * fscale, 44.0f32, 72.0f32)
+    let x0 = clamp_f32(vp.safe_left, 0.0f32, w * 0.25f32) + 8.0f32
+    let x1 = w - clamp_f32(vp.safe_right, 0.0f32, w * 0.25f32) - 8.0f32
+    let inner_w = if x1 > x0 + 160.0f32 { x1 - x0 } else { 160.0f32 }
+    let top = clamp_f32(vp.safe_top, 0.0f32, h * 0.25f32) + 8.0f32
+    let bottom_pad = clamp_f32(vp.safe_bottom + vp.keyboard_inset, 0.0f32, h * 0.65f32)
+    let content_bottom = if h - bottom_pad > top + 180.0f32 { h - bottom_pad } else { top + 180.0f32 }
+    let gap = 8.0f32
+
+    let header = MobileRect { x: x0, y: top, w: inner_w, h: min_target }
+    let tab_y = header.y + header.h + gap
+    let tab_w = (inner_w - gap * 2.0f32) / 3.0f32
+    let tab_notes = MobileRect { x: x0, y: tab_y, w: tab_w, h: min_target }
+    let tab_compute = MobileRect { x: x0 + tab_w + gap, y: tab_y, w: tab_w, h: min_target }
+    let tab_game = MobileRect { x: x0 + (tab_w + gap) * 2.0f32, y: tab_y, w: tab_w, h: min_target }
+
+    let body_y = tab_y + min_target + gap
+    let single_bw = (inner_w - gap * 5.0f32) / 6.0f32
+    let wrap_bar = single_bw < min_target
+    let btn_row_h = min_target
+    let bar_h = if wrap_bar { btn_row_h * 2.0f32 + gap } else { btn_row_h }
+    let body_h = if content_bottom - body_y - bar_h - gap * 2.0f32 > min_target {
+        content_bottom - body_y - bar_h - gap * 2.0f32
+    } else {
+        min_target
+    }
+
+    let is_land = vp.orientation == ORIENT_LANDSCAPE && inner_w >= 560.0f32
+    let editor = if is_land {
+        MobileRect { x: x0, y: body_y, w: (inner_w - gap) * 0.5f32, h: body_h }
+    } else {
+        MobileRect { x: x0, y: body_y, w: inner_w, h: body_h }
+    }
+    let compute_canvas = if is_land {
+        MobileRect { x: x0 + (inner_w - gap) * 0.5f32 + gap, y: body_y, w: (inner_w - gap) * 0.5f32, h: body_h }
+    } else {
+        MobileRect { x: x0, y: body_y, w: inner_w, h: body_h }
+    }
+
+    let bar_y = body_y + body_h + gap
+    let grid_w = (inner_w - gap * 2.0f32) / 3.0f32
+    let btn_w = if wrap_bar { grid_w } else { single_bw }
+    let row2_y = if wrap_bar { bar_y + btn_row_h + gap } else { bar_y }
+    let save_btn = MobileRect { x: x0, y: bar_y, w: btn_w, h: btn_row_h }
+    let undo_btn = MobileRect { x: x0 + (btn_w + gap), y: bar_y, w: btn_w, h: btn_row_h }
+    let redo_btn = MobileRect { x: x0 + (btn_w + gap) * 2.0f32, y: bar_y, w: btn_w, h: btn_row_h }
+    let run_job_btn = if wrap_bar {
+        MobileRect { x: x0, y: row2_y, w: btn_w, h: btn_row_h }
+    } else {
+        MobileRect { x: x0 + (btn_w + gap) * 3.0f32, y: bar_y, w: btn_w, h: btn_row_h }
+    }
+    let cancel_job_btn = if wrap_bar {
+        MobileRect { x: x0 + (btn_w + gap), y: row2_y, w: btn_w, h: btn_row_h }
+    } else {
+        MobileRect { x: x0 + (btn_w + gap) * 4.0f32, y: bar_y, w: btn_w, h: btn_row_h }
+    }
+    let cap_btn = if wrap_bar {
+        MobileRect { x: x0 + (btn_w + gap) * 2.0f32, y: row2_y, w: btn_w, h: btn_row_h }
+    } else {
+        MobileRect { x: x0 + (btn_w + gap) * 5.0f32, y: bar_y, w: btn_w, h: btn_row_h }
+    }
+
+    MobileLayout {
+        header: header,
+        tab_notes: tab_notes,
+        tab_compute: tab_compute,
+        tab_game: tab_game,
+        editor: editor,
+        save_btn: save_btn,
+        undo_btn: undo_btn,
+        redo_btn: redo_btn,
+        compute_canvas: compute_canvas,
+        run_job_btn: run_job_btn,
+        cancel_job_btn: cancel_job_btn,
+        cap_btn: cap_btn,
+        content_bottom: content_bottom,
+        min_target_pt: min_target,
+        orientation: if is_land { ORIENT_LANDSCAPE } else { ORIENT_PORTRAIT },
+    }
+}
+
+@no_alloc
+fn rect_hit(r: MobileRect, x: f32, y: f32) -> bool {
+    x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
+}
+
+@no_alloc
+@export("mobile_hit_test")
+pub fn mobile_hit_test(layout: MobileLayout, active_tab: u32, x: f32, y: f32) -> u32 {
+    if rect_hit(layout.tab_notes, x, y) { return CTRL_TAB_NOTES }
+    if rect_hit(layout.tab_compute, x, y) { return CTRL_TAB_COMPUTE }
+    if rect_hit(layout.tab_game, x, y) { return CTRL_TAB_GAME }
+    if rect_hit(layout.save_btn, x, y) { return CTRL_SAVE_BTN }
+    if rect_hit(layout.undo_btn, x, y) { return CTRL_UNDO_BTN }
+    if rect_hit(layout.redo_btn, x, y) { return CTRL_REDO_BTN }
+    if rect_hit(layout.run_job_btn, x, y) { return CTRL_RUN_JOB_BTN }
+    if rect_hit(layout.cancel_job_btn, x, y) { return CTRL_CANCEL_JOB_BTN }
+    if rect_hit(layout.cap_btn, x, y) { return CTRL_CAP_BTN }
+    if layout.orientation == ORIENT_LANDSCAPE {
+        if rect_hit(layout.editor, x, y) { return CTRL_EDITOR }
+        if rect_hit(layout.compute_canvas, x, y) { return CTRL_COMPUTE_CANVAS }
+    } else if active_tab == TAB_NOTES {
+        if rect_hit(layout.editor, x, y) { return CTRL_EDITOR }
+    } else {
+        if rect_hit(layout.compute_canvas, x, y) { return CTRL_COMPUTE_CANVAS }
+    }
+    CTRL_NONE
+}
+
+@no_alloc
+@export("mobile_a11y_info")
+pub fn mobile_a11y_info(state: MobileState, layout: MobileLayout, control_id: u32) -> MobileA11yInfo {
+    let focused = if state.focus_id == control_id { 1u32 } else { 0u32 }
+    if control_id == CTRL_TAB_NOTES {
+        MobileA11yInfo { control_id, role: ROLE_TAB, focused, enabled: 1u32, bounds: layout.tab_notes }
+    } else if control_id == CTRL_TAB_COMPUTE {
+        MobileA11yInfo { control_id, role: ROLE_TAB, focused, enabled: 1u32, bounds: layout.tab_compute }
+    } else if control_id == CTRL_TAB_GAME {
+        MobileA11yInfo { control_id, role: ROLE_TAB, focused, enabled: 1u32, bounds: layout.tab_game }
+    } else if control_id == CTRL_EDITOR {
+        MobileA11yInfo { control_id, role: ROLE_TEXT_AREA, focused, enabled: 1u32, bounds: layout.editor }
+    } else if control_id == CTRL_SAVE_BTN {
+        MobileA11yInfo { control_id, role: ROLE_BUTTON, focused, enabled: if state.caps[CAP_FILES.to_usize()] == CAP_GRANTED { 1u32 } else { 0u32 }, bounds: layout.save_btn }
+    } else if control_id == CTRL_UNDO_BTN {
+        MobileA11yInfo { control_id, role: ROLE_BUTTON, focused, enabled: if state.undo_count > 0u32 { 1u32 } else { 0u32 }, bounds: layout.undo_btn }
+    } else if control_id == CTRL_REDO_BTN {
+        MobileA11yInfo { control_id, role: ROLE_BUTTON, focused, enabled: if state.redo_count > 0u32 { 1u32 } else { 0u32 }, bounds: layout.redo_btn }
+    } else if control_id == CTRL_COMPUTE_CANVAS {
+        MobileA11yInfo { control_id, role: ROLE_CANVAS, focused, enabled: 1u32, bounds: layout.compute_canvas }
+    } else if control_id == CTRL_RUN_JOB_BTN {
+        MobileA11yInfo { control_id, role: ROLE_BUTTON, focused, enabled: 1u32, bounds: layout.run_job_btn }
+    } else if control_id == CTRL_CANCEL_JOB_BTN {
+        MobileA11yInfo { control_id, role: ROLE_BUTTON, focused, enabled: if state.job.phase == JOB_RUNNING || state.job.phase == JOB_SUSPENDED { 1u32 } else { 0u32 }, bounds: layout.cancel_job_btn }
+    } else if control_id == CTRL_CAP_BTN {
+        MobileA11yInfo { control_id, role: ROLE_BUTTON, focused, enabled: 1u32, bounds: layout.cap_btn }
+    } else {
+        MobileA11yInfo { control_id: CTRL_NONE, role: ROLE_LABEL, focused: 0u32, enabled: 0u32, bounds: empty_rect() }
+    }
+}
+
+@no_alloc
+@export("mobile_focus_set")
+pub fn mobile_focus_set(mut state: MobileState, control_id: u32) -> u32 {
+    if control_id >= CTRL_TAB_NOTES && control_id <= CTRL_MAX_FOCUS {
+        state.focus_id = control_id
+    }
+    state.focus_id
+}
+
+@no_alloc
+@export("mobile_focus_step")
+pub fn mobile_focus_step(mut state: MobileState, delta: i32) -> u32 {
+    let cur = clamp_u32(state.focus_id, CTRL_TAB_NOTES, CTRL_MAX_FOCUS)
+    if delta >= 0 {
+        state.focus_id = if cur >= CTRL_MAX_FOCUS { CTRL_TAB_NOTES } else { cur + 1u32 }
+    } else {
+        state.focus_id = if cur <= CTRL_TAB_NOTES { CTRL_MAX_FOCUS } else { cur - 1u32 }
+    }
+    state.focus_id
+}
+
+// ---- Snapshot serialize / deserialize (`SLMMOB01` + FNV-1a64) ----
+//
+// Header (48 B) + body (72 B + doc_len bytes) + trailing checksum (8 B):
+//   [0..8]   magic "SLMMOB01"
+//   [8..12]  version = 1
+//   [12..16] body_len
+//   [16..20] revision
+//   [20..24] saved_revision
+//   [24..28] doc_len
+//   [28..32] cursor
+//   [32..36] active_tab
+//   [36..40] focus_id
+//   [40..44] dirty
+//   [44..48] offline
+//   [48..120] extended state (journal, job, game, lifecycle, pressure, caps)
+//   [120..120+doc_len] doc UTF-8 bytes
+//   [end-8..end] FNV-1a64 over bytes[0..end-8]
+
+@no_alloc
+@export("mobile_snapshot_encode")
+pub fn mobile_snapshot_encode(state: MobileState, mut out: [u8]) -> u32 {
+    let doc_n = clamp_u32(state.doc_len, 0u32, DOC_CAP.to_u32()).to_usize()
+    let total = 120usize + doc_n + 8usize
+    if out.len() < total { return 0u32 }
+    out[0usize] = SNAP_M0; out[1usize] = SNAP_M1; out[2usize] = SNAP_M2; out[3usize] = SNAP_M3
+    out[4usize] = SNAP_M4; out[5usize] = SNAP_M5; out[6usize] = SNAP_M6; out[7usize] = SNAP_M7
+    write_u32_le(mut out, 8usize, SNAP_VERSION)
+    write_u32_le(mut out, 12usize, (72usize + doc_n).to_u32())
+    write_u32_le(mut out, 16usize, state.revision)
+    write_u32_le(mut out, 20usize, state.saved_revision)
+    write_u32_le(mut out, 24usize, doc_n.to_u32())
+    write_u32_le(mut out, 28usize, state.cursor)
+    write_u32_le(mut out, 32usize, state.active_tab)
+    write_u32_le(mut out, 36usize, state.focus_id)
+    write_u32_le(mut out, 40usize, state.dirty)
+    write_u32_le(mut out, 44usize, state.offline)
+    // Extended body (72 B: offsets 48..120)
+    write_u32_le(mut out, 48usize, state.journal.phase)
+    write_u32_le(mut out, 52usize, state.journal.staged_revision)
+    write_u32_le(mut out, 56usize, state.journal.committed_revision)
+    write_u64_le(mut out, 60usize, state.journal.staged_checksum)
+    write_u64_le(mut out, 68usize, state.committed_checksum)
+    write_u32_le(mut out, 76usize, state.job.phase)
+    write_u32_le(mut out, 80usize, state.job.backend_mode)
+    write_u32_le(mut out, 84usize, state.job.processed)
+    write_u32_le(mut out, 88usize, state.job.total_points)
+    write_u32_le(mut out, 92usize, state.job.best_id)
+    write_u32_le(mut out, 96usize, state.job.best_distance)
+    write_u32_le(mut out, 100usize, state.job.eligible_count)
+    write_u32_le(mut out, 104usize, state.lifecycle)
+    write_u32_le(mut out, 108usize, state.pressure)
+    write_u32_le(mut out, 112usize, state.game.score)
+    write_u32_le(mut out, 116usize, state.game.ticks)
+    for i in 0usize..doc_n {
+        out[120usize + i] = state.doc_buf[i]
+    }
+    let csum = fnv_slice(out, total - 8usize)
+    write_u64_le(mut out, total - 8usize, csum)
+    total.to_u32()
+}
+
+@no_alloc
+@export("mobile_snapshot_decode")
+pub fn mobile_snapshot_decode(mut state: MobileState, data: [u8]) -> u32 {
+    if data.len() < 128usize { return ERR_BAD_SNAPSHOT }
+    if data[0usize] != SNAP_M0 || data[1usize] != SNAP_M1 || data[2usize] != SNAP_M2 || data[3usize] != SNAP_M3 ||
+        data[4usize] != SNAP_M4 || data[5usize] != SNAP_M5 || data[6usize] != SNAP_M6 || data[7usize] != SNAP_M7
+    {
+        return ERR_BAD_SNAPSHOT
+    }
+    if read_u32_le(data, 8usize) != SNAP_VERSION { return ERR_BAD_SNAPSHOT }
+    let body_len = read_u32_le(data, 12usize).to_usize()
+    let doc_n = read_u32_le(data, 24usize).to_usize()
+    if doc_n > DOC_CAP || body_len != 72usize + doc_n { return ERR_BAD_SNAPSHOT }
+    let total = 120usize + doc_n + 8usize
+    if data.len() < total { return ERR_BAD_SNAPSHOT }
+    let expected = read_u64_le(data, total - 8usize)
+    let actual = fnv_slice(data, total - 8usize)
+    if expected != actual { return ERR_CHECKSUM }
+    if !utf8_is_valid(data[120usize..120usize + doc_n], doc_n) {
+        return ERR_INVALID_UTF8
+    }
+
+    mobile_core_init(mut state)
+    state.revision = read_u32_le(data, 16usize)
+    state.saved_revision = read_u32_le(data, 20usize)
+    state.doc_len = doc_n.to_u32()
+    for i in 0usize..doc_n {
+        state.doc_buf[i] = data[120usize + i]
+    }
+    state.cursor = utf8_clamp_back(state.doc_buf, state.doc_len, read_u32_le(data, 28usize))
+    state.sel_anchor = state.cursor
+    state.active_tab = clamp_u32(read_u32_le(data, 32usize), TAB_NOTES, TAB_GAME)
+    state.focus_id = clamp_u32(read_u32_le(data, 36usize), CTRL_TAB_NOTES, CTRL_MAX_FOCUS)
+    state.dirty = if read_u32_le(data, 40usize) != 0u32 { 1u32 } else { 0u32 }
+    state.offline = if read_u32_le(data, 44usize) != 0u32 { 1u32 } else { 0u32 }
+    state.journal.phase = clamp_u32(read_u32_le(data, 48usize), WRITE_IDLE, WRITE_COMMITTED)
+    state.journal.staged_revision = read_u32_le(data, 52usize)
+    state.journal.committed_revision = read_u32_le(data, 56usize)
+    state.journal.staged_checksum = read_u64_le(data, 60usize)
+    state.committed_checksum = read_u64_le(data, 68usize)
+    state.journal.committed_checksum = state.committed_checksum
+    state.job.phase = clamp_u32(read_u32_le(data, 76usize), JOB_IDLE, JOB_CANCELLED)
+    state.job.backend_mode = clamp_u32(read_u32_le(data, 80usize), BACKEND_GPU_PREFERRED, BACKEND_CPU_FALLBACK)
+    state.job.processed = read_u32_le(data, 84usize)
+    state.job.total_points = read_u32_le(data, 88usize)
+    state.job.best_id = read_u32_le(data, 92usize)
+    state.job.best_distance = read_u32_le(data, 96usize)
+    state.job.eligible_count = read_u32_le(data, 100usize)
+    state.lifecycle = clamp_u32(read_u32_le(data, 104usize), LIFE_ACTIVE, LIFE_OFFLINE)
+    state.pressure = clamp_u32(read_u32_le(data, 108usize), PRESSURE_NOMINAL, PRESSURE_CRITICAL)
+    state.game.score = read_u32_le(data, 112usize)
+    state.game.ticks = read_u32_le(data, 116usize)
+    OK
+}
+
+// ---- Unit tests ----
+
+test "UTF-8 editing, undo/redo, invalid UTF-8 rejection, and search" {
+    let mut st = MobileState {
+        doc_buf: [0u8; 1024], doc_len: 0u32, cursor: 0u32, sel_anchor: 0u32,
+        revision: 0u32, saved_revision: 0u32, dirty: 0u32, committed_checksum: 0u64,
+        undo_buf: [0u8; 8192], undo_len: [0u32; 8], undo_cursor: [0u32; 8],
+        undo_head: 0u32, undo_count: 0u32, redo_count: 0u32,
+        journal: MobileWriteJournal { phase: 0u32, staged_revision: 0u32, committed_revision: 0u32, staged_len: 0u32, staged_checksum: 0u64, committed_checksum: 0u64, recovery_count: 0u32 },
+        job: MobileJobState { phase: 0u32, backend_mode: 0u32, query_x: 0u32, query_y: 0u32, query_radius: 0u32, total_points: 0u32, processed: 0u32, base_chunk_size: 0u32, active_chunk_size: 0u32, eligible_count: 0u32, best_id: 0u32, best_distance: 0u32, device_loss_count: 0u32, rotation_count: 0u32 },
+        game: MobileGameState { paddle_x: 0.5f32, ball_x: 0.5f32, ball_y: 0.5f32, ball_vx: 0.0f32, ball_vy: 0.0f32, score: 0u32, lives: 3u32, ticks: 0u32, paused: 0u32, game_over: 0u32 },
+        lifecycle: 0u32, pressure: 0u32, active_tab: 0u32, orientation: 0u32,
+        viewport_w: 390.0f32, viewport_h: 844.0f32, offline: 0u32, focus_id: 0u32,
+        last_error: 0u32, caps: [0u32; 6], wake_count: 0u32, suspend_count: 0u32,
+    }
+    mobile_core_init(mut st)
+    // "hi " + UTF-8 'é' (0xC3 0xA9)
+    let ok = [104u8, 105u8, 32u8, 195u8, 169u8]
+    assert mobile_doc_insert(mut st, ok) == OK
+    assert st.doc_len == 5u32 && st.dirty == 1u32
+    assert mobile_doc_insert(mut st, [0xffu8, 0x80u8]) == ERR_INVALID_UTF8
+    assert st.doc_len == 5u32
+    assert mobile_doc_backspace(mut st) == OK
+    assert st.doc_len == 3u32
+    assert mobile_doc_undo(mut st) == OK
+    assert st.doc_len == 5u32
+    assert mobile_doc_redo(mut st) == OK
+    assert st.doc_len == 3u32
+    assert mobile_doc_search_count(st, [104u8, 105u8]) == 1u32
+}
+
+test "suspend during write recovers cleanly and preserves dirty edits" {
+    let mut st = MobileState {
+        doc_buf: [0u8; 1024], doc_len: 0u32, cursor: 0u32, sel_anchor: 0u32,
+        revision: 0u32, saved_revision: 0u32, dirty: 0u32, committed_checksum: 0u64,
+        undo_buf: [0u8; 8192], undo_len: [0u32; 8], undo_cursor: [0u32; 8],
+        undo_head: 0u32, undo_count: 0u32, redo_count: 0u32,
+        journal: MobileWriteJournal { phase: 0u32, staged_revision: 0u32, committed_revision: 0u32, staged_len: 0u32, staged_checksum: 0u64, committed_checksum: 0u64, recovery_count: 0u32 },
+        job: MobileJobState { phase: 0u32, backend_mode: 0u32, query_x: 0u32, query_y: 0u32, query_radius: 0u32, total_points: 0u32, processed: 0u32, base_chunk_size: 0u32, active_chunk_size: 0u32, eligible_count: 0u32, best_id: 0u32, best_distance: 0u32, device_loss_count: 0u32, rotation_count: 0u32 },
+        game: MobileGameState { paddle_x: 0.5f32, ball_x: 0.5f32, ball_y: 0.5f32, ball_vx: 0.0f32, ball_vy: 0.0f32, score: 0u32, lives: 3u32, ticks: 0u32, paused: 0u32, game_over: 0u32 },
+        lifecycle: 0u32, pressure: 0u32, active_tab: 0u32, orientation: 0u32,
+        viewport_w: 390.0f32, viewport_h: 844.0f32, offline: 0u32, focus_id: 0u32,
+        last_error: 0u32, caps: [0u32; 6], wake_count: 0u32, suspend_count: 0u32,
+    }
+    mobile_core_init(mut st)
+    assert mobile_doc_insert(mut st, [97u8, 98u8, 99u8]) == OK
+    assert mobile_write_begin(mut st) == OK
+    let staged = st.journal.staged_checksum
+    assert mobile_set_lifecycle(mut st, LIFE_BACKGROUND) == OK
+    assert st.journal.phase == WRITE_INTERRUPTED
+    // Torn disk: must stay dirty and retain in-memory edits.
+    assert mobile_write_recover(mut st, 0u32, 0u64) == OK
+    assert st.dirty == 1u32 && st.doc_len == 3u32
+    // Complete staged write: commits cleanly.
+    assert mobile_write_begin(mut st) == OK
+    assert mobile_write_recover(mut st, 1u32, staged) == OK
+    assert st.dirty == 0u32 && st.saved_revision == st.revision
+}
+
+test "compute job preserves winner across rotation, device loss, and battery pressure" {
+    let mut st = MobileState {
+        doc_buf: [0u8; 1024], doc_len: 0u32, cursor: 0u32, sel_anchor: 0u32,
+        revision: 0u32, saved_revision: 0u32, dirty: 0u32, committed_checksum: 0u64,
+        undo_buf: [0u8; 8192], undo_len: [0u32; 8], undo_cursor: [0u32; 8],
+        undo_head: 0u32, undo_count: 0u32, redo_count: 0u32,
+        journal: MobileWriteJournal { phase: 0u32, staged_revision: 0u32, committed_revision: 0u32, staged_len: 0u32, staged_checksum: 0u64, committed_checksum: 0u64, recovery_count: 0u32 },
+        job: MobileJobState { phase: 0u32, backend_mode: 0u32, query_x: 0u32, query_y: 0u32, query_radius: 0u32, total_points: 0u32, processed: 0u32, base_chunk_size: 0u32, active_chunk_size: 0u32, eligible_count: 0u32, best_id: 0u32, best_distance: 0u32, device_loss_count: 0u32, rotation_count: 0u32 },
+        game: MobileGameState { paddle_x: 0.5f32, ball_x: 0.5f32, ball_y: 0.5f32, ball_vx: 0.0f32, ball_vy: 0.0f32, score: 0u32, lives: 3u32, ticks: 0u32, paused: 0u32, game_over: 0u32 },
+        lifecycle: 0u32, pressure: 0u32, active_tab: 0u32, orientation: 0u32,
+        viewport_w: 390.0f32, viewport_h: 844.0f32, offline: 0u32, focus_id: 0u32,
+        last_error: 0u32, caps: [0u32; 6], wake_count: 0u32, suspend_count: 0u32,
+    }
+    mobile_core_init(mut st)
+    let pts = [
+        MobilePoint { id: 3u32, x: 10u32, y: 10u32, capacity: 0u32, closed: 0u32 },
+        MobilePoint { id: 11u32, x: 11u32, y: 10u32, capacity: 1u32, closed: 0u32 },
+        MobilePoint { id: 7u32, x: 9u32, y: 10u32, capacity: 1u32, closed: 0u32 },
+        MobilePoint { id: 9u32, x: 10u32, y: 10u32, capacity: 1u32, closed: 1u32 },
+    ]
+    assert mobile_focus_set(mut st, CTRL_RUN_JOB_BTN) == CTRL_RUN_JOB_BTN
+    assert mobile_job_start(mut st, 4u32, 2u32, 10u32, 10u32, 1u32) == OK
+    assert mobile_job_step(mut st, pts) == 2u32
+    mobile_on_rotation(mut st, 844.0f32, 390.0f32, ORIENT_LANDSCAPE)
+    assert st.focus_id == CTRL_RUN_JOB_BTN && st.job.processed == 2u32
+    mobile_on_device_loss(mut st)
+    assert st.job.backend_mode == BACKEND_CPU_FALLBACK && st.job.phase == JOB_SUSPENDED
+    mobile_set_battery_pressure(mut st, PRESSURE_FAIR)
+    assert mobile_resume_job_fallback(mut st) == OK
+    assert mobile_job_step(mut st, pts) == 1u32
+    assert mobile_job_step(mut st, pts) == 1u32
+    assert st.job.phase == JOB_DONE && st.job.best_id == 7u32 && st.job.eligible_count == 2u32
+}
+
+test "layout keeps >=44pt targets and snapshot rejects tampered checksums" {
+    let mut st = MobileState {
+        doc_buf: [0u8; 1024], doc_len: 0u32, cursor: 0u32, sel_anchor: 0u32,
+        revision: 0u32, saved_revision: 0u32, dirty: 0u32, committed_checksum: 0u64,
+        undo_buf: [0u8; 8192], undo_len: [0u32; 8], undo_cursor: [0u32; 8],
+        undo_head: 0u32, undo_count: 0u32, redo_count: 0u32,
+        journal: MobileWriteJournal { phase: 0u32, staged_revision: 0u32, committed_revision: 0u32, staged_len: 0u32, staged_checksum: 0u64, committed_checksum: 0u64, recovery_count: 0u32 },
+        job: MobileJobState { phase: 0u32, backend_mode: 0u32, query_x: 0u32, query_y: 0u32, query_radius: 0u32, total_points: 0u32, processed: 0u32, base_chunk_size: 0u32, active_chunk_size: 0u32, eligible_count: 0u32, best_id: 0u32, best_distance: 0u32, device_loss_count: 0u32, rotation_count: 0u32 },
+        game: MobileGameState { paddle_x: 0.5f32, ball_x: 0.5f32, ball_y: 0.5f32, ball_vx: 0.0f32, ball_vy: 0.0f32, score: 0u32, lives: 3u32, ticks: 0u32, paused: 0u32, game_over: 0u32 },
+        lifecycle: 0u32, pressure: 0u32, active_tab: 0u32, orientation: 0u32,
+        viewport_w: 390.0f32, viewport_h: 844.0f32, offline: 0u32, focus_id: 0u32,
+        last_error: 0u32, caps: [0u32; 6], wake_count: 0u32, suspend_count: 0u32,
+    }
+    mobile_core_init(mut st)
+    let vp = MobileViewport {
+        width: 390.0f32, height: 844.0f32, safe_top: 47.0f32, safe_bottom: 34.0f32,
+        safe_left: 0.0f32, safe_right: 0.0f32, keyboard_inset: 280.0f32,
+        font_scale: 1.0f32, orientation: ORIENT_PORTRAIT,
+    }
+    let lo = mobile_compute_layout(vp)
+    assert lo.save_btn.h >= 44.0f32 && lo.tab_notes.h >= 44.0f32
+    assert mobile_hit_test(lo, TAB_NOTES, lo.save_btn.x + 2.0f32, lo.save_btn.y + 2.0f32) == CTRL_SAVE_BTN
+
+    assert mobile_doc_insert(mut st, [72u8, 105u8]) == OK
+    mobile_set_offline(mut st, 1u32)
+    let _ = mobile_focus_set(mut st, CTRL_SAVE_BTN)
+    let mut buf = [0u8; 256]
+    let n = mobile_snapshot_encode(st, mut buf)
+    assert n == 130u32
+    let mut dst = st
+    mobile_core_init(mut dst)
+    assert mobile_snapshot_decode(mut dst, buf[0usize..n.to_usize()]) == OK
+    assert dst.doc_len == 2u32 && dst.offline == 1u32 && dst.focus_id == CTRL_SAVE_BTN
+    buf[120usize] = 88u8
+    assert mobile_snapshot_decode(mut dst, buf[0usize..n.to_usize()]) == ERR_CHECKSUM
+}

@@ -1,0 +1,10 @@
+[package]
+name = "mobile_core"
+version = "0.1.0"
+edition = "2026"
+
+[lib]
+path = "src/lib.slime"
+
+[dependencies]
+dispatch_score = { path = "../dispatch_score", capabilities = [] }

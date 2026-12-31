@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Slime Mobile</string>
+    <string name="status_saved">Saved</string>
+    <string name="status_unsaved">Unsaved</string>
+    <string name="editor_hint">Write a note…</string>
+    <string name="compute_surface_desc">Interactive compute and game canvas</string>
+    <string name="btn_save">Save</string>
+    <string name="btn_undo">Undo</string>
+    <string name="btn_redo">Redo</string>
+    <string name="btn_caps">Caps</string>
+</resources>
