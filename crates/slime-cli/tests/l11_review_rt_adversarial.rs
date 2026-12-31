@@ -47,9 +47,18 @@ static void trap_bump_reset_past_offset(void) {
     slime_bump_reset(&bump, 64);
 }
 
+// The alignment trap exits before realloc takes ownership. Clean up the
+// caller's allocation on exit so LeakSanitizer can report the real trap code.
+static void *realloc_input;
+static void free_realloc_input(void) {
+    slime_free(realloc_input, 16);
+    realloc_input = NULL;
+}
+
 static void trap_realloc_zst_bad_align(void) {
-    void *p = slime_alloc(16, 8);
-    (void)slime_realloc(p, 16, 0, 3);
+    realloc_input = slime_alloc(16, 8);
+    if (atexit(free_realloc_input) != 0) abort();
+    (void)slime_realloc(realloc_input, 16, 0, 3);
 }
 
 static uint8_t g_misalign_buf[256];
