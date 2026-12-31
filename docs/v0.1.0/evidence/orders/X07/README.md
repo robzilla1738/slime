@@ -76,7 +76,7 @@ python3 runtime/contracts/check_contracts.py --trusted-only
 - `slime-cli::x07_audio_hosts_e2e`: **2/2 PASS** (`86.44s` post-`00cd4e38`, clearing the `C03` Wasm32 `TRAP:7` regression fixed in PR #159; pre-`C03` was `66.49s` vs R1 `18.58s` due to `[0.0f32; 2048]` zero-init codegen inside `dsp_init`/`dsp_event`).
 - `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`: **0 warnings** (`31.18s` post-`00cd4e38`).
 - `check_docs_codeblocks.sh`: **95/95 OK** (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`, post-`00cd4e38`).
-- `check_contracts.py --trusted-only`: **pre-`C03` merge (`7695e481` + shim compaction)** OK (`slime-rt-c 4126 / 8000`); **post-`00cd4e38` merge (`C01-C` `-278L` landed at `46,891`)** `slime-rt-c` untouched by `X07` (`4151 / 8000`), `full_runtime_c = 46,909 / 46,891` (`+18` lines from `slime_clap_hotswap.h` `+2` and `slime_clap_shim.c` `+16`; `260` lines below `C03`'s `47,169`, and `C01-D` `-581L` is in review to bring `full_runtime_c` to `~46,328`). `runtime/contracts/check_contracts.py` was not modified by `X07`.
+- `check_contracts.py --trusted-only`: **pre-`C03` merge (`7695e481` + shim compaction)** OK (`slime-rt-c 4126 / 8000`); **PR #151 merge (`a95635ca`, synced in `d98ef667`)** landed `C01-C` (`-278L` -> `46,891`) + `X07` (`+18L` in `slime_clap_hotswap.h` `+2` and `slime_clap_shim.c` `+16`), and current base **`dcf92ece`** stands at `slime-rt-c = 4,151 / 8,000`, `FULL_RUNTIME_RATCHET_LINES = 46,609`. `runtime/contracts/check_contracts.py` was not modified by `X07`.
 
 ### Live `#1126` Probes Across All Three Hosts
 
@@ -131,7 +131,7 @@ Every glitch (`dt >= period`) is reported verbatim. During the 1M-block Round 2 
   - `effect`: `browser=PASS chrome=google-chrome isolated=true blocks=16 fault=0 peak=0.4117 canvasFrames=3` (4k Node blocks: `p50=22.232us p99=106.852us underruns=2 max=1877.259us lpRatio4k=0.0168`).
 - **Cross-host golden PCM parity (2,048 stereo frames @ 48 kHz):**
   - `synth`: CLAP == Standalone == Worklet **bit-exact** (`max_abs=0.000e+00`, `sha256=4d3a20dcefc2e026`).
-  - `fx`: CLAP == Standalone **bit-exact** (`max_abs=0.000e+00`, `sha256=e8171881516660b5`); Worklet vs CLAP/Standalone `max_abs=7.153e-07` (`acfafa7a264b4e20` vs `e8171881516660b5`, Wasm vs native `cr` math in `Biquad.lowpass`).
+  - `fx`: historical `max_abs=7.153e-07` (`acfafa7a264b4e20` vs `e8171881516660b5`) was caused by the **test harness input stimulus** (`x07_clap_host.c:405` / `x07_standalone_host.c:272` used `f32` `0.4f * sinf((float)(...))`, while `x07_worklet_verify.mjs:112-114` used `f64` `0.4 * Math.sin(...)` and `x * 0.75` prior to `Float32Array` rounding), **not** `Biquad.lowpass` (`synth` uses the same `Biquad.lowpass` and is bit-exact). See **Closure PR (`v0.1.0/fix/x07-closure`)** below.
 - **Linux x86-64 sanitizers (real core-math C sources, zero shims):**
   - ASan+LSan+UBSan (`synth`): CLEAN (`EXIT=0`), `unloadCycles=10 allocDelta=0`, `allocDelta=0`, `nanInf=0`, `badReads=0`, `paramReads=223580`.
   - TSan (`synth`): CLEAN (`EXIT=0`), `unloadCycles=5 allocDelta=0`, `paramReads=356534 badReads=0`.
@@ -152,6 +152,34 @@ Every glitch (`dt >= period`) is reported verbatim. During the 1M-block Round 2 
 
 - **`--open` (external hardware):** an audio interface and a real audio host program (DAW/host with hardware-clocked DAC/ADC and OS real-time thread priority) remain unverified.
 - Shared-VM `SCHED_OTHER` preemption spikes (in both Round 2 1M-block runs and Round 1 reviewer `synth cpuBurn=6` 100k-block `underruns=5 max=3605.660us`) are reported verbatim above — real-time priority scheduling and physical hardware belong to the open hardware check.
-- `full_runtime_c` post-`00cd4e38` merge (`C01-C` `-278L` landed at `46,891`) stands at `46,909 / 46,891` (`+18` lines from `X07`, `260` lines below `C03`'s `47,169`); `C01-D` (`-581L`) is in review and will absorb `+18` lines with `563` lines to spare. `runtime/contracts/check_contracts.py` was left untouched.
+- PR #151 (`a95635ca`, ratchet sync `d98ef667`) merged into integration; on current base **`dcf92ece`**, `slime-rt-c = 4,151 / 8,000` and `FULL_RUNTIME_RATCHET_LINES = 46,609` (subsequent `C01` reductions superseded the historical `46,909` / "`C01-D` in review" snapshot). `runtime/contracts/check_contracts.py` was left untouched.
 - `clap-validator` was not installed on the `boat.dev` sandbox; custom C11 host verifier + `nm -D` symbol hygiene + ASan/LSan/UBSan/TSan ran instead.
 - Physical macOS ARM64 (`#840`), macOS x86-64, Windows x86-64, Linux ARM64, and real WebGPU (headless Linux Chrome used Canvas2D concurrently in `x07_worklet_verify.mjs`) were not run.
+
+## Closure PR (`v0.1.0/fix/x07-closure` off `dcf92ece`)
+
+- **Scope:** Zero C runtime lines added; `apps/slime_audio_{fx,synth}/slime.lock`, `x07_audio_hosts_e2e.rs`, and `x07_review_audio_adversarial.rs` untouched.
+- **Root-cause fixes:**
+  1. **`fx` cross-host PCM stimulus parity (`tools/audio/x07_clap_host.c:405`, `tools/audio/x07_standalone_host.c:272`, `tools/audio/x07_worklet_verify.mjs:114`):**
+     - Changed both C hosts from `0.4f * sinf((float)(TWO_PI * 440.0 * (double)idx / 48000.0))` to `(float)(0.4 * sin(TWO_PI * 440.0 * (double)idx / 48000.0))` and changed `x07_worklet_verify.mjs` `inR[i] = x * 0.75` to `inR[i] = inL[i] * 0.75` so all 3 hosts round identically (`inL`: `0.000000e+00`, `inR`: `2.980232e-08 -> 0.000000e+00` between Node `Math.sin` and Python `math.sin` in `f64`).
+     - Empirical E2B measurement (`ilj2jgce6yjziwsacbumd`, after C `f64` fix, prior to the 1-line JS `inR` edit):
+       - `fx clap_orig vs wkl`: `max_abs=7.152557e-07` (`e8171881516660b5` vs `acfafa7a264b4e20`)
+       - `fx clap_f64  vs wkl`: `max_abs=5.066395e-07` (`711ba8fc8e2ecd2c` vs `acfafa7a264b4e20`)
+       - `fx clap_f64  vs sa `: `max_abs=0.000000e+00` (`711ba8fc8e2ecd2c`)
+       - `sy clap      vs wkl`: `max_abs=0.000000e+00` (`4d3a20dcefc2e026`)
+       - `sy clap      vs sa `: `max_abs=0.000000e+00` (`4d3a20dcefc2e026`)
+       *(Note: the final 1-line `x07_worklet_verify.mjs` `inR[i] = inL[i] * 0.75` edit was syntax-checked locally via `node --check` and verified on input samples (`0.000000e+00` diff vs `f32(x) * 0.75f`); E2B `slime-cli` release rebuild was not re-run solely for that 1-line `.mjs` edit.)*
+  2. **Zero-array LLVM codegen (`crates/slime-llvm/src/ops/stmt.rs`, `crates/slime-llvm/src/ops/rvalue.rs`, `crates/slime-llvm/tests/x07_zero_array_codegen.rs`):**
+     - Added shared `is_zero_const_operand` matching `0` ints, `false`, and `+0.0f32`/`+0.0f64` (`to_bits() == 0`, strictly preserving `-0.0` sign bits).
+     - Removed the `Target::Native`-only gate in `stmt.rs:156` so `Target::Wasm32` also emits `@llvm.memset.p0.p0.i64` for large zeroed arrays, and short-circuited `rvalue.rs` `AggregateKind::Array` all-zero literals to `"zeroinitializer"`.
+     - Eliminated **all `4,096` `insertvalue [2048 x float]`** instructions in both generated IRs (`synth.ll`: `15,920 -> 11,762` lines, `-4,158L` / `-26.1%`; `fx.ll`: `14,478 -> 10,320` lines, `-4,158L` / `-28.7%`; `memset`: `7` each).
+- **`slime_audio_synth` size breakdown (empirical E2B `ilj2jgce6yjziwsacbumd`):**
+  - Default `--release --target web-worklet --simd128` (`--opt speed` = `-O3`): `172,009 B` raw (`72,596 B` gzip); `dsp_init` `83,741 B`, `dsp_event` `24,939 B`, `init_graph_state` `10,155 B`, `slime_bf_sincos` `5,793 B`, `dsp_process` `5,724 B`, `slime_bf_log` `4,877 B`, `slime_bf_pow_ziv_f32` `4,550 B`. (LLVM `-O2`/`-O3` already folded the `4,096` `insertvalue`s, so binary bytes matched pre-fix; `--opt speed` unrolling of `slime_bf_*` and `17,612 B` `DspState` `sret` initialization drove the `78 KB -> 172 KB` growth.)
+  - `--release --target web-worklet --opt size --simd128` (`-Os`): **`70,261 B` raw (`29,818 B` gzip, `-59.15%` vs `--opt speed` and smaller than historical `78,011 B`)** — `dsp_init` `42,283 B`, `dsp_process` `5,478 B`, `dsp_event` `2,961 B`, `slime_bf_reduce_pio2` `1,168 B`, `slime_bf_sincos` `693 B`, `slime_bf_log` `705 B`, `slime_bf_pow_ziv_f32` `812 B`.
+  - Object size comparison (`clang --target=wasm32-unknown-unknown -O2`): scalar `s_nosimd.o` = `132,635 B` vs SIMD128 `s_simd.o` = `74,569 B` (`-43.8%`).
+  - `slime_audio_synth.clap`: `206,192 B` (`__slime_record_dsp_init` `45,327 B`, `__slime_take_32` `39,044 B`, `__pkg_audio_graph__init_graph_state` `8,341 B`); `slime_audio_fx.clap`: `132,288 B`; `slime_audio_fx.wasm`: `72,502 B` (`28,704 B` gzip).
+- **E2B `slime-linux-x64-v2` verification (`i1slaeynkjp6ulg2avuzt`, `ilj2jgce6yjziwsacbumd`, both auto-killed; earlier diagnostic/flag runs `ikmyv26vanwg9u2uc9pdw`, `i23332686ulthfkep23xr`, `ijc090ig6m7vhbdka3e2d` also auto-killed):**
+  - `cargo clippy --locked -p slime-llvm --no-deps --all-targets -- -D warnings`: **0w/0e**
+  - `slime-llvm --lib`: **27/27 PASS**; `b02_cgu_soundness`: **6/6 PASS**; `c04_wasm_containment`: **1/1 PASS**; `x07_zero_array_codegen`: **2/2 PASS**
+  - `cargo test --locked --release -p slime-cli --test x07_audio_hosts_e2e`: **2/2 PASS** (`82.47s`)
+  - Remaining external requirement (`--open`): physical audio interface (DAC/ADC) and real DAW host with OS real-time thread priority.

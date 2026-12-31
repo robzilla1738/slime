@@ -1,5 +1,20 @@
 use super::super::*;
 
+pub(crate) fn is_zero_const_operand(op: &Operand) -> bool {
+    match op {
+        Operand::Const(
+            ConstValue::U32(0)
+            | ConstValue::I32(0)
+            | ConstValue::U64(0)
+            | ConstValue::I64(0)
+            | ConstValue::Bool(false),
+        ) => true,
+        Operand::Const(ConstValue::F32(v)) => v.to_bits() == 0,
+        Operand::Const(ConstValue::F64(v)) => v.to_bits() == 0,
+        _ => false,
+    }
+}
+
 impl<'a> FnEmitter<'a> {
     pub(crate) fn emit_type_size_i64(&mut self, ty: &Type, shape: Option<&NarrowShape>) -> String {
         let lty = shaped_storage_type(self.m, ty, shape);
@@ -152,13 +167,11 @@ impl<'a> FnEmitter<'a> {
                 let (lhs_ty, _) = place_type(self.m, self.f, place)
                     .map_err(CodegenError::new)?;
                 // Initialize large zeroed buffers directly in their storage
-                // width. Building one SSA insert per byte is quadratic in LLVM.
+                // width on both native and wasm32. Building one SSA insert per
+                // element is quadratic in LLVM and bloats generated binaries.
                 if let Rvalue::Aggregate { kind: AggregateKind::Array(_), operands } = rvalue {
-                    if self.opts.target == Target::Native
-                        && is_large_copy_type(self.m, &lhs_ty, self.opts.target)
-                        && operands.iter().all(|op| matches!(op, Operand::Const(
-                            ConstValue::U32(0) | ConstValue::I32(0) | ConstValue::U64(0) | ConstValue::I64(0)
-                        )))
+                    if is_large_copy_type(self.m, &lhs_ty, self.opts.target)
+                        && operands.iter().all(is_zero_const_operand)
                     {
                         let (ptr, ty) = self.place_address(place, view::Access::Write)?;
                         let lhs_shape = self.place_narrow_shape(place);
