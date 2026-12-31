@@ -395,7 +395,12 @@ fn sanitize_state_id(app_id: &str) -> String {
     let mut prev_dash = false;
     let mut collapsed_non_dot = false;
     for ch in app_id.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+            prev_dash = false;
+        } else if ch == '-' {
+            // Inputs already containing '-' could otherwise collide with dot-separated IDs.
+            collapsed_non_dot = true;
             out.push(ch);
             prev_dash = false;
         } else {
@@ -1495,6 +1500,8 @@ mod tests {
         assert_eq!(escape_nsis("A$B\"C"), "A$$B$\\\"C");
         assert_eq!(escape_xml("A&<B>\"C"), "A&amp;&lt;B&gt;&quot;C");
         assert_eq!(sanitize_state_id("dev.slime.notes"), "dev-slime-notes");
+        assert_ne!(sanitize_state_id("dev.slime.notes"), sanitize_state_id("dev-slime-notes"));
+        assert_ne!(sanitize_state_id("dev.slime.notes"), sanitize_state_id("dev.slime-notes"));
         assert_ne!(sanitize_state_id("dev.slime.notes"), sanitize_state_id("dev.slime.dispatch"));
         let long_a = format!("dev.slime.{}.notes", "a".repeat(40));
         let long_b = format!("dev.slime.{}.dispatch", "a".repeat(40));

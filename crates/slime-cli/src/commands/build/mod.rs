@@ -596,7 +596,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         }
         Ok(hdr)
     };
-    let trap_sources = if req.debug {
+    let trap_sources = if req.debug && !req.release {
         None
     } else {
         Some(crate::native_output::provenance::sanitize_trap_sources(
@@ -1206,7 +1206,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     "-Wl,-dead_strip",
                 ]);
             } else if cfg!(target_os = "windows") {
-                cmd.arg("-Wl,/OPT:REF");
+                cmd.args(["-Wl,/OPT:REF", "-ladvapi32"]);
             } else {
                 cmd.args(["-lm", "-pthread", "-Wl,--gc-sections"]);
             }

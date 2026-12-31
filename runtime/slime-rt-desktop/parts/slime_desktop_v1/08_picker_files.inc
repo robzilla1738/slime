@@ -619,8 +619,29 @@ static void recovery_clear(slime_desktop_v1_t *ctx) {
     ctx->recovery_name = NULL; ctx->recovery_data = NULL; ctx->recovery_len = 0u; ctx->has_recovery = 0;
 }
 
+#if defined(_WIN32)
+static int win_lookup_state_id(char *out, size_t cap) {
+    char exe[MAX_PATH], sub[128], loc[MAX_PATH]; HKEY root = NULL, app = NULL;
+    DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH), i = 0, sl, vl, ty;
+    if (!n || n >= MAX_PATH) return 0;
+    while (n > 0 && exe[n - 1] != '\\' && exe[n - 1] != '/') n--;
+    exe[n ? n - 1 : 0] = '\0';
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Slime\\Apps", 0, KEY_READ, &root) != ERROR_SUCCESS) return 0;
+    while (sl = (DWORD)sizeof(sub), RegEnumKeyExA(root, i++, sub, &sl, NULL, NULL, NULL, NULL) == ERROR_SUCCESS) {
+        if (RegOpenKeyExA(root, sub, 0, KEY_READ, &app) != ERROR_SUCCESS) continue;
+        vl = (DWORD)(sizeof(loc) - 1u); ty = 0;
+        if (RegQueryValueExA(app, "InstallLocation", NULL, &ty, (LPBYTE)loc, &vl) == ERROR_SUCCESS && (ty == REG_SZ || ty == REG_EXPAND_SZ)) {
+            loc[vl] = '\0'; size_t ll = strlen(loc); while (ll > 0 && (loc[ll - 1] == '\\' || loc[ll - 1] == '/')) loc[--ll] = '\0';
+            if (!_stricmp(loc, exe) && (vl = (DWORD)(cap - 1u), RegQueryValueExA(app, "StateId", NULL, &ty, (LPBYTE)out, &vl) == ERROR_SUCCESS) && ty == REG_SZ && vl > 0) { out[vl] = '\0'; RegCloseKey(app); RegCloseKey(root); return 1; }
+        } RegCloseKey(app);
+    } RegCloseKey(root); return 0;
+}
+#endif
 static void init_state_store(slime_desktop_v1_t *ctx) {
     const char *raw_id = getenv("SLIME_DESKTOP_APP_ID");
+#if defined(_WIN32)
+    char reg_id[52]; if ((!raw_id || !raw_id[0]) && win_lookup_state_id(reg_id, sizeof(reg_id))) raw_id = reg_id;
+#endif
     char id[52]; size_t k = 0u;
     if (raw_id) for (size_t i = 0; raw_id[i] && k < 48u; i++) {
         unsigned char c = (unsigned char)raw_id[i];
