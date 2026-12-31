@@ -1528,7 +1528,8 @@ mod tests {
         });
         let slice_fid = m.add_function(slice_fn);
 
-        let facts = analyze_module(&m, Target::Native, &[]);
+        let depth_plan = slime_mir::analyze_call_depth(&m, &[], slime_mir::DEFAULT_MAX_CALL_DEPTH);
+        let facts = analyze_module(&m, Target::Native, &[], crate::emit::TrapMode::Unreachable, &depth_plan, &[]);
         assert_eq!(facts.fns[&out_fid].memory, MemoryEffect::ArgMemReadWrite);
         assert!(facts.fns[&out_fid].willreturn);
         assert_eq!(facts.fns[&slice_fid].memory, MemoryEffect::Unknown);
@@ -1545,7 +1546,8 @@ mod tests {
             span: sp,
         });
         let pfid = pure_mod.add_function(pf);
-        let pure_facts = analyze_module(&pure_mod, Target::Native, &[]);
+        let pure_depth = slime_mir::analyze_call_depth(&pure_mod, &[], slime_mir::DEFAULT_MAX_CALL_DEPTH);
+        let pure_facts = analyze_module(&pure_mod, Target::Native, &[], crate::emit::TrapMode::Unreachable, &pure_depth, &[]);
         let (groups, ir) = pure_facts.assign_attr_groups(&pure_mod, "\"target-cpu\"=\"x86-64\"");
         assert_eq!(ir.lines().next(), Some("attributes #0 = { \"target-cpu\"=\"x86-64\" }"));
         let gid = groups[&pfid];
